@@ -30,10 +30,10 @@
 //   static constexpr Camera frame_camera;                      // VIEW_PROJECTION or VIEW_AND_PROJECTION
 //   static constexpr const char* patch_names[size_t(PixelShaderPatch::COUNT)];
 //   static bool AcceptSceneColor(const D3D11_RENDER_TARGET_VIEW_DESC& rtv_desc, const D3D11_TEXTURE2D_DESC& color_desc);
-//   static bool IsExcludedPixelShader(uint32_t pixel_shader_hash);   // Alpha blended draws with it keep what's behind them
 //   static bool ReactiveMaskUsed(const DeviceData& device_data);     // The upscaler reads the reactive masks
 //   static bool CanFill(DeviceData& device_data);                    // The fill can run this frame (its depth and shader exist)
 //   static std::vector<uint8_t> PatchPixelShader(PixelShaderPatch patch, const uint8_t* code, size_t code_size, std::string* error);
+//   optional: static bool IsExcludedPixelShader(uint32_t pixel_shader_hash); // Alpha blended draws with it keep what's behind them
 //   optional: static void FillMarkersBeforeBlend(ID3D11Device*, ID3D11DeviceContext*, DeviceData&);
 //   optional: static bool AcceptFrameCamera(const std::vector<uint8_t>& constants); // A draw's vc4 can be the frame's camera (else
 //                                                                                     // the next draw of its kind is asked)
@@ -341,6 +341,32 @@ namespace SceneMotionVectors
          reactive_target.reset();
          reactive_target_rtv.reset();
          reactive_target_srv.reset();
+      }
+
+      // The targets, the object tables' vc4 copies and the fill's buffers, recreated at their next use (caller holds "mutex")
+      void ReleaseDrawResources()
+      {
+         ReleaseMotionVectorTargets();
+         objects.Reset();
+         fill_buffer.reset();
+         previous_constants = {}; // Its 4 MiB dynamic ring is address space too
+      }
+
+      // Everything the motion vectors hold (caller holds "mutex"): also the game's scene and depth (taken again at the next scene, so
+      // a resize doesn't keep the old ones alive), the cameras, the jitter buffer and the vc4 copies' pool
+      void ReleaseSceneResources()
+      {
+         ReleaseDrawResources();
+         depth.reset();
+         scene_color.reset();
+         scene_rtv.reset();
+         second_scene_color.reset();
+         second_scene_rtv.reset();
+         scene_size = {};
+         camera.reset();
+         previous_camera.reset();
+         jitter_buffer.reset();
+         constants.ReleasePool();
       }
    };
 
@@ -806,6 +832,74 @@ namespace SceneMotionVectors
       state->blend_state = blend_state;
    }
 
+   // An alpha blending state blends the motion vector target by the alpha written there: a draw that doesn't write it (one
+   // "DrawWithMotionVectors" refused) must not have it bound. Drops it from "rtvs" and from the bound targets.
+   inline void UnbindBlendedTarget(State* state, ID3D11DeviceContext* native_device_context, com_ptr<ID3D11RenderTargetView> (&rtvs)[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT], ID3D11DepthStencilView* dsv)
+   {
+      if (!rtvs[target_slot] || rtvs[target_slot] != state->rtv)
+         return;
+      ClassifyBoundBlend(native_device_context, state);
+      if (!state->alpha_blended)
+         return;
+      rtvs[target_slot].reset();
+      ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+      for (UINT slot = 0; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; slot++)
+      {
+         targets[slot] = rtvs[slot].get();
+      }
+      native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets, dsv);
+   }
+
+   // The fill's reactive and transparency & composition masks at "size" (R8, shared with the SR bridge's helper when it runs) and,
+   // with "previous", the additive draws' mask of the previous frame (R32F, cleared to 0). Recreated on a size change under "mutex",
+   // which this takes (the caller must not hold it). True if the masks are writable.
+   inline bool EnsureReactiveMasks(State* state, ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, uint2 size, bool previous)
+   {
+      D3D11_TEXTURE2D_DESC desc = {};
+      if (state->reactive)
+      {
+         state->reactive->GetDesc(&desc);
+      }
+      if (desc.Width != size.x || desc.Height != size.y)
+      {
+         const std::unique_lock lock(state->mutex);
+         state->reactive.reset();
+         state->reactive_uav.reset();
+         state->transparency.reset();
+         state->transparency_uav.reset();
+         state->reactive_previous.reset();
+         state->reactive_previous_uav.reset();
+         desc = CD3D11_TEXTURE2D_DESC(DXGI_FORMAT_R8_UNORM, size.x, size.y, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+         const auto create_mask = [&](ID3D11Texture2D** texture)
+         {
+#if ENABLE_SR_BRIDGE
+            return SRBridge::CreateSharableTexture(native_device, desc, texture);
+#else
+            return native_device->CreateTexture2D(&desc, nullptr, texture);
+#endif
+         };
+         if (SUCCEEDED(create_mask(&state->reactive)))
+         {
+            native_device->CreateUnorderedAccessView(state->reactive.get(), nullptr, &state->reactive_uav);
+         }
+         if (SUCCEEDED(create_mask(&state->transparency)))
+         {
+            native_device->CreateUnorderedAccessView(state->transparency.get(), nullptr, &state->transparency_uav);
+         }
+         if (previous)
+         {
+            const CD3D11_TEXTURE2D_DESC previous_desc(DXGI_FORMAT_R32_FLOAT, size.x, size.y, 1, 1, D3D11_BIND_UNORDERED_ACCESS);
+            if (SUCCEEDED(native_device->CreateTexture2D(&previous_desc, nullptr, &state->reactive_previous)) &&
+                SUCCEEDED(native_device->CreateUnorderedAccessView(state->reactive_previous.get(), nullptr, &state->reactive_previous_uav)))
+            {
+               constexpr float zero[4] = {};
+               native_device_context->ClearUnorderedAccessViewFloat(state->reactive_previous_uav.get(), zero);
+            }
+         }
+      }
+      return state->reactive_uav && state->transparency_uav && (!previous || state->reactive_previous_uav);
+   }
+
    // The common half of a game's scene opening, once the game accepted the scene's targets: the scene's depth and size, last frame's
    // camera and objects rolled over (unless frames without a scene came between) and the jitter ("jitter_px", +y down) the whole scene
    // draws with, written to the jitter buffer. False if that failed: no jitter (the game resets what depends on it).
@@ -946,8 +1040,13 @@ namespace SceneMotionVectors
       // Alpha blended draws (SRC_ALPHA / INV_SRC_ALPHA) take their own motion vectors too, blended by their alpha: the particles are
       // such draws. Additive ones and the other blends keep what's behind them.
       const bool blended = state->alpha_blended;
-      if ((!state->blend_opaque && !blended) || (blended && Game::IsExcludedPixelShader(uint32_t(original_shader_hashes.pixel_shaders[0]))))
+      if (!state->blend_opaque && !blended)
          return Refuse(state, REJECT_BLEND);
+      if constexpr (requires { Game::IsExcludedPixelShader(0u); })
+      {
+         if (blended && Game::IsExcludedPixelShader(uint32_t(original_shader_hashes.pixel_shaders[0])))
+            return Refuse(state, REJECT_BLEND);
+      }
       // Known targets: checked, and the motion vector target built for them (the depth prepass' R32F targets are refused here)
       constexpr bool second_scene_color = []
       {

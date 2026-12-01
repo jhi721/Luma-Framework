@@ -1448,6 +1448,95 @@ struct SMAAT2xPasses
    ID3D11ShaderResourceView* velocity = nullptr;
 };
 
+// SMAA T2x's frames: SMAA's output of this frame and of the previous one, alternating by the frame index' parity, linear RGB with the
+// velocity length in alpha. The previous one is the history only if "frame", the last frame the resolve ran, was the frame before.
+// The game decides when T2x runs and binds the metrics (b1) the passes and the resolve read.
+struct SMAAT2xFrames
+{
+   com_ptr<ID3D11Texture2D> textures[2];
+   com_ptr<ID3D11RenderTargetView> rtvs[2];
+   com_ptr<ID3D11ShaderResourceView> srvs[2];
+   uint32_t frame = 0;
+
+   bool HasHistory(uint32_t frame_index) const
+   {
+      return textures[0] && frame + 1 == frame_index;
+   }
+
+   // The jitter phase of the frame about to draw: its index' parity if T2x is active and the frame before resolved, else -1 (no jitter)
+   int Phase(bool active, uint32_t frame_index) const
+   {
+      return ((active && HasHistory(frame_index)) ? int(frame_index & 1) : -1);
+   }
+
+   // A phase's projection jitter on both axes, in y down pixels: the sample offsets (0.25, 0.25) then (-0.25, -0.25), for "SMAA.hlsl"'s
+   // T2x subsample indices 1 and 2 (its table read with y up, docs/SMAA-Lab.md). The projection moves the other way.
+   static float JitterShift(int phase)
+   {
+      return (phase == 0 ? -0.25f : 0.25f);
+   }
+
+   // "SMAA.hlsl"'s subsample indices of a phase, 0 for a frame that didn't jitter (1x)
+   static float SubsampleIndices(int phase)
+   {
+      return (phase >= 0 ? float(phase + 1) : 0.f);
+   }
+
+   void Release()
+   {
+      for (int i = 0; i < 2; i++)
+      {
+         textures[i].reset();
+         rtvs[i].reset();
+         srvs[i].reset();
+      }
+   }
+
+   void ReleaseIfIdle(uint32_t frame_index, uint32_t idle_frames)
+   {
+      if (textures[0] && frame_index - frame > idle_frames)
+      {
+         Release();
+      }
+   }
+
+   // Both frames at "size" (RGBA16F), recreated on a size change, which drops the history ("history" false). False if they can't be.
+   bool Ensure(ID3D11Device* device, uint2 size, bool* history)
+   {
+      if (GetViewTextureSize(srvs[0].get()) == size)
+         return true;
+      *history = false;
+      Release();
+      const CD3D11_TEXTURE2D_DESC desc(DXGI_FORMAT_R16G16B16A16_FLOAT, size.x, size.y, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+      for (int i = 0; i < 2; i++)
+      {
+         if (FAILED(device->CreateTexture2D(&desc, nullptr, &textures[i])) || FAILED(device->CreateRenderTargetView(textures[i].get(), nullptr, &rtvs[i])) ||
+             FAILED(device->CreateShaderResourceView(textures[i].get(), nullptr, &srvs[i])))
+         {
+            Release();
+            return false;
+         }
+      }
+      return true;
+   }
+
+   // The temporal resolve of this frame's output into "rtv" ("blend": e.g. RGB only, to keep the target's alpha): t0 this frame, t1 the
+   // previous one or this one again without a history, t2 the velocity, s0 linear and s1 point. The output merger is unbound first:
+   // the motion vector target may still be bound, and its view would then read as null.
+   void Resolve(ID3D11DeviceContext* device_context, const DeviceData& device_data, ID3D11VertexShader* copy_vs, ID3D11PixelShader* resolve_ps, ID3D11ShaderResourceView* velocity,
+      ID3D11RenderTargetView* rtv, uint2 size, ID3D11BlendState* blend, bool history, uint32_t frame_index)
+   {
+      const int current = int(frame_index & 1);
+      device_context->OMSetRenderTargets(0, nullptr, nullptr);
+      ID3D11ShaderResourceView* const resolve_srvs[2] = {srvs[history ? (current ^ 1) : current].get(), velocity};
+      device_context->PSSetShaderResources(1, 2, resolve_srvs);
+      ID3D11SamplerState* const resolve_samplers[2] = {device_data.sampler_state_linear.get(), device_data.sampler_state_point.get()};
+      device_context->PSSetSamplers(0, 2, resolve_samplers);
+      DrawCustomPixelShader(device_context, device_data.default_depth_stencil_state.get(), blend, nullptr, copy_vs, resolve_ps, srvs[current].get(), rtv, size.x, size.y, false);
+      frame = frame_index;
+   }
+};
+
 // "cb_smaa_metrics" (optional) is bound to VS and PS b1, the slot the "Luma_SMAA_impl.hlsl" files declare their metrics cbuffer at.
 void DrawSMAA(ID3D11Device* device, ID3D11DeviceContext* device_context, DeviceData& device_data, ID3D11RenderTargetView* rtv, ID3D11ShaderResourceView* srv_color_tex, ID3D11ShaderResourceView* srv_color_tex_gamma, ID3D11ShaderResourceView* srv_predication_tex = nullptr, ID3D11Buffer* cb_smaa_metrics = nullptr, const SMAAT2xPasses* t2x = nullptr)
 {
