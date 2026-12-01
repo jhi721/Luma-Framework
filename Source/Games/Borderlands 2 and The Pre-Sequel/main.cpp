@@ -346,12 +346,7 @@ struct Borderlands2GameDeviceData final : public GameDeviceData
    // the resolve ran, as with "mv_jitter_allowed". The phase is chosen when the scene opens, -1 if it didn't jitter.
    bool t2x_active = false;
    int t2x_phase = -1;
-   // SMAA's output of this frame and of the previous one, alternating: linear RGB with the velocity length in alpha. The previous one
-   // is the history only if "t2x_frame", the last frame the resolve ran, was the frame before.
-   ComPtr<ID3D11Texture2D> t2x_frames[2];
-   ComPtr<ID3D11RenderTargetView> t2x_frame_rtvs[2];
-   ComPtr<ID3D11ShaderResourceView> t2x_frame_srvs[2];
-   uint32_t t2x_frame = 0;
+   SMAAT2xFrames t2x_frames;
    // Resource the tonemap renders to; on BL2 the HUD draws onto it afterwards. Used by Hide UI and the FXAA override.
    uint64_t ldr_buffer_handle = 0;
    // Set when the tonemap runs, cleared every Present: scopes Hide UI's alpha-blend skip to the post-tonemap
@@ -571,16 +566,6 @@ struct Borderlands2GameDeviceData final : public GameDeviceData
       tex_smaa_out.reset();
       tex_smaa_out_rtv.reset();
       tex_smaa_out_srv.reset();
-   }
-
-   void ReleaseT2xFrames()
-   {
-      for (int i = 0; i < 2; i++)
-      {
-         t2x_frames[i].reset();
-         t2x_frame_rtvs[i].reset();
-         t2x_frame_srvs[i].reset();
-      }
    }
 
    // The motion vector target and the device depth the fill writes, recreated at their next use
@@ -820,27 +805,14 @@ class Borderlands2 final : public Game
       auto* const t2x_resolve_ps = FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("BL2TPS SMAA T2x Resolve PS"));
       bool t2x = gd->t2x_active && gd->mv_filled && gd->mv_srv && t2x_weight_ps && t2x_blend_ps && t2x_resolve_ps && copy_vs && GetViewTextureSize(gd->mv_srv.get()) == uint2{w, h};
       const uint32_t frame_index = cb_luma_global_settings.FrameIndex;
-      const int t2x_current = int(frame_index & 1);
-      bool t2x_history = gd->t2x_frames[0] && gd->t2x_frame + 1 == frame_index;
-      if (t2x && GetViewTextureSize(gd->t2x_frame_srvs[0].get()) != uint2{w, h})
+      bool t2x_history = gd->t2x_frames.HasHistory(frame_index);
+      if (t2x)
       {
-         t2x_history = false;
-         gd->ReleaseT2xFrames();
-         for (int i = 0; i < 2; i++)
-         {
-            if (!CreateDefaultTex(native_device, w, h, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, std::addressof(gd->t2x_frames[i]), DXGI_FORMAT_R16G16B16A16_FLOAT) ||
-                FAILED(native_device->CreateRenderTargetView(gd->t2x_frames[i].get(), nullptr, gd->t2x_frame_rtvs[i].put())) ||
-                FAILED(native_device->CreateShaderResourceView(gd->t2x_frames[i].get(), nullptr, gd->t2x_frame_srvs[i].put())))
-            {
-               gd->ReleaseT2xFrames();
-               break;
-            }
-         }
-         t2x = gd->t2x_frames[0].get() != nullptr;
+         t2x = gd->t2x_frames.Ensure(native_device, uint2{w, h}, &t2x_history);
       }
 
       // b1: the metrics, the predication threshold scale and T2x's subsample indices for the jitter phase (see "OpenScene"), 0 for 1x
-      const float subsample_indices = ((t2x && gd->t2x_phase >= 0) ? float(gd->t2x_phase + 1) : 0.f);
+      const float subsample_indices = SMAAT2xFrames::SubsampleIndices(t2x ? gd->t2x_phase : -1);
       const float metrics[12] = {1.f / (float)w, 1.f / (float)h, (float)w, (float)h, (pred_ok ? 2.0f : 1.0f), 0.f, 0.f, 0.f, subsample_indices, subsample_indices, subsample_indices, 0.f};
       if (!PatchedDraws::WriteDynamicConstants(native_device, native_device_context, std::addressof(gd->cb_smaa_metrics), metrics, sizeof(metrics)))
          return;
@@ -849,7 +821,7 @@ class Borderlands2 final : public Game
       ID3D11RenderTargetView* const output_rtv = (do_sharpen ? gd->tex_smaa_out_rtv.get() : ldr_rtv);
       const SMAAT2xPasses t2x_passes = {.blending_weight_calculation_ps = t2x_weight_ps, .neighborhood_blending_ps = t2x_blend_ps, .velocity = gd->mv_srv.get()};
       DrawSMAA(native_device, native_device_context, device_data,
-         t2x ? gd->t2x_frame_rtvs[t2x_current].get() : output_rtv,
+         (t2x ? gd->t2x_frames.rtvs[frame_index & 1].get() : output_rtv),
          gd->srv_input_encoded.get() /*neighborhood blend (filtered in linear light)*/,
          gd->srv_input_encoded.get() /*edge detection (gamma 2.2)*/,
          pred_ok ? gd->srv_pred.get() : nullptr /*predication signal*/,
@@ -858,22 +830,13 @@ class Borderlands2 final : public Game
 
       if (t2x)
       {
-         // The resolve: t0 this frame, t1 the previous one or this one again without a history, t2 the motion vectors, s0 linear and
-         // s1 point, b1 the metrics (DrawSMAA restored the game's)
+         // The resolve reads the metrics at b1 too (DrawSMAA restored the game's)
          DrawStateStack<DrawStateStackType::FullGraphics> resolve_state;
          resolve_state.Cache(native_device_context, device_data.uav_max_count);
-         // The patched draws may leave the motion vector target bound, and its view would then read as null
-         native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
-         ID3D11ShaderResourceView* const resolve_srvs[2] = {gd->t2x_frame_srvs[t2x_history ? (t2x_current ^ 1) : t2x_current].get(), gd->mv_srv.get()};
-         native_device_context->PSSetShaderResources(1, 2, resolve_srvs);
-         ID3D11SamplerState* const resolve_samplers[2] = {device_data.sampler_state_linear.get(), device_data.sampler_state_point.get()};
-         native_device_context->PSSetSamplers(0, 2, resolve_samplers);
          ID3D11Buffer* const metrics_cb = gd->cb_smaa_metrics.get();
          native_device_context->PSSetConstantBuffers(1, 1, &metrics_cb);
-         DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr,
-            copy_vs, t2x_resolve_ps, gd->t2x_frame_srvs[t2x_current].get(), output_rtv, w, h, false);
+         gd->t2x_frames.Resolve(native_device_context, device_data, copy_vs, t2x_resolve_ps, gd->mv_srv.get(), output_rtv, uint2{w, h}, device_data.default_blend_state.get(), t2x_history, frame_index);
          resolve_state.Restore(native_device_context);
-         gd->t2x_frame = frame_index;
       }
 
       if (do_sharpen)
@@ -1216,12 +1179,11 @@ class Borderlands2 final : public Game
          sr_instance_data = nullptr;
       }
       gd.mv_jitter = ((((sr_instance_data && gd.mv_jitter_allowed) || g_mv_force_jitter) && GetPerfMotionVectorDraws() != 0) ? GetSRJitter(device_data, sr_instance_data) : std::array<float, 2>{});
-      // SMAA T2x: the sample offsets (0.25, 0.25) then (-0.25, -0.25) in y down pixels, for "SMAA.hlsl"'s T2x subsample indices 1 and
-      // 2. That is its table read with y up, which measured better (docs/SMAA-Lab.md). The projection moves the other way.
-      gd.t2x_phase = ((gd.t2x_active && gd.t2x_frames[0] && gd.t2x_frame + 1 == cb_luma_global_settings.FrameIndex && GetPerfMotionVectorDraws() != 0) ? int(cb_luma_global_settings.FrameIndex & 1) : -1);
+      // SMAA T2x: its two phase jitter instead (see "SMAAT2xFrames::JitterShift"), only with motion vector draws like the upscalers'
+      gd.t2x_phase = gd.t2x_frames.Phase(gd.t2x_active && GetPerfMotionVectorDraws() != 0, cb_luma_global_settings.FrameIndex);
       if (gd.t2x_phase >= 0)
       {
-         const float shift = (gd.t2x_phase == 0 ? -0.25f : 0.25f);
+         const float shift = SMAAT2xFrames::JitterShift(gd.t2x_phase);
          gd.mv_jitter = {shift, shift};
       }
       gd.mv_jitter_ndc = {gd.mv_jitter[0] * 2.f / device_data.output_resolution.x, gd.mv_jitter[1] * -2.f / device_data.output_resolution.y};
@@ -3082,7 +3044,7 @@ public:
       gd.t2x_active = g_smaa_enable && g_smaa_t2x && !gd.sr_active;
       if (t2x_was_active && !gd.t2x_active)
       {
-         gd.ReleaseT2xFrames();
+         gd.t2x_frames.Release();
          device_data.release_sr_resources = true;
       }
       gd.mv_active = IsSRActive(device_data) || g_mv_enable || gd.t2x_active;
@@ -3177,10 +3139,7 @@ public:
       {
          gd.ReleaseSMAAOutput();
       }
-      if (gd.t2x_frames[0] && cb_luma_global_settings.FrameIndex - gd.t2x_frame > smaa_idle_release_frames)
-      {
-         gd.ReleaseT2xFrames();
-      }
+      gd.t2x_frames.ReleaseIfIdle(cb_luma_global_settings.FrameIndex, smaa_idle_release_frames);
 #endif
 #if ENABLE_BLOOM
       // Luma bloom off (from the overlay or MCP): its chains go, and the mip 0 view kept for the tonemap with them
