@@ -1,21 +1,21 @@
 // Reference: https://github.com/iryoku/smaa
 
-// SMAA ULTRA + colour edge detection, ported from BL2/TPS and Witcher 2 (same dgVoodoo stack). ADDS antialiasing: the
-// game ships none. Injected after the gamma pass 0x17CE0932, before the HUD; Display Composition runs after. Edges are
-// detected on the GAMMA canvas, the neighborhood blend filters it in linear light (below) and re-encodes.
-// The predication mask comes from Luma_ME1_DepthExtract.
+// SMAA ULTRA with color edge detection, ported from BL2/TPS and Witcher 2 (the same dgVoodoo stack). The game ships no
+// antialiasing. Injected after the gamma pass 0x17CE0932, before the HUD, and Display Composition runs after. Edges are
+// detected on the gamma canvas, and the neighborhood blend filters it in linear light (below) and encodes it back. The
+// predication mask comes from "Luma_ME1_DepthExtract.hlsl".
 
-// "SMAA_T2X" 1 is SMAA T2x (main.cpp's "ME1 SMAA T2x" passes, on the upscalers' motion vectors), Mirror's Edge's. The scene jitters
-// by a quarter pixel diagonally in two phases. The blending weights take the phase's area texture subsamples, the neighborhood blend
-// stays in linear light with the velocity length in alpha, and the resolve blends it with the previous frame reprojected by the
-// motion vectors. The output hook below runs at the resolve.
+// "SMAA_T2X" 1 is Mirror's Edge's SMAA T2x (main.cpp's "ME1 SMAA T2x" passes, on the upscalers' motion vectors). The
+// scene jitters by a quarter pixel diagonally in two phases. The blending weights take the phase's area texture
+// subsamples, the neighborhood blend stays in linear light with the velocity length in alpha, and the resolve blends it
+// with the previous frame reprojected by the motion vectors. The output hook below runs at the resolve.
 #ifndef SMAA_T2X
 #define SMAA_T2X 0
 #endif
 
 #include "Includes/Common.hlsl"
 
-// Filled by the mod each frame (see main.cpp RunPostFinalGradeSMAA)
+// Written every frame by "RunPostFinalGradeSMAA" (main.cpp)
 cbuffer SmaaMetricsCB : register(b1)
 {
    CB::SmaaMetrics smaa_metrics;
@@ -32,24 +32,23 @@ cbuffer SmaaMetricsCB : register(b1)
 #define SMAA_PRESET_ULTRA
 #define SMAA_PREDICATION       1
 #define SMAA_PREDICATION_SCALE smaa_metrics.predication.x
-// Predication is live (CS mask, SCALE 2.0), so both values below are load-bearing: flat = SCALE * SMAA_THRESHOLD =
-// 0.10, silhouette = x (1-STRENGTH) = 0.05 (ULTRA base). SMAA_PREDICATION_THRESHOLD 0.5 is scale-free; tune the CS.
+// Predication is live (the CS mask, SCALE 2), so both values below matter: flat areas get SCALE * SMAA_THRESHOLD = 0.10,
+// silhouettes that times (1 - STRENGTH) = 0.05, the ULTRA base. "SMAA_PREDICATION_THRESHOLD" 0.5 is scale free, so tune
+// the CS instead.
 #define SMAA_PREDICATION_STRENGTH  0.5
 #define SMAA_PREDICATION_THRESHOLD 0.5
 #define SMAAGather(tex, coord)     tex.Gather(LinearSampler, coord, 0)
 
-// The predication signal above is a one-sided edge-ness; morphological edge suppression in place of the local contrast
-// adaptation (both in SMAA_Passes.hlsl / SMAA.hlsl). main.cpp also sets SMAA_SMOOTH_U_SHAPES 0.
+// The predication signal is a one-sided edge-ness, and morphological edge suppression replaces the local contrast
+// adaptation (see "SMAA.hlsl"). main.cpp also sets "SMAA_SMOOTH_U_SHAPES" 0.
 #define SMAA_PREDICATION_EDGENESS           1
 #define SMAA_MORPHOLOGICAL_EDGE_SUPPRESSION 1
 
-// SMAAEdgeDetection
-// tex0 = colorTexGamma (gamma-encoded graded canvas)
-// tex1 = predicationTex (edge-ness in [0,1]; null fallback -> reads 0, scale 1.0 = plain ULTRA threshold)
+// SMAAEdgeDetection: tex0 is the gamma encoded graded canvas, tex1 the predication edge-ness in [0,1] (a null texture
+// reads 0, with a scale of 1 for the plain ULTRA threshold).
 
-// SMAANeighborhoodBlending
-// tex0 = colorTex (the same snapshot, filtered in linear light), tex1 = blendTex. Re-encode to the canvas' gamma. Alpha is 1, as the
-// gamma pass writes it, never T2x's velocity length.
+// SMAANeighborhoodBlending: tex0 is the same snapshot, filtered in linear light, tex1 the blend weights. The output is
+// encoded back to the canvas' gamma, with alpha 1 as the gamma pass writes it, never T2x's velocity length.
 #define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR         1
 #define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color = float4(linear_to_gamma(color.rgb, GCT_MIRROR), 1.0);
 
