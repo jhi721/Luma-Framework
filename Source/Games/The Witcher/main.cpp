@@ -131,24 +131,10 @@ struct TheWitcherGameDeviceData final : public GameDeviceData
    com_ptr<ID3D11ShaderResourceView> sr_output_srv;
 
    // SMAA T2x (see "DrawSMAAOnScene"), set at present for the whole frame like "sr_active". The scene jitters only after a frame
-   // that resolved ("t2x_phase", -1 for none). Each frame's antialiased scene in linear light, by frame parity: the other one is
-   // the history only if "t2x_frame", the last frame the resolve ran, was the frame before.
+   // that resolved ("t2x_phase", -1 for none).
    bool t2x_active = false;
    int t2x_phase = -1;
-   com_ptr<ID3D11Texture2D> t2x_frames[2];
-   com_ptr<ID3D11RenderTargetView> t2x_frame_rtvs[2];
-   com_ptr<ID3D11ShaderResourceView> t2x_frame_srvs[2];
-   uint32_t t2x_frame = 0;
-
-   void ReleaseT2xFrames()
-   {
-      for (int i = 0; i < 2; i++)
-      {
-         t2x_frames[i].reset();
-         t2x_frame_rtvs[i].reset();
-         t2x_frame_srvs[i].reset();
-      }
-   }
+   SMAAT2xFrames t2x_frames;
 
    std::atomic<bool> mv_active = false; // Motion vectors and jitter this frame: an upscaler, SMAA T2x or the DEV toggle (set at present)
    bool scene_active = false;           // The scene's start and end are tracked this frame: motion vectors, or SMAA (set at present)
@@ -538,12 +524,11 @@ class TheWitcherGame final : public Game
       if (sr_instance_data && !sr_implementations[device_data.sr_type]->IsReady(sr_instance_data))
          sr_instance_data = nullptr;
       gd.mv_jitter = ((sr_instance_data || g_mv_force_jitter) ? GetSRJitter(device_data, sr_instance_data) : std::array<float, 2>{});
-      // SMAA T2x: the sample offsets (0.25, 0.25) then (-0.25, -0.25) in y down pixels, for "SMAA.hlsl"'s T2x subsample indices 1 and
-      // 2 (Mirror's Edge's, docs/SMAA-Lab.md). Only after a resolved frame: the first one has no history to blend with.
-      gd.t2x_phase = ((gd.t2x_active && gd.t2x_frames[0] && gd.t2x_frame + 1 == cb_luma_global_settings.FrameIndex) ? int(cb_luma_global_settings.FrameIndex & 1) : -1);
+      // SMAA T2x: its two phase jitter instead (see "SMAAT2xFrames::JitterShift")
+      gd.t2x_phase = gd.t2x_frames.Phase(gd.t2x_active, cb_luma_global_settings.FrameIndex);
       if (gd.t2x_phase >= 0)
       {
-         const float shift = (gd.t2x_phase == 0 ? -0.25f : 0.25f);
+         const float shift = SMAAT2xFrames::JitterShift(gd.t2x_phase);
          gd.mv_jitter = {shift, shift};
       }
       gd.mv_jitter_ndc = {gd.mv_jitter[0] * 2.f / device_data.output_resolution.x, gd.mv_jitter[1] * -2.f / device_data.output_resolution.y};
@@ -1023,27 +1008,14 @@ class TheWitcherGame final : public Game
       auto* const t2x_resolve_ps = FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("Witcher SMAA T2x Resolve PS"));
       bool t2x = gd.t2x_active && velocity_filled && gd.mv_srv && gd.sr_rgb_blend_state && t2x_weight_ps && t2x_blend_ps && t2x_resolve_ps && copy_vs && GetViewTextureSize(gd.mv_srv.get()) == size;
       const uint32_t frame_index = cb_luma_global_settings.FrameIndex;
-      const int t2x_current = int(frame_index & 1);
-      bool t2x_history = gd.t2x_frames[0] && gd.t2x_frame + 1 == frame_index;
-      if (t2x && GetViewTextureSize(gd.t2x_frame_srvs[0].get()) != size)
+      bool t2x_history = gd.t2x_frames.HasHistory(frame_index);
+      if (t2x)
       {
-         t2x_history = false;
-         gd.ReleaseT2xFrames();
-         const CD3D11_TEXTURE2D_DESC desc(DXGI_FORMAT_R16G16B16A16_FLOAT, size.x, size.y, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
-         for (int i = 0; i < 2; i++)
-         {
-            if (FAILED(native_device->CreateTexture2D(&desc, nullptr, &gd.t2x_frames[i])) || FAILED(native_device->CreateRenderTargetView(gd.t2x_frames[i].get(), nullptr, &gd.t2x_frame_rtvs[i])) ||
-                FAILED(native_device->CreateShaderResourceView(gd.t2x_frames[i].get(), nullptr, &gd.t2x_frame_srvs[i])))
-            {
-               gd.ReleaseT2xFrames();
-               break;
-            }
-         }
-         t2x = gd.t2x_frames[0] != nullptr;
+         t2x = gd.t2x_frames.Ensure(native_device, size, &t2x_history);
       }
 
       // b1: the metrics, the predication threshold scale and T2x's subsample indices for the jitter phase (see "OpenScene"), 0 for 1x
-      const float subsample_indices = ((t2x && gd.t2x_phase >= 0) ? float(gd.t2x_phase + 1) : 0.f);
+      const float subsample_indices = SMAAT2xFrames::SubsampleIndices(t2x ? gd.t2x_phase : -1);
       const float metrics[12] = {1.f / float(size.x), 1.f / float(size.y), float(size.x), float(size.y), predication ? 2.f : 1.f, 0.f, 0.f, 0.f, subsample_indices, subsample_indices, subsample_indices, 0.f};
       if (!PatchedDraws::WriteDynamicConstants(native_device, native_device_context, std::addressof(gd.smaa_metrics_buffer), metrics, sizeof(metrics)))
          return false;
@@ -1082,22 +1054,14 @@ class TheWitcherGame final : public Game
 
       // Writing the scene is safe: the chain samples the snapshot, never the scene itself
       const SMAAT2xPasses t2x_passes = {.blending_weight_calculation_ps = t2x_weight_ps, .neighborhood_blending_ps = t2x_blend_ps, .velocity = gd.mv_srv.get()};
-      DrawSMAA(native_device, native_device_context, device_data, t2x ? gd.t2x_frame_rtvs[t2x_current].get() : gd.mv_scene_rtv.get(), gd.smaa_input_srv.get(), gd.smaa_input_srv.get(),
+      DrawSMAA(native_device, native_device_context, device_data, (t2x ? gd.t2x_frames.rtvs[frame_index & 1].get() : gd.mv_scene_rtv.get()), gd.smaa_input_srv.get(), gd.smaa_input_srv.get(),
          predication ? gd.smaa_predication_srv.get() : nullptr, gd.smaa_metrics_buffer.get(), t2x ? &t2x_passes : nullptr);
       if (t2x)
       {
-         // The resolve: t0 this frame, t1 the previous one or this one again without a history, t2 the motion vectors, s0 linear and
-         // s1 point, b1 the metrics. The caller restores the state.
-         native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
-         ID3D11ShaderResourceView* const resolve_srvs[2] = {gd.t2x_frame_srvs[t2x_history ? (t2x_current ^ 1) : t2x_current].get(), gd.mv_srv.get()};
-         native_device_context->PSSetShaderResources(1, 2, resolve_srvs);
-         ID3D11SamplerState* const resolve_samplers[2] = {device_data.sampler_state_linear.get(), device_data.sampler_state_point.get()};
-         native_device_context->PSSetSamplers(0, 2, resolve_samplers);
+         // The resolve reads the metrics at b1 too. The caller restores the state.
          ID3D11Buffer* const metrics_buffer = gd.smaa_metrics_buffer.get();
          native_device_context->PSSetConstantBuffers(1, 1, &metrics_buffer);
-         DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), gd.sr_rgb_blend_state.get(), nullptr, copy_vs, t2x_resolve_ps, gd.t2x_frame_srvs[t2x_current].get(),
-            gd.mv_scene_rtv.get(), size.x, size.y, false);
-         gd.t2x_frame = frame_index;
+         gd.t2x_frames.Resolve(native_device_context, device_data, copy_vs, t2x_resolve_ps, gd.mv_srv.get(), gd.mv_scene_rtv.get(), size, gd.sr_rgb_blend_state.get(), t2x_history, frame_index);
       }
       return true;
    }
@@ -1458,11 +1422,10 @@ public:
       gd.t2x_active = g_smaa_enable && g_smaa_t2x && !gd.sr_active;
       if (t2x_was_active && !gd.t2x_active)
       {
-         gd.ReleaseT2xFrames();
+         gd.t2x_frames.Release();
          device_data.release_sr_resources = true;
       }
-      if (gd.t2x_frames[0] && cb_luma_global_settings.FrameIndex - gd.t2x_frame > smaa_idle_release_frames)
-         gd.ReleaseT2xFrames();
+      gd.t2x_frames.ReleaseIfIdle(cb_luma_global_settings.FrameIndex, smaa_idle_release_frames);
       const bool mv_active = IsSRActive(device_data) || gd.t2x_active || g_mv_enable;
       // The uploads the buffer hooks missed while motion vectors were off make every earlier copy stale
       if (!gd.mv_active.exchange(mv_active) && mv_active)
