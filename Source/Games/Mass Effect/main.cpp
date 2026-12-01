@@ -1,23 +1,23 @@
-// Mass Effect (2007) Luma HDR mod (UE3 2007, 32-bit, DX9 -> D3D11 via dgVoodoo2), cloned from the MoH Airborne port;
-// hashes are dgVoodoo-translated, 2.87.3 and 2.81.3 keyed. No depth SRV and no motion vectors of its own: the upscalers' are
-// built by patched shaders (see MotionVectorPatches.h).
+// Mass Effect (2007) Luma HDR mod. UE3, 32-bit, D3D9 run as D3D11 through dgVoodoo2, cloned from the Medal of Honor Airborne port.
+// Every hash is a dgVoodoo translation, keyed for 2.87.x (ps_5_0) and 2.81.3 (ps_4_0). The game has no depth SRV and no motion
+// vectors of its own: the upscalers' are built by patched shaders (see "MotionVectorPatches.h").
 
-// No auto-debugger MessageBox: invisible under borderless and it blocks the loader (ReShade error 1114, as BL2/TW2).
+// No auto-debugger MessageBox: it's invisible under borderless and blocks the loader (ReShade error 1114), as in BL2 and TW2.
 #define DISABLE_AUTO_DEBUGGER 1
 
 #define GAME_MASS_EFFECT 1
 
 #define GEOMETRY_SHADER_SUPPORT 0
-// Core's "SceneMotionVectors" patches the scene's shaders from the bytecode they were created with
+// The UI clamp ("PatchShaderBytecodeSync") and Core's "SceneMotionVectors" patch shaders from their creation bytecode
 #define LUMA_PATCH_BYTECODE_SYNC 1
 // The game ships no AA at all (no option, no post AA pass, sampleCount 1), so SMAA adds rather than replaces.
 #define ENABLE_SMAA 1
-// SMAA's area texture without the U-shape smoothing (see Luma_SMAA_impl.hlsl)
+// SMAA's area texture without the U-shape smoothing (see "SMAA_AreaTex_SharpU.h")
 #define SMAA_SMOOTH_U_SHAPES 0
 #define ENABLE_RCAS 1
 // Replaces the game's quarter-res bright-pass glow, which the replaced gather then stops writing.
 #define ENABLE_BLOOM 1
-// Outside DEVELOPMENT only this define makes original_draw_dispatch_func non-null; without it the callback never fires.
+// Outside DEVELOPMENT only this define makes "original_draw_dispatch_func" non-null; without it the callback never fires.
 #define ENABLE_POST_DRAW_DISPATCH_CALLBACK 1
 // The motion vector draw key reads the draw's arguments ("last_draw_dispatch_data")
 #define ENABLE_DRAW_DISPATCH_DATA_CACHE 1
@@ -32,7 +32,7 @@
 #include <unordered_set>
 
 // Both replaced, separate register maps. The gamma correction pass ends every frame; the uber runs first when it
-// runs at all - the engine skips it in elevators and some loading scenes, which b12 UberRanThisFrame reports.
+// runs at all. The engine skips it in elevators and some loading scenes, which b12 "UberRanThisFrame" reports.
 static constexpr uint32_t kUberPostHash = 0xAC8341E0;        // HDR grade -> fp16 intermediate
 static constexpr uint32_t kGammaCorrectionHash = 0x17CE0932; // canvas encode, the FINAL pass
 // Engine copy scene B -> A. Not replaced; its gamma row measured 1.0 (a non-1 exponent would move the encode here).
@@ -56,9 +56,9 @@ static constexpr uint32_t kDofBloomGather4Hash_v281 = 0xAA369C00;
 static constexpr uint32_t kDofBloomBlendHash_v281 = 0x63B94FF3;
 static constexpr uint32_t kBloomFilterHash_v281 = 0x464E33BB;
 
-// DLAA / FSR Native AA: the scene's first post passes, which end a motion vector frame (the upscaler runs right before). The
-// BioSceneEffect material and its Render_Style variants, else motion blur, normally come first; the others end uber-less or
-// effect-less chains. Not the copy, a generic blit.
+// The scene's first post passes, which end the motion vector frame (the upscaler runs right before them). The BioSceneEffect
+// material and its Render_Style variants, else motion blur, normally come first; the others end uber-less or effect-less
+// chains. The copy is a generic blit, so it's not one.
 static constexpr uint32_t kScenePostHashes[] = {
    0xA640835C, // BioSceneEffect material
    0x79B4213D, // ... 2.81.3
@@ -92,8 +92,8 @@ const std::unordered_set<uint32_t> ui_saturated_pixel_shaders = {0x05AB8BFB, 0x7
 // previous frame vc4.
 using SceneMotionVectors::PixelShaderPatch;
 #if DEVELOPMENT
-static float g_sr_reactive_scale = 1.f;      // FSR reactive mask: the alpha blended draws' reactivity, scaled (AMD's default 1)
-static float g_sr_reactive_threshold = 0.5f; // Under it 0, over it 0.9 (AMD's 0.2; 0.5 tuned in game: lower shakes static glows); 0: the scaled reactivity, capped at 0.9
+static float g_sr_reactive_scale = 1.f;      // FSR reactive mask: the additive draws' reactivity, scaled (AMD's default 1)
+static float g_sr_reactive_threshold = 0.5f; // The alpha blended draws': under it 0, over it 0.9 (AMD's 0.2)
 static bool g_mv_enable = false;
 static bool g_mv_debug_view = false;
 static bool g_mv_force_jitter = false;   // The projection jitter without an upscaler
@@ -126,7 +126,7 @@ static float g_smaa_pred_tolerance = 0.02f; // a fraction of view depth
 // RCAS on the SMAA or upscaler output, opt-in (BL2/TW2); 0 = off (see "tex_smaa_out").
 static float g_rcas_sharpness = 0.f;
 #if DEVELOPMENT
-// Calibration aid: predication's effect is the ABSENCE of smearing, which the eye misjudges - judge the mask instead.
+// Calibration aid: predication's effect is the ABSENCE of smearing, which the eye misjudges, so judge the mask instead.
 static bool g_smaa_pred_debug = false;   // show the predication mask instead of the antialiased frame
 static bool g_smaa_pred_measure = false; // one-shot: log the mask's coverage above 0.5 and percentiles
 #endif
@@ -139,7 +139,7 @@ static bool g_luma_bloom_enable = true;
 struct MassEffectGameDeviceData final : public GameDeviceData
 {
    bool uber_ran_this_frame = false; // bloom injected, scene captured
-   // "Canvas captured, SMAA done" is core's device_data.has_drawn_main_post_processing, set at the final pass.
+   // "Canvas captured, SMAA done" is Core's "has_drawn_main_post_processing", set at the final pass.
    // An unkeyed dgVoodoo build fails SILENTLY (format upgrades still fire, replacements don't); reported after warmup.
    bool ever_matched_final_pass = false;
    uint32_t frames_presented = 0;
@@ -215,7 +215,7 @@ struct MassEffectGameDeviceData final : public GameDeviceData
 #endif
 
 #if ENABLE_SMAA
-   // ---- SMAA (TW2/BL2 shape, see RunPostFinalGradeSMAA) ----
+   // ---- SMAA (TW2/BL2 shape, see "RunPostFinalGradeSMAA") ----
    // Canvas size every resource below was created for. A change releases them all at once; each is then recreated on
    // first use, so no resource tracks a size of its own.
    uint32_t smaa_w = 0, smaa_h = 0;
@@ -282,7 +282,7 @@ class MassEffect final : public Game
       return ContainsPixelShader(hashes, kUberPostHash, kUberPostHash_v281);
    }
 
-   // The last colour pass before the HUD: it writes the canvas, so the capture, Hide UI and SMAA all key on it.
+   // The last color pass before the HUD: it writes the canvas, so the capture, Hide UI and SMAA all key on it.
    static bool IsFinalColorPass(const ShaderHashesList<OneShaderPerPipeline>& hashes)
    {
       return ContainsPixelShader(hashes, kGammaCorrectionHash, kGammaCorrectionHash_v281);
@@ -373,7 +373,7 @@ class MassEffect final : public Game
       }
 
       if (ring.advanced_this_frame)
-         return false; // see DeferredCBRing::advanced_this_frame
+         return false; // see "DeferredCBRing::advanced_this_frame"
 
       constexpr uint32_t kSlots = MassEffectGameDeviceData::DeferredCBRing::kSlots;
       native_device_context->CopyResource(ring.staging[ring.writes % kSlots].get(), cb);
@@ -408,7 +408,7 @@ class MassEffect final : public Game
       }
    }
 
-   // The resource behind bound RTV 0. Identifies the canvas and tests later draws against it; Hide UI needs it to ship.
+   // The resource behind bound RTV 0, which Hide UI tests against the canvas.
    static ComPtr<ID3D11Resource> GetBoundRenderTargetResource(ID3D11DeviceContext* native_device_context)
    {
       ComPtr<ID3D11Resource> res;
@@ -522,7 +522,8 @@ class MassEffect final : public Game
       static constexpr auto cameras = MotionVectorPatches::cameras;
       static constexpr auto tie_break_rows = MotionVectorPatches::tie_break_rows;
       static constexpr auto frame_camera = MotionVectorPatches::frame_camera;
-      static constexpr const char* patch_names[size_t(PixelShaderPatch::COUNT)] = {"MV PS", "MV PS (mask)", "MV PS (mask)", "MV PS (blended)", "", "", "", ""};
+      static constexpr const char* patch_names[size_t(PixelShaderPatch::COUNT)] = {"MV PS", "MV PS (mask)", "MV PS (mask)", "MV PS (blended)", "MV PS (blended, mask)", "", "", ""};
+      static constexpr PixelShaderPatch blended_mask_patch = PixelShaderPatch::GAME_0;
 
       // The fp16 scene, single sample, with a shader resource view (the fill and the upscaler read it). Filtered by the resource, not
       // the view (dgVoodoo binds single-slice array views).
@@ -543,6 +544,12 @@ class MassEffect final : public Game
          return g_sr_reactive_enable && IsSRActive(device_data) && (device_data.sr_type == SR::Type::FSR || device_data.sr_type == SR::Type::LumaTAA);
       }
 
+      // The unmatched alpha blended draws (particles, fountain spray: their vertices are rewritten every frame) have the camera motion
+      // only, not their own: they also write the reactive mask
+      static bool MaskUnmatchedBlended(DeviceData& device_data)
+      {
+         return ReactiveMaskUsed(device_data);
+      }
       static bool CanFill(DeviceData& device_data)
       {
          return HasShaders(device_data.native_compute_shaders, CompileTimeStringHash("ME1 Motion Vector Fill CS"));
@@ -567,6 +574,8 @@ class MassEffect final : public Game
                (patch == PixelShaderPatch::MASK_ADDITIVE ? MotionVectorPatch::ReactiveMode::ADDITIVE : MotionVectorPatch::ReactiveMode::ALPHA), error);
          case PixelShaderPatch::BLENDED:
             return MotionVectorPatch::PatchPixelShaderReactive(code, code_size, MotionVectorPatches::layout, UINT32_MAX, MotionVectorPatch::ReactiveMode::ALPHA_MOTION_VECTORS, error);
+         case blended_mask_patch:
+            return MotionVectorPatch::PatchPixelShaderReactive(code, code_size, MotionVectorPatches::layout, MotionVectorPatches::reactive_slot, MotionVectorPatch::ReactiveMode::ALPHA_MOTION_VECTORS, error);
          }
          return {};
       }
@@ -783,7 +792,8 @@ class MassEffect final : public Game
       native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
       ID3D11Buffer* const buffer = gd.mv.fill_buffer.get();
       ID3D11ShaderResourceView* const srvs[2] = {gd.mv_scene_srv.get(), (write_reactive ? gd.mv.reactive_target_srv.get() : nullptr)};
-      ID3D11UnorderedAccessView* const uavs[4] = {gd.mv.uav.get(), gd.mv.device_depth_uav.get(), (write_reactive ? gd.mv.reactive_uav.get() : nullptr), (write_reactive ? gd.mv.transparency_uav.get() : nullptr)};
+      ID3D11UnorderedAccessView* const uavs[5] = {gd.mv.uav.get(), gd.mv.device_depth_uav.get(), (write_reactive ? gd.mv.reactive_uav.get() : nullptr), (write_reactive ? gd.mv.transparency_uav.get() : nullptr),
+         (write_reactive ? gd.mv.reactive_previous_uav.get() : nullptr)};
       native_device_context->CSSetConstantBuffers(0, 1, &buffer);
       native_device_context->CSSetShaderResources(0, UINT(std::size(srvs)), srvs);
       native_device_context->CSSetUnorderedAccessViews(0, UINT(std::size(uavs)), uavs, nullptr);
@@ -815,7 +825,7 @@ class MassEffect final : public Game
       // The reactive and transparency & composition masks, written by the fill from what the alpha blended draws wrote
       const bool reactive = MotionVectorGame::ReactiveMaskUsed(device_data) && gd.mv.reactive_target_srv;
       const uint2 output_size = {uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y)};
-      const bool write_reactive = reactive && SceneMotionVectors::EnsureReactiveMasks(&gd.mv, native_device, native_device_context, output_size, /*previous*/ false);
+      const bool write_reactive = reactive && SceneMotionVectors::EnsureReactiveMasks(&gd.mv, native_device, native_device_context, output_size, /*previous*/ true);
       const bool filled = std::exchange(gd.mv.fill_pending, false) && FillMotionVectors(native_device, native_device_context, device_data, write_reactive);
       // The upscaler's depth comes from the fill
       if (IsSRActive(device_data) && filled)
@@ -871,7 +881,8 @@ public:
       auto& gs = cb_luma_global_settings.GameSettings; // The settings sliders' ranges
       Mcp::RegisterValues({{"grade.exposure", &gs.Exposure, 0.f, 2.f}, {"grade.contrast", &gs.Contrast, 0.f, 2.f}, {"grade.saturation", &gs.Saturation, 0.f, 2.f},
          {"grade.highlights_desaturation", &gs.HighlightsDesaturation, 0.f, 1.f}, {"bloom.intensity", &gs.BloomIntensity, 0.f, 2.f}, {"bloom.threshold", &gs.BloomThreshold, 0.f, 4.f},
-         {"video.auto_hdr_enable", &gs.VideoAutoHDREnable, 0.f, 1.f}, {"video.auto_hdr_boost", &gs.VideoAutoHDRBoost, 0.f, 1.f}, {"dithering", &gs.Dithering, 0.f, 1.f}});
+         {"video.auto_hdr_enable", &gs.VideoAutoHDREnable, 0.f, 1.f}, {"video.auto_hdr_boost", &gs.VideoAutoHDRBoost, 0.f, 1.f}, {"dithering", &gs.Dithering, 0.f, 1.f},
+         {"vignette.intensity", &gs.VignetteIntensity, 0.f, 1.f}});
       Mcp::RegisterShaderTags("uber", std::array{kUberPostHash, kUberPostHash_v281});
       Mcp::RegisterShaderTags("copy", std::array{kCopyPassHash, kCopyPassHash_v281});
       Mcp::RegisterShaderTags("gamma", std::array{kGammaCorrectionHash, kGammaCorrectionHash_v281});
@@ -968,6 +979,7 @@ public:
       default_luma_global_game_settings.DisplayGammaInverse = 0.625f;
       // Until the gather reports: the value measured on the Citadel.
       default_luma_global_game_settings.BloomScaleLive = 0.1f;
+      default_luma_global_game_settings.VignetteIntensity = 1.f;
       cb_luma_global_settings.GameSettings = default_luma_global_game_settings;
    }
 
@@ -1198,7 +1210,7 @@ public:
 
       const bool is_immediate = native_device_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
 
-      // Hide HUD: cancel post-final draws targeting the same canvas - the render-target test is the load-bearing half.
+      // Hide UI: cancel the draws into the canvas after the final pass. The render target test is the load-bearing half.
       // An original PS hash (not UINT64_MAX) is what separates a game draw (replaced or not) from one of Luma's own injected passes.
       if (g_hide_ui && is_immediate && (!is_custom_pass || original_shader_hashes.pixel_shaders[0] != UINT64_MAX) && device_data.has_drawn_main_post_processing && gd.canvas_res)
       {
@@ -1563,6 +1575,7 @@ public:
       reshade::get_config_value(nullptr, NAME, "Dithering", cb_luma_global_settings.GameSettings.Dithering);
       reshade::get_config_value(nullptr, NAME, "VideoAutoHDREnable", cb_luma_global_settings.GameSettings.VideoAutoHDREnable);
       reshade::get_config_value(nullptr, NAME, "VideoAutoHDRBoost", cb_luma_global_settings.GameSettings.VideoAutoHDRBoost);
+      reshade::get_config_value(nullptr, NAME, "VignetteIntensity", cb_luma_global_settings.GameSettings.VignetteIntensity);
 #if ENABLE_SMAA
       reshade::get_config_value(nullptr, NAME, "SMAAEnable", g_smaa_enable);
       reshade::get_config_value(nullptr, NAME, "SMAAT2x", g_smaa_t2x);
@@ -1601,32 +1614,8 @@ public:
       }
       if (g_smaa_enable || sr_active)
       {
-         DrawSettingSlider("RCAS Sharpness", "RCASSharpness", &g_rcas_sharpness, 0.f, 0.f, 1.f, "Sharpening applied on top of SMAA or DLSS/FSR (0 = off).");
+         DrawSettingSlider("RCAS Sharpness", "RCASSharpness", &g_rcas_sharpness, 0.f, 0.f, 1.f, "Sharpening applied on top of anti-aliasing (0 = off).");
       }
-#endif
-
-#if DEVELOPMENT
-      ImGui::SeparatorText("Motion Vectors (DLSS/FSR)");
-      ImGui::Checkbox("MV Enable", &g_mv_enable);
-      if (ImGui::IsItemHovered())
-         ImGui::SetTooltip("Draws the scene with the motion vector shaders without an upscaler: camera and object motion (each draw finds its own\nprevious frame vc4). The image must not change; the debug view is black with a static camera and lights up only\nwhat moves. ReShade.log: patched/refused shaders. Not saved.");
-      ImGui::Checkbox("MV Force Jitter", &g_mv_force_jitter);
-      if (ImGui::IsItemHovered())
-         ImGui::SetTooltip("Jitters the scene (Halton 2/3, 8 phases) without an upscaler, with MV Enable. The image shakes by a subpixel; nothing\nmay flicker or lose pixels, and the debug view stays black with a static camera. Not saved.");
-      ImGui::Checkbox("MV Disable Jitter", &g_mv_disable_jitter);
-      if (ImGui::IsItemHovered())
-         ImGui::SetTooltip("No projection jitter under the upscaler (it gets zero jitter): isolates artifacts that come from the jitter. Not saved.");
-      ImGui::Checkbox("FSR Reactive Mask", &g_sr_reactive_enable);
-      if (ImGui::IsItemHovered())
-         ImGui::SetTooltip("Marks the pixels alpha blended draws drew, so FSR trusts their history less: all of them as reactive (over the\nthreshold), the non-additive ones (smoke, glass, water) also as transparency & composition. Not saved.");
-      ImGui::SliderFloat("FSR Reactive Scale", &g_sr_reactive_scale, 0.f, 4.f);
-      ImGui::SliderFloat("FSR Reactive Threshold", &g_sr_reactive_threshold, 0.f, 1.f);
-      if (ImGui::IsItemHovered())
-         ImGui::SetTooltip("Scaled reactivity under it is 0, over it 0.9 (AMD's binary mask; AMD 0.2, default 0.5: lower makes static glows shake). 0: the scaled reactivity itself.");
-      ImGui::Checkbox("FSR Reactive Debug View", &g_sr_reactive_debug_view);
-      ImGui::Checkbox("MV Debug View", &g_mv_debug_view);
-      if (ImGui::IsItemHovered())
-         ImGui::SetTooltip("Shows the motion vector target (absolute, in pixels) through Core's debug draw.");
 #endif
 
       // --- Grade (read in Luma_ME1_Tonemap.hlsl; which fields reach the vanilla SDR path: see "LumaGameSettings") ---
@@ -1658,6 +1647,7 @@ public:
 #endif // ENABLE_BLOOM
 
       ImGui::SeparatorText("Effects");
+      DrawSettingSlider("Vignette Intensity", "VignetteIntensity", &gs.VignetteIntensity, gs_def.VignetteIntensity, 0.f, 1.f, "Scales the game's vignette darkening (1 = vanilla, 0 = none).");
       // Read in Video_0x1A82565B.ps_5_0.hlsl. Inert in SDR: peak == paper white makes PumboAutoHDR an identity.
       DrawSettingCheckbox("Video AutoHDR", "VideoAutoHDREnable", &gs.VideoAutoHDREnable, gs_def.VideoAutoHDREnable, "Adds HDR highlights to pre-rendered videos (HDR only).");
 
@@ -1671,6 +1661,32 @@ public:
       ImGui::Checkbox("Hide Gameplay UI", &g_hide_ui);
       if (ImGui::IsItemHovered())
          ImGui::SetTooltip("Disables the in-game UI.");
+
+#if DEVELOPMENT
+      ImGui::SeparatorText("Motion Vectors (DLSS/FSR)");
+      ImGui::Checkbox("MV Enable", &g_mv_enable);
+      if (ImGui::IsItemHovered())
+         ImGui::SetTooltip("Draws the scene with the motion vector shaders without an upscaler: camera and object motion (each draw finds its own\nprevious frame vc4). The image must not change; the debug view is black with a static camera and lights up only\nwhat moves. ReShade.log: patched/refused shaders. Not saved.");
+      ImGui::Checkbox("MV Force Jitter", &g_mv_force_jitter);
+      if (ImGui::IsItemHovered())
+         ImGui::SetTooltip("Jitters the scene (Halton 2/3, 8 phases) without an upscaler, with MV Enable. The image shakes by a subpixel; nothing\nmay flicker or lose pixels, and the debug view stays black with a static camera. Not saved.");
+      ImGui::Checkbox("MV Disable Jitter", &g_mv_disable_jitter);
+      if (ImGui::IsItemHovered())
+         ImGui::SetTooltip("No projection jitter under the upscaler (it gets zero jitter): isolates artifacts that come from the jitter. Not saved.");
+      ImGui::Checkbox("FSR Reactive Mask", &g_sr_reactive_enable);
+      if (ImGui::IsItemHovered())
+         ImGui::SetTooltip("Marks the pixels alpha blended draws drew, so FSR and Luma TAA trust their history less: the additive ones (glows,\nholograms) as reactive, the others (smoke, glass, water) as reactive over the threshold and as transparency & composition. Not saved.");
+      ImGui::SliderFloat("FSR Reactive Scale", &g_sr_reactive_scale, 0.f, 4.f);
+      if (ImGui::IsItemHovered())
+         ImGui::SetTooltip("The additive draws' reactivity, scaled, capped at 0.9.");
+      ImGui::SliderFloat("FSR Reactive Threshold", &g_sr_reactive_threshold, 0.f, 1.f);
+      if (ImGui::IsItemHovered())
+         ImGui::SetTooltip("The non-additive draws' alpha under it is 0, over it 0.9 (AMD's binary mask; AMD 0.2).");
+      ImGui::Checkbox("FSR Reactive Debug View", &g_sr_reactive_debug_view);
+      ImGui::Checkbox("MV Debug View", &g_mv_debug_view);
+      if (ImGui::IsItemHovered())
+         ImGui::SetTooltip("Shows the motion vector target (absolute, in pixels) through Core's debug draw.");
+#endif
    }
 
    void PrintImGuiAbout() override
@@ -1678,7 +1694,7 @@ public:
       ImGui::PushTextWrapPos(0.f);
       ImGui::Text(
          "Luma for \"Mass Effect\" (2007) is developed by DristoforColumb and is open source and free.\n"
-         "It adds HDR, DLAA or FSR 3 native anti-aliasing, HDR bloom and SMAA anti-aliasing, plus 16x anisotropic filtering.\n"
+         "It adds HDR, DLAA, FSR 3 or XeSS native anti-aliasing or Luma TAA, HDR bloom and SMAA (with T2x), plus 16x anisotropic filtering.\n"
          "It runs through dgVoodoo2 (DirectX 9 -> 11).\n"
          "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
          "Thanks to the Luma team and contributors.\n"
@@ -1721,6 +1737,7 @@ public:
                   "\nSMAA (Iryoku)"
                   "\nAMD FidelityFX (RCAS + FSR 3)"
                   "\nNVIDIA NGX (DLSS)"
+                  "\nIntel XeSS"
                   "\ndgVoodoo2 by Dege (DirectX 9 -> 11 wrapper, required)");
    }
 };

@@ -19,7 +19,7 @@ struct LumaGameSettings
    float Contrast;               // 1 = vanilla. Power of BT.709 relative luminance around mid gray, inside the HDR display map, after the hue emulation, before the rolloff.
    float Dithering;              // 0/1 toggle. Animated triangular dither at output to break gradient banding.
    // Appended, never reordered: this struct is a C++/HLSL ABI mirror.
-   float LumaBloomEnable;    // 0/1. 1 = the Luma multi-scale HDR pyramid REPLACES the game's bloom (which the gather replacement then stops writing).
+   float LumaBloomEnable;    // 0/1. 1 = the Luma multi-scale HDR pyramid replaces the game's bloom (which the gather replacement then stops writing).
    float BloomThreshold;     // Luma_Bloom_impl.hlsl: the linear max-channel value where bloom starts. 1.0 matches the game's own bright-pass; near 0 makes the whole scene glow.
    float VideoAutoHDREnable; // Video_0x1A82565B: 0/1. 1 = light PumboAutoHDR on the Bink movie pass (HDR only); 0 = flat SDR at paper white.
    float VideoAutoHDRBoost;  // 0..1. Highlight-expansion strength; peak = lerp(sRGB white, 250 nits, boost). 0 = off.
@@ -30,12 +30,13 @@ struct LumaGameSettings
    // Not a user setting: the engine's BloomScale (gather cb4[11].x, measured 0.1), read back by main.cpp. The Luma
    // pyramid is energy-preserving, so this is the gain that makes BloomIntensity 1 mean vanilla strength.
    float BloomScaleLive;
+   float VignetteIntensity; // BioSceneEffect_0xA640835C: 1 = vanilla, 0 = none. Both SDR and HDR.
 };
 
 // Game specific cbuffer (instance/pass) data, uploaded at the gamma-correction draw.
 struct LumaGameData
 {
-   // 1 when UberPostProcessBlend ran this frame (its replacement left LINEAR HDR in the intermediate), 0 when the
+   // 1 when UberPostProcessBlend ran this frame (its replacement left linear HDR in the intermediate), 0 when the
    // engine skipped it and the gamma pass reads the ungraded fp16 scene, where it must run the whole HDR block itself.
    float UberRanThisFrame;
 };
