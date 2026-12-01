@@ -127,12 +127,7 @@ struct MirrorsEdgeGameDeviceData final : public GameDeviceData
    // the resolve ran. The phase is chosen when the scene opens, -1 if it didn't jitter.
    bool t2x_active = false;
    int t2x_phase = -1;
-   // SMAA's output of this frame and of the previous one, alternating: linear RGB with the velocity length in alpha. The previous one
-   // is the history only if "t2x_frame", the last frame the resolve ran, was the frame before.
-   ComPtr<ID3D11Texture2D> t2x_frames[2];
-   ComPtr<ID3D11RenderTargetView> t2x_frame_rtvs[2];
-   ComPtr<ID3D11ShaderResourceView> t2x_frame_srvs[2];
-   uint32_t t2x_frame = 0;
+   SMAAT2xFrames t2x_frames;
 
    // ---- DLAA / FSR 3 Native AA / Luma TAA with motion vectors and jitter from patched shaders (Mass Effect 2007's path, one per-draw
    // buffer: dgVoodoo's vc4) ----
@@ -172,16 +167,6 @@ struct MirrorsEdgeGameDeviceData final : public GameDeviceData
 #if DEVELOPMENT
    uint32_t msaa_resolves = 0, last_msaa_resolves = 0; // "OnResolveTextureRegion"'s replaced resolves, for the MCP
 #endif
-
-   void ReleaseT2xFrames()
-   {
-      for (int i = 0; i < 2; i++)
-      {
-         t2x_frames[i].reset();
-         t2x_frame_rtvs[i].reset();
-         t2x_frame_srvs[i].reset();
-      }
-   }
 
    // SMAA's own resources (predication, output temp), apart from Core's ("ReleaseSMAAIntermediates"); recreated at their next use
    void ReleaseSMAAScratch()
@@ -341,27 +326,14 @@ class MirrorsEdge final : public Game
       auto* const t2x_blend_ps = FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("ME SMAA T2x Neighborhood Blending PS"));
       auto* const t2x_resolve_ps = FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("ME SMAA T2x Resolve PS"));
       bool t2x = gd->t2x_active && gd->mv_filled && gd->mv.srv && t2x_weight_ps && t2x_blend_ps && t2x_resolve_ps && copy_vs && GetViewTextureSize(gd->mv.srv.get()) == uint2{w, h};
-      const int t2x_current = int(frame_index & 1);
-      bool t2x_history = gd->t2x_frames[0] && gd->t2x_frame + 1 == frame_index;
-      if (t2x && GetViewTextureSize(gd->t2x_frame_srvs[0].get()) != uint2{w, h})
+      bool t2x_history = gd->t2x_frames.HasHistory(frame_index);
+      if (t2x)
       {
-         t2x_history = false;
-         gd->ReleaseT2xFrames();
-         for (int i = 0; i < 2; i++)
-         {
-            if (!CreateDefaultTex(native_device, w, h, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, std::addressof(gd->t2x_frames[i]), DXGI_FORMAT_R16G16B16A16_FLOAT) ||
-                FAILED(native_device->CreateRenderTargetView(gd->t2x_frames[i].get(), nullptr, gd->t2x_frame_rtvs[i].put())) ||
-                FAILED(native_device->CreateShaderResourceView(gd->t2x_frames[i].get(), nullptr, gd->t2x_frame_srvs[i].put())))
-            {
-               gd->ReleaseT2xFrames();
-               break;
-            }
-         }
-         t2x = gd->t2x_frames[0].get() != nullptr;
+         t2x = gd->t2x_frames.Ensure(native_device, uint2{w, h}, &t2x_history);
       }
 
       // b1: the metrics, the predication threshold scale and T2x's subsample indices for the jitter phase (see "OpenScene"), 0 for 1x
-      const float subsample_indices = ((t2x && gd->t2x_phase >= 0) ? float(gd->t2x_phase + 1) : 0.f);
+      const float subsample_indices = SMAAT2xFrames::SubsampleIndices(t2x ? gd->t2x_phase : -1);
       const CB::SmaaMetrics metrics = {
          .rt_metrics = {1.f / (float)w, 1.f / (float)h, (float)w, (float)h},
          .predication = {(pred_ok ? 2.0f : 1.0f), 0.f, 0.f, 0.f},
@@ -379,7 +351,7 @@ class MirrorsEdge final : public Game
       ID3D11RenderTargetView* const output_rtv = (do_sharpen ? gd->tex_smaa_out_rtv.get() : ldr_rtv);
       const SMAAT2xPasses t2x_passes = {.blending_weight_calculation_ps = t2x_weight_ps, .neighborhood_blending_ps = t2x_blend_ps, .velocity = gd->mv.srv.get()};
       DrawSMAA(native_device, native_device_context, device_data,
-         t2x ? gd->t2x_frame_rtvs[t2x_current].get() : output_rtv,
+         t2x ? gd->t2x_frames.rtvs[frame_index & 1].get() : output_rtv,
          gd->srv_input_encoded.get() /*neighborhood blend (filtered in linear light)*/,
          gd->srv_input_encoded.get() /*edge detection (gamma)*/,
          pred_ok ? gd->srv_pred.get() : nullptr,
@@ -388,17 +360,7 @@ class MirrorsEdge final : public Game
 
       if (t2x)
       {
-         // The resolve: t0 this frame, t1 the previous one or this one again without a history, t2 the motion vectors, s0 linear and
-         // s1 point
-         // The patched draws may leave the motion vector target bound, and its view would then read as null
-         native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
-         ID3D11ShaderResourceView* const resolve_srvs[2] = {gd->t2x_frame_srvs[t2x_history ? (t2x_current ^ 1) : t2x_current].get(), gd->mv.srv.get()};
-         native_device_context->PSSetShaderResources(1, 2, resolve_srvs);
-         ID3D11SamplerState* const resolve_samplers[2] = {device_data.sampler_state_linear.get(), device_data.sampler_state_point.get()};
-         native_device_context->PSSetSamplers(0, 2, resolve_samplers);
-         DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr,
-            copy_vs, t2x_resolve_ps, gd->t2x_frame_srvs[t2x_current].get(), output_rtv, w, h, false);
-         gd->t2x_frame = frame_index;
+         gd->t2x_frames.Resolve(native_device_context, device_data, copy_vs, t2x_resolve_ps, gd->mv.srv.get(), output_rtv, uint2{w, h}, device_data.default_blend_state.get(), t2x_history, frame_index);
       }
 
       if (do_sharpen)
@@ -447,13 +409,6 @@ class MirrorsEdge final : public Game
       static bool AcceptSceneColor(const D3D11_RENDER_TARGET_VIEW_DESC& rtv_desc, const D3D11_TEXTURE2D_DESC& color_desc)
       {
          return rtv_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && color_desc.ArraySize == 1 && color_desc.SampleDesc.Count == 1 && (color_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0;
-      }
-
-      // The chain link fences are alpha blended draws with their own motion vectors, their wires opaque (see
-      // "PatchPixelShaderReactive"'s "motion_vectors"): none excluded
-      static bool IsExcludedPixelShader(uint32_t pixel_shader_hash)
-      {
-         return false;
       }
 
       static bool AcceptFrameCamera(const std::vector<uint8_t>& constants)
@@ -537,12 +492,11 @@ class MirrorsEdge final : public Game
          sr_instance_data = nullptr;
       }
       std::array<float, 2> jitter = (((sr_instance_data && gd.mv_jitter_allowed) || g_mv_force_jitter) ? GetSRJitter(device_data, sr_instance_data) : std::array<float, 2>{});
-      // SMAA T2x: the sample offsets (0.25, 0.25) then (-0.25, -0.25) in y down pixels, for "SMAA.hlsl"'s T2x subsample indices 1 and
-      // 2. That is its table read with y up, which measured better (docs/SMAA-Lab.md). The projection moves the other way.
-      gd.t2x_phase = ((gd.t2x_active && gd.t2x_frames[0] && gd.t2x_frame + 1 == cb_luma_global_settings.FrameIndex) ? int(cb_luma_global_settings.FrameIndex & 1) : -1);
+      // SMAA T2x: its two phase jitter instead (see "SMAAT2xFrames::JitterShift")
+      gd.t2x_phase = gd.t2x_frames.Phase(gd.t2x_active, cb_luma_global_settings.FrameIndex);
       if (gd.t2x_phase >= 0)
       {
-         const float shift = (gd.t2x_phase == 0 ? -0.25f : 0.25f);
+         const float shift = SMAAT2xFrames::JitterShift(gd.t2x_phase);
          jitter = {shift, shift};
       }
       if (!SceneMotionVectors::BeginFrame(&gd.mv, native_device, native_device_context, dsv, depth_size, jitter))
@@ -768,32 +722,8 @@ class MirrorsEdge final : public Game
       compute_state.Cache(native_device_context, device_data.uav_max_count);
       // The reactive and transparency & composition masks, written by the fill from what the alpha blended draws wrote
       const bool reactive = MotionVectorGame::ReactiveMaskUsed(device_data) && gd.mv.reactive_target_srv;
-      if (reactive)
-      {
-         D3D11_TEXTURE2D_DESC desc = {};
-         if (gd.mv.reactive)
-         {
-            gd.mv.reactive->GetDesc(&desc);
-         }
-         if (desc.Width != uint32_t(device_data.output_resolution.x) || desc.Height != uint32_t(device_data.output_resolution.y))
-         {
-            const std::unique_lock lock(gd.mv.mutex);
-            gd.mv.reactive.reset();
-            gd.mv.reactive_uav.reset();
-            gd.mv.transparency.reset();
-            gd.mv.transparency_uav.reset();
-            desc = CD3D11_TEXTURE2D_DESC(DXGI_FORMAT_R8_UNORM, uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y), 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
-            if (SUCCEEDED(SRBridge::CreateSharableTexture(native_device, desc, &gd.mv.reactive)))
-            {
-               native_device->CreateUnorderedAccessView(gd.mv.reactive.get(), nullptr, &gd.mv.reactive_uav);
-            }
-            if (SUCCEEDED(SRBridge::CreateSharableTexture(native_device, desc, &gd.mv.transparency)))
-            {
-               native_device->CreateUnorderedAccessView(gd.mv.transparency.get(), nullptr, &gd.mv.transparency_uav);
-            }
-         }
-      }
-      const bool write_reactive = reactive && gd.mv.reactive_uav && gd.mv.transparency_uav;
+      const uint2 output_size = {uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y)};
+      const bool write_reactive = reactive && SceneMotionVectors::EnsureReactiveMasks(&gd.mv, native_device, native_device_context, output_size, /*previous*/ false);
       const bool filled = std::exchange(gd.mv.fill_pending, false) && FillMotionVectors(native_device, native_device_context, device_data, write_reactive);
       // The upscaler's depth comes from the fill
       if (gd.sr_active && filled)
@@ -1034,13 +964,10 @@ public:
       gd.t2x_active = g_smaa_enable && g_smaa_t2x && !gd.sr_active && !gd.msaa_active;
       if (t2x_was_active && !gd.t2x_active)
       {
-         gd.ReleaseT2xFrames();
+         gd.t2x_frames.Release();
          device_data.release_sr_resources = true;
       }
-      if (gd.t2x_frames[0] && cb_luma_global_settings.FrameIndex - gd.t2x_frame > IDLE_RELEASE_FRAMES)
-      {
-         gd.ReleaseT2xFrames();
-      }
+      gd.t2x_frames.ReleaseIfIdle(cb_luma_global_settings.FrameIndex, IDLE_RELEASE_FRAMES);
       // The uploads the buffer hooks missed while motion vectors were off make every earlier copy stale
       const bool mv_active = (gd.sr_active || gd.t2x_active || g_mv_enable) && !gd.msaa_active;
       if (!gd.mv.active.exchange(mv_active) && mv_active)
@@ -1055,23 +982,12 @@ public:
          if (!g_mv_enable && !gd.t2x_active)
          {
             const std::unique_lock lock(gd.mv.mutex);
-            gd.mv.ReleaseMotionVectorTargets();
-            // The game's scene, depth and scene copy (taken again at the next scene), so a resize after None doesn't keep the old ones
-            // alive; and the vc4 copies the object tables and the cameras hold
-            gd.mv.depth.reset();
-            gd.mv.scene_color.reset();
-            gd.mv.scene_rtv.reset();
+            gd.mv.ReleaseSceneResources();
+            // The scene copy too (taken again at the next scene), so a resize after None doesn't keep the old one alive
             gd.mv_scene_srv.reset();
             gd.mv_scene_copy.reset();
             gd.mv_scene_last_copy.reset();
             gd.mv_scene_copy_rtv.reset();
-            gd.mv.objects.Reset();
-            gd.mv.camera.reset();
-            gd.mv.previous_camera.reset();
-            gd.mv.fill_buffer.reset();
-            gd.mv.jitter_buffer.reset();
-            gd.mv.previous_constants = {}; // Its 4 MiB dynamic ring is address space too
-            gd.mv.constants.ReleasePool();
          }
       }
       gd.mv.constants.TrimPool(gd.mv.active);
@@ -1324,21 +1240,9 @@ public:
             com_ptr<ID3D11DepthStencilView> dsv;
             native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &rtvs[0], &dsv);
             const bool motion_vectors = SceneMotionVectors::DrawWithMotionVectors<MotionVectorGame>(&gd.mv, native_device, native_device_context, cmd_list_data, device_data, original_shader_hashes, *original_draw_dispatch_func, rtvs, dsv.get());
-            // An alpha blending state blends the motion vector target by the alpha written there: a draw that doesn't write it (refused
-            // above) must not have it bound
-            if (!motion_vectors && rtvs[SceneMotionVectors::target_slot] && rtvs[SceneMotionVectors::target_slot] == gd.mv.rtv)
+            if (!motion_vectors)
             {
-               SceneMotionVectors::ClassifyBoundBlend(native_device_context, &gd.mv);
-               if (gd.mv.alpha_blended)
-               {
-                  rtvs[SceneMotionVectors::target_slot].reset();
-                  ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-                  for (UINT slot = 0; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; slot++)
-                  {
-                     targets[slot] = rtvs[slot].get();
-                  }
-                  native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets, dsv.get());
-               }
+               SceneMotionVectors::UnbindBlendedTarget(&gd.mv, native_device_context, rtvs, dsv.get());
             }
             const bool jitter = !motion_vectors && SceneMotionVectors::DrawWithJitter<MotionVectorGame>(&gd.mv, native_device, native_device_context, cmd_list_data, device_data, original_shader_hashes, *original_draw_dispatch_func, rtvs, dsv.get());
 #if DEVELOPMENT
