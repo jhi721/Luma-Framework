@@ -8,10 +8,10 @@
 // and sanitize.
 // HDR pipeline (analytic in-shader, no LUT; the Borderlands GOTY / MoH Airborne production pipeline): reconstruct the
 // scene mix exactly as the game does -> untonemapped; keep the game's own clamped grade as the exact SDR reference;
-// run that same grade with its upper saturate()s as max(0), decoded to display-linear -> the HDR signal; PsychoV31 maps
-// it to the user's peak/paper white, then MacLeod-Boynton replaces the mapped hue with that of a soft per-channel
-// ReinhardPiecewise(5, 1.5) reference in BT.2020 (see "PsychoVDisplayMapWithHueReference"); the engine fade last,
-// through the vanilla curve. SDR displays keep the vanilla grade in both passes.
+// run that same grade with its upper saturate()s as max(0), decoded to display-linear -> the HDR signal; the shared
+// gamma canvas display map (see "GammaCanvasDisplayMap") takes it to the user's peak: the vanilla clip's hue turn from a
+// per-channel Reinhard reference (MacLeod-Boynton), then a max-channel C-infinity rolloff; the engine fade last, through
+// the vanilla curve. SDR displays keep the vanilla grade in both passes.
 // The engine SKIPS the uber in elevators and some loading scenes; main.cpp reports that through
 // LumaData.GameData.UberRanThisFrame and the gamma replacement then runs the HDR block itself off the ungraded scene
 // (DoF and the Luma glow composited by the standalone DOFAndBloom blend 0x218D4AE2 when that chain has one).
@@ -25,12 +25,12 @@
 // LUMA_GAME_CB_STRUCTS before any shared header pulls Settings.hlsl, or GameSettings resolves to the empty dummy.
 #include "Includes/Common.hlsl"             // game-local: defines LumaGameSettings (grade sliders) before the LumaSettings cbuffer
 #include "../Includes/Color.hlsl"
-#include "../Includes/PsychoV31HueReference.hlsl" // PsychoVDisplayMapWithHueReference
+#include "../Includes/GammaCanvasDisplayMap.hlsl" // GammaCanvasDisplayMap, EncodeGammaCanvas
 // clang-format on
 
 #include "Includes/GameBindings.hlsl" // b3/b4, the dgVoodoo masks, ApplyDgvMask, PowUE3, DoFBlurAmount
 
-// HDR / vanilla. 1 = extended native grade + PsychoV31 display map + MacLeod-Boynton hue emulation (default, HDR displays).
+// HDR / vanilla. 1 = extended native grade + MacLeod-Boynton hue emulation + C-infinity display map (default, HDR displays).
 // 0 = vanilla clamped SDR reference.
 #ifndef TONEMAP_TYPE
 #define TONEMAP_TYPE 1
@@ -85,8 +85,8 @@ float3 GradeUE3(float3 scene, bool clampSDR, float3 outputScale)
    return UE3Grade(scene, clampSDR, outputScale, SceneShadowsAndDesat, SceneInverseHighLights.xyz, SceneMidTones.xyz, SceneLuminanceWeights.xyz, GammaOverlayColor.xyz, GammaColorScaleAndInverse.w);
 }
 
-// Sanitize anything stored in fp16 or the canvas: the extended grade, the hue emulation, encode and dither can each emit
-// NaN, which reads back black in a unorm target. Bit test, not "x != x" (optimized away). Covers -nan(ind) on a fade.
+// Sanitize stage 1's fp16 output and the vanilla canvas (EncodeGammaCanvas sanitizes the HDR one): the extended grade and the
+// display map can emit NaN, which reads back black in a unorm target. Bit test, not "x != x" (optimized away). Covers -nan(ind) on a fade.
 float3 Sanitize(float3 c)
 {
    c = IsNaN_Strict(c) ? 0.0 : c;
@@ -94,20 +94,16 @@ float3 Sanitize(float3 c)
 }
 
 #if TONEMAP_TYPE >= 1
-// Shared HDR back half: extended grade -> PsychoV31 display map, which takes the user's contrast, saturation and highlights
-// desaturation -> MacLeod-Boynton hue emulation. Takes and returns LINEAR light,
-// 1.0 = paper white, NO engine fade (the caller re-applies it: contrast pivots on mid-gray, so a fade before it would
-// never reach black). `color` is the pass's own grade with its upper saturate()s as max(0), decoded to display-linear:
-// vanilla-exact below the clip and its own analytic continuation above it, so range, luminance and chromaticity all
-// come from the game's math.
+// Shared HDR back half: extended grade -> the gamma canvas display map, which takes the user's contrast, saturation and
+// highlights desaturation. Takes and returns LINEAR BT.709 light, 1.0 = paper white, NO engine fade (the caller re-applies
+// it: contrast pivots on mid-gray, so a fade before it would never reach black). `color` is the pass's own grade with its
+// upper saturate()s as max(0), decoded to display-linear: vanilla-exact below the clip and its own analytic continuation
+// above it, so range, relative luminance and chromaticity all come from the game's math.
 float3 FinishME1HDR(float3 color)
 {
-   // 3-4. The display map, then the hue of the RenoDX BL1 soft per-channel reference, which leans a saturated highlight the
-   // way the vanilla clip did without its whitening (see "PsychoVDisplayMapWithHueReference").
-   return PsychoVDisplayMapWithHueReference(color,
-                                            LumaSettings.GameSettings.Contrast,
-                                            LumaSettings.GameSettings.Saturation,
-                                            LumaSettings.GameSettings.HighlightDechroma);
+   // 3-4. The vanilla clip's hue turn (a per-channel Reinhard reference, MacLeod-Boynton), then the max-channel C-infinity
+   // rolloff to the peak (see "GammaCanvasDisplayMap").
+   return GammaCanvasDisplayMap(color, LumaSettings.GameSettings.Contrast, LumaSettings.GameSettings.Saturation, LumaSettings.GameSettings.HighlightsDesaturation);
 }
 #endif
 
@@ -163,7 +159,7 @@ float3 RunME1Tonemap(float2 blurUV, float2 sceneUV, out float sceneDepth)
 #endif
    {
       // 2. The game's grade, vanilla-exact, fade included, in the vanilla encoding (whatever this pass's exponent is): the
-      // output on TONEMAP_TYPE 0 and SDR displays (see "PsychoVDisplayMap"; RunME1GammaCorrection matches).
+      // output on TONEMAP_TYPE 0 and SDR displays (RunME1GammaCorrection matches).
       outColor = GradeUE3(untonemapped, true, outputScale);
    }
 
@@ -212,56 +208,50 @@ float3 RunME1GammaCorrection(float2 sceneUV)
 {
    float4 scene = ApplyDgvMask(SceneColorTexture.Sample(SceneColorTextureSampler_s, sceneUV), DgvMaskT0, DgvFillT0);
 
+   float3 canvas;
 #if TONEMAP_TYPE >= 1
-   // SDR displays: the uber left the vanilla grade too
-   [branch] if (LumaSettings.DisplayMode != 1)
+   // HDR displays. SDR ones keep the vanilla grade below, as the uber did.
+   [branch] if (LumaSettings.DisplayMode == 1)
    {
-      return Sanitize(GradeGCVanilla(scene.xyz));
-   }
-   // The post-load flash (0.35 s re-graded frame: mids x0.10, highlights x2.25, peak 222 -> 953 nits) is NOT a stale
-   // graded buffer - gating this on the intermediate's alpha changed nothing in game; do not re-add it.
-   float3 outColor; // linear, 1.0 = paper white
-   if (LumaData.GameData.UberRanThisFrame > 0.5)
-   {
-      // Stage 1 left LINEAR light here, its SDR reference already carrying this pass's gamma: only the scale applies,
-      // as the gain vanilla's chain gives it (the scale sits before this pass's exponent and the display gamma).
-      outColor = scene.xyz * gamma_to_linear(PowUE3(GcColorScale.xyz, GcInverseGamma.xxx));
+      // The post-load flash (0.35 s re-graded frame: mids x0.10, highlights x2.25, peak 222 -> 953 nits) is NOT a stale
+      // graded buffer - gating this on the intermediate's alpha changed nothing in game; do not re-add it.
+      float3 outColor; // linear, 1.0 = paper white
+      if (LumaData.GameData.UberRanThisFrame > 0.5)
+      {
+         // Stage 1 left LINEAR light here, its SDR reference already carrying this pass's gamma: only the scale applies,
+         // as the gain vanilla's chain gives it (the scale sits before this pass's exponent and the display gamma).
+         outColor = scene.xyz * gamma_to_linear(PowUE3(GcColorScale.xyz, GcInverseGamma.xxx));
+      }
+      else
+      {
+         // Gamma-only frame: the fp16 scene with no uber grade (DoF and bloom only if a standalone blend ran), so the
+         // whole HDR block runs here off this pass's own extended grade. GradeGCExtended applies GcInverseGamma itself, so
+         // the decode is a plain gamma_to_linear (NOT VanillaToLinear, which would apply the display gamma twice). No Luma
+         // bloom injected here: the uber or the blend composites it.
+         float3 untonemapped = scene.xyz * LumaSettings.GameSettings.Exposure;
+         outColor = FinishME1HDR(gamma_to_linear(GradeGCExtended(untonemapped)));
+      }
+      // The fade LAST, after the creative sliders. Branched, not lerped: the decode is uniform but fxc hoists it into
+      // the preamble, and .w is 0 whenever no fade runs, so the branch skips the whole re-encode.
+      [branch] if (GcOverlayColor.w > 0.0)
+      {
+         // Vanilla lerps toward the overlay BEFORE its inverse-gamma pow and the display decode, so the fade curve is
+         // taken in that encoded domain: the linear HDR is re-encoded through the inverse of the two exponents, blended,
+         // and decoded again. Below 1.0 this is the vanilla fade exactly; above it, its continuation.
+         const float invGamma = max(GcInverseGamma.x, 1e-4);
+         const float3 encoded = PowUE3(linear_to_gamma(outColor, GCT_POSITIVE), (1.0 / invGamma).xxx);
+         outColor = gamma_to_linear(PowUE3(lerp(encoded, GcOverlayColor.xyz, GcOverlayColor.w), invGamma.xxx));
+      }
+
+      // The UI paper-white pre-scale, then gamma, so the game's gamma-space HUD blends like vanilla (composition decodes and
+      // applies paper white), the output dither and the sanitize
+      canvas = EncodeGammaCanvas(outColor, sceneUV, LumaSettings.GameSettings.Dithering > 0.5);
    }
    else
-   {
-      // Gamma-only frame: the fp16 scene with no uber grade (DoF and bloom only if a standalone blend ran), so the
-      // whole HDR block runs here off this pass's own extended grade. GradeGCExtended applies GcInverseGamma itself, so
-      // the decode is a plain gamma_to_linear (NOT VanillaToLinear, which would apply the display gamma twice). No Luma
-      // bloom injected here: the uber or the blend composites it.
-      float3 untonemapped = scene.xyz * LumaSettings.GameSettings.Exposure;
-      outColor = FinishME1HDR(gamma_to_linear(GradeGCExtended(untonemapped)));
-   }
-   // The fade LAST, after the creative sliders. Branched, not lerped: the decode is uniform but fxc hoists it into
-   // the preamble, and .w is 0 whenever no fade runs, so the branch skips the whole re-encode.
-   [branch] if (GcOverlayColor.w > 0.0)
-   {
-      // Vanilla lerps toward the overlay BEFORE its inverse-gamma pow and the display decode, so the fade curve is
-      // taken in that encoded domain: the linear HDR is re-encoded through the inverse of the two exponents, blended,
-      // and decoded again. Below 1.0 this is the vanilla fade exactly; above it, its continuation.
-      const float invGamma = max(GcInverseGamma.x, 1e-4);
-      const float3 encoded = PowUE3(linear_to_gamma(outColor, GCT_POSITIVE), (1.0 / invGamma).xxx);
-      outColor = gamma_to_linear(PowUE3(lerp(encoded, GcOverlayColor.xyz, GcOverlayColor.w), invGamma.xxx));
-   }
-
-   // --- Common tail: UI paper-white pre-scale + post-process-space encode ---
-   outColor = max(0.0, outColor * GetUIPaperWhitePreScale(LumaSettings.GamePaperWhiteNits, LumaSettings.UIPaperWhiteNits, true)); // negatives would turn into NaN in linear_to_gamma below
-#if POST_PROCESS_SPACE_TYPE == 0
-   // Store gamma so the game's gamma-space HUD blends like vanilla; composition decodes + applies paper white.
-   outColor = linear_to_gamma(outColor);
-   // Anti-banding dither, one step of the output quantizer: the 8-bit code in SDR, 10-bit BT.2020 PQ in HDR.
-   [branch] if (LumaSettings.GameSettings.Dithering > 0.5)
-   {
-      ApplyOutputDithering(outColor, sceneUV, true, LumaSettings.DisplayMode != 0, LumaSettings.UIPaperWhiteNits);
-   }
 #endif
-#else
-   float3 outColor = GradeGCVanilla(scene.xyz);
-#endif
-
-   return Sanitize(outColor);
+   {
+      canvas = Sanitize(GradeGCVanilla(scene.xyz));
+   }
+   // One return: fxc reports X4000 on a return inside the dynamic branch (MacLeodBoynton's SolvePurity still reports its own)
+   return canvas;
 }
