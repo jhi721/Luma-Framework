@@ -13,8 +13,7 @@
 #include <iterator>
 #include <string>
 
-// Profiling of a frame's steps: defined by Mass Effect's Development builds (force included "BridgeProfile.h") and by
-// "_tools/sr_bridge_perf" and "_tools/sr_local_test" (before including this file)
+// Profiling of a frame's steps: defined by "_tools/sr_bridge_perf" and "_tools/sr_local_test" (before including this file)
 #ifndef SR_BRIDGE_PROFILE
 #define SR_BRIDGE_PROFILE(command_list, step)
 #endif
