@@ -143,13 +143,10 @@ struct VanquishGameDeviceData final : public GameDeviceData
    bool has_drawn_smaa = false; // This frame's: the game's AA then only copies
    // SMAA T2x (see "DrawSMAAOnScene"), set at present for the whole frame like "sr_active". The scene jitters ("jitter", see
    // "OpenScene") only after a frame the resolve ran. The two scene sized frames (linear colour, velocity length in alpha) alternate;
-   // the other one is the history only if "t2x_frame", the last frame the resolve ran, was the frame before.
+   // the other one is the history only if "t2x_frames.frame", the last frame the resolve ran, was the frame before.
    bool t2x_active = false;
    bool mv_filled = false; // The fill wrote this frame's motion vectors for T2x (reset at present)
-   com_ptr<ID3D11Texture2D> t2x_frames[2];
-   com_ptr<ID3D11RenderTargetView> t2x_frame_rtvs[2];
-   com_ptr<ID3D11ShaderResourceView> t2x_frame_srvs[2];
-   uint32_t t2x_frame = 0;
+   SMAAT2xFrames t2x_frames;
    // T2x's resolve writes RGB only: the gather target's alpha stays. Made at its first use.
    com_ptr<ID3D11BlendState> rgb_blend_state;
    // max(target, 0) with a black draw, made at its first use (see "subtracts")
@@ -208,22 +205,6 @@ struct VanquishGameDeviceData final : public GameDeviceData
       smaa_predication.reset();
       smaa_depth_srv.reset();
       smaa_depth.reset();
-   }
-
-   void ReleaseT2xFrames()
-   {
-      for (int i = 0; i < 2; i++)
-      {
-         t2x_frames[i].reset();
-         t2x_frame_rtvs[i].reset();
-         t2x_frame_srvs[i].reset();
-      }
-   }
-
-   // The other T2x frame holds the previous frame's resolve: the jitter (OpenScene) and the resolve (DrawSMAAOnScene) agree on it
-   bool HasT2xHistory(uint32_t frame_index) const
-   {
-      return t2x_frames[0] && t2x_frame + 1 == frame_index;
    }
 };
 
@@ -320,22 +301,10 @@ class Vanquish final : public Game
       }
       const uint32_t frame_index = cb_luma_global_settings.FrameIndex;
       const int t2x_current = int(frame_index & 1);
-      bool t2x_history = gd.HasT2xHistory(frame_index);
-      if (t2x && GetViewTextureSize(gd.t2x_frame_srvs[0].get()) != size)
+      bool t2x_history = gd.t2x_frames.HasHistory(frame_index);
+      if (t2x)
       {
-         t2x_history = false;
-         gd.ReleaseT2xFrames();
-         for (int i = 0; i < 2; i++)
-         {
-            const CD3D11_TEXTURE2D_DESC desc(DXGI_FORMAT_R16G16B16A16_FLOAT, size.x, size.y, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
-            if (FAILED(native_device->CreateTexture2D(&desc, nullptr, &gd.t2x_frames[i])) || FAILED(native_device->CreateRenderTargetView(gd.t2x_frames[i].get(), nullptr, &gd.t2x_frame_rtvs[i])) ||
-                FAILED(native_device->CreateShaderResourceView(gd.t2x_frames[i].get(), nullptr, &gd.t2x_frame_srvs[i])))
-            {
-               gd.ReleaseT2xFrames();
-               break;
-            }
-         }
-         t2x = gd.t2x_frames[0].get() != nullptr;
+         t2x = gd.t2x_frames.Ensure(native_device, size, &t2x_history);
       }
       if (t2x && !gd.rgb_blend_state)
       {
@@ -402,16 +371,9 @@ class Vanquish final : public Game
       native_device_context->VSSetConstantBuffers(1, 1, &metrics_buffer);
       native_device_context->PSSetConstantBuffers(1, 1, &metrics_buffer);
       const SMAAT2xPasses t2x_passes = {.blending_weight_calculation_ps = t2x_weight_ps, .neighborhood_blending_ps = t2x_blend_ps, .velocity = gd.mv.srv.get()};
-      DrawSMAA(native_device, native_device_context, device_data, gd.t2x_frame_rtvs[t2x_current].get(), gd.scene_srv.get(), gd.scene_srv.get(), predication ? gd.smaa_predication_srv.get() : nullptr, nullptr, &t2x_passes);
-      // The resolve: t0 this frame, t1 the previous one or this one again without a history, t2 the motion vectors, s0 linear and s1 point
-      native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
-      ID3D11ShaderResourceView* const resolve_srvs[2] = {gd.t2x_frame_srvs[t2x_history ? (t2x_current ^ 1) : t2x_current].get(), gd.mv.srv.get()};
-      native_device_context->PSSetShaderResources(1, 2, resolve_srvs);
-      ID3D11SamplerState* const resolve_samplers[2] = {device_data.sampler_state_linear.get(), device_data.sampler_state_point.get()};
-      native_device_context->PSSetSamplers(0, 2, resolve_samplers);
-      DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), gd.rgb_blend_state.get(), nullptr, copy_vs, t2x_resolve_ps, gd.t2x_frame_srvs[t2x_current].get(), target_rtv, size.x, size.y, false);
+      DrawSMAA(native_device, native_device_context, device_data, gd.t2x_frames.rtvs[t2x_current].get(), gd.scene_srv.get(), gd.scene_srv.get(), predication ? gd.smaa_predication_srv.get() : nullptr, nullptr, &t2x_passes);
+      gd.t2x_frames.Resolve(native_device_context, device_data, copy_vs, t2x_resolve_ps, gd.mv.srv.get(), target_rtv, size, gd.rgb_blend_state.get(), t2x_history, frame_index);
       graphics_state.Restore(native_device_context);
-      gd.t2x_frame = frame_index;
    }
 
    // Whether the bound draw tests depth against the scene's depth: the scene's draws (the depth prepass, the G-buffer, the lights, the
@@ -508,7 +470,7 @@ class Vanquish final : public Game
       // SMAA T2x: the sample offsets (0.25, 0.25) then (-0.25, -0.25) in y down pixels, for "SMAA.hlsl"'s T2x subsample indices 1 and 2
       // (Bayonetta's phases, in the upscalers' jitter convention, which the viewport applies). That is its table read with y up, which
       // measured better.
-      if (gd.t2x_active && gd.HasT2xHistory(cb_luma_global_settings.FrameIndex))
+      if (gd.t2x_active && gd.t2x_frames.HasHistory(cb_luma_global_settings.FrameIndex))
       {
          const float shift = ((cb_luma_global_settings.FrameIndex & 1) == 0 ? -0.25f : 0.25f);
          gd.jitter = {shift, shift};
@@ -797,11 +759,6 @@ class Vanquish final : public Game
       static void FillMarkersBeforeBlend(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data)
       {
          FillMotionVectors(native_device, native_device_context, device_data, /* write_reactive */ false);
-      }
-
-      static bool IsExcludedPixelShader(uint32_t pixel_shader_hash)
-      {
-         return false;
       }
 
       // The masks are Vanquish's own ("DrawWithReactiveMask"), written by the translucents that come later and refused here
@@ -1193,21 +1150,9 @@ public:
                   offered = color == game_device_data.mv.scene_color || color == game_device_data.scene_color_hints[0] || color == game_device_data.scene_color_hints[1];
                }
                const bool motion_vectors = offered && SceneMotionVectors::DrawWithMotionVectors<MotionVectorGame>(&game_device_data.mv, native_device, native_device_context, cmd_list_data, device_data, original_shader_hashes, *original_draw_dispatch_func, rtvs, dsv.get());
-               // An alpha blending state blends the motion vector target by the alpha written there: a draw that doesn't write it
-               // must not have it bound
-               if (!motion_vectors && rtvs[MotionVectorPatches::target_slot] && rtvs[MotionVectorPatches::target_slot] == game_device_data.mv.rtv)
+               if (!motion_vectors)
                {
-                  SceneMotionVectors::ClassifyBoundBlend(native_device_context, &game_device_data.mv);
-                  if (game_device_data.mv.alpha_blended)
-                  {
-                     rtvs[MotionVectorPatches::target_slot].reset();
-                     ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-                     for (UINT slot = 0; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; slot++)
-                     {
-                        targets[slot] = rtvs[slot].get();
-                     }
-                     native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets, dsv.get());
-                  }
+                  SceneMotionVectors::UnbindBlendedTarget(&game_device_data.mv, native_device_context, rtvs, dsv.get());
                }
 #if DEVELOPMENT
                Mcp::Annotate(cmd_list_data, motion_vectors ? "mv" : "unpatched");
@@ -1497,7 +1442,7 @@ public:
       game_device_data.t2x_active = g_smaa_enable && g_smaa_t2x && !game_device_data.sr_active;
       if (t2x_was_active && !game_device_data.t2x_active)
       {
-         game_device_data.ReleaseT2xFrames();
+         game_device_data.t2x_frames.Release();
          device_data.release_sr_resources = true;
       }
       const bool mv_active = game_device_data.sr_active || game_device_data.t2x_active;
@@ -1536,23 +1481,12 @@ public:
          stop_debug_view(game_device_data.mv.texture.get());
 #endif
          const std::unique_lock lock(game_device_data.mv.mutex);
-         game_device_data.mv.ReleaseMotionVectorTargets();
+         // The scene, its depth and the vc4 copies the object tables and the cameras hold (taken again at the next scene), so a resize
+         // after None doesn't keep the old ones alive
+         game_device_data.mv.ReleaseSceneResources();
          game_device_data.scene_depth_srv.reset();
          game_device_data.scene_dsv.reset();
          game_device_data.scene_depth.reset();
-         // The scene, its depth and the vc4 copies the object tables and the cameras hold (taken again at the next scene), so a resize
-         // after None doesn't keep the old ones alive
-         game_device_data.mv.depth.reset();
-         game_device_data.mv.scene_color.reset();
-         game_device_data.mv.scene_rtv.reset();
-         game_device_data.mv.scene_size = {};
-         game_device_data.mv.objects.Reset();
-         game_device_data.mv.camera.reset();
-         game_device_data.mv.previous_camera.reset();
-         game_device_data.mv.fill_buffer.reset();
-         game_device_data.mv.jitter_buffer.reset();
-         game_device_data.mv.previous_constants = {}; // Its 4 MiB dynamic ring is address space too
-         game_device_data.mv.constants.ReleasePool();
       }
       game_device_data.mv.constants.TrimPool(game_device_data.mv.active);
 #if DEVELOPMENT
