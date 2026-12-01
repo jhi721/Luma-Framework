@@ -28,112 +28,14 @@
 #include "..\..\External\WDK\includes\d3d11TokenizedProgramFormat.hpp"
 #include "MotionVectorPatches.h"
 #include "..\..\Core\includes\patched_draws.h"
-#if DEVELOPMENT
-#include "..\..\Core\includes\perf_test.h"
-#endif
 #include <shellapi.h> // ShellExecuteA for About links (system() hangs the render thread in exclusive fullscreen)
 #include <unordered_set>
-#if DEVELOPMENT
-#include <dxgi1_4.h> // "Memory Sweep": IDXGIAdapter3::QueryVideoMemoryInfo
-#include <psapi.h>   // "Memory Sweep": GetProcessMemoryInfo
-#endif
-
-#if DEVELOPMENT
-// "SR Bridge Profile": 600 upscaled frames of the SR bridge's steps (a GPU timestamp and a QPC time each, from "SR_BRIDGE_PROFILE")
-// and of the frame (present to present) into "LumaBridgeProfile\game.csv" next to the exe, the helper's own into "helper.csv"
-// ("LUMA_UPSCALER_PROFILE", set in this process only, for the restarted helper), joined by their bridge frame numbers.
-namespace BridgeProfile
-{
-   constexpr int kSteps = 6; // SRBridge.cpp's "SR_BRIDGE_PROFILE" steps
-   constexpr uint32_t kFrames = 600;
-   constexpr uint32_t kWarmupFrames = 60; // After the helper is ready
-   struct Frame
-   {
-      uint64_t bridge_n = 0; // The bridge's frame number (0: it didn't upscale)
-      int64_t cpu_begin = 0, cpu_end = 0, cpu_step[kSteps] = {};
-      com_ptr<ID3D11Query> disjoint, gpu_begin, gpu_end, gpu_step[kSteps];
-   };
-   enum class State
-   {
-      Off,
-      Requested, // The helper restarts with the profile
-      WarmingUp,
-      Recording,
-   };
-   State state = State::Off;
-   uint32_t warmup = 0;
-   std::filesystem::path run_directory; // This profile's: the upscaler, the time and the experiments in its name
-   std::vector<Frame> frames;
-   Frame* current = nullptr; // The frame being recorded, until the next present
-
-   // "SR Bridge Profile Sweep": these modes in turn, over rounds (interleaved, so the scene's drift averages out), a profile each,
-   // then a "[ME1 Bridge] sweep" line per mode (the median of its runs' medians). The user's upscaler comes back.
-   struct SweepMode
-   {
-      const char* name;
-      SR::Type sr_type;
-   };
-   constexpr SweepMode kSweepModes[] = {
-      {"DLSS", SR::Type::DLSS},
-      {"FSR 3", SR::Type::FSR},
-   };
-   constexpr int kSweepRounds = 2;
-   constexpr int kSweepSteps = int(std::size(kSweepModes)) * kSweepRounds;
-   int sweep_step = -1; // -1: off
-   SR::Type sweep_user_sr_type = SR::Type::None;
-   // Per mode: each run's frame GPU time, the bridge's on the game's GPU queue and its CPU time in "Draw" (medians, ms)
-   std::vector<double> sweep_results[std::size(kSweepModes)][3];
-   std::filesystem::path sweep_directory;
-
-   int64_t Now()
-   {
-      LARGE_INTEGER time;
-      QueryPerformanceCounter(&time);
-      return time.QuadPart;
-   }
-
-   com_ptr<ID3D11Query> Query(ID3D11DeviceContext* context, D3D11_QUERY type)
-   {
-      com_ptr<ID3D11Device> device;
-      context->GetDevice(&device);
-      const D3D11_QUERY_DESC desc = {type, 0};
-      com_ptr<ID3D11Query> query;
-      device->CreateQuery(&desc, &query);
-      return query;
-   }
-
-   std::filesystem::path OutputDirectory()
-   {
-      return System::GetModulePath().parent_path() / "LumaBridgeProfile";
-   }
-
-   // "HHMMSS" now, for the output folders
-   std::string TimeStamp()
-   {
-      SYSTEMTIME time;
-      GetLocalTime(&time);
-      return std::format("{:02}{:02}{:02}", time.wHour, time.wMinute, time.wSecond);
-   }
-} // namespace BridgeProfile
-
-// Called by Core's SR bridge at each step of its frame (see "BridgeProfile.h")
-void ProfileBridgeStep(ID3D11DeviceContext* context, int step, unsigned long long bridge_frame)
-{
-   auto* const frame = BridgeProfile::current;
-   if (!frame)
-      return;
-   frame->bridge_n = bridge_frame; // The last step's: the bridge numbers its frame after the input copies
-   frame->gpu_step[step] = BridgeProfile::Query(context, D3D11_QUERY_TIMESTAMP);
-   context->End(frame->gpu_step[step].get());
-   frame->cpu_step[step] = BridgeProfile::Now();
-}
-#endif
 
 // Both replaced, separate register maps. The gamma correction pass ends every frame; the uber runs first when it
 // runs at all - the engine skips it in elevators and some loading scenes, which b12 UberRanThisFrame reports.
 static constexpr uint32_t kUberPostHash = 0xAC8341E0;        // HDR grade -> fp16 intermediate
 static constexpr uint32_t kGammaCorrectionHash = 0x17CE0932; // canvas encode, the FINAL pass
-// Engine copy scene B -> A. Not replaced; DEVELOPMENT dumps its gamma row: a non-1 exponent would move the encode here.
+// Engine copy scene B -> A. Not replaced; its gamma row measured 1.0 (a non-1 exponent would move the encode here).
 static constexpr uint32_t kCopyPassHash = 0x1E37D75B;
 
 // UE3 DOFAndBloomGather, REPLACED: bloom and DoF blur share one quarter-res target, so only it can drop the glow.
@@ -196,92 +98,7 @@ static bool g_mv_enable = false;
 static bool g_mv_debug_view = false;
 static bool g_mv_force_jitter = false;   // The projection jitter without an upscaler
 static bool g_mv_disable_jitter = false; // No projection jitter under the upscaler (A/B of jitter-dependent artifacts)
-// "Performance Test" (see "OnPresent"): GPU timestamps and hook CPU time to ReShade.log ("[ME1 Perf]"). A mode sets the
-// anti-aliasing while it runs (the user's is restored on "Off" or "Current Settings", and never saved). The mode is "Perf::g_test".
-struct PerfTestMode
-{
-   const char* name;
-   bool set_aa = false; // Else the current anti-aliasing (the next three fields unused)
-   SR::Type sr_type = SR::Type::None;
-   bool smaa = false;
-   bool reactive_mask = false;
-};
-constexpr PerfTestMode perf_test_modes[] = {
-   {"Off"},
-   {"Current Settings"},
-   {"DLSS", true, SR::Type::DLSS},
-   {"FSR 3 + Reactive Mask", true, SR::Type::FSR, false, true},
-   {"FSR 3", true, SR::Type::FSR},
-   {"SMAA", true, SR::Type::None, true},
-   {"No AA", true, SR::Type::None, false},
-};
-// Experiments on the game to helper handoff of the SR bridge (see "SR Bridge Profile"): a flush right before the bridge's
-// frame (the frame's work submitted first, the input copies and the signal on their own), and the game device's GPU thread
-// priority ("IDXGIDevice::SetGPUThreadPriority", -7 to 7). Not saved.
-static bool g_bridge_flush_before = false;
-static int g_gpu_thread_priority = 0;
-// "Sweep": these modes in turn, a log window each, over several rounds, then a median per mode against the last one ("No AA")
-constexpr int perf_sweep_modes[] = {2, 3, 4, 5, 6};
-static_assert(std::string_view(perf_test_modes[perf_sweep_modes[std::size(perf_sweep_modes) - 1]].name) == "No AA");
-constexpr Perf::SweepDef perf_sweeps[] = {{"Sweep", perf_sweep_modes}};
-// Per mode, each window's GPU frame, scene, end, hook and CPU frame times, and the end's parts. A log window (120 frames) per mode and
-// round.
-enum PerfColumn : size_t
-{
-   PERF_COLUMN_FRAME,
-   PERF_COLUMN_SCENE,
-   PERF_COLUMN_TAIL,
-   PERF_COLUMN_HOOKS,
-   PERF_COLUMN_CPU_FRAME,
-   PERF_COLUMN_FILL,
-   PERF_COLUMN_UPSCALER,
-   PERF_COLUMN_COPY_BACK,
-   PERF_COLUMN_SCENE_COPY,
-   PERF_COLUMN_COUNT
-};
-static Perf::Sweep<PERF_COLUMN_COUNT> g_perf_sweep = {.defs = perf_sweeps, .rounds = 3, .windows = 1};
-constexpr int perf_settle_frames = 30; // Skipped after a settings change (history reset, targets rebuilt) and the upscaler being ready
-// The scene's tail, from its end: after the fill (with the reactive mask), the upscaler and its copy back, and the tail's end
-enum PerfStamp : size_t
-{
-   PERF_SCENE_START = Perf::FIRST_GAME_STAMP,
-   PERF_SCENE_END,
-   PERF_FILL_END,
-   PERF_UPSCALER_END,
-   PERF_COPY_END,
-   PERF_SCENE_TAIL_END,
-   PERF_STAMP_COUNT
-};
-// "Memory Sweep": these modes in order, one "[ME1 Mem]" log line each once settled (the upscaler ready, then a fixed frame count),
-// so the deltas between lines are each feature's cost. The user's settings are restored at the end.
-struct MemorySweepMode
-{
-   const char* name;
-   SR::Type sr_type = SR::Type::None;
-   bool smaa = false;
-   bool bloom = false;
-   float rcas = 0.f;
-   bool reactive_mask = false;
-};
-constexpr MemorySweepMode memory_sweep_modes[] = {
-   {"No AA, No Bloom"},
-   {"SMAA", SR::Type::None, true},
-   {"SMAA + Bloom", SR::Type::None, true, true},
-   {"SMAA + Bloom + RCAS", SR::Type::None, true, true, 0.5f},
-   {"DLSS + SMAA On + Bloom", SR::Type::DLSS, true, true},
-   {"DLSS + SMAA Off + Bloom", SR::Type::DLSS, false, true},
-   {"FSR 3 + Reactive Mask + Bloom", SR::Type::FSR, false, true, 0.f, true},
-   {"No AA + Bloom (after SR)", SR::Type::None, false, true},
-   {"No AA, No Bloom (after all)"},
-};
-constexpr int memory_sweep_settle_frames = 720;    // Past the idle release ("IDLE_RELEASE_FRAMES")
-constexpr int memory_sweep_max_wait_frames = 3000; // For the upscaler to get ready
-static int g_memory_sweep_step = -1;               // -1 off
 static bool g_sr_reactive_debug_view = false;
-static bool g_sr_tc_from_mask = false;       // The reactive mask as FSR's transparency & composition mask too, instead of the draws' own (OptiScaler does it)
-static bool g_sr_reactive_pass = true;       // Off: the mask still runs, FSR doesn't get it (isolation test)
-static bool g_sr_reactive_skip_fill = false; // The draws still write their mask, the fill doesn't pass it on (isolation test)
-static bool g_sr_reactive_zero_test = false; // The mask cleared to 0 but still passed (isolates FSR's reaction to having one)
 static bool g_sr_reactive_enable = true;
 #else
 static constexpr float g_sr_reactive_scale = 1.f;
@@ -290,8 +107,6 @@ static constexpr bool g_mv_enable = false;
 static constexpr bool g_mv_force_jitter = false;
 static constexpr bool g_mv_disable_jitter = false;
 static constexpr bool g_sr_reactive_enable = true;
-static constexpr bool g_sr_reactive_pass = true;
-static constexpr bool g_sr_reactive_skip_fill = false;
 #endif
 
 // Luma bloom pyramid mip 0 for the uber/blend replacements; clear of t0 (scene) and t1 (blur), the only slots they declare.
@@ -303,11 +118,6 @@ static bool g_hide_ui = false; // Session-only, never persisted: a stuck "on" wo
 // SMAA's and the reactive masks' resources go after this many presents without their pass (the upscaler antialiasing, see
 // "OnPresent"): ~5 s, so menus and loading screens between upscaled frames, which run SMAA, don't recreate them each time
 constexpr uint32_t IDLE_RELEASE_FRAMES = 600;
-#if DEVELOPMENT
-static_assert(memory_sweep_settle_frames > int(IDLE_RELEASE_FRAMES));
-// ReShade's runtime for "Take Screenshot" (the settings callback isn't given it)
-static reshade::api::effect_runtime* g_effect_runtime = nullptr;
-#endif
 #if ENABLE_SMAA
 static bool g_smaa_enable = true;
 static bool g_smaa_t2x = false;             // SMAA T2x: a two phase jitter and the previous frame, through the upscalers' motion vectors
@@ -321,10 +131,6 @@ static bool g_smaa_pred_debug = false;   // show the predication mask instead of
 static bool g_smaa_pred_measure = false; // one-shot: log the mask's coverage above 0.5 and percentiles
 #endif
 #endif
-#if DEVELOPMENT
-// One-shot dump of the copy/uber/gamma cb4 grade rows, disarmed by the gamma pass. On demand: each dump blocks.
-static bool g_dump_pass_cb = false;
-#endif
 
 // Mirrored into GameSettings.LumaBloomEnable for the composites (uber, blend) and the replaced gather: one switch swaps
 // the blooms.
@@ -337,15 +143,6 @@ struct MassEffectGameDeviceData final : public GameDeviceData
    // An unkeyed dgVoodoo build fails SILENTLY (format upgrades still fire, replacements don't); reported after warmup.
    bool ever_matched_final_pass = false;
    uint32_t frames_presented = 0;
-#if DEVELOPMENT
-   // One-shot per DEVICE, not per process: dgVoodoo recreates the device on a resize, which is worth re-reading.
-   bool diag_logged_gather = false;
-   bool diag_logged_rt = false;
-   // Vanilla bloom kernel capture, one-shot: the two filter draws of one frame (H then V) and the gather's constants.
-   uint32_t diag_filter_dumps = 0;
-   // Post-final canvas PS already logged by the HUD permutation net (see "ui_saturated_pixel_shaders")
-   std::unordered_set<uint32_t> diag_post_final_ps;
-#endif
    // Deferred cbuffer readback (MoHA/MELE): copy at the draw, Map the copy from two frames ago without waiting.
    struct DeferredCBRing
    {
@@ -396,8 +193,8 @@ struct MassEffectGameDeviceData final : public GameDeviceData
    float sr_far_plane = SR::SuperResolutionImpl::DrawData{}.far_plane;
    com_ptr<ID3D11ShaderResourceView> mv_scene_srv; // The fill's view of the scene, kept while the scene is the same resource
    // The copy of the scene the first post pass reads (UE3 resolves the scene surface into a texture), null if it reads none. The
-   // upscaler's output goes into the copy only: the first post pass overwrites the scene before anything reads it again (measured,
-   // "scene_reads_after_end"). Into both if the pass also reads the scene or the copy is not render target bindable.
+   // upscaler's output goes into the copy only: the first post pass overwrites the scene before anything reads it again (measured).
+   // Into both if the pass also reads the scene or the copy is not render target bindable.
    com_ptr<ID3D11Resource> mv_scene_copy;
    com_ptr<ID3D11RenderTargetView> mv_scene_copy_rtv;
    bool mv_scene_read_by_end = false; // The first post pass reads the scene itself
@@ -407,34 +204,14 @@ struct MassEffectGameDeviceData final : public GameDeviceData
    int t2x_phase = -1;
    SMAAT2xFrames t2x_frames;
 #if DEVELOPMENT
-   // "Performance Test": GPU timestamps per frame (present to present, the scene from its opening to its first post pass, the end
-   // of the scene: fill (with the reactive mask), the upscaler and copies, see "PerfStamp"); and the CPU time in the scene hooks
-   struct PerfStats
+   // The last complete frame's state, the MCP's "frame.*" counters, taken at present before it's reset. "t2x_phase" is the phase + 1
+   // (0: no jitter).
+   struct FrameSnapshot
    {
-      Perf::Stat frame, scene, end;
-      Perf::Stat end_parts[4]; // The end of the scene: fill, upscaler, copy back, scene copy (the rest)
+      uint32_t uber_ran = 0, sr_active = 0, t2x_active = 0, t2x_phase = 0, mv_filled = 0, mv_jitter_allowed = 0, has_drawn_sr = 0;
+      uint32_t smaa_idle_frames = 0, smaa_width = 0, smaa_height = 0;
    };
-   Perf::TimestampRing<PERF_STAMP_COUNT> perf_timestamps;
-   Perf::Window<PerfStats> perf_window;
-   // The user's anti-aliasing while a mode that sets its own runs
-   SR::Type perf_user_sr_type = SR::Type::None;
-   bool perf_user_smaa = false;
-   bool perf_user_reactive_mask = true;
-   // "Memory Sweep": frames left before the current mode's log line, frames waited for the upscaler, and the user's settings to restore
-   int memory_sweep_settle_frames = 0;
-   int memory_sweep_wait_frames = 0;
-   int gpu_thread_priority = 0;                        // "g_gpu_thread_priority" as last set on the device
-   std::unordered_set<uint64_t> canvas_resources_seen; // The final pass's render targets (mirrors when upgraded), tagged in the report
-   SR::Type memory_user_sr_type = SR::Type::None;
-   bool memory_user_smaa = false;
-   bool memory_user_bloom = false;
-   float memory_user_rcas = 0.f;
-   bool memory_user_reactive_mask = true;
-   // Draws, dispatches and copies reading the scene itself after its end, before a pass or copy overwrote it, and the last such
-   // draw's PS (or CS) hash: this frame's and the last complete frame's (the MCP's)
-   uint32_t scene_reads_after_end = 0, scene_reader = 0;
-   uint32_t last_scene_reads_after_end = 0, last_scene_reader = 0;
-   bool mv_scene_overwritten = false; // A pass or copy wrote the scene after its end (later reads see that, not the upscaled scene)
+   FrameSnapshot last_frame;
 #endif
 
 #if ENABLE_SMAA
@@ -643,62 +420,6 @@ class MassEffect final : public Game
    }
 
 #if DEVELOPMENT
-   // The only honest read of an indirect upgrade: the devkit reports the original handle either way (BL2).
-   static void DumpBoundRenderTarget(ID3D11DeviceContext* native_device_context, const char* label)
-   {
-      char msg[256];
-      ComPtr<ID3D11RenderTargetView> rtv;
-      native_device_context->OMGetRenderTargets(1, rtv.put(), nullptr);
-      if (!rtv)
-      {
-         std::snprintf(msg, sizeof(msg), "[Luma] ME1 DIAG: %s RTV0 NOT BOUND", label);
-         reshade::log::message(reshade::log::level::info, msg);
-         return;
-      }
-      uint4 size;
-      DXGI_FORMAT format;
-      GetResourceInfo(rtv.get(), size, format);
-      std::snprintf(msg, sizeof(msg), "[Luma] ME1 DIAG: %s RTV0 %ux%u res_fmt %s -> upgrade %s",
-         label, size.x, size.y, GetFormatNameSafe(format),
-         format == DXGI_FORMAT_R16G16B16A16_FLOAT ? "OK (fp16)" : "MISSING (not fp16)");
-      reshade::log::message(reshade::log::level::info, msg);
-   }
-
-   // One-shot synchronous readback of b4: the devkit shows the buffers but not their contents. Stalls once per pass.
-   static void DumpConstantRows(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, const char* label, uint32_t first_row, uint32_t row_count, bool vertex_stage = false)
-   {
-      ComPtr<ID3D11Buffer> cb;
-      if (vertex_stage)
-         native_device_context->VSGetConstantBuffers(4, 1, cb.put());
-      else
-         native_device_context->PSGetConstantBuffers(4, 1, cb.put());
-      if (!cb)
-         return;
-      D3D11_BUFFER_DESC bd = {};
-      cb->GetDesc(&bd);
-      if (bd.ByteWidth < (first_row + row_count) * 16)
-         return;
-      D3D11_BUFFER_DESC sd = {};
-      sd.ByteWidth = bd.ByteWidth;
-      sd.Usage = D3D11_USAGE_STAGING;
-      sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-      ComPtr<ID3D11Buffer> staging;
-      if (FAILED(native_device->CreateBuffer(&sd, nullptr, staging.put())))
-         return;
-      native_device_context->CopyResource(staging.get(), cb.get());
-      D3D11_MAPPED_SUBRESOURCE mapped = {};
-      if (FAILED(native_device_context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped)) || mapped.pData == nullptr)
-         return;
-      const float* rows = (const float*)mapped.pData;
-      for (uint32_t r = first_row; r < first_row + row_count; r++)
-      {
-         char msg[256];
-         std::snprintf(msg, sizeof(msg), "[Luma] ME1 DIAG: %s cb4[%u] = %.6f %.6f %.6f %.6f", label, r, rows[r * 4 + 0], rows[r * 4 + 1], rows[r * 4 + 2], rows[r * 4 + 3]);
-         reshade::log::message(reshade::log::level::info, msg);
-      }
-      native_device_context->Unmap(staging.get(), 0);
-   }
-
 #if ENABLE_SMAA
    // Calibration readback (MoHA method): coverage above 0.5 = geometry fraction, typically ~1%. One-shot; stalls.
    static void MeasurePredicationMask(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, ID3D11Texture2D* pred)
@@ -889,12 +610,6 @@ class MassEffect final : public Game
       {
          gd.t2x_phase = -1;
       }
-#if DEVELOPMENT
-      if (auto* const perf_queries = gd.perf_timestamps.frame)
-      {
-         perf_queries->Mark(native_device_context, PERF_SCENE_START);
-      }
-#endif
    }
 
    // DLAA, FSR 3 Native AA or Luma TAA on the jittered scene, its depth (from its alpha, see the fill) and the motion vectors; the result
@@ -975,16 +690,15 @@ class MassEffect final : public Game
          gd.sr_near_plane = float(camera.near_plane);
          gd.sr_far_plane = float(camera.far_plane);
       }
-      // The reactive masks (FSR and Luma TAA; DLSS ignores them)
-      const bool pass_masks = reactive_mask && g_sr_reactive_pass;
       SR::SuperResolutionImpl::DrawData draw_data = {
          .reset = device_data.force_reset_sr,
          .output_color = device_data.sr_output_color.get(),
          .source_color = scene.get(),
          .motion_vectors = gd.mv.texture.get(),
          .depth_buffer = gd.mv.device_depth.get(),
-         .bias_mask = (pass_masks ? gd.mv.reactive.get() : nullptr),
-         .transparency_alpha = (pass_masks ? gd.mv.transparency.get() : nullptr),
+         // The reactive masks (FSR and Luma TAA; DLSS ignores them)
+         .bias_mask = (reactive_mask ? gd.mv.reactive.get() : nullptr),
+         .transparency_alpha = (reactive_mask ? gd.mv.transparency.get() : nullptr),
          // As applied (pixels, +y down)
          .jitter_x = gd.mv.jitter[0],
          .jitter_y = gd.mv.jitter[1],
@@ -992,30 +706,12 @@ class MassEffect final : public Game
          .near_plane = gd.sr_near_plane,
          .far_plane = gd.sr_far_plane,
       };
-#if DEVELOPMENT
-      if (g_sr_tc_from_mask)
-      {
-         draw_data.transparency_alpha = draw_data.bias_mask;
-      }
-      if (g_bridge_flush_before)
-      {
-         native_device_context->Flush();
-      }
-#endif
       if (!sr_implementations[device_data.sr_type]->Draw(sr_instance_data, native_device_context, draw_data))
       {
          // Back to SMAA until the upscaler is picked again
          device_data.sr_suppressed = true;
          return false;
       }
-#if DEVELOPMENT
-      auto* const perf_queries = gd.perf_timestamps.frame;
-      const bool perf_end_parts = perf_queries && perf_queries->Marked(PERF_SCENE_END) && !perf_queries->Marked(PERF_SCENE_TAIL_END);
-      if (perf_end_parts)
-      {
-         perf_queries->Mark(native_device_context, PERF_UPSCALER_END);
-      }
-#endif
       // The copy's alpha is the game's resolve of the same scene (the RGB write mask keeps its linear depth)
       bool copy_only = false;
       if (gd.mv_scene_copy && !gd.mv_scene_read_by_end)
@@ -1045,12 +741,6 @@ class MassEffect final : public Game
       }
       DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), gd.sr_rgb_blend_state.get(), nullptr, copy_vs, copy_ps,
          gd.sr_output_srv.get(), (copy_only ? gd.mv_scene_copy_rtv.get() : gd.mv.scene_rtv.get()), scene_desc.Width, scene_desc.Height);
-#if DEVELOPMENT
-      if (perf_end_parts)
-      {
-         perf_queries->Mark(native_device_context, PERF_COPY_END);
-      }
-#endif
       if (gd.mv_scene_copy && !copy_only)
       {
          native_device_context->CopyResource(gd.mv_scene_copy.get(), scene.get());
@@ -1107,14 +797,6 @@ class MassEffect final : public Game
       if (write_reactive)
       {
          gd.mv.sr_reactive_frame = cb_luma_global_settings.FrameIndex;
-#if DEVELOPMENT
-         if (g_sr_reactive_zero_test)
-         {
-            const FLOAT zero[4] = {};
-            native_device_context->ClearUnorderedAccessViewFloat(gd.mv.reactive_uav.get(), zero);
-            native_device_context->ClearUnorderedAccessViewFloat(gd.mv.transparency_uav.get(), zero);
-         }
-#endif
       }
       return true;
    }
@@ -1124,14 +806,6 @@ class MassEffect final : public Game
    static void EndScene(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data)
    {
       auto& gd = GetGameDeviceData(device_data);
-#if DEVELOPMENT
-      auto* const perf_queries = gd.perf_timestamps.frame;
-      if (perf_queries && perf_queries->Marked(PERF_SCENE_START))
-      {
-         perf_queries->Mark(native_device_context, PERF_SCENE_END);
-      }
-      gd.mv_scene_overwritten = false;
-#endif
       gd.mv.scene_open = false;
       gd.mv.scene_done = true;
       DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
@@ -1139,16 +813,10 @@ class MassEffect final : public Game
       graphics_state.Cache(native_device_context, device_data.uav_max_count);
       compute_state.Cache(native_device_context, device_data.uav_max_count);
       // The reactive and transparency & composition masks, written by the fill from what the alpha blended draws wrote
-      const bool reactive = MotionVectorGame::ReactiveMaskUsed(device_data) && gd.mv.reactive_target_srv && !g_sr_reactive_skip_fill;
+      const bool reactive = MotionVectorGame::ReactiveMaskUsed(device_data) && gd.mv.reactive_target_srv;
       const uint2 output_size = {uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y)};
       const bool write_reactive = reactive && SceneMotionVectors::EnsureReactiveMasks(&gd.mv, native_device, native_device_context, output_size, /*previous*/ false);
       const bool filled = std::exchange(gd.mv.fill_pending, false) && FillMotionVectors(native_device, native_device_context, device_data, write_reactive);
-#if DEVELOPMENT
-      if (filled && perf_queries && perf_queries->Marked(PERF_SCENE_END) && !perf_queries->Marked(PERF_SCENE_TAIL_END))
-      {
-         perf_queries->Mark(native_device_context, PERF_FILL_END);
-      }
-#endif
       // The upscaler's depth comes from the fill
       if (IsSRActive(device_data) && filled)
       {
@@ -1159,26 +827,7 @@ class MassEffect final : public Game
       }
       compute_state.Restore(native_device_context);
       graphics_state.Restore(native_device_context);
-#if DEVELOPMENT
-      if (perf_queries && perf_queries->Marked(PERF_SCENE_END))
-      {
-         perf_queries->Mark(native_device_context, PERF_SCENE_TAIL_END);
-      }
-#endif
    }
-
-#if DEVELOPMENT
-   static void OnInitEffectRuntime(reshade::api::effect_runtime* runtime)
-   {
-      g_effect_runtime = runtime;
-   }
-
-   static void OnDestroyEffectRuntime(reshade::api::effect_runtime* runtime)
-   {
-      if (g_effect_runtime == runtime)
-         g_effect_runtime = nullptr;
-   }
-#endif
 
 public:
    std::unique_ptr<std::byte[]> PatchShaderBytecodeSync(const std::byte* code, size_t& size, reshade::api::pipeline_subobject_type type, uint64_t shader_hash, const std::byte* shader_object, size_t shader_object_size) override
@@ -1192,18 +841,6 @@ public:
    static void SetEvents(bool enable)
    {
       SceneMotionVectors::SetEvents<GetSceneMotionVectors>(enable);
-#if DEVELOPMENT
-      if (enable)
-      {
-         reshade::register_event<reshade::addon_event::init_effect_runtime>(OnInitEffectRuntime);
-         reshade::register_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyEffectRuntime);
-      }
-      else
-      {
-         reshade::unregister_event<reshade::addon_event::init_effect_runtime>(OnInitEffectRuntime);
-         reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyEffectRuntime);
-      }
-#endif
    }
 
    void OnInit(bool async) override
@@ -1211,28 +848,39 @@ public:
 #if DEVELOPMENT
       // For the MCP "luma_dev_values" tool
       Mcp::RegisterToggles({{"mv_enable", &g_mv_enable}, {"mv_debug_view", &g_mv_debug_view}, {"mv_force_jitter", &g_mv_force_jitter}, {"mv_disable_jitter", &g_mv_disable_jitter},
-         {"sr_reactive_enable", &g_sr_reactive_enable}, {"sr_reactive_debug_view", &g_sr_reactive_debug_view}, {"sr_tc_from_mask", &g_sr_tc_from_mask}, {"sr_reactive_pass", &g_sr_reactive_pass},
-         {"sr_reactive_skip_fill", &g_sr_reactive_skip_fill}, { "sr_reactive_zero_test",
-            &g_sr_reactive_zero_test }});
+         {"sr_reactive_enable", &g_sr_reactive_enable}, { "sr_reactive_debug_view",
+            &g_sr_reactive_debug_view }});
       Mcp::RegisterValues({{"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}});
-      Mcp::RegisterToggles({{"hide_ui", &g_hide_ui}, { "dump_pass_cb",
-                               &g_dump_pass_cb }});
-      Mcp::RegisterInts({{ "perf_test",
-         &Perf::g_test,
-         0,
-         int(std::size(perf_test_modes)) - 1,
-         [](DeviceData& device_data, double value)
-         {
-            g_perf_sweep.Stop(); // As the "Performance Test" combo
-            ApplyPerfTestMode(device_data, int(value));
-            return std::string();
-         } }});
+      Mcp::RegisterToggles({{ "hide_ui",
+         &g_hide_ui }});
       Mcp::RegisterMirroredToggle("luma_bloom_enable", &g_luma_bloom_enable, &cb_luma_global_settings.GameSettings.LumaBloomEnable);
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("mv.velocity", mv.texture),
          MCP_GAME_TEXTURE("mv.depth", mv.device_depth),
          MCP_GAME_TEXTURE("sr.reactive", mv.reactive),
          MCP_GAME_TEXTURE("sr.transparency", mv.transparency),
-         MCP_GAME_TEXTURE("sr.draws_mask", mv.reactive_target)});
+         MCP_GAME_TEXTURE("sr.draws_mask", mv.reactive_target),
+         MCP_GAME_TEXTURE("scene.canvas", canvas_res), // These two are released at every present
+         MCP_GAME_TEXTURE("scene.hdr", srv_scene),
+         MCP_GAME_TEXTURE("bloom.mip0", srv_luma_bloom),
+         MCP_GAME_TEXTURE("mv.scene_copy", mv_scene_copy),
+         MCP_GAME_TEXTURE("mv.scene", mv.scene_color),
+         MCP_GAME_TEXTURE("mv.game_depth", mv.depth),
+         MCP_GAME_TEXTURE("smaa.t2x_frame0", t2x_frames.textures[0]),
+         MCP_GAME_TEXTURE("smaa.t2x_frame1", t2x_frames.textures[1]),
+         MCP_GAME_TEXTURE("sr.output", sr_output_srv)});
+      auto& gs = cb_luma_global_settings.GameSettings; // The settings sliders' ranges
+      Mcp::RegisterValues({{"grade.exposure", &gs.Exposure, 0.f, 2.f}, {"grade.contrast", &gs.Contrast, 0.f, 2.f}, {"grade.saturation", &gs.Saturation, 0.f, 2.f},
+         {"grade.highlights_desaturation", &gs.HighlightsDesaturation, 0.f, 1.f}, {"bloom.intensity", &gs.BloomIntensity, 0.f, 2.f}, {"bloom.threshold", &gs.BloomThreshold, 0.f, 4.f},
+         {"video.auto_hdr_enable", &gs.VideoAutoHDREnable, 0.f, 1.f}, {"video.auto_hdr_boost", &gs.VideoAutoHDRBoost, 0.f, 1.f}, {"dithering", &gs.Dithering, 0.f, 1.f}});
+      Mcp::RegisterShaderTags("uber", std::array{kUberPostHash, kUberPostHash_v281});
+      Mcp::RegisterShaderTags("copy", std::array{kCopyPassHash, kCopyPassHash_v281});
+      Mcp::RegisterShaderTags("gamma", std::array{kGammaCorrectionHash, kGammaCorrectionHash_v281});
+      Mcp::RegisterShaderTags("bloom_gather", std::array{kDofBloomGatherHash, kDofBloomGatherHash_v281, kDofBloomGather4Hash, kDofBloomGather4Hash_v281});
+      Mcp::RegisterShaderTags("dof_bloom_blend", std::array{kDofBloomBlendHash, kDofBloomBlendHash_v281});
+      Mcp::RegisterShaderTags("bloom_filter", std::array{kBloomFilterHash, kBloomFilterHash_v281});
+      Mcp::RegisterShaderTags("scene_post", kScenePostHashes);
+      Mcp::RegisterShaderTags("ui", std::vector<uint32_t>(ui_saturated_pixel_shaders.begin(), ui_saturated_pixel_shaders.end()));
+      Mcp::RegisterShaderTags("video", std::array<uint32_t, 2>{0x1A82565B, 0xBCABB365}); // Video_*.hlsl, 2.87.x and 2.81.3
 #if ENABLE_SMAA
       Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"smaa_predication", &g_smaa_predication}, {"smaa_pred_debug", &g_smaa_pred_debug}, { "smaa_pred_measure",
                                &g_smaa_pred_measure }});
@@ -1330,9 +978,18 @@ public:
       // For the MCP "luma_dev_values" tool: the last complete frame's counts
       auto& gd = GetGameDeviceData(device_data);
       SceneMotionVectors::RegisterDevValues(gd.mv, &device_data);
-      Mcp::RegisterCounters({{"mv.scene_reads_after_end", &gd.last_scene_reads_after_end}, { "mv.scene_reader_hash",
-                                &gd.last_scene_reader }},
+      const auto& frame = gd.last_frame;
+      Mcp::RegisterCounters({{"frame.uber_ran", &frame.uber_ran}, {"frame.sr_active", &frame.sr_active}, {"frame.t2x_active", &frame.t2x_active}, {"frame.t2x_phase", &frame.t2x_phase},
+                               {"frame.mv_filled", &frame.mv_filled}, {"frame.mv_jitter_allowed", &frame.mv_jitter_allowed}, {"frame.has_drawn_sr", &frame.has_drawn_sr},
+                               {"frame.smaa_idle_frames", &frame.smaa_idle_frames}, {"frame.smaa_width", &frame.smaa_width}, { "frame.smaa_height",
+                                  &frame.smaa_height }},
          &device_data);
+      // Live read-backs of the game's constants (writable for A/B, until the next readback lands)
+      Mcp::RegisterDevValue({"grade.display_gamma_inverse", Mcp::DevValueKind::Float, &gd.gamma_inverse_live, &device_data});
+      Mcp::RegisterDevValue({"bloom.scale_live", Mcp::DevValueKind::Float, &gd.bloom_scale_live, &device_data});
+      Mcp::RegisterDevValue({"sr.vert_fov", Mcp::DevValueKind::Float, &gd.sr_vert_fov, &device_data});
+      Mcp::RegisterDevValue({"sr.near_plane", Mcp::DevValueKind::Float, &gd.sr_near_plane, &device_data});
+      Mcp::RegisterDevValue({"sr.far_plane", Mcp::DevValueKind::Float, &gd.sr_far_plane, &device_data});
 #endif
    }
 
@@ -1550,40 +1207,10 @@ public:
             return DrawOrDispatchOverrideType::Replaced;
       }
 
-#if DEVELOPMENT
-      // Whether anything reads the upscaled scene itself after its end, while the post passes read a copy of it (the upscaler's
-      // output could then go to the copy only). Off while a "Performance Test" runs: every draw after the scene reads all its views here.
-      if (Perf::g_test == 0 && gd.mv.active && gd.mv.scene_done && !gd.mv_scene_overwritten && gd.mv_scene_copy && gd.mv.scene_color)
-      {
-         com_ptr<ID3D11ShaderResourceView> srvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
-         if ((stages & reshade::api::shader_stage::compute) == reshade::api::shader_stage::compute)
-            native_device_context->CSGetShaderResources(0, UINT(std::size(srvs)), &srvs[0]);
-         else
-            native_device_context->PSGetShaderResources(0, UINT(std::size(srvs)), &srvs[0]);
-         for (const auto& srv : srvs)
-         {
-            com_ptr<ID3D11Resource> resource;
-            if (srv)
-               srv->GetResource(&resource);
-            if (resource && resource == gd.mv.scene_color)
-            {
-               gd.scene_reads_after_end++;
-               gd.scene_reader = uint32_t((stages & reshade::api::shader_stage::compute) == reshade::api::shader_stage::compute ? original_shader_hashes.compute_shaders[0] : original_shader_hashes.pixel_shaders[0]);
-               break;
-            }
-         }
-         if (GetBoundRenderTargetResource(native_device_context).get() == gd.mv.scene_color.get())
-            gd.mv_scene_overwritten = true;
-      }
-#endif
-
       // DLAA/FSR/Luma TAA: the scene's draws with motion vectors or jitter (see "DrawWithMotionVectors"), and the fill and upscaler at
       // its first post pass
       if (gd.mv.active && is_immediate)
       {
-#if DEVELOPMENT
-         const Perf::HookTimer perf_timer{&gd.perf_window.hook_ns}; // The draws' own submission included
-#endif
          // A game draw (not Luma's) with a vertex shader, which the patched shaders can redo
          const bool game_mesh_draw = !is_custom_pass && original_draw_dispatch_func && *original_draw_dispatch_func && (stages & reshade::api::shader_stage::vertex) == reshade::api::shader_stage::vertex;
          if (!gd.mv.scene_done && std::ranges::any_of(kScenePostHashes, [&](uint32_t hash)
@@ -1621,12 +1248,6 @@ public:
                   }
                }
                EndScene(native_device, native_device_context, device_data);
-#if DEVELOPMENT
-               if (GetBoundRenderTargetResource(native_device_context).get() == gd.mv.scene_color.get())
-               {
-                  gd.mv_scene_overwritten = true;
-               }
-#endif
             }
          }
          // Until the scene opens only the depth view matters
@@ -1674,55 +1295,9 @@ public:
          TrackCB4Row(native_device, native_device_context, gd.bloom_cb_ring, 11, 0.f, 4.f, &gd.bloom_scale_live, &gd.bloom_scale_valid); // engine BloomScale, measured 0.1
 #endif
 
-#if DEVELOPMENT
-      // HUD permutation net: logs post-final canvas draws, "saturated" if "ui_saturated_pixel_shaders" clamps them, else
-      // "UNCLAMPED". The net is complete only FOR WHAT DREW.
-      if (is_immediate && !is_custom_pass && device_data.has_drawn_main_post_processing && gd.canvas_res && original_shader_hashes.pixel_shaders[0] != UINT64_MAX)
-      {
-         const uint32_t ps_hash = (uint32_t)original_shader_hashes.pixel_shaders[0];
-         if (!gd.diag_post_final_ps.contains(ps_hash) && GetBoundRenderTargetResource(native_device_context).get() == gd.canvas_res.get())
-         {
-            gd.diag_post_final_ps.insert(ps_hash);
-            ComPtr<ID3D11BlendState> blend_state;
-            float blend_factor[4];
-            UINT sample_mask;
-            native_device_context->OMGetBlendState(blend_state.put(), blend_factor, &sample_mask);
-            D3D11_BLEND_DESC blend_desc = {};
-            if (blend_state)
-               blend_state->GetDesc(&blend_desc);
-            const D3D11_RENDER_TARGET_BLEND_DESC& rt0 = blend_desc.RenderTarget[0];
-            char label[128];
-            std::snprintf(label, sizeof(label), "post-final canvas PS 0x%08X %s blend %u src %u dst %u srcA %u dstA %u", ps_hash, ui_saturated_pixel_shaders.contains(ps_hash) ? "saturated" : "UNCLAMPED", rt0.BlendEnable, rt0.SrcBlend, rt0.DestBlend, rt0.SrcBlendAlpha, rt0.DestBlendAlpha);
-            DumpConstantRows(native_device, native_device_context, label, 10, 2);
-         }
-      }
-
-      if (is_immediate && !gd.diag_logged_gather && IsDofBloomGather(original_shader_hashes))
-      {
-         gd.diag_logged_gather = true;
-         DumpBoundRenderTarget(native_device_context, "bloom buffer");
-         // Vanilla bloom model: BloomScale (PS row 11.x) and 16 tap offsets (VS rows 20..27, xy/wz pairs, UV units).
-         DumpConstantRows(native_device, native_device_context, "gather PS", 8, 4);
-         DumpConstantRows(native_device, native_device_context, "gather VS", 20, 8, true);
-      }
-      // The separable blur: 9 weights (PS rows 10..18), 4 offset pairs and the centre (VS rows 25..29), both directions of one frame.
-      if (is_immediate && gd.diag_filter_dumps < 2 && ContainsPixelShader(original_shader_hashes, kBloomFilterHash, kBloomFilterHash_v281))
-      {
-         gd.diag_filter_dumps++;
-         DumpConstantRows(native_device, native_device_context, gd.diag_filter_dumps == 1 ? "filter#1 PS" : "filter#2 PS", 10, 9);
-         DumpConstantRows(native_device, native_device_context, gd.diag_filter_dumps == 1 ? "filter#1 VS" : "filter#2 VS", 25, 5, true);
-      }
-#endif
-
       // Deliberately AHEAD of the gate below: an unkeyed build must be reported whichever context saw the pass.
       if (!gd.ever_matched_final_pass && (IsFinalColorPass(original_shader_hashes) || IsUberPostPass(original_shader_hashes)))
          gd.ever_matched_final_pass = true;
-
-#if DEVELOPMENT
-      // Which pass encodes: uber row 15.w, copy row 8, gamma row 11.x - measured 1.0 / 1.0 / 0.625.
-      if (is_immediate && g_dump_pass_cb && ContainsPixelShader(original_shader_hashes, kCopyPassHash, kCopyPassHash_v281))
-         DumpConstantRows(native_device, native_device_context, "copy 0x1E37D75B", 8, 1);
-#endif
 
       // The uber pass. Read the hash list before any early-out: is_custom_pass is true for hash-replaced passes too.
       if (is_immediate && !gd.uber_ran_this_frame && IsUberPostPass(original_shader_hashes))
@@ -1735,14 +1310,6 @@ public:
          // Scene at t0 here (fp16, alpha = linear depth): the bloom and SMAA predication source, no extra pass.
          gd.srv_scene.reset();
          native_device_context->PSGetShaderResources(0, 1, gd.srv_scene.put());
-
-#if DEVELOPMENT
-         if (g_dump_pass_cb)
-         {
-            DumpBoundRenderTarget(native_device_context, "uber target (scene B)");
-            DumpConstantRows(native_device, native_device_context, "uber 0xAC8341E0", 8, 9);
-         }
-#endif
 
 #if ENABLE_BLOOM
          BindLumaBloom(native_device, native_device_context, device_data, gd.srv_scene.get());
@@ -1782,21 +1349,6 @@ public:
          if (canvas_rtv)
             canvas_rtv->GetResource(gd.canvas_res.put());
 
-#if DEVELOPMENT
-         if (gd.canvas_res && gd.canvas_resources_seen.insert(uint64_t(gd.canvas_res.get())).second)
-            reshade::log::message(reshade::log::level::info, std::format("[ME1 Mem] new canvas 0x{:X} (#{}) at frame {}: sr={} drawn={} smaa={} uber={}", uint64_t(gd.canvas_res.get()), gd.canvas_resources_seen.size(), cb_luma_global_settings.FrameIndex, int(device_data.sr_type), device_data.has_drawn_sr.load(), g_smaa_enable, gd.uber_ran_this_frame).c_str());
-         if (!gd.diag_logged_rt)
-         {
-            gd.diag_logged_rt = true;
-            DumpBoundRenderTarget(native_device_context, "canvas");
-         }
-         if (g_dump_pass_cb)
-         {
-            DumpConstantRows(native_device, native_device_context, "gamma 0x17CE0932", 8, 4);
-            g_dump_pass_cb = false; // last of the frame's three dumps (copy -> uber -> gamma), so disarm here
-         }
-#endif
-
          // The display gamma this pass applies, for the grade's SDR reference. Once per frame, via the gate above.
          TrackCB4Row(native_device, native_device_context, gd.gamma_cb_ring, 11, 0.25f, 1.f, &gd.gamma_inverse_live, &gd.gamma_inverse_valid); // 1/gamma for gamma in [1, 4]
 
@@ -1823,165 +1375,6 @@ public:
       return DrawOrDispatchOverrideType::None; // never cancel the original draw (the replacement is by hash)
    }
 
-#if DEVELOPMENT
-   static void ApplyPerfTestMode(DeviceData& device_data, int mode_index)
-   {
-      auto& gd = GetGameDeviceData(device_data);
-      const PerfTestMode& mode = perf_test_modes[mode_index];
-      const PerfTestMode& previous_mode = perf_test_modes[Perf::g_test];
-      if (!previous_mode.set_aa && mode.set_aa)
-      {
-         gd.perf_user_sr_type = device_data.sr_type;
-         gd.perf_user_smaa = g_smaa_enable;
-         gd.perf_user_reactive_mask = g_sr_reactive_enable;
-      }
-      if (mode.set_aa || previous_mode.set_aa)
-      {
-         SetSRType(device_data, (mode.set_aa ? mode.sr_type : gd.perf_user_sr_type));
-         device_data.sr_suppressed = false;
-         g_smaa_enable = mode.set_aa ? mode.smaa : gd.perf_user_smaa;
-         g_sr_reactive_enable = mode.set_aa ? mode.reactive_mask : gd.perf_user_reactive_mask;
-      }
-      Perf::g_test = mode_index;
-   }
-
-#if ENABLE_SR_BRIDGE
-   // "SR Bridge Profile Sweep": the next mode whose upscaler this device supports ("sweep_step" -1 to start), its profile requested
-   // at the next present (which latches the upscaler). False when none is left.
-   static bool AdvanceBridgeProfileSweep(DeviceData& device_data)
-   {
-      using namespace BridgeProfile;
-      while (++sweep_step < kSweepSteps && !device_data.sr_implementations_instances.contains(kSweepModes[sweep_step % std::size(kSweepModes)].sr_type))
-         ;
-      if (sweep_step >= kSweepSteps)
-         return false;
-      SetSRType(device_data, kSweepModes[sweep_step % std::size(kSweepModes)].sr_type);
-      state = State::Requested;
-      return true;
-   }
-#endif
-
-   static void ApplyMemorySweepMode(DeviceData& device_data, int step)
-   {
-      auto& gd = GetGameDeviceData(device_data);
-      if (g_memory_sweep_step < 0)
-      {
-         gd.memory_user_sr_type = device_data.sr_type;
-         gd.memory_user_smaa = g_smaa_enable;
-         gd.memory_user_bloom = g_luma_bloom_enable;
-         gd.memory_user_rcas = g_rcas_sharpness;
-         gd.memory_user_reactive_mask = g_sr_reactive_enable;
-      }
-      const bool restore = step < 0;
-      const MemorySweepMode& mode = memory_sweep_modes[restore ? 0 : step];
-      SetSRType(device_data, restore ? gd.memory_user_sr_type : mode.sr_type);
-      g_smaa_enable = restore ? gd.memory_user_smaa : mode.smaa;
-      g_luma_bloom_enable = restore ? gd.memory_user_bloom : mode.bloom;
-      g_rcas_sharpness = restore ? gd.memory_user_rcas : mode.rcas;
-      g_sr_reactive_enable = restore ? gd.memory_user_reactive_mask : mode.reactive_mask;
-      g_memory_sweep_step = step;
-      gd.memory_sweep_settle_frames = memory_sweep_settle_frames;
-      gd.memory_sweep_wait_frames = 0;
-   }
-
-   // The process's GPU memory (DXGI, this process only: the SR bridge's helper is not in it), commit and address space, plus the
-   // mod's own bookkeeping: fp16 mirrors (single mip size), the per pipeline bytecode copies and the motion vector constants copies
-   static void LogMemoryReport(ID3D11Device* native_device, DeviceData& device_data, const char* label)
-   {
-      auto& gd = GetGameDeviceData(device_data);
-      DXGI_QUERY_VIDEO_MEMORY_INFO local = {}, non_local = {};
-      com_ptr<IDXGIDevice> dxgi_device;
-      com_ptr<IDXGIAdapter> adapter;
-      com_ptr<IDXGIAdapter3> adapter3;
-      if (SUCCEEDED(native_device->QueryInterface(&dxgi_device)) && SUCCEEDED(dxgi_device->GetAdapter(&adapter)) && SUCCEEDED(adapter->QueryInterface(&adapter3)))
-      {
-         adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local);
-         adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &non_local);
-      }
-      PROCESS_MEMORY_COUNTERS_EX pmc = {sizeof(pmc)};
-      GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
-      size_t free_va = 0, largest_free_va = 0;
-      MEMORY_BASIC_INFORMATION mbi;
-      for (uintptr_t address = 0; VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof(mbi)); address = uintptr_t(mbi.BaseAddress) + mbi.RegionSize)
-      {
-         if (mbi.State == MEM_FREE)
-         {
-            free_va += mbi.RegionSize;
-            largest_free_va = (std::max)(largest_free_va, size_t(mbi.RegionSize));
-         }
-         if (uintptr_t(mbi.BaseAddress) + mbi.RegionSize < uintptr_t(mbi.BaseAddress))
-            break;
-      }
-      size_t mirrors = 0, mirror_bytes = 0;
-      std::string mirror_list;
-      {
-         const std::shared_lock lock(device_data.mutex);
-         for (const auto& [original, mirror] : device_data.resource_upgrades.original_resources_to_mirrored_upgraded_resources)
-         {
-            mirrors++;
-            mirror_bytes += size_t(mirror.mirror_width) * mirror.mirror_height * 8;
-            // Which ones: the original's format, size, mips and bind flags
-            com_ptr<ID3D11Texture2D> texture;
-            D3D11_TEXTURE2D_DESC desc = {};
-            if (SUCCEEDED(reinterpret_cast<ID3D11Resource*>(original)->QueryInterface(&texture)))
-               texture->GetDesc(&desc);
-            mirror_list += std::format(" [{}x{} format {} mips {} bind 0x{:X} misc 0x{:X}{}{}]", desc.Width, desc.Height, int(desc.Format), desc.MipLevels, desc.BindFlags, desc.MiscFlags, mirror.is_scaled ? " scaled" : "", gd.canvas_resources_seen.contains(mirror.mirror_handle) || gd.canvas_resources_seen.contains(original) ? " canvas" : "");
-         }
-      }
-      size_t pipelines = 0, bytecode_bytes = 0;
-      {
-         const std::shared_lock lock(s_mutex_generic);
-         for (const auto& [handle, pipeline] : device_data.pipeline_cache_by_pipeline_handle)
-         {
-            pipelines++;
-            if (pipeline->subobjects_cache && pipeline->subobjects_cache[0].data)
-               bytecode_bytes += static_cast<const reshade::api::shader_desc*>(pipeline->subobjects_cache[0].data)->code_size;
-         }
-      }
-      size_t vertex_shaders = 0, pixel_shaders = 0;
-      {
-         const std::shared_lock lock(gd.mv.mutex);
-         vertex_shaders = gd.mv.vertex_shaders.size();
-         pixel_shaders = gd.mv.patched_pixel_shaders[size_t(PixelShaderPatch::MOTION_VECTORS)].size();
-      }
-      constexpr double MiB = 1024.0 * 1024.0;
-      reshade::log::message(reshade::log::level::info, std::format("[ME1 Mem] \"{}\" vram local={:.1f} non-local={:.1f} MiB private={:.1f} MiB va free={:.1f} largest={:.1f} MiB mirrors={} ({:.1f} MiB) pipelines={} (bytecode {:.1f} MiB) mv constants pool={} mv shaders vs={} ps={} output={}x{}",
-                                                          label, local.CurrentUsage / MiB, non_local.CurrentUsage / MiB, pmc.PrivateUsage / MiB, free_va / MiB, largest_free_va / MiB, mirrors, mirror_bytes / MiB, pipelines, bytecode_bytes / MiB, gd.mv.constants.pool.size(), vertex_shaders, pixel_shaders, uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y))
-                                                          .c_str());
-      reshade::log::message(reshade::log::level::info, std::format("[ME1 Mem] \"{}\" mirrored originals:{}", label, mirror_list).c_str());
-   }
-#endif
-
-#if DEVELOPMENT
-   // Copies of the scene itself after its end count as reads of it (see "scene_reads_after_end")
-   static void CountSceneCopyAfterEnd(DeviceData& device_data, uint64_t dst_resource, uint64_t src_resource)
-   {
-      auto& gd = GetGameDeviceData(device_data);
-      if (gd.mv.active && gd.mv.scene_done && !gd.mv_scene_overwritten && gd.mv_scene_copy && gd.mv.scene_color)
-      {
-         if (src_resource == uintptr_t(gd.mv.scene_color.get()))
-         {
-            gd.scene_reads_after_end++;
-            gd.scene_reader = 0;
-         }
-         if (dst_resource == uintptr_t(gd.mv.scene_color.get()))
-            gd.mv_scene_overwritten = true;
-      }
-   }
-
-   bool OverrideCopyResource(ID3D11Device* native_device, DeviceData& device_data, uint64_t& dst_resource, uint64_t& src_resource) override
-   {
-      CountSceneCopyAfterEnd(device_data, dst_resource, src_resource);
-      return false;
-   }
-
-   bool OverrideCopyTextureRegion(ID3D11Device* native_device, DeviceData& device_data, uint64_t& dst_resource, uint32_t dst_subresource, const D3D11_BOX* dst_box, uint64_t& src_resource, uint32_t src_subresource, const D3D11_BOX* src_box) override
-   {
-      CountSceneCopyAfterEnd(device_data, dst_resource, src_resource);
-      return false;
-   }
-#endif
-
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
    {
       auto& gd = GetGameDeviceData(device_data);
@@ -1991,6 +1384,18 @@ public:
          reshade::log::message(reshade::log::level::warning,
             "[Luma] ME1: no keyed final color pass seen after warmup -- the dgVoodoo build is probably neither 2.87.3/2.87.5 nor 2.81.3, so every shader replacement is inactive (re-dump the shaders for it).");
 
+#if DEVELOPMENT
+      gd.last_frame = {.uber_ran = gd.uber_ran_this_frame,
+         .sr_active = gd.sr_active,
+         .t2x_active = gd.t2x_active,
+         .t2x_phase = uint32_t(gd.t2x_phase + 1),
+         .mv_filled = gd.mv_filled,
+         .mv_jitter_allowed = gd.mv_jitter_allowed,
+         .has_drawn_sr = device_data.has_drawn_sr.load(),
+         .smaa_idle_frames = gd.smaa_idle_frames,
+         .smaa_width = gd.smaa_w,
+         .smaa_height = gd.smaa_h};
+#endif
       // DLSS/FSR/Luma TAA: the history restarts after any frame it didn't draw (menus, loading, just picked); the selection and the
       // motion vector state are fixed here for the next frame (see "IsSRActive")
       gd.mv_jitter_allowed = device_data.has_drawn_sr;
@@ -2028,200 +1433,6 @@ public:
             gd.mv_scene_copy_rtv.reset();
          }
       }
-#if DEVELOPMENT
-      if (gd.gpu_thread_priority != g_gpu_thread_priority)
-      {
-         com_ptr<IDXGIDevice> dxgi_device;
-         if (SUCCEEDED(native_device->QueryInterface(&dxgi_device)) && SUCCEEDED(dxgi_device->SetGPUThreadPriority(g_gpu_thread_priority)))
-            gd.gpu_thread_priority = g_gpu_thread_priority;
-         else
-            g_gpu_thread_priority = gd.gpu_thread_priority;
-      }
-#if ENABLE_SR_BRIDGE
-      // "SR Bridge Profile" (see "BridgeProfile"): a frame is recorded from present to present
-      {
-         using namespace BridgeProfile;
-         com_ptr<ID3D11DeviceContext> context;
-         if (current || state != State::Off)
-            native_device->GetImmediateContext(&context);
-         if (current)
-         {
-            current->gpu_end = Query(context.get(), D3D11_QUERY_TIMESTAMP);
-            context->End(current->gpu_end.get());
-            context->End(current->disjoint.get());
-            current->cpu_end = Now();
-            current = nullptr;
-         }
-         if (state == State::Requested)
-         {
-            state = State::Off;
-            run_directory = (sweep_step >= 0 ? sweep_directory : OutputDirectory()) / std::format("{}-{}{}{}", device_data.sr_type == SR::Type::DLSS ? "dlss" : "fsr", TimeStamp(),
-                                                                                         g_bridge_flush_before ? "-flush" : "", g_gpu_thread_priority != 0 ? std::format("-priority{}", g_gpu_thread_priority) : "");
-            std::error_code error;
-            std::filesystem::create_directories(run_directory, error);
-            if (!IsSRActive(device_data))
-               reshade::log::message(reshade::log::level::warning, "[ME1 Bridge] the profile needs DLSS or FSR 3 picked");
-            else if (std::filesystem::is_directory(run_directory, error))
-            {
-               SetEnvironmentVariableW(L"LUMA_UPSCALER_PROFILE", (run_directory / "helper.csv").c_str());
-               sr_implementations[device_data.sr_type]->ReleaseResources(device_data.GetSRInstanceData()); // The profile starts with the helper
-               frames.clear();
-               frames.reserve(kFrames); // "current" points into it
-               warmup = 0;
-               state = State::WarmingUp;
-            }
-         }
-         else if (state == State::WarmingUp && IsSRActive(device_data) && sr_implementations[device_data.sr_type]->IsReady(device_data.GetSRInstanceData()) && ++warmup >= kWarmupFrames)
-         {
-            state = State::Recording;
-         }
-         if (state == State::Recording && frames.size() < kFrames)
-         {
-            auto& frame = frames.emplace_back();
-            frame.cpu_begin = Now();
-            frame.disjoint = Query(context.get(), D3D11_QUERY_TIMESTAMP_DISJOINT);
-            context->Begin(frame.disjoint.get());
-            frame.gpu_begin = Query(context.get(), D3D11_QUERY_TIMESTAMP);
-            context->End(frame.gpu_begin.get());
-            current = &frame;
-         }
-         else if (state == State::Recording)
-         {
-            // All recorded: read back (a one-time wait), write, then the helper restarts without the profile (it writes its
-            // file's end on exit)
-            const auto read = [&](ID3D11Query* query) -> uint64_t
-            {
-               uint64_t value = 0;
-               while (query && context->GetData(query, &value, sizeof(value), 0) == S_FALSE)
-                  Sleep(0);
-               return value;
-            };
-            LARGE_INTEGER qpc_frequency;
-            QueryPerformanceFrequency(&qpc_frequency);
-            std::vector<double> frame_gpu_ms, bridge_gpu_ms, draw_cpu_ms;
-            std::string csv = "frame,bridge_n,cpu_begin,cpu_end";
-            for (int i = 0; i < kSteps; i++)
-               csv += std::format(",cpu_step{}", i);
-            csv += ",gpu_begin,gpu_loaded,gpu_end";
-            for (int i = 0; i < kSteps; i++)
-               csv += std::format(",gpu_step{}", i);
-            csv += ",gpu_frequency,disjoint,qpc_frequency\n";
-            for (size_t i = 0; i < frames.size(); i++)
-            {
-               const Frame& frame = frames[i];
-               D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint = {};
-               while (context->GetData(frame.disjoint.get(), &disjoint, sizeof(disjoint), 0) == S_FALSE)
-                  Sleep(0);
-               csv += std::format("{},{},{},{}", i, frame.bridge_n, frame.cpu_begin, frame.cpu_end);
-               for (int j = 0; j < kSteps; j++)
-                  csv += std::format(",{}", frame.cpu_step[j]);
-               const uint64_t gpu_begin = read(frame.gpu_begin.get()), gpu_end = read(frame.gpu_end.get());
-               csv += std::format(",{},{},{}", gpu_begin, gpu_begin, gpu_end); // No load span: "gpu_loaded" is the begin
-               uint64_t gpu_steps[kSteps];
-               for (int j = 0; j < kSteps; j++)
-               {
-                  gpu_steps[j] = read(frame.gpu_step[j].get());
-                  csv += std::format(",{}", gpu_steps[j]);
-               }
-               csv += std::format(",{},{},{}\n", disjoint.Frequency, int(disjoint.Disjoint), qpc_frequency.QuadPart);
-               if (frame.bridge_n && !disjoint.Disjoint && disjoint.Frequency)
-               {
-                  const double gpu_ms = 1000.0 / double(disjoint.Frequency), cpu_ms = 1000.0 / double(qpc_frequency.QuadPart);
-                  frame_gpu_ms.push_back(double(gpu_end - gpu_begin) * gpu_ms);
-                  bridge_gpu_ms.push_back(double(gpu_steps[kSteps - 1] - gpu_steps[0]) * gpu_ms);
-                  draw_cpu_ms.push_back(double(frame.cpu_step[kSteps - 1] - frame.cpu_step[0]) * cpu_ms);
-               }
-            }
-            std::ofstream(run_directory / "game.csv", std::ios::binary) << csv;
-            SetEnvironmentVariableW(L"LUMA_UPSCALER_PROFILE", nullptr);
-            if (auto* instance = device_data.GetSRInstanceData())
-               sr_implementations[device_data.sr_type]->ReleaseResources(instance);
-            frames.clear();
-            state = State::Off;
-            reshade::log::message(reshade::log::level::info, std::format("[ME1 Bridge] profile of {} frames written to \"{}\"", kFrames, run_directory.string()).c_str());
-            if (sweep_step >= 0)
-            {
-               auto& results = sweep_results[sweep_step % std::size(kSweepModes)];
-               results[0].push_back(Perf::Median(frame_gpu_ms));
-               results[1].push_back(Perf::Median(bridge_gpu_ms));
-               results[2].push_back(Perf::Median(draw_cpu_ms));
-               if (!AdvanceBridgeProfileSweep(device_data))
-               {
-                  std::string summary;
-                  for (size_t i = 0; i < std::size(kSweepModes); i++)
-                  {
-                     if (sweep_results[i][0].empty())
-                        continue;
-                     const std::string line = std::format("[ME1 Bridge] sweep mode=\"{}\" runs={} frame GPU median={:.3f} ms bridge GPU median={:.3f} ms bridge CPU in Draw median={:.3f} ms",
-                        kSweepModes[i].name, sweep_results[i][0].size(), Perf::Median(sweep_results[i][0]), Perf::Median(sweep_results[i][1]), Perf::Median(sweep_results[i][2]));
-                     reshade::log::message(reshade::log::level::info, line.c_str());
-                     summary += line + "\n";
-                  }
-                  std::ofstream(sweep_directory / "sweep.txt", std::ios::binary) << summary;
-                  SetSRType(device_data, sweep_user_sr_type);
-                  sweep_step = -1;
-               }
-            }
-         }
-      }
-#endif
-      // "Memory Sweep": a mode settles for a fixed frame count after the upscaler is ready (lazy targets created, released ones
-      // flushed), or logs anyway once the helper failed to get ready in time
-      if (g_memory_sweep_step >= 0)
-      {
-         const bool not_ready = IsSRActive(device_data) && !sr_implementations[device_data.sr_type]->IsReady(device_data.GetSRInstanceData());
-         if (not_ready && ++gd.memory_sweep_wait_frames < memory_sweep_max_wait_frames)
-            gd.memory_sweep_settle_frames = memory_sweep_settle_frames;
-         else if (--gd.memory_sweep_settle_frames <= 0)
-         {
-            LogMemoryReport(native_device, device_data, std::format("{}{}", memory_sweep_modes[g_memory_sweep_step].name, not_ready ? " (upscaler not ready)" : "").c_str());
-            ApplyMemorySweepMode(device_data, g_memory_sweep_step + 1 < int(std::size(memory_sweep_modes)) ? g_memory_sweep_step + 1 : -1);
-         }
-      }
-      // "Performance Test": closes this frame's timestamp set, reads back the finished ones (a log line every 120 frames, the first 30
-      // after a settings change or a pause skipped), opens the next frame's
-      com_ptr<ID3D11DeviceContext> perf_context;
-      native_device->GetImmediateContext(&perf_context);
-      gd.perf_timestamps.Close(perf_context.get());
-      if (Perf::g_test != 0)
-      {
-         auto& window = gd.perf_window;
-         const std::string aa = IsSRActive(device_data) ? (device_data.sr_type == SR::Type::DLSS ? "DLSS" : "FSR") : (g_mv_enable ? "MV only" : "none");
-         const std::string settings = std::format("mode=\"{}\" hook_timers={} aa={} mask={} scale={:.2f} threshold={:.2f} tc={} output={}x{}", perf_test_modes[Perf::g_test].name, Perf::g_hook_timers, aa, IsSRActive(device_data) && device_data.sr_type == SR::Type::FSR && g_sr_reactive_enable, g_sr_reactive_scale, g_sr_reactive_threshold, g_sr_tc_from_mask, uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));
-         // Also until the upscaler draws (the SR bridge's helper takes seconds to start, passing the color through meanwhile)
-         const bool measuring = window.Present(settings, perf_settle_frames, IsSRActive(device_data) && !sr_implementations[device_data.sr_type]->IsReady(device_data.GetSRInstanceData()));
-         auto& stats = window.stats;
-         window.disjoint += gd.perf_timestamps.Collect(perf_context.get(), measuring, [&](const auto& frame)
-            {
-               stats.frame.Add(frame.Ms(Perf::FRAME_START, Perf::FRAME_END));
-               if (!frame.Has(PERF_SCENE_START) || !frame.Has(PERF_SCENE_END))
-                  return;
-               stats.scene.Add(frame.Ms(PERF_SCENE_START, PERF_SCENE_END));
-               if (!frame.Has(PERF_SCENE_TAIL_END))
-                  return;
-               stats.end.Add(frame.Ms(PERF_SCENE_END, PERF_SCENE_TAIL_END));
-               if (frame.Has(PERF_FILL_END) && frame.Has(PERF_UPSCALER_END) && frame.Has(PERF_COPY_END))
-               {
-                  const size_t bounds[5] = {PERF_SCENE_END, PERF_FILL_END, PERF_UPSCALER_END, PERF_COPY_END, PERF_SCENE_TAIL_END};
-                  for (int part = 0; part < 4; part++)
-                     stats.end_parts[part].Add(frame.Ms(bounds[part], bounds[part + 1]));
-               } });
-         window.Finish(measuring, [&]
-            {
-            const double fill = stats.end_parts[0].Average(), upscaler = stats.end_parts[1].Average(), copy_back = stats.end_parts[2].Average(), scene_copy = stats.end_parts[3].Average();
-            const double hooks = window.HookMs();
-            reshade::log::message(reshade::log::level::info, std::format("[ME1 Perf] {} gpu frame avg/max={:.3f}/{:.3f} ms scene avg/max={:.3f}/{:.3f} ms ({}) end avg/max={:.3f}/{:.3f} ms ({}) = fill {:.3f} + upscaler {:.3f} + copy back {:.3f} + scene copy {:.3f} ms ({}) cpu frame avg={:.3f} ms cpu hooks={:.3f} ms/frame samples={}/{} disjoint={}",
-                                                                settings, stats.frame.Average(), stats.frame.max_ms, stats.scene.Average(), stats.scene.max_ms, stats.scene.samples, stats.end.Average(), stats.end.max_ms, stats.end.samples, fill, upscaler, copy_back, scene_copy, stats.end_parts[0].samples, window.CpuFrameMs(), hooks, stats.frame.samples, window.frames, window.disjoint)
-                                                                .c_str());
-            // The row in "PerfColumn" order
-            g_perf_sweep.OnWindow(Perf::g_test, {stats.frame.Average(), stats.scene.Average(), stats.end.Average(), hooks, window.CpuFrameMs(), fill, upscaler, copy_back, scene_copy}, [&](int mode_index)
-               { ApplyPerfTestMode(device_data, mode_index); }, [&](int mode, int baseline_mode, double baseline)
-               {
-                     const double cpu_frame = g_perf_sweep.Median(mode, PERF_COLUMN_CPU_FRAME);
-                     reshade::log::message(reshade::log::level::info, std::format("[ME1 Perf] sweep mode=\"{}\" hook_timers={} windows={} cpu frame median={:.3f} ms ({:.1f} fps) gpu frame median={:.3f} ms ({:+.3f} vs \"{}\") scene median={:.3f} ms end median={:.3f} ms (fill {:.3f} upscaler {:.3f} copy back {:.3f} scene copy {:.3f}) cpu hooks median={:.3f} ms/frame", perf_test_modes[mode].name, Perf::g_hook_timers, g_perf_sweep.results[mode].size(), cpu_frame, cpu_frame > 0.0 ? 1000.0 / cpu_frame : 0.0, g_perf_sweep.Median(mode, PERF_COLUMN_FRAME), g_perf_sweep.Median(mode, PERF_COLUMN_FRAME) - baseline, perf_test_modes[baseline_mode].name, g_perf_sweep.Median(mode, PERF_COLUMN_SCENE), g_perf_sweep.Median(mode, PERF_COLUMN_TAIL), g_perf_sweep.Median(mode, PERF_COLUMN_FILL), g_perf_sweep.Median(mode, PERF_COLUMN_UPSCALER), g_perf_sweep.Median(mode, PERF_COLUMN_COPY_BACK), g_perf_sweep.Median(mode, PERF_COLUMN_SCENE_COPY), g_perf_sweep.Median(mode, PERF_COLUMN_HOOKS)).c_str()); }); });
-         gd.perf_timestamps.Open(native_device, perf_context.get());
-      }
-#endif
       // The pooled vc4 copies only the pool holds are free for the next ones, as many as the last frame asked for; without motion
       // vectors, none
       gd.mv.constants.TrimPool(gd.mv.active);
@@ -2245,8 +1456,6 @@ public:
       SetTextureMipLodBias(nullptr, device_data, mip_lod_bias);
 #if DEVELOPMENT
       gd.mv.last_stats = std::exchange(gd.mv.stats, {});
-      gd.last_scene_reads_after_end = std::exchange(gd.scene_reads_after_end, 0);
-      gd.last_scene_reader = std::exchange(gd.scene_reader, 0);
       // "MV Debug View": Core's debug draw of the target, absolute values in pixels
       {
          const std::shared_lock lock(gd.mv.mutex);
@@ -2407,50 +1616,6 @@ public:
       ImGui::Checkbox("MV Disable Jitter", &g_mv_disable_jitter);
       if (ImGui::IsItemHovered())
          ImGui::SetTooltip("No projection jitter under the upscaler (it gets zero jitter): isolates artifacts that come from the jitter. Not saved.");
-      Perf::DrawCombo(perf_test_modes, &g_perf_sweep, [&](int mode_index)
-         { ApplyPerfTestMode(device_data, mode_index); });
-      if (ImGui::IsItemHovered())
-         ImGui::SetTooltip("Logs GPU and CPU times every 120 frames ([ME1 Perf] in ReShade.log): the frame, the scene, the end of the scene\n(fill with the reactive mask, the upscaler, copies) and the scene hooks' CPU time. The first 30 frames after a settings change are skipped.\nKeep the camera still; compare by toggling FSR and the mask. \"Sweep\" runs every mode, 3 rounds, then logs medians. Not saved.");
-      ImGui::Checkbox("Hook Timers", &Perf::g_hook_timers);
-      if (ImGui::IsItemHovered())
-         ImGui::SetTooltip("Times the motion vector draw hook for \"cpu hooks\" (two clock reads each, thousands a frame).\nRun a Sweep with it off to see their own cost in the frame times. The test also turns off the per draw diagnostics.");
-      const std::string memory_sweep_label = g_memory_sweep_step >= 0 ? std::format("Memory Sweep ({}/{})", g_memory_sweep_step + 1, std::size(memory_sweep_modes)) : std::string("Memory Sweep");
-      if (ImGui::Button(memory_sweep_label.c_str()) && g_memory_sweep_step < 0 && Perf::g_test == 0)
-      {
-         LogMemoryReport(device_data.native_device, device_data, "Current Settings");
-         ApplyMemorySweepMode(device_data, 0);
-      }
-      if (ImGui::IsItemHovered())
-         ImGui::SetTooltip("Runs each mode (no AA, SMAA, bloom, RCAS, DLSS with and without SMAA, FSR 3 with the mask, back to none) and logs the\nprocess's GPU memory, commit and address space once each settles ([ME1 Mem] in ReShade.log), then restores the settings.\nKeep the camera still. Not with a Performance Test. Not saved.");
-#if ENABLE_SR_BRIDGE
-      if (ImGui::Button(BridgeProfile::state == BridgeProfile::State::Off ? "SR Bridge Profile" : "SR Bridge Profile (running)") && BridgeProfile::state == BridgeProfile::State::Off)
-         BridgeProfile::state = BridgeProfile::State::Requested;
-      if (ImGui::IsItemHovered())
-         ImGui::SetTooltip("With DLSS or FSR 3 picked: restarts the helper with its profile, then records %u upscaled frames of the bridge's steps\n(GPU timestamps and CPU times) into \"LumaBridgeProfile\\<upscaler>-<time>\" next to the exe: game.csv and helper.csv.\nThe helper restarts again at the end. Keep the camera still.", BridgeProfile::kFrames);
-      {
-         using namespace BridgeProfile;
-         const std::string sweep_label = sweep_step >= 0 ? std::format("SR Bridge Profile Sweep ({}/{})", sweep_step + 1, kSweepSteps) : std::string("SR Bridge Profile Sweep");
-         if (ImGui::Button(sweep_label.c_str()) && sweep_step < 0 && state == State::Off)
-         {
-            sweep_user_sr_type = device_data.sr_type;
-            for (auto& results : sweep_results)
-               for (auto& column : results)
-                  column.clear();
-            sweep_directory = OutputDirectory() / ("sweep-" + TimeStamp());
-            sweep_step = -1;
-            if (!AdvanceBridgeProfileSweep(device_data))
-               sweep_step = -1;
-         }
-         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Profiles DLSS and FSR 3, %d rounds interleaved\n(~10 s a run), into \"LumaBridgeProfile\\sweep-<time>\", then logs \"[ME1 Bridge] sweep\" lines (medians) and restores\nthe upscaler. Keep the camera still and the overlay closed.", kSweepRounds);
-      }
-      ImGui::Checkbox("SR Bridge Flush Before", &g_bridge_flush_before);
-      if (ImGui::IsItemHovered())
-         ImGui::SetTooltip("Flushes the game's commands right before the SR bridge's frame, so its input copies and signal to the helper go on\ntheir own. An experiment on the handoff's latency (profile with and without). Not saved.");
-      ImGui::SliderInt("GPU Thread Priority", &g_gpu_thread_priority, -7, 7);
-      if (ImGui::IsItemHovered())
-         ImGui::SetTooltip("IDXGIDevice::SetGPUThreadPriority on the game's device (0 = default). An experiment on the SR bridge's handoff. Not saved.");
-#endif
       ImGui::Checkbox("FSR Reactive Mask", &g_sr_reactive_enable);
       if (ImGui::IsItemHovered())
          ImGui::SetTooltip("Marks the pixels alpha blended draws drew, so FSR trusts their history less: all of them as reactive (over the\nthreshold), the non-additive ones (smoke, glass, water) also as transparency & composition. Not saved.");
@@ -2459,12 +1624,6 @@ public:
       if (ImGui::IsItemHovered())
          ImGui::SetTooltip("Scaled reactivity under it is 0, over it 0.9 (AMD's binary mask; AMD 0.2, default 0.5: lower makes static glows shake). 0: the scaled reactivity itself.");
       ImGui::Checkbox("FSR Reactive Debug View", &g_sr_reactive_debug_view);
-      ImGui::Checkbox("FSR T&C From Mask", &g_sr_tc_from_mask);
-      if (ImGui::IsItemHovered())
-         ImGui::SetTooltip("Passes the reactive mask as FSR's transparency & composition mask too, instead of the alpha blended draws' own. Not saved.");
-      ImGui::Checkbox("FSR Reactive Zero Test", &g_sr_reactive_zero_test);
-      ImGui::Checkbox("FSR Reactive Pass", &g_sr_reactive_pass);
-      ImGui::Checkbox("FSR Reactive Skip Fill", &g_sr_reactive_skip_fill);
       ImGui::Checkbox("MV Debug View", &g_mv_debug_view);
       if (ImGui::IsItemHovered())
          ImGui::SetTooltip("Shows the motion vector target (absolute, in pixels) through Core's debug draw.");
@@ -2479,13 +1638,6 @@ public:
       DrawSettingSlider("Contrast", "Contrast", &gs.Contrast, gs_def.Contrast, 0.f, 2.f, "Overall image contrast, HDR only (1 = vanilla).");
       DrawSettingSlider("Saturation", "Saturation", &gs.Saturation, gs_def.Saturation, 0.f, 2.f, "Color saturation, HDR only (1 = vanilla).");
       DrawSettingSlider("Highlights Desaturation", "HighlightsDesaturation", &gs.HighlightsDesaturation, gs_def.HighlightsDesaturation, 0.f, 1.f, "How far the brightest sources fade to neutral white, HDR only (0 = keep color at any brightness).");
-
-#if DEVELOPMENT
-      if (ImGui::Button("Dump Pass Constants"))
-         g_dump_pass_cb = true;
-      if (ImGui::IsItemHovered())
-         ImGui::SetTooltip("Log the copy/uber/gamma passes' cb4 grade rows for the next frame to ReShade.log.\nMeasured 1.0 / 1.0 / 0.625 - press it on a gameplay frame, not on a loading fade.\nEach dump blocks on a GPU read.");
-#endif
 
 #if ENABLE_BLOOM
       ImGui::SeparatorText("Bloom");
@@ -2519,14 +1671,6 @@ public:
       ImGui::Checkbox("Hide Gameplay UI", &g_hide_ui);
       if (ImGui::IsItemHovered())
          ImGui::SetTooltip("Disables the in-game UI.");
-#if DEVELOPMENT
-      ImGui::BeginDisabled(g_effect_runtime == nullptr);
-      if (ImGui::Button("Take Screenshot"))
-         g_effect_runtime->save_screenshot();
-      ImGui::EndDisabled();
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-         ImGui::SetTooltip("Saves a screenshot through ReShade (its screenshot folder and format; HDR PNG in HDR). The Luma panel isn't captured.");
-#endif
    }
 
    void PrintImGuiAbout() override
