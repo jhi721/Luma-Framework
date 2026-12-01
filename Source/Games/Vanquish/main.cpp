@@ -707,9 +707,7 @@ class Vanquish final : public Game
                .mvs_x_scale = float(scene_desc.Width),
                .mvs_y_scale = float(scene_desc.Height),
                .auto_exposure = sr.type != SR::Type::FSR,
-               // DLAA on HDR input takes preset J or K, never L or M (DLSS-Best-Practices PRE-4): "Default" picks
-               // K (11), so NVIDIA can't change it over the air; an explicit choice is kept
-               .render_preset = (dlss_render_preset != 0 ? dlss_render_preset : 11u),
+               .render_preset = dlss_render_preset,
             };
             sr.implementation->UpdateSettings(sr.instance_data, native_device_context, settings_data);
             // FSR requires a FOV (it errors on 0): a camera without a usable projection keeps the last one. The projection alone (the

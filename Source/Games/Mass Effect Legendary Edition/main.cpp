@@ -2517,9 +2517,7 @@ class MassEffectLE final : public Game
          .mvs_x_scale = float(render_width),
          .mvs_y_scale = float(render_height),
          .auto_exposure = device_data.sr_type != SR::Type::FSR, // FSR's clips highlights (Luma canon)
-         // DLAA on scene-referred HDR input takes preset J or K, never L or M (DLSS best practices PRE-4: L crushes saturated
-         // highlights): "Default" picks K (11); an explicit choice is kept
-         .render_preset = (dlss_render_preset != 0 ? dlss_render_preset : 11u),
+         .render_preset = dlss_render_preset,
       };
       sr_implementations[device_data.sr_type]->UpdateSettings(sr_instance_data, native_device_context, settings_data);
 

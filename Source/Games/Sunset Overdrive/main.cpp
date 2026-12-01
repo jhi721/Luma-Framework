@@ -534,8 +534,7 @@ public:
          .mvs_jittered = false,
          // DLSS's own (DLSS-Best-Practices EXP-4), and Luma TAA's. FSR's clips highlights, so it gets the tonemap's exposure below.
          .auto_exposure = sr.type != SR::Type::FSR,
-         // "Default" is K for DLAA (L and M crush hues)
-         .render_preset = (dlss_render_preset != 0 ? dlss_render_preset : 11u),
+         .render_preset = dlss_render_preset,
       };
       auto& sr_implementation = *sr.implementation;
       sr_implementation.UpdateSettings(sr_instance_data, native_device_context, settings_data);
