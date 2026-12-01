@@ -428,14 +428,10 @@ struct BorderlandsGotyGameDeviceData final : public GameDeviceData
    uint32_t smaa_frame = 0;
    uint32_t snapshot_frame = 0;
    uint32_t smaa_out_frame = 0;
-   // SMAA T2x: fixed at present for the next frame like "sr_active". The jitter phase of this frame (-1 without), the antialiased linear
-   // frames of the two phases, and the frame the last one was written
+   // SMAA T2x: fixed at present for the next frame like "sr_active". The jitter phase of this frame (-1 without).
    bool t2x_active = false;
    int t2x_phase = -1;
-   ComPtr<ID3D11Texture2D> t2x_frames[2];
-   ComPtr<ID3D11RenderTargetView> t2x_frame_rtvs[2];
-   ComPtr<ID3D11ShaderResourceView> t2x_frame_srvs[2];
-   uint32_t t2x_frame = 0;
+   SMAAT2xFrames t2x_frames;
 
    // --- XeGTAO scratch (all at the game's AO full-res; cached, rebuilt on size change). ---
    // Game inputs captured per frame (reset in OnPresent): full-res r24 scene depth (deinterleave t0) and
@@ -660,16 +656,6 @@ struct BorderlandsGotyGameDeviceData final : public GameDeviceData
       mv_srv.reset();
       mv_uav.reset();
       ReleaseReactiveMasks(); // Sized like it
-   }
-
-   void ReleaseT2xFrames()
-   {
-      for (int i = 0; i < 2; i++)
-      {
-         t2x_frames[i].reset();
-         t2x_frame_rtvs[i].reset();
-         t2x_frame_srvs[i].reset();
-      }
    }
 
    void ReleaseSMAAOutput()
@@ -1083,12 +1069,11 @@ class BorderlandsGoty final : public Game
       // Halton (2, 3) over the upscaler's phase count; pixels to NDC (y up)
       const SR::InstanceData* const sr_instance_data = IsSRActive(device_data) ? device_data.GetSRInstanceData() : nullptr;
       game_device_data.mv_jitter = (((sr_instance_data || g_mv_force_jitter) && !g_mv_disable_jitter) ? GetSRJitter(device_data, sr_instance_data) : std::array<float, 2>{});
-      // SMAA T2x: the sample offsets (0.25, 0.25) then (-0.25, -0.25) in y down pixels, for "SMAA.hlsl"'s T2x subsample indices 1 and
-      // 2. That is its table read with y up, which measured better (docs/SMAA-Lab.md). The projection moves the other way.
-      game_device_data.t2x_phase = ((game_device_data.t2x_active && !g_mv_disable_jitter && game_device_data.t2x_frames[0] && game_device_data.t2x_frame + 1 == cb_luma_global_settings.FrameIndex) ? int(cb_luma_global_settings.FrameIndex & 1) : -1);
+      // SMAA T2x: its two phase jitter instead (see "SMAAT2xFrames::JitterShift"), not with the jitter disabled
+      game_device_data.t2x_phase = game_device_data.t2x_frames.Phase(game_device_data.t2x_active && !g_mv_disable_jitter, cb_luma_global_settings.FrameIndex);
       if (game_device_data.t2x_phase >= 0)
       {
-         const float shift = (game_device_data.t2x_phase == 0 ? -0.25f : 0.25f);
+         const float shift = SMAAT2xFrames::JitterShift(game_device_data.t2x_phase);
          game_device_data.mv_jitter = {shift, shift};
       }
       game_device_data.mv_jitter_ndc = {game_device_data.mv_jitter[0] * 2.f / device_data.output_resolution.x, game_device_data.mv_jitter[1] * -2.f / device_data.output_resolution.y};
@@ -2403,28 +2388,15 @@ public:
          auto* const t2x_blend_ps = FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("BL SMAA T2x Neighborhood Blending PS"));
          auto* const t2x_resolve_ps = FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("BL SMAA T2x Resolve PS"));
          const uint32_t frame_index = cb_luma_global_settings.FrameIndex;
-         bool t2x = smaa && gd.t2x_active && gd.mv_filled && gd.t2x_frame != frame_index && gd.mv_srv && t2x_weight_ps && t2x_blend_ps && t2x_resolve_ps && copy_vs && GetViewTextureSize(gd.mv_srv.get()) == uint2{w, h};
-         const int t2x_current = int(frame_index & 1);
-         bool t2x_history = gd.t2x_frames[0] && gd.t2x_frame + 1 == frame_index;
-         if (t2x && GetViewTextureSize(gd.t2x_frame_srvs[0].get()) != uint2{w, h})
+         bool t2x = smaa && gd.t2x_active && gd.mv_filled && gd.t2x_frames.frame != frame_index && gd.mv_srv && t2x_weight_ps && t2x_blend_ps && t2x_resolve_ps && copy_vs && GetViewTextureSize(gd.mv_srv.get()) == uint2{w, h};
+         bool t2x_history = gd.t2x_frames.HasHistory(frame_index);
+         if (t2x)
          {
-            t2x_history = false;
-            gd.ReleaseT2xFrames();
-            for (int i = 0; i < 2; i++)
-            {
-               if (!CreateDefaultTex(native_device, w, h, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, std::addressof(gd.t2x_frames[i])) ||
-                   FAILED(native_device->CreateRenderTargetView(gd.t2x_frames[i].get(), nullptr, gd.t2x_frame_rtvs[i].put())) ||
-                   FAILED(native_device->CreateShaderResourceView(gd.t2x_frames[i].get(), nullptr, gd.t2x_frame_srvs[i].put())))
-               {
-                  gd.ReleaseT2xFrames();
-                  break;
-               }
-            }
-            t2x = gd.t2x_frames[0].get() != nullptr;
+            t2x = gd.t2x_frames.Ensure(native_device, uint2{w, h}, &t2x_history);
          }
 
          // b1: the metrics, the predication threshold scale and T2x's subsample indices for the jitter phase (see "OpenScene"), 0 for 1x
-         const float subsample_indices = ((t2x && gd.t2x_phase >= 0) ? float(gd.t2x_phase + 1) : 0.f);
+         const float subsample_indices = SMAAT2xFrames::SubsampleIndices(t2x ? gd.t2x_phase : -1);
          const float metrics[12] = {1.f / (float)w, 1.f / (float)h, (float)w, (float)h, (pred_ok ? 2.f : 1.f), 0.f, 0.f, 0.f, subsample_indices, subsample_indices, subsample_indices, 0.f};
          if (smaa && !PatchedDraws::WriteDynamicConstants(native_device, native_device_context, std::addressof(gd.cb_smaa_metrics), metrics, sizeof(metrics)))
             return fallback;
@@ -2524,27 +2496,18 @@ public:
             ID3D11RenderTargetView* const smaa_output_rtv = (smaa_into_temp ? gd.tex_smaa_out_rtv.get() : color_rtv.get());
             const SMAAT2xPasses t2x_passes = {.blending_weight_calculation_ps = t2x_weight_ps, .neighborhood_blending_ps = t2x_blend_ps, .velocity = gd.mv_srv.get()};
             DrawSMAA(native_device, native_device_context, device_data,
-               t2x ? gd.t2x_frame_rtvs[t2x_current].get() : smaa_output_rtv, gd.srv_input.get(), gd.srv_input.get(),
+               (t2x ? gd.t2x_frames.rtvs[frame_index & 1].get() : smaa_output_rtv), gd.srv_input.get(), gd.srv_input.get(),
                pred_ok ? gd.srv_pred.get() : nullptr /*predication (plane-deviation edge-ness)*/, gd.cb_smaa_metrics.get(),
                t2x ? &t2x_passes : nullptr);
             if (t2x)
             {
-               // The resolve: t0 this frame, t1 the previous one or this one again without a history, t2 the motion vectors, s0 linear and
-               // s1 point, b1 the metrics (DrawSMAA restored the game's)
+               // The resolve reads the metrics at b1 too (DrawSMAA restored the game's)
                DrawStateStack<DrawStateStackType::FullGraphics> resolve_state;
                resolve_state.Cache(native_device_context, device_data.uav_max_count);
-               // The motion vector target may still be bound for output: its SRV would be null
-               native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
-               ID3D11ShaderResourceView* const resolve_srvs[2] = {gd.t2x_frame_srvs[t2x_history ? (t2x_current ^ 1) : t2x_current].get(), gd.mv_srv.get()};
-               native_device_context->PSSetShaderResources(1, 2, resolve_srvs);
-               ID3D11SamplerState* const resolve_samplers[2] = {device_data.sampler_state_linear.get(), device_data.sampler_state_point.get()};
-               native_device_context->PSSetSamplers(0, 2, resolve_samplers);
                ID3D11Buffer* const metrics_cb = gd.cb_smaa_metrics.get();
                native_device_context->PSSetConstantBuffers(1, 1, &metrics_cb);
-               DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr,
-                  copy_vs, t2x_resolve_ps, gd.t2x_frame_srvs[t2x_current].get(), smaa_output_rtv, w, h, false);
+               gd.t2x_frames.Resolve(native_device_context, device_data, copy_vs, t2x_resolve_ps, gd.mv_srv.get(), smaa_output_rtv, uint2{w, h}, device_data.default_blend_state.get(), t2x_history, frame_index);
                resolve_state.Restore(native_device_context);
-               gd.t2x_frame = frame_index;
             }
             sharpen_source = gd.tex_smaa_out_srv.get();
          }
@@ -2594,7 +2557,7 @@ public:
       gd.t2x_active = g_smaa_enable && g_smaa_t2x && !gd.sr_active;
       if (t2x_was_active && !gd.t2x_active)
       {
-         gd.ReleaseT2xFrames();
+         gd.t2x_frames.Release();
          device_data.release_sr_resources = true; // The motion vector resources too, below
       }
       const bool mv_was_active = gd.mv_active.exchange(IsSRActive(device_data) || g_mv_enable || gd.t2x_active);
@@ -2661,10 +2624,7 @@ public:
          gd.ReleaseSnapshotScratch();
       }
       // No SMAA T2x frames for a while (the game's AA off): its frames go too
-      if (gd.t2x_frames[0] && cb_luma_global_settings.FrameIndex - gd.t2x_frame > idle_release_frames)
-      {
-         gd.ReleaseT2xFrames();
-      }
+      gd.t2x_frames.ReleaseIfIdle(cb_luma_global_settings.FrameIndex, idle_release_frames);
       // SMAA writes the swapchain itself once RCAS is off again: its temp goes too
       if (gd.tex_smaa_out && cb_luma_global_settings.FrameIndex - gd.smaa_out_frame > idle_release_frames)
       {
