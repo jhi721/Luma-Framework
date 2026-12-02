@@ -120,16 +120,13 @@ static bool g_hide_ui = false; // Session-only, never persisted: a stuck "on" wo
 constexpr uint32_t IDLE_RELEASE_FRAMES = 600;
 #if ENABLE_SMAA
 static bool g_smaa_enable = true;
-static bool g_smaa_t2x = false;             // SMAA T2x: a two phase jitter and the previous frame, through the upscalers' motion vectors
-static bool g_smaa_predication = true;      // on geometry, from the depth in the scene buffer's alpha
-static float g_smaa_pred_tolerance = 0.02f; // a fraction of view depth
+static bool g_smaa_t2x = false; // SMAA T2x: a two phase jitter and the previous frame, through the upscalers' motion vectors
+// Not persisted, live through the dev MCP only: predication on geometry, from the depth in the scene buffer's alpha, and
+// its tolerance as a fraction of view depth
+static bool g_smaa_predication = true;
+static float g_smaa_pred_tolerance = 0.02f;
 // RCAS on the SMAA or upscaler output, opt-in (BL2/TW2); 0 = off (see "tex_smaa_out").
 static float g_rcas_sharpness = 0.f;
-#if DEVELOPMENT
-// Calibration aid: predication's effect is the ABSENCE of smearing, which the eye misjudges, so judge the mask instead.
-static bool g_smaa_pred_debug = false;   // show the predication mask instead of the antialiased frame
-static bool g_smaa_pred_measure = false; // one-shot: log the mask's coverage above 0.5 and percentiles
-#endif
 #endif
 
 // Mirrored into GameSettings.LumaBloomEnable for the composites (uber, blend) and the replaced gather: one switch swaps
@@ -418,72 +415,6 @@ class MassEffect final : public Game
          rtv->GetResource(res.put());
       return res;
    }
-
-#if DEVELOPMENT
-#if ENABLE_SMAA
-   // Calibration readback (MoHA method): coverage above 0.5 = geometry fraction, typically ~1%. One-shot; stalls.
-   static void MeasurePredicationMask(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, ID3D11Texture2D* pred)
-   {
-      // Desc taken off the mask, not rebuilt: CopyResource requires agreement and the walk must cover what was copied.
-      D3D11_TEXTURE2D_DESC td;
-      pred->GetDesc(&td);
-      td.Usage = D3D11_USAGE_STAGING;
-      td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-      td.BindFlags = 0;
-      td.MiscFlags = 0;
-      ComPtr<ID3D11Texture2D> staging;
-      if (FAILED(native_device->CreateTexture2D(&td, nullptr, staging.put())))
-         return;
-      native_device_context->CopyResource(staging.get(), pred);
-      D3D11_MAPPED_SUBRESOURCE mapped = {};
-      if (FAILED(native_device_context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped)) || mapped.pData == nullptr)
-         return;
-
-      constexpr int kBuckets = 1024;
-      uint64_t histogram[kBuckets] = {};
-      uint64_t total = 0, above_half = 0, nans = 0;
-      double sum = 0.0;
-      for (uint32_t y = 0; y < td.Height; y++)
-      {
-         const uint16_t* row = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(mapped.pData) + (size_t)y * mapped.RowPitch);
-         for (uint32_t x = 0; x < td.Width; x++)
-         {
-            const float v = DirectX::PackedVector::XMConvertHalfToFloat(row[x]);
-            if (std::isnan(v))
-            {
-               nans++; // the CS met inf - inf in the scene alpha: counted, kept out of the mean
-               continue;
-            }
-            total++;
-            sum += v;
-            if (v > 0.5f)
-               above_half++;
-            histogram[std::clamp((int)(v * kBuckets), 0, kBuckets - 1)]++;
-         }
-      }
-      native_device_context->Unmap(staging.get(), 0);
-      if (total == 0)
-         return;
-
-      auto percentile = [&](double fraction)
-      {
-         const uint64_t target = (uint64_t)(fraction * (double)total);
-         uint64_t running = 0;
-         for (int i = 0; i < kBuckets; i++)
-         {
-            running += histogram[i];
-            if (running >= target)
-               return (float)(i + 1) / (float)kBuckets;
-         }
-         return 1.f;
-      };
-      char msg[512];
-      std::snprintf(msg, sizeof(msg), "[Luma] ME1 DIAG: SMAA predication mask %ux%u tolerance %.4f -> above 0.5 = %.2f%% | mean %.4f | p50 %.4f p90 %.4f p99 %.4f | NaN %llu",
-         td.Width, td.Height, g_smaa_pred_tolerance, 100.0 * (double)above_half / (double)total, sum / (double)total, percentile(0.50), percentile(0.90), percentile(0.99), (unsigned long long)nans);
-      reshade::log::message(reshade::log::level::info, msg);
-   }
-#endif // ENABLE_SMAA
-#endif // DEVELOPMENT
 
    // ---- DLAA / FSR 3 Native AA / Luma TAA (vc4 layout in "MotionVectorPatches", the state machine in Core's "SceneMotionVectors") ----
    // c0-c3, row vectors
@@ -895,8 +826,8 @@ public:
       Mcp::RegisterShaderTags("ui", std::vector<uint32_t>(ui_saturated_pixel_shaders.begin(), ui_saturated_pixel_shaders.end()));
       Mcp::RegisterShaderTags("video", std::array<uint32_t, 2>{0x1A82565B, 0xBCABB365}); // Video_*.hlsl, 2.87.x and 2.81.3
 #if ENABLE_SMAA
-      Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"smaa_predication", &g_smaa_predication}, {"smaa_pred_debug", &g_smaa_pred_debug}, { "smaa_pred_measure",
-                               &g_smaa_pred_measure }});
+      Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, { "smaa_predication",
+                               &g_smaa_predication }});
       Mcp::RegisterValues({{"smaa_pred_tolerance", &g_smaa_pred_tolerance, 0.002f, 0.2f}, {"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.input", tex_input),
          MCP_GAME_TEXTURE("smaa.pred_mask", tex_pred),
@@ -1134,30 +1065,6 @@ public:
          native_device_context->CSSetShader(pred_cs, nullptr, 0);
          native_device_context->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
       }
-
-#if DEVELOPMENT
-      // Calibration aids: both read the mask just written.
-      if (g_smaa_pred_measure)
-      {
-         g_smaa_pred_measure = false;
-         if (pred_ok)
-            MeasurePredicationMask(native_device, native_device_context, gd.tex_pred.get());
-         else
-            reshade::log::message(reshade::log::level::warning, "[Luma] ME1 DIAG: SMAA predication mask not measured: predication inactive this frame (no scene capture, size mismatch or CS missing)");
-      }
-      if (pred_ok && g_smaa_pred_debug)
-      {
-         auto* copy_vs = FindShader(device_data.native_vertex_shaders, CompileTimeStringHash("Copy VS"));
-         auto* copy_ps = FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("Copy PS"));
-         if (copy_vs != nullptr && copy_ps != nullptr)
-         {
-            // Single-channel, so the copy shows it in RED. It replaces the frame, hence the early return.
-            DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr,
-               copy_vs, copy_ps, gd.srv_pred.get(), canvas_rtv, w, h, false);
-            return;
-         }
-      }
-#endif
 
       // SMAA T2x: SMAA into this frame's linear target with the velocity, then the resolve with the previous frame into the chain's
       // output (Mirror's Edge's). It needs this frame's motion vectors from the fill, at the canvas' size. Without them this frame is
@@ -1571,7 +1478,6 @@ public:
       reshade::get_config_value(nullptr, NAME, "BloomIntensity", cb_luma_global_settings.GameSettings.BloomIntensity);
       reshade::get_config_value(nullptr, NAME, "LumaBloomEnable", g_luma_bloom_enable);
       cb_luma_global_settings.GameSettings.LumaBloomEnable = g_luma_bloom_enable ? 1.f : 0.f; // mirror to the shaders
-      reshade::get_config_value(nullptr, NAME, "BloomThreshold", cb_luma_global_settings.GameSettings.BloomThreshold);
 #endif
       reshade::get_config_value(nullptr, NAME, "Contrast", cb_luma_global_settings.GameSettings.Contrast);
       reshade::get_config_value(nullptr, NAME, "Dithering", cb_luma_global_settings.GameSettings.Dithering);
@@ -1581,8 +1487,6 @@ public:
 #if ENABLE_SMAA
       reshade::get_config_value(nullptr, NAME, "SMAAEnable", g_smaa_enable);
       reshade::get_config_value(nullptr, NAME, "SMAAT2x", g_smaa_t2x);
-      reshade::get_config_value(nullptr, NAME, "SMAAPredication", g_smaa_predication);
-      reshade::get_config_value(nullptr, NAME, "SMAAPredicationTolerance", g_smaa_pred_tolerance);
       reshade::get_config_value(nullptr, NAME, "RCASSharpness", g_rcas_sharpness);
 #endif
    }
@@ -1599,21 +1503,6 @@ public:
       ImGui::BeginDisabled(!g_smaa_enable || sr_active);
       DrawSettingCheckbox("SMAA T2x", "SMAAT2x", &g_smaa_t2x, false, "Smoother edges and less shimmering, by blending each frame with the previous one.\nCan look slightly softer in motion. Not used with DLSS/FSR/XeSS or Luma TAA.", sr_active);
       ImGui::EndDisabled();
-      if (g_smaa_enable && !sr_active)
-      {
-#if DEVELOPMENT
-         // Not a preference: on geometry it relaxes the threshold back to base ULTRA, never below. A bisect switch.
-         DrawSettingCheckbox("SMAA Predication", "SMAAPredication", &g_smaa_predication, true, "Finds edges by geometry (scene depth) instead of by brightness alone.\nKeeps textures sharp while still antialiasing real silhouettes.");
-         DrawSettingSlider("SMAA Predication Tolerance", "SMAAPredicationTolerance", &g_smaa_pred_tolerance, 0.02f, 0.002f, 0.2f, "How far a surface may deviate from its local plane before it counts as an edge,\nas a fraction of view depth. Lower = more edges. This is the calibration lever,\nnot the SMAA threshold. Logarithmic: the parameter is relative.", "%.3f", ImGuiSliderFlags_Logarithmic);
-         ImGui::Checkbox("SMAA Predication Debug View", &g_smaa_pred_debug);
-         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Show the predication mask (red) instead of the frame.\nWant: black on flat surfaces, red across silhouettes.\nAll red = tolerance too low (predication is doing nothing).\nAll black = too high (silhouettes never regain sensitivity).");
-         if (ImGui::Button("Measure Predication Mask"))
-            g_smaa_pred_measure = true;
-         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Log the mask's coverage above 0.5 plus percentiles to ReShade.log.\nReal silhouettes are ~1% of a typical frame; a working mask barely moves across a 20x tolerance sweep.\nStalls the GPU for one frame.");
-#endif
-      }
       if (g_smaa_enable || sr_active)
       {
          DrawSettingSlider("RCAS Sharpness", "RCASSharpness", &g_rcas_sharpness, 0.f, 0.f, 1.f, "Sharpening applied on top of anti-aliasing (0 = off).");
@@ -1641,10 +1530,6 @@ public:
       ImGui::BeginDisabled(!g_luma_bloom_enable);
 
       DrawSettingSlider("Bloom Intensity", "BloomIntensity", &gs.BloomIntensity, gs_def.BloomIntensity, 0.f, 2.f, "Bloom strength (1 = vanilla, 0 = none).");
-
-#if DEVELOPMENT
-      DrawSettingSlider("Bloom Threshold", "BloomThreshold", &gs.BloomThreshold, gs_def.BloomThreshold, 0.f, 4.f, "Linear scene brightness where bloom starts. 1.0 is where the game's own bright-pass sits.\nNear 0 the whole scene glows — that is the failure mode, not a setting.", "%.2f");
-#endif // DEVELOPMENT
       ImGui::EndDisabled();
 #endif // ENABLE_BLOOM
 
