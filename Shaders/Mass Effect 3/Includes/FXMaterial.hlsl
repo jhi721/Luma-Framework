@@ -72,6 +72,27 @@ float3 FX_DarkBand(float3 c, float hi, float hiPow, float lo, float outPow)
    const float3 l = max(abs(c * lo), 1e-6);
    return saturate(pow(max(abs(c * hi), 1e-6), hiPow)) * pow(max(1.0 - pow(l, 8.0), 1e-6), outPow);
 }
+// The film-burn node shared by FlashBack_FB_Mat and PP_AllersCam_MAT: c + 5 Color_Burn |c|^1.5. It grows faster than the
+// scene, so it only ever runs on the clamped scene.
+float3 FX_FilmBurn(float3 c, float colorBurn)
+{
+   return exp2(log2(max(abs(c), 1e-6)) * 1.5) * colorBurn * 5.0 + c;
+}
+// Their round vignette: saturate((1 - |uv - 0.5|^2)^8).
+float FX_RoundVignette(float2 uv)
+{
+   const float2 d = uv - 0.5;
+   const float w = abs(1.0 - dot(d, d));
+   return w - 1e-6 >= 0.0 ? saturate(w * w * w * w * w * w * w * w) : 0.0;
+}
+// Their film grain UV: an 8x8 flipbook stepped 64 times per time unit, tiled 6.25 times.
+float2 FX_GrainUV(float2 uv, float time)
+{
+   const float cell = floor(time * 64.0);
+   const float row = cell * 0.125;
+   const float column = cell >= 0.0 ? frac(abs(row)) : -frac(abs(row));
+   return uv * 6.25 + float2(column, floor(row) * 0.125);
+}
 // Vanilla's UNORM output clamp, plus the HDR excess its clamped inputs dropped (the caller weights it as vanilla does).
 float4 FX_Output(float3 vanilla, float3 excess, float alpha)
 {
