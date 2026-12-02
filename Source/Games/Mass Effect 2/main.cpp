@@ -1,4 +1,5 @@
-// Mass Effect 2 (2010) Luma HDR mod: UE3, 32-bit, DX9 -> D3D11 via dgVoodoo2 2.87.3 (2.81.3 hashes kept alongside).
+// Mass Effect 2 (2010) Luma HDR mod: UE3, 32-bit, DX9 -> D3D11 via dgVoodoo2. 2.87.3 (2.87.5 and 2.87.6 emit the same)
+// and 2.81.3 are keyed.
 
 // No DEVELOPMENT auto-debugger MessageBox on DLL attach: invisible under borderless/fullscreen and it blocks the
 // loader (ReShade times out the addon load -> error 1114). Same failure as ME1/BL2/TW2 under dgVoodoo.
@@ -14,7 +15,7 @@
 #define ENABLE_RCAS 1
 // SMAA's area texture without the U-shape smoothing (see Luma_SMAA_impl.hlsl)
 #define SMAA_SMOOTH_U_SHAPES 0
-// Luma's multi-scale HDR bloom pyramid REPLACES the game's own quarter-res bright-pass glow (which the replaced
+// Luma's multi-scale HDR bloom pyramid replaces the game's own quarter-res bright-pass glow (which the replaced
 // gather then stops writing). Core auto-registers the 4 "Bloom ..." passes from Luma_Bloom_impl.hlsl.
 #define ENABLE_BLOOM 1
 // SMAA runs post-material via the post-draw callback. Outside DEVELOPMENT this define is what makes
@@ -24,14 +25,14 @@
 #include "..\..\Core\core.hpp"
 #include <shellapi.h> // ShellExecuteA for About links (system() hangs the render thread in exclusive fullscreen)
 
-// ---- Measured pass hashes, dgVoodoo 2.87.3 (ps_5_0) then 2.81.3 (ps_4_0). Replacements are bound by FILE NAME, so
-// a constant is only needed where the C++ keys on a pass.
+// Measured pass hashes, dgVoodoo 2.87.x (ps_5_0) then 2.81.3 (ps_4_0). Replacements are bound by file name, so a
+// constant is only needed where the C++ keys on a pass.
 static constexpr uint32_t kUberPostFilmicHash = 0xDB1022A7; // UberPostProcessBlend + Hejl filmic curve (live perm)
 static constexpr uint32_t kUberPostHash = 0x88CBF48C;       // same pass, tonemap-less perm (hard clip)
 static constexpr uint32_t kMaterialHash = 0x277DA7AE;       // BioSceneEffect: vignette only (film grain off)
 static constexpr uint32_t kMaterialGrainHash = 0xCF0CB35A;  // BioSceneEffect: vignette + film grain
-// UE3 FDOFAndBloomBlend, REPLACED: the standalone composite of the chains that carry a DOFAndBloomEffect and no
-// uber - BioVFX_DesignerCamera.Drunk_PostProcess, BioVFX_Crt_FlameThrower's FlameThrower_FB_PP and the two
+// UE3 FDOFAndBloomBlend, replaced: the standalone composite of the chains that carry a DOFAndBloomEffect and no
+// uber: BioVFX_DesignerCamera.Drunk_PostProcess, BioVFX_Crt_FlameThrower's FlameThrower_FB_PP and the two
 // EngineMaterials UI/thumbnail chains (enumerated in DofBloomBlend_0x780BCE69.ps_5_0.hlsl).
 // Never captured at runtime; hashes come from the cooked SM3 program through _tools/dgv_hashgen.
 static constexpr uint32_t kDofBloomBlendHash = 0x780BCE69;
@@ -39,8 +40,8 @@ static constexpr uint32_t kDofBloomGatherHash = 0x565795ED;  // DOFAndBloomGathe
 static constexpr uint32_t kDofBloomGather4Hash = 0x3BEE36AD; // DOFAndBloomGather, 4 taps (QualityBloom=FALSE)
 static constexpr uint32_t kGammaCorrectionHash = 0x0160196C; // UE3 FGammaCorrection: in the dump, never yet seen drawing
 
-// ---- The same passes under dgVoodoo 2.81.3, which emits ps_4_0 and therefore hashes differently. Dump-verified
-// equivalent to their 2.87.3 twins apart from register numbering, `centroid` and rcp-vs-div (Bink and the Canvas tile
+// The same passes under dgVoodoo 2.81.3, which emits ps_4_0 and therefore hashes differently. Dump-verified
+// equivalent to their 2.87.x twins apart from register numbering, `centroid` and rcp-vs-div (Bink and the Canvas tile
 // are byte-identical). Found by constant/opcode fingerprint over the ps_4_0 dump.
 static constexpr uint32_t kUberPostFilmicHash_v281 = 0x9EE2F5B0;
 static constexpr uint32_t kUberPostHash_v281 = 0xD95F610B;
@@ -57,40 +58,26 @@ static bool g_hide_ui = false; // hide the game's HUD (for clean screenshots); s
 static bool g_smaa_enable = true;
 static bool g_smaa_predication = true;      // predicate SMAA on geometry, using the depth in the scene buffer's alpha
 static float g_smaa_pred_tolerance = 0.02f; // plane deviation counted as a full edge, as a fraction of view depth
-// RCAS sharpen on the SMAA output, opt-in at 0 (ME1/BL2/TW2 precedent): how much sharpening is wanted is a
+// RCAS sharpen on the SMAA output, opt-in at 0 (as ME1, BL2 and TW2): how much sharpening is wanted is a
 // preference, not a target. At 0 the pass does not run and its full-resolution intermediate is never allocated.
 static float g_rcas_sharpness = 0.f;
-#if DEVELOPMENT
-// Calibration aids for g_smaa_pred_tolerance, the only free parameter here: predication's effect is the ABSENCE of
-// smearing, which the eye reads badly and worse in motion, so judge the mask itself instead of the frame.
-static bool g_smaa_pred_debug = false;   // show the predication mask instead of the antialiased frame
-static bool g_smaa_pred_measure = false; // one-shot: log the mask's coverage above 0.5 and percentiles
-#endif
 #endif
 
 #if ENABLE_BLOOM
 // Luma bloom pyramid mip 0, read by the uber replacements at register(t6): clear of the two slots those shaders
 // actually declare (t0 scene, t1 blur).
 static constexpr uint32_t kLumaBloomSlot = 6;
-// ME1 2007's set, count taken FROM the array so the two cannot drift. The pyramid is energy-preserving, so the
+// ME1 2007's set, with the count taken from the array so the two cannot drift. The pyramid is energy-preserving, so the
 // BloomScaleLive gain alone makes Bloom Intensity 1 vanilla strength; the wider shape is deliberate.
 static float g_bloom_sigmas[] = {1.5f, 2.f, 2.f, 2.f, 1.f, 0.5f};
 // Mirrored into GameSettings.LumaBloomEnable, which both the uber (composite) and the replaced gather (stop writing
-// the vanilla glow) read - so this single switch really swaps one bloom for the other.
+// the vanilla glow) read, so this single switch really swaps one bloom for the other.
 static bool g_luma_bloom_enable = true;
-#endif
-
-#if DEVELOPMENT
-// The uber grade rows the DEV diagnostic captures: SceneShadowsAndDesaturation .. GammaOverlayColor. File scope so
-// the readback, the change test and the log lines can name them without qualifying, and ahead of the device data
-// because a member array is sized from the count.
-static constexpr uint32_t kGradeFirstRow = 11;
-static constexpr uint32_t kGradeRowCount = 6;
 #endif
 
 struct MassEffect2GameDeviceData final : public GameDeviceData
 {
-   // Repaired blend states, keyed by the ORIGINAL desc (DXHR).
+   // Repaired blend states, keyed by the original desc (as in DXHR).
    struct BlendDescCompare
    {
       bool operator()(const D3D11_BLEND_DESC& a, const D3D11_BLEND_DESC& b) const
@@ -106,17 +93,24 @@ struct MassEffect2GameDeviceData final : public GameDeviceData
    bool has_finished_canvas = false;
 
    // Wrong-wrapper guard (ME1's shape). Every replacement is bound by shader hash, and the hashes are dgVoodoo's
-   // OUTPUT: any build other than 2.87.3 or 2.81.3 re-hashes all of them, so the whole mod goes silently inactive -
-   // vanilla picture, dead sliders, not one error. Sticky across frames, unlike the per-frame latches above.
+   // output: any build other than 2.87.3/2.87.5/2.87.6 or 2.81.3 re-hashes all of them, so the whole mod goes silently
+   // inactive (vanilla picture, dead sliders, not one error). Sticky across frames, unlike the per-frame latches above.
    bool ever_matched_keyed_pass = false;
    uint32_t frames_presented = 0; // counts up to the check frame, then stops
 #if DEVELOPMENT
-   // One-shot per DEVICE, not per process: dgVoodoo recreates the device on a resize, which is worth re-reading.
-   bool diag_logged_gamma = false;
-   // Which uber permutation the game drew last, and how many uber draws this frame (MELE's stage-1 readout).
-   // The hash deliberately survives a frame with no uber draw: a menu or a paused frame would otherwise blank it.
+   // The last complete frame's state, the MCP's "frame.*" counters, taken at present before the per-frame resets.
+   struct FrameSnapshot
+   {
+      uint32_t uber_ran = 0, uber_draws = 0, uber_hash = 0;
+      uint32_t canvas_finished = 0, display_mapped = 0, gamma_ran = 0;
+      uint32_t smaa_width = 0, smaa_height = 0;
+   };
+   FrameSnapshot last_frame;
+   // The uber permutation drawn last (survives a frame without one, such as a menu) and this frame's uber draw count
    uint32_t uber_perm_hash = 0;
    uint32_t uber_draws = 0;
+   bool display_mapped_this_frame = false;
+   bool gamma_drawn_this_frame = false;
 #endif
 
    // The finished canvas this frame, captured from the finishing pass' bound RTV. Consumed by Hide UI (which needs to
@@ -148,31 +142,14 @@ struct MassEffect2GameDeviceData final : public GameDeviceData
       bool advanced_this_frame = false;
    };
 
-#if DEVELOPMENT
-   // The uber's grade rows, logged so the per-volume constants can be written down. Diagnostics only: nothing reads
-   // these back into a shader, so this whole block is absent from a shipping build. `grade_logged` is the last SET the log
-   // printed - it lives here, not in a function static, so it dies with the device it describes: dgVoodoo tears the
-   // device down on every resolution change, and a surviving baseline would silence the new device's first grade.
-   DeferredCBRing grade_cb_ring;
-   float grade_rows[kGradeRowCount][4] = {};
-   bool grade_valid = false;
-   float grade_logged[kGradeRowCount][4] = {};
-   bool grade_logged_any = false;
-#endif
-
 #if ENABLE_BLOOM
    // The gather's BloomScale (cb4[11].x), per post-process volume and read in a different pass than the uber that
    // needs it, so it travels through GameSettings.BloomScaleLive with a few frames of latency.
    DeferredCBRing bloom_cb_ring;
    float bloom_scale_live = 0.f;
-   // Validity is a flag, NOT the sign of the value: BloomScale 0 is a real reading (vanilla bloom off in that volume)
+   // Validity is a flag, not the sign of the value: BloomScale 0 is a real reading (vanilla bloom off in that volume)
    // and must reach the shader, or the pyramid keeps glowing on the previous zone's gain.
    bool bloom_scale_valid = false;
-
-   bool karis_released = false; // latch for the bloom-off release in OnPresent (see ReleaseCoreKarisAverage)
-#if DEVELOPMENT
-   float bloom_scale_logged = -1.f; // last value the DIAG line printed, so a volume ramp does not print every step
-#endif
 
    // Borrowed view onto core's DrawBloom mip 0 (AddRef'd by DrawBloom; the pyramid itself is core-managed).
    // Rebuilt every frame the feature is on, released every Present.
@@ -180,7 +157,7 @@ struct MassEffect2GameDeviceData final : public GameDeviceData
 #endif
 
 #if ENABLE_SMAA
-   // ---- SMAA (ME1 2007 shape, see RunPostMaterialSMAA) ----
+   // SMAA (ME1 2007's shape, see "RunPostMaterialSMAA")
    // Metrics CB (b1) = (1/w, 1/h, w, h) + (predication scale, 0, 0, 0).
    ComPtr<ID3D11Buffer> cb_smaa_metrics;
    float smaa_metrics_pred_scale = -1.f;
@@ -209,7 +186,7 @@ struct MassEffect2GameDeviceData final : public GameDeviceData
       tex_pred.reset();
    }
 
-   // RCAS. The intermediate exists ONLY while sharpening is on: with the slider at 0 the SMAA chain renders
+   // RCAS. The intermediate exists only while sharpening is on: with the slider at 0 the SMAA chain renders
    // straight into the canvas, which saves both this full-resolution copy and a write-back.
    ComPtr<ID3D11Texture2D> tex_smaa_out;
    ComPtr<ID3D11RenderTargetView> tex_smaa_out_rtv;
@@ -223,7 +200,7 @@ struct MassEffect2GameDeviceData final : public GameDeviceData
    }
 
    // Turning the feature off must give the address space back: ~132 MB at 4K here, plus core's SMAA intermediates.
-   // 32-bit process, so the 4 GB ceiling matters even though MassEffect2.exe is large-address-aware (0x0122).
+   // 32-bit process, so the 4 GB ceiling matters even though ME2Game.exe is large-address-aware (0x0122).
    void ReleaseSMAAScratch()
    {
       srv_input.reset();
@@ -253,8 +230,8 @@ class MassEffect2Game final : public Game
    }
 
 #if DEVELOPMENT
-   // Which of the four uber hashes matched, for the DEV readout: the dgVoodoo build decides whether the 2.87.3 or
-   // the 2.81.3 twin is live, so the raw hash is worth printing rather than just "filmic" or "hard clip".
+   // Which of the four uber hashes matched, for the MCP counters: the dgVoodoo build decides whether the 2.87.x or the
+   // 2.81.3 twin is live, so the raw hash is worth reporting rather than just the permutation.
    static uint32_t MatchedUberHash(const ShaderHashesList<OneShaderPerPipeline>& hashes)
    {
       if (hashes.Contains(kUberPostFilmicHash, reshade::api::shader_stage::pixel))
@@ -266,11 +243,6 @@ class MassEffect2Game final : public Game
       if (hashes.Contains(kUberPostHash_v281, reshade::api::shader_stage::pixel))
          return kUberPostHash_v281;
       return 0;
-   }
-
-   static bool IsFilmicUberHash(uint32_t hash)
-   {
-      return hash == kUberPostFilmicHash || hash == kUberPostFilmicHash_v281;
    }
 #endif
 
@@ -299,7 +271,7 @@ class MassEffect2Game final : public Game
       return ContainsPixelShader(hashes, kGammaCorrectionHash, kGammaCorrectionHash_v281);
    }
 
-   // dgVoodoo leaves blending ENABLED on a bound secondary RT while RT0 has it off - D3D9 has one global state.
+   // dgVoodoo leaves blending enabled on a bound secondary RT while RT0 has it off, as D3D9 has one global state.
    // Re-issues the draw with a repaired state and returns true when it did (ME1/ME3/MoHA/BL2/TW2 carry the same one).
    static bool FixImpossiblePerRTBlend(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, MassEffect2GameDeviceData* gd, reshade::api::shader_stage stages, bool is_custom_pass, std::function<void()>* original_draw_dispatch_func)
    {
@@ -404,7 +376,7 @@ class MassEffect2Game final : public Game
 #endif // ENABLE_SMAA
 
    // `row_count` consecutive rows of the bound PS b4 (dgVoodoo's constant mirror) from the copy made kSlots - 1
-   // captures ago, all out of the SAME mapped slot, so a multi-row read stays one capture and one Map. Deferred so the Map
+   // captures ago, all out of the same mapped slot, so a multi-row read stays one capture and one Map. Deferred so the Map
    // never stalls. `out` is written only once every early-out has passed. False when there is nothing to read yet:
    // fresh ring, failed allocation, or a slot still in flight.
    static bool ReadCB4RowsDeferred(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context,
@@ -463,7 +435,7 @@ class MassEffect2Game final : public Game
 #if ENABLE_BLOOM
    // The pyramid and its slot, for whichever pass composites the glow this frame: the uber, or the standalone
    // DOFAndBloom blend on the chains that have no uber (ME1 2007's shape). The blend hook calls this only when
-   // the uber has not drawn, so the glow is never built - or added - twice on a frame that has both. Karis
+   // the uber has not drawn, so the glow is never built, or added, twice on a frame that has both. Karis
    // average first: no TAA, so fireflies have to die spatially.
    static void BindLumaBloom(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, ID3D11ShaderResourceView* srv_scene)
    {
@@ -490,82 +462,7 @@ class MassEffect2Game final : public Game
       ID3D11ShaderResourceView* bloom_srv = gd.srv_luma_bloom.get();
       native_device_context->PSSetShaderResources(kLumaBloomSlot, 1, &bloom_srv);
    }
-
-   // Core drops only DrawKarisAverage's UAV, and only on swapchain init, so a feature-off toggle releases both views
-   // itself. ⚠ Karis only: DrawBloom's mip statics have no reachable release, ~66 MB stays.
-   static void ReleaseCoreKarisAverage(DeviceData& device_data)
-   {
-      auto& mr = device_data.managed_resources;
-      mr.unordered_access_views[CompileTimeStringHash("luma_karis_average")].reset();
-      mr.shader_resource_views[CompileTimeStringHash("luma_karis_average")].reset();
-   }
 #endif // ENABLE_BLOOM
-
-#if DEVELOPMENT && ENABLE_SMAA
-   // Calibration readback for g_smaa_pred_tolerance: coverage above threshold 0.5 is the geometry fraction, and real
-   // silhouettes are ~1% of a frame: tens of percent = tolerance too low, ~0 = too high. One-shot, the Map stalls.
-   static void MeasurePredicationMask(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, ID3D11Texture2D* pred)
-   {
-      // Desc taken off the mask, not rebuilt: CopyResource requires the two to agree, and the walk below has to
-      // cover exactly what was copied.
-      D3D11_TEXTURE2D_DESC td;
-      pred->GetDesc(&td);
-      td.Usage = D3D11_USAGE_STAGING;
-      td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-      td.BindFlags = 0;
-      td.MiscFlags = 0;
-      ComPtr<ID3D11Texture2D> staging;
-      if (FAILED(native_device->CreateTexture2D(&td, nullptr, staging.put())))
-         return;
-      native_device_context->CopyResource(staging.get(), pred);
-      D3D11_MAPPED_SUBRESOURCE mapped = {};
-      if (FAILED(native_device_context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped)) || mapped.pData == nullptr)
-         return;
-
-      constexpr int kBuckets = 1024;
-      uint64_t histogram[kBuckets] = {};
-      uint64_t total = 0, above_half = 0, nans = 0;
-      double sum = 0.0;
-      for (uint32_t y = 0; y < td.Height; y++)
-      {
-         const uint16_t* row = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(mapped.pData) + (size_t)y * mapped.RowPitch);
-         for (uint32_t x = 0; x < td.Width; x++)
-         {
-            const float v = DirectX::PackedVector::XMConvertHalfToFloat(row[x]);
-            if (std::isnan(v))
-            {
-               nans++; // the CS met inf - inf in the scene alpha: counted, kept out of the mean
-               continue;
-            }
-            total++;
-            sum += v;
-            if (v > 0.5f)
-               above_half++;
-            histogram[std::clamp((int)(v * kBuckets), 0, kBuckets - 1)]++;
-         }
-      }
-      native_device_context->Unmap(staging.get(), 0);
-      if (total == 0)
-         return;
-
-      auto percentile = [&](double fraction)
-      {
-         const uint64_t target = (uint64_t)(fraction * (double)total);
-         uint64_t running = 0;
-         for (int i = 0; i < kBuckets; i++)
-         {
-            running += histogram[i];
-            if (running >= target)
-               return (float)(i + 1) / (float)kBuckets;
-         }
-         return 1.f;
-      };
-      char msg[512];
-      std::snprintf(msg, sizeof(msg), "[Luma] ME2 DIAG: SMAA predication mask %ux%u tolerance %.4f -> above 0.5 = %.2f%% | mean %.4f | p50 %.4f p90 %.4f p99 %.4f | NaN %llu",
-         td.Width, td.Height, g_smaa_pred_tolerance, 100.0 * (double)above_half / (double)total, sum / (double)total, percentile(0.50), percentile(0.90), percentile(0.99), (unsigned long long)nans);
-      reshade::log::message(reshade::log::level::info, msg);
-   }
-#endif // DEVELOPMENT && ENABLE_SMAA
 
 public:
    void OnInit(bool async) override
@@ -577,13 +474,33 @@ public:
       Mcp::RegisterMirroredToggle("luma_bloom_enable", &g_luma_bloom_enable, &cb_luma_global_settings.GameSettings.LumaBloomEnable);
 #endif
 #if ENABLE_SMAA
-      Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_predication", &g_smaa_predication}, {"smaa_pred_debug", &g_smaa_pred_debug}, {"smaa_pred_measure", &g_smaa_pred_measure}});
+      Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_predication", &g_smaa_predication}});
       Mcp::RegisterValues({{"smaa_pred_tolerance", &g_smaa_pred_tolerance, 0.002f, 0.2f}, {"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.input", tex_input),
          MCP_GAME_TEXTURE("smaa.input_linear", tex_input_linear),
          MCP_GAME_TEXTURE("smaa.pred_mask", tex_pred),
          MCP_GAME_TEXTURE("smaa.output", tex_smaa_out)});
 #endif
+      Mcp::RegisterTextures({MCP_GAME_TEXTURE("scene.canvas", canvas_res), // The first four are released at every present
+         MCP_GAME_TEXTURE("scene.uber_target", uber_rt_res),
+         MCP_GAME_TEXTURE("scene.hdr", srv_scene),
+         MCP_GAME_TEXTURE("bloom.mip0", srv_luma_bloom),
+         MCP_GAME_TEXTURE("display_map.input", tex_display_map)});
+      auto& gs = cb_luma_global_settings.GameSettings; // The settings sliders' ranges
+      Mcp::RegisterValues({{"grade.exposure", &gs.Exposure, 0.f, 2.f}, {"grade.contrast", &gs.Contrast, 0.f, 2.f}, {"grade.saturation", &gs.Saturation, 0.f, 2.f},
+         {"grade.highlights_desaturation", &gs.HighlightDechroma, 0.f, 1.f}, {"bloom.intensity", &gs.BloomIntensity, 0.f, 2.f}, {"bloom.threshold", &gs.BloomThreshold, 0.f, 4.f},
+         {"video.auto_hdr_enable", &gs.VideoAutoHDREnable, 0.f, 1.f}, {"video.auto_hdr_boost", &gs.VideoAutoHDRBoost, 0.f, 1.f}, {"dithering", &gs.Dithering, 0.f, 1.f},
+         {"vignette.intensity", &gs.VignetteIntensity, 0.f, 1.f}, {"film_grain.intensity", &gs.FilmGrainIntensity, 0.f, 1.f}});
+      Mcp::RegisterShaderTags("uber_filmic", std::array{kUberPostFilmicHash, kUberPostFilmicHash_v281});
+      Mcp::RegisterShaderTags("uber_hard_clip", std::array{kUberPostHash, kUberPostHash_v281});
+      Mcp::RegisterShaderTags("material", std::array{kMaterialHash, kMaterialHash_v281, kMaterialGrainHash, kMaterialGrainHash_v281});
+      Mcp::RegisterShaderTags("gamma", std::array{kGammaCorrectionHash, kGammaCorrectionHash_v281});
+      Mcp::RegisterShaderTags("bloom_gather", std::array{kDofBloomGatherHash, kDofBloomGatherHash_v281, kDofBloomGather4Hash, kDofBloomGather4Hash_v281});
+      Mcp::RegisterShaderTags("dof_bloom_blend", std::array{kDofBloomBlendHash, kDofBloomBlendHash_v281});
+      // The UI_*.hlsl replacements, 2.87.x and 2.81.3
+      Mcp::RegisterShaderTags("ui", std::array<uint32_t, 16>{0x33E6F2A1, 0x82409C2F, 0x1B3AC3BE, 0xC42B1F9B, 0x89A6B3EC, 0x8DA32F73, 0x2C849E5C, 0x7F95C9B7,
+                                       0x33FB5223, 0x6DB9CD5A, 0x99A94FD5, 0x64C9AEC4, 0xD8C503D9, 0x7504EFB1, 0xDE418D30, 0x7B090F39});
+      Mcp::RegisterShaderTags("video", std::array<uint32_t, 2>{0xE41621CF, 0x7EBF990A}); // Video_*.hlsl, 2.87.x and 2.81.3
 #endif
       // TONEMAP_TYPE 1 (Luma) is the shipped default, as in the sibling ports; 0 stays selectable as the vanilla
       // reference every HDR change gets compared against.
@@ -621,8 +538,8 @@ public:
       luma_data_cbuffer_index = 12;
       luma_ui_cbuffer_index = -1;
 
-      // Defaults live in ONE place and are copied into the live cbuffer, so the reset buttons and the initial state
-      // cannot drift apart. These MUST be set: the cbuffer starts zeroed, and Exposure 0 is a black screen.
+      // Defaults live in one place and are copied into the live cbuffer, so the reset buttons and the initial state
+      // cannot drift apart. These have to be set: the cbuffer starts zeroed, and Exposure 0 is a black screen.
       default_luma_global_game_settings.Exposure = 1.f;
       default_luma_global_game_settings.Saturation = 1.f;
       default_luma_global_game_settings.Contrast = 1.f;
@@ -631,11 +548,11 @@ public:
       default_luma_global_game_settings.VignetteIntensity = 1.f;
       default_luma_global_game_settings.FilmGrainIntensity = 1.f;
       // Movies default ON with a modest boost: Bink bypasses the scene passes, so without this a cutscene sits flat at
-      // paper white. Peak is capped at 250 nits in the shader - Bink is low-bitrate and peak amplifies block artifacts.
+      // paper white. Peak is capped at 250 nits in the shader, as Bink is low-bitrate and a higher peak amplifies its block artifacts.
       default_luma_global_game_settings.VideoAutoHDREnable = 1.f;
       default_luma_global_game_settings.VideoAutoHDRBoost = 0.5f;
       default_luma_global_game_settings.BloomIntensity = 1.f;
-      default_luma_global_game_settings.LumaBloomEnable = ENABLE_BLOOM ? 1.f : 0.f;
+      default_luma_global_game_settings.LumaBloomEnable = (ENABLE_BLOOM ? 1.f : 0.f);
       // 1.0 is exactly where the game's own bright-pass sits (both gather perms: any channel > 1.0).
       default_luma_global_game_settings.BloomThreshold = 1.f;
       // Seed for the frames before the gather's first readback: the engine drives this per zone over a ~5x range, and
@@ -662,7 +579,7 @@ public:
       reshade::get_config_value(nullptr, NAME, "BloomIntensity", gs.BloomIntensity);
       reshade::get_config_value(nullptr, NAME, "BloomThreshold", gs.BloomThreshold);
       reshade::get_config_value(nullptr, NAME, "LumaBloomEnable", g_luma_bloom_enable);
-      gs.LumaBloomEnable = g_luma_bloom_enable ? 1.f : 0.f; // mirror to both consumers (the uber and the gather)
+      gs.LumaBloomEnable = (g_luma_bloom_enable ? 1.f : 0.f); // mirror to both consumers (the uber and the gather)
 #endif
 
 #if ENABLE_SMAA
@@ -686,90 +603,60 @@ public:
          // never below, so off is strictly worse. Kept as a bisect switch for devs, shipped on and out of sight.
          DrawSettingCheckbox("SMAA Predication", "SMAAPredication", &g_smaa_predication, true, "Finds edges by geometry (scene depth) instead of by brightness alone.\nKeeps textures sharp while still antialiasing real silhouettes.");
          DrawSettingSlider("SMAA Predication Tolerance", "SMAAPredicationTolerance", &g_smaa_pred_tolerance, 0.02f, 0.002f, 0.2f, "How far a surface may deviate from its local plane before it counts as an edge,\nas a fraction of view depth. Lower = more edges. This is the calibration lever,\nnot the SMAA threshold. Logarithmic: the parameter is relative.", "%.3f", ImGuiSliderFlags_Logarithmic);
-         ImGui::Checkbox("SMAA Predication Debug View", &g_smaa_pred_debug);
-         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Show the predication mask (red) instead of the frame.\nWant: black on flat surfaces, red across silhouettes.\nAll red = tolerance too low (predication is doing nothing).\nAll black = too high (silhouettes never regain sensitivity).");
-         if (ImGui::Button("Measure Predication Mask"))
-            g_smaa_pred_measure = true;
-         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Log the mask's coverage above 0.5 plus percentiles to ReShade.log.\nReal silhouettes are ~1% of a typical frame; a working mask barely moves across a 20x tolerance sweep.\nAn all-zero mask means the scene alpha is not carrying depth.\nStalls the GPU for one frame.");
 #endif
 
          DrawSettingSlider("RCAS Sharpness", "RCASSharpness", &g_rcas_sharpness, 0.f, 0.f, 1.f, "Sharpening applied on top of SMAA (0 = off).");
       }
 #endif // ENABLE_SMAA
 
-      // --- Grade (read in Luma_ME2_Tonemap.hlsl via LumaSettings.GameSettings). HDR tonemap path only except Exposure,
-      // Dithering and the two native-look controls. ---
+      // --- Grade (read in Luma_ME2_Tonemap.hlsl; HDR display path only except Exposure, Dithering and the Effects) ---
       auto& gs = cb_luma_global_settings.GameSettings;
+      const auto& gs_def = default_luma_global_game_settings;
       ImGui::SeparatorText("Grade");
 
-      // Applied scene-referred, before the grade.
-      DrawSettingSlider("Exposure", "Exposure", &gs.Exposure, default_luma_global_game_settings.Exposure, 0.f, 2.f, "Overall image brightness (1 = vanilla).");
-      DrawSettingSlider("Contrast", "Contrast", &gs.Contrast, default_luma_global_game_settings.Contrast, 0.f, 2.f, "Overall image contrast, HDR only (1 = vanilla).");
-      DrawSettingSlider("Saturation", "Saturation", &gs.Saturation, default_luma_global_game_settings.Saturation, 0.f, 2.f, "Color saturation, HDR only (1 = vanilla).");
-      DrawSettingSlider("Highlights Desaturation", "HighlightsDesaturation", &gs.HighlightDechroma, default_luma_global_game_settings.HighlightDechroma, 0.f, 1.f, "How far the brightest sources fade to neutral white, HDR only (0 = keep color at any brightness).");
+      DrawSettingSlider("Exposure", "Exposure", &gs.Exposure, gs_def.Exposure, 0.f, 2.f, "Overall image brightness (1 = vanilla).");
+      DrawSettingSlider("Contrast", "Contrast", &gs.Contrast, gs_def.Contrast, 0.f, 2.f, "Overall image contrast, HDR only (1 = vanilla).");
+      DrawSettingSlider("Saturation", "Saturation", &gs.Saturation, gs_def.Saturation, 0.f, 2.f, "Color saturation, HDR only (1 = vanilla).");
+      DrawSettingSlider("Highlights Desaturation", "HighlightsDesaturation", &gs.HighlightDechroma, gs_def.HighlightDechroma, 0.f, 1.f, "How far the brightest sources fade to neutral white, HDR only (0 = keep color at any brightness).");
 
 #if ENABLE_BLOOM
       ImGui::SeparatorText("Bloom");
       if (DrawSettingCheckbox("Luma Bloom Enable", "LumaBloomEnable", &g_luma_bloom_enable, true, "Replaces the game's bloom with a wider, softer HDR bloom."))
       {
-         gs.LumaBloomEnable = g_luma_bloom_enable ? 1.f : 0.f; // mirrored: the uber and the gather both read it
+         gs.LumaBloomEnable = (g_luma_bloom_enable ? 1.f : 0.f); // mirrored: the uber and the gather both read it
       }
 
-      // Everything below drives the Luma pyramid and nothing else, so it all greys out with it: no slider here can
-      // reach the game's own glow, which shares a buffer with the DoF blur and only has an off switch.
+      // Everything below drives the Luma pyramid and greys out with it: nothing here reaches the game's own glow.
       ImGui::BeginDisabled(!g_luma_bloom_enable);
 
-      DrawSettingSlider("Bloom Intensity", "BloomIntensity", &gs.BloomIntensity, default_luma_global_game_settings.BloomIntensity, 0.f, 2.f, "Bloom strength (1 = vanilla, 0 = none).");
+      DrawSettingSlider("Bloom Intensity", "BloomIntensity", &gs.BloomIntensity, gs_def.BloomIntensity, 0.f, 2.f, "Bloom strength (1 = vanilla, 0 = none).");
 
 #if DEVELOPMENT
-      DrawSettingSlider("Bloom Threshold", "BloomThreshold", &gs.BloomThreshold, default_luma_global_game_settings.BloomThreshold, 0.f, 4.f, "Linear scene brightness where bloom starts. 1.0 is where the game's own bright-pass sits.\nNear 0 the whole scene glows - that is the failure mode, not a setting.", "%.2f");
-
-      // The engine gain the intensity slider multiplies. Read-only: it comes from the gather, not from the user.
-      ImGui::Text("Engine BloomScale: %.5f", gs.BloomScaleLive);
+      DrawSettingSlider("Bloom Threshold", "BloomThreshold", &gs.BloomThreshold, gs_def.BloomThreshold, 0.f, 4.f, "Linear scene brightness where bloom starts. 1.0 is where the game's own bright-pass sits.\nNear 0 the whole scene glows - that is the failure mode, not a setting.", "%.2f");
 #endif // DEVELOPMENT
       ImGui::EndDisabled();
 #endif // ENABLE_BLOOM
 
       ImGui::SeparatorText("Effects");
 
-      // Row order is the house one, with MELE's Effects section as the exact twin. Both sliders scale only the
-      // effect, never the vignette's blue-tinted white point, which is part of the vanilla grade.
-      DrawSettingSlider("Vignette Intensity", "VignetteIntensity", &gs.VignetteIntensity, default_luma_global_game_settings.VignetteIntensity, 0.f, 1.f, "Scales the game's vignette darkening (1 = vanilla, 0 = none).");
-      DrawSettingSlider("Film Grain Intensity", "FilmGrainIntensity", &gs.FilmGrainIntensity, default_luma_global_game_settings.FilmGrainIntensity, 0.f, 1.f, "Scales the game's film grain (1 = vanilla, 0 = off).");
+      // MELE's Effects section is the twin. Both sliders scale only the effect, never the vignette's blue-tinted white
+      // point, which is part of the vanilla grade.
+      DrawSettingSlider("Vignette Intensity", "VignetteIntensity", &gs.VignetteIntensity, gs_def.VignetteIntensity, 0.f, 1.f, "Scales the game's vignette darkening (1 = vanilla, 0 = none).");
+      DrawSettingSlider("Film Grain Intensity", "FilmGrainIntensity", &gs.FilmGrainIntensity, gs_def.FilmGrainIntensity, 0.f, 1.f, "Scales the game's film grain (1 = vanilla, 0 = off).");
 
-      // Read in Video_0xE41621CF.ps_5_0.hlsl, gated on TONEMAP_TYPE, not on display mode. The config key stays
-      // "VideoAutoHDRBoost" under the canon "Video HDR Boost" label, so the rename does not reset existing users.
-      DrawSettingCheckbox("Video AutoHDR", "VideoAutoHDREnable", &gs.VideoAutoHDREnable, default_luma_global_game_settings.VideoAutoHDREnable, "Adds HDR highlights to pre-rendered videos (HDR only).");
+      // Read in Video_0xE41621CF.ps_5_0.hlsl, gated on TONEMAP_TYPE, not on the display mode
+      DrawSettingCheckbox("Video AutoHDR", "VideoAutoHDREnable", &gs.VideoAutoHDREnable, gs_def.VideoAutoHDREnable, "Adds HDR highlights to pre-rendered videos (HDR only).");
 
       ImGui::BeginDisabled(gs.VideoAutoHDREnable <= 0.5f);
-      DrawSettingSlider("Video HDR Boost", "VideoAutoHDRBoost", &gs.VideoAutoHDRBoost, default_luma_global_game_settings.VideoAutoHDRBoost, 0.f, 1.f, "Video highlight strength (0 = off).");
+      DrawSettingSlider("Video HDR Boost", "VideoAutoHDRBoost", &gs.VideoAutoHDRBoost, gs_def.VideoAutoHDRBoost, 0.f, 1.f, "Video highlight strength (0 = off).");
       ImGui::EndDisabled();
 
-      DrawSettingCheckbox("Dithering", "Dithering", &gs.Dithering, default_luma_global_game_settings.Dithering, "Reduces gradient banding.");
+      DrawSettingCheckbox("Dithering", "Dithering", &gs.Dithering, gs_def.Dithering, "Reduces gradient banding.");
 
       ImGui::SeparatorText("UI");
-      ImGui::Checkbox("Hide Gameplay UI", &g_hide_ui); // Session-only: a stuck "on" would look like a broken HUD.
+      ImGui::Checkbox("Hide Gameplay UI", &g_hide_ui); // Session-only: a stuck "on" would look like a broken HUD
       if (ImGui::IsItemHovered())
          ImGui::SetTooltip("Disables the in-game UI.");
-
-#if DEVELOPMENT
-      {
-         const auto& gd = GetGameDeviceData(device_data);
-         ImGui::SeparatorText("Uber DEV readout");
-         if (gd.uber_perm_hash == 0)
-         {
-            ImGui::Text("no uber draw seen yet");
-         }
-         else
-         {
-            ImGui::Text("perm 0x%08X %s  (draws this frame: %u)", gd.uber_perm_hash, IsFilmicUberHash(gd.uber_perm_hash) ? "FILMIC" : "HARD CLIP", gd.uber_draws);
-            if (ImGui::IsItemHovered())
-               ImGui::SetTooltip("The UberPostProcessBlend permutation the game drew last, and how many times it drew this frame. FILMIC runs the native Hejl curve and recovers brightness by a scalar, with no colour stage; HARD CLIP has no curve and rebuilds through the unclamped grade, with the MacLeod-Boynton hue stage over it. 0 draws with a hash shown means the last frame had no uber pass at all.");
-         }
-      }
-#endif
    }
 
    void OnCreateDevice(ID3D11Device* native_device, DeviceData& device_data) override
@@ -780,6 +667,25 @@ public:
       // UI) must still count or composition treats the frame as unfinished. Not latched per frame at FGammaCorrection
       // as in ME1: that pass has never been seen drawing here.
       device_data.has_drawn_main_post_processing = true;
+#if DEVELOPMENT
+      // For the MCP "luma_dev_values" tool: the last complete frame's counts
+      auto& gd = GetGameDeviceData(device_data);
+      const auto& frame = gd.last_frame;
+      Mcp::RegisterCounters({{"frame.uber_ran", &frame.uber_ran}, {"frame.uber_draws", &frame.uber_draws}, {"frame.uber_hash", &frame.uber_hash},
+                               {"frame.canvas_finished", &frame.canvas_finished}, {"frame.display_mapped", &frame.display_mapped}, {"frame.gamma_ran", &frame.gamma_ran},
+                               {"frame.smaa_width", &frame.smaa_width}, {"frame.smaa_height", &frame.smaa_height}},
+         &device_data);
+      // Live read-back of the gather's BloomScale (writable for A/B, until the next readback lands)
+      Mcp::RegisterDevValue({"bloom.scale_live", Mcp::DevValueKind::Float, &gd.bloom_scale_live, &device_data});
+#endif
+   }
+
+   void OnDestroyDeviceData(DeviceData& device_data) override
+   {
+#if DEVELOPMENT
+      Mcp::Unregister(&device_data);
+#endif
+      Game::OnDestroyDeviceData(device_data);
    }
 
    // What already ran this frame, for the replacements whose input depends on it: the gather, the DoF/bloom
@@ -814,7 +720,7 @@ public:
       if (!smaa_ready)
          return;
 
-      // ONE resolution latch: every surface here is canvas-sized, so on a change drop the lot and let the per-pointer
+      // One resolution latch: every surface here is canvas-sized, so on a change drop the lot and let the per-pointer
       // checks rebuild. Core's SMAA intermediates follow the size themselves.
       if (gd.scratch_w != w || gd.scratch_h != h)
       {
@@ -944,34 +850,6 @@ public:
          cs_state.Restore(native_device_context);
       }
 
-#if DEVELOPMENT
-      // Calibration aids, driven from the Anti-Aliasing section. Both read the mask that was just written.
-      if (g_smaa_pred_measure)
-      {
-         g_smaa_pred_measure = false;
-         if (pred_ok)
-            MeasurePredicationMask(native_device, native_device_context, gd.tex_pred.get());
-         else
-            reshade::log::message(reshade::log::level::warning, "[Luma] ME2 DIAG: SMAA predication mask not measured: predication inactive this frame (no scene capture, size mismatch or CS missing)");
-      }
-      if (pred_ok && g_smaa_pred_debug)
-      {
-         auto* copy_vs = FindShader(device_data.native_vertex_shaders, CompileTimeStringHash("Copy VS"));
-         auto* copy_ps = FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("Copy PS"));
-         if (copy_vs != nullptr && copy_ps != nullptr)
-         {
-            // The mask is single-channel, so the core copy lands it in RED — unmistakably a debug view. Replaces
-            // the antialiased frame rather than blending over it, hence the early return.
-            DrawStateStack<DrawStateStackType::FullGraphics> debug_state;
-            debug_state.Cache(native_device_context, device_data.uav_max_count);
-            DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr,
-               copy_vs, copy_ps, gd.srv_pred.get(), canvas_rtv, w, h, false);
-            debug_state.Restore(native_device_context);
-            return;
-         }
-      }
-#endif
-
       // Writing the canvas as the target is safe: the chain samples the snapshot, never the canvas itself.
       DrawSMAA(native_device, native_device_context, device_data, do_sharpen ? gd.tex_smaa_out_rtv.get() : canvas_rtv, gd.srv_input_linear.get(), gd.srv_input.get(), pred_ok ? gd.srv_pred.get() : nullptr /*predication signal*/, gd.cb_smaa_metrics.get());
 
@@ -991,7 +869,7 @@ public:
       const bool is_immediate = cmd_list_data.is_primary;
 
       // Material-less frame (squad, galaxy map): the uber's canvas lacks the UI pre-scale and dither, so finish it the
-      // way the material would - pre-scale, dither, SMAA - before the first draw onto the uber's target,
+      // way the material would (pre-scale, dither, SMAA) before the first draw onto the uber's target,
       // and hand it to Hide UI below as this frame's canvas. The custom-pass clause rejects only Luma's own passes.
       if (is_immediate && game_device_data.uber_rt_res && (!is_custom_pass || original_shader_hashes.pixel_shaders[0] != UINT64_MAX) && !IsMaterialPass(original_shader_hashes) && !IsGammaCorrectionPass(original_shader_hashes))
       {
@@ -1036,6 +914,9 @@ public:
                   map_state.Cache(native_device_context, device_data.uav_max_count);
                   DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs, map_ps, game_device_data.srv_display_map.get(), rtv.get(), info.x, info.y, false);
                   map_state.Restore(native_device_context);
+#if DEVELOPMENT
+                  game_device_data.display_mapped_this_frame = true;
+#endif
                }
             }
             ClaimFinishedCanvas(&game_device_data, rtv.get());
@@ -1046,7 +927,7 @@ public:
          }
       }
 
-      // Hide UI: cancel draws after the finished canvas that target it - the render-target test is load-bearing, since
+      // Hide UI: cancel draws after the finished canvas that target it. The render-target test is required, since
       // "everything after" also swallows the present blit.
       if (g_hide_ui && is_immediate && (!is_custom_pass || original_shader_hashes.pixel_shaders[0] != UINT64_MAX) && game_device_data.canvas_res && !IsGammaCorrectionPass(original_shader_hashes))
       {
@@ -1056,7 +937,7 @@ public:
 
 #if ENABLE_BLOOM
       // The gather runs before the uber: read its BloomScale here (deferred, no stall). Bloom-only work, so it
-      // follows the feature's own switch - GameSettings.BloomScaleLive is read by nothing else.
+      // follows the feature's own switch: GameSettings.BloomScaleLive is read by nothing else.
       // The once-per-frame ring guard is hoisted into the gate (ME1's shape): the gather draws several times in some
       // scenes, and without it every later draw pays a PSGetConstantBuffers and a GetDesc only to be turned away
       // inside ReadCB4RowsDeferred.
@@ -1084,12 +965,12 @@ public:
 
 #if ENABLE_BLOOM
       // Uber-less chains composite DoF and bloom here instead, so the glow the uber would have added is added here.
-      // NOT latched: the pass can draw more than once, and each draw wants its own pyramid (ME1 2007's shape).
+      // Not latched: the pass can draw more than once, and each draw wants its own pyramid (ME1 2007's shape).
       if (is_immediate && IsDofBloomBlendPass(original_shader_hashes))
       {
          game_device_data.ever_matched_keyed_pass = true;
          // b13 at the seam, as at the uber draw: core uploads only after this callback returns, so the replacement
-         // would otherwise read last frame's settings. Needed either way - the replacement reads LumaData to find
+         // would otherwise read last frame's settings. Needed either way: the replacement reads LumaData to find
          // out whether the uber already ran this frame.
          SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaSettings);
 
@@ -1102,7 +983,7 @@ public:
             BindLumaBloom(native_device, native_device_context, device_data, srv_blend_scene.get());
 
             // This pass IS the canvas on those chains (none of them carries a BioSceneEffect material), so hand its
-            // target to the finisher that adds the UI pre-scale, the dither and SMAA - the path a material-less
+            // target to the finisher that adds the UI pre-scale, the dither and SMAA, the path a material-less
             // uber frame takes. Only the first blend of the frame claims it; a later one writes the same target.
             if (!game_device_data.uber_rt_res)
                game_device_data.uber_rt_res = GetBoundRenderTargetResource(native_device_context);
@@ -1115,14 +996,6 @@ public:
          game_device_data.has_drawn_uber = true;
          game_device_data.ever_matched_keyed_pass = true;
          game_device_data.uber_rt_res = GetBoundRenderTargetResource(native_device_context);
-
-#if DEVELOPMENT
-         // Grade rows off this draw's b4, before anything below rebinds; only logged (see OnPresent). Its own ring, so it
-         // cannot fight the gather's for the one capture a frame each ring is allowed. No plausibility window, unlike
-         // BloomScale: rejecting a reading would hide exactly the odd zone worth recording.
-         if (ReadCB4RowsDeferred(native_device, native_device_context, game_device_data.grade_cb_ring, kGradeFirstRow, kGradeRowCount, &game_device_data.grade_rows[0][0]))
-            game_device_data.grade_valid = true;
-#endif
 
          // Push LumaSettings at the seam, not inside a feature block: core uploads only after this callback returns, so
          // every b13 consumer below would read last frame's buffer. Above the state stack, and "updated_cbuffers" is left alone.
@@ -1141,7 +1014,7 @@ public:
          BindLumaBloom(native_device, native_device_context, device_data, game_device_data.srv_scene.get());
 #endif
       }
-      // The material is the last scene pass, so it - not the uber - finishes the canvas on a normal frame.
+      // The material is the last scene pass, so it, not the uber, finishes the canvas on a normal frame.
       if (is_immediate && !game_device_data.has_finished_canvas && IsMaterialPass(original_shader_hashes))
       {
          game_device_data.ever_matched_keyed_pass = true;
@@ -1177,13 +1050,7 @@ public:
       {
          game_device_data.ever_matched_keyed_pass = true;
 #if DEVELOPMENT
-         if (!game_device_data.diag_logged_gamma)
-         {
-            game_device_data.diag_logged_gamma = true;
-            char msg[160];
-            std::snprintf(msg, sizeof(msg), "[Luma] ME2 DIAG: FGammaCorrection drew (uber ran %d, canvas finished %d)", (int)game_device_data.has_drawn_uber, (int)game_device_data.has_finished_canvas);
-            reshade::log::message(reshade::log::level::info, msg);
-         }
+         game_device_data.gamma_drawn_this_frame = true;
 #endif
          ComPtr<ID3D11RenderTargetView> canvas_rtv;
          native_device_context->OMGetRenderTargets(1, canvas_rtv.put(), nullptr);
@@ -1213,66 +1080,31 @@ public:
    {
       auto& game_device_data = GetGameDeviceData(device_data);
 
-      // One-shot wrong-wrapper warning (ME1/BL GOTY precedent). Deliberately generous: unlike ME1, whose keyed pass
-      // also runs in the menu, ME2's uber and material do not draw during the Bink boot logos - measured ~15 s
-      // between the movie pass and the first material draw - so a short budget would cry wolf on a slow intro.
+      // One-shot wrong-wrapper warning (as ME1 and BL GOTY). Deliberately generous: unlike ME1, whose keyed pass
+      // also runs in the menu, ME2's uber and material do not draw during the Bink boot logos (~15 s measured
+      // between the movie pass and the first material draw), so a short budget would cry wolf on a slow intro.
       constexpr uint32_t kBuildCheckFrames = 3600;
       if (game_device_data.frames_presented < kBuildCheckFrames && ++game_device_data.frames_presented == kBuildCheckFrames && !game_device_data.ever_matched_keyed_pass)
          reshade::log::message(reshade::log::level::warning,
-            "[Luma] ME2: no keyed scene pass seen after warmup -- the dgVoodoo build is probably neither 2.87.3/2.87.5 nor 2.81.3, so every shader replacement is inactive (re-dump the shaders for it).");
+            "[Luma] ME2: no keyed scene pass seen after warmup -- the dgVoodoo build is probably neither 2.87.3/2.87.5/2.87.6 nor 2.81.3, so every shader replacement is inactive (re-dump the shaders for it).");
 
+#if DEVELOPMENT
+      game_device_data.last_frame = {.uber_ran = game_device_data.has_drawn_uber,
+         .uber_draws = game_device_data.uber_draws,
+         .uber_hash = game_device_data.uber_perm_hash,
+         .canvas_finished = game_device_data.has_finished_canvas,
+         .display_mapped = game_device_data.display_mapped_this_frame,
+         .gamma_ran = game_device_data.gamma_drawn_this_frame,
+         .smaa_width = game_device_data.scratch_w,
+         .smaa_height = game_device_data.scratch_h};
+      game_device_data.uber_draws = 0;
+      game_device_data.display_mapped_this_frame = false;
+      game_device_data.gamma_drawn_this_frame = false;
+#endif
       game_device_data.has_drawn_uber = false;
       game_device_data.has_finished_canvas = false;
-#if DEVELOPMENT
-      game_device_data.uber_draws = 0; // uber_perm_hash deliberately survives: a menu frame would otherwise blank it
-#endif
       game_device_data.canvas_res.reset(); // do not hold a reference across frames: it would outlive a resize or a mirror swap
       game_device_data.uber_rt_res.reset();
-
-#if DEVELOPMENT
-      game_device_data.grade_cb_ring.advanced_this_frame = false;
-
-      // One line per distinct grade, so walking between post-process volumes writes the set down without a capture.
-      // The comparison is against what was last LOGGED, not against the previous frame: the engine interpolates
-      // between volumes, so a per-frame test would print every step of a transition.
-      if (game_device_data.grade_valid)
-      {
-         bool changed = !game_device_data.grade_logged_any;
-         for (uint32_t r = 0; r < kGradeRowCount && !changed; r++)
-            for (uint32_t c = 0; c < 4; c++)
-            {
-               // Row 15's .xyz is the engine FADE, not part of the grade's identity: it ramps every frame during a
-               // transition, which printed the whole ramp. Its .w, the display
-               // exponent, still counts. Read the live fade with the DevSetting04 probe instead.
-               if (kGradeFirstRow + r == 15 && c < 3)
-                  continue;
-               if (std::abs(game_device_data.grade_logged[r][c] - game_device_data.grade_rows[r][c]) > 1e-4f)
-               {
-                  changed = true;
-                  break;
-               }
-            }
-         if (changed)
-         {
-            std::memcpy(game_device_data.grade_logged, game_device_data.grade_rows, sizeof(game_device_data.grade_logged));
-            game_device_data.grade_logged_any = true;
-            // Row names are the uber's register map (Luma_ME2_Tonemap.hlsl). Row 15 doubles as the engine fade, so a reading
-            // where .xyz is not R == G == B is the evidence that the fade is per-channel rather than scalar.
-            static const char* kRowNames[kGradeRowCount] = {
-               "11 ShadowsAndDesat  ", "12 InverseHighLights", "13 MidTones         ",
-               "14 LuminanceWeights ", "15 ColorScaleAndInv ", "16 OverlayColor     "};
-            reshade::log::message(reshade::log::level::info, "[Luma] ME2 DIAG: uber grade constants changed");
-            for (uint32_t r = 0; r < kGradeRowCount; r++)
-            {
-               char msg[192];
-               std::snprintf(msg, sizeof(msg), "[Luma] ME2 DIAG:   cb4[%s] = %.6f, %.6f, %.6f, %.6f", kRowNames[r],
-                  game_device_data.grade_rows[r][0], game_device_data.grade_rows[r][1],
-                  game_device_data.grade_rows[r][2], game_device_data.grade_rows[r][3]);
-               reshade::log::message(reshade::log::level::info, msg);
-            }
-         }
-      }
-#endif
 
 #if ENABLE_SMAA || ENABLE_BLOOM
       // Recaptured every frame at the uber pass; never held across one (a resize or a mirror swap would outlive it).
@@ -1288,26 +1120,15 @@ public:
       {
          cb_luma_global_settings.GameSettings.BloomScaleLive = game_device_data.bloom_scale_live;
          device_data.cb_luma_global_settings_dirty = true;
-#if DEVELOPMENT
-         // One line per DISTINCT reading, so the seeded default can be replaced with a measured value (and so a
-         // zone with vanilla bloom off is visible as a real 0 rather than read as a broken readback). The engine
-         // interpolates between post-process volumes, so logging every change printed the whole ramp - hundreds of
-         // lines per walk. Only a step of a tenth counts, which still catches a zone change and a real 0.
-         if (std::abs(game_device_data.bloom_scale_live - game_device_data.bloom_scale_logged) > 0.1f * (game_device_data.bloom_scale_logged > 0.1f ? game_device_data.bloom_scale_logged : 0.1f) || (game_device_data.bloom_scale_live == 0.f) != (game_device_data.bloom_scale_logged == 0.f))
-         {
-            game_device_data.bloom_scale_logged = game_device_data.bloom_scale_live;
-            char msg[128];
-            std::snprintf(msg, sizeof(msg), "[Luma] ME2 DIAG: engine BloomScale now %.5f", game_device_data.bloom_scale_live);
-            reshade::log::message(reshade::log::level::info, msg);
-         }
-#endif
       }
 
-      // Release core's Karis views when the pyramid is off, on the render thread (DrawBloom's mips stay, see
-      // ReleaseCoreKarisAverage). Latched so the two map lookups do not run every frame.
-      if (!g_luma_bloom_enable && !game_device_data.karis_released)
-         ReleaseCoreKarisAverage(device_data);
-      game_device_data.karis_released = !g_luma_bloom_enable; // DrawKarisAverage recreates lazily once re-enabled
+      // Give the memory back on the render thread: core's DrawKarisAverage output (~66 MB at 4K) and DrawBloom's mip chains
+      // (~66 MB). Unconditional while off: resetting empty entries is a few lookups.
+      if (!g_luma_bloom_enable)
+      {
+         ReleaseKarisAverage(device_data);
+         ReleaseBloom();
+      }
 #endif
 
 #if ENABLE_SMAA
@@ -1390,7 +1211,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       const char* cleared_project_name = (project_name[0] == '_') ? (project_name + 1) : project_name;
 
       uint32_t mod_version = 1;
-      // The website MUST be "" and never nullptr: SetGlobals strncpy's it, and a null AVs in ucrtbase during
+      // The website has to be "" and never nullptr: SetGlobals strncpy's it, and a null AVs in ucrtbase during
       // DllMain, which ReShade reports as addon load error 1114.
       Globals::SetGlobals(cleared_project_name, "Mass Effect 2 (2010) Luma mod", "", mod_version);
 
