@@ -20,7 +20,6 @@ float4 SampleScene(float2 uv)
    return ApplyDgvMask(t0.Sample(s0_s, uv), DgvMaskT0, DgvFillT0);
 }
 
-// Full 13-entry interpolator layout, declared in order even where unread: linkage is by REGISTER (see Luma_MOHA_Tonemap.hlsl).
 // Only TEXCOORD0 is read: .xy the clip space position, .zw the scene UV.
 void main(DGV_MAIN_SIGNATURE)
 {

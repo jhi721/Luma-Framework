@@ -1,10 +1,11 @@
-// DLSS / FSR: the depth of field blur amount of every scene pixel, accumulated over frames like the upscaler accumulates color, for
-// the DoF/bloom gather (DofBloomGather_0x33BD72CF.ps_5_0.hlsl, t1). The gather takes its amount from the mean depth of its 4
+// DLSS/FSR: each scene pixel's depth of field blur amount, accumulated over frames like the upscaler accumulates color, for the
+// DoF and bloom gather ("DofBloomGather_0x33BD72CF.ps_5_0.hlsl", t1). The gather takes its amount from the mean depth of its 4
 // bilinear taps (a 4x4 block), and the depth in the scene's alpha is jittered: at a silhouette against something far, the block's
-// mean flips across the focus curve every frame and the block flips between sharp and blurred after the upscaler (measured 0 <->
-// full blur on the edge of a window, aiming). Each pixel's amount (the gather's formula and constants) is blended into its history,
-// reprojected with the motion vectors and clamped to the current 3x3 range; the gather averages the history at its taps. BL GOTY's
-// DOF history (docs/Super-Resolution/DLAA-From-Scratch-Lessons.md, "Block-level screen terms flip under the jitter").
+// mean flips across the focus curve every frame, so the block flips between sharp and blurred after the upscaler (measured 0 to
+// full blur on the edge of a window while aiming). Each pixel's amount (the gather's formula and constants) is blended into its
+// history, reprojected with the motion vectors and clamped to the current 3x3 range, and the gather averages the history at its
+// taps. This is BL GOTY's DoF history ("Block-level screen terms flip under the jitter" in
+// docs/Super-Resolution/DLAA-From-Scratch-Lessons.md).
 
 // clang-format off
 #include "Includes/GameCBuffers.hlsl"

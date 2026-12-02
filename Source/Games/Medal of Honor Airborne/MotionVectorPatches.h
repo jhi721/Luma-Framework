@@ -1,45 +1,45 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
-#include <initializer_list>
 #include <map>
 #include <utility>
 #include <vector>
 
 #include "..\..\External\WDK\includes\d3d11TokenizedProgramFormat.hpp"
 #include "..\..\Core\includes\motion_vector_patch.h"
+#include "..\..\Core\includes\scene_motion_vectors.h"
 
-// Motion vectors for a game that renders none, by patching whole DXBC containers (Core's "motion_vector_patch.h"; this file holds
-// the game's slots). Vertex shaders run twice: the second run reads the previous frame's per-draw constants from another slot, and
-// only its SV_Position is kept, as an extra output. Pixel shaders write the UV space delta from the current to the previous
-// position to an extra target. The slots are dgVoodoo's ("MotionVectorPatch::DgVoodoo"), as in Mass Effect 2007 (same wrapper).
+// The game's slots for Core's DXBC motion vector patch (described in "motion_vector_patch.h"; dgVoodoo's registers in
+// "MotionVectorPatch::DgVoodoo") and its "SceneMotionVectors" config, as in Mass Effect 2007 (same wrapper). The second vertex shader
+// run reads the previous frame's per-draw constants (vc4) from another slot.
 namespace MotionVectorPatches
 {
-   // The D3D9 compiler places each shader's parameters itself (cooked CTAB census, NOTES.md "DLAA groundwork"): ViewProjectionMatrix
-   // and LocalToWorld sit at c4/c0 (static meshes), c229/c225 (GPU skin), c13/c5, c17/c5 (terrain, decals) and more. So no row
-   // filters the vertex shaders (unlike Mass Effect 2007's "view_projection_row"): each one's matrices are found in its bytecode
-   // ("MatrixRegisters").
-   using MotionVectorPatch::DgVoodoo::jitter_slot;
+   // The D3D9 compiler places each shader's parameters itself (cooked CTAB census, NOTES_DLAA.md "Shader cache and VS constants"):
+   // ViewProjectionMatrix and LocalToWorld sit at c4/c0 (static meshes), c229/c225 (GPU skin), c13/c5, c17/c5 (terrain, decals) and
+   // more. So no row filters the vertex shaders (unlike Mass Effect 2007's "view_projection_row") and no fixed row holds the camera:
+   // each shader's matrices are found in its bytecode ("FindShaderMatrices"). Row vector matrices (UE3's). No translated vertex
+   // shader declares a resource; every dumped scene pixel shader writes o0 only.
    using MotionVectorPatch::DgVoodoo::object_row_offset;
-   using MotionVectorPatch::DgVoodoo::object_slot;
-   using MotionVectorPatch::DgVoodoo::previous_slots;
-   using MotionVectorPatch::DgVoodoo::target_slot;
-
-   // FSR's masks (x reactive, y transparency & composition), written by the scene's alpha blended draws (their pixel shaders patched
-   // with Core's "PatchPixelShaderReactive")
-   constexpr uint32_t reactive_slot = target_slot + 1;
+   using SceneMotionVectors::object_slot;
+   using SceneMotionVectors::reactive_slot;
 
    constexpr MotionVectorPatch::Layout layout = MotionVectorPatch::DgVoodoo::MakeLayout();
+   // No fixed rows (see above)
+   constexpr std::array<SceneMotionVectors::Camera, 0> cameras = {};
+   constexpr std::array<SceneMotionVectors::TieBreakRow, 0> tie_break_rows = {};
+   // The frame's camera, kept at the static meshes' view projection row (c4) whatever row the shader that gave it read it from
+   constexpr SceneMotionVectors::Camera frame_camera = {.type = SceneMotionVectors::CameraType::VIEW_PROJECTION, .row = object_row_offset + 4, .row_vectors = true};
 
    // The D3D9 registers (vc4 row - "object_row_offset") of the 4x4 matrices the vertex shader multiplies a vector by: rows N to N+3
    // each times component x, y, z, w of one register, by immediate index (the translated "mul r1, v0.yyyy, cb4[N+1]; mad ...
-   // cb4[N], v0.xxxx; ..."). Row vector matrices, as UE3 uploads them. Relatively indexed rows (bone palettes) don't count, nor
-   // does a skinned shader's LocalToWorld (its translation row is added, not multiplied). Ascending; empty if the bytecode can't be
-   // read.
-   inline std::vector<uint32_t> MatrixRegisters(const uint8_t* code, size_t size)
+   // cb4[N], v0.xxxx; ..."). Relatively indexed rows (bone palettes) don't count, nor does a skinned shader's LocalToWorld (its
+   // translation row is added, not multiplied). Each with the instruction completing its first multiply; empty if the bytecode
+   // can't be read.
+   inline std::map<uint32_t, size_t> MatrixRegisters(const uint8_t* code, size_t size)
    {
-      std::vector<uint32_t> registers;
+      std::map<uint32_t, size_t> registers;
       std::vector<DXBC::Chunk> chunks;
       if (!DXBC::ReadChunks(code, size, &chunks))
          return registers;
@@ -50,8 +50,9 @@ namespace MotionVectorPatches
       if (!program || !DXBC::ReadProgram(*program, &tokens, &instructions, &first_body))
          return registers;
 
-      // Per broadcast register (type and index): the rows multiplied by each of its components, as row * 4 + component
-      std::map<uint64_t, std::vector<uint32_t>> products;
+      // Per broadcast register (type and index): the rows multiplied by each of its components (row * 4 + component), with the
+      // instruction of their first product
+      std::map<uint64_t, std::map<uint32_t, size_t>> products;
       for (size_t i = first_body; i < instructions.size(); i++)
       {
          const DXBC::Instruction& instruction = instructions[i];
@@ -110,23 +111,82 @@ namespace MotionVectorPatches
                return true; });
          if (single && row != UINT32_MAX && broadcast != UINT64_MAX && row >= object_row_offset)
          {
-            products[broadcast].push_back(row * 4 + component);
+            products[broadcast].try_emplace(row * 4 + component, i);
          }
       }
-      for (auto& [broadcast, rows] : products)
+      for (const auto& [broadcast, rows] : products)
       {
-         std::ranges::sort(rows);
-         for (const uint32_t first : rows)
+         for (const auto& [first, first_instruction] : rows)
          {
-            if (first % 4 == 0 && std::ranges::all_of(std::initializer_list<uint32_t>{1, 2, 3}, [&](uint32_t k)
-                                     { return std::ranges::binary_search(rows, first + k * 4 + k); }))
+            if (first % 4 != 0)
+               continue;
+            size_t completion = first_instruction;
+            bool matrix = true;
+            for (uint32_t k = 1; k < 4 && matrix; k++)
             {
-               registers.push_back(first / 4 - object_row_offset);
+               const auto product = rows.find(first + k * 4 + k);
+               matrix = product != rows.end();
+               if (matrix)
+               {
+                  completion = (std::max)(completion, product->second);
+               }
+            }
+            if (matrix)
+            {
+               auto& completion_min = registers.try_emplace(first / 4 - object_row_offset, completion).first->second;
+               completion_min = (std::min)(completion_min, completion);
             }
          }
       }
-      std::ranges::sort(registers);
-      registers.erase(std::unique(registers.begin(), registers.end()), registers.end());
       return registers;
+   }
+
+   // "SceneMotionVectors"' "FindShaderMatrices": the vertex shader's view projection and LocalToWorld among its matrices
+   // ("MatrixRegisters"). The ones placing the vertex have all 4 rows feeding SV_Position (not PrevViewProjectionMatrix,
+   // PreviousLocalToWorld, WorldToDecal, a shadow matrix, the fog's rows): of two, the view projection is the one completed last (it
+   // multiplies LocalToWorld's result; dgVoodoo copies the input position to a temp first, so the operand type can't tell them apart).
+   // Without a placing LocalToWorld, the tie-break is the 4 rows before the lowest matrix (a GPU skin shader adds its LocalToWorld's
+   // translation instead of multiplying it, at c225: before the c229 view projection, or before the velocity variants' c229
+   // PrevViewProjectionMatrix and c233 view projection). False without a view projection (screen space and fixed function shaders)
+   // or with more than two placing matrices.
+   // Offline over every dumped vertex shader it finds the matrix whose product SV_Position is wherever there is one (NOTES_DLAA.md);
+   // a shadow projection gets its ProjectionMatrix, a font its ortho Transform (refused as the frame camera, "AcceptFrameCamera").
+   inline bool FindShaderMatrices(const uint8_t* code, size_t size, SceneMotionVectors::Camera* camera, SceneMotionVectors::TieBreakRow* tie_break)
+   {
+      const std::map<uint32_t, size_t> registers = MatrixRegisters(code, size);
+      DXBC::PositionConstantDependencies position;
+      if (registers.empty() || !DXBC::GetPositionConstantDependencies(code, size, object_slot, &position))
+         return false;
+      struct Placing
+      {
+         size_t completion;
+         uint32_t reg;
+         auto operator<=>(const Placing&) const = default;
+      };
+      std::vector<Placing> placing;
+      for (const auto& [reg, completion] : registers)
+      {
+         const uint32_t row = reg + object_row_offset;
+         if (row + 3 < DXBC::PositionConstantDependencies::max_rows && position.rows.test(row) && position.rows.test(row + 1) && position.rows.test(row + 2) && position.rows.test(row + 3))
+         {
+            placing.push_back({.completion = completion, .reg = reg});
+         }
+      }
+      if (placing.empty() || placing.size() > 2)
+         return false;
+      std::ranges::sort(placing);
+      const auto& [lowest, lowest_completion] = *registers.begin();
+      uint32_t world_row = 0;
+      if (placing.size() == 2)
+      {
+         world_row = placing.front().reg + object_row_offset;
+      }
+      else if (lowest >= 4)
+      {
+         world_row = lowest - 4 + object_row_offset;
+      }
+      *camera = {.type = SceneMotionVectors::CameraType::VIEW_PROJECTION, .row = placing.back().reg + object_row_offset, .row_vectors = true};
+      *tie_break = {.row = world_row, .row_vectors = true};
+      return true;
    }
 } // namespace MotionVectorPatches

@@ -1,18 +1,16 @@
-// Medal of Honor: Airborne — SMAA predication signal, ported from The Witcher 2. This game has no depth texture:
-// UE3 packs LINEAR depth in Unreal units into the ALPHA of the fp16 scene colour already bound at t0 on the hooked
-// final colour pass (measured; the sky pins at the fp16 ceiling 65504, so it is not device Z). Rescaling that depth
-// would not work: SMAA's predication is a plain first difference between adjacent pixels, and on linear depth a
-// plane's own per-pixel change grows as z^2, so a distant floor moves more than a nearby silhouette and no remap or
-// threshold fixes that ratio. This measures deviation from the local tangent plane — a slope-adjusted second
-// difference with a depth-proportional tolerance, the same math as XeGTAO_CalculateEdges (SVGF, Schied et al. 2017;
-// Emil Persson 2009). Output is one-sided, against the LEFT and TOP neighbours only, because SMAA compares
-// centre-vs-left on one axis and centre-vs-top on the other. Normalizing by centreZ makes it a unitless edge-ness in
-// [0,1], so SMAA_PREDICATION_THRESHOLD is simply 0.5 whatever the scale, FOV or resolution — tune RelativeTolerance.x,
-// not it.
+// Medal of Honor: Airborne SMAA predication signal, ported from The Witcher 2 ("Luma_TW2_DepthExtract.hlsl"). The game has
+// no depth texture: UE3 packs linear depth in Unreal units into the alpha of the fp16 scene color, already bound at t0 on
+// the hooked final pass (measured; the sky pins at the fp16 maximum 65504, so it isn't device depth). Rescaling it wouldn't
+// work: SMAA's predication is a plain first difference between adjacent pixels, and on linear depth a plane's per pixel
+// change grows as z^2, so a distant floor moves more than a nearby silhouette and no remap or threshold fixes that ratio.
+// So we measure the deviation from the local tangent plane (see "DepthEdges.hlsl"), against the left and top neighbors
+// only, as SMAA compares the center against the left on one axis and against the top on the other. Normalized by the
+// center depth, it's a unitless edge-ness in [0, 1], so SMAA_PREDICATION_THRESHOLD stays 0.5 whatever the scale, FOV or
+// resolution: tune RelativeTolerance.x instead.
 
 #include "../Includes/DepthEdges.hlsl"
 
-Texture2D<float4> scene : register(t0); // fp16 scene colour; .w carries LINEAR depth in Unreal units
+Texture2D<float4> scene : register(t0); // fp16 scene color, alpha = linear depth in Unreal units
 RWTexture2D<float> uav : register(u0);  // R16_FLOAT predication signal (0 = on the local plane, 1 = edge)
 
 cbuffer PredCB : register(b0)
@@ -28,7 +26,7 @@ cbuffer PredCB : register(b0)
    const float topZ = scene.Load(p - int3(0, 1, 0)).w;
    const float bottomZ = scene.Load(p + int3(0, 1, 0)).w;
 
-   // Depth-proportional tolerance: what matters scales with distance. Both terms are required - the slope adjustment
-   // alone degrades toward the vanishing point, a depth-proportional threshold alone cannot reject a grazing plane.
+   // Both terms are needed: the slope adjustment alone degrades toward the vanishing point, and a depth proportional
+   // tolerance alone can't reject a grazing plane.
    uav[id.xy] = PlaneDeviationEdgenessMirrored(id.xy, centerZ, leftZ, rightZ, topZ, bottomZ, DepthExtractTolerance(centerZ, RelativeTolerance.x));
 }

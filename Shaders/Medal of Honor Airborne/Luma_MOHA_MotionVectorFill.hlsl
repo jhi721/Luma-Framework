@@ -1,7 +1,7 @@
-// DLAA/FSR inputs from the scene's alpha, which UE3 fills with the linear view depth (the sky 65504): the device depth, the camera
-// motion (vc4 view projection, turned into column vectors on the CPU) for the pixels no motion vector draw wrote and, when enabled,
-// FSR's masks (see "Includes/MotionVectorFill.hlsl"). Depth isn't reversed. The game has no depth view to read. Mass Effect 2007's
-// fill.
+// The upscalers' inputs from the scene's alpha, where UE3 writes the linear view depth (65504 for the sky): the device depth, the
+// camera motion (from the vc4 view projection, turned into column vectors on the CPU) for the pixels no motion vector draw wrote
+// and, when enabled, FSR's masks (see "../Includes/MotionVectorFill.hlsl"). The game has no depth view to read, and its depth isn't
+// reversed. This is Mass Effect (2007)'s fill ("Luma_ME1_MotionVectorFill.hlsl").
 
 #include "../Includes/MotionVectorFill.hlsl"
 #include "Includes/GameCBuffers.hlsl"

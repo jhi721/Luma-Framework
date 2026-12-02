@@ -9,21 +9,21 @@
 // Mirrors c++ name spaces.
 namespace CB
 {
-// User-facing grade controls, drawn in DrawImGuiSettings (main.cpp) and read in Luma_MOHA_Tonemap.hlsl unless a
-// field says otherwise. Saturation, HighlightsDesaturation, Contrast and Dithering act only on the HDR tonemap path
-// (TONEMAP_TYPE >= 1); Exposure and the three bloom fields act on the vanilla SDR path too.
+// The user's grade settings, drawn in "DrawImGuiSettings" (main.cpp) and read by "Luma_MOHA_Tonemap.hlsl" unless a field
+// says otherwise. Saturation, HighlightsDesaturation and Contrast only act in the HDR display map and Dithering only with
+// TONEMAP_TYPE >= 1, while Exposure and the bloom fields also act on the vanilla SDR path.
 struct LumaGameSettings
 {
-   float Exposure;               // exposure multiplier (1 = vanilla). Applied scene-referred, pre-grade.
-   float Saturation;             // 1 = vanilla. PsychoV31 saturation (its purity) in the HDR display map.
-   float HighlightsDesaturation; // 0 = off (default). PsychoV31 highlights desaturation (its "dechroma") in the HDR display map.
-   float BloomIntensity;         // 1 = default. Scales the Luma pyramid ONLY; the game's own glow shares a buffer with the DoF blur and is never scaled.
-   float Contrast;               // 1 = vanilla. PsychoV31 contrast (its cone response power) in the HDR display map.
+   float Exposure;               // Multiplier, 1 = vanilla. Scene-referred, before the grade.
+   float Saturation;             // 1 = vanilla. A scale of the RGB residual from relative luminance, inside the HDR display map.
+   float HighlightsDesaturation; // 0 = off (default). How far the hue emulation's reference whitens highlights (MacLeod-Boynton purity).
+   float BloomIntensity;         // 1 = default. Scales only the Luma pyramid: the game's glow shares a buffer with the DoF blur and is never scaled.
+   float Contrast;               // 1 = vanilla. A power of relative luminance around mid gray, inside the HDR display map.
    float Dithering;              // 0/1 toggle. Animated triangular dither at output to break gradient banding.
    // Appended, never reordered: this struct is a C++/HLSL ABI mirror.
-   float LumaBloomEnable;    // 0/1. 1 = the Luma multi-scale HDR pyramid REPLACES the game's bloom (which the gather replacement then stops writing).
-   float BloomThreshold;     // linear scene brightness where bloom starts. 1.0 matches the game's own bright-pass; near 0 makes the whole scene glow.
-   float VideoAutoHDREnable; // 0/1. 1 = light PumboAutoHDR on the Bink movie pass (HDR only); 0 = flat SDR at paper white.
+   float LumaBloomEnable;    // 0/1. 1 = the Luma multi-scale HDR pyramid replaces the game's bloom, which the gather replacement then stops writing.
+   float BloomThreshold;     // The linear scene max channel where the bloom starts ("Luma_Bloom_impl.hlsl"). 1 matches the game's bright-pass, near 0 the whole scene glows.
+   float VideoAutoHDREnable; // 0/1. 1 = a light PumboAutoHDR on the Bink movie pass ("Video_0x1AAC12AD", HDR only); 0 = flat SDR at paper white.
    float VideoAutoHDRBoost;  // 0..1. Highlight-expansion strength; peak = lerp(sRGB white, 250 nits, boost). 0 = off.
 };
 
@@ -51,10 +51,19 @@ struct DOFHistoryConstants
    float history_weight; // Weight of the current frame, 1 = no history
    float3 padding;
 };
+
+// SMAA's metrics (Luma_SMAA_impl.hlsl, VS+PS b1), written by "RunPostFinalGradeSMAA"
+struct SmaaMetrics
+{
+   float4 rt_metrics;        // (1/W, 1/H, W, H) at output resolution
+   float4 predication;       // x = predication threshold scale: 2 with predication, 1 with a null predication texture (plain ULTRA 0.05)
+   float4 subsample_indices; // SMAA T2x's jitter phase "SMAA.hlsl" @SUBSAMPLE_INDICES, 0 when the scene didn't jitter (unread without T2x)
+};
 } // namespace CB
 
 #ifdef __cplusplus
 static_assert(sizeof(CB::MotionVectorFillConstants) == 96 && sizeof(CB::DOFHistoryConstants) == 16); // The HLSL cbuffers' sizes
+static_assert(sizeof(CB::SmaaMetrics) == 48);
 #endif
 
 #endif // LUMA_GAME_CB_STRUCTS
