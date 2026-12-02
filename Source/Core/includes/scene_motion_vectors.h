@@ -46,6 +46,11 @@
 //   optional: static constexpr uint32_t previous_vertices_slot;      // A free VS resource slot: the opaque draws from dynamic vertex
 //                                                                     // buffers move by their previous vertices too (see
 //                                                                     // "MotionVectorPatch::PreviousVertices")
+//   optional: static bool FindShaderMatrices(const uint8_t* code, size_t code_size, Camera* camera, TieBreakRow* tie_break);
+//             A vertex shader's camera and tie-break transform (row 0: none) from its bytecode, for engines whose compiler places them
+//             per shader (UE3 2007's D3D9 parameters). Asked before "cameras" and "tie_break_rows", which decide when it's false. Its
+//             camera is of the frame camera's kind when it matches the "frame_camera"'s type, "row_vectors" and "camera_rows"
+//             (VIEW_PROJECTION only), at any row: the frame camera then keeps it at "frame_camera.row" (see "ReadSceneDrawConstants").
 namespace SceneMotionVectors
 {
    namespace Dg = MotionVectorPatch::DgVoodoo;
@@ -705,33 +710,59 @@ namespace SceneMotionVectors
                      }
                      return true;
                   };
-                  // The first kind in the game's order that the shader reads
-                  for (const Camera& camera : Game::cameras)
+                  const auto take_camera = [&](const Camera& camera, bool frame_camera)
                   {
                      const bool two_matrices = camera.type == CameraType::VIEW_AND_PROJECTION || camera.type == CameraType::WORLD_VIEW_AND_PROJECTION;
-                     if (!reads_matrix(camera.row, camera.rows_read) || (two_matrices && !reads_matrix(camera.projection_row, camera.rows_read)))
-                        continue;
-                     if (camera.position_rows && (!feeds_position(camera.row, camera.rows_read) || (two_matrices && !feeds_position(camera.projection_row, camera.rows_read)) ||
-                                                    (camera.also_position_row != UINT32_MAX && !feeds_position(camera.also_position_row, 1))))
-                        continue;
                      record.camera_type = camera.type;
                      record.camera_row_vectors = camera.row_vectors;
                      record.camera_offset = camera.row * 16;
                      record.projection_offset = (two_matrices ? camera.projection_row * 16 : 0);
                      record.camera_size = camera.camera_rows * 16;
                      record.camera_end = (std::max)(record.camera_offset, record.projection_offset) + record.camera_size;
-                     record.frame_camera = camera == Game::frame_camera;
-                     break;
-                  }
-                  // The tie-break transform: the first row the shader reads (a bone palette's first bone indexed relatively, a
-                  // world matrix)
-                  for (const TieBreakRow& tie_break : Game::tie_break_rows)
+                     record.frame_camera = frame_camera;
+                  };
+                  const auto take_tie_break = [&](const TieBreakRow& tie_break)
                   {
-                     if (reads(tie_break.row, tie_break.relative))
+                     record.translation_offset = tie_break.row * 16;
+                     record.row_vector_transform = tie_break.row_vectors;
+                  };
+                  // The game's own rows for this shader ("FindShaderMatrices"), else the first kinds in its order the shader reads
+                  bool found_matrices = false;
+                  if constexpr (requires(Camera* camera, TieBreakRow* tie_break) { Game::FindShaderMatrices(code, code_size, camera, tie_break); })
+                  {
+                     Camera camera = {};
+                     TieBreakRow tie_break = {};
+                     found_matrices = Game::FindShaderMatrices(code, code_size, &camera, &tie_break);
+                     if (found_matrices)
                      {
-                        record.translation_offset = tie_break.row * 16;
-                        record.row_vector_transform = tie_break.row_vectors;
+                        constexpr Camera frame = Game::frame_camera;
+                        const bool same_kind = camera.type == CameraType::VIEW_PROJECTION && frame.type == CameraType::VIEW_PROJECTION && camera.row_vectors == frame.row_vectors && camera.camera_rows == frame.camera_rows;
+                        take_camera(camera, camera == frame || same_kind);
+                        take_tie_break(tie_break);
+                     }
+                  }
+                  if (!found_matrices)
+                  {
+                     for (const Camera& camera : Game::cameras)
+                     {
+                        const bool two_matrices = camera.type == CameraType::VIEW_AND_PROJECTION || camera.type == CameraType::WORLD_VIEW_AND_PROJECTION;
+                        if (!reads_matrix(camera.row, camera.rows_read) || (two_matrices && !reads_matrix(camera.projection_row, camera.rows_read)))
+                           continue;
+                        if (camera.position_rows && (!feeds_position(camera.row, camera.rows_read) || (two_matrices && !feeds_position(camera.projection_row, camera.rows_read)) ||
+                                                       (camera.also_position_row != UINT32_MAX && !feeds_position(camera.also_position_row, 1))))
+                           continue;
+                        take_camera(camera, camera == Game::frame_camera);
                         break;
+                     }
+                     // The tie-break transform: the first row the shader reads (a bone palette's first bone indexed relatively, a
+                     // world matrix)
+                     for (const TieBreakRow& tie_break : Game::tie_break_rows)
+                     {
+                        if (reads(tie_break.row, tie_break.relative))
+                        {
+                           take_tie_break(tie_break);
+                           break;
+                        }
                      }
                   }
                }
@@ -1004,7 +1035,22 @@ namespace SceneMotionVectors
       }
       if (!state->camera && takes_frame_camera)
       {
-         SetFrameCamera<Game>(state, SnapshotConstants(state, &entry, vertex_shader));
+         ConstantsCopy camera = SnapshotConstants(state, &entry, vertex_shader);
+         // A "FindShaderMatrices" camera at another row: a copy with its rows at the frame camera's, which every reader of "camera" expects
+         // (only a VIEW_PROJECTION one, whose frame kind's row is otherwise always its own). It allocates on the draw path, at most once a
+         // frame (the first frame camera draw): the pooled copies are const, and only a game with that hook gets here.
+         if constexpr (Game::frame_camera.type == CameraType::VIEW_PROJECTION)
+         {
+            constexpr UINT frame_offset = Game::frame_camera.row * 16;
+            if (camera && vertex_shader.camera_offset != frame_offset)
+            {
+               auto moved = std::make_shared<std::vector<uint8_t>>((std::max)(camera->size(), size_t(frame_offset + vertex_shader.camera_size)));
+               std::copy(camera->begin(), camera->end(), moved->begin());
+               std::memcpy(moved->data() + frame_offset, camera->data() + vertex_shader.camera_offset, vertex_shader.camera_size);
+               camera = std::move(moved);
+            }
+         }
+         SetFrameCamera<Game>(state, std::move(camera));
       }
       return result;
    }
@@ -1292,8 +1338,8 @@ namespace SceneMotionVectors
             match = state->objects.FindNearest(key, transform, [&](const auto& candidate)
                { return candidate.constants->size() == constants->size(); });
          }
-         const auto same_rows = [&](UINT offset, UINT size = CAMERA_SIZE)
-         { return std::memcmp(constants->data() + offset, state->camera->data() + offset, size) == 0; };
+         const auto same_rows = [&](UINT offset)
+         { return std::memcmp(constants->data() + offset, state->camera->data() + offset, CAMERA_SIZE) == 0; };
          // Drawn with the frame's camera (a world view projection shader's can't be told)
          bool frame_camera = false;
          if (state->camera)
@@ -1301,7 +1347,8 @@ namespace SceneMotionVectors
             switch (vertex_shader.camera_type)
             {
             case CameraType::VIEW_PROJECTION:
-               frame_camera = vertex_shader.frame_camera && same_rows(vertex_shader.camera_offset, vertex_shader.camera_size);
+               // The frame camera's rows are at its own row (see "ReadSceneDrawConstants"), the shader's own row for every other kind
+               frame_camera = vertex_shader.frame_camera && std::memcmp(constants->data() + vertex_shader.camera_offset, state->camera->data() + frame_matrix_offset, vertex_shader.camera_size) == 0;
                break;
             case CameraType::WORLD_VIEW_PROJECTION:
                frame_camera = true;
@@ -1334,7 +1381,7 @@ namespace SceneMotionVectors
             switch (vertex_shader.camera_type)
             {
             case CameraType::VIEW_PROJECTION:
-               std::memcpy(state->camera_only_copy.data() + vertex_shader.camera_offset, state->previous_camera->data() + vertex_shader.camera_offset, vertex_shader.camera_size);
+               std::memcpy(state->camera_only_copy.data() + vertex_shader.camera_offset, state->previous_camera->data() + frame_matrix_offset, vertex_shader.camera_size);
                break;
             case CameraType::WORLD_VIEW_PROJECTION:
             {
