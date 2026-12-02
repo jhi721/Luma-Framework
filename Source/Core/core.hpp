@@ -8277,9 +8277,9 @@ namespace
    // View handle -> resource handle from our caches (no device call under the luma lock).
    // Returns 0 for views we don't know about (e.g. created before the addon loaded): callers must
    // fall back to get_resource_from_view outside the lock.
-   uint64_t GetCachedResourceFromView(const DeviceData& device_data, uint64_t view_handle, bool original = true, bool mirrored = false, bool live_fallback = false, std::shared_lock<std::shared_mutex>* lock_device_read = nullptr, reshade::api::device* device = nullptr)
+   uint64_t GetCachedResourceFromView(const DeviceData& device_data, uint64_t view_handle, bool original = true, bool mirrored = false, bool live_fallback = false, std::shared_lock<std::shared_mutex>* lock_device_read = nullptr, reshade::api::device* device = nullptr, std::source_location caller = std::source_location::current())
    {
-      return device_data.resource_upgrades.GetCachedResourceFromView(view_handle, original, mirrored, live_fallback, lock_device_read, device);
+      return device_data.resource_upgrades.GetCachedResourceFromView(view_handle, original, mirrored, live_fallback, lock_device_read, device, caller);
    }
 
    // "in_source_resource" is optional and allows overriding the desc to base the new resource on.

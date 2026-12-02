@@ -18,6 +18,8 @@
 #include <cfloat>
 #include <cstdint>
 #include <cmath>
+#include <format>
+#include <source_location>
 #include <tuple>
 #include <optional>
 #include <shared_mutex>
@@ -255,7 +257,7 @@ public:
    // ------------------------------------------------------------------
 
    // View handle -> resource handle from our caches (no device call under the lock).
-   uint64_t GetCachedResourceFromView(uint64_t view_handle, bool original = true, bool mirrored = false, bool live_fallback = false, std::shared_lock<std::shared_mutex>* lock_device_read = nullptr, reshade::api::device* device = nullptr) const
+   uint64_t GetCachedResourceFromView(uint64_t view_handle, bool original = true, bool mirrored = false, bool live_fallback = false, std::shared_lock<std::shared_mutex>* lock_device_read = nullptr, reshade::api::device* device = nullptr, std::source_location caller = std::source_location::current()) const
    {
       // Put the original first as it's more likely to be found
       if (original)
@@ -270,11 +272,33 @@ public:
       }
       if (live_fallback)
       {
-         // Unknown view, for some reason
+         // Unknown view, for some reason. TODO: delete this whole path once we verified this cannot happen
+#if DEVELOPMENT
+         // Read under the lock, before it's released: what the view is to the caches
+         const bool is_mirror_view = mirror_views_to_mirror_resources.contains(view_handle);
+         const bool is_mirrored_original_view = original_resource_views_to_mirrored_upgraded_resource_views.contains(view_handle);
+#endif
          lock_device_read->unlock(); // Avoids deadlocks with the device
-         ASSERT_ONCE_MSG(false, "Why do we have untracked resources? This should not ever happen"); // TODO: delete this whole path once we verified this cannot happen
          uint64_t resource = device->get_resource_from_view({ view_handle }).handle;
+#if DEVELOPMENT
+         // Logged, not asserted: the assert's modal dialog froze the game (no input reached it). The first 16 only.
+         static std::atomic<uint32_t> logged = 0;
+         const bool log = logged.fetch_add(1) < 16;
+         if (log)
+         {
+            const reshade::api::resource_desc desc = resource ? device->get_resource_desc({ resource }) : reshade::api::resource_desc{};
+            reshade::log::message(reshade::log::level::warning, std::format("Untracked resource view {:#x} (from {}:{}): resource {:#x} ({}x{}, format {}, usage {:#x}), mirror view {}, mirrored original view {}", view_handle, caller.file_name(), caller.line(), resource, desc.texture.width, desc.texture.height, uint32_t(desc.texture.format), uint32_t(desc.usage), is_mirror_view, is_mirrored_original_view).c_str());
+         }
+#endif
          lock_device_read->lock();
+#if DEVELOPMENT
+         if (log)
+         {
+            const bool is_mirror = std::ranges::any_of(original_resources_to_mirrored_upgraded_resources, [resource](const auto& entry)
+               { return entry.second.mirror_handle == resource; });
+            reshade::log::message(reshade::log::level::warning, std::format("  resource {:#x}: directly upgraded {}, has a mirror {}, is a mirror {}", resource, upgraded_resources.contains(resource), original_resources_to_mirrored_upgraded_resources.contains(resource), is_mirror).c_str());
+         }
+#endif
          return resource;
       }
       return 0;
