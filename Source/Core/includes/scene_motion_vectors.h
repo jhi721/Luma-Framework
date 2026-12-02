@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <functional>
@@ -54,6 +55,10 @@
 //             per shader (UE3 2007's D3D9 parameters). Asked before "cameras" and "tie_break_rows", which decide when it's false. Its
 //             camera is of the frame camera's kind when it matches the "frame_camera"'s type, "row_vectors" and "camera_rows"
 //             (VIEW_PROJECTION only), at any row: the frame camera then keeps it at "frame_camera.row" (see "ReadSceneDrawConstants").
+//   optional: static constexpr uint32_t pre_view_translation_row; // UE3 2011's translated world: the vc4 row of "PreViewTranslation"
+//             (absolute, outside the frame camera's "camera_rows"), for a row vector VIEW_PROJECTION frame camera. Its view projection
+//             and world matrices leave out the camera's translation, which the shaders reading this row add themselves, so the
+//             camera-only draws and the fill also move by the translation's change (see "State::pre_view_translation").
 namespace SceneMotionVectors
 {
    namespace Dg = MotionVectorPatch::DgVoodoo;
@@ -166,8 +171,9 @@ namespace SceneMotionVectors
       UINT translation_offset = 0;
       bool row_vector_transform = false; // Its tie-break's "row_vectors"
       CameraType camera_type = CameraType::VIEW_PROJECTION;
-      bool camera_row_vectors = false; // Its camera's "row_vectors"
-      bool frame_camera = false;       // Of the game's "frame_camera" kind
+      bool camera_row_vectors = false;         // Its camera's "row_vectors"
+      bool frame_camera = false;               // Of the game's "frame_camera" kind
+      bool reads_pre_view_translation = false; // Of the frame camera's kind, reading "Game::pre_view_translation_row"
 #if DEVELOPMENT
       std::string refusal; // Why "shader" is null ("luma_mv_patches")
 #endif
@@ -311,6 +317,12 @@ namespace SceneMotionVectors
       // Current clip space to the previous frame's (column vectors), identity without a previous camera: the fill's, and the world view
       // projection of a draw without a previous one
       Math::Matrix44D reprojection;
+      // A "pre_view_translation_row" game's PreViewTranslation this frame and last frame, from the first scene draw reading it (a D3D9
+      // register keeps its value: the draws not reading it hold an older one), and previous - current, kept from last frame until
+      // this frame's is read (zero without both)
+      std::optional<std::array<float, 3>> pre_view_translation;
+      std::optional<std::array<float, 3>> previous_pre_view_translation;
+      std::array<double, 3> pre_view_translation_delta = {};
       uint32_t frame_index = 0;              // The Luma frame index of the last motion vector frame
       std::vector<uint8_t> camera_only_copy; // An unmatched draw's constants with last frame's camera (reused)
       // By input layout (under "mutex"), see "OnInitInputLayout"
@@ -584,6 +596,32 @@ namespace SceneMotionVectors
          return ReadMatrix(constants, Game::frame_camera.projection_row * 16) * ReadAffineMatrix(constants, Game::frame_camera.row * 16);
    }
 
+   // Previous clip space from the current: previous * inverse(current), in double (absolute world translation). A translated world's
+   // ("pre_view_translation_row") is previous * translation(previous PreViewTranslation - current) * inverse(current).
+   template <typename Game>
+   void UpdateReprojection(State* state)
+   {
+      state->reprojection.SetIdentity();
+      if (!state->camera || !state->previous_camera)
+         return;
+      Math::Matrix44D current = ReadFrameViewProjection<Game>(*state->camera);
+      current.Invert();
+      const Math::Matrix44D previous = ReadFrameViewProjection<Game>(*state->previous_camera);
+      if constexpr (requires { Game::pre_view_translation_row; })
+      {
+         Math::Matrix44D translation;
+         translation.SetIdentity();
+         translation.m03 = state->pre_view_translation_delta[0];
+         translation.m13 = state->pre_view_translation_delta[1];
+         translation.m23 = state->pre_view_translation_delta[2];
+         state->reprojection = previous * translation * current;
+      }
+      else
+      {
+         state->reprojection = previous * current;
+      }
+   }
+
    // The frame's camera, vc4 laid out as the "frame_camera" (from a scene draw, or from the game's CPU state for engines whose opaque
    // draws carry only object products: Dead Space 2, call it after "BeginFrame"). False if "AcceptFrameCamera" refused it.
    template <typename Game>
@@ -595,15 +633,7 @@ namespace SceneMotionVectors
             return false;
       }
       state->camera = std::move(camera);
-      // Previous clip space from the current: previous * inverse(current), in double (absolute world translation)
-      state->reprojection.SetIdentity();
-      if (state->previous_camera)
-      {
-         Math::Matrix44D current = ReadFrameViewProjection<Game>(*state->camera);
-         const Math::Matrix44D previous = ReadFrameViewProjection<Game>(*state->previous_camera);
-         current.Invert();
-         state->reprojection = previous * current;
-      }
+      UpdateReprojection<Game>(state);
       return true;
    }
 
@@ -768,6 +798,10 @@ namespace SceneMotionVectors
                            break;
                         }
                      }
+                  }
+                  if constexpr (requires { Game::pre_view_translation_row; })
+                  {
+                     record.reads_pre_view_translation = record.frame_camera && reads(Game::pre_view_translation_row);
                   }
                }
             }
@@ -965,6 +999,12 @@ namespace SceneMotionVectors
       const bool previous_valid = state->camera && same_size && cb_luma_global_settings.FrameIndex - state->frame_index <= 1;
       state->previous_camera = (previous_valid ? state->camera : nullptr);
       state->camera = nullptr;
+      state->previous_pre_view_translation = (previous_valid ? state->pre_view_translation : std::nullopt);
+      state->pre_view_translation.reset();
+      if (!state->previous_pre_view_translation)
+      {
+         state->pre_view_translation_delta = {};
+      }
       state->frame_index = cb_luma_global_settings.FrameIndex;
 #if DEVELOPMENT
       // Objects without a transform match by their draw key alone: any twin has the same vertices
@@ -1337,13 +1377,6 @@ namespace SceneMotionVectors
          state->stats.untransformed += untransformed;
 #endif
 
-         // The same object at the same transform by its draw order or the exact index, else a linear search among the key's candidates
-         const MotionVectorObject* match = nullptr;
-         if (!untransformed)
-         {
-            match = state->objects.FindNearest(key, transform, [&](const auto& candidate)
-               { return candidate.constants->size() == constants->size(); });
-         }
          const auto same_rows = [&](UINT offset)
          { return std::memcmp(constants->data() + offset, state->camera->data() + offset, CAMERA_SIZE) == 0; };
          // Drawn with the frame's camera (a world view projection shader's can't be told)
@@ -1368,6 +1401,44 @@ namespace SceneMotionVectors
                break;
             }
          }
+         if constexpr (requires { Game::pre_view_translation_row; })
+         {
+            constexpr UINT translation_row_offset = Game::pre_view_translation_row * 16;
+            if (frame_camera && vertex_shader.reads_pre_view_translation && !state->pre_view_translation && constants->size() >= translation_row_offset + 3 * sizeof(float))
+            {
+               std::array<float, 3> translation{};
+               std::memcpy(translation.data(), constants->data() + translation_row_offset, sizeof(translation));
+               state->pre_view_translation = translation;
+               if (state->previous_pre_view_translation)
+               {
+                  for (size_t i = 0; i < translation.size(); i++)
+                  {
+                     state->pre_view_translation_delta[i] = double((*state->previous_pre_view_translation)[i]) - translation[i];
+                  }
+                  UpdateReprojection<Game>(state);
+               }
+            }
+            // A translated world draw's tie-break translation moves with the camera: matched in world space (the exact paths need equal
+            // transforms), minus the frame's PreViewTranslation (until a draw reads it, last frame's moved by last frame's change),
+            // snapped to a quarter unit: "float(world + PVT) - PVT" keeps a rounding of up to an ulp of the PVT, which differs between
+            // frames. A transform that isn't a world matrix (UE3 decals' "DecalMatrix") gets a meaningless but harmless offset.
+            if (frame_camera && vertex_shader.row_vector_transform && (state->pre_view_translation || state->previous_pre_view_translation))
+            {
+               for (size_t i = 0; i < 3; i++)
+               {
+                  const double view_translation = (state->pre_view_translation ? double((*state->pre_view_translation)[i]) : double((*state->previous_pre_view_translation)[i]) - state->pre_view_translation_delta[i]);
+                  transform[9 + i] = float(std::round((double(transform[9 + i]) - view_translation) * 4.0) * 0.25);
+               }
+            }
+         }
+
+         // The same object at the same transform by its draw order or the exact index, else a linear search among the key's candidates
+         const MotionVectorObject* match = nullptr;
+         if (!untransformed)
+         {
+            match = state->objects.FindNearest(key, transform, [&](const auto& candidate)
+               { return candidate.constants->size() == constants->size(); });
+         }
          if (match && state->object_motion)
          {
             // Last frame's list outlives the draw (the previous objects only change at the next frame start)
@@ -1388,6 +1459,23 @@ namespace SceneMotionVectors
             {
             case CameraType::VIEW_PROJECTION:
                std::memcpy(state->camera_only_copy.data() + vertex_shader.camera_offset, state->previous_camera->data() + frame_matrix_offset, vertex_shader.camera_size);
+               if constexpr (requires { Game::pre_view_translation_row; })
+               {
+                  // Its vertices are in this frame's translated world (world matrices, instanced view translations and the
+                  // PreViewTranslation row as drawn): previous clip = (translated + previous PVT - PVT) * previous view projection, so
+                  // the translation row gains the delta times the first three rows
+                  static_assert(Game::frame_camera.type == CameraType::VIEW_PROJECTION && Game::frame_camera.row_vectors);
+                  float* const view_projection = reinterpret_cast<float*>(state->camera_only_copy.data() + vertex_shader.camera_offset);
+                  for (size_t column = 0; column < 4; column++)
+                  {
+                     double moved = view_projection[12 + column];
+                     for (size_t row = 0; row < 3; row++)
+                     {
+                        moved += state->pre_view_translation_delta[row] * view_projection[row * 4 + column];
+                     }
+                     view_projection[12 + column] = float(moved);
+                  }
+               }
                break;
             case CameraType::WORLD_VIEW_PROJECTION:
             {
