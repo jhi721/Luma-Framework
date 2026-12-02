@@ -682,7 +682,9 @@ class MassEffect final : public Game
          // The motion vectors are UV deltas, previous minus current
          .mvs_x_scale = float(scene_desc.Width),
          .mvs_y_scale = float(scene_desc.Height),
-         .auto_exposure = false, // FSR's clips highlights (FSR-Best-Practices FIN-3); the scene is already exposed
+         // DLSS's own (DLSS-Best-Practices EXP-4 canon; presets L and M ignore the texture anyway); FSR's clips highlights
+         // (FSR-Best-Practices FIN-3), and the scene is already exposed
+         .auto_exposure = (device_data.sr_type != SR::Type::FSR),
          .render_preset = dlss_render_preset,
       };
       sr_implementations[device_data.sr_type]->UpdateSettings(sr_instance_data, native_device_context, settings_data);
