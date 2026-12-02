@@ -41,6 +41,9 @@
 //                                                                     // accepted stays "scene_color"), with the same scene depth
 //   optional: static constexpr PixelShaderPatch blended_mask_patch;  // "BLENDED" plus the reactive mask, for the unmatched alpha blended
 //   optional: static bool MaskUnmatchedBlended(DeviceData&);   // draws into "reactive_target" (their own motion is unknown)
+//   optional: static constexpr PixelShaderPatch additive_one_mask_patch; // The reactive mask of the ONE / ONE draws without a
+//                                                                         // stencil test (UE3 2009's BLEND_Additive translucents, not its
+//                                                                         // stencil tested light passes), "ReactiveMode::ADDITIVE_ONE"
 //   optional: static bool PatchesReplacement(uint32_t pixel_shader_hash); // Its pixel shaders are patched from their replacement file
 //                                                                          // (when loaded), not from the game's code
 //   optional: static constexpr uint32_t previous_vertices_slot;      // A free VS resource slot: the opaque draws from dynamic vertex
@@ -278,6 +281,7 @@ namespace SceneMotionVectors
       bool blend_opaque = true;
       bool alpha_blended = false;
       ReactiveBlend reactive_blend = ReactiveBlend::NONE;
+      bool additive_one = false; // ONE / ONE (lights and additive translucents alike, see "additive_one_mask_patch")
       uint32_t last_vertex_shader_hash = 0;
       const PatchedShader<ID3D11VertexShader>* last_vertex_shader = nullptr;
       uint32_t last_pixel_shader_hash = 0;
@@ -860,6 +864,7 @@ namespace SceneMotionVectors
       state->reactive_blend = ((!rt0.BlendEnable || rt0.SrcBlend != D3D11_BLEND_SRC_ALPHA) ? ReactiveBlend::NONE : (rt0.DestBlend == D3D11_BLEND_ONE ? ReactiveBlend::ADDITIVE : ReactiveBlend::ALPHA));
       // Exactly the states whose motion vector target "PatchedDraws::OnCreateBlendState" blends ("blend_alpha_blended_target")
       state->alpha_blended = rt0.BlendEnable && rt0.SrcBlend == D3D11_BLEND_SRC_ALPHA && rt0.DestBlend == D3D11_BLEND_INV_SRC_ALPHA && rt0.BlendOp == D3D11_BLEND_OP_ADD;
+      state->additive_one = rt0.BlendEnable && rt0.SrcBlend == D3D11_BLEND_ONE && rt0.DestBlend == D3D11_BLEND_ONE && rt0.BlendOp == D3D11_BLEND_OP_ADD;
       state->blend_state = blend_state;
    }
 
@@ -955,6 +960,7 @@ namespace SceneMotionVectors
       state->blend_opaque = true;
       state->alpha_blended = false;
       state->reactive_blend = ReactiveBlend::NONE;
+      state->additive_one = false;
       // Last frame's camera and objects are the previous ones, unless frames without a scene (menus, videos) came between
       const bool previous_valid = state->camera && same_size && cb_luma_global_settings.FrameIndex - state->frame_index <= 1;
       state->previous_camera = (previous_valid ? state->camera : nullptr);
@@ -1643,9 +1649,22 @@ namespace SceneMotionVectors
       if (Game::ReactiveMaskUsed(device_data) && state->reactive_target_rtv && rtvs[0] && rtvs[0] == state->scene_rtv)
       {
          ClassifyBoundBlend(native_device_context, state);
-         if (const ReactiveBlend blend = state->reactive_blend; blend != ReactiveBlend::NONE)
+         PixelShaderPatch mask_patch = PixelShaderPatch::COUNT; // None
+         if (state->reactive_blend != ReactiveBlend::NONE)
          {
-            reactive_shader = GetPatchedShader<Game, ID3D11PixelShader>(state, native_device, device_data, original_shader_hashes.pixel_shaders[0], cmd_list_data.pipeline_state_original_pixel_shader, (blend == ReactiveBlend::ADDITIVE ? PixelShaderPatch::MASK_ADDITIVE : PixelShaderPatch::MASK_ALPHA)).shader.get();
+            mask_patch = (state->reactive_blend == ReactiveBlend::ADDITIVE ? PixelShaderPatch::MASK_ADDITIVE : PixelShaderPatch::MASK_ALPHA);
+         }
+         if constexpr (requires { Game::additive_one_mask_patch; })
+         {
+            // Without a stencil test: UE3's additive light passes test it (its light channels), its translucents don't
+            if (state->additive_one && !state->bound_states.StencilTested(native_device_context))
+            {
+               mask_patch = Game::additive_one_mask_patch;
+            }
+         }
+         if (mask_patch != PixelShaderPatch::COUNT)
+         {
+            reactive_shader = GetPatchedShader<Game, ID3D11PixelShader>(state, native_device, device_data, original_shader_hashes.pixel_shaders[0], cmd_list_data.pipeline_state_original_pixel_shader, mask_patch).shader.get();
          }
       }
 

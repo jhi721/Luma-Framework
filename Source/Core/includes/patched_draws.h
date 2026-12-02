@@ -492,6 +492,7 @@ namespace PatchedDraws
       // "DepthTested"'s last state and its result (see "ResetDepthTest")
       ID3D11DepthStencilState* depth_test_state = nullptr;
       bool depth_test = true;
+      bool stencil_test = false; // Of "depth_test_state", see "StencilTested"
 
       // A bound object: "object" (its tracked binding), else what "query" writes to its argument (an object pointer to take over)
       template <typename T, typename Query>
@@ -555,15 +556,23 @@ namespace PatchedDraws
             if (state)
                state->GetDesc(&depth_desc);
             depth_test = depth_desc.DepthEnable;
+            stencil_test = depth_desc.StencilEnable;
             depth_test_state = state;
          }
          return depth_test;
+      }
+      // The bound depth stencil state tests the stencil, cached with "DepthTested"
+      bool StencilTested(ID3D11DeviceContext* native_device_context)
+      {
+         DepthTested(native_device_context);
+         return stencil_test;
       }
       // Forgets "DepthTested"'s cached state (when the scene opens: a released state's address comes back for another)
       void ResetDepthTest()
       {
          depth_test_state = nullptr;
          depth_test = true;
+         stencil_test = false;
       }
    };
 

@@ -609,6 +609,7 @@ namespace MotionVectorPatch
       ADDITIVE,
       ALPHA_MOTION_VECTORS,
       PREMULTIPLIED,
+      ADDITIVE_ONE, // ADDITIVE for a ONE / ONE blend: its alpha isn't a blend factor, the color alone sets the mask
    };
 
    inline std::vector<uint8_t> PatchPixelShaderReactive(const uint8_t* code, size_t size, const Layout& layout, uint32_t reactive_slot, ReactiveMode mode, std::string* error)
@@ -617,7 +618,8 @@ namespace MotionVectorPatch
       if (!ReadPixelShader(code, size, layout, &shader, error, /* targets_only */ true))
          return {};
       auto& [chunks, program, input_signature, output_signature, inputs, outputs, target, tokens, instructions, first_body] = shader;
-      const bool additive = mode == ReactiveMode::ADDITIVE;
+      const bool additive_one = mode == ReactiveMode::ADDITIVE_ONE;
+      const bool additive = mode == ReactiveMode::ADDITIVE || additive_one;
       const bool premultiplied = mode == ReactiveMode::PREMULTIPLIED;
       const bool motion_vectors = mode == ReactiveMode::ALPHA_MOTION_VECTORS;
       const bool mask = reactive_slot != UINT32_MAX;
@@ -740,16 +742,24 @@ namespace MotionVectorPatch
                                             Source(D3D10_SB_OPERAND_TYPE_TEMP, 1, 1, 1, 1),
                                             scratch,
                                          });
-         // Additive: reactive.x = saturate(scratch.x * a); premultiplied: reactive.x = saturate(max(scratch.x, a)) (y = a below)
-         reactive.insert(reactive.end(), {
-                                            Opcode((additive ? D3D10_SB_OPCODE_MUL : D3D10_SB_OPCODE_MAX), 7, true),
-                                            Destination(D3D10_SB_OPERAND_TYPE_OUTPUT, mask_x),
-                                            reactive_slot,
-                                            Source(D3D10_SB_OPERAND_TYPE_TEMP, 0, 0, 0, 0),
-                                            scratch,
-                                            Source(D3D10_SB_OPERAND_TYPE_TEMP, 3, 3, 3, 3),
-                                            color,
-                                         });
+         // Additive: reactive.x = saturate(scratch.x * a); ONE / ONE: reactive.x = saturate(scratch.x); premultiplied:
+         // reactive.x = saturate(max(scratch.x, a)) (y = a below)
+         if (additive_one)
+         {
+            reactive.insert(reactive.end(), {Opcode(D3D10_SB_OPCODE_MOV, 5, true), Destination(D3D10_SB_OPERAND_TYPE_OUTPUT, mask_x), reactive_slot, Source(D3D10_SB_OPERAND_TYPE_TEMP, 0, 0, 0, 0), scratch});
+         }
+         else
+         {
+            reactive.insert(reactive.end(), {
+                                               Opcode((additive ? D3D10_SB_OPCODE_MUL : D3D10_SB_OPCODE_MAX), 7, true),
+                                               Destination(D3D10_SB_OPERAND_TYPE_OUTPUT, mask_x),
+                                               reactive_slot,
+                                               Source(D3D10_SB_OPERAND_TYPE_TEMP, 0, 0, 0, 0),
+                                               scratch,
+                                               Source(D3D10_SB_OPERAND_TYPE_TEMP, 3, 3, 3, 3),
+                                               color,
+                                            });
+         }
       }
       else if (motion_vectors)
       {
