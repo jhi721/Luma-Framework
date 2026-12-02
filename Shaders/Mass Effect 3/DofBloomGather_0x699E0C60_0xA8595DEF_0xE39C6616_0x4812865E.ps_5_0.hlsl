@@ -2,7 +2,8 @@
 // and bloom summed into ONE target, x0.25 (the uber reads it back x4). Transcribed from the dgVoodoo 2.87.3 disasm.
 // Replaced for ONE purpose: to switch the game's own bloom off at its source when the Luma pyramid replaces it; the
 // DoF half is vanilla. The half-res perms' downsample (0xC6215545) is not replaced: their uber stops reading it.
-// GATHER_TAPS 16 here, 4 in DofBloomGather4_0xA8595DEF.
+// The full perm takes sixteen taps (0x699E0C60, 2.81.3 0xE39C6616), the 4-tap one only its v5/v6 taps (0xA8595DEF,
+// 0x4812865E).
 
 // clang-format off
 // ORDER IS LOAD-BEARING - game-local Common.hlsl first, so LUMA_GAME_CB_STRUCTS is defined before Settings.hlsl.
@@ -10,8 +11,10 @@
 #include "Includes/GameBindings.hlsl" // b3/b4, ApplyDgvMask
 // clang-format on
 
-#ifndef GATHER_TAPS
+#if _699E0C60 || _E39C6616
 #define GATHER_TAPS 16
+#else
+#define GATHER_TAPS 4
 #endif
 
 SamplerState SceneColorTextureSampler_s : register(s0);

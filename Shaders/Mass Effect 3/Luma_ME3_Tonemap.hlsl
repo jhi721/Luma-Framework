@@ -3,7 +3,7 @@
 // (which reads luma from this pass's alpha) and the gamma GFx HUD; Core's composition decodes and applies UI Paper
 // White at present (UI_DRAW_TYPE 2, POST_PROCESS_SPACE_TYPE 0), which is the role MELE's stage 2 plays.
 //
-// Two grade families, chosen per entry point (ME3_UBER_* macros):
+// Two grade families, chosen per permutation ("ME3_UBER_*", set from the hash in "UberPost_0x########.ps_5_0.hlsl"):
 //  - LUT (gameplay, galaxy map): scene+bloom -> 4096x1 R16 filmic LUT -> 16-slice colour LUT -> overlay, scale,
 //    gamma. The same chain as ME3LE, so its HDR is MELE family 04, ported from "Mass Effect Legendary Edition"
 //    (Tonemap_ME3LE_LUT_Body.hlsl + Includes/Tonemap_MELE_*.hlsli): continue the filmic LUT past mid-gray, grade a
