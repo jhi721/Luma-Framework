@@ -1,6 +1,6 @@
 // Mass Effect 3 (2012) - UE3 FGammaCorrectionPixelShader: the encode after a gamma-less uber perm and the feedback
 // material effects. Vanilla: pow(saturate(lerp(c * ColorScale, Overlay.rgb, Overlay.a)), InverseGamma), alpha kept.
-// HDR output skips the clamp and uses linear_to_gamma; both paths end in ME3_FinalEncode.
+// HDR output skips the clamp and uses "linear_to_gamma"; both paths end in "ME3_FinalEncode".
 #define ME3_UBER_NO_MAIN
 #include "Luma_ME3_Tonemap.hlsl"
 

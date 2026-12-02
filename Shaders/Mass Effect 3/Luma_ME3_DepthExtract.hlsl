@@ -1,12 +1,12 @@
-// SMAA predication signal (ME1 2007 / TW2 port). No depth texture: UE3 packs DEVICE Z in the fp16 scene alpha, which the
-// uber turns into view depth as 1 / (min(a, 65504) * MinZ_MaxZRatio.z - MinZ_MaxZRatio.w) with MinZ_MaxZRatio = cb4[10]
-// (measured (9.99, 0.001, 0.1001, 0.0001)). ME1's alpha is already linear; here every tap is decoded the same way before
-// the test. A plain difference fails (a plane's change grows as z^2), so this is tangent-plane deviation
-// (XeGTAO_CalculateEdges), [0,1].
+// SMAA predication signal (ME1 2007 / TW2 port). There's no depth texture to read: UE3 packs 1 - device Z in the fp16
+// scene alpha, which the uber turns into view depth as 1 / (min(a, 65504) * MinZ_MaxZRatio.z - MinZ_MaxZRatio.w) with
+// MinZ_MaxZRatio = cb4[10] (measured (9.99, 0.001, 0.1001, 0.0001)). ME1's alpha is already linear, here every tap is
+// decoded the same way before the test. A plain difference fails (a plane's change grows as z^2), so this is the
+// tangent-plane deviation of "XeGTAO_CalculateEdges", in [0,1].
 
 #include "../Includes/DepthEdges.hlsl"
 
-Texture2D<float4> scene : register(t0); // fp16 scene colour; .w carries device Z
+Texture2D<float4> scene : register(t0); // fp16 scene colour, .w carries 1 - device Z
 RWTexture2D<float> uav : register(u0);  // R16_FLOAT predication signal (0 = on the local plane, 1 = edge)
 
 cbuffer PredCB : register(b0)
@@ -34,7 +34,7 @@ float ViewDepth(int3 p)
    const float topZ = ViewDepth(p - int3(0, 1, 0));
    const float bottomZ = ViewDepth(p + int3(0, 1, 0));
 
-   // Depth-proportional tolerance: what matters scales with distance. Both terms are required - the slope adjustment
-   // alone degrades toward the vanishing point, a depth-proportional threshold alone cannot reject a grazing plane.
+   // Depth-proportional tolerance, as what matters scales with distance. Both terms are needed: the slope adjustment
+   // alone degrades toward the vanishing point, and a depth-proportional threshold alone can't reject a grazing plane.
    uav[id.xy] = PlaneDeviationEdgenessMirrored(id.xy, centerZ, leftZ, rightZ, topZ, bottomZ, DepthExtractTolerance(centerZ, P.x));
 }

@@ -7,20 +7,21 @@
 //  - LUT (gameplay, galaxy map): scene+bloom -> 4096x1 R16 filmic LUT -> 16-slice colour LUT -> overlay, scale,
 //    gamma. The same chain as ME3LE, so its HDR is MELE family 04, ported from "Mass Effect Legendary Edition"
 //    (Tonemap_ME3LE_LUT_Body.hlsl + Includes/Tonemap_MELE_*.hlsli): continue the filmic LUT past mid-gray, grade a
-//    bounded proxy, divide the scale back out, keep the native result's RGB ratios at the new luminance.
+//    bounded proxy, divide the scale back out, keep the native result's RGB ratios at the new luminance. Those ratios
+//    already carry the clip's hue, so the display map emulates none.
 //  - ALU (menus, squad, 3D previews): the classic UE3 formula grade with a hard clip and no tone curve. HDR is the UE3
-//    hard-clip canon shipped on ME1 2007 / BL GOTY: the same grade with its upper saturates lifted, PsychoV31, then the
-//    MacLeod-Boynton hue of a ReinhardPiecewise(5, 1.5) reference in BT.2020.
+//    hard-clip canon (ME1 2007, ME2): the same grade with its upper saturates lifted, the MacLeod-Boynton hue of a
+//    ReinhardPiecewise(5, 1.5) reference in BT.2020, then the C-infinity rolloff (see "GammaCanvasDisplayMap").
 // The HDR paths run only in the HDR Display Mode; SDR and TONEMAP_TYPE 0 output the exact vanilla grade.
 // Two dgVoodoo rules hold throughout: every fetch is followed by the b3 mask pair, and the entry points declare all 13
 // interpolators, because VS->PS linkage is by register.
 
 // clang-format off
-// ORDER IS LOAD-BEARING - do not sort. Game-local "Includes/Common.hlsl" MUST come first: it defines
-// LUMA_GAME_CB_STRUCTS before any shared header pulls Settings.hlsl, or GameSettings resolves to the empty dummy.
+// Don't sort: the game-local "Includes/Common.hlsl" has to come first, as it defines "LUMA_GAME_CB_STRUCTS" before
+// any shared header pulls "Settings.hlsl". Otherwise "GameSettings" resolves to the empty dummy.
 #include "Includes/Common.hlsl"
 #include "../Includes/Color.hlsl"
-#include "../Includes/PsychoV31HueReference.hlsl" // PsychoVDisplayMapWithHueReference; its Reinhard.hlsl: ReinhardRange (grade proxy)
+#include "../Includes/GammaCanvasDisplayMap.hlsl" // GammaCanvasDisplayMap; its Reinhard.hlsl: ReinhardRange (grade proxy)
 #include "Includes/GameBindings.hlsl"
 // clang-format on
 
@@ -54,7 +55,7 @@
 #define SLOT_BLOOM 2
 #define SLOT_NEXT  3
 #else
-#define SLOT_SCENE 0 // fp16 scene, linear depth in alpha
+#define SLOT_SCENE 0 // fp16 scene, 1 - device Z in alpha
 #define SLOT_BLUR  1 // quarter-res DoF/bloom gather, stored pre-divided by 4
 #define SLOT_NEXT  2
 #endif
@@ -106,8 +107,8 @@ float3 ME3_LumaBloom(float2 sceneUV)
    return max(0.0, LumaBloomTexture.SampleLevel(LumaBloomSampler, sceneUV, 0.0).rgb) * BloomSourceConstants[8].x * LumaSettings.GameSettings.BloomIntensity;
 }
 
-// Finite guards, ported from MELE Includes/Common.hlsl: ordered comparisons reject NaN and INF at 2 instructions per
-// channel. Computed values only - fxc deletes them on a raw cbuffer read.
+// Finite guards, ported from MELE "Includes/Common.hlsl": ordered comparisons reject NaN and INF at 2 instructions per
+// channel. Use them on computed values only, as fxc deletes them on a raw cbuffer read.
 bool MELE_IsFiniteNonNegative(float x)
 {
    return x >= 0.0 && x <= FLT_MAX;
@@ -123,8 +124,9 @@ bool MELE_IsFiniteNonNegative(float3 v)
 
 #if ME3_UBER_HALFRES
 // Half-res merge (camera moving): lerp from the half-res DoF/MB buffer toward the full-res scene by its alpha, then the
-// bloom screen blend exp2(-3 * luma601) that the full-res perms bake into their gather instead. The Luma bloom takes
-// the vanilla bloom's place inside the same blend and tint, so this path keeps its vanilla behaviour.
+// bloom screen blend exp2(-3 * dot(c, BT.601 weights)) on linear light, where the full-res perms bake the bloom into
+// their gather instead. The Luma bloom takes the vanilla bloom's place inside the same blend and tint, so this path
+// keeps its vanilla behaviour.
 float3 ME3_SceneMix(float2 bloomUV, float4 sceneUV)
 {
    const float4 halfRes = FETCH(SLOT_HALF, clamp(sceneUV.zw, HalfResMaskRect.xy, HalfResMaskRect.zw));
@@ -223,8 +225,8 @@ float3 ME3_VignetteLinear(float2 vignetteUV)
 // ALU family: classic UE3 grade, verbatim from 0x2C967E0F.
 // ---------------------------------------------------------------------------------------------------------------------
 
-// `clampSDR` false = the extended grade: the upper saturates become max(0) and the 1e-6 floor 0, nothing else
-// changes. `outputScale` is GammaColorScaleAndInverse.xyz; the HDR path passes 1 and re-applies the fade at the end.
+// "clampSDR" false = the extended grade: the upper saturates become max(0) and the 1e-6 floor 0, nothing else
+// changes. "outputScale" is GammaColorScaleAndInverse.xyz; the HDR path passes 1 and re-applies the fade at the end.
 float3 GradeUE3(float3 scene, bool clampSDR, float3 outputScale)
 {
    float3 c = scene - SceneShadowsAndDesat.xyz;
@@ -259,12 +261,9 @@ float3 ME3_Grade(float3 untonemapped, bool hdr, float3 vignette)
 #endif
       const float3 extendedLinear = gamma_to_linear(GradeUE3(extendedIn, false, 1.0), GCT_POSITIVE) * vignette;
 
-      // The display map, then the hue of the soft per-channel reference, which bends a saturated highlight the way the
-      // vanilla clip did, without its whitening (see "PsychoVDisplayMapWithHueReference").
-      const float3 hdrColor = PsychoVDisplayMapWithHueReference(extendedLinear,
-                                                                LumaSettings.GameSettings.Contrast,
-                                                                LumaSettings.GameSettings.Saturation,
-                                                                LumaSettings.GameSettings.HighlightDechroma);
+      // The hue of the soft per-channel reference, which bends a saturated highlight the way the vanilla clip did, then
+      // the rolloff to the peak (see "GammaCanvasDisplayMap").
+      const float3 hdrColor = GammaCanvasDisplayMap(extendedLinear, LumaSettings.GameSettings.Contrast, LumaSettings.GameSettings.Saturation, LumaSettings.GameSettings.HighlightsDesaturation);
 
       // The output scale is also the engine fade: re-applied last, as the gain the vanilla chain gives it (before the
       // gamma exponent and the display decode), so a fade matches vanilla instead of biasing the hue emulation or the map.
@@ -432,7 +431,7 @@ float4 ME3_FinalEncode(float3 encoded, float2 ditherUV)
    return float4(encoded, luma);
 }
 // ---------------------------------------------------------------------------------------------------------------------
-// Entry: `blurUV` = TEXCOORD0.zw (v5), `sceneUV` = TEXCOORD1 (v6: .zw full-res perms, .xy scene / .zw half-res buffer
+// Entry: "blurUV" = TEXCOORD0.zw (v5), "sceneUV" = TEXCOORD1 (v6: .zw full-res perms, .xy scene / .zw half-res buffer
 // in the half-res perms).
 // ---------------------------------------------------------------------------------------------------------------------
 float4 RunME3Uber(float2 blurUV, float4 sceneUV)
@@ -446,7 +445,7 @@ float4 RunME3Uber(float2 blurUV, float4 sceneUV)
    const float2 screenUV = sceneUV.zw;
 #endif
    const float2 vignetteUV = screenUV * ScreenUVScaleBias.xy + ScreenUVScaleBias.zw;
-   // Vignette hoisted ahead of the display map (MELE), so PsychoV31 absorbs its >1 blue white point.
+   // Vignette hoisted ahead of the display map (MELE), so the max-channel rolloff contains its >1 blue white point.
 #if ME3_UBER_VIGNETTE
    const float3 vignette = ME3_VignetteLinear(vignetteUV);
 #else
@@ -460,11 +459,8 @@ float4 RunME3Uber(float2 blurUV, float4 sceneUV)
 #if TONEMAP_TYPE >= 1
    if (hdr)
    {
-      // See "PsychoVDisplayMap".
-      color = PsychoVDisplayMap(color,
-                                LumaSettings.GameSettings.Contrast,
-                                LumaSettings.GameSettings.Saturation,
-                                LumaSettings.GameSettings.HighlightDechroma);
+      // No hue emulation: the native grade's RGB ratios already carry the clip's hue (see "MELE_NativeColorAtLuminance").
+      color = GammaCanvasDisplayMap(color, LumaSettings.GameSettings.Contrast, LumaSettings.GameSettings.Saturation, LumaSettings.GameSettings.HighlightsDesaturation, 0.0);
    }
 #endif
 #endif
@@ -488,7 +484,8 @@ float4 RunME3Uber(float2 blurUV, float4 sceneUV)
 #endif
 
 #if ME3_UBER_LINEAR
-   // FGammaCorrection encodes after the feedback materials: hand it linear light. Alpha = luma of it, as vanilla.
+   // FGammaCorrection encodes after the feedback materials: hand it linear light. Alpha is the BT.601-weighted sum of
+   // that linear light, as vanilla.
    const float3 linearOut = gamma_to_linear(encoded, GCT_MIRROR);
    return float4(linearOut, dot(linearOut, float3(0.299, 0.587, 0.114)));
 #else

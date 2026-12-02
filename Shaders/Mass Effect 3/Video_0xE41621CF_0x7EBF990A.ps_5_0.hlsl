@@ -1,15 +1,16 @@
-// Mass Effect 3 (2012) Bink movie pass (YUV->RGB), byte-identical to ME2 2010 and BL2/TPS. It draws onto the 4K fp16
-// canvas (measured), never through the uber, so without this a movie sits flat at paper white and its YUV overshoot
-// is no longer clipped. Restores the vanilla clamp, then a LIGHT PumboAutoHDR. Port of ME2's Video_0xE41621CF.
+// Mass Effect 3 (2012) Bink movie pass (Y'CbCr to R'G'B'), byte-identical to ME2 2010 and BL2/TPS. It draws onto the
+// 4K fp16 canvas (measured), never through the uber, so without this a movie sits flat at paper white and its R'G'B'
+// overshoot is no longer clipped. We restore the vanilla clamp, then apply a light PumboAutoHDR. Ported from ME2's
+// "Video_0xE41621CF_0x7EBF990A.ps_5_0.hlsl".
 
 // clang-format off
 #include "Includes/Common.hlsl"       // game-local: GameCBuffers (VideoAutoHDR* fields) + shared Common
 #include "Includes/GameBindings.hlsl" // b3/b4, ApplyDgvMask
 // clang-format on
 
-Texture2D<float4> t0 : register(t0); // Y plane
-Texture2D<float4> t1 : register(t1); // U plane
-Texture2D<float4> t2 : register(t2); // V plane
+Texture2D<float4> t0 : register(t0); // Y' plane
+Texture2D<float4> t1 : register(t1); // Chroma plane: which is Cb and which Cr depends on the cb4 matrix
+Texture2D<float4> t2 : register(t2); // Chroma plane
 
 SamplerState s0_s : register(s0);
 SamplerState s1_s : register(s1);
@@ -29,7 +30,7 @@ void main(DGV_MAIN_SIGNATURE)
    yuv1.z = ApplyDgvMask(t2.Sample(s2_s, v5.xy), 2).x;
    yuv1.w = BinkConstant.x;
 
-   // YUV -> RGB (verbatim dp4 rows).
+   // Y'CbCr to R'G'B' (verbatim dp4 rows).
    float3 rgb;
    rgb.r = dot(BinkRowR, yuv1);
    rgb.g = dot(BinkRowG, yuv1);

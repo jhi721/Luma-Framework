@@ -1,12 +1,11 @@
 // Mass Effect 3 (2012) - UE3 DOFAndBloomGather, the full-res DoF perms' quarter-res source (962x542 at 4K): DoF blur
-// and bloom summed into ONE target, x0.25 (the uber reads it back x4). Transcribed from the dgVoodoo 2.87.3 disasm.
-// Replaced for ONE purpose: to switch the game's own bloom off at its source when the Luma pyramid replaces it; the
-// DoF half is vanilla. The half-res perms' downsample (0xC6215545) is not replaced: their uber stops reading it.
-// The full perm takes sixteen taps (0x699E0C60, 2.81.3 0xE39C6616), the 4-tap one only its v5/v6 taps (0xA8595DEF,
-// 0x4812865E).
+// and bloom summed into one target, x0.25 (the uber reads it back x4). Transcribed from the dgVoodoo 2.87.3 disasm.
+// We replace it only to switch the game's own bloom off at its source when the Luma pyramid replaces it, the DoF half
+// is vanilla. The half-res perms' downsample (0xC6215545) is not replaced: their uber stops reading it. The full perm
+// takes sixteen taps (0x699E0C60, 2.81.3 0xE39C6616), the 4-tap one only its v5/v6 taps (0xA8595DEF, 0x4812865E).
 
 // clang-format off
-// ORDER IS LOAD-BEARING - game-local Common.hlsl first, so LUMA_GAME_CB_STRUCTS is defined before Settings.hlsl.
+// Don't sort: the game-local "Common.hlsl" comes first, so "LUMA_GAME_CB_STRUCTS" is defined before "Settings.hlsl".
 #include "Includes/Common.hlsl"       // game-local: LumaSettings.GameSettings.LumaBloomEnable
 #include "Includes/GameBindings.hlsl" // b3/b4, ApplyDgvMask
 // clang-format on
@@ -18,11 +17,11 @@
 #endif
 
 SamplerState SceneColorTextureSampler_s : register(s0);
-Texture2D<float4> SceneColorTexture : register(t0); // fp16 scene colour; .w carries DEVICE Z, not alpha
+Texture2D<float4> SceneColorTexture : register(t0); // fp16 scene colour, .w carries 1 - device Z, not alpha
 
-// cb4 is dgVoodoo's shared mirror, so a row means different things per pass: named for THIS pass.
+// cb4 is dgVoodoo's shared mirror, so a row means different things per pass: named for this pass.
 #define BloomScaleAndThreshold PsConstants[8]  // .x bloom scale (per post-process volume), .y bright-pass threshold
-#define MinZ_MaxZRatio         PsConstants[10] // device Z -> view depth
+#define MinZ_MaxZRatio         PsConstants[10] // scene alpha (1 - device Z) to view depth
 #define DoFParams              PsConstants[11] // .x focus distance, .y 1/range, .z falloff exponent
 #define DoFMaxBlur             PsConstants[12] // .x max blur near, .y max blur far
 
@@ -50,17 +49,16 @@ void main(DGV_MAIN_SIGNATURE)
 
    const float4 avg = sceneSum * (1.0 / GATHER_TAPS);
 
-   // Vanilla DoF weight from the AVERAGE depth.
+   // Vanilla DoF weight from the average depth.
    const float blur = ME3_DoFBlur(avg.w, DoFParams.xyz, DoFMaxBlur.xy);
 
-   // No vanilla glow when the Luma pyramid owns it, which the uber then composites. Unconditional on purpose:
-   // in ME3 this pass only ever runs inside a UberPostProcessEffect (UE3's uber owns the DoF/bloom gather), so
-   // there is no frame where the glow is zeroed here and no uber adds the pyramid back. Checked against the
-   // cooked packages (2420 of them, 31 distinct PostProcessChains): the only chains carrying a standalone
-   // DOFAndBloomEffect are EngineMaterials.DefaultUIPostProcess and DefaultThumbnailPostProcess, and every
-   // frame-buffer VFX chain (biotics, adrenaline, flamethrower, banshee, fades, motion blur) is
-   // BioMaterialInstanceEffect only - no gather at all. ME2 needed a guard here because its VFX chains DO
-   // carry DOFAndBloom pairs.
+   // No vanilla glow when the Luma pyramid owns it, as the uber then composites the pyramid. This is unconditional on
+   // purpose: in ME3 this pass only runs inside an UberPostProcessEffect, so no frame zeroes the glow here without an
+   // uber adding the pyramid back. Of the 31 distinct PostProcessChains in the 2420 cooked packages, only
+   // EngineMaterials.DefaultUIPostProcess and DefaultThumbnailPostProcess carry a standalone DOFAndBloomEffect, and
+   // every frame-buffer VFX chain (biotics, adrenaline, flamethrower, banshee, fades, motion blur) is
+   // BioMaterialInstanceEffect only, with no gather. ME2 needed a guard here, as its VFX chains do carry DOFAndBloom
+   // pairs.
    const float3 bloom = LumaSettings.GameSettings.LumaBloomEnable > 0.5 ? 0.0 : bloomSum * BloomScaleAndThreshold.x * (1.0 / GATHER_TAPS);
    o0 = float4(avg.xyz * blur + bloom, blur) * 0.25;
 }

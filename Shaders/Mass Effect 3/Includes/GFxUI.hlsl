@@ -11,7 +11,7 @@
 #define GFxCxformAdd PsConstants[11]
 #define GFxGamma     PsConstants[12] // .x exponent applied to the colour
 
-// Flash colour transform (alpha included); `alphaScale` is the extra per-vertex alpha factor some perms multiply in.
+// Flash colour transform (alpha included); "alphaScale" is the extra per-vertex alpha factor some perms multiply in.
 float4 GFxCxform(float4 color, float alphaScale)
 {
    float4 c = color * GFxCxformMul + GFxCxformAdd;

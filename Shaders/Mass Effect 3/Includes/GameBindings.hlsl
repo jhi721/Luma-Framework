@@ -25,8 +25,8 @@ float4 ApplyDgvMask(float4 value, uint slot)
 }
 
 // UE3's DoF blur weight from view depth, as both the full-res uber and the gather compute it: pow(saturate(|depth -
-// focus| * 1/range), falloff), capped per side. The rows differ per pass: `dofParams` = (focus, 1/range, falloff),
-// `maxBlur` = (near, far).
+// focus| * 1/range), falloff), capped per side. The rows differ per pass: "dofParams" = (focus, 1/range, falloff),
+// "maxBlur" = (near, far).
 float ME3_DoFBlur(float depth, float3 dofParams, float2 maxBlur)
 {
    const float signedDistance = depth - dofParams.x;
