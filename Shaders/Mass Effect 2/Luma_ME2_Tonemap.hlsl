@@ -1,45 +1,44 @@
-// Mass Effect 2 (2010) Luma HDR tonemap, split across the two colour passes that end a frame: the uber display-maps
-// and encodes, so the canvas between them holds vanilla's domain (gamma) for the game's post-uber feedback materials
-// (bMergePostUber: Singularity, Warp, ...) drawn in between; the material decodes, vignettes and contains the
-// vignette's white point to peak. Material-less frames are finished by Luma_ME2_DisplayMap.hlsl; FGammaCorrection,
-// never yet seen drawing, is handled for whichever of those ran before it.
+// Mass Effect 2 (2010) HDR tonemap, split across the two colour passes that end a frame. The uber display-maps and
+// encodes, so the canvas between the two holds vanilla's gamma domain for the feedback materials the player chain draws
+// there (see "Includes/FXMaterial.hlsl"). The BioSceneEffect material then decodes, vignettes and contains the
+// vignette's white point to peak. "Luma_ME2_DisplayMap.hlsl" finishes material-less frames, and FGammaCorrection, never
+// yet seen drawing, handles whichever of those ran before it.
 
 // clang-format off
-// ORDER IS LOAD-BEARING, do not sort: game-local Common.hlsl first, or GameSettings resolves to the empty dummy.
+// The order matters, so don't sort: the game-local "Common.hlsl" goes first, or GameSettings resolves to the empty dummy.
 #include "Includes/Common.hlsl"             // game-local: defines LumaGameSettings before the LumaSettings cbuffer
 #include "../Includes/Color.hlsl"
 #include "../Includes/DICE.hlsl"            // DefaultDICESettings (ME2_ContainToPeak)
-#include "../Includes/Reinhard.hlsl"        // Reinhard::ReinhardPiecewise (hue-shift reference)
-#include "../Includes/MacLeodBoynton.hlsl" // MacLeodBoynton::HueOnlyBT2020
-#include "../Includes/PsychoV31.hlsl"      // PsychoVDisplayMap
+#include "../Includes/GammaCanvasDisplayMap.hlsl" // GammaCanvasDisplayMap
 // clang-format on
 
 #include "Includes/GameBindings.hlsl" // b3/b4, the dgVoodoo masks, ApplyDgvMask, PowUE3
 
-// HDR / vanilla. 1 = recover real highlights + PsychoV31 display map (the default, as in main.cpp). 0 = vanilla clamped
-// SDR reference, the one every HDR change gets compared against.
+// 1 (the default) takes the extended native grade, or the filmic permutation's scalar-gain recovery, through
+// "GammaCanvasDisplayMap" (MacLeod-Boynton hue emulation and the C-infinity rolloff) on HDR displays, while SDR displays
+// keep the vanilla grade. 0 keeps the vanilla clamped SDR grade everywhere.
 #ifndef TONEMAP_TYPE
 #define TONEMAP_TYPE 1
 #endif
 
-// Set by the 0xDB1022A7 entry point only: that permutation runs the native filmic curve before the grade.
+// Set by the UberPost file for its filmic hashes: that permutation runs the native filmic curve before the grade.
 #ifndef ME2_UBER_FILMIC
 #define ME2_UBER_FILMIC 0
 #endif
 
-// Set by the 0xCF0CB35A entry point only: that permutation adds native film grain.
+// Set by the Material file for its grain hashes: that permutation adds native film grain.
 #ifndef ME2_MATERIAL_GRAIN
 #define ME2_MATERIAL_GRAIN 0
 #endif
 
 // ---------------------------------------- Shared ----------------------------------------
 
-// Closing guard for anything stored in the fp16 canvas, two different contracts in one place. NaN -> 0: the
-// recovery, the encode and the dither can each emit NaN, and a NaN in the canvas reads back black (bit test, not
-// "x != x", which fast math folds away). Negative -> 0 is gamut CONTAINMENT, not sanitizing: the FILMIC HDR path
-// and every SDR path are non-negative by construction, so it only ever acts on the hard-clip permutation's
-// MacLeod-Boynton return from BT.2020 (0 of 20000 sampled highlights, but not guaranteed), on the signed grain and
-// offset terms the material adds after its encode, and on the signed dither near black.
+// The closing guard for anything stored in the fp16 canvas, two contracts in one place. NaN becomes 0: the recovery,
+// the encode and the dither can each emit NaN, which reads back black from the canvas (a bit test, as the compiler folds
+// "x != x" away). Negative becomes 0 as gamut containment, not sanitizing: every SDR path is non-negative by
+// construction, but the HDR display map's MacLeod-Boynton return from BT.2020 (none of 20000 sampled hard-clip
+// highlights went negative, but it's not guaranteed) and a saturation above 1 can leave negative channels, as can the
+// material's signed grain and offset after its encode and the signed dither near black.
 float3 Sanitize(float3 c)
 {
    c = IsNaN_Strict(c) ? 0.0 : c;
@@ -47,23 +46,22 @@ float3 Sanitize(float3 c)
 }
 
 #if TONEMAP_TYPE >= 1
-// The display map, with the user's contrast, saturation and highlights desaturation (see "PsychoVDisplayMap"). Called
-// by the uber (so the canvas after it is display-referred, as vanilla's was) and by the gamma pass on a raw-scene frame.
-// Takes/returns LINEAR light, 1.0 = paper white; reads only LumaSettings and NO cb4 row, so either can call it.
-float3 MapME2ToDisplay(float3 sceneHDR)
+// The HDR display map with the user's contrast, saturation and highlights desaturation (see "GammaCanvasDisplayMap"):
+// the vanilla clip's hue turn, then the C-infinity rolloff to the peak. Called by the uber (so the canvas after it is
+// display-referred, as vanilla's was) and by FGammaCorrection on a raw scene. Takes and returns linear BT.709,
+// 1 = paper white, and reads no cb4 row, so any pass can call it. "hueEmulation" is 0 where the input already carries
+// the clip's hue turn (the filmic uber's per-channel curve), 1 otherwise.
+float3 MapME2ToDisplay(float3 sceneHDR, float hueEmulation)
 {
-   return PsychoVDisplayMap(sceneHDR,
-                            LumaSettings.GameSettings.Contrast,
-                            LumaSettings.GameSettings.Saturation,
-                            LumaSettings.GameSettings.HighlightDechroma);
+   return GammaCanvasDisplayMap(sceneHDR, LumaSettings.GameSettings.Contrast, LumaSettings.GameSettings.Saturation, LumaSettings.GameSettings.HighlightsDesaturation, hueEmulation);
 }
 
-// DICE's beyond-peak step, run alone: for a gain applied AFTER the map (the material's vignette, whose white point
-// lifts blue x1.39 in linear). Desaturates over-peak channels toward white; no hue restore follows it, so nothing can
-// undo that (the magenta rim of the old hoisted vignette). LINEAR in and out.
+// DICE's beyond-peak step, run alone, for a gain applied after the map: the material's vignette, whose white point
+// lifts blue x1.39 in linear. It desaturates over-peak channels toward white, and no hue restore follows it to undo
+// that. Linear in and out.
 float3 ME2_ContainToPeak(float3 mapped)
 {
-   // Paper and peak white, 1 = 80 nits, through the Settings.hlsl accessors (they carry the HDR_TONEMAP_* overrides and the
+   // Paper and peak white, 1 = 80 nits, through the "Settings.hlsl" accessors (they carry the HDR_TONEMAP_* overrides and the
    // devkit white level). Floored, as there is no unset fallback outside DEVELOPMENT and this divides by paper white.
    const float paperWhite = max(GamePaperWhiteNits, 1.0) / sRGB_WhiteLevelNits;
    const float peakWhite = max(PeakWhiteNits, paperWhite * sRGB_WhiteLevelNits) / sRGB_WhiteLevelNits;
@@ -72,8 +70,8 @@ float3 ME2_ContainToPeak(float3 mapped)
    return BT2020_To_BT709(CorrectOutOfRangeColor(BT709_To_BT2020(mapped) * paperWhite, ds.Mirrored, true, ds.DesaturationVsDarkeningRatio, peakWhite, smoothing, ds.ProcessingColorSpace) / paperWhite);
 }
 
-// Display-mapped linear light -> the canvas' post-process space. The pre-scale comes later, in FinishME2Canvas, so the
-// material's grain and offset between the two stay relative to the scene as vanilla had them.
+// Display-mapped linear light to the canvas' post-process space. The pre-scale comes later, in "FinishME2Canvas", so
+// the material's grain and offset between the two stay relative to the scene as vanilla had them.
 float3 EncodeME2Canvas(float3 mapped)
 {
 #if POST_PROCESS_SPACE_TYPE == 0
@@ -85,7 +83,8 @@ float3 EncodeME2Canvas(float3 mapped)
 #endif
 }
 
-// The inverse of EncodeME2Canvas. MIRROR: the feedback materials between the uber and the material may leave negatives.
+// The inverse of "EncodeME2Canvas". MIRROR, as the feedback materials between the uber and the material may leave
+// negatives.
 float3 DecodeME2Canvas(float3 encoded)
 {
 #if POST_PROCESS_SPACE_TYPE == 0
@@ -98,7 +97,7 @@ float3 DecodeME2Canvas(float3 encoded)
 #if UI_DRAW_TYPE >= 2
 // The scene's pre-scale, so the gamma-SDR HUD on this canvas lands at UIPaperWhite after composition rescales by it,
 // in the canvas' post-process space: a pure-pow encode makes that multiply equal the linear one. Accessors, not
-// LumaSettings (see MapME2ToDisplay), and still guarded: a zero would black the scene and leave the HUD.
+// LumaSettings (see "ME2_ContainToPeak"), and still guarded: a zero would black the scene and leave the HUD.
 float ME2_CanvasUIPrescale()
 {
    const float prescale = GetUIPaperWhitePreScale(GamePaperWhiteNits, UIPaperWhiteNits, true);
@@ -110,7 +109,7 @@ float ME2_CanvasUIPrescale()
 }
 #endif
 
-// The closing steps of every canvas writer, in the canvas' post-process space: UI pre-scale, dither, guard. `dither`
+// The closing steps of every canvas writer, in the canvas' post-process space: UI pre-scale, dither, guard. "dither"
 // is false only for a canvas that was already dithered once.
 float3 FinishME2Canvas(float3 encoded, float2 ditherUV, bool dither)
 {
@@ -130,9 +129,8 @@ float3 FinishME2Canvas(float3 encoded, float2 ditherUV, bool dither)
 }
 #endif // TONEMAP_TYPE >= 1
 
-// The depth-driven DoF weight of UE3's blend, transcribed once: the uber and the standalone blend are the same
-// engine arithmetic reading the same two cb4 rows, so a correction to it must not have to be made twice. The rows
-// are passed in because each stage names them itself - row meaning is per pass in this game.
+// The depth-driven DoF weight of UE3's blend. The rows are passed in because each stage names them itself, since row
+// meaning is per pass in this game.
 float ME2_DoFSceneWeight(float depth, float4 dofParams, float4 maxBlurNearFar)
 {
    const float signedDistance = depth - dofParams.x;
@@ -143,7 +141,7 @@ float ME2_DoFSceneWeight(float depth, float4 dofParams, float4 maxBlurNearFar)
 }
 
 // ---------- Stage 1: UberPostProcessBlend -> fp16 canvas, display-mapped and encoded (vanilla in SDR) ----------
-// `sceneUV` is TEXCOORD1 (t0), `blurUV` is TEXCOORD0 (t1) - the original samples t0 with v6 and t1 with v5.
+// "sceneUV" is TEXCOORD1 (t0), "blurUV" is TEXCOORD0 (t1): the original samples t0 with v6 and t1 with v5.
 #define DoFParams                 PsConstants[8]  // .x focus distance, .y 1/range, .z falloff exponent
 #define DoFMaxBlur                PsConstants[10] // .x max blur near, .y max blur far
 #define SceneShadowsAndDesat      PsConstants[11] // .xyz shadows lift (subtracted), .w saturation weight
@@ -155,15 +153,16 @@ float ME2_DoFSceneWeight(float depth, float4 dofParams, float4 maxBlurNearFar)
 
 SamplerState SceneColorTextureSampler_s : register(s0);
 SamplerState BlurredImageSampler_s : register(s1);
-Texture2D<float4> SceneColorTexture : register(t0); // fp16 scene; .w carries SCENE DEPTH, not alpha
+Texture2D<float4> SceneColorTexture : register(t0); // fp16 scene; .w carries scene depth, not alpha
 Texture2D<float4> BlurredImage : register(t1);      // quarter-res DoF+bloom blur, stored pre-divided by 4
 
-// Luma HDR bloom pyramid mip 0 (Luma_Bloom_impl.hlsl): half-res LINEAR fp16, injected before the uber draw, slot
-// must match kLumaBloomSlot. It REPLACES the game's bloom - the gather replacement stops writing that one.
+// Luma HDR bloom pyramid mip 0 ("Luma_Bloom_impl.hlsl"): half-res linear fp16, bound by "main.cpp" before the frame's
+// first uber draw; the slot must match "kLumaBloomSlot". It replaces the game's bloom, which the gather replacement
+// then stops writing.
 Texture2D<float4> LumaBloomTexture : register(t6);
 
-// The Luma glow, scene-referred LINEAR, added where the vanilla glow was. Gain = the engine's BloomScale x Bloom
-// Intensity; the pyramid is energy-preserving, so that product is what makes intensity 1 vanilla strength.
+// The Luma glow, scene-referred linear, added where the vanilla glow was. Its gain is the engine's BloomScale times
+// "Bloom Intensity": the pyramid preserves energy, so an intensity of 1 matches vanilla strength.
 float3 LumaBloom(float2 sceneUV)
 {
    if (LumaSettings.GameSettings.LumaBloomEnable <= 0.5)
@@ -172,8 +171,8 @@ float3 LumaBloom(float2 sceneUV)
    return max(0.0, bloom) * LumaSettings.GameSettings.BloomScaleLive * LumaSettings.GameSettings.BloomIntensity;
 }
 
-// The native Hejl / Uncharted-2-family filmic curve, transcribed from 0xDB1022A7. It outputs a ~gamma-encoded
-// value which the original immediately squares, i.e. converts back to ~linear at gamma 2.0, before the grade.
+// The native Hejl-Burgess-Dawson filmic curve, transcribed from 0xDB1022A7. Its output is roughly gamma encoded, and
+// the original squares it right away, back to roughly linear at gamma 2.0, before the grade.
 float3 ME2_NativeToneCurve(float3 scene)
 {
    const float3 x = max(scene - 0.004, 0.0);
@@ -183,18 +182,73 @@ float3 ME2_NativeToneCurve(float3 scene)
    return t * t;
 }
 
-// Deliberately here and not with the includes at the top: it evaluates the curve above and its analytic slope.
-#include "Includes/FilmicRecovery.hlsl"
+// The HDR recovery for the filmic uber permutation. The vanilla per-channel curve and the game's grade stay the colour
+// reference: this only decides one scalar linear gain on that colour, never which colour it is. "max3()" comes from
+// "Math.hlsl", through "Common.hlsl".
 
-// The vanilla canvas value decoded to the linear light a 2.2 display shows for it. Unlike ME1 2007 the uber's grade
-// already applied the display exponent (GammaColorScaleAndInverse.w), so this is a plain decode.
+#if TONEMAP_TYPE >= 1 && ME2_UBER_FILMIC
+
+// d/dx of ME2's exact native curve, F(x) = Hejl(x - 0.004)^2. The exponent is 2.0, not 2.2: the original squares a
+// ~gamma-2.0 encoded value rather than applying a display exponent. Analytic, so the pivot cannot desync from the curve.
+float ME2_NativeToneCurveSlope(float scene)
+{
+   const float u = max(scene - 0.004, 0.0);
+   const float den = u * (6.2 * u + 1.7) + 0.06; // >= 0.06 for u >= 0, no floor needed
+   const float t = u * (6.2 * u + 0.5) / den;
+   const float dt = ((7.44 * u + 0.744) * u + 0.03) / (den * den);
+   return 2.0 * t * dt;
+}
+
+// "scene" is the exposed, DoF and bloom mixed light the curve was fed, "curved" is "ME2_NativeToneCurve(scene)" before
+// the grade, and "sdrRef" is "VanillaToLinear(GradeUE3(curved, true, 1.0))" without the fade: the clamped grade, so it
+// carries the vanilla per-channel hue skew and whitening. The result is that colour times one scalar: RGB ratios are
+// preserved, white stays neutral, black stays black, and a channel the vanilla grade zeroed gets no light back.
+float3 ME2_RecoverFilmicBrightness(float3 scene, float3 curved, float3 sdrRef)
+{
+   // The HDR extension's onset, in the scene light the curve takes as input (not paper white, nits or a post-grade
+   // value): scene mid gray 0.18, the pivot RenoDX's Zelda: Echoes of Wisdom uses on the same Hejl-Dawson curve with the
+   // same 0.004 offset (raised to 2.2 there, squared here). The one hard bound is the inflection at 0.065: below it the
+   // curve is still convex and the tangent would dip under it. The tangent's intercept goes negative below 0.145, but
+   // only its part above the pivot is used, where the extension exceeds F(p) > 0. At 0.18, the point where vanilla
+   // reaches 0.9 of white recovers 4.3x (2.8x with a 0.35 pivot), and a scene value of 10 reaches 13.4x white.
+   const float pivot = 0.18;
+   // The source excursion, not luminance: the native curve is per channel, so its hottest channel is the one the
+   // shoulder compresses first, and F is monotone, so max3(F(scene)) == F(max3(scene)) below.
+   const float sourcePeak = max3(scene);
+
+   // Returning here keeps the whole lower range bit-exact vanilla.
+   if (sourcePeak <= pivot)
+      return sdrRef;
+
+   const float pivotValue = ME2_NativeToneCurve(pivot.xxx).x;
+   const float slope = ME2_NativeToneCurveSlope(pivot);
+   const float extended = pivotValue + slope * (sourcePeak - pivot); // the curve continued along its own tangent
+
+   // The denominator needs no floor: this branch only runs above the pivot, where F(sourcePeak) >= F(0.18) = 0.258. In
+   // real arithmetic the ratio needs none either: F is concave from its inflection at 0.065 up (F'' < 0, checked to
+   // 200), so the tangent sits above the curve and the extension can only brighten. "max(1, ...)" stays anyway:
+   // "extended" and "max3(curved)" are evaluated independently in float32, and right at the pivot, where they coincide,
+   // rounding lands the ratio a few ULP under 1 (1 - 1.2e-7 was measured just above a 0.35 pivot). The floor keeps the
+   // invariant, HDR never darker than vanilla, after that rounding, and is not an artistic clamp. It also turns a NaN
+   // ratio into vanilla, as max() returns its non-NaN operand. No saturate on the result: the display map owns the
+   // rolloff.
+   const float gain = max(1.0, extended / max3(curved));
+
+   return sdrRef * gain;
+}
+
+#endif // TONEMAP_TYPE >= 1 && ME2_UBER_FILMIC
+
+// The vanilla canvas value decoded to the linear light a gamma 2.2 display shows for it. Unlike in ME1 2007, the uber's
+// grade already applied the display exponent ("GammaColorScaleAndInverse.w"), so this is a plain decode.
 float3 VanillaToLinear(float3 graded)
 {
    return gamma_to_linear(max(0.0, graded), GCT_MIRROR);
 }
 
-// The game's grade, verbatim from both ubers' disassembly. `clampSDR` false = unclamped (max 0), keeping the real
-// channel ratio. `outputScale` is 1 on the HDR path because that row doubles as the engine fade, re-applied later.
+// The game's grade, verbatim from both ubers' disassembly (see "UE3Grade"). "clampSDR" false uses max(0) instead of
+// "saturate()", keeping the real channel ratios. "outputScale" is 1 on the HDR path, as that row doubles as the engine
+// fade, applied later.
 float3 GradeUE3(float3 curved, bool clampSDR, float3 outputScale)
 {
    return UE3Grade(curved, clampSDR, outputScale, SceneShadowsAndDesat, SceneInverseHighLights.xyz, SceneMidTones.xyz, SceneLuminanceWeights.xyz, GammaOverlayColor.xyz, GammaColorScaleAndInverse.w);
@@ -210,21 +264,20 @@ float3 RunME2Uber(float2 blurUV, float2 sceneUV)
    const float sceneWeight = ME2_DoFSceneWeight(depth, DoFParams, DoFMaxBlur);
 
    const float4 blurred = ApplyDgvMask(BlurredImage.Sample(BlurredImageSampler_s, blurUV), DgvMaskT1, DgvFillT1);
-   // Stored pre-divided by 4, hence the x4. NEVER scaled by a bloom slider: DoF and bloom are SUMMED into this
-   // buffer, so the vanilla glow can only be touched inside the gather replacement.
+   // Stored pre-divided by 4, hence the x4. Not scaled by a bloom slider: DoF and bloom are summed into this buffer,
+   // so the vanilla glow can only be touched inside the gather replacement.
    const float3 bloom = blurred.xyz * 4.0;
    const float weightSum = blurred.w * 4.0 + sceneWeight;
 
    // Into the numerator, where the vanilla glow was, so the DoF weight sum divides it too. In focus w = 1, plain
-   // additive. The FILMIC perm then compresses the glow through its curve, as vanilla did - so the halo differs per perm.
+   // additive. The filmic perm then compresses the glow through its curve, as vanilla did, so the halo differs per perm.
    float3 untonemapped = scene.xyz * sceneWeight + bloom + LumaBloom(sceneUV);
    untonemapped *= (abs(weightSum) > 0.0) ? rcp(weightSum) : FLT_MAX; // rcp guard, as the original does
 
-   // Scene exposure (multiplier), scene-referred / pre-grade; the SDR reference below derives from the same
-   // `untonemapped`, so the grade tracks the exposure change.
+   // Exposure is scene-referred, before the grade. The SDR reference derives from the same value, so the grade tracks it.
    untonemapped *= LumaSettings.GameSettings.Exposure;
 
-   // 2. The native curve, per channel, feeding the grade UNTOUCHED so the vanilla white blowout survives into HDR.
+   // 2. The native curve, per channel, feeding the grade untouched so the vanilla white blowout survives into HDR.
    // The hard-clip permutation has no curve; its only compression is the grade's own saturate.
 #if ME2_UBER_FILMIC
    const float3 curved = ME2_NativeToneCurve(untonemapped);
@@ -232,77 +285,52 @@ float3 RunME2Uber(float2 blurUV, float2 sceneUV)
    const float3 curved = untonemapped;
 #endif
 
-   // The grade's output scale doubles as the engine FADE (level start, cutscenes). It stays OUT of the HDR
+   // The grade's output scale doubles as the engine fade (level start, cutscenes). It stays out of the HDR
    // references and is re-applied as a gain at the end.
    const float3 outputScale = GammaColorScaleAndInverse.xyz;
 
-   // 3. The game's own grade, vanilla-exact, fade included. This IS the output on the TONEMAP_TYPE 0 path.
+   // 3. The game's own grade, vanilla-exact, fade included. This is the output on the TONEMAP_TYPE 0 path.
    const float3 sdr_vanilla = GradeUE3(curved, true, outputScale);
 
+   float3 outColor = sdr_vanilla; // vanilla display-encoded value, also the SDR display output
 #if TONEMAP_TYPE >= 1
-#if ME2_UBER_FILMIC
-   // Keep the native per-channel filmic + grade as the colour reference: it carries no fade (outputScale = 1),
-   // decoded to the linear light the vanilla canvas displays, so it already holds the vanilla channel skew and
-   // whitening. Brightness alone is recovered, through a scalar gain taken from the curve's own tangent above the
-   // pivot.
-   const float3 sdr_ref = VanillaToLinear(GradeUE3(curved, true, 1.0));
-   float3 recovered = ME2_RecoverFilmicBrightness(untonemapped, curved, sdr_ref);
-#else
-   // Hard-clip permutation: nothing to invert, so the grade run UNCLAMPED is the rebuild — vanilla-exact below the
-   // clip and its own analytic continuation above it.
-   float3 recovered = VanillaToLinear(GradeUE3(curved, false, 1.0));
-   // The gate sits at the donor's own shoulder, and ONE constant serves both so they cannot drift (Witcher 2's
-   // shape). Below it ReinhardPiecewise returns its input exactly, so the reference equals the target and the
-   // transfer is a provable no-op; the test may be taken in BT.709 because every BT.2020 channel is a convex
-   // combination of the BT.709 ones (the matrix rows sum to 1), so it can never exceed their max. SIMULATED in
-   // float32 over the shipped model: above the shoulder the gate changes nothing at all, and below it
-   // running the stage anyway costs up to 2.8e-3 relative on saturated near-gamut colours - pure round-off from the
-   // RGB->LMS->MB round trip and the 1/t_max solve, for a result that should be the input. Raising it further is NOT
-   // free: past the shoulder the donor starts bending real hue. Tuned constants, not user controls; path-to-white
-   // stays with PsychoV31 at the display peak.
-   const float hueReferenceShoulder = 1.5;
-   [branch] if (max3(recovered) > hueReferenceShoulder)
+   [branch] if (LumaSettings.DisplayMode == 1)
    {
-      // The hue stage alone runs in BT.2020 - the working space every other MacLeod-Boynton port in this repo uses,
-      // and the one the canonical wrapper is built for. Only this island moves: the reconstruction above and
-      // everything below stay BT.709. A HueOnly solve re-applies the TARGET's own purity, and the target is a
-      // BT.709-authored UE3 grade, so the result stays inside BT.709 in practice (measured: 0 of 20000 sampled
-      // highlights left the gamut; the display map's gamut clip contains any remainder). Purity is the
-      // fraction of the distance from white to the GAMUT BOUNDARY, so the working space is part of the answer.
-      const float3 target2020 = BT709_To_BT2020(recovered);
-      // Hue reference: a per-channel Reinhard (ceiling 5, shoulder 1.5) of the colour itself, the reference our
-      // RenoDX ports ship. Primaries decide which channel turns first, hence the skew magnitude.
-      const float3 reference2020 = Reinhard::ReinhardPiecewise(target2020, 5.0, hueReferenceShoulder);
-      // Hue 1 / chrominance 0, the canonical HueOnly contract: the reference supplies a hue DIRECTION and nothing
-      // else, while the target keeps its own purity and its own T = L + M. T is MacLeod-Boynton's intensity anchor,
-      // NOT photometric luminance - BT.709 Y does move here, most of all on saturated blues.
-      recovered = BT2020_To_BT709(MacLeodBoynton::HueOnlyBT2020(target2020, reference2020));
+#if ME2_UBER_FILMIC
+      // The native per-channel curve and the clamped grade stay the color reference (no fade, decoded to the linear
+      // light the vanilla canvas displays), so they already carry the vanilla channel skew and whitening. Only the level
+      // is recovered, by one scalar gain from the curve's own tangent above the pivot (see
+      // "ME2_RecoverFilmicBrightness"), so the display map gets no hue emulation.
+      const float3 sdr_ref = VanillaToLinear(GradeUE3(curved, true, 1.0));
+      const float3 recovered = ME2_RecoverFilmicBrightness(untonemapped, curved, sdr_ref);
+      const float hueEmulation = 0.0;
+#else
+      // Hard clip permutation: the grade with its upper saturate()s as max(0), vanilla below the clip and its analytic
+      // continuation above it. The display map restores the clip's hue turn.
+      const float3 recovered = VanillaToLinear(GradeUE3(curved, false, 1.0));
+      const float hueEmulation = 1.0;
+#endif
+      // The engine fade goes after the display map, in linear: the map's contrast pivots on mid gray and its rolloff
+      // must not see the fade. It's the gain vanilla's chain gives it: the scale sits before the grade's exponent and
+      // the display decode, so in linear it's "VanillaToLinear(scale^w)", as in ME1 2007, not the scale itself. At rest
+      // (scale 1) it's a no-op, and mid fade it follows the vanilla curve at any in-game gamma. Then the encode: the
+      // canvas carries vanilla's domain to the feedback materials drawn before the BioSceneEffect material.
+      const float3 fade = VanillaToLinear(PowUE3(outputScale, GammaColorScaleAndInverse.www));
+      outColor = EncodeME2Canvas(MapME2ToDisplay(Sanitize(recovered), hueEmulation) * fade);
    }
 #endif
 
-   // Neither permutation runs a colour stage after its reconstruction, deliberately: the FILMIC one rebuilds
-   // brightness by a SCALAR ratio, so the vanilla chromaticity survives it untouched, and the hard-clip one has just
-   // set its own hue above. The display map owns path-to-white.
-
-   // Re-apply the engine fade linearly (a no-op at rest), then map and encode (the user's contrast is part of the map, so it
-   // acts on the faded value): the canvas carries
-   // vanilla's domain to the feedback materials drawn before the BioSceneEffect material, as MELE's stage 1 does.
-   float3 outColor = EncodeME2Canvas(MapME2ToDisplay(Sanitize(recovered * outputScale)));
-#else
-   float3 outColor = sdr_vanilla; // vanilla display-encoded value
-#endif
-
 #if DEVELOPMENT
-   // Bring-up bisect (DEV only, all off = normal): DevSetting01 solid magenta (replacement is bound), DevSetting02
-   // the reconstructed scene mix (t0/t1/UVs/masks read right), DevSetting03 the vanilla grade.
+   // Debug views (all off = normal): DevSetting01 solid magenta (the replacement is bound), 02 the reconstructed scene
+   // mix (t0, t1, the UVs and the masks read right), 03 the vanilla grade.
    if (LumaSettings.DevSetting01 > 0.5)
       return float3(1.0, 0.0, 1.0);
    if (LumaSettings.DevSetting02 > 0.5)
       return saturate(untonemapped);
    if (LumaSettings.DevSetting03 > 0.5)
       return saturate(sdr_vanilla);
-   // DevSetting04 paints the engine fade as a flat colour: mid-grey = 1.0 at rest, darker = fading down. Needed
-   // because the HDR path holds that row out of its references and re-applies it before the display map.
+   // 04 paints the engine fade as a flat colour, mid gray at rest (1.0) and darker as it fades down: the HDR path holds
+   // that row out of its references and applies it after the display map.
    if (LumaSettings.DevSetting04 > 0.5)
       return saturate(outputScale * 0.5);
 #endif
@@ -310,8 +338,8 @@ float3 RunME2Uber(float2 blurUV, float2 sceneUV)
    return Sanitize(outColor);
 }
 
-// End of stage 1. The cb4 aliases above name GAME CONTENT, whose meaning is per pass, and stages 2 and 3 re-use rows
-// 8, 10 and 11 for other things - so retiring them here makes a leak a compile error instead of a naming convention.
+// End of stage 1. The cb4 aliases above name game content, whose meaning is per pass, and stages 2 and 3 re-use rows
+// 8, 10 and 11 for other things, so retiring them here makes a leak a compile error instead of a naming convention.
 #undef DoFParams
 #undef DoFMaxBlur
 #undef SceneShadowsAndDesat
@@ -321,59 +349,7 @@ float3 RunME2Uber(float2 blurUV, float2 sceneUV)
 #undef GammaColorScaleAndInverse
 #undef GammaOverlayColor
 
-// ---------- Stage 1b: FDOFAndBloomBlend -> the canvas, on chains that have no uber ----------
-// The vanilla pass is the uber's scene mix and nothing else: same DoF weight, same x4 blur, same normalisation,
-// alpha carrying the scene depth through. Transcribed from the cooked SM3 (18 slots): c0 -> cb4[8], c2 -> cb4[10],
-// which is the SM3 c<N> = cb4[N+8] mapping the FX materials use, and the same two rows the gather reads.
-//
-// On the HDR path this pass has to finish what the uber would have: the Luma glow goes in where the vanilla one
-// was, then the display map and the canvas encode, so a frame from one of these chains reaches the HUD and the
-// present blit in the SAME domain as an uber frame. There is no grade here and no engine fade row - that row
-// belongs to the uber - so neither is applied; the scene simply is not graded on these chains, as in vanilla.
-#define BlendDoFParams PsConstants[8]  // .x focus distance, .y 1/range, .z falloff exponent
-#define BlendMaxBlur   PsConstants[10] // .x max blur near, .y max blur far
-
-float4 RunME2DofBloomBlend(float2 blurUV, float2 sceneUV)
-{
-   const float4 scene = ApplyDgvMask(SceneColorTexture.Sample(SceneColorTextureSampler_s, sceneUV), DgvMaskT0, DgvFillT0);
-   const float depth = scene.w; // UE3 packs scene depth in the fp16 alpha, and this pass passes it through
-
-   const float sceneWeight = ME2_DoFSceneWeight(depth, BlendDoFParams, BlendMaxBlur);
-
-   const float4 blurred = ApplyDgvMask(BlurredImage.Sample(BlurredImageSampler_s, blurUV), DgvMaskT1, DgvFillT1);
-   const float3 bloom = blurred.xyz * 4.0;
-   const float3 vanillaMix = scene.xyz * sceneWeight + bloom;
-   const float rcpWeightSum = rcp(max(blurred.w * 4.0 + sceneWeight, 1e-3)); // the original's own floor, not the uber's abs() guard
-
-#if TONEMAP_TYPE >= 1
-   // WHOSE FRAME IS THIS. The two in-game chains that carry this pass are attached as a VFX template's
-   // `oFrameBufferEffect` (BioVFXTemplate, bPlayerOnly, intensity curve): BioVFX_DesignerCamera.DrunkCamera in
-   // the bars and the Normandy medbay, and BioVFX_Crt_FlameThrower.VFX.Flame_Thrower_FB_VFX in SFXGame (the
-   // third pair of chains is UnrealEd's UI/thumbnail ones). Whether BioWare's engine REPLACES the level's chain
-   // with that one or MERGES it in is engine code, not package data, so this pass does not assume: LumaData says
-   // what already ran this frame, exactly as the material asks.
-   [branch] if (LumaData.GameData.UberRanThisFrame > 0.5)
-   {
-      // Merged after the uber: t0 is its display-mapped, encoded canvas. Vanilla's arithmetic is the whole pass
-      // here - no second display map, and no second Luma glow, which the uber's composite already added.
-      return float4(Sanitize(vanillaMix * rcpWeightSum), depth);
-   }
-
-   // Uber-less chain: this IS the frame's colour pass. The Luma glow joins the numerator where the vanilla one
-   // sits, since the replaced gather has already stopped writing that one, and the display map and the canvas
-   // encode happen here because nothing downstream will do them. The sample stays inside this branch: on a merged
-   // frame the pyramid is not this pass's to add.
-   const float3 mixed = Sanitize((vanillaMix + LumaBloom(sceneUV)) * rcpWeightSum) * LumaSettings.GameSettings.Exposure;
-   return float4(EncodeME2Canvas(MapME2ToDisplay(mixed)), depth);
-#else
-   return float4(vanillaMix * rcpWeightSum, depth);
-#endif
-}
-
-#undef BlendDoFParams
-#undef BlendMaxBlur
-
-// ---------- Stage 2: BioSceneEffect material -> the canvas the present blit takes, the frame's LAST pass ----------
+// ---------- Stage 2: BioSceneEffect material -> the canvas the present blit takes, the frame's last pass ----------
 // Its own register map: PsConstants[8] means something different here than on the uber.
 #define MatOffset      PsConstants[8]  // .xyz additive offset, applied last in the encoded domain
 #define MatScreenUV    PsConstants[9]  // .xy ScreenPosition scale, .wz its bias (note the swizzle order)
@@ -385,12 +361,13 @@ SamplerState MatGrainSampler_s : register(s1);
 Texture2D<float4> MatSceneTexture : register(t0); // the canvas the uber (and any feedback material after it) wrote
 Texture2D<float4> MatGrainTexture : register(t1); // grain permutation only
 
-// The native BioSceneEffect radial vignette, from 0x277DA7AE / 0xCF0CB35A. Its centre value is a blue-tinted WHITE
-// POINT (1.010363, 1.000006, 1.163092), so the slider scales only the darkening around it. Vanilla place, vanilla UV.
+// The native BioSceneEffect radial vignette, from 0x277DA7AE / 0xCF0CB35A. Its centre value is a blue-tinted white
+// point (1.010363, 1.000006, 1.163092), so the slider scales only the darkening around it. It runs in vanilla's place,
+// on vanilla's UV.
 float3 ME2_Vignette(float2 uv)
 {
    float2 vc = (uv - 0.5) * float2(0.832050323, 0.554700196);
-   // The 1e-4 floors are the ORIGINAL's, at the ops the disassembly puts them on (`max r1.x, r0.x, l(0.0001)`
+   // The 1e-4 floors are the original's, at the ops the disassembly puts them on (`max r1.x, r0.x, l(0.0001)`
    // before each log): PowUE3's own 1e-30 is only a log2(0) guard, a different fact, so it is not a substitute.
    const float d = sqrt(dot(vc, vc));
    float falloff = 1.0 - PowUE3(max(d, 1e-4).xxx, 6.5.xxx).x;
@@ -402,7 +379,7 @@ float3 ME2_Vignette(float2 uv)
    return lerp(tint + 1.0, tint + falloff, LumaSettings.GameSettings.VignetteIntensity);
 }
 
-// The native film grain, in whatever domain the caller is in - vanilla applies it AFTER the display encode, so both
+// The native film grain, in whatever domain the caller is in: vanilla applies it after the display encode, so both
 // paths pass an encoded value. Amplitude tracks the sqrt of the vignetted colour, i.e. it is signal dependent.
 #if ME2_MATERIAL_GRAIN
 float3 ME2_Grain(float3 color, float2 grainUV, float intensity)
@@ -421,33 +398,22 @@ float3 RunME2Material(float2 grainUV, float3 screenPosition)
    const float2 sceneUV = (screenPosition.xy * invW) * MatScreenUV.xy + MatScreenUV.wz;
    const float3 scene = ApplyDgvMask(MatSceneTexture.Sample(MatSceneSampler_s, sceneUV), DgvMaskT0, DgvFillT0).xyz;
 
-   float3 outColor;
+   // Vanilla: the canvas holds the vanilla display-encoded value, so every operation here is the original's,
+   // including the vignette, which stays in this pass and in the encoded domain exactly as the game had it. This is
+   // also the SDR display output.
+   float3 outColor = scene * ME2_Vignette(grainUV);
 #if TONEMAP_TYPE >= 1
-   // The vignette in vanilla's place either way: the encode is a pure pow, so multiplying by gamma_to_linear(vig) in
-   // linear IS the vanilla multiply in the encoded domain. What t0 holds is NOT a given, so it is asked rather than
-   // assumed - core refreshes LumaData on every replaced draw, not just the gamma pass's.
-   const float3 vignette = gamma_to_linear(ME2_Vignette(grainUV), GCT_POSITIVE); // vig >= 0
-   [branch] if (LumaData.GameData.UberRanThisFrame > 0.5)
+   const bool hdrDisplay = LumaSettings.DisplayMode == 1;
+   [branch] if (hdrDisplay)
    {
-      // The uber left the display-mapped, encoded scene here. Its vignette white point lifts blue past peak
-      // (vanilla's 8-bit canvas clipped it). PsychoV31 ran before that gain, so DICE's beyond-peak step contains it.
+      // The vignette in vanilla's place: the encode is a pure pow, so multiplying by gamma_to_linear(vig) in linear is
+      // the vanilla multiply in the encoded domain. The material is appended to the player chain's uber (NOTES.md,
+      // "Player post-process chain"), so t0 always holds the uber's display-mapped, encoded scene. Its vignette white
+      // point lifts blue past peak (vanilla's 8-bit canvas clipped it). The display map ran before that gain, so DICE's
+      // beyond-peak step contains it.
+      const float3 vignette = gamma_to_linear(ME2_Vignette(grainUV), GCT_POSITIVE); // vig >= 0
       outColor = EncodeME2Canvas(ME2_ContainToPeak(DecodeME2Canvas(scene) * vignette));
    }
-   else
-   {
-      // Neither the uber nor the standalone DOFAndBloom blend ran: t0 is RAW linear scene, so decoding it as gamma
-      // would crush the frame. Map it here instead - with the map LAST, PsychoV31 contains the vignette's white point
-      // itself, as ME2_ContainToPeak does on the other branch, where the map ran before the vignette. No Luma bloom: the pyramid is built at
-      // the uber draw, which by definition did not happen. Exposure as the gamma pass applies it on a raw scene.
-      // Only these two producers are covered, and none of the 384 cooked chains pairs the blend with this material:
-      // the blend leaves an ENCODED canvas, which would take this branch, and the flag it would have to set cannot
-      // be set there without suppressing a later uber draw on a merged chain.
-      outColor = EncodeME2Canvas(MapME2ToDisplay(Sanitize(scene * LumaSettings.GameSettings.Exposure) * vignette));
-   }
-#else
-   // Vanilla: the canvas holds the vanilla display-encoded value, so every operation here is the original's -
-   // including the vignette, which stays in this pass and in the encoded domain exactly as the game had it.
-   outColor = scene * ME2_Vignette(grainUV);
 #endif
 
    // Grain and the pass's additive offset are shared by both paths: vanilla applied them after its display encode,
@@ -460,7 +426,8 @@ float3 RunME2Material(float2 grainUV, float3 screenPosition)
    outColor += MatOffset.xyz;
 
 #if TONEMAP_TYPE >= 1
-   return FinishME2Canvas(outColor, sceneUV, true);
+   // SDR displays clamp as vanilla's 8-bit canvas did (see below)
+   return FinishME2Canvas(hdrDisplay ? outColor : saturate(outColor), sceneUV, true);
 #else
    // Vanilla wrote this into an 8-bit UNORM canvas, which clamped grain and offset along with the vignette's white
    // point; the fp16 canvas needs the clamp spelled out.
@@ -475,10 +442,11 @@ float3 RunME2Material(float2 grainUV, float3 screenPosition)
 #undef MatGrainBias
 
 // ---------- Stage 3: UE3 FGammaCorrection -> a canvas, on whatever frame reaches it ----------
-// Never yet seen drawing. What it reads depends on what ran before it this frame, which main.cpp reports through
-// LumaData: nothing (t0 is the RAW fp16 scene and this pass is the whole grade), the uber (t0 holds its display-mapped,
-// encoded output), or a finished canvas (the material, the material-less display map or an earlier gamma draw wrote
-// it, pre-scaled). Same t0/s0 as the material.
+// Never yet seen drawing, but not proven unreachable: UE3 draws it for a view that skips uber post. What it
+// reads depends on what ran before it this frame, which "main.cpp" reports through LumaData: nothing (t0 is the raw
+// fp16 scene and this pass is the whole grade), the uber (t0 holds its display-mapped, encoded output), or a finished
+// canvas (the material, the material-less display map or an earlier gamma draw wrote it, pre-scaled). Same t0/s0 as
+// the material.
 #define GcColorScale   PsConstants[8]  // .xyz ColorScale
 #define GcOverlayColor PsConstants[10] // .xyz OverlayColor, .w its blend weight (this pass's fade)
 #define GcInverseGamma PsConstants[11] // .x inverse display gamma
@@ -492,7 +460,7 @@ float3 RunME2GammaCorrection(float2 sceneUV)
    const bool rawScene = !canvasFinished && LumaData.GameData.UberRanThisFrame <= 0.5;
 
    // This pass's input in vanilla's own domain. On a raw frame that is the linear scene, exposed as the uber would.
-   // Otherwise the input already carries the uber's display encode and vanilla encodes it a SECOND time: reproduced,
+   // Otherwise the input already carries the uber's display encode and vanilla encodes it a second time: reproduced,
    // not corrected, so the picture stays what the game shows. Only the clamps go.
    float3 input;
    if (rawScene)
@@ -514,10 +482,10 @@ float3 RunME2GammaCorrection(float2 sceneUV)
    }
 
    // Vanilla's grade with the saturate() as a lower-only max(0), so highlights keep their real channel ratio, and the
-   // overlay (this pass's fade) held OUT until after the creative sliders.
+   // overlay (this pass's fade) held out until after the creative sliders.
    float3 outColor = VanillaToLinear(PowUE3(max(input * GcColorScale.xyz, 0.0), GcInverseGamma.xxx));
 
-   // Vanilla lerps toward the overlay BEFORE its inverse-gamma pow and the display decode, so the fade is taken in that
+   // Vanilla lerps toward the overlay before its inverse-gamma pow and the display decode, so the fade is taken in that
    // domain: re-encoded through the inverse of both exponents, blended, decoded again. Below 1.0 this is the vanilla
    // fade exactly; above it, its continuation. Branched: .w is 0 whenever no fade runs.
    [branch] if (GcOverlayColor.w > 0.0)
@@ -529,8 +497,11 @@ float3 RunME2GammaCorrection(float2 sceneUV)
 
    // The uber's output and a finished canvas are already display-mapped, and the exponents above only pull them inward
    // (below peak), so they are re-encoded as is; only a finished canvas was dithered already. A raw scene is mapped here.
-   if (rawScene)
-      outColor = MapME2ToDisplay(outColor);
+   // SDR displays take vanilla's saturate() instead (after the overlay lerp, as vanilla, and a pow commutes with it).
+   if (LumaSettings.DisplayMode != 1)
+      outColor = saturate(outColor);
+   else if (rawScene)
+      outColor = MapME2ToDisplay(outColor, 1.0);
    return FinishME2Canvas(EncodeME2Canvas(outColor), sceneUV, !canvasFinished);
 #else
    // Vanilla: pow(saturate(lerp(c * ColorScale, Overlay.rgb, Overlay.a)), InverseGamma).

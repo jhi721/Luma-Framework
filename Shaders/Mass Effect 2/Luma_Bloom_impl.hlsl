@@ -1,17 +1,18 @@
-// Mass Effect 2 (2010) Luma HDR bloom pyramid (core DrawBloom). Input = the uber's scene texture (PS t0): fp16,
-// LINEAR, pre-glow. Threshold 1.0 = the game's own bright-pass, knee = half. Same threshold as the ME1 2007 port.
+// Mass Effect 2 (2010) HDR bloom pyramid (Core's "DrawBloom"). Its input is the uber's scene (PS t0), Karis averaged:
+// fp16 linear, before the glow. As in ME1 2007, a threshold of 1 matches the game's bright-pass, and the knee is half
+// of it.
 
 // clang-format off
 #include "Includes/Common.hlsl" // game-local: pulls GameCBuffers (LumaSettings) before the shared includes
 // clang-format on
 
-// The threshold function reads these two as macros, so a runtime cbuffer value works (BioShock precedent).
-// b13 (LumaSettings) is re-bound by main.cpp before DrawBloom, which owns b11 for its own constants.
+// Macros, so a runtime cbuffer value works (as in BioShock). main.cpp binds b13 (LumaSettings) before "DrawBloom",
+// which owns b11.
 #define LUMA_BLOOM_THRESHOLD max(0.0, LumaSettings.GameSettings.BloomThreshold)
 #define LUMA_BLOOM_SOFT_KNEE (LUMA_BLOOM_THRESHOLD * 0.5)
 
-// Vanilla's SHAPE, not quadratic_threshold: the gather keeps the WHOLE sample once a channel passes, and keeping
-// only the excess measured 6x too dim at 1.2. Knee on the WEIGHT and one-sided, from the threshold up.
+// Vanilla's shape, not the shared "quadratic_threshold": the gather keeps the whole sample once a channel passes, and
+// keeping only the excess measured 6x too dim at 1.2. The knee is one-sided, on the weight, starting at the threshold.
 float3 me2_bloom_threshold(float3 color)
 {
    const float br = max(color.r, max(color.g, color.b));

@@ -1,9 +1,10 @@
 #ifndef LUMA_ME2_FX_MATERIAL
 #define LUMA_ME2_FX_MATERIAL
 
-// Feedback material effects drawn between the uber and the BioSceneEffect material (bMergePostUber), on the gamma
-// canvas. Vanilla ran them on an 8-bit canvas: scene samples <= 1 in, result clamped out. The replacements restore both
-// clamps and pass the scene's HDR excess through with the linear weight vanilla gives it. SM3 c<N> = cb4[N+8].
+// Mass Effect 2 (2010) feedback material effects, drawn on the gamma canvas between the uber and the BioSceneEffect
+// material, where the player chain runs its FX material effects (NOTES.md, "Player post-process chain"). Vanilla ran
+// them on an 8-bit canvas: scene samples <= 1 in, result clamped out. The replacements restore both clamps and pass
+// the scene's HDR excess through with the linear weight vanilla gives it. SM3 c<N> = cb4[N+8].
 
 // clang-format off
 #include "Common.hlsl"

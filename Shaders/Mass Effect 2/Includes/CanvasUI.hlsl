@@ -2,7 +2,7 @@
 #define LUMA_ME2_CANVAS_UI
 
 // Mass Effect 2 (2010) UE3 Canvas HUD/menu shaders, from the dgVoodoo->ps_5_0 disasm. The only change is a final
-// saturate in each CALLER, restoring the vanilla 8-bit canvas write clamp: a float target clamps neither colour nor
+// saturate in each caller, restoring the vanilla 8-bit canvas write clamp: a float target clamps neither colour nor
 // alpha, and an alpha above 1 turns the SrcAlpha/InvSrcAlpha blend into an extrapolation.
 
 #include "GameBindings.hlsl"

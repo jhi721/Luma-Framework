@@ -4,8 +4,12 @@
 #include "../../Includes/DgVoodoo.hlsl"
 #include "../../Includes/UE3Grade.hlsl" // PowUE3, UE3Grade
 
-// Mass Effect 2 (2010) - bindings the replaced passes share, and nothing else. Deliberately no textures, samplers
-// or game-content row aliases: slot and row meaning is per pass. Name rows in the pass that reads them.
+// Mass Effect 2 (2010) bindings the replaced passes share, and nothing else. Deliberately no textures, samplers or
+// game-content row aliases: slot and row meaning is per pass, so name rows in the pass that reads them.
+//
+// A replacement's file name lists the pass's dgVoodoo 2.87.x hashes, then their 2.81.3 twins. Core compiles the file
+// once per "0x<HASH>" with "_<HASH>" defined, and compiles the 2.81.3 (ps_4_0) twins as ps_5_0 too, since Luma
+// requires feature level 11_0. A file that covers several permutations names them at its "#if _<HASH>" block.
 
 // b3/b4 are dgVoodoo's D3D9 constant mirrors, declared at the original's sizes (CB3[77], CB4[236]).
 cbuffer DgVoodooState : register(b3)
