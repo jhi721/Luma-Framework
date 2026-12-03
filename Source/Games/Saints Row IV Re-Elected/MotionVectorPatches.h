@@ -5,8 +5,8 @@
 
 #include "..\..\Core\includes\motion_vector_patch.h"
 
-// Motion vectors for a game that renders none, by patching whole DXBC containers (Core's
-// "motion_vector_patch.h"; this file holds the game's slots and registers, and the render scale's screen UV patch).
+// Motion vectors for a game that renders none, by patching whole DXBC containers (Core's "motion_vector_patch.h").
+// This file holds the game's slots and registers, and the render scale's screen UV patch.
 // Vertex shaders run twice: the second run reads the previous frame's per-draw constants (vc2: view projection, world matrix, tree
 // wind; vc3: bone palette) and resources from other slots, and only its SV_Position is kept, as an extra output. The first run's
 // SV_Position is also copied to an extra output, as outputs can't be read back.
@@ -30,15 +30,15 @@ namespace MotionVectorPatches
    constexpr uint32_t previous_position_register = 15;
    // Past the game's targets (the G-buffer writes 2-3, the material pass 1, only 2 shaders reach o3), within SM4's 8
    constexpr uint32_t target_slot = 4;
-   // FSR's and Luma TAA's masks, written by the blended forward draws ("PatchPixelShaderReactive"): past the motion vector target
-   // (no game pixel shader writes o4 or above)
+   // FSR's and Luma TAA's masks, written by the blended forward draws ("MotionVectorPatch::PatchPixelShaderReactive"): past the
+   // motion vector target (no game pixel shader writes o4 or above)
    constexpr uint32_t reactive_slot = 5;
 
    // For Core's patches ("motion_vector_patch.h")
    constexpr MotionVectorPatch::Layout layout = {object_slot, previous_slots, jitter_slot, resource_slots, previous_resources_slot,
       current_position_register, previous_position_register, target_slot};
 
-   using namespace DXBC; // The container toolkit (Core's dxbc.h)
+   using namespace DXBC; // The container toolkit (Core's "dxbc.h")
 
    // Render scale (sub-rect rendering): a pixel shader whose screen texture reads address the full target gets them scaled to
    // the sub-rect by the jitter buffer's share (cb9[0].zw, see "Luma_SR4_SubRectQuad.hlsl"):

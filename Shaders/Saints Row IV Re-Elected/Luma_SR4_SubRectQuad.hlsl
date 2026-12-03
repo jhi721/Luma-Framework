@@ -1,9 +1,10 @@
-// Render scale: the scene's screen space quads drawn into the render sub-rect (see "g_render_scale" in main.cpp), in place of
-// the game's VS: deferred lights (0x0FFC4B94, 0x086E02B3), the full screen quad (0x58DBDDA3: rl_restore_depth, the particle depth
-// downsample) and the SSAO apply (0x9669662B), in output and half output sized targets. Their UVs (0..1 over the full target) are
-// scaled to the sub-rect; positions stay NDC from the vertex buffer. Same signatures as the game's VS, so its input layouts and pixel
-// shaders still fit. The draws into the AO target (the SSAO calculates and blurs, rl_rao_calculate) keep the game's VS and viewport
-// and get their pixel shader patched instead (main.cpp "sub_rect_quad_ndc_pixel_shaders", "ssao_target_pixel_shaders").
+// Render scale, a Development-only setting (main.cpp "g_render_scale"): the scene's screen space quads drawn into the render
+// sub-rect in place of the game's VS. These are the deferred lights (0x0FFC4B94, 0x086E02B3), the full screen quad (0x58DBDDA3:
+// rl_restore_depth, the particle depth downsample) and the SSAO apply (0x9669662B), in output and half output sized targets. Their
+// UVs (0..1 over the full target) are scaled to the sub-rect; positions stay NDC from the vertex buffer. Same signatures as the
+// game's VS, so its input layouts and pixel shaders still fit. The draws into the AO target (the SSAO calculates and blurs,
+// rl_rao_calculate) keep the game's VS and viewport and get their pixel shader patched instead (main.cpp
+// "sub_rect_quad_ndc_pixel_shaders", "ssao_target_pixel_shaders").
 // Also the scene depth and colour resampled over the full target for post.
 
 #include "../Includes/AreaStretch.hlsl"

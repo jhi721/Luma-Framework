@@ -1,4 +1,4 @@
-// Saints Row IV (2022 Re-Elected build) — Luma HDR replacements for the rl_hdr final composite.
+// Saints Row IV (2022 Re-Elected build) - Luma HDR replacements for the rl_hdr final composite.
 //
 // The game writes the final composite straight into the r8g8b8a8 swapchain; the PostProcess 2 diffusion DoF and the
 // rl_prim_2d UI then run on that display-encoded image. So the output stays gamma-encoded
@@ -19,11 +19,11 @@
 // Left vanilla: rl_hdr_07 0xFEE7D6DC (no technique name, not seen; its Debug_bloom_buffer / Debug_lummap switches mark a
 // debug view) and the whole rl_hdr_prince family (never loaded by the exe).
 //
-// The scene peak is the C-infinity max-channel rolloff's, which keeps RGB ratios (hue and purity stay the LUT's); nothing before it
-// clamps to the peak and only the dither runs after it.
+// The scene peak is the C-infinity max-channel rolloff's, which keeps RGB ratios, so hue and purity stay the LUT's. Nothing
+// before it clamps to the peak and only the dither runs after it.
 
 // clang-format off
-// ORDER IS LOAD-BEARING - the game-local Common defines the settings struct before the shared includes.
+// The order matters: the game-local Common defines the settings struct before the shared includes.
 #include "Includes/Common.hlsl"
 #include "../Includes/CInfinityRolloff.hlsl" // Tonemap::CInfinityRollOff::MaxChannel (the display map)
 #include "../Includes/Reinhard.hlsl" // Reinhard::ReinhardPiecewise (highlights desaturation reference)
@@ -34,7 +34,7 @@
 #define TONEMAP_TYPE 1
 #endif
 
-// --- Game bindings (must match the original shaders exactly) ---
+// The original shaders' bindings, which must stay identical.
 cbuffer vc0 : register(b0)
 {
    float4 Grain_params2 : packoffset(c1); // x grain amount, y colour grain amount, z vignette strength, w vignette power
@@ -107,8 +107,8 @@ float3 SR4_DisplayMap(float3 hdrLinear, float2 uv)
 {
    hdrLinear = IsNaN_Strict(hdrLinear) ? 0.0 : hdrLinear; // NaN -> 0; "x != x" can be compiled away
    hdrLinear = max(hdrLinear, 0.0);
-   // Highlights Desaturation: only the whitening (MacLeod-Boynton chrominance) of a per-channel Reinhard (ceiling 5, shoulder 1.5:
-   // identity below it), as P5S; the hue stays the LUT's. Skipped below the shoulder.
+   // Highlights Desaturation, as in Persona 5 Strikers: only the whitening (MacLeod-Boynton purity) of a per-channel Reinhard with
+   // ceiling 5 and shoulder 1.5, identity below it, so the hue stays the LUT's. Skipped below the shoulder.
    [branch] if (LumaSettings.GameSettings.HighlightDechroma > 0.0)
    {
       const float3 color2020 = BT709_To_BT2020(hdrLinear);
@@ -122,8 +122,8 @@ float3 SR4_DisplayMap(float3 hdrLinear, float2 uv)
 #pragma warning(pop)
       }
    }
-   // Contrast (a power of relative luminance around mid gray) and a scale of the RGB distance from relative luminance: the rolloff
-   // doesn't take them
+   // Contrast, a power of relative luminance around mid gray, and saturation, a scale of the RGB residual from relative luminance.
+   // They run here because the rolloff has no such parameters.
    const float contrast = LumaSettings.GameSettings.Contrast;
    [branch] if (contrast != 1.0)
    {
@@ -133,13 +133,13 @@ float3 SR4_DisplayMap(float3 hdrLinear, float2 uv)
    {
       hdrLinear = Saturation(hdrLinear, LumaSettings.GameSettings.Saturation, CS_BT709);
    }
-   // Max-channel rolloff to the peak (strength 1, as the sibling mods: paper white stays within 1%). The peak can't go below paper
-   // white (the rolloff needs it above its 0.18 anchor).
+   // Max-channel rolloff to the peak with strength 1, as in the sibling mods, which keeps paper white within 1%. The peak is kept at
+   // or above paper white, since the rolloff needs it above its 0.18 anchor.
    const float paperWhite = max(LumaSettings.GamePaperWhiteNits, 1.0);
    hdrLinear = Tonemap::CInfinityRollOff::MaxChannel(hdrLinear, max(LumaSettings.PeakWhiteNits, paperWhite) / paperWhite, 0.18, 1.0);
    float3 encoded = SR4_EncodeOutput(hdrLinear);
-   // Anti-banding dither, one step of the output quantizer: the 8-bit code in SDR, 10-bit BT.2020 PQ in HDR. The
-   // composition scales this image by UIPaperWhite, so that is the PQ scale.
+   // Anti-banding dither, one step of the output quantizer: 10-bit BT.2020 PQ, as this path only runs in HDR (see "SR4_Output").
+   // The composition scales this image by UIPaperWhite, so that is the PQ scale.
    [branch] if (LumaSettings.GameSettings.Dithering > 0.5)
    {
       ApplyOutputDithering(encoded, uv, true, LumaSettings.DisplayMode != 0, LumaSettings.UIPaperWhiteNits);
@@ -161,12 +161,12 @@ float4 SR4_Output(float3 vanillaLinear, float recoveryGain, float2 uv, float alp
 }
 
 // HDR recovery gain: how much brighter the clamped vanilla output gets, one scalar for all channels.
-// Onset in u, the curve's own input. F'(p) = 1.5(1 - p^2), and the tangent's intercept F(p) - p F'(p) = p^3 is positive
-// while F'' = -3u < 0, so every pivot in (0, 1) extends above the curve and the gain is >= 1. With no inflection the
-// pivot only sets brightness, lower is brighter up to the u -> 0 limit (SDR white 1.5x). Scene mid-gray 0.18, u 0.121,
-// as Mass Effect 2 and RenoDX Zelda: Echoes of Wisdom: SDR white recovers 1.48x and a scene value of 10 reaches ~9.9x
-// paper white before the display map (0.35 gave 1.36x and 8.9x). The vignette and grain after the shoulder scale the vanilla
-// output this multiplies, so they carry into the highlights.
+// The pivot is in u, the curve's own input. F'(p) = 1.5(1 - p^2), and the tangent's intercept F(p) - p F'(p) = p^3 is
+// positive while F'' = -3u < 0, so every pivot in (0, 1) extends above the curve and the gain is >= 1. With no inflection
+// the pivot only sets brightness: lower is brighter, up to SDR white 1.5x at the u -> 0 limit. We pivot at scene mid gray
+// 0.18 (u 0.121), as Mass Effect 2 and RenoDX Zelda: Echoes of Wisdom: SDR white recovers 1.48x and a scene value of 10
+// reaches ~9.9x paper white before the display map (0.35 gave 1.36x and 8.9x). The vignette and grain after the shoulder
+// scale the vanilla output this multiplies, so they carry into the highlights.
 float SR4_RecoveryGain(float3 u)
 {
    const float pivot = 0.18 / 1.49;

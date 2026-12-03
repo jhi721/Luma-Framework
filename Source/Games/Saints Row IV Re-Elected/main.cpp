@@ -3,12 +3,12 @@
 #define DISABLE_AUTO_DEBUGGER 1
 // Alpha to coverage, the motion vector draws and SMAA wrap the game's own draws, so they need "original_draw_dispatch_func".
 #define ENABLE_POST_DRAW_DISPATCH_CALLBACK 1
-// Alpha to coverage also patches the alpha those draws output, into a clone that OnDrawOrDispatch swaps in per draw.
+// Alpha to coverage also patches the alpha those draws output, into a clone that "OnDrawOrDispatch" swaps in per draw.
 #define LUMA_PATCH_BYTECODE_SYNC 1
 #define LUMA_PATCH_SYNC_MODE_CLONE 1
 // SMAA runs right after the rl_hdr final composite.
 #define ENABLE_SMAA 1
-// SMAA's area texture without the U-shape smoothing (see Luma_SMAA_impl.hlsl)
+// SMAA's area texture without the U-shape smoothing (see "Luma_SMAA_impl.hlsl")
 #define SMAA_SMOOTH_U_SHAPES 0
 // RCAS on the canvas after SMAA, or alone after the upscaler ("DrawTonemapWithSMAA")
 #define ENABLE_RCAS 1
@@ -94,7 +94,7 @@ namespace
    constexpr int kBloomMips = 6;
    constexpr float kBloomSigmas[kBloomMips] = {1.5f, 2.f, 2.f, 2.f, 2.f, 1.f};
 
-   // The native bloom passes whose constants the Luma prefilter replays (Luma_Bloom_impl.hlsl), after the source
+   // The native bloom passes whose constants the Luma prefilter replays ("Luma_Bloom_impl.hlsl"), after the source
    // downsample below.
    constexpr uint32_t bloom_brightpass_pixel_shader = 0x12F9FD30; // rl_hdr_prep_08: vc0 c22 Bloom_curve_values, vc4 c1 Tint_color
    constexpr uint32_t bloom_combine_pixel_shader = 0x52563AB4;    // rl_hdr_prep_07: vc4 c1 Tint_color
@@ -190,8 +190,8 @@ namespace
       0x4608446A, // rl_motion_blur
    };
 
-   // Motion vectors for DLSS / FSR (the game renders none, see MotionVectorPatches.h): the main material pass draws every object with
-   // patched shaders that also write an extra target, the vertex shader's second run reading the object's previous frame vc2 / vc3.
+   // Motion vectors for the upscalers (the game renders none, see "MotionVectorPatches.h"): the main material pass draws every object
+   // with patched shaders that also write an extra target, the vertex shader's second run reading the object's previous frame vc2 / vc3.
 #if DEVELOPMENT
    bool g_mv_enable = false;
    int g_mv_debug_view = 0;          // Core's debug draw of 1 the motion vector target, 2 the reactive mask (see "OnPresent")
@@ -206,7 +206,7 @@ namespace
    uint32_t g_reactive_draws_last_frame = 0;
    uint32_t g_reactive_decal_skips_this_frame = 0; // Blended draws without a mask for their depth bias (decals, see "DrawWithJitter")
    uint32_t g_reactive_decal_skips_last_frame = 0;
-   uint32_t g_mv_flat_cameras_this_frame = 0; // Motion vector draws not taken as the camera, their projTM without a perspective (see "DrawWithJitter")
+   uint32_t g_mv_flat_cameras_this_frame = 0; // Motion vector draws not taken as the camera: their projTM has no perspective (see "DrawWithMotionVectors")
    uint32_t g_mv_flat_cameras_last_frame = 0;
    // A/B of the motion vector path's CPU and GPU savings (see "PatchedDraws::ObjectConstants", synced at present,
    // "mv_vertex_shader_read_sizes", "mv")
@@ -287,10 +287,10 @@ namespace
 #endif
    // SMAA's (and the snapshot's) textures go after this many frames without SMAA (and RCAS): the upscaler replaces it
    constexpr uint32_t smaa_idle_release_frames = 600;
-   // DLSS/FSR render scale (docs/SaintsRow4-DLSS-Upscaling-Research.md, method A; the game has none): while motion vectors run
-   // (DLSS/FSR, or MV Enable in development), the scene window's output sized viewports and scissors shrink to a top-left sub-rect of
-   // this scale, the scene's screen texture reads follow it ("IR_Pixel_Steps", "DrawSubRect"), DLSS/FSR upscale the sub-rect and the
-   // depths post reads are resampled to the full target. Development only: users get native resolution (DLAA and the like).
+   // The upscalers' render scale (method A of "docs/SaintsRow4-DLSS-Upscaling-Research.md"; the game has none), development only:
+   // users get native resolution. While an upscaler or "MV Enable" runs, the scene's output sized viewports and scissors shrink to a
+   // top-left sub-rect of this scale, the scene's screen texture reads follow it ("IR_Pixel_Steps", "DrawSubRect"), the upscaler
+   // upscales the sub-rect and the depths post reads are resampled to the full target.
    float g_render_scale = 1.f;
    constexpr float min_render_scale = 0.5f;
    // The scene's screen space quads (UVs over the full target) and their sub-rect versions ("Luma_SR4_SubRectQuad.hlsl")
@@ -329,11 +329,11 @@ namespace
 
    // XeGTAO over rl_ssao_singleframe_calculate (SSAO_Level 2/3). Its 4 draws (one AO channel each, into a half-res target:
    // r8g8b8a8_unorm, r16g16b16a16_float once Luma's format upgrade reaches it) become one XeGTAO run at the first draw (at the
-   // target's size, the depth's with DLSS/FSR, see "RunXeGTAO"), copied into the target (created without UAV bind); the native
+   // target's size, the depth's with an upscaler, see "RunXeGTAO"), copied into the target (created without UAV bind); the native
    // blur and apply stay. Level 1 (multiframe) stays native.
    constexpr uint32_t ssao_singleframe_calculate_pixel_shader = 0x624BF56D;
-   constexpr UINT gtao_knobs_cb_slot = 9;     // "register(b9)" in Luma_SR4_XeGTAO.hlsl; b11 is core DrawBloom's
-   constexpr UINT gtao_depth_mip_count = 5;   // XE_GTAO_DEPTH_MIP_LEVELS in Includes/XeGTAO.hlsl
+   constexpr UINT gtao_knobs_cb_slot = 9;     // "register(b9)" in "Luma_SR4_XeGTAO.hlsl"; b11 is Core "DrawBloom"'s
+   constexpr UINT gtao_depth_mip_count = 5;   // "XE_GTAO_DEPTH_MIP_LEVELS" in "Includes/XeGTAO.hlsl"
    float g_gtao_final_value_power = 2.2f;     // DEV/TEST calibration knobs, not persisted
    float g_gtao_radius_override = 0.f;        // > 0 overrides the shader's EFFECT_RADIUS (metres)
    float g_gtao_thin_occluder_override = 0.f; // > 0 overrides the shader's THIN_OCCLUDER_COMPENSATION
@@ -341,7 +341,7 @@ namespace
    float g_gtvbao_final_value_power = 1.6f;
 #if DEVELOPMENT
    int g_gtao_debug_view = 0; // 0=off 1=depth gradient 2=normals 3=AO x8 4=edges
-   // A/B of the DLSS/FSR mode (see "RunXeGTAO"): 0 = auto (with the upscaler), 1 = off, 2 = on
+   // A/B of the upscaler mode (see "RunXeGTAO"): 0 = auto (with an upscaler), 1 = off, 2 = on
    int g_gtao_noise_per_frame = 0;
    int g_gtao_single_denoise = 0;
    int g_gtao_full_res = 0;
@@ -551,7 +551,7 @@ struct SaintsRowIVGameDeviceData final : public GameDeviceData
    uint32_t gtao_width = 0;
    uint32_t gtao_height = 0;
    DXGI_FORMAT gtao_format = DXGI_FORMAT_UNKNOWN;
-   com_ptr<ID3D11Buffer> gtao_knobs_cb; // dynamic, rewritten every run (the noise index changes per frame with DLSS/FSR)
+   com_ptr<ID3D11Buffer> gtao_knobs_cb; // dynamic, rewritten every run (the noise index changes per frame with an upscaler)
 
    // Motion vectors: shaders patched on first use, by original hash (null on failure), and the target (sized like the scene; every
    // blend state writes it unblended, see "OnCreateBlendState")
@@ -1053,8 +1053,8 @@ class SaintsRowIV final : public Game
 
    // Render scale (see "g_render_scale"): a scene draw's output or half output sized viewport (the half res particle targets; not
    // the AO target's, see "ssao_target_pixel_shaders") shrinks to the top-left render sub-rect's share of it, its scissor with it, both
-   // left bound after the draw like the patched shaders; other viewports (shadows, reflections) stay. Its PS vc4 gets "IR_Pixel_Steps" rewritten from its next Map on (see
-   // "OnUnmapBufferRegion"). True if the draw has the scaled viewport.
+   // left bound after the draw like the patched shaders; other viewports (shadows, reflections) stay. Its PS vc4 gets "IR_Pixel_Steps"
+   // rewritten from its next Map on (see "OnUnmapBufferRegion"). True if the draw has the scaled viewport.
    static bool ScaleSceneViewport(ID3D11DeviceContext* native_device_context, DeviceData& device_data, const ShaderHashesList<OneShaderPerPipeline>& shader_hashes)
    {
       const float scale = GetSubRectScale(device_data);
@@ -1511,8 +1511,8 @@ class SaintsRowIV final : public Game
       {
          if (!game_device_data.mv_camera_valid)
          {
-            // The camera has a perspective (clip w, row 3, depends on position): a screen space draw's identity or orthographic projTM
-            // taken as it would feed the camera fill and FSR a wrong camera (Mass Effect LE, DLAA-From-Scratch-Lessons "The world
+            // The camera needs a perspective (clip w, row 3, depends on position): a screen space draw's identity or orthographic projTM
+            // would feed the camera fill and FSR a wrong camera (as in Mass Effect LE, see "DLAA-From-Scratch-Lessons.md", "The world
             // camera needs a perspective")
             const auto* const projection = reinterpret_cast<const float*>(object->data());
             if (std::abs(projection[12]) + std::abs(projection[13]) + std::abs(projection[14]) >= 0.5f)
@@ -1623,8 +1623,9 @@ class SaintsRowIV final : public Game
       return true;
    }
 
-   // DLSS / FSR on the jittered scene (the post scene, see "ResolveScene"; its render scale sub-rect, else all of it), the G-buffer
-   // depth and the motion vectors; the full size result goes back into the scene. False if it didn't draw (missing input, or the upscaler failed).
+   // The upscaler on the jittered scene (the post scene, see "ResolveScene"; its render scale sub-rect, else all of it), the G-buffer
+   // depth and the motion vectors; the full size result goes back into the scene. False if it didn't draw (missing input, or the
+   // upscaler failed).
    static bool DrawUpscaler(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, ID3D11Texture2D* scene, const D3D11_TEXTURE2D_DESC& scene_desc, ID3D11Resource* depth, uint32_t render_width, uint32_t render_height)
    {
       auto& game_device_data = GetGameDeviceData(device_data);
@@ -1691,7 +1692,7 @@ class SaintsRowIV final : public Game
       draw_data.jitter_y = game_device_data.mv_jitter[1];
       draw_data.reset = device_data.force_reset_sr;
       draw_data.output_recreated = game_device_data.sr_output_recreated;
-      // FSR needs one on every frame: 60 degrees when projTM gave none (as SR3R)
+      // FSR needs one on every frame: 60 degrees when projTM gave none (as in Saints Row: The Third Remastered)
       draw_data.vert_fov = float(camera.vert_fov > 0.0 ? camera.vert_fov : (60.0 * M_PI / 180.0));
       if (camera.near_plane > 0.0)
       {
@@ -1712,8 +1713,8 @@ class SaintsRowIV final : public Game
    }
 
    // The scene post reads, before its first pass (immediate context): that pass's t0 (the material target's copy, with the forward
-   // draws) upscaled by DLSS / FSR ("DrawUpscaler"); under the render scale's sub-rect without it (the upscaler skipped this frame, or
-   // "MV Enable" without one), stretched over the target instead. Then the depths post reads, resampled over the target.
+   // draws) upscaled ("DrawUpscaler"); under the render scale's sub-rect without the upscaler (skipped this frame, or "MV Enable"
+   // without one), stretched over the target instead. Then the depths post reads, resampled over the target.
    static void ResolveScene(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data)
    {
       auto& game_device_data = GetGameDeviceData(device_data);
@@ -2106,7 +2107,7 @@ public:
       return new_code;
    }
 
-   // The patched variant is swapped in per draw (OnDrawOrDispatch), only where it is safe.
+   // The patched variant is swapped in per draw ("OnDrawOrDispatch"), only where it is safe.
    bool OnBindPatchedShader(DeviceData& device_data, uint32_t shader_hash, reshade::api::pipeline_subobject_type type) override
    {
       return false;
@@ -2202,7 +2203,6 @@ public:
       if (smaa && !HasSMAAShaders(device_data))
          return DrawOrDispatchOverrideType::None;
 
-      // The scratch textures: canvas sized, single mip
       D3D11_TEXTURE2D_DESC desc = canvas_desc;
       desc.MipLevels = 1;
       desc.Usage = D3D11_USAGE_DEFAULT;
@@ -2374,7 +2374,7 @@ public:
       return DrawOrDispatchOverrideType::Replaced;
    }
 
-   // XeGTAO in place of the first singleframe calculate draw: prefilter, main pass and denoise (two passes, one under DLSS/FSR) on
+   // XeGTAO in place of the first singleframe calculate draw: prefilter, main pass and denoise (two passes, one with an upscaler) on
    // the draw's own inputs (t14 depth, t13 normals, vc0 at b0 for this frame's projection), then a copy into its render target.
    // Returns false, and the native draw runs, when an input, a shader or the scratch is missing.
    bool RunXeGTAO(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data)
@@ -2415,8 +2415,8 @@ public:
       const uint32_t input_scale = (depth_size.x + width / 2) / width;
       if (input_scale == 0 || (depth_size.y + height / 2) / height != input_scale || normals_size.x != depth_size.x || normals_size.y != depth_size.y)
          return false;
-      // DLSS/FSR accumulate the lit scene the AO multiplies into: cycle the noise and denoise once (Intel's XeGTAO.h with TAA);
-      // without them a moving pattern would boil, so it stays frozen and denoises twice. Full resolution mode (with DLSS/FSR only,
+      // The upscaler accumulates the lit scene the AO multiplies into: cycle the noise and denoise once (Intel's "XeGTAO.h" with TAA);
+      // without it a moving pattern would boil, so it stays frozen and denoises twice. Full resolution mode (with an upscaler only,
       // +0.55 ms at 4K with DLSS K in the "Performance Test" sweep): every pass at the depth's size, averaged into the target at the end
       // ("downsample_cs"). At half res the upscaler's jitter flips a target pixel's one depth texel between grass blades and the
       // ground: the AO boils.
@@ -2753,7 +2753,7 @@ public:
       }
       if (std::ranges::contains(tonemap_pixel_shaders, pixel_shader_hash, &std::pair<uint32_t, const char*>::first))
       {
-         // A 3D scene was composited this frame: Core then shows whether DLSS/FSR ran (the tick next to "Super Resolution"). No
+         // A 3D scene was composited this frame: Core then shows whether the upscaler ran (the tick next to "Super Resolution"). No
          // UI separation, UI shader replacements or UI background tonemap here, so nothing else reads it.
          device_data.has_drawn_main_post_processing = true;
          set_distortion_map_share();
@@ -2766,7 +2766,7 @@ public:
 
          // Luma bloom from the final's own scene input (t0), bound over the game's Final_bloom (t6). The native chain
          // still runs and is simply not read. The prefilter replays the native brightpass and combine on their own
-         // constants (copies bound at b0/b4/b5/b6; DrawBloom itself binds only b11). The state stack gives the final back
+         // constants (copies bound at b0/b4/b5/b6; "DrawBloom" itself binds only b11). The state stack gives the final back
          // its cbuffers, RT and SRVs.
          if (g_luma_bloom_enable && pixel_shader_hash != tonemap_no_post_pixel_shader && game_device_data.bloom_source_downsample_vc4_cb && game_device_data.bloom_brightpass_vc0_cb && game_device_data.bloom_brightpass_vc4_cb && game_device_data.bloom_combine_vc4_cb)
          {
@@ -3056,7 +3056,7 @@ public:
       native_shaders_definitions.emplace(CompileTimeStringHash("SR4 Additive Limit PS"), ShaderDefinition{"Luma_SR4_BlendLimit", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "additive_limit_ps"});
       native_shaders_definitions.emplace(CompileTimeStringHash("SR4 Subtractive Limit PS"), ShaderDefinition{"Luma_SR4_BlendLimit", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "subtractive_limit_ps"});
 
-      // XeGTAO passes (Luma_SR4_XeGTAO.hlsl); the two denoisers differ only by XE_GTAO_FINAL_APPLY.
+      // XeGTAO passes ("Luma_SR4_XeGTAO.hlsl"); the two denoisers differ only by "XE_GTAO_FINAL_APPLY".
       native_shaders_definitions.emplace(CompileTimeStringHash("SR4 XeGTAO Prefilter Depths CS"), ShaderDefinition{"Luma_SR4_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "prefilter_depths16x16_cs"});
       native_shaders_definitions.emplace(CompileTimeStringHash("SR4 XeGTAO Main Pass CS"), ShaderDefinition{"Luma_SR4_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "main_pass_cs"});
       native_shaders_definitions.emplace(CompileTimeStringHash("SR4 GT-VBAO Main Pass CS"), ShaderDefinition{"Luma_SR4_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "gtvbao_main_pass_cs"});
@@ -3339,7 +3339,7 @@ public:
       if (!g_gtao_enable && game_device_data.gtao_width != 0)
          game_device_data.ReleaseGTAOScratch();
 #if DEVELOPMENT
-      // "Performance Test" (see its tooltip): closes this frame's timestamp set, reads back the finished ones, opens the next frame's
+      // "Performance Test" (see its tooltip)
       game_device_data.perf_timestamps.Close(native_device_context.get());
       if (Perf::g_test != 0)
       {
@@ -3574,7 +3574,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
       // display.ini "Fullscreen = true" is exclusive fullscreen; Core blocks FSE, this makes the window borderless instead.
       force_borderless = true;
-      enable_samplers_upgrade = true; // For the DLSS / FSR mip bias (see "OnPresent")
+      enable_samplers_upgrade = true; // For the upscaler's mip bias (see "OnPresent")
 
       swapchain_format_upgrade_type = TextureFormatUpgradesType::AllowedEnabled;
       swapchain_upgrade_type = SwapchainUpgradeType::scRGB;

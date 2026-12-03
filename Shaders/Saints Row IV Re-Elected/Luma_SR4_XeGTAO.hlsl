@@ -1,8 +1,8 @@
 // XeGTAO adapted for Saints Row IV (native D3D11): replaces the game's singleframe SSAO.
 // Source: https://github.com/GameTechDev/XeGTAO
 //
-// Game specifics (Saints Row: The Third DevKit SSAO snapshots and DEV vc0 readout; Saints Row IV ships the same calculate,
-// blur and apply shaders byte-for-byte):
+// Game specifics, from Saints Row: The Third DevKit SSAO snapshots and a Development vc0 readout (Saints Row IV ships the same
+// calculate, blur and apply shaders byte-for-byte):
 // - Only rl_ssao_singleframe_calculate (PS 0x624BF56D, SSAO_Level 2/3) is replaced: the first of its 4 draws (one RGBA
 //   channel each) runs the passes below into a scratch of the half-res target's size, CopyResource'd into the game's target
 //   (r8g8b8a8_unorm, r16g16b16a16_float once Luma upgrades it), and the other 3 are skipped. Its blur (level 3) and
@@ -16,10 +16,10 @@
 // - Noise: frozen at 0 without an upscaler (a frame index would make the pattern boil), denoise runs twice. With DLSS/FSR
 //   (they accumulate the lit scene the AO multiplies into) it cycles frame % 64 and denoise runs once, as Intel's XeGTAO.h
 //   advises with TAA (NoiseIndexRT, set by main.cpp).
-// - Full resolution mode (the default with DLSS/FSR, main.cpp "RunXeGTAO"): every pass runs at the depth's size (DepthInputScaleRT 1)
-//   and downsample_cs averages each target pixel's block into the target (forced under the render scale: it stretches the scene's
-//   share over the whole target). At half res the upscaler's jitter flips a target pixel's one
-//   depth texel between a grass blade and the ground, and the AO boils.
+// - Full resolution mode (the default with DLSS/FSR, main.cpp "RunXeGTAO"): every pass runs at the depth's size
+//   (DepthInputScaleRT 1) and "downsample_cs" averages each target pixel's block into the target. It's forced under the render
+//   scale, where "downsample_cs" also stretches the scene's share over the whole target. At half res the upscaler's jitter flips
+//   a target pixel's one depth texel between a grass blade and the ground, and the AO boils.
 
 // --- Game constant buffer: the SSAO calculate's vc0 (main.cpp binds it at CS b0) ---
 
