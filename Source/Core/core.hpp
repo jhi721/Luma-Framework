@@ -12027,7 +12027,7 @@ namespace
    // change of "texture_mip_lod_bias_offset" a sampler that stayed bound keeps the previous bias until the game rebinds it, which a game
    // or wrapper skipping redundant binds may never do (The Witcher 2 under dgVoodoo: the scene kept the shadow pass's unbiased samplers).
    // Swaps every stage's bound samplers for the current bias's variants. Expects "s_mutex_samplers" to be locked exclusively.
-   void RebindUpgradedSamplers(ID3D11DeviceContext* native_device_context, DeviceData& device_data)
+   void RebindUpgradedSamplers(ID3D11DeviceContext* native_device_context, DeviceData& device_data, CommandListData& cmd_list_data)
    {
       using GetSamplers = void (STDMETHODCALLTYPE ID3D11DeviceContext::*)(UINT, UINT, ID3D11SamplerState**);
       using SetSamplers = void (STDMETHODCALLTYPE ID3D11DeviceContext::*)(UINT, UINT, ID3D11SamplerState* const*);
@@ -12040,13 +12040,17 @@ namespace
          {&ID3D11DeviceContext::CSGetSamplers, &ID3D11DeviceContext::CSSetSamplers},
       };
       const float bias = device_data.texture_mip_lod_bias_offset;
-      for (const auto& [get_samplers, set_samplers] : stages)
+      for (size_t stage = 0; stage < std::size(stages); stage++)
       {
+         const auto& [get_samplers, set_samplers] = stages[stage];
          ID3D11SamplerState* samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
          (native_device_context->*get_samplers)(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers);
+         // The game's samplers whose variants end up bound, by slot (see "upgraded_sampler_originals")
+         ID3D11SamplerState* variant_originals[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
          bool swapped = false;
-         for (ID3D11SamplerState*& sampler : samplers)
+         for (size_t slot = 0; slot < std::size(samplers); slot++)
          {
+            ID3D11SamplerState*& sampler = samplers[slot];
             if (!sampler)
                continue;
             // The game's sampler: the bound one, or the one whose variant is bound
@@ -12069,6 +12073,10 @@ namespace
             }
             // No variant: a sampler Core doesn't upgrade, the game's own
             ID3D11SamplerState* const replacement = (variant->second ? variant->second.get() : reinterpret_cast<ID3D11SamplerState*>(original_handle));
+            if (variant->second)
+            {
+               variant_originals[slot] = reinterpret_cast<ID3D11SamplerState*>(original_handle);
+            }
             if (replacement != sampler)
             {
                sampler->Release();
@@ -12080,6 +12088,15 @@ namespace
          if (swapped)
          {
             (native_device_context->*set_samplers)(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers);
+         }
+         // Only ever take references here: the caller holds "s_mutex_samplers", and dropping the last one runs "OnDestroySampler()".
+         // A slot that went back to the game's own sampler keeps its reference until its next bind.
+         for (size_t slot = 0; slot < std::size(variant_originals); slot++)
+         {
+            if (variant_originals[slot] && cmd_list_data.upgraded_sampler_originals[stage][slot].get() != variant_originals[slot])
+            {
+               cmd_list_data.upgraded_sampler_originals[stage][slot].reset(variant_originals[slot]);
+            }
          }
          for (ID3D11SamplerState* sampler : samplers)
          {
@@ -12107,7 +12124,7 @@ namespace
 #if DX11
       if (cmd_list_data && enable_samplers_upgrade && !ignore_upgraded_samplers)
       {
-         RebindUpgradedSamplers(native_device_context, device_data);
+         RebindUpgradedSamplers(native_device_context, device_data, *cmd_list_data);
          cmd_list_data->applied_texture_mip_lod_bias_offset = bias;
       }
 #endif
@@ -12137,7 +12154,7 @@ namespace
       if (enable_samplers_upgrade && !ignore_upgraded_samplers && cmd_list_data.applied_texture_mip_lod_bias_offset != device_data.texture_mip_lod_bias_offset)
       {
          const std::unique_lock lock(s_mutex_samplers);
-         RebindUpgradedSamplers(native_device_context, device_data);
+         RebindUpgradedSamplers(native_device_context, device_data, cmd_list_data);
          cmd_list_data.applied_texture_mip_lod_bias_offset = device_data.texture_mip_lod_bias_offset;
       }
 
@@ -15237,6 +15254,19 @@ namespace
          if (any_modified)
          {
             cmd_list->push_descriptors(stages, layout, layout_param, custom_update);
+         }
+         // Hold the game's samplers our variants replaced, as their binding would have (see "upgraded_sampler_originals"). Outside the
+         // lock: dropping the last reference to one runs "OnDestroySampler()".
+         shared_lock_samplers.unlock();
+         const uint32_t stage_bits = uint32_t(stages);
+         if (std::has_single_bit(stage_bits) && std::countr_zero(stage_bits) < 6 && update.binding + update.count <= D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT)
+         {
+            auto& originals = cmd_list->get_private_data<CommandListData>()->upgraded_sampler_originals[std::countr_zero(stage_bits)];
+            for (uint32_t i = 0; i < update.count; i++)
+            {
+               const uint64_t original = static_cast<const reshade::api::sampler*>(update.descriptors)[i].handle;
+               originals[update.binding + i].reset(replaced_samplers[i].handle != original ? reinterpret_cast<ID3D11SamplerState*>(original) : nullptr);
+            }
          }
          break;
       }

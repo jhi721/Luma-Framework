@@ -426,6 +426,12 @@ struct __declspec(uuid("90d9d05b-fdf5-44ee-8650-3bfd0810667a")) CommandListData
    bool is_primary = false; // Immediate/Primary (as opposed to Async/Secondary/Deferred)
    // The "texture_mip_lod_bias_offset" this context's bound samplers were last swapped for ("RebindUpgradedSamplers")
    float applied_texture_mip_lod_bias_offset = 0.f;
+#if DX11
+   // The game's samplers whose upgraded variants are bound, by stage ("shader_stage" bit index: VS, HS, DS, GS, PS, CS) and slot.
+   // D3D11 keeps a reference to every bound state object, and once we bind a variant nothing holds the game's one: renderers that
+   // rely on a bound sampler staying alive (dgVoodoo's per-slot sampler cache) free it and read it after.
+   com_ptr<ID3D11SamplerState> upgraded_sampler_originals[6][D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
+#endif
 
    CB::LumaInstanceDataPadded cb_luma_instance_data = {};
    // Always start from dirty given that deferred command lists inherit the cbuffers data from the immediate ones, but we don't know when they will get joined, so we always need to assume the data was dirty and needs to be re-set from scratch
