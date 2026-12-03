@@ -3,12 +3,12 @@
 // SMAA ULTRA + colour edge detection, copied from ME1 2007 (same dgVoodoo stack). Runs where the game's FXAA 3 pass
 // 0x243EAC75 would (its input canvas to its render target), or in place on the uber's canvas before the HUD when FXAA
 // doesn't draw (in-game AA off, menus); Display Composition runs after. Edges are detected on the GAMMA canvas, the
-// neighborhood blend runs in linear light ("Luma_ME3_SMAALinearize.hlsl") and re-encodes. The predication mask comes
-// from "Luma_ME3_DepthExtract.hlsl".
+// neighborhood blend filters the same canvas in linear light and re-encodes. The predication mask comes from
+// "Luma_ME3_DepthExtract.hlsl".
 
 // "SMAA_T2X" 1 is ME2's SMAA T2x (main.cpp's "ME3 SMAA T2x" passes, on the upscalers' motion vectors). The scene jitters by
 // a quarter pixel diagonally in two phases. The blending weights take the phase's area texture subsamples, the
-// neighborhood blend reads the same linear copy as 1x and writes linear light with the velocity length in alpha, and the
+// neighborhood blend reads the gamma canvas as 1x and writes linear light with the velocity length in alpha, and the
 // resolve blends it with the previous frame reprojected by the motion vectors. The output hook below runs at the resolve.
 #ifndef SMAA_T2X
 #define SMAA_T2X 0
@@ -42,8 +42,9 @@ cbuffer SmaaMetricsCB : register(b1)
 
 // SMAAEdgeDetection: tex0 is the gamma encoded graded canvas, tex1 the predication edge-ness in [0,1] (a null texture
 // reads 0, with a scale of 1 for the plain ULTRA threshold).
-// SMAANeighborhoodBlending: tex0 is the linear copy, tex1 the blend weights. The output is encoded back to the canvas'
-// gamma (with T2x at the resolve, whose RGB only write keeps the canvas' alpha).
+// SMAANeighborhoodBlending: tex0 is the same gamma canvas, filtered in linear light, tex1 the blend weights. The output is
+// encoded back to the canvas' gamma (with T2x at the resolve, whose RGB only write keeps the canvas' alpha).
+#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR         1
 #define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.rgb = linear_to_gamma(color.rgb, GCT_MIRROR);
 // The predication signal is a one-sided edge-ness, and morphological edge suppression replaces the local contrast
 // adaptation (see "SMAA.hlsl"). main.cpp also sets "SMAA_SMOOTH_U_SHAPES" 0.

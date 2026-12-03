@@ -324,12 +324,6 @@ struct MassEffect3GameDeviceData final : public GameDeviceData
    uint32_t smaa_idle_frames = 0; // Presents since SMAA last ran
    // Metrics CB (b1, "CB::SmaaMetrics"), written every SMAA frame (T2x's phase changes per frame).
    com_ptr<ID3D11Buffer> cb_smaa_metrics;
-   // Linear-light decode of the input, for the neighborhood blend. The gamma input itself is read in place: with FXAA the source
-   // (its t0) and the destination (its render target) are different canvases; without it the source is "tex_input".
-   ComPtr<ID3D11Texture2D> tex_input_linear;
-   ComPtr<ID3D11UnorderedAccessView> uav_input_linear;
-   ComPtr<ID3D11ShaderResourceView> srv_input_linear;
-
    // Predication: srv_scene's depth turned into an edge-ness mask by the depth-extract CS.
    com_ptr<ID3D11Buffer> cb_pred;
    ComPtr<ID3D11Texture2D> tex_pred;
@@ -369,9 +363,6 @@ struct MassEffect3GameDeviceData final : public GameDeviceData
    // Turning the feature off gives the address space back (32-bit process).
    void ReleaseSMAAScratch()
    {
-      uav_input_linear.reset();
-      srv_input_linear.reset();
-      tex_input_linear.reset();
       ReleasePredicationScratch();
       ReleaseSharpenScratch();
    }
@@ -810,8 +801,8 @@ class MassEffect3Game final : public Game
       return SUCCEEDED(device->CreateTexture2D(&td, nullptr, out->put()));
    }
 
-   // SMAA (ME1 chain): gamma input (FXAA's t0, or the canvas' snapshot) -> linear decode -> [predication] -> DrawSMAA (with T2x
-   // its resolve too) -> [RCAS] -> "canvas_rtv" (FXAA's render target, or the canvas itself). False when anything is not ready
+   // SMAA (ME1 chain): gamma input (FXAA's t0, or the canvas' snapshot) -> [predication] -> DrawSMAA (its blend decodes the input
+   // to linear itself, see "Luma_SMAA_impl.hlsl"; with T2x its resolve too) -> [RCAS] -> "canvas_rtv" (FXAA's render target, or the canvas itself). False when anything is not ready
    // (nothing drawn), so the caller lets the game's FXAA run instead.
    bool RunSMAA(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, MassEffect3GameDeviceData& gd, ID3D11ShaderResourceView* input_srv, ID3D11RenderTargetView* canvas_rtv)
    {
@@ -823,8 +814,7 @@ class MassEffect3Game final : public Game
          return false;
 
       // The shaders may not be compiled yet (async loading, or a live reload in development).
-      auto* linearize_cs = FindShader(device_data.native_compute_shaders, CompileTimeStringHash("ME3 SMAA Linearize CS"));
-      if (linearize_cs == nullptr || !HasSMAAShaders(device_data))
+      if (!HasSMAAShaders(device_data))
          return false;
 
       // Resolution change: drop every size-bound resource of ours (DrawSMAA's intermediates follow the size themselves).
@@ -905,31 +895,6 @@ class MassEffect3Game final : public Game
             do_sharpen = false; // allocation failed: fall back to the un-sharpened chain rather than dropping SMAA
       }
 
-      if (!gd.uav_input_linear || !gd.srv_input_linear)
-      {
-         gd.uav_input_linear.reset();
-         gd.srv_input_linear.reset();
-         if (CreateDefaultTex(native_device, w, h, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, std::addressof(gd.tex_input_linear), DXGI_FORMAT_R16G16B16A16_FLOAT))
-         {
-            native_device->CreateUnorderedAccessView(gd.tex_input_linear.get(), nullptr, gd.uav_input_linear.put());
-            native_device->CreateShaderResourceView(gd.tex_input_linear.get(), nullptr, gd.srv_input_linear.put());
-         }
-      }
-      if (!gd.uav_input_linear || !gd.srv_input_linear)
-         return false;
-
-      // Linear-light decode of the input for the neighborhood blend ("Luma_ME3_SMAALinearize.hlsl").
-      {
-         DrawStateStack<DrawStateStackType::Compute> linearize_state;
-         linearize_state.Cache(native_device_context, device_data.uav_max_count);
-         ID3D11UnorderedAccessView* lin_uav = gd.uav_input_linear.get();
-         native_device_context->CSSetUnorderedAccessViews(0, 1, &lin_uav, nullptr);
-         native_device_context->CSSetShaderResources(0, 1, &input_srv);
-         native_device_context->CSSetShader(linearize_cs, nullptr, 0);
-         native_device_context->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
-         linearize_state.Restore(native_device_context);
-      }
-
       // The scene's device Z to view depth to plane-deviation edge-ness (R16F), see "Luma_ME3_DepthExtract.hlsl".
       if (pred_ok)
       {
@@ -957,7 +922,7 @@ class MassEffect3Game final : public Game
 
       ID3D11RenderTargetView* const output_rtv = (do_sharpen ? gd.tex_smaa_out_rtv.get() : canvas_rtv);
       const SMAAT2xPasses t2x_passes = {.blending_weight_calculation_ps = t2x_weight_ps, .neighborhood_blending_ps = t2x_blend_ps, .velocity = gd.mv.srv.get()};
-      DrawSMAA(native_device, native_device_context, device_data, (t2x ? gd.t2x_frames.rtvs[frame_index & 1].get() : output_rtv), gd.srv_input_linear.get(), input_srv,
+      DrawSMAA(native_device, native_device_context, device_data, (t2x ? gd.t2x_frames.rtvs[frame_index & 1].get() : output_rtv), input_srv, input_srv,
          (pred_ok ? gd.srv_pred.get() : nullptr) /*predication signal*/, nullptr /*metrics, bound above*/, (t2x ? &t2x_passes : nullptr));
 
       if (t2x)
@@ -1061,7 +1026,6 @@ public:
                                &g_smaa_predication }});
       Mcp::RegisterValues({{"smaa_pred_tolerance", &g_smaa_pred_tolerance, 0.002f, 0.2f}, {"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.input", tex_input),
-         MCP_GAME_TEXTURE("smaa.input_linear", tex_input_linear),
          MCP_GAME_TEXTURE("smaa.pred_mask", tex_pred),
          MCP_GAME_TEXTURE("smaa.output", tex_smaa_out),
          MCP_GAME_TEXTURE("smaa.t2x_frame0", t2x_frames.textures[0]),
@@ -1103,10 +1067,8 @@ public:
       SetEvents(true);
 
 #if ENABLE_SMAA
-      // Core auto-registers the 6 SMAA passes and RCAS (ENABLE_RCAS). Ours: the linear decode its blend reads, and the
-      // predication CS turning the scene's depth into R16F edge-ness.
-      native_shaders_definitions.emplace(CompileTimeStringHash("ME3 SMAA Linearize CS"),
-         ShaderDefinition("Luma_ME3_SMAALinearize", reshade::api::pipeline_subobject_type::compute_shader));
+      // Core auto-registers the 6 SMAA passes and RCAS (ENABLE_RCAS). Ours: the predication CS turning the scene's depth into R16F
+      // edge-ness.
       native_shaders_definitions.emplace(CompileTimeStringHash("ME3 Depth Extract CS"),
          ShaderDefinition("Luma_ME3_DepthExtract", reshade::api::pipeline_subobject_type::compute_shader));
       // SMAA T2x's own passes ("SMAA_T2X" in "Luma_SMAA_impl.hlsl"). The edge detection and the vertex shaders are 1x's.
@@ -1780,7 +1742,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       // Two HDR-clipping families, upgraded indirectly: changing a dgVoodoo resource's creation format black-screens the
       // game (ME1/ME2/MEA). Measured formats: the three 4K canvases (uber target, FXAA input, final canvas) are
       // r8g8b8a8_typeless, the DoF/bloom gather r16g16b16a16_typeless viewed unorm. The 4K 8-bit velocity buffer
-      // matches the first rule too; harmless, but it costs address space in this 32-bit process.
+      // has the canvases' description, so it gets a mirror too: harmless (its writers stay in the unit circle), and only
+      // VRAM, as DEFAULT textures take no address space.
       texture_format_upgrades_type = TextureFormatUpgradesType::AllowedEnabled;
       enable_indirect_texture_format_upgrades = true;
       enable_chain_indirect_texture_format_upgrades = ChainTextureFormatUpgradesType::DirectDependencies;
