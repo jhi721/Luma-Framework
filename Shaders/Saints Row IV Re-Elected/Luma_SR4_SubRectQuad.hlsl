@@ -1,9 +1,9 @@
 // Render scale: the scene's screen space quads drawn into the render sub-rect (see "g_render_scale" in main.cpp), in place of
 // the game's VS: deferred lights (0x0FFC4B94, 0x086E02B3), the full screen quad (0x58DBDDA3: rl_restore_depth, the particle depth
-// downsample, the SSAO blur) and the SSAO apply (0x9669662B), in output and half output sized targets. Their UVs (0..1 over the
-// full target) are scaled to the sub-rect; positions stay NDC from the vertex buffer. Same signatures as the game's VS, so its
-// input layouts and pixel shaders still fit. The quads whose pixel shader rebuilds NDC from the UV (the SSAO calculates,
-// rl_rao_calculate) keep the game's VS and get that shader patched instead (main.cpp "sub_rect_quad_ndc_pixel_shaders").
+// downsample) and the SSAO apply (0x9669662B), in output and half output sized targets. Their UVs (0..1 over the full target) are
+// scaled to the sub-rect; positions stay NDC from the vertex buffer. Same signatures as the game's VS, so its input layouts and pixel
+// shaders still fit. The draws into the AO target (the SSAO calculates and blurs, rl_rao_calculate) keep the game's VS and viewport
+// and get their pixel shader patched instead (main.cpp "sub_rect_quad_ndc_pixel_shaders", "ssao_target_pixel_shaders").
 // Also the scene depth and colour resampled over the full target for post.
 
 #include "../Includes/AreaStretch.hlsl"
@@ -25,7 +25,8 @@ void quad_vs(float3 position : POSITION0, float2 uv : TEXCOORD0, out float4 o_po
    o_uv = uv * uv_scale;
 }
 
-// The SSAO apply: the screen UV (xy) and the SSAO target's UV (zw, "ssao_uv_scale_offset"), both from the sub-rect's screen UV
+// The SSAO apply: the sub-rect's screen UV (xy) and the SSAO target's UV (zw, "ssao_uv_scale_offset") from the unscaled one: the AO
+// fills the whole target at every render scale (main.cpp "ssao_target_pixel_shaders")
 cbuffer SSAO : register(b0)
 {
    float4 ssao_uv_scale_offset;
@@ -34,8 +35,7 @@ cbuffer SSAO : register(b0)
 void ssao_vs(float3 position : POSITION0, float2 uv : TEXCOORD0, out float4 o_position : SV_Position, out float4 o_uv : TEXCOORD0)
 {
    o_position = float4(position, 1.0);
-   const float2 scene_uv = uv * uv_scale;
-   o_uv = float4(scene_uv, scene_uv * ssao_uv_scale_offset.xy + ssao_uv_scale_offset.zw);
+   o_uv = float4(uv * uv_scale, uv * ssao_uv_scale_offset.xy + ssao_uv_scale_offset.zw);
 }
 
 // The view ray through the quad's NDC (z unused), divided by its z too in 0x0FFC4B94 (LIGHT_VIEW_RAY_UNIT_Z)

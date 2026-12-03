@@ -17,7 +17,8 @@
 //   (they accumulate the lit scene the AO multiplies into) it cycles frame % 64 and denoise runs once, as Intel's XeGTAO.h
 //   advises with TAA (NoiseIndexRT, set by main.cpp).
 // - Full resolution mode (the default with DLSS/FSR, main.cpp "RunXeGTAO"): every pass runs at the depth's size (DepthInputScaleRT 1)
-//   and downsample_cs averages each target pixel's block into the target. At half res the upscaler's jitter flips a target pixel's one
+//   and downsample_cs averages each target pixel's block into the target (forced under the render scale: it stretches the scene's
+//   share over the whole target). At half res the upscaler's jitter flips a target pixel's one
 //   depth texel between a grass blade and the ground, and the AO boils.
 
 // --- Game constant buffer: the SSAO calculate's vc0 (main.cpp binds it at CS b0) ---
@@ -37,7 +38,7 @@ cbuffer LumaGTAO : register(b9)
    float DebugViewRT;                // DEVELOPMENT debug view (legend in Includes/XeGTAO.hlsl)
    float2 ViewportPixelSizeRT;       // 1 / working resolution (the target's, or the depth's in full resolution mode)
    float NoiseIndexRT;               // frame % 64 with DLSS/FSR, 0 otherwise (see the header)
-   float DownsampleScaleRT;          // full resolution mode: working pixels per target pixel, averaged by downsample_cs (see the header)
+   float DownsampleScaleRT;          // full resolution mode: working pixels per target pixel, resampled by downsample_cs (see the header)
    float2 SubRectScaleRT;            // Render scale: the scene's share of the target (1 = the whole target), see main.cpp "g_render_scale"
    float ThinOccluderCompensationRT; // > 0 overrides THIN_OCCLUDER_COMPENSATION
    float PaddingRT2;
@@ -99,31 +100,35 @@ float3 XeGTAO_LoadViewspaceNormal(uint2 pixCoord)
 #include "../Includes/GTVBAO.hlsl"
 
 #if XE_GTAO_FINAL_APPLY
-// Full resolution mode: tex0 = the denoised full-res AO term; the mean AO amount of each target pixel's block, as the final denoise
-// writes it (debug views: the raw value, as it passes them).
+// Full resolution mode: tex0 = the denoised full-res AO term; each target pixel takes the bilinear AO amount at its centre in the
+// working texture, as the final denoise writes it (debug views: the raw value, as it passes them). Without a render scale the centre
+// sits on the corner of the pixel's 2x2 block: the block's mean. Under the render scale the AO covers the scene's share only (main.cpp
+// "ao_width") and is stretched over the whole target (main.cpp "ssao_target_pixel_shaders"). The taps are blended after the encode
+// (it saturates) and clamped to the share (stale past it), hence Load rather than a linear sampler.
 [numthreads(8, 8, 1)] void downsample_cs(uint2 dtid : SV_DispatchThreadID) {
-   const uint scale = uint(DownsampleScaleRT);
    uint2 size;
    tex0.GetDimensions(size.x, size.y);
-   // Render scale: the AO covers the scene's share only (main.cpp "ao_width"); past it, its edge, as the texture's clamp at full scale
-   // (the game's bilinear apply and its blur read past the share's edge)
    const uint2 last = min(size, uint2(ceil(float2(size) * SubRectScaleRT))) - 1;
+   const float2 position = max((float2(dtid) + 0.5) * DownsampleScaleRT * SubRectScaleRT - 0.5, 0.0);
+   const uint2 base = uint2(position);
+   const float2 weight = position - float2(base);
    float sum = 0.0;
-   for (uint y = 0; y < scale; y++)
+   for (uint y = 0; y < 2; y++)
    {
-      for (uint x = 0; x < scale; x++)
+      for (uint x = 0; x < 2; x++)
       {
-         const float v = tex0.Load(int3(min(dtid * scale + uint2(x, y), last), 0)).x;
+         const float v = tex0.Load(int3(min(base + uint2(x, y), last), 0)).x;
+         const float tap_weight = (x ? weight.x : 1.0 - weight.x) * (y ? weight.y : 1.0 - weight.y);
 #if DEVELOPMENT
          if (DebugViewRT > 0.5)
          {
-            sum += XE_GTAO_ENCODE_FINAL((DebugViewRT >= 2.5 && DebugViewRT < 3.5) ? XeGTAO_DebugAmplifyAO(v) : v);
+            sum += tap_weight * XE_GTAO_ENCODE_FINAL((DebugViewRT >= 2.5 && DebugViewRT < 3.5) ? XeGTAO_DebugAmplifyAO(v) : v);
             continue;
          }
 #endif
-         sum += XE_GTAO_ENCODE_FINAL(saturate(v * XE_GTAO_OCCLUSION_TERM_SCALE));
+         sum += tap_weight * XE_GTAO_ENCODE_FINAL(saturate(v * XE_GTAO_OCCLUSION_TERM_SCALE));
       }
    }
-   final_output[dtid] = sum / float(scale * scale);
+   final_output[dtid] = sum;
 }
 #endif

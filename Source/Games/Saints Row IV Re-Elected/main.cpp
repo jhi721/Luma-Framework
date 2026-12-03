@@ -206,6 +206,8 @@ namespace
    uint32_t g_reactive_draws_last_frame = 0;
    uint32_t g_reactive_decal_skips_this_frame = 0; // Blended draws without a mask for their depth bias (decals, see "DrawWithJitter")
    uint32_t g_reactive_decal_skips_last_frame = 0;
+   uint32_t g_mv_flat_cameras_this_frame = 0; // Motion vector draws not taken as the camera, their projTM without a perspective (see "DrawWithJitter")
+   uint32_t g_mv_flat_cameras_last_frame = 0;
    // A/B of the motion vector path's CPU and GPU savings (see "PatchedDraws::ObjectConstants", synced at present,
    // "mv_vertex_shader_read_sizes", "mv")
    bool g_mv_buffer_filter = true;
@@ -288,14 +290,14 @@ namespace
    // DLSS/FSR render scale (docs/SaintsRow4-DLSS-Upscaling-Research.md, method A; the game has none): while motion vectors run
    // (DLSS/FSR, or MV Enable in development), the scene window's output sized viewports and scissors shrink to a top-left sub-rect of
    // this scale, the scene's screen texture reads follow it ("IR_Pixel_Steps", "DrawSubRect"), DLSS/FSR upscale the sub-rect and the
-   // depths post reads are resampled to the full target.
+   // depths post reads are resampled to the full target. Development only: users get native resolution (DLAA and the like).
    float g_render_scale = 1.f;
    constexpr float min_render_scale = 0.5f;
    // The scene's screen space quads (UVs over the full target) and their sub-rect versions ("Luma_SR4_SubRectQuad.hlsl")
    constexpr std::pair<uint32_t, uint32_t> sub_rect_quad_vertex_shaders[] = {
       {0x0FFC4B94, CompileTimeStringHash("SR4 Sub Rect Light Unit Z VS")}, // Deferred lights
       {0x086E02B3, CompileTimeStringHash("SR4 Sub Rect Light VS")},
-      {0x58DBDDA3, CompileTimeStringHash("SR4 Sub Rect Quad VS")}, // Full screen: rl_restore_depth, the particle depth downsample, the SSAO blur (also post)
+      {0x58DBDDA3, CompileTimeStringHash("SR4 Sub Rect Quad VS")}, // Full screen: rl_restore_depth, the particle depth downsample (also post)
       {0x9669662B, CompileTimeStringHash("SR4 Sub Rect SSAO VS")}, // SSAO apply
    };
    // The scene's pixel shaders that make their screen UV from NDC themselves (the sun shadow term family, reading Depth_map), patched to
@@ -311,19 +313,19 @@ namespace
    // screen space decals and blood pools, ice, water. Patched to scale those reads. From a census of every PS in the packfile.
    constexpr uint32_t sub_rect_gbuffer_pixel_shaders[] = {0x0A0667FF, 0x0C8CA3C7, 0x361EB62F, 0x3F7B8610, 0x5D07F0FA, 0x940CFE19, 0x969065BB, 0x984B90D0, 0xB6D774D4, 0xBF6D0B8A, 0xD4FBFD7A, 0xD8A1A3C4, 0xF6B4D96E};
    constexpr uint32_t gbuffer_texture_slots = (1u << 13) | (1u << 14);
-   // The full screen quads' pixel shaders that also rebuild NDC from the quad UV (the native SSAO calculates, singleframe and multiframe,
-   // and the AO volumes rl_rao_calculate_box / _ellipsoid): drawn with the game's VS (UV over the viewport), their screen texture reads
-   // scaled instead, by slot (the multiframe SSAO also reads its previous result, t0)
-   constexpr std::pair<uint32_t, uint32_t> sub_rect_quad_ndc_pixel_shaders[] = {{0x624BF56D, gbuffer_texture_slots}, {0x1D8BB773, gbuffer_texture_slots | 1u}, {0xDA63305D, gbuffer_texture_slots}, {0x30983822, gbuffer_texture_slots}};
+   // The full screen quads' pixel shaders that read the scene's screen textures at the quad UV (the native SSAO calculates, singleframe
+   // and multiframe, and the AO volumes rl_rao_calculate_box / _ellipsoid, which also rebuild NDC from it; the singleframe blurs, t9
+   // "IR_GBuffer_DSF_Data"): drawn with the game's VS (UV over the viewport), their scene texture reads scaled instead, by slot. The AO
+   // they read (the multiframe history t0, the blurs' t0) fills the whole AO target (see "ssao_target_pixel_shaders"), so it isn't.
+   constexpr std::pair<uint32_t, uint32_t> sub_rect_quad_ndc_pixel_shaders[] = {{0x624BF56D, gbuffer_texture_slots}, {0x1D8BB773, gbuffer_texture_slots}, {0xDA63305D, gbuffer_texture_slots}, {0x30983822, gbuffer_texture_slots}, {0x8D425B02, 1u << 9}, {0x77A123E3, 1u << 9}};
    // The post passes Luma doesn't replace that read the distortion map (drawn into the sub-rect with the scene) at the screen UV, with
    // its slot: rl_distortion_02, and the rl_hdr finals outside "tonemap_pixel_shaders" (those and rl_distortion_01 scale it in
    // "SR4_SampleDistortionMap")
    constexpr std::pair<uint32_t, uint32_t> sub_rect_distortion_pixel_shaders[] = {{0x8957630A, 1}, {0x7DCC8A34, 4}, {0x7FC325C0, 4}, {0x8D1F6BBB, 4}, {0xD501C191, 4}, {0xE9664111, 4}, {0xFEE7D6DC, 4}};
-   // The native SSAO passes drawing into its half res targets under the sub-rect: the calculates (multiframe, and singleframe when
-   // XeGTAO doesn't run) and the singleframe blurs. Past the share's edge the next pass reads (the apply's bilinear, the blur's taps,
-   // the multiframe history), so the edge is repeated there after each (see "DrawSubRect").
-   constexpr uint32_t sub_rect_ssao_pixel_shaders[] = {0x1D8BB773, 0x624BF56D, 0x8D425B02, 0x77A123E3};
-   constexpr uint32_t sub_rect_ssao_guard_texels = 8;
+   // The draws into the half output AO target (the calculates, the AO volumes, the singleframe blurs) keep the game's whole half
+   // viewport under the sub-rect: the AO grid stays half the output at every render scale, built from the scene's share of the
+   // G-buffer, so contact detail doesn't shrink with the scale (as in MELE and TW2). The apply reads it unscaled ("ssao_vs").
+   constexpr uint32_t ssao_target_pixel_shaders[] = {0x624BF56D, 0x1D8BB773, 0xDA63305D, 0x30983822, 0x8D425B02, 0x77A123E3};
 
    // XeGTAO over rl_ssao_singleframe_calculate (SSAO_Level 2/3). Its 4 draws (one AO channel each, into a half-res target:
    // r8g8b8a8_unorm, r16g16b16a16_float once Luma's format upgrade reaches it) become one XeGTAO run at the first draw (at the
@@ -1049,9 +1051,9 @@ class SaintsRowIV final : public Game
       return last.shader;
    }
 
-   // Render scale (see "g_render_scale"): a scene draw's output or half output sized viewport (the half res SSAO and particle
-   // targets) shrinks to the top-left render sub-rect's share of it, its scissor with it, both left bound after the draw like the patched
-   // shaders; other viewports (shadows, reflections) stay. Its PS vc4 gets "IR_Pixel_Steps" rewritten from its next Map on (see
+   // Render scale (see "g_render_scale"): a scene draw's output or half output sized viewport (the half res particle targets; not
+   // the AO target's, see "ssao_target_pixel_shaders") shrinks to the top-left render sub-rect's share of it, its scissor with it, both
+   // left bound after the draw like the patched shaders; other viewports (shadows, reflections) stay. Its PS vc4 gets "IR_Pixel_Steps" rewritten from its next Map on (see
    // "OnUnmapBufferRegion"). True if the draw has the scaled viewport.
    static bool ScaleSceneViewport(ID3D11DeviceContext* native_device_context, DeviceData& device_data, const ShaderHashesList<OneShaderPerPipeline>& shader_hashes)
    {
@@ -1223,43 +1225,6 @@ class SaintsRowIV final : public Game
          BindJitter(native_device_context, &game_device_data, false);
       }
       draw();
-      // A native SSAO pass (see "sub_rect_ssao_pixel_shaders"): its share's last column and row repeated into a band past it (the
-      // texture's clamp at full scale); the share ends at the scaled viewport's last covered pixel
-      if (GetSubRectScale(device_data) < 1.f && std::ranges::contains(sub_rect_ssao_pixel_shaders, pixel_shader_hash))
-      {
-         com_ptr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-         com_ptr<ID3D11DepthStencilView> dsv;
-         native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &rtvs[0], &dsv);
-         com_ptr<ID3D11Resource> resource;
-         com_ptr<ID3D11Texture2D> texture;
-         if (rtvs[0])
-            rtvs[0]->GetResource(&resource);
-         D3D11_VIEWPORT viewport;
-         UINT viewport_count = 1;
-         native_device_context->RSGetViewports(&viewport_count, &viewport);
-         D3D11_TEXTURE2D_DESC desc;
-         if (resource && SUCCEEDED(resource->QueryInterface(&texture)) && viewport_count == 1)
-         {
-            texture->GetDesc(&desc);
-            const UINT last_x = UINT(std::ceil(viewport.Width - 0.5f)) - 1, last_y = UINT(std::ceil(viewport.Height - 0.5f)) - 1;
-            if (desc.SampleDesc.Count == 1 && last_x + 1 < desc.Width && last_y + 1 < desc.Height)
-            {
-               // A copy into a resource bound for output is a hazard the runtime does not resolve: unbound around the copies
-               native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
-               const UINT band_x = (std::min)(desc.Width - 1 - last_x, sub_rect_ssao_guard_texels), band_y = (std::min)(desc.Height - 1 - last_y, sub_rect_ssao_guard_texels);
-               const D3D11_BOX column = {.left = last_x, .top = 0, .front = 0, .right = last_x + 1, .bottom = last_y + 1, .back = 1};
-               for (UINT i = 1; i <= band_x; i++)
-                  native_device_context->CopySubresourceRegion(texture.get(), 0, last_x + i, 0, 0, texture.get(), 0, &column);
-               const D3D11_BOX row = {.left = 0, .top = last_y, .front = 0, .right = last_x + 1 + band_x, .bottom = last_y + 1, .back = 1};
-               for (UINT i = 1; i <= band_y; i++)
-                  native_device_context->CopySubresourceRegion(texture.get(), 0, 0, last_y + i, 0, texture.get(), 0, &row);
-               ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-               for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
-                  targets[i] = rtvs[i].get();
-               native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets, dsv.get());
-            }
-         }
-      }
 #if DEVELOPMENT
       g_sub_rect_draws_this_frame++;
 #endif
@@ -1546,8 +1511,21 @@ class SaintsRowIV final : public Game
       {
          if (!game_device_data.mv_camera_valid)
          {
-            std::memcpy(game_device_data.mv_camera.data(), object->data(), camera_size);
-            game_device_data.mv_camera_valid = true;
+            // The camera has a perspective (clip w, row 3, depends on position): a screen space draw's identity or orthographic projTM
+            // taken as it would feed the camera fill and FSR a wrong camera (Mass Effect LE, DLAA-From-Scratch-Lessons "The world
+            // camera needs a perspective")
+            const auto* const projection = reinterpret_cast<const float*>(object->data());
+            if (std::abs(projection[12]) + std::abs(projection[13]) + std::abs(projection[14]) >= 0.5f)
+            {
+               std::memcpy(game_device_data.mv_camera.data(), object->data(), camera_size);
+               game_device_data.mv_camera_valid = true;
+            }
+#if DEVELOPMENT
+            else
+            {
+               g_mv_flat_cameras_this_frame++;
+            }
+#endif
          }
 #if DEVELOPMENT
          // "Performance Test" without motion vector draws: the frame (camera, target clear, camera fill, upscaler) still happens, the
@@ -2464,6 +2442,11 @@ public:
          single_denoise = g_gtao_single_denoise == 2;
       }
 #endif
+      // Render scale: the scene fills the depth's top-left share (see "g_render_scale"): the shader's ndc follow it, the main pass and the
+      // denoise run over it only (the depth prefilter covers the whole texture, so samples past the edge read cleared depth), and
+      // "downsample_cs" stretches it over the whole target (see "ssao_target_pixel_shaders"), so full resolution mode is forced
+      const bool sub_rect = GetSubRectScale(device_data) < 1.f;
+      full_res = full_res || sub_rect;
       const uint32_t work_width = (full_res ? depth_size.x : width), work_height = (full_res ? depth_size.y : height);
 
       if (game_device_data.gtao_width != work_width || game_device_data.gtao_height != work_height || game_device_data.gtao_format != target_rtv_desc.Format)
@@ -2511,9 +2494,6 @@ public:
 #else
       const float debug_view = 0.f;
 #endif
-      // Render scale: the scene fills the target's top-left share (see "g_render_scale"): the shader's ndc follow it, the main
-      // pass and the denoise run over it only (the depth prefilter covers the whole target, so samples past the edge read cleared depth)
-      const bool sub_rect = GetSubRectScale(device_data) < 1.f;
       const float sub_rect_scale[2] = {(sub_rect ? (float(game_device_data.mv_render_size[0]) / device_data.output_resolution.x) : 1.f), (sub_rect ? (float(game_device_data.mv_render_size[1]) / device_data.output_resolution.y) : 1.f)};
       const UINT ao_width = (std::min)(work_width, UINT(std::ceil(float(work_width) * sub_rect_scale[0]))), ao_height = (std::min)(work_height, UINT(std::ceil(float(work_height) * sub_rect_scale[1])));
       const float knobs[12] = {(gtvbao ? g_gtvbao_final_value_power : g_gtao_final_value_power), (full_res ? 1.f : float(input_scale)), g_gtao_radius_override, debug_view, 1.f / float(work_width), 1.f / float(work_height), (noise_per_frame ? float(cb_luma_global_settings.FrameIndex % 64) : 0.f), float(input_scale), sub_rect_scale[0], sub_rect_scale[1], g_gtao_thin_occluder_override, 0.f};
@@ -2550,8 +2530,8 @@ public:
       pass((gtvbao ? "SR4 GT-VBAO Main Pass CS"_h : "SR4 XeGTAO Main Pass CS"_h), 1, &working_uavs[0], {game_device_data.gtao_depth_mips_srv.get(), normals_srv.get()}, (ao_width + 7) / 8, (ao_height + 7) / 8);
       if (full_res)
       {
-         // Both denoise passes stay at full res (working 0 -> 1 -> 0), then the average into the whole target: past the render scale's
-         // share it repeats the share's edge, which the game's bilinear apply and its blur read
+         // Both denoise passes stay at full res (working 0 -> 1 -> 0), then the average into the whole target (the render scale's
+         // share stretched over it)
          pass("SR4 XeGTAO Denoise Pass 1 CS"_h, 1, &working_uavs[1], {game_device_data.gtao_working_srvs[0].get(), nullptr}, (ao_width + 15) / 16, (ao_height + 7) / 8);
          if (!single_denoise)
             pass("SR4 XeGTAO Denoise Pass 1 CS"_h, 1, &working_uavs[0], {game_device_data.gtao_working_srvs[1].get(), nullptr}, (ao_width + 15) / 16, (ao_height + 7) / 8);
@@ -2700,8 +2680,14 @@ public:
             native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &rtvs[0], &dsv);
             const bool scene_was_open = game_device_data.mv_scene_open;
             // The sun shadow terms take the jitter out of the NDC they rebuild the position from at every render scale (see
-            // "MotionVectorPatches::PatchScreenUVPixelShader"), the other screen texture draws only under the sub-rect
-            if (scene_was_open && (ScaleSceneViewport(native_device_context, device_data, original_shader_hashes) || (GetSubRectScale(device_data) >= 1.f && std::ranges::contains(sub_rect_uv_pixel_shaders, pixel_shader_hash))) && DrawSubRect(native_device, native_device_context, cmd_list_data, device_data, original_shader_hashes, *original_draw_dispatch_func))
+            // "MotionVectorPatches::PatchScreenUVPixelShader"), the other screen texture draws only under the sub-rect. The AO target's
+            // draws get the game's viewport back instead (see "ssao_target_pixel_shaders"); the next scene draw scales it again.
+            const bool ssao_target = scene_was_open && GetSubRectScale(device_data) < 1.f && std::ranges::contains(ssao_target_pixel_shaders, pixel_shader_hash);
+            if (ssao_target)
+            {
+               RestoreSceneViewport(native_device_context, &game_device_data);
+            }
+            if (scene_was_open && (ssao_target || ScaleSceneViewport(native_device_context, device_data, original_shader_hashes) || (GetSubRectScale(device_data) >= 1.f && std::ranges::contains(sub_rect_uv_pixel_shaders, pixel_shader_hash))) && DrawSubRect(native_device, native_device_context, cmd_list_data, device_data, original_shader_hashes, *original_draw_dispatch_func))
                return DrawOrDispatchOverrideType::Replaced;
             const bool motion_vectors = DrawWithMotionVectors(native_device, native_device_context, cmd_list_data, device_data, original_shader_hashes, *original_draw_dispatch_func, rtvs, dsv.get());
             // The G-buffer draw that opens the scene (never drawn above)
@@ -2980,8 +2966,8 @@ public:
             &Perf::g_hook_timers }});
       Mcp::RegisterCounters({{"msaa_resolves", &g_msaa_resolves_last_frame}, {"finals", &g_finals_last_frame}, {"pixel_steps_overrides", &g_pixel_steps_overrides_last_frame},
          {"sub_rect_draws", &g_sub_rect_draws_last_frame}, {"mv.tiebreak_collisions", &g_mv_tiebreak_collisions_last_frame}, {"mv.bound_state_mismatches", &g_bound_state_mismatches_last_frame},
-         {"mv.reactive_draws", &g_reactive_draws_last_frame}, { "mv.reactive_decal_skips",
-            &g_reactive_decal_skips_last_frame }});
+         {"mv.reactive_draws", &g_reactive_draws_last_frame}, {"mv.reactive_decal_skips", &g_reactive_decal_skips_last_frame}, { "mv.flat_cameras",
+            &g_mv_flat_cameras_last_frame }});
       Mcp::RegisterValues({{"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f},
          {"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"render_scale", &g_render_scale, min_render_scale, 1.f}, {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f},
          {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f}, {"gtao_thin_occluder_override", &g_gtao_thin_occluder_override, 0.f, 1.f},
@@ -3124,8 +3110,10 @@ public:
       reshade::get_config_value(nullptr, NAME, "BloomEnable", g_luma_bloom_enable);
       reshade::get_config_value(nullptr, NAME, "GTAOEnable", g_gtao_enable);
       reshade::get_config_value(nullptr, NAME, "GTVBAOEnable", g_gtvbao_enable);
+#if DEVELOPMENT
       reshade::get_config_value(nullptr, NAME, "RenderScale", g_render_scale);
       g_render_scale = std::clamp(g_render_scale, min_render_scale, 1.f);
+#endif
       auto& gs = cb_luma_global_settings.GameSettings;
       reshade::get_config_value(nullptr, NAME, "Dithering", gs.Dithering);
       reshade::get_config_value(nullptr, NAME, "VideoAutoHDREnable", gs.VideoAutoHDREnable);
@@ -3147,9 +3135,11 @@ public:
       ImGui::SeparatorText("Anti-Aliasing");
 
       const bool sr_active = IsSRActive(device_data);
+#if DEVELOPMENT
       ImGui::BeginDisabled(!sr_active);
       DrawRenderScaleSlider(&g_render_scale, min_render_scale, "The resolution the game renders at, upscaled by DLSS/FSR/XeSS or Luma TAA.");
       ImGui::EndDisabled();
+#endif
 
       // The upscaler (Super Resolution, in the Settings tab) replaces MSAA and SMAA: shown off, the saved choices are kept
       ImGui::BeginDisabled(sr_active);
@@ -3432,6 +3422,7 @@ public:
       g_sub_rect_draws_last_frame = std::exchange(g_sub_rect_draws_this_frame, 0);
       g_reactive_draws_last_frame = std::exchange(g_reactive_draws_this_frame, 0);
       g_reactive_decal_skips_last_frame = std::exchange(g_reactive_decal_skips_this_frame, 0);
+      g_mv_flat_cameras_last_frame = std::exchange(g_mv_flat_cameras_this_frame, 0);
       g_bound_state_mismatches_last_frame = std::exchange(game_device_data.bound_states.mismatches, 0);
       game_device_data.bound_states.tracking = g_bound_state_tracking;
       game_device_data.bound_states.check = g_bound_state_check;
