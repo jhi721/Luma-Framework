@@ -1,0 +1,33 @@
+// Thief: The Dark Project Remastered - KEX movie decode (Y'CbCr -> R'G'B' into an RGBA8 1080p target, then blitted raw onto the swapchain
+// by "default" 0x9D7C808A): 0x15447A94 "yuvMovieDisplay_R" (three R8 planes), 0x89812884 "yuvMovieDisplay_RG" (Y' plane + CbCr plane).
+// The webm videos are tagged BT.709 limited range; vanilla decoded them with the BT.601 matrix.
+#include "Includes/Common.hlsl"
+
+Texture2D<float4> tYUVSamp0 : register(t0); // Y'
+Texture2D<float4> tYUVSamp1 : register(t1); // Cb (R), CbCr (RG)
+SamplerState sampler_tYUVSamp0 : register(s0);
+SamplerState sampler_tYUVSamp1 : register(s1);
+#if _15447A94
+Texture2D<float4> tYUVSamp2 : register(t2); // Cr
+SamplerState sampler_tYUVSamp2 : register(s2);
+#endif
+
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0, float4 vertexColor : COLOR0) : SV_TARGET
+{
+   const float luma = tYUVSamp0.SampleLevel(sampler_tYUVSamp0, uv, 0).x;
+#if _15447A94
+   const float cb = tYUVSamp1.SampleLevel(sampler_tYUVSamp1, uv, 0).x;
+   const float cr = tYUVSamp2.SampleLevel(sampler_tYUVSamp2, uv, 0).x;
+#else
+   const float2 cbcr = tYUVSamp1.SampleLevel(sampler_tYUVSamp1, uv, 0).xy;
+   const float cb = cbcr.x;
+   const float cr = cbcr.y;
+#endif
+   // BT.709 limited range (8 bit code values 16..235, chroma centered at 128); the vanilla UNORM target clipped the result
+   float3 color = saturate(YUVtoRGB(luma, cr, cb, 1));
+
+   color = gamma_to_linear(color);
+   // PumboAutoHDR also no-ops in SDR output (peak == paper white)
+   color = VideoAutoHDR(color, LumaSettings.GameSettings.VideoAutoHDREnable > 0.5, LumaSettings.GameSettings.VideoAutoHDRBoost, LumaSettings.GamePaperWhiteNits);
+   return float4(linear_to_gamma(color * GetUIPaperWhitePreScale(LumaSettings.GamePaperWhiteNits, LumaSettings.UIPaperWhiteNits, true)), 1.0);
+}

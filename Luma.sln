@@ -198,6 +198,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Dead Space 2", "Source\Game
 		{1A1AC095-1247-455C-8FF4-D8D6051AA52A} = {1A1AC095-1247-455C-8FF4-D8D6051AA52A}
 	EndProjectSection
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Thief The Dark Project Remastered", "Source\Games\Thief The Dark Project Remastered\Thief The Dark Project Remastered.vcxproj", "{91112BB7-C826-49EB-9490-9628C62ABE19}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Development-Debug|Win32 = Development-Debug|Win32
@@ -1274,6 +1276,18 @@ Global
 		{D7DCEC3D-3209-4370-8CED-8CF6A4D34D78}.Test-Release|Win32.ActiveCfg = Test-Release|x64
 		{D7DCEC3D-3209-4370-8CED-8CF6A4D34D78}.Test-Release|x64.ActiveCfg = Test-Release|x64
 		{D7DCEC3D-3209-4370-8CED-8CF6A4D34D78}.Test-Release|x64.Build.0 = Test-Release|x64
+		{91112BB7-C826-49EB-9490-9628C62ABE19}.Development-Debug|Win32.ActiveCfg = Development-Debug|x64
+		{91112BB7-C826-49EB-9490-9628C62ABE19}.Development-Debug|x64.ActiveCfg = Development-Debug|x64
+		{91112BB7-C826-49EB-9490-9628C62ABE19}.Development-Debug|x64.Build.0 = Development-Debug|x64
+		{91112BB7-C826-49EB-9490-9628C62ABE19}.Development-Release|Win32.ActiveCfg = Development-Release|x64
+		{91112BB7-C826-49EB-9490-9628C62ABE19}.Development-Release|x64.ActiveCfg = Development-Release|x64
+		{91112BB7-C826-49EB-9490-9628C62ABE19}.Development-Release|x64.Build.0 = Development-Release|x64
+		{91112BB7-C826-49EB-9490-9628C62ABE19}.Publishing-Release|Win32.ActiveCfg = Publishing-Release|x64
+		{91112BB7-C826-49EB-9490-9628C62ABE19}.Publishing-Release|x64.ActiveCfg = Publishing-Release|x64
+		{91112BB7-C826-49EB-9490-9628C62ABE19}.Publishing-Release|x64.Build.0 = Publishing-Release|x64
+		{91112BB7-C826-49EB-9490-9628C62ABE19}.Test-Release|Win32.ActiveCfg = Test-Release|x64
+		{91112BB7-C826-49EB-9490-9628C62ABE19}.Test-Release|x64.ActiveCfg = Test-Release|x64
+		{91112BB7-C826-49EB-9490-9628C62ABE19}.Test-Release|x64.Build.0 = Test-Release|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -1361,6 +1375,7 @@ Global
 		{6F2DA762-9ED2-4F8E-B2E7-FB34A005B430} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{4CFD5CEE-318B-4673-9383-30BD1EA47201} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{D7DCEC3D-3209-4370-8CED-8CF6A4D34D78} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
+		{91112BB7-C826-49EB-9490-9628C62ABE19} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {8B799422-BA66-3174-B21F-B9FA07C4B2E3}
