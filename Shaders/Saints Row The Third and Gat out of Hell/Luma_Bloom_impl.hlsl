@@ -1,9 +1,10 @@
-// Saints Row: The Third and Gat out of Hell - the shared fp16 pyramidal bloom, built from the rl_hdr final's own scene
-// input (t0) and bound over the game's Bloom_stage_0 (SR3 t5) / Final_bloom (GooH t6). The prefilter replays the native
-// brightpass (SR3 rl_hdr_12, GooH rl_hdr_prep_08) and combine (rl_hdr_11 / rl_hdr_prep_07) on their own constants, copied at their draws earlier in the frame (main.cpp), with the tint of
-// the rl_downsample_02 that feeds the brightpass (quarter-res 16-tap box; the pyramid's own first blur stands in for
-// it), so the knee, its per-area values and the chain's tints are the game's. The scene is unexposed here, as for the
-// native pass. DrawBloom binds only b11; main.cpp binds the copies at b0/b4/b5/b6 around it.
+// Saints Row: The Third and Gat out of Hell - the shared fp16 pyramidal bloom ("Bloom.hlsl"), built from the rl_hdr final's own
+// scene input (t0) and bound over the game's Bloom_stage_0 (SR3 t5) / Final_bloom (GooH t6). The prefilter replays the native
+// brightpass (SR3 rl_hdr_12, GooH rl_hdr_prep_08) and combine (rl_hdr_11 / rl_hdr_prep_07) on their own constants, with the tint
+// of the rl_downsample_02 that feeds the brightpass (a quarter-res 16-tap box; the pyramid's own first blur stands in for it),
+// so the knee, its per-area values and the chain's tints are the game's. main.cpp copies those constants at their draws earlier
+// in the frame and binds the copies at b0/b4/b5/b6 ("DrawBloom" itself binds only b11). The scene is unexposed here, as for the
+// native pass.
 
 #include "../Includes/Math.hlsl"
 
@@ -32,7 +33,7 @@ cbuffer SourceDownsampleVC4 : register(b6)
 }
 
 // SR3 rl_hdr_12 0x87F73DF4, transcribed: S = 0.3 * (r + g + b), an equal-weight channel sum; below K.x the weight is
-// linear (S * K.y), above it K.z * |K.x - S| + K.w; the colour is rescaled to that weight over S and tripled. Then the
+// linear (S * K.y), above it K.z * |K.x - S| + K.w; the color is rescaled to that weight over S and tripled. Then the
 // combine's tint. GooH rl_hdr_prep_08 0x12F9FD30 is the same with the input capped at 32 after its tint.
 float3 sr_bloom_threshold(float3 color)
 {

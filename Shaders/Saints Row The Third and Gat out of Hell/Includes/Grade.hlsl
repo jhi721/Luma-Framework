@@ -40,18 +40,21 @@ float3 SR_SampleLUT(float3 index)
    return lerp(lut0, lut1, index.b * 31.0 - slice);
 }
 
-// Linear HDR (1.0 = paper white) -> the gamma-encoded post-process space, via PsychoV31 to the user's peak.
+// Linear BT.709 HDR (1.0 = paper white) -> the gamma-encoded post-process space, rolled off to the user's peak.
 float3 SR_DisplayMap(float3 hdrLinear, float2 uv)
 {
    hdrLinear = IsNaN_Strict(hdrLinear) ? 0.0 : hdrLinear; // NaN -> 0; "x != x" can be compiled away
    hdrLinear = max(hdrLinear, 0.0);
-   // See "PsychoVDisplayMap".
-   float3 encoded = SR_EncodeOutput(PsychoVDisplayMap(hdrLinear,
-                                                      LumaSettings.GameSettings.Contrast,
-                                                      LumaSettings.GameSettings.Saturation,
-                                                      LumaSettings.GameSettings.HighlightDechroma));
-   // Anti-banding dither, one step of the output quantizer: the 8-bit code in SDR, 10-bit BT.2020 PQ in HDR. The
-   // composition scales this image by UIPaperWhite, so that is the PQ scale.
+   // Highlights Desaturation (only the whitening: no hue emulation, the hue stays the LUT's), contrast, saturation and the
+   // max-channel rolloff to the peak
+   // fxc flags the early return of "MacLeodBoynton::SolvePurity()" as an uninitialized result (X4000)
+#pragma warning(push)
+#pragma warning(disable : 4000)
+   hdrLinear = GammaCanvasDisplayMap(hdrLinear, LumaSettings.GameSettings.Contrast, LumaSettings.GameSettings.Saturation, LumaSettings.GameSettings.HighlightDechroma, 0.0);
+#pragma warning(pop)
+   float3 encoded = SR_EncodeOutput(hdrLinear);
+   // Anti-banding dither, one step of the output quantizer: 10-bit BT.2020 PQ, as this path only runs in HDR (see "SR_Output").
+   // The composition scales this image by UIPaperWhite, so that is the PQ scale.
    [branch] if (LumaSettings.GameSettings.Dithering > 0.5)
    {
       ApplyOutputDithering(encoded, uv, true, LumaSettings.DisplayMode != 0, LumaSettings.UIPaperWhiteNits);
@@ -59,11 +62,11 @@ float3 SR_DisplayMap(float3 hdrLinear, float2 uv)
    return encoded;
 }
 
-// The pass result: the vanilla SDR reference (TONEMAP_TYPE 0, SDR displays), or the HDR recovery of it through PsychoV31.
+// The pass result: the vanilla SDR reference (TONEMAP_TYPE 0, SDR displays), or the HDR recovery of it through the display map.
 float4 SR_Output(float3 vanillaLinear, float recoveryGain, float2 uv, float alpha)
 {
 #if TONEMAP_TYPE >= 1
-   // SDR displays keep the vanilla reference (see "PsychoVDisplayMap")
+   // SDR displays keep the vanilla reference
    [branch] if (LumaSettings.DisplayMode == 1)
    {
       return float4(SR_DisplayMap(vanillaLinear * recoveryGain, uv), alpha);

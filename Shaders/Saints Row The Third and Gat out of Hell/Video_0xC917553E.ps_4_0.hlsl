@@ -1,7 +1,7 @@
 // rl_prim_2d_bink_s_01: Bink video, BT.601 limited-range Y'CbCr -> R'G'B' straight onto the swapchain.
 // Vanilla relied on the r8g8b8a8 swapchain to clamp the conversion; on the upgraded FP16 swapchain it leaks negatives
 // (black bars and dark scenes, ~46% of a frame) and whites up to 1.25. saturate() restores exactly that clamp: a UNORM
-// target clamps the source colour before blending. In HDR, an optional light AutoHDR adds highlights on top; it stays
+// target clamps the source color before blending. In HDR, an optional light AutoHDR adds highlights on top; it stays
 // conservative because the videos are low bitrate and compression artifacts blow up when pushed hard.
 
 #include "Includes/Common.hlsl"

@@ -1,4 +1,4 @@
-// Saints Row: The Third (2011) — Luma HDR replacements for the rl_hdr final composite.
+// Saints Row: The Third (2011) - Luma HDR replacements for the rl_hdr final composite.
 //
 // The game writes the final composite straight into the r8g8b8a8 swapchain; diffusion DoF, distortion and the
 // rl_prim_2d UI then run on that display-encoded image. So the output stays gamma-encoded
@@ -6,26 +6,27 @@
 //
 // rl_hdr_13 (PostProcess 1/2): lerp(weightedRGB, scene, sat) * tint + bloom -> saturate(c / 1.49) -> 1.5u - 0.5u^3 ->
 // 32^3 LUT read at sqrt(t) from a 256x128 atlas (8x4 slices, sliced by blue). The LUT is per game state (blended every
-// frame, a monochrome duotone in the pause menu), so the vanilla result through the live LUT stays the colour
+// frame, a monochrome duotone in the pause menu), so the vanilla result through the live LUT stays the color
 // reference and HDR only decides how much brighter it gets: the cubic shoulder continued along its own tangent
 // past a pivot, as ONE scalar over the clamped vanilla output (the Mass Effect 2 filmic recovery construction).
 // rl_hdr_09 (no LUT bound, never captured): the same shoulder ending in pow(1/2.2), same recovery.
 // rl_hdr_08 (PostProcess 0): lerp(weightedRGB, scene, sat) * tint -> pow(1/2.2), clipped only by the UNORM swapchain.
 // rl_hdr_14 0x8ED48FDF ("convert_to_ldr") is left alone: the exe registers the technique but never selects it.
 //
-// Scene peak and gamut containment are PsychoV31's; nothing after it re-clamps.
+// The scene peak is the C-infinity max-channel rolloff's, which keeps RGB ratios, so hue and purity stay the LUT's. Nothing
+// before it clamps to the peak and only the dither runs after it.
 
 // clang-format off
-// ORDER IS LOAD-BEARING - the game-local Common defines the settings struct before the shared includes.
+// The order matters: the game-local "Common.hlsl" defines the settings struct before the shared includes.
 #include "Includes/Common.hlsl"
-#include "../Includes/PsychoV31.hlsl"
+#include "../Includes/GammaCanvasDisplayMap.hlsl" // GammaCanvasDisplayMap (Grade.hlsl's "SR_DisplayMap")
 // clang-format on
 
 #ifndef TONEMAP_TYPE
 #define TONEMAP_TYPE 1
 #endif
 
-// --- Game bindings (must match the original shaders exactly) ---
+// The game's bindings: they must match the original shaders exactly.
 cbuffer vc0 : register(b0)
 {
    float Bloom_amount : packoffset(c22.x);
@@ -47,7 +48,7 @@ float3 SR3_ShoulderInput(float4 scene, float2 uv)
    return (SR_SaturateAndTint(scene.rgb) + bloom) * LumaSettings.GameSettings.Exposure * (1.0 / 1.49);
 }
 
-// rl_hdr_13 0xDD93F990. Returns the gamma-encoded colour; alpha is the scene's, as vanilla.
+// rl_hdr_13 0xDD93F990. Returns the gamma-encoded color; alpha is the scene's, as vanilla.
 float4 SR3_TonemapLUT(float2 uv)
 {
    const float4 scene = Base_samplerTexture.Sample(Base_samplerSampler, uv);

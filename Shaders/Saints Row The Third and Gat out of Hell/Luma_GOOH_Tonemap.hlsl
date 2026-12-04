@@ -11,7 +11,7 @@
 //   lerp(weightedRGB, scene, sat) * tint + bloom -> saturate(c / 1.49) -> 1.5u - 0.5u^3 -> vignette -> film grain ->
 //   32^3 LUT read at sqrt(t) from a 256x128 atlas (8x4 slices, sliced by blue), or pow(1/2.2) without a LUT.
 // The LUT is per game state (blended every frame by rl_lut_blend), so the vanilla result through the live LUT stays the
-// colour reference and HDR only decides how much brighter it gets: the cubic shoulder continued along its own tangent
+// color reference and HDR only decides how much brighter it gets: the cubic shoulder continued along its own tangent
 // past a pivot, as ONE scalar over the clamped vanilla output (the Mass Effect 2 filmic recovery construction).
 // rl_hdr_09 0xED6DDA24 [final] (PostProcess 1/2), rl_hdr_10 0xD742C62C [final_no_lut], rl_hdr_08 0x966367E4
 // [final_diffracted], rl_hdr_06 0x9F1F6557 [final_no_lut_diffracted]: that path.
@@ -20,22 +20,23 @@
 // Left vanilla: rl_hdr_07 0xFEE7D6DC (no technique name, not seen; its Debug_bloom_buffer / Debug_lummap switches mark a
 // debug view) and the whole rl_hdr_prince family (never loaded by either exe).
 //
-// Scene peak and gamut containment are PsychoV31's; nothing after it re-clamps.
+// The scene peak is the C-infinity max-channel rolloff's, which keeps RGB ratios, so hue and purity stay the LUT's. Nothing
+// before it clamps to the peak and only the dither runs after it.
 
 // clang-format off
-// ORDER IS LOAD-BEARING - the game-local Common defines the settings struct before the shared includes.
+// The order matters: the game-local "Common.hlsl" defines the settings struct before the shared includes.
 #include "Includes/Common.hlsl"
-#include "../Includes/PsychoV31.hlsl"
+#include "../Includes/GammaCanvasDisplayMap.hlsl" // GammaCanvasDisplayMap (Grade.hlsl's "SR_DisplayMap")
 // clang-format on
 
 #ifndef TONEMAP_TYPE
 #define TONEMAP_TYPE 1
 #endif
 
-// --- Game bindings (must match the original shaders exactly) ---
+// The game's bindings: they must match the original shaders exactly.
 cbuffer vc0 : register(b0)
 {
-   float4 Grain_params2 : packoffset(c1); // x grain amount, y colour grain amount, z vignette strength, w vignette power
+   float4 Grain_params2 : packoffset(c1); // x grain amount, y color grain amount, z vignette strength, w vignette power
    float Blur_scale : packoffset(c3.x);
    float3 Distortion_scale : packoffset(c4);
    float4 Blur_tint : packoffset(c5);
@@ -50,7 +51,6 @@ cbuffer vc0 : register(b0)
 SamplerState Base_samplerSampler : register(s0);
 SamplerState Grain_textureSampler : register(s2);
 SamplerState blurred_samplerSampler : register(s3);
-SamplerState distortion_samplerSampler : register(s4);
 SamplerState depth_samplerSampler : register(s5);
 SamplerState Final_bloomSampler : register(s6);
 SamplerState Lut_sampler_2dSampler : register(s8);
@@ -65,13 +65,11 @@ Texture2D<float4> Lut_sampler_2dTexture : register(t8);
 #include "Includes/Grade.hlsl"
 
 // The scene input every final starts from, in the pass's "TEXCOORD1" space (texcoord1.xy = screen UV): the distortion
-// map's offsets, in the diffracted techniques a per-channel sine-wobbled split, then the DoF lerp towards the blur.
-// Luma upgrades the r8g8b8a8 distortion map to FP16 with the swapchain-sized targets, which would store its 0.5
-// neutral as exactly 0.5 instead of 128/255 and shift the whole scene by the decode's 1 + 0.5/255 bias: re-quantizing to
-// the 8-bit code the game wrote restores the vanilla offsets (a no-op on the UNORM map).
+// map's offsets, in the diffracted techniques a per-channel sine-wobbled split, then the DoF lerp towards the blur. The map is
+// read as its 8-bit target stored it (see "SR_SampleDistortionMap").
 float4 GOOH_SceneInput(float4 texcoord1, bool diffracted, out float2 uv)
 {
-   const float4 distortion = round(saturate(distortion_samplerTexture.Sample(distortion_samplerSampler, texcoord1.xy)) * 255.0) / 255.0;
+   const float4 distortion = SR_SampleDistortionMap(distortion_samplerTexture, texcoord1.xy);
    float4 scene;
    if (diffracted)
    {
@@ -113,14 +111,14 @@ float4 GOOH_SceneInput(float4 texcoord1, bool diffracted, out float2 uv)
 float3 GOOH_VignetteAndGrain(float3 color, float2 texcoord0, float4 texcoord1, bool clampGrain)
 {
    const float2 centered = (texcoord1.xy - 0.5) * 2.0;
-   color *= 1.0 - saturate(pow(length(centered), Grain_params2.w) * Grain_params2.z);
+   color *= 1.0 - saturate(pow(length(centered), Grain_params2.w) * Grain_params2.z * LumaSettings.GameSettings.VignetteIntensity);
    const float grain = dot(Grain_textureTexture.Sample(Grain_textureSampler, texcoord1.zw).rgb, 1.0) - 1.0;
-   color += max(color, 0.02) * grain * Grain_params2.x;
+   color += max(color, 0.02) * grain * Grain_params2.x * LumaSettings.GameSettings.FilmGrainIntensity;
    color = clampGrain ? saturate(color) : max(color, 0.0);
-   return color * (1.0 + Grain_params2.y * (Grain_textureTexture.Sample(Grain_textureSampler, texcoord0).rgb - 1.0));
+   return color * (1.0 + Grain_params2.y * LumaSettings.GameSettings.FilmGrainIntensity * (Grain_textureTexture.Sample(Grain_textureSampler, texcoord0).rgb - 1.0));
 }
 
-// final / final_no_lut / final_diffracted / final_no_lut_diffracted. Returns the gamma-encoded colour; alpha is the
+// final / final_no_lut / final_diffracted / final_no_lut_diffracted. Returns the gamma-encoded color; alpha is the
 // scene's, as vanilla. The vignette and grain after the shoulder scale the vanilla output the recovery gain multiplies,
 // so they carry into the highlights.
 float4 GOOH_TonemapFinal(float2 texcoord0, float4 texcoord1, bool diffracted, bool lut)
