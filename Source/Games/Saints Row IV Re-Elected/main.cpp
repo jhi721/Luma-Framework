@@ -3516,7 +3516,7 @@ public:
       ImGui::PushTextWrapPos(0.f);
       ImGui::Text(
          "Luma for \"Saints Row IV: Re-Elected\" is developed by DristoforColumb and is open source and free.\n"
-         "It adds HDR, DLSS, FSR, XeSS or Luma TAA upscaling, HDR bloom and SMAA anti-aliasing (with T2x), and replaces the game's SSAO with XeGTAO.\n"
+         "It adds HDR, DLAA, FSR or XeSS native anti-aliasing or Luma TAA, HDR bloom, SMAA (with T2x) and an HDR-aware MSAA with alpha to coverage, and replaces the game's SSAO with XeGTAO or GT-VBAO.\n"
          "Set Ambient Occlusion to Medium or High in the game's display settings for XeGTAO to apply; SMAA works either way.\n"
          "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
          "Thanks to the Luma team and contributors.\n"
