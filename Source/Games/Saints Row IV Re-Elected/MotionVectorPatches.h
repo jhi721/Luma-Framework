@@ -59,22 +59,37 @@ namespace MotionVectorPatches
    {
       std::vector<Chunk> chunks;
       if (!ReadChunks(code, size, &chunks))
-         return (*error = "container", std::vector<uint8_t>());
+      {
+         *error = "container";
+         return {};
+      }
       Chunk* const program = FindChunk(&chunks, FourCC("SHEX"), FourCC("SHDR"));
       if (!program)
-         return (*error = "chunks", std::vector<uint8_t>());
+      {
+         *error = "chunks";
+         return {};
+      }
       std::vector<uint32_t> tokens;
       std::vector<Instruction> instructions;
       size_t first_body;
       if (!ReadProgram(*program, &tokens, &instructions, &first_body))
-         return (*error = "lengths", std::vector<uint8_t>());
+      {
+         *error = "lengths";
+         return {};
+      }
       const size_t constant_buffer = FindLastDeclaration(instructions, first_body, {D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER});
       if (constant_buffer == first_body || instructions[constant_buffer].length != 4)
-         return (*error = "no constant buffer", std::vector<uint8_t>());
+      {
+         *error = "no constant buffer";
+         return {};
+      }
       for (size_t i = 0; i < first_body; i++)
       {
          if (instructions[i].opcode == D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER && tokens[instructions[i].begin + 2] == jitter_slot)
-            return (*error = "slot taken", std::vector<uint8_t>());
+         {
+            *error = "slot taken";
+            return {};
+         }
       }
 
       constexpr uint32_t immediate = ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) | ENCODE_D3D10_SB_OPERAND_TYPE(D3D10_SB_OPERAND_TYPE_IMMEDIATE32);
@@ -181,7 +196,8 @@ namespace MotionVectorPatches
       if (!found)
       {
          *no_screen_uv = true;
-         return (*error = "no screen uv", std::vector<uint8_t>());
+         *error = "no screen uv";
+         return {};
       }
       WriteProgram(&patched, program);
       return WriteChunks(chunks);

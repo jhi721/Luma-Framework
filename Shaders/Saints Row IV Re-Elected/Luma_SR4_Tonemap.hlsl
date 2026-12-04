@@ -1,4 +1,5 @@
-// Saints Row IV (2022 Re-Elected build) - Luma HDR replacements for the rl_hdr final composite.
+// Saints Row IV (2022 Re-Elected build) - Luma HDR replacements for the rl_hdr final composite, built once per hash through
+// "Tonemap_0x########.ps_4_0.hlsl".
 //
 // The game writes the final composite straight into the r8g8b8a8 swapchain; the PostProcess 2 diffusion DoF and the
 // rl_prim_2d UI then run on that display-encoded image. So the output stays gamma-encoded
@@ -19,15 +20,13 @@
 // Left vanilla: rl_hdr_07 0xFEE7D6DC (no technique name, not seen; its Debug_bloom_buffer / Debug_lummap switches mark a
 // debug view) and the whole rl_hdr_prince family (never loaded by the exe).
 //
-// The scene peak is the C-infinity max-channel rolloff's, which keeps RGB ratios, so hue and purity stay the LUT's. Nothing
-// before it clamps to the peak and only the dither runs after it.
+// The scene peak is the C-infinity max-channel rolloff's (in "GammaCanvasDisplayMap"), which keeps RGB ratios, so it leaves hue and
+// purity as graded. Nothing before it clamps to the peak and only the dither runs after it.
 
 // clang-format off
 // The order matters: the game-local Common defines the settings struct before the shared includes.
 #include "Includes/Common.hlsl"
-#include "../Includes/CInfinityRolloff.hlsl" // Tonemap::CInfinityRollOff::MaxChannel (the display map)
-#include "../Includes/Reinhard.hlsl" // Reinhard::ReinhardPiecewise (highlights desaturation reference)
-#include "../Includes/MacLeodBoynton.hlsl" // MacLeodBoynton::HueAndPurityEmulationBT2020
+#include "../Includes/GammaCanvasDisplayMap.hlsl" // GammaCanvasDisplayMap (the display map)
 // clang-format on
 
 #ifndef TONEMAP_TYPE
@@ -58,7 +57,6 @@ cbuffer vc4 : register(b4)
 SamplerState Base_samplerSampler : register(s0);
 SamplerState Grain_textureSampler : register(s2);
 SamplerState blurred_samplerSampler : register(s3);
-SamplerState distortion_samplerSampler : register(s4);
 SamplerState depth_samplerSampler : register(s5);
 SamplerState Final_bloomSampler : register(s6);
 SamplerState Lut_sampler_2dSampler : register(s8);
@@ -107,36 +105,12 @@ float3 SR4_DisplayMap(float3 hdrLinear, float2 uv)
 {
    hdrLinear = IsNaN_Strict(hdrLinear) ? 0.0 : hdrLinear; // NaN -> 0; "x != x" can be compiled away
    hdrLinear = max(hdrLinear, 0.0);
-   // Highlights Desaturation, as in Persona 5 Strikers: only the whitening (MacLeod-Boynton purity) of a per-channel Reinhard with
-   // ceiling 5 and shoulder 1.5, identity below it, so the hue stays the LUT's. Skipped below the shoulder.
-   [branch] if (LumaSettings.GameSettings.HighlightDechroma > 0.0)
-   {
-      const float3 color2020 = BT709_To_BT2020(hdrLinear);
-      [branch] if (max3(color2020) > 1.5)
-      {
-         // fxc flags the early return of "MacLeodBoynton::SolvePurity()" as an uninitialized result (X4000)
+   // Highlights Desaturation as in Persona 5 Strikers, without the hue emulation (the hue stays the LUT's).
+   // fxc flags the early return of "MacLeodBoynton::SolvePurity()" (through "GammaCanvasDisplayMap") as an uninitialized result (X4000)
 #pragma warning(push)
 #pragma warning(disable : 4000)
-         hdrLinear = BT2020_To_BT709(MacLeodBoynton::HueAndPurityEmulationBT2020(color2020, Reinhard::ReinhardPiecewise(color2020, 5.0, 1.5),
-                                                                                 0.0, LumaSettings.GameSettings.HighlightDechroma));
+   hdrLinear = GammaCanvasDisplayMap(hdrLinear, LumaSettings.GameSettings.Contrast, LumaSettings.GameSettings.Saturation, LumaSettings.GameSettings.HighlightDechroma, 0.0);
 #pragma warning(pop)
-      }
-   }
-   // Contrast, a power of relative luminance around mid gray, and saturation, a scale of the RGB residual from relative luminance.
-   // They run here because the rolloff has no such parameters.
-   const float contrast = LumaSettings.GameSettings.Contrast;
-   [branch] if (contrast != 1.0)
-   {
-      hdrLinear *= pow(max(GetLuminance(hdrLinear, CS_BT709), FLT_MIN) / MidGray, contrast - 1.0);
-   }
-   [branch] if (LumaSettings.GameSettings.Saturation != 1.0)
-   {
-      hdrLinear = Saturation(hdrLinear, LumaSettings.GameSettings.Saturation, CS_BT709);
-   }
-   // Max-channel rolloff to the peak with strength 1, as in the sibling mods, which keeps paper white within 1%. The peak is kept at
-   // or above paper white, since the rolloff needs it above its 0.18 anchor.
-   const float paperWhite = max(LumaSettings.GamePaperWhiteNits, 1.0);
-   hdrLinear = Tonemap::CInfinityRollOff::MaxChannel(hdrLinear, max(LumaSettings.PeakWhiteNits, paperWhite) / paperWhite, 0.18, 1.0);
    float3 encoded = SR4_EncodeOutput(hdrLinear);
    // Anti-banding dither, one step of the output quantizer: 10-bit BT.2020 PQ, as this path only runs in HDR (see "SR4_Output").
    // The composition scales this image by UIPaperWhite, so that is the PQ scale.

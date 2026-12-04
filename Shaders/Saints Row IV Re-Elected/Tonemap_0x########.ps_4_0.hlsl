@@ -1,4 +1,4 @@
-// The rl_hdr final composites, one per hash (Core defines "_<HASH>" for the one being built):
+// The rl_hdr final composites, one per hash (main.cpp "redirected_shader_hashes"; Core defines "_<HASH>" for the one being built):
 // rl_hdr_09 [final] (0xED6DDA24): bloom, the 1.49 shoulder and the colour LUT (PostProcess 1/2).
 // rl_hdr_10 [final_no_lut] (0xD742C62C): rl_hdr_09 without the colour LUT, ending in pow(1/2.2).
 // rl_hdr_08 [final_diffracted] (0x966367E4): rl_hdr_09 with the Signal_noise channel split.

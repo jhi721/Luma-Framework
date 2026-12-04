@@ -40,7 +40,7 @@ cbuffer LumaGTAO : register(b9)
    float NoiseIndexRT;               // frame % 64 with DLSS/FSR, 0 otherwise (see the header)
    float DownsampleScaleRT;          // full resolution mode: working pixels per target pixel, resampled by downsample_cs (see the header)
    float2 SubRectScaleRT;            // Render scale: the scene's share of the target (1 = the whole target), see main.cpp "g_render_scale"
-   float ThinOccluderCompensationRT; // > 0 overrides THIN_OCCLUDER_COMPENSATION
+   float ThinOccluderCompensationRT; // THIN_OCCLUDER_COMPENSATION (0 = the shared default)
    float PaddingRT2;
 }
 
@@ -51,7 +51,7 @@ cbuffer LumaGTAO : register(b9)
 // RadiusOverrideRT > 0 wins. EFFECT_FALLOFF_RANGE stays Intel's 0.615: the native term also fades with distance (1 / (1 + dist)).
 #define EFFECT_RADIUS              0.5
 
-#define THIN_OCCLUDER_COMPENSATION (ThinOccluderCompensationRT > 0.0 ? ThinOccluderCompensationRT : 0.0)
+#define THIN_OCCLUDER_COMPENSATION ThinOccluderCompensationRT
 
 // Each target pixel takes the top-left full-res pixel of its block, the one the native first draw reads.
 #define XE_GTAO_DEPTH_LOAD_SCALE uint(DepthInputScaleRT)
