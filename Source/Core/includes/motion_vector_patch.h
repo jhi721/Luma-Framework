@@ -424,7 +424,7 @@ namespace MotionVectorPatch
 
    // A pixel shader's container, signatures and program, checked for the pixel shader patches: game targets below the layout's
    // "target_slot", inputs below the added ones, one final ret. "targets_only" also refuses other outputs (depth writers such as
-   // dgVoodoo's depth restores, as a target declared after oDepth).
+   // dgVoodoo's depth restores).
    struct PixelShader
    {
       std::vector<Chunk> chunks;
@@ -477,6 +477,19 @@ namespace MotionVectorPatch
          return first_body;
       const size_t last_input = FindLastDeclaration(instructions, first_body, {D3D10_SB_OPCODE_DCL_INPUT_PS, D3D10_SB_OPCODE_DCL_INPUT_PS_SGV, D3D10_SB_OPCODE_DCL_INPUT_PS_SIV});
       return (last_input != first_body ? last_input : (first_output - 1));
+   }
+
+   // The last color target's declaration the added targets go after, "first_body" without one: a depth output (oDepth) declared after
+   // it stays after them
+   inline size_t FindLastTargetDeclaration(const std::vector<uint32_t>& tokens, const std::vector<Instruction>& instructions, size_t first_body)
+   {
+      size_t last_target = first_body;
+      for (size_t i = 0; i < first_body; i++)
+      {
+         if (instructions[i].opcode == D3D10_SB_OPCODE_DCL_OUTPUT && DECODE_D3D10_SB_OPERAND_TYPE(tokens[instructions[i].begin + 1]) == D3D10_SB_OPERAND_TYPE_OUTPUT)
+            last_target = i;
+      }
+      return last_target;
    }
 
    inline void AppendMotionVectorInputDeclarations(std::vector<uint32_t>* tokens, const Layout& layout)
@@ -548,13 +561,7 @@ namespace MotionVectorPatch
       const size_t last_input = FindMotionVectorInputsPosition(instructions, first_body);
       if (last_input == first_body)
          return (*error = "no outputs", std::vector<uint8_t>());
-      // After the last color target (a depth output, oDepth, stays after it)
-      size_t last_output = first_body;
-      for (size_t i = 0; i < first_body; i++)
-      {
-         if (instructions[i].opcode == D3D10_SB_OPCODE_DCL_OUTPUT && DECODE_D3D10_SB_OPERAND_TYPE(tokens[instructions[i].begin + 1]) == D3D10_SB_OPERAND_TYPE_OUTPUT)
-            last_output = i;
-      }
+      const size_t last_output = FindLastTargetDeclaration(tokens, instructions, first_body);
       uint32_t temp;
       std::vector<uint32_t> declarations = CopyDeclarations(tokens, instructions, first_body, 2, &temp, [&](size_t i)
          {
@@ -612,10 +619,11 @@ namespace MotionVectorPatch
       ADDITIVE_ONE, // ADDITIVE for a ONE / ONE blend: its alpha isn't a blend factor, the color alone sets the mask
    };
 
-   inline std::vector<uint8_t> PatchPixelShaderReactive(const uint8_t* code, size_t size, const Layout& layout, uint32_t reactive_slot, ReactiveMode mode, std::string* error)
+   // "targets_only": see "ReadPixelShader". A shader that also writes oDepth (Thief Remastered's water) keeps it after the added targets.
+   inline std::vector<uint8_t> PatchPixelShaderReactive(const uint8_t* code, size_t size, const Layout& layout, uint32_t reactive_slot, ReactiveMode mode, std::string* error, bool targets_only = true)
    {
       PixelShader shader;
-      if (!ReadPixelShader(code, size, layout, &shader, error, /* targets_only */ true))
+      if (!ReadPixelShader(code, size, layout, &shader, error, targets_only))
          return {};
       auto& [chunks, program, input_signature, output_signature, inputs, outputs, target, tokens, instructions, first_body] = shader;
       const bool additive_one = mode == ReactiveMode::ADDITIVE_ONE;
@@ -631,7 +639,7 @@ namespace MotionVectorPatch
       // NVIDIA driver's compiler crashed on the result and removed the device)
       if (target.component_type != D3D_REGISTER_COMPONENT_FLOAT32 || target.mask != 0xF)
          return (*error = "target type", std::vector<uint8_t>());
-      const size_t last_output = FindLastDeclaration(instructions, first_body, {D3D10_SB_OPCODE_DCL_OUTPUT});
+      const size_t last_output = FindLastTargetDeclaration(tokens, instructions, first_body);
       if (last_output == first_body)
          return (*error = "no outputs", std::vector<uint8_t>());
       const size_t last_input = FindMotionVectorInputsPosition(instructions, first_body);
@@ -802,7 +810,7 @@ namespace MotionVectorPatch
       declarations.insert(declarations.end(), tokens.begin() + instructions.back().begin, tokens.end());
       WriteProgram(&declarations, program);
 
-      // Targets like the game's (signature masks are plain component bits, x = 1, unlike operand token masks)
+      // Targets like the game's (signature masks are plain component bits, x = 1, unlike operand token masks), after the last target
       SignatureElement output = target;
       output.rw_mask = 0;
       if (motion_vectors)
@@ -811,14 +819,14 @@ namespace MotionVectorPatch
          output.semantic_index = layout.target_slot;
          output.reg = layout.target_slot;
          output.mask = 0xF;
-         outputs.push_back(output);
+         outputs.insert(std::ranges::find_if(outputs.rbegin(), outputs.rend(), IsTarget).base(), output);
       }
       if (mask)
       {
          output.semantic_index = reactive_slot;
          output.reg = reactive_slot;
          output.mask = 0x3;
-         outputs.push_back(output);
+         outputs.insert(std::ranges::find_if(outputs.rbegin(), outputs.rend(), IsTarget).base(), output);
       }
       output_signature->data = WriteSignature(outputs);
       return WriteChunks(chunks);
