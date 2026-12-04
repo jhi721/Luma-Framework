@@ -65,6 +65,12 @@
 #define DENOISE_BLUR_BETA 1.2 // Default 1.2
 #endif
 
+// The center pixel's view depth scale towards the camera, against self occlusion from depth imprecision (grazing planes).
+// Intel's value suits an FP32 depth buffer; a 24 bit one may need more (ASSAO's "DepthPrecisionOffsetMod" is 0.9992).
+#ifndef XE_GTAO_DEPTH_PRECISION_OFFSET
+#define XE_GTAO_DEPTH_PRECISION_OFFSET 0.99999 // Default 0.99999
+#endif
+
 //
 
 #define NDC_TO_VIEW_MUL_X_PIXEL_SIZE (NDC_TO_VIEW_MUL * VIEWPORT_PIXEL_SIZE)
@@ -339,7 +345,7 @@ bool XeGTAO_MainPassPrologue(uint2 pixCoord, Texture2D sourceViewspaceDepth, Sam
 #endif
 
    // Move center pixel slightly towards camera to avoid imprecision artifacts due to depth buffer imprecision; offset depends on depth texture format used
-   viewspaceZ *= 0.99999; // this is good for FP32 depth buffer
+   viewspaceZ *= XE_GTAO_DEPTH_PRECISION_OFFSET;
 
    pixCenterPos = XeGTAO_ComputeViewspacePosition(normalizedScreenPos, viewspaceZ);
    viewVec = normalize(-pixCenterPos);
