@@ -375,10 +375,14 @@ namespace
    bool sr_flip_jitter_x = false;
    bool sr_flip_jitter_y = false;
    bool sr_mvs_jittered = false;
+   // The MVs SR gets: 0 the game's (object MVs, the camera elsewhere), 1 the camera everywhere, 2 object MVs only, 3 none (see "Luma_SRTTR_SRInputs.hlsl")
+   int g_sr_mv_mode = 0;
+   int g_mv_debug_view = 0; // Core's debug draw of 1 the SR motion vectors, 2 the reactive mask (see "OnPresent")
 #else
    constexpr bool sr_flip_jitter_x = false;
    constexpr bool sr_flip_jitter_y = false;
    constexpr bool sr_mvs_jittered = false;
+   constexpr int g_sr_mv_mode = 0;
 #endif
 
    // FSR's and Luma TAA's reactive and transparency & composition masks, from the alpha blended draws into the scene color between
@@ -552,7 +556,8 @@ public:
       Mcp::RegisterValues({{"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtvbao_final_value_power", &g_gtvbao_final_value_power, 0.3f, 4.5f},
          {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f},
          {"rcas_sharpness", &cb_luma_global_settings.GameSettings.RCASSharpness, 0.f, 1.f}, {"hide_ui", &cb_luma_global_settings.GameSettings.HideGameplayUI, 0.f, 1.f}});
-      Mcp::RegisterInts({{"smaa_debug_view", &g_smaa_debug_view, 0, 2}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}});
+      Mcp::RegisterInts({{"smaa_debug_view", &g_smaa_debug_view, 0, 2}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"sr_mv_mode", &g_sr_mv_mode, 0, 3},
+         {"mv_debug_view", &g_mv_debug_view, 0, 2}});
       // The last complete frame's, but the T2x phase mismatches (since load)
       Mcp::RegisterCounters({{"ssao.chain_ran", &g_ssao_chain_last_frame}, {"gtao.ran", &g_gtao_ran_last_frame}, {"taa.ran", &g_taa_ran_last_frame},
          {"smaa.draws", &g_smaa_draws_last_frame}, {"smaa.t2x_resolves", &g_smaa_t2x_resolves_last_frame}, {"smaa.t2x_phase_mismatch", &g_smaa_t2x_phase_mismatches},
@@ -1191,7 +1196,7 @@ public:
          ID3D11ShaderResourceView* const mask_srv = (write_masks ? reactive_masks.target.srv.get() : nullptr);
          native_device_context->CSSetUnorderedAccessViews(0, ARRAYSIZE(sr_inputs_uavs), sr_inputs_uavs, nullptr);
          native_device_context->CSSetShaderResources(5, 1, &mask_srv);
-         SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::compute, LumaConstantBufferType::LumaData, (write_masks ? 1 : 0), 0, g_sr_reactive_scale, g_sr_reactive_threshold);
+         SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::compute, LumaConstantBufferType::LumaData, (write_masks ? 1 : 0), uint32_t(g_sr_mv_mode), g_sr_reactive_scale, g_sr_reactive_threshold);
          native_device_context->CSSetShader(device_data.native_compute_shaders.at(sr_inputs_shader_hash).get(), nullptr, 0);
          native_device_context->Dispatch((output_size.x + 7) / 8, (output_size.y + 7) / 8, 1);
          ID3D11UnorderedAccessView* const null_uavs[ARRAYSIZE(sr_inputs_uavs)] = {};
@@ -1429,6 +1434,40 @@ public:
       g_smaa_t2x_resolves_last_frame = std::exchange(g_smaa_t2x_resolves_this_frame, 0);
       g_video_draws_last_frame = std::exchange(g_video_draws_this_frame, 0);
 #endif
+#if DEVELOPMENT
+      // "MV Debug View" through Core's debug draw: the SR motion vectors (absolute, already in pixels) or the reactive mask
+      {
+         ID3D11Texture2D* debug_texture = nullptr;
+         DXGI_FORMAT debug_format = DXGI_FORMAT_UNKNOWN;
+         switch (g_mv_debug_view)
+         {
+         case 1:
+            debug_texture = game_device_data.sr_motion_vectors.get();
+            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::Abs;
+            debug_draw_options &= ~((uint32_t)DebugDrawTextureOptionsMask::RedOnly | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace);
+            break;
+         case 2:
+            debug_texture = game_device_data.reactive_masks.reactive.texture.get();
+            debug_format = DXGI_FORMAT_R8_UNORM;
+            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::RedOnly;
+            debug_draw_options &= ~((uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace);
+            break;
+         }
+         if (debug_texture)
+         {
+            D3D11_TEXTURE2D_DESC desc;
+            debug_texture->GetDesc(&desc);
+            debug_draw_auto_clear_texture = false;
+            device_data.debug_draw_texture = debug_texture;
+            device_data.debug_draw_texture_format = (debug_format != DXGI_FORMAT_UNKNOWN ? debug_format : desc.Format);
+            device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
+         }
+         else if (device_data.debug_draw_texture && (device_data.debug_draw_texture.get() == game_device_data.sr_motion_vectors.get() || device_data.debug_draw_texture.get() == game_device_data.reactive_masks.reactive.texture.get()))
+         {
+            device_data.debug_draw_texture = nullptr;
+         }
+      }
+#endif
       game_device_data.ssao_chain_ran_this_frame = false;
       game_device_data.gtao_tried_this_frame = false;
       device_data.taa_detected = std::exchange(game_device_data.temporal_aa_this_frame, false);
@@ -1623,6 +1662,22 @@ public:
       if (ImGui::Checkbox("MVs Jittered", &sr_mvs_jittered))
       {
          device_data.force_reset_sr = true;
+      }
+      ImGui::Combo("MV Mode", &g_sr_mv_mode, "Game\0"
+                                             "Camera Only\0"
+                                             "Objects Only\0"
+                                             "Zero\0");
+      if (ImGui::IsItemHovered())
+      {
+         ImGui::SetTooltip("The motion vectors SR (and SMAA T2x) get. Game: the object MVs where the game wrote them, the camera reprojection (cb10 matReprojection) elsewhere.\n"
+                           "Camera Only: the camera reprojection everywhere. Objects Only: none on the static world. Zero: none. Not saved.");
+      }
+      ImGui::Combo("MV Debug View", &g_mv_debug_view, "Off\0"
+                                                      "Motion Vectors\0"
+                                                      "Reactive Mask\0");
+      if (ImGui::IsItemHovered())
+      {
+         ImGui::SetTooltip("Shows the SR motion vectors (absolute, in pixels) or the reactive mask through Core's debug draw. Not saved.");
       }
       ImGui::Checkbox("Reactive Mask", &g_sr_reactive_enable);
       if (ImGui::IsItemHovered())

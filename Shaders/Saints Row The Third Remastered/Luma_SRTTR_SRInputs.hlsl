@@ -8,6 +8,9 @@
 #define WriteMasksRT        LumaData.CustomData1 // Not 0: the masks are written
 #define ReactiveScaleRT     LumaData.CustomData3 // main.cpp "g_sr_reactive_scale"
 #define ReactiveThresholdRT LumaData.CustomData4 // main.cpp "g_sr_reactive_threshold"
+// The MVs written (main.cpp "g_sr_mv_mode", development builds, 0 otherwise): 0 the game's (object MVs, the camera elsewhere), 1 the
+// camera everywhere, 2 object MVs only, 3 none
+#define MVModeRT LumaData.CustomData2
 
 // taa CS cb10 (TAA_PARAMS): matReprojection rows take (uv, device depth, 1) to the previous frame's clip position
 cbuffer TAA_PARAMS : register(b10)
@@ -32,9 +35,10 @@ RWTexture2D<float> OutTransparency : register(u3);   // With WriteMasksRT
 
    const float depth = Depth.Load(int3(id.xy, 0));
    const float2 encoded = EncodedMotionVectors.Load(int3(id.xy, 0));
-   float2 motion; // current - previous, in pixels
+   const bool object_motion = any(encoded != 0.0);
+   float2 motion = 0.0; // current - previous, in pixels
    // Surfaces without object motion vectors (most of the static world) are reprojected with the camera, like the game's TAA does
-   if (all(encoded == 0.0))
+   if (MVModeRT == 1 || (MVModeRT == 0 && !object_motion))
    {
       const float2 uv = (id.xy + 0.5) * texelSize;
       const float4 position = float4(uv, depth, 1.0);
@@ -43,7 +47,7 @@ RWTexture2D<float> OutTransparency : register(u3);   // With WriteMasksRT
       // None for a point the previous camera can't project (w <= 0, NaN)
       motion = previous_clip.z > 0.0 ? (uv - previous_uv) * screenSize : 0.0;
    }
-   else
+   else if (object_motion && MVModeRT != 3)
    {
       motion = encoded * 255.0 - 127.0;
    }
