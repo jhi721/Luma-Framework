@@ -423,8 +423,8 @@ namespace MotionVectorPatch
    }
 
    // A pixel shader's container, signatures and program, checked for the pixel shader patches: game targets below the layout's
-   // "target_slot", inputs below the added ones, one final ret. "targets_only" also refuses other outputs (depth writers such as
-   // dgVoodoo's depth restores).
+   // "target_slot", inputs below the added ones, one final ret ("early_returns": also unconditional rets in the body, never a retc).
+   // "targets_only" also refuses other outputs (depth writers such as dgVoodoo's depth restores).
    struct PixelShader
    {
       std::vector<Chunk> chunks;
@@ -438,7 +438,7 @@ namespace MotionVectorPatch
       size_t first_body = 0;
    };
 
-   inline bool ReadPixelShader(const uint8_t* code, size_t size, const Layout& layout, PixelShader* shader, std::string* error, bool targets_only)
+   inline bool ReadPixelShader(const uint8_t* code, size_t size, const Layout& layout, PixelShader* shader, std::string* error, bool targets_only, bool early_returns = false)
    {
       if (!ReadChunks(code, size, &shader->chunks))
          return (*error = "container", false);
@@ -458,8 +458,8 @@ namespace MotionVectorPatch
       if (!ReadProgram(*shader->program, &shader->tokens, &shader->instructions, &shader->first_body))
          return (*error = "lengths", false);
       const auto& instructions = shader->instructions;
-      if (shader->first_body >= instructions.size() || instructions.back().opcode != D3D10_SB_OPCODE_RET || std::ranges::any_of(instructions.begin() + shader->first_body, instructions.end() - 1, [](const Instruction& instruction)
-                                                                                                               { return instruction.opcode == D3D10_SB_OPCODE_RET || instruction.opcode == D3D10_SB_OPCODE_RETC; }))
+      if (shader->first_body >= instructions.size() || instructions.back().opcode != D3D10_SB_OPCODE_RET || std::ranges::any_of(instructions.begin() + shader->first_body, instructions.end() - 1, [&](const Instruction& instruction)
+                                                                                                               { return (instruction.opcode == D3D10_SB_OPCODE_RET && !early_returns) || instruction.opcode == D3D10_SB_OPCODE_RETC; }))
          return (*error = "returns", false);
       return true;
    }
@@ -596,7 +596,8 @@ namespace MotionVectorPatch
    }
 
    // FSR's reactive and transparency & composition masks from a game's alpha blended draws (first written for Mass Effect 2007).
-   // The pixel shader with the mask target: the color goes to a temp, copied to the target before the final ret, then the draw's
+   // The pixel shader with the mask target: the color goes to a temp, copied to the target before each ret (an early one too, as
+   // Saints Row: The Third Remastered's particle upsample, whose edge test samples and returns inside a branch), then the draw's
    // mask to "reactive_slot": "additive" (blended ONE onto the scene) x = reactivity max(r, g, b) * a (the color part tonemapped
    // x / (1 + x) so HDR stays within 0-1) and y = 0 (an unwritten component is undefined; the max blend keeps what another draw
    // wrote), else (blended INV_SRC_ALPHA) x and y = a, reactivity (thresholded by the fill: water, fountains) and transparency &
@@ -623,7 +624,7 @@ namespace MotionVectorPatch
    inline std::vector<uint8_t> PatchPixelShaderReactive(const uint8_t* code, size_t size, const Layout& layout, uint32_t reactive_slot, ReactiveMode mode, std::string* error, bool targets_only = true)
    {
       PixelShader shader;
-      if (!ReadPixelShader(code, size, layout, &shader, error, targets_only))
+      if (!ReadPixelShader(code, size, layout, &shader, error, targets_only, true))
          return {};
       auto& [chunks, program, input_signature, output_signature, inputs, outputs, target, tokens, instructions, first_body] = shader;
       const bool additive_one = mode == ReactiveMode::ADDITIVE_ONE;
@@ -667,31 +668,9 @@ namespace MotionVectorPatch
             }
             return added; });
 
-      // The body with the target retyped to the color temp (outputs are only ever destinations)
       const uint32_t color = temp;
       const uint32_t scratch = temp + 1;
       const uint32_t previous_position_temp = temp + 2; // The motion vector's second temp ("AppendMotionVector")
-      for (size_t i = first_body; i + 1 < instructions.size(); i++)
-      {
-         const Instruction& instruction = instructions[i];
-         const size_t offset = declarations.size();
-         declarations.insert(declarations.end(), tokens.begin() + instruction.begin, tokens.begin() + instruction.begin + instruction.length);
-         bool supported = true;
-         const bool walked = WalkOperands(tokens, instruction, [&](size_t token_position, size_t index_position)
-            {
-               uint32_t& token = declarations[offset + token_position - instruction.begin];
-               if (DECODE_D3D10_SB_OPERAND_TYPE(token) != D3D10_SB_OPERAND_TYPE_OUTPUT)
-                  return true;
-               if (index_position == no_index || DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, token) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
-                  return supported = false;
-               if (tokens[index_position] != target.reg)
-                  return true;
-               token = (token & ~D3D10_SB_OPERAND_TYPE_MASK) | ENCODE_D3D10_SB_OPERAND_TYPE(D3D10_SB_OPERAND_TYPE_TEMP);
-               declarations[offset + index_position - instruction.begin] = color;
-               return true; });
-         if (!walked || !supported)
-            return (*error = "operands", std::vector<uint8_t>());
-      }
 
       constexpr uint32_t mask_x = D3D10_SB_OPERAND_4_COMPONENT_MASK_X;
       constexpr uint32_t mov = ENCODE_D3D10_SB_OPCODE_TYPE(D3D10_SB_OPCODE_MOV) | ENCODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(5);
@@ -805,6 +784,32 @@ namespace MotionVectorPatch
       if (mask && !additive)
       {
          reactive.insert(reactive.end(), {mov | ENCODE_D3D10_SB_INSTRUCTION_SATURATE(true), Destination(D3D10_SB_OPERAND_TYPE_OUTPUT, (premultiplied ? D3D10_SB_OPERAND_4_COMPONENT_MASK_Y : mask_xy)), reactive_slot, Source(D3D10_SB_OPERAND_TYPE_TEMP, 3, 3, 3, 3), color});
+      }
+      // The body with the target retyped to the color temp (outputs are only ever destinations), the epilogue before each ret
+      for (size_t i = first_body; i + 1 < instructions.size(); i++)
+      {
+         const Instruction& instruction = instructions[i];
+         if (instruction.opcode == D3D10_SB_OPCODE_RET)
+         {
+            declarations.insert(declarations.end(), reactive.begin(), reactive.end());
+         }
+         const size_t offset = declarations.size();
+         declarations.insert(declarations.end(), tokens.begin() + instruction.begin, tokens.begin() + instruction.begin + instruction.length);
+         bool supported = true;
+         const bool walked = WalkOperands(tokens, instruction, [&](size_t token_position, size_t index_position)
+            {
+               uint32_t& token = declarations[offset + token_position - instruction.begin];
+               if (DECODE_D3D10_SB_OPERAND_TYPE(token) != D3D10_SB_OPERAND_TYPE_OUTPUT)
+                  return true;
+               if (index_position == no_index || DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, token) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
+                  return supported = false;
+               if (tokens[index_position] != target.reg)
+                  return true;
+               token = (token & ~D3D10_SB_OPERAND_TYPE_MASK) | ENCODE_D3D10_SB_OPERAND_TYPE(D3D10_SB_OPERAND_TYPE_TEMP);
+               declarations[offset + index_position - instruction.begin] = color;
+               return true; });
+         if (!walked || !supported)
+            return (*error = "operands", std::vector<uint8_t>());
       }
       declarations.insert(declarations.end(), reactive.begin(), reactive.end());
       declarations.insert(declarations.end(), tokens.begin() + instructions.back().begin, tokens.end());
