@@ -614,6 +614,8 @@ namespace
       SwapchainUpgradeType swapchain_upgrade_type = SwapchainUpgradeType::scRGB;                 // TODO: finish implementing HDR10 output (as input it'd be harder but it might be possible as a "POST_PROCESS_SPACE_TYPE")
       // Some games use a non linear swapchain (e.g. R8G8B8A8_UNORM, expected to be written and read in gamma space), but always write to it through sRGB view, so we should essentially treat it as linear
       bool force_vanilla_swapchain_linear = false;
+      // The opposite: an sRGB swapchain the game only writes through non sRGB views, so it holds gamma space values (e.g. Saints Row: The Third Remastered)
+      bool force_vanilla_swapchain_gamma = false;
 
       // In case we needed swapchain RTVs even outside of our display composition shaders, we can force create them at all times
       bool force_create_swapchain_rtvs = false;
@@ -4624,7 +4626,7 @@ namespace
       }
 #endif
 
-      swapchain_data.vanilla_was_linear_space = last_swapchain_linear_space || force_vanilla_swapchain_linear;
+      swapchain_data.vanilla_was_linear_space = (last_swapchain_linear_space || force_vanilla_swapchain_linear) && !force_vanilla_swapchain_gamma;
 #if !GAME_MAFIA_III && !GAME_DISHONORED_2 // We don't care for this case, it's dev only, if we didn't do this, when we unload shaders the game would be washed out (the UI still is)
       // We expect this define to be set to linear if the swapchain was already linear in Vanilla SDR (there might be code that makes such assumption)
       ASSERT_ONCE(!swapchain_data.vanilla_was_linear_space || (GetShaderDefineCompiledNumericalValue(POST_PROCESS_SPACE_TYPE_HASH) == 1));
