@@ -1,8 +1,8 @@
 // clang-format off
 // The game-local Common.hlsl must come first: it defines LumaGameSettings before the shared Settings.hlsl
-// declares the LumaSettings cbuffer, which PsychoV31.hlsl reads.
+// declares the LumaSettings cbuffer, which GammaCanvasDisplayMap.hlsl reads.
 #include "Includes/Common.hlsl"
-#include "../Includes/PsychoV31.hlsl"
+#include "../Includes/GammaCanvasDisplayMap.hlsl" // GammaCanvasDisplayMap (the display map)
 #include "../Includes/Reinhard.hlsl"
 // clang-format on
 
@@ -17,8 +17,9 @@
 // HDR follows Mass Effect Legendary Edition family 01 (Shaders/Mass Effect Legendary Edition/Includes/
 // Tonemap_MELE_HDRBridge.hlsli) as ported to Borderlands 2 (Luma_BL2TPS_Tonemap.hlsl): the native SDR grade is the
 // complete colour reference, a continuation of the native curve passes through a reversible bounded copy of the
-// real LUT to give HDR luminance, only that luminance is projected onto the native graded RGB ratios, and PsychoV31
-// is the only display rolloff. No path takes RGB ratios from the working value.
+// real LUT to give HDR luminance, only that luminance is projected onto the native graded RGB ratios, and the
+// C-infinity max-channel rolloff of "GammaCanvasDisplayMap" (as Saints Row IV) is the only display rolloff. No path
+// takes RGB ratios from the working value.
 //
 // The continuation is the tangent of the LINEAR-LIGHT curve G(x) = F(x)^2.2 over the curve's own input x, the
 // construction of ME2 FilmicRecovery and SR3 `SR_RecoveryGain`. The pivot is the inflection of G, scene 0.40
@@ -228,8 +229,12 @@ groupshared float3 gContinuation;
    color = color * KeyValue / (exp2(LuminanceOutput[0]) + 6.103515625e-05);
    const float2 centered = uv * 2.0 - 1.0;
    color *= 1.0 / (dot(centered, centered) * VignetteAmount * LumaSettings.GameSettings.VignetteIntensity + 1.0);
-   color = BloomAmount * (bloomSum * 0.2 - color) + color;
-   color = bloomSum * 0.2 * BloomBoost + color;
+   // Up to 1, Bloom Intensity scales both vanilla bloom weights (1 = vanilla). Above it the blend weight stays vanilla and the excess
+   // is added on top, so the bloom grows linearly and can't invert the scene.
+   const float bloomIntensity = LumaSettings.GameSettings.BloomIntensity;
+   const float3 bloom = bloomSum * 0.2;
+   color = lerp(color, bloom, saturate(BloomAmount * min(bloomIntensity, 1.0)));
+   color += bloom * (BloomAmount * max(bloomIntensity - 1.0, 0.0) + BloomBoost * bloomIntensity);
    color *= TintColor.rgb;
    color *= LumaSettings.GameSettings.Exposure;
    const float3 curveInput = color * BiasScale;
@@ -254,11 +259,13 @@ groupshared float3 gContinuation;
          recovered = SRTTR_NativeColorAtLuminance(sdrLinear, workLuminance);
       }
 
-      // See "PsychoVDisplayMap".
-      float3 hdr = PsychoVDisplayMap(recovered,
-                                     LumaSettings.GameSettings.Contrast,
-                                     LumaSettings.GameSettings.Saturation,
-                                     LumaSettings.GameSettings.HighlightsDesaturation);
+      // No hue emulation: the recovered colour keeps the native grade's RGB ratios, which already carry the bounded
+      // curve's per-channel hue turn. fxc flags the early return of "MacLeodBoynton::SolvePurity()" as an
+      // uninitialized result (X4000).
+#pragma warning(push)
+#pragma warning(disable : 4000)
+      float3 hdr = GammaCanvasDisplayMap(recovered, LumaSettings.GameSettings.Contrast, LumaSettings.GameSettings.Saturation, LumaSettings.GameSettings.HighlightsDesaturation, 0.0);
+#pragma warning(pop)
 
       // The GUI layer is blended over this in gamma space by compose; the composition rescales by UI paper white.
       hdr *= GetUIPaperWhitePreScale(LumaSettings.GamePaperWhiteNits, LumaSettings.UIPaperWhiteNits, false);

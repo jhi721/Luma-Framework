@@ -7,7 +7,7 @@
 // SDR perm's math and Luma owns the display encoding.
 // Vanilla divides the tonemap's 4x4 Bayer dither back out in the darks; that step only runs while the vanilla dither does
 // (SDR, Luma Dithering off). The GUI blend stays in gamma space, as vanilla (UI_DRAW_TYPE 2 scales the scene instead).
-// "Hide Gameplay UI" skips the GUI layer (Bink videos are drawn in it too).
+// "Hide Gameplay UI" skips the GUI layer (menu Bink videos are drawn in it too; fullscreen movies run no compose).
 // RCAS Sharpness sharpens the scene here, after anti-aliasing and before grain and GUI (the game's own sharpen is disabled).
 
 cbuffer CB_CUSTOM : register(b10)

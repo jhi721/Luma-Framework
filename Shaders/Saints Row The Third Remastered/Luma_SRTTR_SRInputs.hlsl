@@ -1,5 +1,13 @@
-// Converts the game's TAA inputs into what the SR (DLSS/FSR) implementations expect.
+// Converts the game's TAA inputs into what the SR (DLSS/FSR/XeSS/Luma TAA) implementations expect, and writes SMAA T2x's motion vectors.
 // Runs inside the TAA dispatch, so the game's TAA_PARAMS (cb10) and its depth (t1) and motion vectors (t3) SRVs are still bound.
+
+#include "../Includes/MotionVectorFill.hlsl" // WriteFsrMasks
+#include "Includes/Common.hlsl"
+
+// FSR's and Luma TAA's masks (main.cpp "DrawWithReactiveMask"), from the LumaData custom data set by main.cpp
+#define WriteMasksRT        LumaData.CustomData1 // Not 0: the masks are written
+#define ReactiveScaleRT     LumaData.CustomData3 // main.cpp "g_sr_reactive_scale"
+#define ReactiveThresholdRT LumaData.CustomData4 // main.cpp "g_sr_reactive_threshold"
 
 // taa CS cb10 (TAA_PARAMS): matReprojection rows take (uv, device depth, 1) to the previous frame's clip position
 cbuffer TAA_PARAMS : register(b10)
@@ -11,9 +19,12 @@ cbuffer TAA_PARAMS : register(b10)
 
 Texture2D<float> Depth : register(t1);                 // D24S8, standard depth (far = 1)
 Texture2D<float2> EncodedMotionVectors : register(t3); // G-buffer RT3: saturate((current - previous pixels + 127) / 255), (0, 0) = no object motion
+Texture2D<float2> MaskInput : register(t5);            // What the blended draws wrote: x reactive, y transparency & composition (max blended)
 
 RWTexture2D<float2> OutMotionVectors : register(u0); // previous - current, in pixels, y down
 RWTexture2D<float> OutDepth : register(u1);          // FSR only (no 24 bit depth format): null for DLSS, which reads Depth itself
+RWTexture2D<float> OutReactive : register(u2);       // With WriteMasksRT
+RWTexture2D<float> OutTransparency : register(u3);   // With WriteMasksRT
 
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
    if (any(id.xy >= screenSize))
@@ -39,4 +50,8 @@ RWTexture2D<float> OutDepth : register(u1);          // FSR only (no 24 bit dept
    // A w near 0 overflows the R16G16_FLOAT target to +-Inf, which DLSS spreads through its history (black filling the screen)
    OutMotionVectors[id.xy] = all(abs(motion) < 65504.0) ? -motion : 0.0;
    OutDepth[id.xy] = depth;
+   if (WriteMasksRT != 0)
+   {
+      WriteFsrMasks(OutReactive, OutTransparency, id.xy, MaskInput.Load(int3(id.xy, 0)), ReactiveScaleRT, ReactiveThresholdRT);
+   }
 }

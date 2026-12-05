@@ -1,6 +1,6 @@
 // Game-local Common: defines LumaGameSettings before the shared Settings.hlsl declares the LumaSettings cbuffer.
 // clang-format off
-// ORDER MATTERS: sorted, the shared Common comes first and its dummy LumaGameSettings wins (X3018 on every field).
+// The order matters: sorted, the shared Common would come first and its dummy LumaGameSettings would win (X3018 on every field).
 #include "GameCBuffers.hlsl"
 #include "../../Includes/Common.hlsl"
 // clang-format on

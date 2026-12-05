@@ -7,16 +7,17 @@
 
 namespace CB
 {
-// Shared with main.cpp. Exposure, ColorGradingIntensity, VignetteIntensity and FilmGrainIntensity act in SDR and
+// Shared with main.cpp. Exposure, ColorGradingIntensity, BloomIntensity, VignetteIntensity and FilmGrainIntensity act in SDR and
 // HDR; Contrast, Saturation and HighlightsDesaturation only on the HDR display path; Dithering in both compose passes.
 struct LumaGameSettings
 {
    float RCASSharpness;          // 0 = off. RCAS on the scene in compose, before grain and GUI.
    float Exposure;               // 1 = vanilla. Multiplies the scene before the tone curve.
-   float Contrast;               // 1 = vanilla. PsychoV31's contrast (its cone response power).
-   float Saturation;             // 1 = vanilla. PsychoV31's purity.
-   float HighlightsDesaturation; // 0 = off. PsychoV31 highlights desaturation (its "dechroma").
+   float Contrast;               // 1 = vanilla. Power of relative luminance around mid gray, before the display map's rolloff.
+   float Saturation;             // 1 = vanilla. Scales the linear RGB residual from relative luminance, before the rolloff.
+   float HighlightsDesaturation; // 0 = off. Whitening of highlights above 1.5 toward a per-channel Reinhard (MacLeod-Boynton).
    float ColorGradingIntensity;  // 1 = vanilla. Blends the grade (TintColor.w saturation + LUT) with its input code.
+   float BloomIntensity;         // 1 = vanilla, 0 = none. Scales the tonemap's BloomAmount and BloomBoost; above 1 the excess is added on top of the vanilla blend.
    float VignetteIntensity;      // 1 = vanilla, 0 = none. Scales the tonemap's VignetteAmount.
    float FilmGrainIntensity;     // 1 = vanilla, 0 = off. Scales the compose's NoiseLevel.
    float Dithering;              // 0/1. Output dither in the compose passes; replaces the vanilla SDR Bayer dither.

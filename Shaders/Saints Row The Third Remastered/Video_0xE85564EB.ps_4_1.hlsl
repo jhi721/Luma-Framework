@@ -22,7 +22,7 @@ void main(float4 pos : SV_Position, float2 uv : TEXCOORD0, float4 vertexColor : 
    const float y = Y_texTexture.Sample(Sampler_Aniso_WW, uv).x;
    const float cr = Cr_texTexture.Sample(Sampler_Aniso_WW, uv).x;
    const float cb = Cb_texTexture.Sample(Sampler_Aniso_WW, uv).x;
-   float4 color = float4(YUVtoRGB(y, cr, cb, 3), 1.0) * vertexColor; // BT.601 limited range, the vanilla coefficients
+   float4 color = float4(YUVtoRGB(y, cr, cb, 3), 1.0) * vertexColor; // The vanilla coefficients
    if (color.a * Tint_color.a - Alpha_test_ref < 0.0)
       discard;
    // The vanilla 8-bit targets clamped the conversion (negatives and whites up to 1.25)
