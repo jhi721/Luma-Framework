@@ -1,6 +1,7 @@
 // Thief: The Dark Project Remastered - KEX movie decode (Y'CbCr -> R'G'B' into an RGBA8 1080p target, then blitted raw onto the swapchain
 // by "default" 0x9D7C808A): 0x15447A94 "yuvMovieDisplay_R" (three R8 planes), 0x89812884 "yuvMovieDisplay_RG" (Y' plane + CbCr plane).
-// The webm videos are tagged BT.709 limited range; vanilla decoded them with the BT.601 matrix.
+// Vanilla decodes every video with the BT.601 matrix. The 1920 wide webm are tagged (and encoded) BT.709; the rest (1440x1080
+// b18/credits, the SD vault originals) are untagged or tagged BT.601 and encoded BT.601. All are limited range.
 #include "Includes/Common.hlsl"
 
 Texture2D<float4> tYUVSamp0 : register(t0); // Y'
@@ -23,8 +24,11 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0, float4 vertexColor 
    const float cb = cbcr.x;
    const float cr = cbcr.y;
 #endif
-   // BT.709 limited range (8 bit code values 16..235, chroma centered at 128); the vanilla UNORM target clipped the result
-   float3 color = saturate(YUVtoRGB(luma, cr, cb, 1));
+   // The Y' plane has the video's own size: 1920 wide = BT.709, narrower = BT.601 (YUVtoRGB types 1 and 3, both limited range)
+   uint luma_width, luma_height;
+   tYUVSamp0.GetDimensions(luma_width, luma_height);
+   // The vanilla UNORM target clipped the result
+   float3 color = saturate(YUVtoRGB(luma, cr, cb, luma_width >= 1920 ? 1 : 3));
 
    color = gamma_to_linear(color);
    // PumboAutoHDR also no-ops in SDR output (peak == paper white)
