@@ -360,6 +360,8 @@ namespace SRBridge
                impls[int(api)]->ReleaseResources(custom_data.inner[int(api)]);
             }
          }
+         // The released upscaler's version name pointed into its host: the UI would read it freed until the next draw
+         Mirror(custom_data);
       }
 
       virtual void ReleaseRetired(SR::InstanceData* data) override
