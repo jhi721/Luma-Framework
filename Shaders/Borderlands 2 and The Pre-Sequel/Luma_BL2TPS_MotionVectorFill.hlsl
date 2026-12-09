@@ -1,17 +1,9 @@
-// Builds the upscaler inputs from the scene's alpha, which holds the encoded view depth: the device depth, the camera motion (the vc4
-// view projection, turned into column vectors on the CPU with the PreViewTranslation change included) and, when enabled, FSR's masks.
-// The device depth isn't reversed. As in ME1's fill, it comes from the alpha as the game's depth has no shader resource view.
+// DLSS/FSR inputs from the scene's alpha, the encoded view depth (see "Includes/SceneDepth.hlsl"): the device depth, the camera
+// motion (vc4 view projection, turned into column vectors on the CPU, PreViewTranslation change included) and, when enabled, FSR's
+// masks (see "Includes/MotionVectorFill.hlsl"). Depth isn't reversed. As in ME1's fill, the game has no depth view to read.
 
-// The marker the motion vector target is cleared to at the frame start (the largest float16): its pixels no patched draw wrote (sky,
-// unpatched draws) get the camera motion. Test "!(x < MOTION_VECTOR_MARKER)" so a NaN one gets it too.
-#define MOTION_VECTOR_MARKER 65504.0
-
-// The scene's alpha holds Gearbox's EncodeFloatW of the view depth W (Common.usf, "GBX:Zoner"): -(W / 32)^2 up to 4096 units,
-// (W / 8192)^2 past it, the sky clamped to 65503 (stored as fp16's 65472 or 65504). The inverse, in game units.
-float DecodeFloatW(float encoded)
-{
-   return sqrt(abs(encoded)) * (encoded > 0.0 ? 8192.0 : 32.0);
-}
+#include "../Includes/MotionVectorFill.hlsl"
+#include "Includes/SceneDepth.hlsl"
 
 cbuffer MotionVectorFill : register(b0)
 {
@@ -38,24 +30,12 @@ RWTexture2D<float> transparency : register(u3);
       return;
    if (reactive_enabled != 0.0)
    {
-      // FSR's masks, from what the alpha blended draws wrote to the mask target ("MotionVectorPatch::PatchPixelShaderReactive", max
-      // blended, x reactive and y transparency & composition). These draws have no motion vectors of their own, so FSR would keep the
-      // history of what's behind them (ghosting). Reactive comes from all of them: scaled, then 0 under the threshold and 0.9 over it
-      // (a low value shakes static glows), or capped at 0.9 without a threshold so FSR keeps a little history. Transparency &
-      // composition comes from the non-additive ones (smoke, glass, water) as is, as AMD's sample passes the alpha.
-      const float2 mask = mask_input.Load(int3(id.xy, 0));
-      const float reactivity = mask.x * reactive_scale;
-      reactive[id.xy] = reactive_threshold > 0.0 ? (reactivity < reactive_threshold ? 0.0 : 0.9) : min(reactivity, 0.9);
-      transparency[id.xy] = mask.y;
+      WriteFsrMasks(reactive, transparency, id.xy, mask_input.Load(int3(id.xy, 0)), reactive_scale, reactive_threshold);
    }
    // max() also drops a NaN; a cleared (0) alpha lands on the near plane
    const float depth = saturate(depth_from_view.x + depth_from_view.y / max(DecodeFloatW(scene.Load(int3(id.xy, 0)).a), 1e-4));
    device_depth[id.xy] = depth;
-   if (motion_vectors[id.xy].x < MOTION_VECTOR_MARKER)
+   if (IsObjectMotion(motion_vectors[id.xy]))
       return;
-   // The camera motion: the device depth reprojected from the current to the previous frame's camera ("reprojection", column
-   // vectors). Previous minus current, UV space, like the patched draws.
-   const float4 current = float4((id.xy + 0.5) / size * float2(2.0, -2.0) + float2(-1.0, 1.0) - jitter_ndc, depth, 1.0);
-   const float4 previous = mul(reprojection, current);
-   motion_vectors[id.xy] = (previous.xy / previous.w - current.xy) * float2(0.5, -0.5);
+   WriteCameraMotion(motion_vectors, id.xy, size, reprojection, jitter_ndc, depth);
 }

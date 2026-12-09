@@ -7,6 +7,7 @@
 #include "../Includes/CInfinityRolloff.hlsl" // Tonemap::CInfinityRollOff::MaxChannel (the display map)
 #include "../Includes/Reinhard.hlsl" // Reinhard::ReinhardPiecewise (highlight whitening reference)
 #include "../Includes/MacLeodBoynton.hlsl" // MacLeodBoynton::HueAndPurityEmulationBT2020
+#include "../Includes/DgVoodoo.hlsl" // DGV_MAIN_SIGNATURE
 // clang-format on
 
 // fxc flags the early return of "MacLeodBoynton::SolvePurity()" as an uninitialized result (X4000). It comes at code generation, so
@@ -14,9 +15,9 @@
 #pragma warning(disable : 4000)
 
 // Borderlands 2 + The Pre-Sequel — uber post-process / tonemap SHARED IMPLEMENTATION (UE3, via dgVoodoo D3D9->11).
-// Holds the grade body as RunTonemap(); the per-hash wrapper files (Tonemap_0x<HASH>.ps_5_0.hlsl, one per game ×
-// dgVoodoo version) declare the full UE3 interpolator set + main() and forward to it. No hash in this filename ->
-// not matched/replaced directly; it is #included by the wrappers.
+// Holds the main() with the grade body, over the full UE3 interpolator set; the per-hash wrapper files
+// (Tonemap_0x<HASH>.ps_5_0.hlsl, one per game × dgVoodoo version) set the slot map and include it. No hash in this
+// filename -> not matched/replaced directly.
 //
 // Vanilla body (DOF + screen-blend bloom + vignette + ImageAdjustments + 16-slice ColorGradingLUT) transcribed
 // VERBATIM (register-level) from the readable DX9 BL2 tonemap (tonemap_0x54ED86A0.ps_3_0),
@@ -31,7 +32,7 @@
 // (its scene still gets the user Exposure, Bloom and Vignette controls, and Luma's pyramidal bloom is on by default).
 //
 // This is NOT inverse tonemapping, NOT hue restoration from the raw scene, and NOT MELE family 05's hard-clip
-// treatment: no path anywhere takes chroma from the working value.
+// treatment: no path anywhere takes the working value's channel ratios.
 // The per-channel ImageAdjustments curve below MUST keep the original's swizzles (r0.zzxy / r3.z,w,xy) — a
 // "cleaner" rewrite swaps channels and casts the whole image green.
 
@@ -77,10 +78,6 @@ SamplerState s2_s : register(TM_S_VIGNETTE); // BL2 s2 / TPS s3
 SamplerState s3_s : register(TM_S_LUT);      // BL2 s3 / TPS s4
 SamplerState s4_s : register(TM_S_DOF);      // BL2 s4 / TPS s5
 
-cbuffer cb3 : register(b3)
-{
-   float4 cb3[77];
-}
 cbuffer cb4 : register(b4)
 {
    float4 cb4[236];
@@ -95,7 +92,7 @@ cbuffer cb4 : register(b4)
 #define VignetteColor                    cb4[22] // c14
 
 // ====================== HDR luminance reconstruction ======================
-// The native branch in RunTonemap owns the colour; everything here owns the range. See the file
+// The native branch in main owns the colour; everything here owns the range. See the file
 // header for the contract - only Y crosses from the working value to the output.
 
 #define BL2TPS_HDR_BRIDGE_SHOULDER        0.75
@@ -119,25 +116,8 @@ bool BL2TPS_IsFiniteNonNegative(float3 v)
    return all(v >= 0.0) && all(v <= FLT_MAX);
 }
 
-// The shoulder the max-channel proxy rides: identity at and below k, C1 across the seam, asymptotic
-// to 1. This is Reinhard::ReinhardRange specialized to the only arguments this shader ever passed it
-// - In_Peak = -1, Out_Peak = 1, ClampOutput = false - and to its only caller, which has already
-// established peak > k. Under those the generic body loses its dead In_Peak > 0 range restore, its
-// trailing (Color <= k) select, and ReinhardSimple's abs(), which is the identity on a positive
-// argument. What survives is the same float32 operation sequence, so it returns the same bits:
-// checked against the generic helper over 2.6M values, including 20k ULP above the seam.
-//
-// Do NOT fold this to (peak - 0.5625) / (peak - 0.5). It is algebraically equal and reorders the
-// rounding, which is exactly what this pass is not allowed to do.
-float BL2TPS_CompressWorkingPeak(float peak)
-{
-   const float k = BL2TPS_HDR_BRIDGE_SHOULDER;
-   const float x = peak - k;
-   return k + x / (x / (1.0 - k) + 1.0);
-}
-
 // The native 16-slice trilinear LUT read, reproduced for the working branch. NOT a generic LUT
-// sampler: it is the block in RunTonemap transcribed against its own compiled listing, and two of
+// sampler: it is the block in main transcribed against its own compiled listing, and two of
 // its constants are traps.
 //
 // Routing, decoded from the ImageAdjustments output (it reaches the native block as (B, B, R, G),
@@ -176,7 +156,7 @@ float3 BL2TPS_SampleColorGradeGamma(float3 gammaRGB)
 // exactly W*c - a pure gain, not an approximation of one. Continuing THAT branch over the whole
 // positive range gives E(c) = W*c: the response the game itself applies to everything below mid-gray,
 // with the Reinhard shoulder and the clip at scene >= 14 simply absent. No asymptote, no invented
-// curve, no second tonemapper - the C-infinity rolloff alone owns the display mapping.
+// curve, no second tonemapper - the rolloff alone owns the display mapping.
 //
 // Valid only for K == 0, which is every constant set captured so far. A non-zero K mixes the toe in
 // and W*c stops being the native response, so this declines and the caller keeps the exact native
@@ -226,7 +206,7 @@ bool BL2TPS_TryBuildWorkingLuminance(float3 curveInput, out float targetLuminanc
    float q = 1.0;
    if (m > k)
    {
-      q = BL2TPS_CompressWorkingPeak(m) / m;
+      q = Reinhard::ReinhardRange(m, k).x / m;
    }
 
    // Every check runs BEFORE the pow, the division and the LUT read it protects. An invalid working
@@ -279,8 +259,8 @@ bool BL2TPS_TryBuildWorkingLuminance(float3 curveInput, out float targetLuminanc
 // linear BT.709 luminance on both sides, so on a finite positive reference the reference's channel
 // ratios survive exactly: the per-channel shift, the LUT tint and the whitening the native chain
 // produced are kept, not undone. A coloured reference stays coloured, equal channels stay equal, and
-// a channel the grade zeroed is not refilled. Of the working value only Y is used; its own hue and
-// chroma are deliberately discarded.
+// a channel the grade zeroed is not refilled. Of the working value only Y is used; its own channel
+// ratios (hue, colorfulness) are deliberately discarded.
 //
 // Guard contract, deliberately not one blanket fallback:
 //   the WHOLE reference triple is validated, not only its luminance: a dot product returns a finite
@@ -325,10 +305,9 @@ float3 BL2TPS_NativeColorAtLuminance(float3 nativeReferenceLinear, float targetL
 }
 
 // The tonemap grade. v5 = TEXCOORD0 (DOF radial/kernel coords in .zw), v6 = TEXCOORD1 (scene UV .xy, half-res DOF
-// UV .zw) — the only interpolators the body uses. Returns the final gamma-space color (o0.a is always 0).
-float4 RunTonemap(float4 v5, float4 v6)
+// UV .zw): the only interpolators the body uses.
+void main(DGV_MAIN_SIGNATURE)
 {
-   float4 o;
    float4 r0, r1, r2, r3;
 
    // --- DOF composite (verbatim) ---
@@ -355,14 +334,15 @@ float4 RunTonemap(float4 v5, float4 v6)
       // Luma pyramidal bloom (t5, built by the mod from the fp16 scene; the game's is UNORM-clamped). Composited like
       // the vanilla branch below - the artists' per-area tint and the x4 - so BloomIntensity 1 is vanilla strength
       // (it arrives pre-scaled by the pyramid-to-native energy ratio, main.cpp). The vanilla screen-blend gate
-      // (saturate(exp2(-3*luma) * .w)) is deliberately skipped: an 8-bit approximation that cancels the glow of the
+      // (saturate(exp2(-3 * weighted RGB) * .w)) is deliberately skipped: an 8-bit approximation that cancels the glow of the
       // brightest sources, the one thing this bloom exists to fix.
       float3 lumaBloom = t5.SampleLevel(s1_s, v6.xy, 0).rgb;
       hdrColor += lumaBloom * (BloomTintAndScreenBlendThreshold.xyz * (4.0 * LumaSettings.GameSettings.BloomIntensity));
    }
    else
    {
-      // Vanilla bloom (screen-blend gated by luminance, t1), never scaled: Bloom Intensity belongs to the Luma pyramid.
+      // Vanilla bloom (t1, screen-blend gated by a (0.3, 0.59, 0.11) weighted sum of the linear scene), never scaled: Bloom
+      // Intensity belongs to the Luma pyramid.
       r0.w = dot(hdrColor, float3(0.300000012, 0.589999974, 0.109999999));
       r0.w = r0.w * -3;
       r0.w = exp2(r0.w);
@@ -374,7 +354,7 @@ float4 RunTonemap(float4 v5, float4 v6)
    }
 
 #if TM_HAS_LIGHTSHAFT
-   // Light shafts / god rays (TPS only), verbatim from tps_tonemap_0xF8997849: an inverse-luminance gate (adds only
+   // Light shafts / god rays (TPS only), verbatim from tps_tonemap_0xF8997849: the same inverse weighted RGB gate (adds only
    // into darker pixels), additive x4 colour, and a per-pixel attenuation in .a where shafts occlude.
    {
       float lsGate = saturate(exp2(dot(hdrColor, float3(0.300000012, 0.589999974, 0.109999999)) * -3.0));
@@ -390,7 +370,6 @@ float4 RunTonemap(float4 v5, float4 v6)
    r0.xyz = hdrColor;
 
    // --- vignette (verbatim) ---
-   float3 vignetteColor = r0.rgb;
    r1.xyz = r0.xyz * VignetteColor.xyz;
    r2.xyz = r0.xyz * -VignetteColor.xyz + r0.xyz;
    r1.xyz = v6.y * r2.xyz + r1.xyz;
@@ -404,28 +383,27 @@ float4 RunTonemap(float4 v5, float4 v6)
    r0.w = r2.y + -VignetteSettings.x;
    r0.xyz = (r0.w >= 0) ? r0.xyz : r1.xyz;
    // User Vignette Intensity: lerp between the pre-vignette color and the vignetted result (1 = vanilla, 0 = none).
-   r0.xyz = lerp(vignetteColor, r0.xyz, LumaSettings.GameSettings.VignetteIntensity);
+   r0.xyz = lerp(hdrColor, r0.xyz, LumaSettings.GameSettings.VignetteIntensity);
 
    // The curve's own input: post-vignette, pre-curve and UNCLIPPED - the physical colour before the native
    // per-channel curve compresses it. The HDR reconstruction continues the curve from here, and the native
    // branch below runs on this same value, unchanged.
    const float3 curveInput = r0.xyz;
 
-   // --- ImageAdjustments per-channel curve (verbatim; keep swizzles exactly) ---
+   // --- ImageAdjustments per-channel curve (vanilla's operations, dgVoodoo's guards through DgVoodoo.hlsl; keep swizzles exactly) ---
    r1 = r0.zzxy + -ImageAdjustments2.z;
    r1 = saturate(r1 * 10000);
    r2.xyz = r0.xyz + ImageAdjustments2.x;
    // Native guards: a zero divisor becomes 1e37 instead of inf, and log runs on |x| with -inf pinned to -1e37, so a
    // negative or zero channel still yields a finite value rather than NaN.
-   r3.z = (abs(r2.x) > 0.0) ? 1 / abs(r2.x) : 1e37;
-   r3.w = (abs(r2.y) > 0.0) ? 1 / abs(r2.y) : 1e37;
-   r3.xy = (abs(r2.z) > 0.0) ? 1 / abs(r2.z) : 1e37;
+   r3.z = DgVoodooRcp(abs(r2.x));
+   r3.w = DgVoodooRcp(abs(r2.y));
+   r3.xy = DgVoodooRcp(abs(r2.z));
    r2 = r0.zzxy * r3;
    r0.xyz = r0.xyz * ImageAdjustments2.w;
-   r3.x = log2(abs(r0.x));
-   r3.y = log2(abs(r0.y));
-   r3.z = log2(abs(r0.z));
-   r3.xyz = (asuint(r3.xyz) == 0xff800000u) ? -1e37 : r3.xyz;
+   r3.x = DgVoodooLog2(r0.x);
+   r3.y = DgVoodooLog2(r0.y);
+   r3.z = DgVoodooLog2(r0.z);
    r0.xyz = r3.xyz * 0.454545468;
    r3.z = exp2(r0.x);
    r3.w = exp2(r0.y);
@@ -446,13 +424,12 @@ float4 RunTonemap(float4 v5, float4 v6)
    r2 = t3.Sample(s3_s, r1.zw);
    r1 = t3.Sample(s3_s, r1.xy);
    r0.yzw = (-r1.xxyz + r2.xxyz).yzw;
-   o.xyz = r0.x * r0.yzw + r1.xyz;
+   o0.xyz = r0.x * r0.yzw + r1.xyz;
 
    // ====================== Luma HDR output ======================
-   // o.rgb is the native graded look in gamma space and the COMPLETE colour reference (see the file header): HDR
+   // o0.rgb is the native graded look in gamma space and the COMPLETE colour reference (see the file header): HDR
    // replaces its luminance and nothing else, SDR presents it untouched.
-   float3 gradedSdrGamma = o.rgb;
-   float3 sdrLinear = gamma_to_linear(gradedSdrGamma, GCT_MIRROR);
+   float3 sdrLinear = gamma_to_linear(o0.rgb, GCT_MIRROR);
 
    float3 postProcessedColor;
 
@@ -471,8 +448,9 @@ float4 RunTonemap(float4 v5, float4 v6)
       }
 
       // Highlights Desaturation, off by default: the purity of a per-channel ReinhardPiecewise(5, 1.5) of the colour in BT.2020,
-      // but no hue from it: the native grade's LUT already turned the hue toward yellow white, a second turn would stack on it
-      // (see the file header). Skipped below the shoulder, where the reference is the colour itself.
+      // as in The Witcher 2 and Borderlands GOTY, but no hue from it (they pass 1.0): the native grade's LUT already turned the hue
+      // toward yellow white, a second turn would stack on it (see the file header).
+      // Skipped below the shoulder, where the reference is the colour itself.
       const float highlightDechroma = LumaSettings.GameSettings.HighlightDechroma;
       [branch] if (highlightDechroma != 0.0)
       {
@@ -505,17 +483,15 @@ float4 RunTonemap(float4 v5, float4 v6)
       postProcessedColor = sdrLinear;
    }
 
-#if UI_DRAW_TYPE >= 2
    // Pre-scale so the gamma-SDR HUD drawn on top (not pre-scaled) lands at UIPaperWhite after the composition
    // rescales the buffer by it; the scene then lands at GamePaperWhite. Gives the HUD its own paper white.
-   postProcessedColor *= LumaSettings.GamePaperWhiteNits / max(LumaSettings.UIPaperWhiteNits, 1.0);
-#endif
+   postProcessedColor *= GetUIPaperWhitePreScale(LumaSettings.GamePaperWhiteNits, LumaSettings.UIPaperWhiteNits, false);
 
    // Sanitize (signed LUT excursions, the user grade and the display map can emit NaN/negatives -> garbage on the swapchain).
-   postProcessedColor = (postProcessedColor == postProcessedColor) ? postProcessedColor : 0.0; // NaN -> 0
+   // max returns the non-NaN operand, so NaN -> 0 too.
    postProcessedColor = max(0.0, postProcessedColor);
 
-   // GCT_NONE, not GCT_MIRROR: the two lines above already forced this non-negative, so the mirror's
+   // GCT_NONE, not GCT_MIRROR: the line above already forced this non-negative, so the mirror's
    // sign round trip would be dead weight. The SDR decode further up keeps its mirror - the native
    // trilinear read really can hand it a signed excursion.
    postProcessedColor = linear_to_gamma(postProcessedColor, GCT_NONE);
@@ -524,17 +500,9 @@ float4 RunTonemap(float4 v5, float4 v6)
 #if TONEMAP_TYPE >= 1
    if (LumaSettings.GameSettings.Dithering > 0.5)
    {
-      if (LumaSettings.DisplayMode == 0)
-         ApplyDithering(postProcessedColor, v6.xy, true, 1.0, 8u, LumaSettings.FrameIndex, true);
-      else
-      {
-         const float pqScale = max(LumaSettings.UIPaperWhiteNits, 1.0) / HDR10_MaxWhiteNits;
-         float3 pq = Linear_to_PQ(BT709_To_BT2020(gamma_to_linear(postProcessedColor, GCT_MIRROR) * pqScale), GCT_MIRROR);
-         ApplyDithering(pq, v6.xy, true, 1.0, 10u, LumaSettings.FrameIndex, true);
-         postProcessedColor = linear_to_gamma(BT2020_To_BT709(PQ_to_Linear(pq, GCT_MIRROR)) / pqScale, GCT_MIRROR);
-      }
+      ApplyOutputDithering(postProcessedColor, v6.xy, true, LumaSettings.DisplayMode != 0, LumaSettings.UIPaperWhiteNits);
    }
 #endif
 
-   return float4(postProcessedColor, 0.0); // vanilla wrote o0.w = 0
+   o0 = float4(postProcessedColor, 0.0); // vanilla wrote o0.w = 0
 }
