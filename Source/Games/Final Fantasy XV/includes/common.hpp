@@ -2,12 +2,11 @@
 
 #include <atomic>
 #include <memory>
-#include <mutex>
 #include <numbers>
 #include <unordered_map>
+#include "log.hpp"
 #include "native_cbuffers.hpp"
 #include "upscale_tracking.hpp"
-#include "rain.hpp"
 
 struct GameDeviceDataFFXV final : public GameDeviceData
 {
@@ -43,47 +42,67 @@ struct GameDeviceDataFFXV final : public GameDeviceData
    bool has_processed_view_buffer = false;
 
    float2 taa_jitters = {0, 0};
-   float2 taa_jitter_uv = {};
    float2 projection_jitters = {0, 0};
 
    // Post-TAA upscale tracking
    UpscaleTrackingState upscale_tracking;
 
-   DrawStateStack<DrawStateStackType::ExtendedGraphics> taa_state;
+   // Recipe patch bindings resolved at patch-apply time. Presence in the map
+   // implies the shader was patched; "ready" flips on present when the clone
+   // was actually published (OnPatchedShadersPublished).
+   struct FFXVDxpBindingEntry
+   {
+      uint32_t fast_noise_bind_point = UINT32_MAX;
+      uint32_t frame_constants_bind_point = UINT32_MAX;
+      bool ready = false;
+   };
+   // Pending entries (written by the patch provider thread, under pending_mutex).
+   mutable std::mutex pending_mutex;
+   std::unordered_map<uint32_t, FFXVDxpBindingEntry> pending_dxp_bindings;
+   // Finalized entries: updated only on the render thread (lazy clone create
+   // at bind / present), read per-draw without locks (draw and present run on
+   // the same thread).
+   std::unordered_map<uint32_t, FFXVDxpBindingEntry> dxp_bindings;
 
-   FFXVRainLayer rain;
+   // Runtime patch toggle (reference): ON by default, disabled per draw via
+   // UseShaderVariant. Atomic (UI writes, render reads).
+   std::atomic<bool> dithering_patch_enabled = true;
 
-   // VBAO foliage mask: the G-buffer depth stencil (found at the linear depth pass, valid for this frame), its stencil view (cached while the resource stays the same),
-   // and the mask texture at the AO resolution (R8_UINT, 1 = foliage)
-   ComPtr<ID3D11Resource> gbuffer_depth_stencil;
-   ComPtr<ID3D11ShaderResourceView> stencil_srv;
-   const ID3D11Resource* stencil_srv_source = nullptr; // The stencil view keeps its resource alive, so the address can't be reused while it's cached
-   ComPtr<ID3D11Texture2D> foliage_mask;
-   ComPtr<ID3D11ShaderResourceView> foliage_mask_srv;
-   ComPtr<ID3D11UnorderedAccessView> foliage_mask_uav;
-   bool foliage_mask_failed_logged = false;
+   // Luma bloom
+   ComPtr<ID3D11ShaderResourceView> bloom_scene_srv;
+   ComPtr<ID3D11Buffer> bloom_globals_cb;   // game's _Globals b0 captured at highpass
+   bool captured_bloom_scene = false;
 
-   // Foliage mip bias: per depth stencil state (immutable, kept alive so its address can't be reused) whether it's a G-buffer stencil write,
-   // and per sampler Luma bound (anisotropic, with the SR mip bias) its copy with the foliage bias correction.
-   std::mutex foliage_mip_bias_mutex;
-   std::unordered_map<const ID3D11DepthStencilState*, std::pair<ComPtr<ID3D11DepthStencilState>, bool>> gbuffer_stencil_write_states;
-   std::unordered_map<const ID3D11SamplerState*, std::pair<ComPtr<ID3D11SamplerState>, ComPtr<ID3D11SamplerState>>> foliage_samplers; // Source (kept alive), biased copy
-   float foliage_samplers_mip_lod_bias_offset = 0.f; // The SR mip bias the sampler copies were built with
+#if DEVELOPMENT || TEST
+   uint32_t dbg_replaced_srvs = 0;
+   uint32_t dbg_replaced_rtvs = 0;
+   uint32_t dbg_replaced_viewports = 0;
+   uint32_t dbg_replaced_scissors = 0;
+   // When true, log unmodified viewport/scissor state for intermediate passes between TAA and Upscale
+   bool dbg_log_baseline_state = false;
+#endif
 
    void ResetPerFrameData()
    {
-      gbuffer_depth_stencil = nullptr;
 
       // Clear per-frame source links while keeping persistent pooled allocations.
       upscale_tracking.ResetFrame();
-      rain.ResetFrame();
+
+#if DEVELOPMENT || TEST
+      dbg_replaced_srvs = 0;
+      dbg_replaced_rtvs = 0;
+      dbg_replaced_viewports = 0;
+      dbg_replaced_scissors = 0;
+#endif
 
       has_drawn_upscaling = false;
       has_drawn_tonemap = false;
-      taa_state.state.reset();
       found_taa_cb = false;
       has_processed_view_buffer = false;
       found_per_view_globals = false;
 
+      captured_bloom_scene = false;
+      bloom_scene_srv.reset();
+      bloom_globals_cb.reset();
    }
 };
