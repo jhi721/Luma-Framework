@@ -1,32 +1,30 @@
-// Medal of Honor: Airborne — UE3 DOFAndBloomGather (VS 0xE3D90B67). Replacement, for ONE purpose: to switch the
-// game's own bloom off at its source when the Luma HDR bloom pyramid replaces it.
+// Medal of Honor: Airborne UE3 DOFAndBloomGather (VS 0xE3D90B67). Replaced to switch the game's bloom off at its source
+// when the Luma bloom pyramid replaces it, and under DLSS/FSR to take the DoF amount from a per pixel history instead of
+// the jittered depth (see "DoFAmountHistory").
 //
-// WHY THIS PASS AND NOT THE GRADE. This shader writes a single quarter-res target that carries BOTH the depth-of
-// -field blur and the bloom, summed into .xyz, with the DoF weight in .w:
+// Why this pass and not the grade: this shader writes one quarter res target that sums the depth of field blur and the
+// bloom into .xyz, with the DoF weight in .w:
 //    o0.xyz = (blurAmount * avgOfFourTaps + bloom * 0.25) * 0.25,   o0.w = blurAmount * 0.25
-// so there is nothing downstream that can drop the bloom without taking DoF with it — the grade's Bloom
-// Intensity scales that whole numerator, which dims the defocus colour too. Here the bloom is still a separate
-// summand, so scaling it away leaves the DoF math untouched, bit for bit.
+// Nothing downstream can drop the bloom without the DoF, and scaling that sum in the grade would dim the defocus color
+// too. Here the bloom is still a separate summand, so removing it leaves the DoF math untouched, bit for bit.
 //
-// Everything else is a transcription of the original disassembly. Two details of the vanilla bright-pass are
-// deliberately reproduced rather than "fixed", because with Luma bloom off this pass must stay vanilla:
-//  - it keeps the WHOLE tap when any channel exceeds 1.0 (not the excess over the threshold), and
-//  - only the FIRST TWO of the four taps feed it, while all four feed the DoF average.
+// The rest is transcribed from the original disassembly. Two details of the vanilla bright-pass stay as they are,
+// because with Luma bloom off this pass must stay vanilla:
+//  - it keeps the whole tap when any channel exceeds 1, not the excess over the threshold;
+//  - only the first two of the four taps feed it, while all four feed the DoF average.
 
 // clang-format off
-// ORDER IS LOAD-BEARING - do not sort. The game-local "Includes/Common.hlsl" MUST come first: it defines
-// LUMA_GAME_CB_STRUCTS (via GameCBuffers.hlsl) BEFORE any shared header pulls Settings.hlsl, so
-// LumaSettings.GameSettings resolves to the real grade struct rather than the empty dummy.
-#include "Includes/Common.hlsl"       // game-local: LumaSettings.GameSettings.LumaBloomEnable
+#include "Includes/Common.hlsl"       // first (see its header): LumaSettings.GameSettings.LumaBloomEnable
 #include "Includes/GameBindings.hlsl" // b3/b4, the dgVoodoo masks, ApplyDgvMask, DoFBlurAmount
 // clang-format on
 
-// Only what this pass samples; the grade's t1/t6 are none of its business.
 SamplerState SceneColorTextureSampler_s : register(s0);
-Texture2D<float4> SceneColorTexture : register(t0); // fp16 scene color; .w carries SCENE DEPTH, not alpha
+Texture2D<float4> SceneColorTexture : register(t0); // fp16 scene color, alpha = linear scene depth
+// DLSS/FSR only: every scene pixel's DoF amount accumulated over frames ("Luma_MOHA_DOFHistory.hlsl")
+Texture2D<float> DoFAmountHistory : register(t1);
 
-// cb4 is dgVoodoo's SHARED constant mirror, so the same row means different things per pass: row 10 is the grade's
-// shadows lift, but HERE it is the engine's bloom scale (measured 1.0). Named per pass on purpose.
+// Row meanings are per pass (see "GameBindings.hlsl"): row 10 is the grade's shadows lift, but here the engine's bloom
+// scale (measured 1).
 #define DoFBloomScale PsConstants[10] // .x = bloom scale
 #define DoFParams     PsConstants[8]  // .x focus distance, .y 1/range, .z falloff exponent
 #define DoFMaxBlur    PsConstants[9]  // .x max blur near, .y max blur far
@@ -38,42 +36,39 @@ float3 BrightPassUE3(float3 c)
    return any(above) ? c : (float3)0.0;
 }
 
-// Full 13-entry interpolator layout, declared in order even where unread: linkage is by REGISTER (see
-// Luma_MOHA_Tonemap.hlsl). The four tap positions are (v5.xy, v6.xy, v5.wz, v6.wz) - note the swapped second pair.
-void main(
-    float4 v0 : SV_POSITION0,
-    float4 v1 : TEXCOORD8,
-    float4 v2 : COLOR0,
-    float4 v3 : COLOR1,
-    float4 v4 : TEXCOORD9,
-    float4 v5 : TEXCOORD0,
-    float4 v6 : TEXCOORD1,
-    float4 v7 : TEXCOORD2,
-    float4 v8 : TEXCOORD3,
-    float4 v9 : TEXCOORD4,
-    float4 v10 : TEXCOORD5,
-    float4 v11 : TEXCOORD6,
-    float4 v12 : TEXCOORD7,
-    out float4 o0 : SV_TARGET0)
+// The four tap positions are (v5.xy, v6.xy, v5.wz, v6.wz), note the swapped second pair.
+void main(DGV_MAIN_SIGNATURE)
 {
    const float4 s0 = ApplyDgvMask(SceneColorTexture.Sample(SceneColorTextureSampler_s, v5.xy), DgvMaskT0, DgvFillT0);
    const float4 s1 = ApplyDgvMask(SceneColorTexture.Sample(SceneColorTextureSampler_s, v6.xy), DgvMaskT0, DgvFillT0);
    const float4 s2 = ApplyDgvMask(SceneColorTexture.Sample(SceneColorTextureSampler_s, v5.wz), DgvMaskT0, DgvFillT0);
    const float4 s3 = ApplyDgvMask(SceneColorTexture.Sample(SceneColorTextureSampler_s, v6.wz), DgvMaskT0, DgvFillT0);
 
-   // Bloom, from the first two taps only, at 2x gain and scaled by the engine's bloom scale (cb4[10].x).
-   // LumaBloomEnable switches it off: the Luma pyramid then owns the glow, and this buffer is pure defocus.
+   // The bloom, from the first two taps only, at 2x and the engine's bloom scale (cb4[10].x)
    float3 bloom = (BrightPassUE3(s0.xyz) + BrightPassUE3(s1.xyz)) * 2.0 * DoFBloomScale.x;
-   // Read as a BOOLEAN, like the tonemap does: the field is fed by a C++ bool, and a weight here would leave half the
-   // vanilla glow in this buffer. This is also the ONLY switch the vanilla glow has - BloomIntensity cannot reach it.
+   // LumaBloomEnable leaves the glow to the Luma pyramid and this buffer to the defocus. It's read as a bool, as in the
+   // tonemap: a C++ bool feeds it, and a weight would leave half the vanilla glow here. It's the vanilla glow's only
+   // switch, BloomIntensity can't reach it.
    if (LumaSettings.GameSettings.LumaBloomEnable > 0.5)
       bloom = 0.0;
 
-   // Depth of field, from all four taps. The alpha carries scene depth (UE3 packs it in the fp16 alpha).
+   // The depth of field, from all four taps, whose alpha is the scene depth
    const float4 sum = s0 + s1 + s2 + s3;
-   const float blurAmount = DoFBlurAmount(sum.w * 0.25, DoFParams, DoFMaxBlur);
+   float blurAmount = DoFBlurAmount(sum.w * 0.25, DoFParams, DoFMaxBlur);
+   // Under DLSS/FSR the depth is jittered and the amount of its mean flips at silhouettes every frame, so we take the mean
+   // of the taps' accumulated per pixel amounts, which follow the covered area instead. The history is sized like the
+   // scene, otherwise the slot is empty or holds dgVoodoo's 1x1 placeholder for an unused slot.
+   uint2 historySize, sceneSize;
+   DoFAmountHistory.GetDimensions(historySize.x, historySize.y);
+   SceneColorTexture.GetDimensions(sceneSize.x, sceneSize.y);
+   if (all(historySize == sceneSize))
+   {
+      blurAmount = (DoFAmountHistory.Sample(SceneColorTextureSampler_s, v5.xy) + DoFAmountHistory.Sample(SceneColorTextureSampler_s, v6.xy) +
+                    DoFAmountHistory.Sample(SceneColorTextureSampler_s, v5.wz) + DoFAmountHistory.Sample(SceneColorTextureSampler_s, v6.wz)) *
+                   0.25;
+   }
 
-   // The target is quarter-res and the grade multiplies it back by 4, hence the trailing 0.25 (the engine stores
-   // this buffer pre-divided so it fits an 8-bit range; the fp16 upgrade lifted that ceiling but not the scale).
+   // The grade multiplies this back by 4, hence the trailing 0.25: the engine stores it divided so it fits an 8 bit
+   // range, and the fp16 upgrade lifted that ceiling but not the scale.
    o0 = float4((blurAmount * sum.xyz * 0.25 + bloom * 0.25) * 0.25, blurAmount * 0.25);
 }

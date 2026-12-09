@@ -2,14 +2,13 @@
 #define LUMA_MOHA_GAME_BINDINGS
 
 #include "../../Includes/DgVoodoo.hlsl"
+#include "../../Includes/UE3Grade.hlsl" // PowUE3, UE3Grade
 
-// Medal of Honor: Airborne - bindings the replaced passes share, and nothing else. Included by the tonemap, the
-// DoF/bloom gather and the video pass, which need them but none of the tonemap itself.
-// Deliberately holds no textures or samplers, and no alias for a game-content cbuffer row: slot and row meaning is
-// per pass. t0 is the fp16 scene in the post chain but the Y plane in Video_0x1AAC12AD, and PsConstants[8] is
-// DoFParams in the grade but the gamma exponent in that same video pass. Name rows in the pass that reads them.
-// Needs no includes of its own: its helpers use intrinsics only, so this file stays out of the load-bearing
-// include ordering that Luma_MOHA_Tonemap.hlsl documents.
+// Medal of Honor: Airborne bindings the replaced passes share, included by the tonemap, the DoF and bloom gather, the
+// video and motion blur passes and "Luma_MOHA_DOFHistory.hlsl".
+// It holds no textures, samplers or aliases for game cbuffer rows, as slot and row meanings are per pass: t0 is the fp16
+// scene in the post chain but the Y' plane in "Video_0x1AAC12AD", and PsConstants[8] is DoFParams in the grade but the
+// gamma exponent in that video pass. Name rows in the pass that reads them.
 
 // b3/b4 are dgVoodoo's D3D9 constant mirrors, declared at the original's sizes (CB3[77], CB4[236]).
 cbuffer DgVoodooState : register(b3)
@@ -22,8 +21,8 @@ cbuffer PixelShaderConstants : register(b4)
    float4 PsConstants[236] : packoffset(c0);
 }
 
-// dgVoodoo texture-format emulation masks: one (mask, fill) pair per sampler slot, s0 at 44/45, s1 at 46/47, s2 at
-// 48/49. Every texture fetch in a translated shader is followed by this pair; dropping it shifts colour.
+// dgVoodoo's texture format emulation: one (mask, fill) pair per sampler slot, s0 at 44/45, s1 at 46/47 and s2 at 48/49.
+// Every texture fetch in a translated shader goes through its pair (see "ApplyDgvMask"), and dropping it shifts the color.
 #define DgvMaskT0 DgvConstants[44]
 #define DgvFillT0 DgvConstants[45]
 #define DgvMaskT1 DgvConstants[46]
@@ -31,15 +30,9 @@ cbuffer PixelShaderConstants : register(b4)
 #define DgvMaskT2 DgvConstants[48]
 #define DgvFillT2 DgvConstants[49]
 
-// The grade's pow() as the original computes it. The tiny floor replaces the compiler's own log2(0) guard.
-float3 PowUE3(float3 base, float3 exponent)
-{
-   return exp2(exponent * log2(max(abs(base), 1e-30)));
-}
-
-// UE3's depth-of-field blur weight at linear `depth`, as both the gather and the DoF-on grade compute it. The rows are
-// passed in, each pass naming them from its own register map: `dofParams` .x focus distance, .y 1/range, .z falloff
-// exponent; `dofMaxBlur` .x max blur near, .y max blur far.
+// UE3's depth of field blur amount at a linear "depth", as the gather and the DoF-on grade compute it. Each pass names
+// the rows from its own register map: "dofParams" .x focus distance, .y 1/range, .z falloff exponent; "dofMaxBlur" .x
+// max blur near, .y max blur far.
 float DoFBlurAmount(float depth, float4 dofParams, float4 dofMaxBlur)
 {
    const float signedDistance = depth - dofParams.x;
