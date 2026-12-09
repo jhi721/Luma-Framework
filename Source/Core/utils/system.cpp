@@ -405,12 +405,12 @@ namespace System
       return nullptr; // No suitable block found
    }
 
-   std::vector<std::byte*> ScanModuleForPattern(const std::vector<BytePattern>& pattern, bool stop_at_first)
+   std::vector<std::byte*> ScanModuleForPattern(const std::vector<BytePattern>& pattern, bool stop_at_first, std::string_view section_name)
    {
-      return ScanModuleForPattern(std::span<const BytePattern>(pattern), stop_at_first);
+      return ScanModuleForPattern(std::span<const BytePattern>(pattern), stop_at_first, section_name);
    }
 
-   std::vector<std::byte*> ScanModuleForPattern(std::span<const BytePattern> pattern, bool stop_at_first)
+   std::vector<std::byte*> ScanModuleForPattern(std::span<const BytePattern> pattern, bool stop_at_first, std::string_view section_name)
    {
       std::vector<std::byte*> matches;
       if (pattern.empty())
@@ -430,7 +430,11 @@ namespace System
       const auto* first_section = IMAGE_FIRST_SECTION(pe_header);
       for (int i = 0; i < pe_header->FileHeader.NumberOfSections; ++i, ++first_section)
       {
-         if (!(first_section->Characteristics & IMAGE_SCN_MEM_EXECUTE))
+         const char* const raw_name = reinterpret_cast<const char*>(first_section->Name);
+         // Section names are 8 bytes, null padded (not terminated when 8 long)
+         const std::string_view name(raw_name, strnlen(raw_name, IMAGE_SIZEOF_SHORT_NAME));
+         const bool scanned = (section_name.empty() ? (first_section->Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0 : name == section_name);
+         if (!scanned)
             continue;
 
          const uintptr_t section_start = reinterpret_cast<uintptr_t>(base) + first_section->VirtualAddress;

@@ -459,6 +459,8 @@ bool ResourceUpgradeManager::FindOrCreateIndirectUpgradedResource(
          if (!original_resources_to_mirrored_upgraded_resources.contains(in_resource))
          {
             original_resources_to_mirrored_upgraded_resources[in_resource] = IndirectUpgradedResource{ mirrored_upgraded_resource.handle, needs_scale, original_width, original_height, target_desc.texture.width, target_desc.texture.height };
+            any_mirror.store(true, std::memory_order_release);
+            views_without_mirror.clear();
             out_resource = mirrored_upgraded_resource.handle;
 
             // TODO: optionally copy the content of "in_resource"?
@@ -502,6 +504,9 @@ bool ResourceUpgradeManager::FindOrCreateIndirectUpgradedResourceView(
 {
    bool replaced = false;
 
+   if (views_without_mirror.contains(in_rv))
+      return false;
+
    // See if we already have a indirect resource view mapped to this resource view
    auto original_resource_view_to_mirrored_upgraded_resource_view = in_rv ? original_resource_views_to_mirrored_upgraded_resource_views.find(in_rv) : original_resource_views_to_mirrored_upgraded_resource_views.end();
    if (original_resource_view_to_mirrored_upgraded_resource_view != original_resource_views_to_mirrored_upgraded_resource_views.end())
@@ -521,7 +526,7 @@ bool ResourceUpgradeManager::FindOrCreateIndirectUpgradedResourceView(
       if (original_resource_to_mirrored_upgraded_resource != original_resources_to_mirrored_upgraded_resources.end())
       {
          const uint64_t mirror_handle = original_resource_to_mirrored_upgraded_resource->second.mirror_handle;
-         com_ptr<ID3D11Resource> mirror_resource = reinterpret_cast<ID3D11Resource*>(mirror_handle);
+         com_ptr<IUnknown> mirror_resource = reinterpret_cast<IUnknown*>(mirror_handle); // D3D11 or D3D12 resource
 
          lock_device_read.unlock(); // Avoids deadlocks with the device
 
@@ -575,6 +580,19 @@ bool ResourceUpgradeManager::FindOrCreateIndirectUpgradedResourceView(
          }
 
          mirror_resource.reset(); // Release outside the mutex; destruction callbacks may lock it.
+         lock_device_read.lock();
+      }
+      else
+      {
+         lock_device_read.unlock();
+         {
+            const std::unique_lock lock_device_write(*lock_device_read.mutex());
+            // A mirror linked while unlocked clears the set: cache the miss only if there's still none
+            if (!original_resources_to_mirrored_upgraded_resources.contains(resource.handle))
+            {
+               views_without_mirror.insert(in_rv);
+            }
+         }
          lock_device_read.lock();
       }
 
@@ -730,9 +748,7 @@ void ResourceUpgradeManager::OnResourceDestroyed(uint64_t resource_handle)
 #endif
    }
    upgraded_resources.erase(resource_handle);
-#if DEVELOPMENT
    original_upgraded_resources_formats.erase(resource_handle);
-#endif
 }
 
 // Lock-free: caller/core.hpp holds the single device mutex.
@@ -742,6 +758,7 @@ void ResourceUpgradeManager::OnResourceViewDestroyed(uint64_t view_handle)
    original_upgraded_resource_views_formats.erase(view_handle);
 #endif
    original_views_to_original_resources.erase(view_handle);
+   views_without_mirror.erase(view_handle);
 
    auto original_resource_view_to_mirrored_upgraded_resource_view = original_resource_views_to_mirrored_upgraded_resource_views.find(view_handle);
    if (original_resource_view_to_mirrored_upgraded_resource_view != original_resource_views_to_mirrored_upgraded_resource_views.end())

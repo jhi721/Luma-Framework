@@ -3,6 +3,7 @@
 #include <Windows.h>
 #include <shlobj.h>
 #include <string>
+#include <string_view>
 #include <filesystem>
 #include <span>
 #include <vector>
@@ -61,8 +62,9 @@ namespace System
    // Returns all matches. The BytePattern overload supports "??" wildcard bytes.
    std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::vector<BytePattern>& pattern, bool stop_at_first = false);
    std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, std::span<const BytePattern> pattern, bool stop_at_first = false);
-   std::vector<std::byte*> ScanModuleForPattern(const std::vector<BytePattern>& pattern, bool stop_at_first = false);
-   std::vector<std::byte*> ScanModuleForPattern(std::span<const BytePattern> pattern, bool stop_at_first = false);
+   // The game exe's executable sections, or only the section named "section_name" (e.g. ".rdata" for constant data)
+   std::vector<std::byte*> ScanModuleForPattern(const std::vector<BytePattern>& pattern, bool stop_at_first = false, std::string_view section_name = {});
+   std::vector<std::byte*> ScanModuleForPattern(std::span<const BytePattern> pattern, bool stop_at_first = false, std::string_view section_name = {});
    std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::byte* pattern, size_t pattern_size, bool stop_at_first = false);
    std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::vector<std::byte>& pattern, bool stop_at_first = false);
    std::vector<std::byte*> ScanMemoryForPattern(const std::byte* base, size_t size, const std::vector<uint8_t>& pattern, bool stop_at_first = false);
