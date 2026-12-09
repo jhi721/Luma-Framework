@@ -1,5 +1,5 @@
-// Luma anti-aliasing mod for Mass Effect: Andromeda (Frostbite 3, D3D11).
-// Injects DLSS, FSR or XeSS, as AA or upscaling (in-game AA = TAA; upscaling runs the native AO at the output size), replaces
+// Mass Effect: Andromeda — Luma anti-aliasing mod (Frostbite 3, D3D11).
+// Injects DLSS or FSR 3, as AA or upscaling (in-game AA = TAA; upscaling runs the native AO at the output size), replaces
 // FXAA with SMAA (in-game AA = FXAA), and fixes the game's HDR10 output in its presents (see Shaders/.../Includes/Common.hlsl).
 
 #define GAME_MASS_EFFECT_ANDROMEDA 1
@@ -10,175 +10,24 @@
 #define DISABLE_FOCUS_LOSS_SUPPRESSION 1
 #define AVOID_INPUT_LOSS 1
 
-// FSR 4 and XeSS create a D3D12 device through the DX11->DX12 interop, which Core has to ignore
-#define CHECK_GRAPHICS_API_COMPATIBILITY 1
-
 #define GEOMETRY_SHADER_SUPPORT 0
 #define ENABLE_SMAA 1 // replaces the game's FXAA pass (FXAA AA mode) with SMAA
 #define ENABLE_RCAS 1 // optional sharpening of the SMAA or DLSS/FSR output (Core's "RCAS PS")
+// A "Super Resolution" choice next to DLSS, FSR and XeSS, drawn in process on any GPU, upscaling under the render scale
+#define ENABLE_LUMA_TAA 1
+// SMAA's area texture without the U-shape smoothing (see Luma_SMAA_impl.hlsl)
+#define SMAA_SMOOTH_U_SHAPES 0
 // Every pass Luma reissues itself (the DOF-variant resolve run natively first, the output-sized post passes, the upscaled
 // tonemap and the draws after it, the tonemap's RCAS) calls the game's draw through "original_draw_dispatch_func": Core only
 // provides it outside DEVELOPMENT with this set (without it they all silently fall back to native in Test/Publishing).
 #define ENABLE_POST_DRAW_DISPATCH_CALLBACK 1
 
 #include "..\..\Core\core.hpp"
-// SMAA's area texture without the U-shape smoothing (see "ReplaceFXAAWithSMAA")
-#include "SMAA_AreaTex_SharpU.h"
 #include <d3d11_1.h>  // ID3D11DeviceContext1 (bound-range CB queries)
 #include <shellapi.h> // ShellExecuteA for the About-tab link buttons (system("start") hangs in exclusive fullscreen)
 #include <bit>        // std::countr_zero (an AO pass's mode bit)
 #include <deque>
 #include "..\..\External\NVAPI\nvapi.h" // types only (the HDR call is hooked, not linked)
-
-// A Luma native shader ("native_*_shaders") by name, null until compiled. Looked up with "find": "operator[]" would insert on a miss,
-// mutating a map Core's draw helpers read concurrently.
-template <typename ShaderMap>
-static auto FindShader(const ShaderMap& shaders, uint32_t name)
-{
-   const auto it = shaders.find(name);
-   return (it != shaders.end() ? it->second.get() : nullptr);
-}
-
-// The size of the texture behind a view (0x0 without one)
-static uint2 GetViewTextureSize(ID3D11View* view)
-{
-   uint4 size;
-   DXGI_FORMAT format;
-   GetResourceInfo(view, size, format);
-   return uint2{size.x, size.y};
-}
-
-// Whether Core's SMAA passes ("DrawSMAA()") are compiled
-static bool HasSMAAShaders(const DeviceData& device_data)
-{
-   const auto& pixel_shaders = device_data.native_pixel_shaders;
-   const auto& vertex_shaders = device_data.native_vertex_shaders;
-   return FindShader(pixel_shaders, "SMAA Edge Detection PS"_h) && FindShader(pixel_shaders, "SMAA Blending Weight Calculation PS"_h) &&
-          FindShader(pixel_shaders, "SMAA Neighborhood Blending PS"_h) && FindShader(vertex_shaders, "SMAA Edge Detection VS"_h) &&
-          FindShader(vertex_shaders, "SMAA Blending Weight Calculation VS"_h) && FindShader(vertex_shaders, "SMAA Neighborhood Blending VS"_h);
-}
-
-// Persisted setting widgets: the control, its ini save, a tooltip (also shown while disabled) and Core's reset button.
-// Returns whether the value was saved (the edit ended, or it was reset).
-static bool DrawSettingSlider(const char* label, const char* key, float* value, float default_value, float min_value, float max_value, const char* tooltip, const char* format = "%.3f", ImGuiSliderFlags flags = 0)
-{
-   ImGui::SliderFloat(label, value, min_value, max_value, format, flags);
-   // Saved once the edit ends, not on every drag step
-   bool save = ImGui::IsItemDeactivatedAfterEdit();
-   if (tooltip && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-   {
-      ImGui::SetTooltip("%s", tooltip);
-   }
-   save |= DrawResetButton<float, false>(*value, default_value, key);
-   if (save)
-   {
-      reshade::set_config_value(nullptr, NAME, key, *value);
-   }
-   return save;
-}
-
-// A bool shown as a checkbox. "forced": shown as "forced_value" and disabled while another feature replaces it, keeping the saved choice.
-static void DrawSettingCheckbox(const char* label, const char* key, bool* value, bool default_value, const char* tooltip, bool forced = false, bool forced_value = false)
-{
-   bool shown = (forced ? forced_value : *value);
-   ImGui::BeginDisabled(forced);
-   if (ImGui::Checkbox(label, &shown))
-   {
-      *value = shown;
-      reshade::set_config_value(nullptr, NAME, key, *value);
-   }
-   ImGui::EndDisabled();
-   if (tooltip && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-   {
-      ImGui::SetTooltip("%s", tooltip);
-   }
-   if (forced)
-   {
-      DrawResetButton<bool, false>(shown, shown, key); // Only its spacer, the saved choice can't be reset from here
-   }
-   else
-   {
-      DrawResetButton(*value, default_value, key);
-   }
-}
-
-// Core hides its display settings while its display composition is disabled (see "force_disable_display_composition"), but the HDR fix
-// reads the display mode, peak and paper whites. This switches the display mode as Core's own Display Mode slider does: HDR (optionally
-// turning the display's HDR on) loads the saved peak and paper whites, SDR sets them to the SDR white level. A subset of Core's: no
-// link to the OS reference white, no HDR10+ GAMING switch, no SDR in HDR mode. Kept with composition disabled because in SDR mode
-// Core's composition always draws its gamma correction on this game's non-linear swapchain.
-static void ChangeDisplayMode(DeviceData& device_data, DisplayModeType display_mode, bool enable_hdr_on_display)
-{
-   reshade::set_config_value(nullptr, NAME, "DisplayMode", int(display_mode));
-   cb_luma_global_settings.DisplayMode = display_mode;
-   OnDisplayModeChanged();
-   if (display_mode == DisplayModeType::HDR)
-   {
-      if (enable_hdr_on_display)
-      {
-         Display::SetHDREnabled(game_window);
-         bool hdr_supported = false;
-         Display::IsHDRSupportedAndEnabled(game_window, hdr_supported, hdr_enabled_display, device_data.GetMainNativeSwapchain().get());
-      }
-      if (!reshade::get_config_value(nullptr, NAME, "ScenePeakWhite", cb_luma_global_settings.ScenePeakWhite) || cb_luma_global_settings.ScenePeakWhite <= 0.f)
-      {
-         cb_luma_global_settings.ScenePeakWhite = device_data.default_user_peak_white;
-      }
-      if (!reshade::get_config_value(nullptr, NAME, "ScenePaperWhite", cb_luma_global_settings.ScenePaperWhite))
-      {
-         cb_luma_global_settings.ScenePaperWhite = default_paper_white;
-      }
-      if (!reshade::get_config_value(nullptr, NAME, "UIPaperWhite", cb_luma_global_settings.UIPaperWhite))
-      {
-         cb_luma_global_settings.UIPaperWhite = default_paper_white;
-      }
-   }
-   else
-   {
-      cb_luma_global_settings.ScenePeakWhite = srgb_white_level;
-      cb_luma_global_settings.ScenePaperWhite = srgb_white_level;
-      cb_luma_global_settings.UIPaperWhite = srgb_white_level;
-   }
-   device_data.cb_luma_global_settings_dirty = true;
-}
-
-// Core's display settings (hidden by "force_disable_display_composition"): the display mode, and the HDR fix's peak and paper whites
-static void DrawDisplaySettings(DeviceData& device_data)
-{
-   int display_mode = (cb_luma_global_settings.DisplayMode == DisplayModeType::HDR ? 1 : 0);
-   ImGui::BeginDisabled(!hdr_supported_display);
-   if (ImGui::SliderInt("Display Mode", &display_mode, 0, 1, display_mode_preset_strings[display_mode], ImGuiSliderFlags_NoInput))
-   {
-      ChangeDisplayMode(device_data, DisplayModeType(display_mode), true);
-   }
-   ImGui::EndDisabled();
-   if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-   {
-      ImGui::SetTooltip("Display Mode. Greyed out if HDR is not supported.\nHDR also needs the game's own HDR option on.");
-   }
-   // Shown when the mode doesn't match the display's HDR: matches the mode to the display, without toggling the display
-   if (DrawResetButton<int, false>(display_mode, hdr_enabled_display ? 1 : 0, "DisplayMode"))
-   {
-      ChangeDisplayMode(device_data, DisplayModeType(display_mode), false);
-   }
-   if (cb_luma_global_settings.DisplayMode != DisplayModeType::HDR)
-   {
-      return;
-   }
-   ImGui::BeginDisabled(!IsModActive(device_data));
-   // Saved as 0 at the default, as Core does: it then follows the display's peak
-   if (DrawSettingSlider("Scene Peak White", "ScenePeakWhite", &cb_luma_global_settings.ScenePeakWhite, device_data.default_user_peak_white, 400.f, 10000.f,
-          "Set this to the brightest nits value your display (TV/Monitor) can emit.\nDirectly calibrating in Windows is suggested.", "%.f") &&
-       cb_luma_global_settings.ScenePeakWhite == device_data.default_user_peak_white)
-   {
-      reshade::set_config_value(nullptr, NAME, "ScenePeakWhite", 0.f);
-   }
-   DrawSettingSlider("Scene Paper White", "ScenePaperWhite", &cb_luma_global_settings.ScenePaperWhite, default_paper_white, srgb_white_level, 500.f,
-      "The \"average\" brightness of the game scene.\nHigher does not mean better, the brighter the image is, the lower the dynamic range (contrast) is.", "%.f");
-   DrawSettingSlider("UI Paper White", "UIPaperWhite", &cb_luma_global_settings.UIPaperWhite, default_paper_white, srgb_white_level, 500.f,
-      "The peak brightness of the User Interface.\nHigher does not mean better, change this to your liking.", "%.f");
-   ImGui::EndDisabled();
-}
 
 // TAA color-resolve CS, the DLSS/FSR injection point. The game ships it as 4 logic variants x 2 tile sizes (32x16 for
 // warp-32/NVIDIA, 8x8 for wave-64/AMD and Intel) and picks the tile by GPU at runtime, so each vendor dispatches another hash
@@ -233,7 +82,7 @@ static const ShaderHashesList shader_hashes_taa_resolve_dof = {
    },
 };
 
-static constexpr uint32_t kFXAAHash = 0x5B81D1F2;    // FXAA PS, replaced with SMAA
+static constexpr uint32_t kFXAAHash = 0x5B81D1F2;    // FXAA PS — replaced with SMAA
 static constexpr uint32_t kGbufferVS_A = 0xC089424D; // gbuffer VS that binds the main camera CB at VS slot 2
 static constexpr uint32_t kGbufferVS_B = 0xFF93953D; // (reliable jitter capture point)
 // PS that turns the D24 reverse-Z depth into the game's linear view depth (r32_float, metres; near / device Z), the SMAA
@@ -345,8 +194,8 @@ static const ShaderHashesList shader_hashes_tonemap = {
 };
 // Motion blur, upscaling: the whole chain runs at the output size (see "DrawOutputSizedMotionBlurPass"). Tile max passes (a
 // column and a row pass per stage, one or two stages by resolution; the first stage reads the motion vectors), the tile
-// neighbourhood, the velocity buffer, then the gather: {20 px tiles} x {step per tap} x {Karis weights}, the 20 px permutations replaced
-// to read the tile size from cb0[0].y like the others (see "MotionBlur_0x04678ABA_0x05953C5C_0x812EA2D8_0x9D5D747F").
+// neighbourhood, the velocity buffer, then the gather: {20 px tiles} x {step per tap} x {Karis weights}, the 20 px rows replaced
+// to read the tile size from cb0[0].y like the others (see "Includes/MotionBlur.hlsl").
 static constexpr uint32_t kMBTileColumnsFromMVHash = 0xEF28CAAC;
 static constexpr uint32_t kMBTileRowsFromMVHash = 0x4C0E6DE6;
 static constexpr uint32_t kMBTileColumnsHash = 0x47305294;
@@ -484,6 +333,8 @@ static constexpr bool kDefaultSmaaPredication = true;     // predicate SMAA on g
 static constexpr float kDefaultSmaaPredTolerance = 0.02f; // plane deviation counted as a full edge, as a fraction of view depth
 static constexpr bool kDefaultDisableTaaSharpening = false;
 static constexpr bool kDefaultImproveTaaJitter = true;
+static constexpr int kDefaultSRJitterPhases = 0; // 0 = the upscaler's own count
+static constexpr int kMaxSRJitterPhases = 64;
 // DEVELOPMENT only: both always on otherwise. The peak and paper white levels are Core's (ScenePeakWhite, ScenePaperWhite,
 // UIPaperWhite).
 static constexpr bool kDefaultHDRFix = true;
@@ -505,6 +356,7 @@ static bool g_smaa_predication = kDefaultSmaaPredication;
 static float g_smaa_pred_tolerance = kDefaultSmaaPredTolerance;
 static bool g_disable_taa_sharpening = kDefaultDisableTaaSharpening;
 static bool g_improve_taa_jitter = kDefaultImproveTaaJitter;
+static int g_sr_jitter_phases = kDefaultSRJitterPhases;
 static bool g_hdr_fix = kDefaultHDRFix;
 static bool g_hdr_gamma_correction = kDefaultHDRGammaCorrection;
 static bool g_video_auto_hdr = kDefaultVideoAutoHDR;
@@ -635,7 +487,12 @@ struct FrameCounters
 };
 static FrameCounters g_counters_this_frame;
 static FrameCounters g_counters_last_frame;
-#define MEA_COUNT(counter) (++g_counters_this_frame.counter)
+#define MEA_COUNT(counter)                    \
+   do                                         \
+   {                                          \
+      ++g_counters_this_frame.counter;        \
+      Mcp::Annotate(cmd_list_data, #counter); \
+   } while (false)
 #else
 #define MEA_COUNT(counter) \
    do                      \
@@ -699,9 +556,7 @@ struct MassEffectAndromedaGameDeviceData final : public GameDeviceData
    ComPtr<ID3D11ShaderResourceView> sr_output_srv; // t0 of the format-converting hand-off CS
    // A new output texture: DLSS needs its feature recreated after the first draw into it (see "ReplaceTAAResolve")
    bool sr_output_recreated = false;
-   // No upscaler picked (see "CleanExtraSRResources"): Luma's upscaling resources go at the next present
-   std::atomic<bool> release_sr_resources = false;
-   // Latched at present: an upscaler is picked and hasn't failed. Fixed for the whole frame.
+   // "LatchSRFrame" at present: an upscaler is picked and hasn't failed. Fixed for the whole frame.
    bool sr_active = false;
    uint32_t taa_resolve_frame = UINT32_MAX; // The last frame with a TAA resolve SR can replace (the render scale needs one)
 
@@ -907,7 +762,8 @@ namespace NvapiHdr
    // ReShade's DXGI proxy stores itself in the native swapchain's private data under its class UUID (dxgi_swapchain.cpp)
    constexpr GUID kReShadeSwapchainProxy = {0x1f445f9f, 0x9887, 0x4c4c, {0x90, 0x55, 0x4e, 0x3b, 0xad, 0xaf, 0xcc, 0xa8}};
    using HdrColorControlFunc = NvAPI_Status(__cdecl*)(NvU32 display_id, NV_HDR_COLOR_DATA* hdr_color_data);
-   static safetyhook::InlineHook hdr_color_control_hook;
+   static HdrColorControlFunc hdr_color_control = nullptr;
+   static HdrColorControlFunc hdr_color_control_original = nullptr;
    static std::atomic<int> requested_hdr = -1;   // -1 = the game never set it
    static bool display_hdr_enabled_once = false; // Render thread only (OnPresent)
    static std::shared_mutex native_swapchain_mutex;
@@ -922,7 +778,7 @@ namespace NvapiHdr
    {
       if (hdr_color_data == nullptr || hdr_color_data->cmd != NV_HDR_CMD_SET)
       {
-         return hdr_color_control_hook.original<HdrColorControlFunc>()(display_id, hdr_color_data);
+         return hdr_color_control_original(display_id, hdr_color_data);
       }
       const int hdr = (hdr_color_data->hdrMode != NV_HDR_MODE_OFF ? 1 : 0);
       if (requested_hdr.exchange(hdr) == hdr)
@@ -953,24 +809,28 @@ namespace NvapiHdr
    {
       const HMODULE nvapi = LoadLibraryW(L"nvapi64.dll");
       const auto query_interface = (nvapi != nullptr ? reinterpret_cast<void*(__cdecl*)(uint32_t)>(GetProcAddress(nvapi, "nvapi_QueryInterface")) : nullptr);
-      void* const hdr_color_control = (query_interface != nullptr ? query_interface(kHdrColorControlId) : nullptr);
+      hdr_color_control = (query_interface != nullptr ? reinterpret_cast<HdrColorControlFunc>(query_interface(kHdrColorControlId)) : nullptr);
       if (hdr_color_control == nullptr)
       {
          return;
       }
-      // Enabled once stored, so the detour never calls an empty trampoline
-      auto hook = safetyhook::InlineHook::create(hdr_color_control, reinterpret_cast<void*>(&HdrColorControlDetour), safetyhook::InlineHook::StartDisabled);
-      if (hook)
-      {
-         hdr_color_control_hook = std::move(*hook);
-      }
-      const bool installed = Hooks::SetEnabled(hdr_color_control_hook, true);
+      const bool installed = InitializeMinHook() &&
+                             MH_CreateHook(reinterpret_cast<void*>(hdr_color_control), reinterpret_cast<void*>(&HdrColorControlDetour), reinterpret_cast<void**>(&hdr_color_control_original)) == MH_OK &&
+                             MH_EnableHook(reinterpret_cast<void*>(hdr_color_control)) == MH_OK;
       reshade::log::message(installed ? reshade::log::level::info : reshade::log::level::warning, std::format("[MEA HDR] NvAPI_Disp_HdrColorControl hook installed: {}", installed).c_str());
+      if (!installed)
+      {
+         hdr_color_control = nullptr;
+      }
    }
 
    static void Uninstall()
    {
-      hdr_color_control_hook = {};
+      if (hdr_color_control != nullptr)
+      {
+         MH_RemoveHook(reinterpret_cast<void*>(hdr_color_control));
+         hdr_color_control = nullptr;
+      }
    }
 
    // Before ReShade's runtime init, which reads the color space from the SKID private data (as its proxy writes it)
@@ -1096,7 +956,7 @@ class MassEffectAndromeda final : public Game
       {
          const auto& rec = gd->map_cache.recs[i];
          if (rec.handle != h || rec.data == nullptr || (uint64_t)off + 160u > rec.size)
-            continue; // need [off .. off+10 float4]; nullptr = banned (seen DISCARD-mapped, so the pointer is unsafe)
+            continue; // need [off .. off+10 float4]; nullptr = banned (seen DISCARD-mapped → pointer unsafe)
          const float* r = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(rec.data) + off);
          if (expected_size && (fabsf(r[1 * 4 + 0] - (float)expected_size->x) > 1.f || fabsf(r[1 * 4 + 1] - (float)expected_size->y) > 1.f))
             return false; // [1].xy == res
@@ -1145,7 +1005,7 @@ class MassEffectAndromeda final : public Game
             return;
       }
       const std::unique_lock lock(gd.map_cache.mutex);
-      if (const int i = gd.map_cache.Find(resource.handle); i >= 0) // dedupe by handle, keep the latest pointer
+      if (const int i = gd.map_cache.Find(resource.handle); i >= 0) // dedupe by handle — keep latest pointer
       {
          if (discard)
          {
@@ -1165,7 +1025,7 @@ class MassEffectAndromeda final : public Game
          gd.map_cache.recs[gd.map_cache.count++] = {.handle = resource.handle, .data = *data, .size = bd.ByteWidth};
       }
 #if DEVELOPMENT || TEST
-      else if (!gd.map_cache.logged_full) // cap hit: the camera handle may be dropped this frame (SR falls back to native TAA)
+      else if (!gd.map_cache.logged_full) // cap hit → the camera handle may be dropped this frame (SR falls back to native TAA)
       {
          gd.map_cache.logged_full = true;
          reshade::log::message(reshade::log::level::warning, "MEA: map cache cap (kMaxMaps) hit — raise it if camera capture starts missing.");
@@ -1356,7 +1216,16 @@ class MassEffectAndromeda final : public Game
       {
          const SR::InstanceData* sr_instance_data = device_data.GetSRInstanceData();
          values.jitter_use_cmj = 1;
-         values.jitter_count = uint32_t((sr_active && sr_instance_data) ? (std::max)(sr_implementations[device_data.sr_type]->GetJitterPhases(sr_instance_data), 1) : g_halton_jitter_native_phases);
+         int phases = g_halton_jitter_native_phases;
+         if (sr_active && g_sr_jitter_phases > 0)
+         {
+            phases = g_sr_jitter_phases;
+         }
+         else if (sr_active && sr_instance_data)
+         {
+            phases = GetSRJitterPhases(device_data, sr_instance_data);
+         }
+         values.jitter_count = uint32_t(phases);
          // The engine rebuilds the table at the new count during the next frame: the points go in from the present after it
          const JitterTable& table = FindJitterTable();
          if (table.begin && *table.begin && size_t(*table.end - *table.begin) == size_t(values.jitter_count) * 2)
@@ -1488,7 +1357,7 @@ class MassEffectAndromeda final : public Game
       depth_rtv->GetDesc(&depth_rtv_desc);
       if (depth_rtv_desc.Format != DXGI_FORMAT_R32_FLOAT || depth_rtv_desc.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D)
          return;
-      // A smaller view's this frame doesn't replace the scene's (a 1920x1080 secondary camera after the 4K scene, measured live:
+      // A smaller view's this frame doesn't replace the scene's (a 1920x1080 secondary camera after the 4K scene, live 2026-10-05:
       // SMAA, at the end of the frame, lost its predication to the size check)
       if (gd->scene_depth_frame == cb_luma_global_settings.FrameIndex && gd->srv_scene_depth &&
           GetViewTextureSize(depth_rtv.get()).x < GetViewTextureSize(gd->srv_scene_depth.get()).x)
@@ -1583,32 +1452,8 @@ class MassEffectAndromeda final : public Game
          pred_state.Restore(native_device_context);
       }
 
-      // MEA's FXAA input is already display-encoded, so it is used as both color and gamma
+      // MEA's FXAA input is already display-encoded → use it as both color and gamma
       ID3D11RenderTargetView* smaa_target = (do_sharpen ? gd->tex_rcas_input_rtv.get() : rtv.get());
-      // Core creates its area texture at the first draw; ours goes in first, without the U-shape smoothing (see "SMAA_AreaTex_SharpU.h")
-      if (auto& area_tex_srv = device_data.managed_resources.shader_resource_views["smaa_area_tex"_h]; !area_tex_srv)
-      {
-         std::vector<unsigned char> area_tex(std::begin(areaTexBytes), std::end(areaTexBytes));
-         for (const auto& [offset, value] : areaTexSharpUPatch)
-         {
-            area_tex[offset] = value;
-         }
-         const D3D11_TEXTURE2D_DESC area_tex_desc = {
-            .Width = AREATEX_WIDTH,
-            .Height = AREATEX_HEIGHT,
-            .MipLevels = 1,
-            .ArraySize = 1,
-            .Format = DXGI_FORMAT_R8G8_UNORM,
-            .SampleDesc = {.Count = 1},
-            .Usage = D3D11_USAGE_IMMUTABLE,
-            .BindFlags = D3D11_BIND_SHADER_RESOURCE,
-         };
-         const D3D11_SUBRESOURCE_DATA area_tex_data = {.pSysMem = area_tex.data(), .SysMemPitch = AREATEX_PITCH};
-         if (com_ptr<ID3D11Texture2D> texture; SUCCEEDED(native_device->CreateTexture2D(&area_tex_desc, &area_tex_data, &texture)))
-         {
-            native_device->CreateShaderResourceView(texture.get(), nullptr, area_tex_srv.put());
-         }
-      }
       DrawSMAA(native_device, native_device_context, device_data, smaa_target, srv_color.get(), srv_color.get(), (pred_ok ? gd->srv_pred.get() : nullptr), gd->cb_smaa_metrics.get());
       MEA_COUNT(smaa_draws);
 
@@ -1939,7 +1784,7 @@ class MassEffectAndromeda final : public Game
       return {(std::max)(size.x >> mip, 1u), (std::max)(size.y >> mip, 1u)};
    }
 
-   // The scene's depth-stencil (D24S8) at the output size (DLSS checklist POST-4: every depth a pass after the upscaler tests), point
+   // The scene's depth-stencil (D24S8, D32S8 on AMD: live under Proton 2026-12-08) at the output size (DLSS checklist POST-4: every depth a pass after the upscaler tests), point
    // stretched once per frame at its first user (see "Luma_MEA_ResampleDepthStencil"): the depth, then each stencil bit. Later
    // passes write into it as they would into the engine's (the scanner's outline marks bit 128).
    static ID3D11DepthStencilView* GetOutputSizedDepthStencil(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data,
@@ -1953,7 +1798,8 @@ class MassEffectAndromeda final : public Game
       auto* const resample_ps = FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("MEA Resample Depth Stencil PS"));
       D3D11_TEXTURE2D_DESC engine_desc;
       static_cast<ID3D11Texture2D*>(engine.get())->GetDesc(&engine_desc);
-      if (scale_vs == nullptr || resample_ps == nullptr || engine_desc.Format != DXGI_FORMAT_R24G8_TYPELESS || (engine_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0 ||
+      const bool d32 = (engine_desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS);
+      if (scale_vs == nullptr || resample_ps == nullptr || (engine_desc.Format != DXGI_FORMAT_R24G8_TYPELESS && !d32) || (engine_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0 ||
           engine_desc.SampleDesc.Count != 1 || !EnsurePostConstants(native_device, gd))
          return nullptr;
 
@@ -1962,12 +1808,13 @@ class MassEffectAndromeda final : public Game
       {
          gd->output_depth_stencil->GetDesc(&desc);
       }
-      if (desc.Width != output_size.x || desc.Height != output_size.y)
+      // The engine's format: its depth test precision
+      if (desc.Width != output_size.x || desc.Height != output_size.y || desc.Format != engine_desc.Format)
       {
          gd->output_depth_stencil_dsv.reset();
          gd->output_depth_stencil.reset();
-         const CD3D11_TEXTURE2D_DESC texture_desc(DXGI_FORMAT_R24G8_TYPELESS, output_size.x, output_size.y, 1, 1, D3D11_BIND_DEPTH_STENCIL);
-         const CD3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc(D3D11_DSV_DIMENSION_TEXTURE2D, DXGI_FORMAT_D24_UNORM_S8_UINT);
+         const CD3D11_TEXTURE2D_DESC texture_desc(engine_desc.Format, output_size.x, output_size.y, 1, 1, D3D11_BIND_DEPTH_STENCIL);
+         const CD3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc(D3D11_DSV_DIMENSION_TEXTURE2D, d32 ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : DXGI_FORMAT_D24_UNORM_S8_UINT);
          if (FAILED(native_device->CreateTexture2D(&texture_desc, nullptr, gd->output_depth_stencil.put())) ||
              FAILED(native_device->CreateDepthStencilView(gd->output_depth_stencil.get(), &dsv_desc, gd->output_depth_stencil_dsv.put())))
          {
@@ -1998,8 +1845,9 @@ class MassEffectAndromeda final : public Game
             }
          }
       }
-      const CD3D11_SHADER_RESOURCE_VIEW_DESC depth_desc(D3D11_SRV_DIMENSION_TEXTURE2D, DXGI_FORMAT_R24_UNORM_X8_TYPELESS, 0, 1);
-      const CD3D11_SHADER_RESOURCE_VIEW_DESC stencil_desc(D3D11_SRV_DIMENSION_TEXTURE2D, DXGI_FORMAT_X24_TYPELESS_G8_UINT, 0, 1);
+      // The stencil reads as .g in both
+      const CD3D11_SHADER_RESOURCE_VIEW_DESC depth_desc(D3D11_SRV_DIMENSION_TEXTURE2D, d32 ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : DXGI_FORMAT_R24_UNORM_X8_TYPELESS, 0, 1);
+      const CD3D11_SHADER_RESOURCE_VIEW_DESC stencil_desc(D3D11_SRV_DIMENSION_TEXTURE2D, d32 ? DXGI_FORMAT_X32_TYPELESS_G8X24_UINT : DXGI_FORMAT_X24_TYPELESS_G8_UINT, 0, 1);
       ComPtr<ID3D11ShaderResourceView> depth_srv;
       ComPtr<ID3D11ShaderResourceView> stencil_srv;
       if (FAILED(native_device->CreateShaderResourceView(engine.get(), &depth_desc, depth_srv.put())) ||
@@ -2057,7 +1905,7 @@ class MassEffectAndromeda final : public Game
       native_device_context->OMGetRenderTargets(1, &rtv, &engine_dsv);
       float rows[kPostMaxRows][4] = {};
       // The Scale shaders stretch inputs and downscale results into the engine's targets: no chain without them
-      if (!context1 || !FindShader(device_data.native_vertex_shaders, CompileTimeStringHash("Scale VS")) || !FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("Scale PS")) || !rtv || row_count > kPostMaxRows || (row_count != 0 && !ReadEngineConstants(context1, gd, true, rows, row_count)) ||
+      if (!context1 || !HasShaders(device_data.native_vertex_shaders, CompileTimeStringHash("Scale VS")) || !HasShaders(device_data.native_pixel_shaders, CompileTimeStringHash("Scale PS")) || !rtv || row_count > kPostMaxRows || (row_count != 0 && !ReadEngineConstants(context1, gd, true, rows, row_count)) ||
           !EnsurePostConstants(native_device, gd))
          return false;
 
@@ -2133,10 +1981,10 @@ class MassEffectAndromeda final : public Game
    }
 
    // A motion blur pass while upscaling (see "shader_hashes_motion_blur"), at the output size with its size constants patched.
-   // The output tiles are the engine's own at the output height, so the blur keeps the native length limit (2 tiles). The
-   // engine picks its strides from the height alone, at any aspect (measured live at 16:9 and 21:9, see "tile_strides").
-   // Below 900 it runs one stage of h / 36 px (776: 21, 864: 24). From 900 it runs two, and the tile is their product
-   // (1080: 5 x 6, 2160: 9 x 7).
+   // The output tiles are the engine's own at the output height, so the blur keeps the native length limit (2 tiles). Engine
+   // strides at a height h, whatever the aspect (live sweeps 2026-10-05 at 16:9 and 2026-11-11 at 2560x1080): up to 899 one
+   // stage of h / 36 px (776: 21, 864: 24); from 900 the first stage h / 252 + 1, the second its output height / 36 rounded,
+   // tile px = their product (1080: 5 x 6, 2160: 9 x 7).
    // Constants (from the disassembly): tile passes c0.w motion scale, c1.y stride, c1.z the source texel's area in px, c2.xy
    // source size; neighbourhood c0.xy size, c1.x tile px, c1.z tile px squared, c2.xy tile counts; velocity c0.x tile px, c0.zw
    // size, c1.x shift; gather c0.y tile px, c2 = (size, tile counts), c1.w velocity shift. The gather's target is also
@@ -2152,7 +2000,7 @@ class MassEffectAndromeda final : public Game
       const auto ceil_div = [](uint32_t value, uint32_t divisor)
       { return (value + divisor - 1) / divisor; };
 
-      // The first and second stage strides. A single stage is returned as (tile px, 1).
+      // {first stage, second stage}; one stage: {tile px, 1}
       const auto tile_strides = [](uint32_t height)
       {
          if (const uint32_t tile = height / 36; tile <= 24)
@@ -2196,7 +2044,7 @@ class MassEffectAndromeda final : public Game
          uint32_t output_stride = 0;
          if (first_stage && stride == engine_strides.x)
          {
-            // A single engine stage stays single at the output size, and covers the whole output tile
+            // The engine's single stage stays one at the output size, with the output's whole tile
             output_stride = (engine_strides.y == 1 ? output_tile : output_strides.x);
          }
          else if (!first_stage && stride == engine_strides.y)
@@ -2483,7 +2331,7 @@ class MassEffectAndromeda final : public Game
    // (live, 652x388): c0 = (W u32, H u32, 1 / W, 1 / H), c1 = (W u32, H u32, 1 / W, aspect), c2 = (1, 1, 9, 17: the CoC of the
    // half and quarter layers), c3 = (10: the small blur's radius and the sprites' CoC floor, 0, 1: the CoC merge tolerance, 0.2),
    // c5 = (8 far layers u32, 2: their CoC step, 3.5, 0.3: their CoC margin). Only the sizes change: at native 4K the engine
-   // keeps every px constant of 1080p and scales the CoC alone (21.6 vs 10.8 px, measured live).
+   // keeps every px constant of 1080p and scales the CoC alone (21.6 vs 10.8 px, live 2026-10-05).
    // The sprites go to Luma's append buffers (one element per output pixel, as the engine's per render pixel), whose counts the
    // engine's CopyStructureCount reads (see "OnCopyBufferRegion"). The bokeh sprites are in NDC: their draws only change targets.
    static bool DrawOutputSizedDoFPass(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, [[maybe_unused]] CommandListData& cmd_list_data, DeviceData& device_data,
@@ -2708,7 +2556,7 @@ class MassEffectAndromeda final : public Game
 
    // The bloom pyramid at the output size, at the engine's first pyramid pass while upscaling. Luma's pyramid becomes the twin of
    // the engine's target (the pass' t0): mip 0 copied from that target's twin, each next mip L blurred from mip L - 1 by the
-   // engine's shaders with the constants its native build has at these sizes (measured live at 0.5 and 1.0). For S the size of
+   // engine's shaders with the constants its native build has at these sizes (live at 0.5 and 1.0, 2026-10-05). For S the size of
    // mip L - 1 and D of mip L: the columns into a temporary of (D.x, S.y), then the rows into mip L; c0.zw = the input's texel
    // size, c1 = (S.x / D.x, S.y / D.y for the rows else 1, the pass' output size u32), c2 = (the input's mip u32, S u32). The
    // variant is the one the engine picks for the axis' ratio. An axis that doesn't shrink gets no pass, the other one writes the
@@ -3545,7 +3393,7 @@ class MassEffectAndromeda final : public Game
          const std::shared_lock lock(gd->map_cache.mutex);
          if (!gd->cam_probe_slot || !TryStoreCamera(context1, gd, gd->cam_probe_slot->compute, gd->cam_probe_slot->slot, &size))
          {
-            // Slots 2/1/3 first (the observed camera slots), then the whole CB range. Frames without a main
+            // Slots 2/1/3 first (the observed camera slots), then the whole CB range — frames without a main
             // gbuffer pass (menus) bind the per-view CB at less common slots, if at all. TryStoreCamera's
             // validation (layout signature + render-res match) rejects non-camera CBs, so the wide scan is safe.
             static constexpr UINT kProbeSlots[] = {2, 1, 3, 0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
@@ -3600,11 +3448,11 @@ class MassEffectAndromeda final : public Game
       }
 
       // DOF variant (see "shader_hashes_taa_resolve_dof"): the native dispatch is issued here first; from then on every exit
-      // must return Replaced, never None: the fall-through dispatch would run the resolve twice.
+      // must return Replaced, never None — the fall-through dispatch would run the resolve twice.
       if (dof_variant)
       {
          if (original_draw_dispatch_func == nullptr)
-            return DrawOrDispatchOverrideType::None; // can't re-issue manually, let the native dispatch run itself
+            return DrawOrDispatchOverrideType::None; // can't re-issue manually — let the native dispatch run itself
          // It writes u0 (mask) and u4/u5 (the temporally filtered CoC); its u2/u3 color is overwritten by the SR copy below,
          // and the SR inputs (t0/t1/t3) stay bound and unchanged across it.
          (*original_draw_dispatch_func)();
@@ -3635,7 +3483,6 @@ class MassEffectAndromeda final : public Game
       if (!gd->sr_output_srv)
          return suppress_sr();
 
-      const bool fsr_4 = (device_data.sr_type == SR::Type::FSR_4);
       const SR::SettingsData settings_data = {
          .output_width = output_size.x,
          .output_height = output_size.y,
@@ -3646,37 +3493,20 @@ class MassEffectAndromeda final : public Game
          .mvs_jittered = g_mv_jittered,
          .mvs_x_scale = (g_mv_flip_x ? -1.f : 1.f) * g_mv_scale_mult * 0.5f * rw,
          .mvs_y_scale = (g_mv_flip_y ? 1.f : -1.f) * g_mv_scale_mult * 0.5f * rh,
-         .auto_exposure = (device_data.sr_type != SR::Type::FSR && !fsr_4),
+         .auto_exposure = (device_data.sr_type != SR::Type::FSR),
          .render_preset = dlss_render_preset,
       };
       sr_implementations[device_data.sr_type]->UpdateSettings(sr_instance_data, native_device_context, settings_data);
-
-      // Without auto exposure, FSR 4 refuses a dispatch that has no exposure texture (FFX_API_RETURN_ERROR_PARAMETER): a unit one
-      if (fsr_4 && !device_data.sr_exposure)
-      {
-         const D3D11_TEXTURE2D_DESC exposure_desc = {
-            .Width = 1,
-            .Height = 1,
-            .MipLevels = 1,
-            .ArraySize = 1,
-            .Format = DXGI_FORMAT_R32_FLOAT,
-            .SampleDesc = {.Count = 1},
-            .Usage = D3D11_USAGE_IMMUTABLE,
-            .BindFlags = D3D11_BIND_SHADER_RESOURCE,
-         };
-         const D3D11_SUBRESOURCE_DATA exposure_data = {.pSysMem = &device_data.sr_exposure_texture_value, .SysMemPitch = sizeof(float)};
-         native_device->CreateTexture2D(&exposure_desc, &exposure_data, &device_data.sr_exposure);
-      }
 
       // No bias mask: MEA has no usable reactivity source. Jitter is this frame's: the capture-miss case bailed above.
       const SR::SuperResolutionImpl::DrawData draw_data = {
          // Smooth FOV changes are left to the upscaler's own history rejection: resetting every ramp frame starves it.
          .reset = device_data.force_reset_sr || output_resized,
+         .output_recreated = gd->sr_output_recreated,
          .output_color = device_data.sr_output_color.get(),
          .source_color = res_color.get(),
          .motion_vectors = res_mvs.get(),
          .depth_buffer = res_depth.get(),
-         .exposure = (fsr_4 ? device_data.sr_exposure.get() : nullptr),
          .render_width = w,
          .render_height = h,
          .jitter_x = (g_jitter_flip_x ? 1.f : -1.f) * gd->cam_jitter_clip_x * 0.5f * rw,
@@ -3721,14 +3551,7 @@ class MassEffectAndromeda final : public Game
 
       if (!drawn)
          return suppress_sr();
-      // DLSS draws nothing into a new output texture (the session's first, or one made after "None", which Core frees) until its feature
-      // is created again after a draw: other settings now make the next frame's "UpdateSettings" recreate it
-      if (std::exchange(gd->sr_output_recreated, false) && device_data.sr_type == SR::Type::DLSS)
-      {
-         SR::SettingsData feature_recreate_settings = settings_data;
-         feature_recreate_settings.mvs_jittered = !feature_recreate_settings.mvs_jittered;
-         sr_implementations[device_data.sr_type]->UpdateSettings(sr_instance_data, native_device_context, feature_recreate_settings);
-      }
+      gd->sr_output_recreated = false;
       MEA_COUNT(sr_draws);
       if (output_size != size)
       {
@@ -3787,13 +3610,10 @@ public:
          {"halton_jitter", &g_halton_jitter},
          {"improve_taa_jitter", &g_improve_taa_jitter},
          {"ao_output_size", &g_ao_output_size},
-         {"hdr_fix", &g_hdr_fix},
-         {"hdr_gamma_correction", &g_hdr_gamma_correction},
-         {"video_auto_hdr", &g_video_auto_hdr},
-         {"dithering", &g_dithering},
       });
       Mcp::RegisterInts({
          {"halton_jitter_native_phases", &g_halton_jitter_native_phases, 1, 64},
+         {"sr_jitter_phases", &g_sr_jitter_phases, 0, kMaxSRJitterPhases},
          {"engine_aa_mode", &g_dev_engine_aa_mode, -1, 8},
          {"engine_resample_mode", &g_dev_engine_resample_mode, -1, 6},
       });
@@ -3802,18 +3622,6 @@ public:
          {"engine.resample_mode", &g_dev_engine_resample_mode_value},
       });
       Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"smaa_pred_tolerance", &g_smaa_pred_tolerance, 0.002f, 0.2f}, {"mv_scale_mult", &g_mv_scale_mult, 0.25f, 4.f}, {"render_scale", &g_render_scale, kMinRenderScale, 1.f}});
-      // The grade and video settings, read into the game settings buffer every present
-      Mcp::RegisterValues({
-         {"exposure", &g_exposure, 0.f, 2.f},
-         {"contrast", &g_contrast, 0.f, 2.f},
-         {"saturation", &g_saturation, 0.f, 2.f},
-         {"highlight_dechroma", &g_highlight_dechroma, 0.f, 1.f},
-         {"bloom_intensity", &g_bloom_intensity, 0.f, 2.f},
-         {"vignette_intensity", &g_vignette_intensity, 0.f, 2.f},
-         {"film_grain_intensity", &g_film_grain_intensity, 0.f, 2.f},
-         {"chromatic_aberration_intensity", &g_chromatic_aberration_intensity, 0.f, 2.f},
-         {"video_auto_hdr_boost", &g_video_auto_hdr_boost, 0.f, 1.f},
-      });
       const FrameCounters& c = g_counters_last_frame;
       Mcp::RegisterCounters({
          {"taa.resolves", &c.taa_resolves},
@@ -3851,15 +3659,17 @@ public:
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("sr.output", sr_output_srv), MCP_GAME_TEXTURE("ao.result", ao.result_srv)});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("dof.t0", dof_debug_inputs[0]), MCP_GAME_TEXTURE("dof.t3", dof_debug_inputs[3]), MCP_GAME_TEXTURE("dof.t6", dof_debug_inputs[6]),
          MCP_GAME_TEXTURE("dof.t9", dof_debug_inputs[9]), MCP_GAME_TEXTURE("dof.t10", dof_debug_inputs[10]), MCP_GAME_TEXTURE("dof.t12", dof_debug_inputs[12]),
-         MCP_GAME_TEXTURE("dof.out", dof_debug_output), MCP_GAME_TEXTURE("bloom.pyramid", bloom_pyramid_srv),
-         MCP_GAME_TEXTURE("upscale.scene", upscaled_scene_srv)});
+         MCP_GAME_TEXTURE("dof.out", dof_debug_output), MCP_GAME_TEXTURE("bloom.pyramid", bloom_pyramid_srv)});
 #endif
-      Mcp::RegisterTextures({MCP_GAME_TEXTURE("rcas.input", tex_rcas_input_srv), MCP_GAME_TEXTURE("smaa.predication", srv_pred), MCP_GAME_TEXTURE("smaa.scene_depth", srv_scene_depth)});
+      Mcp::RegisterTextures({MCP_GAME_TEXTURE("rcas.input", tex_rcas_input_srv), MCP_GAME_TEXTURE("smaa.predication", srv_pred)});
 #endif
       // LumaSettings (the HDR fix's settings) for the replaced presents, which only use b0; Luma's own passes read none
       luma_settings_cbuffer_index = 13;
       luma_data_cbuffer_index = -1;
       luma_ui_cbuffer_index = -1;
+
+      // Manual paper white sliders, not the OS reference level. Core shows the UI one on UI_DRAW_TYPE >= 1.
+      use_os_reference_white_level = false;
 #if ENABLE_SMAA
       native_shaders_definitions.emplace(CompileTimeStringHash("MEA Depth Extract CS"),
          ShaderDefinition{"Luma_MEA_DepthExtract", reshade::api::pipeline_subobject_type::compute_shader});
@@ -4143,13 +3953,6 @@ public:
 #endif
    }
 
-#if ENABLE_SR
-   void CleanExtraSRResources(DeviceData& device_data) override
-   {
-      GetGameDeviceData(device_data).release_sr_resources = true;
-   }
-#endif
-
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
    {
       auto& gd = GetGameDeviceData(device_data);
@@ -4158,14 +3961,12 @@ public:
       // Mode HDR does (Core's "ChangeDisplayMode"). Once per launch, so turning Windows HDR off later sticks.
       if (NvapiHdr::requested_hdr.load() == 1 && hdr_supported_display && !hdr_enabled_display && !std::exchange(NvapiHdr::display_hdr_enabled_once, true))
       {
-         ChangeDisplayMode(device_data, DisplayModeType::HDR, true);
+         ChangeDisplayMode(device_data, DisplayModeType::HDR, true, device_data.GetMainNativeSwapchain().get());
       }
 
 #if ENABLE_SR
       // The upscaler's history restarts after any frame it didn't draw (menus, loading, FXAA mode, just picked)
-      device_data.force_reset_sr = !device_data.has_drawn_sr;
-      device_data.has_drawn_sr = false;
-      gd.sr_active = device_data.sr_type != SR::Type::None && !device_data.sr_suppressed;
+      gd.sr_active = LatchSRFrame(device_data);
 #endif
       UpdateWorldRenderSettings(device_data);
 #if ENABLE_SR
@@ -4190,7 +3991,7 @@ public:
       apply_engine_mode(g_game_render_settings, kGrsRenderScaleResampleMode, g_dev_engine_resample_mode, &g_dev_engine_resample_mode_value);
 #endif
       // None picked: Core freed its upscaler resources and output, ours go too (recreated when an upscaler is picked again)
-      if (device_data.sr_type == SR::Type::None && gd.release_sr_resources.exchange(false))
+      if (device_data.sr_type == SR::Type::None && device_data.release_sr_resources.exchange(false))
       {
          gd.sr_output_srv.reset();
          gd.ReleaseUpscaledScene();
@@ -4241,13 +4042,7 @@ public:
 #else
       constexpr float mip_lod_bias = 0.f;
 #endif
-      // Picked up by the samplers as the game binds them
-      // Only this thread writes it: the lock (which sampler creation also takes) only on a change
-      if (!custom_texture_mip_lod_bias_offset && device_data.texture_mip_lod_bias_offset != mip_lod_bias)
-      {
-         const std::unique_lock lock(s_mutex_samplers);
-         device_data.texture_mip_lod_bias_offset = mip_lod_bias;
-      }
+      SetTextureMipLodBias(nullptr, device_data, mip_lod_bias);
 
       const CB::LumaGameSettings game_settings = {
          .HDRFix = (g_hdr_fix ? 1.f : 0.f),
@@ -4289,6 +4084,8 @@ public:
       reshade::get_config_value(nullptr, NAME, "SMAAPredicationTolerance", g_smaa_pred_tolerance);
       reshade::get_config_value(nullptr, NAME, "DisableTAASharpening", g_disable_taa_sharpening);
       reshade::get_config_value(nullptr, NAME, "ImproveTAAJitter", g_improve_taa_jitter);
+      reshade::get_config_value(nullptr, NAME, "SRJitterPhases", g_sr_jitter_phases);
+      g_sr_jitter_phases = std::clamp(g_sr_jitter_phases, 0, kMaxSRJitterPhases);
       reshade::get_config_value(nullptr, NAME, "RenderScale", g_render_scale);
       reshade::get_config_value(nullptr, NAME, "VideoAutoHDREnable", g_video_auto_hdr);
       reshade::get_config_value(nullptr, NAME, "VideoAutoHDRBoost", g_video_auto_hdr_boost);
@@ -4310,9 +4107,6 @@ public:
 
    void DrawImGuiSettings(DeviceData& device_data) override
    {
-      ImGui::SeparatorText("Display");
-      DrawDisplaySettings(device_data);
-
 #if ENABLE_SR
       const bool sr_selected = device_data.sr_type != SR::Type::None && !device_data.sr_suppressed;
 #else
@@ -4329,21 +4123,17 @@ public:
       ImGui::SeparatorText("Anti-Aliasing");
 #if ENABLE_SR
       ImGui::BeginDisabled(!sr_selected);
-      // Saved as a 0-1 float, applied on release: every render size recreates the upscaler's feature, a hitch per 1% step while dragging
-      static int held_render_scale = 0; // The slider's value while it's held, else 0
-      int render_scale_percent = (held_render_scale != 0 ? held_render_scale : int(std::round(g_render_scale * 100.f)));
-      ImGui::SliderInt("Render Scale (%)", &render_scale_percent, int(kMinRenderScale * 100.f), 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
-      held_render_scale = (ImGui::IsItemActive() ? render_scale_percent : 0);
+      DrawRenderScaleSlider(&g_render_scale, kMinRenderScale, "The resolution the game renders at, upscaled by DLSS/FSR. Replaces the game's Resolution Scale while they run.");
+      ImGui::SliderInt("Halton Phases", &g_sr_jitter_phases, 0, kMaxSRJitterPhases, g_sr_jitter_phases > 0 ? "%d" : "Auto", ImGuiSliderFlags_AlwaysClamp);
       if (ImGui::IsItemDeactivatedAfterEdit())
       {
-         g_render_scale = float(render_scale_percent) / 100.f;
-         reshade::set_config_value(nullptr, NAME, "RenderScale", g_render_scale);
+         reshade::set_config_value(nullptr, NAME, "SRJitterPhases", g_sr_jitter_phases);
       }
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
       {
-         ImGui::SetTooltip("The resolution the game renders at, upscaled by DLSS/FSR. Replaces the game's Resolution Scale while they run.");
+         ImGui::SetTooltip("How many jitter positions DLSS/FSR cycle through before repeating.\nAuto = the upscaler's own count for the current Render Scale.\nFewer phases flicker less on still images, more phases resolve finer detail.");
       }
-      DrawResetButton(g_render_scale, 1.f, "RenderScale");
+      DrawResetButton(g_sr_jitter_phases, kDefaultSRJitterPhases, "SRJitterPhases");
       ImGui::EndDisabled();
 #endif
       DrawSettingCheckbox("SMAA Enable", "SMAAEnable", &g_smaa_enable, kDefaultSmaaEnable, "Replaces the game's FXAA with SMAA (only active when in-game Anti-Aliasing is set to FXAA).");
@@ -4431,9 +4221,9 @@ public:
       ImGui::PushTextWrapPos(0.f);
       ImGui::Text(
          "Luma for \"Mass Effect: Andromeda\" is developed by DristoforColumb and is open source and free.\n"
-         "It replaces the game's TAA with DLSS, FSR or XeSS upscaling and its FXAA with SMAA, plus 16x anisotropic filtering and a fix for the game's TAA jitter.\n"
+         "It replaces the game's TAA with DLSS, FSR 3/4 or Luma TAA upscaling and its FXAA with SMAA, plus 16x anisotropic filtering and a fix for the game's TAA jitter.\n"
          "With the game's HDR enabled it also replaces the native HDR tonemap with a higher quality one.\n"
-         "Set Anti-Aliasing in the game's video settings to TAA for DLSS, FSR and XeSS, or to FXAA for SMAA.\n"
+         "Set Anti-Aliasing in the game's video settings to TAA for DLSS, FSR 3/4 and Luma TAA, or to FXAA for SMAA.\n"
          "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
          "Thanks to the Luma team and contributors.\n"
          "If you enjoy it, consider donating.");
@@ -4495,6 +4285,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
       // Core's display composition writes scRGB only: on the game's HDR10 (and SDR) backbuffer it would only darken it
       force_disable_display_composition = true;
+      // Core's display settings anyway: the replaced presents encode the HDR output and compose the UI at its own white
+      show_display_settings_without_composition = true;
+      force_separate_ui_paper_white = true;
 
       // FSE is blocked by default: center the window and drop its borders when the game asks for it
       force_borderless = true;
@@ -4503,64 +4296,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       // render size (see OnPresent)
       enable_samplers_upgrade = true; // boot-time only
       samplers_upgrade_mode = 4;
-
-      // The present permutations share one file each, "Present_0x########" and "Loading_0x########": every hash selects its axes in it
-      redirected_shader_hashes["Present"] = {
-         "0BF0C1CA",
-         "0BF80A15",
-         "0E11A4EE",
-         "19404650",
-         "20EE9B0F",
-         "22179331",
-         "3196D1D2",
-         "4091E710",
-         "4840CCE4",
-         "4BCF53E3",
-         "5C1B1CD3",
-         "66868010",
-         "6A9767E9",
-         "6BDFE71C",
-         "6DA050CF",
-         "6F7FC946",
-         "7D79A746",
-         "8498DBD5",
-         "8ECC1073",
-         "8FD42D7C",
-         "9201B072",
-         "950D3AE4",
-         "9BFA3175",
-         "9E9044E7",
-         "9FCE7944",
-         "A04BFC23",
-         "A1B754F2",
-         "A550FC99",
-         "A888DCF8",
-         "ACA466A8",
-         "AFFFA4AB",
-         "BE69B105",
-         "BF88A9F8",
-         "D0200425",
-         "D30EB54B",
-         "E0AA30A6",
-         "E1CF4FA8",
-         "EE044AAF",
-         "F5B0DBFA",
-         "FED81CFB",
-      };
-      redirected_shader_hashes["Loading"] = {
-         "182C8867",
-         "4739F9F6",
-         "48E0CE55",
-         "4ACE2324",
-         "667C56AF",
-         "70888904",
-         "7C642BA7",
-         "A4E53513",
-         "B78EE6A9",
-         "BF998050",
-         "EF390C6B",
-         "F5B7A93D",
-      };
 
       game = new MassEffectAndromeda();
    }

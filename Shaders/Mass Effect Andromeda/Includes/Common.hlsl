@@ -1,25 +1,11 @@
-// Include this instead of the shared "../Includes/Common.hlsl" from any shader that reads "LumaGameSettings". It defines
-// "LUMA_GAME_CB_STRUCTS" through "GameCBuffers.hlsl" before the shared "Settings.hlsl" declares the "LumaSettings" cbuffer, so
-// "GameSettings" is this game's struct rather than the empty default.
+// Include this instead of the shared "../Includes/Common.hlsl" from any shader that reads the per-game LumaGameSettings: it defines
+// LUMA_GAME_CB_STRUCTS through GameCBuffers.hlsl before the shared Settings.hlsl declares the LumaSettings cbuffer, so GameSettings
+// is the real struct rather than the empty default.
 
 #include "GameCBuffers.hlsl"
-// Keep this after "GameCBuffers.hlsl". The comment also stops clang-format from sorting the includes.
+// Keep after GameCBuffers.hlsl (see above); this comment also stops clang-format from sorting the two
 #include "../../Includes/CInfinityRolloff.hlsl"
 #include "../../Includes/Common.hlsl"
-
-// Kept low on purpose, as the movies are low bitrate and a higher peak exposes compression blocks in the highlights.
-#define VIDEO_AUTO_HDR_PEAK_NITS 250.0
-
-// Light "PumboAutoHDR" for SDR movies (linear in and out). "Boost" 0 puts the peak at sRGB white, where PumboAutoHDR is a no-op;
-// 1 is the full "VIDEO_AUTO_HDR_PEAK_NITS". "PaperWhiteNits" is the white the movie lands at.
-float3 VideoAutoHDR(float3 LinearColor, bool Enable, float Boost, float PaperWhiteNits)
-{
-   [branch] if (Enable)
-   {
-      LinearColor = PumboAutoHDR(LinearColor, lerp(sRGB_WhiteLevelNits, VIDEO_AUTO_HDR_PEAK_NITS, saturate(Boost)), PaperWhiteNits);
-   }
-   return LinearColor;
-}
 
 // The game's HDR10 output and the HDR fix on it, ported from RenoDX's Mass Effect: Andromeda mod (its "Vanilla+" tone mapper,
 // https://github.com/clshortfuse/renodx). The tone curve lives in the game's 33^3 grade LUT (the tonemap pass, untouched): its
@@ -55,10 +41,10 @@ float3 EmulateGamma22(float3 color)
    return gamma_to_linear(linear_to_sRGB_gamma(color, GCT_MIRROR), GCT_MIRROR, 2.2);
 }
 
-// Scene-linear (1 = diffuse white) to the display, in paper white units. This is a C-infinity rolloff (identity below 0.18,
-// asymptotic to the peak) on the max channel, which keeps the grade LUT's RGB ratios, as in the MGR:R and Bayonetta mods (with
-// strength 1 the paper white stays within 1%). "Highlights Desaturation" blends toward the same rolloff per channel, which whitens
-// what it compresses. Contrast and saturation come before the map, so it contains what they push up.
+// Scene-linear (1 = diffuse white) to the display, in paper white units: a C-infinity rolloff (identity below 0.18, asymptotic to
+// the peak) on the max channel, which keeps the grade LUT's RGB ratios, as MGR:R's and Bayonetta's (strength 1: the paper white
+// stays within 1%). "Highlights Desaturation" blends toward the same rolloff per channel, which whitens what it compresses. Contrast
+// and saturation before the map, which contains what they push up.
 float3 DisplayMapScene(float3 color)
 {
    if (!HDRFixEnabled())
@@ -84,9 +70,8 @@ float3 DisplayMapScene(float3 color)
    return mapped;
 }
 
-// The scene with the UI over it, to HDR10. "ui" is linear with its white at 1, "cb2" is the present's "cbData[2]" (.y gates the UI,
-// .z scales its alpha). This is the game's composite: the UI is premultiplied and the scene is weighted by the square of its
-// inverse coverage.
+// The scene with the UI over it, to HDR10. "ui" is linear, its white = 1. cb2 = the present's cb0[2]: .y gates the UI, .z scales its
+// alpha. The game's composite: the UI is premultiplied, the scene weighted by the square of its inverse coverage.
 float4 OutputHDR10(float3 scene, float scene_alpha, float4 ui, float4 cb2, float2 uv)
 {
    float3 nits = max(DisplayMapScene(scene) * SceneWhiteNits(), 0.0);
@@ -97,7 +82,7 @@ float4 OutputHDR10(float3 scene, float scene_alpha, float4 ui, float4 cb2, float
       scene_alpha = scene_alpha * (t * t) + 1.0 - (t * t);
    }
    float3 bt2020_nits = BT709_To_BT2020(nits);
-   // The scene is within the peak already, so this only clamps a UI brighter than it
+   // The scene is within the peak already: this holds a UI brighter than it
    if (HDRFixEnabled())
    {
       bt2020_nits = min(bt2020_nits, LumaSettings.PeakWhiteNits);
@@ -116,7 +101,7 @@ float4 OutputSDR(float3 srgb, float alpha, float2 uv)
    srgb = saturate(srgb);
    if (LumaSettings.GameSettings.Dithering != 0.0)
    {
-      ApplyDithering(srgb, uv, true, 1.0, 8u, LumaSettings.FrameIndex, true);
+      ApplyOutputDithering(srgb, uv, true, false, 1.0);
    }
    return float4(srgb, alpha);
 }

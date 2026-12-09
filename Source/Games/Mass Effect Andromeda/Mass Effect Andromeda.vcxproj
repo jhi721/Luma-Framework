@@ -68,8 +68,8 @@
   <PropertyGroup>
     <UseLumaNGX>true</UseLumaNGX>
     <UseLumaFSR>true</UseLumaFSR>
-    <UseLumaFSR4>true</UseLumaFSR4>
-    <UseLumaXeSS>true</UseLumaXeSS>
+    <!-- D3D12 SR in process (FSR 4, XeSS), picked by the selected upscaler -->
+    <UseLumaD3D12SR>true</UseLumaD3D12SR>
   </PropertyGroup>
   <ImportGroup Label="ExtensionSettings">
   </ImportGroup>
@@ -315,9 +315,6 @@
   <ItemGroup>
     <ClCompile Include="..\..\Core\unity_build.cpp" />
     <ClCompile Include="main.cpp" />
-  </ItemGroup>
-  <ItemGroup>
-    <ClInclude Include="SMAA_AreaTex_SharpU.h" />
   </ItemGroup>
   <!-- Apply feature settings after the final per-configuration properties. -->
   <Import Project="..\Luma.DXP.props" Condition="Exists('..\Luma.DXP.props')" />

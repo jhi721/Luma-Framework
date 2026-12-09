@@ -36,7 +36,7 @@ float4 SampleSource(uint2 dtid, uint2 dst_size)
    return color;
 }
 
-// clang-format glues the attribute to the function and indents the second entry point.
+// clang-format glues the attribute to the function and indents the second entry point
 // clang-format off
 [numthreads(8, 8, 1)]
 void copy_color_cs(uint2 dtid : SV_DispatchThreadID)
