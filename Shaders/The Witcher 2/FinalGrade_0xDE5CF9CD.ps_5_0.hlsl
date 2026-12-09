@@ -2,17 +2,17 @@
 // ORDER MATTERS — see Luma_TW2_Tonemap.hlsl (game-local Common.hlsl defines LumaGameSettings first).
 #include "Includes/Common.hlsl" // game-local: LumaGameSettings — keep FIRST
 #include "../Includes/Color.hlsl"
-#include "../Includes/DICE.hlsl"
-#include "../Includes/Reinhard.hlsl"    // Reinhard::ReinhardPiecewise, the soft hue reference
-#include "../Includes/MacLeodBoynton.hlsl" // MacLeodBoynton::HueOnlyBT2020
 #include "Includes/GameBindings.hlsl"   // b3/b4, the dgVoodoo masks, ApplyDgvMask, DgVoodooRcp, DgVoodooLog2
+#include "../Includes/CInfinityRolloff.hlsl" // Tonemap::CInfinityRollOff::MaxChannel (the display map)
+#include "../Includes/Reinhard.hlsl" // Reinhard::ReinhardPiecewise (hue reference)
+#include "../Includes/MacLeodBoynton.hlsl" // MacLeodBoynton::HueAndPurityEmulationBT2020
 // clang-format on
 
 // The Witcher 2 FINAL GRADE pass (dgVoodoo -> ps_5_0, hash 0xDE5CF9CD), the engine's
 // CEnvFinalColorBalanceParameters: FXAA + shadow offset, midtone power and highlight gain + luma-keyed split
 // toning + vignette, on the full-res fp16 canvas right before the UI draws.
 // Vanilla body transcribed VERBATIM (register-level, constants cb4[N] = DX9 c(N-8)). This is also where the
-// Luma HDR output block lives (highlight hue + DICE + UI paper-white pre-scale): the highlight split tone lerps
+// Luma HDR output block lives (highlight hue + C-infinity rolloff + UI paper-white pre-scale): the highlight split tone lerps
 // toward a SATURATED luma target and soft-clips everything above 1.0, so the HDR range dies here unless it is
 // rebuilt after it. The tonemap replacements stay vanilla-only.
 //
@@ -38,7 +38,7 @@ SamplerState s0_s : register(s0);
 SamplerState s2_s : register(s2);
 #endif
 
-// FXAA luma approximation the pass uses everywhere: R + 1.963211 * G
+// FXAA's "luma" approximation the pass uses everywhere: R + 1.963211 * G. Here on linear light, so a weighted-sum proxy, not luma
 float FxaaLuma(float4 c)
 {
    return c.y * 1.963211 + c.x;
@@ -49,21 +49,7 @@ float4 SampleScene(float2 uv)
    return ApplyDgvMask(t0.SampleLevel(s0_s, uv, 0.0), DgvMaskT0, DgvFillT0);
 }
 
-void main(
-    float4 v0 : SV_POSITION0,
-    float4 v1 : TEXCOORD8,
-    float4 v2 : COLOR0,
-    float4 v3 : COLOR1,
-    float4 v4 : TEXCOORD9,
-    float4 v5 : TEXCOORD0,
-    float4 v6 : TEXCOORD1,
-    float4 v7 : TEXCOORD2,
-    float4 v8 : TEXCOORD3,
-    float4 v9 : TEXCOORD4,
-    float4 v10 : TEXCOORD5,
-    float4 v11 : TEXCOORD6,
-    float4 v12 : TEXCOORD7,
-    out float4 o0 : SV_TARGET0)
+void main(DGV_MAIN_SIGNATURE)
 {
    float4 sampleM = SampleScene(v5.xy);
    float3 aaColor = sampleM.rgb; // the no-AA permutation stops here; the FXAA one may replace it below
@@ -186,8 +172,8 @@ void main(
 
    // ---- vanilla grade tail (verbatim) = CEnvFinalColorBalanceParameters: shadow offset, midtone power (log2/exp2),
    // highlight gain, split toning, vignette ----
-   float lumaAA = dot(aaColor, float3(0.299, 0.587, 0.114));
-   float3 color = saturate(lumaAA * cb4[62].w) * -cb4[62].rgb + aaColor; // c54 vShadow: offset, ramped in from black by .w
+   float weightedAA = dot(aaColor, float3(0.299, 0.587, 0.114));             // vanilla's BT.601 weights on linear light: a proxy, not luma
+   float3 color = saturate(weightedAA * cb4[62].w) * -cb4[62].rgb + aaColor; // c54 vShadow: offset, ramped in from black by .w
 
 #if TONEMAP_TYPE == 1
    // HDR: grade the colour at its clip point and give the brightness back after linearization (the HDR block below).
@@ -256,67 +242,42 @@ void main(
       float3 postProcessedColor;
       if (LumaSettings.DisplayMode == 1) // HDR
       {
-         const float paperWhite = LumaSettings.GamePaperWhiteNits / sRGB_WhiteLevelNits;
-         const float peakWhite = LumaSettings.PeakWhiteNits / sRGB_WhiteLevelNits;
-
-         // Highlight hue: the colour stage of the other hard-clip ports (Borderlands GOTY, Medal of Honor Airborne,
-         // Mass Effect 2007 and 2010) and of RenoDX's BL1 template. Vanilla clipped per channel twice, in the glow blend
-         // before this grade and in the 8-bit present blit after it, which bends a bright saturated source toward
-         // yellow-white; Luma removes both clips. This stage bends the hue the same way, partway and without the
-         // whitening: a per-channel ReinhardPiecewise(5, 1.5) of the colour itself in BT.2020 supplies a hue DIRECTION,
-         // and MacLeod-Boynton rebuilds it on the colour's own purity and T = L + M, before the display map so DICE rolls
-         // off the bent colour. Full hue strength and no purity transfer (the RenoDX ports' Hue Shift 100% and Blowout 0),
-         // fixed rather than exposed. Measured in a graded area (2026-09-13): fire (6, 2, 0.4) goes from 8 to 23 degrees
-         // at unchanged purity. The exact clip colour as reference instead (hue 60, half the purity) read as greenish
-         // white at HDR brightness, and a fully clipped reference is achromatic, with no MacLeod-Boynton direction at all
-         // (it turned such fire blue).
-         // The gate sits at the reference's shoulder: below it ReinhardPiecewise returns its input exactly, and the
-         // BT.2020 channels of a BT.709 colour never exceed its max, so the reference equals the colour, the stage is a
-         // no-op up to float rounding, and those pixels skip the MacLeod-Boynton solve. One constant for both keeps them
-         // from drifting apart.
-         const float hueReferenceShoulder = 1.5;
-         [branch] if (max3(lin) > hueReferenceShoulder)
+         // Highlight hue, as in Mirror's Edge: vanilla clipped per channel twice, in the glow blend before this grade and
+         // in the 8-bit present blit after it, which bends a bright saturated source toward yellow-white; Luma removes
+         // both clips. That hue turn comes back from a per-channel ReinhardPiecewise(5, 1.5) of the colour in BT.2020 in
+         // full, its whitening at "Highlights Desaturation" (MacLeod-Boynton). Skipped below the shoulder, where the
+         // reference is the colour itself. The clip colour itself is no reference: a fully clipped one is achromatic,
+         // with no MacLeod-Boynton direction at all.
+         const float3 color2020 = BT709_To_BT2020(lin);
+         [branch] if (max3(color2020) > 1.5)
          {
-            const float3 target2020 = BT709_To_BT2020(lin);
-            lin = BT2020_To_BT709(MacLeodBoynton::HueOnlyBT2020(target2020, Reinhard::ReinhardPiecewise(target2020, 5.0, hueReferenceShoulder)));
+            lin = BT2020_To_BT709(MacLeodBoynton::HueAndPurityEmulationBT2020(color2020, Reinhard::ReinhardPiecewise(color2020, 5.0, 1.5),
+                                                                              1.0, LumaSettings.GameSettings.HighlightDechroma));
          }
-
-         // User contrast BEFORE the display map so DICE contains whatever it pushes up: after the rolloff the
-         // slider would escape the peak it just established, and nothing downstream re-contains it.
-         // Multiplicative around mid-gray, the repo's form (RenoDX_Contrast); 0.18 is mid-gray here too,
-         // display-referred with 1.0 = paper white (code 0.5). Gated so the shipped 1.0 stays bit-exact. The pow
-         // is spelled out with a floored log2 so Contrast 0 on a black pixel is 0 * log2(1e-30) = 0 rather than
-         // pow(0, 0) = NaN. Black stays black at every setting (0^C = 0), so the upstream fade-to-black no longer
-         // lands on 0.18 * (1 - Contrast) as the old additive pivot did.
-         [branch] if (LumaSettings.GameSettings.Contrast != 1.0)
+         // Contrast (a power of relative luminance around mid gray) and a chrominance scale around relative luminance
+         // ("Saturation()": lerp(Y, rgb, s)): the rolloff doesn't take them
+         const float contrast = LumaSettings.GameSettings.Contrast;
+         [branch] if (contrast != 1.0)
          {
-            const float midGray = 0.18;
-            lin = exp2(LumaSettings.GameSettings.Contrast * log2(max(lin / midGray, 1e-30))) * midGray;
+            lin *= pow(max(GetLuminance(lin, CS_BT709), FLT_MIN) / MidGray, contrast - 1.0);
          }
-
-         DICESettings settings = DefaultDICESettings(DICE_TYPE_BY_LUMINANCE_PQ_CORRECT_CHANNELS_BEYOND_PEAK_WHITE);
-         // Highlight dechroma handed to DICE rather than run as our own pass afterwards. Core's is better placed: it ramps
-         // on the MAX CHANNEL (by luminance a bright blue never triggers), exists only between ShoulderStart * PeakWhite
-         // and peak (1/3 of peak for this type, so mid-tones cannot be touched), and runs INSIDE the containment in the
-         // processing primaries. 0 = off for the OUTPUT but not the cost: DICE's guard carries no [branch], so fxc
-         // flattens it for every pixel above the shoulder.
-         settings.HighlightsDesaturation = LumaSettings.GameSettings.HighlightDechroma;
-         float3 hdr = DICETonemap(lin * paperWhite, peakWhite, settings) / paperWhite;
-
-         // User saturation LAST, after the display map: the repo's convention.
-         hdr = Saturation(hdr, LumaSettings.GameSettings.Saturation);
-
-         postProcessedColor = hdr;
+         const float saturationScale = LumaSettings.GameSettings.Saturation;
+         [branch] if (saturationScale != 1.0)
+         {
+            lin = Saturation(lin, saturationScale, CS_BT709);
+         }
+         // Max-channel rolloff (strength 1 as MGR:R, Vanquish and Mirror's Edge: paper white stays within 1%), which keeps the
+         // hue. The peak can't go below paper white (the rolloff needs it above its 0.18 anchor).
+         const float paperWhite = max(LumaSettings.GamePaperWhiteNits, 1.0);
+         postProcessedColor = Tonemap::CInfinityRollOff::MaxChannel(lin, max(LumaSettings.PeakWhiteNits, paperWhite) / paperWhite, 0.18, 1.0);
       }
       else // SDR (still presented through the scRGB swapchain)
       {
          postProcessedColor = lin;
       }
 
-#if UI_DRAW_TYPE >= 2
       // Pre-scale so the gamma-SDR HUD drawn on top lands at UIPaperWhite after composition.
-      postProcessedColor *= LumaSettings.GamePaperWhiteNits / max(LumaSettings.UIPaperWhiteNits, 1.0);
-#endif
+      postProcessedColor *= GetUIPaperWhitePreScale(LumaSettings.GamePaperWhiteNits, LumaSettings.UIPaperWhiteNits, false);
 
       postProcessedColor = IsNaN_Strict(postProcessedColor) ? 0.0 : postProcessedColor; // explicit exponent/mantissa bit test
       postProcessedColor = max(0.0, postProcessedColor);
@@ -325,15 +286,7 @@ void main(
       // Anti-banding dither, one step of the output quantizer: the 8-bit code in SDR, 10-bit BT.2020 PQ in HDR.
       if (LumaSettings.GameSettings.Dithering > 0.5)
       {
-         if (LumaSettings.DisplayMode == 0)
-            ApplyDithering(postProcessedColor, v5.xy, true, 1.0, 8u, LumaSettings.FrameIndex, true);
-         else
-         {
-            const float pqScale = max(LumaSettings.UIPaperWhiteNits, 1.0) / HDR10_MaxWhiteNits;
-            float3 pq = Linear_to_PQ(BT709_To_BT2020(gamma_to_linear(postProcessedColor, GCT_MIRROR) * pqScale), GCT_MIRROR);
-            ApplyDithering(pq, v5.xy, true, 1.0, 10u, LumaSettings.FrameIndex, true);
-            postProcessedColor = linear_to_gamma(BT2020_To_BT709(PQ_to_Linear(pq, GCT_MIRROR)) / pqScale, GCT_MIRROR);
-         }
+         ApplyOutputDithering(postProcessedColor, v5.xy, true, LumaSettings.DisplayMode != 0, LumaSettings.UIPaperWhiteNits);
       }
 
       vanillaColor = postProcessedColor;
