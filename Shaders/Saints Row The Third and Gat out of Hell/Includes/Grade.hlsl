@@ -1,0 +1,94 @@
+// Saints Row: The Third and Gat out of Hell - the grade every rl_hdr final shares (Gat out of Hell's finals run
+// Saints Row: The Third's grade unchanged) and its Luma HDR output. The including tonemap declares
+// Lut_sampler_2dTexture / Lut_sampler_2dSampler at its own slots first (SR3 t7/s7, GooH t8/s8).
+
+cbuffer vc4 : register(b4)
+{
+   float2 Tint_saturation : packoffset(c0);
+   float4 Tint_color : packoffset(c1);
+}
+
+// Saturation around the game's (0.30, 0.59, 0.11) weighted sum of the linear scene, then tint: the head of every rl_hdr final.
+float3 SR_SaturateAndTint(float3 scene)
+{
+   const float weightedRGB = dot(float3(0.3, 0.59, 0.11), scene);
+   return lerp(weightedRGB, scene, Tint_saturation.x) * Tint_color.rgb;
+}
+
+// The vanilla cubic shoulder on the 1.49 clip, u = c / 1.49.
+float SR_Shoulder(float u)
+{
+   return 1.5 * u - 0.5 * u * u * u;
+}
+float3 SR_Shoulder(float3 u)
+{
+   return 1.5 * u - 0.5 * u * u * u;
+}
+
+// The vanilla LUT read, transcribed from the disassembly: slice = floor(b * 31) picks one 32x32 tile in an 8x4 grid,
+// red and green address it with a half-texel centre, and the next slice (capped at 31) is lerped by b's fraction.
+// `index` must already be in [0, 1]: past it the tile maths walks into the neighbouring slice and row.
+float3 SR_SampleLUT(float3 index)
+{
+   const float slice = floor(index.b * 31.0);
+   const float nextSlice = min(slice + 1.0, 31.0);
+   const float2 tileUV = (index.rg * 31.0 + 0.5) * float2(1.0 / 256.0, 1.0 / 128.0);
+   const float2 uv0 = float2(trunc(frac(slice * 0.125) * 8.0), trunc(slice * 0.125)) * float2(0.125, 0.25) + tileUV;
+   const float2 uv1 = float2(trunc(frac(nextSlice * 0.125) * 8.0), trunc(nextSlice * 0.125)) * float2(0.125, 0.25) + tileUV;
+   const float3 lut0 = Lut_sampler_2dTexture.Sample(Lut_sampler_2dSampler, uv0).rgb;
+   const float3 lut1 = Lut_sampler_2dTexture.Sample(Lut_sampler_2dSampler, uv1).rgb;
+   return lerp(lut0, lut1, index.b * 31.0 - slice);
+}
+
+// Linear BT.709 HDR (1.0 = paper white) -> the gamma-encoded post-process space, rolled off to the user's peak.
+float3 SR_DisplayMap(float3 hdrLinear, float2 uv)
+{
+   hdrLinear = IsNaN_Strict(hdrLinear) ? 0.0 : hdrLinear; // NaN -> 0; "x != x" can be compiled away
+   hdrLinear = max(hdrLinear, 0.0);
+   // Highlights Desaturation (only the whitening: no hue emulation, the hue stays the LUT's), contrast, saturation and the
+   // max-channel rolloff to the peak
+   // fxc flags the early return of "MacLeodBoynton::SolvePurity()" as an uninitialized result (X4000)
+#pragma warning(push)
+#pragma warning(disable : 4000)
+   hdrLinear = GammaCanvasDisplayMap(hdrLinear, LumaSettings.GameSettings.Contrast, LumaSettings.GameSettings.Saturation, LumaSettings.GameSettings.HighlightDechroma, 0.0);
+#pragma warning(pop)
+   float3 encoded = SR_EncodeOutput(hdrLinear);
+   // Anti-banding dither, one step of the output quantizer: 10-bit BT.2020 PQ, as this path only runs in HDR (see "SR_Output").
+   // The composition scales this image by UIPaperWhite, so that is the PQ scale.
+   [branch] if (LumaSettings.GameSettings.Dithering > 0.5)
+   {
+      ApplyOutputDithering(encoded, uv, true, LumaSettings.DisplayMode != 0, LumaSettings.UIPaperWhiteNits);
+   }
+   return encoded;
+}
+
+// The pass result: the vanilla SDR reference (TONEMAP_TYPE 0, SDR displays), or the HDR recovery of it through the display map.
+float4 SR_Output(float3 vanillaLinear, float recoveryGain, float2 uv, float alpha)
+{
+#if TONEMAP_TYPE >= 1
+   // SDR displays keep the vanilla reference
+   [branch] if (LumaSettings.DisplayMode == 1)
+   {
+      return float4(SR_DisplayMap(vanillaLinear * recoveryGain, uv), alpha);
+   }
+#endif
+   return float4(SR_EncodeOutput(vanillaLinear), alpha);
+}
+
+// HDR brightness recovery: how much brighter the clamped vanilla output gets, one scalar for all channels.
+// Onset in u, the curve's own input. F'(p) = 1.5(1 - p^2), and the tangent's intercept F(p) - p F'(p) = p^3 is positive
+// while F'' = -3u < 0, so every pivot in (0, 1) extends above the curve and the gain is >= 1. With no inflection the
+// pivot only sets brightness, lower is brighter up to the u -> 0 limit (SDR white 1.5x). Scene mid-gray 0.18, u 0.121,
+// as Mass Effect 2 and RenoDX Zelda: Echoes of Wisdom: SDR white recovers 1.48x and a scene value of 10 reaches ~9.9x
+// paper white before the display map (0.35 gave 1.36x and 8.9x).
+float SR_RecoveryGain(float3 u)
+{
+   const float pivot = 0.18 / 1.49;
+   // The hottest channel is the one the per-channel shoulder compresses first; F is monotone, so max3(F(u)) == F(max3(u)).
+   const float sourcePeak = max3(u);
+   if (sourcePeak <= pivot)
+      return 1.0;
+   const float extended = SR_Shoulder(pivot) + 1.5 * (1.0 - pivot * pivot) * (sourcePeak - pivot);
+   // max(1, ...) holds "never darker than vanilla" through float rounding at the pivot, and turns NaN into vanilla.
+   return max(1.0, extended / SR_Shoulder(min(sourcePeak, 1.0)));
+}
