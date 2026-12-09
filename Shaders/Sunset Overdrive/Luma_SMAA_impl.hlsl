@@ -4,7 +4,7 @@
 // The input is the tonemap's sRGB encoded output with display-mapped HDR values, so >1 is possible. Edge detection works on it as is,
 // and neighborhood blending filters the same texture after a gamma 2.2 decode (the display composition's) and re-encodes.
 // The engine's render resolution is independent of the window, so the metrics come from main.cpp (LumaData.CustomData1/2 = size).
-// Predication uses plane-deviation edge-ness in [0,1] of the scene depth (Luma_SO_SMAAPredication); main.cpp passes a null texture
+// Predication uses plane-deviation edge-ness in [0,1] of the scene depth ("Luma_SO_SMAAPredication.hlsl"); main.cpp passes a null texture
 // and scale 1 (plain ULTRA) without it.
 
 // "SMAA_T2X" 1 is SMAA T2x in place of the game's (main.cpp's "SO SMAA T2x" passes). The scene jitters by a quarter pixel diagonally
@@ -38,7 +38,7 @@
 // Alpha as the tonemap writes it (1), never T2x's velocity length
 #define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color = float4(linear_to_gamma(color.rgb, GCT_MIRROR), 1.0);
 // The predication signal above is a one-sided edge-ness; morphological edge suppression in place of the local contrast
-// adaptation (both in Includes/SMAA_Passes.hlsl / Includes/SMAA.hlsl). main.cpp also drops the area texture's U-shape smoothing.
+// adaptation (both in "SMAA_Passes.hlsl" and "SMAA.hlsl"). main.cpp also sets "SMAA_SMOOTH_U_SHAPES" 0 for Core's area texture.
 #define SMAA_PREDICATION_EDGENESS           1
 #define SMAA_MORPHOLOGICAL_EDGE_SUPPRESSION 1
-#include "Includes/SMAA_Passes.hlsl"
+#include "../Includes/SMAA_Passes.hlsl"

@@ -1,16 +1,17 @@
-// Shared body of the 16 PS_ToneMap* permutations (names from the exe's shader tables).
+// Shared body of the 16 "PS_ToneMap*" permutations (names from the exe's shader table).
 // The including file defines TONEMAP_VIGNETTE, while the bloom, color correction (3D LUT) and film grain follow the hash.
 //
 // Vanilla, per channel: scene = scene-linear RGB (g_RadianceMap) * exposure -> 1D tone curve (R16_UNORM, 256 texels over
 // log2(scene) in [-8, 5]) -> + bloom (display linear) -> saturate -> sRGB encode -> * g_TM_Brightness -> saturate -> 3D LUT
 // (32^3 RGBA8, sRGB in and out) -> film grain lerp -> vignette. The output target is R10G10B10A2 (sRGB encoded), later SMAA
-// and PS_CopyBuffer to the swapchain.
+// and "PS_CopyBuffer" to the swapchain.
 //
 // Luma HDR runs that chain a second time with its two clips lifted: the tone curve is continued past its inflection with a
 // secant read from the bound curve (it reaches 1 at scene ~16.7 and stays flat), and the LUT is extrapolated. Only the relative
 // luminance of that working value is kept: the chromaticity (the RGB ratios, with the whitening of the per-channel curve) stays
-// the vanilla grade's.
-// DICE (by channel, in PQ) then maps the result to the display peak.
+// the vanilla grade's, as in Mass Effect Legendary Edition, Mass Effect 2, Borderlands 2 and Saints Row The Third Remastered.
+// The C-infinity max-channel rolloff of "GammaCanvasDisplayMap" (as Saints Row IV and The Third Remastered) then maps it to the
+// display peak.
 
 #define LUT_3D 1
 
@@ -22,7 +23,7 @@
 // The game's Common.hlsl must come first, or the shared headers declare a placeholder GameSettings struct
 // clang-format off
 #include "Common.hlsl"
-#include "../../Includes/DICE.hlsl"
+#include "../../Includes/GammaCanvasDisplayMap.hlsl"
 // clang-format on
 
 #define TONEMAP_BLOOM            (_7880CCF1 || _C291251A || _6619803F || _EE7FB6CC || _633A5894 || _E3E7DD84 || _2F20FD47 || _B2BBC089)
@@ -86,11 +87,6 @@ float ToneCurvePivotSlope()
 
 float3 ToneCurveHDR(float3 scene, float3 vanillaCurve)
 {
-   // Most pixels sit under the pivot: they skip the continuation's three curve reads
-   [branch] if (!any(scene > ToneCurvePivot))
-   {
-      return vanillaCurve;
-   }
    return scene > ToneCurvePivot ? SampleToneCurve(ToneCurvePivot) + ToneCurvePivotSlope() * (scene - ToneCurvePivot) : vanillaCurve;
 }
 
@@ -121,7 +117,7 @@ void main(float4 v0 : SV_POSITION0, float2 v1 : TEXCOORD0, out float4 o0 : SV_TA
    float3 bloom = 0.0;
 #if TONEMAP_BLOOM
    const float3 dirt = g_BloomDirtinessMap.Sample(g_LinearClampSampler_s, v1).xyz * g_TM_BloomDirtiness + 1.0;
-   bloom = g_BloomMap.Sample(g_LinearClampSampler_s, v1).xyz * dirt * LumaSettings.GameSettings.BloomIntensity + g_BloomLensFlareMap.Sample(g_LinearClampSampler_s, v1).xyz;
+   bloom = g_BloomMap.Sample(g_LinearClampSampler_s, v1).xyz * dirt * LumaSettings.GameSettings.BloomIntensity + g_BloomLensFlareMap.Sample(g_LinearClampSampler_s, v1).xyz * LumaSettings.GameSettings.LensFlareIntensity;
 #endif
 
    // The vanilla grade, sRGB encoded
@@ -148,22 +144,18 @@ void main(float4 v0 : SV_POSITION0, float2 v1 : TEXCOORD0, out float4 o0 : SV_TA
 #endif
       // The vanilla grade's chromaticity at the working value's BT.709 relative luminance. Below the curve's pivot and inside the LUT both chains
       // match, so the gain is 1 there. A (near) black vanilla grade stays black.
-      float3 gradedLinear = RestoreLuminance(gamma_sRGB_to_linear(color), workingLinear, true, CS_BT709);
-      // Contrast (a power around mid gray) and saturation go before DICE
-      const float contrast = LumaSettings.GameSettings.Contrast;
-      [branch] if (contrast != 1.0)
-      {
-         gradedLinear *= pow(max(GetLuminance(gradedLinear, CS_BT709), FLT_MIN) / MidGray, contrast - 1.0);
-      }
-      const float saturation = LumaSettings.GameSettings.Saturation;
-      [branch] if (saturation != 1.0)
-      {
-         gradedLinear = Saturation(gradedLinear, saturation, CS_BT709);
-      }
-      const float paperWhite = GamePaperWhiteNits / sRGB_WhiteLevelNits;
-      const float peakWhite = max(PeakWhiteNits, GamePaperWhiteNits) / sRGB_WhiteLevelNits;
-      gradedLinear = DICETonemap(gradedLinear * paperWhite, peakWhite, DefaultDICESettings(DICE_TYPE_BY_CHANNEL_PQ)) / paperWhite;
-      color = linear_to_sRGB_gamma(gradedLinear, GCT_MIRROR);
+      const float3 gradedLinear = RestoreLuminance(gamma_sRGB_to_linear(color), workingLinear, true, CS_BT709);
+      // No hue emulation: the graded color keeps the vanilla grade's RGB ratios, which already carry the per-channel curve's hue turn.
+      // fxc flags the early return of "MacLeodBoynton::SolvePurity()" as an uninitialized result (X4000).
+#pragma warning(push)
+#pragma warning(disable : 4000)
+      color = linear_to_sRGB_gamma(GammaCanvasDisplayMap(gradedLinear,
+                                                         LumaSettings.GameSettings.Contrast,
+                                                         LumaSettings.GameSettings.Saturation,
+                                                         LumaSettings.GameSettings.HighlightsDesaturation,
+                                                         0.0),
+                                   GCT_MIRROR);
+#pragma warning(pop)
    }
 
 #if TONEMAP_FILM_GRAIN
@@ -174,7 +166,7 @@ void main(float4 v0 : SV_POSITION0, float2 v1 : TEXCOORD0, out float4 o0 : SV_TA
 #if TONEMAP_VIGNETTE
    const float2 edge = v1 * (1.0 - v1);
    const float vignette = saturate(exp2(log2(saturate(4.0 * edge.x * edge.y)) * g_TM_VignetteParams.x) * g_TM_VignetteParams.y + g_TM_VignetteParams.z);
-   color *= vignette;
+   color *= lerp(1.0, vignette, LumaSettings.GameSettings.VignetteIntensity);
 #endif
 
    o0 = float4(color, 1.0);

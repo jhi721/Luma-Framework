@@ -14,9 +14,7 @@ float3 VideoOutput(float3 color)
    {
       [branch] if (LumaSettings.DisplayMode == 1 && LumaSettings.GameSettings.VideoAutoHDREnable > 0.5)
       {
-         // "Boost" 0 puts the AutoHDR peak at sRGB white (a no-op), 1 at 250 nits: higher exposes the movies' compression blocks
-         const float peakNits = lerp(sRGB_WhiteLevelNits, 250.0, saturate(LumaSettings.GameSettings.VideoAutoHDRBoost));
-         color = linear_to_gamma(PumboAutoHDR(gamma_to_linear(color), peakNits, LumaSettings.GamePaperWhiteNits), GCT_NONE);
+         color = linear_to_gamma(VideoAutoHDR(gamma_to_linear(color), true, LumaSettings.GameSettings.VideoAutoHDRBoost, LumaSettings.GamePaperWhiteNits), GCT_NONE);
       }
       color = PreScaleForUIPaperWhite(color);
    }
