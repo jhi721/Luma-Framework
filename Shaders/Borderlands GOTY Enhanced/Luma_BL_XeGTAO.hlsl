@@ -53,7 +53,7 @@ cbuffer LumaGTAO : register(b11)
    float FinalValuePowerRT; // primary darkness dial, calibrated to the vanilla AO histogram
    float DepthScaleRT;      // view z divisor (UE3 units to ~metres), the dial against broad over-occlusion
    float RadiusOverrideRT;  // > 0 overrides EFFECT_RADIUS (view units after DepthScale)
-   float DebugViewRT;       // DEVELOPMENT debug view (legend in the shared "XeGTAO.hlsl")
+   float DebugViewRT;       // DEVELOPMENT debug view (legend in Includes/XeGTAO.hlsl)
    float NoiseIndexRT;      // frame % 64 with DLSS/FSR, 0 otherwise (see the header)
 }
 
@@ -106,7 +106,7 @@ float3 XeGTAO_LoadViewspaceNormal(uint2 pixCoord)
    return normalize(tex1.Load(int3(pixCoord, 0)).xyz * 2.0 - 1.0);
 }
 
-// GT-VBAO settings for UE3 with one AO pixel per scene pixel, not measured against this game's HBAO+: 2 slices, 1 under
+// MELE's GT-VBAO settings (the same engine, also one AO pixel per scene pixel), not measured against this game's HBAO+: 2 slices, 1 under
 // the history ("temporal_pass_cs", main.cpp defines it) with Core's FAST noise, 8 steps, a 0.2 radius back face.
 #ifndef GTVBAO_SLICE_COUNT
 #define GTVBAO_SLICE_COUNT 2.0
@@ -120,5 +120,5 @@ float3 XeGTAO_LoadViewspaceNormal(uint2 pixCoord)
 Texture2DArray<float4> fast_noise : register(t4);
 #define GTVBAO_NOISE(pixCoord) fast_noise.Load(int4((pixCoord) & 127u, uint(NoiseIndexRT) & 63u, 0)).xyz
 #endif
-#include "Includes/GTVBAO.hlsl"
-#include "Includes/XeGTAOTemporal.hlsl"
+#include "../Includes/GTVBAO.hlsl"
+#include "../Includes/XeGTAOTemporal.hlsl"

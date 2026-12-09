@@ -1,9 +1,9 @@
 // Camera motion for motion vector pixels no patched draw wrote (still the marker 65504 from the frame start, the largest float16:
 // sky, unpatched draws): the scene depth reprojected from the current to the previous frame's world camera (b1 ViewProjectionMatrix,
-// turned into column vectors on the CPU). Depth isn't reversed. When enabled, also FSR's masks (see
+// turned into column vectors on the CPU). Depth isn't reversed. When enabled, also FSR's and Luma TAA's masks (see
 // "Includes/MotionVectorFill.hlsl").
 
-#include "Includes/MotionVectorFill.hlsl"
+#include "../Includes/MotionVectorFill.hlsl"
 
 cbuffer MotionVectorFill : register(b0)
 {
@@ -30,7 +30,7 @@ RWTexture2D<float> transparency : register(u2);
    {
       WriteFsrMasks(reactive, transparency, id.xy, mask_input.Load(int3(id.xy, 0)), reactive_scale, reactive_threshold);
    }
-   if (motion_vectors[id.xy].x < MOTION_VECTOR_MARKER)
+   if (IsObjectMotion(motion_vectors[id.xy]))
       return;
    WriteCameraMotion(motion_vectors, id.xy, size, reprojection, jitter_ndc, depth.Load(int3(id.xy, 0)));
 }

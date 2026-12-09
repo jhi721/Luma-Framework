@@ -5,7 +5,7 @@
 //   2. Run the exact vanilla clamped grade: the SDR reference (TONEMAP_TYPE 0) and the FXAA luma source.
 //   3. HDR: the same analytic UE3 grade as an extended function (SDR clamps and floors removed, nothing else changed). It supplies
 //      range, luminance and purity.
-//   4. MacLeod-Boynton hue emulation: the hue of the RenoDX BL1 donor, the extended grade through a per-channel
+//   4. MacLeod–Boynton hue emulation: the hue of the RenoDX BL1 donor, the extended grade through a per-channel
 //      ReinhardPiecewise(5, 1.5) in BT.2020 that bends the way the vanilla clip bent, in full, with its whitening at the user's
 //      highlights desaturation.
 //   5. The user's contrast and saturation, then a max-channel C-infinity rolloff to the user's peak, which keeps RGB ratios.
@@ -33,29 +33,6 @@
 #ifndef TONEMAP_TYPE
 #define TONEMAP_TYPE 1
 #endif
-
-// Anti-banding dither of one output quantizer step: the 8 bit code in SDR, the 10 bit BT.2020 PQ code in HDR.
-// "gammaSpace": whether "color" is gamma encoded (else linear). "paperWhiteNits": the nits the display composition maps 1 to,
-// which places the PQ code steps (HDR only, floored at 1).
-void ApplyOutputDithering(inout float3 color, float2 uv, bool gammaSpace, bool hdr, float paperWhiteNits)
-{
-   if (hdr)
-   {
-      const float pqScale = max(paperWhiteNits, 1.0) / HDR10_MaxWhiteNits;
-      const float3 linearColor = gammaSpace ? gamma_to_linear(color, GCT_MIRROR) : color;
-      float3 pq = Linear_to_PQ(BT709_To_BT2020(linearColor * pqScale), GCT_MIRROR);
-      ApplyDithering(pq, uv, true, 1.0, 10u, LumaSettings.FrameIndex, true);
-      color = BT2020_To_BT709(PQ_to_Linear(pq, GCT_MIRROR)) / pqScale;
-      if (gammaSpace)
-      {
-         color = linear_to_gamma(color, GCT_MIRROR);
-      }
-   }
-   else
-   {
-      ApplyDithering(color, uv, gammaSpace, 1.0, 8u, LumaSettings.FrameIndex, true);
-   }
-}
 
 // --- Game bindings (must match the original shader exactly) ---
 cbuffer _Globals : register(b0)
@@ -139,7 +116,7 @@ void RunBLTonemap(float4 v0, float2 v1, out float3 outColor, out float outLuma)
       // 3. The extended HDR grade (clampSDR false), computed once: the hue reference and the display map both start from it.
       outColor = gamma_to_linear(GradeUE3_FromPostMidtones(GradeUE3_PostMidtones(untonemapped, false), false));
 
-      // 4. The RenoDX BL1 hue (common.hlsli, ApplyCustomGrading). Skipped below the
+      // 4. The RenoDX BL1 hue (common.hlsli, ApplyCustomGrading), as in Mirror's Edge and The Witcher 2. Skipped below the
       // shoulder, where the reference is the color itself. The clip color itself is no reference: a fully clipped one is
       // achromatic, with no MacLeod-Boynton direction at all.
       const float3 color2020 = BT709_To_BT2020(outColor);
@@ -172,7 +149,7 @@ void RunBLTonemap(float4 v0, float2 v1, out float3 outColor, out float outLuma)
    }
 
    // --- Common tail: the UI paper white pre-scale and the post-process space encode ---
-   outColor *= GetUIPaperWhitePreScale(LumaSettings.GamePaperWhiteNits, LumaSettings.UIPaperWhiteNits);
+   outColor *= GetUIPaperWhitePreScale(LumaSettings.GamePaperWhiteNits, LumaSettings.UIPaperWhiteNits, false);
    // The extended grade and the MacLeod-Boynton hue emulation can emit NaN or negatives (the scene carries small negative/WCG values):
    // none may reach the swapchain.
    outColor = IsNaN_Strict(outColor) ? 0.0 : max(0.0, outColor);

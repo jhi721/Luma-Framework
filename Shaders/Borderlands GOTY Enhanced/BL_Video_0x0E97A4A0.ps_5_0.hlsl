@@ -7,7 +7,7 @@
 #include "Includes/Common.hlsl" // game-local: pulls GameCBuffers (VideoAutoHDR* fields) BEFORE shared Settings
 // clang-format on
 
-// 0 compiles the AutoHDR out (flat SDR at paper white).
+// 0 compiles the AutoHDR out (flat SDR at paper white). The peak is kept low on purpose.
 #ifndef ENABLE_VIDEO_AUTO_HDR
 #define ENABLE_VIDEO_AUTO_HDR 1
 #endif
@@ -46,15 +46,10 @@ void main(
    // so the pre-scale must compensate that multiply before the re-encode (in gamma it diverges when GamePaperWhite != UIPaperWhite).
    float3 lin = gamma_to_linear(o0.rgb);
 #if ENABLE_VIDEO_AUTO_HDR
-   [branch] if (LumaSettings.GameSettings.VideoAutoHDREnable > 0.5)
-   {
-      // Boost 0 puts the peak at sRGB white, where PumboAutoHDR is a no-op. The 250 nit peak is kept low on purpose: a higher one exposes
-      // the low bitrate movies' compression blocks in the highlights.
-      lin = PumboAutoHDR(lin, lerp(sRGB_WhiteLevelNits, 250.0, saturate(LumaSettings.GameSettings.VideoAutoHDRBoost)), LumaSettings.GamePaperWhiteNits);
-   }
+   lin = VideoAutoHDR(lin, LumaSettings.GameSettings.VideoAutoHDREnable > 0.5, LumaSettings.GameSettings.VideoAutoHDRBoost, LumaSettings.GamePaperWhiteNits);
 #endif
    // Full-screen movies land at the in-game brightness after the composition's UIPaperWhite rescale
-   lin *= GetUIPaperWhitePreScale(LumaSettings.GamePaperWhiteNits, LumaSettings.UIPaperWhiteNits);
+   lin *= GetUIPaperWhitePreScale(LumaSettings.GamePaperWhiteNits, LumaSettings.UIPaperWhiteNits, false);
    o0.rgb = linear_to_gamma(lin); // Gamma, as the tonemap pass stores it
    return;
 }

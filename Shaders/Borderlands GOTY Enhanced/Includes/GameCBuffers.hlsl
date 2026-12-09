@@ -21,7 +21,7 @@ struct LumaGameSettings
    float Dithering;          // 0/1 toggle. Animated triangular dither at output to break gradient banding.
    float FlareOut;           // 1 = vanilla. Scales the additive lens-flare/glare overlay (pass 0x010371F2).
    float VideoAutoHDREnable; // 0/1. Light AutoHDR on Bink movies (HDR only; pass 0x0E97A4A0). 0 = flat SDR at paper white.
-   float VideoAutoHDRBoost;  // 0..1 highlight-expansion strength. 0 = off (peak at sRGB white); 1 = a 250 nit peak.
+   float VideoAutoHDRBoost;  // 0..1 highlight-expansion strength. 0 = off (peak at sRGB white); 1 = full VIDEO_AUTO_HDR_PEAK_NITS.
 };
 
 // Game specific cbuffer (instance/pass) data.
