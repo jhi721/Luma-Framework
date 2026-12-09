@@ -8,6 +8,7 @@
 // "FinalValuePowerRT", "RadiusOverrideRT", "DebugViewRT" and "NoiseIndexRT" (define them as 0 if the game has none)
 // "XE_GTAO_FINAL_OUTPUT_TYPE" and "XE_GTAO_ENCODE_FINAL()", to match the format of the game's AO texture
 // "XeGTAO_LoadViewspaceNormal()", unless "XE_GTAO_GENERATE_NORMALS" is on, in which case we generate normals from depth
+// ("XE_GTAO_GENERATE_MISSING_NORMALS" generates them only where XeGTAO_LoadViewspaceNormal() returns 0)
 //
 // The other "XE_GTAO_*" defines below are optional, and do nothing if left undefined.
 
@@ -77,6 +78,12 @@
 
 #ifndef DENOISE_BLUR_BETA
 #define DENOISE_BLUR_BETA 1.2 // Default 1.2
+#endif
+
+// The center pixel's view depth scale towards the camera, against self occlusion from depth imprecision (grazing planes).
+// Intel's value suits an FP32 depth buffer; a 24 bit one may need more (ASSAO's "DepthPrecisionOffsetMod" is 0.9992).
+#ifndef XE_GTAO_DEPTH_PRECISION_OFFSET
+#define XE_GTAO_DEPTH_PRECISION_OFFSET 0.99999 // Default 0.99999
 #endif
 
 //
@@ -292,7 +299,7 @@ float3 XeGTAO_ComputeViewspacePosition(float2 screenPos, float viewspaceDepth)
 }
 #endif
 
-#if XE_GTAO_GENERATE_NORMALS
+#if XE_GTAO_GENERATE_NORMALS || XE_GTAO_GENERATE_MISSING_NORMALS
 // Depth-derived view-space normal (from the Intel reference; same convention as ComputeViewspacePosition,
 // so the space is self-consistent with the positions the main loop uses).
 float3 XeGTAO_CalculateNormal(const float4 edgesLRTB, const float3 pixCenterPos, float3 pixLPos, float3 pixRPos, float3 pixTPos, float3 pixBPos)
@@ -351,7 +358,9 @@ void ProcessSample(float3 deltaPos, float3 V, float N, float samplingDirection, 
    globalOccludedBitfield = UpdateSectors(frontBackHorizon.x, frontBackHorizon.y, globalOccludedBitfield);
 }
 
-void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, Texture2D sourceViewspaceDepth, SamplerState depthSampler, RWTexture2D<XE_GTAO_MAIN_PASS_OUTPUT_TYPE> outWorkingAOTermAndEdges)
+// Center depth, packed edges, normal and view vector, shared with the GT-VBAO main pass ("GTVBAO.hlsl").
+// Returns true when a debug view already wrote the output.
+bool XeGTAO_MainPassPrologue(uint2 pixCoord, Texture2D sourceViewspaceDepth, SamplerState depthSampler, RWTexture2D<XE_GTAO_MAIN_PASS_OUTPUT_TYPE> outWorkingAOTermAndEdges, inout float3 viewspaceNormal, out float viewspaceZ, out float edges, out float3 pixCenterPos, out float3 viewVec)
 {
    float2 normalizedScreenPos = (pixCoord + 0.5) * VIEWPORT_PIXEL_SIZE;
 
@@ -361,7 +370,7 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
    float4 valuesBR = sourceViewspaceDepth.GatherRed(depthSampler, float2(pixCoord * VIEWPORT_PIXEL_SIZE), int2(1, 1));
 
    // viewspace Z at the center
-   float viewspaceZ = valuesUL.y;
+   viewspaceZ = valuesUL.y;
 
    // viewspace Zs left top right bottom
    const float pixLZ = valuesUL.x;
@@ -370,37 +379,28 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
    const float pixBZ = valuesBR.x;
 
    float4 edgesLRTB = XeGTAO_CalculateEdges(viewspaceZ, pixLZ, pixRZ, pixTZ, pixBZ);
-   const float edges = XeGTAO_PackEdges(edgesLRTB);
+   edges = XeGTAO_PackEdges(edgesLRTB);
 
-#if DEVELOPMENT
-   // Debug views (visible on screen through the game's own AO apply blit; the final denoise passes raw
-   // values through when DebugViewRT > 0).
-   if (DebugViewRT > 0.5 && DebugViewRT < 1.5) // 1 = depth gradient (proves live depth + linearization/scale)
-   {
-      outWorkingAOTermAndEdges[pixCoord] = XE_GTAO_MAIN_PASS_DEBUG_VALUE(saturate(frac(log2(max(viewspaceZ, 1e-6)))));
-      return;
-   }
-   if (DebugViewRT >= 3.5 && DebugViewRT < 4.5) // 4 = edges
-   {
-      outWorkingAOTermAndEdges[pixCoord] = XE_GTAO_MAIN_PASS_DEBUG_VALUE(dot(edgesLRTB, 0.25));
-      return;
-   }
+#if XE_GTAO_GENERATE_NORMALS || XE_GTAO_GENERATE_MISSING_NORMALS
+#if !XE_GTAO_GENERATE_NORMALS
+   // "XE_GTAO_GENERATE_MISSING_NORMALS": only where the game's normals have none (XeGTAO_LoadViewspaceNormal() returns 0 there)
+   [branch] if (all(viewspaceNormal == 0.0))
 #endif
-
-#if XE_GTAO_GENERATE_NORMALS
-   float3 CENTER = XeGTAO_ComputeViewspacePosition(normalizedScreenPos, viewspaceZ);
-   float3 LEFT = XeGTAO_ComputeViewspacePosition(normalizedScreenPos + float2(-1.0, 0.0) * VIEWPORT_PIXEL_SIZE, pixLZ);
-   float3 RIGHT = XeGTAO_ComputeViewspacePosition(normalizedScreenPos + float2(1.0, 0.0) * VIEWPORT_PIXEL_SIZE, pixRZ);
-   float3 TOP = XeGTAO_ComputeViewspacePosition(normalizedScreenPos + float2(0.0, -1.0) * VIEWPORT_PIXEL_SIZE, pixTZ);
-   float3 BOTTOM = XeGTAO_ComputeViewspacePosition(normalizedScreenPos + float2(0.0, 1.0) * VIEWPORT_PIXEL_SIZE, pixBZ);
-   viewspaceNormal = XeGTAO_CalculateNormal(edgesLRTB, CENTER, LEFT, RIGHT, TOP, BOTTOM);
+   {
+      float3 CENTER = XeGTAO_ComputeViewspacePosition(normalizedScreenPos, viewspaceZ);
+      float3 LEFT = XeGTAO_ComputeViewspacePosition(normalizedScreenPos + float2(-1.0, 0.0) * VIEWPORT_PIXEL_SIZE, pixLZ);
+      float3 RIGHT = XeGTAO_ComputeViewspacePosition(normalizedScreenPos + float2(1.0, 0.0) * VIEWPORT_PIXEL_SIZE, pixRZ);
+      float3 TOP = XeGTAO_ComputeViewspacePosition(normalizedScreenPos + float2(0.0, -1.0) * VIEWPORT_PIXEL_SIZE, pixTZ);
+      float3 BOTTOM = XeGTAO_ComputeViewspacePosition(normalizedScreenPos + float2(0.0, 1.0) * VIEWPORT_PIXEL_SIZE, pixBZ);
+      viewspaceNormal = XeGTAO_CalculateNormal(edgesLRTB, CENTER, LEFT, RIGHT, TOP, BOTTOM);
+   }
 #endif
 
    // Move center pixel slightly towards camera to avoid imprecision artifacts due to depth buffer imprecision; offset depends on depth texture format used
-   viewspaceZ *= 0.99999; // this is good for FP32 depth buffer
+   viewspaceZ *= XE_GTAO_DEPTH_PRECISION_OFFSET;
 
-   const float3 pixCenterPos = XeGTAO_ComputeViewspacePosition(normalizedScreenPos, viewspaceZ);
-   const float3 viewVec = normalize(-pixCenterPos);
+   pixCenterPos = XeGTAO_ComputeViewspacePosition(normalizedScreenPos, viewspaceZ);
+   viewVec = normalize(-pixCenterPos);
 
 #if !VISIBILITY_BITMASK
    // prevents normals that are facing away from the view vector - xeGTAO struggles with extreme cases. Upstream
@@ -409,13 +409,41 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
 #endif
 
 #if DEVELOPMENT
-   if (DebugViewRT >= 1.5 && DebugViewRT < 2.5) // 2 = normals view-facing term (smooth per-surface shading = correct decode)
+   // Debug views (visible on screen through the game's own AO apply blit; the final denoise passes raw
+   // values through when DebugViewRT > 0). One return at the end: fxc flags the out parameters on early returns (X4000).
+   bool wroteDebugView = true;
+   if (DebugViewRT > 0.5 && DebugViewRT < 1.5) // 1 = depth gradient (proves live depth + linearization/scale)
+   {
+      outWorkingAOTermAndEdges[pixCoord] = XE_GTAO_MAIN_PASS_DEBUG_VALUE(saturate(frac(log2(max(viewspaceZ, 1e-6)))));
+   }
+   else if (DebugViewRT >= 1.5 && DebugViewRT < 2.5) // 2 = normals view-facing term (smooth per-surface shading = correct decode)
    {
       outWorkingAOTermAndEdges[pixCoord] = XE_GTAO_MAIN_PASS_DEBUG_VALUE(saturate(abs(dot(viewspaceNormal, viewVec))));
-      return;
    }
+   else if (DebugViewRT >= 3.5 && DebugViewRT < 4.5) // 4 = edges
+   {
+      outWorkingAOTermAndEdges[pixCoord] = XE_GTAO_MAIN_PASS_DEBUG_VALUE(dot(edgesLRTB, 0.25));
+   }
+   else
+   {
+      wroteDebugView = false;
+   }
+   return wroteDebugView;
+#else
+   return false;
 #endif
+}
 
+void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, Texture2D sourceViewspaceDepth, SamplerState depthSampler, RWTexture2D<XE_GTAO_MAIN_PASS_OUTPUT_TYPE> outWorkingAOTermAndEdges)
+{
+   float viewspaceZ;
+   float edges;
+   float3 pixCenterPos;
+   float3 viewVec;
+   if (XeGTAO_MainPassPrologue(pixCoord, sourceViewspaceDepth, depthSampler, outWorkingAOTermAndEdges, viewspaceNormal, viewspaceZ, edges, pixCenterPos, viewVec))
+      return;
+
+   const float2 normalizedScreenPos = (pixCoord + 0.5) * VIEWPORT_PIXEL_SIZE;
    const float effectRadius = XE_GTAO_MAIN_PASS_EFFECT_RADIUS(viewspaceZ);
    const float sampleDistributionPower = SAMPLE_DISTRIBUTION_POWER;
 
@@ -635,6 +663,12 @@ void XeGTAO_AddSample(float ssaoValue, float edgeValue, inout float sum, inout f
    sumWeight += weight;
 }
 
+// DebugViewRT 3: the working visibility's occlusion amplified x8 (spots broad over-occlusion)
+float XeGTAO_DebugAmplifyAO(float v)
+{
+   return saturate(1.0 - (1.0 - v * XE_GTAO_OCCLUSION_TERM_SCALE) * 8.0);
+}
+
 void XeGTAO_Denoise(uint2 pixCoordBase, Texture2D sourceAOTermAndEdges, SamplerState texSampler, RWTexture2D<XE_GTAO_DENOISE_OUTPUT_TYPE> outputTexture)
 {
 #if DEVELOPMENT
@@ -646,8 +680,8 @@ void XeGTAO_Denoise(uint2 pixCoordBase, Texture2D sourceAOTermAndEdges, SamplerS
          const uint2 dpix = uint2(pixCoordBase.x + dside, pixCoordBase.y);
          float v = sourceAOTermAndEdges.Load(int3(dpix, 0)).x;
 #if XE_GTAO_FINAL_APPLY
-         if (DebugViewRT >= 2.5 && DebugViewRT < 3.5) // 3 = AO x8 amplification (spot broad over-occlusion)
-            v = saturate(1.0 - (1.0 - v * XE_GTAO_OCCLUSION_TERM_SCALE) * 8.0);
+         if (DebugViewRT >= 2.5 && DebugViewRT < 3.5) // 3 = AO x8 amplification
+            v = XeGTAO_DebugAmplifyAO(v);
          outputTexture[dpix] = XE_GTAO_ENCODE_FINAL(v);
 #else
          outputTexture[dpix] = float2(v, sourceAOTermAndEdges.Load(int3(dpix, 0)).y);
