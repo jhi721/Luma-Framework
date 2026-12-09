@@ -1,6 +1,6 @@
 // Game-local Common: defines LumaGameSettings before the shared Settings.hlsl declares the LumaSettings cbuffer.
 // clang-format off
-// ORDER MATTERS: sorted, the shared Common comes first and its dummy LumaGameSettings wins (X3018 on every field).
+// The order matters: sorted, the shared Common would come first and its dummy LumaGameSettings would win (X3018 on every field).
 #include "GameCBuffers.hlsl"
 #include "../../Includes/Common.hlsl"
 // clang-format on
@@ -36,27 +36,5 @@ void SRTTR_DitherOutput(inout float3 color, float2 uv)
    {
       return;
    }
-   [branch] if (LumaSettings.DisplayMode != 0)
-   {
-      // The PQ code steps sit where the display composition maps 1 to UI paper white
-      const float pqScale = max(LumaSettings.UIPaperWhiteNits, 1.0) / HDR10_MaxWhiteNits;
-      float3 pq = Linear_to_PQ(BT709_To_BT2020(gamma_to_linear(color, GCT_MIRROR) * pqScale), GCT_MIRROR);
-      ApplyDithering(pq, uv, true, 1.0, 10u, LumaSettings.FrameIndex, true);
-      color = linear_to_gamma(BT2020_To_BT709(PQ_to_Linear(pq, GCT_MIRROR)) / pqScale, GCT_MIRROR);
-   }
-   else
-   {
-      ApplyDithering(color, uv, true, 1.0, 8u, LumaSettings.FrameIndex, true);
-   }
-}
-
-// UI_DRAW_TYPE 2: the display composition scales the whole canvas by UI paper white, so the scene, which the GUI layer is
-// blended over in gamma space, is pre-scaled to land back at game paper white
-float SRTTR_UIPaperWhitePreScale()
-{
-#if UI_DRAW_TYPE >= 2
-   return LumaSettings.GamePaperWhiteNits / max(LumaSettings.UIPaperWhiteNits, 1.0);
-#else
-   return 1.0;
-#endif
+   ApplyOutputDithering(color, uv, true, LumaSettings.DisplayMode != 0, LumaSettings.UIPaperWhiteNits);
 }

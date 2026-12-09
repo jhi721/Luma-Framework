@@ -22,7 +22,7 @@
     </ProjectConfiguration>
   </ItemGroup>
   <PropertyGroup Label="Globals">
-    <ProjectGuid>{e4cdfccc-a554-41e7-adc8-cec5b43bd144}</ProjectGuid>
+    <ProjectGuid>{AA3CD558-93AD-4159-A551-0A4041E4066A}</ProjectGuid>
     <Keyword>Win32Proj</Keyword>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
     <Platform>x64</Platform>
@@ -68,6 +68,9 @@
   <PropertyGroup>
     <UseLumaNGX>true</UseLumaNGX>
     <UseLumaFSR>true</UseLumaFSR>
+    <UseLumaFastNoise>true</UseLumaFastNoise>
+    <!-- D3D12 SR in process (FSR 4, XeSS), picked by the selected upscaler -->
+    <UseLumaD3D12SR>true</UseLumaD3D12SR>
   </PropertyGroup>
   <ImportGroup Label="ExtensionSettings">
   </ImportGroup>
@@ -321,39 +324,6 @@
   <ItemGroup>
     <ClCompile Include="..\..\Core\unity_build.cpp" />
     <ClCompile Include="main.cpp" />
-    <ClCompile Include="..\..\External\reshade\deps\minhook\src\buffer.c">
-      <CompileAs>CompileAsC</CompileAs>
-      <!-- Not the game's C++ cbuffer header -->
-      <ForcedIncludeFiles>
-      </ForcedIncludeFiles>
-      <TreatWarningAsError>false</TreatWarningAsError>
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-    </ClCompile>
-    <ClCompile Include="..\..\External\reshade\deps\minhook\src\hook.c">
-      <CompileAs>CompileAsC</CompileAs>
-      <!-- Not the game's C++ cbuffer header -->
-      <ForcedIncludeFiles>
-      </ForcedIncludeFiles>
-      <TreatWarningAsError>false</TreatWarningAsError>
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-    </ClCompile>
-    <ClCompile Include="..\..\External\reshade\deps\minhook\src\trampoline.c">
-      <CompileAs>CompileAsC</CompileAs>
-      <!-- Not the game's C++ cbuffer header -->
-      <ForcedIncludeFiles>
-      </ForcedIncludeFiles>
-      <TreatWarningAsError>false</TreatWarningAsError>
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-    </ClCompile>
-    <ClCompile Include="..\..\External\reshade\deps\minhook\src\hde\hde64.c">
-      <CompileAs>CompileAsC</CompileAs>
-      <!-- Not the game's C++ cbuffer header -->
-      <ForcedIncludeFiles>
-      </ForcedIncludeFiles>
-      <TreatWarningAsError>false</TreatWarningAsError>
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-    </ClCompile>
-    <ClInclude Include="SMAA_AreaTex_SharpU.h" />
   </ItemGroup>
   <!-- Apply feature settings after the final per-configuration properties. -->
   <Import Project="..\Luma.DXP.props" Condition="Exists('..\Luma.DXP.props')" />
