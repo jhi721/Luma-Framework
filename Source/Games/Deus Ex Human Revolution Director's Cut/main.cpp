@@ -49,26 +49,6 @@ namespace
          && GetNativeComputeShader(device_data, xegtao_denoise_pass_1_shader_hash) && GetNativeComputeShader(device_data, xegtao_denoise_pass_2_shader_hash);
    }
 
-   // The shaders "DrawSMAA()" needs are compiled. The caller holds "s_mutex_shader_objects".
-   bool HasSMAAShaders(const DeviceData& device_data)
-   {
-      constexpr uint32_t vertex_shader_hashes[] = { CompileTimeStringHash("SMAA Edge Detection VS"), CompileTimeStringHash("SMAA Blending Weight Calculation VS"), CompileTimeStringHash("SMAA Neighborhood Blending VS") };
-      constexpr uint32_t pixel_shader_hashes[] = { CompileTimeStringHash("SMAA Edge Detection PS"), CompileTimeStringHash("SMAA Blending Weight Calculation PS"), CompileTimeStringHash("SMAA Neighborhood Blending PS") };
-      for (const uint32_t hash : vertex_shader_hashes)
-      {
-         const auto it = device_data.native_vertex_shaders.find(hash);
-         if (it == device_data.native_vertex_shaders.end() || !it->second.get())
-            return false;
-      }
-      for (const uint32_t hash : pixel_shader_hashes)
-      {
-         const auto it = device_data.native_pixel_shaders.find(hash);
-         if (it == device_data.native_pixel_shaders.end() || !it->second.get())
-            return false;
-      }
-      return true;
-   }
-
    ShaderHashesList pixel_shader_hashes_ColorGrading;
    ShaderHashesList pixel_shader_hashes_MLAA_mask;
    ShaderHashesList pixel_shader_hashes_SupportedAA;
@@ -325,6 +305,10 @@ public:
 
    void OnInit(bool async) override
    {
+#if DEVELOPMENT
+      // For the MCP "luma_dev_values" tool
+      Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"xegtao_enable", &g_xegtao_enable}});
+#endif
       luma_settings_cbuffer_index = 13;
       luma_data_cbuffer_index = 12;
 
@@ -681,7 +665,7 @@ public:
                {
                   game_device_data.swapchain_rtv->GetResource(&rt_resource);
                }
-               ASSERT_ONCE(device_data.back_buffers.contains((uint64_t)rt_resource.get())); // Note: this might trigger for one frame after loading
+               ASSERT_ONCE(device_data.back_buffers.contains((uintptr_t)rt_resource.get())); // Note: this might trigger for one frame after loading
             }
 #endif
             // If anything is missing, the FXAA High or MLAA (Luma) pass draws instead
@@ -916,6 +900,9 @@ public:
                         native_device_context->CSSetShaderResources(0, 1, &ao_srv);
 
                         native_device_context->Dispatch(denoise_groups_x, denoise_groups_y, 1);
+#if DEVELOPMENT
+                        QueueInjectedPassTrace(native_device_context, "Luma XeGTAO", normal_buffer_uav);
+#endif
                      }
 
                      compute_state.Restore(native_device_context);
@@ -961,7 +948,8 @@ public:
                   // This game has hull shaders, we need to restore that too, and temporarily disable it!
                   native_device_context->HSGetShader(&hs, nullptr, nullptr);
 
-                  DrawCustomPixelShaderPass(native_device, native_device_context, game_device_data.lighting_buffer_rtv.get(), device_data, Math::CompileTimeStringHash("Modulate Lighting"), game_device_data.modulate_lighting_buffer_pass_data, "Modulate Lighting");
+                  DrawCustomPixelShaderPass(native_device, native_device_context, game_device_data.lighting_buffer_rtv.get(), device_data, Math::CompileTimeStringHash("Modulate Lighting"), game_device_data.modulate_lighting_buffer_pass_data);
+                  Trace::Marker(native_device_context, "Modulate Lighting", game_device_data.lighting_buffer_rtv.get());
                   game_device_data.has_modulated_lighting = true;
 
                   native_device_context->HSSetShader(hs.get(), nullptr, 0);
@@ -1023,7 +1011,8 @@ public:
                      draw_state_stack.Cache(native_device_context, device_data.uav_max_count);
 
                      game_device_data.has_drawn_opaque_geometry = true;
-                     SanitizeNaNs(native_device, native_device_context, rtv.get(), device_data, game_device_data.sanitize_nans_data, false, "Sanitize Scene Color NaNs");
+                     SanitizeNaNs(native_device, native_device_context, rtv.get(), device_data, game_device_data.sanitize_nans_data, false);
+                     Trace::Marker(native_device_context, "Sanitize Scene Color NaNs", rtv.get());
 
                      draw_state_stack.Restore(native_device_context);
                   }
@@ -1275,7 +1264,7 @@ public:
    {
       auto& game_device_data = GetGameDeviceData(device_data);
 
-      if (device_data.has_drawn_main_post_processing)
+      if (device_data.has_drawn_main_post_processing_previous)
       {
          has_custom_gold_filter = game_device_data.has_drawn_custom_gold_filter;
          has_gold_filter = game_device_data.has_drawn_gold_filter;
@@ -1296,7 +1285,6 @@ public:
          game_device_data.depth_buffer_srv = nullptr;
       }
 
-      device_data.has_drawn_main_post_processing = false;
       game_device_data.has_drawn_any_shader = false;
       game_device_data.has_drawn_ssao = false;
       game_device_data.has_attempted_xegtao = false;

@@ -850,7 +850,9 @@ public:
                      native_device_context->CSSetSamplers(0, 1, &sampler_state_linear);
 
                      native_device_context->Dispatch(8, 8, 8);
-                     Trace::CustomDispatch(native_device_context, "Normalize 3D LUT", 8, 8, 8);
+#if DEVELOPMENT
+                     QueueInjectedPassTrace(native_device_context, "Normalize 3D LUT", game_device_data.corrected_lut_texture_3d.get());
+#endif
 
                      draw_state_stack.Restore(native_device_context);
 
@@ -1125,7 +1127,6 @@ public:
       game_device_data.motion_vectors = nullptr;
       game_device_data.depth = nullptr;
 
-      device_data.has_drawn_main_post_processing = false;
       device_data.has_drawn_sr = false;
       game_device_data.try_draw_dlss_next = false;
       //ASSERT_ONCE(game_device_data.found_per_view_globals);
@@ -1795,7 +1796,8 @@ public:
                   device_data.primary_command_list->GSSetShader(nullptr, nullptr, 0);
 
                   SetLumaConstantBuffers(device_data.primary_command_list.get(), cmd_list_data, device_data, reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaData);
-                  DrawCustomPixelShader(device_data.primary_command_list.get(), nullptr, nullptr, device_data.sampler_state_linear.get(), device_data.native_vertex_shaders[CompileTimeStringHash("Copy VS")].get(), device_data.native_pixel_shaders[CompileTimeStringHash("Draw Sky Motion Vectors")].get(), nullptr, game_device_data.last_motion_vectors_rtv.get(), device_data.render_resolution.x, device_data.render_resolution.y, false, "Draw Sky Motion Vectors");
+                  DrawCustomPixelShader(device_data.primary_command_list.get(), nullptr, nullptr, device_data.sampler_state_linear.get(), device_data.native_vertex_shaders[CompileTimeStringHash("Copy VS")].get(), device_data.native_pixel_shaders[CompileTimeStringHash("Draw Sky Motion Vectors")].get(), nullptr, game_device_data.last_motion_vectors_rtv.get(), device_data.render_resolution.x, device_data.render_resolution.y, false);
+                  Trace::Marker(device_data.primary_command_list.get(), "Draw Sky Motion Vectors", game_device_data.last_motion_vectors_rtv.get());
 
                   device_data.primary_command_list->GSSetShader(gs.get(), nullptr, 0);
 

@@ -33,11 +33,11 @@
   <PropertyGroup>
     <!-- Packaging defaults to off; enable via Project Properties -> Luma Properties -> Package after build. -->
     <UseLumaFSR>true</UseLumaFSR>
-    <!-- FSR 4 through Luma's DX11 to DX12 interop (the FidelityFX DLLs go next to the add-on) -->
-    <UseLumaFSR4>true</UseLumaFSR4>
+    <!-- D3D12 SR in process (FSR 4, XeSS), picked by the selected upscaler -->
+    <UseLumaD3D12SR>true</UseLumaD3D12SR>
     <!-- DLSS (built, untested here: no NVIDIA GPU) -->
     <UseLumaNGX>true</UseLumaNGX>
-    <!-- The game's device check fix (main.cpp, "InstallDeviceCheckFix()"); FSR 4 also turns it on -->
+    <!-- The game's device check fix (main.cpp, "InstallDeviceCheckFix()") -->
     <UseLumaSafetyHook>true</UseLumaSafetyHook>
     <LumaPackage>false</LumaPackage>
   </PropertyGroup>

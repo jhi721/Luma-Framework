@@ -96,14 +96,14 @@ namespace
       device_data.debug_draw_texture_size = {};
 
       // set
-      if (Trace::debug_draw_shader_hash != hash)
+      if (debug_draw_shader_hash != hash)
       {
-         Trace::debug_draw_shader_hash = hash;
+         debug_draw_shader_hash = hash;
          return true;
       }
       else
       {
-         Trace::debug_draw_shader_hash = 0;
+         debug_draw_shader_hash = 0;
          return false;
       }
    }
@@ -1940,6 +1940,9 @@ namespace XeGTAO
          native_device_context->Dispatch(thread_x_effective, thread_y_effective,1); // half width, but cs does 2 pixels
       }
       ID3D11ShaderResourceView* ao_srv = !ao_flipflop ? CreatedResource::Main0::srv.get() : CreatedResource::Main1::srv.get();
+#if DEVELOPMENT
+      QueueInjectedPassTrace(native_device_context, "Luma XeGTAO", ao_srv);
+#endif
       
       // Unbind CS
       constexpr std::array<ID3D11UnorderedAccessView*, 1> null_uavs = { };
@@ -6287,8 +6290,8 @@ public:
       default_luma_global_game_settings.NPRContourRadius = cb_luma_global_settings.GameSettings.NPRContourRadius = 1.0f;
 
 #if DEVELOPMENT
-      // Trace::debug_draw_options edit
-      Trace::debug_draw_options = Trace::debug_draw_options & ~(uint)Trace::DebugDrawTextureOptionsMask::Tonemap;
+      // debug_draw_options edit
+      debug_draw_options = debug_draw_options & ~(uint)DebugDrawTextureOptionsMask::Tonemap;
 #endif
 
 #if DAV_CORE == 1 // always show Brightness sliders
@@ -6631,7 +6634,6 @@ public:
       // reset TonemapInfo
       TonemapInfo::tonemapinfo_prev = cb_luma_global_settings.GameSettings.TonemapInfo;
       cb_luma_global_settings.GameSettings.TonemapInfo = TonemapInfo::GetDefaultReset();
-      device_data.has_drawn_main_post_processing = false;
 
       // TimerTimestamp
       TimerTimestamp::OnPresent();

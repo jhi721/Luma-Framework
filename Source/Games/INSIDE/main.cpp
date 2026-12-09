@@ -618,7 +618,8 @@ public:
                      game_device_data.lighting_buffer_srv.get(),
                      game_device_data.lighting_buffer_rtv.get(),
                      game_device_data.lighting_buffer_width, game_device_data.lighting_buffer_height,
-                     true, "Sanitize Lighting Buffer");
+                     true);
+                  Trace::Marker(native_device_context, "Sanitize Lighting Buffer", game_device_data.lighting_buffer_rtv.get());
                }
                Trace::Marker(native_device_context, "Start Drawing Scene Color");
 
@@ -648,7 +649,10 @@ public:
          // Avoids nans spreading over the transparency phase and TAA etc (character shaders occasionally spit out some)
          // Note: this is likely not needed anymore given we patch (almost) all shaders that draw on the scene buffer to avoid nans.
          if (test_index != 18)
-            SanitizeNaNs(native_device, native_device_context, game_device_data.scene_color_rtv.get(), device_data, game_device_data.sanitize_nans_data, true, "Sanitize Scene Color NaNs");
+         {
+            SanitizeNaNs(native_device, native_device_context, game_device_data.scene_color_rtv.get(), device_data, game_device_data.sanitize_nans_data, true);
+            Trace::Marker(native_device_context, "Sanitize Scene Color NaNs", game_device_data.scene_color_rtv.get());
+         }
 
          Trace::Marker(native_device_context, "Stop Drawing Scene Color");
          Trace::Marker(native_device_context, "Start Drawing Transparency"); // TODO: add stop event for these (when post process ends)
@@ -767,12 +771,11 @@ public:
       ASSERT_ONCE(!game_device_data.is_drawing_materials);
       game_device_data.is_drawing_materials = false;
 
-      if (!device_data.has_drawn_main_post_processing)
+      if (!device_data.has_drawn_main_post_processing_previous)
       {
          game_device_data.lighting_buffer_rtv.reset();
          game_device_data.scene_color_rtv.reset();
       }
-      device_data.has_drawn_main_post_processing = false;
    }
 
    void LoadConfigs() override
@@ -1045,7 +1048,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
          "FF2021BF",
       };
 #if DEVELOPMENT // Unity flips Y coordinates on all textures until the final swapchain draws
-      Trace::debug_draw_options |= (uint32_t)Trace::DebugDrawTextureOptionsMask::FlipY;
+      debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::FlipY;
 #endif
 
       // Defaults are hardcoded in ImGUI too

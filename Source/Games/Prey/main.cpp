@@ -305,8 +305,8 @@ public:
    {
 #if DEVELOPMENT
       {
-         const std::unique_lock lock_trace(Trace::s_mutex);
-         Trace::captured_count = 0;
+         const std::unique_lock lock_trace(s_mutex_trace);
+         trace_count = 0;
       }
 #endif
    }
@@ -558,7 +558,21 @@ public:
             ID3D11RenderTargetView* render_target_view_const = game_device_data.exposure_buffer_rtv.get();
             native_device_context->OMSetRenderTargets(1, &render_target_view_const, nullptr);
             native_device_context->Draw(3, 0);
-            Trace::CustomDraw(native_device_context, "Super Resolution Draw Exposure", 3);
+
+#if DEVELOPMENT
+            const std::shared_lock lock_trace(s_mutex_trace);
+            if (trace_running)
+            {
+               const std::unique_lock lock_trace_2(cmd_list_data.mutex_trace);
+               TraceDrawCallData trace_draw_call_data;
+               trace_draw_call_data.type = TraceDrawCallData::TraceDrawCallType::Custom;
+               trace_draw_call_data.command_list = native_device_context;
+               trace_draw_call_data.custom_name = "Super Resolution Draw Exposure"; // TODO: rename ~all text with DLSS in the name to "SR"
+               // Re-use the RTV data for simplicity
+               GetResourceInfo(game_device_data.exposure_buffer_gpu.get(), trace_draw_call_data.rt_size[0], trace_draw_call_data.rt_format[0], &trace_draw_call_data.rt_type_name[0], &trace_draw_call_data.rt_hash[0]);
+               cmd_list_data.trace_draw_calls_data.insert(cmd_list_data.trace_draw_calls_data.end() - 1, trace_draw_call_data);
+            }
+#endif
 
             // Copy it back as CPU buffer and read+store it
             native_device_context->CopyResource(game_device_data.exposure_buffers_cpu[game_device_data.exposure_buffers_cpu_index].get(), game_device_data.exposure_buffer_gpu.get());
@@ -1409,6 +1423,21 @@ public:
                if (sr_implementations[device_data.sr_type]->Draw(sr_instance_data, native_device_context, draw_data))
                {
                   device_data.has_drawn_sr = true;
+
+#if DEVELOPMENT
+                  const std::shared_lock lock_trace(s_mutex_trace);
+                  if (trace_running)
+                  {
+                     const std::unique_lock lock_trace_2(cmd_list_data.mutex_trace);
+                     TraceDrawCallData trace_draw_call_data;
+                     trace_draw_call_data.type = TraceDrawCallData::TraceDrawCallType::Custom;
+                     trace_draw_call_data.command_list = native_device_context;
+                     trace_draw_call_data.custom_name = "DLSS";
+                     // Re-use the RTV data for simplicity
+                     GetResourceInfo(device_data.sr_output_color.get(), trace_draw_call_data.rt_size[0], trace_draw_call_data.rt_format[0], &trace_draw_call_data.rt_type_name[0], &trace_draw_call_data.rt_hash[0]);
+                     cmd_list_data.trace_draw_calls_data.insert(cmd_list_data.trace_draw_calls_data.end() - 1, trace_draw_call_data);
+                  }
+#endif
                }
 
                // Fully reset the state of the RTs given that CryEngine is very delicate with it and uses some push and pop technique (simply resetting caching and resetting the first RT seemed fine for DLSS in case optimization is needed).
@@ -1472,7 +1501,7 @@ public:
          {
             game_device_data.CleanGTAOResources();
          }
-         if (!device_data.has_drawn_main_post_processing && (game_device_data.lens_distortion_texture.get() || game_device_data.lens_distortion_rtvs[0].get() || game_device_data.lens_distortion_rtvs[1].get())) // This seemengly can't happen
+         if (!device_data.has_drawn_main_post_processing_previous && (game_device_data.lens_distortion_texture.get() || game_device_data.lens_distortion_rtvs[0].get() || game_device_data.lens_distortion_rtvs[1].get())) // This seemengly can't happen
          {
             game_device_data.CleanLensDistortionResources();
          }
@@ -1484,8 +1513,8 @@ public:
 
       // Update all variables as this is on the only thing guaranteed to run once per frame:
       ASSERT_ONCE(!game_device_data.has_drawn_composed_gbuffers || game_device_data.found_per_view_globals); // We failed to find and assign global cbuffer 13 this frame (could it be that the scene is empty if this triggers?)
-      ASSERT_ONCE(game_device_data.has_drawn_composed_gbuffers == device_data.has_drawn_main_post_processing); // Why is g-buffer composition drawing but post processing isn't? We don't expect this to ever happen as PP should always be on
-      if (device_data.has_drawn_main_post_processing)
+      ASSERT_ONCE(game_device_data.has_drawn_composed_gbuffers == device_data.has_drawn_main_post_processing_previous); // Why is g-buffer composition drawing but post processing isn't? We don't expect this to ever happen as PP should always be on
+      if (device_data.has_drawn_main_post_processing_previous)
       {
          game_device_data.previous_prey_taa_active[1] = game_device_data.previous_prey_taa_active[0];
          game_device_data.previous_prey_taa_active[0] = game_device_data.prey_taa_active;
@@ -1521,7 +1550,6 @@ public:
       game_device_data.has_drawn_motion_blur_previous = game_device_data.has_drawn_motion_blur;
       game_device_data.has_drawn_motion_blur = false;
       game_device_data.has_drawn_tonemapping = false;
-      device_data.has_drawn_main_post_processing = false;
       game_device_data.has_drawn_upscaling = false;
       device_data.has_drawn_sr = false;
 #if 1 // Not much need to reset this, but let's do it anyway (e.g. in case the game scene isn't currently rendering)

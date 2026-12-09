@@ -149,6 +149,11 @@ public:
 
    void OnInit(bool async) override
    {
+#if DEVELOPMENT
+      // For the MCP "luma_dev_values" tool (the SR ones have no UI, 0 = ignored)
+      Mcp::RegisterToggles({{"xegtao_enable", &g_xegtao_enable}, {"disable_taa_jitters", &disable_taa_jitters}});
+      Mcp::RegisterValues({{"sr_custom_exposure", &sr_custom_exposure, 0.f}, {"sr_custom_pre_exposure", &sr_custom_pre_exposure, 0.f}});
+#endif
       GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('1');
       GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1');
       GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('3');
@@ -407,9 +412,6 @@ public:
       game_device_data.has_drawn_scene = false;
       game_device_data.final_post_process_command_list = nullptr;
 
-      //TODOFT: do this in the super?
-      device_data.has_drawn_main_post_processing = false;
-
       device_data.taa_detected = true;
       device_data.has_drawn_sr = false;
       game_device_data.found_per_view_globals = false;
@@ -538,6 +540,11 @@ public:
 
             // Should match the original draw call. Just call the original instead?
             native_device_context->Draw(3, 0);
+#if DEVELOPMENT
+            ComPtr<ID3D11RenderTargetView> ao_rtv;
+            native_device_context->OMGetRenderTargets(1, ao_rtv.put(), nullptr);
+            QueueInjectedPassTrace(native_device_context, "Luma XeGTAO", ao_rtv.get());
+#endif
 
             //
 

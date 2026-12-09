@@ -21,7 +21,7 @@
 #define CHECK_GRAPHICS_API_COMPATIBILITY 1
 
 #include "..\..\Core\core.hpp"
-#include "..\..\Core\hooks\Hooks.h"
+#include <safetyhook.hpp>
 
 #include <chrono>
 #include <intrin.h>
@@ -90,9 +90,16 @@ namespace
    // The cause and the fix are from ghostinthecamera/mgsv-reshade-fix (MIT), which patches ReShade instead.
    safetyhook::InlineHook g_get_module_information_hook;
 
+   // Use "_ReturnAddress()" to know whether a hooked function was called by a specific module
+   bool IsAddressInModule(const void* address, HMODULE module)
+   {
+      HMODULE address_module = nullptr;
+      return module && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(address), &address_module) && address_module == module;
+   }
+
    BOOL WINAPI HookedGetModuleInformation(HANDLE process, HMODULE module, LPMODULEINFO module_info, DWORD size)
    {
-      if (module && Hooks::IsAddressInModule(_ReturnAddress(), GetModuleHandleW(nullptr)))
+      if (module && IsAddressInModule(_ReturnAddress(), GetModuleHandleW(nullptr)))
       {
          const HMODULE reshade_module = reshade::internal::get_reshade_module_handle();
          wchar_t path[MAX_PATH];
@@ -942,7 +949,8 @@ class MetalGearSolidV final : public Game
 
       // Like core's redirected copies: no target can still be bound while its texture is read
       native_device_context->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 0, nullptr, nullptr);
-      DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs.get(), copy_ps.get(), job.source_srv.get(), input_rtv.get(), job.width, job.height, true, "MGSV SR Input");
+      DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs.get(), copy_ps.get(), job.source_srv.get(), input_rtv.get(), job.width, job.height, true);
+      Trace::Marker(native_device_context, "MGSV SR Input", input_rtv.get());
       native_device_context->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 0, nullptr, nullptr);
 
       SR::SettingsData settings_data;
@@ -977,7 +985,8 @@ class MetalGearSolidV final : public Game
       compute_state.Restore(native_device_context); // Also unbinds SR's output, which SR wrote as a UAV, before it's read
       if (drawn)
       {
-         DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), output_blend_state, nullptr, copy_vs.get(), copy_ps.get(), output_srv.get(), job.target_rtv.get(), job.width, job.height, true, "MGSV SR Output");
+         DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), output_blend_state, nullptr, copy_vs.get(), copy_ps.get(), output_srv.get(), job.target_rtv.get(), job.width, job.height, true);
+         Trace::Marker(native_device_context, "MGSV SR Output", job.target_rtv.get());
       }
       graphics_state.Restore(native_device_context);
       if (drawn)

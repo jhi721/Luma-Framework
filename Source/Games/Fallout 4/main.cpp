@@ -141,6 +141,10 @@ public:
 
     void OnInit(bool async) override
     {
+#if DEVELOPMENT
+        // For the MCP "luma_dev_values" tool
+        Mcp::RegisterToggles({{"xegtao_enable", &g_xegtao_enable}, {"luma_bloom_enable", &g_luma_bloom_enable}});
+#endif
         luma_settings_cbuffer_index = 8;
         luma_data_cbuffer_index = 7;
 
@@ -710,6 +714,9 @@ public:
                 native_device_context->CSSetShaderResources(0, 1, &game_device_data.srv_xe_gtao_denoise_pass1);
 
                 native_device_context->Dispatch((device_data.render_resolution.x + XE_GTAO_NUMTHREADS_X * 2 - 1) / (XE_GTAO_NUMTHREADS_X * 2), (device_data.render_resolution.y + XE_GTAO_NUMTHREADS_Y - 1) / XE_GTAO_NUMTHREADS_Y, 1);
+#if DEVELOPMENT
+                QueueInjectedPassTrace(native_device_context, "Luma XeGTAO", game_device_data.uav_xe_gtao_denoise_pass2.get());
+#endif
 
                 //
 
