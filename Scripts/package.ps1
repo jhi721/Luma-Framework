@@ -8,8 +8,11 @@
     root plus a "Luma/" folder (the shaders mount, filtered to this project),
     with the project-level (Core/Textures) folders only included when the
     project opts in via UseLumaFastNoise, plus the runtime DLLs the project
-    needs (dxcompiler.dll for DXP, d3dcompiler_47.dll, ReShade as dxgi.dll,
-    NGX DLSS and the FidelityFX DX12 dlls for FSR 4 when opted in).
+    needs (dxcompiler.dll for D3D12 projects, d3dcompiler_47.dll, ReShade as dxgi.dll,
+    NGX DLSS when opted in). dgVoodoo games (UseDgVoodoo) also get dgVoodoo2,
+    plus a "-Linux" zip with its Wine/Proton build (UseDgVoodooLinux),
+    optionally behind the D3D9 VA Fix proxy (UseD3D9VAFix), with its CSMT layer on in
+    the Windows zip (UseD3D9CSMT; untested under Wine).
 
 .EXAMPLE
     .\scripts\package.ps1 -Project "Final Fantasy XV" -Config "Development-Release" -Platform "x64"
@@ -63,7 +66,9 @@ function Copy-PackageShaders {
         $isShader = $entry.Extension -in @(".hlsl", ".hlsli", ".h")
         $isRecipe = $entry.Name.EndsWith('.recipe.yml', [System.StringComparison]::OrdinalIgnoreCase)
         $isTexture = $relative -match '(^|[\\/])Textures[\\/]'
-        if (-not ($isShader -or $isRecipe -or $isTexture)) { continue }
+        # Shader warm-up packs (Core "shader_warmup.h"), one per wrapper version
+        $isWarmupPack = $relative -match '(^|[\\/])Warmup[\\/]' -and $entry.Extension -ieq ".bin"
+        if (-not ($isShader -or $isRecipe -or $isTexture -or $isWarmupPack)) { continue }
 
         New-Item -ItemType Directory -Path $Destination -Force | Out-Null
         Copy-Item -LiteralPath $entry.FullName -Destination $destinationPath -Force
@@ -87,10 +92,24 @@ $vcxproj = $vcxproj.FullName
 $useLumaFastNoise = Test-PropEnabled $vcxproj "UseLumaFastNoise"
 $useLumaDXP = Test-PropEnabled $vcxproj "UseLumaDXP"
 $useLumaNGX = Test-PropEnabled $vcxproj "UseLumaNGX"
-$useLumaFSR4 = (Test-PropEnabled $vcxproj "UseLumaFSR") -and (Test-PropEnabled $vcxproj "UseLumaFSR4")
+$useLumaFSR = Test-PropEnabled $vcxproj "UseLumaFSR"
 $useLumaXeSS = Test-PropEnabled $vcxproj "UseLumaXeSS"
-$useLumaSRBridge = ($Platform -eq "Win32") -and (Test-PropEnabled $vcxproj "UseLumaSRBridge")
-Write-Host "Opt-ins: UseLumaFastNoise=$useLumaFastNoise UseLumaDXP=$useLumaDXP UseLumaNGX=$useLumaNGX UseLumaFSR4=$useLumaFSR4 UseLumaXeSS=$useLumaXeSS UseLumaSRBridge=$useLumaSRBridge"
+$useLumaSRBridge = Test-PropEnabled $vcxproj "UseLumaSRBridge"
+$useLumaD3D12SR = Test-PropEnabled $vcxproj "UseLumaD3D12SR"
+$useDgVoodoo = Test-PropEnabled $vcxproj "UseDgVoodoo"
+$useDgVoodooLinux = Test-PropEnabled $vcxproj "UseDgVoodooLinux"
+$useD3D9VAFix = Test-PropEnabled $vcxproj "UseD3D9VAFix"
+$useD3D9CSMT = Test-PropEnabled $vcxproj "UseD3D9CSMT"
+$isD3D12 = (Get-Content $vcxproj -Raw) -match "<LumaGraphicsAPI>\s*D3D12\s*</LumaGraphicsAPI>"
+Write-Host "Opt-ins: UseLumaFastNoise=$useLumaFastNoise UseLumaDXP=$useLumaDXP UseLumaNGX=$useLumaNGX UseLumaFSR=$useLumaFSR UseLumaXeSS=$useLumaXeSS UseLumaSRBridge=$useLumaSRBridge UseLumaD3D12SR=$useLumaD3D12SR UseDgVoodoo=$useDgVoodoo UseDgVoodooLinux=$useDgVoodooLinux UseD3D9VAFix=$useD3D9VAFix UseD3D9CSMT=$useD3D9CSMT D3D12=$isD3D12"
+if (($useDgVoodooLinux -or $useD3D9VAFix) -and -not $useDgVoodoo) {
+    Write-Error "UseDgVoodooLinux and UseD3D9VAFix need UseDgVoodoo"
+    exit 1
+}
+if ($useD3D9CSMT -and -not $useD3D9VAFix) {
+    Write-Error "UseD3D9CSMT needs UseD3D9VAFix"
+    exit 1
+}
 
 # Locate the addon. When packaging runs from the LumaPackage build target the
 # exact build output is passed in (-AddonPath = $(TargetPath)); standalone runs
@@ -104,7 +123,7 @@ if (-not [string]::IsNullOrEmpty($AddonPath) -and (Test-Path $AddonPath)) {
     foreach ($dir in @($projectAddonDir, (Join-Path $repoRoot "Binaries\$Platform-$Config"))) {
         if (Test-Path $dir) {
             $addonCandidates += Get-ChildItem -Path $dir -Filter "*.addon" -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -match [regex]::Escape($Project) }
+                Where-Object { $_.Name -match "^Luma-_?$([regex]::Escape($Project.TrimStart('_')))\.addon$" }
         }
     }
     $addonFile = $addonCandidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -122,7 +141,6 @@ if ($Config -eq "Development-Release") { $zipName += "-Dev" }
 if ($Config -eq "Development-Debug") { $zipName += "-Dev-Dbg" }
 if ($Platform -eq "Win32") { $zipName += "-x32" }
 $zipName = $zipName -replace ' ', '_'
-$zipName += ".zip"
 
 # Temp staging dir (unique per run, in the system temp so interrupted builds
 # don't pollute the repo tree)
@@ -140,15 +158,24 @@ try {
         }
     }
 
-    # Runtime DLLs (dxcompiler.dll is intentionally not shipped: Luma only uses the
-    #    SM5 recipe path, which is native — DXC/DXIL is only needed once SM6 is used)
+    # Runtime DLLs
     $d3dCompilerSrc = if ($Platform -eq "Win32") { Join-Path $repoRoot "Shaders\Decompiler\d3dcompiler_47_x32.dll" }
                       else { Join-Path $repoRoot "Shaders\Decompiler\d3dcompiler_47.dll" }
     if (Test-Path $d3dCompilerSrc) { Copy-Item $d3dCompilerSrc -Destination "$tempDir\Luma" -Force }
+    # D3D12 builds compile Luma's own passes (e.g. the display composition) as SM 6.0 with DXC. DXC 1.8.2502 and later
+    # sign the DXIL themselves, so dxil.dll isn't needed. D3D11 projects only use FXC.
+    if ($isD3D12) {
+        $dxcSrc = Join-Path $repoRoot "Shaders\Decompiler\dxcompiler.dll"
+        if (-not (Test-Path $dxcSrc)) {
+            Write-Error "dxcompiler.dll not found: $dxcSrc"
+            exit 1
+        }
+        Copy-Item $dxcSrc -Destination "$tempDir\Luma" -Force
+    }
     $reshadeSrc = if ($Platform -eq "Win32") { Join-Path $repoRoot "Source\External\reshade\bin\Win32\Release\ReShade32.dll" }
                   else { Join-Path $repoRoot "Source\External\reshade\bin\x64\Release\ReShade64.dll" }
     if (Test-Path $reshadeSrc) { Copy-Item $reshadeSrc -Destination (Join-Path $tempDir "dxgi.dll") -Force }
-    # The SR bridge's x64 helper (a Luma.sln project, built next to the Win32 addons), which loads the dlls below
+    # The SR bridge's x64 helper (a Luma.sln project, built next to the Win32 addons), which also loads DLSS's dll
     if ($useLumaSRBridge) {
         $helperSrc = Join-Path $repoRoot "Binaries\Win32-$Config\Luma-Upscaler.exe"
         if (-not (Test-Path $helperSrc)) {
@@ -157,40 +184,122 @@ try {
         }
         Copy-Item $helperSrc -Destination $tempDir -Force
     }
-    if ($useLumaNGX -or $useLumaSRBridge) {
+    if ($useLumaNGX -or $useLumaSRBridge -or $useLumaD3D12SR) {
         $ngxSrc = Join-Path $repoRoot "Source\External\NGX\bin\dev\nvngx_dlss.dll"
         if ($Config -notlike "Development*") { $ngxSrc = Join-Path $repoRoot "Source\External\NGX\bin\rel\nvngx_dlss.dll" }
         if (Test-Path $ngxSrc) { Copy-Item $ngxSrc -Destination $tempDir -Force }
     }
-    # FSR 4 loads them from next to the addon (x64 only), and so does the SR bridge's helper
-    if (($useLumaFSR4 -and $Platform -ne "Win32") -or $useLumaSRBridge) {
-        $ffxDir = Join-Path $repoRoot "Source\External\FidelityFX\bin"
-        Copy-Item (Join-Path $ffxDir "*.dll") -Destination $tempDir -Force
-        New-Item -ItemType Directory -Path "$tempDir\Licenses" -Force | Out-Null
-        Copy-Item (Join-Path $ffxDir "FidelityFX_LICENSE.md") -Destination "$tempDir\Licenses" -Force
+
+    # D3D12 FSR and the SR bridge's helper load AMD's signed FidelityFX API dlls from the game folder (D3D11 FSR is linked statically).
+    # Without the (untracked) SDK the addon was built without FSR ("__has_include" in Source/Core/fsr/FSR.h).
+    $ffxHeader = Join-Path $repoRoot "Source\External\FidelityFX-API\api\include\ffx_api.h"
+    if ($useLumaFSR -and $isD3D12 -and -not (Test-Path $ffxHeader)) {
+        Write-Warning "FidelityFX API SDK not found ($ffxHeader): the addon was built without D3D12 FSR, its dlls aren't shipped"
+    } elseif (($useLumaFSR -and $isD3D12) -or $useLumaSRBridge -or $useLumaD3D12SR) {
+        foreach ($ffxDll in @("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll")) {
+            $ffxSrc = Join-Path $repoRoot "Source\External\FidelityFX-API\signedbin\$ffxDll"
+            if (-not (Test-Path $ffxSrc)) {
+                Write-Error "$ffxDll not found: $ffxSrc"
+                exit 1
+            }
+            Copy-Item $ffxSrc -Destination $tempDir -Force
+        }
     }
-    # XeSS loads them from next to the addon (x64 only), and so does the SR bridge's helper
-    if (($useLumaXeSS -and $Platform -ne "Win32") -or $useLumaSRBridge) {
-        $xessDir = Join-Path $repoRoot "Source\External\XeSS"
-        Copy-Item (Join-Path $xessDir "bin\libxess.dll"), (Join-Path $xessDir "bin\libxess_dx11.dll") -Destination $tempDir -Force
-        New-Item -ItemType Directory -Path "$tempDir\Licenses" -Force | Out-Null
-        Copy-Item (Join-Path $xessDir "LICENSE.txt") -Destination "$tempDir\Licenses\XeSS_LICENSE.txt" -Force
-        Copy-Item (Join-Path $xessDir "third-party-programs.txt") -Destination "$tempDir\Licenses\XeSS_third-party-programs.txt" -Force
+
+    # D3D12 XeSS and the SR bridge's helper load Intel's signed libxess.dll from the game folder, the D3D12 SR games' D3D11 XeSS (Intel GPUs) libxess_dx11.dll. Without the (untracked) SDK the addon was built without
+    # XeSS ("__has_include" in Source/Core/xess/XeSS.h).
+    $xessHeader = Join-Path $repoRoot "Source\External\XeSS\inc\xess\xess_d3d12.h"
+    if ($useLumaXeSS -and $isD3D12 -and -not (Test-Path $xessHeader)) {
+        Write-Warning "XeSS SDK not found ($xessHeader): the addon was built without XeSS, libxess.dll isn't shipped"
+    } elseif (($useLumaXeSS -and $isD3D12) -or $useLumaSRBridge -or $useLumaD3D12SR) {
+        foreach ($xessDll in @("libxess.dll") + @(if ($useLumaD3D12SR) { "libxess_dx11.dll" })) {
+            $xessSrc = Join-Path $repoRoot "Source\External\XeSS\bin\$xessDll"
+            if (-not (Test-Path $xessSrc)) {
+                Write-Error "$xessDll not found: $xessSrc"
+                exit 1
+            }
+            Copy-Item $xessSrc -Destination $tempDir -Force
+        }
     }
 
     # Addon at the zip root, under the canonical Luma-<Project>.addon name
     Copy-Item $addonFile.FullName -Destination (Join-Path $tempDir "Luma-$Project.addon") -Force
 
+    # dgVoodoo games ship the dgVoodoo build their shader hashes were taken from. Its license allows shipping
+    # individual files with a game mod, not bundling it for general use. The Linux zip gets an older build, as
+    # 2.87.x fails under Wine/Proton. 2.87.5 and 2.87.6 emit the same shader hashes as 2.87.3.
+    $dgVoodooVersion = "2.87.6"
+    $dgVoodooLinuxVersion = "2.81.3"
+    if ($useDgVoodoo) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $dgVoodooDir = Join-Path $repoRoot "Source\External\dgVoodoo"
+        # The D3D9 VA Fix proxy goes in front of dgVoodoo as d3d9.dll, enabled by the flag file next to it
+        $d3d9Path = Join-Path $tempDir "d3d9.dll"
+        if ($useD3D9VAFix) {
+            $vaFixSrc = Join-Path $repoRoot "Binaries\Win32-$Config\Luma-D3D9-VA-Fix.dll"
+            if (-not (Test-Path $vaFixSrc)) {
+                Write-Error "Luma-D3D9-VA-Fix.dll not found: $vaFixSrc (build the ""D3D9 VA Fix"" project)"
+                exit 1
+            }
+            Copy-Item $vaFixSrc -Destination (Join-Path $tempDir "d3d9.dll") -Force
+            New-Item -ItemType File -Path (Join-Path $tempDir "d3d9_vafix.on") -Force | Out-Null
+            # The proxy's CSMT layer (D3D9 calls replayed on a worker thread), enabled by its flag file too
+            if ($useD3D9CSMT) {
+                New-Item -ItemType File -Path (Join-Path $tempDir "d3d9_csmt.on") -Force | Out-Null
+                # The cheaper device lock is written for the Windows zip's dgVoodoo build (its offsets are version specific)
+                New-Item -ItemType File -Path (Join-Path $tempDir "d3d9_fastlock.on") -Force | Out-Null
+            }
+            $d3d9Path = Join-Path $tempDir "d3d9_chain.dll"
+        }
+        $cplPath = Join-Path $tempDir "dgVoodooCpl.exe"
+        $confPath = Join-Path $tempDir "dgVoodoo.conf"
+        $stageDgVoodoo = {
+            param([string]$Version)
+            $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $dgVoodooDir ("dgVoodoo" + $Version.Replace('.', '_') + ".zip")))
+            try {
+                # dgVoodoo's D3D9.dll must match the game's architecture (Tales from the Borderlands is x64)
+                $dgVoodooArch = if ($Platform -eq "x64") { "x64" } else { "x86" }
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($archive.GetEntry("MS/$dgVoodooArch/D3D9.dll"), $d3d9Path, $true)
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($archive.GetEntry("dgVoodooCpl.exe"), $cplPath, $true)
+            } finally {
+                $archive.Dispose()
+            }
+            # One conf per build: an older build ignores a newer build's conf entirely
+            Copy-Item (Join-Path $PSScriptRoot "dgVoodoo\dgVoodoo-$Version.conf") -Destination $confPath -Force
+        }
+        & $stageDgVoodoo $dgVoodooVersion
+    }
+
     # Zip — next to the addon by default
     if ([string]::IsNullOrEmpty($OutDir)) { $OutDir = $addonFile.DirectoryName }
     $OutDir = $OutDir.TrimEnd('\')
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
-    $zipPath = Join-Path $OutDir $zipName
+    $zipPath = Join-Path $OutDir "$zipName.zip"
     # Same archive as "Compress-Archive", just faster
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
     [IO.Compression.ZipFile]::CreateFromDirectory($tempDir, $zipPath)
     Write-Host "Packaged: $zipPath"
+
+    # The Linux zip only swaps the dgVoodoo files, so it updates a copy instead of compressing everything (DLSS's
+    # dll included) again.
+    if ($useDgVoodooLinux) {
+        & $stageDgVoodoo $dgVoodooLinuxVersion
+        $linuxZipPath = Join-Path $OutDir "$zipName-Linux.zip"
+        Copy-Item $zipPath -Destination $linuxZipPath -Force
+        Compress-Archive -Path $d3d9Path, $cplPath, $confPath -DestinationPath $linuxZipPath -Update
+        # CSMT stays off under Wine: untested with the older dgVoodoo there
+        if ($useD3D9CSMT) {
+            $linuxArchive = [IO.Compression.ZipFile]::Open($linuxZipPath, [IO.Compression.ZipArchiveMode]::Update)
+            try {
+                $linuxArchive.GetEntry("d3d9_csmt.on").Delete()
+                $linuxArchive.GetEntry("d3d9_fastlock.on").Delete()
+            } finally {
+                $linuxArchive.Dispose()
+            }
+        }
+        Write-Host "Packaged: $linuxZipPath"
+    }
 } finally {
     # Only remove the unique staging directory created by this invocation.
     $resolvedTempDir = [IO.Path]::GetFullPath($tempDir)

@@ -54,9 +54,10 @@ ANALYSIS = {
 }
 READ_TARGET = {
     "view": {"type": "string", "description": "rtv (default), srv, uav, depth, stencil, swapchain, ui, registered:<name>"},
-    "slot": {"type": "integer", "description": "View slot (default 0)"},
+    "slot": {"type": "integer", "description": "View slot (default 0); on D3D12 srv/uav slots are the packed entries luma_trace_get lists (with register/space)"},
     "mip": {"type": "integer", "description": "Mip level (default 0)"},
-    "replaced": {"type": "boolean", "description": "For a pass the draw callbacks cancelled or replaced (cancelled_or_replaced): read what Luma drew instead (default true), or false to run the original pass for the readback. Draws that went through with swapped bindings (updated) always read what they drew, their original bindings are in luma_trace_get replaced_slots"},
+    "replaced": {"type": "boolean", "description": "Read the bindings of Luma's replaced pass (default true) or the original ones"},
+    "composed": {"type": "boolean", "description": "D3D12, with view=swapchain: read the back buffer after Luma's display composition instead of before it (an error if the composition doesn't draw)"},
 }
 COMPARE_OPTIONS = {
     "region": ANALYSIS["region"],
@@ -75,8 +76,8 @@ BRIDGE_ONLY_ARGS = set(ANALYSIS) | {"rows", "save_as"}
 READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
 # Live state changes (not saved to the config) or a dump file
 LIVE_WRITE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
-ONE_SHOT = {**LIVE_WRITE, "idempotentHint": False}  # Some knobs fire once
-# Writes into the baselines folder, replacing what is there
+ONE_SHOT = {**LIVE_WRITE, "idempotentHint": False}  # Some knobs fire once (perf_test, dump_*)
+# Writes into the repository's replay cases or baselines, replacing what is there
 REPLACES_FILES = {**LIVE_WRITE, "destructiveHint": True}
 
 
@@ -98,9 +99,7 @@ TOOLS = [
     tool(
         "luma_trace_capture",
         "Capture one frame with Luma's own frame trace. Unlike RenoDX DevKit it includes Luma's injected passes as type custom entries "
-        "(Luma SMAA, RCAS, bloom, display composition, redirected copies/UI and the game mod's own passes, with the state they drew with like "
-        "shader entries (stage, luma_shader); DLSS/FSR draws and phase markers by name only; a pass "
-        "replacing a game draw, e.g. XeGTAO, is a note on that draw), "
+        "(Luma SMAA, RCAS, Bloom, Super Resolution, XeGTAO, display composition, redirected copies/UI, and what a game mod traces itself), "
         "merged deferred context work, clears/copies, and which shader variant ran. With 'trigger' it keeps capturing until a frame contains that shader. "
         "With 'frames' it captures several frames and returns draws per shader hash per frame (a capture spans two presents). "
         "'Did X draw at all' over a long window: trigger=<hash> max_frames=<N> (trigger_found).",
@@ -109,7 +108,9 @@ TOOLS = [
          "frames": {"type": "integer", "description": "Consecutive captures to count draws per hash over (no trigger, max 600)"},
          "top": {"type": "integer", "description": "With frames: most drawn hashes returned (default 64)"},
          "summary": {"type": "boolean", "description": "With frames: frames_seen/min/max per hash instead of the per frame array (long windows)"},
-         "save_as": {"type": "string", "description": "Store the capture's entry list under this name for luma_trace_diff"}},
+         "save_as": {"type": "string", "description": "Store the capture's entry list under this name for luma_trace_diff"},
+         "device": {"type": "integer", "description": "D3D12, a game with several devices: index (luma_status devices) of the one the capture records, kept for the next captures "
+                    "and luma_trace_list/get; the presenting one by default. Readbacks at the entries of another device are refused"}},
     ),
     tool(
         "luma_trace_diff",
@@ -120,15 +121,22 @@ TOOLS = [
     tool(
         "luma_trace_list",
         "List entries of the last capture (compact). Hides VS entries, bindings and buffer writes by default (like the dev UI). "
-        "Fields: index, type, stage, hash, replaced (none/file/patch_*), variant (what ran for a cloned shader: original/file/patch, original when a "
-        "recipe resource was missing or the game picked it), cancelled_or_replaced (the draw callbacks didn't let the draw through), updated (they changed its bindings, see luma_trace_get), upgrade_flags (^ input upgraded, v output upgraded, \\ / scaled), rt0, depth, "
-        "copy_kind, note (the game's own per draw decision, e.g. mv / jitter / unpatched / mv_reject=N).",
+        "Fields: index, type, stage, hash, tags (the game's shader lists containing it, e.g. uber / post / ui), replaced (none/file/patch_*), "
+        "upgrade_flags (^ input upgraded, v output upgraded, \\ / scaled), rt0, blend (shader draws: RT0 blends), depth (depth/stencil state, with a depth buffer bound), "
+        "copy_kind, note (the game's own per draw decision, e.g. mv / jitter / unpatched / mv_reject=N), variant (patched: the clone ran), "
+        "override (what the draw ran with instead of the recorded state: ps = the pixel shader the game mod's draw hook left bound, blend = it left another blend state, "
+        "viewport_scaled = Luma scaled the viewports to a scaled target), seq (record order in its command list), thread and submit (D3D12: the recording thread, "
+        "and the order the capture executed the lists in, one per list of an ExecuteCommandLists call).",
         {"type": {"type": "string", "description": "shader, custom, copy, clear, present, cpu_read, cpu_write, ..."},
-         "variant": {"type": "string", "description": "Only shader entries that ran this variant: original, file, patch"},
-         "cancelled_only": {"type": "boolean", "description": "Only shader entries the draw callbacks cancelled or replaced"},
          "hash": {"type": "string", "description": "Only entries of this shader (0x12345678)"}, "stage": {"type": "string", "description": "PS, VS, CS, GS"},
          "resource": {"type": "string", "description": "Resource id (the 'resource' field of luma_trace_get) read or written by the entry"},
+         "rt": {"type": "string", "description": "Resource id written as a render target (or the target of a copy/clear) by the entry"},
+         "tag": {"type": "string", "description": "Only shaders in this game shader list (the 'tags' field, e.g. uber, post, ui); an unknown tag matches nothing"},
+         "note": {"type": "string", "description": "Only entries whose note contains this text (e.g. mv)"},
+         "depth_test": {"type": "boolean", "description": "Pixel shader draws that test depth (true: a depth buffer bound and a test-only or test-and-write state) or don't (false)"},
+         "blend": {"type": "boolean", "description": "Pixel shader draws that blend into RT0 (true) or overwrite it (false; D3D11 counts a no-op blend as off)"},
          "replaced_only": {"type": "boolean", "description": "Only entries whose shader Luma replaced or patched"},
+         "overridden_only": {"type": "boolean", "description": "Only entries that ran with something else than the recorded state (a patched variant or an 'override')"},
          "include_vs": {"type": "boolean", "description": "Also list vertex shader entries"},
          "include_bindings": {"type": "boolean", "description": "Also list resource binding entries"},
          "include_buffer_writes": {"type": "boolean", "description": "Also list buffer map/update entries"},
@@ -136,24 +144,25 @@ TOOLS = [
     ),
     tool(
         "luma_trace_get",
-        "Full state of one captured entry: RTV/SRV/UAV/DSV resource and view formats and sizes, blend per RT, depth/stencil (func, write, stencil ref/ops), "
+        "Full state of one captured entry (with the luma_trace_list fields, tags included): RTV/SRV/UAV/DSV resource and view formats and sizes, blend per RT, depth/stencil (func, write, stencil ref/ops), "
         "rasterizer (cull, scissor enable, depth clip/bias), all viewports and scissor rects, samplers (filter, address, mip bias), bound cbuffers (with D3D11.1 ranges), "
-        "input layout, draw/dispatch arguments, copy kind/regions (copy, region, resolve, buffer), the source/target resources of copies, clears, CPU writes and Luma passes, clear values, custom shader file and compilation errors, "
-        "the recipes of the shader's current patch clone, a Luma pass's shader file (luma_shader) and compilation errors, and replaced_slots: "
-        "the views, cbuffers and samplers the game mod's draw callback added, replaced or unbound (the rest of the entry is what the game bound). "
-        "The state is recorded before the game mod's draw hook runs: a viewport it scales, a blend or shader it swaps in are not shown "
-        "(read the result with luma_read_resource instead).",
+        "input layout, draw/dispatch arguments, copy kind/regions (copy, region, resolve, buffer), the source/target resources of copies, clears, CPU writes and Luma passes, clear values, custom shader file and compilation errors. "
+        "The state is recorded before the game mod's draw hook runs; 'variant' and 'override' say what the draw ran with instead (D3D11: the patched variant the hook drew with "
+        "or left bound, a pixel shader or blend state it left bound; both APIs: viewports Luma scaled). A hook that swaps another shader, blend or viewport (or a D3D12 PSO) "
+        "and restores it around its own draw stays invisible: read the result with luma_read_resource.",
         {"index": {"type": "integer", "description": "Entry index from luma_trace_list"}}, ["index"],
     ),
     tool(
         "luma_read_resource",
         "Read back a view of a pass right after it drew (the frame after the call, not a stale live read). Works for any format, including depth/stencil, "
         "3D LUTs, arrays, MSAA (resolved), BC, r16/rg16, r11g11b10. Writes the raw .bin + .json meta, returns per-channel stats (min/max/mean/percentiles, "
-        "NaN/Inf/negative/above 1/exact zero) and a PNG preview path. PS and CS passes only (use the PS entry of a draw), including Luma passes "
-        "(custom entries with a stage) by index. view=swapchain or ui reads the "
-        "back buffer or Luma's UI texture at present (before display composition), no pass needed. view=registered:<name> reads one of Luma's own "
-        "textures (SMAA input/predication mask/output, GTAO depth mips, motion vectors, core.bloom with mip=, core.smaa_edges...; see luma_dev_values kind "
-        "texture) at present: its last content, usually this frame's.",
+        "NaN/Inf/negative/above 1/exact zero) and a PNG preview path. PS and CS passes only (use the PS entry of a draw; D3D12 entries are whole draws). "
+        "view=swapchain or ui reads the back buffer or Luma's UI texture at present (before display composition; D3D12: composed=true reads the swapchain after it), no pass needed. view=registered:<name> "
+        "reads one of Luma's own textures (SMAA input/predication mask/output, GTAO depth mips, motion vectors, core.bloom with mip=, core.smaa_edges...; "
+        "see luma_dev_values kind texture) at present: its last content, usually this frame's. "
+        "D3D12: view=srv needs index and reads the resource right after the entry that last wrote it (draw, dispatch, copy, resolve or clear; "
+        "producer_index). Copy, resolve and clear entries read by index what they wrote (rtv, or depth/stencil); uploads, UAV clears and buffer copies "
+        "are refused, resolves re-run in the game's mode (resolve_mode). No ui view; registered: views are Luma's own textures (core.smaa_edges, core.smaa_weights, core.bloom with mip=, core.sr_output).",
         {**TARGET,
          **READ_TARGET,
          **OUT_DIR,
@@ -167,14 +176,26 @@ TOOLS = [
          **COMPARE_OPTIONS}, ["a", "b"], common={},
     ),
     tool(
+        "luma_capture_pass",
+        "Save a replaced full screen pixel shader pass (trace entry index) as an offline replay case: its SRVs, cbuffers, samplers and render "
+        "targets at full size (zlib), the shader path and the exact compile defines. An offline replayer can then run the CURRENT "
+        "HLSL on WARP and FLIP-compares it to the captured output, without the game. Each read is its own frame: pause the game first "
+        "(static_scene=false means it moved). Refused: blending, depth/stencil tests, scissor, UAVs.",
+        {"index": {"type": "integer", "description": "Entry index of the replaced PS draw from luma_trace_list"},
+         "case": {"type": "string", "description": "<game>/<scene>, e.g. tw2/tonemap_day"},
+         "max_flip": {"type": "number", "description": "Pass threshold, FLIP mean x100 (default 1.0; replay.py --accept recalibrates)"},
+         "overwrite": {"type": "boolean", "description": "Replace an existing case of that name (refused otherwise)"}},
+        ["index", "case"], annotations=REPLACES_FILES,
+    ),
+    tool(
         "luma_golden",
         "Golden image check of a readback (.bin from luma_read_resource view=swapchain etc.) against the accepted baseline of a case on one backend "
-        "(native, dxvk...: each draws differently, so each has its own baseline). Passes when FLIP mean x100 <= the case's max_flip; "
+        "(native, dgvoodoo-2.87.3, dxvk...: each draws differently, so each has its own baseline). Passes when FLIP mean x100 <= the case's max_flip; "
         "error images are kept only on failure. accept=true makes the readback the baseline (only after looking at it: never to silence a failure). "
-        "Baselines: %LUMA_BASELINES%, else %LOCALAPPDATA%\\luma-mcp\\baselines, as <case>/<backend>.bin/.json/.golden.json.",
+        "Baselines: %LUMA_BASELINES% or _tools/baselines, as <case>/<backend>.bin/.json/.golden.json.",
         {"path": {"type": "string", "description": "The .bin to check"},
          "case": {"type": "string", "description": "<game>/<scene>, e.g. mele/me2_normandy_menu"},
-         "backend": {"type": "string", "description": "What drew the image: native, dxvk..."},
+         "backend": {"type": "string", "description": "What drew the image: native, dgvoodoo-<version>, dxvk..."},
          "accept": {"type": "boolean", "description": "Replace the case's baseline with this readback instead of checking it"},
          "max_flip": {"type": "number", "description": "On accept: the case's threshold, FLIP mean x100 (default: kept, else 1.0; calibrate on the scene's "
                                                        "luma_ab noise floor)"}},
@@ -193,32 +214,51 @@ TOOLS = [
         ["name", "a", "b"], annotations=ONE_SHOT,
     ),
     tool(
+        "luma_perf",
+        "Frame times over a window: CPU present to present and the GPU timestamp span between the same points (it includes GPU idle time when "
+        "CPU bound), median/p95/min/max. Uncap the frame rate and disable vsync first (a cap lowers clocks). With name + values: interleaved "
+        "rounds over a dev value's values (order rotated per round), medians per value, original value restored.",
+        {"frames": {"type": "integer", "description": "Measured frames per window (default 120)"},
+         "settle": {"type": "integer", "description": "Frames skipped first (default 30)"},
+         "name": {"type": "string", "description": "Dev value to sweep (e.g. render_scale, perf_test)"},
+         "values": {"type": "array", "items": {"type": ["string", "number", "boolean"]}, "description": "Values of name to measure, needed with name"},
+         "rounds": {"type": "integer", "description": "Sweep rounds (default 3)"}},
+        annotations=ONE_SHOT,
+    ),
+    tool(
         "luma_read_cbuffer",
-        "Read a constant buffer bound to a pass at draw time (VS, PS or CS, Luma passes included by index). Returns float4 rows with float and uint views. "
-        "With 'frames' it reads it on N consecutive frames (jitter sequences, camera latches, half rate updates) and reports which rows change.",
-        {**TARGET, "slot": {"type": "integer", "description": "Constant buffer register b<slot>"},
+        "Read a constant buffer bound to a pass at draw time (VS, PS or CS). Returns float4 rows with float and uint views. "
+        "With 'frames' it reads it on N consecutive frames (jitter sequences, camera latches, half rate updates) and reports which rows change. "
+        "D3D12: root constants come from the bound values; constant buffer views only from UPLOAD heaps (DEFAULT heap ones are refused, their state "
+        "isn't known).",
+        {**TARGET, "slot": {"type": "integer", "description": "Constant buffer register b<slot> (D3D12: the packed entry luma_trace_get lists, with register/space)"},
+         "register": {"type": "integer", "description": "Instead of slot: the shader register b<register> (D3D12: the draw's entry with that register and space; the error lists the draw's registers. D3D11: same as slot)"},
+         "space": {"type": "integer", "description": "With register, D3D12: the register space (default 0)"},
+         "indirect": {"type": "boolean", "description": "D3D12, an ExecuteIndirect() entry: read its commands from the argument buffer instead (up to 32, each argument's "
+                      "32 bit values in the signature's order; luma_trace_get lists the arguments)"},
          "frames": {"type": "integer", "description": "Consecutive frames to read (default 1)"},
          "rows": {"type": "string", "description": "With frames: float4 rows to print per frame, e.g. \"0-3,12\" (default: the rows that change)"}},
-        ["slot"],
+        [],
     ),
     tool("luma_dev_values", "The game's registered knobs: toggles, floats, ints (with their range), per frame counters (e.g. motion vector draws, matches, "
          "refusals by reason) and Luma textures (format/size, read with luma_read_resource view=registered:<name>). Core ones start with \"core.\" "
          "(hide_ui, frame_sleep_ms, force_disable_display_composition, ...).",
          {"filter": {"type": "string", "description": "Substring of the name"}}),
     tool("luma_set_dev_value", "Change a registered toggle, float or int live (A/B tests; counters and textures are read only). Ints are range checked. "
-         "Some mirror persisted user settings: this bypasses the config, nothing is saved. One-shot knobs disarm themselves; "
-         "read their result with luma_log.",
+         "Some are persisted user settings (smaa_enable, rcas_sharpness, gtao_*...): this bypasses the config, nothing is saved. perf_test runs the "
+         "game's Performance Test mode like its combo. One-shots (smaa_pred_measure, dump_*) disarm themselves; read their result with luma_log.",
          {"name": {"type": "string", "description": "Exact name from luma_dev_values"}, "value": {"type": "string", "description": "true/false or 1/0 for toggles, a number otherwise"}}, ["name", "value"],
          annotations=ONE_SHOT),
     tool(
         "luma_sr_state",
         "What the game feeds DLSS/FSR: settings (render/output size, hdr, inverted depth, MV scale, jittered MVs, auto exposure, preset), the last draw "
-        "(jitter, reset, pre-exposure, FOV, near/far, input formats/sizes), init/deinit/update counts, and per draw history (jitter sequence, resets, failures).",
+        "(jitter, reset, pre-exposure, FOV, near/far, input formats/sizes), init/deinit/update counts, and per draw history (jitter sequence with its Halton phase, Luma frame % jitter phases as GetSRJitter gives it, resets, failures).",
         {"history": {"type": "integer", "description": "History rows (default 32, max 256)"}},
     ),
     tool(
         "luma_sr_capture",
-        "Copy the next DLSS/FSR draw's inputs (color, motion vectors, depth, exposure, reactive/T&C masks) and output, and read them back with stats and previews.",
+        "Copy the next DLSS/FSR draw's inputs (color, motion vectors, depth, exposure, reactive/T&C masks) and output, and read them back with stats and previews. "
+        "luma_frame/frame_index are the draw's; the .bin file names carry the later frame of the readback.",
         {"max_frames": {"type": "integer", "description": "Frames to wait for an upscaler draw (default 30)"},
          **OUT_DIR, **ANALYSIS},
     ),
@@ -226,6 +266,13 @@ TOOLS = [
          {"stage": {"type": "string", "description": "VS, PS, CS, GS"},
           "replaced_only": {"type": "boolean", "description": "Only shaders Luma replaced or patched"},
           "include_unloaded": {"type": "boolean", "description": "Also shaders loaded earlier without a live pipeline now"},
+          "offset": {"type": "integer", "description": "First matched shader returned, for paging"}, "limit": {"type": "integer", "description": "Default 200, 'matched' vs 'returned' says more remain"}}),
+    tool("luma_mv_patches", "Core SceneMotionVectors patch caches (dgVoodoo D3D9 games: Dead Space, Mirror's Edge, MGR, Vanquish, Bayonetta): each game "
+         "shader the motion vector patch was tried on, by stage and patch kind, patched or refused with the reason (else only in ReShade.log), "
+         "a vertex shader's camera_offset (vc4 bytes) and the cache variant (previous vertices layout, replacement version), plus totals. "
+         "Find a hash's draws with luma_trace_list hash=<hash>. Games calling MotionVectorPatch directly (ME, Witcher, BL, SR4, P5S, MoHA, MELE) aren't covered.",
+         {"refused_only": {"type": "boolean", "description": "Only the refused shaders"},
+          "stage": {"type": "string", "description": "VS or PS"},
           "offset": {"type": "integer", "description": "First matched shader returned, for paging"}, "limit": {"type": "integer", "description": "Default 200, 'matched' vs 'returned' says more remain"}}),
     tool("luma_dump_shader", "Write a loaded shader's original bytecode (.cso) to Luma's dump folder, for offline disassembly (Scripts/dxbc.py).",
          {"hash": {"type": "string", "description": "Shader hash (0x12345678)"}}, ["hash"], annotations=LIVE_WRITE),
@@ -237,27 +284,6 @@ TOOLS = [
     tool("luma_reload_shaders", "Recompile and reload Luma's custom shaders (like the dev UI button) and return the compilation error log.",
          {"unload": {"type": "boolean", "description": "Unload them instead. Shader objects a game mod keeps itself (e.g. XeGTAO's compute shaders) keep running: "
                                                        "test a missing-shader fallback with the feature's dev toggle"}}, annotations=LIVE_WRITE),
-    tool(
-        "luma_patch_state",
-        "Shader patching: the enabled providers, allow_patches (also the core.allow_patches dev value), patched clone count, the loaded DXP recipes "
-        "(identity, stage folder, enabled, the game's registration, env variables with their default/game/user/effective values) and the patched shaders "
-        "(method, size, recipes that modified them). With hash: that shader's per recipe reports (steps with rule matches, added resource bindings) and "
-        "its pipelines (clone origin, whether the recipe resources resolve now, else draws fall back to the original).",
-        {"hash": {"type": "string", "description": "Shader hash (0x12345678)"}},
-    ),
-    tool(
-        "luma_set_recipe",
-        "Enable/disable a DXP recipe or set/reset one of its env variables, like the Patch Settings tab (saved to the config). Waits for the recipes "
-        "to reload; pipelines re-patch on their next bind. Env variables the game sets are read only.",
-        {"identity": {"type": "string", "description": "Recipe identity from luma_patch_state, e.g. PS/dithering_fix.recipe.yml"},
-         "enabled": {"type": "boolean", "description": "Enable or disable the recipe"},
-         "env": {"type": "string", "description": "Env variable name"}, "value": {"type": "string", "description": "The env value (bool as 1/0, or a number)"},
-         "reset": {"type": "boolean", "description": "Drop the user value of env, back to the recipe's default"}},
-        ["identity"], annotations=ONE_SHOT,
-    ),
-    tool("luma_reload_patches", "Reload the recipes from disk and rebuild the patch clones (lazily, on each pipeline's next bind), like the dev UI's "
-         "Reload Patches. unload=true unloads the patch clones instead (files are untouched).",
-         {"unload": {"type": "boolean", "description": "Unload the patch clones instead"}}, annotations=LIVE_WRITE),
     tool("luma_get_settings", "Luma global settings (display mode, peak/paper white), the 10 dev settings with names/ranges, raw game settings slots, and shader defines."),
     tool(
         "luma_set_setting",
@@ -379,10 +405,8 @@ def write_png(path, rgb8):
 
 def preview(values, meta, kind, fmt, path):
     """Tiles 3D slices side by side. Returns a description of the mapping (the preview is not a colorimetric rendering)."""
-    planes = values[: min(meta["depth"], 64)]
-    # Downscale before tiling (and before the per pixel mapping), so a large readback is never copied at full size
-    step_y, step_x = max(1, -(-planes.shape[1] // 2048)), max(1, -(-planes.shape[2] * len(planes) // 2048))
-    image = np.concatenate([plane[::step_y, ::step_x] for plane in planes], axis=1)
+    image = np.concatenate(list(values[: min(meta["depth"], 64)]), axis=1)
+    image = image[::max(1, -(-image.shape[0] // 2048)), ::max(1, -(-image.shape[1] // 2048))]  # Downscale first, the mapping is per pixel
     channels = image.shape[-1]
     rgb = image[..., :3] if channels >= 3 else (np.repeat(image[..., :1], 3, -1) if channels == 1 else np.concatenate([image, np.zeros_like(image[..., :1])], -1))
     rgb = np.nan_to_num(rgb, nan=0.0, posinf=0.0, neginf=0.0)
@@ -432,7 +456,7 @@ def analyze(values, opts):
         out["row_bands"] = bands
     if opts.get("laplacian"):
         # Plain mean of the first (up to 3) channels in the stored encoding, not a luminance
-        rgb_mean = np.nan_to_num(plain_mean(values))
+        rgb_mean = np.nan_to_num(values[0, ..., : min(3, values.shape[-1])].mean(-1))
         lap = rgb_mean[:-2, 1:-1] + rgb_mean[2:, 1:-1] + rgb_mean[1:-1, :-2] + rgb_mean[1:-1, 2:] - 4 * rgb_mean[1:-1, 1:-1]
         result = {"all": finite_variance(lap)}
         if mask is not None:
@@ -456,15 +480,11 @@ def load_readback(path):
     return values, kind
 
 
-def write_meta(result):
-    """The .json next to a readback's .bin, what load_readback() decodes it with"""
-    with open(os.path.splitext(result["path"])[0] + ".json", "w") as f:
-        json.dump({k: v for k, v in result.items() if k != "ok"}, f, indent=1)
-
-
 def postprocess_resource(result, opts):
     path = result["path"]
-    write_meta(result)
+    meta = {k: v for k, v in result.items() if k != "ok"}
+    with open(os.path.splitext(path)[0] + ".json", "w") as f:
+        json.dump(meta, f, indent=1)
     try:
         with open(path, "rb") as f:
             values, fmt, kind = decode(f.read(), result)
@@ -598,8 +618,9 @@ def compare(a, b, region=None, rect_a=None, rect_b=None, metrics=None, png_dir=N
     return result
 
 
-# Outside the repository and %TEMP%: baselines are kept across sessions and cleanups
-BASELINE_ROOT = os.environ.get("LUMA_BASELINES") or os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "luma-mcp", "baselines")
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASELINE_ROOT = os.environ.get("LUMA_BASELINES") or os.path.join(REPO, "_tools", "baselines")
+REPLAY_ROOT = os.environ.get("LUMA_REPLAY_CASES") or os.path.join(REPO, "_tools", "replay", "cases")
 NAME_RE = r"\w[\w.-]*"  # Starts with a letter or digit, so "." and ".." can't climb out of the roots below
 CASE_RE = NAME_RE + r"(/" + NAME_RE + r")*"  # <game>/<scene>: a folder path under the roots above
 
@@ -641,6 +662,97 @@ def golden(path, case, backend, accept=False, max_flip=None):
             "baseline": base + ".bin", "max_diff": result["max"], **({} if passed else {"flip_png": flip["map_png"], "diff_png": result["diff_png"]})}
 
 
+def replay_refusals(entry):
+    """Why a trace entry's pass can't be replayed offline (empty: it can)"""
+    blended = [rt["slot"] for rt in entry.get("rtvs", []) if "blend" in rt]
+    depth = entry.get("depth_stencil", {})
+    # Without a DSV bound nothing is tested, whatever the (default when unbound) state says
+    depth_tested = "dsv" in entry and (depth.get("depth_enable") or depth.get("stencil_enable"))
+    return ([f"blending on rt {blended} (the target's previous content isn't captured)"] if blended else []) + \
+           (["depth/stencil test"] if depth_tested else []) + \
+           (["scissor"] if entry.get("rasterizer", {}).get("scissor_enable") else []) + \
+           (["UAVs"] if entry.get("uavs") else [])
+
+
+def capture_pass(common, index, case, max_flip=None, overwrite=False):
+    """Saves what one full screen PS pass read and wrote (SRVs, cbuffers, samplers, render targets, the compile defines) as an offline
+    replay case (an offline replayer runs the current HLSL on it). Each read is a separate frame: hold the scene still."""
+    if not re.fullmatch(CASE_RE, case):
+        return {"ok": False, "error": "case is <game>/<scene>, letters, digits, . _ -"}
+    entry = backend.call("trace_get", {"index": index, **common})
+    if not entry.get("ok"):
+        return entry
+    shader = entry.get("custom_shader", {})
+    if entry.get("stage") != "PS" or not shader.get("is_hlsl"):
+        return {"ok": False, "error": "Only replaced pixel shader passes with an .hlsl replacement replay"}
+    unsupported = replay_refusals(entry)
+    if unsupported:
+        return {"ok": False, "error": "Not replayable: " + ", ".join(unsupported)}
+    shader_path = os.path.abspath(shader["file"])
+    if not shader_path.lower().startswith(REPO.lower() + os.sep):
+        return {"ok": False, "error": f"{shader_path} isn't in this checkout (a Development build loads the repo's Shaders folder)"}
+    settings = backend.call("get_settings", {**common})
+    if "compile_defines" not in settings:
+        return {"ok": False, "error": "This build doesn't report compile_defines: rebuild the addon (Development)"}
+    if any("filter_id" not in s for s in entry.get("samplers", [])):
+        return {"ok": False, "error": "This build doesn't report sampler ids: rebuild the addon (Development)"}
+
+    out = os.path.join(REPLAY_ROOT, *case.split("/"))
+    os.makedirs(out, exist_ok=True)
+    if os.listdir(out) and not overwrite:
+        return {"ok": False, "error": f"{out} already holds a case: pick another name, or overwrite=true to replace it"}
+    for name in os.listdir(out):
+        os.remove(os.path.join(out, name))
+
+    def read(view, slot):
+        result = backend.call("read_resource", {"index": index, "view": view, "slot": slot, **common})
+        if not result.get("ok"):
+            raise RuntimeError(f"{view} {slot}: {result.get('error')}")
+        path = result["path"]
+        with open(path, "rb") as f:
+            data = f.read()
+        for leftover in (path, os.path.splitext(path)[0] + ".json", os.path.splitext(path)[0] + ".png"):
+            if os.path.exists(leftover):
+                os.remove(leftover)
+        return data, {k: result[k] for k in ("format_id", "view_format_id", "width", "rows", "row_pitch", "slices", "depth", "height") if k in result}
+
+    record = {"game": backend.call("status", {**common}).get("game"), "hash": entry.get("hash"), "shader": os.path.relpath(shader_path, REPO).replace("\\", "/"),
+              "defines": settings["compile_defines"], "viewport": entry["viewport0"], "max_flip": float(max_flip if max_flip is not None else 1.0),
+              "captured": time.strftime("%Y-%m-%d %H:%M:%S"), "srvs": [], "cbs": [], "samplers": [], "rts": []}
+    try:
+        first_rt = None
+        for view, views, prefix in (("rtv", "rtvs", "rt"), ("srv", "srvs", "srv")):
+            for bound in entry.get(views, []):
+                data, meta = read(view, bound["slot"])
+                first_rt = first_rt or (data if view == "rtv" else None)
+                name = f"{prefix}{bound['slot']}.bin.z"
+                with open(os.path.join(out, name), "wb") as f:
+                    f.write(zlib.compress(data, 1))  # Level 1: several times faster than 6 on 66 MB 4K targets, a little bigger
+                record[prefix + "s"].append({"slot": bound["slot"], "file": name, **meta})
+        for cb in entry.get("cbs", []):
+            result = backend.call("read_cbuffer", {"index": index, "slot": cb["slot"], **common})
+            if not result.get("ok"):
+                raise RuntimeError(f"cb {cb['slot']}: {result.get('error')}")
+            uints = dword_views(result["hex_dwords"])[1]
+            with open(os.path.join(out, f"cb{cb['slot']}.bin"), "wb") as f:
+                f.write(struct.pack(f"<{len(uints)}I", *uints))
+            record["cbs"].append({"slot": cb["slot"], "file": f"cb{cb['slot']}.bin", "first_constant": result.get("first_constant", 0),
+                                  "num_constants": result.get("num_constants", 0)})
+        record["samplers"] = [{"slot": s["slot"], "filter": s["filter_id"], "address": s["address_ids"], "mip_lod_bias": s["mip_lod_bias"]}
+                              for s in entry.get("samplers", [])]
+        # The reads span several frames: a second read of the first target shows whether the scene held still meanwhile
+        if record["rts"]:
+            record["static_scene"] = read("rtv", record["rts"][0]["slot"])[0] == first_rt
+    except RuntimeError as e:
+        return {"ok": False, "error": f"capture failed: {e}"}
+    with open(os.path.join(out, "case.json"), "w") as f:
+        json.dump(record, f, indent=1)
+    size = sum(os.path.getsize(os.path.join(out, n)) for n in os.listdir(out))
+    return {"ok": True, "case": out, "bytes": size, "srvs": len(record["srvs"]), "cbs": len(record["cbs"]), "rts": len(record["rts"]),
+            "static_scene": record.get("static_scene"),
+            **({} if record.get("static_scene", True) else {"warning": "the target changed between reads: pause the game and capture again"})}
+
+
 def parse_rows(spec):
     rows = set()
     for part in str(spec).split(","):
@@ -665,22 +777,26 @@ def format_row(floats, uints, row):
 
 
 def postprocess_cbuffer(result, rows_spec):
+    if "commands" in result:  # An ExecuteIndirect()'s commands, already decoded
+        return
     if "series" in result:
         frames = []
         for entry in result.pop("series"):
             frame, hex_string = entry.split(":", 1)
             frames.append((int(frame),) + dword_views(hex_string))
-        row_count = min(len(f[2]) for f in frames) // 4
+        row_count = (min(len(f[2]) for f in frames) + 3) // 4  # D3D12 root constants can end mid row
         changing = [r for r in range(row_count) if len({f[2][r * 4:r * 4 + 4] for f in frames}) > 1]
         shown = sorted(parse_rows(rows_spec)) if rows_spec else changing[:32]
         result["frames"] = len(frames)
         result["changing_rows"] = changing
         result["rows"] = [f"f{frame} c{r}: {format_row(floats, uints, r)}" for frame, floats, uints in frames for r in shown if r < row_count]
+        result.pop("series_format", None)
         return
     floats, uints = dword_views(result.pop("hex_dwords"))
     first = result.get("first_constant", 0)
-    last = first + result["num_constants"] if result.get("num_constants") else len(floats) // 4
-    result["rows"] = [f"c{r}: {format_row(floats, uints, r)}" + ("" if first <= r < last else " (outside bound range)") for r in range(len(floats) // 4)]
+    row_count = (len(floats) + 3) // 4
+    last = first + result["num_constants"] if result.get("num_constants") else row_count
+    result["rows"] = [f"c{r}: {format_row(floats, uints, r)}" + ("" if first <= r < last else " (outside bound range)") for r in range(row_count)]
 
 
 TRACE_DIR = os.path.join(tempfile.gettempdir(), "luma-mcp", "traces")
@@ -750,8 +866,8 @@ LOG_PATHS = {}  # Game pid -> its ReShade log
 LOG_TAIL_BYTES = 4 << 20
 
 
-def find_log(pid, timeout_ms):
-    status = backend.call("status", {"pid": pid, "timeout_ms": timeout_ms})
+def find_log(pid):
+    status = backend.call("status", {"pid": pid})
     if not status.get("ok"):
         raise RuntimeError(status.get("error", "status failed"))
     folder = os.path.dirname(status["exe_path"])
@@ -770,7 +886,7 @@ def find_log(pid, timeout_ms):
 
 
 def tail_log(args):
-    path = args.get("log_path") or LOG_PATHS.get(args.get("pid") or backend.pid) or find_log(args.get("pid"), args.get("timeout_ms"))
+    path = args.get("log_path") or LOG_PATHS.get(args.get("pid") or backend.pid) or find_log(args.get("pid"))
     size = os.path.getsize(path)
     with open(path, "rb") as f:
         f.seek(max(0, size - LOG_TAIL_BYTES))
@@ -893,7 +1009,7 @@ def game_call(tool_name, args):
 
 
 def dev_value_text(common, name):
-    """The knob's current value as set_dev_value parses it, to restore it after an A/B."""
+    """The knob's current value as set_dev_value parses it, to restore it after an A/B or a sweep."""
     values = game_call("dev_values", {"filter": name, **common})["values"]
     match = next((v for v in values if v["name"] == name), None)
     if match is None or match["kind"] not in ("toggle", "float", "int"):
@@ -922,7 +1038,7 @@ def ab_test(args):
                 set_dev_value(common, name, args[side])
                 game_call("wait_frames", {"frames": settle, **common})
                 read = game_call("read_resource", {**read_args, **common})
-                write_meta(read)  # compare() decodes it, no stats or preview needed here
+                postprocess_resource(read, {"preview": False})  # Writes the .json meta luma_compare loads
                 paths[side].append(read["path"])
     finally:
         set_dev_value(common, name, original)
@@ -942,6 +1058,39 @@ def ab_test(args):
     return result
 
 
+def perf(args):
+    common = {"pid": args["pid"]} if args.get("pid") is not None else {}
+    window = {k: args[k] for k in ("frames", "settle") if args.get(k) is not None}
+    # A window waits frames + settle presents: allow 10 fps
+    window["timeout_ms"] = args.get("timeout_ms") or min(max(TIMEOUT_MS, (int(args.get("frames") or 120) + int(args.get("settle") or 30)) * 100), TIMEOUT_MS_RANGE[1])
+    name = args.get("name")
+    if not name:
+        return backend.call("perf", {**window, **common})
+    values = args.get("values") or []
+    if not values:
+        return {"ok": False, "error": "Pass 'values' with 'name'"}
+    rounds = min(max(int(args.get("rounds") or 3), 1), 10)
+    original = dev_value_text(common, name)
+    windows = {json.dumps(v): [] for v in values}
+    try:
+        for r in range(rounds):
+            # Rotated, so no value always runs first (after the change of the previous round)
+            for value in values[r % len(values):] + values[: r % len(values)]:
+                set_dev_value(common, name, value)
+                windows[json.dumps(value)].append(game_call("perf", {**window, **common}))
+    finally:
+        set_dev_value(common, name, original)
+
+    def median_of(results, key):
+        medians = [r[key]["median"] for r in results if "median" in r[key]]
+        return float(np.median(medians)) if medians else None
+
+    return {"ok": True, "name": name, "restored": original, "rounds": rounds,
+            "values": [{"value": json.loads(k), "cpu_frame_ms": median_of(rs, "cpu_frame_ms"), "gpu_frame_ms": median_of(rs, "gpu_frame_ms"),
+                        "per_round_cpu": [r["cpu_frame_ms"].get("median") for r in rs], "per_round_gpu": [r["gpu_frame_ms"].get("median") for r in rs],
+                        "render_resolution": rs[-1].get("render_resolution")} for k, rs in windows.items()]}
+
+
 def call_tool(name, args):
     # Tools that don't need the game (or only for a lookup)
     if name == "luma_list_games":
@@ -950,10 +1099,15 @@ def call_tool(name, args):
         return tail_log(args)
     if name == "luma_compare":
         return compare(args["a"], args["b"], **{k: args.get(k) for k in COMPARE_OPTIONS})
+    if name == "luma_capture_pass":
+        common = {k: args[k] for k in ("pid", "timeout_ms") if args.get(k) is not None}
+        return capture_pass(common, int(args["index"]), args["case"], args.get("max_flip"), bool(args.get("overwrite")))
     if name == "luma_golden":
         return golden(args["path"], args["case"], args["backend"], bool(args.get("accept")), args.get("max_flip"))
     if name == "luma_ab":
         return ab_test(args)
+    if name == "luma_perf":
+        return perf(args)
     if name == "luma_trace_diff":
         return trace_diff(args["a"], args["b"], int(args.get("max_blocks") or 60))
 
@@ -984,8 +1138,7 @@ INSTRUCTIONS = (
     "luma_read_resource / luma_read_cbuffer by entry index.\n"
     "Readbacks are files in %TEMP%\\luma-mcp (.bin + .json + a .png preview to open with Read) plus channel stats in the result; luma_compare diffs two .bin (metrics=[\"flip\"]: perceptual score), luma_golden checks one against a per-backend baseline.\n"
     "A/B: luma_ab name=<dev value> a=.. b=.. (one call, restores the value, gives the noise floor); manual: luma_dev_values -> luma_set_dev_value "
-    "(live, not saved) -> read back; one-shot knobs report in luma_log.\n"
-    "Shader patches: luma_patch_state -> luma_set_recipe / luma_reload_patches; luma_trace_list variant=original finds clones that fell back.\n"
+    "(live, not saved) -> read back; one-shot knobs report in luma_log. Frame times: luma_perf (name + values sweeps a dev value).\n"
     "'ignored_args' in a result means a misspelt or unknown argument. A timeout usually means the game isn't presenting (minimized, paused, "
     "in a loading screen or a debugger): luma_status still answers then (presenting=false)."
 )
@@ -1110,9 +1263,30 @@ def self_test():
         os.remove(os.path.join(BASELINE_ROOT, "game", "menu", "native.golden.json"))  # A baseline without its settings: default 1.0
         assert golden(rgba("scene3", shifted), "game/menu", "native")["max_flip"] == 1.0
 
+    # Replay refusals: an unbound depth state reports D3D11_DEFAULT (depth on), which only matters with a DSV bound
+    default_depth = {"depth_stencil": {"state_bound": False, "depth_enable": True, "stencil_enable": False}}
+    assert replay_refusals(default_depth) == []
+    assert replay_refusals({**default_depth, "dsv": {}}) == ["depth/stencil test"]
+    assert replay_refusals({"dsv": {}, "depth_stencil": {"state_bound": True, "depth_enable": False, "stencil_enable": False}}) == []
+
+    # capture_pass keeps an existing case unless told to overwrite it (backend stubbed, refused before any readback)
+    global backend, REPLAY_ROOT
+    real_backend, REPLAY_ROOT = backend, os.path.join(root, "cases")
+
+    class StubBackend:
+        def call(self, name, args):
+            return {"trace_get": {"ok": True, "stage": "PS", "custom_shader": {"is_hlsl": True, "file": os.path.abspath(__file__)}},
+                    "get_settings": {"ok": True, "compile_defines": {}}}[name]
+
+    backend = StubBackend()
+    os.makedirs(os.path.join(REPLAY_ROOT, "game", "pass"))
+    open(os.path.join(REPLAY_ROOT, "game", "pass", "case.json"), "w").close()
+    assert "already holds" in capture_pass({}, 0, "game/pass")["error"]
+    assert "letters, digits" in capture_pass({}, 0, "game/../pass")["error"]
+    backend = real_backend
     shutil.rmtree(root)
 
-    assert {"luma_ab", "luma_golden"} <= TOOL_PROPERTIES.keys() and len(INSTRUCTIONS) <= 2048, len(INSTRUCTIONS)
+    assert {"luma_ab", "luma_perf", "luma_golden"} <= TOOL_PROPERTIES.keys() and len(INSTRUCTIONS) <= 2048, len(INSTRUCTIONS)
     undescribed = [(t["name"], k) for t in TOOLS for k, v in t["inputSchema"]["properties"].items() if "description" not in v]
     assert not undescribed, undescribed
     reply = json.loads(dispatch("tools/call", {"name": "luma_list_games", "arguments": {"bogus": 1}})["content"][0]["text"])
