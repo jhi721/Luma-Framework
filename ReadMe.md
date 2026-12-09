@@ -25,8 +25,8 @@ Luma also acts as a graphics analyzer, having deep debugging capabilities (captu
 - Add a new project to the solution and select the Luma Template project, add it under ".\Source\Games". You can name it with the full game name, including spaces etc. You can manually check out the Template project that is already in the Luma solution for more information.
 - Check the newly created main.cpp file and replace what you need to replace, everything is explained there. Check out other game's mods for further inspiration.
 - Each mod's version is stored in "Globals::VERSION" and can be increased there.
-- Win32 (x86/x32) games are compatible too, "BioShock 2" is an example of them, make sure to select the platform for it.
-- Add an environment variable called "LUMA_GAME_NAME_BIN_PATH" (e.g. "LUMA_BIOSHOCK_2_BIN_PATH" for Bioshock 2), and make it point to the game's executable folder (where ReShade goes). Go to the project settings post-build event page and set it to copy the binaries in that folder (it will already be there as "LUMA_TEMPLATE_BIN_PATH").
+- Win32 (x86/x32) games are compatible too, "BioShock Series" is an example of them, make sure to select the platform for it.
+- Add an environment variable called "LUMA_GAME_NAME_BIN_PATH" (e.g. "LUMA_BIOSHOCK_BIN_PATH" for BioShock Series), and make it point to the game's executable folder (where ReShade goes). Go to the project settings post-build event page and set it to copy the binaries in that folder (it will already be there as "LUMA_TEMPLATE_BIN_PATH").
 - Go to the project settings debugging page and set the Command to the game executable path (e.g. "$(LUMA_PREY_BIN_PATH)\Prey.exe", without the "), so it's run and attached to when debugging (this often doesn't work on games with DRM).
 - Install ReShade 6.6.0+ (or usually the current latest version) in the game's directory.
 - Build the project and run it for debugging, it should automatically run the game with the mod loaded.
