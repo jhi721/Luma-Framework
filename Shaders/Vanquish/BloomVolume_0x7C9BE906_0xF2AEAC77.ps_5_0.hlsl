@@ -1,4 +1,4 @@
-#include "../Includes/Common.hlsl"
+#include "Includes/Common.hlsl"
 
 cbuffer cb3_buf : register(b3)
 {
@@ -105,4 +105,5 @@ void main(
     o0.x = (((_326 * (_352 * asfloat((cb3_m[50u].x & asuint(_361.x)) | cb3_m[51u].x))) * _447) + ((_352 * _447) * asfloat((asuint(_293.x) & cb3_m[44u].x) | cb3_m[45u].x))) * _465;
     o0.y = (((_353 * _447) * asfloat((asuint(_293.y) & cb3_m[44u].y) | cb3_m[45u].y)) + ((_326 * (asfloat(cb3_m[51u].y | (asuint(_361.y) & cb3_m[50u].y)) * _353)) * _447)) * _465;
     o0.z = (((_354 * _447) * asfloat((asuint(_293.z) & cb3_m[44u].z) | cb3_m[45u].z)) + ((_326 * (asfloat(cb3_m[51u].z | (asuint(_361.z) & cb3_m[50u].z)) * _354)) * _447)) * _465;
+    o0 = ClampSceneOutput(o0);
 }

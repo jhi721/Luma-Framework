@@ -1,4 +1,4 @@
-#include "../Includes/Common.hlsl"
+#include "Includes/Common.hlsl"
 
 cbuffer cb3_buf : register(b3)
 {
@@ -27,7 +27,6 @@ float dp3_f32(float3 a, float3 b)
     return mad(a.z, b.z, mad(a.y, b.y, _87));
 }
 
-// TODO: there's probably more of these that are still missing
 void main(
   float4 v0 : SV_POSITION0,
   float4 v1 : TEXCOORD8,
@@ -112,4 +111,5 @@ void main(
     o0.x = ((((_361 * (_387 * asfloat((asuint(_396.x) & cb3_m[50u].x) | cb3_m[51u].x))) * _445) + (((_303 * _387) * _445) * asfloat((asuint(_328.x) & cb3_m[44u].x) | cb3_m[45u].x))) * _463) * _468;
     o0.y = (((((_303 * _388) * _445) * asfloat((asuint(_328.y) & cb3_m[44u].y) | cb3_m[45u].y)) + ((_361 * (asfloat(cb3_m[51u].y | (asuint(_396.y) & cb3_m[50u].y)) * _388)) * _445)) * _463) * _468;
     o0.z = (((((_303 * _389) * _445) * asfloat((asuint(_328.z) & cb3_m[44u].z) | cb3_m[45u].z)) + ((_361 * (_389 * asfloat((asuint(_396.z) & cb3_m[50u].z) | cb3_m[51u].z))) * _445)) * _463) * _468;
+    o0 = ClampSceneOutput(o0);
 }
