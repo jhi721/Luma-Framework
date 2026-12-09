@@ -9,7 +9,6 @@
 // clang-format off
 #include "Includes/Common.hlsl"
 #include "../Includes/Color.hlsl"
-#include "../Includes/DICE.hlsl"
 #include "../Includes/Reinhard.hlsl" // ReinhardRange, used by the grade proxy.
 #include "Includes/Tonemap_MELE_HDRConfig.hlsli"   // HDR reconstruction constants.
 #include "Includes/Tonemap_MELE_HDRBridge.hlsli"   // Max-channel grade proxy; needs Reinhard above.
@@ -81,6 +80,8 @@ float3 MELE_ME3LEAnalytic_GradeChain(float3 c)
 // Included here, not with the headers: MELE_CompositeDOF reads the _Globals fields and DOF textures declared above.
 #include "Includes/Tonemap_MELE_Scene.hlsli"
 
+#include "../Includes/CInfinityRolloff.hlsl" // Display-peak rolloff, for the shared output tail.
+#include "../Includes/MacLeodBoynton.hlsl"   // Highlights Desaturation, for the shared output tail.
 #include "Includes/Tonemap_MELE_HueReference.hlsli"
 
 void main(
@@ -110,15 +111,14 @@ void main(
 
    float3 untonemapped = r0.xyz * r0.www + r1.xyz;
    r0.xyz = untonemapped;
-   // No tonemap curve here, so the raw scene reaches the grade and the saturate its grade opens with is this
-   // permutation's vanilla blowout. Family 05 answers that by preparing the grade input, so nothing here
-   // measures the clip.
+   // No tonemap curve here, so the raw scene reaches the grade and the saturate it opens with is this permutation's
+   // vanilla blowout.
    float3 workHDR = 0.0;
    bool workValid = false;
    if (LumaSettings.DisplayMode == 1)
    {
-      // Family 05. The grade chain is called unchanged, caps and all: this path earns its range by preparing
-      // the INPUT, not by stripping the grade. The blue white point and the black floor stay inside it.
+      // Family 05 calls the grade chain unchanged, caps and all, and earns its range by preparing the INPUT, not by
+      // measuring the clip or stripping the grade. The blue white point and the black floor stay inside it.
       float q;
       float3 proxy;
       if (MELE_TryBuildGradeProxy(untonemapped, GammaColorScaleAndInverse.w * DefaultGamma, q, proxy))
