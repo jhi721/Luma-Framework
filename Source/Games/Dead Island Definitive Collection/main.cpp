@@ -4,6 +4,8 @@
 // The tonemap (upscaled scene at t0) and the poster decals (without their motion vector target) draw again from their callbacks
 #define ENABLE_POST_DRAW_DISPATCH_CALLBACK 1
 #define ENABLE_LUMA_TAA 1
+// The rigid view model draws read their first instance ("last_draw_dispatch_data") to find their engine instance record
+#define ENABLE_DRAW_DISPATCH_DATA_CACHE 1
 
 #include "..\..\Core\core.hpp"
 #include "..\..\Core\includes\patched_draws.h"
@@ -14,6 +16,7 @@
 #include <intrin.h>
 
 #include "ViewModelHashes.h"
+#include "ViewModelRigidHashes.h"
 
 // One addon for Dead Island Definitive Edition (DeadIslandGame.exe) and Riptide Definitive Edition
 // (DeadIslandRiptideGame.exe): both ship the same Chrome Engine renderer code and postprocess shader hashes, so the
@@ -53,6 +56,10 @@ namespace
    // pair with (ViewModelHashes.h)
    const ShaderHashesList shader_hashes_viewmodel_vs = {.vertex_shaders = {SHADER_HASHES_VIEWMODEL_SKINNED_VS.begin(), SHADER_HASHES_VIEWMODEL_SKINNED_VS.end()}};
    const ShaderHashesList shader_hashes_viewmodel_camera_cancel_ps = {.pixel_shaders = {SHADER_HASHES_VIEWMODEL_CAMERA_CANCEL_PS.begin(), SHADER_HASHES_VIEWMODEL_CAMERA_CANCEL_PS.end()}};
+   // First-person rigid instanced items (weapons, knife...) replaced the same way, with the previous world of their instance record from
+   // "RigidViewModelHook" in b11 (ViewModelRigidHashes.h, Includes/RigidViewModel.hlsl)
+   const ShaderHashesList shader_hashes_viewmodel_rigid_vs = {.vertex_shaders = {SHADER_HASHES_VIEWMODEL_RIGID_VS.begin(), SHADER_HASHES_VIEWMODEL_RIGID_VS.end()}};
+   constexpr uint32_t RIGID_VIEWMODEL_CBUFFER_SLOT = 11;
 
    // The draws after the camera pass without motion vectors of their own: they keep the camera motion and depth of what lies behind
    // them (none writes depth), so they write FSR's, XeSS's and Luma TAA's masks ("DrawWithReactiveMask"). Water
@@ -82,11 +89,13 @@ namespace
    float g_sr_reactive_scale = 1.f;      // The draws' reactivity, scaled (AMD's default 1)
    float g_sr_reactive_threshold = 0.5f; // Under it 0, over it 0.9 (the siblings' 0.5, FMSK-10); 0: the scaled reactivity, capped at 0.9
    float g_sr_reactive_water = 0.3f;     // The reactivity of water drawn with blending off, before the scale and threshold
+   bool g_rigid_vm_prev_enable = true;   // Off: the rigid view model VS get no previous world (the stock screen-locked motion), for A/B
 #else
    constexpr bool g_sr_reactive_enable = true;
    constexpr float g_sr_reactive_scale = 1.f;
    constexpr float g_sr_reactive_threshold = 0.5f;
    constexpr float g_sr_reactive_water = 0.3f;
+   constexpr bool g_rigid_vm_prev_enable = true;
 #endif
 
    // Assumptions the offline analysis could not prove, counted per frame for the luma MCP ("luma_dev_values"). "frame" holds the frame being
@@ -109,6 +118,14 @@ namespace
       uint32_t viewmodel_unreplaced_draws = 0; // camera-cancel PS with a VS outside the replaced set: no full motion there
       uint32_t camera_cb_misses = 0;           // upscaler draws with the fallback camera (no upload of the camera pass's b2 copied)
       uint32_t reactive_draws = 0;             // water, glass and particle draws that wrote the reactive masks
+      // "RigidViewModelHook" calls and the instance records it stored (engine job threads, atomic increments)
+      uint32_t rigid_vm_hook_calls = 0;
+      uint32_t rigid_vm_slots_written = 0;
+      // Rigid view model draws with DLAA/FSR on; of those, the ones whose slot holds a fresh record (the CPU side of the
+      // VS's bitwise match, which isn't observable here) and, of those, the ones whose previous world differs from the current one
+      uint32_t rigid_vm_draws = 0;
+      uint32_t rigid_vm_matched = 0;
+      uint32_t rigid_vm_prev_differs = 0;
    };
    FrameCounters g_frame_counters;
    FrameCounters g_last_frame_counters;
@@ -165,6 +182,8 @@ namespace
       // Seconds between the last two presents, -1 before the second one (FSR's frame time delta)
       std::chrono::steady_clock::time_point last_present_time;
       float present_time_delta = -1.f;
+      // "RigidViewModelConstants" for the rigid view model draws (b11), written before each of them
+      com_ptr<ID3D11Buffer> rigid_viewmodel_constants;
 
       void ReleaseReactiveMasks()
       {
@@ -553,6 +572,184 @@ namespace
          state = uint32_t(State::NotAttempted);
       }
    } // namespace EnableMotionBlurHook
+
+   // CMesh::DrawInstanced (RVA 0x48C880) writes one 64-byte record per rigid instanced item (rows 0..2 = TEXCOORD4..6, its world 3x4) on
+   // its stack, copies them into the engine's dynamic vertex buffer at a bump-allocated offset and draws record k with
+   // StartInstanceLocation = offset / 64 + k. The items are skeleton nodes, so the engine keeps their previous world like the bones', but
+   // never uploads it: a mid hook right after the copy stores {current, previous} per record slot, which the rigid view model draws pass
+   // to their VS. Same .text in DI and DIR.
+   namespace RigidViewModelHook
+   {
+      enum class State : uint32_t
+      {
+         NotAttempted,
+         Hooked,
+         ModuleNotLoaded,
+         SignatureNotUnique, // Unknown engine build
+         HookFailed,
+      };
+      constexpr std::array<System::BytePattern, 50> SIGNATURE = {
+         0x48, 0x8B, 0x0D, System::ANY, System::ANY, System::ANY, System::ANY, // mov rcx, [rip + renderer]
+         0x48, 0x8B, 0xD7,                                                     // mov rdx, rdi
+         0x48, 0x8B, 0x01,                                                     // mov rax, [rcx]
+         0xFF, 0x90, 0x88, 0x03, 0x00, 0x00,                                   // call [rax + 388h] (unmap the records' block)
+         0x4C, 0x8B, 0xBD, 0x60, 0x23, 0x00, 0x00,                             // mov r15, [rbp + 2360h]
+         0x8B, 0x44, 0x24, 0x40,                                               // mov eax, [rsp + 40h] (hooked: the block's offset)
+         0x48, 0x8B, 0x95, 0x68, 0x23, 0x00, 0x00,                             // mov rdx, [rbp + 2368h]
+         0xF3, 0x44, 0x0F, 0x11, 0x54, 0x24, 0x30,                             // movss [rsp + 30h], xmm10
+         0x4D, 0x8B, 0x17,                                                     // mov r10, [r15]
+         0xC1, 0xE8, 0x06};                                                    // shr eax, 6 (first instance)
+      constexpr size_t HOOK_OFFSET = 26;
+      // DrawInstanced's prologue: its frame layout is what the hook reads, and it ends this far before the hook signature
+      constexpr std::array<System::BytePattern, 34> FUNCTION_SIGNATURE = {
+         0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C, 0x24, 0x08, // mov [rsp + 18h], rbx / rdx / rcx
+         0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,                         // push rbp ... r15
+         0x48, 0x8D, 0xAC, 0x24, 0xE0, 0xDC, 0xFF, 0xFF};                                          // lea rbp, [rsp - 2320h]
+      constexpr ptrdiff_t FUNCTION_TO_SIGNATURE = 0x4E2;
+      // DrawMeshElement's PREV_MODEL_XFORM rule (RVA 0x48C522), for its frame object global
+      constexpr std::array<System::BytePattern, 36> FRAME_SIGNATURE = {
+         0x4D, 0x8B, 0x48, 0x50,                                               // mov r9, [r8 + 50h] (previous worlds)
+         0x41, 0x81, 0xE3, 0xFF, 0x0F, 0x00, 0x00,                             // and r11d, 0FFFh (node index)
+         0x4D, 0x85, 0xC9,                                                     // test r9, r9
+         0x74, System::ANY,                                                    // je
+         0x48, 0x8B, 0x05, System::ANY, System::ANY, System::ANY, System::ANY, // mov rax, [rip + frame object]
+         0x8B, 0x88, 0xF8, 0x00, 0x00, 0x00,                                   // mov ecx, [rax + 0F8h]
+         0x83, 0xE9, 0x02,                                                     // sub ecx, 2
+         0x41, 0x39, 0x48, 0x58};                                              // cmp [r8 + 58h], ecx
+      // Records kept per dynamic vertex buffer (a 4 MiB buffer): the ones past it get no motion of their own, as in vanilla
+      constexpr uint32_t TABLE_SLOTS = 1u << 16;
+
+      struct InstanceRows
+      {
+         std::array<float, 12> current = {};
+         std::array<float, 12> previous = {};
+         uint32_t frame = 0; // The engine frame of the write
+         bool written = false;
+      };
+
+      uint32_t state = uint32_t(State::NotAttempted);
+      safetyhook::MidHook hook;
+      // One table per engine dynamic vertex buffer (CRenderer + 0x480 selects the one the records go to; the engine alternates them per
+      // frame), indexed by record slot. Slots are unique within a buffer until the engine reuses it, so the job threads write disjoint
+      // entries with plain stores and no lock; the draws that read an entry come after the engine stored and drew its record.
+      std::array<std::unique_ptr<InstanceRows[]>, 2> tables;
+      std::byte* const* renderer = nullptr;
+      std::byte* const* frame_object = nullptr;
+
+      uint32_t GetEngineFrame()
+      {
+         const std::byte* const frame = *frame_object;
+         return (frame ? *reinterpret_cast<const uint32_t*>(frame + 0xF8) : 0);
+      }
+
+      void Detour(safetyhook::Context& context)
+      {
+         std::atomic_ref(g_frame_counters.rigid_vm_hook_calls).fetch_add(1, std::memory_order_relaxed);
+         const auto read_pointer = [](const std::byte* address)
+         {
+            return *reinterpret_cast<const std::byte* const*>(address);
+         };
+         // UINT32_MAX: the block wasn't allocated, its records aren't drawn
+         const uint32_t offset = *reinterpret_cast<const uint32_t*>(context.rsp + 0x40);
+         const std::byte* const renderer_object = *renderer;
+         if (offset == UINT32_MAX || renderer_object == nullptr)
+            return;
+         static std::once_flag logged_capacity;
+         std::call_once(logged_capacity, [&]()
+            {
+               const uint32_t capacity = *reinterpret_cast<const uint32_t*>(renderer_object + 0x45C);
+               reshade::log::message(capacity / 64 > TABLE_SLOTS ? reshade::log::level::warning : reshade::log::level::info,
+                  std::format("Dead Island Luma: engine dynamic vertex buffer of {} bytes ({} instance slots, {} kept), mode {}", capacity, capacity / 64, TABLE_SLOTS, *reinterpret_cast<const uint32_t*>(renderer_object + 0x440)).c_str()); });
+         auto& table = tables[*reinterpret_cast<const uint32_t*>(renderer_object + 0x480) & 1];
+         // ebx: the block's size; rbp + 0x2368: the item list (16-byte entries, the item at +8); rbp + 0x2B0: the records as copied
+         const uint32_t count = uint32_t(context.rbx) >> 6;
+         const std::byte* const items = read_pointer(reinterpret_cast<const std::byte*>(context.rbp + 0x2368));
+         const auto* const records = reinterpret_cast<const float*>(context.rbp + 0x2B0);
+         const uint32_t frame = GetEngineFrame();
+         uint32_t written = 0;
+         for (uint32_t k = 0; k < count && offset / 64 + k < TABLE_SLOTS; ++k)
+         {
+            InstanceRows& entry = table[offset / 64 + k];
+            std::memcpy(entry.current.data(), records + k * 16, sizeof(entry.current));
+            entry.previous = entry.current;
+            // The item's scene graph node "*(*(item + 0x18) + 0x20)": skeleton state at +0x20, node index in the low 12 bits of +0x28
+            const std::byte* const item = read_pointer(items + 8 + 16 * size_t(k));
+            const std::byte* const owner = (item ? read_pointer(item + 0x18) : nullptr);
+            const std::byte* const node = (owner ? read_pointer(owner + 0x20) : nullptr);
+            const std::byte* const skeleton = (node ? read_pointer(node + 0x20) : nullptr);
+            if (skeleton)
+            {
+               // DrawMeshElement's rule: the previous worlds (+0x50) hold if their commit (+0x58) is from the frame before, else none
+               const std::byte* const previous_worlds = read_pointer(skeleton + 0x50);
+               if (previous_worlds && *reinterpret_cast<const uint32_t*>(skeleton + 0x58) == frame - 2)
+               {
+                  const uint32_t node_index = *reinterpret_cast<const uint32_t*>(node + 0x28) & 0xFFF;
+                  std::memcpy(entry.previous.data(), previous_worlds + node_index * 0x30, sizeof(entry.previous));
+               }
+            }
+            entry.frame = frame;
+            entry.written = true;
+            ++written;
+         }
+         std::atomic_ref(g_frame_counters.rigid_vm_slots_written).fetch_add(written, std::memory_order_relaxed);
+      }
+
+      void Install()
+      {
+         if (state != uint32_t(State::NotAttempted))
+            return;
+         auto* const base = reinterpret_cast<std::byte*>(GetModuleHandleW(ENGINE_MODULE_NAME));
+         if (base == nullptr)
+         {
+            state = uint32_t(State::ModuleNotLoaded);
+            return;
+         }
+         const std::vector<std::byte*> sites = FindInEngineCode(base, SIGNATURE);
+         const std::vector<std::byte*> functions = FindInEngineCode(base, FUNCTION_SIGNATURE);
+         const std::vector<std::byte*> frame_rules = FindInEngineCode(base, FRAME_SIGNATURE);
+         if (sites.size() != 1 || functions.size() != 1 || frame_rules.size() != 1 || sites[0] - functions[0] != FUNCTION_TO_SIGNATURE)
+         {
+            state = uint32_t(State::SignatureNotUnique);
+            reshade::log::message(reshade::log::level::warning, std::format("Dead Island Luma: instanced draw signatures matched {}/{}/{} times, rigid view models keep the vanilla motion", sites.size(), functions.size(), frame_rules.size()).c_str());
+            return;
+         }
+         renderer = reinterpret_cast<std::byte* const*>(GetRipTarget(sites[0] + 3));
+         frame_object = reinterpret_cast<std::byte* const*>(GetRipTarget(frame_rules[0] + 0x13));
+         // Before the hook: it runs on the job threads as soon as it's in
+         for (auto& table : tables)
+         {
+            table = std::make_unique<InstanceRows[]>(TABLE_SLOTS);
+         }
+         auto created = safetyhook::MidHook::create(sites[0] + HOOK_OFFSET, &Detour);
+         if (!created)
+         {
+            state = uint32_t(State::HookFailed);
+            reshade::log::message(reshade::log::level::warning, "Dead Island Luma: couldn't hook the instanced draw, rigid view models keep the vanilla motion");
+            return;
+         }
+         hook = std::move(*created);
+         state = uint32_t(State::Hooked);
+         reshade::log::message(reshade::log::level::info, std::format("Dead Island Luma: instanced draw hooked at engine_x64_rwdi.dll+0x{:X}", uintptr_t(sites[0] + HOOK_OFFSET - base)).c_str());
+      }
+
+      // Restores the original bytes while the engine module is still loaded. The tables stay: a job thread may still be in the detour.
+      void Uninstall()
+      {
+         if (state != uint32_t(State::Hooked) || GetModuleHandleW(ENGINE_MODULE_NAME) == nullptr)
+            return;
+         hook = {};
+         state = uint32_t(State::NotAttempted);
+      }
+   } // namespace RigidViewModelHook
+
+   // Includes/RigidViewModel.hlsl "LumaRigidViewModel" (b11)
+   struct RigidViewModelConstants
+   {
+      std::array<std::array<float, 24>, 2> rows = {}; // Per table: the current world rows, then the previous ones
+      std::array<uint32_t, 2> written = {};
+      std::array<uint32_t, 2> frames = {};
+   };
+   static_assert(sizeof(RigidViewModelConstants) == 13 * 16);
 } // namespace
 
 class DeadIslandGame final : public Game
@@ -614,6 +811,16 @@ public:
       Mcp::RegisterToggles({{ "sr_reactive_enable",
          &g_sr_reactive_enable }});
       Mcp::RegisterValues({{"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}, {"sr_reactive_water", &g_sr_reactive_water, 0.f, 1.f}});
+      Mcp::RegisterShaderTags("viewmodel_rigid_vs", SHADER_HASHES_VIEWMODEL_RIGID_VS);
+      Mcp::RegisterCounters({{"di.rigid_vm_hook_state", &RigidViewModelHook::state},
+         {"di.rigid_vm_hook_calls", &g_last_frame_counters.rigid_vm_hook_calls},
+         {"di.rigid_vm_slots_written", &g_last_frame_counters.rigid_vm_slots_written},
+         {"di.rigid_vm_draws", &g_last_frame_counters.rigid_vm_draws},
+         {"di.rigid_vm_matched", &g_last_frame_counters.rigid_vm_matched},
+         { "di.rigid_vm_prev_differs",
+            &g_last_frame_counters.rigid_vm_prev_differs }});
+      Mcp::RegisterToggles({{ "rigid_vm_prev_enable",
+         &g_rigid_vm_prev_enable }});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("sr.exposure", sr_exposure.texture), MCP_GAME_TEXTURE("sr.reactive", reactive_mask.texture), MCP_GAME_TEXTURE("sr.transparency", transparency_mask.texture),
          MCP_GAME_TEXTURE("sr.draws_mask", draws_mask.texture)});
 #endif
@@ -708,6 +915,11 @@ public:
       ImGui::SliderFloat("Reactive Threshold", &g_sr_reactive_threshold, 0.f, 1.f, "%.2f");
       ImGui::SliderFloat("Reactive Opaque Water", &g_sr_reactive_water, 0.f, 1.f, "%.2f");
       ImGui::TextDisabled("Reactive draws %u", g_last_frame_counters.reactive_draws);
+      ImGui::Checkbox("Rigid View Model Previous World", &g_rigid_vm_prev_enable);
+      if (ImGui::IsItemHovered())
+      {
+         ImGui::SetTooltip("Motion of the hand-held rigid items (weapons) from their engine previous transform; off: the vanilla screen-locked motion. Not saved.");
+      }
    }
 #endif
 
@@ -719,6 +931,9 @@ public:
       JitterTable::Find();
       MenuOptionAA::Find();
       EnableMotionBlurHook::Install();
+      RigidViewModelHook::Install();
+      const D3D11_BUFFER_DESC rigid_viewmodel_desc = {.ByteWidth = sizeof(RigidViewModelConstants), .Usage = D3D11_USAGE_DYNAMIC, .BindFlags = D3D11_BIND_CONSTANT_BUFFER, .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE};
+      native_device->CreateBuffer(&rigid_viewmodel_desc, nullptr, &GetGameDeviceData(device_data).rigid_viewmodel_constants);
    }
 
    // Not gated on the upscaler: the first frame it draws needs the uploads that came before
@@ -1067,6 +1282,59 @@ public:
       return drawn;
    }
 
+   // The engine instance record of a rigid view model draw's first instance ("RigidViewModelHook"), from both tables, into b11 for its VS
+   // (Includes/RigidViewModel.hlsl, which picks the entry by its current rows). Without the hook, past the tables or with the A/B toggle
+   // off, the entries go unwritten: the VS keeps the vanilla motion. Draws of several instances get the first one's.
+   static void BindRigidViewModelConstants(ID3D11DeviceContext* native_device_context, DeadIslandGameDeviceData& gd)
+   {
+      ++g_frame_counters.rigid_vm_draws;
+      if (!gd.rigid_viewmodel_constants)
+         return;
+      // The instance stream should be the engine's dynamic vertex buffer, 64-byte records
+      static std::once_flag logged_stream;
+      std::call_once(logged_stream, [&]()
+         {
+            com_ptr<ID3D11Buffer> instance_buffer;
+            UINT stride = 0;
+            UINT offset = 0;
+            native_device_context->IAGetVertexBuffers(1, 1, &instance_buffer, &stride, &offset);
+            reshade::log::message(reshade::log::level::info, std::format("Dead Island Luma: rigid view model instance stream (IA slot 1): stride {}, offset {}, first instance {}", stride, offset, last_draw_dispatch_data.first_instance).c_str()); });
+      RigidViewModelConstants constants = {};
+      const uint32_t slot = last_draw_dispatch_data.first_instance;
+      if (g_rigid_vm_prev_enable && RigidViewModelHook::state == uint32_t(RigidViewModelHook::State::Hooked) && slot < RigidViewModelHook::TABLE_SLOTS)
+      {
+         // The game thread runs ahead of the render thread, so the record of this draw was written a frame or two before the engine frame
+         // read here. Older entries belong to a draw that no longer goes through the hook (its slot reused by an unhooked path): a static
+         // item would still match their current rows bit for bit and get their stale previous world
+         constexpr uint32_t MAX_RECORD_AGE = 2;
+         const uint32_t frame = RigidViewModelHook::GetEngineFrame();
+         bool matched = false;
+         bool prev_differs = false;
+         for (size_t i = 0; i < constants.rows.size(); ++i)
+         {
+            const RigidViewModelHook::InstanceRows& entry = RigidViewModelHook::tables[i][slot];
+            if (!entry.written || frame - entry.frame > MAX_RECORD_AGE)
+               continue;
+            std::memcpy(constants.rows[i].data(), entry.current.data(), sizeof(entry.current));
+            std::memcpy(constants.rows[i].data() + entry.current.size(), entry.previous.data(), sizeof(entry.previous));
+            constants.written[i] = 1;
+            constants.frames[i] = entry.frame;
+            matched = true;
+            prev_differs |= entry.previous != entry.current;
+         }
+         g_frame_counters.rigid_vm_matched += matched ? 1 : 0;
+         g_frame_counters.rigid_vm_prev_differs += prev_differs ? 1 : 0;
+      }
+      D3D11_MAPPED_SUBRESOURCE mapped;
+      if (FAILED(native_device_context->Map(gd.rigid_viewmodel_constants.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+         return;
+      std::memcpy(mapped.pData, &constants, sizeof(constants));
+      native_device_context->Unmap(gd.rigid_viewmodel_constants.get(), 0);
+      // Game shaders never bind b11 (census of both caches): no game state to put back
+      ID3D11Buffer* const buffer = gd.rigid_viewmodel_constants.get();
+      native_device_context->VSSetConstantBuffers(RIGID_VIEWMODEL_CBUFFER_SLOT, 1, &buffer);
+   }
+
    DrawOrDispatchOverrideType OnDrawOrDispatch(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
    {
       const auto is_back_buffer_bound = [&]()
@@ -1085,6 +1353,15 @@ public:
       if (original_shader_hashes.Contains(shader_hashes_viewmodel_vs))
       {
          ++g_frame_counters.viewmodel_replaced_draws;
+         return DrawOrDispatchOverrideType::None;
+      }
+      // Before the camera-cancel PS trap: their PS is one of those, but the replacement VS gets the full motion
+      if (original_shader_hashes.Contains(shader_hashes_viewmodel_rigid_vs))
+      {
+         if (g_sr_active)
+         {
+            BindRigidViewModelConstants(native_device_context, gd);
+         }
          return DrawOrDispatchOverrideType::None;
       }
       if (original_shader_hashes.Contains(shader_hashes_viewmodel_camera_cancel_ps))
@@ -1458,6 +1735,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       GammaRampPatch::Uninstall();
       JitterTable::Restore();
       EnableMotionBlurHook::Uninstall();
+      RigidViewModelHook::Uninstall();
       DeadIslandGame::UnregisterEvents();
    }
 
