@@ -89,7 +89,7 @@ namespace
    float g_sr_reactive_scale = 1.f;      // The draws' reactivity, scaled (AMD's default 1)
    float g_sr_reactive_threshold = 0.5f; // Under it 0, over it 0.9 (the siblings' 0.5, FMSK-10); 0: the scaled reactivity, capped at 0.9
    float g_sr_reactive_water = 0.3f;     // The reactivity of water drawn with blending off, before the scale and threshold
-   bool g_rigid_vm_prev_enable = true;   // Off: the rigid view model VS get no previous world (the stock screen-locked motion), for A/B
+   bool g_rigid_vm_prev_enable = true;   // Off: the rigid view model VS get no previous world (the motion of a world-static item), for A/B
 #else
    constexpr bool g_sr_reactive_enable = true;
    constexpr float g_sr_reactive_scale = 1.f;
@@ -710,7 +710,7 @@ namespace
          if (sites.size() != 1 || functions.size() != 1 || frame_rules.size() != 1 || sites[0] - functions[0] != FUNCTION_TO_SIGNATURE)
          {
             state = uint32_t(State::SignatureNotUnique);
-            reshade::log::message(reshade::log::level::warning, std::format("Dead Island Luma: instanced draw signatures matched {}/{}/{} times, rigid view models keep the vanilla motion", sites.size(), functions.size(), frame_rules.size()).c_str());
+            reshade::log::message(reshade::log::level::warning, std::format("Dead Island Luma: instanced draw signatures matched {}/{}/{} times, rigid view models move like world-static items", sites.size(), functions.size(), frame_rules.size()).c_str());
             return;
          }
          renderer = reinterpret_cast<std::byte* const*>(GetRipTarget(sites[0] + 3));
@@ -724,7 +724,7 @@ namespace
          if (!created)
          {
             state = uint32_t(State::HookFailed);
-            reshade::log::message(reshade::log::level::warning, "Dead Island Luma: couldn't hook the instanced draw, rigid view models keep the vanilla motion");
+            reshade::log::message(reshade::log::level::warning, "Dead Island Luma: couldn't hook the instanced draw, rigid view models move like world-static items");
             return;
          }
          hook = std::move(*created);
@@ -918,7 +918,7 @@ public:
       ImGui::Checkbox("Rigid View Model Previous World", &g_rigid_vm_prev_enable);
       if (ImGui::IsItemHovered())
       {
-         ImGui::SetTooltip("Motion of the hand-held rigid items (weapons) from their engine previous transform; off: the vanilla screen-locked motion. Not saved.");
+         ImGui::SetTooltip("Motion of the hand-held rigid items (weapons) from their engine previous transform; off: the motion of a world-static item. Not saved.");
       }
    }
 #endif
@@ -1284,7 +1284,7 @@ public:
 
    // The engine instance record of a rigid view model draw's first instance ("RigidViewModelHook"), from both tables, into b11 for its VS
    // (Includes/RigidViewModel.hlsl, which picks the entry by its current rows). Without the hook, past the tables or with the A/B toggle
-   // off, the entries go unwritten: the VS keeps the vanilla motion. Draws of several instances get the first one's.
+   // off, the entries go unwritten: the VS gives the motion of a world-static item. Draws of several instances get the first one's.
    static void BindRigidViewModelConstants(ID3D11DeviceContext* native_device_context, DeadIslandGameDeviceData& gd)
    {
       ++g_frame_counters.rigid_vm_draws;

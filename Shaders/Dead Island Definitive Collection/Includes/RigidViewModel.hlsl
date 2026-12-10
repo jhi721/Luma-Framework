@@ -12,8 +12,9 @@ cbuffer LumaRigidViewModel : register(b11)
    uint4 luma_rigid_state;
 }
 
-// The previous world of the instance whose current world rows are "world_row_*", or the current world if no entry holds them (no
-// motion of its own, as the stock VS). With both entries holding them, the later write wins.
+// The previous world of the instance whose current world rows are "world_row_*", or the current world if no entry holds them: the
+// motion of a world-static item. The same VS draw highlighted items lying in the world, outside the hooked path, which need exactly
+// that. With both entries holding them, the later write wins.
 float3x4 LumaRigidPreviousWorld(float4 world_row_0, float4 world_row_1, float4 world_row_2)
 {
    float3x4 previous_world = float3x4(world_row_0, world_row_1, world_row_2);
