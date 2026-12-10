@@ -386,6 +386,7 @@ namespace
          0x41, 0x39, 0x48, System::ANY};                                       // cmp [r8 + 58h], ecx (5Ch patched)
 
       std::byte* const* game = nullptr;
+      uint32_t signature_matches = 0; // 1: found
 
       // Before any patch or hook of the engine
       void Find()
@@ -394,6 +395,7 @@ namespace
          if (base == nullptr || game != nullptr)
             return;
          const std::vector<std::byte*> matches = FindInEngineCode(base, SIGNATURE);
+         signature_matches = uint32_t(matches.size());
          if (matches.size() != 1)
          {
             reshade::log::message(reshade::log::level::warning, std::format("Dead Island Luma: engine frame signature matched {} times, skeleton and instance motion stay vanilla", matches.size()).c_str());
@@ -1504,7 +1506,7 @@ public:
       Mcp::RegisterShaderTags("morph_vs", SHADER_HASHES_MORPH_VS);
       Mcp::RegisterShaderTags("rigid_world_vs", SHADER_HASHES_RIGID_WORLD_VS);
       Mcp::RegisterInts({{"bone_history_max_gap", &g_bone_history_max_gap, 1, 64}});
-      Mcp::RegisterCounters({{"di.bone_history_state", &BoneHistoryPatch::state}, {"di.bone_history_commits", &g_last_frame_counters.bone_history_commits},
+      Mcp::RegisterCounters({{"di.engine_frame_matches", &EngineFrame::signature_matches}, {"di.bone_history_state", &BoneHistoryPatch::state}, {"di.bone_history_commits", &g_last_frame_counters.bone_history_commits},
          {"di.bone_history_repeat_commits", &g_last_frame_counters.bone_history_repeat_commits}, { "di.bone_history_gap_commits",
             &g_last_frame_counters.bone_history_gap_commits }});
       // World skinned VS (SkinnedVS_*): their object motion relative to the camera, no C++ path
