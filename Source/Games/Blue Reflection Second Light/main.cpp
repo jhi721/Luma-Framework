@@ -14,6 +14,7 @@
 //#define LUMA_PATCH_BYTECODE_SYNC 1
 
 #include "..\..\Core\core.hpp"
+#include "..\..\Core\includes\patched_draws.h"
 
 #include "includes\shader_patches.h"
 #include "includes\hooks.hpp"
@@ -2516,6 +2517,8 @@ public:
             else if (subobject.type == reshade::api::pipeline_subobject_type::blend_state)
             {
                auto* blend_desc = static_cast<reshade::api::blend_desc*>(subobjects[i].data);
+               if (PatchedDraws::IsDualSourceBlend(*blend_desc))
+                  return false;
                blend_desc->blend_enable[5] = true;
                blend_desc->render_target_write_mask[5] = 15;
                return true;

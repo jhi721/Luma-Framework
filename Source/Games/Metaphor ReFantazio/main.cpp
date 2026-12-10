@@ -6,6 +6,7 @@
 #define ENABLE_FLICKERING_WORKAROUND 1
 
 #include "..\..\Core\core.hpp"
+#include "..\..\Core\includes\patched_draws.h"
 
 #include "ShaderPatches\ShaderPatches.h"
 #include "blue_noise.h"
@@ -2884,6 +2885,8 @@ public:
             else if (subobject.type == reshade::api::pipeline_subobject_type::blend_state)
             {
                auto* blend_desc = static_cast<reshade::api::blend_desc*>(subobjects[i].data);
+               if (PatchedDraws::IsDualSourceBlend(*blend_desc))
+                  return false;
                blend_desc->blend_enable[5] = true;
                blend_desc->source_color_blend_factor[5] = reshade::api::blend_factor::one;
                blend_desc->dest_color_blend_factor[5] = reshade::api::blend_factor::zero;

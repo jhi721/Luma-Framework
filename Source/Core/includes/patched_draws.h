@@ -1285,6 +1285,20 @@ namespace PatchedDraws
       return a == b || (a && b && *a == *b);
    }
 
+   // Dual source blending (SRC1 factors) allows RT0 only: a state given more targets fails or loses its blending (Dead Island's
+   // fog/lighting combine then dropped the specular buffer). A "create_pipeline" callback adding targets must leave it untouched.
+   inline bool IsDualSourceBlend(const reshade::api::blend_desc& desc)
+   {
+      using reshade::api::blend_factor;
+      const auto is_dual_source = [](blend_factor factor)
+      {
+         return factor == blend_factor::source1_color || factor == blend_factor::one_minus_source1_color || factor == blend_factor::source1_alpha ||
+                factor == blend_factor::one_minus_source1_alpha;
+      };
+      return desc.blend_enable[0] && (is_dual_source(desc.source_color_blend_factor[0]) || is_dual_source(desc.dest_color_blend_factor[0]) ||
+                                        is_dual_source(desc.source_alpha_blend_factor[0]) || is_dual_source(desc.dest_alpha_blend_factor[0]));
+   }
+
    // A "create_pipeline" callback giving every blend state Luma's extra targets, so no draw needs its own copy of the game's state
    // (ReShade turns independent blending on only when a target now differs): the motion vector target ("target_slot", bound only by
    // the motion vector draws) unblended and, with a "reactive_slot", FSR's masks (x reactive, y transparency & composition) max
@@ -1304,17 +1318,10 @@ namespace PatchedDraws
          if (subobjects[i].type != reshade::api::pipeline_subobject_type::blend_state)
             continue;
          auto& desc = *static_cast<reshade::api::blend_desc*>(subobjects[i].data);
-         // Dual source blending (SRC1 factors) allows only RT0: a state given more targets fails or loses its blending (Dead Island's
-         // fog/lighting combine then dropped the specular buffer). Its draws don't get the extra targets bound either.
-         using reshade::api::blend_factor;
-         const auto is_dual_source = [](blend_factor factor)
-         {
-            return factor == blend_factor::source1_color || factor == blend_factor::one_minus_source1_color || factor == blend_factor::source1_alpha ||
-                   factor == blend_factor::one_minus_source1_alpha;
-         };
-         if (desc.blend_enable[0] && (is_dual_source(desc.source_color_blend_factor[0]) || is_dual_source(desc.dest_color_blend_factor[0]) ||
-                                        is_dual_source(desc.source_alpha_blend_factor[0]) || is_dual_source(desc.dest_alpha_blend_factor[0])))
+         // Its draws don't get the extra targets bound either
+         if (IsDualSourceBlend(desc))
             return false;
+         using reshade::api::blend_factor;
          if (repair_per_target_blend && !desc.blend_enable[0])
          {
             for (uint32_t rt = 1; rt < target_slot; rt++)
