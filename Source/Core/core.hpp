@@ -1155,6 +1155,16 @@ namespace
 #endif // ENABLE_DRAW_DISPATCH_DATA_CACHE || DEVELOPMENT
    // ReShade specific design as we don't get a rejection between the create and init events if creation failed
    thread_local reshade::api::format last_attempted_upgraded_resource_creation_format = reshade::api::format::unknown;
+
+   // "MV Debug View" (docs/UI-Toggle-Standard.md): one combo with "Off", "Motion Vectors", then the game's masks from mode 2 on, in the
+   // order it passes them to "UpdateMVDebugView". Registered with the dev MCP as the int "mv_debug_view".
+   namespace
+   {
+      constexpr int MV_DEBUG_VIEW_OFF = 0;
+      constexpr int MV_DEBUG_VIEW_MOTION_VECTORS = 1;
+      constexpr int MV_DEBUG_VIEW_FIRST_MASK = 2;
+   } // namespace
+
 #if DEVELOPMENT
    thread_local reshade::api::format last_attempted_upgraded_resource_view_creation_view_format = reshade::api::format::unknown;
 
@@ -1234,6 +1244,61 @@ namespace
       uint32_t debug_draw_signature_hash = 0;
       std::string debug_draw_registered_texture; // "DevValueKind::Texture" name shown straight from the state it rests in (DebugDrawMode::Custom), instead of a copy of a draw's view
       uint32_t debug_draw_copied_frame = 0;      // "FrameIndex" of the last copy of a draw's view
+#endif
+   } // namespace
+
+   namespace
+   {
+      void DrawMVDebugViewCombo(int* mode, std::initializer_list<const char*> mask_names = {})
+      {
+         std::array<const char*, 8> items = {"Off", "Motion Vectors"};
+         ASSERT_ONCE(mask_names.size() <= items.size() - MV_DEBUG_VIEW_FIRST_MASK);
+         const size_t mask_count = (std::min)(mask_names.size(), items.size() - MV_DEBUG_VIEW_FIRST_MASK);
+         std::copy_n(mask_names.begin(), mask_count, items.begin() + MV_DEBUG_VIEW_FIRST_MASK);
+         ImGui::Combo("MV Debug View", mode, items.data(), int(MV_DEBUG_VIEW_FIRST_MASK + mask_count));
+         if (ImGui::IsItemHovered())
+         {
+            ImGui::SetTooltip("Shows the motion vectors (absolute, in pixels) or a mask's red channel through Core's debug draw. Not saved.");
+         }
+      }
+
+#if DX11
+      bool mv_debug_view_shown = false; // Whether "UpdateMVDebugView" owns "debug_draw_texture", so turning it off leaves other debug draws alone
+
+      // Call on every present, holding the game's lock over the textures. A null texture for the selected mode shows nothing.
+      void UpdateMVDebugView(DeviceData& device_data, int mode, ID3D11Texture2D* motion_vectors, bool motion_vectors_in_uv_space, std::initializer_list<ID3D11Texture2D*> masks = {})
+      {
+         constexpr uint32_t view_options = (uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace | (uint32_t)DebugDrawTextureOptionsMask::RedOnly;
+         ID3D11Texture2D* texture = nullptr;
+         uint32_t options = 0;
+         if (mode == MV_DEBUG_VIEW_MOTION_VECTORS)
+         {
+            texture = motion_vectors;
+            options = (uint32_t)DebugDrawTextureOptionsMask::Abs | (motion_vectors_in_uv_space ? (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace : 0u);
+         }
+         else if (mode >= MV_DEBUG_VIEW_FIRST_MASK && size_t(mode - MV_DEBUG_VIEW_FIRST_MASK) < masks.size())
+         {
+            texture = masks.begin()[mode - MV_DEBUG_VIEW_FIRST_MASK];
+            options = (uint32_t)DebugDrawTextureOptionsMask::RedOnly;
+         }
+         if (!texture)
+         {
+            if (std::exchange(mv_debug_view_shown, false))
+            {
+               device_data.debug_draw_texture = nullptr;
+               debug_draw_options &= ~view_options;
+            }
+            return;
+         }
+         D3D11_TEXTURE2D_DESC desc;
+         texture->GetDesc(&desc);
+         debug_draw_auto_clear_texture = false;
+         debug_draw_options = (debug_draw_options & ~view_options) | options;
+         device_data.debug_draw_texture = texture;
+         device_data.debug_draw_texture_format = desc.Format;
+         device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
+         mv_debug_view_shown = true;
+      }
 #endif
    } // namespace
 
