@@ -80,7 +80,7 @@ static bool IsProjecting(const T* m)
    return std::abs(m[3]) + std::abs(m[7]) + std::abs(m[11]) >= T(0.5);
 }
 
-// The Steam exes (no ASLR, one build each) have "code" at "address": each game's fixed addresses are read only on it
+// The exes (no ASLR) have "code" at "address" on a known store build: each game's fixed addresses are read only on it
 static bool MatchesExeCode(uintptr_t address, std::span<const uint8_t> code)
 {
    const auto* const image = reinterpret_cast<const IMAGE_DOS_HEADER*>(GetModuleHandleW(nullptr));
@@ -88,6 +88,25 @@ static bool MatchesExeCode(uintptr_t address, std::span<const uint8_t> code)
       return false;
    const auto* const nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const uint8_t*>(image) + image->e_lfanew);
    return nt->OptionalHeader.SizeOfImage > address + code.size() - 0x400000 && std::memcmp(reinterpret_cast<const void*>(address), code.data(), code.size()) == 0;
+}
+
+// One store build's fixed global: "code" at "code_address" identifies the build, "address" is the global that code reads
+struct ExeBuildAddress
+{
+   uintptr_t code_address = 0;
+   std::span<const uint8_t> code;
+   uintptr_t address = 0;
+};
+
+// The global of the first of "builds" the running exe matches; 0 on another build
+static uintptr_t FindExeAddress(std::span<const ExeBuildAddress> builds)
+{
+   for (const auto& build : builds)
+   {
+      if (MatchesExeCode(build.code_address, build.code))
+         return build.address;
+   }
+   return 0;
 }
 
 // The v2.87 hash of a dgVoodoo 2.81.3 (the Linux zip, ps_4_0) translation of a pass keyed by one hash (the same D3D9 blob and alpha
@@ -409,7 +428,7 @@ protected:
 
    // What "SceneMotionVectors" (and "OpenScene") asks of every game. "Self" (CRTP) adds its rows from its MotionVectorPatches.h ("layout",
    // "cameras", "tie_break_rows", "frame_camera", "previous_vertices_slot": a namespace can't be a template argument), "log_tag",
-   // "infinite_depth", "ssaa_mods" (and "ssaa_log") and the exe probe ("exe_code_address", "exe_code", "view_projection_address").
+   // "infinite_depth", "ssaa_mods" (and "ssaa_log") and the exe probe ("view_projection_builds").
    template <typename Self>
    struct MotionVectorGameBase
    {
@@ -419,19 +438,19 @@ protected:
       // vertices are rewritten every frame, their motion comes from the previous ones ("previous_vertices_slot").
       static constexpr PixelShaderPatch blended_mask_patch = PixelShaderPatch::GAME_0;
 
-      // The frame camera's view projection ("Self::view_projection_address"), read only on the exe build that has "Self::exe_code" at
-      // "Self::exe_code_address" (see "MatchesExeCode"); null on another build
+      // The frame camera's view projection, read only on a build in "Self::view_projection_builds" (see "FindExeAddress"); null on
+      // another build
       static const float* EngineViewProjection()
       {
          static const float* const engine_view_projection = []() -> const float*
          {
-            if (!MatchesExeCode(Self::exe_code_address, Self::exe_code))
+            const uintptr_t address = FindExeAddress(Self::view_projection_builds);
+            if (address == 0)
             {
                reshade::log::message(reshade::log::level::warning,
-                  std::format("[{}] Unknown exe build (not the Steam one): no camera, DLAA, FSR, XeSS and Luma TAA stay off", Self::log_tag).c_str());
-               return nullptr;
+                  std::format("[{}] Unknown exe build: no camera, DLAA, FSR, XeSS and Luma TAA stay off", Self::log_tag).c_str());
             }
-            return reinterpret_cast<const float*>(Self::view_projection_address);
+            return reinterpret_cast<const float*>(address);
          }();
          return engine_view_projection;
       }
@@ -1729,9 +1748,8 @@ namespace DS3
          // mov ecx, 0x132c220, the view); null on another build. The Steam exe (TimeDateStamp 0x511e9327) has no ASLR, and its .text is
          // decrypted by the EA wrapper before the game creates its device. LH [0, ~0.99] depth (A < 1: an infinite far), x mirrored
          // (_11 < 0) as Dead Space 1/2's.
-         static constexpr uintptr_t exe_code_address = 0xb77e0a;
-         static constexpr uint8_t exe_code[] = {0x68, 0x60, 0xC1, 0x32, 0x01, 0xB8, 0x04, 0x00, 0x00, 0x00, 0xB9, 0x20, 0xC2, 0x32, 0x01};
-         static constexpr uintptr_t view_projection_address = 0x132c160;
+         static constexpr uint8_t steam_code[] = {0x68, 0x60, 0xC1, 0x32, 0x01, 0xB8, 0x04, 0x00, 0x00, 0x00, 0xB9, 0x20, 0xC2, 0x32, 0x01};
+         static constexpr ExeBuildAddress view_projection_builds[] = {{.code_address = 0xb77e0a, .code = steam_code, .address = 0x132c160}};
       };
 
       // The game's AA pass (FXAA 1, FXAA 3.11 or SMAA's neighborhood blending) once Luma antialiased the frame: Luma's SMAA of its input
@@ -2134,26 +2152,36 @@ namespace DS1
          // the shadow maps (the opaque draws read only their own ModelViewProj). Found through the transform upload (0x7cd214: mov edx,
          // 0xf35720; mov ecx, 0xf35620; mov esi, 0x0f35660; then the matrix multiply into edx); null on another build. Row vectors, LH
          // [0, 1] depth, A = f / (f - n), x mirrored (_11 < 0) as Dead Space 2's and 3's.
-         static constexpr uintptr_t exe_code_address = 0x7cd214;
-         static constexpr uint8_t exe_code[] = {0xBA, 0x20, 0x57, 0xF3, 0x00, 0xB9, 0x20, 0x56, 0xF3, 0x00, 0xBE, 0x60, 0x56, 0xF3, 0x00};
-         static constexpr uintptr_t view_projection_address = 0xf35720;
+         // The EA App exe (TimeDateStamp 0x48dbcf01, the Origin wrapper decrypts it before the game starts) is an older build with
+         // the same D3D9 shaders (instructions): its code sits 0x30 lower and its data 0x1f80 lower (0x7cd1e4, 0xf337a0).
+         static constexpr uint8_t steam_code[] = {0xBA, 0x20, 0x57, 0xF3, 0x00, 0xB9, 0x20, 0x56, 0xF3, 0x00, 0xBE, 0x60, 0x56, 0xF3, 0x00};
+         static constexpr uint8_t ea_app_code[] = {0xBA, 0xA0, 0x37, 0xF3, 0x00, 0xB9, 0xA0, 0x36, 0xF3, 0x00, 0xBE, 0xE0, 0x36, 0xF3, 0x00};
+         static constexpr ExeBuildAddress view_projection_builds[] = {
+            {.code_address = 0x7cd214, .code = steam_code, .address = 0xf35720},
+            {.code_address = 0x7cd1e4, .code = ea_app_code, .address = 0xf337a0},
+         };
       };
 
       // The game's IDirect3DDevice9* (0xf445b0), read where the gamma setter loads it (0x7c122b: mov eax, [0xf445b0]; mov ecx, [eax];
-      // mov edx, [ecx + 0x54] (SetGammaRamp); push 0xef7b90 (the ramp))
+      // mov edx, [ecx + 0x54] (SetGammaRamp); push 0xef7b90 (the ramp)); on the EA App build 0xf42630 (0x7c11fb, ramp 0xef5c10)
       IDirect3DDevice9* GetGameDevice() const override
       {
-         static const bool known_build = []()
+         static const uintptr_t device_address = []()
          {
-            constexpr uint8_t gamma_code[] = {0xA1, 0xB0, 0x45, 0xF4, 0x00, 0x8B, 0x08, 0x8B, 0x51, 0x54, 0x68, 0x90, 0x7B, 0xEF, 0x00};
-            const bool known = MatchesExeCode(0x7c122b, gamma_code);
-            if (!known)
+            static constexpr uint8_t steam_code[] = {0xA1, 0xB0, 0x45, 0xF4, 0x00, 0x8B, 0x08, 0x8B, 0x51, 0x54, 0x68, 0x90, 0x7B, 0xEF, 0x00};
+            static constexpr uint8_t ea_app_code[] = {0xA1, 0x30, 0x26, 0xF4, 0x00, 0x8B, 0x08, 0x8B, 0x51, 0x54, 0x68, 0x10, 0x5C, 0xEF, 0x00};
+            static constexpr ExeBuildAddress builds[] = {
+               {.code_address = 0x7c122b, .code = steam_code, .address = 0xf445b0},
+               {.code_address = 0x7c11fb, .code = ea_app_code, .address = 0xf42630},
+            };
+            const uintptr_t address = FindExeAddress(builds);
+            if (address == 0)
             {
-               reshade::log::message(reshade::log::level::warning, "[Dead Space] Unknown exe build (not the Steam one): the brightness slider isn't read");
+               reshade::log::message(reshade::log::level::warning, "[Dead Space] Unknown exe build: the brightness slider isn't read");
             }
-            return known;
+            return address;
          }();
-         return (known_build ? *reinterpret_cast<IDirect3DDevice9* const*>(0xf445b0) : nullptr);
+         return (device_address != 0 ? *reinterpret_cast<IDirect3DDevice9* const*>(device_address) : nullptr);
       }
 
    public:
@@ -2408,9 +2436,8 @@ namespace DS2
          // uploads from, current on the D3D thread at the G-buffer's first draw (the opaque draws read only their own ModelViewProj).
          // Found through its getter (013cf4b0: mov eax, 0x0211d340 + 0x1c0; ret; no ASLR, the DRM zeroes the TimeDateStamp); null on
          // another build.
-         static constexpr uintptr_t exe_code_address = 0x13cf4b0;
-         static constexpr uint8_t exe_code[] = {0xB8, 0x00, 0xD5, 0x11, 0x02, 0xC3};
-         static constexpr uintptr_t view_projection_address = 0x211d500;
+         static constexpr uint8_t steam_code[] = {0xB8, 0x00, 0xD5, 0x11, 0x02, 0xC3};
+         static constexpr ExeBuildAddress view_projection_builds[] = {{.code_address = 0x13cf4b0, .code = steam_code, .address = 0x211d500}};
       };
 
       // The game's IDirect3DDevice9* (0x211cdcc), on the Steam build only (as the camera)
