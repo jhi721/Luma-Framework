@@ -30,6 +30,7 @@ namespace
       float mvs_x_scale = 1.f, mvs_y_scale = 1.f;
       int render_preset = 0;
       int fsr_major_version = 0;
+      int exposure_texture = 0, reactive_mask = 0;
 
       SR::SettingsData ToSr() const
       {
@@ -45,6 +46,8 @@ namespace
             .mvs_x_scale = mvs_x_scale,
             .mvs_y_scale = mvs_y_scale,
             .auto_exposure = auto_exposure != 0,
+            .exposure_texture = exposure_texture != 0,
+            .reactive_mask = reactive_mask != 0,
             .render_preset = unsigned(render_preset),
          };
       }
@@ -54,7 +57,8 @@ namespace
    std::istream& operator>>(std::istream& stream, Settings& settings)
    {
       return stream >> settings.render_width >> settings.render_height >> settings.output_width >> settings.output_height >> settings.hdr >> settings.inverted_depth >>
-             settings.mvs_jittered >> settings.auto_exposure >> settings.dynamic_resolution >> settings.mvs_x_scale >> settings.mvs_y_scale >> settings.render_preset >> settings.fsr_major_version;
+             settings.mvs_jittered >> settings.auto_exposure >> settings.dynamic_resolution >> settings.mvs_x_scale >> settings.mvs_y_scale >> settings.render_preset >> settings.fsr_major_version >>
+             settings.exposure_texture >> settings.reactive_mask;
    }
 } // namespace
 

@@ -260,6 +260,8 @@ namespace SR
 		float mvs_y_scale = 1.f; // Flip or scale by render res
 		// Alternatively, either force the exposure to 1 (or 0.18 mid grey) if we run after tonemapping, or feed the correct one if we run before
 		bool auto_exposure = false;
+		bool exposure_texture = false; // "DrawData::exposure" is passed every draw (XeSS needs to know at context creation)
+		bool reactive_mask = false;    // "DrawData::bias_mask" is passed every draw (XeSS responsive pixel mask, same need)
 		// Render preset hint if supported.
 		unsigned int render_preset = 0;
 
@@ -276,6 +278,8 @@ namespace SR
 				(fabs(mvs_x_scale - other.mvs_x_scale) < FLT_EPSILON) &&
 				(fabs(mvs_y_scale - other.mvs_y_scale) < FLT_EPSILON) &&
 				(auto_exposure == other.auto_exposure) &&
+				(exposure_texture == other.exposure_texture) &&
+				(reactive_mask == other.reactive_mask) &&
 				(render_preset == other.render_preset);
     	}
 	};

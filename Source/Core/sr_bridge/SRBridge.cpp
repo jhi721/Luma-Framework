@@ -33,9 +33,9 @@ namespace SRBridge
       // The protocol's "<settings>"
       std::string FormatSettings(const SR::SettingsData& settings)
       {
-         return std::format("{} {} {} {} {} {} {} {} {} {} {} {} {}", settings.render_width, settings.render_height, settings.output_width, settings.output_height,
+         return std::format("{} {} {} {} {} {} {} {} {} {} {} {} {} {} {}", settings.render_width, settings.render_height, settings.output_width, settings.output_height,
             int(settings.hdr), int(settings.inverted_depth), int(settings.mvs_jittered), int(settings.auto_exposure), int(settings.dynamic_resolution), settings.mvs_x_scale,
-            settings.mvs_y_scale, settings.render_preset, fsr_major_version);
+            settings.mvs_y_scale, settings.render_preset, fsr_major_version, int(settings.exposure_texture), int(settings.reactive_mask));
       }
    } // namespace
 

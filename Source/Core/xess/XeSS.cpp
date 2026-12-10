@@ -222,7 +222,8 @@ namespace Intel
       const XeSSInitParams init_params = {
          .outputResolution = output_resolution,
          .qualitySetting = quality,
-         .initFlags = uint32_t((settings_data.inverted_depth ? XESS_INIT_FLAG_INVERTED_DEPTH : 0) | (settings_data.mvs_jittered ? XESS_INIT_FLAG_JITTERED_MV : 0) | (settings_data.auto_exposure ? XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE : 0) | (settings_data.hdr ? 0 : XESS_INIT_FLAG_LDR_INPUT_COLOR)),
+         .initFlags = uint32_t((settings_data.inverted_depth ? XESS_INIT_FLAG_INVERTED_DEPTH : 0) | (settings_data.mvs_jittered ? XESS_INIT_FLAG_JITTERED_MV : 0) | (settings_data.auto_exposure ? XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE : 0) | (settings_data.hdr ? 0 : XESS_INIT_FLAG_LDR_INPUT_COLOR) |
+                               ((!settings_data.auto_exposure && settings_data.exposure_texture) ? XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE : 0) | (settings_data.reactive_mask ? XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK : 0)),
       };
       // Compiles its pipelines synchronously (a few hundred ms, once per context)
       if (const xess_result_t result = custom_data->init(custom_data->context, &init_params); result != XESS_RESULT_SUCCESS)
@@ -261,11 +262,15 @@ namespace Intel
 
       // On D3D12, XeSS reads the inputs in "D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE" and writes the output in "D3D12_RESOURCE_STATE_UNORDERED_ACCESS",
       // without barriers of its own (see "DrawData")
-      // ponytail: no exposure texture or responsive mask (XeSS needs their flags at the context creation), add them with a consumer that has them.
+      const SR::SettingsData& settings_data = custom_data->settings_data;
       const XeSSExecuteParams execute_params = {
          .pColorTexture = draw_data.source_color,
          .pVelocityTexture = draw_data.motion_vectors,
          .pDepthTexture = draw_data.depth_buffer,
+         // Multiplies the input color (1x1, R32_FLOAT), like DLSS/FSR's exposure. Only read with the flag set at the context creation.
+         .pExposureScaleTexture = ((!settings_data.auto_exposure && settings_data.exposure_texture) ? draw_data.exposure : nullptr),
+         // R8_UNORM, 0-1 (clipped by XeSS's max responsive mask value). Only read with the flag set at the context creation.
+         .pResponsivePixelMaskTexture = (settings_data.reactive_mask ? draw_data.bias_mask : nullptr),
          .pOutputTexture = draw_data.output_color,
          .jitterOffsetX = draw_data.jitter_x,
          .jitterOffsetY = draw_data.jitter_y,
@@ -273,8 +278,8 @@ namespace Intel
          .exposureScale = (draw_data.pre_exposure == 0.f ? 1.f : (1.f / draw_data.pre_exposure)),
          .resetHistory = uint32_t(draw_data.reset ? 1 : 0),
          // 0: the settings' render size (like DLSS)
-         .inputWidth = (draw_data.render_width ? draw_data.render_width : custom_data->settings_data.render_width),
-         .inputHeight = (draw_data.render_height ? draw_data.render_height : custom_data->settings_data.render_height),
+         .inputWidth = (draw_data.render_width ? draw_data.render_width : settings_data.render_width),
+         .inputHeight = (draw_data.render_height ? draw_data.render_height : settings_data.render_height),
       };
 
 #if DX12
