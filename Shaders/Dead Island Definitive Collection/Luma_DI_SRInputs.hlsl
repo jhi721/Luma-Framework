@@ -37,7 +37,7 @@ RWTexture2D<float> transparency : register(u2); // R8
    WriteFsrMasks(reactive, transparency, id.xy, draws_mask.Load(int3(id.xy, 0)), ReactiveScaleRT, ReactiveThresholdRT);
 }
 
-float2 reactive_constant_ps() : SV_Target6
+float2 reactive_constant_ps() : SV_Target7
 {
    return float2(ConstantReactiveRT, 0.0);
 }

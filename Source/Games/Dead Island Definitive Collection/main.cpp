@@ -6,6 +6,12 @@
 #define ENABLE_LUMA_TAA 1
 // The rigid view model draws read their first instance ("last_draw_dispatch_data") to find their engine instance record
 #define ENABLE_DRAW_DISPATCH_DATA_CACHE 1
+// Luma SMAA (1x or T2x) and RCAS on the tonemap's output ("RunPostTonemapAA"), in place of the game's SMAA T2x
+#define ENABLE_SMAA 1
+#define ENABLE_RCAS 1
+// SMAA's area texture without its U-shape smoothing ("SMAA_AreaTex_SharpU.h"), paired with the morphological edge suppression of
+// "Luma_SMAA_impl.hlsl"
+#define SMAA_SMOOTH_U_SHAPES 0
 
 #include "..\..\Core\core.hpp"
 #include "..\..\Core\includes\patched_draws.h"
@@ -17,6 +23,8 @@
 
 #include "ViewModelHashes.h"
 #include "ViewModelRigidHashes.h"
+#include "CameraMotionHashes.h"
+#include "MorphHashes.h"
 
 // One addon for Dead Island Definitive Edition (DeadIslandGame.exe) and Riptide Definitive Edition
 // (DeadIslandRiptideGame.exe): both ship the same Chrome Engine renderer code and postprocess shader hashes, so the
@@ -40,6 +48,7 @@ namespace
    constexpr uint32_t SHADER_HASH_SMAA_RESOLVE = 0xA67ABF78;
    // The stock camera motion pass (drawn with SMAA T2x on): adds into 1_RG16F_MV (RTV0, R16G16_FLOAT, swapchain size) from the scene depth
    // (SRV0, R32G8X24_TYPELESS), minus the jitter it reads from the engine's table. UV, current minus previous, y down, unjittered.
+   // Replaced to project relative to the camera, with the previous camera position in b11 (Includes/CameraRelative.hlsl).
    constexpr uint32_t SHADER_HASH_CAMERA_MOTION_VECTORS = 0x923B088C;
    // Poster decals (VS 0xB2C4B9E8): bind 1_RG16F_MV as RT3 and write zero motion under them after the camera pass (vanilla bug)
    constexpr uint32_t SHADER_HASH_POSTER_DECAL = 0xFD8C3EEA;
@@ -57,9 +66,10 @@ namespace
    const ShaderHashesList shader_hashes_viewmodel_vs = {.vertex_shaders = {SHADER_HASHES_VIEWMODEL_SKINNED_VS.begin(), SHADER_HASHES_VIEWMODEL_SKINNED_VS.end()}};
    const ShaderHashesList shader_hashes_viewmodel_camera_cancel_ps = {.pixel_shaders = {SHADER_HASHES_VIEWMODEL_CAMERA_CANCEL_PS.begin(), SHADER_HASHES_VIEWMODEL_CAMERA_CANCEL_PS.end()}};
    // First-person rigid instanced items (weapons, knife...) replaced the same way, with the previous world of their instance record from
-   // "RigidViewModelHook" in b11 (ViewModelRigidHashes.h, Includes/RigidViewModel.hlsl)
+   // "RigidViewModelHook" in b11 (ViewModelRigidHashes.h)
    const ShaderHashesList shader_hashes_viewmodel_rigid_vs = {.vertex_shaders = {SHADER_HASHES_VIEWMODEL_RIGID_VS.begin(), SHADER_HASHES_VIEWMODEL_RIGID_VS.end()}};
-   constexpr uint32_t RIGID_VIEWMODEL_CBUFFER_SLOT = 11;
+   // "ViewModelConstants" (Includes/CameraRelative.hlsl), for the view model VS and the camera pass replacement
+   constexpr uint32_t VIEW_MODEL_CBUFFER_SLOT = 11;
 
    // The draws after the camera pass without motion vectors of their own: they keep the camera motion and depth of what lies behind
    // them (none writes depth), so they write FSR's, XeSS's and Luma TAA's masks ("DrawWithReactiveMask"). Water
@@ -69,19 +79,49 @@ namespace
    constexpr uint32_t SHADER_HASH_GLASS = 0xB42E3F44;
    constexpr uint32_t SHADER_HASH_PARTICLES = 0xF6780255;
    const ShaderHashesList shader_hashes_reactive = {.pixel_shaders = {SHADER_HASH_WATER, SHADER_HASH_GLASS, SHADER_HASH_PARTICLES}};
-   // The masks' render target slot, past the G-buffer's 4 targets. Every game blend state max blends it
-   // ("PatchedDraws::OnCreateBlendState"), whose motion vector slot, "UNUSED_TARGET_SLOT", is never bound. Luma_DI_SRInputs.hlsl's
-   // "reactive_constant_ps" writes SV_Target6.
-   constexpr uint32_t REACTIVE_SLOT = 6;
-   constexpr uint32_t UNUSED_TARGET_SLOT = 7;
+   // Water and particles replaced to write their camera motion at their own depth (CameraMotionHashes.h, SV_Target6) into 1_RG16F_MV,
+   // bound at "MOTION_VECTOR_SLOT" after the camera pass for the draws whose RT0 blending is off (overwritten) or SRC_ALPHA /
+   // INV_SRC_ALPHA (blended the same way by the PS's weight, "PatchedDraws::OnCreateBlendState"). They read copies of the camera
+   // pass's b2 and b0 at b9 and b10, which no game shader binds (census of both caches).
+   const ShaderHashesList shader_hashes_camera_motion_ps = {.pixel_shaders = {SHADER_HASHES_CAMERA_MOTION_PS.begin(), SHADER_HASHES_CAMERA_MOTION_PS.end()}};
+   constexpr uint32_t CAMERA_VIEW_COPY_CBUFFER_SLOT = 9;
+   constexpr uint32_t CAMERA_MOTION_COPY_CBUFFER_SLOT = 10;
+   // Past the G-buffer's 4 targets. The masks' slot is the last one: the reactive patch takes the camera motion PS (game targets below it).
+   // Every game blend state max blends it. Luma_DI_SRInputs.hlsl's "reactive_constant_ps" writes SV_Target7.
+   constexpr uint32_t MOTION_VECTOR_SLOT = 6;
+   constexpr uint32_t REACTIVE_SLOT = 7;
    // The reactive patches only read "target_slot" (the game's targets must be below it) and the input registers (below the position's)
    constexpr MotionVectorPatch::Layout REACTIVE_LAYOUT = {.object_slot = 0, .current_position_register = 32, .previous_position_register = 32, .target_slot = REACTIVE_SLOT};
+   // The first pass of each of the scene's post effects after the transparents (render_loop.ppfx): prv_lrp and prv_add (the previous
+   // frame's blend), dof_far_mask (and dof_far_mask_nvidia), dof_near_mask, blur_all (the blur mask of radial blur, aberration, shake
+   // and screen drops). The upscaler draws at the first one and writes back into the scene, so these, the exposure and the glow read
+   // it antialiased (DLSS POST); without any of them, at the tonemap.
+   // avg.mat: the exposure average, reads the previous exposure (LUM_16x16_PRV) at t1
+   constexpr uint32_t SHADER_HASH_EXPOSURE_AVERAGE = 0x28180B36;
+   constexpr std::array<uint32_t, 4> SHADER_HASHES_SCENE_POST_FIRST = {0x4FFD9749, 0xFBEB2B2A, 0xF7AA02AB, 0x5B8DD442};
+   const ShaderHashesList shader_hashes_scene_post_first = {.pixel_shaders = {SHADER_HASHES_SCENE_POST_FIRST.begin(), SHADER_HASHES_SCENE_POST_FIRST.end()}};
    // Luma_DI_SRInputs.hlsl
    constexpr uint32_t SHADER_HASH_SR_EXPOSURE = CompileTimeStringHash("DI SR Exposure CS");
    constexpr uint32_t SHADER_HASH_REACTIVE_MASKS = CompileTimeStringHash("DI Reactive Masks CS");
    constexpr uint32_t SHADER_HASH_REACTIVE_CONSTANT = CompileTimeStringHash("DI Reactive Constant PS");
+   // Luma_DI_SMAA.hlsl, and SMAA T2x's own passes ("SMAA_T2X" in Luma_SMAA_impl.hlsl; the edge detection and the VS are 1x's)
+   constexpr uint32_t SHADER_HASH_SMAA_PREDICATION = CompileTimeStringHash("DI SMAA Predication CS");
+   constexpr uint32_t SHADER_HASH_SMAA_GAMMA_SNAPSHOT = CompileTimeStringHash("DI SMAA Gamma Snapshot PS");
+   constexpr uint32_t SHADER_HASH_SMAA_T2X_WEIGHT = CompileTimeStringHash("DI SMAA T2x Blending Weight Calculation PS");
+   constexpr uint32_t SHADER_HASH_SMAA_T2X_BLEND = CompileTimeStringHash("DI SMAA T2x Neighborhood Blending PS");
+   constexpr uint32_t SHADER_HASH_SMAA_T2X_RESOLVE = CompileTimeStringHash("DI SMAA T2x Resolve PS");
    // The masks go after this many frames without a fill (DLSS, the masks off, no upscaler; MEM-11)
    constexpr uint32_t IDLE_RELEASE_FRAMES = 600;
+
+   bool g_smaa_enable = true;
+   bool g_smaa_t2x = false;
+   float g_rcas_sharpness = 0.f;
+#if DEVELOPMENT
+   bool g_smaa_predication = true;
+   int g_smaa_debug_view = 0; // 0 off, 1 edges, 2 predication
+#else
+   constexpr bool g_smaa_predication = true;
+#endif
 
 #if DEVELOPMENT
    // The reactive masks' knobs, not saved, like the siblings'
@@ -90,12 +130,16 @@ namespace
    float g_sr_reactive_threshold = 0.5f; // Under it 0, over it 0.9 (the siblings' 0.5, FMSK-10); 0: the scaled reactivity, capped at 0.9
    float g_sr_reactive_water = 0.3f;     // The reactivity of water drawn with blending off, before the scale and threshold
    bool g_rigid_vm_prev_enable = true;   // Off: the rigid view model VS get no previous world (the motion of a world-static item), for A/B
+   bool g_sr_before_post = true;         // Off: the upscaler draws at the tonemap, after the scene's post passes, for A/B
+   bool g_morph_prev_enable = true;      // Off: the morph builds get no previous weights (no blend shape motion), for A/B
 #else
    constexpr bool g_sr_reactive_enable = true;
    constexpr float g_sr_reactive_scale = 1.f;
    constexpr float g_sr_reactive_threshold = 0.5f;
    constexpr float g_sr_reactive_water = 0.3f;
    constexpr bool g_rigid_vm_prev_enable = true;
+   constexpr bool g_sr_before_post = true;
+   constexpr bool g_morph_prev_enable = true;
 #endif
 
    // Assumptions the offline analysis could not prove, counted per frame for the luma MCP ("luma_dev_values"). "frame" holds the frame being
@@ -111,13 +155,20 @@ namespace
       uint32_t bink_draws = 0;
       uint32_t bink_back_buffer_draws = 0;
       uint32_t sr_draws = 0;
+      uint32_t sr_before_post_draws = 0; // of those, before the scene's post passes (else at the tonemap)
       uint32_t camera_pass_draws = 0;
+      uint32_t camera_pass_previous_eyes = 0; // Camera passes given the previous camera position (else the stock world-space math)
       uint32_t smaa_skipped_draws = 0;
+      // Luma SMAA after the tonemap; of those, with depth predication, and T2x resolves with a history
+      uint32_t smaa_runs = 0;
+      uint32_t smaa_predicated_runs = 0;
+      uint32_t t2x_resolves = 0;
       uint32_t poster_rt3_unbinds = 0;
       uint32_t viewmodel_replaced_draws = 0;
       uint32_t viewmodel_unreplaced_draws = 0; // camera-cancel PS with a VS outside the replaced set: no full motion there
       uint32_t camera_cb_misses = 0;           // upscaler draws with the fallback camera (no upload of the camera pass's b2 copied)
       uint32_t reactive_draws = 0;             // water, glass and particle draws that wrote the reactive masks
+      uint32_t camera_motion_draws = 0;        // water and particle draws that wrote their camera motion
       // "RigidViewModelHook" calls and the instance records it stored (engine job threads, atomic increments)
       uint32_t rigid_vm_hook_calls = 0;
       uint32_t rigid_vm_slots_written = 0;
@@ -126,6 +177,11 @@ namespace
       uint32_t rigid_vm_draws = 0;
       uint32_t rigid_vm_matched = 0;
       uint32_t rigid_vm_prev_differs = 0;
+      // "MorphHook": morph constant builds, those given previous weights, those whose union of targets didn't fit (engine render threads,
+      // atomic increments)
+      uint32_t morph_hook_calls = 0;
+      uint32_t morph_previous_builds = 0;
+      uint32_t morph_union_overflows = 0;
    };
    FrameCounters g_frame_counters;
    FrameCounters g_last_frame_counters;
@@ -153,6 +209,12 @@ namespace
       std::array<float, 2> jitter = {};
       // The upscaler drew this frame: SMAA's passes after the tonemap are skipped
       bool upscaled = false;
+      // For the upscaler before the scene's post passes: the last tonemap's scene (1_RG11B10F_A, its t0), the last exposure average's
+      // previous exposure (LUM_16x16_PRV, its t1: the last frame's exposure until this frame's average, unlike the pooled LUM_16x16_A the
+      // tonemap reads), a view of that scene to write the upscaler's output back
+      com_ptr<ID3D11ShaderResourceView> scene_srv;
+      com_ptr<ID3D11ShaderResourceView> previous_exposure_srv;
+      com_ptr<ID3D11RenderTargetView> scene_rtv;
       // CPU copies of the camera pass's per-view b2 uploads (pooled, Map(WRITE_DISCARD) several times a frame). Every call but
       // "MayBeRegistered" under "camera_constants_mutex": a destroyed buffer's release can come from another thread.
       std::shared_mutex camera_constants_mutex;
@@ -182,8 +244,45 @@ namespace
       // Seconds between the last two presents, -1 before the second one (FSR's frame time delta)
       std::chrono::steady_clock::time_point last_present_time;
       float present_time_delta = -1.f;
-      // "RigidViewModelConstants" for the rigid view model draws (b11), written before each of them
-      com_ptr<ID3D11Buffer> rigid_viewmodel_constants;
+      // "ViewModelConstants" (b11), written before each draw that reads them
+      com_ptr<ID3D11Buffer> view_model_constants;
+      // The camera position (the per-view b2's c13) of the last camera pass and the one before it, w 0 if unknown. "eye_updated": this
+      // frame's camera pass ran.
+      std::array<float, 4> eye = {};
+      std::array<float, 4> previous_eye = {};
+      bool eye_updated = false;
+      // GPU copies of this frame's camera pass b2 and b0, and its motion vectors view, for the camera motion PS. "camera_motion_ready":
+      // copied this frame.
+      com_ptr<ID3D11Buffer> camera_view_copy;
+      com_ptr<ID3D11Buffer> camera_motion_copy;
+      com_ptr<ID3D11RenderTargetView> motion_vectors_rtv;
+      bool camera_motion_ready = false;
+
+      // Luma SMAA and RCAS ("RunPostTonemapAA"). "smaa_active" and "t2x_active": latched at present for the frame being drawn, with
+      // T2x's jitter phase of that frame (-1: none, 1x). "smaa_drawn": it ran on this frame's tonemap, so the game's SMAA passes are
+      // skipped. The camera pass's depth view (its t0) feeds the predication, a view of the motion vectors T2x.
+      bool smaa_active = false;
+      bool t2x_active = false;
+      int t2x_phase = -1;
+      bool smaa_drawn = false;
+      com_ptr<ID3D11ShaderResourceView> depth_srv;
+      com_ptr<ID3D11ShaderResourceView> motion_vectors_srv;
+      // A view of the tonemap's target to snapshot it, recreated when the target changes
+      com_ptr<ID3D11ShaderResourceView> tonemap_target_srv;
+      // The gamma 2.2 snapshot SMAA reads, the linear one RCAS alone reads, SMAA's output before RCAS, the predication edge-ness
+      TextureViews smaa_gamma_input;
+      TextureViews rcas_input;
+      TextureViews smaa_output;
+      TextureViews smaa_predication;
+      SMAAT2xFrames t2x_frames;
+      // The frame of the last run, for "IDLE_RELEASE_FRAMES"
+      uint32_t smaa_frame = 0;
+
+      // The camera of the previous frame
+      const std::array<float, 4>& PreviousEye() const
+      {
+         return eye_updated ? previous_eye : eye;
+      }
 
       void ReleaseReactiveMasks()
       {
@@ -298,7 +397,7 @@ namespace
 
    // The engine's SMAA T2x jitter: 2 float2 pixel offsets in .data (RVA 0xA2C4B0), indexed by frame & 1 when the next frame's view is set
    // up, which adds (2 * x / width, 2 * y / height) * w to clip xy: applied pixel jitter (+y down) = (x, -y). Both entries get the
-   // upscaler's jitter, written at present for the next frame.
+   // upscaler's or Luma SMAA T2x's jitter (none for SMAA 1x), written at present for the next frame.
    namespace JitterTable
    {
       enum class State : uint32_t
@@ -373,8 +472,8 @@ namespace
    } // namespace JitterTable
 
    // The game's "SetMenuOptionAA(bool)" (RVA 0x70D660, sets the script variable i_menu_option_aa): on, the frame script draws SMAA T2x,
-   // applies the jitter table and draws the camera motion pass, the upscaler's inputs. Forced on while DLAA/FSR is, then the user's value
-   // back.
+   // applies the jitter table and draws the camera motion pass, the upscaler's and Luma SMAA's inputs. Forced on while DLAA/FSR or Luma
+   // SMAA is, then the user's value back.
    namespace MenuOptionAA
    {
       enum class State : uint32_t
@@ -742,18 +841,367 @@ namespace
       }
    } // namespace RigidViewModelHook
 
-   // Includes/RigidViewModel.hlsl "LumaRigidViewModel" (b11)
-   struct RigidViewModelConstants
+   // BuildMorphConsts (RVA 0x726CE0, single caller DrawMeshElement): writes a morphed mesh element's active blend shapes as
+   // (target offset, weight) pairs from CONST register 15 (the VS's cb0[4..]) and their register count into INT_CONST 0 (cb0[3].x). The
+   // engine keeps no previous weights, so the detour rebuilds it with them: the union of the targets active this frame and the last one
+   // (current weights, the absent ones 0: the stock VS of every pass sums the same shape), then the previous weights of the same targets
+   // in the same order right after, and INT_CONST 0 .y = 1 ("MorphVS_*" reads them; 0: none, the morph doesn't move).
+   namespace MorphHook
    {
-      std::array<std::array<float, 24>, 2> rows = {}; // Per table: the current world rows, then the previous ones
+      enum class State : uint32_t
+      {
+         NotAttempted,
+         Hooked,
+         ModuleNotLoaded,
+         SignatureNotUnique, // Unknown engine build
+         NoEngineFrame,      // "RigidViewModelHook" found no frame object
+         HookFailed,
+      };
+      constexpr std::array<System::BytePattern, 27> SIGNATURE = {
+         0x40, 0x53, 0x57, 0x41, 0x54, 0x41, 0x55, // push rbx, rdi, r12, r13
+         0x48, 0x83, 0xEC, 0x38,                   // sub rsp, 38h
+         0x33, 0xDB,                               // xor ebx, ebx
+         0x49, 0x8B, 0xF9,                         // mov rdi, r9 (weights)
+         0x4C, 0x8B, 0xE2,                         // mov r12, rdx (context)
+         0x4C, 0x8B, 0xE9,                         // mov r13, rcx (entity)
+         0x4D, 0x85, 0xC9,                         // test r9, r9
+         0x0F, 0x84};                              // je
+      // The engine's register file: 64 pairs at most (32 registers, the VS's cb0[4..35]); weights at or under 0.001 are skipped
+      constexpr uint32_t MAX_PAIRS = 64;
+      constexpr float MIN_WEIGHT = 0.001f;
+      // An element unseen for this many engine frames is dropped (its object went away)
+      constexpr uint32_t MAX_IDLE_FRAMES = 240;
+      // Previous weights older than this many engine frames are stale (the element wasn't drawn in between)
+      constexpr uint32_t MAX_PREVIOUS_AGE = 2;
+
+      using Pairs = std::vector<std::pair<uint32_t, float>>; // (target offset, weight)
+      struct Element
+      {
+         uint32_t frame = 0;
+         Pairs current;
+         Pairs previous;
+         bool has_previous = false;
+      };
+
+      uint32_t state = uint32_t(State::NotAttempted);
+      safetyhook::InlineHook hook;
+      std::shared_mutex elements_mutex;
+      // By (weights, element, LOD): the weights array belongs to one model instance
+      std::map<std::tuple<const float*, uint32_t, uint32_t>, Element> elements;
+      uint32_t last_prune_frame = 0;
+
+      // The engine context's virtuals BuildMorphConsts calls
+      float* GetConstRegister(void* context, int reg)
+      {
+         return (*reinterpret_cast<float* (***)(void*, int)>(context))[0xC0 / 8](context, reg);
+      }
+      void SetVertexBuffer(void* context, int slot, uint64_t buffer)
+      {
+         (*reinterpret_cast<void (***)(void*, int, uint64_t)>(context))[0x70 / 8](context, slot, buffer);
+      }
+      void SetIntConstant(void* context, int reg, int x, int y, int z, int w)
+      {
+         (*reinterpret_cast<void (***)(void*, int, int, int, int, int)>(context))[0xB8 / 8](context, reg, x, y, z, w);
+      }
+
+      void Detour(std::byte* entity, void* context, uint32_t element, const float* weights, uint32_t lod)
+      {
+         const auto read = [](const std::byte* address, size_t offset)
+         {
+            return *reinterpret_cast<const std::byte* const*>(address + offset);
+         };
+         const std::byte* const elements_array = (weights ? read(read(entity, 0xC8), 8) : nullptr);
+         const std::byte* const element_data = (elements_array ? elements_array + size_t(element) * 0xD0 : nullptr);
+         if (!element_data || lod >= *reinterpret_cast<const uint8_t*>(element_data + 0xCA))
+         {
+            SetIntConstant(context, 0, 0, 0, 1, 0);
+            return;
+         }
+         // The LOD: target count, target -> weight index remap, target stride in vertices
+         const std::byte* const lod_data = read(element_data, 0x80) + size_t(lod) * 0x20;
+         const uint32_t targets = *reinterpret_cast<const uint32_t*>(lod_data + 0x14);
+         const auto* const remap = reinterpret_cast<const uint16_t*>(read(lod_data, 0x08));
+         const uint32_t target_stride = *reinterpret_cast<const uint32_t*>(lod_data + 0x10);
+         Pairs current;
+         for (uint32_t i = 0; i < targets && current.size() < MAX_PAIRS; ++i)
+         {
+            const float weight = weights[remap[i]];
+            if (std::abs(weight) > MIN_WEIGHT)
+            {
+               current.emplace_back(i * target_stride, weight);
+            }
+         }
+         std::atomic_ref(g_frame_counters.morph_hook_calls).fetch_add(1, std::memory_order_relaxed);
+
+         Pairs previous;
+         bool has_previous = false;
+         if (g_morph_prev_enable)
+         {
+            const uint32_t frame = RigidViewModelHook::GetEngineFrame();
+            const std::unique_lock lock(elements_mutex);
+            Element& entry = elements[{weights, element, lod}];
+            if (entry.frame != frame)
+            {
+               entry.has_previous = entry.frame != 0 && frame - entry.frame <= MAX_PREVIOUS_AGE;
+               entry.previous = std::move(entry.current);
+               entry.frame = frame;
+            }
+            // Built again in the same frame (shadows, reflections): the weights it read first stay the frame's
+            else if (!entry.current.empty())
+            {
+               current = entry.current;
+            }
+            entry.current = current;
+            previous = entry.previous;
+            has_previous = entry.has_previous;
+            if (frame - last_prune_frame > MAX_IDLE_FRAMES)
+            {
+               last_prune_frame = frame;
+               std::erase_if(elements, [&](const auto& item)
+                  { return frame - item.second.frame > MAX_IDLE_FRAMES; });
+            }
+         }
+
+         Pairs pairs = current;
+         if (has_previous)
+         {
+            for (const auto& [offset, weight] : previous)
+            {
+               if (std::ranges::none_of(current, [&](const auto& pair)
+                      { return pair.first == offset; }))
+               {
+                  pairs.emplace_back(offset, 0.f);
+               }
+            }
+            // Both halves must fit the engine's 32 registers
+            if (pairs.size() > MAX_PAIRS / 2)
+            {
+               std::atomic_ref(g_frame_counters.morph_union_overflows).fetch_add(1, std::memory_order_relaxed);
+               has_previous = false;
+               pairs = current;
+            }
+         }
+         if (pairs.size() % 2 != 0)
+         {
+            pairs.emplace_back(0, 0.f);
+         }
+         const uint32_t registers = uint32_t(pairs.size()) / 2;
+         float* const constants = GetConstRegister(context, 15);
+         for (size_t k = 0; k < pairs.size(); ++k)
+         {
+            constants[k * 2] = float(pairs[k].first);
+            constants[k * 2 + 1] = pairs[k].second;
+         }
+         if (has_previous)
+         {
+            float* const previous_constants = constants + size_t(registers) * 4;
+            for (size_t k = 0; k < pairs.size(); ++k)
+            {
+               const auto found = std::ranges::find(previous, pairs[k].first, &std::pair<uint32_t, float>::first);
+               previous_constants[k * 2] = float(pairs[k].first);
+               previous_constants[k * 2 + 1] = (found != previous.end() ? found->second : 0.f);
+            }
+            std::atomic_ref(g_frame_counters.morph_previous_builds).fetch_add(1, std::memory_order_relaxed);
+         }
+         SetVertexBuffer(context, 0, *reinterpret_cast<const uint64_t*>(entity + 0x170 + (size_t(lod) + size_t(element) * 8) * 8));
+         SetIntConstant(context, 0, int(registers), has_previous ? 1 : 0, 1, 0);
+      }
+
+      void Install()
+      {
+         if (state != uint32_t(State::NotAttempted))
+            return;
+         auto* const base = reinterpret_cast<std::byte*>(GetModuleHandleW(ENGINE_MODULE_NAME));
+         if (base == nullptr)
+         {
+            state = uint32_t(State::ModuleNotLoaded);
+            return;
+         }
+         if (RigidViewModelHook::frame_object == nullptr)
+         {
+            state = uint32_t(State::NoEngineFrame);
+            return;
+         }
+         const std::vector<std::byte*> functions = FindInEngineCode(base, SIGNATURE);
+         if (functions.size() != 1)
+         {
+            state = uint32_t(State::SignatureNotUnique);
+            reshade::log::message(reshade::log::level::warning, std::format("Dead Island Luma: morph constant builder signature matched {} times, faces get no morph motion", functions.size()).c_str());
+            return;
+         }
+         auto created = safetyhook::InlineHook::create(functions[0], reinterpret_cast<void*>(&Detour));
+         if (!created)
+         {
+            state = uint32_t(State::HookFailed);
+            reshade::log::message(reshade::log::level::warning, "Dead Island Luma: couldn't hook the morph constant builder, faces get no morph motion");
+            return;
+         }
+         hook = std::move(*created);
+         state = uint32_t(State::Hooked);
+         reshade::log::message(reshade::log::level::info, std::format("Dead Island Luma: morph constant builder hooked at engine_x64_rwdi.dll+0x{:X}", uintptr_t(functions[0] - base)).c_str());
+      }
+
+      // Restores the original bytes while the engine module is still loaded. The map stays: a thread may still be in the detour.
+      void Uninstall()
+      {
+         if (state != uint32_t(State::Hooked) || GetModuleHandleW(ENGINE_MODULE_NAME) == nullptr)
+            return;
+         hook = {};
+         state = uint32_t(State::NotAttempted);
+      }
+   } // namespace MorphHook
+
+   // Includes/CameraRelative.hlsl "LumaViewModel" (b11)
+   struct ViewModelConstants
+   {
+      std::array<std::array<float, 24>, 2> rows = {}; // Rigid view models, per table: the current world rows, then the previous ones
       std::array<uint32_t, 2> written = {};
       std::array<uint32_t, 2> frames = {};
+      std::array<float, 4> previous_eye = {}; // The previous frame's camera position, w 0 if unknown
    };
-   static_assert(sizeof(RigidViewModelConstants) == 13 * 16);
+   static_assert(sizeof(ViewModelConstants) == 14 * 16);
 } // namespace
 
 class DeadIslandGame final : public Game
 {
+   // SMAA on the tonemap's output (linear, before the motion blur, postprocess and UI, so the UI is never antialiased) in place of the
+   // game's SMAA T2x: gamma 2.2 snapshot -> predication CS on the camera pass's depth -> "DrawSMAA" -> optional RCAS, the last pass
+   // writing the tonemap's target. SMAA T2x draws SMAA into the linear frame of the frame index' parity, then resolves it with the
+   // previous one. Without "smaa", RCAS alone sharpens a linear copy of the target back into it. Nothing is drawn unless the bound
+   // target is a single R16G16B16A16_FLOAT texture (the upgraded 1_RGBA8_SRGB_B) at the output resolution, as SMAA's metrics are the
+   // swapchain's. The caller restores the state. True if SMAA ran.
+   static bool RunPostTonemapAA(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, bool smaa)
+   {
+      auto& gd = GetGameDeviceData(device_data);
+      com_ptr<ID3D11RenderTargetView> rtv;
+      native_device_context->OMGetRenderTargets(1, &rtv, nullptr);
+      if (!rtv)
+         return false;
+      D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
+      rtv->GetDesc(&rtv_desc);
+      com_ptr<ID3D11Resource> target;
+      rtv->GetResource(&target);
+      uint4 target_size = {};
+      DXGI_FORMAT target_format = DXGI_FORMAT_UNKNOWN;
+      GetResourceInfo(target.get(), target_size, target_format);
+      const uint2 size = {target_size.x, target_size.y};
+      const uint2 output_size = {uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y)};
+      if (size != output_size || size.x == 0 || size.y == 0 || target_size.z != 1 || target_size.w != 1 || rtv_desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+          rtv_desc.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D)
+         return false;
+
+      // DrawSMAA and DrawRCAS look their passes up with ".at()": a shader reload must not release them mid-chain
+      const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+      auto* const copy_vs = FindShader(device_data.native_vertex_shaders, CompileTimeStringHash("Copy VS"));
+      auto* const copy_ps = FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("Copy PS"));
+      auto* const gamma_snapshot_ps = FindShader(device_data.native_pixel_shaders, SHADER_HASH_SMAA_GAMMA_SNAPSHOT);
+      // All or nothing: no SMAA this frame while any pass is missing (async load, live reload)
+      smaa = smaa && copy_vs && gamma_snapshot_ps && HasSMAAShaders(device_data);
+      const bool sharpen = g_rcas_sharpness > 0.f && PrepareRCAS(native_device, device_data);
+      if (!smaa && !(sharpen && copy_ps))
+         return false;
+
+      com_ptr<ID3D11Resource> target_srv_resource;
+      if (gd.tonemap_target_srv)
+      {
+         gd.tonemap_target_srv->GetResource(&target_srv_resource);
+      }
+      if (target_srv_resource != target)
+      {
+         gd.tonemap_target_srv.reset();
+         const CD3D11_SHADER_RESOURCE_VIEW_DESC srv_desc(D3D11_SRV_DIMENSION_TEXTURE2D, rtv_desc.Format);
+         if (FAILED(native_device->CreateShaderResourceView(target.get(), &srv_desc, &gd.tonemap_target_srv)))
+            return false;
+      }
+      const uint32_t frame_index = cb_luma_global_settings.FrameIndex;
+      gd.smaa_frame = frame_index;
+      constexpr UINT bind_flags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+      // The target is read through its snapshot only: unbound, or its view would read as null
+      native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
+
+      if (!smaa)
+      {
+         if (!EnsureTextureViews(native_device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, bind_flags, &gd.rcas_input))
+            return false;
+         DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs, copy_ps, gd.tonemap_target_srv.get(), gd.rcas_input.rtv.get(), size.x, size.y, false);
+         DrawRCAS(native_device_context, device_data, gd.rcas_input.srv.get(), rtv.get(), g_rcas_sharpness);
+         return false;
+      }
+
+      if (!EnsureTextureViews(native_device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, bind_flags, &gd.smaa_gamma_input))
+         return false;
+      const bool sharpen_smaa = sharpen && EnsureTextureViews(native_device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, bind_flags, &gd.smaa_output);
+      // Predication from the scene depth (jittered with T2x, like the color), 1:1 only at the same size. Plain ULTRA when any input is
+      // missing (never scale 2 with a null texture).
+      auto* const predication_cs = FindShader(device_data.native_compute_shaders, SHADER_HASH_SMAA_PREDICATION);
+      const bool predicated = g_smaa_predication && predication_cs && gd.depth_srv && GetViewTextureSize(gd.depth_srv.get()) == size &&
+                              EnsureTextureViews(native_device, size, DXGI_FORMAT_R16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, &gd.smaa_predication);
+      // T2x with this frame's motion vectors at the target's size, else this frame is 1x
+      auto* const t2x_weight_ps = FindShader(device_data.native_pixel_shaders, SHADER_HASH_SMAA_T2X_WEIGHT);
+      auto* const t2x_blend_ps = FindShader(device_data.native_pixel_shaders, SHADER_HASH_SMAA_T2X_BLEND);
+      auto* const t2x_resolve_ps = FindShader(device_data.native_pixel_shaders, SHADER_HASH_SMAA_T2X_RESOLVE);
+      bool t2x = gd.t2x_active && gd.motion_vectors_srv && GetViewTextureSize(gd.motion_vectors_srv.get()) == size && t2x_weight_ps && t2x_blend_ps && t2x_resolve_ps;
+      bool t2x_history = gd.t2x_frames.HasHistory(frame_index);
+      if (t2x)
+      {
+         t2x = gd.t2x_frames.Ensure(native_device, size, &t2x_history);
+      }
+
+      DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs, gamma_snapshot_ps, gd.tonemap_target_srv.get(), gd.smaa_gamma_input.rtv.get(), size.x, size.y, false);
+      native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
+      if (predicated)
+      {
+         ID3D11UnorderedAccessView* const predication_uav = gd.smaa_predication.uav.get();
+         ID3D11ShaderResourceView* const depth_srv = gd.depth_srv.get();
+         native_device_context->CSSetUnorderedAccessViews(0, 1, &predication_uav, nullptr);
+         native_device_context->CSSetShaderResources(0, 1, &depth_srv);
+         native_device_context->CSSetShader(predication_cs, nullptr, 0);
+         native_device_context->Dispatch((size.x + 7) / 8, (size.y + 7) / 8, 1);
+         // Unbinding the mask's UAV before DrawSMAA is what makes it readable: an SRV of a resource still bound as a UAV reads as null
+         ID3D11UnorderedAccessView* const null_uav = nullptr;
+         native_device_context->CSSetUnorderedAccessViews(0, 1, &null_uav, nullptr);
+      }
+
+      // The SMAA shaders read the target size from the Luma settings and, from the Luma data, T2x's subsample indices (the phase's, 0 for
+      // 1x or an unjittered frame) and the predication scale, in both stages (the resolve too)
+      const uint32_t subsample_indices = (t2x ? uint32_t(SMAAT2xFrames::SubsampleIndices(gd.t2x_phase)) : 0);
+      constexpr auto stages = reshade::api::shader_stage::vertex | reshade::api::shader_stage::pixel;
+      SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
+      SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData, subsample_indices, 0, (predicated ? 2.f : 1.f));
+      // The neighborhood blend reads the gamma snapshot too and filters it in linear light itself ("SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR")
+      ID3D11ShaderResourceView* const predication_srv = (predicated ? gd.smaa_predication.srv.get() : nullptr);
+      ID3D11RenderTargetView* const smaa_target = (sharpen_smaa ? gd.smaa_output.rtv.get() : rtv.get());
+      ID3D11ShaderResourceView* const smaa_input_srv = gd.smaa_gamma_input.srv.get();
+      if (t2x)
+      {
+         const SMAAT2xPasses t2x_passes = {.blending_weight_calculation_ps = t2x_weight_ps, .neighborhood_blending_ps = t2x_blend_ps, .velocity = gd.motion_vectors_srv.get()};
+         DrawSMAA(native_device, native_device_context, device_data, gd.t2x_frames.rtvs[frame_index & 1].get(), smaa_input_srv, smaa_input_srv, predication_srv, nullptr, &t2x_passes);
+         gd.t2x_frames.Resolve(native_device_context, device_data, copy_vs, t2x_resolve_ps, gd.motion_vectors_srv.get(), smaa_target, size, device_data.default_blend_state.get(), t2x_history, frame_index);
+         g_frame_counters.t2x_resolves += (t2x_history ? 1 : 0);
+      }
+      else
+      {
+         DrawSMAA(native_device, native_device_context, device_data, smaa_target, smaa_input_srv, smaa_input_srv, predication_srv);
+      }
+      if (sharpen_smaa)
+      {
+         DrawRCAS(native_device_context, device_data, gd.smaa_output.srv.get(), rtv.get(), g_rcas_sharpness);
+      }
+      ++g_frame_counters.smaa_runs;
+      g_frame_counters.smaa_predicated_runs += (predicated ? 1 : 0);
+
+#if DEVELOPMENT
+      // Calibration aid: SMAA's edges (red = horizontal, green = vertical) or the predication edge-ness (red) replace the frame
+      ID3D11ShaderResourceView* const edges_srv = device_data.managed_resources.shader_resource_views["smaa_edge_detection"_h].get();
+      ID3D11ShaderResourceView* const debug_srv = (g_smaa_debug_view == 1 ? edges_srv : (g_smaa_debug_view == 2 ? predication_srv : nullptr));
+      if (debug_srv && copy_ps)
+      {
+         DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs, copy_ps, debug_srv, rtv.get(), size.x, size.y, false);
+      }
+#endif
+      return true;
+   }
+
 public:
    void OnInit(bool async) override
    {
@@ -779,7 +1227,9 @@ public:
          {"di.mirrored_resources", &g_mirrored_resources},
          {"di.gamma_patch_state", &GammaRampPatch::state},
          {"di.sr_draws", &g_last_frame_counters.sr_draws},
+         {"di.sr_before_post_draws", &g_last_frame_counters.sr_before_post_draws},
          {"di.camera_pass_draws", &g_last_frame_counters.camera_pass_draws},
+         {"di.camera_pass_previous_eyes", &g_last_frame_counters.camera_pass_previous_eyes},
          {"di.smaa_skipped_draws", &g_last_frame_counters.smaa_skipped_draws},
          {"di.poster_rt3_unbinds", &g_last_frame_counters.poster_rt3_unbinds},
          {"di.jitter_table_state", &JitterTable::state},
@@ -806,8 +1256,15 @@ public:
          &g_mv_debug_view,
          MV_DEBUG_VIEW_OFF,
          MV_DEBUG_VIEW_FIRST_MASK }});
-      Mcp::RegisterCounters({{ "di.reactive_draws",
-         &g_last_frame_counters.reactive_draws }});
+      Mcp::RegisterCounters({{"di.reactive_draws", &g_last_frame_counters.reactive_draws}, { "di.camera_motion_draws",
+                                &g_last_frame_counters.camera_motion_draws }});
+      Mcp::RegisterShaderTags("camera_motion_ps", SHADER_HASHES_CAMERA_MOTION_PS);
+      Mcp::RegisterShaderTags("scene_post_first", SHADER_HASHES_SCENE_POST_FIRST);
+      Mcp::RegisterToggles({{"sr_before_post", &g_sr_before_post}, { "morph_prev_enable",
+                               &g_morph_prev_enable }});
+      Mcp::RegisterCounters({{"di.morph_hook_state", &MorphHook::state}, {"di.morph_hook_calls", &g_last_frame_counters.morph_hook_calls}, {"di.morph_previous_builds", &g_last_frame_counters.morph_previous_builds},
+         { "di.morph_union_overflows",
+            &g_last_frame_counters.morph_union_overflows }});
       Mcp::RegisterToggles({{ "sr_reactive_enable",
          &g_sr_reactive_enable }});
       Mcp::RegisterValues({{"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}, {"sr_reactive_water", &g_sr_reactive_water, 0.f, 1.f}});
@@ -823,9 +1280,28 @@ public:
          &g_rigid_vm_prev_enable }});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("sr.exposure", sr_exposure.texture), MCP_GAME_TEXTURE("sr.reactive", reactive_mask.texture), MCP_GAME_TEXTURE("sr.transparency", transparency_mask.texture),
          MCP_GAME_TEXTURE("sr.draws_mask", draws_mask.texture)});
+      Mcp::RegisterShaderTags("morph_vs", SHADER_HASHES_MORPH_VS);
+      Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, { "smaa_predication",
+                               &g_smaa_predication }});
+      Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}});
+      Mcp::RegisterInts({{"smaa_debug_view", &g_smaa_debug_view, 0, 2}});
+      Mcp::RegisterCounters({{"di.smaa_runs", &g_last_frame_counters.smaa_runs}, {"di.smaa_predicated_runs", &g_last_frame_counters.smaa_predicated_runs},
+         { "di.t2x_resolves",
+            &g_last_frame_counters.t2x_resolves }});
+      Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.gamma_input", smaa_gamma_input.texture), MCP_GAME_TEXTURE("smaa.pred_mask", smaa_predication.texture),
+         MCP_GAME_TEXTURE("smaa.output", smaa_output.texture), MCP_GAME_TEXTURE("smaa.rcas_input", rcas_input.texture), MCP_GAME_TEXTURE("smaa.t2x_frame0", t2x_frames.textures[0]),
+         MCP_GAME_TEXTURE("smaa.t2x_frame1", t2x_frames.textures[1])});
 #endif
       native_shaders_definitions.emplace(SHADER_HASH_SR_EXPOSURE, ShaderDefinition{"Luma_DI_SRInputs", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "exposure_cs"});
       native_shaders_definitions.emplace(SHADER_HASH_REACTIVE_MASKS, ShaderDefinition{"Luma_DI_SRInputs", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "masks_cs"});
+      native_shaders_definitions.emplace(SHADER_HASH_SMAA_PREDICATION, ShaderDefinition{.file_name = "Luma_DI_SMAA", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "predication_cs"});
+      native_shaders_definitions.emplace(SHADER_HASH_SMAA_GAMMA_SNAPSHOT, ShaderDefinition{.file_name = "Luma_DI_SMAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "gamma_snapshot_ps"});
+      native_shaders_definitions.emplace(SHADER_HASH_SMAA_T2X_WEIGHT,
+         ShaderDefinition{.file_name = "Luma_SMAA_impl", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "smaa_blending_weight_calculation_ps", .defines_data = {{"SMAA_T2X", "1"}}});
+      native_shaders_definitions.emplace(SHADER_HASH_SMAA_T2X_BLEND,
+         ShaderDefinition{.file_name = "Luma_SMAA_impl", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "smaa_neighborhood_blending_ps", .defines_data = {{"SMAA_T2X", "1"}}});
+      native_shaders_definitions.emplace(SHADER_HASH_SMAA_T2X_RESOLVE,
+         ShaderDefinition{.file_name = "Luma_SMAA_impl", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "smaa_resolve_ps", .defines_data = {{"SMAA_T2X", "1"}}});
       native_shaders_definitions.emplace(SHADER_HASH_REACTIVE_CONSTANT, ShaderDefinition{"Luma_DI_SRInputs", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "reactive_constant_ps"});
       std::vector<ShaderDefineData> game_shader_defines_data = {
          {"TONEMAP_TYPE", '1', true, false, "0 - Vanilla SDR\n1 - Luma HDR (Vanilla+)", 1},
@@ -859,6 +1335,12 @@ public:
 
    void LoadConfigs() override
    {
+      reshade::get_config_value(nullptr, NAME, "SMAAEnable", g_smaa_enable);
+      reshade::get_config_value(nullptr, NAME, "SMAAT2x", g_smaa_t2x);
+      reshade::get_config_value(nullptr, NAME, "RCASSharpness", g_rcas_sharpness);
+#if DEVELOPMENT
+      reshade::get_config_value(nullptr, NAME, "SMAAPredication", g_smaa_predication);
+#endif
       auto& game_settings = cb_luma_global_settings.GameSettings;
       reshade::get_config_value(nullptr, NAME, "Exposure", game_settings.Exposure);
       reshade::get_config_value(nullptr, NAME, "Contrast", game_settings.Contrast);
@@ -874,6 +1356,20 @@ public:
    void DrawImGuiSettings(DeviceData& device_data) override
    {
       auto& game_settings = cb_luma_global_settings.GameSettings;
+
+      ImGui::SeparatorText("Anti-Aliasing");
+      // The upscaler (Super Resolution, in the Settings tab) replaces SMAA
+      DrawSettingCheckbox("SMAA Enable", "SMAAEnable", &g_smaa_enable, true, "Replaces the game's SMAA with Luma's (works with the game's Anti-Aliasing setting on or off; not used with DLSS/FSR/XeSS or Luma TAA).", g_sr_active);
+      ImGui::BeginDisabled(!g_smaa_enable || g_sr_active);
+      DrawSettingCheckbox("SMAA T2x", "SMAAT2x", &g_smaa_t2x, false, "Smoother edges and less shimmering, by blending each frame with the previous one.\nCan look slightly softer in motion. Not used with DLSS/FSR/XeSS or Luma TAA.", g_sr_active);
+      ImGui::EndDisabled();
+      ImGui::BeginDisabled(!g_smaa_enable && !g_sr_active);
+      DrawSettingSlider("RCAS Sharpness", "RCASSharpness", &g_rcas_sharpness, 0.f, 0.f, 1.f, "Sharpening applied on top of anti-aliasing (0 = off).");
+      ImGui::EndDisabled();
+#if DEVELOPMENT
+      DrawSettingCheckbox("SMAA Predication", "SMAAPredication", &g_smaa_predication, true, nullptr);
+      ImGui::SliderInt("SMAA Debug View", &g_smaa_debug_view, 0, 2, g_smaa_debug_view == 1 ? "Edges" : (g_smaa_debug_view == 2 ? "Predication" : "Off"));
+#endif
 
       ImGui::SeparatorText("Grade");
 
@@ -915,6 +1411,16 @@ public:
       ImGui::SliderFloat("Reactive Threshold", &g_sr_reactive_threshold, 0.f, 1.f, "%.2f");
       ImGui::SliderFloat("Reactive Opaque Water", &g_sr_reactive_water, 0.f, 1.f, "%.2f");
       ImGui::TextDisabled("Reactive draws %u", g_last_frame_counters.reactive_draws);
+      ImGui::Checkbox("Morph Previous Weights", &g_morph_prev_enable);
+      if (ImGui::IsItemHovered())
+      {
+         ImGui::SetTooltip("Motion of the blend shapes (faces, lip sync) from their previous weights; off: none. Not saved.");
+      }
+      ImGui::Checkbox("Upscaler Before Scene Post", &g_sr_before_post);
+      if (ImGui::IsItemHovered())
+      {
+         ImGui::SetTooltip("Upscales before the depth of field, blur, screen effects, exposure and glow; off: at the tonemap, after them. Not saved.");
+      }
       ImGui::Checkbox("Rigid View Model Previous World", &g_rigid_vm_prev_enable);
       if (ImGui::IsItemHovered())
       {
@@ -932,8 +1438,9 @@ public:
       MenuOptionAA::Find();
       EnableMotionBlurHook::Install();
       RigidViewModelHook::Install();
-      const D3D11_BUFFER_DESC rigid_viewmodel_desc = {.ByteWidth = sizeof(RigidViewModelConstants), .Usage = D3D11_USAGE_DYNAMIC, .BindFlags = D3D11_BIND_CONSTANT_BUFFER, .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE};
-      native_device->CreateBuffer(&rigid_viewmodel_desc, nullptr, &GetGameDeviceData(device_data).rigid_viewmodel_constants);
+      MorphHook::Install();
+      const D3D11_BUFFER_DESC view_model_desc = {.ByteWidth = sizeof(ViewModelConstants), .Usage = D3D11_USAGE_DYNAMIC, .BindFlags = D3D11_BIND_CONSTANT_BUFFER, .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE};
+      native_device->CreateBuffer(&view_model_desc, nullptr, &GetGameDeviceData(device_data).view_model_constants);
    }
 
    // Not gated on the upscaler: the first frame it draws needs the uploads that came before
@@ -981,7 +1488,7 @@ public:
       reshade::register_event<reshade::addon_event::map_buffer_region>(OnMapBufferRegion);
       reshade::register_event<reshade::addon_event::unmap_buffer_region>(OnUnmapBufferRegion);
       reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
-      reshade::register_event<reshade::addon_event::create_pipeline>(PatchedDraws::OnCreateBlendState<UNUSED_TARGET_SLOT, REACTIVE_SLOT>);
+      reshade::register_event<reshade::addon_event::create_pipeline>(PatchedDraws::OnCreateBlendState<MOTION_VECTOR_SLOT, REACTIVE_SLOT, false, true>);
    }
 
    static void UnregisterEvents()
@@ -989,7 +1496,7 @@ public:
       reshade::unregister_event<reshade::addon_event::map_buffer_region>(OnMapBufferRegion);
       reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(OnUnmapBufferRegion);
       reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
-      reshade::unregister_event<reshade::addon_event::create_pipeline>(PatchedDraws::OnCreateBlendState<UNUSED_TARGET_SLOT, REACTIVE_SLOT>);
+      reshade::unregister_event<reshade::addon_event::create_pipeline>(PatchedDraws::OnCreateBlendState<MOTION_VECTOR_SLOT, REACTIVE_SLOT, false, true>);
    }
 
    // The upscalers that read the reactive masks: FSR, XeSS (its responsive pixel mask) and Luma TAA (DLSS ignores them,
@@ -1011,6 +1518,15 @@ public:
       }
       std::vector<uint8_t> patched;
       std::string error = "no bytecode";
+      // The replacement's (the camera motion PS keep their motion output), as compiled when first patched
+      {
+         const std::shared_lock lock(s_mutex_loading);
+         if (const auto it = custom_shaders_cache.find(hash); it != custom_shaders_cache.end() && it->second && !it->second->code.empty())
+         {
+            patched = MotionVectorPatch::PatchPixelShaderReactive(it->second->code.data(), it->second->code.size(), REACTIVE_LAYOUT, REACTIVE_SLOT, mode, &error);
+         }
+      }
+      if (patched.empty())
       {
          const std::shared_lock lock(s_mutex_generic);
          if (const auto it = device_data.pipeline_cache_by_pipeline_handle.find(pipeline.handle); it != device_data.pipeline_cache_by_pipeline_handle.end() && it->second->subobjects_cache)
@@ -1178,7 +1694,7 @@ public:
    }
 
    // DLAA / FSR / XeSS / Luma TAA on the scene the tonemap reads ("scene_srv", R11G11B10_FLOAT) with this frame's camera motion pass
-   // inputs (motion vectors, depth and camera), at the same size (native AA), the tonemap's exposure ("tonemap_exposure_srv", its t1)
+   // inputs (motion vectors, depth and camera), at the same size (native AA), an exposure multiplier at texel (0, 0) ("tonemap_exposure_srv": the tonemap's t1, or the last frame's)
    // and the reactive masks. False if it didn't draw (missing input, or the upscaler failed).
    static bool DrawUpscaler(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, ID3D11ShaderResourceView* scene_srv, ID3D11ShaderResourceView* tonemap_exposure_srv)
    {
@@ -1282,13 +1798,26 @@ public:
       return drawn;
    }
 
+   // "constants" into b11's buffer, null if it can't be written. Game shaders never bind b11 (census of both caches): binding it leaves no
+   // game state to put back.
+   static ID3D11Buffer* UploadViewModelConstants(ID3D11DeviceContext* native_device_context, DeadIslandGameDeviceData& gd, const ViewModelConstants& constants)
+   {
+      D3D11_MAPPED_SUBRESOURCE mapped;
+      if (!gd.view_model_constants || FAILED(native_device_context->Map(gd.view_model_constants.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+         return nullptr;
+      std::memcpy(mapped.pData, &constants, sizeof(constants));
+      native_device_context->Unmap(gd.view_model_constants.get(), 0);
+      return gd.view_model_constants.get();
+   }
+
    // The engine instance record of a rigid view model draw's first instance ("RigidViewModelHook"), from both tables, into b11 for its VS
-   // (Includes/RigidViewModel.hlsl, which picks the entry by its current rows). Without the hook, past the tables or with the A/B toggle
-   // off, the entries go unwritten: the VS gives the motion of a world-static item. Draws of several instances get the first one's.
+   // (Includes/CameraRelative.hlsl, which picks the entry by its current rows), with the previous camera. Without the hook, past the
+   // tables or with the A/B toggle off, the entries go unwritten: the VS gives the motion of a world-static item. Draws of several
+   // instances get the first one's.
    static void BindRigidViewModelConstants(ID3D11DeviceContext* native_device_context, DeadIslandGameDeviceData& gd)
    {
       ++g_frame_counters.rigid_vm_draws;
-      if (!gd.rigid_viewmodel_constants)
+      if (!gd.view_model_constants)
          return;
       // The instance stream should be the engine's dynamic vertex buffer, 64-byte records
       static std::once_flag logged_stream;
@@ -1299,7 +1828,7 @@ public:
             UINT offset = 0;
             native_device_context->IAGetVertexBuffers(1, 1, &instance_buffer, &stride, &offset);
             reshade::log::message(reshade::log::level::info, std::format("Dead Island Luma: rigid view model instance stream (IA slot 1): stride {}, offset {}, first instance {}", stride, offset, last_draw_dispatch_data.first_instance).c_str()); });
-      RigidViewModelConstants constants = {};
+      ViewModelConstants constants = {.previous_eye = gd.PreviousEye()};
       const uint32_t slot = last_draw_dispatch_data.first_instance;
       if (g_rigid_vm_prev_enable && RigidViewModelHook::state == uint32_t(RigidViewModelHook::State::Hooked) && slot < RigidViewModelHook::TABLE_SLOTS)
       {
@@ -1325,14 +1854,10 @@ public:
          g_frame_counters.rigid_vm_matched += matched ? 1 : 0;
          g_frame_counters.rigid_vm_prev_differs += prev_differs ? 1 : 0;
       }
-      D3D11_MAPPED_SUBRESOURCE mapped;
-      if (FAILED(native_device_context->Map(gd.rigid_viewmodel_constants.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
-         return;
-      std::memcpy(mapped.pData, &constants, sizeof(constants));
-      native_device_context->Unmap(gd.rigid_viewmodel_constants.get(), 0);
-      // Game shaders never bind b11 (census of both caches): no game state to put back
-      ID3D11Buffer* const buffer = gd.rigid_viewmodel_constants.get();
-      native_device_context->VSSetConstantBuffers(RIGID_VIEWMODEL_CBUFFER_SLOT, 1, &buffer);
+      if (ID3D11Buffer* const buffer = UploadViewModelConstants(native_device_context, gd, constants))
+      {
+         native_device_context->VSSetConstantBuffers(VIEW_MODEL_CBUFFER_SLOT, 1, &buffer);
+      }
    }
 
    DrawOrDispatchOverrideType OnDrawOrDispatch(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
@@ -1353,6 +1878,14 @@ public:
       if (original_shader_hashes.Contains(shader_hashes_viewmodel_vs))
       {
          ++g_frame_counters.viewmodel_replaced_draws;
+         // The previous camera for their motion
+         if (g_sr_active)
+         {
+            if (ID3D11Buffer* const buffer = UploadViewModelConstants(native_device_context, gd, {.previous_eye = gd.PreviousEye()}))
+            {
+               native_device_context->VSSetConstantBuffers(VIEW_MODEL_CBUFFER_SLOT, 1, &buffer);
+            }
+         }
          return DrawOrDispatchOverrideType::None;
       }
       // Before the camera-cancel PS trap: their PS is one of those, but the replacement VS gets the full motion
@@ -1397,6 +1930,18 @@ public:
             gd.depth.reset();
             mv_rtv->GetResource(&gd.motion_vectors);
             depth_srv->GetResource(&gd.depth);
+            gd.depth_srv = depth_srv;
+            // SMAA T2x's velocity, recreated when the texture changes
+            com_ptr<ID3D11Resource> motion_vectors_srv_resource;
+            if (gd.motion_vectors_srv)
+            {
+               gd.motion_vectors_srv->GetResource(&motion_vectors_srv_resource);
+            }
+            if (gd.t2x_active && motion_vectors_srv_resource != gd.motion_vectors)
+            {
+               gd.motion_vectors_srv.reset();
+               native_device->CreateShaderResourceView(gd.motion_vectors.get(), nullptr, &gd.motion_vectors_srv);
+            }
          }
          // The reactive masks' draws come after this pass: their target, cleared for them
          gd.masks_ready = false;
@@ -1417,13 +1962,15 @@ public:
                gd.ReleaseReactiveMasks();
             }
          }
-         // The per-view b2's projection at c30..c33, column vectors (clip = M * p): its latest upload, uploaded again after this draw.
-         // Its pooled buffer is registered here, so one isn't copied until its next upload.
+         // The per-view b2's projection at c30..c33, column vectors (clip = M * p), and camera position at c13: its latest upload,
+         // uploaded again after this draw. Its pooled buffer is registered here, so one isn't copied until its next upload.
          constexpr size_t PROJECTION_OFFSET = 30 * 16;
+         constexpr size_t EYE_OFFSET = 13 * 16;
          com_ptr<ID3D11Buffer> camera_buffer;
          native_device_context->PSGetConstantBuffers(2, 1, &camera_buffer);
          std::array<float, 16> projection = {};
          bool has_projection = false;
+         std::array<float, 4> eye = {};
          if (camera_buffer)
          {
             const std::lock_guard lock(gd.camera_constants_mutex);
@@ -1432,8 +1979,49 @@ public:
             {
                std::memcpy(projection.data(), upload->data() + PROJECTION_OFFSET, sizeof(projection));
                has_projection = true;
+               std::memcpy(eye.data(), upload->data() + EYE_OFFSET, 3 * sizeof(float));
+               eye[3] = 1.f;
             }
          }
+         if (!gd.eye_updated)
+         {
+            gd.previous_eye = gd.eye;
+            gd.eye = eye;
+            gd.eye_updated = true;
+         }
+         // The camera pass replacement projects relative to the camera, with the previous camera from here (else the stock math). Every
+         // later upload this frame carries the same previous camera: the camera motion PS bind this buffer as it is.
+         if (ID3D11Buffer* const buffer = UploadViewModelConstants(native_device_context, gd, {.previous_eye = gd.PreviousEye()}))
+         {
+            native_device_context->PSSetConstantBuffers(VIEW_MODEL_CBUFFER_SLOT, 1, &buffer);
+            g_frame_counters.camera_pass_previous_eyes += gd.PreviousEye()[3] != 0.f ? 1 : 0;
+         }
+         // The camera motion PS's inputs: this pass's constants as they are now (pooled buffers, uploaded again later this frame)
+         const auto copy_constants = [&](UINT slot, com_ptr<ID3D11Buffer>* copy)
+         {
+            com_ptr<ID3D11Buffer> source;
+            native_device_context->PSGetConstantBuffers(slot, 1, &source);
+            if (!source)
+               return false;
+            D3D11_BUFFER_DESC desc;
+            source->GetDesc(&desc);
+            D3D11_BUFFER_DESC copy_desc = {};
+            if (*copy)
+            {
+               (*copy)->GetDesc(&copy_desc);
+            }
+            if (copy_desc.ByteWidth != desc.ByteWidth)
+            {
+               copy->reset();
+               const D3D11_BUFFER_DESC new_desc = {.ByteWidth = desc.ByteWidth, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+               if (FAILED(native_device->CreateBuffer(&new_desc, nullptr, &*copy)))
+                  return false;
+            }
+            native_device_context->CopyResource(copy->get(), source.get());
+            return true;
+         };
+         gd.motion_vectors_rtv = mv_rtv;
+         gd.camera_motion_ready = mv_rtv != nullptr && copy_constants(2, std::addressof(gd.camera_view_copy)) && copy_constants(0, std::addressof(gd.camera_motion_copy));
          if (!has_projection)
             return DrawOrDispatchOverrideType::None;
          const SR::ViewProjectionCamera camera = SR::GetViewProjectionCamera(projection.data(), /*row_vectors*/ false);
@@ -1473,9 +2061,10 @@ public:
       if (original_shader_hashes.Contains(SHADER_HASH_SMAA_EDGE_DETECTION, reshade::api::shader_stage::pixel) || original_shader_hashes.Contains(SHADER_HASH_SMAA_BLEND_WEIGHT, reshade::api::shader_stage::pixel) ||
           original_shader_hashes.Contains(SHADER_HASH_SMAA_NEIGHBORHOOD_BLEND, reshade::api::shader_stage::pixel) || original_shader_hashes.Contains(SHADER_HASH_SMAA_RESOLVE, reshade::api::shader_stage::pixel))
       {
-         if (!gd.upscaled)
+         if (!gd.upscaled && !gd.smaa_drawn)
             return DrawOrDispatchOverrideType::None;
-         // The tonemap drew from the upscaler's output: its target (1_RGBA8_SRGB_B), which motion blur and postprocess read next, keeps it
+         // The tonemap drew from the upscaler's output, or Luma's SMAA ran on it: its target (1_RGBA8_SRGB_B), which motion blur and
+         // postprocess read next, keeps it
          ++g_frame_counters.smaa_skipped_draws;
          return DrawOrDispatchOverrideType::Skip;
       }
@@ -1483,30 +2072,157 @@ public:
       {
          ++g_frame_counters.tonemap_draws;
          device_data.has_drawn_main_post_processing = true;
-         if (!g_sr_active || original_draw_dispatch_func == nullptr)
+         gd.scene_srv.reset();
+         native_device_context->PSGetShaderResources(0, 1, &gd.scene_srv);
+         if (original_draw_dispatch_func == nullptr)
             return DrawOrDispatchOverrideType::None;
-         com_ptr<ID3D11ShaderResourceView> scene_srv;
-         native_device_context->PSGetShaderResources(0, 1, &scene_srv);
-         com_ptr<ID3D11ShaderResourceView> exposure_srv;
-         native_device_context->PSGetShaderResources(1, 1, &exposure_srv);
-         if (!DrawUpscaler(native_device, native_device_context, cmd_list_data, device_data, scene_srv.get(), exposure_srv.get()))
+         const auto draw_tonemap = [&]()
+         {
+            if (is_custom_pass)
+            {
+               SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
+               SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData);
+               updated_cbuffers = true;
+            }
+            (*original_draw_dispatch_func)();
+         };
+         // "upscaled": already, before the scene's post passes
+         bool drawn = false;
+         if (g_sr_active && !gd.upscaled)
+         {
+            const com_ptr<ID3D11ShaderResourceView> scene_srv = gd.scene_srv;
+            com_ptr<ID3D11ShaderResourceView> exposure_srv;
+            native_device_context->PSGetShaderResources(1, 1, &exposure_srv);
+            if (DrawUpscaler(native_device, native_device_context, cmd_list_data, device_data, scene_srv.get(), exposure_srv.get()))
+            {
+               ++g_frame_counters.sr_draws;
+               gd.upscaled = true;
+               // The tonemap reads the scene once, at t0: drawn here from the upscaler's output, then the engine's view goes back, as the
+               // engine may still count it bound
+               ID3D11ShaderResourceView* const sr_output_srv = gd.sr_output_srv.get();
+               native_device_context->PSSetShaderResources(0, 1, &sr_output_srv);
+               draw_tonemap();
+               ID3D11ShaderResourceView* const original_scene_srv = scene_srv.get();
+               native_device_context->PSSetShaderResources(0, 1, &original_scene_srv);
+               drawn = true;
+            }
+         }
+         // Luma's SMAA (never with an upscaler), or RCAS on the upscaler's output
+         const bool smaa = gd.smaa_active && !gd.upscaled;
+         if (!smaa && !(g_sr_active && g_rcas_sharpness > 0.f))
+            return drawn ? DrawOrDispatchOverrideType::Replaced : DrawOrDispatchOverrideType::None;
+         if (!drawn)
+         {
+            draw_tonemap();
+         }
+         DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
+         DrawStateStack<DrawStateStackType::Compute> compute_state;
+         graphics_state.Cache(native_device_context, device_data.uav_max_count);
+         compute_state.Cache(native_device_context, device_data.uav_max_count);
+         gd.smaa_drawn = RunPostTonemapAA(native_device, native_device_context, cmd_list_data, device_data, smaa);
+         compute_state.Restore(native_device_context);
+         graphics_state.Restore(native_device_context);
+         return DrawOrDispatchOverrideType::Replaced;
+      }
+      if (original_shader_hashes.Contains(SHADER_HASH_EXPOSURE_AVERAGE, reshade::api::shader_stage::pixel))
+      {
+         gd.previous_exposure_srv.reset();
+         native_device_context->PSGetShaderResources(1, 1, &gd.previous_exposure_srv);
+         return DrawOrDispatchOverrideType::None;
+      }
+      if (original_shader_hashes.Contains(shader_hashes_scene_post_first))
+      {
+         // The last frame's views: the scene, the same texture this frame (its size checked against this frame's motion vectors), and the
+         // last frame's exposure (this frame's metering comes after these passes)
+         if (!g_sr_active || !g_sr_before_post || gd.upscaled || !gd.scene_srv || !gd.previous_exposure_srv)
+            return DrawOrDispatchOverrideType::None;
+         com_ptr<ID3D11Resource> scene_resource;
+         gd.scene_srv->GetResource(&scene_resource);
+         com_ptr<ID3D11Resource> scene_rtv_resource;
+         if (gd.scene_rtv)
+         {
+            gd.scene_rtv->GetResource(&scene_rtv_resource);
+         }
+         if (scene_rtv_resource != scene_resource)
+         {
+            gd.scene_rtv.reset();
+            if (FAILED(native_device->CreateRenderTargetView(scene_resource.get(), nullptr, &gd.scene_rtv)))
+               return DrawOrDispatchOverrideType::None;
+         }
+         com_ptr<ID3D11VertexShader> copy_vs;
+         com_ptr<ID3D11PixelShader> copy_ps;
+         {
+            const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+            copy_vs = com_ptr<ID3D11VertexShader>(FindShader(device_data.native_vertex_shaders, CompileTimeStringHash("Copy VS")));
+            copy_ps = com_ptr<ID3D11PixelShader>(FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("Copy RGB Max 0 A Sat")));
+         }
+         // Checked before the upscaler draws: once it has, the tonemap mustn't draw it again
+         if (!copy_vs || !copy_ps || !DrawUpscaler(native_device, native_device_context, cmd_list_data, device_data, gd.scene_srv.get(), gd.previous_exposure_srv.get()))
             return DrawOrDispatchOverrideType::None;
          ++g_frame_counters.sr_draws;
+         ++g_frame_counters.sr_before_post_draws;
          gd.upscaled = true;
-         // The tonemap reads the scene once, at t0: drawn here from the upscaler's output, then the engine's view goes back, as the engine
-         // may still count it bound
-         ID3D11ShaderResourceView* const sr_output_srv = gd.sr_output_srv.get();
-         native_device_context->PSSetShaderResources(0, 1, &sr_output_srv);
-         if (is_custom_pass)
+         // Back into the scene (R11G11B10_FLOAT: no negatives), which every later pass reads
+         DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
+         graphics_state.Cache(native_device_context, device_data.uav_max_count);
+         const uint2 size = GetViewTextureSize(gd.scene_rtv.get());
+         DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs.get(), copy_ps.get(), gd.sr_output_srv.get(), gd.scene_rtv.get(), size.x, size.y);
+         graphics_state.Restore(native_device_context);
+         return DrawOrDispatchOverrideType::None;
+      }
+      if (original_shader_hashes.Contains(shader_hashes_camera_motion_ps) && original_draw_dispatch_func != nullptr && gd.camera_motion_ready)
+      {
+         com_ptr<ID3D11BlendState> blend_state;
+         native_device_context->OMGetBlendState(&blend_state, nullptr, nullptr);
+         D3D11_BLEND_DESC blend_desc = {};
+         if (blend_state)
          {
-            SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
-            SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData);
-            updated_cbuffers = true;
+            blend_state->GetDesc(&blend_desc);
          }
-         (*original_draw_dispatch_func)();
-         ID3D11ShaderResourceView* const original_scene_srv = scene_srv.get();
-         native_device_context->PSSetShaderResources(0, 1, &original_scene_srv);
-         return DrawOrDispatchOverrideType::Replaced;
+         const D3D11_RENDER_TARGET_BLEND_DESC& rt0_blend = blend_desc.RenderTarget[0];
+         const bool alpha_blended = rt0_blend.BlendEnable && rt0_blend.SrcBlend == D3D11_BLEND_SRC_ALPHA && rt0_blend.DestBlend == D3D11_BLEND_INV_SRC_ALPHA && rt0_blend.BlendOp == D3D11_BLEND_OP_ADD;
+         com_ptr<ID3D11RenderTargetView> rt0;
+         native_device_context->OMGetRenderTargets(1, &rt0, nullptr);
+         if ((!rt0_blend.BlendEnable || alpha_blended) && rt0 && GetViewTextureSize(rt0.get()) == GetViewTextureSize(gd.motion_vectors_rtv.get()))
+         {
+            ID3D11Buffer* const constants[] = {gd.camera_view_copy.get(), gd.camera_motion_copy.get(), gd.view_model_constants.get()};
+            static_assert(CAMERA_MOTION_COPY_CBUFFER_SLOT == CAMERA_VIEW_COPY_CBUFFER_SLOT + 1 && VIEW_MODEL_CBUFFER_SLOT == CAMERA_VIEW_COPY_CBUFFER_SLOT + 2);
+            native_device_context->PSSetConstantBuffers(CAMERA_VIEW_COPY_CBUFFER_SLOT, UINT(std::size(constants)), constants);
+            // With the motion vectors at their slot, whatever else is bound (the reactive draw binds its mask, then draws the replacement or
+            // its reactive patch, both writing the motion, and opaque water again with "reactive_constant_ps", which doesn't)
+            const std::function<void()> draw = [&]()
+            {
+               com_ptr<ID3D11PixelShader> pixel_shader;
+               native_device_context->PSGetShader(&pixel_shader, nullptr, nullptr);
+               com_ptr<ID3D11PixelShader> reactive_constant_shader;
+               {
+                  const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+                  reactive_constant_shader = com_ptr<ID3D11PixelShader>(FindShader(device_data.native_pixel_shaders, SHADER_HASH_REACTIVE_CONSTANT));
+               }
+               if (pixel_shader == reactive_constant_shader)
+               {
+                  (*original_draw_dispatch_func)();
+                  return;
+               }
+               com_ptr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+               com_ptr<ID3D11DepthStencilView> dsv;
+               native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &rtvs[0], &dsv);
+               ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+               std::ranges::transform(rtvs, targets, [](const auto& rtv)
+                  { return rtv.get(); });
+               targets[MOTION_VECTOR_SLOT] = gd.motion_vectors_rtv.get();
+               native_device_context->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets, dsv.get(), 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
+               (*original_draw_dispatch_func)();
+               targets[MOTION_VECTOR_SLOT] = rtvs[MOTION_VECTOR_SLOT].get();
+               native_device_context->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets, dsv.get(), 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
+            };
+            ++g_frame_counters.camera_motion_draws;
+            if (!original_shader_hashes.Contains(shader_hashes_reactive) || !DrawWithReactiveMask(native_device, native_device_context, cmd_list_data, device_data, original_shader_hashes.pixel_shaders[0], draw))
+            {
+               draw();
+            }
+            return DrawOrDispatchOverrideType::Replaced;
+         }
       }
       if (original_shader_hashes.Contains(shader_hashes_reactive))
       {
@@ -1565,6 +2281,14 @@ public:
       g_frame_counters = {};
 
       auto& gd = GetGameDeviceData(device_data);
+      // Without a camera pass this frame, the next frame's view model draws have no previous camera
+      if (g_last_frame_counters.camera_pass_draws == 0)
+      {
+         gd.eye = {};
+      }
+      gd.eye_updated = false;
+      gd.camera_motion_ready = false;
+      gd.motion_vectors_rtv.reset();
 #if DEVELOPMENT
       // The camera motion pass (1_RG16F_MV) runs only with the game's AA or motion blur on, or with DLAA/FSR
       com_ptr<ID3D11Texture2D> mv_texture;
@@ -1590,11 +2314,33 @@ public:
       gd.masks_ready = false;
       gd.motion_vectors.reset();
       gd.depth.reset();
+      gd.depth_srv.reset();
       gd.camera_vert_fov = 0.f;
       gd.upscaled = false;
+      gd.smaa_drawn = false;
       // DLAA / FSR: the history restarts after any frame the upscaler didn't draw (menus, loading, just picked); the selection is fixed
       // here for the next frame, whose view setup reads the jitter table written now
       g_sr_active = LatchSRFrame(device_data);
+      // Luma SMAA gives way to an upscaler. It needs the jitter table: the game's AA is forced on (the camera pass: the predication's
+      // depth, T2x's motion vectors), whose jitter only T2x keeps. T2x's phase is the next frame's (Core increments the index after this).
+      gd.smaa_active = g_smaa_enable && !g_sr_active && JitterTable::table != nullptr;
+      const bool t2x_was_active = gd.t2x_active;
+      gd.t2x_active = gd.smaa_active && g_smaa_t2x;
+      gd.t2x_phase = gd.t2x_frames.Phase(gd.t2x_active, cb_luma_global_settings.FrameIndex + 1);
+      if (t2x_was_active && !gd.t2x_active)
+      {
+         gd.t2x_frames.Release();
+         gd.motion_vectors_srv.reset();
+      }
+      // The SMAA chain's textures go once it hasn't run for a while (an upscaler, SMAA off, menus)
+      if (gd.smaa_gamma_input.texture && cb_luma_global_settings.FrameIndex - gd.smaa_frame > IDLE_RELEASE_FRAMES)
+      {
+         gd.smaa_gamma_input = {};
+         gd.rcas_input = {};
+         gd.smaa_output = {};
+         gd.smaa_predication = {};
+         gd.tonemap_target_srv.reset();
+      }
       float mip_lod_bias = 0.f;
       if (g_sr_active)
       {
@@ -1609,6 +2355,13 @@ public:
          JitterTable::Write(gd.jitter);
          MenuOptionAA::Force();
          mip_lod_bias = SR::GetMipLODBias(device_data.sr_type, device_data.output_resolution.y, device_data.output_resolution.y);
+      }
+      else if (gd.smaa_active)
+      {
+         // T2x: the two phase jitter (see "SMAAT2xFrames::JitterShift"); 1x and T2x's first frame: none
+         const float shift = (gd.t2x_phase >= 0 ? SMAAT2xFrames::JitterShift(gd.t2x_phase) : 0.f);
+         JitterTable::Write({shift, shift});
+         MenuOptionAA::Force();
       }
       else
       {
@@ -1635,7 +2388,7 @@ public:
       ImGui::PushTextWrapPos(0.f);
       ImGui::Text(
          "Luma for \"%s\" is developed by DristoforColumb and is open source and free.\n"
-         "It adds HDR and DLAA/FSR anti-aliasing.\n"
+         "It adds HDR, DLAA, FSR 3/4 or XeSS native anti-aliasing or Luma TAA, improves SMAA anti-aliasing (with T2x), plus 16x anisotropic filtering.\n"
          "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
          "Thanks to the Luma team and contributors.\n"
          "If you enjoy it, consider donating.",
@@ -1674,7 +2427,11 @@ public:
                   "\nReShade"
                   "\nImGui"
                   "\nRenoDX (HDR tonemap method)"
-                  "\nMacLeod-Boynton hue emulation (RenoDX)");
+                  "\nMacLeod-Boynton hue emulation (RenoDX)"
+                  "\nSMAA (Iryoku)"
+                  "\nAMD FidelityFX (RCAS + FSR)"
+                  "\nNVIDIA NGX (DLSS)"
+                  "\nIntel XeSS");
    }
 };
 
@@ -1736,6 +2493,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       JitterTable::Restore();
       EnableMotionBlurHook::Uninstall();
       RigidViewModelHook::Uninstall();
+      MorphHook::Uninstall();
       DeadIslandGame::UnregisterEvents();
    }
 
