@@ -3478,8 +3478,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
       // The game boots into exclusive fullscreen (display.ini "Fullscreen = true"); Core blocks FSE, this makes the window borderless instead.
       force_borderless = true;
-      // Per-monitor DPI aware, so the borderless window covers the whole display above 100% scaling instead of a DPI-scaled size
-      force_ignore_dpi = true;
       enable_samplers_upgrade = true; // For the upscaler's mip bias (see "OnPresent")
 
       swapchain_format_upgrade_type = TextureFormatUpgradesType::AllowedEnabled;

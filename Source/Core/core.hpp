@@ -628,7 +628,8 @@ namespace
       bool force_borderless = false;
       // Makes the game window of the size screen space size independently of the DPI. Some games would not be able to reach the current display resolution otherwise, as it'd be scaled by the DPI ratio (e.g. when setting the window to the same size as the display resolution, we want it to cover the whole display).
       // Note that this might not work if the game had already created a window when we hooked.
-      bool force_ignore_dpi = false;
+      // On by default for every mod (a no-op for games already DPI aware through their manifest); a game can opt out in "DllMain"/"OnInit".
+      bool force_ignore_dpi = true;
 
       //
       // Textures

@@ -1529,9 +1529,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       uint32_t mod_version = 1;
       Globals::SetGlobals(cleared_project_name, "Resident Evil 4 (2005) Luma mod", "", mod_version);
 
-      // The exe has no DPI awareness manifest: with display scaling Windows virtualizes the resolution the game sees
-      force_ignore_dpi = true;
-
       game = new ResidentEvil4();
 
       // The game asks for exclusive fullscreen, which the scRGB swapchain can't take. As in the other dgVoodoo mods, "force_borderless"

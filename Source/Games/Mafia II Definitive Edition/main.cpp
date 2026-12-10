@@ -333,7 +333,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       prevent_fullscreen_state = true;
       // Game uses DPI scale when reading the resolutions from Windows (meaning DPI affects them), the only way to play in the native borderless res is windowed mode, or start the game with DPI 1.0. Actually FSE doesn't seem affected by the issue, at least not with this flag on.
       force_borderless = true;
-      force_ignore_dpi = true;
 
       // Needed to force clear the swapchain on boot, otherwise alpha goes beyond 0-1 as it draws in an additive way
       force_create_swapchain_rtvs = true;

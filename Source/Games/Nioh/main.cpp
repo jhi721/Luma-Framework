@@ -460,7 +460,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       nable_indirect_texture_format_upgrades = true;
       enable_chain_indirect_texture_format_upgrades = ChainTextureFormatUpgradesType::DirectDependencies;
 #endif
-      force_ignore_dpi = true;
 
       enable_samplers_upgrade = true;
       force_upgrade_linear_samplers = true;

@@ -2000,9 +2000,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       // Needed for Super Resolution mips bias
       enable_samplers_upgrade = true;
 
-      // UE games scale the resolution by DPI, which is generally a bad thing for games
-      force_ignore_dpi = true;
-
       game = new UnrealEngine();
    }
    else if (ul_reason_for_call == DLL_PROCESS_DETACH)

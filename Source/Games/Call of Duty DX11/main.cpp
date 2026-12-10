@@ -3950,7 +3950,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       enable_samplers_upgrade = true;                                                   // SR
       prevent_fullscreen_state = false; // flag file
       force_borderless = false;
-      force_ignore_dpi         = true;                                                         // safety/compatibilitys
 
       GameIdentity::OnDllMain();
       CODs::OnDllMainAfterGameIdentity(GameIdentity::game);
