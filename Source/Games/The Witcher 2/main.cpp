@@ -118,9 +118,8 @@ static bool g_buffer_hooks_registered = false;
 static float g_sr_reactive_scale = 1.f;      // FSR reactive mask: the alpha blended draws' reactivity, scaled (AMD's default 1)
 static float g_sr_reactive_threshold = 0.5f; // Under it 0, over it 0.9 (AMD's 0.2; Mass Effect's 0.5); 0: the scaled reactivity, capped at 0.9
 static bool g_sr_reactive_enable = true;
-static bool g_sr_reactive_debug_view = false;
 static bool g_mv_enable = false;
-static bool g_mv_debug_view = false;
+static int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
 static bool g_mv_force_jitter = false;        // The projection jitter without an upscaler
 static bool g_mv_disable_jitter = false;      // No projection jitter under the upscaler (A/B of jitter-dependent artifacts)
 static bool g_mv_untransformed_static = true; // Draws without a tie-break transform take no other draw's previous frame (see "DrawWithMotionVectors")
@@ -2669,7 +2668,7 @@ public:
       Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"smaa_pred_tolerance", &g_smaa_pred_tolerance, 0.002f, 0.1f}, {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f},
          {"gtao_depth_scale", &g_gtao_depth_scale, 0.01f, 200.f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f}, {"gtao_history_weight", &g_gtao_history_weight, 0.f, 0.98f},
          {"gtvbao_final_value_power", &g_gtvbao_final_value_power, 0.3f, 4.5f}});
-      Mcp::RegisterInts({{"gtao_debug_view", &g_gtao_debug_view, 0, 4}});
+      Mcp::RegisterInts({{"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.input", tex_input),
          MCP_GAME_TEXTURE("smaa.pred_mask", tex_pred),
          MCP_GAME_TEXTURE("smaa.output", tex_smaa_out),
@@ -2677,9 +2676,9 @@ public:
          MCP_GAME_TEXTURE("gtao.output", tex_gtao_final),
          MCP_GAME_TEXTURE("gtao.history0", tex_gtao_history[0]),
          MCP_GAME_TEXTURE("gtao.history1", tex_gtao_history[1])});
-      Mcp::RegisterToggles({{"mv_enable", &g_mv_enable}, {"mv_debug_view", &g_mv_debug_view}, {"mv_force_jitter", &g_mv_force_jitter}, {"mv_disable_jitter", &g_mv_disable_jitter}, {"mv_untransformed_static", &g_mv_untransformed_static},
-         {"sr_reactive_enable", &g_sr_reactive_enable}, { "sr_reactive_debug_view",
-            &g_sr_reactive_debug_view }});
+      Mcp::RegisterToggles({{"mv_enable", &g_mv_enable}, {"mv_force_jitter", &g_mv_force_jitter}, {"mv_disable_jitter", &g_mv_disable_jitter}, {"mv_untransformed_static", &g_mv_untransformed_static},
+         { "sr_reactive_enable",
+            &g_sr_reactive_enable }});
       Mcp::RegisterValues({{"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}});
       Mcp::RegisterValues({{"render_scale", &g_render_scale, MIN_RENDER_SCALE, 1.f}});
       Mcp::RegisterToggles({{"mv_buffer_filter", &g_mv_buffer_filter}, {"mv_constants_pool", &g_mv_constants_pool}, {"bound_state_tracking", &g_bound_state_tracking}, {"bound_state_check", &g_bound_state_check}, { "perf_hook_timers",
@@ -3285,27 +3284,9 @@ public:
                                                              stats.other_maps, stats.bound_state_mismatches, stats.sr_draws, int(device_data.sr_type), game_device_data.mv_linear_depth != nullptr, stats.near_plane, stats.far_plane, stats.ended_by, refused)
                                                              .c_str());
       }
-      // "MV Debug View" / "FSR Reactive Mask Debug View": Core's debug draw of the target (motion vectors as absolute pixels)
       {
          const std::shared_lock lock(game_device_data.mv_mutex);
-         ID3D11Texture2D* const debug_texture = (g_mv_debug_view ? game_device_data.mv_texture.get() : (g_sr_reactive_debug_view ? game_device_data.mv_reactive.get() : nullptr));
-         if (debug_texture)
-         {
-            D3D11_TEXTURE2D_DESC desc;
-            debug_texture->GetDesc(&desc);
-            debug_draw_auto_clear_texture = false;
-            if (g_mv_debug_view)
-            {
-               debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace;
-            }
-            device_data.debug_draw_texture = debug_texture;
-            device_data.debug_draw_texture_format = desc.Format;
-            device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
-         }
-         else if (device_data.debug_draw_texture && (device_data.debug_draw_texture.get() == game_device_data.mv_texture.get() || device_data.debug_draw_texture.get() == game_device_data.mv_reactive.get()))
-         {
-            device_data.debug_draw_texture = nullptr;
-         }
+         UpdateMVDebugView(device_data, g_mv_debug_view, game_device_data.mv_texture.get(), true, {game_device_data.mv_reactive.get(), game_device_data.mv_transparency.get()});
       }
 #endif
 
@@ -3500,11 +3481,7 @@ public:
       {
          ImGui::SetTooltip("Draws the scene with the motion vector shaders without an upscaler: camera and object motion (each draw finds its own\nprevious frame vc4). The image must not change; the debug view is black with a static camera and lights up only\nwhat moves. ReShade.log: patched/refused shaders, \"[TW2 MV]\" counts every 300 frames. Not saved.");
       }
-      ImGui::Checkbox("MV Debug View", &g_mv_debug_view);
-      if (ImGui::IsItemHovered())
-      {
-         ImGui::SetTooltip("Shows the motion vector target (absolute value, in pixels) instead of the frame. Not saved.");
-      }
+      DrawMVDebugViewCombo(&g_mv_debug_view, {"Reactive Mask", "T&C Mask"});
       ImGui::Checkbox("MV Force Jitter", &g_mv_force_jitter);
       if (ImGui::IsItemHovered())
       {
@@ -3519,11 +3496,6 @@ public:
       if (ImGui::IsItemHovered())
       {
          ImGui::SetTooltip("FSR's reactive and transparency & composition masks from the alpha blended draws (smoke, glass, water, sparks). Not saved.");
-      }
-      ImGui::Checkbox("FSR Reactive Mask Debug View", &g_sr_reactive_debug_view);
-      if (ImGui::IsItemHovered())
-      {
-         ImGui::SetTooltip("Shows FSR's reactive mask instead of the frame. Not saved.");
       }
       ImGui::SliderFloat("FSR Reactive Scale", &g_sr_reactive_scale, 0.f, 4.f);
       if (ImGui::IsItemHovered())

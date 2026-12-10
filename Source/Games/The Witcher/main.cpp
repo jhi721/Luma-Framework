@@ -97,8 +97,8 @@ static constexpr uint32_t kScenePostHashes[] = {
 };
 
 #if DEVELOPMENT
-static bool g_mv_enable = false;       // Motion vectors without an upscaler
-static bool g_mv_debug_view = false;   // Core's debug draw of the motion vector target
+static bool g_mv_enable = false; // Motion vectors without an upscaler
+static int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
 static bool g_mv_force_jitter = false; // The projection jitter without an upscaler
 #else
 static constexpr bool g_mv_enable = false;
@@ -1229,8 +1229,12 @@ public:
    {
 #if DEVELOPMENT
       // For the MCP "luma_dev_values" tool
-      Mcp::RegisterToggles({{"mv_enable", &g_mv_enable}, {"mv_debug_view", &g_mv_debug_view}, {"mv_force_jitter", &g_mv_force_jitter}, {"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"smaa_predication", &g_smaa_predication}, { "smaa_pred_debug",
+      Mcp::RegisterToggles({{"mv_enable", &g_mv_enable}, {"mv_force_jitter", &g_mv_force_jitter}, {"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"smaa_predication", &g_smaa_predication}, { "smaa_pred_debug",
                                &g_smaa_pred_debug }});
+      Mcp::RegisterInts({{ "mv_debug_view",
+         &g_mv_debug_view,
+         MV_DEBUG_VIEW_OFF,
+         MV_DEBUG_VIEW_MOTION_VECTORS }});
       Mcp::RegisterValues({{"smaa_pred_tolerance", &g_smaa_pred_tolerance, 0.002f, 0.2f}, {"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("mv.velocity", mv_texture), MCP_GAME_TEXTURE("mv.depth", mv_device_depth)});
 #endif
@@ -1490,23 +1494,9 @@ public:
                                                              stats.camera, stats.near_plane, stats.far_plane, stats.ended_by, stats.scene_copies, stats.depth_copied, stats.rejected[0], stats.rejected[1], stats.rejected[2], stats.rejected[3], stats.rejected[4], stats.rejected[5], stats.rejected[6], stats.rejected[7], stats.rejected[8],
                                                              stats.rejected_format, stats.rejected_width, stats.rejected_height)
                                                              .c_str());
-      // "MV Debug View": Core's debug draw of the target, absolute values in pixels
       {
          const std::shared_lock lock(gd.mv_mutex);
-         if (g_mv_debug_view && gd.mv_texture)
-         {
-            D3D11_TEXTURE2D_DESC desc;
-            gd.mv_texture->GetDesc(&desc);
-            debug_draw_auto_clear_texture = false;
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace;
-            device_data.debug_draw_texture = gd.mv_texture.get();
-            device_data.debug_draw_texture_format = desc.Format;
-            device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
-         }
-         else if (device_data.debug_draw_texture && device_data.debug_draw_texture.get() == gd.mv_texture.get())
-         {
-            device_data.debug_draw_texture = nullptr;
-         }
+         UpdateMVDebugView(device_data, g_mv_debug_view, gd.mv_texture.get(), true);
       }
 #endif
    }
@@ -1567,7 +1557,7 @@ public:
       ImGui::SeparatorText("Motion Vectors");
       ImGui::Checkbox("MV Enable (without an upscaler)", &g_mv_enable);
       ImGui::Checkbox("MV Force Jitter", &g_mv_force_jitter);
-      ImGui::Checkbox("MV Debug View", &g_mv_debug_view);
+      DrawMVDebugViewCombo(&g_mv_debug_view);
       const auto& stats = GetGameDeviceData(device_data).mv_last_stats;
       ImGui::Text("MV draws %u (matched %u, camera only %u, other camera %u, uncopied %u, unknown registers %u), jitter draws %u", stats.motion_vector_draws, stats.matched, stats.camera_only, stats.other_camera, stats.uncopied, stats.unknown_registers, stats.jitter_draws);
       ImGui::Text("Ended by 0x%08X, camera %d, scene copies %u, depth copied %d, upscaler draws %u, SMAA %d (predication %d)", stats.ended_by, int(stats.camera), stats.scene_copies, int(stats.depth_copied), stats.sr_draws, int(stats.smaa), int(stats.smaa_predication));

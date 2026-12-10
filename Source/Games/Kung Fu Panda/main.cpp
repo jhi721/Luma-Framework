@@ -70,14 +70,13 @@ constexpr uint32_t ui_pixel_shaders[] = {0x16DF9853, 0x286636D9, 0xA1D2337D};
 static_assert(std::ranges::is_sorted(ui_pixel_shaders));
 
 #if DEVELOPMENT
-static bool g_mv_enable = false;       // Motion vectors without an upscaler
-static bool g_mv_debug_view = false;   // Core's debug draw of the motion vector target
+static bool g_mv_enable = false; // Motion vectors without an upscaler
+static int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
 static bool g_mv_force_jitter = false; // The projection jitter without an upscaler
 static bool g_sr_reactive_enable = true;
 // The additive draws' reactivity, scaled and capped at 0.9 (item sparkles write up to ~0.14: under a threshold they smeared)
 static float g_sr_reactive_scale = 2.f;
 static float g_sr_reactive_threshold = 0.5f; // The alpha blended draws': under it 0, over it 0.9 (Mass Effect 2007's and Mirror's Edge's)
-static bool g_sr_reactive_debug_view = false;
 // Predication from the scene depth, and its plane-deviation tolerance ("Luma_KFP_DepthEdges.hlsl")
 static bool g_smaa_predication = true;
 static float g_smaa_pred_tolerance = 0.02f;
@@ -1792,12 +1791,13 @@ public:
 
 #if DEVELOPMENT
       // For the MCP "luma_dev_values" tool
-      Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"smaa_predication", &g_smaa_predication}, {"mv_enable", &g_mv_enable}, {"mv_debug_view", &g_mv_debug_view},
-         {"mv_force_jitter", &g_mv_force_jitter}, {"sr_reactive_enable", &g_sr_reactive_enable}, {"sr_reactive_debug_view", &g_sr_reactive_debug_view},
+      Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"smaa_predication", &g_smaa_predication}, {"mv_enable", &g_mv_enable},
+         {"mv_force_jitter", &g_mv_force_jitter}, {"sr_reactive_enable", &g_sr_reactive_enable},
          {"msaa_resolve_enable", &g_msaa_resolve_enable}, { "msaa_coverage_enable",
             &g_msaa_coverage_enable }});
       Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"smaa_pred_tolerance", &g_smaa_pred_tolerance, 0.002f, 0.2f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f},
          {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}});
+      Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
       Mcp::RegisterCounters({{"res.native_w", &ExeFixes::native_width}, {"res.native_h", &ExeFixes::native_height}, {"res.patched", &ExeFixes::resolution_patched}, { "res.maps_patched",
                                 &ExeFixes::maps_patched }});
       Mcp::RegisterCounters({{"fps.step_us", &ExeFixes::FrameRate::step_us}, { "fps.clamped_steps",
@@ -1973,32 +1973,9 @@ public:
       SetTextureMipLodBias(nullptr, device_data, ((gd.sr_active && gd.mv_jitter_allowed) ? SR::GetMipLODBias(device_data.sr_type, device_data.output_resolution.y, device_data.output_resolution.y) : 0.f));
 #if DEVELOPMENT
       gd.mv.last_stats = std::exchange(gd.mv.stats, {});
-      // "MV Debug View": Core's debug draw of the target, absolute values in pixels
       {
          const std::shared_lock lock(gd.mv.mutex);
-         if (g_mv_debug_view && gd.mv.texture)
-         {
-            D3D11_TEXTURE2D_DESC desc = {};
-            gd.mv.texture->GetDesc(&desc);
-            debug_draw_auto_clear_texture = false;
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace;
-            device_data.debug_draw_texture = gd.mv.texture.get();
-            device_data.debug_draw_texture_format = desc.Format;
-            device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
-         }
-         else if (g_sr_reactive_debug_view && gd.mv.reactive)
-         {
-            debug_draw_auto_clear_texture = false;
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::RedOnly;
-            debug_draw_options &= ~((uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace);
-            device_data.debug_draw_texture = gd.mv.reactive.get();
-            device_data.debug_draw_texture_format = DXGI_FORMAT_R8_UNORM;
-            device_data.debug_draw_texture_size = {uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y), 1, 1};
-         }
-         else if (device_data.debug_draw_texture && (device_data.debug_draw_texture.get() == gd.mv.texture.get() || device_data.debug_draw_texture.get() == gd.mv.reactive.get()))
-         {
-            device_data.debug_draw_texture = nullptr;
-         }
+         UpdateMVDebugView(device_data, g_mv_debug_view, gd.mv.texture.get(), true, {gd.mv.reactive.get(), gd.mv.transparency.get()});
       }
 #endif
    }
@@ -2111,10 +2088,9 @@ public:
       {
          ImGui::SetTooltip("Draws the scene with the motion vector shaders without an upscaler. The image must not change; the debug view is\nblack with a static camera and lights up only what moves. Not saved.");
       }
-      ImGui::Checkbox("MV Debug View", &g_mv_debug_view);
+      DrawMVDebugViewCombo(&g_mv_debug_view, {"Reactive Mask", "T&C Mask"});
       ImGui::Checkbox("MV Force Jitter", &g_mv_force_jitter);
       ImGui::Checkbox("Reactive Mask", &g_sr_reactive_enable);
-      ImGui::Checkbox("Reactive Mask Debug View", &g_sr_reactive_debug_view);
 #endif
    }
 

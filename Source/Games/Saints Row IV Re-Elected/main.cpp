@@ -203,7 +203,7 @@ namespace
    // with patched shaders that also write an extra target, the vertex shader's second run reading the object's previous frame vc2 / vc3.
 #if DEVELOPMENT
    bool g_mv_enable = false;
-   int g_mv_debug_view = 0;          // Core's debug draw of 1 the motion vector target, 2 the reactive mask (see "OnPresent")
+   int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
    bool g_mv_force_jitter = false;   // The projection jitter without an upscaler
    bool g_mv_disable_jitter = false; // No projection jitter under the upscaler (A/B of jitter-dependent artifacts)
    // FSR's and Luma TAA's reactive and transparency & composition masks from the scene's blended forward draws (see
@@ -3078,7 +3078,7 @@ public:
          {"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"render_scale", &g_render_scale, min_render_scale, 1.f}, {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f},
          {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f}, {"gtao_thin_occluder_override", &g_gtao_thin_occluder_override, 0.f, 1.f},
          {"gtvbao_final_value_power", &g_gtvbao_final_value_power, 0.3f, 4.5f}});
-      Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, 0, 2}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"gtao_noise_per_frame", &g_gtao_noise_per_frame, 0, 2},
+      Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"gtao_noise_per_frame", &g_gtao_noise_per_frame, 0, 2},
          {"gtao_single_denoise", &g_gtao_single_denoise, 0, 2}, {"gtao_full_res", &g_gtao_full_res, 0, 2},
          { "perf_test",
             &Perf::g_test,
@@ -3494,46 +3494,9 @@ public:
                      reshade::log::message(reshade::log::level::info, std::format("[SR4 Perf] sweep mode=\"{}\" hook_timers={} windows={} gpu frame median={:.3f} ms (min/max {:.3f}/{:.3f}, {:+.3f} vs \"{}\") scene median={:.3f} ms sr median={:.3f} ms cpu hooks median={:.3f} ms/frame", perf_test_modes[mode].name, Perf::g_hook_timers, g_perf_sweep.results[mode].size(), g_perf_sweep.Median(mode, PERF_COLUMN_FRAME), min_frame, max_frame, g_perf_sweep.Median(mode, PERF_COLUMN_FRAME) - baseline, perf_test_modes[baseline_mode].name, g_perf_sweep.Median(mode, PERF_COLUMN_SCENE), g_perf_sweep.Median(mode, PERF_COLUMN_SR), g_perf_sweep.Median(mode, PERF_COLUMN_HOOKS)).c_str()); }); });
          game_device_data.perf_timestamps.Open(native_device, native_device_context.get());
       }
-      // "MV Debug View" through Core's debug draw: the motion vector target (absolute values in pixels), or the reactive mask
       {
          const std::shared_lock lock(game_device_data.mv_mutex);
-         ID3D11Texture2D* const mv_texture = game_device_data.mv.texture.get();
-         ID3D11Texture2D* const reactive_texture = game_device_data.mv_reactive.reactive.texture.get();
-         bool shown = false;
-         switch (g_mv_debug_view)
-         {
-         case 1:
-            if (mv_texture)
-            {
-               D3D11_TEXTURE2D_DESC desc;
-               mv_texture->GetDesc(&desc);
-               debug_draw_auto_clear_texture = false;
-               debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace;
-               device_data.debug_draw_texture = mv_texture;
-               device_data.debug_draw_texture_format = desc.Format;
-               device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
-               shown = true;
-            }
-            break;
-         case 2:
-            if (reactive_texture)
-            {
-               D3D11_TEXTURE2D_DESC desc;
-               reactive_texture->GetDesc(&desc);
-               debug_draw_auto_clear_texture = false;
-               debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::RedOnly;
-               debug_draw_options &= ~((uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace);
-               device_data.debug_draw_texture = reactive_texture;
-               device_data.debug_draw_texture_format = DXGI_FORMAT_R8_UNORM;
-               device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
-               shown = true;
-            }
-            break;
-         }
-         if (!shown && device_data.debug_draw_texture && (device_data.debug_draw_texture.get() == mv_texture || device_data.debug_draw_texture.get() == reactive_texture))
-         {
-            device_data.debug_draw_texture = nullptr;
-         }
+         UpdateMVDebugView(device_data, g_mv_debug_view, game_device_data.mv.texture.get(), true, {game_device_data.mv_reactive.reactive.texture.get(), game_device_data.mv_reactive.transparency.texture.get()});
       }
 
       g_msaa_resolves_last_frame = std::exchange(g_msaa_resolves_this_frame, 0);
@@ -3585,11 +3548,7 @@ public:
       {
          ImGui::SetTooltip("No projection jitter under the upscaler (it gets zero jitter): isolates artifacts that come from the jitter. Not saved.");
       }
-      ImGui::Combo("MV Debug View", &g_mv_debug_view, "Off\0Motion Vectors\0Reactive Mask\0");
-      if (ImGui::IsItemHovered())
-      {
-         ImGui::SetTooltip("Shows the motion vector target (absolute, in pixels) or the reactive mask through Core's debug draw.");
-      }
+      DrawMVDebugViewCombo(&g_mv_debug_view, {"Reactive Mask", "T&C Mask"});
       ImGui::Text("IR_Pixel_Steps overrides last frame: %u, sub-rect draws: %u", g_pixel_steps_overrides_last_frame, g_sub_rect_draws_last_frame);
       ImGui::Checkbox("Reactive Mask", &g_sr_reactive_enable);
       if (ImGui::IsItemHovered())

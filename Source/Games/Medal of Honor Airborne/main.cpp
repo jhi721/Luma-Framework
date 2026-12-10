@@ -95,8 +95,8 @@ static bool g_luma_bloom_enable = true;
 static float g_bloom_intensity = 1.f;
 
 #if DEVELOPMENT
-static bool g_mv_enable = false;       // Motion vectors without an upscaler
-static bool g_mv_debug_view = false;   // Core's debug draw of the motion vector target
+static bool g_mv_enable = false; // Motion vectors without an upscaler
+static int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
 static bool g_mv_force_jitter = false; // The projection jitter without an upscaler
 #else
 static constexpr bool g_mv_enable = false;
@@ -108,7 +108,6 @@ static constexpr float g_sr_reactive_scale = 1.f;
 static constexpr float g_sr_reactive_threshold = 0.5f;
 #if DEVELOPMENT
 static bool g_sr_reactive_enable = true;
-static bool g_sr_reactive_debug_view = false;
 #else
 static constexpr bool g_sr_reactive_enable = true;
 #endif
@@ -1087,8 +1086,9 @@ public:
    {
 #if DEVELOPMENT
       // For the MCP "luma_dev_values" tool
-      Mcp::RegisterToggles({{"hide_ui", &g_hide_ui}, {"mv_enable", &g_mv_enable}, {"mv_debug_view", &g_mv_debug_view}, {"mv_force_jitter", &g_mv_force_jitter}, {"sr_reactive_enable", &g_sr_reactive_enable}, {"sr_reactive_debug_view", &g_sr_reactive_debug_view}, { "dof_history_enable",
+      Mcp::RegisterToggles({{"hide_ui", &g_hide_ui}, {"mv_enable", &g_mv_enable}, {"mv_force_jitter", &g_mv_force_jitter}, {"sr_reactive_enable", &g_sr_reactive_enable}, { "dof_history_enable",
                                &g_dof_history_enable }});
+      Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("mv.velocity", mv.texture), MCP_GAME_TEXTURE("mv.depth", mv.device_depth), MCP_GAME_TEXTURE("sr.reactive", mv.reactive), MCP_GAME_TEXTURE("sr.transparency", mv.transparency)});
       Mcp::RegisterMirroredToggle("luma_bloom_enable", &g_luma_bloom_enable, &cb_luma_global_settings.GameSettings.LumaBloomEnable);
       Mcp::RegisterValues({{"bloom_intensity", &g_bloom_intensity, 0.f, 2.f}});
@@ -1676,32 +1676,9 @@ public:
       gd.mv.last_stats = std::exchange(gd.mv.stats, {});
       gd.last_motion_blur_replays = std::exchange(gd.motion_blur_replays, 0);
       gd.last_motion_blur_masked = std::exchange(gd.motion_blur_masked, 0);
-      // "MV Debug View": Core's debug draw of the target, absolute values in pixels
       {
          const std::shared_lock lock(gd.mv.mutex);
-         if (g_mv_debug_view && gd.mv.texture)
-         {
-            D3D11_TEXTURE2D_DESC desc = {};
-            gd.mv.texture->GetDesc(&desc);
-            debug_draw_auto_clear_texture = false;
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace;
-            device_data.debug_draw_texture = gd.mv.texture.get();
-            device_data.debug_draw_texture_format = desc.Format;
-            device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
-         }
-         else if (g_sr_reactive_debug_view && gd.mv.reactive)
-         {
-            debug_draw_auto_clear_texture = false;
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::RedOnly;
-            debug_draw_options &= ~((uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace);
-            device_data.debug_draw_texture = gd.mv.reactive.get();
-            device_data.debug_draw_texture_format = DXGI_FORMAT_R8_UNORM;
-            device_data.debug_draw_texture_size = {uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y), 1, 1};
-         }
-         else if (device_data.debug_draw_texture && (device_data.debug_draw_texture.get() == gd.mv.texture.get() || device_data.debug_draw_texture.get() == gd.mv.reactive.get()))
-         {
-            device_data.debug_draw_texture = nullptr;
-         }
+         UpdateMVDebugView(device_data, g_mv_debug_view, gd.mv.texture.get(), true, {gd.mv.reactive.get(), gd.mv.transparency.get()});
       }
 #endif
 
@@ -1911,9 +1888,8 @@ public:
       ImGui::SeparatorText("Motion Vectors (DLSS/FSR)");
       ImGui::Checkbox("MV Enable (without an upscaler)", &g_mv_enable);
       ImGui::Checkbox("MV Force Jitter", &g_mv_force_jitter);
-      ImGui::Checkbox("MV Debug View", &g_mv_debug_view);
+      DrawMVDebugViewCombo(&g_mv_debug_view, {"Reactive Mask", "T&C Mask"});
       ImGui::Checkbox("FSR Reactive Mask", &g_sr_reactive_enable);
-      ImGui::Checkbox("FSR Reactive Debug View", &g_sr_reactive_debug_view);
       ImGui::Checkbox("DoF History (DLSS/FSR)", &g_dof_history_enable);
    }
 #endif

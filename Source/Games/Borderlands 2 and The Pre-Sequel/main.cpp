@@ -105,8 +105,8 @@ static const ShaderHashesList kScenePostHashes = {.pixel_shaders = {
                                                   }};
 
 #if DEVELOPMENT
-static bool g_mv_enable = false;       // Motion vectors without an upscaler
-static bool g_mv_debug_view = false;   // Core's debug draw of the motion vector target
+static bool g_mv_enable = false; // Motion vectors without an upscaler
+static int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
 static bool g_mv_force_jitter = false; // The projection jitter without an upscaler
 static bool g_mv_match_objects = true; // Off: every motion vector draw takes the camera only path (object matching A/B)
 // One frame capture (Luma MCP "luma_trace_list") at the first upscaled frame with a near plane under 1 (the loading screen's spinning
@@ -124,7 +124,6 @@ static bool g_bound_state_check = false;   // The tracked states against the bou
 static bool g_sr_reactive_enable = true;
 static float g_sr_reactive_scale = 1.f;      // The alpha blended draws' reactivity, scaled (AMD's default 1)
 static float g_sr_reactive_threshold = 0.5f; // Under it 0, over it 0.9 (AMD's 0.2; Mass Effect 2007's 0.5: lower shakes static glows); 0: the scaled reactivity, capped at 0.9
-static bool g_sr_reactive_debug_view = false;
 static bool g_sr_tc_from_mask = false;       // The reactive mask as FSR's transparency & composition mask too, instead of the draws' own (OptiScaler does it)
 static bool g_sr_reactive_pass = true;       // Off: the mask still runs, FSR doesn't get it (isolation test)
 static bool g_sr_reactive_skip_fill = false; // The draws still write their mask, the fill doesn't pass it on (isolation test)
@@ -2013,7 +2012,7 @@ public:
       Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"smaa_predication", &g_smaa_predication}, {"smaa_pred_debug", &g_smaa_pred_debug}, {"smaa_pred_measure", &g_smaa_pred_measure},
          { "hide_ui",
             &g_hide_ui }});
-      Mcp::RegisterToggles({{"mv_enable", &g_mv_enable}, {"mv_debug_view", &g_mv_debug_view}, {"mv_force_jitter", &g_mv_force_jitter}, {"mv_match_objects", &g_mv_match_objects}, {"mv_buffer_filter", &g_mv_buffer_filter}, {"mv_constants_pool", &g_mv_constants_pool}, {"bound_state_tracking", &g_bound_state_tracking}, {"bound_state_check", &g_bound_state_check}, {"vc4_mirror", &g_vc4_mirror}, {"vc4_mirror_check", &g_vc4_mirror_check}, {"mv_trace_loading", &g_mv_trace_loading}, { "perf_hook_timers",
+      Mcp::RegisterToggles({{"mv_enable", &g_mv_enable}, {"mv_force_jitter", &g_mv_force_jitter}, {"mv_match_objects", &g_mv_match_objects}, {"mv_buffer_filter", &g_mv_buffer_filter}, {"mv_constants_pool", &g_mv_constants_pool}, {"bound_state_tracking", &g_bound_state_tracking}, {"bound_state_check", &g_bound_state_check}, {"vc4_mirror", &g_vc4_mirror}, {"vc4_mirror_check", &g_vc4_mirror_check}, {"mv_trace_loading", &g_mv_trace_loading}, { "perf_hook_timers",
                                &Perf::g_hook_timers }});
       // As the "Performance Test" combo: a mode cancels a running sweep; "perf_sweep" 1 starts the GPU "Sweep", 2 the "CPU Sweep", 0 stops it
       Mcp::RegisterInts({{"perf_test", &Perf::g_test, 0, int(std::size(perf_test_modes)) - 1, [](DeviceData& device_data, double value)
@@ -2022,11 +2021,7 @@ public:
                                ApplyPerfTestMode(device_data, int(value));
                                return std::string();
                             }},
-         { "perf_sweep",
-            &g_perf_sweep.running,
-            0,
-            int(std::size(perf_sweeps)),
-            [](DeviceData& device_data, double value)
+         {"perf_sweep", &g_perf_sweep.running, 0, int(std::size(perf_sweeps)), [](DeviceData& device_data, double value)
             {
                if (value == 0.0)
                {
@@ -2038,8 +2033,9 @@ public:
                   ApplyPerfTestMode(device_data, g_perf_sweep.Start(int(value) - 1));
                }
                return std::string();
-            } }});
-      Mcp::RegisterToggles({{"sr_reactive_enable", &g_sr_reactive_enable}, {"sr_reactive_debug_view", &g_sr_reactive_debug_view}, {"sr_tc_from_mask", &g_sr_tc_from_mask}, {"sr_reactive_pass", &g_sr_reactive_pass},
+            }},
+         {"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
+      Mcp::RegisterToggles({{"sr_reactive_enable", &g_sr_reactive_enable}, {"sr_tc_from_mask", &g_sr_tc_from_mask}, {"sr_reactive_pass", &g_sr_reactive_pass},
          {"sr_reactive_skip_fill", &g_sr_reactive_skip_fill}, { "sr_reactive_zero_test",
             &g_sr_reactive_zero_test }});
       Mcp::RegisterValues({{"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}});
@@ -3230,32 +3226,9 @@ public:
          }
          reshade::log::message(reshade::log::level::info, std::format("[BL2 MV] frame {}: {} mv ({} matched, {} camera only, {} other camera, {} uncopied), {} jitter, {} maps, {} updates, {} other maps, sr {} ({}), near {:.3f} far {:.0f}, ended by 0x{:08X} (scene slot {}, copy {}), refused {}, bound state mismatches {}, vc4 mirror {} (mismatches {}, in used rows {}, last at row {} of VS 0x{:08X}, unknown {})", cb_luma_global_settings.FrameIndex, stats.motion_vector_draws, stats.matched, stats.camera_only, stats.other_camera, stats.uncopied, stats.jitter_draws, stats.maps, stats.updates, stats.other_maps, stats.sr_draws, int(device_data.sr_type), stats.near_plane, stats.far_plane, stats.ended_by, stats.ended_by_scene_slot, gd.mv_scene_copy != nullptr, refused, stats.bound_state_mismatches, gd.vertex_constants ? "on" : "off", stats.vc4_mirror_mismatches, stats.vc4_mirror_used_mismatches, stats.vc4_mirror_mismatch_row, stats.vc4_mirror_mismatch_vs, stats.vc4_mirror_unknown).c_str());
       }
-      // "MV Debug View": Core's debug draw of the target, absolute values in pixels
       {
          const std::shared_lock lock(gd.mv_mutex);
-         if (g_mv_debug_view && gd.mv_texture)
-         {
-            D3D11_TEXTURE2D_DESC desc;
-            gd.mv_texture->GetDesc(&desc);
-            debug_draw_auto_clear_texture = false;
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace;
-            device_data.debug_draw_texture = gd.mv_texture.get();
-            device_data.debug_draw_texture_format = desc.Format;
-            device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
-         }
-         else if (g_sr_reactive_debug_view && gd.mv_reactive)
-         {
-            debug_draw_auto_clear_texture = false;
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::RedOnly;
-            debug_draw_options &= ~((uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace);
-            device_data.debug_draw_texture = gd.mv_reactive.get();
-            device_data.debug_draw_texture_format = DXGI_FORMAT_R8_UNORM;
-            device_data.debug_draw_texture_size = {uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y), 1, 1};
-         }
-         else if (device_data.debug_draw_texture && (device_data.debug_draw_texture.get() == gd.mv_texture.get() || device_data.debug_draw_texture.get() == gd.mv_reactive.get()))
-         {
-            device_data.debug_draw_texture = nullptr;
-         }
+         UpdateMVDebugView(device_data, g_mv_debug_view, gd.mv_texture.get(), true, {gd.mv_reactive.get(), gd.mv_transparency.get()});
       }
 #endif
    }
@@ -3332,7 +3305,7 @@ public:
       {
          ImGui::SetTooltip("Draws the scene with the motion vector shaders without an upscaler. The image must not change; the debug view is\nblack with a static camera and lights up only what moves. ReShade.log: patched/refused shaders. Not saved.");
       }
-      ImGui::Checkbox("MV Debug View", &g_mv_debug_view);
+      DrawMVDebugViewCombo(&g_mv_debug_view, {"Reactive Mask", "T&C Mask"});
       ImGui::Checkbox("FSR Reactive Mask", &g_sr_reactive_enable);
       if (ImGui::IsItemHovered())
       {
@@ -3344,7 +3317,6 @@ public:
       {
          ImGui::SetTooltip("Scaled reactivity under it is 0, over it 0.9 (AMD's binary mask; AMD 0.2, default 0.5: lower makes static glows shake). 0: the scaled reactivity itself.");
       }
-      ImGui::Checkbox("FSR Reactive Debug View", &g_sr_reactive_debug_view);
       ImGui::Checkbox("FSR T&C From Mask", &g_sr_tc_from_mask);
       if (ImGui::IsItemHovered())
       {

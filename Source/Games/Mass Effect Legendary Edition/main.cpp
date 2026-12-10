@@ -584,7 +584,7 @@ namespace ImmediateState
 // the vertex shader's second run reading the draw's previous frame b0 / b1 / b3.
 #if DEVELOPMENT
 static bool g_mv_enable = false;
-static bool g_mv_debug_view = false;
+static int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
 static bool g_mv_force_jitter = false;   // The projection jitter without an upscaler
 static bool g_mv_disable_jitter = false; // No projection jitter under the upscaler (A/B of jitter-dependent artifacts)
 static int g_sr_jitter_phases = 0;       // Halton phase count override (A/B of the period's flicker), 0 = the upscaler's
@@ -600,7 +600,6 @@ static bool g_sr_reactive_enable = true;
 // The additive draws' reactivity, scaled and capped at 0.9 (no threshold: faint glows under one smeared in Bayonetta)
 static float g_sr_reactive_scale = 2.f;
 static float g_sr_reactive_threshold = 0.6f; // The alpha blended draws': under it 0, over it 0.9 (over Mass Effect 2007's 0.5: ME1LE's window glass writes 0.5-0.55)
-static int g_sr_reactive_debug_view = 0;     // 1 the reactive mask, 2 transparency & composition, 3 what the draws wrote (x)
 #else
 static constexpr bool g_sr_reactive_enable = true;
 static constexpr float g_sr_reactive_scale = 2.f;
@@ -2908,7 +2907,7 @@ public:
       // For the MCP "luma_dev_values" tool
       Mcp::RegisterToggles({{"opt_shadow_state", &g_opt_shadow_state}, {"opt_shader_shadow", &g_opt_shader_shadow}, { "opt_jitter_bind_once",
                                &g_opt_jitter_bind_once }});
-      Mcp::RegisterToggles({{"post_at_output_size", &EngineScale::g_post_at_output_size}, {"mv_enable", &g_mv_enable}, {"mv_debug_view", &g_mv_debug_view}, {"mv_force_jitter", &g_mv_force_jitter},
+      Mcp::RegisterToggles({{"post_at_output_size", &EngineScale::g_post_at_output_size}, {"mv_enable", &g_mv_enable}, {"mv_force_jitter", &g_mv_force_jitter},
          {"mv_disable_jitter", &g_mv_disable_jitter}, {"mv_skip_fill", &g_mv_skip_fill}, {"mv_dump", &g_mv_dump}, {"mv_probe", &g_mv_probe}, {"mv_buffer_filter", &g_mv_buffer_filter},
          {"mv_constants_pool", &g_mv_constants_pool}, {"mv_read_sizes", &g_mv_read_sizes}, {"smaa_enable", &g_smaa_enable}, {"bloom_enable", &g_bloom_enable}, {"gtao_enable", &g_gtao_enable},
          {"gtvbao_enable", &g_gtvbao_enable}, {"sr_reactive_enable", &g_sr_reactive_enable}, {"hide_ui", &g_hide_ui}, {"input_layout_cache", &g_input_layout_cache}, { "perf_hook_timers",
@@ -2918,7 +2917,7 @@ public:
          {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtao_depth_scale", &g_gtao_depth_scale, 10.f, 200.f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 3.f},
          {"gtao_history_weight", &g_gtao_history_weight, 0.f, 0.98f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}});
       Mcp::RegisterInts({{"opt_shadow_check", &g_opt_shadow_check, 0, 1000}, {"sr_jitter_phases", &g_sr_jitter_phases, 0, 64}});
-      Mcp::RegisterInts({{"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"gtao_temporal", &g_gtao_temporal, 0, 2}, {"sr_reactive_debug_view", &g_sr_reactive_debug_view, 0, 3},
+      Mcp::RegisterInts({{"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"gtao_temporal", &g_gtao_temporal, 0, 2}, {"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 2},
          { "perf_test",
             &Perf::g_test,
             0,
@@ -4326,35 +4325,9 @@ public:
          gd.dump_textures[1].reset();
          reshade::log::message(reshade::log::level::info, "[MELE MV] dump written to Luma_MV_Dump");
       }
-      // "MV Debug View": Core's debug draw of the target, absolute values in pixels
       {
          const std::shared_lock lock(gd.mv_mutex);
-         if (g_mv_debug_view && gd.mv_texture)
-         {
-            D3D11_TEXTURE2D_DESC desc;
-            gd.mv_texture->GetDesc(&desc);
-            debug_draw_auto_clear_texture = false;
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace;
-            device_data.debug_draw_texture = gd.mv_texture.get();
-            device_data.debug_draw_texture_format = desc.Format;
-            device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
-         }
-         else if (ID3D11Texture2D* const mask = std::array{static_cast<ID3D11Texture2D*>(nullptr), gd.mv_reactive.get(), gd.mv_transparency.get(), gd.mv_reactive_target.get()}[g_sr_reactive_debug_view])
-         {
-            // "Reactive Mask Debug View": the red channel (the draws' mask: its x, the reactivity they wrote)
-            D3D11_TEXTURE2D_DESC desc;
-            mask->GetDesc(&desc);
-            debug_draw_auto_clear_texture = false;
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::RedOnly;
-            debug_draw_options &= ~((uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace);
-            device_data.debug_draw_texture = mask;
-            device_data.debug_draw_texture_format = desc.Format;
-            device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
-         }
-         else if (const ID3D11Resource* const drawn = device_data.debug_draw_texture.get(); drawn && (drawn == gd.mv_texture.get() || drawn == gd.mv_reactive.get() || drawn == gd.mv_transparency.get() || drawn == gd.mv_reactive_target.get()))
-         {
-            device_data.debug_draw_texture = nullptr;
-         }
+         UpdateMVDebugView(device_data, g_mv_debug_view, gd.mv_texture.get(), true, {gd.mv_reactive.get(), gd.mv_transparency.get(), gd.mv_reactive_target.get()});
       }
 #endif
 
@@ -4573,11 +4546,7 @@ public:
       {
          ImGui::SetTooltip("Writes this frame's motion vectors, depth and cameras to \"Luma_MV_Dump\" beside the executable (offline analysis).");
       }
-      ImGui::Checkbox("MV Debug View", &g_mv_debug_view);
-      if (ImGui::IsItemHovered())
-      {
-         ImGui::SetTooltip("Shows the motion vector target (absolute, in pixels) through Core's debug draw.");
-      }
+      DrawMVDebugViewCombo(&g_mv_debug_view, {"Reactive Mask", "T&C Mask", "Draws Mask"});
       ImGui::SeparatorText("Reactive mask");
       ImGui::Checkbox("Reactive Mask", &g_sr_reactive_enable);
       if (ImGui::IsItemHovered())
@@ -4593,11 +4562,6 @@ public:
       if (ImGui::IsItemHovered())
       {
          ImGui::SetTooltip("The alpha blended draws' alpha over which they are reactive (0.9). Not saved.");
-      }
-      ImGui::Combo("Reactive Mask Debug View", &g_sr_reactive_debug_view, "Off\0Reactive\0Transparency & Composition\0Draws Mask\0");
-      if (ImGui::IsItemHovered())
-      {
-         ImGui::SetTooltip("Shows a mask's red channel through Core's debug draw: what FSR / Luma TAA get, or the reactivity the draws wrote before the fill.\nOnly with FSR or Luma TAA (the masks are released otherwise). \"MV Debug View\" takes precedence. Not saved.");
       }
       ImGui::Text("Last frame: %u reactive draws", stats.reactive_draws);
       ImGui::Text("Last frame: %u motion vector draws (%u matched, %u camera only, %u other camera, %u uncopied), %u jitter draws, %u mirrored, %u view restarts", stats.motion_vector_draws, stats.matched, stats.camera_only, stats.other_camera, stats.uncopied, stats.jitter_draws, stats.mirrored, stats.view_restarts);

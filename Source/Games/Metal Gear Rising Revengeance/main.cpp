@@ -82,13 +82,12 @@ static bool g_msaa_coverage_enable = true;
 static bool g_smaa_predication = true;      // Off: plain SMAA ULTRA (the fallback without the prepass, e.g. at the title screen)
 static float g_smaa_pred_tolerance = 0.02f; // A fraction of view depth (TW2/Bayonetta's value)
 static bool g_smaa_pred_debug = false;      // The predication mask instead of the scene
-static bool g_mv_debug_view = false;        // Core's debug draw of the motion vector target
-static bool g_mv_enable = true;             // Off: the patched draws keep no object motion (camera motion only), for A/B
+static int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
+static bool g_mv_enable = true; // Off: the patched draws keep no object motion (camera motion only), for A/B
 static bool g_sr_reactive_enable = true;
 // The additive draws' reactivity, scaled and capped at 0.9; the alpha blended draws' threshold (Bayonetta's values)
 static float g_sr_reactive_scale = 2.f;
 static float g_sr_reactive_threshold = 0.5f;
-static bool g_sr_reactive_debug_view = false;
 #else
 constexpr int g_bloom_scale_override = 0;
 constexpr bool g_mv_enable = true;
@@ -1069,10 +1068,8 @@ public:
          {"luma_bloom_enable", &g_luma_bloom_enable},
          {"smaa_predication", &g_smaa_predication},
          {"smaa_pred_debug", &g_smaa_pred_debug},
-         {"mv_debug_view", &g_mv_debug_view},
          {"mv_enable", &g_mv_enable},
          {"sr_reactive_enable", &g_sr_reactive_enable},
-         {"sr_reactive_debug_view", &g_sr_reactive_debug_view},
       });
       Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}});
       Mcp::RegisterTextures({
@@ -1089,7 +1086,7 @@ public:
          MCP_GAME_TEXTURE("smaa.t2x_1", t2x_frames.textures[1]),
          MCP_GAME_TEXTURE("sr.output", sr_output_srv),
       });
-      Mcp::RegisterInts({{"bloom_scale_override", &g_bloom_scale_override, 0, 4}});
+      Mcp::RegisterInts({{"bloom_scale_override", &g_bloom_scale_override, 0, 4}, {"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
 #endif
       SetEvents(true);
    }
@@ -1459,12 +1456,6 @@ public:
       if (device_data.sr_type == SR::Type::None && device_data.release_sr_resources.exchange(false))
       {
          game_device_data.sr_output_srv.reset();
-#if DEVELOPMENT
-         if (device_data.debug_draw_texture && device_data.debug_draw_texture.get() == game_device_data.mv.texture.get())
-         {
-            device_data.debug_draw_texture = nullptr;
-         }
-#endif
          const std::unique_lock lock(game_device_data.mv.mutex);
          // The scene, its depth and the vc4 copies the object tables and the cameras hold (taken again at the next scene), so a resize
          // after None doesn't keep the old ones alive
@@ -1480,42 +1471,11 @@ public:
       // DLSS, XeSS or none picked: no reader of the masks (recreated when FSR or Luma TAA is picked again)
       if (!IsReactiveMaskUsed(device_data) && game_device_data.mv.reactive_target)
       {
-#if DEVELOPMENT
-         if (device_data.debug_draw_texture && device_data.debug_draw_texture.get() == game_device_data.mv.reactive.get())
-         {
-            device_data.debug_draw_texture = nullptr;
-         }
-#endif
          game_device_data.mv.ReleaseReactiveMasks();
       }
 #if DEVELOPMENT
-      // "MV Debug View": Core's debug draw of the target, absolute values in pixels. No lock: the motion vector draw creates the target
-      // on the immediate context, which presents too
-      ID3D11Texture2D* debug_texture = nullptr;
-      if (g_mv_debug_view && game_device_data.mv.texture)
-      {
-         debug_texture = game_device_data.mv.texture.get();
-         debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace;
-      }
-      else if (g_sr_reactive_debug_view && game_device_data.mv.reactive)
-      {
-         debug_texture = game_device_data.mv.reactive.get();
-         debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::RedOnly;
-         debug_draw_options &= ~((uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace);
-      }
-      if (debug_texture)
-      {
-         D3D11_TEXTURE2D_DESC desc;
-         debug_texture->GetDesc(&desc);
-         debug_draw_auto_clear_texture = false;
-         device_data.debug_draw_texture = debug_texture;
-         device_data.debug_draw_texture_format = desc.Format;
-         device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
-      }
-      else if (device_data.debug_draw_texture && (device_data.debug_draw_texture.get() == game_device_data.mv.texture.get() || device_data.debug_draw_texture.get() == game_device_data.mv.reactive.get()))
-      {
-         device_data.debug_draw_texture = nullptr;
-      }
+      // No lock: the motion vector draw creates the target on the immediate context, which presents too
+      UpdateMVDebugView(device_data, g_mv_debug_view, game_device_data.mv.texture.get(), true, {game_device_data.mv.reactive.get(), game_device_data.mv.transparency.get()});
 #endif
    }
 
@@ -1635,20 +1595,11 @@ public:
       {
          ImGui::SetTooltip("Off: the motion vector draws keep their own constants with last frame's camera (camera motion only), for A/B.");
       }
-      ImGui::Checkbox("MV Debug View", &g_mv_debug_view);
-      if (ImGui::IsItemHovered())
-      {
-         ImGui::SetTooltip("Shows the motion vectors' absolute value in pixels instead of the frame.");
-      }
+      DrawMVDebugViewCombo(&g_mv_debug_view, {"Reactive Mask", "T&C Mask"});
       ImGui::Checkbox("Reactive Mask", &g_sr_reactive_enable);
       if (ImGui::IsItemHovered())
       {
          ImGui::SetTooltip("FSR's and Luma TAA's reactive and transparency masks from the alpha blended draws.");
-      }
-      ImGui::Checkbox("Reactive Mask Debug View", &g_sr_reactive_debug_view);
-      if (ImGui::IsItemHovered())
-      {
-         ImGui::SetTooltip("Shows the reactive mask (red) instead of the frame.");
       }
    }
 #endif

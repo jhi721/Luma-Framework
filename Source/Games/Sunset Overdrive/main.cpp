@@ -182,7 +182,7 @@ static float g_sr_tc_scale = 4.f;
 static int g_gtao_debug_view = 0; // 0 off, 1 depth gradient, 2 normals, 3 AO x8, 4 edges
 // The motion vectors the velocity passes write for SR and SMAA T2x: 0 both passes', 1 the camera's only, 2 the objects' only, 3 none
 static int g_mv_mode = 0;
-static int g_mv_debug_view = 0;   // Core's debug draw of 1 the motion vectors, 2 the reactive mask, 3 the T&C mask (see "OnPresent")
+static int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
 static bool g_wind_motion = true; // The swaying G-buffer draws' wind motion in the motion vectors (see "DrawWithWindMotion")
 static uint32_t g_wind_motion_draws_last_frame = 0;
 static uint32_t g_wind_motion_deferred_draws_last_frame = 0; // Of those, recorded on a deferred context
@@ -496,7 +496,7 @@ public:
       Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtvbao_final_value_power", &g_gtvbao_final_value_power, 0.3f, 4.5f},
          {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f},
          {"sr_tc_scale", &g_sr_tc_scale, 0.f, 16.f}, {"gtao_history_weight", &g_gtao_history_weight, 0.f, 0.98f}});
-      Mcp::RegisterInts({{"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"mv_mode", &g_mv_mode, 0, 3}, {"mv_debug_view", &g_mv_debug_view, 0, 3}});
+      Mcp::RegisterInts({{"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"mv_mode", &g_mv_mode, 0, 3}, {"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
       Mcp::RegisterCounters({{"ssao.chain_ran", &g_ssao_chain_last_frame}, {"gtao.ran", &g_gtao_ran_last_frame}, {"sr.drawn", &g_sr_drawn_last_frame}, {"reactive.drawn", &g_reactive_drawn_last_frame},
          {"smaa.ran", &g_smaa_ran_last_frame}, {"smaa.t2x_resolved", &g_smaa_t2x_resolved_last_frame}, {"wind_motion.draws", &g_wind_motion_draws_last_frame}, {"gtao.history_used", &g_gtao_history_used_last_frame},
          { "wind_motion.deferred_draws",
@@ -1457,37 +1457,7 @@ public:
       g_smaa_t2x_resolved_last_frame = game_device_data.t2x_frames.frame == cb_luma_global_settings.FrameIndex;
       g_wind_motion_draws_last_frame = game_device_data.wind_motion_draws.exchange(0);
       g_wind_motion_deferred_draws_last_frame = game_device_data.wind_motion_deferred_draws.exchange(0);
-      // "MV Debug View" through Core's debug draw: the motion vectors (absolute, in pixels), the reactive mask or the T&C mask
-      {
-         ID3D11Texture2D* debug_texture = nullptr;
-         switch (g_mv_debug_view)
-         {
-         case 1:
-            debug_texture = game_device_data.motion_vectors.texture.get();
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::Abs;
-            debug_draw_options &= ~((uint32_t)DebugDrawTextureOptionsMask::RedOnly | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace);
-            break;
-         case 2:
-         case 3:
-            debug_texture = (g_mv_debug_view == 2 ? game_device_data.reactive_mask.texture.get() : game_device_data.tc_mask.texture.get());
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::RedOnly;
-            debug_draw_options &= ~((uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace);
-            break;
-         }
-         if (debug_texture)
-         {
-            D3D11_TEXTURE2D_DESC desc;
-            debug_texture->GetDesc(&desc);
-            debug_draw_auto_clear_texture = false;
-            device_data.debug_draw_texture = debug_texture;
-            device_data.debug_draw_texture_format = desc.Format;
-            device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
-         }
-         else if (device_data.debug_draw_texture && (device_data.debug_draw_texture.get() == game_device_data.motion_vectors.texture.get() || device_data.debug_draw_texture.get() == game_device_data.reactive_mask.texture.get() || device_data.debug_draw_texture.get() == game_device_data.tc_mask.texture.get()))
-         {
-            device_data.debug_draw_texture = nullptr;
-         }
-      }
+      UpdateMVDebugView(device_data, g_mv_debug_view, game_device_data.motion_vectors.texture.get(), false, {game_device_data.reactive_mask.texture.get(), game_device_data.tc_mask.texture.get()});
 #endif
       game_device_data.ssao_chain_ran_this_frame = false;
       game_device_data.gtao_tried_this_frame = false;
@@ -1697,11 +1667,7 @@ public:
       {
          ImGui::SetTooltip("Adds the wind's sway of foliage and other static instances, which the game's velocity passes miss. Not saved.");
       }
-      ImGui::Combo("MV Debug View", &g_mv_debug_view, "Off\0Motion Vectors\0Reactive Mask\0T&C Mask\0");
-      if (ImGui::IsItemHovered())
-      {
-         ImGui::SetTooltip("Shows the motion vectors (absolute, in pixels), the reactive mask or the T&C mask through Core's debug draw. Not saved.");
-      }
+      DrawMVDebugViewCombo(&g_mv_debug_view, {"Reactive Mask", "T&C Mask"});
 #endif
    }
 

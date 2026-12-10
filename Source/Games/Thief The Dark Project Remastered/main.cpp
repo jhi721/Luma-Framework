@@ -130,7 +130,7 @@ static bool g_mv_disable_jitter = false; // No projection jitter under the upsca
 static bool g_mv_force_jitter = false;   // The projection jitter without an upscaler
 static bool g_mv_alpha_enable = true;    // Alpha blended scene draws write their own motion vectors (else they keep what's behind them)
 static bool g_mv_log_matches = false;    // One-shot: logs one frame's model draws, their node transform and last frame's match
-static int g_mv_debug_view = 0;          // Core's debug draw of 1 the motion vector target, 2 the reactive mask (see "OnPresent")
+static int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
 static bool g_sr_reactive_enable = true; // FSR's and Luma TAA's masks from the blended scene draws
 // Scale of the blended draws' reactivity (AMD's default is 1). We use 2 because the torch flames are LDR particles (an RGBA8 texture,
 // color <= 1), whose additive reactivity x / (1 + x) stays under 0.5; scaled by 2, the 0.5 threshold catches them.
@@ -1913,7 +1913,7 @@ public:
       Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"smaa_pred_tolerance", &g_smaa_pred_tolerance, 0.002f, 0.2f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f},
          {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtvbao_final_value_power", &g_gtvbao_final_value_power, 0.3f, 4.5f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 10.f},
          {"gtao_thin_occluder_override", &g_gtao_thin_occluder_override, 0.f, 1.f}});
-      Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, 0, 2}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}});
+      Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.pred_mask", tex_pred), MCP_GAME_TEXTURE("smaa.rcas_input", tex_rcas_in), MCP_GAME_TEXTURE("smaa.output", tex_smaa_out), MCP_GAME_TEXTURE("smaa.t2x_frame0", t2x_frames[0].texture), MCP_GAME_TEXTURE("smaa.t2x_frame1", t2x_frames[1].texture), MCP_GAME_TEXTURE("scene.depth", scene_depth),
          MCP_GAME_TEXTURE("mv.velocity", mv_texture), MCP_GAME_TEXTURE("mv.reactive_target", mask_target), MCP_GAME_TEXTURE("mv.reactive", reactive_mask), MCP_GAME_TEXTURE("mv.transparency", transparency_mask),
          MCP_GAME_TEXTURE("sr.output", sr_output_srv), MCP_GAME_TEXTURE("gtao.depth_mips", gtao_depth_mips), MCP_GAME_TEXTURE("gtao.output", gtao_output), MCP_GAME_TEXTURE("gtao.normals", scene_normals)});
@@ -2363,31 +2363,7 @@ public:
          gd.mv_constants.TrimPool(gd.mv_active);
       }
 #if DEVELOPMENT
-      // "mv_debug_view" through Core's debug draw: the motion vector target (absolute values in pixels), or the reactive mask
-      ID3D11Texture2D* const debug_texture = (g_mv_debug_view == 1 ? gd.mv_texture.get() : (g_mv_debug_view == 2 ? gd.reactive_mask.get() : nullptr));
-      if (debug_texture)
-      {
-         D3D11_TEXTURE2D_DESC desc;
-         debug_texture->GetDesc(&desc);
-         debug_draw_auto_clear_texture = false;
-         if (g_mv_debug_view == 1)
-         {
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace;
-            debug_draw_options &= ~(uint32_t)DebugDrawTextureOptionsMask::RedOnly;
-         }
-         else
-         {
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::RedOnly;
-            debug_draw_options &= ~((uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace);
-         }
-         device_data.debug_draw_texture = debug_texture;
-         device_data.debug_draw_texture_format = desc.Format;
-         device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
-      }
-      else if (device_data.debug_draw_texture && (device_data.debug_draw_texture.get() == gd.mv_texture.get() || device_data.debug_draw_texture.get() == gd.reactive_mask.get()))
-      {
-         device_data.debug_draw_texture = nullptr;
-      }
+      UpdateMVDebugView(device_data, g_mv_debug_view, gd.mv_texture.get(), true, {gd.reactive_mask.get(), gd.transparency_mask.get()});
 #endif
       // SMAA's resources go once it stops running (turned off, or replaced by the upscaler), the RCAS input once sharpening is off
       const bool smaa_idle = cb_luma_global_settings.FrameIndex - gd.smaa_frame > IDLE_RELEASE_FRAMES;
@@ -2544,7 +2520,7 @@ public:
       {
          ImGui::SetTooltip("Draws the scene with the motion vector shaders without an upscaler. The image must not change; the debug view is\nblack with a static camera and lights up only what moves. ReShade.log: patched/refused shaders. Not saved.");
       }
-      ImGui::Combo("MV Debug View", &g_mv_debug_view, "Off\0Motion vectors\0Reactive mask\0");
+      DrawMVDebugViewCombo(&g_mv_debug_view, {"Reactive Mask", "T&C Mask"});
       ImGui::Checkbox("MV Force Jitter", &g_mv_force_jitter);
       ImGui::Checkbox("MV Disable Jitter", &g_mv_disable_jitter);
       ImGui::Checkbox("MV Alpha Blended", &g_mv_alpha_enable);

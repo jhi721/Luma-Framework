@@ -71,16 +71,15 @@ static constexpr uint32_t kUberPostHashes[] = {0xB030BAA6, 0xFE88487E};
 // patched shaders that also write an extra target, the vertex shader's second run reading the draw's previous frame b0 / b1 / b3.
 #if DEVELOPMENT
 static bool g_mv_enable = false;
-static bool g_mv_debug_view = false;
+static int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
 // FSR's and Luma TAA's reactive and transparency & composition masks from the scene's alpha blended draws (see
 // "MotionVectorPatch::PatchPixelShaderReactive")
 static bool g_sr_reactive_enable = true;
 static float g_sr_reactive_scale = 1.f;      // The alpha blended draws' reactivity, scaled (AMD's default 1)
 static float g_sr_reactive_threshold = 0.5f; // Under it 0, over it 0.9 (AMD's 0.2; Mass Effect 2007's 0.5: lower shakes static glows); 0: the scaled reactivity
-static bool g_sr_reactive_debug_view = false;
-static bool g_mv_force_jitter = false;   // The projection jitter without an upscaler
-static bool g_mv_disable_jitter = false; // No projection jitter under the upscaler (A/B of jitter-dependent artifacts)
-static bool g_mv_log_tiebreak = false;   // One-shot: the draws "PatchedDraws::CountTieBreakCollisions" counts, to ReShade.log
+static bool g_mv_force_jitter = false;       // The projection jitter without an upscaler
+static bool g_mv_disable_jitter = false;     // No projection jitter under the upscaler (A/B of jitter-dependent artifacts)
+static bool g_mv_log_tiebreak = false;       // One-shot: the draws "PatchedDraws::CountTieBreakCollisions" counts, to ReShade.log
 // A/B of the constant copies' CPU savings (see "PatchedDraws::ObjectConstants", synced at present, and "PatchedShader::read_sizes")
 static bool g_mv_buffer_filter = true;
 static bool g_mv_constants_pool = true;
@@ -164,7 +163,7 @@ static constexpr uint32_t idle_release_frames = 600;
 
 // User settings, persisted in the [Luma] config section (LoadConfigs) unless noted otherwise.
 static bool g_smaa_enable = true;
-static bool g_smaa_t2x = false; // SMAA T2x, on the motion vector draws' jitter and motion vectors. Off without SMAA, or with an upscaler
+static bool g_smaa_t2x = false;      // SMAA T2x, on the motion vector draws' jitter and motion vectors. Off without SMAA, or with an upscaler
 static float g_rcas_sharpness = 0.f; // RCAS on the SMAA or DLSS / FSR output; off by default: the ink outlines are clean and sharpening haloes them
 static bool g_hide_ui = false;       // Hides the game's HUD (skips its draws into the swapchain), for clean screenshots
 // SMAA predication on geometry. The signal is plane-deviation edge-ness built from the scene depth, not the depth
@@ -1752,19 +1751,19 @@ public:
    {
 #if DEVELOPMENT
       // For the MCP "luma_dev_values" tool
-      Mcp::RegisterToggles({{"mv_enable", &g_mv_enable}, {"mv_debug_view", &g_mv_debug_view}, {"mv_force_jitter", &g_mv_force_jitter}, {"mv_disable_jitter", &g_mv_disable_jitter}, {"mv_log_tiebreak", &g_mv_log_tiebreak},
+      Mcp::RegisterToggles({{"mv_enable", &g_mv_enable}, {"mv_force_jitter", &g_mv_force_jitter}, {"mv_disable_jitter", &g_mv_disable_jitter}, {"mv_log_tiebreak", &g_mv_log_tiebreak},
          {"mv_buffer_filter", &g_mv_buffer_filter}, {"mv_constants_pool", &g_mv_constants_pool}, {"mv_read_sizes", &g_mv_read_sizes},
          {"bound_state_tracking", &g_bound_state_tracking}, { "bound_state_check",
             &g_bound_state_check }});
       Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"smaa_predication", &g_smaa_predication}, {"smaa_pred_debug", &g_smaa_pred_debug}, {"smaa_pred_measure", &g_smaa_pred_measure},
          {"hide_ui", &g_hide_ui}, {"gtao_enable", &g_gtao_enable}, {"fix_movie_leak", &g_fix_movie_leak}, { "perf_hook_timers",
             &Perf::g_hook_timers }});
-      Mcp::RegisterToggles({{"gtvbao_enable", &g_gtvbao_enable}, {"sr_reactive_enable", &g_sr_reactive_enable}, { "sr_reactive_debug_view",
-                               &g_sr_reactive_debug_view }});
+      Mcp::RegisterToggles({{"gtvbao_enable", &g_gtvbao_enable}, { "sr_reactive_enable",
+                               &g_sr_reactive_enable }});
       Mcp::RegisterValues({{"gtvbao_final_value_power", &g_gtvbao_final_value_power, 0.3f, 4.5f}, {"gtao_history_weight", &g_gtao_history_weight, 0.f, 0.98f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}});
       Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"smaa_pred_tolerance", &g_smaa_pred_tolerance, 0.002f, 0.2f}, {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f},
          {"gtao_depth_scale", &g_gtao_depth_scale, 1.f, 200.f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f}});
-      Mcp::RegisterInts({{"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"gtao_temporal", &g_gtao_temporal, 0, 2},
+      Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"gtao_temporal", &g_gtao_temporal, 0, 2},
          { "perf_test",
             &Perf::g_test,
             0,
@@ -2696,32 +2695,9 @@ public:
       }
       gd.mv_stats.bound_state_mismatches += std::exchange(gd.bound_states.mismatches, 0);
       gd.mv_last_stats = std::exchange(gd.mv_stats, {});
-      // "MV Debug View": Core's debug draw of the target, absolute values in pixels
       {
          const std::shared_lock lock(gd.mv_mutex);
-         if (g_mv_debug_view && gd.mv_texture)
-         {
-            D3D11_TEXTURE2D_DESC desc = {};
-            gd.mv_texture->GetDesc(&desc);
-            debug_draw_auto_clear_texture = false;
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace;
-            device_data.debug_draw_texture = gd.mv_texture.get();
-            device_data.debug_draw_texture_format = desc.Format;
-            device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
-         }
-         else if (g_sr_reactive_debug_view && gd.mv_reactive)
-         {
-            debug_draw_auto_clear_texture = false;
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::RedOnly;
-            debug_draw_options &= ~((uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace);
-            device_data.debug_draw_texture = gd.mv_reactive.get();
-            device_data.debug_draw_texture_format = DXGI_FORMAT_R8_UNORM;
-            device_data.debug_draw_texture_size = {uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y), 1, 1};
-         }
-         else if (device_data.debug_draw_texture && (device_data.debug_draw_texture.get() == gd.mv_texture.get() || device_data.debug_draw_texture.get() == gd.mv_reactive.get()))
-         {
-            device_data.debug_draw_texture = nullptr;
-         }
+         UpdateMVDebugView(device_data, g_mv_debug_view, gd.mv_texture.get(), true, {gd.mv_reactive.get(), gd.mv_transparency.get()});
       }
 #endif
 
@@ -2871,9 +2847,7 @@ public:
       ImGui::Checkbox("MV Disable Jitter", &g_mv_disable_jitter);
       if (ImGui::IsItemHovered())
          ImGui::SetTooltip("No projection jitter under DLSS/FSR (the upscaler gets zero jitter): isolates artifacts that come from the jitter. Not saved.");
-      ImGui::Checkbox("MV Debug View", &g_mv_debug_view);
-      if (ImGui::IsItemHovered())
-         ImGui::SetTooltip("Shows the motion vector target (absolute, in pixels) through Core's debug draw.");
+      DrawMVDebugViewCombo(&g_mv_debug_view, {"Reactive Mask", "T&C Mask"});
       ImGui::Checkbox("Reactive Mask", &g_sr_reactive_enable);
       if (ImGui::IsItemHovered())
       {
@@ -2885,7 +2859,6 @@ public:
       {
          ImGui::SetTooltip("Scaled reactivity under it is 0, over it 0.9 (AMD's binary mask; AMD 0.2, default 0.5: lower makes static glows shake). 0: the scaled reactivity itself.");
       }
-      ImGui::Checkbox("Reactive Debug View", &g_sr_reactive_debug_view);
       ImGui::Text("Alpha blended draws with a mask: %u", stats.reactive_draws);
       ImGui::Text("Last frame: %u motion vector draws (%u matched, %u camera only, %u other camera, %u uncopied), %u jitter draws", stats.motion_vector_draws, stats.matched, stats.camera_only, stats.other_camera, stats.uncopied, stats.jitter_draws);
       ImGui::Text("Constant updates copied: %u, upscaler draws: %u, scene ended by 0x%08X", stats.updates, stats.sr_draws, stats.ended_by);

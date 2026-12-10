@@ -90,14 +90,13 @@ static bool g_gtvbao_enable = false;
 static bool g_hide_ui = false;
 #if DEVELOPMENT
 static bool g_smaa_predication = true;
-static int g_smaa_debug_view = 0;    // 0 off, 1 edges, 2 predication
-static int g_mv_source = 0;          // The fill's output: 0 full, 1 camera only, 2 object only, 3 zero
-static bool g_mv_debug_view = false; // Core's debug draw of the fill's output (in the game's TAA mode, also without T2x or the upscaler)
+static int g_smaa_debug_view = 0; // 0 off, 1 edges, 2 predication
+static int g_mv_source = 0;       // The fill's output: 0 full, 1 camera only, 2 object only, 3 zero
+static int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
 // FSR's and Luma TAA's masks (see "particle_pixel_shaders"), not saved, like the siblings'
 static bool g_sr_reactive_enable = true;
-static float g_sr_reactive_scale = 1.f;       // The particles' reactivity, scaled (AMD's default 1)
-static float g_sr_reactive_threshold = 0.5f;  // Under it 0, over it 0.9 (Saints Row's and Bayonetta's 0.5, FMSK-10); 0: the scaled reactivity
-static bool g_sr_reactive_debug_view = false; // Core's debug draw of the reactive mask
+static float g_sr_reactive_scale = 1.f;      // The particles' reactivity, scaled (AMD's default 1)
+static float g_sr_reactive_threshold = 0.5f; // Under it 0, over it 0.9 (Saints Row's and Bayonetta's 0.5, FMSK-10); 0: the scaled reactivity
 // XeGTAO's knobs, not saved. The powers are calibrated against the native SSAO, the rest is Saints Row: The Third
 // Remastered's (the same native SSAO).
 static float g_gtao_final_value_power = 1.5f;
@@ -107,7 +106,7 @@ static int g_gtao_debug_view = 0;          // 0 off, 1 depth gradient, 2 normals
 #else
 constexpr bool g_smaa_predication = true;
 constexpr int g_mv_source = 0;
-constexpr bool g_mv_debug_view = false;
+constexpr int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
 constexpr bool g_sr_reactive_enable = true;
 constexpr float g_sr_reactive_scale = 1.f;
 constexpr float g_sr_reactive_threshold = 0.5f;
@@ -1144,7 +1143,7 @@ class DarkSoulsRemastered final : public Game
          copy->second.complete = false;
       }
       const uint32_t globals_size = gd.resolve_globals_size;
-      if (globals_size != 0 && access == reshade::api::map_access::write_discard && offset == 0 && (latch.sr_active || latch.t2x_active || g_mv_debug_view))
+      if (globals_size != 0 && access == reshade::api::map_access::write_discard && offset == 0 && (latch.sr_active || latch.t2x_active || g_mv_debug_view == MV_DEBUG_VIEW_MOTION_VECTORS))
       {
          if (copy == copies.end())
          {
@@ -1217,7 +1216,7 @@ class DarkSoulsRemastered final : public Game
    {
       auto& gd = GetGameDeviceData(device_data);
       const DarkSoulsRemasteredGameDeviceData::FrameLatch latch = gd.frame_latch;
-      if (!latch.sr_active && !latch.t2x_active && !g_mv_debug_view)
+      if (!latch.sr_active && !latch.t2x_active && g_mv_debug_view != MV_DEBUG_VIEW_MOTION_VECTORS)
          return DrawOrDispatchOverrideType::None;
       const uint32_t frame_index = cb_luma_global_settings.FrameIndex;
 
@@ -1302,7 +1301,7 @@ class DarkSoulsRemastered final : public Game
       const bool can_redraw = original_draw_dispatch_func && *original_draw_dispatch_func;
       ID3D11PixelShader* const bypass_ps = ((measured && can_redraw) ? FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("DSR Resolve Bypass PS")) : nullptr);
       const bool bypass = (latch.sr_active || latch.t2x_active) && bypass_ps;
-      if (!bypass && !g_mv_debug_view)
+      if (!bypass && g_mv_debug_view != MV_DEBUG_VIEW_MOTION_VECTORS)
          return DrawOrDispatchOverrideType::None;
       const bool filled = FillMotionVectors(native_device, native_device_context, cmd_list_data, device_data, latch.sr_active, IsReactiveMaskUsed(device_data), jitter_ndc);
       com_ptr<ID3D11ShaderResourceView> game_scene_srv;
@@ -1525,12 +1524,12 @@ public:
 
 #if DEVELOPMENT
       // For the MCP "luma_dev_values" tool
-      Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"smaa_predication", &g_smaa_predication}, {"hide_ui", &g_hide_ui}, {"mv_debug_view", &g_mv_debug_view},
-         {"sr_reactive_enable", &g_sr_reactive_enable}, {"gtao_enable", &g_gtao_enable}, {"gtvbao_enable", &g_gtvbao_enable}, { "sr_reactive_debug_view",
-            &g_sr_reactive_debug_view }});
+      Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"smaa_predication", &g_smaa_predication}, {"hide_ui", &g_hide_ui},
+         {"sr_reactive_enable", &g_sr_reactive_enable}, {"gtao_enable", &g_gtao_enable}, { "gtvbao_enable",
+            &g_gtvbao_enable }});
       Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f},
          {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtvbao_final_value_power", &g_gtvbao_final_value_power, 0.3f, 4.5f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f}});
-      Mcp::RegisterInts({{"smaa_debug_view", &g_smaa_debug_view, 0, 2}, {"mv_debug", &g_mv_source, 0, 3}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}});
+      Mcp::RegisterInts({{"smaa_debug_view", &g_smaa_debug_view, 0, 2}, {"mv_debug", &g_mv_source, 0, 3}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.input", smaa_input_texture), MCP_GAME_TEXTURE("smaa.pred_mask", smaa_predication.texture), MCP_GAME_TEXTURE("smaa.output", smaa_output.texture),
          MCP_GAME_TEXTURE("mv.full", motion_vectors.texture), MCP_GAME_TEXTURE("scene.depth", scene_depth), MCP_GAME_TEXTURE("scene.color", scene_color), MCP_GAME_TEXTURE("mv.device_depth", device_depth.texture), MCP_GAME_TEXTURE("sr.exposure", sr_exposure.texture),
          MCP_GAME_TEXTURE("sr.reactive", reactive_mask.texture), MCP_GAME_TEXTURE("sr.transparency", transparency_mask.texture), MCP_GAME_TEXTURE("sr.draws_mask", draws_mask.texture),
@@ -1694,40 +1693,16 @@ public:
       gd.last_frame_ssao_chain_runs = gd.ssao_chain_runs.exchange(0);
       gd.last_frame_gtao_runs = gd.gtao_runs.exchange(0);
 
-      // Core's debug draw of the reactive mask (red) or, with "MV Debug View", the fill's motion vectors (absolute values in pixels)
       com_ptr<ID3D11Texture2D> motion_vectors;
       com_ptr<ID3D11Texture2D> reactive_mask;
+      com_ptr<ID3D11Texture2D> transparency_mask;
       {
          const std::shared_lock lock_scene(gd.scene_mutex);
          motion_vectors = gd.motion_vectors.texture;
          reactive_mask = gd.reactive_mask.texture;
+         transparency_mask = gd.transparency_mask.texture;
       }
-      ID3D11Texture2D* debug_texture = nullptr;
-      if (g_sr_reactive_debug_view && reactive_mask)
-      {
-         debug_texture = reactive_mask.get();
-         debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::RedOnly;
-         debug_draw_options &= ~((uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace);
-      }
-      else if (g_mv_debug_view && motion_vectors)
-      {
-         debug_texture = motion_vectors.get();
-         debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace;
-         debug_draw_options &= ~(uint32_t)DebugDrawTextureOptionsMask::RedOnly;
-      }
-      if (debug_texture)
-      {
-         D3D11_TEXTURE2D_DESC desc;
-         debug_texture->GetDesc(&desc);
-         debug_draw_auto_clear_texture = false;
-         device_data.debug_draw_texture = debug_texture;
-         device_data.debug_draw_texture_format = desc.Format;
-         device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
-      }
-      else if (device_data.debug_draw_texture && (device_data.debug_draw_texture.get() == motion_vectors.get() || device_data.debug_draw_texture.get() == reactive_mask.get()))
-      {
-         device_data.debug_draw_texture = nullptr;
-      }
+      UpdateMVDebugView(device_data, g_mv_debug_view, motion_vectors.get(), true, {reactive_mask.get(), transparency_mask.get()});
 #endif
    }
 
@@ -2116,11 +2091,7 @@ public:
 
 #if DEVELOPMENT
       ImGui::SeparatorText("Motion Vectors (DLSS/FSR/XeSS/Luma TAA)");
-      ImGui::Checkbox("MV Debug View", &g_mv_debug_view);
-      if (ImGui::IsItemHovered())
-      {
-         ImGui::SetTooltip("Shows the motion vectors' absolute value in pixels instead of the frame.");
-      }
+      DrawMVDebugViewCombo(&g_mv_debug_view, {"Reactive Mask", "T&C Mask"});
       ImGui::Combo("MV Source", &g_mv_source, "Full\0Camera Only\0Object Only\0None\0");
       if (ImGui::IsItemHovered())
       {
@@ -2133,11 +2104,6 @@ public:
       }
       ImGui::SliderFloat("Reactive Scale", &g_sr_reactive_scale, 0.f, 4.f, "%.2f");
       ImGui::SliderFloat("Reactive Threshold", &g_sr_reactive_threshold, 0.f, 1.f, "%.2f");
-      ImGui::Checkbox("Reactive Mask Debug View", &g_sr_reactive_debug_view);
-      if (ImGui::IsItemHovered())
-      {
-         ImGui::SetTooltip("Shows the reactive mask (red) instead of the frame, while FSR or Luma TAA runs. Not saved.");
-      }
       ImGui::TextDisabled("Reactive draws %u", GetGameDeviceData(device_data).last_frame_reactive_draws);
 #endif
    }

@@ -85,12 +85,11 @@ constexpr bool g_smaa_predication = true;
 constexpr float g_smaa_pred_tolerance = 0.02f;
 #endif
 #if DEVELOPMENT
-static bool g_mv_enable = false;     // Motion vectors without an upscaler
-static bool g_mv_debug_view = false; // Core's debug draw of the motion vector target
+static bool g_mv_enable = false; // Motion vectors without an upscaler
+static int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
 static bool g_sr_reactive_enable = true;
 static float g_sr_reactive_scale = 1.f;      // The alpha blended draws' reactivity, scaled (AMD's default 1)
 static float g_sr_reactive_threshold = 0.5f; // Under it 0, over it 0.9 (Dead Space's); 0: the scaled reactivity, capped at 0.9
-static bool g_sr_reactive_debug_view = false;
 // The cached bindings against the bound ones ("mv.bound_state_mismatches"), and the cached targets and patched shaders themselves
 // ("PatchedDraws::BoundStates::shadow_targets_and_shaders", off: an A/B of their CPU cost)
 static bool g_bound_state_check = false;
@@ -1103,10 +1102,11 @@ public:
 
 #if DEVELOPMENT
       Mcp::RegisterToggles({{"hide_ui", &g_hide_ui}, {"skip_brightness_quad", &g_skip_brightness_quad}, {"msaa_resolve_enable", &g_msaa_resolve_enable}, {"smaa_enable", &g_smaa_enable}, {"smaa_predication", &g_smaa_predication}, {"smaa_pred_debug", &g_smaa_pred_debug},
-         {"mv_enable", &g_mv_enable}, {"bound_state_check", &g_bound_state_check}, {"bound_state_shadow", &g_bound_state_shadow}, {"vertex_copy_batch", &g_vertex_copy_batch}, {"mv_previous_vertices", &g_mv_previous_vertices}, {"mv_debug_view", &g_mv_debug_view}, {"sr_reactive_enable", &g_sr_reactive_enable}, { "sr_reactive_debug_view",
-            &g_sr_reactive_debug_view }});
+         {"mv_enable", &g_mv_enable}, {"bound_state_check", &g_bound_state_check}, {"bound_state_shadow", &g_bound_state_shadow}, {"vertex_copy_batch", &g_vertex_copy_batch}, {"mv_previous_vertices", &g_mv_previous_vertices}, { "sr_reactive_enable",
+            &g_sr_reactive_enable }});
       Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"smaa_pred_tolerance", &g_smaa_pred_tolerance, 0.f, 0.2f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f},
          {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}});
+      Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("scene.snapshot", scene_srv), MCP_GAME_TEXTURE("smaa.depth", scene_depth_srv), MCP_GAME_TEXTURE("smaa.pred_mask", smaa_predication_srv),
          MCP_GAME_TEXTURE("mv.velocity", mv.texture), MCP_GAME_TEXTURE("mv.depth", mv.device_depth), MCP_GAME_TEXTURE("sr.reactive", mv.reactive),
          MCP_GAME_TEXTURE("sr.transparency", mv.transparency), MCP_GAME_TEXTURE("sr.draws_mask", mv.reactive_target), MCP_GAME_TEXTURE("sr.input", sr_input.srv),
@@ -1332,32 +1332,9 @@ public:
       game_device_data.mv.stats.bound_state_mismatches += std::exchange(game_device_data.mv.bound_states.mismatches, 0);
       game_device_data.mv.last_stats = std::exchange(game_device_data.mv.stats, {});
       game_device_data.last_camera_agreeing_draws = std::exchange(game_device_data.camera_agreeing_draws, 0);
-      // "MV Debug View": Core's debug draw of the target, absolute values in pixels
       {
          const std::shared_lock lock(game_device_data.mv.mutex);
-         if (g_mv_debug_view && game_device_data.mv.texture)
-         {
-            D3D11_TEXTURE2D_DESC desc = {};
-            game_device_data.mv.texture->GetDesc(&desc);
-            debug_draw_auto_clear_texture = false;
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace;
-            device_data.debug_draw_texture = game_device_data.mv.texture.get();
-            device_data.debug_draw_texture_format = desc.Format;
-            device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
-         }
-         else if (g_sr_reactive_debug_view && game_device_data.mv.reactive)
-         {
-            debug_draw_auto_clear_texture = false;
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::RedOnly;
-            debug_draw_options &= ~((uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace);
-            device_data.debug_draw_texture = game_device_data.mv.reactive.get();
-            device_data.debug_draw_texture_format = DXGI_FORMAT_R8_UNORM;
-            device_data.debug_draw_texture_size = {game_device_data.mv.scene_size.x, game_device_data.mv.scene_size.y, 1, 1};
-         }
-         else if (device_data.debug_draw_texture && (device_data.debug_draw_texture.get() == game_device_data.mv.texture.get() || device_data.debug_draw_texture.get() == game_device_data.mv.reactive.get()))
-         {
-            device_data.debug_draw_texture = nullptr;
-         }
+         UpdateMVDebugView(device_data, g_mv_debug_view, game_device_data.mv.texture.get(), true, {game_device_data.mv.reactive.get(), game_device_data.mv.transparency.get()});
       }
 #endif
    }
@@ -1480,9 +1457,8 @@ public:
       {
          ImGui::SetTooltip("Draws the scene with the motion vector shaders without an upscaler. The image must not change; the debug view is\nblack with a static camera and lights up only what moves. Not saved.");
       }
-      ImGui::Checkbox("MV Debug View", &g_mv_debug_view);
+      DrawMVDebugViewCombo(&g_mv_debug_view, {"Reactive Mask", "T&C Mask"});
       ImGui::Checkbox("Reactive Mask", &g_sr_reactive_enable);
-      ImGui::Checkbox("Reactive Mask Debug View", &g_sr_reactive_debug_view);
 #endif
    }
 

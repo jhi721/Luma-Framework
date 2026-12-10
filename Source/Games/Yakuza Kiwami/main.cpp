@@ -236,7 +236,7 @@ namespace
 
    PUBLISHING_CONSTEXPR bool g_dlaa_mip_bias = true;
 #if DEVELOPMENT
-   bool g_mv_debug_view = false;
+   int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
    constexpr const char* mv_debug_view_texture = "dlaa.motion_vectors"; // Registered with the dev MCP
 #endif
 
@@ -1250,13 +1250,13 @@ public:
             ImGui::End(); });
 #endif
 #if DEVELOPMENT
-      Mcp::RegisterToggles({{"hide_ui", &g_hide_ui}, {"smaa_enable", &g_smaa_enable}, {"smaa_predication", &g_smaa_predication}, {"smaa_t2x", &g_smaa_t2x}, {"dlaa_mip_bias", &g_dlaa_mip_bias}, {"object_motion_vectors", &g_object_motion_vectors}, {"mv_debug_view", &g_mv_debug_view},
+      Mcp::RegisterToggles({{"hide_ui", &g_hide_ui}, {"smaa_enable", &g_smaa_enable}, {"smaa_predication", &g_smaa_predication}, {"smaa_t2x", &g_smaa_t2x}, {"dlaa_mip_bias", &g_dlaa_mip_bias}, {"object_motion_vectors", &g_object_motion_vectors},
          {"object_mv.rigid", &g_object_mv_rigid}, {"luma_bloom_enable", &g_luma_bloom_enable}, {"gtao_enable", &g_gtao_enable}, { "gtvbao_enable",
             &g_gtvbao_enable }});
       Mcp::RegisterValues({{"object_mv.match_distance", &g_object_mv_match_distance, 0.f, 10.f}, {"object_mv.max_distance", &g_object_mv_max_distance, 0.f, 100.f}, {"object_mv.rigid_match_distance", &g_object_mv_rigid_match_distance, 0.f, 10.f},
          {"bloom_intensity", &g_bloom_intensity, 0.f, 2.f}, {"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f},
          {"gtao_history_weight", &g_gtao_history_weight, 0.f, 0.98f}});
-      Mcp::RegisterInts({{"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"gtao_temporal", &g_gtao_temporal, 0, 2}});
+      Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_MOTION_VECTORS}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"gtao_temporal", &g_gtao_temporal, 0, 2}});
       for (size_t i = 0; i < MV_COUNT; i++)
       {
          Mcp::RegisterCounter(object_motion_count_names[i], &object_motion_counts_frame[i]);
@@ -2678,9 +2678,10 @@ public:
          object_motion_counts_frame[i] = std::atomic_ref(object_motion_counts[i]).exchange(0, std::memory_order_relaxed);
       }
       // "MV Debug View": Core's debug draw of the merged motion vectors (UV deltas), absolute, in pixels
-      if (g_mv_debug_view)
+      if (g_mv_debug_view == MV_DEBUG_VIEW_MOTION_VECTORS)
       {
          debug_draw_options |= uint32_t(DebugDrawTextureOptionsMask::Abs) | uint32_t(DebugDrawTextureOptionsMask::UVToPixelSpace);
+         debug_draw_options &= ~uint32_t(DebugDrawTextureOptionsMask::RedOnly);
          debug_draw_registered_texture = mv_debug_view_texture;
       }
       else if (debug_draw_registered_texture == mv_debug_view_texture)
@@ -2857,11 +2858,7 @@ public:
       {
          ImGui::SetTooltip("Matches the rigid world's draws with last frame's on their world matrix: an unchanged one is static (camera motion), the\nothers moved. Not saved.");
       }
-      ImGui::Checkbox("MV Debug View", &g_mv_debug_view);
-      if (ImGui::IsItemHovered())
-      {
-         ImGui::SetTooltip("Shows DLAA's motion vectors (absolute, in pixels) through Core's debug draw.");
-      }
+      DrawMVDebugViewCombo(&g_mv_debug_view);
       ImGui::Text("Last frame: %u patched draws (%u matched, %u new, %u overflowed)", object_motion_counts_frame[MV_PATCHED], object_motion_counts_frame[MV_MATCHED], object_motion_counts_frame[MV_NEW], object_motion_counts_frame[MV_OVERFLOW]);
       ImGui::Text("Rigid draws: %u static, %u moving, %u new", object_motion_counts_frame[MV_RIGID_STATIC], object_motion_counts_frame[MV_RIGID_MOVING], object_motion_counts_frame[MV_RIGID_NEW]);
       std::string refused = "Refused:";

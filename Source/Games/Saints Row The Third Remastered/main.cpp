@@ -395,7 +395,7 @@ namespace
    bool sr_mvs_jittered = false;
    // The MVs SR gets: 0 the game's (object MVs, the camera elsewhere), 1 the camera everywhere, 2 object MVs only, 3 none (see "Luma_SRTTR_SRInputs.hlsl")
    int g_sr_mv_mode = 0;
-   int g_mv_debug_view = 0; // Core's debug draw of 1 the SR motion vectors, 2 the reactive mask (see "OnPresent")
+   int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
 #else
    constexpr bool sr_flip_jitter_x = false;
    constexpr bool sr_flip_jitter_y = false;
@@ -577,7 +577,7 @@ public:
          {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f}, {"gtao_history_weight", &g_gtao_history_weight, 0.f, 0.98f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f},
          {"rcas_sharpness", &cb_luma_global_settings.GameSettings.RCASSharpness, 0.f, 1.f}, {"hide_ui", &cb_luma_global_settings.GameSettings.HideGameplayUI, 0.f, 1.f}});
       Mcp::RegisterInts({{"smaa_debug_view", &g_smaa_debug_view, 0, 2}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"sr_mv_mode", &g_sr_mv_mode, 0, 3},
-         {"mv_debug_view", &g_mv_debug_view, 0, 2}});
+         {"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
       // The last complete frame's, but the T2x phase mismatches (since load)
       Mcp::RegisterCounters({{"ssao.chain_ran", &g_ssao_chain_last_frame}, {"gtao.ran", &g_gtao_ran_last_frame}, {"gtao.history_ran", &g_gtao_history_ran_last_frame}, {"gtao.history_restart", &g_gtao_history_restart_last_frame},
          {"gtao.history_object_motion", &g_gtao_history_object_motion_last_frame}, {"gtvbao.fast_noise", &g_gtvbao_fast_noise_last_frame}, {"taa.ran", &g_taa_ran_last_frame},
@@ -1555,38 +1555,7 @@ public:
       g_video_draws_last_frame = std::exchange(g_video_draws_this_frame, 0);
 #endif
 #if DEVELOPMENT
-      // "MV Debug View" through Core's debug draw: the SR motion vectors (absolute, already in pixels) or the reactive mask
-      {
-         ID3D11Texture2D* debug_texture = nullptr;
-         DXGI_FORMAT debug_format = DXGI_FORMAT_UNKNOWN;
-         switch (g_mv_debug_view)
-         {
-         case 1:
-            debug_texture = game_device_data.sr_motion_vectors.get();
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::Abs;
-            debug_draw_options &= ~((uint32_t)DebugDrawTextureOptionsMask::RedOnly | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace);
-            break;
-         case 2:
-            debug_texture = game_device_data.reactive_masks.reactive.texture.get();
-            debug_format = DXGI_FORMAT_R8_UNORM;
-            debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::RedOnly;
-            debug_draw_options &= ~((uint32_t)DebugDrawTextureOptionsMask::Abs | (uint32_t)DebugDrawTextureOptionsMask::UVToPixelSpace);
-            break;
-         }
-         if (debug_texture)
-         {
-            D3D11_TEXTURE2D_DESC desc;
-            debug_texture->GetDesc(&desc);
-            debug_draw_auto_clear_texture = false;
-            device_data.debug_draw_texture = debug_texture;
-            device_data.debug_draw_texture_format = (debug_format != DXGI_FORMAT_UNKNOWN ? debug_format : desc.Format);
-            device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
-         }
-         else if (device_data.debug_draw_texture && (device_data.debug_draw_texture.get() == game_device_data.sr_motion_vectors.get() || device_data.debug_draw_texture.get() == game_device_data.reactive_masks.reactive.texture.get()))
-         {
-            device_data.debug_draw_texture = nullptr;
-         }
-      }
+      UpdateMVDebugView(device_data, g_mv_debug_view, game_device_data.sr_motion_vectors.get(), false, {game_device_data.reactive_masks.reactive.texture.get(), game_device_data.reactive_masks.transparency.texture.get()});
 #endif
       game_device_data.ssao_chain_ran_this_frame = false;
       game_device_data.gtao_tried_this_frame = false;
@@ -1797,13 +1766,7 @@ public:
          ImGui::SetTooltip("The motion vectors SR (and SMAA T2x) get. Game: the object MVs where the game wrote them, the camera reprojection (cb10 matReprojection) elsewhere.\n"
                            "Camera Only: the camera reprojection everywhere. Objects Only: none on the static world. Zero: none. Not saved.");
       }
-      ImGui::Combo("MV Debug View", &g_mv_debug_view, "Off\0"
-                                                      "Motion Vectors\0"
-                                                      "Reactive Mask\0");
-      if (ImGui::IsItemHovered())
-      {
-         ImGui::SetTooltip("Shows the SR motion vectors (absolute, in pixels) or the reactive mask through Core's debug draw. Not saved.");
-      }
+      DrawMVDebugViewCombo(&g_mv_debug_view, {"Reactive Mask", "T&C Mask"});
       ImGui::Checkbox("Reactive Mask", &g_sr_reactive_enable);
       if (ImGui::IsItemHovered())
       {
