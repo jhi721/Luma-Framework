@@ -12,6 +12,8 @@
 // SMAA's area texture without its U-shape smoothing ("SMAA_AreaTex_SharpU.h"), paired with the morphological edge suppression of
 // "Luma_SMAA_impl.hlsl"
 #define SMAA_SMOOTH_U_SHAPES 0
+// The world skinned and morph VS' motion vector block spliced in at creation ("PatchShaderBytecodeSync", SkinnedMotionTable.h)
+#define LUMA_PATCH_BYTECODE_SYNC 1
 
 #include "..\..\Core\core.hpp"
 #include "..\..\Core\includes\patched_draws.h"
@@ -25,9 +27,8 @@
 #include "ViewModelHashes.h"
 #include "ViewModelRigidHashes.h"
 #include "CameraMotionHashes.h"
-#include "MorphHashes.h"
 #include "RigidWorldHashes.h"
-#include "SkinnedHashes.h"
+#include "SkinnedMotionTable.h"
 
 // One addon for Dead Island Definitive Edition (DeadIslandGame.exe) and Riptide Definitive Edition
 // (DeadIslandRiptideGame.exe): both ship the same Chrome Engine renderer code and postprocess shader hashes, so the
@@ -130,6 +131,40 @@ namespace
    constexpr uint32_t SHADER_HASH_SMAA_T2X_RESOLVE = CompileTimeStringHash("DI SMAA T2x Resolve PS");
    // The masks go after this many frames without a fill (DLSS, the masks off, no upscaler; MEM-11)
    constexpr uint32_t IDLE_RELEASE_FRAMES = 600;
+   // The game's half resolution HBAO: the HBAO PS and its dilation mask PS (half res), then blur X + upsample CS, all before blur Y +
+   // temporal CS, whose dispatch XeGTAO replaces ("RunXeGTAO"). They are skipped while XeGTAO replaced the last frame's blur Y.
+   const ShaderHashesList shader_hashes_hbao_skipped = {.pixel_shaders = {0xCF80857B, 0xC0B8A551}, .compute_shaders = {0x94DB2A66}};
+   constexpr uint32_t SHADER_HASH_HBAO_BLUR_Y = 0x2FAF27D1;
+   // XeGTAO's passes ("Luma_DI_XeGTAO.hlsl"); the two denoisers differ only by "XE_GTAO_FINAL_APPLY". GT-VBAO's main pass replaces
+   // XeGTAO's; under the AO history with 1 slice and Core's FAST noise.
+   constexpr uint32_t SHADER_HASH_GTAO_PREFILTER = CompileTimeStringHash("DI XeGTAO Prefilter Depths CS");
+   constexpr uint32_t SHADER_HASH_GTAO_MAIN = CompileTimeStringHash("DI XeGTAO Main Pass CS");
+   constexpr uint32_t SHADER_HASH_GTAO_DENOISE_1 = CompileTimeStringHash("DI XeGTAO Denoise Pass 1 CS");
+   constexpr uint32_t SHADER_HASH_GTAO_DENOISE_2 = CompileTimeStringHash("DI XeGTAO Denoise Pass 2 CS");
+   constexpr uint32_t SHADER_HASH_GTVBAO_MAIN = CompileTimeStringHash("DI GT-VBAO Main Pass CS");
+   constexpr uint32_t SHADER_HASH_GTVBAO_TEMPORAL_MAIN = CompileTimeStringHash("DI GT-VBAO Temporal Main Pass CS");
+   constexpr uint32_t SHADER_HASH_GTAO_TEMPORAL = CompileTimeStringHash("DI XeGTAO Temporal CS");
+   constexpr UINT GTAO_TEMPORAL_CBUFFER_SLOT = 10; // "LumaGTAOTemporal" (XeGTAOTemporal.hlsl), CS only
+
+   bool g_gtao_enable = true;
+   bool g_gtvbao_enable = false;
+   // Calibration knobs, development and test builds tune them (not persisted)
+#if DEVELOPMENT || TEST
+   float g_gtao_final_value_power = 0.7f;
+   float g_gtvbao_final_value_power = 0.35f;
+   float g_gtao_radius_override = 0.f; // > 0 overrides the shader's EFFECT_RADIUS (metres)
+   float g_gtao_history_weight = 0.9f; // The AO history's share while SR accumulates, 0 = no history
+#else
+   constexpr float g_gtao_final_value_power = 0.7f;
+   constexpr float g_gtvbao_final_value_power = 0.35f;
+   constexpr float g_gtao_radius_override = 0.f;
+   constexpr float g_gtao_history_weight = 0.9f;
+#endif
+#if DEVELOPMENT
+   int g_gtao_debug_view = 0; // 0 off, 1 depth gradient, 2 normals, 3 AO x8, 4 edges
+#else
+   constexpr int g_gtao_debug_view = 0;
+#endif
 
    bool g_smaa_enable = true;
    bool g_smaa_t2x = false;
@@ -222,6 +257,12 @@ namespace
       uint32_t morph_hook_calls = 0;
       uint32_t morph_previous_builds = 0;
       uint32_t morph_union_overflows = 0;
+      // XeGTAO runs at the blur Y dispatch; of those, with a blended AO history and without the G-buffer normals (derived from depth);
+      // the native HBAO passes skipped
+      uint32_t gtao_runs = 0;
+      uint32_t gtao_history_used = 0;
+      uint32_t gtao_normals_missing = 0;
+      uint32_t gtao_native_skips = 0;
    };
    FrameCounters g_frame_counters;
    FrameCounters g_last_frame_counters;
@@ -336,6 +377,33 @@ namespace
       SMAAT2xFrames t2x_frames;
       // The frame of the last run, for "IDLE_RELEASE_FRAMES"
       uint32_t smaa_frame = 0;
+
+      // XeGTAO scratch at the AO target's size: the R32F view depth pyramid (XE_GTAO_DEPTH_MIP_LEVELS), the R8G8 AO + edges ping-pong,
+      // the R16G16_FLOAT (AO, view Z) history ping-pong (created on the first frame SR accumulates), and views of the G-buffer normals
+      // and of the motion vectors, recreated when their texture changes
+      struct GTAOScratch
+      {
+         com_ptr<ID3D11Texture2D> depth_mips;
+         com_ptr<ID3D11ShaderResourceView> depth_mips_srv;
+         std::array<com_ptr<ID3D11UnorderedAccessView>, 5> depth_mip_uavs;
+         std::array<TextureViews, 2> working;
+         std::array<TextureViews, 2> history;
+         uint32_t history_index = 0;          // The one written last
+         uint32_t history_frame = UINT32_MAX; // FrameIndex of that write: the history restarts unless it was the previous frame
+         com_ptr<ID3D11Buffer> temporal_cb;   // "LumaGTAOTemporal" (b10)
+         com_ptr<ID3D11ShaderResourceView> normals_srv;
+         com_ptr<ID3D11ShaderResourceView> motion_vectors_srv;
+#if DEVELOPMENT
+         // The game's AO target (blur Y's u0) of the last run, for the MCP
+         com_ptr<ID3D11UnorderedAccessView> output_uav;
+#endif
+      } gtao_scratch;
+      uint32_t gtao_last_frame = 0; // FrameIndex of XeGTAO's last run, for "IDLE_RELEASE_FRAMES"
+      bool gtao_succeeded = false;  // On the last run: the native HBAO passes before blur Y are skipped while true
+      // FrameIndex whose skipped HBAO passes found the XeGTAO shaders still compiled (a reload may have unloaded them since blur Y)
+      uint32_t gtao_shaders_checked_frame = UINT32_MAX;
+      // This frame's G-buffer RT2 (1_RGB10A2_NRM, view space normals), captured from the first G-buffer draw, dropped at present
+      com_ptr<ID3D11Resource> gtao_normals;
 
       // The camera of the previous frame
       const std::array<float, 4>& PreviousEye() const
@@ -1286,6 +1354,15 @@ namespace
       }
    } // namespace MorphHook
 
+   // The world skinned and morph target VS (SkinnedMotionTable.h, census of gen_skinned_vs.py and gen_morph_vs.py): their motion vector
+   // pair recomputed relative to the camera by Luma_DI_MotionTemplates.hlsl, spliced before the stock return when the game creates them.
+   // Counted since load, for the luma MCP.
+   namespace SkinnedMotion
+   {
+      uint32_t patched = 0;
+      uint32_t refused = 0;
+   } // namespace SkinnedMotion
+
    // Includes/CameraRelative.hlsl "LumaViewModel" (b11)
    struct ViewModelConstants
    {
@@ -1438,7 +1515,219 @@ class DeadIslandGame final : public Game
       return true;
    }
 
+   // The XeGTAO passes are compiled. The caller holds "s_mutex_shader_objects".
+   static bool HasXeGTAOShaders(const DeviceData& device_data)
+   {
+      return HasShaders(device_data.native_compute_shaders, SHADER_HASH_GTAO_PREFILTER, SHADER_HASH_GTAO_MAIN, SHADER_HASH_GTAO_DENOISE_1, SHADER_HASH_GTAO_DENOISE_2);
+   }
+
+   // XeGTAO in place of the HBAO's blur Y dispatch (immediate context), on its bindings (Luma_DI_XeGTAO.hlsl): t1 the scene depth, b0 and
+   // b2 its camera constants (left bound), u0 the full-res AO target, written by the last denoise. Prefilter -> main pass (XeGTAO or
+   // GT-VBAO) -> AO history (SR only) -> denoise 1 (skipped after the history, GT-VBAO keeps it) -> denoise 2. Returns false, before any
+   // dispatch, when an input, a shader or the scratch is missing: the native blur Y then runs.
+   static bool RunXeGTAO(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data)
+   {
+      auto& gd = GetGameDeviceData(device_data);
+      // Held through the dispatches so a shader reload cannot release them mid-use
+      const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+      const auto& shaders = device_data.native_compute_shaders;
+      if (!HasXeGTAOShaders(device_data))
+         return false;
+
+      com_ptr<ID3D11UnorderedAccessView> target_uav;
+      native_device_context->CSGetUnorderedAccessViews(0, 1, &target_uav);
+      com_ptr<ID3D11ShaderResourceView> depth_srv;
+      native_device_context->CSGetShaderResources(1, 1, &depth_srv);
+      std::array<com_ptr<ID3D11Buffer>, 3> game_constants;
+      native_device_context->CSGetConstantBuffers(0, UINT(game_constants.size()), &game_constants[0]);
+      if (!target_uav || !depth_srv || !game_constants[0] || !game_constants[2])
+         return false;
+      D3D11_UNORDERED_ACCESS_VIEW_DESC target_desc;
+      target_uav->GetDesc(&target_desc);
+      const uint2 size = GetViewTextureSize(target_uav.get());
+      // The shader's output type is float2 (see "XE_GTAO_FINAL_OUTPUT_TYPE")
+      if (target_desc.Format != DXGI_FORMAT_R16G16_FLOAT || target_desc.ViewDimension != D3D11_UAV_DIMENSION_TEXTURE2D || size.x == 0 || size.y == 0 || GetViewTextureSize(depth_srv.get()) != size)
+         return false;
+
+      auto& scratch = gd.gtao_scratch;
+      if (GetViewTextureSize(scratch.depth_mips_srv.get()) != size)
+      {
+         scratch = {};
+         const D3D11_TEXTURE2D_DESC desc = {.Width = size.x, .Height = size.y, .MipLevels = UINT(scratch.depth_mip_uavs.size()), .ArraySize = 1, .Format = DXGI_FORMAT_R32_FLOAT, .SampleDesc = {.Count = 1}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS};
+         bool created = SUCCEEDED(native_device->CreateTexture2D(&desc, nullptr, &scratch.depth_mips)) && SUCCEEDED(native_device->CreateShaderResourceView(scratch.depth_mips.get(), nullptr, &scratch.depth_mips_srv));
+         for (UINT mip = 0; created && mip < desc.MipLevels; mip++)
+         {
+            const D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc = {.Format = desc.Format, .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D, .Texture2D = {.MipSlice = mip}};
+            created = SUCCEEDED(native_device->CreateUnorderedAccessView(scratch.depth_mips.get(), &uav_desc, &scratch.depth_mip_uavs[mip]));
+         }
+         for (TextureViews& working : scratch.working)
+         {
+            created = created && EnsureTextureViews(native_device, size, DXGI_FORMAT_R8G8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, &working);
+         }
+         if (!created)
+         {
+            scratch = {};
+            return false;
+         }
+      }
+      const uint32_t frame_index = cb_luma_global_settings.FrameIndex;
+      gd.gtao_last_frame = frame_index; // In use, even if this run fails below
+#if DEVELOPMENT
+      scratch.output_uav = target_uav;
+#endif
+
+      // "srv" on "resource" (its texture may be typeless) at the AO's size, recreated when the resource changes
+      const auto ensure_srv = [&](ID3D11Resource* resource, DXGI_FORMAT format, com_ptr<ID3D11ShaderResourceView>* srv)
+      {
+         if (resource == nullptr)
+            return false;
+         com_ptr<ID3D11Resource> views_resource;
+         if (*srv)
+         {
+            (*srv)->GetResource(&views_resource);
+         }
+         if (views_resource.get() != resource)
+         {
+            srv->reset();
+            const CD3D11_SHADER_RESOURCE_VIEW_DESC srv_desc(D3D11_SRV_DIMENSION_TEXTURE2D, format);
+            if (FAILED(native_device->CreateShaderResourceView(resource, &srv_desc, &*srv)))
+               return false;
+         }
+         return GetViewTextureSize(srv->get()) == size;
+      };
+      // The G-buffer normals, else the shader derives them from depth (a null view loads 0)
+      const bool has_normals = ensure_srv(gd.gtao_normals.get(), DXGI_FORMAT_R10G10B10A2_UNORM, std::addressof(scratch.normals_srv));
+      g_frame_counters.gtao_normals_missing += (has_normals ? 0 : 1);
+      ID3D11ShaderResourceView* const normals_srv = (has_normals ? scratch.normals_srv.get() : nullptr);
+
+      // The AO history while SR accumulates (the noise cycles only then), with this frame's motion vectors (1_RG16F_MV, drawn by the
+      // camera motion pass before this dispatch, else none this frame) at the AO's size
+      constexpr UINT history_bind_flags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+      const bool history_wanted = g_sr_active && g_gtao_history_weight > 0.f;
+      if (!history_wanted)
+      {
+         scratch.history = {};
+      }
+      const bool temporal = history_wanted && HasShaders(shaders, SHADER_HASH_GTAO_TEMPORAL) && ensure_srv(gd.motion_vectors.get(), DXGI_FORMAT_R16G16_FLOAT, std::addressof(scratch.motion_vectors_srv)) &&
+                            EnsureTextureViews(native_device, size, DXGI_FORMAT_R16G16_FLOAT, history_bind_flags, &scratch.history[0]) && EnsureTextureViews(native_device, size, DXGI_FORMAT_R16G16_FLOAT, history_bind_flags, &scratch.history[1]);
+      const bool history_valid = temporal && scratch.history_frame + 1 == frame_index && !device_data.force_reset_sr;
+      if (temporal)
+      {
+         // "LumaGTAOTemporal": the shader reads only HistoryWeightRT, the camera comes from b0 and b2 (see "XE_GTAO_TEMPORAL_PREVIOUS_VIEW_Z")
+         std::array<float, 20> temporal_constants = {};
+         temporal_constants[18] = (history_valid ? g_gtao_history_weight : 0.f);
+         if (!PatchedDraws::WriteDynamicConstants(native_device, native_device_context, std::addressof(scratch.temporal_cb), temporal_constants.data(), sizeof(temporal_constants)))
+            return false;
+      }
+      // GT-VBAO falls back to XeGTAO's main pass when its shader is missing; under the history, its 1 slice variant with the FAST noise
+      const bool gtvbao = g_gtvbao_enable && HasShaders(shaders, SHADER_HASH_GTVBAO_MAIN);
+      ID3D11ShaderResourceView* fast_noise = nullptr;
+      if (const auto it = device_data.managed_resources.shader_resource_views.find("FAST Noise"_h); gtvbao && temporal && HasShaders(shaders, SHADER_HASH_GTVBAO_TEMPORAL_MAIN) && it != device_data.managed_resources.shader_resource_views.end())
+      {
+         fast_noise = it->second.get();
+      }
+      const uint32_t main_pass = (gtvbao ? (fast_noise ? SHADER_HASH_GTVBAO_TEMPORAL_MAIN : SHADER_HASH_GTVBAO_MAIN) : SHADER_HASH_GTAO_MAIN);
+
+      DrawStateStack<DrawStateStackType::Compute> compute_state;
+      compute_state.Cache(native_device_context, device_data.uav_max_count);
+      // An input still bound as a graphics target (the camera motion pass's motion vectors, the G-buffer's normals) would read as null
+      com_ptr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+      native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &rtvs[0], nullptr);
+      bool inputs_bound_as_targets = false;
+      for (const com_ptr<ID3D11RenderTargetView>& rtv : rtvs)
+      {
+         com_ptr<ID3D11Resource> resource;
+         if (rtv)
+         {
+            rtv->GetResource(&resource);
+         }
+         inputs_bound_as_targets = inputs_bound_as_targets || (resource && (resource == gd.motion_vectors || resource == gd.gtao_normals));
+      }
+      DrawStateStack<DrawStateStackType::SimpleGraphics> graphics_state;
+      if (inputs_bound_as_targets)
+      {
+         graphics_state.Cache(native_device_context, device_data.uav_max_count);
+         native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
+      }
+
+      // The noise pattern cycles only when SR accumulates (DLAA, FSR, XeSS, Luma TAA), otherwise it would boil
+      const uint32_t noise_index = (g_sr_active ? (frame_index % 64) : 0);
+      SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::compute, LumaConstantBufferType::LumaSettings);
+      SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::compute, LumaConstantBufferType::LumaData, noise_index, uint32_t(g_gtao_debug_view), (gtvbao ? g_gtvbao_final_value_power : g_gtao_final_value_power), g_gtao_radius_override);
+      ID3D11SamplerState* const point_sampler = device_data.sampler_state_point.get();
+      native_device_context->CSSetSamplers(0, 1, &point_sampler);
+
+      // Each pass binds its destination UAVs before its source SRVs: D3D11 otherwise nulls an SRV that still aliases the previous pass's
+      // bound UAV (u0, the game's target, is unbound after the last pass; the restore below binds it back as the game had it)
+      ID3D11ShaderResourceView* const null_srvs[5] = {};
+      ID3D11UnorderedAccessView* const null_uavs[5] = {};
+      const auto pass = [&](uint32_t shader_hash, std::initializer_list<ID3D11UnorderedAccessView*> pass_uavs, std::initializer_list<ID3D11ShaderResourceView*> pass_srvs, UINT groups_x, UINT groups_y)
+      {
+         native_device_context->CSSetShaderResources(0, ARRAYSIZE(null_srvs), null_srvs);
+         native_device_context->CSSetUnorderedAccessViews(0, UINT(pass_uavs.size()), pass_uavs.begin(), nullptr);
+         native_device_context->CSSetShaderResources(0, UINT(pass_srvs.size()), pass_srvs.begin());
+         native_device_context->CSSetShader(shaders.at(shader_hash).get(), nullptr, 0);
+         native_device_context->Dispatch(groups_x, groups_y, 1);
+         native_device_context->CSSetUnorderedAccessViews(0, UINT(pass_uavs.size()), null_uavs, nullptr);
+      };
+      const auto& mip_uavs = scratch.depth_mip_uavs;
+      pass(SHADER_HASH_GTAO_PREFILTER, {mip_uavs[0].get(), mip_uavs[1].get(), mip_uavs[2].get(), mip_uavs[3].get(), mip_uavs[4].get()}, {depth_srv.get()}, (size.x + 15) / 16, (size.y + 15) / 16);
+      pass(main_pass, {scratch.working[0].uav.get()}, {scratch.depth_mips_srv.get(), normals_srv, nullptr, nullptr, fast_noise}, (size.x + 7) / 8, (size.y + 7) / 8);
+      UINT denoise_source = 0;
+      if (temporal)
+      {
+         ID3D11Buffer* const temporal_cb = scratch.temporal_cb.get();
+         native_device_context->CSSetConstantBuffers(GTAO_TEMPORAL_CBUFFER_SLOT, 1, &temporal_cb);
+         const uint32_t previous = scratch.history_index, next = previous ^ 1u;
+         pass(SHADER_HASH_GTAO_TEMPORAL, {scratch.working[1].uav.get(), scratch.history[next].uav.get()}, {scratch.working[0].srv.get(), scratch.history[previous].srv.get(), scratch.motion_vectors_srv.get(), depth_srv.get()}, (size.x + 7) / 8, (size.y + 7) / 8);
+         scratch.history_index = next;
+         scratch.history_frame = frame_index;
+         g_frame_counters.gtao_history_used += (history_valid ? 1 : 0);
+         denoise_source = 1;
+      }
+      // One denoise after the history (Intel's XeGTAO.h with TAA); GT-VBAO keeps both, its bitmask noise is coarser
+      if (!temporal || gtvbao)
+      {
+         pass(SHADER_HASH_GTAO_DENOISE_1, {scratch.working[denoise_source ^ 1].uav.get()}, {scratch.working[denoise_source].srv.get()}, (size.x + 15) / 16, (size.y + 7) / 8);
+         denoise_source ^= 1;
+      }
+      pass(SHADER_HASH_GTAO_DENOISE_2, {target_uav.get()}, {scratch.working[denoise_source].srv.get()}, (size.x + 15) / 16, (size.y + 7) / 8);
+#if DEVELOPMENT
+      QueueInjectedPassTrace(native_device_context, (gtvbao ? "Luma GT-VBAO" : "Luma XeGTAO"), target_uav.get());
+#endif
+      if (inputs_bound_as_targets)
+      {
+         graphics_state.Restore(native_device_context);
+      }
+      compute_state.Restore(native_device_context);
+      ++g_frame_counters.gtao_runs;
+      return true;
+   }
+
 public:
+   std::unique_ptr<std::byte[]> PatchShaderBytecodeSync(const std::byte* code, size_t& size, reshade::api::pipeline_subobject_type type, uint64_t shader_hash, const std::byte* shader_object, size_t shader_object_size) override
+   {
+      if (type != reshade::api::pipeline_subobject_type::vertex_shader)
+         return nullptr;
+      const auto entry = std::ranges::lower_bound(SKINNED_MOTION_SHADERS, uint32_t(shader_hash), {}, &SkinnedMotionShader::hash);
+      if (entry == SKINNED_MOTION_SHADERS.end() || entry->hash != uint32_t(shader_hash))
+         return nullptr;
+      const SkinnedMotionSplice splice = GetSkinnedMotionSplice(*entry);
+      std::string error;
+      std::unique_ptr<std::byte[]> patched = DXBC::SpliceBeforeReturn(code, &size, shader_object, shader_object_size, splice.template_container, splice.outputs,
+         std::span(splice.output_reads).first(splice.output_read_count), &error);
+      if (patched)
+      {
+         std::atomic_ref(SkinnedMotion::patched).fetch_add(1, std::memory_order_relaxed);
+      }
+      else
+      {
+         std::atomic_ref(SkinnedMotion::refused).fetch_add(1, std::memory_order_relaxed);
+         reshade::log::message(reshade::log::level::warning, std::format("Dead Island Luma: skinned VS {:#010X} left unpatched: {}", uint32_t(shader_hash), error).c_str());
+      }
+      return patched;
+   }
+
    void OnInit(bool async) override
    {
 #if DEVELOPMENT
@@ -1515,14 +1804,30 @@ public:
          &g_rigid_vm_prev_enable }});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("sr.exposure", sr_exposure.texture), MCP_GAME_TEXTURE("sr.reactive", reactive_mask.texture), MCP_GAME_TEXTURE("sr.transparency", transparency_mask.texture),
          MCP_GAME_TEXTURE("sr.draws_mask", draws_mask.texture)});
-      Mcp::RegisterShaderTags("morph_vs", SHADER_HASHES_MORPH_VS);
       Mcp::RegisterShaderTags("rigid_world_vs", SHADER_HASHES_RIGID_WORLD_VS);
       Mcp::RegisterInts({{"bone_history_max_gap", &g_bone_history_max_gap, 1, 64}});
       Mcp::RegisterCounters({{"di.engine_frame_matches", &EngineFrame::signature_matches}, {"di.bone_history_state", &BoneHistoryPatch::state}, {"di.bone_history_commits", &g_last_frame_counters.bone_history_commits},
          {"di.bone_history_repeat_commits", &g_last_frame_counters.bone_history_repeat_commits}, { "di.bone_history_gap_commits",
             &g_last_frame_counters.bone_history_gap_commits }});
-      // World skinned VS (SkinnedVS_*): their object motion relative to the camera, no C++ path
-      Mcp::RegisterShaderTags("skinned_vs", SHADER_HASHES_SKINNED_VS);
+      // World skinned and morph target VS (SkinnedMotionTable.h): their object motion relative to the camera, spliced in at creation
+      {
+         std::vector<uint32_t> morph_hashes, skinned_hashes;
+         for (const SkinnedMotionShader& shader : SKINNED_MOTION_SHADERS)
+         {
+            if (shader.morph_vs)
+            {
+               morph_hashes.push_back(shader.hash);
+            }
+            else
+            {
+               skinned_hashes.push_back(shader.hash);
+            }
+         }
+         Mcp::RegisterShaderTags("morph_vs", morph_hashes);
+         Mcp::RegisterShaderTags("skinned_vs", skinned_hashes);
+      }
+      Mcp::RegisterCounters({{"di.skinned_patched", &SkinnedMotion::patched}, { "di.skinned_patch_refused",
+                                &SkinnedMotion::refused }});
       Mcp::RegisterToggles({{ "rigid_world_prev_enable",
          &g_rigid_world_prev_enable }});
       Mcp::RegisterShaderTags("fan_vs", std::array<uint32_t, 1>{SHADER_HASH_FAN_VS});
@@ -1544,6 +1849,18 @@ public:
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.gamma_input", smaa_gamma_input.texture), MCP_GAME_TEXTURE("smaa.pred_mask", smaa_predication.texture),
          MCP_GAME_TEXTURE("smaa.output", smaa_output.texture), MCP_GAME_TEXTURE("smaa.rcas_input", rcas_input.texture), MCP_GAME_TEXTURE("smaa.t2x_frame0", t2x_frames.textures[0]),
          MCP_GAME_TEXTURE("smaa.t2x_frame1", t2x_frames.textures[1])});
+      Mcp::RegisterToggles({{"gtao_enable", &g_gtao_enable}, { "gtvbao_enable",
+                               &g_gtvbao_enable }});
+      Mcp::RegisterValues({{"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtvbao_final_value_power", &g_gtvbao_final_value_power, 0.3f, 4.5f},
+         {"gtao_history_weight", &g_gtao_history_weight, 0.f, 0.98f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f}});
+      Mcp::RegisterInts({{"gtao_debug_view", &g_gtao_debug_view, 0, 4}});
+      Mcp::RegisterCounters({{"di.gtao_runs", &g_last_frame_counters.gtao_runs}, {"di.gtao_history_used", &g_last_frame_counters.gtao_history_used},
+         {"di.gtao_native_skips", &g_last_frame_counters.gtao_native_skips}, { "di.gtao_normals_missing",
+            &g_last_frame_counters.gtao_normals_missing }});
+      // "gtao.output" is the game's AO target (blur Y's u0), which XeGTAO's last denoiser writes
+      Mcp::RegisterTextures({MCP_GAME_TEXTURE("gtao.depth_mips", gtao_scratch.depth_mips), MCP_GAME_TEXTURE("gtao.working_0", gtao_scratch.working[0].texture),
+         MCP_GAME_TEXTURE("gtao.working_1", gtao_scratch.working[1].texture), MCP_GAME_TEXTURE("gtao.history_0", gtao_scratch.history[0].texture),
+         MCP_GAME_TEXTURE("gtao.history_1", gtao_scratch.history[1].texture), MCP_GAME_TEXTURE("gtao.output", gtao_scratch.output_uav)});
 #endif
       native_shaders_definitions.emplace(SHADER_HASH_SR_EXPOSURE, ShaderDefinition{"Luma_DI_SRInputs", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "exposure_cs"});
       native_shaders_definitions.emplace(SHADER_HASH_REACTIVE_MASKS, ShaderDefinition{"Luma_DI_SRInputs", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "masks_cs"});
@@ -1556,8 +1873,17 @@ public:
       native_shaders_definitions.emplace(SHADER_HASH_SMAA_T2X_RESOLVE,
          ShaderDefinition{.file_name = "Luma_SMAA_impl", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "smaa_resolve_ps", .defines_data = {{"SMAA_T2X", "1"}}});
       native_shaders_definitions.emplace(SHADER_HASH_REACTIVE_CONSTANT, ShaderDefinition{"Luma_DI_SRInputs", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "reactive_constant_ps"});
+      native_shaders_definitions.emplace(SHADER_HASH_GTAO_PREFILTER, ShaderDefinition{"Luma_DI_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "prefilter_depths16x16_cs"});
+      native_shaders_definitions.emplace(SHADER_HASH_GTAO_MAIN, ShaderDefinition{"Luma_DI_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "main_pass_cs"});
+      native_shaders_definitions.emplace(SHADER_HASH_GTAO_DENOISE_1, ShaderDefinition{"Luma_DI_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", {{"XE_GTAO_FINAL_APPLY", "0"}}});
+      native_shaders_definitions.emplace(SHADER_HASH_GTAO_DENOISE_2, ShaderDefinition{"Luma_DI_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", {{"XE_GTAO_FINAL_APPLY", "1"}}});
+      native_shaders_definitions.emplace(SHADER_HASH_GTVBAO_MAIN, ShaderDefinition{"Luma_DI_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "gtvbao_main_pass_cs"});
+      native_shaders_definitions.emplace(SHADER_HASH_GTVBAO_TEMPORAL_MAIN,
+         ShaderDefinition{"Luma_DI_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "gtvbao_main_pass_cs", {{"GTVBAO_SLICE_COUNT", "1.0"}, {"GTVBAO_FAST_NOISE", "1"}}});
+      native_shaders_definitions.emplace(SHADER_HASH_GTAO_TEMPORAL, ShaderDefinition{"Luma_DI_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "temporal_pass_cs"});
       std::vector<ShaderDefineData> game_shader_defines_data = {
          {"TONEMAP_TYPE", '1', true, false, "0 - Vanilla SDR\n1 - Luma HDR (Vanilla+)", 1},
+         {"XE_GTAO_QUALITY", '3', true, false, "XeGTAO quality (slice count)\n0 - Low\n1 - Medium\n2 - High\n3 - Very High\n4 - Ultra", 4},
       };
       shader_defines_data.append_range(game_shader_defines_data);
       assert(shader_defines_data.size() < MAX_SHADER_DEFINES);
@@ -1591,6 +1917,8 @@ public:
       reshade::get_config_value(nullptr, NAME, "SMAAEnable", g_smaa_enable);
       reshade::get_config_value(nullptr, NAME, "SMAAT2x", g_smaa_t2x);
       reshade::get_config_value(nullptr, NAME, "RCASSharpness", g_rcas_sharpness);
+      reshade::get_config_value(nullptr, NAME, "XeGTAOEnable", g_gtao_enable);
+      reshade::get_config_value(nullptr, NAME, "GTVBAOEnable", g_gtvbao_enable);
 #if DEVELOPMENT
       reshade::get_config_value(nullptr, NAME, "SMAAPredication", g_smaa_predication);
 #endif
@@ -1633,6 +1961,41 @@ public:
       DrawSettingSlider("Saturation", "Saturation", &game_settings.Saturation, default_luma_global_game_settings.Saturation, 0.f, 2.f, "Color saturation, HDR only (1 = vanilla).");
 
       DrawSettingSlider("Highlights Desaturation", "HighlightsDesaturation", &game_settings.HighlightsDesaturation, default_luma_global_game_settings.HighlightsDesaturation, 0.f, 1.f, "How far the brightest sources fade to neutral white, HDR only (0 = keep color at any brightness).");
+
+      ImGui::SeparatorText("Ambient Occlusion");
+      DrawSettingCheckbox("XeGTAO Enable", "XeGTAOEnable", &g_gtao_enable, true, "Replaces the game's SSAO with XeGTAO (cleaner, more accurate ambient occlusion; requires Ambient Occlusion on in the game's settings).");
+      DrawSettingCheckbox("GT-VBAO Enable", "GTVBAOEnable", &g_gtvbao_enable, false, "Replaces XeGTAO's occlusion with GT-VBAO (less dark halo around thin objects). Needs XeGTAO Enable.", !g_gtao_enable, false);
+#if DEVELOPMENT || TEST
+      ImGui::BeginDisabled(!g_gtao_enable);
+      ImGui::SliderFloat("GTAO Final Value Power", &g_gtao_final_value_power, 0.3f, 4.5f, "%.2f");
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      {
+         ImGui::SetTooltip("Midtone darkness of the occlusion (2.2 = Intel default). Not saved.");
+      }
+      ImGui::SliderFloat("GT-VBAO Final Value Power", &g_gtvbao_final_value_power, 0.3f, 4.5f, "%.2f");
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      {
+         ImGui::SetTooltip("GT-VBAO's darkness dial, in place of the one above while GT-VBAO Enable is on. Not saved.");
+      }
+      ImGui::SliderFloat("GTAO Radius Override", &g_gtao_radius_override, 0.f, 5.f, "%.3f");
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      {
+         ImGui::SetTooltip("Radius in metres, capped to a tenth of the screen height (0 = the shader's EFFECT_RADIUS). Not saved.");
+      }
+      ImGui::SliderFloat("GTAO History Weight", &g_gtao_history_weight, 0.f, 0.98f, "%.2f");
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      {
+         ImGui::SetTooltip("The last frame's AO share while DLSS/FSR/XeSS/Luma TAA accumulate (0 = no AO history). Not saved.");
+      }
+#if DEVELOPMENT // The shader's debug blocks exist in DEVELOPMENT only
+      ImGui::Combo("GTAO Debug View", &g_gtao_debug_view, "Off\0Depth gradient\0Normals\0AO x8\0Edges\0");
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      {
+         ImGui::SetTooltip("Written to the game's AO target, so it shows through the lighting. Not saved.");
+      }
+#endif
+      ImGui::EndDisabled();
+#endif
 
       ImGui::SeparatorText("Effects");
 
@@ -1826,8 +2189,18 @@ public:
    static bool DrawWithReactiveMask(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, uint32_t pixel_shader_hash, const std::function<void()>& draw)
    {
       auto& gd = GetGameDeviceData(device_data);
-      if (!gd.masks_ready || cmd_list_data.pipeline_state_original_pixel_shader.handle == 0)
+      // The draw's trace note: why it wrote no mask
+      const auto refuse = [&](std::string_view reason)
+      {
+#if DEVELOPMENT
+         Mcp::Annotate(cmd_list_data, reason);
+#endif
          return false;
+      };
+      if (!gd.masks_ready)
+         return refuse("reactive_reject_masks_not_ready");
+      if (cmd_list_data.pipeline_state_original_pixel_shader.handle == 0)
+         return refuse("reactive_reject_no_pipeline");
       com_ptr<ID3D11BlendState> blend_state;
       native_device_context->OMGetBlendState(&blend_state, nullptr, nullptr);
       D3D11_BLEND_DESC blend_desc = {};
@@ -1838,12 +2211,12 @@ public:
       const D3D11_RENDER_TARGET_BLEND_DESC& rt0_blend = blend_desc.RenderTarget[0];
       const bool opaque = !blend_state || !rt0_blend.BlendEnable;
       if (opaque && pixel_shader_hash != SHADER_HASH_WATER)
-         return false;
+         return refuse("reactive_reject_opaque");
       MotionVectorPatch::ReactiveMode mode = MotionVectorPatch::ReactiveMode::ALPHA;
       if (!opaque)
       {
          if (rt0_blend.RenderTargetWriteMask == 0 || rt0_blend.BlendOp != D3D11_BLEND_OP_ADD)
-            return false;
+            return refuse("reactive_reject_blend_op");
          if (rt0_blend.SrcBlend == D3D11_BLEND_SRC_ALPHA && rt0_blend.DestBlend == D3D11_BLEND_INV_SRC_ALPHA)
          {
             // No-op: the alpha blend, "mode" as initialized
@@ -1862,7 +2235,7 @@ public:
          }
          else
          {
-            return false;
+            return refuse("reactive_reject_blend_factors");
          }
       }
       // The scene color alone, at the mask's size
@@ -1871,9 +2244,9 @@ public:
       native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &rtvs[0], &dsv);
       if (!rtvs[0] || std::any_of(std::begin(rtvs) + 1, std::end(rtvs), [](const auto& rtv)
                          { return rtv != nullptr; }))
-         return false;
+         return refuse("reactive_reject_extra_targets");
       if (GetViewTextureSize(rtvs[0].get()) != GetViewTextureSize(gd.draws_mask.rtv.get()))
-         return false;
+         return refuse("reactive_reject_size");
 
       com_ptr<ID3D11PixelShader> game_pixel_shader;
       native_device_context->PSGetShader(&game_pixel_shader, nullptr, nullptr);
@@ -1888,7 +2261,7 @@ public:
             constant_shader = com_ptr<ID3D11PixelShader>(FindShader(device_data.native_pixel_shaders, SHADER_HASH_REACTIVE_CONSTANT));
          }
          if (!constant_shader)
-            return false;
+            return refuse("reactive_reject_no_constant_shader");
          draw();
          // The game's blend state blends nothing at RT0 (unbound here) and max blends the mask
          targets[0] = nullptr;
@@ -1902,7 +2275,7 @@ public:
       {
          ID3D11PixelShader* const pixel_shader = GetReactivePixelShader(native_device, device_data, pixel_shader_hash, cmd_list_data.pipeline_state_original_pixel_shader, mode);
          if (!pixel_shader)
-            return false;
+            return refuse("reactive_reject_no_patched_shader");
          native_device_context->PSSetShader(pixel_shader, nullptr, 0);
          native_device_context->OMSetRenderTargets(REACTIVE_SLOT + 1, targets, dsv.get());
          draw();
@@ -1910,6 +2283,10 @@ public:
       native_device_context->OMSetRenderTargets(1, targets, dsv.get());
       native_device_context->PSSetShader(game_pixel_shader.get(), nullptr, 0);
       ++g_frame_counters.reactive_draws;
+#if DEVELOPMENT
+      // -1: opaque water's constant mask, else the patch's "MotionVectorPatch::ReactiveMode"
+      Mcp::Annotate(cmd_list_data, "reactive", opaque ? -1 : int(mode));
+#endif
       return true;
    }
 
@@ -2215,8 +2592,50 @@ public:
       };
 
       auto& gd = GetGameDeviceData(device_data);
+      // XeGTAO replaces the blur Y dispatch, which writes the HBAO chain's only output. While it does, the passes before it are skipped.
+      if (original_shader_hashes.Contains(shader_hashes_hbao_skipped))
+      {
+         // Only while XeGTAO can still run at blur Y: a shader reload would otherwise leave blur Y the last frame's inputs. Checked on
+         // the frame's first skipped pass, not on each.
+         if (!g_gtao_enable || !gd.gtao_succeeded)
+            return DrawOrDispatchOverrideType::None;
+         if (const uint32_t frame_index = cb_luma_global_settings.FrameIndex; gd.gtao_shaders_checked_frame != frame_index)
+         {
+            const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+            gd.gtao_succeeded = HasXeGTAOShaders(device_data);
+            if (!gd.gtao_succeeded)
+               return DrawOrDispatchOverrideType::None;
+            gd.gtao_shaders_checked_frame = frame_index;
+         }
+         ++g_frame_counters.gtao_native_skips;
+         return DrawOrDispatchOverrideType::Skip;
+      }
+      if (original_shader_hashes.Contains(SHADER_HASH_HBAO_BLUR_Y, reshade::api::shader_stage::compute))
+      {
+         gd.gtao_succeeded = g_gtao_enable && native_device_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE && RunXeGTAO(native_device, native_device_context, cmd_list_data, device_data);
+         updated_cbuffers = updated_cbuffers || gd.gtao_succeeded;
+         return gd.gtao_succeeded ? DrawOrDispatchOverrideType::Replaced : DrawOrDispatchOverrideType::None;
+      }
+      // The G-buffer's RT2 (view space normals) for XeGTAO, from this frame's first G-buffer draw (4 targets) on the immediate context,
+      // while XeGTAO runs (it did last frame: the game's AO may be off)
+      const auto capture_gtao_normals = [&]()
+      {
+         if (!g_gtao_enable || gd.gtao_normals || cb_luma_global_settings.FrameIndex - gd.gtao_last_frame > 1 || native_device_context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+            return;
+         std::array<com_ptr<ID3D11RenderTargetView>, 4> rtvs;
+         native_device_context->OMGetRenderTargets(UINT(rtvs.size()), &rtvs[0], nullptr);
+         if (!rtvs[2] || !rtvs[3])
+            return;
+         D3D11_RENDER_TARGET_VIEW_DESC desc;
+         rtvs[2]->GetDesc(&desc);
+         if (desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM && desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D)
+         {
+            rtvs[2]->GetResource(&gd.gtao_normals);
+         }
+      };
       if (original_shader_hashes.Contains(shader_hashes_viewmodel_vs))
       {
+         capture_gtao_normals();
          ++g_frame_counters.viewmodel_replaced_draws;
          // The previous camera for their motion
          if (ID3D11Buffer* const buffer = UploadViewModelConstants(native_device_context, gd, {.previous_eye = gd.PreviousEye()}))
@@ -2228,6 +2647,7 @@ public:
       // Before the camera-cancel PS trap: their PS is one of those, but the replacement VS gets the full motion
       if (original_shader_hashes.Contains(shader_hashes_viewmodel_rigid_vs))
       {
+         capture_gtao_normals();
          BindRigidViewModelConstants(native_device_context, gd);
          if (last_draw_dispatch_data.indexed)
          {
@@ -2352,6 +2772,7 @@ public:
       }
       if (original_shader_hashes.Contains(shader_hashes_rigid_world_vs))
       {
+         capture_gtao_normals();
          ++g_frame_counters.rigid_world_draws;
          BindInstanceWorlds(native_device, native_device_context, &gd);
          return DrawOrDispatchOverrideType::None;
@@ -2784,6 +3205,13 @@ public:
          gd.ReleaseReactiveMasks();
       }
       gd.masks_ready = false;
+      gd.gtao_normals.reset();
+      // XeGTAO's scratch goes once it hasn't run for a while (XeGTAO or the game's AO off, menus)
+      if (gd.gtao_last_frame != 0 && cb_luma_global_settings.FrameIndex - gd.gtao_last_frame > IDLE_RELEASE_FRAMES)
+      {
+         gd.gtao_last_frame = 0;
+         gd.gtao_scratch = {};
+      }
       gd.motion_vectors.reset();
       gd.depth.reset();
       gd.depth_srv.reset();
@@ -2860,7 +3288,8 @@ public:
       ImGui::PushTextWrapPos(0.f);
       ImGui::Text(
          "Luma for \"%s\" is developed by DristoforColumb and is open source and free.\n"
-         "It adds HDR, DLAA, FSR 3/4 or XeSS native anti-aliasing or Luma TAA, improves SMAA anti-aliasing (with T2x), plus 16x anisotropic filtering.\n"
+         "It adds HDR, DLAA, FSR 3/4 or XeSS native anti-aliasing or Luma TAA, improves SMAA anti-aliasing (with T2x) and replaces the game's SSAO with XeGTAO or GT-VBAO, plus 16x anisotropic filtering.\n"
+         "Enable Ambient Occlusion in the game's settings for XeGTAO.\n"
          "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
          "Thanks to the Luma team and contributors.\n"
          "If you enjoy it, consider donating.",
@@ -2901,6 +3330,8 @@ public:
                   "\nRenoDX (HDR tonemap method)"
                   "\nMacLeod-Boynton hue emulation (RenoDX)"
                   "\nSMAA (Iryoku)"
+                  "\nXeGTAO (Intel)"
+                  "\nGT-VBAO (Mirko Salm)"
                   "\nAMD FidelityFX (RCAS + FSR)"
                   "\nNVIDIA NGX (DLSS)"
                   "\nIntel XeSS");
