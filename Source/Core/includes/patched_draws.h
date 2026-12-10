@@ -1304,6 +1304,17 @@ namespace PatchedDraws
          if (subobjects[i].type != reshade::api::pipeline_subobject_type::blend_state)
             continue;
          auto& desc = *static_cast<reshade::api::blend_desc*>(subobjects[i].data);
+         // Dual source blending (SRC1 factors) allows only RT0: a state given more targets fails or loses its blending (Dead Island's
+         // fog/lighting combine then dropped the specular buffer). Its draws don't get the extra targets bound either.
+         using reshade::api::blend_factor;
+         const auto is_dual_source = [](blend_factor factor)
+         {
+            return factor == blend_factor::source1_color || factor == blend_factor::one_minus_source1_color || factor == blend_factor::source1_alpha ||
+                   factor == blend_factor::one_minus_source1_alpha;
+         };
+         if (desc.blend_enable[0] && (is_dual_source(desc.source_color_blend_factor[0]) || is_dual_source(desc.dest_color_blend_factor[0]) ||
+                                        is_dual_source(desc.source_alpha_blend_factor[0]) || is_dual_source(desc.dest_alpha_blend_factor[0])))
+            return false;
          if (repair_per_target_blend && !desc.blend_enable[0])
          {
             for (uint32_t rt = 1; rt < target_slot; rt++)
@@ -1321,7 +1332,6 @@ namespace PatchedDraws
                desc.logic_op[rt] = desc.logic_op[0];
             }
          }
-         using reshade::api::blend_factor;
          const bool alpha_blended = blend_alpha_blended_target && desc.blend_enable[0] && desc.source_color_blend_factor[0] == blend_factor::source_alpha &&
                                     desc.dest_color_blend_factor[0] == blend_factor::one_minus_source_alpha && desc.color_blend_op[0] == reshade::api::blend_op::add;
          desc.blend_enable[target_slot] = alpha_blended;
