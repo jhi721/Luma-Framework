@@ -5,7 +5,7 @@
 // base. The 63 hashes are listed in main.cpp ("redirected_shader_hashes"); Core defines _<HASH> 1, and one block per axis lists the
 // 32 hashes with the flag on. Decompiled with 3Dmigoto (31 of 63 bytecode identical, the 32 NOISE variants differ only by
 // d3dcompiler_47 folding a "- 1" into frac()).
-// TONEMAP_TYPE >= 1: Luma's fp16 targets carry values above 1. A max-channel wrap (tonemap-lut-bridge) scales the frame into [0, 1]
+// TONEMAP_TYPE >= 1: Luma's fp16 targets carry values above 1. A max-channel wrap scales the frame into [0, 1]
 // above a 0.8 shoulder (identity below), the vanilla grade runs on it with its color clamps replaced by max(0) (the weights' and the
 // LUT coordinate's clamps stay), then the scale comes back out. One scalar per pixel: no hue turn from the wrap.
 // clang-format off

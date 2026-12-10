@@ -15,7 +15,8 @@ constexpr std::array<uint32_t, 53> SHADER_HASHES_VIEWMODEL_SKINNED_VS = {
    0xD5B9503E, 0xD7B56187, 0xDE1201DD, 0xE301B332, 0xE3733066, 0xE5EFFD76, 0xEC5F6938, 0xECAB9929,
    0xED6C4F64, 0xF2AE8C41, 0xF4F6F6E0, 0xF5311C68, 0xF819962C};
 
-// Their camera-cancel PS: motion = -T_cam * (1 - fade mask) + the VS's extra term
+// The camera-cancel PS they pair with, writing -T_cam * (1 - fade mask) + the VS's extra pair. main.cpp counts their draws
+// with a VS outside the replaced sets, which keep the vanilla motion
 constexpr std::array<uint32_t, 450> SHADER_HASHES_VIEWMODEL_CAMERA_CANCEL_PS = {
    0x00941E2B, 0x01F6D30A, 0x02BDEAA0, 0x0353AC42, 0x03A73C90, 0x03ACF4BB, 0x03DDA62E, 0x0400F7E1,
    0x045503CC, 0x0461DEFA, 0x04A9481C, 0x052DFF05, 0x06FFAECD, 0x074FDDD9, 0x07931B7F, 0x0805C71C,

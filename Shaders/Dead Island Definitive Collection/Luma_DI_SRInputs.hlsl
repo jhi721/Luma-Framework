@@ -21,11 +21,17 @@ RWTexture2D<float> transparency : register(u2); // R8
 // & composition. Its target is main.cpp's "REACTIVE_SLOT".
 #define ConstantReactiveRT LumaData.CustomData3
 
+// False for 0, negative, NaN and Inf: NaN fails every ordered compare. Only on a computed or loaded value: fxc keeps these compares
+// there, but without /Gis it assumes a raw constant-buffer read finite and deletes them.
+bool IsFinitePositive(float x)
+{
+   return x > 0.0 && x <= FLT_MAX;
+}
+
 [numthreads(1, 1, 1)] void exposure_cs() {
    const float value = tonemap_exposure.Load(int3(0, 0, 0)).x;
-   // The upscalers divide by it: 0, NaN or Inf would turn their output to NaN (ordered compares reject NaN and fxc keeps them on a
-   // loaded value)
-   exposure[uint2(0, 0)] = (value > 0.0 && value <= FLT_MAX) ? value : 1.0;
+   // The upscalers divide by it: 0, NaN or Inf would turn their output to NaN
+   exposure[uint2(0, 0)] = IsFinitePositive(value) ? value : 1.0;
 }
 
     [numthreads(8, 8, 1)] void masks_cs(uint3 id : SV_DispatchThreadID)
