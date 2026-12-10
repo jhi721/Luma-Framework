@@ -83,6 +83,11 @@ namespace
    constexpr uint32_t FAN_PREVIOUS_ROTATION_CBUFFER_SLOT = 10;
    // "ViewModelConstants" (Includes/CameraRelative.hlsl), for the view model VS and the camera pass replacement
    constexpr uint32_t VIEW_MODEL_CBUFFER_SLOT = 11;
+   // The pickup highlight (PS 0xA89B80B3) redraws the item under the crosshair with depth "EQUAL". Replaced (HighlightVS_0x9B23E7BE) to
+   // project like "ViewModelRigidVS_*" when VS b10 is bound: for the meshes those drew this frame (see "relative_projection_meshes"),
+   // with a copy of the per-view b2 they drew with. The stock projection, from its own b2, misses their depth.
+   constexpr uint32_t SHADER_HASH_HIGHLIGHT_VS = 0x9B23E7BE;
+   constexpr uint32_t HIGHLIGHT_VIEW_CBUFFER_SLOT = 10;
 
    // The draws after the camera pass without motion vectors of their own: they keep the camera motion and depth of what lies behind
    // them (none writes depth), so they write FSR's, XeSS's and Luma TAA's masks ("DrawWithReactiveMask"). Water
@@ -203,6 +208,9 @@ namespace
       uint32_t fan_draws = 0;
       uint32_t fan_previous_draws = 0;
       uint32_t fan_unkeyed_draws = 0;
+      // Pickup highlight draws; of those, projected relative to the camera
+      uint32_t highlight_draws = 0;
+      uint32_t highlight_relative_draws = 0;
       uint32_t rigid_vm_slots_written = 0;
       // Rigid view model draws; of those, the ones whose slot holds a fresh record (the CPU side of the
       // VS's bitwise match, which isn't observable here) and, of those, the ones whose previous world differs from the current one
@@ -278,6 +286,10 @@ namespace
       float present_time_delta = -1.f;
       // "ViewModelConstants" (b11), written before each draw that reads them
       com_ptr<ID3D11Buffer> view_model_constants;
+      // The meshes the rigid view model VS drew this frame (index count, first index, vertex offset), and a copy of the per-view b2 of
+      // the first of those draws, for the highlight VS
+      std::vector<std::array<int64_t, 3>> relative_projection_meshes;
+      com_ptr<ID3D11Buffer> relative_projection_view;
       // The camera position (the per-view b2's c13) of the last camera pass and the one before it, w 0 if unknown. "eye_updated": this
       // frame's camera pass ran.
       std::array<float, 4> eye = {};
@@ -1514,6 +1526,9 @@ public:
       Mcp::RegisterToggles({{ "rigid_world_prev_enable",
          &g_rigid_world_prev_enable }});
       Mcp::RegisterShaderTags("fan_vs", std::array<uint32_t, 1>{SHADER_HASH_FAN_VS});
+      Mcp::RegisterShaderTags("highlight_vs", std::array<uint32_t, 1>{SHADER_HASH_HIGHLIGHT_VS});
+      Mcp::RegisterCounters({{"di.highlight_draws", &g_last_frame_counters.highlight_draws}, { "di.highlight_relative_draws",
+                                &g_last_frame_counters.highlight_relative_draws }});
       Mcp::RegisterCounters({{"di.fan_draws", &g_last_frame_counters.fan_draws}, {"di.fan_previous_draws", &g_last_frame_counters.fan_previous_draws}, { "di.fan_unkeyed_draws",
                                 &g_last_frame_counters.fan_unkeyed_draws }});
       Mcp::RegisterCounters({{"di.rigid_world_draws", &g_last_frame_counters.rigid_world_draws}, {"di.rigid_world_moving_draws", &g_last_frame_counters.rigid_world_moving_draws},
@@ -2214,6 +2229,45 @@ public:
       if (original_shader_hashes.Contains(shader_hashes_viewmodel_rigid_vs))
       {
          BindRigidViewModelConstants(native_device_context, gd);
+         if (last_draw_dispatch_data.indexed)
+         {
+            if (gd.relative_projection_meshes.empty())
+            {
+               com_ptr<ID3D11Buffer> view;
+               native_device_context->VSGetConstantBuffers(2, 1, &view);
+               D3D11_BUFFER_DESC desc = {};
+               if (view)
+               {
+                  view->GetDesc(&desc);
+               }
+               D3D11_BUFFER_DESC copy_desc = {};
+               if (gd.relative_projection_view)
+               {
+                  gd.relative_projection_view->GetDesc(&copy_desc);
+               }
+               if (view && copy_desc.ByteWidth != desc.ByteWidth)
+               {
+                  gd.relative_projection_view.reset();
+                  const D3D11_BUFFER_DESC new_desc = {.ByteWidth = desc.ByteWidth, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+                  native_device->CreateBuffer(&new_desc, nullptr, &gd.relative_projection_view);
+               }
+               if (view && gd.relative_projection_view)
+               {
+                  native_device_context->CopyResource(gd.relative_projection_view.get(), view.get());
+               }
+            }
+            gd.relative_projection_meshes.push_back({last_draw_dispatch_data.index_count, last_draw_dispatch_data.first_index, last_draw_dispatch_data.vertex_offset});
+         }
+         return DrawOrDispatchOverrideType::None;
+      }
+      if (original_shader_hashes.Contains(SHADER_HASH_HIGHLIGHT_VS, reshade::api::shader_stage::vertex))
+      {
+         ++g_frame_counters.highlight_draws;
+         const std::array<int64_t, 3> mesh = {last_draw_dispatch_data.index_count, last_draw_dispatch_data.first_index, last_draw_dispatch_data.vertex_offset};
+         const bool relative = last_draw_dispatch_data.indexed && std::ranges::find(gd.relative_projection_meshes, mesh) != gd.relative_projection_meshes.end();
+         ID3D11Buffer* const view = (relative ? gd.relative_projection_view.get() : nullptr);
+         native_device_context->VSSetConstantBuffers(HIGHLIGHT_VIEW_CBUFFER_SLOT, 1, &view);
+         g_frame_counters.highlight_relative_draws += (view != nullptr ? 1 : 0);
          return DrawOrDispatchOverrideType::None;
       }
       if (original_shader_hashes.Contains(SHADER_HASH_FAN_VS, reshade::api::shader_stage::vertex))
@@ -2699,6 +2753,7 @@ public:
       }
       gd.eye_updated = false;
       gd.camera_motion_ready = false;
+      gd.relative_projection_meshes.clear();
       std::erase_if(gd.fan_rotations, [](const auto& item)
          {
             const auto& [key, rotations] = item;
