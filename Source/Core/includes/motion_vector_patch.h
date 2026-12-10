@@ -497,19 +497,6 @@ namespace MotionVectorPatch
       return (last_input != first_body ? last_input : (first_output - 1));
    }
 
-   // The last color target's declaration the added targets go after, "first_body" without one: a depth output (oDepth) declared after
-   // it stays after them
-   inline size_t FindLastTargetDeclaration(const std::vector<uint32_t>& tokens, const std::vector<Instruction>& instructions, size_t first_body)
-   {
-      size_t last_target = first_body;
-      for (size_t i = 0; i < first_body; i++)
-      {
-         if (instructions[i].opcode == D3D10_SB_OPCODE_DCL_OUTPUT && DECODE_D3D10_SB_OPERAND_TYPE(tokens[instructions[i].begin + 1]) == D3D10_SB_OPERAND_TYPE_OUTPUT)
-            last_target = i;
-      }
-      return last_target;
-   }
-
    inline void AppendMotionVectorInputDeclarations(std::vector<uint32_t>* tokens, const Layout& layout)
    {
       for (const uint32_t reg : {layout.current_position_register, layout.previous_position_register})

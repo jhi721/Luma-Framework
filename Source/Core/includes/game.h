@@ -81,6 +81,8 @@ public:
    // ("code"/"size") with the full DXBC container available as "shader_object".
    // Return the modified bytecode; update "size" with its new size (must stay
    // DWORD-aligned). "shader_hash" is the luma hash of the original shader.
+   // A result starting with the "DXBC" magic (its header's size equal to "size") is a whole signed container, used as is: for
+   // patches that change the signatures too ("DXBC::WriteChunks").
    virtual std::unique_ptr<std::byte[]> PatchShaderBytecodeSync(const std::byte* code, size_t& size, reshade::api::pipeline_subobject_type type, uint64_t shader_hash = -1, const std::byte* shader_object = nullptr, size_t shader_object_size = 0) { return nullptr; }
    virtual std::unique_ptr<std::byte[]> PatchShaderBytecodeAsync(const std::byte* code, size_t& size, reshade::api::pipeline_subobject_type type, uint64_t shader_hash = -1, const std::byte* shader_object = nullptr, size_t shader_object_size = 0) { return nullptr; }
 

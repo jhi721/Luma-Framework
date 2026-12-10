@@ -350,10 +350,17 @@ namespace Patch
 
    // Splices new SHEX/SHDR bytecode into a copied container, fixing chunk
    // offsets/sizes and recomputing the container MD5 (mandatory, or D3D may
-   // refuse the shader). Returns an empty vector on invalid input.
+   // refuse the shader). Returns an empty vector on invalid input. A
+   // "new_bytecode" that is itself a whole container (see
+   // "Game::PatchShaderBytecodeSync") is returned as is.
    inline std::vector<uint8_t> BuildPatchedContainer(const void* container, size_t container_size, size_t bytecode_offset, const void* new_bytecode, size_t new_bytecode_size)
    {
       std::vector<uint8_t> out;
+      if (FindShaderByteCode(new_bytecode, new_bytecode_size).valid)
+      {
+         const auto* bytes = static_cast<const uint8_t*>(new_bytecode);
+         return std::vector<uint8_t>(bytes, bytes + new_bytecode_size);
+      }
       if (container == nullptr || new_bytecode == nullptr || container_size < sizeof(Shader::DXBCHeader) || bytecode_offset >= container_size)
       {
          return out;

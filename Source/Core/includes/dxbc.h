@@ -17,8 +17,9 @@
 #include "../utils/shader_compiler.hpp"
 
 // Reading and rewriting whole DXBC containers: chunks, input/output signatures (ISGN/OSGN) and the SHEX/SHDR token stream.
-// Core's "Patch::BuildPatchedContainer" (patch.hpp) only swaps the program chunk; patches that add inputs or outputs (the motion
-// vector shaders, "motion_vector_patch.h") rewrite the signatures too, and the container hash after.
+// Core's "Patch::BuildPatchedContainer" (patch.hpp) swaps the program chunk of a program-only patch; patches that add inputs or
+// outputs (the motion vector shaders, "motion_vector_patch.h", "SpliceBeforeReturn") rewrite the signatures too, and the container
+// hash after.
 namespace DXBC
 {
    constexpr uint32_t FourCC(const char (&name)[5])
@@ -304,6 +305,19 @@ namespace DXBC
             last = i;
       }
       return last;
+   }
+
+   // The last color target's declaration the added targets go after, "first_body" without one: a depth output (oDepth) declared after
+   // it stays after them
+   inline size_t FindLastTargetDeclaration(const std::vector<uint32_t>& tokens, const std::vector<Instruction>& instructions, size_t first_body)
+   {
+      size_t last_target = first_body;
+      for (size_t i = 0; i < first_body; i++)
+      {
+         if (instructions[i].opcode == D3D10_SB_OPCODE_DCL_OUTPUT && DECODE_D3D10_SB_OPERAND_TYPE(tokens[instructions[i].begin + 1]) == D3D10_SB_OPERAND_TYPE_OUTPUT)
+            last_target = i;
+      }
+      return last_target;
    }
 
    // The program's tokens, split into instructions, and the index of the first one past the declarations; false on a broken length
@@ -754,8 +768,13 @@ namespace DXBC
    // shader's; constant buffers and resources keep their slots (a buffer both declare takes the larger size). Null, with the reason
    // in "error", if the shader has another return, a call, custom data, an index range or a relatively indexed output, or the
    // template uses an input the shader lacks, a component past its signature, an indexable temp or an immediate constant buffer.
+   // Pixel shader inputs keep the shader's interpolation mode (another one is refused). Signature changes: a system generated input
+   // the shader lacks (e.g. SV_InstanceID) is added to its input signature after its last register, and the first
+   // "added_output_count" "outputs", pixel shader targets the shader lacks, are added to its output signature (e.g. SV_Target6,
+   // the template's SV_Target element at that register) after its last color target; the result is then a whole signed container ("size" its size, see
+   // "Game::PatchShaderBytecodeSync") instead of a program.
    inline std::unique_ptr<std::byte[]> SpliceBeforeReturn(const std::byte* code, size_t* size, const std::byte* container, size_t container_size, std::span<const uint32_t> template_container,
-      std::span<const SpliceRegister> outputs, std::span<const SpliceRegister> output_reads, std::string* error)
+      std::span<const SpliceRegister> outputs, std::span<const SpliceRegister> output_reads, std::string* error, size_t added_output_count = 0)
    {
       const auto refuse = [&](const char* reason) -> std::unique_ptr<std::byte[]>
       {
@@ -786,7 +805,10 @@ namespace DXBC
       const auto component_mask = [](uint32_t operand)
       { return (operand & D3D10_SB_OPERAND_4_COMPONENT_MASK_MASK) >> 4; };
       const auto is_input_declaration = [](D3D10_SB_OPCODE_TYPE opcode)
-      { return opcode == D3D10_SB_OPCODE_DCL_INPUT || opcode == D3D10_SB_OPCODE_DCL_INPUT_SGV || opcode == D3D10_SB_OPCODE_DCL_INPUT_SIV; };
+      {
+         return opcode == D3D10_SB_OPCODE_DCL_INPUT || opcode == D3D10_SB_OPCODE_DCL_INPUT_SGV || opcode == D3D10_SB_OPCODE_DCL_INPUT_SIV || opcode == D3D10_SB_OPCODE_DCL_INPUT_PS ||
+                opcode == D3D10_SB_OPCODE_DCL_INPUT_PS_SGV || opcode == D3D10_SB_OPCODE_DCL_INPUT_PS_SIV;
+      };
       const auto is_output_declaration = [](D3D10_SB_OPCODE_TYPE opcode)
       { return opcode == D3D10_SB_OPCODE_DCL_OUTPUT || opcode == D3D10_SB_OPCODE_DCL_OUTPUT_SGV || opcode == D3D10_SB_OPCODE_DCL_OUTPUT_SIV; };
 
@@ -794,32 +816,46 @@ namespace DXBC
       std::vector<Instruction> instructions;
       size_t first_body = 0;
       std::vector<Chunk> chunks;
-      std::vector<SignatureElement> inputs;
-      const Chunk* input_signature = nullptr;
+      std::vector<SignatureElement> inputs, stock_outputs;
+      Chunk* input_signature = nullptr;
+      Chunk* output_signature = nullptr;
       if (ReadChunks(reinterpret_cast<const uint8_t*>(container), container_size, &chunks))
       {
          input_signature = FindChunk(&chunks, FourCC("ISGN"));
+         output_signature = FindChunk(&chunks, FourCC("OSGN"));
       }
       if (!input_signature || !ReadSignature(input_signature->data, &inputs) || !ReadPatchProgram(code, *size, &tokens, &instructions, &first_body))
          return refuse("unreadable shader");
+      if (added_output_count != 0)
+      {
+         const Chunk* const program = FindChunk(&chunks, FourCC("SHEX"), FourCC("SHDR"));
+         if (!program || program->data.size() < 4 || DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(*reinterpret_cast<const uint32_t*>(program->data.data())) != D3D10_SB_PIXEL_SHADER)
+            return refuse("added output outside a pixel shader");
+         if (!output_signature || !ReadSignature(output_signature->data, &stock_outputs))
+            return refuse("unreadable shader output signature");
+      }
       if (!single_return(instructions, first_body))
          return refuse("shader control flow (another return, a call, custom data or an index range)");
 
       std::vector<Chunk> template_chunks;
-      std::vector<SignatureElement> template_inputs;
+      std::vector<SignatureElement> template_inputs, template_outputs;
       std::vector<uint32_t> template_tokens;
       std::vector<Instruction> template_instructions;
       size_t template_first_body = 0;
       const Chunk* template_program = nullptr;
       const Chunk* template_input_signature = nullptr;
+      const Chunk* template_output_signature = nullptr;
       if (ReadChunks(reinterpret_cast<const uint8_t*>(template_container.data()), template_container.size_bytes(), &template_chunks))
       {
          template_program = FindChunk(&template_chunks, FourCC("SHEX"), FourCC("SHDR"));
          template_input_signature = FindChunk(&template_chunks, FourCC("ISGN"));
+         template_output_signature = FindChunk(&template_chunks, FourCC("OSGN"));
       }
       if (!template_program || !template_input_signature || !ReadSignature(template_input_signature->data, &template_inputs) ||
           !ReadProgram(*template_program, &template_tokens, &template_instructions, &template_first_body) || !single_return(template_instructions, template_first_body))
          return refuse("unreadable template");
+      if (added_output_count != 0 && (!template_output_signature || !ReadSignature(template_output_signature->data, &template_outputs)))
+         return refuse("unreadable template output signature");
 
       // Each output read goes to the read temp of its index
       for (size_t read_index = 0; read_index < output_reads.size(); read_index++)
@@ -884,6 +920,32 @@ namespace DXBC
          if (!output_masks.contains(read.reg))
             return refuse("output read of an undeclared register");
       }
+      // Template outputs added to the shader's signature (the template's element, moved to the register) and declarations
+      std::vector<uint32_t> added_output_declarations;
+      if (added_output_count > outputs.size())
+         return refuse("added outputs past the outputs");
+      for (uint32_t added = 0; added < uint32_t(added_output_count); added++)
+      {
+         if (output_masks.contains(outputs[added].reg))
+            return refuse("added output already declared");
+         // Its semantic index is set to its register, valid for SV_Target only
+         const auto element = std::ranges::find(template_outputs, added, &SignatureElement::reg);
+         if (element == template_outputs.end() || _stricmp(element->name.c_str(), "SV_Target") != 0)
+            return refuse("added output without a template SV_Target element");
+         SignatureElement output = *element;
+         output.semantic_index = outputs[added].reg;
+         output.reg = outputs[added].reg;
+         output.mask = uint8_t(output.mask << outputs[added].component_shift);
+         output.rw_mask = 0;
+         if (output.mask > 0xF)
+            return refuse("added output shifted past the register");
+         stock_outputs.insert(std::ranges::find_if(stock_outputs, [&](const SignatureElement& stock)
+                                 { return stock.reg > output.reg; }),
+            output);
+         output_masks[output.reg] = output.mask;
+         added_output_declarations.insert(added_output_declarations.end(), {Opcode(D3D10_SB_OPCODE_DCL_OUTPUT, 3), Destination(D3D10_SB_OPERAND_TYPE_OUTPUT, uint32_t(output.mask) << 4), output.reg});
+      }
+      bool inputs_added = false;
 
       // The template's declarations: merged into the shader's (edited in place, same lengths) or added after their group
       std::vector<uint32_t> stock_tokens = tokens;
@@ -927,8 +989,9 @@ namespace DXBC
             break;
          }
          case D3D10_SB_OPCODE_DCL_RESOURCE:
+         case D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED:
          {
-            const auto stock = declared(D3D10_SB_OPCODE_DCL_RESOURCE, template_tokens[declaration.begin + 2]);
+            const auto stock = declared(declaration.opcode, template_tokens[declaration.begin + 2]);
             if (stock == instructions.begin() + first_body)
             {
                copy(&added_resources);
@@ -941,12 +1004,27 @@ namespace DXBC
          }
          case D3D10_SB_OPCODE_DCL_INPUT:
          case D3D10_SB_OPCODE_DCL_INPUT_SGV:
+         case D3D10_SB_OPCODE_DCL_INPUT_PS:
+         case D3D10_SB_OPCODE_DCL_INPUT_PS_SGV:
+         case D3D10_SB_OPCODE_DCL_INPUT_PS_SIV:
          {
             const auto found = input_mappings.find(template_tokens[declaration.begin + 2]);
-            const InputMapping mapping = (found != input_mappings.end() ? found->second : InputMapping{});
+            if (found == input_mappings.end())
+               return refuse("template input declared outside its signature");
+            InputMapping& mapping = found->second;
             if (mapping.output_read)
                break;
             const uint32_t mask = component_mask(template_tokens[declaration.begin + 1]);
+            const bool system_generated = declaration.opcode == D3D10_SB_OPCODE_DCL_INPUT_SGV || declaration.opcode == D3D10_SB_OPCODE_DCL_INPUT_PS_SGV;
+            if (mapping.reg == unmapped && system_generated)
+            {
+               // Added after the shader's last input register
+               SignatureElement input = *std::ranges::find(template_inputs, found->first, &SignatureElement::reg);
+               input.reg = inputs.empty() ? 0 : (std::ranges::max)(inputs, {}, &SignatureElement::reg).reg + 1;
+               mapping.reg = input.reg;
+               inputs.push_back(input);
+               inputs_added = true;
+            }
             if (mapping.reg == unmapped || (mask & ~stock_input_mask(mapping.reg)) != 0)
                return refuse("template input the shader lacks");
             const auto stock = std::find_if(instructions.begin(), instructions.begin() + first_body, [&](const Instruction& instruction)
@@ -957,7 +1035,8 @@ namespace DXBC
                copy(&added_inputs);
                added_inputs[added + 2] = mapping.reg;
             }
-            else if (stock->opcode != declaration.opcode)
+            else if (stock->opcode != declaration.opcode || stock->length != declaration.length ||
+                     DECODE_D3D10_SB_INPUT_INTERPOLATION_MODE(tokens[stock->begin]) != DECODE_D3D10_SB_INPUT_INTERPOLATION_MODE(template_tokens[declaration.begin]))
             {
                return refuse("template input declared differently");
             }
@@ -987,9 +1066,14 @@ namespace DXBC
       const auto last_declaration = [&](std::initializer_list<D3D10_SB_OPCODE_TYPE> opcodes)
       { return FindLastDeclaration(instructions, first_body, opcodes); };
       size_t constant_buffers_after = last_declaration({D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS, D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER});
-      size_t resources_after = last_declaration({D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS, D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER, D3D10_SB_OPCODE_DCL_SAMPLER, D3D10_SB_OPCODE_DCL_RESOURCE});
-      const size_t inputs_after = last_declaration({D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS, D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER, D3D10_SB_OPCODE_DCL_SAMPLER, D3D10_SB_OPCODE_DCL_RESOURCE, D3D10_SB_OPCODE_DCL_INPUT,
-         D3D10_SB_OPCODE_DCL_INPUT_SGV, D3D10_SB_OPCODE_DCL_INPUT_SIV});
+      size_t resources_after = last_declaration({D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS, D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER, D3D10_SB_OPCODE_DCL_SAMPLER, D3D10_SB_OPCODE_DCL_RESOURCE,
+         D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED, D3D11_SB_OPCODE_DCL_RESOURCE_RAW});
+      const size_t inputs_after = last_declaration({D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS, D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER, D3D10_SB_OPCODE_DCL_SAMPLER, D3D10_SB_OPCODE_DCL_RESOURCE,
+         D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED, D3D11_SB_OPCODE_DCL_RESOURCE_RAW, D3D10_SB_OPCODE_DCL_INPUT, D3D10_SB_OPCODE_DCL_INPUT_SGV, D3D10_SB_OPCODE_DCL_INPUT_SIV, D3D10_SB_OPCODE_DCL_INPUT_PS,
+         D3D10_SB_OPCODE_DCL_INPUT_PS_SGV, D3D10_SB_OPCODE_DCL_INPUT_PS_SIV});
+      const size_t targets_after = FindLastTargetDeclaration(tokens, instructions, first_body);
+      if (!added_output_declarations.empty() && targets_after == first_body)
+         return refuse("shader without a target to follow");
       // A group the shader lacks goes with the next one
       if (resources_after == first_body)
       {
@@ -1006,7 +1090,8 @@ namespace DXBC
       std::vector<uint32_t> patched = CopyDeclarations(stock_tokens, instructions, first_body, template_temps + uint32_t(output_reads.size() + outputs.size()), &first_temp, [&](size_t i)
          {
             std::vector<uint32_t> added;
-            for (const auto& [after, group] : {std::pair{constant_buffers_after, &added_constant_buffers}, std::pair{resources_after, &added_resources}, std::pair{inputs_after, &added_inputs}})
+            for (const auto& [after, group] : {std::pair{constant_buffers_after, &added_constant_buffers}, std::pair{resources_after, &added_resources}, std::pair{inputs_after, &added_inputs},
+                    std::pair{targets_after, &added_output_declarations}})
             {
                if (after == i)
                {
@@ -1135,6 +1220,26 @@ namespace DXBC
       }
       patched.insert(patched.end(), tokens.begin() + instructions.back().begin, tokens.end());
 
-      return FinishPatchProgram(patched, size);
+      if (!inputs_added && added_output_count == 0)
+         return FinishPatchProgram(patched, size);
+      // The whole container, with the shader's version token
+      Chunk* const program = FindChunk(&chunks, FourCC("SHEX"), FourCC("SHDR"));
+      if (!program || program->data.size() < 4)
+         return refuse("shader without a program chunk");
+      std::memcpy(patched.data(), program->data.data(), 4);
+      WriteProgram(&patched, program);
+      if (inputs_added)
+      {
+         input_signature->data = WriteSignature(inputs);
+      }
+      if (added_output_count != 0)
+      {
+         output_signature->data = WriteSignature(stock_outputs);
+      }
+      const std::vector<uint8_t> patched_container = WriteChunks(chunks);
+      *size = patched_container.size();
+      auto result = std::make_unique<std::byte[]>(*size);
+      std::memcpy(result.get(), patched_container.data(), *size);
+      return result;
    }
 } // namespace DXBC
