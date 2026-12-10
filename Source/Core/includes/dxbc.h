@@ -8,6 +8,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -531,6 +532,65 @@ namespace DXBC
       std::memcpy(program->data.data(), tokens->data(), program->data.size());
    }
 
+   // "ReadProgram" on a "Game::PatchShaderBytecodeSync" program ("code": the tokens after the version and length ones)
+   inline bool ReadPatchProgram(const std::byte* code, size_t size, std::vector<uint32_t>* tokens, std::vector<Instruction>* instructions, size_t* first_body)
+   {
+      if (size % sizeof(uint32_t) != 0)
+         return false;
+      Chunk program{.fourcc = FourCC("SHEX"), .data = std::vector<uint8_t>(8 + size)};
+      const uint32_t header[2] = {0, uint32_t(program.data.size() / sizeof(uint32_t))};
+      std::memcpy(program.data.data(), header, sizeof(header));
+      std::memcpy(program.data.data() + sizeof(header), code, size);
+      return ReadProgram(program, tokens, instructions, first_body);
+   }
+
+   // The patched tokens (from "ReadPatchProgram") back as a "Game::PatchShaderBytecodeSync" program, "size" set to its size
+   inline std::unique_ptr<std::byte[]> FinishPatchProgram(const std::vector<uint32_t>& patched, size_t* size)
+   {
+      *size = (patched.size() - 2) * sizeof(uint32_t);
+      auto code = std::make_unique<std::byte[]>(*size);
+      std::memcpy(code.get(), patched.data() + 2, *size);
+      return code;
+   }
+
+   // The body ends in its only ret (and has one)
+   inline bool EndsInOnlyReturn(const std::vector<Instruction>& instructions, size_t first_body)
+   {
+      return first_body < instructions.size() && instructions.back().opcode == D3D10_SB_OPCODE_RET &&
+             std::none_of(instructions.begin() + first_body, instructions.end() - 1, [](const Instruction& instruction)
+                { return instruction.opcode == D3D10_SB_OPCODE_RET || instruction.opcode == D3D10_SB_OPCODE_RETC; });
+   }
+
+   // Appends the body but its final ret to "patched", each operand of output register r retyped to temp "output_temp(r)" unless that
+   // is "UINT32_MAX". False on unreadable operands or a relatively indexed output.
+   template <typename OutputTemp>
+   bool CopyBodyWithOutputsInTemps(const std::vector<uint32_t>& tokens, const std::vector<Instruction>& instructions, size_t first_body, OutputTemp&& output_temp, std::vector<uint32_t>* patched)
+   {
+      for (size_t i = first_body; i + 1 < instructions.size(); i++)
+      {
+         const Instruction& instruction = instructions[i];
+         const size_t offset = patched->size();
+         patched->insert(patched->end(), tokens.begin() + instruction.begin, tokens.begin() + instruction.begin + instruction.length);
+         bool supported = true;
+         const bool walked = WalkOperands(tokens, instruction, [&](size_t token_position, size_t index_position)
+            {
+               uint32_t& token = (*patched)[offset + token_position - instruction.begin];
+               if (DECODE_D3D10_SB_OPERAND_TYPE(token) != D3D10_SB_OPERAND_TYPE_OUTPUT)
+                  return true;
+               if (index_position == no_index || DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, token) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
+                  return supported = false;
+               if (const uint32_t temp = output_temp(tokens[index_position]); temp != UINT32_MAX)
+               {
+                  token = (token & ~D3D10_SB_OPERAND_TYPE_MASK) | ENCODE_D3D10_SB_OPERAND_TYPE(D3D10_SB_OPERAND_TYPE_TEMP);
+                  (*patched)[offset + index_position - instruction.begin] = temp;
+               }
+               return true; });
+         if (!walked || !supported)
+            return false;
+      }
+      return true;
+   }
+
    // The clamp a pixel shader's UNORM render target 0 applied, put back for when that target is upgraded to float. SATURATE:
    // saturate(o0). UNORM8 also rounds to the 8-bit target's 1/255 steps: consumers that decode around 128/255 (an encoded 0.5 stores
    // as that) read a written 0.5 as a small offset otherwise. BLEND_INPUT clamps only what blending needs, rgb >= 0 and alpha in
@@ -550,18 +610,10 @@ namespace DXBC
    // another return, a relatively indexed output or nothing to clamp.
    inline std::unique_ptr<std::byte[]> ClampOutput0(const std::byte* code, size_t* size, Output0Clamp clamp = Output0Clamp::SATURATE, uint32_t components = 0xF)
    {
-      if (*size % sizeof(uint32_t) != 0)
-         return nullptr;
-      Chunk program{.fourcc = FourCC("SHEX"), .data = std::vector<uint8_t>(8 + *size)};
-      const uint32_t header[2] = {0, uint32_t(program.data.size() / sizeof(uint32_t))};
-      std::memcpy(program.data.data(), header, sizeof(header));
-      std::memcpy(program.data.data() + sizeof(header), code, *size);
       std::vector<uint32_t> tokens;
       std::vector<Instruction> instructions;
       size_t first_body = 0;
-      if (!ReadProgram(program, &tokens, &instructions, &first_body) || first_body >= instructions.size() || instructions.back().opcode != D3D10_SB_OPCODE_RET ||
-          std::ranges::any_of(instructions.begin() + first_body, instructions.end() - 1, [](const Instruction& instruction)
-             { return instruction.opcode == D3D10_SB_OPCODE_RET || instruction.opcode == D3D10_SB_OPCODE_RETC; }))
+      if (!ReadPatchProgram(code, *size, &tokens, &instructions, &first_body) || !EndsInOnlyReturn(instructions, first_body))
          return nullptr;
       // BLEND_INPUT: "mask" (rgb) gets the max, alpha the saturate
       const uint32_t mask = (clamp == Output0Clamp::BLEND_INPUT ? (components & 0x7) : (components & 0xF));
@@ -572,28 +624,9 @@ namespace DXBC
       uint32_t color;
       std::vector<uint32_t> patched = CopyDeclarations(tokens, instructions, first_body, 1, &color, [](size_t)
          { return std::vector<uint32_t>(); });
-      for (size_t i = first_body; i + 1 < instructions.size(); i++)
-      {
-         const Instruction& instruction = instructions[i];
-         const size_t offset = patched.size();
-         patched.insert(patched.end(), tokens.begin() + instruction.begin, tokens.begin() + instruction.begin + instruction.length);
-         bool supported = true;
-         const bool walked = WalkOperands(tokens, instruction, [&](size_t token_position, size_t index_position)
-            {
-               uint32_t& token = patched[offset + token_position - instruction.begin];
-               if (DECODE_D3D10_SB_OPERAND_TYPE(token) != D3D10_SB_OPERAND_TYPE_OUTPUT)
-                  return true;
-               if (index_position == no_index || DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, token) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
-                  return supported = false;
-               if (tokens[index_position] == 0)
-               {
-                  token = (token & ~D3D10_SB_OPERAND_TYPE_MASK) | ENCODE_D3D10_SB_OPERAND_TYPE(D3D10_SB_OPERAND_TYPE_TEMP);
-                  patched[offset + index_position - instruction.begin] = color;
-               }
-               return true; });
-         if (!walked || !supported)
-            return nullptr;
-      }
+      if (!CopyBodyWithOutputsInTemps(tokens, instructions, first_body, [&](uint32_t reg)
+             { return (reg == 0 ? color : UINT32_MAX); }, &patched))
+         return nullptr;
 
       // Signature masks are plain component bits (x = 1), the operand token masks the same shifted
       const auto output = [](uint32_t mask)
@@ -634,10 +667,7 @@ namespace DXBC
       }
       patched.insert(patched.end(), tokens.begin() + instructions.back().begin, tokens.end());
 
-      *size = (patched.size() - 2) * sizeof(uint32_t);
-      auto new_code = std::make_unique<std::byte[]>(*size);
-      std::memcpy(new_code.get(), patched.data() + 2, *size);
-      return new_code;
+      return FinishPatchProgram(patched, size);
    }
 
    // For "Game::PatchShaderBytecodeSync" ("code": the program after its version and length tokens, "size" its size in and out).
@@ -646,16 +676,10 @@ namespace DXBC
    // shader doesn't read that row, may read it through a relative index, or already declares "to_slot".
    inline std::unique_ptr<std::byte[]> RedirectConstantRow(const std::byte* code, size_t* size, uint32_t from_slot, uint32_t from_row, uint32_t to_slot, uint32_t to_row)
    {
-      if (*size % sizeof(uint32_t) != 0)
-         return nullptr;
-      Chunk program{.fourcc = FourCC("SHEX"), .data = std::vector<uint8_t>(8 + *size)};
-      const uint32_t header[2] = {0, uint32_t(program.data.size() / sizeof(uint32_t))};
-      std::memcpy(program.data.data(), header, sizeof(header));
-      std::memcpy(program.data.data() + sizeof(header), code, *size);
       std::vector<uint32_t> tokens;
       std::vector<Instruction> instructions;
       size_t first_body = 0;
-      if (!ReadProgram(program, &tokens, &instructions, &first_body))
+      if (!ReadPatchProgram(code, *size, &tokens, &instructions, &first_body))
          return nullptr;
       // The new declaration joins the source's (operand token, slot, size: SM5's 3D form isn't used below SM5.1)
       const auto constant_buffer_slot = [&](const Instruction& instruction)
@@ -711,9 +735,406 @@ namespace DXBC
       if (!redirected)
          return nullptr;
 
-      *size = (patched.size() - 2) * sizeof(uint32_t);
-      auto new_code = std::make_unique<std::byte[]>(*size);
-      std::memcpy(new_code.get(), patched.data() + 2, *size);
-      return new_code;
+      return FinishPatchProgram(patched, size);
+   }
+
+   // A register of the patched shader a template register stands for, its components "component_shift" higher (a float2 template
+   // output written to .zw: 2)
+   struct SpliceRegister
+   {
+      uint32_t reg = 0;
+      uint32_t component_shift = 0;
+   };
+
+   // For "Game::PatchShaderBytecodeSync" ("code": the program after its version and length tokens, "size" its size in and out;
+   // "container" the whole shader). Runs a compiled template shader's program after the shader's own, before its final ret: an
+   // HLSL block appended to a shader without decompiling it. The template's inputs map to the shader's by semantic, except
+   // "SPLICE_OUTPUT<i>", the shader's final value of output register "output_reads[i]" (each register once; its writes go to an added temp, copied to
+   // the output before the template runs, as "ClampOutput0"). Template output register i writes "outputs[i]" (through a temp). Temps follow the
+   // shader's; constant buffers and resources keep their slots (a buffer both declare takes the larger size). Null, with the reason
+   // in "error", if the shader has another return, a call, custom data, an index range or a relatively indexed output, or the
+   // template uses an input the shader lacks, a component past its signature, an indexable temp or an immediate constant buffer.
+   inline std::unique_ptr<std::byte[]> SpliceBeforeReturn(const std::byte* code, size_t* size, const std::byte* container, size_t container_size, std::span<const uint32_t> template_container,
+      std::span<const SpliceRegister> outputs, std::span<const SpliceRegister> output_reads, std::string* error)
+   {
+      const auto refuse = [&](const char* reason) -> std::unique_ptr<std::byte[]>
+      {
+         if (error)
+         {
+            *error = reason;
+         }
+         return nullptr;
+      };
+      // Programs ending in their only ret, without calls (labels), custom data (an immediate constant buffer) or index ranges
+      const auto single_return = [](const std::vector<Instruction>& instructions, size_t first_body)
+      {
+         return EndsInOnlyReturn(instructions, first_body) && std::none_of(instructions.begin(), instructions.end() - 1, [](const Instruction& instruction)
+                                                                 {
+                                                                    switch (instruction.opcode)
+                                                                    {
+                                                                    case D3D10_SB_OPCODE_CALL:
+                                                                    case D3D10_SB_OPCODE_CALLC:
+                                                                    case D3D10_SB_OPCODE_LABEL:
+                                                                    case D3D10_SB_OPCODE_CUSTOMDATA:
+                                                                    case D3D10_SB_OPCODE_DCL_INDEX_RANGE:
+                                                                    case D3D11_SB_OPCODE_INTERFACE_CALL:
+                                                                       return true;
+                                                                    default:
+                                                                       return false;
+                                                                    } });
+      };
+      const auto component_mask = [](uint32_t operand)
+      { return (operand & D3D10_SB_OPERAND_4_COMPONENT_MASK_MASK) >> 4; };
+      const auto is_input_declaration = [](D3D10_SB_OPCODE_TYPE opcode)
+      { return opcode == D3D10_SB_OPCODE_DCL_INPUT || opcode == D3D10_SB_OPCODE_DCL_INPUT_SGV || opcode == D3D10_SB_OPCODE_DCL_INPUT_SIV; };
+      const auto is_output_declaration = [](D3D10_SB_OPCODE_TYPE opcode)
+      { return opcode == D3D10_SB_OPCODE_DCL_OUTPUT || opcode == D3D10_SB_OPCODE_DCL_OUTPUT_SGV || opcode == D3D10_SB_OPCODE_DCL_OUTPUT_SIV; };
+
+      std::vector<uint32_t> tokens;
+      std::vector<Instruction> instructions;
+      size_t first_body = 0;
+      std::vector<Chunk> chunks;
+      std::vector<SignatureElement> inputs;
+      const Chunk* input_signature = nullptr;
+      if (ReadChunks(reinterpret_cast<const uint8_t*>(container), container_size, &chunks))
+      {
+         input_signature = FindChunk(&chunks, FourCC("ISGN"));
+      }
+      if (!input_signature || !ReadSignature(input_signature->data, &inputs) || !ReadPatchProgram(code, *size, &tokens, &instructions, &first_body))
+         return refuse("unreadable shader");
+      if (!single_return(instructions, first_body))
+         return refuse("shader control flow (another return, a call, custom data or an index range)");
+
+      std::vector<Chunk> template_chunks;
+      std::vector<SignatureElement> template_inputs;
+      std::vector<uint32_t> template_tokens;
+      std::vector<Instruction> template_instructions;
+      size_t template_first_body = 0;
+      const Chunk* template_program = nullptr;
+      const Chunk* template_input_signature = nullptr;
+      if (ReadChunks(reinterpret_cast<const uint8_t*>(template_container.data()), template_container.size_bytes(), &template_chunks))
+      {
+         template_program = FindChunk(&template_chunks, FourCC("SHEX"), FourCC("SHDR"));
+         template_input_signature = FindChunk(&template_chunks, FourCC("ISGN"));
+      }
+      if (!template_program || !template_input_signature || !ReadSignature(template_input_signature->data, &template_inputs) ||
+          !ReadProgram(*template_program, &template_tokens, &template_instructions, &template_first_body) || !single_return(template_instructions, template_first_body))
+         return refuse("unreadable template");
+
+      // Each output read goes to the read temp of its index
+      for (size_t read_index = 0; read_index < output_reads.size(); read_index++)
+      {
+         if (std::ranges::any_of(output_reads.first(read_index), [&](const SpliceRegister& read)
+                { return read.reg == output_reads[read_index].reg; }))
+            return refuse("output register read twice");
+      }
+      // Template input register -> the shader's input register, or the read temp (by "output_reads" index) of a SPLICE_OUTPUT
+      static constexpr uint32_t unmapped = UINT32_MAX;
+      struct InputMapping
+      {
+         uint32_t reg = unmapped;
+         bool output_read = false;
+         uint32_t component_shift = 0;
+      };
+      std::unordered_map<uint32_t, InputMapping> input_mappings;
+      for (const SignatureElement& element : template_inputs)
+      {
+         const auto [mapping, added] = input_mappings.try_emplace(element.reg);
+         if (!added)
+            return refuse("template input register with two elements");
+         if (_stricmp(element.name.c_str(), "SPLICE_OUTPUT") == 0)
+         {
+            if (element.semantic_index >= output_reads.size())
+               return refuse("template SPLICE_OUTPUT past the output reads");
+            mapping->second = {.reg = element.semantic_index, .output_read = true, .component_shift = output_reads[element.semantic_index].component_shift};
+            continue;
+         }
+         const auto stock = std::ranges::find_if(inputs, [&](const SignatureElement& input)
+            { return input.semantic_index == element.semantic_index && _stricmp(input.name.c_str(), element.name.c_str()) == 0; });
+         if (stock != inputs.end())
+         {
+            mapping->second.reg = stock->reg;
+         }
+      }
+      const auto stock_input_mask = [&](uint32_t reg)
+      {
+         uint32_t mask = 0;
+         for (const SignatureElement& input : inputs)
+         {
+            if (input.reg == reg)
+            {
+               mask |= input.mask;
+            }
+         }
+         return mask;
+      };
+
+      // The shader's declared output components
+      std::unordered_map<uint32_t, uint32_t> output_masks;
+      for (size_t i = 0; i < first_body; i++)
+      {
+         const Instruction& instruction = instructions[i];
+         if (is_output_declaration(instruction.opcode))
+         {
+            output_masks[tokens[instruction.begin + 2]] |= component_mask(tokens[instruction.begin + 1]);
+         }
+      }
+      for (const SpliceRegister& read : output_reads)
+      {
+         if (!output_masks.contains(read.reg))
+            return refuse("output read of an undeclared register");
+      }
+
+      // The template's declarations: merged into the shader's (edited in place, same lengths) or added after their group
+      std::vector<uint32_t> stock_tokens = tokens;
+      std::vector<uint32_t> template_output_masks(outputs.size());
+      std::vector<uint32_t> added_constant_buffers, added_resources, added_inputs;
+      uint32_t template_temps = 0;
+      for (size_t i = 0; i < template_first_body; i++)
+      {
+         const Instruction& declaration = template_instructions[i];
+         const auto declared = [&](D3D10_SB_OPCODE_TYPE opcode, uint32_t slot)
+         {
+            return std::find_if(instructions.begin(), instructions.begin() + first_body, [&](const Instruction& instruction)
+               { return instruction.opcode == opcode && instruction.length == declaration.length && tokens[instruction.begin + 2] == slot; });
+         };
+         const auto copy = [&](std::vector<uint32_t>* added)
+         { added->insert(added->end(), template_tokens.begin() + declaration.begin, template_tokens.begin() + declaration.begin + declaration.length); };
+         switch (declaration.opcode)
+         {
+         case D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS:
+            break;
+         case D3D10_SB_OPCODE_DCL_TEMPS:
+            template_temps = template_tokens[declaration.begin + 1];
+            break;
+         case D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER:
+         {
+            // Opcode (access pattern), operand, slot, rows
+            if (declaration.length != 4)
+               return refuse("template constant buffer declaration");
+            const auto stock = declared(D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER, template_tokens[declaration.begin + 2]);
+            if (stock == instructions.begin() + first_body)
+            {
+               copy(&added_constant_buffers);
+               break;
+            }
+            uint32_t& rows = stock_tokens[stock->begin + 3];
+            rows = (std::max)(rows, template_tokens[declaration.begin + 3]);
+            if (DECODE_D3D10_SB_CONSTANT_BUFFER_ACCESS_PATTERN(template_tokens[declaration.begin]) == D3D10_SB_CONSTANT_BUFFER_DYNAMIC_INDEXED)
+            {
+               stock_tokens[stock->begin] = (stock_tokens[stock->begin] & ~D3D10_SB_CONSTANT_BUFFER_ACCESS_PATTERN_MASK) | ENCODE_D3D10_SB_D3D10_SB_CONSTANT_BUFFER_ACCESS_PATTERN(D3D10_SB_CONSTANT_BUFFER_DYNAMIC_INDEXED);
+            }
+            break;
+         }
+         case D3D10_SB_OPCODE_DCL_RESOURCE:
+         {
+            const auto stock = declared(D3D10_SB_OPCODE_DCL_RESOURCE, template_tokens[declaration.begin + 2]);
+            if (stock == instructions.begin() + first_body)
+            {
+               copy(&added_resources);
+            }
+            else if (!std::equal(template_tokens.begin() + declaration.begin, template_tokens.begin() + declaration.begin + declaration.length, tokens.begin() + stock->begin))
+            {
+               return refuse("template resource declared differently");
+            }
+            break;
+         }
+         case D3D10_SB_OPCODE_DCL_INPUT:
+         case D3D10_SB_OPCODE_DCL_INPUT_SGV:
+         {
+            const auto found = input_mappings.find(template_tokens[declaration.begin + 2]);
+            const InputMapping mapping = (found != input_mappings.end() ? found->second : InputMapping{});
+            if (mapping.output_read)
+               break;
+            const uint32_t mask = component_mask(template_tokens[declaration.begin + 1]);
+            if (mapping.reg == unmapped || (mask & ~stock_input_mask(mapping.reg)) != 0)
+               return refuse("template input the shader lacks");
+            const auto stock = std::find_if(instructions.begin(), instructions.begin() + first_body, [&](const Instruction& instruction)
+               { return is_input_declaration(instruction.opcode) && tokens[instruction.begin + 2] == mapping.reg; });
+            if (stock == instructions.begin() + first_body)
+            {
+               const size_t added = added_inputs.size();
+               copy(&added_inputs);
+               added_inputs[added + 2] = mapping.reg;
+            }
+            else if (stock->opcode != declaration.opcode)
+            {
+               return refuse("template input declared differently");
+            }
+            else
+            {
+               stock_tokens[stock->begin + 1] |= mask << 4;
+            }
+            break;
+         }
+         case D3D10_SB_OPCODE_DCL_OUTPUT:
+         {
+            const uint32_t reg = template_tokens[declaration.begin + 2];
+            if (reg >= outputs.size())
+               return refuse("template output past the outputs");
+            template_output_masks[reg] |= component_mask(template_tokens[declaration.begin + 1]);
+            if (((template_output_masks[reg] << outputs[reg].component_shift) & ~output_masks[outputs[reg].reg]) != 0)
+               return refuse("template output components the shader doesn't declare");
+            break;
+         }
+         case D3D10_SB_OPCODE_DCL_INPUT_SIV:
+            return refuse("template system value input");
+         default:
+            return refuse("template declaration (indexable temp, sampler, ...)");
+         }
+      }
+
+      const auto last_declaration = [&](std::initializer_list<D3D10_SB_OPCODE_TYPE> opcodes)
+      { return FindLastDeclaration(instructions, first_body, opcodes); };
+      size_t constant_buffers_after = last_declaration({D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS, D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER});
+      size_t resources_after = last_declaration({D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS, D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER, D3D10_SB_OPCODE_DCL_SAMPLER, D3D10_SB_OPCODE_DCL_RESOURCE});
+      const size_t inputs_after = last_declaration({D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS, D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER, D3D10_SB_OPCODE_DCL_SAMPLER, D3D10_SB_OPCODE_DCL_RESOURCE, D3D10_SB_OPCODE_DCL_INPUT,
+         D3D10_SB_OPCODE_DCL_INPUT_SGV, D3D10_SB_OPCODE_DCL_INPUT_SIV});
+      // A group the shader lacks goes with the next one
+      if (resources_after == first_body)
+      {
+         resources_after = inputs_after;
+      }
+      if (constant_buffers_after == first_body)
+      {
+         constant_buffers_after = resources_after;
+      }
+      if (inputs_after == first_body)
+         return refuse("shader without declarations to follow");
+
+      uint32_t first_temp = 0;
+      std::vector<uint32_t> patched = CopyDeclarations(stock_tokens, instructions, first_body, template_temps + uint32_t(output_reads.size() + outputs.size()), &first_temp, [&](size_t i)
+         {
+            std::vector<uint32_t> added;
+            for (const auto& [after, group] : {std::pair{constant_buffers_after, &added_constant_buffers}, std::pair{resources_after, &added_resources}, std::pair{inputs_after, &added_inputs}})
+            {
+               if (after == i)
+               {
+                  added.insert(added.end(), group->begin(), group->end());
+               }
+            }
+            return added; });
+      const uint32_t first_read_temp = first_temp + template_temps;
+      const uint32_t first_output_temp = first_read_temp + uint32_t(output_reads.size());
+
+      // The shader's body, writes to the read outputs retyped to their temps
+      const auto read_temp = [&](uint32_t reg)
+      {
+         const auto read = std::ranges::find(output_reads, reg, &SpliceRegister::reg);
+         return (read != output_reads.end() ? first_read_temp + uint32_t(read - output_reads.begin()) : UINT32_MAX);
+      };
+      if (!CopyBodyWithOutputsInTemps(tokens, instructions, first_body, read_temp, &patched))
+         return refuse("unreadable operands or a relatively indexed output");
+      for (size_t read_index = 0; read_index < output_reads.size(); read_index++)
+      {
+         const uint32_t reg = output_reads[read_index].reg;
+         patched.insert(patched.end(), {Opcode(D3D10_SB_OPCODE_MOV, 5), Destination(D3D10_SB_OPERAND_TYPE_OUTPUT, output_masks[reg] << 4), reg, Source(D3D10_SB_OPERAND_TYPE_TEMP, 0, 1, 2, 3), first_read_temp + uint32_t(read_index)});
+      }
+
+      // The template's body, remapped: its outputs written to temps, copied to the shader's outputs after it (a lane shift of a
+      // written mask would need every source of the instruction shifted too), its output reads' swizzles shifted
+      const auto shift_components = [](uint32_t* token, uint32_t shift)
+      {
+         switch (DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(*token))
+         {
+         case D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE:
+         {
+            uint32_t components[4];
+            for (uint32_t component = 0; component < 4; component++)
+            {
+               components[component] = DECODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_SOURCE(*token, component) + shift;
+               if (components[component] > 3)
+                  return false;
+            }
+            *token = (*token & ~D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MASK) | ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE(components[0], components[1], components[2], components[3]);
+            return true;
+         }
+         case D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE:
+         {
+            const uint32_t component = DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(*token) + shift;
+            *token = (*token & ~D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MASK) | ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(component);
+            return component <= 3;
+         }
+         default:
+            return shift == 0;
+         }
+      };
+      const char* template_problem = nullptr;
+      for (size_t i = template_first_body; i + 1 < template_instructions.size(); i++)
+      {
+         const Instruction& instruction = template_instructions[i];
+         const size_t offset = patched.size();
+         patched.insert(patched.end(), template_tokens.begin() + instruction.begin, template_tokens.begin() + instruction.begin + instruction.length);
+         const bool walked = WalkOperands(template_tokens, instruction, [&](size_t token_position, size_t index_position)
+            {
+               uint32_t& token = patched[offset + token_position - instruction.begin];
+               const D3D10_SB_OPERAND_TYPE type = DECODE_D3D10_SB_OPERAND_TYPE(token);
+               if (type == D3D10_SB_OPERAND_TYPE_INDEXABLE_TEMP || type == D3D10_SB_OPERAND_TYPE_IMMEDIATE_CONSTANT_BUFFER)
+               {
+                  template_problem = "template indexable temp or immediate constant buffer";
+                  return false;
+               }
+               if (type != D3D10_SB_OPERAND_TYPE_TEMP && type != D3D10_SB_OPERAND_TYPE_INPUT && type != D3D10_SB_OPERAND_TYPE_OUTPUT)
+                  return true;
+               if (index_position == no_index || DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, token) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
+               {
+                  template_problem = "template relatively indexed register";
+                  return false;
+               }
+               uint32_t& index = patched[offset + index_position - instruction.begin];
+               switch (type)
+               {
+               case D3D10_SB_OPERAND_TYPE_TEMP:
+                  index += first_temp;
+                  return true;
+               case D3D10_SB_OPERAND_TYPE_OUTPUT:
+                  if (index >= outputs.size())
+                  {
+                     template_problem = "template output outside the outputs";
+                     return false;
+                  }
+                  token = (token & ~D3D10_SB_OPERAND_TYPE_MASK) | ENCODE_D3D10_SB_OPERAND_TYPE(D3D10_SB_OPERAND_TYPE_TEMP);
+                  index += first_output_temp;
+                  return true;
+               default:
+               {
+                  const auto mapping = input_mappings.find(index);
+                  if (mapping == input_mappings.end() || mapping->second.reg == unmapped)
+                  {
+                     template_problem = "template input the shader lacks";
+                     return false;
+                  }
+                  if (mapping->second.output_read)
+                  {
+                     token = (token & ~D3D10_SB_OPERAND_TYPE_MASK) | ENCODE_D3D10_SB_OPERAND_TYPE(D3D10_SB_OPERAND_TYPE_TEMP);
+                     index = first_read_temp + mapping->second.reg;
+                     if (!shift_components(&token, mapping->second.component_shift))
+                     {
+                        template_problem = "template output read past the register";
+                        return false;
+                     }
+                     return true;
+                  }
+                  index = mapping->second.reg;
+                  return true;
+               }
+               } });
+         if (!walked)
+            return refuse(template_problem ? template_problem : "unreadable template operands");
+      }
+      for (size_t i = 0; i < outputs.size(); i++)
+      {
+         if (template_output_masks[i] == 0)
+            continue;
+         // Lane c + shift reads template component c
+         const uint32_t shift = outputs[i].component_shift;
+         const auto lane = [&](uint32_t component)
+         { return component >= shift ? component - shift : 0; };
+         patched.insert(patched.end(), {Opcode(D3D10_SB_OPCODE_MOV, 5), Destination(D3D10_SB_OPERAND_TYPE_OUTPUT, (template_output_masks[i] << shift) << 4), outputs[i].reg,
+                                          Source(D3D10_SB_OPERAND_TYPE_TEMP, lane(0), lane(1), lane(2), lane(3)), first_output_temp + uint32_t(i)});
+      }
+      patched.insert(patched.end(), tokens.begin() + instructions.back().begin, tokens.end());
+
+      return FinishPatchProgram(patched, size);
    }
 } // namespace DXBC
