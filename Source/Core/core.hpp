@@ -13357,13 +13357,13 @@ namespace
 #if DEVELOPMENT || ENABLE_POST_DRAW_DISPATCH_CALLBACK
       std::function<void()> draw_lambda = [&]()
       {
-         if (instance_count > 1)
+         // ReShade reports Draw() as 1 instance from 0: anything else came from DrawInstanced() (e.g. 1 instance from an offset)
+         if (instance_count != 1 || first_instance != 0)
          {
             native_device_context->DrawInstanced(vertex_count, instance_count, first_vertex, first_instance);
          }
          else
          {
-            ASSERT_ONCE(first_instance == 0);
             native_device_context->Draw(vertex_count, first_vertex);
          }
       };
@@ -13551,13 +13551,13 @@ namespace
 #if DEVELOPMENT || ENABLE_POST_DRAW_DISPATCH_CALLBACK
       std::function<void()> draw_lambda = [&]()
       {
-         if (instance_count > 1)
+         // ReShade reports DrawIndexed() as 1 instance from 0: anything else came from DrawIndexedInstanced() (e.g. 1 instance from an offset)
+         if (instance_count != 1 || first_instance != 0)
          {
             native_device_context->DrawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
          }
          else
          {
-            ASSERT_ONCE(first_instance == 0);
             native_device_context->DrawIndexed(index_count, first_index, vertex_offset);
          }
       };
