@@ -5,7 +5,7 @@
 #include <array>
 #include <cstdint>
 
-// First-person view model skinned VS replaced by Shaders/<game>/ViewModelSkinnedVS_0x<HASH>.vs_5_0.hlsl
+// First-person view model skinned VS, their motion block spliced in at creation (MotionSpliceTable.h)
 constexpr std::array<uint32_t, 53> SHADER_HASHES_VIEWMODEL_SKINNED_VS = {
    0x059D516B, 0x0B52C17D, 0x13F2EDCA, 0x18C26CCD, 0x1C461F37, 0x1D2C8D09, 0x271A036F, 0x2C89F255,
    0x2E4C04D6, 0x39CC49A4, 0x3FAA476C, 0x535C6C07, 0x537BB3C9, 0x56EAC872, 0x5BA0742F, 0x5BC43929,

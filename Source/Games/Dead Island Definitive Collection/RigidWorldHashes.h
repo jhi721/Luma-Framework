@@ -5,8 +5,9 @@
 #include <array>
 #include <cstdint>
 
-// Rigid instanced world VS replaced by Shaders/<game>/RigidWorldVS_0x<HASH>.vs_5_0.hlsl: their object motion reads the current
-// and previous world of each moved instance that main.cpp uploads to the VS t32 (entry SV_InstanceID * 2 + table)
+// Rigid instanced world VS whose object motion reads the current and previous world of each moved instance that main.cpp
+// uploads to the VS t32 (entry SV_InstanceID * 2 + table): spliced at creation (MotionSpliceTable.h), the wind ones below
+// replaced
 constexpr std::array<uint32_t, 159> SHADER_HASHES_RIGID_WORLD_VS = {
    0x00DAE735, 0x02D236D8, 0x02D5FCE8, 0x04293D61, 0x04A979F7, 0x06DBBA35, 0x0793C5B1, 0x07D2D61D,
    0x07F54CBD, 0x08D2B185, 0x0A5554FA, 0x0BF789D4, 0x0D70D275, 0x0F609EB7, 0x10511927, 0x124EFC86,
@@ -28,3 +29,33 @@ constexpr std::array<uint32_t, 159> SHADER_HASHES_RIGID_WORLD_VS = {
    0xD9CC737A, 0xDD2934BA, 0xDF7ED242, 0xE3D95C0A, 0xE421F5B8, 0xE4FB390A, 0xE7896DE3, 0xE81F36FB,
    0xE95CF77A, 0xEAAC1D11, 0xEAF7669A, 0xEEDBE3B9, 0xEF2B5185, 0xF0765DB9, 0xF1ACAE5F, 0xF3F6A1E1,
    0xF551E99D, 0xF6D8936D, 0xF7BE2CD4, 0xFC6C0D3F, 0xFC92CD5B, 0xFD09832A, 0xFE2F3380};
+
+// The wind VS (a second stock run for the previous position), replaced by Shaders/<game>/RigidWorldWindVS_0x########.vs_5_0.hlsl
+constexpr std::array<uint32_t, 27> SHADER_HASHES_RIGID_WORLD_WIND_VS = {
+   0x06DBBA35,
+   0x0D70D275,
+   0x1C4D9716,
+   0x25EEDD29,
+   0x3B47CF72,
+   0x44FB43B5,
+   0x6051D62C,
+   0x6AB8D53C,
+   0x6F977351,
+   0x754F706E,
+   0x7B88555A,
+   0x809D84AF,
+   0x8110C73A,
+   0x891CFA5E,
+   0x90A23DE4,
+   0x9D4DD12A,
+   0xA51E492D,
+   0xA6AF7EE4,
+   0xB7D16114,
+   0xBE77A8D1,
+   0xC11B2554,
+   0xC1D5EB0C,
+   0xC9901F88,
+   0xCEF9B783,
+   0xD271DF9F,
+   0xE7896DE3,
+   0xF6D8936D};

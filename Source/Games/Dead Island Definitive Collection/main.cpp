@@ -12,7 +12,7 @@
 // SMAA's area texture without its U-shape smoothing ("SMAA_AreaTex_SharpU.h"), paired with the morphological edge suppression of
 // "Luma_SMAA_impl.hlsl"
 #define SMAA_SMOOTH_U_SHAPES 0
-// The world skinned and morph VS' motion vector block spliced in at creation ("PatchShaderBytecodeSync", SkinnedMotionTable.h)
+// The motion vector blocks spliced into the stock shaders at creation ("PatchShaderBytecodeSync", MotionSpliceTable.h)
 #define LUMA_PATCH_BYTECODE_SYNC 1
 
 #include "..\..\Core\core.hpp"
@@ -28,7 +28,7 @@
 #include "ViewModelRigidHashes.h"
 #include "CameraMotionHashes.h"
 #include "RigidWorldHashes.h"
-#include "SkinnedMotionTable.h"
+#include "MotionSpliceTable.h"
 
 // One addon for Dead Island Definitive Edition (DeadIslandGame.exe) and Riptide Definitive Edition
 // (DeadIslandRiptideGame.exe): both ship the same Chrome Engine renderer code and postprocess shader hashes, so the
@@ -66,14 +66,14 @@ namespace
       0x1C26D023, 0xAB0FB14A, 0x9936601C, 0x63DC8106, 0x95842366, 0xBA423838, 0xCFA02BA5, 0x8B400DBC, 0xE7DEA83B, 0x410B9DED, 0x781D7B13,
       0xEED943B4, 0x82DFF72B, 0x45D95DCB, 0x7E5BB412, 0xAD611F2E, 0x1E2BEF4F, 0xF1EA05F4, 0x81941838};
    const ShaderHashesList shader_hashes_post_process = {.pixel_shaders = {SHADER_HASHES_POST_PROCESS.begin(), SHADER_HASHES_POST_PROCESS.end()}};
-   // First-person view model ("_hl" / hero_*) skinned VS replaced to write the full motion, and the camera-cancel PS they
+   // First-person view model ("_hl" / hero_*) skinned VS, their motion block spliced in at creation, and the camera-cancel PS they
    // pair with (ViewModelHashes.h)
    const ShaderHashesList shader_hashes_viewmodel_vs = {.vertex_shaders = {SHADER_HASHES_VIEWMODEL_SKINNED_VS.begin(), SHADER_HASHES_VIEWMODEL_SKINNED_VS.end()}};
    const ShaderHashesList shader_hashes_viewmodel_camera_cancel_ps = {.pixel_shaders = {SHADER_HASHES_VIEWMODEL_CAMERA_CANCEL_PS.begin(), SHADER_HASHES_VIEWMODEL_CAMERA_CANCEL_PS.end()}};
-   // First-person rigid instanced items (weapons, knife...) replaced the same way, with the previous world of their instance record from
+   // First-person rigid instanced items (weapons, knife...) spliced the same way, with the previous world of their instance record from
    // "RigidViewModelHook" in b11 (ViewModelRigidHashes.h)
    const ShaderHashesList shader_hashes_viewmodel_rigid_vs = {.vertex_shaders = {SHADER_HASHES_VIEWMODEL_RIGID_VS.begin(), SHADER_HASHES_VIEWMODEL_RIGID_VS.end()}};
-   // Rigid instanced world items (doors, props, vehicles) and the instanced wind VS, replaced to write their object motion from the previous
+   // Rigid instanced world items (doors, props, vehicles) spliced (and the instanced wind VS, replaced) to write their object motion from the previous
    // world of their instance record ("RigidViewModelHook"), read at "INSTANCE_WORLDS_SLOT" (RigidWorldHashes.h, Includes/InstancePrevious.hlsl)
    const ShaderHashesList shader_hashes_rigid_world_vs = {.vertex_shaders = {SHADER_HASHES_RIGID_WORLD_VS.begin(), SHADER_HASHES_RIGID_WORLD_VS.end()}};
    constexpr uint32_t INSTANCE_WORLDS_SLOT = 32;
@@ -85,7 +85,7 @@ namespace
    // "ViewModelConstants" (Includes/CameraRelative.hlsl), for the view model VS and the camera pass replacement
    constexpr uint32_t VIEW_MODEL_CBUFFER_SLOT = 11;
    // The pickup highlight (PS 0xA89B80B3) redraws the item under the crosshair with depth "EQUAL". Replaced (HighlightVS_0x9B23E7BE) to
-   // project like "ViewModelRigidVS_*" when VS b10 is bound: for the meshes those drew this frame (see "relative_projection_meshes"),
+   // project like the spliced view model rigid VS when VS b10 is bound: for the meshes those drew this frame (see "relative_projection_meshes"),
    // with a copy of the per-view b2 they drew with. The stock projection, from its own b2, misses their depth.
    constexpr uint32_t SHADER_HASH_HIGHLIGHT_VS = 0x9B23E7BE;
    constexpr uint32_t HIGHLIGHT_VIEW_CBUFFER_SLOT = 10;
@@ -98,7 +98,7 @@ namespace
    constexpr uint32_t SHADER_HASH_GLASS = 0xB42E3F44;
    constexpr uint32_t SHADER_HASH_PARTICLES = 0xF6780255;
    const ShaderHashesList shader_hashes_reactive = {.pixel_shaders = {SHADER_HASH_WATER, SHADER_HASH_GLASS, SHADER_HASH_PARTICLES}};
-   // Water and particles replaced to write their camera motion at their own depth (CameraMotionHashes.h, SV_Target6) into 1_RG16F_MV,
+   // Water and particles spliced to write their camera motion at their own depth (CameraMotionHashes.h, SV_Target6) into 1_RG16F_MV,
    // bound at "MOTION_VECTOR_SLOT" after the camera pass for the draws whose RT0 blending is off (overwritten) or SRC_ALPHA /
    // INV_SRC_ALPHA (blended the same way by the PS's weight, "PatchedDraws::OnCreateBlendState"). They read copies of the camera
    // pass's b2 and b0 at b9 and b10, which no game shader binds (census of both caches).
@@ -756,7 +756,7 @@ namespace
 
    // IModelObject::EnableMotionBlur(bool) (engine export, RVA 0x13CDF0, also called through the vtable): false clears the skeleton's
    // previous bones pointer (+0x50), so the palette builder writes the current bones as the previous ones too. The
-   // view model replacements ("ViewModelSkinnedVS_*") read those previous bones: every request becomes true.
+   // spliced view model VS read those previous bones: every request becomes true.
    namespace EnableMotionBlurHook
    {
       enum class State : uint32_t
@@ -1354,14 +1354,13 @@ namespace
       }
    } // namespace MorphHook
 
-   // The world skinned and morph target VS (SkinnedMotionTable.h, census of gen_skinned_vs.py and gen_morph_vs.py): their motion vector
-   // pair recomputed relative to the camera by Luma_DI_MotionTemplates.hlsl, spliced before the stock return when the game creates them.
-   // Counted since load, for the luma MCP.
-   namespace SkinnedMotion
+   // The shaders whose motion vectors a template block rewrites (MotionSpliceTable.h, from the census of each family): spliced before
+   // the stock return when the game creates them. Counted since load, for the luma MCP.
+   namespace MotionSplice
    {
       uint32_t patched = 0;
       uint32_t refused = 0;
-   } // namespace SkinnedMotion
+   } // namespace MotionSplice
 
    // Includes/CameraRelative.hlsl "LumaViewModel" (b11)
    struct ViewModelConstants
@@ -1707,23 +1706,24 @@ class DeadIslandGame final : public Game
 public:
    std::unique_ptr<std::byte[]> PatchShaderBytecodeSync(const std::byte* code, size_t& size, reshade::api::pipeline_subobject_type type, uint64_t shader_hash, const std::byte* shader_object, size_t shader_object_size) override
    {
-      if (type != reshade::api::pipeline_subobject_type::vertex_shader)
+      if (type != reshade::api::pipeline_subobject_type::vertex_shader && type != reshade::api::pipeline_subobject_type::pixel_shader)
          return nullptr;
-      const auto entry = std::ranges::lower_bound(SKINNED_MOTION_SHADERS, uint32_t(shader_hash), {}, &SkinnedMotionShader::hash);
-      if (entry == SKINNED_MOTION_SHADERS.end() || entry->hash != uint32_t(shader_hash))
+      const auto entry = std::ranges::lower_bound(MOTION_SPLICE_SHADERS, uint32_t(shader_hash), {}, &MotionSpliceShader::hash);
+      if (entry == MOTION_SPLICE_SHADERS.end() || entry->hash != uint32_t(shader_hash))
          return nullptr;
-      const SkinnedMotionSplice splice = GetSkinnedMotionSplice(*entry);
       std::string error;
-      std::unique_ptr<std::byte[]> patched = DXBC::SpliceBeforeReturn(code, &size, shader_object, shader_object_size, splice.template_container, splice.outputs,
-         std::span(splice.output_reads).first(splice.output_read_count), &error);
+      std::unique_ptr<std::byte[]> patched = DXBC::SpliceBeforeReturn(code, &size, shader_object, shader_object_size, MOTION_SPLICE_TEMPLATES[entry->template_index],
+         std::span(entry->outputs).first(entry->output_count), std::span(entry->output_reads).first(entry->output_read_count), &error,
+         entry->added_output_count);
       if (patched)
       {
-         std::atomic_ref(SkinnedMotion::patched).fetch_add(1, std::memory_order_relaxed);
+         std::atomic_ref(MotionSplice::patched).fetch_add(1, std::memory_order_relaxed);
       }
       else
       {
-         std::atomic_ref(SkinnedMotion::refused).fetch_add(1, std::memory_order_relaxed);
-         reshade::log::message(reshade::log::level::warning, std::format("Dead Island Luma: skinned VS {:#010X} left unpatched: {}", uint32_t(shader_hash), error).c_str());
+         std::atomic_ref(MotionSplice::refused).fetch_add(1, std::memory_order_relaxed);
+         reshade::log::message(reshade::log::level::warning,
+            std::format("Dead Island Luma: {} {:#010X} left unpatched: {}", MOTION_SPLICE_FAMILY_TAGS[size_t(entry->family)], uint32_t(shader_hash), error).c_str());
       }
       return patched;
    }
@@ -1773,7 +1773,6 @@ public:
       Mcp::RegisterShaderTags("smaa", std::array<uint32_t, 4>{SHADER_HASH_SMAA_EDGE_DETECTION, SHADER_HASH_SMAA_BLEND_WEIGHT, SHADER_HASH_SMAA_NEIGHBORHOOD_BLEND, SHADER_HASH_SMAA_RESOLVE});
       Mcp::RegisterShaderTags("camera_mv", std::array<uint32_t, 1>{SHADER_HASH_CAMERA_MOTION_VECTORS});
       Mcp::RegisterShaderTags("poster_decal", std::array<uint32_t, 1>{SHADER_HASH_POSTER_DECAL});
-      Mcp::RegisterShaderTags("viewmodel_vs", SHADER_HASHES_VIEWMODEL_SKINNED_VS);
       Mcp::RegisterShaderTags("reactive", std::array<uint32_t, 3>{SHADER_HASH_WATER, SHADER_HASH_GLASS, SHADER_HASH_PARTICLES});
       // 2: the reactive mask (red)
       Mcp::RegisterInts({{ "mv_debug_view",
@@ -1782,7 +1781,6 @@ public:
          MV_DEBUG_VIEW_FIRST_MASK }});
       Mcp::RegisterCounters({{"di.reactive_draws", &g_last_frame_counters.reactive_draws}, { "di.camera_motion_draws",
                                 &g_last_frame_counters.camera_motion_draws }});
-      Mcp::RegisterShaderTags("camera_motion_ps", SHADER_HASHES_CAMERA_MOTION_PS);
       Mcp::RegisterShaderTags("scene_post_first", SHADER_HASHES_SCENE_POST_FIRST);
       Mcp::RegisterToggles({{"sr_before_post", &g_sr_before_post}, { "morph_prev_enable",
                                &g_morph_prev_enable }});
@@ -1792,7 +1790,6 @@ public:
       Mcp::RegisterToggles({{ "sr_reactive_enable",
          &g_sr_reactive_enable }});
       Mcp::RegisterValues({{"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}, {"sr_reactive_water", &g_sr_reactive_water, 0.f, 1.f}});
-      Mcp::RegisterShaderTags("viewmodel_rigid_vs", SHADER_HASHES_VIEWMODEL_RIGID_VS);
       Mcp::RegisterCounters({{"di.rigid_vm_hook_state", &RigidViewModelHook::state},
          {"di.rigid_vm_hook_calls", &g_last_frame_counters.rigid_vm_hook_calls},
          {"di.rigid_vm_slots_written", &g_last_frame_counters.rigid_vm_slots_written},
@@ -1804,30 +1801,25 @@ public:
          &g_rigid_vm_prev_enable }});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("sr.exposure", sr_exposure.texture), MCP_GAME_TEXTURE("sr.reactive", reactive_mask.texture), MCP_GAME_TEXTURE("sr.transparency", transparency_mask.texture),
          MCP_GAME_TEXTURE("sr.draws_mask", draws_mask.texture)});
-      Mcp::RegisterShaderTags("rigid_world_vs", SHADER_HASHES_RIGID_WORLD_VS);
       Mcp::RegisterInts({{"bone_history_max_gap", &g_bone_history_max_gap, 1, 64}});
       Mcp::RegisterCounters({{"di.engine_frame_matches", &EngineFrame::signature_matches}, {"di.bone_history_state", &BoneHistoryPatch::state}, {"di.bone_history_commits", &g_last_frame_counters.bone_history_commits},
          {"di.bone_history_repeat_commits", &g_last_frame_counters.bone_history_repeat_commits}, { "di.bone_history_gap_commits",
             &g_last_frame_counters.bone_history_gap_commits }});
-      // World skinned and morph target VS (SkinnedMotionTable.h): their object motion relative to the camera, spliced in at creation
+      // The shaders spliced in at creation (MotionSpliceTable.h), tagged by family
       {
-         std::vector<uint32_t> morph_hashes, skinned_hashes;
-         for (const SkinnedMotionShader& shader : SKINNED_MOTION_SHADERS)
+         std::array<std::vector<uint32_t>, MOTION_SPLICE_FAMILY_TAGS.size()> family_hashes;
+         for (const MotionSpliceShader& shader : MOTION_SPLICE_SHADERS)
          {
-            if (shader.morph_vs)
-            {
-               morph_hashes.push_back(shader.hash);
-            }
-            else
-            {
-               skinned_hashes.push_back(shader.hash);
-            }
+            family_hashes[size_t(shader.family)].push_back(shader.hash);
          }
-         Mcp::RegisterShaderTags("morph_vs", morph_hashes);
-         Mcp::RegisterShaderTags("skinned_vs", skinned_hashes);
+         for (size_t family = 0; family < family_hashes.size(); family++)
+         {
+            Mcp::RegisterShaderTags(MOTION_SPLICE_FAMILY_TAGS[family], family_hashes[family]);
+         }
       }
-      Mcp::RegisterCounters({{"di.skinned_patched", &SkinnedMotion::patched}, { "di.skinned_patch_refused",
-                                &SkinnedMotion::refused }});
+      Mcp::RegisterShaderTags("rigid_world_wind_vs", SHADER_HASHES_RIGID_WORLD_WIND_VS);
+      Mcp::RegisterCounters({{"di.splice_patched", &MotionSplice::patched}, { "di.splice_refused",
+                                &MotionSplice::refused }});
       Mcp::RegisterToggles({{ "rigid_world_prev_enable",
          &g_rigid_world_prev_enable }});
       Mcp::RegisterShaderTags("fan_vs", std::array<uint32_t, 1>{SHADER_HASH_FAN_VS});
@@ -2146,13 +2138,10 @@ public:
       }
       std::vector<uint8_t> patched;
       std::string error = "no bytecode";
-      // The replacement's (the camera motion PS keep their motion output), as compiled when first patched
+      // The shader as created, its splice applied (the camera motion PS keep their motion output)
+      if (const std::shared_ptr<Patch::PatchedShaderData> spliced = device_data.patch_context.GetShaderData(hash))
       {
-         const std::shared_lock lock(s_mutex_loading);
-         if (const auto it = custom_shaders_cache.find(hash); it != custom_shaders_cache.end() && it->second && !it->second->code.empty())
-         {
-            patched = MotionVectorPatch::PatchPixelShaderReactive(it->second->code.data(), it->second->code.size(), REACTIVE_LAYOUT, REACTIVE_SLOT, mode, &error);
-         }
+         patched = MotionVectorPatch::PatchPixelShaderReactive(spliced->code.data(), spliced->code.size(), REACTIVE_LAYOUT, REACTIVE_SLOT, mode, &error);
       }
       if (patched.empty())
       {
@@ -2644,7 +2633,7 @@ public:
          }
          return DrawOrDispatchOverrideType::None;
       }
-      // Before the camera-cancel PS trap: their PS is one of those, but the replacement VS gets the full motion
+      // Before the camera-cancel PS trap: their PS is one of those, but the spliced VS gets the full motion
       if (original_shader_hashes.Contains(shader_hashes_viewmodel_rigid_vs))
       {
          capture_gtao_normals();
@@ -3386,6 +3375,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       for (const uint32_t hash : SHADER_HASHES_POST_PROCESS)
       {
          redirected_shader_hashes["PostProcess"].emplace(Shader::Hash_NumToStr(hash));
+      }
+      for (const uint32_t hash : SHADER_HASHES_RIGID_WORLD_WIND_VS)
+      {
+         redirected_shader_hashes["RigidWorldWindVS"].emplace(Shader::Hash_NumToStr(hash));
       }
 
       game = new DeadIslandGame();

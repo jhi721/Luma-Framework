@@ -98,7 +98,7 @@ float2 LumaCameraMotion(LumaCameraMotionInputs inputs, float2 pixel, float depth
 }
 
 // GPU copies of the camera motion pass's b2 and b0, made by main.cpp right before that pass, for the draws after it that write their
-// camera motion at their own depth (CameraMotionPS_*)
+// camera motion at their own depth (the CAMERA_MOTION_PS splice template, Luma_DI_MotionTemplates.hlsl)
 cbuffer LumaCameraView : register(b9)
 {
    float4 luma_camera_view[14];

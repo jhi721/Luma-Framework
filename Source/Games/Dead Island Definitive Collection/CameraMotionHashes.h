@@ -5,7 +5,7 @@
 #include <array>
 #include <cstdint>
 
-// Water surface and particle PS replaced by Shaders/<game>/CameraMotionPS_0x<HASH>.ps_5_0.hlsl: they write their camera motion
+// Water surface and particle PS, their camera motion block spliced in at creation (MotionSpliceTable.h): they write their camera motion
 // at their own depth to SV_Target6
 constexpr std::array<uint32_t, 20> SHADER_HASHES_CAMERA_MOTION_PS = {
    0x0263541E, 0x372AEE4E, 0x3B5D324E, 0x3C2571D0, 0x4136987C, 0x4EB112CD, 0x7326110B, 0x8C65262D,

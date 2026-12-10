@@ -5,7 +5,7 @@
 #include <array>
 #include <cstdint>
 
-// First-person view model rigid instanced VS replaced by Shaders/<game>/ViewModelRigidVS_0x<HASH>.vs_5_0.hlsl
+// First-person view model rigid instanced VS, their motion block spliced in at creation (MotionSpliceTable.h)
 constexpr std::array<uint32_t, 149> SHADER_HASHES_VIEWMODEL_RIGID_VS = {
    0x003E0875, 0x0491A437, 0x06FE6DED, 0x072FF095, 0x08137FDD, 0x08810BCE, 0x093B9969, 0x09CBCB16,
    0x0A291B9A, 0x0FA010C2, 0x10BB7CD7, 0x10D58563, 0x119120E9, 0x155F5247, 0x1620F169, 0x175B0C55,
