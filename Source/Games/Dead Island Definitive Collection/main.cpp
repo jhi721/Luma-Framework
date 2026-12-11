@@ -170,6 +170,7 @@ namespace
    bool g_smaa_enable = true;
    bool g_smaa_t2x = false;
    float g_rcas_sharpness = 0.f;
+   bool g_hide_ui = false; // Session-only, never saved (UIV-HUI-3)
 #if DEVELOPMENT
    bool g_smaa_predication = true;
    int g_smaa_debug_view = 0; // 0 off, 1 edges, 2 predication
@@ -213,6 +214,7 @@ namespace
       uint32_t final_copy_fp16_sources = 0; // final copies whose source view is R16G16B16A16_FLOAT (the mirror chain reached 1_RGBA8_SRGB_A)
       uint32_t bink_draws = 0;
       uint32_t bink_back_buffer_draws = 0;
+      uint32_t hidden_ui_draws = 0; // back buffer draws skipped by "Hide Gameplay UI"
       uint32_t sr_draws = 0;
       uint32_t sr_before_post_draws = 0; // of those, before the scene's post passes (else at the tonemap)
       uint32_t camera_pass_draws = 0;
@@ -1748,6 +1750,7 @@ public:
          {"di.final_copy_fp16_sources", &g_last_frame_counters.final_copy_fp16_sources},
          {"di.bink_draws", &g_last_frame_counters.bink_draws},
          {"di.bink_back_buffer_draws", &g_last_frame_counters.bink_back_buffer_draws},
+         {"di.hidden_ui_draws", &g_last_frame_counters.hidden_ui_draws},
          {"di.frames_without_post_process", &g_frames_without_post_process},
          {"di.frames_without_final_copy", &g_frames_without_final_copy},
          {"di.mirrored_resources", &g_mirrored_resources},
@@ -1832,7 +1835,7 @@ public:
       Mcp::RegisterCounters({{"di.rigid_world_draws", &g_last_frame_counters.rigid_world_draws}, {"di.rigid_world_moving_draws", &g_last_frame_counters.rigid_world_moving_draws},
          { "di.rigid_world_moving_instances",
             &g_last_frame_counters.rigid_world_moving_instances }});
-      Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, { "smaa_predication",
+      Mcp::RegisterToggles({{"hide_ui", &g_hide_ui}, {"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, { "smaa_predication",
                                &g_smaa_predication }});
       Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}});
       Mcp::RegisterInts({{"smaa_debug_view", &g_smaa_debug_view, 0, 2}});
@@ -1888,8 +1891,9 @@ public:
       GetShaderDefineData(EARLY_DISPLAY_ENCODING_HASH).SetDefaultValue('0');
       GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('0');
       GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1');
-      // The in-level UI draws on the scene's own target after the post chain, the menus on the back buffer: both at the game paper white
-      GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('0');
+      // The HUD, menus and text draw onto the back buffer after the final copy (scene + world item highlights, display mapped): the final
+      // copy and the back buffer video pre-scale by Game / UI Paper White, the composition scales the whole canvas by UI Paper White
+      GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('2');
 
       // Game shaders bind b0, b2, b3 and b4 only (census of both shader caches)
       luma_settings_cbuffer_index = 13;
@@ -2005,7 +2009,13 @@ public:
       ImGui::EndDisabled();
 
       DrawSettingCheckbox("Dithering", "Dithering", &game_settings.Dithering, default_luma_global_game_settings.Dithering, "Reduces gradient banding.");
-      // No "Hide Gameplay UI": the in-level UI draws on the scene's own target, with no separate pass to skip
+
+      ImGui::SeparatorText("UI");
+      ImGui::Checkbox("Hide Gameplay UI", &g_hide_ui);
+      if (ImGui::IsItemHovered())
+      {
+         ImGui::SetTooltip("Disables the in-game UI.");
+      }
    }
 
 #if DEVELOPMENT
@@ -3122,11 +3132,20 @@ public:
       if (original_shader_hashes.Contains(SHADER_HASH_BINK, reshade::api::shader_stage::pixel))
       {
          ++g_frame_counters.bink_draws;
-         if (is_back_buffer_bound())
-         {
-            ++g_frame_counters.bink_back_buffer_draws;
-         }
+         if (!is_back_buffer_bound())
+            return DrawOrDispatchOverrideType::None;
+         // On the back buffer the video is under the UI's composition scale: CustomData1 = 1 pre-scales it
+         ++g_frame_counters.bink_back_buffer_draws;
+         SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
+         SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData, 1);
+         updated_cbuffers = true;
          return DrawOrDispatchOverrideType::None;
+      }
+      // Every game draw onto the back buffer is UI (HUD, menus, text): the final copy and Bink are replaced shaders (custom passes)
+      if (g_hide_ui && !is_custom_pass && is_back_buffer_bound())
+      {
+         ++g_frame_counters.hidden_ui_draws;
+         return DrawOrDispatchOverrideType::Skip;
       }
 
       const bool is_windowed_copy = original_shader_hashes.Contains(SHADER_HASH_COPY_GAMMA_WINDOWED, reshade::api::shader_stage::pixel);

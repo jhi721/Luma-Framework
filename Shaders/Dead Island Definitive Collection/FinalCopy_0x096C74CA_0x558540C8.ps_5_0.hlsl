@@ -2,8 +2,8 @@
 // 0x096C74CA copy.mat AND copy_srgb.mat (same PS): generic point copy. copy_srgb is the exclusive fullscreen final copy
 // 1_RGBA8_SRGB_A -> back buffer, but the SMAA T2x history copy (SRGB_A -> SRGB_PRV_A) and many other passes share it.
 // 0x558540C8 copy_gamma_win.mat: windowed final copy 1_RGBA8_SRGB_A -> back buffer with the game's brightness exponent.
-// main.cpp sets LumaData.CustomData1 = 1 when the render target is a swapchain back buffer: only then the frame (scene + in-level UI,
-// linear, 1 = paper white) is display mapped. Every other draw stays the vanilla copy.
+// main.cpp sets LumaData.CustomData1 = 1 when the render target is a swapchain back buffer: only then the frame (scene + world item
+// highlights, linear, 1 = paper white) is display mapped and pre-scaled for the UI drawn after it. Every other draw stays the vanilla copy.
 // clang-format off
 #include "Includes/Common.hlsl"
 #include "../Includes/GammaCanvasDisplayMap.hlsl" // GammaCanvasDisplayMap, GammaCanvasDisplayMapSDR
@@ -58,9 +58,11 @@ void main(float4 v0 : SV_POSITION0, float2 uv : TEXCOORD0, out float4 o0 : SV_TA
       rgb = GammaCanvasDisplayMapSDR(rgb);
    }
 #endif
+   // UI_DRAW_TYPE 2: the UI blends onto this canvas, which the composition scales by UI Paper White
+   rgb *= GetUIPaperWhitePreScale(LumaSettings.GamePaperWhiteNits, LumaSettings.UIPaperWhiteNits, true);
    [branch] if (LumaSettings.GameSettings.Dithering > 0.5)
    {
-      ApplyOutputDithering(rgb, uv, false, LumaSettings.DisplayMode != 0, LumaSettings.GamePaperWhiteNits);
+      ApplyOutputDithering(rgb, uv, false, LumaSettings.DisplayMode != 0, LumaSettings.UIPaperWhiteNits);
    }
    o0.rgb = max(0.0, rgb);
 }

@@ -28,9 +28,12 @@ void main(float4 v0 : SV_POSITION0, float2 uv : TEXCOORD0, out float4 o0 : SV_TA
    // the same result without the NaN on an fp16 target
    float3 color = pow(saturate(rgb), 2.2);
 #if TONEMAP_TYPE >= 1
-   // Video white lands at the game paper white (UI_DRAW_TYPE 0); PumboAutoHDR no-ops in SDR output
+   // Video white lands at the game paper white; PumboAutoHDR no-ops in SDR output
    color = VideoAutoHDR(color, LumaSettings.GameSettings.VideoAutoHDREnable > 0.5, LumaSettings.GameSettings.VideoAutoHDRBoost, LumaSettings.GamePaperWhiteNits);
 #endif
-   o0.rgb = lerp(color, fade.rgb, fade.w);
+   color = lerp(color, fade.rgb, fade.w);
+   // main.cpp sets CustomData1 = 1 on the back buffer, which the composition scales by UI Paper White (UI_DRAW_TYPE 2); on the scene
+   // target the final copy pre-scales it
+   o0.rgb = LumaData.CustomData1 != 0 ? color * GetUIPaperWhitePreScale(LumaSettings.GamePaperWhiteNits, LumaSettings.UIPaperWhiteNits, true) : color;
    o0.a = 1;
 }
