@@ -1,6 +1,9 @@
 #define GAME_DEAD_ISLAND_DEFINITIVE_COLLECTION 1
 
 #define DISABLE_AUTO_DEBUGGER 1
+// Without WM_ACTIVATE(WA_INACTIVE)/WM_KILLFOCUS on alt-tab the game never reacquires its input on return (keyboard, mouse and gamepad
+// stay dead)
+#define DISABLE_FOCUS_LOSS_SUPPRESSION 1
 // The tonemap (upscaled scene at t0) and the poster decals (without their motion vector target) draw again from their callbacks
 #define ENABLE_POST_DRAW_DISPATCH_CALLBACK 1
 #define ENABLE_LUMA_TAA 1
