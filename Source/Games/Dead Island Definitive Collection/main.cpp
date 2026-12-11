@@ -123,6 +123,7 @@ namespace
    constexpr uint32_t SHADER_HASH_SR_EXPOSURE = CompileTimeStringHash("DI SR Exposure CS");
    constexpr uint32_t SHADER_HASH_REACTIVE_MASKS = CompileTimeStringHash("DI Reactive Masks CS");
    constexpr uint32_t SHADER_HASH_REACTIVE_CONSTANT = CompileTimeStringHash("DI Reactive Constant PS");
+   constexpr uint32_t SHADER_HASH_SCENE_WRITE_BACK = CompileTimeStringHash("DI Scene Write Back PS");
    // Luma_DI_SMAA.hlsl, and SMAA T2x's own passes ("SMAA_T2X" in Luma_SMAA_impl.hlsl; the edge detection and the VS are 1x's)
    constexpr uint32_t SHADER_HASH_SMAA_PREDICATION = CompileTimeStringHash("DI SMAA Predication CS");
    constexpr uint32_t SHADER_HASH_SMAA_GAMMA_SNAPSHOT = CompileTimeStringHash("DI SMAA Gamma Snapshot PS");
@@ -1865,6 +1866,7 @@ public:
       native_shaders_definitions.emplace(SHADER_HASH_SMAA_T2X_RESOLVE,
          ShaderDefinition{.file_name = "Luma_SMAA_impl", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "smaa_resolve_ps", .defines_data = {{"SMAA_T2X", "1"}}});
       native_shaders_definitions.emplace(SHADER_HASH_REACTIVE_CONSTANT, ShaderDefinition{"Luma_DI_SRInputs", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "reactive_constant_ps"});
+      native_shaders_definitions.emplace(SHADER_HASH_SCENE_WRITE_BACK, ShaderDefinition{"Luma_DI_SRInputs", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "scene_write_back_ps"});
       native_shaders_definitions.emplace(SHADER_HASH_GTAO_PREFILTER, ShaderDefinition{"Luma_DI_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "prefilter_depths16x16_cs"});
       native_shaders_definitions.emplace(SHADER_HASH_GTAO_MAIN, ShaderDefinition{"Luma_DI_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "main_pass_cs"});
       native_shaders_definitions.emplace(SHADER_HASH_GTAO_DENOISE_1, ShaderDefinition{"Luma_DI_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", {{"XE_GTAO_FINAL_APPLY", "0"}}});
@@ -3022,7 +3024,7 @@ public:
          {
             const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
             copy_vs = com_ptr<ID3D11VertexShader>(FindShader(device_data.native_vertex_shaders, CompileTimeStringHash("Copy VS")));
-            copy_ps = com_ptr<ID3D11PixelShader>(FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("Copy RGB Max 0 A Sat")));
+            copy_ps = com_ptr<ID3D11PixelShader>(FindShader(device_data.native_pixel_shaders, SHADER_HASH_SCENE_WRITE_BACK));
          }
          // Checked before the upscaler draws: once it has, the tonemap mustn't draw it again
          if (!copy_vs || !copy_ps || !DrawUpscaler(native_device, native_device_context, cmd_list_data, device_data, gd.scene_srv.get(), gd.previous_exposure_srv.get()))
@@ -3030,7 +3032,7 @@ public:
          ++g_frame_counters.sr_draws;
          ++g_frame_counters.sr_before_post_draws;
          gd.upscaled = true;
-         // Back into the scene (R11G11B10_FLOAT: no negatives), which every later pass reads
+         // Back into the scene (R11G11B10_FLOAT, dithered to its steps), which every later pass reads
          DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
          graphics_state.Cache(native_device_context, device_data.uav_max_count);
          const uint2 size = GetViewTextureSize(gd.scene_rtv.get());

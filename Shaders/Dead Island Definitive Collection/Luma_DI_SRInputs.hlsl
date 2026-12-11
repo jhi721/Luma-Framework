@@ -1,5 +1,6 @@
-// The upscalers' inputs the game doesn't render, at the tonemap 0xA6EC1DEC right before the upscaler (main.cpp "DrawUpscaler"), and
-// the mask writes of the draws without motion vectors of their own (main.cpp "DrawWithReactiveMask").
+// The upscalers' inputs the game doesn't render, at the tonemap 0xA6EC1DEC right before the upscaler (main.cpp "DrawUpscaler"), the
+// mask writes of the draws without motion vectors of their own (main.cpp "DrawWithReactiveMask"), and the upscaler's output written
+// back into the scene.
 
 #include "../Includes/MotionVectorFill.hlsl"
 #include "Includes/Common.hlsl"
@@ -46,4 +47,25 @@ bool IsFinitePositive(float x)
 float2 reactive_constant_ps() : SV_Target7
 {
    return float2(ConstantReactiveRT, 0.0);
+}
+
+// "scene_write_back_ps": the upscaler's linear output back into the scene (1_RG11B10F_A, R11G11B10_FLOAT) before the scene's post
+// passes (main.cpp "SHADER_HASHES_SCENE_POST_FIRST"). The format rounds each channel to its own float step (6 mantissa bits in R and
+// G, 5 in B), which bands smooth gradients and tints them yellow or blue: a triangular dither of one step per channel goes in first.
+// It can't store negatives.
+Texture2D<float3> upscaled : register(t0);
+
+float4 scene_write_back_ps(float4 pos : SV_Position) : SV_Target
+{
+   float2 size;
+   upscaled.GetDimensions(size.x, size.y);
+   const float3 color = max(upscaled.Load(int3(pos.xy, 0)), 0.0);
+   // One step: 2^(exponent - mantissa bits); below the smallest normal (2^-14) the denormals share that exponent's step. The
+   // format's max (65024) bounds the exponent, so an Inf input stays Inf instead of becoming Inf * 0.
+   const float3 mantissa_bits = float3(6.0, 6.0, 5.0);
+   const float3 quantization_step = exp2(floor(log2(clamp(color, exp2(-14.0), 65024.0))) - mantissa_bits);
+   const float2 uv = pos.xy / size;
+   const float time = frac(LumaSettings.FrameIndex / 1337.7331) + 0.5;
+   const float3 noise = NRand3(uv, time) + NRand3(uv + 0.5789, time) - 1.0;
+   return float4(max(color + noise * quantization_step, 0.0), 1.0);
 }
