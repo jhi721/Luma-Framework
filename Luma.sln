@@ -180,7 +180,7 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Mass Effect 3", "Source\Gam
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Yakuza Remastered Collection", "Source\Games\Yakuza Remastered Collection\Yakuza Remastered Collection.vcxproj", "{3064F49A-0C9F-4FB3-B03A-94FF7604BBE8}"
 EndProject
-Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Dead Island Definitive Collection", "Source\Games\Dead Island Definitive Collection\Dead Island Definitive Collection.vcxproj", "{1902B9B0-117B-418C-8CDA-AE458E63F08E}"
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Chrome Engine", "Source\Games\Chrome Engine\Chrome Engine.vcxproj", "{1902B9B0-117B-418C-8CDA-AE458E63F08E}"
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Bayonetta", "Source\Games\Bayonetta\Bayonetta.vcxproj", "{C6CC92F0-F65A-4168-9DA6-764D54B004FE}"
 EndProject
