@@ -31,10 +31,10 @@ cbuffer PerViewConstants : register(b2)
 #define FinalValuePowerRT LumaData.CustomData3 // primary darkness dial
 #define RadiusOverrideRT  LumaData.CustomData4 // > 0 overrides EFFECT_RADIUS (metres)
 
-// Metres, an uncalibrated start (live calibration pending). RadiusOverrideRT > 0 wins.
-#define EFFECT_RADIUS 1.0
+// Metres, calibrated live against the native AO (1 m left contact pools under small props too narrow). RadiusOverrideRT > 0 wins.
+#define EFFECT_RADIUS 1.5
 // The world radius covers at most this share of the screen height, so a narrow FOV (aiming, zoom) can't blow it up (The Witcher 2)
-#define MAX_SCREEN_RADIUS_FRACTION     0.1
+#define MAX_SCREEN_RADIUS_FRACTION     0.2
 
 #define XE_GTAO_PIXEL_SIZE_FROM_SOURCE 1 // 1 / AO resolution from tex0 (every pass's tex0 has the scene's size)
 

@@ -152,12 +152,12 @@ namespace
    // Calibration knobs, development and test builds tune them (not persisted)
 #if DEVELOPMENT || TEST
    float g_gtao_final_value_power = 0.7f;
-   float g_gtvbao_final_value_power = 0.35f;
+   float g_gtvbao_final_value_power = 0.3f;
    float g_gtao_radius_override = 0.f; // > 0 overrides the shader's EFFECT_RADIUS (metres)
    float g_gtao_history_weight = 0.9f; // The AO history's share while SR accumulates, 0 = no history
 #else
    constexpr float g_gtao_final_value_power = 0.7f;
-   constexpr float g_gtvbao_final_value_power = 0.35f;
+   constexpr float g_gtvbao_final_value_power = 0.3f;
    constexpr float g_gtao_radius_override = 0.f;
    constexpr float g_gtao_history_weight = 0.9f;
 #endif
@@ -1844,7 +1844,7 @@ public:
          MCP_GAME_TEXTURE("smaa.t2x_frame1", t2x_frames.textures[1])});
       Mcp::RegisterToggles({{"gtao_enable", &g_gtao_enable}, { "gtvbao_enable",
                                &g_gtvbao_enable }});
-      Mcp::RegisterValues({{"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtvbao_final_value_power", &g_gtvbao_final_value_power, 0.3f, 4.5f},
+      Mcp::RegisterValues({{"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtvbao_final_value_power", &g_gtvbao_final_value_power, 0.2f, 4.5f},
          {"gtao_history_weight", &g_gtao_history_weight, 0.f, 0.98f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f}});
       Mcp::RegisterInts({{"gtao_debug_view", &g_gtao_debug_view, 0, 4}});
       Mcp::RegisterCounters({{"di.gtao_runs", &g_last_frame_counters.gtao_runs}, {"di.gtao_history_used", &g_last_frame_counters.gtao_history_used},
@@ -1966,7 +1966,7 @@ public:
       {
          ImGui::SetTooltip("Midtone darkness of the occlusion (2.2 = Intel default). Not saved.");
       }
-      ImGui::SliderFloat("GT-VBAO Final Value Power", &g_gtvbao_final_value_power, 0.3f, 4.5f, "%.2f");
+      ImGui::SliderFloat("GT-VBAO Final Value Power", &g_gtvbao_final_value_power, 0.2f, 4.5f, "%.2f");
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
       {
          ImGui::SetTooltip("GT-VBAO's darkness dial, in place of the one above while GT-VBAO Enable is on. Not saved.");
