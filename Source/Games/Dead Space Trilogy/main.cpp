@@ -268,6 +268,9 @@ struct DeadSpaceGameDeviceData final : public GameDeviceData
    // This frame's scene color: the material apply's target (see "apply_pixel_shaders"), null until its first draw. Only draws into it
    // take motion vectors; the G-buffer's and the lights' are only jittered.
    com_ptr<ID3D11Resource> scene_target;
+   // Dead Space 1: the last copy of the open scene this frame (the uber's input, "SCENE_COPY_PS"), its source and target, reset at present
+   com_ptr<ID3D11Resource> scene_copy_source;
+   com_ptr<ID3D11Resource> scene_copy_target;
    // The depth view "OpenScene" refused (not output sized), reset at present
    ID3D11DepthStencilView* open_refused_dsv = nullptr;
    // The scene depth was larger than the output this frame (an SSAA mod, see "ssaa_mods"), latched at present into "ssaa_active": T2x
@@ -1196,6 +1199,8 @@ public:
       auto& gd = GetGameDeviceData(device_data);
       gd.open_refused_dsv = nullptr;
       gd.scene_target.reset();
+      gd.scene_copy_source.reset();
+      gd.scene_copy_target.reset();
 
       // DLSS/FSR/XeSS/Luma TAA: the history restarts after any frame it didn't draw (menus, loading, just picked); the selection and the
       // motion vector state are fixed here for the next frame (see "sr_active")
@@ -2324,8 +2329,45 @@ namespace DS1
          }
 
          TrackSceneDepthWithoutScene<MotionVectorGame>(native_device, native_device_context, device_data, is_immediate && game_draw && apply);
-         if (DrawSceneMotionVectors<MotionVectorGame>(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, original_draw_dispatch_func, is_immediate, game_draw,
-                !gd.mv.scene_done && post, apply, pixel_shader_hash))
+         // Where no bloom draws (live 2026-12-11, EA App build), the uber ends the scene, after the scene copy into its input (t1): the copy
+         // holds the jittered scene, not the upscaler's or SMAA's output, and the uber overwrites the antialiased scene with it. The last
+         // copy of the open scene is redone from the antialiased scene at the scene's end.
+         if (is_immediate && pixel_shader_hash == SCENE_COPY_PS && gd.mv.scene_open)
+         {
+            com_ptr<ID3D11ShaderResourceView> source_srv;
+            native_device_context->PSGetShaderResources(0, 1, &source_srv);
+            com_ptr<ID3D11RenderTargetView> target_rtv;
+            native_device_context->OMGetRenderTargets(1, &target_rtv, nullptr);
+            gd.scene_copy_source.reset();
+            gd.scene_copy_target.reset();
+            if (source_srv && target_rtv)
+            {
+               source_srv->GetResource(&gd.scene_copy_source);
+               target_rtv->GetResource(&gd.scene_copy_target);
+            }
+         }
+         const bool scene_ends = is_immediate && post && gd.mv.scene_open;
+         const bool replaced = DrawSceneMotionVectors<MotionVectorGame>(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, original_draw_dispatch_func,
+            is_immediate, game_draw, !gd.mv.scene_done && post, apply, pixel_shader_hash);
+         if (scene_ends && gd.aa_drawn && gd.scene_copy_target && gd.scene_copy_source.get() == gd.mv.scene_color.get())
+         {
+            com_ptr<ID3D11Texture2D> source;
+            com_ptr<ID3D11Texture2D> target;
+            D3D11_TEXTURE2D_DESC source_desc = {};
+            D3D11_TEXTURE2D_DESC target_desc = {};
+            if (SUCCEEDED(gd.scene_copy_source->QueryInterface(&source)) && SUCCEEDED(gd.scene_copy_target->QueryInterface(&target)))
+            {
+               source->GetDesc(&source_desc);
+               target->GetDesc(&target_desc);
+            }
+            // The game's copy is a point copy of the same size, both upgraded alike
+            if (source && target && source_desc.Format == target_desc.Format && source_desc.Width == target_desc.Width && source_desc.Height == target_desc.Height)
+            {
+               native_device_context->CopyResource(target.get(), source.get());
+            }
+            gd.scene_copy_target.reset();
+         }
+         if (replaced)
             return DrawOrDispatchOverrideType::Replaced;
          // DeadSpaceFixes' FXAA (replaced, "DS1_FXAA*"): Luma's SMAA in its slot, from the game's copy of the graded frame (t0) into our
          // output, which the replacement then copies instead. The display map runs later, after the last post pass ("scene_over").
