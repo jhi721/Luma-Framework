@@ -2176,15 +2176,16 @@ public:
    // draws run their pixel shader's patched version: ALPHA (SRC_ALPHA / INV_SRC_ALPHA: reactivity and transparency & composition),
    // ADDITIVE (SRC_ALPHA / ONE), ADDITIVE_ONE (ONE / ONE: reactivity from the color), PREMULTIPLIED (ONE / INV_SRC_ALPHA). Water with
    // blending off draws again into the mask alone with "reactive_constant_ps" (its depth test passes the same texels: it writes no
-   // depth and doesn't discard). False (the game's draw goes on as is) for any other draw: other blends, other targets bound.
+   // depth and doesn't discard). False (the game's draw goes on as is) for any other draw: other blends, targets at the motion vector or
+   // mask slots, target sizes other than the mask's.
    static bool DrawWithReactiveMask(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, uint32_t pixel_shader_hash, const std::function<void()>& draw)
    {
       auto& gd = GetGameDeviceData(device_data);
       // The draw's trace note: why it wrote no mask
-      const auto refuse = [&](std::string_view reason)
+      const auto refuse = [&](std::string_view reason, std::optional<int64_t> value = std::nullopt)
       {
 #if DEVELOPMENT
-         Mcp::Annotate(cmd_list_data, reason);
+         Mcp::Annotate(cmd_list_data, reason, value);
 #endif
          return false;
       };
@@ -2229,19 +2230,31 @@ public:
             return refuse("reactive_reject_blend_factors");
          }
       }
-      // The scene color alone, at the mask's size
+      // The scene color at RT0, at the mask's size. The water and transparent passes also leave the cloud mask 1_L8_B bound at RT1
+      // ("_Z1_RG11B10F_A__L8_B"), which these pixel shaders don't write: other targets stay bound as the game had them, below the
+      // motion vector and mask slots.
       com_ptr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
       com_ptr<ID3D11DepthStencilView> dsv;
       native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &rtvs[0], &dsv);
-      if (!rtvs[0] || std::any_of(std::begin(rtvs) + 1, std::end(rtvs), [](const auto& rtv)
-                         { return rtv != nullptr; }))
-         return refuse("reactive_reject_extra_targets");
-      if (GetViewTextureSize(rtvs[0].get()) != GetViewTextureSize(gd.draws_mask.rtv.get()))
-         return refuse("reactive_reject_size");
+      if (!rtvs[0])
+         return refuse("reactive_reject_no_target");
+      const uint2 mask_size = GetViewTextureSize(gd.draws_mask.rtv.get());
+      static_assert(MOTION_VECTOR_SLOT < REACTIVE_SLOT && REACTIVE_SLOT + 1 == D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
+      for (size_t i = 0; i < std::size(rtvs); i++)
+      {
+         if (!rtvs[i])
+            continue;
+         if (i >= MOTION_VECTOR_SLOT)
+            return refuse("reactive_reject_target_slot", int64_t(i));
+         if (GetViewTextureSize(rtvs[i].get()) != mask_size)
+            return refuse("reactive_reject_size", int64_t(i));
+      }
 
       com_ptr<ID3D11PixelShader> game_pixel_shader;
       native_device_context->PSGetShader(&game_pixel_shader, nullptr, nullptr);
-      ID3D11RenderTargetView* targets[REACTIVE_SLOT + 1] = {rtvs[0].get()};
+      ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+      std::ranges::transform(rtvs, targets, [](const auto& rtv)
+         { return rtv.get(); });
       targets[REACTIVE_SLOT] = gd.draws_mask.rtv.get();
       if (opaque)
       {
@@ -2254,13 +2267,13 @@ public:
          if (!constant_shader)
             return refuse("reactive_reject_no_constant_shader");
          draw();
-         // The game's blend state blends nothing at RT0 (unbound here) and max blends the mask
-         targets[0] = nullptr;
+         // The mask alone: the game's blend state blends nothing at the game's targets (unbound here) and max blends the mask
+         ID3D11RenderTargetView* mask_targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+         mask_targets[REACTIVE_SLOT] = gd.draws_mask.rtv.get();
          SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaData, 0, 0, g_sr_reactive_water);
          native_device_context->PSSetShader(constant_shader.get(), nullptr, 0);
-         native_device_context->OMSetRenderTargets(REACTIVE_SLOT + 1, targets, dsv.get());
+         native_device_context->OMSetRenderTargets(UINT(std::size(mask_targets)), mask_targets, dsv.get());
          draw();
-         targets[0] = rtvs[0].get();
       }
       else
       {
@@ -2268,10 +2281,11 @@ public:
          if (!pixel_shader)
             return refuse("reactive_reject_no_patched_shader");
          native_device_context->PSSetShader(pixel_shader, nullptr, 0);
-         native_device_context->OMSetRenderTargets(REACTIVE_SLOT + 1, targets, dsv.get());
+         native_device_context->OMSetRenderTargets(UINT(std::size(targets)), targets, dsv.get());
          draw();
       }
-      native_device_context->OMSetRenderTargets(1, targets, dsv.get());
+      targets[REACTIVE_SLOT] = rtvs[REACTIVE_SLOT].get();
+      native_device_context->OMSetRenderTargets(UINT(std::size(targets)), targets, dsv.get());
       native_device_context->PSSetShader(game_pixel_shader.get(), nullptr, 0);
       ++g_frame_counters.reactive_draws;
 #if DEVELOPMENT
