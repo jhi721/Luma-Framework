@@ -1947,7 +1947,7 @@ public:
       ImGui::EndDisabled();
 #if DEVELOPMENT
       DrawSettingCheckbox("SMAA Predication", "SMAAPredication", &g_smaa_predication, true, nullptr);
-      ImGui::SliderInt("SMAA Debug View", &g_smaa_debug_view, 0, 2, g_smaa_debug_view == 1 ? "Edges" : (g_smaa_debug_view == 2 ? "Predication" : "Off"));
+      ImGui::Combo("SMAA Debug View", &g_smaa_debug_view, "Off\0Edges\0Predication\0");
 #endif
 
       ImGui::SeparatorText("Grade");
@@ -3313,7 +3313,7 @@ public:
       ImGui::Text(
          "Luma for \"%s\" is developed by DristoforColumb and is open source and free.\n"
          "It adds HDR, DLAA, FSR 3/4 or XeSS native anti-aliasing or Luma TAA, improves SMAA anti-aliasing (with T2x) and replaces the game's SSAO with XeGTAO or GT-VBAO, plus 16x anisotropic filtering.\n"
-         "Enable Ambient Occlusion in the game's settings for XeGTAO.\n"
+         "Enable Ambient Occlusion in the game's settings for XeGTAO to apply.\n"
          "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
          "Thanks to the Luma team and contributors.\n"
          "If you enjoy it, consider donating.",
@@ -3354,11 +3354,11 @@ public:
                   "\nRenoDX (HDR tonemap method)"
                   "\nMacLeod-Boynton hue emulation (RenoDX)"
                   "\nSMAA (Iryoku)"
-                  "\nXeGTAO (Intel)"
-                  "\nGT-VBAO (Mirko Salm)"
                   "\nAMD FidelityFX (RCAS + FSR)"
                   "\nNVIDIA NGX (DLSS)"
-                  "\nIntel XeSS");
+                  "\nIntel XeSS"
+                  "\nXeGTAO (Intel)"
+                  "\nGT-VBAO (Mirko Salm)");
    }
 };
 
