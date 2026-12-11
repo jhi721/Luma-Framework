@@ -101,6 +101,14 @@ namespace
    constexpr uint32_t SHADER_HASH_GLASS = 0xB42E3F44;
    constexpr uint32_t SHADER_HASH_PARTICLES = 0xF6780255;
    const ShaderHashesList shader_hashes_reactive = {.pixel_shaders = {SHADER_HASH_WATER, SHADER_HASH_GLASS, SHADER_HASH_PARTICLES}};
+   // Water (the above, and its unspliced twins: blood_b 0x7280BD07 (DI), water_jungle/water_dirty* 0x97EF5999, water_jungle_noref
+   // 0x615CF69C, water_box_river_wasteland_a 0xF50CAA90 (DI)) saturated its sun specular (its last "mul_sat",
+   // BRDF * N.L, a scalar) into R11G11B10_FLOAT, which clipped glints to 1 (RenoDX's DL mod unclamps it too). Patched with the splice,
+   // as a file replacement would drop the splice and the reactive patches made from it: clamp(x, 0, SCENE_SPECULAR_MAX) instead, like
+   // the deferred lights' replacements. Mirrors Includes/Settings.hlsl "SCENE_SPECULAR_MAX". Not gated by TONEMAP_TYPE: the game's
+   // pipelines are patched once at creation.
+   constexpr std::array<uint32_t, 5> SHADER_HASHES_WATER_SPECULAR = {SHADER_HASH_WATER, 0x7280BD07, 0x97EF5999, 0x615CF69C, 0xF50CAA90};
+   constexpr float SCENE_SPECULAR_MAX = 10.f;
    // Water and particles spliced to write their camera motion at their own depth (CameraMotionHashes.h, SV_Target6) into 1_RG16F_MV,
    // bound at "MOTION_VECTOR_SLOT" after the camera pass for the draws whose RT0 blending is off (overwritten) or SRC_ALPHA /
    // INV_SRC_ALPHA (blended the same way by the PS's weight, "PatchedDraws::OnCreateBlendState"). They read copies of the camera
@@ -1714,9 +1722,50 @@ public:
    {
       if (type != reshade::api::pipeline_subobject_type::vertex_shader && type != reshade::api::pipeline_subobject_type::pixel_shader)
          return nullptr;
+      // "SHADER_HASHES_WATER_SPECULAR": "mul_sat r.c, a, b" -> "mul r.c, a, b", "max r.c, r.c, l(0)", "min r.c, r.c, l(SCENE_SPECULAR_MAX)"
+      const auto unclamp_water_specular = [&]() -> std::unique_ptr<std::byte[]>
+      {
+         std::vector<uint32_t> tokens;
+         std::vector<DXBC::Instruction> instructions;
+         size_t first_body;
+         if (!DXBC::ReadPatchProgram(code, size, &tokens, &instructions, &first_body))
+            return nullptr;
+         const auto last_mul_sat = std::find_if(instructions.rbegin(), instructions.rend(), [&](const DXBC::Instruction& instruction)
+            { return instruction.opcode == D3D10_SB_OPCODE_MUL && DECODE_IS_D3D10_SB_INSTRUCTION_SATURATE_ENABLED(tokens[instruction.begin]); });
+         if (last_mul_sat == instructions.rend() || last_mul_sat->length != 7)
+            return nullptr;
+         const size_t begin = last_mul_sat->begin;
+         const uint32_t destination = tokens[begin + 1];
+         const uint32_t mask = DECODE_D3D10_SB_OPERAND_4_COMPONENT_MASK(destination) >> D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT;
+         if (DECODE_D3D10_SB_OPERAND_TYPE(destination) != D3D10_SB_OPERAND_TYPE_TEMP || DECODE_IS_D3D10_SB_OPERAND_EXTENDED(destination) || std::popcount(mask) != 1)
+            return nullptr;
+         const uint32_t temp = tokens[begin + 2];
+         const uint32_t component = uint32_t(std::countr_zero(mask));
+         const uint32_t source = DXBC::Source(D3D10_SB_OPERAND_TYPE_TEMP, component, component, component, component);
+         const uint32_t scalar = ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_1_COMPONENT) | ENCODE_D3D10_SB_OPERAND_TYPE(D3D10_SB_OPERAND_TYPE_IMMEDIATE32);
+         tokens[begin] &= ~D3D10_SB_INSTRUCTION_SATURATE_MASK;
+         const uint32_t clamp[] = {
+            DXBC::Opcode(D3D10_SB_OPCODE_MAX, 7), destination, temp, source, temp, scalar, std::bit_cast<uint32_t>(0.f),
+            DXBC::Opcode(D3D10_SB_OPCODE_MIN, 7), destination, temp, source, temp, scalar, std::bit_cast<uint32_t>(SCENE_SPECULAR_MAX)};
+         tokens.insert(tokens.begin() + begin + last_mul_sat->length, std::begin(clamp), std::end(clamp));
+         return DXBC::FinishPatchProgram(tokens, &size);
+      };
+      std::unique_ptr<std::byte[]> unclamped;
+      if (type == reshade::api::pipeline_subobject_type::pixel_shader && std::ranges::contains(SHADER_HASHES_WATER_SPECULAR, uint32_t(shader_hash)))
+      {
+         unclamped = unclamp_water_specular();
+         if (unclamped)
+         {
+            code = unclamped.get();
+         }
+         else
+         {
+            reshade::log::message(reshade::log::level::warning, std::format("Dead Island Luma: water {:#010X} specular left clamped", uint32_t(shader_hash)).c_str());
+         }
+      }
       const auto entry = std::ranges::lower_bound(MOTION_SPLICE_SHADERS, uint32_t(shader_hash), {}, &MotionSpliceShader::hash);
       if (entry == MOTION_SPLICE_SHADERS.end() || entry->hash != uint32_t(shader_hash))
-         return nullptr;
+         return unclamped;
       std::string error;
       std::unique_ptr<std::byte[]> patched = DXBC::SpliceBeforeReturn(code, &size, shader_object, shader_object_size, MOTION_SPLICE_TEMPLATES[entry->template_index],
          std::span(entry->outputs).first(entry->output_count), std::span(entry->output_reads).first(entry->output_read_count), &error,

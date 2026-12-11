@@ -9,4 +9,15 @@
 #define TONEMAP_TYPE 1
 #endif
 
+// The deferred lights' specular term (BRDF * N.L, before the light color) was saturated into the R11G11B10_FLOAT light buffer,
+// which clipped sun glints and wet/metal highlights to 1. Luma HDR lets it reach this instead (the value RenoDX's DL mod rolls off
+// to): unbounded GGX peaks at the minimum roughness run into the thousands and the bloom extract amplifies them. Vanilla SDR keeps
+// the stock saturate (fxc folds the clamp back into "mul_sat"). Mirrored in c++ ("SCENE_SPECULAR_MAX", the water specular patch,
+// which is not gated by the tonemap type).
+#if TONEMAP_TYPE == 0
+#define SCENE_SPECULAR_MAX 1.0
+#else
+#define SCENE_SPECULAR_MAX 10.0
+#endif
+
 #endif // SRC_GAME_SETTINGS_HLSL
