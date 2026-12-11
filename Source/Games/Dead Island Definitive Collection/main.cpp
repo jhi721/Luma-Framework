@@ -497,9 +497,9 @@ namespace
       }
    } // namespace EngineFrame
 
-   // engine_x64_rwdi.dll forwards the GammaFloat brightness option to IDXGIOutput::SetGammaControl (exclusive fullscreen only) from the
-   // function at RVA 0x257870 (same .text in both games). A "ret" at its entry keeps the hardware gamma ramp linear: the
-   // swapchain is scRGB and a ramp would bend HDR output.
+   // The engine forwards the GammaFloat brightness option to the renderer's virtual at +0x230 (three inline call sites in CRenderer), rd3d11's
+   // RSetGamma (RVA 0xB6C0 in both games), which sets it with IDXGIOutput::SetGammaControl (exclusive fullscreen only); no caller reads a
+   // result. A "ret" at its entry keeps the hardware gamma ramp linear: the swapchain is scRGB and a ramp would bend HDR output.
    namespace GammaRampPatch
    {
       enum class State : uint32_t
@@ -507,17 +507,17 @@ namespace
          NotAttempted,
          Patched,
          ModuleNotLoaded,
-         SignatureNotUnique, // No match or several: unknown engine build
+         SignatureNotUnique, // No match or several: unknown renderer build
       };
-      constexpr std::array<System::BytePattern, 25> SIGNATURE = {
-         0x48, 0x83, 0xEC, 0x28,                                               // sub rsp, 28h
-         0x48, 0x8B, 0x0D, System::ANY, System::ANY, System::ANY, System::ANY, // mov rcx, [rip + output]
-         0x48, 0x85, 0xC9,                                                     // test rcx, rcx
-         0x74, 0x09,                                                           // je
-         0x48, 0x8B, 0x01,                                                     // mov rax, [rcx]
-         0xFF, 0x90, 0x30, 0x02, 0x00, 0x00};                                  // call [rax + 230h]
-      constexpr std::array<uint8_t, 4> VANILLA_BYTES = {0x48, 0x83, 0xEC, 0x28};
-      constexpr std::array<uint8_t, 4> PATCHED_BYTES = {0xC3, 0x90, 0x90, 0x90}; // ret, nop x3
+      constexpr const wchar_t* RENDERER_MODULE_NAME = L"rd3d11_x64_rwdi.dll";
+      constexpr std::array<System::BytePattern, 19> SIGNATURE = {
+         0x40, 0x55,                                     // push rbp
+         0x41, 0x54,                                     // push r12
+         0x41, 0x55,                                     // push r13
+         0x48, 0x8D, 0xAC, 0x24, 0x10, 0xC0, 0xFF, 0xFF, // lea rbp, [rsp - 3FF0h] (DXGI_GAMMA_CONTROL on the stack)
+         0xB8, 0xF0, 0x40, 0x00, 0x00};                  // mov eax, 40F0h (stack probe size)
+      constexpr std::array<uint8_t, 2> VANILLA_BYTES = {0x40, 0x55};
+      constexpr std::array<uint8_t, 2> PATCHED_BYTES = {0xC3, 0x90}; // ret, nop
 
       uint32_t state = uint32_t(State::NotAttempted);
       std::byte* address = nullptr;
@@ -526,11 +526,11 @@ namespace
       {
          if (state != uint32_t(State::NotAttempted))
             return;
-         const auto* base = reinterpret_cast<const std::byte*>(GetModuleHandleW(ENGINE_MODULE_NAME));
+         const auto* base = reinterpret_cast<const std::byte*>(GetModuleHandleW(RENDERER_MODULE_NAME));
          if (base == nullptr)
          {
             state = uint32_t(State::ModuleNotLoaded);
-            reshade::log::message(reshade::log::level::warning, "Dead Island Luma: engine_x64_rwdi.dll not loaded, the gamma ramp stays active");
+            reshade::log::message(reshade::log::level::warning, "Dead Island Luma: rd3d11_x64_rwdi.dll not loaded, the gamma ramp stays active");
             return;
          }
          const std::vector<std::byte*> matches = FindInEngineCode(base, SIGNATURE);
@@ -545,7 +545,7 @@ namespace
          if (System::PatchMemory(address, PATCHED_BYTES.data(), PATCHED_BYTES.size()))
          {
             state = uint32_t(State::Patched);
-            reshade::log::message(reshade::log::level::info, std::format("Dead Island Luma: gamma ramp patched at engine_x64_rwdi.dll+0x{:X}", uintptr_t(address - base)).c_str());
+            reshade::log::message(reshade::log::level::info, std::format("Dead Island Luma: gamma ramp patched at rd3d11_x64_rwdi.dll+0x{:X}", uintptr_t(address - base)).c_str());
          }
          else
          {
@@ -554,10 +554,10 @@ namespace
          }
       }
 
-      // Puts the vanilla bytes back if the engine module is still loaded and our bytes are still there
+      // Puts the vanilla bytes back if the renderer module is still loaded and our bytes are still there
       void Uninstall()
       {
-         if (address == nullptr || GetModuleHandleW(ENGINE_MODULE_NAME) == nullptr)
+         if (address == nullptr || GetModuleHandleW(RENDERER_MODULE_NAME) == nullptr)
             return;
          if (std::memcmp(address, PATCHED_BYTES.data(), PATCHED_BYTES.size()) == 0)
          {
