@@ -41,6 +41,8 @@
 //                                                                                     // the next draw of its kind is asked)
 //   optional: static constexpr bool second_scene_color = true;       // A second color target "AcceptSceneColor" passes (the first one
 //                                                                     // accepted stays "scene_color"), with the same scene depth
+//   optional: static constexpr bool second_scene_reactive = true;    // The alpha blended draws into "second_scene_color" write the
+//                                                                     // reactive masks too (else only the ones into "scene_color")
 //   optional: static constexpr PixelShaderPatch blended_mask_patch;  // "BLENDED" plus the reactive mask, for the unmatched alpha blended
 //   optional: static bool MaskUnmatchedBlended(DeviceData&);   // draws into "reactive_target" (their own motion is unknown)
 //   optional: static constexpr PixelShaderPatch additive_one_mask_patch; // The reactive mask of the ONE / ONE draws without a
@@ -2226,7 +2228,14 @@ namespace SceneMotionVectors
       // An alpha blended draw into the scene writes its mask, reactive or transparency & composition (its pixel shader patched, the mask
       // target added past the motion vector one)
       ID3D11PixelShader* reactive_shader = nullptr;
-      if (Game::ReactiveMaskUsed(device_data) && state->reactive_target_rtv && rtvs[0] && rtvs[0] == state->scene_rtv)
+      constexpr bool second_scene_reactive = []
+      {
+         if constexpr (requires { Game::second_scene_reactive; })
+            return Game::second_scene_reactive;
+         else
+            return false;
+      }();
+      if (Game::ReactiveMaskUsed(device_data) && state->reactive_target_rtv && rtvs[0] && (rtvs[0] == state->scene_rtv || (second_scene_reactive && rtvs[0] == state->second_scene_rtv)))
       {
          ClassifyBoundBlend(native_device_context, state);
          PixelShaderPatch mask_patch = PixelShaderPatch::COUNT; // None
