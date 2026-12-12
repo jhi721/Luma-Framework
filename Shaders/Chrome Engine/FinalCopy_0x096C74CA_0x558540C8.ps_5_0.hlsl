@@ -1,9 +1,10 @@
 // Chrome Engine (Dead Island DE, Riptide DE, Dying Light): the copies that end on the swapchain.
-// 0x096C74CA copy.mat AND copy_srgb.mat (same PS): generic point copy. copy_srgb is the exclusive fullscreen final copy
+// 0x096C74CA, copy.mat and copy_srgb.mat (same PS): a generic point copy. copy_srgb is the exclusive fullscreen final copy
 // 1_RGBA8_SRGB_A -> back buffer, but the SMAA T2x history copy (SRGB_A -> SRGB_PRV_A) and many other passes share it.
-// 0x558540C8 copy_gamma_win.mat: windowed final copy 1_RGBA8_SRGB_A -> back buffer with the game's brightness exponent.
-// main.cpp sets LumaData.CustomData1 = 1 when the render target is a swapchain back buffer: only then the frame (scene + world item
-// highlights, linear, 1 = paper white) is display mapped and pre-scaled for the UI drawn after it. Every other draw stays the vanilla copy.
+// 0x558540C8, copy_gamma_win.mat: the windowed final copy 1_RGBA8_SRGB_A -> back buffer, with the game's brightness exponent.
+// main.cpp sets LumaData.CustomData1 = 1 when the render target is a swapchain back buffer: only then is the frame (scene + world
+// item highlights, linear, 1 = paper white) display mapped and pre-scaled for the UI drawn after it. Every other draw stays the
+// vanilla copy.
 // clang-format off
 #include "Includes/Common.hlsl"
 #include "../Includes/GammaCanvasDisplayMap.hlsl" // GammaCanvasDisplayMap, GammaCanvasDisplayMapSDR
@@ -48,7 +49,7 @@ void main(float4 v0 : SV_POSITION0, float2 uv : TEXCOORD0, out float4 o0 : SV_TA
 #else
    // The windowed brightness exponent is skipped: on a frame above 1 it would move the highlights against the peak, and the exclusive
    // fullscreen path (hardware gamma ramp) is patched out too (main.cpp "GammaRampPatch").
-   // Hue emulation 1: the vanilla 8 bit targets clipped per channel. Contrast and saturation ran in the tonemap (scene only).
+   // Full "hueEmulation": the vanilla 8 bit targets clipped per channel. Contrast and saturation ran in the tonemap (scene only).
    [branch] if (LumaSettings.DisplayMode == 1)
    {
       rgb = GammaCanvasDisplayMap(rgb, 1.0, 1.0, LumaSettings.GameSettings.HighlightsDesaturation, 1.0);

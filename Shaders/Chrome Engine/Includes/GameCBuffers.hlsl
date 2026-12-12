@@ -12,7 +12,7 @@ namespace CB
 // User controls, drawn in "DrawImGuiSettings" (main.cpp)
 struct LumaGameSettings
 {
-   float Exposure;                     // 1 = vanilla. Multiplier on the scene in linear, at the end of the tonemap (SDR too).
+   float Exposure;                     // 1 = vanilla. Multiplier on the linear scene at the end of the tonemap, SDR output too.
    float Contrast;                     // 1 = vanilla. Power around mid gray on BT.709 relative luminance, at the end of the tonemap, HDR only.
    float Saturation;                   // 1 = vanilla. Scale of the RGB residual from BT.709 relative luminance ("Saturation()"), at the end of the tonemap, HDR only.
    float HighlightsDesaturation;       // 0 = off. MacLeod-Boynton purity weight of the hue reference's whitening, in the HDR display map.

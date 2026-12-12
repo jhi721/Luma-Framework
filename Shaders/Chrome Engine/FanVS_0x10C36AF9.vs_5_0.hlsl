@@ -1,8 +1,9 @@
-// Chrome Engine (Dead Island DE, Riptide DE, Dying Light) spinning ceiling fan VS 0x10C36AF9 (int_fan_a_on, int_fan_b_on), hand written from its listing.
-// The blades turn by a rotation in the material's cb0 rows 1..3 (weighted per vertex by COLOR0.y), then the instance world; the stock
-// VS writes a zero object motion. main.cpp binds the last frame's copy of this fan's cb0 at b10 (kept per fan, by material and
-// instance world; null when there is none yet) and the instance worlds (Includes/InstancePrevious.hlsl). The block before the return
-// writes uv(current) - uv(previous), both positions relative to the camera, and the camera pass adds the camera motion.
+// Chrome Engine (Dead Island DE, Riptide DE, Dying Light): the spinning ceiling fan VS 0x10C36AF9 (int_fan_a_on, int_fan_b_on),
+// hand written from its listing. The blades turn by a rotation in the material's cb0 rows 1..3 (weighted per vertex by COLOR0.y),
+// then the instance world; the stock VS writes a zero object motion. main.cpp binds the last frame's copy of this fan's cb0 at b10
+// (kept per fan, by material and instance world; null when there is none yet) and the instance worlds (Includes/InstancePrevious.hlsl).
+// The block before the return writes uv(current) - uv(previous), both positions relative to the camera, and the camera pass adds
+// the camera motion.
 #include "Includes/CameraRelative.hlsl"
 #include "Includes/Common.hlsl"
 #include "Includes/InstancePrevious.hlsl"

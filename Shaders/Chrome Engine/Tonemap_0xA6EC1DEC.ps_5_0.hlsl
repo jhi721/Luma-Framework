@@ -1,6 +1,7 @@
-// Chrome Engine (Dead Island DE, Riptide DE, Dying Light): tonemapping.mat (render_loop.ppfx, after glow), the only tonemap, same hash in all three games.
-// 1_RG11B10F_A (scene-referred linear) * exposure -> extended Reinhard on relative luminance + glow -> 1_RGBA8_SRGB_B (sRGB RTV:
-// the output is linear, 1 = SDR white; Luma mirrors the target as R16G16B16A16_FLOAT, which keeps the values above 1).
+// Chrome Engine (Dead Island DE, Riptide DE, Dying Light): tonemapping.mat (render_loop.ppfx, after glow), the only tonemap, with
+// the same hash in all three games. 1_RG11B10F_A (scene-referred linear) * exposure -> extended Reinhard on relative luminance +
+// glow -> 1_RGBA8_SRGB_B (sRGB RTV: the output is linear, 1 = SDR white; Luma mirrors the target as R16G16B16A16_FLOAT, which
+// keeps the values above 1).
 #include "Includes/Common.hlsl"
 
 Texture2D<float4> s_clr : register(t0);      // 1_RG11B10F_A, HDR scene

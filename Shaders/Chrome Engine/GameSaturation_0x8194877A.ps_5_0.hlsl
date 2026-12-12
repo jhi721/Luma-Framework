@@ -1,6 +1,6 @@
-// Dying Light: game_saturation.mat, the user saturation pass (DL only, not in Dead Island). Runs every frame after the post grade
-// on the upgraded 1_RGBA8_SRGB_A copy: lerps each channel away from the plain RGB average by cb0[0].x.
-// Vanilla saturated all 4 outputs (mad_sat), which clipped the HDR frame to 1. Here only the vanilla lower clip remains on rgb;
+// Chrome Engine, Dying Light only: game_saturation.mat, the pass of the game's saturation option. It runs every frame after the
+// post grade, on the upgraded 1_RGBA8_SRGB_A copy, and lerps each channel away from the plain RGB average by cb0[0].x.
+// Vanilla saturated all 4 outputs (mad_sat), which clipped the HDR frame at 1. Here only the vanilla lower clip remains on rgb:
 // the frame is display mapped at the final copy (FinalCopy_0x096C74CA_0x558540C8), which also emulates the clip in vanilla mode.
 Texture2D<float4> s_tex : register(t0);
 SamplerState s_tex_sampler : register(s0);

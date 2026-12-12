@@ -1,13 +1,13 @@
-// Chrome Engine (Dead Island DE, Riptide DE, Dying Light): postprocess_*.mat (include/postprocess.ppfx), the 63 permutations of the post-tonemap grade,
-// 1_RGBA8_SRGB_B -> _Z1_RGBA8_SRGB_A (sRGB RTV, linear values, 1 = SDR white), after SMAA T2x and object motion blur, before film
-// grain and the UI. Material name postprocess__cdnlop.mat = flags curves, desaturate, noise, levels, overlays, lum_pm (2^6 - 1 = 63;
-// the all-off combination draws nothing). Every variant has the chromatic aberration, luminance-dependent desaturation and saturation
-// base. The 63 hashes are listed in main.cpp ("redirected_shader_hashes"); Core defines _<HASH> 1, and one block per axis lists the
-// 32 hashes with the flag on. Decompiled with 3Dmigoto (31 of 63 bytecode identical, the 32 NOISE variants differ only by
-// d3dcompiler_47 folding a "- 1" into frac()).
-// TONEMAP_TYPE >= 1: Luma's fp16 targets carry values above 1. A max-channel wrap scales the frame into [0, 1]
-// above a 0.8 shoulder (identity below), the vanilla grade runs on it with its color clamps replaced by max(0) (the weights' and the
-// LUT coordinate's clamps stay), then the scale comes back out. One scalar per pixel: no hue turn from the wrap.
+// Chrome Engine (Dead Island DE, Riptide DE, Dying Light): postprocess_*.mat (include/postprocess.ppfx), the 63 permutations of
+// the post-tonemap grade, 1_RGBA8_SRGB_B -> _Z1_RGBA8_SRGB_A (sRGB RTV, linear values, 1 = SDR white), after SMAA T2x and object
+// motion blur, before film grain and the UI. The material name postprocess__cdnlop.mat flags curves, desaturate, noise, levels,
+// overlays and lum_pm (2^6 - 1 = 63; the all-off combination draws nothing). Every variant has the chromatic aberration, the
+// luminance-dependent desaturation and the saturation base. The 63 hashes are listed in main.cpp ("redirected_shader_hashes"); Core
+// defines _<HASH> 1, and one block per axis lists the 32 hashes with the flag on. Decompiled with 3Dmigoto: 31 of the 63 compile
+// bytecode identical, and the 32 NOISE variants differ only by d3dcompiler_47 folding a "- 1" into frac().
+// TONEMAP_TYPE >= 1: Luma's fp16 targets carry values above 1. A max-channel wrap scales the frame into [0, 1] above a 0.8 shoulder
+// (identity below), the vanilla grade runs on it with its color clamps replaced by max(0) (the weights' and the LUT coordinate's
+// clamps stay), then the scale comes back out. One scalar per pixel, so the wrap turns no hue.
 // clang-format off
 #include "Includes/Common.hlsl"
 #include "../Includes/Reinhard.hlsl" // Reinhard::ReinhardPiecewise

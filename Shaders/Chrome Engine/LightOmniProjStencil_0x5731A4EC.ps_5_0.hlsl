@@ -1,7 +1,8 @@
-// Chrome Engine (Dead Island DE, Riptide DE, Dying Light): light_omniproj_stencil.mat and sun_light_omniproj_stencil.mat, a deferred light accumulated into the R11G11B10_FLOAT light buffers (o0 specular,
-// o1 diffuse). 3Dmigoto decompile from RenoDX's Dying Light mod (MIT, Musa Haji, Carlos Lopez).
-// Vanilla saturated the specular term ("mul_sat", BRDF * N.L before the light color), which clipped highlights to 1: only its
-// lower clip remains, the upper one is "SCENE_SPECULAR_MAX" (1 in vanilla SDR mode). Everything else is the stock shader.
+// Chrome Engine (Dead Island DE, Riptide DE, Dying Light): light_omniproj_stencil.mat and sun_light_omniproj_stencil.mat, a
+// deferred light accumulated into the R11G11B10_FLOAT light buffers (o0 specular, o1 diffuse). 3Dmigoto decompile from RenoDX's
+// Dying Light mod (MIT, Musa Haji, Carlos Lopez). Vanilla saturated the specular term ("mul_sat" on BRDF * N.L, before the light
+// color), clipping highlights at 1: we keep its lower clip and move the upper one to "SCENE_SPECULAR_MAX" (1 in vanilla SDR mode).
+// Everything else is the stock shader.
 #include "Includes/Common.hlsl"
 // ---- Created with 3Dmigoto v1.4.1 on Wed Jul  2 02:44:37 2025
 TextureCube<float4> t3 : register(t3);

@@ -1,19 +1,19 @@
 #ifndef SRC_CAMERA_RELATIVE_HLSL
 #define SRC_CAMERA_RELATIVE_HLSL
 
-// The islands' world coordinates reach ~1000 units, where fp32 steps by 6e-5. A world-space projection cancels those down to a clip
-// w of ~0.3 for the first-person view model, so its rounding moves the view model by up to a pixel, differently for every jitter
-// phase (the jitter is baked into the view-projection rows): the view model wobbles and its motion vectors are noise. Here
-// positions are taken relative to the camera before projecting: a translation minus the nearby camera position is exact, and the
-// rows' translations drop out (the camera position projects to clip x, y, w = 0, jittered rows included).
+// World coordinates reach ~1000 units, where fp32 steps by 6e-5. A world-space projection cancels those down to a clip w of ~0.3
+// for the first-person view model, so its rounding moves the view model by up to a pixel, differently for every jitter phase (the
+// jitter is baked into the view-projection rows): the view model wobbles and its motion vectors are noise. Here positions are
+// taken relative to the camera before projecting: a translation minus the nearby camera position is exact, and the rows'
+// translations drop out (the camera position projects to clip x, y, w = 0, jittered rows included).
 
 // Uploaded by main.cpp ("ViewModelConstants") before the view model draws and the camera motion pass
 cbuffer LumaViewModel : register(b11)
 {
-   // Rigid view models ("ViewModelRigidVS_*"): the previous world of their instance, from the engine's instance records. One entry
-   // per engine dynamic vertex buffer the instance record may live in: the VS can't tell which one its instance stream comes from, so
-   // it picks by the current rows. Entry e: rows [e * 6 + 0..2] the current world 3x4 (bitwise the instance's TEXCOORD4..6),
-   // [e * 6 + 3..5] its previous world.
+   // Rigid view models (the spliced "VIEW_MODEL 2" VS, see "Luma_CE_MotionTemplates.hlsl"): the previous world of their instance,
+   // from the engine's instance records. One entry per engine dynamic vertex buffer the instance record may live in: the VS can't
+   // tell which one its instance stream comes from, so it picks by the current rows. Entry e: rows [e * 6 + 0..2] the current world
+   // 3x4 (bitwise the instance's TEXCOORD4..6), [e * 6 + 3..5] its previous world.
    float4 luma_rigid_rows[12];
    // xy: entry e written, zw: the engine frame of its write
    uint4 luma_rigid_state;

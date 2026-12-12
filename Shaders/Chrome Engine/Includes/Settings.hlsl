@@ -4,16 +4,16 @@
 // Include this after the global "Settings.hlsl" file
 
 // 0 = vanilla SDR (clipped like the 8 bit targets), 1 = Luma HDR (the extended vanilla grade, display mapped at the final copy).
-// Mirrored in c++ ("shader_defines_data"), which overrides it.
+// Mirrored in C++ ("shader_defines_data"), which overrides it.
 #ifndef TONEMAP_TYPE
 #define TONEMAP_TYPE 1
 #endif
 
 // The deferred lights' specular term (BRDF * N.L, before the light color) was saturated into the R11G11B10_FLOAT light buffer,
-// which clipped sun glints and wet/metal highlights to 1. Luma HDR lets it reach this instead (the value RenoDX's DL mod rolls off
-// to): unbounded GGX peaks at the minimum roughness run into the thousands and the bloom extract amplifies them. Vanilla SDR keeps
-// the stock saturate (fxc folds the clamp back into "mul_sat"). Mirrored in c++ ("SCENE_SPECULAR_MAX", the scalar specular patch,
-// gated at creation; switching TONEMAP_TYPE needs a game restart for the water).
+// which clipped sun glints and wet or metal highlights at 1. In HDR it can reach this value instead (the one RenoDX's Dying Light mod
+// rolls off to): unbounded GGX peaks at the minimum roughness run into the thousands, and the bloom extract amplifies them.
+// Vanilla SDR keeps the stock saturate (fxc folds the clamp back into "mul_sat"). Mirrored in C++ ("SCENE_SPECULAR_MAX", the scalar
+// specular patch), which is gated at shader creation, so switching TONEMAP_TYPE needs a game restart for the water.
 #if TONEMAP_TYPE == 0
 #define SCENE_SPECULAR_MAX 1.0
 #else

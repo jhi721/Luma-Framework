@@ -1,7 +1,8 @@
-// The motion vector blocks of the world skinned and morph target VS and of the first-person view model VS (main.cpp
-// "MotionSplice", MotionSpliceTable.h), spliced before the stock VS' return by DXBC::SpliceBeforeReturn. Compiled offline per
-// permutation by the table's generator into MotionSpliceTable.h; regenerate that header after editing.
-// Inputs map to the stock VS' by semantic. "SPLICE_OUTPUT<i>" reads the stock's final value of output read i of the table entry.
+// The motion vector blocks main.cpp splices before the stock shader's return ("DXBC::SpliceBeforeReturn", "MotionSpliceShader"
+// in MotionSpliceTypes.h): the world skinned and morph target VS, the first-person view model VS, the rigid instanced world VS
+// and the camera motion PS. The table's generator compiles them offline per permutation into DeadIsland/ and
+// DyingLight/MotionSpliceTable.h: regenerate those headers after editing this file.
+// Inputs map to the stock shader's by semantic. "SPLICE_OUTPUT<i>" reads the stock's final value of output read i of the table entry.
 //
 // VIEW_MODEL 0, world skinned and morph target VS: the object motion with both positions relative to the camera. SPLICE_OUTPUT0 is
 // the motion vector pair, SPLICE_OUTPUT1 SV_Position. Output 0 replaces the stock motion vector pair.

@@ -4,7 +4,8 @@
 // Without WM_ACTIVATE(WA_INACTIVE)/WM_KILLFOCUS on alt-tab the game never reacquires its input on return (keyboard, mouse and gamepad
 // stay dead)
 #define DISABLE_FOCUS_LOSS_SUPPRESSION 1
-// The tonemap (upscaled scene at t0) and the poster decals (without their motion vector target) draw again from their callbacks
+// "OnDrawOrDispatch" issues some game draws itself ("original_draw_dispatch_func"): the tonemap on the upscaled scene, the poster
+// decals without their motion vector target, the fans, the reactive draws and the camera motion draws
 #define ENABLE_POST_DRAW_DISPATCH_CALLBACK 1
 #define ENABLE_LUMA_TAA 1
 // The rigid view model draws read their first instance ("last_draw_dispatch_data") to find their engine instance record
@@ -98,7 +99,8 @@ namespace
    // per fan, see "fan_rotations") and the instance worlds like the rigid world items.
    constexpr uint32_t SHADER_HASH_FAN_VS = 0x10C36AF9;
    constexpr uint32_t FAN_PREVIOUS_ROTATION_CBUFFER_SLOT = 10;
-   // "ViewModelConstants" (Includes/CameraRelative.hlsl), for the view model VS and the camera pass replacement
+   // "ViewModelConstants" ("LumaViewModel" in Includes/CameraRelative.hlsl), for the view model VS, the camera pass replacement and
+   // the camera motion PS
    constexpr uint32_t VIEW_MODEL_CBUFFER_SLOT = 11;
    // The pickup highlight (PS 0xA89B80B3) redraws the item under the crosshair with depth "EQUAL". Replaced (HighlightVS_0x9B23E7BE) to
    // project like the spliced view model rigid VS when VS b10 is bound: for the meshes those drew this frame (see "relative_projection_meshes"),
@@ -125,8 +127,8 @@ namespace
    // water (the above; its twin for blood_b and museum_b; blood_b_bath; fountain_water; water_box_river_wasteland_a) and zombie_vision's
    // camera light. Patched in the bytecode, together with the splice where there is one, as a file replacement would drop the splice
    // and the reactive patches made from it: clamp(x, 0, SCENE_SPECULAR_MAX) instead, like the deferred lights' replacements. Mirrors
-   // Includes/Settings.hlsl "SCENE_SPECULAR_MAX". Gated at creation on TONEMAP_TYPE >= 1 as compiled (SDR keeps the clamp): switching
-   // TONEMAP_TYPE needs a game restart for the water.
+   // Includes/Settings.hlsl "SCENE_SPECULAR_MAX" (its HDR value). Gated at creation on TONEMAP_TYPE >= 1 as compiled (SDR keeps the
+   // clamp): switching TONEMAP_TYPE needs a game restart for the water.
    constexpr std::array<uint32_t, 11> SHADER_HASHES_SCALAR_SPECULAR = {
       SHADER_HASHES_WATER[0], 0x7280BD07, 0x97EF5999, 0x615CF69C, 0xF50CAA90, SHADER_HASHES_WATER[1], 0xC24E43EF, 0x01D5530F, 0x6ECFF17B, 0xA1283EEB, 0xBE278F5F};
    constexpr float SCENE_SPECULAR_MAX = 10.f;
@@ -143,12 +145,12 @@ namespace
    constexpr uint32_t REACTIVE_SLOT = 7;
    // The reactive patches only read "target_slot" (the game's targets must be below it) and the input registers (below the position's)
    constexpr MotionVectorPatch::Layout REACTIVE_LAYOUT = {.object_slot = 0, .current_position_register = 32, .previous_position_register = 32, .target_slot = REACTIVE_SLOT};
+   // avg.mat: the exposure average, reads the previous exposure (LUM_16x16_PRV) at t1
+   constexpr uint32_t SHADER_HASH_EXPOSURE_AVERAGE = 0x28180B36;
    // The first pass of each of the scene's post effects after the transparents (render_loop.ppfx): prv_lrp and prv_add (the previous
    // frame's blend), dof_far_mask (and dof_far_mask_nvidia), dof_near_mask, blur_all (the blur mask of radial blur, aberration, shake
    // and screen drops). The upscaler draws at the first one and writes back into the scene, so these, the exposure and the glow read
    // it antialiased (DLSS POST); without any of them, at the tonemap.
-   // avg.mat: the exposure average, reads the previous exposure (LUM_16x16_PRV) at t1
-   constexpr uint32_t SHADER_HASH_EXPOSURE_AVERAGE = 0x28180B36;
    constexpr std::array<uint32_t, 4> SHADER_HASHES_SCENE_POST_FIRST = {0x4FFD9749, 0xFBEB2B2A, 0xF7AA02AB, 0x5B8DD442};
    const ShaderHashesList shader_hashes_scene_post_first = {.pixel_shaders = {SHADER_HASHES_SCENE_POST_FIRST.begin(), SHADER_HASHES_SCENE_POST_FIRST.end()}};
    // Luma_CE_SRInputs.hlsl
@@ -162,7 +164,7 @@ namespace
    constexpr uint32_t SHADER_HASH_SMAA_T2X_WEIGHT = CompileTimeStringHash("CE SMAA T2x Blending Weight Calculation PS");
    constexpr uint32_t SHADER_HASH_SMAA_T2X_BLEND = CompileTimeStringHash("CE SMAA T2x Neighborhood Blending PS");
    constexpr uint32_t SHADER_HASH_SMAA_T2X_RESOLVE = CompileTimeStringHash("CE SMAA T2x Resolve PS");
-   // The masks go after this many frames without a fill (DLSS, the masks off, no upscaler; MEM-11)
+   // Our scratch textures (the reactive masks, the SMAA chain, XeGTAO's) are released after this many frames unused (MEM-11)
    constexpr uint32_t IDLE_RELEASE_FRAMES = 600;
    // The game's half resolution HBAO: the HBAO PS and its dilation mask PS (half res), then blur X + upsample CS, all before blur Y +
    // temporal CS, whose dispatch XeGTAO replaces ("RunXeGTAO"). They are skipped while XeGTAO replaced the last frame's blur Y.
@@ -181,15 +183,15 @@ namespace
 
    bool g_gtao_enable = true;
    bool g_gtvbao_enable = false;
-   // Calibration knobs, development and test builds tune them (not persisted)
-#if DEVELOPMENT || TEST
+   // Matched to each game's native AO in its AO buffer: Dead Island's Chrome HBAO here, Dying Light's NVIDIA HBAO+ in "DllMain"
+   // (measured in a lit interior: total 1.15x/1.13x, p75-p99 ~1.0-1.2x, strongest 1-10% 0.68-0.75x)
    float g_gtao_final_value_power = 0.7f;
    float g_gtvbao_final_value_power = 0.3f;
+   // Calibration knobs, development and test builds tune them (not persisted)
+#if DEVELOPMENT || TEST
    float g_gtao_radius_override = 0.f; // > 0 overrides the shader's EFFECT_RADIUS (metres)
    float g_gtao_history_weight = 0.9f; // The AO history's share while SR accumulates, 0 = no history
 #else
-   constexpr float g_gtao_final_value_power = 0.7f;
-   constexpr float g_gtvbao_final_value_power = 0.3f;
    constexpr float g_gtao_radius_override = 0.f;
    constexpr float g_gtao_history_weight = 0.9f;
 #endif
@@ -211,7 +213,7 @@ namespace
 #endif
 
 #if DEVELOPMENT
-   // The reactive masks' knobs, not saved, like the siblings'
+   // Development knobs, not saved: the reactive masks' tuning and the A/B toggles
    bool g_sr_reactive_enable = true;
    float g_sr_reactive_scale = 1.f;           // The draws' reactivity, scaled (AMD's default 1)
    float g_sr_reactive_threshold = 0.5f;      // Under it 0, over it 0.9 (the siblings' 0.5, FMSK-10); 0: the scaled reactivity, capped at 0.9
@@ -264,7 +266,8 @@ namespace
       uint32_t camera_cb_misses = 0;           // upscaler draws with the fallback camera (no upload of the camera pass's b2 copied)
       uint32_t reactive_draws = 0;             // water, glass and particle draws that wrote the reactive masks
       uint32_t camera_motion_draws = 0;        // water and particle draws that wrote their camera motion
-      // "RigidViewModelHook" calls and the instance records it stored (engine job threads, see "EngineThreadCounters")
+      // "RigidViewModelHook" calls and, in "rigid_vm_slots_written", the instance records it stored (engine job threads, see
+      // "EngineThreadCounters")
       uint32_t rigid_vm_hook_calls = 0;
       // "BoneHistoryPatch" (engine job threads, see "EngineThreadCounters"): skeleton pose commits that kept the displayed pose as the previous one,
       // repeated commits within one update (their previous pose kept), commits after a gap (no previous pose this frame)
@@ -283,8 +286,8 @@ namespace
       uint32_t highlight_draws = 0;
       uint32_t highlight_relative_draws = 0;
       uint32_t rigid_vm_slots_written = 0;
-      // Rigid view model draws; of those, the ones whose slot holds a fresh record (the CPU side of the
-      // VS's bitwise match, which isn't observable here) and, of those, the ones whose previous world differs from the current one
+      // Rigid view model draws; of those, the ones whose slot holds a fresh record (the CPU side of the VS's bitwise match, which isn't
+      // observable here) and, of those, the ones whose previous world differs from the current one
       uint32_t rigid_vm_draws = 0;
       uint32_t rigid_vm_matched = 0;
       uint32_t rigid_vm_prev_differs = 0;
@@ -332,7 +335,7 @@ namespace
 
    struct ChromeEngineGameDeviceData final : GameDeviceData
    {
-      // This frame's camera motion pass targets (SHADER_HASH_CAMERA_MOTION_VECTORS), dropped at present
+      // This frame's camera motion pass ("SHADER_HASH_CAMERA_MOTION_VECTORS") target and depth, dropped at present
       com_ptr<ID3D11Resource> motion_vectors;
       com_ptr<ID3D11Resource> depth;
       com_ptr<ID3D11ShaderResourceView> sr_output_srv;
@@ -657,7 +660,7 @@ namespace
          0x0F, 0xB6, 0xF9,                                                     // movzx edi, cl
          0x48, 0x8D, 0x0D, System::ANY, System::ANY, System::ANY, System::ANY, // lea rcx, [rip + variable name]
          0x48, 0x81, 0xC2, 0x28, 0x01, 0x00, 0x00};                            // add rdx, 128h
-      // The pose commit (inside RVA 0x487F90): mov rcx, [rbx + 50h] / test / je (past the copy and stamps) / the copy of +0x18 / the stamps
+      // The pose commit (inside RVA 0x487F90)
       constexpr std::array<System::BytePattern, 58> BONE_COMMIT_SIGNATURE = {
          0x48, 0x8B, 0x4B, 0x50,                                               // mov rcx, [rbx + 50h]
          0x48, 0x85, 0xC9,                                                     // test rcx, rcx
@@ -1187,7 +1190,7 @@ namespace
          }
       }
 
-      // Every frame the upscaler is on (the setter only stores the value): the user's value is read once per forced period
+      // Every frame an upscaler or Luma SMAA is on (the setter only stores the value): the user's value is read once per forced period
       void Force()
       {
          if (state == State::Found)
@@ -1428,7 +1431,7 @@ namespace
    // to +0x50, and the palette builder and DrawMeshElement's rigid previous world take +0x50 only if "+0x58 == frame - 2" at render (the
    // counter increments between the update and the render): a skeleton committed every frame. The ones the engine animates every few
    // frames (distance and visibility throttling), the first moving frame after a rest and states committed twice in one update get no
-   // motion. Now: +0x50 is the pose rendered last frame (copied only by the first commit after a render), taken if the state was committed
+   // motion. Patched, +0x50 is the pose rendered last frame (copied only by the first commit after a render), taken if the state was committed
    // this update ("+0x5C == frame - 1"), else the current one (unchanged pose: no motion). A state idle for longer than
    // "g_bone_history_max_gap" frames (fresh, respawned) gets a tagged stamp: no motion that frame. All three sites or none.
    namespace BoneHistoryPatch
@@ -1561,8 +1564,8 @@ namespace
          HookFailed,
       };
       // "rigid_vm_signature" (hooked at "rigid_vm_hook_offset") is "rigid_vm_signature_offset_in_function" bytes after DrawInstanced's prologue
-      // ("rigid_vm_function_signature"), whose frame layout is what the hook reads
-      // Records kept per dynamic vertex buffer (a 4 MiB buffer): the ones past it get no motion of their own, as in vanilla
+      // ("rigid_vm_function_signature"), whose frame layout the hook reads. "TABLE_SLOTS": the records kept per dynamic vertex buffer
+      // (a 4 MiB buffer), the ones past it get no motion of their own, as in vanilla.
       constexpr uint32_t TABLE_SLOTS = 1u << 16;
       // The game thread runs ahead of the render thread, so the record of a draw was written a frame or two before the engine frame read
       // at the draw. Older entries belong to a draw that no longer goes through the hook (its slot reused by an unhooked path): a static
@@ -1628,7 +1631,7 @@ namespace
             const std::byte* const skeleton = (node ? read_pointer(node + 0x20) : nullptr);
             if (skeleton)
             {
-               // DrawMeshElement's rule: the previous worlds (+0x50) hold if their commit (+0x58) is from the frame before, else none
+               // The previous worlds (+0x50) if DrawMeshElement takes them ("BoneHistoryPatch::HasPreviousPose"), else none
                const std::byte* const previous_worlds = read_pointer(skeleton + 0x50);
                if (previous_worlds && BoneHistoryPatch::HasPreviousPose(skeleton, frame))
                {
@@ -1693,7 +1696,8 @@ namespace
    // (target offset, weight) pairs from CONST register 15 (the VS's cb0[4..]) and their register count into INT_CONST 0 (cb0[3].x). The
    // engine keeps no previous weights, so the detour rebuilds it with them: the union of the targets active this frame and the last one
    // (current weights, the absent ones 0: the stock VS of every pass sums the same shape), then the previous weights of the same targets
-   // in the same order right after, and INT_CONST 0 .y = 1 ("MorphVS_*" reads them; 0: none, the morph doesn't move).
+   // in the same order right after, and INT_CONST 0 .y = 1 ("LumaMorph" of Luma_CE_MotionTemplates.hlsl reads them; 0: none, the
+   // morph doesn't move).
    namespace MorphHook
    {
       enum class State : uint32_t
@@ -1704,7 +1708,7 @@ namespace
          NoEngineFrame, // "EngineFrame::Find" found no game object
          HookFailed,
       };
-      // The engine's register file: 64 pairs at most (32 registers, the VS's cb0[4..35]); weights at or under 0.001 are skipped
+      // The engine's register file: 64 pairs at most (32 registers, the VS's cb0[4..35]); weights of magnitude 0.001 or less are skipped
       constexpr uint32_t MAX_PAIRS = 64;
       constexpr float MIN_WEIGHT = 0.001f;
       // An element unseen for this many engine frames is dropped (its object went away)
@@ -1912,7 +1916,7 @@ class ChromeEngineGame final : public Game
 {
    // SMAA on the tonemap's output (linear, before the motion blur, postprocess and UI, so the UI is never antialiased) in place of the
    // game's SMAA T2x: gamma 2.2 snapshot -> predication CS on the camera pass's depth -> "DrawSMAA" -> optional RCAS, the last pass
-   // writing the tonemap's target. SMAA T2x draws SMAA into the linear frame of the frame index' parity, then resolves it with the
+   // writing the tonemap's target. SMAA T2x draws SMAA into the linear frame of the frame index's parity, then resolves it with the
    // previous one. Without "smaa", RCAS alone sharpens a linear copy of the target back into it. Nothing is drawn unless the bound
    // target is a single R16G16B16A16_FLOAT texture (the upgraded 1_RGBA8_SRGB_B) at the output resolution, as SMAA's metrics are the
    // swapchain's. The caller restores the state. True if SMAA ran.
@@ -2534,7 +2538,7 @@ public:
       DrawSettingSlider("Highlights Desaturation", "HighlightsDesaturation", &game_settings.HighlightsDesaturation, default_luma_global_game_settings.HighlightsDesaturation, 0.f, 1.f, "How far the brightest sources fade to neutral white, HDR only (0 = keep color at any brightness).");
 
       ImGui::SeparatorText("Ambient Occlusion");
-      DrawSettingCheckbox("XeGTAO Enable", "XeGTAOEnable", &g_gtao_enable, true, "Replaces the game's HBAO with XeGTAO (cleaner, more accurate ambient occlusion; requires Ambient Occlusion on in the game's settings).");
+      DrawSettingCheckbox("XeGTAO Enable", "XeGTAOEnable", &g_gtao_enable, true, "Replaces the game's HBAO with XeGTAO (cleaner, more accurate ambient occlusion; requires Ambient Occlusion on and, in Dying Light, NVIDIA HBAO+ off in the game's settings).");
       DrawSettingCheckbox("GT-VBAO Enable", "GTVBAOEnable", &g_gtvbao_enable, false, "Replaces XeGTAO's occlusion with GT-VBAO (less dark halo around thin objects). Needs XeGTAO Enable.", !g_gtao_enable, false);
 #if DEVELOPMENT || TEST
       ImGui::BeginDisabled(!g_gtao_enable);
@@ -3925,6 +3929,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       else if (exe.find("dyinglight") != std::string::npos)
       {
          g_game_name = "Dying Light";
+         g_gtao_final_value_power = 0.9f;
+         g_gtvbao_final_value_power = 0.45f;
       }
       Globals::SetGlobals(PROJECT_NAME, std::format("{} Luma mod", g_game_name).c_str(), "", 1);
       Globals::DEVELOPMENT_STATE = Globals::ModDevelopmentState::WorkInProgress;

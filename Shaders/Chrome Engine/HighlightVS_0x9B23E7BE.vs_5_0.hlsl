@@ -1,8 +1,9 @@
-// Chrome Engine (Dead Island DE, Riptide DE, Dying Light) pickup highlight VS 0x9B23E7BE, hand written from its listing: the pulsing outline of the item under the
-// crosshair (PS 0xA89B80B3), drawn again over the item with depth "EQUAL" and the item's world in cb3. Items of the camera-cancel
-// template are drawn by "ViewModelRigidVS_*", which project relative to the camera (Includes/CameraRelative.hlsl), so the stock
-// world-space depth no longer equals theirs. For those meshes main.cpp binds at b10 a copy of the per-view b2 they drew with: this VS
-// then projects with the same rows and functions, and both give the same depth bit for bit.
+// Chrome Engine (Dead Island DE, Riptide DE, Dying Light): the pickup highlight VS 0x9B23E7BE, hand written from its listing. It
+// draws the pulsing outline of the item under the crosshair (PS 0xA89B80B3) over the item again, with depth "EQUAL" and the item's
+// world in cb3. Items of the camera-cancel template are drawn by the spliced rigid view model VS ("VIEW_MODEL 2" in
+// Luma_CE_MotionTemplates.hlsl), which projects relative to the camera (Includes/CameraRelative.hlsl), so the stock world-space
+// depth no longer equals theirs. For those meshes main.cpp binds at b10 a copy of the per-view b2 they drew with: this VS then
+// projects with the same rows and functions, and both give the same depth bit for bit.
 #include "Includes/CameraRelative.hlsl"
 #include "Includes/Common.hlsl"
 cbuffer cb2 : register(b2)
