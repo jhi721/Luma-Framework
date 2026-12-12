@@ -97,35 +97,29 @@ float2 LumaCameraMotion(LumaCameraMotionInputs inputs, float2 pixel, float depth
    return (ndc - prev_ndc) * inputs.mv_bias_scale.zw + inputs.mv_bias_scale.xy;
 }
 
-// GPU copies of the camera motion pass's b2 and b0, made by main.cpp right before that pass, for the draws after it that write their
-// camera motion at their own depth (the CAMERA_MOTION_PS splice template, Luma_CE_MotionTemplates.hlsl)
-cbuffer LumaCameraView : register(b9)
-{
-   float4 luma_camera_view[14];
-}
-cbuffer LumaCameraMotionConstants : register(b10)
-{
-   float4 luma_camera_motion[5];
-}
-
-LumaCameraMotionInputs LumaCopiedCameraMotionInputs()
+// The camera motion pass's inputs from its b0 and per-view b2 rows (or their copies)
+LumaCameraMotionInputs LumaCameraMotionInputsFromRows(float4 b0[5], float4 b2[14])
 {
    LumaCameraMotionInputs inputs;
-   inputs.mv_bias_scale = luma_camera_motion[0];
-   inputs.prev_view_proj_x = luma_camera_motion[1];
-   inputs.prev_view_proj_y = luma_camera_motion[2];
-   inputs.prev_view_proj_w = luma_camera_motion[4];
-   inputs.view_proj_x = luma_camera_view[0];
-   inputs.view_proj_y = luma_camera_view[1];
-   inputs.view_proj_w = luma_camera_view[3];
-   inputs.depth_linearize = luma_camera_view[8];
-   inputs.pixel_to_view_ray = luma_camera_view[9];
-   inputs.view_to_world_x = luma_camera_view[10];
-   inputs.view_to_world_y = luma_camera_view[11];
-   inputs.view_to_world_z = luma_camera_view[12];
-   inputs.eye = luma_camera_view[13].xyz;
+   inputs.mv_bias_scale = b0[0];
+   inputs.prev_view_proj_x = b0[1];
+   inputs.prev_view_proj_y = b0[2];
+   inputs.prev_view_proj_w = b0[4];
+   inputs.view_proj_x = b2[0];
+   inputs.view_proj_y = b2[1];
+   inputs.view_proj_w = b2[3];
+   inputs.depth_linearize = b2[8];
+   inputs.pixel_to_view_ray = b2[9];
+   inputs.view_to_world_x = b2[10];
+   inputs.view_to_world_y = b2[11];
+   inputs.view_to_world_z = b2[12];
+   inputs.eye = b2[13].xyz;
    return inputs;
 }
+
+// True if two 3x4 world transforms' rows are bitwise equal. A macro: as a function, fxc would load every argument row before the
+// first comparison, reordering the instance buffer loads.
+#define LUMA_SAME_WORLD_ROWS(a_0, a_1, a_2, b_0, b_1, b_2) (all(asuint(a_0) == asuint(b_0)) && all(asuint(a_1) == asuint(b_1)) && all(asuint(a_2) == asuint(b_2)))
 
 // The previous world of the rigid instance whose current world rows are "world_row_*", or the current world if no entry holds them:
 // the motion of a world-static item. The same VS draw highlighted items lying in the world, outside the hooked path, which need
@@ -138,7 +132,7 @@ float3x4 LumaRigidPreviousWorld(float4 world_row_0, float4 world_row_1, float4 w
    [unroll] for (uint entry = 0; entry < 2; entry++)
    {
       const uint base = entry * 6;
-      const bool same_current = all(asuint(luma_rigid_rows[base + 0]) == asuint(world_row_0)) && all(asuint(luma_rigid_rows[base + 1]) == asuint(world_row_1)) && all(asuint(luma_rigid_rows[base + 2]) == asuint(world_row_2));
+      const bool same_current = LUMA_SAME_WORLD_ROWS(luma_rigid_rows[base + 0], luma_rigid_rows[base + 1], luma_rigid_rows[base + 2], world_row_0, world_row_1, world_row_2);
       const uint frame = luma_rigid_state[entry + 2];
       if (luma_rigid_state[entry] != 0 && same_current && (!found || int(frame - found_frame) > 0))
       {

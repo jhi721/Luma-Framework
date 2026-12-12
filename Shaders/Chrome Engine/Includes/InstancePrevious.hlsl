@@ -1,6 +1,8 @@
 #ifndef SRC_INSTANCE_PREVIOUS_HLSL
 #define SRC_INSTANCE_PREVIOUS_HLSL
 
+#include "CameraRelative.hlsl"
+
 // The engine's instanced path (CMesh::DrawInstanced) streams each instance's current world 3x4 (TEXCOORD4..6) but never its previous
 // one. main.cpp captures both from the engine's instance records and uploads them here, only for draws where some instance moved;
 // otherwise t32 is unbound, "GetDimensions" returns 0 entries and nothing is loaded. Two entries per instance, one per engine dynamic
@@ -28,7 +30,7 @@ bool LumaInstancePreviousWorld(uint instance_id, float4 row_0, float4 row_1, flo
       [unroll] for (int table = 1; table >= 0; table--)
       {
          const uint entry = instance_id * 2 + table;
-         if (all(asuint(luma_instance_worlds[entry].current[0]) == asuint(row_0)) && all(asuint(luma_instance_worlds[entry].current[1]) == asuint(row_1)) && all(asuint(luma_instance_worlds[entry].current[2]) == asuint(row_2)))
+         if (LUMA_SAME_WORLD_ROWS(luma_instance_worlds[entry].current[0], luma_instance_worlds[entry].current[1], luma_instance_worlds[entry].current[2], row_0, row_1, row_2))
          {
             match = table;
          }

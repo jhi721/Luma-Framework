@@ -13,7 +13,7 @@
 // which clipped sun glints and wet/metal highlights to 1. Luma HDR lets it reach this instead (the value RenoDX's DL mod rolls off
 // to): unbounded GGX peaks at the minimum roughness run into the thousands and the bloom extract amplifies them. Vanilla SDR keeps
 // the stock saturate (fxc folds the clamp back into "mul_sat"). Mirrored in c++ ("SCENE_SPECULAR_MAX", the scalar specular patch,
-// which is not gated by the tonemap type).
+// gated at creation; switching TONEMAP_TYPE needs a game restart for the water).
 #if TONEMAP_TYPE == 0
 #define SCENE_SPECULAR_MAX 1.0
 #else

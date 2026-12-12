@@ -47,12 +47,12 @@ cbuffer PerViewConstants : register(b2)
 #define XE_GTAO_MAIN_PASS_EFFECT_RADIUS(viewspaceZ) min(XeGTAO_EffectRadius(), MAX_SCREEN_RADIUS_FRACTION / VIEWPORT_PIXEL_SIZE.y * (viewspaceZ) * abs(NDC_TO_VIEW_MUL_X_PIXEL_SIZE.x))
 
 // Device depth below this is sky (0): its view depth is the clamp's, far beyond any surface
-#define DI_SKY_DEVICE_DEPTH 1e-7
+#define CE_SKY_DEVICE_DEPTH 1e-7
 
 // The game's linearization (blur Y): r = d * c8.xy + c8.zw, view depth = |r.x / r.y| (0.1 / d: reversed Z, infinite far, near 0.1)
 float XeGTAO_ScreenSpaceToViewSpaceDepth(const float screenDepth)
 {
-   const float2 r = max(screenDepth, DI_SKY_DEVICE_DEPTH) * cb2[8].xy + cb2[8].zw;
+   const float2 r = max(screenDepth, CE_SKY_DEVICE_DEPTH) * cb2[8].xy + cb2[8].zw;
    return abs(r.x / r.y);
 }
 
@@ -94,13 +94,13 @@ Texture2DArray<float4> fast_noise : register(t4);
 // The AO history. Every pixel has a motion vector (1_RG16F_MV: UV, current minus previous, y down, unjittered; the include wants previous
 // minus current in pixels). The previous view depth of a pixel as the native blur Y computes it: its native view position to world
 // (cb2 c10..c12), then the previous clip w (cb0 c4).
-float DI_PreviousViewZ(uint2 pixel, float view_z)
+float CE_PreviousViewZ(uint2 pixel, float view_z)
 {
    const float4 native_view = float4((float2(pixel) * cb2[9].xy + cb2[9].zw) * view_z, -view_z, 1.0);
    const float4 world = float4(dot(native_view, cb2[10]), dot(native_view, cb2[11]), dot(native_view, cb2[12]), 1.0);
    return dot(world, cb0[4]);
 }
 
-#define XE_GTAO_TEMPORAL_PREVIOUS_VIEW_Z(pixel, size, view_z) DI_PreviousViewZ(pixel, view_z)
+#define XE_GTAO_TEMPORAL_PREVIOUS_VIEW_Z(pixel, size, view_z) CE_PreviousViewZ(pixel, view_z)
 #define XE_GTAO_TEMPORAL_MOTION_TO_PIXELS(motion, size)       (-(motion) * (size))
 #include "../Includes/XeGTAOTemporal.hlsl"

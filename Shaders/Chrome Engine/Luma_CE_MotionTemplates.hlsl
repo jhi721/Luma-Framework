@@ -133,6 +133,16 @@ void LumaMorph(float3 position, uint vertex_id, out float3 luma_morphed, out flo
 #endif
 
 #if CAMERA_MOTION_PS
+// GPU copies of the camera motion pass's b0 and b2, made by main.cpp right before that pass
+cbuffer LumaCameraView : register(b9)
+{
+   float4 luma_camera_view[14];
+}
+cbuffer LumaCameraMotionConstants : register(b10)
+{
+   float4 luma_camera_motion[5];
+}
+
 void main(
     float4 position : SV_Position0,
 #if TARGET0_ALPHA
@@ -145,7 +155,7 @@ void main(
 #else
    const float alpha = 1.0;
 #endif
-   motion_vector = float4(LumaCameraMotion(LumaCopiedCameraMotionInputs(), position.xy, position.z), 0, saturate(alpha * 5 - 2));
+   motion_vector = float4(LumaCameraMotion(LumaCameraMotionInputsFromRows(luma_camera_motion, luma_camera_view), position.xy, position.z), 0, saturate(alpha * 5 - 2));
 }
 #elif RIGID_WORLD
 #include "Includes/InstancePrevious.hlsl"

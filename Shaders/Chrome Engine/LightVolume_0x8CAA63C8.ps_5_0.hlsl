@@ -1,4 +1,4 @@
-// Dead Island Definitive Collection (DI DE and Riptide DE): light_volume.mat and sun_light_volume.mat, a deferred light accumulated into the R11G11B10_FLOAT light buffers (o0 specular,
+// Chrome Engine, Dead Island DE / Riptide DE build: light_volume.mat and sun_light_volume.mat, a deferred light accumulated into the R11G11B10_FLOAT light buffers (o0 specular,
 // o1 diffuse). 3Dmigoto decompile of the stock shader; the unclamp follows RenoDX's Dying Light mod (MIT, Musa Haji, Carlos Lopez).
 // Vanilla saturated the specular term ("mul_sat", BRDF * N.L before the light color), which clipped highlights to 1: only its
 // lower clip remains, the upper one is "SCENE_SPECULAR_MAX" (1 in vanilla SDR mode). Everything else is the stock shader.
