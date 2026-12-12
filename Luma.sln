@@ -217,6 +217,11 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Resident Evil 4 (2005)", "S
 		{1A1AC095-1247-455C-8FF4-D8D6051AA52A} = {1A1AC095-1247-455C-8FF4-D8D6051AA52A}
 	EndProjectSection
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Resident Evil HD Remasters", "Source\Games\Resident Evil HD Remasters\Resident Evil HD Remasters.vcxproj", "{DE2A3883-6297-4C71-A5C5-A7485D2A3502}"
+	ProjectSection(ProjectDependencies) = postProject
+		{1A1AC095-1247-455C-8FF4-D8D6051AA52A} = {1A1AC095-1247-455C-8FF4-D8D6051AA52A}
+	EndProjectSection
+EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Tales from the Borderlands", "Source\Games\Tales from the Borderlands\Tales from the Borderlands.vcxproj", "{4650E51C-7ABF-402E-AA46-5924A2C92448}"
 EndProject
 Global
@@ -1283,6 +1288,18 @@ Global
 		{639C24F9-3CB3-4B5D-9A66-5736FA31EB63}.Test-Release|Win32.ActiveCfg = Test-Release|Win32
 		{639C24F9-3CB3-4B5D-9A66-5736FA31EB63}.Test-Release|Win32.Build.0 = Test-Release|Win32
 		{639C24F9-3CB3-4B5D-9A66-5736FA31EB63}.Test-Release|x64.ActiveCfg = Test-Release|Win32
+		{DE2A3883-6297-4C71-A5C5-A7485D2A3502}.Development-Debug|Win32.ActiveCfg = Development-Debug|Win32
+		{DE2A3883-6297-4C71-A5C5-A7485D2A3502}.Development-Debug|Win32.Build.0 = Development-Debug|Win32
+		{DE2A3883-6297-4C71-A5C5-A7485D2A3502}.Development-Debug|x64.ActiveCfg = Development-Debug|Win32
+		{DE2A3883-6297-4C71-A5C5-A7485D2A3502}.Development-Release|Win32.ActiveCfg = Development-Release|Win32
+		{DE2A3883-6297-4C71-A5C5-A7485D2A3502}.Development-Release|Win32.Build.0 = Development-Release|Win32
+		{DE2A3883-6297-4C71-A5C5-A7485D2A3502}.Development-Release|x64.ActiveCfg = Development-Release|Win32
+		{DE2A3883-6297-4C71-A5C5-A7485D2A3502}.Publishing-Release|Win32.ActiveCfg = Publishing-Release|Win32
+		{DE2A3883-6297-4C71-A5C5-A7485D2A3502}.Publishing-Release|Win32.Build.0 = Publishing-Release|Win32
+		{DE2A3883-6297-4C71-A5C5-A7485D2A3502}.Publishing-Release|x64.ActiveCfg = Publishing-Release|Win32
+		{DE2A3883-6297-4C71-A5C5-A7485D2A3502}.Test-Release|Win32.ActiveCfg = Test-Release|Win32
+		{DE2A3883-6297-4C71-A5C5-A7485D2A3502}.Test-Release|Win32.Build.0 = Test-Release|Win32
+		{DE2A3883-6297-4C71-A5C5-A7485D2A3502}.Test-Release|x64.ActiveCfg = Test-Release|Win32
 		{AA27A595-817A-4C5A-A9C9-BF0885FDDD97}.Development-Debug|Win32.ActiveCfg = Development-Debug|Win32
 		{AA27A595-817A-4C5A-A9C9-BF0885FDDD97}.Development-Debug|Win32.Build.0 = Development-Debug|Win32
 		{AA27A595-817A-4C5A-A9C9-BF0885FDDD97}.Development-Debug|x64.ActiveCfg = Development-Debug|Win32
@@ -1490,6 +1507,7 @@ Global
 		{CCADC877-1FC5-40A0-84FF-D96476C6580D} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{8B73CA8B-A260-4613-872B-D991ED4D292C} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{639C24F9-3CB3-4B5D-9A66-5736FA31EB63} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
+		{DE2A3883-6297-4C71-A5C5-A7485D2A3502} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{AA27A595-817A-4C5A-A9C9-BF0885FDDD97} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{3A6C5692-A5DE-46AE-8E7A-1838642DDC30} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{EA17BA10-38EA-4D6C-845B-B72286F8AC2E} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
