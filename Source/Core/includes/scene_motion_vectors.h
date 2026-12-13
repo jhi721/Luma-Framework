@@ -41,6 +41,9 @@
 //                                                                                     // the next draw of its kind is asked)
 //   optional: static constexpr bool second_scene_color = true;       // A second color target "AcceptSceneColor" passes (the first one
 //                                                                     // accepted stays "scene_color"), with the same scene depth
+//   optional: static constexpr bool latest_second_scene_color = true; // With "second_scene_color": another target with the scene depth
+//                                                                     // replaces it (Resident Evil 0's pass between the prepass and the
+//                                                                     // scene color), else it's refused ("other_depth_color")
 //   optional: static constexpr bool second_scene_reactive = true;    // The alpha blended draws into "second_scene_color" write the
 //                                                                     // reactive masks too (else only the ones into "scene_color")
 //   optional: static constexpr PixelShaderPatch blended_mask_patch;  // "BLENDED" plus the reactive mask, for the unmatched alpha blended
@@ -1162,7 +1165,8 @@ namespace SceneMotionVectors
    // The common half of a game's scene opening, once the game accepted the scene's targets: the scene's depth and size, last frame's
    // camera and objects rolled over (unless frames without a scene came between) and the jitter ("jitter_px", +y down) the whole scene
    // draws with, written to the jitter buffer. False if that failed: no jitter (the game resets what depends on it).
-   inline bool BeginFrame(State* state, ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, ID3D11DepthStencilView* dsv, const uint2& depth_size, const std::array<float, 2>& jitter_px)
+   // "viewport_size": the scene's viewport when it covers only part of the depth (Resident Evil 0), it scales the jitter to NDC.
+   inline bool BeginFrame(State* state, ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, ID3D11DepthStencilView* dsv, const uint2& depth_size, const std::array<float, 2>& jitter_px, const uint2* viewport_size = nullptr)
    {
       state->scene_open = true;
       const bool same_size = state->scene_size == depth_size;
@@ -1237,7 +1241,8 @@ namespace SceneMotionVectors
       }
       // Pixels to NDC (y up)
       state->jitter = jitter_px;
-      state->jitter_ndc = {state->jitter[0] * 2.f / float(depth_size.x), state->jitter[1] * -2.f / float(depth_size.y)};
+      const uint2& jitter_extent = (viewport_size ? *viewport_size : depth_size);
+      state->jitter_ndc = {state->jitter[0] * 2.f / float(jitter_extent.x), state->jitter[1] * -2.f / float(jitter_extent.y)};
       const float ndc_jitter[4] = {state->jitter_ndc[0], state->jitter_ndc[1], 0.f, 0.f};
       if (!PatchedDraws::WriteDynamicConstants(native_device, native_device_context, std::addressof(state->jitter_buffer), ndc_jitter, sizeof(ndc_jitter)))
       {
@@ -1387,6 +1392,13 @@ namespace SceneMotionVectors
          else
             return false;
       }();
+      constexpr bool latest_second_scene_color = []
+      {
+         if constexpr (requires { Game::latest_second_scene_color; })
+            return Game::latest_second_scene_color;
+         else
+            return false;
+      }();
       bool created_target = false;
       if ((rtvs[0] != state->scene_rtv && (!second_scene_color || rtvs[0] != state->second_scene_rtv)) || dsv != state->accepted_dsv)
       {
@@ -1404,7 +1416,7 @@ namespace SceneMotionVectors
          com_ptr<ID3D11Resource> color;
          rtvs[0]->GetResource(&color);
          const bool second = state->scene_color && color != state->scene_color;
-         if (depth != state->depth || !color || (second && (!second_scene_color || (state->second_scene_color && color != state->second_scene_color))))
+         if (depth != state->depth || !color || (second && (!second_scene_color || (!latest_second_scene_color && state->second_scene_color && color != state->second_scene_color))))
             return refuse(REJECT_OTHER_DEPTH_COLOR);
          D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
          rtvs[0]->GetDesc(&rtv_desc);
