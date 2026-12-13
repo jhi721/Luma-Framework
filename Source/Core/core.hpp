@@ -8361,7 +8361,7 @@ namespace
    }
 
    // "in_source_resource" is optional and allows overriding the desc to base the new resource on.
-   bool FindOrCreateIndirectUpgradedResource(reshade::api::device* device, const uint64_t in_source_resource, const uint64_t in_resource, uint64_t& out_resource, DeviceData& device_data, bool allow_create, reshade::api::resource_usage initial_state, std::shared_lock<std::shared_mutex>& lock_device_read, bool allow_scale = false, bool force_scale = false, bool leave_locked = true, reshade::api::resource_usage additional_bind_flags = reshade::api::resource_usage(0), bool* scaled = nullptr, bool force_format_upgrade = false)
+   bool FindOrCreateIndirectUpgradedResource(reshade::api::device* device, const uint64_t in_source_resource, const uint64_t in_resource, uint64_t& out_resource, DeviceData& device_data, bool allow_create, reshade::api::resource_usage initial_state, std::shared_lock<std::shared_mutex>& lock_device_read, bool allow_scale = false, bool force_scale = false, bool leave_locked = true, reshade::api::resource_usage additional_bind_flags = reshade::api::resource_usage(0), bool* scaled = nullptr, bool force_format_upgrade = false, bool ignore_size_filters = false)
    {
       // Swapchain backbuffers are excluded by the caller (checked here before invoking the manager, since
       // the manager is decoupled from DeviceData's backbuffer bookkeeping).
@@ -8386,7 +8386,7 @@ namespace
       return device_data.resource_upgrades.FindOrCreateIndirectUpgradedResource(
          device, in_source_resource, in_resource, out_resource,
          allow_create && !is_back_buffer, initial_state, lock_device_read, state,
-         should_scale, leave_locked, additional_bind_flags, scaled, force_format_upgrade);
+         should_scale, leave_locked, additional_bind_flags, scaled, force_format_upgrade, ignore_size_filters);
    }
 
    bool FindOrCreateIndirectUpgradedResourceView(reshade::api::device* device, const uint64_t in_rv, uint64_t& out_rv, DeviceData& device_data, bool allow_create, reshade::api::resource_usage usage, std::shared_lock<std::shared_mutex>& lock_device_read)
@@ -12600,6 +12600,7 @@ namespace
                const bool force_scale = cmd_list_data.force_scale;
                // The forced upgrades are generic, as such we wouldn't want to skip the format check!
                const bool force_format_upgrade = !force_indirect_texture_format_upgrades && hash_based_indirect_texture_format_upgrades;
+               const bool ignore_size_filters = force_format_upgrade && auto_texture_format_upgrades->any_size;
 
                bool any_changed = false;
                bool any_changed_inline = false;
@@ -12637,7 +12638,7 @@ namespace
                         const uint64_t seed_res_before = prev_resource;
 #endif
                         // TODO: what's the "resource != prev_resource" check for? It seems useless?
-                        if (FindOrCreateIndirectUpgradedResource(device, source_resource, prev_resource, resource, device_data, true, reshade::api::resource_usage::render_target, lock_device_read, allow_scale, force_scale, true, {}, nullptr, force_format_upgrade) && resource != prev_resource)
+                        if (FindOrCreateIndirectUpgradedResource(device, source_resource, prev_resource, resource, device_data, true, reshade::api::resource_usage::render_target, lock_device_read, allow_scale, force_scale, true, {}, nullptr, force_format_upgrade, ignore_size_filters) && resource != prev_resource)
                         {
                            uint64_t resource_view = prev_resource_view;
                            if (FindOrCreateIndirectUpgradedResourceView(device, prev_resource_view, resource_view, device_data, true, reshade::api::resource_usage::render_target, lock_device_read))
@@ -12714,7 +12715,7 @@ namespace
 #endif
                      uint64_t prev_resource = GetCachedResourceFromView(device_data, prev_resource_view, true, false, true, &lock_device_read, device);
                      uint64_t resource = prev_resource;
-                     if (FindOrCreateIndirectUpgradedResource(device, source_resource, prev_resource, resource, device_data, true, reshade::api::resource_usage::unordered_access, lock_device_read, allow_scale, force_scale, true, {}, nullptr, force_format_upgrade) && resource != prev_resource)
+                     if (FindOrCreateIndirectUpgradedResource(device, source_resource, prev_resource, resource, device_data, true, reshade::api::resource_usage::unordered_access, lock_device_read, allow_scale, force_scale, true, {}, nullptr, force_format_upgrade, ignore_size_filters) && resource != prev_resource)
                      {
                         uint64_t resource_view = prev_resource_view;
                         if (FindOrCreateIndirectUpgradedResourceView(device, prev_resource_view, resource_view, device_data, true, reshade::api::resource_usage::unordered_access, lock_device_read))

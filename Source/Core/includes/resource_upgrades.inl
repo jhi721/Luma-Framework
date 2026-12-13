@@ -2,7 +2,7 @@
 
 // Implementation of ResourceUpgradeManager (see resource_upgrades.hpp).
 
-std::optional<reshade::api::resource_desc> ResourceUpgradeManager::GetOptionalResourceUpgradeDesc(const reshade::api::resource_desc& desc, const ResourceUpgradeFrameState& state, bool has_initial_data, bool force_format_upgrade) const
+std::optional<reshade::api::resource_desc> ResourceUpgradeManager::GetOptionalResourceUpgradeDesc(const reshade::api::resource_desc& desc, const ResourceUpgradeFrameState& state, bool has_initial_data, bool force_format_upgrade, bool ignore_size_filters) const
 {
    if (texture_format_upgrades_type < TextureFormatUpgradesType::AllowedEnabled)
    {
@@ -130,7 +130,7 @@ std::optional<reshade::api::resource_desc> ResourceUpgradeManager::GetOptionalRe
    // Note: we can't fully exclude texture 2D arrays here in ReShade, because they might still have 1 layer
    bool type_and_size_format_filter = format_filter && desc.type == reshade::api::resource_type::texture_2d && (desc.texture.depth_or_layers == 1 || is_cube);
 
-   if (texture_format_upgrades_2d_size_filters != (uint32_t)TextureFormatUpgrades2DSizeFilters::All)
+   if (texture_format_upgrades_2d_size_filters != (uint32_t)TextureFormatUpgrades2DSizeFilters::All && !ignore_size_filters)
    {
       bool size_filter = false;
 
@@ -348,7 +348,8 @@ bool ResourceUpgradeManager::FindOrCreateIndirectUpgradedResource(
    bool leave_locked,
    reshade::api::resource_usage additional_bind_flags,
    bool* scaled,
-   bool force_format_upgrade)
+   bool force_format_upgrade,
+   bool ignore_size_filters)
 {
    bool replaced = false;
 
@@ -405,7 +406,7 @@ bool ResourceUpgradeManager::FindOrCreateIndirectUpgradedResource(
       }
       else // Upgrade texture desc
       {
-         if (std::optional<reshade::api::resource_desc> upgraded_desc = GetOptionalResourceUpgradeDesc(source_desc, state, false, force_format_upgrade))
+         if (std::optional<reshade::api::resource_desc> upgraded_desc = GetOptionalResourceUpgradeDesc(source_desc, state, false, force_format_upgrade, ignore_size_filters))
          {
             target_desc = upgraded_desc.value();
             needs_upgraded_resource = true;

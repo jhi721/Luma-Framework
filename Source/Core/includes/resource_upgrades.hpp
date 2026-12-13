@@ -143,6 +143,7 @@ public:
       std::vector<uint8_t> rtv_slots;
       std::vector<uint8_t> uav_slots;
       bool scale = false; // When the hash-upgrade scale chain is active (SR upscaled early this frame), the mirror for this shader is created at output resolution instead of render resolution.
+      bool any_size = false; // Skip "texture_format_upgrades_2d_size_filters" for this writer's targets (e.g. a movie texture with its own size, that the filters must keep excluding elsewhere)
    };
 
    // Per-resource mirror bookkeeping.
@@ -427,7 +428,7 @@ public:
    }
 
    // Decides whether a resource should be upgraded at creation time or later. Uses the frame state for resolution/aspect-ratio filters.
-   std::optional<reshade::api::resource_desc> GetOptionalResourceUpgradeDesc(const reshade::api::resource_desc& desc, const ResourceUpgradeFrameState& state, bool has_initial_data = false, bool force_format_upgrade = false) const;
+   std::optional<reshade::api::resource_desc> GetOptionalResourceUpgradeDesc(const reshade::api::resource_desc& desc, const ResourceUpgradeFrameState& state, bool has_initial_data = false, bool force_format_upgrade = false, bool ignore_size_filters = false) const;
 
    // ------------------------------------------------------------------
    // Mirror creation / lookup (migrated from core.hpp)
@@ -452,7 +453,8 @@ public:
       bool leave_locked = true,
       reshade::api::resource_usage additional_bind_flags = reshade::api::resource_usage(0),
       bool* scaled = nullptr,
-      bool force_format_upgrade = false);
+      bool force_format_upgrade = false,
+      bool ignore_size_filters = false);
 
    bool FindOrCreateIndirectUpgradedResourceView(
       reshade::api::device* device,
