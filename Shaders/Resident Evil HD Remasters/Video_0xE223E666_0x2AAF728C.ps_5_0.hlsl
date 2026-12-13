@@ -5,9 +5,9 @@
 
 // The WMV movies' Y'CbCr -> R'G'B' (blob 3a215602b819, both games; dgVoodoo 2.87.6 -> 0xE223E666, 2.81.3 -> 0x2AAF728C), into the movie
 // texture (RGBA8 1920x1080, upgraded to fp16 by main.cpp) that ImagePlane (0x209B7B3A) draws onto the output canvas as sqrt(t0² * c1),
-// after the outer clip's display map. Transcribed from the translated disassembly: BT.601 limited range,
-// the sRGB EOTF, then sqrt (the game's 2.0 power encoding). Then the vanilla clamp, which the RGBA8 texture gave, and a light
-// PumboAutoHDR on the canvas' display linear (gamma 2.2, 1 = UI paper white: UI_DRAW_TYPE 2), as in Bayonetta.
+// after the outer clip's display map. Transcribed from the translated disassembly: BT.601 limited range, the sRGB EOTF, then sqrt (the
+// game's 2.0 power encoding). Then the vanilla clamp, which the RGBA8 texture gave, and a light PumboAutoHDR on the canvas' display
+// linear (gamma 2.2, 1 = UI paper white: UI_DRAW_TYPE 2), as in Bayonetta.
 
 cbuffer cb3 : register(b3)
 {

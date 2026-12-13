@@ -1,6 +1,6 @@
 // SMAA's predication signal from the scene depth (dgVoodoo's D24S8, standard depth, LESS_EQUAL; the pre-rendered background writes it
 // through oDepth, so its edges count too): the plane deviation edge-ness of "DepthEdges.hlsl" on 1 / (1 - device depth). The tolerance
-// is a fraction of view depth, so the unknown near plane cancels. Thief's form.
+// is a fraction of view depth, so the unknown near plane cancels. Thief Remastered's form.
 
 #include "../Includes/DepthEdges.hlsl"
 

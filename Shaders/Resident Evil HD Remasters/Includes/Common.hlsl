@@ -13,3 +13,14 @@ bool IsFinitePositive(float x)
 {
    return x > 0.0 && x <= FLT_MAX;
 }
+
+// The game's encoding of S, a 2.0 power (the materials write sqrt, every post pass decodes x²), mirrored so negative fp16 values
+// survive the round trip
+float3 DecodeScene(float3 encoded)
+{
+   return encoded * abs(encoded);
+}
+float3 EncodeScene(float3 scene)
+{
+   return sign(scene) * sqrt(abs(scene));
+}

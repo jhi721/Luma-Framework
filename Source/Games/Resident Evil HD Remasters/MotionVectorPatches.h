@@ -10,10 +10,10 @@
 // "MotionVectorPatch::DgVoodoo"). RE1's MT Framework vertex shaders (CTAB census of its 274 VS):
 // fViewProj c1-c4 (row vectors) in 244, fWorld c5-c7 (3x4) in 47, and in 137 the world (or bone) rows from the "tMatrixMap" texture
 // (t0) at a per draw base ("CBSkinning"): their second run reads the previous frame's map at t64, which "main.cpp" binds.
+// RE0's 261 VS share the layout (fViewProj c1 in 226, "tMatrixMap" in 117); the offline mvcheck passes on both games' shaders.
 namespace MotionVectorPatches
 {
    using MotionVectorPatch::DgVoodoo::object_row_offset;
-   using SceneMotionVectors::reactive_slot;
 
    // fViewProj's first row (c1): vertex shaders that never read it (screen passes, GUI, shadow casters with their own projection) are
    // refused. c1 also holds fScreenHalfPixelOffset and others in the screen passes (CTAB): "main.cpp" tells the scene draws apart by

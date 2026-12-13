@@ -13,6 +13,8 @@
 #define ENABLE_LUMA_TAA 1
 // SMAA on the inner 4:3 frame after its clip, in place of the game's FXAA options (RE4 2005's)
 #define ENABLE_SMAA 1
+// RCAS on the antialiased inner frame, after SMAA or the upscaler
+#define ENABLE_RCAS 1
 // SMAA's area texture without the U-shape smoothing (see "SMAA_AreaTex_SharpU.h")
 #define SMAA_SMOOTH_U_SHAPES 0
 
@@ -22,13 +24,13 @@
 
 // Resident Evil 0 HD (re0hd.exe) and Resident Evil HD Remaster (bhd.exe) in one addon, the game picked by its exe in "DllMain". Both are
 // x86 MT Framework on D3D9, run through dgVoodoo (D3D9 -> D3D11), and share most of their post process shaders byte for byte.
-// HDR (RE1, dgVoodoo 2.87.6): the 4:3 inner frame and the output sized canvas become fp16; the inner clips and the color correct keep
-// what goes above 1 ("InnerClip_*", "ColorCorrect_*"), the outer clips are the display map ("OuterClip_*", "Includes/DisplayMap.hlsl").
+// HDR (dgVoodoo 2.87.6): the inner frame and the output sized canvas become fp16; the inner clips and the color correct keep what goes
+// above 1 ("InnerClip_*", "ColorCorrect_*"), the outer clips are the display map ("OuterClip_*", "Includes/DisplayMap.hlsl").
 // The GUI then blends onto the gamma canvas as vanilla (UI_DRAW_TYPE 2).
 
 // Both engines render the 3D scene at a fixed size, whatever the output: RE1 1920x1440 (the "scr\Scene" resource), RE0 a 1920x1440 rect
-// in a 2400x1536 target (exe tables). The engine is patched to size it itself, so the viewports, post buffers
-// and CBScreen constants follow; the pre-rendered backgrounds stay 1920x1440 assets, stretched to the viewport.
+// in a 2400x1536 target (exe tables). The engine is patched to size it itself, so the viewports, post buffers and CBScreen constants
+// follow; the pre-rendered backgrounds stay 1920x1440 assets, stretched to the viewport.
 namespace InternalResolution
 {
    constexpr uint32_t VANILLA_HEIGHT = 1440;
@@ -37,6 +39,9 @@ namespace InternalResolution
    static uint32_t scene_width = 0;
    static uint32_t scene_height = 0;
    static uint32_t patched_sites = 0;
+   // The scene's color and depth target, vanilla or patched: RE0's is bigger than its scene rect
+   static uint32_t scene_target_width = 0;
+   static uint32_t scene_target_height = 0;
 
    // RE1 rSceneTexture::load (0x8CF201): the scene target set is created from these two loads, right after the XFS read
    constexpr std::array<System::BytePattern, 24> RE1_SCENE_SIZE_SIGNATURE = {
@@ -110,13 +115,40 @@ namespace InternalResolution
       {RE0_MOVIE_4_SIGNATURE, 10},
    }};
 
+   // RE0 scene composite (0x63C927, in the background function 0x63B620): draws the camera target to the screen with UVs = vanilla pixels (table A,
+   // mBaseOffset) / the target's size (texture + 20h: width | height << 16). The texture pointer at [esp + 10h] is only read for that size from here on
+   constexpr std::array<System::BytePattern, 15> RE0_COMPOSITE_SIGNATURE = {
+      0x8B, 0x4C, 0x24, 0x28,                                   // mov ecx, [esp + 28h]
+      0xE8, System::ANY, System::ANY, System::ANY, System::ANY, // call the mode getter (0x67BD40)
+      0x50, 0x6A, 0x00, 0x8B, 0xCF, 0xE8};                      // push eax; push 0; mov ecx, edi; call (table A getter)
+   constexpr size_t RE0_COMPOSITE_CALL_OFFSET = 4;
+   constexpr std::array<uint8_t, 6> RE0_MODE_GETTER_CODE = {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3}; // mov eax, 1; ret
+
    static float re0_vanilla_scene_size[2] = {};
    static float re0_scaled_region_sizes[RE0_REGION_TABLE_FLOATS] = {};
+   struct EngineTextureSize
+   {
+      uint8_t unused[0x20];
+      uint32_t packed_size;
+   };
+   static EngineTextureSize re0_vanilla_target = {};
 
    // Stands in for the RE0 scene size getter (thiscall with one stack argument: "__fastcall" pops it the same way)
    static const float* __fastcall GetVanillaSceneSize(void* /*this*/, void* /*edx*/, int /*mode*/)
    {
       return re0_vanilla_scene_size;
+   }
+
+   // Replaces the composite's "mov ecx, [esp + 28h]; call mode getter": points its texture at the vanilla size, so vanilla pixels / vanilla size = the same
+   // UVs in the scaled target. The offsets are the caller's plus the return address
+   static __declspec(naked) void UseVanillaTargetSize()
+   {
+      __asm {
+         mov dword ptr [esp + 14h], offset re0_vanilla_target
+         mov ecx, dword ptr [esp + 2Ch]
+         mov eax, 1
+         ret
+      }
    }
 
    static std::byte* FindUnique(std::span<const System::BytePattern> signature, const char* name)
@@ -146,6 +178,8 @@ namespace InternalResolution
    // ponytail: primary display only; a window on another display or smaller than it still renders at the primary display's height.
    static void Raise(bool is_re0)
    {
+      scene_target_width = (is_re0 ? 2400 : 1920);
+      scene_target_height = (is_re0 ? 1536 : VANILLA_HEIGHT);
       DEVMODEW display_mode = {.dmSize = sizeof(DEVMODEW)};
       if (!EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &display_mode) || display_mode.dmPelsHeight <= VANILLA_HEIGHT)
          return;
@@ -156,8 +190,14 @@ namespace InternalResolution
       {
          std::byte* const getter = FindUnique(RE0_SCENE_SIZE_GETTER_SIGNATURE, "scene size getter");
          std::byte* const region = FindUnique(RE0_REGION_SIGNATURE, "scene region");
-         if (getter == nullptr || region == nullptr)
+         std::byte* const composite = FindUnique(RE0_COMPOSITE_SIGNATURE, "scene composite");
+         if (getter == nullptr || region == nullptr || composite == nullptr)
             return;
+         if (std::memcmp(GetCallTarget(composite + RE0_COMPOSITE_CALL_OFFSET), RE0_MODE_GETTER_CODE.data(), RE0_MODE_GETTER_CODE.size()) != 0)
+         {
+            reshade::log::message(reshade::log::level::warning, "[Resident Evil HD Remasters] Internal resolution: the scene composite calls another mode getter, the game stays at 1920x1440");
+            return;
+         }
          std::array<std::byte*, RE0_RATIO_CALL_SITES.size()> calls = {};
          for (size_t i = 0; i < calls.size(); i++)
          {
@@ -171,12 +211,16 @@ namespace InternalResolution
                return;
             }
          }
-         float* scene_size;
-         float* region_table;
-         float* region_table_height;
-         std::memcpy(&scene_size, getter + RE0_SCENE_SIZE_ADDRESS_OFFSET, sizeof(scene_size));
-         std::memcpy(&region_table, region + RE0_REGION_WIDTH_DISP_OFFSET, sizeof(region_table));
-         std::memcpy(&region_table_height, region + RE0_REGION_HEIGHT_DISP_OFFSET, sizeof(region_table_height));
+         // The code's absolute float addresses (unaligned imm32)
+         const auto read_address = [](const std::byte* code)
+         {
+            float* address;
+            std::memcpy(&address, code, sizeof(address));
+            return address;
+         };
+         float* const scene_size = read_address(getter + RE0_SCENE_SIZE_ADDRESS_OFFSET);
+         float* const region_table = read_address(region + RE0_REGION_WIDTH_DISP_OFFSET);
+         float* const region_table_height = read_address(region + RE0_REGION_HEIGHT_DISP_OFFSET);
          if (region_table_height != region_table + 1)
             return;
          // The exe will call into this module and read its table: keep it loaded even if ReShade unloads the addon
@@ -201,10 +245,17 @@ namespace InternalResolution
          {
             PatchCallTarget(call, reinterpret_cast<const void*>(&GetVanillaSceneSize));
          }
+         re0_vanilla_target.packed_size = uint32_t(re0_vanilla_scene_size[0]) | (uint32_t(re0_vanilla_scene_size[1]) << 16);
+         // "mov ecx, [esp + 28h]" (4 bytes) and the call become "call UseVanillaTargetSize" and 4 nops
+         constexpr std::array<uint8_t, 9> composite_code = {0xE8, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90};
+         System::PatchMemory(composite, composite_code.data(), composite_code.size(), System::PatchMemoryType::Code);
+         PatchCallTarget(composite, reinterpret_cast<const void*>(&UseVanillaTargetSize));
          // The 4:3 preset (table A's first pair)
+         scene_target_width = uint32_t(scaled_scene_size[0]);
+         scene_target_height = uint32_t(scaled_scene_size[1]);
          scene_width = uint32_t(re0_scaled_region_sizes[0]);
          scene_height = uint32_t(re0_scaled_region_sizes[1]);
-         patched_sites = uint32_t(3 + calls.size());
+         patched_sites = uint32_t(4 + calls.size());
       }
       else
       {
@@ -220,6 +271,8 @@ namespace InternalResolution
          System::PatchMemory(albedo + RE1_BACKGROUND_ALBEDO_WIDTH_OFFSET, &width, sizeof(width), System::PatchMemoryType::Code);
          scene_width = width;
          scene_height = height;
+         scene_target_width = width;
+         scene_target_height = height;
          patched_sites = 3;
       }
       reshade::log::message(reshade::log::level::info, std::format("[Resident Evil HD Remasters] Internal resolution: 3D scene at {}x{}", scene_width, scene_height).c_str());
@@ -228,35 +281,36 @@ namespace InternalResolution
 
 // Every hash below is a dgVoodoo translation: 2.87.6 (ps_5_0) first, then its 2.81.3 twin (ps_4_0, the Linux zip), same blob and
 // layout (offline hash maps of both builds).
-// RE1 inner clips with a sqrt encoded output: 0x895EBA03 with FXAA3 / FXAA3HQ, 0x51E96FED with FXAA / off.
+// The inner clips with a sqrt encoded output: 0x895EBA03 with FXAA3 / FXAA3HQ, 0x51E96FED with FXAA / off.
 // 0xEEBC44D8 writes linear and was never seen live: left out.
 const ShaderHashesList shader_hashes_InnerClip = {.pixel_shaders = {0x895EBA03, 0x51E96FED, 0x405009A5, 0xE619D68A}};
 // The game's AA passes, one after each clip (inner and outer): FXAA, FXAA3, FXAA3HQ
 const ShaderHashesList shader_hashes_FXAA = {.pixel_shaders = {0xB9AE1179, 0x6D2DDE03, 0x9CA3B6D3, 0x2448682D, 0xB5B8FBA8, 0x901D3BE5}};
 // The pre-rendered background + its depth (oDepth) into the depth prepass' target (VS 0xF78A5D7E), the scene's first draw: the scene
-// opens there, and its depth target is bound. Then Fusion Fix's DisableFog (its 2026-09-28 release) replacement: depth 0 and no
-// texture read.
-const ShaderHashesList shader_hashes_SceneStart = {.pixel_shaders = {0x4DC72DAC, 0x66788BBF, 0xD8A1A8A2, 0x914CB78A}};
+// opens there, and its depth target is bound. Then Fusion Fix's DisableFog replacements: RE1 (2026-09-28 release) depth 0 and no
+// texture read, RE0 (2026-02-22 release) the depth kept and a zero packed depth color.
+const ShaderHashesList shader_hashes_SceneStart = {.pixel_shaders = {0x4DC72DAC, 0x66788BBF, 0xB17C0C47, 0xD8A1A8A2, 0x914CB78A, 0x31D31C67}};
 // The scene draws twice into the same depth (live 2026-12-12, trace "re1_sr_impl_open"): a depth prepass into a packed depth color
 // target (the background above, the opaque draws), then the color pass into the scene color (cleared, the background's depth again
 // with ALWAYS through 0xBA9A4E05, VS 0xDAAEA92D, no color write; its color through 0x19724B2E, VS 0x6FC8C532, depth off; the
 // materials, the effects). The prepass target takes more draws after the color pass (0x5B194390, VS 0x0B4DBBD4 / 0x93152770).
-// These screen quads take the scene's jitter by their patched vertex shader. 0x80DF340D and
-// 0x1D5F5634: the other background passes of the offline map, never seen live.
-const ShaderHashesList shader_hashes_Background = {.pixel_shaders = {0x4DC72DAC, 0x66788BBF, 0xBA9A4E05, 0x19724B2E, 0x80DF340D, 0x1D5F5634,
-                                                      0xD8A1A8A2, 0x914CB78A, 0x3CBED209, 0x53C2B34A, 0xA7C92D30, 0x9737C73D}};
+// These screen quads take the scene's jitter by their patched vertex shader. 0x80DF340D and 0x1D5F5634: the other background passes
+// of the offline map, never seen live.
+const ShaderHashesList shader_hashes_Background = {.pixel_shaders = {0x4DC72DAC, 0x66788BBF, 0xB17C0C47, 0xBA9A4E05, 0x19724B2E, 0x80DF340D, 0x1D5F5634,
+                                                      0xD8A1A8A2, 0x914CB78A, 0x31D31C67, 0x3CBED209, 0x53C2B34A, 0xA7C92D30, 0x9737C73D}};
 // The bloom bright pass, the first post pass: the scene ends there and the upscaler runs. It reads a copy of the scene color the game
 // takes right before it (CopyResource), which the upscaled scene is published into.
 const ShaderHashesList shader_hashes_BrightPass = {.pixel_shaders = {0x18E06B53, 0xBDCAFD58}};
 // The GUI's quads, texture * vertex color, drawn onto the output sized canvas after the outer clip's AA:
-// the map and inventory (0x1B4EBD7D YCbCr texture, 0x4358D1FD and 0x577D9436, also their 3D items) and the title menu's text and
+// the map and inventory (0x1B4EBD7D Y'CbCr texture, 0x4358D1FD and 0x577D9436, also their 3D items) and the title menu's text and
 // widgets (0xA1EE79D5, 0xC596027E, 0xBA693825). Not the title menu's eye background (0x8874F7AD) nor the movies.
 const ShaderHashesList shader_hashes_GUI = {.pixel_shaders = {0x1B4EBD7D, 0x4358D1FD, 0x577D9436, 0xA1EE79D5, 0xC596027E, 0xBA693825,
                                                0x1469F696, 0x60314832, 0x65A9CC90, 0x79CB7CF8, 0xDEF4AD3B, 0x070D3C28}};
 
 static bool g_smaa_enable = true;
-static bool g_smaa_t2x = false; // SMAA T2x: a two phase jitter and the previous frame, through the upscalers' motion vectors
-static bool g_hide_ui = false;  // Session-only, never persisted: a stuck "on" would look like a broken GUI
+static bool g_smaa_t2x = false;      // SMAA T2x: a two phase jitter and the previous frame, through the upscalers' motion vectors
+static float g_rcas_sharpness = 0.f; // RCAS on the antialiased inner frame, 0 = off
+static bool g_hide_ui = false;       // Session-only, never persisted: a stuck "on" would look like a broken GUI
 #if DEVELOPMENT
 static bool g_smaa_predication = true; // Off: plain SMAA ULTRA (the fallback without a readable scene depth)
 static bool g_mv_enable = false;       // Motion vectors without an upscaler
@@ -282,20 +336,18 @@ using SceneMotionVectors::PixelShaderPatch;
 struct ResidentEvilHDRemastersGameDeviceData final : public GameDeviceData
 {
    // The inner clip's output, which SMAA reads while it writes the clip's target
-   ComPtr<ID3D11Texture2D> scene_texture;
-   ComPtr<ID3D11ShaderResourceView> scene_srv;
+   com_ptr<ID3D11Texture2D> scene_texture;
+   com_ptr<ID3D11ShaderResourceView> scene_srv;
    com_ptr<ID3D11Buffer> smaa_metrics_buffer;
    uint32_t smaa_frame = 0; // The last frame SMAA ran, for "IDLE_RELEASE_FRAMES"
-   // The scene depth (D24S8), seen at the background pass; unbound by the time the clip draws
-   ComPtr<ID3D11Texture2D> scene_depth;
-   ComPtr<ID3D11ShaderResourceView> scene_depth_srv;
+   // The scene depth (D24S8, single sample, readable) and its view, taken at the scene's start; unbound by the time the clip draws
+   com_ptr<ID3D11Texture2D> scene_depth;
+   com_ptr<ID3D11ShaderResourceView> scene_depth_srv;
    bool scene_depth_this_frame = false;
    // The inner frame's depth, cleared (see "OnClearDepthStencilView"): the scene starts at the first draw into it, which consumes it (on
    // the draw thread: dgVoodoo may present from another)
    com_ptr<ID3D11Resource> scene_depth_cleared;
-   ComPtr<ID3D11Texture2D> smaa_predication;
-   ComPtr<ID3D11UnorderedAccessView> smaa_predication_uav;
-   ComPtr<ID3D11ShaderResourceView> smaa_predication_srv;
+   TextureViews smaa_predication;
 #if DEVELOPMENT
    // Totals since the device was created, for the MCP
    uint32_t smaa_runs = 0;
@@ -319,21 +371,25 @@ struct ResidentEvilHDRemastersGameDeviceData final : public GameDeviceData
    // An upscaler is picked and hasn't failed, latched at present for the whole frame.
    bool sr_active = false;
    com_ptr<ID3D11ShaderResourceView> sr_output_srv;
-   // The upscalers' input: the scene decoded to linear ("Luma_REHD_SRGamma.hlsl"); and the scene color's view for it
+   // The upscalers' input: the scene decoded to linear ("Luma_REHD_SRGamma.hlsl")
    TextureViews sr_input;
    // FSR's, DLSS's and XeSS's 1x1 exposure ("Luma_REHD_SRExposure.hlsl"), written at the inner clip: 1 until the first clip
    TextureViews sr_exposure;
-   com_ptr<ID3D11Resource> sr_scene;
-   com_ptr<ID3D11ShaderResourceView> sr_scene_srv;
+   // The upscaler's target: the bright pass' t0 (see "EndScene") and its views (a Texture2D one for the decode: dgVoodoo binds arrays),
+   // null if it doesn't qualify
+   com_ptr<ID3D11Resource> sr_target;
+   com_ptr<ID3D11RenderTargetView> sr_target_rtv;
+   com_ptr<ID3D11ShaderResourceView> sr_target_srv;
    // Motion vectors this frame (an upscaler, SMAA T2x or the DEV toggle, set at present) and their state machine. The fill reads the
    // scene depth through "scene_depth_srv".
    SceneMotionVectors::State mv;
+   // The scene's viewport at its opening, from the target's top left corner: the whole target in RE1, the room's region in RE0 (its
+   // 2400x1536 target holds rooms of several sizes). The jitter, the fill's camera motion and the upscalers work in it.
+   uint2 scene_viewport = {};
    // The upscaler drew the last frame: only then the scene jitters for it (frames it skips would reach the screen jittered)
    bool mv_jitter_allowed = false;
    // The fill wrote this frame's motion vectors (T2x reads them at the inner clip); reset at present
    bool mv_filled = false;
-   // The depth prepass' color target (the scene opener's): the scene color is the other target Core accepts ("second_scene_color")
-   com_ptr<ID3D11Resource> prepass_color;
    float sr_vert_fov = 1.0471976f; // FSR's vertical FOV (radians): the last camera's, 60 degrees until one is seen
    // The upscalers' near and far: the last camera's with a usable projection, Core's defaults until one is seen
    float sr_near_plane = SR::SuperResolutionImpl::DrawData{}.near_plane;
@@ -344,25 +400,8 @@ struct ResidentEvilHDRemastersGameDeviceData final : public GameDeviceData
    com_ptr<ID3D11Texture2D> matrix_map;
    com_ptr<ID3D11ShaderResourceView> matrix_map_srv;
    bool matrix_map_this_frame = false;
-   com_ptr<ID3D11Texture2D> previous_matrix_map;
-   com_ptr<ID3D11ShaderResourceView> previous_matrix_map_srv;
+   TextureViews previous_matrix_map;
    uint32_t previous_matrix_map_frame = 0;
-
-   // The upscaler's input and our view of Core's output ("sr_output_color"), recreated at the next upscale
-   void ReleaseSRInputs()
-   {
-      sr_output_srv.reset();
-      sr_input = {};
-      sr_exposure = {};
-   }
-
-   void ReleaseMatrixMaps()
-   {
-      matrix_map.reset();
-      matrix_map_srv.reset();
-      previous_matrix_map.reset();
-      previous_matrix_map_srv.reset();
-   }
 };
 
 class ResidentEvilHDRemastersGame final : public Game
@@ -377,33 +416,17 @@ class ResidentEvilHDRemastersGame final : public Game
    // Copies the render target into "scene_texture", recreated on a size or format change. False if it couldn't.
    static bool SnapshotScene(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, ResidentEvilHDRemastersGameDeviceData* gd, ID3D11RenderTargetView* rtv)
    {
-      ComPtr<ID3D11Resource> resource;
-      rtv->GetResource(resource.put());
-      ComPtr<ID3D11Texture2D> target;
-      if (FAILED(resource->QueryInterface(target.put())))
+      com_ptr<ID3D11Resource> resource;
+      rtv->GetResource(&resource);
+      com_ptr<ID3D11Texture2D> target;
+      if (FAILED(resource->QueryInterface(&target)))
          return false;
       D3D11_TEXTURE2D_DESC target_desc;
       target->GetDesc(&target_desc);
-      // A typeless target needs the render target's view format
       D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
       rtv->GetDesc(&rtv_desc);
-      D3D11_TEXTURE2D_DESC scene_desc = {};
-      if (gd->scene_texture)
-      {
-         gd->scene_texture->GetDesc(&scene_desc);
-      }
-      if (scene_desc.Width != target_desc.Width || scene_desc.Height != target_desc.Height || scene_desc.Format != rtv_desc.Format)
-      {
-         gd->scene_srv.reset();
-         gd->scene_texture.reset();
-         const D3D11_TEXTURE2D_DESC desc = {.Width = target_desc.Width, .Height = target_desc.Height, .MipLevels = 1, .ArraySize = 1, .Format = rtv_desc.Format, .SampleDesc = {.Count = 1}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
-         if (FAILED(native_device->CreateTexture2D(&desc, nullptr, gd->scene_texture.put())) || FAILED(native_device->CreateShaderResourceView(gd->scene_texture.get(), nullptr, gd->scene_srv.put())))
-         {
-            gd->scene_srv.reset();
-            gd->scene_texture.reset();
-            return false;
-         }
-      }
+      if (!EnsureFrameCopy(native_device, target_desc, rtv_desc.Format, std::addressof(gd->scene_texture), std::addressof(gd->scene_srv)))
+         return false;
       native_device_context->CopySubresourceRegion(gd->scene_texture.get(), 0, 0, 0, 0, target.get(), 0, nullptr);
       return true;
    }
@@ -419,34 +442,8 @@ class ResidentEvilHDRemastersGame final : public Game
 
       // Scale and mask fall back together: 2 with a null mask raises the threshold frame wide
       auto* const predication_shader = FindShader(device_data.native_compute_shaders, CompileTimeStringHash("REHD Depth Edges CS"));
-      D3D11_TEXTURE2D_DESC depth_desc = {};
-      if (gd.scene_depth)
-      {
-         gd.scene_depth->GetDesc(&depth_desc);
-      }
-      bool predication = g_smaa_predication && predication_shader && gd.scene_depth_this_frame && depth_desc.Format == DXGI_FORMAT_R24G8_TYPELESS && depth_desc.SampleDesc.Count == 1 &&
-                         (depth_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0 && depth_desc.Width == size.x && depth_desc.Height == size.y;
-      if (predication && !gd.scene_depth_srv)
-      {
-         const CD3D11_SHADER_RESOURCE_VIEW_DESC depth_srv_desc(D3D11_SRV_DIMENSION_TEXTURE2D, DXGI_FORMAT_R24_UNORM_X8_TYPELESS);
-         native_device->CreateShaderResourceView(gd.scene_depth.get(), &depth_srv_desc, gd.scene_depth_srv.put());
-      }
-      predication = predication && gd.scene_depth_srv;
-      if (predication && GetViewTextureSize(gd.smaa_predication_srv.get()) != size)
-      {
-         gd.smaa_predication_srv.reset();
-         gd.smaa_predication_uav.reset();
-         gd.smaa_predication.reset();
-         const CD3D11_TEXTURE2D_DESC predication_desc(DXGI_FORMAT_R16_FLOAT, size.x, size.y, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
-         if (FAILED(native_device->CreateTexture2D(&predication_desc, nullptr, gd.smaa_predication.put())) || FAILED(native_device->CreateUnorderedAccessView(gd.smaa_predication.get(), nullptr, gd.smaa_predication_uav.put())) ||
-             FAILED(native_device->CreateShaderResourceView(gd.smaa_predication.get(), nullptr, gd.smaa_predication_srv.put())))
-         {
-            gd.smaa_predication_srv.reset();
-            gd.smaa_predication_uav.reset();
-            gd.smaa_predication.reset();
-         }
-      }
-      predication = predication && gd.smaa_predication_srv;
+      const bool predication = g_smaa_predication && predication_shader && gd.scene_depth_this_frame && GetViewTextureSize(gd.scene_depth_srv.get()) == size &&
+                               EnsureTextureViews(native_device, size, DXGI_FORMAT_R16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, &gd.smaa_predication);
 
       // SMAA T2x: SMAA into this frame's linear target with the velocity, then the resolve with the previous frame into the clip's
       // target. It needs this frame's motion vectors from the fill, at the clip's size (the inner frame is the scene's size: only
@@ -481,7 +478,7 @@ class ResidentEvilHDRemastersGame final : public Game
          native_device_context->OMGetRenderTargets(1, bound_rtv.put(), bound_dsv.put());
          native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
          ID3D11ShaderResourceView* const srv = gd.scene_depth_srv.get();
-         ID3D11UnorderedAccessView* const uav = gd.smaa_predication_uav.get();
+         ID3D11UnorderedAccessView* const uav = gd.smaa_predication.uav.get();
          native_device_context->CSSetShaderResources(0, 1, &srv);
          native_device_context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
          native_device_context->CSSetShader(predication_shader, nullptr, 0);
@@ -501,7 +498,7 @@ class ResidentEvilHDRemastersGame final : public Game
       // Writing the target is safe: the chain samples the snapshot, never the target itself
       const SMAAT2xPasses t2x_passes = {.blending_weight_calculation_ps = t2x_weight_ps, .neighborhood_blending_ps = t2x_blend_ps, .velocity = gd.mv.srv.get()};
       DrawSMAA(native_device, native_device_context, device_data, (t2x ? gd.t2x_frames.rtvs[frame_index & 1].get() : target_rtv), gd.scene_srv.get(), gd.scene_srv.get(),
-         (predication ? gd.smaa_predication_srv.get() : nullptr), gd.smaa_metrics_buffer.get(), (t2x ? &t2x_passes : nullptr));
+         (predication ? gd.smaa_predication.srv.get() : nullptr), gd.smaa_metrics_buffer.get(), (t2x ? &t2x_passes : nullptr));
       if (!t2x)
          return;
       // The resolve reads the metrics at b1 too (DrawSMAA restored the game's), and keeps the clip's alpha
@@ -553,7 +550,7 @@ class ResidentEvilHDRemastersGame final : public Game
 
    // The depth and camera motion fill ("Luma_REHD_MotionVectorFill.hlsl"), with the reactive masks if "write_reactive". The caller
    // caches and restores the state. False if it didn't run.
-   static bool FillMotionVectors(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, bool write_reactive)
+   static bool FillMotionVectors(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, bool write_reactive, bool last_fill)
    {
       auto& gd = GetGameDeviceData(device_data);
       auto* const fill_shader = FindShader(device_data.native_compute_shaders, CompileTimeStringHash("REHD Motion Vector Fill CS"));
@@ -564,6 +561,8 @@ class ResidentEvilHDRemastersGame final : public Game
          .reactive_scale = g_sr_reactive_scale,
          .reactive_threshold = g_sr_reactive_threshold,
          .reactive_enabled = (write_reactive ? 1.f : 0.f),
+         .viewport_size = {float(gd.scene_viewport.x), float(gd.scene_viewport.y)},
+         .to_target_uv = (last_fill ? 1.f : 0.f),
       };
       for (int i = 0; i < 16; i++)
       {
@@ -603,6 +602,9 @@ class ResidentEvilHDRemastersGame final : public Game
       static constexpr auto frame_camera = MotionVectorPatches::frame_camera;
       // The depth prepass' packed depth target comes first (see "shader_hashes_Background"), the scene color second
       static constexpr bool second_scene_color = true;
+      // RE0 draws a pass between them, into another target with the scene depth (read by the scene color's materials, live 2026-12-13):
+      // the scene color is the last one
+      static constexpr bool latest_second_scene_color = true;
       static constexpr bool second_scene_reactive = true;
       static constexpr const char* patch_names[size_t(PixelShaderPatch::COUNT)] = {"MV PS", "MV PS (mask)", "MV PS (mask)", "MV PS (blended)", "MV PS (blended, mask)", "", "", ""};
       // Only the alpha blended draws without a previous frame match (particles: their motion is unknown) and the draws the motion
@@ -639,7 +641,7 @@ class ResidentEvilHDRemastersGame final : public Game
       // one blends over the fill's marker
       static void FillMarkersBeforeBlend(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data)
       {
-         FillMotionVectors(native_device, native_device_context, device_data, /* write_reactive */ false);
+         FillMotionVectors(native_device, native_device_context, device_data, /* write_reactive */ false, /* last_fill */ false);
       }
 
       // A game pixel shader's "patch", from the bytecode its shader object was created with; empty with "error" if it can't be patched
@@ -673,28 +675,18 @@ class ResidentEvilHDRemastersGame final : public Game
       native_device_context->OMGetRenderTargets(1, &rtv, &dsv);
       if (!rtv || !dsv)
          return;
-      com_ptr<ID3D11Resource> depth_resource;
-      dsv->GetResource(&depth_resource);
       com_ptr<ID3D11Resource> color_resource;
       rtv->GetResource(&color_resource);
-      com_ptr<ID3D11Texture2D> depth;
       com_ptr<ID3D11Texture2D> color;
-      if (FAILED(depth_resource->QueryInterface(&depth)) || FAILED(color_resource->QueryInterface(&color)))
+      if (FAILED(color_resource->QueryInterface(&color)))
          return;
+      // The bound depth is "scene_depth" (taken at this draw, see "OnDrawOrDispatch")
       D3D11_TEXTURE2D_DESC depth_desc;
-      depth->GetDesc(&depth_desc);
+      gd.scene_depth->GetDesc(&depth_desc);
       D3D11_TEXTURE2D_DESC color_desc;
       color->GetDesc(&color_desc);
-      if (depth_desc.SampleDesc.Count != 1 || depth_desc.Format != DXGI_FORMAT_R24G8_TYPELESS || (depth_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0 ||
-          color_desc.Width != depth_desc.Width || color_desc.Height != depth_desc.Height)
+      if (color_desc.Width != depth_desc.Width || color_desc.Height != depth_desc.Height)
          return;
-      // The fill's view of the scene depth, shared with SMAA's predication (set to this depth at this draw, see "OnDrawOrDispatch")
-      if (!gd.scene_depth_srv)
-      {
-         const CD3D11_SHADER_RESOURCE_VIEW_DESC depth_srv_desc(D3D11_SRV_DIMENSION_TEXTURE2D, DXGI_FORMAT_R24_UNORM_X8_TYPELESS);
-         native_device->CreateShaderResourceView(gd.scene_depth.get(), &depth_srv_desc, gd.scene_depth_srv.put());
-      }
-      gd.prepass_color = color_resource;
       // Halton (2, 3) over the upscaler's phase count; pixels to NDC (y up). None until the upscaler is ready (the bridge's helper
       // starting shows the scene as it is).
       const SR::InstanceData* sr_instance_data = (gd.sr_active ? device_data.GetSRInstanceData() : nullptr);
@@ -710,15 +702,24 @@ class ResidentEvilHDRemastersGame final : public Game
          const float shift = SMAAT2xFrames::JitterShift(gd.t2x_phase);
          jitter = {shift, shift};
       }
-      if (!SceneMotionVectors::BeginFrame(&gd.mv, native_device, native_device_context, dsv.get(), uint2{depth_desc.Width, depth_desc.Height}, jitter))
+      UINT viewport_count = 1;
+      D3D11_VIEWPORT viewport = {};
+      native_device_context->RSGetViewports(&viewport_count, &viewport);
+      gd.scene_viewport = {(std::min)(UINT(viewport.Width + 0.5f), depth_desc.Width), (std::min)(UINT(viewport.Height + 0.5f), depth_desc.Height)};
+      // dgVoodoo offsets the viewport by D3D9's half pixel (0.5, 0.5)
+      if (viewport_count == 0 || std::abs(viewport.TopLeftX) > 0.5f || std::abs(viewport.TopLeftY) > 0.5f || gd.scene_viewport.x == 0 || gd.scene_viewport.y == 0)
+      {
+         gd.scene_viewport = {depth_desc.Width, depth_desc.Height};
+      }
+      if (!SceneMotionVectors::BeginFrame(&gd.mv, native_device, native_device_context, dsv.get(), uint2{depth_desc.Width, depth_desc.Height}, jitter, &gd.scene_viewport))
       {
          gd.t2x_phase = -1;
       }
    }
 
-   // The background quads with the scene's jitter: their patched vertex shader adds it, their pixel
-   // shaders stay the game's. Core's "DrawWithJitter" without its depth test requirement (the color quad draws with depth off). False if
-   // it can't (the draw runs untouched).
+   // The background quads with the scene's jitter: their patched vertex shader adds it, their pixel shaders stay the game's. Core's
+   // "DrawWithJitter" without its depth test requirement (the color quad draws with depth off). False if it can't (the draw runs
+   // untouched).
    static bool DrawBackgroundWithJitter(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, const CommandListData& cmd_list_data, DeviceData& device_data, uint32_t vertex_shader_hash, const std::function<void()>& draw)
    {
       auto& gd = GetGameDeviceData(device_data);
@@ -767,35 +768,26 @@ class ResidentEvilHDRemastersGame final : public Game
       compute_state.Restore(native_device_context);
    }
 
-   // DLAA, FSR, XeSS or Luma TAA on the jittered scene color, its depth (from the fill) and the motion vectors; the result goes back into
-   // the scene color, its alpha kept. False if it didn't draw (missing input, or the upscaler failed). "reactive_mask": the fill wrote
-   // this scene's masks. RE4 2005's.
-   static bool DrawUpscaler(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, const com_ptr<ID3D11Resource>& scene_color, ID3D11RenderTargetView* scene_rtv, bool reactive_mask)
+   // DLAA, FSR, XeSS or Luma TAA on the jittered scene color ("sr_target", the scene's size), its depth (from the fill) and the motion
+   // vectors; the result goes back into it, its alpha kept. False if it didn't draw (missing input, or the upscaler failed).
+   // "reactive_mask": the fill wrote this scene's masks. RE4 2005's.
+   static bool DrawUpscaler(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, bool reactive_mask)
    {
       auto& gd = GetGameDeviceData(device_data);
       auto* const copy_vs = FindShader(device_data.native_vertex_shaders, CompileTimeStringHash("Copy VS"));
       auto* const decode_ps = FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("REHD SR Decode PS"));
       auto* const encode_ps = FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("REHD SR Encode PS"));
-      if (!gd.mv.texture || !gd.mv.camera || !gd.mv.device_depth || !scene_color || !scene_rtv || !gd.rgb_blend_state || !copy_vs || !decode_ps || !encode_ps)
+      if (!gd.mv.texture || !gd.mv.camera || !gd.mv.device_depth || !gd.sr_target_rtv || !gd.sr_target_srv || !gd.rgb_blend_state || !copy_vs || !decode_ps || !encode_ps)
          return false;
-      com_ptr<ID3D11Texture2D> scene;
-      if (FAILED(scene_color->QueryInterface(&scene)))
+      // The upscalers' render and output: the scene's viewport (RE0's room region, top left), the depth and the motion vectors stay the
+      // target's size (read from their top left corner)
+      const uint2 size = gd.scene_viewport;
+      const uint2 scene_size = gd.mv.scene_size;
+      if (size.x == 0 || size.y == 0 || size.x > scene_size.x || size.y > scene_size.y)
          return false;
-      D3D11_TEXTURE2D_DESC scene_desc = {};
-      scene->GetDesc(&scene_desc);
 
-      // The scene's view for the decode, in its render target view's format (the target may be typeless)
-      if (gd.sr_scene != scene_color)
-      {
-         gd.sr_scene = scene_color;
-         gd.sr_scene_srv.reset();
-         D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = {};
-         scene_rtv->GetDesc(&rtv_desc);
-         const D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = CD3D11_SHADER_RESOURCE_VIEW_DESC(D3D11_SRV_DIMENSION_TEXTURE2D, rtv_desc.Format, 0, 1);
-         native_device->CreateShaderResourceView(gd.sr_scene.get(), &srv_desc, &gd.sr_scene_srv);
-      }
-      const bool output_recreated = EnsureSRTextures(native_device, &device_data, uint2{scene_desc.Width, scene_desc.Height}, std::addressof(gd.sr_output_srv), &gd.sr_input);
-      if (!device_data.sr_output_color || !gd.sr_output_srv || !gd.sr_input.srv || !gd.sr_input.rtv || !gd.sr_scene_srv)
+      const bool output_recreated = EnsureSRTextures(native_device, &device_data, size, std::addressof(gd.sr_output_srv), &gd.sr_input);
+      if (!device_data.sr_output_color || !gd.sr_output_srv || !gd.sr_input.srv || !gd.sr_input.rtv)
       {
          device_data.sr_suppressed = true;
          return false;
@@ -810,7 +802,7 @@ class ResidentEvilHDRemastersGame final : public Game
       }
 
       DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs, decode_ps,
-         gd.sr_scene_srv.get(), gd.sr_input.rtv.get(), scene_desc.Width, scene_desc.Height, true);
+         gd.sr_target_srv.get(), gd.sr_input.rtv.get(), size.x, size.y, true);
       bool drawn = false;
       {
          const SRDrawLock sr = LockSRForDraw(device_data);
@@ -820,15 +812,15 @@ class ResidentEvilHDRemastersGame final : public Game
          // this one's)
          const bool xess_mask = sr.type == SR::Type::XeSS && MotionVectorGame::ReactiveMaskUsed(device_data) && gd.mv.reactive;
          const SR::SettingsData settings_data = {
-            .output_width = scene_desc.Width,
-            .output_height = scene_desc.Height,
-            .render_width = scene_desc.Width,
-            .render_height = scene_desc.Height,
+            .output_width = size.x,
+            .output_height = size.y,
+            .render_width = size.x,
+            .render_height = size.y,
             // The scene's S decoded to linear (fp16 once upgraded, the values above 1 kept), no exposure or tonemap before this point
             .hdr = true,
-            // The motion vectors are UV deltas, previous minus current
-            .mvs_x_scale = float(scene_desc.Width),
-            .mvs_y_scale = float(scene_desc.Height),
+            // The motion vectors are UV deltas of the target (see "Luma_REHD_MotionVectorFill.hlsl"), previous minus current
+            .mvs_x_scale = float(scene_size.x),
+            .mvs_y_scale = float(scene_size.y),
             .auto_exposure = !UsesSRExposure(sr.type),
             .exposure_texture = UsesSRExposure(sr.type),
             .reactive_mask = xess_mask,
@@ -874,12 +866,12 @@ class ResidentEvilHDRemastersGame final : public Game
       }
       // Encoded back into the scene. The RGB write mask keeps the scene's alpha (unknown use).
       DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), gd.rgb_blend_state.get(), nullptr, copy_vs, encode_ps,
-         gd.sr_output_srv.get(), scene_rtv, scene_desc.Width, scene_desc.Height, true);
+         gd.sr_output_srv.get(), gd.sr_target_rtv.get(), size.x, size.y, true);
       return true;
    }
 
    // Ends the scene at the bright pass, before it draws: last frame's matrix map for the next frame, the fill (the last camera motion,
-   // the depth, the reactive masks), then the upscaler into the scene color, published into the copy the bright pass reads
+   // the depth, the reactive masks), then the upscaler into the copy of the scene color the bright pass reads
    static void EndScene(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data)
    {
       auto& gd = GetGameDeviceData(device_data);
@@ -890,44 +882,53 @@ class ResidentEvilHDRemastersGame final : public Game
       device_data.has_drawn_main_post_processing = true;
       // After every reader of this frame's map (the shadow maps and the scene come before) and before the CPU writes the next one, on
       // the draw thread (dgVoodoo may present from another one)
-      if (gd.matrix_map_this_frame && gd.matrix_map)
+      if (gd.matrix_map_this_frame)
       {
          D3D11_TEXTURE2D_DESC map_desc;
          gd.matrix_map->GetDesc(&map_desc);
-         D3D11_TEXTURE2D_DESC previous_desc = {};
-         if (gd.previous_matrix_map)
+         if (EnsureTextureViews(native_device, {map_desc.Width, map_desc.Height}, map_desc.Format, D3D11_BIND_SHADER_RESOURCE, &gd.previous_matrix_map))
          {
-            gd.previous_matrix_map->GetDesc(&previous_desc);
-         }
-         if (previous_desc.Width != map_desc.Width || previous_desc.Height != map_desc.Height || previous_desc.Format != map_desc.Format || previous_desc.MipLevels != map_desc.MipLevels || previous_desc.ArraySize != map_desc.ArraySize)
-         {
-            gd.previous_matrix_map_srv.reset();
-            gd.previous_matrix_map.reset();
-            D3D11_TEXTURE2D_DESC desc = map_desc;
-            desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            desc.CPUAccessFlags = 0;
-            desc.MiscFlags = 0;
-            if (FAILED(native_device->CreateTexture2D(&desc, nullptr, &gd.previous_matrix_map)) || FAILED(native_device->CreateShaderResourceView(gd.previous_matrix_map.get(), nullptr, &gd.previous_matrix_map_srv)))
-            {
-               gd.previous_matrix_map_srv.reset();
-               gd.previous_matrix_map.reset();
-            }
-         }
-         if (gd.previous_matrix_map)
-         {
-            native_device_context->CopyResource(gd.previous_matrix_map.get(), gd.matrix_map.get());
+            native_device_context->CopyResource(gd.previous_matrix_map.texture.get(), gd.matrix_map.get());
             gd.previous_matrix_map_frame = cb_luma_global_settings.FrameIndex;
 #if DEVELOPMENT
             gd.previous_matrix_map_copies++;
 #endif
          }
       }
-      // The scene color: the target Core accepted that isn't the depth prepass' (both when the prepass drew nothing patched)
-      const bool second = gd.mv.second_scene_color && gd.mv.scene_color == gd.prepass_color;
-      const com_ptr<ID3D11Resource> scene_color = (second ? gd.mv.second_scene_color : gd.mv.scene_color);
-      const com_ptr<ID3D11RenderTargetView> scene_rtv = (second ? gd.mv.second_scene_rtv : gd.mv.scene_rtv);
-      bool upscaled = false;
+      // The upscaler draws into the bright pass' t0 in place: the game's copy of the scene color, which the bright pass and the inner clip
+      // read (RE1: CopyResource right before it; RE0: a copy of the viewport, then a half resolution layer blended over it by 0xD264713A,
+      // live 2026-12-13). Without one at the scene's size the frame would show the jittered scene: the upscaler gives way.
+      com_ptr<ID3D11ShaderResourceView> scene_srv;
+      native_device_context->PSGetShaderResources(0, 1, &scene_srv);
+      com_ptr<ID3D11Resource> scene_color;
+      if (scene_srv)
+      {
+         scene_srv->GetResource(&scene_color);
+      }
+      if (gd.sr_active && scene_color != gd.sr_target)
+      {
+         gd.sr_target = scene_color;
+         gd.sr_target_rtv.reset();
+         gd.sr_target_srv.reset();
+         com_ptr<ID3D11Texture2D> texture;
+         if (scene_color && SUCCEEDED(scene_color->QueryInterface(&texture)))
+         {
+            D3D11_TEXTURE2D_DESC desc;
+            texture->GetDesc(&desc);
+            D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc;
+            scene_srv->GetDesc(&srv_desc);
+            if (desc.SampleDesc.Count == 1 && uint2{desc.Width, desc.Height} == gd.mv.scene_size && (desc.BindFlags & D3D11_BIND_RENDER_TARGET) != 0)
+            {
+               const CD3D11_RENDER_TARGET_VIEW_DESC rtv_desc(D3D11_RTV_DIMENSION_TEXTURE2D, srv_desc.Format);
+               const CD3D11_SHADER_RESOURCE_VIEW_DESC texture_srv_desc(D3D11_SRV_DIMENSION_TEXTURE2D, srv_desc.Format, 0, 1);
+               if (FAILED(native_device->CreateRenderTargetView(texture.get(), &rtv_desc, &gd.sr_target_rtv)) || FAILED(native_device->CreateShaderResourceView(texture.get(), &texture_srv_desc, &gd.sr_target_srv)))
+               {
+                  gd.sr_target_rtv.reset();
+                  gd.sr_target_srv.reset();
+               }
+            }
+         }
+      }
       {
          DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
          DrawStateStack<DrawStateStackType::Compute> compute_state;
@@ -941,49 +942,21 @@ class ResidentEvilHDRemastersGame final : public Game
             SceneMotionVectors::EnsureReactiveMasks(&gd.mv, native_device, native_device_context, size, /*previous*/ false);
          }
          const bool write_reactive = reactive && gd.mv.reactive_uav && gd.mv.transparency_uav;
-         gd.mv_filled = std::exchange(gd.mv.fill_pending, false) && FillMotionVectors(native_device, native_device_context, device_data, write_reactive);
+         gd.mv_filled = std::exchange(gd.mv.fill_pending, false) && FillMotionVectors(native_device, native_device_context, device_data, write_reactive, /* last_fill */ true);
          // The upscaler's depth comes from the fill
-         if (gd.sr_active && gd.mv_filled)
+         if (gd.sr_active && gd.mv_filled && gd.sr_target_rtv)
          {
-            upscaled = DrawUpscaler(native_device, native_device_context, device_data, scene_color, scene_rtv.get(), write_reactive);
+            [[maybe_unused]] const bool upscaled = DrawUpscaler(native_device, native_device_context, device_data, write_reactive);
 #if DEVELOPMENT
             gd.mv.stats.sr_draws += upscaled;
 #endif
          }
+         else if (gd.sr_active && gd.mv_filled)
+         {
+            device_data.sr_suppressed = true;
+         }
          compute_state.Restore(native_device_context);
          graphics_state.Restore(native_device_context);
-      }
-      if (!upscaled)
-         return;
-      // The bright pass reads a copy of the scene color (t0), taken before the upscaler ran. Without one that qualifies the frame would
-      // show the jittered scene: the upscaler gives way.
-      com_ptr<ID3D11ShaderResourceView> srv;
-      native_device_context->PSGetShaderResources(0, 1, &srv);
-      com_ptr<ID3D11Resource> copy;
-      if (srv)
-      {
-         srv->GetResource(&copy);
-      }
-      if (copy == scene_color)
-         return;
-      com_ptr<ID3D11Texture2D> copy_texture;
-      com_ptr<ID3D11Texture2D> scene_texture;
-      bool qualifies = false;
-      if (copy && SUCCEEDED(copy->QueryInterface(&copy_texture)) && SUCCEEDED(scene_color->QueryInterface(&scene_texture)))
-      {
-         D3D11_TEXTURE2D_DESC copy_desc;
-         copy_texture->GetDesc(&copy_desc);
-         D3D11_TEXTURE2D_DESC scene_desc;
-         scene_texture->GetDesc(&scene_desc);
-         qualifies = copy_desc.SampleDesc.Count == 1 && copy_desc.Width == scene_desc.Width && copy_desc.Height == scene_desc.Height && copy_desc.Format == scene_desc.Format;
-      }
-      if (qualifies)
-      {
-         native_device_context->CopyResource(copy.get(), scene_color.get());
-      }
-      else
-      {
-         device_data.sr_suppressed = true;
       }
    }
 
@@ -1027,7 +1000,7 @@ class ResidentEvilHDRemastersGame final : public Game
                {
                   map->GetDesc(&map_desc);
                }
-               if (map_desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT && map_desc.SampleDesc.Count == 1)
+               if (map_desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT && map_desc.SampleDesc.Count == 1 && map_desc.MipLevels == 1 && map_desc.ArraySize == 1)
                {
                   gd.matrix_map = std::move(map);
                   gd.matrix_map_srv = std::move(map_srv);
@@ -1036,8 +1009,8 @@ class ResidentEvilHDRemastersGame final : public Game
             }
             // Run 2 reads t0 at t64 ("layout.previous_resources_slot"): last frame's map, or this frame's without a copy of the last
             // frame (no object motion from it). Unbound after the draw (set directly, the game's next draws never bind past t15).
-            const bool previous_map_valid = g_mv_previous_matrix_map && gd.previous_matrix_map_srv && cb_luma_global_settings.FrameIndex - gd.previous_matrix_map_frame <= 1;
-            ID3D11ShaderResourceView* const previous_map = (previous_map_valid ? gd.previous_matrix_map_srv.get() : gd.matrix_map_srv.get());
+            const bool previous_map_valid = g_mv_previous_matrix_map && gd.previous_matrix_map.srv && cb_luma_global_settings.FrameIndex - gd.previous_matrix_map_frame <= 1;
+            ID3D11ShaderResourceView* const previous_map = (previous_map_valid ? gd.previous_matrix_map.srv.get() : gd.matrix_map_srv.get());
             const auto draw_with_previous_map = [&]()
             {
                native_device_context->VSSetShaderResources(MotionVectorPatches::layout.previous_resources_slot, 1, &previous_map);
@@ -1075,7 +1048,6 @@ class ResidentEvilHDRemastersGame final : public Game
    }
 
 public:
-   // Core's motion vector events: the motion vector target in every blend state, the tracked bindings and the vc4 copies
    // The inner frame's depth clear starts the scene: rooms modelled in 3D have no pre-rendered background pass to open it (live
    // 2026-12-12, a corridor: the clear, then the opaque materials straight away)
    static bool OnClearDepthStencilView(reshade::api::command_list* cmd_list, reshade::api::resource_view dsv, const float* depth, const uint8_t* stencil, uint32_t rect_count, const reshade::api::rect* rects)
@@ -1090,13 +1062,15 @@ public:
          return false;
       D3D11_TEXTURE2D_DESC desc;
       cleared_texture->GetDesc(&desc);
-      if (desc.Format == DXGI_FORMAT_R24G8_TYPELESS && desc.Width == InternalResolution::scene_width && desc.Height == InternalResolution::scene_height)
+      if (desc.Format == DXGI_FORMAT_R24G8_TYPELESS && desc.Width == InternalResolution::scene_target_width && desc.Height == InternalResolution::scene_target_height)
       {
          GetGameDeviceData(*device_data).scene_depth_cleared = cleared;
       }
       return false;
    }
 
+   // Core's motion vector events (the motion vector target in every blend state, the tracked bindings and the vc4 copies) and the scene's
+   // depth clear
    static void SetEvents(bool enable)
    {
       SceneMotionVectors::SetEvents<GetSceneMotionVectors>(enable);
@@ -1144,6 +1118,9 @@ public:
       default_luma_global_game_settings.Dithering = 1.f;
       default_luma_global_game_settings.VideoAutoHDREnable = 1.f;
       default_luma_global_game_settings.VideoAutoHDRBoost = 0.5f;
+      default_luma_global_game_settings.ColorGradingIntensity = 1.f;
+      default_luma_global_game_settings.FilmGrainIntensity = 1.f;
+      default_luma_global_game_settings.BloomIntensity = 1.f;
       cb_luma_global_settings.GameSettings = default_luma_global_game_settings;
 
       luma_settings_cbuffer_index = 13;
@@ -1152,7 +1129,7 @@ public:
 
       // SMAA: Core registers its 6 passes ("Luma_SMAA_impl.hlsl"); the predication mask from the scene depth
       native_shaders_definitions.emplace(CompileTimeStringHash("REHD Depth Edges CS"), ShaderDefinition("Luma_REHD_DepthEdges", reshade::api::pipeline_subobject_type::compute_shader));
-      // SMAA T2x's own passes ("SMAA_T2X" in Luma_SMAA_impl.hlsl). The edge detection and the vertex shaders are 1x's.
+      // SMAA T2x's own passes ("SMAA_T2X" in "Luma_SMAA_impl.hlsl"). The edge detection and the vertex shaders are 1x's.
       native_shaders_definitions.emplace(CompileTimeStringHash("REHD SMAA T2x Blending Weight Calculation PS"),
          ShaderDefinition{.file_name = "Luma_SMAA_impl", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "smaa_blending_weight_calculation_ps", .defines_data = {{"SMAA_T2X", "1"}}});
       native_shaders_definitions.emplace(CompileTimeStringHash("REHD SMAA T2x Neighborhood Blending PS"),
@@ -1168,7 +1145,7 @@ public:
          ShaderDefinition{.file_name = "Luma_REHD_SRGamma", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "encode_ps"});
       native_shaders_definitions.emplace(CompileTimeStringHash("REHD SR Exposure CS"), ShaderDefinition{.file_name = "Luma_REHD_SRExposure", .type = reshade::api::pipeline_subobject_type::compute_shader});
 
-      sr_game_tooltip = (is_re0 ? "Not supported in Resident Evil 0: Super Resolution can't engage.\n" : "DLSS, FSR and XeSS require Luma-Upscaler.exe next to the game's exe (Luma TAA doesn't).\n");
+      sr_game_tooltip = "DLSS, FSR and XeSS require Luma-Upscaler.exe next to the game's exe (Luma TAA doesn't).\n";
 
 #if DEVELOPMENT
       Mcp::RegisterCounters({{"internal_resolution.width", &InternalResolution::scene_width}, {"internal_resolution.height", &InternalResolution::scene_height},
@@ -1177,10 +1154,10 @@ public:
       Mcp::RegisterToggles({{"hide_ui", &g_hide_ui}, {"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"smaa_predication", &g_smaa_predication}, {"mv_enable", &g_mv_enable},
          {"mv_previous_matrix_map", &g_mv_previous_matrix_map}, { "sr_reactive_enable",
             &g_sr_reactive_enable }});
-      Mcp::RegisterValues({{"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}});
+      Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}});
       Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
-      Mcp::RegisterTextures({MCP_GAME_TEXTURE("scene.snapshot", scene_srv), MCP_GAME_TEXTURE("smaa.depth", scene_depth_srv), MCP_GAME_TEXTURE("smaa.pred_mask", smaa_predication_srv),
-         MCP_GAME_TEXTURE("mv.velocity", mv.texture), MCP_GAME_TEXTURE("mv.depth", mv.device_depth), MCP_GAME_TEXTURE("mv.previous_matrix_map", previous_matrix_map),
+      Mcp::RegisterTextures({MCP_GAME_TEXTURE("scene.snapshot", scene_srv), MCP_GAME_TEXTURE("smaa.depth", scene_depth_srv), MCP_GAME_TEXTURE("smaa.pred_mask", smaa_predication.srv),
+         MCP_GAME_TEXTURE("mv.velocity", mv.texture), MCP_GAME_TEXTURE("mv.depth", mv.device_depth), MCP_GAME_TEXTURE("mv.previous_matrix_map", previous_matrix_map.texture),
          MCP_GAME_TEXTURE("sr.reactive", mv.reactive), MCP_GAME_TEXTURE("sr.transparency", mv.transparency), MCP_GAME_TEXTURE("sr.draws_mask", mv.reactive_target),
          MCP_GAME_TEXTURE("sr.input", sr_input.srv), MCP_GAME_TEXTURE("sr.output", sr_output_srv), MCP_GAME_TEXTURE("sr.exposure", sr_exposure.srv)});
 #endif
@@ -1214,8 +1191,7 @@ public:
 
    DrawOrDispatchOverrideType OnDrawOrDispatch(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
    {
-      // RE0 shares these hashes (root.arc) but is untested
-      if (is_re0 || !cmd_list_data.is_primary)
+      if (!cmd_list_data.is_primary)
          return DrawOrDispatchOverrideType::None;
       auto& gd = GetGameDeviceData(device_data);
 
@@ -1236,21 +1212,31 @@ public:
       if (scene_start)
       {
          gd.scene_depth_cleared.reset();
-         ComPtr<ID3D11DepthStencilView> dsv;
-         native_device_context->OMGetRenderTargets(0, nullptr, dsv.put());
-         ComPtr<ID3D11Texture2D> depth;
+         com_ptr<ID3D11DepthStencilView> dsv;
+         native_device_context->OMGetRenderTargets(0, nullptr, &dsv);
+         com_ptr<ID3D11Texture2D> depth;
          if (dsv)
          {
-            ComPtr<ID3D11Resource> resource;
-            dsv->GetResource(resource.put());
-            resource->QueryInterface(depth.put());
+            com_ptr<ID3D11Resource> resource;
+            dsv->GetResource(&resource);
+            resource->QueryInterface(&depth);
          }
-         if (depth.get() != gd.scene_depth.get())
+         if (depth != gd.scene_depth)
          {
             gd.scene_depth_srv.reset();
             gd.scene_depth = std::move(depth);
+            D3D11_TEXTURE2D_DESC depth_desc = {};
+            if (gd.scene_depth)
+            {
+               gd.scene_depth->GetDesc(&depth_desc);
+            }
+            if (depth_desc.Format == DXGI_FORMAT_R24G8_TYPELESS && depth_desc.SampleDesc.Count == 1 && (depth_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0)
+            {
+               const CD3D11_SHADER_RESOURCE_VIEW_DESC depth_srv_desc(D3D11_SRV_DIMENSION_TEXTURE2D, DXGI_FORMAT_R24_UNORM_X8_TYPELESS);
+               native_device->CreateShaderResourceView(gd.scene_depth.get(), &depth_srv_desc, &gd.scene_depth_srv);
+            }
          }
-         gd.scene_depth_this_frame = gd.scene_depth.get() != nullptr;
+         gd.scene_depth_this_frame = gd.scene_depth_srv != nullptr;
          if (gd.mv.active && !gd.mv.scene_open && !gd.mv.scene_done && gd.scene_depth_this_frame)
          {
             OpenScene(native_device, native_device_context, device_data);
@@ -1267,29 +1253,35 @@ public:
       if (DrawSceneMotionVectors(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, original_draw_dispatch_func))
          return DrawOrDispatchOverrideType::Replaced;
 
+      const auto draws_into_output = [&]()
+      {
+         com_ptr<ID3D11RenderTargetView> rtv;
+         native_device_context->OMGetRenderTargets(1, &rtv, nullptr);
+         const uint2 target_size = GetViewTextureSize(rtv.get());
+         return float(target_size.x) == device_data.output_resolution.x && float(target_size.y) == device_data.output_resolution.y;
+      };
       // Hide UI: only into a target of the output's size, one drawn into an offscreen target may be cached by the game
       if (g_hide_ui && original_shader_hashes.Contains(shader_hashes_GUI))
-      {
-         ComPtr<ID3D11RenderTargetView> ui_rtv;
-         native_device_context->OMGetRenderTargets(1, ui_rtv.put(), nullptr);
-         if (!ui_rtv)
-            return DrawOrDispatchOverrideType::None;
-         const uint2 ui_target_size = GetViewTextureSize(ui_rtv.get());
-         if (float(ui_target_size.x) != device_data.output_resolution.x || float(ui_target_size.y) != device_data.output_resolution.y)
-            return DrawOrDispatchOverrideType::None;
-         return DrawOrDispatchOverrideType::Replaced;
-      }
-      if (gd.sr_active && UsesSRExposure(device_data.sr_type) && original_shader_hashes.Contains(shader_hashes_InnerClip))
+         return (draws_into_output() ? DrawOrDispatchOverrideType::Replaced : DrawOrDispatchOverrideType::None);
+      // RE0's outer chain draws 0x895EBA03 too, twice, into the output sized canvas (live 2026-12-13, trace "re0_first_census"): only its
+      // inner frame (the 25:16 2400x1536 target, scaled) takes the exposure, SMAA and RCAS
+      const auto re0_outer_clip = [&]()
+      { return is_re0 && draws_into_output(); };
+      if (gd.sr_active && UsesSRExposure(device_data.sr_type) && original_shader_hashes.Contains(shader_hashes_InnerClip) && !re0_outer_clip())
       {
          WriteSRExposure(native_device_context, cmd_list_data, device_data);
       }
-      // The game's FXAA goes with SMAA, and once the upscaler antialiased the frame (while the bridge's helper starts it stays)
-      const bool smaa = g_smaa_enable && !device_data.has_drawn_sr && HasSMAAShaders(device_data);
-      if (!smaa && !device_data.has_drawn_sr)
+      // The game's FXAA goes with SMAA, and once the upscaler antialiased the frame (while the bridge's helper starts it stays). SMAA's
+      // shaders are looked up only at the two passes that need them.
+      const bool smaa_enabled = g_smaa_enable && !device_data.has_drawn_sr;
+      const bool rcas = g_rcas_sharpness > 0.f;
+      if (!smaa_enabled && !device_data.has_drawn_sr && !rcas)
          return DrawOrDispatchOverrideType::None;
 
       if (original_shader_hashes.Contains(shader_hashes_FXAA))
       {
+         if (!(smaa_enabled && HasSMAAShaders(device_data)) && !device_data.has_drawn_sr)
+            return DrawOrDispatchOverrideType::None;
          const bool copied = CopyInsteadOfFXAA(native_device_context);
 #if DEVELOPMENT
          if (copied)
@@ -1304,19 +1296,33 @@ public:
          return (copied ? DrawOrDispatchOverrideType::Replaced : DrawOrDispatchOverrideType::None);
       }
 
-      if (!smaa || !original_shader_hashes.Contains(shader_hashes_InnerClip) || !original_draw_dispatch_func || !*original_draw_dispatch_func)
+      if (!original_shader_hashes.Contains(shader_hashes_InnerClip) || !original_draw_dispatch_func || !*original_draw_dispatch_func)
+         return DrawOrDispatchOverrideType::None;
+      const bool smaa = smaa_enabled && HasSMAAShaders(device_data);
+      if (!smaa && !rcas)
+         return DrawOrDispatchOverrideType::None;
+      ComPtr<ID3D11RenderTargetView> target_rtv;
+      native_device_context->OMGetRenderTargets(1, target_rtv.put(), nullptr);
+      if (!target_rtv || re0_outer_clip())
          return DrawOrDispatchOverrideType::None;
       // Core binds these for a replaced shader only after this returns
       SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
       SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData);
       updated_cbuffers = true;
       (*original_draw_dispatch_func)();
-
-      ComPtr<ID3D11RenderTargetView> target_rtv;
-      native_device_context->OMGetRenderTargets(1, target_rtv.put(), nullptr);
-      if (target_rtv && SnapshotScene(native_device, native_device_context, &gd, target_rtv.get()))
+      if (smaa && SnapshotScene(native_device, native_device_context, &gd, target_rtv.get()))
       {
          DrawSMAAOnScene(native_device, native_device_context, device_data, target_rtv.get());
+      }
+      // RCAS after SMAA or the upscaler, on a snapshot of the antialiased frame (RE4 2005's). With neither, it sharpens before the game's
+      // FXAA, which still reads the clip's edge metric from the alpha RCAS keeps.
+      if (rcas)
+      {
+         const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+         if (PrepareRCAS(native_device, device_data) && SnapshotScene(native_device, native_device_context, &gd, target_rtv.get()))
+         {
+            DrawRCAS(native_device_context, device_data, gd.scene_srv.get(), target_rtv.get(), g_rcas_sharpness);
+         }
       }
       return DrawOrDispatchOverrideType::Replaced;
    }
@@ -1327,19 +1333,19 @@ public:
       gd.scene_depth_this_frame = false;
 
       // DLAA/FSR/XeSS/Luma TAA: the history restarts after any frame it didn't draw (menus, loading, just picked); the selection, SMAA
-      // T2x and the motion vector state are fixed here for the next frame. RE0 keeps them off.
+      // T2x and the motion vector state are fixed here for the next frame.
       gd.mv_jitter_allowed = device_data.has_drawn_sr;
-      gd.sr_active = LatchSRFrame(device_data) && !is_re0;
+      gd.sr_active = LatchSRFrame(device_data);
       gd.t2x_phase = -1;
       gd.mv_filled = false;
       // The upscaler wins over T2x; its history goes once it's off
-      const bool t2x_active = !is_re0 && g_smaa_enable && g_smaa_t2x && !gd.sr_active;
+      const bool t2x_active = g_smaa_enable && g_smaa_t2x && !gd.sr_active;
       if (gd.t2x_active && !t2x_active)
       {
          gd.t2x_frames.Release();
       }
       gd.t2x_active = t2x_active;
-      const bool mv_active = !is_re0 && (gd.sr_active || g_mv_enable || gd.t2x_active);
+      const bool mv_active = gd.sr_active || g_mv_enable || gd.t2x_active;
       // The uploads the buffer hooks missed while motion vectors were off make every earlier copy stale
       if (!gd.mv.active.exchange(mv_active) && mv_active)
       {
@@ -1349,9 +1355,13 @@ public:
       // vectors off their resources (taken again at the next scene, so a resize doesn't keep them alive)
       if (device_data.sr_type == SR::Type::None && device_data.release_sr_resources.exchange(false))
       {
-         gd.ReleaseSRInputs();
-         gd.sr_scene.reset();
-         gd.sr_scene_srv.reset();
+         // Our view of Core's output ("sr_output_color") and the upscaler's inputs, recreated at the next upscale
+         gd.sr_output_srv.reset();
+         gd.sr_input = {};
+         gd.sr_exposure = {};
+         gd.sr_target.reset();
+         gd.sr_target_rtv.reset();
+         gd.sr_target_srv.reset();
          if (!mv_active)
          {
             const std::unique_lock lock(gd.mv.mutex);
@@ -1360,7 +1370,9 @@ public:
       }
       if (!mv_active)
       {
-         gd.ReleaseMatrixMaps();
+         gd.matrix_map.reset();
+         gd.matrix_map_srv.reset();
+         gd.previous_matrix_map = {};
       }
       gd.mv.constants.TrimPool(gd.mv.active);
       // SMAA's resources go once it stopped running (MEM-11)
@@ -1371,9 +1383,7 @@ public:
          gd.scene_texture.reset();
          gd.scene_depth_srv.reset();
          gd.scene_depth.reset();
-         gd.smaa_predication_srv.reset();
-         gd.smaa_predication_uav.reset();
-         gd.smaa_predication.reset();
+         gd.smaa_predication = {};
          gd.smaa_metrics_buffer.reset();
       }
       gd.t2x_frames.ReleaseIfIdle(cb_luma_global_settings.FrameIndex, IDLE_RELEASE_FRAMES);
@@ -1407,6 +1417,7 @@ public:
    {
       reshade::get_config_value(nullptr, NAME, "SMAAEnable", g_smaa_enable);
       reshade::get_config_value(nullptr, NAME, "SMAAT2x", g_smaa_t2x);
+      reshade::get_config_value(nullptr, NAME, "RCASSharpness", g_rcas_sharpness);
       auto& gs = cb_luma_global_settings.GameSettings;
       reshade::get_config_value(nullptr, NAME, "Exposure", gs.Exposure);
       reshade::get_config_value(nullptr, NAME, "Contrast", gs.Contrast);
@@ -1415,6 +1426,9 @@ public:
       reshade::get_config_value(nullptr, NAME, "Dithering", gs.Dithering);
       reshade::get_config_value(nullptr, NAME, "VideoAutoHDREnable", gs.VideoAutoHDREnable);
       reshade::get_config_value(nullptr, NAME, "VideoAutoHDRBoost", gs.VideoAutoHDRBoost);
+      reshade::get_config_value(nullptr, NAME, "ColorGradingIntensity", gs.ColorGradingIntensity);
+      reshade::get_config_value(nullptr, NAME, "FilmGrainIntensity", gs.FilmGrainIntensity);
+      reshade::get_config_value(nullptr, NAME, "BloomIntensity", gs.BloomIntensity);
    }
 
    void DrawImGuiSettings(DeviceData& device_data) override
@@ -1425,16 +1439,13 @@ public:
       auto& gd = GetGameDeviceData(device_data);
 
       ImGui::SeparatorText("Anti-Aliasing");
-      // The upscaler (Super Resolution, in the Settings tab) replaces SMAA: greyed, its value kept
-      ImGui::BeginDisabled(is_re0 || gd.sr_active);
+      // The upscaler (Super Resolution, in the Settings tab) replaces SMAA: "forced" off, its value kept
       DrawSettingCheckbox("SMAA Enable", "SMAAEnable", &g_smaa_enable, true,
-         "Replaces the game's FXAA with SMAA (works with the game's Anti-Aliasing setting on or off; not used with DLSS/FSR/XeSS or Luma TAA).", is_re0 || gd.sr_active);
-      ImGui::EndDisabled();
-      ImGui::BeginDisabled(is_re0 || gd.sr_active || !g_smaa_enable);
+         "Replaces the game's FXAA with SMAA (works with the game's Anti-Aliasing setting on or off; not used with DLSS/FSR/XeSS or Luma TAA).", gd.sr_active);
       DrawSettingCheckbox("SMAA T2x", "SMAAT2x", &g_smaa_t2x, false,
          "Smoother edges and less shimmering, by blending each frame with the previous one.\nCan look slightly softer in motion. Not used with DLSS/FSR/XeSS or Luma TAA.",
-         is_re0 || gd.sr_active || !g_smaa_enable);
-      ImGui::EndDisabled();
+         gd.sr_active || !g_smaa_enable);
+      DrawSettingSlider("RCAS Sharpness", "RCASSharpness", &g_rcas_sharpness, 0.f, 0.f, 1.f, "Sharpening applied on top of anti-aliasing (0 = off).");
 
       ImGui::SeparatorText("Grade");
       DrawSettingSlider("Exposure", "Exposure", &gs.Exposure, gs_def.Exposure, 0.f, 2.f, "Overall image brightness (1 = vanilla).");
@@ -1442,8 +1453,14 @@ public:
       DrawSettingSlider("Saturation", "Saturation", &gs.Saturation, gs_def.Saturation, 0.f, 2.f, "Color saturation, HDR only (1 = vanilla).");
       DrawSettingSlider("Highlights Desaturation", "HighlightsDesaturation", &gs.HighlightsDesaturation, gs_def.HighlightsDesaturation, 0.f, 1.f,
          "How far the brightest sources fade to neutral white, HDR only (0 = keep color at any brightness).");
+      DrawSettingSlider("Color Grading Intensity", "ColorGradingIntensity", &gs.ColorGradingIntensity, gs_def.ColorGradingIntensity, 0.f, 1.f,
+         "Strength of the game's own color grading (1 = vanilla, 0 = neutral).");
+
+      ImGui::SeparatorText("Bloom");
+      DrawSettingSlider("Bloom Intensity", "BloomIntensity", &gs.BloomIntensity, gs_def.BloomIntensity, 0.f, 2.f, "Bloom strength (1 = vanilla, 0 = none).");
 
       ImGui::SeparatorText("Effects");
+      DrawSettingSlider("Film Grain Intensity", "FilmGrainIntensity", &gs.FilmGrainIntensity, gs_def.FilmGrainIntensity, 0.f, 1.f, "Scales the game's film grain (1 = vanilla, 0 = off).");
       DrawSettingCheckbox("Video AutoHDR", "VideoAutoHDREnable", &gs.VideoAutoHDREnable, gs_def.VideoAutoHDREnable, "Adds HDR highlights to pre-rendered videos (HDR only).");
       if (gs.VideoAutoHDREnable > 0.5f)
       {
@@ -1452,13 +1469,11 @@ public:
       DrawSettingCheckbox("Dithering", "Dithering", &gs.Dithering, gs_def.Dithering, "Reduces gradient banding.");
 
       ImGui::SeparatorText("UI");
-      ImGui::BeginDisabled(is_re0);
       ImGui::Checkbox("Hide Gameplay UI", &g_hide_ui);
-      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      if (ImGui::IsItemHovered())
       {
          ImGui::SetTooltip("Disables the in-game UI.");
       }
-      ImGui::EndDisabled();
 
 #if DEVELOPMENT
       ImGui::SeparatorText("Motion Vectors (DLSS/FSR/XeSS/Luma TAA)");
@@ -1488,8 +1503,7 @@ public:
          "Thanks to the Luma team and contributors.\n"
          "If you enjoy it, consider donating.",
          (is_re0 ? "Resident Evil 0" : "Resident Evil HD Remaster"),
-         (is_re0 ? "It adds HDR and a higher internal resolution."
-                 : "It adds HDR, DLAA, FSR 3/4 or XeSS native anti-aliasing or Luma TAA, and replaces the game's FXAA with SMAA (with T2x), plus a higher internal resolution."));
+         "It adds HDR, DLAA, FSR 3/4 or XeSS native anti-aliasing or Luma TAA, and replaces the game's FXAA with SMAA (with T2x), plus a higher internal resolution.");
       ImGui::PopTextWrapPos();
 
       ImGui::NewLine();
@@ -1539,7 +1553,7 @@ public:
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved)
 {
-   // Core's motion vector events (RE1 only, see "is_re0"), registered after "CoreMain" and unregistered before it, as RE4
+   // Core's motion vector events (with a known exe), registered after "CoreMain" and unregistered before it, as in RE4 2005
    static bool motion_vector_events = false;
    if (ul_reason_for_call == DLL_PROCESS_ATTACH)
    {
@@ -1565,7 +1579,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
          swapchain_format_upgrade_type = TextureFormatUpgradesType::AllowedEnabled;
          swapchain_upgrade_type = SwapchainUpgradeType::scRGB;
 
-         // Two RGBA8 bounds: the 4:3 inner frame ("InternalResolution", RE1) and its post chain, upgraded at
+         // Two RGBA8 bounds: the inner frame ("InternalResolution": RE1 4:3, RE0 the 25:16 2400x1536 target) and its post chain, upgraded at
          // creation by size; and the output sized canvas the outer clips write, upgraded by writer (indirect, so dgVoodoo's own creation
          // formats stay), with the FXAA and copy targets after it through the chain.
          // Not "SwapchainAspectRatio": the 1920x1080 depth pack target (0x516005CE) and the outer chain's RGBM-like downsamples must stay RGBA8.
@@ -1578,12 +1592,17 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             reshade::api::format::r8g8b8a8_typeless, // dgVoodoo's D3D9 A8R8G8B8 surfaces
          };
          texture_format_upgrades_2d_size_filters = (uint32_t)TextureFormatUpgrades2DSizeFilters::CustomAspectRatio | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainResolution | (uint32_t)TextureFormatUpgrades2DSizeFilters::No1Px;
-         texture_format_upgrades_2d_custom_aspect_ratios = {4.f / 3.f};
-         // The outer clips ("OuterClip_*.ps_5_0.hlsl"), one per AA option, and the movies' Y'CbCr decode into the movie texture
-         // ("Video_0xE223E666_0x2AAF728C.ps_5_0.hlsl"), so Video AutoHDR can go above 1
-         for (const uint32_t hash : {0xA80B1DD8u, 0xE300448Du, 0xA6203791u, 0x0D0C90FAu, 0x95EBDF34u, 0x8C64DD78u, 0xA966CB54u, 0xD78EF51Du, 0xE223E666u, 0x2AAF728Cu})
+         texture_format_upgrades_2d_custom_aspect_ratios = {4.f / 3.f, 2400.f / 1536.f};
+         // The outer clips ("OuterClip_*.ps_5_0.hlsl"), one per AA option
+         for (const uint32_t hash : {0xA80B1DD8u, 0xE300448Du, 0xA6203791u, 0x0D0C90FAu, 0x95EBDF34u, 0x8C64DD78u, 0xA966CB54u, 0xD78EF51Du})
          {
             auto_texture_format_upgrade_shader_hashes[hash] = {.rtv_slots = {0}};
+         }
+         // The movies' Y'CbCr decode into the movie texture ("Video_0xE223E666_0x2AAF728C.ps_5_0.hlsl"), so Video AutoHDR can go above 1.
+         // The texture has the movie's size (1920x1080), which the size filters above reject.
+         for (const uint32_t hash : {0xE223E666u, 0x2AAF728Cu})
+         {
+            auto_texture_format_upgrade_shader_hashes[hash] = {.rtv_slots = {0}, .any_size = true};
          }
 
          shader_defines_data.append_range(std::vector<ShaderDefineData>{
@@ -1591,10 +1610,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
          });
          assert(shader_defines_data.size() < MAX_SHADER_DEFINES);
 
-         // The upscalers' mip bias reaches only upgraded samplers, as in the other dgVoodoo mods (RE1 only: RE0 has no upscaler). The
-         // scene's materials sample anisotropic already: no "force_upgrade_linear_samplers".
-         motion_vector_events = executable_name == "bhd.exe";
-         enable_samplers_upgrade = motion_vector_events; // Read at boot only: it can't change after device creation
+         // The upscalers' mip bias reaches only upgraded samplers, as in the other dgVoodoo mods. The scene's materials sample anisotropic
+         // already: no "force_upgrade_linear_samplers".
+         motion_vector_events = true;
+         enable_samplers_upgrade = true; // Read at boot only: it can't change after device creation
          samplers_upgrade_mode = 4;
       }
       else

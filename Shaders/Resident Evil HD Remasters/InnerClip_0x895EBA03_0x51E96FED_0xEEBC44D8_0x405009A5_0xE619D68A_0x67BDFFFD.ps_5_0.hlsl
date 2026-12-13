@@ -3,8 +3,8 @@
 // clang-format on
 #include "../Includes/DgVoodoo.hlsl"
 
-// The inner clips (root.arc, dgVoodoo 2.87.6): the 4:3 frame (sqrt encoded, fp16 once upgraded) decoded, * CBHDRFactor.y, saturated,
-// before FXAA, DOF, TV noise, the bloom add and the color correct. The 3D scene goes above 1 there: the upper bound goes.
+// The inner clips (root.arc, dgVoodoo 2.87.6): the 4:3 frame (sqrt encoded, fp16 once upgraded) decoded, * CBHDRFactor.y, clamped to
+// [0, 1], before FXAA, DOF, TV noise, the bloom add and the color correct. The 3D scene goes above 1 there: the upper bound goes.
 // - 0x895EBA03 (faf811924b8b, FXAA3): sqrt out, FXAA3's edge metric (BT.601 weighted sum of the clipped S) in alpha.
 // - 0x51E96FED (857a948bd305): sqrt out, t0's alpha.
 // - 0xEEBC44D8 (a52e426a7791): t0 * CBHDRFactor.y * tReductionBlendMap's alpha + its decoded color * CBHDRFactor.y, linear out, t0's

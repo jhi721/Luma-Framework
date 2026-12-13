@@ -29,7 +29,23 @@ RWTexture2D<float> transparency : register(u3);
    }
    const float z = depth.Load(int3(id.xy, 0));
    device_depth[id.xy] = z;
-   if (IsObjectMotion(motion_vectors[id.xy]))
+   // RE0's target border outside the room's region: never shown, but SMAA T2x reads the whole target
+   if (any(id.xy >= uint2(fill.viewport_size)))
+   {
+      motion_vectors[id.xy] = 0.0;
       return;
-   WriteCameraMotion(motion_vectors, id.xy, size, fill.reprojection, fill.jitter_ndc, z);
+   }
+   // The patched draws and the camera motion are UV deltas of the viewport; the upscalers and SMAA T2x read them in the target's UV
+   // (RE0's viewport is the room's region of its target). Only the last fill scales: the one before the blended draws leaves its
+   // camera motion to it.
+   const float2 scale = fill.to_target_uv != 0.0 ? fill.viewport_size / float2(size) : 1.0;
+   const float2 motion = motion_vectors[id.xy];
+   if (IsObjectMotion(motion))
+   {
+      motion_vectors[id.xy] = motion * scale;
+      return;
+   }
+   const float2 camera_motion = CameraMotion(id.xy, uint2(fill.viewport_size), fill.reprojection, fill.jitter_ndc, z);
+   // A point the previous camera can't project (w near 0, after a cut) gets none
+   motion_vectors[id.xy] = IsObjectMotion(camera_motion) ? camera_motion * scale : 0.0;
 }

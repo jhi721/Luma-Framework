@@ -40,12 +40,11 @@ cbuffer SmaaMetricsCB : register(b1)
 
 // The predication signal is a one-sided edge-ness ("SMAA.hlsl"), and morphological edge suppression ("SMAA_Passes.hlsl") replaces the
 // local contrast adaptation. main.cpp also sets "SMAA_SMOOTH_U_SHAPES" 0.
-#define SMAA_PREDICATION_EDGENESS           1
-#define SMAA_MORPHOLOGICAL_EDGE_SUPPRESSION 1
+#define SMAA_PREDICATION_EDGENESS                 1
+#define SMAA_MORPHOLOGICAL_EDGE_SUPPRESSION       1
 
-// The game's encoding is a 2.0 power (materials write sqrt, every post pass decodes x²), mirrored for the fp16 canvas
 #define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR         1
-#define SMAA_NEIGHBORHOOD_DECODE(rgb)             ((rgb) * abs(rgb))
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.rgb = sign(color.rgb) * sqrt(abs(color.rgb));
+#define SMAA_NEIGHBORHOOD_DECODE(rgb)             DecodeScene(rgb)
+#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.rgb = EncodeScene(color.rgb);
 
 #include "../Includes/SMAA_Passes.hlsl"
