@@ -1,5 +1,6 @@
 // clang-format off
 #include "Includes/Common.hlsl" // game-local: LumaGameSettings before the shared Settings.hlsl, keep FIRST
+#include "Includes/DisplayMap.hlsl"
 // clang-format on
 #include "../Includes/DgVoodoo.hlsl"
 
@@ -11,6 +12,8 @@
 //   alpha.
 // 0x51E96FED and 0xEEBC44D8 are derived from their SM3 originals and 0x895EBA03's dgVoodoo layout (not loaded in any captured scene).
 // dgVoodoo 2.81.3 twins (the Linux zip), same layout: 0x405009A5, 0xE619D68A, 0x67BDFFFD, in the order above.
+// RE0 has no outer clip: it draws these again into the output sized canvas, flagged by main.cpp ("LumaData.CustomData1" 1), and that
+// instance takes the outer clips' display map instead of the clip.
 
 cbuffer cb3 : register(b3)
 {
@@ -36,6 +39,24 @@ void main(DGV_MAIN_SIGNATURE)
 #else
    const float3 scene = base.rgb * base.rgb * cb4[9].y;
 #endif
+
+   [branch] if (LumaData.CustomData1 == 1)
+   {
+      uint2 size;
+      t0.GetDimensions(size.x, size.y);
+      const float3 canvas = DisplayMapScene(scene, v0.xy / size);
+#if _EEBC44D8 || _67BDFFFD
+      o0.rgb = canvas * canvas;
+#else
+      o0.rgb = canvas;
+#endif
+#if _895EBA03 || _405009A5
+      o0.a = CanvasEdgeMetric(canvas);
+#else
+      o0.a = base.a;
+#endif
+      return;
+   }
 
 #if TONEMAP_TYPE <= 0
    const float3 clipped = saturate(scene);

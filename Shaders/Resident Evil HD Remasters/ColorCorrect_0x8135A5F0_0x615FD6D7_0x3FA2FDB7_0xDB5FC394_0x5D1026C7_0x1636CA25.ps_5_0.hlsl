@@ -1,5 +1,6 @@
 // clang-format off
 #include "Includes/Common.hlsl" // game-local: LumaGameSettings before the shared Settings.hlsl, keep FIRST
+#include "Includes/DisplayMap.hlsl"
 // clang-format on
 #include "../Includes/DgVoodoo.hlsl"
 
@@ -16,6 +17,8 @@
 // texel holding the end value) the channel carries on along the slope of the eighth of the table below the knee (wide enough for
 // the 8 bit steps); below it the pass is vanilla's.
 // dgVoodoo 2.81.3 twins (the Linux zip), same layout: 0xDB5FC394, 0x5D1026C7, 0x1636CA25, in the order above.
+// RE0 has no outer clip: there main.cpp flags this pass (its last with the scene alone, "LumaData.CustomData1" 1) and it writes the
+// outer clips' display map instead of sqrt.
 
 cbuffer cb3 : register(b3)
 {
@@ -62,6 +65,18 @@ float3 SampleTable(float3 coords)
    return float3(SampleTable(coords.r).r, SampleTable(coords.g).g, SampleTable(coords.b).b);
 }
 
+// The graded S to the target: sqrt as vanilla, or RE0's display mapped canvas
+float3 EncodeOutput(float3 scene, float2 position)
+{
+   [branch] if (LumaData.CustomData1 == 1)
+   {
+      uint2 size;
+      t0.GetDimensions(size.x, size.y);
+      return DisplayMapScene(scene, position / size);
+   }
+   return sqrt(scene);
+}
+
 void main(DGV_MAIN_SIGNATURE)
 {
    const float4 frame = ApplyDgvMask(t0.Sample(s0_s, v5.xy), cb3[44], cb3[45]);
@@ -72,7 +87,7 @@ void main(DGV_MAIN_SIGNATURE)
    const float3 scene = frame.rgb * frame.rgb;
 #endif
 #if _3FA2FDB7 || _1636CA25
-   o0.rgb = sqrt(scene);
+   o0.rgb = EncodeOutput(scene, v0.xy);
 #else
    // "Color Grading Intensity": 0 leaves the frame as the grade received it
    const float weight = cb4[13].w * LumaSettings.GameSettings.ColorGradingIntensity;
@@ -103,9 +118,9 @@ void main(DGV_MAIN_SIGNATURE)
       const float3 knee_coords = (float3(knee) + 0.5) / float(width);
       graded = (coords > knee_coords) ? (end + slope * (coords - knee_coords)) : graded;
    }
-   o0.rgb = sqrt(max(lerp(scene, graded, weight), 0.0));
+   o0.rgb = EncodeOutput(max(lerp(scene, graded, weight), 0.0), v0.xy);
 #else
-   o0.rgb = sqrt(abs(lerp(scene, graded, weight)));
+   o0.rgb = EncodeOutput(abs(lerp(scene, graded, weight)), v0.xy);
 #endif
 #endif
 }

@@ -284,6 +284,8 @@ namespace InternalResolution
 // The inner clips with a sqrt encoded output: 0x895EBA03 with FXAA3 / FXAA3HQ, 0x51E96FED with FXAA / off.
 // 0xEEBC44D8 writes linear and was never seen live: left out.
 const ShaderHashesList shader_hashes_InnerClip = {.pixel_shaders = {0x895EBA03, 0x51E96FED, 0x405009A5, 0xE619D68A}};
+// The color corrects ("ColorCorrect_*"), Fusion Fix's DisableColorCorrection one included
+const ShaderHashesList shader_hashes_ColorCorrect = {.pixel_shaders = {0x8135A5F0, 0x615FD6D7, 0x3FA2FDB7, 0xDB5FC394, 0x5D1026C7, 0x1636CA25}};
 // The game's AA passes, one after each clip (inner and outer): FXAA, FXAA3, FXAA3HQ
 const ShaderHashesList shader_hashes_FXAA = {.pixel_shaders = {0xB9AE1179, 0x6D2DDE03, 0x9CA3B6D3, 0x2448682D, 0xB5B8FBA8, 0x901D3BE5}};
 // The pre-rendered background + its depth (oDepth) into the depth prepass' target (VS 0xF78A5D7E), the scene's first draw: the scene
@@ -1271,6 +1273,16 @@ public:
       {
          WriteSRExposure(native_device_context, cmd_list_data, device_data);
       }
+      // RE0 has no outer clip: its inner frame's color correct is the last pass with the scene alone ("0xD0651692" then composites it
+      // onto the output canvas), and the output sized inner clip draws the outer canvas under it. Both take the display map
+      // ("LumaData.CustomData1" 1, "ColorCorrect_*", "InnerClip_*").
+      if (is_re0 && (original_shader_hashes.Contains(shader_hashes_ColorCorrect) || (original_shader_hashes.Contains(shader_hashes_InnerClip) && re0_outer_clip())))
+      {
+         SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
+         SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData, 1);
+         updated_cbuffers = true;
+         return DrawOrDispatchOverrideType::None;
+      }
       // The game's FXAA goes with SMAA, and once the upscaler antialiased the frame (while the bridge's helper starts it stays). SMAA's
       // shaders are looked up only at the two passes that need them.
       const bool smaa_enabled = g_smaa_enable && !device_data.has_drawn_sr;
@@ -1303,7 +1315,7 @@ public:
          return DrawOrDispatchOverrideType::None;
       ComPtr<ID3D11RenderTargetView> target_rtv;
       native_device_context->OMGetRenderTargets(1, target_rtv.put(), nullptr);
-      if (!target_rtv || re0_outer_clip())
+      if (!target_rtv)
          return DrawOrDispatchOverrideType::None;
       // Core binds these for a replaced shader only after this returns
       SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
