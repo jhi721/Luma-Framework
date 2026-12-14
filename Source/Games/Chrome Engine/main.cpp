@@ -29,6 +29,8 @@
 #include <intrin.h>
 #include <numbers>
 #include <shared_mutex>
+#include <ShlObj.h>
+#include <windowsx.h>
 
 #include "MotionSpliceTypes.h"
 #include "DeadIsland/ViewModelHashes.h"
@@ -51,6 +53,7 @@
 namespace
 {
    const char* g_game_name = "Dead Island Definitive Edition"; // From the executable name
+   const wchar_t* g_settings_folder = L"DeadIslandDE";         // The game's folder in Documents (out\settings\video.scr)
 
    constexpr uint32_t SHADER_HASH_TONEMAP = 0xA6EC1DEC;
    // copy.mat AND copy_srgb.mat: the exclusive fullscreen final copy, the SMAA T2x history copy and many other copies share it
@@ -150,8 +153,21 @@ namespace
    // The first pass of each of the scene's post effects after the transparents (render_loop.ppfx): prv_lrp and prv_add (the previous
    // frame's blend), dof_far_mask (and dof_far_mask_nvidia), dof_near_mask, blur_all (the blur mask of radial blur, aberration, shake
    // and screen drops). The upscaler draws at the first one and writes back into the scene, so these, the exposure and the glow read
-   // it antialiased (DLSS POST); without any of them, at the tonemap.
-   constexpr std::array<uint32_t, 4> SHADER_HASHES_SCENE_POST_FIRST = {0x4FFD9749, 0xFBEB2B2A, 0xF7AA02AB, 0x5B8DD442};
+   // it antialiased (DLSS POST); without any of them, at the tonemap. Under the render scale, it goes into an output size twin of the
+   // scene, which the passes up to the tonemap read and write in its place ("DrawWithSceneTwins").
+   // prv_lrp and prv_add (one PS): read the previous frame's scene copy (1_RG11B10F_PRV, DL's half size _2_PRV)
+   constexpr uint32_t SHADER_HASH_PREVIOUS_BLEND = 0x4FFD9749;
+   // DL's NVdofBokeh (main.ppfx, "i_nvidia_dof_on"): its first pass. The chain loads texels by pixel position from render size targets, so
+   // it can't read output size twins: under the render scale, with it drawn last frame, the upscaler waits for the next hook past it.
+   constexpr uint32_t SHADER_HASH_NVDOF_FIRST = 0x7AD9C0BE;
+   // DL's NVIDIA ShadowLib (GFSDK_ShadowLib_DX11.win64.dll): every PS of its screen space pass (the shadow quality settings pick one,
+   // e.g. PCSS 0x894A216F) loads the depth at SV_Position but rebuilds the position from the full screen quad's unjittered NDC (TEXCOORD0
+   // xy / w): under a jitter the two disagree by it, and the shadow edges shimmer. Their viewport is shifted by the jitter, which moves
+   // only the interpolated NDC. Its other passes (the combine 0xCDE1B98E reads by TEXCOORD1 UV) stay as drawn.
+   const ShaderHashesList shader_hashes_nvidia_shadow = {.pixel_shaders = {0x016042A8, 0x06809E82, 0x08A457D4, 0x0D605F82, 0x0F9BCF0F, 0x1718ED45, 0x17856990, 0x251E28B5, 0x35765A8C, 0x3CE60AC0, 0x4FD6BE04, 0x52901D82,
+                                                            0x56BD9B74, 0x61EB9B2E, 0x6C614D8E, 0x7BC5878C, 0x82587909, 0x894A216F, 0x9511A034, 0x9EBA4DDC, 0xA9A37A73, 0xAA08BF30, 0xAE40454C, 0xBB85C9A9,
+                                                            0xBF3B8B8C, 0xC05521D7, 0xC4593070, 0xCEE9F7A9, 0xDDEDA359, 0xE0EDE265, 0xE11FE300, 0xE292373B, 0xE8617937, 0xEB3AA266}};
+   constexpr std::array<uint32_t, 4> SHADER_HASHES_SCENE_POST_FIRST = {SHADER_HASH_PREVIOUS_BLEND, 0xFBEB2B2A, 0xF7AA02AB, 0x5B8DD442};
    const ShaderHashesList shader_hashes_scene_post_first = {.pixel_shaders = {SHADER_HASHES_SCENE_POST_FIRST.begin(), SHADER_HASHES_SCENE_POST_FIRST.end()}};
    // Luma_CE_SRInputs.hlsl
    constexpr uint32_t SHADER_HASH_SR_EXPOSURE = CompileTimeStringHash("CE SR Exposure CS");
@@ -179,6 +195,9 @@ namespace
    constexpr uint32_t SHADER_HASH_GTVBAO_MAIN = CompileTimeStringHash("CE GT-VBAO Main Pass CS");
    constexpr uint32_t SHADER_HASH_GTVBAO_TEMPORAL_MAIN = CompileTimeStringHash("CE GT-VBAO Temporal Main Pass CS");
    constexpr uint32_t SHADER_HASH_GTAO_TEMPORAL = CompileTimeStringHash("CE XeGTAO Temporal CS");
+   // XeGTAO's main pass at half resolution ("CE_GTAO_HALF_RES") and its bilateral upsample back to full resolution
+   constexpr uint32_t SHADER_HASH_GTAO_MAIN_HALF = CompileTimeStringHash("CE XeGTAO Main Pass Half CS");
+   constexpr uint32_t SHADER_HASH_GTAO_UPSAMPLE = CompileTimeStringHash("CE XeGTAO Upsample CS");
    constexpr UINT GTAO_TEMPORAL_CBUFFER_SLOT = 10; // "LumaGTAOTemporal" (XeGTAOTemporal.hlsl), CS only
 
    bool g_gtao_enable = true;
@@ -191,9 +210,11 @@ namespace
 #if DEVELOPMENT || TEST
    float g_gtao_radius_override = 0.f; // > 0 overrides the shader's EFFECT_RADIUS (metres)
    float g_gtao_history_weight = 0.9f; // The AO history's share while SR accumulates, 0 = no history
+   bool g_gtao_half_res = true;        // XeGTAO's main pass at half resolution (GT-VBAO's stays at full resolution)
 #else
    constexpr float g_gtao_radius_override = 0.f;
    constexpr float g_gtao_history_weight = 0.9f;
+   constexpr bool g_gtao_half_res = true;
 #endif
 #if DEVELOPMENT
    int g_gtao_debug_view = 0; // 0 off, 1 depth gradient, 2 normals, 3 AO x8, 4 edges
@@ -205,6 +226,10 @@ namespace
    bool g_smaa_t2x = false;
    float g_rcas_sharpness = 0.f;
    bool g_hide_ui = false; // Session-only, never saved (UIV-HUI-3)
+   // "RenderScale": the share of the user's resolution the engine renders at, from the next game start ("ResolutionPatch").
+   // Development builds only until the passes after the upscaler and the UI draw at the output size.
+   float g_render_scale = 1.f;
+   constexpr float MIN_RENDER_SCALE = 0.5f;
 #if DEVELOPMENT
    bool g_smaa_predication = true;
    int g_smaa_debug_view = 0; // 0 off, 1 edges, 2 predication
@@ -222,6 +247,7 @@ namespace
    bool g_sr_before_post = true;              // Off: the upscaler draws at the tonemap, after the scene's post passes, for A/B
    bool g_morph_prev_enable = true;           // Off: the morph builds get no previous weights (no blend shape motion), for A/B
    bool g_rigid_world_prev_enable = true;     // Off: the rigid world items get no previous world (no motion of their own), for A/B
+   bool g_nvidia_shadow_jitter_fix = true;    // Off: DL's NVIDIA shadows drawn unshifted ("shader_hashes_nvidia_shadow"), for A/B
    // "BoneHistoryPatch": the frames a skeleton may go without a commit and keep its previous pose (longer: none for a frame)
    int g_bone_history_max_gap = 8;
 #else
@@ -233,6 +259,7 @@ namespace
    constexpr bool g_sr_before_post = true;
    constexpr bool g_morph_prev_enable = true;
    constexpr bool g_rigid_world_prev_enable = true;
+   constexpr bool g_nvidia_shadow_jitter_fix = true;
    constexpr int g_bone_history_max_gap = 8;
 #endif
 
@@ -248,10 +275,22 @@ namespace
       uint32_t final_copy_fp16_sources = 0; // final copies whose source view is R16G16B16A16_FLOAT (the mirror chain reached 1_RGBA8_SRGB_A)
       uint32_t bink_draws = 0;
       uint32_t bink_back_buffer_draws = 0;
-      uint32_t bink1_draws = 0;     // Bink draws decoded as limited range (the latest open video is Bink 1)
-      uint32_t hidden_ui_draws = 0; // back buffer draws skipped by "Hide Gameplay UI"
+      uint32_t bink1_draws = 0;             // Bink draws decoded as limited range (the latest open video is Bink 1)
+      uint32_t hidden_ui_draws = 0;         // back buffer draws skipped by "Hide Gameplay UI"
+      uint32_t back_buffer_rect_scales = 0; // back buffer viewports and scissors scaled to the output size ("ResolutionPatch")
+      uint32_t depth_pass_unbound = 0;      // draws into an output size mirror with the render size depth, which they don't test: drawn without it
+      uint32_t depth_pass_draws = 0;        // additive draws into an output size mirror with the render size depth, drawn at that size
+      uint32_t depth_pass_unsupported = 0;  // the others (depth or stencil tested, not additive): drawn as they are, clipped to the depth's size
       uint32_t sr_draws = 0;
-      uint32_t sr_before_post_draws = 0; // of those, before the scene's post passes (else at the tonemap)
+      uint32_t sr_before_post_draws = 0;    // of those, before the scene's post passes (else at the tonemap)
+      uint32_t scene_twin_draws = 0;        // draws from the upscaler to the tonemap given output size twins ("DrawWithSceneTwins")
+      uint32_t scene_twin_refreshes = 0;    // twins blended onto before this frame wrote them: the engine's texture stretched in first
+      uint32_t scene_twin_depth_tested = 0; // render size targets drawn with a depth or stencil test: kept at the render size
+      uint32_t scene_twin_copies_back = 0;  // twins scaled back into the engine's textures after the tonemap
+      uint32_t scene_twins = 0;             // twins alive at present
+      uint32_t scene_twin_nvdof_waits = 0;  // upscaler hooks skipped under the render scale for DL's NVIDIA DOF ("SHADER_HASH_NVDOF_FIRST")
+      uint32_t scene_mip_bias_switches = 0; // the upscaler's mip bias turned on or off between draws ("scene_mip_bias")
+      uint32_t nvidia_shadow_shifts = 0;    // DL's NVIDIA shadow passes drawn shifted by the jitter ("shader_hashes_nvidia_shadow")
       uint32_t camera_pass_draws = 0;
       uint32_t camera_pass_previous_eyes = 0; // Camera passes given the previous camera position (else the stock world-space math)
       uint32_t smaa_skipped_draws = 0;
@@ -296,10 +335,11 @@ namespace
       uint32_t morph_hook_calls = 0;
       uint32_t morph_previous_builds = 0;
       uint32_t morph_union_overflows = 0;
-      // XeGTAO runs at the blur Y dispatch; of those, with a blended AO history and without the G-buffer normals (derived from depth);
-      // the native HBAO passes skipped
+      // XeGTAO runs at the blur Y dispatch; of those, with a blended AO history, with the main pass at half resolution and without the
+      // G-buffer normals (derived from depth); the native HBAO passes skipped
       uint32_t gtao_runs = 0;
       uint32_t gtao_history_used = 0;
+      uint32_t gtao_half_res_runs = 0;
       uint32_t gtao_normals_missing = 0;
       uint32_t gtao_native_skips = 0;
    };
@@ -339,8 +379,28 @@ namespace
       com_ptr<ID3D11Resource> motion_vectors;
       com_ptr<ID3D11Resource> depth;
       com_ptr<ID3D11ShaderResourceView> sr_output_srv;
-      // Written into the engine's jitter table at the last present, so this frame's: as applied (pixels, +y down)
+      // This frame's jitter as applied (pixels, +y down): read from the scene's projection by the camera pass, else the one written into
+      // the engine's jitter table at the last present
       std::array<float, 2> jitter = {};
+      // The last back buffer viewport and scissor scaled to the output size ("ResolutionPatch"): one the engine binds differs
+      D3D11_VIEWPORT back_buffer_viewport = {};
+      // The render target 0 of the last draw, and whether it is a back buffer's ("ResolutionPatch"): looked up again only when it changes.
+      // Held, so its address can't key another view; dropped at present.
+      com_ptr<ID3D11RenderTargetView> last_rt0;
+      bool last_rt0_is_back_buffer = false;
+      D3D11_RECT back_buffer_scissor = {};
+      // The upscaler's mip bias, set at present, reaches only the scene's draws: those with the render size depth bound, up to the
+      // upscaler or the tonemap. The shadow maps (their own depth), the post chain and the UI keep the game's mips. The depth of the last
+      // draw is held like "last_rt0" and dropped at present.
+      float scene_mip_bias = 0.f;
+      bool scene_mip_bias_applied = false;
+      com_ptr<ID3D11DepthStencilView> last_dsv;
+      bool last_dsv_is_scene = false;
+      // From the tonemap to the final copy ("ResolutionPatch"): the draws into its output size mirrors that still test the render size
+      // depth draw at that size into "depth_pass_target", added onto the mirror ("additive_blend")
+      bool post_tonemap = false;
+      TextureViews depth_pass_target;
+      com_ptr<ID3D11BlendState> additive_blend;
       // The upscaler drew this frame: SMAA's passes after the tonemap are skipped
       bool upscaled = false;
       // For the upscaler before the scene's post passes: the last tonemap's scene (1_RG11B10F_A, its t0), the last exposure average's
@@ -349,6 +409,41 @@ namespace
       com_ptr<ID3D11ShaderResourceView> scene_srv;
       com_ptr<ID3D11ShaderResourceView> previous_exposure_srv;
       com_ptr<ID3D11RenderTargetView> scene_rtv;
+      // Under the render scale, from the upscaler before the scene's post passes to the tonemap ("scene_twins_active"): the output size
+      // twins of the render size targets those passes draw into, bound in their place ("DrawWithSceneTwins"), keyed by the engine's
+      // texture and views, whose references they hold (else a released texture's address could key a new one). A twin is read in place
+      // of its texture only once written this frame ("written_frame"), or by the previous frame's blend (its history). Released when the
+      // sizes change, the render scale goes or they go unused for "IDLE_RELEASE_FRAMES".
+      struct SceneTwin
+      {
+         com_ptr<ID3D11Texture2D> original;
+         com_ptr<ID3D11Texture2D> twin;
+         com_ptr<ID3D11ShaderResourceView> twin_srv; // In its first render target view's format, for the copy back
+         uint32_t written_frame = UINT32_MAX;
+         uint32_t copied_back_frame = UINT32_MAX;
+      };
+      struct SceneTwinView
+      {
+         com_ptr<ID3D11View> original;
+         com_ptr<ID3D11View> twin;
+      };
+      std::unordered_map<ID3D11Resource*, SceneTwin> scene_twins;
+      std::unordered_map<ID3D11View*, SceneTwinView> scene_twin_views;
+      uint2 scene_twins_render_size = {};
+      uint2 scene_twins_output_size = {};
+      bool scene_twins_active = false;
+      uint32_t scene_twins_frame = 0;
+      uint32_t nvdof_frame = UINT32_MAX;   // The last frame "SHADER_HASH_NVDOF_FIRST" drew
+      com_ptr<ID3D11Texture2D> scene_twin; // The scene's, for the MCP
+
+      void ReleaseSceneTwins()
+      {
+         scene_twins.clear();
+         scene_twin_views.clear();
+         scene_twin.reset();
+         scene_rtv.reset();
+         scene_twins_active = false;
+      }
       // CPU copies of the camera pass's per-view b2 uploads (pooled, Map(WRITE_DISCARD) several times a frame). Every call but
       // "MayBeRegistered" under "camera_constants_mutex": a destroyed buffer's release can come from another thread.
       std::shared_mutex camera_constants_mutex;
@@ -431,14 +526,17 @@ namespace
       // The frame of the last run, for "IDLE_RELEASE_FRAMES"
       uint32_t smaa_frame = 0;
 
-      // XeGTAO scratch at the AO target's size: the R32F view depth pyramid (XE_GTAO_DEPTH_MIP_LEVELS), the R8G8 AO + edges ping-pong,
-      // the R16G16_FLOAT (AO, view Z) history ping-pong (created on the first frame SR accumulates), and views of the G-buffer normals
-      // and of the motion vectors, recreated when their texture changes
+      // XeGTAO scratch at the AO target's size: the R32F view depth pyramid (XE_GTAO_DEPTH_MIP_LEVELS) with a view from mip 1 and the
+      // half resolution main pass's R8G8 AO + edges at mip 1's size, the R8G8 AO + edges ping-pong, the R16G16_FLOAT (AO, view Z)
+      // history ping-pong (created on the first frame SR accumulates), and views of the G-buffer normals and of the motion vectors,
+      // recreated when their texture changes
       struct GTAOScratch
       {
          com_ptr<ID3D11Texture2D> depth_mips;
          com_ptr<ID3D11ShaderResourceView> depth_mips_srv;
+         com_ptr<ID3D11ShaderResourceView> depth_mips_half_srv;
          std::array<com_ptr<ID3D11UnorderedAccessView>, 5> depth_mip_uavs;
+         TextureViews half_working;
          std::array<TextureViews, 2> working;
          std::array<TextureViews, 2> history;
          uint32_t history_index = 0;          // The one written last
@@ -610,6 +708,7 @@ namespace
       uintptr_t rigid_vm_items_offset;
       uintptr_t rigid_vm_records_offset;
       std::span<const System::BytePattern> morph_signature;
+      std::span<const System::BytePattern> resolution_reader_signature;
       std::span<const uint32_t> camera_motion_ps;
       std::span<const uint32_t> rigid_world_vs;
       std::span<const uint32_t> rigid_world_wind_vs;
@@ -710,6 +809,28 @@ namespace
          0x4C, 0x8B, 0xE9,                         // mov r13, rcx (entity)
          0x4D, 0x85, 0xC9,                         // test r9, r9
          0x0F, 0x84};                              // je
+      // The video settings reader's "Resolution" branch (RVA 0x2353A5, after its "lea rdx, [rip + "Resolution"]")
+      constexpr std::array<System::BytePattern, 55> RESOLUTION_READER_SIGNATURE = {
+         0x48, 0x8B, 0x45, 0x70,       // mov rax, [rbp + 70h] (the first argument)
+         0x83, 0x78, 0x10, 0x00,       // cmp dword ptr [rax + 10h], 0
+         0x75, 0x05,                   // jne
+         0x8B, 0x48, 0x28,             // mov ecx, [rax + 28h]
+         0xEB, 0x02,                   // jmp
+         0x33, 0xC9,                   // xor ecx, ecx
+         0x89, 0x0F,                   // mov [rdi], ecx (hooked: the width)
+         0x48, 0x8B, 0x4D, 0x70,       // mov rcx, [rbp + 70h]
+         0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+         0x48, 0x8B, 0x49, 0x08,       // mov rcx, [rcx + 8] (the next argument)
+         0xFF, 0xC8,                   // dec eax
+         0x48, 0x85, 0xC9,             // test rcx, rcx
+         0x74, 0x14,                   // je
+         0x85, 0xC0,                   // test eax, eax
+         0x75, 0xF1,                   // jne
+         0x39, 0x41, 0x10,             // cmp [rcx + 10h], eax
+         0x75, 0x0B,                   // jne
+         0x8B, 0x41, 0x28,             // mov eax, [rcx + 28h]
+         0x89, 0x47, 0x04,             // mov [rdi + 4], eax (hooked: the height)
+         0xE9};                        // jmp
    } // namespace DeadIslandEngine
 
    // Dying Light ("DLEE" build)
@@ -804,6 +925,29 @@ namespace
          0x4C, 0x8B, 0xE9,                         // mov r13, rcx (entity)
          0x4D, 0x85, 0xC9,                         // test r9, r9
          0x0F, 0x84};                              // je
+      // The video settings reader's "Resolution" branch (RVA 0x23D9F6): as Dead Island's with rsi for rbp, and the second argument's
+      // "mov rcx" after the "mov eax, 1"
+      constexpr std::array<System::BytePattern, 55> RESOLUTION_READER_SIGNATURE = {
+         0x48, 0x8B, 0x46, 0x70,       // mov rax, [rsi + 70h] (the first argument)
+         0x83, 0x78, 0x10, 0x00,       // cmp dword ptr [rax + 10h], 0
+         0x75, 0x05,                   // jne
+         0x8B, 0x48, 0x28,             // mov ecx, [rax + 28h]
+         0xEB, 0x02,                   // jmp
+         0x33, 0xC9,                   // xor ecx, ecx
+         0x89, 0x0F,                   // mov [rdi], ecx (hooked: the width)
+         0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+         0x48, 0x8B, 0x4E, 0x70,       // mov rcx, [rsi + 70h]
+         0x48, 0x8B, 0x49, 0x08,       // mov rcx, [rcx + 8] (the next argument)
+         0xFF, 0xC8,                   // dec eax
+         0x48, 0x85, 0xC9,             // test rcx, rcx
+         0x74, 0x14,                   // je
+         0x85, 0xC0,                   // test eax, eax
+         0x75, 0xF1,                   // jne
+         0x39, 0x41, 0x10,             // cmp [rcx + 10h], eax
+         0x75, 0x0B,                   // jne
+         0x8B, 0x41, 0x28,             // mov eax, [rcx + 28h]
+         0x89, 0x47, 0x04,             // mov [rdi + 4], eax (hooked: the height)
+         0xE9};                        // jmp
    } // namespace DyingLightEngine
 
    constexpr EngineBuild DEAD_ISLAND_BUILD = {
@@ -828,6 +972,7 @@ namespace
       .rigid_vm_items_offset = 0x2368,
       .rigid_vm_records_offset = 0x2B0,
       .morph_signature = DeadIslandEngine::MORPH_SIGNATURE,
+      .resolution_reader_signature = DeadIslandEngine::RESOLUTION_READER_SIGNATURE,
       .camera_motion_ps = DeadIsland::SHADER_HASHES_CAMERA_MOTION_PS,
       .rigid_world_vs = DeadIsland::SHADER_HASHES_RIGID_WORLD_VS,
       .rigid_world_wind_vs = DeadIsland::SHADER_HASHES_RIGID_WORLD_WIND_VS,
@@ -860,6 +1005,7 @@ namespace
       .rigid_vm_items_offset = 0x2378,
       .rigid_vm_records_offset = 0x2C0,
       .morph_signature = DyingLightEngine::MORPH_SIGNATURE,
+      .resolution_reader_signature = DyingLightEngine::RESOLUTION_READER_SIGNATURE,
       .camera_motion_ps = DyingLight::SHADER_HASHES_CAMERA_MOTION_PS,
       .rigid_world_vs = DyingLight::SHADER_HASHES_RIGID_WORLD_VS,
       .rigid_world_wind_vs = DyingLight::SHADER_HASHES_RIGID_WORLD_WIND_VS,
@@ -880,7 +1026,8 @@ namespace
    std::byte* g_morph_function = nullptr;
 
    // The build whose probe signatures (the engine frame rule and the morph constant builder, each proven unique to its build and absent
-   // from the other) each match once in engine_x64_rwdi.dll; the motion vector lists follow it. Once, at the first device creation.
+   // from the other) each match once in engine_x64_rwdi.dll; the motion vector lists follow it. Once, at the add-on load
+   // ("ResolutionPatch", Development) or the first device creation.
    void SelectEngineBuild()
    {
       if (g_engine_build_probed)
@@ -1001,6 +1148,509 @@ namespace
          state = State::NotAttempted;
       }
    } // namespace GammaRampPatch
+
+   // The import address table slot of "dll"!"function" in "module", null if it doesn't import it
+   void** FindImportSlot(HMODULE module, const char* dll, const char* function)
+   {
+      auto* const base = reinterpret_cast<std::byte*>(module);
+      const auto* dos_header = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+      const auto* nt_headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos_header->e_lfanew);
+      const IMAGE_DATA_DIRECTORY& imports = nt_headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+      if (imports.VirtualAddress == 0)
+         return nullptr;
+      for (auto* descriptor = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + imports.VirtualAddress); descriptor->Name != 0; ++descriptor)
+      {
+         if (_stricmp(reinterpret_cast<const char*>(base + descriptor->Name), dll) != 0 || descriptor->OriginalFirstThunk == 0)
+            continue;
+         const auto* names = reinterpret_cast<const IMAGE_THUNK_DATA*>(base + descriptor->OriginalFirstThunk);
+         auto* const slots = reinterpret_cast<IMAGE_THUNK_DATA*>(base + descriptor->FirstThunk);
+         for (size_t i = 0; names[i].u1.AddressOfData != 0; ++i)
+         {
+            if (IMAGE_SNAP_BY_ORDINAL(names[i].u1.Ordinal))
+               continue;
+            const auto* name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + names[i].u1.AddressOfData);
+            if (std::strcmp(name->Name, function) == 0)
+               return reinterpret_cast<void**>(&slots[i].u1.Function);
+         }
+      }
+      return nullptr;
+   }
+
+   // The engine renders every target at the Resolution it reads from video.scr, once at start (it has no render scale). Hooked, its
+   // reader ("resolution_reader_signature") stores "g_render_scale" of it, so the engine renders smaller. The window, the swapchain and
+   // video.scr keep the user's resolution (the output size): the window hooks below size the game window for it and map its client
+   // size and mouse positions back to the render size the engine expects, and "ifile::printf" writes the output size when the engine
+   // saves video.scr. Installed when the add-on loads, before the engine reads its settings, also at 100% (the hooks then map nothing).
+   // Off in exclusive fullscreen, whose display mode would follow the render size. The scale is the start's: applied in game through
+   // the engine's own video mode change, it left history buffers (shadows) at the old size. The menu's resolution changes go through
+   // that change ("CVideoSettings::Update" applies a pending mode when its flag is set) and keep the scale.
+   namespace ResolutionPatch
+   {
+      enum class State : uint32_t
+      {
+         NotAttempted,
+         Patched,
+         ExclusiveFullscreen, // video.scr has "Fullscreen()"
+         ModuleNotLoaded,
+         SignatureNotUnique, // Unknown engine build
+         HookFailed,
+      };
+      // In "resolution_reader_signature", the same in both builds: "mov [rdi], ecx" (width) and "mov [rdi + 4], eax" (height)
+      constexpr size_t WIDTH_STORE_OFFSET = 0x11;
+      constexpr size_t HEIGHT_STORE_OFFSET = 0x33;
+      constexpr const char* GAME_WINDOW_CLASS = "techland_game_class";
+      constexpr const wchar_t* GAME_WINDOW_CLASS_WIDE = L"techland_game_class";
+      // A window size within this many pixels over the render size is the render size plus the window frame
+      constexpr int MAX_WINDOW_FRAME = 100;
+
+      // "CVideoSettings::Update" (all builds): "mov rax, [rcx]; call [rax + 28h]; cmp byte ptr [this + flag], 0; mov [this + 0Ch], al;
+      // je; mov rcx, this; mov byte ptr [this + flag], 0; call ApplyChanges", "this" in rdi (DI/DIR, flag 2Fh) or rbx (DL, 3Fh)
+      constexpr std::array<System::BytePattern, 23> VIDEO_SETTINGS_UPDATE_SIGNATURE = {
+         0x48, 0x8B, 0x01,                     // mov rax, [rcx]
+         0xFF, 0x50, 0x28,                     // call [rax + 28h]
+         0x80, System::ANY, System::ANY, 0x00, // cmp byte ptr [this + flag], 0
+         0x88, System::ANY, 0x0C,              // mov [this + 0Ch], al
+         0x74, System::ANY,                    // je
+         0x48, 0x8B, System::ANY,              // mov rcx, this
+         0xC6, System::ANY, System::ANY, 0x00, // mov byte ptr [this + flag], 0
+         0xE8};                                // call ApplyChanges
+      constexpr size_t UPDATE_FLAG_MODRM_OFFSET = 7;
+      constexpr size_t UPDATE_FLAG_OFFSET = 8;
+      constexpr size_t UPDATE_APPLY_CHANGES_CALL_OFFSET = 22;
+      // In "CVideoSettings::ApplyChanges", the pending mode's size checks: "cmp dword ptr [rsi + width], 10h" (the size "auto" below 16)
+      constexpr std::array<System::BytePattern, 4> PENDING_WIDTH_CHECK = {0x83, 0x7E, System::ANY, 0x10};
+      constexpr size_t APPLY_CHANGES_SCAN_SIZE = 0x200;
+      constexpr uint32_t AUTO_SIZE_LIMIT = 16;
+
+      StateCounter<State> state;
+      // From the config at start: a scale applied while running left the engine's history buffers (shadows) at the old size
+      std::atomic<float> scale = 1.f;
+
+      // Written by the reader (the engine's thread), read by the window hooks and the render thread
+      struct Sizes
+      {
+         std::shared_mutex mutex;
+         uint32_t output_width = 0;
+         uint32_t output_height = 0;
+         uint32_t render_width = 0;
+         uint32_t render_height = 0;
+      } sizes;
+      uint32_t reader_calls = 0;
+      uint32_t window_resizes = 0; // Window sizes grown from the render size to the output size
+      uint32_t swapchain_resizes = 0;
+      uint32_t menu_resolution_changes = 0; // The game menu's resolution changes, made the new output size
+      // "CVideoSettings" fields, from the engine's code ("VIDEO_SETTINGS_UPDATE_SIGNATURE")
+      struct VideoSettingsLayout
+      {
+         uint8_t apply_flag_offset = 0;
+         uint8_t pending_width_offset = 0; // The pending height follows it
+         uint8_t this_register = 0;        // ModRM "rm" of "this" in "CVideoSettings::Update"
+      } video_settings_layout;
+
+      safetyhook::MidHook width_hook;
+      safetyhook::MidHook height_hook;
+      safetyhook::MidHook printf_hook;
+      safetyhook::MidHook update_hook; // None: the game menu's resolution changes skip the render scale
+      // The engine's import slots and their vanilla targets
+      struct ImportHook
+      {
+         void** slot = nullptr;
+         void* original = nullptr;
+      };
+      ImportHook create_window_a;
+      ImportHook create_window_w;
+      ImportHook get_client_rect;
+      ImportHook engine_set_window_pos;
+      ImportHook renderer_set_window_pos;
+      HWND game_window = nullptr;
+      WNDPROC original_window_proc = nullptr;
+
+      struct SizeMap
+      {
+         uint32_t output_width;
+         uint32_t output_height;
+         uint32_t render_width;
+         uint32_t render_height;
+      };
+
+      // Both sizes, or none while the reader hasn't run or at the output size
+      std::optional<SizeMap> GetSizeMap()
+      {
+         const std::shared_lock lock(sizes.mutex);
+         if (sizes.render_width == 0 || sizes.render_height == 0 || (sizes.render_width == sizes.output_width && sizes.render_height == sizes.output_height))
+            return std::nullopt;
+         return SizeMap{.output_width = sizes.output_width, .output_height = sizes.output_height, .render_width = sizes.render_width, .render_height = sizes.render_height};
+      }
+
+      uint32_t Scale(uint32_t output_size, float output_scale)
+      {
+         return uint32_t(std::lround(double(output_size) * double(output_scale))) & ~1u;
+      }
+
+      void WidthDetour(safetyhook::Context& context)
+      {
+         const uint32_t output_width = uint32_t(context.rcx);
+         const uint32_t render_width = Scale(output_width, scale);
+         {
+            const std::unique_lock lock(sizes.mutex);
+            sizes.output_width = output_width;
+            sizes.render_width = render_width;
+         }
+         context.rcx = render_width;
+         ++reader_calls;
+      }
+
+      void HeightDetour(safetyhook::Context& context)
+      {
+         const uint32_t output_height = uint32_t(context.rax);
+         const uint32_t render_height = Scale(output_height, scale);
+         {
+            const std::unique_lock lock(sizes.mutex);
+            sizes.output_height = output_height;
+            sizes.render_height = render_height;
+         }
+         context.rax = render_height;
+      }
+
+      // "int ifile::printf(const char* format, ...)": the engine writes "Resolution(%i,%i)\r\n" with the render size (from the settings
+      // it read, or from the renderer's mode); video.scr gets the output size
+      void PrintfDetour(safetyhook::Context& context)
+      {
+         const auto* const format = reinterpret_cast<const char*>(context.rdx);
+         if (format == nullptr || std::strcmp(format, "Resolution(%i,%i)\r\n") != 0)
+            return;
+         const std::optional<SizeMap> map = GetSizeMap();
+         if (map && uint32_t(context.r8) == map->render_width && uint32_t(context.r9) == map->render_height)
+         {
+            context.r8 = map->output_width;
+            context.r9 = map->output_height;
+         }
+      }
+
+      // "CVideoSettings::Update" on the engine's thread, before it checks the apply flag ("this" = the video settings): the game menu's
+      // new resolution becomes the new output size, and the pending mode its render size at the start's scale. The engine then
+      // recreates its targets and saves video.scr (through "PrintfDetour").
+      void UpdateDetour(safetyhook::Context& context)
+      {
+         uintptr_t video_settings_address = 0;
+         switch (video_settings_layout.this_register)
+         {
+         case 3:
+            video_settings_address = context.rbx;
+            break;
+         case 5:
+            video_settings_address = context.rbp;
+            break;
+         case 6:
+            video_settings_address = context.rsi;
+            break;
+         case 7:
+            video_settings_address = context.rdi;
+            break;
+         default:
+            return;
+         }
+         auto* const video_settings = reinterpret_cast<std::byte*>(video_settings_address);
+         auto* const apply = reinterpret_cast<uint8_t*>(video_settings + video_settings_layout.apply_flag_offset);
+         auto* const pending_size = reinterpret_cast<uint32_t*>(video_settings + video_settings_layout.pending_width_offset);
+
+         const std::unique_lock lock(sizes.mutex);
+         // Before the reader ran, or the menu's "auto" size (the engine picks the desktop's)
+         if (sizes.output_width == 0 || sizes.output_height == 0 || pending_size[0] < AUTO_SIZE_LIMIT || pending_size[1] < AUTO_SIZE_LIMIT)
+            return;
+         if (*apply == 0 || (pending_size[0] == sizes.render_width && pending_size[1] == sizes.render_height))
+            return;
+         sizes.output_width = pending_size[0];
+         sizes.output_height = pending_size[1];
+         ++menu_resolution_changes;
+         sizes.render_width = Scale(sizes.output_width, scale);
+         sizes.render_height = Scale(sizes.output_height, scale);
+         pending_size[0] = sizes.render_width;
+         pending_size[1] = sizes.render_height;
+         *apply = 1;
+      }
+
+      // The render size plus a window frame becomes the output size plus that frame. False if "width"/"height" aren't that.
+      bool GrowWindowSize(int* width, int* height)
+      {
+         const std::optional<SizeMap> map = GetSizeMap();
+         if (!map)
+            return false;
+         const int frame_width = *width - int(map->render_width);
+         const int frame_height = *height - int(map->render_height);
+         if (frame_width < 0 || frame_width >= MAX_WINDOW_FRAME || frame_height < 0 || frame_height >= MAX_WINDOW_FRAME)
+            return false;
+         *width = int(map->output_width) + frame_width;
+         *height = int(map->output_height) + frame_height;
+         ++window_resizes;
+         return true;
+      }
+
+      // WM_WINDOWPOSCHANGING sizes and mouse positions: the window is the output size, the engine thinks in the render size
+      LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM w_param, LPARAM l_param)
+      {
+         if (message == WM_WINDOWPOSCHANGING)
+         {
+            const LRESULT result = CallWindowProcW(original_window_proc, window, message, w_param, l_param);
+            auto* const position = reinterpret_cast<WINDOWPOS*>(l_param);
+            if (position != nullptr && (position->flags & SWP_NOSIZE) == 0)
+            {
+               GrowWindowSize(&position->cx, &position->cy);
+            }
+            return result;
+         }
+         // Client positions: every mouse button and move message but the wheels (screen positions)
+         const bool client_mouse_message = (message >= WM_MOUSEMOVE && message <= WM_MBUTTONDBLCLK) || (message >= WM_XBUTTONDOWN && message <= WM_XBUTTONDBLCLK);
+         if (client_mouse_message)
+         {
+            if (const std::optional<SizeMap> map = GetSizeMap())
+            {
+               const int x = MulDiv(GET_X_LPARAM(l_param), int(map->render_width), int(map->output_width));
+               const int y = MulDiv(GET_Y_LPARAM(l_param), int(map->render_height), int(map->output_height));
+               l_param = MAKELPARAM(x, y);
+            }
+         }
+         return CallWindowProcW(original_window_proc, window, message, w_param, l_param);
+      }
+
+      // The game window, created at the render size (plus its frame) by "CreateWindowExA"/"W": the output size, and its messages through
+      // "WindowProc"
+      bool IsGameWindowClass(const char* class_name)
+      {
+         // An atom, not a name
+         if ((reinterpret_cast<uintptr_t>(class_name) >> 16) == 0)
+            return false;
+         return std::strcmp(class_name, GAME_WINDOW_CLASS) == 0;
+      }
+
+      bool IsGameWindowClass(const wchar_t* class_name)
+      {
+         if ((reinterpret_cast<uintptr_t>(class_name) >> 16) == 0)
+            return false;
+         return std::wcscmp(class_name, GAME_WINDOW_CLASS_WIDE) == 0;
+      }
+
+      void SubclassGameWindow(HWND window)
+      {
+         if (window == nullptr || game_window != nullptr)
+            return;
+         game_window = window;
+         original_window_proc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&WindowProc)));
+      }
+
+      HWND WINAPI CreateWindowExADetour(DWORD ex_style, LPCSTR class_name, LPCSTR window_name, DWORD style, int x, int y, int width, int height, HWND parent, HMENU menu, HINSTANCE instance, LPVOID param)
+      {
+         const bool is_game_window = IsGameWindowClass(class_name);
+         if (is_game_window)
+         {
+            GrowWindowSize(&width, &height);
+         }
+         const HWND window = reinterpret_cast<decltype(&CreateWindowExA)>(create_window_a.original)(ex_style, class_name, window_name, style, x, y, width, height, parent, menu, instance, param);
+         if (is_game_window)
+         {
+            SubclassGameWindow(window);
+         }
+         return window;
+      }
+
+      HWND WINAPI CreateWindowExWDetour(DWORD ex_style, LPCWSTR class_name, LPCWSTR window_name, DWORD style, int x, int y, int width, int height, HWND parent, HMENU menu, HINSTANCE instance, LPVOID param)
+      {
+         const bool is_game_window = IsGameWindowClass(class_name);
+         if (is_game_window)
+         {
+            GrowWindowSize(&width, &height);
+         }
+         const HWND window = reinterpret_cast<decltype(&CreateWindowExW)>(create_window_w.original)(ex_style, class_name, window_name, style, x, y, width, height, parent, menu, instance, param);
+         if (is_game_window)
+         {
+            SubclassGameWindow(window);
+         }
+         return window;
+      }
+
+      // The game window's client area as the engine expects it: the render size
+      BOOL WINAPI GetClientRectDetour(HWND window, LPRECT rect)
+      {
+         const BOOL result = reinterpret_cast<decltype(&GetClientRect)>(get_client_rect.original)(window, rect);
+         if (result == FALSE || rect == nullptr || window == nullptr || window != game_window)
+            return result;
+         if (const std::optional<SizeMap> map = GetSizeMap())
+         {
+            rect->right = rect->left + MulDiv(rect->right - rect->left, int(map->render_width), int(map->output_width));
+            rect->bottom = rect->top + MulDiv(rect->bottom - rect->top, int(map->render_height), int(map->output_height));
+         }
+         return result;
+      }
+
+      BOOL WINAPI SetWindowPosDetour(HWND window, HWND insert_after, int x, int y, int width, int height, UINT flags)
+      {
+         if (window != nullptr && window == game_window && (flags & SWP_NOSIZE) == 0)
+         {
+            GrowWindowSize(&width, &height);
+         }
+         return reinterpret_cast<decltype(&SetWindowPos)>(engine_set_window_pos.original)(window, insert_after, x, y, width, height, flags);
+      }
+
+      bool HookImport(HMODULE module, const char* dll, const char* function, void* detour, ImportHook* hook)
+      {
+         void** const slot = (module != nullptr ? FindImportSlot(module, dll, function) : nullptr);
+         if (slot == nullptr)
+            return false;
+         void* const original = *slot;
+         if (!System::PatchMemory(slot, &detour, sizeof(detour), System::PatchMemoryType::Data))
+            return false;
+         *hook = {.slot = slot, .original = original};
+         return true;
+      }
+
+      void UnhookImport(ImportHook* hook)
+      {
+         if (hook->slot != nullptr)
+         {
+            System::PatchMemory(hook->slot, &hook->original, sizeof(hook->original), System::PatchMemoryType::Data);
+         }
+         *hook = {};
+      }
+
+      // video.scr's "Fullscreen()" line (the declarations above the values start with "!"). False without the file.
+      bool IsExclusiveFullscreen(const wchar_t* settings_folder)
+      {
+         PWSTR documents = nullptr;
+         if (FAILED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &documents)))
+            return false;
+         const std::filesystem::path path = std::filesystem::path(documents) / settings_folder / L"out" / L"settings" / L"video.scr";
+         CoTaskMemFree(documents);
+         std::ifstream file(path);
+         std::string line;
+         while (std::getline(file, line))
+         {
+            const size_t start = line.find_first_not_of(" \t");
+            if (start != std::string::npos && line.compare(start, 12, "Fullscreen()") == 0)
+               return true;
+         }
+         return false;
+      }
+
+      // Without it, the game menu's resolution changes skip the render scale
+      void InstallUpdateHook(std::byte* engine)
+      {
+         const std::vector<std::byte*> updates = FindInEngineCode(engine, VIDEO_SETTINGS_UPDATE_SIGNATURE);
+         if (updates.size() != 1)
+         {
+            reshade::log::message(reshade::log::level::warning, std::format("Chrome Engine Luma: the video settings update signature matched {} times, the game menu's resolution changes skip the render scale", updates.size()).c_str());
+            return;
+         }
+         std::byte* const update = updates[0];
+         const uint8_t modrm = uint8_t(update[UPDATE_FLAG_MODRM_OFFSET]);
+         const uint8_t this_register = modrm & 7;
+         std::byte* const apply_changes = GetRipTarget(update + UPDATE_APPLY_CHANGES_CALL_OFFSET + 1);
+         // The width check, then the height check 4 bytes further
+         const std::vector<std::byte*> checks = System::ScanMemoryForPattern(apply_changes, APPLY_CHANGES_SCAN_SIZE, PENDING_WIDTH_CHECK);
+         const bool layout_found = (modrm >> 6) == 1 && (this_register == 3 || this_register >= 5) && checks.size() >= 2 && uint8_t(checks[1][2]) == uint8_t(checks[0][2]) + 4;
+         if (!layout_found)
+         {
+            reshade::log::message(reshade::log::level::warning, "Chrome Engine Luma: unknown video settings layout, the game menu's resolution changes skip the render scale");
+            return;
+         }
+         video_settings_layout = {.apply_flag_offset = uint8_t(update[UPDATE_FLAG_OFFSET]), .pending_width_offset = uint8_t(checks[0][2]), .this_register = this_register};
+         auto created = safetyhook::MidHook::create(update, &UpdateDetour);
+         if (!created)
+         {
+            reshade::log::message(reshade::log::level::warning, "Chrome Engine Luma: couldn't hook the video settings update, the game menu's resolution changes skip the render scale");
+            return;
+         }
+         update_hook = std::move(*created);
+         reshade::log::message(reshade::log::level::info, std::format("Chrome Engine Luma: render scale changes in game (video settings update at engine_x64_rwdi.dll+0x{:X}, flag +0x{:X}, pending size +0x{:X})", uintptr_t(update - engine), video_settings_layout.apply_flag_offset, video_settings_layout.pending_width_offset).c_str());
+      }
+
+      // "settings_folder": the game's folder in Documents
+      void Install(const wchar_t* settings_folder)
+      {
+         if (state != State::NotAttempted)
+            return;
+         // Core loads its settings later, at the first device
+         int sr_user_type_i = int(sr_user_type);
+         reshade::get_config_value(nullptr, NAME, "SRUserType", sr_user_type_i);
+         // The full size without an upscaler (RS-SR-5)
+         scale = (SR::UserType(sr_user_type_i) == SR::UserType::None ? 1.f : std::clamp(g_render_scale, MIN_RENDER_SCALE, 1.f));
+         auto* const engine = reinterpret_cast<std::byte*>(GetModuleHandleW(ENGINE_MODULE_NAME));
+         const HMODULE file_system = GetModuleHandleW(L"filesystem_x64_rwdi.dll");
+         if (engine == nullptr || file_system == nullptr || g_engine_build == nullptr)
+         {
+            state = State::ModuleNotLoaded;
+            reshade::log::message(reshade::log::level::warning, "Chrome Engine Luma: the engine isn't loaded or its build is unknown, no render scale");
+            return;
+         }
+         if (IsExclusiveFullscreen(settings_folder))
+         {
+            state = State::ExclusiveFullscreen;
+            reshade::log::message(reshade::log::level::warning, "Chrome Engine Luma: the game is set to exclusive fullscreen, no render scale (it needs Borderless or Windowed)");
+            return;
+         }
+         const std::vector<std::byte*> readers = FindInEngineCode(engine, g_engine_build->resolution_reader_signature);
+         auto* const printf_function = reinterpret_cast<std::byte*>(GetProcAddress(file_system, "?printf@ifile@fs@@QEAAHPEBDZZ"));
+         if (readers.size() != 1 || printf_function == nullptr)
+         {
+            state = State::SignatureNotUnique;
+            reshade::log::message(reshade::log::level::warning, std::format("Chrome Engine Luma: the video settings reader signature matched {} times, no render scale", readers.size()).c_str());
+            return;
+         }
+         auto width_created = safetyhook::MidHook::create(readers[0] + WIDTH_STORE_OFFSET, &WidthDetour);
+         auto height_created = safetyhook::MidHook::create(readers[0] + HEIGHT_STORE_OFFSET, &HeightDetour);
+         auto printf_created = safetyhook::MidHook::create(printf_function, &PrintfDetour);
+         if (!width_created || !height_created || !printf_created)
+         {
+            state = State::HookFailed;
+            reshade::log::message(reshade::log::level::warning, "Chrome Engine Luma: couldn't hook the video settings reader, no render scale");
+            return;
+         }
+         // The window first: the engine may read its settings any time from now on
+         const HMODULE engine_module = reinterpret_cast<HMODULE>(engine);
+         const bool window_hooked = HookImport(engine_module, "USER32.dll", "CreateWindowExA", reinterpret_cast<void*>(&CreateWindowExADetour), &create_window_a) && HookImport(engine_module, "USER32.dll", "CreateWindowExW", reinterpret_cast<void*>(&CreateWindowExWDetour), &create_window_w) && HookImport(engine_module, "USER32.dll", "GetClientRect", reinterpret_cast<void*>(&GetClientRectDetour), &get_client_rect) && HookImport(engine_module, "USER32.dll", "SetWindowPos", reinterpret_cast<void*>(&SetWindowPosDetour), &engine_set_window_pos);
+         if (!window_hooked)
+         {
+            UnhookImport(&create_window_a);
+            UnhookImport(&create_window_w);
+            UnhookImport(&get_client_rect);
+            UnhookImport(&engine_set_window_pos);
+            state = State::HookFailed;
+            reshade::log::message(reshade::log::level::warning, "Chrome Engine Luma: couldn't hook the engine's window imports, no render scale");
+            return;
+         }
+         // Dying Light's renderer sizes the window too (Dead Island's doesn't import SetWindowPos): the same detour, whose vanilla
+         // function is the same USER32 export
+         HookImport(GetModuleHandleW(GammaRampPatch::RENDERER_MODULE_NAME), "USER32.dll", "SetWindowPos", reinterpret_cast<void*>(&SetWindowPosDetour), &renderer_set_window_pos);
+         width_hook = std::move(*width_created);
+         height_hook = std::move(*height_created);
+         printf_hook = std::move(*printf_created);
+         state = State::Patched;
+         reshade::log::message(reshade::log::level::info, std::format("Chrome Engine Luma: render scale {:.2f} (video settings reader at engine_x64_rwdi.dll+0x{:X})", scale.load(), uintptr_t(readers[0] - engine)).c_str());
+         InstallUpdateHook(engine);
+      }
+
+      // The window procedure stays: the window may outlive the add-on only at process exit
+      void Uninstall()
+      {
+         if (state != State::Patched)
+            return;
+         update_hook = {};
+         width_hook = {};
+         height_hook = {};
+         printf_hook = {};
+         if (GetModuleHandleW(ENGINE_MODULE_NAME) != nullptr)
+         {
+            UnhookImport(&create_window_a);
+            UnhookImport(&create_window_w);
+            UnhookImport(&get_client_rect);
+            UnhookImport(&engine_set_window_pos);
+         }
+         if (GetModuleHandleW(GammaRampPatch::RENDERER_MODULE_NAME) != nullptr)
+         {
+            UnhookImport(&renderer_set_window_pos);
+         }
+         state = State::NotAttempted;
+      }
+   } // namespace ResolutionPatch
 
    // The engine's SMAA T2x jitter: 2 float2 pixel offsets in .data ("jitter_signature"), indexed by frame & 1 when the next frame's view
    // is set up, which adds (2 * x / width, 2 * y / height) * w to clip xy: applied pixel jitter (+y down) = (x, -y). Both entries get the
@@ -2055,8 +2705,9 @@ class ChromeEngineGame final : public Game
    }
 
    // XeGTAO in place of the HBAO's blur Y dispatch (immediate context), on its bindings (Luma_CE_XeGTAO.hlsl): t1 the scene depth, b0 and
-   // b2 its camera constants (left bound), u0 the full-res AO target, written by the last denoise. Prefilter -> main pass (XeGTAO or
-   // GT-VBAO) -> AO history (SR only) -> denoise 1 (skipped after the history, GT-VBAO keeps it) -> denoise 2. Returns false, before any
+   // b2 its camera constants (left bound), u0 the full-res AO target, written by the last denoise. Prefilter -> main pass (XeGTAO at
+   // half resolution then upsampled, or GT-VBAO) -> AO history (SR only) -> denoise 1 (skipped after the history, GT-VBAO keeps it) ->
+   // denoise 2. Returns false, before any
    // dispatch, when an input, a shader or the scratch is missing: the native blur Y then runs.
    static bool RunXeGTAO(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data)
    {
@@ -2093,6 +2744,11 @@ class ChromeEngineGame final : public Game
             const D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc = {.Format = desc.Format, .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D, .Texture2D = {.MipSlice = mip}};
             created = SUCCEEDED(native_device->CreateUnorderedAccessView(scratch.depth_mips.get(), &uav_desc, &scratch.depth_mip_uavs[mip]));
          }
+         // The half resolution main pass reads the pyramid from mip 1 and writes at its size
+         const D3D11_SHADER_RESOURCE_VIEW_DESC half_srv_desc = {.Format = desc.Format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = {.MostDetailedMip = 1, .MipLevels = desc.MipLevels - 1}};
+         created = created && SUCCEEDED(native_device->CreateShaderResourceView(scratch.depth_mips.get(), &half_srv_desc, &scratch.depth_mips_half_srv));
+         const uint2 half_size = {(std::max)(size.x / 2, 1u), (std::max)(size.y / 2, 1u)};
+         created = created && EnsureTextureViews(native_device, half_size, DXGI_FORMAT_R8G8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, &scratch.half_working);
          for (TextureViews& working : scratch.working)
          {
             created = created && EnsureTextureViews(native_device, size, DXGI_FORMAT_R8G8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, &working);
@@ -2155,6 +2811,8 @@ class ChromeEngineGame final : public Game
          fast_noise = it->second.get();
       }
       const uint32_t main_pass = (gtvbao ? (fast_noise ? SHADER_HASH_GTVBAO_TEMPORAL_MAIN : SHADER_HASH_GTVBAO_MAIN) : SHADER_HASH_GTAO_MAIN);
+      // XeGTAO's main pass at half resolution, upsampled before the history and the denoise (full resolution without its shaders)
+      const bool half_res = g_gtao_half_res && !gtvbao && HasShaders(shaders, SHADER_HASH_GTAO_MAIN_HALF, SHADER_HASH_GTAO_UPSAMPLE);
 
       DrawStateStack<DrawStateStackType::Compute> compute_state;
       compute_state.Cache(native_device_context, device_data.uav_max_count);
@@ -2200,7 +2858,17 @@ class ChromeEngineGame final : public Game
       };
       const auto& mip_uavs = scratch.depth_mip_uavs;
       pass(SHADER_HASH_GTAO_PREFILTER, {mip_uavs[0].get(), mip_uavs[1].get(), mip_uavs[2].get(), mip_uavs[3].get(), mip_uavs[4].get()}, {depth_srv.get()}, (size.x + 15) / 16, (size.y + 15) / 16);
-      pass(main_pass, {scratch.working[0].uav.get()}, {scratch.depth_mips_srv.get(), normals_srv, nullptr, nullptr, fast_noise}, (size.x + 7) / 8, (size.y + 7) / 8);
+      if (half_res)
+      {
+         const uint2 half_size = GetViewTextureSize(scratch.half_working.uav.get());
+         pass(SHADER_HASH_GTAO_MAIN_HALF, {scratch.half_working.uav.get()}, {scratch.depth_mips_half_srv.get(), normals_srv, scratch.depth_mips_srv.get()}, (half_size.x + 7) / 8, (half_size.y + 7) / 8);
+         pass(SHADER_HASH_GTAO_UPSAMPLE, {scratch.working[0].uav.get()}, {scratch.half_working.srv.get(), nullptr, scratch.depth_mips_srv.get()}, (size.x + 7) / 8, (size.y + 7) / 8);
+         ++g_frame_counters.gtao_half_res_runs;
+      }
+      else
+      {
+         pass(main_pass, {scratch.working[0].uav.get()}, {scratch.depth_mips_srv.get(), normals_srv, nullptr, nullptr, fast_noise}, (size.x + 7) / 8, (size.y + 7) / 8);
+      }
       UINT denoise_source = 0;
       if (temporal)
       {
@@ -2325,12 +2993,33 @@ public:
          {"ce.bink_hook_state", &BinkHook::state.value},
          {"ce.engine_build", &g_engine_build_number},
          {"ce.hidden_ui_draws", &g_last_frame_counters.hidden_ui_draws},
+         {"ce.back_buffer_rect_scales", &g_last_frame_counters.back_buffer_rect_scales},
+         {"ce.depth_pass_unbound", &g_last_frame_counters.depth_pass_unbound},
+         {"ce.depth_pass_draws", &g_last_frame_counters.depth_pass_draws},
+         {"ce.depth_pass_unsupported", &g_last_frame_counters.depth_pass_unsupported},
          {"ce.frames_without_post_process", &g_frames_without_post_process},
          {"ce.frames_without_final_copy", &g_frames_without_final_copy},
          {"ce.mirrored_resources", &g_mirrored_resources},
          {"ce.gamma_patch_state", &GammaRampPatch::state.value},
+         {"ce.resolution_patch_state", &ResolutionPatch::state.value},
+         {"ce.resolution_reader_calls", &ResolutionPatch::reader_calls},
+         {"ce.resolution_window_resizes", &ResolutionPatch::window_resizes},
+         {"ce.resolution_swapchain_resizes", &ResolutionPatch::swapchain_resizes},
+         {"ce.resolution_menu_changes", &ResolutionPatch::menu_resolution_changes},
+         {"ce.render_width", &ResolutionPatch::sizes.render_width},
+         {"ce.render_height", &ResolutionPatch::sizes.render_height},
+         {"ce.output_width", &ResolutionPatch::sizes.output_width},
+         {"ce.output_height", &ResolutionPatch::sizes.output_height},
          {"ce.sr_draws", &g_last_frame_counters.sr_draws},
          {"ce.sr_before_post_draws", &g_last_frame_counters.sr_before_post_draws},
+         {"ce.scene_twin_draws", &g_last_frame_counters.scene_twin_draws},
+         {"ce.scene_twin_refreshes", &g_last_frame_counters.scene_twin_refreshes},
+         {"ce.scene_twin_depth_tested", &g_last_frame_counters.scene_twin_depth_tested},
+         {"ce.scene_twin_copies_back", &g_last_frame_counters.scene_twin_copies_back},
+         {"ce.scene_twin_nvdof_waits", &g_last_frame_counters.scene_twin_nvdof_waits},
+         {"ce.scene_mip_bias_switches", &g_last_frame_counters.scene_mip_bias_switches},
+         {"ce.nvidia_shadow_shifts", &g_last_frame_counters.nvidia_shadow_shifts},
+         {"ce.scene_twins", &g_last_frame_counters.scene_twins},
          {"ce.camera_pass_draws", &g_last_frame_counters.camera_pass_draws},
          {"ce.camera_pass_previous_eyes", &g_last_frame_counters.camera_pass_previous_eyes},
          {"ce.smaa_skipped_draws", &g_last_frame_counters.smaa_skipped_draws},
@@ -2359,6 +3048,8 @@ public:
       Mcp::RegisterShaderTags("scene_post_first", SHADER_HASHES_SCENE_POST_FIRST);
       Mcp::RegisterToggles({{"sr_before_post", &g_sr_before_post}, { "morph_prev_enable",
                                &g_morph_prev_enable }});
+      Mcp::RegisterToggles({{ "nvidia_shadow_jitter_fix",
+         &g_nvidia_shadow_jitter_fix }});
       Mcp::RegisterCounters({{"ce.morph_hook_state", &MorphHook::state.value}, {"ce.morph_hook_calls", &g_last_frame_counters.morph_hook_calls}, {"ce.morph_previous_builds", &g_last_frame_counters.morph_previous_builds},
          { "ce.morph_union_overflows",
             &g_last_frame_counters.morph_union_overflows }});
@@ -2375,7 +3066,7 @@ public:
       Mcp::RegisterToggles({{ "rigid_vm_prev_enable",
          &g_rigid_vm_prev_enable }});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("sr.exposure", sr_exposure.texture), MCP_GAME_TEXTURE("sr.reactive", reactive_mask.texture), MCP_GAME_TEXTURE("sr.transparency", transparency_mask.texture),
-         MCP_GAME_TEXTURE("sr.draws_mask", draws_mask.texture)});
+         MCP_GAME_TEXTURE("sr.draws_mask", draws_mask.texture), MCP_GAME_TEXTURE("ce.scene_twin", scene_twin)});
       Mcp::RegisterInts({{"bone_history_max_gap", &g_bone_history_max_gap, 1, 64}});
       Mcp::RegisterCounters({{"ce.bone_history_state", &BoneHistoryPatch::state.value}, {"ce.bone_history_commits", &g_last_frame_counters.bone_history_commits},
          {"ce.bone_history_repeat_commits", &g_last_frame_counters.bone_history_repeat_commits}, { "ce.bone_history_gap_commits",
@@ -2421,17 +3112,21 @@ public:
             &g_last_frame_counters.t2x_phase }});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.gamma_input", smaa_gamma_input.texture), MCP_GAME_TEXTURE("smaa.pred_mask", smaa_predication.texture),
          MCP_GAME_TEXTURE("smaa.output", smaa_output.texture), MCP_GAME_TEXTURE("smaa.rcas_input", rcas_input.texture), MCP_GAME_TEXTURE("smaa.t2x_frame0", t2x_frames.textures[0]),
-         MCP_GAME_TEXTURE("smaa.t2x_frame1", t2x_frames.textures[1])});
+         MCP_GAME_TEXTURE("smaa.t2x_frame1", t2x_frames.textures[1]), MCP_GAME_TEXTURE("ce.depth_pass_target", depth_pass_target.texture)});
       Mcp::RegisterToggles({{"gtao_enable", &g_gtao_enable}, { "gtvbao_enable",
                                &g_gtvbao_enable }});
+      Mcp::RegisterToggles({{ "gtao_half_res",
+         &g_gtao_half_res }});
       Mcp::RegisterValues({{"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtvbao_final_value_power", &g_gtvbao_final_value_power, 0.2f, 4.5f},
          {"gtao_history_weight", &g_gtao_history_weight, 0.f, 0.98f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f}});
       Mcp::RegisterInts({{"gtao_debug_view", &g_gtao_debug_view, 0, 4}});
       Mcp::RegisterCounters({{"ce.gtao_runs", &g_last_frame_counters.gtao_runs}, {"ce.gtao_history_used", &g_last_frame_counters.gtao_history_used},
          {"ce.gtao_native_skips", &g_last_frame_counters.gtao_native_skips}, { "ce.gtao_normals_missing",
             &g_last_frame_counters.gtao_normals_missing }});
+      Mcp::RegisterCounters({{ "ce.gtao_half_res_runs",
+         &g_last_frame_counters.gtao_half_res_runs }});
       // "gtao.output" is the game's AO target (blur Y's u0), which XeGTAO's last denoiser writes
-      Mcp::RegisterTextures({MCP_GAME_TEXTURE("gtao.depth_mips", gtao_scratch.depth_mips), MCP_GAME_TEXTURE("gtao.working_0", gtao_scratch.working[0].texture),
+      Mcp::RegisterTextures({MCP_GAME_TEXTURE("gtao.depth_mips", gtao_scratch.depth_mips), MCP_GAME_TEXTURE("gtao.half_working", gtao_scratch.half_working.texture), MCP_GAME_TEXTURE("gtao.working_0", gtao_scratch.working[0].texture),
          MCP_GAME_TEXTURE("gtao.working_1", gtao_scratch.working[1].texture), MCP_GAME_TEXTURE("gtao.history_0", gtao_scratch.history[0].texture),
          MCP_GAME_TEXTURE("gtao.history_1", gtao_scratch.history[1].texture), MCP_GAME_TEXTURE("gtao.output", gtao_scratch.output_uav)});
 #endif
@@ -2455,6 +3150,8 @@ public:
       native_shaders_definitions.emplace(SHADER_HASH_GTVBAO_TEMPORAL_MAIN,
          ShaderDefinition{.file_name = "Luma_CE_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "gtvbao_main_pass_cs", .defines_data = {{"GTVBAO_SLICE_COUNT", "1.0"}, {"GTVBAO_FAST_NOISE", "1"}}});
       native_shaders_definitions.emplace(SHADER_HASH_GTAO_TEMPORAL, ShaderDefinition{.file_name = "Luma_CE_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "temporal_pass_cs"});
+      native_shaders_definitions.emplace(SHADER_HASH_GTAO_MAIN_HALF, ShaderDefinition{.file_name = "Luma_CE_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "main_pass_cs", .defines_data = {{"CE_GTAO_HALF_RES", "1"}}});
+      native_shaders_definitions.emplace(SHADER_HASH_GTAO_UPSAMPLE, ShaderDefinition{.file_name = "Luma_CE_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "upsample_pass_cs"});
       std::vector<ShaderDefineData> game_shader_defines_data = {
          {"TONEMAP_TYPE", '1', true, false, "0 - Vanilla SDR\n1 - Luma HDR (Vanilla+)", 1},
          {"XE_GTAO_QUALITY", '3', true, false, "XeGTAO quality (slice count)\n0 - Low\n1 - Medium\n2 - High\n3 - Very High\n4 - Ultra", 4},
@@ -2514,6 +3211,19 @@ public:
       auto& game_settings = cb_luma_global_settings.GameSettings;
 
       ImGui::SeparatorText("Anti-Aliasing");
+#if DEVELOPMENT
+      ImGui::BeginDisabled(!g_sr_active);
+      DrawRenderScaleSlider(&g_render_scale, MIN_RENDER_SCALE, "The resolution the game renders at, upscaled by DLSS/FSR/XeSS or Luma TAA.\nApplies at the next game start, in Borderless or Windowed.");
+      ImGui::EndDisabled();
+      if (const std::optional<ResolutionPatch::SizeMap> map = ResolutionPatch::GetSizeMap())
+      {
+         ImGui::Text("Rendering %ux%u, upscaled to %ux%u", map->render_width, map->render_height, map->output_width, map->output_height);
+      }
+      else if (ResolutionPatch::state == ResolutionPatch::State::ExclusiveFullscreen)
+      {
+         ImGui::TextUnformatted("Full resolution (exclusive fullscreen)");
+      }
+#endif
       // The upscaler (Super Resolution, in the Settings tab) replaces SMAA
       DrawSettingCheckbox("SMAA Enable", "SMAAEnable", &g_smaa_enable, true, "Replaces the game's SMAA with Luma's (works with the game's Anti-Aliasing setting on or off; not used with DLSS/FSR/XeSS or Luma TAA).", g_sr_active);
       ImGui::BeginDisabled(!g_smaa_enable || g_sr_active);
@@ -2628,6 +3338,11 @@ public:
       {
          ImGui::SetTooltip("Upscales before the depth of field, blur, screen effects, exposure and glow; off: at the tonemap, after them. Not saved.");
       }
+      ImGui::Checkbox("NVIDIA Shadows Jitter Fix", &g_nvidia_shadow_jitter_fix);
+      if (ImGui::IsItemHovered())
+      {
+         ImGui::SetTooltip("Dying Light's NVIDIA shadows drawn shifted by the jitter, so their edges don't shimmer; off: as the game draws them. Not saved.");
+      }
       ImGui::Checkbox("Rigid View Model Previous World", &g_rigid_vm_prev_enable);
       if (ImGui::IsItemHovered())
       {
@@ -2696,9 +3411,42 @@ public:
       game_device_data.camera_constants.Unregister(resource.handle);
    }
 
+   // The engine creates (and resizes) the swapchain at its render size ("ResolutionPatch"): the back buffers get the output size
+   static bool OnCreateSwapchain(reshade::api::device_api api, reshade::api::swapchain_desc& desc, void* hwnd)
+   {
+      const std::optional<ResolutionPatch::SizeMap> map = ResolutionPatch::GetSizeMap();
+      if (!map || desc.back_buffer.texture.width != map->render_width || desc.back_buffer.texture.height != map->render_height)
+         return false;
+      desc.back_buffer.texture.width = map->output_width;
+      desc.back_buffer.texture.height = map->output_height;
+      ++ResolutionPatch::swapchain_resizes;
+      return true;
+   }
+
+   // The engine's render size ("ResolutionPatch"), the output size without it. Core sets the render resolution to the swapchain's, and a
+   // scale applied at runtime changes the engine's targets without resizing the swapchain: Core's scaled mirrors and the back buffer
+   // rects follow this.
+   static void SyncRenderResolution(DeviceData& device_data)
+   {
+      const std::optional<ResolutionPatch::SizeMap> map = ResolutionPatch::GetSizeMap();
+      const float2 render_resolution = (map ? float2(float(map->render_width), float(map->render_height)) : device_data.output_resolution);
+      if (device_data.render_resolution.x == render_resolution.x && device_data.render_resolution.y == render_resolution.y)
+         return;
+      device_data.render_resolution = render_resolution;
+      cb_luma_global_settings.RenderSize = render_resolution;
+      cb_luma_global_settings.RenderInvSize = float2(1.f / render_resolution.x, 1.f / render_resolution.y);
+      device_data.cb_luma_global_settings_dirty = true;
+   }
+
+   void OnInitSwapchain(reshade::api::swapchain* swapchain) override
+   {
+      SyncRenderResolution(*swapchain->get_device()->get_private_data<DeviceData>());
+   }
+
    // Once per DLL load, after "CoreMain" registered the add-on: "OnInit" can run more than once
    static void RegisterEvents()
    {
+      reshade::register_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
       reshade::register_event<reshade::addon_event::map_buffer_region>(OnMapBufferRegion);
       reshade::register_event<reshade::addon_event::unmap_buffer_region>(OnUnmapBufferRegion);
       reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
@@ -2707,6 +3455,7 @@ public:
 
    static void UnregisterEvents()
    {
+      reshade::unregister_event<reshade::addon_event::create_swapchain>(OnCreateSwapchain);
       reshade::unregister_event<reshade::addon_event::map_buffer_region>(OnMapBufferRegion);
       reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(OnUnmapBufferRegion);
       reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
@@ -2925,8 +3674,8 @@ public:
       return true;
    }
 
-   // DLAA / FSR / XeSS / Luma TAA on the scene the tonemap reads ("scene_srv", R11G11B10_FLOAT) with this frame's camera motion pass
-   // inputs (motion vectors, depth and camera), at the same size (native AA), an exposure multiplier at texel (0, 0) ("tonemap_exposure_srv": the tonemap's t1, or the last frame's)
+   // DLAA / DLSS / FSR / XeSS / Luma TAA on the scene the tonemap reads ("scene_srv", R11G11B10_FLOAT) with this frame's camera motion pass
+   // inputs (motion vectors, depth and camera), at the same size, into the output size under the render scale ("ResolutionPatch"), an exposure multiplier at texel (0, 0) ("tonemap_exposure_srv": the tonemap's t1, or the last frame's)
    // and the reactive masks. False if it didn't draw (missing input, or the upscaler failed).
    static bool DrawUpscaler(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, ID3D11ShaderResourceView* scene_srv, ID3D11ShaderResourceView* tonemap_exposure_srv)
    {
@@ -2946,7 +3695,11 @@ public:
       if (scene_desc.Width != mv_desc.Width || scene_desc.Height != mv_desc.Height || scene_desc.SampleDesc.Count != 1)
          return false;
 
-      const bool output_recreated = EnsureSRTextures(native_device, &device_data, uint2{scene_desc.Width, scene_desc.Height}, std::addressof(game_device_data.sr_output_srv));
+      // The render scale's sizes only for the scene at the render size: else native AA
+      const std::optional<ResolutionPatch::SizeMap> map = ResolutionPatch::GetSizeMap();
+      const bool scaled = map && scene_desc.Width == map->render_width && scene_desc.Height == map->render_height;
+      const uint2 output_size = (scaled ? uint2{map->output_width, map->output_height} : uint2{scene_desc.Width, scene_desc.Height});
+      const bool output_recreated = EnsureSRTextures(native_device, &device_data, output_size, std::addressof(game_device_data.sr_output_srv));
       if (!device_data.sr_output_color || !game_device_data.sr_output_srv)
       {
          // Back to SMAA until the upscaler is picked again
@@ -2974,8 +3727,8 @@ public:
             // Filled every frame the masks are on (cleared at the camera pass, which the upscaler needs): XeSS takes them at creation
             const bool pass_masks = g_sr_reactive_enable && ReadsReactiveMask(sr.type) && FillReactiveMasks(native_device_context, cmd_list_data, device_data);
             const SR::SettingsData settings_data = {
-               .output_width = scene_desc.Width,
-               .output_height = scene_desc.Height,
+               .output_width = output_size.x,
+               .output_height = output_size.y,
                .render_width = scene_desc.Width,
                .render_height = scene_desc.Height,
                .dynamic_resolution = false,
@@ -3028,6 +3781,242 @@ public:
       }
       compute_state.Restore(native_device_context);
       graphics_state.Restore(native_device_context);
+      return drawn;
+   }
+
+   // The output size twin of a render size target ("scene_twins"), made on first use: null if it can't be
+   static ChromeEngineGameDeviceData::SceneTwin* FindOrCreateSceneTwin(ID3D11Device* native_device, ChromeEngineGameDeviceData* game_device_data, ID3D11Resource* resource)
+   {
+      if (const auto it = game_device_data->scene_twins.find(resource); it != game_device_data->scene_twins.end())
+         return &it->second;
+      com_ptr<ID3D11Texture2D> original;
+      if (FAILED(resource->QueryInterface(&original)))
+         return nullptr;
+      D3D11_TEXTURE2D_DESC desc;
+      original->GetDesc(&desc);
+      if (desc.SampleDesc.Count != 1)
+         return nullptr;
+      desc.Width = game_device_data->scene_twins_output_size.x;
+      desc.Height = game_device_data->scene_twins_output_size.y;
+      desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+      desc.CPUAccessFlags = 0;
+      desc.MiscFlags = 0;
+      com_ptr<ID3D11Texture2D> twin;
+      if (FAILED(native_device->CreateTexture2D(&desc, nullptr, &twin)))
+         return nullptr;
+      return &game_device_data->scene_twins.emplace(resource, ChromeEngineGameDeviceData::SceneTwin{.original = original, .twin = twin}).first->second;
+   }
+
+   // From the upscaler before the scene's post passes to the tonemap under the render scale: "draw" with the output size twins in
+   // place of the render size targets bound (made on first use, the viewport and scissor scaled to them, the depth dropped: these
+   // passes don't test it) and of the textures read that have a twin written this frame, or any twin for "history_read" (the previous
+   // frame's blend). Every read is at an interpolated UV (no "ld", "resinfo" or screen position in these passes, NOTES.md), so render
+   // size inputs (depth, motion vectors, masks, the fractional chains) stay as they are. A render size target drawn with a depth or
+   // stencil test (DOF far mask, 1_L8_A) stays at the render size. False if nothing was replaced (not drawn).
+   static bool DrawWithSceneTwins(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, ChromeEngineGameDeviceData* game_device_data, const std::function<void()>& draw, bool history_read)
+   {
+      const uint2 render_size = game_device_data->scene_twins_render_size;
+      const uint2 output_size = game_device_data->scene_twins_output_size;
+      const uint32_t frame = cb_luma_global_settings.FrameIndex;
+      // A view of "twin" like the engine's "view" of its texture
+      const auto twin_view = [&](ID3D11View* view, ID3D11Texture2D* twin) -> ID3D11View*
+      {
+         if (const auto it = game_device_data->scene_twin_views.find(view); it != game_device_data->scene_twin_views.end())
+            return it->second.twin.get();
+         com_ptr<ID3D11View> created;
+         if (com_ptr<ID3D11RenderTargetView> rtv; SUCCEEDED(view->QueryInterface(&rtv)))
+         {
+            D3D11_RENDER_TARGET_VIEW_DESC desc;
+            rtv->GetDesc(&desc);
+            com_ptr<ID3D11RenderTargetView> twin_rtv;
+            if (FAILED(native_device->CreateRenderTargetView(twin, &desc, &twin_rtv)) || FAILED(twin_rtv->QueryInterface(&created)))
+               return nullptr;
+         }
+         else if (com_ptr<ID3D11ShaderResourceView> srv; SUCCEEDED(view->QueryInterface(&srv)))
+         {
+            D3D11_SHADER_RESOURCE_VIEW_DESC desc;
+            srv->GetDesc(&desc);
+            com_ptr<ID3D11ShaderResourceView> twin_srv;
+            if (FAILED(native_device->CreateShaderResourceView(twin, &desc, &twin_srv)) || FAILED(twin_srv->QueryInterface(&created)))
+               return nullptr;
+         }
+         else
+         {
+            return nullptr;
+         }
+         return game_device_data->scene_twin_views.emplace(view, ChromeEngineGameDeviceData::SceneTwinView{.original = view, .twin = created}).first->second.twin.get();
+      };
+
+      com_ptr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+      com_ptr<ID3D11DepthStencilView> dsv;
+      native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &rtvs[0], &dsv);
+      ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+      ID3D11RenderTargetView* twin_targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+      ChromeEngineGameDeviceData::SceneTwin* written_twins[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+      UINT target_count = 0;
+      for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
+      {
+         targets[i] = rtvs[i].get();
+         if (targets[i] != nullptr)
+         {
+            target_count = i + 1;
+         }
+      }
+      bool twin_targets_bound = rtvs[0] && GetViewTextureSize(rtvs[0].get()) == render_size;
+      if (twin_targets_bound && dsv)
+      {
+         com_ptr<ID3D11DepthStencilState> depth_stencil_state;
+         UINT stencil_ref = 0;
+         native_device_context->OMGetDepthStencilState(&depth_stencil_state, &stencil_ref);
+         D3D11_DEPTH_STENCIL_DESC depth_stencil_desc = {.DepthEnable = TRUE}; // The default state when none is bound
+         if (depth_stencil_state)
+         {
+            depth_stencil_state->GetDesc(&depth_stencil_desc);
+         }
+         if (depth_stencil_desc.DepthEnable || depth_stencil_desc.StencilEnable)
+         {
+            ++g_frame_counters.scene_twin_depth_tested;
+            twin_targets_bound = false;
+         }
+      }
+      // Twins blended onto before this frame wrote them start from the engine's texture
+      std::vector<std::pair<ID3D11Texture2D*, ID3D11RenderTargetView*>> refreshes;
+      if (twin_targets_bound)
+      {
+         com_ptr<ID3D11BlendState> blend_state;
+         FLOAT blend_factor[4];
+         UINT sample_mask = 0;
+         native_device_context->OMGetBlendState(&blend_state, blend_factor, &sample_mask);
+         D3D11_BLEND_DESC blend_desc = {};
+         if (blend_state)
+         {
+            blend_state->GetDesc(&blend_desc);
+         }
+         for (UINT i = 0; i < target_count; i++)
+         {
+            if (targets[i] == nullptr)
+               continue;
+            com_ptr<ID3D11Resource> resource;
+            targets[i]->GetResource(&resource);
+            ChromeEngineGameDeviceData::SceneTwin* const twin = FindOrCreateSceneTwin(native_device, game_device_data, resource.get());
+            ID3D11View* const view = (twin != nullptr ? twin_view(targets[i], twin->twin.get()) : nullptr);
+            if (view == nullptr)
+               return false;
+            twin_targets[i] = static_cast<ID3D11RenderTargetView*>(view);
+            written_twins[i] = twin;
+            if (twin->written_frame != frame && blend_desc.RenderTarget[blend_desc.IndependentBlendEnable ? i : 0].BlendEnable)
+            {
+               refreshes.emplace_back(twin->original.get(), twin_targets[i]);
+            }
+         }
+      }
+
+      ID3D11ShaderResourceView* srvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+      ID3D11ShaderResourceView* twin_srvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+      native_device_context->PSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, srvs);
+      UINT srv_count = 0;
+      bool any_twin_srv = false;
+      for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
+      {
+         twin_srvs[i] = srvs[i];
+         if (srvs[i] == nullptr)
+            continue;
+         srv_count = i + 1;
+         com_ptr<ID3D11Resource> resource;
+         srvs[i]->GetResource(&resource);
+         const auto it = game_device_data->scene_twins.find(resource.get());
+         if (it == game_device_data->scene_twins.end() || (it->second.written_frame != frame && !history_read))
+            continue;
+         if (ID3D11View* const view = twin_view(srvs[i], it->second.twin.get()))
+         {
+            twin_srvs[i] = static_cast<ID3D11ShaderResourceView*>(view);
+            any_twin_srv = true;
+         }
+      }
+
+      bool drawn = false;
+      if (twin_targets_bound || any_twin_srv)
+      {
+         if (!refreshes.empty())
+         {
+            com_ptr<ID3D11VertexShader> scale_vs;
+            com_ptr<ID3D11PixelShader> scale_ps;
+            {
+               const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+               scale_vs = com_ptr<ID3D11VertexShader>(FindShader(device_data.native_vertex_shaders, CompileTimeStringHash("Scale VS")));
+               scale_ps = com_ptr<ID3D11PixelShader>(FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("Scale PS")));
+            }
+            DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
+            graphics_state.Cache(native_device_context, device_data.uav_max_count);
+            for (const auto& [original, twin_rtv] : refreshes)
+            {
+               D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
+               twin_rtv->GetDesc(&rtv_desc);
+               const CD3D11_SHADER_RESOURCE_VIEW_DESC srv_desc(D3D11_SRV_DIMENSION_TEXTURE2D, rtv_desc.Format);
+               com_ptr<ID3D11ShaderResourceView> original_srv;
+               if (scale_vs && scale_ps && SUCCEEDED(native_device->CreateShaderResourceView(original, &srv_desc, &original_srv)))
+               {
+                  DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), device_data.sampler_state_linear.get(), scale_vs.get(), scale_ps.get(), original_srv.get(), twin_rtv, output_size.x, output_size.y);
+                  ++g_frame_counters.scene_twin_refreshes;
+               }
+            }
+            graphics_state.Restore(native_device_context);
+         }
+         D3D11_VIEWPORT viewport = {};
+         UINT viewport_count = 1;
+         native_device_context->RSGetViewports(&viewport_count, &viewport);
+         D3D11_RECT scissor = {};
+         UINT scissor_count = 1;
+         native_device_context->RSGetScissorRects(&scissor_count, &scissor);
+         if (twin_targets_bound)
+         {
+            // Unbinds the engine's views first, so their twins' SRVs (none of a bound target) can't be bound as both
+            native_device_context->OMSetRenderTargetsAndUnorderedAccessViews(target_count, twin_targets, nullptr, 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
+            // The edges, rounded to whole pixels as Core does
+            const float scale_x = float(output_size.x) / float(render_size.x);
+            const float scale_y = float(output_size.y) / float(render_size.y);
+            const float left = std::round(viewport.TopLeftX * scale_x);
+            const float top = std::round(viewport.TopLeftY * scale_y);
+            const D3D11_VIEWPORT twin_viewport = {.TopLeftX = left, .TopLeftY = top, .Width = std::round((viewport.TopLeftX + viewport.Width) * scale_x) - left, .Height = std::round((viewport.TopLeftY + viewport.Height) * scale_y) - top, .MinDepth = viewport.MinDepth, .MaxDepth = viewport.MaxDepth};
+            native_device_context->RSSetViewports(1, &twin_viewport);
+            if (scissor_count != 0)
+            {
+               const D3D11_RECT twin_scissor = {.left = std::lround(scissor.left * scale_x), .top = std::lround(scissor.top * scale_y), .right = std::lround(scissor.right * scale_x), .bottom = std::lround(scissor.bottom * scale_y)};
+               native_device_context->RSSetScissorRects(1, &twin_scissor);
+            }
+         }
+         if (any_twin_srv)
+         {
+            native_device_context->PSSetShaderResources(0, srv_count, twin_srvs);
+         }
+         draw();
+         drawn = true;
+         ++g_frame_counters.scene_twin_draws;
+         for (ChromeEngineGameDeviceData::SceneTwin* const twin : written_twins)
+         {
+            if (twin != nullptr)
+            {
+               twin->written_frame = frame;
+            }
+         }
+         if (any_twin_srv)
+         {
+            native_device_context->PSSetShaderResources(0, srv_count, srvs);
+         }
+         if (twin_targets_bound)
+         {
+            native_device_context->OMSetRenderTargetsAndUnorderedAccessViews(target_count, targets, dsv.get(), 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
+            native_device_context->RSSetViewports(viewport_count, &viewport);
+            native_device_context->RSSetScissorRects(scissor_count, &scissor);
+         }
+      }
+      for (ID3D11ShaderResourceView* const srv : srvs)
+      {
+         if (srv != nullptr)
+         {
+            srv->Release();
+         }
+      }
       return drawn;
    }
 
@@ -3189,6 +4178,183 @@ public:
       };
 
       auto& game_device_data = GetGameDeviceData(device_data);
+      if (game_device_data.scene_mip_bias != 0.f && !is_custom_pass)
+      {
+         com_ptr<ID3D11DepthStencilView> dsv;
+         native_device_context->OMGetRenderTargets(0, nullptr, &dsv);
+         if (dsv.get() != game_device_data.last_dsv.get())
+         {
+            game_device_data.last_dsv = dsv;
+            game_device_data.last_dsv_is_scene = dsv && GetViewTextureSize(dsv.get()) == uint2{uint32_t(device_data.render_resolution.x), uint32_t(device_data.render_resolution.y)};
+         }
+         const bool scene = game_device_data.last_dsv_is_scene && !game_device_data.upscaled && !game_device_data.post_tonemap;
+         if (scene != game_device_data.scene_mip_bias_applied)
+         {
+            game_device_data.scene_mip_bias_applied = scene;
+            ++g_frame_counters.scene_mip_bias_switches;
+            // Swaps the bound samplers before this draw
+            SetTextureMipLodBias(native_device_context, device_data, (scene ? game_device_data.scene_mip_bias : 0.f), &cmd_list_data);
+         }
+      }
+      if (ResolutionPatch::state == ResolutionPatch::State::Patched)
+      {
+         // The tonemap's mirror and the chain from it at the output size whether the upscaler drew this frame or not (a frame without it
+         // would leave a render size mirror for the session): without one, the scaled viewports stretch the frame
+         cmd_list_data.force_scale = true;
+         // The engine draws onto the back buffer (the final copy, the HUD, the menus, Bink) with render size viewports and scissors, which
+         // Core scales only for its scaled mirrors
+         {
+            com_ptr<ID3D11RenderTargetView> rt0;
+            native_device_context->OMGetRenderTargets(1, &rt0, nullptr);
+            if (rt0.get() != game_device_data.last_rt0.get())
+            {
+               game_device_data.last_rt0 = rt0;
+               game_device_data.last_rt0_is_back_buffer = is_back_buffer_bound();
+            }
+         }
+         if (game_device_data.last_rt0_is_back_buffer)
+         {
+            const float scale_x = device_data.output_resolution.x / device_data.render_resolution.x;
+            const float scale_y = device_data.output_resolution.y / device_data.render_resolution.y;
+            D3D11_VIEWPORT viewport = {};
+            UINT viewport_count = 1;
+            native_device_context->RSGetViewports(&viewport_count, &viewport);
+            if (viewport.Width > 0.f && std::memcmp(&viewport, &game_device_data.back_buffer_viewport, sizeof(viewport)) != 0)
+            {
+               // The edges, rounded to whole pixels as Core does
+               const float left = std::round(viewport.TopLeftX * scale_x);
+               const float top = std::round(viewport.TopLeftY * scale_y);
+               viewport.Width = std::round((viewport.TopLeftX + viewport.Width) * scale_x) - left;
+               viewport.Height = std::round((viewport.TopLeftY + viewport.Height) * scale_y) - top;
+               viewport.TopLeftX = left;
+               viewport.TopLeftY = top;
+               native_device_context->RSSetViewports(1, &viewport);
+               game_device_data.back_buffer_viewport = viewport;
+               ++g_frame_counters.back_buffer_rect_scales;
+            }
+            D3D11_RECT scissor = {};
+            UINT scissor_count = 1;
+            native_device_context->RSGetScissorRects(&scissor_count, &scissor);
+            if (scissor.right > scissor.left && std::memcmp(&scissor, &game_device_data.back_buffer_scissor, sizeof(scissor)) != 0)
+            {
+               scissor = {.left = std::lround(scissor.left * scale_x), .top = std::lround(scissor.top * scale_y), .right = std::lround(scissor.right * scale_x), .bottom = std::lround(scissor.bottom * scale_y)};
+               native_device_context->RSSetScissorRects(1, &scissor);
+               game_device_data.back_buffer_scissor = scissor;
+               ++g_frame_counters.back_buffer_rect_scales;
+            }
+         }
+         // The engine binds the render size depth with the output size mirrors of the tonemap's chain after the tonemap (DI/DIR
+         // "_Z1_RGBA8_SRGB_A": post grade, film grain, scope, "lpp", UI scenes, blood, fades; DL "_CLR__STD_RENDER"). D3D11 requires
+         // equal sizes. A draw that tests neither depth nor stencil is drawn without the depth. One that does (DI's item highlights)
+         // is clipped to the depth's size: drawn at the render size into a cleared target, then stretched onto the mirror, the same
+         // result for an additive blend (the engine's ONE ADD destination); the others are only counted.
+         if (game_device_data.post_tonemap && !is_custom_pass && original_draw_dispatch_func != nullptr)
+         {
+            com_ptr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+            com_ptr<ID3D11DepthStencilView> dsv;
+            native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &rtvs[0], &dsv);
+            const uint2 render_size = {uint32_t(device_data.render_resolution.x), uint32_t(device_data.render_resolution.y)};
+            const uint2 output_size = {uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y)};
+            if (rtvs[0] && dsv && GetViewTextureSize(dsv.get()) == render_size && GetViewTextureSize(rtvs[0].get()) == output_size)
+            {
+               com_ptr<ID3D11DepthStencilState> depth_stencil_state;
+               UINT stencil_ref = 0;
+               native_device_context->OMGetDepthStencilState(&depth_stencil_state, &stencil_ref);
+               D3D11_DEPTH_STENCIL_DESC depth_stencil_desc = {.DepthEnable = TRUE}; // The default state when none is bound
+               if (depth_stencil_state)
+               {
+                  depth_stencil_state->GetDesc(&depth_stencil_desc);
+               }
+               if (!depth_stencil_desc.DepthEnable && !depth_stencil_desc.StencilEnable)
+               {
+                  ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+                  UINT target_count = 0;
+                  for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
+                  {
+                     targets[i] = rtvs[i].get();
+                     if (targets[i] != nullptr)
+                     {
+                        target_count = i + 1;
+                     }
+                  }
+                  ++g_frame_counters.depth_pass_unbound;
+                  native_device_context->OMSetRenderTargetsAndUnorderedAccessViews(target_count, targets, nullptr, 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
+                  (*original_draw_dispatch_func)();
+                  native_device_context->OMSetRenderTargetsAndUnorderedAccessViews(target_count, targets, dsv.get(), 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
+                  return DrawOrDispatchOverrideType::Replaced;
+               }
+               const D3D11_RENDER_TARGET_BLEND_DESC blend = GetRT0Blend(native_device_context);
+               const bool additive = blend.BlendEnable && blend.DestBlend == D3D11_BLEND_ONE && blend.BlendOp == D3D11_BLEND_OP_ADD && blend.DestBlendAlpha == D3D11_BLEND_ONE && blend.BlendOpAlpha == D3D11_BLEND_OP_ADD;
+               com_ptr<ID3D11VertexShader> scale_vs;
+               com_ptr<ID3D11PixelShader> scale_ps;
+               {
+                  const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+                  scale_vs = com_ptr<ID3D11VertexShader>(FindShader(device_data.native_vertex_shaders, CompileTimeStringHash("Scale VS")));
+                  scale_ps = com_ptr<ID3D11PixelShader>(FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("Scale PS")));
+               }
+               if (additive && !game_device_data.additive_blend)
+               {
+                  D3D11_BLEND_DESC desc = {};
+                  desc.RenderTarget[0] = {.BlendEnable = TRUE, .SrcBlend = D3D11_BLEND_ONE, .DestBlend = D3D11_BLEND_ONE, .BlendOp = D3D11_BLEND_OP_ADD, .SrcBlendAlpha = D3D11_BLEND_ZERO, .DestBlendAlpha = D3D11_BLEND_ONE, .BlendOpAlpha = D3D11_BLEND_OP_ADD, .RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL};
+                  native_device->CreateBlendState(&desc, &game_device_data.additive_blend);
+               }
+               const bool supported = additive && !rtvs[1] && scale_vs && scale_ps && game_device_data.additive_blend &&
+                                      EnsureTextureViews(native_device, render_size, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, &game_device_data.depth_pass_target);
+               if (supported)
+               {
+                  ++g_frame_counters.depth_pass_draws;
+                  DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
+                  graphics_state.Cache(native_device_context, device_data.uav_max_count);
+                  // The viewport and scissor at the render size: Core scaled them for the mirror (edges past the render size)
+                  D3D11_VIEWPORT viewport = {};
+                  UINT viewport_count = 1;
+                  native_device_context->RSGetViewports(&viewport_count, &viewport);
+                  D3D11_RECT scissor = {};
+                  UINT scissor_count = 1;
+                  native_device_context->RSGetScissorRects(&scissor_count, &scissor);
+                  if (viewport.TopLeftX + viewport.Width > device_data.render_resolution.x || viewport.TopLeftY + viewport.Height > device_data.render_resolution.y)
+                  {
+                     const float scale_x = device_data.render_resolution.x / device_data.output_resolution.x;
+                     const float scale_y = device_data.render_resolution.y / device_data.output_resolution.y;
+                     viewport = {.TopLeftX = std::round(viewport.TopLeftX * scale_x), .TopLeftY = std::round(viewport.TopLeftY * scale_y), .Width = std::round(viewport.Width * scale_x), .Height = std::round(viewport.Height * scale_y), .MinDepth = viewport.MinDepth, .MaxDepth = viewport.MaxDepth};
+                     scissor = {.left = std::lround(scissor.left * scale_x), .top = std::lround(scissor.top * scale_y), .right = std::lround(scissor.right * scale_x), .bottom = std::lround(scissor.bottom * scale_y)};
+                     native_device_context->RSSetViewports(1, &viewport);
+                     native_device_context->RSSetScissorRects(1, &scissor);
+                  }
+                  constexpr FLOAT clear_color[4] = {};
+                  native_device_context->ClearRenderTargetView(game_device_data.depth_pass_target.rtv.get(), clear_color);
+                  ID3D11RenderTargetView* const target = game_device_data.depth_pass_target.rtv.get();
+                  native_device_context->OMSetRenderTargets(1, &target, dsv.get());
+                  (*original_draw_dispatch_func)();
+                  DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), game_device_data.additive_blend.get(), device_data.sampler_state_linear.get(), scale_vs.get(), scale_ps.get(), game_device_data.depth_pass_target.srv.get(), rtvs[0].get(), output_size.x, output_size.y);
+                  graphics_state.Restore(native_device_context);
+                  return DrawOrDispatchOverrideType::Replaced;
+               }
+               ++g_frame_counters.depth_pass_unsupported;
+            }
+         }
+      }
+      // DL's NVIDIA shadows under the jitter: the full screen quad shifted by it ("shader_hashes_nvidia_shadow"). Below half a pixel it still
+      // covers every pixel center.
+      if (original_shader_hashes.Contains(shader_hashes_nvidia_shadow))
+      {
+         if (!g_nvidia_shadow_jitter_fix || original_draw_dispatch_func == nullptr || (game_device_data.jitter[0] == 0.f && game_device_data.jitter[1] == 0.f))
+            return DrawOrDispatchOverrideType::None;
+         D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+         UINT viewport_count = ARRAYSIZE(viewports);
+         native_device_context->RSGetViewports(&viewport_count, viewports);
+         // The scene's (the render size): the pass the jitter applies to
+         if (viewport_count == 0 || viewports[0].Width != device_data.render_resolution.x || viewports[0].Height != device_data.render_resolution.y)
+            return DrawOrDispatchOverrideType::None;
+         D3D11_VIEWPORT shifted = viewports[0];
+         shifted.TopLeftX += game_device_data.jitter[0];
+         shifted.TopLeftY += game_device_data.jitter[1];
+         native_device_context->RSSetViewports(1, &shifted);
+         (*original_draw_dispatch_func)();
+         native_device_context->RSSetViewports(viewport_count, viewports);
+         ++g_frame_counters.nvidia_shadow_shifts;
+         return DrawOrDispatchOverrideType::Replaced;
+      }
       // XeGTAO replaces the blur Y dispatch, which writes the HBAO chain's only output. While it does, the passes before it are skipped.
       if (original_shader_hashes.Contains(shader_hashes_hbao_skipped))
       {
@@ -3462,6 +4628,10 @@ public:
          game_device_data.camera_motion_ready = mv_rtv != nullptr && copy_constants(2, std::addressof(game_device_data.camera_view_copy)) && copy_constants(0, std::addressof(game_device_data.camera_motion_copy));
          if (!has_projection)
             return DrawOrDispatchOverrideType::None;
+         // The jitter this frame's scene was drawn with: clip xy += (c30.z, c31.z) * z, w = -z. The engine builds a frame's view before the
+         // previous present writes the jitter table, so the scene runs one jitter behind the table (measured live): the upscaler and the
+         // NVIDIA shadows take this one.
+         game_device_data.jitter = {-projection[2] * device_data.render_resolution.x * 0.5f, projection[6] * device_data.render_resolution.y * 0.5f};
          const SR::ViewProjectionCamera camera = SR::GetViewProjectionCamera(projection.data(), /*row_vectors*/ false);
          // Reversed Z (device depth 1 at near, 0 at far), which Core's near/far don't handle; infinite far: near x 1e6 like Core's
          const double near_plane = camera.depth_b / (1.0 - camera.depth_a);
@@ -3508,9 +4678,13 @@ public:
       if (original_shader_hashes.Contains(SHADER_HASH_TONEMAP, reshade::api::shader_stage::pixel))
       {
          ++g_frame_counters.tonemap_draws;
+         game_device_data.post_tonemap = true;
          device_data.has_drawn_main_post_processing = true;
          game_device_data.scene_srv.reset();
          native_device_context->PSGetShaderResources(0, 1, &game_device_data.scene_srv);
+         // The last pass reading the scene twins
+         const bool scene_twins = game_device_data.scene_twins_active;
+         game_device_data.scene_twins_active = false;
          if (original_draw_dispatch_func == nullptr)
             return DrawOrDispatchOverrideType::None;
          const auto draw_tonemap = [&]()
@@ -3521,7 +4695,10 @@ public:
                SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData);
                updated_cbuffers = true;
             }
-            (*original_draw_dispatch_func)();
+            if (!scene_twins || !DrawWithSceneTwins(native_device, native_device_context, device_data, &game_device_data, *original_draw_dispatch_func, false))
+            {
+               (*original_draw_dispatch_func)();
+            }
          };
          // "upscaled": already, before the scene's post passes
          bool drawn = false;
@@ -3544,6 +4721,53 @@ public:
                drawn = true;
             }
          }
+         if (scene_twins && !drawn)
+         {
+            draw_tonemap();
+            drawn = true;
+         }
+         // The twins written this frame, scaled back into the engine's textures: the readers after the tonemap and the next frame's
+         // (DL's "rfr_last") find what vanilla leaves there
+         if (scene_twins)
+         {
+            com_ptr<ID3D11VertexShader> scale_vs;
+            com_ptr<ID3D11PixelShader> scale_ps;
+            {
+               const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+               scale_vs = com_ptr<ID3D11VertexShader>(FindShader(device_data.native_vertex_shaders, CompileTimeStringHash("Scale VS")));
+               scale_ps = com_ptr<ID3D11PixelShader>(FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("Scale PS")));
+            }
+            DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
+            graphics_state.Cache(native_device_context, device_data.uav_max_count);
+            const uint32_t frame = cb_luma_global_settings.FrameIndex;
+            const uint2 render_size = game_device_data.scene_twins_render_size;
+            for (const auto& [view, twin_view] : game_device_data.scene_twin_views)
+            {
+               com_ptr<ID3D11RenderTargetView> original_rtv;
+               if (!scale_vs || !scale_ps || FAILED(twin_view.original->QueryInterface(&original_rtv)))
+                  continue;
+               com_ptr<ID3D11Resource> resource;
+               original_rtv->GetResource(&resource);
+               const auto it = game_device_data.scene_twins.find(resource.get());
+               if (it == game_device_data.scene_twins.end() || it->second.written_frame != frame || it->second.copied_back_frame == frame)
+                  continue;
+               ChromeEngineGameDeviceData::SceneTwin& twin = it->second;
+               if (!twin.twin_srv)
+               {
+                  D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
+                  original_rtv->GetDesc(&rtv_desc);
+                  const CD3D11_SHADER_RESOURCE_VIEW_DESC srv_desc(D3D11_SRV_DIMENSION_TEXTURE2D, rtv_desc.Format);
+                  native_device->CreateShaderResourceView(twin.twin.get(), &srv_desc, &twin.twin_srv);
+               }
+               if (twin.twin_srv)
+               {
+                  DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), device_data.sampler_state_linear.get(), scale_vs.get(), scale_ps.get(), twin.twin_srv.get(), original_rtv.get(), render_size.x, render_size.y);
+                  twin.copied_back_frame = frame;
+                  ++g_frame_counters.scene_twin_copies_back;
+               }
+            }
+            graphics_state.Restore(native_device_context);
+         }
          // Luma's SMAA (never with an upscaler), or RCAS on the upscaler's output
          const bool smaa = game_device_data.smaa_active && !game_device_data.upscaled;
          if (!smaa && !(g_sr_active && g_rcas_sharpness > 0.f))
@@ -3561,6 +4785,12 @@ public:
          graphics_state.Restore(native_device_context);
          return DrawOrDispatchOverrideType::Replaced;
       }
+      if (original_shader_hashes.Contains(SHADER_HASH_NVDOF_FIRST, reshade::api::shader_stage::pixel))
+      {
+         game_device_data.nvdof_frame = cb_luma_global_settings.FrameIndex;
+      }
+      if (game_device_data.scene_twins_active && !is_custom_pass && original_draw_dispatch_func != nullptr && DrawWithSceneTwins(native_device, native_device_context, device_data, &game_device_data, *original_draw_dispatch_func, original_shader_hashes.Contains(SHADER_HASH_PREVIOUS_BLEND, reshade::api::shader_stage::pixel)))
+         return DrawOrDispatchOverrideType::Replaced;
       if (original_shader_hashes.Contains(SHADER_HASH_EXPOSURE_AVERAGE, reshade::api::shader_stage::pixel))
       {
          game_device_data.previous_exposure_srv.reset();
@@ -3575,10 +4805,35 @@ public:
             return DrawOrDispatchOverrideType::None;
          com_ptr<ID3D11Resource> scene_resource;
          game_device_data.scene_srv->GetResource(&scene_resource);
-         if (!ViewIsOn(game_device_data.scene_rtv.get(), scene_resource.get()))
+         // Under the render scale, the upscaler's output goes into the scene's output size twin, from which the passes up to the tonemap
+         // draw ("DrawWithSceneTwins")
+         ChromeEngineGameDeviceData::SceneTwin* scene_twin = nullptr;
+         if (const std::optional<ResolutionPatch::SizeMap> map = ResolutionPatch::GetSizeMap())
+         {
+            if (game_device_data.nvdof_frame == cb_luma_global_settings.FrameIndex - 1)
+            {
+               ++g_frame_counters.scene_twin_nvdof_waits;
+               return DrawOrDispatchOverrideType::None;
+            }
+            const uint2 render_size = {map->render_width, map->render_height};
+            const uint2 output_size = {map->output_width, map->output_height};
+            if (game_device_data.scene_twins_render_size != render_size || game_device_data.scene_twins_output_size != output_size)
+            {
+               game_device_data.ReleaseSceneTwins();
+               game_device_data.scene_twins_render_size = render_size;
+               game_device_data.scene_twins_output_size = output_size;
+            }
+            if (GetViewTextureSize(game_device_data.scene_srv.get()) != render_size)
+               return DrawOrDispatchOverrideType::None;
+            scene_twin = FindOrCreateSceneTwin(native_device, &game_device_data, scene_resource.get());
+            if (scene_twin == nullptr)
+               return DrawOrDispatchOverrideType::None;
+         }
+         ID3D11Resource* const scene_target = (scene_twin != nullptr ? static_cast<ID3D11Resource*>(scene_twin->twin.get()) : scene_resource.get());
+         if (!ViewIsOn(game_device_data.scene_rtv.get(), scene_target))
          {
             game_device_data.scene_rtv.reset();
-            if (FAILED(native_device->CreateRenderTargetView(scene_resource.get(), nullptr, &game_device_data.scene_rtv)))
+            if (FAILED(native_device->CreateRenderTargetView(scene_target, nullptr, &game_device_data.scene_rtv)))
                return DrawOrDispatchOverrideType::None;
          }
          com_ptr<ID3D11VertexShader> copy_vs;
@@ -3600,6 +4855,14 @@ public:
          const uint2 size = GetViewTextureSize(game_device_data.scene_rtv.get());
          DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs.get(), copy_ps.get(), game_device_data.sr_output_srv.get(), game_device_data.scene_rtv.get(), size.x, size.y);
          graphics_state.Restore(native_device_context);
+         if (scene_twin == nullptr)
+            return DrawOrDispatchOverrideType::None;
+         scene_twin->written_frame = cb_luma_global_settings.FrameIndex;
+         game_device_data.scene_twin = scene_twin->twin;
+         game_device_data.scene_twins_active = true;
+         game_device_data.scene_twins_frame = cb_luma_global_settings.FrameIndex;
+         if (original_draw_dispatch_func != nullptr && DrawWithSceneTwins(native_device, native_device_context, device_data, &game_device_data, *original_draw_dispatch_func, original_shader_hashes.Contains(SHADER_HASH_PREVIOUS_BLEND, reshade::api::shader_stage::pixel)))
+            return DrawOrDispatchOverrideType::Replaced;
          return DrawOrDispatchOverrideType::None;
       }
       if (original_shader_hashes.Contains(shader_hashes_camera_motion_ps) && original_draw_dispatch_func != nullptr && game_device_data.camera_motion_ready)
@@ -3726,6 +4989,12 @@ public:
          g_frames_without_post_process += (g_frame_counters.post_process_draws == 0 ? 1 : 0);
          g_frames_without_final_copy += ((g_frame_counters.final_copies + g_frame_counters.final_copies_windowed) == 0 ? 1 : 0);
       }
+      SyncRenderResolution(device_data);
+      GetGameDeviceData(device_data).last_rt0.reset();
+      GetGameDeviceData(device_data).last_rt0_is_back_buffer = false;
+      GetGameDeviceData(device_data).last_dsv.reset();
+      GetGameDeviceData(device_data).last_dsv_is_scene = false;
+      g_frame_counters.scene_twins = uint32_t(GetGameDeviceData(device_data).scene_twins.size());
       g_last_frame_counters = g_frame_counters;
       g_frame_counters = {};
       g_last_frame_counters.rigid_vm_hook_calls = g_engine_thread_counters.rigid_vm_hook_calls.exchange(0, std::memory_order_relaxed);
@@ -3789,6 +5058,14 @@ public:
       game_device_data.camera_vert_fov = 0.f;
       game_device_data.upscaled = false;
       game_device_data.smaa_drawn = false;
+      game_device_data.post_tonemap = false;
+      // A frame without the tonemap leaves them active
+      game_device_data.scene_twins_active = false;
+      // The engine's textures they hold go with the render scale, or once unused for a while (the upscaler at the tonemap, menus)
+      if (!game_device_data.scene_twins.empty() && (!ResolutionPatch::GetSizeMap() || cb_luma_global_settings.FrameIndex - game_device_data.scene_twins_frame > IDLE_RELEASE_FRAMES))
+      {
+         game_device_data.ReleaseSceneTwins();
+      }
       // The upscaler's history restarts after any frame the upscaler didn't draw (menus, loading, just picked); the selection is fixed
       // here for the next frame, whose view setup reads the jitter table written now
       g_sr_active = LatchSRFrame(device_data);
@@ -3825,22 +5102,27 @@ public:
          }
          JitterTable::Write(game_device_data.jitter);
          MenuOptionAA::Force();
-         mip_lod_bias = SR::GetMipLODBias(device_data.sr_type, device_data.output_resolution.y, device_data.output_resolution.y);
+         mip_lod_bias = SR::GetMipLODBias(device_data.sr_type, device_data.render_resolution.y, device_data.output_resolution.y);
       }
       else if (game_device_data.smaa_active)
       {
          // T2x: the two phase jitter (see "SMAAT2xFrames::JitterShift"); 1x and T2x's first frame: none
          const float shift = (game_device_data.t2x_phase >= 0 ? SMAAT2xFrames::JitterShift(game_device_data.t2x_phase) : 0.f);
-         JitterTable::Write({shift, shift});
+         game_device_data.jitter = {shift, shift};
+         JitterTable::Write(game_device_data.jitter);
          MenuOptionAA::Force();
       }
       else
       {
+         // The engine's own two jitters, left to it
+         game_device_data.jitter = {};
          JitterTable::Restore();
          MenuOptionAA::Restore();
       }
-      // Core biases the upgraded samplers at their next bind
-      SetTextureMipLodBias(nullptr, device_data, mip_lod_bias);
+      // The scene's draws apply it ("scene_mip_bias"); the frame starts with the game's mips
+      game_device_data.scene_mip_bias = mip_lod_bias;
+      game_device_data.scene_mip_bias_applied = false;
+      SetTextureMipLodBias(nullptr, device_data, 0.f);
       // None picked: Core freed its upscaler output, our view of it goes too (recreated when an upscaler is picked again)
       if (device_data.sr_type == SR::Type::None && device_data.release_sr_resources.exchange(false))
       {
@@ -3925,10 +5207,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       if (exe.find("riptide") != std::string::npos)
       {
          g_game_name = "Dead Island Riptide Definitive Edition";
+         g_settings_folder = L"DeadIslandRiptideDE";
       }
       else if (exe.find("dyinglight") != std::string::npos)
       {
          g_game_name = "Dying Light";
+         g_settings_folder = L"DyingLight";
          g_gtao_final_value_power = 0.9f;
          g_gtvbao_final_value_power = 0.45f;
       }
@@ -3963,9 +5247,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       auto_texture_format_upgrade_shader_hashes[SHADER_HASH_SMAA_EDGE_DETECTION] = {};
       auto_texture_format_upgrade_shader_hashes[SHADER_HASH_SMAA_BLEND_WEIGHT] = {};
 
-      // 16x anisotropy plus Core's mip bias offset: 0 without an upscaler, set at present with one
+      // 16x anisotropy plus Core's mip bias offset: 0 without an upscaler, else on the scene's draws ("scene_mip_bias").
+      // "force_upgrade_linear_samplers": many materials read one or two of their textures with MIN_MAG_MIP_LINEAR samplers (DL G-buffer
+      // 0x0AF35588 t1, 0x66A09F3D t2), which Core otherwise leaves without the bias (MIP-1, MIP-2).
       enable_samplers_upgrade = true;
       samplers_upgrade_mode = 4;
+      force_upgrade_linear_samplers = true;
 
       for (const uint32_t hash : SHADER_HASHES_POST_PROCESS)
       {
@@ -3985,6 +5272,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
    else if (ul_reason_for_call == DLL_PROCESS_DETACH)
    {
       GammaRampPatch::Uninstall();
+      ResolutionPatch::Uninstall();
       JitterTable::Restore();
       // No "MenuOptionAA::Restore": it calls the game's option setter, game code unsafe to run under the loader lock at exit. Present
       // already restores the option whenever the upscaler and Luma SMAA turn off.
@@ -4000,6 +5288,20 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
    if (CoreMain(hModule, ul_reason_for_call, lpReserved) && ul_reason_for_call == DLL_PROCESS_ATTACH)
    {
       ChromeEngineGame::RegisterEvents();
+#if DEVELOPMENT
+      // ReShade loads the add-ons at the engine's first device (its adapter enumeration), before the engine reads video.scr for the
+      // window (both logs, 2026-12-11): the patch must be in by then, so not at "OnCreateDevice". The exe imports the engine module.
+      reshade::get_config_value(nullptr, NAME, "RenderScale", g_render_scale);
+      SelectEngineBuild();
+      ResolutionPatch::Install(g_settings_folder);
+      // The tonemap's mirror at the output size, and the chain from it (_A, _PRV_A, render sized like the engine's targets), with the
+      // viewports and scissors of their draws: everything from the tonemap on draws at the output size
+      if (ResolutionPatch::state == ResolutionPatch::State::Patched)
+      {
+         auto_texture_format_upgrade_shader_hashes[SHADER_HASH_TONEMAP].scale = true;
+         texture_format_upgrades_2d_size_filters |= (uint32_t)TextureFormatUpgrades2DSizeFilters::RenderResolution;
+      }
+#endif
    }
 
    return TRUE;

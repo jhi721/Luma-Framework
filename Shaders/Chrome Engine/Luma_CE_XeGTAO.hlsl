@@ -10,6 +10,10 @@
 //   match. Null (not captured this frame) loads 0, and XeGTAO derives the normal from depth there.
 // - Noise: frozen at 0 without an upscaler (the game has no TAA of its own once Luma's SR is off: a moving pattern would boil); with DLSS/FSR/
 //   XeSS/Luma TAA it cycles frame % 64 and the AO history ("temporal_pass_cs") runs between the main pass and the denoise.
+// - Half resolution ("CE_GTAO_HALF_RES", XeGTAO only: GT-VBAO stays at full resolution as in SR4, MELE and TW2): the main pass reads
+//   the depth pyramid from mip 1 (the prefilter's weighted 2x2 average, so the upscaler's jitter doesn't flip a texel between thin
+//   geometry and what's behind it, AO-SR-1) and "upsample_pass_cs" brings its AO back to full resolution for the history and the
+//   denoise, which stay at full resolution.
 
 #include "Includes/Common.hlsl"
 
@@ -36,12 +40,25 @@ cbuffer PerViewConstants : register(b2)
 // The world radius covers at most this share of the screen height, so a narrow FOV (aiming, zoom) can't blow it up (The Witcher 2)
 #define MAX_SCREEN_RADIUS_FRACTION     0.2
 
-#define XE_GTAO_PIXEL_SIZE_FROM_SOURCE 1 // 1 / AO resolution from tex0 (every pass's tex0 has the scene's size)
+#define XE_GTAO_PIXEL_SIZE_FROM_SOURCE 1 // 1 / AO resolution from tex0 (the scene's size, half of it in the half resolution main pass)
+
+// The full resolution depth pyramid (all mips): the half resolution main pass's scene size, and the upsample's depths
+Texture2D<float> full_depth_mips : register(t2);
 
 // view.xy = (px * c9.xy + c9.zw) * z with px the integer pixel (the game's convention, possibly half a pixel off the pixel center),
-// so over XeGTAO's pixel center uv = (px + 0.5) / size: (uv * size * c9.xy + c9.zw - 0.5 * c9.xy) * z. c9 carries the SR jitter, as
-// the depth does.
-#define NDC_TO_VIEW_MUL                             (cb2[9].xy / VIEWPORT_PIXEL_SIZE)
+// so over XeGTAO's pixel center uv = (px + 0.5) / size: (uv * size * c9.xy + c9.zw - 0.5 * c9.xy) * z, with size the scene's (c9.xy
+// is per full resolution pixel; a half resolution texel's uv is its 2x2 block's center). c9 carries the SR jitter, as the depth does.
+#if CE_GTAO_HALF_RES
+float2 CE_SceneSize()
+{
+   float2 size;
+   full_depth_mips.GetDimensions(size.x, size.y);
+   return size;
+}
+#define NDC_TO_VIEW_MUL (cb2[9].xy * CE_SceneSize())
+#else
+#define NDC_TO_VIEW_MUL (cb2[9].xy / VIEWPORT_PIXEL_SIZE)
+#endif
 #define NDC_TO_VIEW_ADD                             (cb2[9].zw - 0.5 * cb2[9].xy)
 
 #define XE_GTAO_MAIN_PASS_EFFECT_RADIUS(viewspaceZ) min(XeGTAO_EffectRadius(), MAX_SCREEN_RADIUS_FRACTION / VIEWPORT_PIXEL_SIZE.y * (viewspaceZ) * abs(NDC_TO_VIEW_MUL_X_PIXEL_SIZE.x))
@@ -73,8 +90,19 @@ Texture2D<float4> normals : register(t1); // the G-buffer's RT2 (main.cpp), or n
 // A written normal never encodes to 0 ((-1, -1, -1) isn't unit length): 0 stays 0, "missing"
 float3 XeGTAO_LoadViewspaceNormal(uint2 pixCoord)
 {
+#if CE_GTAO_HALF_RES
+   // The written normals of the texel's 2x2 block, averaged as its depth is
+   float3 sum = 0.0;
+   [unroll] for (uint i = 0; i < 4; i++)
+   {
+      const float3 encoded = normals.Load(int3(pixCoord * 2 + uint2(i & 1, i >> 1), 0)).xyz;
+      sum += any(encoded != 0.0) ? normalize(encoded * 2.0 - 1.0) : 0.0;
+   }
+   return any(sum != 0.0) ? normalize(sum) * float3(1.0, 1.0, -1.0) : 0.0;
+#else
    const float3 encoded = normals.Load(int3(pixCoord, 0)).xyz;
    return any(encoded != 0.0) ? normalize(encoded * 2.0 - 1.0) * float3(1.0, 1.0, -1.0) : 0.0;
+#endif
 }
 
 // GT-VBAO: Sunset Overdrive's settings (BL GOTY's / MELE's). 2 slices (1 under the AO history, main.cpp defines it), 8 steps, a 0.2
@@ -104,3 +132,43 @@ float CE_PreviousViewZ(uint2 pixel, float view_z)
 #define XE_GTAO_TEMPORAL_PREVIOUS_VIEW_Z(pixel, size, view_z) CE_PreviousViewZ(pixel, view_z)
 #define XE_GTAO_TEMPORAL_MOTION_TO_PIXELS(motion, size)       (-(motion) * (size))
 #include "../Includes/XeGTAOTemporal.hlsl"
+
+// The half resolution main pass's (AO, edges) (tex0) to full resolution (u0, the working texture the history and the denoise read).
+// Each pixel blends the 4 half resolution texels around it bilinearly, each also weighted by how close its depth (mip 1, the one the
+// main pass ran on) is to the pixel's (mip 0), so the AO doesn't bleed across depth edges (bilateral upsampling, as AMD's CACAO).
+// The edges are recomputed at full resolution from mip 0, for the denoise.
+[numthreads(XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y, 1)] void upsample_pass_cs(uint2 dtid : SV_DispatchThreadID) {
+   uint2 size;
+   full_depth_mips.GetDimensions(size.x, size.y);
+   if (any(dtid >= size))
+      return;
+   uint2 half_size;
+   tex0.GetDimensions(half_size.x, half_size.y);
+   const int2 max_pixel = int2(size) - 1;
+   const float view_z = full_depth_mips.Load(int3(dtid, 0));
+
+   // A mip 1 texel covers pixels 2t and 2t + 1: its center is at pixel 2t + 0.5
+   const float2 half_position = dtid * 0.5 - 0.25;
+   const int2 base = int2(floor(half_position));
+   const float2 f = half_position - base;
+   float ao_sum = 0.0;
+   float weight_sum = 0.0;
+   [unroll] for (uint i = 0; i < 4; i++)
+   {
+      const int2 tap = clamp(base + int2(i & 1, i >> 1), 0, int2(half_size) - 1);
+      const float2 bilinear = float2(((i & 1) ? f.x : (1.0 - f.x)), ((i >> 1) ? f.y : (1.0 - f.y)));
+      const float tap_z = full_depth_mips.Load(int3(tap, 1));
+      // Relative, so it holds at any distance; a texel of the same surface outweighs one across an edge by orders of magnitude, and
+      // without one the closest depth wins
+      const float weight = bilinear.x * bilinear.y * rcp(1e-3 + abs(tap_z - view_z) / view_z);
+      ao_sum += tex0.Load(int3(tap, 0)).x * weight;
+      weight_sum += weight;
+   }
+
+   const float left_z = full_depth_mips.Load(int3(clamp(int2(dtid) + int2(-1, 0), 0, max_pixel), 0));
+   const float right_z = full_depth_mips.Load(int3(clamp(int2(dtid) + int2(1, 0), 0, max_pixel), 0));
+   const float top_z = full_depth_mips.Load(int3(clamp(int2(dtid) + int2(0, -1), 0, max_pixel), 0));
+   const float bottom_z = full_depth_mips.Load(int3(clamp(int2(dtid) + int2(0, 1), 0, max_pixel), 0));
+   const float edges = XeGTAO_PackEdges(XeGTAO_CalculateEdges(view_z, left_z, right_z, top_z, bottom_z));
+   ao_term_and_edges[dtid] = float2(ao_sum / max(weight_sum, 1e-12), edges);
+}
