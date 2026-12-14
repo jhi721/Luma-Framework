@@ -11,6 +11,7 @@
 // clang-format off
 #include "Includes/Common.hlsl"
 #include "../Includes/Reinhard.hlsl" // Reinhard::ReinhardPiecewise
+#include "../Includes/LUT1DDequantize.hlsl" // SampleLUT1DLinear
 // clang-format on
 
 // clang-format off
@@ -85,6 +86,10 @@ SamplerState s_overlay_sampler : register(OVERLAY_S);
 #if CURVES
 Texture2D<float4> s_crv : register(CURVES_T); // CURVES 256x1 per-channel LUT (curves.mat)
 SamplerState s_crv_sampler : register(CURVES_S);
+#if TONEMAP_TYPE >= 1
+// CURVES dequantized into float (Luma_CE_Curves.hlsl), or CURVES itself when that didn't run (main.cpp "DequantizeCurves")
+Texture2D<float4> s_crv_dequantized : register(t8);
+#endif
 #endif
 
 // The engine packs only the parameters a permutation uses: scalars first, then vectors in block order
@@ -164,13 +169,23 @@ void main(float4 v0 : SV_POSITION0, float4 aberration_uv : TEXCOORD0, float4 vig
 
 #if CURVES
    // Per-channel curve LUT indexed in gamma 2.2 (texel centers: 255/256 scale, 0.5/256 offset), decoded back. The coordinate stays
-   // in the LUT (vanilla's color was already clamped here).
-   float3 curve_uv = pow(saturate(color.rgb), 1 / 2.2) * (255.0 / 256.0) + (0.5 / 256.0);
+   // in the LUT (vanilla's color was already clamped here). The curves are the scene grade curves.mat blends from the engine's curve
+   // sets (drawn every frame while f_pp_curves is on): Color Grading Intensity fades them out (as RenoDX's DL "Scene Grading"), the other
+   // grade steps stay.
    float3 curve;
+#if TONEMAP_TYPE >= 1
+   // HDR shows the 8 bit steps of the stored curve and of the filter's weights as bands: the dequantized copy, with float weights
+   const float3 curve_coordinate = pow(saturate(color.rgb), 1 / 2.2);
+   curve.r = SampleLUT1DLinear(s_crv_dequantized, curve_coordinate.r, 0);
+   curve.g = SampleLUT1DLinear(s_crv_dequantized, curve_coordinate.g, 1);
+   curve.b = SampleLUT1DLinear(s_crv_dequantized, curve_coordinate.b, 2);
+#else
+   float3 curve_uv = pow(saturate(color.rgb), 1 / 2.2) * (255.0 / 256.0) + (0.5 / 256.0);
    curve.r = s_crv.Sample(s_crv_sampler, curve_uv.r).x;
    curve.g = s_crv.Sample(s_crv_sampler, curve_uv.g).y;
    curve.b = s_crv.Sample(s_crv_sampler, curve_uv.b).z;
-   color.rgb = pow(abs(curve), 2.2);
+#endif
+   color.rgb = lerp(color.rgb, pow(abs(curve), 2.2), LumaSettings.GameSettings.ColorGradingIntensity);
 #endif
 
 #if LEVELS

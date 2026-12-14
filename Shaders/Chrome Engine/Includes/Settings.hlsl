@@ -20,4 +20,18 @@
 #define SCENE_SPECULAR_MAX 10.0
 #endif
 
+// RenoDX's Neutwo (tonemap/neutwo.hlsl, Carlos Lopez, MIT): p x / sqrt(x^2 + p^2), a roll-off toward the peak p, near identity well
+// below it. The HDR roll-offs ported from RenoDX's Dying Light mod (lens flares, exposure metering) use it.
+float Neutwo(float x, float peak)
+{
+   return peak * x * rsqrt(mad(x, x, peak * peak));
+}
+
+// Scales the color by the Neutwo roll-off of its BT.709 relative luminance (linear input), RenoDX's "neutwo::BT709()"
+float3 NeutwoBT709(float3 color, float peak)
+{
+   const float luminance = GetLuminance(color, CS_BT709);
+   return luminance != 0.0 ? (color * (Neutwo(luminance, peak) / luminance)) : color;
+}
+
 #endif // SRC_GAME_SETTINGS_HLSL

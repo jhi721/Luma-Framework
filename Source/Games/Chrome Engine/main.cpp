@@ -54,6 +54,8 @@ namespace
 {
    const char* g_game_name = "Dead Island Definitive Edition"; // From the executable name
    const wchar_t* g_settings_folder = L"DeadIslandDE";         // The game's folder in Documents (out\settings\video.scr)
+   // Dying Light's own shaders (sky_clouds.mat, SkyClouds_0x975AA892) carry its sky settings
+   bool g_dying_light = false;
 
    constexpr uint32_t SHADER_HASH_TONEMAP = 0xA6EC1DEC;
    // copy.mat AND copy_srgb.mat: the exclusive fullscreen final copy, the SMAA T2x history copy and many other copies share it
@@ -174,6 +176,8 @@ namespace
    constexpr uint32_t SHADER_HASH_REACTIVE_MASKS = CompileTimeStringHash("CE Reactive Masks CS");
    constexpr uint32_t SHADER_HASH_REACTIVE_CONSTANT = CompileTimeStringHash("CE Reactive Constant PS");
    constexpr uint32_t SHADER_HASH_SCENE_WRITE_BACK = CompileTimeStringHash("CE Scene Write Back PS");
+   // Luma_CE_Curves.hlsl
+   constexpr uint32_t SHADER_HASH_CURVES_DEQUANTIZE = CompileTimeStringHash("CE Curves Dequantize CS");
    // Luma_CE_SMAA.hlsl, and SMAA T2x's own passes ("SMAA_T2X" in Luma_SMAA_impl.hlsl; the edge detection and the VS are 1x's)
    constexpr uint32_t SHADER_HASH_SMAA_PREDICATION = CompileTimeStringHash("CE SMAA Predication CS");
    constexpr uint32_t SHADER_HASH_SMAA_GAMMA_SNAPSHOT = CompileTimeStringHash("CE SMAA Gamma Snapshot PS");
@@ -248,6 +252,7 @@ namespace
    bool g_morph_prev_enable = true;           // Off: the morph builds get no previous weights (no blend shape motion), for A/B
    bool g_rigid_world_prev_enable = true;     // Off: the rigid world items get no previous world (no motion of their own), for A/B
    bool g_nvidia_shadow_jitter_fix = true;    // Off: DL's NVIDIA shadows drawn unshifted ("shader_hashes_nvidia_shadow"), for A/B
+   bool g_curves_dequantize = true;           // Off: the HDR post process reads CURVES as stored ("DequantizeCurves"), for A/B
    // "BoneHistoryPatch": the frames a skeleton may go without a commit and keep its previous pose (longer: none for a frame)
    int g_bone_history_max_gap = 8;
 #else
@@ -259,6 +264,7 @@ namespace
    constexpr bool g_sr_before_post = true;
    constexpr bool g_morph_prev_enable = true;
    constexpr bool g_rigid_world_prev_enable = true;
+   constexpr bool g_curves_dequantize = true;
    constexpr bool g_nvidia_shadow_jitter_fix = true;
    constexpr int g_bone_history_max_gap = 8;
 #endif
@@ -342,6 +348,7 @@ namespace
       uint32_t gtao_half_res_runs = 0;
       uint32_t gtao_normals_missing = 0;
       uint32_t gtao_native_skips = 0;
+      uint32_t curves_dequantizations = 0; // "DequantizeCurves" runs
    };
    FrameCounters g_frame_counters;
    FrameCounters g_last_frame_counters;
@@ -525,6 +532,11 @@ namespace
       SMAAT2xFrames t2x_frames;
       // The frame of the last run, for "IDLE_RELEASE_FRAMES"
       uint32_t smaa_frame = 0;
+
+      // The HDR post process's scene grade curves, dequantized ("DequantizeCurves", 256 x 1 R16G16B16A16_FLOAT), and the frame of the
+      // last run, for "IDLE_RELEASE_FRAMES"
+      TextureViews dequantized_curves;
+      uint32_t curves_frame = 0;
 
       // XeGTAO scratch at the AO target's size: the R32F view depth pyramid (XE_GTAO_DEPTH_MIP_LEVELS) with a view from mip 1 and the
       // half resolution main pass's R8G8 AO + edges at mip 1's size, the R8G8 AO + edges ping-pong, the R16G16_FLOAT (AO, view Z)
@@ -2981,9 +2993,17 @@ public:
          {"video_autohdr_enable", &cb_luma_global_settings.GameSettings.VideoAutoHDREnable, 0.f, 1.f},
          {"video_autohdr_boost", &cb_luma_global_settings.GameSettings.VideoAutoHDRBoost, 0.f, 1.f},
          {"film_grain_intensity", &cb_luma_global_settings.GameSettings.FilmGrainIntensity, 0.f, 1.f},
-         {"chromatic_aberration_intensity", &cb_luma_global_settings.GameSettings.ChromaticAberrationIntensity, 0.f, 2.f}});
+         {"chromatic_aberration_intensity", &cb_luma_global_settings.GameSettings.ChromaticAberrationIntensity, 0.f, 2.f},
+         {"bloom_intensity", &cb_luma_global_settings.GameSettings.BloomIntensity, 0.f, 2.f},
+         {"sun_flare_intensity", &cb_luma_global_settings.GameSettings.SunFlareIntensity, 0.f, 2.f},
+         {"lens_flare_intensity", &cb_luma_global_settings.GameSettings.LensFlareIntensity, 0.f, 2.f},
+         {"auto_exposure_clamp", &cb_luma_global_settings.GameSettings.AutoExposureClamp, 0.f, 1.f},
+         {"improved_sun", &cb_luma_global_settings.GameSettings.ImprovedSun, 0.f, 1.f},
+         {"boost_sky", &cb_luma_global_settings.GameSettings.BoostSky, 0.f, 1.f},
+         {"color_grading_intensity", &cb_luma_global_settings.GameSettings.ColorGradingIntensity, 0.f, 1.f}});
       Mcp::RegisterCounters({{"ce.tonemap_draws", &g_last_frame_counters.tonemap_draws},
          {"ce.post_process_draws", &g_last_frame_counters.post_process_draws},
+         {"ce.curves_dequantizations", &g_last_frame_counters.curves_dequantizations},
          {"ce.final_copies", &g_last_frame_counters.final_copies},
          {"ce.final_copies_windowed", &g_last_frame_counters.final_copies_windowed},
          {"ce.final_copy_fp16_sources", &g_last_frame_counters.final_copy_fp16_sources},
@@ -3041,6 +3061,11 @@ public:
       Mcp::RegisterShaderTags("camera_mv", std::array<uint32_t, 1>{SHADER_HASH_CAMERA_MOTION_VECTORS});
       Mcp::RegisterShaderTags("poster_decal", std::array<uint32_t, 1>{SHADER_HASH_POSTER_DECAL});
       Mcp::RegisterShaderTags("reactive", SHADER_HASHES_REACTIVE);
+      // File replacements carrying the glow, flare, exposure and sky settings: glow_extract (DI/DIR, DL), sun_flares,
+      // glow_lens_flares_0..7, glow_lens_flares_add, avg, DL's sky_clouds
+      Mcp::RegisterShaderTags("glow", std::array<uint32_t, 5>{0x852EAC13, 0x9648C271, 0x3F53E66E, 0x57F9AF2E, 0x7B8A6DC4});
+      Mcp::RegisterShaderTags("exposure_average", std::array<uint32_t, 1>{SHADER_HASH_EXPOSURE_AVERAGE});
+      Mcp::RegisterShaderTags("sky", std::array<uint32_t, 1>{0x975AA892});
       // 2: the reactive mask, 3: the transparency & composition mask (red)
       Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
       Mcp::RegisterCounters({{"ce.reactive_draws", &g_last_frame_counters.reactive_draws}, { "ce.camera_motion_draws",
@@ -3048,8 +3073,8 @@ public:
       Mcp::RegisterShaderTags("scene_post_first", SHADER_HASHES_SCENE_POST_FIRST);
       Mcp::RegisterToggles({{"sr_before_post", &g_sr_before_post}, { "morph_prev_enable",
                                &g_morph_prev_enable }});
-      Mcp::RegisterToggles({{ "nvidia_shadow_jitter_fix",
-         &g_nvidia_shadow_jitter_fix }});
+      Mcp::RegisterToggles({{"nvidia_shadow_jitter_fix", &g_nvidia_shadow_jitter_fix}, { "curves_dequantize",
+                               &g_curves_dequantize }});
       Mcp::RegisterCounters({{"ce.morph_hook_state", &MorphHook::state.value}, {"ce.morph_hook_calls", &g_last_frame_counters.morph_hook_calls}, {"ce.morph_previous_builds", &g_last_frame_counters.morph_previous_builds},
          { "ce.morph_union_overflows",
             &g_last_frame_counters.morph_union_overflows }});
@@ -3066,7 +3091,7 @@ public:
       Mcp::RegisterToggles({{ "rigid_vm_prev_enable",
          &g_rigid_vm_prev_enable }});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("sr.exposure", sr_exposure.texture), MCP_GAME_TEXTURE("sr.reactive", reactive_mask.texture), MCP_GAME_TEXTURE("sr.transparency", transparency_mask.texture),
-         MCP_GAME_TEXTURE("sr.draws_mask", draws_mask.texture), MCP_GAME_TEXTURE("ce.scene_twin", scene_twin)});
+         MCP_GAME_TEXTURE("sr.draws_mask", draws_mask.texture), MCP_GAME_TEXTURE("ce.scene_twin", scene_twin), MCP_GAME_TEXTURE("ce.dequantized_curves", dequantized_curves.texture)});
       Mcp::RegisterInts({{"bone_history_max_gap", &g_bone_history_max_gap, 1, 64}});
       Mcp::RegisterCounters({{"ce.bone_history_state", &BoneHistoryPatch::state.value}, {"ce.bone_history_commits", &g_last_frame_counters.bone_history_commits},
          {"ce.bone_history_repeat_commits", &g_last_frame_counters.bone_history_repeat_commits}, { "ce.bone_history_gap_commits",
@@ -3141,6 +3166,7 @@ public:
       native_shaders_definitions.emplace(SHADER_HASH_SMAA_T2X_RESOLVE,
          ShaderDefinition{.file_name = "Luma_SMAA_impl", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "smaa_resolve_ps", .defines_data = {{"SMAA_T2X", "1"}}});
       native_shaders_definitions.emplace(SHADER_HASH_REACTIVE_CONSTANT, ShaderDefinition{.file_name = "Luma_CE_SRInputs", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "reactive_constant_ps"});
+      native_shaders_definitions.emplace(SHADER_HASH_CURVES_DEQUANTIZE, ShaderDefinition{.file_name = "Luma_CE_Curves", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "dequantize_cs"});
       native_shaders_definitions.emplace(SHADER_HASH_SCENE_WRITE_BACK, ShaderDefinition{.file_name = "Luma_CE_SRInputs", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "scene_write_back_ps"});
       native_shaders_definitions.emplace(SHADER_HASH_GTAO_PREFILTER, ShaderDefinition{.file_name = "Luma_CE_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "prefilter_depths16x16_cs"});
       native_shaders_definitions.emplace(SHADER_HASH_GTAO_MAIN, ShaderDefinition{.file_name = "Luma_CE_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "main_pass_cs"});
@@ -3182,6 +3208,15 @@ public:
       default_luma_global_game_settings.VideoAutoHDRBoost = cb_luma_global_settings.GameSettings.VideoAutoHDRBoost = 0.5f;
       default_luma_global_game_settings.FilmGrainIntensity = cb_luma_global_settings.GameSettings.FilmGrainIntensity = 1.f;
       default_luma_global_game_settings.ChromaticAberrationIntensity = cb_luma_global_settings.GameSettings.ChromaticAberrationIntensity = 1.f;
+      default_luma_global_game_settings.BloomIntensity = cb_luma_global_settings.GameSettings.BloomIntensity = 1.f;
+      default_luma_global_game_settings.SunFlareIntensity = cb_luma_global_settings.GameSettings.SunFlareIntensity = 1.f;
+      default_luma_global_game_settings.LensFlareIntensity = cb_luma_global_settings.GameSettings.LensFlareIntensity = 1.f;
+      // On: Luma's HDR lighting is what makes small highlights darken the auto exposure
+      default_luma_global_game_settings.AutoExposureClamp = cb_luma_global_settings.GameSettings.AutoExposureClamp = 1.f;
+      // On: a fix (the vanilla disc sits off its star and flares); Boost Sky is a look change, off
+      default_luma_global_game_settings.ImprovedSun = cb_luma_global_settings.GameSettings.ImprovedSun = 1.f;
+      default_luma_global_game_settings.BoostSky = cb_luma_global_settings.GameSettings.BoostSky = 0.f;
+      default_luma_global_game_settings.ColorGradingIntensity = cb_luma_global_settings.GameSettings.ColorGradingIntensity = 1.f;
    }
 
    void LoadConfigs() override
@@ -3204,6 +3239,13 @@ public:
       reshade::get_config_value(nullptr, NAME, "VideoAutoHDRBoost", game_settings.VideoAutoHDRBoost);
       reshade::get_config_value(nullptr, NAME, "FilmGrainIntensity", game_settings.FilmGrainIntensity);
       reshade::get_config_value(nullptr, NAME, "ChromaticAberrationIntensity", game_settings.ChromaticAberrationIntensity);
+      reshade::get_config_value(nullptr, NAME, "BloomIntensity", game_settings.BloomIntensity);
+      reshade::get_config_value(nullptr, NAME, "SunFlareIntensity", game_settings.SunFlareIntensity);
+      reshade::get_config_value(nullptr, NAME, "LensFlareIntensity", game_settings.LensFlareIntensity);
+      reshade::get_config_value(nullptr, NAME, "AutoExposureClamp", game_settings.AutoExposureClamp);
+      reshade::get_config_value(nullptr, NAME, "ImprovedSun", game_settings.ImprovedSun);
+      reshade::get_config_value(nullptr, NAME, "BoostSky", game_settings.BoostSky);
+      reshade::get_config_value(nullptr, NAME, "ColorGradingIntensity", game_settings.ColorGradingIntensity);
    }
 
    void DrawImGuiSettings(DeviceData& device_data) override
@@ -3247,6 +3289,14 @@ public:
 
       DrawSettingSlider("Highlights Desaturation", "HighlightsDesaturation", &game_settings.HighlightsDesaturation, default_luma_global_game_settings.HighlightsDesaturation, 0.f, 1.f, "How far the brightest sources fade to neutral white, HDR only (0 = keep color at any brightness).");
 
+      DrawSettingSlider("Color Grading Intensity", "ColorGradingIntensity", &game_settings.ColorGradingIntensity, default_luma_global_game_settings.ColorGradingIntensity, 0.f, 1.f, "Strength of the game's own color grading (1 = vanilla, 0 = neutral).");
+
+      DrawSettingCheckbox("Auto Exposure Clamp", "AutoExposureClamp", &game_settings.AutoExposureClamp, default_luma_global_game_settings.AutoExposureClamp, "Keeps small, very bright highlights from darkening the whole picture, HDR only.");
+
+      ImGui::SeparatorText("Bloom");
+
+      DrawSettingSlider("Bloom Intensity", "BloomIntensity", &game_settings.BloomIntensity, default_luma_global_game_settings.BloomIntensity, 0.f, 2.f, "Bloom strength (1 = vanilla, 0 = none).");
+
       ImGui::SeparatorText("Ambient Occlusion");
       DrawSettingCheckbox("XeGTAO Enable", "XeGTAOEnable", &g_gtao_enable, true, "Replaces the game's HBAO with XeGTAO (cleaner, more accurate ambient occlusion; requires Ambient Occlusion on and, in Dying Light, NVIDIA HBAO+ off in the game's settings).");
       DrawSettingCheckbox("GT-VBAO Enable", "GTVBAOEnable", &g_gtvbao_enable, false, "Replaces XeGTAO's occlusion with GT-VBAO (less dark halo around thin objects). Needs XeGTAO Enable.", !g_gtao_enable, false);
@@ -3288,6 +3338,17 @@ public:
       DrawSettingSlider("Film Grain Intensity", "FilmGrainIntensity", &game_settings.FilmGrainIntensity, default_luma_global_game_settings.FilmGrainIntensity, 0.f, 1.f, "Scales the game's film grain (1 = vanilla, 0 = off).");
 
       DrawSettingSlider("Chromatic Aberration Intensity", "ChromaticAberrationIntensity", &game_settings.ChromaticAberrationIntensity, default_luma_global_game_settings.ChromaticAberrationIntensity, 0.f, 2.f, "Scales the game's color fringing toward the screen edges (1 = vanilla, 0 = none).");
+
+      DrawSettingSlider("Lens Flare Intensity", "LensFlareIntensity", &game_settings.LensFlareIntensity, default_luma_global_game_settings.LensFlareIntensity, 0.f, 2.f, "Lens-flare / glare strength (1 = vanilla, 0 = off).");
+
+      // Acts only while the game's Sun Flare option is on
+      DrawSettingSlider("Sun Flare Intensity", "SunFlareIntensity", &game_settings.SunFlareIntensity, default_luma_global_game_settings.SunFlareIntensity, 0.f, 2.f, "Strength of the flares around the sun (1 = vanilla, 0 = off).");
+
+      if (g_dying_light)
+      {
+         DrawSettingCheckbox("Improved Sun", "ImprovedSun", &game_settings.ImprovedSun, default_luma_global_game_settings.ImprovedSun, "A larger, brighter sun with a soft edge, centered on its glare and flares.");
+         DrawSettingCheckbox("Boost Sky", "BoostSky", &game_settings.BoostSky, default_luma_global_game_settings.BoostSky, "A brighter, more colorful sky.");
+      }
 
       DrawSettingCheckbox("Video AutoHDR", "VideoAutoHDREnable", &game_settings.VideoAutoHDREnable, default_luma_global_game_settings.VideoAutoHDREnable, "Adds HDR highlights to pre-rendered videos (HDR only).");
 
@@ -3342,6 +3403,11 @@ public:
       if (ImGui::IsItemHovered())
       {
          ImGui::SetTooltip("Dying Light's NVIDIA shadows drawn shifted by the jitter, so their edges don't shimmer; off: as the game draws them. Not saved.");
+      }
+      ImGui::Checkbox("Dequantize Grade Curves", &g_curves_dequantize);
+      if (ImGui::IsItemHovered())
+      {
+         ImGui::SetTooltip("HDR reads the game's 8 bit grade curves smoothed within their rounding, so gradients don't band; off: as stored. Not saved.");
       }
       ImGui::Checkbox("Rigid View Model Previous World", &g_rigid_vm_prev_enable);
       if (ImGui::IsItemHovered())
@@ -3647,6 +3713,52 @@ public:
       ID3D11UnorderedAccessView* const null_uav = nullptr;
       native_device_context->CSSetUnorderedAccessViews(0, 1, &null_uav, nullptr);
       return true;
+   }
+
+   // The HDR post process's t8: CURVES (the 256 x 1 scene grade curves curves.mat 0x372BEBAB draws, 8 bit UNORM) dequantized into
+   // "dequantized_curves" (Luma_CE_Curves.hlsl), else CURVES itself (still read with float weights),
+   // else null: the variant has no curves. Its slot depends on the variant (PostProcess "CURVES_T", t1-t4): the bound 256 x 1 view.
+   static com_ptr<ID3D11ShaderResourceView> DequantizeCurves(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data)
+   {
+      com_ptr<ID3D11ShaderResourceView> srvs[4];
+      native_device_context->PSGetShaderResources(1, 4, &srvs[0]);
+      com_ptr<ID3D11ShaderResourceView> curves_srv;
+      for (const com_ptr<ID3D11ShaderResourceView>& srv : srvs)
+      {
+         const uint2 size = srv ? GetViewTextureSize(srv.get()) : uint2{};
+         if (size.x == 256 && size.y == 1)
+         {
+            curves_srv = srv;
+            break;
+         }
+      }
+      if (!curves_srv)
+         return {};
+      // The cells are 1/255 wide only in the stored UNORM values: an sRGB view would decode them first
+      D3D11_SHADER_RESOURCE_VIEW_DESC curves_desc;
+      curves_srv->GetDesc(&curves_desc);
+      const bool is_unorm8 = curves_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || curves_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || curves_desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM;
+      if (!g_curves_dequantize || !is_unorm8)
+         return curves_srv;
+
+      auto& game_device_data = GetGameDeviceData(device_data);
+      const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+      auto* const dequantize_cs = FindShader(device_data.native_compute_shaders, SHADER_HASH_CURVES_DEQUANTIZE);
+      if (!dequantize_cs || !EnsureTextureViews(native_device, uint2{256, 1}, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, &game_device_data.dequantized_curves))
+         return curves_srv;
+      // Drawn every frame (f_pp_curves blends its curve sets), so dequantized per post process draw: one 256 thread group
+      DrawStateStack<DrawStateStackType::Compute> compute_state;
+      compute_state.Cache(native_device_context, device_data.uav_max_count);
+      ID3D11ShaderResourceView* const source = curves_srv.get();
+      ID3D11UnorderedAccessView* const uav = game_device_data.dequantized_curves.uav.get();
+      native_device_context->CSSetShaderResources(0, 1, &source);
+      native_device_context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+      native_device_context->CSSetShader(dequantize_cs, nullptr, 0);
+      native_device_context->Dispatch(1, 1, 1);
+      compute_state.Restore(native_device_context);
+      ++g_frame_counters.curves_dequantizations;
+      game_device_data.curves_frame = cb_luma_global_settings.FrameIndex;
+      return game_device_data.dequantized_curves.srv;
    }
 
    // FSR's, XeSS's and Luma TAA's masks from the draws mask (Luma_CE_SRInputs.hlsl "masks_cs"), at the tonemap. False if they weren't
@@ -4921,7 +5033,20 @@ public:
       if (original_shader_hashes.Contains(shader_hashes_post_process))
       {
          ++g_frame_counters.post_process_draws;
-         return DrawOrDispatchOverrideType::None;
+         if (GetShaderDefineCompiledNumericalValue(char_ptr_crc32("TONEMAP_TYPE")) < 1)
+            return DrawOrDispatchOverrideType::None;
+         const com_ptr<ID3D11ShaderResourceView> curves_srv = DequantizeCurves(native_device, native_device_context, device_data);
+         if (!curves_srv)
+            return DrawOrDispatchOverrideType::None;
+         ID3D11ShaderResourceView* const curves = curves_srv.get();
+         native_device_context->PSSetShaderResources(8, 1, &curves);
+         if (original_draw_dispatch_func == nullptr)
+            return DrawOrDispatchOverrideType::None;
+         (*original_draw_dispatch_func)();
+         // Next frame's dequantization writes it as a UAV
+         ID3D11ShaderResourceView* const null_srv = nullptr;
+         native_device_context->PSSetShaderResources(8, 1, &null_srv);
+         return DrawOrDispatchOverrideType::Replaced;
       }
       if (std::ranges::contains(SHADER_HASHES_BINK, original_shader_hashes.pixel_shaders[0]))
       {
@@ -5080,6 +5205,10 @@ public:
          game_device_data.t2x_frames.Release();
          game_device_data.motion_vectors_srv.reset();
       }
+      if (game_device_data.dequantized_curves.texture && cb_luma_global_settings.FrameIndex - game_device_data.curves_frame > IDLE_RELEASE_FRAMES)
+      {
+         game_device_data.dequantized_curves = {};
+      }
       // The SMAA chain's textures go once it hasn't run for a while (an upscaler, SMAA off, menus)
       if (game_device_data.smaa_gamma_input.texture && cb_luma_global_settings.FrameIndex - game_device_data.smaa_frame > IDLE_RELEASE_FRAMES)
       {
@@ -5213,6 +5342,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       {
          g_game_name = "Dying Light";
          g_settings_folder = L"DyingLight";
+         g_dying_light = true;
          g_gtao_final_value_power = 0.9f;
          g_gtvbao_final_value_power = 0.45f;
       }
