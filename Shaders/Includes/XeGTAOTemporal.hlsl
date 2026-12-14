@@ -81,23 +81,30 @@ RWTexture2D<float2> history_output : register(u1);
       weight_sum += weight;
    }
 
-   float ao = current.x;
-   if (weight_sum > 0.25)
+   // The 3x3 range clamps the history. Where the history covers the pixel only in part (rejected taps: thin geometry under the jitter,
+   // a disocclusion), the edge-aware cross average (the center and its 4 neighbors on the same surface, from XeGTAO's packed edges)
+   // stands in for the missing share, so those pixels don't show one frame's raw noise.
+   const float4 edges_lrtb = XeGTAO_UnpackEdges(current.y);
+   float neighborhood_min = current.x, neighborhood_max = current.x;
+   float cross_sum = current.x, cross_weight = 1.0;
+   [unroll] for (int y = -1; y <= 1; y++)
    {
-      float neighborhood_min = current.x, neighborhood_max = current.x;
-      [unroll] for (int y = -1; y <= 1; y++)
+      [unroll] for (int x = -1; x <= 1; x++)
       {
-         [unroll] for (int x = -1; x <= 1; x++)
-         {
-            if (x == 0 && y == 0)
-               continue;
-            const float neighbor = tex0.Load(int3(clamp(int2(dtid) + int2(x, y), 0, int2(size) - 1), 0)).x;
-            neighborhood_min = min(neighborhood_min, neighbor);
-            neighborhood_max = max(neighborhood_max, neighbor);
-         }
+         if (x == 0 && y == 0)
+            continue;
+         const float neighbor = tex0.Load(int3(clamp(int2(dtid) + int2(x, y), 0, int2(size) - 1), 0)).x;
+         neighborhood_min = min(neighborhood_min, neighbor);
+         neighborhood_max = max(neighborhood_max, neighbor);
+         const float edge = (y == 0) ? ((x < 0) ? edges_lrtb.x : edges_lrtb.y) : ((x == 0) ? ((y < 0) ? edges_lrtb.z : edges_lrtb.w) : 0.0);
+         cross_sum += neighbor * edge;
+         cross_weight += edge;
       }
-      ao = lerp(current.x, clamp(history_ao / weight_sum, neighborhood_min, neighborhood_max), HistoryWeightRT);
    }
+   // The bilinear weights sum to 1 when every tap holds this surface
+   const float coverage = saturate(weight_sum);
+   const float fresh = lerp(cross_sum / cross_weight, current.x, coverage);
+   const float ao = ((weight_sum > 0.0) ? lerp(fresh, clamp(history_ao / weight_sum, neighborhood_min, neighborhood_max), HistoryWeightRT * coverage) : fresh);
    ao_term_and_edges[dtid] = float2(ao, current.y);
    history_output[dtid] = float2(ao, view_z);
 }
