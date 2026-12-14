@@ -87,32 +87,18 @@ namespace InternalResolution
       std::span<const System::BytePattern> signature;
       size_t call_offset;
    };
-   // RE0 calls to the scene size getter that divide table A by it (mirror 0x636ECF / 0x636FA7, movie background UVs 0x6407EB..0x640A37):
-   // they keep the vanilla size, so region / target stays the vanilla ratio
+   // RE0 mirror calls to the scene size getter that divide table A by it (0x636ECF / 0x636FA7): they keep the vanilla size, so region / target
+   // stays the vanilla ratio. The movie backgrounds' calls (0x6407EB..0x640A37) keep the scaled size: their movie is drawn with UVs = the
+   // scaled scene region / the movie size, so the target / table A scale they read it back with has to grow with it.
    constexpr std::array<System::BytePattern, 21> RE0_MIRROR_WIDTH_SIGNATURE = {
       0xFF, 0x74, 0x24, 0x30, 0xE8, System::ANY, System::ANY, System::ANY, System::ANY, 0xF3, 0x0F, 0x10, 0x05, System::ANY, System::ANY, System::ANY, System::ANY,
       0xF3, 0x0F, 0x5E, 0x00};
    constexpr std::array<System::BytePattern, 22> RE0_MIRROR_HEIGHT_SIGNATURE = {
       0xFF, 0x74, 0x24, 0x30, 0xE8, System::ANY, System::ANY, System::ANY, System::ANY, 0xF3, 0x0F, 0x10, 0x05, System::ANY, System::ANY, System::ANY, System::ANY,
       0xF3, 0x0F, 0x5E, 0x40, 0x04};
-   constexpr std::array<System::BytePattern, 30> RE0_MOVIE_1_SIGNATURE = {
-      0x56, 0xE8, System::ANY, System::ANY, System::ANY, System::ANY, 0xFF, 0xB4, 0x24, 0xA8, 0x00, 0x00, 0x00, 0x8B, 0x8C, 0x24, 0xA4, 0x00, 0x00, 0x00, 0xFF, 0xB4,
-      0x24, 0xA0, 0x00, 0x00, 0x00, 0x8B, 0xF0, 0xE8};
-   constexpr std::array<System::BytePattern, 32> RE0_MOVIE_2_SIGNATURE = {
-      0x8B, 0xCE, 0xE8, System::ANY, System::ANY, System::ANY, System::ANY, 0xFF, 0xB4, 0x24, 0xA8, 0x00, 0x00, 0x00, 0x8B, 0x8C, 0x24, 0xA4, 0x00, 0x00, 0x00, 0xFF,
-      0xB4, 0x24, 0xA0, 0x00, 0x00, 0x00, 0x8D, 0x70, 0x04, 0xE8};
-   constexpr std::array<System::BytePattern, 19> RE0_MOVIE_3_SIGNATURE = {
-      0x8B, 0xF0, 0xE8, System::ANY, System::ANY, System::ANY, System::ANY, 0xF3, 0x0F, 0x10, 0x06, 0xF3, 0x0F, 0x5E, 0x00, 0xF3, 0x0F, 0x10, 0x0D};
-   constexpr std::array<System::BytePattern, 24> RE0_MOVIE_4_SIGNATURE = {
-      0x8B, 0x8C, 0x24, 0xA4, 0x00, 0x00, 0x00, 0x8D, 0x70, 0x04, 0xE8, System::ANY, System::ANY, System::ANY, System::ANY, 0xF3, 0x0F, 0x10, 0x06, 0xF3, 0x0F, 0x5E,
-      0x40, 0x04};
-   constexpr std::array<CallSite, 6> RE0_RATIO_CALL_SITES = {{
+   constexpr std::array<CallSite, 2> RE0_RATIO_CALL_SITES = {{
       {RE0_MIRROR_WIDTH_SIGNATURE, 4},
       {RE0_MIRROR_HEIGHT_SIGNATURE, 4},
-      {RE0_MOVIE_1_SIGNATURE, 1},
-      {RE0_MOVIE_2_SIGNATURE, 2},
-      {RE0_MOVIE_3_SIGNATURE, 2},
-      {RE0_MOVIE_4_SIGNATURE, 10},
    }};
 
    // RE0 scene composite (0x63C927, in the background function 0x63B620): draws the camera target to the screen with UVs = vanilla pixels (table A,
