@@ -58,6 +58,8 @@ namespace
    // copy.mat AND copy_srgb.mat: the exclusive fullscreen final copy, the SMAA T2x history copy and many other copies share it
    constexpr uint32_t SHADER_HASH_COPY = 0x096C74CA;
    constexpr uint32_t SHADER_HASH_COPY_GAMMA_WINDOWED = 0x558540C8;
+   // game_saturation.mat (DL), between the post process and the final copy
+   constexpr uint32_t SHADER_HASH_GAME_SATURATION = 0x8194877A;
    // The Bink decode, then backyuv_bw.mat (Dying Light): the same decode, then the average of the R'G'B' channels (chosen by game state,
    // not by container)
    constexpr std::array<uint32_t, 2> SHADER_HASHES_BINK = {0x64AB7A2D, 0xAEDA956C};
@@ -2907,6 +2909,7 @@ public:
          {"boost_sky", &cb_luma_global_settings.GameSettings.BoostSky, 0.f, 1.f},
          {"color_grading_intensity", &cb_luma_global_settings.GameSettings.ColorGradingIntensity, 0.f, 1.f}});
       Mcp::RegisterShaderTags("post_process", SHADER_HASHES_POST_PROCESS);
+      Mcp::RegisterShaderTags("game_saturation", std::array<uint32_t, 1>{SHADER_HASH_GAME_SATURATION});
       Mcp::RegisterShaderTags("final_copy", std::array<uint32_t, 2>{SHADER_HASH_COPY, SHADER_HASH_COPY_GAMMA_WINDOWED});
       Mcp::RegisterShaderTags("tonemap", std::array<uint32_t, 1>{SHADER_HASH_TONEMAP});
       Mcp::RegisterShaderTags("video", SHADER_HASHES_BINK);
@@ -3063,11 +3066,13 @@ public:
       ImGui::BeginDisabled(!g_sr_active);
       DrawRenderScaleSlider(&g_render_scale, MIN_RENDER_SCALE, "The resolution the game renders at, upscaled by DLSS/FSR/XeSS or Luma TAA.\nApplies at the next game start, in Borderless or Windowed.");
       ImGui::EndDisabled();
+#if DEVELOPMENT || TEST
       if (const std::optional<ResolutionPatch::SizeMap> map = ResolutionPatch::GetSizeMap())
       {
          ImGui::Text("Rendering %ux%u, upscaled to %ux%u", map->render_width, map->render_height, map->output_width, map->output_height);
       }
-      else if (ResolutionPatch::state == ResolutionPatch::State::ExclusiveFullscreen)
+#endif
+      if (ResolutionPatch::state == ResolutionPatch::State::ExclusiveFullscreen)
       {
          ImGui::TextUnformatted("Full resolution (exclusive fullscreen)");
       }
@@ -3562,6 +3567,23 @@ public:
       compute_state.Restore(native_device_context);
       game_device_data.curves_frame = cb_luma_global_settings.FrameIndex;
       return game_device_data.dequantized_curves.srv;
+   }
+
+   // The HDR post process's draw with its curves at t8 ("DequantizeCurves"), without them under the vanilla tonemap
+   static void DrawPostProcess(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, const std::function<void()>& draw)
+   {
+      const com_ptr<ID3D11ShaderResourceView> curves_srv = (GetShaderDefineCompiledNumericalValue(char_ptr_crc32("TONEMAP_TYPE")) >= 1 ? DequantizeCurves(native_device, native_device_context, device_data) : nullptr);
+      if (!curves_srv)
+      {
+         draw();
+         return;
+      }
+      ID3D11ShaderResourceView* const curves = curves_srv.get();
+      native_device_context->PSSetShaderResources(8, 1, &curves);
+      draw();
+      // Next frame's dequantization writes it as a UAV
+      ID3D11ShaderResourceView* const null_srv = nullptr;
+      native_device_context->PSSetShaderResources(8, 1, &null_srv);
    }
 
    // FSR's, XeSS's and Luma TAA's masks from the draws mask (Luma_CE_SRInputs.hlsl "masks_cs"), at the tonemap. False if they weren't
@@ -4218,9 +4240,22 @@ public:
          // equal sizes. A draw that tests neither depth nor stencil is drawn without the depth. One that does (item highlights, DI's
          // fury glow, DL's lockpicking and x-ray bones) is clipped to the depth's size: drawn at the render size into a premultiplied
          // layer, then stretched onto the mirror.
-         // The replaced shaders' draws are their own handlers' below, but for the highlights' (only their VS is replaced)
-         if (render_size != output_size && original_draw_dispatch_func != nullptr && (!is_custom_pass || original_shader_hashes.Contains(SHADER_HASH_HIGHLIGHT_VS, reshade::api::shader_stage::vertex)))
+         // The replaced shaders' draws are their own handlers' below, but for the highlights' (only their VS is replaced), the post
+         // process' (drawn here with its handler's curves) and DL's saturation (no handler)
+         const bool is_post_process = original_shader_hashes.Contains(shader_hashes_post_process);
+         if (render_size != output_size && original_draw_dispatch_func != nullptr && (!is_custom_pass || is_post_process || original_shader_hashes.Contains(SHADER_HASH_GAME_SATURATION, reshade::api::shader_stage::pixel) || original_shader_hashes.Contains(SHADER_HASH_HIGHLIGHT_VS, reshade::api::shader_stage::vertex)))
          {
+            const auto draw = [&]()
+            {
+               if (is_post_process)
+               {
+                  DrawPostProcess(native_device, native_device_context, device_data, *original_draw_dispatch_func);
+               }
+               else
+               {
+                  (*original_draw_dispatch_func)();
+               }
+            };
             // Core's bind of the output size mirrors with the render size depth fails (D3D11 refuses unequal sizes), which leaves the
             // engine's render size targets bound, whose writes nothing reads: their mirrors instead.
             // Only the tonemap's chain has output size mirrors, so one marks the draw as post-tonemap too: DI records its highlights on
@@ -4278,7 +4313,7 @@ public:
                      native_device_context->RSSetScissorRects(1, &scaled_scissor);
                   }
                   native_device_context->OMSetRenderTargetsAndUnorderedAccessViews(target_count, targets, nullptr, 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
-                  (*original_draw_dispatch_func)();
+                  draw();
                   native_device_context->OMSetRenderTargetsAndUnorderedAccessViews(target_count, targets, dsv.get(), 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
                   if (scale_rects)
                   {
@@ -4408,7 +4443,7 @@ public:
                   ID3D11RenderTargetView* const target = layer_rtv.get();
                   native_device_context->OMSetRenderTargets(1, &target, dsv.get());
                   native_device_context->OMSetBlendState(layer_blend.get(), blend_factor, sample_mask);
-                  (*original_draw_dispatch_func)();
+                  draw();
                   DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), composite_blend.get(), device_data.sampler_state_linear.get(), scale_vs.get(), scale_ps.get(), layer_srv.get(), rtvs[0].get(), output_size.x, output_size.y);
                   graphics_state.Restore(native_device_context);
                   return DrawOrDispatchOverrideType::Replaced;
@@ -4966,19 +5001,9 @@ public:
       }
       if (original_shader_hashes.Contains(shader_hashes_post_process))
       {
-         if (GetShaderDefineCompiledNumericalValue(char_ptr_crc32("TONEMAP_TYPE")) < 1)
-            return DrawOrDispatchOverrideType::None;
-         const com_ptr<ID3D11ShaderResourceView> curves_srv = DequantizeCurves(native_device, native_device_context, device_data);
-         if (!curves_srv)
-            return DrawOrDispatchOverrideType::None;
-         ID3D11ShaderResourceView* const curves = curves_srv.get();
-         native_device_context->PSSetShaderResources(8, 1, &curves);
          if (original_draw_dispatch_func == nullptr)
             return DrawOrDispatchOverrideType::None;
-         (*original_draw_dispatch_func)();
-         // Next frame's dequantization writes it as a UAV
-         ID3D11ShaderResourceView* const null_srv = nullptr;
-         native_device_context->PSSetShaderResources(8, 1, &null_srv);
+         DrawPostProcess(native_device, native_device_context, device_data, *original_draw_dispatch_func);
          return DrawOrDispatchOverrideType::Replaced;
       }
       if (std::ranges::contains(SHADER_HASHES_BINK, original_shader_hashes.pixel_shaders[0]))
