@@ -33,7 +33,7 @@ float3 BoostSky(float3 color)
 
    float3 oklab = Oklab::linear_srgb_to_oklab(color);
    oklab.yz *= 1.0 - saturate(pow(luminance / 100.0, 1.0 - 0.25)); // Dechroma 0.25
-   oklab.yz *= 1.6;                                                // Saturation
+   oklab.yz *= 1.6;                                                // OKLab chroma (RenoDX's "saturation")
    color = Oklab::oklab_to_linear_srgb(oklab);
    return AP1_To_BT709(max(0.0, BT709_To_AP1(color)));
 }

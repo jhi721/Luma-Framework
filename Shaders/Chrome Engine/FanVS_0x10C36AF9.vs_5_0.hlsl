@@ -4,7 +4,6 @@
 // (kept per fan, by material and instance world; null when there is none yet) and the instance worlds (Includes/InstancePrevious.hlsl).
 // The block before the return writes uv(current) - uv(previous), both positions relative to the camera, and the camera pass adds
 // the camera motion.
-#include "Includes/CameraRelative.hlsl"
 #include "Includes/Common.hlsl"
 #include "Includes/InstancePrevious.hlsl"
 cbuffer cb2 : register(b2)
