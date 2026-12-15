@@ -3468,6 +3468,38 @@ namespace Mcp
 
       const std::unique_lock lock_reshade(s_mutex_reshade);
       auto& settings = cb_luma_global_settings;
+      // As the overlay's Display Mode, without turning the display's HDR on or saving the mode; the peak and paper white of the
+      // new mode load from the config as the overlay does
+      if (*name == "display_mode")
+      {
+         size_t index = std::size(display_mode_preset_strings);
+         for (size_t i = 0; i < std::size(display_mode_preset_strings); i++)
+         {
+            if (_stricmp(display_mode_preset_strings[i], value->c_str()) == 0)
+            {
+               index = i;
+            }
+         }
+         if (index == std::size(display_mode_preset_strings) && value->size() == 1 && (*value)[0] >= '0' && (*value)[0] <= '2')
+         {
+            index = size_t((*value)[0] - '0');
+         }
+         if (index >= std::size(display_mode_preset_strings))
+         {
+            job->error = "Unknown display mode, use SDR, HDR or SDR on HDR (or 0, 1, 2)";
+            return true;
+         }
+         const DisplayModeType display_mode = DisplayModeType(index);
+         if (display_mode != DisplayModeType::SDR && !hdr_enabled_display)
+         {
+            job->error = "The display's HDR is off: only SDR applies";
+            return true;
+         }
+         ChangeDisplayMode(device_data, display_mode, false, nullptr, nullptr, false);
+         job->result.Field("display_mode", display_mode_preset_strings[index]).Field("scene_peak_white", settings.ScenePeakWhite).Field("scene_paper_white", settings.ScenePaperWhite).Field("ui_paper_white", settings.UIPaperWhite);
+         job->result.Field("note", "Not saved to the config");
+         return true;
+      }
       float* target = nullptr;
       if (*name == "scene_peak_white")
          target = &settings.ScenePeakWhite;
@@ -3486,7 +3518,7 @@ namespace Mcp
       }
       if (!target)
       {
-         job->error = "Unknown setting, use scene_peak_white, scene_paper_white, ui_paper_white, dev:<index>, game:<index> or define:<NAME>";
+         job->error = "Unknown setting, use display_mode, scene_peak_white, scene_paper_white, ui_paper_white, dev:<index>, game:<index> or define:<NAME>";
          return true;
       }
       // "game:" slots can be uints, pass "as_uint=1" to write the raw bits

@@ -287,10 +287,11 @@ TOOLS = [
     tool("luma_get_settings", "Luma global settings (display mode, peak/paper white), the 10 dev settings with names/ranges, raw game settings slots, and shader defines."),
     tool(
         "luma_set_setting",
-        "Change a setting live (not saved to the config). name: scene_peak_white, scene_paper_white, ui_paper_white, dev:<index>, game:<index>, define:<NAME> "
-        "(defines need luma_reload_shaders).",
-        {"name": {"type": "string", "description": "scene_peak_white, scene_paper_white, ui_paper_white, dev:<index>, game:<index> or define:<NAME>"},
-         "value": {"type": "string", "description": "A number (or 0/1)"}, "as_uint": {"type": "boolean", "description": "For game:<index>, write the raw uint bits"}},
+        "Change a setting live (not saved to the config). name: display_mode (SDR, HDR, SDR on HDR; the HDR modes need the display's HDR on, "
+        "the mode's peak/paper white load as in the overlay), scene_peak_white, scene_paper_white, ui_paper_white, dev:<index>, game:<index>, "
+        "define:<NAME> (defines need luma_reload_shaders).",
+        {"name": {"type": "string", "description": "display_mode, scene_peak_white, scene_paper_white, ui_paper_white, dev:<index>, game:<index> or define:<NAME>"},
+         "value": {"type": "string", "description": "A number (or 0/1); display_mode: SDR, HDR, SDR on HDR (or 0, 1, 2)"}, "as_uint": {"type": "boolean", "description": "For game:<index>, write the raw uint bits"}},
         ["name", "value"], annotations=LIVE_WRITE,
     ),
 ]

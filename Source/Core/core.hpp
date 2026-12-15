@@ -3706,6 +3706,75 @@ namespace
       game->OnDisplayModeChanged();
    }
 
+   // Switches Luma's display mode (and the display's HDR when asked), loading or defaulting the peak and paper white of the new mode.
+   // "save_to_config" false leaves the saved mode as it is (the dev MCP's live switch).
+   void ChangeDisplayMode(DeviceData& device_data, DisplayModeType display_mode, bool enable_hdr_on_display = true, IDXGISwapChain3* swapchain = nullptr, reshade::api::effect_runtime* runtime = nullptr, bool save_to_config = true)
+   {
+      if (save_to_config)
+      {
+         reshade::set_config_value(runtime, NAME, "DisplayMode", int(display_mode));
+      }
+      cb_luma_global_settings.DisplayMode = display_mode;
+      OnDisplayModeChanged();
+      if (display_mode >= DisplayModeType::HDR)
+      {
+         if (enable_hdr_on_display)
+         {
+            Display::SetHDREnabled(game_window);
+            bool dummy_bool;
+            Display::IsHDRSupportedAndEnabled(game_window, dummy_bool, hdr_enabled_display, swapchain); // This should always succeed, so we don't fallback to SDR in case it didn't
+
+#if ENABLE_NVAPI
+            // Enable HDR10+ GAMING if supported, it generally makes Samsung displays more accurate, so there's no reason to not enable it really.
+            // For now we only do this if we are also enforcing HDR enabled on the display.
+            Display::NVAPI::SetDisplayOutputMode(game_window, NV_DISPLAY_OUTPUT_MODE_HDR10PLUS_GAMING, false, false);
+#endif
+         }
+         if (!reshade::get_config_value(runtime, NAME, "ScenePeakWhite", cb_luma_global_settings.ScenePeakWhite) || cb_luma_global_settings.ScenePeakWhite <= 0.f)
+         {
+            cb_luma_global_settings.ScenePeakWhite = device_data.default_user_peak_white;
+         }
+         if (use_os_reference_white_level)
+         {
+            float hdr_paper_white = 80.f;
+            if (Display::GetSDRWhiteLevel(game_window, hdr_paper_white))
+            {
+               cb_luma_global_settings.ScenePaperWhite = hdr_paper_white;
+               cb_luma_global_settings.UIPaperWhite = hdr_paper_white;
+            }
+            else
+            {
+               use_os_reference_white_level = false;
+            }
+         }
+         if (!use_os_reference_white_level)
+         {
+            if (!reshade::get_config_value(runtime, NAME, "ScenePaperWhite", cb_luma_global_settings.ScenePaperWhite))
+            {
+               cb_luma_global_settings.ScenePaperWhite = default_paper_white;
+            }
+            if (!reshade::get_config_value(runtime, NAME, "UIPaperWhite", cb_luma_global_settings.UIPaperWhite))
+            {
+               cb_luma_global_settings.UIPaperWhite = default_paper_white;
+            }
+         }
+         // Align all the parameters for the SDR on HDR mode (the game paper white can still be changed)
+         if (display_mode >= DisplayModeType::SDRInHDR)
+         {
+            // For now we don't default to 203 nits game paper white when changing to this mode
+            cb_luma_global_settings.UIPaperWhite = cb_luma_global_settings.ScenePaperWhite;
+            cb_luma_global_settings.ScenePeakWhite = cb_luma_global_settings.ScenePaperWhite; // No, we don't want "default_peak_white" here
+         }
+      }
+      else
+      {
+         cb_luma_global_settings.ScenePeakWhite = display_mode == DisplayModeType::SDR ? srgb_white_level : (display_mode >= DisplayModeType::SDRInHDR ? default_paper_white : default_peak_white);
+         cb_luma_global_settings.ScenePaperWhite = display_mode == DisplayModeType::SDR ? srgb_white_level : default_paper_white;
+         cb_luma_global_settings.UIPaperWhite = display_mode == DisplayModeType::SDR ? srgb_white_level : default_paper_white;
+      }
+      device_data.cb_luma_global_settings_dirty = true;
+   }
+
    // The API is fixed per build ("DX12"). Other devices are ignored, e.g. the D3D11 device ReShade creates over a D3D12 game's one for its 11on12 layer.
 #if DX12
    constexpr reshade::api::device_api supported_graphics_api = reshade::api::device_api::d3d12;
@@ -17267,72 +17336,6 @@ namespace
 
    // @see https://pthom.github.io/imgui_manual_online/manual/imgui_manual.html
    // This runs within the swapchain "Present()" function, and thus it's thread safe
-   // Switches Luma's display mode (and the display's HDR when asked), loading or defaulting the peak and paper white of the new mode
-   void ChangeDisplayMode(DeviceData& device_data, DisplayModeType display_mode, bool enable_hdr_on_display = true, IDXGISwapChain3* swapchain = nullptr, reshade::api::effect_runtime* runtime = nullptr)
-   {
-      int display_mode_i = int(display_mode);
-      reshade::set_config_value(runtime, NAME, "DisplayMode", display_mode_i);
-      cb_luma_global_settings.DisplayMode = display_mode;
-      OnDisplayModeChanged();
-      if (display_mode >= DisplayModeType::HDR)
-      {
-         if (enable_hdr_on_display)
-         {
-            Display::SetHDREnabled(game_window);
-            bool dummy_bool;
-            Display::IsHDRSupportedAndEnabled(game_window, dummy_bool, hdr_enabled_display, swapchain); // This should always succeed, so we don't fallback to SDR in case it didn't
-
-#if ENABLE_NVAPI
-            // Enable HDR10+ GAMING if supported, it generally makes Samsung displays more accurate, so there's no reason to not enable it really.
-            // For now we only do this if we are also enforcing HDR enabled on the display.
-            Display::NVAPI::SetDisplayOutputMode(game_window, NV_DISPLAY_OUTPUT_MODE_HDR10PLUS_GAMING, false, false);
-#endif
-         }
-         if (!reshade::get_config_value(runtime, NAME, "ScenePeakWhite", cb_luma_global_settings.ScenePeakWhite) || cb_luma_global_settings.ScenePeakWhite <= 0.f)
-         {
-            cb_luma_global_settings.ScenePeakWhite = device_data.default_user_peak_white;
-         }
-         if (use_os_reference_white_level)
-         {
-            float hdr_paper_white = 80.f;
-            if (Display::GetSDRWhiteLevel(game_window, hdr_paper_white))
-            {
-               cb_luma_global_settings.ScenePaperWhite = hdr_paper_white;
-               cb_luma_global_settings.UIPaperWhite = hdr_paper_white;
-            }
-            else
-            {
-               use_os_reference_white_level = false;
-            }
-         }
-         if (!use_os_reference_white_level)
-         {
-            if (!reshade::get_config_value(runtime, NAME, "ScenePaperWhite", cb_luma_global_settings.ScenePaperWhite))
-            {
-               cb_luma_global_settings.ScenePaperWhite = default_paper_white;
-            }
-            if (!reshade::get_config_value(runtime, NAME, "UIPaperWhite", cb_luma_global_settings.UIPaperWhite))
-            {
-               cb_luma_global_settings.UIPaperWhite = default_paper_white;
-            }
-         }
-         // Align all the parameters for the SDR on HDR mode (the game paper white can still be changed)
-         if (display_mode >= DisplayModeType::SDRInHDR)
-         {
-            // For now we don't default to 203 nits game paper white when changing to this mode
-            cb_luma_global_settings.UIPaperWhite = cb_luma_global_settings.ScenePaperWhite;
-            cb_luma_global_settings.ScenePeakWhite = cb_luma_global_settings.ScenePaperWhite; // No, we don't want "default_peak_white" here
-         }
-      }
-      else
-      {
-         cb_luma_global_settings.ScenePeakWhite = display_mode == DisplayModeType::SDR ? srgb_white_level : (display_mode >= DisplayModeType::SDRInHDR ? default_paper_white : default_peak_white);
-         cb_luma_global_settings.ScenePaperWhite = display_mode == DisplayModeType::SDR ? srgb_white_level : default_paper_white;
-         cb_luma_global_settings.UIPaperWhite = display_mode == DisplayModeType::SDR ? srgb_white_level : default_paper_white;
-      }
-      device_data.cb_luma_global_settings_dirty = true;
-   }
-
    void OnRegisterMainOverlay(reshade::api::effect_runtime* runtime)
    {
       SKIP_UNSUPPORTED_DEVICE_API(runtime->get_device()->get_api());
