@@ -5,32 +5,37 @@
 // The engine's hardware probe creates a D3D11 device before the D3D12 ones: skip it
 #define CHECK_GRAPHICS_API_COMPATIBILITY 1
 
-// SMAA replaces the game's FXAA (see "OnDrawOrDispatch()"), RCAS sharpens its output
+// SMAA replaces the game's FXAA (see "OnDrawOrDispatch()"), RCAS sharpens its output, SMAA T2x's or the upscaler's
 #define ENABLE_SMAA 1
 #define ENABLE_RCAS 1
 #define ENABLE_LUMA_TAA 1
-// SMAA's area texture without the U-shape smoothing (see Luma_SMAA_impl.hlsl)
+// SMAA's area texture without the U-shape smoothing (see "Luma_SMAA_impl.hlsl")
 #define SMAA_SMOOTH_U_SHAPES 0
 // Luma Bloom replaces the glow pyramid (see "DrawLumaBloom()")
 #define ENABLE_BLOOM 1
 
-// The patched prepass draws of the characters are re-issued natively (see "DrawObjectMotionVectors()"): Core keeps their arguments, and the vertex buffers they read
+// We re-issue the patched prepass draws natively (see "DrawObjectMotionVectors()"), so Core has to keep their arguments and vertex buffers
 #define ENABLE_DRAW_DISPATCH_DATA_CACHE 1
+
+// The materials (inline tonemap) are patched by a DXP recipe when their pipelines are created (see "PatchShaderRecipeSync()")
+#define LUMA_PATCH_RECIPE_SYNC 1
+#define LUMA_PATCH_SYNC_MODE_CLONE 1
 
 #include "..\..\Core\core.hpp"
 
 #include "MotionVectorShaders.h"
 
-// RGG "Old Engine" (the Kiwami 1 / Yakuza 3-5 family), D3D12 only (DXIL SM 6.0). See NOTES.md.
-// The materials tonemap inline (Hable, then a gamma 2.0 encoding) into an 8-bit scene: their replacements continue the curve
-// unbounded in HDR, every scene-sized target is upgraded to fp16 (placed textures get fp16 clones), and the "color correct"
-// replacements (Shaders/Yakuza Kiwami/Includes/ColorCorrect.hlsl) map the scene to the display before FXAA, the HUD and render_fb.
+// RGG "Old Engine" (the Kiwami 1 / Yakuza 3-5 family), D3D12 only (DXIL SM 6.0).
+// The materials tonemap inline (Hable, then a gamma 2.0 encoding) into an 8-bit scene. Our DXP recipe ("material_hdr.recipe.yml") continues the
+// curve unbounded in HDR, every target with the swapchain's aspect ratio is upgraded to fp16 (placed textures get fp16 clones), and the "color
+// correct" replacements ("Includes/ColorCorrect.hlsl") map the scene to the display before FXAA, the HUD and render_fb.
 
 namespace
 {
-   // ps_down_sample_2x4 (the glow source) and ps_down_sample_4x4 (the auto exposure meter source) read the fp16 scene into a target
-   // that stays 8-bit: their replacements read it as vanilla stored it (see "YKR_SampleVanillaScene"), on the draws flagged here
-   const ShaderHashesList shader_hashes_vanilla_scene_sources = {.pixel_shaders = {0xEDB2FBDE, 0x53B63FF4}};
+   // These read the fp16 scene into a target that isn't upgraded: ps_down_sample_2x4 (the glow source) and ps_glow_pass0 (its threshold) an 8-bit
+   // one, ps_down_sample_4x4_with_glare (the auto exposure meter source) an R32 one. Their replacements read the scene as vanilla stored it (see
+   // "YKR_SampleVanillaScene"), on the draws flagged in "OnDrawOrDispatch()". Not ps_down_sample_4x4 0x53B63FF4: it reads the 8-bit glow copy.
+   const ShaderHashesList shader_hashes_vanilla_scene_sources = {.pixel_shaders = {0xEDB2FBDE, 0x88B980FC, 0x68A0C136}};
 
    // SMAA in place of FXAA. D3D12 release builds don't know the resources behind the SRVs, so the inputs are taken where they are
    // written: the scene depth is the depth target of the depth + normals prepass (ps_normal, ps_normal_pt, ps_normal_tree, _pt, and the
@@ -38,11 +43,11 @@ namespace
    // ps_resolve_alphaluma (the ccr output with luma in alpha, for FXAA).
    const ShaderHashesList shader_hashes_depth_prepass = {.pixel_shaders = {0x3042199D, 0x4FA302B9, 0x4F16A152, 0xD9458156, 0x8146B106, 0xB805419B, 0x898DF083}};
    const ShaderHashesList shader_hashes_fxaa_input = {.pixel_shaders = {0xBF71EF76}};
-   // fx_ssao_test, fx_ssao: their t0 is the scene depth, complete there and in a state pixel shaders read (the game clears it before
-   // the post chain), so the predication draws from it at that point
+   // fx_ssao_test, fx_ssao: their t0 is the scene depth, complete there and in a state pixel shaders read, so the predication draws from it at that
+   // point
    const ShaderHashesList shader_hashes_ssao = {.pixel_shaders = {0x5F373FFF, 0x83F4F60B}};
-   // The low-res depth draw (t0 = the full D32S8, SV_Depth out): DLSS' depth copy is taken there. It comes after the hair prepass draws (which write
-   // depth after the SSAO draw) and before the game clears the depth again, so DLSS' depth has the hair
+   // The low-res depth draw (t0 = the full D32S8, SV_Depth out), where DLSS' depth copy is taken. It comes after the hair prepass draws, which
+   // write depth after the SSAO draw, so DLSS' depth has the hair. A depth is cleared later in the frame, it's unclear whether it's this one.
    const ShaderHashesList shader_hashes_depth_copy = {.pixel_shaders = {0x053562E5}};
    // fx_fxaa311 q-low, q-medium, q-high, q-ultra. The "linear" permutations read a linear canvas: they stay
    const ShaderHashesList shader_hashes_fxaa = {.pixel_shaders = {0x47272CCB, 0xF1B4271C, 0xE4123563, 0x03933167}};
@@ -53,46 +58,63 @@ namespace
    const ShaderHashesList shader_hashes_ssao_test = {.pixel_shaders = {0x5F373FFF}};
    const ShaderHashesList shader_hashes_ssao_filters = {.pixel_shaders = {0xC806318D, 0x2AA0CC2B}};
    const ShaderHashesList shader_hashes_ssao_upsampling = {.pixel_shaders = {0x18B4D161}};
-   constexpr uint16_t gtao_depth_mip_count = 5; // XE_GTAO_DEPTH_MIP_LEVELS in Includes/XeGTAO.hlsl
-   constexpr D3D12_RENDER_TARGET_BLEND_DESC alpha_only_blend = {.SrcBlend = D3D12_BLEND_ONE, .DestBlend = D3D12_BLEND_ZERO, .BlendOp = D3D12_BLEND_OP_ADD, .SrcBlendAlpha = D3D12_BLEND_ONE, .DestBlendAlpha = D3D12_BLEND_ZERO, .BlendOpAlpha = D3D12_BLEND_OP_ADD, .LogicOp = D3D12_LOGIC_OP_NOOP, .RenderTargetWriteMask = UINT8(D3D12_COLOR_WRITE_ENABLE_ALPHA)};
+   constexpr uint16_t gtao_depth_mip_count = 5; // "XE_GTAO_DEPTH_MIP_LEVELS" in "Shaders/Includes/XeGTAO.hlsl"
+   // No blending, only the channels of "write_mask"
+   constexpr D3D12_RENDER_TARGET_BLEND_DESC GetMaskedOpaqueBlend(UINT write_mask)
+   {
+      D3D12_RENDER_TARGET_BLEND_DESC blend = D3D12Passes::OPAQUE_BLEND;
+      blend.RenderTargetWriteMask = UINT8(write_mask);
+      return blend;
+   }
+   constexpr D3D12_RENDER_TARGET_BLEND_DESC alpha_only_blend = GetMaskedOpaqueBlend(D3D12_COLOR_WRITE_ENABLE_ALPHA);
    // The glow (FUN_1402e7c70, see "DrawLumaBloom()"): glow_pass0 writes its level 0, the 8 glow_pass1 draws (the chromatic aberration variant
-   // 0x8B729110 isn't replaced) blur it down to 4 levels, which glow_pass2 sums (glow_pass2_5 0x928D48D6 isn't replaced either)
+   // 0x8B729110 isn't replaced) blur it down to 4 levels, which glow_pass2 sums with level 0 (glow_pass2_5 0x928D48D6 isn't replaced either)
    const ShaderHashesList shader_hashes_glow_pass0 = {.pixel_shaders = {0x88B980FC}};
    const ShaderHashesList shader_hashes_glow_pass1 = {.pixel_shaders = {0x4050FD15}};
    const ShaderHashesList shader_hashes_glow_pass1_ca = {.pixel_shaders = {0x8B729110}};
    const ShaderHashesList shader_hashes_glow_pass2 = {.pixel_shaders = {0x1EE5A3E2}};
-   // The glow composite (FUN_1402dde60 -> FUN_1402e8840, after DoF): the glow target (glow_pass2's, RT 0x45) added onto the scene by ps_flickerfree_fast,
-   // a plain copy the game also draws opaque elsewhere: only this draw blends ONE/ONE. The exposure meter (copy 0x7561D004, ps_down_sample_4x4,
-   // with_glare 0x68A0C136) and the water read the glow target before it, so "Bloom Intensity" is applied here, not in the target
+   const ShaderHashesList shader_hashes_glow_pass2_5 = {.pixel_shaders = {0x928D48D6}}; // In place of glow_pass2 in some stages, same target
+   // The glow composite (FUN_1402dde60 -> FUN_1402e8840, after DoF): the glow target (glow_pass2's, RT 0x45) added onto the scene by
+   // ps_flickerfree_fast, a plain copy the game also draws opaque elsewhere: only this draw blends ONE/ONE. The exposure meter (copy 0x7561D004,
+   // ps_down_sample_4x4, with_glare 0x68A0C136) and the water read the glow target before it, so "Bloom Intensity" is applied here, not in the
+   // target
    const ShaderHashesList shader_hashes_glow_composite = {.pixel_shaders = {0xBA1E66BE}};
    constexpr uint32_t bloom_mip_count = 4; // 512x256 down to 64x32, the vanilla levels
    // c_ps_user (cb9, PS b9) in the engine's constant mirror: "FUN_1400f29c0(row, data, rows)" writes it with descriptor 0x35102002190000 | row << 4,
    // whose bits 44+ are its base in the data area (see "GetConstantMirror()")
    constexpr uintptr_t cb9_base_offset = 0x3510;
 
-   // The color correct (ccr) permutations: every ps_ccr_* (but ps_texture_a255) and the 3 fx_ccr_*_mask. Their t0 is the fp16 scene, rt0 of
-   // the draw right before them on their list (the glow composite, or a late particle): DLAA runs on it there, before the grade.
+   // The color correct (ccr) permutations: every ps_ccr_* (but ps_texture_a255) and the 3 fx_ccr_*_mask, a second ccr over a copy of the first
+   // one's output. The first ccr's t0 is the fp16 scene, rt0 of the draw right before it on its list (the glow composite, or a late particle): DLAA
+   // runs on it there, before the grade.
    const ShaderHashesList shader_hashes_color_correct = {.pixel_shaders = {0x6D1C9FA9, 0x58F2C4F0, 0x9DAF7DB7, 0x9ECD97D6, 0x61966971, 0xB3FB5120, 0x17B5EBE2, 0x06317C91, 0xB65DCB82, 0x610F5616, 0x5ED223C8, 0x1CA987C6, 0xFC89801D, 0xEE029834, 0x40982C7F,
                                                             0xCB74D2A0, 0x4E638B19, 0x6A3DAC9E, 0xB82F56C5, 0x56F12D55, 0x5D77D604, 0xA78E78A7, 0xF0C9699F, 0xD7FA738E, 0x19119791, 0x6BCBF281, 0x20579838, 0xC29C4AB0, 0xCD437C1A, 0x205D75F8,
                                                             0x064069A9, 0xEEDDE2B4, 0xC198424E, 0x5EF619B4, 0xB6C95B59, 0x89305791, 0xBF672B8C, 0x5FAFE955, 0xB2A5A291, 0x58953ECA, 0x996843BB, 0x6AB907C7, 0xB0EFB0C5, 0x58514F0F}};
 
+   // The color correct of a stage without a grade: a plain copy, whose bytecode other copies share (ps_texture_a255), see "IsUngradedColorCorrect()"
+   const ShaderHashesList shader_hashes_color_correct_ungraded = {.pixel_shaders = {0x99116E8E}};
+
+   // ps_small_buf: an offscreen particle buffer over the scene (ONE/INV_SRC_ALPHA, the buffer's alpha is its transmittance), see "DrawReactiveMask()"
+   const ShaderHashesList shader_hashes_particle_composite = {.pixel_shaders = {0xE608934F}};
+
    bool g_smaa_enable = true;
    // Predication only relaxes the edge threshold back to ULTRA's on geometry, never below: off is strictly worse (MoH 2010, ME1)
-   bool g_smaa_predication = true;
-   // SMAA T2x without DLSS: the camera jitters by a quarter pixel in two phases and Core's SMAA blends with the previous frame along the motion vectors
+   PUBLISHING_CONSTEXPR bool g_smaa_predication = true;
+   // SMAA T2x without an upscaler or Luma TAA: the camera jitters by a quarter pixel in two phases and "Luma_YK_SMAAT2xResolve" blends SMAA's
+   // output with the previous frame along the motion vectors
    bool g_smaa_t2x = false;
    float g_rcas_sharpness = 0.f; // RCAS on SMAA's output (after T2x's resolve), 0 = off
    bool g_hide_ui = false;       // Session only, so a restart always has a HUD
 #if DEVELOPMENT || TEST
    bool g_status_overlay = false; // The live AA/SR/MV/AO state over the game (see "OnInit()")
 #endif
-   bool g_luma_bloom_enable = true; // Not a setting: the DEV/MCP A/B against the game's glow pyramid
+   PUBLISHING_CONSTEXPR bool g_luma_bloom_enable = true; // Not a setting: the DEV/MCP A/B against the game's glow pyramid
    float g_bloom_intensity = 1.f;
    bool g_gtao_enable = true;
-   bool g_gtvbao_enable = false;         // GT-VBAO's main pass in place of XeGTAO's, on the same inputs, denoise and apply
-   float g_gtao_final_value_power = 1.f; // DEV/TEST calibration knobs, not persisted
-   float g_gtao_radius_override = 0.f;   // > 0 overrides the shader's EFFECT_RADIUS (view units, meters)
-   // The AO history's weight under the per frame noise (see "DrawXeGTAO()"), 0 turns it off. MELE's value (Luma_MELE_XeGTAO.hlsl)
+   bool g_gtvbao_enable = false;                              // GT-VBAO's main pass in place of XeGTAO's, on the same inputs, denoise and apply
+   PUBLISHING_CONSTEXPR float g_gtao_final_value_power = 1.f; // DEV/TEST calibration knobs, not persisted
+   PUBLISHING_CONSTEXPR float g_gtao_radius_override = 0.f;   // > 0 overrides the shader's "XE_GTAO_EFFECT_RADIUS" (view units, meters)
+   // The AO history's weight under the per frame noise (see "DrawXeGTAO()"), 0 turns it off. The value is Mass Effect Legendary Edition's
    PUBLISHING_CONSTEXPR float g_gtao_history_weight = 0.9f;
 #if DEVELOPMENT
    int g_gtao_debug_view = 0; // 0 off, 1 depth gradient, 2 normals, 3 AO x8, 4 edges
@@ -102,19 +124,31 @@ namespace
 #endif
    // The draws of the HUD phases that "Hide Gameplay UI" keeps besides the screen effects (see "screen_effect_nodes"): phase 0x19's copy of the FXAA
    // output into the output size target ("FUN_140486d50": sys_2d_no_color + ps_texture, the bytecode of ps_flickerfree_fast; ps_texture also draws
-   // UI and screen noises in 0x1a), ps_render_fb and the videos (ps_sofdec, _alpha, _vp9)
+   // UI and screen noises in 0x1a), ps_render_fb (and its _d93) and the videos (ps_sofdec, _alpha, _vp9)
    constexpr uint32_t depth_2d_phase = 0x19;
    constexpr uint32_t depth_2d_copy_vertex_shader = 0x3E35F20E;
    constexpr uint32_t depth_2d_copy_pixel_shader = 0xBA1E66BE;
-   const ShaderHashesList shader_hashes_hud_phase_kept = {.pixel_shaders = {0xA8F2453C, 0x42769B75, 0x5B3CAE09, 0x549F26AA}};
-   // The screen effects' shaders that add their own color over the canvas (see NOTES.md "The screen effects, resolved offline"): sys_diffuse
-   // (the fade; also Rain2 before the ccr and the debug primitives), ps_diffuse_dither_a_4x4 (Gradation over, add and subtract; also a
-   // world-space draw) and sys_modulatealpha (2D over, random noise add; also the HUD). Not the multiply Gradation, nor the noises that copy the canvas
+   const ShaderHashesList shader_hashes_hud_phase_kept = {.pixel_shaders = {0xA8F2453C, 0x1C540C83, 0x42769B75, 0x5B3CAE09, 0x549F26AA}};
+   // The screen effects' shaders that add their own color over the canvas: sys_diffuse (the fade; also
+   // Rain2 before the ccr and the debug primitives), ps_diffuse_dither_a_4x4 (Gradation over, add and subtract; also a world-space draw) and
+   // sys_modulatealpha (2D over, random noise add; also the HUD). Not the multiply Gradation, nor the noises that copy the canvas
    const ShaderHashesList shader_hashes_screen_effect_color = {.pixel_shaders = {0x85067FE9, 0x4CE9E58F, 0x8C7C87AF}};
 
-   // The engine's projection setter "FUN_140babb00(context, const float4x4* projection)" (see NOTES.md "Exe RE"): it copies the matrix (row
-   // vectors, clip w = -view z) into the context's cb12 mirror, for every pass, on several threads. The main camera's passes pass one of
-   // the global camera slots, the others (shadows, cubemaps, icons, UI) their own matrices. Steam build only (exe TimeDateStamp below).
+   // Every pixel shader "OnDrawOrDispatch()" acts on past "Hide Gameplay UI", but the object prepass, which it finds by vertex shader
+   // ("shader_hashes_object_prepass"): most draws are in neither and leave after these two lookups. A list it tests there must be in here
+   const ShaderHashesList shader_hashes_handled = []
+   {
+      ShaderHashesList<ShaderHashesCount::Multiple> hashes;
+      for (const auto* const list : {&shader_hashes_vanilla_scene_sources, &shader_hashes_depth_prepass, &shader_hashes_fxaa_input, &shader_hashes_ssao, &shader_hashes_depth_copy, &shader_hashes_fxaa, &shader_hashes_ssao_test, &shader_hashes_ssao_filters, &shader_hashes_ssao_upsampling, &shader_hashes_glow_pass0, &shader_hashes_glow_pass1, &shader_hashes_glow_pass1_ca, &shader_hashes_glow_pass2, &shader_hashes_glow_pass2_5, &shader_hashes_glow_composite, &shader_hashes_color_correct, &shader_hashes_color_correct_ungraded, &shader_hashes_particle_composite, &shader_hashes_screen_effect_color})
+      {
+         hashes.pixel_shaders.insert(list->pixel_shaders.begin(), list->pixel_shaders.end());
+      }
+      return hashes;
+   }();
+
+   // The engine's projection setter "FUN_140babb00(context, const float4x4* projection)": it copies the
+   // matrix (row vectors, clip w = -view z) into the context's cb12 mirror, for every pass, on several threads. The main camera's passes pass one
+   // of the global camera slots, the others (shadows, cubemaps, icons, UI) their own matrices. Steam build only (exe TimeDateStamp below).
    constexpr DWORD game_time_date_stamp = 0x696F498D;
    constexpr uintptr_t set_projection_rva = 0xBABB00;
    // vmovups xmm1, [rdx]; mov rcx, [rcx+0x12C98]; vmovups [rcx+0x3A0], xmm1; vmovups xmm5, [rdx+0x10] (unique)
@@ -132,15 +166,15 @@ namespace
    constexpr uintptr_t camera_matrix_size = 16 * sizeof(float);
 
    using SetProjection = void (*)(void* context, const float* projection);
-   SetProjection set_projection_original = nullptr; // Null without the hook (unknown build): no DLAA
+   SetProjection set_projection_original = nullptr; // Null without the hook (unknown build): no DLAA nor SMAA T2x
    uintptr_t game_module = 0;
    bool projection_hook_attempted = false; // At the first present
 
-   // The replay thread's constant mirror (the draw world matrix, see "OnDrawOrDispatch()"), from "FUN_1400ee460" and the pre-draw commit "FUN_140ba5b70": the thread finds
-   // its D3D12 context through the exe's TLS, "ctx = *(*(game_module + render_globals_rva) + thread_contexts_offset + thread_number * 8)", the
-   // engine's fallback context "*(... + fallback_context_offset)" if that is null. The mirror "*(ctx + context_mirror_offset)" holds the
-   // cbuffers the commit flushed right before the draw, cb10 (id 0x0a: bones "c_matTBL", the rigid "c_matW"; 3 float4 rows per bone) at
-   // "mirror + mirror_data_offset + cb10_base_offset"
+   // The replay thread's constant mirror (the draw world matrix, see "OnDrawOrDispatch()"), from "FUN_1400ee460" and the pre-draw commit
+   // "FUN_140ba5b70": the thread finds its D3D12 context through the exe's TLS, "ctx = *(*(game_module + render_globals_rva) +
+   // thread_contexts_offset + thread_number * 8)", the engine's fallback context "*(... + fallback_context_offset)" if that is null. The mirror
+   // "*(ctx + context_mirror_offset)" holds the cbuffers the commit flushed right before the draw, cb10 (id 0x0a: bones "c_matTBL", the rigid
+   // "c_matW"; 3 float4 rows per bone) at "mirror + mirror_data_offset + cb10_base_offset"
    constexpr uintptr_t render_globals_rva = 0x1D39AA0; // A pointer to the render globals
    constexpr uintptr_t thread_contexts_offset = 0x38A228;
    constexpr uintptr_t fallback_context_offset = 0xC0;
@@ -148,7 +182,7 @@ namespace
    constexpr uintptr_t mirror_data_offset = 0x420;
    constexpr uintptr_t cb10_base_offset = 0x250;
    // cb12 (id 0x0c, VS|PS|GS|DS: the transposed projection, then the view, ...; 496 bytes, bound as 512) at the same base: descriptor base
-   // 0x60 -> "mirror + 0x480" (_tools/ykr/mv/ykr_re_bones.md, section 1)
+   // 0x60 -> "mirror + 0x480"
    constexpr uintptr_t cb12_base_offset = 0x60;
    constexpr uint64_t cb12_size = 496;
    constexpr uintptr_t tls_thread_number_offset = 0x80; // In the exe's TLS block, 0 until the engine numbers the thread
@@ -157,8 +191,10 @@ namespace
    uint32_t exe_tls_index = tls_index_unknown; // "_tls_index" of the exe, set with "game_module"
    // The phase of the frame the engine records on this thread: "FUN_140488770" writes the action's id there before it binds the action's camera
    // through the projection setter, the shadow map job "FUN_140160b60" too, and nothing else writes it. The actions run in id order: 0x17 the post
-   // effects with the color correct (where DLAA draws) last, 0x18 FXAA, 0x19 the world-space HUD, 0x1a the 2D (_tools/ykr/sys/sys_shaders.md)
+   // effects with the color correct (where DLAA draws) last, 0x18 FXAA, 0x19 the world-space HUD, 0x1a the 2D
    constexpr uintptr_t tls_frame_phase_offset = 0x3C;
+   constexpr uint32_t particle_phase = 0x13; // Ends with the offscreen particle buffers and their composites (FUN_1407cb710)
+   constexpr uint32_t post_effects_phase = 0x17;
    constexpr uint32_t first_post_anti_aliasing_phase = 0x18;
    constexpr uint32_t last_post_anti_aliasing_phase = 0x1A;
 
@@ -181,6 +217,67 @@ namespace
       return stamp != UINT64_MAX && (stamp == present_count || stamp + 1 == present_count);
    }
 
+   // A target cleared for the next frame counts in the frame of its stamp and the one before: the pass that clears it may already have been
+   // recorded (on another worker), but the GPU runs it last
+   bool IsThisOrNextFrame(uint64_t stamp, uint64_t present_count)
+   {
+      return stamp != UINT64_MAX && (stamp == present_count || stamp == present_count + 1);
+   }
+
+   // What a history needs: written in the frame right before
+   bool IsLastFrame(uint64_t stamp, uint64_t present_count)
+   {
+      return stamp != UINT64_MAX && stamp + 1 == present_count;
+   }
+
+   // A game texture taken at a draw that writes it, for draws recorded on other threads. Nothing tells when the game destroys it, so it only counts in
+   // that frame and the next, and its size is kept instead of asked again later
+   struct LatchedSurface
+   {
+      struct Surface
+      {
+         reshade::api::resource resource = {};
+         reshade::api::format format = reshade::api::format::unknown; // The view's
+         uint32_t width = 0;
+         uint32_t height = 0;
+         uint64_t present_count = UINT64_MAX;
+      };
+
+      mutable std::shared_mutex mutex;
+      Surface surface;
+
+      // "view" is bound by the draw being recorded. Most draws of a pass find it latched
+      void Latch(reshade::api::device* device, const D3D12State::ViewInfo& view, uint64_t present_count)
+      {
+         if (view.resource == 0)
+         {
+            return;
+         }
+         {
+            const std::shared_lock lock(mutex);
+            if (surface.resource.handle == view.resource && surface.format == view.format && surface.present_count == present_count)
+            {
+               return;
+            }
+         }
+         const reshade::api::resource_desc desc = device->get_resource_desc({view.resource});
+         const std::unique_lock lock(mutex);
+         surface = {.resource = {view.resource}, .format = view.format, .width = desc.texture.width, .height = desc.texture.height, .present_count = present_count};
+      }
+
+      std::optional<Surface> Get(uint64_t present_count) const
+      {
+         const std::shared_lock lock(mutex);
+         return (IsThisOrLastFrame(surface.present_count, present_count) ? std::optional(surface) : std::nullopt);
+      }
+
+      bool Holds(uint64_t resource) const
+      {
+         const std::shared_lock lock(mutex);
+         return surface.resource.handle == resource;
+      }
+   };
+
    // See "tls_frame_phase_offset", UINT32_MAX without the TLS block
    uint32_t GetFramePhase()
    {
@@ -189,24 +286,43 @@ namespace
    }
 
    // The vertex shaders of the depth prepass draws with a world matrix in cb10 (bone 0, or a rigid part's c_matW: "FUN_1400f1180" uploads both
-   // as id 0x0a, _tools/ykr/mv/ykr_re_bones.md): the characters' (ps_normal_mask_n*), the skinned ps_normal, the hair, then the rigid world's
+   // as id 0x0a): the characters' (ps_normal_mask_n*), the skinned ps_normal, the hair, then the rigid world's
    // (ps_normal, ps_normal_pt) and the trees' (ps_normal_tree, wind on top). Last, vs_normal_skin_pt and vs_depth_skin, never seen in game (the
    // engine picks the prepass shaders by material); vs_depth_skin is also the highlight mask's VS, whose pass has no pair in "MotionVectorShaders.h"
-   const ShaderHashesList shader_hashes_object_prepass = {.vertex_shaders = {0x026FFF36, 0x6AE49DE2, 0xEEFE68EE, 0xDBB9339C, 0x6A6B42A3, 0x277CAA28, 0x0ED40764, 0x74E0172A, 0xC3E471F7, 0xD5A379DD}};
+   const ShaderHashesList shader_hashes_object_prepass = []
+   {
+      ShaderHashesList<ShaderHashesCount::Multiple> hashes;
+      for (const MotionVectorShaders::Pair& pair : MotionVectorShaders::PAIRS)
+      {
+         hashes.vertex_shaders.insert(pair.vertex_shader_hash);
+      }
+      return hashes;
+   }();
    // The rigid world's: matched draw by draw on their world matrix (see "rigid_draws")
-   const ShaderHashesList shader_hashes_rigid_prepass = {.vertex_shaders = {0x277CAA28, 0x0ED40764}};
+   const ShaderHashesList shader_hashes_rigid_prepass = []
+   {
+      ShaderHashesList<ShaderHashesCount::Multiple> hashes;
+      for (const MotionVectorShaders::Pair& pair : MotionVectorShaders::PAIRS)
+      {
+         if (pair.kind == MotionVectorShaders::Kind::RIGID_MATRIX)
+         {
+            hashes.vertex_shaders.insert(pair.vertex_shader_hash);
+         }
+      }
+      return hashes;
+   }();
    constexpr size_t world_matrix_floats = 12; // 3x4, row-major, translations in floats 3, 7, 11
    constexpr uint64_t world_matrix_size = world_matrix_floats * sizeof(float);
 
-   // Whether the camera jitters and has its motion vectors made (DLAA or SMAA T2x) and the jitter of the main camera's projections (0 in a frame
-   // after one they didn't draw), latched at present for the next frame, and the main camera as its passes set it
+   // The main camera as its passes set it, whether it jitters and has its motion vectors made (DLAA or SMAA T2x), and the jitter of its
+   // projections. The last two are latched at present for the next frame, the jitter is 0 after a frame DLAA or SMAA T2x didn't draw
    struct CameraState
    {
       std::shared_mutex mutex;
       bool motion_active = false;
       std::array<float, 2> jitter_pixels = {}; // As applied: +y down
       std::array<float, 2> jitter_ndc = {};
-      // The last unjittered view and projection of slot 0, which DLAA reprojects with, and the jitter they got
+      // The last unjittered view and projection of slot 0, which the motion vectors and the AO history reproject with, and the jitter they got
       struct Capture
       {
          std::array<float, 16> view = {};
@@ -218,6 +334,12 @@ namespace
    };
    CameraState camera_state;
 
+   std::optional<CameraState::Capture> GetCameraCapture()
+   {
+      const std::shared_lock lock(camera_state.mutex);
+      return camera_state.capture;
+   }
+
    // The scene (rt0) of this thread's last draw and its state since, from the game's barriers (see "OnBarrier()"): what a ccr draw reads
    struct SceneWriter
    {
@@ -228,22 +350,48 @@ namespace
    };
    thread_local SceneWriter scene_writer;
 
+   // The offscreen particle buffers (RT 0x14b at half resolution, 0x146 at full) this thread cleared and didn't composite yet, with their state since
+   struct ParticleBuffers
+   {
+      struct Buffer
+      {
+         uint64_t resource = 0;
+         reshade::api::format format = reshade::api::format::unknown;
+         reshade::api::resource_usage state = reshade::api::resource_usage::render_target;
+      };
+      std::vector<Buffer> buffers;
+      uint64_t present_count = UINT64_MAX; // Of their clears: those of an older frame may be of textures the game destroyed since
+   };
+   thread_local ParticleBuffers particle_buffers;
+
    // glow_pass1_ca drew this glow chain's levels (one chain records on one thread, from glow_pass0): its glow_pass2 stays the game's
    thread_local bool glow_aberration_drawn = false;
 
    // DLAA writes the scene's color back, its alpha stays (some ccr permutations read it)
-   constexpr D3D12_RENDER_TARGET_BLEND_DESC rgb_only_blend = {.SrcBlend = D3D12_BLEND_ONE, .DestBlend = D3D12_BLEND_ZERO, .BlendOp = D3D12_BLEND_OP_ADD, .SrcBlendAlpha = D3D12_BLEND_ONE, .DestBlendAlpha = D3D12_BLEND_ZERO, .BlendOpAlpha = D3D12_BLEND_OP_ADD, .LogicOp = D3D12_LOGIC_OP_NOOP, .RenderTargetWriteMask = UINT8(D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE)};
+   constexpr D3D12_RENDER_TARGET_BLEND_DESC rgb_only_blend = GetMaskedOpaqueBlend(D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE);
+
+   // The reactive mask keeps the strongest of what is drawn into it
+   constexpr D3D12_RENDER_TARGET_BLEND_DESC max_blend = {.BlendEnable = TRUE, .SrcBlend = D3D12_BLEND_ONE, .DestBlend = D3D12_BLEND_ONE, .BlendOp = D3D12_BLEND_OP_MAX, .SrcBlendAlpha = D3D12_BLEND_ONE, .DestBlendAlpha = D3D12_BLEND_ONE, .BlendOpAlpha = D3D12_BLEND_OP_MAX, .LogicOp = D3D12_LOGIC_OP_NOOP, .RenderTargetWriteMask = UINT8(D3D12_COLOR_WRITE_ENABLE_ALL)};
 
    PUBLISHING_CONSTEXPR bool g_dlaa_mip_bias = true;
+   // The particles have no motion vectors: FSR, XeSS and Luma TAA lower their history where the mask has them (see "DrawReactiveMask()"). Off
+   // leaves the mask empty rather than unbound: XeSS is created with or without one
+   PUBLISHING_CONSTEXPR bool g_sr_reactive_enable = true;
+   PUBLISHING_CONSTEXPR float g_sr_reactive_scale = 1.f;
+#if DEVELOPMENT
+   uint32_t reactive_draws = 0; // Being counted, and the last frame's
+   uint32_t reactive_draws_frame = 0;
+#endif
 #if DEVELOPMENT
    int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
    constexpr const char* mv_debug_view_texture = "dlaa.motion_vectors"; // Registered with the dev MCP
+   constexpr const char* reactive_debug_view_texture = "sr.reactive";   // Too
 #endif
 
-   // Object motion vectors ("Object motion vectors" in NOTES.md): the prepass draws of the characters, the hair and the trees run the offline patched
-   // shaders of "MotionVectorShaders.h", which keep every vertex' position in a cache, take last frame's from the other one (design B), and write the
-   // motion between them to a second render target ("DrawObjectMotionVectors()"); the rigid world's moved parts get last frame's world matrix instead
-   // (design A). DLAA's motion vector pass uses the target where it was written.
+   // Object motion vectors: the prepass draws of the characters, the hair and the trees run the offline
+   // patched shaders of "MotionVectorShaders.h", which keep every vertex' position in a cache, take last frame's from the other one (design B), and
+   // write the motion between them to a second render target ("DrawObjectMotionVectors()"). The rigid world's moved parts get last frame's world
+   // matrix instead (design A). DLAA's motion vector pass uses the target where it was written.
    PUBLISHING_CONSTEXPR bool g_object_motion_vectors = true;
    // The anchors of two draw runs (bone 0's world position) at most this far apart (world units) are the same object in two frames
    PUBLISHING_CONSTEXPR float g_object_mv_match_distance = 0.5f;
@@ -254,7 +402,7 @@ namespace
    PUBLISHING_CONSTEXPR bool g_object_mv_rigid = true;
    PUBLISHING_CONSTEXPR float g_object_mv_rigid_match_distance = 1.f;
 
-   // The largest float16, what the object motion vector target is cleared to (MOTION_VECTOR_MARKER, see "Luma_YKR_DLAA.hlsl")
+   // The largest float16, what the object motion vector target is cleared to ("MOTION_VECTOR_MARKER" in "Shaders/Includes/MotionVectorFill.hlsl")
    constexpr float motion_vector_marker = 65504.f;
    // A position cache holds this many vertices of the largest stride. A slot's base is in vertices of its pair's stride (the shader multiplies), so
    // slots are laid out in bytes: 12 per vertex for the characters and the hair, 16 for the trees (their wind also moves w). The first 16 bytes are
@@ -304,13 +452,10 @@ namespace
       MV_REFUSED_NO_VERTEX_BUFFER,
       MV_REFUSED_BAD_VIEW,
       MV_REFUSED_NO_BUFFERS,
-      MV_DIAG_DRAWS, // TEMP diagnostic
-      MV_DIAG_PREPASS,
-      MV_DIAG_PAIR,
       MV_COUNT,
    };
 #if DEVELOPMENT
-   constexpr std::array<const char*, MV_COUNT> object_motion_count_names = {"mv.patched", "mv.matched", "mv.new", "mv.overflow", "mv.tiebreak_collisions", "mv.rigid_static", "mv.rigid_moving", "mv.rigid_new", "mv.refused.bundle", "mv.refused.render_pass", "mv.refused.not_indexed", "mv.refused.instanced", "mv.refused.base_vertex", "mv.refused.rt_count", "mv.refused.other_dsv", "mv.refused.no_texture", "mv.refused.no_game_params", "mv.refused.no_variant", "mv.refused.no_thread_slot", "mv.refused.no_mirror", "mv.refused.no_vertex_buffer", "mv.refused.bad_view", "mv.refused.no_buffers", "mv.diag.draws", "mv.diag.prepass", "mv.diag.pair"};
+   constexpr std::array<const char*, MV_COUNT> object_motion_count_names = {"mv.patched", "mv.matched", "mv.new", "mv.overflow", "mv.tiebreak_collisions", "mv.rigid_static", "mv.rigid_moving", "mv.rigid_new", "mv.refused.bundle", "mv.refused.render_pass", "mv.refused.not_indexed", "mv.refused.instanced", "mv.refused.base_vertex", "mv.refused.rt_count", "mv.refused.other_dsv", "mv.refused.no_texture", "mv.refused.no_game_params", "mv.refused.no_variant", "mv.refused.no_thread_slot", "mv.refused.no_mirror", "mv.refused.no_vertex_buffer", "mv.refused.bad_view", "mv.refused.no_buffers"};
    // Being counted, and the last frame's
    std::array<uint32_t, MV_COUNT> object_motion_counts = {};
    std::array<uint32_t, MV_COUNT> object_motion_counts_frame = {};
@@ -352,7 +497,7 @@ namespace
       NEW,
    };
 
-   // A character or hair mesh instance of a frame: the parts of one asset drawn in a row
+   // A character, hair or tree mesh instance of a frame: the parts of one asset drawn in a row
    struct ObjectMotionObject
    {
       ObjectMotionVertexBuffer vertex_buffer;
@@ -429,8 +574,8 @@ namespace
       return object_motion_thread_slot.index;
    }
 
-   // The pipeline variants of the patched pairs (see "FindOrCreateD3D12GameVariant()"), one per pair, in the order of "MotionVectorShaders::PAIRS". Only
-   // pipelines that write depth with one render target are patched: the test-only redraw of the same shaders must not be
+   // The pipeline variants of the patched pairs (see "FindOrCreateD3D12GameVariant()"), one per pair, in the order of "MotionVectorShaders::PAIRS".
+   // Only pipelines that write depth with one render target are patched: the test-only redraw of the same shaders must not be
    const D3D12GameVariant& GetObjectMotionVariant(size_t pair_index)
    {
       constexpr size_t pair_count = std::size(MotionVectorShaders::PAIRS);
@@ -461,7 +606,8 @@ namespace
       return variants[pair_index];
    }
 
-   // The texture views of a patched draw, from what Core tracked at bind time. False for a kind other than a 2D texture or an array of them, or an untyped format
+   // The texture views of a patched draw, from what Core tracked at bind time. False for a kind other than a 2D texture or an array of them, or an
+   // untyped format
    bool ToRenderTargetViewDesc(const reshade::api::resource_view_desc& desc, D3D12_RENDER_TARGET_VIEW_DESC* render_target_view_desc)
    {
       if (reshade::api::format_is_typeless(desc.format) || desc.format == reshade::api::format::unknown)
@@ -510,7 +656,7 @@ namespace
    void SetProjectionDetour(void* context, const float* projection)
    {
       const uintptr_t offset = reinterpret_cast<uintptr_t>(projection) - (game_module + camera_projections_rva);
-      const uint32_t slot = (offset % camera_matrix_size == 0 && offset / camera_matrix_size < 4) ? uint32_t(offset / camera_matrix_size) : 4;
+      const uint32_t slot = ((offset % camera_matrix_size == 0 && offset / camera_matrix_size < 4) ? uint32_t(offset / camera_matrix_size) : 4);
       // A draw that sets its own copy of the main camera's projection (the main menu's characters' forward pass) depth tests against the
       // prepass, which had the jitter: it needs it too, or whole triangles fail the test. ponytail: a copy read while the engine writes slot 0
       // can tear, that call then goes unjittered
@@ -520,8 +666,8 @@ namespace
          set_projection_original(context, projection);
          return;
       }
-      // The phases after the anti-aliasing draw on the anti-aliased image: their world-space draws (the HUD markers, whatever their shaders)
-      // get the main camera unjittered. Only this setter call adds the jitter, so a draw setting its own projection never had it
+      // The phases after the anti-aliasing draw on the anti-aliased image: their world-space draws (the HUD markers, whatever their shaders) get
+      // the main camera unjittered. Only this setter adds the jitter, so a draw that sets its projection through another one never had it
       if (const uint32_t phase = GetFramePhase(); phase >= first_post_anti_aliasing_phase && phase <= last_post_anti_aliasing_phase)
       {
          set_projection_original(context, projection);
@@ -589,6 +735,21 @@ namespace
       screen_effect_draw_originals[I](node, a, b, c);
       screen_effect_depth--;
    }
+   constexpr std::array<ScreenEffectDraw, screen_effect_nodes.size()> screen_effect_detours = {&ScreenEffectDrawDetour<0>, &ScreenEffectDrawDetour<1>, &ScreenEffectDrawDetour<2>, &ScreenEffectDrawDetour<3>, &ScreenEffectDrawDetour<4>, &ScreenEffectDrawDetour<5>};
+
+   // One aligned pointer write, safe while another thread calls it
+   bool WriteScreenEffectDraw(uintptr_t module, size_t i, ScreenEffectDraw draw)
+   {
+      auto* const slot = reinterpret_cast<void**>(module + screen_effect_nodes[i].vtable_rva + sizeof(void*));
+      DWORD old_protection = 0;
+      if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protection))
+      {
+         return false;
+      }
+      InterlockedExchangePointer(slot, reinterpret_cast<void*>(draw));
+      VirtualProtect(slot, sizeof(void*), old_protection, &old_protection);
+      return true;
+   }
 
    void InstallProjectionHook()
    {
@@ -608,21 +769,14 @@ namespace
          exe_tls_index = *reinterpret_cast<const DWORD*>(tls_directory->AddressOfIndex);
       }
 
-      // The screen effect nodes' draws, swapped in their vtables (one aligned pointer write each, safe while another thread calls them)
-      constexpr std::array<ScreenEffectDraw, screen_effect_nodes.size()> screen_effect_detours = {&ScreenEffectDrawDetour<0>, &ScreenEffectDrawDetour<1>, &ScreenEffectDrawDetour<2>, &ScreenEffectDrawDetour<3>, &ScreenEffectDrawDetour<4>, &ScreenEffectDrawDetour<5>};
+      // The screen effect nodes' draws, swapped in their vtables
       bool screen_effects_hooked = std::ranges::all_of(screen_effect_nodes, [module](const ScreenEffectNode& node)
          { return *reinterpret_cast<const uintptr_t*>(module + node.vtable_rva + sizeof(void*)) == uintptr_t(module + node.draw_rva); });
       for (size_t i = 0; screen_effects_hooked && i < screen_effect_nodes.size(); i++)
       {
-         auto* const slot = reinterpret_cast<void**>(module + screen_effect_nodes[i].vtable_rva + sizeof(void*));
-         DWORD old_protection = 0;
-         screen_effects_hooked = VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protection) != FALSE;
-         if (screen_effects_hooked)
-         {
-            screen_effect_draw_originals[i] = reinterpret_cast<ScreenEffectDraw>(*slot);
-            InterlockedExchangePointer(slot, reinterpret_cast<void*>(screen_effect_detours[i]));
-            VirtualProtect(slot, sizeof(void*), old_protection, &old_protection);
-         }
+         // Before its detour runs. Checked above to be the game's
+         screen_effect_draw_originals[i] = reinterpret_cast<ScreenEffectDraw>(module + screen_effect_nodes[i].draw_rva);
+         screen_effects_hooked = WriteScreenEffectDraw(uintptr_t(module), i, screen_effect_detours[i]);
       }
       if (!screen_effects_hooked)
       {
@@ -692,35 +846,79 @@ namespace
 
    void OnBarrier(reshade::api::command_list* cmd_list, uint32_t count, const reshade::api::resource* resources, const reshade::api::resource_usage* old_states, const reshade::api::resource_usage* new_states)
    {
-      if (scene_writer.resource == 0)
+      if (scene_writer.resource == 0 && particle_buffers.buffers.empty())
       {
          return;
       }
       for (uint32_t i = 0; i < count; i++)
       {
+         if (resources[i].handle == 0)
+         {
+            continue;
+         }
          if (resources[i].handle == scene_writer.resource)
          {
             scene_writer.state = new_states[i];
          }
+         for (ParticleBuffers::Buffer& buffer : particle_buffers.buffers)
+         {
+            if (resources[i].handle == buffer.resource)
+            {
+               buffer.state = new_states[i];
+            }
+         }
       }
+   }
+
+   constexpr reshade::api::resource_usage render_target_and_shader_resource = reshade::api::resource_usage::render_target | reshade::api::resource_usage::shader_resource;
+
+   // "DrawFullscreenPassD3D12()" into a whole texture of ours that rests as a shader resource
+   bool DrawIntoRestingTarget(CommandListData& cmd_list_data, DeviceData& device_data, DeviceData::GamePassD3D12* pass, uint32_t pixel_shader_hash, const char* name, const char* trace_name, std::span<const D3D12FullscreenSource> sources, reshade::api::resource target, reshade::api::format target_format, std::span<const float> params)
+   {
+      cmd_list_data.cmd_list->barrier(target, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
+      const bool drawn = DrawFullscreenPassD3D12(cmd_list_data, device_data, pass, pixel_shader_hash, name, trace_name, sources, target, reshade::api::resource_view_desc(target_format), params);
+      cmd_list_data.cmd_list->barrier(target, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
+      return drawn;
+   }
+
+   // Only the offscreen particle buffers are cleared to no color and full transmittance in their phase
+   bool OnClearParticleBuffer(reshade::api::command_list* cmd_list, reshade::api::resource_view rtv, const float color[4], uint32_t rect_count, const reshade::api::rect* rects)
+   {
+      if (color[0] != 0.f || color[1] != 0.f || color[2] != 0.f || color[3] != 1.f || GetFramePhase() != particle_phase)
+      {
+         return false;
+      }
+      reshade::api::device* const device = cmd_list->get_device();
+      const DeviceData* const device_data = device->get_private_data<DeviceData>();
+      const D3D12State::ViewInfo view = D3D12State::GetViewInfo(device, rtv);
+      if (!device_data || view.resource == 0)
+      {
+         return false;
+      }
+      const uint64_t present_count = device_data->present_count.load(std::memory_order_relaxed);
+      if (std::exchange(particle_buffers.present_count, present_count) != present_count)
+      {
+         particle_buffers.buffers.clear();
+      }
+      std::erase_if(particle_buffers.buffers, [&view](const ParticleBuffers::Buffer& buffer)
+         { return buffer.resource == view.resource; });
+      particle_buffers.buffers.push_back({.resource = view.resource, .format = view.format});
+      return false;
    }
 } // namespace
 
 struct YakuzaKiwamiDeviceData final : public GameDeviceData
 {
-   // The SMAA predication pass ("Luma_YKR_SMAAPredication") and its R8 target, at the depth's size (made again with it). Its mutex also
+   // The SMAA predication pass ("Luma_YK_SMAAPredication") and its R8 target, at the depth's size (made again with it). Its mutex also
    // guards the target, which is in a shader resource state between draws
    DeviceData::GamePassD3D12 predication_pass;
    reshade::api::resource predication = {};
    uint64_t predication_present = UINT64_MAX; // The present count of its last draw: it counts in that frame and the next (see "IsThisOrLastFrame()")
    // Recorded on other threads than the post chain (see "shader_hashes_depth_prepass")
-   std::atomic<uint64_t> scene_depth = 0;
-   std::atomic<reshade::api::format> scene_depth_format = reshade::api::format::unknown;
-   std::atomic<uint64_t> fxaa_input = 0;
-   std::atomic<reshade::api::format> fxaa_input_format = reshade::api::format::unknown;
+   LatchedSurface scene_depth;
+   LatchedSurface fxaa_input;
    // The view normals the depth prepass draws write (their rt0), XeGTAO's normals
-   std::atomic<uint64_t> scene_normals = 0;
-   std::atomic<reshade::api::format> scene_normals_format = reshade::api::format::unknown;
+   LatchedSurface scene_normals;
 
    // XeGTAO (see "DrawXeGTAO()"), at the depth's size: its inputs, copies of the depth (R32) and normals (RGBA8) the copy pass draws (it also draws the
    // apply), the view depth mips, the AO + edges ping-pong and the final AO the compute pass writes. "gtao_pass.mutex" guards them; they rest as shader
@@ -744,14 +942,12 @@ struct YakuzaKiwamiDeviceData final : public GameDeviceData
    std::shared_mutex gtao_command_lists_mutex;
    std::vector<reshade::api::command_list*> gtao_command_lists;
 
-   // Luma Bloom (see "DrawLumaBloom()"): glow_pass0's level 0 (its rt0), the sigma of glow_pass1's kernel and glow_pass2's target (the glow composite's
-   // source, recorded on another thread than the composite), recorded at their draws; the folded level 0 (RGBA16F, "bloom_fold_pass.mutex" guards
-   // it, at rest as a shader resource)
-   std::atomic<uint64_t> glow_level0 = 0;
-   std::atomic<reshade::api::format> glow_level0_format = reshade::api::format::unknown;
+   // Luma Bloom (see "DrawLumaBloom()"), recorded at the game's draws: glow_pass0's level 0 (its rt0), the sigma of glow_pass1's kernel and the
+   // target of glow_pass2 or glow_pass2_5 (the glow composite's source, recorded on another thread than the composite). Then the folded level 0
+   // (RGBA16F, "bloom_fold_pass.mutex" guards it, at rest as a shader resource)
+   LatchedSurface glow_level0;
    std::atomic<float> glow_sigma = 1.7f;
-   std::atomic<uint64_t> glow_target = 0;
-   std::atomic<reshade::api::format> glow_target_format = reshade::api::format::unknown;
+   LatchedSurface glow_target;
    DeviceData::GamePassD3D12 bloom_fold_pass;
    DeviceData::GamePassD3D12 bloom_composite_pass;
    DeviceData::GamePassD3D12 bloom_apply_pass;
@@ -759,9 +955,9 @@ struct YakuzaKiwamiDeviceData final : public GameDeviceData
    reshade::api::resource glow_scene_copy = {};            // The scene before the glow composite (a shader resource), guarded by "bloom_apply_pass.mutex"
    std::atomic<uint64_t> bloom_drawn_present = UINT64_MAX; // glow_pass1 is skipped the frame after it too
 
-   // DLAA (see "DrawDLAA()"). Each pass' mutex also guards its targets, kept in "state" between draws: the copy pass the depth copy (R32,
-   // a shader resource; it also stands in for FXAA), the motion vector pass the motion vectors (RG16F, a shader resource), the color pass
-   // the decoded scene (RGBA16F, a shader resource) and DLSS' output (RGBA16F, unordered access)
+   // DLAA (see "DrawDLAA()"). Each pass' mutex also guards its targets, which rest in the given state between draws: the copy pass the depth copy
+   // (R32, a shader resource; it also stands in for FXAA), the motion vector pass the motion vectors (RG16F, a shader resource), the color pass the
+   // decoded scene (RGBA16F, a shader resource) and DLSS' output (RGBA16F, unordered access)
    std::atomic<bool> dlaa_active = false; // Latched at present
    std::atomic<bool> t2x_active = false;  // SMAA T2x, latched at present
    DeviceData::GamePassD3D12 copy_pass;
@@ -786,19 +982,37 @@ struct YakuzaKiwamiDeviceData final : public GameDeviceData
    std::array<reshade::api::resource, 3> t2x_frames = {};
    std::atomic<uint64_t> t2x_claimed_present = UINT64_MAX; // T2x draws at the first FXAA draw of a frame
    std::atomic<uint64_t> t2x_drawn_present = UINT64_MAX;   // The jitter follows it, and its history is valid the frame after
-   // The main camera at the last DLAA draw, column vectors (only "DrawDLAA()" touches it, once a frame)
-   Math::Matrix44D previous_view_projection;
-   uint64_t previous_view_projection_present = UINT64_MAX;
+   // The main camera's view projection at the last two "DrawDLAA()" draws (SMAA T2x's motion vectors too), column vectors, with their present
+   // counts. Both: XeGTAO, on another worker, reprojects from the frame before whether this frame's draw was recorded already or not (see
+   // "GetReprojection()")
+   struct ViewProjectionHistory
+   {
+      mutable std::shared_mutex mutex;
+      Math::Matrix44D current;
+      Math::Matrix44D previous;
+      uint64_t current_present = UINT64_MAX;
+      uint64_t previous_present = UINT64_MAX;
+   } view_projection_history;
 
-   // The target of the object motion vectors (RG16F), cleared to the marker at the end of each DLAA draw for the next frame, resting as a render target.
-   // "motion_vector_pass.mutex" guards the texture; the patched draws read its mirrors without a lock. "object_motion_vectors_ready_present" is the frame
-   // whose patched draws may write it (the one after its clear): also the frame DLAA's motion vector pass reads it in
+   // The target of the object motion vectors (RG16F), cleared to the marker by "DrawDLAA()" for the next frame, resting as a render target.
+   // "motion_vector_pass.mutex" guards the texture; the patched draws read its mirrors without a lock. "object_motion_vectors_ready_present" is the
+   // frame whose patched draws may write it (the one after its clear): also the frame DLAA's motion vector pass reads it in
    reshade::api::resource object_motion_vectors = {};
    std::atomic<uint64_t> object_motion_vectors_handle = 0;
    std::atomic<uint64_t> object_motion_vectors_size = 0; // Width << 32 | height
    std::atomic<uint64_t> object_motion_vectors_ready_present = UINT64_MAX;
 
-   // The matcher of the patched draws' objects between frames, the position caches and the native descriptors they bind (see "DrawObjectMotionVectors()")
+   // The reactive mask of FSR, XeSS and Luma TAA (R8, see "DrawReactiveMask()"), made, read and cleared for the next frame by "DrawDLAA()", resting
+   // as a render target; "reactive_ready_present" as "object_motion_vectors_ready_present"
+   DeviceData::GamePassD3D12 reactive_pass;
+   reshade::api::resource reactive_mask = {};
+   std::atomic<uint64_t> reactive_ready_present = UINT64_MAX;
+#if DEVELOPMENT
+   reshade::api::resource reactive_mask_view = {}; // A copy of the last mask an upscaler read, at rest as a shader resource, for the debug view and the dev MCP
+#endif
+
+   // The matcher of the patched draws' objects between frames, the position caches and the native descriptors they bind (see
+   // "DrawObjectMotionVectors()")
    struct ObjectMotionState
    {
       std::shared_mutex mutex;         // Guards everything below, but the descriptor heaps once made
@@ -892,7 +1106,7 @@ struct YakuzaKiwamiDeviceData final : public GameDeviceData
             current_camera.jitter_ndc = (camera_state.motion_active ? camera_state.jitter_ndc : std::array<float, 2>{});
          }
 
-         has_previous_frame = !fresh_caches && stamp != UINT64_MAX && stamp + 1 == new_stamp;
+         has_previous_frame = !fresh_caches && IsLastFrame(stamp, new_stamp);
          stamp = new_stamp;
          if (has_previous_frame)
          {
@@ -1046,24 +1260,30 @@ struct YakuzaKiwamiDeviceData final : public GameDeviceData
       std::unordered_map<RigidPartKey, std::vector<Draw>, RigidPartKeyHash> previous;
       std::unordered_map<RigidPartKey, std::vector<Draw>, RigidPartKeyHash> current;
 
-      // A draw of part "key" with "world" in frame "present_count", against last frame's draws of the part: one with the same matrix (static), else the
-      // nearest within "g_object_mv_rigid_match_distance" (moved: its matrix goes to "*previous_world"), else none (new). An unchanged draw is looked for
-      // first, so a moving copy of an asset doesn't take a static copy's draw
+      // A draw of part "key" with "world" in frame "present_count", against last frame's draws of the part: one with the same matrix (static), else
+      // the nearest within "g_object_mv_rigid_match_distance" (moved: its matrix goes to "*previous_world"), else none (new). An unchanged draw is
+      // looked for first, so a moving copy of an asset doesn't take a static copy's draw
       RigidMotion Match(uint64_t present_count, const RigidPartKey& key, const std::array<float, world_matrix_floats>& world, std::array<float, world_matrix_floats>* previous_world)
       {
          const std::unique_lock lock(mutex);
          if (stamp != present_count)
          {
-            // The history is only the frame right before
-            if (stamp != UINT64_MAX && stamp + 1 == present_count)
+            if (IsLastFrame(stamp, present_count))
             {
                previous.swap(current);
+               // The parts still drawn keep their allocations (thousands a frame)
+               std::erase_if(current, [](auto& entry)
+                  {
+                     auto& [part, draws] = entry;
+                     const bool unused = draws.empty();
+                     draws.clear();
+                     return unused; });
             }
             else
             {
                previous.clear();
+               current.clear();
             }
-            current.clear();
             stamp = present_count;
          }
 
@@ -1112,9 +1332,20 @@ struct YakuzaKiwamiDeviceData final : public GameDeviceData
    // The predication target at "width" x "height". With "predication_pass.mutex" held
    bool EnsurePredicationTarget(reshade::api::device* device, uint64_t present_count, uint32_t width, uint32_t height)
    {
-      return EnsureD3D12GamePassTarget(&predication_pass, &predication, device, present_count, width, height, reshade::api::format::r8_unorm, reshade::api::resource_usage::render_target | reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::shader_resource, L"Luma YKR SMAA Predication");
+      return EnsureD3D12GamePassTarget(&predication_pass, &predication, device, present_count, width, height, reshade::api::format::r8_unorm, render_target_and_shader_resource, reshade::api::resource_usage::shader_resource, L"Luma YKR SMAA Predication");
    }
 };
+
+#if DEVELOPMENT
+// A texture of ours for "Mcp::RegisterTextures()", in the state it rests in, guarded by its pass' mutex
+template <DeviceData::GamePassD3D12 YakuzaKiwamiDeviceData::* pass, reshade::api::resource YakuzaKiwamiDeviceData::* texture, D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE>
+Mcp::DevTexture GetDevTexture(DeviceData& device_data)
+{
+   auto& game_device_data = static_cast<YakuzaKiwamiDeviceData&>(*device_data.game);
+   const std::shared_lock lock((game_device_data.*pass).mutex);
+   return {reinterpret_cast<ID3D12Resource*>((game_device_data.*texture).handle), state};
+}
+#endif
 
 class YakuzaKiwami final : public Game
 {
@@ -1135,17 +1366,17 @@ public:
       // The HUD is drawn straight onto the post-FXAA scene: the grade pre-scales the scene by game/UI paper white.
       GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('2');
 
-      // The game binds b1-b3, b5-b10, b12 and b13. Luma's cbuffers live in their own register space on D3D12 (SM 6), so these
-      // registers can't collide with the game's; b11 and b13 keep them out of the way of SM 5.0 tools too.
+      // The game binds b1-b3, b5-b10, b12 and b13. Luma's cbuffers live in their own register space on D3D12 (SM 6), so our b13 doesn't collide
+      // with the game's ("c_bool"). b11 is free in the game.
       luma_settings_cbuffer_index = 13;
       luma_data_cbuffer_index = 11;
 
       // Manual paper white sliders, not the OS reference level. Core shows the UI one on UI_DRAW_TYPE >= 1.
       use_os_reference_white_level = false;
 
-      // Root parameters of the object motion vectors (design B, "Object motion vectors" in NOTES.md), appended after Luma's CBVs to every
-      // root signature: the per-frame camera CBV, the per-draw constants, the current position cache (raw UAV) and the previous one (raw SRV).
-      // "DrawObjectMotionVectors()" binds them on its draws. Core reads this once at device init, which comes after OnInit.
+      // Root parameters of the object motion vectors, appended after Luma's CBVs to every root
+      // signature: the per-frame camera CBV, the per-draw constants, the current position cache (raw UAV) and the previous one (raw SRV).
+      // "DrawObjectMotionVectors()" binds them on its draws. Core reads this once at device init, which comes after "OnInit()".
       d3d12_game_root_parameters = {
          {.type = D3D12_ROOT_PARAMETER_TYPE_CBV, .shader_register = 9},
          {.type = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .shader_register = 8, .constant_count = 4},
@@ -1154,39 +1385,42 @@ public:
       };
 
       default_luma_global_game_settings.VideoAutoHDREnable = cb_luma_global_settings.GameSettings.VideoAutoHDREnable = 1.f;
-      default_luma_global_game_settings.VideoAutoHDRBoost = cb_luma_global_settings.GameSettings.VideoAutoHDRBoost = 0.5f; // peak ~165 nits
+      default_luma_global_game_settings.VideoAutoHDRBoost = cb_luma_global_settings.GameSettings.VideoAutoHDRBoost = 0.5f; // Peaks at 165 nits for an 80 nits paper white, and scales with it
       default_luma_global_game_settings.Dithering = cb_luma_global_settings.GameSettings.Dithering = 1.f;
       default_luma_global_game_settings.Exposure = cb_luma_global_settings.GameSettings.Exposure = 1.f;
       default_luma_global_game_settings.Contrast = cb_luma_global_settings.GameSettings.Contrast = 1.f;
       default_luma_global_game_settings.Saturation = cb_luma_global_settings.GameSettings.Saturation = 1.f;
       default_luma_global_game_settings.HighlightDechroma = cb_luma_global_settings.GameSettings.HighlightDechroma = 0.f;
+      default_luma_global_game_settings.ColorGradingIntensity = cb_luma_global_settings.GameSettings.ColorGradingIntensity = 1.f;
 
-      native_shaders_definitions.emplace(CompileTimeStringHash("YKR SMAA Predication PS"), ShaderDefinition{.file_name = "Luma_YKR_SMAAPredication", .type = reshade::api::pipeline_subobject_type::pixel_shader});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR SMAA Predication PS"), ShaderDefinition{.file_name = "Luma_YK_SMAAPredication", .type = reshade::api::pipeline_subobject_type::pixel_shader});
       native_shaders_definitions.emplace(CompileTimeStringHash("YKR SMAA T2x Blending Weight Calculation PS"), ShaderDefinition{.file_name = "Luma_SMAA_impl", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "smaa_blending_weight_calculation_ps", .defines_data = {{"SMAA_T2X", "1"}}});
       native_shaders_definitions.emplace(CompileTimeStringHash("YKR SMAA T2x Neighborhood Blending PS"), ShaderDefinition{.file_name = "Luma_SMAA_impl", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "smaa_neighborhood_blending_ps", .defines_data = {{"SMAA_T2X", "1"}}});
-      native_shaders_definitions.emplace(CompileTimeStringHash("YKR SMAA T2x Resolve PS"), ShaderDefinition{.file_name = "Luma_YKR_SMAAT2xResolve", .type = reshade::api::pipeline_subobject_type::pixel_shader});
-      native_shaders_definitions.emplace(CompileTimeStringHash("YKR DLAA Copy PS"), ShaderDefinition{.file_name = "Luma_YKR_DLAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "copy_ps"});
-      native_shaders_definitions.emplace(CompileTimeStringHash("YKR DLAA Motion Vectors PS"), ShaderDefinition{.file_name = "Luma_YKR_DLAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "motion_vectors_ps"});
-      native_shaders_definitions.emplace(CompileTimeStringHash("YKR DLAA Decode PS"), ShaderDefinition{.file_name = "Luma_YKR_DLAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "decode_ps"});
-      native_shaders_definitions.emplace(CompileTimeStringHash("YKR DLAA Encode PS"), ShaderDefinition{.file_name = "Luma_YKR_DLAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "encode_ps"});
-      native_shaders_definitions.emplace(CompileTimeStringHash("YKR XeGTAO Prefilter Depths CS"), ShaderDefinition{.file_name = "Luma_YKR_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "prefilter_depths16x16_cs"});
-      native_shaders_definitions.emplace(CompileTimeStringHash("YKR XeGTAO Main Pass CS"), ShaderDefinition{.file_name = "Luma_YKR_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "main_pass_cs"});
-      native_shaders_definitions.emplace(CompileTimeStringHash("YKR GT-VBAO Main Pass CS"), ShaderDefinition{.file_name = "Luma_YKR_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "gtvbao_main_pass_cs"});
-      native_shaders_definitions.emplace(CompileTimeStringHash("YKR GT-VBAO Temporal Main Pass CS"), ShaderDefinition{.file_name = "Luma_YKR_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "gtvbao_main_pass_cs", .defines_data = {{"GTVBAO_SLICE_COUNT", "1.0"}}});
-      native_shaders_definitions.emplace(CompileTimeStringHash("YKR XeGTAO Temporal Pass CS"), ShaderDefinition{.file_name = "Luma_YKR_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "temporal_pass_cs"});
-      native_shaders_definitions.emplace(CompileTimeStringHash("YKR XeGTAO Denoise Pass 1 CS"), ShaderDefinition{.file_name = "Luma_YKR_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "denoise_pass_cs", .defines_data = {{"XE_GTAO_FINAL_APPLY", "0"}}});
-      native_shaders_definitions.emplace(CompileTimeStringHash("YKR XeGTAO Denoise Pass 2 CS"), ShaderDefinition{.file_name = "Luma_YKR_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "denoise_pass_cs", .defines_data = {{"XE_GTAO_FINAL_APPLY", "1"}}});
-      native_shaders_definitions.emplace(CompileTimeStringHash("YKR XeGTAO Apply PS"), ShaderDefinition{.file_name = "Luma_YKR_XeGTAO", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "apply_ps"});
-      native_shaders_definitions.emplace(CompileTimeStringHash("YKR Bloom Fold PS"), ShaderDefinition{.file_name = "Luma_YKR_Bloom", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "fold_ps"});
-      native_shaders_definitions.emplace(CompileTimeStringHash("YKR Bloom Composite PS"), ShaderDefinition{.file_name = "Luma_YKR_Bloom", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "composite_ps"});
-      native_shaders_definitions.emplace(CompileTimeStringHash("YKR Bloom Apply PS"), ShaderDefinition{.file_name = "Luma_YKR_Bloom", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "apply_ps"});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR SMAA T2x Resolve PS"), ShaderDefinition{.file_name = "Luma_YK_SMAAT2xResolve", .type = reshade::api::pipeline_subobject_type::pixel_shader});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR DLAA Copy PS"), ShaderDefinition{.file_name = "Luma_YK_DLAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "copy_ps"});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR DLAA Motion Vectors PS"), ShaderDefinition{.file_name = "Luma_YK_DLAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "motion_vectors_ps"});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR DLAA Decode PS"), ShaderDefinition{.file_name = "Luma_YK_DLAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "decode_ps"});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR DLAA Encode PS"), ShaderDefinition{.file_name = "Luma_YK_DLAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "encode_ps"});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR DLAA Reactive Mask PS"), ShaderDefinition{.file_name = "Luma_YK_DLAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "reactive_mask_ps"});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR XeGTAO Prefilter Depths CS"), ShaderDefinition{.file_name = "Luma_YK_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "prefilter_depths16x16_cs"});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR XeGTAO Main Pass CS"), ShaderDefinition{.file_name = "Luma_YK_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "main_pass_cs"});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR GT-VBAO Main Pass CS"), ShaderDefinition{.file_name = "Luma_YK_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "gtvbao_main_pass_cs"});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR GT-VBAO Temporal Main Pass CS"), ShaderDefinition{.file_name = "Luma_YK_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "gtvbao_main_pass_cs", .defines_data = {{"GTVBAO_SLICE_COUNT", "1.0"}}});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR XeGTAO Temporal Pass CS"), ShaderDefinition{.file_name = "Luma_YK_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "temporal_pass_cs"});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR XeGTAO Denoise Pass 1 CS"), ShaderDefinition{.file_name = "Luma_YK_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "denoise_pass_cs", .defines_data = {{"XE_GTAO_FINAL_APPLY", "0"}}});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR XeGTAO Denoise Pass 2 CS"), ShaderDefinition{.file_name = "Luma_YK_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "denoise_pass_cs", .defines_data = {{"XE_GTAO_FINAL_APPLY", "1"}}});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR XeGTAO Apply PS"), ShaderDefinition{.file_name = "Luma_YK_XeGTAO", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "apply_ps"});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR Bloom Fold PS"), ShaderDefinition{.file_name = "Luma_YK_Bloom", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "fold_ps"});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR Bloom Composite PS"), ShaderDefinition{.file_name = "Luma_YK_Bloom", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "composite_ps"});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR Bloom Apply PS"), ShaderDefinition{.file_name = "Luma_YK_Bloom", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "apply_ps"});
 
       sr_game_tooltip = "DLAA only (no upscaling). Characters, hair, trees and moved world objects get their own motion; particles and other effects move with the camera's and can leave trails.\n";
 
       reshade::register_event<reshade::addon_event::barrier>(OnBarrier);
+      reshade::register_event<reshade::addon_event::clear_render_target_view>(OnClearParticleBuffer);
 #if DEVELOPMENT || TEST
-      // "Status Overlay": ReShade calls this every frame, with its overlay open or closed (its "OSD" overlays only draw on the splash). The present
-      // thread runs it, after Core's present counted the next frame: the "present" stamps are frames ago, 1 = drawn in the frame just presented.
+      // "Status Overlay": ReShade calls this every frame, with its overlay open or closed (its "OSD" overlays only draw on the splash). It runs on
+      // the present thread, after Core counted the next frame, so a "present" stamp of 1 frame ago was drawn in the frame just presented.
       reshade::register_event<reshade::addon_event::reshade_overlay>([](reshade::api::effect_runtime* runtime)
          {
             DeviceData* const device_data = runtime->get_device()->get_private_data<DeviceData>();
@@ -1205,7 +1439,6 @@ public:
             ImGui::SetNextWindowBgAlpha(0.6f);
             if (ImGui::Begin("Luma Status", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_AlwaysAutoResize))
             {
-               constexpr std::array<const char*, 4> sr_type_names = {"DLSS", "FSR", "Luma TAA", "XeSS"}; // SR::Type order
                const SR::InstanceData* const sr_instance_data = device_data->GetSRInstanceData();
                const bool dlaa_active = game_device_data.dlaa_active.load(std::memory_order_relaxed);
                if (device_data->sr_type == SR::Type::None || !sr_instance_data)
@@ -1216,7 +1449,7 @@ public:
                {
                   const char* const version_name = sr_instance_data->version_name.load();
                   const SR::SettingsData& sr_settings = sr_instance_data->settings_data;
-                  ImGui::Text("SR: %s%s%s | active %s | drawn %s", sr_type_names[size_t(device_data->sr_type)], version_name ? " " : "", version_name ? version_name : "", dlaa_active ? "yes" : "no", age(game_device_data.dlaa_drawn_present.load(std::memory_order_relaxed)).c_str());
+                  ImGui::Text("SR: %s%s%s | active %s | drawn %s", SR::GetTypeName(device_data->sr_type), version_name ? " " : "", version_name ? version_name : "", dlaa_active ? "yes" : "no", age(game_device_data.dlaa_drawn_present.load(std::memory_order_relaxed)).c_str());
                   ImGui::Text("    %ux%u -> %ux%u | preset %u | mip bias %.2f", sr_settings.render_width, sr_settings.render_height, sr_settings.output_width, sr_settings.output_height, sr_settings.render_preset,
                      (dlaa_active && g_dlaa_mip_bias) ? sr_implementations[device_data->sr_type]->GetMipLODBias(sr_instance_data) : 0.f);
                }
@@ -1251,54 +1484,41 @@ public:
 #endif
 #if DEVELOPMENT
       Mcp::RegisterToggles({{"hide_ui", &g_hide_ui}, {"smaa_enable", &g_smaa_enable}, {"smaa_predication", &g_smaa_predication}, {"smaa_t2x", &g_smaa_t2x}, {"dlaa_mip_bias", &g_dlaa_mip_bias}, {"object_motion_vectors", &g_object_motion_vectors},
-         {"object_mv.rigid", &g_object_mv_rigid}, {"luma_bloom_enable", &g_luma_bloom_enable}, {"gtao_enable", &g_gtao_enable}, { "gtvbao_enable",
+         {"object_mv.rigid", &g_object_mv_rigid}, {"sr_reactive_enable", &g_sr_reactive_enable}, {"luma_bloom_enable", &g_luma_bloom_enable}, {"gtao_enable", &g_gtao_enable}, { "gtvbao_enable",
             &g_gtvbao_enable }});
       Mcp::RegisterValues({{"object_mv.match_distance", &g_object_mv_match_distance, 0.f, 10.f}, {"object_mv.max_distance", &g_object_mv_max_distance, 0.f, 100.f}, {"object_mv.rigid_match_distance", &g_object_mv_rigid_match_distance, 0.f, 10.f},
-         {"bloom_intensity", &g_bloom_intensity, 0.f, 2.f}, {"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f},
-         {"gtao_history_weight", &g_gtao_history_weight, 0.f, 0.98f}});
-      Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_MOTION_VECTORS}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"gtao_temporal", &g_gtao_temporal, 0, 2}});
+         {"bloom_intensity", &g_bloom_intensity, 0.f, 2.f}, {"color_grading_intensity", &cb_luma_global_settings.GameSettings.ColorGradingIntensity, 0.f, 1.f}, {"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f},
+         {"gtao_history_weight", &g_gtao_history_weight, 0.f, 0.98f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}});
+      Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"gtao_temporal", &g_gtao_temporal, 0, 2}});
       for (size_t i = 0; i < MV_COUNT; i++)
       {
          Mcp::RegisterCounter(object_motion_count_names[i], &object_motion_counts_frame[i]);
       }
+      Mcp::RegisterCounter("sr.reactive_draws", &reactive_draws_frame);
       Mcp::RegisterTextures({
-         {"smaa.predication", [](DeviceData& device_data) -> Mcp::DevTexture
+         {"smaa.predication", &GetDevTexture<&YakuzaKiwamiDeviceData::predication_pass, &YakuzaKiwamiDeviceData::predication>},
+         {"gtao.final", &GetDevTexture<&YakuzaKiwamiDeviceData::gtao_pass, &YakuzaKiwamiDeviceData::gtao_final>},
+         {"bloom.input", &GetDevTexture<&YakuzaKiwamiDeviceData::bloom_fold_pass, &YakuzaKiwamiDeviceData::bloom_input>},
+         {"smaa.t2x_0", [](DeviceData& device_data) -> Mcp::DevTexture
             {
                auto& game_device_data = static_cast<YakuzaKiwamiDeviceData&>(*device_data.game);
-               const std::shared_lock lock(game_device_data.predication_pass.mutex);
-               return {reinterpret_cast<ID3D12Resource*>(game_device_data.predication.handle), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE};
+               const std::shared_lock lock(game_device_data.t2x_pass.mutex);
+               return {reinterpret_cast<ID3D12Resource*>(game_device_data.t2x_frames[0].handle), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE};
             }},
-         {"dlaa.depth", [](DeviceData& device_data) -> Mcp::DevTexture
+         {"smaa.t2x_1", [](DeviceData& device_data) -> Mcp::DevTexture
             {
                auto& game_device_data = static_cast<YakuzaKiwamiDeviceData&>(*device_data.game);
-               const std::shared_lock lock(game_device_data.copy_pass.mutex);
-               return {reinterpret_cast<ID3D12Resource*>(game_device_data.depth_copy.handle), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE};
+               const std::shared_lock lock(game_device_data.t2x_pass.mutex);
+               return {reinterpret_cast<ID3D12Resource*>(game_device_data.t2x_frames[1].handle), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE};
             }},
-         {mv_debug_view_texture, [](DeviceData& device_data) -> Mcp::DevTexture
-            {
-               auto& game_device_data = static_cast<YakuzaKiwamiDeviceData&>(*device_data.game);
-               const std::shared_lock lock(game_device_data.motion_vector_pass.mutex);
-               return {reinterpret_cast<ID3D12Resource*>(game_device_data.motion_vectors.handle), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE};
-            }},
-         // Read at present, after DLAA cleared it to the marker for the next frame: the object motion vectors of the frame are the second input of its "DLAA Motion Vectors" trace entry
-         {"dlaa.object_motion_vectors", [](DeviceData& device_data) -> Mcp::DevTexture
-            {
-               auto& game_device_data = static_cast<YakuzaKiwamiDeviceData&>(*device_data.game);
-               const std::shared_lock lock(game_device_data.motion_vector_pass.mutex);
-               return {reinterpret_cast<ID3D12Resource*>(game_device_data.object_motion_vectors.handle), D3D12_RESOURCE_STATE_RENDER_TARGET};
-            }},
-         {"dlaa.decoded", [](DeviceData& device_data) -> Mcp::DevTexture
-            {
-               auto& game_device_data = static_cast<YakuzaKiwamiDeviceData&>(*device_data.game);
-               const std::shared_lock lock(game_device_data.color_pass.mutex);
-               return {reinterpret_cast<ID3D12Resource*>(game_device_data.decoded_scene.handle), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE};
-            }},
-         {"dlaa.output", [](DeviceData& device_data) -> Mcp::DevTexture
-            {
-               auto& game_device_data = static_cast<YakuzaKiwamiDeviceData&>(*device_data.game);
-               const std::shared_lock lock(game_device_data.color_pass.mutex);
-               return {reinterpret_cast<ID3D12Resource*>(game_device_data.dlaa_output.handle), D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
-            }},
+         {"dlaa.depth", &GetDevTexture<&YakuzaKiwamiDeviceData::copy_pass, &YakuzaKiwamiDeviceData::depth_copy>},
+         {mv_debug_view_texture, &GetDevTexture<&YakuzaKiwamiDeviceData::motion_vector_pass, &YakuzaKiwamiDeviceData::motion_vectors>},
+         // Read at present, after DLAA cleared it to the marker for the next frame. This frame's object motion vectors are the second input of the
+         // "Luma DLAA Motion Vectors" trace entry.
+         {"dlaa.object_motion_vectors", &GetDevTexture<&YakuzaKiwamiDeviceData::motion_vector_pass, &YakuzaKiwamiDeviceData::object_motion_vectors, D3D12_RESOURCE_STATE_RENDER_TARGET>},
+         {reactive_debug_view_texture, &GetDevTexture<&YakuzaKiwamiDeviceData::reactive_pass, &YakuzaKiwamiDeviceData::reactive_mask_view>},
+         {"dlaa.decoded", &GetDevTexture<&YakuzaKiwamiDeviceData::color_pass, &YakuzaKiwamiDeviceData::decoded_scene>},
+         {"dlaa.output", &GetDevTexture<&YakuzaKiwamiDeviceData::color_pass, &YakuzaKiwamiDeviceData::dlaa_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS>},
       });
 #endif
    }
@@ -1308,6 +1528,35 @@ public:
       device_data.game = new YakuzaKiwamiDeviceData;
    }
 
+   void OnInitDevice(NativeDevice* native_device, DeviceData& device_data) override
+   {
+      [[maybe_unused]] const bool loaded = device_data.recipes.LoadFromFile(CompileTimeStringHash("material_hdr"), "material_hdr");
+      ASSERT_ONCE_MSG(loaded, "Failed to load the materials' DXP recipe");
+   }
+
+   // Continues the materials' inline tonemap in HDR and guards their light buffer reads (Shaders/Yakuza Kiwami/Recipes/material_hdr.recipe.yml).
+   // Called on the threads the game creates its pipelines on. A replacement file of the same shader wins over it.
+   std::optional<dxp::RecipeReport> PatchShaderRecipeSync(DeviceData& device_data, const Patch::ShaderPatchRequest& request) override
+   {
+      const auto recipe = device_data.recipes.GetRecipe(CompileTimeStringHash("material_hdr"));
+      if (!recipe || request.type != reshade::api::pipeline_subobject_type::pixel_shader)
+      {
+         return std::nullopt;
+      }
+
+      auto report = recipe->Execute(std::span(reinterpret_cast<const uint8_t*>(request.shader_container), request.shader_container_size), dxp::PatchOptions{});
+      if (!report)
+      {
+         reshade::log::message(reshade::log::level::warning, std::format("[Patch] The material recipe failed on the shader {:08X}: {}", request.shader_hash, report.error()).c_str());
+         return std::nullopt;
+      }
+      if (!report->modified)
+      {
+         return std::nullopt;
+      }
+      return std::move(*report);
+   }
+
    DrawOrDispatchOverrideType OnDrawOrDispatch(NativeDevice* native_device, NativeCommandList* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
    {
       auto& game_device_data = static_cast<YakuzaKiwamiDeviceData&>(*device_data.game);
@@ -1315,8 +1564,8 @@ public:
       // DLAA or SMAA T2x: the motion vectors are made
       const bool motion_active = game_device_data.dlaa_active.load(std::memory_order_relaxed) || game_device_data.t2x_active.load(std::memory_order_relaxed);
 
-      // "Hide Gameplay UI": the game's draws of the phases after FXAA are skipped, 0x19 (the world-space HUD, cutscene and menu backgrounds) and
-      // 0x1a (the HUD, menus, messages), but the screen effects, the copy, the output and the videos
+      // "Hide Gameplay UI" skips the game's draws of the phases after FXAA: 0x19 (the world-space HUD, cutscene and menu backgrounds) and 0x1a
+      // (the HUD, menus, messages). The screen effects, the 0x19 copy, "ps_render_fb" and the videos stay.
       if (g_hide_ui && screen_effect_depth == 0 && !original_shader_hashes.Contains(shader_hashes_hud_phase_kept))
       {
          const uint32_t hud_phase = GetFramePhase();
@@ -1326,10 +1575,12 @@ public:
             return DrawOrDispatchOverrideType::Replaced;
          }
       }
-      const bool is_color_correct = original_shader_hashes.Contains(shader_hashes_color_correct);
+      const bool is_handled = original_shader_hashes.Contains(shader_hashes_handled);
+      const bool is_ungraded_color_correct = is_handled && original_shader_hashes.Contains(shader_hashes_color_correct_ungraded) && IsUngradedColorCorrect(cmd_list_data, game_device_data, device_data.present_count.load(std::memory_order_relaxed));
+      const bool is_color_correct = is_ungraded_color_correct || (is_handled && original_shader_hashes.Contains(shader_hashes_color_correct));
       if (is_color_correct)
       {
-         // The last pass of the scene's post (DLSS best practices BK-1: Core's upscaler indicator)
+         // The last pass of the scene's post. Core's SR indicator reads it (BK-1 in DLSS-Best-Practices.md)
          device_data.has_drawn_main_post_processing = true;
       }
       if (motion_active && is_color_correct)
@@ -1342,60 +1593,52 @@ public:
          scene_writer = {.resource = state.render_target_views[0].resource, .desc = state.render_target_descs[0], .state = reshade::api::resource_usage::render_target, .present_count = device_data.present_count.load(std::memory_order_relaxed)};
       }
 
-      // The anchor (the world matrix' translation: bone 0, or a rigid part's c_matW, from the constant mirror's cb10 of the draw being recorded on this
-      // thread) tells the instances of an asset apart for the object motion vectors; it reads the mirror in release builds too
-      std::array<float, world_matrix_floats> world = {};
-      std::array<float, 3> anchor = {};
-      bool anchor_read = false;
       const bool is_object_prepass = original_shader_hashes.Contains(shader_hashes_object_prepass);
+      if (!is_handled && !is_object_prepass)
+      {
+         return DrawOrDispatchOverrideType::None;
+      }
+      if (g_sr_reactive_enable && original_shader_hashes.Contains(shader_hashes_particle_composite))
+      {
+         DrawReactiveMask(cmd_list_data, device_data, &game_device_data);
+      }
+
+      // The world matrix of the draw being recorded on this thread (bone 0, or a rigid part's c_matW), from cb10 in the constant mirror, which
+      // release builds have too. Its translation is the anchor that tells the instances of an asset apart for the object motion vectors
+      std::optional<std::array<float, world_matrix_floats>> world;
+      // The offline patched pair of the draw, found by both of its shaders, as neither tells a prepass draw alone: ps_depth's bytecode is also
+      // ps_zero's and the confetti shadow's PS, and vs_depth_skin's is the highlight mask's VS
+      const MotionVectorShaders::Pair* motion_vector_pair = nullptr;
       if (is_object_prepass)
       {
          if (const uint8_t* const mirror = GetConstantMirror())
          {
-            std::memcpy(world.data(), mirror + mirror_data_offset + cb10_base_offset, world_matrix_size);
-            anchor_read = true;
+            std::memcpy(world.emplace().data(), mirror + mirror_data_offset + cb10_base_offset, world_matrix_size);
          }
-         anchor = {world[3], world[7], world[11]};
-      }
-
-      // The offline patched pair of the draw, by both of its shaders: ps_depth's bytecode is also ps_zero's and the confetti shadow's PS, and
-      // vs_depth_skin's the highlight mask's VS, so neither tells a prepass draw alone
-      const MotionVectorShaders::Pair* motion_vector_pair = nullptr;
-      if (is_object_prepass)
-      {
          const auto pair = std::ranges::find_if(MotionVectorShaders::PAIRS, [&original_shader_hashes](const MotionVectorShaders::Pair& candidate)
             { return candidate.vertex_shader_hash == original_shader_hashes.vertex_shaders[0] && candidate.pixel_shader_hash == original_shader_hashes.pixel_shaders[0]; });
          motion_vector_pair = ((pair != std::end(MotionVectorShaders::PAIRS)) ? &*pair : nullptr);
       }
-      CountObjectMotion(MV_DIAG_DRAWS); // TEMP diagnostic
-      if (is_object_prepass && motion_active)
-      {
-         CountObjectMotion(MV_DIAG_PREPASS);
-      }
-      if (motion_vector_pair && motion_active)
-      {
-         CountObjectMotion(MV_DIAG_PAIR);
-      }
       const bool is_normals_prepass = original_shader_hashes.Contains(shader_hashes_depth_prepass);
       if (is_normals_prepass || motion_vector_pair)
       {
-         game_device_data.scene_depth_format.store(state.depth_stencil_view.format, std::memory_order_relaxed);
-         game_device_data.scene_depth.store(state.depth_stencil_view.resource, std::memory_order_relaxed);
-         // Only the ps_normal family writes the view normals (fx_ssao_test's t1): the hair depth pair (ps_depth_pt, also a motion vector pair) draws
-         // into another target of the same size and format, on another thread, so taking its RT0 fed XeGTAO a color buffer as normals in some frames
+         reshade::api::device* const device = cmd_list_data.cmd_list->get_device();
+         const uint64_t present_count = device_data.present_count.load(std::memory_order_relaxed);
+         game_device_data.scene_depth.Latch(device, state.depth_stencil_view, present_count);
+         // Only the ps_normal family writes the view normals (fx_ssao_test's t1). The hair depth pair (ps_depth_pt, also a motion vector pair) draws
+         // into another target of the same size and format, on another thread: its RT0 would feed XeGTAO a color buffer as normals in some frames
          if (is_normals_prepass && !state.render_target_views.empty())
          {
-            game_device_data.scene_normals_format.store(state.render_target_views[0].format, std::memory_order_relaxed);
-            game_device_data.scene_normals.store(state.render_target_views[0].resource, std::memory_order_relaxed);
+            game_device_data.scene_normals.Latch(device, state.render_target_views[0], present_count);
          }
       }
       // The rigid world's parts against last frame's: a static or new one keeps the camera motion (exact for it), a moved one draws its own
       std::array<float, world_matrix_floats> previous_world = {};
       bool rigid_moved = false;
-      if (motion_active && g_object_motion_vectors && g_object_mv_rigid && anchor_read && original_shader_hashes.Contains(shader_hashes_rigid_prepass) && !state.vertex_buffers.empty() && state.depth_stencil_view.resource == game_device_data.scene_depth.load(std::memory_order_relaxed))
+      if (motion_active && g_object_motion_vectors && g_object_mv_rigid && world && original_shader_hashes.Contains(shader_hashes_rigid_prepass) && !state.vertex_buffers.empty() && game_device_data.scene_depth.Holds(state.depth_stencil_view.resource))
       {
          const RigidPartKey key = {.vertex_buffer = {.buffer = state.vertex_buffers[0].buffer, .offset = state.vertex_buffers[0].offset}, .first_index = last_draw_dispatch_data.first_index};
-         switch (game_device_data.rigid_draws.Match(device_data.present_count.load(std::memory_order_relaxed), key, world, &previous_world))
+         switch (game_device_data.rigid_draws.Match(device_data.present_count.load(std::memory_order_relaxed), key, *world, &previous_world))
          {
          case RigidMotion::STATIC:
             CountObjectMotion(MV_RIGID_STATIC);
@@ -1410,7 +1653,7 @@ public:
          }
       }
       // Before the depth prepass return: the skinned ps_normal pair is in that list
-      if (motion_active && g_object_motion_vectors && DrawObjectMotionVectors(native_device, native_device_context, cmd_list_data, device_data, &game_device_data, motion_vector_pair, anchor_read, anchor, (rigid_moved ? &previous_world : nullptr)))
+      if (motion_active && g_object_motion_vectors && DrawObjectMotionVectors(native_device, native_device_context, cmd_list_data, device_data, &game_device_data, motion_vector_pair, world, (rigid_moved ? &previous_world : nullptr)))
       {
          return DrawOrDispatchOverrideType::Replaced;
       }
@@ -1419,8 +1662,8 @@ public:
          return DrawOrDispatchOverrideType::None;
       }
 
-      // Barriers are invalid in a native render pass (the Luma passes refuse to draw there too)
-      // Not under DLAA, where SMAA doesn't run (a frame DLAA can't draw gets SMAA without the predication)
+      // The passes below don't draw in a native render pass, where barriers are invalid.
+      // No predication under DLAA, where SMAA doesn't run (a frame DLAA can't draw gets SMAA without it)
       const bool predicate = g_smaa_enable && g_smaa_predication && !game_device_data.dlaa_active.load(std::memory_order_relaxed);
       const bool is_predication_draw = predicate && original_shader_hashes.Contains(shader_hashes_ssao);
       const bool is_depth_copy_draw = motion_active && original_shader_hashes.Contains(shader_hashes_depth_copy);
@@ -1434,33 +1677,30 @@ public:
       const bool is_gtao_draw = g_gtao_enable && is_ssao_test;
       if (!state.in_render_pass && (is_predication_draw || is_depth_copy_draw || is_gtao_draw))
       {
-         const reshade::api::resource depth = {game_device_data.scene_depth.load(std::memory_order_relaxed)};
-         if (depth.handle == 0)
+         const uint64_t present_count = device_data.present_count.load(std::memory_order_relaxed);
+         const std::optional<LatchedSurface::Surface> scene_depth = game_device_data.scene_depth.Get(present_count);
+         if (!scene_depth)
          {
             return DrawOrDispatchOverrideType::None;
          }
          reshade::api::device* const device = cmd_list_data.cmd_list->get_device();
-         const reshade::api::resource_desc depth_desc = device->get_resource_desc(depth);
-         const uint32_t width = depth_desc.texture.width;
-         const uint32_t height = depth_desc.texture.height;
+         const reshade::api::resource depth = scene_depth->resource;
+         const uint32_t width = scene_depth->width;
+         const uint32_t height = scene_depth->height;
          game_device_data.depth_width.store(width, std::memory_order_relaxed);
          game_device_data.depth_height.store(height, std::memory_order_relaxed);
-         const uint64_t present_count = device_data.present_count.load(std::memory_order_relaxed);
-         const reshade::api::format depth_format = reshade::api::format_to_default_typed(game_device_data.scene_depth_format.load(std::memory_order_relaxed));
+         const reshade::api::format depth_format = reshade::api::format_to_default_typed(scene_depth->format);
          if (is_predication_draw)
          {
             std::unique_lock lock(game_device_data.predication_pass.mutex);
             if (game_device_data.EnsurePredicationTarget(device, present_count, width, height))
             {
                const reshade::api::resource target = game_device_data.predication;
-               // "DrawFullscreenPassD3D12()" takes it. A target retired meanwhile lives on until the lists recorded with it ran.
+               // "DrawFullscreenPassD3D12()" takes this mutex. A target retired meanwhile lives on until the lists recorded with it ran.
                lock.unlock();
-               const reshade::api::resource_view_desc target_desc(reshade::api::resource_view_type::texture_2d, reshade::api::format::r8_unorm, 0, 1, 0, 1);
                // TW2's validated tolerance (2% of view depth), standard Z
                const float params[] = {0.02f, 0.f};
-               cmd_list_data.cmd_list->barrier(target, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
-               const bool drawn = DrawFullscreenPassD3D12(cmd_list_data, device_data, &game_device_data.predication_pass, CompileTimeStringHash("YKR SMAA Predication PS"), "SMAA Predication", "Luma SMAA Predication", depth, depth_format, target, target_desc, params);
-               cmd_list_data.cmd_list->barrier(target, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
+               const bool drawn = DrawIntoRestingTarget(cmd_list_data, device_data, &game_device_data.predication_pass, CompileTimeStringHash("YKR SMAA Predication PS"), "SMAA Predication", "Luma SMAA Predication", std::array{D3D12FullscreenSource{.resource = depth, .format = depth_format}}, target, reshade::api::format::r8_unorm, params);
                if (drawn)
                {
                   lock.lock();
@@ -1471,14 +1711,11 @@ public:
          if (is_depth_copy_draw)
          {
             std::unique_lock lock(game_device_data.copy_pass.mutex);
-            if (EnsureD3D12GamePassTarget(&game_device_data.copy_pass, &game_device_data.depth_copy, device, present_count, width, height, reshade::api::format::r32_float, reshade::api::resource_usage::render_target | reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::shader_resource, L"Luma YKR DLAA Depth"))
+            if (EnsureD3D12GamePassTarget(&game_device_data.copy_pass, &game_device_data.depth_copy, device, present_count, width, height, reshade::api::format::r32_float, render_target_and_shader_resource, reshade::api::resource_usage::shader_resource, L"Luma YKR DLAA Depth"))
             {
                const reshade::api::resource target = game_device_data.depth_copy;
                lock.unlock();
-               const reshade::api::resource_view_desc target_desc(reshade::api::resource_view_type::texture_2d, reshade::api::format::r32_float, 0, 1, 0, 1);
-               cmd_list_data.cmd_list->barrier(target, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
-               const bool drawn = DrawFullscreenPassD3D12(cmd_list_data, device_data, &game_device_data.copy_pass, CompileTimeStringHash("YKR DLAA Copy PS"), "DLAA Depth Copy", "Luma DLAA Depth Copy", depth, depth_format, target, target_desc, {});
-               cmd_list_data.cmd_list->barrier(target, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
+               const bool drawn = DrawIntoRestingTarget(cmd_list_data, device_data, &game_device_data.copy_pass, CompileTimeStringHash("YKR DLAA Copy PS"), "DLAA Depth Copy", "Luma DLAA Depth Copy", std::array{D3D12FullscreenSource{.resource = depth, .format = depth_format}}, target, reshade::api::format::r32_float, {});
                if (drawn)
                {
                   lock.lock();
@@ -1549,9 +1786,7 @@ public:
       }
       if (g_luma_bloom_enable && is_glow_pass0 && !state.render_target_views.empty())
       {
-         game_device_data.glow_level0_format.store(state.render_target_views[0].format, std::memory_order_relaxed);
-         game_device_data.glow_level0.store(state.render_target_views[0].resource, std::memory_order_relaxed);
-         return DrawOrDispatchOverrideType::None;
+         game_device_data.glow_level0.Latch(cmd_list_data.cmd_list->get_device(), state.render_target_views[0], device_data.present_count.load(std::memory_order_relaxed));
       }
       if (g_luma_bloom_enable && original_shader_hashes.Contains(shader_hashes_glow_pass1))
       {
@@ -1585,10 +1820,9 @@ public:
          return DrawOrDispatchOverrideType::None;
       }
       const bool is_glow_pass2 = original_shader_hashes.Contains(shader_hashes_glow_pass2);
-      if (is_glow_pass2 && !state.render_target_views.empty())
+      if ((is_glow_pass2 || original_shader_hashes.Contains(shader_hashes_glow_pass2_5)) && !state.render_target_views.empty())
       {
-         game_device_data.glow_target_format.store(state.render_target_views[0].format, std::memory_order_relaxed);
-         game_device_data.glow_target.store(state.render_target_views[0].resource, std::memory_order_relaxed);
+         game_device_data.glow_target.Latch(cmd_list_data.cmd_list->get_device(), state.render_target_views[0], device_data.present_count.load(std::memory_order_relaxed));
       }
       if (g_luma_bloom_enable && is_glow_pass2 && !glow_aberration_drawn && DrawLumaBloom(cmd_list_data, device_data, &game_device_data))
       {
@@ -1596,63 +1830,29 @@ public:
          return DrawOrDispatchOverrideType::Replaced;
       }
       // Always replaced (not only for "Bloom Intensity"): the fp16 scene lost the 8-bit cap of the game's additive blend, see "apply_ps"
-      if (original_shader_hashes.Contains(shader_hashes_glow_composite) && !state.render_target_views.empty() && !state.render_target_descs.empty())
+      if (original_shader_hashes.Contains(shader_hashes_glow_composite) && DrawGlowComposite(cmd_list_data, device_data, &game_device_data))
       {
-         const D3D12_BLEND_DESC* const blend = ((cmd_list_data.bound_cached_pipeline && cmd_list_data.bound_cached_pipeline->capture) ? cmd_list_data.bound_cached_pipeline->capture->Find<D3D12_BLEND_DESC>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND) : nullptr);
-         const reshade::api::resource glow = {game_device_data.glow_target.load(std::memory_order_relaxed)};
-         if (blend && blend->RenderTarget[0].BlendEnable && blend->RenderTarget[0].SrcBlend == D3D12_BLEND_ONE && blend->RenderTarget[0].DestBlend == D3D12_BLEND_ONE && glow.handle != 0)
-         {
-            const float intensity = (g_luma_bloom_enable ? g_bloom_intensity : 1.f);
-            if (intensity <= 0.f)
-            {
-               return DrawOrDispatchOverrideType::Replaced;
-            }
-            const reshade::api::resource scene = {state.render_target_views[0].resource};
-            reshade::api::device* const device = cmd_list_data.cmd_list->get_device();
-            const reshade::api::resource_desc scene_desc = device->get_resource_desc(scene);
-            std::unique_lock lock(game_device_data.bloom_apply_pass.mutex);
-            if (EnsureD3D12GamePassTarget(&game_device_data.bloom_apply_pass, &game_device_data.glow_scene_copy, device, device_data.present_count.load(std::memory_order_relaxed), scene_desc.texture.width, scene_desc.texture.height, scene_desc.texture.format, reshade::api::resource_usage::copy_dest | reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::shader_resource, L"Luma YKR Glow Scene Copy") &&
-                device->get_resource_desc(game_device_data.glow_scene_copy).texture.format == scene_desc.texture.format)
-            {
-               const reshade::api::resource scene_copy = game_device_data.glow_scene_copy;
-               // "DrawFullscreenPassD3D12()" takes it. A copy retired meanwhile lives on until the lists recorded with it ran.
-               lock.unlock();
-               // The scene is a render target at this draw
-               const reshade::api::resource copy_resources[] = {scene, scene_copy};
-               const reshade::api::resource_usage copy_from[] = {reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource};
-               const reshade::api::resource_usage copy_to[] = {reshade::api::resource_usage::copy_source, reshade::api::resource_usage::copy_dest};
-               cmd_list_data.cmd_list->barrier(2, copy_resources, copy_from, copy_to);
-               cmd_list_data.cmd_list->copy_resource(scene, scene_copy);
-               cmd_list_data.cmd_list->barrier(2, copy_resources, copy_to, copy_from);
-               // "GlowConstants" after the target's size: whether the scene is the HDR one (in the weight scale), the intensity
-               const float constants[] = {(cb_luma_global_settings.DisplayMode == DisplayModeType::HDR ? 1.f : 0.f), intensity};
-               const D3D12FullscreenSource sources[] = {{.resource = glow, .format = game_device_data.glow_target_format.load(std::memory_order_relaxed)}, {.resource = scene_copy, .format = reshade::api::format_to_default_typed(scene_desc.texture.format)}};
-               if (DrawFullscreenPassD3D12(cmd_list_data, device_data, &game_device_data.bloom_apply_pass, CompileTimeStringHash("YKR Bloom Apply PS"), "Bloom Apply", "Luma Bloom Apply", sources, scene, state.render_target_descs[0], constants))
-               {
-                  return DrawOrDispatchOverrideType::Replaced;
-               }
-            }
-         }
+         return DrawOrDispatchOverrideType::Replaced;
       }
 
       if (original_shader_hashes.Contains(shader_hashes_fxaa_input) && !state.render_target_views.empty())
       {
-         game_device_data.fxaa_input_format.store(state.render_target_views[0].format, std::memory_order_relaxed);
-         game_device_data.fxaa_input.store(state.render_target_views[0].resource, std::memory_order_relaxed);
+         game_device_data.fxaa_input.Latch(cmd_list_data.cmd_list->get_device(), state.render_target_views[0], device_data.present_count.load(std::memory_order_relaxed));
          return DrawOrDispatchOverrideType::None;
       }
 
       if (!state.in_render_pass && original_shader_hashes.Contains(shader_hashes_fxaa))
       {
-         const reshade::api::resource color = {game_device_data.fxaa_input.load(std::memory_order_relaxed)};
-         if (color.handle == 0 || state.render_target_views.empty() || state.render_target_descs.empty() || state.render_target_views[0].resource == 0 || state.render_target_views[0].resource == color.handle)
+         const uint64_t present_count = device_data.present_count.load(std::memory_order_relaxed);
+         const std::optional<LatchedSurface::Surface> fxaa_input = game_device_data.fxaa_input.Get(present_count);
+         if (!fxaa_input || state.render_target_views.empty() || state.render_target_descs.empty() || state.render_target_views[0].resource == 0 || state.render_target_views[0].resource == fxaa_input->resource.handle)
          {
             return DrawOrDispatchOverrideType::None;
          }
          const reshade::api::resource target = {state.render_target_views[0].resource};
-         const reshade::api::format color_format = game_device_data.fxaa_input_format.load(std::memory_order_relaxed);
-         const uint64_t present_count = device_data.present_count.load(std::memory_order_relaxed);
-         // DLAA antialiased the scene: the canvas goes through as it is, sharpened as SMAA's output is (the same gamma canvas, its alpha unused after FXAA)
+         const reshade::api::resource color = fxaa_input->resource;
+         const reshade::api::format color_format = fxaa_input->format;
+         // DLAA antialiased the scene: the canvas is copied as it is, or sharpened as SMAA's output is (the same gamma canvas, its alpha unused)
          if (game_device_data.dlaa_drawn_present.load(std::memory_order_relaxed) == present_count)
          {
             bool drawn = false;
@@ -1690,86 +1890,11 @@ public:
          }
          // "Luma_SMAA_impl.hlsl": the predication's scale and strength, plain ULTRA without it
          const float smaa_constants[4] = {(predicated ? 2.f : 1.f), (predicated ? 0.5f : 0.f), 0.f, 0.f};
-         // SMAA T2x: once a frame, from the motion vectors DLAA's pass made for it. Without any piece the 1x SMAA below runs
-         if (game_device_data.t2x_active.load(std::memory_order_relaxed) && game_device_data.t2x_claimed_present.exchange(present_count, std::memory_order_relaxed) != present_count)
+         // SMAA T2x, once a frame, with the motion vectors "DrawDLAA()" made for it. The 1x SMAA below runs if anything is missing
+         if (game_device_data.t2x_active.load(std::memory_order_relaxed) && game_device_data.t2x_claimed_present.exchange(present_count, std::memory_order_relaxed) != present_count &&
+             DrawSMAAT2x(cmd_list_data, device_data, &game_device_data, color, color_format, predication, target_desc.texture.width, target_desc.texture.height, smaa_constants))
          {
-            reshade::api::resource motion_vectors = {};
-            {
-               const std::shared_lock lock(game_device_data.motion_vector_pass.mutex);
-               // Recorded at the ccr draw, maybe on another worker (see "IsThisOrLastFrame()")
-               if (IsThisOrLastFrame(game_device_data.motion_vectors_present.load(std::memory_order_relaxed), present_count))
-               {
-                  motion_vectors = game_device_data.motion_vectors;
-               }
-            }
-            if (motion_vectors.handle != 0)
-            {
-               const reshade::api::resource_desc motion_vectors_desc = device->get_resource_desc(motion_vectors);
-               float applied_jitter_x = 0.f;
-               {
-                  const std::shared_lock lock(camera_state.mutex);
-                  applied_jitter_x = (camera_state.capture ? camera_state.capture->jitter_pixels[0] : 0.f);
-               }
-               // A sample offset of (+0.25, +0.25) takes the area texture's subsample 1, (-0.25, -0.25) the 2 (0: no jitter)
-               float subsample_index = 0.f;
-               if (applied_jitter_x != 0.f)
-               {
-                  subsample_index = ((applied_jitter_x > 0.f) ? 1.f : 2.f);
-               }
-               const uint32_t current_frame = uint32_t(present_count & 1);
-               std::array<reshade::api::resource, 3> frames = {};
-               bool history_valid = false;
-               if (motion_vectors_desc.texture.width == target_desc.texture.width && motion_vectors_desc.texture.height == target_desc.texture.height)
-               {
-                  const std::unique_lock lock(game_device_data.t2x_pass.mutex);
-                  bool created_frames[2] = {};
-                  if (EnsureD3D12GamePassTarget(&game_device_data.t2x_pass, &game_device_data.t2x_frames[0], device, present_count, target_desc.texture.width, target_desc.texture.height, reshade::api::format::r16g16b16a16_float, reshade::api::resource_usage::render_target | reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::shader_resource, L"Luma YKR SMAA T2x Frame 0", &created_frames[0]) &&
-                      EnsureD3D12GamePassTarget(&game_device_data.t2x_pass, &game_device_data.t2x_frames[1], device, present_count, target_desc.texture.width, target_desc.texture.height, reshade::api::format::r16g16b16a16_float, reshade::api::resource_usage::render_target | reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::shader_resource, L"Luma YKR SMAA T2x Frame 1", &created_frames[1]))
-                  {
-                     // "DrawFullscreenPassD3D12()" takes the pass' mutex. A target retired meanwhile lives on until the lists recorded with it ran.
-                     history_valid = !created_frames[0] && !created_frames[1] && game_device_data.t2x_drawn_present.load(std::memory_order_relaxed) + 1 == present_count;
-                     // RCAS can't read the target it writes: the resolve goes to a third frame first
-                     if (g_rcas_sharpness > 0.f)
-                     {
-                        EnsureD3D12GamePassTarget(&game_device_data.t2x_pass, &game_device_data.t2x_frames[2], device, present_count, target_desc.texture.width, target_desc.texture.height, reshade::api::format::r16g16b16a16_float, reshade::api::resource_usage::render_target | reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::shader_resource, L"Luma YKR SMAA T2x Resolved");
-                     }
-                     frames = game_device_data.t2x_frames;
-                  }
-               }
-               if (frames[current_frame].handle != 0)
-               {
-                  const reshade::api::resource blend_target = frames[current_frame];
-                  // The first frame (or after a gap) has no history: the resolve reads this frame's blend twice
-                  const reshade::api::resource history = (history_valid ? frames[current_frame ^ 1] : blend_target);
-                  const reshade::api::resource_view_desc blend_desc(reshade::api::resource_view_type::texture_2d, reshade::api::format::r16g16b16a16_float, 0, 1, 0, 1);
-                  const float t2x_constants[4] = {smaa_constants[0], smaa_constants[1], subsample_index, 0.f};
-                  const SMAAT2xD3D12 t2x = {.blending_weight_calculation_ps = CompileTimeStringHash("YKR SMAA T2x Blending Weight Calculation PS"), .neighborhood_blending_ps = CompileTimeStringHash("YKR SMAA T2x Neighborhood Blending PS"), .velocity = motion_vectors, .velocity_format = reshade::api::format::r16g16_float};
-                  cmd_list_data.cmd_list->barrier(blend_target, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
-                  const bool blended = DrawSMAA(cmd_list_data, device_data, color, color_format, predication, reshade::api::format::r8_unorm, blend_target, blend_desc, t2x_constants, 0.f, &t2x);
-                  cmd_list_data.cmd_list->barrier(blend_target, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
-                  // The canvas' alpha stays
-                  const D3D12FullscreenSource resolve_sources[] = {{.resource = blend_target, .format = reshade::api::format::r16g16b16a16_float}, {.resource = history, .format = reshade::api::format::r16g16b16a16_float}, {.resource = motion_vectors, .format = reshade::api::format::r16g16_float}, {.resource = color, .format = color_format}};
-                  const reshade::api::resource resolved = frames[2];
-                  bool resolved_drawn = false;
-                  if (blended && g_rcas_sharpness > 0.f && resolved.handle != 0)
-                  {
-                     cmd_list_data.cmd_list->barrier(resolved, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
-                     const bool resolved_into_frame = DrawFullscreenPassD3D12(cmd_list_data, device_data, &game_device_data.t2x_pass, CompileTimeStringHash("YKR SMAA T2x Resolve PS"), "SMAA T2x Resolve", "Luma SMAA T2x Resolve", resolve_sources, resolved, blend_desc, {});
-                     cmd_list_data.cmd_list->barrier(resolved, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
-                     resolved_drawn = resolved_into_frame && DrawRCAS(cmd_list_data, device_data, resolved, reshade::api::format::r16g16b16a16_float, target, state.render_target_descs[0], g_rcas_sharpness);
-                  }
-                  // Without RCAS (or if it couldn't draw) the resolve writes the target itself
-                  if (blended && !resolved_drawn)
-                  {
-                     resolved_drawn = DrawFullscreenPassD3D12(cmd_list_data, device_data, &game_device_data.t2x_pass, CompileTimeStringHash("YKR SMAA T2x Resolve PS"), "SMAA T2x Resolve", "Luma SMAA T2x Resolve", resolve_sources, target, state.render_target_descs[0], {});
-                  }
-                  if (resolved_drawn)
-                  {
-                     game_device_data.t2x_drawn_present.store(present_count, std::memory_order_relaxed);
-                     return DrawOrDispatchOverrideType::Replaced;
-                  }
-               }
-            }
+            return DrawOrDispatchOverrideType::Replaced;
          }
          if (DrawSMAA(cmd_list_data, device_data, color, color_format, predication, reshade::api::format::r8_unorm, target, state.render_target_descs[0], smaa_constants, g_rcas_sharpness))
          {
@@ -1778,31 +1903,147 @@ public:
          return DrawOrDispatchOverrideType::None;
       }
 
-      if (is_custom_pass && original_shader_hashes.Contains(shader_hashes_vanilla_scene_sources))
+      if (is_custom_pass)
       {
-         const std::vector<D3D12State::ViewInfo>& render_targets = cmd_list_data.d3d12_state.render_target_views;
-         const reshade::api::format target_format = (render_targets.empty() ? reshade::api::format::unknown : render_targets[0].format);
-         const bool target_stays_8_bit = target_format == reshade::api::format::b8g8r8a8_unorm || target_format == reshade::api::format::r8g8b8a8_unorm;
-         SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData, target_stays_8_bit ? 1 : 0);
-         updated_cbuffers = true;
-      }
-      // The screen effects draw over the canvas the ccr pre-scaled to the UI paper white: flagged, their color goes back to the scene's paper white
-      if (is_custom_pass && original_shader_hashes.Contains(shader_hashes_screen_effect_color))
-      {
-         const bool scene_brightness = screen_effect_depth > 0 && GetFramePhase() == last_post_anti_aliasing_phase;
-         SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData, scene_brightness ? 1 : 0);
-         updated_cbuffers = true;
+         // "LumaData.CustomData1" of the replacements that read it
+         std::optional<bool> flag;
+         if (original_shader_hashes.Contains(shader_hashes_vanilla_scene_sources))
+         {
+            // Whether the target isn't an upgraded one: still 8-bit, or the exposure meter's R32
+            const reshade::api::format target_format = (state.render_target_views.empty() ? reshade::api::format::unknown : state.render_target_views[0].format);
+            flag = target_format == reshade::api::format::b8g8r8a8_unorm || target_format == reshade::api::format::r8g8b8a8_unorm || target_format == reshade::api::format::r32_float;
+         }
+         else if (original_shader_hashes.Contains(shader_hashes_color_correct_ungraded))
+         {
+            flag = is_ungraded_color_correct;
+         }
+         else if (original_shader_hashes.Contains(shader_hashes_screen_effect_color))
+         {
+            // The screen effects draw over the canvas the ccr pre-scaled to the UI paper white. The flag brings their color back to the scene's
+            flag = screen_effect_depth > 0 && GetFramePhase() == last_post_anti_aliasing_phase;
+         }
+         if (flag)
+         {
+            SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData, *flag ? 1 : 0);
+            updated_cbuffers = true;
+         }
       }
       return DrawOrDispatchOverrideType::None;
    }
 
-   // The prepass draw of a character or hair part, re-issued with the offline patched shaders of its pair (see "MotionVectorShaders.h"): a pipeline
-   // variant with a second render target, the object motion vectors, and the roots the patch reads (b9 last frame's camera, b8 the draw's slot in the
-   // position caches, u0 the cache it writes, t0 the cache it reads). The pipeline and render targets are set again after, as the game left them (the
-   // roots are Luma's own, which the game's shaders don't read). True if the
-   // draw was recorded here (the game's must be skipped). Recorded natively, on the game's list, with the views of this thread's slot of the native
-   // descriptor heaps: D3D12 copies descriptors at "OMSetRenderTargets()", so they serve the bind and the restore.
-   static bool DrawObjectMotionVectors(NativeDevice* native_device, NativeCommandList* native_list, CommandListData& cmd_list_data, DeviceData& device_data, YakuzaKiwamiDeviceData* game_device_data, const MotionVectorShaders::Pair* pair, bool anchor_read, const std::array<float, 3>& anchor, const std::array<float, world_matrix_floats>* rigid_previous_world)
+   // SMAA T2x of "color" into the render target of the FXAA draw ("width" x "height"), sharpened by RCAS if it's on. "smaa_constants": the 1x SMAA's.
+   // False, for that one to run, without this frame's motion vectors or its textures
+   static bool DrawSMAAT2x(CommandListData& cmd_list_data, DeviceData& device_data, YakuzaKiwamiDeviceData* game_device_data, reshade::api::resource color, reshade::api::format color_format, reshade::api::resource predication, uint32_t width, uint32_t height, const float (&smaa_constants)[4])
+   {
+      const D3D12State::CommandListState& state = cmd_list_data.d3d12_state;
+      const reshade::api::resource target = {state.render_target_views[0].resource};
+      const uint64_t present_count = device_data.present_count.load(std::memory_order_relaxed);
+      reshade::api::command_list* const cmd_list = cmd_list_data.cmd_list;
+      reshade::api::device* const device = cmd_list->get_device();
+      reshade::api::resource motion_vectors = {};
+      {
+         const std::shared_lock lock(game_device_data->motion_vector_pass.mutex);
+         // Recorded at the ccr draw, maybe on another worker (see "IsThisOrLastFrame()")
+         if (IsThisOrLastFrame(game_device_data->motion_vectors_present.load(std::memory_order_relaxed), present_count))
+         {
+            motion_vectors = game_device_data->motion_vectors;
+         }
+      }
+      if (motion_vectors.handle == 0)
+      {
+         return false;
+      }
+      const reshade::api::resource_desc motion_vectors_desc = device->get_resource_desc(motion_vectors);
+      if (motion_vectors_desc.texture.width != width || motion_vectors_desc.texture.height != height)
+      {
+         return false;
+      }
+      float applied_jitter_x = 0.f;
+      {
+         const std::shared_lock lock(camera_state.mutex);
+         applied_jitter_x = (camera_state.capture ? camera_state.capture->jitter_pixels[0] : 0.f);
+      }
+      // A sample offset of (+0.25, +0.25) takes the area texture's subsample 1, (-0.25, -0.25) the 2 (0: no jitter)
+      float subsample_index = 0.f;
+      if (applied_jitter_x != 0.f)
+      {
+         subsample_index = ((applied_jitter_x > 0.f) ? 1.f : 2.f);
+      }
+      constexpr reshade::api::format frame_format = reshade::api::format::r16g16b16a16_float;
+      std::array<reshade::api::resource, 3> frames = {};
+      bool history_valid = false;
+      {
+         const std::unique_lock lock(game_device_data->t2x_pass.mutex);
+         const auto ensure_frame = [&](size_t index, const wchar_t* name, bool* created)
+         { return EnsureD3D12GamePassTarget(&game_device_data->t2x_pass, &game_device_data->t2x_frames[index], device, present_count, width, height, frame_format, render_target_and_shader_resource, reshade::api::resource_usage::shader_resource, name, created); };
+         bool created_frames[2] = {};
+         if (!ensure_frame(0, L"Luma YKR SMAA T2x Frame 0", &created_frames[0]) || !ensure_frame(1, L"Luma YKR SMAA T2x Frame 1", &created_frames[1]))
+         {
+            return false;
+         }
+         history_valid = !created_frames[0] && !created_frames[1] && IsLastFrame(game_device_data->t2x_drawn_present.load(std::memory_order_relaxed), present_count);
+         // RCAS can't read the target it writes: the resolve goes to a third frame first
+         if (g_rcas_sharpness > 0.f)
+         {
+            ensure_frame(2, L"Luma YKR SMAA T2x Resolved", nullptr);
+         }
+         // "DrawFullscreenPassD3D12()" takes this mutex. A target retired meanwhile lives on until the lists recorded with it ran.
+         frames = game_device_data->t2x_frames;
+      }
+      const uint32_t current_frame = uint32_t(present_count & 1);
+      const reshade::api::resource blend_target = frames[current_frame];
+      // The first frame (or after a gap) has no history: the resolve reads this frame's blend twice
+      const reshade::api::resource history = (history_valid ? frames[current_frame ^ 1] : blend_target);
+      const float t2x_constants[4] = {smaa_constants[0], smaa_constants[1], subsample_index, 0.f};
+      const SMAAT2xD3D12 t2x = {.blending_weight_calculation_ps = CompileTimeStringHash("YKR SMAA T2x Blending Weight Calculation PS"), .neighborhood_blending_ps = CompileTimeStringHash("YKR SMAA T2x Neighborhood Blending PS"), .velocity = motion_vectors, .velocity_format = reshade::api::format::r16g16_float};
+      cmd_list->barrier(blend_target, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
+      const bool blended = DrawSMAA(cmd_list_data, device_data, color, color_format, predication, reshade::api::format::r8_unorm, blend_target, reshade::api::resource_view_desc(frame_format), t2x_constants, 0.f, &t2x);
+      cmd_list->barrier(blend_target, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
+      if (!blended)
+      {
+         return false;
+      }
+      // The last source is the canvas, whose alpha the resolve keeps
+      const D3D12FullscreenSource resolve_sources[] = {{.resource = blend_target, .format = frame_format}, {.resource = history, .format = frame_format}, {.resource = motion_vectors, .format = reshade::api::format::r16g16_float}, {.resource = color, .format = color_format}};
+      const reshade::api::resource resolved = frames[2];
+      bool drawn = false;
+      if (g_rcas_sharpness > 0.f && resolved.handle != 0 && DrawIntoRestingTarget(cmd_list_data, device_data, &game_device_data->t2x_pass, CompileTimeStringHash("YKR SMAA T2x Resolve PS"), "SMAA T2x Resolve", "Luma SMAA T2x Resolve", resolve_sources, resolved, frame_format, {}))
+      {
+         drawn = DrawRCAS(cmd_list_data, device_data, resolved, frame_format, target, state.render_target_descs[0], g_rcas_sharpness);
+      }
+      // Without RCAS (or if it couldn't draw) the resolve writes the target itself
+      if (!drawn)
+      {
+         drawn = DrawFullscreenPassD3D12(cmd_list_data, device_data, &game_device_data->t2x_pass, CompileTimeStringHash("YKR SMAA T2x Resolve PS"), "SMAA T2x Resolve", "Luma SMAA T2x Resolve", resolve_sources, target, state.render_target_descs[0], {});
+      }
+      if (drawn)
+      {
+         game_device_data->t2x_drawn_present.store(present_count, std::memory_order_relaxed);
+      }
+      return drawn;
+   }
+
+   // Whether a draw of "shader_hashes_color_correct_ungraded" is the color correct: among the post effects, into a target of the scene's size
+   static bool IsUngradedColorCorrect(const CommandListData& cmd_list_data, const YakuzaKiwamiDeviceData& game_device_data, uint64_t present_count)
+   {
+      const D3D12State::CommandListState& state = cmd_list_data.d3d12_state;
+      const std::optional<LatchedSurface::Surface> depth = game_device_data.scene_depth.Get(present_count);
+      if (GetFramePhase() != post_effects_phase || !depth || state.render_target_views.empty() || state.render_target_views[0].resource == 0)
+      {
+         return false;
+      }
+      const reshade::api::resource_desc target_desc = cmd_list_data.cmd_list->get_device()->get_resource_desc({state.render_target_views[0].resource});
+      return target_desc.texture.width == depth->width && target_desc.texture.height == depth->height;
+   }
+
+   // The prepass draw of a character, hair, tree or moved rigid part, re-issued with the offline patched shaders of its pair (see
+   // "MotionVectorShaders.h"): a pipeline variant with a second render target, the object motion vectors, and the roots the patch reads (b9 last
+   // frame's camera, b8 the draw's slot in the position caches, u0 the cache it writes, t0 the cache it reads). True if the draw was recorded
+   // here, so the game's must be skipped.
+   // The pipeline and render targets are then set back as the game left them (the roots are Luma's own, which the game's shaders don't read).
+   // It's recorded natively, on the game's list, with the views of this thread's slot of the native descriptor heaps: D3D12 copies descriptors at
+   // "OMSetRenderTargets()", so they serve the bind and the restore.
+   static bool DrawObjectMotionVectors(NativeDevice* native_device, NativeCommandList* native_list, CommandListData& cmd_list_data, DeviceData& device_data, YakuzaKiwamiDeviceData* game_device_data, const MotionVectorShaders::Pair* pair, const std::optional<std::array<float, world_matrix_floats>>& world, const std::array<float, world_matrix_floats>* rigid_previous_world)
    {
       if (!pair)
       {
@@ -1824,7 +2065,7 @@ public:
          CountObjectMotion(reason);
          return false;
       };
-      if (!anchor_read)
+      if (!world)
       {
          return refuse(MV_REFUSED_NO_MIRROR);
       }
@@ -1848,17 +2089,17 @@ public:
       {
          return refuse(MV_REFUSED_RT_COUNT);
       }
-      if (state.depth_stencil_view.resource == 0 || state.depth_stencil_view.resource != game_device_data->scene_depth.load(std::memory_order_relaxed))
+      if (state.depth_stencil_view.resource == 0 || !game_device_data->scene_depth.Holds(state.depth_stencil_view.resource))
       {
          return refuse(MV_REFUSED_OTHER_DSV);
       }
 
-      // The target, cleared by the last frame's DLAA draw, at the size of this one. This frame's DLAA draw may already have been recorded (another worker
-      // records its list first) and set the next frame: the GPU still runs this list before it, so what it writes reaches this frame's DLAA
+      // The target, cleared by the last frame's DLAA draw, at the size of this one. This frame's DLAA draw may already have been recorded (another
+      // worker records its list first) and have stamped the next frame. The GPU still runs this list before it, so what it writes reaches it
       const uint64_t object_motion_handle = game_device_data->object_motion_vectors_handle.load(std::memory_order_relaxed);
       const uint64_t object_motion_ready_present = game_device_data->object_motion_vectors_ready_present.load(std::memory_order_relaxed);
       const reshade::api::resource_desc render_target_desc = device->get_resource_desc({state.render_target_views[0].resource});
-      if (object_motion_handle == 0 || (object_motion_ready_present != present_count && object_motion_ready_present != present_count + 1) || game_device_data->object_motion_vectors_size.load(std::memory_order_relaxed) != ((uint64_t(render_target_desc.texture.width) << 32) | render_target_desc.texture.height))
+      if (object_motion_handle == 0 || !IsThisOrNextFrame(object_motion_ready_present, present_count) || game_device_data->object_motion_vectors_size.load(std::memory_order_relaxed) != ((uint64_t(render_target_desc.texture.width) << 32) | render_target_desc.texture.height))
       {
          return refuse(MV_REFUSED_NO_TEXTURE);
       }
@@ -1911,8 +2152,8 @@ public:
       ObjectMotionRun rigid_run;
       ObjectMotionRun& run = (rigid ? rigid_run : object_motion_run);
       const ObjectMotionVertexBuffer vertex_buffer = {.buffer = state.vertex_buffers[0].buffer, .offset = state.vertex_buffers[0].offset};
-      // The vertices the object's streams hold, at most (the buffer is the asset's: they are the first vertices of the asset). Only the slots its input
-      // layout reads per vertex count: the engine rebinds slot 0 alone, so slot 1 can still hold the 144 byte instance stream of an earlier
+      // The vertices the object's streams hold, at most (the buffer is the asset's: they are the first vertices of the asset). Only the slots the
+      // input layout reads per vertex count: the engine rebinds slot 0 alone, so slot 1 can still hold the 144 byte instance stream of an earlier
       // instanced draw (FUN_140b9b2c0), which made some characters' punch-through parts (hair) a 1 vertex slot
       const auto streams_vertex_count = [&]()
       {
@@ -1963,6 +2204,7 @@ public:
       {
          // The tree shaders keep w too (their wind moves it)
          const uint32_t vertex_stride = ((pair->kind == MotionVectorShaders::Kind::TREE_CACHE) ? 4 : 3) * sizeof(float);
+         const std::array<float, 3> anchor = {(*world)[3], (*world)[7], (*world)[11]};
          if (!game_device_data->object_motion.StartRun(&run, device, present_count, cmd_list_data.cmd_list, vertex_buffer, draw.first_index, anchor, streams_vertex_count(), vertex_stride))
          {
             return refuse(MV_REFUSED_NO_BUFFERS);
@@ -1996,6 +2238,41 @@ public:
       return true;
    }
 
+   // The coverage of the offscreen particle buffers the game's composite draw reads (those cleared since the last one and readable by now), into the
+   // reactive mask. The game's draw runs after it
+   static void DrawReactiveMask(CommandListData& cmd_list_data, DeviceData& device_data, YakuzaKiwamiDeviceData* game_device_data)
+   {
+      const uint64_t present_count = device_data.present_count.load(std::memory_order_relaxed);
+      // The DLAA draw of this frame may be recorded before this one, on another worker: the mask is then already stamped for the next frame
+      const uint64_t ready_present = game_device_data->reactive_ready_present.load(std::memory_order_relaxed);
+      if (particle_buffers.present_count != present_count || !IsThisOrNextFrame(ready_present, present_count) || cmd_list_data.d3d12_state.in_render_pass)
+      {
+         return;
+      }
+      reshade::api::resource reactive_mask = {};
+      {
+         const std::shared_lock lock(game_device_data->reactive_pass.mutex);
+         reactive_mask = game_device_data->reactive_mask;
+      }
+      if (reactive_mask.handle == 0)
+      {
+         return;
+      }
+      const reshade::api::resource_view_desc reactive_desc(reshade::api::format::r8_unorm);
+      const float constants[] = {g_sr_reactive_scale};
+      std::erase_if(particle_buffers.buffers, [&](const ParticleBuffers::Buffer& buffer)
+         {
+            if ((buffer.state & reshade::api::resource_usage::shader_resource_pixel) != reshade::api::resource_usage::shader_resource_pixel)
+            {
+               return false;
+            }
+            const bool drawn = DrawFullscreenPassD3D12(cmd_list_data, device_data, &game_device_data->reactive_pass, CompileTimeStringHash("YKR DLAA Reactive Mask PS"), "DLAA Reactive Mask", "Luma DLAA Reactive Mask", {buffer.resource}, buffer.format, reactive_mask, reactive_desc, constants, max_blend);
+#if DEVELOPMENT
+            std::atomic_ref(reactive_draws).fetch_add(drawn ? 1 : 0, std::memory_order_relaxed);
+#endif
+            return drawn; });
+   }
+
    // A captured camera's view projection as column vectors (the game's matrices multiply row vectors), in double: the reprojection of the DLAA
    // motion vectors and of the AO history is the previous frame's times its inverse
    static Math::Matrix44D GetViewProjection(const CameraState::Capture& capture)
@@ -2009,10 +2286,33 @@ public:
       return view_projection;
    }
 
-   // DLAA of the scene a ccr draw reads (see "shader_hashes_color_correct"), recorded before that draw, at most once a frame: camera motion
-   // vectors from the depth copy, the scene decoded into DLSS' input, DLSS, then its output encoded back into the scene in place. Without a
-   // piece (no depth copy this frame, no camera, another size) the scene stays as it is and FXAA or SMAA run; a failed DLSS turns it off
-   // until it's picked again.
+   // "capture"'s clip space to the frame before's, 16 floats, for the DLAA motion vectors and the AO history, which must agree. False, with the
+   // identity, if the last DLAA draw before this frame's wasn't in the frame before
+   static bool GetReprojection(const YakuzaKiwamiDeviceData& game_device_data, const CameraState::Capture& capture, uint64_t present_count, float* reprojection)
+   {
+      const Math::Matrix44D current = GetViewProjection(capture);
+      Math::Matrix44D previous = current;
+      bool has_previous = false;
+      {
+         const auto& history = game_device_data.view_projection_history;
+         const std::shared_lock lock(history.mutex);
+         const bool is_current_drawn = history.current_present == present_count;
+         has_previous = IsLastFrame((is_current_drawn ? history.previous_present : history.current_present), present_count);
+         if (has_previous)
+         {
+            previous = (is_current_drawn ? history.previous : history.current);
+         }
+      }
+      const Math::Matrix44D matrix = previous * current.GetInverted();
+      std::transform(matrix.GetData(), matrix.GetData() + 16, reprojection, [](double value)
+         { return float(value); });
+      return has_previous;
+   }
+
+   // DLAA of the scene a ccr draw reads (see "shader_hashes_color_correct"), recorded before that draw, at most once a frame: the motion vectors
+   // (the camera's from the depth copy, merged with the object ones), the scene decoded into the upscaler's input, the upscaler, then its output
+   // encoded back into the scene in place. SMAA T2x only takes the motion vectors. If anything is missing (no depth copy this frame, no camera,
+   // another size) the scene stays as it is and FXAA or SMAA run. An upscaler that fails is off until it's picked again.
    static void DrawDLAA(CommandListData& cmd_list_data, DeviceData& device_data, YakuzaKiwamiDeviceData* game_device_data)
    {
       const D3D12State::CommandListState& state = cmd_list_data.d3d12_state;
@@ -2033,7 +2333,7 @@ public:
       reshade::api::resource depth = {};
       {
          const std::shared_lock lock(game_device_data->copy_pass.mutex);
-         // Recorded at the low-res depth draw, often on another worker (see "IsThisOrLastFrame()"). A copy point that stops drawing turns DLAA off a frame later
+         // Recorded at the low-res depth draw, often on another worker (see "IsThisOrLastFrame()"). If that draw stops, DLAA stops a frame later
          if (IsThisOrLastFrame(game_device_data->depth_copy_present, present_count))
          {
             depth = game_device_data->depth_copy;
@@ -2050,18 +2350,13 @@ public:
          return;
       }
 
-      const std::optional<CameraState::Capture> capture = []
-      {
-         const std::shared_lock lock(camera_state.mutex);
-         return camera_state.capture;
-      }();
+      const std::optional<CameraState::Capture> capture = GetCameraCapture();
       if (!capture)
       {
          return;
       }
       const auto& [view, projection, jitter_pixels, jitter_ndc] = *capture;
 
-      constexpr reshade::api::resource_usage render_target_and_shader_resource = reshade::api::resource_usage::render_target | reshade::api::resource_usage::shader_resource;
       reshade::api::resource motion_vectors = {};
       reshade::api::resource object_motion_vectors = {};
       {
@@ -2096,30 +2391,27 @@ public:
          return;
       }
 
-      // Current clip space to the previous frame's
-      const Math::Matrix44D current = GetViewProjection(*capture);
-      const bool has_previous = game_device_data->previous_view_projection_present != UINT64_MAX && game_device_data->previous_view_projection_present + 1 == present_count;
-      const Math::Matrix44D previous = (has_previous ? game_device_data->previous_view_projection : current);
-      game_device_data->previous_view_projection = current;
-      game_device_data->previous_view_projection_present = present_count;
-      const Math::Matrix44D reprojection = previous * current.GetInverted();
-      // After the target's size: whether the object motion vectors count (and a padding to the matrix' 16 byte row), the reprojection, the jitter (see "Luma_YKR_DLAA.hlsl")
+      // "MotionVectorConstants" in Luma_YK_DLAA.hlsl, after the target's size: whether the object motion vectors count, a padding to the matrix'
+      // 16 byte row, the reprojection, the jitter
       std::array<float, 20> motion_constants = {};
       motion_constants[0] = (use_object_motion ? 1.f : 0.f);
-      std::transform(reprojection.GetData(), reprojection.GetData() + 16, motion_constants.begin() + 2, [](double value)
-         { return float(value); });
+      {
+         // Once a frame (see "dlaa_claimed_present")
+         auto& history = game_device_data->view_projection_history;
+         const std::unique_lock lock(history.mutex);
+         history.previous = std::exchange(history.current, GetViewProjection(*capture));
+         history.previous_present = std::exchange(history.current_present, present_count);
+      }
+      GetReprojection(*game_device_data, *capture, present_count, motion_constants.data() + 2);
       motion_constants[18] = jitter_ndc[0];
       motion_constants[19] = jitter_ndc[1];
-      const reshade::api::resource_view_desc motion_vectors_desc(reshade::api::resource_view_type::texture_2d, reshade::api::format::r16g16_float, 0, 1, 0, 1);
-      cmd_list->barrier(motion_vectors, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
       if (use_object_motion)
       {
          cmd_list->barrier(object_motion_vectors, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
       }
       // The pass keeps two sources: the depth stands in for the object motion vectors where they don't count
       const D3D12FullscreenSource motion_sources[] = {{.resource = depth, .format = reshade::api::format::r32_float}, {.resource = (use_object_motion ? object_motion_vectors : depth), .format = (use_object_motion ? reshade::api::format::r16g16_float : reshade::api::format::r32_float)}};
-      const bool motion_vectors_drawn = DrawFullscreenPassD3D12(cmd_list_data, device_data, &game_device_data->motion_vector_pass, CompileTimeStringHash("YKR DLAA Motion Vectors PS"), "DLAA Motion Vectors", "Luma DLAA Motion Vectors", motion_sources, motion_vectors, motion_vectors_desc, motion_constants);
-      cmd_list->barrier(motion_vectors, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
+      const bool motion_vectors_drawn = DrawIntoRestingTarget(cmd_list_data, device_data, &game_device_data->motion_vector_pass, CompileTimeStringHash("YKR DLAA Motion Vectors PS"), "DLAA Motion Vectors", "Luma DLAA Motion Vectors", motion_sources, motion_vectors, reshade::api::format::r16g16_float, motion_constants);
       if (motion_vectors_drawn)
       {
          game_device_data->motion_vectors_present.store(present_count, std::memory_order_relaxed);
@@ -2128,17 +2420,21 @@ public:
       {
          cmd_list->barrier(object_motion_vectors, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
       }
-      // Cleared whether it was read or not, for the next frame's patched draws
-      if (object_motion_vectors.handle != 0)
+      const auto clear_target = [&](reshade::api::resource target, reshade::api::format format, const std::array<float, 4>& color)
       {
-         reshade::api::resource_view object_motion_view = {};
-         if (device->create_resource_view(object_motion_vectors, reshade::api::resource_usage::render_target, reshade::api::resource_view_desc(reshade::api::resource_view_type::texture_2d, reshade::api::format::r16g16_float, 0, 1, 0, 1), &object_motion_view))
+         reshade::api::resource_view view = {};
+         if (!device->create_resource_view(target, reshade::api::resource_usage::render_target, reshade::api::resource_view_desc(format), &view))
          {
-            const float marker_color[4] = {motion_vector_marker, motion_vector_marker, 0.f, 0.f};
-            cmd_list->clear_render_target_view(object_motion_view, marker_color);
-            device->destroy_resource_view(object_motion_view);
-            game_device_data->object_motion_vectors_ready_present.store(present_count + 1, std::memory_order_relaxed);
+            return false;
          }
+         cmd_list->clear_render_target_view(view, color.data());
+         device->destroy_resource_view(view);
+         return true;
+      };
+      // Cleared whether it was read or not, for the next frame's patched draws
+      if (object_motion_vectors.handle != 0 && clear_target(object_motion_vectors, reshade::api::format::r16g16_float, {motion_vector_marker, motion_vector_marker, 0.f, 0.f}))
+      {
+         game_device_data->object_motion_vectors_ready_present.store(present_count + 1, std::memory_order_relaxed);
       }
       // SMAA T2x needs the motion vectors only
       if (!dlaa_active || !sr_instance_data || !motion_vectors_drawn)
@@ -2174,20 +2470,40 @@ public:
       {
          cmd_list->barrier(scene_resource, scene.state, scene_read_state);
       }
-      const reshade::api::resource_view_desc color_desc(reshade::api::resource_view_type::texture_2d, reshade::api::format::r16g16b16a16_float, 0, 1, 0, 1);
-      cmd_list->barrier(decoded_scene, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
-      const bool decoded = DrawFullscreenPassD3D12(cmd_list_data, device_data, &game_device_data->color_pass, CompileTimeStringHash("YKR DLAA Decode PS"), "DLAA Decode", "Luma DLAA Decode", scene_resource, scene.desc.format, decoded_scene, color_desc, {});
-      cmd_list->barrier(decoded_scene, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
+      const bool decoded = DrawIntoRestingTarget(cmd_list_data, device_data, &game_device_data->color_pass, CompileTimeStringHash("YKR DLAA Decode PS"), "DLAA Decode", "Luma DLAA Decode", std::array{D3D12FullscreenSource{.resource = scene_resource, .format = scene.desc.format}}, decoded_scene, reshade::api::format::r16g16b16a16_float, {});
 
       bool sr_drawn = false;
       bool sr_switched = false;
       if (decoded)
       {
+         // Always passed to the upscalers that read it (DLSS doesn't), empty without particles: XeSS is created with or without one
+         reshade::api::resource reactive_mask = {};
+         if (device_data.sr_type != SR::Type::DLSS)
+         {
+            bool reactive_created = false;
+            {
+               const std::unique_lock lock(game_device_data->reactive_pass.mutex);
+               if (EnsureD3D12GamePassTarget(&game_device_data->reactive_pass, &game_device_data->reactive_mask, device, present_count, width, height, reshade::api::format::r8_unorm, render_target_and_shader_resource, reshade::api::resource_usage::render_target, L"Luma YKR DLAA Reactive Mask", &reactive_created))
+               {
+                  reactive_mask = game_device_data->reactive_mask;
+               }
+            }
+            // Cleared by the frame before, unless it didn't get here
+            const bool reactive_ready = !reactive_created && game_device_data->reactive_ready_present.load(std::memory_order_relaxed) == present_count;
+            if (reactive_mask.handle != 0 && !reactive_ready && !clear_target(reactive_mask, reshade::api::format::r8_unorm, {}))
+            {
+               reactive_mask = {};
+            }
+         }
+         if (reactive_mask.handle != 0)
+         {
+            cmd_list->barrier(reactive_mask, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
+         }
          // The inputs stay in a shader resource state (pixel and non pixel), which DLSS and FSR read; the output is in unordered access
          auto* const native_list = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
          // UV deltas, previous minus current. DLSS's own exposure (DLSS-Best-Practices EXP-4 canon; presets L and M ignore the texture
          // anyway); FSR's clips highlights (FSR-Best-Practices FIN-3), and the scene is already exposed and tonemapped
-         const SR::SettingsData settings_data = {.output_width = width, .output_height = height, .render_width = width, .render_height = height, .hdr = true, .inverted_depth = false, .mvs_jittered = false, .mvs_x_scale = float(width), .mvs_y_scale = float(height), .auto_exposure = (device_data.sr_type != SR::Type::FSR), .render_preset = dlss_render_preset};
+         const SR::SettingsData settings_data = {.output_width = width, .output_height = height, .render_width = width, .render_height = height, .hdr = true, .inverted_depth = false, .mvs_jittered = false, .mvs_x_scale = float(width), .mvs_y_scale = float(height), .auto_exposure = (device_data.sr_type != SR::Type::FSR), .reactive_mask = (reactive_mask.handle != 0), .render_preset = dlss_render_preset};
          // FSR's camera (DLSS ignores it), from the engine's row vector projection
          const SR::ViewProjectionCamera camera = SR::GetViewProjectionCamera(projection.data(), true);
          const SR::SuperResolutionImpl::DrawData draw_data = {
@@ -2197,6 +2513,7 @@ public:
             .source_color = reinterpret_cast<ID3D12Resource*>(decoded_scene.handle),
             .motion_vectors = reinterpret_cast<ID3D12Resource*>(motion_vectors.handle),
             .depth_buffer = reinterpret_cast<ID3D12Resource*>(depth.handle),
+            .bias_mask = reinterpret_cast<ID3D12Resource*>(reactive_mask.handle),
             .render_width = width,
             .render_height = height,
             .jitter_x = jitter_pixels[0],
@@ -2214,7 +2531,42 @@ public:
          // DLSS and FSR bind their own descriptor heaps, root signatures and pipelines
          D3D12State::RestoreCompute(cmd_list, state, {});
          RestoreGameGraphicsD3D12(cmd_list_data);
-         TraceLumaPass(&cmd_list_data, device_data, "Luma DLAA", {{.resource = decoded_scene.handle, .format = reshade::api::format::r16g16b16a16_float}, {.resource = motion_vectors.handle, .format = reshade::api::format::r16g16_float}, {.resource = depth.handle, .format = reshade::api::format::r32_float}}, {{.resource = output.handle, .format = reshade::api::format::r16g16b16a16_float}}, true);
+         TraceLumaPass(&cmd_list_data, device_data, "Luma DLAA", {{.resource = decoded_scene.handle, .format = reshade::api::format::r16g16b16a16_float}, {.resource = motion_vectors.handle, .format = reshade::api::format::r16g16_float}, {.resource = depth.handle, .format = reshade::api::format::r32_float}, {.resource = reactive_mask.handle, .format = reshade::api::format::r8_unorm}}, {{.resource = output.handle, .format = reshade::api::format::r16g16b16a16_float}}, true);
+#if DEVELOPMENT
+         {
+            reshade::api::resource reactive_mask_view = {};
+            {
+               const std::unique_lock lock(game_device_data->reactive_pass.mutex);
+               if (reactive_mask.handle == 0)
+               {
+                  // None this frame (DLSS reads none): no older one is shown
+                  RetireD3D12GamePassResource(&game_device_data->reactive_pass, present_count, &game_device_data->reactive_mask_view);
+               }
+               else if (EnsureD3D12GamePassTarget(&game_device_data->reactive_pass, &game_device_data->reactive_mask_view, device, present_count, width, height, reshade::api::format::r8_unorm, reshade::api::resource_usage::copy_dest | reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::shader_resource, L"Luma YKR DLAA Reactive Mask View"))
+               {
+                  reactive_mask_view = game_device_data->reactive_mask_view;
+               }
+            }
+            if (reactive_mask_view.handle != 0)
+            {
+               const reshade::api::resource copy_resources[] = {reactive_mask, reactive_mask_view};
+               const reshade::api::resource_usage copy_rest[] = {reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::shader_resource};
+               const reshade::api::resource_usage copy_states[] = {reshade::api::resource_usage::copy_source, reshade::api::resource_usage::copy_dest};
+               cmd_list->barrier(2, copy_resources, copy_rest, copy_states);
+               cmd_list->copy_resource(reactive_mask, reactive_mask_view);
+               cmd_list->barrier(2, copy_resources, copy_states, copy_rest);
+            }
+         }
+#endif
+         if (reactive_mask.handle != 0)
+         {
+            cmd_list->barrier(reactive_mask, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
+            // For the next frame's particles
+            if (clear_target(reactive_mask, reshade::api::format::r8_unorm, {}))
+            {
+               game_device_data->reactive_ready_present.store(present_count + 1, std::memory_order_relaxed);
+            }
+         }
          if (sr_drawn)
          {
             const std::unique_lock lock(game_device_data->color_pass.mutex);
@@ -2247,28 +2599,24 @@ public:
       }
    }
 
-   // XeGTAO (Luma_YKR_XeGTAO.hlsl) at fx_ssao_test, whose t0 is the scene depth ("depth", "width" x "height") and t1 the prepass normals, both in a
-   // state pixel shaders read: copies of both, then prefilter, main pass and two denoisers into "gtao_final", recorded on the game's list. The
-   // camera is the main one's (the exe's slot 0, unjittered there). False, with the game's SSAO to run, if anything is missing.
+   // XeGTAO (Luma_YK_XeGTAO.hlsl) at fx_ssao_test, whose t0 is the scene depth ("depth", "width" x "height") and t1 the prepass normals, both in a
+   // state pixel shaders read: copies of both, then prefilter, main pass, AO history (under DLAA or SMAA T2x) and one or two denoisers into
+   // "gtao_final", recorded on the game's list. The camera is the main one's (the exe's slot 0, unjittered there). False, with the game's SSAO to
+   // run, if anything is missing.
    static bool DrawXeGTAO(CommandListData& cmd_list_data, DeviceData& device_data, YakuzaKiwamiDeviceData* game_device_data, reshade::api::resource depth, reshade::api::format depth_format, uint32_t width, uint32_t height)
    {
       reshade::api::command_list* const cmd_list = cmd_list_data.cmd_list;
       reshade::api::device* const device = cmd_list->get_device();
-      const reshade::api::resource normals = {game_device_data->scene_normals.load(std::memory_order_relaxed)};
-      if (game_module == 0 || normals.handle == 0)
+      const std::optional<LatchedSurface::Surface> normals = game_device_data->scene_normals.Get(device_data.present_count.load(std::memory_order_relaxed));
+      if (game_module == 0 || !normals || normals->width != width || normals->height != height)
       {
          return false;
       }
-      const reshade::api::resource_desc normals_desc = device->get_resource_desc(normals);
-      if (normals_desc.texture.width != width || normals_desc.texture.height != height)
-      {
-         return false;
-      }
-      // Row vectors, right-handed, standard Z (see NOTES.md "Exe RE")
+      // Row vectors, right-handed, standard Z
       const auto* const projection = reinterpret_cast<const float*>(game_module + camera_projections_rva);
       const float p11 = projection[0];
       const float p22 = projection[5];
-      // The game's radius, as the engine wrote it into its constant mirror for this draw (FUN_140864d90, see Luma_YKR_XeGTAO.hlsl)
+      // The game's radius, as the engine wrote it into its constant mirror for this draw (FUN_140864d90, see Luma_YK_XeGTAO.hlsl)
       const uint8_t* const mirror = GetConstantMirror();
       if (p11 == 0.f || p22 == 0.f || !mirror)
       {
@@ -2286,41 +2634,34 @@ public:
 #else
       const float debug_view = 0.f;
 #endif
-      // Under a temporal anti-aliasing (DLAA, SMAA T2x) the noise moves every frame for it to average, with one denoise pass (Intel's XeGTAO.h with
-      // TAA), and GT-VBAO takes one slice; without one a moving pattern would boil, so it stays frozen and denoises twice
+      // Under a temporal anti-aliasing (DLAA, SMAA T2x) the noise moves every frame, for it and the AO history below to average, and GT-VBAO takes
+      // one slice. Without one a moving pattern would boil, so the noise stays frozen and the AO is denoised twice
       const bool temporal = (g_gtao_temporal ? g_gtao_temporal == 2 : (game_device_data->dlaa_active.load(std::memory_order_relaxed) || game_device_data->t2x_active.load(std::memory_order_relaxed)));
       const float noise_index = (temporal ? float(device_data.present_count.load(std::memory_order_relaxed) % 64) : 0.f);
-      // The power matching the game's SSAO darkening at YKR_GTAO_RADIUS_SCALE (see NOTES.md "Calibration"): XeGTAO 1.3 (an office, one scene);
-      // GT-VBAO 1, its strength is its thickness (Luma_YKR_XeGTAO.hlsl). "g_gtao_final_value_power" scales it
+      // The power matching the game's SSAO darkening at YKR_GTAO_RADIUS_SCALE: 1.3 for XeGTAO (an office
+      // and a shop), 1 for GT-VBAO, whose strength is its thickness (Luma_YK_XeGTAO.hlsl). "g_gtao_final_value_power" scales it
       const float final_value_power = g_gtao_final_value_power * (g_gtvbao_enable ? 1.f : 1.3f);
-      // "LumaGTAO" in Luma_YKR_XeGTAO.hlsl; the reprojection, jitter, history weight and object motion flag after the radius are the history's
+      // "LumaGTAO" in Luma_YK_XeGTAO.hlsl; the reprojection, jitter, history weight and object motion flag after the radius are the history's
       std::array<float, 36> constants = {1.f / float(width), 1.f / float(height), projection[10], projection[14], 2.f / p11, -2.f / p22, (projection[8] - 1.f) / p11, (1.f + projection[9]) / p22, final_value_power, g_gtao_radius_override, debug_view, noise_index, vanilla_radius[0], vanilla_radius[1], vanilla_radius[2], vanilla_radius[3]};
 
-      // Under the per frame noise, the AO history ("temporal_pass_cs") between the main pass and the denoise, with both denoise passes (as MELE's). It reprojects as the DLAA motion
-      // vectors do: the captured camera against the view projection "DrawDLAA()" kept from the frame before, which it replaces later in this frame (at the color correct)
-      const std::optional<CameraState::Capture> capture = []
-      {
-         const std::shared_lock lock(camera_state.mutex);
-         return camera_state.capture;
-      }();
+      // Under the per frame noise, the AO history ("temporal_pass_cs") runs between the main pass and the denoise, with both denoise passes (as
+      // MELE's). It reprojects as the DLAA motion vectors do: the captured camera against the view projection "DrawDLAA()" kept from the frame before
+      const std::optional<CameraState::Capture> capture = GetCameraCapture();
       const uint64_t present_count = device_data.present_count.load(std::memory_order_relaxed);
       const bool history_active = temporal && g_gtao_history_weight > 0.f && capture.has_value();
       bool use_object_motion = false;
       reshade::api::resource object_motion_vectors = {};
       if (history_active)
       {
-         const bool has_previous = game_device_data->previous_view_projection_present != UINT64_MAX && game_device_data->previous_view_projection_present + 1 == present_count;
-         const Math::Matrix44D current = GetViewProjection(*capture);
-         const Math::Matrix44D reprojection = (has_previous ? game_device_data->previous_view_projection : current) * current.GetInverted();
-         std::transform(reprojection.GetData(), reprojection.GetData() + 16, constants.begin() + 16, [](double value)
-            { return float(value); });
+         const bool has_previous = GetReprojection(*game_device_data, *capture, present_count, constants.data() + 16);
          constants[32] = capture->jitter_ndc[0];
          constants[33] = capture->jitter_ndc[1];
-         const bool history_valid = has_previous && game_device_data->gtao_history_present + 1 == present_count && !device_data.force_reset_sr;
+         const bool history_valid = has_previous && IsLastFrame(game_device_data->gtao_history_present, present_count) && !device_data.force_reset_sr;
          constants[34] = (history_valid ? g_gtao_history_weight : 0.f);
-         // What the patched prepass draws wrote this frame (see "DrawDLAA()")
+         // What the patched prepass draws wrote this frame (see "DrawDLAA()"). A target made this frame holds nothing yet, but the AO history is new
+         // then too, so it isn't read
          object_motion_vectors = {game_device_data->object_motion_vectors_handle.load(std::memory_order_relaxed)};
-         use_object_motion = object_motion_vectors.handle != 0 && game_device_data->object_motion_vectors_ready_present.load(std::memory_order_relaxed) == present_count && game_device_data->object_motion_vectors_size.load(std::memory_order_relaxed) == ((uint64_t(width) << 32) | height);
+         use_object_motion = object_motion_vectors.handle != 0 && IsThisOrNextFrame(game_device_data->object_motion_vectors_ready_present.load(std::memory_order_relaxed), present_count) && game_device_data->object_motion_vectors_size.load(std::memory_order_relaxed) == ((uint64_t(width) << 32) | height);
          constants[35] = (use_object_motion ? 1.f : 0.f);
       }
 
@@ -2337,6 +2678,7 @@ public:
       const reshade::api::pipeline_layout_param layout_params[] = {reshade::api::constant_range{.count = uint32_t(std::size(constants)), .visibility = reshade::api::shader_stage::compute}, {uint32_t(std::size(view_ranges)), view_ranges}, {1, &sampler_range}};
       // Prefilter, main pass, history, denoise 1, denoise 2
       constexpr uint32_t dispatch_count = 5;
+      constexpr uint32_t history_dispatch = 2;
       const reshade::api::descriptor_table* const tables = PrepareD3D12GamePass(&pass, device_data, device, layout_params, 1, dispatch_count, "XeGTAO");
       if (!tables)
       {
@@ -2360,7 +2702,6 @@ public:
          }
       }
 
-      constexpr reshade::api::resource_usage render_target_and_shader_resource = reshade::api::resource_usage::render_target | reshade::api::resource_usage::shader_resource;
       constexpr reshade::api::resource_usage unordered_access_and_shader_resource = reshade::api::resource_usage::unordered_access | reshade::api::resource_usage::shader_resource;
       constexpr reshade::api::resource_usage at_rest = reshade::api::resource_usage::shader_resource;
       bool history_created[2] = {};
@@ -2389,13 +2730,10 @@ public:
       // The inputs, copied by pixel shaders (the game's depth and normals stay in their state)
       const auto copy = [&](reshade::api::resource source, reshade::api::format source_format, reshade::api::resource target, reshade::api::format target_format, const char* name)
       {
-         cmd_list->barrier(target, at_rest, reshade::api::resource_usage::render_target);
-         const bool copied = DrawFullscreenPassD3D12(cmd_list_data, device_data, &game_device_data->gtao_copy_pass, CompileTimeStringHash("YKR DLAA Copy PS"), name, name, source, source_format, target, reshade::api::resource_view_desc(reshade::api::resource_view_type::texture_2d, target_format, 0, 1, 0, 1), {});
-         cmd_list->barrier(target, reshade::api::resource_usage::render_target, at_rest);
-         return copied;
+         return DrawIntoRestingTarget(cmd_list_data, device_data, &game_device_data->gtao_copy_pass, CompileTimeStringHash("YKR DLAA Copy PS"), name, name, std::array{D3D12FullscreenSource{.resource = source, .format = source_format}}, target, target_format, {});
       };
       if (!copy(depth, depth_format, game_device_data->gtao_depth, reshade::api::format::r32_float, "Luma XeGTAO Depth Copy") ||
-          !copy(normals, game_device_data->scene_normals_format.load(std::memory_order_relaxed), game_device_data->gtao_normals, reshade::api::format::r8g8b8a8_unorm, "Luma XeGTAO Normals Copy"))
+          !copy(normals->resource, normals->format, game_device_data->gtao_normals, reshade::api::format::r8g8b8a8_unorm, "Luma XeGTAO Normals Copy"))
       {
          return false;
       }
@@ -2437,17 +2775,17 @@ public:
       }
       const bool views_made = std::ranges::none_of(views, [](reshade::api::resource_view view)
          { return view.handle == 0; });
-      // The main pass writes working 0; with the history, it turns that into working 1 and the denoisers go 1 -> 0 -> final; without it, 0 -> 1 -> final, or 0 -> final
-      // when the temporal mode skips the first denoiser
+      // The main pass writes working 0. With the history, it turns that into working 1 and the denoisers go 1 -> 0 -> final. Without it they go
+      // 0 -> 1 -> final, or 0 -> final when the temporal mode skips the first denoiser
       const uint32_t first_denoise_source = (history_active ? 1 : 0);
       const uint32_t final_denoise_source = (temporal ? 0 : 1);
       if (views_made)
       {
-         // Every slot of a table holds a valid view of a resource in a state it allows; the unused ones repeat the dispatch's output (UAVs) and source (SRVs)
+         // Every slot of a table needs a valid view of a resource in a state it allows: the unused ones repeat the dispatch's output or source
          const std::array<std::array<reshade::api::resource_view, 4>, dispatch_count> srvs = {{{depth_srv, depth_srv, depth_srv, depth_srv}, {depth_mips_srv, normals_srv, depth_mips_srv, depth_mips_srv}, {working_srvs[0], history_srv, motion_srv, depth_srv},
             {working_srvs[first_denoise_source], working_srvs[first_denoise_source], working_srvs[first_denoise_source], working_srvs[first_denoise_source]},
             {working_srvs[final_denoise_source], working_srvs[final_denoise_source], working_srvs[final_denoise_source], working_srvs[final_denoise_source]}}};
-         const std::array<reshade::api::resource_view, dispatch_count> outputs = {mip_uavs[0], working_uavs[0], working_uavs[1], working_uavs[first_denoise_source ^ 1], final_uav}; // The prefilter's are all the mips
+         const std::array<reshade::api::resource_view, dispatch_count> output_uavs = {mip_uavs[0], working_uavs[0], working_uavs[1], working_uavs[first_denoise_source ^ 1], final_uav}; // The prefilter's are all the mips
          for (uint32_t i = 0; i < dispatch_count; i++)
          {
             if (!runs[i])
@@ -2457,9 +2795,9 @@ public:
             std::array<reshade::api::resource_view, gtao_depth_mip_count> uavs = mip_uavs;
             if (i != 0)
             {
-               uavs.fill(outputs[i]);
+               uavs.fill(output_uavs[i]);
             }
-            if (i == 2)
+            if (i == history_dispatch)
             {
                uavs[1] = history_uav;
             }
@@ -2489,7 +2827,7 @@ public:
          {
             continue;
          }
-         const bool is_history = i == 2;
+         const bool is_history = i == history_dispatch;
          cmd_list->barrier(outputs[i], at_rest, reshade::api::resource_usage::unordered_access);
          if (is_history)
          {
@@ -2522,21 +2860,20 @@ public:
       return true;
    }
 
-   // Luma Bloom (Luma_YKR_Bloom.hlsl) at glow_pass2, in its place: glow_pass0's level 0 with pass2's weights folded in, Core's DrawBloom of it at
+   // Luma Bloom (Luma_YK_Bloom.hlsl) at glow_pass2, in its place: glow_pass0's level 0 with pass2's weights folded in, Core's DrawBloom of it at
    // glow_pass1's sigma over the 4 vanilla levels, and the composite into pass2's target. The weights are the stage's c_ps_user[0], which the engine
    // wrote into its constant mirror for this draw. False, with the game's draw to run, if anything is missing.
    static bool DrawLumaBloom(CommandListData& cmd_list_data, DeviceData& device_data, YakuzaKiwamiDeviceData* game_device_data)
    {
       const D3D12State::CommandListState& state = cmd_list_data.d3d12_state;
-      const reshade::api::resource level0 = {game_device_data->glow_level0.load(std::memory_order_relaxed)};
+      const uint64_t present_count = device_data.present_count.load(std::memory_order_relaxed);
+      const std::optional<LatchedSurface::Surface> level0 = game_device_data->glow_level0.Get(present_count);
       const uint8_t* const mirror = GetConstantMirror();
-      if (state.in_render_pass || !mirror || level0.handle == 0 || state.render_target_views.empty() || state.render_target_descs.empty() || state.render_target_views[0].resource == level0.handle)
+      if (state.in_render_pass || !mirror || !level0 || state.render_target_views.empty() || state.render_target_descs.empty() || state.render_target_views[0].resource == level0->resource.handle)
       {
          return false;
       }
-      reshade::api::command_list* const cmd_list = cmd_list_data.cmd_list;
-      reshade::api::device* const device = cmd_list->get_device();
-      const reshade::api::resource_desc level0_desc = device->get_resource_desc(level0);
+      reshade::api::device* const device = cmd_list_data.cmd_list->get_device();
       const auto* const weights = reinterpret_cast<const float*>(mirror + mirror_data_offset + cb9_base_offset);
       const float weight_scale = (std::max)({weights[0], weights[1], weights[2], weights[3], 1e-4f});
       // "GlowConstants" after the target's size
@@ -2545,7 +2882,7 @@ public:
       reshade::api::resource input = {};
       {
          const std::unique_lock lock(game_device_data->bloom_fold_pass.mutex);
-         if (EnsureD3D12GamePassTarget(&game_device_data->bloom_fold_pass, &game_device_data->bloom_input, device, device_data.present_count.load(std::memory_order_relaxed), level0_desc.texture.width, level0_desc.texture.height, reshade::api::format::r16g16b16a16_float, reshade::api::resource_usage::render_target | reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::shader_resource, L"Luma YKR Bloom Input"))
+         if (EnsureD3D12GamePassTarget(&game_device_data->bloom_fold_pass, &game_device_data->bloom_input, device, present_count, level0->width, level0->height, reshade::api::format::r16g16b16a16_float, render_target_and_shader_resource, reshade::api::resource_usage::shader_resource, L"Luma YKR Bloom Input"))
          {
             input = game_device_data->bloom_input;
          }
@@ -2555,9 +2892,7 @@ public:
          return false;
       }
       // Level 0 is a pixel shader resource at this draw: pass2 reads it
-      cmd_list->barrier(input, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
-      const bool folded = DrawFullscreenPassD3D12(cmd_list_data, device_data, &game_device_data->bloom_fold_pass, CompileTimeStringHash("YKR Bloom Fold PS"), "Bloom Fold", "Luma Bloom Fold", level0, game_device_data->glow_level0_format.load(std::memory_order_relaxed), input, reshade::api::resource_view_desc(reshade::api::resource_view_type::texture_2d, reshade::api::format::r16g16b16a16_float, 0, 1, 0, 1), constants);
-      cmd_list->barrier(input, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
+      const bool folded = DrawIntoRestingTarget(cmd_list_data, device_data, &game_device_data->bloom_fold_pass, CompileTimeStringHash("YKR Bloom Fold PS"), "Bloom Fold", "Luma Bloom Fold", std::array{D3D12FullscreenSource{.resource = level0->resource, .format = level0->format}}, input, reshade::api::format::r16g16b16a16_float, constants);
       if (!folded)
       {
          return false;
@@ -2571,6 +2906,50 @@ public:
       }
       const D3D12FullscreenSource sources[] = {{.resource = input, .format = reshade::api::format::r16g16b16a16_float}, {.resource = bloom, .format = reshade::api::format::r16g16b16a16_float, .levels = bloom_mip_count}};
       return DrawFullscreenPassD3D12(cmd_list_data, device_data, &game_device_data->bloom_composite_pass, CompileTimeStringHash("YKR Bloom Composite PS"), "Bloom Composite", "Luma Bloom Composite", sources, {state.render_target_views[0].resource}, state.render_target_descs[0], constants);
+   }
+
+   // The glow target added onto the scene in place of the game's blend (see "apply_ps"). False, with the game's draw to run, for another draw of the
+   // same shader or if anything is missing; true with nothing drawn at no intensity
+   static bool DrawGlowComposite(CommandListData& cmd_list_data, DeviceData& device_data, YakuzaKiwamiDeviceData* game_device_data)
+   {
+      const D3D12State::CommandListState& state = cmd_list_data.d3d12_state;
+      const D3D12_BLEND_DESC* const blend = ((cmd_list_data.bound_cached_pipeline && cmd_list_data.bound_cached_pipeline->capture) ? cmd_list_data.bound_cached_pipeline->capture->Find<D3D12_BLEND_DESC>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND) : nullptr);
+      const uint64_t present_count = device_data.present_count.load(std::memory_order_relaxed);
+      const std::optional<LatchedSurface::Surface> glow = game_device_data->glow_target.Get(present_count);
+      if (state.render_target_views.empty() || state.render_target_descs.empty() || !glow || !blend || !blend->RenderTarget[0].BlendEnable || blend->RenderTarget[0].SrcBlend != D3D12_BLEND_ONE || blend->RenderTarget[0].DestBlend != D3D12_BLEND_ONE)
+      {
+         return false;
+      }
+      const float intensity = (g_luma_bloom_enable ? g_bloom_intensity : 1.f);
+      if (intensity <= 0.f)
+      {
+         return true;
+      }
+      const reshade::api::resource scene = {state.render_target_views[0].resource};
+      reshade::api::command_list* const cmd_list = cmd_list_data.cmd_list;
+      reshade::api::device* const device = cmd_list->get_device();
+      const reshade::api::resource_desc scene_desc = device->get_resource_desc(scene);
+      reshade::api::resource scene_copy = {};
+      {
+         // "DrawFullscreenPassD3D12()" takes this mutex. A copy retired meanwhile lives on until the lists recorded with it ran.
+         const std::unique_lock lock(game_device_data->bloom_apply_pass.mutex);
+         if (!EnsureD3D12GamePassTarget(&game_device_data->bloom_apply_pass, &game_device_data->glow_scene_copy, device, present_count, scene_desc.texture.width, scene_desc.texture.height, scene_desc.texture.format, reshade::api::resource_usage::copy_dest | reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::shader_resource, L"Luma YKR Glow Scene Copy") || device->get_resource_desc(game_device_data->glow_scene_copy).texture.format != scene_desc.texture.format)
+         {
+            return false;
+         }
+         scene_copy = game_device_data->glow_scene_copy;
+      }
+      // The scene is a render target at this draw
+      const reshade::api::resource copy_resources[] = {scene, scene_copy};
+      const reshade::api::resource_usage copy_from[] = {reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource};
+      const reshade::api::resource_usage copy_to[] = {reshade::api::resource_usage::copy_source, reshade::api::resource_usage::copy_dest};
+      cmd_list->barrier(2, copy_resources, copy_from, copy_to);
+      cmd_list->copy_resource(scene, scene_copy);
+      cmd_list->barrier(2, copy_resources, copy_to, copy_from);
+      // "GlowConstants" after the target's size: whether the scene is the HDR one (in the weight scale), the intensity
+      const float constants[] = {(cb_luma_global_settings.DisplayMode == DisplayModeType::HDR ? 1.f : 0.f), intensity};
+      const D3D12FullscreenSource sources[] = {{.resource = glow->resource, .format = glow->format}, {.resource = scene_copy, .format = reshade::api::format_to_default_typed(scene_desc.texture.format)}};
+      return DrawFullscreenPassD3D12(cmd_list_data, device_data, &game_device_data->bloom_apply_pass, CompileTimeStringHash("YKR Bloom Apply PS"), "Bloom Apply", "Luma Bloom Apply", sources, scene, state.render_target_descs[0], constants);
    }
 
    void OnPresent(NativeDevice* native_device, DeviceData& device_data) override
@@ -2595,8 +2974,8 @@ public:
       const bool dlaa_drawn = game_device_data.dlaa_drawn_present.load(std::memory_order_relaxed) == present_count;
       const bool t2x_drawn = game_device_data.t2x_drawn_present.load(std::memory_order_relaxed) == present_count;
 
-      // The textures of a mode that stopped drawing go after "D3D12_GAME_PASS_IDLE_PRESENTS" (DLAA, SMAA, T2x picked in turn), and what the
-      // passes retired once no list can read it: their draws only destroy it while they keep drawing
+      // The textures of a mode that stopped drawing go after "D3D12_GAME_PASS_IDLE_PRESENTS" (e.g. DLAA, SMAA and T2x picked in turn). What the
+      // passes retired is destroyed here once no list can read it, as their draws only do that while they keep drawing
       const auto idle = [present_count](uint64_t last_present)
       {
          return last_present != UINT64_MAX && present_count - last_present > D3D12_GAME_PASS_IDLE_PRESENTS;
@@ -2639,7 +3018,7 @@ public:
          RetireD3D12GamePassResource(&game_device_data.bloom_fold_pass, present_count, &game_device_data.bloom_input);
          game_device_data.bloom_drawn_present.store(UINT64_MAX, std::memory_order_relaxed);
       }
-      for (DeviceData::GamePassD3D12* const pass : {&game_device_data.predication_pass, &game_device_data.copy_pass, &game_device_data.motion_vector_pass, &game_device_data.color_pass, &game_device_data.t2x_pass, &game_device_data.gtao_pass, &game_device_data.bloom_fold_pass})
+      for (DeviceData::GamePassD3D12* const pass : {&game_device_data.predication_pass, &game_device_data.copy_pass, &game_device_data.motion_vector_pass, &game_device_data.reactive_pass, &game_device_data.color_pass, &game_device_data.t2x_pass, &game_device_data.gtao_pass, &game_device_data.bloom_fold_pass})
       {
          const std::unique_lock lock(pass->mutex);
          DestroyRetiredD3D12GamePassResources(pass, device_data.reshade_device, present_count);
@@ -2668,7 +3047,7 @@ public:
             camera_state.capture.reset();
          }
       }
-      // The upscaler's bias at native resolution (-1 for DLSS and FSR, 0 for XeSS), with DLAA only (the game has no TAA: a negative bias would shimmer)
+      // The upscaler's bias at native resolution (0 for XeSS, -1 for the others), with DLAA only (it would shimmer without a TAA)
       const SR::InstanceData* const sr_instance_data = device_data.GetSRInstanceData();
       SetTextureMipLodBias(nullptr, device_data, ((dlaa_active && g_dlaa_mip_bias && sr_instance_data) ? sr_implementations[device_data.sr_type]->GetMipLODBias(sr_instance_data) : 0.f));
 
@@ -2677,21 +3056,28 @@ public:
       {
          object_motion_counts_frame[i] = std::atomic_ref(object_motion_counts[i]).exchange(0, std::memory_order_relaxed);
       }
-      // "MV Debug View": Core's debug draw of the merged motion vectors (UV deltas), absolute, in pixels
+      reactive_draws_frame = std::atomic_ref(reactive_draws).exchange(0, std::memory_order_relaxed);
+      // "MV Debug View": Core's debug draw of the merged motion vectors (UV deltas), absolute, in pixels, or of the reactive mask, as red
       if (g_mv_debug_view == MV_DEBUG_VIEW_MOTION_VECTORS)
       {
          debug_draw_options |= uint32_t(DebugDrawTextureOptionsMask::Abs) | uint32_t(DebugDrawTextureOptionsMask::UVToPixelSpace);
          debug_draw_options &= ~uint32_t(DebugDrawTextureOptionsMask::RedOnly);
          debug_draw_registered_texture = mv_debug_view_texture;
       }
-      else if (debug_draw_registered_texture == mv_debug_view_texture)
+      else if (g_mv_debug_view == MV_DEBUG_VIEW_FIRST_MASK)
+      {
+         debug_draw_options |= uint32_t(DebugDrawTextureOptionsMask::RedOnly);
+         debug_draw_options &= ~(uint32_t(DebugDrawTextureOptionsMask::Abs) | uint32_t(DebugDrawTextureOptionsMask::UVToPixelSpace));
+         debug_draw_registered_texture = reactive_debug_view_texture;
+      }
+      else if (debug_draw_registered_texture == mv_debug_view_texture || debug_draw_registered_texture == reactive_debug_view_texture)
       {
          debug_draw_registered_texture.clear();
       }
 #endif
    }
 
-   // DLAA was turned off: its textures go once no list can read them anymore
+   // SR was turned off, or neither it nor SMAA T2x makes motion vectors anymore (see "OnPresent()"): their textures go once no list can read them
    void CleanExtraSRResources(DeviceData& device_data) override
    {
       auto& game_device_data = static_cast<YakuzaKiwamiDeviceData&>(*device_data.game);
@@ -2723,6 +3109,14 @@ public:
          }
       }
       {
+         const std::unique_lock lock(game_device_data.reactive_pass.mutex);
+         RetireD3D12GamePassResource(&game_device_data.reactive_pass, present_count, &game_device_data.reactive_mask);
+         game_device_data.reactive_ready_present.store(UINT64_MAX, std::memory_order_relaxed);
+#if DEVELOPMENT
+         RetireD3D12GamePassResource(&game_device_data.reactive_pass, present_count, &game_device_data.reactive_mask_view);
+#endif
+      }
+      {
          const std::unique_lock lock(game_device_data.color_pass.mutex);
          RetireD3D12GamePassResource(&game_device_data.color_pass, present_count, &game_device_data.decoded_scene);
          RetireD3D12GamePassResource(&game_device_data.color_pass, present_count, &game_device_data.dlaa_output);
@@ -2740,6 +3134,7 @@ public:
       reshade::get_config_value(nullptr, NAME, "Contrast", gs.Contrast);
       reshade::get_config_value(nullptr, NAME, "Saturation", gs.Saturation);
       reshade::get_config_value(nullptr, NAME, "HighlightDechroma", gs.HighlightDechroma);
+      reshade::get_config_value(nullptr, NAME, "ColorGradingIntensity", gs.ColorGradingIntensity);
       reshade::get_config_value(nullptr, NAME, "SMAAEnable", g_smaa_enable);
 #if DEVELOPMENT
       // Its control is DEVELOPMENT only: a saved "off" must not outlive it
@@ -2763,24 +3158,24 @@ public:
 
       // DLAA takes FXAA's place itself
       const bool sr_active = device_data.sr_type != SR::Type::None;
-      DrawSettingCheckbox("SMAA Enable", "SMAAEnable", &g_smaa_enable, true, "Replaces the game's FXAA with SMAA (requires Anti-Aliasing enabled in the game's graphics settings; not used with DLSS, FSR or XeSS).", sr_active);
-      DrawSettingCheckbox("SMAA T2x", "SMAAT2x", &g_smaa_t2x, false, "Smoother edges and less shimmering, by blending each frame with the previous one.\nCan look slightly softer in motion. Not used with DLSS, FSR or XeSS.", sr_active || !g_smaa_enable);
+      DrawSettingCheckbox("SMAA Enable", "SMAAEnable", &g_smaa_enable, true, "Replaces the game's FXAA with SMAA (requires FXAA Quality enabled in the game's graphics settings; not used with DLSS/FSR/XeSS or Luma TAA).", sr_active);
+      DrawSettingCheckbox("SMAA T2x", "SMAAT2x", &g_smaa_t2x, false, "Smoother edges and less shimmering, by blending each frame with the previous one.\nCan look slightly softer in motion. Not used with DLSS/FSR/XeSS or Luma TAA.", sr_active || !g_smaa_enable);
       // RCAS sharpens SMAA's, T2x's and the upscaler's output, never the game's FXAA
       ImGui::BeginDisabled(!sr_active && !g_smaa_enable);
-      DrawSettingSlider("RCAS Sharpness", "RCASSharpness", &g_rcas_sharpness, 0.f, 0.f, 1.f, "Sharpening applied on top of SMAA, SMAA T2x, DLSS, FSR or XeSS (0 = off; requires Anti-Aliasing enabled in the game's graphics settings).");
+      DrawSettingSlider("RCAS Sharpness", "RCASSharpness", &g_rcas_sharpness, 0.f, 0.f, 1.f, "Sharpening applied on top of anti-aliasing (0 = off; requires FXAA Quality enabled in the game's graphics settings).");
       ImGui::EndDisabled();
 #if DEVELOPMENT
       if (g_smaa_enable)
       {
-         DrawSettingCheckbox("SMAA Predication", "SMAAPredication", &g_smaa_predication, true, "Finds edges by geometry (scene depth) instead of by brightness alone (needs SSAO on in the game's graphics settings).");
+         DrawSettingCheckbox("SMAA Predication", "SMAAPredication", &g_smaa_predication, true, "Finds edges by geometry (scene depth) instead of by brightness alone (needs the game's SSAO draw, which cutscenes may lack).");
       }
 #endif
 
-      // The grade sliders act on the HDR tonemap only.
+      ImGui::SeparatorText("Grade");
+
+      // These act on the HDR tonemap only
       if (cb_luma_global_settings.DisplayMode != DisplayModeType::SDR)
       {
-         ImGui::SeparatorText("Grade");
-
          DrawSettingSlider("Exposure", "Exposure", &gs.Exposure, default_luma_global_game_settings.Exposure, 0.f, 2.f, "Overall image brightness (1 = vanilla).");
 
          DrawSettingSlider("Contrast", "Contrast", &gs.Contrast, default_luma_global_game_settings.Contrast, 0.f, 2.f, "Overall image contrast, HDR only (1 = vanilla).");
@@ -2790,14 +3185,16 @@ public:
          DrawSettingSlider("Highlights Desaturation", "HighlightDechroma", &gs.HighlightDechroma, default_luma_global_game_settings.HighlightDechroma, 0.f, 1.f, "How far the brightest sources fade to neutral white, HDR only (0 = keep color at any brightness).");
       }
 
+      DrawSettingSlider("Color Grading Intensity", "ColorGradingIntensity", &gs.ColorGradingIntensity, default_luma_global_game_settings.ColorGradingIntensity, 0.f, 1.f, "Strength of the game's own color grading (1 = vanilla, 0 = neutral).");
+
       ImGui::SeparatorText("Bloom");
 
-      // Off the canon "wider, softer HDR bloom": its width follows the game's glow and it stays within its 8-bit target
+      // Our bloom isn't the "wider, softer HDR bloom" of other mods: its width follows the game's glow and it stays within its 8-bit target
       DrawSettingSlider("Bloom Intensity", "BloomIntensity", &g_bloom_intensity, 1.f, 0.f, 2.f, "Bloom strength (1 = vanilla, 0 = none).");
 
       ImGui::SeparatorText("Ambient Occlusion");
 
-      DrawSettingCheckbox("XeGTAO Enable", "GTAOEnable", &g_gtao_enable, true, "Replaces the game's SSAO with XeGTAO (cleaner, more accurate ambient occlusion; requires SSAO enabled in the game's graphics settings).");
+      DrawSettingCheckbox("XeGTAO Enable", "GTAOEnable", &g_gtao_enable, true, "Replaces the game's SSAO with XeGTAO (cleaner, more accurate ambient occlusion).");
       DrawSettingCheckbox("GT-VBAO Enable", "GTVBAOEnable", &g_gtvbao_enable, false, "Replaces XeGTAO's occlusion with GT-VBAO (less dark halo around thin objects). Needs XeGTAO Enable.", !g_gtao_enable, false);
 #if DEVELOPMENT || TEST
       ImGui::BeginDisabled(!g_gtao_enable);
@@ -2817,7 +3214,7 @@ public:
       {
          ImGui::SetTooltip("Draws diagnostics into the AO the materials multiply their ambient light by. Depth gradient flat or blocky = wrong input;\nNormals: camera-facing surfaces bright; AO x8 = spot broad over-occlusion.");
       }
-      ImGui::Combo("GTAO Temporal Noise", &g_gtao_temporal, "Auto (DLAA/SMAA T2x)\0Off (frozen, 2 denoise passes)\0On (frame % 64, 1 denoise pass)\0");
+      ImGui::Combo("GTAO Temporal Noise", &g_gtao_temporal, "Auto (DLAA/SMAA T2x)\0Off (frozen, 2 denoise passes)\0On (frame % 64, AO history)\0");
 #endif
       ImGui::EndDisabled();
 #endif
@@ -2840,7 +3237,7 @@ public:
          ImGui::SetTooltip("Disables the in-game UI.");
       }
 #if DEVELOPMENT || TEST
-      DrawSettingCheckbox("Status Overlay", "StatusOverlay", &g_status_overlay, false, "Shows the live state of DLAA/FSR/XeSS, the motion vectors, the jitter, SMAA, AO and bloom over the game, with the ReShade overlay closed.");
+      DrawSettingCheckbox("Status Overlay", "StatusOverlay", &g_status_overlay, false, "Shows the live state of DLAA/FSR/XeSS/Luma TAA, the motion vectors, the jitter, SMAA, AO and bloom over the game, with the ReShade overlay closed.");
 #endif
    }
 
@@ -2858,7 +3255,14 @@ public:
       {
          ImGui::SetTooltip("Matches the rigid world's draws with last frame's on their world matrix: an unchanged one is static (camera motion), the\nothers moved. Not saved.");
       }
-      DrawMVDebugViewCombo(&g_mv_debug_view);
+      ImGui::Checkbox("SR Reactive Mask", &g_sr_reactive_enable);
+      if (ImGui::IsItemHovered())
+      {
+         ImGui::SetTooltip("FSR, XeSS and Luma TAA (Medium and up) keep less history under the offscreen particles. Not saved.");
+      }
+      ImGui::SliderFloat("SR Reactive Scale", &g_sr_reactive_scale, 0.f, 4.f);
+      ImGui::Text("Reactive draws: %u", reactive_draws_frame);
+      DrawMVDebugViewCombo(&g_mv_debug_view, {"Reactive Mask"});
       ImGui::Text("Last frame: %u patched draws (%u matched, %u new, %u overflowed)", object_motion_counts_frame[MV_PATCHED], object_motion_counts_frame[MV_MATCHED], object_motion_counts_frame[MV_NEW], object_motion_counts_frame[MV_OVERFLOW]);
       ImGui::Text("Rigid draws: %u static, %u moving, %u new", object_motion_counts_frame[MV_RIGID_STATIC], object_motion_counts_frame[MV_RIGID_MOVING], object_motion_counts_frame[MV_RIGID_NEW]);
       std::string refused = "Refused:";
@@ -2878,8 +3282,8 @@ public:
       ImGui::PushTextWrapPos(0.f);
       ImGui::Text(
          "Luma for \"Yakuza Kiwami\" is developed by DristoforColumb and is open source and free.\n"
-         "It adds HDR and DLAA, FSR 3/4 or XeSS native anti-aliasing and replaces the game's FXAA with SMAA (with T2x), its bloom with a smoother one and its SSAO with XeGTAO, plus 16x anisotropic filtering.\n"
-         "Enable Anti-Aliasing and Ambient Occlusion in the game's graphics settings for SMAA and XeGTAO to apply.\n"
+         "It adds HDR, DLAA, FSR 3/4 or XeSS native anti-aliasing or Luma TAA, and replaces the game's FXAA with SMAA (with T2x), its bloom with a smoother one and its SSAO with XeGTAO or GT-VBAO, plus 16x anisotropic filtering.\n"
+         "Enable FXAA Quality in the game's graphics settings for SMAA to apply.\n"
          "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
          "Thanks to the Luma team and contributors.\n"
          "If you enjoy it, consider donating.");
@@ -2925,7 +3329,7 @@ public:
                   "\nSMAA (Iryoku)"
                   "\nXeGTAO (Intel)"
                   "\nGT-VBAO (Mirko Salm)"
-                  "\nAMD FidelityFX (RCAS + FSR 3/4)"
+                  "\nAMD FidelityFX (RCAS + FSR)"
                   "\nNVIDIA NGX (DLSS)"
                   "\nIntel XeSS");
    }
@@ -2936,6 +3340,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
    if (ul_reason_for_call == DLL_PROCESS_ATTACH)
    {
       Globals::SetGlobals(PROJECT_NAME, "Yakuza Kiwami Luma mod", "", 1);
+
+      for (const auto hash : shader_hashes_color_correct.pixel_shaders)
+      {
+         redirected_shader_hashes["ColorCorrect"].insert(Shader::Hash_NumToStr(hash));
+      }
 
       swapchain_format_upgrade_type = TextureFormatUpgradesType::AllowedEnabled;
       swapchain_upgrade_type = SwapchainUpgradeType::scRGB; // B8G8R8A8 back buffer -> R16G16B16A16 FLOAT
@@ -2958,7 +3367,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
          reshade::api::format::r11g11b10_float,
       };
-      texture_format_upgrades_2d_size_filters = 0 | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainResolution | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainAspectRatio | (uint32_t)TextureFormatUpgrades2DSizeFilters::No1Px;
+      texture_format_upgrades_2d_size_filters = 0 | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainResolution | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainAspectRatio | (uint32_t)TextureFormatUpgrades2DSizeFilters::CustomSize | (uint32_t)TextureFormatUpgrades2DSizeFilters::No1Px;
+      // The DoF's light blur layer (ps_decal_3x2 -> fx_dof3_1), which clipped the blurred highlights
+      texture_format_upgrades_2d_custom_sizes = {{1024, 768}};
 
       // DLAA's mip bias (see "OnPresent()"), on the anisotropic samplers, which also get 16x
       enable_samplers_upgrade = true;
@@ -2967,6 +3378,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
    }
    else if (ul_reason_for_call == DLL_PROCESS_DETACH)
    {
+      for (size_t i = 0; game_module != 0 && i < screen_effect_nodes.size(); i++)
+      {
+         // Not if something else hooked it after
+         if (*reinterpret_cast<const uintptr_t*>(game_module + screen_effect_nodes[i].vtable_rva + sizeof(void*)) == reinterpret_cast<uintptr_t>(screen_effect_detours[i]))
+         {
+            WriteScreenEffectDraw(game_module, i, screen_effect_draw_originals[i]);
+         }
+      }
       if (set_projection_original)
       {
          // ponytail: the relay and the stub stay (a thread may still be in them), 64 bytes

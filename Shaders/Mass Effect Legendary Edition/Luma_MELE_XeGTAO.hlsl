@@ -128,7 +128,7 @@ float3 XeGTAO_LoadViewspaceNormal(uint2 pixCoord)
 
 // tex0 = the output sized R24_UNORM_X8 scene depth captured at the downsample (prefilter).
 // GT-VBAO's main pass ("gtvbao_main_pass_cs", "GT-VBAO Enable") on top of XeGTAO's, which it includes. Steps and thickness follow
-// Yakuza Kiwami's calibration (Luma_YKR_XeGTAO.hlsl), not yet measured against MELE's HBAO+. Slices: YK's 2, as it runs at one AO
+// Yakuza Kiwami's calibration (Luma_YK_XeGTAO.hlsl), not yet measured against MELE's HBAO+. Slices: YK's 2, as it runs at one AO
 // pixel per scene pixel too (main.cpp, "RunAO"); 1 under the history ("temporal_pass_cs", main.cpp defines it), as YK and FF7R take
 // under a temporal filter. main.cpp keeps both denoise passes under DLSS/FSR too. Measurements in the game's NOTES.md ("GT-VBAO at
 // full resolution, AO history, FAST noise").

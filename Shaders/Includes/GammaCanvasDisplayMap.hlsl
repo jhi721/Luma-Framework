@@ -58,7 +58,7 @@ float3 EncodeGammaCanvas(float3 linearColor, float2 uv, bool dithering)
       ApplyOutputDithering(outColor, uv, true, LumaSettings.DisplayMode != 0, LumaSettings.UIPaperWhiteNits);
    }
    // Last: the dither can step below 0 and the grade can emit NaN (a NaN in the canvas reads back black)
-   return IsNaN_Strict(outColor) ? 0.0 : max(0.0, outColor);
+   return select(IsNaN_Strict(outColor), 0.0, max(0.0, outColor));
 }
 
 #endif // SRC_GAMMA_CANVAS_DISPLAY_MAP_HLSL

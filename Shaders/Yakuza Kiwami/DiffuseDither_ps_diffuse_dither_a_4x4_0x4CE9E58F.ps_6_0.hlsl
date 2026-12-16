@@ -1,7 +1,6 @@
-// Yakuza Kiwami built-in ps_diffuse_dither_a_4x4 (0x4CE9E58F, DXIL SM 6.0): COLOR, its alpha offset by a 4x4 ordered dither
-// (_tools/ykr/hlsl/0x4CE9E58F.ps_6_0.hlsl). The screen effects of a transition draw with it (over and additive) like the fade with sys_diffuse:
-// on their draws main.cpp flags LumaData.CustomData1 and the color gets the same pre-scale (see SysDiffuse_sys_diffuse_0x85067FE9). Its
-// world-space draws are unchanged.
+// Yakuza Kiwami built-in ps_diffuse_dither_a_4x4 (0x4CE9E58F, DXIL SM 6.0): COLOR, its alpha offset by a 4x4 ordered dither.
+// The gradations of a transition draw with it (over, additive and subtractive) like the fade with sys_diffuse: on their draws main.cpp flags
+// LumaData.CustomData1 and the color gets the same pre-scale (see SysDiffuse_sys_diffuse_0x85067FE9). Its world-space draws are unchanged.
 
 #include "Includes/Common.hlsl"
 

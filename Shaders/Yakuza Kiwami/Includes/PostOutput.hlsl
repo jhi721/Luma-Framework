@@ -16,13 +16,12 @@ float4 YKR_RenderFBInput(float4 color)
 // UIPaperWhite), keeping the hue. Then the anti-banding dither, one step of the output quantizer (8-bit SDR, 10-bit PQ HDR).
 float4 YKR_RenderFBOutput(float4 result, float2 uv)
 {
-   float3 linear_color = gamma_to_linear(result.rgb, GCT_MIRROR);
    if (LumaSettings.DisplayMode != 0)
    {
       const float peak = LumaSettings.PeakWhiteNits / max(LumaSettings.UIPaperWhiteNits, 1.0);
-      linear_color *= min(1.0, peak / max(max3(linear_color), 1e-6));
+      // A scale in linear light is its gamma root here
+      result.rgb *= min(1.0, pow(peak, 1.0 / DefaultGamma) / max(max3(result.rgb), 1e-6));
    }
-   result.rgb = linear_to_gamma(linear_color, GCT_MIRROR);
    [branch] if (LumaSettings.GameSettings.Dithering > 0.5)
    {
       ApplyOutputDithering(result.rgb, uv, true, LumaSettings.DisplayMode != 0, LumaSettings.UIPaperWhiteNits);

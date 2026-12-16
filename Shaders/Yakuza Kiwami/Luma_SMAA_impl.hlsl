@@ -1,8 +1,8 @@
 // Reference: https://github.com/iryoku/smaa
 
-// SMAA ULTRA + colour edge detection for Yakuza Kiwami, drawn by Core's D3D12 "DrawSMAA()" in place of the game's FXAA (main.cpp),
+// SMAA ULTRA + color edge detection for Yakuza Kiwami, drawn by Core's D3D12 "DrawSMAA()" in place of the game's FXAA (main.cpp),
 // on the post-ccr canvas (gamma 2.2, fp16, 1.0 = UI paper white, > 1 in HDR). Edges are detected on the gamma canvas, the
-// neighborhood blend filters it in linear light and re-encodes. The predication mask comes from Luma_YKR_SMAAPredication.
+// neighborhood blend filters it in linear light and re-encodes. The predication mask comes from Luma_YK_SMAAPredication.hlsl.
 
 // For "gamma_to_linear" and "linear_to_gamma" only: Luma's cbuffers aren't in this pass' root signature, nothing here reads them
 #include "Includes/Common.hlsl"
@@ -11,11 +11,14 @@
 cbuffer SMAAConstants : register(b1)
 {
    float4 smaa_rt_metrics;
-   float4 smaa_predication; // Scale, strength: (2, 0.5) with the depth's edges, (1, 0) = plain ULTRA without them; z = T2x subsample index (0 = none, 1/2 = the jitter phases)
+   // Predication scale and strength: (2, 0.5) with the depth's edges, (1, 0) = plain ULTRA without them.
+   // z = the T2x subsample index (0 = none, 1/2 = the jitter phases)
+   float4 smaa_predication;
 }
 
-// "SMAA_T2X" 1 is SMAA T2x (main.cpp, without DLSS): the scene jitters by a quarter pixel diagonally in two phases, the blending weights take the
-// phase's area texture subsamples, the neighborhood blend keeps the velocity length in alpha and Luma_YKR_SMAAT2xResolve blends it with the previous frame.
+// "SMAA_T2X" 1 is SMAA T2x (main.cpp, without an upscaler or Luma TAA): the scene jitters by a quarter pixel diagonally in two phases, the
+// blending weights take the phase's area texture subsamples, the neighborhood blend keeps the velocity length in alpha and
+// Luma_YK_SMAAT2xResolve.hlsl blends it with the previous frame.
 #ifndef SMAA_T2X
 #define SMAA_T2X 0
 #endif
