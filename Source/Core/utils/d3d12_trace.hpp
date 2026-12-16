@@ -416,7 +416,8 @@ namespace D3D12Trace
                const bool is_live = descriptor && (device_data->live_resources.resources.contains(descriptor->view.resource) || device_data->back_buffers.contains(descriptor->view.resource));
                FillView(device, &entry, table_descriptor.type, table_descriptor.index, true, is_live ? descriptor->handle : 0, is_live ? descriptor->view : D3D12State::ViewInfo{});
             }
-            else if (descriptor && descriptor->handle != 0)
+            // A constant buffer view's handle is its buffer, which readbacks query: a destroyed one is a stale slot too
+            else if (descriptor && device_data->live_resources.resources.contains(descriptor->handle))
             {
                entry.cb_resource[table_descriptor.index] = descriptor->handle;
                entry.cb_hash[table_descriptor.index] = ResourceHashString(descriptor->handle);
