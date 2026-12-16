@@ -1,16 +1,16 @@
 # Keep the SHA512 in sync with the released zip (bump together with the version).
 if(VCPKG_TARGET_ARCHITECTURE STREQUAL "x86")
     set(DXP_ARCH "x86")
-    set(DXP_SHA512 "236d32a959c6354801ffb10ed464f0add17506ebefdc91510d0ef64e68f48276f1272972b5c898ccf67a2d62769ce4a11091d4a6dd4e7c0032a02712f0a0bc1a")
+    set(DXP_SHA512 "46c9a51148953d3be469e8fc23166b68e984f167a56c8134abf55d71b8bdafa07e1389abfcd6947ba92d371f60d52708ec0c8a04f6e8328ca17236d1e319c304")
 elseif(VCPKG_TARGET_ARCHITECTURE STREQUAL "x64")
     set(DXP_ARCH "x64")
-    set(DXP_SHA512 "6bc450b7263722b17e27888a12565010cbe0d67b405f36d080eae93e38f0a04c3a256cde5603b46d6682a6e3697faf79701d314018d2adca24cce80eadc37c56")
+    set(DXP_SHA512 "46339ed19130a321f4bd17b5359654c87eac7a40d1b5a15e98f5d5cb0f9461f0f1fedd769a2b370a831264118b719527413f669d70bce7a0ffa7100f79dc8df5")
 else()
     message(FATAL_ERROR "DXP supports only x64 and x86, got ${VCPKG_TARGET_ARCHITECTURE}")
 endif()
 
 vcpkg_download_distfile(DXP_ARCHIVE
-    URLS "https://github.com/Izueh/DirectXShaderPatcher/releases/download/v${VERSION}/DirectXShaderPatcher-${VERSION}-ninja-${DXP_ARCH}.zip"
+    URLS "https://github.com/Izueh/DirectXShaderPatcher/releases/download/v${VERSION}/DirectXShaderPatcher-ninja-${DXP_ARCH}.zip"
     FILENAME "dxp-${VERSION}-ninja-${DXP_ARCH}.zip"
     SHA512 ${DXP_SHA512}
 )

@@ -6,7 +6,11 @@
 #include <string>
 #include <unordered_map>
 
+#if DX12
+#include <dxp/sm6/Recipe.hpp>
+#else
 #include <dxp/sm5/Recipe.hpp>
+#endif
 
 #include "globals.h"
 
@@ -17,11 +21,17 @@
 // managed_resources.h).
 struct Recipes
 {
+#if DX12
+   using Recipe = dxp::sm6::Recipe;
+#else
+   using Recipe = dxp::sm5::Recipe;
+#endif
+
    // Parsed DXP recipes, keyed by CompileTimeStringHash(recipe name). Recipes
    // are immutable once parsed and safe to share across threads (Execute is
    // const and thread-safe); the shared_ptr keeps a stable address for the
    // async patch jobs.
-   std::unordered_map<uint32_t, std::shared_ptr<dxp::sm5::Recipe>> recipes;
+   std::unordered_map<uint32_t, std::shared_ptr<Recipe>> recipes;
 
    // Root folder recipes are loaded from: <root>/<GAME_NAME>/Recipes.
    std::filesystem::path recipes_path;
@@ -37,7 +47,7 @@ struct Recipes
    }
 
    // Returns the recipe for a name hash, or nullptr if not loaded.
-   std::shared_ptr<dxp::sm5::Recipe> GetRecipe(uint32_t recipe_hash) const
+   std::shared_ptr<Recipe> GetRecipe(uint32_t recipe_hash) const
    {
       const auto it = recipes.find(recipe_hash);
       return it != recipes.end() ? it->second : nullptr;
@@ -53,13 +63,13 @@ struct Recipes
          return false;
       }
 
-      auto recipe = dxp::sm5::Recipe::ParseFromFile(recipe_file_path.string());
+      auto recipe = Recipe::ParseFromFile(recipe_file_path.string());
       if (!recipe)
       {
          return false;
       }
 
-      recipes[recipe_hash] = std::make_shared<dxp::sm5::Recipe>(std::move(*recipe));
+      recipes[recipe_hash] = std::make_shared<Recipe>(std::move(*recipe));
       return true;
    }
 };

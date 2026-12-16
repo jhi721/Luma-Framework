@@ -329,9 +329,9 @@ using NativeCommandList = ID3D11DeviceContext;
 #error "A D3D11 header reached a D3D12 build, gate its include with \"DX11\""
 #endif
 
-#if DX12 && LUMA_PATCH_PROVIDERS != 0
-// Their DXBC patching isn't ported to DXIL, and the async clone queue never drains on D3D12
-#error "Shader patch providers are D3D11 only"
+#if DX12 && LUMA_PATCH_PROVIDERS != 0 && (LUMA_PATCH_PROVIDERS != LUMA_PATCH_PROVIDER_RECIPE_SYNC || !LUMA_PATCH_SYNC_MODE_CLONE)
+// The bytecode providers edit DXBC chunks, the async clone queue never drains on D3D12, and its pipelines aren't patched in place
+#error "D3D12 only supports LUMA_PATCH_RECIPE_SYNC with LUMA_PATCH_SYNC_MODE_CLONE"
 #endif
 
 #define ICON_FK_CANCEL reinterpret_cast<const char*>(u8"\uf00d")
@@ -1604,7 +1604,7 @@ namespace
       }
    }
 
-   // A custom shader replacing a stage of a D3D12 pipeline
+   // A custom shader or a recipe's patched shader replacing a stage of a D3D12 pipeline
    struct D3D12StageReplacement
    {
       reshade::api::pipeline_subobject_type type;
@@ -1613,12 +1613,12 @@ namespace
       uint32_t shader_hash;
       // The game's shader, in "CachedPipeline::subobjects_cache"
       const reshade::api::shader_desc* original;
-      // The custom shader's: valid for as long as the lock it was found under is held (or the copy it points to is)
+      // The custom shader's: valid for as long as the lock it was found under is held (or the copy it points to is). A patched shader's lives as long as the device
       std::span<const uint8_t> code;
    };
 
    // The custom shaders replacing stages of a D3D12 pipeline, none if no stage has a usable one. Needs "s_mutex_loading" locked, for as long as the code is used.
-   // A file whose container (DXIL or DXBC) isn't its stage's is refused, as a pipeline can't mix them.
+   // A stage without a file uses the shader its recipe patched, if any (see "PatchShaderRecipeSync()"). A file whose container (DXIL or DXBC) isn't its stage's is refused, as a pipeline can't mix them.
    std::vector<D3D12StageReplacement> FindD3D12StageReplacements(const CachedPipeline& cached_pipeline)
    {
       const std::span<const reshade::api::pipeline_subobject> subobjects(cached_pipeline.subobjects_cache, cached_pipeline.subobject_count);
@@ -1626,21 +1626,28 @@ namespace
       for (size_t i = 0; i < cached_pipeline.shader_hashes.size(); ++i)
       {
          const uint32_t shader_hash = cached_pipeline.shader_hashes[i];
-         const auto custom_shader_pair = custom_shaders_cache.find(shader_hash);
-         if (custom_shader_pair == custom_shaders_cache.end() || custom_shader_pair->second == nullptr)
-         {
-            continue;
-         }
-         const CachedCustomShader& custom_shader = *custom_shader_pair->second;
          const reshade::api::pipeline_subobject_type type = cached_pipeline.shader_types[i];
          const std::optional<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE> stream_type = ToStreamShaderType(type);
          const auto original_subobject = std::ranges::find(subobjects, type, &reshade::api::pipeline_subobject::type);
-         if (custom_shader.is_luma_native || custom_shader.code.empty() || !stream_type || original_subobject == subobjects.end())
+         if (!stream_type || original_subobject == subobjects.end())
          {
             continue;
          }
-
          const auto* original = static_cast<const reshade::api::shader_desc*>(original_subobject->data);
+
+         const auto custom_shader_pair = custom_shaders_cache.find(shader_hash);
+         if (custom_shader_pair == custom_shaders_cache.end() || custom_shader_pair->second == nullptr || custom_shader_pair->second->is_luma_native || custom_shader_pair->second->code.empty())
+         {
+#if LUMA_PATCH_PROVIDERS != 0
+            // Stored patches are never replaced or erased, so the code outlives this reference
+            if (const auto patched = cached_pipeline.device->get_private_data<DeviceData>()->patch_context.GetShaderData(shader_hash))
+            {
+               replacements.push_back({.type = type, .stream_type = *stream_type, .shader_hash = shader_hash, .original = original, .code = patched->code});
+            }
+#endif
+            continue;
+         }
+         const CachedCustomShader& custom_shader = *custom_shader_pair->second;
          bool original_is_dxil = false;
          bool replacement_is_dxil = false;
          Shader::FindProgramChunk(original->code, original->code_size, &original_is_dxil);
@@ -3517,7 +3524,7 @@ namespace
          }
       }
 
-#if LUMA_PATCH_PROVIDERS != 0 // D3D11 only (see the "#error" next to the includes), so it has no D3D12 branch
+#if LUMA_PATCH_PROVIDERS != 0
       {
          const std::shared_lock lock_device(device_data.mutex);
          device_data.patch_context.ForEachPatchedShader([&](const uint32_t shader_hash, const Patch::PatchedShaderData&)
@@ -3538,6 +3545,9 @@ namespace
                if (!iterated_pipelines.emplace(cached_pipeline->pipeline.handle).second) continue;
                pipelines_to_clone.emplace_back(cached_pipeline);
 
+#if DX12
+               ClearCustomShader(device_data, cached_pipeline, false); // Retires the clone, nothing is destroyed
+#else
                // Same as the file loop: destroy any surviving clone (full reload re-clones everything).
                auto pipeline_clone_handle = cached_pipeline->pipeline_clone.handle;
                if (ClearCustomShader(device_data, cached_pipeline, false))
@@ -3551,6 +3561,7 @@ namespace
                   pipelines_to_destroy[pipeline_clone_handle] = cached_pipeline->device;
                   cached_pipeline->pipeline_clone = {0};
                }
+#endif // DX12
             } });
       }
 #endif
@@ -5848,23 +5859,23 @@ namespace
                // at bind time). In INPLACE mode sync runs in OnCreatePipeline
                // instead and this block is not compiled.
                {
+#if DX11 // The D3D12 pipelines are created on the game's threads while it renders, and a recipe takes milliseconds ("patch_context" has its own lock)
                   const std::shared_lock lock_device(device_data.mutex);
-                  if (!device_data.patch_context.HasPatch(shader_hash))
-                  {
-                     Patch::ShaderPatchRequest patch_request{};
-                     patch_request.type = subobject.type;
-                     patch_request.shader_hash = shader_hash;
-                     patch_request.shader_container = static_cast<const std::byte*>(original_shader_desc->code);
-                     patch_request.shader_container_size = original_shader_desc->code_size;
-
-                     const Patch::ByteCodeView view = Patch::FindShaderByteCode(original_shader_desc->code, original_shader_desc->code_size);
-                     if (Patch::PatchShaderSync(*game, device_data, patch_request, view, LUMA_PATCH_PROVIDERS))
-                     {
-                        found_sync_patch_this_pipeline = true;
-#if DEVELOPMENT
-                        reshade::log::message(reshade::log::level::debug, std::format("[Patch] Shader {:08X} patched via sync path", shader_hash).c_str());
 #endif
-                     }
+                  Patch::ShaderPatchRequest patch_request{};
+                  patch_request.type = subobject.type;
+                  patch_request.shader_hash = shader_hash;
+                  patch_request.shader_container = static_cast<const std::byte*>(original_shader_desc->code);
+                  patch_request.shader_container_size = original_shader_desc->code_size;
+
+                  const Patch::ByteCodeView view = Patch::FindShaderByteCode(original_shader_desc->code, original_shader_desc->code_size);
+                  // Reuses the stored patch of a shader that another pipeline already uses: every pipeline needs its own clone
+                  if (Patch::PatchShaderSync(*game, device_data, patch_request, view, LUMA_PATCH_PROVIDERS))
+                  {
+                     found_sync_patch_this_pipeline = true;
+#if DEVELOPMENT
+                     reshade::log::message(reshade::log::level::debug, std::format("[Patch] Shader {:08X} patched via sync path", shader_hash).c_str());
+#endif
                   }
                }
 #endif
@@ -6509,7 +6520,7 @@ namespace
       // unlike in "LoadCustomShaders()")
       reshade::api::pipeline creation_clone = {};
       uint64_t creation_clone_code_hash = 0;
-      if (auto_load && !last_pressed_unload && found_custom_shader_file)
+      if (!last_pressed_unload && ((auto_load && found_custom_shader_file) || found_sync_patch_this_pipeline))
       {
          // The code is copied, to create the clone without holding the lock
          std::vector<std::vector<uint8_t>> replacement_codes;
@@ -6560,7 +6571,7 @@ namespace
       }
 
       // Clone pipeline with injected sync patches (if any found)
-#if (LUMA_PATCH_PROVIDERS & (LUMA_PATCH_PROVIDER_BYTECODE_SYNC | LUMA_PATCH_PROVIDER_RECIPE_SYNC)) && LUMA_PATCH_SYNC_MODE_CLONE
+#if (LUMA_PATCH_PROVIDERS & (LUMA_PATCH_PROVIDER_BYTECODE_SYNC | LUMA_PATCH_PROVIDER_RECIPE_SYNC)) && LUMA_PATCH_SYNC_MODE_CLONE && DX11 // The D3D12 clones are created above, with the files'
       if (found_sync_patch_this_pipeline)
       {
          auto [pipeline_clone, injected] = Patch::ClonePipelineWithPatches(
@@ -17592,7 +17603,7 @@ namespace
       ImGui::EndDisabled();
 #endif
 #if DEVELOPMENT || TEST
-#if LUMA_PATCH_PROVIDERS != 0
+#if LUMA_PATCH_PROVIDERS != 0 && DX11 // A D3D12 patch is a replacement like a file's ("Unload Shaders" and "Allow Custom Shaders" cover it)
       // Patch-specific unload/reload: patches are preserved on unload (bytes never
       // change at runtime), so reload is instant.
       ImGui::SameLine();
@@ -17658,7 +17669,7 @@ namespace
       {
          ImGui::SetTooltip("Toggles all the mods custom shaders from applying (without unloading them).\nNote that this might break rendering, only use for testing or vanilla comparison.");
       }
-#if LUMA_PATCH_PROVIDERS != 0
+#if LUMA_PATCH_PROVIDERS != 0 && DX11
       ImGui::SameLine();
       ImGui::Checkbox("Allow Patches", &allow_patches);
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
