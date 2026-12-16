@@ -21,7 +21,7 @@
 // any shared header pulls "Settings.hlsl". Otherwise "GameSettings" resolves to the empty dummy.
 #include "Includes/Common.hlsl"
 #include "../Includes/Color.hlsl"
-#include "../Includes/GammaCanvasDisplayMap.hlsl" // GammaCanvasDisplayMap; its Reinhard.hlsl: ReinhardRange (grade proxy)
+#include "../Includes/GammaCanvasDisplayMap.hlsl" // GammaCanvasDisplayMap; its Reinhard.hlsl: ReinhardAdvanced (grade proxy)
 #include "Includes/GameBindings.hlsl"
 // clang-format on
 
@@ -305,7 +305,7 @@ bool MELE_TryBuildGradeProxy(float3 workNative, float r, out float q, out float3
    {
       return true;
    }
-   const float scale = Reinhard::ReinhardRange(m.xxx, MELE_HDR_BRIDGE_SHOULDER).x / m;
+   const float scale = Reinhard::ReinhardAdvanced(m.xxx, MELE_HDR_BRIDGE_SHOULDER).x / m;
    const float3 compressed = adapted * scale;
    if (!(scale > 0.0 && scale <= 1.0) || !MELE_IsFiniteNonNegative(compressed) || max3(compressed) > 1.0 + MELE_HDR_BRIDGE_PROXY_EPS)
    {

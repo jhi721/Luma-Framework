@@ -3143,7 +3143,7 @@ public:
       {
          gd.srv_luma_bloom.reset();
          ReleaseKarisAverage(device_data);
-         ReleaseBloom();
+         device_data.bloom = {};
       }
 #endif
 #if DEVELOPMENT

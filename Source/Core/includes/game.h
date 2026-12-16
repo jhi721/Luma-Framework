@@ -27,6 +27,18 @@ struct GameInfo
 // Macro to take the "id" variable name and store it as a shader define name (to avoid defining them twice)
 #define MAKE_GAME_INFO(title, internal_name, id, mod_authors) { title, internal_name, id, #id, mod_authors }
 
+#if DX11
+// A Luma native shader ("native_shaders_definitions") that got a new shader object on a device, e.g. after recompiling shaders.
+// Either of them can be null.
+struct NativeShaderReplacementData
+{
+   uint32_t key; // "native_shaders_definitions" key
+   reshade::api::pipeline_subobject_type type;
+   ID3D11DeviceChild* old_shader;
+   ID3D11DeviceChild* new_shader;
+};
+#endif // DX11
+
 // Per game implementation
 class Game
 {
@@ -51,6 +63,13 @@ public:
       delete device_data.game;
       device_data.game = nullptr;
    }
+
+#if DX11
+   // Luma (re)created some of its native shaders on the device, e.g. after recompiling them.
+   // Replace any references to the old shader objects you cached (e.g. in saved draw states), otherwise they'd keep drawing with the previous version.
+   // Called with "s_mutex_shader_objects" locked (exclusively), so don't lock it in here.
+   virtual void OnNativeShadersRecreated(DeviceData& device_data, const std::vector<NativeShaderReplacementData>& replacements) {}
+#endif
 
    // The resources are the ones the copy will use, after the substitution of the clones (D3D11: the indirect upgrades' mirrors) a game can change them ("dst_resource" and "src_resource" are
    // "ID3D11Resource" or "ID3D12Resource" pointers). True if the game made the copy itself. The boxes are the copy's, null for a whole one. Released D3D12 builds only run these with texture or

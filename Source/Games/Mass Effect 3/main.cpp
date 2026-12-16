@@ -1695,7 +1695,7 @@ public:
       if (cb_luma_global_settings.GameSettings.LumaBloomEnable <= 0.5f)
       {
          ReleaseKarisAverage(device_data);
-         ReleaseBloom();
+         device_data.bloom = {};
          game_device_data.cb_bloom_source_copy.reset();
       }
 #endif

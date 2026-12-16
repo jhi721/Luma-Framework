@@ -54,7 +54,7 @@ function Copy-PackageShaders {
         $destinationPath = Join-Path $Destination $entry.Name
         if ($entry.PSIsContainer) {
             if ($Mount -eq $Project -and $entry.Name -like "Dump*") { continue }
-            if ($entry.Name -in @("Unused", "Dev", "Sample")) { continue }
+            if ($entry.Name -in @("Unused", "Dev", "Sample", "Compiled")) { continue }
             if (-not $RelativePath -and $Mount -eq "Global" -and $entry.Name -eq "Textures" -and -not $useLumaFastNoise) { continue }
             Copy-PackageShaders -Source $entry.FullName -Destination $destinationPath -Mount $Mount -RelativePath $relative
             continue
@@ -68,7 +68,9 @@ function Copy-PackageShaders {
         $isTexture = $relative -match '(^|[\\/])Textures[\\/]'
         # Shader warm-up packs (Core "shader_warmup.h"), one per wrapper version
         $isWarmupPack = $relative -match '(^|[\\/])Warmup[\\/]' -and $entry.Extension -ieq ".bin"
-        if (-not ($isShader -or $isRecipe -or $isTexture -or $isWarmupPack)) { continue }
+        # Third party licenses that must ship with the shaders they cover (e.g. the Unreal Engine EULA)
+        $isLicense = $entry.Name -match ' EULA\.(txt|md)$'
+        if (-not ($isShader -or $isRecipe -or $isTexture -or $isWarmupPack -or $isLicense)) { continue }
 
         New-Item -ItemType Directory -Path $Destination -Force | Out-Null
         Copy-Item -LiteralPath $entry.FullName -Destination $destinationPath -Force
@@ -158,6 +160,19 @@ try {
         }
     }
 
+    # The Decompile button is development-only. The standalone helper is x64 even for Win32 games.
+    if ($Config -like "Development-*") {
+        $toolDir = Join-Path $repoRoot "Shaders\Decompiler"
+        $target = New-Item -ItemType Directory -Path "$tempDir\Luma\Decompiler" -Force
+        $files = @(
+            "cmd_Decompiler.exe", "d3dcompiler_47.dll",
+            "Decompiler-NOTICE.txt", "AUTHORS.txt", "LICENSE.GPL.txt"
+        )
+        foreach ($file in $files) {
+            Copy-Item -LiteralPath (Join-Path $toolDir $file) -Destination $target.FullName
+        }
+    }
+
     # Runtime DLLs
     $d3dCompilerSrc = if ($Platform -eq "Win32") { Join-Path $repoRoot "Shaders\Decompiler\d3dcompiler_47_x32.dll" }
                       else { Join-Path $repoRoot "Shaders\Decompiler\d3dcompiler_47.dll" }
@@ -221,6 +236,10 @@ try {
             Copy-Item $xessSrc -Destination $tempDir -Force
         }
     }
+
+    # The Luma license covers the shipped Luma shaders
+    New-Item -ItemType Directory -Path "$tempDir\Licenses" -Force | Out-Null
+    Copy-Item (Join-Path $repoRoot "LICENSE.md") -Destination "$tempDir\Licenses\Luma_LICENSE.md" -Force
 
     # Addon at the zip root, under the canonical Luma-<Project>.addon name
     Copy-Item $addonFile.FullName -Destination (Join-Path $tempDir "Luma-$Project.addon") -Force

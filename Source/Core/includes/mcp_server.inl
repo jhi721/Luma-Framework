@@ -4112,8 +4112,8 @@ namespace Mcp
                            { return device_data.managed_resources.shader_resource_views["smaa_edge_detection"_h].get(); }},
          {"core.smaa_weights", [](DeviceData& device_data) -> ID3D11DeviceChild*
             { return device_data.managed_resources.shader_resource_views["smaa_blending_weight_calculation"_h].get(); }},
-         {"core.bloom", [](DeviceData&) -> ID3D11DeviceChild*
-            { return draw_bloom_mips.srv_mips_y.empty() ? nullptr : draw_bloom_mips.srv_mips_y[0]; }}});
+         {"core.bloom", [](DeviceData& device_data) -> ID3D11DeviceChild*
+            { return device_data.bloom.srv_mips_y[0].get(); }}});
 #else
       // The same ones, as the pass layer leaves them between its passes (shader resource states, see "DrawSMAA()" and "DrawBloom()"), with "core.bloom"'s mips through "mip"
       RegisterTextures({

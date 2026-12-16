@@ -1400,7 +1400,7 @@ public:
       if (!g_luma_bloom_enable)
       {
          ReleaseKarisAverage(device_data);
-         ReleaseBloom();
+         device_data.bloom = {};
       }
 #endif
 

@@ -140,10 +140,9 @@ static float g_rcas_sharpness = 0.f; // RCAS on the SMAA or DLSS / FSR output (0
 // SMAA's, RCAS's and XeGTAO's resources go after this many presents without them (menus still run SMAA under an upscaler)
 static constexpr uint32_t smaa_idle_release_frames = 600;
 
-// SMAA predication, uploaded as SmaaPredication.xyz. Not exposed: tuned to this engine's non-reverse hyperbolic
-// R24 depth, whose small far-silhouette deltas need 0.001 rather than SMAA's generic 0.01.
+// Luma: SMAA compares relative depth differences to detect silhouettes at any distance.
 static constexpr float kPredScale = 2.0f;       // [1,5] off-edge threshold multiplier.
-static constexpr float kPredThreshold = 0.001f; // Depth delta that identifies an edge.
+static constexpr float kPredThreshold = 0.05f; // Relative depth difference that identifies an edge.
 static constexpr float kPredStrength = 0.4f;    // [0,1] edge influence on the color threshold.
 
 // fp16 pyramidal bloom built from the stage-1 linear scene and rebound at the native bloom slot, keeping the
@@ -4193,7 +4192,7 @@ public:
       // Luma bloom off: DrawBloom's mip chains go (rebuilt at its next draw)
       if (!g_bloom_enable)
       {
-         ReleaseBloom();
+         device_data.bloom = {};
       }
       // The pooled constant copies only the pool holds (superseded, no object keeps them) are free for the next ones, as many as the
       // last frame asked for: a burst between two presents (loading screens) would keep its peak otherwise. Without motion vectors, none.

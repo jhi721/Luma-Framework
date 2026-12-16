@@ -11,6 +11,7 @@
 #define ENABLE_SR_BRIDGE 0
 #endif
 
+#if !DX12
 #include <d3d11.h>
 
 namespace SRBridge
@@ -28,6 +29,7 @@ namespace SRBridge
       return native_device->CreateTexture2D(&desc, nullptr, texture);
    }
 } // namespace SRBridge
+#endif // !DX12
 
 #if ENABLE_SR_BRIDGE
 

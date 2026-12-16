@@ -86,6 +86,7 @@ using NativeCommandList = ID3D11DeviceContext;
 #include <functional>
 #include <regex>
 #include <ranges>
+#include <future>
 
 // DirectX dependencies
 #include <DirectXMath.h>
@@ -194,6 +195,9 @@ using NativeCommandList = ID3D11DeviceContext;
 #ifndef TEST_DUPLICATE_SHADER_HASH
 #define TEST_DUPLICATE_SHADER_HASH 0
 #endif // TEST_DUPLICATE_SHADER_HASH
+#ifndef ENABLE_DYNAMIC_SHADER_REGISTRATION
+#define ENABLE_DYNAMIC_SHADER_REGISTRATION 0
+#endif // ENABLE_DYNAMIC_SHADER_REGISTRATION
 // The in-process D3D12 upscaler (ENABLE_D3D12_SR) creates a D3D12 device next to the game's D3D11 one, which ReShade
 // reports too: it's ignored, not asserted on
 #if ENABLE_D3D12_SR && !defined(CHECK_GRAPHICS_API_COMPATIBILITY)
@@ -505,8 +509,9 @@ namespace
    std::recursive_mutex s_mutex_dumping;
    // For "custom_shaders_cache", "pipelines_to_reload". In general for loading shaders from disk and compiling them
    recursive_shared_mutex s_mutex_loading;
-   // Mutex for created shader DX objects (and "created_native_shaders")
+   // Mutex for created shader DX objects (and for "created_native_shaders" and "native_shaders_definitions")
    std::shared_mutex s_mutex_shader_objects;
+   std::shared_mutex& s_mutex_shader_registration = ResourceUpgradeManager::shader_registration_mutex;
    // Mutex for shader defines ("shader_defines_data", "code_shaders_defines", "shader_defines_data_index")
    std::shared_mutex s_mutex_shader_defines;
    // Mutex to deal with data shared with ReShade, like ini/config saving and loading (including "cb_luma_global_settings")
@@ -794,7 +799,7 @@ namespace
    // A list of luma native shader definitions, to be later compiled in the device data. The hash can be used globally to identify and retrieve them (they need to be unique!).
    // We define the shader name and the file shader because we can make different permutations out of the same code file.
    // Games can add shaders to this list, though they should generally not remove from it.
-   // Do not edit this after init, it's not thread safe.
+   // Needs "s_mutex_shader_objects", except on initialization, where it's safe for edits.
    // As of now, these need the "Luma_" prefix in the file.
    std::unordered_map<uint32_t, ShaderDefinition> native_shaders_definitions =
       {
@@ -951,7 +956,7 @@ namespace
 #if DEVELOPMENT
       {"TEST_2X_ZOOM", '0', true, false, "Allows you to zoom in into the film image center to better analyze it", 1},
 #endif
-      {"TEST_SDR_HDR_SPLIT_VIEW_MODE", '0', true, false, "Allows you to clamp to SDR on a portion of the screen, to run quick comparisons between SDR and HDR\n(note that the tonemapper might still run in HDR mode and thus clip further than it would have had in SDR)", 4},
+      {"TEST_SDR_HDR_SPLIT_VIEW_MODE", '0', true, false, "Allows you to clamp to SDR on a portion of the screen, to run quick comparisons between SDR and HDR\n(note that the tonemapper might still run in HDR mode and thus clip further than it would have had in SDR)", 5},
       {"TEST_SDR_HDR_SPLIT_VIEW_MODE_NATIVE_IMPL", '0', true, DEVELOPMENT ? false : true, "Tells whether \"TEST_SDR_HDR_SPLIT_VIEW_MODE\" is natively implemented in the game's tonemapper, outputting some SDR and some HDR, or if it's not and we are simply clipping to SDR at the very end", 1},
    };
 
@@ -1297,6 +1302,7 @@ namespace
          debug_draw_options = (debug_draw_options & ~view_options) | options;
          device_data.debug_draw_texture = texture;
          device_data.debug_draw_texture_format = desc.Format;
+         device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
          device_data.debug_draw_texture_size = {desc.Width, desc.Height, 1, 1};
          mv_debug_view_shown = true;
       }
@@ -1376,13 +1382,23 @@ namespace
 
 #if DEVELOPMENT
    // The options the display composition shader gets to draw a texture of "view_format" as the debug draw: the user's ones, with the gamma conversion
-   // guessed from the format if "debug_draw_auto_gamma" (kept in them), and no tonemap for what isn't HDR
-   uint32_t GetDebugDrawShaderOptions(DXGI_FORMAT view_format)
+   // from "display_encoding" if the game told it, else guessed from the format, if "debug_draw_auto_gamma" (kept in them), and no tonemap for what isn't HDR
+   uint32_t GetDebugDrawShaderOptions(DXGI_FORMAT view_format, DisplayEncodingType display_encoding = DisplayEncodingType::Unknown)
    {
       if (debug_draw_auto_gamma)
       {
          // TODO: if this is depth and depth is inverted (or not), should we flip the gamma direction? Gamma to linear looks good on direct/linear depth
-         if (!IsLinearFormat(view_format)) // We don't use the texture format as we create a new view with the native format
+         if (display_encoding != DisplayEncodingType::Unknown && IsRGBAFormat(view_format, false))
+         {
+            debug_draw_options &= ~(uint32_t)DebugDrawTextureOptionsMask::LinearToGamma;
+            debug_draw_options &= ~(uint32_t)DebugDrawTextureOptionsMask::GammaToLinear;
+            // sRGB views already decode on sampling
+            if (display_encoding == DisplayEncodingType::sRGB && !IsLinearFormat(view_format))
+            {
+               debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::GammaToLinear;
+            }
+         }
+         else if (!IsLinearFormat(view_format)) // We don't use the texture format as we create a new view with the native format
          {
             debug_draw_options |= (uint32_t)DebugDrawTextureOptionsMask::GammaToLinear;
          }
@@ -1476,8 +1492,12 @@ namespace
 #endif
    }
 
-   // TODO: if this was ever too slow (it is, at least in dev builds because they use the shader folder with all the games), given we iterate through the shader folder which also contains (possibly hundreds of) dumps and our built binaries,
-   // we could split it up in 3 main branches (shaders code, shaders binaries and shaders dump).
+   // Shaders compiled from hlsl are saved in this sub folder of their hlsl directory (e.g. "Luma/<Game>/Compiled/"),
+   // so they can be wiped by deleting the folder, without being mixed up with the pre-built cso files that sit next to the hlsl files.
+   constexpr const char* compiled_shaders_folder_name = "Compiled";
+
+   // TODO: if this was ever too slow (it is, at least in dev builds because they use the shader folder with all the games), given we iterate through the shader folder which also contains (possibly hundreds of) dumps and our compiled shaders,
+   // we could split it up in 3 main branches (shaders code, compiled shaders and shaders dump).
    // Alternatively we could make separate iterators for each main shaders folder, however, we've now gotten it fast enough.
    //
    // Note: the paths here might also be hardcoded in GitHub actions (build scripts)
@@ -2198,56 +2218,67 @@ namespace
       return count;
    }
 
+   // Deletes the shaders we compiled from hlsl (in all the shader directories we'd load from), so they are rebuilt the next time they are loaded.
+   // Pre-built cso files that sit next to the hlsl files are kept.
    // Expects "s_mutex_loading" to make sure we don't try to compile/load any other files we are currently deleting
-   // Note: this will create the "meta" files too!
    void CleanShadersCache()
    {
-      if (!std::filesystem::exists(shaders_path))
+      std::error_code ec;
+      if (!std::filesystem::is_directory(shaders_path, ec))
       {
          return;
       }
 
-      for (const auto& entry : std::filesystem::recursive_directory_iterator(shaders_path) | std::views::filter([](const std::filesystem::directory_entry& e)
-                                                                                                { return e.is_regular_file() &&
-                                                                                                         (e.path().extension() == ".cso" ||
-                                                                                                            e.path().extension() == ".meta"); }))
+      // Shader directories are either the first level ones (e.g. "Global", "<Game>") or sub directories of them (e.g. "<Game>/Dev").
+      // Only list the content of the directories we'd load from, to avoid going through all the dumps.
+      std::vector<std::filesystem::path> shaders_directories;
+      bool is_global = false;
+      for (const auto& entry : std::filesystem::directory_iterator(shaders_path, ec))
       {
-         bool is_global = false;
-         const auto& entry_path = entry.path();
-         if (!IsValidShadersSubPath(shaders_path, entry_path, is_global))
+         if (!entry.is_directory(ec) || !IsValidShadersSubPath(shaders_path, entry.path() / compiled_shaders_folder_name, is_global))
          {
             continue;
          }
-         if (!entry.is_regular_file())
+         shaders_directories.push_back(entry.path());
+         for (const auto& sub_entry : std::filesystem::directory_iterator(entry.path(), ec))
          {
-            continue;
+            if (sub_entry.is_directory(ec) && sub_entry.path().filename() != compiled_shaders_folder_name && IsValidShadersSubPath(shaders_path, sub_entry.path() / compiled_shaders_folder_name, is_global))
+            {
+               shaders_directories.push_back(sub_entry.path());
+            }
          }
-         const bool is_cso = entry_path.extension().compare(".cso") == 0;
-         const bool is_meta = entry_path.extension().compare(".meta") == 0;
-         if (!entry_path.has_extension() || !entry_path.has_stem() || !(is_cso || is_meta))
-         {
-            continue;
-         }
+      }
 
-         const auto filename_no_extension_string = entry_path.stem().string();
+      for (const auto& shaders_directory : shaders_directories)
+      {
+         std::filesystem::remove_all(shaders_directory / compiled_shaders_folder_name, ec);
 
-         if (is_cso)
+         // Older versions of the mod saved the compiled shaders (and their "meta" files) next to their hlsl files, delete them too.
+         // Pre-built cso files were told apart by having a "!" in their name, or by starting with their hash (e.g. cso files copied from the dumps).
+         std::vector<std::filesystem::path> legacy_compiled_shaders;
+         for (const auto& entry : std::filesystem::directory_iterator(shaders_directory, ec))
          {
-            // If this is named CSO with exclamation mark, it's user pre-built which needs to be skipped
-            if (filename_no_extension_string.find("!") != std::string::npos)
+            const auto& entry_path = entry.path();
+            const bool is_cso = entry_path.extension() == ".cso";
+            if (!entry.is_regular_file(ec) || !(is_cso || entry_path.extension() == ".meta"))
             {
                continue;
             }
+            const auto filename_no_extension_string = entry_path.stem().string();
+            if (is_cso && filename_no_extension_string.find('!') != std::string::npos)
+            {
+               continue;
+            }
+            if (filename_no_extension_string.length() >= (HASH_CHARACTERS_LENGTH + 2) && filename_no_extension_string.starts_with("0x"))
+            {
+               continue;
+            }
+            legacy_compiled_shaders.push_back(entry_path);
          }
-
-#if 1                                                                                                                                                                   // Optionally leave any "raw" cso that was likely copied from the dumped shaders folder (these were not compiled from a custom hlsl shader by the same hash)
-         if (filename_no_extension_string.length() >= (HASH_CHARACTERS_LENGTH + 2) && filename_no_extension_string[0] == '0' && filename_no_extension_string[1] == 'x') // Matches "strlen("0x12345678")"
+         for (const auto& legacy_compiled_shader : legacy_compiled_shaders)
          {
-            continue;
+            std::filesystem::remove(legacy_compiled_shader, ec);
          }
-#endif
-
-         std::filesystem::remove(entry_path);
       }
    }
 
@@ -2305,25 +2336,43 @@ namespace
    void CreateDeviceNativeShaders(DeviceData& device_data, const std::set<uint32_t>* native_shaders_hashes_filter = nullptr, bool lock = true)
    {
       if (lock) s_mutex_shader_objects.lock();
+      // Keeps the previous and new objects alive until the game was notified
+      struct ShaderObjectReplacement
+      {
+         uint32_t key;
+         reshade::api::pipeline_subobject_type type;
+         com_ptr<ID3D11DeviceChild> old_shader;
+         com_ptr<ID3D11DeviceChild> new_shader;
+      };
+      std::vector<ShaderObjectReplacement> replaced_shaders;
+      const auto CreateShaderObjectLocal = [&]<typename T>(uint32_t key, reshade::api::pipeline_subobject_type type, com_ptr<T>& shader_object)
+      {
+         com_ptr<ID3D11DeviceChild> old_shader = shader_object.get();
+         CreateShaderObject(device_data.native_device, key, shader_object);
+         if (old_shader.get() != shader_object.get())
+            replaced_shaders.push_back({key, type, std::move(old_shader), com_ptr<ID3D11DeviceChild>(shader_object.get())});
+      };
       for (const auto& native_shader_definition : native_shaders_definitions)
       {
          if (!native_shaders_hashes_filter || native_shaders_hashes_filter->contains(native_shader_definition.first))
          {
-            switch (native_shader_definition.second.type)
+            const uint32_t key = native_shader_definition.first;
+            const auto type = native_shader_definition.second.type;
+            switch (type)
             {
             case reshade::api::pipeline_subobject_type::vertex_shader:
-               CreateShaderObject(device_data.native_device, native_shader_definition.first, device_data.native_vertex_shaders[native_shader_definition.first]);
+               CreateShaderObjectLocal(key, type, device_data.native_vertex_shaders[key]);
                break;
 #if GEOMETRY_SHADER_SUPPORT
             case reshade::api::pipeline_subobject_type::geometry_shader:
-               CreateShaderObject(device_data.native_device, native_shader_definition.first, device_data.native_geometry_shaders[native_shader_definition.first]);
+               CreateShaderObjectLocal(key, type, device_data.native_geometry_shaders[key]);
                break;
 #endif
             case reshade::api::pipeline_subobject_type::pixel_shader:
-               CreateShaderObject(device_data.native_device, native_shader_definition.first, device_data.native_pixel_shaders[native_shader_definition.first]);
+               CreateShaderObjectLocal(key, type, device_data.native_pixel_shaders[key]);
                break;
             case reshade::api::pipeline_subobject_type::compute_shader:
-               CreateShaderObject(device_data.native_device, native_shader_definition.first, device_data.native_compute_shaders[native_shader_definition.first]);
+               CreateShaderObjectLocal(key, type, device_data.native_compute_shaders[key]);
                break;
             default:
                ASSERT_ONCE(false);
@@ -2379,6 +2428,14 @@ namespace
 #endif
       }
       device_data.created_native_shaders = true; // Some of the shader object creations above might have failed due to filtering, but they will likely be compiled soon after anyway
+      if (!replaced_shaders.empty())
+      {
+         std::vector<NativeShaderReplacementData> replacements;
+         replacements.reserve(replaced_shaders.size());
+         for (const auto& replaced_shader : replaced_shaders)
+            replacements.push_back({replaced_shader.key, replaced_shader.type, replaced_shader.old_shader.get(), replaced_shader.new_shader.get()});
+         game->OnNativeShadersRecreated(device_data, replacements);
+      }
       if (lock) s_mutex_shader_objects.unlock();
    }
 #endif // DX11
@@ -2694,7 +2751,7 @@ namespace
          }
 
          const auto filename_no_extension_string = entry_path.stem().string();
-         std::vector<std::pair<std::string, const ShaderDefinition*>> shader_definitions_and_hashes;
+         std::vector<std::pair<std::string, std::optional<ShaderDefinition>>> shader_definitions_and_hashes;
          std::string shader_target;
 
          bool is_luma_native = is_global;
@@ -2720,12 +2777,13 @@ namespace
 
             if (is_luma_native)
             {
+               const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
                for (const auto& native_shader_definition : native_shaders_definitions)
                {
                   if (native_shader_definition.second.file_name == filename_no_extension_string)
                   {
                      // Add the shader target type, to make sure the same luma native shader names can be used with different shader types (by generating a different hash for it)
-                     shader_definitions_and_hashes.emplace_back(std::make_pair(Shader::Hash_NumToStr(native_shader_definition.first), &native_shader_definition.second)); // Store a pointer to the shader definition, "native_shaders_definitions" is immutable at this point
+                     shader_definitions_and_hashes.emplace_back(std::make_pair(Shader::Hash_NumToStr(native_shader_definition.first), native_shader_definition.second)); // Copy the definition, as "native_shaders_definitions" can be edited from other threads
                   }
                }
             }
@@ -2757,12 +2815,12 @@ namespace
                      if (this_redirected_shader_hashes != redirected_shader_hashes.end())
                      {
                         for (const auto& redirected_shader_hash : this_redirected_shader_hashes->second)
-                           shader_definitions_and_hashes.emplace_back(std::make_pair(redirected_shader_hash, nullptr));
+                           shader_definitions_and_hashes.emplace_back(std::make_pair(redirected_shader_hash, std::nullopt));
                      }
                   }
                   else
                   {
-                     shader_definitions_and_hashes.emplace_back(std::make_pair(current_hash, nullptr)); // The definition here is not needed as none of the data is defined at the moment
+                     shader_definitions_and_hashes.emplace_back(std::make_pair(current_hash, std::nullopt)); // The definition here is not needed as none of the data is defined at the moment
                   }
                   next_hash_pos = filename_no_extension_string.find("0x", next_hash_pos + 1);
                } while (next_hash_pos != std::string::npos);
@@ -2775,6 +2833,7 @@ namespace
             size_t hash_pos = filename_no_extension_string.find("0x");
             if (hash_pos != 0)
             {
+               // Now that we cache shaders in "Compiled", we only need "!" to tell pre-built CSOs apart from old cache files.
                // If this is named CSO without exclamation mark, it's not user pre-built which needs to be skipped
                if (filename_no_extension_string.find("!") == std::string::npos)
                {
@@ -2791,7 +2850,7 @@ namespace
                reshade::log::message(reshade::log::level::warning, s.str().c_str());
                continue;
             }
-            shader_definitions_and_hashes.emplace_back(std::make_pair(filename_no_extension_string.substr(hash_pos + 2 /*0x*/, HASH_CHARACTERS_LENGTH), nullptr));
+            shader_definitions_and_hashes.emplace_back(std::make_pair(filename_no_extension_string.substr(hash_pos + 2 /*0x*/, HASH_CHARACTERS_LENGTH), std::nullopt));
 
             // Only directly load the cso if no hlsl by the same name exists,
             // which implies that we either did not ship the hlsl and shipped the pre-compiled cso(s),
@@ -2801,8 +2860,7 @@ namespace
             // Note that if we have two shaders with the same hash but different overall name (e.g. the description part of the shader),
             // whichever is iterated last will load on top of the previous one (whether they are both cso, or cso and hlsl etc).
             // We don't care about "fixing" that because it's not a real world case.
-            const auto filename_hlsl_string = filename_no_extension_string + ".hlsl";
-            if (std::filesystem::exists(filename_hlsl_string)) continue;
+            if (std::filesystem::exists(entry_path.parent_path() / (filename_no_extension_string + ".hlsl"))) continue;
          }
          // Any other case (non hlsl non cso) is already earlied out above
 
@@ -2940,8 +2998,27 @@ namespace
             }
             if (shader_definition_and_hash.second)
             {
+               const size_t global_defines_count = local_shader_defines.size();
                for (const auto& define_data : shader_definition_and_hash.second->defines_data)
                {
+                  // The shader definition's own defines are fallbacks: if a define with the same name is already in the list (e.g. user settings), that one wins, avoiding duplicate definitions too
+                  bool already_defined = false;
+                  for (size_t i = 0; i < global_defines_count && !already_defined; i += 2)
+                     already_defined = local_shader_defines[i] == define_data.name;
+                  if (already_defined)
+                     continue;
+                  // If the definition itself has the same define more than once (e.g. added again on every init), the last one wins
+                  bool replaced = false;
+                  for (size_t i = global_defines_count; i < local_shader_defines.size() && !replaced; i += 2)
+                  {
+                     if (local_shader_defines[i] == define_data.name)
+                     {
+                        local_shader_defines[i + 1] = define_data.value;
+                        replaced = true;
+                     }
+                  }
+                  if (replaced)
+                     continue;
                   local_shader_defines.push_back(define_data.name);
                   local_shader_defines.push_back(define_data.value);
                }
@@ -2956,7 +3033,7 @@ namespace
             const std::unique_lock lock(s_mutex_loading);                                                                                        // Don't lock until now as we didn't access any shared data
             auto& custom_shader = custom_shaders_cache[shader_hash];                                                                             // Add default initialized shader
             const bool has_custom_shader = (custom_shaders_cache.find(shader_hash) != custom_shaders_cache.end()) && (custom_shader != nullptr); // Weird code...
-            std::wstring trimmed_file_path_cso;                                                                                                  // Only valid for hlsl files. Identical for "is_luma_native" files.
+            std::filesystem::path trimmed_file_path_cso;                                                                                         // Only valid for hlsl files. Identical for "is_luma_native" files.
 
             if (is_hlsl)
             {
@@ -2998,7 +3075,7 @@ namespace
                   std::wstring hash_wstring = std::wstring(hash_string.begin(), hash_string.end());
                   file_name_cso.replace(first_hash_pos + 2 /*0x*/, HASH_CHARACTERS_LENGTH, hash_wstring.c_str());
                }
-               trimmed_file_path_cso = entry_path.parent_path() / (file_name_cso + L".cso");
+               trimmed_file_path_cso = entry_path.parent_path() / compiled_shaders_folder_name / (file_name_cso + L".cso");
             }
 
             // Fill up the shader data the first time it's found
@@ -3013,8 +3090,6 @@ namespace
                if (should_load_compiled_shader && reshade::get_config_value(nullptr, NAME_ADVANCED_SETTINGS.c_str(), &config_name[0], preprocessed_hash))
                {
                   // This will load the matching cso if it exists
-                  // TODO: move these to a "Bin" sub folder called "cache"? It'd make everything cleaner (and the "CompileCustomShaders()" could simply nuke a directory then, and we could remove the restriction where hlsl files need to have a name in front of the hash),
-                  // but it would make it harder to manually remove a single specific shader cso we wanted to nuke for test reasons (especially if we exclusively put the hash in their cso name).
                   if (Shader::LoadCompiledShaderFromFile(custom_shader->code, trimmed_file_path_cso.c_str()))
                   {
                      // If both reading the pre-processor hash from config and the compiled shader from disk succeeded, then we are free to continue as if this shader was working
@@ -3170,8 +3245,14 @@ namespace
                }
 #endif
 
+               if (!prevent_shader_cache_saving)
+               {
+                  std::error_code ec;
+                  std::filesystem::create_directories(trimmed_file_path_cso.parent_path(), ec);
+               }
+
                bool error = false;
-               Shader::CompileShaderFromFile(
+               const bool saved_to_disk = Shader::CompileShaderFromFile(
                   custom_shader->code,
                   uncompiled_code_blob,
                   entry_path.c_str(),
@@ -3212,7 +3293,7 @@ namespace
                   continue;
                }
                // Save the matching the pre-compiled shader hash in the config, so we can skip re-compilation on the next boot
-               else if (!prevent_shader_cache_saving)
+               else if (saved_to_disk)
                {
                   reshade::set_config_value(nullptr, NAME_ADVANCED_SETTINGS.c_str(), &config_name[0], custom_shader->preprocessed_hash);
                }
@@ -3283,9 +3364,10 @@ namespace
 
 #if DX11
       // Refresh the persistent custom shaders we have.
+      // If the device never created them (e.g. they were all compiled before it existed), create all of them, not only the ones that changed in this compilation.
       if (optional_device_data)
       {
-         CreateDeviceNativeShaders(*optional_device_data, &changed_luma_native_shaders_hashes);
+         CreateDeviceNativeShaders(*optional_device_data, optional_device_data->created_native_shaders ? &changed_luma_native_shaders_hashes : nullptr);
       }
 #else
       // The set holds the natives that were loaded from the cache, compiled (even if they failed) or deleted. The pipelines made of them are rebuilt at their next use
@@ -3716,20 +3798,18 @@ namespace
       }
       cb_luma_global_settings.DisplayMode = display_mode;
       OnDisplayModeChanged();
+      if (display_mode >= DisplayModeType::HDR && enable_hdr_on_display)
+      {
+         Display::SetHDREnabled(game_window);
+         bool dummy_bool;
+         Display::IsHDRSupportedAndEnabled(game_window, dummy_bool, hdr_enabled_display, swapchain); // This should always succeed, so we don't fallback to SDR in case it didn't
+      }
+#if ENABLE_NVAPI
+      // Enable HDR10+ GAMING if supported, it generally makes Samsung displays more accurate, so there's no reason to not enable it really.
+      Display::NVAPI::UpdateHDR10Plus(game_window, hdr_enabled_display, display_mode >= DisplayModeType::HDR);
+#endif
       if (display_mode >= DisplayModeType::HDR)
       {
-         if (enable_hdr_on_display)
-         {
-            Display::SetHDREnabled(game_window);
-            bool dummy_bool;
-            Display::IsHDRSupportedAndEnabled(game_window, dummy_bool, hdr_enabled_display, swapchain); // This should always succeed, so we don't fallback to SDR in case it didn't
-
-#if ENABLE_NVAPI
-            // Enable HDR10+ GAMING if supported, it generally makes Samsung displays more accurate, so there's no reason to not enable it really.
-            // For now we only do this if we are also enforcing HDR enabled on the display.
-            Display::NVAPI::SetDisplayOutputMode(game_window, NV_DISPLAY_OUTPUT_MODE_HDR10PLUS_GAMING, false, false);
-#endif
-         }
          if (!reshade::get_config_value(runtime, NAME, "ScenePeakWhite", cb_luma_global_settings.ScenePeakWhite) || cb_luma_global_settings.ScenePeakWhite <= 0.f)
          {
             cb_luma_global_settings.ScenePeakWhite = device_data.default_user_peak_white;
@@ -4387,6 +4467,15 @@ namespace
          callback.second();
       }
 
+#if ENABLE_NVAPI
+      if (IsWindow(game_window))
+      {
+         bool supported, enabled;
+         Display::IsHDRSupportedAndEnabled(game_window, supported, enabled);
+         Display::NVAPI::UpdateHDR10Plus(game_window, supported ? enabled : hdr_enabled_display, false);
+      }
+#endif
+
 #if DX12
       // Waits for the GPU to be done with the command lists of the passes at present, then lets go of what they used
       for (DeviceData::NativePassD3D12* pass : {static_cast<DeviceData::NativePassD3D12*>(&device_data.display_composition), &device_data.swapchain_encode})
@@ -4865,11 +4954,7 @@ namespace
          Display::GetHDRMaxLuminance(native_swapchain3, device_data.default_user_peak_white, srgb_white_level); // TODO: detect when the display changes and update peak brightness calibration, and set HDR10+ on the new display too etc
          Display::IsHDRSupportedAndEnabled(swapchain_desc.OutputWindow, hdr_supported_display, hdr_enabled_display, native_swapchain3);
 #if ENABLE_NVAPI
-         if (hdr_enabled_display)
-         {
-            // Enable HDR10+ GAMING if supported, it generally makes Samsung displays more accurate, so there's no reason to not enable it really.
-            Display::NVAPI::SetDisplayOutputMode(game_window, NV_DISPLAY_OUTPUT_MODE_HDR10PLUS_GAMING, false, false);
-         }
+         Display::NVAPI::UpdateHDR10Plus(swapchain_desc.OutputWindow, hdr_enabled_display, cb_luma_global_settings.DisplayMode >= DisplayModeType::HDR);
 #endif
          const bool window_changed = game_window != swapchain_desc.OutputWindow;
          if (window_changed)
@@ -6271,11 +6356,15 @@ namespace
 #endif
 
 #if DEVELOPMENT
-               // Not protected by mutex as this data is generally const after boot
-               auto forced_shader_names_it = forced_shader_names.find(shader_hash);
-               if (forced_shader_names_it != forced_shader_names.end())
                {
-                  cached_pipeline->custom_name = forced_shader_names_it->second;
+#if ENABLE_DYNAMIC_SHADER_REGISTRATION // "forced_shader_names" isn't exposed in imgui so it only needs a lock if the mod actively edits it after init
+                  const std::shared_lock shader_lock(s_mutex_shader_registration);
+#endif
+                  auto forced_shader_names_it = forced_shader_names.find(shader_hash);
+                  if (forced_shader_names_it != forced_shader_names.end())
+                  {
+                     cached_pipeline->custom_name = forced_shader_names_it->second;
+                  }
                }
 #endif
 
@@ -6858,11 +6947,10 @@ namespace
       {
          cmd_list_data.pipeline_state_has_custom_graphics_shader = has_clone;
          cmd_list_data.draw_callback = find_callback(draw_callbacks_by_shader_hashes, cmd_list_data.pipeline_state_original_graphics_shader_hashes);
-         cmd_list_data.is_known_ui_shader_bound = ((enable_ui_separation || hide_ui) && cmd_list_data.pipeline_state_original_graphics_shader_hashes.Contains(shader_hashes_UI));
+         cmd_list_data.is_known_ui_shader_bound = ((enable_ui_separation || hide_ui) && (cmd_list_data.pipeline_state_original_graphics_shader_hashes.Contains(shader_hashes_UI) || cmd_list_data.is_drawing_ui));
          if (cmd_list_data.pipeline_state_original_pixel_shader.handle != 0)
          {
-            const auto writer = auto_texture_format_upgrade_shader_hashes.find(uint32_t(cmd_list_data.pipeline_state_original_graphics_shader_hashes.pixel_shaders[0]));
-            cmd_list_data.auto_graphics_texture_format_upgrades = (writer != auto_texture_format_upgrade_shader_hashes.end() ? &writer->second : nullptr);
+            cmd_list_data.auto_graphics_texture_format_upgrades = ResourceUpgradeManager::FindShaderUpgrade(uint32_t(cmd_list_data.pipeline_state_original_graphics_shader_hashes.pixel_shaders[0]));
          }
       }
       if (has_clone)
@@ -8267,7 +8355,7 @@ namespace
 
          if (enable_ui_separation || hide_ui)
          {
-            cmd_list_data.is_known_ui_shader_bound = cmd_list_data.pipeline_state_original_graphics_shader_hashes.Contains(shader_hashes_UI);
+            cmd_list_data.is_known_ui_shader_bound = cmd_list_data.pipeline_state_original_graphics_shader_hashes.Contains(shader_hashes_UI) || cmd_list_data.is_drawing_ui; // TODO: finish "is_drawing_ui" etc!
          }
          else
          {
@@ -8280,11 +8368,7 @@ namespace
             cmd_list_data.auto_graphics_texture_format_upgrades = nullptr;
             if (cmd_list_data.pipeline_state_original_pixel_shader.handle != 0)
             {
-               const auto auto_texture_format_upgrade_shader_hashes_it = auto_texture_format_upgrade_shader_hashes.find(uint32_t(cmd_list_data.pipeline_state_original_graphics_shader_hashes.pixel_shaders[0]));
-               if (auto_texture_format_upgrade_shader_hashes_it != auto_texture_format_upgrade_shader_hashes.end())
-               {
-                  cmd_list_data.auto_graphics_texture_format_upgrades = &(auto_texture_format_upgrade_shader_hashes_it->second);
-               }
+               cmd_list_data.auto_graphics_texture_format_upgrades = ResourceUpgradeManager::FindShaderUpgrade(uint32_t(cmd_list_data.pipeline_state_original_graphics_shader_hashes.pixel_shaders[0]));
             }
          }
       }
@@ -8304,11 +8388,7 @@ namespace
          cmd_list_data.auto_compute_texture_format_upgrades = nullptr;
          if (cmd_list_data.pipeline_state_original_compute_shader.handle != 0)
          {
-            const auto auto_texture_format_upgrade_shader_hashes_it = auto_texture_format_upgrade_shader_hashes.find(uint32_t(cmd_list_data.pipeline_state_original_compute_shader_hashes.compute_shaders[0]));
-            if (auto_texture_format_upgrade_shader_hashes_it != auto_texture_format_upgrade_shader_hashes.end())
-            {
-               cmd_list_data.auto_compute_texture_format_upgrades = &(auto_texture_format_upgrade_shader_hashes_it->second);
-            }
+            cmd_list_data.auto_compute_texture_format_upgrades = ResourceUpgradeManager::FindShaderUpgrade(uint32_t(cmd_list_data.pipeline_state_original_compute_shader_hashes.compute_shaders[0]));
          }
       }
 
@@ -8960,7 +9040,11 @@ namespace
 
       cmd_list_data.enable_chain_indirect_texture_format_upgrades = (uint)enable_chain_indirect_texture_format_upgrades;
 
+      cmd_list_data.is_drawing_ui = false;
+
 #if DEVELOPMENT
+      cmd_list_data.display_encoding = DisplayEncodingType::Unknown;
+
       if (is_finish_command_list)
       {
          cmd_list_data.requires_join = secondary_cmd_list_data.requires_join;
@@ -11552,7 +11636,7 @@ namespace
                ID3D11ShaderResourceView* const debug_srv_const = debug_srv.get();
                native_device_context->PSSetShaderResources(debug_draw_srv_slot, 1, &debug_srv_const); // Use index 1 (0 is already used)
 
-               custom_const_buffer_data_2 = GetDebugDrawShaderOptions(device_data.debug_draw_texture_format);
+               custom_const_buffer_data_2 = GetDebugDrawShaderOptions(device_data.debug_draw_texture_format, device_data.debug_draw_texture_display_encoding);
                custom_const_buffer_data_3 = float(debug_draw_mip);
             }
             // Empty the shader resources so the shader can tell there isn't one
@@ -11792,6 +11876,13 @@ namespace
          }
       }
       Mcp::OnPresent(device_data, device_data.trace_command_list_data, queue, swapchain, true);
+#endif
+
+#if DX11 // Only D3D11 games set these
+      cmd_list_data.is_drawing_ui = false;
+#if DEVELOPMENT
+      cmd_list_data.display_encoding = DisplayEncodingType::Unknown;
+#endif
 #endif
 
       device_data.has_drawn_main_post_processing_previous = device_data.has_drawn_main_post_processing;
@@ -12563,6 +12654,16 @@ namespace
             // If this was previously upgraded, they'd already have the target format and hence wouldn't get upgraded.
             const AutoTextureFormatUpgradeShaderHash* auto_texture_format_upgrades = is_dispatch ? cmd_list_data.auto_compute_texture_format_upgrades : cmd_list_data.auto_graphics_texture_format_upgrades;
             const bool hash_based_indirect_texture_format_upgrades = auto_texture_format_upgrades != nullptr;
+#if DEVELOPMENT
+            // The trace UI can replace an existing entry. Keep a local copy in development.
+            AutoTextureFormatUpgradeShaderHash upgrade_snapshot;
+            if (hash_based_indirect_texture_format_upgrades)
+            {
+               const std::shared_lock shader_lock(s_mutex_shader_registration);
+               upgrade_snapshot = *auto_texture_format_upgrades;
+               auto_texture_format_upgrades = &upgrade_snapshot;
+            }
+#endif
             // "auto_texture_format_upgrade_shader_hashes" takes priority over "force_indirect_texture_format_upgrades",
             // because "auto_texture_format_upgrade_shader_hashes" is more specific, and forces a specific set of outputs to be upgraded,
             // if we needed more, we could always add them to that list.
@@ -16944,6 +17045,10 @@ namespace
    }
 #pragma optimize("", on) // Restore the previous state
 
+#if DEVELOPMENT && DX11 && ALLOW_SHADERS_DUMPING
+#include "includes/decompiler.inl"
+#endif
+
 #if LUMA_PATCH_PROVIDERS & (LUMA_PATCH_PROVIDER_BYTECODE_ASYNC | LUMA_PATCH_PROVIDER_RECIPE_ASYNC)
    // TODO(Patch module): NotifyAsyncCloneQueue/ProcessAsyncCloneBatch/
    // PublishReadyAsyncClones + AsyncCloneEntry belong in patch.hpp once
@@ -17603,6 +17708,9 @@ namespace
       }
 #endif // DEVELOPMENT
 
+#if DEVELOPMENT && DX11 && ALLOW_SHADERS_DUMPING
+      Decompiler::Update(device_data);
+#endif
       if (ImGui::BeginTabBar("##TabBar", ImGuiTabBarFlags_None))
       {
          bool open_settings_tab = false;
@@ -17646,6 +17754,7 @@ namespace
                   device_data.debug_draw_frozen_draw_state_stack.reset();
                   device_data.debug_draw_texture = nullptr;
                   device_data.debug_draw_texture_format = DXGI_FORMAT_UNKNOWN;
+                  device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
                   device_data.debug_draw_texture_size = {};
 
                   track_buffer_pipeline = 0;
@@ -18253,6 +18362,7 @@ namespace
                                  device_data.debug_draw_frozen_draw_state_stack.reset();
                                  device_data.debug_draw_texture = nullptr;
                                  device_data.debug_draw_texture_format = DXGI_FORMAT_UNKNOWN;
+                                 device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
                                  device_data.debug_draw_texture_size = {};
                                  debug_draw_pipeline_instance = 0;
                                  debug_draw_pipeline_target_instance = target_instance;
@@ -18414,6 +18524,30 @@ namespace
                                     ImGui::SetTooltip("Recompile and/or load/unload the custom shader that replaces the original one.");
                                  }
 
+#if DX11 && ALLOW_SHADERS_DUMPING
+                                 // Game shaders that have no replacement, neither loaded nor as a file
+                                 const uint32_t decompile_shader_hash = pipeline_pair->second->shader_hashes.empty() ? 0 : pipeline_pair->second->shader_hashes[0];
+                                 const bool decompiling = decompile_shader_hash != 0 && Decompiler::IsRunning(decompile_shader_hash);
+                                 if (decompile_shader_hash != 0 && (decompiling || (!pipeline_pair->second->cloned && !Decompiler::HasShaderFile(decompile_shader_hash))))
+                                 {
+                                    ImGui::SameLine();
+                                    ImGui::BeginDisabled(decompiling);
+                                    if (ImGui::Button(decompiling ? "Decompiling..." : "Decompile"))
+                                    {
+                                       Decompiler::Start(pipeline_handle, decompile_shader_hash, pipeline_pair->second->custom_name);
+                                    }
+                                    ImGui::EndDisabled();
+                                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                                    {
+                                       ImGui::SetTooltip("Decompiles the dumped shader with 3DMigoto into an hlsl in the game shaders folder (named after the \"Shader Custom Name\"), then loads it.");
+                                    }
+                                 }
+                                 if (!Decompiler::status.empty() && decompile_shader_hash != 0 && Decompiler::status_shader_hash == decompile_shader_hash)
+                                 {
+                                    ImGui::TextUnformatted(Decompiler::status.c_str());
+                                 }
+#endif
+
                                  bool copy_shader_hash = false;
                                  bool copy_shader_hash_exclude_0x = true;
                                  copy_shader_hash |= ImGui::Button("Copy Shader Hash to Clipboard");
@@ -18516,6 +18650,7 @@ namespace
                                        device_data.debug_draw_frozen_draw_state_stack.reset(); // We need to force reset this anyway otherwise it might store a pointer to a "DrawStateStack<DrawStateStackType::Compute>" or a "DrawStateStack<DrawStateStackType::ExtendedGraphics>" and we wouldn't know about
                                        device_data.debug_draw_texture = nullptr;
                                        device_data.debug_draw_texture_format = DXGI_FORMAT_UNKNOWN;
+                                       device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
                                        device_data.debug_draw_texture_size = {};
                                        debug_draw_pipeline_instance = 0;
 #if 1 // We could also let the user settings persist if we wished so, but automatically setting them is usually better
@@ -19129,6 +19264,7 @@ namespace
 
                                           if (!upgraded && texture_format_upgrades_type == TextureFormatUpgradesType::AllowedEnabled && ImGui::Button("Indirect Upgrade Resource Format (By Shader)"))
                                           {
+                                             const std::unique_lock shader_lock(s_mutex_shader_registration);
                                              auto_texture_format_upgrade_shader_hashes[pipeline_pair->second->shader_hashes[0]] = AutoTextureFormatUpgradeShaderHash{std::vector<uint8_t>(), std::vector<uint8_t>{uint8_t(i)}, false}; // DX11 logic
                                           }
 
@@ -19530,6 +19666,7 @@ namespace
 
                                           if (!upgraded && texture_format_upgrades_type == TextureFormatUpgradesType::AllowedEnabled && ImGui::Button("Indirect Upgrade Resource Format (By Shader)"))
                                           {
+                                             const std::unique_lock shader_lock(s_mutex_shader_registration);
                                              auto_texture_format_upgrade_shader_hashes[pipeline_pair->second->shader_hashes[0]] = AutoTextureFormatUpgradeShaderHash{std::vector<uint8_t>{uint8_t(i)}, std::vector<uint8_t>(), false}; // DX11 logic
                                           }
 
@@ -20259,6 +20396,7 @@ namespace
 
                   if (selected_custom_shader->is_luma_native)
                   {
+                     const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
                      for (const auto& native_shader_definition : native_shaders_definitions)
                      {
                         if (native_shader_definition.second.file_name == selected_custom_shader->definition.file_name && native_shader_definition.second.type == selected_custom_shader->definition.type && native_shader_definition.second.function_name == selected_custom_shader->definition.function_name && native_shader_definition.second.defines_data == selected_custom_shader->definition.defines_data)
@@ -20679,12 +20817,14 @@ namespace
                         device_data.debug_draw_frozen_draw_state_stack.reset();
                         device_data.debug_draw_texture = selected_resource.get();
                         device_data.debug_draw_texture_format = selected_texture_format;
+                        device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
                         device_data.debug_draw_texture_size = selected_texture_size;
                      }
                      else // Disabled
                      {
                         device_data.debug_draw_texture = nullptr;
                         device_data.debug_draw_texture_format = DXGI_FORMAT_UNKNOWN;
+                        device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
                         device_data.debug_draw_texture_size = {};
                      }
                   }
@@ -20816,6 +20956,7 @@ namespace
                         debug_draw_view_index = 0;
                         debug_draw_mip = 0;
                         device_data.debug_draw_texture_format = DXGI_FORMAT_UNKNOWN;
+                        device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
                         device_data.debug_draw_texture_size = {};
                      }
                   }
@@ -21309,7 +21450,16 @@ namespace
 
             {
                // Note: this is fast enough that we can check it every frame.
+#if ENABLE_NVAPI
+               const bool was_hdr_enabled_display = hdr_enabled_display;
+#endif
                Display::IsHDRSupportedAndEnabled(game_window, hdr_supported_display, hdr_enabled_display, device_data.GetMainNativeSwapchain().get());
+#if ENABLE_NVAPI
+               if (was_hdr_enabled_display != hdr_enabled_display)
+               {
+                  Display::NVAPI::UpdateHDR10Plus(game_window, hdr_enabled_display, cb_luma_global_settings.DisplayMode >= DisplayModeType::HDR);
+               }
+#endif
             }
 
             if (!force_disable_display_composition || show_display_settings_without_composition)
@@ -21852,6 +22002,7 @@ namespace
                   device_data.debug_draw_texture = nullptr;
 #endif
                   device_data.debug_draw_texture_format = DXGI_FORMAT_UNKNOWN;
+                  device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
                   device_data.debug_draw_texture_size = {};
                }
                ImGui::SameLine();
@@ -21878,6 +22029,7 @@ namespace
                      debug_draw_registered_texture.clear();
 #endif
                      device_data.debug_draw_texture_format = DXGI_FORMAT_UNKNOWN;
+                     device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
                      device_data.debug_draw_texture_size = {};
                   }
                   ImGui::PopID();
@@ -22228,6 +22380,7 @@ namespace
                   if (ImGui::Checkbox("Debug Draw: Auto Clear Texture", &debug_draw_auto_clear_texture)) // Is it persistent or not (in case the target texture stopped being found on newer frames). We could also "freeze" it and stop updating it, but we don't need that for now.
                   {
                      device_data.debug_draw_texture_format = DXGI_FORMAT_UNKNOWN;
+                     device_data.debug_draw_texture_display_encoding = DisplayEncodingType::Unknown;
                      device_data.debug_draw_texture_size = {};
                   }
 #else
@@ -22485,7 +22638,9 @@ namespace
                   }
 #endif // DX11
                }
+#if !GAME_UNREAL_ENGINE // UE uses "cmd_list_data.is_drawing_ui"
                if (enable_ui_separation || !shader_hashes_UI.Empty())
+#endif
                   ImGui::Checkbox(enable_ui_separation ? "Hide Gameplay UI" : "Hide UI", &hide_ui);
 #endif
 
@@ -23082,19 +23237,14 @@ void Init(bool async)
 
       reshade::api::effect_runtime* runtime = nullptr;
       uint32_t config_version = Globals::VERSION;
-      reshade::get_config_value(runtime, NAME, "Version", config_version);
-      if (config_version != Globals::VERSION)
+      // Save the version on first launch too, so we can detect the next upgrade.
+      if (!reshade::get_config_value(runtime, NAME, "Version", config_version) || config_version != Globals::VERSION)
       {
          if (config_version < Globals::VERSION)
          {
-            if (async)
-               s_mutex_loading.lock();
             // NOTE: put behaviour to load previous versions into new ones here
-            CleanShadersCache(); // Force recompile shaders, just for extra safety (theoretically changes are auto detected through the preprocessor, but we can't be certain). We don't need to change the last config serialized shader defines.
-            delete_old_shaders = true;
+            delete_old_shaders = true; // This also cleans the shaders cache, once we know the shaders path
             do_shader_defines_reset = true;
-            if (async)
-               s_mutex_loading.unlock();
          }
          else if (config_version > Globals::VERSION)
          {
@@ -23213,6 +23363,14 @@ void Init(bool async)
    }
 
    shaders_path = GetShadersRootPath(); // Needs to be done after "custom_shaders_path" was set
+   if (delete_old_shaders)
+   {
+      if (async)
+         s_mutex_loading.lock();
+      CleanShadersCache(); // Force recompile shaders, just for extra safety (theoretically changes are auto detected through the preprocessor, but we can't be certain). We don't need to change the last config serialized shader defines.
+      if (async)
+         s_mutex_loading.unlock();
+   }
    // Delete old shaders from previous version
 #if DEVELOPMENT && defined(SOLUTION_DIR) && (!defined(REMOTE_BUILD) || !REMOTE_BUILD)
    // Development shader folder would always be up to date

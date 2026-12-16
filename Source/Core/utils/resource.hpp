@@ -902,6 +902,9 @@ bool CopyDebugDrawTexture(DebugDrawMode debug_draw_mode, int32_t debug_draw_view
    }
 
    // TODO: as optimization, we could skip re-creating the texture every frame if the new attempted texture is identical to the previous one.
+   // Only known on the immediate context (see "CommandListData::display_encoding")
+   const CommandListData* cmd_list_data = cmd_list->get_private_data<CommandListData>();
+   device_data.debug_draw_texture_display_encoding = (cmd_list_data ? cmd_list_data->display_encoding : DisplayEncodingType::Unknown);
    device_data.debug_draw_texture = nullptr; // Always clear it, even if the new creation failed, because we shouldn't really keep the old one (even if "debug_draw_auto_clear_texture" is true)
    if (texture_resource)
    {

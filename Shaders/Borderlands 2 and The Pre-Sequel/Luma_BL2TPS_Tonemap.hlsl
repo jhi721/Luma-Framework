@@ -206,7 +206,7 @@ bool BL2TPS_TryBuildWorkingLuminance(float3 curveInput, out float targetLuminanc
    float q = 1.0;
    if (m > k)
    {
-      q = Reinhard::ReinhardRange(m, k).x / m;
+      q = Reinhard::ReinhardAdvanced(m.xxx, k).x / m;
    }
 
    // Every check runs BEFORE the pow, the division and the LUT read it protects. An invalid working

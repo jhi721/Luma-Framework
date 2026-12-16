@@ -7,7 +7,7 @@
 //   Includes/Common.hlsl      MELE_IsFiniteNonNegative
 //   ../Includes/Color.hlsl    gamma_to_linear, GetLuminance, GCT_MIRROR, CS_BT709
 //   ../Includes/Math.hlsl     max3, FLT_MAX  (arrive through Color.hlsl)
-//   ../Includes/Reinhard.hlsl ReinhardRange
+//   ../Includes/Reinhard.hlsl ReinhardAdvanced
 // Reinhard.hlsl has no include guard, so including it from here would redefine its contents in the
 // bodies that already include it. Include it in the body, before this file.
 
@@ -23,7 +23,7 @@
 // linear divide would leave a q^(r-1) residue whenever r != 1. A negative working value is refused before
 // either conversion, so GCT_MIRROR never sees one here.
 //
-// ReinhardRange with In_Peak <= 0 compresses from infinity and is the shifted rational shoulder this
+// ReinhardAdvanced with its default PeakIn (FLT_MAX) compresses from infinity and is the shifted rational shoulder this
 // needs: identity at and below k, C1 across the seam, asymptotic to 1. It is NOT ReinhardPiecewise,
 // which matches value but not derivative at its seam.
 //
@@ -64,7 +64,7 @@ bool MELE_TryBuildGradeProxy(float3 workNative, float r, out float q, out float3
       return true; // q stays 1 and the proxy stays the working value: no round trip, no roundoff.
    }
 
-   const float scale = Reinhard::ReinhardRange(m.xxx, k).x / m;
+   const float scale = Reinhard::ReinhardAdvanced(m.xxx, k).x / m;
    const float3 compressed = adapted * scale;
    // See MELE_HDR_BRIDGE_PROXY_EPS: a compressed value genuinely above 1 is a shoulder failure, never clamped.
    if (!(scale > 0.0 && scale <= 1.0) || !MELE_IsFiniteNonNegative(compressed) || max3(compressed) > 1.0 + MELE_HDR_BRIDGE_PROXY_EPS)
