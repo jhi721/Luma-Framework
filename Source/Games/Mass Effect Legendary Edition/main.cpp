@@ -15,7 +15,8 @@
 
 #define DISABLE_AUTO_DEBUGGER 1 // The DEVELOPMENT attach prompt is hidden by fullscreen and blocks the loader.
 
-#define ENABLE_SMAA 1  // replaces the game's compute FXAA
+#define ENABLE_SMAA 1 // replaces the game's compute FXAA
+#define SMAA_SMOOTH_U_SHAPES 0
 #define ENABLE_RCAS 1  // optional sharpening of the SMAA output
 #define ENABLE_BLOOM 1 // fp16 pyramidal bloom replaces the game's clamped bloom
 // A "Super Resolution" choice next to DLSS, FSR and XeSS, drawn in process on any GPU, upscaling under the render scale
@@ -140,10 +141,12 @@ static float g_rcas_sharpness = 0.f; // RCAS on the SMAA or DLSS / FSR output (0
 // SMAA's, RCAS's and XeGTAO's resources go after this many presents without them (menus still run SMAA under an upscaler)
 static constexpr uint32_t smaa_idle_release_frames = 600;
 
-// Luma: SMAA compares relative depth differences to detect silhouettes at any distance.
-static constexpr float kPredScale = 2.0f;       // [1,5] off-edge threshold multiplier.
-static constexpr float kPredThreshold = 0.05f; // Relative depth difference that identifies an edge.
-static constexpr float kPredStrength = 0.4f;    // [0,1] edge influence on the color threshold.
+// SMAA's depth predication ("Luma_MELE_SMAAPredication.hlsl"), off for A/Bs only.
+#if DEVELOPMENT
+static bool g_smaa_predication = true;
+#else
+static constexpr bool g_smaa_predication = true;
+#endif
 
 // fp16 pyramidal bloom built from the stage-1 linear scene and rebound at the native bloom slot, keeping the
 // game's tint and screen blend.
@@ -887,7 +890,15 @@ struct MassEffectGameDeviceData final : public GameDeviceData
    // R24 scene depth captured from motion-blur tonemap permutations for SMAA predication.
    ComPtr<ID3D11ShaderResourceView> srv_depth;
 
-   // SMAA b1: target metrics followed by predication scale, threshold, and strength.
+   // SMAA's predication: the edge-ness of "srv_depth" at the post buffer's size (no views if its creation failed)
+   struct SMAAPredicationTarget
+   {
+      com_ptr<ID3D11UnorderedAccessView> uav;
+      com_ptr<ID3D11ShaderResourceView> srv;
+      uint32_t w = 0, h = 0;
+   } smaa_predication;
+
+   // SMAA b1: target metrics followed by the predication scale.
    com_ptr<ID3D11Buffer> cb_smaa_metrics;
 
    // SRV-readable snapshot of the in-place gamma post buffer: SMAA's edge and blend input, else RCAS's.
@@ -1243,6 +1254,7 @@ class MassEffectLE final : public Game
    static constexpr uint32_t kNameBloomPrefilterPS = CompileTimeStringHash("Bloom Prefilter PS");
    static constexpr uint32_t kNameBloomDownsamplePS = CompileTimeStringHash("Bloom Downsample PS");
    static constexpr uint32_t kNameBloomUpsamplePS = CompileTimeStringHash("Bloom Upsample PS");
+   static constexpr uint32_t kNameSMAAPredicationCS = CompileTimeStringHash("MELE SMAA Predication CS");
    static constexpr uint32_t kNameGTAOPrefilterCS = CompileTimeStringHash("MELE XeGTAO Prefilter Depths CS");
    static constexpr uint32_t kNameGTAOMainPassCS = CompileTimeStringHash("MELE XeGTAO Main Pass CS");
    static constexpr uint32_t kNameGTVBAOMainPassCS = CompileTimeStringHash("MELE GT-VBAO Main Pass CS");
@@ -2908,7 +2920,7 @@ public:
                                &g_opt_jitter_bind_once }});
       Mcp::RegisterToggles({{"post_at_output_size", &EngineScale::g_post_at_output_size}, {"mv_enable", &g_mv_enable}, {"mv_force_jitter", &g_mv_force_jitter},
          {"mv_disable_jitter", &g_mv_disable_jitter}, {"mv_skip_fill", &g_mv_skip_fill}, {"mv_dump", &g_mv_dump}, {"mv_probe", &g_mv_probe}, {"mv_buffer_filter", &g_mv_buffer_filter},
-         {"mv_constants_pool", &g_mv_constants_pool}, {"mv_read_sizes", &g_mv_read_sizes}, {"smaa_enable", &g_smaa_enable}, {"bloom_enable", &g_bloom_enable}, {"gtao_enable", &g_gtao_enable},
+         {"mv_constants_pool", &g_mv_constants_pool}, {"mv_read_sizes", &g_mv_read_sizes}, {"smaa_enable", &g_smaa_enable}, {"smaa_predication", &g_smaa_predication}, {"bloom_enable", &g_bloom_enable}, {"gtao_enable", &g_gtao_enable},
          {"gtvbao_enable", &g_gtvbao_enable}, {"sr_reactive_enable", &g_sr_reactive_enable}, {"hide_ui", &g_hide_ui}, {"input_layout_cache", &g_input_layout_cache}, { "perf_hook_timers",
             &Perf::g_hook_timers }});
       Mcp::RegisterMirroredToggle("video_auto_hdr_enable", &g_video_auto_hdr_enable, &cb_luma_global_settings.GameSettings.VideoAutoHDREnable);
@@ -2933,6 +2945,7 @@ public:
             } }});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.input", smaa_input.tex),
          MCP_GAME_TEXTURE("smaa.output", smaa_out.tex),
+         MCP_GAME_TEXTURE("smaa.predication", smaa_predication.srv),
          MCP_GAME_TEXTURE("rcas.output", rcas_out.tex),
          MCP_GAME_TEXTURE("gtao.depth_mips", tex_gtao_depth_mips),
          MCP_GAME_TEXTURE("gtao.working0", tex_gtao_working[0]),
@@ -2975,6 +2988,9 @@ public:
 
       // Core registers SMAA through ENABLE_SMAA; its neighborhood blend filters the gamma post buffer in linear light.
       // Core registers RCAS through ENABLE_RCAS, and DrawRCAS draws it afterwards.
+      // SMAA's depth predication is this game's own pass ("RunSMAAResolve").
+      native_shaders_definitions.emplace(kNameSMAAPredicationCS,
+         ShaderDefinition{"Luma_MELE_SMAAPredication", reshade::api::pipeline_subobject_type::compute_shader});
 
       // Four XeGTAO compute entries share one source; XE_GTAO_FINAL_APPLY selects the game's R8_UNORM target.
       native_shaders_definitions.emplace(kNameGTAOPrefilterCS,
@@ -3766,21 +3782,31 @@ public:
 
       // Predication requires current, same-sized depth; otherwise a null texture and scale 1 select plain ULTRA.
       bool depth_ok = false;
-      if (smaa && gd->srv_depth)
+      if (smaa && g_smaa_predication && gd->srv_depth && HasShaders(device_data.native_compute_shaders, kNameSMAAPredicationCS))
       {
          uint4 depth_size{};
          DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
          GetResourceInfo(gd->srv_depth.get(), depth_size, depth_format);
          depth_ok = (depth_size.x == w && depth_size.y == h);
       }
-      // Threshold and strength are inert without the depth-edge term.
-      const float pred_scale = (depth_ok ? kPredScale : 1.f);
+      if (depth_ok && (gd->smaa_predication.w != w || gd->smaa_predication.h != h))
+      {
+         gd->smaa_predication = {.w = w, .h = h};
+         const D3D11_TEXTURE2D_DESC desc = {.Width = w, .Height = h, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_R16_FLOAT, .SampleDesc = {.Count = 1}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS};
+         com_ptr<ID3D11Texture2D> texture;
+         if (SUCCEEDED(native_device->CreateTexture2D(&desc, nullptr, &texture)))
+         {
+            native_device->CreateUnorderedAccessView(texture.get(), nullptr, &gd->smaa_predication.uav);
+            native_device->CreateShaderResourceView(texture.get(), nullptr, &gd->smaa_predication.srv);
+         }
+      }
+      depth_ok &= gd->smaa_predication.uav && gd->smaa_predication.srv;
 
       // The SMAA shaders can be missing during async loading or a live reload.
       if (smaa && !HasSMAAShaders(device_data))
          return fallback;
 
-      const float metrics[8] = {1.f / (float)w, 1.f / (float)h, (float)w, (float)h, pred_scale, kPredThreshold, kPredStrength, 0.f};
+      const float metrics[8] = {1.f / (float)w, 1.f / (float)h, (float)w, (float)h, (depth_ok ? 2.f : 1.f), 0.f, 0.f, 0.f};
       if (smaa && !PatchedDraws::WriteDynamicConstants(native_device, native_device_context, std::addressof(gd->cb_smaa_metrics), metrics, sizeof(metrics)))
          return fallback;
 
@@ -3816,10 +3842,30 @@ public:
       if (smaa)
       {
          gd->smaa_frame = cb_luma_global_settings.FrameIndex;
+         if (depth_ok)
+         {
+            // Without the render targets: were the depth still bound as the DSV, D3D11 would silently null its SRV here
+            com_ptr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+            com_ptr<ID3D11DepthStencilView> dsv;
+            native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &rtvs[0], &dsv);
+            native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
+
+            ID3D11UnorderedAccessView* const predication_uav = gd->smaa_predication.uav.get();
+            ID3D11ShaderResourceView* const depth_srv = gd->srv_depth.get();
+            native_device_context->CSSetUnorderedAccessViews(0, 1, &predication_uav, nullptr);
+            native_device_context->CSSetShaderResources(0, 1, &depth_srv);
+            native_device_context->CSSetShader(device_data.native_compute_shaders.at(kNameSMAAPredicationCS).get(), nullptr, 0);
+            native_device_context->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+            // SMAA reads it next ("resolve_compute_state" restores the rest)
+            ID3D11UnorderedAccessView* const null_uav = nullptr;
+            native_device_context->CSSetUnorderedAccessViews(0, 1, &null_uav, nullptr);
+
+            native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, reinterpret_cast<ID3D11RenderTargetView* const*>(&rtvs[0]), dsv.get());
+         }
          // The snapshot for both the edge detection (gamma) and the blend (filtered in linear light, Luma_SMAA_impl.hlsl)
          DrawSMAA(native_device, native_device_context, device_data,
             smaa_into_temp ? gd->smaa_out.rtv.get() : color_rtv.get(), gd->smaa_input.srv.get(), gd->smaa_input.srv.get(),
-            depth_ok ? gd->srv_depth.get() : nullptr /*predication*/, gd->cb_smaa_metrics.get());
+            depth_ok ? gd->smaa_predication.srv.get() : nullptr /*predication*/, gd->cb_smaa_metrics.get());
       }
 
       // Optional RCAS on the SMAA (or upscaled) output, into the post buffer (or a temp copied into it)
@@ -4168,6 +4214,7 @@ public:
       if (cb_luma_global_settings.FrameIndex - gd.smaa_frame > smaa_idle_release_frames)
       {
          ReleaseSMAAIntermediates(device_data);
+         gd.smaa_predication = {};
       }
       if (gd.smaa_out.tex && cb_luma_global_settings.FrameIndex - gd.smaa_out_frame > smaa_idle_release_frames)
       {
