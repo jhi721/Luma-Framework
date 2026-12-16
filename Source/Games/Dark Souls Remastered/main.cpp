@@ -221,7 +221,7 @@ struct DarkSoulsRemasteredGameDeviceData final : public GameDeviceData
    // The frames the game's TAA resolve (its TAA mode) and its FXAA last drew
    std::atomic<uint32_t> game_taa_frame = UINT32_MAX;
    std::atomic<uint32_t> fxaa_frame = UINT32_MAX;
-   // The frame whose resolve was drawn with "DSR Resolve Bypass PS" (see "DrawTAAResolve"), and T2x's phase from the jitter it measured
+   // The frame whose resolve was drawn with "DSR Resolve Bypass PS" (see "DrawTAAResolve"), and T2x's phase from its jitter
    // (-1: none, that frame is 1x). One atomic: read together.
    struct ResolveBypass
    {
@@ -261,11 +261,9 @@ struct DarkSoulsRemasteredGameDeviceData final : public GameDeviceData
       float far_plane = 3100.f;
    };
    SRCamera sr_camera;
-#if DEVELOPMENT
-   // The jitter the last two presents wrote into the table, the last first (pixels, +y down; NaN for the vanilla table), for
-   // "jitter_latency". Guarded by "scene_mutex".
-   std::array<std::array<float, 2>, 2> written_jitters = {};
-#endif
+   // The jitter the last present wrote into the table (pixels, +y down; 0 for the vanilla table), the one the frame being recorded uses.
+   // Guarded by "scene_mutex".
+   std::array<float, 2> written_jitter = {};
    // The byte size of the resolve's $Globals, learned at its draws (bound at offset 0): "OnMapBufferRegion" keeps a CPU copy of every
    // constant buffer of that size, as the game takes them from a pool
    std::atomic<uint32_t> resolve_globals_size = 0;
@@ -329,7 +327,7 @@ struct DarkSoulsRemasteredGameDeviceData final : public GameDeviceData
       com_ptr<ID3D11Texture2D> exposure;      // FSR's, null without the last frame's
       com_ptr<ID3D11Texture2D> reactive_mask; // Null when the fill wrote no masks
       com_ptr<ID3D11Texture2D> transparency_mask;
-      std::array<float, 2> jitter = {}; // Measured (pixels, +y down)
+      std::array<float, 2> jitter = {}; // "written_jitter" of its frame (pixels, +y down)
       SRCamera camera;
    };
    std::shared_mutex split_mutex;
@@ -349,8 +347,6 @@ struct DarkSoulsRemasteredGameDeviceData final : public GameDeviceData
    std::atomic<uint32_t> smaa_runs = 0;
    std::atomic<uint32_t> smaa_predicated_runs = 0;
    std::atomic<uint32_t> mv_fills = 0;
-   // The presents between the table write and the frame that used it: 1 or 2, 0 for neither (or no measurement)
-   std::atomic<uint32_t> jitter_latency = 0;
    std::atomic<uint32_t> t2x_resolves = 0; // With a history
    std::atomic<uint32_t> sr_cuts = 0;
    std::atomic<uint32_t> sr_draws = 0;
@@ -369,7 +365,6 @@ struct DarkSoulsRemasteredGameDeviceData final : public GameDeviceData
    uint32_t last_frame_smaa_runs = 0;
    uint32_t last_frame_smaa_predicated_runs = 0;
    uint32_t last_frame_mv_fills = 0;
-   uint32_t last_frame_jitter_latency = 0;
 #endif
 
    // With "scene_mutex" held
@@ -493,7 +488,7 @@ class DarkSoulsRemastered final : public Game
       }
 
       // SMAA T2x, once per frame, with its motion vectors at the target's size. Without them this frame is 1x. The phase comes from the
-      // jitter the resolve measured (see "DrawTAAResolve").
+      // jitter at the resolve (see "DrawTAAResolve").
       auto* const copy_vs = FindShader(device_data.native_vertex_shaders, CompileTimeStringHash("Copy VS"));
       auto* const t2x_weight_ps = FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("DSR SMAA T2x Blending Weight Calculation PS"));
       auto* const t2x_blend_ps = FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("DSR SMAA T2x Neighborhood Blending PS"));
@@ -1048,7 +1043,7 @@ class DarkSoulsRemastered final : public Game
 
    // The upscaler's split (D-2) at the TAA resolve, right after the fill on the same deferred context: everything recorded so far becomes
    // the partial command list, which runs before the upscaler (see "OnExecuteSecondaryCommandList"). "scene_color" is the resolve's t0,
-   // "globals" the CPU copy of its $Globals, "jitter" the measured one. Returns the upscaler's output for the resolve's bypass, null if
+   // "globals" the CPU copy of its $Globals, "jitter" the one this frame used. Returns the upscaler's output for the resolve's bypass, null if
    // the frame can't split (not deferred, the scene not the motion vectors' shape, no output): it runs without the upscaler.
    static com_ptr<ID3D11ShaderResourceView> SplitForSR(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, ID3D11Resource* scene_color, const GlobalsCopy& globals, const std::array<float, 2>& jitter)
    {
@@ -1057,12 +1052,18 @@ class DarkSoulsRemastered final : public Game
          return nullptr;
       DarkSoulsRemasteredGameDeviceData::SRSplit split = {.jitter = jitter};
       {
-         const std::shared_lock lock_scene(gd.scene_mutex);
+         const std::unique_lock lock_scene(gd.scene_mutex);
          split.motion_vectors = gd.motion_vectors.texture;
          split.device_depth = gd.device_depth.texture;
-         // Written by the last frame's tonemap, which executed before its present
-         if (cb_luma_global_settings.FrameIndex - gd.sr_exposure_frame == 1)
+         // Passed from the first frame on: an exposure that appears later restarts the D3D12 FSR
+         if (device_data.sr_type == SR::Type::FSR && EnsureTextureViews(native_device, uint2{1, 1}, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, &gd.sr_exposure))
          {
+            // Written by the last frame's tonemap, which executed before its present, else 1
+            if (cb_luma_global_settings.FrameIndex - gd.sr_exposure_frame != 1)
+            {
+               constexpr float one[4] = {1.f, 1.f, 1.f, 1.f};
+               native_device_context->ClearUnorderedAccessViewFloat(gd.sr_exposure.uav.get(), one);
+            }
             split.exposure = gd.sr_exposure.texture;
          }
          if (gd.masks_filled)
@@ -1207,10 +1208,10 @@ class DarkSoulsRemastered final : public Game
       copy->second.complete = true;
    }
 
-   // The game's TAA resolve, once a frame, while SR or T2x writes the game's jitter table (see "OnPresent"): the jitter this frame used
-   // and FSR's camera, measured from the CPU copy of its $Globals; the motion vectors; the upscaler's split (D-2); then the resolve drawn
+   // The game's TAA resolve, once a frame, while SR or T2x writes the game's jitter table (see "OnPresent"): FSR's camera,
+   // measured from the CPU copy of its $Globals; the motion vectors; the upscaler's split (D-2); then the resolve drawn
    // with "DSR Resolve Bypass PS" in the game's state, t0 the upscaler's output under SR, the jittered scene under T2x (resolved after
-   // the tonemap). A frame without the measurement, the bypass shader, the motion vectors or, under SR, the split keeps the vanilla
+   // the tonemap). A frame without that copy, the bypass shader, the motion vectors or, under SR, the split keeps the vanilla
    // resolve, without SR and T2x. The MV debug view runs the fill alone.
    static DrawOrDispatchOverrideType DrawTAAResolve(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func)
    {
@@ -1240,14 +1241,16 @@ class DarkSoulsRemastered final : public Game
          }
       }
 
-      // The jitter's NDC translation T is the jittered view-clip (c63, c64, c66 its x, y, w rows) times the inverse unjittered one
-      // (c58..c61): its last column, the jitter, is those rows dotted with the inverse's last column
-      std::array<float, 2> jitter_ndc = {};
-      std::array<float, 2> jitter = {};
-      bool measured = false;
-      DarkSoulsRemasteredGameDeviceData::SRCamera camera;
-      bool camera_valid = false;
-      if (copy && copy->complete && copy->bytes.size() >= 76 * sizeof(float4))
+      // Not measured from the jittered view-clip (c63, c64): on some frames the game leaves it unjittered while the scene draws do jitter
+      // (2026-12-16, Firelink Shrine), which hid the jitter from the upscaler
+      std::array<float, 2> jitter;
+      {
+         const std::shared_lock lock_scene(gd.scene_mutex);
+         jitter = gd.written_jitter;
+      }
+      const std::array<float, 2> jitter_ndc = {jitter[0] * 2.f / device_data.output_resolution.x, jitter[1] * -2.f / device_data.output_resolution.y};
+      const bool globals_copied = copy && copy->complete && copy->bytes.size() >= 76 * sizeof(float4);
+      if (globals_copied)
       {
          const auto row = [&](size_t index)
          {
@@ -1255,51 +1258,28 @@ class DarkSoulsRemastered final : public Game
             std::memcpy(&value, copy->bytes.data() + index * sizeof(float4), sizeof(value));
             return value;
          };
-         const auto dot = [](const float4& a, const float4& b)
-         { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; };
-         const float4 inverse_column_3 = {row(58).w, row(59).w, row(60).w, row(61).w};
-         const float w = dot(row(66), inverse_column_3);
-         jitter_ndc = {dot(row(63), inverse_column_3) / w, dot(row(64), inverse_column_3) / w};
-         jitter = {jitter_ndc[0] * device_data.output_resolution.x * 0.5f, jitter_ndc[1] * device_data.output_resolution.y * -0.5f};
-         // Finite and within a pixel (the Halton's span is half a pixel each way)
-         measured = std::abs(jitter[0]) <= 1.f && std::abs(jitter[1]) <= 1.f;
          // c75, the previous view-clip's y row, is P11 times the (orthonormal) view's up axis: its length is 1 / tan(fov / 2). The forward
          // Z linearization c8 gives near at device depth 0 and far at 1.
          const float4 depth_linearize = row(8);
          const float4 view_clip_y = row(75);
-         camera = {
+         const DarkSoulsRemasteredGameDeviceData::SRCamera camera = {
             .vertical_fov = 2.f * std::atan(1.f / std::sqrt(view_clip_y.x * view_clip_y.x + view_clip_y.y * view_clip_y.y + view_clip_y.z * view_clip_y.z)),
             .near_plane = depth_linearize.w / depth_linearize.y,
             .far_plane = depth_linearize.w / (depth_linearize.y + depth_linearize.z),
          };
          // Finite and plausible: an FOV in (0, pi), 0 < near < far
-         camera_valid = camera.vertical_fov > 0.f && camera.vertical_fov < 3.14159265f && camera.near_plane > 0.f && camera.far_plane > camera.near_plane && camera.far_plane <= FLT_MAX;
-      }
-      if (measured)
-      {
-         const std::unique_lock lock_scene(gd.scene_mutex);
+         const bool camera_valid = camera.vertical_fov > 0.f && camera.vertical_fov < 3.14159265f && camera.near_plane > 0.f && camera.far_plane > camera.near_plane && camera.far_plane <= FLT_MAX;
          if (camera_valid)
          {
+            const std::unique_lock lock_scene(gd.scene_mutex);
             gd.sr_camera = camera;
          }
-#if DEVELOPMENT
-         const auto used = [&](const std::array<float, 2>& written)
-         { return std::abs(written[0] - jitter[0]) <= 0.01f && std::abs(written[1] - jitter[1]) <= 0.01f; };
-         gd.jitter_latency = (used(gd.written_jitters[0]) ? 1 : (used(gd.written_jitters[1]) ? 2 : 0));
-#endif
-      }
-      else
-      {
-         jitter_ndc = {};
-#if DEVELOPMENT
-         gd.jitter_latency = 0;
-#endif
       }
 
       // Held through the fill and the bypass draw so a shader reload cannot release them mid-use
       const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
       const bool can_redraw = original_draw_dispatch_func && *original_draw_dispatch_func;
-      ID3D11PixelShader* const bypass_ps = ((measured && can_redraw) ? FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("DSR Resolve Bypass PS")) : nullptr);
+      ID3D11PixelShader* const bypass_ps = ((globals_copied && can_redraw) ? FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("DSR Resolve Bypass PS")) : nullptr);
       const bool bypass = (latch.sr_active || latch.t2x_active) && bypass_ps;
       if (!bypass && g_mv_debug_view != MV_DEBUG_VIEW_MOTION_VECTORS)
          return DrawOrDispatchOverrideType::None;
@@ -1576,7 +1556,7 @@ public:
 #if DEVELOPMENT
       // For the MCP "luma_dev_values" tool: the last complete frame's counts
       auto& gd = GetGameDeviceData(device_data);
-      Mcp::RegisterCounters({{"smaa", &gd.last_frame_smaa_runs}, {"smaa_predicated", &gd.last_frame_smaa_predicated_runs}, {"jitter_latency", &gd.last_frame_jitter_latency}, {"mv_fills", &gd.last_frame_mv_fills},
+      Mcp::RegisterCounters({{"smaa", &gd.last_frame_smaa_runs}, {"smaa_predicated", &gd.last_frame_smaa_predicated_runs}, {"mv_fills", &gd.last_frame_mv_fills},
                                {"t2x_resolves", &gd.last_frame_t2x_resolves}, {"sr_cuts", &gd.last_frame_sr_cuts}, {"sr_draws", &gd.last_frame_sr_draws},
                                {"reactive_draws", &gd.last_frame_reactive_draws}, {"hidden_ui_draws", &gd.last_frame_hidden_ui_draws}, {"ssao.chain_ran", &gd.last_frame_ssao_chain_runs}, {"gtao.ran", &gd.last_frame_gtao_runs}, { "game_taa",
                                   &gd.last_frame_game_taa }},
@@ -1608,10 +1588,9 @@ public:
       // and is ready, or T2x's sample offset of the frame's parity. The upscaler's history restarts after any frame it didn't draw (menus,
       // loading, just picked, a failed split), so that one is unjittered. The vanilla table goes back once neither runs.
       const uint32_t next_frame = frame_index + 1;
-      std::array<float, 2> written_jitter = {NAN, NAN};
+      std::array<float, 2> written_jitter = {};
       if (sr_active)
       {
-         written_jitter = {0.f, 0.f};
          const SRDrawLock sr = LockSRForDraw(device_data);
          // "LatchSRFrame" turned "has_drawn_sr" into "force_reset_sr"
          if (!device_data.force_reset_sr && sr.implementation && sr.implementation->IsReady(sr.instance_data))
@@ -1675,14 +1654,11 @@ public:
          {
             gd.gtao = {};
          }
-#if DEVELOPMENT
-         gd.written_jitters = {written_jitter, gd.written_jitters[0]};
-#endif
+         gd.written_jitter = written_jitter;
       }
 #if DEVELOPMENT
       gd.last_frame_smaa_runs = gd.smaa_runs.exchange(0);
       gd.last_frame_smaa_predicated_runs = gd.smaa_predicated_runs.exchange(0);
-      gd.last_frame_jitter_latency = gd.jitter_latency.exchange(0);
       gd.last_frame_mv_fills = gd.mv_fills.exchange(0);
       gd.last_frame_t2x_resolves = gd.t2x_resolves.exchange(0);
       gd.last_frame_sr_cuts = gd.sr_cuts.exchange(0);
