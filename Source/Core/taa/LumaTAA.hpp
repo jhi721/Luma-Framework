@@ -357,8 +357,8 @@ namespace LumaTAA
          ID3D12Resource* const uavs[uav_count] = {taa_data->history[write_index].get(), draw_data.output_color, nullptr, taa_data->locks[write_index].get()};
          for (ID3D12Resource* const resource : uavs)
          {
-            // Through typeless, as unordered access has no sRGB views
-            const DXGI_FORMAT format = (resource ? GetViewFormat(DXGI_FORMAT(reshade::api::format_to_typeless(reshade::api::format(resource->GetDesc().Format)))) : DXGI_FORMAT_R8_UNORM);
+            // Unordered access has no sRGB views. Not through typeless: the lock's UINT would turn into FLOAT, a view that removes the device
+            const DXGI_FORMAT format = (resource ? DXGI_FORMAT(reshade::api::format_to_default_typed(reshade::api::format(resource->GetDesc().Format), 0)) : DXGI_FORMAT_R8_UNORM);
             const D3D12_UNORDERED_ACCESS_VIEW_DESC view = {.Format = format, .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
             device->CreateUnorderedAccessView(resource, nullptr, &view, descriptor);
             descriptor.ptr += taa_data->descriptor_increment;
