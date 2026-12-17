@@ -11,7 +11,9 @@
 
 #include <cstring>
 #include <cassert>
+#include <cstdlib>
 #include <format>
+#include <shared_mutex>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -29,9 +31,6 @@
 #define NGX_D3D_EVALUATE_DLSS_EXT NGX_D3D11_EVALUATE_DLSS_EXT
 #endif
 
-// Should be <= the max (last) of NVSDK_NGX_PerfQuality_Value
-#define NUM_PERF_QUALITY_MODES 6
-
 #if DX12
 namespace NGX::inline D3D12
 #else
@@ -40,6 +39,15 @@ namespace NGX
 {
 	const char* project_id = "d8238c51-1f2f-438d-a309-38c16e33c716"; // This needs to be a GUID. We generated a unique one. This isn't registered by NV. This was generated for Luma. It's ok to share it for all games.
 	const char* engine_version = "1.0";
+
+	// NGX's runtime is one per process: shutting it down for any device shuts it down for all of them (the other devices' calls then fail
+	// as not initialized, and their callbacks can point into an unloaded dll), so only the last instance does it
+	struct Runtime
+	{
+		std::shared_mutex mutex;
+		int instances = 0;
+	};
+	static Runtime runtime;
 
 	// DLSS "instance" per output resolution (and other settings)
 	// These never need to be manually destroyed
@@ -276,10 +284,12 @@ bool NGX::DLSS::Init(SR::InstanceData*& data, SR::Device* device, IDXGIAdapter* 
 		feature_info.PathListInfo.Path = feature_paths;
 		feature_info.PathListInfo.Length = 1;
 #endif
+		const std::unique_lock lock(runtime.mutex);
 		NVSDK_NGX_Result result = NGX_D3D(Init_with_ProjectID)(project_id, NVSDK_NGX_ENGINE_TYPE_CUSTOM, engine_version, data_path, device, &feature_info);
 
 		if (NVSDK_NGX_SUCCEED(result))
 		{
+			runtime.instances++;
 			custom_data = new DLSSInstanceData();
 			custom_data->device = device;
 
@@ -337,12 +347,17 @@ void NGX::DLSS::Deinit(SR::InstanceData*& data, SR::Device* optional_device)
 			assert(custom_data->device.Get() == optional_device);
 		}
 
+		const std::unique_lock lock(runtime.mutex);
 		// Needs to be done before "NVSDK_NGX_D3D11_Shutdown1()"
 		delete custom_data;
 		custom_data = nullptr;
 
-		[[maybe_unused]] const NVSDK_NGX_Result result = NGX_D3D(Shutdown1)(optional_device);
-		assert(NVSDK_NGX_SUCCEED(result));
+		runtime.instances--;
+		if (runtime.instances == 0)
+		{
+			[[maybe_unused]] const NVSDK_NGX_Result result = NGX_D3D(Shutdown1)(optional_device);
+			assert(NVSDK_NGX_SUCCEED(result));
+		}
 	}
 }
 
@@ -400,64 +415,27 @@ bool NGX::DLSS::UpdateSettings(SR::InstanceData* data, SR::CommandList* command_
 		return true;
 	}
 
-	int quality_mode = static_cast<int>(NVSDK_NGX_PerfQuality_Value_Balanced); // Default to balanced if none is found
-
-	unsigned int best_mode_delta = (std::numeric_limits<unsigned int>::max)(); // Wrap it around () because "max" might already be defined as macro
-
-	// Instead of first picking a quality mode and then finding the best render resolution for it,
-	// we find the most suitable quality mode for the resolutions we fed in.
-	for (int i = 0; i < NUM_PERF_QUALITY_MODES; ++i)
+	// The mode closest to the render scale. Not from "NGX_DLSS_GET_OPTIMAL_SETTINGS": it calls a pointer into the DLSS dll kept in the
+	// capability parameters, which crashed once NGX had unloaded that dll. The mode only picks the default preset, the resolutions are explicit.
+	const int render_height = int(settings_data.render_height);
+	const int output_height = int(settings_data.output_height);
+	const float render_scale = float(render_height) / float(output_height);
+	int quality_mode = NVSDK_NGX_PerfQuality_Value_Balanced; // Also below 50%, out of every mode's range but Ultra Performance's
+	if (settings_data.render_width >= settings_data.output_width && render_height >= output_height)
 	{
-		unsigned int optimal_width = 0;
-		unsigned int optimal_height = 0;
-		unsigned int min_width = 0, max_width = 0, min_height = 0, max_height = 0;
-		float sharpness = 0.f; // Unused
-
-		NVSDK_NGX_Result res = NGX_DLSS_GET_OPTIMAL_SETTINGS(custom_data->capabilities_params, settings_data.output_width, settings_data.output_height, static_cast<NVSDK_NGX_PerfQuality_Value>(i), &optimal_width, &optimal_height, &max_width, &max_height, &min_width, &min_height, &sharpness);
-
-		if (NVSDK_NGX_SUCCEED(res) && optimal_width != 0 && optimal_height != 0)
-		{
-			const bool is_dlaa = static_cast<NVSDK_NGX_PerfQuality_Value>(i) == NVSDK_NGX_PerfQuality_Value::NVSDK_NGX_PerfQuality_Value_DLAA;
-
-			// Just make sure DLSS is always using the full output resolution (it should be, but we never know, DLAA might allow for res inputs higher than outputs in the future)
-			if (is_dlaa)
-			{
-				assert(optimal_width == settings_data.output_width);
-				optimal_width = settings_data.output_width;
-				optimal_height = settings_data.output_height;
-				max_width = settings_data.output_width;
-				max_height = settings_data.output_height;
-			}
-			// This probably can't happen, but I fear I have seen it before, so protect against it
-			else if (max_width == 0 || max_height == 0)
-			{
-				assert(false);
-				max_width = optimal_width;
-				max_height = optimal_height;
-			}
-
-			const unsigned int delta_from_optimal = std::abs((int)settings_data.render_width - (int)optimal_width) + std::abs((int)settings_data.render_height - (int)optimal_height);
-			const bool is_in_range = settings_data.render_width >= min_width && settings_data.render_width <= max_width && settings_data.render_height >= min_height && settings_data.render_height <= max_height;
-
-			// Pick the first one with a matching optimal resolution (unless we are doing dynamic resolution, in that case, simply checking for a raw match isn't enough)
-			if (!settings_data.dynamic_resolution && optimal_width == settings_data.render_width && optimal_height == settings_data.render_height)
-			{
-				quality_mode = i;
-				break;
-			}
-			// or fall back on the one cloest to the optimal resolution range
-			else if (is_in_range && delta_from_optimal < best_mode_delta)
-			{
-				quality_mode = i;
-				best_mode_delta = delta_from_optimal;
-			}
-		}
+		quality_mode = NVSDK_NGX_PerfQuality_Value_DLAA;
 	}
-
-	if ((!settings_data.dynamic_resolution || best_mode_delta == (std::numeric_limits<unsigned int>::max)()) && settings_data.render_width >= settings_data.output_width && settings_data.render_height >= settings_data.output_height)
+	else if (std::abs(render_height * 3 - output_height) <= 3) // 1/3, the only scale it takes
 	{
-		assert(quality_mode == NVSDK_NGX_PerfQuality_Value_DLAA);
-		quality_mode = NVSDK_NGX_PerfQuality_Value_DLAA; // Just in case (this isn't expected to happen)
+		quality_mode = NVSDK_NGX_PerfQuality_Value_UltraPerformance;
+	}
+	else if (render_scale >= (1.f / 1.5f + 1.f / 1.724f) * 0.5f) // Halfway between Quality and Balanced
+	{
+		quality_mode = NVSDK_NGX_PerfQuality_Value_MaxQuality;
+	}
+	else if (render_height * 2 + 1 >= output_height && render_scale < (1.f / 1.724f + 1.f / 2.f) * 0.5f) // Halfway between Balanced and Performance
+	{
+		quality_mode = NVSDK_NGX_PerfQuality_Value_MaxPerf;
 	}
 
 	// Release old DLSS instance before creating a new one to prevent memory leaks
