@@ -156,7 +156,7 @@ void main(float4 v0 : SV_Position0, float4 v1 : TEXCOORD1, out float4 o0 : SV_Ta
    ApplyFilmGrain(gSMP_2.Sample(gSMP_2Sampler_s, v1.zw), sdrEncoded, hdrEncoded, hueReferenceEncoded);
 #endif
 
-   o0.rgb = TonemapToCanvas(sdrEncoded.rgb, hdrEncoded, hueReferenceEncoded);
+   o0.rgb = TonemapToCanvas(sdrEncoded.rgb, hdrEncoded, hueReferenceEncoded, v1.xy);
 #if FIL_PBL && FIL_COLADJ
    o0.a = saturate(dot(sdrEncoded.rgb, float3(0.299, 0.587, 0.114)));
 #else

@@ -9,8 +9,9 @@
 // Mirrors c++ name spaces.
 namespace CB
 {
-// User controls, drawn in "DrawImGuiSettings" (main.cpp) and read by the tonemap variants (Includes/Tonemap.hlsl), the present and the
-// Bink pass. Exposure, ColorGradingIntensity, BloomIntensity and Dithering act on SDR displays too, the other fields on HDR displays only.
+// User controls, drawn in "DrawImGuiSettings" (main.cpp) and read by the tonemap variants (Includes/Tonemap.hlsl), the depth of
+// field composite, the present and the Bink pass. Exposure, ColorGradingIntensity, BloomIntensity, Dithering, DoFStrength and
+// FilmGrainIntensity act on SDR displays too, the other fields on HDR displays only.
 struct LumaGameSettings
 {
    float Exposure;               // 1 = vanilla. Multiplier on the auto exposure factor (the scene scale in the variants without a curve).
@@ -22,6 +23,8 @@ struct LumaGameSettings
    float Dithering;              // 0/1. Output dither against banding (8 bit SDR, 10 bit PQ HDR), last, in the present.
    float VideoAutoHDREnable;     // 0/1. PumboAutoHDR on the Bink pass (Video_0xBFAEA516.ps_4_0.hlsl).
    float VideoAutoHDRBoost;      // 0..1. Video peak = lerp(SDR white, 250 nits, boost).
+   float DoFStrength;            // 1 = vanilla, 0 = none. Scales the depth of field's circle of confusion (DoF_0xDFCB6E8B.ps_5_0.hlsl).
+   float FilmGrainIntensity;     // 0 = off. Strength of Luma's film grain (see "ApplyLumaFilmGrain").
 };
 
 struct LumaGameData

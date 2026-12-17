@@ -95,6 +95,21 @@ void ApplyFilmGrain(float4 grain, inout float4 sdr, inout float3 hdr)
    ApplyFilmGrain(grain, sdr, hdr, unused);
 }
 
+// Luma's film grain by "FilmGrainIntensity", on the linear scene before its display map, which then keeps the peak: RenoDX's
+// monochromatic "ApplyFilmGrain". New noise per pixel and frame scales the RGB (so the hue stays) by Bartleson's graininess of a film
+// density of 3 at paper white: the most near black, none from about paper white up. The game's own grain (t2) has strength 0 where seen.
+float3 ApplyLumaFilmGrain(float3 color, float2 uv)
+{
+   [branch] if (LumaSettings.GameSettings.FilmGrainIntensity > 0.0)
+   {
+      const float density = 3.0 * max(0.0, GetLuminance(color));
+      const float graininess = pow(10.0, 0.88 - 0.736 * density - 0.003 * pow(density, 7.6));
+      const float noise = NRand3(uv, frac(LumaSettings.FrameIndex / 1337.7331) + 0.5).x * 2.0 - 1.0;
+      color *= 1.0 + noise * graininess * 0.05 * LumaSettings.GameSettings.FilmGrainIntensity; // 1 = RenoDX's default strength
+   }
+   return color;
+}
+
 // The encoded (gamma 2.2) tonemap output to the canvas. HDR ("IsHdr"): the extended output, linear BT.709 (1 = paper white), goes
 // through the display map; below 0 it stays clipped as the UNORM store did. SDR displays: the variants don't extend the operators, so
 // "hdrEncoded" is the vanilla output without its clamps, which rolls off to 1 from 0.8 in place of the two clips
@@ -105,7 +120,7 @@ void ApplyFilmGrain(float4 grain, inout float4 sdr, inout float3 hdr)
 // bright colors (fire toward yellow) from the pivot up, which the extended curve's tangent doesn't: the HDR color takes the reference's
 // MacLeod-Boynton hue in full, and its purity by "HighlightsDesaturation". Where the two are equal (below the pivot, and the operators
 // on relative luminance, which pass the HDR color) the display map's synthetic reference stays, for the vanilla clamp's turn alone.
-float3 TonemapToCanvas(float3 sdrEncoded, float3 hdrEncoded, float3 hueReferenceEncoded)
+float3 TonemapToCanvas(float3 sdrEncoded, float3 hdrEncoded, float3 hueReferenceEncoded, float2 uv)
 {
    float3 displayLinear;
    [branch] if (IsHdr())
@@ -120,22 +135,17 @@ float3 TonemapToCanvas(float3 sdrEncoded, float3 hdrEncoded, float3 hueReference
          hueEmulation = 0.0;
          highlightsDesaturation = 0.0;
       }
-      displayLinear = GammaCanvasDisplayMap(hdrLinear, LumaSettings.GameSettings.Contrast, LumaSettings.GameSettings.Saturation, highlightsDesaturation, hueEmulation);
+      displayLinear = GammaCanvasDisplayMap(ApplyLumaFilmGrain(hdrLinear, uv), LumaSettings.GameSettings.Contrast, LumaSettings.GameSettings.Saturation, highlightsDesaturation, hueEmulation);
    }
    else if (TONEMAP_TYPE >= 1)
    {
-      displayLinear = GammaCanvasDisplayMapSDR(gamma_to_linear(hdrEncoded, GCT_POSITIVE));
+      displayLinear = GammaCanvasDisplayMapSDR(ApplyLumaFilmGrain(gamma_to_linear(hdrEncoded, GCT_POSITIVE), uv));
    }
    else
    {
       displayLinear = gamma_to_linear(saturate(sdrEncoded));
    }
    return EncodeGammaCanvas(displayLinear, 0.0, false);
-}
-
-float3 TonemapToCanvas(float3 sdrEncoded, float3 hdrEncoded)
-{
-   return TonemapToCanvas(sdrEncoded, hdrEncoded, hdrEncoded);
 }
 
 #endif // LUMA_DSR_TONEMAP

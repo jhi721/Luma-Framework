@@ -1520,7 +1520,8 @@ public:
          {"sr_reactive_enable", &g_sr_reactive_enable}, {"gtao_enable", &g_gtao_enable}, { "gtvbao_enable",
             &g_gtvbao_enable }});
       Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f},
-         {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtvbao_final_value_power", &g_gtvbao_final_value_power, 0.3f, 4.5f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f}});
+         {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtvbao_final_value_power", &g_gtvbao_final_value_power, 0.3f, 4.5f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f},
+         {"dof_strength", &cb_luma_global_settings.GameSettings.DoFStrength, 0.f, 2.f}, {"film_grain_intensity", &cb_luma_global_settings.GameSettings.FilmGrainIntensity, 0.f, 1.f}});
       Mcp::RegisterInts({{"smaa_debug_view", &g_smaa_debug_view, 0, 2}, {"mv_debug", &g_mv_source, 0, 3}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.input", smaa_input_texture), MCP_GAME_TEXTURE("smaa.pred_mask", smaa_predication.texture), MCP_GAME_TEXTURE("smaa.output", smaa_output.texture),
          MCP_GAME_TEXTURE("mv.full", motion_vectors.texture), MCP_GAME_TEXTURE("scene.depth", scene_depth), MCP_GAME_TEXTURE("scene.color", scene_color), MCP_GAME_TEXTURE("mv.device_depth", device_depth.texture), MCP_GAME_TEXTURE("sr.exposure", sr_exposure.texture),
@@ -1559,6 +1560,8 @@ public:
       // Bink bypasses the scene passes: without AutoHDR the movies sit flat at paper white. BL2's calibrated pair.
       default_luma_global_game_settings.VideoAutoHDREnable = 1.f;
       default_luma_global_game_settings.VideoAutoHDRBoost = 0.5f;
+      default_luma_global_game_settings.DoFStrength = 1.f;
+      default_luma_global_game_settings.FilmGrainIntensity = 0.f;
       cb_luma_global_settings.GameSettings = default_luma_global_game_settings;
    }
 
@@ -1990,6 +1993,8 @@ public:
       reshade::get_config_value(nullptr, NAME, "Dithering", gs.Dithering);
       reshade::get_config_value(nullptr, NAME, "VideoAutoHDREnable", gs.VideoAutoHDREnable);
       reshade::get_config_value(nullptr, NAME, "VideoAutoHDRBoost", gs.VideoAutoHDRBoost);
+      reshade::get_config_value(nullptr, NAME, "DoFStrength", gs.DoFStrength);
+      reshade::get_config_value(nullptr, NAME, "FilmGrainIntensity", gs.FilmGrainIntensity);
    }
 
    void DrawImGuiSettings(DeviceData& device_data) override
@@ -2063,6 +2068,8 @@ public:
 #endif
 
       ImGui::SeparatorText("Effects");
+      DrawSettingSlider("DoF Strength", "DoFStrength", &gs.DoFStrength, gs_def.DoFStrength, 0.f, 2.f, "Depth-of-field blur strength (1 = vanilla, 0 = none).");
+      DrawSettingSlider("Film Grain Intensity", "FilmGrainIntensity", &gs.FilmGrainIntensity, gs_def.FilmGrainIntensity, 0.f, 1.f, "Adds film grain to the image (0 = off).");
       DrawSettingCheckbox("Video AutoHDR", "VideoAutoHDREnable", &gs.VideoAutoHDREnable, gs_def.VideoAutoHDREnable, "Adds HDR highlights to pre-rendered videos (HDR only).");
       if (gs.VideoAutoHDREnable > 0.5f)
       {
@@ -2142,7 +2149,7 @@ public:
                   "\n\nThird Party:"
                   "\nReShade"
                   "\nImGui"
-                  "\nRenoDX (HDR tonemap method)"
+                  "\nRenoDX (HDR tonemap method, film grain)"
                   "\nMacLeod-Boynton hue emulation (RenoDX)"
                   "\nSMAA (Iryoku)"
                   "\nAMD FidelityFX (RCAS + FSR)"
