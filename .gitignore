@@ -38,7 +38,7 @@
 *.pdb
 *.exp
 *.vcxproj.user
-Source/Games/**/vcpkg_installed/**
+Source/Games/**/vcpkg_installed/
 
 # JetBrains
 .idea/
@@ -46,7 +46,7 @@ Source/Games/**/vcpkg_installed/**
 
 # Compiled, Disassembled and Dumped Shaders
 *.cso
-**/Dump*/**
+[Dd]ump*/
 
 # Misc
 [Bb]uild/
