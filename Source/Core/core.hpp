@@ -409,6 +409,15 @@ namespace Patch
       if ((providers & LUMA_PATCH_PROVIDER_RECIPE_SYNC) != 0 && !device_data.patch_context.IsProcessed(Method::Recipe, shader_hash))
       {
          auto patch_report = game.PatchShaderRecipeSync(device_data, request);
+#if DX12
+         // vkd3d-proton crashes on DXP's resources: without the fix the shader stays vanilla. Windows drivers take them, so it isn't spent there
+         static const bool is_wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
+         if (is_wine && patch_report && !patch_report->output_bytes.empty() && !Shader::UndefineResourceGlobalsDXC(&patch_report->output_bytes))
+         {
+            reshade::log::message(reshade::log::level::warning, std::format("[Patch] Failed to make the recipe's output on the shader {:08X} compatible with vkd3d-proton, it isn't patched", shader_hash).c_str());
+            patch_report.reset();
+         }
+#endif
          if (patch_report && !patch_report->output_bytes.empty())
          {
             auto data = std::make_shared<PatchedShaderData>();

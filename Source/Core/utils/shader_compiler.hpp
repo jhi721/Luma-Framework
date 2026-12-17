@@ -506,6 +506,61 @@ namespace Shader
       return result;
    }
 
+   // DXP declares the resources it adds as global variables, where DXC leaves "undef" in the resource metadata of anything but a library.
+   // vkd3d-proton (dxil-spirv) takes such a resource for an unused library one, doesn't declare it and crashes on the first handle to it.
+   // Makes them "undef" as DXC does, and signs the container again. False if it failed, which leaves the container as it was.
+   bool UndefineResourceGlobalsDXC(std::vector<uint8_t>* container)
+   {
+      std::optional<std::string> disassembly = DisassembleShaderDXC(container->data(), container->size());
+      if (!disassembly)
+      {
+         return false;
+      }
+      std::string& text = *disassembly;
+      text.resize(strnlen(text.data(), text.size()));
+
+      constexpr std::string_view declaration = " = external global ";
+      bool found = false;
+      for (size_t position = text.find(declaration); position != std::string::npos; position = text.find(declaration))
+      {
+         const size_t line_start = text.rfind('\n', position) + 1; // 0 on the first line
+         if (text[line_start] != '@')
+         {
+            return false;
+         }
+         const std::string metadata_operand = "* " + text.substr(line_start, position - line_start) + ",";
+         text.erase(line_start, text.find('\n', position) - line_start);
+         for (size_t use = text.find(metadata_operand); use != std::string::npos; use = text.find(metadata_operand, use))
+         {
+            text.replace(use, metadata_operand.size(), "* undef,");
+         }
+         found = true;
+      }
+      if (!found)
+      {
+         return true;
+      }
+
+      const DxcCreateInstanceProc dxc_create_instance = GetDxcCreateInstance();
+      CComPtr<IDxcLibrary> library;
+      CComPtr<IDxcAssembler> assembler;
+      CComPtr<IDxcValidator> validator;
+      CComPtr<IDxcBlobEncoding> source;
+      CComPtr<IDxcOperationResult> assembled;
+      CComPtr<IDxcOperationResult> validated;
+      CComPtr<IDxcBlob> result;
+      HRESULT status = E_FAIL;
+      if (FAILED(CreateLibrary(&library)) || FAILED(dxc_create_instance(CLSID_DxcAssembler, IID_PPV_ARGS(&assembler))) || FAILED(dxc_create_instance(CLSID_DxcValidator, IID_PPV_ARGS(&validator)))) return false;
+      if (FAILED(library->CreateBlobWithEncodingFromPinned(text.data(), UINT32(text.size()), CP_UTF8, &source))) return false;
+      if (FAILED(assembler->AssembleToContainer(source, &assembled)) || FAILED(assembled->GetStatus(&status)) || FAILED(status) || FAILED(assembled->GetResult(&result))) return false;
+      // Writes the hash in the container
+      if (FAILED(validator->Validate(result, DxcValidatorFlags_InPlaceEdit, &validated)) || FAILED(validated->GetStatus(&status)) || FAILED(status)) return false;
+
+      const auto* const result_data = static_cast<const uint8_t*>(result->GetBufferPointer());
+      container->assign(result_data, result_data + result->GetBufferSize());
+      return true;
+   }
+
    std::optional<std::string> DisassembleShader(const void* code, size_t size)
    {
       bool is_dxil = false;
