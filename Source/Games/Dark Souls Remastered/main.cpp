@@ -1141,7 +1141,19 @@ class DarkSoulsRemastered final : public Game
       auto copy = copies.find(resource.handle);
       if (copy != copies.end())
       {
-         copy->second.complete = false;
+         // A destroyed buffer's address comes back as another buffer: with the old size, the game would write past the copy, or its Unmap
+         // past a smaller buffer, corrupting the command list (d3d11.dll crashes executing it without driver command lists)
+         D3D11_BUFFER_DESC desc;
+         reinterpret_cast<ID3D11Buffer*>(resource.handle)->GetDesc(&desc);
+         if (desc.ByteWidth == copy->second.bytes.size())
+         {
+            copy->second.complete = false;
+         }
+         else
+         {
+            copies.erase(copy);
+            copy = copies.end();
+         }
       }
       const uint32_t globals_size = gd.resolve_globals_size;
       if (globals_size != 0 && access == reshade::api::map_access::write_discard && offset == 0 && (latch.sr_active || latch.t2x_active || g_mv_debug_view == MV_DEBUG_VIEW_MOTION_VECTORS))
@@ -1235,7 +1247,7 @@ class DarkSoulsRemastered final : public Game
          D3D11_BUFFER_DESC desc;
          globals->GetDesc(&desc);
          gd.resolve_globals_size = desc.ByteWidth;
-         if (const auto found = resolve_globals_copies.find(reinterpret_cast<uint64_t>(globals.get())); found != resolve_globals_copies.end())
+         if (const auto found = resolve_globals_copies.find(reinterpret_cast<uint64_t>(globals.get())); found != resolve_globals_copies.end() && found->second.bytes.size() == desc.ByteWidth)
          {
             copy = &found->second;
          }
