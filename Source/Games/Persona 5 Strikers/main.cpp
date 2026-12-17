@@ -2853,6 +2853,9 @@ public:
                D3D11_MAPPED_SUBRESOURCE mapped;
                if (SUCCEEDED(native_device_context->Map(buffer.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
                {
+                  // Without driver command lists (AMD), d3d11.dll sizes its copy of a large buffer from the pages written since the discard: with
+                  // none, the size can underflow, and executing the command list crashes. The contents are undefined here, so any byte does.
+                  *static_cast<volatile uint8_t*>(mapped.pData) = 0;
                   native_device_context->Unmap(buffer.get(), 0);
                }
             }
