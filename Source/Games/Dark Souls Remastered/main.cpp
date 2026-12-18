@@ -25,6 +25,12 @@
 // Bink 0xBFAEA516 are replaced instead (UI_0x809881A3, Video_0xBFAEA516): they clamp in the shader and let the movie's AutoHDR through.
 // FXAA 0xF0A2315D carries the HDR scene and is left unclamped.
 const std::unordered_set<uint32_t> canvas_saturated_pixel_shaders = {0x6024AB96, 0x64F62639, 0xB0850BF3, 0x5E93FEBC, 0x27305ACC};
+// The pixel shaders' sampler slots read only by "sample_l" (bit per slot), by hash, from "PatchShaderBytecodeSync". The scene reads its
+// prefiltered reflection cubemap with "sample_l" at a roughness LOD on an anisotropic sampler: D3D11 adds the sampler's MipLODBias to an
+// explicit LOD too, so the upscalers' negative bias picked glossier mips (more at lower render scales) and lit armor and stone with
+// sharp reflections. Those draws get the game's unbiased sampler back ("OnDrawOrDispatch").
+std::shared_mutex explicit_lod_samplers_mutex;
+std::unordered_map<uint32_t, uint32_t> explicit_lod_sampler_slots;
 // The textured UI (also the movie's quad, with the Bink pass' target at t0) and the Bink YCbCr conversion
 constexpr uint32_t TEXTURED_UI_HASH = 0x809881A3;
 constexpr uint32_t VIDEO_HASH = 0xBFAEA516;
@@ -96,6 +102,7 @@ constexpr float MIN_RENDER_SCALE = 0.5f;
 // Session-only (UIV-HUI-3)
 static bool g_hide_ui = false;
 #if DEVELOPMENT
+static bool g_unbiased_explicit_lod = true; // See "explicit_lod_sampler_slots"
 static bool g_smaa_predication = true;
 static int g_smaa_debug_view = 0; // 0 off, 1 edges, 2 predication
 static int g_mv_source = 0;       // The fill's output: 0 full, 1 camera only, 2 object only, 3 zero
@@ -111,6 +118,7 @@ static float g_gtvbao_final_value_power = 0.8f;
 static float g_gtao_radius_override = 0.f; // > 0 overrides the shader's EFFECT_RADIUS
 static int g_gtao_debug_view = 0;          // 0 off, 1 depth gradient, 2 normals, 3 AO x8, 4 edges
 #else
+constexpr bool g_unbiased_explicit_lod = true;
 constexpr bool g_smaa_predication = true;
 constexpr int g_mv_source = 0;
 constexpr int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
@@ -612,7 +620,8 @@ struct DarkSoulsRemasteredGameDeviceData final : public GameDeviceData
    std::atomic<uint32_t> sr_draws = 0;
    std::atomic<uint32_t> reactive_draws = 0;
    std::atomic<uint32_t> hidden_ui_draws = 0;
-   std::atomic<uint32_t> ssao_chain_runs = 0; // The game's SSAO linearize dispatches (it's on)
+   std::atomic<uint32_t> unbiased_lod_draws = 0; // See "explicit_lod_sampler_slots"
+   std::atomic<uint32_t> ssao_chain_runs = 0;    // The game's SSAO linearize dispatches (it's on)
    std::atomic<uint32_t> gtao_runs = 0;
    std::atomic<uint32_t> post_redirects = 0;  // See "DrawPostAtOutputSize"
    std::atomic<uint32_t> post_size_fixes = 0; // Draws with "post_globals"
@@ -623,6 +632,7 @@ struct DarkSoulsRemasteredGameDeviceData final : public GameDeviceData
    uint32_t last_frame_gtao_runs = 0;
    uint32_t last_frame_reactive_draws = 0;
    uint32_t last_frame_hidden_ui_draws = 0;
+   uint32_t last_frame_unbiased_lod_draws = 0;
    uint32_t last_frame_game_taa = 0; // 1: the game's TAA mode
    uint32_t last_frame_sr_cuts = 0;
    uint32_t last_frame_sr_draws = 0;
@@ -2089,6 +2099,31 @@ public:
    {
       if (type != reshade::api::pipeline_subobject_type::pixel_shader)
          return nullptr;
+      std::vector<uint32_t> tokens;
+      std::vector<DXBC::Instruction> instructions;
+      size_t first_body = 0;
+      if (DXBC::ReadPatchProgram(code, size, &tokens, &instructions, &first_body))
+      {
+         uint32_t explicit_lod = 0;
+         uint32_t biased = 0; // Slots the bias is meant for (implicit LOD, or "lod" queries)
+         for (size_t i = first_body; i < instructions.size(); i++)
+         {
+            const D3D10_SB_OPCODE_TYPE opcode = instructions[i].opcode;
+            const bool is_explicit = opcode == D3D10_SB_OPCODE_SAMPLE_L;
+            if (!is_explicit && opcode != D3D10_SB_OPCODE_SAMPLE && opcode != D3D10_SB_OPCODE_SAMPLE_B && opcode != D3D10_SB_OPCODE_SAMPLE_C && opcode != D3D10_SB_OPCODE_SAMPLE_D && opcode != D3D10_1_SB_OPCODE_LOD)
+               continue;
+            DXBC::WalkOperands(tokens, instructions[i], [&](size_t token_position, size_t index_position)
+               {
+                  if (DECODE_D3D10_SB_OPERAND_TYPE(tokens[token_position]) == D3D10_SB_OPERAND_TYPE_SAMPLER && index_position != DXBC::no_index && tokens[index_position] < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT)
+                     (is_explicit ? explicit_lod : biased) |= 1u << tokens[index_position];
+                  return true; });
+         }
+         if (const uint32_t slots = explicit_lod & ~biased; slots != 0)
+         {
+            const std::unique_lock lock(explicit_lod_samplers_mutex);
+            explicit_lod_sampler_slots[uint32_t(shader_hash)] = slots;
+         }
+      }
       if (canvas_saturated_pixel_shaders.contains(uint32_t(shader_hash)))
          return DXBC::ClampOutput0(code, &size);
       return nullptr;
@@ -2132,7 +2167,7 @@ public:
 
 #if DEVELOPMENT
       // For the MCP "luma_dev_values" tool
-      Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"smaa_predication", &g_smaa_predication}, {"hide_ui", &g_hide_ui},
+      Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"smaa_predication", &g_smaa_predication}, {"hide_ui", &g_hide_ui}, {"unbiased_explicit_lod", &g_unbiased_explicit_lod},
          {"sr_reactive_enable", &g_sr_reactive_enable}, {"gtao_enable", &g_gtao_enable}, { "gtvbao_enable",
             &g_gtvbao_enable }});
       Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"render_scale", &g_render_scale, MIN_RENDER_SCALE, 1.f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f},
@@ -2191,7 +2226,7 @@ public:
       auto& gd = GetGameDeviceData(device_data);
       Mcp::RegisterCounters({{"smaa", &gd.last_frame_smaa_runs}, {"smaa_predicated", &gd.last_frame_smaa_predicated_runs}, {"mv_fills", &gd.last_frame_mv_fills},
                                {"t2x_resolves", &gd.last_frame_t2x_resolves}, {"sr_cuts", &gd.last_frame_sr_cuts}, {"sr_draws", &gd.last_frame_sr_draws},
-                               {"reactive_draws", &gd.last_frame_reactive_draws}, {"hidden_ui_draws", &gd.last_frame_hidden_ui_draws}, {"ssao.chain_ran", &gd.last_frame_ssao_chain_runs}, {"gtao.ran", &gd.last_frame_gtao_runs}, {"post_redirects", &gd.last_frame_post_redirects}, {"post_size_fixes", &gd.last_frame_post_size_fixes}, {"render_width", &gd.last_frame_render_size.x}, {"render_height", &gd.last_frame_render_size.y}, { "game_taa",
+                               {"reactive_draws", &gd.last_frame_reactive_draws}, {"hidden_ui_draws", &gd.last_frame_hidden_ui_draws}, {"unbiased_lod_draws", &gd.last_frame_unbiased_lod_draws}, {"ssao.chain_ran", &gd.last_frame_ssao_chain_runs}, {"gtao.ran", &gd.last_frame_gtao_runs}, {"post_redirects", &gd.last_frame_post_redirects}, {"post_size_fixes", &gd.last_frame_post_size_fixes}, {"render_width", &gd.last_frame_render_size.x}, {"render_height", &gd.last_frame_render_size.y}, { "game_taa",
                                   &gd.last_frame_game_taa }},
          &device_data);
 #endif
@@ -2318,6 +2353,7 @@ public:
       gd.last_frame_sr_draws = gd.sr_draws.exchange(0);
       gd.last_frame_reactive_draws = gd.reactive_draws.exchange(0);
       gd.last_frame_hidden_ui_draws = gd.hidden_ui_draws.exchange(0);
+      gd.last_frame_unbiased_lod_draws = gd.unbiased_lod_draws.exchange(0);
       gd.last_frame_game_taa = (latch.game_taa ? 1 : 0);
       gd.last_frame_ssao_chain_runs = gd.ssao_chain_runs.exchange(0);
       gd.last_frame_gtao_runs = gd.gtao_runs.exchange(0);
@@ -2629,6 +2665,46 @@ public:
       {
          updated_cbuffers = true;
          return DrawOrDispatchOverrideType::Replaced;
+      }
+
+      // The game's unbiased samplers on the slots read only at an explicit LOD (see "explicit_lod_sampler_slots"). Game shaders only:
+      // returning Replaced skips Core's cbuffer and UI work for Luma's.
+      if (g_unbiased_explicit_lod && !is_custom_pass && can_redraw && device_data.texture_mip_lod_bias_offset != 0.f)
+      {
+         uint32_t slots = 0;
+         {
+            const std::shared_lock lock(explicit_lod_samplers_mutex);
+            if (const auto it = explicit_lod_sampler_slots.find(pixel_shader_hash); it != explicit_lod_sampler_slots.end())
+               slots = it->second;
+         }
+         auto& originals = cmd_list_data.upgraded_sampler_originals[4]; // PS
+         ID3D11SamplerState* variants[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
+         uint32_t swapped = 0;
+         for (; slots != 0; slots &= slots - 1)
+         {
+            const uint32_t slot = std::countr_zero(slots);
+            ID3D11SamplerState* const original = originals[slot].get();
+            if (!original)
+               continue;
+            native_device_context->PSGetSamplers(slot, 1, &variants[slot]);
+            native_device_context->PSSetSamplers(slot, 1, &original);
+            swapped |= 1u << slot;
+         }
+         if (swapped != 0)
+         {
+#if DEVELOPMENT
+            gd.unbiased_lod_draws++;
+#endif
+            (*original_draw_dispatch_func)();
+            for (; swapped != 0; swapped &= swapped - 1)
+            {
+               const uint32_t slot = std::countr_zero(swapped);
+               native_device_context->PSSetSamplers(slot, 1, &variants[slot]);
+               if (variants[slot])
+                  variants[slot]->Release();
+            }
+            return DrawOrDispatchOverrideType::Replaced;
+         }
       }
       return DrawOrDispatchOverrideType::None;
    }
