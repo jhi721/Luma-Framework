@@ -47,6 +47,11 @@ constexpr uint32_t MOTION_VECTOR_BUILDER_HASH = 0x8B1862D5;
 constexpr uint32_t DOF_DOWNSAMPLE_HASH = 0xF8AA1A08;
 // FXAA: t0 the tonemap's intermediate, RTV0 the canvas (RGB write mask)
 constexpr uint32_t FXAA_HASH = 0xF0A2315D;
+// The motion blur's tiles (compute) and its draws
+constexpr uint32_t MOTION_BLUR_TILES_HASH = 0x2C94C2ED;
+constexpr uint32_t MOTION_BLUR_HASH = 0x10CCFD62;
+// The bloom's bright pass, weighted by a half size copy of the scene depth (t2), made before the resolve
+constexpr uint32_t BLOOM_BRIGHT_HASH = 0x6FDD08FC;
 // The object motion vector draws: RTV0 R16G16_FLOAT at the scene's size, on the scene depth
 const std::unordered_set<uint32_t> object_motion_vector_pixel_shaders = {0x33B5CE53, 0xC4F255A7};
 // FSR's and Luma TAA's masks (FSR-Best-Practices FMSK): the particles (FRPG_SfxPBL, no motion vectors by design) write
@@ -86,6 +91,8 @@ static bool g_smaa_t2x = false;
 static float g_rcas_sharpness = 0.f;
 static bool g_gtao_enable = true;
 static bool g_gtvbao_enable = false;
+static float g_render_scale = 1.f; // With an upscaler or Luma TAA only
+constexpr float MIN_RENDER_SCALE = 0.5f;
 // Session-only (UIV-HUI-3)
 static bool g_hide_ui = false;
 #if DEVELOPMENT
@@ -186,6 +193,235 @@ struct JitterTable
 };
 static JitterTable g_jitter_table;
 
+// The game has no render scale, so we add one. The targets of the passes before the TAA resolve are resized with the engine's own calls,
+// as its resolution change does, and the scene's calls to the screen size getter (jitter, screen size constants) are retargeted to return
+// the render size. The menus, the post passes and the swapchain keep the output size.
+// This only supports the exe it was reversed on (Steam, App ver. 1.03.1). The code is protected by Arxan and the game has online cheat
+// detection, so it's only patched once a render scale is used, and then stays patched until the addon unloads.
+// Present thread (the engine's render thread, between its frames) and DllMain only.
+struct SceneScale
+{
+   static constexpr uint32_t EXE_TIME_DATE_STAMP = 0x6344CA56;
+   static constexpr uintptr_t GETTER_RVA = 0x15e890; // Returns the engine's float2 output size
+   static constexpr std::array<uint8_t, 15> GETTER_BYTES = {0x48, 0x8B, 0x05, 0x31, 0xA6, 0xA0, 0x01, 0x48, 0x8B, 0x80, 0xF0, 0x06, 0x00, 0x00, 0xC3};
+   // The scene's "call rel32" of the getter. Left alone: the render targets' constructor (0x1f5764, 0x1f578a), the lens flare's sprites
+   // (0x44f9e4, 0x44f9f3), which are placed in output pixels on the tonemap's canvas, and the calls whose result has no effect.
+   static constexpr std::array<uintptr_t, 23> CALL_RVAS = {0x1eba01, 0x1eba0a, 0x1fa36f, 0x1fa379, 0x216602, 0x216610, 0x21751b, 0x217530, 0x217f8e, 0x217fa3, 0x220458, 0x220466,
+      0x220f4d, 0x220f62, 0x221690, 0x2216a5, 0x221db6, 0x221dcb, 0x2d4e7b, 0x2d5083, 0x2d5096, 0x44f48b, 0x44f494};
+   static constexpr size_t CALL_SIZE = 5;
+   static constexpr uintptr_t GRAPHICS_MANAGER_RVA = 0x1b68ec8;
+   static constexpr uintptr_t RENDER_TARGET_MANAGER_RVA = 0x1c6d598;
+
+   // The render target manager's fields (ids of its textures and surfaces) used before the resolve, sized as its "Resize" (exe+0x1f7730)
+   // does: the size shifted right, rounded up for the SSAO's. The water reflection's depth (0x110, 0x114) is left out: its color stays
+   // at a quarter of the output, and D3D11 binds neither when their sizes differ.
+   struct Target
+   {
+      uint32_t field;
+      uint32_t shift = 0;
+      bool round_up = false;
+   };
+   static constexpr uint32_t SCENE_COLOR_SURFACE = 0x74;
+   static constexpr uint32_t SCENE_COLOR = 0x78;
+   static constexpr uint32_t SECOND_COLOR = 0x98;
+   static constexpr auto TARGETS = std::to_array<Target>({{SCENE_COLOR}, {SCENE_COLOR_SURFACE}, {0x88}, {0x84}, {0x264}, {0x268}, {0x90}, {0x8c}, {SECOND_COLOR}, {0x94},
+      {0xa0}, {0x9c}, {0xac}, {0xa4}, {0xb0}, {0xa8}, {0xc0}, {0xbc}, {0x144}, {0x290},
+      {0xe8, 1}, {0xe4, 1}, {0xf4, 1}, {0xec, 1}, {0xb4, 1}, {0xb8, 1},
+      {0x2c0, 1, true}, {0x294, 1, true}, {0x2b4, 1, true}, {0x2a4, 1, true}, {0x2c4, 2, true}, {0x298, 2, true}, {0x2b8, 2, true}, {0x2a8, 2, true},
+      {0x2c8, 3, true}, {0x2d0, 3, true}, {0x29c, 3, true}, {0x2bc, 3, true}, {0x2ac, 3, true}, {0x2cc, 4, true}, {0x2d4, 4, true}, {0x2a0, 4, true}, {0x2b0, 4, true},
+      {0x2d8, 5, true}, {0x2dc, 6, true}});
+   // The depth surfaces, and the resized texture to bind each one to again
+   static constexpr std::array<std::array<uint32_t, 2>, 2> DEPTH_SURFACES = {{{0x7c, 0x88}, {0xf0, 0xf4}}};
+
+   // Allocated near the exe, and never freed once patched in, as a thread may still be in it at unload
+   struct Block
+   {
+      uint8_t stub[4096];
+      const float* size; // What the patched calls return, null for the game's own size
+      float render_size[2];
+   };
+   Block* block = nullptr;   // Null until patched
+   bool unsupported = false; // Another exe or an unexpected engine state: no render scale
+   uint2 applied = {};       // The last size given to the targets
+
+   static uintptr_t Exe()
+   {
+      return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+   }
+
+   // Writes the rel32 operand of a jump or call (the end of the instruction). Returns false if the target is out of range.
+   static bool WriteRelative(uint8_t* operand, uintptr_t operand_address, uintptr_t target)
+   {
+      const int64_t offset = int64_t(target) - int64_t(operand_address + sizeof(int32_t));
+      const int32_t relative = int32_t(offset);
+      std::memcpy(operand, &relative, sizeof(relative));
+      return relative == offset;
+   }
+
+   static std::array<uint8_t, CALL_SIZE> Call(uintptr_t rva, uintptr_t target)
+   {
+      std::array<uint8_t, CALL_SIZE> call = {0xE8};
+      WriteRelative(&call[1], Exe() + rva + 1, target);
+      return call;
+   }
+
+   static void RetargetCalls(uintptr_t target)
+   {
+      for (const uintptr_t rva : CALL_RVAS)
+      {
+         const auto call = Call(rva, target);
+         System::PatchMemory(reinterpret_cast<void*>(Exe() + rva), call.data(), call.size());
+      }
+   }
+
+   // Checks every byte before writing any
+   bool Install()
+   {
+      const uintptr_t exe = Exe();
+      const uintptr_t getter = exe + GETTER_RVA;
+      const auto* const nt_headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(exe + reinterpret_cast<const IMAGE_DOS_HEADER*>(exe)->e_lfanew);
+      if (nt_headers->FileHeader.TimeDateStamp != EXE_TIME_DATE_STAMP || std::memcmp(reinterpret_cast<const void*>(getter), GETTER_BYTES.data(), GETTER_BYTES.size()) != 0)
+         return false;
+      for (const uintptr_t rva : CALL_RVAS)
+      {
+         if (std::memcmp(reinterpret_cast<const void*>(exe + rva), Call(rva, getter).data(), CALL_SIZE) != 0)
+            return false;
+      }
+      // Near the last call, as the search starts 2GB below its target and the other calls and the getter are lower
+      auto* const memory = static_cast<Block*>(System::VirtualAllocNear(reinterpret_cast<void*>(exe + CALL_RVAS.back()), sizeof(Block)));
+      if (!memory)
+         return false;
+      // mov rax, [size]; test rax, rax; jnz +5; jmp getter; ret. Like the getter, it only changes rax and the flags.
+      std::array<uint8_t, 18> stub = {0x48, 0x8B, 0x05, 0, 0, 0, 0, 0x48, 0x85, 0xC0, 0x75, 0x05, 0xE9, 0, 0, 0, 0, 0xC3};
+      const uintptr_t stub_address = reinterpret_cast<uintptr_t>(memory->stub);
+      std::array<uint8_t, 4> operand = {};
+      bool reachable = WriteRelative(&stub[3], stub_address + 3, reinterpret_cast<uintptr_t>(&memory->size));
+      reachable &= WriteRelative(&stub[13], stub_address + 13, getter);
+      reachable &= WriteRelative(operand.data(), exe + CALL_RVAS.front() + 1, stub_address);
+      reachable &= WriteRelative(operand.data(), exe + CALL_RVAS.back() + 1, stub_address);
+      if (!reachable)
+      {
+         VirtualFree(memory, 0, MEM_RELEASE);
+         return false;
+      }
+      System::PatchMemory(memory->stub, stub.data(), stub.size());
+      RetargetCalls(stub_address);
+      block = memory;
+      return true;
+   }
+
+   // At unload. The engine can't be called from there, so the targets keep their size until the game's next resolution change.
+   void Uninstall()
+   {
+      if (block)
+      {
+         block->size = nullptr;
+         RetargetCalls(Exe() + GETTER_RVA);
+         block = nullptr;
+      }
+   }
+
+   static uint8_t* GraphicsManager()
+   {
+      return *reinterpret_cast<uint8_t**>(Exe() + GRAPHICS_MANAGER_RVA);
+   }
+   static uint8_t* RenderTargetManager()
+   {
+      return *reinterpret_cast<uint8_t**>(Exe() + RENDER_TARGET_MANAGER_RVA);
+   }
+
+   // Where the engine's "Resize" looks its objects up, null until they are created
+   static uint8_t* Context()
+   {
+      uint8_t* const manager = GraphicsManager();
+      uint8_t** const contexts = (manager ? *reinterpret_cast<uint8_t***>(manager + 8) : nullptr);
+      return (contexts && RenderTargetManager()) ? *contexts : nullptr;
+   }
+
+   // The engine's object for a field (as its lookup, exe+0x11b3d50), null if there's none
+   static uint8_t* Entity(uint8_t* context, uint32_t field)
+   {
+      const int32_t id = *reinterpret_cast<const int32_t*>(RenderTargetManager() + field);
+      if (id >= 0)
+         return nullptr;
+      const uint8_t* const table = *reinterpret_cast<uint8_t**>(context + 0x30);
+      return (*reinterpret_cast<uint8_t** const*>(table + 8))[id & 0xffffff];
+   }
+
+   // The D3D11 texture of a texture field. Only call this after "Update" returned a size.
+   static ID3D11Resource* Texture(uint32_t field)
+   {
+      const uint8_t* const entity = Entity(Context(), field);
+      const uint8_t* const texture = (entity ? *reinterpret_cast<uint8_t* const*>(entity + 0x18) : nullptr);
+      return texture ? *reinterpret_cast<ID3D11Resource* const*>(texture + 0x28) : nullptr;
+   }
+
+   static void ResizeTargets(uint8_t* context, uint2 size)
+   {
+      using ResizeFunction = void (*)(uint8_t* entity, uint32_t width, uint32_t height);
+      using BindTextureFunction = void (*)(uint8_t* entity, uint8_t* context, uint32_t texture_id);
+      for (const Target& target : TARGETS)
+      {
+         if (uint8_t* const entity = Entity(context, target.field))
+         {
+            const auto resize = *reinterpret_cast<ResizeFunction*>(*reinterpret_cast<uint8_t**>(entity) + 0x80);
+            const uint32_t rounding = (target.round_up ? (1u << target.shift) - 1u : 0u);
+            resize(entity, (size.x + rounding) >> target.shift, (size.y + rounding) >> target.shift);
+         }
+      }
+      for (const auto& [surface, texture] : DEPTH_SURFACES)
+      {
+         if (uint8_t* const entity = Entity(context, surface))
+         {
+            const auto bind_texture = *reinterpret_cast<BindTextureFunction*>(*reinterpret_cast<uint8_t**>(entity) + 0x88);
+            bind_texture(entity, context, *reinterpret_cast<const uint32_t*>(RenderTargetManager() + texture));
+         }
+      }
+   }
+
+   // Sets the scene's targets to "scale" of the output from the next frame on, and again after the engine resized them itself. Returns
+   // their size, or zero while they are at the output size.
+   uint2 Update(float scale)
+   {
+      if (unsupported || (scale >= 1.f && !block))
+         return {};
+      uint8_t* const context = Context();
+      const float* const engine_size = (context ? *reinterpret_cast<const float**>(GraphicsManager() + 0x6f0) : nullptr);
+      const uint8_t* const surface = (engine_size ? Entity(context, SCENE_COLOR_SURFACE) : nullptr);
+      if (!surface)
+         return {};
+      const uint2 output = {uint32_t(engine_size[0]), uint32_t(engine_size[1])};
+      const uint2 current = {*reinterpret_cast<const uint32_t*>(surface + 0x20), *reinterpret_cast<const uint32_t*>(surface + 0x24)};
+      const bool expected = output.x != 0 && output.y != 0 && (current == output || current == applied);
+      if (!expected || (!block && !Install()))
+      {
+         unsupported = true;
+         if (block)
+         {
+            block->size = nullptr;
+         }
+         reshade::log::message(reshade::log::level::warning, std::format("[DSR] Render Scale is unavailable: another version of the game, or an unexpected scene size ({}x{} at {}x{})", current.x, current.y, output.x, output.y).c_str());
+         return {};
+      }
+      // Even, because the half size targets round down
+      const uint2 size = (scale < 1.f ? uint2{uint32_t(output.x * scale + 0.5f) & ~1u, uint32_t(output.y * scale + 0.5f) & ~1u} : output);
+      if (current != size)
+      {
+         ResizeTargets(context, size);
+         applied = size;
+#if DEVELOPMENT
+         reshade::log::message(reshade::log::level::info, std::format("[DSR] Scene size {}x{} -> {}x{} at {}x{}", current.x, current.y, size.x, size.y, output.x, output.y).c_str());
+#endif
+      }
+      const bool scaled = size != output;
+      block->render_size[0] = float(size.x);
+      block->render_size[1] = float(size.y);
+      block->size = (scaled ? block->render_size : nullptr);
+      return (scaled ? size : uint2{});
+   }
+};
+static SceneScale g_scene_scale;
+
 struct DarkSoulsRemasteredGameDeviceData final : public GameDeviceData
 {
    // SMAA's resources, guarded with Core's SMAA intermediates: the tonemap records on deferred contexts, one may release them idle
@@ -230,6 +466,29 @@ struct DarkSoulsRemasteredGameDeviceData final : public GameDeviceData
    };
    static_assert(std::atomic<ResolveBypass>::is_always_lock_free);
    std::atomic<ResolveBypass> resolve_bypass = ResolveBypass{};
+
+   // The size of the scene's targets this frame (the output's without a render scale). Written at present, read by the recording threads.
+   std::atomic<uint2> render_size = uint2{};
+   static_assert(std::atomic<uint2>::is_always_lock_free);
+   // The game's TAA mode. Menus and loading draw no scene and keep it, so the render scale only goes when a scene draws without the resolve.
+   bool scene_taa = false;
+   std::atomic<uint32_t> tonemap_frame = UINT32_MAX;
+   // With a render scale, our output size twins of the two scene colors that DoF and motion blur write again after the resolve (set at
+   // present), and of the scene depth they read (set at the split). See "DrawPostAtOutputSize". Used by the thread that records the post
+   // passes.
+   struct PostTarget
+   {
+      com_ptr<ID3D11Resource> game;
+      TextureViews twin;
+      bool written = false; // The twin was, this frame after the resolve
+   };
+   std::array<PostTarget, 2> post_targets;
+   PostTarget post_depth;
+   // Our copy of a post pass' $Globals with the screen size (c12) corrected, used by the same thread
+   com_ptr<ID3D11Buffer> post_globals;
+   uint2 post_output_size = {}; // The size of the resolve's targets, set at the split
+   // The context that records the post passes after the split with a render scale, 0 otherwise
+   std::atomic<uint64_t> post_context = 0;
 
    // The scene (D-8), captured at its draws on any deferred context and kept across frames (the textures persist); read by the post
    // start and the tonemap
@@ -303,7 +562,7 @@ struct DarkSoulsRemasteredGameDeviceData final : public GameDeviceData
    // SMAA ran on this frame's tonemap: FXAA becomes a copy
    std::atomic<bool> scene_antialiased = false;
 
-   // The frame whose resolve split its command list for the upscaler: SMAA and RCAS stand aside
+   // The frame whose resolve split its command list for the upscaler: SMAA stands aside
    std::atomic<uint32_t> sr_split_frame = UINT32_MAX;
    // Presents without SR and T2x, see "INPUTS_RELEASE_PRESENTS"
    uint32_t inactive_presents = 0;
@@ -318,9 +577,10 @@ struct DarkSoulsRemasteredGameDeviceData final : public GameDeviceData
    struct SRSplit
    {
       com_ptr<ID3D11CommandList> partial;
-      com_ptr<ID3D11CommandList> remainder; // Held so its address (the pending split's key) can't be reused
-      com_ptr<ID3D11Texture2D> scene_color; // The resolve's t0, the jittered scene
-      com_ptr<ID3D11Texture2D> output;      // "sr_output": the resolve's bypass reads it
+      com_ptr<ID3D11CommandList> remainder;        // Held so its address (the pending split's key) can't be reused
+      com_ptr<ID3D11ShaderResourceView> scene_srv; // The resolve's t0, the jittered scene
+      com_ptr<ID3D11Texture2D> scene_color;        // Its texture
+      TextureViews output;                         // "sr_output": the resolve's bypass reads it
       bool output_recreated = false;
       com_ptr<ID3D11Texture2D> motion_vectors;
       com_ptr<ID3D11Texture2D> device_depth;
@@ -335,8 +595,8 @@ struct DarkSoulsRemasteredGameDeviceData final : public GameDeviceData
    SRSplit split;                                           // The last split, likewise
    std::unordered_map<uint64_t, SRSplit> pending_splits;    // By the game's command list (the remainder), until executed
    std::vector<com_ptr<ID3D11Buffer>> no_overwrite_buffers; // Dynamic buffers the game appends to ("D3D11_MAP_WRITE_NO_OVERWRITE")
-   // The upscaler's output (R11G11B10, the scene's format and size). We keep our own because Core resets its "sr_output_color" at
-   // present, while this frame's post lists may still record.
+   // The upscaler's output (R11G11B10, the scene's format, at the output size). We keep our own because Core resets its
+   // "sr_output_color" at present, while this frame's post lists may still record.
    TextureViews sr_output;
 
    // On XeGTAO's last try: the game's SSAO chain is skipped while true
@@ -354,6 +614,11 @@ struct DarkSoulsRemasteredGameDeviceData final : public GameDeviceData
    std::atomic<uint32_t> hidden_ui_draws = 0;
    std::atomic<uint32_t> ssao_chain_runs = 0; // The game's SSAO linearize dispatches (it's on)
    std::atomic<uint32_t> gtao_runs = 0;
+   std::atomic<uint32_t> post_redirects = 0;  // See "DrawPostAtOutputSize"
+   std::atomic<uint32_t> post_size_fixes = 0; // Draws with "post_globals"
+   uint32_t last_frame_post_redirects = 0;
+   uint32_t last_frame_post_size_fixes = 0;
+   uint2 last_frame_render_size = {};
    uint32_t last_frame_ssao_chain_runs = 0;
    uint32_t last_frame_gtao_runs = 0;
    uint32_t last_frame_reactive_draws = 0;
@@ -556,7 +821,7 @@ class DarkSoulsRemastered final : public Game
       return true;
    }
 
-   // Scene draws (D-8): depth tested draws on the scene depth, an R24G8 texture at the render (output) resolution: the depth prepass,
+   // Scene draws (D-8): depth tested draws on the scene depth, an R24G8 texture at the render resolution: the depth prepass,
    // the forward pass, the object motion vectors. Not the shadow atlas or the smaller passes with their own depth. Captures the
    // scene's depth, color and object motion vectors. True for a scene draw.
    static bool OnSceneDraw(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, uint32_t pixel_shader_hash)
@@ -609,7 +874,7 @@ class DarkSoulsRemastered final : public Game
          {
             depth_texture->GetDesc(&depth_desc);
          }
-         if (depth_desc.Format != DXGI_FORMAT_R24G8_TYPELESS || depth_desc.SampleDesc.Count != 1 || depth_desc.Width != UINT(device_data.output_resolution.x) || depth_desc.Height != UINT(device_data.output_resolution.y))
+         if (depth_desc.Format != DXGI_FORMAT_R24G8_TYPELESS || depth_desc.SampleDesc.Count != 1 || uint2{depth_desc.Width, depth_desc.Height} != gd.render_size.load())
             return false;
       }
 
@@ -1042,15 +1307,16 @@ class DarkSoulsRemastered final : public Game
    static inline thread_local std::unordered_map<uint64_t, GlobalsCopy> resolve_globals_copies;
 
    // The upscaler's split (D-2) at the TAA resolve, right after the fill on the same deferred context: everything recorded so far becomes
-   // the partial command list, which runs before the upscaler (see "OnExecuteSecondaryCommandList"). "scene_color" is the resolve's t0,
-   // "globals" the CPU copy of its $Globals, "jitter" the one this frame used. Returns the upscaler's output for the resolve's bypass, null if
-   // the frame can't split (not deferred, the scene not the motion vectors' shape, no output): it runs without the upscaler.
-   static com_ptr<ID3D11ShaderResourceView> SplitForSR(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, ID3D11Resource* scene_color, const GlobalsCopy& globals, const std::array<float, 2>& jitter)
+   // the partial command list, which runs before the upscaler (see "OnExecuteSecondaryCommandList"). "scene_srv" is the resolve's t0,
+   // "globals" the CPU copy of its $Globals, "jitter" the one this frame used, "output_size" the size of its targets. Returns the
+   // upscaler's output for the resolve's bypass, null if the frame can't split (not deferred, the scene not the motion vectors' shape, no
+   // output): it runs without the upscaler.
+   static com_ptr<ID3D11ShaderResourceView> SplitForSR(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, ID3D11ShaderResourceView* scene_srv, const GlobalsCopy& globals, const std::array<float, 2>& jitter, uint2 output_size)
    {
       auto& gd = GetGameDeviceData(device_data);
-      if (native_device_context->GetType() != D3D11_DEVICE_CONTEXT_DEFERRED || !scene_color)
+      if (native_device_context->GetType() != D3D11_DEVICE_CONTEXT_DEFERRED)
          return nullptr;
-      DarkSoulsRemasteredGameDeviceData::SRSplit split = {.jitter = jitter};
+      DarkSoulsRemasteredGameDeviceData::SRSplit split = {.scene_srv = scene_srv, .jitter = jitter};
       {
          const std::unique_lock lock_scene(gd.scene_mutex);
          split.motion_vectors = gd.motion_vectors.texture;
@@ -1073,6 +1339,8 @@ class DarkSoulsRemastered final : public Game
          }
          split.camera = gd.sr_camera;
       }
+      com_ptr<ID3D11Resource> scene_color;
+      scene_srv->GetResource(&scene_color);
       scene_color->QueryInterface(&split.scene_color);
       if (!split.scene_color || !split.motion_vectors || !split.device_depth)
          return nullptr;
@@ -1087,10 +1355,10 @@ class DarkSoulsRemastered final : public Game
          const std::unique_lock lock(gd.split_mutex);
          // Held through the recreation, so a new texture can't take its address
          const com_ptr<ID3D11Texture2D> previous_output = gd.sr_output.texture;
-         if (!EnsureTextureViews(native_device, uint2{scene_desc.Width, scene_desc.Height}, scene_desc.Format, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, &gd.sr_output))
+         if (!EnsureTextureViews(native_device, output_size, scene_desc.Format, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET, &gd.sr_output))
             return nullptr;
-         split.output = gd.sr_output.texture;
-         split.output_recreated = split.output != previous_output;
+         split.output = gd.sr_output;
+         split.output_recreated = split.output.texture != previous_output;
          output_srv = gd.sr_output.srv;
       }
       if (FAILED(native_device_context->FinishCommandList(TRUE, &split.partial)))
@@ -1182,10 +1450,18 @@ class DarkSoulsRemastered final : public Game
             copy->second.mapped = std::exchange(*data, copy->second.bytes.data());
          }
       }
-      // "D3D11_MAP_WRITE_NO_OVERWRITE" and "D3D11_MAP_WRITE" (staging, filtered by the usage below) are reported as write only
-      if (access != reshade::api::map_access::write_only || !latch.sr_active)
+      if (!latch.sr_active)
          return;
+      // "D3D11_MAP_WRITE_NO_OVERWRITE" and "D3D11_MAP_WRITE" (staging, filtered by the usage) are reported as write only. The game's
+      // immediate draws (exe+0xcd1610) discard a pooled vertex and index buffer once, then append to it without checking the map: a new
+      // one has to be known from its discard, as its first append can come after the split and crash the game. Other buffers that are only
+      // discarded are left alone: the split would lose their contents.
       auto* const buffer = reinterpret_cast<ID3D11Buffer*>(resource.handle);
+      D3D11_BUFFER_DESC desc;
+      buffer->GetDesc(&desc);
+      constexpr UINT IMMEDIATE_DRAW_BIND_FLAGS = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER;
+      if (desc.Usage != D3D11_USAGE_DYNAMIC || (access == reshade::api::map_access::write_discard && desc.BindFlags != IMMEDIATE_DRAW_BIND_FLAGS))
+         return;
       const auto is_known = [&]
       {
          return std::ranges::find(gd.no_overwrite_buffers, buffer, [](const auto& known)
@@ -1197,18 +1473,14 @@ class DarkSoulsRemastered final : public Game
          if (is_known())
             return;
       }
-      D3D11_BUFFER_DESC desc;
-      buffer->GetDesc(&desc);
-      if (desc.Usage != D3D11_USAGE_DYNAMIC)
-         return;
       const std::unique_lock lock(gd.split_mutex);
       if (is_known())
          return;
-      // ponytail: cap as P5S; a released buffer stays referenced until the cap clears the list
-      if (gd.no_overwrite_buffers.size() >= 16)
-      {
-         gd.no_overwrite_buffers.clear();
-      }
+      // Drop the buffers the game released (ours is the last reference). Never the others: one of them may be in use before this split.
+      std::erase_if(gd.no_overwrite_buffers, [](const auto& known)
+         {
+            known->AddRef();
+            return known->Release() == 1; });
       gd.no_overwrite_buffers.emplace_back(buffer);
    }
 
@@ -1263,7 +1535,8 @@ class DarkSoulsRemastered final : public Game
          const std::shared_lock lock_scene(gd.scene_mutex);
          jitter = gd.written_jitter;
       }
-      const std::array<float, 2> jitter_ndc = {jitter[0] * 2.f / device_data.output_resolution.x, jitter[1] * -2.f / device_data.output_resolution.y};
+      const uint2 render_size = gd.render_size;
+      const std::array<float, 2> jitter_ndc = {jitter[0] * 2.f / render_size.x, jitter[1] * -2.f / render_size.y};
       const bool globals_copied = copy && copy->complete && copy->bytes.size() >= 76 * sizeof(float4);
       if (globals_copied)
       {
@@ -1304,9 +1577,35 @@ class DarkSoulsRemastered final : public Game
       com_ptr<ID3D11ShaderResourceView> sr_output_srv;
       if (bypass && filled && latch.sr_active && game_scene_srv)
       {
-         com_ptr<ID3D11Resource> scene_color;
-         game_scene_srv->GetResource(&scene_color);
-         sr_output_srv = SplitForSR(native_device, native_device_context, device_data, scene_color.get(), *copy, jitter);
+         com_ptr<ID3D11RenderTargetView> resolve_rtv;
+         native_device_context->OMGetRenderTargets(1, &resolve_rtv, nullptr);
+         const uint2 output_size = GetViewTextureSize(resolve_rtv.get());
+         sr_output_srv = SplitForSR(native_device, native_device_context, device_data, game_scene_srv.get(), *copy, jitter, output_size);
+         if (sr_output_srv && output_size != render_size)
+         {
+            gd.post_output_size = output_size;
+            for (auto& target : gd.post_targets)
+            {
+               target.written = false;
+            }
+            // The depth is point sampled, so it never blends across an edge (DLSS-Best-Practices POST-3)
+            auto& depth = gd.post_depth;
+            depth.written = false;
+            com_ptr<ID3D11ShaderResourceView> depth_srv;
+            {
+               const std::shared_lock lock_scene(gd.scene_mutex);
+               depth.game = gd.scene_depth;
+               depth_srv = gd.scene_depth_srv;
+            }
+            if (depth_srv && EnsureTextureViews(native_device, output_size, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, &depth.twin))
+            {
+               DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
+               graphics_state.Cache(native_device_context, device_data.uav_max_count);
+               depth.written = DrawScaled(native_device_context, device_data, device_data.sampler_state_point.get(), depth_srv.get(), depth.twin.rtv.get());
+               graphics_state.Restore(native_device_context);
+            }
+            gd.post_context = reinterpret_cast<uint64_t>(native_device_context);
+         }
       }
       // Without this frame's motion vectors or, under SR, its split: the vanilla resolve, on Luma's jitter
       if (!bypass || !filled || (latch.sr_active && !sr_output_srv))
@@ -1342,6 +1641,176 @@ class DarkSoulsRemastered final : public Game
       return DrawOrDispatchOverrideType::Replaced;
    }
 
+   // Stretches "source" over "target". Returns false if the shaders are missing. The caller saves the pipeline state and holds
+   // "s_mutex_shader_objects".
+   static bool DrawScaled(ID3D11DeviceContext* native_device_context, DeviceData& device_data, ID3D11SamplerState* sampler, ID3D11ShaderResourceView* source, ID3D11RenderTargetView* target)
+   {
+      auto* const scale_vs = FindShader(device_data.native_vertex_shaders, CompileTimeStringHash("Scale VS"));
+      auto* const scale_ps = FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("Scale PS"));
+      if (!scale_vs || !scale_ps)
+         return false;
+      const uint2 size = GetViewTextureSize(target);
+      DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), sampler, scale_vs, scale_ps, source, target, size.x, size.y);
+      return true;
+   }
+
+   // The motion blur's tiles after the split with a render scale. The game's dispatch and constants only cover the scene's size, ours cover
+   // the output's (see "Luma_DSR_MotionBlurTiles.hlsl"). Returns false, with nothing dispatched, if the shader is missing.
+   static bool DrawMotionBlurTiles(ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data)
+   {
+      const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+      auto* const tiles_cs = FindShader(device_data.native_compute_shaders, CompileTimeStringHash("DSR Motion Blur Tiles CS"));
+      if (!tiles_cs)
+         return false;
+      auto& gd = GetGameDeviceData(device_data);
+      const uint2 size = gd.post_output_size;
+      com_ptr<ID3D11ComputeShader> game_compute_shader;
+      native_device_context->CSGetShader(&game_compute_shader, nullptr, nullptr);
+      native_device_context->CSSetShader(tiles_cs, nullptr, 0);
+      SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::compute, LumaConstantBufferType::LumaData, size.x, size.y);
+      native_device_context->Dispatch((size.x + 63) / 64, (size.y + 63) / 64, 1);
+      native_device_context->CSSetShader(game_compute_shader.get(), nullptr, 0);
+#if DEVELOPMENT
+      gd.post_redirects++;
+#endif
+      return true;
+   }
+
+   // Draws a post pass after the split with a render scale. The scene colors and depth are swapped for our output size twins
+   // ("post_targets", "post_depth"), which are only read once written this frame, and the screen size in its $Globals is corrected to match.
+   // The game's state is restored after the draw. Returns false, with nothing drawn, if the pass needs none of this.
+   static bool DrawPostAtOutputSize(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, uint32_t pixel_shader_hash, const std::function<void()>& draw)
+   {
+      auto& gd = GetGameDeviceData(device_data);
+      const auto find_target = [&](ID3D11View* view) -> DarkSoulsRemasteredGameDeviceData::PostTarget*
+      {
+         if (!view)
+            return nullptr;
+         com_ptr<ID3D11Resource> resource;
+         view->GetResource(&resource);
+         for (auto& target : gd.post_targets)
+         {
+            if (target.game == resource)
+               return &target;
+         }
+         return (gd.post_depth.game == resource) ? &gd.post_depth : nullptr;
+      };
+      com_ptr<ID3D11RenderTargetView> game_rtv;
+      com_ptr<ID3D11DepthStencilView> game_dsv;
+      native_device_context->OMGetRenderTargets(1, &game_rtv, &game_dsv);
+      auto* output = find_target(game_rtv.get());
+      const uint2 output_size = gd.post_output_size;
+      if (output && !EnsureTextureViews(native_device, output_size, DXGI_FORMAT_R11G11B10_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, &output->twin))
+      {
+         output->written = false;
+         output = nullptr;
+      }
+      constexpr UINT SRV_COUNT = 8; // The post shaders read up to 6
+      com_ptr<ID3D11ShaderResourceView> game_srvs[SRV_COUNT];
+      native_device_context->PSGetShaderResources(0, SRV_COUNT, &game_srvs[0]);
+      ID3D11ShaderResourceView* restored_srvs[SRV_COUNT] = {};
+      ID3D11ShaderResourceView* srvs[SRV_COUNT] = {};
+      bool reads_twin = false;
+      for (UINT slot = 0; slot < SRV_COUNT; slot++)
+      {
+         restored_srvs[slot] = game_srvs[slot].get();
+         // The bloom's t2 is a half size copy of the scene depth, not the depth itself
+         const bool bloom_depth = pixel_shader_hash == BLOOM_BRIGHT_HASH && slot == 2;
+         const auto* const input = (bloom_depth ? &gd.post_depth : find_target(restored_srvs[slot]));
+         const bool redirected = input && input->written;
+         srvs[slot] = (redirected ? input->twin.srv.get() : restored_srvs[slot]);
+         reads_twin |= redirected;
+      }
+
+      // c12 is the size of the color these two sample, and the game's value is still the scene's when that color is at the output size. The
+      // DoF composite reads c12 too, but there the engine writes the output size.
+      com_ptr<ID3D11Buffer> game_globals;
+      UINT first_constant = 0;
+      UINT num_constants = 0;
+      bool globals_corrected = false;
+      com_ptr<ID3D11DeviceContext1> native_device_context_1;
+      if ((pixel_shader_hash == DOF_DOWNSAMPLE_HASH || pixel_shader_hash == MOTION_BLUR_HASH) && SUCCEEDED(native_device_context->QueryInterface(&native_device_context_1)))
+      {
+         constexpr size_t SCREEN_SIZE_OFFSET = 12 * sizeof(float4);
+         const uint2 size = GetViewTextureSize(srvs[pixel_shader_hash == MOTION_BLUR_HASH ? 1 : 0]);
+         const float4 screen_size = {float(size.x), float(size.y), 1.f / size.x, 1.f / size.y};
+         native_device_context_1->PSGetConstantBuffers1(0, 1, &game_globals, &first_constant, &num_constants);
+         const auto copy = resolve_globals_copies.find(reinterpret_cast<uint64_t>(game_globals.get()));
+         const bool copied = first_constant == 0 && copy != resolve_globals_copies.end() && copy->second.complete && copy->second.bytes.size() >= SCREEN_SIZE_OFFSET + sizeof(screen_size);
+         if (copied && size.x != 0 && std::memcmp(copy->second.bytes.data() + SCREEN_SIZE_OFFSET, &screen_size, sizeof(float2)) != 0)
+         {
+            const auto& bytes = copy->second.bytes;
+            D3D11_BUFFER_DESC desc = {};
+            if (gd.post_globals)
+            {
+               gd.post_globals->GetDesc(&desc);
+            }
+            if (desc.ByteWidth != bytes.size())
+            {
+               gd.post_globals.reset();
+               desc = CD3D11_BUFFER_DESC(UINT(bytes.size()), D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE);
+               native_device->CreateBuffer(&desc, nullptr, &gd.post_globals);
+            }
+            if (D3D11_MAPPED_SUBRESOURCE mapped; gd.post_globals && SUCCEEDED(native_device_context->Map(gd.post_globals.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+            {
+               std::memcpy(mapped.pData, bytes.data(), bytes.size());
+               std::memcpy(static_cast<uint8_t*>(mapped.pData) + SCREEN_SIZE_OFFSET, &screen_size, sizeof(screen_size));
+               native_device_context->Unmap(gd.post_globals.get(), 0);
+               globals_corrected = true;
+            }
+         }
+      }
+      if (!output && !reads_twin && !globals_corrected)
+         return false;
+
+      D3D11_VIEWPORT game_viewport = {};
+      D3D11_RECT game_scissor = {};
+      UINT viewport_count = 1;
+      UINT scissor_count = 1;
+      if (output)
+      {
+         native_device_context->RSGetViewports(&viewport_count, &game_viewport);
+         native_device_context->RSGetScissorRects(&scissor_count, &game_scissor);
+         ID3D11RenderTargetView* const rtv = output->twin.rtv.get();
+         const CD3D11_VIEWPORT viewport(0.f, 0.f, float(output_size.x), float(output_size.y));
+         const CD3D11_RECT scissor(0, 0, LONG(output_size.x), LONG(output_size.y));
+         // The game's depth is at the render size, so it can't be bound with this target
+         native_device_context->OMSetRenderTargets(1, &rtv, nullptr);
+         native_device_context->RSSetViewports(1, &viewport);
+         native_device_context->RSSetScissorRects(1, &scissor);
+      }
+      native_device_context->PSSetShaderResources(0, SRV_COUNT, srvs);
+      if (globals_corrected)
+      {
+         ID3D11Buffer* const globals = gd.post_globals.get();
+         native_device_context->PSSetConstantBuffers(0, 1, &globals);
+      }
+      // Returning Replaced skips Core's per-pass SetLumaConstantBuffers
+      SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaSettings);
+      draw();
+      if (output)
+      {
+         ID3D11RenderTargetView* const rtv = game_rtv.get();
+         native_device_context->OMSetRenderTargets(1, &rtv, game_dsv.get());
+         native_device_context->RSSetViewports(viewport_count, &game_viewport);
+         native_device_context->RSSetScissorRects(scissor_count, &game_scissor);
+         output->written = true;
+      }
+      native_device_context->PSSetShaderResources(0, SRV_COUNT, restored_srvs);
+      if (globals_corrected)
+      {
+         ID3D11Buffer* const globals = game_globals.get();
+         native_device_context_1->PSSetConstantBuffers1(0, 1, &globals, &first_constant, &num_constants);
+#if DEVELOPMENT
+         gd.post_size_fixes++;
+#endif
+      }
+#if DEVELOPMENT
+      gd.post_redirects++;
+#endif
+      return true;
+   }
+
    // For the game's "FinishCommandList" (command list, then deferred context) and "ExecuteCommandList" (immediate context, then command
    // list, before it runs). A list finished after a split is the post list's remainder: on its execution the split's first part runs,
    // then the upscaler writes the output the resolve's bypass reads, the current scene where it didn't draw.
@@ -1366,6 +1835,7 @@ class DarkSoulsRemastered final : public Game
             gd.pending_splits[reinterpret_cast<uint64_t>(finished.get())] = std::move(gd.split);
             gd.split = {};
             gd.split_context = 0;
+            gd.post_context = 0;
          }
          return;
       }
@@ -1388,28 +1858,28 @@ class DarkSoulsRemastered final : public Game
       // Always, even if the upscaler went away meanwhile: it starts the game's frame
       native_device_context->ExecuteCommandList(split.partial.get(), FALSE);
 
+      const uint2 render_size = GetViewTextureSize(split.scene_srv.get());
+      const uint2 output_size = GetViewTextureSize(split.output.srv.get());
       // NGX and FSR run on the immediate context only (the game could execute the remainder into another command list)
       bool drawn = false;
       if (native_device_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE && gd.frame_latch.load().sr_active)
       {
-         D3D11_TEXTURE2D_DESC scene_desc;
-         split.scene_color->GetDesc(&scene_desc);
          const SRDrawLock sr = LockSRForDraw(*device_data);
          if (sr.implementation)
          {
             const SR::SettingsData settings_data = {
-               .output_width = scene_desc.Width,
-               .output_height = scene_desc.Height,
-               .render_width = scene_desc.Width,
-               .render_height = scene_desc.Height,
+               .output_width = output_size.x,
+               .output_height = output_size.y,
+               .render_width = render_size.x,
+               .render_height = render_size.y,
                // The linear scene (R11G11B10), before the game's exposure (in the tonemap)
                .hdr = true,
                .inverted_depth = false,
                // The game's object motion vectors carry no jitter (P-3); the fill de-jitters the camera's
                .mvs_jittered = false,
                // The motion vectors are UV deltas, previous minus current
-               .mvs_x_scale = float(scene_desc.Width),
-               .mvs_y_scale = float(scene_desc.Height),
+               .mvs_x_scale = float(render_size.x),
+               .mvs_y_scale = float(render_size.y),
                .auto_exposure = sr.type != SR::Type::FSR,
                .render_preset = dlss_render_preset,
             };
@@ -1417,7 +1887,7 @@ class DarkSoulsRemastered final : public Game
             const SR::SuperResolutionImpl::DrawData draw_data = {
                .reset = device_data->force_reset_sr || split.output_recreated,
                .output_recreated = split.output_recreated,
-               .output_color = split.output.get(),
+               .output_color = split.output.texture.get(),
                .source_color = split.scene_color.get(),
                .motion_vectors = split.motion_vectors.get(),
                .depth_buffer = split.device_depth.get(),
@@ -1426,8 +1896,8 @@ class DarkSoulsRemastered final : public Game
                // Null without the masks; FSR and Luma TAA read them (FMSK-2)
                .bias_mask = split.reactive_mask.get(),
                .transparency_alpha = split.transparency_mask.get(),
-               .render_width = scene_desc.Width,
-               .render_height = scene_desc.Height,
+               .render_width = render_size.x,
+               .render_height = render_size.y,
                // As applied (pixels, +y down)
                .jitter_x = split.jitter[0],
                .jitter_y = split.jitter[1],
@@ -1447,17 +1917,158 @@ class DarkSoulsRemastered final : public Game
       // The bypass then shows the current frame, never a stale or black output
       if (!drawn)
       {
-         native_device_context->CopyResource(split.output.get(), split.scene_color.get());
+         if (render_size == output_size)
+         {
+            native_device_context->CopyResource(split.output.texture.get(), split.scene_color.get());
+         }
+         else
+         {
+            const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+            DrawScaled(native_device_context.get(), *device_data, device_data->sampler_state_linear.get(), split.scene_srv.get(), split.output.rtv.get());
+         }
       }
       compute_state.Restore(native_device_context.get());
       graphics_state.Restore(native_device_context.get());
    }
+
+#if DEVELOPMENT
+   // A crash on a mode change: the game's resize (0x140cd4cb0) checks neither "ResizeBuffers" nor "GetBuffer" and dereferences a null back
+   // buffer. These hooks on the real DXGI swap chain (under ReShade's proxy) log both HRESULTs and the mode changes around them, to
+   // ReShade.log and to "%TEMP%\luma-dsr-swapchain.log", which the next launch doesn't overwrite.
+   static inline MinHook::HookedFunction<HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT)> s_present;
+   static inline MinHook::HookedFunction<HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, REFIID, void**)> s_get_buffer;
+   static inline MinHook::HookedFunction<HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, BOOL, IDXGIOutput*)> s_set_fullscreen_state;
+   static inline MinHook::HookedFunction<HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT)> s_resize_buffers;
+   static inline MinHook::HookedFunction<HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, const DXGI_MODE_DESC*)> s_resize_target;
+   // "GetBuffer" runs often: only the calls right after a resize are logged, plus every failure
+   static inline std::atomic<int> s_get_buffer_logs_left = 0;
+
+   static void LogSwapchainCall(IDXGISwapChain* swapchain, HRESULT hr, const std::string& call, void* caller)
+   {
+      std::string line = std::format("[DSR swapchain] {} -> 0x{:08X}, swap chain {}, thread {}, caller {}", call, uint32_t(hr), static_cast<void*>(swapchain), GetCurrentThreadId(), caller);
+      HMODULE caller_module = nullptr;
+      char module_path[MAX_PATH] = {};
+      if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCSTR>(caller), &caller_module) && GetModuleFileNameA(caller_module, module_path, MAX_PATH))
+      {
+         line += std::format(" ({}+0x{:X})", std::filesystem::path(module_path).filename().string(), static_cast<const char*>(caller) - reinterpret_cast<const char*>(caller_module));
+      }
+      if (FAILED(hr))
+      {
+         com_ptr<ID3D11Device> device;
+         if (SUCCEEDED(swapchain->GetDevice(IID_PPV_ARGS(&device))))
+         {
+            line += std::format(", device removed reason 0x{:08X}", uint32_t(device->GetDeviceRemovedReason()));
+         }
+      }
+      reshade::log::message(FAILED(hr) ? reshade::log::level::error : reshade::log::level::info, line.c_str());
+
+      static std::mutex file_mutex;
+      const std::scoped_lock lock(file_mutex);
+      SYSTEMTIME time;
+      GetLocalTime(&time);
+      std::ofstream(std::filesystem::temp_directory_path() / "luma-dsr-swapchain.log", std::ios::app)
+         << std::format("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} pid {} ", time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond, time.wMilliseconds, GetCurrentProcessId()) << line << '\n';
+   }
+
+   static HRESULT STDMETHODCALLTYPE HookedGetBuffer(IDXGISwapChain* swapchain, UINT buffer, REFIID riid, void** surface)
+   {
+      const HRESULT hr = s_get_buffer.original(swapchain, buffer, riid, surface);
+      const bool null_surface = surface && !*surface;
+      if (FAILED(hr) || null_surface || s_get_buffer_logs_left.fetch_sub(1) > 0)
+      {
+         LogSwapchainCall(swapchain, hr, std::format("GetBuffer({}){}", buffer, null_surface ? " NULL SURFACE" : ""), _ReturnAddress());
+      }
+      return hr;
+   }
+
+   static HRESULT STDMETHODCALLTYPE HookedSetFullscreenState(IDXGISwapChain* swapchain, BOOL fullscreen, IDXGIOutput* target)
+   {
+      const HRESULT hr = s_set_fullscreen_state.original(swapchain, fullscreen, target);
+      LogSwapchainCall(swapchain, hr, std::format("SetFullscreenState({})", fullscreen), _ReturnAddress());
+      return hr;
+   }
+
+   // Only failures: a removed device makes the game take its mode change path
+   static HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swapchain, UINT sync_interval, UINT flags)
+   {
+      const HRESULT hr = s_present.original(swapchain, sync_interval, flags);
+      if (FAILED(hr))
+      {
+         LogSwapchainCall(swapchain, hr, std::format("Present({}, 0x{:X})", sync_interval, flags), _ReturnAddress());
+      }
+      return hr;
+   }
+
+   // The window's state and the exe's frames on the stack: why the game's mode change (0x1401b8820, which compares the requested size with
+   // the client rect in windowed modes) ran
+   static HRESULT STDMETHODCALLTYPE HookedResizeBuffers(IDXGISwapChain* swapchain, UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags)
+   {
+      std::string call = std::format("ResizeBuffers({}, {}x{}, format {}, flags 0x{:X})", count, width, height, uint32_t(format), flags);
+      DXGI_SWAP_CHAIN_DESC desc = {};
+      RECT client = {};
+      if (SUCCEEDED(swapchain->GetDesc(&desc)) && GetClientRect(desc.OutputWindow, &client))
+      {
+         call += std::format(", before {}x{}, client {}x{}, iconic {}, foreground {}", desc.BufferDesc.Width, desc.BufferDesc.Height, client.right - client.left, client.bottom - client.top,
+            IsIconic(desc.OutputWindow) != FALSE, GetForegroundWindow() == desc.OutputWindow);
+      }
+      void* frames[32];
+      const USHORT frame_count = RtlCaptureStackBackTrace(0, uint16_t(std::size(frames)), frames, nullptr);
+      const uintptr_t exe = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+      const auto* const nt_headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(exe + reinterpret_cast<const IMAGE_DOS_HEADER*>(exe)->e_lfanew);
+      call += ", exe frames";
+      for (USHORT i = 0; i < frame_count; i++)
+      {
+         const uintptr_t frame = reinterpret_cast<uintptr_t>(frames[i]);
+         if (frame >= exe && frame < exe + nt_headers->OptionalHeader.SizeOfImage)
+            call += std::format(" 0x{:X}", frame - exe);
+      }
+
+      const HRESULT hr = s_resize_buffers.original(swapchain, count, width, height, format, flags);
+      LogSwapchainCall(swapchain, hr, call, _ReturnAddress());
+      s_get_buffer_logs_left = 4;
+      return hr;
+   }
+
+   static HRESULT STDMETHODCALLTYPE HookedResizeTarget(IDXGISwapChain* swapchain, const DXGI_MODE_DESC* mode)
+   {
+      const HRESULT hr = s_resize_target.original(swapchain, mode);
+      LogSwapchainCall(swapchain, hr, mode ? std::format("ResizeTarget({}x{} @ {}/{})", mode->Width, mode->Height, mode->RefreshRate.Numerator, mode->RefreshRate.Denominator) : std::string("ResizeTarget(null)"), _ReturnAddress());
+      return hr;
+   }
+
+   // Every DXGI swap chain shares one vtable: hooked once, on the first
+   static void OnInitSwapchainHookDxgi(reshade::api::swapchain* swapchain, bool resize)
+   {
+      if (s_resize_buffers.target)
+         return;
+      void** vtable = *reinterpret_cast<void***>(swapchain->get_native());
+      // IDXGISwapChain: Present 8, GetBuffer 9, SetFullscreenState 10, ResizeBuffers 13, ResizeTarget 14
+      const bool hooked = MinHook::Attach(&s_present, vtable[8], &HookedPresent) && MinHook::Attach(&s_get_buffer, vtable[9], &HookedGetBuffer) && MinHook::Attach(&s_set_fullscreen_state, vtable[10], &HookedSetFullscreenState) &&
+                          MinHook::Attach(&s_resize_buffers, vtable[13], &HookedResizeBuffers) && MinHook::Attach(&s_resize_target, vtable[14], &HookedResizeTarget);
+      reshade::log::message(hooked ? reshade::log::level::info : reshade::log::level::error, hooked ? "[DSR swapchain] DXGI hooks installed" : "[DSR swapchain] DXGI hooks failed");
+   }
+#endif
 
 public:
    // ReShade events of the split, of the resolve's $Globals copy and of FSR's masks (every game blend state max blends "REACTIVE_SLOT",
    // see "DrawWithReactiveMask"), once per dll load (DllMain): "OnInit" can run twice, and a duplicate callback would run twice
    static void SetEvents(bool enable)
    {
+#if DEVELOPMENT
+      if (enable)
+      {
+         reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchainHookDxgi);
+      }
+      else
+      {
+         reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchainHookDxgi);
+         MinHook::Detach(&s_resize_target);
+         MinHook::Detach(&s_resize_buffers);
+         MinHook::Detach(&s_set_fullscreen_state);
+         MinHook::Detach(&s_get_buffer);
+         MinHook::Detach(&s_present);
+      }
+#endif
       if (enable)
       {
          reshade::register_event<reshade::addon_event::map_buffer_region>(OnMapBufferRegion);
@@ -1510,6 +2121,8 @@ public:
       // The TAA resolve's stand-in under SR and T2x (see "DrawTAAResolve")
       native_shaders_definitions.emplace(CompileTimeStringHash("DSR Resolve Bypass PS"),
          ShaderDefinition{.file_name = "Luma_DSR_ResolveBypass", .type = reshade::api::pipeline_subobject_type::pixel_shader});
+      native_shaders_definitions.emplace(CompileTimeStringHash("DSR Motion Blur Tiles CS"),
+         ShaderDefinition{.file_name = "Luma_DSR_MotionBlurTiles", .type = reshade::api::pipeline_subobject_type::compute_shader});
       // XeGTAO in place of the game's SSAO (see "RunXeGTAO")
       native_shaders_definitions.emplace(GTAO_PREFILTER_SHADER_HASH, ShaderDefinition{"Luma_DSR_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "prefilter_depths16x16_cs"});
       native_shaders_definitions.emplace(GTAO_MAIN_SHADER_HASH, ShaderDefinition{"Luma_DSR_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "main_pass_cs"});
@@ -1522,7 +2135,7 @@ public:
       Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"smaa_predication", &g_smaa_predication}, {"hide_ui", &g_hide_ui},
          {"sr_reactive_enable", &g_sr_reactive_enable}, {"gtao_enable", &g_gtao_enable}, { "gtvbao_enable",
             &g_gtvbao_enable }});
-      Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f},
+      Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"render_scale", &g_render_scale, MIN_RENDER_SCALE, 1.f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f},
          {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtvbao_final_value_power", &g_gtvbao_final_value_power, 0.3f, 4.5f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f},
          {"dof_strength", &cb_luma_global_settings.GameSettings.DoFStrength, 0.f, 2.f}, {"film_grain_intensity", &cb_luma_global_settings.GameSettings.FilmGrainIntensity, 0.f, 1.f}});
       Mcp::RegisterInts({{"smaa_debug_view", &g_smaa_debug_view, 0, 2}, {"mv_debug", &g_mv_source, 0, 3}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
@@ -1533,9 +2146,11 @@ public:
          MCP_GAME_TEXTURE("smaa.t2x_frame1", t2x_frames.textures[1]),
          // "gtao.output" is the game's AO texture, which XeGTAO's last denoiser writes
          MCP_GAME_TEXTURE("gtao.depth_mips", gtao.scratch.depth_mips_srv), MCP_GAME_TEXTURE("gtao.working_0", gtao.scratch.working_srvs[0]), MCP_GAME_TEXTURE("gtao.working_1", gtao.scratch.working_srvs[1]),
-         MCP_GAME_TEXTURE("gtao.output", gtao.output_uav), MCP_GAME_TEXTURE("sr.output", sr_output.texture)});
+         MCP_GAME_TEXTURE("gtao.output", gtao.output_uav), MCP_GAME_TEXTURE("sr.output", sr_output.texture),
+         MCP_GAME_TEXTURE("post.target_0", post_targets[0].twin.texture), MCP_GAME_TEXTURE("post.target_1", post_targets[1].twin.texture),
+         MCP_GAME_TEXTURE("post.depth", post_depth.twin.texture)});
 #endif
-      sr_game_tooltip = "DLAA only (no upscaling). Needs Anti-Aliasing set to TAA in the game's options, which it replaces.\n";
+      sr_game_tooltip = "Needs Anti-Aliasing set to TAA in the game's options, which it replaces.\n";
 
       // The canvas stays in gamma space: the UI blends onto it after the tonemap. The tonemap pre-scales by Game/UI paper white
       // (UI_DRAW_TYPE 2), composition encodes scRGB.
@@ -1576,7 +2191,7 @@ public:
       auto& gd = GetGameDeviceData(device_data);
       Mcp::RegisterCounters({{"smaa", &gd.last_frame_smaa_runs}, {"smaa_predicated", &gd.last_frame_smaa_predicated_runs}, {"mv_fills", &gd.last_frame_mv_fills},
                                {"t2x_resolves", &gd.last_frame_t2x_resolves}, {"sr_cuts", &gd.last_frame_sr_cuts}, {"sr_draws", &gd.last_frame_sr_draws},
-                               {"reactive_draws", &gd.last_frame_reactive_draws}, {"hidden_ui_draws", &gd.last_frame_hidden_ui_draws}, {"ssao.chain_ran", &gd.last_frame_ssao_chain_runs}, {"gtao.ran", &gd.last_frame_gtao_runs}, { "game_taa",
+                               {"reactive_draws", &gd.last_frame_reactive_draws}, {"hidden_ui_draws", &gd.last_frame_hidden_ui_draws}, {"ssao.chain_ran", &gd.last_frame_ssao_chain_runs}, {"gtao.ran", &gd.last_frame_gtao_runs}, {"post_redirects", &gd.last_frame_post_redirects}, {"post_size_fixes", &gd.last_frame_post_size_fixes}, {"render_width", &gd.last_frame_render_size.x}, {"render_height", &gd.last_frame_render_size.y}, { "game_taa",
                                   &gd.last_frame_game_taa }},
          &device_data);
 #endif
@@ -1632,8 +2247,28 @@ public:
       }
       const DarkSoulsRemasteredGameDeviceData::FrameLatch latch = {.game_taa = game_taa, .sr_active = sr_active, .t2x_active = t2x_active};
       const bool t2x_was_active = gd.frame_latch.exchange(latch).t2x_active;
-      // The mip bias of the upscalers at scale 1 (-1) while one runs, 0 under T2x (SMAA-T2X-7) and the game's TAA
-      SetTextureMipLodBias(nullptr, device_data, (sr_active ? SR::GetMipLODBias(device_data.sr_type, device_data.output_resolution.y, device_data.output_resolution.y) : 0.f));
+      // The render scale applies from the next frame on, while an upscaler is picked in the game's TAA mode
+      gd.scene_taa = game_taa || (gd.scene_taa && gd.tonemap_frame != frame_index);
+      const bool scalable = sr_selected && gd.scene_taa && g_jitter_table.table;
+      const uint2 scaled_size = g_scene_scale.Update(scalable ? g_render_scale : 1.f);
+      const bool scaled = scaled_size != uint2{};
+      const uint2 output_size = {uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y)};
+      const uint2 render_size = (scaled ? scaled_size : output_size);
+      gd.render_size = render_size;
+      gd.post_context = 0;
+      if (scaled)
+      {
+         gd.post_targets[0].game = SceneScale::Texture(SceneScale::SCENE_COLOR);
+         gd.post_targets[1].game = SceneScale::Texture(SceneScale::SECOND_COLOR);
+      }
+      else
+      {
+         gd.post_targets = {};
+         gd.post_depth = {};
+         gd.post_globals.reset();
+      }
+      // The upscalers' mip bias while one runs (-1 at scale 1), 0 under T2x (SMAA-T2X-7) and the game's TAA
+      SetTextureMipLodBias(nullptr, device_data, (sr_active ? SR::GetMipLODBias(device_data.sr_type, float(render_size.y), float(output_size.y)) : 0.f));
       if (t2x_was_active && !t2x_active)
       {
          const std::unique_lock lock_smaa(gd.smaa_mutex);
@@ -1686,6 +2321,9 @@ public:
       gd.last_frame_game_taa = (latch.game_taa ? 1 : 0);
       gd.last_frame_ssao_chain_runs = gd.ssao_chain_runs.exchange(0);
       gd.last_frame_gtao_runs = gd.gtao_runs.exchange(0);
+      gd.last_frame_post_redirects = gd.post_redirects.exchange(0);
+      gd.last_frame_post_size_fixes = gd.post_size_fixes.exchange(0);
+      gd.last_frame_render_size = render_size;
 
       com_ptr<ID3D11Texture2D> motion_vectors;
       com_ptr<ID3D11Texture2D> reactive_mask;
@@ -1703,11 +2341,17 @@ public:
    DrawOrDispatchOverrideType OnDrawOrDispatch(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
    {
       auto& gd = GetGameDeviceData(device_data);
-      // The game's SSAO chain (see "SSAO_LINEARIZE_HASH"), on its deferred context: XeGTAO captures its inputs at the linearize and the AO
-      // passes, runs at the final upsample, and skips the chain while its last try worked. A failed try runs the whole chain next frame.
       if ((stages & reshade::api::shader_stage::compute) != 0)
       {
          const uint32_t compute_shader_hash = uint32_t(original_shader_hashes.compute_shaders[0]);
+         if (compute_shader_hash == MOTION_BLUR_TILES_HASH && gd.post_context == reinterpret_cast<uint64_t>(native_device_context) && DrawMotionBlurTiles(native_device_context, cmd_list_data, device_data))
+         {
+            updated_cbuffers = true;
+            return DrawOrDispatchOverrideType::Replaced;
+         }
+         // The game's SSAO chain (see "SSAO_LINEARIZE_HASH"), on its deferred context: XeGTAO captures its inputs at the linearize and the
+         // AO passes, runs at the final upsample, and skips the chain while its last try worked. A failed try runs the whole chain next
+         // frame.
          const bool linearize = compute_shader_hash == SSAO_LINEARIZE_HASH;
          const bool render = compute_shader_hash == SSAO_RENDER_HASH;
          if (!linearize && !render && compute_shader_hash != SSAO_BLUR_UPSAMPLE_HASH && compute_shader_hash != SSAO_FINAL_UPSAMPLE_HASH)
@@ -1844,6 +2488,7 @@ public:
           DrawWithReactiveMask(native_device, native_device_context, cmd_list_data, device_data, pixel_shader_hash, *original_draw_dispatch_func))
          return DrawOrDispatchOverrideType::Replaced;
       const uint32_t frame_index = cb_luma_global_settings.FrameIndex;
+      const bool scaled_post = can_redraw && gd.post_context == reinterpret_cast<uint64_t>(native_device_context);
 
       // The post start (D-5): the first of these in the frame, whichever the game's AA mode
       if (const bool taa_resolve = (pixel_shader_hash == TAA_RESOLVE_HASH); taa_resolve || pixel_shader_hash == DOF_DOWNSAMPLE_HASH || pixel_shader_hash == MOTION_VECTOR_BUILDER_HASH)
@@ -1859,13 +2504,13 @@ public:
          }
          if (taa_resolve && gd.game_taa_frame.exchange(frame_index) != frame_index)
             return DrawTAAResolve(native_device, native_device_context, cmd_list_data, device_data, updated_cbuffers, original_draw_dispatch_func);
-         return DrawOrDispatchOverrideType::None;
       }
 
       // The tonemap: run it, then SMAA or RCAS on its target. Before any "is_custom_pass" gate: the replaced tonemap is a custom pass. Any context
       // (the game records it on a deferred one).
       if (shader_hashes_Tonemap.Contains(pixel_shader_hash, reshade::api::shader_stage::pixel))
       {
+         gd.tonemap_frame = frame_index;
          // The chain's idle release runs here rather than at present, as the chain records on deferred contexts
          {
             const std::unique_lock lock_smaa(gd.smaa_mutex);
@@ -1897,32 +2542,39 @@ public:
          const bool smaa = g_smaa_enable && !sr_antialiased && (gd.game_taa_frame != frame_index || bypassed);
          const int t2x_phase = ((smaa && bypassed) ? resolve_bypass.t2x_phase : -1);
          // RCAS without SMAA follows the frame's last anti-aliasing pass: FXAA's draw where it ran the frame before (see "FXAA_HASH"),
-         // else this one (the game's TAA and Off modes)
-         const bool rcas_alone = !smaa && !sr_antialiased && g_rcas_sharpness > 0.f && gd.fxaa_frame != frame_index - 1;
+         // else this one (the upscaler, the game's TAA and Off modes)
+         const bool rcas_alone = !smaa && g_rcas_sharpness > 0.f && gd.fxaa_frame != frame_index - 1;
          const bool redraw = (smaa || rcas_alone) && can_redraw;
-         bool antialiased = false;
+         com_ptr<ID3D11RenderTargetView> rtv;
          if (redraw)
          {
-            com_ptr<ID3D11RenderTargetView> rtv;
             native_device_context->OMGetRenderTargets(1, &rtv, nullptr);
+         }
+         bool drawn = scaled_post && DrawPostAtOutputSize(native_device, native_device_context, cmd_list_data, device_data, pixel_shader_hash, *original_draw_dispatch_func);
+         if (!drawn && redraw)
+         {
             // Returning Replaced skips Core's per-pass SetLumaConstantBuffers: upload them here or the draw reads last frame's values
             SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaSettings);
-            updated_cbuffers = true;
             (*original_draw_dispatch_func)();
-            if (rtv)
-            {
-               // One state save and restore around the whole chain (its passes bind their own); the compute state for the predication
-               DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
-               DrawStateStack<DrawStateStackType::Compute> compute_state;
-               graphics_state.Cache(native_device_context, device_data.uav_max_count);
-               compute_state.Cache(native_device_context, device_data.uav_max_count);
-               antialiased = RunPostTonemapAA(native_device, native_device_context, cmd_list_data, device_data, rtv.get(), smaa, t2x_phase);
-               compute_state.Restore(native_device_context);
-               graphics_state.Restore(native_device_context);
-            }
+            drawn = true;
+         }
+         bool antialiased = false;
+         if (rtv)
+         {
+            // One state save and restore around the whole chain (its passes bind their own); the compute state for the predication
+            DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
+            DrawStateStack<DrawStateStackType::Compute> compute_state;
+            graphics_state.Cache(native_device_context, device_data.uav_max_count);
+            compute_state.Cache(native_device_context, device_data.uav_max_count);
+            antialiased = RunPostTonemapAA(native_device, native_device_context, cmd_list_data, device_data, rtv.get(), smaa, t2x_phase);
+            compute_state.Restore(native_device_context);
+            graphics_state.Restore(native_device_context);
          }
          gd.scene_antialiased = antialiased;
-         return (redraw ? DrawOrDispatchOverrideType::Replaced : DrawOrDispatchOverrideType::None);
+         if (!drawn)
+            return DrawOrDispatchOverrideType::None;
+         updated_cbuffers = true;
+         return DrawOrDispatchOverrideType::Replaced;
       }
 
       if (pixel_shader_hash == FXAA_HASH)
@@ -1973,11 +2625,18 @@ public:
          }
       }
 
+      if (scaled_post && DrawPostAtOutputSize(native_device, native_device_context, cmd_list_data, device_data, pixel_shader_hash, *original_draw_dispatch_func))
+      {
+         updated_cbuffers = true;
+         return DrawOrDispatchOverrideType::Replaced;
+      }
       return DrawOrDispatchOverrideType::None;
    }
 
    void LoadConfigs() override
    {
+      reshade::get_config_value(nullptr, NAME, "RenderScale", g_render_scale);
+      g_render_scale = std::clamp(g_render_scale, MIN_RENDER_SCALE, 1.f);
       reshade::get_config_value(nullptr, NAME, "SMAAEnable", g_smaa_enable);
       reshade::get_config_value(nullptr, NAME, "SMAAT2x", g_smaa_t2x);
       reshade::get_config_value(nullptr, NAME, "RCASSharpness", g_rcas_sharpness);
@@ -2010,17 +2669,18 @@ public:
       const bool sr_active = latch.sr_active;
       if (device_data.has_drawn_main_post_processing_previous && !latch.game_taa && (device_data.sr_type != SR::Type::None || (g_smaa_enable && g_smaa_t2x)))
       {
-         ImGui::TextColored(ImVec4(1.f, 0.8f, 0.f, 1.f), "Anti-Aliasing is set to FXAA or Off in the game's options: DLAA, FSR, XeSS, Luma TAA and SMAA T2x need it set to TAA.");
+         ImGui::TextColored(ImVec4(1.f, 0.8f, 0.f, 1.f), "Anti-Aliasing is set to FXAA or Off in the game's options: DLSS, FSR, XeSS, Luma TAA and SMAA T2x need it set to TAA.");
       }
+      ImGui::BeginDisabled(device_data.sr_type == SR::Type::None || g_scene_scale.unsupported);
+      DrawRenderScaleSlider(&g_render_scale, MIN_RENDER_SCALE, "The resolution the game renders at, upscaled by DLSS/FSR/XeSS or Luma TAA.\nBelow 100%, only play offline: it changes the running game's code, which its online cheat detection may flag.\nBefore going online, set it back to 100% and restart the game.\nNeeds the Steam version of the game (1.03.1).");
+      ImGui::EndDisabled();
       ImGui::BeginDisabled(sr_active);
-      DrawSettingCheckbox("SMAA Enable", "SMAAEnable", &g_smaa_enable, true, "Replaces the game's FXAA with SMAA (Anti-Aliasing set to FXAA or Off in the game's options; the game's TAA is kept unless SMAA T2x is on). Not used with DLSS/FSR/XeSS or Luma TAA.", sr_active);
+      DrawSettingCheckbox("SMAA Enable", "SMAAEnable", &g_smaa_enable, true, "Replaces the game's FXAA with SMAA (requires Anti-Aliasing set to FXAA or Off in the game's options; the game's TAA is kept unless SMAA T2x is on; not used with DLSS/FSR/XeSS or Luma TAA).", sr_active);
       ImGui::EndDisabled();
       ImGui::BeginDisabled(!g_smaa_enable || sr_active);
       DrawSettingCheckbox("SMAA T2x", "SMAAT2x", &g_smaa_t2x, false, "Smoother edges and less shimmering, by blending each frame with the previous one.\nCan look slightly softer in motion. Replaces the game's TAA: needs Anti-Aliasing set to TAA in the game's options. Not used with DLSS/FSR/XeSS or Luma TAA.", sr_active);
       ImGui::EndDisabled();
-      ImGui::BeginDisabled(sr_active);
       DrawSettingSlider("RCAS Sharpness", "RCASSharpness", &g_rcas_sharpness, 0.f, 0.f, 1.f, "Sharpening applied on top of anti-aliasing (0 = off).");
-      ImGui::EndDisabled();
 #if DEVELOPMENT
       DrawSettingCheckbox("SMAA Predication", "SMAAPredication", &g_smaa_predication, true, "Finds edges by geometry (plane deviation of the R24 scene depth) as well as by color.");
       ImGui::Combo("SMAA Debug View", &g_smaa_debug_view, "Off\0Edges\0Predication\0");
@@ -2111,7 +2771,7 @@ public:
       ImGui::PushTextWrapPos(0.f);
       ImGui::Text(
          "Luma for \"Dark Souls Remastered\" is developed by DristoforColumb and is open source and free.\n"
-         "It adds HDR, DLAA, FSR 3/4 or XeSS native anti-aliasing or Luma TAA, and replaces the game's FXAA with SMAA (with T2x) and its SSAO with XeGTAO or GT-VBAO.\n"
+         "It adds HDR, DLSS, FSR 3/4, XeSS or Luma TAA upscaling, and replaces the game's FXAA with SMAA (with T2x) and its SSAO with XeGTAO or GT-VBAO.\n"
          "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
          "Thanks to the Luma team and contributors.\n"
          "If you enjoy it, consider donating.");
@@ -2171,9 +2831,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       DarkSoulsRemastered::SetEvents(false);
       events_registered = false;
    }
-   // The game keeps running without the addon: its vanilla jitter table back
+   // The game keeps running without the addon: restore its code and its vanilla jitter table
    if (ul_reason_for_call == DLL_PROCESS_DETACH)
    {
+      g_scene_scale.Uninstall();
       g_jitter_table.Restore();
    }
    if (ul_reason_for_call == DLL_PROCESS_ATTACH)
