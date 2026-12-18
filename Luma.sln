@@ -224,6 +224,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Resident Evil HD Remasters"
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Tales from the Borderlands", "Source\Games\Tales from the Borderlands\Tales from the Borderlands.vcxproj", "{4650E51C-7ABF-402E-AA46-5924A2C92448}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Yakuza Like a Dragon", "Source\Games\Yakuza Like a Dragon\Yakuza Like a Dragon.vcxproj", "{307CCC37-2D0B-49F9-82D8-CCD0A1690032}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Development-Debug|Win32 = Development-Debug|Win32
@@ -1420,6 +1422,18 @@ Global
 		{4650E51C-7ABF-402E-AA46-5924A2C92448}.Test-Release|Win32.ActiveCfg = Test-Release|x64
 		{4650E51C-7ABF-402E-AA46-5924A2C92448}.Test-Release|x64.ActiveCfg = Test-Release|x64
 		{4650E51C-7ABF-402E-AA46-5924A2C92448}.Test-Release|x64.Build.0 = Test-Release|x64
+		{307CCC37-2D0B-49F9-82D8-CCD0A1690032}.Development-Debug|Win32.ActiveCfg = Development-Debug|x64
+		{307CCC37-2D0B-49F9-82D8-CCD0A1690032}.Development-Debug|x64.ActiveCfg = Development-Debug|x64
+		{307CCC37-2D0B-49F9-82D8-CCD0A1690032}.Development-Debug|x64.Build.0 = Development-Debug|x64
+		{307CCC37-2D0B-49F9-82D8-CCD0A1690032}.Development-Release|Win32.ActiveCfg = Development-Release|x64
+		{307CCC37-2D0B-49F9-82D8-CCD0A1690032}.Development-Release|x64.ActiveCfg = Development-Release|x64
+		{307CCC37-2D0B-49F9-82D8-CCD0A1690032}.Development-Release|x64.Build.0 = Development-Release|x64
+		{307CCC37-2D0B-49F9-82D8-CCD0A1690032}.Publishing-Release|Win32.ActiveCfg = Publishing-Release|x64
+		{307CCC37-2D0B-49F9-82D8-CCD0A1690032}.Publishing-Release|x64.ActiveCfg = Publishing-Release|x64
+		{307CCC37-2D0B-49F9-82D8-CCD0A1690032}.Publishing-Release|x64.Build.0 = Publishing-Release|x64
+		{307CCC37-2D0B-49F9-82D8-CCD0A1690032}.Test-Release|Win32.ActiveCfg = Test-Release|x64
+		{307CCC37-2D0B-49F9-82D8-CCD0A1690032}.Test-Release|x64.ActiveCfg = Test-Release|x64
+		{307CCC37-2D0B-49F9-82D8-CCD0A1690032}.Test-Release|x64.Build.0 = Test-Release|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -1517,6 +1531,7 @@ Global
 		{91112BB7-C826-49EB-9490-9628C62ABE19} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{6D23E08D-8EF6-412F-B6AD-2A780268F002} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{4650E51C-7ABF-402E-AA46-5924A2C92448} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
+		{307CCC37-2D0B-49F9-82D8-CCD0A1690032} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {8B799422-BA66-3174-B21F-B9FA07C4B2E3}
