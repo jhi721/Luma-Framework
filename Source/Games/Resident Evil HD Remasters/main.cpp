@@ -525,7 +525,28 @@ class ResidentEvilHDRemastersGame final : public Game
       target_texture->GetDesc(&target_desc);
       if (source_desc.Width != target_desc.Width || source_desc.Height != target_desc.Height || source_desc.Format != target_desc.Format || source_desc.SampleDesc.Count != target_desc.SampleDesc.Count)
          return false;
-      native_device_context->CopySubresourceRegion(target_texture.get(), 0, 0, 0, 0, source_texture.get(), 0, nullptr);
+      // Only the pixels the pass covers: the inventory's item view runs the outer chain in a sub viewport over the inventory UI
+      // already drawn into the same target (RE1: 1704x936 at 606.5, 336.5 at 4K, dgVoodoo half pixel)
+      D3D11_VIEWPORT viewport;
+      UINT viewport_count = 1;
+      native_device_context->RSGetViewports(&viewport_count, &viewport);
+      if (viewport_count == 0)
+         return false;
+      // Pixel i is covered when its center i + 0.5 lies in [x, x + width)
+      const auto pixel_edge = [](float start, UINT size)
+      { return UINT(std::clamp(std::ceil(start - 0.5f), 0.f, float(size))); };
+      const D3D11_BOX box = {
+         .left = pixel_edge(viewport.TopLeftX, source_desc.Width),
+         .top = pixel_edge(viewport.TopLeftY, source_desc.Height),
+         .front = 0,
+         .right = pixel_edge(viewport.TopLeftX + viewport.Width, source_desc.Width),
+         .bottom = pixel_edge(viewport.TopLeftY + viewport.Height, source_desc.Height),
+         .back = 1,
+      };
+      if (box.left < box.right && box.top < box.bottom)
+      {
+         native_device_context->CopySubresourceRegion(target_texture.get(), 0, box.left, box.top, 0, source_texture.get(), 0, &box);
+      }
       return true;
    }
 
