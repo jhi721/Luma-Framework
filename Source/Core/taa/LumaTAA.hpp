@@ -32,6 +32,10 @@ namespace LumaTAA
    inline bool resurrection = true;
    // Dev A/B ("core.luma_taa_moving_edge"): off, the lock texture still records the moving edges but no history is rejected for one
    inline bool moving_edge_rejection = true;
+#if DEVELOPMENT
+   // Dev OSD ("core.luma_taa_osd"), as the development DLSS DLL draws its own
+   inline bool draw_osd = true;
+#endif
 
    // Mirrors "LumaTAAData" in "Luma_TAA_CS.hlsl"
    struct alignas(16) CBData
@@ -63,6 +67,39 @@ namespace LumaTAA
    {
       return level >= medium_quality && !IsUpscaling(settings_data);
    }
+
+   // "TAA_HISTORY_2X"
+   inline bool HasHistory2x(const SR::SettingsData& settings_data, int level)
+   {
+      return level >= history_2x_quality && !IsUpscaling(settings_data);
+   }
+
+#if DEVELOPMENT
+   // Bottom left, in the "OSD" overlay ReShade draws even with its own overlay closed. The draw's state comes from the MCP's SR tap.
+   inline void DrawOSD(const Mcp::SrTap::Snapshot& snapshot)
+   {
+      const SR::SettingsData& settings = snapshot.settings;
+      const int level = quality.load();
+      ImGui::SetNextWindowPos(ImVec2(10.f, ImGui::GetIO().DisplaySize.y - 10.f), ImGuiCond_Always, ImVec2(0.f, 1.f));
+      ImGui::SetNextWindowBgAlpha(0.5f);
+      if (ImGui::Begin("##Luma TAA OSD", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav))
+      {
+         ImGui::Text("Luma TAA %s%s%s", quality_names[level], (IsUpscaling(settings) ? " Upscale" : ""), (HasHistory2x(settings, level) ? " (2x history)" : ""));
+         ImGui::Text("%ux%u -> %ux%u (%.1f%%)", settings.render_width, settings.render_height, settings.output_width, settings.output_height, 100.f * float(settings.render_width) / float((std::max)(settings.output_width, 1u)));
+         if (snapshot.gpu_ms >= 0.f)
+         {
+            ImGui::Text("GPU %.3f ms", snapshot.gpu_ms);
+         }
+         else
+         {
+            ImGui::TextUnformatted("GPU n/a (deferred context)");
+         }
+         ImGui::Text("Jitter %+.3f %+.3f, phase %u/%d, %u resets", snapshot.draw.jitter_x, snapshot.draw.jitter_y, snapshot.jitter_phase, snapshot.jitter_phases, snapshot.resets);
+         ImGui::Text("Reactive mask %s, resurrection %s, moving edge %s", (snapshot.draw.bias_mask ? "on" : "off"), ((resurrection && HasResurrection(settings, level)) ? "on" : "off"), (moving_edge_rejection ? "on" : "off"));
+      }
+      ImGui::End();
+   }
+#endif
 
    inline uint32_t GetResolveShaderHash(const SR::SettingsData& settings_data, int level)
    {
@@ -260,7 +297,7 @@ namespace LumaTAA
          {
             // Each level has its own set of resources, and the lock state of another level isn't valid here: start over
             ReleaseResources(taa_data);
-            const UINT history_scale = (level >= history_2x_quality && !IsUpscaling(settings_data) ? 2 : 1);
+            const UINT history_scale = (HasHistory2x(settings_data, level) ? 2 : 1);
             const D3D12_HEAP_PROPERTIES heap = {.Type = D3D12_HEAP_TYPE_DEFAULT};
             const D3D12_RESOURCE_DESC history_desc = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = settings_data.output_width * history_scale, .Height = settings_data.output_height * history_scale, .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R16G16B16A16_FLOAT, .SampleDesc = {.Count = 1}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
             const D3D12_RESOURCE_DESC lock_desc = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = settings_data.output_width, .Height = settings_data.output_height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = (level >= medium_quality ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT), .SampleDesc = {.Count = 1}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
@@ -472,7 +509,7 @@ namespace LumaTAA
          command_list->GetDevice(&device);
          // The history and the locks are at the output resolution (equal to the render one without upscaling), the native history at
          // 2x2 from High
-         const UINT history_scale = (level >= history_2x_quality && !IsUpscaling(settings_data) ? 2 : 1);
+         const UINT history_scale = (HasHistory2x(settings_data, level) ? 2 : 1);
          const CD3D11_TEXTURE2D_DESC history_desc(DXGI_FORMAT_R16G16B16A16_FLOAT, settings_data.output_width * history_scale, settings_data.output_height * history_scale, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
          const CD3D11_TEXTURE2D_DESC lock_desc((level >= medium_quality ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT), settings_data.output_width, settings_data.output_height, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
          const CD3D11_BUFFER_DESC cbuffer_desc(sizeof(CBData), D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE);

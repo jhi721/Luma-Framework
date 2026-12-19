@@ -252,7 +252,7 @@ TOOLS = [
     tool(
         "luma_sr_state",
         "What the game feeds DLSS/FSR: settings (render/output size, hdr, inverted depth, MV scale, jittered MVs, auto exposure, preset), the last draw "
-        "(jitter, reset, pre-exposure, FOV, near/far, input formats/sizes), init/deinit/update counts, and per draw history (jitter sequence with its Halton phase, Luma frame % jitter phases as GetSRJitter gives it, resets, failures).",
+        "(jitter, reset, pre-exposure, FOV, near/far, input formats/sizes), init/deinit/update counts, gpu_ms (smoothed GPU time of the SR draw, -1 on a D3D11 deferred context), and per draw history (jitter sequence with its Halton phase, Luma frame % jitter phases as GetSRJitter gives it, resets, failures).",
         {"history": {"type": "integer", "description": "History rows (default 32, max 256)"}},
     ),
     tool(

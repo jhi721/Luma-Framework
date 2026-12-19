@@ -17457,6 +17457,17 @@ namespace
    {
       OverlayLog::UnpauseMessages();
       OverlayLog::Render();
+#if DEVELOPMENT && ENABLE_LUMA_TAA
+      const DeviceData* const device_data = runtime->get_device()->get_private_data<DeviceData>();
+      if (LumaTAA::draw_osd && device_data && device_data->sr_type == SR::Type::LumaTAA && device_data->has_drawn_sr_imgui)
+      {
+         // Every implementation is wrapped in the tap in DEVELOPMENT
+         if (const auto* const tap = dynamic_cast<const Mcp::SrTap*>(sr_implementations[SR::Type::LumaTAA].get()))
+         {
+            LumaTAA::DrawOSD(tap->GetSnapshot());
+         }
+      }
+#endif
    }
 
    // @see https://pthom.github.io/imgui_manual_online/manual/imgui_manual.html
@@ -21310,6 +21321,9 @@ namespace
                {
                   ImGui::SetTooltip("Low: the fastest, for weaker GPUs.\nMedium: sharper in motion, for a little more than the cost of Low.\nHigh: sharper textures and steadier in motion, but over twice as heavy as Low and uses more video memory.");
                }
+#if DEVELOPMENT
+               ImGui::Checkbox("Luma TAA OSD", &LumaTAA::draw_osd);
+#endif
             }
 #endif
             if (sr_type != device_data.sr_type)
@@ -23236,7 +23250,7 @@ void Init(bool async)
 #if DEVELOPMENT
    Mcp::Start();
 #if ENABLE_LUMA_TAA
-   Mcp::RegisterToggles({{"core.luma_taa_resurrection", &LumaTAA::resurrection}, {"core.luma_taa_moving_edge", &LumaTAA::moving_edge_rejection}});
+   Mcp::RegisterToggles({{"core.luma_taa_resurrection", &LumaTAA::resurrection}, {"core.luma_taa_moving_edge", &LumaTAA::moving_edge_rejection}, {"core.luma_taa_osd", &LumaTAA::draw_osd}});
 #endif
 #if ENABLE_SR
    // Games call through these pointers, so the MCP tap sees every settings update and draw

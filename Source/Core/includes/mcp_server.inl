@@ -1538,13 +1538,24 @@ namespace Mcp
                if (resources[i])
                   copy_texture(i);
          }
+         int timer_slot = -1;
+         {
+            const std::lock_guard lock(mutex);
+            timer_slot = gpu_timer.Begin(command_list);
+         }
          captured.draw_succeeded = inner->Draw(data, command_list, draw_data);
+         if (timer_slot >= 0)
+         {
+            const std::lock_guard lock(mutex);
+            gpu_timer.End(command_list, timer_slot);
+         }
          captured.jitter_x = draw_data.jitter_x;
          captured.jitter_y = draw_data.jitter_y;
          captured.luma_frame = cb_luma_global_settings.FrameIndex;
          captured.frame_index = draw_data.frame_index;
          // The Halton phase "GetSRJitter()" gives this frame
-         const uint32_t jitter_phase = cb_luma_global_settings.FrameIndex % uint32_t(data ? (std::max)(inner->GetJitterPhases(data), 1) : SR::GetDefaultJitterPhases());
+         const int jitter_phases = (data ? (std::max)(inner->GetJitterPhases(data), 1) : SR::GetDefaultJitterPhases());
+         const uint32_t jitter_phase = cb_luma_global_settings.FrameIndex % uint32_t(jitter_phases);
 #if DX11 // D3D12: the SR pass isn't a trace entry yet
          QueueInjectedPassTrace(command_list, "Luma Super Resolution", draw_data.output_color);
 #endif
@@ -1553,6 +1564,8 @@ namespace Mcp
          {
             const std::lock_guard lock(mutex);
             last_draw = draw_data;
+            last_jitter_phase = jitter_phase;
+            last_jitter_phases = jitter_phases;
             // The resource descriptions cost a few queries and allocations per draw, only worth it with a client that can read them
             if (connected_clients > 0)
             {
@@ -1609,7 +1622,7 @@ namespace Mcp
          w->Field("auto_exposure", settings.auto_exposure).Field("render_preset", settings.render_preset);
          w->EndObject();
 
-         w->Field("draw_count", draw_count).Field("draw_failures", failures).Field("resets", resets);
+         w->Field("draw_count", draw_count).Field("draw_failures", failures).Field("resets", resets).Field("gpu_ms", gpu_timer.ms);
          if (draw_count == 0)
             return;
          w->Key("last_draw").BeginObject();
@@ -1653,7 +1666,159 @@ namespace Mcp
          w->Field("unique_jitters", unique_jitters.size()).Field("consecutive_repeated_jitters", consecutive_repeats);
       }
 
+      // The last draw, for a dev OSD
+      struct Snapshot
+      {
+         SR::SettingsData settings;
+         DrawData draw;
+         uint32_t resets = 0;
+         uint32_t jitter_phase = 0;
+         int jitter_phases = 0;
+         float gpu_ms = -1.f; // See "GpuTimer::ms"
+      };
+      Snapshot GetSnapshot() const
+      {
+         const std::lock_guard lock(mutex);
+         return {.settings = settings, .draw = last_draw, .resets = resets, .jitter_phase = last_jitter_phase, .jitter_phases = last_jitter_phases, .gpu_ms = gpu_timer.ms};
+      }
+
    private:
+      // GPU time of the upscaler's draw, as the development DLSS DLL shows it: timestamps around it in a ring, read back "slots" draws
+      // later without waiting
+      struct GpuTimer
+      {
+         static constexpr int slots = 8;
+         float ms = -1.f; // Smoothed, negative until measured (a D3D11 deferred context can't read its queries back)
+
+         void Add(double sample_ms)
+         {
+            ms = (ms < 0.f ? float(sample_ms) : (ms + (float(sample_ms) - ms) * 0.1f));
+         }
+
+#if DX11
+         struct Slot
+         {
+            com_ptr<ID3D11Query> disjoint;
+            com_ptr<ID3D11Query> begin;
+            com_ptr<ID3D11Query> end;
+            bool pending = false;
+         };
+         std::array<Slot, slots> ring;
+         int next = 0;
+         com_ptr<ID3D11Device> device;
+
+         // The slot whose begin was marked, or -1
+         int Begin(ID3D11DeviceContext* context)
+         {
+            if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+               return -1;
+            com_ptr<ID3D11Device> context_device;
+            context->GetDevice(&context_device);
+            if (context_device != device)
+            {
+               ring = {};
+               device = context_device;
+            }
+            for (Slot& slot : ring)
+            {
+               D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint;
+               if (!slot.pending || context->GetData(slot.disjoint.get(), &disjoint, sizeof(disjoint), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
+                  continue;
+               slot.pending = false;
+               // Read even when disjoint: an "End" on a query whose results were never read warns
+               UINT64 begin_ticks = 0, end_ticks = 0;
+               const bool read = context->GetData(slot.begin.get(), &begin_ticks, sizeof(begin_ticks), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK && context->GetData(slot.end.get(), &end_ticks, sizeof(end_ticks), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+               if (read && !disjoint.Disjoint && disjoint.Frequency != 0 && end_ticks >= begin_ticks)
+               {
+                  Add(1000.0 * double(end_ticks - begin_ticks) / double(disjoint.Frequency));
+               }
+            }
+            const int index = next;
+            Slot& slot = ring[index];
+            if (slot.pending)
+               return -1;
+            if (!slot.disjoint)
+            {
+               const D3D11_QUERY_DESC disjoint_desc = {D3D11_QUERY_TIMESTAMP_DISJOINT}, timestamp_desc = {D3D11_QUERY_TIMESTAMP};
+               if (FAILED(device->CreateQuery(&disjoint_desc, &slot.disjoint)) || FAILED(device->CreateQuery(&timestamp_desc, &slot.begin)) || FAILED(device->CreateQuery(&timestamp_desc, &slot.end)))
+               {
+                  slot = {};
+                  return -1;
+               }
+            }
+            next = (index + 1) % slots;
+            context->Begin(slot.disjoint.get());
+            context->End(slot.begin.get());
+            return index;
+         }
+
+         void End(ID3D11DeviceContext* context, int index)
+         {
+            Slot& slot = ring[index];
+            context->End(slot.end.get());
+            context->End(slot.disjoint.get());
+            slot.pending = true;
+         }
+#else
+         com_ptr<ID3D12Device> device;
+         com_ptr<ID3D12QueryHeap> heap; // A begin and an end per slot
+         com_ptr<ID3D12Resource> readback;
+         uint64_t frequency = 0;
+         std::array<bool, slots> resolved = {};
+         int next = 0;
+
+         int Begin(ID3D12GraphicsCommandList* list)
+         {
+            com_ptr<ID3D12Device> list_device;
+            if (FAILED(list->GetDevice(IID_PPV_ARGS(&list_device))))
+               return -1;
+            if (list_device != device)
+            {
+               *this = {.ms = -1.f};
+               device = list_device;
+               const D3D12_QUERY_HEAP_DESC heap_desc = {.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP, .Count = UINT(slots * 2)};
+               device->CreateQueryHeap(&heap_desc, IID_PPV_ARGS(&heap));
+               readback = D3D12Readback::CreateBuffer(device.get(), D3D12_HEAP_TYPE_READBACK, slots * 2 * sizeof(uint64_t));
+               // The frequency is the queue's, and the tap never sees one: a direct queue's, as the games' compute queues share the clock
+               const D3D12_COMMAND_QUEUE_DESC queue_desc = {.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+               if (com_ptr<ID3D12CommandQueue> queue; SUCCEEDED(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue))))
+               {
+                  queue->GetTimestampFrequency(&frequency);
+               }
+            }
+            if (!heap || !readback || frequency == 0)
+               return -1;
+            const int index = next;
+            next = (index + 1) % slots;
+            // What this slot resolved "slots" draws ago, long executed (a list recorded then and never executed leaves an old result)
+            if (resolved[index])
+            {
+               const D3D12_RANGE read_range = {.Begin = SIZE_T(index) * 2 * sizeof(uint64_t), .End = SIZE_T(index + 1) * 2 * sizeof(uint64_t)};
+               void* data = nullptr;
+               if (SUCCEEDED(readback->Map(0, &read_range, &data)))
+               {
+                  const auto* const ticks = reinterpret_cast<const uint64_t*>(static_cast<const char*>(data) + read_range.Begin);
+                  if (ticks[1] >= ticks[0])
+                  {
+                     Add(1000.0 * double(ticks[1] - ticks[0]) / double(frequency));
+                  }
+                  const D3D12_RANGE nothing_written = {};
+                  readback->Unmap(0, &nothing_written);
+               }
+            }
+            list->EndQuery(heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, UINT(index * 2));
+            return index;
+         }
+
+         void End(ID3D12GraphicsCommandList* list, int index)
+         {
+            list->EndQuery(heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, UINT(index * 2 + 1));
+            list->ResolveQueryData(heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, UINT(index * 2), 2, readback.get(), UINT64(index) * 2 * sizeof(uint64_t));
+            resolved[index] = true;
+         }
+#endif
+      };
+
       struct ResourceSummary
       {
          uint4 size = {};
@@ -1688,6 +1853,9 @@ namespace Mcp
       size_t draw_count = 0;
       uint32_t failures = 0;
       uint32_t resets = 0;
+      uint32_t last_jitter_phase = 0;
+      int last_jitter_phases = 0;
+      GpuTimer gpu_timer;
    };
 
    // Where readbacks go ("out_dir" can only pick a subfolder): an elevated game must not write where a non elevated client asks.
