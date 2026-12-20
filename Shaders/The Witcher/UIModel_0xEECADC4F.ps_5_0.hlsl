@@ -1,9 +1,9 @@
 // The Witcher EE lit material (normal map, specular lookup, cube reflection; dgVoodoo 2.87.3 ps_5_0 0xEECADC4F), seen drawing the
 // HUD's 3D wolf medallion after the post chain, straight into the canvas. Transcribed from the translated disassembly.
-// The 8-bit canvas clamped its output to [0, 1]; on the upgraded fp16 canvas its lighting reached -0.96 and 1.86 around the medallion
-// (Luma MCP readback, 2026-09-30): the output keeps the canvas' floor at 0 and lets the specular highlights exceed 1.
+// The 8-bit canvas clamped its output to [0, 1]. On the upgraded fp16 canvas its lighting reached -0.96 and 1.86 around the medallion
+// (Luma MCP readback), so the output keeps the canvas' floor at 0 and lets the specular highlights exceed 1.
 
-#include "../Includes/DgVoodoo.hlsl" // DGV_MAIN_SIGNATURE_CENTROID
+#include "../Includes/DgVoodoo.hlsl" // DGV_MAIN_SIGNATURE_CENTROID, ApplyDgvMask, DgvAlphaTest
 
 cbuffer cb3 : register(b3)
 {
@@ -26,12 +26,6 @@ SamplerState s4_s : register(s4);
 SamplerState s5_s : register(s5);
 SamplerState s6_s : register(s6);
 
-// dgVoodoo's texture format emulation after every sample
-float4 ApplyFormatMask(float4 value, float4 and_mask, float4 or_mask)
-{
-   return asfloat((asuint(value) & asuint(and_mask)) | asuint(or_mask));
-}
-
 // rsq with dgVoodoo's guard: a zero vector stays zero instead of becoming inf
 float3 NormalizeOrZero(float3 value)
 {
@@ -42,9 +36,9 @@ float3 NormalizeOrZero(float3 value)
 
 void main(DGV_MAIN_SIGNATURE_CENTROID)
 {
-   const float4 diffuse = ApplyFormatMask(t2.Sample(s2_s, v5.xy), cb3[48], cb3[49]);
+   const float4 diffuse = ApplyDgvMask(t2.Sample(s2_s, v5.xy), cb3[48], cb3[49]);
    const float3 eye = NormalizeOrZero(v7.xyz);
-   float4 normal = ApplyFormatMask(t3.Sample(s3_s, v5.xy), cb3[50], cb3[51]);
+   float4 normal = ApplyDgvMask(t3.Sample(s3_s, v5.xy), cb3[50], cb3[51]);
    normal.xyz = normal.xyz * 2.0 - 1.0;
    const float3 light = NormalizeOrZero(v6.xyz);
    const float3 eye_reflection = normal.xyz * -(2.0 * dot(-eye, normal.xyz)) - eye;
@@ -55,9 +49,9 @@ void main(DGV_MAIN_SIGNATURE_CENTROID)
    const float3 view = NormalizeOrZero(saturate(v3.xyz) * 2.0 - 1.0);
    const float3 cube_direction = world_normal * -(2.0 * dot(-view, world_normal)) - view;
 
-   const float4 specular_lookup = ApplyFormatMask(t4.Sample(s4_s, saturate(specular_dot).xx), cb3[52], cb3[53]);
-   const float4 ambient = ApplyFormatMask(t5.Sample(s5_s, v8.xy), cb3[54], cb3[55]);
-   float4 reflection = ApplyFormatMask(t22.Sample(s6_s, cube_direction), cb3[56], cb3[57]);
+   const float4 specular_lookup = ApplyDgvMask(t4.Sample(s4_s, saturate(specular_dot).xx), cb3[52], cb3[53]);
+   const float4 ambient = ApplyDgvMask(t5.Sample(s5_s, v8.xy), cb3[54], cb3[55]);
+   float4 reflection = ApplyDgvMask(t22.Sample(s6_s, cube_direction), cb3[56], cb3[57]);
 
    const float3 specular = (normal.w * specular_lookup.x * v6.w) * cb4[8].xyz;
    const float3 lighting = saturate(v2.xyz) * ambient.xyz + (diffuse_dot * v6.w) * cb4[8].xyz;
@@ -66,10 +60,7 @@ void main(DGV_MAIN_SIGNATURE_CENTROID)
    color += (-cb4[16].x >= 0.0) ? 0.0 : reflection.xyz;
 
    const float alpha = cb4[17].w;
-   if (asuint(cb3[8].z) >= uint(alpha * 255.0 + 0.0001))
-   {
-      discard;
-   }
+   DgvAlphaTest(alpha, cb3[8].z, 2); // GREATER
    // Negative lighting (N·L < 0) was floored by the unorm canvas; the highlights above 1 are kept for HDR
    o0 = float4(max(color, 0.0), saturate(alpha));
 }

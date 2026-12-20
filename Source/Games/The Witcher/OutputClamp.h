@@ -9,25 +9,47 @@
 
 namespace OutputClamp
 {
-   // The clamp the game's vanilla UNORM targets applied to a pixel shader's outputs before blending, which the fp16 mirrors drop:
-   // o0's color floored at 0 (its highlights above 1 are the HDR), its alpha (the blend weight: above 1
-   // the SRC_ALPHA / INV_SRC_ALPHA blend Aurora draws everything with pushes the color below 0) and the other targets (the depth of
-   // field CoC) saturated. The outputs are written to temps, clamped into the outputs before the final ret (outputs can't be read).
-   // False if the program can't be patched.
-   inline bool PatchOutputClamp(DXBC::Chunk* program)
+   // The ps_1_x translations whose vanilla look depends on the clip at 1, as 2.87.x and 2.81.3 hash pairs. Found by
+   // an offline scan: every ps_1_x whose color is scaled by 2 or 4 or thresholded before the tail, or blended over the destination.
+   constexpr uint32_t KEEP_CLAMP_HASHES[] = {
+      // brightpass_fx: the bloom source, luma threshold x4
+      0x61CDDC46,
+      0xE8A076ED,
+      // contrast_fx: (color - 0.05) x2
+      0x631B0782,
+      0x3D468B17,
+      // nvisionsimp_fx: edge difference x4 added to the scene
+      0xAC41E55F,
+      0x799E380A,
+      // tonormal_fx: height differences x4 packed into a normal map (data)
+      0xF2233D08,
+      0xE86D2081,
+      // envmap_all_b pass 1: lightmap x2 + vertex color drawn ZERO / SRCCOLOR (multiplies the scene)
+      0xD1A8CAA2,
+      0x56F10851,
+   };
+
+   // Restores the clamp the vanilla UNORM targets applied to a pixel shader's outputs before blending, which the fp16 mirrors drop.
+   // o0's color is floored at 0, as its highlights above 1 are the HDR. Its alpha and the other targets (the depth of field CoC) are
+   // saturated: alpha is the weight of the SRC_ALPHA / INV_SRC_ALPHA blend Aurora draws everything with, and above 1 it pushes the
+   // color below 0. Outputs can't be read, so they are written to temps and clamped into the outputs before the final ret.
+   // dgVoodoo ends every ps_1_x translation (and no ps_2_x/3_0 one) with "mov_sat o0.xyzw, rN.xyzw", the D3D9 ps_1_x output
+   // clamp, which clips the highlights the fp16 mirrors keep. We drop its saturate (the floor still applies) unless "shader_hash",
+   // the game shader's hash, is in "KEEP_CLAMP_HASHES".
+   // Returns false if the program can't be patched.
+   inline bool PatchOutputClamp(DXBC::Chunk* program, uint32_t shader_hash)
    {
       using namespace DXBC;
       std::vector<uint32_t> tokens;
       std::vector<Instruction> instructions;
       size_t first_body;
-      if (!ReadProgram(*program, &tokens, &instructions, &first_body) || DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(tokens[0]) != D3D10_SB_PIXEL_SHADER || first_body >= instructions.size() ||
-          instructions.back().opcode != D3D10_SB_OPCODE_RET)
+      if (!ReadProgram(*program, &tokens, &instructions, &first_body) || DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(tokens[0]) != D3D10_SB_PIXEL_SHADER || !EndsInOnlyReturn(instructions, first_body))
          return false;
-      // dgVoodoo's translations of the game's pixel shaders: SM5 on 2.87.x, where its own blits, clears, present and fixed function
-      // emulation are SM4. 2.81.3 (the Linux package) makes everything SM4: there its own shaders are the ones reading b0-b2 or
-      // TEXCOORD v1, which no translation does (the game's constants are b3/b4, its interpolators v0, v2, v3 and v5 up). Checked on
-      // all 262 game pixel shader blobs through both builds: the same set as 2.87.x's SM5. Of dgVoodoo's own, only its zero clear
-      // (0xD51B7D97, no inputs or constants) passes, which the clamp leaves as is.
+      // Only dgVoodoo's translations of the game's pixel shaders are patched. On 2.87.x they are SM5, and its own blits, clears,
+      // present and fixed function emulation are SM4. 2.81.3 (the Linux package) makes everything SM4, so there we skip the shaders
+      // reading b0-b2 or TEXCOORD v1, which no translation does (the game's constants are b3/b4, its interpolators v0, v2, v3 and v5
+      // up). Checked on all 262 game pixel shader blobs through both builds: the same set as 2.87.x's SM5. Of dgVoodoo's own, only
+      // its zero clear (0xD51B7D97, no inputs or constants) passes, which the clamp leaves as is.
       if (DECODE_D3D10_SB_TOKENIZED_PROGRAM_MAJOR_VERSION(tokens[0]) != 5)
       {
          for (size_t i = 0; i < first_body; i++)
@@ -39,10 +61,7 @@ namespace OutputClamp
                return false;
          }
       }
-      if (std::ranges::any_of(instructions.begin() + first_body, instructions.end() - 1, [](const Instruction& instruction)
-             { return instruction.opcode == D3D10_SB_OPCODE_RET || instruction.opcode == D3D10_SB_OPCODE_RETC; }))
-         return false;
-      // The color targets and their declared components (oDepth has its own operand type: the depth test clamps it)
+      // The color targets and their declared components. oDepth has its own operand type, and the depth test clamps it.
       std::vector<std::pair<uint32_t, uint32_t>> outputs; // Register, component mask
       for (size_t i = 0; i < first_body; i++)
       {
@@ -52,28 +71,25 @@ namespace OutputClamp
       }
       if (outputs.empty())
          return false;
+      const Instruction& tail = instructions[instructions.size() - 2];
+      // "mov_sat o0.xyzw, rN.xyzw"
+      const bool tail_in_body = instructions.size() - 1 > first_body && tail.length == 5;
+      const bool tail_mov_sat = tail_in_body && tokens[tail.begin] == Opcode(D3D10_SB_OPCODE_MOV, 5, true);
+      const bool tail_to_o0 = tail_mov_sat && tokens[tail.begin + 1] == Destination(D3D10_SB_OPERAND_TYPE_OUTPUT, D3D10_SB_OPERAND_4_COMPONENT_MASK_ALL) && tokens[tail.begin + 2] == 0;
+      const bool ps_1_x_tail = tail_to_o0 && tokens[tail.begin + 3] == Source(D3D10_SB_OPERAND_TYPE_TEMP, 0, 1, 2, 3);
+      const bool unclamp_tail = ps_1_x_tail && std::ranges::find(KEEP_CLAMP_HASHES, shader_hash) == std::end(KEEP_CLAMP_HASHES);
       uint32_t first_temp;
       std::vector<uint32_t> patched = CopyDeclarations(tokens, instructions, first_body, uint32_t(outputs.size()), &first_temp, [](size_t)
          { return std::vector<uint32_t>(); });
-      for (size_t i = first_body; i + 1 < instructions.size(); i++)
+      const bool copied = CopyBodyWithOutputsInTemps(tokens, instructions, first_body, [&](uint32_t reg)
+         {
+            const auto output = std::ranges::find(outputs, reg, &std::pair<uint32_t, uint32_t>::first);
+            return output == outputs.end() ? UINT32_MAX : first_temp + uint32_t(output - outputs.begin()); }, &patched);
+      if (!copied)
+         return false;
+      if (unclamp_tail)
       {
-         const Instruction& instruction = instructions[i];
-         const size_t offset = patched.size();
-         patched.insert(patched.end(), tokens.begin() + instruction.begin, tokens.begin() + instruction.begin + instruction.length);
-         bool supported = true;
-         const bool walked = WalkOperands(tokens, instruction, [&](size_t token_position, size_t index_position)
-            {
-               uint32_t& token = patched[offset + token_position - instruction.begin];
-               if (DECODE_D3D10_SB_OPERAND_TYPE(token) != D3D10_SB_OPERAND_TYPE_OUTPUT)
-                  return true;
-               const auto output = index_position == no_index ? outputs.end() : std::ranges::find(outputs, tokens[index_position], &std::pair<uint32_t, uint32_t>::first);
-               if (output == outputs.end() || DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, token) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
-                  return supported = false;
-               token = (token & ~D3D10_SB_OPERAND_TYPE_MASK) | ENCODE_D3D10_SB_OPERAND_TYPE(D3D10_SB_OPERAND_TYPE_TEMP);
-               patched[offset + index_position - instruction.begin] = first_temp + uint32_t(output - outputs.begin());
-               return true; });
-         if (!walked || !supported)
-            return false;
+         patched[patched.size() - tail.length] &= ~ENCODE_D3D10_SB_INSTRUCTION_SATURATE(true);
       }
       constexpr uint32_t mask_rgb = D3D10_SB_OPERAND_4_COMPONENT_MASK_X | D3D10_SB_OPERAND_4_COMPONENT_MASK_Y | D3D10_SB_OPERAND_4_COMPONENT_MASK_Z;
       constexpr uint32_t immediate = ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) | ENCODE_D3D10_SB_OPERAND_TYPE(D3D10_SB_OPERAND_TYPE_IMMEDIATE32);
@@ -93,17 +109,5 @@ namespace OutputClamp
       patched.insert(patched.end(), tokens.begin() + instructions.back().begin, tokens.end());
       WriteProgram(&patched, program);
       return true;
-   }
-
-   // A container with "PatchOutputClamp" applied, empty if it isn't a game pixel shader or can't be patched
-   inline std::vector<uint8_t> ClampPixelShader(const uint8_t* code, size_t size)
-   {
-      std::vector<DXBC::Chunk> chunks;
-      if (!DXBC::ReadChunks(code, size, &chunks))
-         return {};
-      DXBC::Chunk* const program = DXBC::FindChunk(&chunks, DXBC::FourCC("SHEX"), DXBC::FourCC("SHDR"));
-      if (!program || !PatchOutputClamp(program))
-         return {};
-      return DXBC::WriteChunks(chunks);
    }
 } // namespace OutputClamp

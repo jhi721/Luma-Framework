@@ -1,7 +1,7 @@
-// SMAA predication signal from the scene depth (D24, not reversed): tangent-plane deviation (ME1's Luma_ME1_DepthExtract,
-// XeGTAO_CalculateEdges), [0, 1]. Device depth d = A + B / z is affine in 1 / z, which is affine in screen space on a plane, so the
-// plane test works on d itself. A deviation of "tolerance" x view depth is B / z x tolerance = (d - A) x tolerance; A = far / (far -
-// near) is 1 within 2e-5 here (near 0.1, far ~5000), hence (1 - d).
+// The SMAA predication signal from the scene depth (D24, not reversed), in [0, 1]: the deviation from the tangent plane, as in Mass
+// Effect's "Luma_ME1_DepthExtract.hlsl" and "XeGTAO_CalculateEdges". Device depth d = A + B / z is affine in 1 / z, which is affine
+// in screen space on a plane, so the plane test works on d itself. A deviation of "tolerance" times the view depth is
+// B / z * tolerance = (d - A) * tolerance. A = far / (far - near) is 1 within 2e-5 here (near 0.1, far ~5000), hence (1 - d).
 
 #include "../Includes/DepthEdges.hlsl"
 
@@ -16,7 +16,7 @@ cbuffer PredCB : register(b0)
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
    const int3 p = int3(id.xy, 0);
    const float centerD = depth.Load(p);
-   // Out-of-bounds Loads return 0 (D3D11-defined), so mirror the centre: a flat border beats a false edge.
+   // Out-of-bounds Loads return 0 (D3D11-defined), so mirror the center: a flat border beats a false edge.
    uint2 size;
    depth.GetDimensions(size.x, size.y);
    const float leftD = (id.x > 0) ? depth.Load(p - int3(1, 0, 0)) : centerD;

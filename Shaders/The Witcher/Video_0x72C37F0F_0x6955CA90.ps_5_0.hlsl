@@ -3,13 +3,13 @@
 // clang-format on
 #include "../Includes/DgVoodoo.hlsl"
 
-// The Witcher EE Bink movie pass ("_yuv2rgb_.bfx" ps_2_0, dgVoodoo 2.87.x -> ps_5_0 0x72C37F0F, 2.81.3 -> ps_4_0
-// 0x6955CA90: the same registers), YUV -> RGB straight onto the
-// canvas. Transcribed from the translated disassembly, then the vanilla clamp (the 8-bit canvas gave it, the fp16 mirror doesn't)
-// and a light PumboAutoHDR (Mass Effect 2007's). The canvas stays gamma encoded, 1 = paper white: the present blit maps it.
+// The Witcher EE Bink movie pass ("_yuv2rgb_.bfx" ps_2_0; dgVoodoo 2.87.x ps_5_0 0x72C37F0F, 2.81.3 ps_4_0 0x6955CA90, with the
+// same registers), Y'CbCr to R'G'B' straight onto the canvas. Transcribed from the translated disassembly, then the vanilla clamp
+// (the 8-bit canvas gave it, the fp16 mirror doesn't) and a light PumboAutoHDR (Mass Effect 2007's). The canvas stays gamma encoded,
+// 1 = paper white, and the present blit maps it.
 
-// Light AutoHDR on movies. Peak kept low: Bink is low-bitrate and pushing peak amplifies block artifacts.
-// PumboAutoHDR self-noops in SDR (display peak == paper white), so no display branch is needed.
+// Light AutoHDR on movies. We keep the peak low: Bink is low bitrate, and a higher peak amplifies its block artifacts.
+// PumboAutoHDR does nothing in SDR (display peak == paper white), so no display branch is needed.
 #ifndef ENABLE_VIDEO_AUTO_HDR
 #define ENABLE_VIDEO_AUTO_HDR 1
 #endif
@@ -21,7 +21,7 @@ cbuffer cb3 : register(b3)
 
 cbuffer cb4 : register(b4)
 {
-   float4 cb4[236]; // D3D9 constants, c<N> at cb4[N] for pixel shaders; c8-c10 = the YUV -> RGB rows
+   float4 cb4[236]; // D3D9 constants, c<N> at cb4[N] for pixel shaders; c8-c10 are the Y'CbCr to R'G'B' rows
 }
 
 Texture2D<float4> t0 : register(t0); // Y plane
