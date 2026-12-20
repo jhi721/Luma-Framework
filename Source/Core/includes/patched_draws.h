@@ -523,6 +523,7 @@ namespace PatchedDraws
       ID3D11DepthStencilState* depth_test_state = nullptr;
       bool depth_test = true;
       bool stencil_test = false; // Of "depth_test_state", see "StencilTested"
+      bool depth_write = true;   // Of "depth_test_state", see "DepthWritten"
       // Opt-in, a game's (off: every read queries): "Targets" and the "BindPatchedShader"/"RestoreGameShader" members skip their
       // queries while nothing could have changed what they read. A bind event's handles aren't the bound objects: Core binds its
       // upgraded mirrors for the game's targets (in its own event, and natively at inline upgrades) and its clones for the game's
@@ -618,6 +619,7 @@ namespace PatchedDraws
                state->GetDesc(&depth_desc);
             depth_test = depth_desc.DepthEnable;
             stencil_test = depth_desc.StencilEnable;
+            depth_write = depth_desc.DepthEnable && depth_desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL;
             depth_test_state = state;
          }
          return depth_test;
@@ -628,12 +630,19 @@ namespace PatchedDraws
          DepthTested(native_device_context);
          return stencil_test;
       }
+      // The bound depth stencil state writes depth, cached with "DepthTested"
+      bool DepthWritten(ID3D11DeviceContext* native_device_context)
+      {
+         DepthTested(native_device_context);
+         return depth_write;
+      }
       // Forgets "DepthTested"'s cached state (when the scene opens: a released state's address comes back for another)
       void ResetDepthTest()
       {
          depth_test_state = nullptr;
          depth_test = true;
          stencil_test = false;
+         depth_write = true;
       }
 
       // The bound targets: the cached ones while valid (see "shadow_targets_and_shaders"), else queried. "native_state_changes" is the

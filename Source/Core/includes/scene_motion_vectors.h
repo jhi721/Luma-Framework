@@ -73,6 +73,13 @@
 //             (absolute, outside the frame camera's "camera_rows"), for a row vector VIEW_PROJECTION frame camera. Its view projection
 //             and world matrices leave out the camera's translation, which the shaders reading this row add themselves, so the
 //             camera-only draws and the fill also move by the translation's change (see "State::pre_view_translation").
+//   optional: static constexpr uint32_t game_target_count; // The game's own targets of a scene draw (slots below it, at most
+//             "target_slot"), kept bound with the added ones (a depth of field CoC at o1); else the scene target alone
+//   optional: static bool DrawnWithFrameCamera(const std::vector<uint8_t>& constants, const PatchedShader<ID3D11VertexShader>&,
+//             const std::vector<uint8_t>& frame_camera); // A WORLD_VIEW_PROJECTION draw's product has the frame camera in it (else
+//             every one is taken as such): the camera-only fallback skips the others (a sky with its own projection)
+//   optional: static constexpr bool unmasked_depth_writes = true; // The blended draws that write depth write no reactive mask
+//             (engines drawing their opaque materials and additive light passes blended, with depth writes)
 namespace SceneMotionVectors
 {
    namespace Dg = MotionVectorPatch::DgVoodoo;
@@ -82,6 +89,20 @@ namespace SceneMotionVectors
    constexpr uint32_t target_slot = Dg::target_slot;
    // The reactive masks, written by the scene's alpha blended draws (their pixel shaders patched with "PatchPixelShaderReactive")
    constexpr uint32_t reactive_slot = target_slot + 1;
+   // The game's own targets of a scene draw ("Game::game_target_count", else the scene target alone)
+   template <typename Game>
+   constexpr uint32_t GameTargetCount()
+   {
+      if constexpr (requires { Game::game_target_count; })
+      {
+         static_assert(Game::game_target_count >= 1 && Game::game_target_count <= target_slot);
+         return Game::game_target_count;
+      }
+      else
+      {
+         return 1;
+      }
+   }
    // A camera matrix' 4 rows in vc4
    constexpr UINT CAMERA_SIZE = 4 * 16;
    static_assert(sizeof(PatchedDraws::ObjectTransform) == 3 * 16);
@@ -1346,6 +1367,16 @@ namespace SceneMotionVectors
       return result;
    }
 
+   // The bound draw writes depth and the game keeps such blended draws out of the reactive mask ("Game::unmasked_depth_writes")
+   template <typename Game>
+   bool DepthWritingBlendUnmasked(State* state, ID3D11DeviceContext* native_device_context)
+   {
+      if constexpr (requires { Game::unmasked_depth_writes; })
+         return Game::unmasked_depth_writes && state->bound_states.DepthWritten(native_device_context);
+      else
+         return false;
+   }
+
    // Draws an opaque or alpha blended draw into the scene color (alone, with the scene depth) with the patched shaders, adding the
    // motion vector target ("target_slot", past the game's) and the previous frame's vc4 ("previous_slots"). False if it can't (the
    // draw then goes to "DrawWithJitter").
@@ -1363,8 +1394,10 @@ namespace SceneMotionVectors
          const std::unique_lock device_lock(device_data.mutex);
          device_data.resource_upgrades.original_views_to_original_resources[reinterpret_cast<uintptr_t>(view)] = reinterpret_cast<uintptr_t>(resource.get());
       };
-      // The scene target alone, plus the motion vector and mask targets the last patched draws left bound
-      for (UINT slot = 1; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; slot++)
+      // The scene target alone (or the game's targets, "GameTargetCount"), plus the motion vector and mask targets the last patched
+      // draws left bound
+      constexpr uint32_t game_targets = GameTargetCount<Game>();
+      for (UINT slot = game_targets; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; slot++)
       {
          if (rtvs[slot] && (slot != target_slot || rtvs[slot] != state->rtv) && (slot != reactive_slot || rtvs[slot] != state->reactive_target_rtv))
             return Refuse(state, REJECT_EXTRA_TARGET);
@@ -1711,7 +1744,14 @@ namespace SceneMotionVectors
                frame_camera = vertex_shader.frame_camera && std::memcmp(constants->data() + vertex_shader.camera_offset, state->camera->data() + frame_matrix_offset, vertex_shader.camera_size) == 0;
                break;
             case CameraType::WORLD_VIEW_PROJECTION:
-               frame_camera = true;
+               if constexpr (requires { Game::DrawnWithFrameCamera(*constants, vertex_shader, *state->camera); })
+               {
+                  frame_camera = Game::DrawnWithFrameCamera(*constants, vertex_shader, *state->camera);
+               }
+               else
+               {
+                  frame_camera = true;
+               }
                break;
             case CameraType::VIEW_AND_PROJECTION:
                frame_camera = vertex_shader.frame_camera && same_rows(vertex_shader.camera_offset) && same_rows(vertex_shader.projection_offset);
@@ -2131,11 +2171,12 @@ namespace SceneMotionVectors
          BindJitter(native_device_context, state);
       }
       // Left bound after the draw (set directly, bypassing Core's state tracking): the game's next draws either bind their own targets
-      // and shaders, or are motion vector draws too. The game's pixel shaders write o0 only, so the motion vector target keeps its
-      // contents; a mask target left by an earlier draw goes (its max blend would take an undefined value).
+      // and shaders, or are motion vector draws too. The game's pixel shaders write its own targets only, so the motion vector target
+      // keeps its contents; a mask target left by an earlier draw goes (its max blend would take an undefined value).
       if (rtvs[target_slot] != state->rtv || rtvs[reactive_slot] != nullptr)
       {
-         ID3D11RenderTargetView* targets[target_slot + 1] = {rtvs[0]};
+         ID3D11RenderTargetView* targets[target_slot + 1] = {};
+         std::copy_n(rtvs, game_targets, targets);
          targets[target_slot] = state->rtv.get();
          state->bound_states.SetRenderTargets(native_device_context, target_slot + 1, targets, dsv);
       }
@@ -2145,12 +2186,13 @@ namespace SceneMotionVectors
       ID3D11RenderTargetView* mask_targets[reactive_slot + 1] = {};
       if constexpr (requires { Game::blended_mask_patch; Game::MaskUnmatchedBlended(device_data); })
       {
-         if (blended && !object_matched && state->reactive_target_rtv && Game::MaskUnmatchedBlended(device_data))
+         if (blended && !object_matched && state->reactive_target_rtv && Game::MaskUnmatchedBlended(device_data) &&
+             !DepthWritingBlendUnmasked<Game>(state, native_device_context))
          {
             if (ID3D11PixelShader* const mask_shader = GetPatchedShader<Game, ID3D11PixelShader>(state, native_device, device_data, original_shader_hashes.pixel_shaders[0], cmd_list_data.pipeline_state_original_pixel_shader, Game::blended_mask_patch).shader.get())
             {
                pixel_shader = mask_shader;
-               mask_targets[0] = rtvs[0];
+               std::copy_n(rtvs, game_targets, mask_targets);
                mask_targets[target_slot] = state->rtv.get();
                mask_targets[reactive_slot] = state->reactive_target_rtv.get();
                state->bound_states.SetRenderTargets(native_device_context, reactive_slot + 1, mask_targets, dsv);
@@ -2251,7 +2293,7 @@ namespace SceneMotionVectors
       {
          ClassifyBoundBlend(native_device_context, state);
          PixelShaderPatch mask_patch = PixelShaderPatch::COUNT; // None
-         if (state->reactive_blend != ReactiveBlend::NONE)
+         if (state->reactive_blend != ReactiveBlend::NONE && !DepthWritingBlendUnmasked<Game>(state, native_device_context))
          {
             mask_patch = (state->reactive_blend == ReactiveBlend::ADDITIVE ? PixelShaderPatch::MASK_ADDITIVE : PixelShaderPatch::MASK_ALPHA);
          }
