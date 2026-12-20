@@ -968,8 +968,9 @@ struct YakuzaKiwamiDeviceData final : public GameDeviceData
    reshade::api::resource motion_vectors = {};
    reshade::api::resource decoded_scene = {};
    reshade::api::resource dlaa_output = {};
-   bool dlaa_output_recreated = false;    // Until a DLSS draw into it succeeds
-   std::atomic<uint32_t> depth_width = 0; // For the jitter in NDC
+   reshade::api::resource dlaa_exposure = {}; // The upscalers' exposure, cleared every DLAA draw
+   bool dlaa_output_recreated = false;        // Until a DLSS draw into it succeeds
+   std::atomic<uint32_t> depth_width = 0;     // For the jitter in NDC
    std::atomic<uint32_t> depth_height = 0;
    std::atomic<uint64_t> dlaa_claimed_present = UINT64_MAX; // DLAA draws at the first ccr draw of a frame
    std::atomic<uint64_t> dlaa_drawn_present = UINT64_MAX;   // FXAA and SMAA step aside in that frame
@@ -1519,6 +1520,7 @@ public:
          {reactive_debug_view_texture, &GetDevTexture<&YakuzaKiwamiDeviceData::reactive_pass, &YakuzaKiwamiDeviceData::reactive_mask_view>},
          {"dlaa.decoded", &GetDevTexture<&YakuzaKiwamiDeviceData::color_pass, &YakuzaKiwamiDeviceData::decoded_scene>},
          {"dlaa.output", &GetDevTexture<&YakuzaKiwamiDeviceData::color_pass, &YakuzaKiwamiDeviceData::dlaa_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS>},
+         {"dlaa.exposure", &GetDevTexture<&YakuzaKiwamiDeviceData::color_pass, &YakuzaKiwamiDeviceData::dlaa_exposure>},
       });
 #endif
    }
@@ -2443,6 +2445,7 @@ public:
       }
       reshade::api::resource decoded_scene = {};
       reshade::api::resource output = {};
+      reshade::api::resource exposure = {};
       bool output_recreated = false;
       {
          const std::unique_lock lock(game_device_data->color_pass.mutex);
@@ -2454,6 +2457,10 @@ public:
             output = game_device_data->dlaa_output;
             game_device_data->dlaa_output_recreated = game_device_data->dlaa_output_recreated || output_created;
             output_recreated = game_device_data->dlaa_output_recreated;
+         }
+         if (EnsureD3D12GamePassTarget(&game_device_data->color_pass, &game_device_data->dlaa_exposure, device, present_count, 1, 1, reshade::api::format::r32_float, render_target_and_shader_resource, reshade::api::resource_usage::shader_resource, L"Luma YKR DLAA Exposure"))
+         {
+            exposure = game_device_data->dlaa_exposure;
          }
       }
       if (output.handle == 0)
@@ -2501,9 +2508,23 @@ public:
          }
          // The inputs stay in a shader resource state (pixel and non pixel), which DLSS and FSR read; the output is in unordered access
          auto* const native_list = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
-         // UV deltas, previous minus current. DLSS's own exposure (DLSS-Best-Practices EXP-4 canon; presets L and M ignore the texture
-         // anyway); FSR's clips highlights (FSR-Best-Practices FIN-3), and the scene is already exposed and tonemapped
-         const SR::SettingsData settings_data = {.output_width = width, .output_height = height, .render_width = width, .render_height = height, .hdr = true, .inverted_depth = false, .mvs_jittered = false, .mvs_x_scale = float(width), .mvs_y_scale = float(height), .auto_exposure = (device_data.sr_type != SR::Type::FSR), .reactive_mask = (reactive_mask.handle != 0), .render_preset = dlss_render_preset};
+         // The real exposure, never auto (DLSS-Best-Practices EXP-4). The materials already applied the game's one ("c_tone_control.x"), so
+         // it's the "Exposure" the ccr multiplies after the upscaler, in the same pow 2.2 decoded domain, and only on its HDR branch.
+         // Keep this in sync with "YKR_ColorCorrectHDR()".
+         if (exposure.handle != 0)
+         {
+            const bool hdr_exposure = GetShaderDefineCompiledNumericalValue(char_ptr_crc32("TONEMAP_TYPE")) >= 1 && cb_luma_global_settings.DisplayMode == DisplayModeType::HDR;
+            const float exposure_value = (hdr_exposure ? cb_luma_global_settings.GameSettings.Exposure : 1.f);
+            cmd_list->barrier(exposure, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
+            const bool exposure_cleared = clear_target(exposure, reshade::api::format::r32_float, {exposure_value, exposure_value, exposure_value, exposure_value});
+            cmd_list->barrier(exposure, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
+            if (!exposure_cleared)
+            {
+               exposure = {}; // Without the texture the upscalers use 1, not auto exposure
+            }
+         }
+         // UV deltas, previous minus current
+         const SR::SettingsData settings_data = {.output_width = width, .output_height = height, .render_width = width, .render_height = height, .hdr = true, .inverted_depth = false, .mvs_jittered = false, .mvs_x_scale = float(width), .mvs_y_scale = float(height), .auto_exposure = false, .exposure_texture = (exposure.handle != 0), .reactive_mask = (reactive_mask.handle != 0), .render_preset = dlss_render_preset};
          // FSR's camera (DLSS ignores it), from the engine's row vector projection
          const SR::ViewProjectionCamera camera = SR::GetViewProjectionCamera(projection.data(), true);
          const SR::SuperResolutionImpl::DrawData draw_data = {
@@ -2513,6 +2534,7 @@ public:
             .source_color = reinterpret_cast<ID3D12Resource*>(decoded_scene.handle),
             .motion_vectors = reinterpret_cast<ID3D12Resource*>(motion_vectors.handle),
             .depth_buffer = reinterpret_cast<ID3D12Resource*>(depth.handle),
+            .exposure = reinterpret_cast<ID3D12Resource*>(exposure.handle),
             .bias_mask = reinterpret_cast<ID3D12Resource*>(reactive_mask.handle),
             .render_width = width,
             .render_height = height,
@@ -3120,6 +3142,7 @@ public:
          const std::unique_lock lock(game_device_data.color_pass.mutex);
          RetireD3D12GamePassResource(&game_device_data.color_pass, present_count, &game_device_data.decoded_scene);
          RetireD3D12GamePassResource(&game_device_data.color_pass, present_count, &game_device_data.dlaa_output);
+         RetireD3D12GamePassResource(&game_device_data.color_pass, present_count, &game_device_data.dlaa_exposure);
          game_device_data.dlaa_output_recreated = false;
       }
    }
