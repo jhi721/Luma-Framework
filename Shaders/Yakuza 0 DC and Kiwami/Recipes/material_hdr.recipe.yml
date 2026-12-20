@@ -1,10 +1,10 @@
-# Yakuza Kiwami materials in HDR, the same edits as YKR_MaterialCurve and YKR_LightBuffer in Includes/Common.hlsl:
+# Yakuza Kiwami and Yakuza 0 materials in HDR, the same edits as YKR_MaterialCurve and YKR_LightBuffer in Includes/Common.hlsl:
 # - "hable": the saturate at the end of the inline Hable curve V(y) continues along the tangent of the display curve V^1.1 in HDR.
 # - "light_buffer": every channel sampled from the light buffer (t14) is max(x, 0), as the buffer is fp16 and not UNORM anymore.
 # Notes on DXP 0.13: "fcmp" always emits a false predicate and "icmp" isn't supported, so there are no comparisons. A nested "instruction"
 # is ignored without "kind: call". The float literals of a match must be exact float32 values.
 version: 1
-meta: {name: Yakuza Kiwami material HDR}
+meta: {name: Yakuza 0 DC and Kiwami material HDR}
 steps:
   - kind: add_resource
     name: add_settings

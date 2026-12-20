@@ -30,34 +30,38 @@
 // curve unbounded in HDR, every target with the swapchain's aspect ratio is upgraded to fp16 (placed textures get fp16 clones), and the "color
 // correct" replacements ("Includes/ColorCorrect.hlsl") map the scene to the display before FXAA, the HUD and render_fb.
 
+// The addon also runs Yakuza 0 Director's Cut (Y0) on the same engine. Its shaders are YKR's DXIL with other container hashes (one changed), so
+// every hash list holds the Yakuza Kiwami hash, then the Y0 one where it differs: each game only draws with its own. The exe layouts differ, see
+// "exe_layouts".
+
 namespace
 {
    // These read the fp16 scene into a target that isn't upgraded: ps_down_sample_2x4 (the glow source) and ps_glow_pass0 (its threshold) an 8-bit
    // one, ps_down_sample_4x4_with_glare (the auto exposure meter source) an R32 one. Their replacements read the scene as vanilla stored it (see
    // "YKR_SampleVanillaScene"), on the draws flagged in "OnDrawOrDispatch()". Not ps_down_sample_4x4 0x53B63FF4: it reads the 8-bit glow copy.
-   const ShaderHashesList shader_hashes_vanilla_scene_sources = {.pixel_shaders = {0xEDB2FBDE, 0x88B980FC, 0x68A0C136}};
+   const ShaderHashesList shader_hashes_vanilla_scene_sources = {.pixel_shaders = {0xEDB2FBDE, 0x5A5BE41A, 0x88B980FC, 0x2AAE2239, 0x68A0C136, 0x78571879}};
 
    // SMAA in place of FXAA. D3D12 release builds don't know the resources behind the SRVs, so the inputs are taken where they are
    // written: the scene depth is the depth target of the depth + normals prepass (ps_normal, ps_normal_pt, ps_normal_tree, _pt, and the
    // characters' ps_normal_mask_n, _pt, _wk: the main menu's scene has only those), the canvas FXAA reads is the target of
    // ps_resolve_alphaluma (the ccr output with luma in alpha, for FXAA).
-   const ShaderHashesList shader_hashes_depth_prepass = {.pixel_shaders = {0x3042199D, 0x4FA302B9, 0x4F16A152, 0xD9458156, 0x8146B106, 0xB805419B, 0x898DF083}};
-   const ShaderHashesList shader_hashes_fxaa_input = {.pixel_shaders = {0xBF71EF76}};
+   const ShaderHashesList shader_hashes_depth_prepass = {.pixel_shaders = {0x3042199D, 0x290B6E5D, 0x4FA302B9, 0xAD541A31, 0x4F16A152, 0xB61B8C83, 0xD9458156, 0x9F23D6A5, 0x8146B106, 0xFAE558D6, 0xB805419B, 0x36BFA986, 0x898DF083, 0xEE07C817}};
+   const ShaderHashesList shader_hashes_fxaa_input = {.pixel_shaders = {0xBF71EF76, 0x44600EFD}};
    // fx_ssao_test, fx_ssao: their t0 is the scene depth, complete there and in a state pixel shaders read, so the predication draws from it at that
    // point
-   const ShaderHashesList shader_hashes_ssao = {.pixel_shaders = {0x5F373FFF, 0x83F4F60B}};
+   const ShaderHashesList shader_hashes_ssao = {.pixel_shaders = {0x5F373FFF, 0xCDC0E29D, 0x83F4F60B, 0x78F5B268}};
    // The low-res depth draw (t0 = the full D32S8, SV_Depth out), where DLSS' depth copy is taken. It comes after the hair prepass draws, which
    // write depth after the SSAO draw, so DLSS' depth has the hair. A depth is cleared later in the frame, it's unclear whether it's this one.
    const ShaderHashesList shader_hashes_depth_copy = {.pixel_shaders = {0x053562E5}};
    // fx_fxaa311 q-low, q-medium, q-high, q-ultra. The "linear" permutations read a linear canvas: they stay
-   const ShaderHashesList shader_hashes_fxaa = {.pixel_shaders = {0x47272CCB, 0xF1B4271C, 0xE4123563, 0x03933167}};
+   const ShaderHashesList shader_hashes_fxaa = {.pixel_shaders = {0x47272CCB, 0x752C4AA5, 0xF1B4271C, 0xAE593712, 0xE4123563, 0x3DA841CC, 0x03933167, 0x2A2155F8}};
 
    // XeGTAO in place of the game's SSAO (FUN_140864d90, see "DrawXeGTAO()"): it runs at fx_ssao_test, which is skipped with fx_ssao_temporal_filter
    // and the 8 ps_ssao_blur draws; ps_ssao_upsampling writes the AO into the alpha of the screen shadow mask (the materials' t13.w, color write
    // mask A), XeGTAO's goes there in its place
-   const ShaderHashesList shader_hashes_ssao_test = {.pixel_shaders = {0x5F373FFF}};
-   const ShaderHashesList shader_hashes_ssao_filters = {.pixel_shaders = {0xC806318D, 0x2AA0CC2B}};
-   const ShaderHashesList shader_hashes_ssao_upsampling = {.pixel_shaders = {0x18B4D161}};
+   const ShaderHashesList shader_hashes_ssao_test = {.pixel_shaders = {0x5F373FFF, 0xCDC0E29D}};
+   const ShaderHashesList shader_hashes_ssao_filters = {.pixel_shaders = {0xC806318D, 0xE0D04C3C, 0x2AA0CC2B, 0x752FDD43}};
+   const ShaderHashesList shader_hashes_ssao_upsampling = {.pixel_shaders = {0x18B4D161, 0x1D856D98}};
    constexpr uint16_t gtao_depth_mip_count = 5; // "XE_GTAO_DEPTH_MIP_LEVELS" in "Shaders/Includes/XeGTAO.hlsl"
    // No blending, only the channels of "write_mask"
    constexpr D3D12_RENDER_TARGET_BLEND_DESC GetMaskedOpaqueBlend(UINT write_mask)
@@ -69,16 +73,16 @@ namespace
    constexpr D3D12_RENDER_TARGET_BLEND_DESC alpha_only_blend = GetMaskedOpaqueBlend(D3D12_COLOR_WRITE_ENABLE_ALPHA);
    // The glow (FUN_1402e7c70, see "DrawLumaBloom()"): glow_pass0 writes its level 0, the 8 glow_pass1 draws (the chromatic aberration variant
    // 0x8B729110 isn't replaced) blur it down to 4 levels, which glow_pass2 sums with level 0 (glow_pass2_5 0x928D48D6 isn't replaced either)
-   const ShaderHashesList shader_hashes_glow_pass0 = {.pixel_shaders = {0x88B980FC}};
-   const ShaderHashesList shader_hashes_glow_pass1 = {.pixel_shaders = {0x4050FD15}};
-   const ShaderHashesList shader_hashes_glow_pass1_ca = {.pixel_shaders = {0x8B729110}};
-   const ShaderHashesList shader_hashes_glow_pass2 = {.pixel_shaders = {0x1EE5A3E2}};
-   const ShaderHashesList shader_hashes_glow_pass2_5 = {.pixel_shaders = {0x928D48D6}}; // In place of glow_pass2 in some stages, same target
+   const ShaderHashesList shader_hashes_glow_pass0 = {.pixel_shaders = {0x88B980FC, 0x2AAE2239}};
+   const ShaderHashesList shader_hashes_glow_pass1 = {.pixel_shaders = {0x4050FD15, 0x5E75F1D1}};
+   const ShaderHashesList shader_hashes_glow_pass1_ca = {.pixel_shaders = {0x8B729110, 0xB4190489}};
+   const ShaderHashesList shader_hashes_glow_pass2 = {.pixel_shaders = {0x1EE5A3E2, 0xB8BB6184}};
+   const ShaderHashesList shader_hashes_glow_pass2_5 = {.pixel_shaders = {0x928D48D6, 0xF1545D7A}}; // In place of glow_pass2 in some stages, same target
    // The glow composite (FUN_1402dde60 -> FUN_1402e8840, after DoF): the glow target (glow_pass2's, RT 0x45) added onto the scene by
    // ps_flickerfree_fast, a plain copy the game also draws opaque elsewhere: only this draw blends ONE/ONE. The exposure meter (copy 0x7561D004,
    // ps_down_sample_4x4, with_glare 0x68A0C136) and the water read the glow target before it, so "Bloom Intensity" is applied here, not in the
    // target
-   const ShaderHashesList shader_hashes_glow_composite = {.pixel_shaders = {0xBA1E66BE}};
+   const ShaderHashesList shader_hashes_glow_composite = {.pixel_shaders = {0xBA1E66BE, 0xD30DE54B}};
    constexpr uint32_t bloom_mip_count = 4; // 512x256 down to 64x32, the vanilla levels
    // c_ps_user (cb9, PS b9) in the engine's constant mirror: "FUN_1400f29c0(row, data, rows)" writes it with descriptor 0x35102002190000 | row << 4,
    // whose bits 44+ are its base in the data area (see "GetConstantMirror()")
@@ -87,15 +91,15 @@ namespace
    // The color correct (ccr) permutations: every ps_ccr_* (but ps_texture_a255) and the 3 fx_ccr_*_mask, a second ccr over a copy of the first
    // one's output. The first ccr's t0 is the fp16 scene, rt0 of the draw right before it on its list (the glow composite, or a late particle): DLAA
    // runs on it there, before the grade.
-   const ShaderHashesList shader_hashes_color_correct = {.pixel_shaders = {0x6D1C9FA9, 0x58F2C4F0, 0x9DAF7DB7, 0x9ECD97D6, 0x61966971, 0xB3FB5120, 0x17B5EBE2, 0x06317C91, 0xB65DCB82, 0x610F5616, 0x5ED223C8, 0x1CA987C6, 0xFC89801D, 0xEE029834, 0x40982C7F,
-                                                            0xCB74D2A0, 0x4E638B19, 0x6A3DAC9E, 0xB82F56C5, 0x56F12D55, 0x5D77D604, 0xA78E78A7, 0xF0C9699F, 0xD7FA738E, 0x19119791, 0x6BCBF281, 0x20579838, 0xC29C4AB0, 0xCD437C1A, 0x205D75F8,
-                                                            0x064069A9, 0xEEDDE2B4, 0xC198424E, 0x5EF619B4, 0xB6C95B59, 0x89305791, 0xBF672B8C, 0x5FAFE955, 0xB2A5A291, 0x58953ECA, 0x996843BB, 0x6AB907C7, 0xB0EFB0C5, 0x58514F0F}};
+   const ShaderHashesList shader_hashes_color_correct = {.pixel_shaders = {0x6D1C9FA9, 0x374AD627, 0x58F2C4F0, 0x6BB3F5CA, 0x9DAF7DB7, 0x821B1EEF, 0x9ECD97D6, 0xFD0CFC1A, 0x61966971, 0x4D451698, 0xB3FB5120, 0xEA825DED, 0x17B5EBE2, 0xC41167E8, 0x06317C91, 0x531AE3C2, 0xB65DCB82, 0xE21FFB4D, 0x610F5616, 0x0B1FDA5E, 0x5ED223C8, 0x55725573, 0x1CA987C6, 0x666F4F66, 0xFC89801D, 0xF7084089, 0xEE029834, 0x082680F6, 0x40982C7F, 0x78CC3CC7,
+                                                            0xCB74D2A0, 0xD9569579, 0x4E638B19, 0x730E5427, 0x6A3DAC9E, 0x6AA3023E, 0xB82F56C5, 0xD11A0E54, 0x56F12D55, 0x088E8283, 0x5D77D604, 0x2E5B0380, 0xA78E78A7, 0x2D43043E, 0xF0C9699F, 0xB34FBFA4, 0xD7FA738E, 0x3A09E0B6, 0x19119791, 0xD2421305, 0x6BCBF281, 0x8219A12C, 0x20579838, 0x2F965246, 0xC29C4AB0, 0x9B262F30, 0xCD437C1A, 0x97DD473F, 0x205D75F8, 0xF2F09A4E,
+                                                            0x064069A9, 0x2EC53A03, 0xEEDDE2B4, 0x9F71E68D, 0xC198424E, 0x7E6401DB, 0x5EF619B4, 0x3680579F, 0xB6C95B59, 0xAC65E7BC, 0x89305791, 0x1EBB2351, 0xBF672B8C, 0xDA24F077, 0x5FAFE955, 0x25E478F2, 0xB2A5A291, 0xF959448C, 0x58953ECA, 0x76F0AF91, 0x996843BB, 0x71F2C053, 0x6AB907C7, 0xB7219688, 0xB0EFB0C5, 0x6A522411, 0x58514F0F, 0x92860786}};
 
    // The color correct of a stage without a grade: a plain copy, whose bytecode other copies share (ps_texture_a255), see "IsUngradedColorCorrect()"
-   const ShaderHashesList shader_hashes_color_correct_ungraded = {.pixel_shaders = {0x99116E8E}};
+   const ShaderHashesList shader_hashes_color_correct_ungraded = {.pixel_shaders = {0x99116E8E, 0xBCC20EE4}};
 
    // ps_small_buf: an offscreen particle buffer over the scene (ONE/INV_SRC_ALPHA, the buffer's alpha is its transmittance), see "DrawReactiveMask()"
-   const ShaderHashesList shader_hashes_particle_composite = {.pixel_shaders = {0xE608934F}};
+   const ShaderHashesList shader_hashes_particle_composite = {.pixel_shaders = {0xE608934F, 0x9E8360DB}};
 
    bool g_smaa_enable = true;
    // Predication only relaxes the edge threshold back to ULTRA's on geometry, never below: off is strictly worse (MoH 2010, ME1)
@@ -122,17 +126,16 @@ namespace
 #else
    constexpr int g_gtao_temporal = 0;
 #endif
-   // The draws of the HUD phases that "Hide Gameplay UI" keeps besides the screen effects (see "screen_effect_nodes"): phase 0x19's copy of the FXAA
+   // The draws of the HUD phases that "Hide Gameplay UI" keeps besides the screen effects (see "ExeLayout::screen_effect_nodes"): phase 0x19's copy of the FXAA
    // output into the output size target ("FUN_140486d50": sys_2d_no_color + ps_texture, the bytecode of ps_flickerfree_fast; ps_texture also draws
    // UI and screen noises in 0x1a), ps_render_fb (and its _d93) and the videos (ps_sofdec, _alpha, _vp9)
    constexpr uint32_t depth_2d_phase = 0x19;
-   constexpr uint32_t depth_2d_copy_vertex_shader = 0x3E35F20E;
-   constexpr uint32_t depth_2d_copy_pixel_shader = 0xBA1E66BE;
-   const ShaderHashesList shader_hashes_hud_phase_kept = {.pixel_shaders = {0xA8F2453C, 0x1C540C83, 0x42769B75, 0x5B3CAE09, 0x549F26AA}};
+   const ShaderHashesList shader_hashes_depth_2d_copy = {.pixel_shaders = {0xBA1E66BE, 0xD30DE54B}, .vertex_shaders = {0x3E35F20E}};
+   const ShaderHashesList shader_hashes_hud_phase_kept = {.pixel_shaders = {0xA8F2453C, 0x455A4B59, 0x1C540C83, 0x8D4D0F94, 0x42769B75, 0x262E5841, 0x5B3CAE09, 0xE37F7CC2, 0x549F26AA, 0x389D5057}};
    // The screen effects' shaders that add their own color over the canvas: sys_diffuse (the fade; also
    // Rain2 before the ccr and the debug primitives), ps_diffuse_dither_a_4x4 (Gradation over, add and subtract; also a world-space draw) and
    // sys_modulatealpha (2D over, random noise add; also the HUD). Not the multiply Gradation, nor the noises that copy the canvas
-   const ShaderHashesList shader_hashes_screen_effect_color = {.pixel_shaders = {0x85067FE9, 0x4CE9E58F, 0x8C7C87AF}};
+   const ShaderHashesList shader_hashes_screen_effect_color = {.pixel_shaders = {0x85067FE9, 0x4CE9E58F, 0xEB109354, 0x8C7C87AF}};
 
    // Every pixel shader "OnDrawOrDispatch()" acts on past "Hide Gameplay UI", but the object prepass, which it finds by vertex shader
    // ("shader_hashes_object_prepass"): most draws are in neither and leave after these two lookups. A list it tests there must be in here
@@ -148,9 +151,7 @@ namespace
 
    // The engine's projection setter "FUN_140babb00(context, const float4x4* projection)": it copies the
    // matrix (row vectors, clip w = -view z) into the context's cb12 mirror, for every pass, on several threads. The main camera's passes pass one
-   // of the global camera slots, the others (shadows, cubemaps, icons, UI) their own matrices. Steam build only (exe TimeDateStamp below).
-   constexpr DWORD game_time_date_stamp = 0x696F498D;
-   constexpr uintptr_t set_projection_rva = 0xBABB00;
+   // of the global camera slots, the others (shadows, cubemaps, icons, UI) their own matrices. Steam builds only (see "exe_layouts").
    // vmovups xmm1, [rdx]; mov rcx, [rcx+0x12C98]; vmovups [rcx+0x3A0], xmm1; vmovups xmm5, [rdx+0x10] (unique)
    constexpr uint8_t set_projection_prologue[] = {0xC5, 0xF8, 0x10, 0x0A, 0x48, 0x8B, 0x89, 0x98, 0x2C, 0x01, 0x00, 0xC5, 0xF8, 0x11, 0x89, 0xA0, 0x03, 0x00, 0x00, 0xC5, 0xF8, 0x10, 0x6A, 0x10};
    // MinHook can't hook it: its disassembler stops at the VEX encoded instructions around the "mov rcx". So the 7 byte "mov rcx" at +4
@@ -160,10 +161,71 @@ namespace
    constexpr uintptr_t set_projection_patch_offset = 4;
    constexpr size_t set_projection_stub_bytes = 11;
    constexpr uint8_t jmp_absolute[] = {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00}; // jmp [rip+0], then the address
-   // The 4 global camera slots' views, then their projections (a matrix each). Slot 1 is the planar reflection's, which gets no jitter.
-   constexpr uintptr_t camera_views_rva = 0x15CBAF0;
-   constexpr uintptr_t camera_projections_rva = 0x15CBBF0;
    constexpr uintptr_t camera_matrix_size = 16 * sizeof(float);
+
+   // The phase 0x1a screen effects' nodes ("FUN_1402de200" registers them). Their vtables have two slots, the destructor then the draw, which records
+   // the effect's draws right there on this thread (the arguments are unused). The HUD draws with the same shaders, so only this tells them apart
+   constexpr size_t screen_effect_node_count = 6;
+   struct ScreenEffectNode
+   {
+      uintptr_t vtable_rva;
+      uintptr_t draw_rva;
+   };
+
+   // What differs between the supported exes, picked by TimeDateStamp: hooks are off for any other build
+   struct ExeLayout
+   {
+      DWORD time_date_stamp;
+      uintptr_t set_projection_rva;
+      // The 4 global camera slots' views, then their projections (a matrix each). Slot 1 is the planar reflection's, which gets no jitter.
+      uintptr_t camera_views_rva;
+      uintptr_t camera_projections_rva;
+      uintptr_t render_globals_rva; // A pointer to the render globals (see "GetConstantMirror()")
+      // In the exe's TLS block
+      uintptr_t tls_thread_number_offset; // 0 until the engine numbers the thread
+      uintptr_t tls_initialized_offset;   // The MSVC on-demand TLS init flag
+      // The phase of the frame the engine records on this thread: "FUN_140488770" writes the action's id there before it binds the action's camera
+      // through the projection setter, the shadow map job "FUN_140160b60" too, and nothing else writes it
+      uintptr_t tls_frame_phase_offset;
+      std::array<ScreenEffectNode, screen_effect_node_count> screen_effect_nodes; // Any order: every node gets the same detour
+   };
+   constexpr std::array<ExeLayout, 2> exe_layouts = {{
+      // Yakuza Kiwami (yakuzakiwami_r.exe)
+      {.time_date_stamp = 0x696F498D,
+         .set_projection_rva = 0xBABB00,
+         .camera_views_rva = 0x15CBAF0,
+         .camera_projections_rva = 0x15CBBF0,
+         .render_globals_rva = 0x1D39AA0,
+         .tls_thread_number_offset = 0x80,
+         .tls_initialized_offset = 0xA8,
+         .tls_frame_phase_offset = 0x3C,
+         .screen_effect_nodes = {{
+            {.vtable_rva = 0xDEF9A8, .draw_rva = 0x2DE100}, // CDrawEffectScreenGradation
+            {.vtable_rva = 0xDEF9B8, .draw_rva = 0x2DDE40}, // CDrawEffectScreenBlockNoise
+            {.vtable_rva = 0xDEF9C8, .draw_rva = 0x2DDE20}, // CDrawEffectScreenAnalogNoise
+            {.vtable_rva = 0xDEF9D8, .draw_rva = 0x2DE1E0}, // CDrawEffectScreenRandomNoise
+            {.vtable_rva = 0xDEF9E8, .draw_rva = 0x2DE060}, // CDrawEffectScreenFade (sys_2d + sys_diffuse)
+            {.vtable_rva = 0xDEF9F8, .draw_rva = 0x2DDDC0}, // CDrawEffectScreen2D
+         }}},
+      // Yakuza 0 Director's Cut (yakuza0_dc.exe). It has no RTTI names, its nodes were matched by their registrar and type byte
+      {.time_date_stamp = 0x6966097B,
+         .set_projection_rva = 0xEB2280,
+         .camera_views_rva = 0x20A55F0,
+         .camera_projections_rva = 0x20A56F0,
+         .render_globals_rva = 0x1745020,
+         .tls_thread_number_offset = 0x08,
+         .tls_initialized_offset = 0x14,
+         .tls_frame_phase_offset = 0x20,
+         .screen_effect_nodes = {{
+            {.vtable_rva = 0x1226398, .draw_rva = 0x36A3E0}, // Gradation
+            {.vtable_rva = 0x1226388, .draw_rva = 0x36A400}, // BlockNoise
+            {.vtable_rva = 0x1226338, .draw_rva = 0x36A450}, // AnalogNoise
+            {.vtable_rva = 0x1226328, .draw_rva = 0x36A4A0}, // RandomNoise
+            {.vtable_rva = 0x1226358, .draw_rva = 0x36A4F0}, // Fade
+            {.vtable_rva = 0x1226348, .draw_rva = 0x36A540}, // 2D, its draw inlined into the node's
+         }}},
+   }};
+   const ExeLayout* exe_layout = nullptr; // Set with "game_module"
 
    using SetProjection = void (*)(void* context, const float* projection);
    SetProjection set_projection_original = nullptr; // Null without the hook (unknown build): no DLAA nor SMAA T2x
@@ -171,11 +233,10 @@ namespace
    bool projection_hook_attempted = false; // At the first present
 
    // The replay thread's constant mirror (the draw world matrix, see "OnDrawOrDispatch()"), from "FUN_1400ee460" and the pre-draw commit
-   // "FUN_140ba5b70": the thread finds its D3D12 context through the exe's TLS, "ctx = *(*(game_module + render_globals_rva) +
+   // "FUN_140ba5b70": the thread finds its D3D12 context through the exe's TLS, "ctx = *(*(game_module + exe_layout->render_globals_rva) +
    // thread_contexts_offset + thread_number * 8)", the engine's fallback context "*(... + fallback_context_offset)" if that is null. The mirror
    // "*(ctx + context_mirror_offset)" holds the cbuffers the commit flushed right before the draw, cb10 (id 0x0a: bones "c_matTBL", the rigid
    // "c_matW"; 3 float4 rows per bone) at "mirror + mirror_data_offset + cb10_base_offset"
-   constexpr uintptr_t render_globals_rva = 0x1D39AA0; // A pointer to the render globals
    constexpr uintptr_t thread_contexts_offset = 0x38A228;
    constexpr uintptr_t fallback_context_offset = 0xC0;
    constexpr uintptr_t context_mirror_offset = 0x12C98;
@@ -185,14 +246,11 @@ namespace
    // 0x60 -> "mirror + 0x480"
    constexpr uintptr_t cb12_base_offset = 0x60;
    constexpr uint64_t cb12_size = 496;
-   constexpr uintptr_t tls_thread_number_offset = 0x80; // In the exe's TLS block, 0 until the engine numbers the thread
-   constexpr uintptr_t tls_initialized_offset = 0xA8;   // The MSVC on-demand TLS init flag
    constexpr uint32_t tls_index_unknown = UINT32_MAX;
-   uint32_t exe_tls_index = tls_index_unknown; // "_tls_index" of the exe, set with "game_module"
-   // The phase of the frame the engine records on this thread: "FUN_140488770" writes the action's id there before it binds the action's camera
-   // through the projection setter, the shadow map job "FUN_140160b60" too, and nothing else writes it. The actions run in id order: 0x17 the post
-   // effects with the color correct (where DLAA draws) last, 0x18 FXAA, 0x19 the world-space HUD, 0x1a the 2D
-   constexpr uintptr_t tls_frame_phase_offset = 0x3C;
+   // "_tls_index" of the exe, set with "game_module". Y0's code reads slot 0 directly, which is also its TLS directory's index
+   uint32_t exe_tls_index = tls_index_unknown;
+   // The phases of the frame (see "ExeLayout::tls_frame_phase_offset"). The actions run in id order: 0x17 the post effects with the color correct
+   // (where DLAA draws) last, 0x18 FXAA, 0x19 the world-space HUD, 0x1a the 2D
    constexpr uint32_t particle_phase = 0x13; // Ends with the offscreen particle buffers and their composites (FUN_1407cb710)
    constexpr uint32_t post_effects_phase = 0x17;
    constexpr uint32_t first_post_anti_aliasing_phase = 0x18;
@@ -207,7 +265,7 @@ namespace
       }
       const auto* const tls_blocks = reinterpret_cast<const uint8_t* const*>(__readgsqword(0x58)); // "ThreadLocalStoragePointer"
       const uint8_t* const tls_block = (tls_blocks ? tls_blocks[exe_tls_index] : nullptr);
-      return ((tls_block && tls_block[tls_initialized_offset] != 0) ? tls_block : nullptr);
+      return ((tls_block && tls_block[exe_layout->tls_initialized_offset] != 0) ? tls_block : nullptr);
    }
 
    // A pass recorded on a worker list may be recorded after the list that reads it, the GPU still runs it first (it's submitted first): last
@@ -278,12 +336,64 @@ namespace
       }
    };
 
-   // See "tls_frame_phase_offset", UINT32_MAX without the TLS block
+   // See "ExeLayout::tls_frame_phase_offset", UINT32_MAX without the TLS block
    uint32_t GetFramePhase()
    {
       const uint8_t* const tls_block = GetExeTlsBlock();
-      return (tls_block ? *reinterpret_cast<const uint32_t*>(tls_block + tls_frame_phase_offset) : UINT32_MAX);
+      return (tls_block ? *reinterpret_cast<const uint32_t*>(tls_block + exe_layout->tls_frame_phase_offset) : UINT32_MAX);
    }
+
+   // "MotionVectorShaders::PAIRS", then the same pairs under Y0's hashes: their DXIL is the same, so the patched code serves both
+   constexpr std::array<std::pair<uint32_t, uint32_t>, 20> y0_motion_vector_hashes = {{
+      {0x026FFF36, 0x47138318}, // vs_normal_skin_n
+      {0x6A6B42A3, 0x3A99DC0C}, // vs_depth_skin_pt
+      {0x6AE49DE2, 0x3CD0C1DD}, // vs_normal_skin_n_pt
+      {0xC3E471F7, 0xA0E3F3F0}, // vs_normal_skin_pt
+      {0xD5A379DD, 0x68467638}, // vs_depth_skin
+      {0xDBB9339C, 0x4AB4EC35}, // vs_normal_skin
+      {0xEEFE68EE, 0x07B594F4}, // vs_normal_skin_n_wk
+      {0x0ED40764, 0xC20DFEC0}, // vs_normal_rigid_pt
+      {0x277CAA28, 0xC2901A99}, // vs_normal_rigid
+      {0x74E0172A, 0x09ADA7A6}, // vs_depth_rigid_tree_2d
+      {0x3042199D, 0x290B6E5D}, // ps_normal
+      {0x67460504, 0x5DF51494}, // ps_normal_mask_pt
+      {0x8146B106, 0xFAE558D6}, // ps_normal_mask_n
+      {0x898DF083, 0xEE07C817}, // ps_normal_mask_n_wk
+      {0xB805419B, 0x36BFA986}, // ps_normal_mask_n_pt
+      {0xBF3BF1B6, 0x1E39845F}, // ps_depth_pt
+      {0xC7813028, 0xD361D930}, // ps_normal_mask
+      {0xED7A1AD9, 0x3102893E}, // ps_depth
+      {0x4FA302B9, 0xAD541A31}, // ps_normal_pt
+      {0x4F16A152, 0xB61B8C83}, // ps_normal_tree
+   }};
+   constexpr auto motion_vector_pairs = []
+   {
+      constexpr size_t ykr_pair_count = std::size(MotionVectorShaders::PAIRS);
+      // A hash missing from the table throws, which fails the compilation
+      const auto to_y0 = [](uint32_t ykr_hash)
+      {
+         const auto entry = std::ranges::find(y0_motion_vector_hashes, ykr_hash, &std::pair<uint32_t, uint32_t>::first);
+         if (entry == y0_motion_vector_hashes.end())
+         {
+            throw "A motion vector shader without a Y0 hash";
+         }
+         return entry->second;
+      };
+      std::array<MotionVectorShaders::Pair, ykr_pair_count * 2> pairs = {};
+      for (size_t i = 0; i < ykr_pair_count; i++)
+      {
+         const MotionVectorShaders::Pair& pair = MotionVectorShaders::PAIRS[i];
+         pairs[i] = pair;
+         pairs[ykr_pair_count + i] = {
+            .vertex_shader_hash = to_y0(pair.vertex_shader_hash),
+            .vertex_shader_code = pair.vertex_shader_code,
+            .pixel_shader_hash = to_y0(pair.pixel_shader_hash),
+            .pixel_shader_code = pair.pixel_shader_code,
+            .kind = pair.kind,
+         };
+      }
+      return pairs;
+   }();
 
    // The vertex shaders of the depth prepass draws with a world matrix in cb10 (bone 0, or a rigid part's c_matW: "FUN_1400f1180" uploads both
    // as id 0x0a): the characters' (ps_normal_mask_n*), the skinned ps_normal, the hair, then the rigid world's
@@ -292,7 +402,7 @@ namespace
    const ShaderHashesList shader_hashes_object_prepass = []
    {
       ShaderHashesList<ShaderHashesCount::Multiple> hashes;
-      for (const MotionVectorShaders::Pair& pair : MotionVectorShaders::PAIRS)
+      for (const MotionVectorShaders::Pair& pair : motion_vector_pairs)
       {
          hashes.vertex_shaders.insert(pair.vertex_shader_hash);
       }
@@ -302,7 +412,7 @@ namespace
    const ShaderHashesList shader_hashes_rigid_prepass = []
    {
       ShaderHashesList<ShaderHashesCount::Multiple> hashes;
-      for (const MotionVectorShaders::Pair& pair : MotionVectorShaders::PAIRS)
+      for (const MotionVectorShaders::Pair& pair : motion_vector_pairs)
       {
          if (pair.kind == MotionVectorShaders::Kind::RIGID_MATRIX)
          {
@@ -574,17 +684,17 @@ namespace
       return object_motion_thread_slot.index;
    }
 
-   // The pipeline variants of the patched pairs (see "FindOrCreateD3D12GameVariant()"), one per pair, in the order of "MotionVectorShaders::PAIRS".
+   // The pipeline variants of the patched pairs (see "FindOrCreateD3D12GameVariant()"), one per pair, in the order of "motion_vector_pairs".
    // Only pipelines that write depth with one render target are patched: the test-only redraw of the same shaders must not be
    const D3D12GameVariant& GetObjectMotionVariant(size_t pair_index)
    {
-      constexpr size_t pair_count = std::size(MotionVectorShaders::PAIRS);
+      constexpr size_t pair_count = motion_vector_pairs.size();
       static const std::array<std::array<D3D12StageReplacement, 2>, pair_count> stages = []
       {
          std::array<std::array<D3D12StageReplacement, 2>, pair_count> result = {};
          for (size_t i = 0; i < pair_count; i++)
          {
-            const MotionVectorShaders::Pair& pair = MotionVectorShaders::PAIRS[i];
+            const MotionVectorShaders::Pair& pair = motion_vector_pairs[i];
             result[i] = {{{.type = reshade::api::pipeline_subobject_type::vertex_shader, .stream_type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, .shader_hash = pair.vertex_shader_hash, .original = nullptr, .code = pair.vertex_shader_code},
                {.type = reshade::api::pipeline_subobject_type::pixel_shader, .stream_type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, .shader_hash = pair.pixel_shader_hash, .original = nullptr, .code = pair.pixel_shader_code}}};
          }
@@ -655,12 +765,12 @@ namespace
 
    void SetProjectionDetour(void* context, const float* projection)
    {
-      const uintptr_t offset = reinterpret_cast<uintptr_t>(projection) - (game_module + camera_projections_rva);
+      const uintptr_t offset = reinterpret_cast<uintptr_t>(projection) - (game_module + exe_layout->camera_projections_rva);
       const uint32_t slot = ((offset % camera_matrix_size == 0 && offset / camera_matrix_size < 4) ? uint32_t(offset / camera_matrix_size) : 4);
       // A draw that sets its own copy of the main camera's projection (the main menu's characters' forward pass) depth tests against the
       // prepass, which had the jitter: it needs it too, or whole triangles fail the test. ponytail: a copy read while the engine writes slot 0
       // can tear, that call then goes unjittered
-      const bool main_camera_copy = (slot == 4 && std::memcmp(projection, reinterpret_cast<const void*>(game_module + camera_projections_rva), camera_matrix_size) == 0);
+      const bool main_camera_copy = (slot == 4 && std::memcmp(projection, reinterpret_cast<const void*>(game_module + exe_layout->camera_projections_rva), camera_matrix_size) == 0);
       if (slot == 1 || (slot == 4 && !main_camera_copy))
       {
          set_projection_original(context, projection);
@@ -682,7 +792,7 @@ namespace
          if (motion_active && slot == 0)
          {
             CameraState::Capture& capture = camera_state.capture.emplace(CameraState::Capture{.projection = jittered, .jitter_pixels = camera_state.jitter_pixels, .jitter_ndc = camera_state.jitter_ndc});
-            std::copy_n(reinterpret_cast<const float*>(game_module + camera_views_rva), 16, capture.view.data());
+            std::copy_n(reinterpret_cast<const float*>(game_module + exe_layout->camera_views_rva), 16, capture.view.data());
          }
          // NDC x = clip x / -view z, so _31 and _32 (view z's) move it by minus themselves
          jittered[8] -= camera_state.jitter_ndc[0];
@@ -709,23 +819,8 @@ namespace
       return written;
    }
 
-   // The phase 0x1a screen effects' nodes ("FUN_1402de200" registers them). Their vtables have two slots, the destructor then the draw, which records
-   // the effect's draws right there on this thread (the arguments are unused). The HUD draws with the same shaders, so only this tells them apart
-   struct ScreenEffectNode
-   {
-      uintptr_t vtable_rva;
-      uintptr_t draw_rva;
-   };
-   constexpr std::array<ScreenEffectNode, 6> screen_effect_nodes = {{
-      {.vtable_rva = 0xDEF9A8, .draw_rva = 0x2DE100}, // CDrawEffectScreenGradation
-      {.vtable_rva = 0xDEF9B8, .draw_rva = 0x2DDE40}, // CDrawEffectScreenBlockNoise
-      {.vtable_rva = 0xDEF9C8, .draw_rva = 0x2DDE20}, // CDrawEffectScreenAnalogNoise
-      {.vtable_rva = 0xDEF9D8, .draw_rva = 0x2DE1E0}, // CDrawEffectScreenRandomNoise
-      {.vtable_rva = 0xDEF9E8, .draw_rva = 0x2DE060}, // CDrawEffectScreenFade (sys_2d + sys_diffuse)
-      {.vtable_rva = 0xDEF9F8, .draw_rva = 0x2DDDC0}, // CDrawEffectScreen2D
-   }};
    using ScreenEffectDraw = void (*)(void* node, void* a, void* b, void* c);
-   std::array<ScreenEffectDraw, screen_effect_nodes.size()> screen_effect_draw_originals = {};
+   std::array<ScreenEffectDraw, screen_effect_node_count> screen_effect_draw_originals = {};
    thread_local uint32_t screen_effect_depth = 0; // Inside a screen effect node's draw on this thread
 
    template <size_t I>
@@ -735,12 +830,12 @@ namespace
       screen_effect_draw_originals[I](node, a, b, c);
       screen_effect_depth--;
    }
-   constexpr std::array<ScreenEffectDraw, screen_effect_nodes.size()> screen_effect_detours = {&ScreenEffectDrawDetour<0>, &ScreenEffectDrawDetour<1>, &ScreenEffectDrawDetour<2>, &ScreenEffectDrawDetour<3>, &ScreenEffectDrawDetour<4>, &ScreenEffectDrawDetour<5>};
+   constexpr std::array<ScreenEffectDraw, screen_effect_node_count> screen_effect_detours = {&ScreenEffectDrawDetour<0>, &ScreenEffectDrawDetour<1>, &ScreenEffectDrawDetour<2>, &ScreenEffectDrawDetour<3>, &ScreenEffectDrawDetour<4>, &ScreenEffectDrawDetour<5>};
 
    // One aligned pointer write, safe while another thread calls it
    bool WriteScreenEffectDraw(uintptr_t module, size_t i, ScreenEffectDraw draw)
    {
-      auto* const slot = reinterpret_cast<void**>(module + screen_effect_nodes[i].vtable_rva + sizeof(void*));
+      auto* const slot = reinterpret_cast<void**>(module + exe_layout->screen_effect_nodes[i].vtable_rva + sizeof(void*));
       DWORD old_protection = 0;
       if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protection))
       {
@@ -755,12 +850,14 @@ namespace
    {
       auto* const module = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
       const auto* const nt_headers = reinterpret_cast<const IMAGE_NT_HEADERS64*>(module + reinterpret_cast<const IMAGE_DOS_HEADER*>(module)->e_lfanew);
-      uint8_t* const set_projection = module + set_projection_rva;
-      if (nt_headers->FileHeader.TimeDateStamp != game_time_date_stamp || std::memcmp(set_projection, set_projection_prologue, sizeof(set_projection_prologue)) != 0)
+      const auto layout = std::ranges::find(exe_layouts, nt_headers->FileHeader.TimeDateStamp, &ExeLayout::time_date_stamp);
+      uint8_t* const set_projection = ((layout != exe_layouts.end()) ? module + layout->set_projection_rva : nullptr);
+      if (!set_projection || std::memcmp(set_projection, set_projection_prologue, sizeof(set_projection_prologue)) != 0)
       {
          reshade::log::message(reshade::log::level::warning, "[DLAA] Unknown game build (its projection code isn't where expected), so DLAA is unavailable");
          return;
       }
+      exe_layout = &*layout;
       game_module = uintptr_t(module);
       // The TLS directory's index slot is a VA of the loaded image, the loader numbered it already
       if (const DWORD tls_directory_rva = nt_headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress; tls_directory_rva != 0)
@@ -770,12 +867,12 @@ namespace
       }
 
       // The screen effect nodes' draws, swapped in their vtables
-      bool screen_effects_hooked = std::ranges::all_of(screen_effect_nodes, [module](const ScreenEffectNode& node)
+      bool screen_effects_hooked = std::ranges::all_of(exe_layout->screen_effect_nodes, [module](const ScreenEffectNode& node)
          { return *reinterpret_cast<const uintptr_t*>(module + node.vtable_rva + sizeof(void*)) == uintptr_t(module + node.draw_rva); });
-      for (size_t i = 0; screen_effects_hooked && i < screen_effect_nodes.size(); i++)
+      for (size_t i = 0; screen_effects_hooked && i < screen_effect_node_count; i++)
       {
          // Before its detour runs. Checked above to be the game's
-         screen_effect_draw_originals[i] = reinterpret_cast<ScreenEffectDraw>(module + screen_effect_nodes[i].draw_rva);
+         screen_effect_draw_originals[i] = reinterpret_cast<ScreenEffectDraw>(module + exe_layout->screen_effect_nodes[i].draw_rva);
          screen_effects_hooked = WriteScreenEffectDraw(uintptr_t(module), i, screen_effect_detours[i]);
       }
       if (!screen_effects_hooked)
@@ -819,7 +916,7 @@ namespace
       }
    }
 
-   // The constant mirror of the draw being recorded on this thread (see "render_globals_rva"). The engine flushes it right before
+   // The constant mirror of the draw being recorded on this thread (see "ExeLayout::render_globals_rva"). The engine flushes it right before
    // "DrawIndexedInstanced()" on the thread that replays the draw, so from ReShade's draw event it holds this draw's constants. Null without
    // that: unknown build, a thread the engine hasn't numbered (its allocator is never called from here), or no context. Plain reads: no
    // lock, no allocation.
@@ -830,8 +927,8 @@ namespace
       {
          return nullptr;
       }
-      const uint32_t thread_number = *reinterpret_cast<const uint32_t*>(tls_block + tls_thread_number_offset);
-      const uint8_t* const render_globals = *reinterpret_cast<const uint8_t* const*>(game_module + render_globals_rva);
+      const uint32_t thread_number = *reinterpret_cast<const uint32_t*>(tls_block + exe_layout->tls_thread_number_offset);
+      const uint8_t* const render_globals = *reinterpret_cast<const uint8_t* const*>(game_module + exe_layout->render_globals_rva);
       if (thread_number == 0 || !render_globals)
       {
          return nullptr;
@@ -1536,7 +1633,7 @@ public:
       ASSERT_ONCE_MSG(loaded, "Failed to load the materials' DXP recipe");
    }
 
-   // Continues the materials' inline tonemap in HDR and guards their light buffer reads (Shaders/Yakuza Kiwami/Recipes/material_hdr.recipe.yml).
+   // Continues the materials' inline tonemap in HDR and guards their light buffer reads (Shaders/Yakuza 0 DC and Kiwami/Recipes/material_hdr.recipe.yml).
    // Called on the threads the game creates its pipelines on. A replacement file of the same shader wins over it.
    std::optional<dxp::RecipeReport> PatchShaderRecipeSync(DeviceData& device_data, const Patch::ShaderPatchRequest& request) override
    {
@@ -1571,7 +1668,7 @@ public:
       if (g_hide_ui && screen_effect_depth == 0 && !original_shader_hashes.Contains(shader_hashes_hud_phase_kept))
       {
          const uint32_t hud_phase = GetFramePhase();
-         const bool is_depth_2d_copy = hud_phase == depth_2d_phase && original_shader_hashes.Contains(depth_2d_copy_vertex_shader, reshade::api::shader_stage::vertex) && original_shader_hashes.Contains(depth_2d_copy_pixel_shader, reshade::api::shader_stage::pixel);
+         const bool is_depth_2d_copy = hud_phase == depth_2d_phase && original_shader_hashes.ContainsAll(shader_hashes_depth_2d_copy);
          if (hud_phase > first_post_anti_aliasing_phase && hud_phase <= last_post_anti_aliasing_phase && !is_depth_2d_copy)
          {
             return DrawOrDispatchOverrideType::Replaced;
@@ -1617,9 +1714,9 @@ public:
          {
             std::memcpy(world.emplace().data(), mirror + mirror_data_offset + cb10_base_offset, world_matrix_size);
          }
-         const auto pair = std::ranges::find_if(MotionVectorShaders::PAIRS, [&original_shader_hashes](const MotionVectorShaders::Pair& candidate)
+         const auto pair = std::ranges::find_if(motion_vector_pairs, [&original_shader_hashes](const MotionVectorShaders::Pair& candidate)
             { return candidate.vertex_shader_hash == original_shader_hashes.vertex_shaders[0] && candidate.pixel_shader_hash == original_shader_hashes.pixel_shaders[0]; });
-         motion_vector_pair = ((pair != std::end(MotionVectorShaders::PAIRS)) ? &*pair : nullptr);
+         motion_vector_pair = ((pair != std::end(motion_vector_pairs)) ? &*pair : nullptr);
       }
       const bool is_normals_prepass = original_shader_hashes.Contains(shader_hashes_depth_prepass);
       if (is_normals_prepass || motion_vector_pair)
@@ -2137,7 +2234,7 @@ public:
       // One variant per pair and render target format; the draw keeps the game's pipeline where the variant is refused (the test-only redraw)
       std::array<DXGI_FORMAT, 8> variant_formats = {};
       variant_formats[0] = DXGI_FORMAT(state.render_target_views[0].format);
-      const uint64_t variant_pipeline = (cmd_list_data.bound_cached_pipeline ? FindOrCreateD3D12GameVariant(*cmd_list_data.bound_cached_pipeline, GetObjectMotionVariant(pair - std::begin(MotionVectorShaders::PAIRS)), variant_formats) : 0);
+      const uint64_t variant_pipeline = (cmd_list_data.bound_cached_pipeline ? FindOrCreateD3D12GameVariant(*cmd_list_data.bound_cached_pipeline, GetObjectMotionVariant(pair - motion_vector_pairs.data()), variant_formats) : 0);
       if (variant_pipeline == 0)
       {
          return refuse(MV_REFUSED_NO_VARIANT);
@@ -2635,7 +2732,7 @@ public:
          return false;
       }
       // Row vectors, right-handed, standard Z
-      const auto* const projection = reinterpret_cast<const float*>(game_module + camera_projections_rva);
+      const auto* const projection = reinterpret_cast<const float*>(game_module + exe_layout->camera_projections_rva);
       const float p11 = projection[0];
       const float p22 = projection[5];
       // The game's radius, as the engine wrote it into its constant mirror for this draw (FUN_140864d90, see Luma_YK_XeGTAO.hlsl)
@@ -3304,7 +3401,7 @@ public:
    {
       ImGui::PushTextWrapPos(0.f);
       ImGui::Text(
-         "Luma for \"Yakuza Kiwami\" is developed by DristoforColumb and is open source and free.\n"
+         "Luma for \"Yakuza Kiwami\" and \"Yakuza 0 Director's Cut\" is developed by DristoforColumb and is open source and free.\n"
          "It adds HDR, DLAA, FSR 3/4 or XeSS native anti-aliasing or Luma TAA, and replaces the game's FXAA with SMAA (with T2x), its bloom with a smoother one and its SSAO with XeGTAO or GT-VBAO, plus 16x anisotropic filtering.\n"
          "Enable FXAA Quality in the game's graphics settings for SMAA to apply.\n"
          "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
@@ -3362,7 +3459,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 {
    if (ul_reason_for_call == DLL_PROCESS_ATTACH)
    {
-      Globals::SetGlobals(PROJECT_NAME, "Yakuza Kiwami Luma mod", "", 1);
+      Globals::SetGlobals(PROJECT_NAME, "Yakuza Kiwami + Yakuza 0 Director's Cut Luma mod", "", 1);
+
+      // Y0 dumps its shaders in their own folder
+      if (System::GetProcessExecutableName() == "yakuza0_dc.exe")
+      {
+         sub_game_shaders_appendix = "Y0";
+      }
 
       for (const auto hash : shader_hashes_color_correct.pixel_shaders)
       {
@@ -3401,10 +3504,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
    }
    else if (ul_reason_for_call == DLL_PROCESS_DETACH)
    {
-      for (size_t i = 0; game_module != 0 && i < screen_effect_nodes.size(); i++)
+      for (size_t i = 0; game_module != 0 && i < screen_effect_node_count; i++)
       {
          // Not if something else hooked it after
-         if (*reinterpret_cast<const uintptr_t*>(game_module + screen_effect_nodes[i].vtable_rva + sizeof(void*)) == reinterpret_cast<uintptr_t>(screen_effect_detours[i]))
+         if (*reinterpret_cast<const uintptr_t*>(game_module + exe_layout->screen_effect_nodes[i].vtable_rva + sizeof(void*)) == reinterpret_cast<uintptr_t>(screen_effect_detours[i]))
          {
             WriteScreenEffectDraw(game_module, i, screen_effect_draw_originals[i]);
          }
@@ -3412,7 +3515,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       if (set_projection_original)
       {
          // ponytail: the relay and the stub stay (a thread may still be in them), 64 bytes
-         uint8_t* const set_projection = reinterpret_cast<uint8_t*>(game_module + set_projection_rva);
+         uint8_t* const set_projection = reinterpret_cast<uint8_t*>(game_module + exe_layout->set_projection_rva);
          uint8_t patched[16];
          std::copy_n(set_projection, 16, patched);
          WriteCodeAtomically(set_projection, patched, set_projection_prologue);
