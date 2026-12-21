@@ -142,7 +142,10 @@ namespace MotionVectorPatch
       for (size_t i = 0; i < first_body; i++)
       {
          const Instruction& instruction = instructions[i];
-         if (instruction.opcode == D3D10_SB_OPCODE_DCL_INDEX_RANGE || instruction.opcode == D3D11_SB_OPCODE_DCL_FUNCTION_BODY)
+         // An input index range is read only, the same in both runs (Persona 4 Golden's skinning weights, v7-v12), unless the second
+         // run's POSITION is redirected; an output one would index the redirected writes
+         const bool input_index_range = instruction.opcode == D3D10_SB_OPCODE_DCL_INDEX_RANGE && !previous_vertices && DECODE_D3D10_SB_OPERAND_TYPE(tokens[instruction.begin + 1]) == D3D10_SB_OPERAND_TYPE_INPUT;
+         if ((instruction.opcode == D3D10_SB_OPCODE_DCL_INDEX_RANGE && !input_index_range) || instruction.opcode == D3D11_SB_OPCODE_DCL_FUNCTION_BODY)
             return (*error = "declarations", std::vector<uint8_t>());
          // A 1D immediate register: operand token, then the slot
          if (is_resource_declaration(instruction.opcode) && (instruction.length < 3 || DECODE_D3D10_SB_OPERAND_TYPE(tokens[instruction.begin + 1]) != D3D10_SB_OPERAND_TYPE_RESOURCE || DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(tokens[instruction.begin + 1]) != D3D10_SB_OPERAND_INDEX_1D || tokens[instruction.begin + 2] >= layout.resource_slots))
