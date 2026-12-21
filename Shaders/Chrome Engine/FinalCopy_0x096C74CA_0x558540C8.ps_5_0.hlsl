@@ -7,30 +7,9 @@
 // vanilla copy.
 // clang-format off
 #include "Includes/Common.hlsl"
+#include "../Includes/ExpandedBT709Reinhard.hlsl"
 #include "../Includes/GammaCanvasDisplayMap.hlsl" // GammaCanvasDisplayMapSDR
 // clang-format on
-
-// Expanded BT.709: the BT.709 primaries pulled ~3% outward, white kept. A per-channel curve there whitens a pure BT.709 primary too,
-// which a per-channel curve in BT.709 itself leaves a pure primary at any brightness.
-static const float3x3 BT709_To_ExpandedBT709 = float3x3(
-    0.9340213211, 0.0328342863, 0.0331443926,
-    0.0177500401, 0.9491055673, 0.0331443926,
-    0.0177500401, 0.0328342863, 0.9494156737);
-static const float3x3 ExpandedBT709_To_BT709 = float3x3(
-    1.0720077997, -0.0358346779, -0.0361731218,
-    -0.0193720358, 1.0555451576, -0.0361731218,
-    -0.0193720358, -0.0358346779, 1.0552067137);
-
-// Identity up to the anchor, then a Reinhard toward the peak whose blend term exp(-0.01 / t^2) is flat at the anchor (every derivative
-// 0, so the join is smooth). Monotonic. It already bends below paper white: 1 lands at 0.91 at 1000 nits over a 203 nits paper white,
-// 0.75 at 400. The way back from expanded BT.709 can exceed the peak by 1.6%.
-float3 ReinhardPiecewiseSmooth(float3 x, float peak, float anchor)
-{
-   const float range = peak - anchor;
-   const float3 t = max(x - anchor, 0.0) / range;
-   const float3 s = exp(-0.01 / max(t * t, FLT_MIN));
-   return select(x <= anchor, x, anchor + range * t / (1.0 + t * s));
-}
 
 Texture2D<float4> s_tex : register(t0); // 1_RGBA8_SRGB_A (frame + UI) on the final copy
 SamplerState s_tex_sampler : register(s0);
@@ -70,13 +49,10 @@ void main(float4 v0 : SV_POSITION0, float2 uv : TEXCOORD0, out float4 o0 : SV_TA
    // Contrast and saturation ran in the tonemap (scene only).
    [branch] if (LumaSettings.DisplayMode == 1)
    {
-      // A per-channel smooth Reinhard to the peak in expanded BT.709: smooth everywhere (no hue solver, no max-channel switch), and it
-      // bends and whitens bright highlights as the vanilla 8 bit targets' per channel clip did (fire to yellow, then white), primaries
-      // included. The input stays inside BT.709 (clipped above): a channel below the anchor passes unchanged, so a large negative one
-      // would come back as a large positive one.
+      // Clipped at 0 above, as the map needs
       const float paperWhite = max(GamePaperWhiteNits, 1.0); // The peak can't go below paper white (the curve needs it above 0.18)
       const float peak = max(PeakWhiteNits, paperWhite) / paperWhite;
-      rgb = mul(ExpandedBT709_To_BT709, ReinhardPiecewiseSmooth(mul(BT709_To_ExpandedBT709, rgb), peak, 0.18));
+      rgb = ReinhardExpandedBT709(rgb, peak);
    }
    else
    {
