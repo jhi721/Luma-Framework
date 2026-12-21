@@ -34,6 +34,7 @@
 #include "VertexShaderRegisters.h"
 #include "D3D9StateFilter.h"
 #include "..\..\Core\includes\patched_draws.h"
+#include "..\..\Core\includes\coverage_patch.h"
 
 // dgVoodoo's present blit (one hash on both builds)
 static constexpr uint32_t kPresentBlitHash = 0x880A17D3;
@@ -148,6 +149,16 @@ static bool g_smaa_pred_debug = false;      // The predication mask instead of t
 static constexpr bool g_smaa_predication = true;
 static constexpr float g_smaa_pred_tolerance = 0.02f;
 #endif
+// "Luma MSAA Enable", with the game's MSAA on: Core's HDR-weighted resolve ("DrawMSAAResolve()") of the fp16 canvas in place of the
+// hardware one, and alpha to coverage on the alpha tested materials (Kung Fu Panda's)
+static bool g_msaa_resolve_enable = true;
+#if DEVELOPMENT
+static bool g_msaa_coverage_enable = true; // The alpha to coverage half, for A/B
+#else
+static constexpr bool g_msaa_coverage_enable = true;
+#endif
+// dgVoodoo's fixed function alpha test (Aurora's alpha tested materials, ALPHATESTENABLE) with alpha to coverage ("CoveragePatch")
+constexpr PixelShaderPatch COVERAGE_PATCH = PixelShaderPatch::GAME_1;
 // SMAA's resources go after this many presents without it (the upscaler antialiasing, SMAA off): ~5 s, so menus and loading
 // screens between scenes don't recreate them each time
 static constexpr uint32_t smaa_idle_release_frames = 300;
@@ -258,6 +269,9 @@ struct TheWitcherGameDeviceData final : public GameDeviceData
    // DLSS and FSR run in the x64 helper of Core's SR bridge (the game is 32-bit, see "SRBridge.h"), Luma TAA in process.
    // "IsSRActive", taken at present: Core's "Super Resolution" selection changes after it, mid frame for the draws
    bool sr_active = false;
+   // The game's MSAA is on: the last opened scene's depth is multisampled (kept through frames without a scene). Its scene gets no
+   // motion vectors, so no upscaler, SMAA T2x nor jitter (shown in the settings); SMAA and RCAS run on it.
+   bool msaa = false;
    // The upscaler's output and SMAA T2x's resolve go back into the scene without its alpha (additive blends leave values above 1
    // there, which the post passes read); the upscaler's drawn from this view of it
    com_ptr<ID3D11BlendState> sr_rgb_blend_state;
@@ -297,6 +311,7 @@ struct TheWitcherGameDeviceData final : public GameDeviceData
    // A snapshot of the scene (see "SnapshotScene"): SMAA and RCAS write the scene, so they sample this copy
    com_ptr<ID3D11Texture2D> smaa_input;
    com_ptr<ID3D11ShaderResourceView> smaa_input_srv;
+   com_ptr<ID3D11RenderTargetView> smaa_input_rtv; // Unused: makes it a render target, for Luma MSAA's resolve into it
    // The predication mask (R16F edge-ness from the scene depth)
    TextureViews smaa_predication;
 
@@ -314,7 +329,8 @@ struct TheWitcherGameDeviceData final : public GameDeviceData
    {
       uint32_t smaa = 0, smaa_predication = 0, camera = 0, depth_copied = 0, scene_copies = 0;
       uint32_t ui_clears = 0, display_maps = 0, hidden_ui_draws = 0;
-      float near_plane = 0.f, far_plane = 0.f; // The upscaler's, from the camera's projection (0: none found)
+      uint32_t msaa_resolves = 0, msaa_coverage = 0; // Luma MSAA's weighted resolves and alpha to coverage draws
+      float near_plane = 0.f, far_plane = 0.f;       // The upscaler's, from the camera's projection (0: none found)
    };
    SceneStats scene_stats, last_scene_stats;
 #endif
@@ -450,7 +466,7 @@ class TheWitcherGame final : public Game
       static constexpr auto cameras = MotionVectorPatches::cameras;
       static constexpr auto tie_break_rows = MotionVectorPatches::tie_break_rows;
       static constexpr auto frame_camera = MotionVectorPatches::frame_camera;
-      static constexpr const char* patch_names[size_t(PixelShaderPatch::COUNT)] = {"MV PS", "MV PS (mask)", "MV PS (mask)", "MV PS (blended)", "MV PS (blended, mask)", "", "", ""};
+      static constexpr const char* patch_names[size_t(PixelShaderPatch::COUNT)] = {"MV PS", "MV PS (mask)", "MV PS (mask)", "MV PS (blended)", "MV PS (blended, mask)", "Coverage PS", "", ""};
       static constexpr PixelShaderPatch blended_mask_patch = PixelShaderPatch::GAME_0;
       // With depth of field on, the "RenderWithDepth" techniques add the CoC at o1 to every material of the scene (measured)
       static constexpr uint32_t game_target_count = 4;
@@ -553,6 +569,9 @@ class TheWitcherGame final : public Game
             return MotionVectorPatch::PatchPixelShaderReactive(code, code_size, layout, UINT32_MAX, MotionVectorPatch::ReactiveMode::ALPHA_MOTION_VECTORS, error);
          case blended_mask_patch:
             return MotionVectorPatch::PatchPixelShaderReactive(code, code_size, layout, MotionVectorPatches::reactive_slot, MotionVectorPatch::ReactiveMode::ALPHA_MOTION_VECTORS, error);
+         case COVERAGE_PATCH:
+            // Offline, on the shader dump: all 90 ps_5_0 alpha tests patch (inward only)
+            return CoveragePatch::PatchPixelShader(code, code_size, error, 0.f, /* alpha_ref */ true);
          default:
             *error = "unused patch";
             return {};
@@ -567,19 +586,28 @@ class TheWitcherGame final : public Game
    {
       auto& gd = GetGameDeviceData(device_data);
       const uint2 depth_size = GetViewTextureSize(dsv);
-      if (depth_size.x != uint32_t(device_data.output_resolution.x) || depth_size.y != uint32_t(device_data.output_resolution.y) ||
-          (gd.mv.active && !SceneMotionVectors::GetPatchedVertexShader<MotionVectorGame>(&gd.mv, native_device, cmd_list_data, device_data, vertex_shader_hash).shader))
+      if (depth_size.x != uint32_t(device_data.output_resolution.x) || depth_size.y != uint32_t(device_data.output_resolution.y))
+         return;
+      D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc;
+      dsv->GetDesc(&dsv_desc);
+      // Also this frame: "sr_active" and "t2x_active" follow it from the next present
+      const bool msaa = dsv_desc.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DMS || dsv_desc.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY;
+      if (!std::exchange(gd.msaa, msaa) && msaa)
+      {
+         reshade::log::message(reshade::log::level::warning, "[Witcher] The game's MSAA is on: DLAA, FSR, XeSS, Luma TAA and SMAA T2x stay off until Anti-aliasing is off in the game's options");
+      }
+      if (gd.mv.active && !SceneMotionVectors::GetPatchedVertexShader<MotionVectorGame>(&gd.mv, native_device, cmd_list_data, device_data, vertex_shader_hash).shader)
          return;
       // Halton (2, 3) over the upscaler's phase count. None until the upscaler is ready (the bridge's helper starting shows the scene as
       // it is).
-      const SR::InstanceData* sr_instance_data = IsSRActive(device_data) ? device_data.GetSRInstanceData() : nullptr;
+      const SR::InstanceData* sr_instance_data = (IsSRActive(device_data) && !gd.msaa) ? device_data.GetSRInstanceData() : nullptr;
       if (sr_instance_data && !sr_implementations[device_data.sr_type]->IsReady(sr_instance_data))
       {
          sr_instance_data = nullptr;
       }
       std::array<float, 2> jitter = ((sr_instance_data || g_mv_force_jitter) ? GetSRJitter(device_data, sr_instance_data) : std::array<float, 2>{});
       // SMAA T2x: its two phase jitter instead (see "SMAAT2xFrames::JitterShift")
-      gd.t2x_phase = gd.t2x_frames.Phase(gd.t2x_active, cb_luma_global_settings.FrameIndex);
+      gd.t2x_phase = gd.t2x_frames.Phase(gd.t2x_active && !gd.msaa, cb_luma_global_settings.FrameIndex);
       if (gd.t2x_phase >= 0)
       {
          const float shift = SMAAT2xFrames::JitterShift(gd.t2x_phase);
@@ -737,9 +765,31 @@ class TheWitcherGame final : public Game
       return true;
    }
 
-   // Copies the scene into "smaa_input" (the scene's size and format). False if it couldn't.
-   static bool SnapshotScene(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, TheWitcherGameDeviceData& gd)
+   // Copies "source" into the single sampled "dest" of its size. With the game's MSAA ("source" multisampled) CopyResource fails
+   // silently: a resolve, as "format" (typed), Luma MSAA's weighted one if "dest" is a render target (as the game's resolves).
+   static void CopyOrResolve(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, const DeviceData& device_data, ID3D11Resource* dest, ID3D11Texture2D* source, DXGI_FORMAT format)
    {
+      D3D11_TEXTURE2D_DESC source_desc;
+      source->GetDesc(&source_desc);
+      if (source_desc.SampleDesc.Count <= 1)
+      {
+         native_device_context->CopyResource(dest, source);
+         return;
+      }
+      if (g_msaa_resolve_enable)
+      {
+         // Held through the draw so a shader reload can't release them mid-use
+         const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+         if (DrawMSAAResolve(native_device, native_device_context, device_data, source, dest, format))
+            return;
+      }
+      native_device_context->ResolveSubresource(dest, 0, source, 0, format);
+   }
+
+   // Copies the scene into "smaa_input" (the scene's size and format, resolved with the game's MSAA). False if it couldn't.
+   static bool SnapshotScene(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data)
+   {
+      auto& gd = GetGameDeviceData(device_data);
       com_ptr<ID3D11Texture2D> scene;
       if (!gd.mv.scene_color || FAILED(gd.mv.scene_color->QueryInterface(&scene)))
          return false;
@@ -748,9 +798,9 @@ class TheWitcherGame final : public Game
       gd.smaa_w = scene_desc.Width;
       gd.smaa_h = scene_desc.Height;
       gd.snapshot_idle_frames = 0;
-      if (!EnsureFrameCopy(native_device, scene_desc, scene_desc.Format, std::addressof(gd.smaa_input), std::addressof(gd.smaa_input_srv)))
+      if (!EnsureFrameCopy(native_device, scene_desc, scene_desc.Format, std::addressof(gd.smaa_input), std::addressof(gd.smaa_input_srv), std::addressof(gd.smaa_input_rtv)))
          return false;
-      native_device_context->CopyResource(gd.smaa_input.get(), gd.mv.scene_color.get());
+      CopyOrResolve(native_device, native_device_context, device_data, gd.smaa_input.get(), scene.get(), scene_desc.Format);
       return true;
    }
 
@@ -766,7 +816,7 @@ class TheWitcherGame final : public Game
       if (!HasSMAAShaders(device_data))
          return false;
 
-      if (!SnapshotScene(native_device, native_device_context, gd))
+      if (!SnapshotScene(native_device, native_device_context, device_data))
          return false;
       const uint2 size = {gd.smaa_w, gd.smaa_h};
 
@@ -887,15 +937,18 @@ class TheWitcherGame final : public Game
          scene_written = DrawSMAAOnScene(native_device, native_device_context, device_data, filled) || scene_written;
       }
       // Sharpens what one of them antialiased. From a snapshot, as RCAS writes its alpha (the source's) and the scene keeps its own.
-      if (scene_written && g_rcas_sharpness > 0.f && PrepareRCAS(native_device, device_data) && SnapshotScene(native_device, native_device_context, gd))
+      if (scene_written && g_rcas_sharpness > 0.f && PrepareRCAS(native_device, device_data) && SnapshotScene(native_device, native_device_context, device_data))
       {
          DrawRCAS(native_device_context, device_data, gd.smaa_input_srv.get(), gd.mv.scene_rtv.get(), g_rcas_sharpness);
       }
-      if (scene_written)
+      com_ptr<ID3D11Texture2D> scene;
+      if (scene_written && SUCCEEDED(gd.mv.scene_color->QueryInterface(&scene)))
       {
+         D3D11_TEXTURE2D_DESC scene_desc;
+         scene->GetDesc(&scene_desc);
          for (const auto& copy : gd.mv_scene_copies)
          {
-            native_device_context->CopyResource(copy.get(), gd.mv.scene_color.get());
+            CopyOrResolve(native_device, native_device_context, device_data, copy.get(), scene.get(), scene_desc.Format);
          }
       }
       compute_state.Restore(native_device_context);
@@ -920,17 +973,9 @@ class TheWitcherGame final : public Game
       D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
       canvas_rtv->GetDesc(&rtv_desc);
       gd.snapshot_idle_frames = 0;
-      if (!EnsureFrameCopy(native_device, canvas_desc, rtv_desc.Format, std::addressof(gd.smaa_input), std::addressof(gd.smaa_input_srv)))
+      if (!EnsureFrameCopy(native_device, canvas_desc, rtv_desc.Format, std::addressof(gd.smaa_input), std::addressof(gd.smaa_input_srv), std::addressof(gd.smaa_input_rtv)))
          return false;
-      // With the game's MSAA the canvas is multisampled: CopyResource can't copy it into one sample, a resolve does (KFP's trap)
-      if (canvas_desc.SampleDesc.Count > 1)
-      {
-         native_device_context->ResolveSubresource(gd.smaa_input.get(), 0, canvas_texture.get(), 0, rtv_desc.Format);
-      }
-      else
-      {
-         native_device_context->CopyResource(gd.smaa_input.get(), canvas_texture.get());
-      }
+      CopyOrResolve(native_device, native_device_context, device_data, gd.smaa_input.get(), canvas_texture.get(), rtv_desc.Format);
       DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
       graphics_state.Cache(native_device_context, device_data.uav_max_count);
       SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaSettings);
@@ -1003,7 +1048,7 @@ public:
 #if DEVELOPMENT
       // For the MCP "luma_dev_values" tool
       Mcp::RegisterToggles({{"mv_enable", &g_mv_enable}, {"mv_force_jitter", &g_mv_force_jitter}, {"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"smaa_predication", &g_smaa_predication},
-         {"smaa_pred_debug", &g_smaa_pred_debug}, {"sr_reactive_enable", &g_sr_reactive_enable}, { "d3d9_state_filter",
+         {"smaa_pred_debug", &g_smaa_pred_debug}, {"sr_reactive_enable", &g_sr_reactive_enable}, {"msaa_resolve_enable", &g_msaa_resolve_enable}, {"msaa_coverage_enable", &g_msaa_coverage_enable}, { "d3d9_state_filter",
             &D3D9StateFilter::enabled }});
       Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
       Mcp::RegisterValues({{"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}, {"smaa_pred_tolerance", &g_smaa_pred_tolerance, 0.002f, 0.2f},
@@ -1069,6 +1114,8 @@ public:
       native_shaders_definitions.emplace(CompileTimeStringHash("Witcher Motion Vector Fill CS"), ShaderDefinition("Luma_Witcher_MotionVectorFill", reshade::api::pipeline_subobject_type::compute_shader));
       // SMAA: Core registers its 6 passes ("Luma_SMAA_impl.hlsl"); the predication mask from the scene depth
       native_shaders_definitions.emplace(CompileTimeStringHash("Witcher Depth Edges CS"), ShaderDefinition("Luma_Witcher_DepthEdges", reshade::api::pipeline_subobject_type::compute_shader));
+      // Luma MSAA's weighted resolve ("OverrideResolveTextureRegion", "CopyOrResolve"), plain 1 / (1 + max channel) weights: no exposure
+      native_shaders_definitions.emplace(CompileTimeStringHash("MSAA Resolve PS"), ShaderDefinition{.file_name = "Luma_MSAAResolve_PS", .type = reshade::api::pipeline_subobject_type::pixel_shader});
       // The HDR display map where the GUI starts ("DrawDisplayMap")
       native_shaders_definitions.emplace(CompileTimeStringHash("Witcher Display Map PS"), ShaderDefinition("Luma_Witcher_DisplayMap", reshade::api::pipeline_subobject_type::pixel_shader));
       // SMAA T2x's own passes ("SMAA_T2X" in "Luma_SMAA_impl.hlsl"). The edge detection and the vertex shaders are 1x's.
@@ -1085,8 +1132,20 @@ public:
       GammaRamp::Install();
    }
 
+   // Luma MSAA's weighted resolve reads the samples of dgVoodoo's multisampled back buffer (the canvas), created without a shader
+   // resource bind (its fp16 mirror copies the description). The bind flag only: the formats stay as created.
+   static bool OnCreateResource(reshade::api::device* device, reshade::api::resource_desc& desc, reshade::api::subresource_data* initial_data, reshade::api::resource_usage initial_state)
+   {
+      if (desc.type != reshade::api::resource_type::texture_2d || desc.texture.samples <= 1 || (desc.usage & reshade::api::resource_usage::shader_resource) != 0 ||
+          (desc.usage & reshade::api::resource_usage::render_target) == 0 || (desc.texture.format != reshade::api::format::r8g8b8a8_typeless && desc.texture.format != reshade::api::format::r8g8b8a8_unorm))
+         return false;
+      desc.usage |= reshade::api::resource_usage::shader_resource;
+      return true;
+   }
+
    static void UnregisterEvents()
    {
+      reshade::unregister_event<reshade::addon_event::create_resource>(OnCreateResource);
       SceneMotionVectors::SetEvents<GetSceneMotionVectors>(false);
       reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(OnClearDepthStencilView);
    }
@@ -1103,8 +1162,9 @@ public:
       SceneMotionVectors::RegisterDevValues(gd.mv, &device_data);
       const auto& scene = gd.last_scene_stats;
       Mcp::RegisterCounters({{"scene.smaa", &scene.smaa}, {"scene.smaa_predication", &scene.smaa_predication}, {"scene.camera", &scene.camera}, {"scene.depth_copied", &scene.depth_copied},
-                               {"scene.copies", &scene.scene_copies}, {"ui.clears", &scene.ui_clears}, {"ui.display_maps", &scene.display_maps}, { "ui.hidden_draws",
-                                  &scene.hidden_ui_draws }},
+                               {"scene.copies", &scene.scene_copies}, {"ui.clears", &scene.ui_clears}, {"ui.display_maps", &scene.display_maps}, {"ui.hidden_draws", &scene.hidden_ui_draws},
+                               {"msaa.resolves", &scene.msaa_resolves}, { "msaa.coverage",
+                                  &scene.msaa_coverage }},
          &device_data);
       Mcp::RegisterDevValue({"sr.near_plane", Mcp::DevValueKind::Float, &gd.last_scene_stats.near_plane, &device_data});
       Mcp::RegisterDevValue({"sr.far_plane", Mcp::DevValueKind::Float, &gd.last_scene_stats.far_plane, &device_data});
@@ -1259,6 +1319,45 @@ public:
          PatchedDraws::RestoreGameShader(native_device_context, &gd.mv.bound_vertex_shader);
          PatchedDraws::RestoreGameShader(native_device_context, &gd.mv.bound_pixel_shader);
       }
+      // Luma MSAA (4x and up, as Kung Fu Panda: 2x gives a coarser edge than the alpha test): the alpha tested materials (foliage, hair,
+      // fences) into the multisampled scene with their alpha to coverage version, the game's shader put back after. Only with depth
+      // writes: the translucents (no depth write) may alpha test to skip invisible texels.
+      if (g_msaa_resolve_enable && g_msaa_coverage_enable && gd.msaa && is_immediate && !is_custom_pass && original_draw_dispatch_func && *original_draw_dispatch_func &&
+          original_shader_hashes.pixel_shaders[0] != UINT64_MAX && gd.mv.bound_states.DepthWritten(native_device_context))
+      {
+         // The target first: most draws need no shader lookup
+         com_ptr<ID3D11RenderTargetView> rtv;
+         native_device_context->OMGetRenderTargets(1, &rtv, nullptr);
+         D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = {};
+         if (rtv)
+         {
+            rtv->GetDesc(&rtv_desc);
+         }
+         // A multisampled texture's sample count is its "w"
+         uint4 rt_size = {};
+         if (rtv_desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DMS || rtv_desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY)
+         {
+            com_ptr<ID3D11Resource> rt;
+            rtv->GetResource(&rt);
+            DXGI_FORMAT rt_format;
+            GetResourceInfo(rt.get(), rt_size, rt_format);
+         }
+         if (rt_size.w >= 4)
+         {
+            if (ID3D11PixelShader* const coverage_shader = SceneMotionVectors::GetPatchedShader<MotionVectorGame, ID3D11PixelShader>(&gd.mv, native_device, device_data, uint32_t(original_shader_hashes.pixel_shaders[0]), cmd_list_data.pipeline_state_original_pixel_shader, COVERAGE_PATCH).shader.get())
+            {
+               com_ptr<ID3D11PixelShader> game_shader;
+               native_device_context->PSGetShader(&game_shader, nullptr, nullptr);
+               native_device_context->PSSetShader(coverage_shader, nullptr, 0);
+               (*original_draw_dispatch_func)();
+               native_device_context->PSSetShader(game_shader.get(), nullptr, 0);
+#if DEVELOPMENT
+               gd.scene_stats.msaa_coverage++;
+#endif
+               return DrawOrDispatchOverrideType::Replaced;
+            }
+         }
+      }
 #if ENABLE_BLOOM
       const auto is_pixel_shader = [&](uint32_t hash)
       { return original_shader_hashes.Contains(hash, reshade::api::shader_stage::pixel); };
@@ -1291,6 +1390,23 @@ public:
       }
 #endif
       return DrawOrDispatchOverrideType::None;
+   }
+
+   // Luma MSAA: dgVoodoo's resolves of the multisampled fp16 canvas (StretchRect into the post passes' textures, Core's indirect
+   // upgrades hand their mirrors here) with Core's weighted resolve, on the samples as they are (gamma encoded, 1 = paper white: no
+   // exposure), as Kung Fu Panda's. Alpha (values above 1 the post passes read) keeps the hardware resolve's average. A pair it can't
+   // bind keeps the hardware resolve.
+   bool OverrideResolveTextureRegion(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, uint64_t dst_resource, uint64_t src_resource, DXGI_FORMAT format) override
+   {
+      if (!g_msaa_resolve_enable || format != DXGI_FORMAT_R16G16B16A16_FLOAT || native_device_context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+         return false;
+      // Held through the draw so a shader reload can't release them mid-use
+      const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+      const bool resolved = DrawMSAAResolve(native_device, native_device_context, device_data, reinterpret_cast<ID3D11Resource*>(src_resource), reinterpret_cast<ID3D11Resource*>(dst_resource), format);
+#if DEVELOPMENT
+      GetGameDeviceData(device_data).scene_stats.msaa_resolves += resolved;
+#endif
+      return resolved;
    }
 
    // Core's "force_borderless" acts only when the game asks for exclusive fullscreen; the game's windowed mode (registry
@@ -1336,19 +1452,19 @@ public:
 #endif
       // DLSS/FSR: the history restarts after any frame it didn't draw (menus, loading, just picked); the selection and the motion
       // vector state are fixed here for the next frame (see "IsSRActive")
-      gd.sr_active = LatchSRFrame(device_data);
+      gd.sr_active = LatchSRFrame(device_data) && !gd.msaa;
       // SMAA T2x runs on the upscalers' motion vectors and gives way to an upscaler. Turned off, its frames go, and the motion vectors
       // go as when no upscaler is picked.
       gd.t2x_phase = -1;
       const bool t2x_was_active = gd.t2x_active;
-      gd.t2x_active = g_smaa_enable && g_smaa_t2x && !gd.sr_active;
+      gd.t2x_active = g_smaa_enable && g_smaa_t2x && !gd.sr_active && !gd.msaa;
       if (t2x_was_active && !gd.t2x_active)
       {
          gd.t2x_frames.Release();
          device_data.release_sr_resources = true;
       }
       gd.t2x_frames.ReleaseIfIdle(cb_luma_global_settings.FrameIndex, smaa_idle_release_frames);
-      const bool mv_active = IsSRActive(device_data) || gd.t2x_active || g_mv_enable;
+      const bool mv_active = IsSRActive(device_data) || gd.t2x_active || (g_mv_enable && !gd.msaa);
       // The uploads the buffer hooks missed while motion vectors were off make every earlier copy stale
       if (!gd.mv.active.exchange(mv_active) && mv_active)
       {
@@ -1364,6 +1480,7 @@ public:
       if (gd.snapshot_idle_frames++ == smaa_idle_release_frames)
       {
          gd.smaa_input_srv.reset();
+         gd.smaa_input_rtv.reset();
          gd.smaa_input.reset();
       }
       // None picked: Core stopped the SR bridge's helper ("ReleaseResources"), our upscaler inputs and output go too. Recreated when
@@ -1419,6 +1536,7 @@ public:
    {
       reshade::get_config_value(nullptr, NAME, "SMAAEnable", g_smaa_enable);
       reshade::get_config_value(nullptr, NAME, "SMAAT2x", g_smaa_t2x);
+      reshade::get_config_value(nullptr, NAME, "MSAAResolveEnable", g_msaa_resolve_enable);
       reshade::get_config_value(nullptr, NAME, "RCASSharpness", g_rcas_sharpness);
       reshade::get_config_value(nullptr, NAME, "Exposure", cb_luma_global_settings.GameSettings.Exposure);
       reshade::get_config_value(nullptr, NAME, "Contrast", cb_luma_global_settings.GameSettings.Contrast);
@@ -1435,12 +1553,24 @@ public:
    void DrawImGuiSettings(DeviceData& device_data) override
    {
       ImGui::SeparatorText("Anti-Aliasing");
-      // The upscaler (Super Resolution, in the Settings tab) replaces SMAA: shown off, the saved choice is kept
+      const auto& gd = GetGameDeviceData(device_data);
+      if (gd.msaa)
+      {
+         ImGui::TextColored(ImVec4(1.f, 0.8f, 0.f, 1.f), "MSAA is on: DLAA, FSR, XeSS, Luma TAA and SMAA T2x need Anti-aliasing off in the game's options.");
+      }
+      // The weighted resolve and alpha to coverage: both act only with the game's MSAA on (Saints Row's merged toggle)
+      ImGui::BeginDisabled(!gd.msaa);
+      DrawSettingCheckbox("Luma MSAA Enable", "MSAAResolveEnable", &g_msaa_resolve_enable, true, "Replaces the game's MSAA with an HDR-aware one (smoother edges on bright lights, foliage and fences; requires Anti-aliasing enabled in the game's options; not used with DLSS/FSR/XeSS or Luma TAA).", !gd.msaa);
+      ImGui::EndDisabled();
+      // The upscaler (Super Resolution, in the Settings tab) replaces SMAA: shown off, the saved choice is kept. Not with MSAA
+      // ("sr_active"): SMAA runs then.
       const bool sr_active = IsSRActive(device_data);
       ImGui::BeginDisabled(sr_active);
-      DrawSettingCheckbox("SMAA Enable", "SMAAEnable", &g_smaa_enable, true, "Adds SMAA anti-aliasing (the game has none of its own; not used with DLSS/FSR/XeSS or Luma TAA).", sr_active);
-      ImGui::BeginDisabled(!g_smaa_enable || sr_active);
-      DrawSettingCheckbox("SMAA T2x", "SMAAT2x", &g_smaa_t2x, false, "Smoother edges and less shimmering, by blending each frame with the previous one.\nCan look slightly softer in motion. Not used with DLSS/FSR/XeSS or Luma TAA.", sr_active);
+      DrawSettingCheckbox("SMAA Enable", "SMAAEnable", &g_smaa_enable, true, "Adds SMAA anti-aliasing on top of the game's own MSAA (or alone with it off; not used with DLSS/FSR/XeSS or Luma TAA).", sr_active);
+      // T2x needs the motion vectors, which a multisampled scene doesn't get
+      const bool t2x_unavailable = sr_active || gd.msaa;
+      ImGui::BeginDisabled(!g_smaa_enable || t2x_unavailable);
+      DrawSettingCheckbox("SMAA T2x", "SMAAT2x", &g_smaa_t2x, false, "Smoother edges and less shimmering, by blending each frame with the previous one.\nCan look slightly softer in motion. Not used with DLSS/FSR/XeSS, Luma TAA or the game's MSAA (Anti-aliasing in the game's options).", t2x_unavailable);
       ImGui::EndDisabled();
       ImGui::EndDisabled();
       // RCAS sharpens what SMAA (T2x) or the upscaler drew, nothing otherwise
@@ -1536,7 +1666,7 @@ public:
       ImGui::PushTextWrapPos(0.f);
       ImGui::Text(
          "Luma for \"The Witcher Enhanced Edition\" is developed by DristoforColumb and is open source and free.\n"
-         "It adds HDR, HDR bloom, DLAA, FSR 3/4, XeSS or Luma TAA, and SMAA anti-aliasing (with T2x).\n"
+         "It adds HDR, HDR bloom, DLAA, FSR 3/4, XeSS or Luma TAA, SMAA anti-aliasing (with T2x) and an HDR-aware MSAA with alpha to coverage.\n"
          "It runs through dgVoodoo2 (DirectX 9 -> 11).\n"
          "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
          "Thanks to the Luma team and contributors.\n"
@@ -1636,6 +1766,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
    }
 
    CoreMain(hModule, ul_reason_for_call, lpReserved);
+
+   // Once per dll load, after Core's events ("OnInit" can run twice in one load)
+   if (ul_reason_for_call == DLL_PROCESS_ATTACH)
+   {
+      reshade::register_event<reshade::addon_event::create_resource>(TheWitcherGame::OnCreateResource);
+   }
 
    return TRUE;
 }
