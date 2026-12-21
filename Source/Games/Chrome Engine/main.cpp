@@ -2895,7 +2895,6 @@ public:
       Mcp::RegisterValues({{"exposure", &cb_luma_global_settings.GameSettings.Exposure, 0.f, 2.f},
          {"contrast", &cb_luma_global_settings.GameSettings.Contrast, 0.f, 2.f},
          {"saturation", &cb_luma_global_settings.GameSettings.Saturation, 0.f, 2.f},
-         {"highlights_desaturation", &cb_luma_global_settings.GameSettings.HighlightsDesaturation, 0.f, 1.f},
          {"dithering", &cb_luma_global_settings.GameSettings.Dithering, 0.f, 1.f},
          {"video_autohdr_enable", &cb_luma_global_settings.GameSettings.VideoAutoHDREnable, 0.f, 1.f},
          {"video_autohdr_boost", &cb_luma_global_settings.GameSettings.VideoAutoHDRBoost, 0.f, 1.f},
@@ -3010,7 +3009,6 @@ public:
          .Exposure = 1.f,
          .Contrast = 1.f,
          .Saturation = 1.f,
-         .HighlightsDesaturation = 0.f,
          .Dithering = 1.f,
          .VideoAutoHDREnable = 1.f,
          .VideoAutoHDRBoost = 0.5f,
@@ -3043,7 +3041,6 @@ public:
       reshade::get_config_value(nullptr, NAME, "Exposure", game_settings.Exposure);
       reshade::get_config_value(nullptr, NAME, "Contrast", game_settings.Contrast);
       reshade::get_config_value(nullptr, NAME, "Saturation", game_settings.Saturation);
-      reshade::get_config_value(nullptr, NAME, "HighlightsDesaturation", game_settings.HighlightsDesaturation);
       reshade::get_config_value(nullptr, NAME, "Dithering", game_settings.Dithering);
       reshade::get_config_value(nullptr, NAME, "VideoAutoHDREnable", game_settings.VideoAutoHDREnable);
       reshade::get_config_value(nullptr, NAME, "VideoAutoHDRBoost", game_settings.VideoAutoHDRBoost);
@@ -3096,8 +3093,6 @@ public:
       DrawSettingSlider("Contrast", "Contrast", &game_settings.Contrast, default_luma_global_game_settings.Contrast, 0.f, 2.f, "Overall image contrast, HDR only (1 = vanilla).");
 
       DrawSettingSlider("Saturation", "Saturation", &game_settings.Saturation, default_luma_global_game_settings.Saturation, 0.f, 2.f, "Color saturation, HDR only (1 = vanilla).");
-
-      DrawSettingSlider("Highlights Desaturation", "HighlightsDesaturation", &game_settings.HighlightsDesaturation, default_luma_global_game_settings.HighlightsDesaturation, 0.f, 1.f, "How far the brightest sources fade to neutral white, HDR only (0 = keep color at any brightness).");
 
       DrawSettingSlider("Color Grading Intensity", "ColorGradingIntensity", &game_settings.ColorGradingIntensity, default_luma_global_game_settings.ColorGradingIntensity, 0.f, 1.f, "Strength of the game's own color grading (1 = vanilla, 0 = neutral).");
 
@@ -5225,7 +5220,6 @@ public:
                   "\nReShade"
                   "\nImGui"
                   "\nRenoDX (HDR tonemap method)"
-                  "\nMacLeod-Boynton hue emulation (RenoDX)"
                   "\nSMAA (Iryoku)"
                   "\nAMD FidelityFX (RCAS + FSR)"
                   "\nNVIDIA NGX (DLSS)"
