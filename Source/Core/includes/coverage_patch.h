@@ -22,7 +22,11 @@ namespace CoveragePatch
    // share the clip get the same mask, which keeps a light pass off the samples its base pass left out.
    // Only thresholds k in ("min_threshold", 1) count as a clip: a near-zero one skips invisible texels of blended draws rather than
    // cutting out a shape. Empty, with "error", for any other shader ("no clip..." for the expected refusals).
-   inline std::vector<uint8_t> PatchPixelShader(const uint8_t* code, size_t size, std::string* error, float min_threshold = 0.f)
+   // "alpha_ref": without such a clip, dgVoodoo's fixed function alpha test (D3D9 ALPHATESTENABLE, The Witcher's materials) counts too:
+   // "mad rA.c, a, l(255), l(0.0001)" -> "ftou rA.c, rA.c" -> "uge rD, cb.ref, rA.c" -> discard_nz rD, so a pixel is kept where
+   // floor(a * 255 + 0.0001) > ref. Its distance d = a * 255 + 0.0001 - (ref + 1) is taken after the mad; inward only (the discard
+   // tests the integer, which the patch leaves as it was).
+   inline std::vector<uint8_t> PatchPixelShader(const uint8_t* code, size_t size, std::string* error, float min_threshold = 0.f, bool alpha_ref = false)
    {
       std::vector<DXBC::Chunk> chunks;
       std::vector<DXBC::SignatureElement> outputs;
@@ -308,6 +312,77 @@ namespace CoveragePatch
          clip_mask = mask;
          clip_component = std::countr_zero(clip_mask >> 4);
       }
+      // The fixed function alpha test's reference operand (a constant buffer one, replicated), copied into the patch
+      size_t ref_begin = 0;
+      size_t ref_end = 0;
+      if (clip == SIZE_MAX && alpha_ref)
+      {
+         // The top level operands' token positions, immediates excepted ("WalkOperand" doesn't visit them; relative indices are refused:
+         // they'd come first)
+         const auto operands = [&](const DXBC::Instruction& instruction)
+         {
+            std::vector<size_t> positions;
+            if (!DXBC::WalkOperands(tokens, instruction, [&](size_t token_position, size_t)
+                   {
+                      positions.push_back(token_position);
+                      return true; }))
+               positions.clear();
+            return positions;
+         };
+         // A 1 component immediate (dgVoodoo's form), 2 tokens
+         const auto immediate = [&](size_t position, float value)
+         {
+            return tokens[position] == (ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_1_COMPONENT) | ENCODE_D3D10_SB_OPERAND_TYPE(D3D10_SB_OPERAND_TYPE_IMMEDIATE32)) && tokens[position + 1] == std::bit_cast<uint32_t>(value);
+         };
+         // A temp operand's register (its first index), UINT32_MAX for any other
+         const auto temp_register = [&](size_t position)
+         {
+            const uint32_t token = tokens[position];
+            return (DECODE_D3D10_SB_OPERAND_TYPE(token) == D3D10_SB_OPERAND_TYPE_TEMP && !DECODE_IS_D3D10_SB_OPERAND_EXTENDED(token)) ? tokens[position + 1] : UINT32_MAX;
+         };
+         outer_depth = 0;
+         for (size_t i = first_body; i + 2 < instructions.size() && clip == SIZE_MAX; i++)
+         {
+            const DXBC::Instruction& instruction = instructions[i];
+            if (const int step = nesting(instruction.opcode); step != 0)
+            {
+               outer_depth += step;
+               continue;
+            }
+            if (outer_depth != 0 || instruction.opcode != D3D10_SB_OPCODE_MAD || instructions[i + 1].opcode != D3D10_SB_OPCODE_FTOU || instructions[i + 2].opcode != D3D10_SB_OPCODE_UGE ||
+                DECODE_IS_D3D10_SB_OPCODE_EXTENDED(tokens[instruction.begin]))
+               continue;
+            const std::vector<size_t> mad = operands(instruction);
+            const std::vector<size_t> ftou = operands(instructions[i + 1]);
+            const std::vector<size_t> uge = operands(instructions[i + 2]);
+            const size_t mad_end = instruction.begin + instruction.length;
+            if (mad.size() != 2 || ftou.size() != 2 || uge.size() != 3 || !immediate(mad_end - 4, 255.f) || !immediate(mad_end - 2, 0.0001f))
+               continue;
+            const uint32_t destination = tokens[mad[0]];
+            const uint32_t alpha_register = temp_register(mad[0]);
+            if (alpha_register == UINT32_MAX || DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(destination) != D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE ||
+                std::popcount(DECODE_D3D10_SB_OPERAND_4_COMPONENT_MASK(destination) >> 4) != 1 || temp_register(ftou[0]) != alpha_register || temp_register(ftou[1]) != alpha_register ||
+                temp_register(uge[2]) != alpha_register)
+               continue;
+            const uint32_t ref = tokens[uge[1]];
+            const auto ref_mode = DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(ref);
+            const bool ref_replicated = ref_mode == D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE ||
+                                        (ref_mode == D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE && DECODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_SOURCE(ref, 0) == DECODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_SOURCE(ref, 1) &&
+                                           DECODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_SOURCE(ref, 0) == DECODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_SOURCE(ref, 2) && DECODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_SOURCE(ref, 0) == DECODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_SOURCE(ref, 3));
+            if (DECODE_D3D10_SB_OPERAND_TYPE(ref) != D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER || DECODE_IS_D3D10_SB_OPERAND_EXTENDED(ref) || !ref_replicated)
+               continue;
+            const uint32_t mask = DECODE_D3D10_SB_OPERAND_4_COMPONENT_MASK(destination);
+            if (!follow(i, alpha_register, mask))
+               continue;
+            clip = i;
+            clip_register = alpha_register;
+            clip_mask = mask;
+            clip_component = std::countr_zero(clip_mask >> 4);
+            ref_begin = uge[1];
+            ref_end = uge[2];
+            symmetric = false;
+         }
+      }
       if (clip == SIZE_MAX)
       {
          *error = "no clip";
@@ -340,24 +415,40 @@ namespace CoveragePatch
       constexpr uint32_t y_dst = DXBC::Destination(D3D10_SB_OPERAND_TYPE_TEMP, D3D10_SB_OPERAND_4_COMPONENT_MASK_Y);
       const uint32_t t_x = DXBC::Source(D3D10_SB_OPERAND_TYPE_TEMP, 0, 0, 0, 0);
       const uint32_t t_y = DXBC::Source(D3D10_SB_OPERAND_TYPE_TEMP, 1, 1, 1, 1);
-      const uint32_t d = DXBC::Source(D3D10_SB_OPERAND_TYPE_TEMP, clip_component, clip_component, clip_component, clip_component);
+      const uint32_t clip_value = DXBC::Source(D3D10_SB_OPERAND_TYPE_TEMP, clip_component, clip_component, clip_component, clip_component);
       constexpr uint32_t abs_modifier = ENCODE_D3D10_SB_EXTENDED_OPERAND_TYPE(D3D10_SB_EXTENDED_OPERAND_MODIFIER) | ENCODE_D3D10_SB_EXTENDED_OPERAND_MODIFIER(D3D10_SB_OPERAND_MODIFIER_ABS);
       // sampleinfo's float form: the render target's sample count
       constexpr uint32_t rasterizer_x = ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) | ENCODE_D3D10_SB_OPERAND_TYPE(D3D10_SB_OPERAND_TYPE_RASTERIZER) | ENCODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE);
       static_assert(omask == 0x0000F000 && rasterizer_x == 0x0000E00A); // fxc's "dcl_output oMask" and "sampleinfo r1.y, rasterizer.x"
-      std::vector<uint32_t> coverage = {
-         // deriv_rtx t.x, d | deriv_rty t.y, d | add t.x, |t.x|, |t.y| | max t.x, t.x, l(0.0001)
-         DXBC::Opcode(D3D10_SB_OPCODE_DERIV_RTX, 5), x_dst, temp, d, clip_register,
-         DXBC::Opcode(D3D10_SB_OPCODE_DERIV_RTY, 5), y_dst, temp, d, clip_register,
-         DXBC::Opcode(D3D10_SB_OPCODE_ADD, 9), x_dst, temp, t_x | ENCODE_D3D10_SB_OPERAND_EXTENDED(1), abs_modifier, temp, t_y | ENCODE_D3D10_SB_OPERAND_EXTENDED(1), abs_modifier, temp,
-         DXBC::Opcode(D3D10_SB_OPCODE_MAX, 7), x_dst, temp, t_x, temp, immediate_1, std::bit_cast<uint32_t>(0.0001f),
-         // div t.x, d, t.x | add_sat t.x, t.x, l(0.5): the sharpened alpha
-         DXBC::Opcode(D3D10_SB_OPCODE_DIV, 7), x_dst, temp, d, clip_register, t_x, temp,
-         DXBC::Opcode(D3D10_SB_OPCODE_ADD, 7, true), x_dst, temp, t_x, temp, immediate_1, std::bit_cast<uint32_t>(0.5f),
-         // sampleinfo t.y, rasterizer.x | mad t.x, t.x, t.y, l(0.5) | ftou t.x, t.x: the covered sample count, rounded
-         DXBC::Opcode(D3D10_1_SB_OPCODE_SAMPLE_INFO, 4), y_dst, temp, rasterizer_x,
-         DXBC::Opcode(D3D10_SB_OPCODE_MAD, 9), x_dst, temp, t_x, temp, t_y, temp, immediate_1, std::bit_cast<uint32_t>(0.5f),
-         DXBC::Opcode(D3D10_SB_OPCODE_FTOU, 5), x_dst, temp, t_x, temp};
+      // The distance to the edge (>= 0 where the pixel is kept): the clip's value, or the fixed function alpha test's in t.z
+      uint32_t d = clip_value;
+      uint32_t d_register = clip_register;
+      std::vector<uint32_t> coverage;
+      if (ref_end != 0)
+      {
+         constexpr uint32_t z_dst = DXBC::Destination(D3D10_SB_OPERAND_TYPE_TEMP, D3D10_SB_OPERAND_4_COMPONENT_MASK_Z);
+         const uint32_t t_z = DXBC::Source(D3D10_SB_OPERAND_TYPE_TEMP, 2, 2, 2, 2);
+         constexpr uint32_t neg_modifier = ENCODE_D3D10_SB_EXTENDED_OPERAND_TYPE(D3D10_SB_EXTENDED_OPERAND_MODIFIER) | ENCODE_D3D10_SB_EXTENDED_OPERAND_MODIFIER(D3D10_SB_OPERAND_MODIFIER_NEG);
+         // utof t.z, ref | add t.z, t.z, l(1) | add t.z, rA.c, -t.z
+         coverage = {DXBC::Opcode(D3D10_SB_OPCODE_UTOF, uint32_t(3 + ref_end - ref_begin)), z_dst, temp};
+         coverage.insert(coverage.end(), tokens.begin() + ref_begin, tokens.begin() + ref_end);
+         coverage.insert(coverage.end(), {DXBC::Opcode(D3D10_SB_OPCODE_ADD, 7), z_dst, temp, t_z, temp, immediate_1, std::bit_cast<uint32_t>(1.f),
+                                            DXBC::Opcode(D3D10_SB_OPCODE_ADD, 8), z_dst, temp, clip_value, clip_register, t_z | ENCODE_D3D10_SB_OPERAND_EXTENDED(1), neg_modifier, temp});
+         d = t_z;
+         d_register = temp;
+      }
+      coverage.insert(coverage.end(), {// deriv_rtx t.x, d | deriv_rty t.y, d | add t.x, |t.x|, |t.y| | max t.x, t.x, l(0.0001)
+                                         DXBC::Opcode(D3D10_SB_OPCODE_DERIV_RTX, 5), x_dst, temp, d, d_register,
+                                         DXBC::Opcode(D3D10_SB_OPCODE_DERIV_RTY, 5), y_dst, temp, d, d_register,
+                                         DXBC::Opcode(D3D10_SB_OPCODE_ADD, 9), x_dst, temp, t_x | ENCODE_D3D10_SB_OPERAND_EXTENDED(1), abs_modifier, temp, t_y | ENCODE_D3D10_SB_OPERAND_EXTENDED(1), abs_modifier, temp,
+                                         DXBC::Opcode(D3D10_SB_OPCODE_MAX, 7), x_dst, temp, t_x, temp, immediate_1, std::bit_cast<uint32_t>(0.0001f),
+                                         // div t.x, d, t.x | add_sat t.x, t.x, l(0.5): the sharpened alpha
+                                         DXBC::Opcode(D3D10_SB_OPCODE_DIV, 7), x_dst, temp, d, d_register, t_x, temp,
+                                         DXBC::Opcode(D3D10_SB_OPCODE_ADD, 7, true), x_dst, temp, t_x, temp, immediate_1, std::bit_cast<uint32_t>(0.5f),
+                                         // sampleinfo t.y, rasterizer.x | mad t.x, t.x, t.y, l(0.5) | ftou t.x, t.x: the covered sample count, rounded
+                                         DXBC::Opcode(D3D10_1_SB_OPCODE_SAMPLE_INFO, 4), y_dst, temp, rasterizer_x,
+                                         DXBC::Opcode(D3D10_SB_OPCODE_MAD, 9), x_dst, temp, t_x, temp, t_y, temp, immediate_1, std::bit_cast<uint32_t>(0.5f),
+                                         DXBC::Opcode(D3D10_SB_OPCODE_FTOU, 5), x_dst, temp, t_x, temp});
       if (symmetric)
       {
          // utof t.y, t.x | add rD.mask, t.y, l(-0.5): the clip now discards only an empty mask, so coverage ramps 0..1 across the
@@ -380,7 +471,8 @@ namespace CoveragePatch
       // fxc's element for it: uint, no register, x written
       outputs.push_back({.name = "SV_Coverage", .semantic_index = 0, .system_value = 0, .component_type = 1, .reg = 0xFFFFFFFF, .mask = 0x1, .rw_mask = 0xE});
       output_signature->data = DXBC::WriteSignature(outputs);
-      *error = (symmetric ? "" : "inward only (the clip's value is read elsewhere)");
+      const char* const inward_reason = ((ref_end != 0) ? "inward only (fixed function alpha test)" : "inward only (the clip's value is read elsewhere)");
+      *error = (symmetric ? "" : inward_reason);
       return DXBC::WriteChunks(chunks);
    }
 } // namespace CoveragePatch
