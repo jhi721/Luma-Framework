@@ -1,7 +1,8 @@
 // The Witcher EE lit material (normal map, specular lookup, cube reflection; dgVoodoo 2.87.3 ps_5_0 0xEECADC4F), seen drawing the
 // HUD's 3D wolf medallion after the post chain, straight into the canvas. Transcribed from the translated disassembly.
 // The 8-bit canvas clamped its output to [0, 1]. On the upgraded fp16 canvas its lighting reached -0.96 and 1.86 around the medallion
-// (Luma MCP readback), so the output keeps the canvas' floor at 0 and lets the specular highlights exceed 1.
+// (Luma MCP readback). It draws after the UI boundary, so it keeps the 8-bit [0, 1] range like the rest of the HUD: highlights
+// above 1 would land above UI Paper White.
 
 #include "../Includes/DgVoodoo.hlsl" // DGV_MAIN_SIGNATURE_CENTROID, ApplyDgvMask, DgvAlphaTest
 
@@ -60,7 +61,6 @@ void main(DGV_MAIN_SIGNATURE_CENTROID)
    color += (-cb4[16].x >= 0.0) ? 0.0 : reflection.xyz;
 
    const float alpha = cb4[17].w;
-   DgvAlphaTest(alpha, cb3[8].z, 2); // GREATER
-   // Negative lighting (N·L < 0) was floored by the unorm canvas; the highlights above 1 are kept for HDR
-   o0 = float4(max(color, 0.0), saturate(alpha));
+   DgvAlphaTest(alpha, cb3[8].z, 2);    // GREATER
+   o0 = saturate(float4(color, alpha)); // The vanilla unorm canvas clamp
 }
