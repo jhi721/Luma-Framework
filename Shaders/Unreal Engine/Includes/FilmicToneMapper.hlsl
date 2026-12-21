@@ -269,6 +269,7 @@ float3 FilmicToneMapLuma(float3 color, float peak, float blue, float curveAmount
 {
    float3 original = color;
    // Fade in blue correction from black to full strength when the brightest channel reaches mid gray.
+   // TODO: "max3" has a corner where two channels cross, causing a tiny C1 discontinuity (slope kink) in dark hue gradients. A smooth max (e.g. an 8-norm) would fix it.
    const float smoothedBlue = blue * smoothstep(0.0, MidGray, max3(color));
    float2 correction = lerp(1.0, float2(0.9386393778, 0.8307941329), smoothedBlue);
    float2 inverse = 1.0 / correction;
@@ -282,6 +283,9 @@ float3 FilmicToneMapLuma(float3 color, float peak, float blue, float curveAmount
    sdr = CorrectNegativeLuminance(max(min(original, 0.0), sdr), AP1_RGB2Y);
    if (!isHdr)
       return sdr;
+#if LUMA_UE_FORCE_CLIPPING
+   sdr = mul(BT709_TO_AP1_MAT, saturate(mul(AP1_TO_BT709_MAT, sdr)));
+#endif
    hdr = CorrectNegativeLuminance(max(min(original, 0.0), hdr), AP1_RGB2Y);
    hdr = LumaHDR::F1(sdr, hdr, peak, LumaSettings.GameSettings.HDRHighlightsHuePreservation, LumaSettings.GameSettings.HDRHighlightsChrominancePreservation);
    hdr = lerp(original, hdr, curveAmount);
@@ -319,6 +323,9 @@ float3 LegacyFilmicToneMapLuma(float3 color, float peak, bool isHdr)
    float3x3 toAP1 = WorkingToAP1();
    float3x3 fromAP1 = WorkingFromAP1();
    float3 hdrAP1 = mul(toAP1, hdr);
+#if LUMA_UE_FORCE_CLIPPING
+   sdr = saturate(sdr);
+#endif
    // Same SDR hue/chroma restoration as the filmic curve, in AP1.
    // The legacy curve clips each channel towards white in highlights, so restoring its chroma desaturates the HDR highlights.
    hdrAP1 = LumaHDR::F1(mul(toAP1, sdr), hdrAP1, peak, LumaSettings.GameSettings.HDRHighlightsHuePreservation, LumaSettings.GameSettings.HDRHighlightsChrominancePreservation);

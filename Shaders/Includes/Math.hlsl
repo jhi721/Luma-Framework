@@ -144,7 +144,7 @@ float3 InverseLerp(float3 a, float3 b, float3 value)
   return float3(InverseLerp(a.x, b.x, value.x), InverseLerp(a.y, b.y, value.y), InverseLerp(a.z, b.z, value.z));
 }
 
-// Luma: UE 5.8's float store correction for R16G16B16A16_FLOAT writes that truncate towards zero.
+// float store correction for R16G16B16A16_FLOAT writes that truncate towards zero.
 // Apply once to the final encoded color, just before an unblended write. Use .rgb to leave alpha alone.
 // Keep the sign and exponent, then add half an FP16 step (10 mantissa bits). As in UE, the correction
 // is partial for magnitudes below the smallest normal FP16 value (2^-14).

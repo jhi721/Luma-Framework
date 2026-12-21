@@ -12,6 +12,11 @@
 #include "includes/CombineLUTBindings.hlsl"
 #include "includes/CombineLUTACES.hlsl"
 
+// Whether we actually emulate the vanilla code AP1->Rec.709 clipping from the filmic tonemapper etc
+#ifndef LUMA_UE_FORCE_CLIPPING
+#define LUMA_UE_FORCE_CLIPPING 0
+#endif
+
 #include "includes/Common.hlsl"
 #include "../Includes/ColorGradingLUT.hlsl"
 
@@ -439,8 +444,10 @@ float3 ApplySDRLUTsLuma(float3 color, bool hdr)
 
    float3 graded = SRGBToLinear(BlendSDRLUTs(LinearToSRGB(source), true, true));
    
+#if LUMA_UE_FORCE_CLIPPING // Skip reprojecting the LUT in SDR if we aren't doing a full gamut mapping
    if (!hdr && LumaSettings.GameSettings.RaisedBlacksReduction == 0.0)
       return graded;
+#endif
 
    float3 black = BlendSDRLUTs(0.0, false, true); // We need to normalize these samples too for consistency
    float3 grey = BlendSDRLUTs(0.5, false, true);
@@ -479,7 +486,8 @@ float3 ApplyOutputLevels(float3 color)
 {
 	const float3 OutputLevels = MappingPolynomial.xyz;
 #if ENABLE_LUMA
-	return OutputLevels.x * (color * abs(color)) + OutputLevels.y * color + OutputLevels.z;
+	// Extend the curve linearly past +/-1 so the quadratic term can't reverse HDR highlights.
+	return OutputLevels.x * (color * min(abs(color), 1.0)) + OutputLevels.y * color + OutputLevels.z;
 #else
    return OutputLevels.x * (color * color) + OutputLevels.y * color + OutputLevels.z;
 #endif
@@ -686,19 +694,24 @@ float4 CombineLUT(float3 encoded)
    float3 output = film;
 
 #if LUMA_UE_VERSION >= 501
-   bool mapOutput = !WorkingColorSpace.bIsSRGB || outputDevice != 0;
-#if LUMA_UE_VERSION >= 508
-   mapOutput = !WorkingColorSpace.bIsSRGB || OutputGamut != 0;
+   // Before 5.8 it'd only skip a useless sRGB->sRGB round trip if we were encoding with the sRGB transfer function, however the more inclusive is about the output gamut (done from 5.8)
+   bool needsOutputGamutConversion = !WorkingColorSpace.bIsSRGB || outputDevice != 0;
+#if LUMA_UE_VERSION >= 508 // Theoretically we should force this path as it fixed a bug but there's a non zero chance some games relied on that broken conversion
+   needsOutputGamutConversion = !WorkingColorSpace.bIsSRGB || OutputGamut != 0;
 #endif
 #elif LUMA_UE_VERSION >= 413
-   bool mapOutput = outputDevice != 0;
+   bool needsOutputGamutConversion = outputDevice != 0;
 #else
-   bool mapOutput = false;
+   bool needsOutputGamutConversion = false;
 #endif
-   if (mapOutput)
+   if (needsOutputGamutConversion)
    {
       float3x3 ap1ToOutput = OutputGamutMatrix();
       output = mul(ap1ToOutput, mul(WorkingToAP1(), film));
+      
+      // Prevent NaNs with negative pow below
+      if (!lumaEnabled)
+         output = max(0, output);
    }
 
    // Preserve extended gamut through gamma-space post effects; final display
@@ -719,7 +732,7 @@ float4 CombineLUT(float3 encoded)
       else if (outputDevice == 1)
          output = LinearTo709(output);
       else if (outputDevice == 2)
-         output = pow(0, InverseGamma.z);
+         output = pow(output, InverseGamma.z);
 
       output *= outputSign;
    }

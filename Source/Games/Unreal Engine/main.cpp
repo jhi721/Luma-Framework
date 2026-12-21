@@ -17,6 +17,7 @@
 #include "includes\game_speed_hook.hpp"
 #include "includes\console_variables.hpp"
 #include "includes\console_variable_editor.hpp"
+#include "includes\render_target_pool.hpp"
 #include "includes\high_dpi.hpp"
 
 #include <bit>
@@ -67,6 +68,7 @@ namespace
       bool enable_hdr = hdr_enabled; // Boot state
       bool next_boot_enable_hdr = enable_hdr; // The value we serialize, that will be ignored until reboot
       bool force_original_combined_lut_shaders = false;
+      std::atomic<bool> dump_tonemap_shaders;
       bool use_legacy_hdr = false;
       bool auto_rebuild_combined_lut = false;
 
@@ -87,6 +89,8 @@ namespace
 
    constexpr char early_ue4_log_recipe[] = "PS/UE4_EarlyLogFix.recipe.yml";
    constexpr char post_tonemap_output_clamp_recipe[] = "PS/UE_PostTonemapOutputClamp.recipe.yml";
+   constexpr char highlights_softening_recipe[] = "PS/UE_HighlightsSoftening.recipe.yml";
+   constexpr uint32_t ENABLE_HIGHLIGHTS_SOFTENING_HASH = char_ptr_crc32("ENABLE_HIGHLIGHTS_SOFTENING");
 
 #if LUMA_USE_DXP
    // Loads one of this game's recipes ("Recipes" folder), they are read once and reused (executing them is thread safe)
@@ -161,26 +165,45 @@ namespace
       return scales != 0;
    }
 
-   std::unique_ptr<std::byte[]> PatchEarlyUE4CombinedLUTLog(size_t& size, const std::byte* shader_container, size_t shader_container_size)
+   // Runs the DXP recipes on a combined LUT ("tonemapper" false) or on a tonemapper ("tonemapper" true), in order, each on the output of the previous one.
+   // Returns the patched bytecode (without the container), or nullptr if nothing was patched.
+   std::unique_ptr<std::byte[]> PatchTonemapRecipes(size_t& size, const std::byte* shader_container, size_t shader_container_size, bool tonemapper)
    {
 #if LUMA_USE_DXP
-      if (!HasCombinedLUTUpgrade(UE::CombineLUT::Upgrades::FixEarlyLog) || !shader_container || shader_container_size == 0)
+      if (!shader_container || shader_container_size == 0)
          return nullptr;
 
-      static const std::shared_ptr<const dxp::sm5::Recipe> recipe = LoadGameRecipe(early_ue4_log_recipe);
-      if (!recipe)
-         return nullptr;
-
-      auto report = recipe->Execute(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(shader_container), shader_container_size));
-      if (!report)
+      std::vector<uint8_t> patched_container;
+      const auto execute = [&](const std::shared_ptr<const dxp::sm5::Recipe>& recipe, const char* description)
       {
-         reshade::log::message(reshade::log::level::warning, std::format("UE: Early log LUT fix recipe failed: {}", report.error()).c_str());
-         return nullptr;
+         if (!recipe)
+            return;
+         const std::span<const uint8_t> input = patched_container.empty() ? std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(shader_container), shader_container_size) : std::span<const uint8_t>(patched_container);
+         auto report = recipe->Execute(input);
+         if (!report)
+         {
+            reshade::log::message(reshade::log::level::warning, std::format("UE: {} recipe failed: {}", description, report.error()).c_str());
+            return;
+         }
+         if (report->modified && !report->output_bytes.empty())
+            patched_container = std::move(report->output_bytes);
+      };
+
+      if (HasCombinedLUTUpgrade(UE::CombineLUT::Upgrades::FixEarlyLog))
+      {
+         static const std::shared_ptr<const dxp::sm5::Recipe> recipe = LoadGameRecipe(early_ue4_log_recipe);
+         execute(recipe, "Early log LUT fix");
       }
-      if (!report->modified || report->output_bytes.empty())
+      // Defined on boot.
+      if (tonemapper && GetShaderDefineData(ENABLE_HIGHLIGHTS_SOFTENING_HASH).editable_data.GetNumericalValue() != 0)
+      {
+         static const std::shared_ptr<const dxp::sm5::Recipe> recipe = LoadGameRecipe(highlights_softening_recipe);
+         execute(recipe, "Highlights softening");
+      }
+      if (patched_container.empty())
          return nullptr;
 
-      const Patch::ByteCodeView view = Patch::FindShaderByteCode(report->output_bytes.data(), report->output_bytes.size());
+      const Patch::ByteCodeView view = Patch::FindShaderByteCode(patched_container.data(), patched_container.size());
       if (!view.valid)
          return nullptr;
       auto new_code = std::make_unique<std::byte[]>(view.bytecode_size);
@@ -301,6 +324,7 @@ struct GameDeviceDataUnrealEngine final : public GameDeviceData
    std::unique_ptr<SR::SuperResolutionImpl::DrawData> sr_draw_data;
    std::atomic<bool> found_per_view_globals = false;
    std::atomic<bool> camera_cut = false;
+   std::atomic<bool> drew_taa = false;
    // What SR drew this frame, re-used by other TAA passes of the same view (same source color)
    com_ptr<ID3D11Resource> sr_drawn_source;
    com_ptr<ID3D11Texture2D> sr_drawn_output; // The TAA output or "sr_output_color"
@@ -485,6 +509,15 @@ public:
    {
       GetShaderDefineData(POST_PROCESS_SPACE_TYPE_HASH).SetDefaultValue('0');
 
+#if DEVELOPMENT
+      // Scene rendering is linear until the tonemapper
+      default_display_encoding = DisplayEncodingType::Linear;
+#endif
+
+      bool force_dump_tonemap_shaders = false;
+      if (reshade::get_config_value(nullptr, NAME, "DumpTonemapShaders", force_dump_tonemap_shaders))
+         dump_tonemap_shaders = force_dump_tonemap_shaders;
+
       // Identify the game before registering or compiling its shader permutations, as in the Unity mod.
       // The user can force the mod to behave like a specific game, otherwise it's identified by the executable
       uint32_t forced_game_id = UE::GAME_UNREAL_ENGINE_GENERIC;
@@ -502,6 +535,9 @@ public:
 
       engine_version = UE::DetectEngineVersion();
       post_process_engine_version = engine_version;
+      // What Remains of Edith Finch's custom pool destroys and recreates render targets every frame when over a low hardcoded budget (e.g. at high resolutions)
+      if (game_info.id == UE::GAME_WHAT_REMAINS_OF_EDITH_FINCH)
+         UE::RenderTargetPool::DisableGSOverBudgetFreeing();
       if (game_info.post_process_engine_version_override != 0)
       {
          reshade::log::message(reshade::log::level::info, std::format("UE: Overriding post process engine version {} with {} for this game.", engine_version.value, game_info.post_process_engine_version_override).c_str());
@@ -511,7 +547,7 @@ public:
          post_process_engine_version.value = game_info.post_process_engine_version_override;
          post_process_engine_version.source = UE::EngineVersionSource::GameOverride;
       }
-      const bool is_ue3 = engine_version.IsKnown() && engine_version.major  == 3;
+      const bool is_ue3 = post_process_engine_version.major == 3;
 
       GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue(enable_hdr && !is_ue3 ? '0' : '1'); // Unreal Engine 4+ games almost always encode with sRGB, not gamma 2.2. UE3 was gamma 2.2 // TODO: expose a user setting for this, or auto detect it from shader branches (though the selection happens at runtime)
       GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1');
@@ -523,19 +559,9 @@ public:
          std::vector<ShaderDefineData> game_shader_defines_data = {
             {"ENABLE_LUMA", '1', true, false, "Non Legacy HDR only: Allow disabling the mod's improvements to the game's look", 1},
             {"LEGACY_HDR_TONEMAP_TYPE", '2', true, false, "Legacy UE4+ HDR only:\n0 - Vanilla SDR\n1 - Pumbo AdvancedAutoHDR\n2 - Luma HDR (Vanilla+) (Suggested)\n3 - Raw/Untonemapped", 3},
+            {"ENABLE_HIGHLIGHTS_SOFTENING", '1', true, false, "Fixes visible steps around strong lights that burn through bloom. It will soften the scene highlights before adding bloom to smooth it all (e.g. light bulbs, neons, particles).\nThis problem never appeared in SDR as it'd clip before you could see it.\nOn UE 4.8+, changing this requires a restart.", 1},
          };
          shader_defines_data.append_range(game_shader_defines_data);
-
-         // Keep the saved value when upgrading from the old define name.
-         const size_t define_index = shader_defines_data.size() - 1;
-         const auto config_key = std::format("{}{}Name", define_index < 10 ? "Define#" : "Define", define_index);
-         char saved_name[SHADER_DEFINES_MAX_NAME_LENGTH] = {};
-         size_t saved_name_size = sizeof(saved_name);
-         if (reshade::get_config_value(nullptr, NAME_ADVANCED_SETTINGS.c_str(), config_key.c_str(), saved_name, &saved_name_size) &&
-             std::strcmp(saved_name, "TONEMAP_TYPE") == 0)
-         {
-            reshade::set_config_value(nullptr, NAME_ADVANCED_SETTINGS.c_str(), config_key.c_str(), "LEGACY_HDR_TONEMAP_TYPE");
-         }
       }
 
       native_shaders_definitions.emplace(CompileTimeStringHash("Decode MVs PS"), ShaderDefinition{"Luma_MotionVec_UE4_Decode", reshade::api::pipeline_subobject_type::pixel_shader});
@@ -569,7 +595,7 @@ public:
                // Pick the requested LUT upgrades the engine version supports
                {
                   UE::CombineLUT::Upgrades supported_upgrades = UE::CombineLUT::Upgrades::None;
-                  if (LUMA_USE_DXP && post_process_engine_version.value <= 415) // The LUT decoders and their consumers are patched through DXP (see "PatchEarlyUE4CombinedLUTLog()")
+                  if (LUMA_USE_DXP && post_process_engine_version.value <= 415) // The LUT decoders and their consumers are patched through DXP (see "PatchTonemapRecipes()")
                      supported_upgrades = supported_upgrades | UE::CombineLUT::Upgrades::FixEarlyLog;
                   // Increasing the LUT size (precision) is always supported because we
                   // both override the engine "r.LUT.Size" cvar for the LUT size (available from 4.8), and up to (including) 5.1,
@@ -666,6 +692,10 @@ public:
 
    void OnCreateDevice(ID3D11Device* native_device, DeviceData& device_data) override
    {
+      // Shadows of the Damned clamps the viewport size before the first present.
+      if (engine_version.major == 3 && game_info.id == UE::GAME_SHADOWS_OF_THE_DAMNED)
+         UE::CameraHook::Update(engine_version, game_info.id);
+
       device_data.game = new GameDeviceDataUnrealEngine;
       auto& game_device_data = GetGameDeviceData(device_data);
 
@@ -693,7 +723,31 @@ public:
       if (type != reshade::api::pipeline_subobject_type::pixel_shader && type != reshade::api::pipeline_subobject_type::compute_shader)
          return nullptr;
 
-      // UE3 combined grading LUT detection:
+      // Dump the raw CSOs before making any modifications to them. We do this in "DEVELOPMENT" too for consistency.
+      const auto DumpTonemapShader = [&](const char* name)
+      {
+         const std::lock_guard lock(s_mutex_dumping);
+         static std::unordered_map<std::string, std::vector<std::byte>> pending;
+
+         // Cache all shaders that pass through here so we could dump them later. There's only ~10 tonemapper+LUT permutations so this shouldn't make stutters worse.
+         pending.try_emplace(std::format("{}_0x{:08X}.cso", name, uint32_t(shader_hash)), shader_object, shader_object + shader_object_size);
+
+         if (!dump_tonemap_shaders)
+            return;
+
+         const auto path = shaders_path / Globals::GAME_NAME / "TonemapDump";
+         std::error_code ec;
+         std::filesystem::create_directories(path, ec);
+         for (const auto& [filename, bytes] : pending)
+         {
+            std::ofstream file(path / filename, std::ios::binary);
+            if (!file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size()))
+               reshade::log::message(reshade::log::level::warning, ("UE: Failed to dump " + filename).c_str());
+         }
+         pending.clear();
+      };
+
+      // UE3 and UE4 (<= 4.7) combined grading LUT detection:
       if (enable_hdr && type == reshade::api::pipeline_subobject_type::pixel_shader && UE::Tonemap::Permutation::IsSupportedVersion(post_process_engine_version.value))
       {
          if (const auto shader_permutation = UE::Tonemap::DeterminePermutationFromBytecode(post_process_engine_version.value, code, size, game_info.id))
@@ -711,6 +765,9 @@ public:
             forced_shader_names.emplace(uint32_t(shader_hash), shader_name);
 #endif
             lock.unlock();
+
+            // Only dump the legacy tonemappers here, we dump the 4.8+ ones elsewhere.
+            DumpTonemapShader("Tonemap");
             reshade::log::message(reshade::log::level::info, std::format("UE: {} 0x{:08X}", shader_name, shader_hash).c_str());
 
             return nullptr;
@@ -723,6 +780,7 @@ public:
          const auto ue3 = UE::CombineLUT::DetectUE3PostProcess(code, size, game_info.id);
          if (ue3.pass == UE::CombineLUT::UE3PostProcessPass::LUTBuilder)
          {
+            DumpTonemapShader("LUT");
             reshade::log::message(reshade::log::level::info, std::format("UE3: LUT builder 0x{:08X}, game {}, LUMA_UE_LUT_COUNT={}", shader_hash, game_info.shader_define, ue3.lut_count).c_str());
 
             const UE::CombineLUT::Permutation permutation{post_process_engine_version.value, ue3.lut_count, UE::CombineLUT::Dimensions::Unwrapped2D};
@@ -744,6 +802,7 @@ public:
          // TODO: delay this until the bottom where we also apply some patches to fix BT.601 luminance?
          else if (ue3.pass == UE::CombineLUT::UE3PostProcessPass::Tonemap)
          {
+            DumpTonemapShader("Tonemap");
             if (ue3.generic_tonemap_layout)
                reshade::log::message(reshade::log::level::info, std::format("UE3: Tonemapper 0x{:08X}, UE3_TONEMAP_MODE={}, UE3_NOISE={}, UE3_TRANSLUCENCY={}", shader_hash, ue3.tone_mode, int(ue3.grain), int(ue3.translucency)).c_str());
             else
@@ -794,7 +853,7 @@ public:
       std::optional<UE::CombineLUT::Permutation> combined_lut_shader_permutation = std::nullopt;
       bool found_combined_lut = false;
       bool found_modified_combined_lut_layout = false;
-      if (enable_hdr)
+      if (enable_hdr && post_process_engine_version.IsKnown())
       {
          if (modern_lut || grading_only_legacy_lut)
          {
@@ -829,12 +888,15 @@ public:
             static std::atomic<bool> warned_modified_layout = false;
             if (!warned_modified_layout.exchange(true))
             {
+               dump_tonemap_shaders = true; // Start dumping from now on.
                std::thread([]()
                {
-                  MessageBoxA(NULL, "This game's tonemapping/grading/encoding combined LUT shader seems to not match with its identified vanilla Unreal Engine version.\nLuma will fall back to its Legacy HDR for it.\n\nPlease contact the Luma developers to add support for it.", NAME, MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+                  MessageBoxA(NULL, "This game's tonemapping/grading/encoding combined LUT shader seems to not match with its identified vanilla Unreal Engine version.\nLuma will fall back to its Legacy HDR for it.\n\nAfter closing the game, please send the .cso files in \"Luma\\Unreal Engine\\TonemapDump\" to the Luma developers.", NAME, MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
                }).detach();
             }
          }
+
+         DumpTonemapShader(found_modified_combined_lut_layout ? "CustomLUT" : "LUT");
 
          bool registered = false;
          if (combined_lut_shader_permutation)
@@ -909,7 +971,7 @@ public:
          }
 
          // Fix the early UE4 log LUT encoding first (it adds instructions), the in-place patches below then run on its output
-         std::unique_ptr<std::byte[]> new_code = PatchEarlyUE4CombinedLUTLog(size, shader_object, shader_object_size);
+         std::unique_ptr<std::byte[]> new_code = PatchTonemapRecipes(size, shader_object, shader_object_size, false);
          const std::byte* source_code = new_code ? new_code.get() : code;
 
          // Don't divide the LUT output by 1.05, the tonemappers were patched to not multiply it back.
@@ -1237,7 +1299,8 @@ public:
       constexpr auto pattern_grain_scale = MakeFloatsPattern(std::array{493013.0f});
 
       bool found_tonemap = false;
-      if (enable_hdr && post_process_engine_version.value >= 400)
+      // If the version is unknown, Legacy HDR can still use the game's LUT if we recognize the tonemapper.
+      if (enable_hdr && (!post_process_engine_version.IsKnown() || post_process_engine_version.value >= 400))
       {
          if (grading_only_legacy_lut)
          {
@@ -1259,6 +1322,8 @@ public:
 
       if (found_tonemap)
       {
+         DumpTonemapShader("Tonemap");
+
          std::unique_lock shader_lock(s_mutex_shader_registration);
          if (type == reshade::api::pipeline_subobject_type::pixel_shader)
          {
@@ -1278,8 +1343,8 @@ public:
          shader_lock.unlock();
          reshade::log::message(reshade::log::level::info, std::format("UE: {} 0x{:08X}", shader_name, shader_hash).c_str());
 
-         // Fix the early UE4 log LUT encoding first (it adds instructions), the in-place patches below then run on its output
-         std::unique_ptr<std::byte[]> new_code = PatchEarlyUE4CombinedLUTLog(size, shader_object, shader_object_size);
+         // Fix the early UE4 log LUT encoding and soften the highlights first (they add instructions), the in-place patches below then run on their output
+         std::unique_ptr<std::byte[]> new_code = PatchTonemapRecipes(size, shader_object, shader_object_size, true);
          const std::byte* source_code = new_code ? new_code.get() : code;
 
          // Always correct the wrong luminance calculations and sRGB encode/decode to not clip near black detail.
@@ -1314,6 +1379,10 @@ public:
                std::memcpy(new_code.get() + offset, pattern_bt_709_luminance_vector.data(), pattern_bt_709_luminance_vector.size());
             }
          }
+
+         // TODO: Patch the tonemapper to sample the combined LUT with tetrahedral interpolation.
+         // Skew the input coordinates like in Watch Dogs 2, accounting for the log RGB input and sRGB output.
+         // If we can patch both sides, try replacing log with a better encoding in the tonemapper and the matching decoder in the LUT builder.
 
          // Sample the combined LUT at its upgraded size (32 is hard-coded in the "mad" that maps the encoded color to the LUT texels centers)
          if (upgraded_combined_lut_size != default_combined_lut_size && !UE::CombineLUT::IsShaderLUTSizeVariable(post_process_engine_version.value))
@@ -1376,6 +1445,9 @@ public:
             if (!PatchCombinedLUTLogRange(new_code.get(), size, UE::CombineLUT::GetLogRange(combined_lut_upgrades), true))
                reshade::log::message(reshade::log::level::error, std::format("UE: Tonemapper 0x{:08X} doesn't encode the combined LUT input in the expected way, it will sample the upgraded LUT with the wrong range.", shader_hash).c_str());
          }
+
+         if (auto patched = UE::Tonemap::Patch(new_code ? new_code.get() : code, size, game_info.id))
+            return patched;
 
          return new_code;
       }
@@ -1920,6 +1992,7 @@ public:
             if (target_view) target_view->GetResource(&target_resource);
          }
 
+#if DEVELOPMENT || !ENABLE_SR
          if (target_resource)
          {
             uint4 rt_size;
@@ -1938,7 +2011,10 @@ public:
             const bool rt_sizes_match = (taa_rt_size.x >= rt_size.x && taa_rt_size.x <= Align4(rt_size.x)) && (taa_rt_size.y >= rt_size.y && taa_rt_size.y <= Align4(rt_size.y));
             if (game_device_data.sr_drawn_output && !rt_sizes_match)
             {
-               return DrawOrDispatchOverrideType::None;
+               // Pooled textures can be larger than the view. Continue looking for the LUT below.
+               static std::atomic<bool> logged_size_mismatch = false;
+               if (!logged_size_mismatch.exchange(true))
+                  reshade::log::message(reshade::log::level::info, std::format("UE: Tonemapper target {}x{}, SR output {}x{}.", rt_size.x, rt_size.y, taa_rt_size.x, taa_rt_size.y).c_str());
             }
 #else
             // Tonemapper writes to textures matching the backbuffer size, unless UE has secondary scaling active, in that case the resolution will be lower.
@@ -1953,6 +2029,7 @@ public:
             }
 #endif
          }
+#endif
 
          game_device_data.drew_tonemapper = true;
 
@@ -2005,7 +2082,8 @@ public:
             if (combined_lut_data != nullptr)
             {
                combined_lut_data->is_main_scene = true;
-               combined_lut_data->tonemapper_texture = target_resource;
+               // Don't store the swapchain here, it's a strong reference so it'd make resizes crash (we don't need to cache it if it's the swapchain anyway as we'd be done after)
+               combined_lut_data->tonemapper_texture = cmd_list_data.is_drawing_ui ?  nullptr : target_resource.get();
                lut_srv_index = i;
                break;
             }
@@ -2258,6 +2336,9 @@ public:
             reshade::log::message(reshade::log::level::info, std::format("UE4: Detected UE4 TAA. Hash: 0x{:08X}", shader_hash).c_str());
          }
       }
+
+      if (is_taa)
+         game_device_data.drew_taa = true;
 
       // if we already drew SR this frame, copy dlss output to shader output (some games run different quality settings in the same frame?)
       if (is_taa && device_data.has_drawn_sr)
@@ -2708,14 +2789,30 @@ public:
 #endif
       game_device_data.jitter = {0.0f, 0.0f};
 
-      UE::CameraHook::Update(engine_version);
+      UE::CameraHook::Update(engine_version, game_info.id);
       UE::GameSpeedHook::Update();
+
       // This is only safe during present as it changes cvars
-      UE::ConsoleVariables::Update(device_data.output_resolution.y > 0 ? double(device_data.output_resolution.x) / double(device_data.output_resolution.y) : 0.0, engine_version.value);
-      // Set every frame just in case
-      if (HasCombinedLUTUpgrade(UE::CombineLUT::Upgrades::ImprovePrecision) && UE::ConsoleVariables::SetLUTSize(engine_version.value, upgraded_combined_lut_size))
+#if ENABLE_SR
+      const bool has_aa = game_device_data.drew_taa.exchange(false) || (device_data.sr_type != SR::Type::None && !device_data.sr_suppressed);
+#else
+      // TAA isn't tracked without SR, rely on the AA cvars only
+      const bool has_aa = false;
+#endif
+      UE::ConsoleVariables::Update(engine_version.value, device_data.output_resolution.y > 0 ? double(device_data.output_resolution.x) / double(device_data.output_resolution.y) : 0.0, has_aa);
+
+      // Re-fresh the LUT size every frame, just in case, and also disable it in case luma was currently off, which can happen during development.
+      uint32_t target_combined_lut_size = upgraded_combined_lut_size;
+#if LUMA_PATCH_SYNC_MODE_CLONE // If this is enabled, it means that when we disable custom shaders, we'd also unload the live patched ones, which contained the fix to support upgraded lut sizes
+      // Up to 5.1 the LUT size CVar wasn't followed by the shaders, so unless we have LUT shaders enabled, we can't allow the cvar to change from the default value (hardcoded in shaders)
+      if (!UE::CombineLUT::IsShaderLUTSizeVariable(engine_version.value) && (!custom_shaders_enabled || !allow_patches || patches_unloaded))
       {
-         game_device_data.combined_lut_size = upgraded_combined_lut_size;
+         target_combined_lut_size = UE::CombineLUT::OriginalLUTSize;
+      }
+#endif
+      if (HasCombinedLUTUpgrade(UE::CombineLUT::Upgrades::ImprovePrecision) && UE::ConsoleVariables::SetLUTSize(engine_version.value, target_combined_lut_size))
+      {
+         game_device_data.combined_lut_size = target_combined_lut_size;
       }
 
       {
@@ -2734,12 +2831,6 @@ public:
          // Stop the next frame from doing indirect upgrades until the tonemapper's output
          device_data.primary_command_list_data->enable_chain_indirect_texture_format_upgrades = (uint)ChainTextureFormatUpgradesType::DirectDependencies;
       }
-
-#if DEVELOPMENT
-      // Scene rendering is linear until the tonemapper
-      if (device_data.primary_command_list_data)
-         device_data.primary_command_list_data->display_encoding = DisplayEncodingType::Linear;
-#endif
    }
 
    void CleanExtraSRResources(DeviceData& device_data) override
@@ -3091,7 +3182,7 @@ public:
       }
 #endif
 
-      UE::CameraHook::DrawSettings(runtime, NAME);
+      UE::CameraHook::DrawSettings(runtime, NAME, engine_version.major == 3);
       UE::GameSpeedHook::DrawSettings(runtime, NAME);
       UE::ConsoleVariables::DrawSettings(runtime, NAME);
       UE::ConsoleVariables::Editor::DrawSettings();
@@ -3390,6 +3481,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             reshade::api::format::r8g8b8a8_typeless,
             reshade::api::format::r8g8b8x8_unorm,
             reshade::api::format::b8g8r8a8_unorm,
+            // Note: this format can mess up any bink videos, especially in older versions of UE, where they were written to in a UNORM shader, and then read as a UNORM_SRGB shader in the UI.
             reshade::api::format::b8g8r8a8_typeless,
             reshade::api::format::b8g8r8x8_unorm,
             reshade::api::format::b8g8r8x8_typeless,

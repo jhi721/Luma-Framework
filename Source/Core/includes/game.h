@@ -79,6 +79,10 @@ public:
 #else
    using NativeBox = D3D11_BOX;
 #endif
+   // Called when a resource being created qualifies for a format upgrade. Return false to keep its original format.
+   // Called with the device data mutex locked (shared), possibly from multiple threads at once.
+   virtual bool FilterUpgradeResource(const reshade::api::resource_desc& original_desc, DeviceData& device_data, bool has_initial_data) { return true; }
+
    virtual bool OverrideCopyResource(NativeDevice* native_device, DeviceData& device_data, uint64_t& dst_resource, uint64_t& src_resource) { return false; }
    // A whole-resource MSAA resolve after the indirect upgrade substitution ("dst_resource"/"src_resource" are the mirrors, "format" the
    // mirrors' format). True if the game resolved it itself.

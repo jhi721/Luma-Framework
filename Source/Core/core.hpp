@@ -737,6 +737,11 @@ namespace
       // then offer them in HDR, and shaders read the choice from "LumaSettings.HDRToneMapper"
       std::vector<const char*> hdr_tone_mapper_names;
 
+#if DEVELOPMENT
+      // Only for debug drawing textures, the encoding command lists start with (reset to it on every reset)
+      DisplayEncodingType default_display_encoding = DisplayEncodingType::Unknown;
+#endif
+
       //
       // Samplers
       //
@@ -8844,6 +8849,9 @@ namespace
 #endif
       // "OnExecuteSecondaryCommandList" refreshes it, which never runs for a game that draws only on the immediate context
       cmd_list_data.enable_chain_indirect_texture_format_upgrades = (uint)enable_chain_indirect_texture_format_upgrades;
+#if DEVELOPMENT
+      cmd_list_data.display_encoding = default_display_encoding;
+#endif
 
 #if DX11 // D3D12 has no immediate command list for games, they are all equal (ReShade's own immediate list doesn't fire this)
 #if ENABLE_AUTO_CBUFFER_RESTORATION
@@ -8947,6 +8955,8 @@ namespace
       }
 
 #if DEVELOPMENT
+      cmd_list_data.display_encoding = default_display_encoding;
+
       // ASSERT_ONCE(cmd_list_data.is_primary || cmd_list_data.trace_draw_calls_data.empty()); // This should already be the case (no, sometimes it triggers with acceptable cases, no need to check for this until proven otherwise)
       cmd_list_data.any_draw_done = false;
       cmd_list_data.any_dispatch_done = false;
@@ -9063,7 +9073,7 @@ namespace
       cmd_list_data.is_drawing_ui = false;
 
 #if DEVELOPMENT
-      cmd_list_data.display_encoding = DisplayEncodingType::Unknown;
+      cmd_list_data.display_encoding = default_display_encoding;
 
       if (is_finish_command_list)
       {
@@ -11901,7 +11911,7 @@ namespace
 #if DX11 // Only D3D11 games set these
       cmd_list_data.is_drawing_ui = false;
 #if DEVELOPMENT
-      cmd_list_data.display_encoding = DisplayEncodingType::Unknown;
+      cmd_list_data.display_encoding = default_display_encoding;
 #endif
 #endif
 
@@ -14684,7 +14694,8 @@ namespace
       DeviceData& device_data = *device->get_private_data<DeviceData>();
       std::shared_lock lock(device_data.mutex); // Note: we possibly don't even need this (or well, we might want to use a different mutex)
 
-      if (std::optional<reshade::api::resource_desc> upgraded_desc = (texture_format_upgrades_on_creation ? GetOptionalResourceUpgradeDesc(desc, device_data, initial_data && initial_data->data) : std::nullopt))
+      if (std::optional<reshade::api::resource_desc> upgraded_desc = (texture_format_upgrades_on_creation ? GetOptionalResourceUpgradeDesc(desc, device_data, initial_data && initial_data->data) : std::nullopt);
+         upgraded_desc && game->FilterUpgradeResource(desc, device_data, initial_data && initial_data->data))
       {
          lock.unlock();
 

@@ -54,7 +54,7 @@ namespace UE::CombineLUT
 
    // Up to 4.7, the combined LUT only mixed SDR grading LUTs (16^3, 8 bit), tonemapping was done per pixel later.
    // Its shader, draw and globals didn't change from 4.0 to 4.7.
-   constexpr bool IsGradingOnlyLegacyVersion(uint32_t version) { return version <= 407; }
+   constexpr bool IsGradingOnlyLegacyVersion(uint32_t version) { return version != 0 && version <= 407; }
 
    struct Permutation
    {
@@ -382,6 +382,15 @@ namespace UE::CombineLUT
          if (textures == 0x3F && samples == 7 && depth_parameters && constants == get_even_globals &&
              has_slice_floor && tone_slice && tone_offset && tone_luma && tone_bloom)
             return {UE3PostProcessPass::Tonemap, 0, 1, true, false, true};
+         return {};
+      }
+      if (game_id == GAME_BULLETSTORM)
+      {
+         // 0xF74269C4 samples the outline mask nine times and binds the grading LUT at t5.
+         constexpr uint64_t bulletstorm_globals = (1ull << 50) | (1ull << 53) | (1ull << 54) | (1ull << 56) | (1ull << 57);
+         if (textures == 0x7F && samples == 16 && constants == bulletstorm_globals &&
+             has_slice_floor && tone_slice && tone_offset && tone_bloom && has_power)
+            return {UE3PostProcessPass::Tonemap, 0, 1, false, false, true};
          return {};
       }
       if (samples >= 4 && has_slice_floor && tone_slice && tone_offset && tone_luma && tone_bloom && reads(47))
