@@ -15261,7 +15261,8 @@ namespace
          if (update.count > replaced_descriptors.size())
             break;
          // Keep mirrors alive across lookups that may release the device lock and until the bind takes its own references.
-         std::array<com_ptr<ID3D11View>, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> retained_descriptor_views;
+         // Built on the first replacement: 128 com_ptr constructed and destroyed per bind showed in CPU profiles (The Witcher).
+         std::optional<std::array<com_ptr<ID3D11View>, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>> retained_descriptor_views;
          bool any_replaced = false;
          bool any_upgraded = false;
 
@@ -15333,9 +15334,10 @@ namespace
                      std::copy_n(original_rvs, update.count, replaced_descriptors.data());
                      replaced_update.descriptors = replaced_descriptors.data();
                      replaced_rvs = (reshade::api::resource_view*)replaced_update.descriptors;
+                     retained_descriptor_views.emplace();
                   }
 
-                  retained_descriptor_views[i] = reinterpret_cast<ID3D11View*>(replaced_rv);
+                  (*retained_descriptor_views)[i] = reinterpret_cast<ID3D11View*>(replaced_rv);
                   replaced_rvs[i].handle = replaced_rv;
                }
 
