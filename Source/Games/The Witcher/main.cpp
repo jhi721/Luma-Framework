@@ -32,7 +32,11 @@
 #include "MotionVectorPatches.h"
 #include "OutputClamp.h"
 #include "VertexShaderRegisters.h"
+#include "D3D9StateFilter.h"
 #include "..\..\Core\includes\patched_draws.h"
+
+// dgVoodoo's present blit (one hash on both builds)
+static constexpr uint32_t kPresentBlitHash = 0x880A17D3;
 
 // The scene's first full screen post passes (Lua "fullscreenfx.luc" effects; no material draws with them): the upscaler runs right
 // before the first one. Hashes shared with materials (pass_fx 0x0BCB25C1, colorfill/zdepth 0xA1D2337D) and the mid-scene ones
@@ -96,7 +100,7 @@ static const ShaderHashesList kScenePostHashes = {
       0x0D816226, // glowclrfiltr_fx
       0x43CE8048,
       0x9EFFE20C, // wobble_fx
-      0x880A17D3, // dgVoodoo's present blit
+      kPresentBlitHash,
    }};
 
 // ColorGlow, the game's bloom chain, 2.87.x then 2.81.3. The brightpass reads the fp16 scene copy "full" at t0 and its cb4 c2.w is
@@ -112,6 +116,9 @@ static constexpr float g_bloom_sigmas[] = {1.5f, 1.f, 3.5f};
 static constexpr int kBloomOutputMip = 2;
 // Mirrored into GameSettings.LumaBloomEnable for the glow composite
 static bool g_luma_bloom_enable = true;
+
+// The Bink pass (2.87.x, 2.81.3): not GUI
+const ShaderHashesList shader_hashes_Video = {.pixel_shaders = {0x72C37F0F, 0x6955CA90}};
 
 // Motion vectors for the upscaler: the scene's draws into the fp16 scene draw with patched shaders (Core's "SceneMotionVectors") that
 // also write an extra target, the vertex shader's second run reading the draw's previous frame vc4
@@ -223,6 +230,27 @@ namespace GammaRamp
    }
 } // namespace GammaRamp
 
+// The game's IDirect3DDevice9 (witcher.exe 1.5 EE's global at 0xC587BC), for "D3D9StateFilter". Null unless it holds one of D3D9.dll's
+// devices (another exe build).
+static IDirect3DDevice9* GetGameD3D9Device()
+{
+   const auto in_module = [](const void* address, HMODULE module)
+   {
+      HMODULE owner = nullptr;
+      return address && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(address), &owner) && owner == module;
+   };
+   const auto* const global = reinterpret_cast<IDirect3DDevice9* const*>(0xC587BC);
+   const HMODULE d3d9 = GetModuleHandleW(L"d3d9.dll");
+   if (!d3d9 || !in_module(global, GetModuleHandleW(nullptr)))
+      return nullptr;
+   IDirect3DDevice9* const device = *global;
+   MEMORY_BASIC_INFORMATION info;
+   if (!device || VirtualQuery(device, &info, sizeof(info)) != sizeof(info) || info.State != MEM_COMMIT || (info.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READWRITE)) == 0)
+      return nullptr;
+   void* const* const vtable = *reinterpret_cast<void* const* const*>(device);
+   return (in_module(vtable, d3d9) && in_module(vtable[D3D9StateFilter::SLOT_SET_RENDER_STATE], d3d9) && in_module(vtable[D3D9StateFilter::SLOT_SET_PIXEL_SHADER_CONSTANT_F], d3d9)) ? device : nullptr;
+}
+
 struct TheWitcherGameDeviceData final : public GameDeviceData
 {
    // ---- DLAA / FSR Native AA / Luma TAA with motion vectors and jitter from patched shaders (Core's "SceneMotionVectors", one
@@ -272,11 +300,20 @@ struct TheWitcherGameDeviceData final : public GameDeviceData
    // The predication mask (R16F edge-ness from the scene depth)
    TextureViews smaa_predication;
 
+   // ---- UI (UI_DRAW_TYPE 2, see "DrawDisplayMap"), reset at every present ----
+   // A game draw with the output sized depth bound: the world. The main menu, loading screens and videos draw none before the GUI.
+   bool world_drawn = false;
+   // CGuiMan::Render's depth clear came after the world: the display map runs at the next draw into the canvas
+   bool display_map_pending = false;
+   // The display map ran: what draws after it is GUI, and the present blit only copies
+   bool display_mapped = false;
+
 #if DEVELOPMENT
    // The scene end's per frame state for the MCP and the DEV panel (the last complete frame's shown; Core's counts are "mv.last_stats")
    struct SceneStats
    {
       uint32_t smaa = 0, smaa_predication = 0, camera = 0, depth_copied = 0, scene_copies = 0;
+      uint32_t ui_clears = 0, display_maps = 0, hidden_ui_draws = 0;
       float near_plane = 0.f, far_plane = 0.f; // The upscaler's, from the camera's projection (0: none found)
    };
    SceneStats scene_stats, last_scene_stats;
@@ -865,8 +902,48 @@ class TheWitcherGame final : public Game
       graphics_state.Restore(native_device_context);
    }
 
-   // Frames without post passes: the scene ends at the depth clear before the UI (the 3D HUD medallion draws with the scene depth).
-   // Stencil only clears (the shadow volumes' per light) don't end it.
+   // UI_DRAW_TYPE 2: the HDR display map in place on the canvas ("canvas_rtv") where the GUI starts, from a copy of it
+   // ("Luma_Witcher_DisplayMap.hlsl", pre-scaled by Game/UI paper white). The GUI then blends onto the mapped scene as vanilla, and the
+   // present blit only copies. The copy is SMAA's snapshot, idle once the scene ended. False if it didn't draw.
+   static bool DrawDisplayMap(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, ID3D11RenderTargetView* canvas_rtv)
+   {
+      auto& gd = GetGameDeviceData(device_data);
+      auto* const copy_vs = FindShader(device_data.native_vertex_shaders, CompileTimeStringHash("Copy VS"));
+      auto* const display_map_ps = FindShader(device_data.native_pixel_shaders, CompileTimeStringHash("Witcher Display Map PS"));
+      com_ptr<ID3D11Resource> canvas;
+      canvas_rtv->GetResource(&canvas);
+      com_ptr<ID3D11Texture2D> canvas_texture;
+      if (!copy_vs || !display_map_ps || FAILED(canvas->QueryInterface(&canvas_texture)))
+         return false;
+      D3D11_TEXTURE2D_DESC canvas_desc;
+      canvas_texture->GetDesc(&canvas_desc);
+      D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
+      canvas_rtv->GetDesc(&rtv_desc);
+      gd.snapshot_idle_frames = 0;
+      if (!EnsureFrameCopy(native_device, canvas_desc, rtv_desc.Format, std::addressof(gd.smaa_input), std::addressof(gd.smaa_input_srv)))
+         return false;
+      // With the game's MSAA the canvas is multisampled: CopyResource can't copy it into one sample, a resolve does (KFP's trap)
+      if (canvas_desc.SampleDesc.Count > 1)
+      {
+         native_device_context->ResolveSubresource(gd.smaa_input.get(), 0, canvas_texture.get(), 0, rtv_desc.Format);
+      }
+      else
+      {
+         native_device_context->CopyResource(gd.smaa_input.get(), canvas_texture.get());
+      }
+      DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
+      graphics_state.Cache(native_device_context, device_data.uav_max_count);
+      SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaSettings);
+      SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaData);
+      DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs, display_map_ps,
+         gd.smaa_input_srv.get(), canvas_rtv, canvas_desc.Width, canvas_desc.Height);
+      graphics_state.Restore(native_device_context);
+      return true;
+   }
+
+   // CGuiMan::Render (0x9BA730) starts with a depth only clear to 1 of the canvas depth: after the world, everything up to the present
+   // blit is GUI, 3D GUI models included (they draw with that depth). Frames without post passes: the scene ends at any clear of its
+   // depth (the 3D HUD medallion draws with it).
    static bool OnClearDepthStencilView(reshade::api::command_list* cmd_list, reshade::api::resource_view dsv, const float* depth, const uint8_t* stencil, uint32_t rect_count, const reshade::api::rect* rects)
    {
       if (!depth)
@@ -877,10 +954,21 @@ class TheWitcherGame final : public Game
          return false;
       auto& gd = GetGameDeviceData(*device_data);
       auto* const native_device_context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
-      if (!gd.scene_active || !gd.mv.scene_open || native_device_context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      if (native_device_context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+         return false;
+      auto* const native_dsv = reinterpret_cast<ID3D11DepthStencilView*>(dsv.handle);
+      if (gd.world_drawn && !gd.display_mapped && !stencil && *depth == 1.f &&
+          GetViewTextureSize(native_dsv) == uint2{uint32_t(device_data->output_resolution.x), uint32_t(device_data->output_resolution.y)})
+      {
+         gd.display_map_pending = true;
+#if DEVELOPMENT
+         gd.scene_stats.ui_clears++;
+#endif
+      }
+      if (!gd.scene_active || !gd.mv.scene_open)
          return false;
       com_ptr<ID3D11Resource> cleared;
-      reinterpret_cast<ID3D11DepthStencilView*>(dsv.handle)->GetResource(&cleared);
+      native_dsv->GetResource(&cleared);
       if (cleared != gd.mv.depth)
          return false;
 #if DEVELOPMENT
@@ -915,8 +1003,8 @@ public:
 #if DEVELOPMENT
       // For the MCP "luma_dev_values" tool
       Mcp::RegisterToggles({{"mv_enable", &g_mv_enable}, {"mv_force_jitter", &g_mv_force_jitter}, {"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"smaa_predication", &g_smaa_predication},
-         {"smaa_pred_debug", &g_smaa_pred_debug}, { "sr_reactive_enable",
-            &g_sr_reactive_enable }});
+         {"smaa_pred_debug", &g_smaa_pred_debug}, {"sr_reactive_enable", &g_sr_reactive_enable}, { "d3d9_state_filter",
+            &D3D9StateFilter::enabled }});
       Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
       Mcp::RegisterValues({{"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}, {"smaa_pred_tolerance", &g_smaa_pred_tolerance, 0.002f, 0.2f},
          {"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"exposure", &cb_luma_global_settings.GameSettings.Exposure, 0.f, 2.f}, {"contrast", &cb_luma_global_settings.GameSettings.Contrast, 0.f, 2.f},
@@ -925,6 +1013,12 @@ public:
       // The game's ramps the hook kept off the OS (the exponent is in the settings buffer)
       Mcp::RegisterCounters({{ "gamma.swallowed",
          &GammaRamp::swallowed }});
+      // The D3D9 state calls the filter forwarded to dgVoodoo and dropped last frame, per method
+      for (uint32_t method = 0; method < D3D9StateFilter::METHODS; method++)
+      {
+         Mcp::RegisterCounters({{D3D9StateFilter::METHOD_COUNTER_NAMES[method][0], &D3D9StateFilter::last_forwarded[method]}, { D3D9StateFilter::METHOD_COUNTER_NAMES[method][1],
+                                   &D3D9StateFilter::last_dropped[method] }});
+      }
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("mv.velocity", mv.texture),
          MCP_GAME_TEXTURE("mv.depth", mv.device_depth),
          MCP_GAME_TEXTURE("sr.reactive", mv.reactive),
@@ -942,8 +1036,9 @@ public:
       GetShaderDefineData(VANILLA_ENCODING_TYPE_HASH).SetDefaultValue('1'); // Gamma 2.2 in and out, as ME1/TW2 under the same wrapper
       GetShaderDefineData(GAMMA_CORRECTION_TYPE_HASH).SetDefaultValue('1');
       GetShaderDefineData(GAMUT_MAPPING_TYPE_HASH).SetDefaultValue('1');
-      // The UI draws straight into the scene canvas and no pass marks where the scene ends, so the UI follows the game paper white.
-      GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('0');
+      // The display map runs where the GUI starts, pre-scaled by Game/UI paper white ("DrawDisplayMap"); the GUI blends onto the canvas
+      // as vanilla. Frames without a world (main menu, loading screens, videos) are mapped whole in the present blit, at game paper white.
+      GetShaderDefineData(UI_DRAW_TYPE_HASH).SetDefaultValue('2');
 
       // The translated shaders bind b0-b4 only (every dgVoodoo 2.87.3 translation of the game's .bfx blobs,
       // offline census); b12/b13 are free for Luma.
@@ -974,6 +1069,8 @@ public:
       native_shaders_definitions.emplace(CompileTimeStringHash("Witcher Motion Vector Fill CS"), ShaderDefinition("Luma_Witcher_MotionVectorFill", reshade::api::pipeline_subobject_type::compute_shader));
       // SMAA: Core registers its 6 passes ("Luma_SMAA_impl.hlsl"); the predication mask from the scene depth
       native_shaders_definitions.emplace(CompileTimeStringHash("Witcher Depth Edges CS"), ShaderDefinition("Luma_Witcher_DepthEdges", reshade::api::pipeline_subobject_type::compute_shader));
+      // The HDR display map where the GUI starts ("DrawDisplayMap")
+      native_shaders_definitions.emplace(CompileTimeStringHash("Witcher Display Map PS"), ShaderDefinition("Luma_Witcher_DisplayMap", reshade::api::pipeline_subobject_type::pixel_shader));
       // SMAA T2x's own passes ("SMAA_T2X" in "Luma_SMAA_impl.hlsl"). The edge detection and the vertex shaders are 1x's.
       native_shaders_definitions.emplace(CompileTimeStringHash("Witcher SMAA T2x Blending Weight Calculation PS"),
          ShaderDefinition{.file_name = "Luma_SMAA_impl", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "smaa_blending_weight_calculation_ps", .defines_data = {{"SMAA_T2X", "1"}}});
@@ -1006,8 +1103,8 @@ public:
       SceneMotionVectors::RegisterDevValues(gd.mv, &device_data);
       const auto& scene = gd.last_scene_stats;
       Mcp::RegisterCounters({{"scene.smaa", &scene.smaa}, {"scene.smaa_predication", &scene.smaa_predication}, {"scene.camera", &scene.camera}, {"scene.depth_copied", &scene.depth_copied},
-                               { "scene.copies",
-                                  &scene.scene_copies }},
+                               {"scene.copies", &scene.scene_copies}, {"ui.clears", &scene.ui_clears}, {"ui.display_maps", &scene.display_maps}, { "ui.hidden_draws",
+                                  &scene.hidden_ui_draws }},
          &device_data);
       Mcp::RegisterDevValue({"sr.near_plane", Mcp::DevValueKind::Float, &gd.last_scene_stats.near_plane, &device_data});
       Mcp::RegisterDevValue({"sr.far_plane", Mcp::DevValueKind::Float, &gd.last_scene_stats.far_plane, &device_data});
@@ -1026,6 +1123,51 @@ public:
    {
       auto& gd = GetGameDeviceData(device_data);
       const bool is_immediate = native_device_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
+
+      // UI (see "DrawDisplayMap"): the world, then the display map at the first draw into the canvas after the GUI's depth clear, then
+      // only GUI up to the present blit. Replaced shaders too ("is_custom_pass"): the present blit, the HUD medallion, Bink.
+      if (is_immediate)
+      {
+         const uint2 output_size = {uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y)};
+         // Hide Gameplay UI: the GUI's draws into the canvas (the pause menu and inventory too, the world behind them); videos stay
+         const bool hide_draw = hide_ui && !original_shader_hashes.Contains(shader_hashes_Video);
+         if (original_shader_hashes.Contains(kPresentBlitHash, reshade::api::shader_stage::pixel))
+         {
+            // LumaData.CustomData1: the display map already ran (the blit then only copies). "updated_cbuffers" skips Core's own bind.
+            SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
+            SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData, gd.display_mapped ? 1u : 0u);
+            updated_cbuffers = true;
+         }
+         else if (!gd.world_drawn && (stages & reshade::api::shader_stage::vertex) == reshade::api::shader_stage::vertex)
+         {
+            com_ptr<ID3D11DepthStencilView> dsv;
+            native_device_context->OMGetRenderTargets(0, nullptr, &dsv);
+            gd.world_drawn = dsv && GetViewTextureSize(dsv.get()) == output_size;
+         }
+         else if (gd.display_map_pending || (hide_draw && gd.display_mapped))
+         {
+            com_ptr<ID3D11RenderTargetView> rtv;
+            native_device_context->OMGetRenderTargets(1, &rtv, nullptr);
+            if (rtv && GetViewTextureSize(rtv.get()) == output_size)
+            {
+               if (gd.display_map_pending)
+               {
+                  gd.display_map_pending = false;
+                  gd.display_mapped = DrawDisplayMap(native_device, native_device_context, cmd_list_data, device_data, rtv.get());
+#if DEVELOPMENT
+                  gd.scene_stats.display_maps += gd.display_mapped;
+#endif
+               }
+               if (hide_draw && gd.display_mapped)
+               {
+#if DEVELOPMENT
+                  gd.scene_stats.hidden_ui_draws++;
+#endif
+                  return DrawOrDispatchOverrideType::Skip;
+               }
+            }
+         }
+      }
 
       // DLSS/FSR/Luma TAA: the scene's draws with motion vectors or jitter (Core's "DrawWithMotionVectors"), and the fill and upscaler at
       // its first post pass
@@ -1163,6 +1305,18 @@ public:
 
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
    {
+      // The game's device exists by its first present, which runs on its render thread
+      static bool d3d9_state_filter_tried = false;
+      if (!std::exchange(d3d9_state_filter_tried, true))
+      {
+         IDirect3DDevice9* const d3d9_device = GetGameD3D9Device();
+         if (!d3d9_device || !D3D9StateFilter::Install(d3d9_device))
+         {
+            reshade::log::message(reshade::log::level::warning, "[Witcher] D3D9 state filter off: the game's D3D9 device wasn't found (another witcher.exe build?) or hooking it failed");
+         }
+      }
+      D3D9StateFilter::EndFrame();
+
       if (const float exponent = GammaRamp::exponent; cb_luma_global_settings.GameSettings.GammaRampExponent != exponent)
       {
          cb_luma_global_settings.GameSettings.GammaRampExponent = exponent;
@@ -1246,6 +1400,9 @@ public:
       gd.mv.scene_done = false;
       gd.mv.frame_ended = true;
       gd.mv.fill_pending = false;
+      gd.world_drawn = false;
+      gd.display_map_pending = false;
+      gd.display_mapped = false;
       // -1 at native resolution, 0 with XeSS (Core biases the anisotropic samplers)
       SetTextureMipLodBias(nullptr, device_data, (IsSRActive(device_data) ? SR::GetMipLODBias(device_data.sr_type, device_data.output_resolution.y, device_data.output_resolution.y) : 0.f));
 #if DEVELOPMENT
@@ -1336,6 +1493,13 @@ public:
       ImGui::EndDisabled();
 
       DrawSettingCheckbox("Dithering", "Dithering", &gs.Dithering, gs_def.Dithering, "Reduces gradient banding.");
+
+      ImGui::SeparatorText("UI");
+      ImGui::Checkbox("Hide Gameplay UI", &hide_ui);
+      if (ImGui::IsItemHovered())
+      {
+         ImGui::SetTooltip("Disables the in-game UI.");
+      }
    }
 
 #if DEVELOPMENT
@@ -1354,6 +1518,11 @@ public:
       if (ImGui::IsItemHovered())
          ImGui::SetTooltip("The non-additive draws' alpha under it is 0, over it 0.9 (AMD's binary mask; AMD 0.2).");
       DrawMVDebugViewCombo(&g_mv_debug_view, {"Reactive Mask", "T&C Mask"});
+      ImGui::Checkbox("D3D9 State Filter", &D3D9StateFilter::enabled);
+      if (ImGui::IsItemHovered())
+         ImGui::SetTooltip("Drops redundant D3D9 state calls before dgVoodoo. Not saved.");
+      ImGui::Text("D3D9 state calls last frame: forwarded %u, dropped %u", std::accumulate(D3D9StateFilter::last_forwarded.begin(), D3D9StateFilter::last_forwarded.end(), 0u),
+         std::accumulate(D3D9StateFilter::last_dropped.begin(), D3D9StateFilter::last_dropped.end(), 0u));
       const auto& gd = GetGameDeviceData(device_data);
       const auto& stats = gd.mv.last_stats;
       const auto& scene = gd.last_scene_stats;
@@ -1463,6 +1632,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
    {
       TheWitcherGame::UnregisterEvents();
       MinHook::Detach(&GammaRamp::hooked);
+      D3D9StateFilter::Uninstall();
    }
 
    CoreMain(hModule, ul_reason_for_call, lpReserved);

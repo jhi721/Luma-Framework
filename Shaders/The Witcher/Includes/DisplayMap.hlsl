@@ -1,6 +1,7 @@
 // The frame to the display (see "GammaCanvasDisplayMap"). SDR displays roll it off to 1.
-// It runs last, in dgVoodoo's present blit, on the whole frame: the UI draws into the canvas and no pass marks where the scene ends.
-// The UI stays under 1, where the map is the identity within 1%.
+// It runs where the GUI starts ("Luma_Witcher_DisplayMap.hlsl"), so the game's gamma slider and Exposure reach the scene only, and the
+// output is pre-scaled for UI_DRAW_TYPE 2. Frames without a world run it in the present blit on the whole frame, where the UI stays
+// under 1 and the map is the identity within 1%.
 // Adapted from the Resident Evil 4 (2005) mod's "DisplayMap.hlsl".
 #ifndef LUMA_WITCHER_DISPLAY_MAP
 #define LUMA_WITCHER_DISPLAY_MAP
