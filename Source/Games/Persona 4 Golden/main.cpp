@@ -43,6 +43,7 @@ constexpr uint32_t SYSTEM_CLEAR_PS = 0x71FCFBF8;
 // Luma's own shaders (see "native_shaders_definitions")
 constexpr uint32_t DEPTH_EDGES_CS = CompileTimeStringHash("P4G Depth Edges CS");
 constexpr uint32_t MOTION_VECTOR_FILL_CS = CompileTimeStringHash("P4G Motion Vector Fill CS");
+constexpr uint32_t HUDLESS_CANVAS_PS = CompileTimeStringHash("P4G Hudless Canvas PS");
 constexpr uint32_t SMAA_T2X_WEIGHTS_PS = CompileTimeStringHash("P4G SMAA T2x Blending Weight Calculation PS");
 constexpr uint32_t SMAA_T2X_BLEND_PS = CompileTimeStringHash("P4G SMAA T2x Neighborhood Blending PS");
 constexpr uint32_t SMAA_T2X_RESOLVE_PS = CompileTimeStringHash("P4G SMAA T2x Resolve PS");
@@ -75,10 +76,9 @@ static bool g_mv_force_jitter = false;   // Projection jitter without an upscale
 static bool g_mv_alpha_enable = true;    // Alpha blended scene draws write their own motion vectors (or they keep what's behind them)
 static int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
 static bool g_unlock_fps = false;        // Removes the game's frame rate limit (see "UpdateFrameRateLimit")
-static bool g_sr_reactive_enable = true; // FSR's and Luma TAA's masks from the blended scene draws
+static bool g_sr_reactive_enable = true; // The masks for FSR, Luma TAA and XeSS from the blended scene draws
 static float g_sr_reactive_scale = 2.f;
-static float g_motion_blur_reference_fps = 60.f; // The blur is as long as at this frame rate, at any frame rate
-static float g_sr_reactive_threshold = 0.5f;     // Reactivity under this is 0, over it 0.9. At 0 it's only scaled and capped (see "WriteFsrMasks").
+static float g_sr_reactive_threshold = 0.5f; // Reactivity under this is 0, over it 0.9. At 0 it's only scaled and capped (see "WriteFsrMasks").
 #else
 constexpr bool g_smaa_predication = true;
 constexpr float g_smaa_pred_tolerance = 0.02f;
@@ -88,15 +88,20 @@ constexpr bool g_mv_force_jitter = false;
 constexpr bool g_mv_alpha_enable = true;
 constexpr bool g_sr_reactive_enable = true;
 constexpr float g_sr_reactive_scale = 2.f;
-constexpr float g_motion_blur_reference_fps = 60.f;
 constexpr float g_sr_reactive_threshold = 0.5f;
 #endif
 static bool g_smaa_enable = true;
-static bool g_smaa_t2x = false;       // Needs the scene's jitter and motion vectors. Off without SMAA, or with an upscaler.
-static float g_rcas_sharpness = 0.f;  // RCAS on SMAA's or the upscaler's output, 0 = off
-static bool g_motion_blur = true;     // The game's previous frame feedback
-static bool g_motion_blur_fix = true; // Keeps its length fixed in time. In vanilla it's fixed in frames.
-static bool g_hide_ui = false;        // Session-only, never saved (UIV-HUI-3)
+static bool g_smaa_t2x = false;      // Needs the scene's jitter and motion vectors. Off without SMAA, or with an upscaler.
+static float g_rcas_sharpness = 0.f; // RCAS on SMAA's or the upscaler's output, 0 = off
+static bool g_motion_blur = true;    // The game's previous frame feedback
+// The motion blur is as long as the game's own at this frame rate, at any frame rate (in vanilla its length is fixed in frames)
+enum MotionBlurLength
+{
+   MOTION_BLUR_LENGTH_NORMAL, // 30 FPS
+   MOTION_BLUR_LENGTH_SHORT,  // 60 FPS
+};
+static int g_motion_blur_length = MOTION_BLUR_LENGTH_SHORT;
+static bool g_hide_ui = false; // Session-only, never saved (UIV-HUI-3)
 // The resources of SMAA, RCAS and the motion blur are released after this many frames without them (MEM-11)
 constexpr uint32_t IDLE_RELEASE_FRAMES = 600;
 
@@ -149,11 +154,34 @@ struct Persona4GoldenGameDeviceData final : public GameDeviceData
    // to read instead. The feedback draw recomputes the motion blur from them.
    TextureViews vanilla_canvas;
    TextureViews feedback_scene;
+   // For frame generation, which needs the image without the UI, while the feedback adds the last frame's UI to the scene: what that adds to
+   // the scene ("ui_feedback") and to Final's target ("ui_echo", its SV_TARGET4), the target from before the UI, and the same without the
+   // echo.
+   struct UIEcho
+   {
+      TextureViews ui_feedback;
+      TextureViews ui_echo;
+      uint32_t ui_feedback_frame = UINT32_MAX;
+      uint32_t ui_echo_frame = UINT32_MAX;
+      com_ptr<ID3D11Texture2D> canvas;
+      com_ptr<ID3D11ShaderResourceView> canvas_srv;
+      uint32_t canvas_frame = UINT32_MAX;
+      com_ptr<ID3D11Texture2D> hudless;
+      com_ptr<ID3D11ShaderResourceView> hudless_srv;
+      com_ptr<ID3D11RenderTargetView> hudless_rtv;
+   };
+   UIEcho ui_echo;
+   // The last frame the game drew its color layer onto Final's target. What it draws there before that is part of the scene, not UI.
+   uint32_t color_layer_frame = UINT32_MAX;
+   uint32_t draws_before_color_layer = 0; // In that frame, onto Final's target
+   uint32_t final_target_draws = 0;       // In this frame, without Final itself, the videos and the clears
    // The smoothed time between presents, in seconds
    std::chrono::steady_clock::time_point last_present;
    float frame_time = 1.f / 60.f;
    // MAX blend on the color, for the zero floor under the subtracting sprites
    com_ptr<ID3D11BlendState> max_blend_state;
+   // Only scales the target, color and alpha, by 1 - the sprite's alpha, for the UI's echo under the alpha blended sprites
+   com_ptr<ID3D11BlendState> cover_blend_state;
 
    // Whether the scene draws with motion vectors and jitter this frame, for an upscaler, SMAA T2x or the DEV toggles (set at present)
    std::atomic<bool> mv_active = false;
@@ -165,10 +193,11 @@ struct Persona4GoldenGameDeviceData final : public GameDeviceData
    // The last accepted views, so the next draws can skip the lookup. Reset when the scene opens, as views can be recreated between scenes.
    ID3D11RenderTargetView* accepted_rtv = nullptr; // An RTV of "scene_color"
    ID3D11DepthStencilView* accepted_dsv = nullptr; // A DSV of "scene_depth"
-   // The last blend state "ClassifyBoundBlend" saw. Reset at present, as a released state's address can come back as another state.
+   // The last blend state "ClassifyBoundBlend" saw. Referenced, as a released state's address can come back as another state,
+   // even in the same frame.
    struct BlendInfo
    {
-      ID3D11BlendState* state = nullptr;
+      com_ptr<ID3D11BlendState> state;
       bool opaque = true;
       bool subtract = false;
       bool adds_to_target = false;
@@ -206,7 +235,7 @@ struct Persona4GoldenGameDeviceData final : public GameDeviceData
    uint32_t mv_fill_frame = UINT32_MAX; // The last frame the fill ran. If it's this one no marker is left, and SMAA T2x can read the motion vectors.
    com_ptr<ID3D11Buffer> mv_fill_buffer;
 
-   // The masks for FSR and Luma TAA. The blended scene draws without motion vectors write "mask_target" (x reactive, y transparency &
+   // The masks for FSR, Luma TAA and XeSS (only the reactive one). The blended scene draws without motion vectors write "mask_target" (x reactive, y transparency &
    // composition, max blended), and the fill makes the two masks from it. "masks_written" is about this frame.
    TextureViews mask_target;
    TextureViews reactive_mask;
@@ -435,10 +464,11 @@ class Persona4Golden final : public Game
       return gd.rcas_out.srv.get();
    }
 
-   // Whether the blended scene draws write the reactive masks. Only FSR and Luma TAA read them, DLSS's current presets ignore them.
+   // Whether the blended scene draws write the reactive masks. FSR, Luma TAA and XeSS read them, DLSS's current presets ignore them.
    static bool IsReactiveMaskUsed(DeviceData& device_data)
    {
-      return g_sr_reactive_enable && GetGameDeviceData(device_data).sr_active && (device_data.sr_type == SR::Type::FSR || device_data.sr_type == SR::Type::LumaTAA);
+      return g_sr_reactive_enable && GetGameDeviceData(device_data).sr_active &&
+             (device_data.sr_type == SR::Type::FSR || device_data.sr_type == SR::Type::LumaTAA || device_data.sr_type == SR::Type::XeSS);
    }
 
    // Converts the projection jitter from pixels (+y down) to NDC (+y up)
@@ -684,7 +714,7 @@ class Persona4Golden final : public Game
    static void ClassifyBoundBlend(ID3D11DeviceContext* native_device_context, Persona4GoldenGameDeviceData* gd)
    {
       ID3D11BlendState* const blend_state = gd->bound_states.BlendState(native_device_context);
-      if (blend_state == gd->blend.state)
+      if (blend_state == gd->blend.state.get())
          return;
       D3D11_BLEND_DESC blend_desc = CD3D11_BLEND_DESC(D3D11_DEFAULT);
       if (blend_state)
@@ -1127,7 +1157,7 @@ class Persona4Golden final : public Game
 
    // Draws a scene draw without motion vectors, only jittered by its patched vertex shader. Every draw that is depth tested against the
    // scene needs the same jitter, as jittered and unjittered depths of the same surface fail each other's test. The blended draws into the
-   // scene color also write the masks for FSR and Luma TAA. Returns false if it can't, and the draw then runs untouched.
+   // scene color also write the masks for FSR, Luma TAA and XeSS. Returns false if it can't, and the draw then runs untouched.
    static bool DrawWithJitter(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, const std::function<void()>& draw, const com_ptr<ID3D11RenderTargetView> (&rtvs)[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT], ID3D11DepthStencilView* dsv)
    {
       auto& gd = GetGameDeviceData(device_data);
@@ -1275,6 +1305,8 @@ class Persona4Golden final : public Game
          device_data.sr_exposure_texture_value = exposure;
       }
 
+      // XeSS takes its responsive pixel mask from context creation on, so every draw then passes one (the last scene's if the fill skipped this one's)
+      const bool xess_reactive_mask = device_data.sr_type == SR::Type::XeSS && IsReactiveMaskUsed(device_data) && gd.reactive_mask.texture;
       const SR::SettingsData settings_data = {
          .output_width = scene_desc.Width,
          .output_height = scene_desc.Height,
@@ -1287,6 +1319,7 @@ class Persona4Golden final : public Game
          .mvs_y_scale = float(scene_desc.Height),
          .auto_exposure = false,
          .exposure_texture = true,
+         .reactive_mask = xess_reactive_mask,
          .render_preset = dlss_render_preset, // PRE-2
       };
       const SR::SuperResolutionImpl::DrawData draw_data = {
@@ -1297,7 +1330,7 @@ class Persona4Golden final : public Game
          .motion_vectors = gd.motion_vectors.texture.get(),
          .depth_buffer = gd.depth_copy.get(),
          .exposure = device_data.sr_exposure.get(),
-         .bias_mask = (gd.masks_written ? gd.reactive_mask.texture.get() : nullptr),
+         .bias_mask = ((gd.masks_written || xess_reactive_mask) ? gd.reactive_mask.texture.get() : nullptr),
          .transparency_alpha = (gd.masks_written ? gd.transparency_mask.texture.get() : nullptr),
          .render_width = scene_desc.Width,
          .render_height = scene_desc.Height,
@@ -1306,6 +1339,7 @@ class Persona4Golden final : public Game
          .jitter_y = gd.jitter[1],
          // FSR needs a field of view on every frame, also without a camera
          .vert_fov = float(60.0 * M_PI / 180.0),
+         .view_space_to_meters = 0.01f, // The game's unit is a centimeter
          // FSR, Luma TAA and frame generation need the camera, DLSS ignores it (FCAM-1, FCAM-2)
          .camera = SR::Camera::FromViewProjection(GetRowVectorViewProjection(*gd.camera).GetData(), /*row_vectors*/ true),
       };
@@ -1448,6 +1482,47 @@ class Persona4Golden final : public Game
       return gd->feedback_delta.rtv.get();
    }
 
+   // Marks the start of the UI with a copy of Final's target ("rtv") without what the feedback added of the last frame's UI. The game's own
+   // target keeps it, as translucent UI is brighter with it.
+   static void MarkUIStartWithoutEcho(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, ID3D11RenderTargetView* rtv)
+   {
+      auto& gd = GetGameDeviceData(device_data);
+      auto& echo = gd.ui_echo;
+      const uint32_t frame_index = cb_luma_global_settings.FrameIndex;
+      com_ptr<ID3D11Resource> resource;
+      com_ptr<ID3D11Texture2D> target;
+      rtv->GetResource(&resource);
+      // Without the feedback the UI has no echo
+      if (gd.feedback_frame != frame_index || FAILED(resource->QueryInterface(&target)))
+      {
+         MarkUIStart(native_device_context, device_data, rtv);
+         return;
+      }
+      D3D11_TEXTURE2D_DESC desc;
+      target->GetDesc(&desc);
+      D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
+      rtv->GetDesc(&rtv_desc);
+      if (desc.SampleDesc.Count == 1 && EnsureFrameCopy(native_device, desc, rtv_desc.Format, std::addressof(echo.canvas), std::addressof(echo.canvas_srv)))
+      {
+         native_device_context->CopyResource(echo.canvas.get(), target.get());
+         echo.canvas_frame = frame_index;
+         const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
+         ID3D11VertexShader* const vs = FindShader(device_data.native_vertex_shaders, CompileTimeStringHash("Copy VS"));
+         ID3D11PixelShader* const ps = FindShader(device_data.native_pixel_shaders, HUDLESS_CANVAS_PS);
+         if (echo.ui_echo_frame == frame_index && vs && ps && EnsureFrameCopy(native_device, desc, rtv_desc.Format, std::addressof(echo.hudless), std::addressof(echo.hudless_srv), std::addressof(echo.hudless_rtv)))
+         {
+            DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
+            graphics_state.Cache(native_device_context, device_data.uav_max_count);
+            ID3D11ShaderResourceView* const echo_srv = echo.ui_echo.srv.get();
+            native_device_context->PSSetShaderResources(1, 1, &echo_srv);
+            DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, vs, ps, echo.canvas_srv.get(), echo.hudless_rtv.get(), desc.Width, desc.Height);
+            graphics_state.Restore(native_device_context);
+            rtv = echo.hudless_rtv.get();
+         }
+      }
+      MarkUIStart(native_device_context, device_data, rtv);
+   }
+
 #if DEVELOPMENT
    // The game's limiter spins on "jl" until the frame's time is over. Without that jump it goes on at once. The game's speed follows the
    // frame time. We compare the bytes every time, so another build of the exe is left alone, and a reloaded add-on can undo its patch.
@@ -1504,6 +1579,8 @@ public:
 
       // Core registers the 6 SMAA passes and RCAS. This makes SMAA's predication mask from the scene depth.
       native_shaders_definitions.emplace(DEPTH_EDGES_CS, ShaderDefinition{.file_name = "Luma_P4G_DepthEdges", .type = reshade::api::pipeline_subobject_type::compute_shader});
+      // Makes the image without the UI for frame generation
+      native_shaders_definitions.emplace(HUDLESS_CANVAS_PS, ShaderDefinition{.file_name = "Luma_P4G_HudlessCanvas", .type = reshade::api::pipeline_subobject_type::pixel_shader});
       // Writes camera motion to the motion vector pixels no patched draw wrote, and makes the reactive masks
       native_shaders_definitions.emplace(MOTION_VECTOR_FILL_CS, ShaderDefinition{.file_name = "Luma_P4G_MotionVectorFill", .type = reshade::api::pipeline_subobject_type::compute_shader});
       // The SMAA T2x versions of Core's blending weight and neighborhood blend pixel shaders, and the resolve (see "RunSMAA")
@@ -1516,15 +1593,15 @@ public:
 
 #if DEVELOPMENT
       // For the MCP "luma_dev_values" tool
-      Mcp::RegisterToggles({{"hide_ui", &g_hide_ui}, {"unlock_fps", &g_unlock_fps}, {"motion_blur", &g_motion_blur}, {"motion_blur_fix", &g_motion_blur_fix}, {"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"sr_reactive_enable", &g_sr_reactive_enable}, {"smaa_predication", &g_smaa_predication}, {"mv_enable", &g_mv_enable}, {"mv_disable_jitter", &g_mv_disable_jitter}, {"mv_force_jitter", &g_mv_force_jitter}, { "mv_alpha_enable",
+      Mcp::RegisterToggles({{"hide_ui", &g_hide_ui}, {"unlock_fps", &g_unlock_fps}, {"motion_blur", &g_motion_blur}, {"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"sr_reactive_enable", &g_sr_reactive_enable}, {"smaa_predication", &g_smaa_predication}, {"mv_enable", &g_mv_enable}, {"mv_disable_jitter", &g_mv_disable_jitter}, {"mv_force_jitter", &g_mv_force_jitter}, { "mv_alpha_enable",
                                &g_mv_alpha_enable }});
-      Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"smaa_pred_tolerance", &g_smaa_pred_tolerance, 0.002f, 0.2f}, {"motion_blur_reference_fps", &g_motion_blur_reference_fps, 15.f, 240.f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}});
-      Mcp::RegisterInts({{"mv_debug_view",
-         &g_mv_debug_view,
-         MV_DEBUG_VIEW_OFF,
-         MV_DEBUG_VIEW_FIRST_MASK + 1}});
+      Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"smaa_pred_tolerance", &g_smaa_pred_tolerance, 0.002f, 0.2f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}});
+      Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}, { "motion_blur_length",
+                            &g_motion_blur_length,
+                            MOTION_BLUR_LENGTH_NORMAL,
+                            MOTION_BLUR_LENGTH_SHORT }});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.pred_mask", smaa_pred.texture), MCP_GAME_TEXTURE("smaa.output", smaa_out.texture), MCP_GAME_TEXTURE("scene.depth_copy", depth_copy), MCP_GAME_TEXTURE("mv.velocity", motion_vectors.texture), MCP_GAME_TEXTURE("sr.output", sr_output_srv),
-         MCP_GAME_TEXTURE("smaa.t2x_frame0", t2x_frames.textures[0]), MCP_GAME_TEXTURE("smaa.t2x_frame1", t2x_frames.textures[1]), MCP_GAME_TEXTURE("rcas.output", rcas_out.texture), MCP_GAME_TEXTURE("final.feedback_delta", feedback_delta.texture), MCP_GAME_TEXTURE("final.vanilla_canvas", vanilla_canvas.texture), MCP_GAME_TEXTURE("feedback.scene", feedback_scene.texture),
+         MCP_GAME_TEXTURE("smaa.t2x_frame0", t2x_frames.textures[0]), MCP_GAME_TEXTURE("smaa.t2x_frame1", t2x_frames.textures[1]), MCP_GAME_TEXTURE("rcas.output", rcas_out.texture), MCP_GAME_TEXTURE("final.feedback_delta", feedback_delta.texture), MCP_GAME_TEXTURE("final.vanilla_canvas", vanilla_canvas.texture), MCP_GAME_TEXTURE("feedback.scene", feedback_scene.texture), MCP_GAME_TEXTURE("feedback.ui", ui_echo.ui_feedback.texture), MCP_GAME_TEXTURE("final.ui_echo", ui_echo.ui_echo.texture),
          MCP_GAME_TEXTURE("mv.reactive_target", mask_target.texture), MCP_GAME_TEXTURE("mv.reactive", reactive_mask.texture), MCP_GAME_TEXTURE("mv.transparency", transparency_mask.texture)});
 #endif
    }
@@ -1632,6 +1709,8 @@ public:
       // We keep the game's full screen color layer right after Final (UIV-HUI-2), which is a "sprite_f" draw too. It's depth tested (LESS)
       // and added to or subtracted from the target (SRC_ALPHA / ONE), while the UI's additive sprites have the depth function ALWAYS, and
       // its depth tested ones alpha blend.
+      // The dungeons' TV noise comes before that layer, and looks just like UI. So if the last frame had the layer, as many draws as came
+      // before it there are still the scene. Any draw after those is UI, even if this frame has no layer.
       if (pixel_shader_hash == SWAPCHAIN_BLIT_PS && can_draw && cmd_list_data.is_primary && IsFrameGenerationOn(device_data))
       {
          com_ptr<ID3D11ShaderResourceView> canvas_srv;
@@ -1643,11 +1722,20 @@ public:
          }
          if (canvas && gd.IsFinalTarget(canvas.get()))
          {
+            // A frame without UI can still have the last one's in the feedback
+            com_ptr<ID3D11RenderTargetView> canvas_rtv;
+            if (gd.ui_echo.ui_echo_frame == cb_luma_global_settings.FrameIndex && WantsUIStart(device_data) && SUCCEEDED(native_device->CreateRenderTargetView(canvas.get(), nullptr, &canvas_rtv)))
+            {
+               MarkUIStartWithoutEcho(native_device, native_device_context, device_data, canvas_rtv.get());
+            }
             ReplayFinalBlit(native_device_context, device_data, *original_draw_dispatch_func);
          }
       }
       const bool marks_ui_start = cmd_list_data.is_primary && device_data.has_drawn_main_post_processing && WantsUIStart(device_data);
-      if ((g_hide_ui || marks_ui_start) && pixel_shader_hash != FINAL_PS && pixel_shader_hash != MOVIE_PS && pixel_shader_hash != CLEAR_PS && pixel_shader_hash != SYSTEM_CLEAR_PS && cmd_list_data.is_primary &&
+      const uint32_t frame_index = cb_luma_global_settings.FrameIndex;
+      bool covers_ui_echo = false; // A draw between Final and the UI's start
+      const bool finds_color_layer = pixel_shader_hash == SPRITE_PS && gd.color_layer_frame != frame_index && device_data.has_drawn_main_post_processing && IsFrameGenerationOn(device_data);
+      if ((g_hide_ui || marks_ui_start || finds_color_layer) && pixel_shader_hash != FINAL_PS && pixel_shader_hash != MOVIE_PS && pixel_shader_hash != CLEAR_PS && pixel_shader_hash != SYSTEM_CLEAR_PS && cmd_list_data.is_primary &&
           (stages & reshade::api::shader_stage::pixel) == reshade::api::shader_stage::pixel)
       {
          com_ptr<ID3D11RenderTargetView> rtv;
@@ -1671,11 +1759,21 @@ public:
             }
             return depth_desc.DepthEnable && depth_desc.DepthFunc == D3D11_COMPARISON_LESS;
          };
-         if (target && gd.IsFinalTarget(target.get()) && !is_color_layer())
+         const bool on_final_target = target && gd.IsFinalTarget(target.get());
+         const uint32_t draw_index = (on_final_target ? gd.final_target_draws++ : 0);
+         if (on_final_target && is_color_layer())
+         {
+            if (gd.color_layer_frame != frame_index)
+            {
+               gd.color_layer_frame = frame_index;
+               gd.draws_before_color_layer = draw_index;
+            }
+         }
+         else if (on_final_target && (gd.color_layer_frame != frame_index - 1 || draw_index >= gd.draws_before_color_layer))
          {
             if (marks_ui_start)
             {
-               MarkUIStart(native_device_context, device_data, rtv.get());
+               MarkUIStartWithoutEcho(native_device, native_device_context, device_data, rtv.get());
             }
             if (g_hide_ui)
             {
@@ -1684,6 +1782,10 @@ public:
 #endif
                return DrawOrDispatchOverrideType::Skip;
             }
+         }
+         else if (on_final_target)
+         {
+            covers_ui_echo = gd.ui_echo.ui_echo_frame == frame_index;
          }
       }
 
@@ -1720,16 +1822,26 @@ public:
          ID3D11RenderTargetView* const feedback_delta_rtv = EnsureFeedbackTargets(native_device, &gd, rtv.get());
          if (!antialiased && !feedback_delta_rtv)
             return DrawOrDispatchOverrideType::None;
+         const bool has_ui_feedback = feedback_delta_rtv && gd.ui_echo.ui_feedback_frame == cb_luma_global_settings.FrameIndex &&
+                                      EnsureTextureViews(native_device, GetViewTextureSize(gd.feedback_delta.srv.get()), DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, &gd.ui_echo.ui_echo);
+         com_ptr<ID3D11ShaderResourceView> game_srv1;
+         if (has_ui_feedback)
+         {
+            native_device_context->PSGetShaderResources(1, 1, &game_srv1);
+            ID3D11ShaderResourceView* const ui_feedback_srv = gd.ui_echo.ui_feedback.srv.get();
+            native_device_context->PSSetShaderResources(1, 1, &ui_feedback_srv);
+            gd.ui_echo.ui_echo_frame = cb_luma_global_settings.FrameIndex;
+         }
          if (feedback_delta_rtv)
          {
             // Slot 2 stays empty, as every game blend state max blends FSR's masks there, in red and green only (see
             // "PatchedDraws::OnCreateBlendState")
-            ID3D11RenderTargetView* const targets[] = {rtv.get(), feedback_delta_rtv, nullptr, gd.vanilla_canvas.rtv.get()};
+            ID3D11RenderTargetView* const targets[] = {rtv.get(), feedback_delta_rtv, nullptr, gd.vanilla_canvas.rtv.get(), has_ui_feedback ? gd.ui_echo.ui_echo.rtv.get() : nullptr};
             native_device_context->OMSetRenderTargets(UINT(std::size(targets)), targets, dsv.get());
             gd.feedback_delta_frame = cb_luma_global_settings.FrameIndex;
          }
          SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
-         SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData, (antialiased ? 1 : 0));
+         SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData, (antialiased ? 1 : 0), has_ui_feedback);
          updated_cbuffers = true;
          (*original_draw_dispatch_func)();
          if (feedback_delta_rtv)
@@ -1737,13 +1849,18 @@ public:
             ID3D11RenderTargetView* const final_rtv = rtv.get();
             native_device_context->OMSetRenderTargets(1, &final_rtv, dsv.get());
          }
+         if (has_ui_feedback)
+         {
+            ID3D11ShaderResourceView* const game_srv1_raw = game_srv1.get();
+            native_device_context->PSSetShaderResources(1, 1, &game_srv1_raw);
+         }
          ID3D11ShaderResourceView* const scene_srv_raw = scene_srv.get();
          native_device_context->PSSetShaderResources(0, 1, &scene_srv_raw);
          return DrawOrDispatchOverrideType::Replaced;
       }
       // The game's motion blur: before Final, "sprite_f" draws blend the previous frame's Final target (with the UI) into the scene. Luma's
       // changes to that would compound frame over frame, so CustomData1 tells the sprite to take them back out (see
-      // "CB::SPRITE_FEEDBACK_PRE_SCALE"). With the length fix, or without Motion Blur, the additive draw also works the blur out by time.
+      // "CB::SPRITE_FEEDBACK_PRE_SCALE"). The additive draw also works the blur out by time, or removes it.
       if (pixel_shader_hash == SPRITE_PS)
       {
          // A subtracting sprite (e.g. the evening's color layer) stopped at 0 in the vanilla UNORM target. To get that floor back on fp16
@@ -1781,6 +1898,41 @@ public:
 #endif
             return DrawOrDispatchOverrideType::Replaced;
          }
+         // An alpha blended sprite (the dungeons' TV noise) covers a part of the UI's echo in the target. Drawn again, it takes the
+         // same part out of our copy of the echo, whose alpha keeps the share that's left for the next frame's feedback draw.
+         if (covers_ui_echo && can_draw && gd.blend.reactive_mode == MotionVectorPatch::ReactiveMode::ALPHA)
+         {
+            if (!gd.cover_blend_state)
+            {
+               D3D11_BLEND_DESC cover_blend_desc = CD3D11_BLEND_DESC(D3D11_DEFAULT);
+               D3D11_RENDER_TARGET_BLEND_DESC& rt0_cover_blend = cover_blend_desc.RenderTarget[0];
+               rt0_cover_blend.BlendEnable = TRUE;
+               rt0_cover_blend.SrcBlend = rt0_cover_blend.SrcBlendAlpha = D3D11_BLEND_ZERO;
+               rt0_cover_blend.DestBlend = rt0_cover_blend.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+               native_device->CreateBlendState(&cover_blend_desc, &gd.cover_blend_state);
+            }
+            if (!gd.cover_blend_state)
+               return DrawOrDispatchOverrideType::None;
+            SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
+            SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData, 0);
+            updated_cbuffers = true;
+            (*original_draw_dispatch_func)();
+            com_ptr<ID3D11RenderTargetView> game_rtv;
+            com_ptr<ID3D11DepthStencilView> game_dsv;
+            native_device_context->OMGetRenderTargets(1, &game_rtv, &game_dsv);
+            ID3D11RenderTargetView* const ui_echo_rtv = gd.ui_echo.ui_echo.rtv.get();
+            native_device_context->OMSetRenderTargets(1, &ui_echo_rtv, game_dsv.get());
+            com_ptr<ID3D11BlendState> game_blend_state;
+            FLOAT blend_factor[4];
+            UINT sample_mask;
+            native_device_context->OMGetBlendState(&game_blend_state, blend_factor, &sample_mask);
+            native_device_context->OMSetBlendState(gd.cover_blend_state.get(), blend_factor, sample_mask);
+            (*original_draw_dispatch_func)();
+            native_device_context->OMSetBlendState(game_blend_state.get(), blend_factor, sample_mask);
+            ID3D11RenderTargetView* const game_rtv_raw = game_rtv.get();
+            native_device_context->OMSetRenderTargets(1, &game_rtv_raw, game_dsv.get());
+            return DrawOrDispatchOverrideType::Replaced;
+         }
          com_ptr<ID3D11ShaderResourceView> srv;
          native_device_context->PSGetShaderResources(0, 1, &srv);
          if (!srv)
@@ -1796,7 +1948,7 @@ public:
                gd.feedback_frame = cb_luma_global_settings.FrameIndex;
                ID3D11ShaderResourceView* const antialiased_srv = AntialiasBeforeFeedback(native_device, native_device_context, device_data, scene.get());
                has_delta = gd.feedback_delta.srv && gd.feedback_delta_frame == cb_luma_global_settings.FrameIndex - 1 && can_draw;
-               if (has_delta && (!g_motion_blur || g_motion_blur_fix) && gd.blend.reactive_mode == MotionVectorPatch::ReactiveMode::ADDITIVE)
+               if (has_delta && gd.blend.reactive_mode == MotionVectorPatch::ReactiveMode::ADDITIVE)
                {
                   scene_copy_srv = (antialiased_srv ? antialiased_srv : CopyFeedbackScene(native_device, native_device_context, &gd, scene.get()));
                }
@@ -1804,29 +1956,40 @@ public:
             // "frame_time_ratio" is the frame time in reference frames. Without Motion Blur it's long enough for the previous frame to be
             // gone.
             const uint32_t feedback_mode = (scene_copy_srv ? CB::SPRITE_FEEDBACK_MOTION_BLUR : (has_delta ? CB::SPRITE_FEEDBACK_DELTA : CB::SPRITE_FEEDBACK_PRE_SCALE));
-            const float frame_time_ratio = (g_motion_blur ? gd.frame_time * g_motion_blur_reference_fps : 1e4f);
+            const float frame_time_ratio = (g_motion_blur ? gd.frame_time * (g_motion_blur_length == MOTION_BLUR_LENGTH_NORMAL ? 30.f : 60.f) : 1e4f);
             SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
             SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData, feedback_mode, 0, frame_time_ratio);
             updated_cbuffers = true;
             if (has_delta)
             {
-               com_ptr<ID3D11ShaderResourceView> game_srvs[3];
+               // Not on the first frame of frame generation, the UI's echo then stays in its image without the UI
+               ID3D11ShaderResourceView* const hudless_srv = (scene_copy_srv && gd.ui_echo.canvas_frame == cb_luma_global_settings.FrameIndex - 1 ? GetLastHudlessCanvas(device_data) : nullptr);
+               ID3D11ShaderResourceView* const ui_echo_srv = (gd.ui_echo.ui_echo_frame == cb_luma_global_settings.FrameIndex - 1 ? gd.ui_echo.ui_echo.srv.get() : nullptr);
+               com_ptr<ID3D11ShaderResourceView> game_srvs[6];
                native_device_context->PSGetShaderResources(1, UINT(std::size(game_srvs)), &game_srvs[0]);
-               ID3D11ShaderResourceView* const srvs[] = {gd.feedback_delta.srv.get(), gd.vanilla_canvas.srv.get(), scene_copy_srv};
+               ID3D11ShaderResourceView* const srvs[] = {gd.feedback_delta.srv.get(), gd.vanilla_canvas.srv.get(), scene_copy_srv, hudless_srv, gd.ui_echo.canvas_srv.get(), ui_echo_srv};
                native_device_context->PSSetShaderResources(1, UINT(std::size(srvs)), srvs);
-               // Otherwise the last frame's UI would show through in the scene, even in the one without the UI
-               ID3D11ShaderResourceView* const hudless_srv = GetLastHudlessCanvas(device_data);
-               if (hudless_srv)
-               {
-                  native_device_context->PSSetShaderResources(0, 1, &hudless_srv);
-               }
                (*original_draw_dispatch_func)();
-               if (hudless_srv)
+               // Frame generation: the same draw again, with only what the last frame's UI added, into its own target
+               auto& echo = gd.ui_echo;
+               if (hudless_srv && EnsureTextureViews(native_device, GetViewTextureSize(scene_copy_srv), DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, &echo.ui_feedback))
                {
-                  ID3D11ShaderResourceView* const game_srv = srv.get();
-                  native_device_context->PSSetShaderResources(0, 1, &game_srv);
+                  com_ptr<ID3D11RenderTargetView> game_rtv;
+                  com_ptr<ID3D11DepthStencilView> game_dsv;
+                  native_device_context->OMGetRenderTargets(1, &game_rtv, &game_dsv);
+                  ID3D11RenderTargetView* const ui_feedback_rtv = echo.ui_feedback.rtv.get();
+                  if (std::exchange(echo.ui_feedback_frame, cb_luma_global_settings.FrameIndex) != cb_luma_global_settings.FrameIndex)
+                  {
+                     constexpr FLOAT black[4] = {};
+                     native_device_context->ClearRenderTargetView(ui_feedback_rtv, black);
+                  }
+                  native_device_context->OMSetRenderTargets(1, &ui_feedback_rtv, nullptr);
+                  SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData, feedback_mode, 1, frame_time_ratio);
+                  (*original_draw_dispatch_func)();
+                  ID3D11RenderTargetView* const game_rtv_raw = game_rtv.get();
+                  native_device_context->OMSetRenderTargets(1, &game_rtv_raw, game_dsv.get());
                }
-               ID3D11ShaderResourceView* const restored_srvs[] = {game_srvs[0].get(), game_srvs[1].get(), game_srvs[2].get()};
+               ID3D11ShaderResourceView* const restored_srvs[] = {game_srvs[0].get(), game_srvs[1].get(), game_srvs[2].get(), game_srvs[3].get(), game_srvs[4].get(), game_srvs[5].get()};
                native_device_context->PSSetShaderResources(1, UINT(std::size(restored_srvs)), restored_srvs);
 #if DEVELOPMENT
                gd.mv_stats.motion_blur_draws += scene_copy_srv != nullptr;
@@ -1852,6 +2015,7 @@ public:
       // A scene that Final didn't close ends here, without the fill
       gd.scene_open = false;
       gd.blend = {};
+      gd.final_target_draws = 0;
       // The scene only gets jitter once the upscaler is ready
       gd.jitter = {};
       // The upscaler's history restarts after any frame it didn't draw (menus, loading, or when it was just picked) (BK-1, BK-2, BK-3,
@@ -1902,7 +2066,7 @@ public:
          gd.previous_joints_game_view.reset();
          gd.scene_color.reset();
       }
-      // Nothing reads the masks with DLSS, XeSS or no upscaler. They are recreated when FSR or Luma TAA is picked again.
+      // Nothing reads the masks with DLSS or no upscaler. They are recreated when another upscaler is picked.
       if (gd.mask_target.texture && !IsReactiveMaskUsed(device_data))
       {
          gd.ReleaseMasks();
@@ -1936,6 +2100,10 @@ public:
          gd.feedback_delta = {};
          gd.vanilla_canvas = {};
          gd.feedback_scene = {};
+      }
+      if (gd.ui_echo.canvas && (!IsFrameGenerationOn(device_data) || cb_luma_global_settings.FrameIndex - gd.feedback_frame > IDLE_RELEASE_FRAMES))
+      {
+         gd.ui_echo = {};
       }
       if (gd.depth_copy && smaa_idle && !gd.mv_active)
       {
@@ -1984,7 +2152,8 @@ public:
       reshade::get_config_value(nullptr, NAME, "Saturation", gs.Saturation);
       reshade::get_config_value(nullptr, NAME, "ColorGradingIntensity", gs.ColorGradingIntensity);
       reshade::get_config_value(nullptr, NAME, "MotionBlur", g_motion_blur);
-      reshade::get_config_value(nullptr, NAME, "FixMotionBlurLength", g_motion_blur_fix);
+      reshade::get_config_value(nullptr, NAME, "MotionBlurLength", g_motion_blur_length);
+      g_motion_blur_length = std::clamp(g_motion_blur_length, int(MOTION_BLUR_LENGTH_NORMAL), int(MOTION_BLUR_LENGTH_SHORT));
       reshade::get_config_value(nullptr, NAME, "VideoAutoHDREnable", gs.VideoAutoHDREnable);
       reshade::get_config_value(nullptr, NAME, "VideoAutoHDRBoost", gs.VideoAutoHDRBoost);
       reshade::get_config_value(nullptr, NAME, "Dithering", gs.Dithering);
@@ -2021,7 +2190,18 @@ public:
       DrawSettingSlider("Color Grading Intensity", "ColorGradingIntensity", &gs.ColorGradingIntensity, gs_def.ColorGradingIntensity, 0.f, 1.f, "Strength of the game's own color grading (1 = vanilla, 0 = neutral).");
 
       ImGui::SeparatorText("Effects");
-      DrawSettingCheckbox("Motion Blur", "MotionBlur", &g_motion_blur, true, "The game's motion blur, a trail behind everything that moves.");
+      DrawSettingCheckbox("Motion Blur", "MotionBlur", &g_motion_blur, true, "The game's motion blur, which leaves a trail behind anything that moves.");
+      ImGui::BeginDisabled(!g_motion_blur);
+      if (ImGui::Combo("Motion Blur Length", &g_motion_blur_length, "Normal\0Short\0"))
+      {
+         reshade::set_config_value(nullptr, NAME, "MotionBlurLength", g_motion_blur_length);
+      }
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      {
+         ImGui::SetTooltip("How long the motion blur trail is. It stays the same at any frame rate.\nNormal: matches the original game at 30 FPS.\nShort: matches the original game at 60 FPS.");
+      }
+      DrawResetButton<int>(g_motion_blur_length, MOTION_BLUR_LENGTH_SHORT, "MotionBlurLength");
+      ImGui::EndDisabled();
       DrawSettingCheckbox("Video AutoHDR", "VideoAutoHDREnable", &gs.VideoAutoHDREnable, gs_def.VideoAutoHDREnable, "Adds HDR highlights to pre-rendered videos (HDR only).");
       if (gs.VideoAutoHDREnable > 0.5f)
       {
@@ -2035,11 +2215,6 @@ public:
       {
          ImGui::SetTooltip("Disables the in-game UI.");
       }
-
-      ImGui::SeparatorText("Fixes");
-      ImGui::BeginDisabled(!g_motion_blur);
-      DrawSettingCheckbox("Fix Motion Blur Length", "FixMotionBlurLength", &g_motion_blur_fix, true, "Keeps the motion blur as long as at 60 FPS, at any frame rate. The game's own gets shorter as the frame rate rises.");
-      ImGui::EndDisabled();
 
 #if DEVELOPMENT
       ImGui::SeparatorText("Frame Rate");
@@ -2075,7 +2250,8 @@ public:
       ImGui::PushTextWrapPos(0.f);
       ImGui::Text(
          "Luma for \"Persona 4 Golden\" is developed by DristoforColumb and is open source and free.\n"
-         "It adds HDR, DLAA, FSR 3/4 or XeSS native anti-aliasing or Luma TAA, and replaces the game's FXAA with SMAA (with T2x), plus 16x anisotropic filtering and frame generation (FSR, DLSS or XeSS).\n"
+         "It adds HDR, 16x anisotropic filtering and frame generation (FSR, DLSS or XeSS).\n"
+         "It replaces the game's FXAA with SMAA (with T2x), DLAA, Luma TAA, or FSR 3/4 or XeSS at native resolution.\n"
          "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
          "Thanks to the Luma team and contributors.\n"
          "If you enjoy it, consider donating.");
