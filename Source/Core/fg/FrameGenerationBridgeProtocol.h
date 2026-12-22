@@ -10,7 +10,7 @@
 // signals "out" with UINT64_MAX and exits.
 namespace FrameGenerationBridge
 {
-   constexpr uint32_t VERSION = 1; // Of the layouts below, which are the same on 32 and 64-bit
+   constexpr uint32_t VERSION = 2; // Of the layouts below, which are the same on 32 and 64-bit
    constexpr const wchar_t* HELPER_ARGUMENT = L"framegen";
    constexpr const wchar_t* LOG_NAME = L"Luma-FrameGeneration.log";
    constexpr uint32_t SLOTS = 3;         // The game is at most two frames ahead of the shown one
@@ -56,7 +56,7 @@ namespace FrameGenerationBridge
       float jitter_x = 0.f, jitter_y = 0.f;
       float mvs_x_scale = 1.f, mvs_y_scale = 1.f; // To pixels
       float near_plane = 0.f, far_plane = 0.f, vert_fov = 0.f;
-      float reserved = 0.f;
+      float view_space_to_meters = 1.f;
       float view[16] = {}, projection[16] = {}; // As "FrameGeneration::PrepareDesc"
       float camera_right[3] = {}, camera_up[3] = {}, camera_forward[3] = {}, camera_position[3] = {};
    };

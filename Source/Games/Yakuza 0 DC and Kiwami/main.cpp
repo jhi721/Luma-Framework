@@ -1091,9 +1091,6 @@ struct YakuzaKiwamiDeviceData final : public GameDeviceData
    reshade::api::resource motion_vectors = {};
    reshade::api::resource decoded_scene = {};
    reshade::api::resource dlaa_output = {};
-   // Seconds between the last two presents, -1 until there are two. FSR and the frame generation read it
-   std::atomic<float> present_time_delta = -1.f;
-   std::chrono::steady_clock::time_point last_present_time;
    reshade::api::resource dlaa_exposure = {}; // The upscalers' exposure, cleared every DLAA draw
    bool dlaa_output_recreated = false;        // Until a DLSS draw into it succeeds
    std::atomic<uint32_t> depth_width = 0;     // For the jitter in NDC
@@ -2877,7 +2874,6 @@ public:
             .render_height = height,
             .jitter_x = jitter_pixels[0],
             .jitter_y = jitter_pixels[1],
-            .time_delta = game_device_data->present_time_delta.load(std::memory_order_relaxed),
             // For FSR and frame generation, from the engine's row vector matrices
             .camera = SR::Camera::FromViewAndProjection(view.data(), projection.data()),
             // The depth and motion vectors are ours, and only the next frame writes them again
@@ -3318,13 +3314,6 @@ public:
       {
          InstallProjectionHook();
       }
-
-      const auto present_time = std::chrono::steady_clock::now();
-      if (game_device_data.last_present_time != std::chrono::steady_clock::time_point{})
-      {
-         game_device_data.present_time_delta.store((std::min)(std::chrono::duration<float>(present_time - game_device_data.last_present_time).count(), 0.25f), std::memory_order_relaxed);
-      }
-      game_device_data.last_present_time = present_time;
 
       // DLAA and its jitter for the next frame: DLSS' history restarts after a frame it didn't draw (menus, loading, just picked)
       const bool dlaa_active = LatchSRFrame(device_data) && set_projection_original;

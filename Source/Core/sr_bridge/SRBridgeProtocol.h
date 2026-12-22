@@ -15,13 +15,13 @@
 // The helper signals "out" at "kReady" once the upscaler exists (it exits if it can't create it), and writes "Reply" (independently of "kReady").
 // Then a line per message:
 // "settings <settings>": the helper recreates the upscaler on the same textures (it exits if it can't).
-// "frame <n> <jitter x> <jitter y> <reset> <render width> <render height> <pre exposure> <sharpness> <near> <far> <vertical fov>":
+// "frame <n> <jitter x> <jitter y> <reset> <render width> <render height> <pre exposure> <sharpness> <near> <far> <vertical fov> <time delta> <view space to meters>":
 //   the helper waits for "in" n, upscales and signals "out" n (n past "kReady"); it exits if the upscaler failed.
 // Any exit after "kReady" first signals "out" UINT64_MAX (no game wait is left hanging; the bridge reads it as an exit).
 // EOF ends it.
 namespace SRBridgeProtocol
 {
-   constexpr int kVersion = 9;
+   constexpr int kVersion = 11;
 
    constexpr const wchar_t* kHelperName = L"Luma-Upscaler.exe";
    constexpr const wchar_t* kLogName = L"Luma-Upscaler.log";
@@ -63,5 +63,7 @@ namespace SRBridgeProtocol
       int reset = 0;
       uint32_t render_width = 0, render_height = 0;
       float pre_exposure = 0.f, sharpness = -1.f, near_plane = 0.f, far_plane = 0.f, vert_fov = 0.f;
+      float time_delta = -1.f; // Seconds, unknown if < 0
+      float view_space_to_meters = 1.f;
    };
 } // namespace SRBridgeProtocol

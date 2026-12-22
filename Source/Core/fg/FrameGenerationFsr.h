@@ -112,7 +112,7 @@ namespace FrameGeneration
             .cameraNear = (desc.inverted_depth ? desc.far_plane : desc.near_plane),
             .cameraFar = (desc.inverted_depth ? desc.near_plane : desc.far_plane),
             .cameraFovAngleVertical = desc.vert_fov,
-            .viewSpaceToMetersFactor = 1.f,
+            .viewSpaceToMetersFactor = desc.view_space_to_meters,
             .depth = ffxApiGetResourceDX12(desc.depth, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ),
             .motionVectors = ffxApiGetResourceDX12(desc.motion_vectors, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ),
          };

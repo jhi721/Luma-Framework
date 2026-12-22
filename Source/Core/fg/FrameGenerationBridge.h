@@ -165,6 +165,7 @@ namespace FrameGeneration
             .near_plane = desc.near_plane,
             .far_plane = desc.far_plane,
             .vert_fov = desc.vert_fov,
+            .view_space_to_meters = desc.view_space_to_meters,
          };
          std::copy_n(desc.view, 16, message.view);
          std::copy_n(desc.projection, 16, message.projection);

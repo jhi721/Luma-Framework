@@ -497,6 +497,7 @@ bool NGX::DLSS::Draw(const SR::InstanceData* data, SR::CommandList* command_list
 	eval_params.InMVScaleY = custom_data->settings_data.mvs_y_scale;
 	eval_params.InJitterOffsetX = draw_data.jitter_x;
 	eval_params.InJitterOffsetY = draw_data.jitter_y;
+	eval_params.InFrameTimeDeltaInMsec = (draw_data.time_delta > 0.f ? draw_data.time_delta * 1000.f : 0.f); // 0 if unknown
 
 	NVSDK_NGX_Result result = NGX_D3D_EVALUATE_DLSS_EXT(
 		command_list,

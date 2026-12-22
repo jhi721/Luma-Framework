@@ -453,8 +453,9 @@ namespace SR
 			float jitter_x = 0.f; // In pixel space (from -0.5 to 0.5, the value here is influenced by resolution)
 			float jitter_y = 0.f; // In pixel space (from -0.5 to 0.5, the value here is influenced by resolution)
 			float vert_fov = 0.f; // Radians. Ignored if 0 (not always needed)
-			float near_plane = 0.01f; // In meters
-			float far_plane = 1000.f; // In meters
+			float near_plane = 0.01f; // In the game's units
+			float far_plane = 1000.f; // In the game's units
+			float view_space_to_meters = 1.f; // Meters per unit of the game (0.01 if it's a centimeter). FSR and its frame generation only: FSR 3 limits its history more within 15 meters.
 			float time_delta = -1.f; // Seconds. Ignored if < 0 (not always needed)
 			unsigned long long frame_index = 0;
 			float user_sharpness = -1.f; // Ignored/default if < 0. Neutral at 0 (at least in FSR).

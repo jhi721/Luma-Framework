@@ -103,6 +103,7 @@ namespace FrameGeneration
       bool mvs_jittered = false;
       bool inverted_depth = false;
       float near_plane = 0.f, far_plane = 0.f, vert_fov = 0.f;
+      float view_space_to_meters = 1.f;         // As "SR::SuperResolutionImpl::DrawData"
       float view[16] = {}, projection[16] = {}; // Row-major, row vectors (clip = p * view * projection), without jitter
    };
 

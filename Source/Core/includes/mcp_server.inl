@@ -1660,7 +1660,7 @@ namespace Mcp
          w->Key("last_draw").BeginObject();
          w->Field("reset", last_draw.reset).Key("render").BeginArray().Value(last_draw.render_width).Value(last_draw.render_height).EndArray();
          w->Field("jitter_x", last_draw.jitter_x).Field("jitter_y", last_draw.jitter_y).Field("pre_exposure", last_draw.pre_exposure);
-         w->Field("vert_fov", last_draw.vert_fov).Field("near_plane", last_draw.near_plane).Field("far_plane", last_draw.far_plane);
+         w->Field("vert_fov", last_draw.vert_fov).Field("near_plane", last_draw.near_plane).Field("far_plane", last_draw.far_plane).Field("view_space_to_meters", last_draw.view_space_to_meters);
          w->Field("time_delta", last_draw.time_delta).Field("frame_index", last_draw.frame_index).Field("user_sharpness", last_draw.user_sharpness);
          w->Key("resources").BeginObject();
          for (size_t i = 0; i < std::size(sr_resource_names); i++)
@@ -4349,7 +4349,7 @@ namespace Mcp
             w.Field("failure", status.failure);
          }
          w.Field("frame_id", frame_generation.frame_id.load()).Field("real_frames", status.stats.real).Field("generated_frames", status.stats.generated);
-         w.Field("prepared_frames", frame_generation.prepared_frames).Field("scene_frames", frame_generation.scene_frames).Field("frame_ms", frame_generation.frame_ms.load()).Field("used_hudless", frame_generation.used_hudless);
+         w.Field("prepared_frames", frame_generation.prepared_frames).Field("scene_frames", frame_generation.scene_frames).Field("frame_ms", device_data.present_time_delta.load() * 1000.f).Field("used_hudless", frame_generation.used_hudless);
 #if DX11
          // One of each per frame: the canvas or back buffer copied before the UI, and the final blit drawn without it (not needed if the UI is drawn into the back buffer)
          w.Field("ui_starts", frame_generation.ui_starts).Field("replayed_blits", frame_generation.replayed_blits);

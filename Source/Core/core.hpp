@@ -9979,7 +9979,7 @@ namespace
       auto& frame_generation = device_data.frame_generation;
       FrameGeneration::PrepareDesc desc = {
          .reset = draw_data.reset,
-         .frame_ms = (draw_data.time_delta >= 0.f ? draw_data.time_delta * 1000.f : frame_generation.frame_ms.load(std::memory_order_relaxed)),
+         .frame_ms = (std::max)(draw_data.time_delta >= 0.f ? draw_data.time_delta : device_data.present_time_delta.load(std::memory_order_relaxed), 0.f) * 1000.f,
 #if DX12
          .depth = draw_data.depth_buffer,
          .motion_vectors = draw_data.motion_vectors,
@@ -9997,6 +9997,7 @@ namespace
          .near_plane = camera.near_plane,
          .far_plane = camera.far_plane,
          .vert_fov = camera.vert_fov,
+         .view_space_to_meters = draw_data.view_space_to_meters,
       };
       std::copy_n(camera.view, std::size(desc.view), desc.view);
       std::copy_n(camera.projection, std::size(desc.projection), desc.projection);
@@ -10490,15 +10491,13 @@ namespace
 #if DEVELOPMENT
       frame_generation.presenting = true;
 #endif
-      const auto now = std::chrono::steady_clock::now();
-      frame_generation.frame_ms = std::chrono::duration<float, std::milli>(now - std::exchange(frame_generation.last_present, now)).count();
       frame_generation.not_generating_reason = not_generating_reason;
 #if DEVELOPMENT
       frame_generation.used_hudless = (!not_generating_reason && hudless);
       frame_generation.prepared_frames += (frame_generation.prepared_frame_id == frame_id);
       frame_generation.scene_frames += (frame_generation.scene_frame_id == frame_id);
 
-      const float frame_ms = frame_generation.frame_ms;
+      const float frame_ms = (std::max)(device_data.present_time_delta.load(std::memory_order_relaxed), 0.f) * 1000.f;
       frame_generation.window_ms += frame_ms;
       frame_generation.window_max_frame_ms = (std::max)(frame_generation.window_max_frame_ms, frame_ms);
       frame_generation.window_presents++;
@@ -10581,11 +10580,15 @@ namespace
    };
 
    // Draws the selected super resolution and gives its inputs to frame generation, if the game has it. Once a frame, with what "Draw()" wants of its caller: the resources' states
-   // before it, and the game's state bound back after it. "DrawData::camera" sets the field of view and the planes. "has_drawn_sr" and "sr_suppressed" are left to the game.
+   // before it, and the game's state bound back after it. "DrawData::camera" sets the field of view and the planes, and the time between presents is used without a "DrawData::time_delta". "has_drawn_sr" and "sr_suppressed" are left to the game.
    // With "expected_instance_data" it only draws while that is still the selected upscaler's, for data that was made for it on another thread than the present's.
    SRDrawResult DrawSR(NativeCommandList* list, DeviceData& device_data, const SR::SettingsData& settings_data, const SR::SuperResolutionImpl::DrawData& draw_data, const SR::InstanceData* expected_instance_data = nullptr)
    {
       SR::SuperResolutionImpl::DrawData upscaler_draw_data = draw_data;
+      if (draw_data.time_delta < 0.f)
+      {
+         upscaler_draw_data.time_delta = device_data.present_time_delta.load(std::memory_order_relaxed);
+      }
       if (draw_data.camera)
       {
          upscaler_draw_data.vert_fov = draw_data.camera->vert_fov;
@@ -13327,6 +13330,13 @@ namespace
       device_data.has_drawn_main_post_processing = false;
 #if ENABLE_SR
       device_data.has_drawn_sr_imgui = device_data.has_drawn_sr;
+      const auto present_time = std::chrono::steady_clock::now();
+      if (device_data.last_present_time != std::chrono::steady_clock::time_point{})
+      {
+         constexpr float MAX_TIME_DELTA = 0.25f; // Longer is a loading screen or a pause of the process, not a frame's time
+         device_data.present_time_delta.store((std::min)(std::chrono::duration<float>(present_time - device_data.last_present_time).count(), MAX_TIME_DELTA), std::memory_order_relaxed);
+      }
+      device_data.last_present_time = present_time;
       {
          const std::unique_lock sr_lock(device_data.sr_mutex);
 #if ENABLE_SR_BRIDGE || ENABLE_D3D12_SR

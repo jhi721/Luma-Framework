@@ -186,7 +186,7 @@ int main(int argc, char** argv)
          continue;
       }
       if (message != "frame" || !(std::cin >> frame.n >> frame.jitter_x >> frame.jitter_y >> frame.reset >> frame.render_width >> frame.render_height >> frame.pre_exposure >>
-                                   frame.sharpness >> frame.near_plane >> frame.far_plane >> frame.vert_fov))
+                                   frame.sharpness >> frame.near_plane >> frame.far_plane >> frame.vert_fov >> frame.time_delta >> frame.view_space_to_meters))
       {
          runner.ReleaseGame();
          printf("[Luma Upscaler] FAIL bad line \"%s\"\n", message.c_str());

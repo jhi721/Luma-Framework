@@ -340,8 +340,9 @@ namespace SRBridge
       const UINT render_width = (draw_data.render_width ? draw_data.render_width : custom_data.settings_data.render_width);
       const UINT render_height = (draw_data.render_height ? draw_data.render_height : custom_data.settings_data.render_height);
       const uint64_t frame = custom_data.Submit(command_list, resources, render_width, render_height);
-      if (!custom_data.Send(std::format("frame {} {} {} {} {} {} {} {} {} {} {}\n", frame, draw_data.jitter_x, draw_data.jitter_y, draw_data.reset ? 1 : 0, render_width,
-             render_height, draw_data.pre_exposure, draw_data.user_sharpness, draw_data.near_plane, draw_data.far_plane, draw_data.vert_fov)))
+      if (!custom_data.Send(std::format("frame {} {} {} {} {} {} {} {} {} {} {} {} {}\n", frame, draw_data.jitter_x, draw_data.jitter_y, draw_data.reset ? 1 : 0, render_width,
+             render_height, draw_data.pre_exposure, draw_data.user_sharpness, draw_data.near_plane, draw_data.far_plane, draw_data.vert_fov, draw_data.time_delta,
+             draw_data.view_space_to_meters)))
          return false;
       SR_BRIDGE_PROFILE(command_list, 3);
       custom_data.WaitOutput(command_list, draw_data.output_color, frame);

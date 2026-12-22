@@ -372,6 +372,8 @@ namespace SRRunner
          draw.vert_fov = frame.vert_fov;
          draw.near_plane = frame.near_plane;
          draw.far_plane = frame.far_plane;
+         draw.time_delta = frame.time_delta;
+         draw.view_space_to_meters = frame.view_space_to_meters;
          draw.frame_index = frame.n;
          draw.user_sharpness = frame.sharpness;
          const bool drawn = impl->Draw(data, list, draw);

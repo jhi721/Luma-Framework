@@ -238,6 +238,8 @@ namespace SRBridge
             .near_plane = draw_data.near_plane,
             .far_plane = draw_data.far_plane,
             .vert_fov = draw_data.vert_fov,
+            .time_delta = draw_data.time_delta,
+            .view_space_to_meters = draw_data.view_space_to_meters,
          });
          SR_BRIDGE_PROFILE(command_list, 3);
          if (!drawn)

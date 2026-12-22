@@ -200,7 +200,7 @@ namespace FrameGenerationHelper
             .cameraNear = (start.inverted_depth ? frame.far_plane : frame.near_plane),
             .cameraFar = (start.inverted_depth ? frame.near_plane : frame.far_plane),
             .cameraFovAngleVertical = frame.vert_fov,
-            .viewSpaceToMetersFactor = 1.f,
+            .viewSpaceToMetersFactor = frame.view_space_to_meters,
             .depth = read(DEPTH),
             .motionVectors = read(MOTION_VECTORS),
          };

@@ -1086,8 +1086,6 @@ struct __declspec(uuid("cfebf6d4-d184-4e1a-ac14-09d088e560ca")) DeviceData
       // Literals for the UI: why it's paused, and why the game's inputs of this frame weren't taken (null if it gave none)
       std::atomic<const char*> pause_reason = nullptr;
       std::atomic<const char*> no_inputs_reason = nullptr;
-      std::atomic<float> frame_ms = 0.f; // Between the last two presents
-      std::chrono::steady_clock::time_point last_present;
       uint32_t replace_presents = 0;                   // In a row with another generator selected than the one that runs
       bool replacing = false;                          // The swapchain only resizes to get another generator, the game doesn't know. In the present only.
       bool released = false;                           // The generator gave its memory back, as it isn't selected anymore but can't be replaced
@@ -1293,6 +1291,9 @@ struct __declspec(uuid("cfebf6d4-d184-4e1a-ac14-09d088e560ca")) DeviceData
    std::atomic<bool> force_reset_sr = false;
    std::atomic<bool> sr_suppressed = false;
    std::atomic<float> sr_render_resolution_scale = 1.f;
+   // Seconds between the last two presents, -1 until there are two: "SR::SuperResolutionImpl::DrawData::time_delta" of the games that don't set it
+   std::atomic<float> present_time_delta = -1.f;
+   std::chrono::steady_clock::time_point last_present_time; // In the present only
 #endif
 
    // TODO: make changes thread safe

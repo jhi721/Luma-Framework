@@ -583,7 +583,7 @@ namespace FidelityFX
          dispatch_upscale.cameraFar = draw_data.far_plane;
          dispatch_upscale.cameraNear = draw_data.near_plane;
       }
-      dispatch_upscale.viewSpaceToMetersFactor = 1.f;
+      dispatch_upscale.viewSpaceToMetersFactor = draw_data.view_space_to_meters;
 
       dispatch_upscale.reset = draw_data.reset;
       dispatch_upscale.enableSharpening = draw_data.user_sharpness >= 0.f;
@@ -925,7 +925,7 @@ namespace FidelityFX
       }
       // dispatch_upscale.cameraFar = draw_data.near_plane; // TODO: why does FSR complain depth is too small with inverse depth? Even with 100000
       // dispatch_upscale.cameraNear = draw_data.far_plane;
-      dispatch_upscale.viewSpaceToMetersFactor = 1.f; // This can be left at zero and still work. Most engines units should be meters.
+      dispatch_upscale.viewSpaceToMetersFactor = draw_data.view_space_to_meters;
 
       dispatch_upscale.reset = draw_data.reset;
 
