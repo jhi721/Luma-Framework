@@ -67,6 +67,13 @@ float4 YKR_VanillaScene(float4 scene)
    return float4(YKR_VanillaSceneHDR(scene.r), YKR_VanillaSceneHDR(scene.g), YKR_VanillaSceneHDR(scene.b), saturate(scene.a));
 }
 
+// A scene sample for a filter wider than a pixel, where one NaN or infinity would fill the whole kernel. NaN and negatives become 0 and
+// infinity 1, as the vanilla 8-bit scene stored them. Finite HDR values are unchanged.
+float4 YKR_FiniteScene(float4 scene)
+{
+   return select(scene > FLT16_MAX, (1.0).xxxx, max(scene, 0.0));
+}
+
 // A bilinear sample of the scene as vanilla stored it (8-bit UNORM through the vanilla curve, every texel mapped before the filter,
 // see "YKR_VanillaScene"), on the draws main.cpp flags with LumaData.CustomData1 (an fp16 scene read into a target we don't upgrade: the
 // 8-bit glow sources, the exposure meter's R32). Other draws of the same shader sample plainly. Mip 0, linear filter assumed.

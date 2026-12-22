@@ -26,7 +26,7 @@ float4 main(
    {
       [unroll] for (int x = -2; x <= 2; x += 2)
       {
-         const float4 tap = scene.Sample(scene_sampler, TEXCOORD, int2(x, y));
+         const float4 tap = YKR_FiniteScene(scene.Sample(scene_sampler, TEXCOORD, int2(x, y)));
          color += tap.rgb;
          // Mapped after the bilinear filter: the excess is too small for the difference to show
          excess += saturate(YKR_VanillaScene(tap).rgb - c_ps_user[0].z);

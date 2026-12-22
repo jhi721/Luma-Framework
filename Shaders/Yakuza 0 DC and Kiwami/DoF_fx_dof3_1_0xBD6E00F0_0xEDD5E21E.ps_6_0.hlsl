@@ -16,7 +16,7 @@ cbuffer cb_user : register(b9)
 
 float3 SampleWithExcess(float2 uv)
 {
-   const float4 color = scene.Sample(scene_sampler, uv);
+   const float4 color = YKR_FiniteScene(scene.Sample(scene_sampler, uv));
    return color.rgb + saturate(YKR_VanillaScene(color).rgb - c_ps_user[0].z) * c_ps_user[0].w;
 }
 

@@ -1,6 +1,8 @@
-# Yakuza Kiwami and Yakuza 0 materials in HDR, the same edits as YKR_MaterialCurve and YKR_LightBuffer in Includes/Common.hlsl:
+# Yakuza Kiwami and Yakuza 0 materials in HDR (see NOTES_HDR.md):
 # - "hable": the saturate at the end of the inline Hable curve V(y) continues along the tangent of the display curve V^1.1 in HDR.
 # - "light_buffer": every channel sampled from the light buffer (t14) is max(x, 0), as the buffer is fp16 and not UNORM anymore.
+# - "pow_nan": the exponent of every exp2 is max(x, -1e30), which only changes NaN (to a result of 0): a pow of a negative or NaN base (the
+#   "c_bool & 16" tone path has no saturate) or 0^0 (the speculars). A UNORM target stored NaN as 0 before blending, an fp16 one keeps it.
 # Notes on DXP 0.13: "fcmp" always emits a false predicate and "icmp" isn't supported, so there are no comparisons. A nested "instruction"
 # is ignored without "kind: call". The float literals of a match must be exact float32 values.
 version: 1
@@ -76,3 +78,18 @@ steps:
           result_component_type: F32
           replace_captured: light
           operands: [{index: 1, capture: light}, {index: 2, kind: constant, constant_float_values: [0.0]}]
+  - kind: apply_rule
+    name: pow_nan
+    required: false
+    match_mode: match_all
+    rewrite_mode: before
+    rule:
+      name: pow_nan
+      match:
+        - {opcode: Exp, operands: [{index: 1, capture: exponent}]}
+      # Not on the result: DXP can't replace a value a phi reads
+      emit:
+        - opcode: FMax
+          result_component_type: F32
+          replace_captured: exponent
+          operands: [{index: 1, capture: exponent}, {index: 2, kind: constant, constant_float_values: [-1e+30]}]
