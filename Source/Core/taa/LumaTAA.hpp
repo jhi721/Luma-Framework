@@ -34,7 +34,14 @@ namespace LumaTAA
    inline bool resurrection = true;
    // Dev A/B ("core.luma_taa_moving_edge"): off, the lock texture still records the moving edges but no history is rejected for one
    inline bool moving_edge_rejection = true;
+   // Dev A/B ("core.luma_taa_repeat_check"): off, the samples are still written but never read
+   inline bool repeat_check = true;
+   // The repeated sample check ("TAA_REPEAT_CHECK") reads the sample of a jitter period ago and the previous frame's, and writes
+   // this frame's
+   constexpr uint32_t sample_texture_count = jitter_phases + 1;
 #if DEVELOPMENT
+   // Whether the last draw's jitter repeated, for the OSD. The repeated sample check doesn't run without it
+   inline bool last_jitter_repeated = false;
    // Dev OSD ("core.luma_taa_osd"), as the development DLSS DLL draws its own
    inline bool draw_osd = true;
 #endif
@@ -48,7 +55,7 @@ namespace LumaTAA
       float depth_near_far[2];
       uint32_t flags;
       float jitter[2];            // Offset of this frame's sample from the pixel center, in pixels (the opposite of "DrawData" jitter)
-      uint32_t frame_index;       // Staggers the writes of the history resurrection layer
+      uint32_t frame_index;       // Staggers the writes of the history resurrection layer, and counts the repeated sample check's periods
       float output_resolution[2]; // "TAA_UPSCALE"
       float inv_output_resolution[2];
    };
@@ -58,6 +65,7 @@ namespace LumaTAA
    constexpr uint32_t flag_reactive_mask = 1u << 2;
    constexpr uint32_t flag_resurrection = 1u << 3;
    constexpr uint32_t flag_moving_edge = 1u << 4;
+   constexpr uint32_t flag_repeat_check = 1u << 5;
 
    inline bool IsUpscaling(const SR::SettingsData& settings_data)
    {
@@ -66,6 +74,12 @@ namespace LumaTAA
 
    // The resolves that keep the history resurrection layer: the default of "TAA_RESURRECT" in "Luma_TAA_CS.hlsl"
    inline bool HasResurrection(const SR::SettingsData& settings_data, int level)
+   {
+      return level >= medium_quality && !IsUpscaling(settings_data);
+   }
+
+   // The resolves that keep the samples of the last jitter period: the default of "TAA_REPEAT_CHECK" in "Luma_TAA_CS.hlsl"
+   inline bool HasRepeatCheck(const SR::SettingsData& settings_data, int level)
    {
       return level >= medium_quality && !IsUpscaling(settings_data);
    }
@@ -97,7 +111,8 @@ namespace LumaTAA
             ImGui::TextUnformatted("GPU n/a (deferred context)");
          }
          ImGui::Text("Jitter %+.3f %+.3f, phase %u/%d, %u resets", snapshot.draw.jitter_x, snapshot.draw.jitter_y, snapshot.jitter_phase, snapshot.jitter_phases, snapshot.resets);
-         ImGui::Text("Reactive mask %s, resurrection %s, moving edge %s", (snapshot.draw.bias_mask ? "on" : "off"), ((resurrection && HasResurrection(settings, level)) ? "on" : "off"), (moving_edge_rejection ? "on" : "off"));
+         const char* const repeat_check_state = ((repeat_check && HasRepeatCheck(settings, level)) ? (last_jitter_repeated ? "on" : "waiting for the jitter to repeat") : "off");
+         ImGui::Text("Reactive mask %s, resurrection %s, moving edge %s, repeat check %s", (snapshot.draw.bias_mask ? "on" : "off"), ((resurrection && HasResurrection(settings, level)) ? "on" : "off"), (moving_edge_rejection ? "on" : "off"), repeat_check_state);
       }
       ImGui::End();
    }
@@ -108,32 +123,14 @@ namespace LumaTAA
       return (IsUpscaling(settings_data) ? upscale_shader_hashes : resolve_shader_hashes)[level];
    }
 
-   inline CBData GetCBData(const SR::SettingsData& settings_data, const SR::SuperResolutionImpl::DrawData& draw_data, bool reset, bool reactive_mask, uint32_t frame_index)
-   {
-      const float render_width = float(settings_data.render_width), render_height = float(settings_data.render_height);
-      const float output_width = float(settings_data.output_width), output_height = float(settings_data.output_height);
-      return {
-         .render_resolution = {render_width, render_height},
-         .inv_render_resolution = {1.f / render_width, 1.f / render_height},
-         .motion_vector_scale = {settings_data.mvs_x_scale, settings_data.mvs_y_scale},
-         .depth_near_far = {draw_data.near_plane, draw_data.far_plane},
-         .flags = (reset ? flag_reset : 0u) | (settings_data.inverted_depth ? flag_inverted_depth : 0u) | (reactive_mask ? flag_reactive_mask : 0u) | (resurrection ? flag_resurrection : 0u) | (moving_edge_rejection ? flag_moving_edge : 0u),
-         // "DrawData" jitter offsets the projection, so the pixel center samples the scene at minus that offset
-         .jitter = {-draw_data.jitter_x, -draw_data.jitter_y},
-         .frame_index = frame_index,
-         .output_resolution = {output_width, output_height},
-         .inv_output_resolution = {1.f / output_width, 1.f / output_height},
-      };
-   }
-
 #if DX12
-   // The table of "Luma_TAA_CS.hlsl": t0-t7, then u0-u3
+   // The table of "Luma_TAA_CS.hlsl": t0-t7, then u0-u4
    constexpr UINT srv_count = 8;
-   constexpr UINT uav_count = 4;
+   constexpr UINT uav_count = 5;
    // A draw takes the next table of the ring: a game list recorded this many draws ago (one a frame) can't be reading it anymore
    constexpr UINT table_count = 32;
    constexpr D3D12_RESOURCE_STATES input_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-   // The histories and locks between draws
+   // The histories, locks and samples between draws
    constexpr D3D12_RESOURCE_STATES rest_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
    // A format a view of a game's texture can have: typeless and depth formats have none
@@ -164,6 +161,54 @@ namespace LumaTAA
       // Per frame state ("Draw()" takes const data). The history and the locks alternate on the frame index's low bit
       mutable uint32_t frame_index = 0;
       mutable bool history_valid = false;
+      // The jitter of the last period's draws, by frame index. The repeated sample check needs it to repeat every period, which
+      // a game's own jitter may never do
+      mutable std::array<std::array<float, 2>, jitter_phases> period_jitters = {};
+
+      // Returns whether the jitter equals the one a period ago. Make sure to call this once per draw
+      bool RecordJitter(const SR::SuperResolutionImpl::DrawData& draw_data) const
+      {
+         constexpr float jitter_tolerance = 0.01f; // Pixels
+         auto& [period_jitter_x, period_jitter_y] = period_jitters[frame_index % jitter_phases];
+         const bool jitter_repeated = std::abs(period_jitter_x - draw_data.jitter_x) <= jitter_tolerance && std::abs(period_jitter_y - draw_data.jitter_y) <= jitter_tolerance;
+         period_jitter_x = draw_data.jitter_x;
+         period_jitter_y = draw_data.jitter_y;
+#if DEVELOPMENT
+         last_jitter_repeated = jitter_repeated;
+#endif
+         return jitter_repeated;
+      }
+
+      // The index in "samples" of the texture written "draws_ago" draws ago, 0 is this draw's
+      uint32_t GetSampleIndex(uint32_t draws_ago) const
+      {
+         return (frame_index + sample_texture_count - draws_ago) % sample_texture_count;
+      }
+
+      CBData MakeCBData(const SR::SuperResolutionImpl::DrawData& draw_data, bool reactive_mask, bool jitter_repeated) const
+      {
+         uint32_t flags = 0;
+         flags |= ((draw_data.reset || !history_valid) ? flag_reset : 0u);
+         flags |= (settings_data.inverted_depth ? flag_inverted_depth : 0u);
+         flags |= (reactive_mask ? flag_reactive_mask : 0u);
+         flags |= (LumaTAA::resurrection ? flag_resurrection : 0u);
+         flags |= (moving_edge_rejection ? flag_moving_edge : 0u);
+         flags |= ((repeat_check && jitter_repeated) ? flag_repeat_check : 0u);
+         const float render_width = float(settings_data.render_width), render_height = float(settings_data.render_height);
+         const float output_width = float(settings_data.output_width), output_height = float(settings_data.output_height);
+         return {
+            .render_resolution = {render_width, render_height},
+            .inv_render_resolution = {1.f / render_width, 1.f / render_height},
+            .motion_vector_scale = {settings_data.mvs_x_scale, settings_data.mvs_y_scale},
+            .depth_near_far = {draw_data.near_plane, draw_data.far_plane},
+            .flags = flags,
+            // "DrawData" jitter offsets the projection, so the pixel center samples the scene at minus that offset
+            .jitter = {-draw_data.jitter_x, -draw_data.jitter_y},
+            .frame_index = frame_index,
+            .output_resolution = {output_width, output_height},
+            .inv_output_resolution = {1.f / output_width, 1.f / output_height},
+         };
+      }
 
 #if DX12
       com_ptr<ID3D12Device> device; // The native one, so neither ReShade nor Core's hooks see what it makes
@@ -174,6 +219,7 @@ namespace LumaTAA
       // As on D3D11, in "rest_state" between draws
       com_ptr<ID3D12Resource> history[2];
       com_ptr<ID3D12Resource> locks[2];
+      com_ptr<ID3D12Resource> samples[sample_texture_count]; // With "HasRepeatCheck()"
       // With "HasResurrection()", read and written in place. A buffer, so it needs no transitions
       com_ptr<ID3D12Resource> resurrection;
       // Made by "UpdateSettings()" once the natives are compiled, and again for another level or new natives
@@ -192,6 +238,8 @@ namespace LumaTAA
       com_ptr<ID3D11Texture2D> locks[2];
       com_ptr<ID3D11ShaderResourceView> lock_srvs[2];
       com_ptr<ID3D11UnorderedAccessView> lock_uavs[2];
+      // With "HasRepeatCheck()", the "OutputSample" of the last draws: R16_UINT, by the frame index
+      TextureViews samples[sample_texture_count];
       // With "HasResurrection()", read and written in place: a structured buffer, as D3D11 only reads typed views of one
       // 32-bit channel. The reset of the first resolve clears it
       com_ptr<ID3D11Buffer> resurrection;
@@ -276,6 +324,10 @@ namespace LumaTAA
             Retire(taa_data, std::addressof(taa_data->history[i]));
             Retire(taa_data, std::addressof(taa_data->locks[i]));
          }
+         for (com_ptr<ID3D12Resource>& sample_texture : taa_data->samples)
+         {
+            Retire(taa_data, std::addressof(sample_texture));
+         }
          Retire(taa_data, std::addressof(taa_data->resurrection));
          Retire(taa_data, std::addressof(taa_data->pipeline));
          taa_data->history_valid = false;
@@ -311,6 +363,19 @@ namespace LumaTAA
                {
                   ReleaseResources(taa_data);
                   return false;
+               }
+            }
+            if (HasRepeatCheck(settings_data, level))
+            {
+               D3D12_RESOURCE_DESC sample_desc = lock_desc;
+               sample_desc.Format = DXGI_FORMAT_R16_UINT;
+               for (com_ptr<ID3D12Resource>& sample_texture : taa_data->samples)
+               {
+                  if (FAILED(taa_data->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &sample_desc, rest_state, nullptr, IID_PPV_ARGS(&sample_texture))))
+                  {
+                     ReleaseResources(taa_data);
+                     return false;
+                  }
                }
             }
             if (HasResurrection(settings_data, level))
@@ -384,8 +449,11 @@ namespace LumaTAA
          D3D12_CPU_DESCRIPTOR_HANDLE descriptor = {taa_data->descriptor_heap->GetCPUDescriptorHandleForHeapStart().ptr + table_offset};
          ID3D12Device* const device = taa_data->device.get();
          const uint32_t write_index = taa_data->frame_index & 1;
+         ID3D12Resource* const period_sample = taa_data->samples[taa_data->GetSampleIndex(jitter_phases)].get();
+         ID3D12Resource* const previous_sample = taa_data->samples[taa_data->GetSampleIndex(1)].get();
+         ID3D12Resource* const output_sample = taa_data->samples[taa_data->GetSampleIndex(0)].get();
          // The null ones are the slots the shader doesn't declare, and the optional reactive mask (AMD FSR 2 semantics)
-         ID3D12Resource* const srvs[srv_count] = {draw_data.source_color, draw_data.depth_buffer, draw_data.motion_vectors, taa_data->history[write_index ^ 1].get(), nullptr, taa_data->locks[write_index ^ 1].get(), nullptr, draw_data.bias_mask};
+         ID3D12Resource* const srvs[srv_count] = {draw_data.source_color, draw_data.depth_buffer, draw_data.motion_vectors, taa_data->history[write_index ^ 1].get(), period_sample, taa_data->locks[write_index ^ 1].get(), previous_sample, draw_data.bias_mask};
          for (ID3D12Resource* const resource : srvs)
          {
             const DXGI_FORMAT format = (resource ? GetViewFormat(resource->GetDesc().Format) : DXGI_FORMAT_R8_UNORM);
@@ -393,7 +461,7 @@ namespace LumaTAA
             device->CreateShaderResourceView(resource, &view, descriptor);
             descriptor.ptr += taa_data->descriptor_increment;
          }
-         ID3D12Resource* const uavs[uav_count] = {taa_data->history[write_index].get(), draw_data.output_color, nullptr, taa_data->locks[write_index].get()};
+         ID3D12Resource* const uavs[uav_count] = {taa_data->history[write_index].get(), draw_data.output_color, nullptr, taa_data->locks[write_index].get(), output_sample};
          for (ID3D12Resource* const resource : uavs)
          {
             // Unordered access has no sRGB views. Not through typeless: the lock's UINT would turn into FLOAT, a view that removes the device
@@ -419,8 +487,11 @@ namespace LumaTAA
          ID3D12Resource* const lock = taa_data->locks[write_index].get();
          D3D12Passes::Transition(command_list, history, rest_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
          D3D12Passes::Transition(command_list, lock, rest_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-         const bool reset = draw_data.reset || !taa_data->history_valid;
-         const CBData cb_data = GetCBData(taa_data->settings_data, draw_data, reset, draw_data.bias_mask != nullptr, taa_data->frame_index);
+         if (output_sample)
+         {
+            D3D12Passes::Transition(command_list, output_sample, rest_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         }
+         const CBData cb_data = taa_data->MakeCBData(draw_data, draw_data.bias_mask != nullptr, taa_data->RecordJitter(draw_data));
          ID3D12DescriptorHeap* const heaps[] = {taa_data->descriptor_heap.get()};
          command_list->SetDescriptorHeaps(1, heaps);
          command_list->SetComputeRootSignature(taa_data->root_signature.get());
@@ -430,6 +501,10 @@ namespace LumaTAA
          command_list->Dispatch((taa_data->settings_data.output_width + 7) / 8, (taa_data->settings_data.output_height + 7) / 8, 1);
          D3D12Passes::Transition(command_list, history, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, rest_state);
          D3D12Passes::Transition(command_list, lock, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, rest_state);
+         if (output_sample)
+         {
+            D3D12Passes::Transition(command_list, output_sample, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, rest_state);
+         }
 
          taa_data->frame_index++;
          taa_data->history_valid = true;
@@ -482,6 +557,10 @@ namespace LumaTAA
             taa_data->lock_srvs[i].reset();
             taa_data->lock_uavs[i].reset();
          }
+         for (TextureViews& sample_views : taa_data->samples)
+         {
+            sample_views = {};
+         }
          taa_data->resurrection.reset();
          taa_data->resurrection_uav.reset();
          taa_data->cbuffer.reset();
@@ -526,6 +605,18 @@ namespace LumaTAA
                command_list->ClearUnorderedAccessViewUint(taa_data->lock_uavs[i].get(), no_lock);
                const FLOAT no_history[4] = {};
                command_list->ClearUnorderedAccessViewFloat(taa_data->history_uavs[i].get(), no_history);
+            }
+         }
+         if (HasRepeatCheck(settings_data, level))
+         {
+            for (uint32_t i = 0; i < sample_texture_count && created; i++)
+            {
+               created = EnsureTextureViews(device.get(), {settings_data.output_width, settings_data.output_height}, DXGI_FORMAT_R16_UINT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, &taa_data->samples[i]);
+               if (created)
+               {
+                  const UINT no_sample[4] = {};
+                  command_list->ClearUnorderedAccessViewUint(taa_data->samples[i].uav.get(), no_sample);
+               }
             }
          }
          if (created && HasResurrection(settings_data, level))
@@ -626,11 +717,10 @@ namespace LumaTAA
          if (!views)
             return false;
 
-         const bool reset = draw_data.reset || !taa_data->history_valid;
          D3D11_MAPPED_SUBRESOURCE mapped;
          if (FAILED(command_list->Map(taa_data->cbuffer.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
             return false;
-         const CBData cb_data = GetCBData(settings_data, draw_data, reset, bool(taa_data->reactive_mask_srv), taa_data->frame_index);
+         const CBData cb_data = taa_data->MakeCBData(draw_data, bool(taa_data->reactive_mask_srv), taa_data->RecordJitter(draw_data));
          std::memcpy(mapped.pData, &cb_data, sizeof(cb_data));
          command_list->Unmap(taa_data->cbuffer.get(), 0);
 
@@ -649,8 +739,10 @@ namespace LumaTAA
          command_list->CSSetConstantBuffers(0, 1, &cbuffer);
          command_list->CSSetSamplers(0, 1, &sampler);
          const uint32_t write_index = taa_data->frame_index & 1;
-         ID3D11ShaderResourceView* const srvs[8] = {taa_data->source_color_srv.get(), taa_data->depth_srv.get(), taa_data->motion_vectors_srv.get(), taa_data->history_srvs[write_index ^ 1].get(), nullptr, taa_data->lock_srvs[write_index ^ 1].get(), nullptr, taa_data->reactive_mask_srv.get()};
-         ID3D11UnorderedAccessView* const uavs[4] = {taa_data->history_uavs[write_index].get(), taa_data->output_uav.get(), taa_data->resurrection_uav.get(), taa_data->lock_uavs[write_index].get()};
+         ID3D11ShaderResourceView* const period_sample = taa_data->samples[taa_data->GetSampleIndex(jitter_phases)].srv.get();
+         ID3D11ShaderResourceView* const previous_sample = taa_data->samples[taa_data->GetSampleIndex(1)].srv.get();
+         ID3D11ShaderResourceView* const srvs[8] = {taa_data->source_color_srv.get(), taa_data->depth_srv.get(), taa_data->motion_vectors_srv.get(), taa_data->history_srvs[write_index ^ 1].get(), period_sample, taa_data->lock_srvs[write_index ^ 1].get(), previous_sample, taa_data->reactive_mask_srv.get()};
+         ID3D11UnorderedAccessView* const uavs[5] = {taa_data->history_uavs[write_index].get(), taa_data->output_uav.get(), taa_data->resurrection_uav.get(), taa_data->lock_uavs[write_index].get(), taa_data->samples[taa_data->GetSampleIndex(0)].uav.get()};
          command_list->CSSetShaderResources(0, UINT(std::size(srvs)), srvs);
          command_list->CSSetUnorderedAccessViews(0, UINT(std::size(uavs)), uavs, nullptr);
          command_list->CSSetShader(resolve_shader, nullptr, 0);

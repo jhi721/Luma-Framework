@@ -23361,7 +23361,7 @@ void Init(bool async)
 #if DEVELOPMENT
    Mcp::Start();
 #if ENABLE_LUMA_TAA
-   Mcp::RegisterToggles({{"core.luma_taa_resurrection", &LumaTAA::resurrection}, {"core.luma_taa_moving_edge", &LumaTAA::moving_edge_rejection}, {"core.luma_taa_osd", &LumaTAA::draw_osd}});
+   Mcp::RegisterToggles({{"core.luma_taa_resurrection", &LumaTAA::resurrection}, {"core.luma_taa_moving_edge", &LumaTAA::moving_edge_rejection}, {"core.luma_taa_repeat_check", &LumaTAA::repeat_check}, {"core.luma_taa_osd", &LumaTAA::draw_osd}});
 #endif
 #if ENABLE_SR
    // Games call through these pointers, so the MCP tap sees every settings update and draw

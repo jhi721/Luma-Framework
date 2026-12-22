@@ -37,7 +37,7 @@
 
 // Quality levels. 0 is Low: a 3x3 box, the closest depth of the cross and a bilinear history. 1 is Medium, which adds
 // the 5-tap bicubic history, the closest depth of the full 3x3, the reactive mask, the depth clip against the previous
-// frame's depth and the history resurrection. 2 is High, which adds the 2x2 history.
+// frame's depth, the history resurrection and the repeated sample check. 2 is High, which adds the 2x2 history.
 #ifndef TAA_QUALITY
 #define TAA_QUALITY 2
 #endif
@@ -133,6 +133,10 @@
 #ifndef TAA_RESURRECT_CLIP_TOLERANCE
 #define TAA_RESURRECT_CLIP_TOLERANCE 0.25
 #endif
+// The jitter's period in frames at native resolution. Must match Core's "LumaTAA::jitter_phases"
+#ifndef TAA_JITTER_PHASES
+#define TAA_JITTER_PHASES 8
+#endif
 // Thin feature lock: the neighborhood box is built from the current frame only, so a sub-pixel feature (a highlight, a
 // wire) that this frame's jitter missed is clipped out of the history, twinkles and loses energy.
 // A pixel is a thin feature (AMD FSR 2's test, on relative luminance) where every neighbor that isn't within
@@ -161,7 +165,7 @@
 #define TAA_LOCK_SIMILAR 1.25
 #endif
 #ifndef TAA_LOCK_FRAMES
-#define TAA_LOCK_FRAMES 8
+#define TAA_LOCK_FRAMES TAA_JITTER_PHASES
 #endif
 #if TAA_LOCK_FRAMES > 15
 #error "TAA_LOCK_FRAMES" is kept in 4 bits of the lock texture
@@ -171,6 +175,37 @@
 #endif
 #ifndef TAA_LOCK_MAX_SPEED
 #define TAA_LOCK_MAX_SPEED 0.1
+#endif
+// Repeated sample check: on a still pixel only the jitter changes the sample, which the neighborhood box and the
+// history's short window turn into flicker. The jitter repeats every "TAA_JITTER_PHASES" frames, so a sample that equals
+// the one from a period ago changed with the jitter alone, while a light, a shadow or a particle without motion vectors
+// changes that one too.
+// Each pixel keeps a weighted sum of its linear RGB and its streak of repeated samples in "OutputSample". Three sets of
+// weights, each leaning on one channel, take turns within the period, so a change that one of them misses ends the streak
+// a frame or two later. With the relative luminance alone, a sign going from red to green at the same luminance kept its
+// old color for the whole window.
+// After a whole repeated period, the box is opened to the history, and the history's weight cap follows the least number
+// of frames known to show this content, as a cap that rises at once averages in older frames. It goes up to
+// "TAA_REPEAT_MAX_HISTORY_WEIGHT", at about which the RGBA16F history stops converging.
+// Note that a single sample that doesn't repeat ends the streak. Film grain that differs per channel starts and breaks
+// streaks from about 1%, which can flicker up to a fifth more than without the check. The relative tolerance,
+// "TAA_REPEAT_TOLERANCE", can't be much higher either, 0.1 let slow changes pass as repeated.
+// This is for native resolution only, as the jitter's period is longer when upscaling. Core makes the textures for the
+// same levels ("LumaTAA::HasRepeatCheck") and sets "TAA_FLAG_REPEAT_CHECK" on frames whose jitter did repeat.
+#ifndef TAA_REPEAT_CHECK
+#define TAA_REPEAT_CHECK (TAA_QUALITY >= 1 && !TAA_UPSCALE)
+#endif
+#if TAA_JITTER_PHASES > 14
+#error The streak of "TAA_REPEAT_CHECK" counts past the jitter's period in 4 bits
+#endif
+#ifndef TAA_REPEAT_TOLERANCE
+#define TAA_REPEAT_TOLERANCE 0.02
+#endif
+#ifndef TAA_REPEAT_MAX_SPEED
+#define TAA_REPEAT_MAX_SPEED 0.1
+#endif
+#ifndef TAA_REPEAT_MAX_HISTORY_WEIGHT
+#define TAA_REPEAT_MAX_HISTORY_WEIGHT 0.985
 #endif
 // Temporal upscaling (TAAU): the inputs are at "RenderResolution", while the history, the per pixel states and the
 // output are at "OutputResolution", with one thread per output pixel. Each output pixel takes this frame's sample only
@@ -304,6 +339,7 @@
 #define TAA_FLAG_REACTIVE_MASK  (1u << 2)
 #define TAA_FLAG_RESURRECTION   (1u << 3)
 #define TAA_FLAG_MOVING_EDGE    (1u << 4)
+#define TAA_FLAG_REPEAT_CHECK   (1u << 5)
 
 cbuffer LumaTAAData : register(b0)
 {
@@ -313,7 +349,7 @@ cbuffer LumaTAAData : register(b0)
    float2 DepthNearFar;
    uint Flags;
    float2 Jitter;           // This frame's sample offset from the pixel center, in pixels
-   uint FrameIndex;         // Only used with "TAA_RESURRECT"
+   uint FrameIndex;         // Only used with "TAA_RESURRECT" and "TAA_REPEAT_CHECK"
    float2 OutputResolution; // Only used with "TAA_UPSCALE"
    float2 InvOutputResolution;
 }
@@ -338,6 +374,11 @@ Texture2D<uint> PreviousLock : register(t5);
 // 2^-7, below "TAA_PREVIOUS_DEPTH_STATIC_TOLERANCE". Its sign bit is free.
 #define TAA_DEPTH_BITS      0x7FFF0000u
 #define TAA_MOVING_EDGE_BIT (1u << 31)
+#if TAA_REPEAT_CHECK
+// "OutputSample" of "TAA_JITTER_PHASES" frames ago (the same jitter) and of the previous frame
+Texture2D<uint> PeriodSample : register(t4);
+Texture2D<uint> PreviousSample : register(t6);
+#endif
 // Optional reactive mask (AMD FSR 2's): 1 where the color has no matching motion vectors (particles, VFX). See
 // "TAA_REACTIVE".
 Texture2D<float> ReactiveMask : register(t7);
@@ -350,6 +391,14 @@ RWTexture2D<float4> OutputColor : register(u1);
 RWStructuredBuffer<uint2> Resurrection : register(u2);
 #endif
 RWTexture2D<uint> OutputLock : register(u3);
+#if TAA_REPEAT_CHECK
+// R16_UINT, see "TAA_REPEAT_CHECK":
+// - bits 0-11: this frame's weighted sum of the linear RGB, a half without its sign and 3 lowest bits
+// - bits 12-15: the streak of repeated samples, in frames up to "TAA_JITTER_PHASES" and in period starts past it
+RWTexture2D<uint> OutputSample : register(u4);
+#define TAA_SAMPLE_VALUE_MASK   0xFFFu
+#define TAA_SAMPLE_STREAK_SHIFT 12
+#endif
 
 SamplerState LinearClampSampler : register(s0);
 
@@ -782,9 +831,8 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
       history_mean += history_samples_2x[texel].rgb * 0.25;
    }
 #else
-#if TAA_QUALITY >= 1
    float4 history_sample;
-   [branch] if (all(motion == floor(motion)))
+   [branch] if (TAA_QUALITY >= 1 && all(motion == floor(motion))) // Low takes one tap either way
    {
       history_sample = History.Load(int3(floor(history_position), 0)); // On a texel (a still pixel) the filter is that texel
    }
@@ -792,9 +840,6 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
    {
       history_sample = SampleHistory(history_position, InvRenderResolution);
    }
-#else
-   float4 history_sample = SampleHistory(history_position, InvRenderResolution); // One tap either way
-#endif
 #endif
 
    // 3x3 neighborhood color box (the 3x3 and the cross, averaged into a "rounded" box)
@@ -802,9 +847,7 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
    float3 min_3x3 = FLT_MAX;
    float3 max_3x3 = -FLT_MAX;
    float3 sum_3x3 = 0.0;
-#if TAA_LOCK
-   float luminances[9]; // For the thin feature lock
-#endif
+   float luminances[9];
    float3 min_cross = FLT_MAX;
    float3 max_cross = -FLT_MAX;
    float3 sum_cross = 0.0;
@@ -819,9 +862,7 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
       {
          const float4 tile_color = color_tile[color_tile_center + y * COLOR_TILE + x];
          const float3 color = tile_color.rgb;
-#if TAA_LOCK
          luminances[(y + 1) * 3 + (x + 1)] = tile_color.a;
-#endif
          min_3x3 = min(min_3x3, color);
          max_3x3 = max(max_3x3, color);
          sum_3x3 += color;
@@ -865,7 +906,7 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
       box_min = lerp(box_min, current, saturate(reactive_center * TAA_REACTIVE_BOX_SHRINK));
       box_max = lerp(box_max, current, saturate(reactive_center * TAA_REACTIVE_BOX_SHRINK));
    }
-   const float max_history_weight = TAA_MAX_HISTORY_WEIGHT * (1.0 - min(reactive, TAA_REACTIVE_MAX));
+   float max_history_weight = TAA_MAX_HISTORY_WEIGHT * (1.0 - min(reactive, TAA_REACTIVE_MAX));
    // Clipping into the current neighborhood also removes the bicubic's ringing.
    const float3 clip_target = clamp(box_average, box_min, box_max);
 
@@ -900,11 +941,16 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
    }
 #endif
 
-   // The history's own box: a lock opens one side of it
+   // The history's own box: a lock opens one side of it, a repeated sample both
    float3 history_box_min = box_min;
    float3 history_box_max = box_max;
-#if TAA_LOCK
+#if TAA_HISTORY_2X
+   const float3 history_color = history_mean;
+#else
+   const float3 history_color = history_sample.rgb;
+#endif
    const float current_luminance = luminances[4];
+#if TAA_LOCK
    const bool lock_static = speed < TAA_LOCK_MAX_SPEED && reactive <= 0.0;
    const uint previous_lock_frames = previous_lock_word & TAA_LOCK_FRAMES_MASK;
    float dissimilar_min = FLT_MAX;
@@ -960,24 +1006,48 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
          const float surround_ratio = exp2(level_code / 16.0);
          const float relative_level = ((lock_state & TAA_LOCK_DARK_BIT) ? (current_luminance / surround_ratio) : (current_luminance * surround_ratio));
          const float locked_luminance = ((lock_state & TAA_LOCK_ABSOLUTE_BIT) ? exp2((level_code - 512.0) / 16.0) : relative_level);
-#if TAA_HISTORY_2X
-         const float3 locked_history = history_mean;
-#else
-         const float3 locked_history = history_sample.rgb;
-#endif
          // The history, scaled to the locked level where it is past it
-         const float history_luminance = dot(locked_history, Rec709_Luminance);
+         const float history_luminance = dot(history_color, Rec709_Luminance);
          const float level_scale = ((history_luminance > 1e-10) ? (locked_luminance / history_luminance) : 1.0);
          if (lock_state & TAA_LOCK_DARK_BIT)
          {
-            history_box_min = min(box_min, locked_history * max(level_scale, 1.0));
+            history_box_min = min(box_min, history_color * max(level_scale, 1.0));
          }
          else
          {
-            history_box_max = max(box_max, locked_history * saturate(level_scale));
+            history_box_max = max(box_max, history_color * saturate(level_scale));
          }
       }
    }
+#endif
+
+#if TAA_REPEAT_CHECK
+   const uint weights_index = (FrameIndex % TAA_JITTER_PHASES) % 3;
+   const float3 sample_weights = ((weights_index == 0) ? float3(0.6, 0.2, 0.2) : ((weights_index == 1) ? float3(0.2, 0.6, 0.2) : float3(0.2, 0.2, 0.6)));
+   const uint sample_code = f32tof16(clamp(dot(current, sample_weights), 1e-6, 60000.0)) >> 3;
+   uint streak = 0;
+   [branch] if (speed < TAA_REPEAT_MAX_SPEED && reactive <= 0.0 && has_previous_state && (Flags & TAA_FLAG_REPEAT_CHECK))
+   {
+      const float sample_value = f16tof32(sample_code << 3);
+      const float period_value = f16tof32((PeriodSample.Load(int3(pixel, 0)) & TAA_SAMPLE_VALUE_MASK) << 3);
+      if (period_value > 0.0 && abs(sample_value - period_value) <= TAA_REPEAT_TOLERANCE * max(sample_value, period_value))
+      {
+         streak = PreviousSample.Load(int3(pixel, 0)) >> TAA_SAMPLE_STREAK_SHIFT;
+         streak = min(streak + ((streak < TAA_JITTER_PHASES || FrameIndex % TAA_JITTER_PHASES == 0) ? 1u : 0u), 15u);
+      }
+      if (streak >= TAA_JITTER_PHASES)
+      {
+         // The least it can be: the repeated period and the one it repeats. Past them the streak only counts period starts
+         const float known_frames = max(2.0 * TAA_JITTER_PHASES, TAA_JITTER_PHASES * (float(streak) - TAA_JITTER_PHASES + 1.0) + 1.0);
+         max_history_weight = min(TAA_REPEAT_MAX_HISTORY_WEIGHT, 1.0 - 1.0 / known_frames);
+         if (depth_clip >= 1.0)
+         {
+            history_box_min = min(history_box_min, history_color);
+            history_box_max = max(history_box_max, history_color);
+         }
+      }
+   }
+   OutputSample[pixel] = sample_code | (streak << TAA_SAMPLE_STREAK_SHIFT);
 #endif
 
 #if TAA_UPSCALE
