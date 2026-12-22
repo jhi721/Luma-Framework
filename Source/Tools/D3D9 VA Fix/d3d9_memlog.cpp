@@ -34,7 +34,7 @@
 // d3d9_csmt_async_readback.on: render targets read back every frame answer with
 // a copy a frame or two old instead of waiting for the GPU (Csmt::AsyncReadback).
 //
-// d3d9_fastlock.on next to this dll: dgVoodoo 2.87.6's device lock becomes a
+// d3d9_fastlock.on next to this dll: dgVoodoo 2.87.8's device lock becomes a
 // cheaper recursive lock (see "DeviceLock").
 //
 // dgVoodoo workarounds, on whenever d3d9_chain.dll is dgVoodoo (d3d9_dgvfix.off
@@ -1644,7 +1644,7 @@ namespace
    }
 
    // ---- dgVoodoo workarounds ---------------------------------------------------
-   // D3D9 behaviour dgVoodoo 2.87.6 gets wrong (docs/dgVoodoo-RE.md "Agent conformance run", repros in
+   // D3D9 behaviour dgVoodoo 2.87.8 gets wrong (docs/dgVoodoo-RE.md "Agent conformance run", repros in
    // _tools/dgv_conformance). On whenever the chained runtime is dgVoodoo, off with d3d9_dgvfix.off next to this dll.
    // Each is temporary: drop it once a dgVoodoo release fixes the bug. The hooks sit below the CSMT layer, so they run on
    // its worker; calls back into the device go straight to dgVoodoo's methods ("DgvMethods"), never through the vtable
@@ -2453,91 +2453,6 @@ namespace
       }
    }
 
-   // dgVoodoo's D3D11 sampler caches (FUN_5f37e6b4 and FUN_5f3768af in 2.87.6, one per backend path) hash filter,
-   // address modes, anisotropy and comparison, then match a bucket entry on MipLODBias, BorderColor[0], BorderColor[2]
-   // and MaxLOD only. A desc that differs in MinLOD (MAXMIPLEVEL) or border green/alpha gets the cached sampler, so
-   // MAXMIPLEVEL never takes effect (the desc's MinLOD is right; no new CreateSamplerState follows). Each compare is
-   // redirected to code comparing all seven fields the entry stores. In memory only, when the original bytes of every
-   // site match; the file stays as shipped.
-   void PatchSamplerCacheCompare()
-   {
-      struct Site
-      {
-         DWORD compare_rva, match_rva, next_entry_rva;
-         BYTE desc_modrm; // mov eax, [desc + d8]: 0x46 esi, 0x43 ebx
-         BYTE entry_sib;  // cmp eax, [edx + entry + d8]: 0x1a ebx, 0x3a edi
-         BYTE original[37];
-      };
-      static constexpr Site SITES[] = {
-         {0xbe6fc, 0xbe731, 0xbe72b, 0x46, 0x1a,
-            {0x8b, 0x46, 0x10, 0x3b, 0x04, 0x1a, 0x75, 0x27, 0x8b, 0x46, 0x1c, 0x3b, 0x44, 0x1a, 0x04, 0x75, 0x1e, 0x8b, 0x46,
-               0x24, 0x3b, 0x44, 0x1a, 0x0c, 0x75, 0x15, 0x8b, 0x46, 0x30, 0x3b, 0x44, 0x1a, 0x14, 0x74, 0x12, 0xeb, 0x0a}},
-         {0xb6921, 0xb6956, 0xb6950, 0x43, 0x3a,
-            {0x8b, 0x43, 0x10, 0x3b, 0x04, 0x3a, 0x75, 0x27, 0x8b, 0x43, 0x1c, 0x3b, 0x44, 0x3a, 0x04, 0x75, 0x1e, 0x8b, 0x43,
-               0x24, 0x3b, 0x44, 0x3a, 0x0c, 0x75, 0x15, 0x8b, 0x43, 0x30, 0x3b, 0x44, 0x3a, 0x14, 0x74, 0x12, 0xeb, 0x0a}},
-      };
-      // {desc offset, entry offset}: MipLODBias, BorderColor[0..3], MinLOD, MaxLOD
-      static constexpr BYTE FIELDS[][2] = {{0x10, 0x00}, {0x1c, 0x04}, {0x20, 0x08}, {0x24, 0x0c}, {0x28, 0x10}, {0x2c, 0x18}, {0x30, 0x14}};
-      static std::once_flag once;
-      std::call_once(once, []
-         {
-            BYTE* base = (BYTE*)Chain();
-            MODULEINFO info = {};
-            GetModuleInformation(GetCurrentProcess(), Chain(), &info, sizeof(info));
-            for (const Site& site : SITES)
-            {
-               if (info.SizeOfImage < site.compare_rva + sizeof(site.original) || memcmp(base + site.compare_rva, site.original, sizeof(site.original)) != 0)
-               {
-                  fprintf(g_log, "dgVoodoo sampler cache compare not patched (unknown build)\n");
-                  return;
-               }
-            }
-            constexpr size_t FIELD_CODE = 13; // mov eax, [desc + d8]; cmp eax, [edx + entry + d8]; jne rel32
-            constexpr size_t SITE_CODE = std::size(FIELDS) * FIELD_CODE + 10;
-            auto* cave = (BYTE*)VirtualAlloc(nullptr, std::size(SITES) * SITE_CODE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            if (!cave)
-               return;
-            BYTE* at = cave;
-            auto emit_rel32 = [&](const BYTE* target)
-            {
-               const int32_t rel = int32_t(target - (at + 4));
-               memcpy(at, &rel, 4);
-               at += 4;
-            };
-            for (const Site& site : SITES)
-            {
-               const BYTE* no_match = at + std::size(FIELDS) * FIELD_CODE + 5;
-               for (const auto& [desc, entry] : FIELDS)
-               {
-                  for (const BYTE b : {BYTE(0x8b), site.desc_modrm, desc, BYTE(0x3b), BYTE(0x44), site.entry_sib, entry, BYTE(0x0f), BYTE(0x85)})
-                  {
-                     *at++ = b;
-                  }
-                  emit_rel32(no_match);
-               }
-               *at++ = 0xe9;
-               emit_rel32(base + site.match_rva);
-               *at++ = 0xe9;
-               emit_rel32(base + site.next_entry_rva);
-            }
-            DWORD old_protect;
-            VirtualProtect(cave, std::size(SITES) * SITE_CODE, PAGE_EXECUTE_READ, &old_protect);
-            for (size_t i = 0; i < std::size(SITES); i++)
-            {
-               BYTE* compare = base + SITES[i].compare_rva;
-               BYTE jump[sizeof(Site::original)];
-               std::fill(std::begin(jump), std::end(jump), BYTE(0x90)); // nop
-               jump[0] = 0xe9;
-               const int32_t rel = int32_t(cave + i * SITE_CODE - (compare + 5));
-               memcpy(jump + 1, &rel, 4);
-               VirtualProtect(compare, sizeof(jump), PAGE_EXECUTE_READWRITE, &old_protect);
-               memcpy(compare, jump, sizeof(jump));
-               VirtualProtect(compare, sizeof(jump), old_protect, &old_protect);
-               FlushInstructionCache(GetCurrentProcess(), compare, sizeof(jump));
-            }
-            fprintf(g_log, "dgVoodoo sampler cache compares patched\n"); });
-   }
-
    enum class PatchKind
    {
       BYTES, // "code" replaces the original bytes in place
@@ -2590,12 +2505,21 @@ namespace
    void PatchDgVoodooCode()
    {
       static const CodePatchGroup GROUPS[] = {
+         // The D3D11 sampler caches (one per backend path) match a bucket entry on MipLODBias, BorderColor[0],
+         // BorderColor[2] and MaxLOD only. A desc that differs in MinLOD (MAXMIPLEVEL) or border green/alpha gets the cached
+         // sampler, so MAXMIPLEVEL never takes effect (the desc's MinLOD is right; no new CreateSamplerState follows).
+         // Compares all seven fields the entry stores.
+         {"sampler cache compare",
+            {
+               {0xbefba, "8b 46 10 3b 04 3a 8b 7c 24 10 75 33 8b 7c 24 14 8b 46 1c 3b 44 3a 04 8b 7c 24 10 75 22 8b 7c 24 14 8b 46 24 3b 44 3a 0c 8b 7c 24 10 75 11 8b 7c 24 14 8b 46 30 3b 44 3a 14 8b 7c 24 10 74 34", PatchKind::JUMP, "8b 46 10 3b 44 3a 00 0f 85 57 00 00 00 8b 46 1c 3b 44 3a 04 0f 85 4a 00 00 00 8b 46 20 3b 44 3a 08 0f 85 3d 00 00 00 8b 46 24 3b 44 3a 0c 0f 85 30 00 00 00 8b 46 28 3b 44 3a 10 0f 85 23 00 00 00 8b 46 2c 3b 44 3a 18 0f 85 16 00 00 00 8b 46 30 3b 44 3a 14 0f 85 09 00 00 00 8b 7c 24 10 e9 @bf02d 8b 7c 24 10 e9 @beff9"},
+               {0xb70c8, "8b 43 10 3b 04 3a 8b 7d fc 75 35 8b 7d 08 8b 43 1c 3b 44 3a 04 8b 7d fc 75 26 8b 7d 08 8b 43 24 3b 44 3a 0c 8b 7d fc 75 17 8b 7d 08 8b 43 30 3b 44 3a 14 8b 7d fc 74 10 eb 06", PatchKind::JUMP, "8b 43 10 3b 44 3a 00 0f 85 56 00 00 00 8b 43 1c 3b 44 3a 04 0f 85 49 00 00 00 8b 43 20 3b 44 3a 08 0f 85 3c 00 00 00 8b 43 24 3b 44 3a 0c 0f 85 2f 00 00 00 8b 43 28 3b 44 3a 10 0f 85 22 00 00 00 8b 43 2c 3b 44 3a 18 0f 85 15 00 00 00 8b 43 30 3b 44 3a 14 0f 85 08 00 00 00 8b 7d fc e9 @b7110 8b 7d fc e9 @b7108"},
+            }},
          // Per-level dirty rect/box is "edge >> level" with no max(1), so a short side empties and the level is skipped
          // (2D/cube/DXT, then volume). Clamped to the level inside the bounds of a level-0 region that wasn't empty.
          {"UpdateTexture small mips",
             {
-               {0x2da12, "3b 75 24 75 70", PatchKind::JUMP, "53 56 8b cf 8b 75 28 8d 5d d0 e8 1b 00 00 00 8d 75 38 8d 5d c0 e8 10 00 00 00 5e 5b 3b 75 24 0f 85 @2da87 e9 @2da17 8b 06 3b 46 08 7d 28 8b 46 04 3b 46 0c 7d 20 8b 06 8b 56 08 e8 17 00 00 00 89 03 89 53 08 8b 46 04 8b 56 0c e8 07 00 00 00 89 43 04 89 53 0c c3 d3 fa 85 d2 7f 05 ba 01 00 00 00 d3 f8 3b c2 7c 03 8d 42 ff c3"},
-               {0x1595a, "e8 4a f6 ff ff", PatchKind::CALL, "52 8b 45 a4 3b 45 b0 7d 70 8b 45 a8 3b 45 b4 7d 68 8b 45 ac 3b 45 b8 7d 60 8b 44 24 08 8b 54 24 14 85 d2 7f 05 ba 01 00 00 00 3b c2 7c 03 8d 42 ff 89 44 24 08 89 54 24 14 8b 44 24 0c 8b 54 24 18 85 d2 7f 05 ba 01 00 00 00 3b c2 7c 03 8d 42 ff 89 44 24 0c 89 54 24 18 8b 44 24 10 8b 54 24 1c 85 d2 7f 05 ba 01 00 00 00 3b c2 7c 03 8d 42 ff 89 44 24 10 89 54 24 1c 5a e9 @14fa9"},
+               {0x2d959, "3b 75 24 75 70", PatchKind::JUMP, "53 56 8b cf 8b 75 28 8d 5d d0 e8 1b 00 00 00 8d 75 38 8d 5d c0 e8 10 00 00 00 5e 5b 3b 75 24 0f 85 @2d9ce e9 @2d95e 8b 06 3b 46 08 7d 28 8b 46 04 3b 46 0c 7d 20 8b 06 8b 56 08 e8 17 00 00 00 89 03 89 53 08 8b 46 04 8b 56 0c e8 07 00 00 00 89 43 04 89 53 0c c3 d3 fa 85 d2 7f 05 ba 01 00 00 00 d3 f8 3b c2 7c 03 8d 42 ff c3"},
+               {0x15b5b, "e8 32 f6 ff ff", PatchKind::CALL, "52 8b 45 a4 3b 45 b0 7d 70 8b 45 a8 3b 45 b4 7d 68 8b 45 ac 3b 45 b8 7d 60 8b 44 24 08 8b 54 24 14 85 d2 7f 05 ba 01 00 00 00 3b c2 7c 03 8d 42 ff 89 44 24 08 89 54 24 14 8b 44 24 0c 8b 54 24 18 85 d2 7f 05 ba 01 00 00 00 3b c2 7c 03 8d 42 ff 89 44 24 0c 89 54 24 18 8b 44 24 10 8b 54 24 1c 85 d2 7f 05 ba 01 00 00 00 3b c2 7c 03 8d 42 ff 89 44 24 10 89 54 24 1c 5a e9 @15192"},
             },
             &g_dgv_mips_patched},
          // ColorFill treats the D3DCOLOR as a value packed in the surface's format: the conversion table has empty rows for
@@ -2604,37 +2528,34 @@ namespace
          // others get the colour packed first. Every surface kind takes this path, there's no CPU fill.
          {"ColorFill formats",
             {
-               {0x8d941, "55 8b ec 51 80 7d 14 00", PatchKind::JUMP, "51 8b 54 24 10 8b 44 24 08 83 f8 01 0f 84 32 00 00 00 83 f8 02 0f 84 57 00 00 00 83 f8 03 0f 84 7c 00 00 00 83 f8 04 0f 84 ae 00 00 00 83 f8 07 0f 84 e0 00 00 00 83 f8 08 0f 84 df 00 00 00 e9 e6 00 00 00 33 c0 8b ca c1 e9 08 81 e1 00 f8 00 00 0b c1 8b ca c1 e9 05 81 e1 e0 07 00 00 0b c1 8b ca c1 e9 03 81 e1 1f 00 00 00 0b c1 e9 b4 00 00 00 33 c0 8b ca c1 e9 09 81 e1 00 7c 00 00 0b c1 8b ca c1 e9 06 81 e1 e0 03 00 00 0b c1 8b ca c1 e9 03 81 e1 1f 00 00 00 0b c1 e9 86 00 00 00 33 c0 8b ca c1 e9 09 81 e1 00 7c 00 00 0b c1 8b ca c1 e9 06 81 e1 e0 03 00 00 0b c1 8b ca c1 e9 03 81 e1 1f 00 00 00 0b c1 8b ca c1 e9 10 81 e1 00 80 00 00 0b c1 e9 4b 00 00 00 33 c0 8b ca c1 e9 10 81 e1 00 f0 00 00 0b c1 8b ca c1 e9 0c 81 e1 00 0f 00 00 0b c1 8b ca c1 e9 08 81 e1 f0 00 00 00 0b c1 8b ca c1 e9 04 81 e1 0f 00 00 00 0b c1 e9 10 00 00 00 0f b6 c2 e9 08 00 00 00 0f b6 c2 e9 00 00 00 00 89 44 24 10 59 8b 44 24 04 83 e8 15 83 f8 0a 77 08 c7 44 24 04 06 00 00 00 55 8b ec 51 80 7d 14 00 e9 @8d949"},
-               {0x8da6a, "55 8b ec 53 56", PatchKind::JUMP, "51 8b 54 24 10 8b 44 24 08 83 f8 01 0f 84 32 00 00 00 83 f8 02 0f 84 57 00 00 00 83 f8 03 0f 84 7c 00 00 00 83 f8 04 0f 84 ae 00 00 00 83 f8 07 0f 84 e0 00 00 00 83 f8 08 0f 84 df 00 00 00 e9 e6 00 00 00 33 c0 8b ca c1 e9 08 81 e1 00 f8 00 00 0b c1 8b ca c1 e9 05 81 e1 e0 07 00 00 0b c1 8b ca c1 e9 03 81 e1 1f 00 00 00 0b c1 e9 b4 00 00 00 33 c0 8b ca c1 e9 09 81 e1 00 7c 00 00 0b c1 8b ca c1 e9 06 81 e1 e0 03 00 00 0b c1 8b ca c1 e9 03 81 e1 1f 00 00 00 0b c1 e9 86 00 00 00 33 c0 8b ca c1 e9 09 81 e1 00 7c 00 00 0b c1 8b ca c1 e9 06 81 e1 e0 03 00 00 0b c1 8b ca c1 e9 03 81 e1 1f 00 00 00 0b c1 8b ca c1 e9 10 81 e1 00 80 00 00 0b c1 e9 4b 00 00 00 33 c0 8b ca c1 e9 10 81 e1 00 f0 00 00 0b c1 8b ca c1 e9 0c 81 e1 00 0f 00 00 0b c1 8b ca c1 e9 08 81 e1 f0 00 00 00 0b c1 8b ca c1 e9 04 81 e1 0f 00 00 00 0b c1 e9 10 00 00 00 0f b6 c2 e9 08 00 00 00 0f b6 c2 e9 00 00 00 00 89 44 24 10 59 8b 44 24 04 83 e8 15 83 f8 0a 77 08 c7 44 24 04 06 00 00 00 55 8b ec 53 56 e9 @8da6f"},
+               {0x8da64, "55 8b ec 51 80 7d 14 00", PatchKind::JUMP, "51 8b 54 24 10 8b 44 24 08 83 f8 01 0f 84 32 00 00 00 83 f8 02 0f 84 57 00 00 00 83 f8 03 0f 84 7c 00 00 00 83 f8 04 0f 84 ae 00 00 00 83 f8 07 0f 84 e0 00 00 00 83 f8 08 0f 84 df 00 00 00 e9 e6 00 00 00 33 c0 8b ca c1 e9 08 81 e1 00 f8 00 00 0b c1 8b ca c1 e9 05 81 e1 e0 07 00 00 0b c1 8b ca c1 e9 03 81 e1 1f 00 00 00 0b c1 e9 b4 00 00 00 33 c0 8b ca c1 e9 09 81 e1 00 7c 00 00 0b c1 8b ca c1 e9 06 81 e1 e0 03 00 00 0b c1 8b ca c1 e9 03 81 e1 1f 00 00 00 0b c1 e9 86 00 00 00 33 c0 8b ca c1 e9 09 81 e1 00 7c 00 00 0b c1 8b ca c1 e9 06 81 e1 e0 03 00 00 0b c1 8b ca c1 e9 03 81 e1 1f 00 00 00 0b c1 8b ca c1 e9 10 81 e1 00 80 00 00 0b c1 e9 4b 00 00 00 33 c0 8b ca c1 e9 10 81 e1 00 f0 00 00 0b c1 8b ca c1 e9 0c 81 e1 00 0f 00 00 0b c1 8b ca c1 e9 08 81 e1 f0 00 00 00 0b c1 8b ca c1 e9 04 81 e1 0f 00 00 00 0b c1 e9 10 00 00 00 0f b6 c2 e9 08 00 00 00 0f b6 c2 e9 00 00 00 00 89 44 24 10 59 8b 44 24 04 83 e8 15 83 f8 0a 77 08 c7 44 24 04 06 00 00 00 55 8b ec 51 80 7d 14 00 e9 @8da6c"},
+               {0x8db8d, "55 8b ec 53 56", PatchKind::JUMP, "51 8b 54 24 10 8b 44 24 08 83 f8 01 0f 84 32 00 00 00 83 f8 02 0f 84 57 00 00 00 83 f8 03 0f 84 7c 00 00 00 83 f8 04 0f 84 ae 00 00 00 83 f8 07 0f 84 e0 00 00 00 83 f8 08 0f 84 df 00 00 00 e9 e6 00 00 00 33 c0 8b ca c1 e9 08 81 e1 00 f8 00 00 0b c1 8b ca c1 e9 05 81 e1 e0 07 00 00 0b c1 8b ca c1 e9 03 81 e1 1f 00 00 00 0b c1 e9 b4 00 00 00 33 c0 8b ca c1 e9 09 81 e1 00 7c 00 00 0b c1 8b ca c1 e9 06 81 e1 e0 03 00 00 0b c1 8b ca c1 e9 03 81 e1 1f 00 00 00 0b c1 e9 86 00 00 00 33 c0 8b ca c1 e9 09 81 e1 00 7c 00 00 0b c1 8b ca c1 e9 06 81 e1 e0 03 00 00 0b c1 8b ca c1 e9 03 81 e1 1f 00 00 00 0b c1 8b ca c1 e9 10 81 e1 00 80 00 00 0b c1 e9 4b 00 00 00 33 c0 8b ca c1 e9 10 81 e1 00 f0 00 00 0b c1 8b ca c1 e9 0c 81 e1 00 0f 00 00 0b c1 8b ca c1 e9 08 81 e1 f0 00 00 00 0b c1 8b ca c1 e9 04 81 e1 0f 00 00 00 0b c1 e9 10 00 00 00 0f b6 c2 e9 08 00 00 00 0f b6 c2 e9 00 00 00 00 89 44 24 10 59 8b 44 24 04 83 e8 15 83 f8 0a 77 08 c7 44 24 04 06 00 00 00 55 8b ec 53 56 e9 @8db92"},
             }},
          // A compare sample's reference copies the coordinate's register token but not its index, so a constant coordinate
          // yields an invalid operand and D3D11 removes the device.
-         {"depth compare reference operand", {{0x62357, "8b 53 1c 8b ca", PatchKind::JUMP, "8b 8e f0 03 00 00 89 8d 70 ff ff ff 8b 8e f4 03 00 00 89 8d 74 ff ff ff 8b 8e f8 03 00 00 89 8d 78 ff ff ff 8b 8e fc 03 00 00 89 8d 7c ff ff ff 8b 53 1c 8b ca e9 @6235c"}}},
+         {"depth compare reference operand", {{0x62b17, "8b 53 1c 8b ca", PatchKind::JUMP, "8b 8e f0 03 00 00 89 8d 70 ff ff ff 8b 8e f4 03 00 00 89 8d 74 ff ff ff 8b 8e f8 03 00 00 89 8d 78 ff ff ff 8b 8e fc 03 00 00 89 8d 7c ff ff ff 8b 53 1c 8b ca e9 @62b1c"}}},
          // The X8L8V8U8 upload shader extracts L with offset 16 where the 7-bit field needs 17 (L is halved for SNORM).
-         {"X8L8V8U8 luminance", {{0x8ad35, "c1 e9 13 83 e1 18", PatchKind::JUMP, "c1 e9 13 83 e1 18 83 c1 08 2b 4d e0 e9 @8ad3b"}}},
+         {"X8L8V8U8 luminance", {{0x8ab61, "c1 e9 13 83 e1 18", PatchKind::JUMP, "c1 e9 13 83 e1 18 83 c1 08 2b 4d e0 e9 @8ab67"}}},
          // texbeml's luminance mul writes .xyz; it scales all four channels.
          {"texbeml alpha",
             {
-               {0x5f159, "68 a4 00 00", PatchKind::BYTES, "68 e4 00 00"},
-               {0x5f15f, "6a 07", PatchKind::BYTES, "6a 0f"},
+               {0x5f9ad, "68 a4 00 00", PatchKind::BYTES, "68 e4 00 00"},
+               {0x5f9b3, "6a 07", PatchKind::BYTES, "6a 0f"},
             }},
          // L16 is R16_UNORM with no swizzle. It takes sampler type 4 (.xxxx, as INTZ), which the second site adds to the
          // ps_1_x and fixed function sample path. Cube and volume have no such type and stay (L,0,0,1): the type is a 3-bit shader key with one value free.
          {"L16 swizzle",
             {
-               {0x52d79, "8a 84 be 30 75 00 00", PatchKind::JUMP, "83 7b 1c 17 75 07 80 fa 01 75 02 b2 04 8a 84 be 30 75 00 00 e9 @52d80"},
-               {0x594b1, "b8 e4 00 00 00 83 fe 07 8d 48 fd 0f 44 c1", PatchKind::JUMP, "b8 e4 00 00 00 83 fe 07 8d 48 fd 0f 44 c1 83 fe 04 75 02 31 c0 e9 @594bf"},
+               {0x53470, "8a 84 be 30 75 00 00", PatchKind::JUMP, "83 7b 1c 17 75 07 80 f9 01 75 02 b1 04 8a 84 be 30 75 00 00 e9 @53477"},
+               {0x59d91, "b8 e4 00 00 00 83 fe 07 8d 48 fd 0f 44 c1", PatchKind::JUMP, "b8 e4 00 00 00 83 fe 07 8d 48 fd 0f 44 c1 83 fe 04 75 02 31 c0 e9 @59d9f"},
             }},
-         // Fixed function vertex shader generator: the spot factor scaled diffuse only, ambient was added after it. The
-         // spot mul and the ambient mad swap places (same length, in place).
-         {"spot light ambient", {{0x6f212, "8b 45 dc 83 c4 64 85 c0 74 1d 6a 00 6a 00 50 8b 45 d4 68 a4 01 00 00 50 6a 07 50 6a 38 56 53 e8 db 4c 05 00 83 c4 28 8b 4d d4 ba a4 01 00 00 8b 87 c4 00 00 00 6a 00 52 51 ff 75 e0 0d 00 00 00 40 ff 75 f4 68 a0 06 00 00 52 50 ff b7 68 01 00 00 52 ff b7 64 01 00 00 6a 07 51 6a 32 56 53 e8 9b 4c 05 00 8b 87 a0 01 00 00 83 c4 40", PatchKind::BYTES, "83 c4 64 8b 4d d4 ba a4 01 00 00 8b 87 c4 00 00 00 6a 00 52 51 ff 75 e0 0d 00 00 00 40 ff 75 f4 68 a0 06 00 00 52 50 ff b7 68 01 00 00 52 ff b7 64 01 00 00 6a 07 51 6a 32 56 53 e8 bf 4c 05 00 83 c4 40 8b 45 dc 85 c0 74 1d 6a 00 6a 00 50 8b 45 d4 68 a4 01 00 00 50 6a 07 50 6a 38 56 53 e8 9b 4c 05 00 83 c4 28 8b 87 a0 01 00 00"}}},
          // D3D11 has no mixed anisotropic filter and dgVoodoo picks ANISOTROPIC when either side is. NVIDIA's result: an
          // anisotropic magnification is linear; an anisotropic minification stays anisotropic unless MAXANISOTROPY is 1.
          // Minification with point magnification and MAXANISOTROPY > 1 can't be expressed and stays fully anisotropic.
          {"anisotropic MIN/MAG crossover",
             {
-               {0x3e89f, "80 fe 02 74 35 80 fa 02 74 30", PatchKind::JUMP, "80 fe 02 75 09 80 fa 02 74 1e b6 01 eb 15 80 fa 02 75 10 80 fe 00 75 10 83 b9 a4 00 00 00 01 77 07 b2 01 e9 @3e8a9 e9 @3e8d9"},
-               {0x32241, "80 fd 02 74 3b 80 f9 02 74 36", PatchKind::JUMP, "80 fd 02 75 09 80 f9 02 74 1f b5 01 eb 16 80 f9 02 75 11 80 fd 00 75 11 83 bc 37 a4 00 00 00 01 77 07 b1 01 e9 @3224b e9 @32281"},
+               {0x3ea9f, "3c 02 74 47 80 f9 02 74 42", PatchKind::JUMP, "3c 02 75 09 80 f9 02 74 1e b0 01 eb 15 80 f9 02 75 10 3c 00 75 11 83 bc 17 a4 00 00 00 01 77 07 b1 01 e9 @3eaa8 e9 @3eaea"},
+               {0x31bcc, "80 fe 02 74 47 80 fa 02 74 42", PatchKind::JUMP, "80 fe 02 75 09 80 fa 02 74 1f b6 01 eb 16 80 fa 02 75 11 80 fe 00 75 11 83 bc 0f a4 00 00 00 01 77 07 b2 01 e9 @31bd6 e9 @31c18"},
             }},
          // The DOTPRODUCT3 stage op writes .xyz whatever pass emits it, so it never reaches alpha and clobbers colour from
          // the alpha pass. It now honours the pass's mask, with the second bx2 argument in its own temp (it went to the
@@ -2642,11 +2563,11 @@ namespace
          // ReplaceStageOps sets the alpha pass the hardware's way.
          {"DOTPRODUCT3",
             {
-               {0x5c90a, "25 ff fe 00 00", PatchKind::BYTES, "25 ff ff 00 00"},
-               {0x5c936, "25 ff fe 00 00", PatchKind::BYTES, "25 ff ff 00 00"},
-               {0x5c9cb, "e8 41 75 06 00", PatchKind::JUMP, "e8 @c3f11 6a 01 8b 4b 08 ba 04 00 00 00 e8 @c3164 59 50 6a 00 8b 4b 08 ba 04 00 00 00 e8 @c3164 59 89 45 f8 5a 8b 4b 08 e8 @c3202 e9 @5c9d0"},
-               {0x5ca30, "ff b5 20 ff ff ff", PatchKind::BYTES, "ff 75 f8 90 90 90"},
-               {0x5ca77, "ff b5 20 ff ff ff 6a 07 ff b5 20 ff ff ff", PatchKind::BYTES, "ff 75 f8 ff 73 1c ff b5 20 ff ff ff 90 90"},
+               {0x5d1af, "25 ff fe 00 00", PatchKind::BYTES, "25 ff ff 00 00"},
+               {0x5d1db, "25 ff fe 00 00", PatchKind::BYTES, "25 ff ff 00 00"},
+               {0x5d270, "e8 7c 75 06 00", PatchKind::JUMP, "e8 @c47f1 6a 01 8b 4b 08 ba 04 00 00 00 e8 @c3a43 59 50 6a 00 8b 4b 08 ba 04 00 00 00 e8 @c3a43 59 89 45 f8 5a 8b 4b 08 e8 @c3ae1 e9 @5d275"},
+               {0x5d2d5, "ff b5 20 ff ff ff", PatchKind::BYTES, "ff 75 f8 90 90 90"},
+               {0x5d31c, "ff b5 20 ff ff ff 6a 07 ff b5 20 ff ff ff", PatchKind::BYTES, "ff 75 f8 ff 73 1c ff b5 20 ff ff ff 90 90"},
             },
             &g_dgv_dot3_patched},
       };
@@ -2739,7 +2660,6 @@ namespace
          g_dgv.gamma_ramps.clear();
          g_dgv.texture_lods.clear();
       }
-      PatchSamplerCacheCompare();
       PatchDgVoodooCode();
       if (IDirect3DSwapChain9* swap_chain = nullptr; SUCCEEDED(device->GetSwapChain(0, &swap_chain)))
       {
@@ -3270,7 +3190,7 @@ extern "C" const VertexConstantMirror* WINAPI LumaGetVertexConstants()
 
 namespace
 {
-   // d3d9_fastlock.on: dgVoodoo 2.87.6's device lock (D3DCREATE_MULTITHREADED, its window procedure, a few internal paths)
+   // d3d9_fastlock.on: dgVoodoo 2.87.8's device lock (D3DCREATE_MULTITHREADED, its window procedure, a few internal paths)
    // is one critical section, taken and left through its IAT around every D3D9 call: ~26k times a frame in The Witcher 2,
    // ~15% of the render thread, nearly all on the locked instructions of RtlTryEnter/RtlLeave (each drains the store
    // buffer; a compare exchange of our own cost the same). Its IAT entries become an asymmetric lock; every other section
@@ -3284,12 +3204,12 @@ namespace
    // Waiters spin, then yield: nothing has to wake them.
    namespace DeviceLock
    {
-      constexpr DWORD IMAGE_SIZE = 0x1a3000;
-      constexpr DWORD SECTION_RVA = 0xdfea8;
-      constexpr DWORD SECTION_POINTER_RVAS[] = {0xdfaa4, 0xdfa98};
-      constexpr DWORD IAT_LEAVE_RVA = 0xd2124;
-      constexpr DWORD IAT_ENTER_RVA = 0xd2128;
-      constexpr DWORD IAT_TRY_ENTER_RVA = 0xd212c;
+      constexpr DWORD IMAGE_SIZE = 0x1a4000;
+      constexpr DWORD SECTION_RVA = 0xe0ea8;
+      constexpr DWORD SECTION_POINTER_RVAS[] = {0xe0aa4, 0xe0a98};
+      constexpr DWORD IAT_LEAVE_RVA = 0xd2128;
+      constexpr DWORD IAT_ENTER_RVA = 0xd212c;
+      constexpr DWORD IAT_TRY_ENTER_RVA = 0xd2130;
       constexpr uint32_t SPINS_BEFORE_YIELD = 4096;
       constexpr uint32_t SLOW_TRY_SPINS = 4096;
       constexpr uint32_t PROMOTE_STREAK = 4096;
