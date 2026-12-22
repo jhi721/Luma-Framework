@@ -493,6 +493,8 @@ namespace
    uint32_t reactive_draws_frame = 0;
 #endif
 #if DEVELOPMENT
+   // The sigma of glow_pass1's kernel, for the glow_pass2 of the same glow: a second view's glow is recorded on another thread
+   thread_local float glow_sigma = 1.7f;
    int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
    constexpr const char* mv_debug_view_texture = "dlaa.motion_vectors"; // Registered with the dev MCP
    constexpr const char* reactive_debug_view_texture = "sr.reactive";   // Too
@@ -1039,11 +1041,10 @@ struct YakuzaKiwamiDeviceData final : public GameDeviceData
    std::shared_mutex gtao_command_lists_mutex;
    std::vector<reshade::api::command_list*> gtao_command_lists;
 
-   // Luma Bloom (see "DrawLumaBloom()"), recorded at the game's draws: glow_pass0's level 0 (its rt0), the sigma of glow_pass1's kernel and the
-   // target of glow_pass2 or glow_pass2_5 (the glow composite's source, recorded on another thread than the composite). Then the folded level 0
-   // (RGBA16F, "bloom_fold_pass.mutex" guards it, at rest as a shader resource)
+   // Luma Bloom (see "DrawLumaBloom()"), recorded at the game's draws: glow_pass0's level 0 (its rt0) and the main view's target of glow_pass2 or
+   // glow_pass2_5 (the glow composite's source, recorded on another thread than the composite). Then the folded level 0 (RGBA16F,
+   // "bloom_fold_pass.mutex" guards it, at rest as a shader resource)
    LatchedSurface glow_level0;
-   std::atomic<float> glow_sigma = 1.7f;
    LatchedSurface glow_target;
    DeviceData::GamePassD3D12 bloom_fold_pass;
    DeviceData::GamePassD3D12 bloom_composite_pass;
@@ -1900,7 +1901,7 @@ public:
             const float weight_sum = w0 + w1 + w2;
             if (weight_sum > 0.f)
             {
-               game_device_data.glow_sigma.store(std::sqrt((0.25f * w0 + 2.25f * w1 + 6.25f * w2) / weight_sum), std::memory_order_relaxed);
+               glow_sigma = std::sqrt((0.25f * w0 + 2.25f * w1 + 6.25f * w2) / weight_sum);
             }
          }
          // The levels are Luma Bloom's while it draws (from the frame before too, so a frame it starts in keeps the game's)
@@ -1919,7 +1920,10 @@ public:
          return DrawOrDispatchOverrideType::None;
       }
       const bool is_glow_pass2 = original_shader_hashes.Contains(shader_hashes_glow_pass2);
-      if ((is_glow_pass2 || original_shader_hashes.Contains(shader_hashes_glow_pass2_5)) && !state.render_target_views.empty())
+      // A second view's glow (FUN_140487d80, on another thread, into RT 0x47) isn't the composite's source. It's drawn after its phase ended, the
+      // main view's within one. An unknown build has no phases and takes both.
+      const bool is_main_view_glow = !exe_layout || GetFramePhase() != UINT32_MAX;
+      if ((is_glow_pass2 || original_shader_hashes.Contains(shader_hashes_glow_pass2_5)) && is_main_view_glow && !state.render_target_views.empty())
       {
          game_device_data.glow_target.Latch(cmd_list_data.cmd_list->get_device(), state.render_target_views[0], device_data.present_count.load(std::memory_order_relaxed));
       }
@@ -3017,7 +3021,7 @@ public:
          return false;
       }
       std::array<float, bloom_mip_count> sigmas;
-      sigmas.fill(game_device_data->glow_sigma.load(std::memory_order_relaxed));
+      sigmas.fill(glow_sigma);
       reshade::api::resource bloom = {};
       if (!DrawBloom(cmd_list_data, device_data, input, reshade::api::format::r16g16b16a16_float, bloom_mip_count, sigmas.data(), &bloom))
       {
