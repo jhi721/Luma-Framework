@@ -101,6 +101,9 @@ namespace
    // ps_small_buf: an offscreen particle buffer over the scene (ONE/INV_SRC_ALPHA, the buffer's alpha is its transmittance), see "DrawReactiveMask()"
    const ShaderHashesList shader_hashes_particle_composite = {.pixel_shaders = {0xE608934F, 0x9E8360DB}};
 
+   // fx_reflection_waterpool: the puddles, blended over the scene in consecutive draws after every other transparent object (see "TrackWater()")
+   const ShaderHashesList shader_hashes_water = {.pixel_shaders = {0x67194A17, 0x4FC195C5}};
+
    bool g_smaa_enable = true;
    // Predication only relaxes the edge threshold back to ULTRA's on geometry, never below: off is strictly worse (MoH 2010, ME1)
    PUBLISHING_CONSTEXPR bool g_smaa_predication = true;
@@ -474,8 +477,13 @@ namespace
    };
    thread_local ParticleBuffers particle_buffers;
 
+   // The list whose last draws on this thread are the water's, while the scene from before them is in "water_scene" (see "TrackWater()")
+   thread_local const reshade::api::command_list* water_command_list = nullptr;
+
    // glow_pass1_ca drew this glow chain's levels (one chain records on one thread, from glow_pass0): its glow_pass2 stays the game's
    thread_local bool glow_aberration_drawn = false;
+   // The sigma of glow_pass1's kernel, for the glow_pass2 of the same glow: a second view's glow is recorded on another thread
+   thread_local float glow_sigma = 1.7f;
 
    // DLAA writes the scene's color back, its alpha stays (some ccr permutations read it)
    constexpr D3D12_RENDER_TARGET_BLEND_DESC rgb_only_blend = GetMaskedOpaqueBlend(D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE);
@@ -488,13 +496,12 @@ namespace
    // leaves the mask empty rather than unbound: XeSS is created with or without one
    PUBLISHING_CONSTEXPR bool g_sr_reactive_enable = true;
    PUBLISHING_CONSTEXPR float g_sr_reactive_scale = 1.f;
+   PUBLISHING_CONSTEXPR float g_sr_water_scale = 1.f; // The water's part of the masks (see "TrackWater()")
 #if DEVELOPMENT
    uint32_t reactive_draws = 0; // Being counted, and the last frame's
    uint32_t reactive_draws_frame = 0;
 #endif
 #if DEVELOPMENT
-   // The sigma of glow_pass1's kernel, for the glow_pass2 of the same glow: a second view's glow is recorded on another thread
-   thread_local float glow_sigma = 1.7f;
    int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
    constexpr const char* mv_debug_view_texture = "dlaa.motion_vectors"; // Registered with the dev MCP
    constexpr const char* reactive_debug_view_texture = "sr.reactive";   // Too
@@ -1066,6 +1073,9 @@ struct YakuzaKiwamiDeviceData final : public GameDeviceData
    reshade::api::resource motion_vectors = {};
    reshade::api::resource decoded_scene = {};
    reshade::api::resource dlaa_output = {};
+   // Seconds between the last two presents, -1 until there are two. FSR reads it
+   std::atomic<float> present_time_delta = -1.f;
+   std::chrono::steady_clock::time_point last_present_time;
    reshade::api::resource dlaa_exposure = {}; // The upscalers' exposure, cleared every DLAA draw
    bool dlaa_output_recreated = false;        // Until a DLSS draw into it succeeds
    std::atomic<uint32_t> depth_width = 0;     // For the jitter in NDC
@@ -1109,6 +1119,13 @@ struct YakuzaKiwamiDeviceData final : public GameDeviceData
 #if DEVELOPMENT
    reshade::api::resource reactive_mask_view = {}; // A copy of the last mask an upscaler read, at rest as a shader resource, for the debug view and the dev MCP
 #endif
+
+   // What the water changed (R8: FSR's transparency & composition mask, XeSS and Luma TAA get it in the reactive one) and the scene before the water (RGBA16F), see "TrackWater()". "transparency_pass.mutex" guards
+   // them, they rest as shader resources. "transparency_present" counts as "depth_copy_present" does
+   DeviceData::GamePassD3D12 transparency_pass;
+   reshade::api::resource transparency_mask = {};
+   reshade::api::resource water_scene = {};
+   uint64_t transparency_present = UINT64_MAX;
 
    // The matcher of the patched draws' objects between frames, the position caches and the native descriptors they bind (see
    // "DrawObjectMotionVectors()")
@@ -1501,6 +1518,7 @@ public:
       native_shaders_definitions.emplace(CompileTimeStringHash("YKR DLAA Decode PS"), ShaderDefinition{.file_name = "Luma_YK_DLAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "decode_ps"});
       native_shaders_definitions.emplace(CompileTimeStringHash("YKR DLAA Encode PS"), ShaderDefinition{.file_name = "Luma_YK_DLAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "encode_ps"});
       native_shaders_definitions.emplace(CompileTimeStringHash("YKR DLAA Reactive Mask PS"), ShaderDefinition{.file_name = "Luma_YK_DLAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "reactive_mask_ps"});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR DLAA Transparency Mask PS"), ShaderDefinition{.file_name = "Luma_YK_DLAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "transparency_mask_ps"});
       native_shaders_definitions.emplace(CompileTimeStringHash("YKR XeGTAO Prefilter Depths CS"), ShaderDefinition{.file_name = "Luma_YK_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "prefilter_depths16x16_cs"});
       native_shaders_definitions.emplace(CompileTimeStringHash("YKR XeGTAO Main Pass CS"), ShaderDefinition{.file_name = "Luma_YK_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "main_pass_cs"});
       native_shaders_definitions.emplace(CompileTimeStringHash("YKR GT-VBAO Main Pass CS"), ShaderDefinition{.file_name = "Luma_YK_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "gtvbao_main_pass_cs"});
@@ -1587,7 +1605,7 @@ public:
             &g_gtvbao_enable }});
       Mcp::RegisterValues({{"object_mv.match_distance", &g_object_mv_match_distance, 0.f, 10.f}, {"object_mv.max_distance", &g_object_mv_max_distance, 0.f, 100.f}, {"object_mv.rigid_match_distance", &g_object_mv_rigid_match_distance, 0.f, 10.f},
          {"bloom_intensity", &g_bloom_intensity, 0.f, 2.f}, {"color_grading_intensity", &cb_luma_global_settings.GameSettings.ColorGradingIntensity, 0.f, 1.f}, {"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f},
-         {"gtao_history_weight", &g_gtao_history_weight, 0.f, 0.98f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}});
+         {"gtao_history_weight", &g_gtao_history_weight, 0.f, 0.98f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_water_scale", &g_sr_water_scale, 0.f, 4.f}});
       Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"gtao_temporal", &g_gtao_temporal, 0, 2}});
       for (size_t i = 0; i < MV_COUNT; i++)
       {
@@ -1616,6 +1634,7 @@ public:
          // "Luma DLAA Motion Vectors" trace entry.
          {"dlaa.object_motion_vectors", &GetDevTexture<&YakuzaKiwamiDeviceData::motion_vector_pass, &YakuzaKiwamiDeviceData::object_motion_vectors, D3D12_RESOURCE_STATE_RENDER_TARGET>},
          {reactive_debug_view_texture, &GetDevTexture<&YakuzaKiwamiDeviceData::reactive_pass, &YakuzaKiwamiDeviceData::reactive_mask_view>},
+         {"sr.transparency", &GetDevTexture<&YakuzaKiwamiDeviceData::transparency_pass, &YakuzaKiwamiDeviceData::transparency_mask>},
          {"dlaa.decoded", &GetDevTexture<&YakuzaKiwamiDeviceData::color_pass, &YakuzaKiwamiDeviceData::decoded_scene>},
          {"dlaa.output", &GetDevTexture<&YakuzaKiwamiDeviceData::color_pass, &YakuzaKiwamiDeviceData::dlaa_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS>},
          {"dlaa.exposure", &GetDevTexture<&YakuzaKiwamiDeviceData::color_pass, &YakuzaKiwamiDeviceData::dlaa_exposure>},
@@ -1686,6 +1705,10 @@ public:
       if (motion_active && is_color_correct)
       {
          DrawDLAA(cmd_list_data, device_data, &game_device_data);
+      }
+      if (motion_active)
+      {
+         TrackWater(cmd_list_data, device_data, &game_device_data, original_shader_hashes.Contains(shader_hashes_water));
       }
       // What the next draw on this list may read as the scene
       if (motion_active && !state.render_target_views.empty() && !state.render_target_descs.empty())
@@ -2376,6 +2399,88 @@ public:
             return drawn; });
    }
 
+   // The mask of what the water changed in the scene (its reflections have no motion vectors), which is copied before the first of its draws and
+   // compared at the first other draw after them. For every upscaler that reads a mask, see "DrawDLAA()". Before "scene_writer" takes the current draw.
+   // ponytail: a second run of water draws in a frame replaces the mask of the first, a MAX blend and a clear if a scene has two
+   static void TrackWater(CommandListData& cmd_list_data, DeviceData& device_data, YakuzaKiwamiDeviceData* game_device_data, bool is_water)
+   {
+      if (is_water == (water_command_list == cmd_list_data.cmd_list))
+      {
+         return;
+      }
+      water_command_list = nullptr;
+      const D3D12State::CommandListState& state = cmd_list_data.d3d12_state;
+      if (state.in_render_pass)
+      {
+         return;
+      }
+      reshade::api::command_list* const cmd_list = cmd_list_data.cmd_list;
+      reshade::api::device* const device = cmd_list->get_device();
+      const uint64_t present_count = device_data.present_count.load(std::memory_order_relaxed);
+      if (is_water)
+      {
+         if (!g_sr_reactive_enable || !game_device_data->dlaa_active.load(std::memory_order_relaxed) || device_data.sr_type == SR::Type::DLSS || state.render_target_views.empty() || state.render_target_views[0].resource == 0 || state.render_target_descs.empty())
+         {
+            return;
+         }
+         const reshade::api::resource scene = {state.render_target_views[0].resource};
+         const reshade::api::resource_desc scene_desc = device->get_resource_desc(scene);
+         reshade::api::resource water_scene = {};
+         {
+            const std::unique_lock lock(game_device_data->transparency_pass.mutex);
+            if (!EnsureD3D12GamePassTarget(&game_device_data->transparency_pass, &game_device_data->water_scene, device, present_count, scene_desc.texture.width, scene_desc.texture.height, reshade::api::format::r16g16b16a16_float, render_target_and_shader_resource, reshade::api::resource_usage::shader_resource, L"Luma YKR Water Scene") ||
+                !EnsureD3D12GamePassTarget(&game_device_data->transparency_pass, &game_device_data->transparency_mask, device, present_count, scene_desc.texture.width, scene_desc.texture.height, reshade::api::format::r8_unorm, render_target_and_shader_resource, reshade::api::resource_usage::shader_resource, L"Luma YKR DLAA Transparency Mask"))
+            {
+               return;
+            }
+            water_scene = game_device_data->water_scene;
+         }
+         const D3D12FullscreenSource source = {.resource = scene, .format = state.render_target_descs[0].format};
+         cmd_list->barrier(scene, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource_pixel);
+         const bool copied = DrawIntoRestingTarget(cmd_list_data, device_data, &game_device_data->copy_pass, CompileTimeStringHash("YKR DLAA Copy PS"), "Water Scene Copy", "Luma Water Scene Copy", {&source, 1}, water_scene, reshade::api::format::r16g16b16a16_float, {});
+         cmd_list->barrier(scene, reshade::api::resource_usage::shader_resource_pixel, reshade::api::resource_usage::render_target);
+         if (copied)
+         {
+            water_command_list = cmd_list;
+         }
+         return;
+      }
+
+      const SceneWriter scene = scene_writer;
+      if (scene.resource == 0 || scene.present_count != present_count)
+      {
+         return;
+      }
+      reshade::api::resource water_scene = {};
+      reshade::api::resource transparency_mask = {};
+      {
+         const std::shared_lock lock(game_device_data->transparency_pass.mutex);
+         water_scene = game_device_data->water_scene;
+         transparency_mask = game_device_data->transparency_mask;
+      }
+      if (water_scene.handle == 0 || transparency_mask.handle == 0)
+      {
+         return;
+      }
+      const reshade::api::resource scene_resource = {scene.resource};
+      const bool scene_readable = (scene.state & reshade::api::resource_usage::shader_resource_pixel) == reshade::api::resource_usage::shader_resource_pixel;
+      if (!scene_readable)
+      {
+         cmd_list->barrier(scene_resource, scene.state, reshade::api::resource_usage::shader_resource_pixel);
+      }
+      const D3D12FullscreenSource sources[] = {{.resource = water_scene, .format = reshade::api::format::r16g16b16a16_float}, {.resource = scene_resource, .format = scene.desc.format}};
+      const bool drawn = DrawIntoRestingTarget(cmd_list_data, device_data, &game_device_data->transparency_pass, CompileTimeStringHash("YKR DLAA Transparency Mask PS"), "DLAA Transparency Mask", "Luma DLAA Transparency Mask", sources, transparency_mask, reshade::api::format::r8_unorm, std::array{g_sr_water_scale});
+      if (!scene_readable)
+      {
+         cmd_list->barrier(scene_resource, reshade::api::resource_usage::shader_resource_pixel, scene.state);
+      }
+      if (drawn)
+      {
+         const std::unique_lock lock(game_device_data->transparency_pass.mutex);
+         game_device_data->transparency_present = present_count;
+      }
+   }
+
    // A captured camera's view projection as column vectors (the game's matrices multiply row vectors), in double: the reprojection of the DLAA
    // motion vectors and of the AO history is the previous frame's times its inverse
    static Math::Matrix44D GetViewProjection(const CameraState::Capture& capture)
@@ -2603,6 +2708,30 @@ public:
                reactive_mask = {};
             }
          }
+         reshade::api::resource transparency_mask = {};
+         if (g_sr_reactive_enable && device_data.sr_type != SR::Type::DLSS)
+         {
+            const std::shared_lock lock(game_device_data->transparency_pass.mutex);
+            // Recorded at the water, often on another worker, as the depth copy. None without water
+            if (game_device_data->transparency_mask.handle != 0 && IsThisOrLastFrame(game_device_data->transparency_present, present_count))
+            {
+               const reshade::api::resource_desc transparency_desc = device->get_resource_desc(game_device_data->transparency_mask);
+               if (transparency_desc.texture.width == width && transparency_desc.texture.height == height)
+               {
+                  transparency_mask = game_device_data->transparency_mask;
+               }
+            }
+         }
+         // Only FSR reads a transparency & composition mask. The others have the reactive one alone, which suits the water too: it lowers the history
+         if (transparency_mask.handle != 0 && device_data.sr_type != SR::Type::FSR)
+         {
+            if (reactive_mask.handle != 0)
+            {
+               // As many constants as "DrawReactiveMask()", which shares the pass
+               DrawFullscreenPassD3D12(cmd_list_data, device_data, &game_device_data->reactive_pass, CompileTimeStringHash("YKR DLAA Copy PS"), "DLAA Water Mask", "Luma DLAA Water Mask", transparency_mask, reshade::api::format::r8_unorm, reactive_mask, reshade::api::resource_view_desc(reshade::api::format::r8_unorm), std::array{0.f}, max_blend);
+            }
+            transparency_mask = {};
+         }
          if (reactive_mask.handle != 0)
          {
             cmd_list->barrier(reactive_mask, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
@@ -2615,7 +2744,8 @@ public:
          if (exposure.handle != 0)
          {
             const bool hdr_exposure = GetShaderDefineCompiledNumericalValue(char_ptr_crc32("TONEMAP_TYPE")) >= 1 && cb_luma_global_settings.DisplayMode == DisplayModeType::HDR;
-            const float exposure_value = (hdr_exposure ? cb_luma_global_settings.GameSettings.Exposure : 1.f);
+            // Above 0, the slider's end: the upscalers divide by it on their output, and the image is black there anyway
+            const float exposure_value = (hdr_exposure ? (std::max)(cb_luma_global_settings.GameSettings.Exposure, 0.01f) : 1.f);
             cmd_list->barrier(exposure, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
             const bool exposure_cleared = clear_target(exposure, reshade::api::format::r32_float, {exposure_value, exposure_value, exposure_value, exposure_value});
             cmd_list->barrier(exposure, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
@@ -2637,6 +2767,7 @@ public:
             .depth_buffer = reinterpret_cast<ID3D12Resource*>(depth.handle),
             .exposure = reinterpret_cast<ID3D12Resource*>(exposure.handle),
             .bias_mask = reinterpret_cast<ID3D12Resource*>(reactive_mask.handle),
+            .transparency_alpha = reinterpret_cast<ID3D12Resource*>(transparency_mask.handle),
             .render_width = width,
             .render_height = height,
             .jitter_x = jitter_pixels[0],
@@ -2644,6 +2775,7 @@ public:
             .vert_fov = float(camera.vert_fov),
             .near_plane = float(camera.near_plane),
             .far_plane = float(camera.far_plane),
+            .time_delta = game_device_data->present_time_delta.load(std::memory_order_relaxed),
          };
          {
             const SRDrawLock sr = LockSRForDraw(device_data);
@@ -2654,7 +2786,7 @@ public:
          // DLSS and FSR bind their own descriptor heaps, root signatures and pipelines
          D3D12State::RestoreCompute(cmd_list, state, {});
          RestoreGameGraphicsD3D12(cmd_list_data);
-         TraceLumaPass(&cmd_list_data, device_data, "Luma DLAA", {{.resource = decoded_scene.handle, .format = reshade::api::format::r16g16b16a16_float}, {.resource = motion_vectors.handle, .format = reshade::api::format::r16g16_float}, {.resource = depth.handle, .format = reshade::api::format::r32_float}, {.resource = reactive_mask.handle, .format = reshade::api::format::r8_unorm}}, {{.resource = output.handle, .format = reshade::api::format::r16g16b16a16_float}}, true);
+         TraceLumaPass(&cmd_list_data, device_data, "Luma DLAA", {{.resource = decoded_scene.handle, .format = reshade::api::format::r16g16b16a16_float}, {.resource = motion_vectors.handle, .format = reshade::api::format::r16g16_float}, {.resource = depth.handle, .format = reshade::api::format::r32_float}, {.resource = reactive_mask.handle, .format = reshade::api::format::r8_unorm}, {.resource = transparency_mask.handle, .format = reshade::api::format::r8_unorm}}, {{.resource = output.handle, .format = reshade::api::format::r16g16b16a16_float}}, true);
 #if DEVELOPMENT
          {
             reshade::api::resource reactive_mask_view = {};
@@ -3083,6 +3215,13 @@ public:
          InstallProjectionHook();
       }
 
+      const auto present_time = std::chrono::steady_clock::now();
+      if (game_device_data.last_present_time != std::chrono::steady_clock::time_point{})
+      {
+         game_device_data.present_time_delta.store((std::min)(std::chrono::duration<float>(present_time - game_device_data.last_present_time).count(), 0.25f), std::memory_order_relaxed);
+      }
+      game_device_data.last_present_time = present_time;
+
       // DLAA and its jitter for the next frame: DLSS' history restarts after a frame it didn't draw (menus, loading, just picked)
       const bool dlaa_active = LatchSRFrame(device_data) && set_projection_original;
       game_device_data.dlaa_active.store(dlaa_active, std::memory_order_relaxed);
@@ -3141,7 +3280,7 @@ public:
          RetireD3D12GamePassResource(&game_device_data.bloom_fold_pass, present_count, &game_device_data.bloom_input);
          game_device_data.bloom_drawn_present.store(UINT64_MAX, std::memory_order_relaxed);
       }
-      for (DeviceData::GamePassD3D12* const pass : {&game_device_data.predication_pass, &game_device_data.copy_pass, &game_device_data.motion_vector_pass, &game_device_data.reactive_pass, &game_device_data.color_pass, &game_device_data.t2x_pass, &game_device_data.gtao_pass, &game_device_data.bloom_fold_pass})
+      for (DeviceData::GamePassD3D12* const pass : {&game_device_data.predication_pass, &game_device_data.copy_pass, &game_device_data.motion_vector_pass, &game_device_data.reactive_pass, &game_device_data.transparency_pass, &game_device_data.color_pass, &game_device_data.t2x_pass, &game_device_data.gtao_pass, &game_device_data.bloom_fold_pass})
       {
          const std::unique_lock lock(pass->mutex);
          DestroyRetiredD3D12GamePassResources(pass, device_data.reshade_device, present_count);
@@ -3238,6 +3377,12 @@ public:
 #if DEVELOPMENT
          RetireD3D12GamePassResource(&game_device_data.reactive_pass, present_count, &game_device_data.reactive_mask_view);
 #endif
+      }
+      {
+         const std::unique_lock lock(game_device_data.transparency_pass.mutex);
+         RetireD3D12GamePassResource(&game_device_data.transparency_pass, present_count, &game_device_data.transparency_mask);
+         RetireD3D12GamePassResource(&game_device_data.transparency_pass, present_count, &game_device_data.water_scene);
+         game_device_data.transparency_present = UINT64_MAX;
       }
       {
          const std::unique_lock lock(game_device_data.color_pass.mutex);
@@ -3382,9 +3527,10 @@ public:
       ImGui::Checkbox("SR Reactive Mask", &g_sr_reactive_enable);
       if (ImGui::IsItemHovered())
       {
-         ImGui::SetTooltip("FSR, XeSS and Luma TAA (Medium and up) keep less history under the offscreen particles. Not saved.");
+         ImGui::SetTooltip("FSR, XeSS and Luma TAA (Medium and up) keep less history under the offscreen particles and the water's reflections. Not saved.");
       }
       ImGui::SliderFloat("SR Reactive Scale", &g_sr_reactive_scale, 0.f, 4.f);
+      ImGui::SliderFloat("SR Water Scale", &g_sr_water_scale, 0.f, 4.f);
       ImGui::Text("Reactive draws: %u", reactive_draws_frame);
       DrawMVDebugViewCombo(&g_mv_debug_view, {"Reactive Mask"});
       ImGui::Text("Last frame: %u patched draws (%u matched, %u new, %u overflowed)", object_motion_counts_frame[MV_PATCHED], object_motion_counts_frame[MV_MATCHED], object_motion_counts_frame[MV_NEW], object_motion_counts_frame[MV_OVERFLOW]);

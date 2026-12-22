@@ -62,6 +62,26 @@ float4 reactive_mask_ps(float4 position : SV_Position) : SV_Target
    return min(coverage * reactive_scale, 0.9);
 }
 
+Texture2D<float4> water_scene : register(t1);
+
+cbuffer TransparencyMaskConstants : register(b0)
+{
+   float2 transparency_size;
+   float transparency_scale;
+}
+
+// "source": the scene before the water's draws, "water_scene": after them. How much of a pixel's color they changed, for FSR's transparency &
+// composition mask and the reactive one of the others: the reflections move unlike the ground, whose motion vectors the pixel has. A non finite pixel gets 0
+float4 transparency_mask_ps(float4 position : SV_Position) : SV_Target
+{
+   const int3 pixel = int3(position.xy, 0);
+   const float3 before = source.Load(pixel).rgb;
+   const float3 after = water_scene.Load(pixel).rgb;
+   // The bias keeps the mask from amplifying the noise near black
+   const float change = max3(abs(after - before)) / (max(max3(before), max3(after)) + 0.02);
+   return min(saturate(change) * transparency_scale, 0.9);
+}
+
 // S into DLSS' input (DLSS ignores the alpha). A non finite pixel of the fp16 scene would spread through DLSS' history: NaN goes to 0 (max),
 // infinity and its overflow from the power to fp16's largest value
 float4 decode_ps(float4 position : SV_Position) : SV_Target
