@@ -1616,9 +1616,6 @@ class BorderlandsGoty final : public Game
          return false;
       }
 
-      // FSR needs the camera (DLSS ignores it): b1's ViewProjectionMatrix multiplies row vectors, with an infinite far plane
-      const SR::ViewProjectionCamera camera = SR::GetViewProjectionCamera(reinterpret_cast<const float*>(game_device_data.mv_camera->data()), /*row_vectors*/ true);
-
       SR::SettingsData settings_data;
       settings_data.output_width = scene_desc.Width;
       settings_data.output_height = scene_desc.Height;
@@ -1633,7 +1630,6 @@ class BorderlandsGoty final : public Game
       settings_data.mvs_y_scale = float(scene_desc.Height);
       settings_data.auto_exposure = device_data.sr_type != SR::Type::FSR; // FSR's clips highlights (Luma canon)
       settings_data.render_preset = dlss_render_preset;
-      sr_implementations[device_data.sr_type]->UpdateSettings(sr_instance_data, native_device_context, settings_data);
 
       SR::SuperResolutionImpl::DrawData draw_data;
       draw_data.source_color = scene.get();
@@ -1650,16 +1646,12 @@ class BorderlandsGoty final : public Game
       draw_data.jitter_y = game_device_data.mv_jitter[1];
       draw_data.reset = device_data.force_reset_sr;
       draw_data.output_recreated = game_device_data.sr_output_recreated;
-      if (camera.vert_fov > 0.0)
-      {
-         draw_data.vert_fov = float(camera.vert_fov);
-      }
-      if (camera.near_plane > 0.0)
-      {
-         draw_data.near_plane = float(camera.near_plane);
-         draw_data.far_plane = float(camera.far_plane);
-      }
-      if (!sr_implementations[device_data.sr_type]->Draw(sr_instance_data, native_device_context, draw_data))
+      // FSR and frame generation need the camera (DLSS ignores it): b1's ViewProjectionMatrix multiplies row vectors, with an infinite far plane
+      draw_data.camera = SR::Camera::FromViewProjection(reinterpret_cast<const float*>(game_device_data.mv_camera->data()), /*row_vectors*/ true);
+      const SRDrawResult result = DrawSR(native_device_context, device_data, settings_data, draw_data);
+      if (result == SRDrawResult::SKIPPED)
+         return false;
+      if (result == SRDrawResult::FAILED)
       {
          // Back to SMAA until the upscaler is picked again
          device_data.sr_suppressed = true;
@@ -2042,18 +2034,28 @@ public:
          }
       }
 
-      // Hide HUD: cancel the game's UI draws, those into a swapchain back buffer ("device_data.back_buffers", as Core's UI detection).
-      // Compute and offscreen draws have no swapchain RTV, so they're untouched.
-      if (g_hide_ui && !is_custom_pass)
+      // The game's UI draws are those into a swapchain back buffer ("device_data.back_buffers", as Core's UI detection). Compute and offscreen draws
+      // have no swapchain RTV, so they're untouched. Hide HUD cancels them, and the first one of a frame ends the frame generation's scene.
+      const bool marks_ui_start = cmd_list_data.is_primary && WantsUIStart(device_data);
+      if ((g_hide_ui || marks_ui_start) && !is_custom_pass)
       {
          ComPtr<ID3D11RenderTargetView> rtv;
          native_device_context->OMGetRenderTargets(1, rtv.put(), nullptr);
          ComPtr<ID3D11Resource> rtv_res;
          if (rtv)
             rtv->GetResource(rtv_res.put());
-         const std::shared_lock lock(device_data.mutex);
-         if (rtv_res && device_data.back_buffers.contains(reinterpret_cast<uint64_t>(rtv_res.get())))
-            return DrawOrDispatchOverrideType::Replaced; // drop the UI draw
+         bool is_ui_draw = false;
+         if (rtv_res)
+         {
+            const std::shared_lock lock(device_data.mutex);
+            is_ui_draw = device_data.back_buffers.contains(reinterpret_cast<uint64_t>(rtv_res.get()));
+         }
+         if (is_ui_draw && marks_ui_start)
+         {
+            MarkUIStart(native_device_context, device_data, rtv.get());
+         }
+         if (is_ui_draw && g_hide_ui)
+            return DrawOrDispatchOverrideType::Replaced;
       }
 
       // SMAA predication inputs: the cel-shading edge pass binds the D24S8 depth at PS t0 and linearizes it with

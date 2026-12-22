@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cfloat>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 struct DeviceData;
@@ -188,6 +189,85 @@ namespace SR
 		}
 		return camera;
 	}
+
+	// The camera of a frame, without jitter. Frame generation needs all of it, the upscalers only the field of view and the planes (FSR).
+	struct Camera
+	{
+		// Row-major, for row vectors (clip = p * view * projection)
+		float view[16] = {};
+		float projection[16] = {};
+		float vert_fov = 0.f; // Radians
+		// The distances themselves, also with an inverted depth (near < far)
+		float near_plane = 0.f;
+		float far_plane = 0.f; // Finite: near x 1e6 for an infinite projection
+
+		// Row-major matrices for row vectors. Empty if they aren't a perspective camera.
+		template <typename T>
+		static std::optional<Camera> FromViewAndProjection(const T* view, const T* projection)
+		{
+			Camera camera;
+			for (int i = 0; i < 16; i++)
+			{
+				camera.view[i] = float(view[i]);
+				camera.projection[i] = float(projection[i]);
+			}
+			const ViewProjectionCamera values = GetViewProjectionCamera(projection, /*row_vectors*/ true);
+			double near_plane = values.near_plane;
+			double far_plane = values.far_plane;
+			// Device depth = A + B / view depth falls with the distance: inverted, 1 at the near plane and 0 at the far one
+			if (values.depth_b > 0.0)
+			{
+				near_plane = (values.depth_a < 1.0 ? values.depth_b / (1.0 - values.depth_a) : 0.0);
+				far_plane = (values.depth_a < -1e-6 ? -values.depth_b / values.depth_a : near_plane * 1e6);
+			}
+			const double w_scale = std::abs(double(projection[11])); // 0 if orthographic, else 1 unless the game scales its clip space
+			if (!(w_scale > 0.0))
+				return std::nullopt;
+			camera.vert_fov = float(values.vert_fov);
+			camera.near_plane = float(near_plane / w_scale);
+			camera.far_plane = float(far_plane / w_scale);
+			const bool is_perspective = camera.vert_fov > 0.f && camera.near_plane > 0.f && std::isfinite(camera.near_plane) && std::isfinite(camera.far_plane);
+			return is_perspective ? std::optional(camera) : std::nullopt;
+		}
+
+		// For a game that only has the product, which may have a world of any handedness: the view's z axis then always points forwards. Laid out as in
+		// "GetViewProjectionCamera()". Empty if it isn't a perspective camera (e.g. a menu's zeroed matrix).
+		// ponytail: the projection has to be centered; an off center one would need its terms taken out of the axes too.
+		template <typename T>
+		static std::optional<Camera> FromViewProjection(const T* m, bool row_vectors)
+		{
+			const auto at = [&](int row, int column) { return double(row_vectors ? m[row * 4 + column] : m[column * 4 + row]); };
+			const auto length = [&](int column) { return std::hypot(at(0, column), at(1, column), at(2, column)); };
+			const double x_scale = length(0);
+			const double y_scale = length(1);
+			const double w_scale = length(3); // 1, unless the game scales its clip space
+			if (!(x_scale > 0.0) || !(y_scale > 0.0) || !(w_scale > 0.0))
+				return std::nullopt;
+			const double depth_scale = (at(0, 2) * at(0, 3) + at(1, 2) * at(1, 3) + at(2, 2) * at(2, 3)) / w_scale;
+			double view[16] = {};
+			for (int row = 0; row < 4; row++)
+			{
+				view[row * 4 + 0] = at(row, 0) / x_scale;
+				view[row * 4 + 1] = at(row, 1) / y_scale;
+				view[row * 4 + 2] = at(row, 3) / w_scale;
+				view[row * 4 + 3] = (row == 3 ? 1.0 : 0.0);
+			}
+			double projection[16] = {};
+			projection[0] = x_scale;
+			projection[5] = y_scale;
+			projection[10] = depth_scale;
+			projection[11] = w_scale;
+			projection[14] = at(3, 2) - depth_scale * at(3, 3) / w_scale;
+			return FromViewAndProjection(view, projection);
+		}
+	};
+
+	// How long the caller leaves the depth and motion vectors of a draw unchanged, and in their state
+	enum class InputLifetime
+	{
+		ONLY_NOW,
+		UNTIL_PRESENT, // Saves DLSS's frame generation a copy of them
+	};
 
 	// D3D12 command lists that used a replaced upscaler object (DLSS feature, FSR context) can still be running, so it's released a few
 	// presents later ("SuperResolutionImpl::ReleaseRetired()"), also when its upscaler isn't picked anymore.
@@ -379,6 +459,10 @@ namespace SR
 			unsigned long long frame_index = 0;
 			float user_sharpness = -1.f; // Ignored/default if < 0. Neutral at 0 (at least in FSR).
 			float fsr_velocity_factor = 1.f; // FSR 3 only. 0 can improve the temporal stability of bright pixels, 1 is the default. Clamped to [0, 1].
+
+			// For "DrawSR()", which takes the field of view and the planes above from it, and for frame generation, which skips the frame without it (e.g. in menus)
+			std::optional<Camera> camera;
+			InputLifetime inputs_lifetime = InputLifetime::ONLY_NOW; // Only frame generation reads it
 		};
 
 		// Returns true if drawing didn't fail.

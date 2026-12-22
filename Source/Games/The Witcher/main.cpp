@@ -676,8 +676,7 @@ class TheWitcherGame final : public Game
          return false;
       D3D11_TEXTURE2D_DESC scene_desc;
       scene->GetDesc(&scene_desc);
-      SR::InstanceData* const sr_instance_data = device_data.GetSRInstanceData();
-      if (!sr_instance_data)
+      if (!device_data.GetSRInstanceData())
          return false;
 
       EnsureSRTextures(native_device, &device_data, uint2{scene_desc.Width, scene_desc.Height}, std::addressof(gd.sr_output_srv));
@@ -720,7 +719,6 @@ class TheWitcherGame final : public Game
       // XeSS takes its responsive pixel mask from context creation on, so every draw then passes one (last scene's if the fill skipped
       // this one's)
       settings_data.reactive_mask = device_data.sr_type == SR::Type::XeSS && MotionVectorGame::ReactiveMaskUsed(device_data) && gd.mv.reactive;
-      sr_implementations[device_data.sr_type]->UpdateSettings(sr_instance_data, native_device_context, settings_data);
 
       SR::SuperResolutionImpl::DrawData draw_data;
       draw_data.source_color = scene.get();
@@ -735,33 +733,31 @@ class TheWitcherGame final : public Game
       draw_data.jitter_x = gd.mv.jitter[0];
       draw_data.jitter_y = gd.mv.jitter[1];
       draw_data.reset = device_data.force_reset_sr;
-      // FSR needs the camera (column vectors). It errors on a 0 FOV: a frame without a camera keeps the last one.
+      // FSR and frame generation need the camera (column vectors), menus have none. FSR errors on a 0 FOV: a frame without a camera keeps the last one.
       if (gd.mv.camera)
       {
-         const SR::ViewProjectionCamera camera = SR::GetViewProjectionCamera(reinterpret_cast<const float*>(gd.mv.camera->data() + MotionVectorPatches::frame_camera.row * 16), /* row_vectors */ false);
-         if (camera.vert_fov > 0.0)
+         draw_data.camera = SR::Camera::FromViewProjection(reinterpret_cast<const float*>(gd.mv.camera->data() + MotionVectorPatches::frame_camera.row * 16), /*row_vectors*/ false);
+         if (draw_data.camera)
          {
-            gd.sr_vert_fov = float(camera.vert_fov);
-         }
-         if (camera.near_plane > 0.0)
-         {
-            draw_data.near_plane = float(camera.near_plane);
-            draw_data.far_plane = float(camera.far_plane);
+            gd.sr_vert_fov = draw_data.camera->vert_fov;
          }
       }
       draw_data.vert_fov = gd.sr_vert_fov;
 #if DEVELOPMENT
-      gd.scene_stats.near_plane = draw_data.near_plane;
-      gd.scene_stats.far_plane = draw_data.far_plane;
+      gd.scene_stats.near_plane = (draw_data.camera ? draw_data.camera->near_plane : 0.f);
+      gd.scene_stats.far_plane = (draw_data.camera ? draw_data.camera->far_plane : 0.f);
 #endif
-      if (!sr_implementations[device_data.sr_type]->Draw(sr_instance_data, native_device_context, draw_data))
+      const SRDrawResult result = DrawSR(native_device_context, device_data, settings_data, draw_data);
+      if (result == SRDrawResult::SKIPPED)
+         return false;
+      if (result == SRDrawResult::FAILED)
       {
          device_data.sr_suppressed = true; // Until the upscaler is picked again
          return false;
       }
       DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), gd.sr_rgb_blend_state.get(), nullptr, copy_vs, copy_ps, gd.sr_output_srv.get(), gd.mv.scene_rtv.get(), scene_desc.Width, scene_desc.Height);
       // Not while the bridge's helper starts (the color copied as it is): the next frame resets
-      device_data.has_drawn_sr = sr_implementations[device_data.sr_type]->IsReady(sr_instance_data);
+      device_data.has_drawn_sr = result == SRDrawResult::DRAWN;
       return true;
    }
 
@@ -983,6 +979,7 @@ class TheWitcherGame final : public Game
       DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs, display_map_ps,
          gd.smaa_input_srv.get(), canvas_rtv, canvas_desc.Width, canvas_desc.Height);
       graphics_state.Restore(native_device_context);
+      MarkUIStart(native_device_context, device_data, canvas_rtv); // Before the GUI's first draw
       return true;
    }
 
@@ -1197,6 +1194,10 @@ public:
             SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
             SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData, gd.display_mapped ? 1u : 0u);
             updated_cbuffers = true;
+            if (original_draw_dispatch_func)
+            {
+               ReplayFinalBlit(native_device_context, device_data, *original_draw_dispatch_func);
+            }
          }
          else if (!gd.world_drawn && (stages & reshade::api::shader_stage::vertex) == reshade::api::shader_stage::vertex)
          {
@@ -1666,7 +1667,7 @@ public:
       ImGui::PushTextWrapPos(0.f);
       ImGui::Text(
          "Luma for \"The Witcher Enhanced Edition\" is developed by DristoforColumb and is open source and free.\n"
-         "It adds HDR, HDR bloom, DLAA, FSR 3/4, XeSS or Luma TAA, SMAA anti-aliasing (with T2x) and an HDR-aware MSAA with alpha to coverage.\n"
+         "It adds HDR, HDR bloom, DLAA, FSR 3/4, XeSS or Luma TAA, SMAA anti-aliasing (with T2x), an HDR-aware MSAA with alpha to coverage and frame generation (FSR or DLSS).\n"
          "It runs through dgVoodoo2 (DirectX 9 -> 11).\n"
          "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
          "Thanks to the Luma team and contributors.\n"

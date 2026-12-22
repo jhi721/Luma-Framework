@@ -14,6 +14,18 @@
 #define ICON_FK_UNDO reinterpret_cast<const char*>(u8"\uf0e2")
 #endif
 
+// A greyed out entry of an open combo, with "reason" as its tooltip
+inline void DrawUnavailableComboItem(const char* name, const char* reason = nullptr)
+{
+   ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 1.0f));
+   ImGui::Selectable(name, false, ImGuiSelectableFlags_Disabled);
+   ImGui::PopStyleColor();
+   if (reason && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+   {
+      ImGui::SetTooltip("%s", reason);
+   }
+}
+
 // TODO: apply this everywhere!
 template <typename T, bool Serialize = true>
 bool DrawResetButton(

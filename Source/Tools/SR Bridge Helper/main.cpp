@@ -7,6 +7,7 @@
 #include "../../Core/dlss/DLSS.h"
 #include "../../Core/fsr/FSR.h"
 #include "../../Core/xess/XeSS.h"
+#include "FrameGeneration.h"
 
 #include <iostream>
 #include <memory>
@@ -62,8 +63,12 @@ namespace
    }
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+   if (argc > 1 && std::wstring(argv[1], argv[1] + strlen(argv[1])) == FrameGenerationBridge::HELPER_ARGUMENT)
+   {
+      return FrameGenerationHelper::Run();
+   }
    // Only this reads stdin
    std::ios::sync_with_stdio(false);
    std::cin.tie(nullptr);

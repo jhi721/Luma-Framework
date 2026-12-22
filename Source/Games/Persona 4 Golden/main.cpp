@@ -35,6 +35,8 @@ constexpr uint32_t UBER_VS = 0xA8595F94;
 constexpr uint32_t EFFECT_PS = 0x331C4ACF;
 // "movie_frag": the videos, onto Final's target. Replaced by "Movie_0xD19388B1.ps_5_0.hlsl".
 constexpr uint32_t MOVIE_PS = 0xD19388B1;
+// "ps_prim_2d_sys": scales Final's target, with the UI, onto the swapchain
+constexpr uint32_t SWAPCHAIN_BLIT_PS = 0x73C09769;
 // "clear_p" and "sys_clear_p"
 constexpr uint32_t CLEAR_PS = 0xE622FD8C;
 constexpr uint32_t SYSTEM_CLEAR_PS = 0x71FCFBF8;
@@ -72,6 +74,7 @@ static bool g_mv_disable_jitter = false; // No projection jitter with the upscal
 static bool g_mv_force_jitter = false;   // Projection jitter without an upscaler
 static bool g_mv_alpha_enable = true;    // Alpha blended scene draws write their own motion vectors (or they keep what's behind them)
 static int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
+static bool g_unlock_fps = false;        // Removes the game's frame rate limit (see "UpdateFrameRateLimit")
 static bool g_sr_reactive_enable = true; // FSR's and Luma TAA's masks from the blended scene draws
 static float g_sr_reactive_scale = 2.f;
 static float g_motion_blur_reference_fps = 60.f; // The blur is as long as at this frame rate, at any frame rate
@@ -1272,53 +1275,47 @@ class Persona4Golden final : public Game
          device_data.sr_exposure_texture_value = exposure;
       }
 
-      // FSR and Luma TAA need the camera, DLSS ignores it (FCAM-1, FCAM-2)
-      const SR::ViewProjectionCamera camera = SR::GetViewProjectionCamera(GetRowVectorViewProjection(*gd.camera).GetData(), /*row_vectors*/ true);
-      bool drawn = false;
-      {
-         const SRDrawLock sr = LockSRForDraw(device_data);
-         if (!sr.implementation)
-            return;
-         const SR::SettingsData settings_data = {
-            .output_width = scene_desc.Width,
-            .output_height = scene_desc.Height,
-            .render_width = scene_desc.Width,
-            .render_height = scene_desc.Height,
-            // The scene canvas before Final is fp16 and gamma encoded (1 = paper white), with additive draws above 1
-            .hdr = true,
-            // The motion vectors are UV deltas from the current to the previous position, without jitter
-            .mvs_x_scale = float(scene_desc.Width),
-            .mvs_y_scale = float(scene_desc.Height),
-            .auto_exposure = false,
-            .exposure_texture = true,
-            .render_preset = dlss_render_preset, // PRE-2
-         };
-         sr.implementation->UpdateSettings(sr.instance_data, native_device_context, settings_data);
-         const SR::SuperResolutionImpl::DrawData draw_data = {
-            .reset = device_data.force_reset_sr,
-            .output_recreated = gd.sr_output_recreated,
-            .output_color = device_data.sr_output_color.get(),
-            .source_color = gd.scene_color.get(),
-            .motion_vectors = gd.motion_vectors.texture.get(),
-            .depth_buffer = gd.depth_copy.get(),
-            .exposure = device_data.sr_exposure.get(),
-            .bias_mask = (gd.masks_written ? gd.reactive_mask.texture.get() : nullptr),
-            .transparency_alpha = (gd.masks_written ? gd.transparency_mask.texture.get() : nullptr),
-            .render_width = scene_desc.Width,
-            .render_height = scene_desc.Height,
-            // The jitter as we applied it (pixels, +y down)
-            .jitter_x = gd.jitter[0],
-            .jitter_y = gd.jitter[1],
-            // FSR needs a field of view on every frame
-            .vert_fov = float(camera.vert_fov > 0.0 ? camera.vert_fov : (60.0 * M_PI / 180.0)),
-            .near_plane = (camera.near_plane > 0.0 ? float(camera.near_plane) : SR::SuperResolutionImpl::DrawData{}.near_plane),
-            .far_plane = (camera.near_plane > 0.0 ? float(camera.far_plane) : SR::SuperResolutionImpl::DrawData{}.far_plane),
-         };
-         drawn = sr.implementation->Draw(sr.instance_data, native_device_context, draw_data);
-         // Go back to SMAA until the upscaler is picked again (BK-2, RST-3)
-         device_data.sr_suppressed = !drawn;
-         device_data.has_drawn_sr = drawn;
-      }
+      const SR::SettingsData settings_data = {
+         .output_width = scene_desc.Width,
+         .output_height = scene_desc.Height,
+         .render_width = scene_desc.Width,
+         .render_height = scene_desc.Height,
+         // The scene canvas before Final is fp16 and gamma encoded (1 = paper white), with additive draws above 1
+         .hdr = true,
+         // The motion vectors are UV deltas from the current to the previous position, without jitter
+         .mvs_x_scale = float(scene_desc.Width),
+         .mvs_y_scale = float(scene_desc.Height),
+         .auto_exposure = false,
+         .exposure_texture = true,
+         .render_preset = dlss_render_preset, // PRE-2
+      };
+      const SR::SuperResolutionImpl::DrawData draw_data = {
+         .reset = device_data.force_reset_sr,
+         .output_recreated = gd.sr_output_recreated,
+         .output_color = device_data.sr_output_color.get(),
+         .source_color = gd.scene_color.get(),
+         .motion_vectors = gd.motion_vectors.texture.get(),
+         .depth_buffer = gd.depth_copy.get(),
+         .exposure = device_data.sr_exposure.get(),
+         .bias_mask = (gd.masks_written ? gd.reactive_mask.texture.get() : nullptr),
+         .transparency_alpha = (gd.masks_written ? gd.transparency_mask.texture.get() : nullptr),
+         .render_width = scene_desc.Width,
+         .render_height = scene_desc.Height,
+         // The jitter as we applied it (pixels, +y down)
+         .jitter_x = gd.jitter[0],
+         .jitter_y = gd.jitter[1],
+         // FSR needs a field of view on every frame, also without a camera
+         .vert_fov = float(60.0 * M_PI / 180.0),
+         // FSR, Luma TAA and frame generation need the camera, DLSS ignores it (FCAM-1, FCAM-2)
+         .camera = SR::Camera::FromViewProjection(GetRowVectorViewProjection(*gd.camera).GetData(), /*row_vectors*/ true),
+      };
+      const SRDrawResult result = DrawSR(native_device_context, device_data, settings_data, draw_data);
+      if (result == SRDrawResult::SKIPPED)
+         return;
+      const bool drawn = result != SRDrawResult::FAILED;
+      // Go back to SMAA until the upscaler is picked again (BK-2, RST-3)
+      device_data.sr_suppressed = !drawn;
+      device_data.has_drawn_sr = drawn;
       if (!drawn)
          return;
       gd.sr_output_recreated = false;
@@ -1451,6 +1448,25 @@ class Persona4Golden final : public Game
       return gd->feedback_delta.rtv.get();
    }
 
+#if DEVELOPMENT
+   // The game's limiter spins on "jl" until the frame's time is over. Without that jump it goes on at once. The game's speed follows the
+   // frame time. We compare the bytes every time, so another build of the exe is left alone, and a reloaded add-on can undo its patch.
+   static void UpdateFrameRateLimit()
+   {
+      constexpr uintptr_t LIMITER_RVA = 0x4D2A2B;
+      constexpr std::array<uint8_t, 5> LIMITED = {0x48, 0x3B, 0xC3, 0x7C, 0xF5};   // cmp rax, rbx; jl -11
+      constexpr std::array<uint8_t, 5> UNLIMITED = {0x48, 0x3B, 0xC3, 0x90, 0x90}; // cmp rax, rbx; nop; nop
+      constexpr size_t JUMP_OFFSET = 3;
+      auto* const limiter = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr)) + LIMITER_RVA;
+      const auto& current = (g_unlock_fps ? LIMITED : UNLIMITED);
+      const auto& wanted = (g_unlock_fps ? UNLIMITED : LIMITED);
+      if (std::memcmp(limiter, current.data(), current.size()) == 0)
+      {
+         System::PatchMemory(limiter + JUMP_OFFSET, wanted.data() + JUMP_OFFSET, wanted.size() - JUMP_OFFSET);
+      }
+   }
+#endif
+
 public:
    void OnInit(bool async) override
    {
@@ -1500,7 +1516,7 @@ public:
 
 #if DEVELOPMENT
       // For the MCP "luma_dev_values" tool
-      Mcp::RegisterToggles({{"hide_ui", &g_hide_ui}, {"motion_blur", &g_motion_blur}, {"motion_blur_fix", &g_motion_blur_fix}, {"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"sr_reactive_enable", &g_sr_reactive_enable}, {"smaa_predication", &g_smaa_predication}, {"mv_enable", &g_mv_enable}, {"mv_disable_jitter", &g_mv_disable_jitter}, {"mv_force_jitter", &g_mv_force_jitter}, { "mv_alpha_enable",
+      Mcp::RegisterToggles({{"hide_ui", &g_hide_ui}, {"unlock_fps", &g_unlock_fps}, {"motion_blur", &g_motion_blur}, {"motion_blur_fix", &g_motion_blur_fix}, {"smaa_enable", &g_smaa_enable}, {"smaa_t2x", &g_smaa_t2x}, {"sr_reactive_enable", &g_sr_reactive_enable}, {"smaa_predication", &g_smaa_predication}, {"mv_enable", &g_mv_enable}, {"mv_disable_jitter", &g_mv_disable_jitter}, {"mv_force_jitter", &g_mv_force_jitter}, { "mv_alpha_enable",
                                &g_mv_alpha_enable }});
       Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"smaa_pred_tolerance", &g_smaa_pred_tolerance, 0.002f, 0.2f}, {"motion_blur_reference_fps", &g_motion_blur_reference_fps, 15.f, 240.f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}});
       Mcp::RegisterInts({{"mv_debug_view",
@@ -1616,7 +1632,22 @@ public:
       // We keep the game's full screen color layer right after Final (UIV-HUI-2), which is a "sprite_f" draw too. It's depth tested (LESS)
       // and added to or subtracted from the target (SRC_ALPHA / ONE), while the UI's additive sprites have the depth function ALWAYS, and
       // its depth tested ones alpha blend.
-      if (g_hide_ui && pixel_shader_hash != FINAL_PS && pixel_shader_hash != MOVIE_PS && pixel_shader_hash != CLEAR_PS && pixel_shader_hash != SYSTEM_CLEAR_PS && cmd_list_data.is_primary &&
+      if (pixel_shader_hash == SWAPCHAIN_BLIT_PS && can_draw && cmd_list_data.is_primary && IsFrameGenerationOn(device_data))
+      {
+         com_ptr<ID3D11ShaderResourceView> canvas_srv;
+         native_device_context->PSGetShaderResources(0, 1, &canvas_srv);
+         com_ptr<ID3D11Resource> canvas;
+         if (canvas_srv)
+         {
+            canvas_srv->GetResource(&canvas);
+         }
+         if (canvas && gd.IsFinalTarget(canvas.get()))
+         {
+            ReplayFinalBlit(native_device_context, device_data, *original_draw_dispatch_func);
+         }
+      }
+      const bool marks_ui_start = cmd_list_data.is_primary && device_data.has_drawn_main_post_processing && WantsUIStart(device_data);
+      if ((g_hide_ui || marks_ui_start) && pixel_shader_hash != FINAL_PS && pixel_shader_hash != MOVIE_PS && pixel_shader_hash != CLEAR_PS && pixel_shader_hash != SYSTEM_CLEAR_PS && cmd_list_data.is_primary &&
           (stages & reshade::api::shader_stage::pixel) == reshade::api::shader_stage::pixel)
       {
          com_ptr<ID3D11RenderTargetView> rtv;
@@ -1642,10 +1673,17 @@ public:
          };
          if (target && gd.IsFinalTarget(target.get()) && !is_color_layer())
          {
+            if (marks_ui_start)
+            {
+               MarkUIStart(native_device_context, device_data, rtv.get());
+            }
+            if (g_hide_ui)
+            {
 #if DEVELOPMENT
-            gd.mv_stats.ui_hidden_draws++;
+               gd.mv_stats.ui_hidden_draws++;
 #endif
-            return DrawOrDispatchOverrideType::Skip;
+               return DrawOrDispatchOverrideType::Skip;
+            }
          }
       }
 
@@ -1776,7 +1814,18 @@ public:
                native_device_context->PSGetShaderResources(1, UINT(std::size(game_srvs)), &game_srvs[0]);
                ID3D11ShaderResourceView* const srvs[] = {gd.feedback_delta.srv.get(), gd.vanilla_canvas.srv.get(), scene_copy_srv};
                native_device_context->PSSetShaderResources(1, UINT(std::size(srvs)), srvs);
+               // Otherwise the last frame's UI would show through in the scene, even in the one without the UI
+               ID3D11ShaderResourceView* const hudless_srv = GetLastHudlessCanvas(device_data);
+               if (hudless_srv)
+               {
+                  native_device_context->PSSetShaderResources(0, 1, &hudless_srv);
+               }
                (*original_draw_dispatch_func)();
+               if (hudless_srv)
+               {
+                  ID3D11ShaderResourceView* const game_srv = srv.get();
+                  native_device_context->PSSetShaderResources(0, 1, &game_srv);
+               }
                ID3D11ShaderResourceView* const restored_srvs[] = {game_srvs[0].get(), game_srvs[1].get(), game_srvs[2].get()};
                native_device_context->PSSetShaderResources(1, UINT(std::size(restored_srvs)), restored_srvs);
 #if DEVELOPMENT
@@ -1794,6 +1843,7 @@ public:
       auto& gd = GetGameDeviceData(device_data);
 #if DEVELOPMENT
       gd.last_mv_stats = std::exchange(gd.mv_stats, {});
+      UpdateFrameRateLimit();
 #endif
       // Smoothed over ~10 frames, clamped against hitches and loading
       const auto now = std::chrono::steady_clock::now();
@@ -1992,6 +2042,13 @@ public:
       ImGui::EndDisabled();
 
 #if DEVELOPMENT
+      ImGui::SeparatorText("Frame Rate");
+      ImGui::Checkbox("Unlock FPS", &g_unlock_fps);
+      if (ImGui::IsItemHovered())
+      {
+         ImGui::SetTooltip("Removes the game's frame rate limit (120 FPS at most). V-Sync still limits it. Some game logic may run too fast at very high\nframe rates. Not saved.");
+      }
+
       ImGui::SeparatorText("Motion Vectors (DLSS/FSR/XeSS/Luma TAA)");
       ImGui::Checkbox("MV Enable", &g_mv_enable);
       if (ImGui::IsItemHovered())
@@ -2018,7 +2075,7 @@ public:
       ImGui::PushTextWrapPos(0.f);
       ImGui::Text(
          "Luma for \"Persona 4 Golden\" is developed by DristoforColumb and is open source and free.\n"
-         "It adds HDR, DLAA, FSR 3/4 or XeSS native anti-aliasing or Luma TAA, and replaces the game's FXAA with SMAA (with T2x), plus 16x anisotropic filtering.\n"
+         "It adds HDR, DLAA, FSR 3/4 or XeSS native anti-aliasing or Luma TAA, and replaces the game's FXAA with SMAA (with T2x), plus 16x anisotropic filtering and frame generation (FSR, DLSS or XeSS).\n"
          "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
          "Thanks to the Luma team and contributors.\n"
          "If you enjoy it, consider donating.");

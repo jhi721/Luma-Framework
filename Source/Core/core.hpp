@@ -166,8 +166,19 @@ using NativeCommandList = ID3D11DeviceContext;
 #ifndef ENABLE_MINHOOK
 #define ENABLE_MINHOOK 0
 #endif // ENABLE_MINHOOK
-// NVIDIA Reflex injected at present (see "includes/reflex.h"). Needs NVAPI and MinHook; a game can define it to 0 to leave latency
-// to the game.
+// Frame generation: see "fg/FrameGeneration.h", "fg/FrameGenerationD3D11.h" for D3D11 games, and "fg/FrameGenerationBridge.h" for 32-bit ones, which need the SR bridge's helper.
+// It needs MinHook and the inputs of a super resolution. It's defined by the project's "UseLumaFrameGeneration".
+#ifndef ENABLE_FRAME_GENERATION
+#define ENABLE_FRAME_GENERATION 0
+#elif ENABLE_FRAME_GENERATION && !ENABLE_MINHOOK
+#error "UseLumaFrameGeneration" needs MinHook
+#elif ENABLE_FRAME_GENERATION && !ENABLE_SR
+#error "UseLumaFrameGeneration" needs a super resolution (e.g. "UseLumaFSR"), whose inputs it takes
+#elif ENABLE_FRAME_GENERATION && !defined(_WIN64) && !ENABLE_SR_BRIDGE
+#error "UseLumaFrameGeneration" needs "UseLumaSRBridge" in 32-bit games
+#endif // ENABLE_FRAME_GENERATION
+// NVIDIA Reflex injected at present (see "includes/reflex.h"), and Luma's own latency reduction on other graphics cards (see "includes/present_pacer.h").
+// Needs NVAPI and MinHook; a game can define it to 0 to leave latency to the game.
 #if !ENABLE_NVAPI || !ENABLE_MINHOOK
 #undef ENABLE_REFLEX
 #define ENABLE_REFLEX 0
@@ -200,9 +211,9 @@ using NativeCommandList = ID3D11DeviceContext;
 #ifndef ENABLE_DYNAMIC_SHADER_REGISTRATION
 #define ENABLE_DYNAMIC_SHADER_REGISTRATION 0
 #endif // ENABLE_DYNAMIC_SHADER_REGISTRATION
-// The in-process D3D12 upscaler (ENABLE_D3D12_SR) creates a D3D12 device next to the game's D3D11 one, which ReShade
-// reports too: it's ignored, not asserted on
-#if ENABLE_D3D12_SR && !defined(CHECK_GRAPHICS_API_COMPATIBILITY)
+// The in-process D3D12 upscaler (ENABLE_D3D12_SR) and frame generation create a D3D12 device next to the game's D3D11 one, which
+// ReShade reports too: it's ignored, not asserted on
+#if (ENABLE_D3D12_SR || (ENABLE_FRAME_GENERATION && !DX12)) && !defined(CHECK_GRAPHICS_API_COMPATIBILITY)
 #define CHECK_GRAPHICS_API_COMPATIBILITY 1
 #endif
 #ifndef CHECK_GRAPHICS_API_COMPATIBILITY
@@ -277,8 +288,21 @@ using NativeCommandList = ID3D11DeviceContext;
 #include "sr_bridge/SRBridge.h"     // see "ENABLE_SR_BRIDGE"
 #include "sr_bridge/D3D12SRLocal.h" // see "ENABLE_D3D12_SR"
 #include "includes/reflex.h"        // see "ENABLE_REFLEX"
+#include "includes/present_pacer.h" // see "ENABLE_REFLEX"
 #if ENABLE_MINHOOK
 #include "includes/minhook.h"
+#endif
+#if ENABLE_FRAME_GENERATION
+#ifdef _WIN64
+#include "fg/FrameGenerationDlss.h"
+#include "fg/FrameGenerationFsr.h"
+#include "fg/FrameGenerationXess.h"
+#else
+#include "fg/FrameGenerationBridge.h"
+#endif
+#if DX11
+#include "fg/FrameGenerationD3D11.h"
+#endif
 #endif
 #include "includes/d3d12_pso_capture.h" // see "DX12" and "ENABLE_MINHOOK"
 
@@ -569,7 +593,31 @@ namespace
 #endif
    bool use_os_reference_white_level = true;
 #if ENABLE_REFLEX
-   Reflex::Mode reflex_mode = Reflex::Mode::On;
+   Reflex::Mode reflex_mode = Reflex::Mode::On; // Also turns "PresentPacer" on and off
+#if DEVELOPMENT
+   bool force_present_pacer = false; // Instead of Reflex on NVIDIA, to compare
+#endif
+#endif
+#if ENABLE_FRAME_GENERATION
+   // The user's setting. Switches live, see "ReplaceFrameGenerator()".
+   FrameGeneration::Type frame_generation_type = FrameGeneration::Type::Off;
+   // The one "FrameGeneration::state.generator" is made for, also if that failed. Follows the setting.
+   std::atomic<FrameGeneration::Type> frame_generation_started_type = FrameGeneration::Type::Off;
+   // The user's settings for generators that can do more than double (see "FrameGeneration::Limits"), as in "FrameGeneration::PresentDesc". Both switch live.
+   int frame_generation_multiplier = 2;
+   int frame_generation_target_fps = 0;
+   bool frame_generation_limit_fps = true; // To just below the display's refresh rate, or Dynamic's target
+#if DEVELOPMENT
+   bool frame_generation_async_compute = true; // FSR's, off to compare
+   int frame_generation_fps_limit = -1;        // Instead of Luma's: 0 none, -1 Luma's
+#else
+   constexpr bool frame_generation_async_compute = true;
+#endif
+   constexpr int FRAME_GENERATION_MAX_TARGET_FPS = 500;
+#if DEVELOPMENT
+   bool frame_generation_paused = false; // As if the game called "PauseFrameGeneration()" in every frame
+   int frame_generation_debug_flags = 0; // "FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_*", from the dev MCP
+#endif
 #endif
 
 #if ENABLE_SR
@@ -1037,6 +1085,12 @@ namespace
    // Reset when the swapchain is destroyed, not resized
    reshade::api::format last_swapchain_vanilla_format = reshade::api::format::unknown;
    reshade::api::format last_swapchain_seen_format = reshade::api::format::unknown;
+#if DX12
+   // Whether the game asked for the waitable object, and so waits on it itself. The first one is from the last "OnCreateSwapchain()". That can be a resize, whose flags can be Luma's,
+   // so "OnInitSwapchain()" only takes it over for a new swapchain (a resize can't change it anyway).
+   bool last_requested_waitable_object = false;
+   bool game_owns_waitable_object = false;
+#endif
 #if GAME_FF7_REMAKE
    thread_local reshade::api::format last_swapchain_format = reshade::api::format::r10g10b10a2_unorm;
 #endif
@@ -4024,6 +4078,161 @@ namespace
    }
 #endif
 
+#if ENABLE_FRAME_GENERATION
+   const char* GetFrameGenerationName(FrameGeneration::Type type)
+   {
+      switch (type)
+      {
+      case FrameGeneration::Type::FSR:
+         return "FSR";
+      case FrameGeneration::Type::DLSS:
+         return "DLSS";
+      case FrameGeneration::Type::XeSS:
+         return "XeSS";
+      default:
+         return "Off";
+      }
+   }
+
+   std::unique_ptr<FrameGeneration::Generator> MakeFrameGenerator()
+   {
+#ifdef _WIN64
+      switch (frame_generation_started_type)
+      {
+      case FrameGeneration::Type::FSR:
+         return std::make_unique<FrameGeneration::FsrGenerator>();
+      case FrameGeneration::Type::DLSS:
+         return std::make_unique<FrameGeneration::DlssGenerator>();
+      case FrameGeneration::Type::XeSS:
+         return std::make_unique<FrameGeneration::XessGenerator>();
+      default:
+         return nullptr;
+      }
+#else
+      if (frame_generation_started_type == FrameGeneration::Type::Off)
+      {
+         return nullptr;
+      }
+      return std::make_unique<FrameGeneration::BridgeGenerator>(frame_generation_started_type);
+#endif
+   }
+
+   // Luma's swapchain between ReShade's wrapper and what shows the frames, null without one. Under "FrameGeneration::state.mutex".
+   IDXGISwapChain* GetFrameGenerationShell()
+   {
+#if DX12
+      return FrameGeneration::state.swapchain;
+#else
+      return FrameGeneration::D3D11Swapchain::current; // "FrameGeneration::state.swapchain" is the D3D12 one below it
+#endif
+   }
+
+   // Fills "FrameGenerationData::unavailable_reasons". Whether a GPU generation is supported is only known by the vendor's runtime.
+   void CheckFrameGenerationRuntimes(NativeDevice* native_device, const DeviceData& device_data, const char** unavailable_reasons)
+   {
+      const std::filesystem::path directory = System::GetModulePath().parent_path();
+#if DX12
+      com_ptr<IDXGIFactory4> factory;
+      com_ptr<IDXGIAdapter> adapter;
+      DXGI_ADAPTER_DESC adapter_desc = {};
+      const bool has_adapter = SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->EnumAdapterByLuid(native_device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) && SUCCEEDED(adapter->GetDesc(&adapter_desc));
+      const uint32_t vendor_id = (has_adapter ? adapter_desc.VendorId : 0);
+#else
+      const uint32_t vendor_id = device_data.adapter_vendor_id;
+#endif
+#ifdef _WIN64
+      unavailable_reasons[size_t(FrameGeneration::Type::FSR)] = FrameGeneration::FsrGenerator::GetUnavailableReason(directory);
+      unavailable_reasons[size_t(FrameGeneration::Type::DLSS)] = FrameGeneration::DlssGenerator::GetUnavailableReason(directory, vendor_id);
+      unavailable_reasons[size_t(FrameGeneration::Type::XeSS)] = FrameGeneration::XessGenerator::GetUnavailableReason(directory);
+#else
+      for (const FrameGeneration::Type type : {FrameGeneration::Type::FSR, FrameGeneration::Type::DLSS, FrameGeneration::Type::XeSS})
+      {
+         unavailable_reasons[size_t(type)] = FrameGeneration::BridgeGenerator::GetUnavailableReason(directory, type, vendor_id);
+      }
+#endif
+   }
+
+   // Why no frames are generated, null while they are. In the present only (the overlay, the dev MCP), under "FrameGeneration::state.mutex".
+   const char* GetFrameGenerationProblem(const DeviceData& device_data)
+   {
+      const auto& frame_generation = device_data.frame_generation;
+      if (frame_generation_type == FrameGeneration::Type::Off)
+      {
+         return "The setting is off";
+      }
+      if (const char* const unavailable_reason = frame_generation.unavailable_reasons[size_t(frame_generation_type)])
+      {
+         return unavailable_reason;
+      }
+      if (frame_generation.start_failure)
+      {
+         return frame_generation.start_failure;
+      }
+      if (frame_generation_type != frame_generation_started_type)
+      {
+         return frame_generation.can_replace ? "It's being started" : "The game has to be restarted for it";
+      }
+      if (!frame_generation.swapchain)
+      {
+         return FrameGeneration::state.failure ? FrameGeneration::state.failure : "The game's swapchain wasn't made for it";
+      }
+      return frame_generation.not_generating_reason;
+   }
+
+   // For the overlay and the dev MCP
+   struct FrameGenerationStatus
+   {
+      FrameGeneration::Type started_type = FrameGeneration::Type::Off;
+      bool has_generator = false;    // Else "started_type" couldn't start, and the last three are the defaults
+      const char* problem = nullptr; // See "GetFrameGenerationProblem()"
+      const char* failure = nullptr; // Why no generator could start, null if one did
+      std::string version;
+      FrameGeneration::Limits limits;
+      FrameGeneration::Stats stats;
+   };
+
+   // In the present only
+   FrameGenerationStatus GetFrameGenerationStatus(const DeviceData& device_data)
+   {
+      const char* const start_failure = device_data.frame_generation.start_failure;
+      const std::lock_guard lock(FrameGeneration::state.mutex);
+      FrameGenerationStatus status = {
+         .started_type = frame_generation_started_type,
+         .problem = GetFrameGenerationProblem(device_data),
+         .failure = (start_failure ? start_failure : FrameGeneration::state.failure),
+      };
+      if (const FrameGeneration::Generator* const generator = FrameGeneration::state.generator.get())
+      {
+         status.has_generator = true;
+         status.version = generator->GetVersion();
+         status.limits = generator->GetLimits();
+         status.stats = generator->GetStats();
+      }
+      return status;
+   }
+
+   // Whether it's the generator's proxy, also with another one selected (see "IsFrameGenerationOn()")
+   bool IsFrameGenerationSwapchain(const DeviceData& device_data, const reshade::api::swapchain* swapchain)
+   {
+      return device_data.frame_generation.swapchain == reinterpret_cast<const IDXGISwapChain*>(swapchain->get_native());
+   }
+
+#if DX11
+   // Once the shell was made or resized, or got another generator. Other swapchains stay as they are.
+   void UpdateFrameGenerationSwapchain(DeviceData& device_data, const IDXGISwapChain* native_swapchain)
+   {
+      const std::lock_guard lock(FrameGeneration::state.mutex);
+      if (GetFrameGenerationShell() != native_swapchain)
+      {
+         return;
+      }
+      const FrameGeneration::Generator* const generator = FrameGeneration::state.generator.get();
+      device_data.frame_generation.owns_latency = generator && generator->OwnsLatency();
+      device_data.frame_generation.swapchain = (generator ? native_swapchain : nullptr);
+   }
+#endif
+#endif // ENABLE_FRAME_GENERATION
+
    void OnInitDevice(reshade::api::device* device)
    {
       // Always skip this one, don't use "SKIP_UNSUPPORTED_DEVICE_API", some games create devices of other graphics API without actually doing anything with them (e.g. Deus Ex HR)
@@ -4177,7 +4386,7 @@ namespace
 
       // Lot of games are not setting this by them self,
       // so it defaults to 3 which introduces significant input latency.
-      // We should possibly link this to the "DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT" flag.
+      // It doesn't work for swapchains with "DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT", so Luma doesn't add that one here (see "OnCreateSwapchain()").
       HRESULT hr2 = native_dxgi_device->SetMaximumFrameLatency(1);
       assert(SUCCEEDED(hr2));
 #endif // DX11
@@ -4244,6 +4453,40 @@ namespace
 #endif // ENABLE_SR
 
       game->OnInitDevice(native_device, device_data);
+
+#if ENABLE_FRAME_GENERATION
+      // Before the game makes its swapchain
+      {
+         auto& frame_generation = device_data.frame_generation;
+         CheckFrameGenerationRuntimes(native_device, device_data, frame_generation.unavailable_reasons);
+         const FrameGeneration::Type wanted_type = []
+         {
+            const std::shared_lock lock_reshade(s_mutex_reshade);
+            return frame_generation_type;
+         }();
+         const std::lock_guard lock(FrameGeneration::state.mutex);
+         if (!FrameGeneration::state.swapchain)
+         {
+            // Also with the setting off, so it can be turned on later
+            constexpr size_t FIRST_TYPE = size_t(FrameGeneration::Type::Off) + 1;
+            const bool any_available = std::ranges::contains(std::span(frame_generation.unavailable_reasons).subspan(FIRST_TYPE), nullptr);
+            FrameGeneration::state.make_generator = &MakeFrameGenerator;
+#if DX11
+            FrameGeneration::state.create_d3d11_swapchain = &FrameGeneration::D3D11Swapchain::Create;
+#endif
+            if (any_available && !FrameGeneration::SwapchainHook::Install())
+            {
+               frame_generation.start_failure = "The creation of the swapchain couldn't be hooked";
+            }
+            const char* const unavailable_reason = frame_generation.unavailable_reasons[size_t(wanted_type)];
+            frame_generation_started_type = (unavailable_reason ? FrameGeneration::Type::Off : wanted_type);
+            if (unavailable_reason)
+            {
+               FrameGeneration::Log(reshade::log::level::error, "%s frame generation is off: %s", GetFrameGenerationName(wanted_type), unavailable_reason);
+            }
+         }
+      }
+#endif
 
 #if DX12
       device_data.applied_samplers_upgrade = GetSamplersUpgradeState(device_data);
@@ -4386,6 +4629,7 @@ namespace
       game->OnDestroyDeviceData(device_data);
 
 #if ENABLE_REFLEX
+      device_data.present_pacer.Stop();
       if (!Reflex::OnDestroyDevice(&device_data.reflex))
       {
          reshade::log::message(reshade::log::level::warning, "[Reflex] Another module hooked NvAPI_D3D_Sleep over Luma's hook, so it stays and the addon stays loaded");
@@ -4628,12 +4872,27 @@ namespace
 #if DEVELOPMENT
          removed_all &= D3D12CommandSignatures::Remove();
 #endif
+#if ENABLE_FRAME_GENERATION
+         removed_all &= FrameGeneration::SwapchainHook::Uninstall(); // The generator went with its swapchain
+#endif
          if (!removed_all)
          {
-            reshade::log::message(reshade::log::level::warning, "[D3D12 hooks] Another module hooked over one of Luma's device proxy hooks, so it stays and the addon stays loaded");
+            reshade::log::message(reshade::log::level::warning, "[D3D12 hooks] Another module hooked over one of Luma's D3D12 or DXGI hooks, so it stays and the addon stays loaded");
          }
       }
 #endif
+#endif
+#if ENABLE_FRAME_GENERATION && DX11
+      // Not with any device: AMD's driver makes and destroys one of its own under FSR
+      const bool last_device = []
+      {
+         const std::shared_lock lock(s_mutex_device);
+         return global_devices_data.empty();
+      }();
+      if (last_device && !FrameGeneration::SwapchainHook::Uninstall())
+      {
+         FrameGeneration::Log(reshade::log::level::warning, "Another module hooked over Luma's DXGI hooks, so they stay and the addon stays loaded");
+      }
 #endif
       device_data.destroyed = true;
       device->destroy_private_data<DeviceData>();
@@ -4687,6 +4946,9 @@ namespace
 
       // There's only one swapchain so it's fine if this is global ("OnInitSwapchain()" will always be called later anyway)
       bool changed = false;
+#if DX12
+      last_requested_waitable_object = (desc.present_flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0;
+#endif
       // Some games (Yakuza Kiwami) resize the swapchain with the format its description reports, which is the one we upgraded it to
       // (or the proxies' fp16): they still render for their vanilla one
       if (desc.back_buffer.texture.format == last_swapchain_seen_format && last_swapchain_seen_format != last_swapchain_vanilla_format)
@@ -4722,9 +4984,16 @@ namespace
          if ((swapchain_format_upgrade_type == TextureFormatUpgradesType::AllowedEnabled && swapchain_upgrade_type > SwapchainUpgradeType::None) || (desc.back_buffer.texture.format != reshade::api::format::r8g8b8a8_unorm_srgb && desc.back_buffer.texture.format != reshade::api::format::b8g8r8a8_unorm_srgb)) // sRGB formats don't support flip modes
          {
             desc.present_mode = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-#if !GRAPHICS_ANALYZER // TODO: investigate "DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT", and anyway make it optional as it lowers lag at the cost of not quequing up frames
+#if DX12 && !GRAPHICS_ANALYZER
+            // Limits the frame queue to 1, but only as "OnFinishPresent()" waits on it: without a wait it makes the latency with VSync worse. D3D11 has the device's
+            // "SetMaximumFrameLatency()" instead, which this flag would turn off.
             // Only works in "DXGI_SWAP_EFFECT_FLIP_DISCARD" mode and non FSE mode (and given we can't change it live when FSE is toggled, we only allow it if FSE is prevented by the game)
-            if (prevent_fullscreen_state)
+            bool add_waitable_object = prevent_fullscreen_state;
+#if ENABLE_FRAME_GENERATION
+            // The frame generators limit the frame queue themselves unless the game asks for the object
+            add_waitable_object &= frame_generation_started_type == FrameGeneration::Type::Off;
+#endif
+            if (add_waitable_object)
             {
                desc.present_flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
             }
@@ -4763,13 +5032,17 @@ namespace
          ASSERT_ONCE(desc.back_buffer.texture.format == reshade::api::format::r10g10b10a2_unorm || desc.back_buffer.texture.format == reshade::api::format::r8g8b8a8_unorm || desc.back_buffer.texture.format == reshade::api::format::r8g8b8a8_unorm_srgb || desc.back_buffer.texture.format == reshade::api::format::b8g8r8a8_unorm || desc.back_buffer.texture.format == reshade::api::format::b8g8r8a8_unorm_srgb || desc.back_buffer.texture.format == reshade::api::format::r16g16b16a16_float); // Just a bunch of formats we encountered and we are sure we can upgrade (or that have already been upgraded)
          // DXGI_FORMAT_R16G16B16A16_FLOAT will automatically pick DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 on first creation.
          // With "ENABLE_SWAPCHAIN_PROXY" scRGB games on HDR displays still see fp16, but through a proxy, the real buffer is HDR10.
-         // On SDR displays the real buffer stays scRGB and DWM encodes it, as our sRGB encode into 10 bit looked washed out there.
+         // On SDR displays the real buffer stays scRGB and DWM encodes it. With frame generation it's proxied too, into 10 bit sRGB, as DLSS and XeSS take no fp16 and the generator
+         // can only be replaced behind the proxies (we measured the same DWM output for both).
          bool proxy_scrgb = false;
 #if ENABLE_SWAPCHAIN_PROXY
          if (swapchain_upgrade_type == SwapchainUpgradeType::scRGB)
          {
             bool hdr_supported_window_display = false;
             Display::IsHDRSupportedAndEnabled((HWND)hwnd, hdr_supported_window_display, proxy_scrgb);
+#if ENABLE_FRAME_GENERATION
+            proxy_scrgb |= FrameGeneration::SwapchainHook::create_swapchain.target != nullptr;
+#endif
          }
 #endif
          desc.back_buffer.texture.format = (swapchain_upgrade_type == SwapchainUpgradeType::scRGB && !proxy_scrgb) ? reshade::api::format::r16g16b16a16_float : reshade::api::format::r10g10b10a2_unorm;
@@ -4836,11 +5109,16 @@ namespace
 
       IDXGISwapChain* native_swapchain = (IDXGISwapChain*)(swapchain->get_native());
 #if ENABLE_SWAPCHAIN_PROXY
-      // Before the game gets the back buffer. "OnCreateSwapchain()" only made the real buffer HDR10 for HDR displays.
+      // Before the game gets the back buffer. "OnCreateSwapchain()" only made the real buffer 10 bit where it has to be proxied.
       DXGI_SWAP_CHAIN_DESC native_swapchain_desc = {};
       native_swapchain->GetDesc(&native_swapchain_desc);
       const bool proxy_swapchain = IsSwapchainProxyEnabled() && native_swapchain_desc.BufferDesc.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
-      const bool swapchain_proxied = proxy_swapchain && SwapchainProxy::Register(native_swapchain);
+      bool keep_proxies = false;
+#if ENABLE_FRAME_GENERATION
+      // The game goes on drawing into them
+      keep_proxies = swapchain->get_device()->get_private_data<DeviceData>()->frame_generation.replacing && SwapchainProxy::Find(native_swapchain);
+#endif
+      const bool swapchain_proxied = proxy_swapchain && (keep_proxies || SwapchainProxy::Register(native_swapchain));
       if (proxy_swapchain && !swapchain_proxied)
       {
          reshade::log::message(reshade::log::level::error, "Failed to hook the swapchain, HDR will look wrong (the game is writing scRGB into a 10 bit buffer)");
@@ -4968,7 +5246,34 @@ namespace
          native_device->CreateRenderTargetView(device_data.ui_texture.get(), nullptr, &device_data.ui_texture_rtv);
          native_device->CreateShaderResourceView(device_data.ui_texture.get(), nullptr, &device_data.ui_texture_srv);
       }
+#if ENABLE_FRAME_GENERATION
+      UpdateFrameGenerationSwapchain(device_data, native_swapchain);
+#endif
 #else
+#if ENABLE_FRAME_GENERATION
+      const bool generates_frames = [&]
+      {
+         const std::lock_guard lock(FrameGeneration::state.mutex);
+         if (!FrameGeneration::state.generator || FrameGeneration::state.swapchain != native_swapchain)
+         {
+            return false;
+         }
+         device_data.frame_generation.owns_latency = FrameGeneration::state.generator->OwnsLatency();
+         return true;
+      }();
+      if (generates_frames)
+      {
+         auto& frame_generation = device_data.frame_generation;
+         const D3D12_RESOURCE_DESC back_buffer_desc = game_back_buffers[0]->GetDesc();
+         {
+            const std::unique_lock lock(frame_generation.mutex);
+            // The composition then takes the same path as for the back buffer
+            frame_generation.scene_desc = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = back_buffer_desc.Width, .Height = back_buffer_desc.Height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = back_buffer_desc.Format, .SampleDesc = {.Count = 1}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | (back_buffer_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)};
+         }
+         frame_generation.swapchain = native_swapchain;
+         FrameGeneration::Log(reshade::log::level::info, "The swapchain is the generator's proxy");
+      }
+#endif
       reshade::log::message(reshade::log::level::info, std::format("Initialized the D3D12 swapchain ({}x{}, {} back buffers{})", device_data.output_resolution.x, device_data.output_resolution.y, back_buffer_count, resize ? ", resized" : "").c_str());
 #endif
 
@@ -4976,6 +5281,31 @@ namespace
       // The cast pointer is actually the same, we are just making sure the type is right.
       hr = native_swapchain->QueryInterface(&native_swapchain3);
       ASSERT_ONCE(SUCCEEDED(hr)); // This is required by LUMA, but all systems should have this swapchain by now
+
+#if DX12
+      if (!resize)
+      {
+         game_owns_waitable_object = last_requested_waitable_object;
+      }
+      if (native_swapchain3 != nullptr && !game_owns_waitable_object && (swapchain_desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0)
+      {
+#if ENABLE_FRAME_GENERATION
+         const std::lock_guard lock(FrameGeneration::state.mutex);
+         if (FrameGeneration::state.swapchain == native_swapchain)
+         {
+            // The generators limit the frame queue themselves, and the flag can be theirs
+            if (!FrameGeneration::state.generator)
+            {
+               swapchain_data.frame_latency_waitable_object = FrameGeneration::state.swapchain->GetLumaFrameLatencyWaitableObject();
+            }
+         }
+         else
+#endif
+         {
+            swapchain_data.frame_latency_waitable_object = native_swapchain3->GetFrameLatencyWaitableObject();
+         }
+      }
+#endif
 
       // This is basically where we verify and update the user display settings
       if (native_swapchain3 != nullptr)
@@ -5158,9 +5488,50 @@ namespace
       DeviceData& device_data = *device->get_private_data<DeviceData>();
       ASSERT_ONCE(&device_data != nullptr); // Hacky nullptr check (should ever be able to happen)
       SwapchainData& swapchain_data = *swapchain->get_private_data<SwapchainData>();
+#if ENABLE_FRAME_GENERATION
+#if DX11
+      if (GetFrameGenerationShell() == reinterpret_cast<IDXGISwapChain*>(swapchain->get_native())) // Also without a generator
+      {
+         device_data.frame_generation.ReleaseTextures();
+      }
+#endif
+      // First: it waits for the GPU, and the generator holds the real buffers and the HUD-less image
+      if (auto& frame_generation = device_data.frame_generation; IsFrameGenerationSwapchain(device_data, swapchain))
+      {
+         frame_generation.swapchain = nullptr;
+         frame_generation.owns_latency = false;
+         frame_generation.released = false;
+         {
+            const std::lock_guard lock(FrameGeneration::state.mutex);
+            FrameGeneration::state.generator->ReleaseFrameResources();
+         }
+#if DX12
+         const std::unique_lock lock(frame_generation.mutex);
+         for (auto* const textures : {&frame_generation.scenes, &frame_generation.hudless})
+         {
+            for (com_ptr<ID3D12Resource>& texture : *textures)
+            {
+               // The passes at present may still read or write it
+               for (DeviceData::NativePassD3D12* pass : {static_cast<DeviceData::NativePassD3D12*>(&device_data.display_composition), &device_data.swapchain_encode})
+               {
+                  const std::unique_lock lock_pass(pass->mutex);
+                  D3D12Passes::Retire(&pass->passes, texture.get());
+               }
+               texture.reset();
+            }
+         }
+         frame_generation.scene_desc = {};
+#endif
+      }
+#endif
 #if ENABLE_SWAPCHAIN_PROXY
       // Also when resizing: the real buffer can't have views left, "Register()" recreates the proxy at the new size
-      SwapchainProxy::Unregister((IDXGISwapChain*)(swapchain->get_native()));
+#if ENABLE_FRAME_GENERATION
+      if (!device_data.frame_generation.replacing)
+#endif
+      {
+         SwapchainProxy::Unregister((IDXGISwapChain*)(swapchain->get_native()));
+      }
 #endif
       // Only a resize keeps the formats of the swapchain (see "OnCreateSwapchain()")
       if (!resize)
@@ -9275,17 +9646,188 @@ namespace
    }
 #endif // DX12
 
+#if ENABLE_FRAME_GENERATION
+   // Right after a present: gives the swapchain the selected generator (or none) once the setting changed. On D3D12 through a resize to the same size: the game can't notice, as it draws
+   // into the proxies (see "SwapchainProxy"), which stay. On D3D11 the shell does it below the game's swapchain. True if it did.
+   bool ReplaceFrameGenerator(reshade::api::swapchain* swapchain, DeviceData& device_data)
+   {
+      auto& frame_generation = device_data.frame_generation;
+      auto* const native_swapchain = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native());
+#if DX12
+      IDXGISwapChain1* wrapper = nullptr;
+      FrameGeneration::Swapchain* luma_swapchain = nullptr;
+      {
+         const std::lock_guard lock(FrameGeneration::state.mutex);
+         luma_swapchain = FrameGeneration::state.swapchain;
+      }
+      if (luma_swapchain != native_swapchain)
+      {
+         return false;
+      }
+#if ENABLE_SWAPCHAIN_PROXY
+      if (const SwapchainProxy::Entry* const entry = SwapchainProxy::Find(native_swapchain); entry && !entry->proxies.empty())
+      {
+         wrapper = static_cast<IDXGISwapChain1*>(entry->wrapper); // ReShade's D3D12 ones are "IDXGISwapChain3"
+      }
+#endif
+      frame_generation.can_replace = wrapper && luma_swapchain->CanReplace();
+#else
+      FrameGeneration::D3D11Swapchain* const luma_swapchain = FrameGeneration::D3D11Swapchain::current;
+      if (!luma_swapchain || luma_swapchain != native_swapchain)
+      {
+         return false;
+      }
+      frame_generation.can_replace = luma_swapchain->CanReplace();
+#endif
+      const FrameGeneration::Type wanted_type = frame_generation_type;
+      if (wanted_type == frame_generation_started_type)
+      {
+         frame_generation.released = false;
+      }
+      const bool releases = wanted_type != frame_generation_started_type && !frame_generation.can_replace && !frame_generation.released && IsFrameGenerationSwapchain(device_data, swapchain);
+      if (!releases && (wanted_type == frame_generation_started_type || !frame_generation.can_replace || frame_generation.unavailable_reasons[size_t(wanted_type)]))
+      {
+         frame_generation.replace_presents = 0;
+         return false;
+      }
+      // A list the game recorded before can still use the old generator's resources ("IsFrameGenerationOn()" stopped the new ones)
+      constexpr uint32_t REPLACE_PRESENTS = 4;
+      if (++frame_generation.replace_presents < REPLACE_PRESENTS)
+      {
+         return false;
+      }
+      frame_generation.replace_presents = 0;
+      if (releases)
+      {
+         // XeSS only gives its memory back with its swapchain
+         const std::lock_guard lock(FrameGeneration::state.mutex);
+         FrameGeneration::state.generator->ReleaseFrameResources();
+         frame_generation.released = true;
+         return false;
+      }
+
+      const auto start = std::chrono::steady_clock::now();
+      frame_generation_started_type = wanted_type; // For "OnCreateSwapchain()" and "MakeFrameGenerator()"
+#if DX12
+      luma_swapchain->ReplaceAtResize();
+      DXGI_SWAP_CHAIN_DESC1 desc = {};
+      wrapper->GetDesc1(&desc);
+      frame_generation.replacing = true;
+      // "OnCreateSwapchain()" adds the waitable object again where Luma wants it (without a generator). The game never took it, or this couldn't replace.
+      const HRESULT result = wrapper->ResizeBuffers(0, desc.Width, desc.Height, DXGI_FORMAT_UNKNOWN, desc.Flags & ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+      frame_generation.replacing = false;
 #if ENABLE_REFLEX
+      if (wanted_type != FrameGeneration::Type::DLSS)
+      {
+         Reflex::ResetFrameGenerationMultiplier(reinterpret_cast<ID3D12Device*>(swapchain->get_device()->get_native()));
+      }
+      Reflex::Restart(&device_data.reflex, frame_generation.frame_id);
+#endif
+#else
+      const HRESULT result = luma_swapchain->ReplaceGenerator();
+      frame_generation.ReleaseTextures();
+      UpdateFrameGenerationSwapchain(device_data, native_swapchain);
+#endif
+      FrameGeneration::Log(SUCCEEDED(result) ? reshade::log::level::info : reshade::log::level::error, "Switched to %s in %.0f ms (0x%08X)", GetFrameGenerationName(wanted_type), std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count(), unsigned(result));
+      return true;
+   }
+#endif
+
+#if ENABLE_REFLEX
+   // Whether Luma lowers the latency itself, as Reflex can't run here. Never together with another latency reduction, two sleeps would add up.
+   bool UsesPresentPacer(const DeviceData& device_data, reshade::api::swapchain* swapchain)
+   {
+      bool replaces_reflex = device_data.reflex.state == Reflex::State::Unsupported;
+#if DEVELOPMENT
+      replaces_reflex |= force_present_pacer && device_data.reflex.state <= Reflex::State::Running;
+#endif
+      if (!replaces_reflex || reflex_mode == Reflex::Mode::Off || device_data.reflex.swapchain != swapchain)
+      {
+         return false;
+      }
+#if ENABLE_FRAME_GENERATION && DX11
+      // It has its own (see "SetD3D11PresentDesc()")
+      if (GetFrameGenerationShell() == reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()))
+      {
+         return false;
+      }
+#elif ENABLE_FRAME_GENERATION
+      if (device_data.frame_generation.owns_latency && IsFrameGenerationSwapchain(device_data, swapchain))
+      {
+         return false;
+      }
+#endif
+      return true;
+   }
+#endif
+
+#if ENABLE_REFLEX || ENABLE_FRAME_GENERATION || DX12
    void OnFinishPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain)
    {
       SKIP_UNSUPPORTED_DEVICE_API(swapchain->get_device()->get_api());
 
       DeviceData& device_data = *queue->get_device()->get_private_data<DeviceData>();
+#if ENABLE_FRAME_GENERATION
+#if DEVELOPMENT
+      device_data.frame_generation.presenting = false;
+#endif
+      if (ReplaceFrameGenerator(swapchain, device_data))
+      {
+         return;
+      }
+#if DX11
+      // Its "Present()" already did the rest, with a sleep of its own: the driver's Reflex doesn't see the frames that go through it
+      if (GetFrameGenerationShell() == reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()))
+      {
+         return;
+      }
+#else
+      if (IsFrameGenerationSwapchain(device_data, swapchain))
+      {
+         // Outside the lock, as it can sleep. The generator can't go meanwhile: it's only replaced above, or goes with the swapchain, and the game is still in its "Present()".
+         FrameGeneration::Generator* const generator = []
+         {
+            const std::lock_guard lock(FrameGeneration::state.mutex);
+            return FrameGeneration::state.generator.get();
+         }();
+#if ENABLE_REFLEX
+         const bool boost = reflex_mode == Reflex::Mode::Boost;
+#else
+         constexpr bool boost = false;
+#endif
+         generator->FinishPresent(boost);
+         if (device_data.frame_generation.owns_latency)
+         {
+            return;
+         }
+      }
+#endif
+#endif
+#if DX12
+      // Until the last frame left the queue. Bounded, in case a window that isn't shown never signals it.
+      if (const HANDLE waitable_object = swapchain->get_private_data<SwapchainData>()->frame_latency_waitable_object)
+      {
+         constexpr DWORD MAX_WAIT_MS = 100;
+         WaitForSingleObject(waitable_object, MAX_WAIT_MS);
+      }
+#endif
+#if ENABLE_REFLEX
       // Only the device's first swapchain (the only one expected), so there's one sleep per frame
       if (device_data.reflex.swapchain != swapchain)
          return;
       // The UI's setting, read without the lock like the other per frame settings
-      Reflex::OnFinishPresent((NativeDevice*)(queue->get_device()->get_native()), (HWND)swapchain->get_hwnd(), &device_data.reflex, reflex_mode);
+      Reflex::Mode wanted_mode = reflex_mode;
+#if DEVELOPMENT
+      if (force_present_pacer)
+      {
+         wanted_mode = Reflex::Mode::Off;
+      }
+#endif
+      Reflex::OnFinishPresent((NativeDevice*)(queue->get_device()->get_native()), (HWND)swapchain->get_hwnd(), &device_data.reflex, wanted_mode);
+      if (UsesPresentPacer(device_data, swapchain))
+      {
+         device_data.present_pacer.OnFinishPresent();
+      }
 #if DEVELOPMENT
       if (std::exchange(device_data.reflex.log_due, false))
       {
@@ -9293,8 +9835,9 @@ namespace
          reshade::log::message(reshade::log::level::info, std::format("[Reflex] mode {} state {}{}{}: latency {:.2f} ms, GPU {:.2f} ms, GPU frame {:.2f} ms ({} frames, {} markers), Luma sleep {:.2f} ms/frame, driver low latency {} game sleep {}", int(reflex_mode), Reflex::state_names[int(device_data.reflex.state)], device_data.reflex.other_reason ? " - " : "", device_data.reflex.other_reason ? device_data.reflex.other_reason : "", stats.latency_ms, stats.gpu_ms, stats.gpu_frame_ms, stats.frames, stats.other_markers ? "other" : "Luma's", stats.sleep_ms, int(stats.driver_low_latency), int(stats.driver_game_sleep)).c_str());
       }
 #endif
+#endif // ENABLE_REFLEX
    }
-#endif
+#endif // ENABLE_REFLEX || ENABLE_FRAME_GENERATION || DX12
 
 #if ENABLE_SR
    // The upscaler's jitter phase count (at least 1), or the native TAA default without an upscaler instance
@@ -9395,6 +9938,680 @@ namespace
 #include "includes/mcp_server.inl"
 #endif // DEVELOPMENT
 
+#if ENABLE_FRAME_GENERATION
+   // Whether the swapchain is the proxy of the selected generator
+   bool IsFrameGenerationOn(const DeviceData& device_data)
+   {
+      return device_data.frame_generation.swapchain.load(std::memory_order_relaxed) != nullptr && frame_generation_type == frame_generation_started_type;
+   }
+
+   // Only FSR has async compute. It needs a second HUD-less image, whose memory the others can save.
+   bool UsesFrameGenerationAsyncCompute()
+   {
+      return frame_generation_async_compute && frame_generation_started_type == FrameGeneration::Type::FSR;
+   }
+
+   // Has this frame shown without generated ones, for what they'd only distort: full screen menus, pauses, loading screens. The generator keeps its memory and starts over afterwards.
+   // "reason" is a literal, for the UI. From any thread.
+   void PauseFrameGeneration(DeviceData& device_data, const char* reason)
+   {
+      auto& frame_generation = device_data.frame_generation;
+      frame_generation.pause_reason = reason;
+      frame_generation.paused_frame_id = frame_generation.frame_id.load();
+   }
+
+   // Gives the generator this frame's scene inputs. "DrawSR()" does it, only a game that draws its super resolution without it calls this: once a frame, right after "Draw()" and on
+   // the same list, with the same data and the depth and motion vectors in the same states. Frames without "DrawData::camera" aren't generated from.
+   // Leaves its own descriptor heaps, root signature and pipeline bound (on D3D11, its compute shader state): the caller binds the game's state back after it, as after "Draw()".
+   // False if this frame can't generate. On D3D11 "list" is the immediate context, and "DrawData::inputs_lifetime" doesn't matter, as both are copied.
+   bool PrepareFrameGeneration(NativeCommandList* list, DeviceData& device_data, const SR::SettingsData& settings_data, const SR::SuperResolutionImpl::DrawData& draw_data)
+   {
+      if (!IsFrameGenerationOn(device_data))
+      {
+         return false;
+      }
+      if (!draw_data.camera)
+      {
+         device_data.frame_generation.no_inputs_reason = "The game's camera isn't known in this frame";
+         return false;
+      }
+      const SR::Camera& camera = *draw_data.camera;
+      auto& frame_generation = device_data.frame_generation;
+      FrameGeneration::PrepareDesc desc = {
+         .reset = draw_data.reset,
+         .frame_ms = (draw_data.time_delta >= 0.f ? draw_data.time_delta * 1000.f : frame_generation.frame_ms.load(std::memory_order_relaxed)),
+#if DX12
+         .depth = draw_data.depth_buffer,
+         .motion_vectors = draw_data.motion_vectors,
+#endif
+         .inputs_last_until_present = draw_data.inputs_lifetime == SR::InputLifetime::UNTIL_PRESENT,
+         // Optional for the super resolution too
+         .render_width = (draw_data.render_width ? draw_data.render_width : settings_data.render_width),
+         .render_height = (draw_data.render_height ? draw_data.render_height : settings_data.render_height),
+         .jitter_x = draw_data.jitter_x,
+         .jitter_y = draw_data.jitter_y,
+         .mvs_x_scale = settings_data.mvs_x_scale,
+         .mvs_y_scale = settings_data.mvs_y_scale,
+         .mvs_jittered = settings_data.mvs_jittered,
+         .inverted_depth = settings_data.inverted_depth,
+         .near_plane = camera.near_plane,
+         .far_plane = camera.far_plane,
+         .vert_fov = camera.vert_fov,
+      };
+      std::copy_n(camera.view, std::size(desc.view), desc.view);
+      std::copy_n(camera.projection, std::size(desc.projection), desc.projection);
+
+#if DEVELOPMENT
+      frame_generation.prepares_during_present += frame_generation.presenting;
+#endif
+#if DX11
+      // The shell gives them to the generator at the present, with its own frame id
+      com_ptr<ID3D11Texture2D> depth;
+      com_ptr<ID3D11Texture2D> motion_vectors;
+      if (!draw_data.depth_buffer || !draw_data.motion_vectors || FAILED(draw_data.depth_buffer->QueryInterface(&depth)) || FAILED(draw_data.motion_vectors->QueryInterface(&motion_vectors)) ||
+          !FrameGeneration::D3D11Swapchain::current->SetSceneInputs(list, depth.get(), motion_vectors.get(), desc))
+      {
+         return false;
+      }
+      frame_generation.prepared_frame_id = frame_generation.frame_id.load();
+      return true;
+#else
+      const std::lock_guard lock(FrameGeneration::state.mutex);
+      desc.frame_id = frame_generation.frame_id;
+      if (!FrameGeneration::state.generator || !FrameGeneration::state.swapchain || !FrameGeneration::state.generator->Prepare(list, desc))
+      {
+         return false;
+      }
+      frame_generation.prepared_frame_id = desc.frame_id;
+      return true;
+#endif
+   }
+
+#if DX12
+   // The texture for this frame's scene without the UI, which the game draws exactly as it would show in its own back buffer (same size, format and color space, before Luma's
+   // display composition), so the generator can tell the UI apart. In COMMON, and the caller puts it back there; borrowed, for this frame. Null when frame generation isn't running,
+   // the game then draws nothing for it. The image only counts once "EndFrameGenerationScene()" is called. From any thread.
+   ID3D12Resource* BeginFrameGenerationScene(DeviceData& device_data)
+   {
+      if (!IsFrameGenerationOn(device_data))
+      {
+         return nullptr;
+      }
+      auto& frame_generation = device_data.frame_generation;
+      const std::unique_lock lock(frame_generation.mutex);
+      com_ptr<ID3D12Resource>& scene = frame_generation.scenes[UsesFrameGenerationAsyncCompute() ? frame_generation.frame_id % 2 : 0];
+      if (!scene && frame_generation.scene_desc.Width != 0)
+      {
+         const D3D12_HEAP_PROPERTIES default_heap = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+         if (SUCCEEDED(device_data.native_device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &frame_generation.scene_desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&scene))))
+         {
+            scene->SetName(L"Luma frame generation scene");
+         }
+         else
+         {
+            frame_generation.scene_desc = {}; // One attempt per swapchain
+            FrameGeneration::Log(reshade::log::level::error, "The device refused the texture of the scene without the UI, so the UI can smear in the generated frames");
+         }
+      }
+      return scene.get();
+   }
+
+   // After the draw into "scene", the texture "BeginFrameGenerationScene()" gave, was recorded
+   void EndFrameGenerationScene(DeviceData& device_data, const ID3D12Resource* scene)
+   {
+      auto& frame_generation = device_data.frame_generation;
+      const std::unique_lock lock(frame_generation.mutex);
+      frame_generation.scene_index = (scene == frame_generation.scenes[1].get() ? 1 : 0);
+      frame_generation.scene_frame_id = frame_generation.frame_id.load();
+   }
+
+   // The scene without the UI if the game drew it this frame, else null. At present.
+   com_ptr<ID3D12Resource> GetFrameGenerationScene(DeviceData& device_data)
+   {
+      auto& frame_generation = device_data.frame_generation;
+      const std::shared_lock lock(frame_generation.mutex);
+      if (frame_generation.scene_frame_id != frame_generation.frame_id)
+      {
+         return nullptr;
+      }
+      return frame_generation.scenes[frame_generation.scene_index];
+   }
+#else
+   // The render target for this frame's scene without the UI, which the game draws exactly as it would show in its own back buffer (same size, format and color space, before Luma's
+   // display composition), so the generator can tell the UI apart. It holds the last frame's until then. Borrowed, for this frame. Null when frame generation isn't running, the game
+   // then draws nothing for it. The image only counts once "EndFrameGenerationScene()" is called. On the thread that presents.
+   ID3D11RenderTargetView* BeginFrameGenerationScene(ID3D11Device* native_device, DeviceData& device_data)
+   {
+      if (!IsFrameGenerationOn(device_data))
+      {
+         return nullptr;
+      }
+      auto& frame_generation = device_data.frame_generation;
+      const com_ptr<ID3D11Texture2D> back_buffer = GetGameBackBuffer(FrameGeneration::D3D11Swapchain::current);
+      if (!back_buffer)
+      {
+         return nullptr;
+      }
+      D3D11_TEXTURE2D_DESC desc = {};
+      back_buffer->GetDesc(&desc);
+      if (!EnsureFrameCopy(native_device, desc, desc.Format, std::addressof(frame_generation.scene), std::addressof(frame_generation.scene_srv), std::addressof(frame_generation.scene_rtv)))
+      {
+         return nullptr;
+      }
+      return frame_generation.scene_rtv.get();
+   }
+
+   // After the draw into the target "BeginFrameGenerationScene()" gave
+   void EndFrameGenerationScene(DeviceData& device_data)
+   {
+      device_data.frame_generation.scene_frame_id = device_data.frame_generation.frame_id.load();
+   }
+
+   // Whether the game drew the scene without the UI this frame. At present.
+   bool HasFrameGenerationScene(const DeviceData& device_data)
+   {
+      return device_data.frame_generation.scene_frame_id == device_data.frame_generation.frame_id;
+   }
+
+   // Copies "source" into the frame generation's canvas, which the final blit reads in "view_format". False if it can't.
+   bool CopyHudlessCanvas(ID3D11DeviceContext* native_device_context, DeviceData& device_data, ID3D11Texture2D* source, DXGI_FORMAT view_format)
+   {
+      auto& frame_generation = device_data.frame_generation;
+      com_ptr<ID3D11Device> native_device;
+      native_device_context->GetDevice(&native_device);
+      D3D11_TEXTURE2D_DESC desc = {};
+      source->GetDesc(&desc);
+      if (!EnsureFrameCopy(native_device.get(), desc, view_format, std::addressof(frame_generation.canvas), std::addressof(frame_generation.canvas_srv)))
+      {
+         return false;
+      }
+      if (desc.SampleDesc.Count > 1)
+      {
+         native_device_context->ResolveSubresource(frame_generation.canvas.get(), 0, source, 0, view_format);
+      }
+      else
+      {
+         native_device_context->CopySubresourceRegion(frame_generation.canvas.get(), 0, 0, 0, 0, source, 0, nullptr);
+      }
+      frame_generation.canvas_frame_id = frame_generation.frame_id;
+      return true;
+   }
+
+   // Whether the frame still waits for "MarkUIStart()": cheap, to ask before finding out if a draw is UI. On the thread that presents, for its immediate context.
+   bool WantsUIStart(const DeviceData& device_data)
+   {
+      return device_data.has_drawn_sr && IsFrameGenerationOn(device_data) && device_data.frame_generation.ui_start_frame_id != device_data.frame_generation.frame_id;
+   }
+
+   // Before the first UI draw of the frame into "rtv", so the generator can tell the UI apart. In the back buffer that's all it takes. In a canvas of the game's, "ReplayFinalBlit()"
+   // comes later. Does nothing if "WantsUIStart()" is false.
+   void MarkUIStart(ID3D11DeviceContext* native_device_context, DeviceData& device_data, ID3D11RenderTargetView* rtv)
+   {
+      if (!rtv || !WantsUIStart(device_data))
+      {
+         return;
+      }
+      com_ptr<ID3D11Resource> resource;
+      com_ptr<ID3D11Texture2D> target;
+      rtv->GetResource(&resource);
+      if (FAILED(resource->QueryInterface(&target)))
+      {
+         return;
+      }
+      auto& frame_generation = device_data.frame_generation;
+      frame_generation.ui_start_frame_id = frame_generation.frame_id;
+      D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = {};
+      rtv->GetDesc(&rtv_desc);
+      bool is_back_buffer = false;
+      {
+         const std::shared_lock lock(device_data.mutex);
+         is_back_buffer = device_data.back_buffers.contains(reinterpret_cast<uint64_t>(resource.get()));
+      }
+      if (is_back_buffer)
+      {
+         com_ptr<ID3D11Device> native_device;
+         native_device_context->GetDevice(&native_device);
+         if (!BeginFrameGenerationScene(native_device.get(), device_data))
+         {
+            return;
+         }
+         D3D11_TEXTURE2D_DESC desc = {};
+         target->GetDesc(&desc);
+         if (desc.SampleDesc.Count > 1)
+         {
+            native_device_context->ResolveSubresource(frame_generation.scene.get(), 0, target.get(), 0, rtv_desc.Format);
+         }
+         else
+         {
+            native_device_context->CopyResource(frame_generation.scene.get(), target.get());
+         }
+         EndFrameGenerationScene(device_data);
+      }
+      else if (!CopyHudlessCanvas(native_device_context, device_data, target.get(), (frame_generation.canvas_view_format != DXGI_FORMAT_UNKNOWN ? frame_generation.canvas_view_format : rtv_desc.Format)))
+      {
+         return;
+      }
+#if DEVELOPMENT
+      frame_generation.ui_starts++;
+#endif
+   }
+
+   // At the game's draw of its canvas (the pixel shader's t0) into the back buffer, before it runs: runs "draw" a first time with the canvas from before the UI, into the frame
+   // generation's scene. Without "MarkUIStart()" in this frame there was no UI, and it takes the canvas as it is. The game's draw then goes on as usual.
+   void ReplayFinalBlit(ID3D11DeviceContext* native_device_context, DeviceData& device_data, const std::function<void()>& draw)
+   {
+      if (!draw || !device_data.has_drawn_sr || !IsFrameGenerationOn(device_data) || HasFrameGenerationScene(device_data))
+      {
+         return;
+      }
+      com_ptr<ID3D11ShaderResourceView> game_srv;
+      com_ptr<ID3D11RenderTargetView> game_rtv;
+      com_ptr<ID3D11DepthStencilView> game_dsv;
+      native_device_context->PSGetShaderResources(0, 1, &game_srv);
+      native_device_context->OMGetRenderTargets(1, &game_rtv, &game_dsv);
+      if (!game_srv || !game_rtv)
+      {
+         return;
+      }
+      com_ptr<ID3D11Resource> target;
+      game_rtv->GetResource(&target);
+      {
+         const std::shared_lock lock(device_data.mutex);
+         if (!device_data.back_buffers.contains(reinterpret_cast<uint64_t>(target.get())))
+         {
+            return;
+         }
+      }
+      auto& frame_generation = device_data.frame_generation;
+      D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+      game_srv->GetDesc(&srv_desc);
+      const bool is_view_format_known = std::exchange(frame_generation.canvas_view_format, srv_desc.Format) == srv_desc.Format;
+      if (frame_generation.canvas_frame_id != frame_generation.frame_id)
+      {
+         if (frame_generation.ui_start_frame_id == frame_generation.frame_id)
+         {
+            return; // "MarkUIStart()" failed to copy it, and by now it has the UI
+         }
+         com_ptr<ID3D11Resource> source;
+         com_ptr<ID3D11Texture2D> source_texture;
+         game_srv->GetResource(&source);
+         if (FAILED(source->QueryInterface(&source_texture)) || !CopyHudlessCanvas(native_device_context, device_data, source_texture.get(), srv_desc.Format))
+         {
+            return;
+         }
+      }
+      else if (!is_view_format_known)
+      {
+         // The first blit: "MarkUIStart()" could only guess the format. Right from the next frame on.
+         D3D11_SHADER_RESOURCE_VIEW_DESC canvas_srv_desc = {};
+         frame_generation.canvas_srv->GetDesc(&canvas_srv_desc);
+         if (canvas_srv_desc.Format != srv_desc.Format)
+         {
+            return;
+         }
+      }
+      com_ptr<ID3D11Device> native_device;
+      native_device_context->GetDevice(&native_device);
+      ID3D11RenderTargetView* const scene_rtv = BeginFrameGenerationScene(native_device.get(), device_data);
+      if (!scene_rtv)
+      {
+         return;
+      }
+      constexpr FLOAT black[4] = {0.f, 0.f, 0.f, 0.f};
+      native_device_context->ClearRenderTargetView(scene_rtv, black); // The blit may not cover it all
+      ID3D11ShaderResourceView* const canvas_srv = frame_generation.canvas_srv.get();
+      native_device_context->OMSetRenderTargets(1, &scene_rtv, nullptr);
+      native_device_context->PSSetShaderResources(0, 1, &canvas_srv);
+      draw();
+      ID3D11RenderTargetView* const restored_rtv = game_rtv.get();
+      ID3D11ShaderResourceView* const restored_srv = game_srv.get();
+      native_device_context->OMSetRenderTargets(1, &restored_rtv, game_dsv.get());
+      native_device_context->PSSetShaderResources(0, 1, &restored_srv);
+      EndFrameGenerationScene(device_data);
+#if DEVELOPMENT
+      frame_generation.replayed_blits++;
+#endif
+   }
+
+   // The last frame's canvas from before the UI, for a game whose next frame reads its canvas back (e.g. a motion blur feedback). Null if there is none. Borrowed.
+   ID3D11ShaderResourceView* GetLastHudlessCanvas(const DeviceData& device_data)
+   {
+      const auto& frame_generation = device_data.frame_generation;
+      return (IsFrameGenerationOn(device_data) && frame_generation.canvas_frame_id == frame_generation.frame_id - 1 ? frame_generation.canvas_srv.get() : nullptr);
+   }
+
+   // Where the scene goes encoded as the real back buffer, which the shell gives to the generator. Asking for it counts as having drawn it.
+   ID3D11RenderTargetView* GetFrameGenerationHudless(ID3D11Device* native_device, DeviceData& device_data)
+   {
+      auto& frame_generation = device_data.frame_generation;
+      ID3D11Texture2D* const hudless = FrameGeneration::D3D11Swapchain::current->GetHudless();
+      if (hudless && !frame_generation.hudless_rtv) // Released with the texture (see "OnDestroySwapchain()")
+      {
+         native_device->CreateRenderTargetView(hudless, nullptr, &frame_generation.hudless_rtv);
+      }
+      return (hudless ? frame_generation.hudless_rtv.get() : nullptr);
+   }
+
+   // How the shell shows the frame that is about to be presented. It lowers the latency with a sleep of its own, on any GPU, as Reflex has no effect through it.
+   void SetD3D11PresentDesc(const DeviceData& device_data, const FrameGeneration::PresentDesc& desc)
+   {
+#if ENABLE_REFLEX
+      const bool boost = reflex_mode == Reflex::Mode::Boost;
+      bool reduces_latency = reflex_mode != Reflex::Mode::Off;
+#else
+      constexpr bool boost = false;
+      bool reduces_latency = false;
+#endif
+      // XeLL already does it there: Luma's sleep on top of it cost 5 % of the frame rate for 0.5 ms on an RTX card, but saved 24 ms on an AMD one
+      reduces_latency &= !desc.generate || frame_generation_started_type != FrameGeneration::Type::XeSS || device_data.adapter_vendor_id != FrameGeneration::NVIDIA_VENDOR_ID;
+      FrameGeneration::D3D11Swapchain::current->SetPresentDesc(desc, reduces_latency, boost);
+   }
+#endif
+
+   // Before Luma's passes at present: ReShade's effects draw after them, so with any on, the HUD-less image would differ from the frame everywhere, and the generator would take all of it as UI
+   void DropFrameGenerationSceneUnderEffects(DeviceData& device_data)
+   {
+      auto& frame_generation = device_data.frame_generation;
+#if DEVELOPMENT
+      frame_generation.no_hudless_reason = nullptr;
+#endif
+      if (frame_generation.scene_frame_id != frame_generation.frame_id || !frame_generation.runtime || !frame_generation.runtime->get_effects_state())
+      {
+         return;
+      }
+      bool any_enabled = false;
+      frame_generation.runtime->enumerate_techniques(nullptr, [&any_enabled](reshade::api::effect_runtime* runtime, reshade::api::effect_technique technique)
+         { any_enabled |= runtime->get_technique_state(technique); });
+      if (any_enabled)
+      {
+         frame_generation.scene_frame_id = 0;
+#if DEVELOPMENT
+         frame_generation.no_hudless_reason = "ReShade effects are on";
+#endif
+      }
+   }
+
+   // Tells the generator what this frame is, and whether to generate from it. This comes last at each present of its proxy.
+   void ConfigureFrameGeneration(reshade::api::swapchain* swapchain, DeviceData& device_data)
+   {
+      auto& frame_generation = device_data.frame_generation;
+      const uint64_t frame_id = frame_generation.frame_id;
+      const HWND window = static_cast<HWND>(swapchain->get_hwnd());
+
+      const char* not_generating_reason = nullptr;
+      if (!IsFrameGenerationOn(device_data))
+      {
+         not_generating_reason = "Another one was selected";
+      }
+      else if (GetForegroundWindow() != GetAncestor(window, GA_ROOT))
+      {
+         not_generating_reason = "The window is in the background";
+      }
+      else if (frame_generation.paused_frame_id == frame_id)
+      {
+         not_generating_reason = frame_generation.pause_reason;
+      }
+#if DEVELOPMENT
+      else if (frame_generation_paused)
+      {
+         not_generating_reason = "Paused by the dev setting";
+      }
+#endif
+      const char* const no_inputs_reason = frame_generation.no_inputs_reason.exchange(nullptr);
+      const bool has_no_inputs = !not_generating_reason && frame_generation.prepared_frame_id != frame_id;
+      if (has_no_inputs)
+      {
+         not_generating_reason = no_inputs_reason ? no_inputs_reason : "Super Resolution didn't draw this frame"; // Or the generator took no inputs because it only starts at this present
+      }
+
+#if DX12
+      com_ptr<ID3D12Resource> hudless = GetFrameGenerationScene(device_data);
+#else
+      const bool hudless = HasFrameGenerationScene(device_data);
+      bool encoded_hudless = false;
+#endif
+      FrameGeneration::ColorEncoding encoding = FrameGeneration::ColorEncoding::SRGB;
+      if (swapchain->get_color_space() == reshade::api::color_space::hdr10_pq)
+      {
+         encoding = FrameGeneration::ColorEncoding::PQ;
+      }
+      else if (swapchain->get_color_space() == reshade::api::color_space::scrgb)
+      {
+         encoding = FrameGeneration::ColorEncoding::SCRGB;
+      }
+#if ENABLE_SWAPCHAIN_PROXY
+      if (const SwapchainProxy::Entry* const entry = SwapchainProxy::Find(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native())))
+      {
+         encoding = (entry->encode_pq ? FrameGeneration::ColorEncoding::PQ : FrameGeneration::ColorEncoding::SRGB);
+#if DX12
+         if (hudless)
+         {
+            const std::shared_lock lock(frame_generation.mutex);
+            hudless = frame_generation.hudless[frame_generation.scene_index];
+         }
+#else
+         encoded_hudless = true; // By "DrawSwapchainEncode()"
+#endif
+      }
+#endif
+#if DX11
+      if (hudless && !encoded_hudless)
+      {
+         if (ID3D11Texture2D* const shared_hudless = FrameGeneration::D3D11Swapchain::current->GetHudless())
+         {
+            device_data.primary_command_list->CopyResource(shared_hudless, frame_generation.scene.get());
+         }
+      }
+#endif
+
+#if DX11
+      constexpr uint64_t CANVAS_IDLE_FRAMES = 120;
+      if (frame_generation.canvas && frame_id - frame_generation.canvas_frame_id > CANVAS_IDLE_FRAMES)
+      {
+         frame_generation.canvas.reset();
+         frame_generation.canvas_srv.reset();
+      }
+#endif
+
+      constexpr uint64_t REFRESH_RATE_CHECK_INTERVAL = 120;
+      if (frame_id % REFRESH_RATE_CHECK_INTERVAL == 1)
+      {
+         MONITORINFOEXW monitor = {};
+         monitor.cbSize = sizeof(monitor);
+         DEVMODEW mode = {.dmSize = sizeof(mode)};
+         const bool found = GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor) && EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode);
+         frame_generation.refresh_rate = (found && mode.dmDisplayFrequency > 1 ? float(mode.dmDisplayFrequency) : 0.f); // 0 and 1 are the hardware's default
+      }
+      // Frames above the refresh rate tear, or queue up with VSync. This stays inside the VRR range (the community's formula for the limit Reflex sets with VSync). 0 if the rate isn't known.
+      const float max_fps = frame_generation.refresh_rate - frame_generation.refresh_rate * frame_generation.refresh_rate / 3600.f;
+      float dynamic_target_fps = float(frame_generation_target_fps);
+      if (max_fps > 0.f)
+      {
+         dynamic_target_fps = (dynamic_target_fps > 0.f ? (std::min)(dynamic_target_fps, max_fps) : max_fps);
+      }
+      {
+         const std::lock_guard lock(FrameGeneration::state.mutex);
+         frame_generation.running_multiplier = FrameGeneration::state.generator->GetLimits().Clamp(uint32_t(frame_generation_multiplier));
+      }
+      float fps_limit = 0.f;
+      if (frame_generation_limit_fps)
+      {
+         // Dynamic only picks the multiplier: without a limit it overshoots its target
+         fps_limit = (frame_generation.running_multiplier == FrameGeneration::DYNAMIC_MULTIPLIER ? dynamic_target_fps : max_fps);
+      }
+#if DEVELOPMENT
+      if (frame_generation_fps_limit >= 0)
+      {
+         fps_limit = float(frame_generation_fps_limit);
+      }
+      frame_generation.target_fps = dynamic_target_fps;
+      frame_generation.fps_limit = fps_limit;
+#endif
+
+      const FrameGeneration::PresentDesc desc = {
+         .frame_id = frame_id,
+         .generate = (not_generating_reason == nullptr),
+#if DX12
+         .hudless = hudless.get(),
+#endif
+         .encoding = encoding,
+         .max_nits = (cb_luma_global_settings.DisplayMode == DisplayModeType::SDR ? srgb_white_level : cb_luma_global_settings.ScenePeakWhite),
+#if DEVELOPMENT
+         .debug_flags = uint32_t(frame_generation_debug_flags),
+#endif
+         .async_compute = UsesFrameGenerationAsyncCompute(),
+         .multiplier = frame_generation.running_multiplier,
+         .dynamic_target_fps = dynamic_target_fps,
+         .fps_limit = fps_limit,
+      };
+#if DEVELOPMENT
+      uint64_t generated_frames = 0;
+#endif
+      {
+         const std::lock_guard lock(FrameGeneration::state.mutex);
+#if DX12
+         const char* const generator_reason = FrameGeneration::state.generator->Configure(desc);
+#else
+         SetD3D11PresentDesc(device_data, desc);
+         const char* const generator_reason = FrameGeneration::D3D11Swapchain::current->GetReason(); // The last present's, as the shell only configures the generator in the present
+#endif
+         // It can also know why it took no inputs
+         if (!not_generating_reason || (has_no_inputs && !no_inputs_reason && generator_reason))
+         {
+            not_generating_reason = generator_reason;
+         }
+         // In the lock, as "PrepareFrameGeneration()" reads it there
+         frame_generation.frame_id = frame_id + 1;
+#if DEVELOPMENT
+         generated_frames = FrameGeneration::state.generator->GetStats().generated;
+#endif
+      }
+
+#if DEVELOPMENT
+      frame_generation.presenting = true;
+#endif
+      const auto now = std::chrono::steady_clock::now();
+      frame_generation.frame_ms = std::chrono::duration<float, std::milli>(now - std::exchange(frame_generation.last_present, now)).count();
+      frame_generation.not_generating_reason = not_generating_reason;
+#if DEVELOPMENT
+      frame_generation.used_hudless = (!not_generating_reason && hudless);
+      frame_generation.prepared_frames += (frame_generation.prepared_frame_id == frame_id);
+      frame_generation.scene_frames += (frame_generation.scene_frame_id == frame_id);
+
+      const float frame_ms = frame_generation.frame_ms;
+      frame_generation.window_ms += frame_ms;
+      frame_generation.window_max_frame_ms = (std::max)(frame_generation.window_max_frame_ms, frame_ms);
+      frame_generation.window_presents++;
+      if (constexpr float WINDOW_MS = 500.f; frame_generation.window_ms >= WINDOW_MS)
+      {
+         const float presents = float(frame_generation.window_presents);
+         const float generated = float(generated_frames - frame_generation.window_first_generated);
+         frame_generation.pacing = {
+            .rendered_fps = presents * 1000.f / frame_generation.window_ms,
+            .output_fps = (presents + generated) * 1000.f / frame_generation.window_ms,
+            .frame_ms = frame_generation.window_ms / presents,
+            .max_frame_ms = frame_generation.window_max_frame_ms,
+         };
+         frame_generation.window_ms = 0.f;
+         frame_generation.window_max_frame_ms = 0.f;
+         frame_generation.window_presents = 0;
+         frame_generation.window_first_generated = generated_frames;
+#if ENABLE_REFLEX && DX12
+         frame_generation.driver_status = {.version = NV_GET_SLEEP_STATUS_PARAMS_VER};
+         NvAPI_D3D_GetSleepStatus(reinterpret_cast<ID3D12Device*>(swapchain->get_device()->get_native()), &frame_generation.driver_status);
+#endif
+      }
+#endif
+   }
+#else
+   // Without frame generation the games' calls do nothing, so they need no "#if"
+   constexpr bool IsFrameGenerationOn(const DeviceData& device_data)
+   {
+      return false;
+   }
+   void PauseFrameGeneration(DeviceData& device_data, const char* reason)
+   {
+   }
+#if ENABLE_SR
+   bool PrepareFrameGeneration(NativeCommandList* list, DeviceData& device_data, const SR::SettingsData& settings_data, const SR::SuperResolutionImpl::DrawData& draw_data)
+   {
+      return false;
+   }
+#endif
+#if DX12
+   ID3D12Resource* BeginFrameGenerationScene(DeviceData& device_data)
+   {
+      return nullptr;
+   }
+   void EndFrameGenerationScene(DeviceData& device_data, const ID3D12Resource* scene)
+   {
+   }
+#else
+   ID3D11RenderTargetView* BeginFrameGenerationScene(ID3D11Device* native_device, DeviceData& device_data)
+   {
+      return nullptr;
+   }
+   void EndFrameGenerationScene(DeviceData& device_data)
+   {
+   }
+   constexpr bool WantsUIStart(const DeviceData& device_data)
+   {
+      return false;
+   }
+   void MarkUIStart(ID3D11DeviceContext* native_device_context, DeviceData& device_data, ID3D11RenderTargetView* rtv)
+   {
+   }
+   void ReplayFinalBlit(ID3D11DeviceContext* native_device_context, DeviceData& device_data, const std::function<void()>& draw)
+   {
+   }
+   ID3D11ShaderResourceView* GetLastHudlessCanvas(const DeviceData& device_data)
+   {
+      return nullptr;
+   }
+#endif
+#endif // ENABLE_FRAME_GENERATION
+
+#if ENABLE_SR
+   enum class SRDrawResult
+   {
+      DRAWN,
+      PREPARING, // The color was copied as it is, while the upscaler starts (the SR bridge's helper)
+      FAILED,    // Nothing was drawn, and trying again won't help until another upscaler is picked
+      SKIPPED,   // Nothing was drawn, as there is no upscaler, or not "expected_instance_data"'s anymore
+   };
+
+   // Draws the selected super resolution and gives its inputs to frame generation, if the game has it. Once a frame, with what "Draw()" wants of its caller: the resources' states
+   // before it, and the game's state bound back after it. "DrawData::camera" sets the field of view and the planes. "has_drawn_sr" and "sr_suppressed" are left to the game.
+   // With "expected_instance_data" it only draws while that is still the selected upscaler's, for data that was made for it on another thread than the present's.
+   SRDrawResult DrawSR(NativeCommandList* list, DeviceData& device_data, const SR::SettingsData& settings_data, const SR::SuperResolutionImpl::DrawData& draw_data, const SR::InstanceData* expected_instance_data = nullptr)
+   {
+      SR::SuperResolutionImpl::DrawData upscaler_draw_data = draw_data;
+      if (draw_data.camera)
+      {
+         upscaler_draw_data.vert_fov = draw_data.camera->vert_fov;
+         upscaler_draw_data.near_plane = draw_data.camera->near_plane;
+         upscaler_draw_data.far_plane = draw_data.camera->far_plane;
+      }
+      {
+         const SRDrawLock sr = LockSRForDraw(device_data);
+         if (!sr.implementation || (expected_instance_data && sr.instance_data != expected_instance_data))
+         {
+            return SRDrawResult::SKIPPED;
+         }
+         if (!sr.implementation->UpdateSettings(sr.instance_data, list, settings_data) || !sr.implementation->Draw(sr.instance_data, list, upscaler_draw_data))
+         {
+            return SRDrawResult::FAILED;
+         }
+         if (!sr.implementation->IsReady(sr.instance_data))
+         {
+            return SRDrawResult::PREPARING;
+         }
+      }
+      PrepareFrameGeneration(list, device_data, settings_data, draw_data);
+      return SRDrawResult::DRAWN;
+   }
+#endif // ENABLE_SR
+
 #if ENABLE_SWAPCHAIN_PROXY && DX11
    // Encodes the scRGB proxy into the real HDR10 PQ (or SDR sRGB) back buffer, the last thing Luma draws in the frame: after the game
    // and the display composition wrote the proxy, before ReShade's effects and overlay, which draw on the real buffer.
@@ -9444,6 +10661,15 @@ namespace
             SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaSettings);
             SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaData, entry->encode_pq ? 0u : 1u);
             DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs, encode_ps, entry->proxy_srv.get(), entry->real_rtv.get(), real_buffer_desc.Width, real_buffer_desc.Height, false);
+#if ENABLE_FRAME_GENERATION
+            if (native_swapchain == device_data.frame_generation.swapchain && HasFrameGenerationScene(device_data))
+            {
+               if (ID3D11RenderTargetView* const hudless_rtv = GetFrameGenerationHudless(native_device, device_data))
+               {
+                  DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs, encode_ps, device_data.frame_generation.scene_srv.get(), hudless_rtv, real_buffer_desc.Width, real_buffer_desc.Height, false);
+               }
+            }
+#endif
             draw_state_stack.Restore(native_device_context);
          }
          else if (device_data.created_native_shaders)
@@ -9458,22 +10684,40 @@ namespace
    }
 #endif
 
-#if ENABLE_SWAPCHAIN_PROXY
-   // ReShade's effect runtime draws on the real buffer, so it's told when its color space changes (see "UpdateSwapchainProxyOutput()")
+#if ENABLE_SWAPCHAIN_PROXY || ENABLE_FRAME_GENERATION
    void OnInitEffectRuntime(reshade::api::effect_runtime* runtime)
    {
+#if ENABLE_SWAPCHAIN_PROXY
+      // It draws on the real buffer, so it's told when its color space changes (see "UpdateSwapchainProxyOutput()")
       if (SwapchainProxy::Entry* const entry = SwapchainProxy::Find((IDXGISwapChain*)(runtime->get_native())))
       {
          entry->runtime = runtime;
       }
+#endif
+#if ENABLE_FRAME_GENERATION
+      SKIP_UNSUPPORTED_DEVICE_API(runtime->get_device()->get_api());
+      if (auto& frame_generation = runtime->get_device()->get_private_data<DeviceData>()->frame_generation; GetFrameGenerationShell() == reinterpret_cast<IDXGISwapChain*>(runtime->get_native()))
+      {
+         frame_generation.runtime = runtime;
+      }
+#endif
    }
 
    void OnDestroyEffectRuntime(reshade::api::effect_runtime* runtime)
    {
+#if ENABLE_SWAPCHAIN_PROXY
       if (SwapchainProxy::Entry* const entry = SwapchainProxy::Find((IDXGISwapChain*)(runtime->get_native())))
       {
          entry->runtime = nullptr;
       }
+#endif
+#if ENABLE_FRAME_GENERATION
+      SKIP_UNSUPPORTED_DEVICE_API(runtime->get_device()->get_api());
+      if (auto& frame_generation = runtime->get_device()->get_private_data<DeviceData>()->frame_generation; frame_generation.runtime == runtime)
+      {
+         frame_generation.runtime = nullptr;
+      }
+#endif
    }
 #endif
 
@@ -11222,23 +12466,16 @@ namespace
    }
 #endif // DEVELOPMENT
 
-   // The D3D12 display composition, the counterpart of the D3D11 one in "OnPresent()" (its UI composition isn't ported yet): copies the back buffer, then draws
-   // the "Display Composition" shader over it (see "PrepareD3D12NativePass()"). A back buffer that allows unordered access (Luma's proxy, see "SwapchainProxy"),
+   // The D3D12 display composition, the counterpart of the D3D11 one in "OnPresent()" (its UI composition isn't ported yet). "back_buffer" is what the game drew into, or frame
+   // generation's HUD-less scene, of the same description. It has to be in PRESENT and is left there.
+   // This copies it, then draws the "Display Composition" shader over it (see "PrepareD3D12NativePass()"). A back buffer that allows unordered access (Luma's proxy, see "SwapchainProxy"),
    // of a format with typed UAV loads, is composed in place by its compute shader instead, without the copy (64 MB at 4K fp16, and a copy per present). What it needs is the device's
    // ("DeviceData::display_composition"), made when it first draws.
-   // Each reason it doesn't draw is logged once.
-   void DrawDisplayCompositionD3D12(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, DeviceData& device_data, uint32_t custom_data_1, float custom_data_4, const D3D12DebugDrawSource& debug_source)
+   // False if it doesn't draw, each reason is logged once.
+   bool DrawDisplayCompositionD3D12(reshade::api::command_queue* queue, DeviceData& device_data, ID3D12Resource* back_buffer, uint32_t custom_data_1, float custom_data_4, const D3D12DebugDrawSource& debug_source, const char* trace_name)
    {
       auto* const native_device = reinterpret_cast<ID3D12Device*>(queue->get_device()->get_native());
       auto* const native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
-      // What the game drew into (ReShade's back buffer is the real one of a proxied swapchain)
-      const com_ptr<ID3D12Resource> game_back_buffer = GetGameBackBuffer(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()), swapchain->get_current_back_buffer_index());
-      ID3D12Resource* const back_buffer = game_back_buffer.get();
-      if (!back_buffer)
-      {
-         return;
-      }
-
       const D3D12_RESOURCE_DESC back_buffer_desc = back_buffer->GetDesc();
       auto& composition = device_data.display_composition;
       const std::unique_lock lock(composition.mutex);
@@ -11255,7 +12492,7 @@ namespace
       const std::optional<D3D12Passes::Recording> recording = PrepareD3D12NativePass(&composition, device_data, native_device, shader_hash, 10, back_buffer_desc.Format, "Display composition", "the image isn't composed", in_place);
       if (!recording)
       {
-         return;
+         return false;
       }
 
       // The pixel shader reads a copy of the back buffer while it writes the back buffer. The GPU can still run the commands that use the one replaced here.
@@ -11278,7 +12515,7 @@ namespace
             {
                reshade::log::message(reshade::log::level::error, "[Display composition] The device refused the copy of the back buffer, so the image isn't composed");
             }
-            return;
+            return false;
          }
       }
 
@@ -11379,19 +12616,52 @@ namespace
          D3D12Passes::Transition(list, debug_transition_resource, read_state, debug_source.state);
       }
 
-      if (SubmitD3D12NativePass(&composition, native_queue, device_data, "Display composition", "the image isn't composed"))
+      if (!SubmitD3D12NativePass(&composition, native_queue, device_data, "Display composition", "the image isn't composed"))
       {
-         composition.drawn_frame = cb_luma_global_settings.FrameIndex;
-         TraceLumaPass(nullptr, device_data, "Luma Display Composition", {{.resource = reinterpret_cast<uint64_t>(in_place ? back_buffer : composition.source.get()), .format = reshade::api::format(back_buffer_desc.Format)}},
-            {{.resource = reinterpret_cast<uint64_t>(back_buffer), .format = reshade::api::format(back_buffer_desc.Format)}});
+         return false;
       }
+      TraceLumaPass(nullptr, device_data, trace_name, {{.resource = reinterpret_cast<uint64_t>(in_place ? back_buffer : composition.source.get()), .format = reshade::api::format(back_buffer_desc.Format)}},
+         {{.resource = reinterpret_cast<uint64_t>(back_buffer), .format = reshade::api::format(back_buffer_desc.Format)}});
+      return true;
    }
 
 #if ENABLE_SWAPCHAIN_PROXY
+   // The pass of "EncodeSwapchainD3D12()": encodes "source" (scRGB fp16) into "target" (HDR10 PQ, or sRGB without "encode_pq"). Both are in PRESENT and left there.
+   // False if it doesn't draw.
+   bool DrawSwapchainEncodeD3D12(reshade::api::command_queue* queue, DeviceData& device_data, ID3D12Resource* source, ID3D12Resource* target, bool encode_pq, const char* trace_name)
+   {
+      auto* const native_device = reinterpret_cast<ID3D12Device*>(queue->get_device()->get_native());
+      auto* const native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+      const D3D12_RESOURCE_DESC target_desc = target->GetDesc();
+      auto& encode = device_data.swapchain_encode;
+      const std::unique_lock lock(encode.mutex);
+      const std::optional<D3D12Passes::Recording> recording = PrepareD3D12NativePass(&encode, device_data, native_device, CompileTimeStringHash("Swapchain Encode"), 1, target_desc.Format, "Swapchain encode", "the image is black");
+      if (!recording)
+      {
+         return false;
+      }
+
+      native_device->CreateRenderTargetView(target, nullptr, recording->rtv_cpu);
+      const D3D12_SHADER_RESOURCE_VIEW_DESC source_srv = {.Format = DXGI_FORMAT_R16G16B16A16_FLOAT, .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D = {.MipLevels = 1}};
+      native_device->CreateShaderResourceView(source, &source_srv, recording->srv_cpu);
+
+      // Both are in PRESENT at present, after the game's and the composition's command lists on this queue
+      ID3D12GraphicsCommandList* const list = recording->list;
+      D3D12Passes::Transition(list, source, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      D3D12Passes::Transition(list, target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      DrawD3D12NativePass(&encode, *recording, device_data, target_desc.Width, target_desc.Height, encode_pq ? 0u : 1u);
+      D3D12Passes::Transition(list, target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+      D3D12Passes::Transition(list, source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT);
+      const bool drawn = SubmitD3D12NativePass(&encode, native_queue, device_data, "Swapchain encode", "the image is black");
+      TraceLumaPass(nullptr, device_data, trace_name, {{.resource = reinterpret_cast<uint64_t>(source), .format = reshade::api::format::r16g16b16a16_float}},
+         {{.resource = reinterpret_cast<uint64_t>(target), .format = reshade::api::format(target_desc.Format)}});
+      return drawn;
+   }
+
    // The D3D12 counterpart of "DrawSwapchainEncode()", at the end of Luma's "present" on its queue: encodes the proxy of the current back buffer into the real one,
    // which ReShade's effects and overlay then draw on (its command list runs after this pass). Nothing else writes the real buffer before ReShade, so a pass
    // that can't draw leaves it black.
-   void DrawSwapchainEncodeD3D12(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain)
+   void EncodeSwapchainD3D12(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain)
    {
       // ReShade only makes D3D12 swapchains of "IDXGISwapChain3"
       auto* const native_swapchain = reinterpret_cast<IDXGISwapChain3*>(swapchain->get_native());
@@ -11417,33 +12687,40 @@ namespace
          return;
       }
 
-      reshade::api::device* const device = queue->get_device();
-      auto* const native_device = reinterpret_cast<ID3D12Device*>(device->get_native());
-      auto* const native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
-      DeviceData& device_data = *device->get_private_data<DeviceData>();
-      const D3D12_RESOURCE_DESC real_buffer_desc = real_buffer->GetDesc();
-      auto& encode = device_data.swapchain_encode;
-      const std::unique_lock lock(encode.mutex);
-      const std::optional<D3D12Passes::Recording> recording = PrepareD3D12NativePass(&encode, device_data, native_device, CompileTimeStringHash("Swapchain Encode"), 1, real_buffer_desc.Format, "Swapchain encode", "the image is black");
-      if (!recording)
+      DeviceData& device_data = *queue->get_device()->get_private_data<DeviceData>();
+      DrawSwapchainEncodeD3D12(queue, device_data, proxy.get(), real_buffer, entry->encode_pq, "Luma Swapchain Encode");
+
+#if ENABLE_FRAME_GENERATION
+      auto& frame_generation = device_data.frame_generation;
+      if (!IsFrameGenerationSwapchain(device_data, swapchain))
       {
          return;
       }
-
-      native_device->CreateRenderTargetView(real_buffer, nullptr, recording->rtv_cpu);
-      const D3D12_SHADER_RESOURCE_VIEW_DESC proxy_srv = {.Format = DXGI_FORMAT_R16G16B16A16_FLOAT, .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D = {.MipLevels = 1}};
-      native_device->CreateShaderResourceView(proxy.get(), &proxy_srv, recording->srv_cpu);
-
-      // Both are in PRESENT at present, after the game's and the composition's command lists on this queue
-      ID3D12GraphicsCommandList* const list = recording->list;
-      D3D12Passes::Transition(list, proxy.get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-      D3D12Passes::Transition(list, real_buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
-      DrawD3D12NativePass(&encode, *recording, device_data, real_buffer_desc.Width, real_buffer_desc.Height, entry->encode_pq ? 0u : 1u);
-      D3D12Passes::Transition(list, real_buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
-      D3D12Passes::Transition(list, proxy.get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT);
-      SubmitD3D12NativePass(&encode, native_queue, device_data, "Swapchain encode", "the image is black");
-      TraceLumaPass(nullptr, device_data, "Luma Swapchain Encode", {{.resource = reinterpret_cast<uint64_t>(proxy.get()), .format = reshade::api::format::r16g16b16a16_float}},
-         {{.resource = reinterpret_cast<uint64_t>(real_buffer), .format = reshade::api::format(real_buffer_desc.Format)}});
+      if (const com_ptr<ID3D12Resource> scene = GetFrameGenerationScene(device_data))
+      {
+         com_ptr<ID3D12Resource> hudless;
+         {
+            const std::unique_lock lock(frame_generation.mutex);
+            com_ptr<ID3D12Resource>& frame_hudless = frame_generation.hudless[frame_generation.scene_index];
+            if (!frame_hudless)
+            {
+               const D3D12_HEAP_PROPERTIES default_heap = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+               D3D12_RESOURCE_DESC hudless_desc = frame_generation.scene_desc;
+               hudless_desc.Format = real_buffer->GetDesc().Format;
+               hudless_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+               if (SUCCEEDED(device_data.native_device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &hudless_desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&frame_hudless))))
+               {
+                  frame_hudless->SetName(L"Luma frame generation HUD-less");
+               }
+            }
+            hudless = frame_hudless;
+         }
+         if (!hudless || !DrawSwapchainEncodeD3D12(queue, device_data, scene.get(), hudless.get(), entry->encode_pq, "Luma Swapchain Encode (HUD-less)"))
+         {
+            frame_generation.scene_frame_id = 0;
+         }
+      }
+#endif
    }
 #endif // ENABLE_SWAPCHAIN_PROXY
 #endif // DX12
@@ -11492,8 +12769,14 @@ namespace
 #endif
 
 #if ENABLE_REFLEX
-      if (device_data.reflex.markers && device_data.reflex.swapchain == swapchain)
+      bool marks_reflex = device_data.reflex.markers && device_data.reflex.swapchain == swapchain;
+#if ENABLE_FRAME_GENERATION
+      marks_reflex &= !device_data.frame_generation.owns_latency || !IsFrameGenerationSwapchain(device_data, swapchain);
+#endif
+      if (marks_reflex)
+      {
          Reflex::OnPresent(native_device, device_data.reflex);
+      }
 #endif
 
 #if DEVELOPMENT
@@ -11598,6 +12881,13 @@ namespace
       // The composition shader writes linear (scRGB) or PQ values: a swapchain left in gamma space (not upgraded) already shows the
       // vanilla image, so only the debug draw goes there
       const bool output_composable = output_linear || output_pq_bt2020;
+#if ENABLE_FRAME_GENERATION
+      const bool generates_frames = IsFrameGenerationSwapchain(device_data, swapchain);
+      if (generates_frames)
+      {
+         DropFrameGenerationSceneUnderEffects(device_data);
+      }
+#endif
       if (!force_disable_display_composition && (needs_debug_draw_texture || (output_composable && (needs_reencoding || needs_gamma_correction || ui_needs_scaling || ui_needs_composition || needs_gamut_mapping))))
       {
 #if DX11
@@ -11894,6 +13184,18 @@ namespace
             // Note: we don't really need to re-apply our custom cbuffers in most games (e.g. Prey), they are on indexes that are never used by the game's code
             DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, device_data.native_vertex_shaders[CompileTimeStringHash("Copy VS")].get(), device_data.native_pixel_shaders[CompileTimeStringHash("Display Composition")].get(), device_data.display_composition_srv.get(), target_resource_texture_view.get(), target_desc.Width, target_desc.Height, false);
 
+#if ENABLE_FRAME_GENERATION
+            // The scene without the UI goes through the same pass, in place too
+            if (generates_frames && HasFrameGenerationScene(device_data))
+            {
+               ID3D11ShaderResourceView* const null_srv = nullptr;
+               native_device_context->PSSetShaderResources(1, 1, &null_srv);
+               native_device_context->CopySubresourceRegion(device_data.display_composition_texture.get(), 0, 0, 0, 0, device_data.frame_generation.scene.get(), 0, nullptr);
+               DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, device_data.native_vertex_shaders[CompileTimeStringHash("Copy VS")].get(), device_data.native_pixel_shaders[CompileTimeStringHash("Display Composition")].get(),
+                  device_data.display_composition_srv.get(), device_data.frame_generation.scene_rtv.get(), target_desc.Width, target_desc.Height, false);
+            }
+#endif
+
 #if DEVELOPMENT
             {
                const auto lock_trace = LockTraceIfRunning();
@@ -11944,10 +13246,20 @@ namespace
 #endif // DEVELOPMENT
          }
 #else
-#if DEVELOPMENT
-         DrawDisplayCompositionD3D12(queue, swapchain, device_data, custom_const_buffer_data_1, custom_const_buffer_data_4, debug_draw_source);
-#else
-         DrawDisplayCompositionD3D12(queue, swapchain, device_data, custom_const_buffer_data_1, custom_const_buffer_data_4, {});
+#if !DEVELOPMENT
+         const D3D12DebugDrawSource debug_draw_source;
+#endif
+         // What the game drew into (ReShade's back buffer is the real one of a proxied swapchain)
+         const com_ptr<ID3D12Resource> game_back_buffer = GetGameBackBuffer(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()), swapchain->get_current_back_buffer_index());
+         if (game_back_buffer && DrawDisplayCompositionD3D12(queue, device_data, game_back_buffer.get(), custom_const_buffer_data_1, custom_const_buffer_data_4, debug_draw_source, "Luma Display Composition"))
+         {
+            device_data.display_composition.drawn_frame = cb_luma_global_settings.FrameIndex;
+         }
+#if ENABLE_FRAME_GENERATION
+         if (const com_ptr<ID3D12Resource> scene = (generates_frames ? GetFrameGenerationScene(device_data) : nullptr); scene && !DrawDisplayCompositionD3D12(queue, device_data, scene.get(), custom_const_buffer_data_1, custom_const_buffer_data_4, {}, "Luma Display Composition (HUD-less)"))
+         {
+            device_data.frame_generation.scene_frame_id = 0;
+         }
 #endif
 #endif // DX11
       }
@@ -12083,7 +13395,29 @@ namespace
 #if ENABLE_SWAPCHAIN_PROXY && DX11
       DrawSwapchainEncode(queue->get_device(), queue->get_immediate_command_list(), (IDXGISwapChain*)(swapchain->get_native()), (HWND)(swapchain->get_hwnd()));
 #elif ENABLE_SWAPCHAIN_PROXY
-      DrawSwapchainEncodeD3D12(queue, swapchain);
+      EncodeSwapchainD3D12(queue, swapchain);
+#endif
+#if ENABLE_FRAME_GENERATION
+      if (generates_frames)
+      {
+         ConfigureFrameGeneration(swapchain, device_data);
+      }
+#if DX11
+      else if (GetFrameGenerationShell() == reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()))
+      {
+         SetD3D11PresentDesc(device_data, {});
+      }
+#endif
+#endif
+#if ENABLE_REFLEX
+      if (UsesPresentPacer(device_data, swapchain))
+      {
+#if DX12
+         device_data.present_pacer.OnPresent(reinterpret_cast<ID3D12CommandQueue*>(queue->get_native()));
+#else
+         device_data.present_pacer.OnPresent(native_device_context);
+#endif
+      }
 #endif
 
 #if DEVELOPMENT && DX11
@@ -21279,10 +22613,7 @@ namespace
                {
                   if (!enabled)
                   {
-                     // Grey out text
-                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 1.0f));
-                     ImGui::Selectable(name, false, ImGuiSelectableFlags_Disabled);
-                     ImGui::PopStyleColor();
+                     DrawUnavailableComboItem(name);
                   }
                   else
                   {
@@ -21443,6 +22774,157 @@ namespace
             }
 #endif // ENABLE_SR
 
+#if ENABLE_FRAME_GENERATION
+            {
+               const auto& frame_generation = device_data.frame_generation;
+               const FrameGenerationStatus status = GetFrameGenerationStatus(device_data);
+               const FrameGeneration::Type started_type = status.started_type;
+               const char* const problem = status.problem;
+               const FrameGeneration::Limits& limits = status.limits;
+               const bool proxied = frame_generation.swapchain != nullptr;
+               const bool is_on = frame_generation_type != FrameGeneration::Type::Off;
+               const bool needs_restart = frame_generation_type != started_type && !frame_generation.can_replace;
+
+               std::string preview = GetFrameGenerationName(frame_generation_type);
+               if (is_on && (frame_generation.unavailable_reasons[size_t(frame_generation_type)] || (frame_generation_type == started_type && !proxied)))
+               {
+                  preview += " (unavailable)";
+               }
+               else if (needs_restart)
+               {
+                  preview += " (restart the game)";
+               }
+               else if (is_on && frame_generation_type == started_type && !status.version.empty())
+               {
+                  preview += std::format(" ({})", status.version);
+               }
+
+               if (ImGui::BeginCombo("Frame Generation", preview.c_str()))
+               {
+                  // The UI's order, the values are the config's
+                  for (const FrameGeneration::Type type : {FrameGeneration::Type::Off, FrameGeneration::Type::DLSS, FrameGeneration::Type::FSR, FrameGeneration::Type::XeSS})
+                  {
+                     if (type > FrameGeneration::LAST_TYPE)
+                     {
+                        continue;
+                     }
+                     const char* const name = GetFrameGenerationName(type);
+                     if (const char* const unavailable_reason = frame_generation.unavailable_reasons[size_t(type)])
+                     {
+                        DrawUnavailableComboItem(name, unavailable_reason);
+                        continue;
+                     }
+                     const bool selected = frame_generation_type == type;
+                     if (ImGui::Selectable(name, selected))
+                     {
+                        frame_generation_type = type;
+                        reshade::set_config_value(runtime, NAME, "FrameGeneration", int(type));
+                     }
+                     if (selected)
+                     {
+                        ImGui::SetItemDefaultFocus();
+                     }
+                  }
+                  ImGui::EndCombo();
+               }
+               if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+               {
+                  const std::string status_text = (problem ? std::format("Not generating: {}.", problem) : std::format("Generating with {}.", GetFrameGenerationName(started_type)));
+                  ImGui::SetTooltip("Shows generated frames between the rendered ones, for smoother motion.\nWorks best from about 60 rendered FPS. Needs a Super Resolution type other than None.\nThe image freezes for a moment when it's changed.\n\n%s", status_text.c_str());
+               }
+
+               // As the Super Resolution's, but a generator that couldn't start warns outside the game's scenes too
+               if (is_on && (!problem || !proxied || device_data.has_drawn_main_post_processing_previous))
+               {
+                  ImGui::SameLine();
+                  ImGui::PushID("Frame Generation Active");
+                  ImGui::BeginDisabled();
+                  ImGui::SmallButton(problem ? ICON_FK_WARNING : ICON_FK_OK);
+                  ImGui::EndDisabled();
+                  ImGui::PopID();
+               }
+               if (is_on && proxied && limits.listed_multiplier > 2)
+               {
+                  const auto get_mode_name = [](uint32_t multiplier)
+                  {
+                     return multiplier == FrameGeneration::DYNAMIC_MULTIPLIER ? std::string("Dynamic") : std::format("{}x", multiplier);
+                  };
+                  const uint32_t running_multiplier = limits.Clamp(uint32_t(frame_generation_multiplier));
+                  if (ImGui::BeginCombo("Frame Generation Multiplier", get_mode_name(running_multiplier).c_str()))
+                  {
+                     const auto draw_mode = [&](uint32_t multiplier)
+                     {
+                        if (limits.Clamp(multiplier) != multiplier)
+                        {
+                           DrawUnavailableComboItem(get_mode_name(multiplier).c_str(), "Not supported by this GPU or its driver");
+                           return;
+                        }
+                        const bool selected = multiplier == running_multiplier;
+                        if (ImGui::Selectable(get_mode_name(multiplier).c_str(), selected))
+                        {
+                           frame_generation_multiplier = int(multiplier);
+                           reshade::set_config_value(runtime, NAME, "FrameGenerationMultiplier", frame_generation_multiplier);
+                        }
+                        if (selected)
+                        {
+                           ImGui::SetItemDefaultFocus();
+                        }
+                     };
+                     for (uint32_t multiplier = 2; multiplier <= limits.listed_multiplier; multiplier++)
+                     {
+                        draw_mode(multiplier);
+                     }
+                     if (limits.lists_dynamic)
+                     {
+                        draw_mode(FrameGeneration::DYNAMIC_MULTIPLIER);
+                     }
+                     ImGui::EndCombo();
+                  }
+                  if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                  {
+                     ImGui::SetTooltip("How many frames are shown for each rendered one.\nMore of them look smoother, but don't make the game respond faster.\nDynamic (DLSS only) changes it by itself to reach the target FPS.");
+                  }
+                  if (running_multiplier == FrameGeneration::DYNAMIC_MULTIPLIER)
+                  {
+                     if (ImGui::SliderInt("Frame Generation Target FPS", &frame_generation_target_fps, 0, FRAME_GENERATION_MAX_TARGET_FPS, frame_generation_target_fps == 0 ? "Display refresh rate" : "%d", ImGuiSliderFlags_AlwaysClamp))
+                     {
+                        reshade::set_config_value(runtime, NAME, "FrameGenerationTargetFPS", frame_generation_target_fps);
+                     }
+                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                     {
+                        ImGui::SetTooltip("The FPS to reach, with the generated frames. At most just below the display's refresh rate.\nIf another frame limiter is on, set it to the same FPS: with a lower limit, Dynamic generates as many frames as it can and renders few.\nWith VSync on, leave it at the display's refresh rate.");
+                     }
+                  }
+               }
+               if (is_on && proxied)
+               {
+                  DrawSettingCheckbox("Frame Generation FPS Limiter", "FrameGenerationFPSLimiter", &frame_generation_limit_fps, true, "Keeps the FPS, with the generated frames, just below the display's refresh rate (or at Dynamic's target).\nOther frame limiters (e.g. Display Commander or ReLimiter) may not count the generated frames, and let the FPS go up to twice their limit or more.\nIf Dynamic goes over its target with Display Commander, set its Reflex mode to \"Game Defaults\".");
+               }
+#if DEVELOPMENT
+               // Also with the setting off while the proxy runs, to compare
+               if (proxied)
+               {
+                  const auto& pacing = frame_generation.pacing;
+                  ImGui::Text("Output:    %6.1f FPS (%.1f rendered, x%.2f)", pacing.output_fps, pacing.rendered_fps, pacing.rendered_fps > 0.f ? pacing.output_fps / pacing.rendered_fps : 0.f);
+                  ImGui::Text("Rendered:  %6.2f ms (longest %.2f ms)", pacing.frame_ms, pacing.max_frame_ms);
+                  ImGui::Text("Generated: %llu of %llu frames", status.stats.generated, status.stats.real);
+                  ImGui::Text("Limits:    up to %ux, Dynamic %s", limits.max_multiplier, limits.dynamic ? "supported" : "not supported");
+                  ImGui::Text("Pacing:    target %.1f FPS, limit %.1f FPS (display %.0f Hz)", frame_generation.target_fps, frame_generation.fps_limit, frame_generation.refresh_rate);
+#if ENABLE_REFLEX && DX12
+                  const auto& driver = frame_generation.driver_status;
+                  ImGui::Text("Driver:    sleep %u us, x%u, Dynamic %s (target %u us), VRR %s", driver.sleepIntervalUs, uint32_t(driver.fgMultiplier), driver.bDfgControl ? "on" : "off", driver.dfgFrameTimeTargetUs, driver.bFsVrr ? "on" : "off");
+#endif
+                  ImGui::Text("Scene:     %s", frame_generation.used_hudless ? "without the UI" : (frame_generation.no_hudless_reason ? frame_generation.no_hudless_reason : "with the UI, or not generating"));
+                  ImGui::Text("Status:    %s", problem ? problem : "generating");
+               }
+               else
+               {
+                  ImGui::Text("Status:    %s", problem ? problem : "no swapchain");
+               }
+#endif
+            }
+#endif // ENABLE_FRAME_GENERATION
+
 #if ENABLE_REFLEX
             {
                const Reflex::State reflex_state = device_data.reflex.state;
@@ -21450,12 +22932,21 @@ namespace
                const int reflex_mode_i = int(reflex_mode);
                // Disabled, it shows who has Reflex instead of Luma's unused mode
                const char* reflex_preview = reflex_modes[reflex_mode_i];
+               const char* reflex_label = "NVIDIA Reflex Low Latency";
                const char* reflex_tooltip = "NVIDIA Reflex reduces system latency and increases PC responsiveness.\n\"On + Boost\" can slightly increase GPU power draw.";
+               bool reflex_locked = reflex_state > Reflex::State::Running;
                switch (reflex_state)
                {
                case Reflex::State::Unsupported:
-                  reflex_preview = "Unsupported";
-                  reflex_tooltip = "Requires an NVIDIA GPU and driver.";
+                  if (device_data.present_pacer.IsUnsupported())
+                  {
+                     reflex_preview = "Unsupported";
+                     reflex_tooltip = "Requires an NVIDIA GPU, or a newer version of Windows.";
+                     break;
+                  }
+                  reflex_label = "Low Latency";
+                  reflex_tooltip = "Reduces system latency and increases PC responsiveness.\nLuma does it itself, as NVIDIA Reflex needs an NVIDIA GPU. \"On + Boost\" is the same as \"On\" here.\nTurn it off if the game or another tool already does the same (e.g. AMD Anti-Lag 2).";
+                  reflex_locked = false;
                   break;
                case Reflex::State::Other:
                   reflex_preview = "Handled by the game or a tool";
@@ -21466,10 +22957,35 @@ namespace
                   reflex_tooltip = "Off while NVIDIA Smooth Motion is on for this game: it already turns on the driver's low latency mode itself,\nand NVIDIA Reflex on top of it gains nothing.";
                   break;
                default:
+                  if (device_data.reflex.overridden)
+                  {
+                     reflex_preview = "Controlled by another tool";
+                     reflex_tooltip = "Another tool (e.g. ReLimiter or Display Commander) replaced Luma's NVIDIA Reflex mode with its own.\nIn Display Commander, set its Reflex mode to \"Game Defaults\" to use Luma's.";
+                  }
                   break;
                }
-               ImGui::BeginDisabled(reflex_state > Reflex::State::Running);
-               if (ImGui::BeginCombo("NVIDIA Reflex Low Latency", reflex_preview))
+#if ENABLE_FRAME_GENERATION && DX11
+               if (FrameGeneration::D3D11Swapchain::current)
+               {
+                  reflex_label = "Low Latency";
+                  reflex_preview = reflex_modes[reflex_mode_i];
+                  reflex_tooltip = "Reduces system latency and increases PC responsiveness, on any GPU.\nLuma does it itself, as NVIDIA Reflex doesn't work together with this game's Frame Generation support.\n\"On + Boost\" is only different from \"On\" with DLSS Frame Generation.";
+                  reflex_locked = false;
+               }
+#elif ENABLE_FRAME_GENERATION
+               if (device_data.frame_generation.owns_latency)
+               {
+                  reflex_preview = "Handled by Frame Generation";
+                  reflex_tooltip = "The running Frame Generation comes with its own latency reduction, which stays on with it (with Boost if \"On + Boost\" was selected here).";
+                  if (frame_generation_started_type == FrameGeneration::Type::XeSS)
+                  {
+                     reflex_tooltip = "The running Frame Generation comes with its own latency reduction (Intel XeLL).\nOn GPUs other than Intel's, it only works while frames are being generated.";
+                  }
+                  reflex_locked = true;
+               }
+#endif
+               ImGui::BeginDisabled(reflex_locked);
+               if (ImGui::BeginCombo(reflex_label, reflex_preview))
                {
                   for (int i = 0; i < IM_ARRAYSIZE(reflex_modes); i++)
                   {
@@ -21501,6 +23017,8 @@ namespace
                }
                else
                   ImGui::TextUnformatted("Latency: no driver reports");
+               ImGui::Checkbox("Force Luma's Frame Pacer", &force_present_pacer);
+               ImGui::Text("Pacer:     %6.2f ms latency, %.2f ms sleep", device_data.present_pacer.latency_ms, device_data.present_pacer.sleep_ms);
 #endif
             }
 #endif // ENABLE_REFLEX
@@ -22679,7 +24197,6 @@ namespace
                      swap_chain_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
                      if (prevent_fullscreen_state) // TODO: test this
                      {
-                        swap_chain_flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
                         swap_chain_flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
                      }
                      else
@@ -22693,6 +24210,10 @@ namespace
                         const std::shared_lock lock(device_data.mutex);
 
                         native_swapchain = device_data.GetMainNativeSwapchain();
+                        // The game's or Luma's, a resize can't change it
+                        DXGI_SWAP_CHAIN_DESC native_swapchain_desc = {};
+                        native_swapchain->GetDesc(&native_swapchain_desc);
+                        swap_chain_flags |= native_swapchain_desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
                         SwapchainData& swapchain_data = *(*device_data.swapchains.begin())->get_private_data<SwapchainData>();
 
@@ -23432,6 +24953,20 @@ void Init(bool async)
       reshade::get_config_value(runtime, NAME, "ReflexMode", reflex_mode_i);
       reflex_mode = Reflex::Mode(std::clamp(reflex_mode_i, int(Reflex::Mode::Off), int(Reflex::Mode::Boost)));
 #endif
+#if ENABLE_FRAME_GENERATION
+      int frame_generation_type_i = int(frame_generation_type);
+      reshade::get_config_value(runtime, NAME, "FrameGeneration", frame_generation_type_i);
+      const bool is_known_type = frame_generation_type_i >= 0 && frame_generation_type_i <= int(FrameGeneration::LAST_TYPE);
+      frame_generation_type = (is_known_type ? FrameGeneration::Type(frame_generation_type_i) : FrameGeneration::Type::Off);
+      reshade::get_config_value(runtime, NAME, "FrameGenerationMultiplier", frame_generation_multiplier);
+      if (frame_generation_multiplier != int(FrameGeneration::DYNAMIC_MULTIPLIER))
+      {
+         frame_generation_multiplier = std::clamp(frame_generation_multiplier, 2, int(FrameGeneration::MAX_MULTIPLIER));
+      }
+      reshade::get_config_value(runtime, NAME, "FrameGenerationTargetFPS", frame_generation_target_fps);
+      frame_generation_target_fps = std::clamp(frame_generation_target_fps, 0, FRAME_GENERATION_MAX_TARGET_FPS);
+      reshade::get_config_value(runtime, NAME, "FrameGenerationFPSLimiter", frame_generation_limit_fps);
+#endif
       int display_mode_i = int(cb_luma_global_settings.DisplayMode);
       reshade::get_config_value(runtime, NAME, "DisplayMode", display_mode_i);
       cb_luma_global_settings.DisplayMode = DisplayModeType(display_mode_i);
@@ -23989,12 +25524,12 @@ BOOL APIENTRY CoreMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved)
       reshade::register_event<reshade::addon_event::execute_secondary_command_list>(OnExecuteSecondaryCommandList);
 
       reshade::register_event<reshade::addon_event::present>(OnPresent);
-#if ENABLE_REFLEX
+#if ENABLE_REFLEX || ENABLE_FRAME_GENERATION || DX12
       reshade::register_event<reshade::addon_event::finish_present>(OnFinishPresent);
 #endif
 
       reshade::register_event<reshade::addon_event::reshade_present>(OnReShadePresent);
-#if ENABLE_SWAPCHAIN_PROXY
+#if ENABLE_SWAPCHAIN_PROXY || ENABLE_FRAME_GENERATION
       reshade::register_event<reshade::addon_event::init_effect_runtime>(OnInitEffectRuntime);
       reshade::register_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyEffectRuntime);
 #endif
@@ -24208,12 +25743,12 @@ BOOL APIENTRY CoreMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved)
       reshade::unregister_event<reshade::addon_event::execute_secondary_command_list>(OnExecuteSecondaryCommandList);
 
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
-#if ENABLE_REFLEX
+#if ENABLE_REFLEX || ENABLE_FRAME_GENERATION || DX12
       reshade::unregister_event<reshade::addon_event::finish_present>(OnFinishPresent);
 #endif
 
       reshade::unregister_event<reshade::addon_event::reshade_present>(OnReShadePresent);
-#if ENABLE_SWAPCHAIN_PROXY
+#if ENABLE_SWAPCHAIN_PROXY || ENABLE_FRAME_GENERATION
       reshade::unregister_event<reshade::addon_event::init_effect_runtime>(OnInitEffectRuntime);
       reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyEffectRuntime);
 #endif
@@ -24240,6 +25775,9 @@ BOOL APIENTRY CoreMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved)
 #if DEVELOPMENT
          D3D12CommandSignatures::Remove();
 #endif
+#if ENABLE_FRAME_GENERATION
+         FrameGeneration::SwapchainHook::Uninstall();
+#endif
 #endif
 #if ENABLE_SWAPCHAIN_PROXY
          SwapchainProxy::RemoveHooks();
@@ -24249,6 +25787,13 @@ BOOL APIENTRY CoreMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved)
          UninitializeMinHook();
 #endif
       }
+#if ENABLE_FRAME_GENERATION
+      else
+      {
+         // A game that exits without destroying its swapchain: the generator's destructor would wait for threads that are gone by now
+         static_cast<void>(FrameGeneration::state.generator.release());
+      }
+#endif
 
       // In case our threads are still not joined, detach them and safely do a busy loop
       // until they finished running, so we don't risk them reading/writing to stale memory.

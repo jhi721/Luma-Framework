@@ -113,6 +113,8 @@
     <ClCompile Include="..\..\Core\utils\system.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="FrameGeneration.h" />
+    <ClInclude Include="..\..\Core\fg\FrameGenerationBridgeProtocol.h" />
     <ClInclude Include="..\..\Core\sr_bridge\SRBridgeProtocol.h" />
     <ClInclude Include="..\..\Core\sr_bridge\D3D12SRRunner.h" />
   </ItemGroup>

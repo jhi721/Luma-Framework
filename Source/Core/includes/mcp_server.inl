@@ -4323,6 +4323,57 @@ namespace Mcp
       w.Field("sr_type", SR::GetTypeName(device_data.sr_type));
       w.Field("sr_suppressed", device_data.sr_suppressed.load()).Field("force_reset_sr", device_data.force_reset_sr.load());
       w.Field("sr_render_resolution_scale", device_data.sr_render_resolution_scale.load());
+#if ENABLE_REFLEX
+      {
+         // In ms, as in the UI. The pacer's stay at the last ones once it stops.
+         const Reflex::LatencyStats& reflex_stats = device_data.reflex.latency_stats;
+         const PresentPacer& pacer = device_data.present_pacer;
+         w.Key("latency").BeginObject().Field("reflex_state", Reflex::state_names[size_t(device_data.reflex.state)]).Field("reflex_overridden", device_data.reflex.overridden).Field("reflex_latency_ms", reflex_stats.latency_ms).Field("reflex_sleep_ms", reflex_stats.sleep_ms);
+         w.Field("pacer_unsupported", pacer.IsUnsupported()).Field("pacer_latency_ms", pacer.latency_ms).Field("pacer_sleep_ms", pacer.sleep_ms).EndObject();
+      }
+#endif
+#if ENABLE_FRAME_GENERATION
+      {
+         const auto& frame_generation = device_data.frame_generation;
+         const FrameGenerationStatus status = GetFrameGenerationStatus(device_data);
+         const FrameGeneration::Type running_type = (status.has_generator ? status.started_type : FrameGeneration::Type::Off);
+         // The states are the last present's
+         w.Key("frame_generation").BeginObject().Field("type", GetFrameGenerationName(frame_generation_type)).Field("running", GetFrameGenerationName(running_type)).Field("version", status.version);
+         w.Field("proxied", frame_generation.swapchain != nullptr).Field("owns_latency", frame_generation.owns_latency).Field("generating", status.problem == nullptr).Field("can_replace", frame_generation.can_replace);
+         if (status.problem)
+         {
+            w.Field("not_generating_reason", status.problem);
+         }
+         if (status.failure)
+         {
+            w.Field("failure", status.failure);
+         }
+         w.Field("frame_id", frame_generation.frame_id.load()).Field("real_frames", status.stats.real).Field("generated_frames", status.stats.generated);
+         w.Field("prepared_frames", frame_generation.prepared_frames).Field("scene_frames", frame_generation.scene_frames).Field("frame_ms", frame_generation.frame_ms.load()).Field("used_hudless", frame_generation.used_hudless);
+#if DX11
+         // One of each per frame: the canvas or back buffer copied before the UI, and the final blit drawn without it (not needed if the UI is drawn into the back buffer)
+         w.Field("ui_starts", frame_generation.ui_starts).Field("replayed_blits", frame_generation.replayed_blits);
+#endif
+         w.Field("last_paused_frame_id", frame_generation.paused_frame_id.load());
+         // The multiplier is the one that runs, 0 is Dynamic
+         w.Field("multiplier", status.limits.Clamp(uint32_t(frame_generation_multiplier))).Field("max_multiplier", status.limits.max_multiplier).Field("dynamic_supported", status.limits.dynamic);
+         // Over the last 0.5 s, as in the UI
+         w.Field("rendered_fps", frame_generation.pacing.rendered_fps).Field("output_fps", frame_generation.pacing.output_fps).Field("average_frame_ms", frame_generation.pacing.frame_ms).Field("max_frame_ms", frame_generation.pacing.max_frame_ms);
+         w.Field("prepares_during_present", frame_generation.prepares_during_present.load());
+         w.Field("target_fps", frame_generation.target_fps).Field("fps_limit", frame_generation.fps_limit).Field("refresh_rate", frame_generation.refresh_rate);
+#if ENABLE_REFLEX && DX12
+         // Of the driver, whoever set it
+         const NV_GET_SLEEP_STATUS_PARAMS& driver = frame_generation.driver_status;
+         w.Key("driver").BeginObject().Field("low_latency", driver.bLowLatencyMode != 0).Field("game_sleep", driver.bUseGameSleep != 0).Field("sleep_interval_us", uint32_t(driver.sleepIntervalUs)).Field("multiplier", uint32_t(driver.fgMultiplier));
+         w.Field("dynamic", driver.bDfgControl != 0).Field("dynamic_target_us", uint32_t(driver.dfgFrameTimeTargetUs)).Field("vrr", driver.bFsVrr != 0).Field("vsync_forced", driver.bCplVsyncOn != 0).Field("iflip", driver.bFullscreenIFlip != 0).EndObject();
+#endif
+         if (frame_generation.no_hudless_reason)
+         {
+            w.Field("no_hudless_reason", frame_generation.no_hudless_reason);
+         }
+         w.EndObject();
+      }
+#endif
 #else
       w.EndArray();
       job->read_args.emplace("history");
@@ -5427,6 +5478,28 @@ namespace Mcp
             device_data.sr_type_selected = type;
             return std::string(); }}});
 #endif
+#if ENABLE_REFLEX
+      // As the "Low Latency" combo, not saved to the config: 0 Off, 1 On, 2 On + Boost
+      static_assert(sizeof(Reflex::Mode) == sizeof(int));
+      RegisterInts({{"core.reflex_mode", reinterpret_cast<int*>(&reflex_mode), 0, int(Reflex::Mode::Boost)}});
+      // Luma's pacer instead of Reflex, to test it on NVIDIA ("latency" in "luma_sr_state")
+      RegisterToggles({{"core.force_present_pacer", &force_present_pacer}});
+#endif
+#if ENABLE_FRAME_GENERATION
+      // As the "Frame Generation" combo, not saved to the config: 0 Off, 1 FSR, 2 DLSS, 3 XeSS (64-bit games only). A change replaces the running one ("frame_generation" in "luma_sr_state")
+      static_assert(sizeof(FrameGeneration::Type) == sizeof(int));
+      RegisterInts({{"core.frame_generation", reinterpret_cast<int*>(&frame_generation_type), 0, int(FrameGeneration::LAST_TYPE)}});
+      // As "Frame Generation Multiplier" and its target, not saved either: 0 Dynamic, else the frames shown per rendered one (1 is 2). What the generator can't do runs as the nearest it can
+      RegisterInts({{"core.frame_generation_multiplier", &frame_generation_multiplier, 0, int(FrameGeneration::MAX_MULTIPLIER)}, {"core.frame_generation_target_fps", &frame_generation_target_fps, 0, FRAME_GENERATION_MAX_TARGET_FPS}});
+      RegisterToggles({{"core.frame_generation_limit_fps", &frame_generation_limit_fps}, {"core.frame_generation_async_compute", &frame_generation_async_compute}});
+      // As a game's menu does it ("PauseFrameGeneration()"): nothing is generated, but the generator stays
+      RegisterToggles({{"core.frame_generation_pause", &frame_generation_paused}});
+      // Of the shown frames, instead of the limit Dynamic brings: 0 none, -1 Luma's own
+      RegisterInts({{"core.frame_generation_fps_limit", &frame_generation_fps_limit, -1, FRAME_GENERATION_MAX_TARGET_FPS}});
+      // The generator's debug drawing, as bits (8 is ignored). FSR: 1 tear lines, 2 reset indicators, 4 debug view, 16 pacing lines.
+      // XeSS: 1 marks the generated frames, 2 shows only them, 4 shows failed ones as black, 16 composites the UI instead of interpolating it.
+      RegisterInts({{"core.frame_generation_debug", &frame_generation_debug_flags, 0, 23}});
+#endif
 #if DX11
       // "DrawSMAA" and "DrawBloom"'s intermediates, the bloom's mips through "mip"
       RegisterTextures({{"core.smaa_edges", [](DeviceData& device_data) -> ID3D11DeviceChild*
@@ -5435,6 +5508,16 @@ namespace Mcp
             { return device_data.managed_resources.shader_resource_views["smaa_blending_weight_calculation"_h].get(); }},
          {"core.bloom", [](DeviceData& device_data) -> ID3D11DeviceChild*
             { return device_data.bloom.srv_mips_y[0].get(); }}});
+#if ENABLE_FRAME_GENERATION
+      // The scene without the UI: as the game drew it (Luma's display composition then runs over it in place, after this read), and the last present's encoded one
+      RegisterTextures({{"core.frame_generation_scene", [](DeviceData& device_data) -> ID3D11DeviceChild*
+                           { return device_data.frame_generation.scene.get(); }},
+         {"core.frame_generation_hudless", [](DeviceData& device_data) -> ID3D11DeviceChild*
+            { return device_data.frame_generation.hudless_rtv.get(); }},
+         // The whole frame, at the same point as "core.frame_generation_scene": outside the UI "luma_compare" should find no difference between them
+         {"core.frame_generation_frame", [](DeviceData& device_data) -> ID3D11DeviceChild*
+            { return device_data.frame_generation.swapchain ? GetGameBackBuffer(FrameGeneration::D3D11Swapchain::current).get() : nullptr; }}});
+#endif
 #else
       // The same ones, as the pass layer leaves them between its passes (shader resource states, see "DrawSMAA()" and "DrawBloom()"), with "core.bloom"'s mips through "mip"
       RegisterTextures({
@@ -5461,6 +5544,19 @@ namespace Mcp
          // Where "SR::SuperResolutionImpl::DrawData" has the output while NGX writes it. Nothing transitions it afterwards yet: a D3D12 caller of "Draw()" that does must say so here
          {"core.sr_output", [](DeviceData& device_data) -> DevTexture
             { return {device_data.sr_output_color.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS}; }},
+#endif
+#if ENABLE_FRAME_GENERATION
+         // The scene without the UI: as the game drew it (Luma's display composition then runs over it in place, after this read), and the last present's encoded one
+         {"core.frame_generation_scene", [](DeviceData& device_data) -> DevTexture
+            {
+               const std::shared_lock lock(device_data.frame_generation.mutex);
+               return {device_data.frame_generation.scenes[device_data.frame_generation.scene_index], D3D12_RESOURCE_STATE_COMMON};
+            }},
+         {"core.frame_generation_hudless", [](DeviceData& device_data) -> DevTexture
+            {
+               const std::shared_lock lock(device_data.frame_generation.mutex);
+               return {device_data.frame_generation.hudless[device_data.frame_generation.scene_index], D3D12_RESOURCE_STATE_COMMON};
+            }},
 #endif
          // The copy of the view the overlay's debug draw shows ("D3D12Readback::State::debug_copy"), read like the others at present
          {"core.debug_draw", [](DeviceData& device_data) -> DevTexture

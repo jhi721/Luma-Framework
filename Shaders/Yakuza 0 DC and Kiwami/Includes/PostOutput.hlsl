@@ -11,6 +11,19 @@ float4 YKR_RenderFBInput(float4 color)
    return max(color, 0.0);
 }
 
+// The brightest channel of a gamma-space color held at "peak" (in UI paper whites, 0: no limit), keeping the hue. A scale in linear light is its gamma root here
+float3 YKR_LimitToPeak(float3 color, float peak)
+{
+   return peak > 0.0 ? color * min(1.0, pow(peak, 1.0 / DefaultGamma) / max(max3(color), 1e-6)) : color;
+}
+
+// "uv" at its pixel's center: the dither's noise turns the rounding of an interpolated one into other noise, and the frame generation
+// takes the pixels where its HUD-less image differs for HUD
+float2 YKR_DitherUV(float2 uv, float2 size)
+{
+   return (floor(uv * size) + 0.5) / size;
+}
+
 // Vanilla's input never passed 1, so a brightening fade or "Screen Brightness" never passed white. The HDR input reaches the peak
 // already and nothing tonemaps after this pass: the brightest channel is held at the peak (the composition scales this image by
 // UIPaperWhite), keeping the hue. Then the anti-banding dither, one step of the output quantizer (8-bit SDR, 10-bit PQ HDR).
@@ -18,13 +31,11 @@ float4 YKR_RenderFBOutput(float4 result, float2 uv)
 {
    if (LumaSettings.DisplayMode != 0)
    {
-      const float peak = LumaSettings.PeakWhiteNits / max(LumaSettings.UIPaperWhiteNits, 1.0);
-      // A scale in linear light is its gamma root here
-      result.rgb *= min(1.0, pow(peak, 1.0 / DefaultGamma) / max(max3(result.rgb), 1e-6));
+      result.rgb = YKR_LimitToPeak(result.rgb, LumaSettings.PeakWhiteNits / max(LumaSettings.UIPaperWhiteNits, 1.0));
    }
    [branch] if (LumaSettings.GameSettings.Dithering > 0.5)
    {
-      ApplyOutputDithering(result.rgb, uv, true, LumaSettings.DisplayMode != 0, LumaSettings.UIPaperWhiteNits);
+      ApplyOutputDithering(result.rgb, YKR_DitherUV(uv, LumaSettings.SwapchainSize), true, LumaSettings.DisplayMode != 0, LumaSettings.UIPaperWhiteNits);
    }
    return result;
 }

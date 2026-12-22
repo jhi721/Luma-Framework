@@ -97,6 +97,7 @@ $useLumaNGX = Test-PropEnabled $vcxproj "UseLumaNGX"
 $useLumaFSR = Test-PropEnabled $vcxproj "UseLumaFSR"
 $useLumaXeSS = Test-PropEnabled $vcxproj "UseLumaXeSS"
 $useLumaSRBridge = Test-PropEnabled $vcxproj "UseLumaSRBridge"
+$useLumaFrameGeneration = (Test-PropEnabled $vcxproj "UseLumaFrameGeneration") -and ($Platform -eq "x64" -or $useLumaSRBridge)
 $useLumaD3D12SR = Test-PropEnabled $vcxproj "UseLumaD3D12SR"
 $useDgVoodoo = Test-PropEnabled $vcxproj "UseDgVoodoo"
 $useDgVoodooLinux = Test-PropEnabled $vcxproj "UseDgVoodooLinux"
@@ -210,8 +211,8 @@ try {
     $ffxHeader = Join-Path $repoRoot "Source\External\FidelityFX-API\api\include\ffx_api.h"
     if ($useLumaFSR -and $isD3D12 -and -not (Test-Path $ffxHeader)) {
         Write-Warning "FidelityFX API SDK not found ($ffxHeader): the addon was built without D3D12 FSR, its dlls aren't shipped"
-    } elseif (($useLumaFSR -and $isD3D12) -or $useLumaSRBridge -or $useLumaD3D12SR) {
-        foreach ($ffxDll in @("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll")) {
+    } elseif (($useLumaFSR -and $isD3D12) -or $useLumaSRBridge -or $useLumaD3D12SR -or $useLumaFrameGeneration) {
+        foreach ($ffxDll in @("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll") + @(if ($useLumaFrameGeneration) { "amd_fidelityfx_framegeneration_dx12.dll" })) {
             $ffxSrc = Join-Path $repoRoot "Source\External\FidelityFX-API\signedbin\$ffxDll"
             if (-not (Test-Path $ffxSrc)) {
                 Write-Error "$ffxDll not found: $ffxSrc"
@@ -237,8 +238,27 @@ try {
         }
     }
 
-    # The Luma license covers the shipped Luma shaders
     New-Item -ItemType Directory -Path "$tempDir\Licenses" -Force | Out-Null
+    if ($useLumaFrameGeneration) {
+        $externalDir = Join-Path $repoRoot "Source\External"
+        # 32-bit games generate in the SR bridge's helper, which has no XeSS and runs DLSS without Streamline
+        $isX64 = $Platform -eq "x64"
+        $dlssgDlls = $(if ($isX64) { "*.dll" } else { "nvngx_dlssg.dll" })
+        $dlssgLicenses = $(if ($isX64) { "*.license.txt" } else { "nvngx_dlss.license.txt" })
+        if ($isX64) {
+            foreach ($xefgDll in @("libxess_fg.dll", "libxell.dll")) {
+                Copy-Item (Join-Path $externalDir "XeSS\bin\$xefgDll") -Destination $tempDir -Force -ErrorAction Stop
+            }
+            Copy-Item (Join-Path $externalDir "Streamline\license.txt") -Destination "$tempDir\Licenses\Streamline_LICENSE.txt" -Force -ErrorAction Stop
+            Copy-Item (Join-Path $externalDir "XeSS\LICENSE.txt") -Destination "$tempDir\Licenses\XeSS_LICENSE.txt" -Force -ErrorAction Stop
+        }
+        # In its own folder: NGX loads every feature dll it finds next to the exe
+        New-Item -ItemType Directory -Path "$tempDir\Streamline" -Force | Out-Null
+        Copy-Item (Join-Path $externalDir "Streamline\bin\$dlssgDlls") -Destination "$tempDir\Streamline" -Force -ErrorAction Stop
+        Copy-Item (Join-Path $externalDir "Streamline\bin\$dlssgLicenses") -Destination "$tempDir\Streamline" -Force -ErrorAction Stop
+    }
+
+    # The Luma license covers the shipped Luma shaders
     Copy-Item (Join-Path $repoRoot "LICENSE.md") -Destination "$tempDir\Licenses\Luma_LICENSE.md" -Force
 
     # Addon at the zip root, under the canonical Luma-<Project>.addon name

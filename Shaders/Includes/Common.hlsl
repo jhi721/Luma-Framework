@@ -448,14 +448,14 @@ void ApplyDithering(inout float3 color, float2 uv, bool gammaSpace = true, float
 // Anti-banding dither of one output quantizer step: the 8 bit code in SDR, the 10 bit BT.2020 PQ code in HDR.
 // "gammaSpace": whether "color" is gamma encoded (else linear). "paperWhiteNits": the nits the display composition maps 1 to,
 // which places the PQ code steps (HDR only, floored at 1).
-void ApplyOutputDithering(inout float3 color, float2 uv, bool gammaSpace, bool hdr, float paperWhiteNits)
+void ApplyOutputDithering(inout float3 color, float2 uv, bool gammaSpace, bool hdr, float paperWhiteNits, uint frameIndex)
 {
    if (hdr)
    {
       const float pqScale = max(paperWhiteNits, 1.0) / HDR10_MaxWhiteNits;
       const float3 linearColor = gammaSpace ? gamma_to_linear(color, GCT_MIRROR) : color;
       float3 pq = Linear_to_PQ(BT709_To_BT2020(linearColor * pqScale), GCT_MIRROR);
-      ApplyDithering(pq, uv, true, 1.0, 10u, LumaSettings.FrameIndex, true);
+      ApplyDithering(pq, uv, true, 1.0, 10u, frameIndex, true);
       color = BT2020_To_BT709(PQ_to_Linear(pq, GCT_MIRROR)) / pqScale;
       if (gammaSpace)
       {
@@ -464,8 +464,13 @@ void ApplyOutputDithering(inout float3 color, float2 uv, bool gammaSpace, bool h
    }
    else
    {
-      ApplyDithering(color, uv, gammaSpace, 1.0, 8u, LumaSettings.FrameIndex, true);
+      ApplyDithering(color, uv, gammaSpace, 1.0, 8u, frameIndex, true);
    }
+}
+
+void ApplyOutputDithering(inout float3 color, float2 uv, bool gammaSpace, bool hdr, float paperWhiteNits)
+{
+   ApplyOutputDithering(color, uv, gammaSpace, hdr, paperWhiteNits, LumaSettings.FrameIndex);
 }
 
 // Fix up sharpening/blurring when done on HDR images in post processing. In SDR, the source color could only be between 0 and 1,

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -871,6 +872,7 @@ struct __declspec(uuid("cfebf6d4-d184-4e1a-ac14-09d088e560ca")) DeviceData
    std::unordered_set<reshade::api::swapchain*> swapchains;
 #if ENABLE_REFLEX
    Reflex::DeviceData reflex; // For the first swapchain (the only one expected)
+   PresentPacer present_pacer; // For the same one (see "UsesPresentPacer()")
 #endif
    std::unordered_set<uint64_t> back_buffers; // From all the swapchains (whether they are upgraded or not)
 #if DX12
@@ -1037,6 +1039,103 @@ struct __declspec(uuid("cfebf6d4-d184-4e1a-ac14-09d088e560ca")) DeviceData
    } display_composition;
    // The encode of the scRGB proxy into the real back buffer (see "DrawSwapchainEncodeD3D12()")
    NativePassD3D12 swapchain_encode;
+#endif // DX12 (reopened below)
+#if ENABLE_FRAME_GENERATION
+   // The device's side of frame generation, the generator itself is "FrameGeneration::state", under its own mutex (never locked together with this one).
+   // The game's recording threads use it too ("BeginFrameGenerationScene()", "PrepareFrameGeneration()").
+   struct FrameGenerationData
+   {
+#if DX12
+      std::shared_mutex mutex; // Guards the textures, "scene_index" and "scene_desc"
+      // They all rest in COMMON (PRESENT). The first of each is enough for generators that read them on the game's queue, in order with the lists that write them.
+      // FSR's async compute alternates between the two.
+      com_ptr<ID3D12Resource> scenes[2];   // The scene without the UI, which the game draws in the space of its own back buffer
+      com_ptr<ID3D12Resource> hudless[2];  // The scene encoded as the real back buffer, for a proxied scRGB swapchain (see "SwapchainProxy")
+      uint32_t scene_index = 0;            // The last one drawn, in both
+      D3D12_RESOURCE_DESC scene_desc = {}; // Of the game's back buffer. Empty without a swapchain, or if the device refused the texture.
+#else
+      // The scene without the UI, which the game draws in the space of its own back buffer (see "BeginFrameGenerationScene()")
+      com_ptr<ID3D11Texture2D> scene;
+      com_ptr<ID3D11ShaderResourceView> scene_srv;
+      com_ptr<ID3D11RenderTargetView> scene_rtv;
+      com_ptr<ID3D11RenderTargetView> hudless_rtv; // Of "FrameGeneration::D3D11Swapchain::GetHudless()"
+      // The game's canvas as it was before the UI, for the final blit (see "MarkUIStart()" and "ReplayFinalBlit()"). On the presenting thread only, as the rest of these.
+      com_ptr<ID3D11Texture2D> canvas;
+      com_ptr<ID3D11ShaderResourceView> canvas_srv;
+      DXGI_FORMAT canvas_view_format = DXGI_FORMAT_UNKNOWN; // As the final blit reads it, unknown before the first one
+      uint64_t canvas_frame_id = 0;                         // The frame "canvas" was copied in
+      uint64_t ui_start_frame_id = 0;                       // The last frame whose UI start was marked
+      void ReleaseTextures()
+      {
+         scene.reset();
+         scene_srv.reset();
+         scene_rtv.reset();
+         hudless_rtv.reset();
+         canvas.reset();
+         canvas_srv.reset();
+         canvas_frame_id = 0;
+      }
+#endif
+
+      std::atomic<const IDXGISwapChain*> swapchain = nullptr; // The native one if it's the generator's proxy (on D3D11, Luma's shell with a generator), else null
+      // Frame ids start at 1: 0 is none
+      std::atomic<uint64_t> frame_id = 1;          // Steps by one at the end of each present of "swapchain"
+      std::atomic<uint64_t> scene_frame_id = 0;    // The frame "scene" was drawn for
+      std::atomic<uint64_t> prepared_frame_id = 0; // The last frame the generator took the inputs of
+      std::atomic<uint64_t> paused_frame_id = 0;   // The last frame the game asked not to generate from (see "PauseFrameGeneration()")
+      // Literals for the UI: why it's paused, and why the game's inputs of this frame weren't taken (null if it gave none)
+      std::atomic<const char*> pause_reason = nullptr;
+      std::atomic<const char*> no_inputs_reason = nullptr;
+      std::atomic<float> frame_ms = 0.f; // Between the last two presents
+      std::chrono::steady_clock::time_point last_present;
+      uint32_t replace_presents = 0;                   // In a row with another generator selected than the one that runs
+      bool replacing = false;                          // The swapchain only resizes to get another generator, the game doesn't know. In the present only.
+      bool released = false;                           // The generator gave its memory back, as it isn't selected anymore but can't be replaced
+      bool can_replace = false;                        // Whether the generator can be replaced without the game noticing. Of the last present.
+      float refresh_rate = 0.f;                        // Of the window's display, 0 if unknown. Looked up again now and then.
+      uint32_t running_multiplier = 2;                 // Of the last present, as in "FrameGeneration::PresentDesc"
+      reshade::api::effect_runtime* runtime = nullptr; // ReShade's effects of "swapchain"
+      bool owns_latency = false;                       // Of the generator while "swapchain" is set (see "FrameGeneration::Generator::OwnsLatency()")
+      // Literals for the UI, by "FrameGeneration::Type": why this PC can't run it, null if it can. Checked once, with the device.
+      const char* unavailable_reasons[size_t(FrameGeneration::Type::XeSS) + 1] = {};
+      const char* start_failure = nullptr; // Why no generator can run at all
+      // Of the last present, null if it generated. Without a lock: ReShade's overlay and the dev MCP run inside the present that writes it.
+      const char* not_generating_reason = "Nothing was presented yet";
+#if DEVELOPMENT
+      // Of the last present, for the dev MCP
+      const char* no_hudless_reason = nullptr; // Null if it had a HUD-less image, or none was drawn
+      bool used_hudless = false;
+      uint32_t prepared_frames = 0;
+      uint32_t scene_frames = 0;
+#if DX11
+      uint32_t ui_starts = 0;      // "MarkUIStart()" copied the frame
+      uint32_t replayed_blits = 0; // "ReplayFinalBlit()" drew the scene
+#endif
+      // AMD wants no "Prepare()" during the proxy's present: the generated frame of that present would be a repeat
+      std::atomic<bool> presenting = false;
+      std::atomic<uint32_t> prepares_during_present = 0;
+      // Of the last window of presents, for the UI and the dev MCP. Written and read as "not_generating_reason"
+      struct Pacing
+      {
+         float rendered_fps = 0.f;
+         float output_fps = 0.f; // With the generated frames
+         float frame_ms = 0.f;   // Of the rendered frames, average and longest
+         float max_frame_ms = 0.f;
+      } pacing;
+      float target_fps = 0.f; // As given to the generator at the last present
+      float fps_limit = 0.f;  // The same, 0 for none
+#if ENABLE_REFLEX
+      NV_GET_SLEEP_STATUS_PARAMS driver_status = {}; // Whoever set it: a limiter tool changes it below Luma
+#endif
+      // The window in progress
+      float window_ms = 0.f;
+      float window_max_frame_ms = 0.f;
+      uint32_t window_presents = 0;
+      uint64_t window_first_generated = 0; // "FrameGeneration::Stats::generated" at its start
+#endif
+   } frame_generation;
+#endif
+#if DX12
 #if ENABLE_D3D12_PASSES
    // What a D3D12 pass drawn on the game's command lists ("DrawRCAS()", "DrawSMAA()") makes when it first draws (see "PrepareD3D12GamePass()").
    // "mutex" serializes its draws and guards the rest
@@ -1276,6 +1375,17 @@ struct __declspec(uuid("c5805458-2c02-4ebf-b139-38b85118d971")) SwapchainData
 
 #if DX11
    std::vector<com_ptr<ID3D11RenderTargetView>> display_composition_rtvs;
+#else
+   // Luma's own, null if the swapchain has none or the game waits on it. Waited on after each present, see "OnFinishPresent()".
+   HANDLE frame_latency_waitable_object = nullptr;
+
+   ~SwapchainData()
+   {
+      if (frame_latency_waitable_object)
+      {
+         CloseHandle(frame_latency_waitable_object);
+      }
+   }
 #endif
 
    // Whether the original SDR (vanilla) swapchain was linear space (e.g. sRGB formats)

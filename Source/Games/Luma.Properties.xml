@@ -26,6 +26,10 @@
                   DisplayName="FSR (FidelityFX)"
                   Description="Links AMD FidelityFX Super Resolution libraries."
                   Category="Features" />
+    <BoolProperty Name="UseLumaFrameGeneration"
+                  DisplayName="Frame generation"
+                  Description="Adds FSR, DLSS and XeSS frame generation (32-bit games: only FSR and DLSS, and they need the SR bridge; AMD's, NVIDIA's and Intel's signed dlls). The game gives it the inputs of its super resolution, so it also needs DLSS, FSR or XeSS."
+                  Category="Features" />
     <BoolProperty Name="UseLumaSafetyHook"
                   DisplayName="SafetyHook"
                   Description="Compiles the shared SafetyHook (and Zydis) hooking library, for game mods that hook engine code."

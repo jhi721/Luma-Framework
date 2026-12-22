@@ -257,9 +257,11 @@ namespace Reflex
       bool markers = false;               // The frame "frame_id" has Luma's markers
       uint32_t mode_presents = 0;         // Since Luma last set the sleep mode, or since the driver last agreed with it
       const char* other_reason = nullptr; // Why the state became "Other"
+      bool overridden = false;            // Another tool keeps the driver's low latency mode off while Luma's is on, see "OnFinishPresent()"
       bool pcl = false;                   // One of "PCL"'s users (while its frames are marked)
       bool sleep_hook = false;            // One of "SleepHook"'s users
       uint32_t other_sleeps_seen = 0;     // "SleepHook::other_sleeps" when this device started watching
+      uint64_t known_frame_id = 0;        // The last one of a frame generator that marked the frames itself, see "Restart()"
       // The device's first swapchain, the only one followed (only compared)
       std::atomic<void*> swapchain = nullptr;
 #if DEVELOPMENT
@@ -280,17 +282,17 @@ namespace Reflex
       return NvAPI_D3D_GetLatency(device, &latency) == NVAPI_OK ? &latency : nullptr;
    }
 
-   bool IsOtherFrame(uint64_t report_frame_id, uint64_t frame_id)
+   bool IsOtherFrame(uint64_t report_frame_id, const DeviceData& data)
    {
-      return report_frame_id != 0 && (report_frame_id > frame_id || report_frame_id < first_frame_id);
+      return report_frame_id > data.frame_id || (report_frame_id > data.known_frame_id && report_frame_id < first_frame_id);
    }
 
    // Whether the driver's last 64 frame reports hold markers Luma didn't set
-   bool HasOtherMarkers(IUnknown* device, uint64_t frame_id)
+   bool HasOtherMarkers(IUnknown* device, const DeviceData& data)
    {
       const NV_LATENCY_RESULT_PARAMS* const latency = GetLatencyReports(device);
       return latency && std::ranges::any_of(latency->frameReport, [&](const auto& frame)
-                           { return IsOtherFrame(frame.frameID, frame_id); });
+                           { return IsOtherFrame(frame.frameID, data); });
    }
 
 #if DEVELOPMENT
@@ -307,7 +309,7 @@ namespace Reflex
             stats.gpu_ms += frame.gpuActiveRenderTimeUs;
             stats.gpu_frame_ms += frame.gpuFrameTimeUs;
             stats.frames++;
-            stats.other_markers |= IsOtherFrame(frame.frameID, data->frame_id);
+            stats.other_markers |= IsOtherFrame(frame.frameID, *data);
          }
          // From microseconds
          if (stats.frames != 0)
@@ -409,7 +411,7 @@ namespace Reflex
       }
 
       // Another Reflex (the game's or a tool's) started later: leave it to that (and its sleep mode)
-      if (((had_markers && data->frame_id % check_interval == 0) || (data->applied_mode == Mode::Off && mode != Mode::Off)) && HasOtherMarkers(device, data->frame_id))
+      if (((had_markers && data->frame_id % check_interval == 0) || (data->applied_mode == Mode::Off && mode != Mode::Off)) && HasOtherMarkers(device, *data))
       {
          data->state = State::Other;
          data->other_reason = "other markers";
@@ -428,22 +430,32 @@ namespace Reflex
          }
          data->applied_mode = mode;
          data->mode_presents = 0;
+         data->overridden = false;
       }
       // Another owner of the sleep mode without markers of its own, or started later: while Luma's is on, the driver's stays off
       // or never sees Luma's sleep (e.g. Display Commander, which takes Luma's calls for the game's and applies its own mode).
+      // With the driver's off, Luma goes on: its sleep can't add a second wait then, and ReLimiter turns the mode off to wait inside
+      // Luma's sleep itself, timed by Luma's markers. It also ends by itself once the tool passes Luma's mode on again.
       // The driver's on while Luma's is off isn't one: the control panel's "Low Latency Mode" does that too.
       else if (mode != Mode::Off && ++data->mode_presents >= detection_presents && data->mode_presents % check_interval == 0)
       {
          NV_GET_SLEEP_STATUS_PARAMS status = {NV_GET_SLEEP_STATUS_PARAMS_VER};
-         if (NvAPI_D3D_GetSleepStatus(device, &status) != NVAPI_OK || (status.bLowLatencyMode && status.bUseGameSleep))
+         const bool has_status = NvAPI_D3D_GetSleepStatus(device, &status) == NVAPI_OK;
+         // Also when the mode just came back on, as the driver sees the sleep later than the mode
+         if (!has_status || (status.bLowLatencyMode && (status.bUseGameSleep || data->overridden)))
          {
             data->mode_presents = detection_presents;
+            data->overridden = false;
          }
          else if (data->mode_presents >= detection_presents + owner_presents)
          {
-            data->state = State::Other;
-            data->other_reason = !status.bLowLatencyMode ? "driver low latency off, Luma on" : "driver sees no sleep, Luma on";
-            return;
+            if (status.bLowLatencyMode)
+            {
+               data->state = State::Other;
+               data->other_reason = "driver sees no sleep, Luma on";
+               return;
+            }
+            data->overridden = true;
          }
       }
       if (had_markers)
@@ -476,6 +488,41 @@ namespace Reflex
       data->markers = true;
       SetMarker(device, data->frame_id, SIMULATION_START);
       SetMarker(device, data->frame_id, RENDERSUBMIT_START);
+   }
+
+   // At present, when the frame generator was replaced: those with their own latency reduction sleep and mark the frames (up to "last_frame_id") themselves, which isn't
+   // another owner, and set the driver's sleep mode over Luma's. If the new one is such a generator, "OnFinishPresent()" isn't called until the next replacement.
+   void Restart(DeviceData* data, uint64_t last_frame_id)
+   {
+      data->markers = false;
+      if (std::exchange(data->pcl, false))
+      {
+         PCL::Stop();
+      }
+      if (data->state > State::Running)
+      {
+         return;
+      }
+      if (!data->sleep_hook)
+      {
+         data->sleep_hook = SleepHook::Install();
+      }
+      data->other_sleeps_seen = SleepHook::other_sleeps;
+      data->presents = detection_presents; // The driver's status still shows the generator's sleeps
+      data->known_frame_id = last_frame_id;
+      data->state = State::Inactive;
+      data->applied_mode = Mode::Off;
+      data->mode_presents = 0;
+      data->overridden = false;
+   }
+
+   // After DLSS frame generation went: the driver would keep the multiplier Streamline gave it, and stretch every later limit by it. Not while Streamline runs, which
+   // only sets it when it changes.
+   void ResetFrameGenerationMultiplier(IUnknown* device)
+   {
+      NV_SET_REFLEX_SYNC_PARAMS params = {NV_SET_REFLEX_SYNC_PARAMS_VER};
+      params.fgMultiplier = 1;
+      NvAPI_D3D_SetReflexSync(device, &params);
    }
 
    // When the device is destroyed: its ping thread, message hook and sleep hook run the addon's code. False if the sleep hook had

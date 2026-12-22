@@ -9,7 +9,6 @@
 #include "framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"
 
 #include <atomic>
-#include <cmath>
 #include <cstdio>
 #include <mutex>
 #include <string>
@@ -20,126 +19,308 @@ namespace FrameGeneration
    class FsrGenerator : public Generator
    {
    public:
-      ~FsrGenerator() override
+      // Null if this PC may run it, else why not (a literal, for the UI)
+      static const char* GetUnavailableReason(const std::filesystem::path& directory)
       {
-         Destroy();
+         return GetFsrUnavailableReason(directory);
       }
 
-      bool Create(const CreateDesc& desc) override
+      ~FsrGenerator() override
       {
-         Destroy();
-         create_desc = desc;
-         // The game's folder holds the loader (and the dlls it loads); the super resolution has loaded it already
+         DestroySwapchain();
+         if (module)
+         {
+            FreeLibrary(module);
+         }
+      }
+
+      Microsoft::WRL::ComPtr<IDXGISwapChain4> CreateSwapchain(IDXGIFactory2* factory, ID3D12CommandQueue* game_queue, HWND window, const DXGI_SWAP_CHAIN_DESC1& desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen_desc) override
+      {
+         if (!LoadApi())
+         {
+            return nullptr;
+         }
+         if (FAILED(game_queue->GetDevice(IID_PPV_ARGS(&device))))
+         {
+            failure = "The game's queue has no device";
+            return nullptr;
+         }
+         queue = game_queue;
+         swapchain_desc = desc;
+         if (fullscreen_desc)
+         {
+            swapchain_fullscreen_desc = *fullscreen_desc;
+         }
+         swapchain_version = {.header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12}, .version = FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION};
+         Microsoft::WRL::ComPtr<IDXGISwapChain4> created;
+         swapchain_create = {
+            .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12, .pNext = &swapchain_version.header},
+            .swapchain = created.GetAddressOf(),
+            .hwnd = window,
+            .desc = &swapchain_desc,
+            .fullscreenDesc = (fullscreen_desc ? &swapchain_fullscreen_desc : nullptr),
+            .dxgiFactory = factory,
+            .gameQueue = game_queue,
+         };
+         const ffxReturnCode_t result = create_context(&swapchain_context, &swapchain_create.header, nullptr);
+         if (result != FFX_API_RETURN_OK || !created)
+         {
+            swapchain_context = nullptr;
+            failure = "FSR refused to create the swapchain";
+            Log(reshade::log::level::error, "FSR refused to create the swapchain (%u), so frame generation is off", result);
+            return nullptr;
+         }
+         swapchain = created.Get();
+#if DEVELOPMENT
+         char dump_path[MAX_PATH] = {};
+         if (GetEnvironmentVariableA("LUMA_FG_DUMP", dump_path, MAX_PATH))
+         {
+            dump.directory = dump_path;
+         }
+#endif
+         return created;
+      }
+
+      bool Prepare(ID3D12GraphicsCommandList* list, const PrepareDesc& desc) override
+      {
+         // The context is only made at present, where nothing records with the old one and the encoding is known
+         wanted_flags = (wanted_flags & (FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE | FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT)) | (desc.inverted_depth ? FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED : 0) | (desc.mvs_jittered ? FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION : 0);
+         wanted_render_size = {desc.render_width, desc.render_height};
+         if (NeedsNewContext() || !context)
+         {
+            return false;
+         }
+         // FSR 4 needs each frame configured before it's prepared. What it will be is only known at present, so it's taken as the last one,
+         // and "Configure()" corrects it there if it changed.
+         PresentDesc expected = configured;
+         expected.frame_id = desc.frame_id;
+         if (!ConfigureFrame(expected))
+         {
+            return false;
+         }
+
+         ffxDispatchDescFrameGenerationPrepareV2 prepare = {
+            .header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2},
+            .frameID = desc.frame_id,
+            .commandList = list,
+            .renderSize = wanted_render_size,
+            .jitterOffset = {desc.jitter_x, desc.jitter_y}, // As the FSR upscaler gets it
+            .motionVectorScale = {desc.mvs_x_scale, desc.mvs_y_scale},
+            .frameTimeDelta = desc.frame_ms,
+            .reset = NeedsReset(desc),
+            // Swapped for an inverted depth, as the super resolution does
+            .cameraNear = (desc.inverted_depth ? desc.far_plane : desc.near_plane),
+            .cameraFar = (desc.inverted_depth ? desc.near_plane : desc.far_plane),
+            .cameraFovAngleVertical = desc.vert_fov,
+            .viewSpaceToMetersFactor = 1.f,
+            .depth = ffxApiGetResourceDX12(desc.depth, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ),
+            .motionVectors = ffxApiGetResourceDX12(desc.motion_vectors, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ),
+         };
+         const CameraVectors camera = GetCameraVectors(desc);
+         std::copy_n(camera.right, 3, prepare.cameraRight);
+         std::copy_n(camera.up, 3, prepare.cameraUp);
+         std::copy_n(camera.forward, 3, prepare.cameraForward);
+         std::copy_n(camera.position, 3, prepare.cameraPosition);
+         if (dispatch(&context, &prepare.header) != FFX_API_RETURN_OK)
+         {
+            return false;
+         }
+         last_prepared_frame_id = desc.frame_id;
+         return true;
+      }
+
+      const char* Configure(const PresentDesc& desc) override
+      {
+         frame_limit_ms = 0.0;
+         if (!swapchain)
+         {
+            return "FSR has no swapchain";
+         }
+         // By the encoding, not the format: SDR can be presented in a 10 bit swapchain too
+         wanted_flags = (desc.encoding == ColorEncoding::SRGB ? wanted_flags & ~FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : wanted_flags | FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE);
+         wanted_flags = (desc.async_compute ? wanted_flags | FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT : wanted_flags & ~FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT);
+         if (wanted_render_size.width != 0 && NeedsNewContext())
+         {
+            CreateContext();
+         }
+         if (!context)
+         {
+            return creation_failed ? "FSR refused to create the frame generation" : nullptr; // Without a failure nothing was prepared yet, the proxy presents as it is
+         }
+         PresentDesc actual = desc;
+         actual.generate = desc.generate && desc.frame_id == last_prepared_frame_id;
+         actual.hudless = (actual.generate ? desc.hudless : nullptr);
+         const bool is_configured = actual.frame_id == configured.frame_id && actual.generate == configured.generate && actual.hudless == configured.hudless && actual.debug_flags == configured.debug_flags;
+         if (is_configured)
+         {
+            configured = actual; // The callback reads the encoding and the nits from it
+         }
+         else if (!ConfigureFrame(actual))
+         {
+            return "FSR refused the frame";
+         }
+         if (desc.generate)
+         {
+            frame_limit_ms = desc.GetRenderedFrameLimitMs(2);
+         }
+         stats.real++;
+         return nullptr;
+      }
+
+      // FSR has no limiter
+      void FinishPresent(bool) override
+      {
+         limiter.Wait(frame_limit_ms);
+      }
+
+      void ReleaseFrameResources() override
+      {
+         // The next context is only made once the game prepares again
+         wanted_render_size = {};
+         creation_failed = false;
+         if (!context)
+         {
+            return;
+         }
+         // Disabled, with the callbacks and the HUD-less color cleared, before the context goes
+         ffxConfigureDescFrameGeneration configure_desc = MakeConfigureDesc();
+         configure_desc.frameGenerationCallback = nullptr;
+         configure_desc.frameGenerationCallbackUserContext = nullptr;
+         configure(&context, &configure_desc.header);
+         ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 wait = {.header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12}};
+         dispatch(&swapchain_context, &wait.header);
+         DrainQueue(queue.Get());
+         destroy_context(&context, nullptr);
+         context = nullptr;
+         configured = {}; // The context doesn't need its HUD-less color anymore
+#if DEVELOPMENT
+         if (!dump.directory.empty())
+         {
+            dump.Write();
+            dump.Reset();
+         }
+#endif
+      }
+
+      void DestroySwapchain() override
+      {
+         if (swapchain_context)
+         {
+            ReleaseFrameResources();
+            destroy_context(&swapchain_context, nullptr);
+            swapchain_context = nullptr;
+         }
+         swapchain = nullptr;
+         queue.Reset();
+         device.Reset();
+      }
+
+   private:
+      bool LoadApi()
+      {
+         // The game's folder holds the loader and the dlls it loads. The super resolution shares it.
          module = LoadLibraryExW(L"amd_fidelityfx_loader_dx12.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
          if (!module)
          {
-            return Fail("amd_fidelityfx_loader_dx12.dll not found next to the exe");
+            failure = "amd_fidelityfx_loader_dx12.dll didn't load";
+            Log(reshade::log::level::error, "amd_fidelityfx_loader_dx12.dll not found next to the game's executable, so frame generation is off");
+            return false;
          }
          create_context = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(module, "ffxCreateContext"));
          destroy_context = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(module, "ffxDestroyContext"));
          configure = reinterpret_cast<PfnFfxConfigure>(GetProcAddress(module, "ffxConfigure"));
          dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(module, "ffxDispatch"));
-         if (!create_context || !destroy_context || !configure || !dispatch)
+         query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(module, "ffxQuery"));
+         if (!create_context || !destroy_context || !configure || !dispatch || !query)
          {
-            return Fail("the FidelityFX loader lacks its entry points");
+            failure = "The FSR files are of another version";
+            Log(reshade::log::level::error, "The FidelityFX loader lacks its entry points, so frame generation is off");
+            return false;
          }
-         queue = desc.queue;
-         if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))))
-         {
-            return Fail("no device");
-         }
-
 #if DEVELOPMENT
          ffxConfigureDescGlobalDebug1 debug_desc = {};
          debug_desc.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1;
          debug_desc.fpMessage = [](uint32_t type, const wchar_t* message)
          {
-            Log("FFX frame generation %s: %ls\n", type == FFX_API_MESSAGE_TYPE_ERROR ? "error" : "warning", message ? message : L"");
+            Log(type == FFX_API_MESSAGE_TYPE_ERROR ? reshade::log::level::error : reshade::log::level::warning, "FFX: %ls", message ? message : L"");
          };
          debug_desc.debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_WARNINGS;
          configure(nullptr, &debug_desc.header);
 #endif
-
-         Microsoft::WRL::ComPtr<IDXGIFactory5> factory;
-         if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))))
-         {
-            return Fail("no DXGI factory");
-         }
-         BOOL tearing_supported = FALSE;
-         factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing_supported, sizeof(tearing_supported));
-         tearing = tearing_supported != FALSE;
-
-         swapchain_desc = MakeSwapchainDesc(desc, buffer_count, tearing);
-         swapchain_version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12;
-         swapchain_version.version = FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION;
-         swapchain_create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12;
-         swapchain_create.header.pNext = &swapchain_version.header;
-         swapchain_create.swapchain = &swapchain;
-         swapchain_create.hwnd = desc.window;
-         swapchain_create.desc = &swapchain_desc;
-         swapchain_create.dxgiFactory = factory.Get();
-         swapchain_create.gameQueue = queue.Get();
-         if (create_context(&swapchain_context, &swapchain_create.header, nullptr) != FFX_API_RETURN_OK || !swapchain)
-         {
-            swapchain_context = nullptr;
-            return Fail("couldn't create the swapchain");
-         }
-         factory->MakeWindowAssociation(desc.window, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
-
-         SetOutputColorSpace(swapchain.Get(), desc);
-         for (UINT i = 0; i < buffer_count; i++)
-         {
-            if (FAILED(swapchain->GetBuffer(i, IID_PPV_ARGS(&buffers[i]))))
-            {
-               return Fail("no swapchain buffer");
-            }
-         }
-
-         backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
-         backend.header.pNext = &generation_version.header;
-         backend.device = device.Get();
-         generation_version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
-         generation_version.header.pNext = &hudless_create.header;
-         generation_version.version = FFX_FRAMEGENERATION_VERSION;
-         hudless_create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HUDLESS;
-         hudless_create.hudlessBackBufferFormat = FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM;
-         generation_create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
-         generation_create.header.pNext = &backend.header;
-         generation_create.flags = (desc.hdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0) | (desc.inverted_depth ? FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED | FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE : 0);
-#if DEVELOPMENT
-         generation_create.flags |= FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING;
-#endif
-         generation_create.displaySize = {desc.width, desc.height};
-         generation_create.maxRenderSize = {desc.render_width, desc.render_height};
-         generation_create.backBufferFormat = FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM;
-         if (create_context(&context, &generation_create.header, nullptr) != FFX_API_RETURN_OK)
-         {
-            context = nullptr;
-            return Fail("couldn't create the frame generation context");
-         }
-
-#if DEVELOPMENT
-         char dump_path[MAX_PATH] = {};
-         if (GetEnvironmentVariableA("LUMA_UPSCALER_FG_DUMP", dump_path, MAX_PATH))
-         {
-            dump.directory = dump_path;
-            if (!dump.Create(device.Get(), buffers[0].Get()))
-            {
-               dump.directory.clear();
-            }
-         }
-#endif
          return true;
       }
 
-      bool Record(ID3D12GraphicsCommandList* list, const Frame& frame) override
+      // The last prepared frame's inputs or the presented encoding changed, or there is none yet. A refused one isn't tried again with the same ones.
+      bool NeedsNewContext() const
       {
-         // Disabled frames are presented as they are
-         ffxConfigureDescFrameGeneration configure_desc = {};
-         configure_desc.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
-         configure_desc.swapChain = swapchain.Get();
-         configure_desc.frameGenerationCallback = DispatchCallback;
-         configure_desc.frameGenerationCallbackUserContext = this;
+         return (!context && !creation_failed) || wanted_flags != context_flags || wanted_render_size.width != generation_create.maxRenderSize.width || wanted_render_size.height != generation_create.maxRenderSize.height;
+      }
+
+      // For the swapchain's current size and format, and the last prepared frame's inputs
+      void CreateContext()
+      {
+         const FfxApiDimensions2D render_size = wanted_render_size;
+         ReleaseFrameResources();
+         wanted_render_size = render_size;
+         DXGI_SWAP_CHAIN_DESC1 desc = {};
+         swapchain->GetDesc1(&desc);
+         context_flags = wanted_flags;
+         backend = {.header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12, .pNext = &generation_version.header}, .device = device.Get()};
+         generation_version = {.header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION, .pNext = &hudless_create.header}, .version = FFX_FRAMEGENERATION_VERSION};
+         hudless_create = {.header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HUDLESS}, .hudlessBackBufferFormat = ffxApiGetSurfaceFormatDX12(desc.Format)};
+         generation_create = {
+            .header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, .pNext = &backend.header},
+            .flags = context_flags,
+            .displaySize = {desc.Width, desc.Height},
+            .maxRenderSize = wanted_render_size,
+            .backBufferFormat = ffxApiGetSurfaceFormatDX12(desc.Format),
+         };
+#if DEVELOPMENT
+         generation_create.flags |= FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING;
+#endif
+         if (const ffxReturnCode_t result = create_context(&context, &generation_create.header, nullptr); result != FFX_API_RETURN_OK)
+         {
+            context = nullptr;
+            creation_failed = true;
+            Log(reshade::log::level::error, "FSR refused to create the frame generation (%u)", result);
+            return;
+         }
+         last_prepared_frame_id = UINT64_MAX - 1; // This frame may have been prepared, but with the last context
+         // Of the provider the dll picked for this GPU, not of the dll. The name points into the dll.
+         ffxQueryGetProviderVersion provider_query = {.header = {.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION}};
+         if (query(&context, &provider_query.header) == FFX_API_RETURN_OK && provider_query.versionName && version != provider_query.versionName)
+         {
+            version = provider_query.versionName;
+            Log(reshade::log::level::info, "FSR frame generation %s", version.c_str());
+         }
+#if DEVELOPMENT
+         Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+         if (!dump.directory.empty() && (FAILED(swapchain->GetBuffer(0, IID_PPV_ARGS(&buffer))) || !dump.Create(device.Get(), buffer.Get())))
+         {
+            dump.directory.clear();
+         }
+#endif
+      }
+
+      ffxConfigureDescFrameGeneration MakeConfigureDesc()
+      {
+         return {
+            .header = {.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION},
+            .swapChain = swapchain,
+            .frameGenerationCallback = DispatchCallback,
+            .frameGenerationCallbackUserContext = this,
+         };
+      }
+
+      bool ConfigureFrame(const PresentDesc& desc)
+      {
+         ffxConfigureDescFrameGeneration configure_desc = MakeConfigureDesc();
+         configure_desc.frameGenerationEnabled = desc.generate;
+         configure_desc.allowAsyncWorkloads = (context_flags & FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT) != 0;
+         configure_desc.HUDLessColor = (desc.hudless ? ffxApiGetResourceDX12(desc.hudless, FFX_API_RESOURCE_STATE_COMMON) : FfxApiResource{});
+         configure_desc.flags = desc.debug_flags & ~uint32_t(FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY); // It would unhook the swapchain
+         configure_desc.generationRect = {0, 0, int32_t(generation_create.displaySize.width), int32_t(generation_create.displaySize.height)};
+         configure_desc.frameID = desc.frame_id;
          // A present callback replaces the proxy's own copy into its swapchain buffer (it is only set to read frames back)
 #if DEVELOPMENT
          if (!dump.directory.empty())
@@ -148,127 +329,30 @@ namespace FrameGeneration
             configure_desc.presentCallbackUserContext = this;
          }
 #endif
-         configure_desc.frameGenerationEnabled = frame.generate;
-         configure_desc.allowAsyncWorkloads = false;
-         // The context transitions the inputs from COMMON for its passes and back
-         configure_desc.HUDLessColor = frame.generate ? ffxApiGetResourceDX12(frame.hudless, FFX_API_RESOURCE_STATE_COMMON) : FfxApiResource{};
-         configure_desc.generationRect = {0, 0, int32_t(create_desc.width), int32_t(create_desc.height)};
-         configure_desc.frameID = frame.n;
          if (configure(&context, &configure_desc.header) != FFX_API_RETURN_OK)
          {
             return false;
          }
-
-         if (frame.generate)
-         {
-            // The camera from the view matrix (row vectors: view = [R; t], so the world axes are R's columns)
-            const float* view = frame.view;
-            ffxDispatchDescFrameGenerationPrepareV2 prepare = {};
-            prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
-            prepare.frameID = frame.n;
-            prepare.commandList = list;
-            prepare.renderSize = {frame.render_width, frame.render_height};
-            prepare.jitterOffset = {-frame.jitter_x, -frame.jitter_y};
-            prepare.motionVectorScale = {create_desc.mvs_x_scale, create_desc.mvs_y_scale};
-            prepare.frameTimeDelta = frame.frame_ms;
-            // The first generated frame after plain ones has no prepared previous frame
-            prepare.reset = frame.reset || !was_generating;
-            // Swapped for an inverted depth, as the super resolution does
-            prepare.cameraNear = create_desc.inverted_depth ? frame.far_plane : frame.near_plane;
-            prepare.cameraFar = create_desc.inverted_depth ? frame.near_plane : frame.far_plane;
-            prepare.cameraFovAngleVertical = frame.vert_fov;
-            prepare.viewSpaceToMetersFactor = 1.f;
-            prepare.depth = ffxApiGetResourceDX12(frame.depth, FFX_API_RESOURCE_STATE_COMMON);
-            prepare.motionVectors = ffxApiGetResourceDX12(frame.motion, FFX_API_RESOURCE_STATE_COMMON);
-            for (int i = 0; i < 3; i++)
-            {
-               prepare.cameraRight[i] = view[i * 4 + 0];
-               prepare.cameraUp[i] = view[i * 4 + 1];
-               prepare.cameraForward[i] = view[i * 4 + 2];
-               prepare.cameraPosition[i] = -(view[i * 4 + 0] * view[12] + view[i * 4 + 1] * view[13] + view[i * 4 + 2] * view[14]);
-            }
-            if (dispatch(&context, &prepare.header) != FFX_API_RETURN_OK)
-            {
-               return false;
-            }
-         }
-         was_generating = frame.generate;
-
-         // The color into the proxy's current buffer (presented when the proxy decides to)
-         ID3D12Resource* const buffer = buffers[swapchain->GetCurrentBackBufferIndex()].Get();
-         const D3D12_RESOURCE_BARRIER to_copy[] = {Transition(frame.color, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
-            Transition(buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)};
-         list->ResourceBarrier(2, to_copy);
-         list->CopyResource(buffer, frame.color);
-         const D3D12_RESOURCE_BARRIER from_copy[] = {Transition(frame.color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
-            Transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)};
-         list->ResourceBarrier(2, from_copy);
+         configured = desc;
          return true;
       }
 
-      bool Present() override
-      {
-         const HRESULT result = swapchain->Present(0, tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
-         return SUCCEEDED(result);
-      }
-
-      void Destroy() override
-      {
-         if (context)
-         {
-            // Disabled, the callbacks and the HUD-less color cleared, then the contexts in the reverse order of their creation
-            ffxConfigureDescFrameGeneration configure_desc = {};
-            configure_desc.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
-            configure_desc.swapChain = swapchain.Get();
-            configure(&context, &configure_desc.header);
-            destroy_context(&context, nullptr);
-            context = nullptr;
-         }
-         if (swapchain_context)
-         {
-            destroy_context(&swapchain_context, nullptr);
-            swapchain_context = nullptr;
-         }
-         swapchain.Reset();
-         for (auto& buffer : buffers)
-         {
-            buffer.Reset();
-         }
-         if (queue)
-         {
-            // The proxy's last presents are done before the dump is read
-            DrainQueue(queue.Get());
-         }
-#if DEVELOPMENT
-         if (!dump.directory.empty())
-         {
-            dump.Write();
-            dump.Reset();
-         }
-#endif
-         queue.Reset();
-         device.Reset();
-         if (module)
-         {
-            FreeLibrary(module);
-            module = nullptr;
-         }
-      }
-
-   private:
-      static constexpr UINT buffer_count = 3;
-
-      bool Fail(const char* reason)
-      {
-         Log("FAIL FSR frame generation: %s\n", reason);
-         Destroy();
-         return false;
-      }
-
+      // On the thread that presents, from the proxy's "Present()"
       static ffxReturnCode_t DispatchCallback(ffxDispatchDescFrameGeneration* params, void* user_context)
       {
          auto* const self = static_cast<FsrGenerator*>(user_context);
-         return self->dispatch(&self->context, &params->header);
+         // The game's threads may already record the next frame's "Prepare()"
+         const std::lock_guard lock(state.mutex);
+         const ColorEncoding encoding = self->configured.encoding;
+         params->backbufferTransferFunction = (encoding == ColorEncoding::PQ ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ : (encoding == ColorEncoding::SCRGB ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB));
+         params->minMaxLuminance[0] = 0.f;
+         params->minMaxLuminance[1] = self->configured.max_nits;
+         const ffxReturnCode_t result = self->dispatch(&self->context, &params->header);
+         if (result == FFX_API_RETURN_OK)
+         {
+            self->stats.generated += params->numGeneratedFrames;
+         }
+         return result;
       }
 
 #if DEVELOPMENT
@@ -295,7 +379,7 @@ namespace FrameGeneration
          return result; // COMMON and PRESENT are both 0
       }
 
-      // Development: "LUMA_UPSCALER_FG_DUMP=<dir>" reads back a few of the presented frames, real and generated (the offline test checks them)
+      // Development: "LUMA_FG_DUMP=<dir>" reads back a few of the presented frames, real and generated (the offline test checks them)
       struct Dump
       {
          static constexpr uint32_t skipped = 30; // Presents before the first one kept (the generator settles)
@@ -342,14 +426,13 @@ namespace FrameGeneration
 
          void Reset()
          {
-            directory.clear();
             entries.clear();
             presents = 0;
             for (auto& resource : readback)
                resource.Reset();
          }
 
-         // After the GPU is done: the kept frames as tightly packed R10G10B10A2 files
+         // After the GPU is done: the kept frames as tightly packed files, in the swapchain's format
          void Write()
          {
             for (const Entry& entry : entries)
@@ -369,7 +452,7 @@ namespace FrameGeneration
                }
                frame_readback->Unmap(0, nullptr);
             }
-            Log("frame generation dump: %zu frames of %u presents in %s\n", entries.size(), presents.load(), directory.c_str());
+            Log(reshade::log::level::info, "Dumped %zu frames of %u presents in %s", entries.size(), presents.load(), directory.c_str());
          }
       };
 
@@ -390,13 +473,13 @@ namespace FrameGeneration
          UINT count = 0;
          if (source_state != D3D12_RESOURCE_STATE_COPY_SOURCE && !(source == target && source_state == D3D12_RESOURCE_STATE_COPY_DEST))
          {
-            to_copy[count] = Transition(source, source_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            from_copy[count++] = Transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, source_state);
+            to_copy[count] = MakeTransition(source, source_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            from_copy[count++] = MakeTransition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, source_state);
          }
          if (source != target && target_state != D3D12_RESOURCE_STATE_COPY_DEST)
          {
-            to_copy[count] = Transition(target, target_state, D3D12_RESOURCE_STATE_COPY_DEST);
-            from_copy[count++] = Transition(target, D3D12_RESOURCE_STATE_COPY_DEST, target_state);
+            to_copy[count] = MakeTransition(target, target_state, D3D12_RESOURCE_STATE_COPY_DEST);
+            from_copy[count++] = MakeTransition(target, D3D12_RESOURCE_STATE_COPY_DEST, target_state);
          }
          if (count)
             list->ResourceBarrier(count, to_copy);
@@ -417,28 +500,29 @@ namespace FrameGeneration
       }
 
       Dump dump;
-#else
-      struct
-      {
-         std::string directory;
-      } dump;
 #endif
 
-      CreateDesc create_desc;
       HMODULE module = nullptr;
       PfnFfxCreateContext create_context = nullptr;
       PfnFfxDestroyContext destroy_context = nullptr;
       PfnFfxConfigure configure = nullptr;
       PfnFfxDispatch dispatch = nullptr;
+      PfnFfxQuery query = nullptr;
       Microsoft::WRL::ComPtr<ID3D12Device> device;
       Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
-      Microsoft::WRL::ComPtr<IDXGISwapChain4> swapchain;
-      Microsoft::WRL::ComPtr<ID3D12Resource> buffers[buffer_count];
-      bool tearing = false;
-      bool was_generating = false;
+      IDXGISwapChain4* swapchain = nullptr; // Borrowed, "ReleaseFrameResources()" comes before its last release
+
+      uint32_t wanted_flags = 0; // The last prepared frame's, the context follows them at present
+      FfxApiDimensions2D wanted_render_size = {};
+      uint32_t context_flags = 0;
+      bool creation_failed = false; // With "context_flags" and the size in "generation_create"
+      PresentDesc configured;       // The context's last configuration
+      double frame_limit_ms = 0.0;  // From "Configure()" to "FinishPresent()"
+      FrameLimiter limiter;
 
       // The create descriptions, which the dll keeps pointing to until its contexts are destroyed
       DXGI_SWAP_CHAIN_DESC1 swapchain_desc = {};
+      DXGI_SWAP_CHAIN_FULLSCREEN_DESC swapchain_fullscreen_desc = {};
       ffxCreateContextDescFrameGenerationSwapChainVersionDX12 swapchain_version = {};
       ffxCreateContextDescFrameGenerationSwapChainForHwndDX12 swapchain_create = {};
       ffxCreateBackendDX12Desc backend = {};

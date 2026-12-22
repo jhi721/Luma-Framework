@@ -90,6 +90,15 @@ namespace SRBridge
          frame = 0;
       }
 
+      // Creates what "CopyDepth()" needs to write into "target" (R32_FLOAT). "depth_read_format" has to be set to the source's format.
+      bool CreateDepthCopy(ID3D11Texture2D* target)
+      {
+         const D3D11_BUFFER_DESC size_desc = {.ByteWidth = 16, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+         return (depth_copy_cs || SUCCEEDED(device->CreateComputeShader(kDepthCopyCS, sizeof(kDepthCopyCS), nullptr, &depth_copy_cs))) &&
+                (depth_copy_size || SUCCEEDED(device->CreateBuffer(&size_desc, nullptr, &depth_copy_size))) &&
+                SUCCEEDED(device->CreateUnorderedAccessView(target, nullptr, &depth_copy_uav));
+      }
+
       // Shares the textures (or copies of them) and creates the fences. "handles": ours, the textures' (0: none) then the fences'; the caller
       // closes them, also after an error. Returns the error, empty if fine.
       std::string Open(ID3D11DeviceContext* command_list, ID3D11Resource* const* resources, HANDLE (&handles)[kCount + 2])
@@ -138,10 +147,7 @@ namespace SRBridge
                }
                if (depth_copy)
                {
-                  const D3D11_BUFFER_DESC size_desc = {.ByteWidth = 16, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
-                  if ((!depth_copy_cs && FAILED(device->CreateComputeShader(kDepthCopyCS, sizeof(kDepthCopyCS), nullptr, &depth_copy_cs))) ||
-                      (!depth_copy_size && FAILED(device->CreateBuffer(&size_desc, nullptr, &depth_copy_size))) ||
-                      FAILED(device->CreateUnorderedAccessView(texture.Get(), nullptr, &depth_copy_uav)))
+                  if (!CreateDepthCopy(texture.Get()))
                   {
                      return std::format("the depth (format {}) can't be copied", int(source_formats[i]));
                   }

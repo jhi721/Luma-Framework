@@ -135,6 +135,9 @@ namespace
    constexpr uint32_t depth_2d_phase = 0x19;
    const ShaderHashesList shader_hashes_depth_2d_copy = {.pixel_shaders = {0xBA1E66BE, 0xD30DE54B}, .vertex_shaders = {0x3E35F20E}};
    const ShaderHashesList shader_hashes_hud_phase_kept = {.pixel_shaders = {0xA8F2453C, 0x455A4B59, 0x1C540C83, 0x8D4D0F94, 0x42769B75, 0x262E5841, 0x5B3CAE09, 0xE37F7CC2, 0x549F26AA, 0x389D5057}};
+   // ps_render_fb (see "DrawFrameGenerationScene()") and its _d93, a white balance that pass doesn't have
+   const ShaderHashesList shader_hashes_render_fb = {.pixel_shaders = {0xA8F2453C, 0x455A4B59}};
+   const ShaderHashesList shader_hashes_render_fb_d93 = {.pixel_shaders = {0x1C540C83, 0x8D4D0F94}};
    // The screen effects' shaders that add their own color over the canvas: sys_diffuse (the fade; also
    // Rain2 before the ccr and the debug primitives), ps_diffuse_dither_a_4x4 (Gradation over, add and subtract; also a world-space draw) and
    // sys_modulatealpha (2D over, random noise add; also the HUD). Not the multiply Gradation, nor the noises that copy the canvas
@@ -146,6 +149,10 @@ namespace
    {
       ShaderHashesList<ShaderHashesCount::Multiple> hashes;
       for (const auto* const list : {&shader_hashes_vanilla_scene_sources, &shader_hashes_depth_prepass, &shader_hashes_fxaa_input, &shader_hashes_ssao, &shader_hashes_depth_copy, &shader_hashes_fxaa, &shader_hashes_ssao_test, &shader_hashes_ssao_filters, &shader_hashes_ssao_upsampling, &shader_hashes_glow_pass0, &shader_hashes_glow_pass1, &shader_hashes_glow_pass1_ca, &shader_hashes_glow_pass2, &shader_hashes_glow_pass2_5, &shader_hashes_glow_composite, &shader_hashes_color_correct, &shader_hashes_color_correct_ungraded, &shader_hashes_particle_composite, &shader_hashes_screen_effect_color})
+      {
+         hashes.pixel_shaders.insert(list->pixel_shaders.begin(), list->pixel_shaders.end());
+      }
+      for (const auto* const list : {&shader_hashes_render_fb, &shader_hashes_render_fb_d93})
       {
          hashes.pixel_shaders.insert(list->pixel_shaders.begin(), list->pixel_shaders.end());
       }
@@ -1023,6 +1030,17 @@ struct YakuzaKiwamiDeviceData final : public GameDeviceData
    // Recorded on other threads than the post chain (see "shader_hashes_depth_prepass")
    LatchedSurface scene_depth;
    LatchedSurface fxaa_input;
+   // The frame generation's scene without the HUD (see "DrawFrameGenerationScene()"): the ccr's target, which the HUD of phase 0x19 is drawn on
+   LatchedSurface color_correct_target;
+   DeviceData::GamePassD3D12 frame_generation_pass;
+   std::atomic<uint64_t> frame_generation_claimed_present = UINT64_MAX;
+   // The last "ps_render_fb" drawn, for the brightness of that scene
+   struct RenderFB
+   {
+      std::shared_mutex mutex;             // Guards the rest
+      std::array<float, 3> constants = {}; // "c_ps_user[0].xyz"
+      bool known = false;                  // False after its _d93
+   } render_fb;
    // The view normals the depth prepass draws write (their rt0), XeGTAO's normals
    LatchedSurface scene_normals;
 
@@ -1073,7 +1091,7 @@ struct YakuzaKiwamiDeviceData final : public GameDeviceData
    reshade::api::resource motion_vectors = {};
    reshade::api::resource decoded_scene = {};
    reshade::api::resource dlaa_output = {};
-   // Seconds between the last two presents, -1 until there are two. FSR reads it
+   // Seconds between the last two presents, -1 until there are two. FSR and the frame generation read it
    std::atomic<float> present_time_delta = -1.f;
    std::chrono::steady_clock::time_point last_present_time;
    reshade::api::resource dlaa_exposure = {}; // The upscalers' exposure, cleared every DLAA draw
@@ -1519,6 +1537,7 @@ public:
       native_shaders_definitions.emplace(CompileTimeStringHash("YKR DLAA Encode PS"), ShaderDefinition{.file_name = "Luma_YK_DLAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "encode_ps"});
       native_shaders_definitions.emplace(CompileTimeStringHash("YKR DLAA Reactive Mask PS"), ShaderDefinition{.file_name = "Luma_YK_DLAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "reactive_mask_ps"});
       native_shaders_definitions.emplace(CompileTimeStringHash("YKR DLAA Transparency Mask PS"), ShaderDefinition{.file_name = "Luma_YK_DLAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "transparency_mask_ps"});
+      native_shaders_definitions.emplace(CompileTimeStringHash("YKR Frame Generation Scene PS"), ShaderDefinition{.file_name = "Luma_YK_FrameGenerationScene", .type = reshade::api::pipeline_subobject_type::pixel_shader});
       native_shaders_definitions.emplace(CompileTimeStringHash("YKR XeGTAO Prefilter Depths CS"), ShaderDefinition{.file_name = "Luma_YK_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "prefilter_depths16x16_cs"});
       native_shaders_definitions.emplace(CompileTimeStringHash("YKR XeGTAO Main Pass CS"), ShaderDefinition{.file_name = "Luma_YK_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "main_pass_cs"});
       native_shaders_definitions.emplace(CompileTimeStringHash("YKR GT-VBAO Main Pass CS"), ShaderDefinition{.file_name = "Luma_YK_XeGTAO", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "gtvbao_main_pass_cs"});
@@ -1694,13 +1713,38 @@ public:
             return DrawOrDispatchOverrideType::Replaced;
          }
       }
+      if (IsFrameGenerationOn(device_data) && game_device_data.dlaa_active.load(std::memory_order_relaxed) && game_device_data.frame_generation_claimed_present.load(std::memory_order_relaxed) != device_data.present_count.load(std::memory_order_relaxed))
+      {
+         const bool is_hud_phase = GetFramePhase() == depth_2d_phase;
+         const bool has_copy_shaders = original_shader_hashes.ContainsAll(shader_hashes_depth_2d_copy);
+         if (is_hud_phase || has_copy_shaders)
+         {
+            DrawFrameGenerationScene(cmd_list_data, device_data, &game_device_data, is_hud_phase, has_copy_shaders);
+         }
+      }
       const bool is_handled = original_shader_hashes.Contains(shader_hashes_handled);
+      // Its phase isn't one of the above
+      if (is_handled && (original_shader_hashes.Contains(shader_hashes_render_fb) || original_shader_hashes.Contains(shader_hashes_render_fb_d93)))
+      {
+         const uint8_t* const mirror = GetConstantMirror();
+         auto& render_fb = game_device_data.render_fb;
+         const std::unique_lock lock(render_fb.mutex);
+         if (mirror)
+         {
+            std::copy_n(reinterpret_cast<const float*>(mirror + mirror_data_offset + cb9_base_offset), render_fb.constants.size(), render_fb.constants.begin());
+         }
+         render_fb.known = mirror && original_shader_hashes.Contains(shader_hashes_render_fb);
+      }
       const bool is_ungraded_color_correct = is_handled && original_shader_hashes.Contains(shader_hashes_color_correct_ungraded) && IsUngradedColorCorrect(cmd_list_data, game_device_data, device_data.present_count.load(std::memory_order_relaxed));
       const bool is_color_correct = is_ungraded_color_correct || (is_handled && original_shader_hashes.Contains(shader_hashes_color_correct));
       if (is_color_correct)
       {
          // The last pass of the scene's post. Core's SR indicator reads it (BK-1 in DLSS-Best-Practices.md)
          device_data.has_drawn_main_post_processing = true;
+         if (!state.render_target_views.empty())
+         {
+            game_device_data.color_correct_target.Latch(cmd_list_data.cmd_list->get_device(), state.render_target_views[0], device_data.present_count.load(std::memory_order_relaxed));
+         }
       }
       if (motion_active && is_color_correct)
       {
@@ -2055,6 +2099,69 @@ public:
          }
       }
       return DrawOrDispatchOverrideType::None;
+   }
+
+   // Draws the scene without the HUD for the frame generation, once a frame. This is before the first draw of phase 0x19 on the ccr's target (the anti-aliased scene),
+   // or before the copy of it that follows the phase if no HUD is drawn there. The engine resets the phase before that copy and uses its shaders for others too,
+   // so we recognize it by the draw before it on this thread, the last one into the scene. The brightness is that of the last "ps_render_fb", which only comes after the 2D.
+   // ponytail: a frame late while a fade moves it, and wrong with the limited range output (its "c_bool" isn't in the constant mirror)
+   static void DrawFrameGenerationScene(CommandListData& cmd_list_data, DeviceData& device_data, YakuzaKiwamiDeviceData* game_device_data, bool is_hud_phase, bool has_copy_shaders)
+   {
+      const D3D12State::CommandListState& state = cmd_list_data.d3d12_state;
+      const uint64_t present_count = device_data.present_count.load(std::memory_order_relaxed);
+      if (state.in_render_pass || state.render_target_views.empty())
+      {
+         return;
+      }
+      const std::optional<LatchedSurface::Surface> scene = game_device_data->color_correct_target.Get(present_count);
+      const bool is_target = scene && state.render_target_views[0].resource == scene->resource.handle;
+      const bool is_hud_draw = is_hud_phase && is_target;
+      const bool is_copy = has_copy_shaders && scene && !is_target && scene_writer.resource == scene->resource.handle && scene_writer.present_count == present_count;
+      if (!is_hud_draw && !is_copy)
+      {
+         return;
+      }
+      std::array<float, 3> render_fb_constants;
+      {
+         const std::shared_lock lock(game_device_data->render_fb.mutex);
+         if (!game_device_data->render_fb.known)
+         {
+            return;
+         }
+         render_fb_constants = game_device_data->render_fb.constants;
+      }
+      if (game_device_data->frame_generation_claimed_present.exchange(present_count, std::memory_order_relaxed) == present_count)
+      {
+         return;
+      }
+      ID3D12Resource* const target = BeginFrameGenerationScene(device_data);
+      if (!target)
+      {
+         return;
+      }
+      reshade::api::command_list* const cmd_list = cmd_list_data.cmd_list;
+      auto* const native_list = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
+      const float peak = (cb_luma_global_settings.DisplayMode != DisplayModeType::SDR ? cb_luma_global_settings.ScenePeakWhite / (std::max)(cb_luma_global_settings.UIPaperWhite, 1.f) : 0.f);
+      const float params[] = {render_fb_constants[0], render_fb_constants[1], render_fb_constants[2], peak,
+         cb_luma_global_settings.UIPaperWhite, cb_luma_global_settings.GameSettings.Dithering, float(cb_luma_global_settings.FrameIndex)};
+      // The game made the scene readable for its copy
+      if (is_hud_draw)
+      {
+         cmd_list->barrier(scene->resource, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
+      }
+      D3D12Passes::Transition(native_list, target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      const D3D12FullscreenSource source = {.resource = scene->resource, .format = scene->format};
+      const reshade::api::resource target_resource = {reinterpret_cast<uint64_t>(target)};
+      const reshade::api::resource_view_desc target_desc(reshade::api::format(target->GetDesc().Format));
+      if (DrawFullscreenPassD3D12(cmd_list_data, device_data, &game_device_data->frame_generation_pass, CompileTimeStringHash("YKR Frame Generation Scene PS"), "Frame Generation Scene", "Luma Frame Generation Scene", {&source, 1}, target_resource, target_desc, params))
+      {
+         EndFrameGenerationScene(device_data, target);
+      }
+      D3D12Passes::Transition(native_list, target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+      if (is_hud_draw)
+      {
+         cmd_list->barrier(scene->resource, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
+      }
    }
 
    // SMAA T2x of "color" into the render target of the FXAA draw ("width" x "height"), sharpened by RCAS if it's on. "smaa_constants": the 1x SMAA's.
@@ -2756,8 +2863,6 @@ public:
          }
          // UV deltas, previous minus current
          const SR::SettingsData settings_data = {.output_width = width, .output_height = height, .render_width = width, .render_height = height, .hdr = true, .inverted_depth = false, .mvs_jittered = false, .mvs_x_scale = float(width), .mvs_y_scale = float(height), .auto_exposure = false, .exposure_texture = (exposure.handle != 0), .reactive_mask = (reactive_mask.handle != 0), .render_preset = dlss_render_preset};
-         // FSR's camera (DLSS ignores it), from the engine's row vector projection
-         const SR::ViewProjectionCamera camera = SR::GetViewProjectionCamera(projection.data(), true);
          const SR::SuperResolutionImpl::DrawData draw_data = {
             .reset = device_data.force_reset_sr,
             .output_recreated = output_recreated,
@@ -2772,17 +2877,16 @@ public:
             .render_height = height,
             .jitter_x = jitter_pixels[0],
             .jitter_y = jitter_pixels[1],
-            .vert_fov = float(camera.vert_fov),
-            .near_plane = float(camera.near_plane),
-            .far_plane = float(camera.far_plane),
             .time_delta = game_device_data->present_time_delta.load(std::memory_order_relaxed),
+            // For FSR and frame generation, from the engine's row vector matrices
+            .camera = SR::Camera::FromViewAndProjection(view.data(), projection.data()),
+            // The depth and motion vectors are ours, and only the next frame writes them again
+            .inputs_lifetime = SR::InputLifetime::UNTIL_PRESENT,
          };
-         {
-            const SRDrawLock sr = LockSRForDraw(device_data);
-            // A present switched the SR since "sr_instance_data" was read: nothing is drawn this frame
-            sr_switched = sr.instance_data != sr_instance_data;
-            sr_drawn = !sr_switched && sr.implementation->UpdateSettings(sr.instance_data, native_list, settings_data) && sr.implementation->Draw(sr.instance_data, native_list, draw_data);
-         }
+         // A present can have switched the SR since "sr_instance_data" was read: nothing is drawn this frame
+         const SRDrawResult result = DrawSR(native_list, device_data, settings_data, draw_data, sr_instance_data);
+         sr_switched = result == SRDrawResult::SKIPPED;
+         sr_drawn = result == SRDrawResult::DRAWN;
          // DLSS and FSR bind their own descriptor heaps, root signatures and pipelines
          D3D12State::RestoreCompute(cmd_list, state, {});
          RestoreGameGraphicsD3D12(cmd_list_data);
@@ -3552,7 +3656,7 @@ public:
       ImGui::PushTextWrapPos(0.f);
       ImGui::Text(
          "Luma for \"Yakuza Kiwami\" and \"Yakuza 0 Director's Cut\" is developed by DristoforColumb and is open source and free.\n"
-         "It adds HDR, DLAA, FSR 3/4 or XeSS native anti-aliasing or Luma TAA, and replaces the game's FXAA with SMAA (with T2x), its bloom with a smoother one and its SSAO with XeGTAO or GT-VBAO, plus 16x anisotropic filtering.\n"
+         "It adds HDR, DLAA, FSR 3/4 or XeSS native anti-aliasing or Luma TAA, and replaces the game's FXAA with SMAA (with T2x), its bloom with a smoother one and its SSAO with XeGTAO or GT-VBAO, plus 16x anisotropic filtering and frame generation (FSR, DLSS or XeSS).\n"
          "Enable FXAA Quality in the game's graphics settings for SMAA to apply.\n"
          "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
          "Thanks to the Luma team and contributors.\n"

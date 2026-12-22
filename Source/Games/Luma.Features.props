@@ -6,6 +6,8 @@
     <UseLumaFSR Condition="'$(UseLumaFSR)'==''">false</UseLumaFSR>
     <!-- D3D12 only: Intel's signed libxess.dll, loaded at runtime (nothing to link) -->
     <UseLumaXeSS Condition="'$(UseLumaXeSS)'==''">false</UseLumaXeSS>
+    <!-- FSR, DLSS and XeSS frame generation (32-bit games: FSR and DLSS, with UseLumaSRBridge) from the vendors' signed dlls, loaded at runtime (nothing to link). D3D11 games show their frames through D3D12 for it. It needs MinHook and a super resolution (e.g. UseLumaFSR), else Core doesn't compile. -->
+    <UseLumaFrameGeneration Condition="'$(UseLumaFrameGeneration)'==''">false</UseLumaFrameGeneration>
     <UseLumaFastNoise Condition="'$(UseLumaFastNoise)'==''">false</UseLumaFastNoise>
     <!-- 32-bit games: DLSS and FSR through the x64 "SR Bridge Helper" (Source/Core/sr_bridge); package.ps1 ships it and DLSS's dll. -->
     <UseLumaSRBridge Condition="'$(UseLumaSRBridge)'==''">false</UseLumaSRBridge>
@@ -60,6 +62,11 @@
     <LumaD3D12SRNGXLib Condition="'$(Configuration)'!='Development-Debug'">nvsdk_ngx_d.lib</LumaD3D12SRNGXLib>
     <LumaD3D12SRNGXDll Condition="'$(Configuration)'=='Development-Debug' or '$(Configuration)'=='Development-Release'">$(LumaD3D12SRNGXRoot)\bin\dev\nvngx_dlss.dll</LumaD3D12SRNGXDll>
     <LumaD3D12SRNGXDll Condition="'$(Configuration)'!='Development-Debug' and '$(Configuration)'!='Development-Release'">$(LumaD3D12SRNGXRoot)\bin\rel\nvngx_dlss.dll</LumaD3D12SRNGXDll>
+  </PropertyGroup>
+
+  <!-- 32-bit games generate in the SR bridge's helper -->
+  <PropertyGroup Condition="'$(UseLumaFrameGeneration)'=='true' and ('$(Platform)'=='x64' or '$(UseLumaSRBridge)'=='true')">
+    <LumaFrameGeneration>true</LumaFrameGeneration>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(UseLumaSafetyHook)'=='true'">
@@ -380,6 +387,10 @@
       <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..\External\XeSS\inc;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>UNICODE;_UNICODE;ENABLE_XESS=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
+    <ClCompile Condition="'$(LumaFrameGeneration)'=='true'">
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..\External\FidelityFX-API;$(MSBuildThisFileDirectory)..\External\Streamline\include;$(MSBuildThisFileDirectory)..\External\XeSS\inc;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>UNICODE;_UNICODE;ENABLE_FRAME_GENERATION=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <ClCompile Condition="'$(UseLumaSafetyHook)'=='true'">
       <AdditionalIncludeDirectories>$(LumaSafetyHookRoot)\include;$(LumaZydisRoot)\include;$(LumaZydisRoot)\dependencies\zycore\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>UNICODE;_UNICODE;ZYDIS_STATIC_BUILD;ZYCORE_STATIC_BUILD;ENABLE_SAFETYHOOK=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
@@ -409,7 +420,7 @@
       <AdditionalIncludeDirectories>$(LumaD3D12SRXeSSRoot)\inc;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>UNICODE;_UNICODE;ENABLE_D3D12_SR=1;ENABLE_XESS=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
-    <Link Condition="'$(LumaD3D12SR)'=='true'">
+    <Link Condition="'$(LumaD3D12SR)'=='true' or ('$(LumaFrameGeneration)'=='true' and '$(LumaGraphicsAPI)'!='D3D12')">
       <AdditionalDependencies>d3d12.lib;dxgi.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Link Condition="'$(LumaD3D12SR)'=='true' and '$(UseLumaNGX)'!='true'">
@@ -461,6 +472,17 @@
 
   <Target Name="LumaCopyXeSSRuntime" AfterTargets="Build" Condition="'$(UseLumaXeSS)'=='true' and '$(LumaGraphicsAPI)'=='D3D12' and Exists('$(MSBuildThisFileDirectory)..\External\XeSS\bin\libxess.dll') and Exists('$(TargetDir)')">
     <Copy SourceFiles="$(MSBuildThisFileDirectory)..\External\XeSS\bin\libxess.dll" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="LumaCopyFrameGenerationRuntime" AfterTargets="Build" Condition="'$(LumaFrameGeneration)'=='true' and Exists('$(MSBuildThisFileDirectory)..\External\FidelityFX-API\signedbin\amd_fidelityfx_loader_dx12.dll') and Exists('$(MSBuildThisFileDirectory)..\External\FidelityFX-API\signedbin\amd_fidelityfx_framegeneration_dx12.dll') and Exists('$(TargetDir)')">
+    <Copy SourceFiles="$(MSBuildThisFileDirectory)..\External\FidelityFX-API\signedbin\amd_fidelityfx_loader_dx12.dll;$(MSBuildThisFileDirectory)..\External\FidelityFX-API\signedbin\amd_fidelityfx_framegeneration_dx12.dll" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(MSBuildThisFileDirectory)..\External\XeSS\bin\libxess_fg.dll;$(MSBuildThisFileDirectory)..\External\XeSS\bin\libxell.dll" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" Condition="'$(Platform)'=='x64'" />
+    <!-- In its own folder: NGX loads every feature dll it finds next to the exe. 32-bit games' helper runs DLSS without Streamline. -->
+    <ItemGroup>
+      <_LumaStreamlineRuntime Include="$(MSBuildThisFileDirectory)..\External\Streamline\bin\*.dll" Condition="'$(Platform)'=='x64'" />
+      <_LumaStreamlineRuntime Include="$(MSBuildThisFileDirectory)..\External\Streamline\bin\nvngx_dlssg.dll" Condition="'$(Platform)'!='x64'" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_LumaStreamlineRuntime)" DestinationFolder="$(TargetDir)Streamline" SkipUnchangedFiles="true" />
   </Target>
 
   <Target Name="LumaCopyDxpRuntime" AfterTargets="Build" Condition="false" />
