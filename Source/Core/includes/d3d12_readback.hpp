@@ -96,6 +96,8 @@ namespace D3D12Readback
       std::optional<uint32_t> cb_register;
       uint32_t cb_space = 0;
       Write write;
+      uint64_t cb_offset = 0; // Constant buffers: the bytes to read of the bound range, all of it with no "cb_size"
+      uint64_t cb_size = 0;
       uint32_t mip = 0;                         // Resource copies: the mip to read, they wrote all of them
       DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; // Copies and resolves: how to read the data of a color texture (an SRV's view format), its own if unknown
    };
@@ -107,7 +109,7 @@ namespace D3D12Readback
          Recorded,  // In a command list not executed yet
          Executed,  // Its list went to "queue". ReShade's event comes before the native call, "Advance()" checks the token.
          Discarded, // Its list was reset or destroyed unexecuted, the GPU never ran it
-         Ready,     // Root constants, read on the CPU
+         Ready,     // Its data is on the CPU: root constants, or the bytes "Advance()" read
          Failed,    // The target command can't be copied, see "error"
       };
       Status status = Status::Recorded;
@@ -117,6 +119,7 @@ namespace D3D12Readback
       // native list of the game's): its events carry the list, "get_native()" is that list
       uint64_t native_list = 0;
       com_ptr<ID3D12CommandQueue> queue; // Where its list went (kept alive for the fence, games can release their queues)
+      uint64_t executed_present = 0;     // "DeviceData::present_count" when it did: the same for the lists of a frame, whenever they were recorded
 
       com_ptr<ID3D12Resource> buffer;   // READBACK, in COPY_DEST for its whole life
       com_ptr<ID3D12Resource> resolved; // Multisampled render targets are resolved into it first
@@ -162,16 +165,50 @@ namespace D3D12Readback
       std::optional<std::vector<char>> bytes; // Once it ran
    };
 
+   // One of the reads an MCP job arms together
+   struct Read
+   {
+      Target target;
+      int32_t instances = 0; // Commands matching "target" since the last present
+      bool taken = false;    // By the target command, which makes (or refuses) "copy" right after
+      std::optional<Copy> copy;
+      std::vector<char> bytes; // Once "copy" is "Status::Ready"
+   };
+
+   // A constant buffer range "luma_watch" copied at a draw
+   struct WatchCopy
+   {
+      size_t watch = 0;
+      uint32_t frame = 0;
+      Copy copy;
+   };
+
+   // Where the copy made at a target command goes
+   struct Destination
+   {
+      enum class Type : uint8_t
+      {
+         Read,      // "State::reads[index]", if "State::batch" still is "batch"
+         Watch,     // "State::watch_copies", for the watch "index"
+         DebugDraw, // "State::debug_copy"
+      };
+      Type type = Type::Read;
+      size_t index = 0;
+      uint64_t batch = 0;
+   };
+
    // One per device
    struct State
    {
-      std::shared_mutex mutex;        // Guards everything below
-      std::optional<Target> target;   // Armed by an MCP job, taken by the target command
-      int32_t instances = 0;          // Commands matching "target" since the last present
-      std::optional<Copy> copy;       // The MCP job's
-      std::vector<Capture> captures;  // The "sr_capture" job's
-      std::vector<Copy> retired;      // Copies a job gave up on, whose buffer the GPU may still write
-      com_ptr<ID3D12Resource> tokens; // UPLOAD, mapped for its whole life
+      std::shared_mutex mutex;                            // Guards everything below
+      std::vector<Read> reads;                            // The MCP job's
+      uint64_t batch = 0;                                 // Counts the times "reads" was armed or dropped: a command that took a read of an older batch retires its copy
+      uint64_t bytes_left = UINT64_MAX;                   // What the textures "reads" copies can still add up to
+      std::vector<Capture> captures;                      // The "sr_capture" job's
+      std::vector<WatchCopy> watch_copies;                // In draw order
+      std::vector<com_ptr<ID3D12Resource>> watch_buffers; // READBACK ones "watch_copies" is done with, used again
+      std::vector<Copy> retired;                          // Copies a job gave up on, whose buffer the GPU may still write
+      com_ptr<ID3D12Resource> tokens;                     // UPLOAD, mapped for its whole life
       uint64_t* mapped_tokens = nullptr;
       uint64_t next_token = 1;
 
@@ -184,7 +221,7 @@ namespace D3D12Readback
       std::string debug_error;
    };
 
-   // Checked without a lock by every draw, copy, resolve and clear: a "State::target" is armed (rechecked under its lock)
+   // Checked without a lock by every draw, copy, resolve and clear: one of "State::reads" or the debug draw is armed (rechecked under its lock)
    inline std::atomic<bool> armed = false;
    // Checked without a lock by every command list execution, reset and destruction: copies in "Status::Recorded"
    inline std::atomic<uint32_t> recorded_copies = 0;
@@ -192,7 +229,35 @@ namespace D3D12Readback
    // After a target was taken or dropped: the debug draw's stays armed. Expects "state.mutex".
    inline void UpdateArmed(const State& state)
    {
-      armed = state.target.has_value() || state.debug_target.has_value();
+      armed = state.debug_target.has_value() || std::ranges::any_of(state.reads, [](const Read& read)
+                                                   { return !read.taken; });
+   }
+
+   // A read a command took, with a copy of its target
+   struct TakenRead
+   {
+      size_t index = 0; // In "State::reads"
+      Target target;
+   };
+
+   // Takes the reads whose target is the command "matches(target, &instances)" recognizes. Expects "state->mutex" (exclusive).
+   std::vector<TakenRead> TakeReads(State* state, auto&& matches)
+   {
+      std::vector<TakenRead> taken;
+      for (size_t i = 0; i < state->reads.size(); i++)
+      {
+         Read& read = state->reads[i];
+         if (!read.taken && matches(read.target, &read.instances))
+         {
+            read.taken = true;
+            taken.push_back({.index = i, .target = read.target});
+         }
+      }
+      if (!taken.empty())
+      {
+         UpdateArmed(*state);
+      }
+      return taken;
    }
 
    // Each copy takes its token from its own slot, the GPU reads it when the list runs.
@@ -489,7 +554,18 @@ namespace D3D12Readback
       copy->buffer_offset = offset;
       copy->size = size;
       copy->token_offset = (size + sizeof(uint64_t) - 1) & ~uint64_t(sizeof(uint64_t) - 1);
-      copy->buffer = CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, copy->token_offset + sizeof(uint64_t));
+      const uint64_t buffer_size = copy->token_offset + sizeof(uint64_t);
+      if (const auto it = std::ranges::find_if(state->watch_buffers, [&](const com_ptr<ID3D12Resource>& buffer)
+             { return buffer->GetDesc().Width == buffer_size; });
+         it != state->watch_buffers.end())
+      {
+         copy->buffer = std::move(*it);
+         state->watch_buffers.erase(it);
+      }
+      else
+      {
+         copy->buffer = CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, buffer_size);
+      }
       if (!copy->buffer || !CreateTokens(state, device))
          return false;
       D3D12Passes::Transition(native_list, resource, buffer_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -501,8 +577,8 @@ namespace D3D12Readback
 
    // The copied bytes once the GPU ran the copy (a fence of its queue passed first, see "Advance()"), nothing if it didn't: the list wasn't
    // natively submitted yet, or the game's predication skipped the copy. Textures are their subresources' rows of "RowPitch" bytes, ordered
-   // [layer][z][row].
-   inline std::optional<std::vector<char>> TryRead(const Copy& copy)
+   // [layer][z][row]. Without "wants_bytes" they come back empty.
+   inline std::optional<std::vector<char>> TryRead(const Copy& copy, bool wants_bytes = true)
    {
       void* data = nullptr;
       if (FAILED(copy.buffer->Map(0, nullptr, &data)))
@@ -514,6 +590,9 @@ namespace D3D12Readback
       if (token == copy.token)
       {
          result.emplace();
+      }
+      if (result && wants_bytes)
+      {
          if (copy.footprints.empty())
          {
             result->assign(bytes, bytes + copy.size);
@@ -541,16 +620,19 @@ namespace D3D12Readback
    // Advances an executed copy at a present, without waiting for its queue (it can wait on something the game signals after present): the
    // copy's fence is signaled on the queue behind the lists submitted to it so far, and the token is read once that passed. ReShade's
    // execute event comes before the native submission, so that first signal can pass before the copy's list was submitted: signal once
-   // more, a token still missing then isn't coming. "bytes" gets the copied bytes when it ran. Expects "state->mutex" (exclusive).
+   // more, a token still missing then isn't coming. "bytes" (null if nobody waits for them) gets the copied bytes when it ran. Expects "state->mutex" (exclusive).
    inline Completion Advance(Copy* copy, std::vector<char>* bytes)
    {
       if (copy->signals != 0)
       {
          if (copy->fence->GetCompletedValue() < copy->fence_value)
             return Completion::Pending;
-         if (std::optional<std::vector<char>> data = TryRead(*copy))
+         if (std::optional<std::vector<char>> data = TryRead(*copy, bytes != nullptr))
          {
-            *bytes = std::move(*data);
+            if (bytes)
+            {
+               *bytes = std::move(*data);
+            }
             return Completion::Ran;
          }
          if (copy->signals == max_signals)
@@ -572,9 +654,12 @@ namespace D3D12Readback
    template <typename Function>
    void ForEachCopy(State* state, Function&& function)
    {
-      if (state->copy)
+      for (Read& read : state->reads)
       {
-         function(&*state->copy);
+         if (read.copy)
+         {
+            function(&*read.copy);
+         }
       }
       if (state->debug_copy)
       {
@@ -583,6 +668,10 @@ namespace D3D12Readback
       for (Capture& capture : state->captures)
       {
          function(&capture.copy);
+      }
+      for (WatchCopy& watch_copy : state->watch_copies)
+      {
+         function(&watch_copy.copy);
       }
       for (Copy& copy : state->retired)
       {
@@ -597,7 +686,7 @@ namespace D3D12Readback
    }
 
    // Called before "cmd_list" goes to "queue"
-   inline void OnExecute(State* state, const reshade::api::command_list* cmd_list, reshade::api::command_queue* queue)
+   inline void OnExecute(State* state, const reshade::api::command_list* cmd_list, reshade::api::command_queue* queue, uint64_t present_count)
    {
       const std::unique_lock lock(state->mutex);
       ForEachCopy(state, [&](Copy* copy)
@@ -606,6 +695,7 @@ namespace D3D12Readback
             {
                copy->status = Copy::Status::Executed;
                copy->queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+               copy->executed_present = present_count;
                recorded_copies--;
             } });
    }
@@ -625,14 +715,18 @@ namespace D3D12Readback
          { return copy.status == Copy::Status::Discarded; });
    }
 
-   // Moves the job's copy and captures to "retired" if the GPU may still write their buffer. Expects "state->mutex" (exclusive).
+   // Drops the job's reads and captures, their copies move to "retired" if the GPU may still write their buffer. Expects "state->mutex" (exclusive).
    inline void Retire(State* state)
    {
-      if (state->copy)
+      for (Read& read : state->reads)
       {
-         RetireInFlight(state, &*state->copy);
+         if (read.copy)
+         {
+            RetireInFlight(state, &*read.copy);
+         }
       }
-      state->copy.reset();
+      state->reads.clear();
+      state->batch++;
       for (Capture& capture : state->captures)
       {
          RetireInFlight(state, &capture.copy);
@@ -650,10 +744,9 @@ namespace D3D12Readback
             return;
       }
       const std::unique_lock lock(state->mutex);
-      std::vector<char> unused; // The bytes of a copy nobody waits for
       for (auto it = state->retired.begin(); it != state->retired.end();)
       {
-         if (it->status == Copy::Status::Executed && Advance(&*it, &unused) != Completion::Pending)
+         if (it->status == Copy::Status::Executed && Advance(&*it, nullptr) != Completion::Pending)
          {
             it = state->retired.erase(it);
          }

@@ -70,6 +70,8 @@ using NativeCommandList = ID3D11DeviceContext;
 #include <sddl.h>
 #include <HighLevelMonitorConfigurationAPI.h> // For "SetMonitorBrightness"
 
+#include <bit>
+#include <charconv>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -4363,6 +4365,9 @@ namespace
    {
       // Declared ahead of "includes/mcp_server.inl", which is included far below, after the dev globals it drives
       void OnDestroyDevice(DeviceData& device_data);
+      // A bit per draw watch in use (see "WatchDraw()"), all a draw pays while there is none
+      std::atomic<uint32_t> armed_draw_watches = 0;
+      void WatchDraw(reshade::api::command_list* cmd_list, const CommandListData& cmd_list_data, bool is_dispatch);
    } // namespace Mcp
 #endif
 
@@ -7152,7 +7157,7 @@ namespace
    // "view" covers is copied, where "draw_state" is the state the command left it in (a constant buffer's or an ExecuteIndirect()'s "buffer"
    // range is copied before its draw instead, from "draw_state"). "is_color" is false for depth planes, which multisampled textures can't resolve. Returns true when it re-issued the command
    // to copy its output after it, then the original call must be skipped.
-   bool RecordReadback(reshade::api::command_list* cmd_list, D3D12Readback::Copy copy, const D3D12State::ViewInfo& view, D3D12_RESOURCE_STATES draw_state, uint32_t plane, ID3D12Resource* buffer, bool is_color, auto&& reissue)
+   bool RecordReadback(reshade::api::command_list* cmd_list, const D3D12Readback::Destination& destination, D3D12Readback::Copy copy, const D3D12State::ViewInfo& view, D3D12_RESOURCE_STATES draw_state, uint32_t plane, ID3D12Resource* buffer, bool is_color, auto&& reissue)
    {
       reshade::api::device* device = cmd_list->get_device();
       D3D12Readback::State& readback = device->get_private_data<DeviceData>()->readback;
@@ -7196,9 +7201,30 @@ namespace
 
       bool reissued = false;
       const std::unique_lock lock(readback.mutex);
+      auto* native_device = reinterpret_cast<ID3D12Device*>(device->get_native());
+      const bool is_read = destination.type == D3D12Readback::Destination::Type::Read && readback.batch == destination.batch; // Else its job ended meanwhile
+      if (copy.error.empty() && resource && is_read && readback.bytes_left != UINT64_MAX)
+      {
+         D3D12_RESOURCE_DESC desc = resource->GetDesc();
+         desc.SampleDesc = {.Count = 1};
+         uint64_t size = 0;
+         for (const uint32_t subresource : subresources)
+         {
+            UINT64 subresource_size = 0;
+            native_device->GetCopyableFootprints(&desc, subresource, 1, 0, nullptr, nullptr, nullptr, &subresource_size);
+            size += subresource_size;
+         }
+         if (size <= readback.bytes_left)
+         {
+            readback.bytes_left -= size;
+         }
+         else
+         {
+            copy.error = std::format("Its {} MB are more than the {} MB left for the reads of this call: read it on its own", size >> 20, readback.bytes_left >> 20);
+         }
+      }
       if (copy.error.empty() && copy.status == D3D12Readback::Copy::Status::Recorded)
       {
-         auto* native_device = reinterpret_cast<ID3D12Device*>(device->get_native());
          // Before the draw for constant buffers, it doesn't write them
          const bool recorded = buffer ? D3D12Readback::RecordBufferCopy(&readback, native_device, native_list, buffer, copy.buffer_offset, copy.size, &copy, draw_state) : D3D12Readback::RecordTextureCopy(&readback, native_device, native_list, resource, draw_state, subresources, copy.data_format, &copy, reissue);
          reissued = recorded && !buffer;
@@ -7215,8 +7241,18 @@ namespace
       {
          D3D12Readback::recorded_copies++;
       }
-      D3D12Readback::Retire(&readback);
-      readback.copy = std::move(copy);
+      if (destination.type == D3D12Readback::Destination::Type::Watch)
+      {
+         readback.watch_copies.push_back({.watch = destination.index, .frame = uint32_t(cb_luma_global_settings.FrameIndex), .copy = std::move(copy)});
+      }
+      else if (is_read)
+      {
+         readback.reads[destination.index].copy = std::move(copy);
+      }
+      else
+      {
+         D3D12Readback::RetireInFlight(&readback, &copy);
+      }
       return reissued;
    }
 
@@ -7313,58 +7349,12 @@ namespace
       return reissued;
    }
 
-   // The dev MCP's readbacks ("includes/d3d12_readback.hpp"): copies the view a job asked for at its target draw, and the overlay's debug
-   // draw ("D3D12Readback::State::debug_target") the one it shows. Returns true when it
-   // re-issued the draw to copy its output after it, then the original call must be skipped. The game's draw callback can have replaced the draw
-   // (it is not re-issued, the copy follows what the game drew) or skipped it (the readback is refused).
-   bool ReadbackDrawOrDispatch(reshade::api::command_list* cmd_list, const DrawDispatchData& draw_dispatch_data, D3D12DrawCommand command, DrawOrDispatchOverrideType override_type)
+   // Copies the view "target" asks for at its draw, which "reissue" re-issues.
+   // See "ReadbackDrawOrDispatch()"
+   bool CopyDrawTarget(reshade::api::command_list* cmd_list, const DrawDispatchData& draw_dispatch_data, D3D12DrawCommand command, DrawOrDispatchOverrideType override_type, D3D12Readback::Target target, const D3D12Readback::Destination& destination, auto&& reissue)
    {
-      if (!D3D12Readback::armed)
-         return false;
-      reshade::api::device* device = cmd_list->get_device();
-      DeviceData& device_data = *device->get_private_data<DeviceData>();
+      DeviceData& device_data = *cmd_list->get_device()->get_private_data<DeviceData>();
       CommandListData& cmd_list_data = *cmd_list->get_private_data<CommandListData>();
-      D3D12Readback::State& readback = device_data.readback;
-      D3D12Readback::Target target;
-      bool is_debug_draw = false;
-      {
-         const std::unique_lock lock(readback.mutex);
-         // Whether this draw is the one "candidate" asks for: its pipeline, thread, outputs and arguments, then its place among the ones that match (negative: all of them)
-         const auto matches = [&](const std::optional<D3D12Readback::Target>& candidate, int32_t* instances)
-         {
-            if (!candidate || std::ranges::find(candidate->pipelines, cmd_list_data.d3d12_state.pipeline.handle) == candidate->pipelines.end() || (candidate->thread != std::thread::id() && candidate->thread != std::this_thread::get_id()))
-            {
-               return false;
-            }
-            // A capture's index target matches by signature, whatever thread the game records the pass on
-            if (candidate->signature)
-            {
-               const D3D12State::CommandListState& state = cmd_list_data.d3d12_state;
-               if (D3D12Trace::MakeDrawSignature(device_data, draw_dispatch_data, candidate->signature->compute, state.render_target_views.empty() ? 0 : state.render_target_views[0].resource, state.depth_stencil_view.resource) != *candidate->signature)
-               {
-                  return false;
-               }
-            }
-            return (*instances)++ == candidate->instance || candidate->instance < 0;
-         };
-         // The MCP's readback goes first: a draw it takes isn't copied for the debug draw this frame
-         if (matches(readback.target, &readback.instances))
-         {
-            target = std::move(*readback.target);
-            readback.target.reset();
-            D3D12Readback::UpdateArmed(readback);
-         }
-         else if (matches(readback.debug_target, &readback.debug_instances))
-         {
-            target = *readback.debug_target;
-            is_debug_draw = true;
-         }
-         else
-         {
-            return false;
-         }
-      }
-
       // The bindings in the frame capture's order, so slots mean what "luma_trace_get" lists
       std::deque<TraceDrawCallData> entries;
       bool writes_render_target = false; // "target.slot", a render target the pipeline doesn't write can be in any state
@@ -7372,7 +7362,7 @@ namespace
          const std::shared_lock lock_generic(s_mutex_generic);
          {
             const std::lock_guard<std::recursive_mutex> lock_dumping(s_mutex_dumping);
-            D3D12Trace::AddTraceDrawCallData(&entries, &device_data, cmd_list, cmd_list_data.d3d12_state, shader_cache, draw_dispatch_data);
+            D3D12Trace::AddTraceDrawCallData(&entries, &device_data, cmd_list, cmd_list_data.d3d12_state, shader_cache, draw_dispatch_data, target.kind == D3D12Readback::Kind::ConstantBuffer);
          }
          const auto it = device_data.pipeline_cache_by_pipeline_handle.find(cmd_list_data.d3d12_state.pipeline.handle);
          if (target.kind == D3D12Readback::Kind::RenderTarget && target.slot < TraceDrawCallData::rtvs_size && it != device_data.pipeline_cache_by_pipeline_handle.end() && it->second)
@@ -7523,6 +7513,12 @@ namespace
             if (!entry.cb_root_constants[target.slot].empty())
             {
                copy.root_constants = entry.cb_root_constants[target.slot];
+               if (target.cb_size != 0)
+               {
+                  const size_t first = (std::min)(size_t(target.cb_offset / sizeof(uint32_t)), copy.root_constants.size());
+                  const size_t last = (std::min)(size_t((target.cb_offset + target.cb_size) / sizeof(uint32_t)), copy.root_constants.size());
+                  copy.root_constants = std::vector<uint32_t>(copy.root_constants.begin() + first, copy.root_constants.begin() + last);
+               }
                copy.status = D3D12Readback::Copy::Status::Ready;
                break;
             }
@@ -7545,6 +7541,17 @@ namespace
                // Root constant buffer views have no size: up to what a view can address
                const uint64_t size = (entry.cb_num_constants[target.slot] != 0) ? uint64_t(entry.cb_num_constants[target.slot]) * 16 : uint64_t(D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT) * 16;
                copy.size = (std::min)(size, buffer_size - copy.buffer_offset);
+               if (target.cb_size != 0)
+               {
+                  const uint64_t offset = (std::min)(target.cb_offset, copy.size);
+                  copy.buffer_offset += offset;
+                  copy.size = (std::min)(target.cb_size, copy.size - offset);
+                  if (copy.size == 0)
+                  {
+                     copy.error = "The bound constant buffer ends before the watched range";
+                     buffer = nullptr;
+                  }
+               }
             }
             break;
          }
@@ -7590,50 +7597,86 @@ namespace
          }
       }
 
-      const auto reissue = [&]
-      {
-         // The game's callback already drew in place of a replaced draw
-         if (override_type == DrawOrDispatchOverrideType::None)
-         {
-            ReissueDrawOrDispatch(native_list, draw_dispatch_data, command);
-         }
-      };
-      if (is_debug_draw)
+      if (destination.type == D3D12Readback::Destination::Type::DebugDraw)
       {
          return RecordDebugDraw(cmd_list, copy.error, view, draw_state, target.kind == Kind::Depth, plane, copy.data_format, reissue);
       }
-      return RecordReadback(cmd_list, std::move(copy), view, draw_state, plane, buffer, target.kind == Kind::RenderTarget, reissue);
+      return RecordReadback(cmd_list, destination, std::move(copy), view, draw_state, plane, buffer, target.kind == Kind::RenderTarget, reissue);
    }
 
-   // The counterpart of "ReadbackDrawOrDispatch()" for copies, resolves and clears: "write" says which command this is (a clear's "view" completes
-   // it with the resource, mip and first layer it cleared), "reissue" re-issues it on the native list. Copies what the command wrote, in the state
-   // it left it in. Returns true when it re-issued the command to copy its output after it, then the original call must be skipped.
-   bool ReadbackCopyOrClear(reshade::api::command_list* cmd_list, D3D12Readback::Write write, reshade::api::resource_view view, auto&& reissue)
+   // The dev MCP's readbacks ("includes/d3d12_readback.hpp"): copies the views a job asked for at their target draw, and the overlay's debug
+   // draw ("D3D12Readback::State::debug_target") the one it shows. Returns true when it
+   // re-issued the draw to copy its output after it, then the original call must be skipped. The game's draw callback can have replaced the draw
+   // (it is not re-issued, the copy follows what the game drew) or skipped it (the readback is refused).
+   bool ReadbackDrawOrDispatch(reshade::api::command_list* cmd_list, const DrawDispatchData& draw_dispatch_data, D3D12DrawCommand command, DrawOrDispatchOverrideType override_type)
    {
       if (!D3D12Readback::armed)
          return false;
       reshade::api::device* device = cmd_list->get_device();
-      D3D12Readback::State& readback = device->get_private_data<DeviceData>()->readback;
-      D3D12State::ViewInfo view_info;
-      if (view.handle != 0)
-      {
-         view_info = D3D12State::GetViewInfo(device, view);
-         write.resource = view_info.resource;
-         write.level = view_info.first_level;
-         write.layer = view_info.first_layer;
-      }
-      D3D12Readback::Target target;
+      DeviceData& device_data = *device->get_private_data<DeviceData>();
+      CommandListData& cmd_list_data = *cmd_list->get_private_data<CommandListData>();
+      D3D12Readback::State& readback = device_data.readback;
+      std::vector<D3D12Readback::TakenRead> taken; // The reads this draw is the target of
+      std::optional<D3D12Readback::Target> debug_target;
+      uint64_t batch = 0;
       {
          const std::unique_lock lock(readback.mutex);
-         if (!readback.target || write.resource == 0 || readback.target->write != write || (readback.target->thread != std::thread::id() && readback.target->thread != std::this_thread::get_id()))
-            return false;
-         if (readback.instances++ != readback.target->instance)
-            return false;
-         target = std::move(*readback.target);
-         readback.target.reset();
-         D3D12Readback::UpdateArmed(readback);
+         // Whether this draw is the one "candidate" asks for: its pipeline, thread, outputs and arguments, then its place among the ones that match (negative: all of them)
+         const auto matches = [&](const D3D12Readback::Target& candidate, int32_t* instances)
+         {
+            if (std::ranges::find(candidate.pipelines, cmd_list_data.d3d12_state.pipeline.handle) == candidate.pipelines.end() || (candidate.thread != std::thread::id() && candidate.thread != std::this_thread::get_id()))
+            {
+               return false;
+            }
+            // A capture's index target matches by signature, whatever thread the game records the pass on
+            if (candidate.signature)
+            {
+               const D3D12State::CommandListState& state = cmd_list_data.d3d12_state;
+               if (D3D12Trace::MakeDrawSignature(device_data, draw_dispatch_data, candidate.signature->compute, state.render_target_views.empty() ? 0 : state.render_target_views[0].resource, state.depth_stencil_view.resource) != *candidate.signature)
+               {
+                  return false;
+               }
+            }
+            return (*instances)++ == candidate.instance || candidate.instance < 0;
+         };
+         batch = readback.batch;
+         taken = D3D12Readback::TakeReads(&readback, matches);
+         // The MCP's readback goes first: a draw it takes isn't copied for the debug draw this frame
+         if (taken.empty())
+         {
+            if (!readback.debug_target || !matches(*readback.debug_target, &readback.debug_instances))
+               return false;
+            debug_target = *readback.debug_target;
+         }
       }
 
+      // Once for all the copies, right before the first one that follows the draw
+      bool reissued = false;
+      const auto reissue = [&]
+      {
+         // The game's callback already drew in place of a replaced draw
+         if (!reissued && override_type == DrawOrDispatchOverrideType::None)
+         {
+            ReissueDrawOrDispatch(reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()), draw_dispatch_data, command);
+         }
+         reissued = true;
+      };
+      if (debug_target)
+         return CopyDrawTarget(cmd_list, draw_dispatch_data, command, override_type, std::move(*debug_target), {.type = D3D12Readback::Destination::Type::DebugDraw}, reissue);
+      // Buffers are copied before the draw
+      std::ranges::stable_partition(taken, [](const auto& read)
+         { return read.target.kind == D3D12Readback::Kind::ConstantBuffer || read.target.kind == D3D12Readback::Kind::IndirectArguments; });
+      bool skips_draw = false;
+      for (auto& [read_index, target] : taken)
+      {
+         skips_draw |= CopyDrawTarget(cmd_list, draw_dispatch_data, command, override_type, std::move(target), {.index = read_index, .batch = batch}, reissue);
+      }
+      return skips_draw;
+   }
+
+   // Copies what the command "write" (see "ReadbackCopyOrClear()") left in its destination
+   bool CopyWriteTarget(reshade::api::command_list* cmd_list, const D3D12Readback::Write& write, const D3D12State::ViewInfo& view_info, const D3D12Readback::Target& target, const D3D12Readback::Destination& destination, auto&& reissue)
+   {
       using Kind = D3D12Readback::Kind;
       using WriteKind = D3D12Readback::WriteKind;
       auto* native_list = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
@@ -7713,8 +7756,54 @@ namespace
       {
          copy.error = "Multisampled textures are resolved for readback, which only graphics command lists can do";
       }
-      return RecordReadback(cmd_list, std::move(copy), written, draw_state, plane, nullptr, !is_depth, [&]
+      return RecordReadback(cmd_list, destination, std::move(copy), written, draw_state, plane, nullptr, !is_depth, [&]
          { reissue(native_list); });
+   }
+
+   // The counterpart of "ReadbackDrawOrDispatch()" for copies, resolves and clears: "write" says which command this is (a clear's "view" completes
+   // it with the resource, mip and first layer it cleared), "reissue" re-issues it on the native list. Copies what the command wrote, in the state
+   // it left it in. Returns true when it re-issued the command to copy its output after it, then the original call must be skipped.
+   bool ReadbackCopyOrClear(reshade::api::command_list* cmd_list, D3D12Readback::Write write, reshade::api::resource_view view, auto&& reissue)
+   {
+      if (!D3D12Readback::armed)
+         return false;
+      reshade::api::device* device = cmd_list->get_device();
+      D3D12Readback::State& readback = device->get_private_data<DeviceData>()->readback;
+      D3D12State::ViewInfo view_info;
+      if (view.handle != 0)
+      {
+         view_info = D3D12State::GetViewInfo(device, view);
+         write.resource = view_info.resource;
+         write.level = view_info.first_level;
+         write.layer = view_info.first_layer;
+      }
+      if (write.resource == 0)
+         return false;
+      std::vector<D3D12Readback::TakenRead> taken; // The reads this command is the target of
+      uint64_t batch = 0;
+      {
+         const std::unique_lock lock(readback.mutex);
+         batch = readback.batch;
+         taken = D3D12Readback::TakeReads(&readback, [&](const D3D12Readback::Target& target, int32_t* instances)
+            { return target.write == write && (target.thread == std::thread::id() || target.thread == std::this_thread::get_id()) && (*instances)++ == target.instance; });
+      }
+      if (taken.empty())
+         return false;
+      bool reissued = false;
+      const auto reissue_once = [&](ID3D12GraphicsCommandList* native_list)
+      {
+         if (!reissued)
+         {
+            reissue(native_list);
+         }
+         reissued = true;
+      };
+      bool skips_command = false;
+      for (const auto& [read_index, target] : taken)
+      {
+         skips_command |= CopyWriteTarget(cmd_list, write, view_info, target, {.index = read_index, .batch = batch}, reissue_once);
+      }
+      return skips_command;
    }
 #endif // DEVELOPMENT
 
@@ -8007,6 +8096,10 @@ namespace
       }
 
 #if DEVELOPMENT
+      if (Mcp::armed_draw_watches.load(std::memory_order_relaxed) != 0)
+      {
+         Mcp::WatchDraw(cmd_list, cmd_list_data, is_dispatch);
+      }
       TraceDrawOrDispatch(cmd_list, draw_dispatch_data, is_dispatch);
       // TEMP diagnostic: the hashes the bind took against the pipeline cache's
       {
@@ -8191,7 +8284,8 @@ namespace
 #if DEVELOPMENT
       if (D3D12Readback::recorded_copies != 0)
       {
-         D3D12Readback::OnExecute(&cmd_list->get_device()->get_private_data<DeviceData>()->readback, cmd_list, queue);
+         DeviceData& device_data = *cmd_list->get_device()->get_private_data<DeviceData>();
+         D3D12Readback::OnExecute(&device_data.readback, cmd_list, queue, device_data.present_count);
       }
       const auto lock_trace = LockTraceIfRunning();
       if (!cmd_list_data || !lock_trace || !trace_running)
@@ -12421,6 +12515,13 @@ namespace
 
       const auto& original_shader_hashes = is_dispatch ? cmd_list_data.pipeline_state_original_compute_shader_hashes : cmd_list_data.pipeline_state_original_graphics_shader_hashes;
 
+#if DEVELOPMENT
+      if (Mcp::armed_draw_watches.load(std::memory_order_relaxed) != 0)
+      {
+         Mcp::WatchDraw(cmd_list, cmd_list_data, is_dispatch);
+      }
+#endif
+
       if (is_dispatch)
       {
          is_custom_pass = cmd_list_data.pipeline_state_has_custom_compute_shader;
@@ -13663,7 +13764,7 @@ namespace
                pre_draw_state_stack.Restore(native_device_context);
             }
 
-            CopyDebugDrawTexture(debug_draw_mode, debug_draw_view_index, cmd_list, false);
+            Mcp::CopyDrawViews(cmd_list, false);
 
             if (cancelled_or_replaced && !debug_draw_replaced_pass)
             {
@@ -13838,7 +13939,7 @@ namespace
                pre_draw_state_stack.Restore(native_device_context);
             }
 
-            CopyDebugDrawTexture(debug_draw_mode, debug_draw_view_index, cmd_list, false);
+            Mcp::CopyDrawViews(cmd_list, false);
 
             if (cancelled_or_replaced && !debug_draw_replaced_pass)
             {
@@ -13977,7 +14078,7 @@ namespace
                pre_draw_state_stack.Restore(native_device_context);
             }
 
-            CopyDebugDrawTexture(debug_draw_mode, debug_draw_view_index, cmd_list, true);
+            Mcp::CopyDrawViews(cmd_list, true);
 
             if (cancelled_or_replaced && !debug_draw_replaced_pass)
             {
@@ -14171,7 +14272,7 @@ namespace
                }
             }
 
-            CopyDebugDrawTexture(debug_draw_mode, debug_draw_view_index, cmd_list, is_dispatch);
+            Mcp::CopyDrawViews(cmd_list, is_dispatch);
 
             if (cancelled_or_replaced && !debug_draw_replaced_pass)
             {
@@ -18802,10 +18903,7 @@ namespace
                                           draw_call_data.command_list->GetDevice(native_device.put());
                                           ComPtr<ID3D11DeviceContext> native_device_context;
                                           native_device->GetImmediateContext(native_device_context.put());
-
-                                          D3D11_BUFFER_DESC desc = {};
-                                          device_data.track_buffer_data.cb->GetDesc(&desc);
-                                          device_data.track_buffer_data.data_valid = MapBufferData(device_data.track_buffer_data.cb, native_device_context.get(), device_data.track_buffer_data.data, desc.ByteWidth);
+                                          Mcp::MapTrackedBuffer(&device_data.track_buffer_data, native_device_context.get());
                                        }
 
                                        if (device_data.track_buffer_data.data_valid && !device_data.track_buffer_data.data.empty())

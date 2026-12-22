@@ -9,10 +9,15 @@ Needs Python 3 with numpy. Register it in .mcp.json, with the repository as the 
 """
 
 import collections
+import contextlib
+import ctypes
 import difflib
+import fnmatch
 import glob
 import json
 import os
+import queue
+import random
 import re
 import shutil
 import struct
@@ -22,6 +27,8 @@ import threading
 import time
 import zlib
 
+# OpenBLAS commits a buffer per core at import (~490 MB on 24 threads), in every session's bridge; nothing here uses BLAS
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import numpy as np
 
 PIPE_DIR = "\\\\.\\pipe\\"
@@ -59,6 +66,7 @@ READ_TARGET = {
     "replaced": {"type": "boolean", "description": "Read the bindings of Luma's replaced pass (default true) or the original ones"},
     "composed": {"type": "boolean", "description": "D3D12, with view=swapchain: read the back buffer after Luma's display composition instead of before it (an error if the composition doesn't draw)"},
 }
+SWEEP_ONE_SHOTS = ("perf_test", "dump_*", "*_measure", "mv_dump", "mv_log_tiebreak", "core.log_vram", "core.debug_draw*")  # They run something once instead of holding a value, or are what the reads use
 COMPARE_OPTIONS = {
     "region": ANALYSIS["region"],
     "rect_a": {"type": "array", "items": {"type": "integer"}, "description": "[x, y, w, h] of a to compare"},
@@ -100,11 +108,13 @@ TOOLS = [
         "luma_trace_capture",
         "Capture one frame with Luma's own frame trace. Unlike RenoDX DevKit it includes Luma's injected passes as type custom entries "
         "(Luma SMAA, RCAS, Bloom, Super Resolution, XeGTAO, display composition, redirected copies/UI, and what a game mod traces itself), "
-        "merged deferred context work, clears/copies, and which shader variant ran. With 'trigger' it keeps capturing until a frame contains that shader. "
+        "merged deferred context work, clears/copies, and which shader variant ran. With 'trigger' it waits for a frame that draws that shader, at no cost to "
+        "the game (it only counts draws), and captures the frame after it. "
         "With 'frames' it captures several frames and returns draws per shader hash per frame (a capture spans two presents). "
         "'Did X draw at all' over a long window: trigger=<hash> max_frames=<N> (trigger_found).",
         {"trigger": {"type": "string", "description": "Shader hash that must appear in the captured frame"},
-         "max_frames": {"type": "integer", "description": "Frames to try with trigger (default 120, max 3600)"},
+         "max_frames": {"type": "integer", "description": "Frames to wait for the trigger (default 3600, max 36000; 120 with every_frame). Pass a timeout_ms that lasts as long"},
+         "every_frame": {"type": "boolean", "description": "With trigger: capture every frame until one contains the shader. Very slow in play, only for a pass that draws in single frames"},
          "frames": {"type": "integer", "description": "Consecutive captures to count draws per hash over (no trigger, max 600)"},
          "top": {"type": "integer", "description": "With frames: most drawn hashes returned (default 64)"},
          "summary": {"type": "boolean", "description": "With frames: frames_seen/min/max per hash instead of the per frame array (long windows)"},
@@ -169,6 +179,18 @@ TOOLS = [
          **ANALYSIS},
     ),
     tool(
+        "luma_read_pass",
+        "Read several views and constant buffers of one pass in one call, all from the same frame, so they match each other in motion (luma_read_resource and "
+        "luma_read_cbuffer calls each read another frame). Each read has the fields those tools return, or its own error; the reads of a call can add up "
+        "to 2 GB (256 MB in a 32 bit game). D3D12: SRVs are read after the entry that wrote them (producer_index), in the same frame; same_frame=false: "
+        "the game never executed the passes of these reads in one frame, so they can be a frame apart.",
+        {**TARGET,
+         "reads": {"type": "array", "items": {"type": "string"}, "description": "rtv:<slot>, srv:<slot>, uav:<slot>, cb:<slot>, depth, stencil, "
+                   "e.g. [\"srv:0\", \"srv:3\", \"rtv:0\", \"depth\", \"cb:0\"]; slots as in luma_read_resource and luma_read_cbuffer"},
+         "max_mb": {"type": "integer", "description": "Lowers what several reads can add up to: the ones that don't fit get an error"},
+         "replaced": READ_TARGET["replaced"], **OUT_DIR, **ANALYSIS}, ["reads"],
+    ),
+    tool(
         "luma_compare",
         "Per-pixel difference of two readbacks (.bin paths from luma_read_resource / luma_sr_capture, e.g. an A/B with a dev toggle): abs diff stats, the max's position, diff.png. "
         "rect_a/rect_b crop first; if the sizes still differ the smaller is stretched bilinearly to the bigger (e.g. a render scale sub-rect vs a 100% readback).",
@@ -179,8 +201,7 @@ TOOLS = [
         "luma_capture_pass",
         "Save a replaced full screen pixel shader pass (trace entry index) as an offline replay case: its SRVs, cbuffers, samplers and render "
         "targets at full size (zlib), the shader path and the exact compile defines. An offline replayer can then run the CURRENT "
-        "HLSL on WARP and FLIP-compares it to the captured output, without the game. Each read is its own frame: pause the game first "
-        "(static_scene=false means it moved). Refused: blending, depth/stencil tests, scissor, UAVs.",
+        "HLSL on WARP and FLIP-compares it to the captured output, without the game. Everything is read from one frame. Refused: blending, depth/stencil tests, scissor, UAVs.",
         {"index": {"type": "integer", "description": "Entry index of the replaced PS draw from luma_trace_list"},
          "case": {"type": "string", "description": "<game>/<scene>, e.g. tw2/tonemap_day"},
          "max_flip": {"type": "number", "description": "Pass threshold, FLIP mean x100 (default 1.0; replay.py --accept recalibrates)"},
@@ -203,13 +224,15 @@ TOOLS = [
     ),
     tool(
         "luma_ab",
-        "A/B a dev value on one readback in one call: per repeat sets 'a', waits 'settle' frames, reads back, same for 'b'; restores the original value "
+        "A/B a dev value on one readback in one call: per repeat sets 'a', waits 'settle' frames, reads back, same for 'b', in a random order and with random extra "
+        "frames (a light blinking in step with a, b, a, b would look like a difference); restores the original value "
         "even on failure. Returns a vs b diffs and the noise floor (a vs a, b vs b across repeats: the scene's own drift) with within_noise. "
         "Target arguments as luma_read_resource (index/hash/instance, view, slot, mip; view=swapchain needs no pass).",
         {"name": {"type": "string", "description": "Toggle, float or int from luma_dev_values"},
          "a": {"type": ["string", "number", "boolean"], "description": "First value"}, "b": {"type": ["string", "number", "boolean"], "description": "Second value"},
-         "settle": {"type": "integer", "description": "Frames waited after each change (default 8; TAA/upscaler history needs more)"},
-         "repeats": {"type": "integer", "description": "Reads per side (default 2, max 8), 2+ gives a noise floor"},
+         "settle": {"type": "integer", "description": "Frames waited after each change, plus 0 to as many random ones (default 8; TAA/upscaler history needs more)"},
+         "repeats": {"type": "integer", "description": "Reads per side (default 3, max 8), 2+ gives a noise floor"},
+         "seed": {"type": "integer", "description": "Repeats the order and waits of an earlier result"},
          **TARGET, **READ_TARGET, **COMPARE_OPTIONS},
         ["name", "a", "b"], annotations=ONE_SHOT,
     ),
@@ -239,6 +262,43 @@ TOOLS = [
          "frames": {"type": "integer", "description": "Consecutive frames to read (default 1)"},
          "rows": {"type": "string", "description": "With frames: float4 rows to print per frame, e.g. \"0-3,12\" (default: the rows that change)"}},
         [],
+    ),
+    tool(
+        "luma_watch",
+        "Wait for something rare while the game is played: up to 8 named watches live in the game, across calls and sessions, until cleared or the device is destroyed. "
+        "action=set, let the user play, then action=read: the events (frame, local time, values, 'record' dev values), how many frames were watched / sampled / missed "
+        "and the last, lowest and highest values, so 'nothing happened' differs from 'the pass never drew'. Sources: draws (times the shader drew per frame), value (a dev value or counter), cbuffer (32 bit "
+        "values of a constant buffer at a draw, as the game bound it). Conditions: changed (every frame that differs from the last), nonfinite and outside (an 'enter' "
+        "event when it starts, 'leave' when it ends). Cheap enough to leave on in play. It can't look at texture contents.",
+        {"action": {"type": "string", "description": "set, read (default) or clear"},
+         "name": {"type": "string", "description": "The watch (set replaces the one of that name; read and clear take all without it)"},
+         "source": {"type": "string", "description": "set: draws, value or cbuffer"},
+         "condition": {"type": "string", "description": "set: changed (default), nonfinite or outside (with min and/or max)"},
+         "min": {"type": "number", "description": "Condition outside: the lowest value that is inside"}, "max": {"type": "number", "description": "Condition outside: the highest value that is inside"},
+         "value": {"type": "string", "description": "Source value: the dev value's name"},
+         "hash": {"type": "string", "description": "Sources draws and cbuffer: shader hash (0x12345678)"},
+         "instance": {"type": "integer", "description": "Source cbuffer: Nth draw of that shader in a frame (default 0)"},
+         "slot": {"type": "integer", "description": "Source cbuffer: as in luma_read_cbuffer (default 0)"},
+         "register": {"type": "integer", "description": "Source cbuffer: b<register>, instead of slot"}, "space": {"type": "integer", "description": "With register, D3D12: the register space"},
+         "offset": {"type": "integer", "description": "Source cbuffer: first 32 bit value (c<row>.<column> is row * 4 + column; default 0)"},
+         "count": {"type": "integer", "description": "Source cbuffer: 32 bit values watched (default 4, max 64)"},
+         "record": {"type": "array", "items": {"type": "string"}, "description": "Up to 16 dev values written with every event (read when it is logged; 1-3 frames after the draw for a cbuffer)"},
+         "trace_on_hit": {"type": "boolean", "description": "Capture one frame (as luma_trace_capture) after the first event: trace_frame in the read, then luma_trace_list. A later capture replaces it"},
+         "limit": {"type": "integer", "description": "read: last events returned per watch (default 32, max 256 are kept)"}},
+        annotations=LIVE_WRITE,
+    ),
+    tool(
+        "luma_sweep",
+        "Regression sweep of the game's dev values in one call: every toggle flipped, every int through its values (up to 8), every ranged float at its min and max. After each change it "
+        "reads one target and checks new NaN/Inf, compilation errors, new WARN/ERROR lines in the log, presenting, and the difference with the original value against "
+        "the scene's own noise. Verdicts: fail (with reasons, its readback is kept), changed, no_change (NOT proven to work: maybe a condition is off in this scene). Every value is restored and checked at the end, "
+        "also on a cancel. The full report is a file written as it goes. Hold the scene still, or its motion hides small changes. Target arguments as luma_read_resource; view=swapchain by default.",
+        {"filter": {"type": "string", "description": "Only names containing it"},
+         "exclude": {"type": "array", "items": {"type": "string"}, "description": "Names to skip, wildcards allowed. Always skipped as one-shot, also with include_core: " + ", ".join(SWEEP_ONE_SHOTS)},
+         "include_core": {"type": "boolean", "description": "Also Core's own core.* values that aren't one-shot (default false)"},
+         "settle": {"type": "integer", "description": "Frames waited after each change (default 8; TAA/upscaler history needs more)"},
+         **TARGET, **READ_TARGET},
+        annotations=ONE_SHOT,
     ),
     tool("luma_dev_values", "The game's registered knobs: toggles, floats, ints (with their range), per frame counters (e.g. motion vector draws, matches, "
          "refusals by reason) and Luma textures (format/size, read with luma_read_resource view=registered:<name>). Core ones start with \"core.\" "
@@ -481,11 +541,24 @@ def load_readback(path):
     return values, kind
 
 
+def write_meta(result):
+    """The .json next to a new .bin readback, for load_readback()"""
+    with open(os.path.splitext(result["path"])[0] + ".json", "w") as f:
+        json.dump({k: v for k, v in result.items() if k != "ok"}, f, indent=1)
+
+
+READBACK_EXTENSIONS = (".bin", ".json", ".png")  # The .bin first: one in use keeps its .json
+
+
+def discard_readback(path):
+    for extension in READBACK_EXTENSIONS:
+        if os.path.lexists(os.path.splitext(path)[0] + extension):
+            os.remove(os.path.splitext(path)[0] + extension)
+
+
 def postprocess_resource(result, opts):
     path = result["path"]
-    meta = {k: v for k, v in result.items() if k != "ok"}
-    with open(os.path.splitext(path)[0] + ".json", "w") as f:
-        json.dump(meta, f, indent=1)
+    write_meta(result)
     try:
         with open(path, "rb") as f:
             values, fmt, kind = decode(f.read(), result)
@@ -646,7 +719,7 @@ def golden(path, case, backend, accept=False, max_flip=None):
         return {"ok": True, "accepted": base + ".bin", **settings}
     if not os.path.exists(base + ".bin"):
         return {"ok": False, "error": f"No baseline {base}.bin: look at the readback, then accept=true"}
-    out_dir = os.path.join(tempfile.gettempdir(), "luma-mcp", "golden")
+    out_dir = os.path.join(READBACK_ROOT, "golden")
     os.makedirs(out_dir, exist_ok=True)
     result = compare(base + ".bin", path, metrics=["flip"], png_dir=out_dir)
     if not result.get("ok"):
@@ -677,7 +750,7 @@ def replay_refusals(entry):
 
 def capture_pass(common, index, case, max_flip=None, overwrite=False):
     """Saves what one full screen PS pass read and wrote (SRVs, cbuffers, samplers, render targets, the compile defines) as an offline
-    replay case (an offline replayer runs the current HLSL on it). Each read is a separate frame: hold the scene still."""
+    replay case (an offline replayer runs the current HLSL on it), all from one frame."""
     if not re.fullmatch(CASE_RE, case):
         return {"ok": False, "error": "case is <game>/<scene>, letters, digits, . _ -"}
     entry = backend.call("trace_get", {"index": index, **common})
@@ -705,35 +778,37 @@ def capture_pass(common, index, case, max_flip=None, overwrite=False):
     for name in os.listdir(out):
         os.remove(os.path.join(out, name))
 
+    views = [(view, bound["slot"]) for view, key in (("rtv", "rtvs"), ("srv", "srvs"), ("cb", "cbs")) for bound in entry.get(key, [])]
+    answer = backend.call("read_pass", {"index": index, "reads": [f"{view}:{slot}" for view, slot in views], **common})
+    if not answer.get("ok"):
+        return answer
+    results = {r["read"]: r for r in answer["reads"]}
+
     def read(view, slot):
-        result = backend.call("read_resource", {"index": index, "view": view, "slot": slot, **common})
-        if not result.get("ok"):
-            raise RuntimeError(f"{view} {slot}: {result.get('error')}")
+        result = results[f"{view}:{slot}"]
+        if "error" in result:
+            raise RuntimeError(f"{view} {slot}: {result['error']}")
+        if view == "cb":
+            return result
         path = result["path"]
         with open(path, "rb") as f:
             data = f.read()
-        for leftover in (path, os.path.splitext(path)[0] + ".json", os.path.splitext(path)[0] + ".png"):
-            if os.path.exists(leftover):
-                os.remove(leftover)
+        discard_readback(path)
         return data, {k: result[k] for k in ("format_id", "view_format_id", "width", "rows", "row_pitch", "slices", "depth", "height") if k in result}
 
     record = {"game": backend.call("status", {**common}).get("game"), "hash": entry.get("hash"), "shader": os.path.relpath(shader_path, REPO).replace("\\", "/"),
               "defines": settings["compile_defines"], "viewport": entry["viewport0"], "max_flip": float(max_flip if max_flip is not None else 1.0),
               "captured": time.strftime("%Y-%m-%d %H:%M:%S"), "srvs": [], "cbs": [], "samplers": [], "rts": []}
     try:
-        first_rt = None
         for view, views, prefix in (("rtv", "rtvs", "rt"), ("srv", "srvs", "srv")):
             for bound in entry.get(views, []):
                 data, meta = read(view, bound["slot"])
-                first_rt = first_rt or (data if view == "rtv" else None)
                 name = f"{prefix}{bound['slot']}.bin.z"
                 with open(os.path.join(out, name), "wb") as f:
                     f.write(zlib.compress(data, 1))  # Level 1: several times faster than 6 on 66 MB 4K targets, a little bigger
                 record[prefix + "s"].append({"slot": bound["slot"], "file": name, **meta})
         for cb in entry.get("cbs", []):
-            result = backend.call("read_cbuffer", {"index": index, "slot": cb["slot"], **common})
-            if not result.get("ok"):
-                raise RuntimeError(f"cb {cb['slot']}: {result.get('error')}")
+            result = read("cb", cb["slot"])
             uints = dword_views(result["hex_dwords"])[1]
             with open(os.path.join(out, f"cb{cb['slot']}.bin"), "wb") as f:
                 f.write(struct.pack(f"<{len(uints)}I", *uints))
@@ -741,17 +816,15 @@ def capture_pass(common, index, case, max_flip=None, overwrite=False):
                                   "num_constants": result.get("num_constants", 0)})
         record["samplers"] = [{"slot": s["slot"], "filter": s["filter_id"], "address": s["address_ids"], "mip_lod_bias": s["mip_lod_bias"]}
                               for s in entry.get("samplers", [])]
-        # The reads span several frames: a second read of the first target shows whether the scene held still meanwhile
-        if record["rts"]:
-            record["static_scene"] = read("rtv", record["rts"][0]["slot"])[0] == first_rt
     except RuntimeError as e:
+        for result in results.values():
+            if "path" in result:
+                discard_readback(result["path"])
         return {"ok": False, "error": f"capture failed: {e}"}
     with open(os.path.join(out, "case.json"), "w") as f:
         json.dump(record, f, indent=1)
     size = sum(os.path.getsize(os.path.join(out, n)) for n in os.listdir(out))
-    return {"ok": True, "case": out, "bytes": size, "srvs": len(record["srvs"]), "cbs": len(record["cbs"]), "rts": len(record["rts"]),
-            "static_scene": record.get("static_scene"),
-            **({} if record.get("static_scene", True) else {"warning": "the target changed between reads: pause the game and capture again"})}
+    return {"ok": True, "case": out, "bytes": size, "srvs": len(record["srvs"]), "cbs": len(record["cbs"]), "rts": len(record["rts"]), "frame": answer["frame"]}
 
 
 def parse_rows(spec):
@@ -800,7 +873,56 @@ def postprocess_cbuffer(result, rows_spec):
     result["rows"] = [f"c{r}: {format_row(floats, uints, r)}" + ("" if first <= r < last else " (outside bound range)") for r in range(row_count)]
 
 
-TRACE_DIR = os.path.join(tempfile.gettempdir(), "luma-mcp", "traces")
+READBACK_ROOT = os.path.join(tempfile.gettempdir(), "luma-mcp")
+READBACK_CAP_BYTES = 10 << 30
+READBACK_MIN_AGE_S = 24 * 3600  # Never deleted before that, even over the cap
+PRUNE_INTERVAL_S = 600
+READBACK_NAME = re.compile(r".+_p\d+_f\d+\.bin")  # "ReadbackPath()" of the backend
+
+
+def prune_readbacks(root, cap_bytes, min_age_s):
+    """Deletes the oldest readbacks (.bin with its .json and .png) until they fit in cap_bytes. Returns (deleted, bytes left)."""
+    readbacks, total = [], 0
+    for folder, subfolders, files in os.walk(root):  # Doesn't enter links or junctions
+        if folder == root:
+            subfolders[:] = [s for s in subfolders if s not in ("traces", "golden", "sweeps")]
+        for name in files:
+            if not READBACK_NAME.fullmatch(name):
+                continue
+            stem = os.path.join(folder, name[:-len(".bin")])
+            size, modified = 0, 0
+            for extension in READBACK_EXTENSIONS:
+                try:
+                    stat = os.stat(stem + extension)
+                except OSError:
+                    continue
+                size += stat.st_size
+                modified = max(modified, stat.st_mtime)
+            readbacks.append((modified, size, stem))
+            total += size
+    deleted, newest = 0, time.time() - min_age_s
+    for modified, size, stem in sorted(readbacks):
+        if total <= cap_bytes or modified > newest:
+            break
+        try:
+            discard_readback(stem + ".bin")
+        except OSError:
+            continue  # In use, or another session's bridge deleted it
+        total -= size
+        deleted += 1
+    return deleted, total
+
+
+def prune_in_background():
+    def run():
+        deleted, left = prune_readbacks(READBACK_ROOT, READBACK_CAP_BYTES, READBACK_MIN_AGE_S)
+        if deleted:
+            print(f"Deleted {deleted} old readbacks from {READBACK_ROOT}, {left / (1 << 30):.1f} GB left", file=sys.stderr, flush=True)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+TRACE_DIR = os.path.join(READBACK_ROOT, "traces")
 
 
 def trace_path(name):
@@ -904,6 +1026,29 @@ class Backend:
     def __init__(self):
         self.pipe = None
         self.pid = None
+        # Written by the stdin thread, for the request the main thread runs
+        self.cancelled = False
+        self.shielded = False  # See shield()
+        self.wake = threading.Event()
+
+    def cancel(self):
+        """Ends the running call from another thread. The game drops its job when the pipe closes."""
+        self.cancelled = True
+        if not self.shielded:
+            self.wake.set()
+
+    @contextlib.contextmanager
+    def shield(self):
+        """Restoring the game's state, which a cancelled call still does"""
+        self.shielded = True
+        try:
+            yield
+        finally:
+            self.shielded = False
+
+    def raise_if_cancelled(self):
+        if self.cancelled and not self.shielded:
+            raise RuntimeError("Cancelled")
 
     @staticmethod
     def list_pids():
@@ -958,6 +1103,8 @@ class Backend:
     def exchange(self, payload, wait_s):
         # A game suspended in a debugger freezes its pipe thread too (no backend timeout): read on a worker, drop the connection after "wait_s"
         pipe, reply = self.pipe, {}
+        wake = self.wake = threading.Event()
+        self.raise_if_cancelled()  # After "wake" is replaced: a cancel sets the new one or is seen here
 
         def run():
             try:
@@ -968,22 +1115,43 @@ class Backend:
             finally:
                 if pipe is not self.pipe:  # Abandoned
                     pipe.close()
+                wake.set()
 
         worker = threading.Thread(target=run, daemon=True)
         worker.start()
-        worker.join(wait_s)
-        if worker.is_alive():
+        wake.wait(wait_s)
+        if not reply:
             # ponytail: the 5 s margin also covers the backend writing the readback files (a huge sr_capture on a slow disk can exceed it:
-            # raise it, or send progress notifications). The abandoned worker keeps its own pipe instance until the game answers or exits.
+            # raise it, or send progress notifications)
             self.pipe, self.pid = None, None
+            self.abandon(worker)
+            self.raise_if_cancelled()
             raise RuntimeError(f"The game did not answer within {wait_s:.0f} s (suspended in a debugger, or its pipe thread is stuck), dropped the connection")
+        self.raise_if_cancelled()
         if "error" in reply:
             raise reply["error"]
         return json.loads(reply["data"].decode("utf-8", errors="replace"))
 
+    @staticmethod
+    def abandon(worker):
+        """Unblocks the worker's pipe read, so it closes the pipe itself: CloseHandle from here could hang on that read."""
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.OpenThread.restype = ctypes.c_void_p
+        thread = ctypes.c_void_p(kernel32.OpenThread(1, False, worker.native_id))  # THREAD_TERMINATE
+        for _ in range(40):  # Repeated: the worker may not have entered the read yet
+            kernel32.CancelSynchronousIo(thread)
+            worker.join(0.05)
+            if not worker.is_alive():
+                break
+        if thread:
+            kernel32.CloseHandle(thread)
+
     def call(self, name, args):
         pid = args.pop("pid", None)
-        lines = [name] + [f"{k}={int(v) if isinstance(v, bool) else v}" for k, v in args.items() if v is not None]
+        def text(value):
+            return ",".join(map(str, value)) if isinstance(value, list) else str(int(value) if isinstance(value, bool) else value)
+
+        lines = [name] + [f"{k}={text(v)}" for k, v in args.items() if v is not None]
         payload = "\n".join(lines).encode()
         # The backend's job timeout, plus a margin for it to answer
         timeout_ms = args.get("timeout_ms")
@@ -991,7 +1159,10 @@ class Backend:
         for attempt in range(2):
             self.connect(pid)
             try:
-                return self.exchange(payload, wait_s)
+                result = self.exchange(payload, wait_s)
+                if str(result.get("error", "")).startswith("Unknown tool"):
+                    result["error"] += ": the running addon is older than this bridge, rebuild it (Development) and restart the game"
+                return result
             except OSError:
                 # The game restarted or closed, retry once on a fresh connection
                 self.close()
@@ -1009,17 +1180,47 @@ def game_call(tool_name, args):
     return result
 
 
+def knob_text(knob):
+    """A dev value's current value as set_dev_value parses it"""
+    return ("1" if knob["value"] else "0") if knob["kind"] == "toggle" else repr(knob["value"])
+
+
 def dev_value_text(common, name):
-    """The knob's current value as set_dev_value parses it, to restore it after an A/B or a sweep."""
+    """The knob's current value as set_dev_value parses it, to restore it after an A/B or a perf run. Pins "common" to the game that has it."""
     values = game_call("dev_values", {"filter": name, **common})["values"]
+    common["pid"] = backend.pid
     match = next((v for v in values if v["name"] == name), None)
     if match is None or match["kind"] not in ("toggle", "float", "int"):
         raise RuntimeError(f"{name} is not a toggle, float or int dev value (see luma_dev_values)")
-    return ("1" if match["value"] else "0") if match["kind"] == "toggle" else repr(match["value"])
+    return knob_text(match)
 
 
 def set_dev_value(common, name, value):
     game_call("set_dev_value", {"name": name, "value": value if isinstance(value, str) else json.dumps(value), **common})
+
+
+RESTORE_WAIT_S = 60
+
+
+def restore_dev_value(common, name, value):
+    """Retried while the game doesn't answer (a stall, a loading screen), so a cancel can take RESTORE_WAIT_S"""
+    deadline = time.monotonic() + RESTORE_WAIT_S
+    with backend.shield():
+        while True:
+            try:
+                return set_dev_value({**common, "timeout_ms": 5000}, name, value)
+            except RuntimeError:
+                if time.monotonic() >= deadline or common["pid"] not in backend.list_pids():
+                    raise
+                time.sleep(0.2)
+
+
+def settled_read(common, read_args, frames):
+    """A readback after some frames, which load_readback() and compare() take"""
+    game_call("wait_frames", {"frames": frames, **common})
+    read = game_call("read_resource", {**read_args, **common})
+    write_meta(read)
+    return read
 
 
 def pair_mean_diff(result):
@@ -1028,35 +1229,207 @@ def pair_mean_diff(result):
 
 def ab_test(args):
     common = {k: args[k] for k in ("pid", "timeout_ms") if args.get(k) is not None}
-    name, settle, repeats = args["name"], int(args.get("settle") or 8), min(max(int(args.get("repeats") or 2), 1), 8)
+    name, settle, repeats = args["name"], int(args.get("settle") or 8), min(max(int(args.get("repeats") or 3), 1), 8)
+    seed = int(args["seed"]) if args.get("seed") is not None else random.randrange(1 << 31)
+    rng = random.Random(seed)
+    order = [side for _ in range(repeats) for side in rng.sample("ab", 2)]
+    settles = [settle + rng.randint(0, settle) for _ in order]
     read_args = {k: args[k] for k in (*TARGET, *READ_TARGET) if args.get(k) is not None}
     compare_args = {k: args.get(k) for k in COMPARE_OPTIONS}
     original = dev_value_text(common, name)
     paths = {"a": [], "b": []}
     try:
-        for _ in range(repeats):
-            for side in ("a", "b"):
-                set_dev_value(common, name, args[side])
-                game_call("wait_frames", {"frames": settle, **common})
-                read = game_call("read_resource", {**read_args, **common})
-                postprocess_resource(read, {"preview": False})  # Writes the .json meta luma_compare loads
-                paths[side].append(read["path"])
+        for side, frames in zip(order, settles):
+            set_dev_value(common, name, args[side])
+            paths[side].append(settled_read(common, read_args, frames)["path"])
     finally:
-        set_dev_value(common, name, original)
+        restore_dev_value(common, name, original)
 
     a_vs_b = [compare(a, b, **compare_args) for a, b in zip(paths["a"], paths["b"])]
-    noise = [compare(paths[side][0], other, region=compare_args["region"]) for side in ("a", "b") for other in paths[side][1:]]
+    noise = [compare(paths[side][0], other, rect_a=rect, rect_b=rect, pngs=False)
+             for side, rect in (("a", args.get("rect_a")), ("b", args.get("rect_b"))) for other in paths[side][1:]]
     for result in a_vs_b + noise:
         if not result.get("ok"):
             return result
     a_vs_b_mean = float(np.median([pair_mean_diff(r) for r in a_vs_b]))
-    result = {"ok": True, "name": name, "restored": original, "paths": paths, "a_vs_b": a_vs_b[0] if len(a_vs_b) == 1 else a_vs_b,
+    result = {"ok": True, "name": name, "restored": original, "order": "".join(order), "settles": settles, "seed": seed, "paths": paths, "a_vs_b": a_vs_b[0] if len(a_vs_b) == 1 else a_vs_b,
               "a_vs_b_mean_abs_diff": a_vs_b_mean}
     if noise:
         noise_mean = max(pair_mean_diff(r) for r in noise)
         result.update(noise_mean_abs_diff=noise_mean, within_noise=a_vs_b_mean <= noise_mean,
                       noise_differing_pixels=max(r["differing_pixels"] for r in noise))
     return result
+
+
+SWEEP_DIR = os.path.join(READBACK_ROOT, "sweeps")
+SWEEP_MAX_VALUES = 8
+LOG_PROBLEM = re.compile(r"\|\s*(?:WARN|ERROR)\s*\|(.*)")
+LOG_VARIABLE = re.compile(r"\b(?:0x)?[0-9A-Fa-f]{9,}\b|\b\d+(?:\.\d+)?(?![0-9A-Fa-fx])")  # 64 bit addresses and decimal numbers, not shader hashes
+
+
+def sweep_values(knob, exclude, include_core):
+    """(values to try, None) of a dev value next to its current one, or (None, why it is skipped)"""
+    name, kind, current = knob["name"], knob["kind"], knob.get("value")
+    if name.startswith("core.") and not include_core:
+        return None, "core.* (include_core)"
+    if any(fnmatch.fnmatchcase(name, pattern) for pattern in SWEEP_ONE_SHOTS):
+        return None, "one-shot"
+    if any(fnmatch.fnmatchcase(name, pattern) for pattern in exclude):
+        return None, "excluded"
+    if kind == "toggle":
+        return [0 if current else 1], None
+    low, high = knob.get("min"), knob.get("max")
+    if low is None or high is None or high - low > 1e6:
+        return None, "no range"
+    if kind == "float":
+        values = [low, high]
+    else:
+        values = [round(v) for v in np.linspace(low, high, min(int(high - low) + 1, SWEEP_MAX_VALUES))]
+    return [v for v in values if v != current], None
+
+
+def sweep(args):
+    common = {k: args[k] for k in ("pid", "timeout_ms") if args.get(k) is not None}
+    settle = int(args.get("settle") or 8)
+    read_args = {k: args[k] for k in (*TARGET, *READ_TARGET) if args.get(k) is not None}
+    if not read_args.keys() & {"index", "hash", "view"}:
+        read_args["view"] = "swapchain"
+    status = game_call("status", common)
+    common["pid"] = status["pid"]  # A game started in the meantime isn't swept on
+    log_path = find_log(common["pid"])
+    knobs = [k for k in game_call("dev_values", {"filter": args.get("filter"), **common})["values"] if k["kind"] in ("toggle", "int", "float")]
+    os.makedirs(SWEEP_DIR, exist_ok=True)
+    report_path = os.path.join(SWEEP_DIR, f"{time.strftime('%Y%m%d_%H%M%S')}_p{status.get('pid')}.json")
+    report = {"game": status.get("game"), "target": read_args, "settle": settle, "state": "running", "skipped": {}, "results": []}
+
+    swept = []
+    for knob in knobs:
+        values, skipped = sweep_values(knob, args.get("exclude") or [], bool(args.get("include_core")))
+        if skipped:
+            report["skipped"][knob["name"]] = skipped
+        else:
+            swept.append((knob, values))
+
+    def save():
+        with open(report_path, "w") as f:
+            json.dump(report, f, indent=1)
+
+    def new_problems(original=False):
+        """The log's problems since the last call, without what it also says with the original values"""
+        nonlocal log_offset
+        with open(log_path, "rb") as f:
+            f.seek(log_offset)
+            data = f.read()
+        log_offset += len(data)
+        fresh = {}
+        for text in LOG_PROBLEM.findall(data.decode("utf-8", errors="replace")):
+            message = LOG_VARIABLE.sub("#", text)
+            if message not in known_messages:
+                fresh.setdefault(message, f"log: {text.strip()[:300]}")
+        if original:
+            known_messages.update(fresh)
+        return list(fresh.values())
+
+    def measure(original=False):
+        """A read after the settle frames, its values and how many are NaN/Inf, with what is wrong with it"""
+        read = settled_read(common, read_args, settle)
+        values = load_readback(read["path"])[0]
+        reasons = new_problems(original)
+        if game_call("status", common).get("has_compilation_errors") and not status.get("has_compilation_errors"):
+            reasons.append("shader compilation errors (luma_shader_state)")
+        return read, values, int(values.size - np.isfinite(values).sum()), reasons
+
+    def difference(a, b):
+        if a.shape != b.shape:
+            return 1e9  # Another size or format
+        a, b = (np.nan_to_num(v, posinf=0, neginf=0) for v in (a, b))
+        return float(np.abs(a - b).mean())
+
+    def judge(result, noise):
+        result["noise"] = noise
+        if "reasons" not in result:
+            result["verdict"] = "changed" if result["mean_abs_diff"] > 2 * noise else "no_change"
+
+    known_messages, log_offset = set(), max(0, os.path.getsize(log_path) - LOG_TAIL_BYTES)
+    new_problems(original=True)
+    trying = {"name": None, "value": None}
+    try:
+        save()
+        first_read, first, _, _ = measure(original=True)
+        discard_readback(first_read["path"])
+        base_read, base, base_nonfinite, _ = measure(original=True)
+        discard_readback(base_read["path"])
+        noise = difference(first, base)
+        del first
+        for knob, values in swept:
+            original = knob_text(knob)
+            measured = []
+            try:
+                for value in values:
+                    trying = {"name": knob["name"], "value": value}
+                    try:
+                        set_dev_value(common, knob["name"], value)
+                        read, seen, nonfinite, reasons = measure()
+                    except RuntimeError as e:
+                        backend.raise_if_cancelled()
+                        report["results"].append(trying)
+                        trying.update(verdict="fail", reasons=[str(e), *new_problems()])
+                        save()
+                        restore_dev_value(common, knob["name"], original)  # Waits until the game answers again, or ends the sweep
+                        continue
+                    if nonfinite > base_nonfinite:
+                        reasons.append(f"{nonfinite} NaN/Inf values ({base_nonfinite} with the original value)")
+                    trying["mean_abs_diff"] = difference(base, seen)
+                    if reasons:
+                        postprocess_resource(read, {"preview": True})
+                        trying.update(verdict="fail", reasons=reasons, path=read["path"], preview=read.get("preview"))
+                    else:
+                        discard_readback(read["path"])
+                    judge(trying, noise)
+                    measured.append(trying)
+                    report["results"].append(trying)
+                    save()
+            finally:
+                restore_dev_value(common, knob["name"], original)
+            trying = {"name": knob["name"], "value": original}
+            after_read, after, after_nonfinite, after_reasons = measure(original=True)
+            discard_readback(after_read["path"])
+            if after_nonfinite > base_nonfinite:
+                after_reasons.append(f"{after_nonfinite} NaN/Inf values left after the original value was restored")
+            if after_reasons:
+                report["results"].append({**trying, "verdict": "fail", "reasons": after_reasons})
+            for result in measured:  # Again, now that the scene's drift over this knob's values is known
+                judge(result, max(noise, difference(base, after)))
+            base, base_nonfinite = after, after_nonfinite
+            save()
+        report["state"] = "finished"
+    except RuntimeError as e:
+        report["state"] = f"stopped: {e}"
+        if not backend.cancelled and "verdict" not in trying:
+            report["results"].append({**trying, "verdict": "fail", "reasons": [str(e)]})
+        done = {r["name"] for r in report["results"]} | {trying["name"]}
+        report["not_run"] = [k["name"] for k, _ in swept if k["name"] not in done]
+        if backend.cancelled:
+            raise
+    finally:
+        try:
+            with backend.shield():
+                current = {k["name"]: k.get("value") for k in game_call("dev_values", {"filter": args.get("filter"), **common})["values"]}
+            report["not_restored"] = [k["name"] for k, _ in swept if current.get(k["name"]) != k["value"]]
+        except RuntimeError as e:
+            report["not_restored"] = f"unknown: {e}"
+        finally:
+            save()
+    counts = {verdict: sum(r["verdict"] == verdict for r in report["results"]) for verdict in ("fail", "changed", "no_change")}
+    return {"ok": True, "state": report["state"], **counts, "not_run": report.get("not_run", []), "skipped": report["skipped"], "not_restored": report["not_restored"], "failures": [r for r in report["results"] if r["verdict"] == "fail"],
+            "unproven": [f"{r['name']}={r['value']}" for r in report["results"] if r["verdict"] == "no_change"], "report": report_path}
+
+
+def postprocess_watch(watch):
+    for sample in [*watch["events"], *([watch["last"]] if "last" in watch else [])]:
+        if "hex_dwords" in sample:
+            floats, uints = dword_views(sample.pop("hex_dwords"))
+            sample["values"] = " ".join(f"{v:.6g}" for v in floats) + " | " + " ".join(f"0x{u:08X}" for u in uints)
 
 
 def perf(args):
@@ -1080,7 +1453,7 @@ def perf(args):
                 set_dev_value(common, name, value)
                 windows[json.dumps(value)].append(game_call("perf", {**window, **common}))
     finally:
-        set_dev_value(common, name, original)
+        restore_dev_value(common, name, original)
 
     def median_of(results, key):
         medians = [r[key]["median"] for r in results if "median" in r[key]]
@@ -1107,6 +1480,8 @@ def call_tool(name, args):
         return golden(args["path"], args["case"], args["backend"], bool(args.get("accept")), args.get("max_flip"))
     if name == "luma_ab":
         return ab_test(args)
+    if name == "luma_sweep":
+        return sweep(args)
     if name == "luma_perf":
         return perf(args)
     if name == "luma_trace_diff":
@@ -1123,6 +1498,15 @@ def call_tool(name, args):
         for texture in result.get("textures", []):
             if "path" in texture:
                 postprocess_resource(texture, opts)
+    elif name == "luma_watch":
+        for watch in result.get("watches", []):
+            postprocess_watch(watch)
+    elif name == "luma_read_pass":
+        for read in result["reads"]:
+            if "path" in read:
+                postprocess_resource(read, opts)
+            elif "hex_dwords" in read:
+                postprocess_cbuffer(read, None)
     elif name == "luma_read_cbuffer":
         postprocess_cbuffer(result, opts.get("rows"))
     elif name == "luma_trace_capture" and opts.get("save_as"):
@@ -1136,10 +1520,10 @@ INSTRUCTIONS = (
     "Prefer it over the RenoDX DevKit for what only Luma sees: its injected passes (DLSS/FSR, SMAA, bloom, AO, display composition), merged deferred "
     "context work, which shader variant/replacement ran, the game mod's dev knobs and counters.\n"
     "Flow: luma_status -> luma_trace_capture (trigger=<hash> for a pass that doesn't draw every frame) -> luma_trace_list -> luma_trace_get / "
-    "luma_read_resource / luma_read_cbuffer by entry index.\n"
+    "luma_read_resource / luma_read_cbuffer by entry index; luma_read_pass: several of them from one frame. Rare events in play: luma_watch.\n"
     "Readbacks are files in %TEMP%\\luma-mcp (.bin + .json + a .png preview to open with Read) plus channel stats in the result; luma_compare diffs two .bin (metrics=[\"flip\"]: perceptual score), luma_golden checks one against a per-backend baseline.\n"
-    "A/B: luma_ab name=<dev value> a=.. b=.. (one call, restores the value, gives the noise floor); manual: luma_dev_values -> luma_set_dev_value "
-    "(live, not saved) -> read back; one-shot knobs report in luma_log. Frame times: luma_perf (name + values sweeps a dev value).\n"
+    "A/B: luma_ab name=<dev value> a=.. b=.. (restores the value, gives the noise floor); all dev values: luma_sweep; manual: luma_dev_values -> luma_set_dev_value "
+    "(live, not saved) -> read back; one-shot knobs report in luma_log. Frame times: luma_perf (name + values).\n"
     "'ignored_args' in a result means a misspelt or unknown argument. A timeout usually means the game isn't presenting (minimized, paused, "
     "in a loading screen or a debugger): luma_status still answers then (presenting=false)."
 )
@@ -1197,6 +1581,198 @@ def dispatch(method, params):
     if method == "ping":  # Legacy only, harmless to answer in the modern era too
         return {}
     raise RpcError(-32601, f"Unknown method {method}")
+
+
+def test_cancel():
+    """Cancels luma_ab while a fake game holds its wait_frames: the call ends at once, its pipe closes, the dev value is restored."""
+    import _winapi
+
+    global PIPE_PREFIX
+    real_prefix, PIPE_PREFIX = PIPE_PREFIX, "luma-mcp-selftest-"
+    calls, waiting, disconnected = [], threading.Event(), threading.Event()
+
+    def serve(pipe):
+        try:
+            while True:
+                size = struct.unpack("<I", _winapi.ReadFile(pipe, 4)[0])[0]
+                request = _winapi.ReadFile(pipe, size)[0].decode().splitlines()
+                calls.append(request)
+                if request[0] == "wait_frames":
+                    waiting.set()
+                    _winapi.ReadFile(pipe, 4)  # Never answers: returns when the client closes the pipe
+                reply = json.dumps({"ok": True, "values": [{"name": "knob", "kind": "int", "value": 7}]}).encode()
+                _winapi.WriteFile(pipe, struct.pack("<I", len(reply)) + reply)
+        except OSError:
+            disconnected.set()
+        finally:
+            _winapi.CloseHandle(pipe)
+
+    def listen():
+        for _ in range(2):
+            pipe = _winapi.CreateNamedPipe(f"{PIPE_DIR}{PIPE_PREFIX}1", _winapi.PIPE_ACCESS_DUPLEX, 0, 255, 1 << 16, 1 << 16, 0, 0)
+            try:
+                _winapi.ConnectNamedPipe(pipe)
+            except OSError as e:
+                if e.winerror != 535:  # ERROR_PIPE_CONNECTED
+                    raise
+            threading.Thread(target=serve, args=(pipe,), daemon=True).start()
+
+    threading.Thread(target=listen, daemon=True).start()
+    threading.Thread(target=lambda: waiting.wait(10) and backend.cancel(), daemon=True).start()
+    start = time.monotonic()
+    try:
+        ab_test({"pid": 1, "name": "knob", "a": 0, "b": 1})
+        raise AssertionError("not cancelled")
+    except RuntimeError as e:
+        assert str(e) == "Cancelled", e
+    assert time.monotonic() - start < 3 and disconnected.wait(3)
+    assert calls[-1][0] == "set_dev_value" and "value=7" in calls[-1], calls
+    backend.cancelled = False
+    backend.close()
+    PIPE_PREFIX = real_prefix
+
+
+def test_ab_and_sweep(root):
+    """luma_ab and luma_sweep against a fake game whose light blinks with a period of 18 frames, the time a, b, a, b takes with a fixed settle of 8"""
+    global backend, SWEEP_DIR, RESTORE_WAIT_S
+    real_backend, SWEEP_DIR = backend, os.path.join(root, "sweeps")
+    log = os.path.join(root, "ReShade.log")
+    with open(log, "w") as f:
+        f.write("12:00:00:000 [1] | WARN  | Slow frame 12\n12:00:00:000 [1] | ERROR | Shader 0xAAAAAAAA failed\n")
+
+    class FakeGame(Backend):
+        def __init__(self, blinks):
+            super().__init__()
+            self.frame, self.blinks, self.reads, self.pid = 0, blinks, 0, 1
+            self.values = {"real": 0, "dead": 1, "breaks": 0, "mode": 1, "gain": 0.5, "free": 1.0, "dump_x": 0, "core.x": 0}
+            self.mode_nan = self.mode_logs = self.closed = False
+            self.stalled, self.stall_calls = 0, 1  # Calls that still time out, and how many do from read "hang_at" on
+
+        def list_pids(self):
+            return [] if self.closed else [1]
+
+        def call(self, name, args):
+            self.raise_if_cancelled()
+            if self.stalled and name != "status":
+                self.stalled -= 1
+                raise RuntimeError("timeout")
+            if name == "status":
+                return {"ok": True, "game": "fake", "pid": 1, "has_compilation_errors": False, "exe_path": os.path.join(root, "fake.exe")}
+            if name == "dev_values":
+                ranges = {"mode": {"kind": "int", "min": 0, "max": 2}, "gain": {"kind": "float", "min": 0, "max": 1}, "free": {"kind": "float"}}
+                return {"ok": True, "values": [{"name": n, "value": bool(v) if n not in ranges else v, **ranges.get(n, {"kind": "toggle"})}
+                                               for n, v in self.values.items() if (args.get("filter") or "") in n] + [{"name": "count", "kind": "counter", "value": 3}]}
+            if name == "set_dev_value":
+                self.values[args["name"]] = float(args["value"]) if args["name"] in ("gain", "free") else int(args["value"])
+                if self.mode_logs and self.values["mode"] != 1:
+                    with open(log, "a") as f:
+                        f.write("12:00:01:000 [1] | WARN  | Slow frame 34\n12:00:01:000 [1] | ERROR | Shader 0xBBBBBBBB failed\n")
+            elif name == "wait_frames":
+                self.frame += args["frames"]
+            elif name == "read_resource":
+                self.frame += 1
+                self.reads += 1
+                if self.reads == self.hang_at:
+                    self.stalled = self.stall_calls - 1
+                    raise RuntimeError("timeout")
+                if self.reads == self.cancel_at:
+                    self.cancel()
+                    self.raise_if_cancelled()
+                values = self.values
+                light = 0.2 + 0.1 * values["real"] + 0.05 * values["mode"] + 0.1 * values["gain"] + (0.3 if self.blinks and self.frame % 18 < 9 else 0)
+                pixels = np.full((4, 4, 4), light, np.float32)
+                pixels[3] += self.reads * self.moving_row
+                if values["breaks"] or (self.mode_nan and values["mode"] == 0):
+                    pixels[0, 0, 0] = np.nan
+                path = os.path.join(root, f"fake_p1_f{self.reads}.bin")
+                with open(path, "wb") as f:
+                    f.write(pixels.tobytes())
+                return {"ok": True, "path": path, "dimension": "2d", "width": 4, "height": 4, "depth": 1, "slices": 1, "format": "R32G32B32A32_FLOAT", "format_id": 2,
+                        "view_format": "R32G32B32A32_FLOAT", "view_format_id": 2, "row_pitch": 64, "rows": 4, "block_compressed": False}
+            return {"ok": True}
+
+        cancel_at = hang_at = moving_row = 0
+
+    def run_sweep(**state):
+        """(result or None if cancelled, the report's results by (name, value), report) of a sweep of a game in that state"""
+        global backend, SWEEP_DIR
+        backend = FakeGame(blinks=False)
+        vars(backend).update(state)
+        SWEEP_DIR = tempfile.mkdtemp(dir=root)
+        try:
+            result = sweep({})
+        except RuntimeError as e:
+            assert "Cancelled" in str(e), e
+            result = None
+        with open(os.path.join(SWEEP_DIR, os.listdir(SWEEP_DIR)[0])) as f:
+            report = json.load(f)
+        return result, {(r["name"], r["value"]): r for r in report["results"]}, report
+
+    real_restore_wait = RESTORE_WAIT_S
+    try:
+        # A value that does nothing under the blinking light: a, b, a, b in step with it called it a difference every time
+        verdicts = []
+        for seed in range(40):
+            backend = FakeGame(blinks=True)
+            result = ab_test({"name": "dead", "a": 0, "b": 1, "seed": seed})
+            assert result["order"].count("a") == result["order"].count("b") == 3 and all(8 <= s <= 16 for s in result["settles"]), result
+            verdicts.append(result["within_noise"])
+        assert sum(verdicts) >= 35, verdicts
+        backend = FakeGame(blinks=True)
+        again = ab_test({"name": "dead", "a": 0, "b": 1, "seed": 39})
+        assert (again["order"], again["settles"]) == (result["order"], result["settles"])
+        backend = FakeGame(blinks=False)
+        assert not ab_test({"name": "real", "a": 0, "b": 1})["within_noise"] and backend.values["real"] == 0
+        # Only the last row moves, outside of the compared rect
+        backend = FakeGame(blinks=False)
+        backend.moving_row = 10
+        result = ab_test({"name": "real", "a": 0, "b": 1, "rect_a": [0, 0, 4, 2], "rect_b": [0, 0, 4, 2]})
+        assert not result["within_noise"] and result["noise_mean_abs_diff"] == 0, result
+
+        backend = FakeGame(blinks=False)
+        original = dict(backend.values)
+        result = sweep({})
+        report = json.load(open(result["report"]))
+        verdicts = {(r["name"], r["value"]): r["verdict"] for r in report["results"]}
+        assert verdicts == {("real", 1): "changed", ("dead", 0): "no_change", ("breaks", 1): "fail", ("mode", 0): "changed", ("mode", 2): "changed",
+                            ("gain", 0): "changed", ("gain", 1): "changed"}, verdicts
+        assert "NaN" in result["failures"][0]["reasons"][0] and result["unproven"] == ["dead=0"] and result["not_restored"] == [], result
+        assert result["skipped"] == {"free": "no range", "dump_x": "one-shot", "core.x": "core.* (include_core)"} and report["state"] == "finished" and backend.values == original, result
+        left = sorted(f for f in os.listdir(root) if f.startswith("fake_p1"))
+        assert [os.path.splitext(f)[1] for f in left if os.path.splitext(f)[0] == os.path.splitext(os.path.basename(result["failures"][0]["path"]))[0]] == [".bin", ".json", ".png"], left
+
+        # Reads: 2 base ones, then per knob its values and the one after it is restored: "real" 3-4, "dead" 5-6, "breaks" 7-8, "mode" 9-11
+        result, _, _ = run_sweep(hang_at=4)
+        assert result["fail"] == 1 and result["state"].startswith("stopped") and set(result["not_run"]) >= {"dead", "gain"} and backend.values == original, result
+
+        # Cancelled in the middle of a value: restored, and the report says where it stopped
+        result, _, report = run_sweep(cancel_at=3)
+        assert result is None and backend.values == original and report["state"].startswith("stopped") and report["not_restored"] == [], (backend.values, report)
+
+        # A stall that ends: the value fails, is restored once the game answers again, and the sweep goes on
+        result, results, report = run_sweep(hang_at=3, stall_calls=3)
+        assert result["state"] == "finished" and results["real", 1]["verdict"] == "fail" and results["dead", 0]["verdict"] == "no_change", report
+        assert backend.values == original and result["not_restored"] == [] and result["not_run"] == [], result
+
+        # What a knob's first value proved survives a stall that doesn't end and a cancel at its second one
+        RESTORE_WAIT_S = 0.05
+        result, results, report = run_sweep(mode_nan=True, hang_at=10, stall_calls=10**6)
+        assert "NaN" in results["mode", 0]["reasons"][0] and os.path.isfile(results["mode", 0]["preview"]) and results["mode", 2]["verdict"] == "fail", report
+        assert result["state"].startswith("stopped") and result["not_run"] == ["gain"] and result["not_restored"], result
+        result, results, report = run_sweep(mode_nan=True, cancel_at=10)
+        assert result is None and "NaN" in results["mode", 0]["reasons"][0] and report["not_run"] == ["gain"] and backend.values == original, report
+
+        # A closed game isn't waited for
+        RESTORE_WAIT_S = 60
+        started = time.monotonic()
+        result, _, _ = run_sweep(hang_at=3, stall_calls=10**6, closed=True)
+        assert result["state"].startswith("stopped") and time.monotonic() - started < 5, result
+
+        # The same error at two values is both values' problem, another shader's error in the old log doesn't hide it, a known warning with another number isn't new
+        _, results, report = run_sweep(mode_logs=True)
+        assert all(results["mode", v]["verdict"] == "fail" and results["mode", v]["reasons"] == ["log: Shader 0xBBBBBBBB failed"] for v in (0, 2)), report
+    finally:
+        backend, RESTORE_WAIT_S = real_backend, real_restore_wait
 
 
 def self_test():
@@ -1285,6 +1861,30 @@ def self_test():
     assert "already holds" in capture_pass({}, 0, "game/pass")["error"]
     assert "letters, digits" in capture_pass({}, 0, "game/../pass")["error"]
     backend = real_backend
+
+    # Pruning: oldest first down to the cap, whole triples, never young files, traces or names the backend doesn't write
+    readbacks = os.path.join(root, "readbacks")
+
+    def aged(name, days, size=100):
+        path = os.path.join(readbacks, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(bytes(size))
+        os.utime(path, (time.time() - days * 86400,) * 2)
+
+    for name, days in (("old_p1_f1", 5), ("sub/older_p1_f2", 6), ("mid_p1_f3", 3), ("young_p1_f4", 0.5)):
+        for extension in (".bin", ".json", ".png"):
+            aged(name + extension, days)
+    aged("traces/x_p1_f1.bin", 9)
+    aged("mine.bin", 9)
+    assert prune_readbacks(readbacks, 600, 86400) == (2, 600)
+    left = {os.path.relpath(os.path.join(d, f), readbacks).replace("\\", "/") for d, _, fs in os.walk(readbacks) for f in fs}
+    kept = {f"{n}{e}" for n in ("mid_p1_f3", "young_p1_f4") for e in (".bin", ".json", ".png")} | {"traces/x_p1_f1.bin", "mine.bin"}
+    assert left == kept, left
+    assert prune_readbacks(readbacks, 0, 86400) == (1, 300)  # The young one stays over the cap
+
+    test_ab_and_sweep(root)
+    test_cancel()
     shutil.rmtree(root)
 
     assert {"luma_ab", "luma_perf", "luma_golden"} <= TOOL_PROPERTIES.keys() and len(INSTRUCTIONS) <= 2048, len(INSTRUCTIONS)
@@ -1299,12 +1899,41 @@ def main():
     if "--self-test" in sys.argv:
         self_test()
         return
-    for line in sys.stdin.buffer:
-        if not line.strip():
-            continue
-        message = json.loads(line)
-        if "id" not in message:
-            continue  # Notifications need no answer
+
+    # Read on a thread, so a cancellation gets through while a call waits for the game
+    requests, cancelled_ids, lock = queue.Queue(), set(), threading.Lock()
+    running_id, closed = None, False
+
+    def read_requests():
+        nonlocal closed
+        try:
+            for line in sys.stdin.buffer:
+                if not line.strip():
+                    continue
+                message = json.loads(line)
+                if "id" in message:
+                    requests.put(message)
+                elif message.get("method") == "notifications/cancelled":
+                    request_id = (message.get("params") or {}).get("requestId")
+                    with lock:
+                        cancelled_ids.add(request_id)
+                        if request_id == running_id:
+                            backend.cancel()
+        finally:  # The session ended: don't keep the game busy for it
+            with lock:
+                closed = True
+                backend.cancel()
+            requests.put(None)
+
+    threading.Thread(target=read_requests, daemon=True).start()
+    prune_in_background()
+    last_prune = time.monotonic()
+    while (message := requests.get()) is not None:
+        with lock:
+            if message["id"] in cancelled_ids:
+                continue
+            running_id = message["id"]
+            backend.cancelled = closed
         try:
             response = {"jsonrpc": "2.0", "id": message["id"], "result": handle(message)}
         except Exception as e:  # Report every failure to the client instead of dying
@@ -1313,8 +1942,15 @@ def main():
             if data is not None:
                 error["data"] = data
             response = {"jsonrpc": "2.0", "id": message["id"], "error": error}
+        with lock:
+            running_id = None
+            if message["id"] in cancelled_ids:  # The client no longer expects an answer
+                continue
         sys.stdout.buffer.write(json.dumps(response).encode() + b"\n")
         sys.stdout.buffer.flush()
+        if message.get("method") == "tools/call" and time.monotonic() - last_prune > PRUNE_INTERVAL_S:
+            prune_in_background()
+            last_prune = time.monotonic()
 
 
 if __name__ == "__main__":

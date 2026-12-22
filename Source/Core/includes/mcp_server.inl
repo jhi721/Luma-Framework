@@ -209,6 +209,23 @@ namespace Mcp
    };
 #endif // DX11
 
+   // One of the reads of "luma_read_pass"
+   struct PassRead
+   {
+      std::string name; // As asked: "srv:3", "depth", "cb:0"
+      std::string view;
+      uint32_t slot = 0;
+      std::string error; // Doesn't fail the others
+#if DX11
+      com_ptr<ID3D11Resource> texture; // GPU copy, in "format"
+      DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+      DeviceData::TrackBufferData buffer;
+#else
+      std::optional<size_t> target;   // In "Job::readback_targets", none if it was refused
+      std::optional<size_t> producer; // SRVs: the entry it is read after
+#endif
+   };
+
    struct Job
    {
       std::string tool;
@@ -217,6 +234,7 @@ namespace Mcp
       JsonWriter result;
       std::string error;
       HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      std::atomic<bool> cancelled = false; // Set by the pipe thread once nobody waits for the result: "OnPresent()" ends the job
       // Readbacks, written to disk by the pipe thread before it answers, so the render thread only pays for the copy
       std::vector<std::pair<std::filesystem::path, std::vector<char>>> files;
 
@@ -231,6 +249,10 @@ namespace Mcp
       int32_t instance = 0;
       std::thread::id thread;
       std::vector<std::string> series; // Per frame results of multi frame reads
+      std::vector<PassRead> pass_reads;
+      uint64_t read_bytes_left = UINT64_MAX; // What the textures "luma_read_pass" reads can still add up to
+      uint32_t frames_watched = 0;           // "trace_capture" with a trigger: frames without a capture
+      uint32_t trigger_frame = 0;
       struct HashCounts
       {
          const char* stage;
@@ -267,8 +289,11 @@ namespace Mcp
       std::optional<DebugDrawSelection> saved_debug_draw;
       std::optional<TrackBufferSelection> saved_track_buffer;
 #else
-      std::optional<D3D12Readback::Target> readback_target; // Armed again for "frames" series and for copies whose command list was reset unexecuted
-      std::string written_resource;                         // Copy, resolve and clear targets: the frame capture's hash of the resource they wrote
+      std::vector<D3D12Readback::Target> readback_targets; // Armed again for "frames" series, for copies whose command list was reset unexecuted and until all come in one frame
+      uint32_t readback_frame = 0;                         // The one the reads were drawn in
+      bool readback_same_frame = true;                     // Their command lists executed between the same two presents
+      uint32_t readback_retries = 0;                       // Until they do
+      std::string written_resource;                        // Copy, resolve and clear targets: the frame capture's hash of the resource they wrote
 #endif
 
       Job()
@@ -1410,6 +1435,12 @@ namespace Mcp
          }
          row_pitch = mapped.RowPitch;
          const size_t plane_bytes = size_t(rows) * row_pitch; // The rows of a plane are contiguous
+         if (const uint64_t total_bytes = uint64_t(plane_bytes) * mip_depth * layout.slices; slice == 0 && total_bytes > job->read_bytes_left)
+         {
+            native_device_context->Unmap(staging.get(), D3D11CalcSubresource(mip, slice, layout.mips));
+            *error = std::format("Its {} MB are more than the {} MB left for the reads of this call: read it on its own", total_bytes >> 20, job->read_bytes_left >> 20);
+            return false;
+         }
          bytes.reserve(plane_bytes * mip_depth * layout.slices);
          for (UINT z = 0; z < mip_depth; z++)
          {
@@ -1419,6 +1450,7 @@ namespace Mcp
          native_device_context->Unmap(staging.get(), D3D11CalcSubresource(mip, slice, layout.mips));
       }
 
+      job->read_bytes_left -= (std::min)(job->read_bytes_left, uint64_t(bytes.size()));
       const char* dimension_name = ((dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D) ? "3d" : ((dimension == D3D11_RESOURCE_DIMENSION_TEXTURE1D) ? "1d" : "2d"));
       AddTextureFile(job, std::move(path), {.dimension = dimension_name, .width = mip_width, .height = mip_height, .depth = mip_depth, .slices = layout.slices, .mip = mip, .mips = layout.mips, .samples = samples, .format = layout.format, .view_format = view_format, .row_pitch = row_pitch, .rows = rows}, std::move(bytes));
       return true;
@@ -1959,22 +1991,755 @@ namespace Mcp
       return true;
    }
 
+#if DX11
+   enum class BufferStage : uint8_t
+   {
+      Vertex,
+      Pixel,
+      Compute,
+   };
+
+   com_ptr<ID3D11Buffer> GetConstantBuffer(ID3D11DeviceContext* native_device_context, BufferStage stage, UINT slot, UINT* first_constant, UINT* num_constants)
+   {
+      com_ptr<ID3D11Buffer> buffer;
+      com_ptr<ID3D11DeviceContext1> native_device_context_1;
+      native_device_context->QueryInterface(&native_device_context_1);
+      if (native_device_context_1)
+      {
+         switch (stage)
+         {
+         case BufferStage::Vertex:
+            native_device_context_1->VSGetConstantBuffers1(slot, 1, &buffer, first_constant, num_constants);
+            break;
+         case BufferStage::Pixel:
+            native_device_context_1->PSGetConstantBuffers1(slot, 1, &buffer, first_constant, num_constants);
+            break;
+         case BufferStage::Compute:
+            native_device_context_1->CSGetConstantBuffers1(slot, 1, &buffer, first_constant, num_constants);
+            break;
+         }
+      }
+      else
+      {
+         switch (stage)
+         {
+         case BufferStage::Vertex:
+            native_device_context->VSGetConstantBuffers(slot, 1, &buffer);
+            break;
+         case BufferStage::Pixel:
+            native_device_context->PSGetConstantBuffers(slot, 1, &buffer);
+            break;
+         case BufferStage::Compute:
+            native_device_context->CSGetConstantBuffers(slot, 1, &buffer);
+            break;
+         }
+      }
+      return buffer;
+   }
+#else
+   // Root constants are read on the CPU
+   void TakeRootConstants(const D3D12Readback::Copy& copy, std::vector<char>* bytes)
+   {
+      if (!copy.root_constants.empty())
+      {
+         bytes->assign(reinterpret_cast<const char*>(copy.root_constants.data()), reinterpret_cast<const char*>(copy.root_constants.data() + copy.root_constants.size()));
+      }
+   }
+#endif
+
+   // "luma_watch": conditions followed at every present, across calls and clients, that log an event when they are met. They wait for something rare
+   // while the user plays: a draw is only compared with their hashes ("WatchDraw()"), and the GPU is never waited for.
+   enum class WatchSource : uint8_t
+   {
+      Draws,          // How many times the shader drew in the frame
+      Value,          // A dev value
+      ConstantBuffer, // A range of a constant buffer at a draw of the shader, as the game bound it
+   };
+   enum class WatchCondition : uint8_t
+   {
+      Changed,   // An event per frame whose values aren't the last ones
+      NonFinite, // Any value is a NaN or infinite: an event when it starts, and one when it ends
+      Outside,   // Any value is out of ["min", "max"], or a NaN: same
+   };
+   constexpr const char* watch_source_names[] = {"draws", "value", "cbuffer"};
+   constexpr const char* watch_condition_names[] = {"changed", "nonfinite", "outside"};
+
+   struct Watch
+   {
+      std::string name; // Empty for a free slot
+      WatchSource source = WatchSource::Draws;
+      WatchCondition condition = WatchCondition::Changed;
+      DeviceData* device_data = nullptr;
+      uint32_t shader_hash = 0;
+      std::string value_name;
+      uint32_t slot = 0;
+      std::optional<uint32_t> cb_register; // D3D12
+      uint32_t cb_space = 0;
+      uint32_t offset = 0; // In 32 bit values
+      uint32_t count = 0;
+      double min = -DBL_MAX;
+      double max = DBL_MAX;
+      std::vector<std::string> record; // Dev values written with every event
+      bool trace_on_hit = false;       // Reset once the capture is scheduled
+
+      struct Sample
+      {
+         std::vector<double> values;
+         std::vector<uint32_t> dwords; // Constant buffers, also as bits: a NaN isn't equal to itself
+         bool operator==(const Sample& other) const
+         {
+            return dwords.empty() ? values == other.values : dwords == other.dwords;
+         }
+      };
+      struct Event
+      {
+         uint32_t frame = 0;
+         std::string time;
+         const char* kind = "";
+         Sample sample;
+         std::vector<std::pair<std::string, double>> recorded;
+      };
+      static constexpr size_t max_events = 256;
+      std::deque<Event> events;
+      uint64_t event_count = 0;
+      uint32_t frames_watched = 0;
+      uint32_t frames_sampled = 0;
+      uint32_t frames_missed = 0; // Drawn, but the copy wasn't made or read
+      uint32_t trace_frame = 0;
+      std::string error; // Of the last frame that couldn't be sampled
+      std::optional<Sample> last;
+      std::vector<double> lowest;
+      std::vector<double> highest;
+      bool is_met = false;
+
+      static constexpr size_t max_copies = 8; // The GPU isn't done with
+#if DX11
+      struct StagingCopy
+      {
+         com_ptr<ID3D11Buffer> buffer;
+         uint32_t frame = 0;
+         bool is_pending = false;
+      };
+      std::array<StagingCopy, max_copies> copies; // A ring: "next_copy" is the next written, and the oldest one
+      size_t next_copy = 0;
+#endif
+   };
+   constexpr size_t max_watches = 8;
+   std::mutex s_mutex_watches;
+   std::array<Watch, max_watches> watches; // Guarded by "s_mutex_watches"
+   std::atomic<uint32_t> watch_count = 0;  // Used slots, read without the lock
+
+   // The draws with a shader hash, counted on the threads recording them without a lock: what waits for a pass without a frame capture
+   struct DrawWatch
+   {
+      std::atomic<uint32_t> hash = 0;
+      std::atomic<int32_t> cb_instance = -1;       // The draw of the frame "WatchConstantBuffer()" copies the constant buffer of, none if negative
+      alignas(64) std::atomic<uint32_t> count = 0; // Since it was last taken, at a present. On a cache line of its own: every draw of every thread reads the hashes
+   };
+   constexpr size_t trigger_watch = max_watches;        // "luma_trace_capture"'s, dropped by "FinishActiveJob()"
+   std::array<DrawWatch, max_watches + 1> draw_watches; // In "armed_draw_watches"' bit order: the ones of "watches", then the trigger's
+
+   void ArmDrawWatch(size_t index, uint32_t hash, int32_t cb_instance = -1)
+   {
+      draw_watches[index].hash = hash;
+      draw_watches[index].count = 0;
+      draw_watches[index].cb_instance = cb_instance;
+      armed_draw_watches |= 1u << index;
+   }
+
+   // Records the copy of what the constant buffer watch "index" reads of its draw, read by "UpdateWatches()" some presents later
+   void WatchConstantBuffer(reshade::api::command_list* cmd_list, bool is_dispatch, size_t index)
+   {
+      DeviceData& device_data = *cmd_list->get_device()->get_private_data<DeviceData>();
+      const std::lock_guard lock(s_mutex_watches); // Once a frame
+      Watch& watch = watches[index];
+      if (watch.name.empty() || watch.source != WatchSource::ConstantBuffer || watch.device_data != &device_data)
+         return;
+#if DX11
+      const CommandListData& cmd_list_data = *cmd_list->get_private_data<CommandListData>();
+      auto* native_device_context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
+      const bool is_pixel = cmd_list_data.pipeline_state_original_graphics_shader_hashes.Contains(watch.shader_hash, reshade::api::shader_stage::pixel);
+      UINT first_constant = 0;
+      UINT num_constants = 0;
+      const com_ptr<ID3D11Buffer> buffer = GetConstantBuffer(native_device_context, is_dispatch ? BufferStage::Compute : (is_pixel ? BufferStage::Pixel : BufferStage::Vertex), watch.slot, &first_constant, &num_constants);
+      D3D11_BUFFER_DESC desc = {};
+      if (buffer)
+      {
+         buffer->GetDesc(&desc);
+      }
+      const uint64_t first_byte = uint64_t(first_constant) * 16 + uint64_t(watch.offset) * sizeof(uint32_t);
+      const uint32_t size = watch.count * uint32_t(sizeof(uint32_t));
+      Watch::StagingCopy& copy = watch.copies[watch.next_copy];
+      if (!buffer || first_byte + size > desc.ByteWidth)
+      {
+         watch.error = (buffer ? std::format("The bound constant buffer ends before the watched range ({} bytes)", desc.ByteWidth) : "No constant buffer is bound at that slot");
+         watch.frames_missed++;
+         return;
+      }
+      if (copy.is_pending)
+      {
+         watch.frames_missed++; // The GPU is that many frames behind
+         return;
+      }
+      if (!copy.buffer)
+      {
+         const D3D11_BUFFER_DESC staging_desc = {.ByteWidth = size, .Usage = D3D11_USAGE_STAGING, .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
+         com_ptr<ID3D11Device> native_device;
+         native_device_context->GetDevice(&native_device);
+         if (FAILED(native_device->CreateBuffer(&staging_desc, nullptr, &copy.buffer)))
+         {
+            watch.error = "Failed to create the staging buffer";
+            watch.frames_missed++;
+            return;
+         }
+      }
+      const D3D11_BOX box = {.left = UINT(first_byte), .top = 0, .front = 0, .right = UINT(first_byte) + size, .bottom = 1, .back = 1};
+      native_device_context->CopySubresourceRegion(copy.buffer.get(), 0, 0, 0, 0, buffer.get(), 0, &box);
+      copy.frame = cb_luma_global_settings.FrameIndex;
+      copy.is_pending = true;
+      watch.next_copy = (watch.next_copy + 1) % watch.copies.size();
+#else
+      {
+         const std::shared_lock lock_readback(device_data.readback.mutex);
+         if (size_t(std::ranges::count(device_data.readback.watch_copies, index, &D3D12Readback::WatchCopy::watch)) >= Watch::max_copies)
+         {
+            watch.frames_missed++; // The GPU is that many frames behind
+            return;
+         }
+      }
+      D3D12Readback::Target target = {.kind = D3D12Readback::Kind::ConstantBuffer, .slot = watch.slot, .cb_register = watch.cb_register, .cb_space = watch.cb_space, .cb_offset = uint64_t(watch.offset) * sizeof(uint32_t), .cb_size = uint64_t(watch.count) * sizeof(uint32_t)};
+      CopyDrawTarget(cmd_list, last_draw_dispatch_data, is_dispatch ? D3D12DrawCommand::Dispatch : D3D12DrawCommand::Draw, DrawOrDispatchOverrideType::None, std::move(target), {.type = D3D12Readback::Destination::Type::Watch, .index = index}, [] {});
+#endif
+   }
+
+   // Called for every draw and dispatch of the game while a watch is armed, before the game mod and Luma change its state
+   void WatchDraw(reshade::api::command_list* cmd_list, const CommandListData& cmd_list_data, bool is_dispatch)
+   {
+      const auto& shader_hashes = (is_dispatch ? cmd_list_data.pipeline_state_original_compute_shader_hashes : cmd_list_data.pipeline_state_original_graphics_shader_hashes);
+      const reshade::api::shader_stage stages = (is_dispatch ? reshade::api::shader_stage::compute : reshade::api::shader_stage::all_graphics);
+      for (uint32_t armed = armed_draw_watches; armed != 0; armed &= armed - 1)
+      {
+         const size_t index = size_t(std::countr_zero(armed));
+         DrawWatch& watch = draw_watches[index];
+         if (!shader_hashes.Contains(watch.hash.load(std::memory_order_relaxed), stages))
+            continue;
+         const uint32_t instance = watch.count.fetch_add(1, std::memory_order_relaxed);
+         if (int32_t(instance) == watch.cb_instance.load(std::memory_order_relaxed))
+         {
+            WatchConstantBuffer(cmd_list, is_dispatch, index);
+         }
+      }
+   }
+
+   // The current value of a toggle, float, int or counter
+   std::optional<double> ReadDevValue(std::string_view name)
+   {
+      const std::lock_guard lock(s_mutex_dev_values);
+      const DevValue* dev_value = FindDevValue(name);
+      if (!dev_value)
+         return std::nullopt;
+      switch (dev_value->kind)
+      {
+      case DevValueKind::Toggle:
+         return *static_cast<const bool*>(dev_value->value) ? 1.0 : 0.0;
+      case DevValueKind::Float:
+         return *static_cast<const float*>(dev_value->value);
+      case DevValueKind::Int:
+         return *static_cast<const int*>(dev_value->value);
+      case DevValueKind::Counter:
+         return *static_cast<const uint32_t*>(dev_value->value);
+      default:
+         return std::nullopt;
+      }
+   }
+
+   // Takes the values "watch" had in "frame", and logs the event they are, if any. Expects "s_mutex_watches".
+   void AddWatchSample(Watch* watch, uint32_t frame, Watch::Sample sample)
+   {
+      watch->frames_sampled++;
+      if (watch->lowest.size() != sample.values.size())
+      {
+         watch->lowest = watch->highest = sample.values;
+      }
+      for (size_t i = 0; i < sample.values.size(); i++)
+      {
+         watch->lowest[i] = std::fmin(watch->lowest[i], sample.values[i]); // These skip NaNs
+         watch->highest[i] = std::fmax(watch->highest[i], sample.values[i]);
+      }
+      const char* kind = nullptr;
+      if (watch->condition == WatchCondition::Changed)
+      {
+         kind = ((watch->last && !(*watch->last == sample)) ? "changed" : nullptr);
+      }
+      else
+      {
+         const bool is_met = std::ranges::any_of(sample.values, [&](double value)
+            { return watch->condition == WatchCondition::NonFinite ? !std::isfinite(value) : !(value >= watch->min && value <= watch->max); });
+         kind = ((is_met != watch->is_met) ? (is_met ? "enter" : "leave") : nullptr);
+         watch->is_met = is_met;
+      }
+      if (kind)
+      {
+         SYSTEMTIME time = {};
+         GetLocalTime(&time);
+         Watch::Event event = {.frame = frame, .time = std::format("{:02}:{:02}:{:02}.{:03}", time.wHour, time.wMinute, time.wSecond, time.wMilliseconds), .kind = kind, .sample = sample};
+         for (const std::string& name : watch->record)
+         {
+            event.recorded.emplace_back(name, ReadDevValue(name).value_or(std::numeric_limits<double>::quiet_NaN()));
+         }
+         watch->event_count++;
+         watch->events.push_back(std::move(event));
+         if (watch->events.size() > Watch::max_events)
+         {
+            watch->events.pop_front();
+         }
+      }
+      watch->last = std::move(sample);
+   }
+
+   void AddWatchSample(Watch* watch, uint32_t frame, const void* data, size_t size)
+   {
+      Watch::Sample sample;
+      sample.dwords.resize(size / sizeof(uint32_t));
+      std::memcpy(sample.dwords.data(), data, sample.dwords.size() * sizeof(uint32_t));
+      for (const uint32_t dword : sample.dwords)
+      {
+         sample.values.push_back(std::bit_cast<float>(dword));
+      }
+      AddWatchSample(watch, frame, std::move(sample));
+   }
+
+#if DX12
+   // Reads the constant buffer copies the GPU is done with. Expects "s_mutex_watches".
+   void ReadWatchCopies(DeviceData& device_data)
+   {
+      using Status = D3D12Readback::Copy::Status;
+      D3D12Readback::State& readback = device_data.readback;
+      const std::unique_lock lock(readback.mutex);
+      uint32_t waiting = 0; // A bit per watch: its later copies stay behind the first one that isn't done
+      std::erase_if(readback.watch_copies, [&](D3D12Readback::WatchCopy& watch_copy)
+         {
+            Watch& watch = watches[watch_copy.watch];
+            D3D12Readback::Copy& copy = watch_copy.copy;
+            const uint32_t bit = 1u << watch_copy.watch;
+            if ((waiting & bit) != 0)
+               return false;
+            std::vector<char> bytes;
+            switch (copy.status)
+            {
+            case Status::Ready:
+               TakeRootConstants(copy, &bytes);
+               AddWatchSample(&watch, watch_copy.frame, bytes.data(), bytes.size());
+               return true;
+            case Status::Failed:
+               watch.error = copy.error;
+               watch.frames_missed++;
+               return true;
+            case Status::Discarded:
+               watch.frames_missed++;
+               return true;
+            case Status::Recorded:
+               waiting |= bit;
+               return false;
+            case Status::Executed:
+               break;
+            }
+            switch (D3D12Readback::Advance(&copy, &bytes))
+            {
+            case D3D12Readback::Completion::Pending:
+               waiting |= bit;
+               return false;
+            case D3D12Readback::Completion::NotRun:
+               watch.frames_missed++;
+               return true;
+            case D3D12Readback::Completion::Ran:
+               break;
+            }
+            AddWatchSample(&watch, watch_copy.frame, bytes.data(), bytes.size());
+            readback.watch_buffers.push_back(std::move(copy.buffer));
+            return true; });
+   }
+#else
+   void ReadWatchCopies(Watch* watch, ID3D11DeviceContext* native_device_context)
+   {
+      for (size_t i = 0; i < watch->copies.size(); i++)
+      {
+         Watch::StagingCopy& copy = watch->copies[(watch->next_copy + i) % watch->copies.size()];
+         if (!copy.is_pending)
+            continue;
+         // ponytail: a copy recorded in a deferred context that is only executed after the next present is read before it is made
+         D3D11_MAPPED_SUBRESOURCE mapped = {};
+         if (copy.frame == cb_luma_global_settings.FrameIndex)
+            break;
+         const HRESULT hr = native_device_context->Map(copy.buffer.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+         if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+            break;
+         copy.is_pending = false;
+         if (FAILED(hr))
+         {
+            watch->frames_missed++;
+            continue;
+         }
+         AddWatchSample(watch, copy.frame, mapped.pData, watch->count * sizeof(uint32_t));
+         native_device_context->Unmap(copy.buffer.get(), 0);
+      }
+   }
+#endif
+
+   // At every present while there are watches
+   void UpdateWatches(DeviceData& device_data, reshade::api::command_queue* queue)
+   {
+      const uint32_t frame = cb_luma_global_settings.FrameIndex;
+      const std::lock_guard lock(s_mutex_watches);
+      for (size_t i = 0; i < watches.size(); i++)
+      {
+         Watch& watch = watches[i];
+         if (watch.name.empty() || watch.device_data != &device_data)
+            continue;
+         watch.frames_watched++;
+         const uint32_t draws = draw_watches[i].count.exchange(0);
+         switch (watch.source)
+         {
+         case WatchSource::Draws:
+            AddWatchSample(&watch, frame, {.values = {double(draws)}});
+            break;
+         case WatchSource::Value:
+            if (const std::optional<double> value = ReadDevValue(watch.value_name))
+            {
+               AddWatchSample(&watch, frame, {.values = {*value}});
+            }
+            else
+            {
+               watch.error = "The dev value isn't registered anymore";
+               watch.frames_missed++;
+            }
+            break;
+         case WatchSource::ConstantBuffer:
+#if DX11
+            ReadWatchCopies(&watch, reinterpret_cast<ID3D11DeviceContext*>(queue->get_immediate_command_list()->get_native()));
+#endif
+            break;
+         }
+      }
+#if DX12
+      ReadWatchCopies(device_data);
+#endif
+      for (Watch& watch : watches)
+      {
+         if (watch.trace_on_hit && watch.event_count != 0 && watch.device_data == &device_data)
+         {
+            const std::unique_lock lock_trace(s_mutex_trace);
+            if (!trace_running && !trace_scheduled)
+            {
+               trace_scheduled = true;
+               watch.trace_on_hit = false;
+               watch.trace_frame = frame + 1;
+            }
+         }
+      }
+   }
+
+   // Expects "s_mutex_watches"
+   void ClearWatch(size_t index)
+   {
+      Watch& watch = watches[index];
+      if (watch.name.empty())
+         return;
+      armed_draw_watches &= ~(1u << index);
+#if DX12
+      {
+         D3D12Readback::State& readback = watch.device_data->readback;
+         const std::unique_lock lock(readback.mutex);
+         std::erase_if(readback.watch_copies, [&](D3D12Readback::WatchCopy& watch_copy)
+            {
+               if (watch_copy.watch != index)
+                  return false;
+               D3D12Readback::RetireInFlight(&readback, &watch_copy.copy);
+               return true; });
+         readback.watch_buffers.clear();
+      }
+#endif
+      watch = {};
+      watch_count--;
+   }
+
+   void WriteWatch(JsonWriter* writer, const Watch& watch, size_t max_events)
+   {
+      const auto write_values = [&](std::string_view key, const std::vector<double>& values)
+      {
+         writer->Key(key).BeginArray();
+         for (const double value : values)
+         {
+            writer->Value(value);
+         }
+         writer->EndArray();
+      };
+      const auto write_sample = [&](const Watch::Sample& sample)
+      {
+         if (sample.dwords.empty())
+         {
+            writer->Field("value", sample.values[0]);
+         }
+         else
+         {
+            writer->Field("hex_dwords", HexDwords(sample.dwords.data(), sample.dwords.size() * sizeof(uint32_t)));
+         }
+      };
+      writer->BeginObject().Field("name", watch.name).Field("source", watch_source_names[size_t(watch.source)]).Field("condition", watch_condition_names[size_t(watch.condition)]);
+      if (watch.source == WatchSource::Value)
+      {
+         writer->Field("value_name", watch.value_name);
+      }
+      else
+      {
+         writer->Hash("hash", watch.shader_hash);
+      }
+      if (watch.source == WatchSource::ConstantBuffer)
+      {
+         writer->Field("offset", watch.offset);
+      }
+      writer->Field("frames_watched", watch.frames_watched).Field("frames_sampled", watch.frames_sampled).Field("frames_missed", watch.frames_missed).Field("event_count", watch.event_count);
+      if (!watch.error.empty())
+      {
+         writer->Field("last_error", watch.error);
+      }
+      if (watch.trace_frame != 0)
+      {
+         writer->Field("trace_frame", watch.trace_frame);
+      }
+      if (watch.last)
+      {
+         writer->Key("last").BeginObject();
+         write_sample(*watch.last);
+         writer->EndObject();
+         write_values("lowest", watch.lowest);
+         write_values("highest", watch.highest);
+      }
+      writer->Key("events").BeginArray();
+      for (size_t i = watch.events.size() - (std::min)(watch.events.size(), max_events); i < watch.events.size(); i++)
+      {
+         const Watch::Event& event = watch.events[i];
+         writer->BeginObject().Field("frame", event.frame).Field("time", event.time).Field("kind", event.kind);
+         write_sample(event.sample);
+         if (!event.recorded.empty())
+         {
+            writer->Key("record").BeginObject();
+            for (const auto& [name, value] : event.recorded)
+            {
+               writer->Field(name, value);
+            }
+            writer->EndObject();
+         }
+         writer->EndObject();
+      }
+      writer->EndArray().EndObject();
+   }
+
+   bool RunWatch(Job* job, DeviceData& device_data)
+   {
+      const std::string* action_arg = job->Arg("action");
+      const std::string_view action = (action_arg ? std::string_view(*action_arg) : std::string_view("read"));
+      const std::string* name = job->Arg("name");
+      const std::lock_guard lock(s_mutex_watches);
+      const auto named = std::ranges::find_if(watches, [&](const Watch& watch)
+         { return name && watch.name == *name; });
+      if (name && named == watches.end() && action != "set")
+      {
+         job->error = std::format("There's no watch \"{}\"", *name);
+         return true;
+      }
+      if (action == "clear")
+      {
+         uint32_t cleared = 0;
+         for (size_t i = 0; i < watches.size(); i++)
+         {
+            if (!watches[i].name.empty() && (!name || named == watches.begin() + i))
+            {
+               ClearWatch(i);
+               cleared++;
+            }
+         }
+         job->result.Field("cleared", cleared);
+         return true;
+      }
+      if (action == "read")
+      {
+         const size_t max_events = size_t(job->IntArg("limit", 32, 0, int64_t(Watch::max_events)));
+         job->result.Field("frame", cb_luma_global_settings.FrameIndex).Key("watches").BeginArray();
+         for (const Watch& watch : watches)
+         {
+            if (!watch.name.empty() && (!name || watch.name == *name))
+            {
+               WriteWatch(&job->result, watch, max_events);
+            }
+         }
+         job->result.EndArray();
+         return true;
+      }
+      if (action != "set" || !name)
+      {
+         job->error = "\"action\" must be set (with a \"name\"), read or clear";
+         return true;
+      }
+
+      Watch watch = {.name = *name, .device_data = &device_data};
+      const std::string* source = job->Arg("source");
+      const auto source_it = std::ranges::find(watch_source_names, source ? std::string_view(*source) : std::string_view());
+      const std::string* condition = job->Arg("condition");
+      const auto condition_it = std::ranges::find(watch_condition_names, condition ? std::string_view(*condition) : std::string_view("changed"));
+      if (source_it == std::end(watch_source_names) || condition_it == std::end(watch_condition_names))
+      {
+         job->error = "\"source\" must be draws, value or cbuffer, and \"condition\" changed, nonfinite or outside";
+         return true;
+      }
+      watch.source = WatchSource(source_it - std::begin(watch_source_names));
+      watch.condition = WatchCondition(condition_it - std::begin(watch_condition_names));
+      watch.trace_on_hit = job->BoolArg("trace_on_hit", false);
+      if (watch.condition == WatchCondition::Outside)
+      {
+         const std::string* min = job->Arg("min");
+         const std::string* max = job->Arg("max");
+         if (!min && !max)
+         {
+            job->error = "condition=outside needs \"min\", \"max\" or both";
+            return true;
+         }
+         if (min)
+         {
+            watch.min = std::strtod(min->c_str(), nullptr);
+         }
+         if (max)
+         {
+            watch.max = std::strtod(max->c_str(), nullptr);
+         }
+      }
+      if (const std::string* record = job->Arg("record"))
+      {
+         for (const auto part : std::views::split(*record, ','))
+         {
+            watch.record.emplace_back(part.begin(), part.end());
+            if (!ReadDevValue(watch.record.back()) || watch.record.size() > 16)
+            {
+               job->error = std::format("\"record\" takes up to 16 numeric dev values, and \"{}\" isn't one or is one too many (see luma_dev_values)", watch.record.back());
+               return true;
+            }
+         }
+      }
+      int32_t cb_instance = -1;
+      if (watch.source == WatchSource::Value)
+      {
+         const std::string* value_name = job->Arg("value");
+         if (!value_name || !ReadDevValue(*value_name))
+         {
+            job->error = "source=value needs \"value\", the name of a toggle, float, int or counter of luma_dev_values";
+            return true;
+         }
+         watch.value_name = *value_name;
+      }
+      else
+      {
+         const std::optional<uint32_t> hash = job->HashArg("hash");
+         if (!hash)
+         {
+            job->error = "source=draws and source=cbuffer need the \"hash\" of the shader";
+            return true;
+         }
+         watch.shader_hash = *hash;
+         const std::shared_lock lock_generic(s_mutex_generic);
+         job->result.Field("live_pipeline", device_data.pipeline_caches_by_shader_hash.contains(*hash)); // False: not loaded yet, or a typo
+      }
+      if (watch.source == WatchSource::ConstantBuffer)
+      {
+         cb_instance = int32_t(job->IntArg("instance", 0, 0, INT32_MAX));
+         watch.slot = uint32_t(job->IntArg("slot", 0, 0, INT32_MAX));
+         watch.offset = uint32_t(job->IntArg("offset", 0, 0, D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 4 - 1));
+         watch.count = uint32_t(job->IntArg("count", 4, 1, 64));
+#if DX11
+         if (job->Arg("register"))
+         {
+            watch.slot = uint32_t(job->IntArg("register", 0, 0, INT32_MAX)); // D3D11 slots are the registers
+         }
+         if (watch.slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
+         {
+            job->error = "\"slot\" is out of range";
+            return true;
+         }
+#else
+         if (job->Arg("register"))
+         {
+            watch.cb_register = uint32_t(job->IntArg("register", 0, 0, INT32_MAX));
+            watch.cb_space = uint32_t(job->IntArg("space", 0, 0, INT32_MAX));
+         }
+#endif
+      }
+      const auto free_slot = ((named != watches.end()) ? named : std::ranges::find_if(watches, [](const Watch& other)
+                                                                    { return other.name.empty(); }));
+      if (free_slot == watches.end())
+      {
+         job->error = std::format("All {} watches are used: clear one", max_watches);
+         return true;
+      }
+      const size_t index = size_t(free_slot - watches.begin());
+      ClearWatch(index); // Set again under the same name
+      if (watch.source != WatchSource::Value)
+      {
+         ArmDrawWatch(index, watch.shader_hash, cb_instance);
+      }
+      watches[index] = std::move(watch);
+      watch_count++;
+      job->result.Field("set", *name).Field("frame", cb_luma_global_settings.FrameIndex);
+      return true;
+   }
+
    bool RunTraceCapture(Job* job, DeviceData& device_data, CommandListData& cmd_list_data)
    {
+      enum Phase : uint32_t
+      {
+         Schedule, // With a trigger, only once it drew
+         WaitForTrigger,
+         WaitForStart,
+         Capture,
+      };
+      const auto trigger = job->HashArg("trigger");
+      // Waits for the trigger on its draw count alone, which costs the game nothing, and captures the frame after one that drew it
+      const bool counts_draws = trigger && !job->BoolArg("every_frame", false);
+      const uint32_t max_frames = (trigger ? uint32_t(job->IntArg("max_frames", counts_draws ? 3600 : 120, 1, 36000)) : 0);
+      if (counts_draws && job->phase == Schedule && job->frames_watched == 0)
+      {
+         ArmDrawWatch(trigger_watch, *trigger);
+         job->phase = WaitForTrigger;
+         return false;
+      }
+      if (job->phase == WaitForTrigger)
+      {
+         job->frames_watched++;
+         if (draw_watches[trigger_watch].count.exchange(0) == 0)
+         {
+            if (job->frames_watched < max_frames)
+               return false;
+            job->result.Field("trigger_found", false).Field("frames_watched", job->frames_watched).Field("frames_captured", job->frames);
+            job->result.Field("note", "The shader didn't draw (or not in the frames captured after one it drew in: every_frame=true captures those too)").Key("trigger_indices").BeginArray().EndArray();
+            return true;
+         }
+         job->trigger_frame = cb_luma_global_settings.FrameIndex;
+         job->phase = Schedule;
+      }
       {
          const std::unique_lock lock_trace(s_mutex_trace);
-         if (job->phase == 0)
+         if (job->phase == Schedule)
          {
             if (trace_running || trace_scheduled)
                return false; // Another capture is in flight
             trace_scheduled = true;
-            job->phase = 1;
+            job->phase = WaitForStart;
             return false;
          }
-         if (job->phase == 1)
+         if (job->phase == WaitForStart)
          {
             if (trace_running)
-               job->phase = 2;
+            {
+               job->phase = Capture;
+            }
             return false;
          }
          if (trace_running)
@@ -1986,12 +2751,12 @@ namespace Mcp
       {
          const std::unique_lock lock_trace(s_mutex_trace);
          trace_scheduled = true;
-         job->phase = 1;
+         job->phase = WaitForStart;
          return false;
       };
 
       auto& w = job->result;
-      if (const auto trigger = job->HashArg("trigger"))
+      if (trigger)
       {
          std::vector<size_t> trigger_indices;
          {
@@ -2006,8 +2771,20 @@ namespace Mcp
             }
          }
          // Keep capturing until the pass shows up
-         if (job->frames < uint32_t(job->IntArg("max_frames", 120, 1, 3600)) && trigger_indices.empty()) // Read even when found right away
-            return capture_again();
+         if (trigger_indices.empty() && job->frames_watched + job->frames < max_frames)
+         {
+            // A pass that skips frames can miss a few captures, one that stopped drawing is waited for again
+            constexpr uint32_t max_captures_in_a_row = 4;
+            if (!counts_draws || job->frames % max_captures_in_a_row != 0)
+               return capture_again();
+            draw_watches[trigger_watch].count = 0;
+            job->phase = WaitForTrigger;
+            return false;
+         }
+         if (counts_draws)
+         {
+            w.Field("frames_watched", job->frames_watched).Field("trigger_frame", job->trigger_frame);
+         }
          w.Field("count", trace_count).Field("frames_captured", job->frames).Field("trigger_found", !trigger_indices.empty()).Key("trigger_indices").BeginArray();
          for (const size_t index : trigger_indices)
             w.Value(index);
@@ -2131,7 +2908,131 @@ namespace Mcp
       return true;
    }
 
+   // The views of a draw "luma_read_resource" and "luma_read_pass" name, the latter also has constant buffers ("cb")
 #if DX11
+   constexpr std::pair<std::string_view, DebugDrawMode> readback_views[] = {{"rtv", DebugDrawMode::RenderTarget}, {"srv", DebugDrawMode::ShaderResource}, {"uav", DebugDrawMode::UnorderedAccessView}, {"depth", DebugDrawMode::Depth}, {"stencil", DebugDrawMode::Stencil}};
+#else
+   constexpr std::pair<std::string_view, D3D12Readback::Kind> readback_views[] = {{"rtv", D3D12Readback::Kind::RenderTarget}, {"srv", D3D12Readback::Kind::RenderTarget}, {"uav", D3D12Readback::Kind::UnorderedAccess}, {"depth", D3D12Readback::Kind::Depth}, {"stencil", D3D12Readback::Kind::Stencil}};
+#endif
+   const auto* FindReadbackView(std::string_view name)
+   {
+      return std::ranges::find(readback_views, name, [](const auto& view)
+         { return view.first; });
+   }
+
+   // What the reads of one "luma_read_pass" can add up to: x86 games run out of address space
+   constexpr uint64_t max_pass_read_bytes = (sizeof(void*) == 4 ? 256ull << 20 : 2ull << 30);
+
+   // The limit of a "luma_read_pass" of "count" reads, none for a single one: "max_mb" only lowers it
+   uint64_t PassReadBytes(const Job& job, size_t count)
+   {
+      constexpr int64_t max_mb = max_pass_read_bytes >> 20;
+      return (count > 1 ? uint64_t(job.IntArg("max_mb", max_mb, 1, max_mb)) << 20 : UINT64_MAX);
+   }
+
+   // The "reads" of "luma_read_pass" ("srv:0,rtv:0,depth,cb:0"), none and "job.error" for one that names no view
+   std::vector<PassRead> ParsePassReads(Job* job)
+   {
+      constexpr size_t max_reads = 64;
+      std::vector<PassRead> reads;
+      const std::string* argument = job->Arg("reads");
+      for (const auto part : std::views::split(argument ? std::string_view(*argument) : std::string_view(), ','))
+      {
+         const std::string_view name(part.begin(), part.end());
+         const std::string_view view = name.substr(0, name.find(':'));
+         const std::string_view slot_text = (view.size() < name.size() ? name.substr(view.size() + 1) : std::string_view("0"));
+         uint32_t slot = 0;
+         const auto [end, error] = std::from_chars(slot_text.data(), slot_text.data() + slot_text.size(), slot);
+         if ((view != "cb" && FindReadbackView(view) == std::end(readback_views)) || error != std::errc() || end != slot_text.data() + slot_text.size())
+         {
+            job->error = std::format("\"{}\" isn't a read: pass rtv:<slot>, srv:<slot>, uav:<slot>, cb:<slot>, depth or stencil", name);
+            return {};
+         }
+         reads.push_back({.name = std::string(name), .view = std::string(view), .slot = slot});
+      }
+      if (reads.empty() || reads.size() > max_reads)
+      {
+         job->error = std::format("\"reads\" needs 1 to {} reads", max_reads);
+         return {};
+      }
+      return reads;
+   }
+
+#if DX11
+   // What "luma_read_pass" copies at the debug draw's target draw in place of its one view, until "FinishActiveJob()"
+   std::mutex s_mutex_pass_reads;
+   std::vector<PassRead> pass_reads;   // Guarded by "s_mutex_pass_reads"
+   uint64_t pass_reads_bytes_left = 0; // Same: what their GPU copies can still add up to
+   enum class PassReadsState : uint8_t
+   {
+      None,
+      Armed, // At present
+      Taken, // By the target draw, which fills "pass_reads"
+   };
+   std::atomic<PassReadsState> pass_reads_state = PassReadsState::None;
+
+   // What all the mips, layers and samples of a texture take
+   uint64_t TextureBytes(const reshade::api::resource_desc& desc)
+   {
+      const bool is_3d = desc.type == reshade::api::resource_type::texture_3d;
+      uint64_t bytes = 0;
+      for (uint32_t mip = 0; mip < desc.texture.levels; mip++)
+      {
+         const uint32_t row_pitch = reshade::api::format_row_pitch(desc.texture.format, (std::max)(desc.texture.width >> mip, 1u));
+         const uint32_t slices = (is_3d ? (std::max)(uint32_t(desc.texture.depth_or_layers) >> mip, 1u) : desc.texture.depth_or_layers);
+         bytes += uint64_t(reshade::api::format_slice_pitch(desc.texture.format, row_pitch, (std::max)(desc.texture.height >> mip, 1u))) * slices;
+      }
+      return bytes * desc.texture.samples;
+   }
+
+   // Called right after the debug draw's target draw: copies its view, or what "luma_read_pass" asked for, all of the one draw
+   void CopyDrawViews(reshade::api::command_list* cmd_list, bool is_dispatch)
+   {
+      PassReadsState state = PassReadsState::Armed;
+      if (!pass_reads_state.compare_exchange_strong(state, PassReadsState::Taken))
+      {
+         if (state == PassReadsState::None)
+         {
+            CopyDebugDrawTexture(debug_draw_mode, debug_draw_view_index, cmd_list, is_dispatch);
+         }
+         return;
+      }
+      auto* native_device_context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
+      DeviceData& device_data = *cmd_list->get_device()->get_private_data<DeviceData>();
+      const std::lock_guard lock(s_mutex_pass_reads);
+      for (PassRead& read : pass_reads)
+      {
+         if (!read.error.empty())
+            continue;
+         if (read.view == "cb")
+         {
+            const com_ptr<ID3D11Buffer> buffer = GetConstantBuffer(native_device_context, is_dispatch ? BufferStage::Compute : BufferStage::Pixel, read.slot, &read.buffer.first_constant, &read.buffer.num_constants);
+            read.buffer.data_valid = CopyBuffer(buffer, native_device_context, read.buffer.data, read.buffer.cb);
+            read.buffer.hash = std::to_string(std::hash<void*>{}(buffer.get()));
+         }
+         else
+         {
+            CopyDebugDrawTexture(FindReadbackView(read.view)->second, int32_t(read.slot), cmd_list, is_dispatch);
+            read.texture = std::move(device_data.debug_draw_texture);
+            device_data.debug_draw_texture = nullptr;
+            read.format = device_data.debug_draw_texture_format;
+            if (!read.texture)
+               continue;
+            // Only known once copied: one texture too many at most
+            const uint64_t bytes = TextureBytes(cmd_list->get_device()->get_resource_desc({reinterpret_cast<uint64_t>(read.texture.get())}));
+            if (bytes > pass_reads_bytes_left)
+            {
+               read.error = std::format("Its {} MB are more than the {} MB left for the reads of this call: read it on its own", bytes >> 20, pass_reads_bytes_left >> 20);
+               read.texture = nullptr;
+            }
+            else
+            {
+               pass_reads_bytes_left -= bytes;
+            }
+         }
+      }
+   }
+
    bool RunReadResource(Job* job, DeviceData& device_data, CommandListData& cmd_list_data, ID3D11DeviceContext* native_device_context, reshade::api::swapchain* swapchain)
    {
       const std::string* view = job->Arg("view");
@@ -2182,10 +3083,8 @@ namespace Mcp
             return true;
          }
 
-         static const std::unordered_map<std::string, DebugDrawMode> modes = {
-            {"rtv", DebugDrawMode::RenderTarget}, {"srv", DebugDrawMode::ShaderResource}, {"uav", DebugDrawMode::UnorderedAccessView}, {"depth", DebugDrawMode::Depth}, {"stencil", DebugDrawMode::Stencil}};
-         const auto mode = modes.find(view ? *view : "rtv");
-         if (mode == modes.end())
+         const auto* mode = FindReadbackView(view ? std::string_view(*view) : std::string_view("rtv"));
+         if (mode == std::end(readback_views))
          {
             job->error = "\"view\" must be one of rtv, srv, uav, depth, stencil, swapchain, ui, registered:<name>";
             return true;
@@ -2221,6 +3120,113 @@ namespace Mcp
       return true;
    }
 
+   // False if there's nothing to read. Buffers bound in deferred contexts were only copied, mapped on the immediate one here.
+   bool MapTrackedBuffer(DeviceData::TrackBufferData* data, ID3D11DeviceContext* native_device_context)
+   {
+      if (!data->data_valid && data->cb)
+      {
+         D3D11_BUFFER_DESC desc = {};
+         data->cb->GetDesc(&desc);
+         data->data_valid = MapBufferData(data->cb, native_device_context, data->data, desc.ByteWidth);
+      }
+      return data->data_valid;
+   }
+
+   void WriteConstantBuffer(JsonWriter* writer, const DeviceData::TrackBufferData& data)
+   {
+      writer->Field("resource", data.hash).Field("bytes", data.data.size() * sizeof(float));
+      if (data.num_constants != 0)
+      {
+         writer->Field("first_constant", data.first_constant).Field("num_constants", data.num_constants);
+      }
+      writer->Field("hex_dwords", HexDwords(data.data.data(), data.data.size() * sizeof(float)));
+   }
+
+   bool RunReadPass(Job* job, DeviceData& device_data, CommandListData& cmd_list_data, ID3D11DeviceContext* native_device_context)
+   {
+      if (job->phase == 0)
+      {
+         if (!ResolveTarget(job, device_data, cmd_list_data))
+            return true;
+         std::vector<PassRead> reads = ParsePassReads(job);
+         if (reads.empty())
+            return true;
+         const bool is_compute = job->stage == std::string_view("CS");
+         if (!is_compute && job->stage != std::string_view("PS"))
+         {
+            job->error = std::format("{} passes can't be read back, use the PS entry of the same draw", job->stage);
+            return true;
+         }
+         for (PassRead& read : reads)
+         {
+            const uint32_t slots = (read.view == "rtv"   ? D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT
+                                    : read.view == "srv" ? D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT
+                                    : read.view == "uav" ? device_data.uav_max_count
+                                    : read.view == "cb"  ? D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT
+                                                         : 1);
+            if (read.slot >= slots)
+            {
+               read.error = std::format("The slot is out of range ({})", slots);
+            }
+            else if (is_compute && (read.view == "rtv" || read.view == "depth" || read.view == "stencil"))
+            {
+               read.error = "Compute passes only have srv, uav and cb reads";
+            }
+         }
+         job->saved_debug_draw = DebugDrawSelection::Current();
+         DebugDrawSelection{job->pipeline_handle, job->shader_hash, job->instance, job->thread, DebugDrawMode::RenderTarget, 0, false, false, job->BoolArg("replaced", true)}.Apply();
+         {
+            const std::lock_guard lock(s_mutex_pass_reads);
+            pass_reads_bytes_left = PassReadBytes(*job, reads.size());
+            job->read_bytes_left = pass_reads_bytes_left;
+            pass_reads = std::move(reads);
+         }
+         pass_reads_state = PassReadsState::Armed;
+         job->phase = 1;
+         return false;
+      }
+
+      if (pass_reads_state == PassReadsState::Armed)
+         return !KeepWaiting(job, "view");
+      const std::lock_guard lock(s_mutex_pass_reads); // The draw can still be filling them on its thread
+      auto& w = job->result;
+      w.Hash("hash", job->shader_hash).Field("stage", job->stage).Field("instance", job->instance).Field("frame", cb_luma_global_settings.FrameIndex).Key("reads").BeginArray();
+      for (PassRead& read : pass_reads)
+      {
+         w.BeginObject().Field("read", read.name);
+         if (read.error.empty())
+         {
+            if (read.view == "cb")
+            {
+               if (MapTrackedBuffer(&read.buffer, native_device_context))
+               {
+                  WriteConstantBuffer(&w, read.buffer);
+               }
+               else
+               {
+                  read.error = "No constant buffer is bound at that slot";
+               }
+            }
+            else if (read.texture)
+            {
+               ReadTexture(native_device_context, read.texture.get(), read.format, 0, ReadbackPath(*job, std::format("{:08X}_{}_{}{}", job->shader_hash, job->instance, read.view, read.slot)), job, &read.error);
+               read.texture = nullptr;
+            }
+            else
+            {
+               read.error = "No texture is bound at that slot";
+            }
+         }
+         if (!read.error.empty())
+         {
+            w.Field("error", read.error);
+         }
+         w.EndObject();
+      }
+      w.EndArray();
+      return true;
+   }
+
    bool RunReadConstantBuffer(Job* job, DeviceData& device_data, CommandListData& cmd_list_data, ID3D11DeviceContext* native_device_context)
    {
       if (job->phase == 0)
@@ -2248,22 +3254,14 @@ namespace Mcp
       }
 
       auto& data = device_data.track_buffer_data;
-      // Buffers bound in deferred contexts were only copied, map them on the immediate one
-      if (!data.data_valid && data.cb)
-      {
-         D3D11_BUFFER_DESC desc = {};
-         data.cb->GetDesc(&desc);
-         data.data_valid = MapBufferData(data.cb, native_device_context, data.data, desc.ByteWidth);
-      }
-      if (!data.data_valid)
+      if (!MapTrackedBuffer(&data, native_device_context))
          return !KeepWaiting(job, "constant buffer");
-      const std::string hex = HexDwords(data.data.data(), data.data.size() * sizeof(float));
       auto& w = job->result;
       // Multi frame series: keep the tracking armed and collect one read per frame
       const uint32_t frames = uint32_t(job->IntArg("frames", 1, 1, 600));
       if (frames > 1)
       {
-         job->series.push_back(std::format("{}:{}", cb_luma_global_settings.FrameIndex, hex));
+         job->series.push_back(std::format("{}:{}", cb_luma_global_settings.FrameIndex, HexDwords(data.data.data(), data.data.size() * sizeof(float))));
          job->frames = 0; // The miss budget is per read
          if (job->series.size() < frames)
          {
@@ -2277,10 +3275,7 @@ namespace Mcp
       }
       else
       {
-         w.Field("resource", data.hash).Field("bytes", data.data.size() * sizeof(float));
-         if (data.num_constants != 0)
-            w.Field("first_constant", data.first_constant).Field("num_constants", data.num_constants);
-         w.Field("hex_dwords", hex);
+         WriteConstantBuffer(&w, data);
       }
       data.Clear();
       return true;
@@ -2634,15 +3629,22 @@ namespace Mcp
       return true;
    }
 
-   // Arms "job->readback_target" for the draws of the next frames
+   // Arms the job's targets for the commands of the next frames. Expects "readback->mutex" (exclusive).
+   void ArmReads(D3D12Readback::State* readback, const Job& job)
+   {
+      D3D12Readback::Retire(readback);
+      readback->bytes_left = job.read_bytes_left;
+      for (const D3D12Readback::Target& target : job.readback_targets)
+      {
+         readback->reads.push_back({.target = target});
+      }
+      D3D12Readback::UpdateArmed(*readback);
+   }
+
    void ArmReadback(Job* job, DeviceData& device_data)
    {
-      D3D12Readback::State& readback = device_data.readback;
-      const std::unique_lock lock(readback.mutex);
-      D3D12Readback::Retire(&readback);
-      readback.target = job->readback_target;
-      readback.instances = 0;
-      D3D12Readback::armed = true;
+      const std::unique_lock lock(device_data.readback.mutex);
+      ArmReads(&device_data.readback, *job);
    }
 
    enum class ReadbackPoll : uint8_t
@@ -2655,65 +3657,117 @@ namespace Mcp
    // The GPU can run frames behind the render thread, and a copy's fence is only polled at each present
    constexpr uint32_t readback_max_gpu_frames = 30;
 
-   // Follows the job's copy at a present until the GPU ran it: drawn ("job->phase" 1), then executed and read (2), each with its own budget.
+   // A game that records a frame's lists on other threads, or ahead of it, can have the copies of one arming execute in two frames. Not an error
+   // after that many tries: a game that presents on another thread might not have its frames told apart by the present count at all.
+   constexpr uint32_t readback_max_retries = 8;
+
+   // Follows the job's reads at a present until the GPU ran their copies: all drawn in one frame ("job->phase" 1), then executed and read (2), each with
+   // its own budget. "reads" gets them once all are done, in the order of "job->readback_targets"; one can have failed ("Copy::Status::Failed").
    // Never waits for a queue: it can wait on a fence the game signals after present ("D3D12Readback::Advance()").
-   ReadbackPoll PollReadback(Job* job, DeviceData& device_data, D3D12Readback::Copy* copy, std::vector<char>* bytes)
+   ReadbackPoll PollReadback(Job* job, DeviceData& device_data, std::vector<D3D12Readback::Read>* reads)
    {
       using Status = D3D12Readback::Copy::Status;
       D3D12Readback::State& readback = device_data.readback;
       const std::unique_lock lock(readback.mutex);
-      readback.instances = 0; // Instances count from the last present
-      if (!readback.copy)
-      {
-         if (++job->frames < readback_max_frames)
-            return ReadbackPoll::Wait;
-         job->error = std::format("The pass was not drawn in {} frames (check \"instance\": a capture entry counts it among the draws of its pipeline with the same outputs and arguments, on any thread)", readback_max_frames);
-         return ReadbackPoll::Failed;
-      }
       if (job->phase == 1)
       {
+         const size_t drawn = size_t(std::ranges::count_if(readback.reads, [](const D3D12Readback::Read& read)
+            { return read.copy.has_value(); }));
+         if (drawn != readback.reads.size())
+         {
+            // Commands recorded around the present, on other threads, can split a batch: it gets a few more tries
+            const uint32_t max_frames = readback_max_frames * (readback.reads.size() > 1 ? 4 : 1);
+            if (++job->frames < max_frames)
+            {
+               ArmReads(&readback, *job); // All of them again, instances count from the last present
+               return ReadbackPoll::Wait;
+            }
+            job->error = ((drawn == 0) ? std::format("The pass was not drawn in {} frames (check \"instance\": a capture entry counts it among the draws of its pipeline with the same outputs and arguments, on any thread)", max_frames)
+                                       : std::format("Only {} of the {} reads' commands came in one frame, in {} frames: read the others on their own", drawn, readback.reads.size(), max_frames));
+            return ReadbackPoll::Failed;
+         }
          job->phase = 2;
          job->frames = 0;
+         job->readback_frame = cb_luma_global_settings.FrameIndex;
       }
-      switch (readback.copy->status)
+      bool any_recorded = false;
+      bool any_pending = false;
+      for (D3D12Readback::Read& read : readback.reads)
       {
-      case Status::Failed:
-         job->error = readback.copy->error;
-         return ReadbackPoll::Failed;
-      case Status::Ready:
-         *copy = std::move(*readback.copy);
-         readback.copy.reset();
-         return ReadbackPoll::Done;
-      case Status::Discarded:
-         // Its command list was reset unexecuted: copy a later draw
-         readback.copy.reset();
-         readback.target = job->readback_target;
-         D3D12Readback::armed = true;
-         job->phase = 1;
-         return ReadbackPoll::Wait;
-      case Status::Recorded:
-         if (++job->frames < readback_max_frames)
+         switch (read.copy->status)
+         {
+         case Status::Failed:
+         case Status::Ready:
+            break;
+         case Status::Discarded:
+            // Its command list was reset unexecuted: copy a later frame
+            ArmReads(&readback, *job);
+            job->phase = 1;
             return ReadbackPoll::Wait;
-         job->error = std::format("The pass's command list was not executed in {} frames", readback_max_frames);
-         return ReadbackPoll::Failed;
-      case Status::Executed:
-         break;
+         case Status::Recorded:
+            any_recorded = true;
+            break;
+         case Status::Executed:
+            switch (D3D12Readback::Advance(&*read.copy, &read.bytes))
+            {
+            case D3D12Readback::Completion::Ran:
+               read.copy->status = Status::Ready;
+               break;
+            case D3D12Readback::Completion::NotRun:
+               D3D12Readback::RetireInFlight(&readback, &*read.copy);
+               read.copy = D3D12Readback::Copy{.status = Status::Failed, .error = "The copy didn't run: the game's predication skipped it, or its command list wasn't submitted"};
+               break;
+            case D3D12Readback::Completion::Pending:
+               any_pending = true;
+               break;
+            }
+            break;
+         }
       }
-      switch (D3D12Readback::Advance(&*readback.copy, bytes))
+      if (!any_recorded && !any_pending)
       {
-      case D3D12Readback::Completion::Ran:
-         *copy = std::move(*readback.copy);
-         readback.copy.reset();
+         std::optional<uint64_t> first_present;
+         job->readback_same_frame = std::ranges::all_of(readback.reads, [&](const D3D12Readback::Read& read)
+            {
+               // Root constants were read when their draw was recorded, not executed
+               if (read.copy->status == Status::Failed || !read.copy->root_constants.empty())
+                  return true;
+               if (!first_present)
+               {
+                  first_present = read.copy->executed_present;
+               }
+               return read.copy->executed_present == *first_present; });
+         if (!job->readback_same_frame && job->readback_retries < readback_max_retries)
+         {
+            job->readback_retries++;
+            ArmReads(&readback, *job);
+            job->phase = 1;
+            job->frames = 0;
+            return ReadbackPoll::Wait;
+         }
+         *reads = std::move(readback.reads);
+         readback.reads.clear();
          return ReadbackPoll::Done;
-      case D3D12Readback::Completion::NotRun:
-         job->error = "The copy didn't run: the game's predication skipped it, or its command list wasn't submitted";
-         return ReadbackPoll::Failed;
-      case D3D12Readback::Completion::Pending:
-         break;
       }
-      if (++job->frames < readback_max_gpu_frames)
+      if (++job->frames < (any_recorded ? readback_max_frames : readback_max_gpu_frames))
          return ReadbackPoll::Wait;
-      job->error = std::format("The GPU didn't get to the copy in {} frames: its queue waits for something the game signals later", readback_max_gpu_frames);
+      job->error = (any_recorded ? std::format("The pass's command list was not executed in {} frames", readback_max_frames)
+                                 : std::format("The GPU didn't get to the copy in {} frames: its queue waits for something the game signals later", readback_max_gpu_frames));
+      return ReadbackPoll::Failed;
+   }
+
+   // "PollReadback()" for the job's only read: its failure is the job's
+   ReadbackPoll PollReadback(Job* job, DeviceData& device_data, D3D12Readback::Copy* copy, std::vector<char>* bytes)
+   {
+      std::vector<D3D12Readback::Read> reads;
+      const ReadbackPoll poll = PollReadback(job, device_data, &reads);
+      if (poll != ReadbackPoll::Done)
+         return poll;
+      *copy = std::move(*reads[0].copy);
+      *bytes = std::move(reads[0].bytes);
+      if (copy->status != D3D12Readback::Copy::Status::Failed)
+         return ReadbackPoll::Done;
+      job->error = copy->error;
       return ReadbackPoll::Failed;
    }
 
@@ -2844,10 +3898,8 @@ namespace Mcp
             return true;
          }
 
-         using Kind = D3D12Readback::Kind;
-         static const std::unordered_map<std::string, Kind> kinds = {{"rtv", Kind::RenderTarget}, {"srv", Kind::RenderTarget}, {"uav", Kind::UnorderedAccess}, {"depth", Kind::Depth}, {"stencil", Kind::Stencil}};
-         const auto kind = kinds.find(view ? *view : "rtv");
-         if (kind == kinds.end())
+         const auto* kind = FindReadbackView(view ? std::string_view(*view) : std::string_view("rtv"));
+         if (kind == std::end(readback_views))
          {
             job->error = "\"view\" must be one of rtv, srv, uav, depth, stencil, swapchain, registered:<name> (D3D12 has no UI texture yet)";
             return true;
@@ -2878,12 +3930,12 @@ namespace Mcp
          }
          if (!ResolveTarget(job, device_data, cmd_list_data, index, &target))
             return true;
-         job->readback_target = std::move(target);
+         job->readback_targets = {target};
          ArmReadback(job, device_data);
-         if (job->readback_target->write.resource != 0)
+         if (target.write.resource != 0)
          {
             job->result.Field("written_by", job->stage).Field("resource", job->written_resource);
-            if (job->readback_target->write.kind == D3D12Readback::WriteKind::Resolve)
+            if (target.write.kind == D3D12Readback::WriteKind::Resolve)
             {
                job->result.Field("resolve_mode", "the game's: re-issued in it (Luma hooks ResolveSubresourceRegion, ReShade's event drops the mode)");
             }
@@ -2892,7 +3944,7 @@ namespace Mcp
          {
             job->result.Hash("hash", job->shader_hash);
          }
-         job->result.Field("instance", job->instance).Field("view", kind->first).Field("slot", job->readback_target->slot);
+         job->result.Field("instance", job->instance).Field("view", kind->first).Field("slot", target.slot);
          job->phase = 1;
          return false;
       }
@@ -2905,9 +3957,10 @@ namespace Mcp
       if (poll == ReadbackPoll::Done)
       {
          // Named after the shader of a draw, or the command and the resource of a copy, resolve or clear
-         std::string stem = (job->readback_target->write.resource != 0) ? std::format("{}_{}", job->stage, job->written_resource) : std::format("{:08X}", job->shader_hash);
+         const D3D12Readback::Target& target = job->readback_targets[0];
+         std::string stem = (target.write.resource != 0) ? std::format("{}_{}", job->stage, job->written_resource) : std::format("{:08X}", job->shader_hash);
          std::ranges::replace(stem, ' ', '_');
-         AddD3D12TextureFile(job, std::format("{}_{}_{}{}", stem, job->instance, view ? *view : "rtv", job->readback_target->slot), copy, std::move(bytes));
+         AddD3D12TextureFile(job, std::format("{}_{}_{}{}", stem, job->instance, view ? *view : "rtv", target.slot), copy, std::move(bytes));
 #if ENABLE_MINHOOK
          // How the game created the texture: a back buffer is the swapchain's (ReShade fires no "init_resource" for those, so the map has none),
          // the hooks of "includes/d3d12_resource_creation.h" tag the rest, unknown for a resource they didn't see
@@ -2924,6 +3977,112 @@ namespace Mcp
          job->result.Field("creation", creation);
 #endif
       }
+      return true;
+   }
+
+   // Where the constants were bound, and with "bytes" the constants
+   void WriteConstantBuffer(JsonWriter* writer, const D3D12Readback::Copy& copy, const std::vector<char>* bytes)
+   {
+      if (bytes)
+      {
+         writer->Field("bytes", bytes->size()).Field("hex_dwords", HexDwords(bytes->data(), bytes->size()));
+      }
+      writer->Field("register", std::format("b{}", copy.register_index)).Field("space", copy.register_space);
+      if (!copy.root_constants.empty())
+      {
+         writer->Field("root_constants", true);
+      }
+      else
+      {
+         writer->Field("resource", copy.resource).Field("offset_bytes", copy.buffer_offset);
+      }
+   }
+
+   bool RunReadPass(Job* job, DeviceData& device_data, CommandListData& cmd_list_data)
+   {
+      if (job->phase == 0)
+      {
+         const std::optional<size_t> index = (job->Arg("index") ? std::optional<size_t>(job->IntArg("index", 0)) : std::nullopt);
+         job->pass_reads = ParsePassReads(job);
+         if (job->pass_reads.empty())
+            return true;
+         for (PassRead& read : job->pass_reads)
+         {
+            D3D12Readback::Target target = {.kind = (read.view == "cb" ? D3D12Readback::Kind::ConstantBuffer : FindReadbackView(read.view)->second), .slot = read.slot};
+            std::optional<size_t> read_index = index;
+            if (read.view == "srv")
+            {
+               const std::shared_lock lock_trace(cmd_list_data.mutex_trace);
+               const std::deque<TraceDrawCallData>& entries = cmd_list_data.trace_draw_calls_data;
+               if (!index)
+               {
+                  read.error = "D3D12 SRVs are read after the pass that wrote them, pass \"index\" (from luma_trace_list)";
+                  continue;
+               }
+               if (!trace_running && *index < entries.size()) // Else "ResolveTarget()" refuses the entry below
+               {
+                  read_index = read.producer = FindSRVProducer(entries, *index, read.slot, &target, &read.error);
+                  if (!read.producer)
+                     continue;
+               }
+            }
+            if (ResolveTarget(job, device_data, cmd_list_data, read_index, &target))
+            {
+               read.target = job->readback_targets.size();
+               job->readback_targets.push_back(std::move(target));
+            }
+            else
+            {
+               read.error = std::exchange(job->error, {});
+            }
+         }
+         // The pass itself last: it names the files, and its refusal is the call's
+         D3D12Readback::Target pass_target;
+         if (!ResolveTarget(job, device_data, cmd_list_data, index, &pass_target))
+            return true;
+         job->read_bytes_left = PassReadBytes(*job, job->readback_targets.size());
+         ArmReadback(job, device_data);
+         job->phase = 1;
+         return false;
+      }
+
+      std::vector<D3D12Readback::Read> reads;
+      if (!job->readback_targets.empty())
+      {
+         const ReadbackPoll poll = PollReadback(job, device_data, &reads);
+         if (poll != ReadbackPoll::Done)
+            return poll == ReadbackPoll::Failed;
+      }
+      auto& w = job->result;
+      if (job->shader_hash != 0)
+      {
+         w.Hash("hash", job->shader_hash);
+      }
+      w.Field("stage", job->stage).Field("instance", job->instance).Field("frame", job->readback_frame).Field("same_frame", job->readback_same_frame).Key("reads").BeginArray();
+      for (PassRead& read : job->pass_reads)
+      {
+         w.BeginObject().Field("read", read.name);
+         if (read.producer)
+         {
+            w.Field("producer_index", *read.producer);
+         }
+         D3D12Readback::Read* const done = (read.target ? &reads[*read.target] : nullptr);
+         if (!done || done->copy->status == D3D12Readback::Copy::Status::Failed)
+         {
+            w.Field("error", done ? done->copy->error : read.error);
+         }
+         else if (read.view == "cb")
+         {
+            TakeRootConstants(*done->copy, &done->bytes);
+            WriteConstantBuffer(&w, *done->copy, &done->bytes);
+         }
+         else
+         {
+            AddD3D12TextureFile(job, std::format("{:08X}_{}_{}{}", job->shader_hash, job->instance, read.view, read.slot), *done->copy, std::move(done->bytes));
+         }
+         w.EndObject();
+      }
+      w.EndArray();
       return true;
    }
 
@@ -2949,7 +4108,7 @@ namespace Mcp
          const std::optional<size_t> index = (job->Arg("index") ? std::optional<size_t>(job->IntArg("index", 0)) : std::nullopt);
          if (!ResolveTarget(job, device_data, cmd_list_data, index, &target))
             return true;
-         job->readback_target = std::move(target);
+         job->readback_targets = {std::move(target)};
          ArmReadback(job, device_data);
          job->result.Hash("hash", job->shader_hash).Field("stage", job->stage).Field("instance", job->instance);
          if (!by_register && !indirect)
@@ -3002,18 +4161,13 @@ namespace Mcp
          return true;
       }
 #endif
-      const bool is_root_constants = !copy.root_constants.empty();
-      if (is_root_constants)
-      {
-         bytes.assign(reinterpret_cast<const char*>(copy.root_constants.data()), reinterpret_cast<const char*>(copy.root_constants.data() + copy.root_constants.size()));
-      }
-      const std::string hex = HexDwords(bytes.data(), bytes.size());
+      TakeRootConstants(copy, &bytes);
       auto& w = job->result;
       // Multi frame series: one read per frame, armed again after each
       const uint32_t frames = uint32_t(job->IntArg("frames", 1, 1, 600));
       if (frames > 1)
       {
-         job->series.push_back(std::format("{}:{}", cb_luma_global_settings.FrameIndex, hex));
+         job->series.push_back(std::format("{}:{}", cb_luma_global_settings.FrameIndex, HexDwords(bytes.data(), bytes.size())));
          if (job->series.size() < frames)
          {
             job->phase = 1;
@@ -3028,19 +4182,7 @@ namespace Mcp
          }
          w.EndArray().Field("series_format", "luma_frame:hex_dwords");
       }
-      else
-      {
-         w.Field("bytes", bytes.size()).Field("hex_dwords", hex);
-      }
-      w.Field("register", std::format("b{}", copy.register_index)).Field("space", copy.register_space);
-      if (is_root_constants)
-      {
-         w.Field("root_constants", true);
-      }
-      else
-      {
-         w.Field("resource", copy.resource).Field("offset_bytes", copy.buffer_offset);
-      }
+      WriteConstantBuffer(&w, copy, frames > 1 ? nullptr : &bytes);
       return true;
    }
 #endif // DX11
@@ -3725,7 +4867,7 @@ namespace Mcp
       perf.disjoint += perf.timestamps.Collect(native_device_context, measuring, [&perf](const Perf::TimestampReadback<2>& readback)
          { perf.gpu_frame_ms.push_back(readback.Ms(Perf::FRAME_START, Perf::FRAME_END)); });
       perf.timestamps.Close(native_device_context);
-      if (perf.cpu_frame_ms.size() < frames)
+      if (perf.cpu_frame_ms.size() < frames && !job->cancelled)
       {
          com_ptr<ID3D11Device> native_device;
          native_device_context->GetDevice(&native_device);
@@ -3788,7 +4930,7 @@ namespace Mcp
          perf.last_read = {perf.slot_presents[slot], ticks};
          perf.slot_fence_values[slot] = 0;
       }
-      if (perf.cpu_frame_ms.size() < frames)
+      if (perf.cpu_frame_ms.size() < frames && !job->cancelled)
       {
          // Skipped while the GPU is a whole ring behind, then the pair around it isn't measured
          const size_t slot = perf.presents % Job::PerfState::slots;
@@ -3849,7 +4991,8 @@ namespace Mcp
 #if DX12
       // The capture is the one of the device it records (see "trace_device_data"), whose pipelines its entries name: "device" (luma_trace_capture) picks it, for the next captures
       // too. The readbacks at its entries run on the presenting device only.
-      if (tool == "trace_capture" || tool == "trace_list" || tool == "trace_get" || ((tool == "read_resource" || tool == "read_cbuffer") && job->Arg("index")))
+      const bool reads_entry = (tool == "read_resource" || tool == "read_cbuffer" || tool == "read_pass") && job->Arg("index");
+      if (tool == "trace_capture" || tool == "trace_list" || tool == "trace_get" || reads_entry)
       {
          const int64_t device_index = ((tool == "trace_capture" && job->phase == 0) ? job->IntArg("device", -1) : -1);
          {
@@ -3870,7 +5013,7 @@ namespace Mcp
                traced_cmd_list_data = &trace_device_data->trace_command_list_data;
             }
          }
-         if (traced_device_data != &device_data && (tool == "read_resource" || tool == "read_cbuffer"))
+         if (traced_device_data != &device_data && reads_entry)
          {
             job->error = "The capture is of another device than the presenting one (luma_trace_capture device), and readbacks only run on the presenting device";
             return true;
@@ -3883,6 +5026,8 @@ namespace Mcp
          return RunReadResource(job, device_data, cmd_list_data, native_device_context, swapchain);
       if (tool == "read_cbuffer")
          return RunReadConstantBuffer(job, device_data, cmd_list_data, native_device_context);
+      if (tool == "read_pass")
+         return RunReadPass(job, device_data, cmd_list_data, native_device_context);
       if (tool == "sr_capture")
          return RunSrCapture(job, native_device_context);
 #else
@@ -3890,9 +5035,13 @@ namespace Mcp
          return RunReadResource(job, device_data, cmd_list_data, queue, swapchain);
       if (tool == "read_cbuffer")
          return RunReadConstantBuffer(job, device_data, cmd_list_data);
+      if (tool == "read_pass")
+         return RunReadPass(job, device_data, cmd_list_data);
       if (tool == "sr_capture")
          return RunSrCapture(job, device_data);
 #endif
+      if (tool == "watch")
+         return RunWatch(job, device_data);
       if (tool == "trace_capture")
          return RunTraceCapture(job, *traced_device_data, *traced_cmd_list_data);
       if (tool == "trace_list")
@@ -4017,16 +5166,20 @@ namespace Mcp
          }
          const ULONGLONG start = GetTickCount64();
          bool finished = false;
-         while (!refused && !server_stop && !(finished = WaitForSingleObject(job->done, 50) == WAIT_OBJECT_0) && GetTickCount64() - start < timeout_ms)
+         bool connected = true;
+         while (!refused && !server_stop && connected && !(finished = WaitForSingleObject(job->done, 50) == WAIT_OBJECT_0) && GetTickCount64() - start < timeout_ms)
          {
+            connected = PeekNamedPipe(pipe, nullptr, 0, nullptr, nullptr, nullptr); // Fails once the client closed its end (it cancelled the call, or exited)
          }
-         // A timed out job that never started is dropped (nobody reads its result), a started one finishes (and restores the dev UI state) on its own
+         // Nobody reads the result of a job that timed out or lost its client: dropped if it never started, else cancelled (the next present ends
+         // it and restores the dev UI state)
          bool dropped = false;
          std::string running_tool;
          if (!refused && !finished)
          {
             const std::lock_guard lock(s_mutex_jobs);
             dropped = std::erase(pending_jobs, job) != 0;
+            job->cancelled = true;
             has_pending_jobs = !pending_jobs.empty();
             running_tool = active_tool;
          }
@@ -4398,7 +5551,14 @@ namespace Mcp
    void FinishActiveJob(DeviceData& device_data)
    {
       Job& job = *active_job;
+      armed_draw_watches &= ~(1u << trigger_watch);
+      sr_capture_armed = false;
 #if DX11
+      if (pass_reads_state.exchange(PassReadsState::None) != PassReadsState::None)
+      {
+         const std::lock_guard lock(s_mutex_pass_reads);
+         pass_reads.clear();
+      }
       if (job.saved_debug_draw)
       {
          job.saved_debug_draw->Apply();
@@ -4407,13 +5567,12 @@ namespace Mcp
       if (job.saved_track_buffer)
          job.saved_track_buffer->Apply();
 #else
-      if (job.readback_target)
+      if (!job.readback_targets.empty())
       {
          // Disarmed if its draw never came, and its copy kept until the GPU is done with it
          const std::unique_lock lock(device_data.readback.mutex);
-         device_data.readback.target.reset();
-         D3D12Readback::UpdateArmed(device_data.readback);
          D3D12Readback::Retire(&device_data.readback);
+         D3D12Readback::UpdateArmed(device_data.readback);
       }
 #endif
       if (!job.error.empty())
@@ -4421,11 +5580,15 @@ namespace Mcp
          job.result = {};
          job.result.BeginObject().Field("ok", false).Field("error", job.error);
       }
-      // Arguments no tool read (a typo, or a key the backend doesn't know) would otherwise silently fall back to defaults
+      // Arguments no tool read (a typo, or a key the backend doesn't know) would otherwise silently fall back to defaults. A refused job didn't get to all of its own.
       std::vector<std::string_view> ignored_args;
       for (const auto& [key, value] : job.args)
-         if (!job.read_args.contains(key))
+      {
+         if (job.error.empty() && !job.read_args.contains(key))
+         {
             ignored_args.push_back(key);
+         }
+      }
       if (!ignored_args.empty())
       {
          job.result.Key("ignored_args").BeginArray();
@@ -4451,6 +5614,10 @@ namespace Mcp
 #if DX12
          D3D12Readback::CollectRetired(&device_data.readback);
 #endif
+         if (watch_count != 0)
+         {
+            UpdateWatches(device_data, queue);
+         }
       }
       if (!has_active_job && !has_pending_jobs) // Unlocked early out, every present comes through here
          return;
@@ -4482,6 +5649,13 @@ namespace Mcp
       if (active_job->ReadsComposedBackBuffer() != after_composition)
          return;
 #endif
+      // A cancelled "perf" ends in "RunPerf()", which closes its GPU queries first
+      if (active_job->cancelled && !active_job->perf)
+      {
+         active_job->error = "Cancelled";
+         FinishActiveJob(device_data);
+         return;
+      }
       if (RunJob(active_job.get(), device_data, cmd_list_data, queue, swapchain))
       {
          FinishActiveJob(device_data);
@@ -4489,10 +5663,20 @@ namespace Mcp
    }
 
    // Called from Core's "OnDestroyDevice()" once "trace_device_data" no longer names the device. Fails the multi frame job that runs on it,
-   // which would otherwise wait for its presents forever, and waits for a job running on another presenting thread, which can read this
+   // which would otherwise wait for its presents forever, clears its watches, and waits for a job running on another presenting thread, which can read this
    // device's capture.
    void OnDestroyDevice(DeviceData& device_data)
    {
+      {
+         const std::lock_guard lock_watches(s_mutex_watches);
+         for (size_t i = 0; i < watches.size(); i++)
+         {
+            if (watches[i].device_data == &device_data)
+            {
+               ClearWatch(i);
+            }
+         }
+      }
       const std::lock_guard lock(s_mutex_active_job);
       if (!active_job || active_job->device_data != &device_data)
          return;

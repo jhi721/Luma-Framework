@@ -494,9 +494,9 @@ namespace D3D12Trace
    }
 
    // Expects "s_mutex_generic" (shared), "s_mutex_dumping" and the command list's "mutex_trace" to be locked. The table descriptors are
-   // read later, by "ResolveTableDescriptors()".
+   // read later, by "ResolveTableDescriptors()". "only_constant_buffers" leaves everything else out (their slots are the same).
    void AddTraceDrawCallData(std::deque<TraceDrawCallData>* trace_draw_calls_data, DeviceData* device_data, const reshade::api::command_list* cmd_list, const D3D12State::CommandListState& state,
-      std::unordered_map<uint32_t, CachedShader*>& shader_cache, const DrawDispatchData& draw_dispatch_data)
+      std::unordered_map<uint32_t, CachedShader*>& shader_cache, const DrawDispatchData& draw_dispatch_data, bool only_constant_buffers = false)
    {
       reshade::api::device* device = device_data->reshade_device;
       TraceDrawCallData& trace_draw_call_data = trace_draw_calls_data->emplace_back();
@@ -540,7 +540,7 @@ namespace D3D12Trace
       const bool is_dispatch = pipeline ? pipeline->HasComputeShader() : (draw_dispatch_data.dispatch_count.x != 0);
 
       // Render targets and the depth stencil as they were bound, CPU descriptors are read at that time
-      if (!is_dispatch)
+      if (!is_dispatch && !only_constant_buffers)
       {
          trace_draw_call_data.primitive_topology = D3D_PRIMITIVE_TOPOLOGY(state.primitive_topology); // ReShade keeps the D3D values
          trace_draw_call_data.index_buffer_hash = ResourceHashString(state.index_buffer.buffer);
@@ -569,6 +569,8 @@ namespace D3D12Trace
       // entry is marked "truncated")
       auto AddEntry = [&](char type, const TraceDrawCallData::ShaderRegister& shader_register) -> uint32_t
       {
+         if (only_constant_buffers && type != 'b')
+            return UINT32_MAX;
          const auto declares_register = [&](const CachedShader::ResourceBinding& binding)
          {
             return binding.type == type && binding.space == shader_register.space && shader_register.index >= binding.index && shader_register.index - binding.index < binding.count;
