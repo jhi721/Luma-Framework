@@ -10,7 +10,7 @@ namespace LumaTAA
 {
    // "TAA_QUALITY" of the resolve: 0 Low, 1 Medium (adds a depth clip against the previous frame's depth), 2 High (adds the 2x
    // history). Core's UI sets it (saved as "LumaTAAQuality"); "UpdateSettings()" applies it.
-   inline std::atomic<int> quality = 2;
+   inline std::atomic<int> quality = 1;
    constexpr const char* quality_names[] = {"Low", "Medium", "High"};
    constexpr uint32_t resolve_shader_hashes[] = {Math::CompileTimeStringHash("Luma TAA Low CS"), Math::CompileTimeStringHash("Luma TAA Medium CS"), Math::CompileTimeStringHash("Luma TAA High CS")};
    // "TAA_UPSCALE" (one thread per output pixel; the history and the per pixel states at the output resolution, so High equals Medium)
