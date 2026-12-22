@@ -637,19 +637,19 @@ void AddTraceDrawCallData(std::deque<TraceDrawCallData>& trace_draw_calls_data, 
             if ((uavs[i] != nullptr || (show_used_unbound_resources && cached_shader->uavs[i])) && (show_unused_bound_resources || cached_shader->uavs[i]))
             {
                uavs[i] = RedirectMirroredRVS(uavs[i].get());
-               trace_draw_call_data.uavs[i] = reinterpret_cast<uint64_t>(uavs[i].get());
+               trace_draw_call_data.uavs.Write(i) = reinterpret_cast<uint64_t>(uavs[i].get());
 
                D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
                uav_desc.Format = DXGI_FORMAT(-1);
                if (uavs[i]) uavs[i]->GetDesc(&uav_desc);
-               trace_draw_call_data.uav_format[i] = uav_desc.Format;
+               trace_draw_call_data.uav_format.Write(i) = uav_desc.Format;
 
                FlagUpgradedResources(uavs[i].get());
-               GetResourceInfo(uavs[i].get(), trace_draw_call_data.ua_size[i], trace_draw_call_data.ua_format[i], &trace_draw_call_data.ua_type_name[i], &trace_draw_call_data.ua_hash[i], &trace_draw_call_data.ua_debug_name[i], &trace_draw_call_data.ua_is_rt[i]);
+               GetResourceInfo(uavs[i].get(), trace_draw_call_data.ua_size.Write(i), trace_draw_call_data.ua_format.Write(i), &trace_draw_call_data.ua_type_name.Write(i), &trace_draw_call_data.ua_hash.Write(i), &trace_draw_call_data.ua_debug_name.Write(i), &trace_draw_call_data.ua_is_rt[i]);
                
-               trace_draw_call_data.uav_mip[i] = GetUAVMipLevel(uav_desc);
+               trace_draw_call_data.uav_mip.Write(i) = GetUAVMipLevel(uav_desc);
                uint3 base_size = uint3{ trace_draw_call_data.ua_size[i].x, trace_draw_call_data.ua_size[i].y, trace_draw_call_data.ua_size[i].z };
-               trace_draw_call_data.uav_size[i] = GetTextureMipSize(base_size, trace_draw_call_data.uav_mip[i]);
+               trace_draw_call_data.uav_size.Write(i) = GetTextureMipSize(base_size, trace_draw_call_data.uav_mip[i]);
             }
          }
 
@@ -660,19 +660,19 @@ void AddTraceDrawCallData(std::deque<TraceDrawCallData>& trace_draw_calls_data, 
             if ((srvs[i] != nullptr || (show_used_unbound_resources && cached_shader->srvs[i])) && (show_unused_bound_resources || cached_shader->srvs[i]))
             {
                srvs[i] = RedirectMirroredRVS(srvs[i].get());
-               trace_draw_call_data.srvs[i] = reinterpret_cast<uint64_t>(srvs[i].get());
+               trace_draw_call_data.srvs.Write(i) = reinterpret_cast<uint64_t>(srvs[i].get());
 
                D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
                srv_desc.Format = DXGI_FORMAT(-1);
                if (srvs[i]) srvs[i]->GetDesc(&srv_desc);
-               trace_draw_call_data.srv_format[i] = srv_desc.Format;
+               trace_draw_call_data.srv_format.Write(i) = srv_desc.Format;
 
                FlagUpgradedResources(srvs[i].get());
-               GetResourceInfo(srvs[i].get(), trace_draw_call_data.sr_size[i], trace_draw_call_data.sr_format[i], &trace_draw_call_data.sr_type_name[i], &trace_draw_call_data.sr_hash[i], &trace_draw_call_data.sr_debug_name[i], &trace_draw_call_data.sr_is_rt[i], &trace_draw_call_data.sr_is_ua[i]);
+               GetResourceInfo(srvs[i].get(), trace_draw_call_data.sr_size.Write(i), trace_draw_call_data.sr_format.Write(i), &trace_draw_call_data.sr_type_name.Write(i), &trace_draw_call_data.sr_hash.Write(i), &trace_draw_call_data.sr_debug_name.Write(i), &trace_draw_call_data.sr_is_rt[i], &trace_draw_call_data.sr_is_ua[i]);
 
-               trace_draw_call_data.srv_mip[i] = GetSRVMipLevel(srv_desc);
+               trace_draw_call_data.srv_mip.Write(i) = GetSRVMipLevel(srv_desc);
                uint3 base_size = uint3{ trace_draw_call_data.sr_size[i].x, trace_draw_call_data.sr_size[i].y, trace_draw_call_data.sr_size[i].z };
-               trace_draw_call_data.srv_size[i] = GetTextureMipSize(base_size, trace_draw_call_data.srv_mip[i]);
+               trace_draw_call_data.srv_size.Write(i) = GetTextureMipSize(base_size, trace_draw_call_data.srv_mip[i]);
             }
          }
 
@@ -688,7 +688,7 @@ void AddTraceDrawCallData(std::deque<TraceDrawCallData>& trace_draw_calls_data, 
             if ((cbs[i] != nullptr || (show_used_unbound_resources && cached_shader->cbs[i])) && (show_unused_bound_resources || cached_shader->cbs[i]))
             {
                trace_draw_call_data.cbs[i] = true;
-               trace_draw_call_data.cb_hash[i] = std::to_string(std::hash<void*>{}(cbs[i].get()));
+               trace_draw_call_data.cb_hash.Write(i) = std::to_string(std::hash<void*>{}(cbs[i].get()));
                trace_draw_call_data.cb_first_constant[i] = cbs_first_constant[i];
                trace_draw_call_data.cb_num_constants[i] = cbs_num_constants[i];
             }
@@ -720,19 +720,19 @@ void AddTraceDrawCallData(std::deque<TraceDrawCallData>& trace_draw_calls_data, 
             if ((srvs[i] != nullptr || (show_used_unbound_resources && cached_shader->srvs[i])) && (show_unused_bound_resources || cached_shader->srvs[i]))
             {
                srvs[i] = RedirectMirroredRVS(srvs[i].get());
-               trace_draw_call_data.srvs[i] = reinterpret_cast<uint64_t>(srvs[i].get());
+               trace_draw_call_data.srvs.Write(i) = reinterpret_cast<uint64_t>(srvs[i].get());
 
                D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
                srv_desc.Format = DXGI_FORMAT(-1);
                if (srvs[i]) srvs[i]->GetDesc(&srv_desc);
-               trace_draw_call_data.srv_format[i] = srv_desc.Format;
+               trace_draw_call_data.srv_format.Write(i) = srv_desc.Format;
 
                FlagUpgradedResources(srvs[i].get());
-               GetResourceInfo(srvs[i].get(), trace_draw_call_data.sr_size[i], trace_draw_call_data.sr_format[i], &trace_draw_call_data.sr_type_name[i], &trace_draw_call_data.sr_hash[i], &trace_draw_call_data.sr_debug_name[i], &trace_draw_call_data.sr_is_rt[i], &trace_draw_call_data.sr_is_ua[i]);
+               GetResourceInfo(srvs[i].get(), trace_draw_call_data.sr_size.Write(i), trace_draw_call_data.sr_format.Write(i), &trace_draw_call_data.sr_type_name.Write(i), &trace_draw_call_data.sr_hash.Write(i), &trace_draw_call_data.sr_debug_name.Write(i), &trace_draw_call_data.sr_is_rt[i], &trace_draw_call_data.sr_is_ua[i]);
 
-               trace_draw_call_data.srv_mip[i] = GetSRVMipLevel(srv_desc);
+               trace_draw_call_data.srv_mip.Write(i) = GetSRVMipLevel(srv_desc);
                uint3 base_size = uint3{ trace_draw_call_data.sr_size[i].x, trace_draw_call_data.sr_size[i].y, trace_draw_call_data.sr_size[i].z };
-               trace_draw_call_data.srv_size[i] = GetTextureMipSize(base_size, trace_draw_call_data.srv_mip[i]);
+               trace_draw_call_data.srv_size.Write(i) = GetTextureMipSize(base_size, trace_draw_call_data.srv_mip[i]);
             }
          }
 
@@ -769,7 +769,7 @@ void AddTraceDrawCallData(std::deque<TraceDrawCallData>& trace_draw_calls_data, 
             if ((cbs[i] != nullptr || (show_used_unbound_resources && cached_shader->cbs[i])) && (show_unused_bound_resources || cached_shader->cbs[i]))
             {
                trace_draw_call_data.cbs[i] = true;
-               trace_draw_call_data.cb_hash[i] = std::to_string(std::hash<void*>{}(cbs[i].get()));
+               trace_draw_call_data.cb_hash.Write(i) = std::to_string(std::hash<void*>{}(cbs[i].get()));
                trace_draw_call_data.cb_first_constant[i] = cbs_first_constant[i];
                trace_draw_call_data.cb_num_constants[i] = cbs_num_constants[i];
             }
@@ -800,19 +800,19 @@ void AddTraceDrawCallData(std::deque<TraceDrawCallData>& trace_draw_calls_data, 
             if ((srvs[i] != nullptr || (show_used_unbound_resources && cached_shader->srvs[i])) && (show_unused_bound_resources || cached_shader->srvs[i]))
             {
                srvs[i] = RedirectMirroredRVS(srvs[i].get());
-               trace_draw_call_data.srvs[i] = reinterpret_cast<uint64_t>(srvs[i].get());
+               trace_draw_call_data.srvs.Write(i) = reinterpret_cast<uint64_t>(srvs[i].get());
 
                D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
                srv_desc.Format = DXGI_FORMAT(-1);
                if (srvs[i]) srvs[i]->GetDesc(&srv_desc);
-               trace_draw_call_data.srv_format[i] = srv_desc.Format;
+               trace_draw_call_data.srv_format.Write(i) = srv_desc.Format;
 
                FlagUpgradedResources(srvs[i].get());
-               GetResourceInfo(srvs[i].get(), trace_draw_call_data.sr_size[i], trace_draw_call_data.sr_format[i], &trace_draw_call_data.sr_type_name[i], &trace_draw_call_data.sr_hash[i], &trace_draw_call_data.sr_debug_name[i], &trace_draw_call_data.sr_is_rt[i], &trace_draw_call_data.sr_is_ua[i]);
+               GetResourceInfo(srvs[i].get(), trace_draw_call_data.sr_size.Write(i), trace_draw_call_data.sr_format.Write(i), &trace_draw_call_data.sr_type_name.Write(i), &trace_draw_call_data.sr_hash.Write(i), &trace_draw_call_data.sr_debug_name.Write(i), &trace_draw_call_data.sr_is_rt[i], &trace_draw_call_data.sr_is_ua[i]);
 
-               trace_draw_call_data.srv_mip[i] = GetSRVMipLevel(srv_desc);
+               trace_draw_call_data.srv_mip.Write(i) = GetSRVMipLevel(srv_desc);
                uint3 base_size = uint3{ trace_draw_call_data.sr_size[i].x, trace_draw_call_data.sr_size[i].y, trace_draw_call_data.sr_size[i].z };
-               trace_draw_call_data.srv_size[i] = GetTextureMipSize(base_size, trace_draw_call_data.srv_mip[i]);
+               trace_draw_call_data.srv_size.Write(i) = GetTextureMipSize(base_size, trace_draw_call_data.srv_mip[i]);
             }
          }
 
@@ -823,19 +823,19 @@ void AddTraceDrawCallData(std::deque<TraceDrawCallData>& trace_draw_calls_data, 
             if ((uavs[i] != nullptr || (show_used_unbound_resources && cached_shader->uavs[i])) && (show_unused_bound_resources || cached_shader->uavs[i]))
             {
                uavs[i] = RedirectMirroredRVS(uavs[i].get());
-               trace_draw_call_data.uavs[i] = reinterpret_cast<uint64_t>(uavs[i].get());
+               trace_draw_call_data.uavs.Write(i) = reinterpret_cast<uint64_t>(uavs[i].get());
 
                D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
                uav_desc.Format = DXGI_FORMAT(-1);
                if (uavs[i]) uavs[i]->GetDesc(&uav_desc);
-               trace_draw_call_data.uav_format[i] = uav_desc.Format;
+               trace_draw_call_data.uav_format.Write(i) = uav_desc.Format;
 
                FlagUpgradedResources(uavs[i].get());
-               GetResourceInfo(uavs[i].get(), trace_draw_call_data.ua_size[i], trace_draw_call_data.ua_format[i], &trace_draw_call_data.ua_type_name[i], &trace_draw_call_data.ua_hash[i], &trace_draw_call_data.ua_debug_name[i], &trace_draw_call_data.ua_is_rt[i]);
+               GetResourceInfo(uavs[i].get(), trace_draw_call_data.ua_size.Write(i), trace_draw_call_data.ua_format.Write(i), &trace_draw_call_data.ua_type_name.Write(i), &trace_draw_call_data.ua_hash.Write(i), &trace_draw_call_data.ua_debug_name.Write(i), &trace_draw_call_data.ua_is_rt[i]);
 
-               trace_draw_call_data.uav_mip[i] = GetUAVMipLevel(uav_desc);
+               trace_draw_call_data.uav_mip.Write(i) = GetUAVMipLevel(uav_desc);
                uint3 base_size = uint3{ trace_draw_call_data.ua_size[i].x, trace_draw_call_data.ua_size[i].y, trace_draw_call_data.ua_size[i].z };
-               trace_draw_call_data.uav_size[i] = GetTextureMipSize(base_size, trace_draw_call_data.uav_mip[i]);
+               trace_draw_call_data.uav_size.Write(i) = GetTextureMipSize(base_size, trace_draw_call_data.uav_mip[i]);
             }
          }
 
@@ -851,7 +851,7 @@ void AddTraceDrawCallData(std::deque<TraceDrawCallData>& trace_draw_calls_data, 
             if ((cbs[i] != nullptr || (show_used_unbound_resources && cached_shader->cbs[i])) && (show_unused_bound_resources || cached_shader->cbs[i]))
             {
                trace_draw_call_data.cbs[i] = true;
-               trace_draw_call_data.cb_hash[i] = std::to_string(std::hash<void*>{}(cbs[i].get()));
+               trace_draw_call_data.cb_hash.Write(i) = std::to_string(std::hash<void*>{}(cbs[i].get()));
                trace_draw_call_data.cb_first_constant[i] = cbs_first_constant[i];
                trace_draw_call_data.cb_num_constants[i] = cbs_num_constants[i];
             }

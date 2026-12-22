@@ -15521,7 +15521,7 @@ namespace
                trace_draw_call_data.type = TraceDrawCallData::TraceDrawCallType::BindResource;
                trace_draw_call_data.command_list = (ID3D11DeviceContext*)(cmd_list->get_native());
                // Re-use the SRV data for simplicity
-               GetResourceInfo(buffer, trace_draw_call_data.sr_size[0], trace_draw_call_data.sr_format[0], &trace_draw_call_data.sr_type_name[0], &trace_draw_call_data.sr_hash[0]);
+               GetResourceInfo(buffer, trace_draw_call_data.sr_size.Write(0), trace_draw_call_data.sr_format.Write(0), &trace_draw_call_data.sr_type_name.Write(0), &trace_draw_call_data.sr_hash.Write(0));
                cmd_list_data.trace_draw_calls_data.push_back(trace_draw_call_data);
             }
 #endif
@@ -15689,7 +15689,7 @@ namespace
             ID3D11Resource* target_resource = reinterpret_cast<ID3D11Resource*>(resource.handle);
             // Re-use the SRV/RTV data for simplicity
             if (trace_draw_call_data.type == TraceDrawCallData::TraceDrawCallType::CPURead)
-               GetResourceInfo(target_resource, trace_draw_call_data.sr_size[0], trace_draw_call_data.sr_format[0], &trace_draw_call_data.sr_type_name[0], &trace_draw_call_data.sr_hash[0]);
+               GetResourceInfo(target_resource, trace_draw_call_data.sr_size.Write(0), trace_draw_call_data.sr_format.Write(0), &trace_draw_call_data.sr_type_name.Write(0), &trace_draw_call_data.sr_hash.Write(0));
             else
                GetResourceInfo(target_resource, trace_draw_call_data.rt_size[0], trace_draw_call_data.rt_format[0], &trace_draw_call_data.rt_type_name[0], &trace_draw_call_data.rt_hash[0]);
             cmd_list_data.trace_draw_calls_data.push_back(trace_draw_call_data);
@@ -15760,7 +15760,7 @@ namespace
             ID3D11Resource* target_resource = reinterpret_cast<ID3D11Resource*>(resource.handle);
             // Re-use the SRV/RTV data for simplicity
             if (trace_draw_call_data.type == TraceDrawCallData::TraceDrawCallType::CPURead)
-               GetResourceInfo(target_resource, trace_draw_call_data.sr_size[0], trace_draw_call_data.sr_format[0], &trace_draw_call_data.sr_type_name[0], &trace_draw_call_data.sr_hash[0]);
+               GetResourceInfo(target_resource, trace_draw_call_data.sr_size.Write(0), trace_draw_call_data.sr_format.Write(0), &trace_draw_call_data.sr_type_name.Write(0), &trace_draw_call_data.sr_hash.Write(0));
             else
                GetResourceInfo(target_resource, trace_draw_call_data.rt_size[0], trace_draw_call_data.rt_format[0], &trace_draw_call_data.rt_type_name[0], &trace_draw_call_data.rt_hash[0]);
             cmd_list_data.trace_draw_calls_data.push_back(trace_draw_call_data);
@@ -16163,7 +16163,7 @@ namespace
             ID3D11Resource* source_resource = reinterpret_cast<ID3D11Resource*>(source.handle);
             ID3D11Resource* target_resource = reinterpret_cast<ID3D11Resource*>(dest.handle);
             // Re-use the SRV and RTV data for simplicity
-            GetResourceInfo(source_resource, trace_draw_call_data.sr_size[0], trace_draw_call_data.sr_format[0], &trace_draw_call_data.sr_type_name[0], &trace_draw_call_data.sr_hash[0]);
+            GetResourceInfo(source_resource, trace_draw_call_data.sr_size.Write(0), trace_draw_call_data.sr_format.Write(0), &trace_draw_call_data.sr_type_name.Write(0), &trace_draw_call_data.sr_hash.Write(0));
             GetResourceInfo(target_resource, trace_draw_call_data.rt_size[0], trace_draw_call_data.rt_format[0], &trace_draw_call_data.rt_type_name[0], &trace_draw_call_data.rt_hash[0]);
             cmd_list_data.trace_draw_calls_data.push_back(trace_draw_call_data);
          }
@@ -16489,7 +16489,7 @@ namespace
                      trace_draw_call_data.type = TraceDrawCallData::TraceDrawCallType::Custom;
                      trace_draw_call_data.command_list = native_device_context;
                      trace_draw_call_data.custom_name = "Redirected Copy Resource";
-                     GetResourceInfo(source_resource_texture.get(), trace_draw_call_data.sr_size[0], trace_draw_call_data.sr_format[0], &trace_draw_call_data.sr_type_name[0], &trace_draw_call_data.sr_hash[0]);
+                     GetResourceInfo(source_resource_texture.get(), trace_draw_call_data.sr_size.Write(0), trace_draw_call_data.sr_format.Write(0), &trace_draw_call_data.sr_type_name.Write(0), &trace_draw_call_data.sr_hash.Write(0));
                      GetResourceInfo(target_resource_texture.get(), trace_draw_call_data.rt_size[0], trace_draw_call_data.rt_format[0], &trace_draw_call_data.rt_type_name[0], &trace_draw_call_data.rt_hash[0]);
                      cmd_list_data.trace_draw_calls_data.push_back(trace_draw_call_data);
                   }
@@ -18748,12 +18748,12 @@ namespace
 
                                     bool has_any_resources = false;
                                     {
-                                       for (UINT i = 0; i < std::size(trace_draw_call_data.srv_format); i++)
+                                       for (UINT i = 0; i < TraceDrawCallData::srvs_size; i++)
                                        {
                                           if (trace_draw_call_data.IsSRVValid(i)) has_any_resources = true;
                                           break;
                                        }
-                                       for (UINT i = 0; i < std::size(trace_draw_call_data.uav_format); i++)
+                                       for (UINT i = 0; i < TraceDrawCallData::uavs_size; i++)
                                        {
                                           if (trace_draw_call_data.IsUAVValid(i)) has_any_resources = true;
                                           break;

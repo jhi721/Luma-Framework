@@ -246,18 +246,18 @@ namespace D3D12Trace
       switch (type)
       {
       case 't':
-         entry->srvs[index] = view;
-         view_format = &entry->srv_format[index], format = &entry->sr_format[index], size = &entry->sr_size[index], view_size = &entry->srv_size[index], view_mip = &entry->srv_mip[index];
-         type_name = &entry->sr_type_name[index], hash = &entry->sr_hash[index], debug_name = &entry->sr_debug_name[index];
+         entry->srvs.Write(index) = view;
+         view_format = &entry->srv_format.Write(index), format = &entry->sr_format.Write(index), size = &entry->sr_size.Write(index), view_size = &entry->srv_size.Write(index), view_mip = &entry->srv_mip.Write(index);
+         type_name = &entry->sr_type_name.Write(index), hash = &entry->sr_hash.Write(index), debug_name = &entry->sr_debug_name.Write(index);
          render_target_flag = &entry->sr_is_rt[index], unordered_access_flag = &entry->sr_is_ua[index];
          view_info = nullptr;
          break;
       case 'u':
-         entry->uavs[index] = view;
-         view_format = &entry->uav_format[index], format = &entry->ua_format[index], size = &entry->ua_size[index], view_size = &entry->uav_size[index], view_mip = &entry->uav_mip[index];
-         type_name = &entry->ua_type_name[index], hash = &entry->ua_hash[index], debug_name = &entry->ua_debug_name[index];
+         entry->uavs.Write(index) = view;
+         view_format = &entry->uav_format.Write(index), format = &entry->ua_format.Write(index), size = &entry->ua_size.Write(index), view_size = &entry->uav_size.Write(index), view_mip = &entry->uav_mip.Write(index);
+         type_name = &entry->ua_type_name.Write(index), hash = &entry->ua_hash.Write(index), debug_name = &entry->ua_debug_name.Write(index);
          render_target_flag = &entry->ua_is_rt[index];
-         view_info = &entry->ua_view[index];
+         view_info = &entry->ua_view.Write(index);
          break;
       case 'r':
          entry->rtvs[index] = view;
@@ -420,7 +420,7 @@ namespace D3D12Trace
             else if (descriptor && device_data->live_resources.resources.contains(descriptor->handle))
             {
                entry.cb_resource[table_descriptor.index] = descriptor->handle;
-               entry.cb_hash[table_descriptor.index] = ResourceHashString(descriptor->handle);
+               entry.cb_hash.Write(table_descriptor.index) = ResourceHashString(descriptor->handle);
                entry.cb_first_constant[table_descriptor.index] = UINT(descriptor->offset / 16);
                entry.cb_num_constants[table_descriptor.index] = UINT((descriptor->size + 15) / 16);
             }
@@ -702,7 +702,7 @@ namespace D3D12Trace
             if (const uint32_t i = AddEntry('b', shader_register); i != UINT32_MAX)
             {
                trace_draw_call_data.cb_num_constants[i] = UINT((binding.constants.size() + 3) / 4);
-               trace_draw_call_data.cb_root_constants[i] = binding.constants;
+               trace_draw_call_data.cb_root_constants.Write(i) = binding.constants;
             }
             break;
          }
@@ -719,7 +719,7 @@ namespace D3D12Trace
                if (const uint32_t i = AddEntry('b', shader_register); i != UINT32_MAX)
                {
                   trace_draw_call_data.cb_resource[i] = binding.descriptor;
-                  trace_draw_call_data.cb_hash[i] = ResourceHashString(binding.descriptor);
+                  trace_draw_call_data.cb_hash.Write(i) = ResourceHashString(binding.descriptor);
                   trace_draw_call_data.cb_first_constant[i] = UINT(binding.descriptor_offset / 16);
                }
                break;

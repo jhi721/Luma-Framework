@@ -13,14 +13,17 @@ import contextlib
 import ctypes
 import difflib
 import fnmatch
+import functools
 import glob
 import json
+import math
 import os
 import queue
 import random
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -29,7 +32,18 @@ import zlib
 
 # OpenBLAS commits a buffer per core at import (~490 MB on 24 threads), in every session's bridge; nothing here uses BLAS
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-import numpy as np
+
+
+class LazyNumpy:
+    """Imports numpy at its first use: most sessions' bridges never read a pixel"""
+
+    def __getattr__(self, name):
+        global np
+        import numpy as np
+        return getattr(np, name)
+
+
+np = LazyNumpy()
 
 PIPE_DIR = "\\\\.\\pipe\\"
 PIPE_PREFIX = "luma-mcp-"
@@ -375,14 +389,21 @@ FORMATS = {
 TYPELESS = {1: 2, 5: 6, 9: 10, 15: 16, 19: 21, 23: 24, 27: 28, 33: 34, 39: 41, 44: 46, 48: 49, 53: 56, 60: 61, 90: 87, 92: 88}
 SRGB_IDS = {29, 91, 93}
 DEPTH_KINDS = {"depth24", "float_x8x24"}
+# Channels packed in one uint32: (shift, bits) of each
+PACKED = {"r10g10b10a2": ((0, 10), (10, 10), (20, 10), (30, 2)), "r10g10b10a2_uint": ((0, 10), (10, 10), (20, 10), (30, 2)),
+          "r11g11b10": ((0, 11), (11, 11), (22, 10))}
+BGRA = [2, 1, 0, 3]
 
 
 def half_bits_to_float(bits):
     return bits.astype(np.uint16).view(np.float16).astype(np.float32)
 
 
-def decode(raw, meta):
-    """Returns (float32 array [slices*depth, height, width, channels], format id used, kind) or raises ValueError."""
+def load_texels(path, meta=None):
+    """(stored texels [slices*depth, height, width, stored channels], kind, format id used) of a .bin readback, or raises ValueError"""
+    if meta is None:
+        with open(os.path.splitext(path)[0] + ".json") as f:
+            meta = json.load(f)
     fmt = meta["view_format_id"]
     if fmt not in FORMATS:
         fmt = TYPELESS.get(meta["format_id"], meta["format_id"])
@@ -392,9 +413,12 @@ def decode(raw, meta):
     item = np.dtype(dtype).itemsize * channels
     width, rows, pitch = meta["width"], meta["rows"], meta["row_pitch"]
     planes = meta["slices"] * meta["depth"]
-    data = np.frombuffer(raw, dtype=np.uint8)[: planes * rows * pitch].reshape(planes, rows, pitch)[:, :, : width * item]
-    values = np.ascontiguousarray(data).view(dtype).reshape(planes, rows, width, channels)
+    data = np.fromfile(path, np.uint8, planes * rows * pitch).reshape(planes, rows, pitch)[:, :, : width * item]
+    return data.view(dtype).reshape(planes, rows, width, channels), kind, fmt
 
+
+def decode(values, kind):
+    """The float32 channels of stored texels, see load_texels()"""
     if kind in ("float", "uint"):
         out = values.astype(np.float32, copy=False)
     elif kind == "unorm":
@@ -402,7 +426,7 @@ def decode(raw, meta):
     elif kind == "snorm":
         out = np.maximum(values.astype(np.float32) / np.iinfo(values.dtype).max, -1.0)
     elif kind == "bgra":
-        out = values[..., [2, 1, 0, 3]].astype(np.float32) / 255.0
+        out = values[..., BGRA].astype(np.float32) / 255.0
     elif kind == "depth24":
         out = (values & 0xFFFFFF).astype(np.float32) / 16777215.0
     elif kind == "stencil_hi":
@@ -413,78 +437,163 @@ def decode(raw, meta):
         out = (values[..., 1:2] & 0xFF).astype(np.float32)
     elif kind.startswith("r10g10b10a2"):
         v = values[..., 0]
-        out = np.stack([(v >> s) & 0x3FF for s in (0, 10, 20)] + [v >> 30], axis=-1).astype(np.float32)
+        masks = [(1 << bits) - 1 for _, bits in PACKED[kind]]
+        out = np.stack([(v >> shift) & mask for (shift, _), mask in zip(PACKED[kind], masks)], axis=-1).astype(np.float32)
         if kind == "r10g10b10a2":
-            out /= np.array([1023, 1023, 1023, 3], np.float32)
+            out /= np.array(masks, np.float32)
     elif kind == "r11g11b10":
         v = values[..., 0]
         # Same exponent bias as fp16 and no sign bit: move the mantissa up to fp16's 10 bits
-        r = half_bits_to_float(((v >> 6) & 0x1F) << 10 | (v & 0x3F) << 4)
-        g = half_bits_to_float(((v >> 17) & 0x1F) << 10 | ((v >> 11) & 0x3F) << 4)
-        b = half_bits_to_float(((v >> 27) & 0x1F) << 10 | ((v >> 22) & 0x1F) << 5)
-        out = np.stack([r, g, b], axis=-1)
+        out = np.stack([half_bits_to_float(((v >> shift) & ((1 << bits) - 1)) << (15 - bits)) for shift, bits in PACKED[kind]], axis=-1)
     elif kind == "r9g9b9e5":
         v = values[..., 0]
         scale = np.exp2(((v >> 27) & 0x1F).astype(np.float32) - 24.0)
         out = np.stack([((v >> s) & 0x1FF).astype(np.float32) * scale for s in (0, 9, 18)], axis=-1)
     else:
         raise ValueError(kind)
-    return out, fmt, kind
+    return out
 
 
-def channel_stats(values):
-    columns = values.reshape(-1, values.shape[-1])
-    names = "rgba" if columns.shape[1] > 1 else "r"
+@functools.lru_cache(16)
+def code_values(kind, dtype, c=0):
+    """The float32 value of every code of a channel, c only matters to the packed kinds"""
+    if kind in PACKED:
+        shift, bits = PACKED[kind][c]
+        return decode((np.arange(1 << bits, dtype=np.uint32) << shift)[:, None], kind)[:, c]
+    codes = np.arange(1 << 8 * dtype.itemsize, dtype=f"<u{dtype.itemsize}").view(dtype)
+    return decode(codes, "unorm" if kind == "bgra" else kind)
+
+
+def channel_codes(texels, kind, c):
+    """(one channel's integer codes, the float32 value of every code), None for channels above 16 bits"""
+    if kind in PACKED:
+        shift, bits = PACKED[kind][c]
+        return (texels[..., 0] >> shift) & ((1 << bits) - 1), code_values(kind, texels.dtype, c)
+    if texels.itemsize <= 2:
+        return texels[..., BGRA[c] if kind == "bgra" else c].view(f"<u{texels.itemsize}"), code_values(kind, texels.dtype)
+    return None
+
+
+def channel_count(texels, kind):
+    return decode(texels[:1, :1, :1], kind).shape[-1]
+
+
+def decode_channel(texels, kind, c):
+    if coded := channel_codes(texels, kind, c):
+        codes, table = coded
+        return table[codes]
+    return texels[..., c].astype(np.float32, copy=False) if kind in ("float", "uint") else decode(texels, kind)[..., c]
+
+
+def decoded_channels(texels, kind):
+    return (decode_channel(texels, kind, c) for c in range(channel_count(texels, kind)))
+
+
+def histogram_stats(codes, table):
+    """value_stats() from how often each code occurs: exact, without decoding the image"""
+    counts = np.zeros(table.size, np.int64)
+    for plane in codes:
+        for top in range(0, plane.shape[0], 256):  # bincount() widens its input to 64 bits
+            counts += np.bincount(plane[top:top + 256].ravel(), minlength=table.size)
+    total, nan = int(counts.sum()), int(counts[np.isnan(table)].sum())
+    used = np.flatnonzero(np.isfinite(table) & (counts > 0))
+    used = used[np.argsort(table[used])]
+    values, counts_used = table[used].astype(np.float64), counts[used]
+    finite = int(counts_used.sum())
+    entry = {"nan": nan, "inf": total - finite - nan, "zero_fraction": float(counts[table == 0].sum() / total)}
+    if finite:
+        last = np.cumsum(counts_used) - 1  # The sorted position of each value's last occurrence
+
+        def percentile(q):
+            position = (finite - 1) * q / 100
+            low, high = values[np.searchsorted(last, [int(position), min(int(position) + 1, finite - 1)])]
+            return float(low + (high - low) * (position % 1))
+
+        entry.update(min=float(values[0]), max=float(values[-1]), mean=float((values * counts_used).sum() / finite),
+                     p1=percentile(1), p50=percentile(50), p99=percentile(99),
+                     negative=int(counts_used[values < 0].sum()), above_1=int(counts_used[values > 1].sum()))
+    return entry
+
+
+def texel_stats(texels, kind):
+    """channel_stats() of the decoded texels"""
     stats = []
-    for c in range(columns.shape[1]):
-        channel = columns[:, c]
-        finite_mask = np.isfinite(channel)
-        finite = channel if finite_mask.all() else channel[finite_mask]
-        nan = int(np.isnan(channel).sum())
-        entry = {"channel": names[c], "nan": nan, "inf": int(channel.size - finite.size) - nan,
-                 "zero_fraction": float((channel == 0).mean()) if channel.size else 0.0}
-        if finite.size:
-            p = np.percentile(finite, [1, 50, 99])
-            entry.update(min=float(finite.min()), max=float(finite.max()), mean=float(finite.mean()),
-                         p1=float(p[0]), p50=float(p[1]), p99=float(p[2]),
-                         negative=int((finite < 0).sum()), above_1=int((finite > 1).sum()))
-        stats.append(entry)
+    for c in range(channel_count(texels, kind)):
+        coded = channel_codes(texels, kind, c)
+        stats.append({"channel": "rgba"[c], **(histogram_stats(*coded) if coded else value_stats(decode_channel(texels, kind, c)))})
     return stats
 
 
-def write_png(path, rgb8):
-    height = rgb8.shape[0]
-    rows = np.concatenate([np.zeros((height, 1), np.uint8), rgb8.reshape(height, -1)], axis=1).tobytes()  # Filter byte 0 per row
+def value_stats(values, percentiles=True):
+    finite_mask = np.isfinite(values)
+    finite = values.ravel() if finite_mask.all() else values[finite_mask]
+    nan = int(np.isnan(values).sum())
+    entry = {"nan": nan, "inf": int(values.size - finite.size) - nan, "zero_fraction": float((values == 0).mean()) if values.size else 0.0}
+    if finite.size:
+        entry.update(min=float(finite.min()), max=float(finite.max()), mean=float(finite.mean()))
+        if percentiles:
+            entry.update(zip(("p1", "p50", "p99"), np.percentile(finite, [1, 50, 99]).tolist()))
+        entry.update(negative=int((finite < 0).sum()), above_1=int((finite > 1).sum()))
+    return entry
+
+
+def channel_stats(values):
+    return [{"channel": "rgba"[c], **value_stats(values[..., c])} for c in range(values.shape[-1])]
+
+
+def write_png(path, image):
+    """[h, w, 3] RGB or [h, w] gray, uint8"""
+    height = image.shape[0]
+    rows = np.full((height, image[0].size + 1), 2, np.uint8)  # Filter byte 2 (Up): each row minus the one above
+    rows[:, 1:] = image.reshape(height, -1)
+    rows[1:, 1:] -= rows[:-1, 1:].copy()
 
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
     with open(path, "wb") as f:
-        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", rgb8.shape[1], height, 8, 2, 0, 0, 0))
-                + chunk(b"IDAT", zlib.compress(rows, 1)) + chunk(b"IEND", b""))
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", image.shape[1], height, 8, 2 if image.ndim == 3 else 0, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(rows, 2)) + chunk(b"IEND", b""))
 
 
-def preview(values, meta, kind, fmt, path):
-    """Tiles 3D slices side by side. Returns a description of the mapping (the preview is not a colorimetric rendering)."""
-    image = np.concatenate(list(values[: min(meta["depth"], 64)]), axis=1)
+def preview(texels, meta, kind, fmt, path):
+    """Tiles 3D slices side by side. Returns a description of the mapping (the preview is not a colorimetric rendering).
+    Works in place: texels may be overwritten."""
+    image = np.concatenate(texels[:64], axis=1) if meta["depth"] > 1 else texels[0]
     image = image[::max(1, -(-image.shape[0] // 2048)), ::max(1, -(-image.shape[1] // 2048))]  # Downscale first, the mapping is per pixel
-    channels = image.shape[-1]
-    rgb = image[..., :3] if channels >= 3 else (np.repeat(image[..., :1], 3, -1) if channels == 1 else np.concatenate([image, np.zeros_like(image[..., :1])], -1))
-    rgb = np.nan_to_num(rgb, nan=0.0, posinf=0.0, neginf=0.0)
+    coded = None
+    if kind in PACKED or (kind == "float" and image.dtype.itemsize == 2 and image.shape[-1] == 4):
+        # Maps the table of code values instead of the pixels. Codes that don't occur are 0, for the maximum below.
+        coded = [channel_codes(image, kind, c) for c in range(3)]
+        rgb = np.zeros((max(table.size for _, table in coded), 3), np.float32)
+        for c, (codes, table) in enumerate(coded):
+            used = np.flatnonzero(np.bincount(codes.ravel(), minlength=table.size))
+            rgb[used, c] = table[used]
+    else:
+        image = decode(image, kind)
+        channels = image.shape[-1]
+        rgb = image[..., :3] if channels >= 3 else (np.repeat(image[..., :1], 3, -1) if channels == 1 else np.concatenate([image, np.zeros_like(image[..., :1])], -1))
+    rgb[~np.isfinite(rgb)] = 0
     if kind in DEPTH_KINDS or kind.startswith("stencil"):
         lo, hi = float(rgb.min()), float(rgb.max())
         rgb = (rgb - lo) / (hi - lo) if hi > lo else rgb * 0
         mapping = f"normalized {lo:.6g}..{hi:.6g}"
     elif kind == "float" or kind in ("r11g11b10", "r9g9b9e5"):
         # Assumes linear light; the Reinhard knee keeps values above 1 visible
-        rgb = np.maximum(rgb, 0)
-        rgb = np.power(rgb / (1 + rgb), 1 / 2.2) if rgb.max() > 1 else np.power(rgb, 1 / 2.2)
+        np.maximum(rgb, 0, out=rgb)
+        if rgb.max() > 1:
+            rgb /= 1 + rgb
+        np.power(rgb, 1 / 2.2, out=rgb)
         mapping = "linear assumed, x/(1+x) if above 1, then 1/2.2 power"
     elif fmt in SRGB_IDS:
         mapping = "raw encoded values"
     else:
         mapping = "raw values clipped to 0..1"
-    write_png(path, (np.clip(rgb, 0, 1) * 255 + 0.5).astype(np.uint8))
+    np.clip(rgb, 0, 1, out=rgb)
+    rgb *= 255
+    rgb += 0.5
+    rgb = rgb.astype(np.uint8)
+    write_png(path, np.stack([rgb[codes, c] for c, (codes, _) in enumerate(coded)], -1) if coded else rgb)
     return mapping
 
 
@@ -533,12 +642,23 @@ def analyze(values, opts):
 
 
 def load_readback(path):
-    """(values, kind) of a .bin readback, see decode()"""
-    with open(os.path.splitext(path)[0] + ".json") as f:
-        meta = json.load(f)
-    with open(path, "rb") as f:
-        values, _, kind = decode(f.read(), meta)
-    return values, kind
+    """(float32 values [slices*depth, height, width, channels], kind) of a .bin readback"""
+    texels, kind, _ = load_texels(path)
+    return decode(texels, kind), kind
+
+
+def write_json(path, data, indent=None):
+    """Overwrites a file that may be in compress_readbacks(), which nothing can write to: retries for up to 2 s"""
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            with open(path, "w") as f:
+                json.dump(data, f, indent=indent)
+            return
+        except PermissionError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.02)
 
 
 def write_meta(result):
@@ -560,14 +680,14 @@ def postprocess_resource(result, opts):
     path = result["path"]
     write_meta(result)
     try:
-        with open(path, "rb") as f:
-            values, fmt, kind = decode(f.read(), result)
+        texels, kind, fmt = load_texels(path, result)
         result["decoded_as"] = kind
-        result["stats"] = channel_stats(values)
-        result.update(analyze(values, opts))
+        result["stats"] = texel_stats(texels, kind)
+        if any(opts.get(k) is not None for k in ANALYSIS if k != "preview"):
+            result.update(analyze(decode(texels, kind), opts))
         if opts.get("preview", True):
             png = os.path.splitext(path)[0] + ".png"
-            result["preview_mapping"] = preview(values, result, kind, fmt, png)
+            result["preview_mapping"] = preview(texels, result, kind, fmt, png)
             result["preview"] = png
     except ValueError as e:
         result["decode_error"] = str(e)
@@ -636,44 +756,69 @@ def flip_metric(va, vb, hdr, png=None):
     error_map = np.asarray(error_map).reshape(va.shape[1], va.shape[2])
     result = {"mean_x100": 100.0 * float(mean), "p99_x100": 100.0 * float(np.percentile(error_map, 99)), "mode": "HDR" if hdr else "LDR", "ppd": FLIP_PPD}
     if png:
-        write_png(png, np.repeat((np.clip(error_map, 0, 1) * 255 + 0.5).astype(np.uint8)[..., None], 3, -1))
+        write_png(png, (np.clip(error_map, 0, 1) * 255 + 0.5).astype(np.uint8))
         result.update(map_png=png, map_png_mapping="FLIP error 0..1 -> black..white")
     return result
 
 
-def compare(a, b, region=None, rect_a=None, rect_b=None, metrics=None, png_dir=None, pngs=True):
+def compare(a, b, region=None, rect_a=None, rect_b=None, metrics=None, png_dir=None, pngs=True, percentiles=True):
     metrics = list(metrics or [])
     unknown = [m for m in metrics if m not in ("mean", "detail", "correlation", "flip") and not re.fullmatch(r"below:-?[0-9.eE+-]+", m)]
     if unknown:
         return {"ok": False, "error": f"Unknown metrics {unknown}, use mean, below:<t>, detail, correlation, flip"}
-    (va, kind_a), (vb, kind_b) = load_readback(a), load_readback(b)
+    (va, kind_a, _), (vb, kind_b, _) = load_texels(a), load_texels(b)  # Stored texels, decoded one channel at a time
     va, vb = crop(va, rect_a), crop(vb, rect_b)
+    hdr = kind_a == kind_b == "float"
     resampled = None
     if va.shape[:3] != vb.shape[:3]:
         if not (rect_a or rect_b) or va.shape[0] != vb.shape[0] or 0 in va.shape[1:3] or 0 in vb.shape[1:3]:
             return {"ok": False, "error": f"Different sizes: {list(va.shape[:3])} vs {list(vb.shape[:3])} (planes, height, width); "
                                           "pass rect_a/rect_b to compare a sub-rect, the smaller is then stretched to the bigger"}
+        va, vb, kind_a, kind_b = decode(va, kind_a), decode(vb, kind_b), "float", "float"
         if va.shape[1] * va.shape[2] < vb.shape[1] * vb.shape[2]:
             va, resampled = resize_bilinear(va, *vb.shape[1:3]), "a"
         else:
             vb, resampled = resize_bilinear(vb, *va.shape[1:3]), "b"
-    channels = min(va.shape[-1], vb.shape[-1])
-    va, vb = va[..., :channels], vb[..., :channels]
-    nan_a, nan_b = np.isnan(va), np.isnan(vb)
-    diff = np.abs(np.nan_to_num(va) - np.nan_to_num(vb))
-    pixel_diff = diff.max(-1)
-    result = {"ok": True, "stats": channel_stats(diff), "differing_pixels": int((pixel_diff > 1e-6).sum()), "nan_mismatch": int((nan_a != nan_b).sum())}
-    plane, y, x, c = np.unravel_index(int(np.argmax(diff)), diff.shape)
-    result["max"] = {"value": float(diff[plane, y, x, c]), "x": int(x), "y": int(y), "plane": int(plane), "channel": int(c),
-                     "a": va[plane, y, x].tolist(), "b": vb[plane, y, x].tolist()}
+    channels = min(channel_count(va, kind_a), channel_count(vb, kind_b))
+    result = {"ok": True, "stats": [], "differing_pixels": 0, "nan_mismatch": 0}
+    pixel_diff, biggest = np.zeros(va.shape[:3], np.float32), []
+    masks = {}
+    if region:
+        mask = region_mask(va, region)
+        masks = {"region_stats": mask, "outside_region_stats": ~mask}
+    for c in range(channels):
+        diff = np.empty_like(pixel_diff)
+        for plane in range(diff.shape[0]):
+            for first in range(0, diff.shape[1], 256):
+                rows = np.s_[plane:plane + 1, first:first + 256]
+                ca, cb = decode_channel(va[rows], kind_a, c), decode_channel(vb[rows], kind_b, c)
+                with np.errstate(invalid="ignore", over="ignore"):
+                    difference = ca - cb
+                    if not np.isfinite(difference).all():
+                        result["nan_mismatch"] += int((np.isnan(ca) != np.isnan(cb)).sum())
+                        difference = np.nan_to_num(ca) - np.nan_to_num(cb)
+                np.abs(difference, out=diff[rows])
+        np.maximum(pixel_diff, diff, out=pixel_diff)
+        at = int(np.argmax(diff))
+        biggest.append((float(diff.flat[at]), at, c))
+        result["stats"].append({"channel": "rgba"[c], **value_stats(diff, percentiles)})
+        for key, mask in masks.items():
+            result.setdefault(key, []).append({"channel": "rgba"[c], **value_stats(diff[:, mask])})
+    result["differing_pixels"] = int((pixel_diff > 1e-6).sum())
+    value, at, channel = min(biggest, key=lambda b: (-b[0], b[1]))  # Of equals the first pixel, then the first channel
+    plane, y, x = (int(v) for v in np.unravel_index(at, pixel_diff.shape))
+
+    def pixel(texels, kind):
+        return decode(texels[plane:plane + 1, y:y + 1, x:x + 1], kind)[0, 0, 0, :channels].tolist()
+
+    result["max"] = {"value": value, "x": x, "y": y, "plane": plane, "channel": channel, "a": pixel(va, kind_a), "b": pixel(vb, kind_b)}
     if resampled:
         result["resampled"] = resampled
         result["size"] = list(va.shape[1:3])
-    if region:
-        result.update(analyze(diff, {"region": region}))
     png_dir = png_dir or os.path.dirname(a)
     png_name = f"{os.path.splitext(os.path.basename(a))[0]}_vs_{os.path.splitext(os.path.basename(b))[0]}.png"
     if metrics:
+        va, vb = decode(va, kind_a)[..., :channels], decode(vb, kind_b)[..., :channels]
         image_metric_names = [m for m in metrics if m not in ("correlation", "flip")]
         result["metrics"] = {"a": image_metrics(va, image_metric_names), "b": image_metrics(vb, image_metric_names)}
         if "correlation" in metrics:
@@ -682,12 +827,12 @@ def compare(a, b, region=None, rect_a=None, rect_b=None, metrics=None, png_dir=N
             ma, mb = ma[finite], mb[finite]
             result["metrics"]["correlation"] = float(np.corrcoef(ma, mb)[0, 1]) if ma.size > 1 and ma.std() > 0 and mb.std() > 0 else None
         if "flip" in metrics:
-            result["metrics"]["flip"] = flip_metric(va, vb, kind_a == kind_b == "float", os.path.join(png_dir, "flip_" + png_name) if pngs else None)
+            result["metrics"]["flip"] = flip_metric(va, vb, hdr, os.path.join(png_dir, "flip_" + png_name) if pngs else None)
     if pngs:
         peak = float(pixel_diff[0].max())
         gray = (np.clip(pixel_diff[0] / peak, 0, 1) * 255 + 0.5).astype(np.uint8) if peak > 0 else np.zeros(pixel_diff.shape[1:], np.uint8)
         result["diff_png"] = os.path.join(png_dir, "diff_" + png_name)
-        write_png(result["diff_png"], np.repeat(gray[..., None], 3, -1))
+        write_png(result["diff_png"], gray)
         result["diff_png_mapping"] = f"max channel abs diff, 0..{peak:.6g} -> black..white"
     return result
 
@@ -874,10 +1019,22 @@ def postprocess_cbuffer(result, rows_spec):
 
 
 READBACK_ROOT = os.path.join(tempfile.gettempdir(), "luma-mcp")
-READBACK_CAP_BYTES = 10 << 30
-READBACK_MIN_AGE_S = 24 * 3600  # Never deleted before that, even over the cap
+READBACK_CAP_BYTES = 4 << 30  # On disk, after compression
+READBACK_MIN_AGE_S = 6 * 3600  # Never deleted before that, even over the cap
 PRUNE_INTERVAL_S = 600
 READBACK_NAME = re.compile(r".+_p\d+_f\d+\.bin")  # "ReadbackPath()" of the backend
+
+
+def size_on_disk(path):
+    """What a file really takes on NTFS, compressed or not"""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCompressedFileSizeW.restype = ctypes.c_uint32
+    high = ctypes.c_uint32()
+    ctypes.set_last_error(0)
+    low = kernel32.GetCompressedFileSizeW(ctypes.c_wchar_p(path), ctypes.byref(high))
+    if low == 0xFFFFFFFF and ctypes.get_last_error():
+        raise ctypes.WinError(ctypes.get_last_error())
+    return high.value << 32 | low
 
 
 def prune_readbacks(root, cap_bytes, min_age_s):
@@ -893,11 +1050,10 @@ def prune_readbacks(root, cap_bytes, min_age_s):
             size, modified = 0, 0
             for extension in READBACK_EXTENSIONS:
                 try:
-                    stat = os.stat(stem + extension)
+                    size += size_on_disk(stem + extension)
+                    modified = max(modified, os.path.getmtime(stem + extension))
                 except OSError:
                     continue
-                size += stat.st_size
-                modified = max(modified, stat.st_mtime)
             readbacks.append((modified, size, stem))
             total += size
     deleted, newest = 0, time.time() - min_age_s
@@ -913,13 +1069,44 @@ def prune_readbacks(root, cap_bytes, min_age_s):
     return deleted, total
 
 
-def prune_in_background():
+COMPRESS_MIN_AGE_S = 60  # Not while the file may still be written
+compress_tried = set()  # (path, modification time), once each: some files don't get smaller, or are on a volume without this compression
+
+
+def compress_readbacks(root):
+    """NTFS LZX compression of the .bin and .json files: any program still reads them as before. PNGs already are compressed."""
+    for folder, _, files in os.walk(root):
+        for path in (os.path.join(folder, name) for name in files if name.endswith((".bin", ".json"))):
+            try:
+                stat = os.stat(path)
+                if (path, stat.st_mtime) in compress_tried or stat.st_size <= 4096 or time.time() - stat.st_mtime < COMPRESS_MIN_AGE_S or size_on_disk(path) < stat.st_size:
+                    continue
+                open(path, "rb").close()  # Fails if another program holds it: tried again the next time
+                compress_tried.add((path, stat.st_mtime))
+                subprocess.run([os.path.join(os.environ["SystemRoot"], "System32", "compact.exe"), "/c", "/exe:lzx", "/q", path],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               creationflags=subprocess.IDLE_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW)
+            except OSError:
+                continue  # In use, or deleted in the meantime
+
+
+background_maintenance = None
+
+
+def maintain_readbacks():
+    """Prunes, then compresses, in the background"""
+    global background_maintenance
+    if background_maintenance and background_maintenance.is_alive():
+        return
+
     def run():
         deleted, left = prune_readbacks(READBACK_ROOT, READBACK_CAP_BYTES, READBACK_MIN_AGE_S)
         if deleted:
             print(f"Deleted {deleted} old readbacks from {READBACK_ROOT}, {left / (1 << 30):.1f} GB left", file=sys.stderr, flush=True)
+        compress_readbacks(READBACK_ROOT)
 
-    threading.Thread(target=run, daemon=True).start()
+    background_maintenance = threading.Thread(target=run, daemon=True)
+    background_maintenance.start()
 
 
 TRACE_DIR = os.path.join(READBACK_ROOT, "traces")
@@ -941,8 +1128,7 @@ def save_trace(name, pid):
         if result["returned"] < page:
             break
     os.makedirs(TRACE_DIR, exist_ok=True)
-    with open(trace_path(name), "w") as f:
-        json.dump(entries, f)
+    write_json(trace_path(name), entries)
     return trace_path(name)
 
 
@@ -1246,7 +1432,7 @@ def ab_test(args):
         restore_dev_value(common, name, original)
 
     a_vs_b = [compare(a, b, **compare_args) for a, b in zip(paths["a"], paths["b"])]
-    noise = [compare(paths[side][0], other, rect_a=rect, rect_b=rect, pngs=False)
+    noise = [compare(paths[side][0], other, rect_a=rect, rect_b=rect, pngs=False, percentiles=False)
              for side, rect in (("a", args.get("rect_a")), ("b", args.get("rect_b"))) for other in paths[side][1:]]
     for result in a_vs_b + noise:
         if not result.get("ok"):
@@ -1311,8 +1497,7 @@ def sweep(args):
             swept.append((knob, values))
 
     def save():
-        with open(report_path, "w") as f:
-            json.dump(report, f, indent=1)
+        write_json(report_path, report, indent=1)
 
     def new_problems(original=False):
         """The log's problems since the last call, without what it also says with the original values"""
@@ -1331,19 +1516,20 @@ def sweep(args):
         return list(fresh.values())
 
     def measure(original=False):
-        """A read after the settle frames, its values and how many are NaN/Inf, with what is wrong with it"""
+        """A read after the settle frames, its (texels, kind) and how many values are NaN/Inf, with what is wrong with it"""
         read = settled_read(common, read_args, settle)
-        values = load_readback(read["path"])[0]
+        image = load_texels(read["path"])[:2]
+        nonfinite = sum(int((~np.isfinite(channel)).sum()) for channel in decoded_channels(*image))
         reasons = new_problems(original)
         if game_call("status", common).get("has_compilation_errors") and not status.get("has_compilation_errors"):
             reasons.append("shader compilation errors (luma_shader_state)")
-        return read, values, int(values.size - np.isfinite(values).sum()), reasons
+        return read, image, nonfinite, reasons
 
     def difference(a, b):
-        if a.shape != b.shape:
+        if a[0].shape != b[0].shape or a[1] != b[1]:
             return 1e9  # Another size or format
-        a, b = (np.nan_to_num(v, posinf=0, neginf=0) for v in (a, b))
-        return float(np.abs(a - b).mean())
+        finite = functools.partial(np.nan_to_num, posinf=0, neginf=0)
+        return float(np.mean([np.abs(finite(x) - finite(y)).mean() for x, y in zip(decoded_channels(*a), decoded_channels(*b))]))
 
     def judge(result, noise):
         result["noise"] = noise
@@ -1398,8 +1584,9 @@ def sweep(args):
                 after_reasons.append(f"{after_nonfinite} NaN/Inf values left after the original value was restored")
             if after_reasons:
                 report["results"].append({**trying, "verdict": "fail", "reasons": after_reasons})
+            drift = max(noise, difference(base, after))
             for result in measured:  # Again, now that the scene's drift over this knob's values is known
-                judge(result, max(noise, difference(base, after)))
+                judge(result, drift)
             base, base_nonfinite = after, after_nonfinite
             save()
         report["state"] = "finished"
@@ -1775,6 +1962,120 @@ def test_ab_and_sweep(root):
         backend, RESTORE_WAIT_S = real_backend, real_restore_wait
 
 
+def test_pixels(root):
+    """The per channel paths against the plain math on the fully decoded pixels, for every format"""
+    rng = np.random.default_rng(1)
+
+    def check_stats(got, values, context):
+        for c, (g, e) in enumerate(zip(got, channel_stats(values), strict=True)):
+            channel = values[..., c]
+            if math.isfinite(e["mean"]):  # An Inf against a finite value differs by the biggest float32, whose sum overflows
+                e["mean"] = float(channel[np.isfinite(channel)].mean(dtype=np.float64))
+            assert g.keys() == e.keys(), (context, g, e)
+            for k, v in e.items():  # The interpolation of the percentiles may round the last bit another way
+                assert g[k] == v or math.isclose(g[k], v, rel_tol=1e-5 if k == "mean" else 1e-12), (context, k, g, e)
+
+    def read_png(path):
+        """write_png()'s image, which must use the Up filter"""
+        with open(path, "rb") as f:
+            data = f.read()
+        width, height, _, color = struct.unpack(">IIBB", data[16:26])
+        size = struct.unpack(">I", data[33:37])[0]
+        rows = np.frombuffer(zlib.decompress(data[41:41 + size]), np.uint8).reshape(height, -1)
+        assert color in (0, 2) and (rows[:, 0] == 2).all()
+        return np.cumsum(rows[:, 1:], axis=0, dtype=np.uint8).reshape((height, width, 3) if color == 2 else (height, width))
+
+    def random_readback(name, fmt):
+        dtype, channels, kind = FORMATS[fmt]
+        item, width, height = np.dtype(dtype).itemsize * channels, 37, 23
+        pitch = (width * item + 255) & ~255  # Padded rows
+        data = rng.integers(0, 256, (2, height, pitch), np.uint8)
+        if kind in ("float", "float_x8x24") and item // channels == 4:
+            values = rng.normal(0, 2, (2, height, width, channels)).round(1).astype(np.float32)  # Rounded: some values repeat
+            values[0, 0].flat[:2] = np.nan, np.inf
+            data[:, :, : width * item] = values.view(np.uint8).reshape(2, height, -1)
+        data[1, 5:9] = 0
+        path = os.path.join(root, f"{name}_{fmt}.bin")
+        data.tofile(path)
+        meta = {"path": path, "format": str(fmt), "view_format": str(fmt), "format_id": fmt, "view_format_id": fmt, "width": width, "rows": height, "row_pitch": pitch, "slices": 2, "depth": 1}
+        write_meta(meta)
+        return meta
+
+    assert (decode(np.array([960 | 960 << 11 | 480 << 22], np.uint32)[None, None, None], "r11g11b10") == 1).all()  # 1.0 in each channel
+    for fmt, (_, _, kind) in FORMATS.items():
+        a, b = random_readback("a", fmt), random_readback("b", fmt)
+        (va, _), (vb, _) = load_readback(a["path"]), load_readback(b["path"])
+        check_stats(texel_stats(*load_texels(a["path"])[:2]), va, (fmt, kind))
+        with np.errstate(over="ignore"):
+            diff = np.abs(np.nan_to_num(va) - np.nan_to_num(vb))
+            for rect in (None, [3, 2, 20, 11]):
+                region = [4, 1, 9, 6]
+                result, part = compare(a["path"], b["path"], region=region, rect_a=rect, rect_b=rect), crop(diff, rect)
+                mask = region_mask(part, region)
+                check_stats(result["stats"], part, (fmt, kind, rect))
+                check_stats(result["region_stats"], part[:, mask], (fmt, kind, rect, "region"))
+                check_stats(result["outside_region_stats"], part[:, ~mask], (fmt, kind, rect, "outside"))
+                plane, y, x, c = np.unravel_index(int(np.argmax(part)), part.shape)
+                top = result["max"]
+                assert (top["plane"], top["y"], top["x"], top["channel"]) == (plane, y, x, c) and np.array_equal(top["a"], crop(va, rect)[plane, y, x], equal_nan=True), (fmt, top)
+                assert result["differing_pixels"] == int((part.max(-1) > 1e-6).sum())
+                assert result["nan_mismatch"] == int((np.isnan(crop(va, rect)) != np.isnan(crop(vb, rect))).sum())
+
+    # PNGs: what was written comes back, in color and in gray
+    png = os.path.join(root, "image.png")
+    for shape in ((9, 7, 3), (9, 7)):
+        image = rng.integers(0, 256, shape, np.uint8)
+        write_png(png, image)
+        assert np.array_equal(read_png(png), image)
+
+    # Previews: known values, then the ones mapped by code against the same pixels mapped one by one
+    def previewed(texels, kind, fmt):
+        preview(texels, {"depth": 1}, kind, fmt, png)
+        return read_png(png)
+
+    assert (previewed(np.full((1, 2, 2, 4), [1, 0.5, 0, 1], np.float16), "float", 10) == [255, 186, 0]).all()
+    for fmt in (10, 26):
+        texels, kind, _ = load_texels(os.path.join(root, f"a_{fmt}.bin"))
+        assert np.array_equal(previewed(texels, kind, fmt), previewed(decode(texels, kind), "float", 2)), fmt
+    texels, kind, _ = load_texels(os.path.join(root, "a_24.bin"))
+    assert np.array_equal(previewed(texels, kind, 24), (decode(texels, kind)[0, ..., :3] * 255 + 0.5).astype(np.uint8))
+
+
+def test_compression(root):
+    """Compressed files read the same, take less, keep their time, are left alone while young and tried again if they were in use"""
+    import _winapi
+    folder = os.path.join(root, "compressed")
+    os.makedirs(folder)
+    data = np.repeat(np.arange(50000, dtype=np.uint32), 4).tobytes()
+    paths = [os.path.join(folder, name) for name in ("old_p1_f1.bin", "young_p1_f2.bin", "image.png", "free_p1_f3.bin")]
+    for path in paths:
+        with open(path, "wb") as f:
+            f.write(data)
+    aged = time.time() - 3600
+    for path in (paths[0], *paths[2:]):
+        os.utime(path, (aged, aged))
+    report = os.path.join(folder, "report.json")
+    write_json(report, "old")
+    in_use = [_winapi.CreateFile(path, _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0) for path in (paths[0], report)]
+    compress_readbacks(folder)
+    _winapi.CloseHandle(in_use[0])
+    assert size_on_disk(paths[0]) == len(data)
+    compress_readbacks(folder)
+    threading.Timer(0.2, _winapi.CloseHandle, (in_use[1],)).start()
+    write_json(report, "new")  # Waits
+    with open(report) as f:
+        assert json.load(f) == "new"
+    sizes = [size_on_disk(path) for path in paths]
+    assert (sizes[0] < len(data)) == (sizes[3] < len(data)), sizes
+    if sizes[3] == len(data):
+        print("transparent compression isn't available on this volume: check skipped")
+    with open(paths[0], "rb") as f:
+        assert f.read() == data
+    assert sizes[1:3] == [len(data)] * 2 and abs(os.path.getmtime(paths[0]) - aged) < 2, sizes
+    on_disk = sizes[0] + sizes[1] + sizes[3]
+    assert prune_readbacks(folder, on_disk, 60) == (0, on_disk)  # The cap is about what they take on disk
+
+
 def self_test():
     """python Scripts/luma_mcp.py --self-test: the bridge-side math on synthetic R32_FLOAT readbacks, no game needed."""
     root = tempfile.mkdtemp(prefix="luma-mcp-selftest-")
@@ -1883,6 +2184,8 @@ def self_test():
     assert left == kept, left
     assert prune_readbacks(readbacks, 0, 86400) == (1, 300)  # The young one stays over the cap
 
+    test_pixels(root)
+    test_compression(root)
     test_ab_and_sweep(root)
     test_cancel()
     shutil.rmtree(root)
@@ -1926,7 +2229,7 @@ def main():
             requests.put(None)
 
     threading.Thread(target=read_requests, daemon=True).start()
-    prune_in_background()
+    maintain_readbacks()
     last_prune = time.monotonic()
     while (message := requests.get()) is not None:
         with lock:
@@ -1949,7 +2252,7 @@ def main():
         sys.stdout.buffer.write(json.dumps(response).encode() + b"\n")
         sys.stdout.buffer.flush()
         if message.get("method") == "tools/call" and time.monotonic() - last_prune > PRUNE_INTERVAL_S:
-            prune_in_background()
+            maintain_readbacks()
             last_prune = time.monotonic()
 
 

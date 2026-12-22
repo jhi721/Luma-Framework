@@ -13,6 +13,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -135,6 +136,33 @@ enum class D3D12DrawCommand : uint8_t
 };
 #endif
 
+// The values of up to "slots" binding slots. Only holds memory up to the last one written: a capture has thousands of entries, most bind a few slots.
+// Only "Write()" allocates, which happens while a capture records. It can move the other values: don't keep references across one.
+template <typename T, size_t slots>
+struct TraceSlots
+{
+   static_assert(!std::is_same_v<T, bool>); // "std::vector<bool>" has no "bool&"
+   std::vector<T> values;
+
+   T& Write(size_t slot)
+   {
+      ASSERT_ONCE(slot < slots);
+      if (slot >= values.size())
+      {
+         values.resize(slot + 1);
+      }
+      return values[slot];
+   }
+   const T& operator[](size_t slot) const
+   {
+      static const T empty = {};
+      return (slot < values.size() ? values[slot] : empty);
+   }
+   // The slots that hold memory
+   auto begin() const { return values.begin(); }
+   auto end() const { return values.end(); }
+};
+
 // A frame capture entry. D3D12 fills the D3D11 named render state, viewport and sampler fields with its own, alike numbered, values (see "D3D12Trace").
 struct TraceDrawCallData
 {
@@ -228,7 +256,7 @@ struct TraceDrawCallData
    static constexpr size_t cbs_size = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
 #endif
    bool cbs[cbs_size] = {};
-   std::string cb_hash[cbs_size] = {}; // Ptr hash (not content hash)
+   TraceSlots<std::string, cbs_size> cb_hash; // Ptr hash (not content hash)
    // D3D11.1 partial buffer binding offsets (0/0 means data not available or full-buffer bind via legacy API)
    UINT cb_first_constant[cbs_size] = {};
    UINT cb_num_constants[cbs_size] = {};
@@ -263,15 +291,15 @@ struct TraceDrawCallData
 #else
    static constexpr size_t srvs_size = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
 #endif
-   uint64_t srvs[srvs_size] = {};
-   DXGI_FORMAT srv_format[srvs_size] = {};                                   // The format of the view
-   DXGI_FORMAT sr_format[srvs_size] = {};                            // The format of the resource
-   uint4 sr_size[srvs_size] = {};                                            // 3th and 4th channels are Array, MS and Mips
-   uint3 srv_size[srvs_size] = {};
-   UINT srv_mip[srvs_size] = {};
-   std::string sr_type_name[srvs_size] = {};
-   std::string sr_hash[srvs_size] = {};                                          // Ptr hash (not content hash)
-   std::string sr_debug_name[srvs_size] = {}; // Debug name of the texture or the view
+   TraceSlots<uint64_t, srvs_size> srvs;
+   TraceSlots<DXGI_FORMAT, srvs_size> srv_format; // The format of the view
+   TraceSlots<DXGI_FORMAT, srvs_size> sr_format;  // The format of the resource
+   TraceSlots<uint4, srvs_size> sr_size;          // 3th and 4th channels are Array, MS and Mips
+   TraceSlots<uint3, srvs_size> srv_size;
+   TraceSlots<UINT, srvs_size> srv_mip;
+   TraceSlots<std::string, srvs_size> sr_type_name;
+   TraceSlots<std::string, srvs_size> sr_hash;       // Ptr hash (not content hash)
+   TraceSlots<std::string, srvs_size> sr_debug_name; // Debug name of the texture or the view
    bool sr_is_rt[srvs_size] = {};
    bool sr_is_ua[srvs_size] = {};
    // Unordered Access (Resource+Views)
@@ -280,15 +308,15 @@ struct TraceDrawCallData
 #else
    static constexpr size_t uavs_size = D3D11_1_UAV_SLOT_COUNT;
 #endif
-   uint64_t uavs[uavs_size] = {};
-   DXGI_FORMAT ua_format[uavs_size] = {};               // The format of the resource
-   DXGI_FORMAT uav_format[uavs_size] = {};     // The format of the view
-   uint4 ua_size[uavs_size] = {};                       // 3th and 4th channels are Array, MS and Mips
-   uint3 uav_size[uavs_size] = {};
-   UINT uav_mip[uavs_size] = {};
-   std::string ua_type_name[uavs_size] = {};
-   std::string ua_hash[uavs_size] = {};                    // Ptr hash (not content hash)
-   std::string ua_debug_name[uavs_size] = {}; // Debug name of the texture or the view
+   TraceSlots<uint64_t, uavs_size> uavs;
+   TraceSlots<DXGI_FORMAT, uavs_size> ua_format;  // The format of the resource
+   TraceSlots<DXGI_FORMAT, uavs_size> uav_format; // The format of the view
+   TraceSlots<uint4, uavs_size> ua_size;          // 3th and 4th channels are Array, MS and Mips
+   TraceSlots<uint3, uavs_size> uav_size;
+   TraceSlots<UINT, uavs_size> uav_mip;
+   TraceSlots<std::string, uavs_size> ua_type_name;
+   TraceSlots<std::string, uavs_size> ua_hash;       // Ptr hash (not content hash)
+   TraceSlots<std::string, uavs_size> ua_debug_name; // Debug name of the texture or the view
    bool ua_is_rt[uavs_size] = {};
    // Depth Stencil (Resource+View)
    DXGI_FORMAT ds_format = {}; // The format of the resource
@@ -315,7 +343,7 @@ struct TraceDrawCallData
    ShaderRegister sa_register[samplers_size] = {};
    // Only the comparison filters use it
    D3D11_COMPARISON_FUNC samplers_comparison_func[samplers_size] = {};
-   std::vector<uint32_t> cb_root_constants[cbs_size]; // The values of root constants (they have no "cb_hash")
+   TraceSlots<std::vector<uint32_t>, cbs_size> cb_root_constants; // The values of root constants (they have no "cb_hash")
    bool uses_descriptor_heap = false; // A shader indexes the SM 6.6 descriptor heaps: those resources aren't listed, their indices usually are in the constants
    // ExecuteIndirect() (with the command signature hooks, see "D3D12CommandSignatures"): the argument buffer range, the most commands and what each command sets,
    // in the signature's order. The root arguments name their root parameter's register: those bindings are each command's, not the ones the list shows.
@@ -353,7 +381,7 @@ struct TraceDrawCallData
    // what they wrote (the cleared view, else the whole resource or the destination subresource's mip and layer) and "copy_source" is
    // the resource a copy read
    D3D12State::ViewInfo rt_view[rtvs_size] = {};
-   D3D12State::ViewInfo ua_view[uavs_size] = {};
+   TraceSlots<D3D12State::ViewInfo, uavs_size> ua_view;
    D3D12State::ViewInfo ds_view = {};
    uint64_t cb_resource[cbs_size] = {};
    uint64_t copy_source = 0;
