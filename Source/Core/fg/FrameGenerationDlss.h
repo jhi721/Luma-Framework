@@ -370,6 +370,7 @@ namespace FrameGeneration
             preferences.numFeaturesToLoad = uint32_t(std::size(features));
             preferences.engineVersion = "1.0";
             preferences.projectId = "d8238c51-1f2f-438d-a309-38c16e33c716"; // Luma's (Source/Core/dlss/DLSS.cpp)
+            state.started_streamline = true;
             // Also ok if an earlier try stopped before the device, an error if it runs on another one
             if (const sl::Result result = init(preferences, sl::kSDKVersion); result != sl::Result::eOk)
             {

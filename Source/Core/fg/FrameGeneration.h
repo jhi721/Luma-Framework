@@ -220,11 +220,6 @@ namespace FrameGeneration
       {
          return E_NOTIMPL;
       }
-      // "IDXGIDevice::SetGPUThreadPriority()" of a D3D11 game's device
-      virtual int GetGameGpuPriority() const
-      {
-         return 0;
-      }
       // Before the swapchain is resized: waits for the GPU and releases everything that references its buffers
       virtual void ReleaseFrameResources() = 0;
       // Before the swapchain's last release: also gives up the vendor's own references to it, or the window couldn't get another one. The destructor releases what has to outlive the swapchain.
@@ -299,8 +294,27 @@ namespace FrameGeneration
       std::unique_ptr<Generator> generator; // Of "swapchain", null while that is a plain DXGI one
       const char* failure = nullptr;        // Why "make_generator"'s last one couldn't start (a literal, for the UI), null if it did
       Swapchain* swapchain = nullptr;       // Borrowed: ReShade's wrapper holds the reference
+      bool started_streamline = false;      // For as long as the process lives, see "KeepTimerResolution()"
    };
    inline State state;
+
+   // Each frame. Some time after DLSS went, Streamline gives up the precise system timer for the whole process: a 1 ms sleep then took 15 ms, so XeSS showed its frames in pairs
+   // at 64 rendered FPS, and the game's own sleeps are as long. A process has a single request, so one made before that would go with it.
+   inline void KeepTimerResolution()
+   {
+      if (!state.started_streamline)
+      {
+         return;
+      }
+      using NtSetTimerResolution = LONG(NTAPI*)(ULONG resolution, BOOLEAN set, ULONG * current);
+      static const auto set_timer_resolution = reinterpret_cast<NtSetTimerResolution>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetTimerResolution"));
+      constexpr ULONG FINEST_RESOLUTION = 5000; // 0.5 ms, in 100 ns, so it can't replace a finer request
+      ULONG current = 0;
+      if (set_timer_resolution)
+      {
+         set_timer_resolution(FINEST_RESOLUTION, TRUE, &current);
+      }
+   }
 
    // What ReShade wraps instead of the vendor's proxy or the DXGI swapchain, one of which is below it. DXGI allows a window one swapchain, so another generator needs the last
    // one's destroyed first: "ResizeBuffers()" does both, as nothing holds the old buffers there.
@@ -445,6 +459,7 @@ namespace FrameGeneration
       }
       HRESULT STDMETHODCALLTYPE Present(UINT sync_interval, UINT flags) override
       {
+         KeepTimerResolution();
          if (state.generator && state.generator->GetPresentTarget() && (flags & DXGI_PRESENT_TEST) == 0)
          {
             return state.generator->PresentTarget(sync_interval, flags);
@@ -522,6 +537,7 @@ namespace FrameGeneration
       }
       HRESULT STDMETHODCALLTYPE Present1(UINT sync_interval, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) override
       {
+         KeepTimerResolution();
          if (state.generator && state.generator->GetPresentTarget() && (flags & DXGI_PRESENT_TEST) == 0)
          {
             return state.generator->PresentTarget(sync_interval, flags); // Flip model swapchains ignore the dirty rectangles' contents: whole frames are shown

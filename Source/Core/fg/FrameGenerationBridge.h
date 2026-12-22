@@ -249,13 +249,6 @@ namespace FrameGeneration
          return present_result;
       }
 
-      // The game only leaves the GPU to others between its command lists: at a normal priority the shown frames came late with the GPU at its limit
-      int GetGameGpuPriority() const override
-      {
-         constexpr int LOWEST_PRIORITY = -7;
-         return LOWEST_PRIORITY;
-      }
-
       void ReleaseFrameResources() override
       {
          StopHelper();

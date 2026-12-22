@@ -436,9 +436,11 @@ namespace FrameGeneration
          scene.reset();
       }
 
+      // The game only leaves the GPU to others between its command lists: at a normal priority, every other shown frame came up to 3 ms late behind the game's next one
       void UpdateGpuPriority()
       {
-         const int priority = (state.generator ? state.generator->GetGameGpuPriority() : 0);
+         constexpr int LOWEST_PRIORITY = -7;
+         const int priority = (state.generator ? LOWEST_PRIORITY : 0);
          Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
          if (priority != gpu_priority && SUCCEEDED(device.As(&dxgi_device)) && SUCCEEDED(dxgi_device->SetGPUThreadPriority(priority)))
          {
