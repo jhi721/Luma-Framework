@@ -35,8 +35,9 @@
 // COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-// Quality levels: 0 Low: 3x3 box, closest depth of the cross, bilinear history. 1 Medium: + 5-tap bicubic history,
-// closest depth of the full 3x3, reactive mask, depth clip against the previous frame's depth. 2 High: + 2x2 history.
+// Quality levels. 0 is Low: a 3x3 box, the closest depth of the cross and a bilinear history. 1 is Medium, which adds
+// the 5-tap bicubic history, the closest depth of the full 3x3, the reactive mask, the depth clip against the previous
+// frame's depth and the history resurrection. 2 is High, which adds the 2x2 history.
 #ifndef TAA_QUALITY
 #define TAA_QUALITY 2
 #endif
@@ -52,18 +53,17 @@
 #ifndef TAA_RESAMPLING_BLUR_TOLERANCE
 #define TAA_RESAMPLING_BLUR_TOLERANCE 0.4
 #endif
-// Depth clip from Medium quality: a disocclusion is where this frame's closest 3x3 depth is
-// farther than the previous frame's farthest 3x3 depth at the reprojected pixel (see "PreviousLock"). The
-// closest against the farthest is blind to a near feature that the jitter hits on some frames only, which never fills a
-// whole 3x3, at the cost of the outermost pixel of a disoccluded band. The two depths are a frame apart, so a surface
-// that recedes (a camera moving back) separates too: the history is kept as (tolerance * depth / separation) to the
-// power "TAA_PREVIOUS_DEPTH_POWER", with a tolerance above any plausible recession per frame.
-// A surface whose pixel doesn't move can't recede, so there the tolerance goes down to
-// "TAA_PREVIOUS_DEPTH_STATIC_TOLERANCE" (above the stored depth's steps of 2^-7), back to the full one at
-// "TAA_PREVIOUS_DEPTH_STATIC_SPEED" pixels per frame: under a still camera an object that leaves a surface less than 15%
-// of its depth behind it (a character by a wall) kept its history there, and where the neighborhood box contained its
-// color, that faded over the whole history window (lab: twice the frames to recover). The moving edge rule and the
-// resurrection layer ("TAA_BORROWED_MOTION", "TAA_RESURRECT") take that tolerance as their "same surface" test too.
+// Depth clip, from Medium quality: a disocclusion is where this frame's closest 3x3 depth is farther than the previous
+// frame's farthest 3x3 depth at the reprojected pixel (see "PreviousLock"). Comparing the closest against the farthest
+// ignores a near feature that the jitter hits on some frames only, as it never fills a whole 3x3, but it misses the
+// outermost pixel of a disoccluded band. The two depths are a frame apart, so a surface that recedes (a camera moving
+// back) separates too: the history is scaled by (tolerance * depth / separation) to the power
+// "TAA_PREVIOUS_DEPTH_POWER", with a tolerance above any plausible recession per frame.
+// A surface can't recede in a pixel that doesn't move, so there the tolerance is "TAA_PREVIOUS_DEPTH_STATIC_TOLERANCE"
+// (above the stored depth's steps of 2^-7), back to the full one at "TAA_PREVIOUS_DEPTH_STATIC_SPEED" pixels per frame.
+// With the full one, an object that uncovered a surface less than 15% of its depth behind it (a character by a wall)
+// left its history there, which took twice the frames to fade where the neighborhood box contained its color.
+// "TAA_BORROWED_MOTION" and "TAA_RESURRECT" use the static tolerance as their "same surface" test too.
 #ifndef TAA_PREVIOUS_DEPTH_CLIP
 #define TAA_PREVIOUS_DEPTH_CLIP (TAA_QUALITY >= 1)
 #endif
@@ -79,43 +79,42 @@
 #ifndef TAA_PREVIOUS_DEPTH_POWER
 #define TAA_PREVIOUS_DEPTH_POWER 3.0
 #endif
-// A pixel next to a nearer surface takes that surface's motion (the closest depth's), so its history is the one that
-// travels along the surface's edge. Once the surface has moved on, that history shows another place of the background,
-// yet the depth clip keeps it: the previous frame's 3x3 already held the background (its farthest depth). It stayed
-// inside the box at full weight and faded over the whole history window. The same goes for a pixel the surface's own
-// edge covered: its history is the surface's, and its previous 3x3 held the background too. So a pixel records
-// whether its 3x3 held a moving edge (the lock texture's top bit, the depth's sign): its motion differed from its own
-// by more than TAA_BORROWED_MOTION pixels, or it moved faster than that with a depth step in the 3x3. Its history is
-// rejected on the first frame the nearer side has left the 3x3 (the closest depth has reached the previous farthest
-// one; a camera that stops leaves the edge where it was). Below that speed the history is off by less than the jitter,
-// and a sub-pixel wire that the jitter hits on some frames only would reject the pixels around it every other frame.
-// Only on static pixels, fading out by TAA_BORROWED_STATIC_SPEED pixels per frame: in motion the resampling cap
-// replaces the history within a few frames anyway, and a restart costs more than it gains there (lab: pans with
-// parallax). 0 disables it.
-// Lab: the background behind an object at 1 pixel per frame was still unconverged 16-31 frames after it passed, and
-// converges within 8-15 with this.
+// Moving edge rejection. A pixel next to a nearer surface takes that surface's motion (the closest depth's), so its
+// history travels along the surface's edge. Once the surface has moved on, that history shows another place of the
+// background, or the surface itself where its edge covered the pixel. The depth clip keeps it, as the previous frame's
+// 3x3 already held the background, and inside the box it fades over the whole history window.
+// So a pixel records in the lock texture's top bit whether its 3x3 held a moving edge: the closest depth's motion
+// differed from its own by more than "TAA_BORROWED_MOTION" pixels, or it moved faster than that with a depth step in
+// the 3x3. Its history is rejected on the first frame the nearer side has left the 3x3 (the closest depth has reached
+// the previous farthest one), so a camera that stops rejects nothing. Below that speed the history is off by less than
+// the jitter, and a sub-pixel wire that the jitter hits on some frames only would reject the pixels around it every
+// other frame.
+// This is for static pixels only and fades out by "TAA_BORROWED_STATIC_SPEED" pixels per frame. In motion the
+// resampling cap replaces the history within a few frames anyway, and a restart costs more than it gains.
+// In our tests the background behind an object at 1 pixel per frame was still unconverged 16-31 frames after it passed,
+// and converges within 8-15 with this. 0 disables it.
 #ifndef TAA_BORROWED_MOTION
 #define TAA_BORROWED_MOTION 0.5
 #endif
 #ifndef TAA_BORROWED_STATIC_SPEED
 #define TAA_BORROWED_STATIC_SPEED 1.0
 #endif
-// History resurrection (the idea of Unreal's TSR): a rejected history restarts from one noisy sample, although the
-// surface behind an object was resolved before the object covered it. A layer keeps, per pixel, the last color it
-// resolved while still and accumulated ("Resurrection": the color as 3 halves and the 3x3's closest linear depth as bits
-// 16-30 of its float, 0 without one). Still pixels only, so nothing is reprojected: a pixel writes its entry in place
-// every TAA_RESURRECT_PERIOD frames (thread groups take turns), once it holds TAA_RESURRECT_MIN_FRAMES frames of
-// history outside the reactive mask, and a moving one clears it there unless something nearer than the entry covers
-// it (the object passing by).
+// History resurrection (an idea of Unreal Engine's TSR): a rejected history restarts from one noisy sample, although
+// the surface behind an object was resolved before the object covered it. "Resurrection" keeps, per pixel, the last
+// color it resolved while still, and its depth.
+// Only pixels that are still, outside the reactive mask and with "TAA_RESURRECT_MIN_FRAMES" frames of history write
+// their entry, so nothing is reprojected. They do it in place every "TAA_RESURRECT_PERIOD" frames (thread groups take
+// turns). A moving pixel clears its entry on its turn, unless something nearer covers it (the object passing by).
 // Where a still pixel's history is rejected and the entry's depth is the 3x3's closest again, the entry replaces the
-// history, worth TAA_RESURRECT_FRAMES frames. An entry that went stale (a light that changed behind the object) is one
-// the neighborhood box clips: it is trusted less by the share of its level that is clipped, none past
-// TAA_RESURRECT_CLIP_TOLERANCE (lab: without this a flashing surface behind the object recovered slower than with no
-// layer).
-// Not when upscaling (not measured there). Core makes the layer for the same levels ("LumaTAA::HasResurrection").
-// Lab: the pixels an object just uncovered shake half as much from frame to frame, and are closer to the reference.
-// The turns are the layer's GPU cost (its read is free): a period of 8 measured the same quality at twice the cost, 32
-// less of the gain.
+// history, worth "TAA_RESURRECT_FRAMES" frames. The neighborhood box clips an entry that went stale (a light that
+// changed behind the object), so it is trusted less by the share of its level that is clipped, and not at all past
+// "TAA_RESURRECT_CLIP_TOLERANCE". Without this, a flashing surface behind the object recovered slower than with no
+// layer.
+// In our tests the pixels an object just uncovered shake half as much from frame to frame, and are closer to the
+// reference. The writes are the whole GPU cost: a period of 8 gave the same quality at twice the cost, and 32 gained
+// less.
+// It's off when upscaling, as we haven't measured it there. Core makes the layer for the same levels
+// ("LumaTAA::HasResurrection").
 #ifndef TAA_RESURRECT
 #define TAA_RESURRECT (TAA_PREVIOUS_DEPTH_CLIP && !TAA_UPSCALE)
 #endif
@@ -134,23 +133,24 @@
 #ifndef TAA_RESURRECT_CLIP_TOLERANCE
 #define TAA_RESURRECT_CLIP_TOLERANCE 0.25
 #endif
-// Thin feature lock: the neighborhood box is built from the current frame only, so a sub-pixel feature that this frame's
-// jitter missed (a highlight, a wire) is clipped out of the history: it twinkles and loses energy. A pixel is a thin
-// feature (AMD FSR 2's test, on relative luminance) where every neighbor that isn't within TAA_LOCK_SIMILAR times its
-// luminance is TAA_LOCK_RATIO times darker (a bright feature) or brighter (a dark one), and no 2x2 block around it is all
-// similar (a line passes, a surface's edge doesn't). It locks for TAA_LOCK_FRAMES frames (the jitter period: a feature
-// hit once per cycle stays locked; 15 at most), reprojected with the history, and keeps the level its pixel resolved to
-// on that hit as a ratio to the surround (the darkest neighbor that isn't similar for a bright feature, the brightest
-// for a dark one). On the frames whose sample misses the feature, that sample is the surround, and the box is extended
-// on the feature's side (up for a bright one, down for a dark one) as far as the ratio times it: the history a hit left
-// passes, a change on the other side still clips it, and a light that dims the feature with its surround takes the
-// locked history down with it (lab: with the feature's relative luminance instead, a flashing text panel kept its lit
-// glyphs for the lock's 8 frames). Past TAA_LOCK_MAX_SURROUND_RATIO the surround is near black and its samples are
-// noise: the level is kept as a relative luminance. The test and the level are ratios, so they don't depend on the
-// input's units or exposure. Only on nearly static pixels (under TAA_LOCK_MAX_SPEED pixels per frame, both to create
-// and to use a lock): a moving feature uncovers background whose reprojection lands on its old lock, and unclipped
-// history would trail behind it. A pixel that moves that fast ends its lock at once.
-// Lab: without it static specular aliasing scored 2x worse and static railings and HDR glints worse at every level.
+// Thin feature lock: the neighborhood box is built from the current frame only, so a sub-pixel feature (a highlight, a
+// wire) that this frame's jitter missed is clipped out of the history, twinkles and loses energy.
+// A pixel is a thin feature (AMD FSR 2's test, on relative luminance) where every neighbor that isn't within
+// "TAA_LOCK_SIMILAR" times its luminance is "TAA_LOCK_RATIO" times darker (a bright feature) or brighter (a dark one),
+// and no 2x2 block around it is all similar (a line passes, a surface's edge doesn't).
+// The lock lasts "TAA_LOCK_FRAMES" frames (the jitter period, so a feature hit once per cycle stays locked; 15 at most)
+// and is reprojected with the history. It keeps the level its pixel resolved to on the hit, as a ratio to the surround:
+// the darkest neighbor that isn't similar for a bright feature, the brightest for a dark one.
+// On frames whose sample misses the feature, that sample is the surround, and the box is extended on the feature's side
+// as far as the ratio times it. The history a hit left passes, a change on the other side still clips it, and a light
+// that dims the feature with its surround takes the locked history down too. With the feature's relative luminance
+// instead, a flashing text panel kept its lit glyphs for the lock's 8 frames.
+// Past "TAA_LOCK_MAX_SURROUND_RATIO" the surround is near black and its samples are noise, so the level is kept as a
+// relative luminance. Otherwise the test and the level are ratios, and don't depend on the input's units or exposure.
+// Only pixels under "TAA_LOCK_MAX_SPEED" pixels per frame create, use or keep a lock: a moving feature uncovers
+// background whose reprojection lands on its old lock, and unclipped history would trail behind it.
+// In our tests, without the lock static specular aliasing scored 2x worse, and static railings and HDR glints were
+// worse at every level.
 #ifndef TAA_LOCK
 #define TAA_LOCK 1
 #endif
@@ -201,8 +201,9 @@
 //   as the box splat on average, and clamped to the neighborhood box (deringing);
 // - static pixels keep a history cap per output pixel instead of per sample, returning to the per sample cap at
 //   "TAA_UPSCALE_STATIC_SPEED" output pixels per frame.
-// Lab: 2x and 3x better box and FLIP scores on the training and validation scenes, 1-2% worse on stress; at 1.5x the box
-// score got worse (more flicker), so it's left out there. Low quality keeps the box splat (worse FLIP there).
+// In our tests this scored better at 2x and 3x on the training and validation scenes (box reference and FLIP) and 1-2%
+// worse on the stress ones. At 1.5x the box score got worse (more flicker), so it's left out there. Low quality keeps
+// the box splat, as its FLIP got worse.
 #ifndef TAA_UPSCALE_SPARSE
 #define TAA_UPSCALE_SPARSE (TAA_QUALITY >= 1)
 #endif
@@ -236,8 +237,8 @@
 #ifndef TAA_HISTORY_SHARPNESS
 #define TAA_HISTORY_SHARPNESS 0.5
 #endif
-// The 2x history's resampling blur tolerance, in history texels. This is the lab optimum, the render resolution history
-// uses "TAA_RESAMPLING_BLUR_TOLERANCE".
+// The 2x history's resampling blur tolerance, in history texels, set to the best value in our tests. The render
+// resolution history uses "TAA_RESAMPLING_BLUR_TOLERANCE".
 #ifndef TAA_HISTORY_2X_BLUR_TOLERANCE
 #define TAA_HISTORY_2X_BLUR_TOLERANCE 0.2
 #endif
@@ -281,9 +282,10 @@
 #ifndef TAA_HISTORY_2X_DEFERRED_SAMPLES
 #define TAA_HISTORY_2X_DEFERRED_SAMPLES 0.25
 #endif
-// Reactive mask input (AMD FSR 2 semantics, t7), drawn for example by a game's alpha blended particles. Where it is set,
-// the history weight cap is scaled by 1 - mask (with the mask capped at "TAA_REACTIVE_MAX"). It's only read when "TAA_FLAG_REACTIVE_MASK" says one is bound: loads from an unbound slot
-// return 0 but aren't free (~0.15-0.2 ms at 4K on an RTX 4080 SUPER, against ~0.02 ms for a bound mask).
+// Reactive mask input (AMD FSR 2 semantics, t7), drawn for example by a game's alpha blended particles. Where it is
+// set, the history weight cap is scaled by 1 - mask (with the mask capped at "TAA_REACTIVE_MAX"). It's only read when
+// "TAA_FLAG_REACTIVE_MASK" says one is bound: loads from an unbound slot return 0 but aren't free (~0.15-0.2 ms at 4K
+// on an RTX 4080 SUPER, against ~0.02 ms for a bound mask).
 #ifndef TAA_REACTIVE
 #define TAA_REACTIVE (TAA_QUALITY >= 1)
 #endif
@@ -320,18 +322,20 @@ Texture2D<float3> SourceColor : register(t0);
 Texture2D<float> DeviceDepth : register(t1);
 Texture2D<float2> MotionVectors : register(t2);
 Texture2D<float4> History : register(t3);
-// Alternating like the history, R32_UINT from Medium quality (R16_UINT at Low): the thin feature lock frames left in
-// bits 0-3, whether the feature is a dark one in bit 4, whether its level is a relative luminance (otherwise a ratio
-// to the surround) in bit 5 and the level in bits 6-15 (16 steps per stop, see "TAA_LOCK"), the 3x3's farthest linear
-// depth as bits 16-30 of its float (see "TAA_PREVIOUS_DEPTH_CLIP") and whether the 3x3 held a moving edge in bit 31
-// (see "TAA_BORROWED_MOTION")
+// The lock texture, alternating like the history: R32_UINT from Medium quality, R16_UINT at Low.
+// - bits 0-3: the thin feature lock frames left (see "TAA_LOCK")
+// - bit 4: whether the feature is a dark one
+// - bit 5: whether its level is a relative luminance, otherwise it's a ratio to the surround
+// - bits 6-15: the level, in 16 steps per stop
+// - bits 16-30: the same bits of the 3x3's farthest linear depth as a float (see "TAA_PREVIOUS_DEPTH_CLIP")
+// - bit 31: whether the 3x3 held a moving edge (see "TAA_BORROWED_MOTION")
 Texture2D<uint> PreviousLock : register(t5);
 #define TAA_LOCK_FRAMES_MASK  0xFu
 #define TAA_LOCK_DARK_BIT     (1u << 4)
 #define TAA_LOCK_ABSOLUTE_BIT (1u << 5)
 #define TAA_LOCK_LEVEL_SHIFT  6
 // The top bits of a linear depth's float, as the lock texture and the resurrection layer keep one: relative steps of
-// 2^-7, below "TAA_PREVIOUS_DEPTH_STATIC_TOLERANCE". Its sign bit is free
+// 2^-7, below "TAA_PREVIOUS_DEPTH_STATIC_TOLERANCE". Its sign bit is free.
 #define TAA_DEPTH_BITS      0x7FFF0000u
 #define TAA_MOVING_EDGE_BIT (1u << 31)
 // Optional reactive mask (AMD FSR 2's): 1 where the color has no matching motion vectors (particles, VFX). See
@@ -341,7 +345,8 @@ Texture2D<float> ReactiveMask : register(t7);
 RWTexture2D<float4> OutputHistory : register(u0);
 RWTexture2D<float4> OutputColor : register(u1);
 #if TAA_RESURRECT
-// One entry per pixel in rows, read and written in place (see "TAA_RESURRECT")
+// One entry per pixel in rows, read and written in place (see "TAA_RESURRECT"): the color as 3 halves, then the 3x3's
+// closest linear depth as bits 16-30 of its float (0 without an entry).
 RWStructuredBuffer<uint2> Resurrection : register(u2);
 #endif
 RWTexture2D<uint> OutputLock : register(u3);
@@ -352,11 +357,10 @@ float LinearizeDepth(float device_depth)
 {
    const float near = DepthNearFar.x;
    const float far = DepthNearFar.y;
-   if (Flags & TAA_FLAG_INVERTED_DEPTH)
-   {
-      return near * far / (near + device_depth * (far - near));
-   }
-   return near * far / (far - device_depth * (far - near));
+   const bool inverted_depth = (Flags & TAA_FLAG_INVERTED_DEPTH) != 0;
+   const float base = (inverted_depth ? near : far);
+   const float slope = (inverted_depth ? (far - near) : (near - far));
+   return near * far / (base + device_depth * slope);
 }
 
 // The 4 bilinear taps around "position" (pixels, texel centers at integer + 0.5): the top left texel and the
@@ -437,21 +441,27 @@ float4 SampleHistory(float2 position, float2 inv_resolution)
 #endif
 }
 
-// The game's color, its luminance and the resolved history as finite RGBA16F values, per component: NaN and infinities
-// become 0 (as UE's MakeFinite and HDRP's NaN killer; an infinity clamped to FLT16_MAX would leave a firefly that decays
-// over ~100 frames), finite values beyond the half range are clamped to it. Negative values are kept.
+// Makes the game's color and the resolved history finite RGBA16F values, per component. NaN and infinities become 0, as
+// in UE's "MakeFinite" and HDRP's NaN killer (an infinity clamped to FLT16_MAX would leave a firefly that decays over
+// ~100 frames). Finite values beyond the half range are clamped to it, negative ones are kept.
 // The history would keep a NaN or an infinity forever (a lerp with a history weight of 0 still returns NaN, and an
-// infinity times the bicubic's negative lobes becomes NaN), and its filtered reads spread it a pixel further every frame.
-// "abs(x) <= FLT_MAX" is an ordered comparison: false for NaN, so fxc can't fold it as it does a bare "x == x". It avoids
-// clamp(), as D3D min/max return the non-NaN operand (NaN would become -FLT16_MAX). For computed values and texture loads:
-// a raw constant buffer read would need IsNaN_Strict (see Shaders/AGENTS.md).
+// infinity times the bicubic's negative lobes becomes NaN), and its filtered reads spread it a pixel further every
+// frame.
+// "abs(x) <= FLT_MAX" is an ordered comparison, false for NaN, so fxc can't fold it as it does a bare "x == x". We
+// avoid clamp(), as D3D min/max return the non-NaN operand (NaN would become -FLT16_MAX). This is for computed values
+// and texture loads, a raw constant buffer read would need "IsNaN_Strict".
 float ToHalfRange(float value)
 {
    return ((abs(value) <= FLT16_MAX) ? value : ((abs(value) <= FLT_MAX) ? (sign(value) * FLT16_MAX) : 0.0));
 }
 float3 ToHalfRange(float3 color)
 {
-   return select(abs(color) <= FLT16_MAX, color, select(abs(color) <= FLT_MAX, sign(color) * FLT16_MAX, 0.0));
+   // One test of the whole color and the guard behind a branch: faster than its select per channel
+   [branch] if (!all(abs(color) <= FLT16_MAX))
+   {
+      color = select(abs(color) <= FLT16_MAX, color, select(abs(color) <= FLT_MAX, sign(color) * FLT16_MAX, 0.0));
+   }
+   return color;
 }
 
 // Moves "history" along the segment towards "target" until it is inside the box (Playdead "clip_aabb").
@@ -463,52 +473,6 @@ float3 ClipToBox(float3 history, float3 target, float3 box_min, float3 box_max)
    return target + delta * min3(scale);
 }
 
-// The pixel of the 3x3 neighborhood (only its cross with "cross_only") with the closest device depth, that depth, and the
-// farthest device depth
-void FindClosestDepth(int2 pixel, int2 max_pixel, bool inverted_depth, bool cross_only, out float closest_depth,
-                      out int2 closest_pixel, out float farthest_depth)
-{
-   closest_depth = (inverted_depth ? 0.0 : 1.0);
-   closest_pixel = pixel;
-   farthest_depth = (inverted_depth ? 1.0 : 0.0);
-   // Four 2x2 gathers (the 4x4 texels around the 3x3) instead of 9 loads: one texture instruction per 4 texels. Quad q's top
-   // left texel is at offset -1 + 2 * (q & 1, q >> 1); clamp addressing returns the same edge texels as the clamped loads
-   // at the texture edge (the render edge on the top and left, even with a larger depth texture under render scale).
-   // On a render sub-rect's right and bottom edge the gather reads texel max_pixel + 1, outside the render area.
-   // The cross doesn't reach the bottom right quad.
-   float depth_width, depth_height;
-   DeviceDepth.GetDimensions(depth_width, depth_height);
-   const float2 inv_depth_size = 1.0 / float2(depth_width, depth_height);
-   float4 quads[4];
-   [unroll] for (int quad = 0; quad < 4; quad++)
-   {
-      quads[quad] = ((cross_only && quad == 3) ? 0.0 : DeviceDepth.GatherRed(LinearClampSampler, (pixel + int2(quad & 1, quad >> 1) * 2) * inv_depth_size));
-   }
-   [unroll] for (int y = -1; y <= 1; y++)
-   {
-      [unroll] for (int x = -1; x <= 1; x++)
-      {
-         if (cross_only && x != 0 && y != 0)
-         {
-            continue;
-         }
-         const int2 sample_pixel = clamp(pixel + int2(x, y), 0, max_pixel);
-         // Gather order: x bottom left, y bottom right, z top right, w top left
-         const int2 offset = int2(x, y) + 1;
-         const int2 in_quad = offset & 1;
-         const float4 texels = quads[(offset.x >> 1) + (offset.y >> 1) * 2];
-         const float depth = (in_quad.y ? (in_quad.x ? texels.y : texels.x) : (in_quad.x ? texels.z : texels.w));
-         const bool closer = (inverted_depth ? (depth > closest_depth) : (depth < closest_depth));
-         if (closer)
-         {
-            closest_depth = depth;
-            closest_pixel = sample_pixel;
-         }
-         farthest_depth = (inverted_depth ? min(farthest_depth, depth) : max(farthest_depth, depth));
-      }
-   }
-}
-
 // Threads per group side (Core dispatches ceil(size / 8) groups per axis, see "LumaTAA.hpp")
 #define TAA_GROUP_SIZE 8
 
@@ -518,9 +482,6 @@ void FindClosestDepth(int2 pixel, int2 max_pixel, bool inverted_depth, bool cros
 // no faster: it takes L1 cache away (groupshared memory and L1 share the same storage).
 #define HISTORY_TILE 20
 groupshared float4 history_tile[HISTORY_TILE * HISTORY_TILE];
-// This frame's colors of the group's pixels and their 3x3 neighborhoods
-#define COLOR_TILE (TAA_GROUP_SIZE + 2)
-groupshared float3 color_tile[COLOR_TILE * COLOR_TILE];
 
 // A 2x history texel, clamped to the texture: from the group's tile when the pixel's whole block is in it. A branch per
 // texel ran faster on D3D11 than one branch around two copies of the block (fewer registers).
@@ -538,16 +499,100 @@ float4 LoadHistory2x(bool from_tile, int2 texel, int2 tile_origin, int2 max_texe
    }
    return value;
 }
-#elif TAA_UPSCALE
-// This frame's colors of the group's render pixels and their 3x3 neighborhoods: a group's 8x8 output pixels fall in at most 8
-// render pixels per axis (9 with the rounding of their positions at a scale of ~1)
+#endif
+
+// This frame's colors, with their relative luminance, of the group's pixels and their 3x3 neighborhoods
+#if TAA_UPSCALE
+// A group's 8x8 output pixels fall in at most 8 render pixels per axis (9 with the rounding of their positions at a
+// scale of ~1)
 #define COLOR_TILE (TAA_GROUP_SIZE + 3)
-groupshared float3 color_tile[COLOR_TILE * COLOR_TILE];
+#else
+#define COLOR_TILE (TAA_GROUP_SIZE + 2)
+groupshared float depth_tile[COLOR_TILE * COLOR_TILE];
+#endif
+groupshared float4 color_tile[COLOR_TILE * COLOR_TILE];
+
+// The pixel of the 3x3 neighborhood (only its cross with "cross_only") with the closest device depth, that depth, and the
+// farthest device depth: from the group's "depth_tile" around "tile_center", or gathered when upscaling
+void FindClosestDepth(int2 pixel, int tile_center, int2 max_pixel, bool inverted_depth, bool cross_only, out float closest_depth,
+                      out int2 closest_pixel, out float farthest_depth)
+{
+   closest_depth = (inverted_depth ? 0.0 : 1.0);
+   farthest_depth = (inverted_depth ? 1.0 : 0.0);
+   int2 closest_offset = 0;
+#if TAA_UPSCALE
+   // Four 2x2 gathers (the 4x4 texels around the 3x3) instead of 9 loads: one texture instruction per 4 texels. Quad q's top
+   // left texel is at offset -1 + 2 * (q & 1, q >> 1); clamp addressing returns the same edge texels as the clamped loads
+   // at the texture edge (the render edge on the top and left, even with a larger depth texture under render scale).
+   // On a render sub-rect's right and bottom edge the gather reads texel max_pixel + 1, outside the render area.
+   // The cross doesn't reach the bottom right quad.
+   float depth_width, depth_height;
+   DeviceDepth.GetDimensions(depth_width, depth_height);
+   const float2 inv_depth_size = 1.0 / float2(depth_width, depth_height);
+   float4 quads[4];
+   [unroll] for (int quad = 0; quad < 4; quad++)
+   {
+      quads[quad] = ((cross_only && quad == 3) ? 0.0 : DeviceDepth.GatherRed(LinearClampSampler, (pixel + int2(quad & 1, quad >> 1) * 2) * inv_depth_size));
+   }
+#endif
+   [unroll] for (int y = -1; y <= 1; y++)
+   {
+      [unroll] for (int x = -1; x <= 1; x++)
+      {
+         if (cross_only && x != 0 && y != 0)
+         {
+            continue;
+         }
+#if TAA_UPSCALE
+         // Gather order: x bottom left, y bottom right, z top right, w top left
+         const int2 offset = int2(x, y) + 1;
+         const int2 in_quad = offset & 1;
+         const float4 texels = quads[(offset.x >> 1) + (offset.y >> 1) * 2];
+         const float depth = (in_quad.y ? (in_quad.x ? texels.y : texels.x) : (in_quad.x ? texels.z : texels.w));
+#else
+         const float depth = depth_tile[tile_center + y * COLOR_TILE + x];
+#endif
+         if (inverted_depth ? (depth > closest_depth) : (depth < closest_depth))
+         {
+            closest_depth = depth;
+            closest_offset = int2(x, y);
+         }
+         farthest_depth = (inverted_depth ? min(farthest_depth, depth) : max(farthest_depth, depth));
+      }
+   }
+   closest_pixel = clamp(pixel + closest_offset, 0, max_pixel);
+}
+
+#if !TAA_UPSCALE && !TAA_HISTORY_2X
+// Groups are resolved in columns this many groups wide, top to bottom, rather than in full rows: past 1080p a row of the
+// screen moves more bytes than the GPU's L2 keeps until the next row reads the same texels again (NVIDIA's "Optimizing
+// Compute Shaders for L2 Locality using Thread-Group ID Swizzling"). Not at High: up to 45% slower there, about 10% of it
+// from the pixel no longer being the thread's id.
+#define TAA_GROUP_COLUMN 16.0
+#ifndef TAA_GROUP_COLUMN_MIN_PIXELS
+#define TAA_GROUP_COLUMN_MIN_PIXELS (1920.0 * 1080.0)
+#endif
+int2 OrderGroup(uint2 group_id)
+{
+   int2 group = group_id;
+   [branch] if (RenderResolution.x * RenderResolution.y > TAA_GROUP_COLUMN_MIN_PIXELS)
+   {
+      // The + 0.5 keeps each floor right whichever way the division rounds
+      const float2 grid = ceil(RenderResolution / TAA_GROUP_SIZE);
+      const float index = group_id.y * grid.x + group_id.x;
+      const float column = floor((index + 0.5) / (TAA_GROUP_COLUMN * grid.y));
+      const float column_index = index - column * TAA_GROUP_COLUMN * grid.y;
+      const float column_width = min(TAA_GROUP_COLUMN, grid.x - column * TAA_GROUP_COLUMN); // The last one may be narrower
+      const float row = floor((column_index + 0.5) / column_width);
+      group = int2(column * TAA_GROUP_COLUMN + column_index - row * column_width, row);
+   }
+   return group;
+}
 #endif
 
 // clang-format off
 [numthreads(TAA_GROUP_SIZE, TAA_GROUP_SIZE, 1)]
-void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, uint group_index : SV_GroupIndex)
+void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, uint3 group_thread_id : SV_GroupThreadID, uint group_index : SV_GroupIndex)
 // clang-format on
 {
 #if TAA_UPSCALE
@@ -559,14 +604,15 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
    const float2 sample_center = (output_pixel + 0.5) / render_scale;
    const int2 pixel = min(int2(sample_center), int2(RenderResolution) - 1);
 #elif TAA_HISTORY_2X
-   // The group shares its history texels, so every thread reaches the barrier. A thread past the edge goes on with its
-   // own pixel: its loads are clamped or read zeros, and its stores are out of bounds, so they are dropped. (Resolving
-   // the edge pixel again, it would race with that pixel's thread on the resurrection entry, read and written in place.)
+   // The group shares its tiles, so every thread reaches the barrier. A thread past the edge goes on with its own
+   // pixel: its loads are clamped or read zeros, and its stores are dropped or skipped. If it resolved the edge pixel
+   // again, it would race with that pixel's thread on the resurrection entry, read and written in place.
+   const int2 group = group_id.xy;
    const int2 pixel = dispatch_thread_id.xy;
 #else
-   const int2 pixel = dispatch_thread_id.xy;
-   if (any(pixel >= int2(RenderResolution)))
-      return;
+   // A thread past the edge returns after the barrier
+   const int2 group = OrderGroup(group_id.xy);
+   const int2 pixel = group * TAA_GROUP_SIZE + int2(group_thread_id.xy);
 #endif
 
    const int2 max_pixel = int2(RenderResolution) - 1;
@@ -574,10 +620,10 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
 
 #if TAA_HISTORY_2X
    // The 5x5 blocks of the 2x history read below overlap, and their 25 loads per pixel go through the texture pipe that
-   // bounds High: the group loads their usual area once (one load per texel) into "history_tile", from where
-   // the block of the group's center pixel starts (2 texels per pixel after its first pixel's), minus half the slack.
+   // bounds High. So the group loads their usual area once into "history_tile", from where the block of the group's
+   // center pixel starts (2 texels per pixel after its first pixel's), minus half the slack.
    const int2 max_texel = int2(RenderResolution) * 2 - 1;
-   const int2 group_center = min(int2(group_id.xy) * TAA_GROUP_SIZE + TAA_GROUP_SIZE / 2, max_pixel);
+   const int2 group_center = min(group * TAA_GROUP_SIZE + TAA_GROUP_SIZE / 2, max_pixel);
    int2 center_block_base;
    float2 center_block_fraction;
    BilinearFootprint((group_center + 0.25 + MotionVectors.Load(int3(group_center, 0)) * MotionVectorScale) * 2.0, center_block_base, center_block_fraction);
@@ -590,44 +636,42 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
          history_tile[tile_index] = History.Load(int3(clamp(tile_origin + int2(tile_index % HISTORY_TILE, tile_index / HISTORY_TILE), 0, max_texel), 0));
       }
    }
-   // The same for this frame's 3x3 neighborhoods (9 loads per pixel), which the 2x resolve also reads again from the
-   // tile rather than keeping them in registers through the history block
-   const int2 group_origin = int2(group_id.xy) * TAA_GROUP_SIZE;
-   [unroll] for (uint color_load = 0; color_load * TAA_GROUP_SIZE * TAA_GROUP_SIZE < COLOR_TILE * COLOR_TILE; color_load++)
-   {
-      const uint color_index = group_index + color_load * TAA_GROUP_SIZE * TAA_GROUP_SIZE;
-      if (color_index < COLOR_TILE * COLOR_TILE)
-      {
-         float3 color = SourceColor.Load(int3(clamp(group_origin - 1 + int2(color_index % COLOR_TILE, color_index / COLOR_TILE), 0, max_pixel), 0));
-         // One test of the whole color and the guard behind a branch: faster here than its select per channel
-         [branch] if (!all(abs(color) <= FLT16_MAX))
-         {
-            color = ToHalfRange(color);
-         }
-         color_tile[color_index] = color;
-      }
-   }
-   const int color_tile_center = (pixel.y - group_origin.y + 1) * COLOR_TILE + (pixel.x - group_origin.x + 1);
-#elif TAA_UPSCALE
-   // The 3x3 neighborhoods overlap more when upscaling (~2.25 output pixels per render pixel at 1.5x): the group loads its
-   // render pixels once into "color_tile", from the render pixel of its first output pixel, minus the 3x3's border
-   const int2 group_origin = min(int2((int2(group_id.xy) * TAA_GROUP_SIZE + 0.5) / render_scale), max_pixel) - 1;
-   [unroll] for (uint color_load = 0; color_load * TAA_GROUP_SIZE * TAA_GROUP_SIZE < COLOR_TILE * COLOR_TILE; color_load++)
-   {
-      const uint color_index = group_index + color_load * TAA_GROUP_SIZE * TAA_GROUP_SIZE;
-      if (color_index < COLOR_TILE * COLOR_TILE)
-      {
-         color_tile[color_index] = ToHalfRange(SourceColor.Load(int3(clamp(group_origin + int2(color_index % COLOR_TILE, color_index / COLOR_TILE), 0, max_pixel), 0)));
-      }
-   }
-   const int color_tile_center = (pixel.y - group_origin.y) * COLOR_TILE + (pixel.x - group_origin.x);
 #endif
+
+   // The 3x3 neighborhoods of the group's threads overlap: their colors (and natively depths) are loaded once into the
+   // tiles, from this render pixel on (that of the group's first thread, minus the 3x3's border)
+#if TAA_UPSCALE
+   const int2 color_tile_origin = min(int2((int2(group_id.xy) * TAA_GROUP_SIZE + 0.5) / render_scale), max_pixel) - 1;
+#else
+   const int2 color_tile_origin = group * TAA_GROUP_SIZE - 1;
+#endif
+   [unroll] for (uint color_load = 0; color_load * TAA_GROUP_SIZE * TAA_GROUP_SIZE < COLOR_TILE * COLOR_TILE; color_load++)
+   {
+      const uint color_index = group_index + color_load * TAA_GROUP_SIZE * TAA_GROUP_SIZE;
+      if (color_index < COLOR_TILE * COLOR_TILE)
+      {
+         const int3 tile_pixel = int3(clamp(color_tile_origin + int2(color_index % COLOR_TILE, color_index / COLOR_TILE), 0, max_pixel), 0);
+         const float3 color = ToHalfRange(SourceColor.Load(tile_pixel));
+         color_tile[color_index] = float4(color, dot(color, Rec709_Luminance));
+#if !TAA_UPSCALE
+         depth_tile[color_index] = DeviceDepth.Load(tile_pixel);
+#endif
+      }
+   }
+   GroupMemoryBarrierWithGroupSync();
+#if !TAA_UPSCALE && !TAA_HISTORY_2X
+   // A thread past the edge: its stores could land in an output larger than the render resolution. High goes without
+   // this, as the return cost up to 0.14 ms at 4K there.
+   if (any(pixel >= int2(RenderResolution)))
+      return;
+#endif
+   const int color_tile_center = (pixel.y - color_tile_origin.y) * COLOR_TILE + (pixel.x - color_tile_origin.x);
 
    float closest_depth;
    int2 closest_pixel;
    float farthest_depth;
    // At Low quality only the cross is searched
-   FindClosestDepth(pixel, max_pixel, inverted_depth, TAA_QUALITY == 0, closest_depth, closest_pixel, farthest_depth);
+   FindClosestDepth(pixel, color_tile_center, max_pixel, inverted_depth, TAA_QUALITY == 0, closest_depth, closest_pixel, farthest_depth);
    const float2 motion = MotionVectors.Load(int3(closest_pixel, 0)) * MotionVectorScale;
    const float speed = length(motion);
    const float2 own_motion = MotionVectors.Load(int3(pixel, 0)) * MotionVectorScale; // "motion" may be a neighbor's
@@ -669,10 +713,6 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
    {
       depth_clip = min(depth_clip, saturate(speed / TAA_BORROWED_STATIC_SPEED));
    }
-#endif
-
-#if TAA_HISTORY_2X || TAA_UPSCALE
-   GroupMemoryBarrierWithGroupSync(); // The tiles are loaded
 #endif
 
 #if TAA_UPSCALE
@@ -742,7 +782,19 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
       history_mean += history_samples_2x[texel].rgb * 0.25;
    }
 #else
-   float4 history_sample = SampleHistory(history_position, InvRenderResolution);
+#if TAA_QUALITY >= 1
+   float4 history_sample;
+   [branch] if (all(motion == floor(motion)))
+   {
+      history_sample = History.Load(int3(floor(history_position), 0)); // On a texel (a still pixel) the filter is that texel
+   }
+   else
+   {
+      history_sample = SampleHistory(history_position, InvRenderResolution);
+   }
+#else
+   float4 history_sample = SampleHistory(history_position, InvRenderResolution); // One tap either way
+#endif
 #endif
 
    // 3x3 neighborhood color box (the 3x3 and the cross, averaged into a "rounded" box)
@@ -765,13 +817,10 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
    {
       [unroll] for (int x = -1; x <= 1; x++)
       {
-#if TAA_HISTORY_2X || TAA_UPSCALE
-         const float3 color = color_tile[color_tile_center + y * COLOR_TILE + x];
-#else
-         const float3 color = ToHalfRange(SourceColor.Load(int3(clamp(pixel + int2(x, y), 0, max_pixel), 0)));
-#endif
+         const float4 tile_color = color_tile[color_tile_center + y * COLOR_TILE + x];
+         const float3 color = tile_color.rgb;
 #if TAA_LOCK
-         luminances[(y + 1) * 3 + (x + 1)] = dot(color, Rec709_Luminance);
+         luminances[(y + 1) * 3 + (x + 1)] = tile_color.a;
 #endif
          min_3x3 = min(min_3x3, color);
          max_3x3 = max(max_3x3, color);
@@ -811,7 +860,7 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
    float3 box_min = 0.5 * (min_3x3 + min_cross);
    float3 box_max = 0.5 * (max_3x3 + max_cross);
    const float3 box_average = 0.5 * (sum_3x3 / 9.0 + sum_cross / 5.0);
-   if (TAA_REACTIVE_BOX_SHRINK > 0.0)
+   [branch] if (TAA_REACTIVE_BOX_SHRINK > 0.0 && reactive_center > 0.0)
    {
       box_min = lerp(box_min, current, saturate(reactive_center * TAA_REACTIVE_BOX_SHRINK));
       box_max = lerp(box_max, current, saturate(reactive_center * TAA_REACTIVE_BOX_SHRINK));
@@ -829,7 +878,7 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
       if (entry_depth > 0.0 && abs(current_linear_depth - entry_depth) <= TAA_PREVIOUS_DEPTH_STATIC_TOLERANCE * current_linear_depth)
       {
          const float3 entry_color = float3(f16tof32(entry.x), f16tof32(entry.x >> 16), f16tof32(entry.y));
-         // An entry the box clips has gone stale: trusted less by the share of its level that is clipped
+         // Trusted less the more the box clips it (see "TAA_RESURRECT_CLIP_TOLERANCE")
          const float3 entry_clipped = ClipToBox(entry_color, clip_target, box_min, box_max);
          const float clipped_share = dot(abs(entry_color - entry_clipped), 1.0) / max(dot(max(abs(entry_color), abs(entry_clipped)), 1.0), 1e-10);
          // The rejected share of the history is replaced by the entry
@@ -856,33 +905,46 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
    float3 history_box_max = box_max;
 #if TAA_LOCK
    const float current_luminance = luminances[4];
-   uint similar = 1u << 4; // Bit n: neighbor n of the 3x3, in rows
+   const bool lock_static = speed < TAA_LOCK_MAX_SPEED && reactive <= 0.0;
+   const uint previous_lock_frames = previous_lock_word & TAA_LOCK_FRAMES_MASK;
    float dissimilar_min = FLT_MAX;
    float dissimilar_max = -FLT_MAX;
-   [unroll] for (uint neighbor_index = 0; neighbor_index < 9; neighbor_index++)
+   bool dark_feature = false;
+   bool lock_hit = false;
+   bool lock_candidate = false;
+   [branch] if (lock_static || TAA_HISTORY_2X)
    {
-      if (neighbor_index == 4)
-      {
-         continue;
-      }
-      const float neighbor_luminance = luminances[neighbor_index];
-      if (max(neighbor_luminance, current_luminance) <= TAA_LOCK_SIMILAR * min(neighbor_luminance, current_luminance))
-      {
-         similar |= 1u << neighbor_index;
-      }
-      else
-      {
-         dissimilar_min = min(dissimilar_min, neighbor_luminance);
-         dissimilar_max = max(dissimilar_max, neighbor_luminance);
-      }
+      // A hit needs a neighbor TAA_LOCK_RATIO darker (bright feature) or brighter (dark feature) than the pixel. High
+      // always takes this branch, as the min and max were up to 9% slower there behind "lock_static".
+      const float min_luminance = min3(min3(luminances[0], luminances[1], luminances[2]), min3(luminances[3], luminances[5], luminances[6]), min(luminances[7], luminances[8]));
+      const float max_luminance = max3(max3(luminances[0], luminances[1], luminances[2]), max3(luminances[3], luminances[5], luminances[6]), max(luminances[7], luminances[8]));
+      lock_candidate = lock_static && (current_luminance > TAA_LOCK_RATIO * min_luminance || TAA_LOCK_RATIO * current_luminance < max_luminance);
    }
-   // The four 2x2 blocks that hold the center
-   const bool wide = (similar & 0x1Bu) == 0x1Bu || (similar & 0x36u) == 0x36u || (similar & 0xD8u) == 0xD8u || (similar & 0x1B0u) == 0x1B0u;
-   const bool bright_feature = current_luminance > TAA_LOCK_RATIO * dissimilar_max;
-   const bool dark_feature = TAA_LOCK_RATIO * current_luminance < dissimilar_min;
-   const uint previous_lock_frames = previous_lock_word & TAA_LOCK_FRAMES_MASK;
-   const bool lock_static = speed < TAA_LOCK_MAX_SPEED && reactive <= 0.0;
-   const bool lock_hit = lock_static && !wide && (bright_feature || dark_feature);
+   [branch] if (lock_candidate)
+   {
+      uint similar = 1u << 4; // Bit n: neighbor n of the 3x3, in rows
+      [unroll] for (uint neighbor_index = 0; neighbor_index < 9; neighbor_index++)
+      {
+         if (neighbor_index == 4)
+         {
+            continue;
+         }
+         const float neighbor_luminance = luminances[neighbor_index];
+         if (max(neighbor_luminance, current_luminance) <= TAA_LOCK_SIMILAR * min(neighbor_luminance, current_luminance))
+         {
+            similar |= 1u << neighbor_index;
+         }
+         else
+         {
+            dissimilar_min = min(dissimilar_min, neighbor_luminance);
+            dissimilar_max = max(dissimilar_max, neighbor_luminance);
+         }
+      }
+      // The four 2x2 blocks that hold the center
+      const bool wide = (similar & 0x1Bu) == 0x1Bu || (similar & 0x36u) == 0x36u || (similar & 0xD8u) == 0xD8u || (similar & 0x1B0u) == 0x1B0u;
+      dark_feature = TAA_LOCK_RATIO * current_luminance < dissimilar_min;
+      lock_hit = !wide && (dark_feature || current_luminance > TAA_LOCK_RATIO * dissimilar_max);
+   }
    uint lock_state = 0; // The lock texture's low 16 bits; a hit's level is set once the pixel is resolved
    if (lock_hit)
    {
@@ -975,10 +1037,11 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
    const float3 mean_delta = history_mean - clip_target;
    const float mean_clip_ratio = saturate(length(clipped_mean - clip_target) / max(length(mean_delta), 1e-8));
    const float mean_clip_scale = ((dot(abs(mean_delta), 1.0) > 1e-8) ? mean_clip_ratio : 1.0);
+   // Read again from the tile rather than kept in registers through the history block
    float3 neighborhood[9];
    [unroll] for (int neighbor = 0; neighbor < 9; neighbor++)
    {
-      neighborhood[neighbor] = color_tile[color_tile_center + (neighbor / 3 - 1) * COLOR_TILE + (neighbor % 3 - 1)];
+      neighborhood[neighbor] = color_tile[color_tile_center + (neighbor / 3 - 1) * COLOR_TILE + (neighbor % 3 - 1)].rgb;
    }
    // The masked pixel's Gaussian around its center (see "TAA_HISTORY_2X")
    float3 pixel_gauss = 0.0;
@@ -1038,7 +1101,8 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
    {
       [unroll] for (uint fix = 0; fix < 4; fix++)
       {
-         resolved_texels[fix].rgb = ToHalfRange(resolved_texels[fix].rgb);
+         // Per channel: the color version's own branch in here costs ~1%
+         resolved_texels[fix].rgb = float3(ToHalfRange(resolved_texels[fix].r), ToHalfRange(resolved_texels[fix].g), ToHalfRange(resolved_texels[fix].b));
       }
    }
    [unroll] for (uint store = 0; store < 4; store++)
@@ -1069,7 +1133,7 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
    if (speed < TAA_LOCK_MAX_SPEED && any_history)
    {
       lock_code = lock_state;
-      if (lock_hit)
+      [branch] if (lock_hit)
       {
          // Rounded away from the surround: a level a step short would clip a little of the feature every cycle
          const float resolved_luminance = max(dot(resolved, Rec709_Luminance), 1e-10);
@@ -1089,7 +1153,7 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
 
 #if TAA_RESURRECT
    // By thread group: a turn spread over single pixels makes every group pay for the entry's load. Never for a thread
-   // past the edge (the 2x history has them): its index is another pixel's
+   // past the edge (High has them), as its index is another pixel's.
    const uint2 resurrection_tile = uint2(pixel) / TAA_GROUP_SIZE;
    const bool resurrection_turn = (resurrection_tile.x + resurrection_tile.y * 3u + FrameIndex) % TAA_RESURRECT_PERIOD == 0 && all(pixel < int2(RenderResolution));
    [branch] if (Flags & TAA_FLAG_RESET)

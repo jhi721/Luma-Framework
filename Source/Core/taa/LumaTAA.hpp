@@ -1,10 +1,12 @@
 #pragma once
 
-// Luma TAA ("Shaders/Global/Luma_TAA_CS.hlsl", design and measurements in "docs/Luma-TAA.md"): temporal anti-aliasing, at native
-// resolution or upscaling (TAAU, render smaller than output), as an SR implementation. It runs its compute passes on the game's own device and context, so it needs no SDK and
-// works on any GPU, x86 included (no SR bridge). Core registers its shaders and attaches the "DeviceData" after "Init()".
-// On D3D12 it records on the game's command list with its own root signature and descriptor heap, natively as the other upscalers do: the
-// caller binds the game's state back ("NeedsStateRestoration()"). Core includes this after "CreateD3D12NativePipeline()", which makes its pipeline.
+// Luma TAA ("Luma_TAA_CS.hlsl"): temporal anti-aliasing, at native resolution or upscaling (TAAU, render smaller than
+// output), as an SR implementation. It runs its compute passes on the game's own device and context, so it needs no SDK
+// and works on any GPU, x86 included (no SR bridge). Core registers its shaders and attaches the "DeviceData" after
+// "Init()".
+// On D3D12 it records on the game's command list with its own root signature and descriptor heap, natively as the other
+// upscalers do: the caller binds the game's state back ("NeedsStateRestoration()"). Core includes this after
+// "CreateD3D12NativePipeline()", which makes its pipeline.
 #if ENABLE_LUMA_TAA
 namespace LumaTAA
 {
@@ -185,8 +187,8 @@ namespace LumaTAA
       com_ptr<ID3D11Texture2D> history[2];
       com_ptr<ID3D11ShaderResourceView> history_srvs[2];
       com_ptr<ID3D11UnorderedAccessView> history_uavs[2];
-      // Thin feature lock state (R16_UINT: frames left and the locked level; R32_UINT from Medium, whose high 16 bits hold
-      // the depth clip's farthest depth), alternating with the history
+      // The "PreviousLock" and "OutputLock" of "Luma_TAA_CS.hlsl", which lists their bits, alternating with the
+      // history: R16_UINT at Low, R32_UINT from Medium
       com_ptr<ID3D11Texture2D> locks[2];
       com_ptr<ID3D11ShaderResourceView> lock_srvs[2];
       com_ptr<ID3D11UnorderedAccessView> lock_uavs[2];
