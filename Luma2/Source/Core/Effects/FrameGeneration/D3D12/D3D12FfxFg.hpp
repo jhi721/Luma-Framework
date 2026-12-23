@@ -45,9 +45,22 @@ struct State
    Capabilities capabilities;
 };
 
+// The 32-bit games' helper has no swapchain: it sets State::desc (the frames' size and format), and State::prepare_fence and its value to its
+// last submitted work before each Generate
+struct GenerateRequest
+{
+   const FrameInputs& inputs; // Recorded on its command list, of any queue type
+   ID3D12Resource* frame = nullptr; // NON_PIXEL_SHADER_RESOURCE
+   ID3D12Resource* output = nullptr; // UNORDERED_ACCESS
+   uint64_t frame_id = 0;
+   float max_nits = 0.f;
+   DebugView debug_view = DebugView::Off;
+};
+
 std::optional<Capabilities> Load(State& state, ID3D12Device* device);
 bool Unload(State& state);
 std::expected<Microsoft::WRL::ComPtr<IDXGISwapChain1>, HRESULT> CreateSwapchain(State& state, const SwapchainRequest& request);
+bool Generate(State& state, const GenerateRequest& request);
 bool TagFrame(State& state, const Config& config, const FrameInputs& inputs, uint64_t frame_id);
 bool Suspend(State& state);
 uint32_t GetPresentedFrames(State& state);

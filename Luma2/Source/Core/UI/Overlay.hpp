@@ -25,6 +25,8 @@ void SaveSettingsTo(const std::filesystem::path& path);
 
 // For the presentation that draws the overlay (UI::DXGI): the lock every ImGui call takes, and one ImGui context for the window
 [[nodiscard]] std::unique_lock<std::recursive_mutex> Lock();
+// Without waiting: owns nothing if another thread has it
+[[nodiscard]] std::unique_lock<std::recursive_mutex> TryLock();
 // With the lock held. False if another window has the context.
 bool AttachWindow(HWND hwnd, bool detached = false);
 // With the UI lock held.

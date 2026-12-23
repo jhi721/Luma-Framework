@@ -15,6 +15,8 @@
 #include "Effects/Bloom/D3D12/D3D12Bloom.hpp"
 #include "Effects/XeGTAO/D3D11/D3D11XeGTAO.hpp"
 #include "Effects/XeGTAO/D3D12/D3D12XeGTAO.hpp"
+#include "Effects/MotionVectors/D3D11/D3D11MotionVectors.hpp"
+#include "Effects/MotionVectors/MotionVectorCoverage.hpp"
 #include "Effects/FrameGeneration/FrameGenerationKeys.hpp"
 #include "Effects/SuperResolution/SuperResolutionKeys.hpp"
 #include "Engine/UE/ResolutionKeys.hpp"

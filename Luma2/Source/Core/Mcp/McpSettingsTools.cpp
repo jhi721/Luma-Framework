@@ -1,13 +1,18 @@
 #include "Mcp/McpTools.hpp"
 
 #if DEVELOPMENT
+#include <map>
 #include <optional>
 #include <string>
 #include <variant>
 #include <vector>
 
+#include "Resources/LumaCBuffers.hpp"
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
+#include "Shaders/ShaderDefines.hpp"
+#include "Shaders/ShaderStore.hpp"
+#include "Shaders/ShadersModule.hpp"
 #include "Utils/Json.hpp"
 
 namespace Luma {
@@ -50,6 +55,7 @@ struct Settings
 {
    bool ok = true;
    std::vector<Setting> settings;
+   std::map<std::string, std::string> compile_defines; // What every shader is compiled with on the shown device
    std::vector<std::string> ignored_args;
 };
 
@@ -147,6 +153,17 @@ std::string GetSettings(const Request& request)
       if (const std::optional<Settings::Value> launch = Settings::GetLaunchValue(setting.key); info.restart_pending && launch)
          info.launch_value = ToJson(setting, *launch);
    });
+   // As the shader build has them
+   for (Shaders::Compiler::Define& define : Shaders::Defines::Collect())
+      reply.compile_defines[std::move(define.name)] = std::move(define.value);
+   if (const std::shared_ptr<Shaders::Store> store = Shaders::GetShownStore())
+   {
+      for (Shaders::Compiler::Define& define : Resources::LumaCBuffers::GetDefines(store->api))
+         reply.compile_defines[std::move(define.name)] = std::move(define.value);
+      reply.compile_defines["_D3D11"] = store->api == Api::D3D11 ? "1" : "0";
+      reply.compile_defines["_D3D12"] = store->api == Api::D3D12 ? "1" : "0";
+      reply.compile_defines["_VULKAN"] = store->api == Api::Vulkan ? "1" : "0";
+   }
    return Utils::Json::Write(reply);
 }
 

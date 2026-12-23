@@ -15,6 +15,8 @@ namespace Handlers {
 
 // creator is the real D3D11 device or a D3D12 command queue.
 HRESULT FinishCreation(IDXGISwapChain* swapchain, HRESULT result);
+// Frame generation's D3D12 presenter needs the game's D3D11 device before the swapchain is created
+bool NeedsDeviceBeforeSwapchain();
 void RetirePhysicalSwapchain(IDXGISwapChain* swapchain);
 bool IsTrackedGamePresenter(IUnknown* creator);
 void PreCreateSwapChain(IUnknown* creator, DXGI_SWAP_CHAIN_DESC& desc, std::optional<Api> known_api = std::nullopt);
@@ -39,6 +41,8 @@ void ReleaseRealSwapchain(IDXGISwapChain* real, bool frame_generation);
 void OnSwapChainDestroyed(IDXGISwapChain* swapchain);
 // The game released this device: its swapchains are no longer reported to the game, even while they're alive
 void ForgetSwapchains(const void* device);
+// The game presents with this device
+bool HasLiveSwapchain(const void* device);
 
 // ---- Proxy and overlay routing ----
 

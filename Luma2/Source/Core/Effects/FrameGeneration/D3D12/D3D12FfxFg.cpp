@@ -157,6 +157,19 @@ FfxApiResource FindFfxResource(ID3D12Resource* resource, D3D12_RESOURCE_STATES s
    return ffxApiGetResourceDX12(ffx_state ? resource : nullptr, ffx_state.value_or(FFX_API_RESOURCE_STATE_COMMON));
 }
 
+uint32_t GetFlags(const State& state)
+{
+   const uint32_t flags = state.swapchain ? 0u : uint32_t(FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY);
+   switch (state.debug_view)
+   {
+   case DebugView::Overlay: return flags | FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW;
+   case DebugView::TearLines: return flags | FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_TEAR_LINES;
+   case DebugView::ResetIndicators: return flags | FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_RESET_INDICATORS;
+   case DebugView::PacingLines: return flags | FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_PACING_LINES;
+   default: return flags;
+   }
+}
+
 bool Configure(State& state, uint64_t frame_id, bool generate, ID3D12Resource* hudless = nullptr, D3D12_RESOURCE_STATES hudless_state = D3D12_RESOURCE_STATE_COMMON)
 {
    if (!state.generation_context)
@@ -165,20 +178,18 @@ bool Configure(State& state, uint64_t frame_id, bool generate, ID3D12Resource* h
    config.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
    config.swapChain = state.swapchain;
    config.frameGenerationEnabled = generate;
-   config.frameGenerationCallback = generate ? &DispatchGeneration : nullptr;
-   config.frameGenerationCallbackUserContext = generate ? state.generation_context : nullptr;
+   if (state.swapchain)
+   {
+      config.frameGenerationCallback = generate ? &DispatchGeneration : nullptr;
+      config.frameGenerationCallbackUserContext = generate ? state.generation_context : nullptr;
+      config.onlyPresentGenerated = generate && state.debug_view == DebugView::GeneratedOnly;
+   }
+   else
+      config.allowAsyncWorkloads = true; // As Generate runs on a compute queue
    config.HUDLessColor = FindFfxResource(hudless, hudless_state);
    config.generationRect = {0, 0, int32_t(state.desc.Width), int32_t(state.desc.Height)};
    config.frameID = frame_id;
-   config.onlyPresentGenerated = generate && state.debug_view == DebugView::GeneratedOnly;
-   switch (state.debug_view)
-   {
-   case DebugView::Overlay: config.flags = FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW; break;
-   case DebugView::TearLines: config.flags = FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_TEAR_LINES; break;
-   case DebugView::ResetIndicators: config.flags = FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_RESET_INDICATORS; break;
-   case DebugView::PacingLines: config.flags = FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_PACING_LINES; break;
-   default: break;
-   }
+   config.flags = GetFlags(state);
    return Check(state, "frame configuration", api.configure(&state.generation_context, &config.header));
 }
 
@@ -299,6 +310,54 @@ void SetCamera(ffxDispatchDescFrameGenerationPrepareV2& prepare, const FrameCons
    store(prepare.cameraUp, DirectX::XMVector3Normalize(view.r[1]));
    store(prepare.cameraForward, DirectX::XMVector3Normalize(view.r[2]));
 }
+
+// 0 when there's none for this frame
+uint64_t SelectVersion(const State& state, const FrameConstants& frame)
+{
+   return frame.has_camera_matrices && state.ml_version ? state.ml_version : state.analytical_version;
+}
+
+bool UpdateGenerationContext(State& state, uint64_t provider, const FrameConstants& frame, bool hdr)
+{
+   uint32_t flags = state.swapchain ? 0u : uint32_t(FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT);
+   if (frame.inverted_depth)
+      flags |= FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED;
+   if (frame.far_plane == FLT_MAX)
+      flags |= FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE;
+   if (frame.mvs_jittered)
+      flags |= FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
+   if (hdr)
+      flags |= FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
+   // Luma's motion vectors are always rendered into the top-left render_size sub-rect in render-pixel units,
+   // even when the backing texture is display-sized for dynamic resolution.
+   const Math::uint2 max_size = {std::max(state.desc.Width, frame.render_size.x), std::max(state.desc.Height, frame.render_size.y)};
+   return (state.generation_context && state.context_flags == flags && state.active_version == provider &&
+             state.max_render_size.x >= frame.render_size.x && state.max_render_size.y >= frame.render_size.y) ||
+      CreateGenerationContext(state, provider, flags, max_size);
+}
+
+ffxDispatchDescFrameGenerationPrepareV2 MakePrepare(const State& state, const FrameInputs& inputs, ID3D12GraphicsCommandList* command_list, uint64_t frame_id)
+{
+   const FrameConstants& frame = inputs.constants;
+   ffxDispatchDescFrameGenerationPrepareV2 prepare = {};
+   prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
+   prepare.frameID = frame_id;
+   prepare.flags = state.swapchain ? 0u : GetFlags(state);
+   prepare.commandList = command_list;
+   prepare.renderSize = {frame.render_size.x, frame.render_size.y};
+   prepare.jitterOffset = {frame.jitter_x, frame.jitter_y};
+   prepare.motionVectorScale = {frame.mvs_scale.x, frame.mvs_scale.y};
+   prepare.frameTimeDelta = std::max(0.1f, frame.time_delta * 1000.f);
+   prepare.reset = frame.reset || state.reset;
+   prepare.cameraNear = frame.near_plane;
+   prepare.cameraFar = frame.far_plane;
+   prepare.cameraFovAngleVertical = frame.vert_fov > 0.f ? frame.vert_fov : 1.0472f;
+   prepare.viewSpaceToMetersFactor = 1.f;
+   prepare.depth = FindFfxResource(inputs.depth, inputs.states.depth);
+   prepare.motionVectors = FindFfxResource(inputs.motion_vectors, inputs.states.motion_vectors);
+   SetCamera(prepare, frame);
+   return prepare;
+}
 } // namespace
 #endif
 
@@ -369,7 +428,7 @@ bool TagFrame([[maybe_unused]] State& state, [[maybe_unused]] const Config& conf
 #if defined(LUMA_USE_FSR_FG) && LUMA_USE_FSR_FG
    const FrameConstants& frame = inputs.constants;
    state.debug_view = config.debug_view;
-   const uint64_t provider = frame.has_camera_matrices && state.ml_version ? state.ml_version : state.analytical_version;
+   const uint64_t provider = SelectVersion(state, frame);
    if (state.prepare_failed || !config.generate || !provider || frame.render_size.x <= 1 || frame.render_size.y <= 1)
    {
       Configure(state, frame_id, false);
@@ -380,21 +439,7 @@ bool TagFrame([[maybe_unused]] State& state, [[maybe_unused]] const Config& conf
    if (!state.desc.Width && FAILED(state.swapchain->GetDesc1(&state.desc)))
       return false;
 
-   uint32_t flags = 0;
-   if (frame.inverted_depth)
-      flags |= FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED;
-   if (frame.far_plane == FLT_MAX)
-      flags |= FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE;
-   if (frame.mvs_jittered)
-      flags |= FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
-   if (inputs.hdr)
-      flags |= FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
-   // Luma's motion vectors are always rendered into the top-left render_size sub-rect in render-pixel units,
-   // even when the backing texture is display-sized for dynamic resolution.
-   const Math::uint2 max_size = {std::max(state.desc.Width, frame.render_size.x), std::max(state.desc.Height, frame.render_size.y)};
-   if ((!state.generation_context || state.context_flags != flags || state.active_version != provider ||
-          state.max_render_size.x < frame.render_size.x || state.max_render_size.y < frame.render_size.y) &&
-      !CreateGenerationContext(state, provider, flags, max_size))
+   if (!UpdateGenerationContext(state, provider, frame, inputs.hdr))
       return false;
 
    ID3D12GraphicsCommandList* command_list = inputs.command_list;
@@ -419,22 +464,7 @@ bool TagFrame([[maybe_unused]] State& state, [[maybe_unused]] const Config& conf
       if (ui_desc.Width != state.desc.Width || ui_desc.Height != state.desc.Height)
          ui = nullptr;
    }
-   ffxDispatchDescFrameGenerationPrepareV2 prepare = {};
-   prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
-   prepare.frameID = frame_id;
-   prepare.commandList = command_list;
-   prepare.renderSize = {frame.render_size.x, frame.render_size.y};
-   prepare.jitterOffset = {frame.jitter_x, frame.jitter_y};
-   prepare.motionVectorScale = {frame.mvs_scale.x, frame.mvs_scale.y};
-   prepare.frameTimeDelta = std::max(0.1f, frame.time_delta * 1000.f);
-   prepare.reset = frame.reset || state.reset;
-   prepare.cameraNear = frame.near_plane;
-   prepare.cameraFar = frame.far_plane;
-   prepare.cameraFovAngleVertical = frame.vert_fov > 0.f ? frame.vert_fov : 1.0472f;
-   prepare.viewSpaceToMetersFactor = 1.f;
-   prepare.depth = FindFfxResource(inputs.depth, inputs.states.depth);
-   prepare.motionVectors = FindFfxResource(inputs.motion_vectors, inputs.states.motion_vectors);
-   SetCamera(prepare, frame);
+   const ffxDispatchDescFrameGenerationPrepareV2 prepare = MakePrepare(state, inputs, command_list, frame_id);
    if (state.traced_frames++ < 4)
       Log::Verbose("FG FSR: configure/prepare {} ({}x{} -> {}x{}, format {}, depth {}, motion {}, HUD-less {}, UI {})",
          frame_id, frame.render_size.x, frame.render_size.y, state.desc.Width, state.desc.Height, int(state.desc.Format),
@@ -469,6 +499,37 @@ bool TagFrame([[maybe_unused]] State& state, [[maybe_unused]] const Config& conf
    if (state.reset)
       Configure(state, frame_id, false);
    return !state.reset;
+#else
+   return false;
+#endif
+}
+
+bool Generate([[maybe_unused]] State& state, [[maybe_unused]] const GenerateRequest& request)
+{
+#if defined(LUMA_USE_FSR_FG) && LUMA_USE_FSR_FG
+   const FrameInputs& inputs = request.inputs;
+   const FrameConstants& frame = inputs.constants;
+   const uint64_t provider = SelectVersion(state, frame);
+   state.debug_view = request.debug_view;
+   if (!provider || frame.render_size.x <= 1 || frame.render_size.y <= 1 || !UpdateGenerationContext(state, provider, frame, inputs.hdr))
+      return false;
+   const ffxDispatchDescFrameGenerationPrepareV2 prepare = MakePrepare(state, inputs, inputs.command_list, request.frame_id);
+   ffxDispatchDescFrameGeneration generate = {};
+   generate.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
+   generate.commandList = inputs.command_list;
+   generate.presentColor = ffxApiGetResourceDX12(request.frame, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+   generate.outputs[0] = ffxApiGetResourceDX12(request.output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+   generate.numGeneratedFrames = 1; // It takes more, but leaves all after the first one black (3.1.6)
+   generate.reset = prepare.reset;
+   generate.backbufferTransferFunction = inputs.hdr ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+   generate.minMaxLuminance[1] = request.max_nits;
+   generate.generationRect = {0, 0, int32_t(state.desc.Width), int32_t(state.desc.Height)};
+   generate.frameID = request.frame_id;
+   const bool generated = Configure(state, request.frame_id, true, FindHudless(state, inputs), inputs.states.hudless) &&
+      Check(state, "preparing frame", api.dispatch(&state.generation_context, &prepare.header)) &&
+      Check(state, "generating frame", api.dispatch(&state.generation_context, &generate.header));
+   state.reset = !generated;
+   return generated;
 #else
    return false;
 #endif

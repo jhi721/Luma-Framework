@@ -269,7 +269,7 @@ std::optional<Upgrade::TextureInfo> FinishInPlace(ID3D12Resource* resource)
    return pending.game;
 }
 
-void CreateMirror(ID3D12Device* device, ID3D12Resource* resource, std::optional<D3D12_RESOURCE_STATES> state, const D3D12_CLEAR_VALUE* clear, bool reserved)
+void CreateMirror(ID3D12Device* device, ID3D12Resource* resource, std::optional<D3D12_RESOURCE_STATES> state, const D3D12_CLEAR_VALUE* clear, bool reserved, bool force_format)
 {
    const D3D12_RESOURCE_DESC desc = resource->GetDesc();
    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || desc.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN)
@@ -293,7 +293,7 @@ void CreateMirror(ID3D12Device* device, ID3D12Resource* resource, std::optional<
    resource->GetHeapProperties(&properties, nullptr);
    const Upgrade::TextureInfo described = Internal::Describe(desc, properties.Type == D3D12_HEAP_TYPE_DEFAULT);
    const std::optional<Upgrade::UpgradeInfo> upgrade =
-      Upgrade::GetUpgradeInfo(described, Internal::GetFrameState(device), {.allow_writable_sr = Chains::GetMode() >= Chains::Mode::Direct, .mirror = true});
+      Upgrade::GetUpgradeInfo(described, Internal::GetFrameState(device), {.allow_writable_sr = Chains::GetMode() >= Chains::Mode::Direct, .force_format = force_format, .mirror = true});
    if (!upgrade)
       return;
    const Upgrade::TextureInfo* mirrored = &upgrade->upgraded;
@@ -648,7 +648,7 @@ void SpoofDesc(ID3D12Resource* resource, D3D12_RESOURCE_DESC1& desc)
       WriteInPlaceDesc(desc, *game);
 }
 
-void D3D12::UpgradeResource(ID3D12Device* device, ID3D12Resource* resource, std::optional<D3D12_RESOURCE_STATES> state, const D3D12_CLEAR_VALUE* clear, bool reserved)
+void D3D12::UpgradeResource(ID3D12Device* device, ID3D12Resource* resource, std::optional<D3D12_RESOURCE_STATES> state, const D3D12_CLEAR_VALUE* clear, bool reserved, bool force_format)
 {
    if (!resource)
    {
@@ -661,7 +661,7 @@ void D3D12::UpgradeResource(ID3D12Device* device, ID3D12Resource* resource, std:
       return;
    }
    if (!FinishInPlace(resource))
-      CreateMirror(device, resource, state, clear, reserved);
+      CreateMirror(device, resource, state, clear, reserved, force_format);
 }
 
 D3D12::Counters D3D12::GetCounters()

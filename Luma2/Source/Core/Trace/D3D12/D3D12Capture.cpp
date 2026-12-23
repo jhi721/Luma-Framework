@@ -31,6 +31,7 @@
 #include "Shaders/ShaderStore.hpp"
 #include "Trace/StateNames.hpp"
 #include "Trace/CbufferTracker.hpp"
+#include "Trace/Watches.hpp"
 #include "Utils/Strings.hpp"
 
 namespace Luma {
@@ -1011,7 +1012,7 @@ void RecordExecuteBundle(ID3D12GraphicsCommandList* command_list, ID3D12Graphics
 void RecordExecute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* command_lists)
 {
    const bool capturing = IsCapturing();
-   const bool tracking = Track::IsActive();
+   const bool tracking = Track::HasTarget();
    if (!capturing && !tracking)
       return;
    const std::string queue_id = capturing ? GetObjectId(queue) : std::string();
@@ -1135,6 +1136,18 @@ std::optional<BoundView> FindBoundView(ID3D12GraphicsCommandList* command_list, 
    }
 }
 
+std::optional<ConstantBuffer> ReadConstantBuffer(ID3D12GraphicsCommandList* command_list, ShaderStage stage, const Shaders::Database::Shader* shader, uint32_t slot,
+   uint32_t space)
+{
+   const ListState* state = GetState(command_list);
+   if (!state)
+      return std::nullopt;
+   const Track::Target target = {.slot = slot, .space = space};
+   std::vector<ConstantBuffer> buffers;
+   AddConstantBuffers(buffers, *state, stage == ShaderStage::Compute, stage, shader, &target);
+   return buffers.empty() ? std::nullopt : std::optional(std::move(buffers.front()));
+}
+
 // ---- Cbuffer tracking and shader skipping ----
 
 bool IsSkipped(ID3D12GraphicsCommandList* command_list, Shaders::StageSet stages)
@@ -1146,7 +1159,20 @@ bool IsSkipped(ID3D12GraphicsCommandList* command_list, Shaders::StageSet stages
 std::optional<Track::Target> TrackCall(ID3D12GraphicsCommandList* command_list, Shaders::StageSet stages)
 {
    const Shaders::Variants::D3D12::BoundPipeline bound = Shaders::Variants::D3D12::GetBoundPipeline(command_list);
-   const std::optional<Track::MatchedCall> matched = bound.tracked ? Track::MatchPass(bound.tracked->shaders, stages, bound.tracked->pipeline_hash) : std::nullopt;
+   if (bound.tracked && Watches::IsArmed())
+   {
+      for (const Watches::CbufferRead& read : Watches::CountCall(bound.tracked->shaders, stages))
+      {
+         const std::optional<ConstantBuffer> buffer = ReadConstantBuffer(command_list, read.stage, read.shader, read.slot, read.space);
+         if (!buffer)
+            Watches::AddMiss(read.id, "the shader reads no constant buffer at that slot and space");
+         else if (buffer->contents.empty())
+            Watches::AddMiss(read.id, "the constant buffer isn't in memory the CPU can read");
+         else
+            Watches::AddContents(read.id, buffer->contents);
+      }
+   }
+   const std::optional<Track::MatchedCall> matched = bound.tracked && Track::HasTarget() ? Track::MatchPass(bound.tracked->shaders, stages, bound.tracked->pipeline_hash) : std::nullopt;
    if (!matched)
       return std::nullopt;
    ListState* state = GetState(command_list);
@@ -1168,12 +1194,10 @@ std::optional<Track::Target> TrackCall(ID3D12GraphicsCommandList* command_list, 
          state->track_candidates.resize(size_t(local_index) + 1);
       return matched->target;
    }
-   std::vector<ConstantBuffer> buffers;
-   AddConstantBuffers(buffers, *state, matched->target.stage == ShaderStage::Compute, matched->target.stage, matched->shader, &matched->target);
-   if (buffers.empty() || buffers.front().contents.empty())
+   std::optional<ConstantBuffer> buffer = ReadConstantBuffer(command_list, matched->target.stage, matched->shader, matched->target.slot, matched->target.space);
+   if (!buffer || buffer->contents.empty())
       return std::nullopt;
-   ConstantBuffer& buffer = buffers.front();
-   Track::Reading reading = {.buffer = std::move(buffer.id), .first_constant = buffer.first_constant, .constant_count = buffer.constant_count, .contents = std::move(buffer.contents)};
+   Track::Reading reading = {.buffer = std::move(buffer->id), .first_constant = buffer->first_constant, .constant_count = buffer->constant_count, .contents = std::move(buffer->contents)};
    if (state->track_candidates.size() <= size_t(local_index))
       state->track_candidates.resize(size_t(local_index) + 1);
    state->track_candidates[size_t(local_index)] = TrackedReading{matched->target, std::move(reading)};
@@ -1223,7 +1247,7 @@ void ReadBackTracked()
    }
    if (reading)
       Track::SetReading(std::move(reading->reading), &reading->target);
-   else if (Track::IsActive())
+   else if (Track::HasTarget())
       Track::SetReading(std::nullopt);
 }
 } // namespace D3D12

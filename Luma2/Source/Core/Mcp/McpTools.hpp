@@ -31,8 +31,13 @@ inline std::string_view GetStageName(ShaderStage stage)
 }
 
 std::string Error(std::string message);
+// On the pipe thread, while a tool waits: its client closed the connection (a cancelled call), or the server stops
+bool IsClientGone();
 // Runs the function at the next present (the settings registry and the render thread's state), and waits for it
 std::string RunOnRenderThread(std::function<std::string()> function, uint32_t timeout_ms);
+// Runs `step` at every present until it answers, and waits for it. It never runs again once this returns (the answer, the timeout, or
+// the client gone), so it can keep its state in the caller.
+std::string RunAtPresents(std::function<std::optional<std::string>()> step, uint32_t timeout_ms);
 
 namespace Tools {
 
@@ -65,6 +70,7 @@ std::string TraceGet(const Request& request);
 
 std::string ReadResource(const Request& request);
 std::string ReadCbuffer(const Request& request);
+std::string ReadPass(const Request& request);
 
 // ---- Super resolution and frame generation ----
 
@@ -72,13 +78,20 @@ std::string SrState(const Request& request);
 std::string SrCapture(const Request& request);
 std::string FgState(const Request& request);
 
+// ---- Motion vectors ----
+
+std::string MvPatches(const Request& request);
+
 // ---- Development values ----
 
 std::string DevValues(const Request& request);
 std::string SetDevValue(const Request& request);
+std::string Watch(const Request& request);
 
 // ---- Profiling ----
 
+std::string Perf(const Request& request);
+std::string WaitFrames(const Request& request);
 std::string Profile(const Request& request);
 std::string HitchList(const Request& request);
 std::string HitchGet(const Request& request);

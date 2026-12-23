@@ -122,7 +122,7 @@ std::optional<std::string> WaitForPatches(uint64_t previous_generation, uint32_t
       const Shaders::Patching::Status status = Shaders::Patching::GetStatus(store.get());
       if (!store || !status.needed || (status.generation != previous_generation && !status.running))
          return std::nullopt;
-      if (std::chrono::steady_clock::now() > deadline)
+      if (std::chrono::steady_clock::now() > deadline || IsClientGone())
          return Error(std::format("the shaders weren't patched in {} ms (see luma_status)", timeout));
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
    }

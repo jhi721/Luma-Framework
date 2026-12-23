@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <d3d11_4.h>
@@ -46,6 +47,8 @@ struct Device
    Facet device;
    std::atomic<ULONG> references = 0;
    ReleasedCallback on_released = nullptr;
+   InUseCallback is_in_use = nullptr;
+   bool idle = false; // The game let go of it while it was in use. With `lifetime_mutex`.
    // Other interfaces (IDXGIDevice), sharing its count
    std::vector<std::unique_ptr<Facet>> facets;
 };
@@ -207,21 +210,15 @@ ULONG STDMETHODCALLTYPE AddRef(Facet* self)
    return ++self->owner->references;
 }
 
-ULONG STDMETHODCALLTYPE Release(Facet* self)
+// With `lifetime_mutex` held
+void Destroy(Registry& registry, Device* device)
 {
-   Device* device = self->owner;
-   const ULONG remaining = --device->references;
-   if (remaining != 0)
-      return remaining;
-
-   Registry& registry = GetRegistry();
-   std::scoped_lock lifetime_lock(registry.lifetime_mutex);
    std::vector<IUnknown*> extra_reals;
    {
       std::scoped_lock lock(registry.mutex);
       // Replace() handed out a new reference meanwhile
       if (device->references != 0)
-         return 0;
+         return;
       registry.facets.erase(device->device.real);
       extra_reals.reserve(device->facets.size());
       for (const auto& facet : device->facets)
@@ -240,11 +237,41 @@ ULONG STDMETHODCALLTYPE Release(Facet* self)
    for (IUnknown* extra : extra_reals)
       extra->Release();
    real->Release();
+}
+
+ULONG STDMETHODCALLTYPE Release(Facet* self)
+{
+   Device* device = self->owner;
+   IUnknown* const real = device->device.real;
+   const ULONG remaining = --device->references;
+   if (remaining != 0)
+      return remaining;
+
+   Registry& registry = GetRegistry();
+   std::scoped_lock lifetime_lock(registry.lifetime_mutex);
+   {
+      // Another thread's last release can have destroyed it meanwhile
+      std::scoped_lock lock(registry.mutex);
+      const auto it = registry.facets.find(real);
+      if (it == registry.facets.end() || it->second->owner != device || device->references != 0)
+         return 0;
+   }
+   if (device->is_in_use)
+   {
+      Scope::Guard scope;
+      if (device->is_in_use(real))
+      {
+         if (!std::exchange(device->idle, true))
+            Log::Info("Hooks: the game released device {} but holds its context, it stays", static_cast<void*>(real));
+         return 0;
+      }
+   }
+   Destroy(registry, device);
    return 0;
 }
 } // namespace
 
-bool Wrap(void** object, REFIID riid, IUnknown* device, ReleasedCallback on_released, bool& created)
+bool Wrap(void** object, REFIID riid, IUnknown* device, ReleasedCallback on_released, bool& created, InUseCallback is_in_use)
 {
    created = false;
    if (!object || !*object || !device)
@@ -268,6 +295,7 @@ bool Wrap(void** object, REFIID riid, IUnknown* device, ReleasedCallback on_rele
          proxy = new Device();
          proxy->device = {GetVtable(), device, proxy};
          proxy->on_released = on_released;
+         proxy->is_in_use = is_in_use;
          registry.facets.emplace(device, &proxy->device);
          registry.devices++;
          device->AddRef(); // The proxy's own reference
@@ -280,6 +308,31 @@ bool Wrap(void** object, REFIID riid, IUnknown* device, ReleasedCallback on_rele
    if (!added)
       returned->Release(); // The game's reference is the proxy's now
    return true;
+}
+
+void ReleaseIdle(InUseCallback has_output)
+{
+   Registry& registry = GetRegistry();
+   std::scoped_lock lifetime_lock(registry.lifetime_mutex);
+   std::vector<Device*> idle;
+   {
+      std::scoped_lock lock(registry.mutex);
+      for (const auto& [real, facet] : registry.facets)
+      {
+         if (facet == &facet->owner->device && facet->owner->idle && facet->owner->references == 0)
+            idle.push_back(facet->owner);
+      }
+   }
+   for (Device* device : idle)
+   {
+      bool in_use = false;
+      {
+         Scope::Guard scope;
+         in_use = device->is_in_use(device->device.real) && has_output(device->device.real);
+      }
+      if (!in_use)
+         Destroy(registry, device);
+   }
 }
 
 void Replace(void** object)

@@ -11,6 +11,7 @@
 
 #include "Common/Api.hpp"
 #include "Compatibility/ReShade/ReShade.hpp"
+#include "Effects/LowLatency/LowLatencyModule.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
 #include "Game/GameRegistry.hpp"
 #include "Resources/D3D11/D3D11Mirrors.hpp"
@@ -156,6 +157,7 @@ FgInfo GetFrameGenerationInfo()
       .has_ui = info.has_ui,
       .requested_multiplier = info.requested_multiplier,
       .max_multiplier = info.capabilities.max_generated_frames + 1,
+      .fps_limit = info.fps_limit,
       .presented_frames = info.presented_frames,
       .sdk_presented_frames = info.sdk_presented_frames,
       .sdk_status = info.sdk_status,
@@ -290,6 +292,16 @@ Status GetStatus(bool overlay_open)
          status.sr.supported_backends.emplace_back(Effects::SR::GetTypeName(Effects::SR::Type(i)));
    }
    status.fg = GetFrameGenerationInfo();
+   if (Effects::LowLatency::IsNeeded())
+   {
+      const Effects::LowLatency::RuntimeInfo low_latency = Effects::LowLatency::GetRuntimeInfo();
+      status.low_latency = {
+         .mode = int32_t(Effects::LowLatency::GetMode()),
+         .activity = std::string(Effects::LowLatency::GetActivityName(low_latency.activity)),
+         .latency_ms = low_latency.latency_ms,
+         .sleep_ms = low_latency.sleep_ms,
+      };
+   }
    const Performance::FramePacing pacing = Performance::GetFramePacing();
    status.frame_pacing = {.native_fps = pacing.native_fps, .output_fps = pacing.output_fps, .frame_time_ms = pacing.frame_time_ms};
    const Compatibility::Status mw = Compatibility::GetStatus();

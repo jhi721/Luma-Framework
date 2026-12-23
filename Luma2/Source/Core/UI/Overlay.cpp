@@ -20,6 +20,7 @@
 #include "Settings/SettingsRegistry.hpp"
 #include "Settings/SettingsStorage.hpp"
 #include "UI/OverlayInput.hpp"
+#include "UI/OverlayPlatformWindows.hpp"
 #include "UI/Icons.hpp"
 #include "UI/OverlayWindow.hpp"
 #include "UI/Style.hpp"
@@ -142,27 +143,6 @@ HWND SyncDetachedWindowHandle()
    return secondary;
 }
 
-// Secondary OS viewports are created on the presenting thread (often an RHI thread with no message loop): pump only their HWNDs' messages so detached windows stay responsive.
-void PumpPlatformWindowMessages()
-{
-   if (!window || !window->detached || !ImGui::GetCurrentContext())
-      return;
-   const ImGuiPlatformIO& platform_io = ImGui::GetPlatformIO();
-   for (int i = 1; i < platform_io.Viewports.Size; i++)
-   {
-      const ImGuiViewport* vp = platform_io.Viewports[i];
-      const HWND hwnd = vp ? static_cast<HWND>(vp->PlatformHandleRaw) : nullptr;
-      if (!hwnd || !IsWindow(hwnd))
-         continue;
-      MSG msg = {};
-      for (int count = 0; count < 64 && PeekMessageW(&msg, hwnd, 0, 0, PM_REMOVE); count++)
-      {
-         TranslateMessage(&msg);
-         DispatchMessageW(&msg);
-      }
-   }
-}
-
 void SaveSettings()
 {
    settings_changed = false;
@@ -198,6 +178,11 @@ std::unique_lock<std::recursive_mutex> Lock()
    return std::unique_lock(mutex);
 }
 
+std::unique_lock<std::recursive_mutex> TryLock()
+{
+   return std::unique_lock(mutex, std::try_to_lock);
+}
+
 bool AttachWindow(HWND hwnd, bool detached)
 {
    if (window || !hwnd)
@@ -220,6 +205,11 @@ bool AttachWindow(HWND hwnd, bool detached)
       ImGui::LoadIniSettingsFromMemory(layout.data(), layout.size());
    Fonts::Load();
    ImGui_ImplWin32_Init(hwnd);
+   if (detached && !PlatformWindows::Start())
+   {
+      detached = false;
+      io.ConfigFlags &= ~ImGuiConfigFlags_ViewportsEnable;
+   }
    window = Window{hwnd, ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd), detached};
    detached_active.store(detached, std::memory_order_relaxed);
    Hooks::Input::SetDetached(detached);
@@ -234,6 +224,7 @@ void DetachWindow()
    if (ImGui::GetCurrentContext() && ImGui::GetIO().WantSaveIniSettings)
       SaveLayout();
    ImGui_ImplWin32_Shutdown();
+   PlatformWindows::Stop();
    ImGui::DestroyContext();
    Input::Detach(window->hwnd);
    window.reset();
@@ -255,7 +246,6 @@ bool BeginPresent()
 
 void BuildFrame(Extent extent, Api api, DeviceData* device_data)
 {
-   PumpPlatformWindowMessages();
    ImGui_ImplWin32_NewFrame();
    ImGuiIO& io = ImGui::GetIO();
    // The back buffer may not have the window's size (stretched by DXGI): ImGui works in window coordinates
@@ -263,6 +253,12 @@ void BuildFrame(Extent extent, Api api, DeviceData* device_data)
       io.DisplayFramebufferScale = ImVec2(float(extent.width) / io.DisplaySize.x, float(extent.height) / io.DisplaySize.y);
    // Games often hide the cursor on the main window; detached OS windows always have the native hardware cursor
    io.MouseDrawCursor = open && !window->detached;
+   // A game with raw input can turn off the legacy mouse messages the backend follows (Mass Effect Andromeda in play): the buttons come from
+   // "OnRawMouse", the position from Windows
+   POINT position;
+   if (io.MouseDrawCursor && (Hooks::Input::GetRawInputFlags(window->hwnd) & Hooks::Input::RAW_INPUT_NO_LEGACY_MOUSE) &&
+      GetForegroundWindow() == window->hwnd && GetCursorPos(&position) && ScreenToClient(window->hwnd, &position))
+      io.AddMousePosEvent(float(position.x), float(position.y));
    // Follow the detached window's current monitor DPI when dragged across monitors
    const float dpi_scale = (window->detached && last_detached_hwnd && IsWindow(last_detached_hwnd))
       ? ImGui_ImplWin32_GetDpiScaleForHwnd(last_detached_hwnd)
@@ -290,9 +286,7 @@ void RenderPlatformWindows()
       if (current_hwnd)
       {
          ApplyDarkTitleBar(current_hwnd);
-         BringWindowToTop(current_hwnd);
-         SetForegroundWindow(current_hwnd);
-         SetFocus(current_hwnd);
+         PlatformWindows::Activate(current_hwnd);
          Log::Info("UI: detached OS window created");
       }
       else

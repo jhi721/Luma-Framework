@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 
+#include "Trace/Watches.hpp"
 #include "Utils/Json.hpp"
 
 namespace Luma {
@@ -29,6 +30,38 @@ constexpr uint32_t DEFAULT_TIMEOUT_MS = 15000;
 // Work that needs the render thread (the settings registry), run at the next present. Never held with another lock.
 std::mutex jobs_mutex;
 std::deque<std::shared_ptr<std::packaged_task<std::string()>>> jobs;
+
+// A tool that spans presents. Its lock is held while it steps: the waiting thread takes it to end it.
+struct Stepped
+{
+   std::mutex mutex;
+   std::function<std::optional<std::string>()> step; // Empty once it ended
+   std::promise<std::string> answer;
+   uint32_t presents = 0; // It stepped at
+};
+
+// Guarded by jobs_mutex
+std::vector<std::shared_ptr<Stepped>> stepped;
+
+// How often a waiting pipe thread looks at its client
+constexpr auto CLIENT_CHECK_INTERVAL = std::chrono::milliseconds(50);
+
+// Whether the answer came before the deadline and while the client is there
+bool Wait(const std::future<std::string>& result, uint32_t timeout_ms)
+{
+   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+   while (result.wait_until(std::min(deadline, std::chrono::steady_clock::now() + CLIENT_CHECK_INTERVAL)) != std::future_status::ready)
+   {
+      if (std::chrono::steady_clock::now() >= deadline || IsClientGone())
+         return false;
+   }
+   return true;
+}
+
+std::string TimeoutError(uint32_t timeout_ms)
+{
+   return Error(std::format("timed out after {} ms: the game isn't presenting (minimized, paused or loading)", timeout_ms));
+}
 } // namespace
 
 std::vector<std::string> GetIgnoredArgs(const Request& request, std::initializer_list<std::string_view> taken)
@@ -65,7 +98,7 @@ std::string RunOnRenderThread(std::function<std::string()> function, uint32_t ti
       std::scoped_lock lock(jobs_mutex);
       jobs.push_back(job);
    }
-   if (result.wait_for(std::chrono::milliseconds(timeout_ms)) == std::future_status::ready)
+   if (Wait(result, timeout_ms))
       return result.get();
    {
       std::scoped_lock lock(jobs_mutex);
@@ -74,7 +107,31 @@ std::string RunOnRenderThread(std::function<std::string()> function, uint32_t ti
    // It may have run meanwhile
    if (result.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
       return result.get();
-   return Error(std::format("timed out after {} ms: the game isn't presenting (minimized, paused or loading)", timeout_ms));
+   return TimeoutError(timeout_ms);
+}
+
+std::string RunAtPresents(std::function<std::optional<std::string>()> step, uint32_t timeout_ms)
+{
+   auto job = std::make_shared<Stepped>();
+   job->step = std::move(step);
+   std::future<std::string> result = job->answer.get_future();
+   {
+      std::scoped_lock lock(jobs_mutex);
+      stepped.push_back(job);
+   }
+   const bool answered = Wait(result, timeout_ms);
+   {
+      std::scoped_lock lock(jobs_mutex);
+      std::erase(stepped, job);
+   }
+   // A step that runs now ends first
+   std::scoped_lock lock(job->mutex);
+   job->step = nullptr;
+   if (answered || result.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
+      return result.get();
+   if (job->presents > 1)
+      return Error(std::format("timed out after {} ms and {} presents: raise 'timeout_ms', or ask for fewer frames", timeout_ms, job->presents));
+   return TimeoutError(timeout_ms);
 }
 
 bool GetBool(const Request& request, std::string_view key)
@@ -115,12 +172,27 @@ std::string FormatHash(uint32_t hash)
 void RunPendingJobs()
 {
    std::deque<std::shared_ptr<std::packaged_task<std::string()>>> pending;
+   std::vector<std::shared_ptr<Stepped>> running;
    {
       std::scoped_lock lock(jobs_mutex);
       pending.swap(jobs);
+      running = stepped;
    }
+   Trace::Watches::Update();
    for (const auto& job : pending)
       (*job)();
+   for (const std::shared_ptr<Stepped>& job : running)
+   {
+      std::scoped_lock lock(job->mutex);
+      if (!job->step)
+         continue;
+      job->presents++;
+      if (std::optional<std::string> answer = job->step())
+      {
+         job->step = nullptr;
+         job->answer.set_value(std::move(*answer));
+      }
+   }
 }
 } // namespace Mcp
 } // namespace Luma

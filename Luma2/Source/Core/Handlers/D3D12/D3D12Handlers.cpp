@@ -13,6 +13,7 @@
 #include "Effects/XeGTAO/D3D12/D3D12XeGTAO.hpp"
 #include "Effects/FrameGeneration/D3D12/D3D12FrameGenerationModule.hpp"
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
+#include "Effects/LowLatency/LowLatencyModule.hpp"
 #include "Effects/SuperResolution/D3D12/D3D12SuperResolution.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
 #include "Game/GameRegistry.hpp"
@@ -183,6 +184,7 @@ void OnDeviceDestroyed(ID3D12Device* device)
          Effects::Bloom::D3D12::ReleaseDeviceObjects(device);
          Effects::XeGTAO::D3D12::ReleaseDeviceObjects(device);
          Effects::SR::ReleaseDeviceObjects(device);
+         Effects::LowLatency::ReleaseDeviceObjects(device);
          Effects::FG::ReleaseDeviceObjects(device);
          Resources::Database::ReleaseDeviceObjects(device);
          Resources::Mirrors::ReleaseDeviceObjects(device);
@@ -290,6 +292,7 @@ HRESULT CreateRootSignature(std::span<const uint8_t> game_blob, void** root_sign
 {
    const Shaders::RootSignatures::D3D12::Extended extended = Shaders::IsNeeded() ? Shaders::RootSignatures::D3D12::Extend(game_blob) : Shaders::RootSignatures::D3D12::Extended{};
    uint32_t luma_parameter = UINT32_MAX;
+   bool game_parameters = false;
    bool luma_table = false;
    bool luma_samplers = false;
    HRESULT result = E_FAIL;
@@ -299,6 +302,7 @@ HRESULT CreateRootSignature(std::span<const uint8_t> game_blob, void** root_sign
       if (SUCCEEDED(result))
       {
          luma_parameter = extended.luma_parameter;
+         game_parameters = extended.game_parameters;
          luma_table = extended.table;
          luma_samplers = extended.static_samplers;
       }
@@ -315,7 +319,7 @@ HRESULT CreateRootSignature(std::span<const uint8_t> game_blob, void** root_sign
       if (const Microsoft::WRL::ComPtr<ID3D12RootSignature> created = GetCreatedObject<ID3D12RootSignature>(result, root_signature))
       {
          [[maybe_unused]] const Shaders::Database::D3D12::RootLayout* layout =
-            Shaders::Database::D3D12::TrackRootSignature(game_blob, created.Get(), luma_parameter, luma_table, luma_samplers);
+            Shaders::Database::D3D12::TrackRootSignature(game_blob, created.Get(), luma_parameter, luma_table, luma_samplers, game_parameters);
 #if DEVELOPMENT
          if (layout)
             Trace::Stats::D3D12::RecordRootSignature(*layout);
@@ -341,7 +345,7 @@ HRESULT CreateRootSignatureFromSubobjectInLibrary(std::span<const uint8_t> libra
                if (const Microsoft::WRL::ComPtr<ID3D12RootSignature> created = GetCreatedObject<ID3D12RootSignature>(result, root_signature))
                {
                   [[maybe_unused]] const Shaders::Database::D3D12::RootLayout* layout =
-                     Shaders::Database::D3D12::TrackRootSignature(embedded, created.Get(), extended.luma_parameter, extended.table, extended.static_samplers);
+                     Shaders::Database::D3D12::TrackRootSignature(embedded, created.Get(), extended.luma_parameter, extended.table, extended.static_samplers, extended.game_parameters);
 #if DEVELOPMENT
                   if (layout)
                      Trace::Stats::D3D12::RecordRootSignature(*layout);
@@ -705,6 +709,11 @@ void PreSetStencilRef([[maybe_unused]] ID3D12GraphicsCommandList* command_list, 
 #endif
 }
 
+void PreSetVertexBuffers(ID3D12GraphicsCommandList* command_list, UINT start, UINT count, const D3D12_VERTEX_BUFFER_VIEW* views)
+{
+   Game::Registry::Call(Game::Registry::GetD3D12Events().on_set_vertex_buffers, command_list, start, count, views);
+}
+
 // ---- Barriers, copies and clears ----
 
 std::span<const D3D12_RESOURCE_BARRIER> PreResourceBarrier(ID3D12GraphicsCommandList* command_list, std::span<const D3D12_RESOURCE_BARRIER> barriers)
@@ -848,6 +857,7 @@ bool PreClearRenderTargetView([[maybe_unused]] ID3D12GraphicsCommandList* comman
    if (Trace::Capture::IsCapturing())
       Trace::Capture::D3D12::AddClear(command_list, "ClearRenderTargetView", view, {color[0], color[1], color[2], color[3]});
 #endif
+   Game::Registry::Call(Game::Registry::GetD3D12Events().on_clear_render_target_view, command_list, view, color);
    if (Resources::Mirrors::IsNeeded())
       Resources::Mirrors::D3D12::PrepareClear(view, rect_count, rects, Resources::Mirrors::IsSwapping());
    return false;

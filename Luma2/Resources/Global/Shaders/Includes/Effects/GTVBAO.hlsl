@@ -53,7 +53,11 @@ bool XeGTAO_MainPassPrologue(uint2 pixCoord, Texture2D sourceViewspaceDepth, Sam
    float4 edgesLRTB = XeGTAO_CalculateEdges(viewspaceZ, pixLZ, pixRZ, pixTZ, pixBZ);
    edges = XeGTAO_PackEdges(edgesLRTB);
 
-#if XE_GTAO_GENERATE_NORMALS
+#if XE_GTAO_GENERATE_NORMALS || XE_GTAO_GENERATE_MISSING_NORMALS
+#if !XE_GTAO_GENERATE_NORMALS
+   // Only where the game's normals have none (XeGTAO_LoadViewspaceNormal() returns 0 there)
+   [branch] if (all(viewspaceNormal == 0.0))
+#endif
    {
       float3 CENTER = XeGTAO_ComputeViewspacePosition(normalizedScreenPos, viewspaceZ);
       float3 LEFT = XeGTAO_ComputeViewspacePosition(normalizedScreenPos + float2(-1.0, 0.0) * VIEWPORT_PIXEL_SIZE, pixLZ);
@@ -293,7 +297,16 @@ float3 GTVBAO_SpatioTemporalNoise(uint2 pixCoord, uint temporalIndex)
    return frac(0.5 + index * float3(0.8191725133961645, 0.6710436067037893, 0.5497004779019703));
 }
 
-// A game's own per pixel noise (slice, step and sector jitter in [0, 1))
+// A game's own per pixel noise (slice, step and sector jitter in [0, 1)). "GTVBAO_FAST_NOISE" 1 takes Core's "fast_noise" texture
+// (64 layers of 128x128 RGBA, filter adapted spatio-temporal noise) at "GTVBAO_FAST_NOISE_REGISTER", a layer per frame: it's made for
+// an accumulated AO, e.g. 1 slice under "XeGTAOTemporal.hlsl"'s history.
+#if GTVBAO_FAST_NOISE && !defined(GTVBAO_NOISE)
+#ifndef GTVBAO_FAST_NOISE_REGISTER
+#define GTVBAO_FAST_NOISE_REGISTER t4
+#endif
+Texture2DArray<float4> fast_noise : register(GTVBAO_FAST_NOISE_REGISTER);
+#define GTVBAO_NOISE(pixCoord) fast_noise.Load(int4((pixCoord) & 127u, uint(NoiseIndexRT) & 63u, 0)).xyz
+#endif
 #ifndef GTVBAO_NOISE
 #define GTVBAO_NOISE(pixCoord) GTVBAO_SpatioTemporalNoise(pixCoord, uint(NoiseIndexRT))
 #endif

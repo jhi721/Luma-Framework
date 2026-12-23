@@ -22,6 +22,7 @@
 #include "DeviceData/DeviceData.hpp"
 #include "Draw/Draw.hpp"
 #include "Effects/FrameGeneration/FrameGeneration.hpp"
+#include "Effects/LowLatency/LowLatency.hpp"
 #include "Effects/SuperResolution/SuperResolution.hpp"
 #include "Resources/Resources.hpp"
 #include "Notifications/Notifications.hpp"
@@ -146,6 +147,9 @@ struct Events
    void (*on_create_sampler_state)(ID3D11Device* device, D3D11_SAMPLER_DESC& desc) = nullptr;
    // CreateBlendState is reported as a DESC1 with logic ops disabled
    void (*on_create_blend_state)(ID3D11Device* device, D3D11_BLEND_DESC1& desc) = nullptr;
+   // The elements are the game's, gone after the callback: D3D11 can't query a layout's. A destroyed layout's address can come back.
+   void (*on_init_input_layout)(ID3D11Device* device, std::span<const D3D11_INPUT_ELEMENT_DESC> elements, ID3D11InputLayout* layout) = nullptr;
+   void (*on_input_layout_destroyed)(ID3D11Device* device, const ID3D11InputLayout* layout) = nullptr;
 
    // Render target binds, after Core swaps in mirrors (so the event sees the effective views): may edit the arrays (copies of the game's;
    // null when the game keeps the bound ones, D3D11_KEEP_*). True skips the bind.
@@ -195,6 +199,8 @@ struct Events
    std::vector<ShaderDraw> on_shader_draw;
    // For each call no on_shader_draw callback took
    DrawResult (*on_draw_or_dispatch)(const Call& call) = nullptr;
+   // Before each draw while Luma is off, when none of the above run: puts back what a draw callback left bound for the next draws
+   void (*on_draw_while_off)(ID3D11DeviceContext* context) = nullptr;
 
    void (*on_init_deferred_context)(ID3D11Device* device, ID3D11DeviceContext* context) = nullptr;
    void (*on_deferred_context_destroyed)(ID3D11Device* device, const ID3D11DeviceContext* context) = nullptr;
@@ -323,6 +329,10 @@ struct Events
    void (*on_set_root_uav)(ID3D12GraphicsCommandList* command_list, bool compute, UINT index, D3D12_GPU_VIRTUAL_ADDRESS address) = nullptr;
    void (*on_set_root_constants)(ID3D12GraphicsCommandList* command_list, bool compute, UINT index, UINT count, const void* values, UINT offset) = nullptr;
    void (*on_set_root_descriptor_table)(ID3D12GraphicsCommandList* command_list, bool compute, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE table) = nullptr;
+   // The game's vertex buffer binds, before the call. Null `views` unbinds the range.
+   void (*on_set_vertex_buffers)(ID3D12GraphicsCommandList* command_list, UINT start, UINT count, const D3D12_VERTEX_BUFFER_VIEW* views) = nullptr;
+   // The game's clears, before Core swaps in the mirror's view: `view` is the game's handle
+   void (*on_clear_render_target_view)(ID3D12GraphicsCommandList* command_list, D3D12_CPU_DESCRIPTOR_HANDLE view, const FLOAT color[4]) = nullptr;
 };
 
 } // namespace D3D12
@@ -428,6 +438,8 @@ struct Options
    Effects::SR::Options sr;
    // Luma's own Frame Generation (DLSS-G, XeSS-FG, FSR FG); reads the Scene inputs SR reads, optional HUDless
    Effects::FG::Options fg;
+   // NVIDIA Reflex, or Luma's frame pacer on other GPUs, on by default
+   Effects::LowLatency::Options low_latency;
    // Compatibility with SR and FG that ship with the game (Direct NGX, Streamline, native FSR, native XeSS / XeSS-FG)
    Compatibility::Options compatibility;
    GameDeviceDataType device_data;

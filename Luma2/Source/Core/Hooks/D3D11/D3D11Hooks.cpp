@@ -6,7 +6,9 @@
 #include <mutex>
 #include <utility>
 
+#include <Windows.h>
 #include <d3d11_4.h>
+#include <Psapi.h>
 #include <wrl/client.h>
 
 #include "Handlers/D3D11/D3D11Handlers.hpp"
@@ -19,6 +21,7 @@
 #include "Hooks/VtableSlots.h"
 #include "Hooks/DepthGuard.hpp"
 #include "Log/Log.hpp"
+#include "System/Modules.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -155,12 +158,21 @@ void(STDMETHODCALLTYPE* original_get_texture2d_desc1)(ID3D11Texture2D1* texture,
 void(STDMETHODCALLTYPE* original_get_texture3d_desc)(ID3D11Texture3D* texture, D3D11_TEXTURE3D_DESC* desc) = nullptr;
 void(STDMETHODCALLTYPE* original_get_texture3d_desc1)(ID3D11Texture3D1* texture, D3D11_TEXTURE3D_DESC1* desc) = nullptr;
 
+// D3D11 checks a new view against the texture through GetDesc itself. It needs the real format: with the game's, a typeless back buffer
+// looks fully typed and a view of another format in its family fails.
+MODULEINFO d3d11_module = {};
+
+bool IsD3D11Runtime(const void* caller)
+{
+   return uintptr_t(caller) - uintptr_t(d3d11_module.lpBaseOfDll) < d3d11_module.SizeOfImage;
+}
+
 template <auto& Original, typename Texture, typename Desc>
 void STDMETHODCALLTYPE GetTextureDesc(Texture* texture, Desc* desc)
 {
    Original(texture, desc);
    void* const caller = _ReturnAddress();
-   if (desc && Detours::IsGameCall(caller) && !ThirdPartyModules::IsMiddleware(caller))
+   if (desc && !IsD3D11Runtime(caller) && Detours::IsGameCall(caller) && !ThirdPartyModules::IsMiddleware(caller))
    {
       Scope::Guard scope;
       Handlers::PostGetDesc(texture, *desc);
@@ -183,6 +195,8 @@ bool ResolveDeferredContextVtable(ID3D11Device* device)
 void ResolveVtables(ID3D11Device* device)
 {
    Scope::Guard scope;
+   if (const HMODULE module = System::Modules::FindSystemModule(L"d3d11.dll"))
+      GetModuleInformation(GetCurrentProcess(), module, &d3d11_module, sizeof(d3d11_module));
    Vtables::Set(Vtables::Interface::D3D11Device, device, DEVICE_VERSIONS);
 
    ComPtr<ID3D11DeviceContext> immediate_context;
@@ -207,6 +221,15 @@ void ResolveVtables(ID3D11Device* device)
 void OnDeviceReleased(IUnknown* device)
 {
    Handlers::OnDeviceDestroyed(static_cast<ID3D11Device*>(device));
+}
+
+// Someone else holds the immediate context, and draws with it: a game may keep only that (Mass Effect Andromeda does)
+bool IsContextHeld(IUnknown* device)
+{
+   ComPtr<ID3D11DeviceContext> context;
+   static_cast<ID3D11Device*>(device)->GetImmediateContext(&context);
+   context->AddRef();
+   return context->Release() > 1;
 }
 
 // Gives the game the proxy. Returns the real device, null if Luma ignores it.
@@ -237,8 +260,9 @@ ID3D11Device* OnDeviceCreated(HRESULT result, ID3D11Device** device_pointer, ID3
       }
    }
 
+   DeviceProxy::ReleaseIdle([](IUnknown* idle) { return Handlers::HasLiveSwapchain(static_cast<ID3D11Device*>(idle)); });
    bool created = false;
-   DeviceProxy::Wrap(reinterpret_cast<void**>(device_pointer), __uuidof(ID3D11Device), device, &OnDeviceReleased, created);
+   DeviceProxy::Wrap(reinterpret_cast<void**>(device_pointer), __uuidof(ID3D11Device), device, &OnDeviceReleased, created, &IsContextHeld);
    if (created)
    {
       Scope::Guard scope;
@@ -278,6 +302,40 @@ HRESULT WINAPI CreateDevice(IDXGIAdapter* adapter, D3D_DRIVER_TYPE driver_type, 
    return result;
 }
 
+// The two steps of D3D11CreateDeviceAndSwapChain, through the hooks of a game that calls them itself
+HRESULT CreateDeviceThenSwapChain(IDXGIAdapter* adapter, D3D_DRIVER_TYPE driver_type, HMODULE software, UINT flags,
+   const D3D_FEATURE_LEVEL* feature_levels, UINT feature_level_count, UINT sdk_version,
+   const DXGI_SWAP_CHAIN_DESC& swapchain_desc, IDXGISwapChain** swapchain,
+   ID3D11Device** device, D3D_FEATURE_LEVEL* feature_level, ID3D11DeviceContext** immediate_context)
+{
+   *swapchain = nullptr;
+   HRESULT result = CreateDevice(adapter, driver_type, software, flags, feature_levels, feature_level_count, sdk_version, device, feature_level,
+      immediate_context);
+   if (FAILED(result))
+      return result;
+   ComPtr<IDXGIDevice> dxgi_device;
+   ComPtr<IDXGIAdapter> device_adapter;
+   ComPtr<IDXGIFactory> factory;
+   result = (*device)->QueryInterface(IID_PPV_ARGS(&dxgi_device));
+   if (SUCCEEDED(result))
+      result = dxgi_device->GetAdapter(&device_adapter);
+   if (SUCCEEDED(result))
+      result = device_adapter->GetParent(IID_PPV_ARGS(&factory));
+   if (SUCCEEDED(result))
+   {
+      DXGI_SWAP_CHAIN_DESC desc = swapchain_desc;
+      result = factory->CreateSwapChain(*device, &desc, swapchain);
+   }
+   if (FAILED(result))
+   {
+      // As the runtime does
+      if (immediate_context && *immediate_context)
+         std::exchange(*immediate_context, nullptr)->Release();
+      std::exchange(*device, nullptr)->Release();
+   }
+   return result;
+}
+
 HRESULT WINAPI CreateDeviceAndSwapChain(IDXGIAdapter* adapter, D3D_DRIVER_TYPE driver_type, HMODULE software, UINT flags,
    const D3D_FEATURE_LEVEL* feature_levels, UINT feature_level_count, UINT sdk_version,
    const DXGI_SWAP_CHAIN_DESC* swapchain_desc, IDXGISwapChain** swapchain,
@@ -287,6 +345,9 @@ HRESULT WINAPI CreateDeviceAndSwapChain(IDXGIAdapter* adapter, D3D_DRIVER_TYPE d
    DXGI_SWAP_CHAIN_DESC requested_swapchain_desc = {};
    bool has_requested_swapchain_desc = false;
    const bool game_call = !Scope::IsActive();
+   if (game_call && swapchain_desc && swapchain && device && Handlers::NeedsDeviceBeforeSwapchain())
+      return CreateDeviceThenSwapChain(adapter, driver_type, software, flags, feature_levels, feature_level_count, sdk_version, *swapchain_desc, swapchain,
+         device, feature_level, immediate_context);
    const D3D_FEATURE_LEVEL game_feature_level = GetGameFeatureLevel(feature_levels, feature_level_count);
    const UINT game_flags = flags;
    if (game_call)

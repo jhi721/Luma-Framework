@@ -1,5 +1,6 @@
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -11,6 +12,9 @@
 #include "Resources/D3D11/D3D11ResourceAllocator.hpp"
 #include "System/Modules.hpp"
 #include "System/Paths.hpp"
+
+#include "Effects/FrameGeneration/D3D12/FGBridgeProtocol.hpp"
+#include "FrameGeneration.hpp"
 
 // Core's game registration entry point. The helper never starts the game hooks.
 namespace Luma::Game {
@@ -149,11 +153,17 @@ int Run(HANDLE parent, HANDLE request, HANDLE reply, Message& message)
 int wmain(int argc, wchar_t** argv)
 {
    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
-   if (argc != 5)
+   const bool generates_frames = argc == 4 && std::wstring_view(argv[1]) == Luma::Effects::FG::Bridge::HELPER_ARGUMENT;
+   if (argc != 5 && !generates_frames)
       return 1;
-   const Handle parent(OpenProcess(PROCESS_DUP_HANDLE | SYNCHRONIZE, FALSE, wcstoul(argv[1], nullptr, 10)));
+   const Handle parent(OpenProcess(PROCESS_DUP_HANDLE | SYNCHRONIZE, FALSE, wcstoul(argv[generates_frames ? 2 : 1], nullptr, 10)));
    if (!parent.IsValid())
       return 1;
+   if (generates_frames)
+   {
+      const Handle mapping = Duplicate(parent.Get(), wcstoull(argv[3], nullptr, 10));
+      return mapping.IsValid() ? RunFrameGeneration(parent.Get(), mapping.Get()) : 1;
+   }
    const Handle mapping = Duplicate(parent.Get(), wcstoull(argv[2], nullptr, 10));
    const Handle request = Duplicate(parent.Get(), wcstoull(argv[3], nullptr, 10));
    const Handle reply = Duplicate(parent.Get(), wcstoull(argv[4], nullptr, 10));

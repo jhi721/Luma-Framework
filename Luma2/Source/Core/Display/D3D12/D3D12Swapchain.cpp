@@ -5,6 +5,7 @@
 
 #include <dxgi1_4.h>
 
+#include "Display/Swapchain.hpp"
 #include "Resources/D3D12/D3D12Mirrors.hpp"
 #include "Resources/D3D12/D3D12ResourceAllocator.hpp"
 #include "Resources/D3D12/D3D12ResourceDatabase.hpp"
@@ -47,7 +48,7 @@ ComPtr<ID3D12Resource> CreateBuffer(ID3D12Device* device, const DXGI::BufferDesc
    Resources::Descriptors::D3D12::TrackResource(buffer.Get());
 #endif
    if (Resources::Mirrors::IsNeeded())
-      Resources::Mirrors::D3D12::UpgradeResource(device, buffer.Get(), D3D12_RESOURCE_STATE_COMMON, nullptr, false);
+      Resources::Mirrors::D3D12::UpgradeResource(device, buffer.Get(), D3D12_RESOURCE_STATE_COMMON, nullptr, false, UpgradesBuffer());
    return buffer;
 }
 

@@ -43,6 +43,7 @@ struct RootLayout
    // The first of Luma's root parameters (Shaders::RootSignatures::D3D12), UINT32_MAX for a signature that wasn't extended
    uint32_t luma_parameter = UINT32_MAX;
    bool luma_table = false; // Luma's texture table follows its cbuffers (Shaders::RootSignatures::D3D12::LUMA_TABLE_PARAMETER)
+   bool game_parameters = false; // Then Resources::Bindings::Options::game_root_parameters
 };
 
 enum class PipelineKind : uint8_t
@@ -148,8 +149,10 @@ std::optional<GraphicsState> GetGraphicsState(const DescCopy& desc);
 
 // Any thread; `luma_parameter` is UINT32_MAX when unextended
 const RootLayout* TrackRootSignature(std::span<const uint8_t> blob, ID3D12RootSignature* root_signature, uint32_t luma_parameter, bool luma_table,
-   bool luma_samplers = false);
+   bool luma_samplers = false, bool game_parameters = false);
 const RootLayout* FindRootLayout(ID3D12RootSignature* root_signature);
+// The first of Resources::Bindings::Options::game_root_parameters in the signature, none where they didn't fit
+std::optional<uint32_t> GetGameParameter(const RootLayout& layout);
 // Any thread: the game created (or loaded) `pipeline` from `desc`, `copy` (null when not copied) its deep copy
 const Pipeline* TrackPipeline(ID3D12Device* device, const PipelineDesc& desc, std::shared_ptr<const DescCopy> copy, bool from_library, ID3D12PipelineState* pipeline);
 const Pipeline* FindPipeline(ID3D12PipelineState* pipeline);

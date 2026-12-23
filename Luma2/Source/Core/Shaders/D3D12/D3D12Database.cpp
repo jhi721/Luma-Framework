@@ -347,6 +347,7 @@ void HashRootSignature(uint64_t& hash, ID3D12RootSignature* root_signature)
       return;
    HashValue(hash, layout->luma_parameter);
    HashValue(hash, layout->luma_table);
+   HashValue(hash, layout->game_parameters);
    HashValue(hash, uint32_t(layout->static_sampler_descs.size()));
    HashValue(hash, Resources::Bindings::GetOptions().d3d12_space);
 }
@@ -798,7 +799,7 @@ bool TargetFormats::Any() const
 // ---- Root signature and pipeline tracking ----
 
 const RootLayout* TrackRootSignature(std::span<const uint8_t> blob, ID3D12RootSignature* root_signature, uint32_t luma_parameter, bool luma_table,
-   bool luma_samplers)
+   bool luma_samplers, bool game_parameters)
 {
    // The driver returns the same object for the same blob
    if (const RootLayout* existing = FindRootLayout(root_signature))
@@ -808,6 +809,7 @@ const RootLayout* TrackRootSignature(std::span<const uint8_t> blob, ID3D12RootSi
    filled->blob.assign(blob.begin(), blob.end());
    filled->luma_parameter = luma_parameter;
    filled->luma_table = luma_parameter != UINT32_MAX && luma_table;
+   filled->game_parameters = luma_parameter != UINT32_MAX && game_parameters;
    if (!ReadLayout(blob, *filled))
    {
       Log::Warning("D3D12: root signature {} ({} bytes) couldn't be read", static_cast<void*>(root_signature), blob.size());
@@ -843,6 +845,13 @@ const RootLayout* TrackRootSignature(std::span<const uint8_t> blob, ID3D12RootSi
 const RootLayout* FindRootLayout(ID3D12RootSignature* root_signature)
 {
    return root_signature ? Hooks::Lifetime::GetState<RootLayout>(root_signature) : nullptr;
+}
+
+std::optional<uint32_t> GetGameParameter(const RootLayout& layout)
+{
+   if (!layout.game_parameters)
+      return std::nullopt;
+   return layout.luma_parameter + RootSignatures::D3D12::LUMA_PARAMETER_COUNT + (layout.luma_table ? 1 : 0);
 }
 
 const Pipeline* TrackPipeline(ID3D12Device* device, const PipelineDesc& desc, std::shared_ptr<const DescCopy> copy, bool from_library, ID3D12PipelineState* pipeline)

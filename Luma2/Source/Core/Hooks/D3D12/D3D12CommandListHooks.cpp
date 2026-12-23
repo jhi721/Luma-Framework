@@ -152,6 +152,13 @@ void STDMETHODCALLTYPE OMSetStencilRef(ID3D12GraphicsCommandList* command_list, 
    original<&OMSetStencilRef>(command_list, stencil_ref);
 }
 
+void STDMETHODCALLTYPE IASetVertexBuffers(ID3D12GraphicsCommandList* command_list, UINT start, UINT count, const D3D12_VERTEX_BUFFER_VIEW* views)
+{
+   if (Detours::IsGameCall(_ReturnAddress()))
+      Detours::Report(&Handlers::PreSetVertexBuffers, command_list, start, count, views);
+   original<&IASetVertexBuffers>(command_list, start, count, views);
+}
+
 // ---- Barriers, copies and clears ----
 
 // Handlers may change resources/handles for mirrors or skip the call.
@@ -366,6 +373,7 @@ void InstallD3D12CommandList(const D3D12::Functions& functions)
                                    ListHook<&OMSetStencilRef>(LumaSlot_ID3D12GraphicsCommandList_OMSetStencilRef, "ID3D12GraphicsCommandList::OMSetStencilRef"),
                                 });
 
+   add(Function::SetVertexBuffers, {ListHook<&IASetVertexBuffers>(LumaSlot_ID3D12GraphicsCommandList_IASetVertexBuffers, "ID3D12GraphicsCommandList::IASetVertexBuffers")});
    add(Function::ResourceBarrier, {ListHook<&ResourceBarrier>(LumaSlot_ID3D12GraphicsCommandList_ResourceBarrier, "ID3D12GraphicsCommandList::ResourceBarrier")});
    add(Function::Copy, {
                           ListHook<&CopyResource>(LumaSlot_ID3D12GraphicsCommandList_CopyResource, "ID3D12GraphicsCommandList::CopyResource"),

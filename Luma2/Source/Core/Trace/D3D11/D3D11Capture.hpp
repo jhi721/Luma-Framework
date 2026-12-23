@@ -47,6 +47,15 @@ void AddSrPass(ID3D11DeviceContext* context, const SrInfo& info, ID3D11Resource*
 
 // ---- Cbuffer tracking and shader skipping ----
 
+struct BoundConstantBuffer
+{
+   Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+   // The D3D11.1 range, 0 when the whole buffer is bound
+   uint32_t first_constant = 0;
+   uint32_t constant_count = 0;
+};
+
+BoundConstantBuffer GetConstantBuffer(ID3D11DeviceContext* context, ShaderStage stage, uint32_t slot);
 // A skip action on any shader in stages skips the whole call.
 bool IsSkipped(ID3D11DeviceContext* context, Shaders::StageSet stages);
 // While Track is active, before the game's draw callbacks: copies the tracked slot if this is the tracked call (`stages` are the

@@ -24,6 +24,23 @@ struct Options
    // Decode gamma 2.2 before filtering and re-encode afterwards. Leave off for linear or hardware sRGB views.
    bool gamma_encoded = false;
 };
+
+// Fixed for the process, compiled into Core's shaders
+struct Features
+{
+   // Filmic SMAA's morphological edge suppression in place of the local contrast adaptation. EdgeDetection::Color only.
+   bool morphological_edges = false;
+   // `predication` already is the edge-ness of the pixel's left and top edges (0.5 = an edge), from "Includes/Effects/DepthEdges.hlsl",
+   // rather than a value to compare with the neighbors'
+   bool edgeness_predication = false;
+   // The shaders of D3D11::DrawT2x
+   bool t2x = false;
+   // Its velocity is in UV space (the delta from the current to the previous position), not in pixels
+   bool t2x_uv_velocity = false;
+};
+
+// Init only, with Game::Options::smaa
+void SetFeatures(const Features& features);
 } // namespace SMAA
 } // namespace Effects
 } // namespace Luma

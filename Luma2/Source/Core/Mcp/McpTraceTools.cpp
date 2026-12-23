@@ -16,11 +16,16 @@
 
 #include "Resources/ResourceChains.hpp"
 #include "Shaders/ShaderDatabase.hpp"
+#include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShaderVariants.hpp"
+#include "Shaders/ShadersModule.hpp"
+#include "System/Paths.hpp"
 #include "Trace/Cbuffers.hpp"
 #include "Trace/FrameCapture.hpp"
+#include "Trace/Watches.hpp"
 #include "Utils/Format.hpp"
 #include "Utils/Json.hpp"
+#include "Utils/Strings.hpp"
 
 namespace Luma {
 namespace Mcp {
@@ -43,9 +48,13 @@ struct TraceCapture
    size_t count = 0; // Entries of the last capture
    uint32_t frames_captured = 0;
    std::optional<bool> trigger_found;
+   // Waiting for the trigger by its draws: the presents it took, and the one it drew at
+   std::optional<uint32_t> frames_watched;
+   std::optional<uint64_t> trigger_frame;
    std::optional<std::vector<size_t>> trigger_indices;
    std::optional<size_t> distinct_shaders;
    std::optional<std::vector<HashCount>> hash_counts;
+   std::optional<std::string> note;
    std::vector<std::string> ignored_args;
 };
 
@@ -272,6 +281,16 @@ struct TraceSrInfo
    float velocity_factor = 1.f;
 };
 
+// The primary shader's replacement, as an offline compile needs it
+struct TraceCustomShader
+{
+   std::string file; // Absolute
+   bool is_hlsl = true;
+   bool compilation_failed = false;
+   std::map<std::string, std::string> defines; // Its own, besides get_settings' compile_defines
+   std::vector<std::string> include_dirs; // The shader roots, in lookup order
+};
+
 struct TraceGet
 {
    bool ok = true;
@@ -304,9 +323,11 @@ struct TraceGet
    std::optional<TraceCpuAccess> cpu_access;
    std::optional<std::array<float, 4>> clear_values;
    std::vector<TraceShader> shaders;
+   std::optional<TraceCustomShader> custom_shader;
    TraceDraw draw;
    std::optional<TraceDepthStencil> depth_stencil;
    std::optional<TraceRasterizer> rasterizer;
+   std::optional<std::array<float, 4>> viewport0; // The first one's x, y, width and height
    std::optional<size_t> viewport_count;
    std::optional<std::vector<std::array<float, 6>>> viewports;
    std::optional<bool> viewports_scaled;
@@ -360,6 +381,22 @@ std::optional<std::string> GetVariantName(const Trace::Capture::Shader& shader)
    if (shader.variant)
       return std::string(Shaders::Variants::GetName(*shader.variant));
    return shader.variants.empty() ? std::nullopt : std::optional<std::string>("original");
+}
+
+std::optional<Replies::TraceCustomShader> FindCustomShader(uint32_t hash)
+{
+   const std::shared_ptr<Shaders::Store> store = Shaders::GetShownStore();
+   for (const Shaders::Variants::Variant& variant : store ? Shaders::Variants::GetVariants(*store, hash) : std::vector<Shaders::Variants::Variant>())
+   {
+      if (variant.source != Shaders::Variants::Source::File)
+         continue;
+      const std::span<const std::filesystem::path> roots = System::Paths::GetShaderRoots();
+      Replies::TraceCustomShader custom_shader = {.file = Utils::Strings::ToUtf8(System::Paths::Find(roots, variant.file)), .compilation_failed = variant.failed, .defines = {{"_" + FormatHash(hash), "1"}}};
+      for (const std::filesystem::path& root : roots)
+         custom_shader.include_dirs.push_back(Utils::Strings::ToUtf8(root));
+      return custom_shader;
+   }
+   return std::nullopt;
 }
 
 std::string_view GetTypeName(EventType type)
@@ -473,11 +510,87 @@ std::shared_ptr<const Trace::Capture::Frame> CaptureFrame(std::chrono::steady_cl
    Trace::Capture::Request();
    while (Trace::Capture::GetLast() == previous)
    {
-      if (std::chrono::steady_clock::now() > deadline)
+      if (std::chrono::steady_clock::now() > deadline || IsClientGone())
          return nullptr;
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
    }
    return Trace::Capture::GetLast();
+}
+
+constexpr size_t MAX_TRIGGER_INDICES = 32;
+
+std::vector<size_t> FindTrigger(const Trace::Capture::Frame& frame, uint32_t hash)
+{
+   std::vector<size_t> indices;
+   for (size_t i = 0; i < frame.events.size() && indices.size() < MAX_TRIGGER_INDICES; i++)
+   {
+      if (std::ranges::any_of(frame.events[i].shaders, [&](const Trace::Capture::Shader& shader) { return shader.hash == hash; }))
+         indices.push_back(i);
+   }
+   return indices;
+}
+
+// Waits for the trigger by its draws alone, which costs the game nothing, and captures the frame after one that drew it
+std::string CaptureAtTrigger(uint32_t trigger, uint32_t max_frames, uint32_t timeout, Replies::TraceCapture reply)
+{
+   if (!Trace::Watches::ArmTrigger(trigger))
+      return Error("another client's luma_trace_capture waits for a trigger");
+   uint32_t watched = 0;
+   uint64_t trigger_frame = 0;
+   bool capturing = false;
+   std::shared_ptr<const Trace::Capture::Frame> previous;
+   const auto capture = [&] {
+      capturing = true;
+      previous = Trace::Capture::GetLast();
+      Trace::Capture::Request();
+   };
+   const std::string answer = RunAtPresents(
+      [&]() -> std::optional<std::string> {
+         if (!capturing)
+         {
+            watched++;
+            if (Trace::Watches::TakeTriggerDraws() != 0)
+            {
+               trigger_frame = Shaders::GetFrame();
+               capture();
+               return std::nullopt;
+            }
+            if (watched < max_frames)
+               return std::nullopt;
+            reply.trigger_found = false;
+            reply.trigger_indices.emplace();
+            reply.frames_watched = watched;
+            reply.note = "the shader didn't draw (or not in the frames captured after one it drew in: every_frame=true captures those too)";
+            return Utils::Json::Write(reply);
+         }
+         const std::shared_ptr<const Trace::Capture::Frame> frame = Trace::Capture::GetLast();
+         if (!frame || frame == previous)
+            return std::nullopt;
+         reply.frames_captured++;
+         reply.count = frame->events.size();
+         std::vector<size_t> indices = FindTrigger(*frame, trigger);
+         if (indices.empty() && watched + reply.frames_captured < max_frames)
+         {
+            // A pass that skips frames can miss a few captures, one that stopped drawing is waited for again
+            constexpr uint32_t MAX_CAPTURES_IN_A_ROW = 4;
+            if (reply.frames_captured % MAX_CAPTURES_IN_A_ROW != 0)
+               capture();
+            else
+            {
+               capturing = false;
+               Trace::Watches::TakeTriggerDraws();
+            }
+            return std::nullopt;
+         }
+         reply.trigger_found = !indices.empty();
+         reply.trigger_indices = std::move(indices);
+         reply.frames_watched = watched;
+         reply.trigger_frame = trigger_frame;
+         return Utils::Json::Write(reply);
+      },
+      timeout);
+   Trace::Watches::DisarmTrigger();
+   return answer;
 }
 
 template <typename Reply>
@@ -526,12 +639,15 @@ std::string TraceCapture(const Request& request)
    std::optional<uint32_t> trigger;
    if (request.args.contains("trigger") && !(trigger = GetHash(request, "trigger")))
       return Error("'trigger' is a shader hash, like 0x12345678");
-   const uint32_t max_frames = GetNumber(request, "max_frames", 120, 1, 3600);
+   const bool every_frame = GetBool(request, "every_frame");
+   const uint32_t max_frames = GetNumber(request, "max_frames", every_frame ? 120 : 3600, 1, 36000);
    const uint32_t frames = trigger ? 1 : GetNumber(request, "frames", 1, 1, 600);
    const uint32_t timeout = GetTimeout(request);
    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
    Replies::TraceCapture reply;
-   reply.ignored_args = GetIgnoredArgs(request, {"trigger", "max_frames", "frames", "top", "summary"});
+   reply.ignored_args = GetIgnoredArgs(request, {"trigger", "max_frames", "every_frame", "frames", "top", "summary"});
+   if (trigger && !every_frame)
+      return CaptureAtTrigger(*trigger, max_frames, timeout, std::move(reply));
    // Draws per shader hash, per captured frame
    std::map<uint32_t, std::pair<ShaderStage, std::vector<uint32_t>>> counts;
    while (true)
@@ -543,12 +659,7 @@ std::string TraceCapture(const Request& request)
       reply.count = frame->events.size();
       if (trigger)
       {
-         std::vector<size_t> indices;
-         for (size_t i = 0; i < frame->events.size() && indices.size() < 32; i++)
-         {
-            if (std::ranges::any_of(frame->events[i].shaders, [&](const Trace::Capture::Shader& shader) { return shader.hash == *trigger; }))
-               indices.push_back(i);
-         }
+         std::vector<size_t> indices = FindTrigger(*frame, *trigger);
          if (indices.empty() && reply.frames_captured < max_frames)
             continue;
          reply.trigger_found = !indices.empty();
@@ -720,6 +831,8 @@ std::string TraceGet(const Request& request)
       if (shader.forced != Shaders::Variants::Choice::Auto)
          entry.forced = std::string(Shaders::Variants::GetName(shader.forced));
    }
+   if (const Trace::Capture::Shader* primary = Trace::Capture::GetPrimaryShader(event); primary && primary->variant == Shaders::Variants::Source::File)
+      reply.custom_shader = FindCustomShader(primary->hash);
    reply.draw = {.vertex_count = event.indexed ? 0 : event.vertex_or_index_count,
       .instance_count = event.instance_count,
       .first_vertex = event.indexed ? 0 : event.start_vertex_or_index,
@@ -746,6 +859,8 @@ std::string TraceGet(const Request& request)
       const Trace::Capture::Rasterizer& rasterizer = event.rasterizer;
       reply.rasterizer = Replies::TraceRasterizer{rasterizer.state_bound, rasterizer.cull, rasterizer.fill, rasterizer.front_ccw, rasterizer.depth_bias,
          rasterizer.slope_scaled_depth_bias, rasterizer.depth_clip, rasterizer.scissor_enable, rasterizer.multisample};
+      if (!event.viewports.empty())
+         reply.viewport0 = {event.viewports[0][0], event.viewports[0][1], event.viewports[0][2], event.viewports[0][3]};
       reply.viewport_count = event.viewports.size();
       reply.viewports = event.viewports;
       if (event.viewports_scaled)

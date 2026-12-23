@@ -11,11 +11,17 @@ namespace Hooks {
 namespace DeviceProxy {
 // With the device's base interface, inside a Luma scope
 using ReleasedCallback = void (*)(IUnknown* device);
+// Whether the game can still use a device it holds no pointer to (D3D11 keeps it alive through its context)
+using InUseCallback = bool (*)(IUnknown* device);
 
 // Replaces `*object`, interface `riid` of `device` (its base interface) just returned by the API, with the proxy's, moving
 // its reference to the proxy. A device seen for the first time gets a proxy (`created`). False, leaving `*object` alone, if
 // proxies don't cover `riid`.
-bool Wrap(void** object, REFIID riid, IUnknown* device, ReleasedCallback on_released, bool& created);
+bool Wrap(void** object, REFIID riid, IUnknown* device, ReleasedCallback on_released, bool& created, InUseCallback is_in_use = nullptr);
+
+// Releases the devices kept only because `is_in_use` said so, unless it still does and `has_output` too: Luma's own references can be
+// all that's left. Before a new device takes their place.
+void ReleaseIdle(InUseCallback has_output);
 
 // The same for an `*object` that may be an interface of a proxied device (a child's GetDevice)
 void Replace(void** object);

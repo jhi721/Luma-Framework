@@ -339,12 +339,23 @@ struct Options
 namespace Luma {
 namespace Resources {
 namespace Bindings {
+// A root parameter of the game's own patched shaders, appended after Luma's to every D3D12 root signature that has room for all of them
+struct GameRootParameter
+{
+   D3D12_ROOT_PARAMETER_TYPE type = D3D12_ROOT_PARAMETER_TYPE_CBV; // A root descriptor or 32 bit constants, not a table
+   uint32_t shader_register = 0;
+   uint32_t constant_count = 0; // 32 bit constants only
+};
+
 struct Options
 {
    uint32_t d3d12_space = 100; // 0 falls back to space 0 at D3D11's slots
    bool static_samplers = false; // Opt-in: alters every extended root signature
    bool track_cbuffers = false; // D3D12: track upload-heap cbuffers and descriptors for Resources::Database::ReadBoundCBuffer
    bool track_compute = false; // D3D12: replay root arguments after Draw compute passes
+   // D3D12: in space `game_space`. The mod sets them on the list for its own draws, at Shaders::Database::D3D12::GetGameParameter's index.
+   std::vector<GameRootParameter> game_root_parameters;
+   uint32_t game_space = 51;
 };
 } // namespace Bindings
 } // namespace Resources

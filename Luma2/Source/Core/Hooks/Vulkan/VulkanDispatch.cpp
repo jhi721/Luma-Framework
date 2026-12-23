@@ -152,7 +152,7 @@ void RegisterSurface(VkSurfaceKHR surface, HWND hwnd)
    if (surface == VK_NULL_HANDLE || !hwnd)
       return;
    std::unique_lock lock(surface_mutex);
-   surfaces[reinterpret_cast<uint64_t>(surface)] = hwnd;
+   surfaces[(uint64_t)surface] = hwnd;
 }
 
 void UnregisterSurface(VkSurfaceKHR surface)
@@ -160,7 +160,7 @@ void UnregisterSurface(VkSurfaceKHR surface)
    if (surface == VK_NULL_HANDLE)
       return;
    std::unique_lock lock(surface_mutex);
-   surfaces.erase(reinterpret_cast<uint64_t>(surface));
+   surfaces.erase((uint64_t)surface);
 }
 
 HWND FindSurfaceWindow(VkSurfaceKHR surface)
@@ -168,7 +168,7 @@ HWND FindSurfaceWindow(VkSurfaceKHR surface)
    if (surface == VK_NULL_HANDLE)
       return nullptr;
    std::shared_lock lock(surface_mutex);
-   const auto it = surfaces.find(reinterpret_cast<uint64_t>(surface));
+   const auto it = surfaces.find((uint64_t)surface);
    return it != surfaces.end() ? it->second : nullptr;
 }
 

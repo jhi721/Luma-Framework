@@ -4,6 +4,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -21,11 +24,20 @@ enum class ViewKind : uint8_t
    Depth,
    Stencil,
    Swapchain, // The back buffer at present, before Luma's overlay
+   ConstantBuffer, // Of a game shader's call
+};
+
+struct View
+{
+   ViewKind kind = ViewKind::RenderTarget;
+   uint32_t slot = 0;
+   uint32_t mip = 0;
 };
 
 struct Target
 {
-   ViewKind view = ViewKind::RenderTarget;
+   // All read at the same call. The swapchain is read alone.
+   std::vector<View> views;
    // The call: the n-th call of the shader at `stage` in the frame (Track's instance), unused for the swapchain
    uint32_t hash = 0;
    ShaderStage stage = ShaderStage::Pixel;
@@ -33,8 +45,8 @@ struct Target
    // Instead of a game shader's call: the n-th (`instance`) run in the frame of Luma's pass of this name (its pixel shader's, as the
    // trace lists it). D3D12 fullscreen passes: their render targets and their pixel shader's resources, Luma textures included.
    std::string luma_pass;
-   uint32_t slot = 0;
-   uint32_t mip = 0;
+   // What the copies of the views can add up to: one past it is refused, the smaller ones after it aren't
+   uint64_t max_bytes = UINT64_MAX;
    // A mirrored view: read the game's resource instead of Luma's mirror of it
    bool original = false;
 };
@@ -60,31 +72,45 @@ struct Texture
    std::vector<std::byte> bytes;
 };
 
+struct ConstantBuffer
+{
+   std::string resource;
+   uint32_t first_constant = 0; // The bound range, 0 when the whole buffer is
+   uint32_t constant_count = 0;
+   std::vector<std::byte> contents; // Of the bound range
+};
+
+// One of the two, or the error
 struct Result
 {
    std::optional<Texture> texture;
+   std::optional<ConstantBuffer> constant_buffer;
    std::string error;
 };
 
-// Pipe thread; one readback at a time: arms and waits until deadline; draw copies, present finishes, then disarms.
-Result Read(const Target& target, std::chrono::steady_clock::time_point deadline);
+// Pipe thread; one readback at a time: arms and waits until the deadline or `is_cancelled`; draw copies, present finishes, then disarms.
+// A result per view, or why the call wasn't read.
+std::expected<std::vector<Result>, std::string> Read(Target target, std::chrono::steady_clock::time_point deadline, const std::function<bool()>& is_cancelled = nullptr);
 
 // Any thread, on the draw path
 bool IsArmed();
-// The armed target, if any
-std::optional<Target> GetTarget();
+// The armed target, null without one
+std::shared_ptr<const Target> GetTarget();
 // Which Read is running: a copy recorded for an earlier one (timed out) isn't this one's result
 uint64_t GetRequest();
 // Any thread, on the draw path, for a call of the armed shader at its stage: whether it is the armed instance
 bool CountCall();
-// Any thread: the API part copied the view at the call, the result comes with a later present
+// Any thread: the API part copied the views at the call, the results come with a later present
 void MarkCopied();
-// Presenting thread: the result of the armed readback
-void Finish(Result result);
+// Any thread: the armed readback's results, a view each, or why there are none
+void Finish(std::expected<std::vector<Result>, std::string> results);
 // Presenting thread, after the API part read its copies: a pass not reached in a few frames is reported missing
 void CompletePending();
 
-// The view kind's name as luma_read_resource takes it ("rtv", "srv", "uav", "depth", "stencil", "swapchain")
+// "The 40 MB of it are more than..." for a copy of `bytes` over `bytes_left`
+std::string DescribeOverBudget(uint64_t bytes, uint64_t bytes_left);
+
+// The view kind's name as luma_read_resource and luma_read_pass take it ("rtv", "srv", "uav", "depth", "stencil", "swapchain", "cb")
 std::string_view GetName(ViewKind view);
 std::optional<ViewKind> ParseViewKind(std::string_view name);
 } // namespace Readback

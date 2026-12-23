@@ -9,6 +9,7 @@
 
 #include "Game/Game.hpp"
 #include "Hooks/D3D11/D3D11Stages.hpp"
+#include "Hooks/HookScope.hpp"
 #include "Hooks/ObjectLifetime.hpp"
 #include "Resources/D3D11/D3D11ResourceDatabase.hpp"
 #include "Resources/ResourceDatabase.hpp"
@@ -380,6 +381,38 @@ bool DrawFullscreen(Context* context, const FullscreenPass& pass)
 #endif
    Restore(context, stack);
    return true;
+}
+
+bool ResolveMSAA(Context* context, const MSAAResolvePass& pass)
+{
+   ComPtr<ID3D11Texture2D> source;
+   ComPtr<ID3D11Texture2D> target;
+   if (!pass.source || !pass.target || FAILED(pass.source->QueryInterface(IID_PPV_ARGS(&source))) || FAILED(pass.target->QueryInterface(IID_PPV_ARGS(&target))))
+      return false;
+   D3D11_TEXTURE2D_DESC source_desc;
+   D3D11_TEXTURE2D_DESC target_desc;
+   source->GetDesc(&source_desc);
+   target->GetDesc(&target_desc);
+   if (source_desc.SampleDesc.Count <= 1 || source_desc.ArraySize != 1 || target_desc.ArraySize != 1 || !(source_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) || !(target_desc.BindFlags & D3D11_BIND_RENDER_TARGET))
+      return false;
+   ComPtr<ID3D11Device> device;
+   context->GetDevice(&device);
+   // ponytail: views are made per resolve (one to three a frame); cache them per resource if it ever shows in a profile
+   const D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {.Format = pass.format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS};
+   const D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = {.Format = pass.format, .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D};
+   Hooks::Scope::Guard scope;
+   ComPtr<ID3D11ShaderResourceView> srv;
+   ComPtr<ID3D11RenderTargetView> rtv;
+   if (FAILED(device->CreateShaderResourceView(source.Get(), &srv_desc, &srv)) || FAILED(device->CreateRenderTargetView(target.Get(), &rtv_desc, &rtv)))
+      return false;
+   // DrawFullscreen saves the rest
+   StateStack stack{.mask = {.shader_resources = PIXEL, .shader_resource_slots = {1, 1}, .constant_buffers = PIXEL, .constant_buffer_slots = {0, 1}}};
+   Save(context, stack);
+   context->PSSetShaderResources(1, 1, &pass.exposure);
+   context->PSSetConstantBuffers(0, 1, &pass.exposure_constants);
+   const bool drawn = DrawFullscreen(context, {.shaders = {.name = "Luma MSAA Resolve", .vertex_shader = "Copy_VS"_h, .pixel_shader = pass.pixel_shader}, .source = srv.Get(), .target = rtv.Get()});
+   Restore(context, stack);
+   return drawn;
 }
 
 bool DispatchCompute(Context* context, const ComputePass& pass)

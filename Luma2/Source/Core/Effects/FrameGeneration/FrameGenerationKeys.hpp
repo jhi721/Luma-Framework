@@ -10,7 +10,9 @@ inline constexpr Settings::Id<int32_t> FG_PROVIDER = {"Luma.FrameGeneration.Prov
 
 inline constexpr Settings::Id<int32_t> FG_MULTIPLIER = {"Luma.FrameGeneration.Multiplier"};
 
-inline constexpr Settings::Id<int32_t> FG_LOW_LATENCY = {"Luma.FrameGeneration.LowLatency"};
+inline constexpr Settings::Id<bool> FG_FPS_LIMITER = {"Luma.FrameGeneration.FpsLimiter"};
+
+inline constexpr Settings::Id<int32_t> FG_FPS_LIMIT = {"Development.FrameGeneration.FpsLimit"};
 
 // Each FG backend has its own debug views
 inline constexpr Settings::Id<int32_t> FG_XESS_FG_DEBUG_VIEW = {"Development.FrameGeneration.XeSS.DebugView"};

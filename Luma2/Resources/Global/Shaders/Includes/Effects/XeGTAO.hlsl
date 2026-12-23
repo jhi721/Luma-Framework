@@ -8,6 +8,7 @@
 // "FinalValuePowerRT", "RadiusOverrideRT", "DebugViewRT" and "NoiseIndexRT" (define them as 0 if the game has none)
 // "XE_GTAO_FINAL_OUTPUT_TYPE" and "XE_GTAO_ENCODE_FINAL()", to match the format of the game's AO texture
 // "XeGTAO_LoadViewspaceNormal()", unless "XE_GTAO_GENERATE_NORMALS" is on, in which case we generate normals from depth
+// ("XE_GTAO_GENERATE_MISSING_NORMALS" generates them only where XeGTAO_LoadViewspaceNormal() returns 0)
 //
 // The other "XE_GTAO_*" defines below are optional, and do nothing if left undefined.
 
@@ -88,14 +89,14 @@
 
 #define NDC_TO_VIEW_MUL_X_PIXEL_SIZE (NDC_TO_VIEW_MUL * VIEWPORT_PIXEL_SIZE)
 
-#define XE_GTAO_DEPTH_MIP_LEVELS     5.0
+#define XE_GTAO_DEPTH_MIP_LEVELS 5.0
 #define XE_GTAO_OCCLUSION_TERM_SCALE 1.5
 
 // VB-GTAO only.
 #define SECTOR_COUNT 32u
 
-#define XE_GTAO_PI                   3.1415926535897932384626433832795
-#define XE_GTAO_PI_HALF              1.5707963267948966192313216916398
+#define XE_GTAO_PI 3.1415926535897932384626433832795
+#define XE_GTAO_PI_HALF 1.5707963267948966192313216916398
 
 #ifndef XE_GTAO_DEPTH_LOAD_COORD
 #ifdef XE_GTAO_DEPTH_LOAD_SCALE
@@ -137,13 +138,13 @@ static float2 XeGTAO_SourcePixelSize; // 1 / tex0's size, set first by each entr
 // Define "XE_GTAO_NO_DENOISE" if the game filters the AO itself and doesn't dispatch "denoise_pass_cs".
 // With "XE_GTAO_FINAL_APPLY", the main pass then writes the final value. Debug view 3 only exists in the denoise pass.
 #if XE_GTAO_NO_DENOISE && XE_GTAO_FINAL_APPLY
-#define XE_GTAO_MAIN_PASS_OUTPUT_TYPE    XE_GTAO_FINAL_OUTPUT_TYPE
+#define XE_GTAO_MAIN_PASS_OUTPUT_TYPE XE_GTAO_FINAL_OUTPUT_TYPE
 #define XE_GTAO_MAIN_PASS_DEBUG_VALUE(v) XE_GTAO_ENCODE_FINAL(v)
 // The same value "XeGTAO_Denoise()" writes, without the blur. "saturate(saturate(v / scale) * scale)" is just "saturate(v)".
 #define XE_GTAO_MAIN_PASS_VALUE(visibility, edges) XE_GTAO_ENCODE_FINAL(XE_GTAO_FINAL_VALUE(saturate(visibility)))
 #else
-#define XE_GTAO_MAIN_PASS_OUTPUT_TYPE              unorm float2
-#define XE_GTAO_MAIN_PASS_DEBUG_VALUE(v)           float2(v, 1.0)
+#define XE_GTAO_MAIN_PASS_OUTPUT_TYPE unorm float2
+#define XE_GTAO_MAIN_PASS_DEBUG_VALUE(v) float2(v, 1.0)
 #define XE_GTAO_MAIN_PASS_VALUE(visibility, edges) float2(saturate((visibility) / XE_GTAO_OCCLUSION_TERM_SCALE), edges)
 #endif
 
@@ -159,8 +160,20 @@ float XeGTAO_EffectRadius()
    return (RadiusOverrideRT > 0.0 ? RadiusOverrideRT : EFFECT_RADIUS) * RADIUS_MULTIPLIER;
 }
 
+// "XE_GTAO_RADIUS_REFERENCE_DEPTH" (view space units) scales the radius with view depth, from its plain value at that depth, within
+// limits: a constant world radius shrinks to nothing on screen far away and covers too much of it up close.
 #ifndef XE_GTAO_EFFECT_RADIUS
+#ifdef XE_GTAO_RADIUS_REFERENCE_DEPTH
+#ifndef XE_GTAO_RADIUS_DEPTH_SCALE_MIN
+#define XE_GTAO_RADIUS_DEPTH_SCALE_MIN 0.25
+#endif
+#ifndef XE_GTAO_RADIUS_DEPTH_SCALE_MAX
+#define XE_GTAO_RADIUS_DEPTH_SCALE_MAX 8.0
+#endif
+#define XE_GTAO_EFFECT_RADIUS(viewspaceZ) (XeGTAO_EffectRadius() * clamp((viewspaceZ) / XE_GTAO_RADIUS_REFERENCE_DEPTH, XE_GTAO_RADIUS_DEPTH_SCALE_MIN, XE_GTAO_RADIUS_DEPTH_SCALE_MAX))
+#else
 #define XE_GTAO_EFFECT_RADIUS(viewspaceZ) XeGTAO_EffectRadius()
+#endif
 #endif
 
 #ifndef XE_GTAO_MAIN_PASS_EFFECT_RADIUS
@@ -195,6 +208,7 @@ float XeGTAO_DepthMIPFilter(float depth0, float depth1, float depth2, float dept
 }
 
 groupshared float g_scratchDepths[8][8];
+
 void XeGTAO_PrefilterDepths16x16(uint2 dispatchThreadID, uint2 groupThreadID, Texture2D sourceNDCDepth, RWTexture2D<float> outDepth0, RWTexture2D<float> outDepth1, RWTexture2D<float> outDepth2, RWTexture2D<float> outDepth3, RWTexture2D<float> outDepth4)
 {
    // MIP 0
@@ -297,7 +311,7 @@ float3 XeGTAO_ComputeViewspacePosition(float2 screenPos, float viewspaceDepth)
 }
 #endif
 
-#if XE_GTAO_GENERATE_NORMALS
+#if XE_GTAO_GENERATE_NORMALS || XE_GTAO_GENERATE_MISSING_NORMALS
 // Depth-derived view-space normal (from the Intel reference; same convention as ComputeViewspacePosition,
 // so the space is self-consistent with the positions the main loop uses).
 float3 XeGTAO_CalculateNormal(const float4 edgesLRTB, const float3 pixCenterPos, float3 pixLPos, float3 pixRPos, float3 pixTPos, float3 pixBPos)
@@ -392,13 +406,19 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
    }
 #endif
 
-#if XE_GTAO_GENERATE_NORMALS
-   float3 CENTER = XeGTAO_ComputeViewspacePosition(normalizedScreenPos, viewspaceZ);
-   float3 LEFT = XeGTAO_ComputeViewspacePosition(normalizedScreenPos + float2(-1.0, 0.0) * VIEWPORT_PIXEL_SIZE, pixLZ);
-   float3 RIGHT = XeGTAO_ComputeViewspacePosition(normalizedScreenPos + float2(1.0, 0.0) * VIEWPORT_PIXEL_SIZE, pixRZ);
-   float3 TOP = XeGTAO_ComputeViewspacePosition(normalizedScreenPos + float2(0.0, -1.0) * VIEWPORT_PIXEL_SIZE, pixTZ);
-   float3 BOTTOM = XeGTAO_ComputeViewspacePosition(normalizedScreenPos + float2(0.0, 1.0) * VIEWPORT_PIXEL_SIZE, pixBZ);
-   viewspaceNormal = XeGTAO_CalculateNormal(edgesLRTB, CENTER, LEFT, RIGHT, TOP, BOTTOM);
+#if XE_GTAO_GENERATE_NORMALS || XE_GTAO_GENERATE_MISSING_NORMALS
+#if !XE_GTAO_GENERATE_NORMALS
+   // "XE_GTAO_GENERATE_MISSING_NORMALS": only where the game's normals have none (XeGTAO_LoadViewspaceNormal() returns 0 there)
+   [branch] if (all(viewspaceNormal == 0.0))
+#endif
+   {
+      float3 CENTER = XeGTAO_ComputeViewspacePosition(normalizedScreenPos, viewspaceZ);
+      float3 LEFT = XeGTAO_ComputeViewspacePosition(normalizedScreenPos + float2(-1.0, 0.0) * VIEWPORT_PIXEL_SIZE, pixLZ);
+      float3 RIGHT = XeGTAO_ComputeViewspacePosition(normalizedScreenPos + float2(1.0, 0.0) * VIEWPORT_PIXEL_SIZE, pixRZ);
+      float3 TOP = XeGTAO_ComputeViewspacePosition(normalizedScreenPos + float2(0.0, -1.0) * VIEWPORT_PIXEL_SIZE, pixTZ);
+      float3 BOTTOM = XeGTAO_ComputeViewspacePosition(normalizedScreenPos + float2(0.0, 1.0) * VIEWPORT_PIXEL_SIZE, pixBZ);
+      viewspaceNormal = XeGTAO_CalculateNormal(edgesLRTB, CENTER, LEFT, RIGHT, TOP, BOTTOM);
+   }
 #endif
 
    // Move center pixel slightly towards camera to avoid imprecision artifacts due to depth buffer imprecision; offset depends on depth texture format used
@@ -560,11 +580,13 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
 
 #if VISIBILITY_BITMASK
             // Reject samples outside of the radius.
-            if (dot(sampleDelta0, sampleDelta0) < effectRadius * effectRadius) {
+            if (dot(sampleDelta0, sampleDelta0) < effectRadius * effectRadius)
+            {
                ProcessSample(sampleDelta0, viewVec, n, -1.0, globalOccludedBitfield);
             }
-            if (dot(sampleDelta1, sampleDelta1) < effectRadius * effectRadius) {
-                ProcessSample(sampleDelta1, viewVec, n, 1.0, globalOccludedBitfield);
+            if (dot(sampleDelta1, sampleDelta1) < effectRadius * effectRadius)
+            {
+               ProcessSample(sampleDelta1, viewVec, n, 1.0, globalOccludedBitfield);
             }
 #else
             float sampleDist0 = length(sampleDelta0);
@@ -593,14 +615,13 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
             horizonCos0 = max(horizonCos0, shc0);
             horizonCos1 = max(horizonCos1, shc1);
 #endif
-
          }
 
 #if VISIBILITY_BITMASK
-visibility += 1.0 - float(countbits(globalOccludedBitfield)) / float(SECTOR_COUNT);
+         visibility += 1.0 - float(countbits(globalOccludedBitfield)) / float(SECTOR_COUNT);
 #else
 
-#if  1 // I can't figure out the slight overdarkening on high slopes, so I'm adding this fudge - in the training set, 0.05 is close (PSNR 21.34) to disabled (PSNR 21.45)
+#if 1 // I can't figure out the slight overdarkening on high slopes, so I'm adding this fudge - in the training set, 0.05 is close (PSNR 21.34) to disabled (PSNR 21.45)
          projectedNormalVecLength = lerp(projectedNormalVecLength, 1.0, 0.05);
 #endif
 
@@ -612,7 +633,6 @@ visibility += 1.0 - float(countbits(globalOccludedBitfield)) / float(SECTOR_COUN
          float localVisibility = projectedNormalVecLength * (iarc0 + iarc1);
          visibility += localVisibility;
 #endif // VISIBILITY_BITMASK
-
       }
       visibility /= SLICE_COUNT;
       visibility = pow(max(0.0, visibility), max(0.05, FinalValuePowerRT)); // runtime dial (calibrated to the vanilla AO histogram); max(0,) also satisfies fxc strict X3571
@@ -786,7 +806,8 @@ RWTexture2D<XE_GTAO_DENOISE_OUTPUT_TYPE> final_output : register(u0);
 // From https://www.shadertoy.com/view/3tB3z3 - except we're using R2 here
 #define XE_HILBERT_LEVEL 6U
 #define XE_HILBERT_WIDTH (1U << XE_HILBERT_LEVEL)
-#define XE_HILBERT_AREA  (XE_HILBERT_WIDTH * XE_HILBERT_WIDTH)
+#define XE_HILBERT_AREA (XE_HILBERT_WIDTH * XE_HILBERT_WIDTH)
+
 uint HilbertIndex(uint posX, uint posY)
 {
 #ifdef XE_GTAO_HILBERT_LUT
@@ -823,12 +844,12 @@ float2 SpatioTemporalNoise(uint2 pixCoord, uint temporalIndex)
 }
 
 [numthreads(8, 8, 1)] // <- hard coded to 8x8; each thread computes 2x2 blocks so processing 16x16 block: Dispatch needs to be called with (width + 16-1) / 16, (height + 16-1) / 16
-    void prefilter_depths16x16_cs(uint2 dtid : SV_DispatchThreadID, uint2 gtid : SV_GroupThreadID) {
-       // tex0 = the game's depth
-       XeGTAO_PrefilterDepths16x16(dtid, gtid, tex0, out_working_depth_mip0, out_working_depth_mip1, out_working_depth_mip2, out_working_depth_mip3, out_working_depth_mip4);
-    }
+   void prefilter_depths16x16_cs(uint2 dtid : SV_DispatchThreadID, uint2 gtid : SV_GroupThreadID) {
+      // tex0 = the game's depth
+      XeGTAO_PrefilterDepths16x16(dtid, gtid, tex0, out_working_depth_mip0, out_working_depth_mip1, out_working_depth_mip2, out_working_depth_mip3, out_working_depth_mip4);
+   }
 
-        [numthreads(XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y, 1)] void main_pass_cs(uint2 dtid : SV_DispatchThreadID)
+      [numthreads(XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y, 1)] void main_pass_cs(uint2 dtid : SV_DispatchThreadID)
 {
    // tex0 = prefiltered viewspace depth MIP pyramid (our R32F)
    // smp = point-clamp

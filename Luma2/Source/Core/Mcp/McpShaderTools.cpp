@@ -323,7 +323,7 @@ std::string ReloadShaders(const Request& request)
    };
    while (!unload && (Shaders::GetLastBuild().id == previous_build || is_busy()))
    {
-      if (std::chrono::steady_clock::now() > deadline)
+      if (std::chrono::steady_clock::now() > deadline || IsClientGone())
          return Error(std::format("the shaders didn't finish compiling in {} ms (see luma_status)", timeout));
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
    }

@@ -3,6 +3,7 @@
 #include <utility>
 
 #include "Effects/FrameGeneration/D3D12/D3D12Streamline.hpp"
+#include "Effects/LowLatency/NvapiReflex.hpp"
 #include "Log/Log.hpp"
 
 namespace Luma {
@@ -18,6 +19,8 @@ bool Load([[maybe_unused]] State& state)
    state.set_marker = Streamline::GetFeatureFunction<PFun_slPCLSetMarker>(sl::kFeaturePCL, "slPCLSetMarker");
    const auto get_state = Streamline::GetFeatureFunction<PFun_slReflexGetState>(sl::kFeatureReflex, "slReflexGetState");
    sl::ReflexState info;
+   LowLatency::SleepWatch::Install();
+   state.other_sleeps_seen = LowLatency::SleepWatch::GetOtherSleeps();
    return state.set_options && state.sleep && state.set_marker && get_state && get_state(info) == sl::Result::eOk && info.lowLatencyAvailable;
 #else
    return false;
@@ -88,8 +91,14 @@ void Sleep([[maybe_unused]] State& state, [[maybe_unused]] uint64_t frame_id)
    const sl::FrameToken* token = state.set_marker ? GetFrameToken(state, frame_id) : nullptr;
    if (!token)
       return;
-   if (state.applied_mode && state.applied_mode != LowLatencyMode::Off)
+   // A game with its own Reflex slept in this frame already: two sleeps add up
+   const uint32_t other_sleeps = LowLatency::SleepWatch::GetOtherSleeps();
+   const bool game_slept = std::exchange(state.other_sleeps_seen, other_sleeps) != other_sleeps;
+   if (state.applied_mode && state.applied_mode != LowLatencyMode::Off && !game_slept)
+   {
+      const LowLatency::SleepWatch::OwnSleep own;
       state.sleep(*token);
+   }
    // The next frame's simulation starts once the sleep returns (PCL latency stats need it with Reflex off too)
    state.set_marker(sl::PCLMarker::eSimulationStart, *token);
 #endif

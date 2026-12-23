@@ -69,6 +69,8 @@ HRESULT EndPresent(ID3D12CommandQueue* queue, IDXGISwapChain* swapchain);
 bool SuspendSwapchain(ID3D12CommandQueue* queue, IDXGISwapChain* swapchain);
 bool OwnsSwapchain(IDXGISwapChain* swapchain);
 std::optional<Type> GetSwapchainType(IDXGISwapChain* swapchain);
+// Its provider sleeps and marks the frames itself (Reflex or XeLL)
+bool OwnsLatency(IDXGISwapChain* swapchain);
 void NotifyGameSwapchainReleased(IDXGISwapChain* swapchain);
 // A session whose swapchain was released is unloaded now, not at the next creation: XeSS-FG and FSR-FG hold their swapchain, and with it
 // the window, until then. For a window that gets a swapchain made without frame generation.

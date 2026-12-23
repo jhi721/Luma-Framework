@@ -24,14 +24,17 @@ struct Composition
 
    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
    Microsoft::WRL::ComPtr<ID3D11Resource> viewed;
+   DXGI_FORMAT view_format = DXGI_FORMAT_UNKNOWN;
    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> hudless_view;
    Microsoft::WRL::ComPtr<ID3D11Resource> hudless_viewed;
+   DXGI_FORMAT hudless_view_format = DXGI_FORMAT_UNKNOWN;
    ID3D11Device* device = nullptr; // Borrowed; the swapchain keeps it alive
    uint64_t copy_key = 0;
    uint64_t hudless_key = 0;
 };
 
-// The game's back buffer (D3D11 swapchains have one the game writes, whatever their count), with a mirror when the upgrade rules match it
+// The game's back buffer (D3D11 swapchains have one the game writes, whatever their count), with a mirror when the upgrade rules match it or
+// Options::upgrade_buffer asks for one
 Microsoft::WRL::ComPtr<ID3D11Texture2D> CreateBuffer(ID3D11Device* device, const DXGI::BufferDesc& desc);
 void AttachInPlaceBuffer(IDXGISwapChain* swapchain, DXGI_FORMAT game_format);
 // `game_buffer` (Mirror) into the real buffer, or the real buffer into itself (in place: null). False when Luma's shaders weren't ready:

@@ -45,6 +45,8 @@ bool SetHdrEnabled(HWND window, bool enabled);
 bool SetSdrWhiteLevel(HWND window, float nits);
 // The highest refresh rate (Hz) of the display `window` is on (the primary for none) at its current resolution, 0 when unknown. Enumerates modes: not for every frame.
 uint32_t GetMaxRefreshRate(HWND window);
+// The one it runs at now, 0 when unknown
+uint32_t GetRefreshRate(HWND window);
 // Any thread
 std::string GetAdapterName(LUID luid);
 } // namespace Display

@@ -267,11 +267,11 @@ bool CreateMirror2D(ID3D11Device* device, ID3D11Texture2D* texture, const D3D11_
 }
 
 template <typename Desc, typename Texture>
-void Create(ID3D11Device* device, const Desc& desc, const D3D11_SUBRESOURCE_DATA* initial_data, Texture* texture)
+void Create(ID3D11Device* device, const Desc& desc, const D3D11_SUBRESOURCE_DATA* initial_data, Texture* texture, bool force_format)
 {
    const Upgrade::TextureInfo described = Describe(desc);
    const std::optional<Upgrade::UpgradeInfo> upgrade = Upgrade::GetUpgradeInfo(described, Internal::GetFrameState(device),
-      {.has_initial_data = initial_data != nullptr, .allow_writable_sr = Chains::GetMode() >= Chains::Mode::Direct, .mirror = true});
+      {.has_initial_data = initial_data != nullptr, .allow_writable_sr = Chains::GetMode() >= Chains::Mode::Direct, .force_format = force_format, .mirror = true});
    if (!upgrade)
       return;
    const Upgrade::TextureInfo* mirrored = &upgrade->upgraded;
@@ -367,7 +367,7 @@ bool IsPendingMirror(ID3D11Device* device, const ID3D11Resource* resource)
 
 // The texture prepared on this thread is upgraded in place, any other may get a mirror
 template <typename Desc, typename Texture>
-void UpgradeCreatedTexture(ID3D11Device* device, const Desc& desc, const D3D11_SUBRESOURCE_DATA* initial_data, Texture* texture)
+void UpgradeCreatedTexture(ID3D11Device* device, const Desc& desc, const D3D11_SUBRESOURCE_DATA* initial_data, Texture* texture, bool force_format = false)
 {
    if (pending_in_place.active)
    {
@@ -375,7 +375,7 @@ void UpgradeCreatedTexture(ID3D11Device* device, const Desc& desc, const D3D11_S
       AttachInPlace(texture, pending.original_info, pending.info);
       return;
    }
-   Create(device, desc, initial_data, texture);
+   Create(device, desc, initial_data, texture, force_format);
 }
 
 template <typename Desc>
@@ -474,9 +474,9 @@ void UpgradeTexture(ID3D11Device* device, const D3D11_TEXTURE1D_DESC& desc, cons
    UpgradeCreatedTexture(device, desc, initial_data, texture);
 }
 
-void UpgradeTexture(ID3D11Device* device, const D3D11_TEXTURE2D_DESC1& desc, const D3D11_SUBRESOURCE_DATA* initial_data, ID3D11Texture2D* texture)
+void UpgradeTexture(ID3D11Device* device, const D3D11_TEXTURE2D_DESC1& desc, const D3D11_SUBRESOURCE_DATA* initial_data, ID3D11Texture2D* texture, bool force_format)
 {
-   UpgradeCreatedTexture(device, desc, initial_data, texture);
+   UpgradeCreatedTexture(device, desc, initial_data, texture, force_format);
 }
 
 void UpgradeTexture(ID3D11Device* device, const D3D11_TEXTURE3D_DESC1& desc, const D3D11_SUBRESOURCE_DATA* initial_data, ID3D11Texture3D* texture)

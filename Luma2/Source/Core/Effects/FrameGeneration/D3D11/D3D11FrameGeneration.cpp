@@ -78,10 +78,19 @@ ID3D12Resource* GetShared(D3D12Interop::Context& interop, TextureSlot slot, bool
    return captured ? interop.textures[size_t(slot)].resource_12.Get() : nullptr;
 }
 
-std::expected<ComPtr<IDXGISwapChain1>, HRESULT> CreateSwapchain(ID3D11Device*, IDXGIFactory4* factory, ID3D12CommandQueue* queue, HWND hwnd,
+std::expected<ComPtr<IDXGISwapChain1>, HRESULT> CreateSwapchain([[maybe_unused]] ID3D11Device* device, IDXGIFactory4* factory, ID3D12CommandQueue* queue, HWND hwnd,
    const DXGI_SWAP_CHAIN_DESC1* desc)
 {
-   return D3D12::CreateSwapchain({.factory = factory, .queue = queue, .window = hwnd, .desc = desc, .via_d3d11_proxy = true});
+   auto swapchain = D3D12::CreateSwapchain({.factory = factory, .queue = queue, .window = hwnd, .desc = desc, .via_d3d11_proxy = true});
+#if defined(LUMA_USE_FG_BRIDGE) && LUMA_USE_FG_BRIDGE
+   // The game only leaves the GPU to others between its command lists: at a normal priority, every other shown frame came up to 3 ms late
+   // behind the game's next one
+   constexpr int LOWEST_PRIORITY = -7;
+   ComPtr<IDXGIDevice> dxgi_device;
+   if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi_device))))
+      dxgi_device->SetGPUThreadPriority(swapchain ? LOWEST_PRIORITY : 0);
+#endif
+   return swapchain;
 }
 
 void BeginPresent(ID3D11Device* device, ID3D12CommandQueue* queue, IDXGISwapChain* swapchain, ID3D12GraphicsCommandList* command_list, bool hdr)

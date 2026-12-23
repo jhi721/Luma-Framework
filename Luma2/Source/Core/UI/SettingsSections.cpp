@@ -15,6 +15,7 @@ std::optional<SettingsTab> GetTab(const Settings::Setting& setting)
    case Section::Overlay: return SettingsTab::Overlay;
    case Section::SuperResolution:
    case Section::FrameGeneration:
+   case Section::Latency:
    case Section::Display:
    case Section::UnrealEngine:
    case Section::Game: return SettingsTab::Settings;

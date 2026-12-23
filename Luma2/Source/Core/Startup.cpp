@@ -14,6 +14,7 @@
 #include "Compatibility/ReShade/ReShade.hpp"
 #include "Draw/DrawModule.hpp"
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
+#include "Effects/LowLatency/LowLatencyModule.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
 #include "Game/GameRegistry.hpp"
 #include "Hooks/ThirdPartyModules.hpp"
@@ -210,6 +211,7 @@ void InitializeOnce(bool from_loader)
    Resources::Pool::Register();
    Effects::SR::Register();
    Effects::FG::Register();
+   Effects::LowLatency::Register();
    Compatibility::Register();
    Display::Swapchain::Register();
    Display::DisplayMode::Register();

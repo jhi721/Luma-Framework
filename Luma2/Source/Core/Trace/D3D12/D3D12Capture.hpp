@@ -80,6 +80,10 @@ void RecordExecute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* con
 std::optional<BoundView> FindBoundView(ID3D12GraphicsCommandList* command_list, Readback::ViewKind view, ShaderStage stage, uint32_t slot);
 // The state `list` last moved `resource` to with a barrier, if it did
 std::optional<D3D12_RESOURCE_STATES> FindListState(ID3D12GraphicsCommandList* command_list, ID3D12Resource* resource);
+// The constant buffer bound at `slot` for the call about to run, if `shader` reads it. Its contents as the CPU wrote them so far: none
+// outside an upload heap or root constants.
+std::optional<ConstantBuffer> ReadConstantBuffer(ID3D12GraphicsCommandList* command_list, ShaderStage stage, const Shaders::Database::Shader* shader, uint32_t slot,
+   uint32_t space);
 
 // ---- Cbuffer tracking and shader skipping ----
 

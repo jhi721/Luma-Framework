@@ -2,6 +2,7 @@
 
 #if DEVELOPMENT
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <expected>
@@ -9,6 +10,8 @@
 #include <fstream>
 #include <iterator>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -57,6 +60,49 @@ struct ReadResource
    std::vector<std::string> ignored_args;
 };
 
+// One read of a pass: a texture as luma_read_resource's, a constant buffer as luma_read_cbuffer's, or its error
+struct PassRead
+{
+   std::string read;
+   std::optional<std::string> path;
+   std::optional<std::string> dimension;
+   std::optional<uint32_t> width;
+   std::optional<uint32_t> height;
+   std::optional<uint32_t> depth;
+   std::optional<uint32_t> slices;
+   std::optional<uint32_t> mip;
+   std::optional<uint32_t> mips;
+   std::optional<uint32_t> samples;
+   std::optional<std::string> format;
+   std::optional<uint32_t> format_id;
+   std::optional<std::string> view_format;
+   std::optional<uint32_t> view_format_id;
+   std::optional<uint32_t> row_pitch;
+   std::optional<uint32_t> rows;
+   std::optional<bool> block_compressed;
+   std::optional<std::string> resource;
+   std::optional<bool> mirrored;
+   std::optional<size_t> bytes;
+   std::optional<uint32_t> first_constant;
+   std::optional<uint32_t> num_constants;
+   std::optional<bool> bound_range_only; // hex_dwords starts at first_constant (Luma 1.0 sends the whole buffer)
+   std::optional<std::string> hex_dwords;
+   std::optional<std::string> error;
+};
+
+struct ReadPass
+{
+   bool ok = true;
+   std::optional<std::string> hash;
+   std::optional<std::string> luma_pass;
+   std::string stage;
+   uint32_t instance = 0;
+   uint64_t frame = 0;
+   bool same_frame = true; // The reads are copies recorded at the one call
+   std::vector<PassRead> reads;
+   std::vector<std::string> ignored_args;
+};
+
 struct ReadCbuffer
 {
    bool ok = true;
@@ -70,6 +116,7 @@ struct ReadCbuffer
    std::optional<size_t> bytes;
    std::optional<uint32_t> first_constant;
    std::optional<uint32_t> num_constants;
+   std::optional<bool> bound_range_only; // hex_dwords starts at first_constant (Luma 1.0 sends the whole buffer)
    std::optional<std::string> hex_dwords;
    std::optional<std::vector<std::string>> series;
    std::optional<std::string> note;
@@ -154,7 +201,7 @@ bool IsInReadbackRoot(const std::filesystem::path& directory)
    return !error && std::mismatch(root.begin(), root.end(), canonical.begin(), canonical.end()).first == root.end();
 }
 
-std::string HexDwords(const std::vector<std::byte>& contents)
+std::string HexDwords(std::span<const std::byte> contents)
 {
    std::string hex;
    hex.reserve(contents.size() * 2);
@@ -166,61 +213,29 @@ std::string HexDwords(const std::vector<std::byte>& contents)
    }
    return hex;
 }
-} // namespace
 
-namespace Tools {
-std::string ReadResource(const Request& request)
+std::chrono::steady_clock::time_point GetDeadline(const Request& request)
 {
-   Replies::ReadResource reply;
-   reply.ignored_args = GetIgnoredArgs(request, {"index", "hash", "instance", "view", "slot", "mip", "original", "replaced", "out_dir"});
-   const auto view_argument = request.args.find("view");
-   const std::string view_name = view_argument != request.args.end() ? view_argument->second : "rtv";
-   const std::optional<Trace::Readback::ViewKind> view = Trace::Readback::ParseViewKind(view_name);
-   if (!view)
-      return Error("'view' must be rtv, srv, uav, depth, stencil, or swapchain (ui and registered:<name> are not implemented yet)");
-   std::filesystem::path directory = GetReadbackRoot();
-   if (const auto out_dir = request.args.find("out_dir"); out_dir != request.args.end())
-   {
-      directory = Utf8Path(out_dir->second);
-      if (!IsInReadbackRoot(directory))
-         return Error(std::format("'out_dir' must be {} or a folder inside it", Utils::Strings::ToUtf8(GetReadbackRoot())));
-   }
-   Trace::Readback::Target target = {.view = *view, .slot = GetNumber(request, "slot", 0, 0, 127), .mip = GetNumber(request, "mip", 0, 0, 15), .original = GetBool(request, "original")};
-   std::string stem = "swapchain";
-   if (*view != Trace::Readback::ViewKind::Swapchain)
-   {
-      const std::expected<CallTarget, std::string> call = ResolveCall(request);
-      if (!call)
-         return Error(call.error());
-      target.hash = call->hash;
-      target.stage = call->stage;
-      target.instance = call->instance;
-      target.luma_pass = call->luma_pass;
-      if (call->luma_pass.empty())
-         reply.hash = FormatHash(call->hash);
-      else
-         reply.luma_pass = call->luma_pass;
-      reply.stage = std::string(GetStageName(call->stage));
-      reply.instance = call->instance;
-      stem = call->luma_pass.empty() ? std::format("{:08X}_{}_{}{}", call->hash, call->instance, view_name, target.slot)
-                                     : std::format("{}_{}_{}{}", call->luma_pass, call->instance, view_name, target.slot);
-   }
-   Trace::Readback::Result result = Trace::Readback::Read(target, std::chrono::steady_clock::now() + std::chrono::milliseconds(GetTimeout(request)));
-   if (!result.texture)
-      return Error(result.error.empty() ? std::string("the readback failed") : std::move(result.error));
-   Trace::Readback::Texture& texture = *result.texture;
-   const std::filesystem::path path = directory / std::format("{}_f{}.bin", stem, Shaders::GetFrame());
-   {
-      std::error_code error;
-      std::filesystem::create_directories(directory, error);
-      std::ofstream file(path, std::ios::binary);
-      file.write(reinterpret_cast<const char*>(texture.bytes.data()), std::streamsize(texture.bytes.size()));
-      if (!file)
-         return Error(std::format("{} couldn't be written", Utils::Strings::ToUtf8(path)));
-   }
-   reply.view = view_name;
-   reply.slot = target.slot;
-   reply.path = Utils::Strings::ToUtf8(path);
+   return std::chrono::steady_clock::now() + std::chrono::milliseconds(GetTimeout(request));
+}
+
+// The .bin of a readback: the process id keeps two games' apart
+std::expected<std::string, std::string> WriteTexture(const std::filesystem::path& directory, std::string_view stem, const Trace::Readback::Texture& texture)
+{
+   const std::filesystem::path path = directory / std::format("{}_p{}_f{}.bin", stem, GetCurrentProcessId(), Shaders::GetFrame());
+   std::error_code error;
+   std::filesystem::create_directories(directory, error);
+   std::ofstream file(path, std::ios::binary);
+   file.write(reinterpret_cast<const char*>(texture.bytes.data()), std::streamsize(texture.bytes.size()));
+   if (!file)
+      return std::unexpected(std::format("{} couldn't be written", Utils::Strings::ToUtf8(path)));
+   return Utils::Strings::ToUtf8(path);
+}
+
+template <typename Reply>
+void WriteTextureFields(Reply& reply, std::string path, Trace::Readback::Texture& texture)
+{
+   reply.path = std::move(path);
    reply.dimension = texture.dimension;
    reply.width = texture.width;
    reply.height = texture.height;
@@ -238,8 +253,159 @@ std::string ReadResource(const Request& request)
    reply.block_compressed = texture.block_compressed;
    reply.resource = std::move(texture.resource);
    reply.mirrored = texture.mirrored;
+}
+
+// `call`'s passes in the readback's files: "<hash or Luma pass>_<instance>"
+std::string GetStem(const CallTarget& call)
+{
+   return std::format("{}_{}", call.luma_pass.empty() ? std::format("{:08X}", call.hash) : call.luma_pass, call.instance);
+}
+
+// What the reads of one luma_read_pass can add up to: x86 games run out of address space
+constexpr uint32_t MAX_PASS_READ_MB = sizeof(void*) == 4 ? 256 : 2048;
+constexpr size_t MAX_PASS_READS = 64;
+
+struct NamedView
+{
+   std::string name;
+   Trace::Readback::View view;
+};
+
+// "srv:0,rtv:0,depth,cb:0"
+std::expected<std::vector<NamedView>, std::string> ParsePassReads(const Request& request)
+{
+   std::vector<NamedView> reads;
+   const auto argument = request.args.find("reads");
+   for (const auto part : std::views::split(argument != request.args.end() ? std::string_view(argument->second) : std::string_view(), ','))
+   {
+      const std::string_view name(part.begin(), part.end());
+      const std::string_view kind_name = name.substr(0, name.find(':'));
+      const std::string_view slot_text = kind_name.size() < name.size() ? name.substr(kind_name.size() + 1) : "0";
+      const std::optional<Trace::Readback::ViewKind> kind = Trace::Readback::ParseViewKind(kind_name);
+      uint32_t slot = 0;
+      const auto [end, error] = std::from_chars(slot_text.data(), slot_text.data() + slot_text.size(), slot);
+      if (!kind || *kind == Trace::Readback::ViewKind::Swapchain || error != std::errc() || end != slot_text.data() + slot_text.size())
+         return std::unexpected(std::format("'{}' isn't a read: pass rtv:<slot>, srv:<slot>, uav:<slot>, cb:<slot>, depth or stencil", name));
+      reads.push_back({std::string(name), {.kind = *kind, .slot = slot}});
+   }
+   if (reads.empty() || reads.size() > MAX_PASS_READS)
+      return std::unexpected(std::format("'reads' needs 1 to {} reads", MAX_PASS_READS));
+   return reads;
+}
+} // namespace
+
+namespace Tools {
+std::string ReadResource(const Request& request)
+{
+   Replies::ReadResource reply;
+   reply.ignored_args = GetIgnoredArgs(request, {"index", "hash", "instance", "view", "slot", "mip", "original", "replaced", "out_dir"});
+   const auto view_argument = request.args.find("view");
+   const std::string view_name = view_argument != request.args.end() ? view_argument->second : "rtv";
+   const std::optional<Trace::Readback::ViewKind> view = Trace::Readback::ParseViewKind(view_name);
+   if (!view || *view == Trace::Readback::ViewKind::ConstantBuffer)
+      return Error("'view' must be rtv, srv, uav, depth, stencil, or swapchain (ui and registered:<name> are not implemented yet)");
+   std::filesystem::path directory = GetReadbackRoot();
+   if (const auto out_dir = request.args.find("out_dir"); out_dir != request.args.end())
+   {
+      directory = Utf8Path(out_dir->second);
+      if (!IsInReadbackRoot(directory))
+         return Error(std::format("'out_dir' must be {} or a folder inside it", Utils::Strings::ToUtf8(GetReadbackRoot())));
+   }
+   const uint32_t slot = GetNumber(request, "slot", 0, 0, 127);
+   Trace::Readback::Target target = {.views = {{.kind = *view, .slot = slot, .mip = GetNumber(request, "mip", 0, 0, 15)}}, .original = GetBool(request, "original")};
+   std::string stem = "swapchain";
+   if (*view != Trace::Readback::ViewKind::Swapchain)
+   {
+      const std::expected<CallTarget, std::string> call = ResolveCall(request);
+      if (!call)
+         return Error(call.error());
+      target.hash = call->hash;
+      target.stage = call->stage;
+      target.instance = call->instance;
+      target.luma_pass = call->luma_pass;
+      if (call->luma_pass.empty())
+         reply.hash = FormatHash(call->hash);
+      else
+         reply.luma_pass = call->luma_pass;
+      reply.stage = std::string(GetStageName(call->stage));
+      reply.instance = call->instance;
+      stem = std::format("{}_{}{}", GetStem(*call), view_name, slot);
+   }
+   std::expected<std::vector<Trace::Readback::Result>, std::string> results = Trace::Readback::Read(std::move(target), GetDeadline(request), &IsClientGone);
+   if (!results)
+      return Error(std::move(results.error()));
+   Trace::Readback::Result& result = results->front();
+   if (!result.texture)
+      return Error(result.error.empty() ? std::string("the readback failed") : std::move(result.error));
+   std::expected<std::string, std::string> path = WriteTexture(directory, stem, *result.texture);
+   if (!path)
+      return Error(std::move(path.error()));
+   reply.view = view_name;
+   reply.slot = slot;
+   WriteTextureFields(reply, std::move(*path), *result.texture);
    if (*view == Trace::Readback::ViewKind::Swapchain)
       reply.note = "Read at present, before Luma's overlay";
+   return Utils::Json::Write(reply);
+}
+
+// Several views and constant buffers of one call, all from the same frame
+std::string ReadPass(const Request& request)
+{
+   Replies::ReadPass reply;
+   reply.ignored_args = GetIgnoredArgs(request, {"index", "hash", "instance", "reads", "original", "replaced", "max_mb"});
+   std::expected<std::vector<NamedView>, std::string> reads = ParsePassReads(request);
+   if (!reads)
+      return Error(std::move(reads.error()));
+   const std::expected<CallTarget, std::string> call = ResolveCall(request);
+   if (!call)
+      return Error(call.error());
+   Trace::Readback::Target target = {.hash = call->hash, .stage = call->stage, .instance = call->instance, .luma_pass = call->luma_pass, .original = GetBool(request, "original")};
+   for (const NamedView& read : *reads)
+      target.views.push_back(read.view);
+   if (reads->size() > 1)
+      target.max_bytes = uint64_t(GetNumber(request, "max_mb", MAX_PASS_READ_MB, 1, MAX_PASS_READ_MB)) << 20;
+   std::expected<std::vector<Trace::Readback::Result>, std::string> results = Trace::Readback::Read(std::move(target), GetDeadline(request), &IsClientGone);
+   if (!results)
+      return Error(std::move(results.error()));
+   if (call->luma_pass.empty())
+      reply.hash = FormatHash(call->hash);
+   else
+      reply.luma_pass = call->luma_pass;
+   reply.stage = std::string(GetStageName(call->stage));
+   reply.instance = call->instance;
+   reply.frame = Shaders::GetFrame();
+   for (size_t i = 0; i < reads->size() && i < results->size(); i++)
+   {
+      const NamedView& read = (*reads)[i];
+      Trace::Readback::Result& result = (*results)[i];
+      Replies::PassRead& entry = reply.reads.emplace_back();
+      entry.read = read.name;
+      if (result.texture)
+      {
+         std::expected<std::string, std::string> path =
+            WriteTexture(GetReadbackRoot(), std::format("{}_{}{}", GetStem(*call), Trace::Readback::GetName(read.view.kind), read.view.slot), *result.texture);
+         if (path)
+            WriteTextureFields(entry, std::move(*path), *result.texture);
+         else
+            entry.error = std::move(path.error());
+         // Written: a pass's reads can add up to gigabytes
+         result.texture.reset();
+      }
+      else if (result.constant_buffer)
+      {
+         entry.resource = std::move(result.constant_buffer->resource);
+         entry.bytes = result.constant_buffer->contents.size();
+         if (result.constant_buffer->constant_count)
+         {
+            entry.first_constant = result.constant_buffer->first_constant;
+            entry.num_constants = result.constant_buffer->constant_count;
+            entry.bound_range_only = true;
+         }
+         entry.hex_dwords = HexDwords(result.constant_buffer->contents);
+      }
+      else
+         entry.error = result.error.empty() ? std::string("the readback failed") : std::move(result.error);
+   }
    return Utils::Json::Write(reply);
 }
 
@@ -296,14 +462,14 @@ std::string ReadCbuffer(const Request& request)
    Trace::Track::SetTarget(std::move(target));
    // Frames without the call are misses: a few in a row and it's reported missing
    constexpr uint64_t MAX_MISSED_FRAMES = 3;
-   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(GetTimeout(request));
+   const auto deadline = GetDeadline(request);
    std::vector<Trace::Track::Reading> readings;
    uint64_t last_reading = 0;
    uint64_t waited_from = Trace::Track::GetFrame();
    std::string error;
    while (readings.size() < frames)
    {
-      if (std::chrono::steady_clock::now() > deadline)
+      if (std::chrono::steady_clock::now() > deadline || IsClientGone())
       {
          error = std::format("timed out with {} of {} frames read: the game isn't presenting (minimized, paused or loading)", readings.size(), frames);
          break;
@@ -341,6 +507,7 @@ std::string ReadCbuffer(const Request& request)
    {
       reply.first_constant = first.first_constant;
       reply.num_constants = first.constant_count;
+      reply.bound_range_only = true;
    }
    reply.hex_dwords = HexDwords(first.contents);
    return Utils::Json::Write(reply);

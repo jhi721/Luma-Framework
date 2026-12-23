@@ -92,6 +92,7 @@ enum class Section : uint8_t
    Header,
    SuperResolution,
    FrameGeneration,
+   Latency,
    Display,
    UnrealEngine,
    Game,

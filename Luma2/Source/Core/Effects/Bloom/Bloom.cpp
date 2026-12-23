@@ -65,7 +65,7 @@ Pyramid Plan(const Params& p, Math::uint2 source, Math::uint2 target)
       if (!(sigma >= 0.25f && sigma <= 16.f)) return {};
       unsigned x = levels, y = MAX_MIPS + levels;
       plan.passes[plan.count++] = {"Bloom_Downsample_PS"_h, plan.result, SOURCE, x, {size.x, source.y}, {UINT(!levels && p.karis) * 2, std::bit_cast<UINT>(sigma)}};
-      plan.passes[plan.count++] = {levels ? "Bloom_Downsample_PS"_h : "Bloom_Prefilter_PS"_h, x, SOURCE, y, size, {1, std::bit_cast<UINT>(sigma), p.threshold, p.soft_knee}};
+      plan.passes[plan.count++] = {levels ? "Bloom_Downsample_PS"_h : (p.prefilter_shader ? p.prefilter_shader : "Bloom_Prefilter_PS"_h), x, SOURCE, y, size, {1, std::bit_cast<UINT>(sigma), p.threshold, p.soft_knee}};
       plan.result = y;
       ++levels;
       if (size.x == 1 && size.y == 1) break;
@@ -73,7 +73,7 @@ Pyramid Plan(const Params& p, Math::uint2 source, Math::uint2 target)
       size = {std::max(1u, size.x / 2), std::max(1u, size.y / 2)};
    }
    // Legacy DrawBloom blended both inputs with a factor of 0.5. Read both explicitly for identical behavior across APIs.
-   while (--levels)
+   while (--levels > p.output_level)
    {
       unsigned i = levels - 1, output = 2 * MAX_MIPS + i;
       plan.passes[plan.count++] = {"Bloom_Upsample_PS"_h, plan.result, MAX_MIPS + i, output, plan.passes[2 * i + 1].size, {0, 0, p.filter_radius, p.scatter}};

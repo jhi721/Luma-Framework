@@ -29,6 +29,8 @@ std::atomic<bool> started = false;
 // Client threads, to cancel their blocking reads on Stop. Never held with another lock.
 std::mutex clients_mutex;
 std::vector<HANDLE> client_threads;
+// The client a pipe thread answers
+thread_local HANDLE client_pipe = nullptr;
 
 bool ReadExact(HANDLE pipe, void* data, DWORD size)
 {
@@ -53,6 +55,7 @@ bool WriteReply(HANDLE pipe, const std::string& reply)
 
 void ServeClient(HANDLE pipe)
 {
+   client_pipe = pipe;
    uint32_t size = 0;
    while (!stopping && ReadExact(pipe, &size, sizeof(size)) && size <= MAX_REQUEST_SIZE)
    {
@@ -165,6 +168,11 @@ Request ParseRequest(std::string_view text)
    return request;
 }
 
+bool IsClientGone()
+{
+   return stopping || (client_pipe && !PeekNamedPipe(client_pipe, nullptr, 0, nullptr, nullptr, nullptr));
+}
+
 std::string Answer(const Request& request)
 {
    if (request.tool == "status")
@@ -205,16 +213,27 @@ std::string Answer(const Request& request)
       return Tools::ReadResource(request);
    if (request.tool == "read_cbuffer")
       return Tools::ReadCbuffer(request);
+   if (request.tool == "read_pass")
+      return Tools::ReadPass(request);
    if (request.tool == "sr_state")
       return Tools::SrState(request);
    if (request.tool == "sr_capture")
       return Tools::SrCapture(request);
    if (request.tool == "fg_state")
       return Tools::FgState(request);
+   if (request.tool == "mv_patches")
+      return Tools::MvPatches(request);
    if (request.tool == "dev_values")
-      return Tools::DevValues(request);
+      return RunOnRenderThread([request] { return Tools::DevValues(request); }, GetTimeout(request));
    if (request.tool == "set_dev_value")
       return RunOnRenderThread([request] { return Tools::SetDevValue(request); }, GetTimeout(request));
+   if (request.tool == "watch")
+      return RunOnRenderThread([request] { return Tools::Watch(request); }, GetTimeout(request));
+   // Span presents
+   if (request.tool == "wait_frames")
+      return Tools::WaitFrames(request);
+   if (request.tool == "perf")
+      return Tools::Perf(request);
    if (request.tool == "profile")
       return Tools::Profile(request);
    if (request.tool == "hitch_list")
@@ -222,8 +241,8 @@ std::string Answer(const Request& request)
    if (request.tool == "hitch_get")
       return Tools::HitchGet(request);
    return Error(std::format("unknown tool '{}' (Luma 2 serves status, get_settings, set_setting, shader_list, shader_state, dump_shader, reload_shaders, dump_stats, "
-                            "patch_state, set_recipe, reload_patches, trace_capture, trace_list, trace_get, read_resource, read_cbuffer, profile, hitch_list and hitch_get so far; luma_log, luma_compare"
-                            " and luma_golden are the bridge's)",
+                            "patch_state, set_recipe, reload_patches, trace_capture, trace_list, trace_get, read_resource, read_cbuffer, read_pass, sr_state, sr_capture, fg_state, mv_patches, dev_values, "
+                            "set_dev_value, watch, wait_frames, perf, profile, hitch_list and hitch_get; the other luma_ tools are the bridge's)",
       request.tool));
 }
 

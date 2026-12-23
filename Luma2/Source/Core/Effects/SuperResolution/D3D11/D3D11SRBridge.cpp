@@ -3,6 +3,7 @@
 #include "Effects/SuperResolution/D3D11/D3D11SRBridge.hpp"
 #include "Effects/SuperResolution/D3D11/SRBridgeProtocol.hpp"
 
+#include <algorithm>
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <format>
@@ -80,17 +81,24 @@ struct Surface
       return true;
    }
 
-   void CopyInput(ID3D11DeviceContext* context, ID3D11Resource* source, ID3D11ComputeShader* shader)
+   // Only the render area: the rest of a dynamic resolution target is stale
+   void CopyInput(ID3D11DeviceContext* context, ID3D11Resource* source, UINT render_width, UINT render_height, ID3D11ComputeShader* shader)
    {
-      context->CopySubresourceRegion(srv ? readable_depth.Get() : shared.Get(), 0, 0, 0, 0, source, 0, nullptr);
+      const UINT area_width = (std::min)(width, render_width), area_height = (std::min)(height, render_height);
       if (!srv)
+      {
+         const D3D11_BOX area = {0, 0, 0, area_width, area_height, 1};
+         context->CopySubresourceRegion(shared.Get(), 0, 0, 0, 0, source, 0, &area);
          return;
+      }
+      // D3D11 copies a depth stencil whole
+      context->CopySubresourceRegion(readable_depth.Get(), 0, 0, 0, 0, source, 0, nullptr);
       // D3D11SuperResolution saves and restores both graphics and compute state.
       context->OMSetRenderTargets(0, nullptr, nullptr);
       context->CSSetShader(shader, nullptr, 0);
       context->CSSetShaderResources(0, 1, srv.GetAddressOf());
       context->CSSetUnorderedAccessViews(0, 1, uav.GetAddressOf(), nullptr);
-      context->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+      context->Dispatch((area_width + 7) / 8, (area_height + 7) / 8, 1);
       ID3D11ShaderResourceView* no_srv = nullptr;
       ID3D11UnorderedAccessView* no_uav = nullptr;
       context->CSSetShaderResources(0, 1, &no_srv);
@@ -100,11 +108,13 @@ struct Surface
 
 struct Connection
 {
-   Handle mapping, request, reply, process, shared_fence;
+   Handle mapping, request, reply, process, job, shared_fence;
    Message* message = nullptr;
    ComPtr<ID3D11Fence> fence;
    Surface surfaces[TEXTURES];
    bool pending = false;
+   bool ready = false; // The helper replied to Initialize
+   ULONGLONG start_deadline = 0;
    uint32_t last_provider = UINT32_MAX;
 
    ~Connection()
@@ -129,6 +139,7 @@ struct Connection
       return WaitForMultipleObjects(2, events, FALSE, timeout) == WAIT_OBJECT_0 + 1;
    }
 
+   // Launches the helper. Its providers take seconds to load, so the game doesn't wait: see PollStart.
    bool Start(ID3D11Device* device)
    {
       ComPtr<IDXGIDevice> dxgi;
@@ -155,12 +166,35 @@ struct Connection
          uintptr_t(request.Get()), uintptr_t(reply.Get()));
       STARTUPINFOW startup = {.cb = sizeof(STARTUPINFOW)};
       PROCESS_INFORMATION info = {};
-      if (!CreateProcessW(path.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, path.parent_path().c_str(), &startup, &info))
+      if (!CreateProcessW(path.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, path.parent_path().c_str(), &startup, &info))
+      {
+         Log::Warning("SR bridge: can't start Luma-Upscaler.exe (error {})", GetLastError());
          return false;
+      }
       process.Attach(info.hProcess);
+      // Goes with the game, even when it crashes while the helper is inside a driver call and can't see it
+      job.Attach(CreateJobObjectW(nullptr, nullptr));
+      JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+      limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      if (!job.IsValid() || !SetInformationJobObject(job.Get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)) || !AssignProcessToJobObject(job.Get(), process.Get()))
+         Log::Warning("SR bridge: no job object for Luma-Upscaler.exe (error {})", GetLastError());
+      ResumeThread(info.hThread);
       CloseHandle(info.hThread);
-      pending = !Wait(reply.Get(), 30000);
-      return !pending && message->success;
+      pending = true;
+      start_deadline = GetTickCount64() + 30000;
+      return true;
+   }
+
+   // False once the start failed. `ready` tells when it's done.
+   bool PollStart()
+   {
+      if (Wait(reply.Get(), 0))
+      {
+         pending = false;
+         ready = message->success != 0;
+         return ready;
+      }
+      return WaitForSingleObject(process.Get(), 0) == WAIT_TIMEOUT && GetTickCount64() < start_deadline;
    }
 
    bool Prepare(ID3D11Device* device, ID3D11DeviceContext* context, const DrawInputs<ID3D11Resource>& inputs)
@@ -230,7 +264,11 @@ struct Connection
             depth_copy_cs = static_cast<ID3D11ComputeShader*>(live_cs->object.Get());
          }
          if (!output)
-            surface.CopyInput(context, source, depth_copy_cs);
+         {
+            // The exposure isn't an image of the scene
+            const bool image = binding.field != &DrawInputs<ID3D11Resource>::exposure;
+            surface.CopyInput(context, source, image ? message->frame.width : desc.Width, image ? message->frame.height : desc.Height, depth_copy_cs);
+         }
       }
       return true;
    }
@@ -298,21 +336,38 @@ struct Session
    ULONGLONG retry_after = 0;
    uint32_t consecutive_failures = 0;
 
+   // Never waits: launches the helper, then finds it ready at a later call. True once it is.
    bool Connect(ID3D11Device* device)
    {
       if (!device)
          return false;
-      if (GetTickCount64() < retry_after)
-         return false;
-      auto next = std::make_unique<Connection>();
-      if (!next->Start(device))
+      if (connection && !connection->ready)
       {
+         if (connection->PollStart())
+         {
+            if (connection->ready)
+               Log::Info("SR bridge: Luma-Upscaler.exe is ready");
+            return connection->ready;
+         }
          Log::Warning("SR bridge: failed to initialize Luma-Upscaler.exe");
          retry_after = GetTickCount64() + 5000;
+      }
+      connection.reset();
+      if (GetTickCount64() < retry_after)
+         return false;
+      // Wine can't open a D3D11 fence of another process: the import hangs or crashes
+      if (System::Modules::IsWine())
+      {
+         Log::Info("SR bridge: DLSS, FSR and XeSS need Windows in a 32-bit game");
+         retry_after = ULLONG_MAX;
          return false;
       }
-      connection = std::move(next);
-      return true;
+      auto next = std::make_unique<Connection>();
+      if (next->Start(device))
+         connection = std::move(next);
+      else
+         retry_after = GetTickCount64() + 5000;
+      return false;
    }
 };
 
@@ -325,12 +380,11 @@ std::shared_ptr<Session> CreateSession(ID3D11Device* device)
 
 bool Connected(const Session& session)
 {
-   return session.connection && WaitForSingleObject(session.connection->process.Get(), 0) == WAIT_TIMEOUT;
+   return session.connection && session.connection->ready && WaitForSingleObject(session.connection->process.Get(), 0) == WAIT_TIMEOUT;
 }
 
 bool Reconnect(Session& session, ID3D11Device* device)
 {
-   session.connection.reset();
    return session.Connect(device);
 }
 
@@ -338,7 +392,7 @@ bool Initialize(State& state, Type type)
 {
    state.type = type;
    state.capabilities = {};
-   if (!state.session || !state.session->connection)
+   if (!state.session || !Connected(*state.session))
       return false;
    const auto& cap = state.session->connection->message->providers[size_t(type)];
    // Interop runs entirely in the helper, never on the game's D3D11 device.
@@ -371,7 +425,7 @@ bool UpdateSettings(State& state, ID3D11DeviceContext* context, const SettingsDa
 
 bool Evaluate(State& state, ID3D11DeviceContext* context, const DrawInputs<ID3D11Resource>& inputs, const DrawParams& params)
 {
-   if (!context || !HasRequiredInputs(inputs) || !state.session || !state.session->connection)
+   if (!context || !HasRequiredInputs(inputs) || !state.session || !state.session->connection || !state.session->connection->ready)
       return false;
    auto& connection = *state.session->connection;
    auto& message = *connection.message;

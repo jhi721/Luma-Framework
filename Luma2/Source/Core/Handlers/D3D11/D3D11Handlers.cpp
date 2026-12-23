@@ -14,6 +14,7 @@
 #include "Display/D3D11/D3D12Interop.hpp"
 #include "Effects/FrameGeneration/D3D11/D3D11FrameGenerationModule.hpp"
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
+#include "Effects/LowLatency/LowLatencyModule.hpp"
 #include "Effects/SuperResolution/D3D11/D3D11SuperResolution.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
 #include "Game/D3D11/D3D11DrawEvents.hpp"
@@ -240,6 +241,7 @@ void PostCreateDevice(ID3D11Device* device)
             Effects::SR::CreateDeviceObjects(device);
          if (Effects::FG::IsNeeded())
             Effects::FG::CreateDeviceObjects(device);
+         Effects::LowLatency::CreateDeviceObjects(device);
       });
 }
 
@@ -255,6 +257,7 @@ void OnDeviceDestroyed(ID3D11Device* device)
          Effects::Bloom::D3D11::ReleaseDeviceObjects(device);
          Effects::XeGTAO::D3D11::ReleaseDeviceObjects(device);
          Effects::SR::ReleaseDeviceObjects(device);
+         Effects::LowLatency::ReleaseDeviceObjects(device);
          Effects::FG::ReleaseDeviceObjects(device);
          Display::D3D11::D3D12Interop::Release(device);
          if (Shaders::IsNeeded())
@@ -508,9 +511,15 @@ void PostCreateShader(ID3D11Device* device, ShaderStage stage, const void* bytec
 
 void OnShaderDestroyed(ID3D11Device*, const ID3D11DeviceChild*) {}
 
-void PostCreateInputLayout(ID3D11Device*, const D3D11_INPUT_ELEMENT_DESC*, UINT, const void*, SIZE_T, ID3D11InputLayout*) {}
+void PostCreateInputLayout(ID3D11Device* device, const D3D11_INPUT_ELEMENT_DESC* elements, UINT count, const void*, SIZE_T, ID3D11InputLayout* layout)
+{
+   Game::Registry::Call(GameEvents().on_init_input_layout, device, std::span(elements, count), layout);
+}
 
-void OnInputLayoutDestroyed(ID3D11Device*, const ID3D11InputLayout*) {}
+void OnInputLayoutDestroyed(ID3D11Device* device, const ID3D11InputLayout* layout)
+{
+   Game::Registry::Call(GameEvents().on_input_layout_destroyed, device, layout);
+}
 
 // ---- Pipeline and state binds ----
 
@@ -1002,6 +1011,8 @@ bool RunCall(ID3D11DeviceContext* context, const Call& call)
 
 bool PreDraw(ID3D11DeviceContext* context, const DrawCall& draw)
 {
+   if (const auto on_draw_while_off = GameEvents().on_draw_while_off; on_draw_while_off && !Settings::IsEnabled())
+      on_draw_while_off(context);
    return RunCall(context, draw);
 }
 

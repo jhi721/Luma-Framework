@@ -37,6 +37,8 @@ bool IsSystemModule(HMODULE module);
 // Whether the address is in a dll of the system directory (an import stub's destination, never a hooker's). Takes the loader lock.
 bool IsInSystemModule(const void* address);
 bool IsLoaderLockHeld();
+// Wine or Proton
+bool IsWine();
 
 // Keeps Luma's DLL loaded until process exit.
 void Pin();

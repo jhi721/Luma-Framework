@@ -17,6 +17,8 @@ bool IsSupported();
 Mode GetMode();
 // Luma picks the real buffers' format, color space and output mode, and composition writes them: all but Native, where they're the game's
 bool ManagesOutput(Mode mode);
+// Options::upgrade_buffer, in Mirror
+bool UpgradesBuffer();
 bool UsesFlipModel();
 bool AllowsTearing();
 // The game gets a proxy of the swapchain (Luma.Swapchain.Wrap, Test builds): Luma presents before every other tool's Present hook

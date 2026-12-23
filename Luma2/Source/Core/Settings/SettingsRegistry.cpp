@@ -489,6 +489,7 @@ std::string_view GetCategory(const Setting& setting)
    case Section::Header: return "Luma";
    case Section::SuperResolution: return "Super Resolution";
    case Section::FrameGeneration: return "Frame Generation";
+   case Section::Latency: return "Latency";
    case Section::Display: return "Display";
    case Section::UnrealEngine: return "Unreal Engine";
    case Section::Recipes: return "Recipes";

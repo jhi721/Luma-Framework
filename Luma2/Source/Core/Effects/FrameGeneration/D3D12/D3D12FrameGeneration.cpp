@@ -14,12 +14,14 @@
 
 #include "DeviceData/DeviceData.hpp"
 #include "Effects/FrameGeneration/D3D12/D3D12FrameGenerationProviders.hpp"
+#include "Effects/LowLatency/LowLatencyModule.hpp"
 #include "Hooks/D3D12/D3D12Lifetime.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/ObjectLifetime.hpp"
 #include "Log/Log.hpp"
 #include "Resources/D3D12/D3D12ResourceDatabase.hpp"
 #include "Resources/ResourceDatabase.hpp"
+#include "System/MonitorDisplay.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -58,6 +60,8 @@ struct Session
    bool via_d3d11_proxy = false;
    uint64_t frame_id = 0;
    uint64_t frames_captured = 0;
+   uint32_t refresh_rate = 0;
+   uint32_t refresh_rate_age = 0; // Presents until it's asked again
    RuntimeInfo info;
 };
 
@@ -75,6 +79,11 @@ bool Unload(Session& session)
 ProviderAdapters::SwapchainResult StartSession(Session& session, Type type, ID3D12Device* device, const SwapchainRequest& request)
 {
    session.type = type;
+#if defined(LUMA_USE_FG_BRIDGE) && LUMA_USE_FG_BRIDGE
+   if (type == Type::XeSSFG) // No swapchain of its own here, which it only works with
+      return std::unexpected(E_NOTIMPL);
+   session.provider.emplace<ProviderAdapters::BridgeProvider>().state.type = type;
+#else
    switch (type)
    {
    case Type::XeSSFG: session.provider.emplace<ProviderAdapters::XeSSProvider>(); break;
@@ -82,6 +91,7 @@ ProviderAdapters::SwapchainResult StartSession(Session& session, Type type, ID3D
    case Type::FsrFg: session.provider.emplace<ProviderAdapters::FsrProvider>(); break;
    case Type::Count: return std::unexpected(E_INVALIDARG);
    }
+#endif
    return std::visit([&](auto& provider) -> ProviderAdapters::SwapchainResult {
       if (!ProviderAdapters::Load(provider, device))
          return std::unexpected(E_NOINTERFACE);
@@ -224,7 +234,19 @@ void PublishInfo(const DeviceState& state)
    PublishRuntimeInfo(state.session->info);
 }
 
-void BeginPresent(Session& session, const FrameInputs& inputs)
+// The display's now: the window can move to another, and the mode can change
+uint32_t GetRefreshRate(Session& session)
+{
+   constexpr uint32_t CHECK_INTERVAL = 120;
+   if (session.refresh_rate_age-- != 0)
+      return session.refresh_rate;
+   session.refresh_rate_age = CHECK_INTERVAL;
+   DXGI_SWAP_CHAIN_DESC desc = {};
+   session.refresh_rate = SUCCEEDED(session.swapchain->GetDesc(&desc)) ? System::Display::GetRefreshRate(desc.OutputWindow) : 0;
+   return session.refresh_rate;
+}
+
+void BeginPresent(Session& session, ID3D12CommandQueue* queue, const FrameInputs& inputs)
 {
    const bool has_inputs = inputs.depth && inputs.motion_vectors;
    const bool enabled = ShouldGenerate() && MatchesSelection(session.type, GetProvider());
@@ -235,16 +257,18 @@ void BeginPresent(Session& session, const FrameInputs& inputs)
          (desc.BufferDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || session.info.capabilities.supports_scrgb);
    }
    const bool requested = enabled && has_inputs && session.output_supported;
-   const LowLatencyMode requested_mode = enabled ? GetLowLatencyMode() : LowLatencyMode::Off;
-   const LowLatencyMode mode = requested ? std::max(requested_mode, LowLatencyMode::On) : requested_mode;
+   // The backend owns the swapchain's latency until the game restarts, so its mode follows the setting with generation off too
+   const LowLatencyMode mode = requested ? std::max(LowLatency::GetMode(), LowLatencyMode::On) : LowLatency::GetMode();
    // A provider switch or menu frame can have no captured inputs. Never recycle its Present token.
    session.frame_id = session.type == Type::FsrFg ? session.frame_id + 1 : std::max(session.frame_id + 1, inputs.constants.frame_index + 1);
    const Config config = {.generate = requested,
       .generated_frames = ClampGeneratedFrames(GetRequestedGeneratedFrames(), session.info.capabilities),
+      .fps_limit = GetFpsLimit(GetRefreshRate(session)),
       .debug_view = GetDebugView(session.type)};
    const ProviderAdapters::FrameRequest frame = {
       .config = config,
       .inputs = inputs,
+      .queue = queue,
       .frame_id = session.frame_id,
       .low_latency = mode,
       .idle_reason = !enabled ? "frame generation is off" : !has_inputs ? "no depth or motion vectors captured"
@@ -252,6 +276,10 @@ void BeginPresent(Session& session, const FrameInputs& inputs)
                                                                         : nullptr,
    };
    const bool generate = std::visit([&](auto& provider) { return ProviderAdapters::BeginFrame(provider, frame); }, session.provider);
+#if defined(LUMA_USE_FG_BRIDGE) && LUMA_USE_FG_BRIDGE
+   if (const auto* bridge = std::get_if<ProviderAdapters::BridgeProvider>(&session.provider))
+      session.type = bridge->state.type; // Auto can go on with FSR FG
+#endif
 
    if (has_inputs)
       session.frames_captured++;
@@ -266,6 +294,7 @@ void BeginPresent(Session& session, const FrameInputs& inputs)
    info.using_d3d12_proxy = session.via_d3d11_proxy;
    info.generating = generate;
    info.requested_multiplier = config.generated_frames + 1;
+   info.fps_limit = generate ? config.fps_limit : 0.f;
    info.output_supported = session.output_supported;
    info.has_depth = inputs.depth != nullptr;
    info.has_motion_vectors = inputs.motion_vectors != nullptr;
@@ -387,8 +416,13 @@ std::expected<ComPtr<IDXGISwapChain1>, HRESULT> D3D12::CreateSwapchain(const Swa
          continue;
       }
       session.swapchain = swapchain->Get();
-      // XeSS and FSR keep the swapchain alive until their session is destroyed.
-      if (!Hooks::Lifetime::SetState<SwapchainWatch>(session.swapchain, session.swapchain_released, type != Type::DlssG, type))
+      // XeSS and FSR keep the swapchain alive until their session is destroyed, and so does the 32-bit bridge with any of its types.
+#if defined(LUMA_USE_FG_BRIDGE) && LUMA_USE_FG_BRIDGE
+      constexpr bool sdk_holds_reference = true;
+#else
+      const bool sdk_holds_reference = type != Type::DlssG;
+#endif
+      if (!Hooks::Lifetime::SetState<SwapchainWatch>(session.swapchain, session.swapchain_released, sdk_holds_reference, type))
       {
          if (!Unload(session))
          {
@@ -417,7 +451,7 @@ void D3D12::BeginPresent(ID3D12CommandQueue* queue, IDXGISwapChain* swapchain, c
    if (state->released || state->transitioning || !state->session || state->session->swapchain_released->load() || state->session->swapchain != swapchain)
       return;
    Transition transition(*state, lock);
-   BeginPresent(*state->session, inputs);
+   BeginPresent(*state->session, queue, inputs);
 }
 
 void D3D12::BeginPresent(ID3D12CommandQueue* queue, IDXGISwapChain* swapchain, bool hdr)
@@ -444,7 +478,7 @@ void D3D12::BeginPresent(ID3D12CommandQueue* queue, IDXGISwapChain* swapchain, b
       }
       inputs.states.hudless = D3D12_RESOURCE_STATE_COMMON;
    }
-   BeginPresent(*state->session, inputs);
+   BeginPresent(*state->session, queue, inputs);
    state->pending_inputs = {};
    state->composed_hudless.Reset();
    state->use_composed_hudless = false;
@@ -533,6 +567,12 @@ bool D3D12::SuspendSwapchain(ID3D12CommandQueue* queue, IDXGISwapChain* swapchai
    state->composed_hudless.Reset();
    state->use_composed_hudless = false;
    return true;
+}
+
+bool D3D12::OwnsLatency(IDXGISwapChain* swapchain)
+{
+   const std::optional<Type> type = GetSwapchainType(swapchain);
+   return type && *type != Type::FsrFg;
 }
 
 bool D3D12::OwnsSwapchain(IDXGISwapChain* swapchain)

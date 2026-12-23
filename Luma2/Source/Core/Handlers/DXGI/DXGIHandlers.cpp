@@ -19,6 +19,7 @@
 #include "Common/Api.hpp"
 #include "Effects/FrameGeneration/D3D12/D3D12FrameGenerationModule.hpp"
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
+#include "Effects/LowLatency/LowLatencyModule.hpp"
 #include "Effects/SuperResolution/D3D11/D3D11SuperResolution.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
 #include "Compatibility/ReShade/ReShade.hpp"
@@ -200,7 +201,7 @@ void ReportInitSwapchain(IDXGISwapChain* swapchain, const Presenter& presenter, 
 // ---- Swapchain creation and destruction ----
 
 namespace {
-// Only an identified game device can host the private presenter. Combined device creation starts direct.
+// Only an identified game device can host the private presenter
 bool StartsInterop(IUnknown* creator, HWND window, DXGI_FORMAT format, BOOL windowed)
 {
    if (!creator || !window || !windowed || !Effects::FG::IsSelected() || Display::Swapchain::IsCompatibilityMode() || format == DXGI_FORMAT_R16G16B16A16_FLOAT)
@@ -229,6 +230,11 @@ HRESULT FinishCreation(IDXGISwapChain* swapchain, HRESULT result)
    if (unattached || !swapchain)
       return E_FAIL;
    return Display::Swapchain::DXGI::OutputStatus(swapchain);
+}
+
+bool NeedsDeviceBeforeSwapchain()
+{
+   return Effects::FG::IsSelected() && !Display::Swapchain::IsCompatibilityMode();
 }
 
 void PreCreateSwapChain(IUnknown* creator, DXGI_SWAP_CHAIN_DESC& desc, std::optional<Api> known_api)
@@ -453,9 +459,16 @@ void OnSwapChainDestroyed(IDXGISwapChain* swapchain)
       System::Display::UpdateHdr10PlusGaming(nullptr, false);
    if (logical)
       Game::Registry::Call(Game::Registry::GetEvents().on_destroy_swapchain, swapchain);
+   Effects::LowLatency::OnSwapchainDestroyed(swapchain);
    UI::DXGI::DetachFromSwapchain(swapchain);
    Trace::RemoveSwapchain(swapchain);
    Log::Info("DXGI: swapchain {} destroyed", static_cast<const void*>(swapchain));
+}
+
+bool HasLiveSwapchain(const void* device)
+{
+   std::shared_lock lock(known_mutex);
+   return std::ranges::any_of(known, [device](const KnownSwapchain& entry) { return entry.logical && GetRawDeviceKey(entry.device) == device; });
 }
 
 void ForgetSwapchains(const void* device)
@@ -744,6 +757,8 @@ void PrePresent(IDXGISwapChain* swapchain, UINT sync_interval, UINT& flags, bool
    Resources::LumaCBuffers::MarkSettingsDirty();
    Validation::D3D11::ReadMessages();
    Validation::D3D12::ReadMessages();
+   // After Luma's last work of the frame: its GPU end is timed
+   Effects::LowLatency::BeginPresent(swapchain, *presenter, FindDevice(swapchain));
 }
 
 bool IsGameSwapchain(IDXGISwapChain* swapchain)
@@ -810,6 +825,9 @@ HRESULT PostPresent(IDXGISwapChain* swapchain, HRESULT result)
    if (result == DXGI_STATUS_OCCLUDED)
    {
       Display::Swapchain::DXGI::FinishFrame(swapchain, false);
+      // Its window can be on another monitor, and in use, while the game's is covered or minimized
+      UI::DXGI::RenderDetachedOverlay(swapchain);
+      Effects::LowLatency::FinishPresent(swapchain, FindDevice(swapchain));
       return result;
    }
    // After FG's status: how many frames this present put on screen
@@ -819,6 +837,8 @@ HRESULT PostPresent(IDXGISwapChain* swapchain, HRESULT result)
    UI::DXGI::RenderDetachedOverlay(swapchain);
    if (DeviceData* device_data = Devices::Find(GetPresenterDevice(*presenter)))
       Game::Registry::Call(Game::Registry::GetEvents().on_post_present, *device_data, swapchain);
+   // Last, it can sleep: the game's next frame starts when it returns
+   Effects::LowLatency::FinishPresent(swapchain, FindDevice(swapchain));
    return result;
 }
 } // namespace Handlers

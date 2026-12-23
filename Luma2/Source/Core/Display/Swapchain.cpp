@@ -244,6 +244,11 @@ bool ManagesOutput(Mode mode)
    return mode != Mode::Native;
 }
 
+bool UpgradesBuffer()
+{
+   return GetOptions().upgrade_buffer && GetMode() == Mode::Mirror;
+}
+
 bool UsesFlipModel()
 {
    return Settings::Get(Display::Keys::SWAPCHAIN_FLIP_MODEL);

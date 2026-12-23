@@ -215,6 +215,7 @@ Widgets::Chip GetChip(Effects::SR::Type type)
    case Effects::SR::Type::Fsr3:
    case Effects::SR::Type::Fsr4: return Widgets::Chip::Amd;
    case Effects::SR::Type::XeSS: return Widgets::Chip::Intel;
+   case Effects::SR::Type::LumaTaa: return Widgets::Chip::None;
    case Effects::SR::Type::None:
    case Effects::SR::Type::Count: break;
    }

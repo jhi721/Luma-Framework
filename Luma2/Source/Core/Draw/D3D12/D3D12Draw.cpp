@@ -44,6 +44,7 @@ namespace Draw {
 namespace D3D12 {
 namespace {
 std::atomic<uint32_t> cached_rtv_increment = 0;
+std::atomic<uint64_t> next_target_serial = 1;
 
 struct RecordedGraphicsBindings
 {
@@ -52,6 +53,7 @@ struct RecordedGraphicsBindings
    UINT render_target_count = 0;
    D3D12_CPU_DESCRIPTOR_HANDLE depth = {};
    bool has_depth = false;
+   uint64_t target_serial = 0;
    std::array<D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> viewports = {};
    UINT viewport_count = 0;
    std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> scissors = {};
@@ -264,6 +266,7 @@ void RecordRenderTargets(ID3D12GraphicsCommandList* command_list, UINT count, co
       state->render_targets[i] = single_range ? D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(render_targets->ptr + i * increment)} : render_targets[i];
    state->render_target_count = count;
    state->has_depth = depth_stencil != nullptr;
+   state->target_serial = next_target_serial.fetch_add(1, std::memory_order_relaxed);
    state->depth = depth_stencil ? *depth_stencil : D3D12_CPU_DESCRIPTOR_HANDLE{};
 }
 
@@ -297,6 +300,13 @@ void ForgetList(ID3D12GraphicsCommandList* command_list)
 {
    if (RecordedGraphicsBindings* state = command_list ? Hooks::Lifetime::GetOrCreateStateCached<RecordedGraphicsBindings>(command_list) : nullptr)
       *state = {};
+}
+
+BoundTargets GetBoundTargets(ID3D12GraphicsCommandList* command_list)
+{
+   const RecordedGraphicsBindings* state = command_list ? Hooks::Lifetime::GetState<RecordedGraphicsBindings>(command_list) : nullptr;
+   return state ? BoundTargets{.render_targets = state->render_targets, .render_target_count = state->render_target_count, .depth = state->depth, .serial = state->target_serial}
+                : BoundTargets{};
 }
 
 void Restore(ID3D12GraphicsCommandList* command_list)
@@ -414,7 +424,7 @@ ID3D12RootSignature* GetComputeRoot(ID3D12Device* device, ComputeCache& cache)
       if (FAILED(device->CreateRootSignature(0, extended.blob.data(), extended.blob.size(), IID_PPV_ARGS(&root))))
          return nullptr;
    }
-   Shaders::Database::D3D12::TrackRootSignature(game_blob, root.Get(), extended.luma_parameter, extended.table, extended.static_samplers);
+   Shaders::Database::D3D12::TrackRootSignature(game_blob, root.Get(), extended.luma_parameter, extended.table, extended.static_samplers, extended.game_parameters);
    cache.root = std::move(root);
    cache.root_failed = false;
    return cache.root.Get();
@@ -425,6 +435,7 @@ void ReleaseDeviceObjects(ID3D12Device* device)
 {
    if (Resources::Bindings::GetOptions().track_compute)
       ReleaseComputeDeviceObjects(device);
+   ReleaseResourcePassObjects(device);
    if (CopyState* copy = Hooks::Lifetime::GetState<CopyState>(device))
    {
       std::scoped_lock lock(copy->mutex);

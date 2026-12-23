@@ -6,6 +6,8 @@
 #include <cstring>
 #include <mutex>
 
+#include "Trace/Watches.hpp"
+
 namespace Luma {
 namespace Trace {
 namespace Track {
@@ -40,6 +42,11 @@ std::optional<Target> GetTarget()
 }
 
 bool IsActive()
+{
+   return HasTarget() || Watches::IsArmed();
+}
+
+bool HasTarget()
 {
    return active.load(std::memory_order_relaxed);
 }

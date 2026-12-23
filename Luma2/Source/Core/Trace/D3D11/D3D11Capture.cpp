@@ -24,6 +24,7 @@
 #include "Shaders/ShaderStore.hpp"
 #include "Trace/StateNames.hpp"
 #include "Trace/CbufferTracker.hpp"
+#include "Trace/Watches.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -752,6 +753,36 @@ void AddSrPass(ID3D11DeviceContext* context, const SrInfo& info, ID3D11Resource*
 
 // ---- Cbuffer tracking and shader skipping ----
 
+BoundConstantBuffer GetConstantBuffer(ID3D11DeviceContext* context, ShaderStage stage, uint32_t slot)
+{
+   std::array<ID3D11Buffer*, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> buffers = {};
+   std::array<UINT, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> first = {};
+   std::array<UINT, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> counts = {};
+   if (slot >= buffers.size())
+      return {};
+   ComPtr<ID3D11DeviceContext1> context1;
+   context->QueryInterface(IID_PPV_ARGS(&context1));
+   GetConstantBuffers(context, context1.Get(), stage, buffers.data(), first.data(), counts.data());
+   BoundConstantBuffer bound;
+   for (uint32_t i = 0; i < buffers.size(); i++)
+   {
+      if (i == slot)
+         bound.buffer.Attach(buffers[i]);
+      else if (buffers[i])
+         buffers[i]->Release();
+   }
+   if (!bound.buffer)
+      return {};
+   D3D11_BUFFER_DESC desc;
+   bound.buffer->GetDesc(&desc);
+   if (first[slot] != 0 || uint64_t(counts[slot]) * 16 < desc.ByteWidth)
+   {
+      bound.first_constant = first[slot];
+      bound.constant_count = counts[slot];
+   }
+   return bound;
+}
+
 bool IsSkipped(ID3D11DeviceContext* context, Shaders::StageSet stages)
 {
    const Shaders::Variants::D3D11::BoundShaders* bound = Shaders::Variants::D3D11::GetBoundShaders(context);
@@ -761,7 +792,17 @@ bool IsSkipped(ID3D11DeviceContext* context, Shaders::StageSet stages)
 std::optional<Track::Target> TrackCall(ID3D11DeviceContext* context, Shaders::StageSet stages)
 {
    const Shaders::Variants::D3D11::BoundShaders* bound = Shaders::Variants::D3D11::GetBoundShaders(context);
-   const std::optional<Track::MatchedCall> matched = bound ? Track::MatchCall(bound->shaders, stages) : std::nullopt;
+   if (bound && Watches::IsArmed())
+   {
+      for (const Watches::CbufferRead& read : Watches::CountCall(bound->shaders, stages))
+      {
+         if (const BoundConstantBuffer constant_buffer = GetConstantBuffer(context, read.stage, read.slot); constant_buffer.buffer)
+            Watches::AddCopy(read.id, context, constant_buffer.buffer.Get(), constant_buffer.first_constant);
+         else
+            Watches::AddMiss(read.id, "no constant buffer is bound at that slot");
+      }
+   }
+   const std::optional<Track::MatchedCall> matched = bound && Track::HasTarget() ? Track::MatchCall(bound->shaders, stages) : std::nullopt;
    if (!matched)
       return std::nullopt;
    const Track::Target& target = matched->target;
@@ -769,28 +810,13 @@ std::optional<Track::Target> TrackCall(ID3D11DeviceContext* context, Shaders::St
       return std::nullopt;
    if (!target.luma_name.empty())
       return target;
-   std::array<ID3D11Buffer*, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> buffers = {};
-   std::array<UINT, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> first = {};
-   std::array<UINT, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> counts = {};
-   ComPtr<ID3D11DeviceContext1> context1;
-   context->QueryInterface(IID_PPV_ARGS(&context1));
-   GetConstantBuffers(context, context1.Get(), target.stage, buffers.data(), first.data(), counts.data());
-   ComPtr<ID3D11Buffer> buffer;
-   for (uint32_t slot = 0; slot < buffers.size(); slot++)
-   {
-      if (slot == target.slot)
-         buffer.Attach(buffers[slot]);
-      else if (buffers[slot])
-         buffers[slot]->Release();
-   }
-   if (!buffer || target.slot >= buffers.size())
+   const auto [buffer, first_constant, constant_count] = GetConstantBuffer(context, target.stage, target.slot);
+   if (!buffer)
       return std::nullopt;
    D3D11_BUFFER_DESC desc;
    buffer->GetDesc(&desc);
-   const bool whole = first[target.slot] == 0 && uint64_t(counts[target.slot]) * 16 >= desc.ByteWidth;
    const bool deferred = context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED;
-   TrackedCopy copy = {target, nullptr, nullptr, GetObjectId(buffer.Get()), whole ? 0 : first[target.slot], whole ? 0 : counts[target.slot],
-      deferred ? context : nullptr, nullptr, !deferred};
+   TrackedCopy copy = {target, nullptr, nullptr, GetObjectId(buffer.Get()), first_constant, constant_count, deferred ? context : nullptr, nullptr, !deferred};
    context->GetDevice(&copy.device);
    const D3D11_BUFFER_DESC copy_desc = {desc.ByteWidth, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
    if (FAILED(copy.device->CreateBuffer(&copy_desc, nullptr, &copy.copy)))
@@ -827,6 +853,7 @@ void ReadLumaCbuffers(ID3D11DeviceContext* context, Recording* recording, const 
 
 void FinishCommandList(const ID3D11DeviceContext* context, const ID3D11CommandList* command_list)
 {
+   Watches::FinishCommandList(context, command_list);
    std::scoped_lock lock(tracked_mutex);
    for (TrackedCopy& copy : tracked)
    {
@@ -837,6 +864,7 @@ void FinishCommandList(const ID3D11DeviceContext* context, const ID3D11CommandLi
 
 void MergeCommandList(ID3D11DeviceContext* context, const ID3D11CommandList* command_list)
 {
+   Watches::MergeCommandList(context, command_list);
    // A list executed into another deferred context is recorded by that one now
    const bool immediate = context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
    std::scoped_lock lock(tracked_mutex);

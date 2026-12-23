@@ -35,9 +35,13 @@ struct State
    void* fn_destroy_context = nullptr;
    void* fn_get_optimal = nullptr;
    void* fn_set_velocity_scale = nullptr;
+   void* fn_set_exposure_multiplier = nullptr;
    void* context = nullptr;
    bool context_initialized = false;
+   bool exposure_texture = false; // The context was initialized to take the game's exposure texture
+   bool responsive_mask = false; // Likewise its reactive mask, XeSS's responsive pixel mask
    std::optional<Math::float2> velocity_scale;
+   std::optional<float> exposure_multiplier;
    uint32_t logged_errors = 0;
 };
 

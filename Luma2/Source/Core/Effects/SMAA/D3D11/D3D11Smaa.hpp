@@ -23,6 +23,21 @@ struct TemporalInputs
 // Predication optionally raises the threshold away from depth discontinuities.
 bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11RenderTargetView* target, const Options& options = {},
    ID3D11ShaderResourceView* edge_source = nullptr, ID3D11ShaderResourceView* predication = nullptr, const TemporalInputs& temporal = {});
+
+struct T2xInputs
+{
+   // Full size, unjittered: in pixels, from this frame's position to the previous one's (Features::t2x_uv_velocity: in UV space)
+   ID3D11ShaderResourceView* velocity = nullptr;
+   // SMAA.hlsl's subsample index for this frame's jitter phase (1 or 2), 0 for a frame without jitter
+   float subsample = 0.f;
+   // The previous frame was resolved too, and nothing cut since. Otherwise this frame is its own history.
+   bool history_valid = false;
+};
+
+// SMAA T2x with Core's shaders and history (Features::t2x): Draw's passes, then this frame blended with the reprojected previous one
+// into `target`, alpha 1. The scene has to alternate between two jitter phases. Once per frame. False without a resolved frame.
+bool DrawT2x(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11RenderTargetView* target, const T2xInputs& inputs, const Options& options = {},
+   ID3D11ShaderResourceView* edge_source = nullptr, ID3D11ShaderResourceView* predication = nullptr);
 void ReleaseDeviceObjects(ID3D11Device* device);
 } // namespace D3D11
 } // namespace SMAA

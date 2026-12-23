@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <mutex>
 
+#include "Display/D3D12/D3D12Fence.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Log/Log.hpp"
 #include "System/Modules.hpp"
@@ -82,6 +83,14 @@ xell_context_handle_t GetContext(const State& state)
    return static_cast<xell_context_handle_t>(state.context);
 }
 
+bool DrainQueue(ID3D12CommandQueue* queue)
+{
+   Microsoft::WRL::ComPtr<ID3D12Device> device;
+   Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+   return queue && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))) && SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) &&
+      SUCCEEDED(queue->Signal(fence.Get(), 1)) && SUCCEEDED(Display::D3D12::WaitForFence(fence.Get(), 1));
+}
+
 void AddMarker(State& state, uint64_t frame_id, xell_latency_marker_type_t marker)
 {
    api->add_marker(GetContext(state), uint32_t(frame_id), marker);
@@ -126,19 +135,26 @@ void Unload([[maybe_unused]] State& state)
    state = {};
 }
 
-void SetMode([[maybe_unused]] State& state, [[maybe_unused]] LowLatencyMode mode)
+void SetMode([[maybe_unused]] State& state, [[maybe_unused]] LowLatencyMode mode, [[maybe_unused]] uint32_t interval_us,
+   [[maybe_unused]] ID3D12CommandQueue* queue)
 {
 #if defined(LUMA_USE_XESS_FG) && LUMA_USE_XESS_FG
-   if (!state.context || state.applied_mode == mode)
+   if (!state.context || (state.applied_mode == mode && state.applied_interval_us == interval_us))
       return;
    const xell_sleep_params_t params = {
-      .minimumIntervalUs = 0,
+      .minimumIntervalUs = interval_us,
       .bLowLatencyMode = mode != LowLatencyMode::Off ? 1u : 0u,
       .bLowLatencyBoost = mode == LowLatencyMode::OnBoost ? 1u : 0u,
    };
    Hooks::Scope::Guard scope;
+   // Intel wants the GPU idle for it
+   if (state.applied_interval_us != interval_us)
+      DrainQueue(queue);
    if (const xell_result_t result = api->set_sleep_mode(GetContext(state), &params); result == XELL_RESULT_SUCCESS)
+   {
       state.applied_mode = mode;
+      state.applied_interval_us = interval_us;
+   }
    else if (state.logged_errors++ < 5)
       Log::Warning("FG XeLL: xellSetSleepMode failed (result {})", int(result));
 #endif

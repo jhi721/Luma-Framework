@@ -403,14 +403,15 @@ public:
       return result;
    }
 
+   // The game's window, not the carrier's hidden one: its thread may not pump messages, which would hang the caller
    HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* mode) override
    {
-      return ForwardEndingInitWindow([&] { return real->ResizeTarget(mode); });
+      return ForwardEndingInitWindow([&] { return (visible_output ? visible_output : real)->ResizeTarget(mode); });
    }
 
    HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput** output) override
    {
-      return ForwardEndingInitWindow([&] { return real->GetContainingOutput(output); });
+      return ForwardEndingInitWindow([&] { return (visible_output ? visible_output : real)->GetContainingOutput(output); });
    }
 
    HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS* statistics) override

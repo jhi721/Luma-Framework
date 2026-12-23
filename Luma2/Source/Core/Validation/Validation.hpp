@@ -106,6 +106,9 @@ bool WatchInfoQueue(InfoQueueStore<Device, InfoQueue>& store, Device* device)
          return false;
    }
    info_queue->SetMessageCountLimit(UINT64(-1));
+   // The layer's command lists call their own hooked functions again: without this, a call of the game's is handled twice
+   if constexpr (api == Api::D3D12)
+      Hooks::Scope::AddIgnoredModule(GetModuleHandleW(L"D3D12SDKLayers.dll"));
    Log::Info("{}: device {} has the debug layer, its messages are logged", GetName(api), static_cast<void*>(device));
    std::scoped_lock lock(store.mutex);
    if (const auto it = store.readers.find(device); it != store.readers.end() && it->second.info_queue)

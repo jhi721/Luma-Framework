@@ -1,3 +1,6 @@
+#ifndef SRC_REINHARD_HLSL
+#define SRC_REINHARD_HLSL
+
 #include "Includes/Color/Color.hlsl"
 
 // Erik Reinhard, Michael Stark, Peter Shirley, and James Ferwerda.
@@ -215,3 +218,5 @@ float3 ReinhardTonemap(float3 color, float peak_nits, float diffuse_nits, Reinha
       return color_output;
     };
 }
+
+#endif // SRC_REINHARD_HLSL

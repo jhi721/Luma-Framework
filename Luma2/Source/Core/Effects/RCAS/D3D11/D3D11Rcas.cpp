@@ -32,13 +32,13 @@ struct SharpenParams
    float width = 1.f;
    float height = 1.f;
    float sharpness = 0.f;
-   float unused = 0.f;
+   float peak = 1.f;
 };
 } // namespace
 
-bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11RenderTargetView* target, float sharpness)
+bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11RenderTargetView* target, float sharpness, float peak)
 {
-   if (!Settings::IsEnabled() || !context || !source || !target || sharpness <= 0.f)
+   if (!Settings::IsEnabled() || !context || !source || !target || sharpness <= 0.f || !(peak > 0.f))
       return false;
    ComPtr<ID3D11Device> device;
    context->GetDevice(&device);
@@ -72,7 +72,7 @@ bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11
    D3D11_MAPPED_SUBRESOURCE mapped = {};
    if (FAILED(context->Map(state->params_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
       return false;
-   *static_cast<SharpenParams*>(mapped.pData) = {float(desc.Width), float(desc.Height), std::clamp(sharpness, 0.f, 1.f), 0.f};
+   *static_cast<SharpenParams*>(mapped.pData) = {float(desc.Width), float(desc.Height), std::clamp(sharpness, 0.f, 1.f), peak};
    context->Unmap(state->params_cb.Get(), 0);
 
    Luma::Draw::D3D11::StateStack stack{.mask = Luma::Draw::FULLSCREEN_PASS};

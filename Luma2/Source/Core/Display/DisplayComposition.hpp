@@ -72,6 +72,8 @@ void SetCurrent(const Pass& pass);
 // The pass a frame generation hudless image ("fg_hudless", drawn like the game's image without its UI) is composed with: `pass` without
 // the UI and the development views, so it matches the image FG interpolates everywhere but the UI
 Pass MakeHudlessPass(const Pass& pass);
+// The mod's image is gamma or PQ encoded, not linear
+bool ReadsEncoded(const Pass& pass);
 } // namespace Composition
 } // namespace Display
 } // namespace Luma

@@ -10,6 +10,8 @@
     <!-- Check the requested SR providers before disabling native SDKs on Win32. -->
     <UseLumaSRBridge Condition="'$(UseLumaSRBridge)'=='' and '$(Platform)'=='Win32' and ('$(UseLumaNGX)'=='true' or '$(UseLumaFSR)'=='true' or '$(UseLumaFSR4)'=='true' or '$(UseLumaXeSS)'=='true')">true</UseLumaSRBridge>
     <UseLumaSRBridge Condition="'$(UseLumaSRBridge)'==''">false</UseLumaSRBridge>
+    <!-- Frame generation of 32-bit games (DLSS-G, FSR FG), in the SR bridge's helper -->
+    <UseLumaFGBridge Condition="'$(UseLumaFGBridge)'=='' or '$(Platform)'!='Win32' or '$(UseLumaSRBridge)'!='true'">false</UseLumaFGBridge>
     <UseLumaDgVoodoo Condition="'$(UseLumaDgVoodoo)'==''">false</UseLumaDgVoodoo>
     <LumaDgVoodooVersion Condition="'$(LumaDgVoodooVersion)'==''">2.8.7.6</LumaDgVoodooVersion>
     <LumaDgVoodooDir Condition="'$(LumaDgVoodooDir)'==''">$(Luma2ExternalDir)dgVoodoo2\</LumaDgVoodooDir>
@@ -60,7 +62,7 @@
     <ExternalIncludePath>$(LumaStreamlineRoot)include;$(ExternalIncludePath)</ExternalIncludePath>
   </PropertyGroup>
 
-  <PropertyGroup Condition="'$(UseLumaFSRFG)'=='true'">
+  <PropertyGroup Condition="'$(UseLumaFSRFG)'=='true' or '$(UseLumaFGBridge)'=='true'">
     <LumaFSRFGRoot>$(LumaExternalDir)FidelityFX\FG\</LumaFSRFGRoot>
     <ExternalIncludePath>$(LumaFSRFGRoot)Kits\FidelityFX;$(ExternalIncludePath)</ExternalIncludePath>
   </PropertyGroup>
@@ -82,6 +84,9 @@
     </ClCompile>
     <ClCompile Condition="'$(_LumaBridge)'=='true'">
       <PreprocessorDefinitions>LUMA_USE_SR_BRIDGE=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Condition="'$(UseLumaFGBridge)'=='true'">
+      <PreprocessorDefinitions>LUMA_USE_FG_BRIDGE=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <ClCompile Condition="'$(UseLumaDXP)'=='true'">
       <PreprocessorDefinitions>LUMA_USE_DXP=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
@@ -131,7 +136,9 @@
     <LumaXeSSRuntime Include="$(LumaXeSSRoot)bin\libxess_fg.dll;$(LumaXeSSRoot)bin\libxell.dll" Condition="'$(UseLumaXeSSFG)'=='true'" />
     <LumaXeSSNotices Include="$(LumaXeSSRoot)LICENSE.txt;$(LumaXeSSRoot)third-party-programs.txt" Condition="'@(LumaXeSSRuntime)'!=''" />
     <LumaStreamlineRuntime Include="$(LumaStreamlineRoot)bin\x64\sl.interposer.dll;$(LumaStreamlineRoot)bin\x64\sl.common.dll;$(LumaStreamlineRoot)bin\x64\sl.dlss_g.dll;$(LumaStreamlineRoot)bin\x64\sl.reflex.dll;$(LumaStreamlineRoot)bin\x64\sl.pcl.dll;$(LumaStreamlineRoot)bin\x64\nvngx_dlssg.dll;$(LumaStreamlineRoot)bin\x64\reflex.license.txt;$(LumaStreamlineRoot)license.txt;$(LumaStreamlineRoot)3rd-party-licenses.md" Condition="'$(UseLumaStreamline)'=='true'" />
-    <LumaFSRFGRuntime Include="$(LumaFSRFGRoot)Kits\FidelityFX\signedbin\amd_fidelityfx_loader_dx12.dll;$(LumaFSRFGRoot)Kits\FidelityFX\signedbin\amd_fidelityfx_framegeneration_dx12.dll;$(LumaFSRFGRoot)LICENSE.md;$(LumaFSRFGRoot)3rdpartynotice.md" Condition="'$(UseLumaFSRFG)'=='true'" />
+    <LumaFSRFGRuntime Include="$(LumaFSRFGRoot)Kits\FidelityFX\signedbin\amd_fidelityfx_loader_dx12.dll;$(LumaFSRFGRoot)Kits\FidelityFX\signedbin\amd_fidelityfx_framegeneration_dx12.dll;$(LumaFSRFGRoot)LICENSE.md;$(LumaFSRFGRoot)3rdpartynotice.md" Condition="'$(UseLumaFSRFG)'=='true' or '$(UseLumaFGBridge)'=='true'" />
+    <!-- The helper runs DLSS-G without Streamline -->
+    <LumaStreamlineRuntime Include="$(Luma2ExternalDir)Streamline\bin\x64\nvngx_dlssg.dll" Condition="'$(UseLumaFGBridge)'=='true'" />
   </ItemGroup>
 
   <PropertyGroup>
@@ -150,7 +157,15 @@
       <Output TaskParameter="TargetOutputs" ItemName="_LumaRuntime" />
     </MSBuild>
   </Target>
-  <Target Name="LumaCollectRuntimeFiles" DependsOnTargets="LumaBuildSRBridgeHelper">
+  <!-- Without a D3D9.dll in LumaDgVoodooDir: the one of 1.0's archive of that version (2.8.7.8 is dgVoodoo2_87_8.zip) -->
+  <Target Name="LumaExtractDgVoodoo" Condition="'$(_LumaDgEnabled)'=='true' and !Exists('$(_LumaDgDir)MS\x86\D3D9.dll') and !Exists('$(_LumaDgDir)D3D9.dll')">
+    <PropertyGroup>
+      <_LumaDgZip>$(LumaExternalDir)dgVoodoo\dgVoodoo$(LumaDgVoodooVersion.Split('.')[0])_$(LumaDgVoodooVersion.Split('.')[1])$(LumaDgVoodooVersion.Split('.')[2])_$(LumaDgVoodooVersion.Split('.')[3]).zip</_LumaDgZip>
+      <_LumaDgDir Condition="Exists('$(_LumaDgZip)')">$([System.IO.Path]::GetFullPath('$(IntDir)'))dgVoodoo-$(LumaDgVoodooVersion)\</_LumaDgDir>
+    </PropertyGroup>
+    <Unzip SourceFiles="$(_LumaDgZip)" DestinationFolder="$(_LumaDgDir)" Include="MS\x86\D3D9.dll" SkipUnchangedFiles="true" Condition="Exists('$(_LumaDgZip)')" />
+  </Target>
+  <Target Name="LumaCollectRuntimeFiles" DependsOnTargets="LumaBuildSRBridgeHelper;LumaExtractDgVoodoo">
     <PropertyGroup Condition="'$(_LumaDgEnabled)'=='true'">
       <_LumaDgDll Condition="Exists('$(_LumaDgDir)MS\x86\D3D9.dll')">$(_LumaDgDir)MS\x86\D3D9.dll</_LumaDgDll>
       <_LumaDgDll Condition="'$(_LumaDgDll)'=='' and Exists('$(_LumaDgDir)D3D9.dll')">$(_LumaDgDir)D3D9.dll</_LumaDgDll>

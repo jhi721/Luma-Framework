@@ -1,4 +1,5 @@
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
+#include "Effects/SuperResolution/LumaTaa.hpp"
 #include "Effects/SuperResolution/SuperResolutionKeys.hpp"
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include "Resources/SamplerMirrors.hpp"
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
+#include "System/Modules.hpp"
 #if DEVELOPMENT
 #include "Trace/FrameCapture.hpp"
 #endif
@@ -25,11 +27,12 @@ Options options;
 std::mutex runtime_info_mutex; // Never held with another
 RuntimeInfo runtime_info;
 
-constexpr std::array<std::string_view, 6> PROVIDER_LABELS = {"Off", "Auto", "DLSS", "FSR 3", "FSR 4", "XeSS"};
+constexpr std::array<std::string_view, size_t(Provider::Count)> PROVIDER_LABELS = {"Off", "Auto", "DLSS", "FSR 3", "FSR 4", "XeSS", "Luma TAA"};
 // NGX's render presets in order: Default, E, F, J, K, L, M (NVSDK_NGX_DLSS_Hint_Render_Preset_*)
 constexpr std::array<std::string_view, 7> DLSS_PRESET_LABELS = {"Default", "E (CNN)", "F (CNN)", "J", "K", "L", "M"};
 constexpr std::array<uint32_t, 7> DLSS_PRESET_VALUES = {0u, 5u, 6u, 10u, 11u, 12u, 13u};
 constexpr std::array<std::string_view, 3> AUTO_EXPOSURE_LABELS = {"Default", "Force Off", "Force On"};
+constexpr std::array<std::string_view, LumaTaa::QUALITY_COUNT> LUMA_TAA_QUALITY_LABELS = {"Low", "Medium", "High"};
 } // namespace
 
 bool SettingsData::operator==(const SettingsData& other) const
@@ -38,7 +41,7 @@ bool SettingsData::operator==(const SettingsData& other) const
       render_height == other.render_height && max_render_width == other.max_render_width && max_render_height == other.max_render_height &&
       dynamic_resolution == other.dynamic_resolution && hdr == other.hdr &&
       inverted_depth == other.inverted_depth && mvs_jittered == other.mvs_jittered && auto_exposure == other.auto_exposure && render_preset == other.render_preset &&
-      firefly_swatter == other.firefly_swatter && fsr4_model == other.fsr4_model;
+      firefly_swatter == other.firefly_swatter && fsr4_model == other.fsr4_model && luma_taa_quality == other.luma_taa_quality;
 }
 
 float GetMipLODBias(float render_height, float output_height)
@@ -50,8 +53,8 @@ float GetMipLODBias(float render_height, float output_height)
 
 Type GetAutoProvider(const std::array<Capabilities, TYPE_COUNT>& backends)
 {
-   // Auto prefers DLSS, then FSR 4 (AMD), XeSS (Intel), FSR 3
-   constexpr std::array<Type, 4> ORDER = {Type::Dlss, Type::Fsr4, Type::XeSS, Type::Fsr3};
+   // Auto prefers DLSS, then FSR 4 (AMD), XeSS (Intel), FSR 3, and Luma TAA when none of them works
+   constexpr std::array<Type, TYPE_COUNT> ORDER = {Type::Dlss, Type::Fsr4, Type::XeSS, Type::Fsr3, Type::LumaTaa};
    for (const Type type : ORDER)
    {
       const Capabilities& cap = backends[size_t(type)];
@@ -142,6 +145,8 @@ DrawParams BuildDrawParams(const Resolutions& resolutions, const Camera& camera,
 void SetOptions(const Options& value)
 {
    options = value;
+   if (options.enable && options.luma_taa)
+      LumaTaa::RegisterShaders();
 }
 
 const Options& GetOptions()
@@ -156,12 +161,17 @@ std::optional<std::string> GetUnavailableReason(Type type)
    const RuntimeInfo info = GetRuntimeInfo();
    if (info.backends[size_t(type)].supported)
       return std::nullopt;
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   if (type != Type::LumaTaa && System::Modules::IsWine())
+      return "Needs Windows in a 32-bit game";
+#endif
    switch (type)
    {
    case Type::Dlss: return "Needs an NVIDIA GPU, and NGX (see Luma.log)";
    case Type::Fsr4: return "Didn't load on this GPU (see Luma.log)";
    case Type::Fsr3:
    case Type::XeSS: return "Didn't load (see Luma.log)";
+   case Type::LumaTaa: return options.luma_taa ? "Didn't load (see Luma.log)" : "Not available in this game";
    case Type::None:
    case Type::Count: break;
    }
@@ -192,6 +202,8 @@ constexpr std::array RULES = {
       .id = "sr.fsr4-unavailable", .setting = Effects::SR::Keys::SR_PROVIDER.key, .option = int32_t(Provider::Fsr4), .check = [] { return GetUnavailableReason(Type::Fsr4); }, .fallback = int32_t(Provider::Auto)},
    Settings::Compatibility::Rule{
       .id = "sr.xess-unavailable", .setting = Effects::SR::Keys::SR_PROVIDER.key, .option = int32_t(Provider::XeSS), .check = [] { return GetUnavailableReason(Type::XeSS); }, .fallback = int32_t(Provider::Auto)},
+   Settings::Compatibility::Rule{
+      .id = "sr.luma-taa-unavailable", .setting = Effects::SR::Keys::SR_PROVIDER.key, .option = int32_t(Provider::LumaTaa), .check = [] { return GetUnavailableReason(Type::LumaTaa); }, .fallback = int32_t(Provider::Auto)},
    Settings::Compatibility::Rule{.id = "sr.fsr4-fp8-unavailable",
       .setting = Effects::SR::Keys::SR_FSR4_MODEL.key,
       .option = int32_t(::FidelityFX::Fsr4Model::FP8),
@@ -246,6 +258,15 @@ void Register()
          .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::Fsr4; },
       },
       Settings::Setting{
+         .key = Effects::SR::Keys::SR_LUMA_TAA_QUALITY.key,
+         .label = "Luma TAA Quality",
+         .tooltip = "Low: the fastest, for weaker GPUs.\nMedium: sharper in motion, for a little more than the cost of Low.\nHigh: sharper textures and steadier in motion, but over twice as heavy as Low and uses more video memory.",
+         .section = Settings::Section::SuperResolution,
+         .default_value = int32_t(LumaTaa::MEDIUM_QUALITY),
+         .enum_labels = LUMA_TAA_QUALITY_LABELS,
+         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::LumaTaa; },
+      },
+      Settings::Setting{
          .key = Effects::SR::Keys::SR_VELOCITY_FACTOR.key,
          .label = "FSR Motion Vector Scale",
          .tooltip = "FSR 3 temporal stability factor for bright pixels (0 = more stable, 1 = default).",
@@ -288,6 +309,33 @@ void Register()
          .range = Settings::Range{0.f, 10.f, false},
          .format = "%.4f",
          .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider != Type::None; },
+      },
+      Settings::Setting{
+         .key = Effects::SR::Keys::SR_LUMA_TAA_RESURRECTION.key,
+         .label = "Luma TAA Resurrection",
+         .tooltip = "Off, the history resurrection layer is still written but never read.",
+         .section = Settings::Section::SuperResolution,
+         .visibility = Settings::Visibility::Development,
+         .default_value = true,
+         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::LumaTaa; },
+      },
+      Settings::Setting{
+         .key = Effects::SR::Keys::SR_LUMA_TAA_MOVING_EDGE.key,
+         .label = "Luma TAA Moving Edge Rejection",
+         .tooltip = "Off, moving edges are still recorded but no history is rejected for one.",
+         .section = Settings::Section::SuperResolution,
+         .visibility = Settings::Visibility::Development,
+         .default_value = true,
+         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::LumaTaa; },
+      },
+      Settings::Setting{
+         .key = Effects::SR::Keys::SR_LUMA_TAA_REPEAT_CHECK.key,
+         .label = "Luma TAA Repeated Sample Check",
+         .tooltip = "Off, the samples are still written but never read.",
+         .section = Settings::Section::SuperResolution,
+         .visibility = Settings::Visibility::Development,
+         .default_value = true,
+         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::LumaTaa; },
       },
    };
    Settings::Register(settings, Settings::Kind::Luma);
@@ -412,6 +460,8 @@ std::optional<Prepared> PrepareDraw(const Record& record, Device device, const D
    Prepared prepared = {BuildSettingsData(GetOptions(), frame.resolutions, overrides), BuildDrawParams(frame.resolutions, frame.camera, frame.timing, overrides)};
    if (record.active_provider == Type::Fsr4)
       prepared.settings.fsr4_model = ::FidelityFX::GetFsr4Model(uint32_t(Settings::Get(Effects::SR::Keys::SR_FSR4_MODEL)));
+   else if (record.active_provider == Type::LumaTaa)
+      prepared.settings.luma_taa_quality = uint32_t(std::clamp(Settings::Get(Effects::SR::Keys::SR_LUMA_TAA_QUALITY), 0, int32_t(LumaTaa::QUALITY_COUNT) - 1));
    prepared.params.reset |= record.force_reset;
    const uint32_t min_res = record.capabilities[size_t(record.active_provider)].min_resolution;
    if (prepared.settings.output_width < min_res || prepared.settings.output_height < min_res || prepared.params.render_width < min_res ||

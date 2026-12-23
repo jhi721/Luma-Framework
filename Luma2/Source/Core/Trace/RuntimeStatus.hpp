@@ -328,10 +328,19 @@ struct FgInfo
    bool has_ui = false;
    uint32_t requested_multiplier = 2;
    uint32_t max_multiplier = 2;
+   float fps_limit = 0.f; // Of the frames on screen, 0 for none
    uint32_t presented_frames = 1;
    std::optional<uint32_t> sdk_presented_frames;
    std::optional<uint32_t> sdk_status;
    uint64_t frames_captured = 0;
+};
+
+struct LowLatencyInfo
+{
+   int32_t mode = 0; // The setting: off, on, on + boost
+   std::string activity; // Who lowers the latency now
+   double latency_ms = 0.0; // Frame start to the GPU's end of it, 0 when unknown
+   double sleep_ms = 0.0;
 };
 
 // Recorded while the overlay is open, zero otherwise
@@ -400,6 +409,7 @@ struct Status
    ResourceAllocatorInfo resource_allocator;
    SrInfo sr;
    FgInfo fg;
+   LowLatencyInfo low_latency;
    FramePacingInfo frame_pacing;
    MiddlewareInfo middleware;
    std::optional<OutputInfo> output; // Once a swapchain presented through Luma

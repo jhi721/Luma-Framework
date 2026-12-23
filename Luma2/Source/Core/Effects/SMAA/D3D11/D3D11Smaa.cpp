@@ -19,6 +19,30 @@ struct Samplers
    Microsoft::WRL::ComPtr<ID3D11SamplerState> linear, point;
 };
 
+// Which of the two T2x targets this frame writes, flipped by every resolve
+struct T2xState
+{
+   uint32_t current = 0;
+};
+
+Samplers* GetSamplers(ID3D11Device* device)
+{
+   return Hooks::Lifetime::GetOrCreateState<Samplers>(device, [&]() -> Samplers* {
+      auto result = std::make_unique<Samplers>();
+      D3D11_SAMPLER_DESC desc = {};
+      desc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+      desc.AddressU = desc.AddressV = desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+      desc.MaxAnisotropy = 1;
+      desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+      if (FAILED(device->CreateSamplerState(&desc, &result->linear)))
+         return nullptr;
+      desc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+      if (FAILED(device->CreateSamplerState(&desc, &result->point)))
+         return nullptr;
+      return result.release();
+   });
+}
+
 bool Matches(ID3D11ShaderResourceView* view, ID3D11Resource* target, const D3D11_TEXTURE2D_DESC& size)
 {
    if (!view)
@@ -38,6 +62,7 @@ bool Matches(ID3D11ShaderResourceView* view, ID3D11Resource* target, const D3D11
 void ReleaseDeviceObjects(ID3D11Device* device)
 {
    Hooks::Lifetime::RemoveState<Samplers>(device);
+   Hooks::Lifetime::RemoveState<T2xState>(device);
 }
 
 bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11RenderTargetView* target, const Options& options,
@@ -47,7 +72,9 @@ bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11
       return false;
    D3D11_RENDER_TARGET_VIEW_DESC view;
    target->GetDesc(&view);
-   if (view.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || view.Texture2D.MipSlice != 0)
+   // dgVoodoo's views are single slice arrays
+   const bool single_slice = view.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY && view.Texture2DArray.MipSlice == 0 && view.Texture2DArray.ArraySize == 1;
+   if (!single_slice && (view.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || view.Texture2D.MipSlice != 0))
       return false;
    Microsoft::WRL::ComPtr<ID3D11Resource> output;
    target->GetResource(&output);
@@ -82,20 +109,7 @@ bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11
    const auto weights = DB::GetTexture(device.Get(), "smaa_weights"_h, size.Width, size.Height, DXGI_FORMAT_R8G8B8A8_UNORM, FLAGS);
    if (!area || !search || !edges || !weights)
       return false;
-   Samplers* samplers = Hooks::Lifetime::GetOrCreateState<Samplers>(device.Get(), [&]() -> Samplers* {
-      auto result = std::make_unique<Samplers>();
-      D3D11_SAMPLER_DESC desc = {};
-      desc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-      desc.AddressU = desc.AddressV = desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-      desc.MaxAnisotropy = 1;
-      desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
-      if (FAILED(device->CreateSamplerState(&desc, &result->linear)))
-         return nullptr;
-      desc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
-      if (FAILED(device->CreateSamplerState(&desc, &result->point)))
-         return nullptr;
-      return result.release();
-   });
+   const Samplers* samplers = GetSamplers(device.Get());
    if (!samplers)
       return false;
 
@@ -136,6 +150,57 @@ bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11
    pass(4, target, source, weights->srv.Get(), temporal.velocity);
    Luma::Draw::D3D11::Restore(context, stack);
    return true;
+}
+
+bool DrawT2x(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11RenderTargetView* target, const T2xInputs& inputs, const Options& options,
+   ID3D11ShaderResourceView* edge_source, ID3D11ShaderResourceView* predication)
+{
+   if (!IsEnabled() || !Settings::IsEnabled() || !context || !source || !target || !inputs.velocity)
+      return false;
+   Microsoft::WRL::ComPtr<ID3D11Resource> output;
+   target->GetResource(&output);
+   Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+   if (FAILED(output.As(&texture)))
+      return false;
+   D3D11_TEXTURE2D_DESC size;
+   texture->GetDesc(&size);
+   // The inputs are Draw's to check, but for the resolve's target
+   for (auto* input : {source, inputs.velocity})
+      if (!Matches(input, output.Get(), size))
+         return false;
+   Microsoft::WRL::ComPtr<ID3D11Device> device;
+   context->GetDevice(&device);
+   namespace DB = Resources::Database;
+   Hooks::Scope::Guard scope;
+   const Samplers* samplers = GetSamplers(device.Get());
+   T2xState* state = Hooks::Lifetime::GetOrCreateState<T2xState>(device.Get(), [] { return new T2xState(); });
+   if (!samplers || !state || !DB::HasShader(device.Get(), "SMAA_T2x_Resolve_PS"_h))
+      return false;
+   constexpr uint64_t HISTORY[] = {"smaa_t2x_a"_h, "smaa_t2x_b"_h};
+   constexpr UINT FLAGS = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+   // Linear color, the velocity's length in alpha
+   const auto current = DB::GetTexture(device.Get(), HISTORY[state->current], size.Width, size.Height, DXGI_FORMAT_R16G16B16A16_FLOAT, FLAGS);
+   const auto previous = DB::GetTexture(device.Get(), HISTORY[state->current ^ 1], size.Width, size.Height, DXGI_FORMAT_R16G16B16A16_FLOAT, FLAGS);
+   if (!current || !previous ||
+      !Draw(context, source, current->rtv.Get(), options, edge_source, predication, {"SMAA_T2x_Weights_PS"_h, "SMAA_T2x_Blend_PS"_h, inputs.velocity, inputs.subsample})) return false;
+
+   // DrawFullscreen binds and restores t0 and s0
+   Luma::Draw::D3D11::StateStack stack{.mask = {.shader_resources = Luma::Draw::PIXEL, .shader_resource_slots = {1, 2}, .samplers = Luma::Draw::PIXEL, .sampler_slots = {1, 1}}};
+   Luma::Draw::D3D11::Save(context, stack);
+   const bool valid = inputs.history_valid && !previous->created && !current->created;
+   ID3D11ShaderResourceView* const resources[] = {valid ? previous->srv.Get() : current->srv.Get(), inputs.velocity};
+   context->PSSetShaderResources(1, 2, resources);
+   context->PSSetSamplers(1, 1, samplers->point.GetAddressOf());
+   const bool drawn = Luma::Draw::D3D11::DrawFullscreen(context, {
+                                                                    .shaders = {.name = "SMAA T2x Resolve", .vertex_shader = "Copy_VS"_h, .pixel_shader = "SMAA_T2x_Resolve_PS"_h, .custom = Parameters(size.Width, size.Height, options, false)},
+                                                                    .source = current->srv.Get(),
+                                                                    .target = target,
+                                                                    .sampler = samplers->linear.Get(),
+                                                                 });
+   Luma::Draw::D3D11::Restore(context, stack);
+   if (drawn)
+      state->current ^= 1;
+   return drawn;
 }
 } // namespace D3D11
 } // namespace SMAA

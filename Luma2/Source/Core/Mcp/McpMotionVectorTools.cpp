@@ -1,0 +1,166 @@
+#include "Mcp/McpTools.hpp"
+
+#if DEVELOPMENT
+#include <algorithm>
+#include <map>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "Effects/MotionVectors/D3D11/D3D11MotionVectors.hpp"
+#include "Trace/FrameCapture.hpp"
+#include "Utils/Format.hpp"
+#include "Utils/Json.hpp"
+
+namespace Luma {
+namespace Mcp {
+namespace MV = Effects::MotionVectors;
+
+// In a named namespace: glaze can't reflect types with internal linkage
+namespace Replies {
+struct MvShader
+{
+   std::string hash;
+   std::string stage;
+   std::string patch;
+   bool patched = false;
+   std::optional<std::string> variant;
+   std::optional<std::string> refusal;
+   std::optional<uint32_t> camera_offset;
+};
+
+struct MvTexture
+{
+   std::string name;
+   std::string resource; // As the trace names it
+   uint32_t width = 0;
+   uint32_t height = 0;
+   std::string format;
+};
+
+struct MvDevice
+{
+   bool masks_only = false;
+   bool active = false;
+   uint32_t frame = 0;
+   std::map<std::string, uint32_t> last_stats; // The last complete frame's
+   std::vector<MvTexture> textures;
+};
+
+struct MvTotals
+{
+   uint32_t vs_patched = 0;
+   uint32_t vs_refused = 0;
+   uint32_t ps_patched = 0;
+   uint32_t ps_refused = 0;
+};
+
+struct MvPatches
+{
+   bool ok = true;
+   std::vector<MvShader> shaders;
+   MvTotals totals;
+   size_t matched = 0;
+   size_t offset = 0;
+   size_t returned = 0;
+   std::vector<MvDevice> devices;
+   std::vector<std::string> ignored_args;
+};
+} // namespace Replies
+
+namespace {
+std::map<std::string, uint32_t> GetStats(const MV::Stats& stats)
+{
+   const std::pair<const char*, uint32_t> counts[] = {
+      {"draws", stats.motion_vector_draws},
+      {"jitter_draws", stats.jitter_draws},
+      {"reactive_draws", stats.reactive_draws},
+      {"matched", stats.matched},
+      {"previous_palettes", stats.previous_palettes},
+      {"camera_only", stats.camera_only},
+      {"other_camera", stats.other_camera},
+      {"uncopied", stats.uncopied},
+      {"maps", stats.maps},
+      {"updates", stats.updates},
+      {"other_maps", stats.other_maps},
+      {"untransformed", stats.untransformed},
+      {"unmatched_new_key", stats.unmatched_new_key},
+      {"unmatched_candidates", stats.unmatched_candidates},
+      {"inexact_matches", stats.inexact_matches},
+      {"tiebreak_collisions", stats.tiebreak_collisions},
+      {"view_restarts", stats.view_restarts},
+      {"cpu_vertex_draws", stats.cpu_vertex_draws},
+      {"cpu_vertex_matched", stats.cpu_vertex_matched},
+      {"previous_vertices", stats.previous_vertices},
+      {"vertex_writes", stats.vertex_writes},
+      {"vertex_copies", stats.vertex_copies},
+      {"vertex_copies_clipped", stats.vertex_copies_clipped},
+      {"no_input_position", stats.no_input_position},
+      {"vertex_stream_bytes", stats.vertex_stream_bytes},
+      {"vertex_stream_full", stats.vertex_stream_full},
+      {"vertex_runs_lost", stats.vertex_runs_lost},
+      {"vertex_source_discards", stats.vertex_source_discards},
+      {"run_place_misses", stats.run_place_misses},
+   };
+   // In MV::Reject's order
+   constexpr const char* REJECTS[] = {"extra_target", "no_scene", "depth_test", "blend", "other_depth_color", "format", "size", "create", "shaders", "no_camera", "other_camera"};
+   static_assert(std::size(REJECTS) == size_t(MV::Reject::Count));
+   static_assert(sizeof(MV::Stats) == (std::size(counts) + std::size(REJECTS)) * sizeof(uint32_t), "a count isn't listed");
+   std::map<std::string, uint32_t> named(std::begin(counts), std::end(counts));
+   for (size_t i = 0; i < std::size(REJECTS); i++)
+      named.emplace(std::format("rejected.{}", REJECTS[i]), stats.rejected[i]);
+   return named;
+}
+} // namespace
+
+namespace Tools {
+// On the pipe thread: it answers while the game isn't presenting too
+std::string MvPatches(const Request& request)
+{
+   std::vector<MV::D3D11::Snapshot> snapshots = MV::D3D11::GetSnapshots();
+   if (snapshots.empty())
+      return Error("this game doesn't use Core's motion vector module (Effects/MotionVectors, D3D11), or has no device yet");
+   const bool refused_only = GetBool(request, "refused_only");
+   const auto stage = request.args.find("stage");
+   const uint32_t limit = GetNumber(request, "limit", 200, 1, 100000);
+   Replies::MvPatches reply;
+   reply.offset = GetNumber(request, "offset", 0, 0, UINT32_MAX);
+   reply.ignored_args = GetIgnoredArgs(request, {"refused_only", "stage", "offset", "limit"});
+   for (MV::D3D11::Snapshot& snapshot : snapshots)
+   {
+      Replies::MvDevice& device = reply.devices.emplace_back(Replies::MvDevice{.masks_only = snapshot.masks_only, .active = snapshot.active, .frame = snapshot.frame, .last_stats = GetStats(snapshot.last_stats)});
+      for (const MV::D3D11::TextureRecord& texture : snapshot.textures)
+         device.textures.push_back({texture.name, Trace::Capture::GetObjectId(texture.resource), texture.size.x, texture.size.y, std::string(Utils::Format::GetName(texture.format))});
+      // The maps' order changes as they grow: sorted, so paging holds
+      std::ranges::sort(snapshot.shaders, {}, [](const MV::D3D11::PatchRecord& record) { return std::tie(record.stage, record.hash, record.patch, record.variant); });
+      for (MV::D3D11::PatchRecord& record : snapshot.shaders)
+      {
+         const bool vertex = record.stage == ShaderStage::Vertex;
+         const std::string_view stage_name = GetStageName(record.stage);
+         if (vertex)
+            (record.patched ? reply.totals.vs_patched : reply.totals.vs_refused)++;
+         else
+            (record.patched ? reply.totals.ps_patched : reply.totals.ps_refused)++;
+         if ((refused_only && record.patched) || (stage != request.args.end() && _stricmp(stage->second.c_str(), stage_name.data()) != 0))
+            continue;
+         const size_t index = reply.matched++;
+         if (index < reply.offset || index - reply.offset >= limit)
+            continue;
+         Replies::MvShader& shader = reply.shaders.emplace_back(Replies::MvShader{.hash = FormatHash(record.hash), .stage = std::string(stage_name), .patch = std::move(record.patch), .patched = record.patched});
+         if (!record.variant.empty())
+            shader.variant = std::move(record.variant);
+         if (!record.patched)
+            shader.refusal = std::move(record.refusal);
+         else if (vertex)
+            shader.camera_offset = record.camera_offset;
+      }
+   }
+   reply.returned = reply.shaders.size();
+   return Utils::Json::Write(reply);
+}
+} // namespace Tools
+} // namespace Mcp
+} // namespace Luma
+#endif

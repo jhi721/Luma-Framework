@@ -23,6 +23,7 @@ struct State
    uint32_t frame_index = 0;
 #endif
    std::optional<LowLatencyMode> applied_mode;
+   uint32_t other_sleeps_seen = 0;
    std::optional<LowLatencyMode> failed_mode; // Logged once per mode
 };
 

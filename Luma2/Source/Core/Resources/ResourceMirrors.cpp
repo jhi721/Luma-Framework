@@ -69,7 +69,8 @@ void Register()
 
 bool IsNeeded()
 {
-   return Upgrade::IsNeeded() || Chains::IsNeeded() || Scaling::IsNeeded() || UsesD3D11Swapchain(Display::Swapchain::Mode::InPlace);
+   return Upgrade::IsNeeded() || Chains::IsNeeded() || Scaling::IsNeeded() || Display::Swapchain::UpgradesBuffer() ||
+      UsesD3D11Swapchain(Display::Swapchain::Mode::InPlace);
 }
 
 bool IsSwapping()

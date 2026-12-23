@@ -19,7 +19,8 @@ enum class Type : int32_t
    Fsr3 = 1,
    Fsr4 = 2,
    XeSS = 3,
-   Count = 4,
+   LumaTaa = 4,
+   Count = 5,
 };
 
 struct Options
@@ -30,6 +31,8 @@ struct Options
    bool mvs_jittered = false;
    bool auto_exposure = false;
    bool firefly_swatter = false;
+   // Whether players can pick Luma TAA. Auto only does when no other provider works.
+   bool luma_taa = true;
 };
 
 struct DrawOverrides

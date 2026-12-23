@@ -44,6 +44,8 @@ struct DeviceState
    bool released = false;
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
    std::shared_ptr<Bridge::Session> session;
+   // `initialized` is for the providers of the helper, which can restart
+   bool native_initialized = false;
 #endif
    Backends backends;
    Record record;
@@ -56,27 +58,59 @@ void RefreshCapabilities(DeviceState& state)
    });
 }
 
+template <typename ProviderT>
+constexpr bool IS_BRIDGED = requires(ProviderT& provider) { provider.state.session; };
+
 void EnsureInitialized(DeviceState& state, ID3D11Device* device)
 {
    if (state.released || !device)
       return;
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   // Before the helper, which may never start. A restart must not reset them.
+   if (!state.native_initialized)
+   {
+      state.native_initialized = true;
+      Providers::ForEach(state.backends, [&]<typename ProviderT>(ProviderT& provider) {
+         if constexpr (!IS_BRIDGED<ProviderT>)
+            Providers::Init(provider, device);
+      });
+      RefreshCapabilities(state);
+      ChooseActiveProvider(state.record);
+   }
    // Probe all capabilities again after a restart, even if no provider was initially available.
    if (!state.session)
       state.session = Bridge::CreateSession(device);
    if (!Bridge::Connected(*state.session))
    {
-      state.initialized = false;
+      // The helper is gone: until it's back, the providers left are the ones on the game's device
+      if (state.initialized)
+      {
+         state.initialized = false;
+         Providers::ForEach(state.backends, []<typename ProviderT>(ProviderT& provider) {
+            if constexpr (IS_BRIDGED<ProviderT>)
+               Deinit(provider.state);
+         });
+         RefreshCapabilities(state);
+         ChooseActiveProvider(state.record);
+      }
       if (!Bridge::Reconnect(*state.session, device))
          return;
    }
    if (!state.initialized)
-      Providers::ForEach(state.backends, [&](auto& provider) { provider.state.session = state.session; });
+      Providers::ForEach(state.backends, [&]<typename ProviderT>(ProviderT& provider) {
+         if constexpr (IS_BRIDGED<ProviderT>)
+            provider.state.session = state.session;
+      });
 #endif
    if (state.initialized)
       return;
    state.initialized = true;
-   Providers::ForEach(state.backends, [&](auto& provider) { Providers::Init(provider, device); });
+   Providers::ForEach(state.backends, [&]<typename ProviderT>([[maybe_unused]] ProviderT& provider) {
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+      if constexpr (IS_BRIDGED<ProviderT>)
+#endif
+         Providers::Init(provider, device);
+   });
    RefreshCapabilities(state);
    ChooseActiveProvider(state.record);
 }

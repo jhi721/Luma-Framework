@@ -17,8 +17,11 @@ struct State
    int phases = GetDefaultJitterPhases();
 };
 
+// Starts Luma-Upscaler.exe without waiting for it
 std::shared_ptr<Session> CreateSession(ID3D11Device* device);
+// It's ready and running
 bool Connected(const Session& session);
+// Polls a starting helper, or starts another (after a delay when the last one failed). True once it's ready.
 bool Reconnect(Session& session, ID3D11Device* device);
 bool Initialize(State& state, Type type);
 

@@ -7,9 +7,9 @@
 // Single outstanding request. The host publishes with the request event, the helper
 // replies with the completion event. All handle values refer to the host process.
 namespace Luma::Effects::SR::Bridge {
-inline constexpr uint32_t VERSION = 3;
+inline constexpr uint32_t VERSION = 4;
 inline constexpr size_t TEXTURES = 7; // INPUT_BINDINGS order
-inline constexpr size_t PROVIDERS = 4; // SR::Type order
+inline constexpr size_t PROVIDERS = 5; // SR::Type order
 enum class Command : uint32_t
 {
    Initialize,
@@ -58,6 +58,6 @@ struct alignas(8) Message
 
 static_assert(sizeof(ProviderInfo) == 64 && sizeof(Configuration) == 48 && sizeof(Frame) == 64);
 static_assert(std::is_trivially_copyable_v<Message> && std::is_standard_layout_v<Message>);
-static_assert(sizeof(Message) == 480 && alignof(Message) == 8);
+static_assert(sizeof(Message) == 544 && alignof(Message) == 8);
 static_assert(offsetof(Message, fence) == 32 && offsetof(Message, settings) == 112 && offsetof(Message, providers) == 224);
 } // namespace Luma::Effects::SR::Bridge

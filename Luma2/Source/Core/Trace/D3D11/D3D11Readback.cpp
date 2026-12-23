@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <wrl/client.h>
 
@@ -18,7 +19,9 @@
 #include "Resources/ResourceMirrors.hpp"
 #include "Shaders/D3D11/D3D11Variants.hpp"
 #include "Shaders/ShaderDatabase.hpp"
+#include "Trace/D3D11/D3D11Capture.hpp"
 #include "Trace/FrameCapture.hpp"
+#include "Trace/GpuTimer.hpp"
 #include "Trace/ResourceReadback.hpp"
 #include "Utils/DXGI/DXGIFormat.hpp"
 
@@ -31,17 +34,27 @@ namespace D3D11 {
 namespace {
 using namespace Utils::Format::DXGI;
 
+// A view of the call copied, or why it wasn't
 struct Copy
 {
-   ComPtr<ID3D11Resource> texture;
+   View view;
+   ComPtr<ID3D11Resource> copied; // A texture, or a constant buffer's staging copy
    DXGI_FORMAT view_format = DXGI_FORMAT_UNKNOWN;
    std::string resource;
    bool mirrored = false;
+   uint32_t first_constant = 0;
+   uint32_t constant_count = 0;
+   std::string error;
+};
+
+struct Pending
+{
    uint64_t request = 0;
+   std::vector<Copy> copies;
 };
 
 std::mutex mutex;
-std::optional<Copy> pending;
+std::optional<Pending> pending;
 
 ComPtr<ID3D11Resource> CreateCopy(ID3D11Device* device, ID3D11Resource* source)
 {
@@ -76,6 +89,41 @@ ComPtr<ID3D11Resource> CreateCopy(ID3D11Device* device, ID3D11Resource* source)
       device->CreateTexture1D(&desc, nullptr, reinterpret_cast<ID3D11Texture1D**>(copy.GetAddressOf()));
    }
    return copy;
+}
+
+// All its mips, layers and samples
+uint64_t GetTextureBytes(ID3D11Resource* resource)
+{
+   D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+   resource->GetType(&dimension);
+   const auto add_up = [](DXGI_FORMAT format, uint64_t width, uint64_t height, uint64_t depth, uint64_t layers, UINT mips) {
+      uint64_t bits = 0;
+      for (UINT mip = 0; mip < mips; mip++)
+         bits += std::max<uint64_t>(width >> mip, 1) * std::max<uint64_t>(height >> mip, 1) * std::max<uint64_t>(depth >> mip, 1);
+      return bits * GetBitsPerPixel(format) / 8 * layers;
+   };
+   switch (dimension)
+   {
+   case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+   {
+      D3D11_TEXTURE1D_DESC desc;
+      static_cast<ID3D11Texture1D*>(resource)->GetDesc(&desc);
+      return add_up(desc.Format, desc.Width, 1, 1, desc.ArraySize, desc.MipLevels);
+   }
+   case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+   {
+      D3D11_TEXTURE2D_DESC desc;
+      static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
+      return add_up(desc.Format, desc.Width, desc.Height, 1, uint64_t(desc.ArraySize) * desc.SampleDesc.Count, desc.MipLevels);
+   }
+   case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+   {
+      D3D11_TEXTURE3D_DESC desc;
+      static_cast<ID3D11Texture3D*>(resource)->GetDesc(&desc);
+      return add_up(desc.Format, desc.Width, desc.Height, desc.Depth, 1, desc.MipLevels);
+   }
+   default: return 0;
+   }
 }
 
 struct Layout
@@ -224,10 +272,10 @@ Found FromView(View* view)
    return found;
 }
 
-Found FindView(ID3D11DeviceContext* context, const Target& target, bool compute)
+Found FindView(ID3D11DeviceContext* context, const View& requested, ShaderStage stage, bool compute)
 {
-   const UINT slot = target.slot;
-   switch (target.view)
+   const UINT slot = requested.slot;
+   switch (requested.kind)
    {
    case ViewKind::RenderTarget:
    {
@@ -251,7 +299,7 @@ Found FindView(ID3D11DeviceContext* context, const Target& target, bool compute)
       ComPtr<ID3D11DepthStencilView> view;
       context->OMGetRenderTargets(0, nullptr, &view);
       Found found = FromView<D3D11_DEPTH_STENCIL_VIEW_DESC>(view.Get());
-      found.view_format = GetDepthReadFormat(found.view_format, target.view == ViewKind::Stencil);
+      found.view_format = GetDepthReadFormat(found.view_format, requested.kind == ViewKind::Stencil);
       return found;
    }
    case ViewKind::ShaderResource:
@@ -259,7 +307,7 @@ Found FindView(ID3D11DeviceContext* context, const Target& target, bool compute)
       if (slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
          return {};
       ComPtr<ID3D11ShaderResourceView> view;
-      Hooks::D3D11::WithStage(target.stage, [&]<ShaderStage Stage>() {
+      Hooks::D3D11::WithStage(stage, [&]<ShaderStage Stage>() {
          (context->*Hooks::D3D11::StageTraits<Stage>::GetShaderResources)(slot, 1, view.GetAddressOf());
       });
       return FromView<D3D11_SHADER_RESOURCE_VIEW_DESC>(view.Get());
@@ -278,12 +326,94 @@ Found FindView(ID3D11DeviceContext* context, const Target& target, bool compute)
    default: return {};
    }
 }
+
+// Records the copy of a view of the call that just ran on the immediate context, if it fits in `bytes_left`
+Copy CopyView(ID3D11DeviceContext* context, const Target& target, const View& view, bool compute, uint64_t& bytes_left)
+{
+   Copy copy = {.view = view};
+   ComPtr<ID3D11Device> device;
+   context->GetDevice(&device);
+   if (view.kind == ViewKind::ConstantBuffer)
+   {
+      const Capture::D3D11::BoundConstantBuffer bound = Capture::D3D11::GetConstantBuffer(context, target.stage, view.slot);
+      if (!bound.buffer)
+      {
+         copy.error = "no constant buffer is bound at that slot";
+         return copy;
+      }
+      D3D11_BUFFER_DESC desc;
+      bound.buffer->GetDesc(&desc);
+      const D3D11_BUFFER_DESC copy_desc = {desc.ByteWidth, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+      ComPtr<ID3D11Buffer> staging;
+      if (FAILED(device->CreateBuffer(&copy_desc, nullptr, &staging)))
+      {
+         copy.error = "the staging buffer couldn't be created";
+         return copy;
+      }
+      context->CopyResource(staging.Get(), bound.buffer.Get());
+      copy.copied = staging;
+      copy.resource = Capture::GetObjectId(bound.buffer.Get());
+      copy.first_constant = bound.first_constant;
+      copy.constant_count = bound.constant_count;
+      return copy;
+   }
+   Found found = FindView(context, view, target.stage, compute);
+   if (!found.resource)
+   {
+      copy.error = std::format("the call has no {} at slot {}", GetName(view.kind), view.slot);
+      return copy;
+   }
+   // The bound view is a mirror's: named after the game's texture, which `original` reads instead
+   ComPtr<ID3D11Resource> named = found.resource;
+   if (ID3D11Resource* original = Resources::Mirrors::FindOriginal(found.resource.Get()))
+   {
+      named = original;
+      copy.mirrored = !target.original;
+      if (target.original)
+      {
+         found.resource = original;
+         found.view_format = DXGI_FORMAT_UNKNOWN;
+      }
+   }
+   const uint64_t bytes = GetTextureBytes(found.resource.Get());
+   if (bytes > bytes_left)
+   {
+      copy.error = DescribeOverBudget(bytes, bytes_left);
+      return copy;
+   }
+   copy.copied = CreateCopy(device.Get(), found.resource.Get());
+   if (!copy.copied)
+   {
+      copy.error = "the view is of a buffer, or its copy couldn't be created";
+      return copy;
+   }
+   bytes_left -= bytes;
+   context->CopyResource(copy.copied.Get(), found.resource.Get());
+   copy.view_format = found.view_format;
+   copy.resource = Capture::GetObjectId(named.Get());
+   return copy;
+}
+
+Result ReadConstantBuffer(ID3D11DeviceContext* context, Copy& copy)
+{
+   D3D11_BUFFER_DESC desc;
+   static_cast<ID3D11Buffer*>(copy.copied.Get())->GetDesc(&desc);
+   D3D11_MAPPED_SUBRESOURCE mapped = {};
+   if (FAILED(context->Map(copy.copied.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+      return {.error = "the staging buffer couldn't be mapped"};
+   const size_t begin = std::min<size_t>(size_t(copy.first_constant) * 16, desc.ByteWidth);
+   const size_t end = copy.constant_count ? std::min<size_t>(begin + size_t(copy.constant_count) * 16, desc.ByteWidth) : desc.ByteWidth;
+   const auto* bytes = static_cast<const std::byte*>(mapped.pData);
+   Result result = {.constant_buffer = ConstantBuffer{std::move(copy.resource), copy.first_constant, copy.constant_count, {bytes + begin, bytes + end}}};
+   context->Unmap(copy.copied.Get(), 0);
+   return result;
+}
 } // namespace
 
 bool ReadAfterCall(const Game::D3D11::Call& call, Shaders::StageSet stages, bool handled)
 {
-   const std::optional<Target> target = GetTarget();
-   if (!target || target->view == ViewKind::Swapchain || !target->luma_pass.empty() || !stages.Has(target->stage))
+   const std::shared_ptr<const Target> target = GetTarget();
+   if (!target || target->views.front().kind == ViewKind::Swapchain || !target->luma_pass.empty() || !stages.Has(target->stage))
       return handled;
    const Shaders::Variants::D3D11::BoundShaders* bound = Shaders::Variants::D3D11::GetBoundShaders(call.context);
    const Shaders::Database::Shader* shader = bound ? bound->shaders[size_t(target->stage)] : nullptr;
@@ -291,90 +421,74 @@ bool ReadAfterCall(const Game::D3D11::Call& call, Shaders::StageSet stages, bool
       return handled;
    if (!handled)
       Draw::RunOriginal(call);
-   const bool compute = call.dispatch != nullptr;
-   Found found = FindView(call.context, *target, compute);
-   // The bound view is a mirror's: named after the game's texture, which `original` reads instead
-   ComPtr<ID3D11Resource> named = found.resource;
-   bool mirrored = false;
-   if (ID3D11Resource* original = found.resource ? Resources::Mirrors::FindOriginal(found.resource.Get()) : nullptr)
-   {
-      named = original;
-      mirrored = !target->original;
-      if (target->original)
-      {
-         found.resource = original;
-         found.view_format = DXGI_FORMAT_UNKNOWN;
-      }
-   }
-   if (!found.resource)
-   {
-      MarkCopied();
-      Finish({.error = std::format("the call has no {} at slot {}", GetName(target->view), target->slot)});
-      return true;
-   }
+   MarkCopied();
    if (call.context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED)
    {
-      MarkCopied();
-      Finish({.error = "the call is on a deferred context, which readbacks don't follow yet"});
+      Finish(std::unexpected("the call is on a deferred context, which readbacks don't follow yet"));
       return true;
    }
-   ComPtr<ID3D11Device> device;
-   call.context->GetDevice(&device);
-   Copy copy = {.texture = CreateCopy(device.Get(), found.resource.Get()), .view_format = found.view_format, .resource = Capture::GetObjectId(named.Get()), .mirrored = mirrored};
-   if (!copy.texture)
-   {
-      MarkCopied();
-      Finish({.error = "the view is of a buffer, or its copy couldn't be created"});
-      return true;
-   }
-   call.context->CopyResource(copy.texture.Get(), found.resource.Get());
-   copy.request = GetRequest();
-   {
-      std::scoped_lock lock(mutex);
-      pending = std::move(copy);
-   }
-   MarkCopied();
+   Pending copied = {.request = GetRequest()};
+   uint64_t bytes_left = target->max_bytes;
+   for (const View& view : target->views)
+      copied.copies.push_back(CopyView(call.context, *target, view, call.dispatch != nullptr, bytes_left));
+   std::scoped_lock lock(mutex);
+   pending = std::move(copied);
    return true;
 }
 
 void ReadBack(IDXGISwapChain* swapchain, ID3D11Device* device)
 {
+   if (GpuTimer::IsNeeded())
+      GpuTimer::Mark(device);
    if (!IsArmed())
       return;
-   const std::optional<Target> target = GetTarget();
+   const std::shared_ptr<const Target> target = GetTarget();
    if (!target)
       return;
    ComPtr<ID3D11DeviceContext> context;
    device->GetImmediateContext(&context);
-   if (target->view == ViewKind::Swapchain)
+   if (target->views.front().kind == ViewKind::Swapchain)
    {
       // The game's image: its own buffer where Luma composes into the real one
       ComPtr<ID3D11Texture2D> back_buffer;
       const ComPtr<IUnknown> game_buffer = Display::Swapchain::DXGI::GetGameBuffer(swapchain);
       if (game_buffer ? FAILED(game_buffer.As(&back_buffer)) : FAILED(swapchain->GetBuffer(0, IID_PPV_ARGS(&back_buffer))))
-         return Finish({.error = "the swapchain has no back buffer"});
+         return Finish(std::unexpected("the swapchain has no back buffer"));
       // What the game drew is in its buffer's mirror while mirrors are swapped in
       if (ID3D11Resource* mirror = Resources::Mirrors::IsSwapping() ? Resources::Mirrors::FindMirror(back_buffer.Get()) : nullptr)
          mirror->QueryInterface(IID_PPV_ARGS(back_buffer.ReleaseAndGetAddressOf()));
-      Result result = ReadTexture(context.Get(), back_buffer.Get(), Resources::Mirrors::FindBufferFormat(back_buffer.Get()), target->mip);
+      Result result = ReadTexture(context.Get(), back_buffer.Get(), Resources::Mirrors::FindBufferFormat(back_buffer.Get()), target->views.front().mip);
       if (result.texture)
          result.texture->resource = Capture::GetObjectId(back_buffer.Get());
-      return Finish(std::move(result));
+      return Finish(std::vector{std::move(result)});
    }
-   std::optional<Copy> copy;
+   std::optional<Pending> copied;
    {
       std::scoped_lock lock(mutex);
-      copy = std::exchange(pending, std::nullopt);
+      copied = std::exchange(pending, std::nullopt);
    }
-   if (!copy || copy->request != GetRequest())
+   if (!copied || copied->request != GetRequest())
       return;
-   Result result = ReadTexture(context.Get(), copy->texture.Get(), copy->view_format, target->mip);
-   if (result.texture)
+   std::vector<Result> results;
+   for (Copy& copy : copied->copies)
    {
-      result.texture->resource = std::move(copy->resource);
-      result.texture->mirrored = copy->mirrored;
+      if (!copy.error.empty())
+         results.push_back({.error = std::move(copy.error)});
+      else if (copy.view.kind == ViewKind::ConstantBuffer)
+         results.push_back(ReadConstantBuffer(context.Get(), copy));
+      else
+      {
+         Result& result = results.emplace_back(ReadTexture(context.Get(), copy.copied.Get(), copy.view_format, copy.view.mip));
+         if (result.texture)
+         {
+            result.texture->resource = std::move(copy.resource);
+            result.texture->mirrored = copy.mirrored;
+         }
+      }
+      // A pass's reads can add up to gigabytes
+      copy.copied.Reset();
    }
-   Finish(std::move(result));
+   Finish(std::move(results));
 }
 } // namespace D3D11
 } // namespace Readback

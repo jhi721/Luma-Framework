@@ -95,7 +95,7 @@ std::optional<Capabilities> Load([[maybe_unused]] State& state, [[maybe_unused]]
    if (state.get_state(VIEWPORT, info, nullptr) == sl::Result::eOk)
    {
       state.min_dimension = info.minWidthOrHeight;
-      state.capabilities.max_generated_frames = std::clamp(info.numFramesToGenerateMax, 1u, 3u);
+      state.capabilities.max_generated_frames = std::clamp(info.numFramesToGenerateMax, 1u, 5u);
    }
    state.capabilities.version = std::format("Streamline {}.{}.{}", SL_VERSION_MAJOR, SL_VERSION_MINOR, SL_VERSION_PATCH);
    return state.capabilities;
@@ -135,7 +135,7 @@ std::expected<Microsoft::WRL::ComPtr<IDXGISwapChain1>, HRESULT> CreateSwapchain(
    if (state.get_state(VIEWPORT, info, nullptr) == sl::Result::eOk)
    {
       state.min_dimension = info.minWidthOrHeight;
-      state.capabilities.max_generated_frames = std::clamp(info.numFramesToGenerateMax, 1u, 3u);
+      state.capabilities.max_generated_frames = std::clamp(info.numFramesToGenerateMax, 1u, 5u);
    }
    return swapchain;
 #else

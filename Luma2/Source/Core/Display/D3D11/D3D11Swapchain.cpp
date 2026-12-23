@@ -6,6 +6,7 @@
 #include <d3d11_4.h>
 
 #include "Display/D3D11/D3D11Composition.hpp"
+#include "Display/Swapchain.hpp"
 #include "Hooks/ObjectLifetime.hpp"
 #include "Resources/D3D11/D3D11Mirrors.hpp"
 #include "Resources/D3D11/D3D11ResourceAllocator.hpp"
@@ -42,15 +43,26 @@ std::optional<Resources::Allocator::D3D11::Texture> PrepareCopy(ID3D11Device* de
 
 ID3D11ShaderResourceView* GetView(ID3D11Device* device, ID3D11Resource* resource, DXGI_FORMAT format, Composition& composition)
 {
-   if (composition.viewed.Get() != resource || !composition.view)
+   if (composition.viewed.Get() != resource || composition.view_format != format || !composition.view)
    {
       composition.view.Reset();
       composition.viewed = resource;
+      composition.view_format = format;
       const D3D11_SHADER_RESOURCE_VIEW_DESC desc = {.Format = format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = {.MostDetailedMip = 0, .MipLevels = 1}};
       if (FAILED(device->CreateShaderResourceView(resource, &desc, &composition.view)))
          return nullptr;
    }
    return composition.view.Get();
+}
+
+// The format composition reads a typeless game buffer with (UNKNOWN for other textures). An sRGB one decodes the image, for a linear one
+// and for the game's own (off, a game with an sRGB back buffer gives a linear image). A mod's gamma or PQ image is read as it's stored.
+DXGI_FORMAT FindSourceFormat(ID3D11Texture2D* source, const Display::Composition::Pass& pass)
+{
+   const DXGI_FORMAT format = Resources::Mirrors::FindBufferFormat(source);
+   if (format == DXGI_FORMAT_UNKNOWN || !Display::Composition::ReadsEncoded(pass))
+      return format;
+   return Utils::Format::DXGI::GetDefaultTyped(Utils::Format::DXGI::GetTypeless(format));
 }
 
 // Without composition the real buffer still gets the game's image where it can be copied, black where it can't
@@ -118,7 +130,7 @@ ComPtr<ID3D11Texture2D> CreateBuffer(ID3D11Device* device, const DXGI::BufferDes
    if (buffer_format != desc.format)
       Hooks::Lifetime::SetState<DXGI_FORMAT>(texture.Get(), desc.format);
    if (Resources::Mirrors::IsNeeded())
-      Resources::Mirrors::D3D11::UpgradeTexture(device, texture_desc, nullptr, texture.Get());
+      Resources::Mirrors::D3D11::UpgradeTexture(device, texture_desc, nullptr, texture.Get(), UpgradesBuffer());
    return texture;
 }
 
@@ -163,7 +175,7 @@ bool Compose(IDXGISwapChain* swapchain, ID3D11Device* device, ID3D11Texture2D* g
    }
    D3D11_TEXTURE2D_DESC source_desc;
    source->GetDesc(&source_desc);
-   if (const DXGI_FORMAT format = Resources::Mirrors::FindBufferFormat(source); format != DXGI_FORMAT_UNKNOWN)
+   if (const DXGI_FORMAT format = FindSourceFormat(source, pass); format != DXGI_FORMAT_UNKNOWN)
       source_desc.Format = format;
    ID3D11ShaderResourceView* view = nullptr;
    // In place reads a copy of what it writes; a multisampled image is resolved first
@@ -213,11 +225,12 @@ ID3D11Texture2D* ComposeHudless(IDXGISwapChain* swapchain, ID3D11Device* device,
          .usage = Resources::Allocator::Usage::ShaderRead | Resources::Allocator::Usage::RenderTarget});
    if (!target)
       return nullptr;
-   if (composition.hudless_viewed.Get() != source.Get() || !composition.hudless_view)
+   const DXGI_FORMAT format = FindSourceFormat(source.Get(), pass);
+   if (composition.hudless_viewed.Get() != source.Get() || composition.hudless_view_format != format || !composition.hudless_view)
    {
       composition.hudless_view.Reset();
       composition.hudless_viewed = source;
-      const DXGI_FORMAT format = Resources::Mirrors::FindBufferFormat(source.Get());
+      composition.hudless_view_format = format;
       const D3D11_SHADER_RESOURCE_VIEW_DESC desc = {.Format = format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = {.MostDetailedMip = 0, .MipLevels = 1}};
       if (FAILED(device->CreateShaderResourceView(source.Get(), format != DXGI_FORMAT_UNKNOWN ? &desc : nullptr, &composition.hudless_view)))
          return nullptr;

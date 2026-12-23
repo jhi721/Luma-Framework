@@ -27,6 +27,7 @@ struct Extended
    uint32_t luma_parameter = 0;
    bool table = false;
    bool static_samplers = false;
+   bool game_parameters = false; // Resources::Bindings::Options::game_root_parameters follow Luma's
 };
 
 // Any thread: a pipeline desc whose root signature comes with it rewritten to name the extended one: no root signature with one

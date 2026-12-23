@@ -16,11 +16,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
     //   a
     // b c d
     //   e
-    const float3 a = tex.Load(int3(dtid.xy, 0), int2(0, -1)).rgb;
-    const float3 b = tex.Load(int3(dtid.xy, 0), int2(-1, 0)).rgb;
-    const float4 c = tex.Load(int3(dtid.xy, 0));
-    const float3 d = tex.Load(int3(dtid.xy, 0), int2(1, 0)).rgb;
-    const float3 e = tex.Load(int3(dtid.xy, 0), int2(0, 1)).rgb;
+    uint width, height;
+    tex.GetDimensions(width, height);
+    const int2 last = int2(width, height) - 1;
+    const int2 pixel = dtid.xy;
+    // A load past the edge reads 0, which would weigh the most
+    const float3 a = tex.Load(int3(pixel.x, max(pixel.y - 1, 0), 0)).rgb;
+    const float3 b = tex.Load(int3(max(pixel.x - 1, 0), pixel.y, 0)).rgb;
+    const float4 c = tex.Load(int3(pixel, 0));
+    const float3 d = tex.Load(int3(min(pixel.x + 1, last.x), pixel.y, 0)).rgb;
+    const float3 e = tex.Load(int3(pixel.x, min(pixel.y + 1, last.y), 0)).rgb;
 
     // Do Karis average.
     float4 sum = float4(a, 1.0) * get_karis_weight(a);

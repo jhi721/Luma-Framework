@@ -1,9 +1,11 @@
 #include "Effects/SuperResolution/D3D11/D3D11XeSS.hpp"
 
+#include <array>
 #include <climits>
 #include <cmath>
 #include <filesystem>
 #include <format>
+#include <span>
 #include <utility>
 
 #include <dxgi.h>
@@ -50,8 +52,9 @@ bool InitInstance(State& state, ID3D11Device* device, D3D12Interop::Context* int
    state.fn_destroy_context = reinterpret_cast<void*>(GetProcAddress(state.module, "xessDestroyContext"));
    state.fn_get_optimal = reinterpret_cast<void*>(GetProcAddress(state.module, "xessGetOptimalInputResolution"));
    state.fn_set_velocity_scale = reinterpret_cast<void*>(GetProcAddress(state.module, "xessSetVelocityScale"));
+   state.fn_set_exposure_multiplier = reinterpret_cast<void*>(GetProcAddress(state.module, "xessSetExposureMultiplier"));
    const auto get_version = reinterpret_cast<decltype(&xessGetVersion)>(GetProcAddress(state.module, "xessGetVersion"));
-   if (!state.fn_destroy_context || !state.fn_get_optimal || !state.fn_set_velocity_scale || !get_version)
+   if (!state.fn_destroy_context || !state.fn_get_optimal || !state.fn_set_velocity_scale || !state.fn_set_exposure_multiplier || !get_version)
       return false;
 
    xess_version_t ver = {};
@@ -155,19 +158,17 @@ void Deinit([[maybe_unused]] State& state)
    }
 #endif
    state.context_initialized = false;
+   state.exposure_texture = false;
+   state.responsive_mask = false;
    state.interop = nullptr;
    state.capabilities = {};
    state.settings = {};
 }
 
-bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContext* context, [[maybe_unused]] const SettingsData& settings)
-{
 #if defined(LUMA_USE_XESS) && LUMA_USE_XESS && defined(LUMA_USE_D3D12_INTEROP) && LUMA_USE_D3D12_INTEROP
-   if (!context || !state.capabilities.supported || !state.context)
-      return false;
-   if (state.context_initialized && state.settings == settings)
-      return true;
-
+namespace {
+bool InitContext(State& state, const SettingsData& settings, bool exposure_texture, bool responsive_mask)
+{
    Hooks::Scope::Guard scope;
    if (!state.native_dx11 && state.interop && !D3D12Interop::WaitForIdle(*state.interop))
       return false;
@@ -202,6 +203,10 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D11Device
       init_flags |= XESS_INIT_FLAG_JITTERED_MV;
    if (settings.auto_exposure)
       init_flags |= XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE;
+   if (exposure_texture)
+      init_flags |= XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE;
+   if (responsive_mask)
+      init_flags |= XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK;
    if (!settings.hdr)
       init_flags |= XESS_INIT_FLAG_LDR_INPUT_COLOR;
 
@@ -222,9 +227,24 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D11Device
       return false;
    }
    state.velocity_scale.reset();
+   state.exposure_multiplier.reset();
+   state.exposure_texture = exposure_texture;
+   state.responsive_mask = responsive_mask;
    state.context_initialized = true;
    state.settings = settings;
    return true;
+}
+} // namespace
+#endif
+
+bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContext* context, [[maybe_unused]] const SettingsData& settings)
+{
+#if defined(LUMA_USE_XESS) && LUMA_USE_XESS && defined(LUMA_USE_D3D12_INTEROP) && LUMA_USE_D3D12_INTEROP
+   if (!context || !state.capabilities.supported || !state.context)
+      return false;
+   if (state.context_initialized && state.settings == settings)
+      return true;
+   return InitContext(state, settings, state.exposure_texture && !settings.auto_exposure, state.responsive_mask);
 #else
    return false;
 #endif
@@ -238,17 +258,31 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContex
    if (!state.capabilities.supported || !state.context_initialized || !inputs.source_color || !inputs.output_color || !inputs.depth_buffer ||
       !inputs.motion_vectors)
       return false;
+   // Init flags: the context is only initialized again when the game starts or stops giving its exposure or reactive mask
+   const bool exposure_texture = inputs.exposure && !state.settings.auto_exposure;
+   const bool responsive_mask = inputs.bias_mask != nullptr;
+   if ((state.exposure_texture != exposure_texture || state.responsive_mask != responsive_mask) && !InitContext(state, state.settings, exposure_texture, responsive_mask))
+      return false;
    if (state.velocity_scale != params.mvs_scale)
    {
       reinterpret_cast<decltype(&xessSetVelocityScale)>(state.fn_set_velocity_scale)(
          static_cast<xess_context_handle_t>(state.context), params.mvs_scale.x, params.mvs_scale.y);
       state.velocity_scale = params.mvs_scale;
    }
+   // XeSS takes the texture instead of "exposureScale", so the pre-exposure goes through the multiplier it applies to either
+   const float inverse_pre_exposure = params.pre_exposure == 0.f ? 1.f : (1.f / params.pre_exposure);
+   const float exposure_multiplier = exposure_texture ? inverse_pre_exposure : 1.f;
+   if (state.exposure_multiplier != exposure_multiplier)
+   {
+      reinterpret_cast<decltype(&xessSetExposureMultiplier)>(state.fn_set_exposure_multiplier)(
+         static_cast<xess_context_handle_t>(state.context), exposure_multiplier);
+      state.exposure_multiplier = exposure_multiplier;
+   }
 
    const auto fill_common = [&](auto& exec) {
       exec.jitterOffsetX = params.jitter_x;
       exec.jitterOffsetY = params.jitter_y;
-      exec.exposureScale = params.pre_exposure == 0.f ? 1.f : (1.f / params.pre_exposure);
+      exec.exposureScale = exposure_texture ? 1.f : inverse_pre_exposure;
       exec.resetHistory = uint32_t(params.reset);
       exec.inputWidth = params.render_width ? params.render_width : state.settings.render_width;
       exec.inputHeight = params.render_height ? params.render_height : state.settings.render_height;
@@ -263,6 +297,8 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContex
          .pColorTexture = inputs.source_color,
          .pVelocityTexture = inputs.motion_vectors,
          .pDepthTexture = inputs.depth_buffer,
+         .pExposureScaleTexture = exposure_texture ? inputs.exposure : nullptr,
+         .pResponsivePixelMaskTexture = inputs.bias_mask,
          .pOutputTexture = inputs.output_color,
       };
       fill_common(exec);
@@ -271,12 +307,18 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContex
 
    if (!state.interop)
       return false;
-   const std::array<std::pair<Slot, ID3D11Resource*>, 4> slots = {{
+   std::array<std::pair<Slot, ID3D11Resource*>, 6> all_slots = {{
       {Slot::Color, inputs.source_color},
       {Slot::Depth, inputs.depth_buffer},
       {Slot::MotionVectors, inputs.motion_vectors},
       {Slot::Output, inputs.output_color},
    }};
+   size_t slot_count = 4;
+   if (exposure_texture)
+      all_slots[slot_count++] = {Slot::Exposure, inputs.exposure};
+   if (responsive_mask)
+      all_slots[slot_count++] = {Slot::Reactive, inputs.bias_mask};
+   const std::span slots(all_slots.data(), slot_count);
    for (const auto& [slot, res] : slots)
    {
       const bool ready = slot == Slot::Output
@@ -290,20 +332,22 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContex
    if (!list_12)
       return false;
 
-   D3D12_RESOURCE_BARRIER barriers[4] = {};
-   for (size_t i = 0; i < 4; i++)
+   D3D12_RESOURCE_BARRIER barriers[all_slots.size()] = {};
+   for (size_t i = 0; i < slots.size(); i++)
    {
       const Slot slot = slots[i].first;
       barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
       barriers[i].Transition = {state.interop->textures[size_t(slot)].resource_12.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON,
          slot == Slot::Output ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
    }
-   list_12->ResourceBarrier(4, barriers);
+   list_12->ResourceBarrier(UINT(slots.size()), barriers);
 
    xess_d3d12_execute_params_t exec = {
       .pColorTexture = state.interop->textures[size_t(Slot::Color)].resource_12.Get(),
       .pVelocityTexture = state.interop->textures[size_t(Slot::MotionVectors)].resource_12.Get(),
       .pDepthTexture = state.interop->textures[size_t(Slot::Depth)].resource_12.Get(),
+      .pExposureScaleTexture = exposure_texture ? state.interop->textures[size_t(Slot::Exposure)].resource_12.Get() : nullptr,
+      .pResponsivePixelMaskTexture = responsive_mask ? state.interop->textures[size_t(Slot::Reactive)].resource_12.Get() : nullptr,
       .pOutputTexture = state.interop->textures[size_t(Slot::Output)].resource_12.Get(),
    };
    fill_common(exec);
@@ -312,7 +356,7 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContex
 
    for (auto& b : barriers)
       std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-   list_12->ResourceBarrier(4, barriers);
+   list_12->ResourceBarrier(UINT(slots.size()), barriers);
 
    if (!D3D12Interop::ExecuteCommandList(*state.interop, context))
    {

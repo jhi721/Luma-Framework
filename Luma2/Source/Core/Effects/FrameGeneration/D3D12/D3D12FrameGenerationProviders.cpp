@@ -68,6 +68,7 @@ bool BeginFrame(DlssProvider& provider, const FrameRequest& frame)
       provider.state.idle_reason = "slDLSSGSetOptions failed";
       generate = false;
    }
+   provider.rendered_interval_ms = config.GetRenderedIntervalMs();
    Reflex::MarkPresentStart(provider.reflex, frame.frame_id);
    return generate;
 }
@@ -88,6 +89,8 @@ PresentResult EndFrame(DlssProvider& provider, uint64_t frame_id)
       result.inputs_ready = status->inputs_ready;
       result.inputs_value = status->inputs_value;
    }
+   // Not Reflex's own limit, which another tool (Display Commander) can replace
+   provider.limiter.Wait(provider.rendered_interval_ms);
    Reflex::Sleep(provider.reflex, frame_id + 1);
    return result;
 }
@@ -125,7 +128,8 @@ SwapchainResult CreateSwapchain(XeSSProvider& provider, const SwapchainRequest& 
 
 bool BeginFrame(XeSSProvider& provider, const FrameRequest& frame)
 {
-   XeLL::SetMode(provider.xell, frame.low_latency);
+   // XeLL's limit counts the generated frames too
+   XeLL::SetMode(provider.xell, frame.low_latency, frame.config.GetOutputIntervalUs(), frame.queue);
    XeSSFG::Configure(provider.state, frame.config);
    const bool tagged = frame.config.generate && provider.state.applied_enabled == true && XeSSFG::TagFrame(provider.state, frame.inputs, frame.frame_id);
    if (frame.config.generate && !tagged)
@@ -175,7 +179,9 @@ SwapchainResult CreateSwapchain(FsrProvider& provider, const SwapchainRequest& r
 
 bool BeginFrame(FsrProvider& provider, const FrameRequest& frame)
 {
-   return FfxFg::TagFrame(provider.state, frame.config, frame.inputs, frame.frame_id);
+   const bool generate = FfxFg::TagFrame(provider.state, frame.config, frame.inputs, frame.frame_id);
+   provider.rendered_interval_ms = generate ? frame.config.GetRenderedIntervalMs() : 0.0;
+   return generate;
 }
 
 PresentResult EndFrame(FsrProvider& provider, uint64_t)
@@ -183,6 +189,7 @@ PresentResult EndFrame(FsrProvider& provider, uint64_t)
    PresentResult result;
    result.frames = FfxFg::GetPresentedFrames(provider.state);
    result.generating = result.frames > 1;
+   provider.limiter.Wait(provider.rendered_interval_ms);
    return result;
 }
 
@@ -200,6 +207,51 @@ const Capabilities& GetCapabilities(const FsrProvider& provider)
 {
    return provider.state.capabilities;
 }
+
+#if defined(LUMA_USE_FG_BRIDGE) && LUMA_USE_FG_BRIDGE
+std::optional<Capabilities> Load(BridgeProvider& provider, ID3D12Device* device)
+{
+   return BridgeFG::Load(provider.state, device);
+}
+
+SwapchainResult CreateSwapchain(BridgeProvider& provider, const SwapchainRequest& request)
+{
+   return BridgeFG::CreateSwapchain(provider.state, request);
+}
+
+bool BeginFrame(BridgeProvider& provider, const FrameRequest& frame)
+{
+   const bool generate = BridgeFG::TagFrame(provider.state, frame.config, frame.inputs);
+   provider.rendered_interval_ms = generate ? frame.config.GetRenderedIntervalMs() : 0.0;
+   return generate;
+}
+
+PresentResult EndFrame(BridgeProvider& provider, uint64_t)
+{
+   PresentResult result;
+   result.frames = BridgeFG::GetPresentedFrames(provider.state);
+   result.generating = result.frames > 1;
+   provider.limiter.Wait(provider.rendered_interval_ms);
+   return result;
+}
+
+bool Suspend(BridgeProvider& provider)
+{
+   return BridgeFG::Suspend(provider.state);
+}
+
+bool Unload(BridgeProvider& provider)
+{
+   BridgeFG::Suspend(provider.state);
+   provider.state = {};
+   return true;
+}
+
+const Capabilities& GetCapabilities(const BridgeProvider& provider)
+{
+   return provider.state.capabilities;
+}
+#endif
 } // namespace Providers
 } // namespace D3D12
 } // namespace FG

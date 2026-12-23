@@ -37,6 +37,7 @@ enum class Provider : uint8_t
    Fsr3,
    Fsr4,
    XeSS,
+   LumaTaa,
    Count,
 };
 
@@ -50,6 +51,7 @@ constexpr std::string_view GetTypeName(Type type)
    case Type::Fsr3: return "FSR 3";
    case Type::Fsr4: return "FSR 4";
    case Type::XeSS: return "XeSS";
+   case Type::LumaTaa: return "Luma TAA";
    default: return "None";
    }
 }
@@ -64,6 +66,7 @@ constexpr bool MatchesProvider(Provider provider, Type type)
    case Provider::Fsr3: return type == Type::Fsr3;
    case Provider::Fsr4: return type == Type::Fsr4;
    case Provider::XeSS: return type == Type::XeSS;
+   case Provider::LumaTaa: return type == Type::LumaTaa;
    default: return false;
    }
 }
@@ -84,6 +87,7 @@ struct SettingsData
    ::FidelityFX::Fsr4Model fsr4_model = ::FidelityFX::Fsr4Model::Auto;
    uint32_t max_render_width = 1;
    uint32_t max_render_height = 1;
+   uint32_t luma_taa_quality = 1; // 0 Low, 1 Medium, 2 High
 
    bool operator==(const SettingsData& other) const;
 };

@@ -341,6 +341,11 @@ Pass MakeHudlessPass(const Pass& pass)
    return hudless;
 }
 
+bool ReadsEncoded(const Pass& pass)
+{
+   return pass.data.InputMode == 0 && Resources::LumaCBuffers::cb_luma_global_settings.DisplayComposition.PostProcessSpaceType != 1;
+}
+
 void SetCurrent(const Pass& pass)
 {
    std::scoped_lock lock(current_mutex);

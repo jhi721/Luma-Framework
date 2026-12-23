@@ -14,6 +14,7 @@
 #include <span>
 
 #include "Compatibility/CompatibilityModule.hpp"
+#include "Effects/LowLatency/FramePacer.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
 #include "Log/Log.hpp"
 #include "Notifications/Notifications.hpp"
@@ -30,8 +31,7 @@ constexpr uint32_t VENDOR_AMD = 0x1002;
 constexpr uint32_t VENDOR_INTEL = 0x8086;
 
 constexpr std::array<std::string_view, size_t(Provider::Count)> PROVIDER_LABELS = {"Off", "Auto", "DLSS-G", "XeSS-FG", "FSR FG"};
-constexpr std::array<std::string_view, 3> MULTIPLIER_LABELS = {"2x", "3x", "4x"};
-constexpr std::array<std::string_view, size_t(LowLatencyMode::Count)> LOW_LATENCY_LABELS = {"Off", "On", "On + Boost"};
+constexpr std::array<std::string_view, 5> MULTIPLIER_LABELS = {"2x", "3x", "4x", "5x", "6x"};
 
 // Each backend's debug views: its setting's options, and what they are
 struct DebugViews
@@ -77,6 +77,9 @@ std::optional<Capabilities> GetActiveCapabilities()
 // The backends in this build
 constexpr bool IsBuilt(Type type)
 {
+#if defined(LUMA_USE_FG_BRIDGE) && LUMA_USE_FG_BRIDGE
+   return type == Type::DlssG || type == Type::FsrFg; // The helper's
+#else
    switch (type)
    {
    case Type::DlssG:
@@ -100,6 +103,7 @@ constexpr bool IsBuilt(Type type)
    case Type::Count: return false;
    }
    return false;
+#endif
 }
 
 // ---- Compatibility rules ----
@@ -142,16 +146,6 @@ std::optional<std::string> GetMultiplierReason(uint32_t generated_frames)
    return std::format("{} does up to {}x on this GPU", GetTypeName(*info.active_provider), info.capabilities.max_generated_frames + 1);
 }
 
-std::optional<std::string> GetLowLatencyOffReason()
-{
-   if (auto reason = GetOffReason())
-      return reason;
-   const RuntimeInfo info = GetRuntimeInfo();
-   if (info.active_provider == Type::FsrFg || (!info.active_provider && GetProvider() == Provider::FsrFg))
-      return "FSR FG has no low latency mode";
-   return std::nullopt;
-}
-
 // scRGB output, while a backend that can't present it runs or may start
 std::optional<std::string> GetScRgbOutputReason()
 {
@@ -185,12 +179,23 @@ constexpr std::array RULES = {
       },
       .fallback = int32_t(Provider::Off)},
    Settings::Compatibility::Rule{.id = "fg.multiplier-off", .setting = Effects::FG::Keys::FG_MULTIPLIER.key, .check = &GetOffReason},
-   Settings::Compatibility::Rule{.id = "fg.low-latency-off", .setting = Effects::FG::Keys::FG_LOW_LATENCY.key, .check = &GetLowLatencyOffReason},
+   Settings::Compatibility::Rule{.id = "fg.fps-limiter-off", .setting = Effects::FG::Keys::FG_FPS_LIMITER.key, .check = &GetOffReason},
    Settings::Compatibility::Rule{
       .id = "fg.multiplier-3x", .setting = Effects::FG::Keys::FG_MULTIPLIER.key, .option = 1, .check = [] { return GetMultiplierReason(2); }},
    Settings::Compatibility::Rule{
       .id = "fg.multiplier-4x", .setting = Effects::FG::Keys::FG_MULTIPLIER.key, .option = 2, .check = [] { return GetMultiplierReason(3); }},
+   Settings::Compatibility::Rule{
+      .id = "fg.multiplier-5x", .setting = Effects::FG::Keys::FG_MULTIPLIER.key, .option = 3, .check = [] { return GetMultiplierReason(4); }},
+   Settings::Compatibility::Rule{
+      .id = "fg.multiplier-6x", .setting = Effects::FG::Keys::FG_MULTIPLIER.key, .option = 4, .check = [] { return GetMultiplierReason(5); }},
    Settings::Compatibility::Rule{.id = "fg.scrgb-output", .setting = Display::Keys::OUTPUT_MODE.key, .option = 2, .check = &GetScRgbOutputReason, .fallback = 1},
+#if defined(LUMA_USE_FG_BRIDGE) && LUMA_USE_FG_BRIDGE
+   Settings::Compatibility::Rule{.id = "fg.xess-fg-32bit",
+      .setting = Effects::FG::Keys::FG_PROVIDER.key,
+      .option = int32_t(Provider::XeSSFG),
+      .check = []() -> std::optional<std::string> { return "Not available in 32-bit games"; },
+      .fallback = int32_t(Provider::Off)},
+#endif
    Settings::Compatibility::Rule{.id = "fg.xess-fg-scrgb",
       .setting = Effects::FG::Keys::FG_PROVIDER.key,
       .option = int32_t(Provider::XeSSFG),
@@ -246,12 +251,23 @@ const std::array SETTINGS = {
       },
    },
    Settings::Setting{
-      .key = Effects::FG::Keys::FG_LOW_LATENCY.key,
-      .label = "Low Latency Mode",
-      .tooltip = "NVIDIA Reflex or Intel XeLL, whichever the provider uses. On while generating, whatever this says.",
+      .key = Effects::FG::Keys::FG_FPS_LIMITER.key,
+      .label = "Frame Generation FPS Limiter",
+      .tooltip = "Keeps the FPS, with the generated frames, just below the display's refresh rate.\n"
+                 "Other frame limiters (e.g. Display Commander or ReLimiter) may not count the generated frames, and let the FPS go up to twice "
+                 "their limit or more.",
       .section = Settings::Section::FrameGeneration,
-      .default_value = 1,
-      .enum_labels = LOW_LATENCY_LABELS,
+      .default_value = true,
+      .is_visible = &IsNeeded,
+   },
+   Settings::Setting{
+      .key = Effects::FG::Keys::FG_FPS_LIMIT.key,
+      .label = "Frame Generation FPS Limit",
+      .tooltip = "Instead of the limiter's own limit, generated frames included. 0 for none, -1 for the limiter's.",
+      .section = Settings::Section::FrameGeneration,
+      .visibility = Settings::Visibility::Development,
+      .default_value = -1,
+      .range = Settings::Range{-1, 1000},
       .is_visible = &IsNeeded,
    },
    Settings::Setting{
@@ -367,15 +383,18 @@ Provider GetProvider()
 
 uint32_t GetRequestedGeneratedFrames()
 {
-   const uint32_t requested = std::clamp(Settings::Get(Effects::FG::Keys::FG_MULTIPLIER) + 1u, 1u, 3u);
+   const uint32_t requested = std::clamp(Settings::Get(Effects::FG::Keys::FG_MULTIPLIER) + 1u, 1u, uint32_t(MULTIPLIER_LABELS.size()));
    const std::optional<Capabilities> capabilities = GetActiveCapabilities();
    return capabilities ? ClampGeneratedFrames(requested, *capabilities) : requested;
 }
 
-LowLatencyMode GetLowLatencyMode()
+float GetFpsLimit(uint32_t refresh_rate)
 {
-   const uint32_t value = Settings::Get(Effects::FG::Keys::FG_LOW_LATENCY);
-   return value < uint32_t(LowLatencyMode::Count) ? LowLatencyMode(value) : LowLatencyMode::Off;
+#if DEVELOPMENT
+   if (const int32_t limit = Settings::Get(Effects::FG::Keys::FG_FPS_LIMIT); limit >= 0)
+      return float(limit);
+#endif
+   return Settings::Get(Effects::FG::Keys::FG_FPS_LIMITER) ? LowLatency::GetVrrFpsLimit(float(refresh_rate)) : 0.f;
 }
 
 DebugView GetDebugView([[maybe_unused]] Type type)

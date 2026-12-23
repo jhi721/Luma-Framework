@@ -59,7 +59,7 @@ void PostCreateSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, const Di
       uint32_t(info.color_space), info.image_count, static_cast<void*>(info.window), info.dxgi_swapchain);
 
    const std::string api_label = info.path == Display::Swapchain::Vulkan::PresentationPath::VulkanOnDxgi ? "Vulkan (DXGI)" : "Vulkan";
-   Trace::SetSwapchain({reinterpret_cast<uint64_t>(info.swapchain), api_label, info.width, info.height, uint32_t(info.format), info.image_count});
+   Trace::SetSwapchain({(uint64_t)info.swapchain, api_label, info.width, info.height, uint32_t(info.format), info.image_count});
 
    if (DeviceData* data = Devices::Find(info.device))
    {

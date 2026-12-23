@@ -230,6 +230,22 @@ bool DrawFullscreen(ID3D11DeviceContext* context, const FullscreenPass& pass);
 bool Copy(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11RenderTargetView* target, CopyOptions options = {});
 bool Scale(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11RenderTargetView* target, CopyOptions options = {});
 
+// An HDR-weighted MSAA resolve in place of the game's (from on_resolve_subresource): a hardware one averages samples above 1 as they
+// are, which leaves bright silhouettes aliased. The game registers `pixel_shader` from "Core/Luma_MSAAResolve_PS.hlsl" with its defines.
+struct MSAAResolvePass
+{
+   uint64_t pixel_shader = 0;
+   ID3D11Resource* source = nullptr; // Whole, single slice, with a shader resource bind (games often create theirs without: on_create_texture_2d)
+   ID3D11Resource* target = nullptr;
+   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; // The resolve's, for both views
+   // The shader's MSAA_RESOLVE_EXPOSURE inputs (t1 and b0), null for none
+   ID3D11ShaderResourceView* exposure = nullptr;
+   ID3D11Buffer* exposure_constants = nullptr;
+};
+
+// False, with nothing drawn, while Luma is off, if the shader isn't compiled or the pair can't be bound: the caller keeps the game's
+bool ResolveMSAA(ID3D11DeviceContext* context, const MSAAResolvePass& pass);
+
 // A dispatch of Luma's custom compute shader: `outputs` at u0 onward, the textures it requests and Luma's cbuffers (LumaData with
 // `custom`). The compute stage's state is saved and restored around it.
 struct ComputePass

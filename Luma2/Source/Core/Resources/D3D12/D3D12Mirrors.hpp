@@ -112,9 +112,11 @@ struct Counters
 // Before the game's creation: a texture the rules upgrade in place gets its desc (and its clear value's format) upgraded. A placed one only
 // with the upgrade GetResourceAllocationInfo reported to the game for its desc, and if the upgraded size fits its heap from its offset.
 bool PrepareResource(ID3D12Device* device, D3D12_RESOURCE_DESC& desc, D3D12_CLEAR_VALUE* clear, const Creation& creation);
-// After it: the resource prepared on this thread is marked as upgraded in place, any other gets a mirror when the rules match it. A null
-// resource: the creation failed (an upgraded one is then made as the game asked). `state` is none for an enhanced barrier layout.
-void UpgradeResource(ID3D12Device* device, ID3D12Resource* resource, std::optional<D3D12_RESOURCE_STATES> state, const D3D12_CLEAR_VALUE* clear, bool reserved);
+// After it: the resource prepared on this thread is marked as upgraded in place, any other gets a mirror when the rules match it, or
+// always with `force_format` (Luma's back buffers). A null resource: the creation failed (an upgraded one is then made as the game asked).
+// `state` is none for an enhanced barrier layout.
+void UpgradeResource(ID3D12Device* device, ID3D12Resource* resource, std::optional<D3D12_RESOURCE_STATES> state, const D3D12_CLEAR_VALUE* clear, bool reserved,
+   bool force_format = false);
 // GetResourceAllocationInfo: a desc the rules upgrade in place, upgraded (the game's allocator leaves room for it), the upgrade remembered
 // for its creation
 bool UpgradeForAllocation(ID3D12Device* device, D3D12_RESOURCE_DESC& desc);

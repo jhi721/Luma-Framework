@@ -190,6 +190,12 @@ bool IsLoaderLockHeld()
    return lock && lock->OwningThread == reinterpret_cast<HANDLE>(uintptr_t(GetCurrentThreadId()));
 }
 
+bool IsWine()
+{
+   static const bool IS_WINE = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
+   return IS_WINE;
+}
+
 void Pin()
 {
    if (pinned.exchange(true))

@@ -19,6 +19,7 @@
 #include "Display/Swapchain.hpp"
 #include "Draw/DrawModule.hpp"
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
+#include "Effects/LowLatency/LowLatencyModule.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
 #include "Hooks/DeviceProxy.hpp"
 #include "Notifications/NotificationsModule.hpp"
@@ -135,6 +136,7 @@ void SetOptions(const Options& options)
    Display::Composition::SetOptions(options.composition);
    Effects::SR::SetOptions(options.sr);
    Effects::FG::SetOptions(options.fg);
+   Effects::LowLatency::SetOptions(options.low_latency);
    Compatibility::SetOptions(options.compatibility);
    declarations.device_data = options.device_data;
    declarations.supported_apis = options.supported_apis;
@@ -219,6 +221,8 @@ Hooks::D3D12::Functions GetRequestedD3D12Functions()
    Request(functions, events.on_set_root_uav, {SetRootArguments});
    Request(functions, events.on_set_root_constants, {SetRootArguments});
    Request(functions, events.on_set_root_descriptor_table, {SetRootArguments});
+   Request(functions, events.on_set_vertex_buffers, {SetVertexBuffers});
+   Request(functions, events.on_clear_render_target_view, {Clear});
    return functions;
 }
 
@@ -255,6 +259,8 @@ Hooks::D3D11::Functions GetRequestedFunctions()
    Request(functions, d3d11.on_view_destroyed, {CreateShaderResourceView, CreateRenderTargetView, CreateUnorderedAccessView, CreateDepthStencilView});
    Request(functions, d3d11.on_create_sampler_state, {CreateSamplerState});
    Request(functions, d3d11.on_create_blend_state, {CreateBlendState});
+   Request(functions, d3d11.on_init_input_layout, {CreateInputLayout});
+   Request(functions, d3d11.on_input_layout_destroyed, {CreateInputLayout});
    Request(functions, d3d11.on_bind_render_targets, {OMSetRenderTargets});
    Request(functions, d3d11.on_bind_render_targets_and_unordered_access_views, {OMSetRenderTargetsAndUnorderedAccessViews});
    Request(functions, d3d11.on_bind_constant_buffers,
@@ -282,6 +288,8 @@ Hooks::D3D11::Functions GetRequestedFunctions()
    Request(functions, d3d11.on_execute_command_list, {ExecuteCommandList});
    Request(functions, HasDrawCallbacks(),
       {Draw, DrawInstanced, DrawIndexed, DrawIndexedInstanced, DrawAuto, DrawInstancedIndirect, DrawIndexedInstancedIndirect, Dispatch, DispatchIndirect});
+   Request(functions, d3d11.on_draw_while_off,
+      {Draw, DrawInstanced, DrawIndexed, DrawIndexedInstanced, DrawAuto, DrawInstancedIndirect, DrawIndexedInstancedIndirect});
    return functions;
 }
 
@@ -319,6 +327,7 @@ void Reset()
    Resources::Chains::SetOptions({});
    Resources::Scaling::SetOptions({});
    Resources::Upgrade::SetRules({});
+   Effects::LowLatency::SetOptions({});
    Display::Swapchain::SetOptions({});
    Display::Composition::SetOptions({});
    Draw::SetOptions({});

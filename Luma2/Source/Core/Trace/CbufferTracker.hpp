@@ -54,8 +54,9 @@ struct MatchedCall
 // Presenting thread (the overlay): tracks `target` from the next frame, or nothing
 void SetTarget(std::optional<Target> target);
 std::optional<Target> GetTarget();
-// Any thread; relaxed load on the draw path.
+// Any thread; relaxed load on the draw path. A target, or the watches' draws (Watches): the API parts' TrackCall serves both.
 bool IsActive();
+bool HasTarget();
 
 uint32_t CountCall();
 // Returns the starting index before advancing by count in submission order.

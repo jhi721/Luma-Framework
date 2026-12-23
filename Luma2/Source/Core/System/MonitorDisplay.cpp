@@ -279,8 +279,7 @@ Info Query(HWND window, IDXGIOutput* output)
       // advanced color, so Windows leaves HDR detection to IDXGIOutput6::GetDesc1 when the 24H2 query isn't available.
       else if (DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO legacy = {}; GetDeviceInfo(*path, DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, legacy))
       {
-         static const bool IS_WINE = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
-         if (IS_WINE)
+         if (Modules::IsWine())
          {
             info.hdr_supported = legacy.advancedColorSupported && !legacy.advancedColorForceDisabled;
             info.hdr_enabled = legacy.advancedColorEnabled;
@@ -411,6 +410,17 @@ uint32_t GetMaxRefreshRate(HWND window)
    if (max_hz <= 1 && has_current && current.dmDisplayFrequency > 1)
       max_hz = current.dmDisplayFrequency;
    return max_hz > 1 ? max_hz : 0;
+}
+
+uint32_t GetRefreshRate(HWND window)
+{
+   MONITORINFOEXW monitor_info = {};
+   monitor_info.cbSize = sizeof(monitor_info);
+   DEVMODEW mode = {};
+   mode.dmSize = sizeof(mode);
+   if (!GetMonitorInfoW(GetMonitor(window), &monitor_info) || !EnumDisplaySettingsW(monitor_info.szDevice, ENUM_CURRENT_SETTINGS, &mode))
+      return 0;
+   return mode.dmDisplayFrequency > 1 ? mode.dmDisplayFrequency : 0; // 0 and 1 mean "the hardware default"
 }
 
 std::string GetAdapterName(LUID luid)

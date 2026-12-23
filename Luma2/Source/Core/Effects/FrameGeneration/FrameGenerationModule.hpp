@@ -8,6 +8,7 @@
 
 #include "DeviceData/DeviceData.hpp"
 #include "Effects/FrameGeneration/FrameGeneration.hpp"
+#include "Effects/LowLatency/LowLatency.hpp"
 
 namespace Luma {
 namespace Effects {
@@ -46,13 +47,7 @@ constexpr std::string_view GetTypeName(Type type)
    return "None";
 }
 
-enum class LowLatencyMode : uint8_t
-{
-   Off,
-   On,
-   OnBoost,
-   Count,
-};
+using LowLatencyMode = LowLatency::Mode;
 
 enum class LowLatencyType : uint8_t
 {
@@ -103,7 +98,18 @@ struct Config
 {
    bool generate = false;
    uint32_t generated_frames = 1;
+   // Of the frames on screen, the generated ones included. 0 for none.
+   float fps_limit = 0.f;
    DebugView debug_view = DebugView::Off;
+
+   // The shortest time between two rendered frames the limit allows, 0 for none or while not generating
+   constexpr double GetRenderedIntervalMs() const
+   {
+      return generate && fps_limit > 0.f ? double(1 + generated_frames) * 1000.0 / double(fps_limit) : 0.0;
+   }
+
+   // The same between two frames on screen
+   constexpr uint32_t GetOutputIntervalUs() const { return generate && fps_limit > 0.f ? uint32_t(1000000.f / fps_limit) : 0; }
 };
 
 // Camera and motion of the frame being presented (row-major DirectX matrices, without jitter)
@@ -147,6 +153,8 @@ struct RuntimeInfo
    bool has_hudless = false;
    bool has_ui = false;
    uint32_t requested_multiplier = 2;
+   // Of the frames on screen, 0 for none
+   float fps_limit = 0.f;
    // Frames presented for the last real one, the real one included
    uint32_t presented_frames = 1;
    // Streamline reports a count since the previous query, including zero.
@@ -171,7 +179,8 @@ void ReportMissingInputs(bool has_depth, bool has_motion_vectors);
 Provider GetProvider();
 // The multiplier's generated frames, capped at what the running backend can do
 uint32_t GetRequestedGeneratedFrames();
-LowLatencyMode GetLowLatencyMode();
+// The limit for a display of `refresh_rate` Hz (0 if unknown), 0 for none
+float GetFpsLimit(uint32_t refresh_rate);
 DebugView GetDebugView(Type type);
 MotionConventions GetMotionConventions();
 bool MatchesSelection(Type active, Provider selected);

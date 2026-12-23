@@ -46,6 +46,9 @@ struct Options
    AutoSource auto_source = AutoSource::Display;
    // The game's exclusive fullscreen becomes a borderless window
    bool borderless = true;
+   // Mirror: the game draws into an RGBA16F mirror of its back buffer, whatever the upgrade rules' formats, so its image isn't clipped to
+   // its format's range
+   bool upgrade_buffer = false;
 };
 } // namespace Swapchain
 } // namespace Display

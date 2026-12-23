@@ -40,4 +40,15 @@ struct Params
    uint32_t noise_index = 0; // Advance once per frame when using temporal accumulation.
    void SetFov(float vertical_radians, float aspect);
 };
+
+// The constant buffer of a game's own AO history pass, "Includes/Effects/XeGTAOTemporal.hlsl" (at XE_GTAO_TEMPORAL_CB_REGISTER)
+struct TemporalConstants
+{
+   std::array<float, 16> reprojection = {}; // Row major, current clip space to the previous frame's (column vectors)
+   std::array<float, 2> jitter_ndc = {}; // This frame's projection jitter
+   float history_weight = 0.f; // 0 restarts the history
+   float padding = 0.f;
+};
+
+static_assert(sizeof(TemporalConstants) == 80);
 } // namespace Luma::Effects::XeGTAO

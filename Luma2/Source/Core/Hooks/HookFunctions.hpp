@@ -53,6 +53,7 @@ enum class Function : uint32_t
    SetDescriptorHeaps,
    SetRootArguments, // Tables, root descriptors and constants, graphics and compute
    SetFixedState, // RSSetViewports, RSSetScissorRects, IASetPrimitiveTopology, OMSetBlendFactor, OMSetStencilRef
+   SetVertexBuffers, // IASetVertexBuffers
    ResourceBarrier,
    Copy, // CopyResource, CopyTextureRegion, CopyBufferRegion, ResolveSubresource
    Clear, // ClearRenderTargetView, ClearDepthStencilView, ClearUnorderedAccessViewUint and Float

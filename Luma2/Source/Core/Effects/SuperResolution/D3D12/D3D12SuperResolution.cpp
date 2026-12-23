@@ -12,6 +12,7 @@
 
 #include "Effects/SuperResolution/D3D12/D3D12Dlss.hpp"
 #include "Effects/SuperResolution/D3D12/D3D12FfxFsr.hpp"
+#include "Effects/SuperResolution/D3D12/D3D12LumaTaa.hpp"
 #include "Effects/SuperResolution/D3D12/D3D12XeSS.hpp"
 #include "DeviceData/DeviceData.hpp"
 #include "Hooks/D3D12/D3D12Lifetime.hpp"
@@ -42,8 +43,9 @@ using Fsr4Provider = Providers::Provider<Type::Fsr4, D3D12::FfxFsr::State, [](D3
    return D3D12::FfxFsr::Init(state, device, true);
 }>;
 using XeSSProvider = Providers::Provider<Type::XeSS, D3D12::XeSS::State, &D3D12::XeSS::Init>;
+using LumaTaaProvider = Providers::Provider<Type::LumaTaa, D3D12::LumaTaa::State, &D3D12::LumaTaa::Init>;
 // FSR 4 must establish AMD spoofing before FSR 3's first query into the shared upscaler DLL.
-using Backends = Providers::Set<DlssProvider, Fsr4Provider, Fsr3Provider, XeSSProvider>;
+using Backends = Providers::Set<DlssProvider, Fsr4Provider, Fsr3Provider, XeSSProvider, LumaTaaProvider>;
 
 struct DeviceState
 {

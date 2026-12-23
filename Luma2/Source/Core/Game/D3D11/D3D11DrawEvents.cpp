@@ -50,6 +50,8 @@ DrawResult RunEvents(Context* context, const Game::D3D11::DrawCall* draw, const 
 {
    const Shaders::Variants::D3D11::BoundShaders* bound = Shaders::Variants::D3D11::GetBoundShaders(context);
    const ContextDevice ctx_dev = GetContextDevice(context);
+   if (!ctx_dev.device_data)
+      return DrawResult::None; // Not a device of the game's Luma knows
    Game::D3D11::Call call = {
       .device = ctx_dev.device,
       .context = context,

@@ -114,6 +114,7 @@ void PreSetScissorRects(ID3D12GraphicsCommandList* command_list, UINT& count, co
 void PreSetTopology(ID3D12GraphicsCommandList* command_list, D3D12_PRIMITIVE_TOPOLOGY topology);
 void PreSetBlendFactor(ID3D12GraphicsCommandList* command_list, const FLOAT factor[4]);
 void PreSetStencilRef(ID3D12GraphicsCommandList* command_list, UINT stencil_ref);
+void PreSetVertexBuffers(ID3D12GraphicsCommandList* command_list, UINT start, UINT count, const D3D12_VERTEX_BUFFER_VIEW* views);
 
 // ---- Barriers, copies and clears ----
 

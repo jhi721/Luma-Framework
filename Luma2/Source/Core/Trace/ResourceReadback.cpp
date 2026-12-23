@@ -18,21 +18,21 @@ std::atomic<uint32_t> calls = 0;
 std::atomic<bool> copied = false;
 // Never held with another lock
 std::mutex mutex;
-std::optional<Target> target;
-std::optional<Result> result;
+std::shared_ptr<const Target> target;
+std::optional<std::expected<std::vector<Result>, std::string>> results;
 uint32_t missed = 0;
 uint64_t request = 0;
 } // namespace
 
-Result Read(const Target& requested, std::chrono::steady_clock::time_point deadline)
+std::expected<std::vector<Result>, std::string> Read(Target requested, std::chrono::steady_clock::time_point deadline, const std::function<bool()>& is_cancelled)
 {
    {
       std::scoped_lock lock(mutex);
       if (target)
-         return {.error = "another readback is running"};
-      target = requested;
+         return std::unexpected("another readback is running");
+      target = std::make_shared<const Target>(std::move(requested));
       request++;
-      result.reset();
+      results.reset();
       missed = 0;
       calls = 0;
       copied = false;
@@ -42,24 +42,24 @@ Result Read(const Target& requested, std::chrono::steady_clock::time_point deadl
    {
       {
          std::scoped_lock lock(mutex);
-         if (result)
+         if (results)
          {
-            Result finished = std::move(*result);
-            result.reset();
+            std::expected<std::vector<Result>, std::string> finished = std::move(*results);
+            results.reset();
             target.reset();
             armed = false;
             return finished;
          }
       }
-      if (std::chrono::steady_clock::now() > deadline)
+      if (std::chrono::steady_clock::now() > deadline || (is_cancelled && is_cancelled()))
          break;
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
    }
    std::scoped_lock lock(mutex);
    target.reset();
-   result.reset();
+   results.reset();
    armed = false;
-   return {.error = "timed out: the game isn't presenting (minimized, paused or loading), or the pass's command list wasn't executed"};
+   return std::unexpected("timed out: the game isn't presenting (minimized, paused or loading), or the pass's command list wasn't executed");
 }
 
 uint64_t GetRequest()
@@ -73,7 +73,7 @@ bool IsArmed()
    return armed.load(std::memory_order_relaxed);
 }
 
-std::optional<Target> GetTarget()
+std::shared_ptr<const Target> GetTarget()
 {
    std::scoped_lock lock(mutex);
    return target;
@@ -81,7 +81,7 @@ std::optional<Target> GetTarget()
 
 bool CountCall()
 {
-   std::optional<Target> armed_target = GetTarget();
+   const std::shared_ptr<const Target> armed_target = GetTarget();
    // Once copied, later calls of the frame don't count: the next frame's instance would be read again otherwise
    return armed_target && !copied.load(std::memory_order_relaxed) && calls.fetch_add(1, std::memory_order_relaxed) == armed_target->instance;
 }
@@ -91,22 +91,26 @@ void MarkCopied()
    copied = true;
 }
 
-void Finish(Result finished)
+void Finish(std::expected<std::vector<Result>, std::string> finished)
 {
    std::scoped_lock lock(mutex);
-   if (target && !result)
-      result = std::move(finished);
+   if (target && !results)
+      results = std::move(finished);
 }
 
 void CompletePending()
 {
    calls = 0;
    std::scoped_lock lock(mutex);
-   if (!target || result || target->view == ViewKind::Swapchain || copied)
+   if (!target || results || target->views.front().kind == ViewKind::Swapchain || copied)
       return;
    if (++missed >= MAX_MISSED_FRAMES)
-      result = Result{.error = std::format("the call wasn't reached, or had no {} at slot {}, in {} frames (check \"instance\" and \"slot\")", GetName(target->view),
-                         target->slot, MAX_MISSED_FRAMES)};
+      results = std::unexpected(std::format("the call wasn't reached in {} frames (check \"instance\")", MAX_MISSED_FRAMES));
+}
+
+std::string DescribeOverBudget(uint64_t bytes, uint64_t bytes_left)
+{
+   return std::format("its {} MB are more than the {} MB left for the reads of this call: read it on its own", bytes >> 20, bytes_left >> 20);
 }
 
 std::string_view GetName(ViewKind view)
@@ -118,13 +122,15 @@ std::string_view GetName(ViewKind view)
    case ViewKind::UnorderedAccess: return "uav";
    case ViewKind::Depth: return "depth";
    case ViewKind::Stencil: return "stencil";
+   case ViewKind::ConstantBuffer: return "cb";
    default: return "swapchain";
    }
 }
 
 std::optional<ViewKind> ParseViewKind(std::string_view name)
 {
-   for (const ViewKind view : {ViewKind::RenderTarget, ViewKind::ShaderResource, ViewKind::UnorderedAccess, ViewKind::Depth, ViewKind::Stencil, ViewKind::Swapchain})
+   for (const ViewKind view : {ViewKind::RenderTarget, ViewKind::ShaderResource, ViewKind::UnorderedAccess, ViewKind::Depth, ViewKind::Stencil, ViewKind::Swapchain,
+           ViewKind::ConstantBuffer})
    {
       if (GetName(view) == name)
          return view;

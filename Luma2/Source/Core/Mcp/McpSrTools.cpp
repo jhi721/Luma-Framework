@@ -77,6 +77,7 @@ std::string ProviderName(Effects::SR::Provider type)
    case Effects::SR::Provider::Fsr3: return "FSR 3";
    case Effects::SR::Provider::Fsr4: return "FSR 4";
    case Effects::SR::Provider::XeSS: return "XeSS";
+   case Effects::SR::Provider::LumaTaa: return "Luma TAA";
    default: return "Unknown";
    }
 }

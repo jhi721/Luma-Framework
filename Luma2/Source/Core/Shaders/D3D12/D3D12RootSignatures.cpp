@@ -99,6 +99,25 @@ Parameter MakeConstantBuffer(uint32_t slot, uint32_t space)
    return parameter;
 }
 
+template <typename Parameter>
+Parameter MakeGameParameter(const Resources::Bindings::GameRootParameter& game_parameter, uint32_t space)
+{
+   Parameter parameter = {};
+   parameter.ParameterType = game_parameter.type;
+   if (game_parameter.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
+      parameter.Constants = {game_parameter.shader_register, space, game_parameter.constant_count};
+   else
+   {
+      parameter.Descriptor.ShaderRegister = game_parameter.shader_register;
+      parameter.Descriptor.RegisterSpace = space;
+      // Version 1.1 would let the driver read it when it's set: its memory may be written by a draw recorded later
+      if constexpr (requires { parameter.Descriptor.Flags; })
+         parameter.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+   }
+   parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+   return parameter;
+}
+
 // Luma's texture table: one SRV range in its space. Its descriptors are written once per heap and never change; the ones no patch
 // reads are null views (version 1.1's volatile flag keeps validation quiet about them either way).
 template <typename Parameter, typename Range>
@@ -206,6 +225,18 @@ Extended Append(const Desc& desc, D3D_ROOT_SIGNATURE_VERSION version, Desc D3D12
    const Range texture_range = MakeTextureRange<Range>(space);
    if (table)
       parameters.push_back(MakeTable<Parameter>(texture_range));
+   uint32_t game_size = 0;
+   for (const Resources::Bindings::GameRootParameter& parameter : Resources::Bindings::GetOptions().game_root_parameters)
+      game_size += parameter.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS ? parameter.constant_count : 2;
+   const bool game_parameters = game_size != 0 && size + LUMA_SIZE + (table ? LUMA_TABLE_SIZE : 0) + game_size <= MAX_SIZE;
+   if (game_parameters)
+   {
+      const uint32_t game_space = Resources::Bindings::GetOptions().game_space;
+      for (const Resources::Bindings::GameRootParameter& parameter : Resources::Bindings::GetOptions().game_root_parameters)
+         parameters.push_back(MakeGameParameter<Parameter>(parameter, game_space));
+   }
+   else if (game_size != 0)
+      Log::Warning("D3D12: a root signature of {} DWORDs has no room for the mod's {}: its patched shaders don't run with its pipelines", size, game_size);
    Desc extended_desc = desc;
    extended_desc.NumParameters = UINT(parameters.size());
    extended_desc.pParameters = parameters.data();
@@ -234,7 +265,7 @@ Extended Append(const Desc& desc, D3D_ROOT_SIGNATURE_VERSION version, Desc D3D12
       return {};
    }
    const auto* bytes = static_cast<const uint8_t*>(blob->GetBufferPointer());
-   return {{bytes, bytes + blob->GetBufferSize()}, luma_parameter, table, static_samplers};
+   return {{bytes, bytes + blob->GetBufferSize()}, luma_parameter, table, static_samplers, game_parameters};
 }
 
 // Signatures Luma created for pipelines that brought theirs, in the device's private data. They hold the device: released with
@@ -266,7 +297,7 @@ ID3D12RootSignature* GetForBlob(ID3D12Device* device, std::span<const uint8_t> b
          return nullptr;
       }
    }
-   Database::D3D12::TrackRootSignature(blob, root_signature.Get(), extended.luma_parameter, extended.table, extended.static_samplers);
+   Database::D3D12::TrackRootSignature(blob, root_signature.Get(), extended.luma_parameter, extended.table, extended.static_samplers, extended.game_parameters);
    return created->by_blob.emplace(key, std::move(root_signature)).first->second.Get();
 }
 
