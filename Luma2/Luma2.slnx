@@ -30,6 +30,9 @@
     <Project Path="Source/Games/Trails In The Sky 1st Chapter/Trails In The Sky 1st Chapter.vcxproj" Id="fc11e076-1b4f-40f4-9527-7517ff9a51fc">
       <Build Solution="*|Win32" Project="false" />
     </Project>
+    <Project Path="Source/Games/Yakuza 0 DC and Kiwami/Yakuza 0 DC and Kiwami.vcxproj" Id="2f4b9d5e-533c-5898-9f9b-6624d6a632d2">
+      <Build Solution="*|Win32" Project="false" />
+    </Project>
   </Folder>
   <Project Path="Source/Core/Core.vcxitems" Id="90863f95-7fb1-4575-86f4-005003b20d8a" />
 </Solution>

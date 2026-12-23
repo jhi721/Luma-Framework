@@ -1,0 +1,9 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "yakuza-0-dc-and-kiwami-luma2",
+  "version-string": "2.0.0",
+  "description": "Yakuza 0 Director's Cut and Yakuza Kiwami Luma 2 mod",
+  "dependencies": [
+    "dxp"
+  ]
+}
