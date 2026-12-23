@@ -1,0 +1,453 @@
+version: 2
+# Replaces FFXV's screen-door dithering with FAST blue noise (t59, 128x128x64; slice = frame index):
+#   - 4x4 Bayer fades, keep iff bayer(px + DitherOffsetPixel) < round(16 * a). `a` is never a texture opacity: per-draw
+#     Fade_Power (characters), camera/distance fades (SEM_DEPTH_PS, SEM_DISTANCE_TO_MAIN_VIEW), foliage LOD fades, road/dirt
+#     blends. These stay pure screen-space: every layer of a fading object, and the LODs of a crossfade, keep one shared
+#     pattern, so the object fades as one surface instead of showing its interior.
+#   - Hair, an 8x8 DitherTex read compared against min(fade, per-pixel card opacity). Overlapping cards need independent
+#     thresholds, so the read is offset per triangle by a hash of SV_PrimitiveID (constant across the triangle, so (x, y)
+#     stays sequential and the blue noise stays coherent inside it). A per-object constant (cbTransform) wouldn't separate the
+#     cards of one mesh, and DXP can't locate it (its slot changes per shader). There are no GS/HS/DS in the game, so the
+#     rasterizer always generates SV_PrimitiveID, and every pass that draws the mesh numbers its triangles the same way.
+# The noise is mapped to x * 255/256 + 1/512 (in (0, 1), as FF7R): the texture holds exact 0 and 1, which would keep
+# pixels at a = 0 or drop them at a = 1.
+env:
+  # LumaSettings element of the frame counter (cb13[3].y), CB::LumaGlobalSettings::FrameIndex (checked in Main.cpp)
+  frame_index_offset: 3
+  # 0 = screen-space FAST everywhere; 1 = hair reads at a per-triangle offset
+  material_noise_mode: 1
+meta:
+  name: Dithering Fix
+  description: Replace noisy transparency patterns with FAST noise, decorrelated across overlapping hair layers.
+  default_enabled: true
+  visibility: release
+  env:
+    material_noise_mode:
+      label: Layered Dithering
+      tooltip: "0 uses screen-space noise. 1 gives overlapping hair layers independent noise."
+steps:
+  # Probes (no rewrite). The round_ne/ftou/ult window is the Bayer compare; the `mul a, 16` is often scheduled earlier.
+  - kind: apply_rule
+    name: detect_bayer_fade_probe
+    required: false
+    rewrite_mode: none
+    rule:
+      match:
+        - opcode: round_ne
+        - opcode: ftou
+        - opcode: ult
+
+  # Clamped Bayer fade (ENV_BMNROAt distance fade): movc pins the phase to 16 once a >= cb.z.
+  - kind: apply_rule
+    name: detect_clamped_bayer_probe
+    required: false
+    rewrite_mode: none
+    rule:
+      match:
+        - opcode: round_ne
+        - opcode: ftou
+        - opcode: movc
+          operands:
+            - type: temp
+            - type: temp
+            - type: immediate32
+              immediates_u32: [16]
+            - type: temp
+        - opcode: ult
+
+  # Hair DitherTex: the round_z/mad/sample window only appears at DitherTex reads in the FFXV corpus.
+  - kind: apply_rule
+    name: detect_hair_dither_probe
+    required: false
+    rewrite_mode: none
+    rule:
+      match:
+        - opcode: round_z
+        - opcode: mad
+        - opcode: sample
+
+  # Fixed slots past the game's: bindings aren't restored after a patched draw. Core binds cb13 per draw.
+  - kind: add_resource
+    name: add_noise_resources
+    condition:
+      or:
+        - is: detect_bayer_fade_probe
+        - is: detect_clamped_bayer_probe
+        - is: detect_hair_dither_probe
+    temps: [sampled_noise, noise_uv]
+    textures:
+      - handle: fast_noise
+        dimension: texture2darray
+        register_index: 59
+    cbuffers:
+      - handle: LumaSettings
+        register_index: 13
+        elements: 4
+
+  # Bayer fades: keep iff 16a >= 16n. round_ne/ftou are re-emitted after the compare: foliage (ENV_Leaf_BW, ENV_Wood_W)
+  # reuses the quantized phase in a second, static pattern ult.
+  - kind: apply_rule
+    name: replace_bayer_fade
+    match_mode: match_all
+    rewrite_mode: replace
+    condition:
+      is: detect_bayer_fade_probe
+    rule:
+      match:
+        - &round_phase
+          opcode: round_ne
+          operands:
+            - type: temp
+              capture: phase_round_dst
+            - type: temp
+              capture: scaled_alpha
+        - &ftou_phase
+          opcode: ftou
+          operands:
+            - capture: phase_ftou_dst
+            - capture: phase_ftou_src
+        - opcode: ult
+          operands:
+            - type: temp
+              capture: bayer_target
+            - {}
+            - {}
+      emit:
+        - &screen_uv
+          opcode: ftou
+          operands:
+            - type: temp
+              handle: { name: noise_uv }
+              components: { selection_mode: mask, value: xy }
+            - type: input
+              immediates_u32: [0]
+              components: { selection_mode: swizzle, value: xyxx }
+        - &frame_slice
+          opcode: and
+          operands:
+            - type: temp
+              handle: { name: noise_uv }
+              components: { selection_mode: mask, value: z }
+            - type: immediate32
+              immediates_u32: [63]
+            - type: constant_buffer
+              handle: { name: LumaSettings, element_index: frame_index_offset }
+              components: { selection_mode: select, value: y }
+        - &wrap_uv
+          opcode: and
+          operands:
+            - type: temp
+              handle: { name: noise_uv }
+              components: { selection_mode: mask, value: xy }
+            - type: temp
+              handle: { name: noise_uv }
+              components: { selection_mode: swizzle, value: xyxx }
+            - type: immediate32
+              immediates_u32: [127, 127, 0, 0]
+        - &clear_w
+          opcode: mov
+          operands:
+            - type: temp
+              handle: { name: noise_uv }
+              components: { selection_mode: mask, value: w }
+            - type: immediate32
+              immediates_u32: [0]
+        - &noise_load
+          opcode: ld
+          extended_opcodes:
+            - type: resource_dim
+              resource_dim: { dimension: 8, structure_stride: 0 }
+            - type: resource_type
+              resource_return_type: [5, 5, 5, 5]
+          operands:
+            - type: temp
+              handle: { name: sampled_noise }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: noise_uv }
+              components: { selection_mode: swizzle, value: xyzw }
+            - type: resource
+              handle: { name: fast_noise }
+              components: { selection_mode: swizzle, value: xyzw }
+        # 16 * (n * 255/256 + 1/512)
+        - &phase_threshold
+          opcode: mad
+          operands:
+            - type: temp
+              handle: { name: sampled_noise }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: sampled_noise }
+              components: { selection_mode: select, value: x }
+            - type: immediate32
+              immediates_f32: [15.9375]
+            - type: immediate32
+              immediates_f32: [0.03125]
+        - &phase_keep
+          opcode: ge
+          operands:
+            - type: temp
+              handle: { name: sampled_noise }
+              components: { selection_mode: mask, value: y }
+            - capture: scaled_alpha
+            - type: temp
+              handle: { name: sampled_noise }
+              components: { selection_mode: select, value: x }
+        - &round_phase_emit
+          opcode: round_ne
+          operands:
+            - capture: phase_round_dst
+            - capture: scaled_alpha
+        - &ftou_phase_emit
+          opcode: ftou
+          operands:
+            - capture: phase_ftou_dst
+            - capture: phase_ftou_src
+        - opcode: mov
+          operands:
+            - capture: bayer_target
+            - type: temp
+              handle: { name: sampled_noise }
+              components: { selection_mode: select, value: y }
+
+  # Clamped: keep iff a >= cb.z (the movc condition, computed before the window) or 16a >= 16n.
+  - kind: apply_rule
+    name: replace_clamped_bayer_fade
+    match_mode: match_all
+    rewrite_mode: replace
+    condition:
+      is: detect_clamped_bayer_probe
+    rule:
+      match:
+        - *round_phase
+        - *ftou_phase
+        - opcode: movc
+          operands:
+            - capture: clamp_movc_dst
+            - type: temp
+              capture: clamp_condition
+            - type: immediate32
+              capture: clamp_full
+              immediates_u32: [16]
+            - capture: clamp_movc_src
+        - opcode: ult
+          operands:
+            - type: temp
+              capture: bayer_target
+            - {}
+            - {}
+      emit:
+        - *screen_uv
+        - *frame_slice
+        - *wrap_uv
+        - *clear_w
+        - *noise_load
+        - *phase_threshold
+        - *phase_keep
+        - opcode: or
+          operands:
+            - type: temp
+              handle: { name: sampled_noise }
+              components: { selection_mode: mask, value: y }
+            - type: temp
+              handle: { name: sampled_noise }
+              components: { selection_mode: select, value: y }
+            - capture: clamp_condition
+        - *round_phase_emit
+        - *ftou_phase_emit
+        - opcode: movc
+          operands:
+            - capture: clamp_movc_dst
+            - capture: clamp_condition
+            - capture: clamp_full
+            - capture: clamp_movc_src
+        - opcode: mov
+          operands:
+            - capture: bayer_target
+            - type: temp
+              handle: { name: sampled_noise }
+              components: { selection_mode: select, value: y }
+
+  # Hair: the FAST read replaces the DitherTex sample (its UV registers are dead after it); the shader's own
+  # lt/movc/min/discard compares it unchanged. noise_uv.w = 'LUMA' marks where the layer offset goes (steps below).
+  - kind: apply_rule
+    name: replace_hair_dither_sample
+    match_mode: match_all
+    rewrite_mode: replace
+    condition:
+      is: detect_hair_dither_probe
+    rule:
+      match:
+        - opcode: round_z
+        - opcode: mad
+        - opcode: sample
+          operands:
+            - type: temp
+              capture: hair_dither_dst
+      emit:
+        - *screen_uv
+        - *frame_slice
+        - *wrap_uv
+        - opcode: mov
+          operands:
+            - type: temp
+              handle: { name: noise_uv }
+              components: { selection_mode: mask, value: w }
+            - type: immediate32
+              immediates_u32: [1280658753]
+        - *noise_load
+        - opcode: mad
+          operands:
+            - capture: hair_dither_dst
+            - type: temp
+              handle: { name: sampled_noise }
+              components: { selection_mode: select, value: x }
+            - type: immediate32
+              immediates_f32: [0.99609375]
+            - type: immediate32
+              immediates_f32: [0.001953125]
+
+  - kind: add_resource
+    name: add_layer_resources
+    condition:
+      and:
+        - eq: { lhs: material_noise_mode, rhs: 1 }
+        - is: replace_hair_dither_sample
+    temps: [layer_hash]
+    update_metadata: true
+    inputs:
+      - { handle: layer_primitive, semantic_name: SV_PrimitiveID }
+
+  # h = xxHash32 avalanche of (primitive * prime + golden ratio), as FF7R; offsets (h, h >> 7, h >> 14), wrapped to the
+  # tile and slices.
+  - kind: apply_rule
+    name: layer_hash_primitive
+    required: false
+    condition: { is: add_layer_resources }
+    match_mode: match_all
+    rewrite_mode: replace
+    rule:
+      match:
+        - &layer_marker
+          opcode: mov
+          operands:
+            - type: temp
+            - type: immediate32
+              immediates_u32: [1280658753]
+      emit:
+        - opcode: imad
+          operands:
+            - type: temp
+              handle: { name: layer_hash }
+              components: { selection_mode: mask, value: x }
+            - type: input
+              handle: { name: layer_primitive }
+              components: { selection_mode: select, value: x }
+            - type: immediate32
+              immediates_u32: [1597334677]
+            - type: immediate32
+              immediates_u32: [2654435769]
+        - &fin_shr16
+          opcode: ushr
+          operands:
+            - type: temp
+              handle: { name: layer_hash }
+              components: { selection_mode: mask, value: y }
+            - type: temp
+              handle: { name: layer_hash }
+              components: { selection_mode: select, value: x }
+            - type: immediate32
+              immediates_u32: [16]
+        - &fin_xor
+          opcode: xor
+          operands:
+            - type: temp
+              handle: { name: layer_hash }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: layer_hash }
+              components: { selection_mode: select, value: x }
+            - type: temp
+              handle: { name: layer_hash }
+              components: { selection_mode: select, value: y }
+        - opcode: imad
+          operands:
+            - type: temp
+              handle: { name: layer_hash }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: layer_hash }
+              components: { selection_mode: select, value: x }
+            - type: immediate32
+              immediates_u32: [2246822519]
+            - type: immediate32
+              immediates_u32: [0]
+        - opcode: ushr
+          operands:
+            - type: temp
+              handle: { name: layer_hash }
+              components: { selection_mode: mask, value: y }
+            - type: temp
+              handle: { name: layer_hash }
+              components: { selection_mode: select, value: x }
+            - type: immediate32
+              immediates_u32: [13]
+        - *fin_xor
+        - opcode: imad
+          operands:
+            - type: temp
+              handle: { name: layer_hash }
+              components: { selection_mode: mask, value: x }
+            - type: temp
+              handle: { name: layer_hash }
+              components: { selection_mode: select, value: x }
+            - type: immediate32
+              immediates_u32: [3266489917]
+            - type: immediate32
+              immediates_u32: [0]
+        - *fin_shr16
+        - *fin_xor
+        - opcode: ushr
+          operands:
+            - type: temp
+              handle: { name: layer_hash }
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+              handle: { name: layer_hash }
+              components: { selection_mode: swizzle, value: xxxx }
+            - type: immediate32
+              immediates_u32: [0, 7, 14, 0]
+        - opcode: iadd
+          operands:
+            - type: temp
+              handle: { name: noise_uv }
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+              handle: { name: noise_uv }
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: temp
+              handle: { name: layer_hash }
+              components: { selection_mode: swizzle, value: xyzx }
+        - opcode: and
+          operands:
+            - type: temp
+              handle: { name: noise_uv }
+              components: { selection_mode: mask, value: xyz }
+            - type: temp
+              handle: { name: noise_uv }
+              components: { selection_mode: swizzle, value: xyzx }
+            - type: immediate32
+              immediates_u32: [127, 127, 63, 0]
+        - *clear_w
+
+  # material_noise_mode 0: screen-space read
+  - kind: apply_rule
+    name: layer_marker_screen
+    required: false
+    match_mode: match_all
+    rewrite_mode: replace
+    rule:
+      match:
+        - *layer_marker
+      emit:
+        - *clear_w

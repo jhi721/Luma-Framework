@@ -13,3 +13,13 @@ url=https://github.com/gottyduke/DKUtil.git
 [submodule "Source/External/HLSLDecompiler"]
 	path = Source/External/HLSLDecompiler
 	url = https://github.com/Filoppi/HLSLDecompiler.git
+[submodule "Luma2/External/imgui"]
+	path = Luma2/External/imgui
+	url = https://github.com/ocornut/imgui.git
+	branch = docking
+[submodule "Luma2/External/glaze"]
+	path = Luma2/External/glaze
+	url = https://github.com/stephenberry/glaze.git
+[submodule "Luma2/External/concurrentqueue"]
+	path = Luma2/External/concurrentqueue
+	url = https://github.com/cameron314/concurrentqueue.git
