@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A Luma 2.0 game mod. Created from the "Luma 2.0 Game Mod" Visual Studio template (Luma2/Templates/VisualStudio): keep it the
+     same as a current game's project (Final Fantasy VII Remake's is the reference) -->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <LumaSupportWin32>true</LumaSupportWin32>
+  </PropertyGroup>
+  <Import Project="..\..\..\Props\Luma2.Configurations.props" />
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>18.0</VCProjectVersion>
+    <ProjectGuid>{593b2d3f-3d9c-5648-ab11-87970dd9149c}</ProjectGuid>
+    <RootNamespace>The_Witcher</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+    <UseLumaDXP>false</UseLumaDXP>
+    <UseLumaNGX>true</UseLumaNGX>
+    <UseLumaFSR>true</UseLumaFSR>
+    <UseLumaFSR4>true</UseLumaFSR4>
+    <UseLumaXeSS>true</UseLumaXeSS>
+    <UseLumaFGBridge>true</UseLumaFGBridge>
+    <!-- D3D9 through dgVoodoo: the shader hashes are the translations of 2.87.5 on, and of 2.81.3 (for Linux, LumaDgVoodooVersion=2.8.1.3) -->
+    <UseLumaDgVoodoo>true</UseLumaDgVoodoo>
+    <LumaDgVoodooVersion Condition="'$(LumaDgVoodooVersion)'==''">2.8.7.8</LumaDgVoodooVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+  </PropertyGroup>
+  <Import Project="..\..\..\Props\Luma2.Common.props" />
+  <Import Project="..\..\..\Props\Luma2.Game.props" />
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="Shared">
+    <Import Project="..\..\Core\Core.vcxitems" Label="Shared" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ItemGroup>
+    <ClCompile Include="Main.cpp" />
+    <ClCompile Include="D3D9StateFilter.cpp" />
+    <ClCompile Include="GammaRamp.cpp" />
+    <ClCompile Include="OutputClamp.cpp" />
+    <!-- The game's shaders, recipes and textures (they live in "Luma2/Resources/<ProjectName>", outside this folder), shown here to edit them.
+         Appear after the first build, which creates them. -->
+    <None Include="$(Luma2Root)Resources\$(ProjectName)\**\*" Exclude="$(Luma2Root)Resources\$(ProjectName)\**\.gitkeep">
+      <Link>Resources\%(RecursiveDir)%(Filename)%(Extension)</Link>
+    </None>
+  </ItemGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+
+  <!-- A new game has no Resources folder yet: the first build copies the template's (the game's cbuffer structs, which Core includes,
+       and examples of a replacement, a custom pass and a recipe). Never touches a folder that exists. -->
+  <Target Name="LumaScaffoldResources" BeforeTargets="ClCompile" Condition="!Exists('$(Luma2Root)Resources\$(ProjectName)') And Exists('$(Luma2Root)Resources\_Template')">
+    <ItemGroup>
+      <LumaTemplateResource Include="$(Luma2Root)Resources\_Template\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(LumaTemplateResource)" DestinationFiles="@(LumaTemplateResource->'$(Luma2Root)Resources\$(ProjectName)\%(RecursiveDir)%(Filename)%(Extension)')" />
+    <Message Importance="high" Text="Created $(Luma2Root)Resources\$(ProjectName) from Resources\_Template. Reload the project to see its files." />
+  </Target>
+</Project>
