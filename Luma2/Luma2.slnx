@@ -24,6 +24,9 @@
     <Project Path="Source/Games/Metal Gear Solid V The Phantom Pain Luma 2/Metal Gear Solid V The Phantom Pain Luma 2.vcxproj" Id="70359fbf-671a-482f-b80e-04f9380583d1">
       <Build Solution="*|Win32" Project="false" />
     </Project>
+    <Project Path="Source/Games/Mirror's Edge/Mirror's Edge.vcxproj" Id="5da4449a-a8b2-5687-a042-110da5ce6baf">
+      <Build Solution="*|x64" Project="false" />
+    </Project>
     <Project Path="Source/Games/Persona 4 Golden/Persona 4 Golden.vcxproj" Id="7b0d5c1e-3f64-4e0a-9a57-41c2d86e90bf">
       <Build Solution="*|Win32" Project="false" />
     </Project>
