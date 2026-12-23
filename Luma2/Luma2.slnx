@@ -33,6 +33,9 @@
     <Project Path="Source/Games/Persona 4 Golden/Persona 4 Golden.vcxproj" Id="7b0d5c1e-3f64-4e0a-9a57-41c2d86e90bf">
       <Build Solution="*|Win32" Project="false" />
     </Project>
+    <Project Path="Source/Games/Saints Row The Third Remastered/Saints Row The Third Remastered.vcxproj" Id="e4cdfccc-a554-41e7-adc8-cec5b43bd144">
+      <Build Solution="*|Win32" Project="false" />
+    </Project>
     <Project Path="Source/Games/Sunset Overdrive/Sunset Overdrive.vcxproj" Id="a71935fa-fb65-43ee-9c96-72e1e56b8670">
       <Build Solution="*|Win32" Project="false" />
     </Project>
