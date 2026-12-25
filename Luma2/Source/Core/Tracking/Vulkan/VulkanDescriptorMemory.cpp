@@ -12,10 +12,24 @@ namespace {
 using Shaders::Container::BindingType;
 
 constexpr size_t MAX_RECENT_BUFFERS = 1 << 18;
+constexpr size_t MIN_PRUNED_VIEWS = 1 << 12;
 
 bool IsBuffer(VkDescriptorType type)
 {
    return type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+}
+
+// The game destroyed what it's of
+bool IsGone(const Objects& objects, const Descriptor& descriptor)
+{
+   // One described in place lives as long as its image
+   const auto is_gone = [&](const ImageView& view) {
+      return view.handle != VK_NULL_HANDLE ? objects.image_views.Find(view.handle).get() != &view : view.image && objects.images.Find(view.image->handle) != view.image;
+   };
+   const Sampler* const sampler = descriptor.sampler.get();
+   const Buffer* const buffer = descriptor.buffer_view ? descriptor.buffer_view->buffer.get() : nullptr;
+   return (descriptor.image && is_gone(*descriptor.image)) || (sampler && sampler->handle != VK_NULL_HANDLE && objects.samplers.Find(sampler->handle).get() != sampler) ||
+      (buffer && objects.buffers.Find(buffer->handle).get() != buffer);
 }
 
 Descriptor DescribeAddress(const Objects& objects, VkDeviceAddress address, VkDeviceSize range)
@@ -181,7 +195,7 @@ bool DescriptorMemory::Read(VkDeviceAddress address, std::span<std::byte> out) c
    return found.buffer && out.size() <= found.range && CopyMapped(*found.buffer, found.offset, out);
 }
 
-void DescriptorMemory::AddDescriptor(VkDescriptorType type, std::span<const std::byte> bytes, Descriptor descriptor)
+void DescriptorMemory::AddDescriptor(const Objects& objects, VkDescriptorType type, std::span<const std::byte> bytes, Descriptor descriptor)
 {
    if (size_t(type) >= sizes.size() || bytes.empty())
       return;
@@ -189,6 +203,12 @@ void DescriptorMemory::AddDescriptor(VkDescriptorType type, std::span<const std:
    std::string key(reinterpret_cast<const char*>(bytes.data()), bytes.size());
    key.push_back(char(type));
    std::unique_lock lock(descriptors_mutex);
+   // The bytes can have an address in them, and then the objects of a level leave theirs behind
+   if (!IsBuffer(type) && views.size() >= std::max(MIN_PRUNED_VIEWS, pruned_size * 2))
+   {
+      std::erase_if(views, [&](const auto& entry) { return IsGone(objects, entry.second); });
+      pruned_size = views.size();
+   }
    if (IsBuffer(type) && recent_buffers.size() >= MAX_RECENT_BUFFERS)
       older_buffers = std::exchange(recent_buffers, {});
    (IsBuffer(type) ? recent_buffers : views).insert_or_assign(std::move(key), std::move(descriptor));
@@ -245,7 +265,7 @@ void AddDescriptor(Objects& objects, const VkDescriptorGetInfoEXT& info, std::sp
       break;
    default: return;
    }
-   objects.descriptors.AddDescriptor(info.type, bytes, std::move(descriptor));
+   objects.descriptors.AddDescriptor(objects, info.type, bytes, std::move(descriptor));
 }
 
 void AddDescriptor(const DeviceDispatch& dispatch, const VkResourceDescriptorInfoEXT& info, const VkHostAddressRangeEXT& written)
@@ -275,12 +295,12 @@ void AddDescriptor(const DeviceDispatch& dispatch, const VkResourceDescriptorInf
       break;
    default: return;
    }
-   objects.descriptors.AddDescriptor(info.type, GetWritten(dispatch, info.type, written), std::move(descriptor));
+   objects.descriptors.AddDescriptor(objects, info.type, GetWritten(dispatch, info.type, written), std::move(descriptor));
 }
 
 void AddDescriptor(const DeviceDispatch& dispatch, const VkSamplerCreateInfo& info, const VkHostAddressRangeEXT& written)
 {
-   dispatch.objects->descriptors.AddDescriptor(VK_DESCRIPTOR_TYPE_SAMPLER, GetWritten(dispatch, VK_DESCRIPTOR_TYPE_SAMPLER, written), {.sampler = MakeSampler(info)});
+   dispatch.objects->descriptors.AddDescriptor(*dispatch.objects, VK_DESCRIPTOR_TYPE_SAMPLER, GetWritten(dispatch, VK_DESCRIPTOR_TYPE_SAMPLER, written), {.sampler = MakeSampler(info)});
 }
 
 HeapMapping MakeMapping(const VkDescriptorSetAndBindingMappingEXT& mapping)

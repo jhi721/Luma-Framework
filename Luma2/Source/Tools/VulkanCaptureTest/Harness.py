@@ -4,6 +4,7 @@ import atexit
 import contextlib
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -204,7 +205,7 @@ def list_calls(**args):
 
 
 def get_dxvk_environment(gpu, folder, **more):
-    return dict(os.environ, DXVK_FILTER_DEVICE_NAME={"nvidia": "NVIDIA", "amd": "AMD"}[gpu], DXVK_LOG_PATH=folder, **more)
+    return dict(os.environ, DXVK_FILTER_DEVICE_NAME={"nvidia": "NVIDIA", "amd": "AMD"}[gpu], DXVK_LOG_PATH=folder, LUMA_TEST_DXVK_CHOICE="1", **more)  # Its descriptor heaps, which modules with draw callbacks don't leave it
 
 
 def check_dxvk_log(folder):
@@ -214,6 +215,23 @@ def check_dxvk_log(folder):
     errors = [line for line in log.splitlines() if line.startswith("err:")]
     check("DXVK reports no errors", not errors, errors)
     return log
+
+
+def get_binding_model(log):
+    """How the game's DXVK device binds descriptors: "Descriptor heap", "Descriptor buffer" or "Legacy". It's the log's first: on AMD the process makes another DXVK
+    device after it, which Luma hides nothing from. DXVK 2.x has no line for it, only the features it enables."""
+    model = re.search(r"Binding model: (.+)", log)
+    if model:
+        return model[1].strip()
+    buffer = re.search(r"descriptorBuffer *: (\d)", log)
+    return "Descriptor buffer" if buffer and buffer[1] == "1" else "Legacy"
+
+
+def wait_for_shaders(folder):
+    """An app without a full cache draws before Luma's shaders are there"""
+    deadline = time.time() + 60
+    while "Shaders: " not in read_log(folder).replace("Shaders: compiling", "") and time.time() < deadline:
+        time.sleep(0.1)
 
 
 def wait_for_pipelines():

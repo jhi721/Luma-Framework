@@ -394,6 +394,7 @@ struct VulkanInfo
    uint32_t upgraded_samplers = 0;
    // The game's descriptor sets bound as copies, as their samplers changed since the game wrote them
    uint32_t replaced_sets = 0;
+   std::optional<bool> dxvk_sets; // RequirementOptions::dxvk_sets as it's used. Unset if the game isn't on DXVK.
    // Luma's descriptors in the game's descriptor heaps
    uint32_t heap_tails = 0;
    uint32_t heaps_without_tail = 0;

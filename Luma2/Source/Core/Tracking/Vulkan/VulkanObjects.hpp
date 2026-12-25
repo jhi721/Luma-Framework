@@ -180,6 +180,8 @@ struct Descriptor
    const Sampler* GetSampler() const { return mirror ? mirror.get() : sampler.get(); }
 };
 
+struct Objects;
+
 // The descriptors the game puts in memory itself (descriptor buffers and heaps): bytes only the driver understands, known again by what
 // they were made for
 class DescriptorMemory
@@ -192,7 +194,8 @@ public:
    // False if the CPU doesn't have it mapped
    bool Read(VkDeviceAddress address, std::span<std::byte> out) const;
 
-   void AddDescriptor(VkDescriptorType type, std::span<const std::byte> bytes, Descriptor descriptor);
+   // `objects`: the ones this is of
+   void AddDescriptor(const Objects& objects, VkDescriptorType type, std::span<const std::byte> bytes, Descriptor descriptor);
    // The last one made with the bytes that are there now
    std::optional<Descriptor> ReadDescriptor(VkDescriptorType type, VkDeviceAddress address) const;
    // 0 until one of the type is made
@@ -201,11 +204,12 @@ public:
 private:
    using Table = std::unordered_map<std::string, Descriptor>;
 
-   // Neither is held with another lock
+   // Neither is held with another lock, but for the objects' tables under the second
    mutable std::shared_mutex buffers_mutex;
    std::map<VkDeviceAddress, std::shared_ptr<const Buffer>> buffers;
    mutable std::shared_mutex descriptors_mutex;
-   Table views;
+   Table views; // And samplers and texel buffers
+   size_t pruned_size = 0; // Of `views` when those of destroyed objects last went
    // A game can make one for each draw's constants: only the last ones are kept
    Table recent_buffers;
    Table older_buffers;
@@ -268,6 +272,7 @@ struct RenderPass
    std::vector<VkAttachmentDescription> attachments;
    std::vector<Subpass> subpasses;
    std::vector<VkSubpassDependency> dependencies;
+   std::vector<VkInputAttachmentAspectReference> input_aspects; // Of the inputs whose shaders read less than what they have
    bool extended = false; // Has something that isn't kept (multiview, depth resolves...)
    uint64_t compatibility = 0; // Of its attachments' formats and samples: a pipeline can be used in every pass that has the same
    // Compatible ones it's replaced with to split it (VulkanPasses), created when first needed
@@ -393,8 +398,19 @@ struct Objects
 
 // Empty for a stage the shader database doesn't have
 std::optional<ShaderStage> GetStage(VkShaderStageFlagBits stage);
+bool IsLibrary(const VkGraphicsPipelineCreateInfo& info);
 // Its own, without those of the libraries it's linked from: the driver ignores the pointer of one that has none
 std::span<const VkPipelineShaderStageCreateInfo> GetStages(const VkGraphicsPipelineCreateInfo& info);
+
+// Whether a graphics pipeline's subpass or rendering has any. Vulkan let the game's pointer to the state of the others be garbage until 2023.
+struct UsedOutputs
+{
+   bool depth_stencil = true;
+   bool colors = true;
+};
+
+// By its formats for dynamic rendering, both when it doesn't say
+UsedOutputs GetRenderingOutputs(const VkGraphicsPipelineCreateInfo& info);
 // The code a stage has in place of a module, null without
 const VkShaderModuleCreateInfo* GetInlineCode(const VkPipelineShaderStageCreateInfo& stage);
 // What a stage without code names its shader by (VK_EXT_shader_module_identifier), empty for one with code

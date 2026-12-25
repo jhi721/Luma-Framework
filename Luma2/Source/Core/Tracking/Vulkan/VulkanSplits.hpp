@@ -79,6 +79,10 @@ using GetHandoff = std::function<const Handoff*(VkCommandBuffer part)>;
 // alone keeps the halves apart, as it did their commands. What they point to is the game's or in `arena`.
 std::vector<VkSubmitInfo> GetBatches(std::span<const VkSubmitInfo> submits, const GetParts& get_parts, Utils::Vulkan::Arena& arena, const GetHandoff& get_handoff = {});
 std::vector<VkSubmitInfo2> GetBatches(std::span<const VkSubmitInfo2> submits, const GetParts& get_parts, Utils::Vulkan::Arena& arena, const GetHandoff& get_handoff = {});
+// The chain of a submit that has other command buffers than the game's: `places` are those in the game's list whose cards (VkDeviceGroupSubmitInfo) each
+// runs on. vkQueueSubmit2's tell it themselves.
+const void* FitChain(const VkSubmitInfo& submit, std::span<const uint32_t> places, Utils::Vulkan::Arena& arena);
+const void* FitChain(const VkSubmitInfo2& submit, std::span<const uint32_t> places, Utils::Vulkan::Arena& arena);
 // Of the device's command buffers. Empty when none is split.
 std::vector<VkSubmitInfo> GetBatches(const DeviceDispatch& dispatch, std::span<const VkSubmitInfo> submits, Utils::Vulkan::Arena& arena, const GetHandoff& get_handoff = {});
 std::vector<VkSubmitInfo2> GetBatches(const DeviceDispatch& dispatch, std::span<const VkSubmitInfo2> submits, Utils::Vulkan::Arena& arena, const GetHandoff& get_handoff = {});

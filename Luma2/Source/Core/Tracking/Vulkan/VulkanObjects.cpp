@@ -15,6 +15,7 @@
 #include "Tracking/Vulkan/VulkanSplits.hpp"
 #include "Utils/Hash.hpp"
 #include "Utils/Vulkan/VulkanChain.hpp"
+#include "Utils/Vulkan/VulkanFormat.hpp"
 
 namespace Luma {
 namespace Tracking {
@@ -95,7 +96,7 @@ VkGraphicsPipelineLibraryFlagsEXT GetParts(const VkGraphicsPipelineCreateInfo& i
    if (const auto* library = FindInChain<VkGraphicsPipelineLibraryCreateInfoEXT>(info.pNext, VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT))
       return library->flags;
    const auto* libraries = FindInChain<VkPipelineLibraryCreateInfoKHR>(info.pNext, VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR);
-   return libraries && libraries->libraryCount > 0 ? 0 : ~0u;
+   return IsLibrary(info) || (libraries && libraries->libraryCount > 0) ? 0 : ~0u;
 }
 
 void ReleaseShaders(const Pipeline& pipeline)
@@ -161,6 +162,28 @@ std::span<const VkPipelineShaderStageCreateInfo> GetStages(const VkGraphicsPipel
    return {info.pStages, has_shaders ? info.stageCount : 0};
 }
 
+UsedOutputs GetRenderingOutputs(const VkGraphicsPipelineCreateInfo& info)
+{
+   if (info.renderPass != VK_NULL_HANDLE || !(GetParts(info) & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT))
+      return {};
+   const auto* formats = FindInChain<VkPipelineRenderingCreateInfo>(info.pNext, VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
+   if (!formats)
+      return {.depth_stencil = false, .colors = false};
+   const auto is_used = [](VkFormat format) { return format != VK_FORMAT_UNDEFINED; };
+   return {
+      .depth_stencil = is_used(formats->depthAttachmentFormat) || is_used(formats->stencilAttachmentFormat),
+      .colors = std::ranges::any_of(std::span(formats->pColorAttachmentFormats, formats->colorAttachmentCount), is_used),
+   };
+}
+
+bool IsLibrary(const VkGraphicsPipelineCreateInfo& info)
+{
+   // Its flags are instead of the others
+   if (const auto* flags = FindInChain<VkPipelineCreateFlags2CreateInfoKHR>(info.pNext, VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR))
+      return (flags->flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
+   return (info.flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0;
+}
+
 const VkShaderModuleCreateInfo* GetInlineCode(const VkPipelineShaderStageCreateInfo& stage)
 {
    // Vulkan 1.4 takes the code without a module
@@ -207,10 +230,7 @@ void OnDestroyDevice(VkDevice device)
    if (!dispatch || !dispatch->objects)
       return;
    // The objects Luma's commands used go first: they are destroyed with the device's functions
-   dispatch->objects->command_buffers.RemoveIf([](CommandBuffer& command_buffer) {
-      command_buffer.ReleaseKept();
-      return true;
-   });
+   RemoveCommandBuffers(*dispatch->objects);
    // The game's leftovers: only its own objects die with the device, not Luma's
    dispatch->objects->render_passes.RemoveIf([&](const RenderPass& render_pass) {
       Release(*dispatch, dispatch->functions.DestroyRenderPass, render_pass.splittable);
@@ -756,7 +776,14 @@ void AddRenderPass(Objects& objects, VkRenderPass render_pass, const VkRenderPas
    if (std::shared_ptr<RenderPass> existing = objects.render_passes.Find(render_pass))
       return objects.render_passes.Add(render_pass, std::move(existing));
    auto added = std::make_shared<RenderPass>();
-   added->extended = info.pNext != nullptr || info.flags != 0;
+   const auto* next = static_cast<const VkBaseInStructure*>(info.pNext);
+   if (next && next->sType == VK_STRUCTURE_TYPE_RENDER_PASS_INPUT_ATTACHMENT_ASPECT_CREATE_INFO)
+   {
+      const auto& aspects = *reinterpret_cast<const VkRenderPassInputAttachmentAspectCreateInfo*>(next);
+      added->input_aspects.assign(aspects.pAspectReferences, aspects.pAspectReferences + aspects.aspectReferenceCount);
+      next = next->pNext;
+   }
+   added->extended = next || info.flags != 0;
    added->attachments.assign(info.pAttachments, info.pAttachments + info.attachmentCount);
    added->dependencies.assign(info.pDependencies, info.pDependencies + info.dependencyCount);
    for (uint32_t i = 0; i < info.subpassCount; i++)
@@ -782,6 +809,7 @@ void AddRenderPass(Objects& objects, VkRenderPass render_pass, const VkRenderPas
    std::vector<VkSubpassDependency> dependencies;
    std::vector<VkSubpassDescription> subpasses;
    std::vector<std::vector<VkAttachmentReference>> references; // Moving the inner ones keeps their pointers
+   std::vector<VkInputAttachmentAspectReference> input_aspects;
    bool extended = info.pNext != nullptr || info.flags != 0 || info.correlatedViewMaskCount > 0;
    for (const VkAttachmentDescription2& attachment : std::span(info.pAttachments, info.attachmentCount))
    {
@@ -808,6 +836,12 @@ void AddRenderPass(Objects& objects, VkRenderPass render_pass, const VkRenderPas
    };
    for (const VkSubpassDescription2& subpass : std::span(info.pSubpasses, info.subpassCount))
    {
+      for (uint32_t i = 0; i < subpass.inputAttachmentCount; i++)
+      {
+         const VkAttachmentReference2& input = subpass.pInputAttachments[i];
+         if (input.attachment < info.attachmentCount && input.aspectMask != 0 && input.aspectMask != Utils::Format::Vulkan::GetAspects(info.pAttachments[input.attachment].format))
+            input_aspects.push_back({uint32_t(subpasses.size()), i, input.aspectMask});
+      }
       extended |= subpass.pNext != nullptr || subpass.viewMask != 0;
       subpasses.push_back({
          .flags = subpass.flags,
@@ -822,9 +856,13 @@ void AddRenderPass(Objects& objects, VkRenderPass render_pass, const VkRenderPas
          .pPreserveAttachments = subpass.pPreserveAttachments,
       });
    }
+   const VkRenderPassInputAttachmentAspectCreateInfo aspects = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_INPUT_ATTACHMENT_ASPECT_CREATE_INFO,
+      .aspectReferenceCount = uint32_t(input_aspects.size()),
+      .pAspectReferences = input_aspects.data()};
    const VkRenderPassCreateInfo converted = {
       .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-      .pNext = extended ? &info : nullptr, // Only tested
+      .pNext = extended ? static_cast<const void*>(&info) : input_aspects.empty() ? nullptr
+                                                                                  : &aspects, // `info` is only tested
       .attachmentCount = uint32_t(attachments.size()),
       .pAttachments = attachments.data(),
       .subpassCount = uint32_t(subpasses.size()),
@@ -999,7 +1037,15 @@ void AddPipeline(Objects& objects, VkPipeline pipeline, const VkGraphicsPipeline
             added->scissors.assign(state->pScissors, state->pScissors + state->scissorCount);
       }
    }
-   if (rasterizes && fragment && info.pDepthStencilState)
+   const std::shared_ptr<const RenderPass> render_pass = objects.render_passes.Find(info.renderPass);
+   UsedOutputs used = GetRenderingOutputs(info);
+   if (render_pass && info.subpass < render_pass->subpasses.size())
+   {
+      const RenderPass::Subpass& subpass = render_pass->subpasses[info.subpass];
+      used.depth_stencil = subpass.depth && subpass.depth->attachment != VK_ATTACHMENT_UNUSED;
+      used.colors = std::ranges::any_of(subpass.colors, [](const VkAttachmentReference& color) { return color.attachment != VK_ATTACHMENT_UNUSED; });
+   }
+   if (rasterizes && fragment && used.depth_stencil && info.pDepthStencilState)
    {
       added->state.depth_stencil = *info.pDepthStencilState;
       added->state.depth_stencil.pNext = nullptr;
@@ -1009,9 +1055,11 @@ void AddPipeline(Objects& objects, VkPipeline pipeline, const VkGraphicsPipeline
       added->alpha_to_coverage = info.pMultisampleState->alphaToCoverageEnable;
       added->multisample = info.pMultisampleState->rasterizationSamples > VK_SAMPLE_COUNT_1_BIT;
    }
-   if (const VkPipelineColorBlendStateCreateInfo* state = rasterizes && output ? info.pColorBlendState : nullptr)
+   if (const VkPipelineColorBlendStateCreateInfo* state = rasterizes && output && used.colors ? info.pColorBlendState : nullptr)
    {
-      for (uint32_t i = 0; state->pAttachments && i < state->attachmentCount; i++)
+      // The pointer is ignored with all of it dynamic
+      const bool has_targets = !is_dynamic(VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT) || !is_dynamic(VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT) || !is_dynamic(VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT);
+      for (uint32_t i = 0; has_targets && state->pAttachments && i < state->attachmentCount; i++)
       {
          const VkPipelineColorBlendAttachmentState& target = state->pAttachments[i];
          added->blend.targets.push_back(target);
@@ -1035,7 +1083,7 @@ void AddPipeline(Objects& objects, VkPipeline pipeline, const VkGraphicsPipeline
    }
    added->hash = hasher.Get();
    // Its draws are where Luma may need to leave the pass
-   if (const std::shared_ptr<const RenderPass> render_pass = objects.restores && added->has_callback ? objects.render_passes.Find(info.renderPass) : nullptr)
+   if (objects.restores && added->has_callback && render_pass)
    {
       std::scoped_lock lock(objects.event_passes_mutex);
       objects.event_passes.insert(render_pass->compatibility);

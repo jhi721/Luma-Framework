@@ -20,8 +20,10 @@
 #include "Resources/ResourceTagPolicy.hpp"
 #include "Resources/ResourcePool.hpp"
 #include "Resources/TextureLoader.hpp"
+#include "Resources/Vulkan/VulkanCBufferReadback.hpp"
 #include "Resources/Vulkan/VulkanHeapTail.hpp"
 #include "Resources/Vulkan/VulkanResourceAllocator.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "Shaders/Vulkan/VulkanShaderObjects.hpp"
@@ -1193,6 +1195,47 @@ bool ReadBoundCBuffer(VkCommandBuffer command_buffer, ShaderStage stage, uint32_
       return false;
    std::ranges::copy_n(bytes.begin(), std::ptrdiff_t(destination.size()), destination.begin());
    return true;
+}
+
+Image FindDxvkImage(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t shader, uint32_t slot)
+{
+   const Shaders::DxvkBindings::Shader* const found = Shaders::DxvkBindings::Find(shader);
+   if (!found)
+      return {};
+   const auto it = std::ranges::find_if(found->layout.resources, [&](const auto& resource) { return resource.type == 't' && resource.slot == slot; });
+   return it != found->layout.resources.end() ? FindBoundImage(command_buffer, stage, it->set, it->binding) : Image();
+}
+
+bool ReadDxvkConstants(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t shader, std::span<const uint32_t> registers, std::span<std::array<float, 4>> values)
+{
+   using Constants = Shaders::DxvkBindings::Layout::Constants;
+   const Shaders::DxvkBindings::Shader* const found = Shaders::DxvkBindings::Find(shader);
+   if (!found || registers.empty() || registers.size() != values.size())
+      return false;
+   const Shaders::DxvkBindings::Layout& layout = found->layout;
+   const bool unnamed = layout.unnamed_constants && layout.unnamed_constants->count == registers.size();
+   std::optional<Shaders::DxvkBindings::Layout::Place> place;
+   std::vector<size_t> offsets;
+   for (size_t i = 0; i < registers.size(); i++)
+   {
+      const auto it = std::ranges::find_if(layout.constants, [&](const Constants& range) { return registers[i] >= range.first && registers[i] - range.first < range.count; });
+      const bool named = it != layout.constants.end();
+      if (!named && !unnamed)
+         return false;
+      const Constants& range = named ? *it : *layout.unnamed_constants;
+      if (place && *place != range.place)
+         return false;
+      place = range.place;
+      offsets.push_back(range.offset + (named ? registers[i] - range.first : i) * sizeof(values[i]));
+   }
+   // Once for them all, so that they are of one frame
+   const auto [first, last] = std::ranges::minmax(offsets);
+   std::vector<std::byte> bytes(last - first + sizeof(values[0]));
+   const bool read = place->in_memory ? CBufferReadback::Vulkan::ReadPushedBytes(command_buffer, stage, place->address_offset, first, bytes)
+                                      : CBufferReadback::Vulkan::ReadBytes(command_buffer, stage, place->set, place->binding, first, bytes);
+   for (size_t i = 0; read && i < values.size(); i++)
+      std::memcpy(values[i].data(), bytes.data() + offsets[i] - first, sizeof(values[i]));
+   return read;
 }
 
 std::span<const std::byte> GetPushConstants(VkCommandBuffer command_buffer)

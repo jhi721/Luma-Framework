@@ -13,7 +13,9 @@ namespace Log {
 namespace {
 std::mutex mutex;
 std::FILE* file = nullptr;
+std::filesystem::path file_path;
 std::vector<std::string> pending_lines;
+bool keeps_lines = true; // Until the file is opened, or can't be
 
 constexpr std::string_view LevelName(Level level)
 {
@@ -33,15 +35,33 @@ void Open(const std::filesystem::path& path)
    std::scoped_lock lock(mutex);
    if (file)
       return;
-   // Not inherited (N): the updaters NGX starts outlive the game, and would keep the next one from opening its log
-   file = _wfsopen(path.c_str(), L"wN", _SH_DENYWR);
+   constexpr int MAX_PROCESSES = 4;
+   for (int process = 1; !file && process <= MAX_PROCESSES; process++)
+   {
+      file_path = path;
+      if (process > 1)
+         file_path.replace_filename(std::format(L"{}.{}{}", path.stem().wstring(), process, path.extension().wstring()));
+      // Not inherited (N): the updaters NGX starts outlive the game, and would keep the next one from opening its log
+      file = _wfsopen(file_path.c_str(), L"wN", _SH_DENYWR);
+   }
+   keeps_lines = false;
    if (!file)
+   {
+      file_path.clear();
+      pending_lines = {};
       return;
+   }
    for (const std::string& line : pending_lines)
       std::fputs(line.c_str(), file);
    pending_lines.clear();
    pending_lines.shrink_to_fit();
    std::fflush(file);
+}
+
+std::filesystem::path GetPath()
+{
+   std::scoped_lock lock(mutex);
+   return file_path;
 }
 
 void Close()
@@ -51,6 +71,7 @@ void Close()
    {
       std::fclose(file);
       file = nullptr;
+      file_path.clear();
    }
 }
 
@@ -71,7 +92,8 @@ void Write(Level level, std::string_view message)
    std::scoped_lock lock(mutex);
    if (!file)
    {
-      pending_lines.push_back(line);
+      if (keeps_lines)
+         pending_lines.push_back(line);
       return;
    }
    std::fputs(line.c_str(), file);

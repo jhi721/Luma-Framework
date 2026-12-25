@@ -31,6 +31,9 @@ bool ReadBytes(VkCommandBuffer command_buffer, VkBuffer buffer, VkDeviceSize byt
 // there next: read one call a frame of a pipeline.
 bool ReadBytes(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t set, uint32_t binding, VkDeviceSize byte_offset, std::span<std::byte> out);
 
+// The same of the buffer whose address the game pushed at `push_offset`
+bool ReadPushedBytes(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t push_offset, VkDeviceSize byte_offset, std::span<std::byte> out);
+
 template <typename T, typename... Args>
 std::optional<T> Read(Args... args)
 {

@@ -3234,6 +3234,7 @@ public:
    bool refuses = false; // The driver refuses each frame's submit, and one of its first command buffer, before the app does it again
    int allocations = -1; // Those a present gets, the others are refused. All with -1.
    VkCommandBuffer kept = VK_NULL_HANDLE; // Submitted before every frame
+   VkCommandBuffer kept_end = VK_NULL_HANDLE; // Right after it: goes on with its dynamic rendering, and has an image it hasn't
 
    LiveApp(const Swapchain& swapchain, VkDescriptorSetLayout set_layout)
        : swapchain(swapchain), target(CreateImage(COLOR)), depth(CreateImage(DEPTH, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | TRANSFER)),
@@ -3333,11 +3334,27 @@ public:
    }
 
    // One the app submits again and again, which adds a step too
-   void Keep()
+   void Keep(bool in_halves = false)
    {
       kept = AllocateCommands(pool);
       const VkCommandBufferBeginInfo info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT};
       Check(vkBeginCommandBuffer(kept, &info), "vkBeginCommandBuffer");
+      if (in_halves)
+      {
+         kept_end = AllocateCommands(pool);
+         Check(vkBeginCommandBuffer(kept_end, &info), "vkBeginCommandBuffer");
+         for (const Image* const image : {&target, &depth})
+            Transition(kept, image->image, LAYOUT, LAYOUT, GetAspects(image->format));
+         BeginRendering(kept, VK_RENDERING_SUSPENDING_BIT);
+         vkCmdEndRendering(kept);
+         BeginRendering(kept_end, VK_RENDERING_RESUMING_BIT);
+         Draws(kept_end);
+         vkCmdEndRendering(kept_end);
+         Barrier(kept_end);
+         Transition(kept_end, packed.image, LAYOUT, LAYOUT);
+         End(kept);
+         return End(kept_end);
+      }
       Touch(kept);
       DrawPass(kept, VK_NULL_HANDLE);
       Barrier(kept);
@@ -3347,8 +3364,9 @@ public:
    void DropKept()
    {
       Flush();
-      vkFreeCommandBuffers(device, pool, 1, &kept);
-      kept = VK_NULL_HANDLE;
+      for (VkCommandBuffer* const commands : {&kept, &kept_end})
+         vkFreeCommandBuffers(device, pool, 1, commands);
+      kept = kept_end = VK_NULL_HANDLE;
    }
 
    // All the frames since the last call, and what the images have now
@@ -3435,21 +3453,27 @@ private:
       Draw(commands, top, {{0.f, STEP, 0.f, 1.f}}, 0.5f);
    }
 
+   void BeginRendering(VkCommandBuffer commands, VkRenderingFlags flags = 0) const
+   {
+      VkRenderingAttachmentInfo color = GetAttachment(target);
+      const VkRenderingAttachmentInfo depth_attachment = GetAttachment(depth);
+      color.resolveImageView = flags ? VK_NULL_HANDLE : packed.view; // It means nothing without a resolve mode
+      color.resolveImageLayout = LAYOUT;
+      const VkRenderingInfo info = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = flags,
+         .renderArea = {{0, 0}, SIZE},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &color,
+         .pDepthAttachment = &depth_attachment};
+      vkCmdBeginRendering(commands, &info);
+   }
+
    void DrawPass(VkCommandBuffer commands, VkCommandBuffer secondary)
    {
       if (modern)
       {
-         VkRenderingAttachmentInfo color = GetAttachment(target);
-         const VkRenderingAttachmentInfo depth_attachment = GetAttachment(depth);
-         color.resolveImageView = packed.view; // It means nothing without a resolve mode
-         color.resolveImageLayout = LAYOUT;
-         const VkRenderingInfo info = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-            .renderArea = {{0, 0}, SIZE},
-            .layerCount = 1,
-            .colorAttachmentCount = 1,
-            .pColorAttachments = &color,
-            .pDepthAttachment = &depth_attachment};
-         vkCmdBeginRendering(commands, &info);
+         BeginRendering(commands);
          Draws(commands);
          return vkCmdEndRendering(commands);
       }
@@ -3537,6 +3561,8 @@ private:
       std::vector<VkCommandBuffer> commands = {slot.commands, slot.present};
       if (kept != VK_NULL_HANDLE)
       {
+         if (kept_end != VK_NULL_HANDLE)
+            commands.insert(commands.begin(), kept_end);
          commands.insert(commands.begin(), kept);
          total += STEP;
          total_top += STEP;
@@ -3565,7 +3591,7 @@ private:
       {
          static const auto refuse = FindRefusal<void(int)>("RefuseSubmits");
          // The contents of all of them end where they were, those of the first alone would not
-         const VkSubmitInfo first = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = commands.data()};
+         const VkSubmitInfo first = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = kept_end != VK_NULL_HANDLE ? 2u : 1u, .pCommandBuffers = commands.data()};
          for (const auto& [submit, fence] : {std::pair(info, slot.done), std::pair(first, VkFence(VK_NULL_HANDLE))})
          {
             refuse(1);
@@ -3805,7 +3831,7 @@ void TestLive(const LiveModule& module, LiveApp& app)
    app.Restart();
    module.rules(LiveRules::Size);
    app.Frames(1);
-   app.Keep();
+   app.Keep(modern);
    const uint32_t copies = module.Count().copies;
    app.Frames(FOLLOWED_WITHIN);
    app.ExpectFrames("a command buffer kept from the middle of a change");

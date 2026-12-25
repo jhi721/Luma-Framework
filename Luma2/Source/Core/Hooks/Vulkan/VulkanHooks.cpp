@@ -353,7 +353,7 @@ VkResult VKAPI_CALL DetourGetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice p
 }
 
 // With VK_KHR_swapchain_mutable_format, DXVK writes its swapchain through sRGB views: linear values in an upgraded image. Without, it passes on
-// what the game wrote. What frame generation can't run with is hidden too.
+// what the game wrote. What frame generation can't run with is hidden too, and BindsDxvkThroughSets's.
 VkResult VKAPI_CALL DetourEnumerateDeviceExtensionProperties(VkPhysicalDevice physical_device, const char* layer, uint32_t* count, VkExtensionProperties* properties)
 {
    const std::shared_ptr<InstanceDispatch> dispatch = Vulkan::FindInstance(physical_device);
@@ -365,6 +365,15 @@ VkResult VKAPI_CALL DetourEnumerateDeviceExtensionProperties(VkPhysicalDevice ph
    std::vector<std::string_view> hidden = Effects::FG::Vulkan::GetHiddenExtensions(physical_device, *dispatch);
    if (Display::Swapchain::UpgradesBuffer())
       hidden.push_back(VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME);
+   const bool sets = Vulkan::BindsDxvkThroughSets();
+   if (sets)
+      hidden.insert(hidden.end(), {VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME});
+   if (static std::atomic<bool> told = false; !told.exchange(true))
+   {
+      const char* const reason = sets ? "the mod runs code at the game's draws" : "the mod runs no code at the game's draws";
+      Log::Info("Vulkan: DXVK binds {} ({})", sets ? "through descriptor sets, its descriptor heaps and buffers are off" : "as it chooses",
+         Vulkan::GetRequirementOptions().dxvk_sets ? "the mod's choice" : reason);
+   }
    if (hidden.empty())
       return next(physical_device, layer, count, properties);
    uint32_t found_count = 0;
@@ -752,7 +761,7 @@ VkResult VKAPI_CALL DetourQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR*
       modified.pWaitSemaphores = &semaphore;
    }
    VkPresentIdKHR ids;
-   Effects::LowLatency::Vulkan::AddPresentId(dispatch->device, modified, ids);
+   Effects::LowLatency::Vulkan::AddPresentId(*dispatch, modified, ids);
    const VkResult result = present(&modified);
    if (result == VK_ERROR_DEVICE_LOST)
       Validation::Vulkan::ReportDeviceLost(*dispatch, "vkQueuePresentKHR");

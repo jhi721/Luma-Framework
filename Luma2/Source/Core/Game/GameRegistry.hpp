@@ -33,6 +33,7 @@ Hooks::D3D12::Functions GetRequestedD3D12Functions();
 Hooks::DXGI::Functions GetRequestedDXGIFunctions();
 Hooks::D3D11::Functions GetRequestedFunctions();
 Hooks::Vulkan::Functions GetRequestedVulkanFunctions();
+Hooks::Vulkan::Functions GetVulkanEventFunctions();
 void LogDeclarations();
 // Forgets the info, events and options (tests)
 void Reset();

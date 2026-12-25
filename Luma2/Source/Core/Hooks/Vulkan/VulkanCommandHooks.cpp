@@ -135,16 +135,21 @@ void RunGenerated(const Context& context, VkCommandBuffer command_buffer, VkPipe
       BindPipeline(context, command_buffer, bind_point, *pipeline);
 }
 
-// Rays run none of the replaced shaders, and may read the push data that Luma's have. The passes of a callback undid what they read, heaps and offsets of descriptor
-// buffers.
-template <typename Run>
-void RunRays(const Context& context, VkCommandBuffer command_buffer, Run&& run)
+// What the passes of a callback undid, for a command that reads it without being a draw or a dispatch
+void RestoreClobbered(const Context& context, VkCommandBuffer command_buffer)
 {
    if (Vk::CommandBuffer* recorded = context.followed ? Vk::FindCommandBuffer(*context.dispatch, command_buffer) : nullptr)
    {
       Scope::Guard scope;
       Vk::RestoreClobbered(*context.dispatch, *recorded);
    }
+}
+
+// Rays run none of the replaced shaders, and may read the push data that Luma's have. They also read heaps and offsets of descriptor buffers.
+template <typename Run>
+void RunRays(const Context& context, VkCommandBuffer command_buffer, Run&& run)
+{
+   RestoreClobbered(context, command_buffer);
    const std::optional<Variants::LumaBinding> luma = context.from_game ? Variants::RestorePushData(*context.dispatch, command_buffer) : std::nullopt;
    run();
    if (luma)
@@ -451,6 +456,7 @@ void VKAPI_CALL DetourCmdBindPipeline(VkCommandBuffer command_buffer, VkPipeline
 void VKAPI_CALL DetourCmdPreprocessGeneratedCommandsEXT(VkCommandBuffer command_buffer, const VkGeneratedCommandsInfoEXT* info, VkCommandBuffer state)
 {
    LUMA_CONTEXT(command_buffer)
+   RestoreClobbered(context, state);
    RunGenerated(context, state, GetBindPoint(info->shaderStages), GetPipeline(*info), [&] { context->functions.CmdPreprocessGeneratedCommandsEXT(command_buffer, info, state); });
 }
 
@@ -636,6 +642,8 @@ void VKAPI_CALL DetourCmdBeginRendering(VkCommandBuffer command_buffer, const Vk
       return context->functions.CmdBeginRendering(command_buffer, info);
    Live::Call live(context.dispatch, context.followed, command_buffer);
    live.BeginRendering(info);
+   if (info->flags & VK_RENDERING_RESUMING_BIT)
+      LUMA_FOLLOW(Vk::OnResumeRendering(*context.dispatch, command_buffer))
    LUMA_EVENT(CmdBeginRendering, command_buffer, info)
    VkRenderingInfo scaled = *info;
    if (context.followed)

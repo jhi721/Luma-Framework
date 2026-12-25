@@ -354,6 +354,8 @@ struct Call
 void AddCommandPool(Objects& objects, VkCommandPool pool, const VkCommandPoolCreateInfo& info);
 void AddCommandBuffers(Objects& objects, const VkCommandBufferAllocateInfo& info, const VkCommandBuffer* command_buffers);
 void RemoveCommandBuffers(Objects& objects, std::span<const VkCommandBuffer> command_buffers);
+// All of them, with the device
+void RemoveCommandBuffers(Objects& objects);
 void RemovePoolCommandBuffers(Objects& objects, VkCommandPool pool);
 // Null for one allocated before Luma's hooks. Valid while the game records it.
 CommandBuffer* FindCommandBuffer(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer);
@@ -394,6 +396,8 @@ void OnPushData(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, 
 void OnBindHeap(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, bool samplers, const VkBindHeapInfoEXT& info);
 void OnBeginRenderPass(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkRenderPassBeginInfo& info, VkSubpassContents contents);
 void OnNextSubpass(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkSubpassContents contents);
+// Before one that resumes a rendering, which another command buffer may have suspended
+void OnResumeRendering(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer);
 void OnBeginRendering(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkRenderingInfo& info);
 // A render pass's or dynamic rendering's
 void OnEndPass(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer);

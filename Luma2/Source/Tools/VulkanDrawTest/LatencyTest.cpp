@@ -1,6 +1,7 @@
 // Luma's low latency on Vulkan: who lowers the latency of an app that only clears and presents, by gpu, setting, swapchain and Reflex of its own.
-// PresentLayer.cpp tells which IDs the presents and the markers have when they reach the driver: Reflex finds a frame's present by them.
-// Usage: LatencyTest.exe nvidia|amd latency|latencygame <the module's vulkan-1.dll>. In "latencygame" the app has its own Reflex, NVIDIA only.
+// PresentLayer.cpp tells which IDs the presents and the markers have when they reach the driver.
+// Usage: LatencyTest.exe nvidia|amd latency|latencygame|latencyids <the module's vulkan-1.dll>. In "latencygame" the app has its own Reflex, in "latencyids" it starts
+// late with present IDs of its own. NVIDIA only, both.
 // Exit code: the failures.
 
 #include <cstdio>
@@ -23,10 +24,11 @@ VK_LATENCY_FUNCTIONS(DECLARE)
 int main(int argc, char** argv)
 {
    if (argc < 4)
-      Fail("usage: nvidia|amd latency|latencygame <the module's vulkan-1.dll>", argc);
+      Fail("usage: nvidia|amd latency|latencygame|latencyids <the module's vulkan-1.dll>", argc);
    const bool amd = strcmp(argv[1], "amd") == 0;
    const bool has_reflex = strcmp(argv[2], "latencygame") == 0;
-   if (amd && has_reflex)
+   const bool has_own_ids = strcmp(argv[2], "latencyids") == 0;
+   if (amd && (has_reflex || has_own_ids))
       Fail("only NVIDIA has Reflex", 0);
    SetEnvironmentVariableA("LUMA_TEST_LATENCY", "1"); // The module's option
    const HMODULE luma = LoadLibraryA(argv[3]);
@@ -35,7 +37,8 @@ int main(int argc, char** argv)
    // The name of Luma's current activity, the setting (Effects::LowLatency::Mode) and whether its pacer replaces Reflex
    const auto get_activity = reinterpret_cast<const char* (*)()>(GetProcAddress(luma, "LumaLatencyActivity"));
    const auto set_mode = reinterpret_cast<void (*)(int, bool)>(GetProcAddress(luma, "LumaLatencySet"));
-   if (!get_activity || !set_mode)
+   const auto get_latency = reinterpret_cast<double (*)()>(GetProcAddress(luma, "LumaLatencyMs")); // The driver's, by its reports of the last frames
+   if (!get_activity || !set_mode || !get_latency)
       Fail("the module isn't this test's", 0);
 
    CreateInstance("Luma latency test", VK_API_VERSION_1_2, &OnMessage, {"VK_LAYER_LUMA_present", VALIDATION_LAYER});
@@ -51,10 +54,12 @@ int main(int argc, char** argv)
    VkPhysicalDeviceVulkan12Features features12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &present_id, .timelineSemaphore = VK_TRUE};
    const char* const device_extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PRESENT_ID_EXTENSION_NAME, VK_NV_LOW_LATENCY_2_EXTENSION_NAME};
    CreateDevice({.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-      .pNext = has_reflex ? &features12 : nullptr,
+      .pNext = has_reflex ? static_cast<const void*>(&features12) : has_own_ids ? &present_id
+                                                                                : nullptr,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &queue_info,
-      .enabledExtensionCount = has_reflex ? 3u : 1u,
+      .enabledExtensionCount = has_reflex ? 3u : has_own_ids ? 2u
+                                                             : 1u,
       .ppEnabledExtensionNames = device_extensions});
    if (has_reflex)
    {
@@ -88,7 +93,7 @@ int main(int argc, char** argv)
    };
    create_swapchain(160, 90);
 
-   uint64_t frame_id = 0;
+   uint64_t frame_id = 0, first_id = has_own_ids ? UINT64_MAX : 0; // The app's IDs start after it
    const auto present = [&](int count) {
       for (int i = 0; i < count; i++)
       {
@@ -109,8 +114,9 @@ int main(int argc, char** argv)
          ClearForPresent(frame.commands, swapchain.images[image]);
          End(frame.commands);
          Submit(queue, frame.commands, frame.acquired, swapchain.rendered[image], frame.done);
-         const VkPresentIdKHR ids = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &frame_id};
-         Present(queue, swapchain.handle, image, swapchain.rendered[image], has_reflex ? &ids : nullptr);
+         const uint64_t id = frame_id - first_id;
+         const VkPresentIdKHR ids = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &id};
+         Present(queue, swapchain.handle, image, swapchain.rendered[image], has_reflex || (has_own_ids && frame_id > first_id) ? &ids : nullptr);
       }
    };
    const auto expect = [&](const std::string& what, const std::string& wanted) {
@@ -138,6 +144,29 @@ int main(int argc, char** argv)
                                                         : "Reflex";
    set_mode(1, false);
    present(10);
+   if (has_own_ids)
+   {
+      // Reflex finds the frames without IDs, and the app's count up from 1 whenever they start
+      present(120);
+      for (const bool started : {false, true})
+      {
+         const std::string what = started ? "with the app's IDs" : "before the app's IDs";
+         expect(what, running);
+         LayerCounts before, after;
+         get_counts(&before);
+         constexpr uint32_t COUNT = 60;
+         present(COUNT);
+         get_counts(&after);
+         const uint32_t identified = after.identified_presents - before.identified_presents, markers = after.markers - before.markers;
+         Report(identified == (started ? COUNT : 0) && markers == COUNT * 6 && (!started || after.present_id == COUNT), what + ", those that reach the driver",
+            std::to_string(identified) + " of " + std::to_string(COUNT) + " presents have one, the last is " + std::to_string(after.present_id) + ", " + std::to_string(markers) + " markers");
+         // Presents taken for frames of long ago would have hundreds
+         Report(get_latency() > 0.0 && get_latency() < 100.0, what + ", the driver tells the frames' latency", std::to_string(get_latency()) + " ms");
+         first_id = frame_id;
+      }
+      DestroyDevice(swapchain.handle);
+      EndApp();
+   }
    if (!has_reflex)
       expect("the first presents", amd ? pacer : "Detecting");
    present(80);

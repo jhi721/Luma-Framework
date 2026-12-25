@@ -36,8 +36,6 @@ void VulkanReflex::SetTarget(const Hooks::Vulkan::DeviceDispatch* new_dispatch, 
    sleep_value = 0;
    mode = Mode::Off;
    slept = false;
-   id_offset = 0;
-   last_game_id = 0;
    marked_frame_id = 0;
    if (!dispatch)
       return;
@@ -49,15 +47,9 @@ void VulkanReflex::SetTarget(const Hooks::Vulkan::DeviceDispatch* new_dispatch, 
       semaphore = VK_NULL_HANDLE;
 }
 
-std::optional<uint64_t> VulkanReflex::GetPresentId(uint64_t game_id)
+uint64_t VulkanReflex::TakePresentId()
 {
-   const uint64_t frame_id = std::exchange(marked_frame_id, 0);
-   if (game_id != 0)
-      last_game_id = game_id;
-   // The game's have to keep counting up: none of Luma's in between
-   if (last_game_id != 0 || frame_id == 0)
-      return std::nullopt;
-   return frame_id;
+   return std::exchange(marked_frame_id, 0);
 }
 
 std::optional<ReflexSleepStatus> VulkanReflex::GetSleepStatus()
@@ -107,8 +99,6 @@ void VulkanReflex::Mark(ReflexMarker marker, uint64_t frame_id)
 {
    if (marker == ReflexMarker::SimulationStart)
    {
-      // The game's next present is expected to count up by one
-      id_offset = last_game_id != 0 ? frame_id - (last_game_id + 1) : 0;
       marked_frame_id = frame_id;
       last_frame_id = frame_id;
    }
@@ -118,7 +108,7 @@ void VulkanReflex::Mark(ReflexMarker marker, uint64_t frame_id)
       return;
    const VkSetLatencyMarkerInfoNV info = {
       .sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV,
-      .presentID = frame_id - id_offset,
+      .presentID = frame_id,
       .marker = VkLatencyMarkerNV(marker), // The same values
    };
    dispatch->functions.SetLatencyMarkerNV(dispatch->device, swapchain, &info);
@@ -139,7 +129,8 @@ std::vector<ReflexFrameReport> VulkanReflex::GetReports()
    for (uint32_t i = 0; i < info.timingCount && i < timings.size(); i++)
    {
       const VkLatencyTimingsFrameReportNV& frame = timings[i];
-      const uint64_t frame_id = frame.presentID + id_offset;
+      // The driver tells the low 32 bits
+      const uint64_t frame_id = last_frame_id - uint32_t(last_frame_id - frame.presentID);
       // Only Luma's own: another owner is found by its calls
       if (frame.presentID == 0 || frame_id <= ReflexSession::FIRST_FRAME_ID || frame_id > last_frame_id)
          continue;

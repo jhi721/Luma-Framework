@@ -1,4 +1,4 @@
-"""Runs DxvkCaptureTest.exe with Luma and checks what the dev MCP says about the frames DXVK makes of it, with each way it has to bind descriptors.
+"""Runs DxvkCaptureTest.exe with the module of VulkanDrawTest and checks what the dev MCP says about the frames DXVK makes of it, with each way it has to bind descriptors.
 
 Usage: DxvkCheck.py <luma_mcp.py> <build folder> nvidia|amd heap|buffer|sets, with DXVK set to the folder of its release
 """
@@ -7,7 +7,9 @@ import os
 import sys
 import time
 
-from Harness import check, check_dxvk_log, details_of, encoded, expect, fails, finish, get_dxvk_environment, list_calls, make_run_folder, read, read_log, replace, running, set_output, shown, texels, wait_for_pipelines
+from Harness import check, check_dxvk_log, details_of, encoded, expect, fails, finish, get_binding_model, get_dxvk_environment, list_calls, make_run_folder, read, read_log, replace, running, set_output, shown, skip, texels, wait_for_pipelines, wait_for_shaders
+from RunTools import copy_resources, lacks_changes
+import Harness
 
 BRIDGE, BUILD, GPU, MODE = sys.argv[1:5]
 OPTIONS = {
@@ -15,16 +17,24 @@ OPTIONS = {
     "buffer": "dxvk.enableDescriptorHeap=False;dxvk.enableDescriptorBuffer=True",
     "sets": "dxvk.enableDescriptorHeap=False;dxvk.enableDescriptorBuffer=False",
 }
+# DOOM 2016's module has draw callbacks, with which DXVK only gets sets
+MODULE, LUMA = (os.path.join(BUILD, "Luma2", *folder, "vulkan-1.dll") for folder in (("module-Development",), ()))
+if lacks_changes(MODULE, LUMA):
+    skip("all of it, there's no Development build of VulkanDrawTest with the changes of DOOM 2016's")
+    finish()
 UPGRADE_FORMATS = "R11G11B10_FLOAT"
-FILES = [os.path.join(BUILD, "DxvkCaptureTest.exe"), os.path.join(BUILD, "Luma2", "vulkan-1.dll"), *(os.path.join(os.environ["DXVK"], "x64", name) for name in ("d3d11.dll", "dxgi.dll"))]
+FILES = [os.path.join(BUILD, "DxvkCaptureTest.exe"), MODULE, *(os.path.join(os.environ["DXVK"], "x64", name) for name in ("d3d11.dll", "dxgi.dll"))]
 FOLDER = make_run_folder(os.path.join(BUILD, f"{GPU}-{MODE}"), FILES, OPTIONS[MODE] + UPGRADE_FORMATS)
 
-LUMA_FILL = """#include "Includes/Common.hlsl"
+copy_resources("Shaders", FOLDER)
+Harness.REPLACEMENTS = os.path.join(FOLDER, "Luma", "Shaders")
+
+LUMA_FILL = """#include "Includes/Core/Common.hlsl"
 RWTexture2D<float4> output : register(u%d, space%d);
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) { output[id.xy] = float4(id.y, id.x, LumaSettings.DevSetting01, LumaData.RenderResolutionScale.y); }
 """
 
-LUMA_SCENE = """#include "Includes/Common.hlsl"
+LUMA_SCENE = """#include "Includes/Core/Common.hlsl"
 cbuffer Scene : register(b%d, space%d) { float4 color; float4 scale; }
 float4 main() : SV_Target0 { return float4(LumaSettings.DevSetting01, color.y, LumaSettings.SwapchainSize.x / 640.0, 1.0); }
 """
@@ -46,9 +56,10 @@ set_output(FOLDER, "SDR", f'[Luma.Resources]\nChains = 2\n[Development.Resources
 with contextlib.suppress(FileNotFoundError):
     os.remove(os.path.join(FOLDER, "Luma", "Cache", "Vulkan", "ShaderOutputs.bin"))
 
-with running([os.path.join(FOLDER, "DxvkCaptureTest.exe"), os.path.join(FOLDER, "vulkan-1.dll")], cwd=FOLDER, env=get_dxvk_environment(GPU, FOLDER, DXVK_CONFIG=OPTIONS[MODE])):
+with running([os.path.join(FOLDER, "DxvkCaptureTest.exe"), os.path.join(FOLDER, "vulkan-1.dll")], cwd=FOLDER, env=get_dxvk_environment(GPU, FOLDER, DXVK_CONFIG=OPTIONS[MODE], LUMA_TEST_READBACK="off", LUMA_TEST_UNPATCHED="1")):
     status = expect("status", "status")
     check("presenting", status.get("presenting"), status)
+    wait_for_shaders(FOLDER)
     check("Luma presents the frames", "the game presents by itself" not in read_log(FOLDER))
     wait_for_pipelines()
     # The final draw reads the scene's target, through a descriptor of this mode
@@ -146,7 +157,6 @@ with running([os.path.join(FOLDER, "DxvkCaptureTest.exe"), os.path.join(FOLDER, 
             details_of(f"the final draw, upgrades {on}", entries[1]["index"], srvs=now)
             read(f"the scene draw, upgrades {on}", [0.5, 0.25, 0.125], hash=scene["hash"], x=0)
             read(f"the final draw, upgrades {on}", [0.25, 0.125, 0.0625], tolerance=0.003, hash=final["hash"], x=0)
-dxvk_log = check_dxvk_log(FOLDER)
-model = {"heap": "Descriptor heap", "buffer": "Descriptor buffer"}.get(MODE)
-check("DXVK binds descriptors as asked", f"Binding model: {model}" in dxvk_log if model else "Binding model: Descriptor" not in dxvk_log)
+model = get_binding_model(check_dxvk_log(FOLDER))
+check("DXVK binds descriptors as asked", model == {"heap": "Descriptor heap", "buffer": "Descriptor buffer", "sets": "Legacy"}[MODE], model)
 finish()

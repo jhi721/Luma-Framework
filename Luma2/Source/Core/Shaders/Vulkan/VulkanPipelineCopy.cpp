@@ -8,7 +8,6 @@
 #include <utility>
 
 #include "Shaders/ShaderSpirv.hpp"
-#include "Tracking/Vulkan/VulkanObjects.hpp"
 #include "Utils/Vulkan/VulkanChain.hpp"
 
 namespace Luma {
@@ -432,14 +431,6 @@ bool SetModule(VkPipelineShaderStageCreateInfo& stage, VkShaderModule module, bo
    return true;
 }
 
-bool IsLibrary(const VkGraphicsPipelineCreateInfo& info)
-{
-   // Its flags are instead of the others
-   if (const auto* flags = FindInChain<VkPipelineCreateFlags2CreateInfoKHR>(info.pNext, VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR))
-      return (flags->flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
-   return (info.flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0;
-}
-
 std::span<const VkPipeline> GetLibraries(const VkGraphicsPipelineCreateInfo& info)
 {
    const auto* libraries = FindInChain<VkPipelineLibraryCreateInfoKHR>(info.pNext, VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR);
@@ -477,13 +468,8 @@ std::expected<std::unique_ptr<PipelineCopy>, std::string> CopyPipeline(const VkG
    graphics.pNext = copier.CopyChain(info.pNext);
    if (const auto* rendering = Extract<VkPipelineRenderingCreateInfo>(graphics.pNext, VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO))
       copy->rendering = *rendering;
-   if (info.renderPass == VK_NULL_HANDLE && has(FRAGMENT_OUTPUT))
-   {
-      const VkPipelineRenderingCreateInfo formats = copy->rendering.value_or(VkPipelineRenderingCreateInfo());
-      const auto is_used = [](VkFormat format) { return format != VK_FORMAT_UNDEFINED; };
-      used.depth_stencil = is_used(formats.depthAttachmentFormat) || is_used(formats.stencilAttachmentFormat);
-      used.colors = std::ranges::any_of(std::span(formats.pColorAttachmentFormats, formats.colorAttachmentCount), is_used);
-   }
+   if (info.renderPass == VK_NULL_HANDLE)
+      used.outputs = Tracking::Vulkan::GetRenderingOutputs(info);
 
    VkShaderStageFlags stages = 0;
    for (uint32_t i = 0; i < stage_count; i++)
@@ -529,9 +515,9 @@ std::expected<std::unique_ptr<PipelineCopy>, std::string> CopyPipeline(const VkG
          state->pSampleMask = copier.CopyStatic(VK_DYNAMIC_STATE_SAMPLE_MASK_EXT, state->pSampleMask, (std::max(uint32_t(state->rasterizationSamples), 1u) + 31) / 32);
          graphics.pMultisampleState = state;
       }
-      if (has(FRAGMENT_SHADER) && used.depth_stencil)
+      if (has(FRAGMENT_SHADER) && used.outputs.depth_stencil)
          graphics.pDepthStencilState = copier.CopyState(info.pDepthStencilState);
-      if (VkPipelineColorBlendStateCreateInfo* state = has(FRAGMENT_OUTPUT) && used.colors ? copier.CopyState(info.pColorBlendState) : nullptr)
+      if (VkPipelineColorBlendStateCreateInfo* state = has(FRAGMENT_OUTPUT) && used.outputs.colors ? copier.CopyState(info.pColorBlendState) : nullptr)
       {
          const bool dynamic_attachments = copier.IsDynamic(VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT) && copier.IsDynamic(VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT) &&
             copier.IsDynamic(VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT) && (!used.advanced_blending || copier.IsDynamic(VK_DYNAMIC_STATE_COLOR_BLEND_ADVANCED_EXT));

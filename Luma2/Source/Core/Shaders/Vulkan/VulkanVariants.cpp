@@ -1437,10 +1437,10 @@ void OnCreateRenderPass(const DeviceDispatch& dispatch, VkRenderPass render_pass
       return;
    std::vector<UsedState> subpasses;
    for (const auto& subpass : std::span(info.pSubpasses, info.subpassCount))
-      subpasses.push_back({
-         .depth_stencil = subpass.pDepthStencilAttachment && subpass.pDepthStencilAttachment->attachment != VK_ATTACHMENT_UNUSED,
-         .colors = std::ranges::any_of(std::span(subpass.pColorAttachments, subpass.colorAttachmentCount), [](const auto& color) { return color.attachment != VK_ATTACHMENT_UNUSED; }),
-      });
+      subpasses.push_back({.outputs = {
+                              .depth_stencil = subpass.pDepthStencilAttachment && subpass.pDepthStencilAttachment->attachment != VK_ATTACHMENT_UNUSED,
+                              .colors = std::ranges::any_of(std::span(subpass.pColorAttachments, subpass.colorAttachmentCount), [](const auto& color) { return color.attachment != VK_ATTACHMENT_UNUSED; }),
+                           }});
    std::scoped_lock lock(dispatch.variants->objects_mutex);
    AddShared(dispatch.variants->render_passes, ToId(render_pass), std::make_shared<const std::vector<UsedState>>(std::move(subpasses)));
 }

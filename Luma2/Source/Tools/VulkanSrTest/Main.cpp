@@ -371,6 +371,7 @@ void Luma::Game::Init()
       .resource_pool = {.idle_evict_frames = RELEASE_FRAMES},
       .sr = {.enable = true, .hdr = true, .inverted_depth = true, .luma_taa = !no_providers},
       .notifications = {.silent_asserts = true},
+      .vulkan = {.dxvk_sets = HasVariable("LUMA_TEST_DXVK_CHOICE") ? std::optional(false) : std::nullopt},
       .supported_apis = {Api::Vulkan},
    });
    if (no_providers || HasVariable("LUMA_TEST_GAME_DEVICE"))

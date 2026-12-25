@@ -179,24 +179,63 @@ void SetHandle(VkCommandBufferSubmitInfo& item, VkCommandBuffer command_buffer)
    item = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = command_buffer};
 }
 
+// How many of the command buffers a suspended dynamic rendering keeps together, from the first: all of them run or none, with nothing in between
+template <typename Item>
+size_t CountLinked(const Context& context, std::span<const Item> items)
+{
+   bool is_suspended = false;
+   for (size_t i = 0; i < items.size(); i++)
+   {
+      const Vk::CommandBuffer* const recorded = context.followed ? Vk::FindCommandBuffer(*context.dispatch, GetHandle(items[i])) : nullptr;
+      // One without a pass can be among them
+      if (recorded && recorded->state.pass_order != 0)
+         is_suspended = recorded->state.suspending;
+      if (!is_suspended)
+         return i + 1;
+   }
+   return items.size();
+}
+
+// Calls `edit` for each group of linked command buffers, with the list for those to run, and makes it the submit's
+template <typename Submit, typename Item, typename Edit>
+void EditCommandBuffers(const Context& context, Submit& submit, const Item* Submit::* list, uint32_t Submit::* size, Utils::Vulkan::Arena& arena, Edit&& edit)
+{
+   std::vector<Item> items;
+   std::vector<uint32_t> places; // Of the game's ones they go with
+   const std::span game(submit.*list, submit.*size);
+   for (size_t first = 0; first < game.size();)
+   {
+      const std::span<const Item> group = game.subspan(first, CountLinked<Item>(context, game.subspan(first)));
+      const size_t before = items.size();
+      const size_t added = edit(group, items);
+      places.insert(places.end(), added, uint32_t(first));
+      for (size_t i = before + added; i < items.size(); i++)
+         places.push_back(uint32_t(first + i - before - added));
+      first += group.size();
+   }
+   submit.pNext = Vk::Splits::FitChain(submit, places, arena);
+   submit.*list = arena.Copy(items.data(), items.size());
+   submit.*size = uint32_t(items.size());
+}
+
 // `list` and `size` are the members with the command buffers
 template <typename Submit, typename Item>
 VkResult HandleSubmit(const Context& context, VkResult(VKAPI_PTR* submit)(VkQueue, uint32_t, const Submit*, VkFence), VkQueue queue, uint32_t count, const Submit* submits,
    VkFence fence, const Item* Submit::* list, uint32_t Submit::* size)
 {
    // Without the command buffers that mustn't run. Their semaphores and the fence stay, the game waits for them.
+   Utils::Vulkan::Arena arena;
    std::vector<Submit> copies;
-   std::vector<std::vector<Item>> kept;
    if (context.from_game && Upgrades::HasRefused(*context.dispatch))
    {
       copies.assign(submits, submits + count);
-      kept.reserve(count);
       for (Submit& copy : copies)
       {
-         std::vector<Item>& items = kept.emplace_back(copy.*list, copy.*list + copy.*size);
-         std::erase_if(items, [&](const Item& item) { return Upgrades::IsRefused(*context.dispatch, GetHandle(item)); });
-         copy.*list = items.data();
-         copy.*size = uint32_t(items.size());
+         EditCommandBuffers(context, copy, list, size, arena, [&](std::span<const Item> group, std::vector<Item>& items) {
+            if (std::ranges::none_of(group, [&](const Item& item) { return Upgrades::IsRefused(*context.dispatch, GetHandle(item)); }))
+               items.append_range(group);
+            return size_t(0);
+         });
       }
       submits = copies.data();
    }
@@ -232,24 +271,26 @@ VkResult HandleSubmit(const Context& context, VkResult(VKAPI_PTR* submit)(VkQueu
    // Among them those that copy the contents of the images that were made again
    Live::Submit live(*context.dispatch, context.from_game, queue);
    std::vector<Submit> live_copies;
-   std::vector<std::vector<Item>> live_items;
    if (live.IsFollowing())
    {
       live_copies.assign(submits, submits + count);
-      live_items.reserve(count);
       for (Submit& copy : live_copies)
       {
-         std::vector<Item>& items = live_items.emplace_back();
-         for (const Item& item : std::span(copy.*list, copy.*size))
-         {
-            const auto [runs, before] = live.Add(GetHandle(item));
-            if (before != VK_NULL_HANDLE)
-               SetHandle(items.emplace_back(), before);
-            if (runs)
-               items.push_back(item);
-         }
-         copy.*list = items.data();
-         copy.*size = uint32_t(items.size());
+         EditCommandBuffers(context, copy, list, size, arena, [&](std::span<const Item> group, std::vector<Item>& items) {
+            const size_t first = items.size();
+            bool all_run = true;
+            for (const Item& item : group)
+            {
+               const auto [runs, before] = live.Add(GetHandle(item));
+               if (before != VK_NULL_HANDLE)
+                  SetHandle(items.emplace_back(), before);
+               all_run &= runs;
+            }
+            const size_t added = items.size() - first;
+            if (all_run)
+               items.append_range(group);
+            return added;
+         });
       }
       submits = live_copies.data();
    }
@@ -262,7 +303,6 @@ VkResult HandleSubmit(const Context& context, VkResult(VKAPI_PTR* submit)(VkQueu
       }
    }
    // After: they know the game's command buffers, whose parts all go with the images it began with
-   Utils::Vulkan::Arena arena;
    Vk::Splits::GetHandoff get_handoff;
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
    Effects::SR::Vulkan::SRBridge::Submission upscaled(*context.dispatch, queue, context.followed ? std::span<const VkCommandBuffer>(command_buffers) : std::span<const VkCommandBuffer>());

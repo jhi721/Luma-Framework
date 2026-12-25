@@ -210,6 +210,7 @@ struct DeviceCreation
 
    std::vector<std::string> extensions;
    UpscalerFeatures upscaler_features;
+   bool game_present_ids = false; // The game itself turned on the IDs of its presents
    bool low_latency = false; // VK_NV_low_latency2 with the features it needs
    bool present_scaling = false; // VK_EXT_swapchain_maintenance1 with its feature
    UpscalerFeatures supported_features; // Those the card has, on or not: FSR chooses its shaders by them

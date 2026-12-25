@@ -11,6 +11,7 @@
 
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 #include "Shaders/ShaderSpirv.hpp"
+#include "Tracking/Vulkan/VulkanObjects.hpp"
 #include "Utils/Vulkan/VulkanArena.hpp"
 
 namespace Luma {
@@ -50,16 +51,14 @@ uint32_t GetPushDataEnd(const VkPipelineShaderStageCreateInfo& stage, uint32_t c
 // The code's own: a push constant block, and what a mapping puts there of a constant buffer isn't in it
 uint32_t GetPushDataEnd(const Spirv::Module& code);
 
-bool IsLibrary(const VkGraphicsPipelineCreateInfo& info);
+using Tracking::Vulkan::IsLibrary;
 // Those it's linked from
 std::span<const VkPipeline> GetLibraries(const VkGraphicsPipelineCreateInfo& info);
 
-// What the driver reads of a graphics pipeline's state, by what isn't in its create info. Vulkan let the game's other pointers be garbage until 2023.
+// What the driver reads of a graphics pipeline's state, by what isn't in its create info: the outputs of a render pass' subpass
 struct UsedState
 {
-   // Whether its subpass has any, of a render pass
-   bool depth_stencil = true;
-   bool colors = true;
+   Tracking::Vulkan::UsedOutputs outputs;
    bool advanced_blending = true; // The device has VK_EXT_blend_operation_advanced
 };
 

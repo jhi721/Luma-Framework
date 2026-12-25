@@ -58,7 +58,7 @@
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
 #include "Shaders/ShaderVariants.hpp"
 #include "Shaders/Vulkan/VulkanVariants.hpp"
-#include "System/Paths.hpp"
+#include "Log/LogFile.hpp"
 #include "System/Vulkan/VulkanAdapter.hpp"
 #include "System/Modules.hpp"
 #include "Utils/Format.hpp"
@@ -202,7 +202,7 @@ Status GetStatus(bool overlay_open)
    status.bits = uint32_t(sizeof(void*) * 8);
    status.exe_path = Utils::Strings::ToUtf8(System::Modules::GetPath(nullptr));
    status.luma_path = Utils::Strings::ToUtf8(System::Modules::GetSelfDirectory());
-   status.log_path = Utils::Strings::ToUtf8(System::Paths::GetLog());
+   status.log_path = Utils::Strings::ToUtf8(Log::GetPath());
    if (const uint64_t last_present = last_present_ms.load(std::memory_order_relaxed))
    {
       status.ms_since_present = int64_t(GetTickCount64() - last_present);
@@ -489,6 +489,8 @@ Status GetStatus(bool overlay_open)
          vulkan.luma_textures.push_back({std::string(texture.name), std::string(Utils::Format::GetName(Utils::Format::Vulkan::ToDXGI(texture.image.format))),
             {extent.width, extent.height, extent.depth}, texture.image.range.levelCount, texture.bytes >> 10, texture.tagged, texture.reference, texture.loaded});
       }
+      if (const std::shared_ptr<const Hooks::Vulkan::InstanceDispatch> instance = Hooks::Vulkan::FindInstance(device->physical_device); instance && instance->is_dxvk)
+         vulkan.dxvk_sets = Hooks::Vulkan::BindsDxvkThroughSets();
       vulkan.luma_pipelines += Draw::Vulkan::GetPipelineCount(*device);
       const Shaders::Variants::Vulkan::Stats variants = Shaders::Variants::Vulkan::GetStats(*device);
       vulkan.variant_pipelines.tracked += variants.pipelines;

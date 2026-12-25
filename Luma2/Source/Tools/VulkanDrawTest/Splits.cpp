@@ -7,6 +7,7 @@
 #include <deque>
 #include <format>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -15,6 +16,7 @@
 #include "Luma.hpp"
 #include "Hooks/Vulkan/VulkanFeatureHooks.hpp"
 #include "Resources/Vulkan/VulkanResourceDatabase.hpp"
+#include "Resources/Vulkan/VulkanUpgradesState.hpp"
 #include "Tracking/Vulkan/VulkanPasses.hpp"
 #include "Tracking/Vulkan/VulkanSplits.hpp"
 
@@ -187,6 +189,20 @@ std::string DescribeChain(const void* chain)
       {
          const auto& keys = *reinterpret_cast<const VkWin32KeyedMutexAcquireReleaseInfoKHR*>(info);
          text += std::format(" mutex {} {}", keys.acquireCount, keys.releaseCount);
+         break;
+      }
+      case VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_NV:
+      {
+         const auto& keys = *reinterpret_cast<const VkWin32KeyedMutexAcquireReleaseInfoNV*>(info);
+         text += std::format(" old mutex {} {}", keys.acquireCount, keys.releaseCount);
+         break;
+      }
+      case VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO:
+      {
+         const auto& group = *reinterpret_cast<const VkDeviceGroupSubmitInfo*>(info);
+         text += " cards";
+         for (const uint32_t mask : std::span(group.pCommandBufferDeviceMasks, group.commandBufferCount))
+            text += std::format(" {}", mask);
          break;
       }
       case VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV: text += std::format(" present {}", reinterpret_cast<const VkLatencySubmissionPresentIdNV*>(info)->presentID); break;
@@ -453,7 +469,8 @@ void CheckSubmits()
    constexpr uint64_t VALUES[] = {5, 6};
    const VkBaseInStructure unknown = {.sType = VkStructureType(12345)};
    const VkFrameBoundaryEXT boundary = {.sType = VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT, .pNext = &unknown};
-   const VkWin32KeyedMutexAcquireReleaseInfoKHR mutex = {.sType = VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR, .pNext = &boundary, .acquireCount = 1, .releaseCount = 1};
+   const VkWin32KeyedMutexAcquireReleaseInfoNV old_mutex = {.sType = VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_NV, .pNext = &boundary, .acquireCount = 1, .releaseCount = 1};
+   const VkWin32KeyedMutexAcquireReleaseInfoKHR mutex = {.sType = VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR, .pNext = &old_mutex, .acquireCount = 1, .releaseCount = 1};
    const VkD3D12FenceSubmitInfoKHR fence = {.sType = VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR, .pNext = &mutex, .waitSemaphoreValuesCount = 2, .signalSemaphoreValuesCount = 1};
    const VkLatencySubmissionPresentIdNV present = {.sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV, .pNext = &fence, .presentID = 9};
    const VkTimelineSemaphoreSubmitInfo timeline = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
@@ -475,9 +492,9 @@ void CheckSubmits()
    told.clear();
    vkQueueSubmit(test.queue, 2, submits, Fake<VkFence>(30));
    Expect("the batches of vkQueueSubmit", TakeTold(first),
-      std::string("batch: waits 20 at 1 waits 21 at 2 other game timeline wait 5 wait 6 present 9 fence 2 0 mutex 1 0; "
-                  "batch: #1 timeline present 9 fence 0 0 mutex 0 0; "
-                  "batch: #2 other signals 21 timeline signal 6 present 9 fence 0 1 mutex 0 1 boundary; "
+      std::string("batch: waits 20 at 1 waits 21 at 2 other game timeline wait 5 wait 6 present 9 fence 2 0 mutex 1 0 old mutex 1 0; "
+                  "batch: #1 timeline present 9 fence 0 0 mutex 0 0 old mutex 0 0; "
+                  "batch: #2 other signals 21 timeline signal 6 present 9 fence 0 1 mutex 0 1 old mutex 0 1 boundary; "
                   "batch: other signals 20 12345; fence 30; "));
 
    const VkSemaphoreSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = semaphores[0], .value = 5}, signal = {.semaphore = semaphores[1], .value = 6};
@@ -497,6 +514,66 @@ void CheckSubmits()
       vkQueueSubmit2(test.queue, 1, &submit2, Fake<VkFence>(31));
       Expect(what, TakeTold(first), std::string("batch: waits 20=5 game present 9; batch: #1 present 9; batch: #2 other signals 21=6 present 9; fence 31; "));
    }
+}
+
+// Command buffers that mustn't run (Resources::Upgrade::Vulkan::IsRefused)
+void CheckRefusedSubmits()
+{
+   const Device test;
+   namespace Upgrade = Resources::Upgrade::Vulkan;
+   HOOKED(vkCmdBeginRendering);
+   HOOKED(vkCmdEndRendering);
+   HOOKED(vkQueueSubmit);
+   HOOKED(vkQueueSubmit2);
+   const auto pool = Fake<VkCommandPool>(1);
+   VkCommandBuffer command_buffers[] = {MakeHandle<VkCommandBuffer>("first"), MakeHandle<VkCommandBuffer>("suspended"), MakeHandle<VkCommandBuffer>("empty"), MakeHandle<VkCommandBuffer>("resumed"), MakeHandle<VkCommandBuffer>("last")};
+   const VkCommandBufferAllocateInfo info = {.commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 5};
+   test.dispatch->upgrades = std::make_shared<Upgrade::DeviceState>();
+   Vk::AddCommandBuffers(*test.dispatch->objects, info, command_buffers);
+   Upgrade::AddCommandBuffers(*test.dispatch, info, command_buffers);
+   for (const size_t i : {1, 3})
+   {
+      const VkRenderingInfo rendering = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = VkRenderingFlags(i == 1 ? VK_RENDERING_SUSPENDING_BIT : VK_RENDERING_RESUMING_BIT), .layerCount = 1};
+      vkCmdBeginRendering(command_buffers[i], &rendering);
+      vkCmdEndRendering(command_buffers[i]);
+   }
+   constexpr uint32_t MASKS[] = {1, 2, 3, 4, 5};
+   const VkLatencySubmissionPresentIdNV present = {.sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV, .presentID = 9};
+   const VkDeviceGroupSubmitInfo group = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO, .pNext = &present, .commandBufferCount = 5, .pCommandBufferDeviceMasks = MASKS};
+   const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &group, .commandBufferCount = 5, .pCommandBuffers = command_buffers};
+   VkCommandBufferSubmitInfo infos[5];
+   for (size_t i = 0; i < 5; i++)
+      infos[i] = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = command_buffers[i]};
+   const VkSubmitInfo2 submit2 = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 5, .pCommandBufferInfos = infos};
+   const auto expect = [&](const char* what, size_t refused, const std::string& left, const std::string& cards) {
+      Upgrade::DeviceState& state = *test.dispatch->upgrades;
+      state.has_refused = true;
+      for (size_t i = 0; i < 5; i++)
+         state.recordings[command_buffers[i]]->refused = i == refused;
+      told.clear();
+      vkQueueSubmit(test.queue, 1, &submit, VK_NULL_HANDLE);
+      Expect(what, std::exchange(told, {}), std::format("batch:{} cards{} present 9; fence 0; ", left, cards));
+      vkQueueSubmit2(test.queue, 1, &submit2, VK_NULL_HANDLE);
+      Expect(what, std::exchange(told, {}), std::format("batch:{}; fence 0; ", left));
+   };
+   expect("a refused command buffer", 0, " suspended empty resumed last", " 2 3 4 5");
+   expect("one that suspends a rendering, with the one that resumes it", 1, " first last", " 1 5");
+   expect("one that resumes it", 3, " first last", " 1 5");
+   expect("one after it", 4, " first suspended empty resumed", " 1 2 3 4");
+   Upgrade::RemoveCommandBuffers(*test.dispatch, pool, command_buffers);
+   Vk::RemoveCommandBuffers(*test.dispatch->objects, command_buffers);
+}
+
+// A command buffer of a device with the handle of one that went with its device
+void CheckDevices()
+{
+   const Device second;
+   std::optional<Device> first(std::in_place);
+   const VkCommandBuffer commands = first->commands;
+   Vk::FindCommandBuffer(*first->dispatch, commands); // This thread keeps it
+   first.reset();
+   Vk::AddCommandBuffers(*second.dispatch->objects, {.commandPool = Fake<VkCommandPool>(1), .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1}, &commands);
+   Expect("a command buffer with the handle of another device's", Vk::FindCommandBuffer(*second.dispatch, commands) == second.dispatch->objects->command_buffers.Find(commands).get(), true);
 }
 
 // The semaphores of another process between the parts, after the game's own
@@ -671,6 +748,8 @@ extern "C" __declspec(dllexport) const char* LumaSplitCheck()
    failed.clear();
    CheckState();
    CheckSubmits();
+   CheckRefusedSubmits();
+   CheckDevices();
    CheckHandoffs();
    CheckRefusals();
    return failed.c_str();

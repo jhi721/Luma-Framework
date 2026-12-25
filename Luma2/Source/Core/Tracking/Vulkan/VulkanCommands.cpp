@@ -441,6 +441,15 @@ void RemoveCommandBuffers(Objects& objects, std::span<const VkCommandBuffer> com
    }
 }
 
+void RemoveCommandBuffers(Objects& objects)
+{
+   command_buffer_generation.fetch_add(1, std::memory_order_release);
+   objects.command_buffers.RemoveIf([](CommandBuffer& command_buffer) {
+      command_buffer.ReleaseKept();
+      return true;
+   });
+}
+
 void RemovePoolCommandBuffers(Objects& objects, VkCommandPool pool)
 {
    command_buffer_generation.fetch_add(1, std::memory_order_release);
@@ -825,6 +834,12 @@ void OnNextSubpass(const DeviceDispatch& dispatch, VkCommandBuffer command_buffe
       found->state.contents = contents;
       SetSubpassTargets(found->state);
    }
+}
+
+void OnResumeRendering(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
+{
+   if (CommandBuffer* found = FindCommandBuffer(dispatch, command_buffer))
+      found->state.suspending = true;
 }
 
 void OnBeginRendering(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkRenderingInfo& info)

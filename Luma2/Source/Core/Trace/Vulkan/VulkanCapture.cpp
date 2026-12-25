@@ -711,7 +711,10 @@ void HandleCall(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, 
    CommandBuffer* found = FindCommandBuffer(dispatch, command_buffer);
    const std::shared_ptr<const Pipeline> pipeline = found ? found->state.pipelines[call.compute] : nullptr;
    if (!pipeline)
-      return run();
+   {
+      Game::DrawEvents::Vulkan::Run(dispatch, command_buffer, call, run);
+      return;
+   }
    CommandBuffer::State& state = found->state;
    Recording& recording = GetRecording(*found);
    recording.draws++;

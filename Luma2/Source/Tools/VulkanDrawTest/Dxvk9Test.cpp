@@ -26,7 +26,7 @@ namespace {
 constexpr UINT WIDTH = 640, HEIGHT = 360, HDR_WIDTH = 480; // Not the display's aspect ratio
 
 constexpr std::string_view SHADERS = R"(
-float4 color : register(c0);
+float4 color : register(c5); // Not at the start of where DXVK 3 has it
 sampler2D source : register(s0);
 
 float4 FullscreenVS(float4 position : POSITION, inout float2 uv : TEXCOORD0) : POSITION { return position; }
@@ -181,7 +181,7 @@ int main(int argc, char** argv)
       device->SetFVF(D3DFVF_XYZW | D3DFVF_TEX1);
       device->SetVertexShader(vertex_shader.Get());
       device->SetPixelShader(scene_shader.Get());
-      device->SetPixelShaderConstantF(0, scene_color, 1);
+      device->SetPixelShaderConstantF(5, scene_color, 1);
       draw({}, scene.surface.Get());
       device->SetPixelShader(final_shader.Get());
       if (hdr)

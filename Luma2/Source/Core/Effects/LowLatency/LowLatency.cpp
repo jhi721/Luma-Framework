@@ -386,14 +386,14 @@ uint64_t GetSwapchainKey(VkSwapchainKHR swapchain)
    return (uint64_t)swapchain; // A pointer or an integer, by platform
 }
 
-// VK_KHR_present_id2's structure, newer than the headers, only differs in its type
-const VkPresentIdKHR* FindGameIds(const VkPresentInfoKHR& present)
+// The game's, also those of VK_KHR_present_id2, newer than the headers
+bool HasPresentIds(const VkPresentInfoKHR& present)
 {
    constexpr auto PRESENT_ID_2 = VkStructureType(1000479001);
    for (auto* structure = static_cast<const VkBaseInStructure*>(present.pNext); structure; structure = structure->pNext)
       if (structure->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR || structure->sType == PRESENT_ID_2)
-         return reinterpret_cast<const VkPresentIdKHR*>(structure);
-   return nullptr;
+         return true;
+   return false;
 }
 } // namespace
 
@@ -454,9 +454,9 @@ void FinishPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, const VkPresen
    state->is_presenting = false;
 }
 
-void AddPresentId(VkDevice device, VkPresentInfoKHR& present, VkPresentIdKHR& ids)
+void AddPresentId(const Hooks::Vulkan::DeviceDispatch& dispatch, VkPresentInfoKHR& present, VkPresentIdKHR& ids)
 {
-   DeviceState* const state = GetStates().Find(device);
+   DeviceState* const state = GetStates().Find(dispatch.device);
    if (!state)
       return;
    std::unique_lock lock(state->target_mutex);
@@ -466,13 +466,13 @@ void AddPresentId(VkDevice device, VkPresentInfoKHR& present, VkPresentIdKHR& id
    {
       if (GetSwapchainKey(present.pSwapchains[i]) != target)
          continue;
-      const VkPresentIdKHR* const game = FindGameIds(present);
-      const std::optional<uint64_t> id = state->vulkan_reflex.GetPresentId(game && game->pPresentIds ? game->pPresentIds[i] : 0);
-      if (!id || game)
+      const uint64_t id = state->vulkan_reflex.TakePresentId();
+      // A game that can have its own may start with them any time, and wait for the presents by them: they'd come after Luma's higher ones. Reflex does without.
+      if (id == 0 || dispatch.creation.game_present_ids || HasPresentIds(present))
          return;
       thread_local std::vector<uint64_t> values; // At every present: its memory stays
       values.assign(present.swapchainCount, 0);
-      values[i] = *id;
+      values[i] = id;
       ids = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .pNext = present.pNext, .swapchainCount = present.swapchainCount, .pPresentIds = values.data()};
       present.pNext = &ids;
       return;

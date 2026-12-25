@@ -232,7 +232,7 @@ struct Reflex
    Hooks::Vulkan::DeviceDispatch dispatch = CreateDispatch();
    VulkanReflex backend;
    ReflexSession session{backend, false};
-   std::optional<uint64_t> present_id;
+   uint64_t present_id = 0;
 
    Reflex()
    {
@@ -242,10 +242,10 @@ struct Reflex
       backend.SetTarget(&dispatch, ToHandle<VkSwapchainKHR>(77), nullptr);
    }
 
-   void Present(uint64_t game_id = 0)
+   void Present()
    {
       session.BeginPresent();
-      present_id = backend.GetPresentId(game_id);
+      present_id = backend.TakePresentId();
       session.FinishPresent(Mode::On);
    }
 
@@ -275,17 +275,18 @@ void TestReflex()
       reflex.Present();
       Check(driver.modes == std::vector{1u} && driver.sleeps == 1 && driver.waits == 1 && !reflex.present_id, "Reflex: the first frame sets the mode and sleeps");
       reflex.Present();
-      const std::optional<uint64_t> first = reflex.present_id;
-      Check(first && *first == reflex.GetMarkedPresent(), "Reflex: the present has its markers' ID");
+      const uint64_t first = reflex.present_id;
+      Check(first != 0 && first == reflex.GetMarkedPresent(), "Reflex: the present has its markers' ID");
       reflex.Present();
-      Check(reflex.present_id && *reflex.present_id == *first + 1 && *reflex.present_id == reflex.GetMarkedPresent(), "Reflex: the IDs count up");
+      Check(reflex.present_id == first + 1 && reflex.present_id == reflex.GetMarkedPresent(), "Reflex: the IDs count up");
       Check(driver.markers.size() == 2 + 6 + 6 && driver.sleeps == 3, "Reflex: six markers and a sleep per frame");
 
-      VkLatencyTimingsFrameReportNV timing = {.presentID = *first, .simStartTimeUs = 1000, .gpuRenderStartTimeUs = 4000, .gpuRenderEndTimeUs = 9000};
-      driver.timings = {timing, {.presentID = 5}, {}};
+      // The driver tells the low half of the IDs
+      VkLatencyTimingsFrameReportNV timing = {.presentID = uint32_t(first), .simStartTimeUs = 1000, .gpuRenderStartTimeUs = 4000, .gpuRenderEndTimeUs = 9000};
+      driver.timings = {timing, {.presentID = 500}, {}};
       const std::vector<ReflexFrameReport> reports = reflex.backend.GetReports();
       driver.timings.clear();
-      Check(reports.size() == 1 && reports[0].frame_id == *first && reports[0].latency_ms == 8.0 && reports[0].gpu_ms == 5.0, "Reflex: the driver's reports of Luma's frames");
+      Check(reports.size() == 1 && reports[0].frame_id == first && reports[0].latency_ms == 8.0 && reports[0].gpu_ms == 5.0, "Reflex: the driver's reports of Luma's frames");
 
       driver.hangs = true;
       reflex.Present();
@@ -315,18 +316,6 @@ void TestReflex()
    }
    Check(driver.semaphores.empty(), "Reflex: nothing is left");
 
-   {
-      Reflex reflex;
-      uint64_t id = 500;
-      for (uint32_t i = 0; i < ReflexSession::DETECTION_PRESENTS + 5; i++)
-         reflex.Present(id++);
-      Check(!reflex.present_id && reflex.GetMarkedPresent() == id - 1, "Reflex: a game with its own present IDs keeps them, the markers have the same");
-      driver.timings = {{.presentID = id - 1, .simStartTimeUs = 1000, .gpuRenderEndTimeUs = 3000}};
-      const std::vector<ReflexFrameReport> reports = reflex.backend.GetReports();
-      driver.timings.clear();
-      Check(reports.size() == 1 && reports[0].frame_id > ReflexSession::FIRST_FRAME_ID && reflex.session.GetState() == ReflexState::Running,
-         "Reflex: its reports are found by the game's IDs");
-   }
    {
       Reflex reflex;
       reflex.dispatch.functions.LatencySleepNV = nullptr;

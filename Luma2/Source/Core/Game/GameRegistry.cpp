@@ -158,7 +158,8 @@ void SetOptions(const Options& options)
    declarations.device_data = options.device_data;
    Hooks::Vulkan::SetRequirementOptions({.upscalers = options.vulkan.upscalers || options.sr.enable || options.fg.enable,
       .low_latency = options.low_latency.enable,
-      .frame_generation = options.fg.enable});
+      .frame_generation = options.fg.enable,
+      .dxvk_sets = options.vulkan.dxvk_sets});
    declarations.supported_apis = options.supported_apis;
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
    if (options.sr.enable && options.supported_apis.Has(Api::Vulkan) && !System::Modules::IsWine())

@@ -10,8 +10,8 @@
 namespace Luma {
 namespace Effects {
 namespace LowLatency {
-// Reflex through VK_NV_low_latency2, for a swapchain made with its low latency mode. The driver finds a frame's markers by the ID of its
-// present: the session's, or the game's own where it presents with some.
+// Reflex through VK_NV_low_latency2, for a swapchain made with its low latency mode. The markers keep the session's IDs, whichever the game presents with: the
+// driver takes a present for the frame that was last marked to start one, and drops the markers of IDs that go back.
 class VulkanReflex final : public DriverReflex
 {
 public:
@@ -22,8 +22,8 @@ public:
 
    // The swapchain it works on. `new_dispatch` lives longer than this, null for a swapchain Reflex doesn't work with.
    void SetTarget(const Hooks::Vulkan::DeviceDispatch* new_dispatch, VkSwapchainKHR new_swapchain, HWND new_window);
-   // For each present: the ID to present with, if there's any to add. `game_id` is the game's own, 0 without.
-   std::optional<uint64_t> GetPresentId(uint64_t game_id);
+   // For each present: the ID its markers have, 0 without
+   uint64_t TakePresentId();
 
    std::optional<ReflexSleepStatus> GetSleepStatus() override;
    bool SetMode(Mode new_mode) override;
@@ -45,9 +45,6 @@ private:
    // The extension can't be asked for them
    Mode mode = Mode::Off;
    bool slept = false;
-   // A frame's ID minus its present's
-   uint64_t id_offset = 0;
-   uint64_t last_game_id = 0;
    uint64_t marked_frame_id = 0; // 0 once presented
    uint64_t last_frame_id = 0;
 };

@@ -569,6 +569,34 @@ bool Game::Registry::HasVulkanDrawCallbacks()
    return draws;
 }
 
+Hooks::Vulkan::Functions draw_events;
+
+Hooks::Vulkan::Functions Game::Registry::GetVulkanEventFunctions()
+{
+   return draw_events;
+}
+
+void CheckDxvkSets()
+{
+   const bool had_draws = std::exchange(draws, false);
+   Hooks::Vulkan::SetRequirementOptions({});
+   Check(!Hooks::Vulkan::BindsDxvkThroughSets(), "DXVK's descriptors: its own choice for a module without code at the game's draws");
+   draw_events.set(size_t(Hooks::Vulkan::Function::Copy));
+   Check(!Hooks::Vulkan::BindsDxvkThroughSets(), "DXVK's descriptors: and for one with code at its copies");
+   draw_events.set(size_t(Hooks::Vulkan::Function::Draw));
+   Check(Hooks::Vulkan::BindsDxvkThroughSets(), "DXVK's descriptors: sets for an event of a draw command");
+   draw_events.reset();
+   draws = true;
+   Check(Hooks::Vulkan::BindsDxvkThroughSets(), "DXVK's descriptors: sets for draw callbacks");
+   Hooks::Vulkan::SetRequirementOptions({.dxvk_sets = false});
+   Check(!Hooks::Vulkan::BindsDxvkThroughSets(), "DXVK's descriptors: not when the module says no");
+   draws = false;
+   Hooks::Vulkan::SetRequirementOptions({.dxvk_sets = true});
+   Check(Hooks::Vulkan::BindsDxvkThroughSets(), "DXVK's descriptors: sets when the module says so");
+   Hooks::Vulkan::SetRequirementOptions({});
+   draws = had_draws;
+}
+
 void CheckOptional()
 {
    const auto has = [](const Result& result, const char* extension, VkStructureType type) {
@@ -857,6 +885,7 @@ int main()
    Hooks::Vulkan::SetRequirementOptions({.low_latency = true});
    result = Create(nullptr, game_extensions);
    Check(result.low_latency && result.extensions.size() == 4 && result.chain.size() == 2, "Reflex: its extension and what that depends on");
+   Check(!result.creation.game_present_ids, "Reflex: the IDs of the presents are Luma's");
    result = Create(&features11, game_extensions);
    Check(result.low_latency && result.chain.size() == 4 && !features12.timelineSemaphore, "Reflex: in a copy of the game's features");
    Check(!Create(nullptr).changed, "Reflex: nothing for a device without swapchains");
@@ -869,7 +898,9 @@ int main()
       VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .pNext = &present_id, .timelineSemaphore = VK_TRUE};
       Check(!Create(&timeline, own_extensions).low_latency, "Reflex: nor when the game turned it on");
       driver_revision = 2;
-      Check(Create(&timeline, own_extensions).low_latency, "Reflex: with the second one it is there then");
+      result = Create(&timeline, own_extensions);
+      Check(result.low_latency && result.creation.game_present_ids, "Reflex: with the second one it is there then, and the IDs of the presents are the game's");
+      Check(Create(nullptr, {VK_KHR_SWAPCHAIN_EXTENSION_NAME, "VK_KHR_present_id2"}).creation.game_present_ids, "Reflex: so are those of the second extension for them");
    }
    Check(!Create(nullptr, game_extensions, VK_API_VERSION_1_0).changed, "Reflex: nothing on a 1.0 instance");
    for (const Hooks::Vulkan::UpscalerFeature feature : {UpscalerFeature::TimelineSemaphore, UpscalerFeature::PresentId})
@@ -889,6 +920,7 @@ int main()
    Hooks::Vulkan::SetRequirementOptions({});
    features11.pNext = features12.pNext = features13.pNext = nullptr;
    CheckAdditions(&features12);
+   CheckDxvkSets();
 
    std::printf("  %d failures\n", failures);
    return failures;

@@ -931,6 +931,11 @@ extern "C" __declspec(dllexport) const char* LumaLatencyActivity()
    return Effects::LowLatency::GetActivityName(Effects::LowLatency::GetRuntimeInfo().activity).data(); // Literals
 }
 
+extern "C" __declspec(dllexport) double LumaLatencyMs()
+{
+   return Effects::LowLatency::GetRuntimeInfo().latency_ms;
+}
+
 extern "C" __declspec(dllexport) void LumaLatencySet(int mode, bool force_pacer)
 {
    Settings::Set(Effects::LowLatency::Keys::MODE, mode);
@@ -1504,7 +1509,9 @@ void Luma::Game::Init()
       InitVariants(options);
    char readback[8] = {};
    GetEnvironmentVariableA("LUMA_TEST_READBACK", readback, sizeof(readback));
-   options.bindings.read_buffers = std::string_view(readback) == "on";
+   if (GetEnvironmentVariableA("LUMA_TEST_DXVK_CHOICE", nullptr, 0) != 0)
+      options.vulkan.dxvk_sets = false;
+   options.bindings.read_buffers = std::string_view(readback) == "on" || GetEnvironmentVariableA("LUMA_TEST_KEY", nullptr, 0) != 0;
    const bool d3d9_hdr = GetEnvironmentVariableA("LUMA_TEST_D3D9_HDR", nullptr, 0) != 0;
    if (d3d9_hdr)
    {
@@ -1576,7 +1583,17 @@ void Luma::Game::Init()
       Shaders::Database::SetDebugName("ByKey", hooked_hash);
       return SetEvents(Vulkan::Events{.on_shader_draw = {{hooked_hash, [](const Vulkan::Call& call) {
                                                              SplitBefore(call);
-                                                             const bool found = Shaders::GetKeyHash(call.hashes[size_t(ShaderStage::Pixel)]) == hooked_hash[0];
+                                                             const uint32_t hash = call.hashes[size_t(ShaderStage::Pixel)];
+                                                             const bool found = Shaders::GetKeyHash(hash) == hooked_hash[0];
+                                                             if (static uint32_t calls = 0; found && ++calls <= 20)
+                                                             {
+                                                                constexpr uint32_t REGISTERS[] = {5};
+                                                                std::array<float, 4> color[1] = {};
+                                                                const bool has_color = Resources::Database::Vulkan::ReadDxvkConstants(call.command_buffer, ShaderStage::Pixel, hash, REGISTERS, color);
+                                                                const VkExtent3D size = Resources::Database::Vulkan::FindDxvkImage(call.command_buffer, ShaderStage::Pixel, hash, 0).GetSize();
+                                                                if (calls == 20) // The constants are some frames old
+                                                                   Log::Info("ByKey: c5 {} {} {} {}, t0 {}x{}", has_color, color[0][0], color[0][1], color[0][2], size.width, size.height);
+                                                             }
                                                              return found ? DrawResult::Skip : DrawResult::None;
                                                           }}}});
    }

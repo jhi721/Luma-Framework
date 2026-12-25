@@ -219,11 +219,13 @@ void InitTracking()
       if (step == TrackingStep::Edit)
          clear_values[0].color.float32[0] = EDITED_CLEAR;
    };
-   events.on_begin_rendering = [](VkCommandBuffer, const VkRenderingInfo&, const Game::Vulkan::RenderingAttachments& attachments) {
+   events.on_begin_rendering = [](VkCommandBuffer commands, const VkRenderingInfo&, const Game::Vulkan::RenderingAttachments& attachments) {
       if (step == TrackingStep::Edit)
          attachments.colors[0].clearValue.color.float32[0] = EDITED_CLEAR;
       if (step == TrackingStep::View)
          attachments.colors[0].imageView = edited_view;
+      if (step == TrackingStep::Event)
+         Dispatch(device, commands);
    };
    events.on_end_command_buffer = [](VkCommandBuffer commands) {
       if (step == TrackingStep::End)
@@ -339,6 +341,7 @@ namespace {
 std::string failed; // A line each
 std::string told;
 std::vector<VkSubpassDescriptionFlags> created_flags;
+std::string created_passes; // The stores of their attachments, and the aspects of their inputs
 
 template <typename Handle>
 Handle Fake(uint64_t id)
@@ -396,6 +399,11 @@ struct Device
       };
       functions.CreateRenderPass = [](VkDevice, const VkRenderPassCreateInfo* info, const VkAllocationCallbacks*, VkRenderPass* pass) {
          created_flags.push_back(info->pSubpasses[0].flags);
+         for (const VkAttachmentDescription& attachment : std::span(info->pAttachments, info->attachmentCount))
+            created_passes += std::format("{} {}, ", int(attachment.storeOp), int(attachment.stencilStoreOp));
+         if (const auto* aspects = static_cast<const VkRenderPassInputAttachmentAspectCreateInfo*>(info->pNext))
+            created_passes += std::format("aspects {} of {}.{}", aspects->pAspectReferences->aspectMask, aspects->pAspectReferences->subpass, aspects->pAspectReferences->inputAttachmentIndex);
+         created_passes += "; ";
          *pass = Fake<VkRenderPass>(created_flags.size());
          return VK_SUCCESS;
       };
@@ -624,11 +632,171 @@ void CheckRenderPasses()
    Expect("one with it at the start is", add(3, {UNUSED, USED}) == compatibility, false);
 
    objects.event_passes.insert(compatibility);
-   objects.framebuffers.Add(Fake<VkFramebuffer>(1), std::make_shared<Vk::Framebuffer>(Vk::Framebuffer{.views = {std::make_shared<Vk::ImageView>()}}));
-   Vk::OnBeginRenderPass(test.dispatch, test.commands, {.renderPass = Fake<VkRenderPass>(1), .framebuffer = Fake<VkFramebuffer>(1)}, VK_SUBPASS_CONTENTS_INLINE);
-   created_flags.clear();
-   Vk::GetPassToBegin(test.dispatch, test.commands, Fake<VkRenderPass>(1));
+   const auto view = std::make_shared<Vk::ImageView>(Vk::ImageView{.image = std::make_shared<Vk::Image>()});
+   // Whether it is split, at its first time
+   const auto begin = [&](uint64_t id, std::vector<std::shared_ptr<const Vk::ImageView>> views) {
+      objects.framebuffers.Remove(Fake<VkFramebuffer>(1));
+      objects.framebuffers.Add(Fake<VkFramebuffer>(1), std::make_shared<Vk::Framebuffer>(Vk::Framebuffer{.views = std::move(views)}));
+      Vk::OnBegin(test.dispatch, test.commands, {});
+      Vk::OnBeginRenderPass(test.dispatch, test.commands, {.renderPass = Fake<VkRenderPass>(id), .framebuffer = Fake<VkFramebuffer>(1)}, VK_SUBPASS_CONTENTS_INLINE);
+      created_flags.clear();
+      created_passes.clear();
+      Vk::GetPassToBegin(test.dispatch, test.commands, Fake<VkRenderPass>(id));
+      return !created_passes.empty();
+   };
+   Expect("a pass with an image Luma doesn't know is split", begin(1, {std::make_shared<Vk::ImageView>()}) || begin(1, {nullptr}), false);
+   begin(1, {view});
    Expect("the subpass' flags in the passes that split it", created_flags == std::vector{FLAGS, FLAGS}, true);
+
+   // Depth that's only read, and one attachment that may share its memory with another
+   const auto add_depth = [&](uint64_t id, VkImageLayout layout, VkAttachmentStoreOp store, VkAttachmentDescriptionFlags flags) {
+      const VkAttachmentDescription attachment = {.flags = flags, .format = VK_FORMAT_D32_SFLOAT_S8_UINT, .samples = VK_SAMPLE_COUNT_1_BIT, .storeOp = store, .stencilStoreOp = store, .finalLayout = layout};
+      const VkAttachmentDescription attachments[] = {attachment, attachment};
+      const VkAttachmentReference depth = {0, layout}, input = {1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      const VkSubpassDescription subpass = {.inputAttachmentCount = 1, .pInputAttachments = &input, .pDepthStencilAttachment = &depth};
+      const VkRenderPassCreateInfo info = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 2, .pAttachments = attachments, .subpassCount = 1, .pSubpasses = &subpass};
+      Vk::AddRenderPass(objects, Fake<VkRenderPass>(id), info);
+      objects.event_passes.insert(objects.render_passes.Find(Fake<VkRenderPass>(id))->compatibility);
+      return begin(id, {view, view});
+   };
+   constexpr int STORE = VK_ATTACHMENT_STORE_OP_STORE, NONE = VK_ATTACHMENT_STORE_OP_NONE;
+   const auto get_stores = [](int depth, int stencil, int input) {
+      const std::string stores = std::format("{} {}, {} {}, ; ", depth, stencil, input, input);
+      return stores + stores;
+   };
+   add_depth(4, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL, VK_ATTACHMENT_STORE_OP_NONE, 0);
+   Expect("the stores of a depth that's only read", created_passes, get_stores(NONE, STORE, NONE));
+   add_depth(5, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ATTACHMENT_STORE_OP_NONE, 0);
+   Expect("those of one that's written", created_passes, get_stores(STORE, STORE, NONE));
+   add_depth(6, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ATTACHMENT_STORE_OP_DONT_CARE, 0);
+   Expect("those the game doesn't care for", created_passes, get_stores(STORE, STORE, STORE));
+   Expect("a pass whose attachments may share memory is split", add_depth(7, VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT), false);
+
+   // The same with dynamic rendering
+   const auto get_rendering_stores = [&](VkImageLayout layout) {
+      const VkRenderingAttachmentInfo attachment = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageLayout = layout, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_NONE};
+      const VkRenderingInfo info = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &attachment, .pDepthAttachment = &attachment, .pStencilAttachment = &attachment};
+      const VkRenderingInfo* const begun = Vk::GetRenderingToBegin(test.dispatch, test.commands, &info);
+      return std::format("{} {} {}", int(begun->pColorAttachments->storeOp), int(begun->pDepthAttachment->storeOp), int(begun->pStencilAttachment->storeOp));
+   };
+   Expect("the stores of a rendering whose stencil is only read", get_rendering_stores(VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL), std::format("{} {} {}", STORE, STORE, NONE));
+
+   // An input of which the shader reads the depth alone
+   const VkAttachmentDescription2 attachment = {.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2, .format = VK_FORMAT_D32_SFLOAT_S8_UINT, .samples = VK_SAMPLE_COUNT_1_BIT, .finalLayout = VK_IMAGE_LAYOUT_GENERAL};
+   for (const VkImageAspectFlags read : std::initializer_list<VkImageAspectFlags>{VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT})
+   {
+      const VkAttachmentReference2 input = {.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, .layout = VK_IMAGE_LAYOUT_GENERAL, .aspectMask = read};
+      const VkSubpassDescription2 subpass = {.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2, .inputAttachmentCount = 1, .pInputAttachments = &input};
+      const VkRenderPassCreateInfo2 info = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2, .attachmentCount = 1, .pAttachments = &attachment, .subpassCount = 1, .pSubpasses = &subpass};
+      const uint64_t id = 8 + read;
+      Vk::AddRenderPass(objects, Fake<VkRenderPass>(id), info);
+      objects.event_passes.insert(objects.render_passes.Find(Fake<VkRenderPass>(id))->compatibility);
+      begin(id, {view});
+      const std::string one = read == VK_IMAGE_ASPECT_DEPTH_BIT ? "0 0, aspects 2 of 0.0; " : "0 0, ; ";
+      Expect("what the shaders read of an input", created_passes, one + one);
+   }
+}
+
+template <typename Function>
+bool Crashes(const Function& function)
+{
+   __try
+   {
+      function();
+      return false;
+   }
+   __except (EXCEPTION_EXECUTE_HANDLER)
+   {
+      return true;
+   }
+}
+
+// Vulkan let the pointers to the states that a pipeline doesn't use be garbage until 2023
+void CheckPipelines()
+{
+   Device test;
+   Vk::Objects& objects = *test.dispatch.objects;
+   constexpr VkAttachmentReference UNUSED = {VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED}, USED = {0, VK_IMAGE_LAYOUT_GENERAL};
+   constexpr VkAttachmentDescription ATTACHMENT = {.format = VK_FORMAT_R8G8B8A8_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT};
+   const VkSubpassDescription subpasses[] = {{.colorAttachmentCount = 1, .pColorAttachments = &UNUSED, .pDepthStencilAttachment = &UNUSED}, {.colorAttachmentCount = 1, .pColorAttachments = &USED}, {.pDepthStencilAttachment = &USED}};
+   Vk::AddRenderPass(objects, Fake<VkRenderPass>(1), VkRenderPassCreateInfo{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ATTACHMENT, .subpassCount = 3, .pSubpasses = subpasses});
+   const auto* const garbage_depth = reinterpret_cast<const VkPipelineDepthStencilStateCreateInfo*>(uintptr_t(16));
+   const auto* const garbage_blend = reinterpret_cast<const VkPipelineColorBlendStateCreateInfo*>(uintptr_t(16));
+   constexpr VkPipelineColorBlendAttachmentState TARGET = {.colorWriteMask = 15};
+   const VkPipelineColorBlendStateCreateInfo blend = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &TARGET};
+   const VkPipelineDepthStencilStateCreateInfo depth = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = VK_TRUE};
+   uint64_t id = 0;
+   // What is known of it then
+   const auto add = [&](VkGraphicsPipelineCreateInfo info) -> std::string {
+      info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+      const auto pipeline = Fake<VkPipeline>(++id);
+      if (Crashes([&] { Vk::AddPipeline(objects, pipeline, info, false); }))
+         return "a crash";
+      const std::shared_ptr<const Vk::Pipeline> added = objects.pipelines.Find(pipeline);
+      return std::format("{} targets, depth {}", added->blend.targets.size(), added->state.depth_stencil.depthTestEnable);
+   };
+   const std::string none = "0 targets, depth 0", colors = "1 targets, depth 0", depths = "0 targets, depth 1";
+   const auto pass = Fake<VkRenderPass>(1);
+   Expect("a subpass without attachments", add({.pDepthStencilState = garbage_depth, .pColorBlendState = garbage_blend, .renderPass = pass, .subpass = 0}), none);
+   Expect("one with colors", add({.pDepthStencilState = garbage_depth, .pColorBlendState = &blend, .renderPass = pass, .subpass = 1}), colors);
+   Expect("one with depth", add({.pDepthStencilState = &depth, .pColorBlendState = garbage_blend, .renderPass = pass, .subpass = 2}), depths);
+   VkFormat format = VK_FORMAT_UNDEFINED;
+   VkPipelineRenderingCreateInfo rendering = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &format};
+   Expect("a rendering without attachments", add({.pNext = &rendering, .pDepthStencilState = garbage_depth, .pColorBlendState = garbage_blend}), none);
+   Expect("one without formats", add({.pDepthStencilState = garbage_depth, .pColorBlendState = garbage_blend}), none);
+   format = VK_FORMAT_R8G8B8A8_UNORM;
+   Expect("a rendering with colors", add({.pNext = &rendering, .pDepthStencilState = garbage_depth, .pColorBlendState = &blend}), colors);
+   format = VK_FORMAT_UNDEFINED;
+   rendering.stencilAttachmentFormat = VK_FORMAT_S8_UINT;
+   Expect("a rendering with stencil", add({.pNext = &rendering, .pDepthStencilState = &depth, .pColorBlendState = garbage_blend}), depths);
+   // The blending of the targets is ignored when all of it is dynamic
+   constexpr VkDynamicState BLENDING[] = {VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT, VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT, VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT};
+   const VkPipelineDynamicStateCreateInfo dynamic = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 3, .pDynamicStates = BLENDING};
+   VkPipelineColorBlendStateCreateInfo dynamic_blend = blend;
+   dynamic_blend.pAttachments = reinterpret_cast<const VkPipelineColorBlendAttachmentState*>(uintptr_t(16));
+   Expect("dynamic blending", add({.pColorBlendState = &dynamic_blend, .pDynamicState = &dynamic, .renderPass = pass, .subpass = 1}), none);
+   // One that doesn't say which parts it has has none
+   const auto* const garbage_dynamic = reinterpret_cast<const VkPipelineDynamicStateCreateInfo*>(uintptr_t(16));
+   Expect("a library without parts",
+      add({.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR, .pDepthStencilState = garbage_depth, .pColorBlendState = garbage_blend, .pDynamicState = garbage_dynamic, .renderPass = pass, .subpass = 1}), none);
+}
+
+// The descriptors of a driver that has an address in each: none are alike
+void CheckDescriptorMemory()
+{
+   Device test;
+   Vk::Objects& objects = *test.dispatch.objects;
+   constexpr uint32_t COUNT = 20'000, KEPT = 100;
+   const auto image = std::make_shared<Vk::Image>(Vk::Image{.handle = Fake<VkImage>(1)});
+   objects.images.Add(image->handle, image);
+   std::vector<std::weak_ptr<Vk::ImageView>> views;
+   std::vector<uint64_t> memory(COUNT);
+   for (uint32_t i = 0; i < COUNT; i++)
+   {
+      const auto handle = Fake<VkImageView>(i + 1);
+      const auto view = std::make_shared<Vk::ImageView>(Vk::ImageView{.handle = handle, .image = image});
+      objects.image_views.Add(handle, view);
+      views.push_back(view);
+      memory[i] = i + 1;
+      const VkDescriptorImageInfo image_info = {.imageView = handle};
+      Vk::AddDescriptor(objects, {.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .data = {.pSampledImage = &image_info}}, std::as_bytes(std::span(&memory[i], 1)));
+      if (i >= KEPT)
+         objects.image_views.Remove(handle);
+   }
+   const auto left = std::ranges::count_if(views, [](const auto& view) { return !view.expired(); });
+   Expect("the views that the descriptors keep are few", left < 10'000, true);
+   const auto buffer = Fake<VkBuffer>(1);
+   Vk::AddBuffer(objects, buffer, {.size = COUNT * sizeof(uint64_t)});
+   Vk::BindBuffer(objects, buffer, Fake<VkDeviceMemory>(1), 0);
+   Vk::MapMemory(objects, Fake<VkDeviceMemory>(1), 0, VK_WHOLE_SIZE, memory.data());
+   objects.descriptors.AddBuffer(objects.buffers.Find(buffer), 4096);
+   uint32_t found = 0;
+   for (uint32_t i = 0; i < KEPT; i++)
+   {
+      const std::optional<Vk::Descriptor> read = objects.descriptors.ReadDescriptor(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096 + i * sizeof(uint64_t));
+      found += read && read->image && read->image->handle == Fake<VkImageView>(i + 1);
+   }
+   Expect("those of the views that are there", found, KEPT);
 }
 
 void CheckObjects()
@@ -706,6 +874,8 @@ extern "C" __declspec(dllexport) const char* LumaTrackingCheck()
    CheckPushes();
    CheckLayouts();
    CheckRenderPasses();
+   CheckPipelines();
+   CheckDescriptorMemory();
    CheckObjects();
    CheckSurfaces();
    CheckFiles();
@@ -739,6 +909,45 @@ extern "C" __declspec(dllexport) const char* LumaTrackingCheckCommands(VkCommand
    Expect("a pass at an event leaves its state", state.clobbered[0] || state.clobbered[1], true);
    get(functions.CmdTraceRaysIndirect2KHR, "vkCmdTraceRaysIndirect2KHR")(commands, 4096);
    Expect("ray tracing after it", std::exchange(told, {}), std::string("rays with the game's; "));
+
+   functions.CmdPreprocessGeneratedCommandsEXT = [](VkCommandBuffer, const VkGeneratedCommandsInfoEXT*, VkCommandBuffer state_commands) {
+      const std::array<bool, 2> clobbered = Vk::FindCommandBuffer(*Hooks::Vulkan::FindDevice(device), state_commands)->state.clobbered;
+      Tell("preprocessing with {}", clobbered[0] || clobbered[1] ? "Luma's state" : "the game's");
+   };
+   const auto clobber = [&] {
+      step = TrackingStep::Event;
+      get(functions.CmdBindIndexBuffer, "vkCmdBindIndexBuffer")(commands, indices, 0, VK_INDEX_TYPE_UINT16);
+      step = TrackingStep::None;
+      Expect("a pass at an event leaves its state again", state.clobbered[0] || state.clobbered[1], true);
+   };
+   clobber();
+   const VkGeneratedCommandsInfoEXT generated = {.sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT, .shaderStages = VK_SHADER_STAGE_COMPUTE_BIT};
+   void* loader_data = *reinterpret_cast<void**>(commands); // Another command buffer, of the same device
+   get(functions.CmdPreprocessGeneratedCommandsEXT, "vkCmdPreprocessGeneratedCommandsEXT")(reinterpret_cast<VkCommandBuffer>(&loader_data), &generated, commands);
+   Expect("generated commands that take the state of the command buffer", std::exchange(told, {}), std::string("preprocessing with the game's; "));
+
+   functions.CmdDispatchBase = [](VkCommandBuffer dispatched, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
+      const std::array<bool, 2> clobbered = Vk::FindCommandBuffer(*Hooks::Vulkan::FindDevice(device), dispatched)->state.clobbered;
+      Tell("dispatch with {}", clobbered[0] || clobbered[1] ? "Luma's state" : "the game's");
+   };
+   clobber();
+   const std::shared_ptr<const Vk::Pipeline> bound = std::exchange(state.pipelines[VK_PIPELINE_BIND_POINT_COMPUTE], nullptr);
+   get(functions.CmdDispatchBase, "vkCmdDispatchBase")(commands, 0, 0, 0, 1, 1, 1);
+   state.pipelines[VK_PIPELINE_BIND_POINT_COMPUTE] = bound;
+   Vk::Restore(*dispatch, *Vk::FindCommandBuffer(*dispatch, commands), VK_PIPELINE_BIND_POINT_COMPUTE); // For the app's next
+   Expect("a dispatch with a pipeline Luma doesn't know", std::exchange(told, {}), std::string("dispatch with the game's; "));
+
+   // Its first half is in another command buffer, and nothing may run between them
+   functions.CmdBeginRendering = [](VkCommandBuffer, const VkRenderingInfo*) { Tell("rendering"); };
+   functions.CmdEndRendering = [](VkCommandBuffer) { Tell("its end"); };
+   const uint32_t dispatches = result.dispatches;
+   step = TrackingStep::Event;
+   const VkRenderingInfo resumed = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = VK_RENDERING_RESUMING_BIT, .renderArea = {{}, {1, 1}}, .layerCount = 1};
+   get(functions.CmdBeginRendering, "vkCmdBeginRendering")(commands, &resumed);
+   step = TrackingStep::None;
+   get(functions.CmdEndRendering, "vkCmdEndRendering")(commands);
+   Expect("the passes at the event of a resumed rendering", result.dispatches, dispatches);
+   Expect("the rendering", std::exchange(told, {}), std::string("rendering; its end; "));
 
    functions.CmdSetDepthBias2EXT = [](VkCommandBuffer, const VkDepthBiasInfoEXT* info) {
       const auto* representation = static_cast<const VkDepthBiasRepresentationInfoEXT*>(info->pNext);

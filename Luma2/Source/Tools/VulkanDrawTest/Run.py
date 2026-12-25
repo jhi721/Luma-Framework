@@ -40,7 +40,7 @@ REPLACEMENTS = {"ReplacedPS": "Replaced.hlsl", "ReplacedCS": "Variants.cs_5_0.hl
 DXVK = os.environ.get("DXVK")
 # The run's app, else DXVK's
 APPS = dict.fromkeys(("classic", "modern", "upgraded", "upgradedmodern", "publishing"), "VulkanDrawTest") | {
-    "effects": "EffectsTest", "uploads": "UploadTest", "variants": "VariantsTest", "readback": "ReadbackTest", "readbackpublishing": "ReadbackTest", "tracking": "TrackingTest", "ways": "TrackingTest", "motion": "MotionTest", "passes": "PassesTest", "passescopied": "PassesTest", "passesplain": "PassesTest", "latency": "LatencyTest", "latencygame": "LatencyTest", "display": "DisplayTest", "surface": "DisplayTest", "reshade": "DisplayTest", "reshadelayer": "DisplayTest", "reshadereal": "DisplayTest", "dlssg": "FrameGenerationTest", "fsrfg": "FrameGenerationTest", "split": "SplitTest",
+    "effects": "EffectsTest", "uploads": "UploadTest", "variants": "VariantsTest", "readback": "ReadbackTest", "readbackpublishing": "ReadbackTest", "tracking": "TrackingTest", "ways": "TrackingTest", "motion": "MotionTest", "passes": "PassesTest", "passescopied": "PassesTest", "passesplain": "PassesTest", "latency": "LatencyTest", "latencygame": "LatencyTest", "latencyids": "LatencyTest", "display": "DisplayTest", "surface": "DisplayTest", "reshade": "DisplayTest", "reshadelayer": "DisplayTest", "reshadereal": "DisplayTest", "dlssg": "FrameGenerationTest", "fsrfg": "FrameGenerationTest", "split": "SplitTest",
     "splitclassic": "VulkanDrawTest", "splitmodern": "VulkanDrawTest", "splitpublishing": "VulkanDrawTest", "splittracking": "TrackingTest", "splitvariants": "VariantsTest",
     "recipes": "RecipesTest", "recipesobjects": "RecipesTest", "recipespublishing": "RecipesTest", "splitrecipes": "RecipesTest"}
 NAMED = ("passescopied", "passesplain", "ways")  # To find whose error a failed passes run is, and what a driver does without Luma: only when they are asked for
@@ -80,7 +80,7 @@ PARTS = {"nvidia-dlssg": {"dlssg": ("d3d11dlss", "SDR", "other", "HDR10"), "dlss
 others, others_lock, others_ended = 0, threading.Lock(), threading.Event()  # NVIDIA's other checks
 SDKS = {"dlssg": ("Streamline", "DLSS"), "fsrfg": ("FidelityFXFG", "DLSS"), "dxvkdlssg": ("Streamline", "DLSS"), **dict.fromkeys(("dxvkfsrfg", "dxvkvsync30", "dxvkvsync5"), ("FidelityFXFG", "DLSS")),
         "dxvkvsync30fsr": ("FidelityFXFG", "FidelityFXSR"), "dxvkvsync30taa": ("FidelityFXFG",), "dxvkoffvsync30": ("FidelityFXFG", "DLSS")}  # What the cards without DLSS upscale with
-RUNS = [f"{gpu}-{mode}" for gpu in ("nvidia", "amd") for mode in APPS if (RESHADE or mode != "reshadereal") and (DXP or "recipes" not in mode) and not (X86 and mode.startswith("reshade")) and (gpu, mode) not in (("amd", "latencygame"), ("amd", "dlssg"))]
+RUNS = [f"{gpu}-{mode}" for gpu in ("nvidia", "amd") for mode in APPS if (RESHADE or mode != "reshadereal") and (DXP or "recipes" not in mode) and not (X86 and mode.startswith("reshade")) and (gpu, mode) not in (("amd", "latencygame"), ("amd", "latencyids"), ("amd", "dlssg"))]
 # 32 bit D3D9 games on DXVK 3 and, with DXVK_OLD set to the folder of a 32 bit d3d9.dll, on 1.x or 2.x, whose shader keys are others
 D3D9 = {"d3d9": os.path.join(DXVK, "x32") if DXVK else None, "d3d9old": os.environ.get("DXVK_OLD")} if X86 else {}
 D3D9 |= {"split" + mode: folder for mode, folder in D3D9.items()}

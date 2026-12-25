@@ -203,6 +203,15 @@ void SetRequirementOptions(const RequirementOptions& options)
    requirement_options = options;
 }
 
+const RequirementOptions& GetRequirementOptions() { return requirement_options; }
+
+bool BindsDxvkThroughSets()
+{
+   const Functions functions = Game::Registry::GetVulkanEventFunctions();
+   return requirement_options.dxvk_sets.value_or(
+      Game::Registry::HasVulkanDrawCallbacks() || functions[size_t(Function::Draw)] || functions[size_t(Function::Dispatch)]);
+}
+
 InstanceRequirements::InstanceRequirements(const VkInstanceCreateInfo& game_info, PFN_vkGetInstanceProcAddr next_gipa) : info(game_info)
 {
    application = game_info.pApplicationInfo ? *game_info.pApplicationInfo : VkApplicationInfo{.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -477,7 +486,13 @@ DeviceCreation GetCreation(const VkDeviceCreateInfo& info, VkPhysicalDevice phys
    }
    creation.extensions.assign(info.ppEnabledExtensionNames, info.ppEnabledExtensionNames + info.enabledExtensionCount);
    for (const UpscalerFeatureInfo& feature : UPSCALER_FEATURES)
+   {
       creation.upscaler_features[size_t(feature.feature)] = HasFeature(info, feature);
+      if (feature.feature == UpscalerFeature::PresentId)
+         creation.game_present_ids = HasFeature(game_info, feature);
+   }
+   creation.game_present_ids |= std::ranges::contains(
+      std::span(game_info.ppEnabledExtensionNames, game_info.enabledExtensionCount), std::string_view("VK_KHR_present_id2"), [](const char* name) { return std::string_view(name); });
    // FSR's frame generation has its upscaler's needs, also where that isn't built
    const uint8_t sdks = uint8_t((requirement_options.upscalers ? BUILT_SDKS : 0) | (requirement_options.frame_generation ? SDK_FSR : 0));
    if (instance_dispatch && sdks && CanReadFeatures(*instance_dispatch) && instance_dispatch->enumerate_device_extension_properties)

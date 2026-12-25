@@ -603,6 +603,27 @@ bool ReadBytes(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t set, 
    return ReadMapped(*bound->buffer, offset, out) || ReadCopies(*dispatch, *recorded, bound->buffer, offset, key, out);
 }
 
+bool ReadPushedBytes(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t push_offset, VkDeviceSize byte_offset, std::span<std::byte> out)
+{
+   const auto [dispatch, recorded] = Find(command_buffer);
+   VkDeviceAddress address = 0;
+   if (!recorded || recorded->state.push_constants.size() < push_offset + sizeof(address))
+      return false;
+   std::memcpy(&address, recorded->state.push_constants.data() + push_offset, sizeof(address));
+   const Vk::Descriptor bound = dispatch->objects->descriptors.FindBuffer(address);
+   if (!bound.buffer)
+      return false;
+   if (const std::string error = GetRangeError(bound.range, byte_offset, out.size()); !error.empty())
+   {
+      Refuse(ToId(bound.buffer->handle), error);
+      return false;
+   }
+   const VkDeviceSize offset = bound.offset + byte_offset;
+   const Key key = {
+      .object = recorded->state.pipelines[stage == ShaderStage::Compute], .stage = stage, .set = UINT32_MAX, .binding = push_offset, .offset = byte_offset, .size = out.size()};
+   return ReadMapped(*bound.buffer, offset, out) || ReadCopies(*dispatch, *recorded, bound.buffer, offset, key, out);
+}
+
 std::shared_ptr<Copy> RecordCopy(VkCommandBuffer command_buffer, VkBuffer source, VkDeviceSize byte_offset, VkDeviceSize size)
 {
    const auto [dispatch, recorded] = Find(command_buffer);

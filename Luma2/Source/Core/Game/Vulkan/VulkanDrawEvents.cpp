@@ -34,6 +34,11 @@ DrawResult Run(const Hooks::Vulkan::DeviceDispatch& dispatch, VkCommandBuffer co
    const Tracking::Vulkan::Pipeline* pipeline = recorded ? recorded->state.pipelines[call.compute].get() : nullptr;
    if (!pipeline)
    {
+      if (recorded)
+      {
+         Tracking::Vulkan::Resume(dispatch, *recorded);
+         Tracking::Vulkan::RestoreClobbered(dispatch, *recorded);
+      }
       original();
       return DrawResult::None;
    }

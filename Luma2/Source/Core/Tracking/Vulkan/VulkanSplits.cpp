@@ -179,6 +179,14 @@ const void* CutChain(const void* chain, bool is_first, bool is_last, Utils::Vulk
          add(keys);
          break;
       }
+      case VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_NV:
+      {
+         VkWin32KeyedMutexAcquireReleaseInfoNV keys = *reinterpret_cast<const VkWin32KeyedMutexAcquireReleaseInfoNV*>(info);
+         keys.acquireCount = is_first ? keys.acquireCount : 0;
+         keys.releaseCount = is_last ? keys.releaseCount : 0;
+         add(keys);
+         break;
+      }
       // Of all of a frame's submits
       case VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV: add(*reinterpret_cast<const VkLatencySubmissionPresentIdNV*>(info)); break;
       case VK_STRUCTURE_TYPE_PERFORMANCE_QUERY_SUBMIT_INFO_KHR: add(*reinterpret_cast<const VkPerformanceQuerySubmitInfoKHR*>(info)); break;
@@ -310,6 +318,29 @@ std::vector<Submit> CutBatches(std::span<const Submit> submits, const GetParts& 
    return batches;
 }
 
+} // namespace
+
+const void* FitChain(const VkSubmitInfo& submit, std::span<const uint32_t> places, Utils::Vulkan::Arena& arena)
+{
+   const auto* const group = Utils::Vulkan::FindInChain<VkDeviceGroupSubmitInfo>(submit.pNext, VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO);
+   if (!group || group->commandBufferCount == 0)
+      return submit.pNext;
+   std::vector<uint32_t> masks;
+   for (const uint32_t place : places)
+      masks.push_back(group->pCommandBufferDeviceMasks[place]);
+   VkDeviceGroupSubmitInfo fitting = *group;
+   fitting.pNext = CutChain(submit.pNext, true, true, arena);
+   fitting.commandBufferCount = uint32_t(masks.size());
+   fitting.pCommandBufferDeviceMasks = arena.Copy(masks.data(), masks.size());
+   return arena.Copy(&fitting, 1);
+}
+
+const void* FitChain(const VkSubmitInfo2& submit, std::span<const uint32_t>, Utils::Vulkan::Arena&)
+{
+   return submit.pNext;
+}
+
+namespace {
 std::span<const VkCommandBuffer> FindParts(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
 {
    // The game keeps it while it submits it

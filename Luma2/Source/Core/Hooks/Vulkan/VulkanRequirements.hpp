@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -22,6 +23,10 @@ struct RequirementOptions
    bool low_latency = false;
    // Add the instance extensions of frame generation's providers
    bool frame_generation = false;
+   // Hide VK_EXT_descriptor_heap and VK_EXT_descriptor_buffer from DXVK, which binds through descriptor sets without them. A thread of DXVK's writes the
+   // heaps after the draw is recorded: until then what a callback finds bound is an older draw's (Resources::Database::Vulkan::FindBoundImage and the like).
+   // Unset: for a module that runs code at the game's draws.
+   std::optional<bool> dxvk_sets;
 };
 
 // What frame generation's provider needs of the device, all of it
@@ -49,6 +54,9 @@ struct AddedQueues
 };
 
 void SetRequirementOptions(const RequirementOptions& options);
+const RequirementOptions& GetRequirementOptions();
+// RequirementOptions::dxvk_sets, or what the module's events and motion vectors need
+bool BindsDxvkThroughSets();
 
 // The game's create info with what Luma needs added. Points into the game's and into itself: use it only during the create call.
 class InstanceRequirements

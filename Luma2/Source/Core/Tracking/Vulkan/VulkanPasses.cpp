@@ -44,6 +44,67 @@ std::vector<VkImageLayout> GetLastLayouts(const RenderPass& render_pass)
    return layouts;
 }
 
+// The aspects of a depth stencil attachment that nothing can write in the layout
+VkImageAspectFlags GetReadOnlyAspects(VkImageLayout layout)
+{
+   switch (layout)
+   {
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL: return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL: return VK_IMAGE_ASPECT_DEPTH_BIT;
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL: return VK_IMAGE_ASPECT_STENCIL_BIT;
+   default: return 0;
+   }
+}
+
+// Those of each attachment that no subpass can write
+std::vector<VkImageAspectFlags> GetReadOnlyAspects(const RenderPass& render_pass)
+{
+   std::vector<VkImageAspectFlags> aspects(render_pass.attachments.size(), VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+   const auto limit = [&](const VkAttachmentReference& reference, VkImageAspectFlags read_only) {
+      if (reference.attachment < aspects.size())
+         aspects[reference.attachment] &= read_only;
+   };
+   for (const RenderPass::Subpass& subpass : render_pass.subpasses)
+   {
+      for (const auto* references : {&subpass.colors, &subpass.resolves})
+      {
+         for (const VkAttachmentReference& reference : *references)
+            limit(reference, 0);
+      }
+      if (subpass.depth)
+         limit(*subpass.depth, GetReadOnlyAspects(subpass.depth->layout));
+   }
+   return aspects;
+}
+
+// One that keeps the contents for the next part. NONE does where nothing writes them, and a store would be a write that the game doesn't synchronize.
+VkAttachmentStoreOp GetStoreOp(VkAttachmentLoadOp load, VkAttachmentStoreOp store, bool read_only)
+{
+   const bool writes = !read_only || (load != VK_ATTACHMENT_LOAD_OP_LOAD && load != VK_ATTACHMENT_LOAD_OP_NONE_KHR);
+   return store == VK_ATTACHMENT_STORE_OP_NONE && !writes ? store : VK_ATTACHMENT_STORE_OP_STORE;
+}
+
+// Why the images can't be left in the layouts the game expects after the pass, empty if they can
+std::string_view FindAttachmentProblem(const RenderPass& render_pass, std::span<const std::shared_ptr<const ImageView>> views)
+{
+   const std::vector<VkImageLayout> layouts = GetLastLayouts(render_pass);
+   if (views.size() < layouts.size())
+      return "it has fewer images than attachments";
+   for (size_t i = 0; i < layouts.size(); i++)
+   {
+      if (layouts[i] != VK_IMAGE_LAYOUT_UNDEFINED && (!views[i] || !views[i]->image))
+         return "Luma doesn't know the image of one of its attachments";
+   }
+   // The transition at the end of one would be the other's too
+   if (std::ranges::count_if(render_pass.attachments, [](const VkAttachmentDescription& attachment) { return (attachment.flags & VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT) != 0; }) > 1)
+      return "its attachments may share memory";
+   return {};
+}
+
 // A pass with several subpasses is ended by going through the ones left, and begun again by going through the ones before: nothing may
 // happen in them, nor may they lose an attachment
 std::string_view FindSubpassProblem(const RenderPass& render_pass)
@@ -78,12 +139,13 @@ std::string_view FindSubpassProblem(const RenderPass& render_pass)
 VkRenderPass CreatePass(const DeviceDispatch& dispatch, const RenderPass& render_pass, bool resumed)
 {
    const std::vector<VkImageLayout> layouts = GetLastLayouts(render_pass);
+   const std::vector<VkImageAspectFlags> read_only = GetReadOnlyAspects(render_pass);
    std::vector<VkAttachmentDescription> attachments = render_pass.attachments;
    for (size_t i = 0; i < attachments.size(); i++)
    {
       VkAttachmentDescription& attachment = attachments[i];
-      attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-      attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+      attachment.storeOp = GetStoreOp(attachment.loadOp, attachment.storeOp, (read_only[i] & VK_IMAGE_ASPECT_DEPTH_BIT) != 0);
+      attachment.stencilStoreOp = GetStoreOp(attachment.stencilLoadOp, attachment.stencilStoreOp, (read_only[i] & VK_IMAGE_ASPECT_STENCIL_BIT) != 0);
       if (layouts[i] != VK_IMAGE_LAYOUT_UNDEFINED)
          attachment.finalLayout = layouts[i];
       if (resumed)
@@ -109,8 +171,12 @@ VkRenderPass CreatePass(const DeviceDispatch& dispatch, const RenderPass& render
          .pPreserveAttachments = subpass.preserved.data(),
       });
    }
+   const VkRenderPassInputAttachmentAspectCreateInfo aspects = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_INPUT_ATTACHMENT_ASPECT_CREATE_INFO,
+      .aspectReferenceCount = uint32_t(render_pass.input_aspects.size()),
+      .pAspectReferences = render_pass.input_aspects.data()};
    const VkRenderPassCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+      .pNext = render_pass.input_aspects.empty() ? nullptr : &aspects,
       .attachmentCount = uint32_t(attachments.size()),
       .pAttachments = attachments.data(),
       .subpassCount = uint32_t(subpasses.size()),
@@ -154,6 +220,8 @@ VkRenderPass GetPassToBegin(const DeviceDispatch& dispatch, VkCommandBuffer comm
       return refuse("it uses extensions");
    if (const std::string_view problem = FindSubpassProblem(*found); !problem.empty())
       return refuse(problem);
+   if (const std::string_view problem = FindAttachmentProblem(*found, recorded->state.attachments); !problem.empty())
+      return refuse(problem);
    std::scoped_lock lock(found->mutex);
    if (found->splittable == VK_NULL_HANDLE)
       found->splittable = CreatePass(dispatch, *found, false);
@@ -194,9 +262,9 @@ const VkRenderingInfo* GetRenderingToBegin(const DeviceDispatch& dispatch, VkCom
    auto rendering = std::make_unique<Rendering>();
    rendering->info = *info;
    rendering->flags.reserve(colors.size() + 2);
-   const auto copy = [&rendering](const VkRenderingAttachmentInfo& attachment) {
+   const auto copy = [&rendering](const VkRenderingAttachmentInfo& attachment, bool read_only = false) {
       VkRenderingAttachmentInfo copied = attachment;
-      copied.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      copied.storeOp = GetStoreOp(attachment.loadOp, attachment.storeOp, read_only);
       if (attachment.pNext)
       {
          rendering->flags.push_back(*static_cast<const VkRenderingAttachmentFlagsInfoKHR*>(attachment.pNext));
@@ -209,12 +277,12 @@ const VkRenderingInfo* GetRenderingToBegin(const DeviceDispatch& dispatch, VkCom
    rendering->info.pColorAttachments = rendering->colors.data();
    if (info->pDepthAttachment)
    {
-      rendering->depth = copy(*info->pDepthAttachment);
+      rendering->depth = copy(*info->pDepthAttachment, (GetReadOnlyAspects(info->pDepthAttachment->imageLayout) & VK_IMAGE_ASPECT_DEPTH_BIT) != 0);
       rendering->info.pDepthAttachment = &rendering->depth;
    }
    if (info->pStencilAttachment)
    {
-      rendering->stencil = copy(*info->pStencilAttachment);
+      rendering->stencil = copy(*info->pStencilAttachment, (GetReadOnlyAspects(info->pStencilAttachment->imageLayout) & VK_IMAGE_ASPECT_STENCIL_BIT) != 0);
       rendering->info.pStencilAttachment = &rendering->stencil;
    }
    recorded->state.rendering = std::move(rendering);
