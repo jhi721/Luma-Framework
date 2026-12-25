@@ -215,7 +215,10 @@ void Objects::Unbind(VkObjectType type, uint64_t handle, uint64_t address)
    Object& object = freed.emplace_front(std::move(found->second));
    bound.erase(found);
    object.name = FindName(type, handle);
-   names.erase({type, GetHandle(type, handle)});
+   // AMD's driver tells of a memory once per image in it, and of all their ends when it's freed
+   const auto [others, end] = bound.equal_range(handle);
+   if (std::none_of(others, end, [&](const auto& entry) { return entry.second.type == type; }))
+      names.erase({type, GetHandle(type, handle)});
    if (freed.size() > MAX_FREED)
       freed.pop_back();
 }

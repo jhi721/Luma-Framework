@@ -61,6 +61,7 @@
 #include "Tracking/Vulkan/VulkanSplits.hpp"
 #include "Utils/Debug.hpp"
 #include "Validation/Validation.hpp"
+#include "Validation/Vulkan/VulkanBufferAddresses.hpp"
 #include "Validation/Vulkan/VulkanProgress.hpp"
 #include "Validation/Vulkan/VulkanValidation.hpp"
 
@@ -451,6 +452,7 @@ VkResult VKAPI_CALL DetourCreateDevice(VkPhysicalDevice physical_device, const V
    Tracking::Vulkan::OnCreateDevice(*device);
    Tracking::Vulkan::Splits::OnCreateDevice(*device);
    Validation::Vulkan::Progress::OnCreateDevice(*device);
+   Validation::Vulkan::BufferAddresses::OnCreateDevice(*device);
 #if DEVELOPMENT
    Trace::Stats::Vulkan::RecordDevice(physical_device, *create_info);
 #endif
@@ -493,6 +495,7 @@ void VKAPI_CALL DetourDestroyDevice(VkDevice device, const VkAllocationCallbacks
       Effects::FG::Vulkan::OnDestroyDevice(*dispatch);
       Effects::SR::Vulkan::NgxSession::OnDestroyDevice(device);
       Validation::Vulkan::Progress::OnDestroyDevice(*dispatch);
+      Validation::Vulkan::BufferAddresses::OnDestroyDevice(device);
       Vulkan::UnregisterDevice(device);
    }
    if (next)

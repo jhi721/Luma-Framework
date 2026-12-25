@@ -20,6 +20,7 @@
 #include "Utils/Vulkan/VulkanChain.hpp"
 #include "Utils/Vulkan/VulkanLayers.hpp"
 #include "Validation/Validation.hpp"
+#include "Validation/Vulkan/VulkanBufferAddresses.hpp"
 
 namespace Luma {
 namespace Hooks {
@@ -297,8 +298,12 @@ DeviceRequirements::DeviceRequirements(const VkDeviceCreateInfo& game_info, VkPh
       // Its reports are messages of VK_EXT_debug_utils, which the instance must have. With it the validation layer passes the driver's handles on, and NVIDIA's
       // driver gives new images those of a retired swapchain that still exists: the layer then takes images that live for destroyed ones.
       if (!Utils::Vulkan::IsValidationLayerLoaded() && instance_dispatch->get_instance_proc_addr && instance_dispatch->get_instance_proc_addr(instance_dispatch->instance, "vkCreateDebugUtilsMessengerEXT"))
+      {
          AddOptional(physical_device, *instance_dispatch, available, VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME,
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT, offsetof(VkPhysicalDeviceAddressBindingReportFeaturesEXT, reportAddressBinding));
+         if (CanReadFeatures(*instance_dispatch) && Validation::Vulkan::BufferAddresses::IsNeeded(physical_device, *instance_dispatch))
+            AddUpscalerFeatures(physical_device, *instance_dispatch, available, 0, UpscalerFeatures().set(size_t(UpscalerFeature::BufferDeviceAddress)));
+      }
       AddExtension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME, available);
    }
    if (instance_dispatch->api_version < VK_API_VERSION_1_1)

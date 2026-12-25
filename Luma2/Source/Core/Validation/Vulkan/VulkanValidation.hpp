@@ -55,6 +55,9 @@ void RecordPass(VkCommandBuffer command_buffer, std::string_view name);
 void NameObject(const VkDebugUtilsObjectNameInfoEXT& info);
 // A command buffer was freed: its handle can be another's
 void ForgetName(VkCommandBuffer command_buffer);
+// Where a buffer is, and that it's gone: for a driver that doesn't tell (BufferAddresses)
+void BindBuffer(VkBuffer buffer, VkDeviceAddress address, VkDeviceSize size);
+void UnbindBuffer(VkBuffer buffer, VkDeviceAddress address);
 // `function` returned VK_ERROR_DEVICE_LOST. When it's on: the driver's report of the fault (VK_EXT_device_fault) with the objects at its addresses
 // (VK_EXT_device_address_binding_report), how far each queue got (Progress) and Luma's last passes. Once per process, any thread.
 void ReportDeviceLost(const Hooks::Vulkan::DeviceDispatch& dispatch, std::string_view function);

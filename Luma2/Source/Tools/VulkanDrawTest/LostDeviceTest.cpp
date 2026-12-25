@@ -169,6 +169,14 @@ void CheckAddresses()
    for (int i = 0; i < 2; i++)
       objects.Unbind(VK_OBJECT_TYPE_DEVICE_MEMORY, 0x4, 0x30000);
    Check(objects.Describe(0x30000, 1), {"recently freed memory 0x4, 0x200 bytes at 0x30000"}, "and its end");
+   // As AMD's driver tells of two images in one memory
+   objects.Name(VK_OBJECT_TYPE_DEVICE_MEMORY, 0x6, "Textures");
+   for (const uint64_t address : {0x40000, 0x41000})
+      objects.Bind(VK_OBJECT_TYPE_DEVICE_MEMORY, 0x6, address, 0x1000);
+   for (const uint64_t address : {0x41000, 0x40000})
+      objects.Unbind(VK_OBJECT_TYPE_DEVICE_MEMORY, 0x6, address);
+   Check(objects.Describe(0x40000, 1), {"recently freed memory 0x6 \"Textures\", 0x1000 bytes at 0x40000"}, "a memory that is told of in parts keeps its name for each");
+   Check(objects.FindName(VK_OBJECT_TYPE_DEVICE_MEMORY, 0x6).empty(), "until the last one's end");
    objects.Name(VK_OBJECT_TYPE_IMAGE_VIEW, 0x5, "View");
    Check(objects.FindName(VK_OBJECT_TYPE_IMAGE_VIEW, 0x5).empty() && objects.FindName(VK_OBJECT_TYPE_BUFFER, 0x5).empty(), "an object without memory has no name to keep");
    objects.Name(VK_OBJECT_TYPE_COMMAND_BUFFER, 0xFFFFFFFF80000010, "Signed");

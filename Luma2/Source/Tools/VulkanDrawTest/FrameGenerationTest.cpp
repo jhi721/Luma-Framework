@@ -682,11 +682,27 @@ void CheckImages(Presenter& presenter, void (*set)(VkBuffer, Scene::Jitter), boo
    report(generated == KEPT / 2 && worst_step < 0.25f && worst_place < 3.f, "one image between two of the app's", "%u of %u, the object %.1f pixels off the middle", generated, KEPT, worst_place);
    // DLSS-G itself draws the stripes' edges softer from vectors of half the size: 0.0038 through Streamline too
    const float sharp = !fsr && Scene::GetRenderDivisor() > 1 ? 0.005f : 0.003f;
-   // XeSS-FG's first images after the object starts to move are up to 0.0058 and 0.0109 off in SDR, the same on D3D12 without Luma
-   const bool xess_sdr = xess && presented[0].color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-   report(object < (xess_sdr ? 0.007f : sharp) && stripes < (xess_sdr ? 0.013f : sharp), "the object in them", "%.4f off, its stripes %.4f", object, stripes);
+   float object_limit = sharp, stripes_limit = sharp, translucent_limit = 0.003f;
+   // XeSS-FG's first images after the object starts to move are further off in SDR, and more on AMD or from depth and vectors of half the size (the
+   // runs in HDR10, on a surface without it). On D3D12 without Luma the same frames have the same values, of the object, its stripes and the
+   // translucent UI: 0.0058, 0.0109, 0.0025 on NVIDIA, 0.0078, 0.0116, 0.0030 on AMD, up to 0.0139, 0.0122, 0.0062 from half the size on both.
+   // Vectors of a wrong scale make it 0.024, 0.018, 0.0096.
+   if (xess && presented[0].color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+   {
+      VkPhysicalDeviceProperties properties;
+      vkGetPhysicalDeviceProperties(physical_device, &properties);
+      const bool half = Scene::GetRenderDivisor() > 1, amd = properties.vendorID == 0x1002;
+      stripes_limit = 0.013f;
+      if (half)
+         object_limit = 0.015f, translucent_limit = 0.007f;
+      else if (amd)
+         object_limit = 0.0085f, translucent_limit = 0.0035f;
+      else
+         object_limit = 0.007f;
+   }
+   report(object < object_limit && stripes < stripes_limit, "the object in them", "%.4f off, its stripes %.4f", object, stripes);
    report(ui < 0.003f, "the UI in them", "%.4f off", ui);
-   report(from_next ? translucent_guide < 0.003f : translucent < std::max(0.003f, guide), "the translucent UI in them", "%.4f off, %.4f by the SDK's guide, %.4f between the two", translucent, guide, translucent_guide);
+   report(from_next ? translucent_guide < 0.003f : translucent < std::max(translucent_limit, guide), "the translucent UI in them", "%.4f off, %.4f by the SDK's guide, %.4f between the two", translucent, guide, translucent_guide);
    report(background.largest < 0.03f, "the background in them", "%.4f off", background.largest);
    // PQ's of 203 nits, the paper white of the run. Luma presents SDR where the surface has no HDR10.
    const float white = presented[0].color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? 0.5806f : 1.f;

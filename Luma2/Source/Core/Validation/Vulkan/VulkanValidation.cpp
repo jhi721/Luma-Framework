@@ -263,6 +263,18 @@ void ForgetName(VkCommandBuffer command_buffer)
    objects.Name(VK_OBJECT_TYPE_COMMAND_BUFFER, reinterpret_cast<uintptr_t>(command_buffer), {});
 }
 
+void BindBuffer(VkBuffer buffer, VkDeviceAddress address, VkDeviceSize size)
+{
+   std::scoped_lock lock(objects_mutex);
+   objects.Bind(VK_OBJECT_TYPE_BUFFER, uint64_t(buffer), address, size);
+}
+
+void UnbindBuffer(VkBuffer buffer, VkDeviceAddress address)
+{
+   std::scoped_lock lock(objects_mutex);
+   objects.Unbind(VK_OBJECT_TYPE_BUFFER, uint64_t(buffer), address);
+}
+
 void RecordPass(VkCommandBuffer command_buffer, std::string_view name)
 {
    if (!records_passes.load(std::memory_order_relaxed))

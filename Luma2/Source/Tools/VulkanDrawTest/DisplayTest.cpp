@@ -784,8 +784,9 @@ VkBool32 VKAPI_CALL OnAddress(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUti
    return VK_FALSE;
 }
 
-// The address of a buffer that is gone, 0 when the driver doesn't tell any. Luma turned the extension on.
-VkDeviceAddress FreeBuffer()
+// The address of a buffer that is gone, 0 when nothing tells it. Luma turned the extension on, and what else `with_address` takes: AMD's driver tells
+// of no buffer.
+VkDeviceAddress FreeBuffer(bool with_address)
 {
    const auto create = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
    const auto destroy = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT"));
@@ -812,6 +813,11 @@ VkDeviceAddress FreeBuffer()
    Check(vkAllocateMemory(device, &allocate, nullptr, &memory), "vkAllocateMemory");
    Name(VK_OBJECT_TYPE_DEVICE_MEMORY, memory, "Gone memory");
    Check(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory");
+   if (bound_address == 0 && with_address)
+   {
+      const VkBufferDeviceAddressInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buffer};
+      bound_address = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(GetDeviceFunction("vkGetBufferDeviceAddress"))(device, &info);
+   }
    vkDestroyBuffer(device, buffer, nullptr);
    vkFreeMemory(device, memory, nullptr);
    destroy(instance, messenger, nullptr);
@@ -819,7 +825,7 @@ VkDeviceAddress FreeBuffer()
 }
 
 // While a command buffer waits for the CPU: the report has to say that the GPU isn't in it yet
-void CheckLostDevice(Presenter& main)
+void CheckLostDevice(Presenter& main, bool has_validation)
 {
    module.record_passes();
    main.Present(); // With composition's
@@ -841,7 +847,7 @@ void CheckLostDevice(Presenter& main)
    const VkTimelineSemaphoreSubmitInfo values = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &OPEN};
    const VkSubmitInfo submit = {
       .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &values, .waitSemaphoreCount = 1, .pWaitSemaphores = &gate, .pWaitDstStageMask = &STAGE, .commandBufferCount = 1, .pCommandBuffers = &commands};
-   if (const VkDeviceAddress address = FreeBuffer())
+   if (const VkDeviceAddress address = FreeBuffer(!has_validation))
       surface_layer.set_fault_address(address);
    Check(vkQueueSubmit(main.queue, 1, &submit, VK_NULL_HANDLE), "vkQueueSubmit");
    surface_layer.lose_device(false);
@@ -923,7 +929,7 @@ void CheckSurface(Presenter& main, HWND window)
    CheckExclusive(main, window);
    CheckDisplayMode(main, window);
 
-   CheckLostDevice(main);
+   CheckLostDevice(main, true);
 }
 
 // Without validation, which gives the app and Luma handles of its own and keeps the objects' addresses from the report
@@ -939,7 +945,7 @@ void CheckDriversHandles(Presenter& main)
    const uint32_t upgraded = module.count_upgraded();
    Report(upgraded == main.images.size(), "a swapchain whose images have the handles of the one before it", "Luma knows " + std::to_string(upgraded) + " of its " + std::to_string(main.images.size()) + " images");
    main.Present(4);
-   CheckLostDevice(main);
+   CheckLostDevice(main, false);
 }
 
 // ---- The ReShade runs ----

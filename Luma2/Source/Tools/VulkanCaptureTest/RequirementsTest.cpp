@@ -33,6 +33,7 @@ bool draws = false;
 bool samplers_needed = false;
 bool starts_scaled = false;
 bool wants_dred = false;
+bool needs_buffer_addresses = false;
 bool optional_supported = true; // Swapchain scaling and the fault report
 bool has_debug_utils = true; // The instance
 bool address_supported = true;
@@ -579,6 +580,11 @@ bool Validation::WantsDred()
    return wants_dred;
 }
 
+bool Validation::Vulkan::BufferAddresses::IsNeeded(VkPhysicalDevice, const Hooks::Vulkan::InstanceDispatch&)
+{
+   return needs_buffer_addresses;
+}
+
 bool Game::Registry::HasVulkanDrawCallbacks()
 {
    return draws;
@@ -649,6 +655,11 @@ void CheckOptional()
    Check(reports_addresses(result), "optional: with the objects' addresses");
    Check(has_markers(result), "optional: with the markers of the GPU's progress");
    Check(adds_messages(), "optional: with VK_EXT_debug_utils for the instance, which the addresses come through");
+   driver_extensions.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+   Check(!Create(nullptr).address_on, "optional: no buffer addresses where the driver tells of buffers");
+   needs_buffer_addresses = true;
+   Check(Create(nullptr).address_on, "optional: with buffer addresses where it doesn't");
+   needs_buffer_addresses = false;
    has_debug_utils = false;
    result = Create(nullptr);
    Check(reports(result) && has_markers(result) && !reports_addresses(result), "optional: no addresses from an instance without VK_EXT_debug_utils");
