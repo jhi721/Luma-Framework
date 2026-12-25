@@ -1357,6 +1357,11 @@ std::vector<Info> GetInfos()
 
 // ---- The game's objects ----
 
+bool IsRepeating()
+{
+   return replaying;
+}
+
 VkImageCreateInfo GetCopyableInfo(const DeviceDispatch& dispatch, const VkImageCreateInfo& info)
 {
    VkImageCreateInfo copyable = info;

@@ -81,6 +81,8 @@ std::vector<Info> GetInfos();
 
 // ---- The game's objects ----
 
+// This thread makes one of the game's objects again for Live
+bool IsRepeating();
 // The create info with the usages the copy of its contents needs, if the device supports it
 VkImageCreateInfo GetCopyableInfo(const DeviceDispatch& dispatch, const VkImageCreateInfo& info);
 // `game` is the game's create info, `edited` the one its module made of it and `used` the image's

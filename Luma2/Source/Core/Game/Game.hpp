@@ -369,6 +369,7 @@ struct DispatchCall
    uint32_t y = 0;
    uint32_t z = 0;
    bool indirect = false;
+   std::array<uint32_t, 3> base = {}; // The first groups, of vkCmdDispatchBase
 };
 
 // The game's shader per stage (ShaderStage order), 0 where there is none
@@ -464,6 +465,8 @@ struct Events
 
    // The game's own calls, on the thread that makes them: several can at once, each with command buffers of its own. The handles and formats are the game's, before
    // Core's upgrades and mirrors. The callbacks' own calls aren't followed. What a call points to is only valid during the callback.
+   // An image made again as the upgrades' settings changed (Resources::Upgrade::Vulkan::Live) is told as the game's next one: on_create_image, on_init_image and its views',
+   // then its handles in the commands, which a callback's own commands need too. The one the game has isn't the image any more.
 
    // After the memory was mapped, with the pointer to `offset`. Many games keep it mapped: on_submit is then where what they wrote is complete.
    void (*on_map)(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, void* data) = nullptr;

@@ -243,6 +243,7 @@ struct Event
    uint64_t pipeline_hash = 0;
    // Exact native COM object identity (ID3D11DeviceChild* in D3D11, ID3D12PipelineState* in D3D12) for Heavy Rain / exact-object matching
    uintptr_t native_object = 0;
+   bool linked_pipeline = false; // Vulkan: linked from libraries
    Outcome outcome = Outcome::Ran;
 
    // Draw arguments, dispatch group counts

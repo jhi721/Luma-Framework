@@ -29,24 +29,24 @@ bool IsRefused(std::atomic<int>& left)
 
 VkResult VKAPI_CALL CreateRenderPass(VkDevice device, const VkRenderPassCreateInfo* info, const VkAllocationCallbacks* allocator, VkRenderPass* pass)
 {
-   return IsRefused(passes_left) ? VK_ERROR_OUT_OF_HOST_MEMORY : NEXT(vkCreateRenderPass)(device, info, allocator, pass);
+   return IsRefused(passes_left) ? VK_ERROR_OUT_OF_HOST_MEMORY : NEXT(device, vkCreateRenderPass)(device, info, allocator, pass);
 }
 
 VkResult VKAPI_CALL CreateRenderPass2(VkDevice device, const VkRenderPassCreateInfo2* info, const VkAllocationCallbacks* allocator, VkRenderPass* pass)
 {
-   return IsRefused(passes_left) ? VK_ERROR_OUT_OF_HOST_MEMORY : NEXT(vkCreateRenderPass2)(device, info, allocator, pass);
+   return IsRefused(passes_left) ? VK_ERROR_OUT_OF_HOST_MEMORY : NEXT(device, vkCreateRenderPass2)(device, info, allocator, pass);
 }
 
 VkResult VKAPI_CALL CreateFramebuffer(VkDevice device, const VkFramebufferCreateInfo* info, const VkAllocationCallbacks* allocator, VkFramebuffer* framebuffer)
 {
-   return IsRefused(framebuffers_left) ? VK_ERROR_OUT_OF_HOST_MEMORY : NEXT(vkCreateFramebuffer)(device, info, allocator, framebuffer);
+   return IsRefused(framebuffers_left) ? VK_ERROR_OUT_OF_HOST_MEMORY : NEXT(device, vkCreateFramebuffer)(device, info, allocator, framebuffer);
 }
 
 VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator,
    VkPipeline* pipelines)
 {
    if (!IsRefused(pipelines_left))
-      return NEXT(vkCreateGraphicsPipelines)(device, cache, count, infos, allocator, pipelines);
+      return NEXT(device, vkCreateGraphicsPipelines)(device, cache, count, infos, allocator, pipelines);
    for (uint32_t i = 0; i < count; i++)
       pipelines[i] = VK_NULL_HANDLE;
    return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -60,12 +60,12 @@ VkResult VKAPI_CALL AllocateMemory(VkDevice device, const VkMemoryAllocateInfo* 
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
    const VkResult refusal = memory_refusal;
-   return refusal != VK_SUCCESS ? refusal : NEXT(vkAllocateMemory)(device, info, allocator, memory);
+   return refusal != VK_SUCCESS ? refusal : NEXT(device, vkAllocateMemory)(device, info, allocator, memory);
 }
 
 VkResult VKAPI_CALL QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* infos, VkFence fence)
 {
-   return IsRefused(submits_left) ? VK_ERROR_OUT_OF_DEVICE_MEMORY : NEXT(vkQueueSubmit)(queue, count, infos, fence);
+   return IsRefused(submits_left) ? VK_ERROR_OUT_OF_DEVICE_MEMORY : NEXT(queue, vkQueueSubmit)(queue, count, infos, fence);
 }
 
 VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* info, const VkAllocationCallbacks* allocator, VkSwapchainKHR* swapchain)
@@ -73,10 +73,11 @@ VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
    const SwapchainRefusal refusal = swapchain_refusal.exchange(SwapchainRefusal::None);
    if (refusal == SwapchainRefusal::BeforeDriver)
       return VK_ERROR_INITIALIZATION_FAILED;
-   const VkResult result = NEXT(vkCreateSwapchainKHR)(device, info, allocator, swapchain);
+   const DriversCall call;
+   const VkResult result = NEXT(device, vkCreateSwapchainKHR)(device, info, allocator, swapchain);
    if (refusal == SwapchainRefusal::None || result != VK_SUCCESS)
       return result;
-   NEXT(vkDestroySwapchainKHR)(device, *swapchain, allocator);
+   NEXT(device, vkDestroySwapchainKHR)(device, *swapchain, allocator);
    *swapchain = VK_NULL_HANDLE;
    return VK_ERROR_INITIALIZATION_FAILED;
 }
@@ -97,6 +98,8 @@ PFN_vkVoidFunction FindOwn(const char* name)
 #undef OWN
    return nullptr;
 }
+
+void OnDestroyDevice(const Device&) {}
 
 // The n-th render pass, and the n-th framebuffer, made from now on is refused. 0: none.
 EXPORT void Refuse(int pass, int framebuffer)

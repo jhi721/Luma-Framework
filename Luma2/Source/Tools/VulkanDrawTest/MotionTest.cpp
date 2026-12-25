@@ -710,6 +710,80 @@ void TestBuffers(Test& test)
    SetOptions({.scene = test.plain.depth.image});
 }
 
+// Which only the GPU can write to, without another use
+VkBuffer CreateGpuVertices(VkDeviceSize size)
+{
+   const VkBufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+   const VkBuffer buffer = CREATE(Buffer, info);
+   VkMemoryRequirements requirements = {};
+   vkGetBufferMemoryRequirements(device, buffer, &requirements);
+   const VkDeviceMemory memory = Allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+   cleanup.push_back([memory] { vkFreeMemory(device, memory, nullptr); });
+   Check(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory");
+   return buffer;
+}
+
+void WaitForCopies(VkCommandBuffer commands)
+{
+   const VkMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT};
+   vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+}
+
+// Vertices in the GPU's memory, which the game's commands write
+void TestCopiedVertices(Test& test)
+{
+   constexpr Quad MOVED[] = {{4, 2, {-4.f, -2.f}}}, STILL[] = {{4, 2}};
+   const Buffer staging = CreateBuffer(sizeof(QUAD), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+   const VkBuffer vertices = CreateGpuVertices(sizeof(QUAD));
+   const auto write = [&](bool moved) {
+      for (int i = 0; i < 4; i++)
+      {
+         Vertex vertex = QUAD[i];
+         vertex.position[0] += moved ? 8 * TEXEL : 0.f;
+         vertex.position[1] += moved ? 4 * TEXEL : 0.f;
+         memcpy(staging.data + i * sizeof(vertex), &vertex, sizeof(vertex));
+      }
+   };
+   const auto copy = [&](VkCommandBuffer commands) {
+      constexpr VkBufferCopy WHOLE = {0, 0, sizeof(QUAD)};
+      reinterpret_cast<PFN_vkCmdCopyBuffer>(GetDeviceFunction("vkCmdCopyBuffer"))(commands, staging.buffer, vertices, 1, &WHOLE);
+      WaitForCopies(commands);
+   };
+   const Recorder draw = test.InPass(test.plain, [&](VkCommandBuffer commands) {
+      test.Bind(commands, test.uniform, vertices);
+      vkCmdDrawIndexed(commands, 6, 1, 0, 0, 0); });
+   MotionStats stats;
+   Result result = test.Move([&](bool moved) -> Recorder { return [&, moved](VkCommandBuffer commands) {
+                                                              write(moved);
+                                                              copy(commands);
+                                                              draw(commands);
+                                                           }; }, test.plain.color.image, &stats);
+   Test::ExpectVectors("vertices a copy writes each frame", result, MOVED);
+   Report(stats.previous_vertices == 1, "it reads the last frame's of them");
+
+   // Once they stay, as the ones of most meshes do after their upload, nothing is kept of them
+   for (int i = 0; i < 10; i++)
+      result = test.Run(draw, test.plain.color.image);
+   test.Run(draw, VK_NULL_HANDLE);
+   Test::ExpectVectors("vertices a copy wrote long ago", result, STILL);
+   Report(Test::GetStats().previous_vertices == 0, "it needs nothing of the last frame's");
+
+   // In a command buffer that is recorded once and submitted in each frame
+   const VkCommandBuffer upload = AllocateCommands(test.pool);
+   constexpr VkCommandBufferBeginInfo REUSED = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+   Check(vkBeginCommandBuffer(upload, &REUSED), "vkBeginCommandBuffer");
+   copy(upload);
+   End(upload);
+   for (int i = 0; i < 12; i++)
+   {
+      write(i == 11);
+      test.Submit(upload);
+      result = test.Run(draw, test.plain.color.image);
+   }
+   Test::ExpectVectors("vertices a command buffer from long ago writes", result, MOVED);
+   vkFreeCommandBuffers(device, test.pool, 1, &upload);
+}
+
 void TestVertices(Test& test)
 {
    test.SetObject(0, At(0, 0));
@@ -732,6 +806,7 @@ void TestVertices(Test& test)
          test.Bind(commands, test.uniform, test.cpu_vertices.buffer);
          vkCmdDrawIndexed(commands, 6, 1, 0, int32_t(first), 0); }, MOVED);
    Report(stats.previous_vertices == 1, "it reads the last frame's");
+   TestCopiedVertices(test);
    test.Expect("vertices the CPU writes, without indices", test.plain, [&](VkCommandBuffer commands, bool moved) {
          const uint32_t first = moved ? 9 : 2;
          write(first, moved, true);
@@ -1478,18 +1553,11 @@ Test CreateTest()
       {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = test.set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffers[1]}};
    vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
 
-   const VkBufferCreateInfo quad = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sizeof(QUAD), .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-   test.quad.buffer = CREATE(Buffer, quad);
-   VkMemoryRequirements requirements = {};
-   vkGetBufferMemoryRequirements(device, test.quad.buffer, &requirements);
-   const VkDeviceMemory memory = Allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-   cleanup.push_back([memory] { vkFreeMemory(device, memory, nullptr); });
-   Check(vkBindBufferMemory(device, test.quad.buffer, memory, 0), "vkBindBufferMemory");
+   test.quad.buffer = CreateGpuVertices(sizeof(QUAD));
    Begin(test.frame_commands);
    // vkCmdUpdateBuffer isn't one of VulkanApp.hpp's
    reinterpret_cast<PFN_vkCmdUpdateBuffer>(GetDeviceFunction("vkCmdUpdateBuffer"))(test.frame_commands, test.quad.buffer, 0, sizeof(QUAD), QUAD);
-   const VkMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT};
-   vkCmdPipelineBarrier(test.frame_commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+   WaitForCopies(test.frame_commands);
    End(test.frame_commands);
    test.Submit(test.frame_commands);
 

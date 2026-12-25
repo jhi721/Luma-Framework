@@ -220,6 +220,14 @@ CreatedDevice CreateDeviceWithRequirements(PFN_vkCreateDevice next_create, const
 PFN_vkVoidFunction VKAPI_CALL DetourGetInstanceProcAddr(VkInstance instance, const char* name);
 PFN_vkVoidFunction VKAPI_CALL DetourGetDeviceProcAddr(VkDevice device, const char* name);
 
+// Not in the hooks what Luma's work or a driver's makes for itself: AMD's makes a D3D11 device in vkCreateSwapchainKHR, through the system's
+// dxgi.dll, which loads the game's d3d11.dll. With DXVK's that is another Vulkan instance and device, and vkCreateSwapchainKHR is called without a
+// scope. Ask before a scope of its own.
+bool IsFollowed()
+{
+   return Vulkan::IsLayer() || (!Scope::IsActive() && !Display::Swapchain::Vulkan::IsCreatingSwapchain());
+}
+
 VkResult VKAPI_CALL DetourCreateInstance(const VkInstanceCreateInfo* create_info, const VkAllocationCallbacks* allocator, VkInstance* instance)
 {
    auto* const link_info = FindLoaderInfo<VkLayerInstanceCreateInfo>(create_info ? create_info->pNext : nullptr, VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO, VK_LAYER_LINK_INFO);
@@ -233,19 +241,31 @@ VkResult VKAPI_CALL DetourCreateInstance(const VkInstanceCreateInfo* create_info
    }
    if (!next_create)
       return VK_ERROR_INITIALIZATION_FAILED;
-   if (!is_layer && (!create_info || Scope::IsActive() || Vulkan::IsLayer()))
+   if (!is_layer && (!create_info || !IsFollowed() || Vulkan::IsLayer()))
       return next_create(create_info, allocator, instance);
 
    VkResult result = VK_ERROR_INITIALIZATION_FAILED;
    uint32_t api_version = VK_API_VERSION_1_0;
+   std::optional<Effects::FG::Vulkan::AdaptedApplication> application;
    {
       Scope::Guard scope;
-      result = CreateInstanceWithRequirements(next_create, next_gipa, is_layer ? link_info : nullptr, create_info, allocator, instance, &api_version);
+      // Not as a layer, where there's no frame generation
+      if (!is_layer && create_info->pApplicationInfo)
+         application = Effects::FG::Vulkan::AdaptApplication(*create_info->pApplicationInfo);
+      VkInstanceCreateInfo used_info = *create_info;
+      if (application)
+         used_info.pApplicationInfo = &application->info;
+      result = CreateInstanceWithRequirements(next_create, next_gipa, is_layer ? link_info : nullptr, &used_info, allocator, instance, &api_version);
    }
    // In the hook, the loader can find Luma's layer during the call, which registers the instance
    if (result == VK_SUCCESS && instance && *instance && (is_layer || !Vulkan::IsLayer()))
    {
       Vulkan::RegisterInstance(*instance, next_gipa, api_version, create_info->pApplicationInfo);
+      if (const std::shared_ptr<InstanceDispatch> dispatch = application ? Vulkan::FindInstance(*instance) : nullptr)
+      {
+         dispatch->is_dxvk_untold = true;
+         dispatch->asked_for_nvidia = application->asked_for_nvidia;
+      }
       Log::Info("Vulkan: instance {} created ({})", static_cast<void*>(*instance), is_layer ? "layer" : "hook");
    }
    return result;
@@ -258,12 +278,6 @@ Fn GetNext(const Dispatch* dispatch, Fn Dispatch::* function, Fn original)
    if (!Vulkan::IsLayer())
       return original;
    return dispatch ? dispatch->*function : nullptr;
-}
-
-// Not in the hooks what Luma's work or a driver's makes for itself. Ask before a scope of its own.
-bool IsFollowed()
-{
-   return Vulkan::IsLayer() || !Scope::IsActive();
 }
 
 void VKAPI_CALL DetourDestroyInstance(VkInstance instance, const VkAllocationCallbacks* allocator)
@@ -339,14 +353,19 @@ VkResult VKAPI_CALL DetourGetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice p
 }
 
 // With VK_KHR_swapchain_mutable_format, DXVK writes its swapchain through sRGB views: linear values in an upgraded image. Without, it passes on
-// what the game wrote.
+// what the game wrote. What frame generation can't run with is hidden too.
 VkResult VKAPI_CALL DetourEnumerateDeviceExtensionProperties(VkPhysicalDevice physical_device, const char* layer, uint32_t* count, VkExtensionProperties* properties)
 {
    const std::shared_ptr<InstanceDispatch> dispatch = Vulkan::FindInstance(physical_device);
    if (!dispatch || !dispatch->enumerate_device_extension_properties)
       return VK_ERROR_INITIALIZATION_FAILED;
    const PFN_vkEnumerateDeviceExtensionProperties next = dispatch->enumerate_device_extension_properties;
-   if (layer || !dispatch->is_dxvk || !IsFollowed() || Vulkan::IsProviderCall(_ReturnAddress()) || !Display::Swapchain::UpgradesBuffer())
+   if (layer || !dispatch->is_dxvk || !IsFollowed() || Vulkan::IsProviderCall(_ReturnAddress()))
+      return next(physical_device, layer, count, properties);
+   std::vector<std::string_view> hidden = Effects::FG::Vulkan::GetHiddenExtensions(physical_device, *dispatch);
+   if (Display::Swapchain::UpgradesBuffer())
+      hidden.push_back(VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME);
+   if (hidden.empty())
       return next(physical_device, layer, count, properties);
    uint32_t found_count = 0;
    if (const VkResult result = next(physical_device, nullptr, &found_count, nullptr); result != VK_SUCCESS)
@@ -355,7 +374,7 @@ VkResult VKAPI_CALL DetourEnumerateDeviceExtensionProperties(VkPhysicalDevice ph
    if (const VkResult result = next(physical_device, nullptr, &found_count, found.data()); result < VK_SUCCESS)
       return result;
    found.resize(found_count);
-   std::erase_if(found, [](const VkExtensionProperties& extension) { return std::string_view(extension.extensionName) == VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME; });
+   std::erase_if(found, [&](const VkExtensionProperties& extension) { return std::ranges::contains(hidden, std::string_view(extension.extensionName)); });
    if (!properties)
    {
       *count = uint32_t(found.size());
@@ -384,13 +403,14 @@ VkResult VKAPI_CALL DetourCreateDevice(VkPhysicalDevice physical_device, const V
    }
    if (!next_create)
       return VK_ERROR_INITIALIZATION_FAILED;
-   if (!is_layer && (!create_info || Scope::IsActive() || Vulkan::IsLayer()))
+   if (!is_layer && (!create_info || !IsFollowed() || Vulkan::IsLayer()))
       return next_create(physical_device, create_info, allocator, device);
 
    CreatedDevice created;
    {
       Scope::Guard scope;
       created = CreateDeviceWithRequirements(next_create, instance_dispatch.get(), is_layer ? link_info : nullptr, physical_device, *create_info, allocator, device);
+      Effects::FG::Vulkan::RestoreEnvironment();
    }
    if (created.result != VK_SUCCESS || !device || !*device)
       return created.result;
@@ -864,6 +884,16 @@ PFN_vkVoidFunction VKAPI_CALL DetourExportedGetInstanceProcAddr(VkInstance insta
    return Vulkan::IsLayer() || Vulkan::IsProviderCall(_ReturnAddress()) ? original_get_instance_proc_addr(instance, name) : DetourGetInstanceProcAddr(instance, name);
 }
 
+// The same for what the loader and the layers above Luma's have to do themselves
+template <auto& ORIGINAL, auto Detour, typename Function = decltype(Detour)>
+struct ExportedDetour;
+
+template <auto& ORIGINAL, auto Detour, typename Return, typename... Arguments>
+struct ExportedDetour<ORIGINAL, Detour, Return(VKAPI_PTR*)(Arguments...)>
+{
+   static Return VKAPI_CALL Call(Arguments... arguments) { return Vulkan::IsLayer() ? ORIGINAL(arguments...) : Detour(arguments...); }
+};
+
 // With Luma in its chain, the loader passes on its own handle of the device: the next layer doesn't know the game's
 VkResult VKAPI_CALL DetourExportedGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice physical_device, VkSurfaceKHR surface, uint32_t* count, VkSurfaceFormatKHR* formats)
 {
@@ -888,12 +918,12 @@ void InstallVulkan(const Vulkan::Functions& functions)
       ExportHook(Vulkan::MODULE, "vkGetInstanceProcAddr", &DetourExportedGetInstanceProcAddr, original_get_instance_proc_addr),
       ExportHook(Vulkan::MODULE, "vkGetDeviceProcAddr", &DetourExportedGetDeviceProcAddr, original_get_device_proc_addr),
       ExportHook(Vulkan::MODULE, "vkCreateInstance", &DetourCreateInstance, original_create_instance),
-      ExportHook(Vulkan::MODULE, "vkDestroyInstance", &DetourDestroyInstance, original_destroy_instance),
-      ExportHook(Vulkan::MODULE, "vkCreateWin32SurfaceKHR", &DetourCreateWin32SurfaceKHR, original_create_win32_surface),
-      ExportHook(Vulkan::MODULE, "vkDestroySurfaceKHR", &DetourDestroySurfaceKHR, original_destroy_surface),
+      ExportHook(Vulkan::MODULE, "vkDestroyInstance", &ExportedDetour<original_destroy_instance, &DetourDestroyInstance>::Call, original_destroy_instance),
+      ExportHook(Vulkan::MODULE, "vkCreateWin32SurfaceKHR", &ExportedDetour<original_create_win32_surface, &DetourCreateWin32SurfaceKHR>::Call, original_create_win32_surface),
+      ExportHook(Vulkan::MODULE, "vkDestroySurfaceKHR", &ExportedDetour<original_destroy_surface, &DetourDestroySurfaceKHR>::Call, original_destroy_surface),
       ExportHook(Vulkan::MODULE, "vkGetPhysicalDeviceSurfaceFormatsKHR", &DetourExportedGetPhysicalDeviceSurfaceFormatsKHR, original_get_surface_formats),
       ExportHook(Vulkan::MODULE, "vkCreateDevice", &DetourCreateDevice, original_create_device),
-      ExportHook(Vulkan::MODULE, "vkDestroyDevice", &DetourDestroyDevice, original_destroy_device),
+      ExportHook(Vulkan::MODULE, "vkDestroyDevice", &ExportedDetour<original_destroy_device, &DetourDestroyDevice>::Call, original_destroy_device),
       Vulkan::DeviceExportHook<&DetourGetDeviceQueue>("vkGetDeviceQueue"),
       Vulkan::DeviceExportHook<&DetourGetDeviceQueue2>("vkGetDeviceQueue2"),
       Vulkan::DeviceExportHook<&DetourCreateSwapchainKHR>("vkCreateSwapchainKHR"),

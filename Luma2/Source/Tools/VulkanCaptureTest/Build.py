@@ -10,7 +10,7 @@ SHADERS = {
     "Scene": "FullscreenVS ScenePS AddPS FinalPS FillCS",
     "Tools": "MsaaPS SubFirstPS SubSecondPS LostPS ResolvedPS ExtendedPS PresentPS SecondaryFirstPS SecondaryLastPS SecondaryCS QueryPS QueriedFirstPS QueriedLastPS BufferCS SuspendedPS IntegerPS "
              "SignedPS IntegerMsaaPS StencilPS ObjectPS ObjectCS GeneratedCS PickedCS DepthCS InputsPS InputsCS PushedPS LatePS",
-    "Upgrades": "FillVS TopVS ColorPS TwoPS SamplePS ReadCS AddCS CopyCS R8CS RG8CS R16CS RG16CS",
+    "Upgrades": "FillVS TopVS ColorPS TwoPS SamplePS StorePS ReadCS AddCS CopyCS R8CS RG8CS R16CS RG16CS",
     "Late": "PairCS InSecondaryCS HeldCS SwapCS",
 }
 DEFINES = {"SubSecondPS": ["-DSUBPASS_INPUT"]}

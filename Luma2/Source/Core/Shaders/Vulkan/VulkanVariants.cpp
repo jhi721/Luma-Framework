@@ -1100,15 +1100,16 @@ std::span<const uint32_t> FindIdentified(DeviceState& state, std::string_view id
    return shader ? Spirv::GetWords(shader->bytecode) : std::span<const uint32_t>();
 }
 
-// The code it has in place of modules is patched as the game's pipeline's was, the modules already are
+// The code it has in place of modules, or of their identifiers, is patched as the game's pipeline's was. The modules already are.
 void SetCopy(DeviceState& state, auto& target, std::expected<std::unique_ptr<PipelineCopy>, std::string> copy)
 {
    if (copy)
    {
-      MotionVectors::PatchCopy(state.motion_vectors.get(), **copy);
-      // Not patched: the game's pipeline has the identifier's own code
       if (state.takes_inline_code)
          AddCode(**copy, [&state](std::string_view identifier) { return FindIdentified(state, identifier); });
+      MotionVectors::PatchCopy(state.motion_vectors.get(), **copy);
+      if (state.upgrades)
+         Resources::Upgrade::Vulkan::PatchInlineCode(*state.upgrades, (*copy)->stages, (*copy)->arena);
       target.copy = std::move(*copy);
    }
    else

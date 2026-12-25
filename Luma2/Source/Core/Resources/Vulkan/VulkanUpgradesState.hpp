@@ -318,6 +318,10 @@ struct DeviceState
    std::mutex temporaries_mutex;
    std::vector<Temporary> free_temporaries;
 
+   // By GetKind: what the game was last told of the memory of an image it hasn't made yet (vkGetDeviceImageMemoryRequirements)
+   std::mutex told_mutex;
+   std::map<std::vector<uint32_t>, VkMemoryRequirements> told_requirements;
+
    std::mutex logged_mutex;
    std::set<std::string> logged;
 };

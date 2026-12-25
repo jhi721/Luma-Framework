@@ -243,7 +243,9 @@ void FinishPass(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
 std::string GetSuspendError(const CommandBuffer& command_buffer)
 {
    const CommandBuffer::State& state = command_buffer.state;
-   if (!state.in_pass || state.suspended)
+   if (!state.in_pass)
+      return state.suspending ? "it's between two parts of a suspended dynamic rendering" : "";
+   if (state.suspended)
       return {};
    if (state.inherited_pass)
       return "the draw is on a secondary command buffer";

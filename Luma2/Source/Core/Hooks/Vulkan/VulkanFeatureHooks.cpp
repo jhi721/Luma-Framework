@@ -64,6 +64,9 @@ bool IsHooked(Function function, std::string_view name, bool event_needs)
    // A fill may reach Luma's descriptors behind the game's heaps
    if (name == "vkCmdFillBuffer")
       return Vk::IsNeeded();
+   // The vertices they write may be others in each frame
+   if (name == "vkCmdCopyBuffer" || name == "vkCmdCopyBuffer2" || name == "vkCmdUpdateBuffer")
+      return Effects::MotionVectors::Vulkan::IsConfigured();
    if (function == Function::Copy || function == Function::Clear)
       return false;
 #endif

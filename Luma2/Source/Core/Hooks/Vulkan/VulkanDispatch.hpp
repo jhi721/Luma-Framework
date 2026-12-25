@@ -114,6 +114,8 @@ struct InstanceDispatch
    uint32_t api_version = VK_API_VERSION_1_0; // The one it was created with
    bool is_dxvk = false; // As its application info says
    uint32_t engine_version = 0; // And it: DXVK's own version, with is_dxvk
+   bool is_dxvk_untold = false; // The driver was told of another engine, for DLSS-G (AdaptApplication)
+   bool asked_for_nvidia = false; // DXVK, by Luma or the user, not to hide the NVIDIA GPU: DLSS-G was picked by name then
    PFN_vkGetInstanceProcAddr get_instance_proc_addr = nullptr;
    PFN_vkDestroyInstance destroy_instance = nullptr;
    PFN_vkCreateWin32SurfaceKHR create_win32_surface = nullptr;

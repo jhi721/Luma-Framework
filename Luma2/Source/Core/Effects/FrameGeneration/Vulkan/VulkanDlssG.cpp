@@ -8,6 +8,13 @@
 #include <string_view>
 #include <vector>
 
+#if LUMA_USE_NVAPI
+// Before nvapi.h, which leaves out the functions of the APIs not included yet
+#include <d3d11.h>
+#include <d3d12.h>
+#include <nvapi.h>
+#endif
+
 #include "Compatibility/CompatibilityModule.hpp"
 #include "Effects/FrameGeneration/DlssG.hpp"
 #include "Effects/FrameGeneration/Reflex.hpp"
@@ -28,9 +35,10 @@ std::atomic<VkDevice> bound_device = VK_NULL_HANDLE;
 
 constexpr const char* RAN_BEFORE = "Streamline ran on another Vulkan device: restart the game";
 
-// What a game can wait on that the presents of the interpolated frames don't give it
-constexpr std::array<std::string_view, 5> REFUSED_EXTENSIONS = {VK_KHR_PRESENT_WAIT_EXTENSION_NAME, "VK_KHR_present_wait2", VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
-   "VK_KHR_swapchain_maintenance1", VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME};
+// Streamline presents the game's frame later, on its own thread and at its own time, with the generated ones: what a game waits for, or times, would
+// be about presents it knows nothing of. A present's ID alone tells nothing.
+constexpr std::array<std::string_view, 7> REFUSED_EXTENSIONS = {VK_KHR_PRESENT_WAIT_EXTENSION_NAME, "VK_KHR_present_wait2", VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
+   "VK_KHR_swapchain_maintenance1", VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, "VK_EXT_present_timing"};
 
 // Streamline looks for the GPU in the dxgi.dll of the process, and DXVK's tells games that an NVIDIA GPU is AMD's (dxgi.hideNvidiaGpu) unless it's told
 // not to. By its version's resource, which names it: a version.dll of another's can be in the process.
@@ -42,6 +50,44 @@ bool HasDxvkDxgi()
    return loaded && std::wstring_view(static_cast<const wchar_t*>(LockResource(loaded)), SizeofResource(module, resource) / sizeof(wchar_t)).contains(L"DXVK");
 }
 
+constexpr const wchar_t* SHOW_NVIDIA = L"DXVK_ENABLE_NVAPI";
+std::atomic<bool> shows_nvidia = false; // Set by Luma
+
+// DXVK reads it for the default of dxgi.hideNvidiaGpu when a factory is made. False when it's set already, or DXVK isn't there.
+bool ShowNvidia()
+{
+   if (!HasDxvkDxgi() || GetEnvironmentVariableW(SHOW_NVIDIA, nullptr, 0) != 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND || !SetEnvironmentVariableW(SHOW_NVIDIA, L"1"))
+      return false;
+   shows_nvidia = true;
+   return true;
+}
+
+struct NvidiaShown
+{
+   explicit NvidiaShown(bool wanted) : shown(wanted && ShowNvidia()) {}
+
+   ~NvidiaShown()
+   {
+      if (shown)
+         RestoreDxvk();
+   }
+
+   NvidiaShown(const NvidiaShown&) = delete;
+   NvidiaShown& operator=(const NvidiaShown&) = delete;
+
+   const bool shown;
+};
+
+bool HasNvidiaGpu()
+{
+#if LUMA_USE_NVAPI
+   static const bool LOADED = NvAPI_Initialize() == NVAPI_OK;
+   return LOADED;
+#else
+   return true;
+#endif
+}
+
 class DlssGProvider final : public Provider
 {
 public:
@@ -50,6 +96,7 @@ public:
       if (!is_bound)
          return;
       Reflex::Unload(reflex);
+      const auto lock = SR::Vulkan::NgxSession::LockCalls();
       // Super resolution's DLSS is gone from this device
       if (SR::Vulkan::NgxSession::RemoveUser(device))
          Streamline::Shutdown();
@@ -61,30 +108,32 @@ public:
 
    const Capabilities& GetCapabilities() const override { return state.capabilities; }
 
-   std::expected<Hooks::Vulkan::DeviceAdditions, std::string> Prepare(VkPhysicalDevice physical_device_, const Hooks::Vulkan::InstanceDispatch& instance_dispatch,
-      const VkDeviceCreateInfo& game) override
+   std::span<const std::string_view> GetRefusedExtensions() const override { return REFUSED_EXTENSIONS; }
+
+   std::expected<Hooks::Vulkan::DeviceAdditions, std::string> Prepare(VkPhysicalDevice physical_device_, const Hooks::Vulkan::InstanceDispatch& instance_dispatch) override
    {
       if (bound_device.load())
          return std::unexpected(RAN_BEFORE);
       if (Compatibility::HasGameStreamline())
          return std::unexpected("the game runs Streamline itself");
-      for (const std::string_view extension : std::span(game.ppEnabledExtensionNames, game.enabledExtensionCount))
-      {
-         if (std::ranges::contains(REFUSED_EXTENSIONS, extension))
-            return std::unexpected(std::format("the game uses {}", extension));
-      }
       if (!instance_dispatch.get_physical_device_surface_present_modes)
          return std::unexpected("the instance can't list its surfaces' present modes");
+      const auto lock = SR::Vulkan::NgxSession::LockCalls();
       if (!Streamline::Initialize(sl::RenderAPI::eVulkan))
          return std::unexpected("Streamline didn't start");
       sl::AdapterInfo adapter;
       adapter.vkPhysicalDevice = physical_device_;
       if (const sl::Result support = Streamline::GetAdapterSupport(adapter); support != sl::Result::eOk)
       {
-         const bool is_hidden = support == sl::Result::eErrorNoSupportedAdapterFound && HasDxvkDxgi();
+         const bool is_hidden = support == sl::Result::eErrorNoSupportedAdapterFound && HasDxvkDxgi() && HasNvidiaGpu();
+         if (is_hidden && GetProvider() == FG::Provider::DlssG && !instance_dispatch.asked_for_nvidia)
+            return std::unexpected(PICKED_LATER);
          return std::unexpected(is_hidden ? "DXVK hides the NVIDIA GPU from Streamline (dxgi.hideNvidiaGpu)" : "the GPU or its settings don't support it");
       }
+      if (instance_dispatch.is_dxvk && !instance_dispatch.is_dxvk_untold)
+         return std::unexpected(PICKED_LATER); // It would hang, see AdaptDxvk
       physical_device = physical_device_;
+      asked_for_nvidia = instance_dispatch.asked_for_nvidia;
       get_present_modes = instance_dispatch.get_physical_device_surface_present_modes;
 
       // Without its own optical flow queue: DLSS-G then runs it through its interop. The features are the ones it names.
@@ -128,6 +177,7 @@ public:
       used.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT; // It copies its frames to them
       used.presentMode = GetPresentMode(info);
       VkSwapchainKHR created = VK_NULL_HANDLE;
+      const NvidiaShown shown(asked_for_nvidia); // NVIDIA's driver presents through D3D12 and makes factories of DXVK's for it. DXVK 2.x reads for each.
       if (const VkResult result = functions.create_swapchain(device, &used, nullptr, &created); result != VK_SUCCESS)
       {
          functions.destroy_surface(instance, std::exchange(surface, VkSurfaceKHR(VK_NULL_HANDLE)), nullptr);
@@ -233,17 +283,25 @@ private:
    // At the first swapchain: a game can make devices it never presents with. The error, empty when it's done.
    std::string Bind()
    {
-      if (functions.create_swapchain)
-         return {};
+      if (is_bound)
+         return bind_error;
+      const auto lock = SR::Vulkan::NgxSession::LockCalls();
       VkDevice expected = VK_NULL_HANDLE;
-      if (!is_bound && !bound_device.compare_exchange_strong(expected, device))
+      if (!bound_device.compare_exchange_strong(expected, device))
          return RAN_BEFORE;
-      if (!is_bound && !SR::Vulkan::NgxSession::AddUser(device))
+      if (!SR::Vulkan::NgxSession::AddUser(device))
       {
          bound_device = VK_NULL_HANDLE; // Streamline doesn't have it
          return "NGX still has a destroyed device's objects: restart the game";
       }
       is_bound = true;
+      bind_error = StartStreamline();
+      return bind_error;
+   }
+
+   // Once: Streamline takes a device only once, so a second try would only hide the first one's error
+   std::string StartStreamline()
+   {
       SR::Vulkan::NgxSession::SetStarted(device); // Streamline starts it, and doesn't say when
       sl::VulkanInfo info;
       info.device = device;
@@ -354,7 +412,9 @@ private:
    PFN_vkSetHdrMetadataEXT set_hdr_metadata = nullptr;
    std::vector<Hooks::Vulkan::AddedQueues> queues; // Graphics, compute
    Functions functions;
+   bool asked_for_nvidia = false; // InstanceDispatch's
    bool is_bound = false; // Streamline has this device
+   std::string bind_error; // Then
 
    VkSurfaceKHR surface = VK_NULL_HANDLE; // A second one of the game's window
    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
@@ -364,6 +424,31 @@ private:
 };
 } // namespace
 #endif
+
+std::optional<VkApplicationInfo> AdaptDxvk([[maybe_unused]] const VkApplicationInfo& application, [[maybe_unused]] bool wants_nvidia)
+{
+#if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
+   if (!HasNvidiaGpu())
+      return std::nullopt;
+   // Not after Streamline has its device: no other gets one
+   if (wants_nvidia && !bound_device.load() && ShowNvidia())
+      Log::Info("FG DLSS-G: DXVK shows the game the NVIDIA GPU as such (DXVK_ENABLE_NVAPI)");
+   VkApplicationInfo adapted = application;
+   adapted.pEngineName = "Luma";
+   Log::Info("FG DLSS-G: NVIDIA's driver isn't told that the engine is DXVK, whose presents would hang");
+   return adapted;
+#else
+   return std::nullopt;
+#endif
+}
+
+void RestoreDxvk()
+{
+#if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
+   if (shows_nvidia.exchange(false))
+      SetEnvironmentVariableW(SHOW_NVIDIA, nullptr);
+#endif
+}
 
 std::unique_ptr<Provider> CreateDlssG()
 {

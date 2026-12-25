@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 
 #include <vulkan/vulkan.h>
@@ -11,7 +12,14 @@ struct PresentedImage
    VkFormat format = VK_FORMAT_UNDEFINED;
    VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
    const uint32_t* pixels = nullptr; // The layer's, to the next capture
+   int64_t returned = 0; // When its present came back from the driver, by GetMicroseconds. 0: it hasn't.
 };
+
+// The same clock for the app and the layer
+inline int64_t GetMicroseconds()
+{
+   return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // The next `count` presents of images with the width are kept, instead of those of before
 using PresentLayerCapture = void (*)(uint32_t count, uint32_t width);
@@ -62,6 +70,31 @@ using PresentLayerRefuseSurfaces = void (*)(bool refuse);
 // SlowPresents: every present takes that long, 0 for as long as it does
 using PresentLayerSlowPresents = void (*)(uint32_t milliseconds);
 using PresentLayerGetCounts = void (*)(LayerCounts* counts);
+
+// Of presents or acquires
+struct ResultCounts
+{
+   void Add(VkResult result)
+   {
+      succeeded += result == VK_SUCCESS;
+      suboptimal += result == VK_SUBOPTIMAL_KHR;
+      out_of_date += result == VK_ERROR_OUT_OF_DATE_KHR;
+   }
+
+   uint32_t succeeded = 0;
+   uint32_t suboptimal = 0;
+   uint32_t out_of_date = 0;
+};
+
+struct DriverResults
+{
+   ResultCounts presents, acquires;
+};
+
+// What the driver returned since the last call, for all the swapchains
+using PresentLayerTakeResults = void (*)(DriverResults* results);
+// From then on the presents that succeed are suboptimal, as those a driver scales to a window with another size, or they are no longer
+using PresentLayerMakeSuboptimal = void (*)(bool suboptimal);
 // How the last swapchain was asked of the driver, without its chain
 using PresentLayerGetCreated = void (*)(VkSwapchainCreateInfoKHR* info);
 
@@ -90,3 +123,10 @@ using PresentLayerLoseDevice = void (*)(bool at_present);
 using PresentLayerHideCompute = void (*)();
 // From then on the compute pipelines made with the module are one with one handle, which goes with the last one's destruction
 using PresentLayerSharePipelines = void (*)(VkShaderModule module);
+// Whether the driver has it for the last device's GPU, whatever Luma hides
+using PresentLayerHasExtension = bool (*)(const char* name);
+// `work` is called once, in the next vkCreateSwapchainKHR, as if the driver did it
+using PresentLayerSetDriversWork = void (*)(void (*work)());
+// The errors of the validation layer, when the app's own instance has it and VK_EXT_debug_utils, go to `callback` too. None: no longer, before the
+// instance goes. False when there is no messenger to be had.
+using PresentLayerSetMessenger = bool (*)(PFN_vkDebugUtilsMessengerCallbackEXT callback);

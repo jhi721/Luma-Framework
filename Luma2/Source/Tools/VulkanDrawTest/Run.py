@@ -11,7 +11,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VulkanCaptureTest"))
-from Runner import APP, BUILDS, CAPTURE_TEST, LAYER, LUMA2, OUT, SOURCE, X86, build, check, check_builds, do_runs, make_folder
+from Runner import APP, BUILDS, CAPTURE_TEST, LAYER, LUMA2, OUT, SOURCE, X86, build, check, check_builds, do_runs, make_folder, stopped
 from RunTools import copy_resources
 
 import ClampCheck
@@ -78,7 +78,8 @@ PARTS = {"nvidia-dlssg": {"dlssg": ("d3d11dlss", "SDR", "other", "HDR10"), "dlss
          "nvidia-fsrfg": {"fsrfg": ("SDR", "HDR10"), "fsrfgidle": ("id", "compute", "transfer", "version", "nodll")}}
 # One app generates at a time, with the focus: they start beside the others, and take turns with it by themselves (FrameGenerationTest.cpp)
 others, others_lock, others_ended = 0, threading.Lock(), threading.Event()  # NVIDIA's other checks
-SDKS = {"dlssg": ("Streamline", "DLSS"), "fsrfg": ("FidelityFXFG", "DLSS")}
+SDKS = {"dlssg": ("Streamline", "DLSS"), "fsrfg": ("FidelityFXFG", "DLSS"), "dxvkdlssg": ("Streamline", "DLSS"), **dict.fromkeys(("dxvkfsrfg", "dxvkvsync30", "dxvkvsync5"), ("FidelityFXFG", "DLSS")),
+        "dxvkvsync30fsr": ("FidelityFXFG", "FidelityFXSR"), "dxvkvsync30taa": ("FidelityFXFG",), "dxvkoffvsync30": ("FidelityFXFG", "DLSS")}  # What the cards without DLSS upscale with
 RUNS = [f"{gpu}-{mode}" for gpu in ("nvidia", "amd") for mode in APPS if (RESHADE or mode != "reshadereal") and (DXP or "recipes" not in mode) and not (X86 and mode.startswith("reshade")) and (gpu, mode) not in (("amd", "latencygame"), ("amd", "dlssg"))]
 # 32 bit D3D9 games on DXVK 3 and, with DXVK_OLD set to the folder of a 32 bit d3d9.dll, on 1.x or 2.x, whose shader keys are others
 D3D9 = {"d3d9": os.path.join(DXVK, "x32") if DXVK else None, "d3d9old": os.environ.get("DXVK_OLD")} if X86 else {}
@@ -86,6 +87,12 @@ D3D9 |= {"split" + mode: folder for mode, folder in D3D9.items()}
 if "d3d9old" in D3D9:  # The keys of up to 2.x are known without the dev MCP
     D3D9["d3d9publishing"] = D3D9["d3d9old"]
 DXVK_RUNS = [f"{gpu}-{mode}" for gpu in ("nvidia", "amd") for mode in D3D9 if D3D9[mode]] + [f"{gpu}-{split}{mode}" for split in ("", "split") for gpu, mode in (("nvidia", "sets"), ("nvidia", "buffer"), ("nvidia", "heap"), ("amd", "sets"), ("amd", "buffer"))]  # AMD's driver has no descriptor heaps yet
+
+# With frame generation: one after another, on both cards, after all of NVIDIA's others, as each needs the focus to itself. One lost the GPU (nvlddmkm 153) while DXVK made its swapchains
+# again: it didn't come back in five full runs since VkQueue calls are serialized (VulkanQueues.hpp), its cause stays unproven.
+DXVK_FG_RUNS = [] if X86 else ["nvidia-dxvkdlssg"] + [f"{gpu}-{mode}" for gpu in ("nvidia", "amd") for mode in ("dxvkfsrfg", "dxvkoffvsync30", "dxvkvsync30", "dxvkvsync30fsr", "dxvkvsync30taa", "dxvkvsync5")]
+DXVK_RUNS += DXVK_FG_RUNS
+undone, undone_lock = set(), threading.Lock()  # What they wait for
 
 
 def in_source(*files):
@@ -144,7 +151,8 @@ def prepare(name, mode):
     elif mode in D3D9:
         folder = make_folder(name, [os.path.join(OUT, "Dxvk9Test.exe"), os.path.join(D3D9[mode], "d3d9.dll")], [])
     else:
-        folder = make_folder(name, [os.path.join(OUT, "DxvkCaptureTest.exe"), *in_dxvk()], [])
+        app_name = "DxvkFrameGenerationTest.exe" if mode in SDKS else "DxvkCaptureTest.exe"
+        folder = make_folder(name, [os.path.join(OUT, app_name), *in_dxvk()], [], [entry.path for sdk in bins for entry in os.scandir(sdk) if entry.is_file()], bins)
     shaders, textures = os.path.join(folder, "Luma", "Shaders"), os.path.join(folder, "Luma", "Textures")
     copy_resources("Textures", folder)
     for file in os.listdir(os.path.join(SOURCE, "Shaders")):
@@ -178,6 +186,23 @@ def keep_turn():
 
 
 @contextlib.contextmanager
+def focus_turn():
+    """One with the apps that take turns by themselves. Without it once the checks are stopped: they start nothing then"""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    turn = ctypes.c_void_p(kernel32.CreateMutexW(None, False, "LumaTestFocus"))
+    has_turn = False
+    while not has_turn and not stopped.is_set():
+        has_turn = kernel32.WaitForSingleObject(turn, 500) in (0, 0x80)  # Abandoned: by one that failed
+    try:
+        yield
+    finally:
+        if has_turn:
+            kernel32.ReleaseMutex(turn)
+        kernel32.CloseHandle(turn)
+
+
+@contextlib.contextmanager
 def as_other():
     global others
     try:
@@ -202,6 +227,19 @@ def get_parts(name):
 
 
 def do_run(name):
+    if name in DXVK_FG_RUNS:
+        while undone and not stopped.wait(0.5):
+            pass
+        with focus_turn():
+            return check(prepare(name, name.split("-")[1]), *name.split("-"))
+    try:
+        return do_other_run(name)
+    finally:
+        with undone_lock:
+            undone.discard(name)
+
+
+def do_other_run(name):
     gpu, mode = name.split("-")
     if name in PARTS:
         parts = get_parts(name)
@@ -216,6 +254,7 @@ known = RUNS + (DXVK_RUNS if DXVK else [])
 runs = sys.argv[1:] or [run for run in known if not run.endswith(NAMED)]
 if unknown := set(runs) - set(known):
     sys.exit(f"{unknown} aren't among {known}" + ("" if DXVK else f", and {DXVK_RUNS} need DXVK"))
+undone.update(run for run in runs if run.startswith("nvidia-") and run not in DXVK_FG_RUNS)
 check_builds(runs)
 # TrackingTest with symbols, for a stack in a driver
 files = [(source, (*APP, "/Z7", "/DEBUG") if source.endswith("TrackingTest.cpp") else APP) for source in in_source(*(app + ".cpp" for app in (*dict.fromkeys(APPS.values()), "ClampTest", "MotionVectorShaderTest")))] + [(source, LAYER) for source in in_source("PresentLayer.cpp", *([] if X86 else ["ReShadeLayer.cpp"]))]
@@ -223,6 +262,8 @@ if any("recipes" in run for run in runs):
     files.append((*in_source("RecipesD3D11Test.cpp"), (*APP, "d3dcompiler.lib")))
 if DXVK:
     files.append((os.path.join(CAPTURE_TEST, "DxvkCaptureTest.cpp"), (*APP, "d3dcompiler.lib")))
+    if not X86:
+        files.append((*in_source("DxvkFrameGenerationTest.cpp"), (*APP, "d3dcompiler.lib", "dbghelp.lib", "/Z7", "/DEBUG")))  # With symbols, for a crash's stack
 if X86:
     files.append((*in_source("Dxvk9Test.cpp"), (*APP, "d3dcompiler.lib")))
 shutil.copy2(*in_source("PresentLayer.json"), OUT)
@@ -236,9 +277,9 @@ if IncludesCheck.main(os.path.join(OUT, "includes")):
 print("the motion vectors of SPIR-V vertex shaders:")
 if MotionVectorShaderCheck.main(os.path.join(OUT, "MotionVectorShaderTest.exe"), os.path.join(OUT, "motionvectors")):
     sys.exit("1 failed")
-others = sum(name.startswith("nvidia-") for name in runs if name not in PARTS) + sum(kind.endswith("idle") for name in runs if name in PARTS for kind, _ in get_parts(name))
+others = sum(name.startswith("nvidia-") for name in runs if name not in PARTS and name not in DXVK_FG_RUNS) + sum(kind.endswith("idle") for name in runs if name in PARTS for kind, _ in get_parts(name))
 if others:
     kept = threading.Event()
     threading.Thread(target=keep_turn, daemon=True).start()  # It ends with this process, however that ends, and the turn with it
     kept.wait()
-do_runs(runs, do_run, skipped=[] if sys.argv[1:] else [f"the {what} runs, {what.upper()} isn't set" for what, found in (("DXVK", DXVK), ("ReShade", RESHADE), ("LumaDxpDir", DXP)) if not found])
+do_runs(runs, do_run, alone=[run for run in DXVK_FG_RUNS if run.startswith("nvidia-")], skipped=[] if sys.argv[1:] else [f"the {what} runs, {what.upper()} isn't set" for what, found in (("DXVK", DXVK), ("ReShade", RESHADE), ("LumaDxpDir", DXP)) if not found])

@@ -53,6 +53,13 @@ float4 SamplePS(float4 position : SV_Position) : SV_Target0
    storage[id] = storage[id] + push.color;
 }
 
+// Writes what it draws to the image too
+float4 StorePS(float4 position : SV_Position) : SV_Target0
+{
+   storage[position.xy] = push.color;
+   return push.color;
+}
+
 [numthreads(8, 8, 1)] void CopyCS(uint2 id : SV_DispatchThreadID) {
    storage[id] = source.Load(int3(id, 0));
 }

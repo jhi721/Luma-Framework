@@ -36,6 +36,7 @@ bool optional_supported = true; // Swapchain scaling and the fault report
 bool address_supported = true;
 bool storage_supported = true;
 std::vector<const char*> driver_extensions;
+uint32_t driver_revision = 2; // Of all of them
 int failures = 0;
 
 const VkQueue GRAPHICS_QUEUE = reinterpret_cast<VkQueue>(uintptr_t(1)), COMPUTE_QUEUE = reinterpret_cast<VkQueue>(uintptr_t(2));
@@ -52,7 +53,10 @@ void Check(bool passed, const char* name)
 VkResult VKAPI_CALL EnumerateExtensions(VkPhysicalDevice, const char*, uint32_t* count, VkExtensionProperties* properties)
 {
    for (uint32_t i = 0; properties && i < *count; ++i)
+   {
       strcpy_s(properties[i].extensionName, driver_extensions[i]);
+      properties[i].specVersion = driver_revision;
+   }
    *count = uint32_t(driver_extensions.size());
    return VK_SUCCESS;
 }
@@ -808,6 +812,17 @@ int main()
    result = Create(&features11, game_extensions);
    Check(result.low_latency && result.chain.size() == 4 && !features12.timelineSemaphore, "Reflex: in a copy of the game's features");
    Check(!Create(nullptr).changed, "Reflex: nothing for a device without swapchains");
+   {
+      driver_revision = 1;
+      Check(!Create(nullptr, game_extensions).changed, "Reflex: nothing with the first revision of its extension, whose timings are read in another way");
+      std::vector<const char*> own_extensions = driver_extensions;
+      own_extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+      VkPhysicalDevicePresentIdFeaturesKHR present_id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, .presentId = VK_TRUE};
+      VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .pNext = &present_id, .timelineSemaphore = VK_TRUE};
+      Check(!Create(&timeline, own_extensions).low_latency, "Reflex: nor when the game turned it on");
+      driver_revision = 2;
+      Check(Create(&timeline, own_extensions).low_latency, "Reflex: with the second one it is there then");
+   }
    Check(!Create(nullptr, game_extensions, VK_API_VERSION_1_0).changed, "Reflex: nothing on a 1.0 instance");
    for (const Hooks::Vulkan::UpscalerFeature feature : {UpscalerFeature::TimelineSemaphore, UpscalerFeature::PresentId})
    {

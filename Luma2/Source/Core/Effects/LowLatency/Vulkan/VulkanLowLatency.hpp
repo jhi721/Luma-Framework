@@ -20,7 +20,7 @@ void FinishPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, const VkPresen
 // DXVK: the frames are the game's D3D presents, which already have the sleep. Known where Luma's low latency is enabled.
 bool HasD3DPresents();
 
-// After BeginPresent: adds the ID the driver finds Reflex's markers of this frame by, unless the game presents with its own. `ids` lives as
+// For the present itself, once: adds the ID the driver finds Reflex's markers of this frame by, unless the game presents with its own. `ids` lives as
 // long as `present`, its values until the thread's next call.
 void AddPresentId(VkDevice device, VkPresentInfoKHR& present, VkPresentIdKHR& ids);
 

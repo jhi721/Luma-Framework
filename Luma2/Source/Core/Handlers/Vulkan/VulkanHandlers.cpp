@@ -423,8 +423,6 @@ PresentBelowReShade::PresentBelowReShade(VkQueue queue, VkPresentInfoKHR& presen
       present.waitSemaphoreCount = 1;
       present.pWaitSemaphores = &semaphore;
    }
-   // Of the marker that BeginPresent just set
-   Effects::LowLatency::Vulkan::AddPresentId(work.dispatch->device, present, ids);
 }
 
 void PostPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, const VkPresentInfoKHR& present, VkResult result)

@@ -43,7 +43,6 @@ public:
 
 private:
    VkSemaphore semaphore = VK_NULL_HANDLE;
-   VkPresentIdKHR ids = {};
 };
 
 // Game::Events::on_post_present, for a present that succeeded

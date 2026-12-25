@@ -506,7 +506,7 @@ def check_layer():
     shutil.copyfile(os.path.join(templates, "Luma_VulkanLayer.json"), os.path.join(layers, "Luma_VulkanLayer.json"))
     environment = dict(os.environ, VK_LAYER_PATH=layers + ";" + os.environ["VK_LAYER_PATH"], VK_INSTANCE_LAYERS="VK_LAYER_LUMA_overlay")
     Harness.set_output(RUN, "SDR", "[Development.Validation]\nDebugLayer = true\n")
-    with running([EXE, GPU, "classic", "-", "validate"], cwd=RUN, env=environment):
+    with running([EXE, GPU, "classic", "-", "validate", "exports"], cwd=RUN, env=environment):
         names, entries = calls_of("a capture")
         check("the calls, in submission order", names == CLASSIC_CALLS + LAST_CALLS, names)
         check_classic(depth_resolves="instance raised" in read_log(RUN))
@@ -520,6 +520,7 @@ def check_layer():
         expect("a reload", "reload_shaders")
         read("a replaced subpass", [0.125, 0.5, 0, 1], hash=by_name["SubFirstPS"])
         check_frame_times()
+    check("an instance destroyed with the loader's export", "its layers were loaded and are gone" in "".join(app_log), app_log[:5])
     log = read_log(RUN)
     # Its own answer is without the drivers' and the loader's extensions
     check("the instance's extensions are added", re.search(r"raised from 1\.0 to 1\.\d, [1-9]\d* extensions added", log), log[-3000:])

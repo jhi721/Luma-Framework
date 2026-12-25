@@ -84,6 +84,17 @@ struct MappedMemory
    std::unordered_map<uint64_t, Mapping> mappings;
 };
 
+// What the game's commands wrote to a buffer lately. Recorded on several threads.
+struct BufferWrites
+{
+   static constexpr uint64_t RECENT_FRAMES = 8; // A copy each frame, or every few of them. An upload of what stays then is over.
+
+   std::mutex mutex;
+   uint64_t frame = 0; // Shaders::GetFrame() + 1 of the last one, 0 for none
+   VkDeviceSize begin = 0; // Of all of them, each less than RECENT_FRAMES after the one before it
+   VkDeviceSize end = 0;
+};
+
 struct Buffer
 {
    VkBuffer handle = VK_NULL_HANDLE;
@@ -97,6 +108,7 @@ struct Buffer
    VkBufferCreateFlags flags = 0;
    VkBufferUsageFlags2KHR usage = 0; // With what Luma added
    std::shared_ptr<Resources::HeapTail::Vulkan::Tail> heap_tail; // Behind `size`, null without
+   std::shared_ptr<BufferWrites> writes; // Null for one without vertices
 };
 
 struct BufferView
@@ -162,6 +174,8 @@ struct Descriptor
    VkDeviceSize range = 0; // VK_WHOLE_SIZE resolved
    std::shared_ptr<const BufferView> buffer_view;
    std::vector<std::byte> contents; // A constant buffer's that is in push data
+   VkAccelerationStructureKHR acceleration_structure = VK_NULL_HANDLE;
+   bool is_null = false; // The game wrote VK_NULL_HANDLE (nullDescriptor), not something Luma doesn't know
 
    const Sampler* GetSampler() const { return mirror ? mirror.get() : sampler.get(); }
 };
@@ -323,6 +337,7 @@ struct Pipeline
    bool alpha_to_coverage = false;
    bool multisample = false;
    bool uses_heaps = false; // Descriptor heaps instead of sets
+   bool is_linked = false; // From libraries
    bool has_callback = false; // The game's module has one for a shader of it (on_shader_draw)
    std::array<std::vector<HeapMapping>, Shaders::STAGE_COUNT> mappings;
    // Empty when dynamic
@@ -408,6 +423,10 @@ void AddImageView(Objects& objects, VkImageView view, const VkImageViewCreateInf
 void AddBuffer(Objects& objects, VkBuffer buffer, const VkBufferCreateInfo& info, std::shared_ptr<Resources::HeapTail::Vulkan::Tail> heap_tail = nullptr);
 void BindBuffer(Objects& objects, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset);
 void RemoveBuffer(Objects& objects, VkBuffer buffer);
+// A command writes to it (VK_WHOLE_SIZE: to its end)
+void OnWritten(const Buffer& buffer, VkDeviceSize offset, VkDeviceSize size);
+// Whether commands wrote to the range in the last frames
+bool IsWrittenLately(const Buffer& buffer, VkDeviceSize offset, VkDeviceSize size);
 void AddBufferAddress(Objects& objects, VkBuffer buffer, VkDeviceAddress address);
 void AddBufferView(Objects& objects, VkBufferView view, const VkBufferViewCreateInfo& info);
 std::shared_ptr<Sampler> MakeSampler(const VkSamplerCreateInfo& info);

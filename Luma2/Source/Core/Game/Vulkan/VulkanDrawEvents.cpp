@@ -65,7 +65,7 @@ DrawResult Run(const Hooks::Vulkan::DeviceDispatch& dispatch, VkCommandBuffer co
 
    const Shaders::StageSet stages = call.compute ? Shaders::COMPUTE_STAGES : Shaders::GRAPHICS_STAGES;
    const Game::Vulkan::DrawCall draw = GetDraw(call);
-   const Game::Vulkan::DispatchCall dispatched = {call.groups[0], call.groups[1], call.groups[2], call.indirect};
+   const Game::Vulkan::DispatchCall dispatched = {.x = call.groups[0], .y = call.groups[1], .z = call.groups[2], .indirect = call.indirect, .base = call.base_groups};
    Game::Vulkan::Call event = {
       .device = dispatch.device,
       .command_buffer = command_buffer,

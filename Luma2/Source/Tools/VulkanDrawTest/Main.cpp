@@ -34,6 +34,7 @@
 #include "Variants.hpp"
 #include "Effects/FrameGeneration/FrameGenerationKeys.hpp"
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
+#include "Compatibility/ReShade/Vulkan/VulkanReShade.hpp"
 #include "Effects/LowLatency/LowLatencyKeys.hpp"
 #include "Effects/LowLatency/LowLatencyModule.hpp"
 #include "Effects/SuperResolution/D3D11/D3D11Dlss.hpp"
@@ -603,10 +604,10 @@ DrawResult OnVariantDraw(const Game::Vulkan::Call& call)
 // After OnVariantDraw, which left the pass
 DrawResult OnReplacedDraw(const Game::Vulkan::Call& call)
 {
-   SplitBefore(call);
    const std::shared_ptr<Hooks::Vulkan::DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(call.device);
    const auto* recorded = dispatch ? Tracking::Vulkan::FindCommandBuffer(*dispatch, call.command_buffer) : nullptr;
    Expect(recorded && call.in_render_pass && recorded->state.in_pass && !recorded->state.suspended, "the pass that the variant's callback left, in the next one");
+   SplitBefore(call);
    return DrawResult::None;
 }
 
@@ -936,11 +937,17 @@ extern "C" __declspec(dllexport) void LumaLatencySet(int mode, bool force_pacer)
    Settings::Set(Effects::LowLatency::Keys::FORCE_PACER, force_pacer);
 }
 
-// One of the scene's images, into Luma's texture of the name
-void TagSceneImage(VkCommandBuffer commands, Math::uint2 size, Scene::Input input, uint64_t name, VkFormat format)
+// Whether Luma takes a device for one with ReShade below it, by the dispatch table its handle points to
+extern "C" __declspec(dllexport) bool LumaReShadeRunsBelow(const void* table)
 {
-   const Hooks::Vulkan::DeviceFunctions& vk = Hooks::Vulkan::FindDevice(device)->functions;
-   const auto texture = Database::GetTexture(device, name, size.x, size.y, format, 0);
+   return Compatibility::ReShade::Vulkan::RunsBelow(reinterpret_cast<VkDevice>(&table));
+}
+
+// One of the scene's images, into Luma's texture of the name
+void TagSceneImage(const Game::Vulkan::Call& call, Math::uint2 size, Scene::Input input, uint64_t name, VkFormat format)
+{
+   const Hooks::Vulkan::DeviceFunctions& vk = Hooks::Vulkan::FindDevice(call.device)->functions;
+   const auto texture = Database::GetTexture(call.device, name, size.x, size.y, format, 0);
    if (!texture)
       return;
    VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -952,33 +959,33 @@ void TagSceneImage(VkCommandBuffer commands, Math::uint2 size, Scene::Input inpu
       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
       .image = texture->image,
       .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-   vk.CmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+   vk.CmdPipelineBarrier(call.command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
    const VkBufferImageCopy region = {
       .bufferOffset = VkDeviceSize(input) * size.x * size.y * sizeof(uint32_t), .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {size.x, size.y, 1}};
-   vk.CmdCopyBufferToImage(commands, scene, texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+   vk.CmdCopyBufferToImage(call.command_buffer, scene, texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
    std::swap(barrier.srcAccessMask, barrier.dstAccessMask);
    std::swap(barrier.oldLayout, barrier.newLayout);
-   vk.CmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-   Database::TagResource(commands, name);
+   vk.CmdPipelineBarrier(call.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+   Database::TagResource(call.command_buffer, name);
 }
 
-// Of FrameGenerationTest.cpp, whose only call is where the frame's images are tagged
+// Of FrameGenerationTest.cpp and DxvkFrameGenerationTest.cpp, whose only dispatch is where the frame's images are tagged
 DrawResult OnFrameGenerationCall(const Game::Vulkan::Call& call)
 {
-   if (!tags_frame_generation)
+   if (!tags_frame_generation || !call.dispatch)
       return DrawResult::None;
    const Math::uint2 size = call.device_data->GetResolutions().output;
    const auto tag = [&](uint64_t name, VkFormat format, uint32_t texel) {
       const std::vector<uint32_t> data(size_t(size.x) * size.y, texel);
-      Database::GetTexture(device, name, TextureDesc{.width = size.x, .height = size.y, .format = format, .data = GetBytes(data)});
+      Database::GetTexture(call.device, name, TextureDesc{.width = size.x, .height = size.y, .format = format, .data = GetBytes(data)});
       Database::TagResource(call.command_buffer, name);
    };
    if (scene)
    {
-      TagSceneImage(call.command_buffer, size, Scene::Input::Depth, Database::Scene::DEPTH, VK_FORMAT_R32_SFLOAT);
-      TagSceneImage(call.command_buffer, size, Scene::Input::MotionVectors, Database::Scene::MOTION_VECTORS, VK_FORMAT_R16G16_SFLOAT);
-      TagSceneImage(call.command_buffer, size, Scene::Input::Hudless, Database::Fg::HUDLESS, VK_FORMAT_B8G8R8A8_UNORM);
-      TagSceneImage(call.command_buffer, size, Scene::Input::Ui, Database::Fg::UI, VK_FORMAT_B8G8R8A8_UNORM);
+      TagSceneImage(call, size, Scene::Input::Depth, Database::Scene::DEPTH, VK_FORMAT_R32_SFLOAT);
+      TagSceneImage(call, size, Scene::Input::MotionVectors, Database::Scene::MOTION_VECTORS, VK_FORMAT_R16G16_SFLOAT);
+      TagSceneImage(call, size, Scene::Input::Hudless, Database::Fg::HUDLESS, VK_FORMAT_B8G8R8A8_UNORM);
+      TagSceneImage(call, size, Scene::Input::Ui, Database::Fg::UI, VK_FORMAT_B8G8R8A8_UNORM);
    }
    else
    {
@@ -991,9 +998,9 @@ DrawResult OnFrameGenerationCall(const Game::Vulkan::Call& call)
    const Camera camera = {.jitter_pixels = {scene_jitter.x, scene_jitter.y}, .mvs_scale = {float(size.x), float(size.y)}, .vert_fov = 1.f, .near_plane = 0.1f, .far_plane = 1000.f};
    call.device_data->SetRenderResolution(size, &camera);
    tag(Database::Sr::COLOR, VK_FORMAT_B8G8R8A8_UNORM, 0xFF804020);
-   Database::GetTexture(device, Database::Sr::OUTPUT, size.x, size.y, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
+   Database::GetTexture(call.device, Database::Sr::OUTPUT, size.x, size.y, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
    Database::TagResource(call.command_buffer, Database::Sr::OUTPUT);
-   upscales = Effects::SR::Draw(call.command_buffer, {.auto_exposure = true}) && Effects::SR::GetActiveType(device) == Effects::SR::Type::Dlss;
+   upscales = Effects::SR::Draw(call.command_buffer, {.auto_exposure = true}) && Effects::SR::GetActiveType(call.device) == Effects::SR::Type::Dlss;
    return DrawResult::None;
 }
 

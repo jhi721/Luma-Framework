@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 
 #include <vulkan/vulkan_core.h>
@@ -30,6 +31,7 @@ enum class TrackingStep : uint32_t
 struct TrackingResult
 {
    uint32_t calls = 0;
+   std::array<uint32_t, 3> base = {}; // Of the last dispatch
    uint32_t draws = 0; // Of Luma's that ran
    uint32_t dispatches = 0;
    // The events

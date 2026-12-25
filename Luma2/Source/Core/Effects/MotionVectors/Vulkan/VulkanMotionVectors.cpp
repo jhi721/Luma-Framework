@@ -258,10 +258,10 @@ bool IsMapped(const Vk::Buffer& buffer)
    return buffer.mapped->mappings.contains(Vk::ToId(buffer.memory));
 }
 
-// The CPU or a shader can write it from a frame to the next
-bool CanChange(const Vk::Buffer& buffer)
+// The CPU, a shader or the game's commands can write to the range from a frame to the next
+bool CanChange(const Vk::Buffer& buffer, VkDeviceSize offset, VkDeviceSize size)
 {
-   return (buffer.usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT)) != 0 || IsMapped(buffer);
+   return Vk::IsWrittenLately(buffer, offset, size) || (buffer.usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT)) != 0 || IsMapped(buffer);
 }
 
 // ---- The frame ----
@@ -511,7 +511,7 @@ std::optional<SecondDraw> Prepare(State& state, const std::shared_ptr<State>& sh
       if (!buffer)
          return reject(Reject::Shaders); // The game bound none: the second draw would read nothing
       stable = stable && !IsMapped(*buffer);
-      changing = changing || (config.previous_vertices && CanChange(*buffer));
+      changing = changing || (config.previous_vertices && CanChange(*buffer, vertex_buffers[binding.binding].offset, VK_WHOLE_SIZE));
    }
    stats.cpu_vertex_draws += changing;
    const bool previous_vertices = changing && !draw.call.indirect && pipeline->previous_binding != 0;
@@ -661,7 +661,7 @@ std::optional<SecondDraw> Prepare(State& state, const std::shared_ptr<State>& sh
          const VkDeviceSize start = bytes.buffer ? bytes.offset - bound.offset : 0;
          if (second.from_zero)
             previous.offset += start;
-         if (bytes.size != 0 && CanChange(*bytes.buffer))
+         if (bytes.size != 0 && CanChange(*bytes.buffer, bytes.offset, bytes.size))
          {
             const CopiedRange last = has_last ? state.previous.copies[match->vertices + i] : CopiedRange();
             if (last.size != 0 && (second.from_zero || last.offset >= start))

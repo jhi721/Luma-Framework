@@ -80,7 +80,7 @@ def running(command, quit_time=30, **options):
                 check(f"the app quits in {quit_time} seconds", False, f"pid {game.pid}")
         reader.join(5)
         if sys.exc_info()[0] and game.returncode != 0:  # It ended before the block did
-            print(f"  FAIL the app ended early with {game.returncode & 0xFFFFFFFF:#x}: " + "".join(app_log[-20:]))
+            print(f"  FAIL the app ended early with {game.returncode & 0xFFFFFFFF:#x}: " + "".join(app_log[-80:]))  # With a stack of CrashReport.hpp's
     # For the errors in the display driver's log, which don't name the app
     print(f"  pid {game.pid} ran from {time.strftime('%H:%M:%S', time.localtime(start))} to {time.strftime('%H:%M:%S')}")
     check("the app ends without errors", game.returncode == 0, f"exit code {game.returncode:#x}, " + "".join(app_log[-20:]))
@@ -205,7 +205,7 @@ def get_dxvk_environment(gpu, folder, **more):
 
 
 def check_dxvk_log(folder):
-    name = next(name for name in ("DxvkCaptureTest_d3d11.log", "Dxvk9Test_d3d9.log", "Dxvk9SrTest_d3d9.log") if os.path.exists(os.path.join(folder, name)))
+    name = next(name for name in ("DxvkCaptureTest_d3d11.log", "DxvkFrameGenerationTest_d3d11.log", "Dxvk9Test_d3d9.log", "Dxvk9SrTest_d3d9.log") if os.path.exists(os.path.join(folder, name)))
     with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as file:
         log = file.read()
     errors = [line for line in log.splitlines() if line.startswith("err:")]
@@ -214,15 +214,17 @@ def check_dxvk_log(folder):
 
 
 def wait_for_pipelines():
-    """DXVK draws with pipelines linked from libraries until the optimized ones are compiled, whose pixel shaders are other code: the draws' hashes change once"""
+    """DXVK draws with pipelines linked from libraries until the optimized ones are compiled, whose pixel shaders are other code: the draws' hashes change once, each when
+    its own is there, seconds later on a busy PC. Waits until none of a frame's calls has a linked one."""
     deadline = time.time() + LIMIT_SECONDS
-    shaders = set()
-    while len(shaders) < 5 and time.time() < deadline:  # The app's two of each kind, and the present's
-        # With the released ones: in 32 bit DXVK destroys the linked pipelines once the optimized ones are there
-        shaders = {shader["hash"] for shader in call("shader_list", include_unloaded=True).get("shaders", []) if shader["stage"] == "PS"}
-        time.sleep(0.02)
-    check("DXVK has its optimized pipelines", len(shaders) >= 5, shaders)
-    expect("frames with them", "wait_frames", frames=30)
+    linked = None
+    while linked != [] and time.time() < deadline:
+        call("trace_capture")
+        entries = [entry for entry in call("trace_list", limit=1000).get("entries", []) if entry.get("hash")]
+        linked = [entry["hash"] for entry in entries if entry.get("linked")] if entries else None
+    made = [shader["hash"] for shader in call("shader_list", include_unloaded=True).get("shaders", []) if shader["stage"] == "PS"]
+    print(f"  pixel shaders made so far: {' '.join(made)}; drawn with: {' '.join(entry['hash'] for entry in entries if entry.get('stage') == 'PS')}")
+    check("DXVK draws with its optimized pipelines", linked == [], linked)
 
 
 def texels(name, **args):

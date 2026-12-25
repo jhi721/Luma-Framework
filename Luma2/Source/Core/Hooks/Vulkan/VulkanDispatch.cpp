@@ -1,5 +1,6 @@
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <shared_mutex>
@@ -7,6 +8,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "Hooks/Vulkan/VulkanQueues.hpp"
 
@@ -24,8 +26,7 @@ auto& devices = *new std::unordered_map<const void*, std::shared_ptr<DeviceDispa
 std::atomic<uint64_t> device_generation = 1;
 
 std::shared_mutex surface_mutex;
-std::unordered_map<VkSurfaceKHR, HWND> surfaces;
-VkSurfaceKHR last_surface = VK_NULL_HANDLE;
+std::vector<std::pair<VkSurfaceKHR, HWND>> surfaces; // The newest last
 
 std::shared_mutex queue_mutex;
 std::unordered_map<VkQueue, uint32_t> queue_families;
@@ -215,8 +216,8 @@ void RegisterSurface(VkSurfaceKHR surface, HWND hwnd)
    if (surface == VK_NULL_HANDLE || !hwnd)
       return;
    std::unique_lock lock(surface_mutex);
-   surfaces[surface] = hwnd;
-   last_surface = surface;
+   std::erase_if(surfaces, [&](const auto& other) { return other.first == surface; });
+   surfaces.emplace_back(surface, hwnd);
 }
 
 void UnregisterSurface(VkSurfaceKHR surface)
@@ -224,9 +225,7 @@ void UnregisterSurface(VkSurfaceKHR surface)
    if (surface == VK_NULL_HANDLE)
       return;
    std::unique_lock lock(surface_mutex);
-   surfaces.erase(surface);
-   if (last_surface == surface)
-      last_surface = VK_NULL_HANDLE;
+   std::erase_if(surfaces, [&](const auto& other) { return other.first == surface; });
 }
 
 HWND FindSurfaceWindow(VkSurfaceKHR surface)
@@ -234,15 +233,14 @@ HWND FindSurfaceWindow(VkSurfaceKHR surface)
    if (surface == VK_NULL_HANDLE)
       return nullptr;
    std::shared_lock lock(surface_mutex);
-   const auto it = surfaces.find(surface);
+   const auto it = std::ranges::find(surfaces, surface, &std::pair<VkSurfaceKHR, HWND>::first);
    return it != surfaces.end() ? it->second : nullptr;
 }
 
 HWND GetLastSurfaceWindow()
 {
    std::shared_lock lock(surface_mutex);
-   const auto it = surfaces.find(last_surface);
-   return it != surfaces.end() ? it->second : nullptr;
+   return surfaces.empty() ? nullptr : surfaces.back().second;
 }
 
 uint32_t GetDeviceCount()

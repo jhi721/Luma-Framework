@@ -12,6 +12,7 @@
 
 #include "Compatibility/CompatibilityModule.hpp"
 #include "DeviceData/DeviceData.hpp"
+#include "Effects/FrameGeneration/FrameGenerationKeys.hpp"
 #include "Effects/FrameGeneration/Vulkan/VulkanFrameGenerationProviders.hpp"
 #include "Effects/LowLatency/LowLatencyModule.hpp"
 #include "Hooks/HookScope.hpp"
@@ -19,6 +20,8 @@
 #include "Hooks/Vulkan/VulkanQueues.hpp"
 #include "Log/Log.hpp"
 #include "Resources/Vulkan/VulkanResourceDatabase.hpp"
+#include "Settings/Settings.hpp"
+#include "Settings/SettingsRegistry.hpp"
 #include "System/MonitorDisplay.hpp"
 
 namespace Luma {
@@ -497,6 +500,37 @@ DevicePlan::DevicePlan(DevicePlan&&) noexcept = default;
 DevicePlan& DevicePlan::operator=(DevicePlan&&) noexcept = default;
 DevicePlan::~DevicePlan() = default;
 
+std::optional<AdaptedApplication> AdaptApplication(const VkApplicationInfo& application)
+{
+   constexpr uint32_t VENDOR_NVIDIA = 0x10DE;
+   const std::vector<Type> candidates = IsSelected() ? GetCandidates(GetProvider(), VENDOR_NVIDIA) : std::vector<Type>();
+   if (candidates.empty() || candidates.front() != Type::DlssG || !application.pEngineName || std::string_view(application.pEngineName) != "DXVK")
+      return std::nullopt;
+   const bool asks_for_nvidia = GetProvider() == FG::Provider::DlssG;
+   const std::optional<VkApplicationInfo> info = AdaptDxvk(application, asks_for_nvidia);
+   return info ? std::optional(AdaptedApplication{.info = *info, .asked_for_nvidia = asks_for_nvidia}) : std::nullopt;
+}
+
+void RestoreEnvironment()
+{
+   RestoreDxvk();
+}
+
+std::vector<std::string_view> GetHiddenExtensions(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance)
+{
+   std::vector<std::string_view> extensions;
+   if (!IsSelected() || Hooks::Vulkan::IsLayer() || !instance.get_physical_device_properties)
+      return extensions;
+   VkPhysicalDeviceProperties properties = {};
+   instance.get_physical_device_properties(physical_device, &properties);
+   for (const Type type : GetCandidates(GetProvider(), properties.vendorID))
+   {
+      if (const std::unique_ptr<Provider> provider = CreateProvider(type))
+         extensions.append_range(provider->GetRefusedExtensions());
+   }
+   return extensions;
+}
+
 std::vector<DevicePlan> PlanDevice(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch* instance, const VkDeviceCreateInfo& game)
 {
    std::vector<DevicePlan> plans;
@@ -518,7 +552,13 @@ std::vector<DevicePlan> PlanDevice(VkPhysicalDevice physical_device, const Hooks
       plan.provider = CreateProvider(type);
       if (!plan.provider)
          continue;
-      std::expected<Hooks::Vulkan::DeviceAdditions, std::string> additions = plan.provider->Prepare(physical_device, *instance, game);
+      if (const auto refused = std::ranges::find_first_of(extensions, plan.provider->GetRefusedExtensions(), std::ranges::equal_to{}, [](const char* name) { return std::string_view(name); });
+         refused != extensions.end())
+      {
+         ReportUnavailable(*plan.provider, std::format("the game uses {}", *refused));
+         continue;
+      }
+      std::expected<Hooks::Vulkan::DeviceAdditions, std::string> additions = plan.provider->Prepare(physical_device, *instance);
       if (!additions)
       {
          ReportUnavailable(*plan.provider, additions.error());
@@ -700,6 +740,9 @@ void UpdateAtPresent(const DeviceDispatch& dispatch, std::span<const VkSwapchain
       std::unique_lock lock(unavailable_mutex);
       info.unavailable_reason = unavailable_reason;
       lock.unlock();
+      // Whatever the device lacks, it was made for another choice
+      if (const Settings::Setting* const setting = Settings::Find(Keys::FG_PROVIDER.key); setting && IsSelected() && Settings::IsRestartPending(*setting))
+         info.unavailable_reason = PICKED_LATER;
       return PublishRuntimeInfo(info);
    }
    DeviceState& state = GetState(dispatch);

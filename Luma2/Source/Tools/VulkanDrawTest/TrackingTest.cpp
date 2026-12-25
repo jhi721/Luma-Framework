@@ -344,6 +344,19 @@ void TestEvent(Test& test)
    Expect("the game's clear after it", test.Read<float>(), 0.625f);
 }
 
+// Commands of extensions the device may not have
+void TestCommands(Test& test, HMODULE luma, VkPipeline compute)
+{
+   const Buffer indices = CreateBuffer(64, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+   std::string failed;
+   test.Run([&](VkCommandBuffer commands) {
+      vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, compute);
+      vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, test.other_layout, 0, 1, &test.other_set, 0, nullptr);
+      failed = Get<const char* (*)(VkCommandBuffer, VkBuffer)>(luma, "LumaTrackingCheckCommands")(commands, indices.buffer);
+   });
+   Report(failed.empty(), "a dispatch with first groups, ray tracing after a pass and a depth bias in another format", failed);
+}
+
 // The last subpass reads what the first one draws to: that's how a pass of Luma's finds it once it left the game's
 void TestSubpasses(Test& test)
 {
@@ -1423,9 +1436,10 @@ void TestShaderObjects(Test& test, HMODULE luma)
    Expect("the game's while Luma's shaders are unloaded", dispatch(TrackingStep::None, 0), 1u);
    WriteReplacement("? 2 :", "? 6 :");
    load(true);
+   // It's compiled below the normal priority, in 32 bit by another process: builds beside the test can hold it up
    const uint64_t start = GetTickCount64();
    uint32_t written = 0;
-   while ((written = dispatch(TrackingStep::None, 0)) != 6 && GetTickCount64() - start < 10'000)
+   while ((written = dispatch(TrackingStep::None, 0)) != 6 && GetTickCount64() - start < 60'000)
       test.present();
    Expect("the replaced one after its file changed", written, 6u);
    vkDestroyShaderEXT(device, compute, nullptr);
@@ -1762,6 +1776,7 @@ int main(int argc, char** argv)
    TestStrides(test);
    TestScopes(test, compute);
    TestEvent(test);
+   TestCommands(test, luma, compute);
    TestSubpasses(test);
    TestLayers(test);
    TestLocations(test);

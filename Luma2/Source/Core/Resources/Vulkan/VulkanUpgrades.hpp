@@ -12,6 +12,7 @@
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 #include "Resources/ResourceChains.hpp"
 #include "Resources/ResourceUpgrades.hpp"
+#include "Utils/Vulkan/VulkanArena.hpp"
 
 // Texture upgrades on Vulkan. An image the rules pick is created in the upgraded format itself: its memory requirements are asked for after
 // that, so the game makes room for it. What names a format follows the image: its views, a twin of each render pass and pipeline that draw to
@@ -77,7 +78,8 @@ Stats GetStats();
 class ImageRequest
 {
 public:
-   ImageRequest(const DeviceDispatch& dispatch, const VkImageCreateInfo& game);
+   // `upgrades`: false for one that keeps its format and size whatever the rules want
+   ImageRequest(const DeviceDispatch& dispatch, const VkImageCreateInfo& game, bool upgrades = true);
    ImageRequest(const ImageRequest&) = delete;
    ImageRequest& operator=(const ImageRequest&) = delete;
 
@@ -126,6 +128,10 @@ private:
    VkImageFormatListCreateInfo formats = {};
 };
 
+// The game asked for the memory of an image ahead of it (vkGetDeviceImageMemoryRequirements), `game` is its own create info
+void OnTellRequirements(const DeviceDispatch& dispatch, const VkDeviceImageMemoryRequirements& game, const VkMemoryRequirements& told);
+// Whether the image `made` fits into the memory the game was told of. The rules, or what is known of such images, can have changed since.
+bool FitsToldRequirements(const DeviceDispatch& dispatch, const VkImageCreateInfo& game, const VkImageCreateInfo& made);
 // After it was created from `request`'s info, with `usage`
 void AddImage(const DeviceDispatch& dispatch, VkImage image, const ImageRequest& request, VkImageUsageFlags usage);
 // The swapchain images the game gets, in the format they're created in: the game's unless Display::Swapchain::Options::upgrade_buffer asks for
@@ -168,6 +174,8 @@ private:
 
 // The code with the storage images of upgraded formats declared without one. Empty to use it as it is.
 std::vector<uint32_t> PatchShader(DeviceState& state, std::span<const uint32_t> code);
+// The same for the code that stages have in place of a module. False when they stay.
+bool PatchInlineCode(DeviceState& state, std::span<VkPipelineShaderStageCreateInfo> stages, Utils::Vulkan::Arena& arena);
 
 // Upgrades by shader output: a graphics pipeline with the pixel shader `shader_hash`, for the subpass of a pass (null with dynamic rendering).
 // Kept when it's one of Chains' seeds.

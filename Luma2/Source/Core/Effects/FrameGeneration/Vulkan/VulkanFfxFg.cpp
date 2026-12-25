@@ -56,7 +56,8 @@ constexpr std::array<std::string_view, 13> REFUSED_EXTENSIONS = {VK_KHR_PRESENT_
 // Version 4.0.2.4555 presents on a thread of its own, and tells that a present is done when its commands are submitted. Then its waits (for each
 // change of its configuration too) use the queue during the present, which Vulkan forbids and can deadlock, and end before it. It also has the
 // game's queue wait for what that thread has yet to submit, and then no binary semaphore the game signals there can be waited for. So five of its
-// imports are Luma's, for this version alone: another may count or wait in another way. It has two more bugs: ComposeFrame has the one that needs
+// imports are Luma's, for this version alone: another may count or wait in another way. It has three more bugs: without an image to present (the
+// window has a new size), its thread still signals the semaphore of image 0, which DropImageSignal takes out, ComposeFrame has the one that needs
 // Luma's code, and it leaks a semaphore per image with each swapchain, which stays.
 constexpr uint64_t KNOWN_VERSION = 0x0004'0000'0002'11CB; // 4.0.2.4555
 
@@ -107,6 +108,18 @@ bool AreWaitsSubmitted(std::span<const VkSubmitInfo> submits)
    return true;
 }
 
+// Of a submission to the presenting queue without commands: the image's semaphore, the only binary one and the first. No present waits for it then,
+// and one of before may still do. The timeline semaphores stay, the game's queue waits for them.
+void DropImageSignal(VkSubmitInfo& submit, VkTimelineSemaphoreSubmitInfo& timeline)
+{
+   if (submit.commandBufferCount != 0 || std::min(submit.signalSemaphoreCount, timeline.signalSemaphoreValueCount) == 0 || timeline.pSignalSemaphoreValues[0] != 0)
+      return;
+   submit.signalSemaphoreCount--;
+   submit.pSignalSemaphores++;
+   timeline.signalSemaphoreValueCount--;
+   timeline.pSignalSemaphoreValues++;
+}
+
 VkResult VKAPI_CALL LibraryQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence)
 {
    if (queue != present_thread.queue)
@@ -114,6 +127,16 @@ VkResult VKAPI_CALL LibraryQueueSubmit(VkQueue queue, uint32_t count, const VkSu
       std::unique_lock lock(present_thread.mutex);
       if (!present_thread.changed.wait_for(lock, std::chrono::seconds(2), [&] { return AreWaitsSubmitted({submits, count}); }))
          Log::Warning("FG FSR: a submission waits for one that never came");
+   }
+   VkSubmitInfo presenting;
+   VkTimelineSemaphoreSubmitInfo presenting_timeline;
+   if (const VkTimelineSemaphoreSubmitInfo* const timeline = queue == present_thread.queue && count == 1 ? FindTimeline(*submits) : nullptr)
+   {
+      presenting = *submits;
+      presenting_timeline = *timeline;
+      presenting.pNext = &presenting_timeline; // The library chains nothing else
+      DropImageSignal(presenting, presenting_timeline);
+      submits = &presenting;
    }
    VkResult result;
    {
@@ -285,13 +308,10 @@ public:
 
    const Capabilities& GetCapabilities() const override { return capabilities; }
 
-   std::expected<Hooks::Vulkan::DeviceAdditions, std::string> Prepare(VkPhysicalDevice, const Hooks::Vulkan::InstanceDispatch& instance, const VkDeviceCreateInfo& game) override
+   std::span<const std::string_view> GetRefusedExtensions() const override { return REFUSED_EXTENSIONS; }
+
+   std::expected<Hooks::Vulkan::DeviceAdditions, std::string> Prepare(VkPhysicalDevice, const Hooks::Vulkan::InstanceDispatch& instance) override
    {
-      for (const std::string_view extension : std::span(game.ppEnabledExtensionNames, game.enabledExtensionCount))
-      {
-         if (std::ranges::contains(REFUSED_EXTENSIONS, extension))
-            return std::unexpected(std::format("the game uses {}", extension));
-      }
       if (const std::string error = LoadApi(api); !error.empty())
          return std::unexpected(error);
       get_format_properties = instance.get_physical_device_format_properties;

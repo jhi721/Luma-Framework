@@ -19,6 +19,7 @@
 #include "Shaders/ShadersModule.hpp"
 #include "Tracking/Vulkan/VulkanCommands.hpp"
 #include "Tracking/Vulkan/VulkanPasses.hpp"
+#include "Hooks/Vulkan/VulkanFeatureHooks.hpp"
 #include "Utils/Files.hpp"
 #include "Utils/Hash.hpp"
 
@@ -86,6 +87,8 @@ DrawResult OnCall(const Game::Vulkan::Call& call)
 {
    SplitBefore(call);
    result.calls++;
+   if (call.dispatch)
+      result.base = call.dispatch->base;
    if (step == TrackingStep::Overrides || step == TrackingStep::Images)
       return CallWithOverrides(call);
    if (const auto recorded = Vk::FindCommandBuffer(*Hooks::Vulkan::FindDevice(call.device), call.command_buffer))
@@ -369,7 +372,21 @@ struct Device
       functions.CmdBindPipeline = [](VkCommandBuffer, VkPipelineBindPoint, VkPipeline pipeline) { Tell("pipeline {}", Vk::ToId(pipeline)); };
       functions.CmdBindDescriptorBuffersEXT = [](VkCommandBuffer, uint32_t, const VkDescriptorBufferBindingInfoEXT*) { Tell("buffers"); };
       functions.CmdSetDescriptorBufferOffsetsEXT = [](VkCommandBuffer, VkPipelineBindPoint bind_point, VkPipelineLayout, uint32_t set, uint32_t, const uint32_t*, const VkDeviceSize* offsets) {
-         Tell("{} set {} at {}", bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ? "compute" : "graphics", set, *offsets);
+         Tell("{} set {} at {}", bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ? "compute" : bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ? "graphics"
+                                                                                                                                          : "rays",
+            set, *offsets);
+      };
+      functions.CmdBindDescriptorSets = [](VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*) { Tell("sets"); };
+      functions.CmdBindResourceHeapEXT = [](VkCommandBuffer, const VkBindHeapInfoEXT*) { Tell("resources"); };
+      functions.CmdBindSamplerHeapEXT = [](VkCommandBuffer, const VkBindHeapInfoEXT*) { Tell("samplers"); };
+      functions.CmdPushDescriptorSet = [](VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t count, const VkWriteDescriptorSet* writes) {
+         for (const VkWriteDescriptorSet& write : std::span(writes, count))
+         {
+            const auto* structures = static_cast<const VkWriteDescriptorSetAccelerationStructureKHR*>(write.pNext);
+            Tell("push {}: {}", write.dstBinding,
+               structures ? Vk::ToId(*structures->pAccelerationStructures) : write.pBufferInfo ? Vk::ToId(write.pBufferInfo->buffer)
+                                                                                               : Vk::ToId(write.pImageInfo->imageView));
+         }
       };
       functions.CmdPushConstants = [](VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t, uint32_t, const void*) { Tell("constants"); };
       functions.CmdPushDataEXT = [](VkCommandBuffer, const VkPushDataInfoEXT*) { Tell("data"); };
@@ -461,6 +478,63 @@ void CheckDescriptorBuffers()
    Vk::OnSetDescriptorBufferOffsets(test.dispatch, test.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, {&INDEX, 1}, &SECOND);
    Vk::OnSetDescriptorBufferOffsets(test.dispatch, test.commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, {&INDEX, 1}, &THIRD);
    Expect("descriptor buffers for compute", test.Restore(VK_PIPELINE_BIND_POINT_COMPUTE), std::string("buffers; graphics set 1 at 64; graphics set 0 at 128; compute set 0 at 192; "));
+
+   Device rays;
+   rays.dispatch.objects->pipeline_layouts.Add(layout, std::make_shared<Vk::PipelineLayout>(Vk::PipelineLayout{.sets = {set_layout}}));
+   Vk::OnBindDescriptorBuffers(rays.dispatch, rays.commands, {&buffer, 1});
+   Vk::OnSetDescriptorBufferOffsets(rays.dispatch, rays.commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, layout, 0, {&INDEX, 1}, &FIRST);
+   Expect("the offsets for ray tracing after a compute pass", rays.Restore(VK_PIPELINE_BIND_POINT_COMPUTE), std::string("buffers; rays set 0 at 64; "));
+}
+
+void CheckHeaps()
+{
+   Device test;
+   Vk::Objects& objects = *test.dispatch.objects;
+   const auto layout = Fake<VkPipelineLayout>(1);
+   const auto set = Fake<VkDescriptorSet>(1);
+   const auto set_layout = std::make_shared<Vk::SetLayout>();
+   objects.pipeline_layouts.Add(layout, std::make_shared<Vk::PipelineLayout>(Vk::PipelineLayout{.sets = {set_layout}}));
+   const auto bind_set = [&] { Vk::OnBindSets(test.dispatch, test.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, {&set, 1}, {&set, 1}, {}); };
+   const auto bind_heap = [&](bool samplers) { Vk::OnBindHeap(test.dispatch, test.commands, samplers, {.sType = VK_STRUCTURE_TYPE_BIND_HEAP_INFO_EXT, .heapRange = {.address = 4096, .size = 4096}}); };
+   constexpr std::array<std::byte, 8> VALUES = {};
+   bind_set();
+   Vk::OnPushConstants(test.dispatch, test.commands, layout, VK_SHADER_STAGE_ALL, 0, VALUES);
+   Expect("a set and constants", test.Restore(), std::string("sets; constants; "));
+   bind_heap(false);
+   bind_heap(true);
+   Expect("heaps take their place", test.Restore(), std::string("resources; samplers; "));
+   Vk::OnPushData(test.dispatch, test.commands, 0, VALUES);
+   Expect("push data is with the heaps", test.Restore(), std::string("resources; samplers; data; "));
+   bind_set();
+   Expect("a set takes the place of all three", test.Restore(), std::string("sets; "));
+
+   Vk::OnPushConstants(test.dispatch, test.commands, layout, VK_SHADER_STAGE_ALL, 0, VALUES);
+   Vk::OnExecuteCommands(test.dispatch, test.commands, {&test.secondary, 1});
+   Expect("nothing is known after a secondary command buffer", test.Restore(), std::string());
+}
+
+// The layout is one the game only described
+void CheckUnknownLayout()
+{
+   Device test;
+   const auto get_error = [&] { return Vk::GetRestoreError(*test.dispatch.objects, test.Recorded(), VK_PIPELINE_BIND_POINT_COMPUTE).empty(); };
+   constexpr std::array<std::byte, 8> VALUES = {};
+   Vk::OnPushConstants(test.dispatch, test.commands, Fake<VkPipelineLayout>(1), VK_SHADER_STAGE_ALL, 0, VALUES);
+   Expect("constants can be restored", get_error(), true);
+   Vk::OnPushConstants(test.dispatch, test.commands, VK_NULL_HANDLE, VK_SHADER_STAGE_ALL, 0, VALUES);
+   Expect("constants without a layout can", get_error(), false);
+}
+
+void CheckSuspended()
+{
+   Device test;
+   const auto get_error = [&] { return Vk::GetPassError(test.Recorded(), VK_PIPELINE_BIND_POINT_COMPUTE).empty(); };
+   Vk::OnBeginRendering(test.dispatch, test.commands, {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = VK_RENDERING_SUSPENDING_BIT, .layerCount = 1});
+   Vk::OnEndPass(test.dispatch, test.commands);
+   Expect("a pass can run between the parts of a suspended rendering", get_error(), false);
+   Vk::OnBeginRendering(test.dispatch, test.commands, {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = VK_RENDERING_RESUMING_BIT, .layerCount = 1});
+   Vk::OnEndPass(test.dispatch, test.commands);
+   Expect("one can after its last part", get_error(), true);
 }
 
 void CheckPushes()
@@ -487,10 +561,29 @@ void CheckPushes()
    Expect("descriptors pushed with an identical layout", push(2, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER), 2u);
    Expect("descriptors pushed with another layout", push(3, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER), 1u);
 
+   Device nulls;
+   const auto layout = Fake<VkPipelineLayout>(1);
+   const auto set = std::make_shared<Vk::SetLayout>();
+   constexpr VkDescriptorType TYPES[] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
+   for (uint32_t i = 0; i < std::size(TYPES); i++)
+      set->bindings[i] = {.type = TYPES[i], .count = 1};
+   nulls.dispatch.objects->pipeline_layouts.Add(layout, std::make_shared<Vk::PipelineLayout>(Vk::PipelineLayout{.sets = {set}}));
+   constexpr VkDescriptorBufferInfo NO_BUFFER = {.range = VK_WHOLE_SIZE};
+   constexpr VkDescriptorImageInfo NO_IMAGE = {};
+   const VkDescriptorBufferInfo unknown = {.buffer = Fake<VkBuffer>(9), .range = 16};
+   const auto structure = Fake<VkAccelerationStructureKHR>(5);
+   const VkWriteDescriptorSetAccelerationStructureKHR structures = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, .accelerationStructureCount = 1, .pAccelerationStructures = &structure};
+   const VkWriteDescriptorSet writes[] = {{.dstBinding = 0, .descriptorCount = 1, .descriptorType = TYPES[0], .pBufferInfo = &NO_BUFFER},
+      {.dstBinding = 1, .descriptorCount = 1, .descriptorType = TYPES[1], .pImageInfo = &NO_IMAGE}, {.pNext = &structures, .dstBinding = 2, .descriptorCount = 1, .descriptorType = TYPES[2]},
+      {.dstBinding = 3, .descriptorCount = 1, .descriptorType = TYPES[3], .pBufferInfo = &unknown}};
+   Vk::OnPushDescriptors(nulls.dispatch, nulls.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, writes, {});
+   Expect("null descriptors and an acceleration structure are pushed again, an unknown buffer isn't", nulls.Restore(), std::string("push 0: 0; push 1: 0; push 2: 5; "));
+
    constexpr std::array<std::byte, 16> VALUES = {};
    Device constants;
    Vk::OnPushConstants(constants.dispatch, constants.commands, Fake<VkPipelineLayout>(1), VK_SHADER_STAGE_ALL, 0, VALUES);
-   Vk::OnPushConstants(constants.dispatch, constants.commands, VK_NULL_HANDLE, 0, 0, std::span(VALUES).first(8));
+   Vk::OnPushData(constants.dispatch, constants.commands, 0, std::span(VALUES).first(8));
    Expect("push data after push constants", constants.Restore(), std::string("data; "));
    Expect("the size of the push data", constants.State().push_constants.size(), 8u);
    Vk::OnPushConstants(constants.dispatch, constants.commands, Fake<VkPipelineLayout>(1), VK_SHADER_STAGE_ALL, 0, VALUES);
@@ -569,6 +662,18 @@ void CheckObjects()
    Expect("a pipeline destroyed as often as it was made", first.dispatch.objects->pipelines.Find(Fake<VkPipeline>(1)) != nullptr, false);
 }
 
+void CheckSurfaces()
+{
+   const auto first = Fake<VkSurfaceKHR>(1), second = Fake<VkSurfaceKHR>(2);
+   Hooks::Vulkan::RegisterSurface(first, Fake<HWND>(10));
+   Hooks::Vulkan::RegisterSurface(second, Fake<HWND>(20));
+   Expect("the window of the last surface", uint64_t(Hooks::Vulkan::GetLastSurfaceWindow()), 20u);
+   Hooks::Vulkan::UnregisterSurface(second);
+   Expect("the one once that surface is destroyed", uint64_t(Hooks::Vulkan::GetLastSurfaceWindow()), 10u);
+   Hooks::Vulkan::UnregisterSurface(first);
+   Expect("the one without surfaces", uint64_t(Hooks::Vulkan::GetLastSurfaceWindow()), 0u);
+}
+
 // The disk takes nothing: a lock on the file's bytes stands for a full one
 void CheckFiles()
 {
@@ -595,10 +700,64 @@ extern "C" __declspec(dllexport) const char* LumaTrackingCheck()
    CheckDynamicState();
    CheckVertexBuffers();
    CheckDescriptorBuffers();
+   CheckHeaps();
+   CheckUnknownLayout();
+   CheckSuspended();
    CheckPushes();
    CheckLayouts();
    CheckRenderPasses();
    CheckObjects();
+   CheckSurfaces();
    CheckFiles();
+   return failed.c_str();
+}
+
+// The game's commands with functions of the driver's that only tell what they got: the device needs none of their extensions. In a recording with a compute
+// pipeline and its set bound. A line for each failure.
+extern "C" __declspec(dllexport) const char* LumaTrackingCheckCommands(VkCommandBuffer commands, VkBuffer indices)
+{
+   failed.clear();
+   told.clear();
+   const std::shared_ptr<Hooks::Vulkan::DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(device);
+   Hooks::Vulkan::DeviceFunctions& functions = dispatch->functions;
+   const Hooks::Vulkan::DeviceFunctions driver = functions;
+   Vk::CommandBuffer::State& state = Vk::FindCommandBuffer(*dispatch, commands)->state;
+   const auto get = [](auto function, const char* name) { return reinterpret_cast<decltype(function)>(Hooks::Vulkan::LookupFeatureDetour(name)); };
+
+   functions.CmdDispatchBase = [](VkCommandBuffer, uint32_t x, uint32_t y, uint32_t z, uint32_t, uint32_t, uint32_t) { Tell("dispatch from {} {} {}", x, y, z); };
+   get(functions.CmdDispatchBase, "vkCmdDispatchBase")(commands, 1, 2, 3, 4, 5, 6);
+   Expect("the first groups the event is told", std::format("{} {} {}", result.base[0], result.base[1], result.base[2]), std::string("1 2 3"));
+   Expect("those the driver gets", std::exchange(told, {}), std::string("dispatch from 1 2 3; "));
+
+   functions.CmdTraceRaysIndirect2KHR = [](VkCommandBuffer traced, VkDeviceAddress) {
+      const std::array<bool, 2> clobbered = Vk::FindCommandBuffer(*Hooks::Vulkan::FindDevice(device), traced)->state.clobbered;
+      Tell("rays with {}", clobbered[0] || clobbered[1] ? "Luma's state" : "the game's");
+   };
+   step = TrackingStep::Event;
+   get(functions.CmdBindIndexBuffer, "vkCmdBindIndexBuffer")(commands, indices, 0, VK_INDEX_TYPE_UINT16);
+   step = TrackingStep::None;
+   Expect("a pass at an event leaves its state", state.clobbered[0] || state.clobbered[1], true);
+   get(functions.CmdTraceRaysIndirect2KHR, "vkCmdTraceRaysIndirect2KHR")(commands, 4096);
+   Expect("ray tracing after it", std::exchange(told, {}), std::string("rays with the game's; "));
+
+   functions.CmdSetDepthBias2EXT = [](VkCommandBuffer, const VkDepthBiasInfoEXT* info) {
+      const auto* representation = static_cast<const VkDepthBiasRepresentationInfoEXT*>(info->pNext);
+      Tell("bias {} as {}", info->depthBiasConstantFactor, representation ? int(representation->depthBiasRepresentation) : -1);
+   };
+   {
+      const VkDepthBiasRepresentationInfoEXT representation = {
+         .sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT, .depthBiasRepresentation = VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT};
+      const VkDepthBiasInfoEXT info = {.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT, .pNext = &representation, .depthBiasConstantFactor = 2.f};
+      get(functions.CmdSetDepthBias2EXT, "vkCmdSetDepthBias2EXT")(commands, &info);
+   }
+   told.clear();
+   for (const Vk::DynamicState& dynamic : state.dynamic)
+   {
+      if (dynamic.state == VK_DYNAMIC_STATE_DEPTH_BIAS)
+         dynamic.replay(functions, commands);
+   }
+   Expect("the depth bias that is set again", std::exchange(told, {}), std::string("bias 2 as 2; "));
+   std::erase_if(state.dynamic, [](const Vk::DynamicState& dynamic) { return dynamic.state == VK_DYNAMIC_STATE_DEPTH_BIAS; });
+   functions = driver;
    return failed.c_str();
 }

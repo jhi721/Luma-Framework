@@ -375,6 +375,7 @@ RecordedCall DescribeCall(const Shaders::Store* store, const CommandBuffer& comm
    event.thread = GetCurrentThreadId();
    event.pipeline_hash = pipeline.hash;
    event.native_object = uintptr_t(ToId(pipeline.handle));
+   event.linked_pipeline = pipeline.is_linked;
    event.vertex_or_index_count = call.count;
    event.instance_count = call.instances;
    event.start_vertex_or_index = call.first;

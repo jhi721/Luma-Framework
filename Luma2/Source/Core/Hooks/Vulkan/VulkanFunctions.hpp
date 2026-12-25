@@ -20,6 +20,7 @@ using PFN_vkCmdPushConstants2 = PFN_vkCmdPushConstants2KHR;
 using PFN_vkCmdPushDescriptorSet = PFN_vkCmdPushDescriptorSetKHR;
 using PFN_vkCmdPushDescriptorSet2 = PFN_vkCmdPushDescriptorSet2KHR;
 using PFN_vkCmdPushDescriptorSetWithTemplate = PFN_vkCmdPushDescriptorSetWithTemplateKHR;
+using PFN_vkCmdSetLineStipple = PFN_vkCmdSetLineStippleKHR;
 using PFN_vkCmdPushDescriptorSetWithTemplate2 = PFN_vkCmdPushDescriptorSetWithTemplate2KHR;
 using PFN_vkCmdSetRenderingAttachmentLocations = PFN_vkCmdSetRenderingAttachmentLocationsKHR;
 using PFN_vkCmdSetRenderingInputAttachmentIndices = PFN_vkCmdSetRenderingInputAttachmentIndicesKHR;
@@ -342,8 +343,7 @@ using PFN_vkCmdEndRendering2 = PFN_vkCmdEndRendering2KHR;
    X(State, CmdSetExtraPrimitiveOverestimationSizeEXT) \
    X(State, CmdSetFragmentShadingRateEnumNV) \
    X(State, CmdSetFragmentShadingRateKHR) \
-   X(State, CmdSetLineStippleEXT) \
-   X(State, CmdSetLineStippleKHR) \
+   X(State, CmdSetLineStipple) \
    X(State, CmdSetPerformanceMarkerINTEL) \
    X(State, CmdSetPerformanceOverrideINTEL) \
    X(State, CmdSetPerformanceStreamMarkerINTEL) \

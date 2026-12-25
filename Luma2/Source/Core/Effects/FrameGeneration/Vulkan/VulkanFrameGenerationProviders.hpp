@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
@@ -58,10 +59,11 @@ public:
    virtual Type GetType() const = 0;
    virtual std::optional<LowLatencyType> GetLowLatency() const = 0;
    virtual const Capabilities& GetCapabilities() const = 0;
+   // Of the device: a game that uses one can't have the provider. Literals.
+   virtual std::span<const std::string_view> GetRefusedExtensions() const = 0;
 
-   // In vkCreateDevice: what the device needs, or why the provider can't run on it. `game` is what the game asks for.
-   virtual std::expected<Hooks::Vulkan::DeviceAdditions, std::string> Prepare(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance,
-      const VkDeviceCreateInfo& game) = 0;
+   // In vkCreateDevice: what the device needs, or why the provider can't run on it.
+   virtual std::expected<Hooks::Vulkan::DeviceAdditions, std::string> Prepare(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance) = 0;
    // By request of the additions. The dispatch's functions are still the driver's.
    virtual void OnCreateDevice(const DeviceDispatch& dispatch, std::span<const Hooks::Vulkan::AddedQueues> queues) = 0;
 
@@ -90,6 +92,13 @@ public:
    virtual bool TurnOff() = 0;
 };
 
+// What NVIDIA's driver is told of a DXVK instance DLSS-G may run on, before it's made. Nothing without such a GPU. In any app whose engine is named "DXVK",
+// the driver (610.88) doesn't return from one of the first presents of Streamline's pacer. `wants_nvidia`: DXVK is also told not to pass the GPU off as
+// AMD's, after which games can use NVIDIA's own functions too.
+std::optional<VkApplicationInfo> AdaptDxvk(const VkApplicationInfo& application, bool wants_nvidia);
+void RestoreDxvk();
+// Why a provider can't start on what was made before it was picked
+inline constexpr const char* PICKED_LATER = "it was picked after the game's start: restart the game";
 std::unique_ptr<Provider> CreateDlssG();
 std::unique_ptr<Provider> CreateFsrFg();
 } // namespace Vulkan

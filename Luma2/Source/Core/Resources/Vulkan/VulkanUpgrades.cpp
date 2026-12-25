@@ -17,6 +17,7 @@
 #include "Resources/Vulkan/VulkanScaling.hpp"
 #include "Resources/Vulkan/VulkanUpgradesState.hpp"
 #include "Shaders/ShaderSpirv.hpp"
+#include "Tracking/Vulkan/VulkanObjects.hpp"
 #include "Utils/Vulkan/VulkanChain.hpp"
 #include "Utils/Vulkan/VulkanFormat.hpp"
 
@@ -32,6 +33,16 @@ constexpr uint32_t UNKNOWN_STORAGE_FORMAT = 0; // SpvImageFormatUnknown
 
 // Changes when a command buffer is freed: the threads' cached one is found again
 std::atomic<uint64_t> recordings_generation = 1;
+
+// What tells the images the game describes apart, but for the contents of their extensions
+std::vector<uint32_t> GetKind(const VkImageCreateInfo& info)
+{
+   std::vector<uint32_t> kind = {info.flags, uint32_t(info.imageType), uint32_t(info.format), info.extent.width, info.extent.height, info.extent.depth, info.mipLevels, info.arrayLayers, uint32_t(info.samples),
+      uint32_t(info.tiling), info.usage, uint32_t(info.sharingMode)};
+   for (const auto* next = static_cast<const VkBaseInStructure*>(info.pNext); next; next = next->pNext)
+      kind.push_back(uint32_t(next->sType));
+   return kind;
+}
 
 bool IsInteger(VkFormat format)
 {
@@ -407,11 +418,12 @@ void OnDestroyDevice(VkDevice device)
    state.plain_images.RemoveIf(all);
 }
 
-ImageRequest::ImageRequest(const DeviceDispatch& dispatch, const VkImageCreateInfo& game) : info(game), game_format(game.format), game_extent(game.extent), game_usage(game.usage), game_flags(game.flags)
+ImageRequest::ImageRequest(const DeviceDispatch& dispatch, const VkImageCreateInfo& game, bool upgrades) : info(game), game_format(game.format), game_extent(game.extent), game_usage(game.usage), game_flags(game.flags)
 {
    if (!HasUpgrades(dispatch) || !Mirrors::AreUpgradesOn())
       return;
-   Upgrade(dispatch);
+   if (upgrades)
+      Upgrade(dispatch);
    if (!upgrade)
       PrepareResolves(dispatch);
 }
@@ -611,6 +623,43 @@ void ImageRequest::Upgrade(const DeviceDispatch& dispatch)
       LogOnce(state, std::format("a {}x{} image shaders can write to as a storage image is resized: their dispatches stay as large as the game makes them", game.extent.width, game.extent.height));
 }
 
+void OnTellRequirements(const DeviceDispatch& dispatch, const VkDeviceImageMemoryRequirements& game, const VkMemoryRequirements& told)
+{
+   // The planes of a disjoint one have memory of their own, and none is upgraded
+   if (!HasUpgrades(dispatch) || (game.pCreateInfo->flags & VK_IMAGE_CREATE_DISJOINT_BIT))
+      return;
+   constexpr size_t MAX_KINDS = 4096; // A game that makes images of ever new sizes
+   DeviceState& state = *dispatch.upgrades;
+   std::scoped_lock lock(state.told_mutex);
+   if (state.told_requirements.size() >= MAX_KINDS)
+      state.told_requirements.clear();
+   state.told_requirements[GetKind(*game.pCreateInfo)] = told;
+}
+
+bool FitsToldRequirements(const DeviceDispatch& dispatch, const VkImageCreateInfo& game, const VkImageCreateInfo& made)
+{
+   if (!HasUpgrades(dispatch) || !dispatch.functions.GetDeviceImageMemoryRequirements)
+      return true;
+   DeviceState& state = *dispatch.upgrades;
+   VkMemoryRequirements told;
+   {
+      std::scoped_lock lock(state.told_mutex);
+      const auto it = state.told_requirements.find(GetKind(game));
+      if (it == state.told_requirements.end())
+         return true;
+      told = it->second;
+   }
+   const VkDeviceImageMemoryRequirements info = {.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS, .pCreateInfo = &made};
+   VkMemoryRequirements2 needed = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+   Hooks::Scope::Guard scope;
+   dispatch.functions.GetDeviceImageMemoryRequirements(dispatch.device, &info, &needed);
+   const VkMemoryRequirements& needs = needed.memoryRequirements;
+   if (needs.size <= told.size && needs.alignment <= told.alignment && (told.memoryTypeBits & ~needs.memoryTypeBits) == 0)
+      return true;
+   LogOnce(state, "an image keeps its format and size, the game asked for its memory before the upgrades wanted another one");
+   return false;
+}
+
 void AddImage(const DeviceDispatch& dispatch, VkImage image, const ImageRequest& request, VkImageUsageFlags usage)
 {
    if (!dispatch.upgrades)
@@ -779,6 +828,30 @@ std::vector<uint32_t> PatchShader(DeviceState& state, std::span<const uint32_t> 
    }
    LogOnce(state, std::format("a shader's storage images keep their format, writes to upgraded ones may fail: {}", patched.error()));
    return {};
+}
+
+bool PatchInlineCode(DeviceState& state, std::span<VkPipelineShaderStageCreateInfo> stages, Utils::Vulkan::Arena& arena)
+{
+   bool changed = false;
+   for (VkPipelineShaderStageCreateInfo& stage : stages)
+   {
+      const VkShaderModuleCreateInfo* game = Tracking::Vulkan::GetInlineCode(stage);
+      const std::vector<uint32_t> code = game ? PatchShader(state, {game->pCode, game->codeSize / sizeof(uint32_t)}) : std::vector<uint32_t>();
+      if (code.empty())
+         continue;
+      // The structures ahead of it would have to be copied, whatever they are
+      if (stage.pNext != game)
+      {
+         LogOnce(state, "a pipeline has its code after another extension of the stage, its writes to upgraded storage images may fail");
+         continue;
+      }
+      VkShaderModuleCreateInfo patched = *game;
+      patched.codeSize = code.size() * sizeof(uint32_t);
+      patched.pCode = arena.Copy(code.data(), code.size());
+      stage.pNext = arena.Copy(&patched, 1);
+      changed = true;
+   }
+   return changed;
 }
 
 Recording* FindRecording(DeviceState& state, VkCommandBuffer command_buffer)

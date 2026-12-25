@@ -63,6 +63,9 @@ struct
    std::vector<std::string> calls; // The driver's and the provider's
    bool driver_has_turn = false, provider_has_turn = false; // At the last call of each: no other thread's can be on the queue
    uint64_t next_handle = 5000;
+   bool has_providers = false; // FSR and DLSS-G can be made
+   bool is_layer = false;
+   uint32_t vendor = 0x10DE;
 } world;
 
 // Asked on another thread: the lock is a recursive one
@@ -88,14 +91,18 @@ struct FakeProvider final : FG::Vulkan::Provider
    std::vector<uint64_t> frame_ids;
    bool had_inputs = false;
    const char* idle_reason = nullptr;
+   FG::Type type = FG::Type::FsrFg;
+   std::vector<std::string_view> refused_extensions;
 
-   FG::Type GetType() const override { return FG::Type::FsrFg; }
+   FG::Type GetType() const override { return type; }
+
+   std::span<const std::string_view> GetRefusedExtensions() const override { return refused_extensions; }
 
    std::optional<FG::LowLatencyType> GetLowLatency() const override { return FG::LowLatencyType::Reflex; }
 
    const FG::Capabilities& GetCapabilities() const override { return capabilities; }
 
-   std::expected<Hooks::Vulkan::DeviceAdditions, std::string> Prepare(VkPhysicalDevice, const Hooks::Vulkan::InstanceDispatch&, const VkDeviceCreateInfo&) override { return {}; }
+   std::expected<Hooks::Vulkan::DeviceAdditions, std::string> Prepare(VkPhysicalDevice, const Hooks::Vulkan::InstanceDispatch&) override { return {}; }
 
    void OnCreateDevice(const DeviceDispatch&, std::span<const Hooks::Vulkan::AddedQueues>) override {}
 
@@ -246,7 +253,64 @@ struct Game
    }
 };
 
+std::unique_ptr<FG::Vulkan::Provider> CreateFake(FG::Type type, std::vector<std::string_view> refused_extensions)
+{
+   if (!world.has_providers)
+      return nullptr;
+   auto created = std::make_unique<FakeProvider>();
+   created->type = type;
+   created->refused_extensions = std::move(refused_extensions);
+   return created;
+}
+
 // ---- Tests ----
+
+// What DXVK doesn't find on the device, and what a game that uses it all the same is told
+void TestExtensions()
+{
+   std::printf("the extensions\n");
+   Hooks::Vulkan::InstanceDispatch instance;
+   instance.get_physical_device_properties = [](VkPhysicalDevice, VkPhysicalDeviceProperties* properties) { *properties = {.vendorID = world.vendor}; };
+   const auto get_hidden = [&](FG::Provider provider) {
+      world.settings = {{std::string(FG::Keys::FG_PROVIDER.key), int32_t(provider)}};
+      std::string hidden;
+      for (const std::string_view extension : {"VK_wait", "VK_id"})
+      {
+         if (std::ranges::contains(FG::Vulkan::GetHiddenExtensions(VK_NULL_HANDLE, instance), extension))
+            hidden += extension;
+      }
+      return hidden;
+   };
+   const auto plan = [&](std::vector<const char*> extensions) {
+      extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+      const VkDeviceCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .enabledExtensionCount = uint32_t(extensions.size()), .ppEnabledExtensionNames = extensions.data()};
+      std::string types;
+      for (const FG::Vulkan::DevicePlan& found : FG::Vulkan::PlanDevice(VK_NULL_HANDLE, &instance, info))
+         types += FG::GetTypeName(found.provider->GetType());
+      return types;
+   };
+   const auto get_reason = [] { // At the next present of a device without a provider
+      FG::Vulkan::UpdateAtPresent(DeviceDispatch(), {});
+      return FG::GetRuntimeInfo().unavailable_reason;
+   };
+   Check(get_hidden(FG::Provider::Auto).empty(), "none is hidden in a build without a provider");
+   world.has_providers = true;
+   Check(get_hidden(FG::Provider::Auto) == "VK_waitVK_id", "those of each provider that Auto may take");
+   Check(get_hidden(FG::Provider::DlssG) == "VK_wait", "those of the picked provider alone");
+   Check(get_hidden(FG::Provider::Off).empty(), "none when frame generation is off");
+   world.native_fg = true;
+   Check(get_hidden(FG::Provider::Auto).empty(), "none with the game's own frame generation");
+   world.native_fg = false;
+   world.is_layer = true;
+   Check(get_hidden(FG::Provider::Auto).empty(), "none when Luma is a layer, which generates nothing");
+   world.is_layer = false;
+   get_hidden(FG::Provider::Auto);
+   Check(plan({}) == "DLSS-GFSR FG", "both providers for a game that uses none of them");
+   Check(plan({"VK_id"}) == "DLSS-G" && get_reason() == "FSR FG isn't available, the game uses VK_id", "one that refuses a game's extension is left out, with the reason");
+   Check(plan({"VK_other", "VK_wait"}).empty() && get_reason() == "FSR FG isn't available, the game uses VK_wait", "none for a game that waits for its presents, with the reason");
+   world.has_providers = false;
+}
 
 void TestCreation()
 {
@@ -413,6 +477,16 @@ bool ChangedSinceLaunch(const Setting&)
    return false;
 }
 
+const Setting* Find(std::string_view)
+{
+   return nullptr;
+}
+
+bool IsRestartPending(const Setting&)
+{
+   return false;
+}
+
 void Compatibility::Register(std::span<const Rule> rules)
 {
    world.rules.assign(rules.begin(), rules.end());
@@ -487,14 +561,21 @@ LowLatency::Mode LowLatency::GetMode()
    return Mode::On;
 }
 
+std::optional<VkApplicationInfo> FG::Vulkan::AdaptDxvk(const VkApplicationInfo&, bool)
+{
+   return std::nullopt;
+}
+
+void FG::Vulkan::RestoreDxvk() {}
+
 std::unique_ptr<FG::Vulkan::Provider> FG::Vulkan::CreateDlssG()
 {
-   return nullptr;
+   return CreateFake(Type::DlssG, {"VK_wait"});
 }
 
 std::unique_ptr<FG::Vulkan::Provider> FG::Vulkan::CreateFsrFg()
 {
-   return nullptr;
+   return CreateFake(Type::FsrFg, {"VK_wait", "VK_id"});
 }
 
 namespace Hooks {
@@ -504,7 +585,7 @@ Scope::Guard::~Guard() {}
 
 bool Vulkan::IsLayer()
 {
-   return false;
+   return world.is_layer;
 }
 
 void Vulkan::WatchProviderCalls() {}
@@ -526,6 +607,7 @@ int main()
    setvbuf(stdout, nullptr, _IONBF, 0); // A crash comes after the last check
    FG::SetOptions({.enable = true});
    FG::Register();
+   TestExtensions();
    TestCreation();
    TestWindows();
    TestTurns();

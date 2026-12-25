@@ -1,6 +1,6 @@
 """Starts an app with the draw test's module and checks its own report and what the dev MCP says of Luma's passes, textures and samplers.
 
-Usage: Check.py <luma_mcp.py> <the run's folder> nvidia|amd classic|modern|upgraded|upgradedmodern|publishing|effects|uploads|variants|readback|readbackpublishing|tracking|ways|motion|passes|passescopied|passesplain|latency|latencygame|display|surface|recipes|recipesobjects|recipespublishing|reshade|reshadelayer|reshadereal|dlssg|fsrfg|dlssgidle|fsrfgidle|split|sets|buffer|heap|d3d9|d3d9old|d3d9publishing
+Usage: Check.py <luma_mcp.py> <the run's folder> nvidia|amd classic|modern|upgraded|upgradedmodern|publishing|effects|uploads|variants|readback|readbackpublishing|tracking|ways|motion|passes|passescopied|passesplain|latency|latencygame|display|surface|recipes|recipesobjects|recipespublishing|reshade|reshadelayer|reshadereal|dlssg|fsrfg|dlssgidle|fsrfgidle|dxvkdlssg|dxvkfsrfg|dxvkoffvsync30|dxvkvsync30|dxvkvsync30fsr|dxvkvsync30taa|dxvkvsync5|split|sets|buffer|heap|d3d9|d3d9old|d3d9publishing
 "split" before classic, modern, publishing, tracking, variants, recipes or a DXVK mode: with a split before each draw and dispatch.
 """
 import contextlib
@@ -737,7 +737,9 @@ def check_dxvk():
     options = f"dxvk.enableDescriptorHeap={MODE == 'heap'};dxvk.enableDescriptorBuffer={MODE == 'buffer'}"
     set_output(FOLDER, "SDR")
     environment = get_dxvk_environment(GPU, FOLDER, DXVK_CONFIG=options)
-    with running([os.path.join(FOLDER, "DxvkCaptureTest.exe"), MODULE], cwd=FOLDER, env=environment):
+    # DXVK's optimized pipelines come one by one, seconds apart, as on a busy PC: what is read below has to wait for all that is drawn with
+    slow = {"VK_INSTANCE_LAYERS": "VK_LAYER_LUMA_present", "LUMA_TEST_SLOW_PIPELINES": "2000"} if MODE == "sets" else {}
+    with running([os.path.join(FOLDER, "DxvkCaptureTest.exe"), MODULE], cwd=FOLDER, env=environment | slow):
         wait_for_shaders()
         expect("frames with them", "wait_frames", frames=3)
         entries = list_calls()
@@ -761,6 +763,19 @@ def check_dxvk():
     # Its first frames have pipelines linked from libraries, with more dynamic states than the ones it uses later
     check("no pass was refused", "doesn't run" not in read_log(FOLDER))
     check_dxvk_log(FOLDER)
+    if X86 and MODE == "sets":
+        check_no_provider(environment)
+
+
+def check_no_provider(environment):
+    """Frame generation is wanted, and no provider runs in 32 bit: DXVK must be as without"""
+    set_output(FOLDER, "SDR", '[Luma.FrameGeneration]\nProvider = "Auto"\n')
+    with running([os.path.join(FOLDER, "DxvkCaptureTest.exe"), MODULE], cwd=FOLDER, env=environment | {"LUMA_TEST_FRAME_GENERATION": "1"}):
+        wait_for_shaders()
+        expect("frames without a provider", "wait_frames", frames=3)
+    used = set(re.findall(r"(?m)^info:\s+(VK_\w+)$", check_dxvk_log(FOLDER)))
+    check("no provider: nothing is hidden from DXVK", used & {"VK_KHR_present_wait", "VK_KHR_present_wait2"}, used)
+    check("no provider: the driver is told that it's DXVK", "isn't told that the engine is DXVK" not in read_log(FOLDER))
 
 
 def check_d3d9():
@@ -772,7 +787,7 @@ def check_d3d9():
         wait_for_shaders()
         log = read_log(FOLDER)
         check("the helper compiled Luma's shaders", re.search(r"[1-9][0-9]* compiled, [0-9]+ from the cache, 0 failed for Vulkan", log), [line for line in log.splitlines() if "Shaders" in line])
-        call("wait_frames", frames=30)
+        wait_for_pipelines()
         calls = [entry for entry in list_calls() if entry.get("hash")]
         if not check("the game's draws", len(calls) >= 2, calls):
             return
@@ -888,7 +903,7 @@ def check_d3d9_live(key):
     environment = get_dxvk_environment(GPU, FOLDER, LUMA_TEST_D3D9_HDR="1", DXVK_CONFIG="dxvk.enableDescriptorHeap=False;dxvk.enableDescriptorBuffer=False")
     with running([os.path.join(FOLDER, "Dxvk9Test.exe"), MODULE, "hdr"], cwd=FOLDER, env=environment):
         wait_for_shaders()
-        call("wait_frames", frames=30)
+        wait_for_pipelines()
         for on, mirrored in ((True, False), (False, False), (True, False), (False, True), (True, True)):
             if mirrored and not on:
                 reload_shaders({(key, "ps"): "Texture2D<float4> source : register(t0);\nSamplerState source_sampler : register(s0);\n"
@@ -1379,7 +1394,8 @@ def check_depths_and_samplers(passes):
     check("its samplers", samplers == [(0, "MIN_LINEAR_MAG_LINEAR_MIP_POINT", "WRAP"), (1, "MIN_POINT_MAG_POINT_MIP_POINT", "CLAMP"), (2, "MIN_POINT_MAG_POINT_MIP_POINT", "MIRROR")], samplers)
 
 
-PROVIDER = "FSR FG" if MODE.startswith("fsrfg") else "DLSS-G"
+X86 = os.environ.get("LUMA_TEST_ARCH") == "x86"
+PROVIDER = "DLSS-G" if "dlssg" in MODE else "FSR FG"
 PARTS = sys.argv[5:]  # The starts of the frame generation apps to do, all of them without any
 
 
@@ -1404,6 +1420,7 @@ def frame_generation(name, *arguments, output="SDR", logged=(), unavailable=None
             check(f"{name}: the reason for the overlay and MCP", reason == f"{PROVIDER} isn't available, {unavailable}", reason)
         yield time.time()
     print("".join("  " + line for line in app_log))
+    check_presents(name)
     for text in logged:
         check_logged(name, text)
 
@@ -1512,9 +1529,103 @@ def check_dlssg_idle():
             pass
 
 
+# What each provider refuses, of what DXVK uses
+WAITS = ("VK_KHR_present_wait", "VK_KHR_present_wait2", "VK_EXT_present_timing", "VK_EXT_swapchain_maintenance1", "VK_KHR_swapchain_maintenance1")
+REFUSED = {"DLSS-G": WAITS, "FSR FG": (*WAITS, "VK_KHR_present_id", "VK_KHR_present_id2", "VK_EXT_full_screen_exclusive", "VK_NV_low_latency2")}
+
+
+def get_used_extensions(log):
+    """Of the app's devices. AMD's driver makes one to present, with the system's DXGI, which DXVK logs in the same file: Luma hides nothing from it"""
+    used, extensions, is_drivers = set(), None, False
+    for line in log.splitlines():
+        if "Adapter is not a DXVK adapter" in line:
+            is_drivers = True
+        elif line.startswith("info:  Enabled instance extensions:"):
+            extensions = None
+        elif line.startswith("info:  Creating device:"):
+            extensions = set() if is_drivers else used
+            is_drivers = False
+        elif extensions is not None and (extension := re.match(r"info:\s+(VK_\w+)$", line)):  # Not the features it lists after them, which end with a colon
+            extensions.add(extension[1])
+    check("DXVK's log has the app's device", "VK_KHR_swapchain" in used, used)
+    return used
+
+
+def check_presents(name):
+    """Luma's waits for FSR's library end by themselves, with a warning"""
+    waits = [line for line in read_log(FOLDER).splitlines() if "a submission waits for one that never came" in line or "images were never presented" in line]
+    check(f"{name}: nothing waited for what never came", not waits, waits)
+
+
+def check_dxvk_frame_generation():
+    """DxvkFrameGenerationTest.exe checks what each of its steps presents by itself. DXVK uses every extension it finds: those a provider refuses are
+    hidden, and only while frame generation is on"""
+    environment = get_dxvk_environment(GPU, FOLDER, VK_INSTANCE_LAYERS="VK_LAYER_LUMA_present")
+
+    def run(name, provider, mode, hidden, config=""):
+        environment["DXVK_CONFIG"] = config
+        set_output(FOLDER, "SDR", f'[Luma.FrameGeneration]\nProvider = "{provider}"\n')
+        app_log.clear()
+        with running([os.path.join(FOLDER, "DxvkFrameGenerationTest.exe"), MODULE, mode], cwd=FOLDER, env=environment):
+            wait_ready(f"{name}: the app did all its steps", 60)
+            if mode not in ("off", "later"):
+                check_frame_rate(time.time())
+        check_app()
+        used = get_used_extensions(check_dxvk_log(FOLDER))
+        check_presents(name)
+        print("  DXVK's log names: " + " ".join(sorted(extension for extension in REFUSED["FSR FG"] if extension in used)))
+        check(f"{name}: DXVK uses none of what the providers refuse", not used & set(hidden), used & set(hidden))
+        return used
+
+    run(PROVIDER, PROVIDER, "fsr" if PROVIDER == "FSR FG" else "dlssg", REFUSED[PROVIDER])
+    check_logged(PROVIDER, f"FG: {PROVIDER} started")
+    if GPU == "nvidia" and PROVIDER == "DLSS-G":
+        check_logged(PROVIDER, "DXVK shows the game the NVIDIA GPU as such")
+        run("Auto", "Auto", "dlssg", REFUSED["FSR FG"], "dxgi.hideNvidiaGpu = False")  # Else Streamline finds no NVIDIA GPU in DXVK's dxgi.dll
+        check_logged("Auto", "FG: DLSS-G started")
+        check("Auto: DXVK's option is left alone", "DXVK shows the game" not in read_log(FOLDER))
+        run("hidden", "DLSS-G", "off", (), "dxgi.hideNvidiaGpu = True")  # The user's own word
+        check_logged("hidden", "DXVK hides the NVIDIA GPU from Streamline (dxgi.hideNvidiaGpu)")
+        run("later, from Auto", "Auto", "later", REFUSED["DLSS-G"])  # Its last device is made with DLSS-G picked
+        check_logged("later, from Auto", "DLSS-G isn't available, it was picked after the game's start: restart the game")
+        run("later, from Off", "Off", "later", (), "dxgi.hideNvidiaGpu = False")  # The driver knows of DXVK, so DLSS-G would hang
+    used = run("off", "Off", "off", ())
+    check("off: the driver is told that it's DXVK", "isn't told that the engine is DXVK" not in read_log(FOLDER))
+    waits = {"VK_KHR_present_wait", "VK_KHR_present_wait2"}
+    offered = {extension for extension in waits if any(line.strip() == f"the driver has {extension}" for line in app_log)}
+    check("off: DXVK waits for its presents where the driver lets it", bool(used & waits) == bool(offered), f"the driver has {offered}, DXVK uses {used & waits}")
+
+
+def check_dxvk_vsync():
+    """Only the steps in which DXVK makes its swapchains again, for VSync and new sizes, under the validation layer: the app ends before a call that uses what is gone or in use"""
+    generates = not MODE.startswith("dxvkoff")
+    set_output(FOLDER, "SDR", f'[Luma.FrameGeneration]\nProvider = "{"FSR FG" if generates else "Off"}"\n')
+    environment = get_dxvk_environment(GPU, FOLDER, VK_INSTANCE_LAYERS="VK_LAYER_LUMA_present", DXVK_DEBUG="validation", VK_KHRONOS_VALIDATION_VALIDATE_SYNC="1",
+                                       VK_KHRONOS_VALIDATION_THREAD_SAFETY="1", VK_KHRONOS_VALIDATION_DUPLICATE_MESSAGE_LIMIT="1000")
+    with running([os.path.join(FOLDER, "DxvkFrameGenerationTest.exe"), MODULE, re.match(r"dxvk((off)?vsync\d+)", MODE)[1]], cwd=FOLDER, env=environment):
+        wait_ready("the app did all its steps", 60)
+    check_app()
+    check_presents(MODE)
+    if text := {"fsr": "SR: Vulkan FSR 3 makes 640x360", "taa": "SR: Vulkan FSR 3 not available"}.get(re.sub(r"dxvk(off)?vsync\d+", "", MODE)):
+        check("the upscaler isn't DLSS", text in read_log(FOLDER), [line for line in read_log(FOLDER).splitlines() if "SR:" in line])
+    devices = re.findall(r"(?m)Vulkan: (?:instance|device) 0x.* (?:created|released) .*$", read_log(FOLDER))
+    check("Luma follows the app's two devices, not what is made in vkCreateSwapchainKHR", [sum(re.search(text, line) is not None for line in devices) for text in ("instance .* created", "device .* created", "device .* released")] == [2, 2, 2], devices)
+    check_dxvk_log(FOLDER)
+    # DXVK's messenger is the instance's, so what the device's end tells is in it too. FSR leaks a semaphore per image of each of its swapchains. The limit above is that of their names too.
+    with open(os.path.join(FOLDER, "DxvkFrameGenerationTest_dxgi.log"), encoding="utf-8", errors="replace") as file:
+        messages = re.findall(r"(?m)^err:\s+(\S+) \(0x[0-9a-f]+\)\n(.*(?:\n(?!err:\s+\S+ \(0x)err:.*)*)", file.read())
+    check("the validation layer ran", messages or not generates, "not even FSR's own errors are in DXVK's log")
+    leaked = "VUID-vkDestroyDevice-device-05137"
+    others = [(name, text) for name, text in messages if not (name == "VUID-vkCmdDispatch-OpImageWrite-08795" and 'variable "rw_output"' in text)
+              and not (name == leaked and int(re.search(r"has (\d+) leaked", text)[1]) == text.count("[AMD FSR FrameRenderedSemaphore "))]
+    print(f"  {len(messages)} validation errors, {len(messages) - len(others)} of them FSR's known ones")
+    check("no other validation errors", not others, others[:3])
+
+
 CHECKS = {"d3d9": check_d3d9, "d3d9old": check_d3d9, "d3d9publishing": check_d3d9_publishing} | dict.fromkeys(("classic", "modern", "upgraded", "upgradedmodern"), check_native) | {
     "publishing": check_publishing, "effects": check_effects, "uploads": check_uploads, "variants": check_variants, "readback": check_readback, "readbackpublishing": check_readback, "tracking": check_tracking, "ways": check_ways, "motion": check_motion, "passes": check_passes, "passescopied": check_passes, "passesplain": check_passes_plain, "latency": check_latency, "latencygame": check_latency, "display": check_display, "surface": check_surface, "reshade": check_reshade, "reshadelayer": check_reshade, "reshadereal": check_reshade,
-    "dlssg": check_dlssg, "dlssgidle": check_dlssg_idle, "fsrfg": check_fsrfg, "fsrfgidle": check_fsrfg_idle, "split": check_split, "recipes": check_recipes, "recipesobjects": check_recipes, "recipespublishing": check_recipes_publishing}
+    "dlssg": check_dlssg, "dlssgidle": check_dlssg_idle, "fsrfg": check_fsrfg, "fsrfgidle": check_fsrfg_idle, "split": check_split, "recipes": check_recipes, "recipesobjects": check_recipes, "recipespublishing": check_recipes_publishing,
+    "dxvkdlssg": check_dxvk_frame_generation, "dxvkfsrfg": check_dxvk_frame_generation, "dxvkoffvsync30": check_dxvk_vsync, "dxvkvsync30": check_dxvk_vsync, "dxvkvsync30fsr": check_dxvk_vsync, "dxvkvsync30taa": check_dxvk_vsync, "dxvkvsync5": check_dxvk_vsync}
 CHECKS.get(MODE, check_dxvk)()
 check_splits()
 finish()

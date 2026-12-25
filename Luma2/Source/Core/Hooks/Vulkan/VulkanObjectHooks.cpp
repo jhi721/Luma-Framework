@@ -116,6 +116,35 @@ std::vector<VkGraphicsPipelineCreateInfo> EditPipelines(const Context& context, 
    return edited;
 }
 
+// The code of a game's module as it's made: the storage images' formats, then the motion vectors, which know the shader by the game's own code.
+// `code` holds what changed.
+VkShaderModuleCreateInfo PatchModule(const Context& context, const VkShaderModuleCreateInfo& info, std::vector<uint32_t>& code)
+{
+   if (!context.from_game)
+      return info;
+   const std::span<const uint32_t> game_code(info.pCode, info.codeSize / sizeof(uint32_t));
+   if (context->upgrades)
+      code = Upgrades::PatchShader(*context->upgrades, game_code);
+   if (context->motion_vectors)
+   {
+      if (std::vector<uint32_t> invariant = Effects::MotionVectors::Vulkan::PatchShader(*context.dispatch, game_code, code.empty() ? game_code : code); !invariant.empty())
+         code = std::move(invariant);
+   }
+   VkShaderModuleCreateInfo patched = info;
+   if (!code.empty())
+   {
+      patched.codeSize = code.size() * sizeof(uint32_t);
+      patched.pCode = code.data();
+   }
+   return patched;
+}
+
+// With the usages Luma's own copies of it need
+VkImageCreateInfo GetFollowedInfo(const Context& context, const VkImageCreateInfo& info)
+{
+   return context.followed ? Live::GetCopyableInfo(*context.dispatch, Vk::GetReadableInfo(*context.dispatch, info)) : info;
+}
+
 template <typename Info>
 VkResult CreatePass(VkDevice device, VkResult (VKAPI_PTR* DeviceFunctions::*create)(VkDevice, const Info*, const VkAllocationCallbacks*, VkRenderPass*), const Info* info,
    const VkAllocationCallbacks* allocator, VkRenderPass* render_pass)
@@ -185,6 +214,7 @@ VkResult HandleSubmit(const Context& context, VkResult(VKAPI_PTR* submit)(VkQueu
    {
       if (Upgrades::FollowsCalls(*context.dispatch))
          Upgrades::OnSubmit(*context.dispatch, command_buffers);
+      Vk::OnSubmitWrites(*context.dispatch, command_buffers);
       Effects::MotionVectors::Vulkan::OnSubmit(*context.dispatch, command_buffers);
       {
          // What the game's commands read of Luma's exists before they run
@@ -268,19 +298,8 @@ VkResult HandleSubmit(const Context& context, VkResult(VKAPI_PTR* submit)(VkQueu
 VkResult VKAPI_CALL DetourCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks* allocator, VkShaderModule* module)
 {
    LUMA_CONTEXT(device, VK_ERROR_DEVICE_LOST)
-   VkShaderModuleCreateInfo patched = *info;
-   const std::span<const uint32_t> game_code(info->pCode, info->codeSize / sizeof(uint32_t));
-   std::vector<uint32_t> code = context.from_game && context->upgrades ? Upgrades::PatchShader(*context->upgrades, game_code) : std::vector<uint32_t>();
-   if (context.from_game && context->motion_vectors)
-   {
-      if (std::vector<uint32_t> invariant = Effects::MotionVectors::Vulkan::PatchShader(*context.dispatch, game_code, code.empty() ? game_code : code); !invariant.empty())
-         code = std::move(invariant);
-   }
-   if (!code.empty())
-   {
-      patched.codeSize = code.size() * sizeof(uint32_t);
-      patched.pCode = code.data();
-   }
+   std::vector<uint32_t> code;
+   const VkShaderModuleCreateInfo patched = PatchModule(context, *info, code);
    const VkResult result = context->functions.CreateShaderModule(device, &patched, allocator, module);
    if (result != VK_SUCCESS || !context.from_game)
       return result;
@@ -305,7 +324,10 @@ void VKAPI_CALL DetourDestroyShaderModule(VkDevice device, VkShaderModule module
 void VKAPI_CALL DetourGetShaderModuleCreateInfoIdentifierEXT(VkDevice device, const VkShaderModuleCreateInfo* info, VkShaderModuleIdentifierEXT* identifier)
 {
    LUMA_CONTEXT(device)
-   context->functions.GetShaderModuleCreateInfoIdentifierEXT(device, info, identifier);
+   // That of the module Luma makes of it: the driver only has pipelines in its cache with the patched code
+   std::vector<uint32_t> code;
+   const VkShaderModuleCreateInfo patched = PatchModule(context, *info, code);
+   context->functions.GetShaderModuleCreateInfoIdentifierEXT(device, &patched, identifier);
    if (!context.from_game)
       return;
    const std::string_view name(reinterpret_cast<const char*>(identifier->identifier), identifier->identifierSize);
@@ -324,8 +346,18 @@ VkResult VKAPI_CALL DetourCreateGraphicsPipelines(VkDevice device, VkPipelineCac
    const std::vector<VkGraphicsPipelineCreateInfo> edited = EditPipelines(context, {infos, count}, arena);
    std::optional<Scaling::PipelineRequest> scaling(std::in_place, context.followed, count, edited.empty() ? infos : edited.data());
    const auto create = [&] {
-      const std::vector<VkGraphicsPipelineCreateInfo> patched =
+      std::vector<VkGraphicsPipelineCreateInfo> patched =
          Effects::MotionVectors::Vulkan::PatchPipelines(context.from_game ? context->motion_vectors.get() : nullptr, {scaling->Get(), count}, arena);
+      for (uint32_t i = 0; context.from_game && context->upgrades && i < count; i++)
+      {
+         const std::span<const VkPipelineShaderStageCreateInfo> game = Vk::GetStages(patched.empty() ? scaling->Get()[i] : patched[i]);
+         std::vector<VkPipelineShaderStageCreateInfo> stages(game.begin(), game.end());
+         if (!Upgrades::PatchInlineCode(*context->upgrades, stages, arena))
+            continue;
+         if (patched.empty())
+            patched.assign(scaling->Get(), scaling->Get() + count);
+         patched[i].pStages = arena.Copy(stages.data(), stages.size());
+      }
       return context->functions.CreateGraphicsPipelines(device, cache, count, patched.empty() ? scaling->Get() : patched.data(), allocator, pipelines);
    };
    const auto destroy = [&] {
@@ -358,8 +390,19 @@ VkResult VKAPI_CALL DetourCreateComputePipelines(VkDevice device, VkPipelineCach
    LUMA_CONTEXT(device, VK_ERROR_DEVICE_LOST)
    for (uint32_t i = 0; context.from_game && Game::Registry::GetVulkanEvents().on_create_shader && i < count; i++)
       NotifyShaders(device, {&infos[i].stage, 1});
-   const VkResult result =
-      TimePipelines(context, _ReturnAddress(), [&] { return context->functions.CreateComputePipelines(device, cache, count, infos, allocator, pipelines); });
+   Utils::Vulkan::Arena arena;
+   std::vector<VkComputePipelineCreateInfo> patched;
+   for (uint32_t i = 0; context.from_game && context->upgrades && i < count; i++)
+   {
+      VkPipelineShaderStageCreateInfo stage = infos[i].stage;
+      if (!Upgrades::PatchInlineCode(*context->upgrades, {&stage, 1}, arena))
+         continue;
+      if (patched.empty())
+         patched.assign(infos, infos + count);
+      patched[i].stage = stage;
+   }
+   const VkResult result = TimePipelines(context, _ReturnAddress(),
+      [&] { return context->functions.CreateComputePipelines(device, cache, count, patched.empty() ? infos : patched.data(), allocator, pipelines); });
    FollowPipelines(context, count, infos, pipelines);
    return result;
 }
@@ -501,18 +544,23 @@ VkResult VKAPI_CALL DetourCreateImage(VkDevice device, const VkImageCreateInfo* 
       Notify(&GameEvents::on_create_image, device, edited);
       info = &edited;
    }
-   const Upgrades::ImageRequest request(*context.dispatch, *info);
-   VkImageCreateInfo used = request.Get();
-   LUMA_FOLLOW(used = Live::GetCopyableInfo(*context.dispatch, Vk::GetReadableInfo(*context.dispatch, used)))
+   std::optional<Upgrades::ImageRequest> request(std::in_place, *context.dispatch, *info);
+   VkImageCreateInfo used = GetFollowedInfo(context, request->Get());
+   // Those Live makes again have memory of their own
+   if (request->GetUpgrade() && !Live::IsRepeating() && !Upgrades::FitsToldRequirements(*context.dispatch, *game, used))
+   {
+      request.emplace(*context.dispatch, *info, false);
+      used = GetFollowedInfo(context, request->Get());
+   }
    const auto create = [&] { return LUMA_TIME(CreateImage, context->functions.CreateImage(device, &used, allocator, image)); };
    VkResult result = create();
-   if (result != VK_SUCCESS && used.usage != request.Get().usage)
+   if (result != VK_SUCCESS && used.usage != request->Get().usage)
    {
-      used = request.Get();
+      used = request->Get();
       result = create();
    }
    const bool upgraded = result == VK_SUCCESS;
-   if (!upgraded && (request.GetUpgrade() || used.usage != info->usage))
+   if (!upgraded && (request->GetUpgrade() || used.usage != info->usage))
    {
       used = *info;
       result = create();
@@ -525,8 +573,8 @@ VkResult VKAPI_CALL DetourCreateImage(VkDevice device, const VkImageCreateInfo* 
    if (result != VK_SUCCESS)
       return result;
    if (upgraded)
-      Upgrades::AddImage(*context.dispatch, *image, request, used.usage);
-   LUMA_FOLLOW(Vk::AddImage(*context->objects, *image, used, upgraded ? request.GetGameFormat() : VK_FORMAT_UNDEFINED, request.GetOrigin(), upgraded ? request.GetGameExtent() : used.extent);
+      Upgrades::AddImage(*context.dispatch, *image, *request, used.usage);
+   LUMA_FOLLOW(Vk::AddImage(*context->objects, *image, used, upgraded ? request->GetGameFormat() : VK_FORMAT_UNDEFINED, request->GetOrigin(), upgraded ? request->GetGameExtent() : used.extent);
       Live::AddImage(*context.dispatch, *image, *game, *info, used))
    Notify(&GameEvents::on_init_image, device, *info, *image);
    return result;
@@ -541,11 +589,11 @@ void VKAPI_CALL DetourGetDeviceImageMemoryRequirements(VkDevice device, const Vk
    VkImageCreateInfo edited = *info->pCreateInfo;
    Notify(&GameEvents::on_create_image, device, edited);
    const Upgrades::ImageRequest request(*context.dispatch, edited);
-   VkImageCreateInfo used = request.Get();
-   LUMA_FOLLOW(used = Live::GetCopyableInfo(*context.dispatch, Vk::GetReadableInfo(*context.dispatch, used)))
+   const VkImageCreateInfo used = GetFollowedInfo(context, request.Get());
    VkDeviceImageMemoryRequirements changed = *info;
    changed.pCreateInfo = &used;
    context->functions.GetDeviceImageMemoryRequirements(device, &changed, requirements);
+   Upgrades::OnTellRequirements(*context.dispatch, *info, requirements->memoryRequirements);
 }
 
 void VKAPI_CALL DetourDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks* allocator)

@@ -72,6 +72,7 @@ struct TraceEntry
    std::optional<std::string> stages; // Every stage of the call with a shader, "VS PS"
    std::optional<std::string> hash;
    std::optional<std::string> dxvk_key; // What a replacement file is named by, if DXVK translated it
+   std::optional<bool> linked; // Vulkan: its pipeline is linked from libraries. DXVK goes on to an optimized one, whose shaders have other hashes.
    std::optional<std::string> replaced; // none, file
    std::optional<std::string> variant; // original, file
    std::optional<bool> cancelled_or_replaced;
@@ -311,6 +312,7 @@ struct TraceGet
    std::optional<std::string> stages;
    std::optional<std::string> hash;
    std::optional<std::string> dxvk_key;
+   std::optional<bool> linked;
    std::optional<std::string> replaced;
    std::optional<std::string> variant;
    std::optional<bool> cancelled_or_replaced;
@@ -479,6 +481,8 @@ void WriteSummary(Reply& reply, const Event& event, size_t index)
          reply.variant = GetVariantName(*shader);
       }
    }
+   if (event.linked_pipeline)
+      reply.linked = true;
    if (event.outcome != Trace::Capture::Outcome::Ran)
    {
       constexpr std::string_view OUTCOMES[] = {"", "skipped", "replaced", "skipped_by_trace"};

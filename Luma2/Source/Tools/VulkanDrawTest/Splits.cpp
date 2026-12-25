@@ -277,6 +277,7 @@ PFN_vkVoidFunction VKAPI_CALL GetFakeFunction(VkDevice, const char* name)
       FAKE(CmdPushConstants, [](VkCommandBuffer commands, VkPipelineLayout, VkShaderStageFlags, uint32_t offset, uint32_t size, const void*) { Tell("{} constants {}+{}", GetName(commands), offset, size); }),
       FAKE(CmdSetLineWidth, [](VkCommandBuffer commands, float width) { Tell("{} width {}", GetName(commands), width); }),
       FAKE(CmdSetLineStippleEXT, [](VkCommandBuffer commands, uint32_t, uint16_t) { Tell("{} stipple", GetName(commands)); }),
+      FAKE(CmdPushDescriptorSetWithTemplateKHR, [](VkCommandBuffer, VkDescriptorUpdateTemplate, VkPipelineLayout, uint32_t, const void*) {}),
       FAKE(CmdBeginQuery, [](VkCommandBuffer, VkQueryPool, uint32_t, VkQueryControlFlags) {}),
       FAKE(CmdEndQuery, [](VkCommandBuffer, VkQueryPool, uint32_t) {}),
       FAKE(CmdBeginConditionalRenderingEXT, [](VkCommandBuffer, const VkConditionalRenderingBeginInfoEXT*) {}),
@@ -603,9 +604,19 @@ void CheckRefusals()
       vkCmdBindPipeline(test.commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, Fake<VkPipeline>(1));
       ExpectRefusal("the game called a command for a ray tracing pipeline, which can't be done again", test);
       test.Begin();
-      HOOKED(vkCmdSetLineStippleEXT);
-      vkCmdSetLineStippleEXT(test.commands, 1, 1);
-      ExpectRefusal("the game called vkCmdSetLineStippleEXT, which can't be done again", test);
+      const auto update_template = Fake<VkDescriptorUpdateTemplate>(1);
+      test.dispatch->objects->update_templates.Add(update_template, std::make_shared<Vk::UpdateTemplate>(Vk::UpdateTemplate{.bind_point = VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR}));
+      HOOKED(vkCmdPushDescriptorSetWithTemplateKHR);
+      vkCmdPushDescriptorSetWithTemplateKHR(test.commands, update_template, Fake<VkPipelineLayout>(1), 0, nullptr);
+      ExpectRefusal("the game called a command for a ray tracing pipeline, which can't be done again", test);
+      // The core name and the extensions'
+      for (const char* name : {"vkCmdSetLineStipple", "vkCmdSetLineStippleKHR", "vkCmdSetLineStippleEXT"})
+      {
+         test.Begin();
+         if (const auto set = GetHooked<PFN_vkCmdSetLineStippleEXT>(name))
+            set(test.commands, 1, 1);
+         ExpectRefusal("the game called vkCmdSetLineStipple, which can't be done again", test);
+      }
       test.Begin();
 
       Vk::CommandBuffer& recorded = *Vk::FindCommandBuffer(*test.dispatch, test.commands);

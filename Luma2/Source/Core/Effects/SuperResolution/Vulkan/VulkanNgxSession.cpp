@@ -12,11 +12,17 @@ namespace SR {
 namespace Vulkan {
 namespace NgxSession {
 namespace {
+std::mutex calls_mutex;
 std::mutex mutex;
 std::multiset<VkDevice> users;
 std::set<VkDevice> started; // NGX has objects of these
 bool has_destroyed_device = false;
 } // namespace
+
+std::unique_lock<std::mutex> LockCalls()
+{
+   return std::unique_lock(calls_mutex);
+}
 
 bool AddUser(VkDevice device)
 {

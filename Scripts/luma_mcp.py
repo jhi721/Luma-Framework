@@ -150,6 +150,7 @@ TOOLS = [
         "luma_trace_list",
         "List entries of the last capture (compact). Hides VS entries, bindings and buffer writes by default (like the dev UI). "
         "Luma 2 lists each draw or dispatch once, by its primary shader (PS, else VS, else CS), with all its stages in 'stages'. "
+        "'linked': the pipeline is linked from libraries. DXVK draws with an optimized one, whose shaders have other hashes, once that's compiled. "
         "Fields: index, type, stage, hash, tags (the game's shader lists containing it, e.g. uber / post / ui), replaced (none/file/patch_*), "
         "upgrade_flags (^ input upgraded, v output upgraded, \\ / scaled), rt0, blend (shader draws: RT0 blends), depth (depth/stencil state, with a depth buffer bound), "
         "copy_kind, note (the game's own per draw decision, e.g. mv / jitter / unpatched / mv_reject=N), variant (patched: the clone ran), "

@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -809,6 +810,29 @@ void CheckReShade(Presenter& main, VkSurfaceKHR surface, uint32_t compute_family
    main.Destroy();
 }
 
+// Another ReShade beside the one next to Luma, as the layer of one that's installed for all games: it refuses to load
+void LoadOtherReShade()
+{
+   const std::filesystem::path folder = "OtherReShade";
+   std::filesystem::create_directory(folder);
+   std::filesystem::copy_file("ReShade64.dll", folder / "ReShade64.dll", std::filesystem::copy_options::overwrite_existing);
+   const HMODULE other = LoadLibraryW(std::filesystem::absolute(folder / "ReShade64.dll").c_str());
+   if (other)
+      Fail("the other ReShade isn't refused", 0);
+}
+
+// Each of Luma's frames has its Reflex markers, and the present of it their ID, also with a present inside of another one
+void CheckPresentIds(Presenter& main)
+{
+   constexpr uint32_t COUNT = 20;
+   main.Present(80); // Luma looks for the app's own first
+   const LayerCounts before = GetCounts();
+   main.Present(COUNT);
+   const LayerCounts after = GetCounts();
+   const uint32_t identified = after.identified_presents - before.identified_presents, marked = after.marked_presents - before.marked_presents;
+   Report(identified == COUNT && marked == COUNT, "the presents' IDs", std::to_string(identified) + " of " + std::to_string(COUNT) + " have one, " + std::to_string(marked) + " that of Reflex's marker");
+}
+
 // Games look for a GPU with an instance of its own first: the loader frees its layers with it
 void MakeOtherInstance(const std::vector<const char*>& layers)
 {
@@ -824,6 +848,9 @@ int main(int argc, char** argv)
 {
    if (argc < 3)
       Fail("usage: nvidia|amd <the module's vulkan-1.dll>", argc);
+   const bool checks_ids = argc > 3 && strcmp(argv[3], "reshade") == 0 && strcmp(argv[1], "nvidia") == 0;
+   if (checks_ids)
+      SetEnvironmentVariableA("LUMA_TEST_LATENCY", "1"); // The module's option
    const HMODULE luma = LoadLibraryA(argv[2]);
    if (!luma)
       Fail("the module's vulkan-1.dll", GetLastError());
@@ -856,9 +883,13 @@ int main(int argc, char** argv)
    if (reshade)
    {
       RequireGpuLock();
+      if (mode == "reshade")
+         LoadOtherReShade();
       MakeOtherInstance(layers);
    }
    CreateInstance("Luma display test", VK_API_VERSION_1_2, mode == "reshadereal" ? &OnReShadeMessage : &OnMessage, layers);
+   if (mode == "reshade")
+      LoadOtherReShade(); // Beside the one the instance loaded
    const HMODULE layer_module = GetModuleHandleW(L"PresentLayer.dll");
    const auto load = [&](auto& function, const char* name) {
       function = reinterpret_cast<std::remove_reference_t<decltype(function)>>(GetProcAddress(layer_module, name));
@@ -920,8 +951,27 @@ int main(int argc, char** argv)
    if (reshade)
    {
       Presenter presenter(surface, family);
+      if (checks_ids)
+      {
+         presenter.Create(GetSwapchainInfo(surface, EXTENT.width, EXTENT.height));
+         CheckPresentIds(presenter);
+         presenter.Destroy();
+         Set("Luma.FrameGeneration.LowLatency", "Off");
+      }
       CheckReShade(presenter, surface, compute_family, overlay);
-      end_app();
+      const auto runs_below = reinterpret_cast<bool (*)(const void*)>(GetProcAddress(luma, "LumaReShadeRunsBelow"));
+      if (!runs_below)
+         Fail("LumaReShadeRunsBelow", 0);
+      const void* const table = *reinterpret_cast<const void**>(device);
+      const bool is_below = runs_below(table);
+      DestroyDevice();
+      const bool stays_below = runs_below(table);
+      if (mode != "reshadelayer")
+         Report(is_below && !stays_below, "the device", stays_below ? "is still known after its end" : is_below ? "is forgotten with its end"
+                                                                                                                : "isn't known");
+      vkDestroySurfaceKHR(instance, surface, nullptr);
+      vkDestroySurfaceKHR(instance, other_surface, nullptr);
+      EndApp();
    }
    // Luma turned its extension on
    const auto set_metadata = [&](VkSwapchainKHR swapchain) {

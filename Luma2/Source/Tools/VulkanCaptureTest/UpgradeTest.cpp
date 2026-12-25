@@ -82,6 +82,7 @@ bool upgraded_swapchain = false;
 bool has_libraries = false; // VK_EXT_graphics_pipeline_library
 bool has_host_copies = false; // VK_EXT_host_image_copy
 bool has_maintenance5 = false; // VK_KHR_maintenance5
+bool has_identifiers = false; // VK_EXT_shader_module_identifier
 bool on_nvidia = false;
 bool blits_to_swapchain = false;
 bool traces_submits = false; // The first draw alone: each submit says what the driver returned, and how much of it ran
@@ -103,6 +104,14 @@ VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_4_BIT;
 VkBool32 VKAPI_CALL OnUpgradeMessage(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* data, void*)
 {
    if (!std::ranges::contains(expected_errors, std::string_view(data->pMessageIdName ? data->pMessageIdName : "")))
+      ReportValidationError(*data, data->pMessage);
+   return VK_FALSE;
+}
+
+// A shader that has a storage image in another format than its view's is only worth a warning to the validation layer
+VkBool32 VKAPI_CALL OnUpgradeWarning(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* data, void*)
+{
+   if (data->pMessageIdName && strcmp(data->pMessageIdName, "Undefined-Value-StorageImage-FormatMismatch-ImageView") == 0)
       ReportValidationError(*data, data->pMessage);
    return VK_FALSE;
 }
@@ -271,6 +280,22 @@ VkPipeline CreateCompute(const char* name)
    return CreateComputePipeline(layout, LoadShader(name), name);
 }
 
+VkShaderModuleCreateInfo GetModuleInfo(const std::vector<char>& code)
+{
+   return {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = code.size(), .pCode = reinterpret_cast<const uint32_t*>(code.data())};
+}
+
+// Its code is in the pipeline's info (VK_KHR_maintenance5)
+VkPipeline CreateInlineCompute(const VkShaderModuleCreateInfo& code, const char* name)
+{
+   VkComputePipelineCreateInfo info = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = GetStage(VK_SHADER_STAGE_COMPUTE_BIT, VK_NULL_HANDLE, name), .layout = layout};
+   info.stage.pNext = &code;
+   VkPipeline pipeline = VK_NULL_HANDLE;
+   Check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline), name);
+   cleanup.push_back([pipeline] { vkDestroyPipeline(device, pipeline, nullptr); });
+   return pipeline;
+}
+
 // What a pipeline draws to: a render pass, or formats
 struct Targets
 {
@@ -304,6 +329,7 @@ struct PipelineOptions
    Linking linking = Linking::None;
    const char* pixel = nullptr;
    const char* vertex = "FillVS";
+   bool has_modules = true; // Else its code is in its info (VK_KHR_maintenance5)
    Rects rects = Rects::Fixed;
    uint32_t rect_count = 1; // Fixed or dynamic: all the same
    VkViewport viewport = {0.f, 0.f, float(WINDOW.width), float(WINDOW.height), 0.f, 1.f};
@@ -364,8 +390,18 @@ VkPipeline CreateLinked(const VkGraphicsPipelineCreateInfo& info, Linking linkin
 VkPipeline CreatePipeline(const Targets& targets, const PipelineOptions& options = {})
 {
    const char* const pixel = options.pixel ? options.pixel : (targets.colors.size() == 2 ? "TwoPS" : "ColorPS");
-   const VkShaderModule modules[] = {LoadOwnShader(options.vertex), LoadOwnShader(pixel)};
-   GraphicsPipelineState state(layout, targets.pass, GetStage(VK_SHADER_STAGE_VERTEX_BIT, modules[0], options.vertex), GetStage(VK_SHADER_STAGE_FRAGMENT_BIT, modules[1], pixel));
+   VkShaderModule modules[2] = {};
+   if (options.has_modules)
+   {
+      modules[0] = LoadOwnShader(options.vertex);
+      modules[1] = LoadOwnShader(pixel);
+   }
+   const std::vector<char> codes[] = {ReadShader(options.vertex), ReadShader(pixel)};
+   const VkShaderModuleCreateInfo inline_codes[] = {GetModuleInfo(codes[0]), GetModuleInfo(codes[1])};
+   VkPipelineShaderStageCreateInfo stages[] = {GetStage(VK_SHADER_STAGE_VERTEX_BIT, modules[0], options.vertex), GetStage(VK_SHADER_STAGE_FRAGMENT_BIT, modules[1], pixel)};
+   for (int i = 0; i < 2 && !options.has_modules; i++)
+      stages[i].pNext = &inline_codes[i];
+   GraphicsPipelineState state(layout, targets.pass, stages[0], stages[1]);
    const VkViewport fixed_viewports[] = {options.viewport, options.viewport};
    const VkRect2D fixed_scissors[] = {options.scissor, options.scissor};
    const bool fixed = options.rects == Rects::Fixed;
@@ -1160,10 +1196,46 @@ void TestStorage()
    {
       const Image signed_image = CreateImage(format, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | TRANSFER);
       BindImage(2, signed_image);
-      Dispatch(CreateCompute(name));
-      const float written = Read(signed_image).middle.values[0];
-      Expect(std::string("a storage image the shader has as ") + name, std::abs(written - Keep(BRIGHT.values[0])) < 0.001f, std::to_string(written));
+      const auto expect = [&](VkPipeline pipeline, const std::string& what) {
+         Dispatch(pipeline);
+         const float written = Read(signed_image).middle.values[0];
+         Expect(what + name, std::abs(written - Keep(BRIGHT.values[0])) < 0.001f, std::to_string(written));
+      };
+      expect(CreateCompute(name), "a storage image the shader has as ");
+      if (has_maintenance5)
+      {
+         Clear(signed_image, {});
+         const std::vector<char> code = ReadShader(name);
+         expect(CreateInlineCompute(GetModuleInfo(code), name), "the same without a module, ");
+      }
       Destroy(signed_image);
+   }
+   if (has_identifiers)
+   {
+      const std::vector<char> code = ReadShader("R8CS");
+      const VkShaderModuleCreateInfo info = GetModuleInfo(code);
+      const VkShaderModule module = LoadOwnShader("R8CS");
+      VkShaderModuleIdentifierEXT of_info = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT}, of_module = of_info;
+      reinterpret_cast<PFN_vkGetShaderModuleCreateInfoIdentifierEXT>(GetDeviceFunction("vkGetShaderModuleCreateInfoIdentifierEXT"))(device, &info, &of_info);
+      reinterpret_cast<PFN_vkGetShaderModuleIdentifierEXT>(GetDeviceFunction("vkGetShaderModuleIdentifierEXT"))(device, module, &of_module);
+      vkDestroyShaderModule(device, module, nullptr);
+      Expect("a shader's code has the identifier of its module", of_info.identifierSize > 0 && of_info.identifierSize == of_module.identifierSize && memcmp(of_info.identifier, of_module.identifier, of_info.identifierSize) == 0);
+   }
+   if (has_maintenance5)
+   {
+      // Drawn with a copy of the pipeline for the target's format: OnUpgradeWarning ends the app when its shader still has the format of the storage image
+      const Image written = CreateImage(COLOR, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | TRANSFER), target = CreateImage(COLOR);
+      BindImage(2, written);
+      const VkPipeline pipeline = CreatePipeline({}, {.pixel = "StorePS", .has_modules = false});
+      Run([&](VkCommandBuffer commands) {
+         vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+         InRendering(commands, {GetAttachment(target)}, [&](VkCommandBuffer inside) { Draw(inside, pipeline); });
+      });
+      ExpectColor("a target of a pixel shader without a module", target, Bright());
+      ExpectColor("the storage image it writes", written, Bright());
+      vkDestroyPipeline(device, pipeline, nullptr);
+      Destroy(written);
+      Destroy(target);
    }
    // A rule wants it, and Luma can't take this format out of the shaders: the log says so
    Destroy(CreateImage(VK_FORMAT_R32G32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | TRANSFER));
@@ -1657,7 +1729,28 @@ void TestSeeds(bool again, Swapchain& swapchain, HMODULE vulkan)
          Destroy(image);
       }
    };
-   test("the target of a shader", COLOR, TARGET, again, true);
+   // The game asks for the memory of such an image ahead of it, and learns of the upgrade only when it asks again
+   const VkImageCreateInfo target_info = GetImageInfo(COLOR, TARGET, {});
+   const auto get_told_size = [&] {
+      const VkDeviceImageMemoryRequirements asked = {.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS, .pCreateInfo = &target_info};
+      VkMemoryRequirements2 told = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+      vkGetDeviceImageMemoryRequirements(device, &asked, &told);
+      return told.memoryRequirements.size;
+   };
+   VkDeviceSize told_size = get_told_size();
+   const auto test_told = [&](const std::string& name, bool is_upgraded) {
+      const Image image = CreateImage(COLOR);
+      VkMemoryRequirements needed = {};
+      vkGetImageMemoryRequirements(device, image.image, &needed);
+      Expect(name + " fits into the memory the game was told of", needed.size <= told_size, std::to_string(needed.size) + " of " + std::to_string(told_size) + " bytes");
+      DrawTo(image);
+      ExpectColor(name, image, Bright(is_upgraded));
+      Destroy(image);
+   };
+   test_told("the target of a shader", again);
+   test_told("the target of a shader, made again", again);
+   told_size = get_told_size();
+   test_told("the target of a shader, made again after the game asked", true);
    test("one with another usage", COLOR, TARGET | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, again, true);
    // The shaders that write it are made for the formats known at the start
    test("one that's a storage image too", VK_FORMAT_R16G16B16A16_UNORM, TARGET | VK_IMAGE_USAGE_STORAGE_BIT, again, again);
@@ -2266,20 +2359,18 @@ constexpr VkImageCreateFlags KEEPS_SIZE = VK_IMAGE_CREATE_ALIAS_BIT; // Luma ref
 VkDeviceSize GetMemorySize(VkFormat format, VkImageUsageFlags usage, const ImageOptions& options)
 {
    const VkImageCreateInfo info = GetImageInfo(format, usage, options);
+   VkMemoryRequirements2 told = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+   if (modern) // Ahead of the image, which only becomes what the game was told of
+   {
+      const VkDeviceImageMemoryRequirements asked = {.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS, .pCreateInfo = &info};
+      vkGetDeviceImageMemoryRequirements(device, &asked, &told);
+   }
    VkImage image = VK_NULL_HANDLE;
    Check(vkCreateImage(device, &info, nullptr, &image), "vkCreateImage");
    VkMemoryRequirements requirements = {};
    vkGetImageMemoryRequirements(device, image, &requirements);
    vkDestroyImage(device, image, nullptr);
-   if (modern)
-   {
-      const VkDeviceImageMemoryRequirements asked = {.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS, .pCreateInfo = &info};
-      VkMemoryRequirements2 told = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
-      vkGetDeviceImageMemoryRequirements(device, &asked, &told);
-      if (told.memoryRequirements.size != requirements.size)
-         return 0;
-   }
-   return requirements.size;
+   return modern && told.memoryRequirements.size != requirements.size ? 0 : requirements.size;
 }
 
 void ExpectSize(const std::string& name, VkExtent2D size, VkExtent2D made, VkFormat format = COLOR, VkFormat made_format = COLOR)
@@ -3819,6 +3910,12 @@ int main(int argc, char** argv)
       layers.insert(layers.begin(), "VK_LAYER_LUMA_refuse"); // Above the validation layer, for which a refused submit still runs
    imports_functions = !modern;
    CreateInstance("Upgrades", modern ? VK_API_VERSION_1_3 : VK_API_VERSION_1_0, &OnUpgradeMessage, layers);
+   const VkDebugUtilsMessengerCreateInfoEXT warnings = {.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+      .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+      .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
+      .pfnUserCallback = &OnUpgradeWarning};
+   VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE; // As long as the instance
+   Check(reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"))(instance, &warnings, nullptr, &messenger), "vkCreateDebugUtilsMessengerEXT");
    FindGpu(argv[1]);
    const uint32_t graphics_family = FindGraphicsFamily(), compute_family = FindComputeFamily();
    surface = CreateSurface(window, graphics_family);
@@ -3839,8 +3936,11 @@ int main(int argc, char** argv)
       device_extensions.insert(device_extensions.end(), {VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME});
    has_host_copies = modern && !first_draw && HasExtension(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME);
    has_maintenance5 = modern && !first_draw && HasExtension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+   has_identifiers = modern && !first_draw && HasExtension(VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME);
    if (has_host_copies)
       device_extensions.push_back(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME);
+   if (has_identifiers)
+      device_extensions.push_back(VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME);
    if (has_maintenance5)
       device_extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
    const bool descriptor_buffers = chains || (live && modern);
@@ -3852,6 +3952,10 @@ int main(int argc, char** argv)
    // Behind other structures, which Luma has to copy to add its features to them
    VkPhysicalDeviceFeatures2 features2 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = has_maintenance5 ? static_cast<void*>(&maintenance5_features) : maintenance5_features.pNext};
+   VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT identifier_features = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT, .pNext = features2.pNext, .shaderModuleIdentifier = VK_TRUE};
+   if (has_identifiers)
+      features2.pNext = &identifier_features;
    VkPhysicalDeviceDescriptorBufferFeaturesEXT descriptor_buffer_features = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT, .pNext = features2.pNext, .descriptorBuffer = VK_TRUE};
    if (descriptor_buffers)
@@ -3866,6 +3970,7 @@ int main(int argc, char** argv)
    const VkPhysicalDeviceFeatures features = {.multiViewport = scaling, .shaderStorageImageExtendedFormats = VK_TRUE, .sparseBinding = supported.sparseBinding};
    features2.features.multiViewport = scaling;
    features2.features.shaderStorageImageExtendedFormats = VK_TRUE;
+   features2.features.fragmentStoresAndAtomics = VK_TRUE;
    const VkDeviceCreateInfo device_info = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = has_libraries ? static_cast<void*>(&library_features) : (modern ? &features13 : nullptr),
       .queueCreateInfoCount = compute_family == UINT32_MAX ? 1u : 2u,
@@ -3900,7 +4005,7 @@ int main(int argc, char** argv)
 
    const VkDescriptorSetLayoutBinding bindings[] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
       {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-      {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+      {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
    const VkDescriptorSetLayout set_layout = CreateSetLayout(bindings);
    layout = CreatePipelineLayout({&set_layout, 1}, {VK_SHADER_STAGE_ALL, 0, sizeof(Push)});
    constexpr VkDescriptorPoolSize SIZES[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};

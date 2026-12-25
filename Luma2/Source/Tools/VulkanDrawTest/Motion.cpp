@@ -10,6 +10,7 @@
 
 #include "Luma.hpp"
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectors.hpp"
+#include "Shaders/ShadersModule.hpp"
 
 using namespace Luma;
 namespace Motion = Effects::MotionVectors;
@@ -66,6 +67,7 @@ extern "C" __declspec(dllexport) void LumaMotionSet(const MotionOptions* wanted)
 
 extern "C" __declspec(dllexport) bool LumaMotionEndFrame(bool active)
 {
+   Shaders::CountFrame(device); // Most of the app's aren't presented
    Motion::Vulkan::EndFrame(GetState(), active);
    return Motion::Vulkan::IsActive(GetState());
 }

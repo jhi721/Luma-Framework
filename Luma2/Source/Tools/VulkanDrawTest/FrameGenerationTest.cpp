@@ -236,6 +236,7 @@ public:
          rendered.clear(); // Presents may still wait for them
       }
       const uint32_t families[] = {app.family, app.present_family};
+      wanted = {width, height};
       VkSwapchainCreateInfoKHR info = GetSwapchainInfo(app.surface, width, height);
       if (app.present_family != app.family)
       {
@@ -281,6 +282,27 @@ public:
    }
 
    uint32_t GetWidth() const { return extent.width; }
+
+   // As a user does: the app goes on until a present tells it, or else until it sees the window's size itself. A driver may scale the images and tell
+   // nothing. How it was told.
+   std::string Resize(uint32_t width, uint32_t height)
+   {
+      constexpr uint32_t FRAMES = 30; // The library's thread presents after the app
+      SetWindowPos(app.window, nullptr, 0, 0, int(width), int(height), SWP_NOZORDER);
+      wanted = {width, height};
+      replacements = 1;
+      results = {};
+      for (uint32_t i = 0; i < FRAMES && replacements != 0; i++)
+         Present();
+      if (std::exchange(replacements, 0) == 0)
+         return results.out_of_date ? "out of date" : "suboptimal";
+      VkSurfaceCapabilitiesKHR capabilities = {};
+      Check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, app.surface, &capabilities), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+      const bool sees = capabilities.currentExtent.width == width && capabilities.currentExtent.height == height;
+      if (sees)
+         CreateSwapchain(width, height);
+      return sees ? "" : "not even by the surface, which is still " + std::to_string(capabilities.currentExtent.width) + " wide";
+   }
 
    void Present(const SceneFrame* scene = nullptr)
    {
@@ -347,19 +369,21 @@ public:
          .pSwapchains = swapchains,
          .pImageIndices = image_indices};
       const VkResult presented = vkQueuePresentKHR(present_queue, &present_info);
+      results.Add(presented);
       // Asked of a game once, to leave the provider's swapchain
       if (presented == VK_ERROR_OUT_OF_DATE_KHR && app.present_family != app.family && ++refused_presents == 1)
          return CreateSwapchain(extent.width, extent.height);
       // Or for another output mode
-      if (presented == VK_ERROR_OUT_OF_DATE_KHR && replacements > 0)
+      if ((presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR) && replacements > 0)
       {
          replacements--;
-         return CreateSwapchain(extent.width, extent.height);
+         return CreateSwapchain(wanted.width, wanted.height);
       }
       Check(presented, "vkQueuePresentKHR");
    }
 
    uint32_t replacements = 0; // Presents that may still ask for another swapchain
+   ResultCounts results; // Of the app's presents
 
 private:
    void PresentOther()
@@ -398,6 +422,7 @@ private:
    VkPipeline pipeline = VK_NULL_HANDLE;
    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
    VkExtent2D extent = {};
+   VkExtent2D wanted = {}; // The next swapchain's
    std::vector<VkImage> images;
    std::vector<VkSemaphore> rendered; // One per image
    VkSwapchainKHR other = VK_NULL_HANDLE;
@@ -471,6 +496,8 @@ struct Layer
    PresentLayerRefusePass refuse_pass = nullptr;
    PresentLayerRefuseFramebuffer refuse_framebuffer = nullptr;
    PresentLayerHideCompute hide_compute = nullptr;
+   PresentLayerTakeResults take_results = nullptr;
+   PresentLayerMakeSuboptimal make_suboptimal = nullptr;
 };
 
 Layer layer;
@@ -718,8 +745,9 @@ int main(int argc, char** argv)
    layer = {reinterpret_cast<PresentLayerCapture>(GetProcAddress(layer_module, "Capture")), reinterpret_cast<PresentLayerGet>(GetProcAddress(layer_module, "GetPresented")),
       reinterpret_cast<PresentLayerCountIdles>(GetProcAddress(layer_module, "CountIdles")), reinterpret_cast<PresentLayerRefusePass>(GetProcAddress(layer_module, "RefusePass")),
       reinterpret_cast<PresentLayerRefuseFramebuffer>(GetProcAddress(layer_module, "RefuseFramebuffer")),
-      reinterpret_cast<PresentLayerHideCompute>(GetProcAddress(layer_module, "HideCompute"))};
-   if (!layer.capture || !layer.get || !layer.count_idles || !layer.refuse_pass || !layer.refuse_framebuffer || !layer.hide_compute)
+      reinterpret_cast<PresentLayerHideCompute>(GetProcAddress(layer_module, "HideCompute")),
+      reinterpret_cast<PresentLayerTakeResults>(GetProcAddress(layer_module, "TakeResults")), reinterpret_cast<PresentLayerMakeSuboptimal>(GetProcAddress(layer_module, "MakeSuboptimal"))};
+   if (!layer.capture || !layer.get || !layer.count_idles || !layer.refuse_pass || !layer.refuse_framebuffer || !layer.hide_compute || !layer.take_results || !layer.make_suboptimal)
       Fail("PresentLayer.dll", 0);
    FindGpu(argv[1]);
    app.family = FindGraphicsFamily();
@@ -898,6 +926,48 @@ int main(int argc, char** argv)
          expect(presenter, "a new swapchain while it's off", off);
          set(true, true);
          expect(presenter, "turned on after it", on);
+         if (fsr)
+         {
+            // The library's thread has frames it can't present any more then
+            constexpr VkExtent2D SIZES[] = {{800, 450}, {560, 320}, {720, 400}, {640, 360}, {800, 450}, {640, 360}};
+            for (size_t i = 0; i < std::size(SIZES); i++)
+            {
+               const std::string name = "the window resized to " + std::to_string(SIZES[i].width);
+               DriverResults driver;
+               layer.take_results(&driver);
+               const std::string told = presenter.Resize(SIZES[i].width, SIZES[i].height);
+               layer.take_results(&driver);
+               printf("  the driver's presents: %u succeed, %u suboptimal, %u out of date. Its acquires: %u, %u, %u.\n", driver.presents.succeeded, driver.presents.suboptimal, driver.presents.out_of_date,
+                  driver.acquires.succeeded, driver.acquires.suboptimal, driver.acquires.out_of_date);
+               const bool tells = driver.presents.suboptimal + driver.presents.out_of_date + driver.acquires.suboptimal + driver.acquires.out_of_date != 0;
+               Report(tells ? told == "out of date" || told == "suboptimal" : told.empty(), name + ", what the app is told", told.empty() ? "nothing, it sees the window's size" : told);
+               expect(presenter, name, on);
+               if (!hdr)
+                  expect_shown(presenter, (name + ", its images").c_str(), SIZES[i].width);
+               if (i == 3) // The scene has the first swapchain's size, and Check.py reads the flat color's images at the end
+                  CheckImages(presenter, set_scene, fsr, ", after the window's sizes");
+            }
+            // As a driver's that scales the images: nothing may keep it from the app
+            for (const bool generated : {true, false})
+            {
+               const std::string name = generated ? "a suboptimal present" : "a suboptimal present while it's off";
+               set(generated, true);
+               expect(presenter, name, generated ? on : off);
+               for (const bool suboptimal : {true, false})
+               {
+                  layer.make_suboptimal(suboptimal);
+                  for (int j = 0; j < 8; j++) // The library's thread has some of before
+                     presenter.Present();
+                  presenter.results = {};
+                  for (int j = 0; j < 8; j++)
+                     presenter.Present();
+                  const ResultCounts& results = presenter.results;
+                  Report((suboptimal ? results.suboptimal : results.succeeded) == 8, name + (suboptimal ? "" : ", and after it"), std::to_string(results.succeeded) + " presents succeed, " + std::to_string(results.suboptimal) + " are suboptimal");
+               }
+            }
+            set(true, true);
+            expect(presenter, "turned on after them", on);
+         }
          // On a display whose HDR is on already: Luma would turn it on
          for (const char* const output : GetEnvironmentVariableA("LUMA_TEST_SWITCHES", nullptr, 0) != 0 ? std::vector{"HDR10", "SDR"} : std::vector<const char*>())
          {

@@ -16,7 +16,7 @@
     <UseLumaSpirv>true</UseLumaSpirv>
     <UseLumaNGX>true</UseLumaNGX>
     <UseLumaFSR>false</UseLumaFSR>
-    <UseLumaFSR4>false</UseLumaFSR4>
+    <UseLumaFSR4>true</UseLumaFSR4>
     <UseLumaXeSS>false</UseLumaXeSS>
     <UseLumaStreamline>true</UseLumaStreamline>
     <UseLumaFSRFG>true</UseLumaFSRFG>

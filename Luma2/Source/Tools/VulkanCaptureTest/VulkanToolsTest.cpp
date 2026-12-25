@@ -999,6 +999,18 @@ Window CreateWindowAndSwapchain(uint32_t queue_family, bool line_width, std::spa
    window.pipeline = CreatePipeline({.pixel = "PresentPS", .render_pass = window.render_pass, .format = FORMAT, .line_width = line_width});
    return window;
 }
+
+// With Luma as a layer: an instance destroyed with the loader's export has to get to the loader, which unloads its layers then
+void CheckExports()
+{
+   const HMODULE loader = LoadLibraryW(L"vulkan-1.dll");
+   const VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .enabledLayerCount = 1, .ppEnabledLayerNames = &VALIDATION_LAYER};
+   VkInstance other = VK_NULL_HANDLE;
+   Check(reinterpret_cast<PFN_vkCreateInstance>(GetProcAddress(loader, "vkCreateInstance"))(&info, nullptr, &other), "vkCreateInstance of the loader's exports");
+   const bool was_loaded = GetModuleHandleW(L"VkLayer_khronos_validation.dll") != nullptr;
+   reinterpret_cast<PFN_vkDestroyInstance>(GetProcAddress(loader, "vkDestroyInstance"))(other, nullptr);
+   printf("its layers were %s and %s\n", was_loaded ? "loaded" : "not loaded", GetModuleHandleW(L"VkLayer_khronos_validation.dll") ? "are still there" : "are gone");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -1010,6 +1022,8 @@ int main(int argc, char** argv)
    const bool validate = has("validate"), mistake = has("mistake"), queues = has("queues");
    if (strcmp(argv[3], "-") != 0 && !LoadLibraryA(argv[3]))
       Fail("Luma's vulkan-1.dll", GetLastError());
+   if (has("exports"))
+      CheckExports();
    CreateInstance("LumaVulkanToolsTest", tools ? VK_API_VERSION_1_3 : VK_API_VERSION_1_0, validate ? &OnMessage : nullptr);
    FindGpu(argv[1]);
    const uint32_t graphics_family = FindGraphicsFamily(), compute_family = FindComputeFamily();

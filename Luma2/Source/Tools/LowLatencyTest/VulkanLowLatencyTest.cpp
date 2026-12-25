@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -71,6 +72,7 @@ struct Driver
    std::vector<uint32_t> modes;
    std::vector<VkSetLatencyMarkerInfoNV> markers;
    std::vector<VkLatencyTimingsFrameReportNV> timings;
+   std::function<void()> on_counter_read; // Once, after the next one
 } driver;
 
 template <typename Handle>
@@ -96,6 +98,8 @@ void VKAPI_CALL DestroySemaphoreFake(VkDevice, VkSemaphore semaphore, const VkAl
 VkResult VKAPI_CALL GetSemaphoreCounterValue(VkDevice, VkSemaphore semaphore, uint64_t* value)
 {
    *value = driver.semaphores.at((uint64_t)semaphore);
+   if (const std::function<void()> run = std::exchange(driver.on_counter_read, nullptr))
+      run();
    return VK_SUCCESS;
 }
 
@@ -522,6 +526,21 @@ void TestWindows()
       game.provider_swapchain = 0; // Its Reflex, not the swapchain
       device.Play(MAIN, MAIN_WINDOW);
       Check(driver.sleeps != sleeps && driver.slept_swapchain == MAIN, "windows: frame generation's takes the place of one that was first");
+   }
+   {
+      GameDevice device(45);
+      device.Play(MAIN, MAIN_WINDOW);
+      const uint64_t handles = driver.next_handle;
+      bool read = false;
+      driver.on_counter_read = [&] {
+         read = true;
+         device.Begin(OTHER, OTHER_WINDOW); // As from its thread
+      };
+      Effects::LowLatency::Vulkan::OnSwapchainDestroyed(ToHandle<VkSwapchainKHR>(MAIN));
+      driver.on_counter_read = nullptr;
+      Check(read && driver.next_handle == handles, "windows: no other one takes over what a destroyed swapchain still leaves");
+      device.Play(OTHER, OTHER_WINDOW);
+      Check(GetActivity() == Activity::Reflex && driver.slept_swapchain == OTHER, "windows: the next one does after it");
    }
    Check(driver.semaphores.empty() && driver.fence_ends.empty(), "windows: nothing is left");
 }

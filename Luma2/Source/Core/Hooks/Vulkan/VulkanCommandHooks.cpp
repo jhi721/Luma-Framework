@@ -15,6 +15,7 @@
 #include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
 #include "Resources/Vulkan/VulkanResourceDatabase.hpp"
 #include "Tracking/Vulkan/VulkanPasses.hpp"
+#include "Utils/Vulkan/VulkanChain.hpp"
 #if DEVELOPMENT
 #include "Trace/FrameCapture.hpp"
 #include "Trace/Vulkan/VulkanCapture.hpp"
@@ -134,10 +135,16 @@ void RunGenerated(const Context& context, VkCommandBuffer command_buffer, VkPipe
       BindPipeline(context, command_buffer, bind_point, *pipeline);
 }
 
-// Rays run none of the replaced shaders, and may read the push data that Luma's have
+// Rays run none of the replaced shaders, and may read the push data that Luma's have. The passes of a callback undid what they read, heaps and offsets of descriptor
+// buffers.
 template <typename Run>
 void RunRays(const Context& context, VkCommandBuffer command_buffer, Run&& run)
 {
+   if (Vk::CommandBuffer* recorded = context.followed ? Vk::FindCommandBuffer(*context.dispatch, command_buffer) : nullptr)
+   {
+      Scope::Guard scope;
+      Vk::RestoreClobbered(*context.dispatch, *recorded);
+   }
    const std::optional<Variants::LumaBinding> luma = context.from_game ? Variants::RestorePushData(*context.dispatch, command_buffer) : std::nullopt;
    run();
    if (luma)
@@ -282,6 +289,22 @@ Vk::Replay KeepInputIndices(const VkRenderingInputAttachmentIndexInfoKHR& info)
          .pDepthInputAttachmentIndex = depth ? &*depth : nullptr,
          .pStencilInputAttachmentIndex = stencil ? &*stencil : nullptr};
       functions.CmdSetRenderingInputAttachmentIndices(command_buffer, &kept);
+   };
+}
+
+Vk::Replay KeepDepthBias(const VkDepthBiasInfoEXT& info)
+{
+   const auto* representation = Utils::Vulkan::FindInChain<VkDepthBiasRepresentationInfoEXT>(info.pNext, VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT);
+   return [info, representation = representation ? std::optional(*representation) : std::nullopt](const DeviceFunctions& functions, VkCommandBuffer command_buffer) {
+      VkDepthBiasInfoEXT kept = info;
+      kept.pNext = nullptr;
+      std::optional<VkDepthBiasRepresentationInfoEXT> kept_representation = representation;
+      if (kept_representation)
+      {
+         kept_representation->pNext = nullptr;
+         kept.pNext = &*kept_representation;
+      }
+      functions.CmdSetDepthBias2EXT(command_buffer, &kept);
    };
 }
 
@@ -551,11 +574,9 @@ LUMA_BIND_DETOUR(CmdSetDescriptorBufferOffsetsEXT,
    (command_buffer, bind_point, layout, first, count, buffers, offsets),
    LUMA_COUNT(DescriptorBufferOffsets, count)
       Vk::OnSetDescriptorBufferOffsets(*context.dispatch, command_buffer, bind_point, layout, first, {buffers, count}, offsets))
-LUMA_BIND_DETOUR(CmdSetDescriptorBufferOffsets2EXT, (VkCommandBuffer command_buffer, const VkSetDescriptorBufferOffsetsInfoEXT* info), (command_buffer, info),
-   ForEachBindPoint(info->stageFlags, [&](VkPipelineBindPoint bind_point) {
+LUMA_BIND_DETOUR(CmdSetDescriptorBufferOffsets2EXT, (VkCommandBuffer command_buffer, const VkSetDescriptorBufferOffsetsInfoEXT* info), (command_buffer, info), const auto follow = [&](VkPipelineBindPoint bind_point) {
       LUMA_COUNT(DescriptorBufferOffsets, info->setCount)
-      Vk::OnSetDescriptorBufferOffsets(*context.dispatch, command_buffer, bind_point, info->layout, info->firstSet, {info->pBufferIndices, info->setCount}, info->pOffsets);
-   }))
+      Vk::OnSetDescriptorBufferOffsets(*context.dispatch, command_buffer, bind_point, info->layout, info->firstSet, {info->pBufferIndices, info->setCount}, info->pOffsets); }; ForEachBindPoint(info->stageFlags, follow); if (Vk::HasRayStages(*context.dispatch, info->stageFlags)) follow(VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR))
 LUMA_BIND_DETOUR(CmdBindDescriptorBufferEmbeddedSamplersEXT, (VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t set),
    (command_buffer, bind_point, layout, set), Vk::OnBindEmbeddedSamplers(*context.dispatch, command_buffer, bind_point, layout, set))
 LUMA_BIND_DETOUR(CmdBindDescriptorBufferEmbeddedSamplers2EXT, (VkCommandBuffer command_buffer, const VkBindDescriptorBufferEmbeddedSamplersInfoEXT* info), (command_buffer, info),
@@ -566,7 +587,7 @@ void VKAPI_CALL DetourCmdPushDataEXT(VkCommandBuffer command_buffer, const VkPus
 {
    LUMA_CONTEXT(command_buffer)
    LUMA_EVENT(CmdPushDataEXT, command_buffer, info)
-   LUMA_FOLLOW(LUMA_COUNT(PushConstants, 1) Vk::OnPushConstants(*context.dispatch, command_buffer, VK_NULL_HANDLE, 0, info->offset, {static_cast<const std::byte*>(info->data.address), info->data.size}))
+   LUMA_FOLLOW(LUMA_COUNT(PushConstants, 1) Vk::OnPushData(*context.dispatch, command_buffer, info->offset, {static_cast<const std::byte*>(info->data.address), info->data.size}))
    context->functions.CmdPushDataEXT(command_buffer, info);
    if (context.from_game)
       Variants::OnPushData(*context.dispatch, command_buffer, info->offset, {static_cast<const std::byte*>(info->data.address), info->data.size});
@@ -830,9 +851,9 @@ LUMA_STATE_DETOUR(CmdSetSampleMaskEXT, SAMPLE_MASK_EXT, 0, (cb, samples, mask.da
 LUMA_STATE_DETOUR(CmdSetSampleLocationsEXT, SAMPLE_LOCATIONS_EXT, 0, (cb, GetAddress(VkSampleLocationsInfoEXT{VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT, nullptr, samples, grid, uint32_t(locations.size()), locations.data()})),
    ([ samples = info->sampleLocationsPerPixel, grid = info->sampleLocationGridSize, locations = std::vector(info->pSampleLocations, info->pSampleLocations + info->sampleLocationsCount) ]),
    (VkCommandBuffer command_buffer, const VkSampleLocationsInfoEXT* info), (command_buffer, info), )
-// Without its chain: the representation of the bias a game may ask for is kept by the pipelines' own
-LUMA_STATE_DETOUR(CmdSetDepthBias2EXT, DEPTH_BIAS, 0, (cb, &bias), ([bias = VkDepthBiasInfoEXT{info->sType, nullptr, info->depthBiasConstantFactor, info->depthBiasClamp, info->depthBiasSlopeFactor}]),
-   (VkCommandBuffer command_buffer, const VkDepthBiasInfoEXT* info), (command_buffer, info), state.fixed.rasterization.depthBiasConstantFactor = info->depthBiasConstantFactor;
+LUMA_RECORD_DETOUR(CmdSetDepthBias2EXT, (VkCommandBuffer command_buffer, const VkDepthBiasInfoEXT* info), (command_buffer, info),
+   if (context->objects->restores) Vk::SetDynamicState(state, VK_DYNAMIC_STATE_DEPTH_BIAS, 0, KeepDepthBias(*info));
+   state.fixed.rasterization.depthBiasConstantFactor = info->depthBiasConstantFactor;
    state.fixed.rasterization.depthBiasSlopeFactor = info->depthBiasSlopeFactor)
 LUMA_STATE_DETOUR(CmdSetVertexInputEXT, VERTEX_INPUT_EXT, 0, (cb, uint32_t(kept_bindings.size()), kept_bindings.data(), uint32_t(kept_attributes.size()), kept_attributes.data()),
    ([ kept_bindings = std::vector(bindings, bindings + binding_count), kept_attributes = std::vector(attributes, attributes + attribute_count) ]),
@@ -874,20 +895,18 @@ LUMA_IMAGE_DETOUR(CmdWaitEvents2, (VkCommandBuffer command_buffer, uint32_t coun
       Vk::OnBarriers(*context.dispatch, command_buffer, infos[i]);
       Readbacks::OnBarriers(*context.dispatch, command_buffer, infos[i]); })
 
-// The game's heap with Luma's end. `start` and `kept` are of the recorded state.
-#define LUMA_HEAP_DETOUR(name, heap, start, kept)                                                                                  \
+// The game's heap with Luma's end
+#define LUMA_HEAP_DETOUR(name, heap, has_samplers)                                                                                 \
    void VKAPI_CALL Detour##name(VkCommandBuffer command_buffer, const VkBindHeapInfoEXT* info)                                     \
    {                                                                                                                               \
       LUMA_CONTEXT(command_buffer)                                                                                                 \
       LUMA_EVENT(name, command_buffer, info)                                                                                       \
       const VkBindHeapInfoEXT bound = context.followed ? HeapTail::Extend(*context.dispatch, HeapTail::Heap::heap, *info) : *info; \
-      LUMA_FOLLOW(if (Vk::CommandBuffer* recorded = Vk::FindCommandBuffer(*context.dispatch, command_buffer)) {                                        \
-         recorded->state.heaps.start = bound.heapRange.address;                                                                                      \
-         recorded->state.kept = bound; })                 \
+      LUMA_FOLLOW(Vk::OnBindHeap(*context.dispatch, command_buffer, has_samplers, bound))                                          \
       context->functions.name(command_buffer, &bound);                                                                             \
    }
-LUMA_HEAP_DETOUR(CmdBindResourceHeapEXT, Resources, resources, resource_heap)
-LUMA_HEAP_DETOUR(CmdBindSamplerHeapEXT, Samplers, samplers, sampler_heap)
+LUMA_HEAP_DETOUR(CmdBindResourceHeapEXT, Resources, false)
+LUMA_HEAP_DETOUR(CmdBindSamplerHeapEXT, Samplers, true)
 #undef LUMA_HEAP_DETOUR
 LUMA_RECORD_DETOUR(CmdBeginQuery, (VkCommandBuffer command_buffer, VkQueryPool pool, uint32_t query, VkQueryControlFlags flags), (command_buffer, pool, query, flags),
    BeginQuery(state))
@@ -976,7 +995,7 @@ LUMA_CALL_DETOUR(CmdDrawMeshTasksIndirectCountEXT,
 LUMA_CALL_DETOUR(CmdDispatch, (VkCommandBuffer command_buffer, uint32_t x, uint32_t y, uint32_t z), (command_buffer, x, y, z), {.compute = true, .groups = {x, y, z}})
 LUMA_CALL_DETOUR(CmdDispatchBase,
    (VkCommandBuffer command_buffer, uint32_t base_x, uint32_t base_y, uint32_t base_z, uint32_t x, uint32_t y, uint32_t z),
-   (command_buffer, base_x, base_y, base_z, x, y, z), {.compute = true, .groups = {x, y, z}})
+   (command_buffer, base_x, base_y, base_z, x, y, z), {.compute = true, .groups = {x, y, z}, .base_groups = {base_x, base_y, base_z}})
 LUMA_CALL_DETOUR(CmdDispatchIndirect, (VkCommandBuffer command_buffer, VkBuffer buffer, VkDeviceSize offset), (command_buffer, buffer, offset),
    {.compute = true, .indirect = true})
 LUMA_CALL_DETOUR(CmdDrawMeshTasksNV, (VkCommandBuffer command_buffer, uint32_t count, uint32_t first), (command_buffer, count, first), {.groups = {count, 1, 1}})
@@ -1023,13 +1042,17 @@ LUMA_RAYS_DETOUR(CmdTraceRaysIndirect2KHR, (VkCommandBuffer command_buffer, VkDe
 // ---- Copies of buffers, and clears ----
 
 LUMA_COMMAND_DETOUR(CmdCopyBuffer, (VkCommandBuffer command_buffer, VkBuffer source, VkBuffer target, uint32_t count, const VkBufferCopy* regions),
-   (command_buffer, source, target, count, regions), LUMA_TRACE(RecordCopy(context, command_buffer, "vkCmdCopyBuffer", CopyKind::BufferRegion, BufferHandle{source}, BufferHandle{target}, regions, count)))
+   (command_buffer, source, target, count, regions), Vk::OnCopyToBuffer(*context.dispatch, command_buffer, target, std::span(regions, count));
+   LUMA_TRACE(RecordCopy(context, command_buffer, "vkCmdCopyBuffer", CopyKind::BufferRegion, BufferHandle{source}, BufferHandle{target}, regions, count)))
 LUMA_COMMAND_DETOUR(CmdCopyBuffer2, (VkCommandBuffer command_buffer, const VkCopyBufferInfo2* info), (command_buffer, info),
+   Vk::OnCopyToBuffer(*context.dispatch, command_buffer, info->dstBuffer, std::span(info->pRegions, info->regionCount));
    LUMA_TRACE(RecordCopy(context, command_buffer, "vkCmdCopyBuffer2", CopyKind::BufferRegion, BufferHandle{info->srcBuffer}, BufferHandle{info->dstBuffer}, info->pRegions, info->regionCount)))
 LUMA_COMMAND_DETOUR(CmdUpdateBuffer, (VkCommandBuffer command_buffer, VkBuffer target, VkDeviceSize offset, VkDeviceSize size, const void* data),
-   (command_buffer, target, offset, size, data), LUMA_TRACE(Trace::Vulkan::RecordBufferUpdate(*context.dispatch, command_buffer, target, offset, size)))
+   (command_buffer, target, offset, size, data), Vk::OnWriteBuffer(*context.dispatch, command_buffer, target, offset, size);
+   LUMA_TRACE(Trace::Vulkan::RecordBufferUpdate(*context.dispatch, command_buffer, target, offset, size)))
 LUMA_COMMAND_DETOUR(CmdFillBuffer, (VkCommandBuffer command_buffer, VkBuffer target, VkDeviceSize offset, VkDeviceSize size, uint32_t data),
    (command_buffer, target, offset, size, data), size = HeapTail::GetSizeToFill(*context.dispatch, target, offset, size);
+   Vk::OnWriteBuffer(*context.dispatch, command_buffer, target, offset, size);
    LUMA_TRACE(RecordClear(context, command_buffer, "vkCmdFillBuffer", BufferHandle{target}, {})))
 
 LUMA_IMAGE_DETOUR(CmdClearColorImage,

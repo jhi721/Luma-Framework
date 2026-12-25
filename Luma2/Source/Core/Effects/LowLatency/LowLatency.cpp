@@ -494,11 +494,14 @@ void OnSwapchainDestroyed(VkSwapchainKHR swapchain)
       std::unique_lock lock(state->target_mutex);
       if (state->swapchain != GetSwapchainKey(swapchain))
          continue;
+      // Until all of it is gone no other swapchain's present takes the state over
       state->swapchain = 0;
-      state->is_presenting = false;
+      state->is_presenting = true;
       lock.unlock();
       state->pacer.Stop();
       state->vulkan_reflex.SetTarget(nullptr, VK_NULL_HANDLE, nullptr);
+      lock.lock();
+      state->is_presenting = false;
    }
 }
 

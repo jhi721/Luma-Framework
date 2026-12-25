@@ -19,6 +19,7 @@ using ABI::Event;
 
 struct Swapchain
 {
+   VkDevice device = VK_NULL_HANDLE;
    VkExtent2D extent = {};
    std::vector<VkImage> images;
    std::vector<VkSemaphore> drawn; // One per image
@@ -35,34 +36,50 @@ struct Registered
 
 std::recursive_mutex mutex; // Of all of it, held in a present as the real one's is: an add-on or a layer below can submit
 std::map<VkSwapchainKHR, Swapchain> swapchains;
-std::map<VkQueue, uint32_t> families;
-std::map<uint32_t, VkCommandPool> pools;
+
+struct Queue
+{
+   VkDevice device = VK_NULL_HANDLE;
+   uint32_t family = 0;
+};
+
+// What the effect draws with
+struct Effect
+{
+   std::map<uint32_t, VkCommandPool> pools; // By queue family
+   VkBuffer buffer = VK_NULL_HANDLE; // The seen texel, then white ones
+   VkDeviceMemory memory = VK_NULL_HANDLE;
+   uint32_t* texels = nullptr;
+};
+
+std::map<VkQueue, Queue> queues;
+std::map<VkDevice, Effect> effects;
+VkDevice last_drawn = VK_NULL_HANDLE; // Whose effect saw the texel that GetSeen tells
 std::vector<void*> addons;
 std::vector<Registered> events;
 ReShadeSeen seen;
-VkBuffer buffer = VK_NULL_HANDLE; // The seen texel, then white ones
-VkDeviceMemory memory = VK_NULL_HANDLE;
-uint32_t* texels = nullptr;
 constexpr VkDeviceSize WHITE = 256, SIZE = WHITE + VkDeviceSize(1024) * 1024 * 4;
 
 // ---- The add-on API ----
 
 struct FakeDevice final : ABI::Device
 {
-   uint64_t GetNative() const override { return uint64_t(uintptr_t(created_device)); }
+   explicit FakeDevice(VkDevice native) : native(native) {}
+
+   uint64_t GetNative() const override { return uint64_t(uintptr_t(native)); }
 
    void GetPrivateData(const uint8_t*, uint64_t*) const override {}
 
    void SetPrivateData(const uint8_t*, const uint64_t) override {}
 
    ABI::DeviceApi GetApi() const override { return ABI::DeviceApi::Vulkan; }
-};
 
-FakeDevice fake_device;
+   VkDevice native = VK_NULL_HANDLE;
+};
 
 struct FakeObject final : ABI::DeviceObject
 {
-   explicit FakeObject(uint64_t native) : native(native) {}
+   FakeObject(uint64_t native, VkDevice device) : native(native), device(device) {}
 
    uint64_t GetNative() const override { return native; }
 
@@ -70,9 +87,10 @@ struct FakeObject final : ABI::DeviceObject
 
    void SetPrivateData(const uint8_t*, const uint64_t) override {}
 
-   ABI::Device* GetDevice() override { return &fake_device; }
+   ABI::Device* GetDevice() override { return &device; }
 
    uint64_t native = 0;
+   FakeDevice device;
 };
 
 // Whether a handler returned true
@@ -113,67 +131,70 @@ void Barrier(VkCommandBuffer commands, VkImage image, VkImageLayout from, VkImag
       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
       .image = image,
       .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-   NEXT(vkCmdPipelineBarrier)(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+   NEXT(commands, vkCmdPipelineBarrier)(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 }
 
-void CreateBuffer()
+void CreateBuffer(const Device& device, Effect& effect)
 {
    const VkBufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = SIZE, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-   NEXT(vkCreateBuffer)(created_device, &info, nullptr, &buffer);
+   NEXT(device.handle, vkCreateBuffer)(device.handle, &info, nullptr, &effect.buffer);
    VkMemoryRequirements requirements = {};
-   NEXT(vkGetBufferMemoryRequirements)(created_device, buffer, &requirements);
+   NEXT(device.handle, vkGetBufferMemoryRequirements)(device.handle, effect.buffer, &requirements);
    VkPhysicalDeviceMemoryProperties properties = {};
-   reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(next_instance_proc(created_instance, "vkGetPhysicalDeviceMemoryProperties"))(created_physical_device, &properties);
+   NEXT(device.physical_device, vkGetPhysicalDeviceMemoryProperties)(device.physical_device, &properties);
    constexpr VkMemoryPropertyFlags WANTED = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
    uint32_t type = 0;
    while (!(requirements.memoryTypeBits >> type & 1) || (properties.memoryTypes[type].propertyFlags & WANTED) != WANTED)
       type++;
    const VkMemoryAllocateInfo allocate = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = requirements.size, .memoryTypeIndex = type};
-   NEXT(vkAllocateMemory)(created_device, &allocate, nullptr, &memory);
-   NEXT(vkBindBufferMemory)(created_device, buffer, memory, 0);
+   NEXT(device.handle, vkAllocateMemory)(device.handle, &allocate, nullptr, &effect.memory);
+   NEXT(device.handle, vkBindBufferMemory)(device.handle, effect.buffer, effect.memory, 0);
    void* mapped = nullptr;
-   NEXT(vkMapMemory)(created_device, memory, 0, VK_WHOLE_SIZE, 0, &mapped);
-   texels = static_cast<uint32_t*>(mapped);
-   std::fill_n(texels, SIZE / 4, UINT32_MAX);
+   NEXT(device.handle, vkMapMemory)(device.handle, effect.memory, 0, VK_WHOLE_SIZE, 0, &mapped);
+   effect.texels = static_cast<uint32_t*>(mapped);
+   std::fill_n(effect.texels, SIZE / 4, UINT32_MAX);
 }
 
-VkCommandBuffer AllocateCommands(uint32_t family)
+VkCommandBuffer AllocateCommands(const Device& device, Effect& effect, uint32_t family)
 {
-   VkCommandPool& pool = pools[family];
+   VkCommandPool& pool = effect.pools[family];
    if (!pool)
    {
       const VkCommandPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = family};
-      NEXT(vkCreateCommandPool)(created_device, &info, nullptr, &pool);
+      NEXT(device.handle, vkCreateCommandPool)(device.handle, &info, nullptr, &pool);
    }
    const VkCommandBufferAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
    VkCommandBuffer commands = VK_NULL_HANDLE;
-   NEXT(vkAllocateCommandBuffers)(created_device, &info, &commands);
-   set_loader_data(created_device, commands);
+   NEXT(device.handle, vkAllocateCommandBuffers)(device.handle, &info, &commands);
+   device.set_loader_data(device.handle, commands);
    return commands;
 }
 
 // Returns what the present waits for then
 VkSemaphore Draw(VkQueue queue, Swapchain& swapchain, uint32_t index, const VkPresentInfoKHR& present)
 {
-   if (!buffer)
-      CreateBuffer();
+   const Device device = FindDevice(queue);
+   Effect& effect = effects[device.handle];
+   last_drawn = device.handle;
+   if (!effect.buffer)
+      CreateBuffer(device, effect);
    VkCommandBuffer& commands = swapchain.commands[index];
    if (!commands)
-      commands = AllocateCommands(families.at(queue));
-   NEXT(vkWaitForFences)(created_device, 1, &swapchain.done[index], VK_TRUE, 5'000'000'000);
-   NEXT(vkResetFences)(created_device, 1, &swapchain.done[index]);
+      commands = AllocateCommands(device, effect, queues.at(queue).family);
+   NEXT(device.handle, vkWaitForFences)(device.handle, 1, &swapchain.done[index], VK_TRUE, 5'000'000'000);
+   NEXT(device.handle, vkResetFences)(device.handle, 1, &swapchain.done[index]);
    const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-   NEXT(vkBeginCommandBuffer)(commands, &begin);
+   NEXT(commands, vkBeginCommandBuffer)(commands, &begin);
    const VkImage image = swapchain.images[index];
    const VkExtent2D half = {swapchain.extent.width / 2, swapchain.extent.height};
    Barrier(commands, image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
    const VkBufferImageCopy texel = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageOffset = {int32_t(half.width / 2), int32_t(half.height / 2), 0}, .imageExtent = {1, 1, 1}};
-   NEXT(vkCmdCopyImageToBuffer)(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &texel);
+   NEXT(commands, vkCmdCopyImageToBuffer)(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, effect.buffer, 1, &texel);
    Barrier(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
    const VkBufferImageCopy white = {.bufferOffset = WHITE, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {half.width, half.height, 1}};
-   NEXT(vkCmdCopyBufferToImage)(commands, buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &white);
+   NEXT(commands, vkCmdCopyBufferToImage)(commands, effect.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &white);
    Barrier(commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-   NEXT(vkEndCommandBuffer)(commands);
+   NEXT(commands, vkEndCommandBuffer)(commands);
    const std::vector<VkPipelineStageFlags> stages(present.waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
    const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
       .waitSemaphoreCount = present.waitSemaphoreCount,
@@ -183,7 +204,7 @@ VkSemaphore Draw(VkQueue queue, Swapchain& swapchain, uint32_t index, const VkPr
       .pCommandBuffers = &commands,
       .signalSemaphoreCount = 1,
       .pSignalSemaphores = &swapchain.drawn[index]};
-   NEXT(vkQueueSubmit)(queue, 1, &submit, swapchain.done[index]);
+   NEXT(queue, vkQueueSubmit)(queue, 1, &submit, swapchain.done[index]);
    return swapchain.drawn[index];
 }
 
@@ -191,39 +212,43 @@ VkSemaphore Draw(VkQueue queue, Swapchain& swapchain, uint32_t index, const VkPr
 
 void Release(Swapchain& swapchain)
 {
-   NEXT(vkDeviceWaitIdle)(created_device);
+   NEXT(swapchain.device, vkDeviceWaitIdle)(swapchain.device);
    for (const VkSemaphore semaphore : swapchain.drawn)
-      NEXT(vkDestroySemaphore)(created_device, semaphore, nullptr);
+      NEXT(swapchain.device, vkDestroySemaphore)(swapchain.device, semaphore, nullptr);
    for (const VkFence fence : swapchain.done)
-      NEXT(vkDestroyFence)(created_device, fence, nullptr);
+      NEXT(swapchain.device, vkDestroyFence)(swapchain.device, fence, nullptr);
 }
 
 void VKAPI_CALL GetDeviceQueue(VkDevice device, uint32_t family, uint32_t index, VkQueue* queue)
 {
-   NEXT(vkGetDeviceQueue)(device, family, index, queue);
+   NEXT(device, vkGetDeviceQueue)(device, family, index, queue);
    std::scoped_lock lock(mutex);
-   families[*queue] = family;
+   queues[*queue] = {device, family};
 }
 
 VkResult VKAPI_CALL CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR* info, const VkAllocationCallbacks* allocator, VkSwapchainKHR* handle)
 {
    VkSwapchainCreateInfoKHR used = *info;
    used.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-   const VkResult result = NEXT(vkCreateSwapchainKHR)(device, &used, allocator, handle);
+   VkResult result = VK_SUCCESS;
+   {
+      const DriversCall call;
+      result = NEXT(device, vkCreateSwapchainKHR)(device, &used, allocator, handle);
+   }
    if (result != VK_SUCCESS)
       return result;
-   Swapchain swapchain = {.extent = info->imageExtent};
+   Swapchain swapchain = {.device = device, .extent = info->imageExtent};
    uint32_t count = 0;
-   NEXT(vkGetSwapchainImagesKHR)(device, *handle, &count, nullptr);
+   NEXT(device, vkGetSwapchainImagesKHR)(device, *handle, &count, nullptr);
    swapchain.images.resize(count);
-   NEXT(vkGetSwapchainImagesKHR)(device, *handle, &count, swapchain.images.data());
+   NEXT(device, vkGetSwapchainImagesKHR)(device, *handle, &count, swapchain.images.data());
    swapchain.commands.resize(count);
    constexpr VkSemaphoreCreateInfo SEMAPHORE = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
    constexpr VkFenceCreateInfo FENCE = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
    for (uint32_t i = 0; i < count; i++)
    {
-      NEXT(vkCreateSemaphore)(device, &SEMAPHORE, nullptr, &swapchain.drawn.emplace_back());
-      NEXT(vkCreateFence)(device, &FENCE, nullptr, &swapchain.done.emplace_back());
+      NEXT(device, vkCreateSemaphore)(device, &SEMAPHORE, nullptr, &swapchain.drawn.emplace_back());
+      NEXT(device, vkCreateFence)(device, &FENCE, nullptr, &swapchain.done.emplace_back());
    }
    std::scoped_lock lock(mutex);
    seen.format = info->imageFormat;
@@ -244,21 +269,23 @@ void VKAPI_CALL DestroySwapchain(VkDevice device, VkSwapchainKHR handle, const V
          swapchains.erase(found);
       }
    }
-   NEXT(vkDestroySwapchainKHR)(device, handle, allocator);
+   const DriversCall call;
+   NEXT(device, vkDestroySwapchainKHR)(device, handle, allocator);
 }
 
 VkResult VKAPI_CALL QueuePresent(VkQueue queue, const VkPresentInfoKHR* present)
 {
+   const VkDevice device = FindDevice(queue).handle;
    std::scoped_lock lock(mutex);
    VkPresentInfoKHR used = *present;
-   FakeObject commands{uint64_t(uintptr_t(queue))};
+   FakeObject commands(uint64_t(uintptr_t(queue)), device);
    VkSemaphore drawn = VK_NULL_HANDLE;
    for (uint32_t i = 0; i < present->swapchainCount; i++)
    {
       const auto swapchain = swapchains.find(present->pSwapchains[i]);
       if (swapchain == swapchains.end() || swapchain->second.extent.width < 160) // The real one has no effects on tiny ones either
          continue;
-      FakeObject object{(uint64_t)present->pSwapchains[i]};
+      FakeObject object((uint64_t)present->pSwapchains[i], device);
       const void* const none = nullptr;
       Invoke(Event::Present, static_cast<void*>(&commands), static_cast<ABI::DeviceObject*>(&object), none, none, 0u, none);
       Invoke(Event::ReShadeBeginEffects, static_cast<void*>(&seen), static_cast<void*>(&commands), ABI::Handle(), ABI::Handle());
@@ -267,10 +294,14 @@ VkResult VKAPI_CALL QueuePresent(VkQueue queue, const VkPresentInfoKHR* present)
       used.waitSemaphoreCount = 1;
       used.pWaitSemaphores = &drawn;
    }
-   const VkResult result = NEXT(vkQueuePresentKHR)(queue, &used);
+   VkResult result = VK_SUCCESS;
+   {
+      const DriversCall call;
+      result = NEXT(queue, vkQueuePresentKHR)(queue, &used);
+   }
    for (uint32_t i = 0; i < present->swapchainCount; i++)
    {
-      FakeObject object{(uint64_t)present->pSwapchains[i]};
+      FakeObject object((uint64_t)present->pSwapchains[i], device);
       Invoke(Event::FinishPresent, static_cast<void*>(&commands), static_cast<ABI::DeviceObject*>(&object));
    }
    return result;
@@ -278,23 +309,28 @@ VkResult VKAPI_CALL QueuePresent(VkQueue queue, const VkPresentInfoKHR* present)
 
 void VKAPI_CALL Dispatch(VkCommandBuffer commands, uint32_t x, uint32_t y, uint32_t z)
 {
-   FakeObject object{uint64_t(uintptr_t(commands))};
+   FakeObject object(uint64_t(uintptr_t(commands)), FindDevice(commands).handle);
    if (!Invoke<bool>(Event::Dispatch, static_cast<ABI::DeviceObject*>(&object), x, y, z))
-      NEXT(vkCmdDispatch)(commands, x, y, z);
+      NEXT(commands, vkCmdDispatch)(commands, x, y, z);
 }
 
-void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCallbacks* allocator)
-{
-   std::scoped_lock lock(mutex);
-   for (const auto& [family, pool] : pools)
-      NEXT(vkDestroyCommandPool)(device, pool, nullptr);
-   pools.clear();
-   families.clear();
-   NEXT(vkDestroyBuffer)(device, std::exchange(buffer, VK_NULL_HANDLE), nullptr);
-   NEXT(vkFreeMemory)(device, std::exchange(memory, VK_NULL_HANDLE), nullptr);
-   NEXT(vkDestroyDevice)(device, allocator);
-}
 } // namespace
+
+void OnDestroyDevice(const Device& destroyed)
+{
+   const VkDevice device = destroyed.handle;
+   std::scoped_lock lock(mutex);
+   std::erase_if(swapchains, [&](const auto& entry) { return entry.second.device == device; });
+   std::erase_if(queues, [&](const auto& entry) { return entry.second.device == device; });
+   const auto effect = effects.find(device);
+   if (effect == effects.end())
+      return;
+   for (const auto& [family, pool] : effect->second.pools)
+      NEXT(device, vkDestroyCommandPool)(device, pool, nullptr);
+   NEXT(device, vkDestroyBuffer)(device, effect->second.buffer, nullptr);
+   NEXT(device, vkFreeMemory)(device, effect->second.memory, nullptr);
+   effects.erase(effect);
+}
 
 EXPORT VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* info, const VkAllocationCallbacks* allocator, VkInstance* instance)
 {
@@ -322,7 +358,6 @@ PFN_vkVoidFunction FindOwn(const char* name)
    OWN(vkDestroySwapchainKHR, DestroySwapchain)
    OWN(vkQueuePresentKHR, QueuePresent)
    OWN(vkCmdDispatch, Dispatch)
-   OWN(vkDestroyDevice, DestroyDevice)
 #undef OWN
    return nullptr;
 }
@@ -396,7 +431,8 @@ EXPORT void GetSeen(ReShadeSeen* current)
 {
    std::scoped_lock lock(mutex);
    *current = seen;
-   current->texel = texels ? texels[0] : 0;
+   const auto effect = effects.find(last_drawn);
+   current->texel = effect != effects.end() && effect->second.texels ? effect->second.texels[0] : 0;
 }
 
 EXPORT bool OpenOverlay(bool open)

@@ -9,6 +9,7 @@
 #include "Game/GameRegistry.hpp"
 #include "Resources/ResourceChains.hpp"
 #include "Shaders/ShaderSpirv.hpp"
+#include "Shaders/ShadersModule.hpp"
 #include "Tracking/Vulkan/VulkanCommands.hpp"
 #include "Tracking/Vulkan/VulkanDescriptorMemory.hpp"
 #include "Tracking/Vulkan/VulkanSplits.hpp"
@@ -346,6 +347,8 @@ void AddBuffer(Objects& objects, VkBuffer buffer, const VkBufferCreateInfo& info
    added->flags = info.flags;
    added->usage = usage;
    added->heap_tail = std::move(heap_tail);
+   if (usage & VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT_KHR)
+      added->writes = std::make_shared<BufferWrites>();
    objects.buffers.Add(buffer, std::move(added));
 }
 
@@ -362,6 +365,30 @@ void RemoveBuffer(Objects& objects, VkBuffer buffer)
 {
    if (const std::shared_ptr<const Buffer> removed = objects.buffers.Remove(buffer))
       objects.descriptors.RemoveBuffer(*removed);
+}
+
+void OnWritten(const Buffer& buffer, VkDeviceSize offset, VkDeviceSize size)
+{
+   if (!buffer.writes)
+      return;
+   const VkDeviceSize end = offset + std::min(size, buffer.size - std::min(offset, buffer.size));
+   BufferWrites& writes = *buffer.writes;
+   std::scoped_lock lock(writes.mutex);
+   const uint64_t frame = Shaders::GetFrame() + 1;
+   const bool continues = writes.frame != 0 && frame - writes.frame < BufferWrites::RECENT_FRAMES;
+   writes.begin = continues ? std::min(writes.begin, offset) : offset;
+   writes.end = continues ? std::max(writes.end, end) : end;
+   writes.frame = frame;
+}
+
+bool IsWrittenLately(const Buffer& buffer, VkDeviceSize offset, VkDeviceSize size)
+{
+   if (!buffer.writes)
+      return false;
+   const VkDeviceSize end = offset + std::min(size, buffer.size - std::min(offset, buffer.size));
+   BufferWrites& writes = *buffer.writes;
+   std::scoped_lock lock(writes.mutex);
+   return writes.frame != 0 && Shaders::GetFrame() + 1 - writes.frame < BufferWrites::RECENT_FRAMES && offset < writes.end && writes.begin < end;
 }
 
 void AddBufferAddress(Objects& objects, VkBuffer buffer, VkDeviceAddress address)
@@ -555,6 +582,8 @@ void Write(Objects& objects, DescriptorSet& set, const VkWriteDescriptorSet& wri
 {
    if (write.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
       return;
+   const auto* structures =
+      Utils::Vulkan::FindInChain<VkWriteDescriptorSetAccelerationStructureKHR>(write.pNext, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
    for (uint32_t i = 0; i < write.descriptorCount; i++)
    {
       // Found before the set is locked
@@ -568,19 +597,29 @@ void Write(Objects& objects, DescriptorSet& set, const VkWriteDescriptorSet& wri
       case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
          value.image = objects.image_views.Find(write.pImageInfo[i].imageView);
          value.layout = write.pImageInfo[i].imageLayout;
+         value.is_null = write.pImageInfo[i].imageView == VK_NULL_HANDLE;
          break;
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
          value.buffer = objects.buffers.Find(write.pBufferInfo[i].buffer);
+         value.is_null = write.pBufferInfo[i].buffer == VK_NULL_HANDLE;
          value.offset = write.pBufferInfo[i].offset;
          value.range = write.pBufferInfo[i].range;
          if (value.range == VK_WHOLE_SIZE)
             value.range = value.buffer ? value.buffer->size - value.offset : 0;
          break;
       case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: value.buffer_view = objects.buffer_views.Find(write.pTexelBufferView[i]); break;
+      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+         value.buffer_view = objects.buffer_views.Find(write.pTexelBufferView[i]);
+         value.is_null = write.pTexelBufferView[i] == VK_NULL_HANDLE;
+         break;
+      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+         // In the chain, but for the writes of a template
+         value.acceleration_structure = structures ? structures->pAccelerationStructures[i] : *reinterpret_cast<const VkAccelerationStructureKHR*>(write.pTexelBufferView);
+         value.is_null = value.acceleration_structure == VK_NULL_HANDLE;
+         break;
       default: break;
       }
       value.mirror = selection.Choose(value.sampler.get());
@@ -881,6 +920,7 @@ void AddPipeline(Objects& objects, VkPipeline pipeline, const VkGraphicsPipeline
    Hasher hasher;
    const VkGraphicsPipelineLibraryFlagsEXT parts = GetParts(info);
    const auto* libraries = FindInChain<VkPipelineLibraryCreateInfoKHR>(info.pNext, VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR);
+   added->is_linked = libraries && libraries->libraryCount > 0;
    const auto has = [&](VkGraphicsPipelineLibraryFlagBitsEXT part) { return (parts & part) != 0; };
    for (uint32_t i = 0; libraries && i < libraries->libraryCount; i++)
    {

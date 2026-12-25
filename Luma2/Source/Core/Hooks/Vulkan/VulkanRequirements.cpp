@@ -98,6 +98,15 @@ bool Contains(const std::vector<VkExtensionProperties>& extensions, std::string_
    return std::ranges::any_of(extensions, [name](const VkExtensionProperties& extension) { return name == extension.extensionName; });
 }
 
+// The vkGetLatencyTimingsNV of its first revision takes other arguments
+bool HasLowLatency2(const std::vector<VkExtensionProperties>& extensions)
+{
+   constexpr uint32_t CHANGED_TIMINGS = 2;
+   return std::ranges::any_of(extensions, [](const VkExtensionProperties& extension) {
+      return std::string_view(extension.extensionName) == VK_NV_LOW_LATENCY_2_EXTENSION_NAME && extension.specVersion >= CHANGED_TIMINGS;
+   });
+}
+
 // `enumerate` is the instance's or the device's call without what comes before the count
 std::vector<VkExtensionProperties> ReadExtensions(const auto& enumerate)
 {
@@ -279,7 +288,7 @@ DeviceRequirements::DeviceRequirements(const VkDeviceCreateInfo& game_info, VkPh
    if (draws)
       wanted.append_range(DRAW_FEATURES);
    const bool upscalers = requirement_options.upscalers && CanReadFeatures(*instance_dispatch);
-   const bool reflex = requirement_options.low_latency && CanReadFeatures(*instance_dispatch) && presents && Contains(available, VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+   const bool reflex = requirement_options.low_latency && CanReadFeatures(*instance_dispatch) && presents && HasLowLatency2(available);
    const bool adds = additions && CanReadFeatures(*instance_dispatch);
    const uint8_t sdks = uint8_t((upscalers ? BUILT_SDKS : 0) | (adds ? additions->sdks : 0));
    if (draws || sdks || Resources::Mirrors::IsNeeded())
@@ -481,7 +490,8 @@ DeviceCreation GetCreation(const VkDeviceCreateInfo& info, VkPhysicalDevice phys
       FindInChain<VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT>(info.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT);
    creation.present_scaling = maintenance && maintenance->swapchainMaintenance1;
    creation.low_latency = std::ranges::contains(creation.extensions, VK_NV_LOW_LATENCY_2_EXTENSION_NAME) && creation.Has(UpscalerFeature::TimelineSemaphore) &&
-      creation.Has(UpscalerFeature::PresentId);
+      creation.Has(UpscalerFeature::PresentId) && instance_dispatch && instance_dispatch->enumerate_device_extension_properties &&
+      HasLowLatency2(GetAvailableExtensions(physical_device, *instance_dispatch));
    if (!instance_dispatch)
       return creation;
    creation.descriptors = GetDescriptorModels(info, physical_device, *instance_dispatch);

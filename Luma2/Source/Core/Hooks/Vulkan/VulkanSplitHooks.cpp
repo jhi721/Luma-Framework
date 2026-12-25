@@ -99,16 +99,13 @@ struct Followed<&DeviceFunctions::CmdExecuteCommands>
 void FollowBindPoint(const DeviceDispatch& dispatch, Vk::SplitInputs& inputs, const auto& argument)
 {
    using Argument = std::remove_cvref_t<decltype(argument)>;
-   constexpr VkShaderStageFlags RAY_STAGES = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
-      VK_SHADER_STAGE_INTERSECTION_BIT_KHR | VK_SHADER_STAGE_CALLABLE_BIT_KHR;
    bool is_other = false;
    if constexpr (std::is_same_v<Argument, VkPipelineBindPoint>)
       is_other = argument > VK_PIPELINE_BIND_POINT_COMPUTE;
-   // VK_SHADER_STAGE_ALL has them on a device without ray tracing too
    else if constexpr (requires { argument->stageFlags; argument->layout; } && !std::is_same_v<Argument, const VkPushConstantsInfoKHR*>)
-      is_other = (argument->stageFlags & RAY_STAGES) && std::ranges::contains(dispatch.creation.extensions, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+      is_other = Vk::HasRayStages(dispatch, argument->stageFlags);
    if (is_other)
-      inputs.unfollowed = "a command for a ray tracing pipeline";
+      inputs.unfollowed = Vk::RAY_TRACING_COMMAND;
 }
 
 // In the place of the device's `Member`, whose first argument is the command buffer
@@ -242,6 +239,7 @@ std::vector<Hook> GetSplitExportHooks()
       DeviceExportHook<&Redirected<&SplitFunctions::CmdWriteTimestamp>::Call>("vkCmdWriteTimestamp"),
       DeviceExportHook<&Redirected<&SplitFunctions::CmdCopyQueryPoolResults>::Call>("vkCmdCopyQueryPoolResults"),
       DeviceExportHook<&Redirected<&SplitFunctions::CmdSetDeviceMask>::Call>("vkCmdSetDeviceMask"),
+      DeviceExportHook<&Redirected<&SplitFunctions::CmdSetLineStipple>::Call>("vkCmdSetLineStipple"),
       DeviceExportHook<&Redirected<&SplitFunctions::CmdResetEvent2>::Call>("vkCmdResetEvent2"),
       DeviceExportHook<&Redirected<&SplitFunctions::CmdWriteTimestamp2>::Call>("vkCmdWriteTimestamp2"),
    };

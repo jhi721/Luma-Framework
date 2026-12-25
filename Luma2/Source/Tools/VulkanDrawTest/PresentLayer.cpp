@@ -1,7 +1,7 @@
 // A Vulkan layer between everything else, the frame generation SDKs too, and the driver: it reads back the images that are presented, generated
 // ones as well. It can also refuse a render pass, a framebuffer, a command pool, memory or a submit, hide the compute of queue families, give
 // pipelines created alike one handle, and follow what fences and semaphores wait for: what would never end isn't passed on. It has surfaces with HDR
-// and without it, exclusive fullscreen and lost devices of its own, for which nothing changes on the PC. One device at a time.
+// and without it, exclusive fullscreen and lost devices of its own, for which nothing changes on the PC. Its counts, and what it refuses, are of all the app's devices.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -11,6 +11,7 @@
 #include <mutex>
 #include <semaphore>
 #include <set>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -25,6 +26,7 @@
 namespace {
 struct Swapchain
 {
+   VkDevice device = VK_NULL_HANDLE;
    VkExtent2D extent = {};
    VkFormat format = VK_FORMAT_UNDEFINED;
    VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
@@ -38,6 +40,7 @@ struct Kept
    VkFormat format = VK_FORMAT_UNDEFINED;
    VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
    std::vector<uint32_t> pixels;
+   int64_t returned = 0;
 };
 
 std::atomic<uint32_t> idles = 0;
@@ -49,44 +52,61 @@ std::atomic<bool> hides_compute = false;
 std::atomic<bool> refuses_surfaces = false;
 std::atomic<SurfaceFormats> surface_formats = SurfaceFormats::Real;
 std::atomic<uint32_t> exclusives = 0;
+std::atomic<void (*)()> drivers_work = nullptr;
+std::atomic<bool> makes_suboptimal = false;
 std::atomic<bool> loses_at_present = false, loses_at_wait = false;
 
 // What the submits do, from Track on
 using Move = std::tuple<VkImage, uint32_t, uint32_t>; // From a queue family to another
 std::atomic<bool> tracks = false;
 std::mutex tracking_mutex; // Of these
-std::map<VkCommandBuffer, std::vector<Move>> recorded_moves;
-std::multiset<Move> released;
-std::set<VkFence> idle_fences; // Not signaled, and nothing that was submitted signals them
-std::set<VkSemaphore> signaled; // By what was submitted, and not waited for
+
+struct Tracked
+{
+   std::map<VkCommandBuffer, std::vector<Move>> recorded_moves;
+   std::multiset<Move> released;
+   std::set<VkFence> idle_fences; // Not signaled, and nothing that was submitted signals them
+   std::set<VkSemaphore> signaled; // By what was submitted, and not waited for
+};
+
+std::map<VkDevice, Tracked> tracked; // Two devices can have the same handles
 uint32_t submits_left = 0; // The one that reaches 0 is refused
 bool refuses_after_present = false;
 LayerCounts counts;
+DriverResults driver_results;
 uint64_t marked_present = 0; // The ID of the last present start marker
 
 std::mutex mutex; // Of the rest
 VkSwapchainCreateInfoKHR last_created = {};
 CreatedChain last_chain;
-std::map<VkQueue, uint32_t> families;
+
+struct Queue
+{
+   VkDevice device = VK_NULL_HANDLE;
+   uint32_t family = 0;
+};
+
+std::map<VkQueue, Queue> queues;
 std::map<VkSwapchainKHR, Swapchain> swapchains;
 uint32_t wanted = 0, wanted_width = 0;
 std::vector<Kept> kept;
 VkMemoryPropertyFlags refused_flags = 0; // None: no memory is refused
 VkDeviceSize refused_size = 0;
 uint32_t refusals = 0;
-VkShaderModule shared_module = VK_NULL_HANDLE;
+VkShaderModule shared_module = VK_NULL_HANDLE; // Of the device that made it, as the pipeline: the app names it to SharePipelines
+VkDevice shared_device = VK_NULL_HANDLE;
 VkPipeline shared_pipeline = VK_NULL_HANDLE;
 uint32_t shared_count = 0;
 std::map<VkDeviceSize, VkBufferUsageFlags> created_usages, asked_usages; // Of buffers, by size
 
 // Not while the GPU works for this process: a driver may not take that well. What never ends isn't waited for.
-void End(const char* error)
+void End(const Device& device, const char* error)
 {
    printf("FAILED: PresentLayer, %s\n", error);
    fflush(stdout);
    static std::binary_semaphore idle(0);
-   std::thread([] {
-      NEXT(vkDeviceWaitIdle)(created_device);
+   std::thread([device] {
+      NEXT(device.handle, vkDeviceWaitIdle)(device.handle);
       idle.release();
    }).detach();
    if (!idle.try_acquire_for(std::chrono::seconds(5)))
@@ -100,31 +120,21 @@ void End(const char* error)
 void DestroySemaphores(const Swapchain& swapchain)
 {
    for (const VkSemaphore semaphore : swapchain.copied)
-      NEXT(vkDestroySemaphore)(created_device, semaphore, nullptr);
-}
-
-void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCallbacks* allocator)
-{
-   std::scoped_lock lock(mutex);
-   for (const auto& [handle, swapchain] : swapchains)
-      DestroySemaphores(swapchain);
-   swapchains.clear();
-   families.clear();
-   NEXT(vkDestroyDevice)(device, allocator);
+      NEXT(swapchain.device, vkDestroySemaphore)(swapchain.device, semaphore, nullptr);
 }
 
 void VKAPI_CALL GetDeviceQueue(VkDevice device, uint32_t family, uint32_t index, VkQueue* queue)
 {
-   NEXT(vkGetDeviceQueue)(device, family, index, queue);
+   NEXT(device, vkGetDeviceQueue)(device, family, index, queue);
    std::scoped_lock lock(mutex);
-   families[*queue] = family;
+   queues[*queue] = {device, family};
 }
 
 void VKAPI_CALL GetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2* info, VkQueue* queue)
 {
-   NEXT(vkGetDeviceQueue2)(device, info, queue);
+   NEXT(device, vkGetDeviceQueue2)(device, info, queue);
    std::scoped_lock lock(mutex);
-   families[*queue] = info->queueFamilyIndex;
+   queues[*queue] = {device, info->queueFamilyIndex};
 }
 
 template <typename T>
@@ -152,25 +162,28 @@ VkResult VKAPI_CALL CreateSwapchain(VkDevice device, const VkSwapchainCreateInfo
       used.presentMode = VK_PRESENT_MODE_FIFO_KHR; // NVIDIA's driver ends the process with it
    const auto* const exclusive = FindStructure<VkSurfaceFullScreenExclusiveInfoEXT>(info->pNext, VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT);
    const auto* const scaling = FindStructure<VkSwapchainPresentScalingCreateInfoEXT>(info->pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_EXT);
-   VkSwapchainPresentScalingCreateInfoEXT kept_scaling = {};
+   // Only reported. The others stay, as Streamline's latency structure.
+   auto* before_exclusive = reinterpret_cast<VkBaseInStructure*>(&used);
+   while (exclusive && before_exclusive->pNext != reinterpret_cast<const VkBaseInStructure*>(exclusive))
+      before_exclusive = const_cast<VkBaseInStructure*>(before_exclusive->pNext);
    if (exclusive)
+      before_exclusive->pNext = static_cast<const VkBaseInStructure*>(exclusive->pNext);
+   VkResult result = VK_SUCCESS;
    {
-      used.pNext = nullptr;
-      if (scaling)
-      {
-         kept_scaling = *scaling;
-         kept_scaling.pNext = nullptr;
-         used.pNext = &kept_scaling;
-      }
+      const DriversCall call;
+      if (void (*const work)() = drivers_work.exchange(nullptr))
+         work();
+      result = NEXT(device, vkCreateSwapchainKHR)(device, &used, allocator, created);
    }
-   const VkResult result = NEXT(vkCreateSwapchainKHR)(device, &used, allocator, created);
+   if (exclusive)
+      before_exclusive->pNext = reinterpret_cast<const VkBaseInStructure*>(exclusive); // The chain is the caller's
    if (result != VK_SUCCESS)
       return result;
    last_created = *info;
    last_chain = {.exclusive = exclusive ? exclusive->fullScreenExclusive : VK_FULL_SCREEN_EXCLUSIVE_DEFAULT_EXT, .scaling = scaling ? scaling->scalingBehavior : 0};
-   Swapchain swapchain = {.extent = info->imageExtent, .format = info->imageFormat, .color_space = info->imageColorSpace};
+   Swapchain swapchain = {.device = device, .extent = info->imageExtent, .format = info->imageFormat, .color_space = info->imageColorSpace};
    uint32_t count = 0;
-   const auto get_images = NEXT(vkGetSwapchainImagesKHR);
+   const auto get_images = NEXT(device, vkGetSwapchainImagesKHR);
    get_images(device, *created, &count, nullptr);
    swapchain.images.resize(count);
    get_images(device, *created, &count, swapchain.images.data());
@@ -178,7 +191,7 @@ VkResult VKAPI_CALL CreateSwapchain(VkDevice device, const VkSwapchainCreateInfo
    for (VkSemaphore& semaphore : swapchain.copied)
    {
       const VkSemaphoreCreateInfo semaphore_info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-      NEXT(vkCreateSemaphore)(device, &semaphore_info, nullptr, &semaphore);
+      NEXT(device, vkCreateSemaphore)(device, &semaphore_info, nullptr, &semaphore);
    }
    std::scoped_lock lock(mutex);
    swapchains[*created] = std::move(swapchain);
@@ -187,7 +200,10 @@ VkResult VKAPI_CALL CreateSwapchain(VkDevice device, const VkSwapchainCreateInfo
 
 void VKAPI_CALL DestroySwapchain(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* allocator)
 {
-   NEXT(vkDestroySwapchainKHR)(device, swapchain, allocator);
+   {
+      const DriversCall call;
+      NEXT(device, vkDestroySwapchainKHR)(device, swapchain, allocator);
+   }
    std::scoped_lock lock(mutex);
    if (const auto found = swapchains.find(swapchain); found != swapchains.end())
    {
@@ -212,16 +228,18 @@ VkImageMemoryBarrier MakeBarrier(VkImage image, VkImageLayout from, VkImageLayou
 // On the presenting queue, before the present, which then waits for `swapchain.copied`. What went wrong, or null.
 const char* Keep(VkQueue queue, uint32_t family, const Swapchain& swapchain, const VkPresentInfoKHR& present)
 {
+   const Device found = FindDevice(queue);
+   const VkDevice device = found.handle;
    const uint32_t index = present.pImageIndices[0];
    const VkDeviceSize size = VkDeviceSize(swapchain.extent.width) * swapchain.extent.height * sizeof(uint32_t);
    const VkBufferCreateInfo buffer_info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
    VkBuffer buffer = VK_NULL_HANDLE;
-   if (NEXT(vkCreateBuffer)(created_device, &buffer_info, nullptr, &buffer) != VK_SUCCESS)
+   if (NEXT(device, vkCreateBuffer)(device, &buffer_info, nullptr, &buffer) != VK_SUCCESS)
       return "vkCreateBuffer";
    VkMemoryRequirements requirements = {};
-   NEXT(vkGetBufferMemoryRequirements)(created_device, buffer, &requirements);
+   NEXT(device, vkGetBufferMemoryRequirements)(device, buffer, &requirements);
    VkPhysicalDeviceMemoryProperties memory_properties = {};
-   reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(next_instance_proc(created_instance, "vkGetPhysicalDeviceMemoryProperties"))(created_physical_device, &memory_properties);
+   NEXT(found.physical_device, vkGetPhysicalDeviceMemoryProperties)(found.physical_device, &memory_properties);
    const auto find_type = [&](VkMemoryPropertyFlags flags) {
       uint32_t type = 0;
       while (type < memory_properties.memoryTypeCount && (!(requirements.memoryTypeBits >> type & 1) || (memory_properties.memoryTypes[type].propertyFlags & flags) != flags))
@@ -236,34 +254,34 @@ const char* Keep(VkQueue queue, uint32_t family, const Swapchain& swapchain, con
       return "there is no memory the CPU can read";
    const VkMemoryAllocateInfo memory_info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = requirements.size, .memoryTypeIndex = type};
    VkDeviceMemory memory = VK_NULL_HANDLE;
-   if (NEXT(vkAllocateMemory)(created_device, &memory_info, nullptr, &memory) != VK_SUCCESS || NEXT(vkBindBufferMemory)(created_device, buffer, memory, 0) != VK_SUCCESS)
+   if (NEXT(device, vkAllocateMemory)(device, &memory_info, nullptr, &memory) != VK_SUCCESS || NEXT(device, vkBindBufferMemory)(device, buffer, memory, 0) != VK_SUCCESS)
       return "the buffer's memory";
    const VkCommandPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family};
    VkCommandPool pool = VK_NULL_HANDLE;
-   if (NEXT(vkCreateCommandPool)(created_device, &pool_info, nullptr, &pool) != VK_SUCCESS)
+   if (NEXT(device, vkCreateCommandPool)(device, &pool_info, nullptr, &pool) != VK_SUCCESS)
       return "vkCreateCommandPool";
    const VkCommandBufferAllocateInfo commands_info = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
    VkCommandBuffer commands = VK_NULL_HANDLE;
-   if (NEXT(vkAllocateCommandBuffers)(created_device, &commands_info, &commands) != VK_SUCCESS || set_loader_data(created_device, commands) != VK_SUCCESS)
+   if (NEXT(device, vkAllocateCommandBuffers)(device, &commands_info, &commands) != VK_SUCCESS || found.set_loader_data(device, commands) != VK_SUCCESS)
       return "vkAllocateCommandBuffers";
    const VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
    VkFence fence = VK_NULL_HANDLE;
-   if (NEXT(vkCreateFence)(created_device, &fence_info, nullptr, &fence) != VK_SUCCESS)
+   if (NEXT(device, vkCreateFence)(device, &fence_info, nullptr, &fence) != VK_SUCCESS)
       return "vkCreateFence";
 
    const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-   NEXT(vkBeginCommandBuffer)(commands, &begin);
+   NEXT(commands, vkBeginCommandBuffer)(commands, &begin);
    const VkImage image = swapchain.images[index];
-   const auto barrier = NEXT(vkCmdPipelineBarrier);
+   const auto barrier = NEXT(commands, vkCmdPipelineBarrier);
    const VkImageMemoryBarrier to_copy = MakeBarrier(image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT);
    barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_copy);
    const VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {swapchain.extent.width, swapchain.extent.height, 1}};
-   NEXT(vkCmdCopyImageToBuffer)(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
+   NEXT(commands, vkCmdCopyImageToBuffer)(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
    const VkImageMemoryBarrier to_present = MakeBarrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_READ_BIT, 0);
    const VkMemoryBarrier to_host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
    barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 1, &to_present);
-   if (NEXT(vkEndCommandBuffer)(commands) != VK_SUCCESS)
+   if (NEXT(commands, vkEndCommandBuffer)(commands) != VK_SUCCESS)
       return "vkEndCommandBuffer";
    const std::vector<VkPipelineStageFlags> stages(present.waitSemaphoreCount, VK_PIPELINE_STAGE_TRANSFER_BIT);
    const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -274,17 +292,17 @@ const char* Keep(VkQueue queue, uint32_t family, const Swapchain& swapchain, con
       .pCommandBuffers = &commands,
       .signalSemaphoreCount = 1,
       .pSignalSemaphores = &swapchain.copied[index]};
-   if (NEXT(vkQueueSubmit)(queue, 1, &submit, fence) != VK_SUCCESS || NEXT(vkWaitForFences)(created_device, 1, &fence, VK_TRUE, 5'000'000'000) != VK_SUCCESS)
+   if (NEXT(queue, vkQueueSubmit)(queue, 1, &submit, fence) != VK_SUCCESS || NEXT(device, vkWaitForFences)(device, 1, &fence, VK_TRUE, 5'000'000'000) != VK_SUCCESS)
       return "the copy";
    void* mapped = nullptr;
-   if (NEXT(vkMapMemory)(created_device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
+   if (NEXT(device, vkMapMemory)(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
       return "vkMapMemory";
    const auto* pixels = static_cast<const uint32_t*>(mapped);
    kept.push_back({.extent = swapchain.extent, .format = swapchain.format, .color_space = swapchain.color_space, .pixels = {pixels, pixels + size / sizeof(uint32_t)}});
-   NEXT(vkDestroyFence)(created_device, fence, nullptr);
-   NEXT(vkDestroyCommandPool)(created_device, pool, nullptr);
-   NEXT(vkDestroyBuffer)(created_device, buffer, nullptr);
-   NEXT(vkFreeMemory)(created_device, memory, nullptr);
+   NEXT(device, vkDestroyFence)(device, fence, nullptr);
+   NEXT(device, vkDestroyCommandPool)(device, pool, nullptr);
+   NEXT(device, vkDestroyBuffer)(device, buffer, nullptr);
+   NEXT(device, vkFreeMemory)(device, memory, nullptr);
    return nullptr;
 }
 
@@ -308,7 +326,7 @@ void VKAPI_CALL SetLatencyMarker(VkDevice device, VkSwapchainKHR swapchain, cons
       if (info->marker == VK_LATENCY_MARKER_PRESENT_START_NV)
          marked_present = info->presentID;
    }
-   NEXT(vkSetLatencyMarkerNV)(device, swapchain, info);
+   NEXT(device, vkSetLatencyMarkerNV)(device, swapchain, info);
 }
 
 VkResult VKAPI_CALL QueuePresent(VkQueue queue, const VkPresentInfoKHR* present)
@@ -319,16 +337,18 @@ VkResult VKAPI_CALL QueuePresent(VkQueue queue, const VkPresentInfoKHR* present)
    CountPresentId(*present);
    if (tracks)
    {
+      const VkDevice device = FindDevice(queue).handle;
       std::scoped_lock tracking_lock(tracking_mutex);
       bool is_signaled = true;
       for (uint32_t i = 0; i < present->waitSemaphoreCount; i++)
-         is_signaled &= signaled.erase(present->pWaitSemaphores[i]) != 0;
+         is_signaled &= tracked[device].signaled.erase(present->pWaitSemaphores[i]) != 0;
       if (!is_signaled)
       {
          counts.dead_semaphores++;
-         NEXT(vkDeviceWaitIdle)(created_device);
+         NEXT(device, vkDeviceWaitIdle)(device);
          used.waitSemaphoreCount = 0;
-         return NEXT(vkQueuePresentKHR)(queue, &used);
+         const DriversCall call;
+         return NEXT(queue, vkQueuePresentKHR)(queue, &used);
       }
    }
    std::unique_lock lock(mutex);
@@ -340,38 +360,61 @@ VkResult VKAPI_CALL QueuePresent(VkQueue queue, const VkPresentInfoKHR* present)
          submits_left = 1;
    }
    const auto swapchain = present->swapchainCount == 1 ? swapchains.find(present->pSwapchains[0]) : swapchains.end();
-   if (kept.size() < wanted && swapchain != swapchains.end() && swapchain->second.extent.width == wanted_width)
+   const bool keeps = kept.size() < wanted && swapchain != swapchains.end() && swapchain->second.extent.width == wanted_width;
+   if (keeps)
    {
-      if (const char* const error = Keep(queue, families.at(queue), swapchain->second, *present))
-         End(error);
+      if (const char* const error = Keep(queue, queues.at(queue).family, swapchain->second, *present))
+         End(FindDevice(queue), error);
       used.waitSemaphoreCount = 1;
       used.pWaitSemaphores = &swapchain->second.copied[present->pImageIndices[0]];
    }
    lock.unlock();
-   const VkResult result = NEXT(vkQueuePresentKHR)(queue, &used);
+   const DriversCall call;
+   VkResult result = NEXT(queue, vkQueuePresentKHR)(queue, &used);
+   if (result == VK_SUCCESS && makes_suboptimal)
+      result = VK_SUBOPTIMAL_KHR;
+   {
+      std::scoped_lock tracking_lock(tracking_mutex);
+      driver_results.presents.Add(result);
+   }
+   if (keeps)
+   {
+      lock.lock();
+      if (!kept.empty())
+         kept.back().returned = GetMicroseconds();
+   }
    return loses_at_present ? VK_ERROR_DEVICE_LOST : result;
+}
+
+VkResult VKAPI_CALL AcquireNextImage(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t* index)
+{
+   const VkResult result = NEXT(device, vkAcquireNextImageKHR)(device, swapchain, timeout, semaphore, fence, index);
+   std::scoped_lock lock(tracking_mutex);
+   driver_results.acquires.Add(result);
+   return result;
 }
 
 VkResult VKAPI_CALL DeviceWaitIdle(VkDevice device)
 {
    idles++;
-   return NEXT(vkDeviceWaitIdle)(device);
+   return NEXT(device, vkDeviceWaitIdle)(device);
 }
 
 VkResult VKAPI_CALL CreateRenderPass(VkDevice device, const VkRenderPassCreateInfo* info, const VkAllocationCallbacks* allocator, VkRenderPass* pass)
 {
-   return refuses_pass.exchange(false) ? VK_ERROR_OUT_OF_HOST_MEMORY : NEXT(vkCreateRenderPass)(device, info, allocator, pass);
+   return refuses_pass.exchange(false) ? VK_ERROR_OUT_OF_HOST_MEMORY : NEXT(device, vkCreateRenderPass)(device, info, allocator, pass);
 }
 
 VkResult VKAPI_CALL CreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo* info, const VkAllocationCallbacks* allocator, VkCommandPool* pool)
 {
-   return refuses_pool.exchange(false) ? VK_ERROR_OUT_OF_HOST_MEMORY : NEXT(vkCreateCommandPool)(device, info, allocator, pool);
+   return refuses_pool.exchange(false) ? VK_ERROR_OUT_OF_HOST_MEMORY : NEXT(device, vkCreateCommandPool)(device, info, allocator, pool);
 }
 
 VkResult VKAPI_CALL AllocateMemory(VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* allocator, VkDeviceMemory* memory)
 {
    VkPhysicalDeviceMemoryProperties properties = {};
-   reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(next_instance_proc(created_instance, "vkGetPhysicalDeviceMemoryProperties"))(created_physical_device, &properties);
+   const VkPhysicalDevice physical_device = FindDevice(device).physical_device;
+   NEXT(physical_device, vkGetPhysicalDeviceMemoryProperties)(physical_device, &properties);
    const VkMemoryPropertyFlags flags = properties.memoryTypes[info->memoryTypeIndex].propertyFlags;
    {
       std::scoped_lock lock(mutex);
@@ -381,7 +424,7 @@ VkResult VKAPI_CALL AllocateMemory(VkDevice device, const VkMemoryAllocateInfo* 
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
       }
    }
-   return NEXT(vkAllocateMemory)(device, info, allocator, memory);
+   return NEXT(device, vkAllocateMemory)(device, info, allocator, memory);
 }
 
 VkBufferUsageFlags GetUsage(const VkBufferCreateInfo& info)
@@ -396,7 +439,7 @@ VkResult VKAPI_CALL CreateBuffer(VkDevice device, const VkBufferCreateInfo* info
       std::scoped_lock lock(mutex);
       created_usages[info->size] = GetUsage(*info);
    }
-   return NEXT(vkCreateBuffer)(device, info, allocator, buffer);
+   return NEXT(device, vkCreateBuffer)(device, info, allocator, buffer);
 }
 
 void VKAPI_CALL GetDeviceBufferRequirements(VkDevice device, const VkDeviceBufferMemoryRequirements* info, VkMemoryRequirements2* requirements)
@@ -405,19 +448,19 @@ void VKAPI_CALL GetDeviceBufferRequirements(VkDevice device, const VkDeviceBuffe
       std::scoped_lock lock(mutex);
       asked_usages[info->pCreateInfo->size] = GetUsage(*info->pCreateInfo);
    }
-   NEXT(vkGetDeviceBufferMemoryRequirements)(device, info, requirements);
+   NEXT(device, vkGetDeviceBufferMemoryRequirements)(device, info, requirements);
 }
 
 VkResult VKAPI_CALL CreateFramebuffer(VkDevice device, const VkFramebufferCreateInfo* info, const VkAllocationCallbacks* allocator, VkFramebuffer* framebuffer)
 {
-   return refuses_framebuffer.exchange(false) ? VK_ERROR_OUT_OF_HOST_MEMORY : NEXT(vkCreateFramebuffer)(device, info, allocator, framebuffer);
+   return refuses_framebuffer.exchange(false) ? VK_ERROR_OUT_OF_HOST_MEMORY : NEXT(device, vkCreateFramebuffer)(device, info, allocator, framebuffer);
 }
 
 void VKAPI_CALL BeginRenderPass(VkCommandBuffer commands, const VkRenderPassBeginInfo* info, VkSubpassContents contents)
 {
    if (info->framebuffer == VK_NULL_HANDLE)
-      End("a render pass begins without a framebuffer");
-   NEXT(vkCmdBeginRenderPass)(commands, info, contents);
+      End(FindDevice(commands), "a render pass begins without a framebuffer");
+   NEXT(commands, vkCmdBeginRenderPass)(commands, info, contents);
 }
 
 void VKAPI_CALL SetHdrMetadata(VkDevice device, uint32_t count, const VkSwapchainKHR* handles, const VkHdrMetadataEXT* metadata)
@@ -427,15 +470,15 @@ void VKAPI_CALL SetHdrMetadata(VkDevice device, uint32_t count, const VkSwapchai
       counts.metadata += count;
       counts.max_luminance = metadata[count - 1].maxLuminance;
    }
-   NEXT(vkSetHdrMetadataEXT)(device, count, handles, metadata);
+   NEXT(device, vkSetHdrMetadataEXT)(device, count, handles, metadata);
 }
 
 VkResult VKAPI_CALL CreateFence(VkDevice device, const VkFenceCreateInfo* info, const VkAllocationCallbacks* allocator, VkFence* fence)
 {
-   const VkResult result = NEXT(vkCreateFence)(device, info, allocator, fence);
+   const VkResult result = NEXT(device, vkCreateFence)(device, info, allocator, fence);
    std::scoped_lock lock(tracking_mutex);
    if (tracks && result == VK_SUCCESS && !(info->flags & VK_FENCE_CREATE_SIGNALED_BIT))
-      idle_fences.insert(*fence);
+      tracked[device].idle_fences.insert(*fence);
    return result;
 }
 
@@ -443,9 +486,9 @@ void VKAPI_CALL DestroyFence(VkDevice device, VkFence fence, const VkAllocationC
 {
    {
       std::scoped_lock lock(tracking_mutex);
-      idle_fences.erase(fence);
+      tracked[device].idle_fences.erase(fence);
    }
-   NEXT(vkDestroyFence)(device, fence, allocator);
+   NEXT(device, vkDestroyFence)(device, fence, allocator);
 }
 
 VkResult VKAPI_CALL ResetFences(VkDevice device, uint32_t count, const VkFence* fences)
@@ -453,9 +496,9 @@ VkResult VKAPI_CALL ResetFences(VkDevice device, uint32_t count, const VkFence* 
    if (tracks)
    {
       std::scoped_lock lock(tracking_mutex);
-      idle_fences.insert(fences, fences + count);
+      tracked[device].idle_fences.insert(fences, fences + count);
    }
-   return NEXT(vkResetFences)(device, count, fences);
+   return NEXT(device, vkResetFences)(device, count, fences);
 }
 
 VkResult VKAPI_CALL WaitForFences(VkDevice device, uint32_t count, const VkFence* fences, VkBool32 all, uint64_t timeout)
@@ -467,24 +510,25 @@ VkResult VKAPI_CALL WaitForFences(VkDevice device, uint32_t count, const VkFence
       std::scoped_lock lock(tracking_mutex);
       for (uint32_t i = 0; i < count; i++)
       {
-         if (idle_fences.contains(fences[i]))
+         if (tracked[device].idle_fences.contains(fences[i]))
          {
             counts.dead_waits++;
             return VK_TIMEOUT;
          }
       }
    }
-   return NEXT(vkWaitForFences)(device, count, fences, all, timeout);
+   return NEXT(device, vkWaitForFences)(device, count, fences, all, timeout);
 }
 
 VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer commands, const VkCommandBufferBeginInfo* info)
 {
    if (tracks)
    {
+      const VkDevice device = FindDevice(commands).handle;
       std::scoped_lock lock(tracking_mutex);
-      recorded_moves.erase(commands);
+      tracked[device].recorded_moves.erase(commands);
    }
-   return NEXT(vkBeginCommandBuffer)(commands, info);
+   return NEXT(commands, vkBeginCommandBuffer)(commands, info);
 }
 
 void VKAPI_CALL PipelineBarrier(VkCommandBuffer commands, VkPipelineStageFlags from, VkPipelineStageFlags to, VkDependencyFlags flags, uint32_t memory_count,
@@ -492,22 +536,23 @@ void VKAPI_CALL PipelineBarrier(VkCommandBuffer commands, VkPipelineStageFlags f
 {
    if (tracks)
    {
+      const VkDevice device = FindDevice(commands).handle;
       std::scoped_lock lock(tracking_mutex);
       for (const VkImageMemoryBarrier* image = images; image != images + image_count; image++)
       {
          if (image->srcQueueFamilyIndex != image->dstQueueFamilyIndex)
-            recorded_moves[commands].emplace_back(image->image, image->srcQueueFamilyIndex, image->dstQueueFamilyIndex);
+            tracked[device].recorded_moves[commands].emplace_back(image->image, image->srcQueueFamilyIndex, image->dstQueueFamilyIndex);
       }
    }
-   NEXT(vkCmdPipelineBarrier)(commands, from, to, flags, memory_count, memory, buffer_count, buffers, image_count, images);
+   NEXT(commands, vkCmdPipelineBarrier)(commands, from, to, flags, memory_count, memory, buffer_count, buffers, image_count, images);
 }
 
 VkResult VKAPI_CALL QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence)
 {
    if (!tracks)
-      return NEXT(vkQueueSubmit)(queue, count, submits, fence);
+      return NEXT(queue, vkQueueSubmit)(queue, count, submits, fence);
    std::unique_lock lock(mutex);
-   const uint32_t family = families.at(queue);
+   const auto [device, family] = queues.at(queue);
    lock.unlock();
    std::scoped_lock tracking_lock(tracking_mutex);
    counts.submits++;
@@ -516,30 +561,57 @@ VkResult VKAPI_CALL QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInf
       counts.refused_submits++;
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
-   const VkResult result = NEXT(vkQueueSubmit)(queue, count, submits, fence);
+   const VkResult result = NEXT(queue, vkQueueSubmit)(queue, count, submits, fence);
    if (result != VK_SUCCESS)
       return result;
-   idle_fences.erase(fence);
+   Tracked& own = tracked[device];
+   own.idle_fences.erase(fence);
    for (const VkSubmitInfo* submit = submits; submit != submits + count; submit++)
    {
       for (uint32_t i = 0; i < submit->waitSemaphoreCount; i++)
-         signaled.erase(submit->pWaitSemaphores[i]);
-      signaled.insert(submit->pSignalSemaphores, submit->pSignalSemaphores + submit->signalSemaphoreCount);
+         own.signaled.erase(submit->pWaitSemaphores[i]);
+      own.signaled.insert(submit->pSignalSemaphores, submit->pSignalSemaphores + submit->signalSemaphoreCount);
       for (uint32_t i = 0; i < submit->commandBufferCount; i++)
       {
-         for (const Move& move : recorded_moves[submit->pCommandBuffers[i]])
+         for (const Move& move : own.recorded_moves[submit->pCommandBuffers[i]])
          {
             if (std::get<1>(move) == family)
-               released.insert(move);
-            else if (const auto found = released.find(move); std::get<2>(move) == family && found != released.end())
+               own.released.insert(move);
+            else if (const auto found = own.released.find(move); std::get<2>(move) == family && found != own.released.end())
             {
-               released.erase(found);
+               own.released.erase(found);
                counts.moves++;
             }
          }
       }
    }
    return result;
+}
+
+// LUMA_TEST_SLOW_PIPELINES: how many milliseconds more each of DXVK's optimized pipelines takes than the last one, as on a busy PC. Its workers make
+// them, and the libraries.
+VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator,
+   VkPipeline* pipelines)
+{
+   static const DWORD milliseconds = [] {
+      char text[16] = "";
+      GetEnvironmentVariableA("LUMA_TEST_SLOW_PIPELINES", text, sizeof(text));
+      return DWORD(atoi(text));
+   }();
+   static thread_local const bool is_dxvk_worker = [] {
+      PWSTR name = nullptr;
+      const bool found = SUCCEEDED(GetThreadDescription(GetCurrentThread(), &name)) && std::wstring_view(name).starts_with(L"dxvk-shader");
+      LocalFree(name);
+      return found;
+   }();
+   const bool is_linked = FindStructure<VkPipelineLibraryCreateInfoKHR>(infos->pNext, VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) != nullptr;
+   const bool is_library = FindStructure<VkGraphicsPipelineLibraryCreateInfoEXT>(infos->pNext, VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) != nullptr;
+   if (milliseconds != 0 && is_dxvk_worker && !is_linked && !is_library)
+   {
+      static std::atomic<DWORD> made = 0;
+      Sleep(milliseconds * ++made);
+   }
+   return NEXT(device, vkCreateGraphicsPipelines)(device, cache, count, infos, allocator, pipelines);
 }
 
 VkResult VKAPI_CALL CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count, const VkComputePipelineCreateInfo* infos, const VkAllocationCallbacks* allocator,
@@ -554,27 +626,28 @@ VkResult VKAPI_CALL CreateComputePipelines(VkDevice device, VkPipelineCache cach
             pipelines[0] = shared_pipeline;
             return VK_SUCCESS;
          }
-         const VkResult result = NEXT(vkCreateComputePipelines)(device, cache, 1, infos, allocator, pipelines);
+         const VkResult result = NEXT(device, vkCreateComputePipelines)(device, cache, 1, infos, allocator, pipelines);
          shared_pipeline = pipelines[0];
+         shared_device = device;
          return result;
       }
    }
-   return NEXT(vkCreateComputePipelines)(device, cache, count, infos, allocator, pipelines);
+   return NEXT(device, vkCreateComputePipelines)(device, cache, count, infos, allocator, pipelines);
 }
 
 void VKAPI_CALL DestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* allocator)
 {
    {
       std::scoped_lock lock(mutex);
-      if (shared_count > 0 && pipeline == shared_pipeline && --shared_count > 0)
+      if (shared_count > 0 && device == shared_device && pipeline == shared_pipeline && --shared_count > 0)
          return;
    }
-   NEXT(vkDestroyPipeline)(device, pipeline, allocator);
+   NEXT(device, vkDestroyPipeline)(device, pipeline, allocator);
 }
 
 void VKAPI_CALL GetQueueFamilies(VkPhysicalDevice physical_device, uint32_t* count, VkQueueFamilyProperties* properties)
 {
-   reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(next_instance_proc(created_instance, "vkGetPhysicalDeviceQueueFamilyProperties"))(physical_device, count, properties);
+   NEXT(physical_device, vkGetPhysicalDeviceQueueFamilyProperties)(physical_device, count, properties);
    for (uint32_t i = 0; properties && hides_compute && i < *count; i++)
    {
       if (!(properties[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))
@@ -584,8 +657,7 @@ void VKAPI_CALL GetQueueFamilies(VkPhysicalDevice physical_device, uint32_t* cou
 
 VkResult VKAPI_CALL GetSurfaceSupport(VkPhysicalDevice physical_device, uint32_t family, VkSurfaceKHR surface, VkBool32* supported)
 {
-   const VkResult result =
-      reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(next_instance_proc(created_instance, "vkGetPhysicalDeviceSurfaceSupportKHR"))(physical_device, family, surface, supported);
+   const VkResult result = NEXT(physical_device, vkGetPhysicalDeviceSurfaceSupportKHR)(physical_device, family, surface, supported);
    if (refuses_surfaces)
       *supported = VK_FALSE;
    return result;
@@ -593,7 +665,7 @@ VkResult VKAPI_CALL GetSurfaceSupport(VkPhysicalDevice physical_device, uint32_t
 
 VkResult VKAPI_CALL GetSurfaceFormats(VkPhysicalDevice physical_device, VkSurfaceKHR surface, uint32_t* count, VkSurfaceFormatKHR* formats)
 {
-   const auto next = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceFormatsKHR>(next_instance_proc(created_instance, "vkGetPhysicalDeviceSurfaceFormatsKHR"));
+   const auto next = NEXT(physical_device, vkGetPhysicalDeviceSurfaceFormatsKHR);
    if (surface_formats == SurfaceFormats::Real)
       return next(physical_device, surface, count, formats);
    uint32_t real_count = 0;
@@ -657,12 +729,12 @@ PFN_vkVoidFunction FindOwn(const char* name)
 #define OWN(vulkan, function)      \
    if (strcmp(name, #vulkan) == 0) \
       return reinterpret_cast<PFN_vkVoidFunction>(&function);
-   OWN(vkDestroyDevice, DestroyDevice)
    OWN(vkGetDeviceQueue, GetDeviceQueue)
    OWN(vkGetDeviceQueue2, GetDeviceQueue2)
    OWN(vkCreateSwapchainKHR, CreateSwapchain)
    OWN(vkDestroySwapchainKHR, DestroySwapchain)
    OWN(vkQueuePresentKHR, QueuePresent)
+   OWN(vkAcquireNextImageKHR, AcquireNextImage)
    OWN(vkDeviceWaitIdle, DeviceWaitIdle)
    OWN(vkCreateRenderPass, CreateRenderPass)
    OWN(vkCreateCommandPool, CreateCommandPool)
@@ -680,6 +752,7 @@ PFN_vkVoidFunction FindOwn(const char* name)
    OWN(vkBeginCommandBuffer, BeginCommandBuffer)
    OWN(vkCmdPipelineBarrier, PipelineBarrier)
    OWN(vkQueueSubmit, QueueSubmit)
+   OWN(vkCreateGraphicsPipelines, CreateGraphicsPipelines)
    OWN(vkCreateComputePipelines, CreateComputePipelines)
    OWN(vkDestroyPipeline, DestroyPipeline)
    OWN(vkGetPhysicalDeviceQueueFamilyProperties, GetQueueFamilies)
@@ -691,6 +764,28 @@ PFN_vkVoidFunction FindOwn(const char* name)
    OWN(vkGetDeviceFaultInfoEXT, GetFault)
 #undef OWN
    return nullptr;
+}
+
+void OnDestroyDevice(const Device& device)
+{
+   {
+      std::scoped_lock lock(mutex);
+      for (const auto& [handle, swapchain] : swapchains)
+      {
+         if (swapchain.device == device.handle)
+            DestroySemaphores(swapchain);
+      }
+      std::erase_if(swapchains, [&](const auto& entry) { return entry.second.device == device.handle; });
+      std::erase_if(queues, [&](const auto& entry) { return entry.second.device == device.handle; });
+      if (shared_device == device.handle)
+      {
+         shared_device = VK_NULL_HANDLE;
+         shared_module = VK_NULL_HANDLE;
+         shared_count = 0;
+      }
+   }
+   std::scoped_lock lock(tracking_mutex);
+   tracked.erase(device.handle);
 }
 
 EXPORT void Capture(uint32_t count, uint32_t width)
@@ -760,6 +855,17 @@ EXPORT void RefuseSubmitAfterPresent()
    refuses_after_present = true;
 }
 
+EXPORT void TakeResults(DriverResults* results)
+{
+   std::scoped_lock lock(tracking_mutex);
+   *results = std::exchange(driver_results, {});
+}
+
+EXPORT void MakeSuboptimal(bool suboptimal)
+{
+   makes_suboptimal = suboptimal;
+}
+
 EXPORT void SlowPresents(uint32_t milliseconds)
 {
    present_milliseconds = milliseconds;
@@ -814,11 +920,43 @@ EXPORT void SharePipelines(VkShaderModule module)
    shared_module = module;
 }
 
+EXPORT bool HasExtension(const char* name)
+{
+   const VkPhysicalDevice physical_device = GetLastDevice().physical_device;
+   const auto enumerate = NEXT(physical_device, vkEnumerateDeviceExtensionProperties);
+   uint32_t count = 0;
+   enumerate(physical_device, nullptr, &count, nullptr);
+   std::vector<VkExtensionProperties> found(count);
+   enumerate(physical_device, nullptr, &count, found.data());
+   return std::ranges::any_of(found, [&](const VkExtensionProperties& extension) { return strcmp(extension.extensionName, name) == 0; });
+}
+
+EXPORT void SetDriversWork(void (*work)())
+{
+   drivers_work = work;
+}
+
+EXPORT bool SetMessenger(PFN_vkDebugUtilsMessengerCallbackEXT callback)
+{
+   static VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
+   static VkInstance instance = VK_NULL_HANDLE; // The messenger's: the app can have another one by the time it's destroyed
+   if (callback)
+      instance = GetLastDevice().instance;
+   const auto create = NEXT(instance, vkCreateDebugUtilsMessengerEXT);
+   const auto destroy = NEXT(instance, vkDestroyDebugUtilsMessengerEXT);
+   if (!create || !destroy)
+      return false;
+   destroy(instance, std::exchange(messenger, VK_NULL_HANDLE), nullptr);
+   const VkDebugUtilsMessengerCreateInfoEXT info = {
+      .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT, .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT, .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT, .pfnUserCallback = callback};
+   return !callback || create(instance, &info, nullptr, &messenger) == VK_SUCCESS;
+}
+
 EXPORT bool GetPresented(uint32_t index, PresentedImage* image)
 {
    std::scoped_lock lock(mutex);
    if (index >= kept.size())
       return false;
-   *image = {.extent = kept[index].extent, .format = kept[index].format, .color_space = kept[index].color_space, .pixels = kept[index].pixels.data()};
+   *image = {.extent = kept[index].extent, .format = kept[index].format, .color_space = kept[index].color_space, .pixels = kept[index].pixels.data(), .returned = kept[index].returned};
    return true;
 }

@@ -161,6 +161,9 @@ struct IndexBuffer
    VkIndexType type = VK_INDEX_TYPE_UINT16;
 };
 
+// For SplitInputs::unfollowed: nothing that ray tracing pipelines have bound is kept for a split
+constexpr std::string_view RAY_TRACING_COMMAND = "a command for a ray tracing pipeline";
+
 // What a pass of Luma's leaves bound, but a split has to bind again (Splits), by slot. Empty on a device without splits.
 struct SplitInputs
 {
@@ -213,6 +216,13 @@ struct BufferCopy
 };
 
 // What the game recorded on a command buffer. One thread records at a time, and it's submitted only once ended.
+struct BufferWrite
+{
+   std::shared_ptr<const Buffer> buffer;
+   VkDeviceSize offset = 0;
+   VkDeviceSize size = 0;
+};
+
 struct CommandBuffer
 {
    VkCommandBuffer handle = VK_NULL_HANDLE;
@@ -233,6 +243,8 @@ struct CommandBuffer
       std::array<TextureSet, 2> texture_sets;
       std::array<bool, 2> clobbered = {}; // Luma's passes bound their own: it's restored before the game's next command
       std::array<std::vector<BoundSet>, 2> sets;
+      std::vector<BoundSet> ray_offsets; // Of descriptor buffers for ray tracing, which binding the buffers again undoes
+      bool inline_layouts = false; // The game bound or pushed something with a layout it only described (dynamicPipelineLayout)
       uint32_t set_order = 0;
       std::vector<VkDescriptorBufferBindingInfoEXT> descriptor_buffers; // Without their chains
       bool extended_descriptor_buffers = false; // They had some
@@ -240,7 +252,8 @@ struct CommandBuffer
       std::optional<VkBindHeapInfoEXT> resource_heap;
       std::optional<VkBindHeapInfoEXT> sampler_heap;
       bool inherits_heaps = false;
-      std::vector<std::byte> push_constants; // And push data
+      std::vector<std::byte> push_constants; // Or push data
+      bool has_push_data = false; // It's that (VK_EXT_descriptor_heap)
       std::vector<ConstantPush> pushes; // What the constants came from (Objects::restores)
       // Used where the pipeline leaves it dynamic
       FixedState fixed;
@@ -282,6 +295,7 @@ struct CommandBuffer
       bool suspending = false; // The last dynamic rendering goes on in a later one: nothing can be recorded between the two
       std::vector<BufferCopy> deferred_copies; // For after the pass
       std::vector<VkBuffer> released_buffers; // To another queue family
+      std::vector<BufferWrite> buffer_writes; // By the game's commands, its secondary ones' included (OnWriteBuffer)
       bool keeps_attachments = false; // The pass is begun as one that can be split: Luma reads its attachments after it
       std::shared_ptr<Effects::MotionVectors::Vulkan::Recording> motion_vectors; // Null when the game's module has none. Kept for the next recording.
       VkCommandBufferUsageFlags usage = 0;
@@ -325,6 +339,7 @@ struct Call
    int32_t base_vertex = 0;
    uint32_t first_instance = 0;
    std::array<uint32_t, 3> groups = {}; // Of a dispatch or a mesh draw
+   std::array<uint32_t, 3> base_groups = {}; // Of a dispatch: the first ones
    // Of an indirect one, without a buffer when it's given in another way
    VkBuffer buffer = VK_NULL_HANDLE;
    VkDeviceSize offset = 0;
@@ -344,6 +359,18 @@ void RemovePoolCommandBuffers(Objects& objects, VkCommandPool pool);
 CommandBuffer* FindCommandBuffer(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer);
 
 void OnBegin(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkCommandBufferBeginInfo& info);
+// A copy, an update or a fill of a buffer: its vertices may be others in each frame. Only for the motion vectors.
+void OnWriteBuffer(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size);
+
+template <typename Region>
+void OnCopyToBuffer(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkBuffer buffer, std::span<const Region> regions)
+{
+   for (const Region& region : regions)
+      OnWriteBuffer(dispatch, command_buffer, buffer, region.dstOffset, region.size);
+}
+
+// Those of command buffers the game submits, maybe recorded many frames ago
+void OnSubmitWrites(const DeviceDispatch& dispatch, std::span<const VkCommandBuffer> command_buffers);
 void OnBindPipeline(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipeline pipeline,
    std::shared_ptr<const Shaders::Variants::Vulkan::Built> variant, const Resources::LumaCBuffers::Vulkan::Set& luma_set);
 void OnBindShaders(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, std::span<const VkShaderStageFlagBits> stages, const VkShaderEXT* shaders);
@@ -351,6 +378,8 @@ void OnBindShaders(const DeviceDispatch& dispatch, VkCommandBuffer command_buffe
 void SetVariant(CommandBuffer& command_buffer, VkPipelineBindPoint bind_point, std::shared_ptr<const Shaders::Variants::Vulkan::Built> variant,
    const Resources::LumaCBuffers::Vulkan::Set& luma_set);
 // `bound_sets`: what is bound in the place of `sets`
+// Whether what is bound for the stages is for ray tracing pipelines too
+bool HasRayStages(const DeviceDispatch& dispatch, VkShaderStageFlags stages);
 void OnBindSets(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t first,
    std::span<const VkDescriptorSet> sets, std::span<const VkDescriptorSet> bound_sets, std::span<const uint32_t> dynamic_offsets);
 void OnBindDescriptorBuffers(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, std::span<const VkDescriptorBufferBindingInfoEXT> buffers);
@@ -361,6 +390,8 @@ void OnPushDescriptors(const DeviceDispatch& dispatch, VkCommandBuffer command_b
    std::span<const VkWriteDescriptorSet> writes, const SamplerSelection& selection);
 void OnPushConstants(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineLayout layout, VkShaderStageFlags stages, uint32_t offset,
    std::span<const std::byte> values);
+void OnPushData(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, uint32_t offset, std::span<const std::byte> values);
+void OnBindHeap(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, bool samplers, const VkBindHeapInfoEXT& info);
 void OnBeginRenderPass(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkRenderPassBeginInfo& info, VkSubpassContents contents);
 void OnNextSubpass(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkSubpassContents contents);
 void OnBeginRendering(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkRenderingInfo& info);

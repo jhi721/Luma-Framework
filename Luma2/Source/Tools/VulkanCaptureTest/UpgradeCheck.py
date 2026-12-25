@@ -28,7 +28,7 @@ SKIPPED = ["depth formats can't be converted", "a copy to a buffer with an upgra
            "a copy of an image with an upgraded image was skipped, multisampled images can't be converted", "a secondary command buffer was recorded without its images",
            "goes on running a secondary command buffer without recording it again", "image keeps VkFormat 103, shaders write to it as a storage image, and Luma doesn't take its format out of them",
            "its result is lost: Luma doesn't know one of the images", "the driver refused a render pass for upgraded images"]
-SHADERS = ("FillVS", "TopVS", "ColorPS", "TwoPS", "SamplePS", "ReadCS", "AddCS", "CopyCS", "R8CS", "RG8CS", "R16CS", "RG16CS")
+SHADERS = ("FillVS", "TopVS", "ColorPS", "TwoPS", "SamplePS", "StorePS", "ReadCS", "AddCS", "CopyCS", "R8CS", "RG8CS", "R16CS", "RG16CS")
 COMPUTE = "its queue isn't a graphics one"
 REASONS = {
     "classic": ["it's sparse", "its memory is also another image's", "reads an upgraded image of VkFormat 37 as the game doesn't expect"],
@@ -289,9 +289,11 @@ def examine_resources(app):
     check(f"{name}: the setting is offered", is_scaling_offered(name))
     if first:
         deadline = time.time() + Harness.LIMIT_SECONDS
-        while not os.path.exists(app.get_scaled()) and time.time() < deadline:
+        # A job of low priority writes it after each kind: the app may only end once it has them all. KnownHeader, then the ScaledKinds.
+        count_kinds = lambda: (os.path.getsize(app.get_scaled()) - 8) // 72 if os.path.exists(app.get_scaled()) else 0
+        while count_kinds() < 13 and time.time() < deadline:
             time.sleep(0.02)
-        check(f"{name}: the kinds are kept in a file", os.path.exists(app.get_scaled()))
+        check(f"{name}: the kinds are kept in a file", count_kinds() == 13, count_kinds())
     expect(f"{name}: capture", "trace_capture")
     entries = expect(f"{name}: the scaled draws", "trace_list", limit=100, scaled_only=True).get("entries", [])
     if check(f"{name}: only the frame's draw is scaled", [entry.get("hash") for entry in entries] == [f"0x{get_hash('ColorPS'):08X}"], entries):

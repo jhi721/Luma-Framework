@@ -3,7 +3,6 @@
 #include <filesystem>
 #include <format>
 #include <iterator>
-#include <mutex>
 #include <utility>
 
 #include "Effects/SuperResolution/DlssCommon.hpp"
@@ -25,11 +24,6 @@ namespace SR {
 namespace Vulkan {
 namespace Dlss {
 #if defined(LUMA_USE_NGX) && LUMA_USE_NGX
-namespace {
-// NGX isn't thread safe, and the game frees the command buffers that hold features on any thread. Held only during NGX's own calls.
-std::mutex ngx_mutex;
-} // namespace
-
 struct Feature
 {
    Feature() = default;
@@ -39,7 +33,7 @@ struct Feature
    ~Feature()
    {
       Hooks::Scope::Guard scope;
-      std::scoped_lock lock(ngx_mutex);
+      const auto lock = NgxSession::LockCalls();
       if (handle)
          NVSDK_NGX_VULKAN_ReleaseFeature(handle);
       if (params)
@@ -54,11 +48,17 @@ namespace {
 // Each that succeeds needs a Stop, while the device lives
 NVSDK_NGX_Result Start(const Hooks::Vulkan::DeviceDispatch& dispatch)
 {
-   std::scoped_lock lock(ngx_mutex);
+   const auto lock = NgxSession::LockCalls();
    const std::filesystem::path data_path = System::Modules::GetPath(System::Modules::GetSelf()).parent_path();
    const std::wstring data_dir = data_path.empty() ? L"." : data_path.wstring();
    const auto dlss = System::Paths::GetRuntimeDirectory(L"DLSS", L"nvngx_dlss.dll");
+#if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
+   // NGX keeps the paths of its first start, which can be this one: Streamline's DLSS-G must be in them
+   const auto fg_path = System::Paths::GetRuntimeDirectory(L"Streamline", L"sl.interposer.dll", L"Streamline");
+   const wchar_t* feature_paths[] = {dlss.c_str(), fg_path.c_str(), data_dir.c_str()};
+#else
    const wchar_t* feature_paths[] = {dlss.c_str(), data_dir.c_str()};
+#endif
    const NVSDK_NGX_FeatureCommonInfo info = {.PathListInfo = {feature_paths, uint32_t(std::size(feature_paths))}};
    if (!NgxSession::AddUser(dispatch.device))
    {
@@ -81,7 +81,7 @@ NVSDK_NGX_Result Start(const Hooks::Vulkan::DeviceDispatch& dispatch)
 // The last user's shuts NGX down (see NgxSession)
 void Stop(VkDevice device)
 {
-   std::scoped_lock lock(ngx_mutex);
+   const auto lock = NgxSession::LockCalls();
    if (NgxSession::RemoveUser(device))
       NVSDK_NGX_VULKAN_Shutdown1(device);
 }
@@ -136,7 +136,7 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] VkDevice device)
       Log::Info("SR: Vulkan DLSS not available (0x{:08X})", uint32_t(result));
       return false;
    }
-   std::scoped_lock lock(ngx_mutex);
+   const auto lock = NgxSession::LockCalls();
    state.device = device;
    result = NVSDK_NGX_VULKAN_GetCapabilityParameters(&state.capabilities_params);
    if (NVSDK_NGX_FAILED(result) || !state.capabilities_params)
@@ -177,7 +177,7 @@ void Deinit(State& state)
    Hooks::Scope::Guard scope;
    if (state.capabilities_params)
    {
-      std::scoped_lock lock(ngx_mutex);
+      const auto lock = NgxSession::LockCalls();
       NVSDK_NGX_VULKAN_DestroyParameters(state.capabilities_params);
    }
    if (state.device)
@@ -200,7 +200,7 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuf
    NVSDK_NGX_Result result = NVSDK_NGX_Result_Fail;
    {
       Hooks::Scope::Guard scope;
-      std::scoped_lock lock(ngx_mutex);
+      const auto lock = NgxSession::LockCalls();
       result = NVSDK_NGX_VULKAN_AllocateParameters(&feature->params);
       if (NVSDK_NGX_SUCCEED(result) && feature->params)
       {
@@ -244,7 +244,7 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuffer co
                          motion_vectors = GetResource(*inputs.motion_vectors, false), output = GetResource(*inputs.output_color, true);
    NVSDK_NGX_Resource_VK exposure = inputs.exposure ? GetResource(*inputs.exposure, false) : NVSDK_NGX_Resource_VK{};
    Hooks::Scope::Guard scope;
-   std::scoped_lock lock(ngx_mutex);
+   const auto lock = NgxSession::LockCalls();
    // As NGX_VULKAN_EVALUATE_DLSS_EXT, which nvsdk_ngx_helpers_vk.h has. What isn't set stays zero.
    NVSDK_NGX_Parameter* const values = state.feature->params;
    NVSDK_NGX_Parameter_SetVoidPointer(values, NVSDK_NGX_Parameter_Color, &color);

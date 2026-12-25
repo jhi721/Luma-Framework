@@ -26,6 +26,7 @@ using Hooks::Vulkan::DeviceDispatch;
 
 namespace {
 int failures = 0;
+FG::Provider picked = FG::Provider::Auto;
 
 void Check(bool passed, const char* what)
 {
@@ -127,9 +128,10 @@ struct Device
    std::string refusal; // Of the device
    uint64_t frame_id = 0;
 
-   Device(uint64_t handle, std::unique_ptr<FG::Vulkan::Provider> created) : dispatch(CreateDispatch(handle)), provider(std::move(created))
+   Device(uint64_t handle, std::unique_ptr<FG::Vulkan::Provider> created, const Hooks::Vulkan::InstanceDispatch& instance = CreateInstanceDispatch())
+       : dispatch(CreateDispatch(handle)), provider(std::move(created))
    {
-      const auto additions = provider->Prepare(VK_NULL_HANDLE, CreateInstanceDispatch(), {});
+      const auto additions = provider->Prepare(VK_NULL_HANDLE, instance);
       if (!additions)
       {
          refusal = additions.error();
@@ -212,9 +214,10 @@ void VKAPI_CALL DoNothing() {}
 void TestHiddenGpu()
 {
    constexpr const char* OTHER = "the GPU or its settings don't support it";
-   const auto refuse = [](sl::Result support) {
+   Hooks::Vulkan::InstanceDispatch instance = CreateInstanceDispatch();
+   const auto refuse = [&](sl::Result support) {
       streamline.support = support;
-      const Device game(10, FG::Vulkan::CreateDlssG());
+      const Device game(10, FG::Vulkan::CreateDlssG(), instance);
       streamline.support = sl::Result::eOk;
       return game.refusal;
    };
@@ -225,6 +228,34 @@ void TestHiddenGpu()
    Check(dxgi && GetModuleHandleW(L"dxgi.dll") == dxgi, "DLSS-G: DXVK's dxgi.dll is the process's");
    Check(refuse(sl::Result::eErrorNoSupportedAdapterFound).contains("dxgi.hideNvidiaGpu"), "DLSS-G: with it, the reason names DXVK's option");
    Check(refuse(sl::Result::eErrorDriverOutOfDate) == OTHER, "DLSS-G: with it, another reason doesn't");
+   picked = FG::Provider::DlssG;
+   Check(refuse(sl::Result::eErrorNoSupportedAdapterFound).contains("restart the game"), "DLSS-G: picked by name after DXVK's instance, the game has to be restarted");
+   instance.asked_for_nvidia = true;
+   Check(refuse(sl::Result::eErrorNoSupportedAdapterFound).contains("dxgi.hideNvidiaGpu"), "DLSS-G: picked before it, the user hides the GPU");
+   instance.is_dxvk = true;
+   Check(refuse(sl::Result::eOk).contains("restart the game"), "DLSS-G: never where the driver knows of DXVK, it would hang");
+   instance.is_dxvk_untold = true;
+   Check(refuse(sl::Result::eOk).empty(), "DLSS-G: where it doesn't, it can start");
+   picked = FG::Provider::Auto;
+
+   constexpr const wchar_t* VARIABLE = L"DXVK_ENABLE_NVAPI";
+   const auto has_variable = [&] { return GetEnvironmentVariableW(VARIABLE, nullptr, 0) != 0; };
+   const VkApplicationInfo application = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "Game", .pEngineName = "DXVK", .engineVersion = 7};
+   SetEnvironmentVariableW(VARIABLE, nullptr);
+   const std::optional<VkApplicationInfo> adapted = FG::Vulkan::AdaptDxvk(application, false);
+   Check(adapted && std::string_view(adapted->pEngineName) != "DXVK" && adapted->pApplicationName == application.pApplicationName && adapted->engineVersion == 7,
+      "DLSS-G: the driver is told of another engine, and the rest as it is");
+   Check(!has_variable(), "DLSS-G: with Auto, DXVK's variable is left alone");
+   FG::Vulkan::AdaptDxvk(application, true);
+   Check(has_variable(), "DLSS-G: picked by name, it's set");
+   FG::Vulkan::RestoreDxvk();
+   Check(!has_variable(), "DLSS-G: and taken back");
+   SetEnvironmentVariableW(VARIABLE, L"0");
+   FG::Vulkan::AdaptDxvk(application, true);
+   FG::Vulkan::RestoreDxvk();
+   wchar_t value[4] = {};
+   Check(GetEnvironmentVariableW(VARIABLE, value, 4) == 1 && value[0] == L'0', "DLSS-G: the user's own stays");
+   SetEnvironmentVariableW(VARIABLE, nullptr);
    if (dxgi)
       FreeLibrary(dxgi);
 }
@@ -423,6 +454,12 @@ void LowLatency::FrameLimiter::Wait(double interval_ms)
    limited_ms = interval_ms;
 }
 
+std::unique_lock<std::mutex> SR::Vulkan::NgxSession::LockCalls()
+{
+   static std::mutex mutex;
+   return std::unique_lock(mutex);
+}
+
 bool SR::Vulkan::NgxSession::AddUser(VkDevice)
 {
    return streamline.ngx_is_free;
@@ -436,6 +473,11 @@ bool SR::Vulkan::NgxSession::RemoveUser(VkDevice)
 }
 
 namespace FG {
+Provider GetProvider()
+{
+   return picked;
+}
+
 const Options& GetOptions()
 {
    static const Options OPTIONS;

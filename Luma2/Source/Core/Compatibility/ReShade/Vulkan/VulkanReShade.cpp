@@ -40,6 +40,7 @@ struct BelowDevice
 {
    PFN_vkGetDeviceProcAddr get_device_proc_addr = nullptr;
    PFN_vkQueuePresentKHR queue_present = nullptr;
+   PFN_vkDestroyDevice destroy_device = nullptr;
 };
 
 PFN_vkCreateInstance original_create_instance = nullptr;
@@ -49,7 +50,7 @@ std::atomic<HMODULE> hooked_module = nullptr;
 std::atomic<LayerOrder> layer_order = LayerOrder::Unknown;
 
 std::shared_mutex below_mutex; // Never held during a call to the next layer
-// By the loader's dispatch table, which a device shares with its queues. One of a destroyed device stays until another gets its address.
+// By the loader's dispatch table, which a device shares with its queues
 std::unordered_map<const void*, BelowDevice> below_devices;
 thread_local PFN_vkGetDeviceProcAddr creating_next = nullptr; // Of the device this thread creates: ReShade asks before the call returns
 
@@ -72,12 +73,28 @@ VkResult VKAPI_CALL PresentBelow(VkQueue queue, const VkPresentInfoKHR* info)
    return below.queue_present(queue, &modified);
 }
 
+// Last of what ReShade does with the device: another one can get its dispatch table's address, with no ReShade below it
+void VKAPI_CALL DestroyBelow(VkDevice device, const VkAllocationCallbacks* allocator)
+{
+   PFN_vkDestroyDevice destroy = FindBelow(device).destroy_device;
+   if (!destroy && creating_next) // ReShade couldn't use it
+      destroy = reinterpret_cast<PFN_vkDestroyDevice>(creating_next(device, "vkDestroyDevice"));
+   {
+      std::scoped_lock lock(below_mutex);
+      below_devices.erase(Hooks::Vulkan::GetDispatchKey(device));
+   }
+   if (destroy)
+      destroy(device, allocator);
+}
+
 // What ReShade gets as the next layer's
 PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddrBelow(VkDevice device, const char* name)
 {
    const PFN_vkGetDeviceProcAddr next = creating_next ? creating_next : FindBelow(device).get_device_proc_addr;
    const PFN_vkVoidFunction function = next && name ? next(device, name) : nullptr;
-   return function && std::strcmp(name, "vkQueuePresentKHR") == 0 ? reinterpret_cast<PFN_vkVoidFunction>(&PresentBelow) : function;
+   if (function && std::strcmp(name, "vkQueuePresentKHR") == 0)
+      return reinterpret_cast<PFN_vkVoidFunction>(&PresentBelow);
+   return function && std::strcmp(name, "vkDestroyDevice") == 0 ? reinterpret_cast<PFN_vkVoidFunction>(&DestroyBelow) : function;
 }
 
 // Before ReShade loads its add-ons, and without the loader lock
@@ -125,7 +142,8 @@ VkResult VKAPI_CALL DetourCreateDevice(VkPhysicalDevice physical_device, const V
    if (result != VK_SUCCESS)
       return result;
    const BelowDevice below = {.get_device_proc_addr = given->pfnNextGetDeviceProcAddr,
-      .queue_present = reinterpret_cast<PFN_vkQueuePresentKHR>(given->pfnNextGetDeviceProcAddr(*device, "vkQueuePresentKHR"))};
+      .queue_present = reinterpret_cast<PFN_vkQueuePresentKHR>(given->pfnNextGetDeviceProcAddr(*device, "vkQueuePresentKHR")),
+      .destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(given->pfnNextGetDeviceProcAddr(*device, "vkDestroyDevice"))};
    std::scoped_lock lock(below_mutex);
    below_devices[Hooks::Vulkan::GetDispatchKey(*device)] = below;
    return result;
@@ -177,7 +195,11 @@ void HookModule(HMODULE module)
       return;
    void* const create_instance = System::Modules::FindExport(module, "vkCreateInstance");
    void* const create_device = System::Modules::FindExport(module, "vkCreateDevice");
-   if (!create_instance || !create_device || !System::Modules::FindExport(module, "ReShadeVersion") || hooked_module.exchange(module) == module)
+   if (!create_instance || !create_device || !System::Modules::FindExport(module, "ReShadeVersion"))
+      return;
+   // A second ReShade refuses to load beside the first one, but is seen here before: its hooks would take the place of the first one's
+   HMODULE hooked = nullptr;
+   if (!hooked_module.compare_exchange_strong(hooked, module))
       return;
    const Hooks::Hook hooks[] = {
       {Hooks::AddressTarget{create_instance, "ReShade's vkCreateInstance"}, reinterpret_cast<void*>(&DetourCreateInstance), reinterpret_cast<void**>(&original_create_instance)},
