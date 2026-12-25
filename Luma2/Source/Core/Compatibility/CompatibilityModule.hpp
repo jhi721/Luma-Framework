@@ -39,7 +39,10 @@ bool HasNativeFg();
 
 // The game, or a plugin of its, started Streamline and didn't shut it down. Luma never calls slInit then.
 bool HasGameStreamline();
-// The same for NGX on Vulkan, where Luma's shutdown would end the game's too
+// The same for NGX, which is one for the process in each API: Luma's shutdown would end the game's too. On D3D only for a game that loaded NGX before
+// Luma did, or its Streamline.
+bool HasGameD3D11Ngx();
+bool HasGameD3D12Ngx();
 bool HasGameVulkanNgx();
 // Luma loaded NGX for its first Vulkan device, before there was one
 void WatchVulkanNgx();

@@ -2,7 +2,6 @@
 
 #include <expected>
 #include <format>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -27,9 +26,7 @@ struct Library
          error = std::format("no {} next to Luma", name);
          return;
       }
-      std::scoped_lock lock(users_mutex);
-      if (users[module]++ == 0)
-         Hooks::Scope::AddIgnoredModule(module);
+      Hooks::Scope::AddIgnoredModule(module);
    }
 
    Library(const Library&) = delete;
@@ -39,14 +36,7 @@ struct Library
    {
       if (!module)
          return;
-      {
-         std::scoped_lock lock(users_mutex);
-         if (--users[module] == 0)
-         {
-            users.erase(module);
-            Hooks::Scope::RemoveIgnoredModule(module);
-         }
-      }
+      Hooks::Scope::RemoveIgnoredModule(module);
       FreeLibrary(module);
    }
 
@@ -63,11 +53,6 @@ struct Library
    const std::string name;
    const HMODULE module;
    std::string error; // What is missing
-
-private:
-   // The last one of a module can go while another thread makes the next: the module must stay ignored then
-   static inline std::mutex users_mutex;
-   static inline std::map<HMODULE, int> users;
 };
 
 // One for all who use it

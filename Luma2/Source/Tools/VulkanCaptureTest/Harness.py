@@ -77,13 +77,16 @@ def running(command, quit_time=30, **options):
                 game.wait(quit_time)
             except subprocess.TimeoutExpired:
                 game.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):  # Its driver can keep it
+                    game.wait(5)
                 check(f"the app quits in {quit_time} seconds", False, f"pid {game.pid}")
         reader.join(5)
+        ending = "still runs" if game.returncode is None else f"exit code {game.returncode & 0xFFFFFFFF:#x}"
         if sys.exc_info()[0] and game.returncode != 0:  # It ended before the block did
-            print(f"  FAIL the app ended early with {game.returncode & 0xFFFFFFFF:#x}: " + "".join(app_log[-80:]))  # With a stack of CrashReport.hpp's
+            print(f"  FAIL the app ended early, {ending}: " + "".join(app_log[-80:]))  # With a stack of CrashReport.hpp's
     # For the errors in the display driver's log, which don't name the app
     print(f"  pid {game.pid} ran from {time.strftime('%H:%M:%S', time.localtime(start))} to {time.strftime('%H:%M:%S')}")
-    check("the app ends without errors", game.returncode == 0, f"exit code {game.returncode:#x}, " + "".join(app_log[-20:]))
+    check("the app ends without errors", game.returncode == 0, f"{ending}, " + "".join(app_log[-20:]))
 
 
 def tell(command):

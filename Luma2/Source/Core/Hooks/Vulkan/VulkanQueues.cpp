@@ -22,12 +22,20 @@ QueueCall::QueueCall(const DeviceDispatch& dispatch, VkQueue queue, Kind kind)
    if (!use || queue == VK_NULL_HANDLE)
       return;
    const bool is_graphics = queue == dispatch.graphics_queue;
-   // Counted before the two are read: ShareGraphicsQueue and TakeTurns set them before they read the count, so one of the two sees the other
-   counted = is_graphics ? &use->calls : &use->other_calls;
-   counted->fetch_add(1);
-   if (!(is_graphics && use->shared.load()) && !(kind == Kind::Call && use->library_queue.load() == queue))
-      return;
-   std::exchange(counted, nullptr)->fetch_sub(1);
+   while (true)
+   {
+      // Counted before the others are read: who sets them does so before it reads the count, so one of the two sees the other
+      counted = is_graphics ? &use->calls : &use->other_calls;
+      counted->fetch_add(1);
+      const bool exclusive = use->exclusive.load();
+      if (!exclusive && !(is_graphics && use->shared.load()) && !(kind == Kind::Call && use->library_queue.load() == queue))
+         return;
+      std::exchange(counted, nullptr)->fetch_sub(1);
+      if (!exclusive || kind == Kind::Call)
+         break;
+      // Without the lock: a library's threads that the present waits for need it for their own calls
+      use->exclusive.wait(true);
+   }
    lock = std::unique_lock(use->mutex);
 }
 
@@ -79,6 +87,25 @@ void EndTurns(const DeviceDispatch& dispatch)
 {
    if (dispatch.graphics_queue_use)
       dispatch.graphics_queue_use->library_queue = VK_NULL_HANDLE;
+}
+
+ExclusiveQueues::ExclusiveQueues(const DeviceDispatch& dispatch) : use(dispatch.graphics_queue_use.get())
+{
+   if (!use)
+      return;
+   use->exclusive = true;
+   // Without the lock, which the calls that are already waited for can need
+   WaitForCalls(use->calls);
+   WaitForCalls(use->other_calls);
+   lock = std::unique_lock(use->mutex);
+}
+
+ExclusiveQueues::~ExclusiveQueues()
+{
+   if (!use)
+      return;
+   use->exclusive = false;
+   use->exclusive.notify_all();
 }
 
 bool LacksGraphics(const DeviceDispatch& dispatch, VkQueue queue)

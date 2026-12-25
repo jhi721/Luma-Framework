@@ -242,7 +242,7 @@ struct DeviceDispatch
    PFN_vkAcquireNextImage2KHR acquire_next_image2 = nullptr;
    uint32_t graphics_queue_family = UINT32_MAX;
    VkQueue graphics_queue = VK_NULL_HANDLE;
-   std::shared_ptr<GraphicsQueueUse> graphics_queue_use; // With a queue that has no graphics besides it or frame generation, see VulkanQueues.hpp
+   std::shared_ptr<GraphicsQueueUse> graphics_queue_use; // With a queue that has no graphics besides it, frame generation or XeSS, see VulkanQueues.hpp
    DeviceCreation creation;
    DeviceFunctions functions;
    PFN_vkSetDeviceLoaderData set_loader_data = nullptr; // Of a layer

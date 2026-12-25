@@ -2,7 +2,9 @@
 
 #include <filesystem>
 
+#include "Compatibility/CompatibilityModule.hpp"
 #include "Effects/SuperResolution/DlssCommon.hpp"
+#include "Effects/SuperResolution/NgxUsers.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/ObjectLifetime.hpp"
 #include "Log/Log.hpp"
@@ -38,8 +40,14 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] ID3D12Device* device)
    const wchar_t* feature_paths[] = {dlss.c_str(), data_dir.c_str()};
 #endif
    const NVSDK_NGX_FeatureCommonInfo info = {.PathListInfo = {feature_paths, uint32_t(std::size(feature_paths))}};
-   NVSDK_NGX_Result result = NVSDK_NGX_D3D12_Init_with_ProjectID(
-      DlssCommon::PROJECT_ID, NVSDK_NGX_ENGINE_TYPE_CUSTOM, DlssCommon::ENGINE_VERSION, data_dir.c_str(), device, &info);
+   NVSDK_NGX_Result result = NVSDK_NGX_Result_Fail;
+   {
+      std::scoped_lock lock(NgxUsers::d3d12.mutex);
+      result = NVSDK_NGX_D3D12_Init_with_ProjectID(
+         DlssCommon::PROJECT_ID, NVSDK_NGX_ENGINE_TYPE_CUSTOM, DlssCommon::ENGINE_VERSION, data_dir.c_str(), device, &info);
+      if (NVSDK_NGX_SUCCEED(result))
+         NgxUsers::d3d12.count++;
+   }
    if (NVSDK_NGX_FAILED(result))
    {
       Log::Info("SR: D3D12 DLSS not available (0x{:08X})", uint32_t(result));
@@ -97,7 +105,9 @@ void Deinit([[maybe_unused]] State& state)
    }
    if (state.device)
    {
-      NVSDK_NGX_D3D12_Shutdown1(state.device.Get());
+      std::scoped_lock lock(NgxUsers::d3d12.mutex);
+      if (--NgxUsers::d3d12.count == 0 && !Compatibility::HasGameD3D12Ngx())
+         NVSDK_NGX_D3D12_Shutdown1(state.device.Get());
       state.device.Reset();
    }
 #endif

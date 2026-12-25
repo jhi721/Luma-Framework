@@ -10,6 +10,8 @@ namespace Luma {
 namespace Compatibility {
 namespace Ngx {
 void OnModuleLoaded(std::wstring_view name, void* base);
+bool HasGameD3D11Session();
+bool HasGameD3D12Session();
 bool HasGameVulkanSession();
 void WatchVulkan();
 } // namespace Ngx

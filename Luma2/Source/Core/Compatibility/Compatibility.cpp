@@ -125,6 +125,16 @@ void WatchVulkanNgx()
    Ngx::WatchVulkan();
 }
 
+bool HasGameD3D11Ngx()
+{
+   return Ngx::HasGameD3D11Session() || HasGameStreamline();
+}
+
+bool HasGameD3D12Ngx()
+{
+   return Ngx::HasGameD3D12Session() || HasGameStreamline();
+}
+
 bool HasGameVulkanNgx()
 {
    return Ngx::HasGameVulkanSession();

@@ -12,6 +12,7 @@
 
 #include "Effects/SuperResolution/XeSSCommon.hpp"
 #include "Hooks/HookScope.hpp"
+#include "Hooks/Vulkan/VulkanQueues.hpp"
 #include "Hooks/Vulkan/VulkanRequirements.hpp"
 #include "Log/Log.hpp"
 
@@ -142,13 +143,21 @@ std::expected<void, std::string> InitContext(State& state, uint32_t flags)
          return std::unexpected(std::move(context.error()));
       state.context = std::move(*context);
    }
+   const std::shared_ptr<Hooks::Vulkan::DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(state.device);
+   if (!dispatch)
+      return std::unexpected("the device is gone");
    const SettingsData& settings = state.settings;
    Hooks::Scope::Guard scope;
    std::scoped_lock lock(xess_mutex);
    const xess_vk_init_params_t params = {.outputResolution = {.x = settings.output_width, .y = settings.output_height},
       .qualitySetting = XeSSCommon::SelectQuality(state.library->get_optimal_resolution, state.context->handle, settings),
       .initFlags = flags};
-   const xess_result_t result = state.library->init(state.context->handle, &params);
+   xess_result_t result = XESS_RESULT_ERROR_UNKNOWN;
+   {
+      // It uploads its data on the first queue of the device's graphics family, the game's
+      const Hooks::Vulkan::ExclusiveQueues queues(*dispatch);
+      result = state.library->init(state.context->handle, &params);
+   }
    state.context->flags = flags;
    if (Failed(result))
       return std::unexpected(std::format("its init failed ({}), {}x{} to {}x{}, flags 0x{:X}", int(result), settings.render_width, settings.render_height,

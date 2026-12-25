@@ -1,15 +1,16 @@
 // What becomes of a provider that refuses a draw, over a time the test chooses, and Luma's XeSS on Vulkan with a fake of its library (FakeXess.cpp).
 // No Vulkan call is made, so it needs no GPU lock. Exit code: the failures.
 
+#include <atomic>
 #include <cstdio>
-#include <future>
 #include <latch>
-#include <set>
 #include <thread>
+#include <utility>
 
 #include "Effects/SuperResolution/Vulkan/VulkanRefusals.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanXeSS.hpp"
 #include "Hooks/HookScope.hpp"
+#include "Hooks/Vulkan/VulkanQueues.hpp"
 #include "Hooks/Vulkan/VulkanRequirements.hpp"
 #include "Log/Log.hpp"
 #include "System/Paths.hpp"
@@ -20,21 +21,18 @@ using Resources::Database::Vulkan::Image;
 
 namespace {
 int failures = 0;
-int handle_object = 0;
+void* handle_object = nullptr;
+void* instance_object = &instance_object;
+int queue_object = 0;
 const VkDevice device = reinterpret_cast<VkDevice>(&handle_object);
 const VkCommandBuffer command_buffer = reinterpret_cast<VkCommandBuffer>(&handle_object);
+const VkQueue queue = reinterpret_cast<VkQueue>(&queue_object);
 
 void Check(bool passed, const char* name)
 {
    std::printf("  %s %s\n", passed ? "ok  " : "FAIL", name);
    failures += passed ? 0 : 1;
 }
-
-// As Luma's: a module is there once
-std::mutex ignored_mutex;
-std::set<void*> ignored;
-std::promise<void>* removing = nullptr; // Told that a module is about to go
-std::shared_future<void> loaded; // And waited for then, for a while
 
 // A function of FakeXess.cpp's own
 int CallFake(const char* name)
@@ -52,39 +50,6 @@ std::filesystem::path System::Paths::GetRuntimeDirectory(std::wstring_view, std:
 }
 
 namespace Hooks {
-Scope::Guard::Guard() {}
-
-Scope::Guard::~Guard() {}
-
-void Scope::AddIgnoredModule(void* module)
-{
-   std::scoped_lock lock(ignored_mutex);
-   ignored.insert(module);
-}
-
-void Scope::RemoveIgnoredModule(void* module)
-{
-   if (removing)
-   {
-      std::exchange(removing, nullptr)->set_value();
-      loaded.wait_for(std::chrono::milliseconds(300));
-   }
-   std::scoped_lock lock(ignored_mutex);
-   ignored.erase(module);
-}
-
-std::shared_ptr<Vulkan::DeviceDispatch> Vulkan::FindDevice(const void*)
-{
-   static const auto dispatch = std::make_shared<DeviceDispatch>();
-   return dispatch;
-}
-
-std::shared_ptr<Vulkan::InstanceDispatch> Vulkan::FindInstance(const void*)
-{
-   static const auto dispatch = std::make_shared<InstanceDispatch>(InstanceDispatch{.api_version = VK_API_VERSION_1_1});
-   return dispatch;
-}
-
 std::string Vulkan::FindMissingFeature(const DeviceCreation&, const void*)
 {
    CallFake("TestReadFeatures");
@@ -173,22 +138,73 @@ void TestXessThreads()
    Check(CallFake("TestGetOverlaps") == 0, "XeSS: two devices that start it at once don't call it together");
 }
 
-// The last one that uses the library lets it go while another device loads it
-void TestXessReload()
+// Two that use the same library, as D3D's providers and frame generation do
+void TestIgnoredModules()
 {
-   XeSS::State first, second;
-   Check(XeSS::Init(first, device) && !ignored.empty(), "XeSS: its library's calls aren't the game's");
-   std::promise<void> removes, loads;
-   removing = &removes;
-   loaded = loads.get_future().share();
-   std::thread other([&] { XeSS::Deinit(first); });
-   removes.get_future().wait_for(std::chrono::seconds(5));
-   const bool starts = XeSS::Init(second, device);
-   loads.set_value();
-   other.join();
-   Check(starts && !ignored.empty(), "XeSS: nor after another device let it go meanwhile");
-   XeSS::Deinit(second);
-   Check(ignored.empty(), "XeSS: until nothing uses it");
+   namespace Scope = Hooks::Scope;
+   HMODULE const module = GetModuleHandleW(L"libxess.dll");
+   const void* const caller = GetProcAddress(module, "xessVKInit");
+   Check(!Scope::IsIgnoredCaller(caller), "a library Luma doesn't use calls as the game");
+   {
+      XeSS::State state;
+      Check(XeSS::Init(state, device) && Scope::IsIgnoredCaller(caller), "XeSS: its library's calls aren't the game's");
+      Scope::AddIgnoredModule(module);
+      XeSS::Deinit(state);
+      Check(Scope::IsIgnoredCaller(caller), "XeSS: nor after one of its two users let it go");
+      Scope::RemoveIgnoredModule(module);
+      Check(!Scope::IsIgnoredCaller(caller), "XeSS: until nothing uses it");
+   }
+   Scope::AddIgnoredModule(module);
+   Scope::AddIgnoredModule(module);
+   Scope::OnModuleUnloaded(module);
+   Check(!Scope::IsIgnoredCaller(caller), "an unloaded library has no users left, what is loaded there next isn't it");
+   Scope::AddIgnoredModule(module);
+   Scope::RemoveIgnoredModule(module);
+   Scope::RemoveIgnoredModule(module);
+   Check(!Scope::IsIgnoredCaller(caller), "and the next one's are counted anew");
+}
+
+std::atomic<int> queue_users = 0;
+std::atomic<bool> overlapped = false;
+std::latch* submitting = nullptr;
+
+// Long enough for the game's thread to come in, if nothing keeps it out
+void SubmitForXess()
+{
+   const Hooks::Vulkan::QueueCall call(*Hooks::Vulkan::FindDevice(device), queue);
+   queue_users++;
+   submitting->arrive_and_wait();
+   Sleep(100);
+   queue_users--;
+}
+
+// Its init submits on the game's queue, where another thread of the game submits or presents
+void TestXessQueue()
+{
+   using Hooks::Vulkan::QueueCall;
+   using SetSubmit = void (*)(void (*)());
+   const auto set_submit = reinterpret_cast<SetSubmit>(GetProcAddress(GetModuleHandleW(L"libxess.dll"), "TestSetSubmit"));
+   Image image = {.image = VkImage(uintptr_t(1)), .extent = {1, 1, 1}};
+   const Effects::SR::DrawInputs<Image> inputs = {&image, &image, &image, &image, &image};
+   for (const auto& [kind, name] : {std::pair(QueueCall::Kind::Call, "XeSS: a submission of the game's waits for the one of its init"), std::pair(QueueCall::Kind::Present, "XeSS: so does a present")})
+   {
+      XeSS::State state;
+      XeSS::Init(state, device);
+      XeSS::UpdateSettings(state, command_buffer, {.output_width = 1280, .output_height = 720, .render_width = 640, .render_height = 360});
+      overlapped = false;
+      std::latch latch(2);
+      submitting = &latch;
+      set_submit(&SubmitForXess);
+      std::thread game([&] {
+         latch.arrive_and_wait();
+         const QueueCall call(*Hooks::Vulkan::FindDevice(device), queue, kind);
+         overlapped = queue_users != 0;
+      });
+      const bool drawn = XeSS::Evaluate(state, command_buffer, inputs, {});
+      game.join();
+      set_submit(nullptr);
+      Check(drawn && !overlapped, name);
+   }
 }
 
 void TestXess()
@@ -210,13 +226,24 @@ void TestXess()
    Check(draw() && CallFake("TestGetInits") == 3, "XeSS: isn't made again for the same");
 }
 
+PFN_vkVoidFunction VKAPI_CALL FindNoFunction(VkDevice, const char*)
+{
+   return nullptr;
+}
+
 int main()
 {
+   handle_object = &handle_object;
+   const VkInstance instance = reinterpret_cast<VkInstance>(&instance_object);
+   Hooks::Vulkan::RegisterInstance(instance, [](VkInstance, const char*) -> PFN_vkVoidFunction { return nullptr; }, VK_API_VERSION_1_1, nullptr);
+   Hooks::Vulkan::RegisterDevice(device, VK_NULL_HANDLE, instance, [](VkInstance, const char*) -> PFN_vkVoidFunction { return nullptr; }, &FindNoFunction, 0, {.queue_families = {0}});
+   Hooks::Vulkan::RecordDeviceQueue(device, 0, queue);
    TestRefusals();
    LoadLibraryW(L"libxess.dll"); // Its counts are for the whole test
    TestXessThreads();
-   TestXessReload();
+   TestIgnoredModules();
    TestXess();
+   TestXessQueue();
    std::printf("%d failures\n", failures);
    return failures;
 }

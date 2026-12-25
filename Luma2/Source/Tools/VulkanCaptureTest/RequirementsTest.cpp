@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -325,6 +326,51 @@ void CheckQueues()
       EndTurns(*both);
       const QueueCall call(*both, GRAPHICS_QUEUE);
       Check(both->graphics_queue_use->calls == 2, "queues: no lock once the library is done with it");
+   }
+
+   for (int round = 0; round < 200 && (round < 2 || std::chrono::steady_clock::now() < deadline + std::chrono::seconds(2)); round++)
+   {
+      std::atomic<bool> started = false, stop = false;
+      std::thread game([&] {
+         while (!stop)
+         {
+            const QueueCall call(*both, GRAPHICS_QUEUE, round % 2 == 0 ? QueueCall::Kind::Call : QueueCall::Kind::Present);
+            UseQueue();
+            started = true;
+         }
+      });
+      while (!started)
+         std::this_thread::yield();
+      for (int i = 0; i < 20; i++)
+      {
+         const ExclusiveQueues exclusive(*both);
+         const QueueCall nested(*both, GRAPHICS_QUEUE);
+         UseQueue();
+      }
+      stop = true;
+      game.join();
+   }
+   Check(!overlapped, "queues: the game's calls and presents wait for a thread that has the queues alone");
+   {
+      // The library's thread comes after that one started to wait for the present
+      TakeTurns(*both, GRAPHICS_QUEUE);
+      std::atomic<bool> submitted = false, alone = false;
+      std::optional<QueueCall> present(std::in_place, *both, GRAPHICS_QUEUE, QueueCall::Kind::Present);
+      std::thread upscaler([&] {
+         const ExclusiveQueues exclusive(*both);
+         alone = true;
+      });
+      while (!both->graphics_queue_use->exclusive)
+         std::this_thread::yield();
+      std::thread([&] {
+         const QueueCall call(*both, GRAPHICS_QUEUE);
+         submitted = !alone;
+      }).join();
+      present.reset();
+      upscaler.join();
+      Check(submitted && alone, "queues: which lets a present end first, with the calls of a library's threads in it");
+      Check(both->graphics_queue_use->library_queue == GRAPHICS_QUEUE && !both->graphics_queue_use->exclusive, "queues: and leaves the library its turns");
+      EndTurns(*both);
    }
 
    const auto dispatch = CreateDispatch({2});
@@ -760,6 +806,8 @@ int main()
    result = Create(nullptr);
    Check(Hooks::Vulkan::FindMissingFeature(result.creation, Hooks::Vulkan::SDK_FSR, NEEDED) == "descriptorBindingPartiallyBound", "FSR: but one that it needs is");
    missing_feature = UpscalerFeature::Count;
+   result = Create(nullptr, {}, VK_API_VERSION_1_0);
+   Check(Hooks::Vulkan::FindMissingFeature(result.creation, Hooks::Vulkan::SDK_FSR, NEEDED) == "descriptorBindingPartiallyBound", "FSR: refused on a 1.0 instance, whose device gets none of them");
    VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrices = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
    unknown.pNext = reinterpret_cast<const VkBaseInStructure*>(&matrices);
    result = Create(&unknown);

@@ -39,6 +39,12 @@ void SetStarted(VkDevice device)
    started.insert(device);
 }
 
+bool HasUsers()
+{
+   std::scoped_lock lock(mutex);
+   return !users.empty();
+}
+
 bool RemoveUser(VkDevice device)
 {
    std::scoped_lock lock(mutex);

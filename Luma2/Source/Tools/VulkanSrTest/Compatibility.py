@@ -20,7 +20,8 @@ PROGRAMS = [Program("CompatibilityTest.exe", (os.path.join(SOURCE, "Compatibilit
                 "Compatibility/Vulkan/VulkanCompatibility", "Effects/SuperResolution/Vulkan/VulkanNgxSession", "Utils/Strings")), OPTIONS),
             Program("libxess.dll", (os.path.join(SOURCE, "FakeXess.cpp"),), (*OPTIONS, "/LD")),
             Program("ProvidersTest.exe", (os.path.join(SOURCE, "ProvidersTest.cpp"), *in_core(
-                "Effects/SuperResolution/XeSSCommon", "Effects/SuperResolution/Vulkan/VulkanRefusals", "Effects/SuperResolution/Vulkan/VulkanXeSS", "Utils/Strings")), (*OPTIONS, "/DLUMA_USE_XESS=1")),
+                "Effects/SuperResolution/XeSSCommon", "Effects/SuperResolution/Vulkan/VulkanRefusals", "Effects/SuperResolution/Vulkan/VulkanXeSS",
+                "Hooks/HookScope", "Hooks/Vulkan/VulkanDispatch", "Hooks/Vulkan/VulkanQueues", "Utils/Strings")), (*OPTIONS, "/DLUMA_USE_XESS=1")),
             # The parts of the database that need the game's shaders and commands aren't linked: the test never gets there
             Program("ReleaseTest.exe", (os.path.join(SOURCE, "ReleaseTest.cpp"), *in_core(
                 "Resources/ResourceAllocator", "Resources/ResourceDatabase", "Resources/Vulkan/VulkanResourceAllocator", "Resources/Vulkan/VulkanResourceDatabase", "Resources/Vulkan/VulkanCommandArena",

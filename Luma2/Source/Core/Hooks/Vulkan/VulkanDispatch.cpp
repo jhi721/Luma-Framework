@@ -127,7 +127,12 @@ void RegisterDevice(VkDevice device, VkPhysicalDevice physical_device, VkInstanc
    load(dispatch->acquire_next_image2, "vkAcquireNextImage2KHR");
    dispatch->graphics_queue_family = graphics_queue_family;
    dispatch->creation = std::move(creation);
-   if (dispatch->creation.HasGraphics() && !(dispatch->creation.compute_families.empty() && dispatch->creation.other_families.empty()))
+#if defined(LUMA_USE_XESS) && LUMA_USE_XESS
+   constexpr bool HAS_XESS = true;
+#else
+   constexpr bool HAS_XESS = false;
+#endif
+   if (HAS_XESS || (dispatch->creation.HasGraphics() && !(dispatch->creation.compute_families.empty() && dispatch->creation.other_families.empty())))
       dispatch->graphics_queue_use = std::make_shared<GraphicsQueueUse>();
 #define LUMA_LOAD_OWN(name) load_promoted(dispatch->functions.name, "vk" #name);
 #define LUMA_LOAD_HOOKED(group, name) LUMA_LOAD_OWN(name)

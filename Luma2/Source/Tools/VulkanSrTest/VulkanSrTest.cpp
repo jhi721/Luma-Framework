@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <Windows.h>
@@ -350,6 +351,7 @@ int main(int argc, char** argv)
    constexpr VkDeviceSize READBACK_SIZE = VkDeviceSize(LARGE.width) * LARGE.height * 8;
    const Buffer output_readback = CreateBuffer(READBACK_SIZE, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true), reference_readback = CreateBuffer(READBACK_SIZE, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
 
+   const VkFence submitted = CreateFence(VK_FENCE_CREATE_SIGNALED_BIT);
    int frame_index = 0;
    float cut = 0.f, brightness = 1.f;
    // `last`: with the reference, read back
@@ -430,7 +432,21 @@ int main(int argc, char** argv)
          vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &targets.set, 0, nullptr);
          if (query)
             vkCmdBeginQuery(commands, queries, 0, 0);
+         // XeSS submits on this queue when Luma initializes it in the draw, one of a step's first two: the validation layer tells when two threads use
+         // it at once. Each submit is waited for: the layer's list of those that weren't grows, until its lock leaves the draw no time.
+         std::jthread submitting;
+         if (provider == "XeSS" && frame_index <= 2)
+         {
+            submitting = std::jthread([&](std::stop_token stop) {
+               while (!stop.stop_requested())
+               {
+                  WaitAndReset(submitted);
+                  Check(vkQueueSubmit(queue, 0, nullptr, submitted), "vkQueueSubmit");
+               }
+            });
+         }
          vkCmdDraw(commands, 3, 1, 0, 0);
+         submitting = {};
          if (query)
             vkCmdEndQuery(commands, queries, 0);
          vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, targets.marker_pipeline);

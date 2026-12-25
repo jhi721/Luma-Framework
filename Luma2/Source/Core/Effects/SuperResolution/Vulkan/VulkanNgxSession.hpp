@@ -19,6 +19,8 @@ namespace NgxSession {
 bool AddUser(VkDevice device);
 // Once NGX has started for the user: it has objects of the device from then on
 void SetStarted(VkDevice device);
+// Under LockCalls. While there are any, NGX must not be shut down for the game (see SetStarted for its device, whose objects stay).
+bool HasUsers();
 // True for the last one: it must shut NGX down then, on this device. It must not otherwise.
 bool RemoveUser(VkDevice device);
 // After its users are gone

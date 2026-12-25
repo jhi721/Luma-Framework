@@ -11,6 +11,7 @@
 
 namespace {
 std::atomic<int> inside = 0, overlaps = 0, inits = 0;
+std::atomic<void (*)()> submit = nullptr;
 
 struct Call
 {
@@ -25,7 +26,7 @@ struct Call
 };
 } // namespace
 
-#pragma comment(linker, "/export:TestReadFeatures /export:TestGetOverlaps /export:TestGetInits")
+#pragma comment(linker, "/export:TestReadFeatures /export:TestGetOverlaps /export:TestGetInits /export:TestSetSubmit")
 #pragma comment(linker, "/export:xessGetVersion /export:xessVKGetRequiredInstanceExtensions /export:xessVKGetRequiredDeviceExtensions /export:xessVKGetRequiredDeviceFeatures")
 #pragma comment(linker, "/export:xessVKCreateContext /export:xessVKInit /export:xessVKExecute /export:xessDestroyContext /export:xessGetOptimalInputResolution")
 #pragma comment(linker, "/export:xessSetVelocityScale /export:xessSetExposureMultiplier")
@@ -46,6 +47,12 @@ extern "C"
    int TestGetInits()
    {
       return inits;
+   }
+
+   // What an init does on the game's queue, null for nothing
+   void TestSetSubmit(void (*function)())
+   {
+      submit = function;
    }
 
    xess_result_t xessGetVersion(xess_version_t* version)
@@ -88,6 +95,8 @@ extern "C"
    {
       const Call call;
       inits++;
+      if (const auto function = submit.load())
+         function();
       return params->initFlags & XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK ? XESS_RESULT_ERROR_UNSUPPORTED : XESS_RESULT_SUCCESS;
    }
 

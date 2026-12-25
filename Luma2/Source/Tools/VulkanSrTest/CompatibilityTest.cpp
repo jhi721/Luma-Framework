@@ -22,6 +22,7 @@
 #include "Compatibility/CompatibilityInternal.hpp"
 #include "Compatibility/CompatibilityKeys.hpp"
 #include "Compatibility/CompatibilityModule.hpp"
+#include "Effects/SuperResolution/NgxUsers.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanNgxApi.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanNgxSession.hpp"
 #include "Hooks/DeviceProxy.hpp"
@@ -47,6 +48,7 @@ using Exports = std::map<std::string, void*>;
 Exports ngx, xess, ffx_provider, ffx_loader, ffx_d3d12, streamline, luma_streamline; // Their addresses are the modules'
 std::map<void*, void*> detours;
 int scope_depth = 0;
+bool ignored_caller = false;
 uint32_t vulkan_devices = 0;
 int32_t force_hdr = 0;
 bool mirror_resources = true;
@@ -167,8 +169,30 @@ NVSDK_NGX_Result NVSDK_CONV NgxRelease(NVSDK_NGX_Handle*)
    return NVSDK_NGX_Result_Success;
 }
 
-NVSDK_NGX_Result NVSDK_CONV NgxShutdownDevice(VkDevice)
+int ngx_shutdowns = 0;
+
+// As the driver's: how many devices are left goes into a second argument, without a check
+NVSDK_NGX_Result NVSDK_CONV NgxShutdownDevice(VkDevice, uint32_t* remaining)
 {
+   ngx_shutdowns++;
+   *remaining = 0;
+   return NVSDK_NGX_Result_Success;
+}
+
+// Another function for each API: the hooks are told apart by the address
+template <int API>
+NVSDK_NGX_Result NVSDK_CONV NgxD3DAllocate(NVSDK_NGX_Parameter** out)
+{
+   ngx_flags = API;
+   return NgxAllocate(out);
+}
+
+template <int API, typename Device>
+NVSDK_NGX_Result NVSDK_CONV NgxD3DShutdownDevice(Device*, uint32_t* remaining)
+{
+   ngx_flags = API;
+   ngx_shutdowns++;
+   *remaining = 0;
    return NVSDK_NGX_Result_Success;
 }
 
@@ -232,15 +256,62 @@ void TestNgx()
    }
    Check(ngx_color == GAME_FORMAT, "NGX: Luma's own calls pass untouched");
    Check(!Compatibility::HasNativeFg(), "no frame generation yet");
+   uint32_t remaining = 0;
    {
       const Hooks::Scope::Guard scope;
-      shutdown(nullptr);
+      shutdown(nullptr, &remaining);
    }
    Check(Compatibility::HasGameVulkanNgx(), "NGX: Luma's shutdown doesn't end the game's use");
-   shutdown(device_dispatch->device);
+   shutdown(device_dispatch->device, &remaining);
    Check(!Compatibility::HasGameVulkanNgx(), "NGX: the game's shutdown does");
    evaluate(command_buffer, handle, params, nullptr);
    Check(ngx_color == GAME_FORMAT, "NGX: a feature from before the shutdown is forgotten");
+}
+
+// The game shuts NGX down, and Luma's users still need it
+void TestNgxShutdown()
+{
+   namespace Session = Effects::SR::Vulkan::NgxSession;
+   const auto allocate = CALL(ngx, "NVSDK_NGX_VULKAN_AllocateParameters", NgxAllocate);
+   const auto shutdown = CALL(ngx, "NVSDK_NGX_VULKAN_Shutdown1", NgxShutdownDevice);
+   const VkDevice device = device_dispatch->device;
+   NVSDK_NGX_Parameter* params = nullptr;
+   Session::AddUser(device);
+   Session::SetStarted(device);
+   allocate(&params);
+   ngx_shutdowns = 0;
+   uint32_t remaining = 0;
+   Check(shutdown(device, &remaining) == NVSDK_NGX_Result_Success && ngx_shutdowns == 0, "NGX: the game's shutdown leaves it to Luma's users");
+   Check(remaining == 1, "NGX: and the game's SDK is told that one is left, or it unloads the library");
+   Check(!Compatibility::HasGameVulkanNgx() && Session::RemoveUser(device), "NGX: whose last one shuts it down then");
+   Session::AddUser(device);
+   ignored_caller = true;
+   shutdown(device, &remaining);
+   ignored_caller = false;
+   Check(ngx_shutdowns == 1, "NGX: that of a library Luma uses passes");
+   Session::RemoveUser(device);
+   remaining = 1;
+   shutdown(device, &remaining);
+   Check(ngx_shutdowns == 2 && remaining == 0, "NGX: without Luma's users the game's shutdown is one");
+
+   const auto test = [](auto allocate, auto shutdown, auto* device, Effects::SR::NgxUsers::Users& users, bool (*has_game)(), const std::string& name) {
+      NVSDK_NGX_Parameter* params = nullptr;
+      ngx_shutdowns = 0;
+      const bool before = has_game();
+      allocate(&params);
+      Check(!before && has_game(), (name + "the game's use is known").c_str());
+      users.count = 1;
+      uint32_t remaining = 0;
+      Check(shutdown(device, &remaining) == NVSDK_NGX_Result_Success && ngx_shutdowns == 0 && remaining == 1 && !has_game(), (name + "the game's shutdown leaves it to Luma's users").c_str());
+      users.count = 0;
+      allocate(&params);
+      shutdown(device, &remaining);
+      Check(ngx_shutdowns == 1 && remaining == 0 && !has_game(), (name + "without them it is one").c_str());
+   };
+   test(CALL(ngx, "NVSDK_NGX_D3D11_AllocateParameters", NgxD3DAllocate<11>), Export(ngx, "NVSDK_NGX_D3D11_Shutdown1", &NgxD3DShutdownDevice<11, ID3D11Device>), reinterpret_cast<ID3D11Device*>(&ngx_handle),
+      Effects::SR::NgxUsers::d3d11, &Compatibility::HasGameD3D11Ngx, "NGX on D3D11: ");
+   test(CALL(ngx, "NVSDK_NGX_D3D12_AllocateParameters", NgxD3DAllocate<12>), Export(ngx, "NVSDK_NGX_D3D12_Shutdown1", &NgxD3DShutdownDevice<12, ID3D12Device>), reinterpret_cast<ID3D12Device*>(&ngx_handle),
+      Effects::SR::NgxUsers::d3d12, &Compatibility::HasGameD3D12Ngx, "NGX on D3D12: ");
 }
 
 // ---- XeSS ----
@@ -565,6 +636,11 @@ bool Scope::IsActive()
    return scope_depth != 0;
 }
 
+bool Scope::IsIgnoredCaller(const void*)
+{
+   return ignored_caller;
+}
+
 std::shared_ptr<Vulkan::DeviceDispatch> Vulkan::FindDevice(const void* handle)
 {
    return handle == command_buffer ? device_dispatch : nullptr;
@@ -609,7 +685,13 @@ void TestNgxSession(bool game_uses_ngx)
       Check(start(first) && !Session::RemoveUser(first), "NGX: the device that still lives gets it again");
       Session::OnDestroyDevice(second);
       Check(start(second) && !Session::RemoveUser(second), "NGX: the end of a device that didn't use it changes nothing");
-      Session::OnDestroyDevice(first);
+      // The game's shutdown, on a device of its own while Luma uses NGX on another: NGX keeps its objects
+      start(first);
+      const VkDevice third = reinterpret_cast<VkDevice>(uintptr_t(0x30));
+      uint32_t remaining = 0;
+      CALL(ngx, "NVSDK_NGX_VULKAN_Shutdown1", NgxShutdownDevice)(third, &remaining);
+      Session::RemoveUser(first);
+      Session::OnDestroyDevice(third);
       Check(!Session::AddUser(second) && !Session::AddUser(first), "NGX: refused after a destroyed device it wasn't shut down for");
       return;
    }
@@ -633,7 +715,9 @@ int main()
 {
    device_dispatch->device = reinterpret_cast<VkDevice>(&command_buffer_object);
    ngx = {{"NVSDK_NGX_VULKAN_CreateFeature", reinterpret_cast<void*>(&NgxCreate)}, {"NVSDK_NGX_VULKAN_CreateFeature1", reinterpret_cast<void*>(&NgxCreate1)}, {"NVSDK_NGX_VULKAN_EvaluateFeature", reinterpret_cast<void*>(&NgxEvaluate)},
-      {"NVSDK_NGX_VULKAN_ReleaseFeature", reinterpret_cast<void*>(&NgxRelease)}, {"NVSDK_NGX_VULKAN_Shutdown1", reinterpret_cast<void*>(&NgxShutdownDevice)}, {"NVSDK_NGX_VULKAN_AllocateParameters", reinterpret_cast<void*>(&NgxAllocate)}};
+      {"NVSDK_NGX_VULKAN_ReleaseFeature", reinterpret_cast<void*>(&NgxRelease)}, {"NVSDK_NGX_VULKAN_Shutdown1", reinterpret_cast<void*>(&NgxShutdownDevice)}, {"NVSDK_NGX_VULKAN_AllocateParameters", reinterpret_cast<void*>(&NgxAllocate)},
+      {"NVSDK_NGX_D3D11_AllocateParameters", reinterpret_cast<void*>(&NgxD3DAllocate<11>)}, {"NVSDK_NGX_D3D11_Shutdown1", reinterpret_cast<void*>(&NgxD3DShutdownDevice<11, ID3D11Device>)},
+      {"NVSDK_NGX_D3D12_AllocateParameters", reinterpret_cast<void*>(&NgxD3DAllocate<12>)}, {"NVSDK_NGX_D3D12_Shutdown1", reinterpret_cast<void*>(&NgxD3DShutdownDevice<12, ID3D12Device>)}};
    xess = {{"xessVKInit", reinterpret_cast<void*>(&XessInit)}, {"xessVKExecute", reinterpret_cast<void*>(&XessExecute)}, {"xessD3D12Execute", reinterpret_cast<void*>(&XessD3D12Execute)}};
    ffx_loader = {{"ffxCreateContext", reinterpret_cast<void*>(&FfxCreate)}, {"ffxConfigure", reinterpret_cast<void*>(&FfxConfigure)}, {"ffxDispatch", reinterpret_cast<void*>(&FfxDispatch)}};
    ffx_d3d12 = {{"ffxDispatch", reinterpret_cast<void*>(&FfxD3D12Dispatch)}};
@@ -656,12 +740,14 @@ int main()
    }
    Check(is_ruled(), "the mirrors' setting says why it can't be changed on Vulkan");
    Check(!detours.contains(xess.at("xessVKInit")), "XeSS: Luma's own library isn't hooked");
+   Compatibility::OnModuleLoaded(L"_nvngx.dll", &ngx);
    Compatibility::OnModuleLoaded(L"libxess.dll", &xess);
    Compatibility::OnModuleLoaded(L"amd_fidelityfx_loader_vk.dll", &ffx_loader);
    Compatibility::OnModuleLoaded(L"amd_fidelityfx_loader_dx12.dll", &ffx_d3d12);
    Compatibility::OnModuleLoaded(L"amd_fidelityfx_upscaler_vk.dll", &ffx_provider);
    Compatibility::OnModuleLoaded(L"sl.interposer.dll", &streamline);
    TestNgx();
+   TestNgxShutdown();
    TestNgxSession(false);
    TestXess();
    TestFfx();
