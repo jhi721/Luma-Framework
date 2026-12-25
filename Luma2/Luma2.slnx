@@ -20,6 +20,9 @@
   </Folder>
   <Folder Name="/Games/">
     <Project Path="Source/Games/Arkham Engine/Arkham Engine.vcxproj" Id="6759e461-5ed5-49cb-9676-72157f81db41" />
+    <Project Path="Source/Games/DOOM 2016/DOOM 2016.vcxproj" Id="8b23351f-2865-5151-a77a-3eb8effe1a37">
+      <Build Solution="*|Win32" Project="false" />
+    </Project>
     <Project Path="Source/Games/Final Fantasy VII Remake/Final Fantasy VII Remake.vcxproj" Id="f382787c-51ca-4eb8-80b1-f627ce17fe08">
       <Build Solution="*|Win32" Project="false" />
     </Project>

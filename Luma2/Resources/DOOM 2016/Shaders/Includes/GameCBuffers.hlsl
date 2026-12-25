@@ -1,0 +1,26 @@
+#ifndef LUMA_GAME_CB_STRUCTS
+#define LUMA_GAME_CB_STRUCTS
+
+namespace CB {
+// Shared with Main.cpp. Exposure, ColorGradingIntensity, BloomIntensity and VignetteIntensity act on the vanilla output too, Contrast and
+// Saturation in HDR only.
+struct LumaGameSettings
+{
+   float HDRTonemap; // 0/1. 0 = the vanilla clamped output, on HDR displays too.
+   float Exposure; // 1 = vanilla. Multiplies the scene before the grade.
+   float Contrast; // 1 = vanilla. Power of BT.709 relative luminance around mid gray, before the display map.
+   float Saturation; // 1 = vanilla. Scale of the linear RGB residual from BT.709 relative luminance, before the display map.
+   float ColorGradingIntensity; // 1 = vanilla, 0 = neutral. The colorcorrection* saturation, gamma and scales, not the tone curve.
+   float BloomIntensity; // 1 = vanilla, 0 = none.
+   float VignetteIntensity; // 1 = vanilla, 0 = none.
+   float Dithering; // 0/1. Replaces the vanilla dither while HDRTonemap is on.
+   float HideGameplayUI; // 0/1. Not saved.
+};
+
+struct LumaGameData
+{
+   float Dummy; // hlsl doesn't support empty structs
+};
+} // namespace CB
+
+#endif // LUMA_GAME_CB_STRUCTS
