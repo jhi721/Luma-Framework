@@ -54,6 +54,7 @@ inline constexpr uint64_t TRANSPARENCY = "sr_transparency"_h;
 namespace Fg {
 inline constexpr uint64_t HUDLESS = "fg_hudless"_h;
 inline constexpr uint64_t UI = "fg_ui"_h;
+inline constexpr uint64_t COMPOSED_HUDLESS = "fg_composed_hudless"_h; // Luma's, Vulkan only: HUDLESS as the swapchain shows it
 } // namespace Fg
 
 // What an entry is now (FindResource): this frame's tag, or else Luma's own texture for it. Null without either.
@@ -171,6 +172,8 @@ bool ReadBoundCBuffer(ID3D12GraphicsCommandList* command_list, ShaderStage stage
 } // namespace Resources
 } // namespace Luma
 
+#include "Resources/Vulkan/VulkanResources.hpp"
+
 namespace Luma {
 namespace Resources {
 namespace Upgrade {
@@ -223,6 +226,8 @@ struct Lut
    // 1D: the width; 2D: the height (width is size squared); 3D: every side. UINT32_MAX: no LUT.
    uint32_t size = UINT32_MAX;
    LutDimensions dimensions = LutDimensions::_2D;
+
+   bool operator==(const Lut&) const = default;
 };
 
 // A texture matching `filter` (width, height, depth or layers, samples; 0 ignores one) and
@@ -232,6 +237,8 @@ struct CustomDimensions
    Math::uint4 filter = {};
    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
    Math::uint4 size = {};
+
+   bool operator==(const CustomDimensions&) const = default;
 };
 
 enum class Method : uint8_t
@@ -255,6 +262,9 @@ struct Rules
    std::vector<DXGI_FORMAT> formats;
    // Depth textures of these get 32 bit depth (keeping a stencil)
    std::vector<DXGI_FORMAT> depth_formats;
+   // Vulkan: textures that can have sRGB views beside the others are upgraded too. All their views then give what is stored: a draw the game makes
+   // with an sRGB view needs a shader of the mod's that converts. DXVK gives every 8 bit render target of D3D9 both, whether the game uses them or not.
+   bool srgb_views = false;
    // For 2D textures (LUTs and cubes apart)
    SizeFilters size_filters = SizeFilters::SwapchainResolution | SizeFilters::SwapchainAspectRatio;
    std::vector<float> custom_aspect_ratios = {16.f / 9.f};
@@ -265,9 +275,12 @@ struct Rules
    std::vector<CustomDimensions> custom_dimensions;
    // Veto a direct upgrade at creation. May run concurrently for in-place and mirror candidates.
    bool (*filter_upgrade_resource)(const TextureInfo& original, bool has_initial_data) = nullptr;
+
+   bool operator==(const Rules&) const = default;
 };
 
-// The game's textures Luma upgrades, once, in Init
+// The game's textures Luma upgrades, in Init. On Vulkan they can change later, from any thread: the images that exist follow at the next presents.
+// What the first ones ask for has to be there then, the hooks and the device are made for it.
 void SetRules(const Rules& rules);
 } // namespace Upgrade
 } // namespace Resources
@@ -352,6 +365,7 @@ struct Options
    uint32_t d3d12_space = 100; // 0 falls back to space 0 at D3D11's slots
    bool static_samplers = false; // Opt-in: alters every extended root signature
    bool track_cbuffers = false; // D3D12: track upload-heap cbuffers and descriptors for Resources::Database::ReadBoundCBuffer
+   bool read_buffers = false; // Vulkan: the game's buffers can be copied for Resources::CBufferReadback, those in video memory included
    bool track_compute = false; // D3D12: replay root arguments after Draw compute passes
    // D3D12: in space `game_space`. The mod sets them on the list for its own draws, at Shaders::Database::D3D12::GetGameParameter's index.
    std::vector<GameRootParameter> game_root_parameters;
@@ -369,6 +383,8 @@ struct Options
    bool upgrade = false;
    bool upgrade_comparison = true;
    bool force_upgrade_linear = false;
+   // Vulkan: the game's filtering stays, and only its anisotropic samplers without a LOD bias of their own get the offset, while there is one
+   bool bias_only = false;
 };
 
 void SetLodBias(Device device, std::optional<float> offset);

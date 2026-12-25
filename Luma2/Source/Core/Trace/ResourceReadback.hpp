@@ -24,31 +24,38 @@ enum class ViewKind : uint8_t
    Depth,
    Stencil,
    Swapchain, // The back buffer at present, before Luma's overlay
+   Registered, // A texture of Luma's at present, by its name (Vulkan)
    ConstantBuffer, // Of a game shader's call
 };
 
 struct View
 {
    ViewKind kind = ViewKind::RenderTarget;
-   uint32_t slot = 0;
+   uint32_t slot = 0; // Of the swapchain: its place in a present with several (Vulkan)
    uint32_t mip = 0;
+   uint32_t space = 0; // D3D12's register space, Vulkan's descriptor set
 };
 
 struct Target
 {
-   // All read at the same call. The swapchain is read alone.
+   // All read at the same call. The swapchain and Luma's textures are read alone, at present.
    std::vector<View> views;
    // The call: the n-th call of the shader at `stage` in the frame (Track's instance), unused for the swapchain
    uint32_t hash = 0;
    ShaderStage stage = ShaderStage::Pixel;
    uint32_t instance = 0;
    // Instead of a game shader's call: the n-th (`instance`) run in the frame of Luma's pass of this name (its pixel shader's, as the
-   // trace lists it). D3D12 fullscreen passes: their render targets and their pixel shader's resources, Luma textures included.
+   // trace lists it). D3D12 fullscreen passes: their render targets and their pixel shader's resources, Luma textures included. Vulkan: the
+   // targets, sources and outputs given to the pass.
    std::string luma_pass;
+   std::string registered; // The texture's name, for ViewKind::Registered
    // What the copies of the views can add up to: one past it is refused, the smaller ones after it aren't
    uint64_t max_bytes = UINT64_MAX;
    // A mirrored view: read the game's resource instead of Luma's mirror of it
    bool original = false;
+   uint64_t request = 0; // Which Read it is of, set by it
+
+   bool IsPresent() const { return views.front().kind == ViewKind::Swapchain || views.front().kind == ViewKind::Registered; }
 };
 
 // One mip of a texture, every array or depth slice, as rows of `row_pitch` bytes ordered [slice][z][row] (the .bin layout)
@@ -102,8 +109,10 @@ uint64_t GetRequest();
 bool CountCall();
 // Any thread: the API part copied the views at the call, the results come with a later present
 void MarkCopied();
-// Any thread: the armed readback's results, a view each, or why there are none
-void Finish(std::expected<std::vector<Result>, std::string> results);
+// Any thread: the call copied for `request` can't be used, the next frame's is copied
+void Retry(uint64_t request);
+// Any thread: the results of the Read `request`, a view each, or why there are none. Ignored once it's over: the armed one may be the next.
+void Finish(uint64_t request, std::expected<std::vector<Result>, std::string> results);
 // Presenting thread, after the API part read its copies: a pass not reached in a few frames is reported missing
 void CompletePending();
 

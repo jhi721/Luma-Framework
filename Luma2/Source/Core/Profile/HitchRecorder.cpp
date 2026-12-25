@@ -503,7 +503,7 @@ constexpr std::array SHADER_COMPILER_MODULES = {std::string_view("nvgpucomp64.dl
    std::string_view("dxcompiler.dll"), std::string_view("d3dcompiler_47.dll"), std::string_view("d3dcompiler_43.dll")};
 constexpr std::array GPU_DRIVER_MODULES = {std::string_view("nvwgf2umx.dll"), std::string_view("nvwgf2um.dll"), std::string_view("amdxx64.dll"),
    std::string_view("atidxx64.dll"), std::string_view("igd12umd64.dll"), std::string_view("igd10iumd64.dll"), std::string_view("d3d12core.dll"),
-   std::string_view("d3d11.dll")};
+   std::string_view("d3d11.dll"), std::string_view("nvoglv64.dll"), std::string_view("amdvlk64.dll"), std::string_view("igvk64.dll")};
 constexpr std::array UPSCALER_MODULES = {std::string_view("nvngx_dlss.dll"), std::string_view("_nvngx.dll"), std::string_view("nvngx_dlssg.dll"),
    std::string_view("libxess.dll"), std::string_view("libxess_dx11.dll"), std::string_view("amd_fidelityfx_dx12.dll"),
    std::string_view("amd_fidelityfx_upscaler_dx12.dll"), std::string_view("amd_fidelityfx_framegeneration_dx12.dll")};

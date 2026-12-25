@@ -138,7 +138,7 @@ bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* depth, ID3D11U
    context->CSSetConstantBuffers(0, 1, state->constants.GetAddressOf());
    ID3D11SamplerState* samplers[] = {state->point.Get(), state->linear.Get()};
    context->CSSetSamplers(0, 2, samplers);
-   const auto dispatch = [&](Pass pass, ID3D11ShaderResourceView* input, ID3D11UnorderedAccessView* dest, UINT x, UINT y) {
+   const auto dispatch = [&](Pass pass, ID3D11ShaderResourceView* input, ID3D11UnorderedAccessView* dest) {
       ID3D11ShaderResourceView* inputs[] = {input, pass == Main ? normals : nullptr, pass == Main ? state->lut.Get() : nullptr};
       ID3D11UnorderedAccessView* outputs[] = {dest, nullptr, nullptr, nullptr, nullptr};
       if (pass == Prefilter)
@@ -147,19 +147,20 @@ bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* depth, ID3D11U
       context->CSSetShaderResources(0, 3, inputs);
       context->CSSetUnorderedAccessViews(0, 5, outputs, nullptr);
       context->CSSetShader(shaders[pass].Get(), nullptr, 0);
-      context->Dispatch((p.width + x - 1) / x, (p.height + y - 1) / y, 1);
+      const auto groups = Groups(p, pass);
+      context->Dispatch(groups[0], groups[1], groups[2]);
       ID3D11UnorderedAccessView* empty[5] = {};
       context->CSSetUnorderedAccessViews(0, 5, empty, nullptr);
    };
-   dispatch(Prefilter, depth, nullptr, 16, 16);
-   dispatch(Main, scratch.depth.Get(), ao[0].uav.Get(), 8, 8);
+   dispatch(Prefilter, depth, nullptr);
+   dispatch(Main, scratch.depth.Get(), ao[0].uav.Get());
    unsigned current = 0;
    for (unsigned i = 1; i < p.denoise_passes; ++i)
    {
-      dispatch(Denoise, ao[current].srv.Get(), ao[current ^ 1].uav.Get(), 16, 8);
+      dispatch(Denoise, ao[current].srv.Get(), ao[current ^ 1].uav.Get());
       current ^= 1;
    }
-   dispatch(Final, ao[current].srv.Get(), output, p.denoise_passes ? 16 : 8, 8);
+   dispatch(Final, ao[current].srv.Get(), output);
    Luma::Draw::D3D11::Restore(context, stack);
    context->CSSetShader(previous.Get(), instances, count);
    for (UINT i = 0; i < count; ++i)

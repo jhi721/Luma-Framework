@@ -10,6 +10,7 @@ struct Setting;
 struct Placement;
 
 namespace Storage {
+// Settings with Visibility::Development are only read and written by Development builds. Others leave what the file has for them.
 // A missing file is fine, values of the wrong type are skipped
 bool Load(const std::filesystem::path& path);
 // Applies this setting's value from the loaded document, including keys registered after startup.

@@ -2,6 +2,7 @@
 
 #if DEVELOPMENT
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cstring>
@@ -16,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include "Game/GameRegistry.hpp"
 #include "Shaders/ShaderDatabase.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "Trace/CbufferTracker.hpp"
@@ -38,6 +40,7 @@ struct ReadResource
    std::optional<uint32_t> instance;
    std::string view;
    uint32_t slot = 0;
+   std::optional<uint32_t> space;
    std::string path;
    std::string dimension;
    uint32_t width = 0;
@@ -137,15 +140,21 @@ struct CallTarget
    std::string luma_pass;
 };
 
+// What the readbacks find a Luma pass by, empty for another call: its name on Vulkan, else its primary shader's
+std::string_view GetLumaPassName(const Trace::Capture::Event& event)
+{
+   const Trace::Capture::Shader* primary = Trace::Capture::GetPrimaryShader(event);
+   if (event.type != Trace::Capture::EventType::LumaPass || !primary || primary->luma_shader.empty())
+      return {};
+   return Game::Registry::HasSupportedApi({Api::Vulkan}) ? event.name : primary->luma_shader;
+}
+
 // How many runs of the Luma pass `name` came before `index` in the frame
 uint32_t GetLumaPassInstance(const Trace::Capture::Frame& frame, size_t index, std::string_view name)
 {
    uint32_t instance = 0;
    for (size_t i = 0; i < index && i < frame.events.size(); i++)
-   {
-      const Trace::Capture::Shader* primary = Trace::Capture::GetPrimaryShader(frame.events[i]);
-      instance += frame.events[i].type == Trace::Capture::EventType::LumaPass && primary && primary->luma_shader == name;
-   }
+      instance += GetLumaPassName(frame.events[i]) == name;
    return instance;
 }
 
@@ -159,12 +168,14 @@ std::expected<CallTarget, std::string> ResolveCall(const Request& request)
          return std::unexpected(std::format("trace index {} is out of range (captured {}), run luma_trace_capture first", index, frame ? frame->events.size() : 0));
       const Trace::Capture::Event& event = frame->events[index];
       const Trace::Capture::Shader* primary = Trace::Capture::GetPrimaryShader(event);
-      if (event.type == Trace::Capture::EventType::LumaPass && primary && !primary->luma_shader.empty())
-         return CallTarget{.stage = primary->stage, .instance = GetLumaPassInstance(*frame, index, primary->luma_shader), .frame = frame, .index = index, .luma_pass = primary->luma_shader};
+      if (const std::string_view pass = GetLumaPassName(event); !pass.empty())
+         return CallTarget{.stage = primary->stage, .instance = GetLumaPassInstance(*frame, index, pass), .frame = frame, .index = index, .luma_pass = std::string(pass)};
       if (!primary || !primary->luma_shader.empty() || !primary->hash)
          return std::unexpected(std::format("trace index {} is not a call of a game shader Luma knows, nor a Luma fullscreen pass (super resolution "
                                             "isn't read back by index)",
             index));
+      if (!Shaders::Database::Find(primary->hash))
+         return std::unexpected(std::format("trace index {} runs shaders Luma only lists (ray tracing), its views can't be read", index));
       return CallTarget{primary->hash, primary->stage, Trace::Capture::GetInstance(*frame, index, primary->stage, primary->hash), frame, index};
    }
    if (const std::optional<uint32_t> hash = GetHash(request))
@@ -271,7 +282,7 @@ struct NamedView
    Trace::Readback::View view;
 };
 
-// "srv:0,rtv:0,depth,cb:0"
+// "srv:0,rtv:0,depth,cb:0", "srv:3@1" for slot 3 of space 1
 std::expected<std::vector<NamedView>, std::string> ParsePassReads(const Request& request)
 {
    std::vector<NamedView> reads;
@@ -280,13 +291,19 @@ std::expected<std::vector<NamedView>, std::string> ParsePassReads(const Request&
    {
       const std::string_view name(part.begin(), part.end());
       const std::string_view kind_name = name.substr(0, name.find(':'));
-      const std::string_view slot_text = kind_name.size() < name.size() ? name.substr(kind_name.size() + 1) : "0";
+      const std::string_view place = kind_name.size() < name.size() ? name.substr(kind_name.size() + 1) : "0";
+      const std::string_view slot_text = place.substr(0, place.find('@'));
+      const std::string_view space_text = slot_text.size() < place.size() ? place.substr(slot_text.size() + 1) : "0";
       const std::optional<Trace::Readback::ViewKind> kind = Trace::Readback::ParseViewKind(kind_name);
       uint32_t slot = 0;
-      const auto [end, error] = std::from_chars(slot_text.data(), slot_text.data() + slot_text.size(), slot);
-      if (!kind || *kind == Trace::Readback::ViewKind::Swapchain || error != std::errc() || end != slot_text.data() + slot_text.size())
-         return std::unexpected(std::format("'{}' isn't a read: pass rtv:<slot>, srv:<slot>, uav:<slot>, cb:<slot>, depth or stencil", name));
-      reads.push_back({std::string(name), {.kind = *kind, .slot = slot}});
+      uint32_t space = 0;
+      const auto parse = [](std::string_view text, uint32_t& value) {
+         const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+         return error == std::errc() && end == text.data() + text.size();
+      };
+      if (!kind || *kind == Trace::Readback::ViewKind::Swapchain || *kind == Trace::Readback::ViewKind::Registered || !parse(slot_text, slot) || !parse(space_text, space))
+         return std::unexpected(std::format("'{}' isn't a read: pass rtv:<slot>, srv:<slot>, uav:<slot>, cb:<slot>, depth or stencil, and @<space> after a slot", name));
+      reads.push_back({std::string(name), {.kind = *kind, .slot = slot, .space = space}});
    }
    if (reads.empty() || reads.size() > MAX_PASS_READS)
       return std::unexpected(std::format("'reads' needs 1 to {} reads", MAX_PASS_READS));
@@ -298,12 +315,16 @@ namespace Tools {
 std::string ReadResource(const Request& request)
 {
    Replies::ReadResource reply;
-   reply.ignored_args = GetIgnoredArgs(request, {"index", "hash", "instance", "view", "slot", "mip", "original", "replaced", "out_dir"});
+   reply.ignored_args = GetIgnoredArgs(request, {"index", "hash", "instance", "view", "slot", "space", "mip", "original", "replaced", "out_dir"});
    const auto view_argument = request.args.find("view");
    const std::string view_name = view_argument != request.args.end() ? view_argument->second : "rtv";
-   const std::optional<Trace::Readback::ViewKind> view = Trace::Readback::ParseViewKind(view_name);
+   constexpr std::string_view REGISTERED = "registered:";
+   const bool registered = view_name.starts_with(REGISTERED);
+   const std::optional<Trace::Readback::ViewKind> view = registered ? Trace::Readback::ViewKind::Registered : Trace::Readback::ParseViewKind(view_name);
    if (!view || *view == Trace::Readback::ViewKind::ConstantBuffer)
-      return Error("'view' must be rtv, srv, uav, depth, stencil, or swapchain (ui and registered:<name> are not implemented yet)");
+      return Error("'view' must be rtv, srv, uav, depth, stencil, swapchain or registered:<name> (ui isn't implemented yet)");
+   if (registered && !Game::Registry::HasSupportedApi({Api::Vulkan}))
+      return Error("registered:<name> is only implemented for Vulkan games: read the texture at a pass that uses it");
    std::filesystem::path directory = GetReadbackRoot();
    if (const auto out_dir = request.args.find("out_dir"); out_dir != request.args.end())
    {
@@ -311,10 +332,19 @@ std::string ReadResource(const Request& request)
       if (!IsInReadbackRoot(directory))
          return Error(std::format("'out_dir' must be {} or a folder inside it", Utils::Strings::ToUtf8(GetReadbackRoot())));
    }
-   const uint32_t slot = GetNumber(request, "slot", 0, 0, 127);
-   Trace::Readback::Target target = {.views = {{.kind = *view, .slot = slot, .mip = GetNumber(request, "mip", 0, 0, 15)}}, .original = GetBool(request, "original")};
-   std::string stem = "swapchain";
-   if (*view != Trace::Readback::ViewKind::Swapchain)
+   const uint32_t slot = GetNumber(request, "slot", 0, 0, UINT16_MAX);
+   const uint32_t space = GetNumber(request, "space", 0, 0, UINT32_MAX);
+   Trace::Readback::Target target = {.views = {{.kind = *view, .slot = slot, .mip = GetNumber(request, "mip", 0, 0, 15), .space = space}}, .original = GetBool(request, "original")};
+   std::string stem = slot == 0 ? "swapchain" : std::format("swapchain{}", slot);
+   if (*view == Trace::Readback::ViewKind::Swapchain && slot != 0 && !Game::Registry::HasSupportedApi({Api::Vulkan}))
+      return Error("'slot' of the swapchain is its place in a Vulkan present with several: this game's have one");
+   if (registered)
+   {
+      target.registered = view_name.substr(REGISTERED.size());
+      stem = target.registered;
+      std::ranges::replace_if(stem, [](char character) { return !std::isalnum(static_cast<unsigned char>(character)) && character != '.' && character != '-'; }, '_');
+   }
+   if (!target.IsPresent())
    {
       const std::expected<CallTarget, std::string> call = ResolveCall(request);
       if (!call)
@@ -330,6 +360,11 @@ std::string ReadResource(const Request& request)
       reply.stage = std::string(GetStageName(call->stage));
       reply.instance = call->instance;
       stem = std::format("{}_{}{}", GetStem(*call), view_name, slot);
+      if (space != 0)
+      {
+         stem += std::format("_space{}", space);
+         reply.space = space;
+      }
    }
    std::expected<std::vector<Trace::Readback::Result>, std::string> results = Trace::Readback::Read(std::move(target), GetDeadline(request), &IsClientGone);
    if (!results)
@@ -345,6 +380,8 @@ std::string ReadResource(const Request& request)
    WriteTextureFields(reply, std::move(*path), *result.texture);
    if (*view == Trace::Readback::ViewKind::Swapchain)
       reply.note = "Read at present, before Luma's overlay";
+   else if (registered)
+      reply.note = "Read at present: what the last frames wrote to it";
    return Utils::Json::Write(reply);
 }
 
@@ -383,7 +420,7 @@ std::string ReadPass(const Request& request)
       if (result.texture)
       {
          std::expected<std::string, std::string> path =
-            WriteTexture(GetReadbackRoot(), std::format("{}_{}{}", GetStem(*call), Trace::Readback::GetName(read.view.kind), read.view.slot), *result.texture);
+            WriteTexture(GetReadbackRoot(), std::format("{}_{}{}{}", GetStem(*call), Trace::Readback::GetName(read.view.kind), read.view.slot, read.view.space ? std::format("_space{}", read.view.space) : std::string()), *result.texture);
          if (path)
             WriteTextureFields(entry, std::move(*path), *result.texture);
          else
@@ -417,9 +454,9 @@ std::string ReadCbuffer(const Request& request)
    const std::expected<CallTarget, std::string> call = ResolveCall(request);
    if (!call)
       return Error(call.error());
-   const uint32_t slot = GetNumber(request, "slot", UINT32_MAX, 0, 13);
-   if (slot == UINT32_MAX)
-      return Error("'slot' is the constant buffer register, 0 to 13");
+   if (!request.args.contains("slot"))
+      return Error("pass 'slot', the constant buffer's register (Vulkan: its binding)");
+   const uint32_t slot = GetNumber(request, "slot", 0, 0, UINT16_MAX);
    const uint32_t space = GetNumber(request, "space", 0, 0, UINT32_MAX);
    const uint32_t frames = GetNumber(request, "frames", 1, 1, 600);
    reply.stage = std::string(GetStageName(call->stage));
@@ -460,8 +497,8 @@ std::string ReadCbuffer(const Request& request)
    }
    const std::optional<Trace::Track::Target> previous = Trace::Track::GetTarget();
    Trace::Track::SetTarget(std::move(target));
-   // Frames without the call are misses: a few in a row and it's reported missing
-   constexpr uint64_t MAX_MISSED_FRAMES = 3;
+   // Frames without the call are misses: a few in a row and it's reported missing. More than a Vulkan copy takes to be done.
+   constexpr uint64_t MAX_MISSED_FRAMES = 8;
    const auto deadline = GetDeadline(request);
    std::vector<Trace::Track::Reading> readings;
    uint64_t last_reading = 0;

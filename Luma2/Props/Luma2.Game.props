@@ -18,6 +18,8 @@
     <!-- Command-line properties are immutable. Normalize into a private property. -->
     <_LumaDgDir>$([MSBuild]::EnsureTrailingSlash('$(LumaDgVoodooDir)'))</_LumaDgDir>
     <_LumaDgEnabled Condition="'$(Platform)'=='Win32' and '$(UseLumaDgVoodoo)'=='true'">true</_LumaDgEnabled>
+    <!-- Shader replacement in Vulkan games: ships a DXC that writes SPIR-V, the Windows SDK's can't. There is none for 32 bit: the SR bridge's helper compiles then. -->
+    <UseLumaSpirv Condition="'$(UseLumaSpirv)'==''">false</UseLumaSpirv>
     <UseLumaNGX Condition="'$(Platform)'=='Win32' or '$(UseLumaNGX)'==''">false</UseLumaNGX>
     <UseLumaFSR Condition="'$(Platform)'=='Win32' or '$(UseLumaFSR)'==''">false</UseLumaFSR>
     <UseLumaFSR4 Condition="'$(Platform)'=='Win32' or '$(UseLumaFSR4)'==''">false</UseLumaFSR4>
@@ -25,13 +27,15 @@
     <UseLumaXeSSFG Condition="'$(Platform)'=='Win32' or '$(UseLumaXeSSFG)'==''">false</UseLumaXeSSFG>
     <UseLumaStreamline Condition="'$(Platform)'=='Win32' or '$(UseLumaStreamline)'==''">false</UseLumaStreamline>
     <UseLumaFSRFG Condition="'$(Platform)'=='Win32' or '$(UseLumaFSRFG)'==''">false</UseLumaFSRFG>
-    <UseLumaD3D12Interop Condition="'$(UseLumaD3D12Interop)'=='' and ('$(UseLumaFSR4)'=='true' or '$(UseLumaXeSS)'=='true' or '$(UseLumaXeSSFG)'=='true' or '$(UseLumaStreamline)'=='true' or '$(UseLumaFSRFG)'=='true')">true</UseLumaD3D12Interop>
+    <!-- Not for a Vulkan game's module: the SDKs' Vulkan parts need no D3D12 device -->
+    <UseLumaD3D12Interop Condition="'$(UseLumaD3D12Interop)'=='' and '$(LumaDllName)'!='vulkan-1' and ('$(UseLumaFSR4)'=='true' or '$(UseLumaXeSS)'=='true' or '$(UseLumaXeSSFG)'=='true' or '$(UseLumaStreamline)'=='true' or '$(UseLumaFSRFG)'=='true')">true</UseLumaD3D12Interop>
     <UseLumaD3D12Interop Condition="'$(Platform)'=='Win32' or '$(UseLumaD3D12Interop)'==''">false</UseLumaD3D12Interop>
   </PropertyGroup>
 
   <!-- The bridge ships the helper's SDKs without linking them into the proxy. -->
   <PropertyGroup>
     <_LumaBridge Condition="'$(Platform)'=='Win32' and '$(UseLumaSRBridge)'=='true'">true</_LumaBridge>
+    <_LumaHelper Condition="'$(_LumaBridge)'=='true' or ('$(Platform)'=='Win32' and '$(UseLumaSpirv)'=='true')">true</_LumaHelper>
     <_LumaShipNGX Condition="'$(UseLumaNGX)'=='true' or '$(_LumaBridge)'=='true'">true</_LumaShipNGX>
     <_LumaShipFSR4 Condition="'$(UseLumaFSR4)'=='true' or '$(_LumaBridge)'=='true'">true</_LumaShipFSR4>
     <_LumaShipXeSS Condition="'$(UseLumaXeSS)'=='true' or '$(_LumaBridge)'=='true'">true</_LumaShipXeSS>
@@ -68,8 +72,15 @@
   </PropertyGroup>
 
   <!-- DXP (DirectXShaderPatcher), for shader patching recipes: 1.0's vcpkg port (Source/External/vcpkg-ports/dxp), through the game
-       project's vcpkg.json and vcpkg-configuration.json -->
-  <PropertyGroup Condition="'$(UseLumaDXP)'=='true'">
+       project's vcpkg.json and vcpkg-configuration.json. Or, with LumaDxpDir, a DXP SDK built from its source: the folder with its
+       "x64" and "x86" -->
+  <PropertyGroup Condition="'$(UseLumaDXP)'=='true' and '$(LumaDxpDir)'!=''">
+    <VcpkgEnabled>false</VcpkgEnabled>
+    <_LumaDxpSdk>$([MSBuild]::EnsureTrailingSlash('$(LumaDxpDir)'))x64\</_LumaDxpSdk>
+    <_LumaDxpSdk Condition="'$(Platform)'=='Win32'">$([MSBuild]::EnsureTrailingSlash('$(LumaDxpDir)'))x86\</_LumaDxpSdk>
+    <ExternalIncludePath>$(_LumaDxpSdk)include;$(ExternalIncludePath)</ExternalIncludePath>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(UseLumaDXP)'=='true' and '$(LumaDxpDir)'==''">
     <VcpkgEnabled>true</VcpkgEnabled>
     <VcpkgEnableManifest>true</VcpkgEnableManifest>
     <VcpkgManifestRoot>$(MSBuildProjectDirectory)</VcpkgManifestRoot>
@@ -115,6 +126,10 @@
     <ClCompile Condition="'$(UseLumaD3D12Interop)'=='true'">
       <PreprocessorDefinitions>LUMA_USE_D3D12_INTEROP=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
+    <Link Condition="'$(_LumaDxpSdk)'!=''">
+      <AdditionalLibraryDirectories Condition="'$(UseDebugLibraries)'=='true'">$(_LumaDxpSdk)Debug\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories Condition="'$(UseDebugLibraries)'!='true'">$(_LumaDxpSdk)Release\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+    </Link>
     <Link Condition="'$(UseLumaDXP)'=='true'">
       <AdditionalDependencies>dxpatcher.lib;Ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
@@ -132,11 +147,14 @@
   </ItemDefinitionGroup>
 
   <ItemGroup>
-    <LumaXeSSRuntime Include="$(LumaXeSSRoot)bin\libxess.dll;$(LumaXeSSRoot)bin\libxess_dx11.dll" Condition="'$(_LumaShipXeSS)'=='true'" />
+    <LumaXeSSRuntime Include="$(LumaXeSSRoot)bin\libxess.dll" Condition="'$(_LumaShipXeSS)'=='true'" />
+    <LumaXeSSRuntime Include="$(LumaXeSSRoot)bin\libxess_dx11.dll" Condition="'$(_LumaShipXeSS)'=='true' and ('$(LumaDllName)'!='vulkan-1' or '$(_LumaBridge)'=='true')" />
     <LumaXeSSRuntime Include="$(LumaXeSSRoot)bin\libxess_fg.dll;$(LumaXeSSRoot)bin\libxell.dll" Condition="'$(UseLumaXeSSFG)'=='true'" />
     <LumaXeSSNotices Include="$(LumaXeSSRoot)LICENSE.txt;$(LumaXeSSRoot)third-party-programs.txt" Condition="'@(LumaXeSSRuntime)'!=''" />
     <LumaStreamlineRuntime Include="$(LumaStreamlineRoot)bin\x64\sl.interposer.dll;$(LumaStreamlineRoot)bin\x64\sl.common.dll;$(LumaStreamlineRoot)bin\x64\sl.dlss_g.dll;$(LumaStreamlineRoot)bin\x64\sl.reflex.dll;$(LumaStreamlineRoot)bin\x64\sl.pcl.dll;$(LumaStreamlineRoot)bin\x64\nvngx_dlssg.dll;$(LumaStreamlineRoot)bin\x64\reflex.license.txt;$(LumaStreamlineRoot)license.txt;$(LumaStreamlineRoot)3rd-party-licenses.md" Condition="'$(UseLumaStreamline)'=='true'" />
-    <LumaFSRFGRuntime Include="$(LumaFSRFGRoot)Kits\FidelityFX\signedbin\amd_fidelityfx_loader_dx12.dll;$(LumaFSRFGRoot)Kits\FidelityFX\signedbin\amd_fidelityfx_framegeneration_dx12.dll;$(LumaFSRFGRoot)LICENSE.md;$(LumaFSRFGRoot)3rdpartynotice.md" Condition="'$(UseLumaFSRFG)'=='true' or '$(UseLumaFGBridge)'=='true'" />
+    <LumaFSRFGRuntime Include="$(LumaFSRFGRoot)LICENSE.md;$(LumaFSRFGRoot)3rdpartynotice.md" Condition="'$(UseLumaFSRFG)'=='true' or '$(UseLumaFGBridge)'=='true'" />
+    <LumaFSRFGRuntime Include="$(LumaFSRFGRoot)Kits\FidelityFX\signedbin\*_dx12.dll" Condition="('$(UseLumaFSRFG)'=='true' or '$(UseLumaFGBridge)'=='true') and '$(LumaDllName)'!='vulkan-1'" />
+    <LumaFSRFGRuntime Include="$(LumaFSRFGRoot)Kits\FidelityFX\signedbin\*_vk.dll" Condition="'$(UseLumaFSRFG)'=='true' and '$(LumaDllName)'=='vulkan-1'" />
     <!-- The helper runs DLSS-G without Streamline -->
     <LumaStreamlineRuntime Include="$(Luma2ExternalDir)Streamline\bin\x64\nvngx_dlssg.dll" Condition="'$(UseLumaFGBridge)'=='true'" />
   </ItemGroup>
@@ -150,7 +168,7 @@
     <LumaPackagePath Condition="'$(LumaPackagePath)'==''">$(OutDir)Luma-$(ProjectName.Replace(' ', '_'))$(_LumaPackageSuffix).zip</LumaPackagePath>
   </PropertyGroup>
 
-  <Target Name="LumaBuildSRBridgeHelper" Condition="'$(_LumaBridge)'=='true'">
+  <Target Name="LumaBuildSRBridgeHelper" Condition="'$(_LumaHelper)'=='true'">
     <MSBuild Projects="$(Luma2SourceDir)Tools\SRBridgeHelper\SRBridgeHelper.vcxproj" Targets="Build;GetTargetPath"
              Properties="Configuration=$(Configuration);Platform=x64;LumaGameDir="
              RemoveProperties="OutDir;IntDir;TargetName;UseLumaSRBridge;CurrentSolutionConfigurationContents">
@@ -186,17 +204,25 @@
       <_LumaDxcDir Condition="'$(_LumaDxcDir)'=='' and Exists('$(_LumaSdkDxcDir)dxcompiler.dll') and Exists('$(_LumaSdkDxcDir)dxil.dll')">$(_LumaSdkDxcDir)</_LumaDxcDir>
       <_LumaDxcDir Condition="'$(_LumaDxcDir)'==''">$(WindowsSdkDir)bin\$(TargetPlatformVersion)\$(PlatformTarget)\</_LumaDxcDir>
       <_LumaHasDxc Condition="'$(Platform)'=='x64' and Exists('$(_LumaDxcDir)dxcompiler.dll') and Exists('$(_LumaDxcDir)dxil.dll')">true</_LumaHasDxc>
+      <!-- LumaSpirvDxcDir, or the Vulkan SDK's -->
+      <_LumaSpirvDxcDir Condition="'$(LumaSpirvDxcDir)'!=''">$([MSBuild]::EnsureTrailingSlash('$(LumaSpirvDxcDir)'))</_LumaSpirvDxcDir>
+      <LumaSpirvDxcNotices Condition="'$(LumaSpirvDxcNotices)'==''">$(Luma2ExternalDir)DXC-Notices\LICENSE.TXT;$(Luma2ExternalDir)DXC-Notices\ThirdPartyNotices.txt;$(Luma2ExternalDir)DXC-Notices\SPIRV-Tools-LICENSE.txt;$(Luma2ExternalDir)DXC-Notices\SPIRV-Headers-LICENSE.txt</LumaSpirvDxcNotices>
+      <_LumaSpirvDxcDir Condition="'$(_LumaSpirvDxcDir)'=='' and '$(VULKAN_SDK)'!=''">$([MSBuild]::EnsureTrailingSlash('$(VULKAN_SDK)'))Bin\</_LumaSpirvDxcDir>
+      <_LumaHasSpirvDxc Condition="'$(UseLumaSpirv)'=='true' and '$(_LumaSpirvDxcDir)'!='' and Exists('$(_LumaSpirvDxcDir)dxcompiler.dll')">true</_LumaHasSpirvDxc>
       <_LumaHasNgx Condition="'$(_LumaShipNGX)'=='true' and Exists('$(LumaNGXRuntimePath)')">true</_LumaHasNgx>
     </PropertyGroup>
     <ItemGroup>
       <_LumaRuntime Include="$(LumaNGXRuntimePath)" Condition="'$(_LumaHasNgx)'=='true'"><DirectoryInInstall>Luma\Bin\DLSS\</DirectoryInInstall></_LumaRuntime>
-      <_LumaRuntime Include="$(LumaFSRRoot)bin\*.dll" Condition="'$(_LumaShipFSR4)'=='true'"><DirectoryInInstall>Luma\Bin\FidelityFXSR\</DirectoryInInstall></_LumaRuntime>
+      <_LumaRuntime Include="$(LumaFSRRoot)bin\*_dx12.dll" Condition="'$(_LumaShipFSR4)'=='true' and ('$(LumaDllName)'!='vulkan-1' or '$(_LumaBridge)'=='true')"><DirectoryInInstall>Luma\Bin\FidelityFXSR\</DirectoryInInstall></_LumaRuntime>
+      <_LumaRuntime Include="$(LumaFSRRoot)bin\*_vk.dll" Condition="'$(_LumaShipFSR4)'=='true' and '$(Platform)'=='x64' and '$(LumaDllName)'=='vulkan-1'"><DirectoryInInstall>Luma\Bin\FidelityFXSR\</DirectoryInInstall></_LumaRuntime>
       <_LumaRuntime Include="@(LumaXeSSRuntime)"><DirectoryInInstall>Luma\Bin\XeSS\</DirectoryInInstall></_LumaRuntime>
       <_LumaRuntime Include="@(LumaStreamlineRuntime)"><DirectoryInInstall>Luma\Bin\Streamline\</DirectoryInInstall></_LumaRuntime>
       <_LumaRuntime Include="@(LumaFSRFGRuntime)"><DirectoryInInstall>Luma\Bin\FidelityFXFG\</DirectoryInInstall></_LumaRuntime>
       <_LumaRuntime Include="$(Luma2ExternalDir)FXC\d3dcompiler_47.dll" Condition="'$(Platform)'=='x64'"><DirectoryInInstall>Luma\Bin\</DirectoryInInstall></_LumaRuntime>
       <_LumaRuntime Include="$(Luma2ExternalDir)FXC\d3dcompiler_47_x32.dll" Condition="'$(Platform)'=='Win32'"><DirectoryInInstall>Luma\Bin\</DirectoryInInstall></_LumaRuntime>
       <_LumaRuntime Include="$(_LumaDxcDir)dxcompiler.dll;$(_LumaDxcDir)dxil.dll" Condition="'$(_LumaHasDxc)'=='true'"><DirectoryInInstall>Luma\Bin\DXC\</DirectoryInInstall></_LumaRuntime>
+      <_LumaRuntime Include="$(_LumaSpirvDxcDir)dxcompiler.dll" Condition="'$(_LumaHasSpirvDxc)'=='true'"><DirectoryInInstall>Luma\Bin\DXC-SPIRV\</DirectoryInInstall></_LumaRuntime>
+      <_LumaRuntime Include="$(LumaSpirvDxcNotices)" Condition="'$(_LumaHasSpirvDxc)'=='true'"><DirectoryInInstall>Luma\Licenses\DXC-SPIRV\</DirectoryInInstall></_LumaRuntime>
       <_LumaRuntime Include="@(LumaXeSSNotices)"><DirectoryInInstall>Luma\Licenses\XeSS\</DirectoryInInstall></_LumaRuntime>
       <_LumaRuntime Include="$(LumaFSRRoot)bin\FidelityFX_LICENSE.md" Condition="'$(_LumaShipFSR4)'=='true'"><DirectoryInInstall>Luma\Licenses\</DirectoryInInstall></_LumaRuntime>
       <_LumaRuntime Include="$(Luma2ExternalDir)Streamline\NVIDIA-RTX-SDK-LICENSE.txt" Condition="'$(_LumaHasNgx)'=='true' or '$(UseLumaStreamline)'=='true'"><DirectoryInInstall>Luma\Licenses\</DirectoryInInstall></_LumaRuntime>
@@ -207,6 +233,7 @@
   </Target>
 
   <Target Name="LumaCopySrRuntimes" AfterTargets="Build" DependsOnTargets="LumaCollectRuntimeFiles" Condition="Exists('$(TargetDir)')">
+    <Warning Condition="'$(UseLumaSpirv)'=='true' and '$(_LumaHasSpirvDxc)'!='true'" Text="No DXC with SPIR-V was found, so Vulkan shaders can't be replaced: install the Vulkan SDK (VULKAN_SDK) or set LumaSpirvDxcDir." />
     <Copy SourceFiles="@(_LumaRuntime)" DestinationFiles="@(_LumaRuntime->'$(TargetDir)%(DirectoryInInstall)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
   </Target>
 
@@ -221,9 +248,10 @@
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(_LumaInstallDir)" SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(_LumaRuntime)" DestinationFiles="@(_LumaRuntime->'$(_LumaInstallDir)%(DirectoryInInstall)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
     <ItemGroup Condition="'$(_LumaIncludeResources)'=='true'">
-      <_LumaGlobalResource Include="$(Luma2Root)Resources\Global\**\*" Exclude="$(Luma2Root)Resources\Global\Recipes\SM5\**\*;$(Luma2Root)Resources\Global\Recipes\SM6\**\*;$(Luma2Root)Resources\Global\dgVoodoo.conf;$(Luma2Root)Resources\Global\**\.gitkeep;$(Luma2Root)Resources\Global\Shaders\**\*.cso;$(Luma2Root)Resources\Global\Shaders\Cache\**\*;$(Luma2Root)Resources\Global\Shaders\Dump\**\*" />
+      <_LumaGlobalResource Include="$(Luma2Root)Resources\Global\**\*" Exclude="$(Luma2Root)Resources\Global\Recipes\SM5\**\*;$(Luma2Root)Resources\Global\Recipes\SM6\**\*;$(Luma2Root)Resources\Global\Recipes\SPIRV\**\*;$(Luma2Root)Resources\Global\dgVoodoo.conf;$(Luma2Root)Resources\Global\**\.gitkeep;$(Luma2Root)Resources\Global\Shaders\**\*.cso;$(Luma2Root)Resources\Global\Shaders\Cache\**\*;$(Luma2Root)Resources\Global\Shaders\Dump\**\*" />
       <_LumaGlobalRecipe Include="$(Luma2Root)Resources\Global\Recipes\SM5\**\*.recipe.yml" Condition="'$(UseLumaDXP)'=='true'" Model="SM5" />
       <_LumaGlobalRecipe Include="$(Luma2Root)Resources\Global\Recipes\SM6\**\*.recipe.yml" Condition="'$(UseLumaDXP)'=='true'" Model="SM6" />
+      <_LumaGlobalRecipe Include="$(Luma2Root)Resources\Global\Recipes\SPIRV\**\*.recipe.yml" Condition="'$(UseLumaDXP)'=='true'" Model="SPIRV" />
       <_LumaGameResource Include="$(Luma2Root)Resources\$(ProjectName)\**\*" Exclude="$(Luma2Root)Resources\$(ProjectName)\dgVoodoo.conf;$(Luma2Root)Resources\$(ProjectName)\**\.gitkeep;$(Luma2Root)Resources\$(ProjectName)\Shaders\**\*.cso;$(Luma2Root)Resources\$(ProjectName)\Shaders\Cache\**\*;$(Luma2Root)Resources\$(ProjectName)\Shaders\Dump\**\*" />
     </ItemGroup>
     <!-- Copy game resources second so they override global resources at the same relative path. -->
@@ -247,9 +275,11 @@
     </Exec>
     <Error Condition="'$(_LumaDgEnabled)'=='true' and '$(_LumaDgDll)'!='' and '$(_LumaDgProductVersion)'!='$(LumaDgVoodooVersion)'"
            Text="dgVoodoo2 ProductVersion mismatch for $(_LumaDgDll). Expected $(LumaDgVoodooVersion), found '$(_LumaDgProductVersion)'." />
+    <Error Condition="'$(_LumaDxpSdk)'!=''" Text="Package with the released DXP, without LumaDxpDir." />
     <Error Condition="!Exists('$(TargetPath)')" Text="Build $(ProjectName) before packaging it." />
     <Error Condition="'$(_LumaShipNGX)'=='true' and !Exists('$(LumaNGXRoot)bin\rel\nvngx_dlss.dll')" Text="The release DLSS runtime is missing." />
     <Error Condition="'$(_LumaHasDxc)'=='true' and '$(_LumaDxcDir)'!='$(_LumaSdkDxcDir)' and '$(LumaDxcNotices)'==''" Text="Use the Windows SDK DXC redistributables or supply the license and notices for your DXC distribution through LumaDxcNotices." />
+    <Error Condition="'$(UseLumaSpirv)'=='true' and '$(_LumaHasSpirvDxc)'!='true'" Text="No DXC with SPIR-V to package: install the Vulkan SDK (VULKAN_SDK) or set LumaSpirvDxcDir." />
     <PropertyGroup>
       <_LumaInstallDir>$(IntDir)Package-$([System.Guid]::NewGuid())\</_LumaInstallDir>
       <_LumaIncludeResources>true</_LumaIncludeResources>

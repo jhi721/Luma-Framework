@@ -2,12 +2,14 @@
 
 #include <optional>
 #include <string_view>
+#include <variant>
 
 #include <dxgi.h>
 
 #include "Common/Device.hpp"
 #include "Effects/LowLatency/LowLatency.hpp"
-#include "Effects/LowLatency/PresentPacer.hpp"
+
+struct ID3D12CommandQueue;
 
 namespace Luma {
 namespace Effects {
@@ -49,8 +51,8 @@ void ReleaseDeviceObjects(Device device);
 void OnSwapchainDestroyed(const IDXGISwapChain* swapchain);
 
 // Around the game's present, on the outside of all of Luma's work and frame generation's. Only for a device's first swapchain, so there's
-// one sleep per frame.
-void BeginPresent(IDXGISwapChain* swapchain, const PresentQueue& queue, Device device);
+// one sleep per frame. Vulkan's are in Vulkan/VulkanLowLatency.hpp.
+void BeginPresent(IDXGISwapChain* swapchain, const std::variant<ID3D11Device*, ID3D12CommandQueue*>& queue, Device device);
 void FinishPresent(IDXGISwapChain* swapchain, Device device);
 } // namespace LowLatency
 } // namespace Effects

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include <d3d11_4.h>
@@ -77,9 +78,13 @@ void Release(ID3D11Device* device);
 
 bool Init(Context& context, ID3D11Device* device, IDXGIAdapter* adapter = nullptr);
 bool WaitForIdle(Context& context);
+// Whether the GPU is done with the work up to `fence_value`, without a wait. False on a lost device.
+bool HasPassed(const Context& context, UINT64 fence_value);
 void Deinit(Context& context);
 
 bool UpdateSharedTextureFrom(Context& context, SharedTexture& texture, ID3D11Resource* source, bool is_depth = false, bool unordered_access = false);
+// The slots' textures go, their D3D12 sides once the GPU is done with them. The next copy into a slot makes its texture again.
+void ReleaseTextures(Context& context, std::span<const TextureSlot> slots);
 // Prepares and copies an SR input slot (Color through Transparency). Depth is converted to R32_FLOAT, preserving context bindings.
 bool CopyInput(Context& context, TextureSlot slot, ID3D11DeviceContext* device_context, ID3D11Resource* source);
 

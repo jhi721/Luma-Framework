@@ -101,7 +101,7 @@ struct ListState
 };
 
 Upgrade::TextureInfo Describe(const D3D12_RESOURCE_DESC& desc, bool gpu_only);
-Upgrade::FrameState GetFrameState(ID3D12Device* device);
+using Upgrade::GetFrameState;
 void QueueChainMirror(ID3D12Device* device, ID3D12Resource* resource, const Upgrade::TextureInfo& original_info, const Upgrade::TextureInfo& mirror_info,
    Chains::Origin origin);
 

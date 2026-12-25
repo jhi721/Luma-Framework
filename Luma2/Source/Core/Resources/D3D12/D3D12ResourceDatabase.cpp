@@ -28,6 +28,7 @@
 #include "Resources/D3D12/D3D12ResourceAllocator.hpp"
 #include "Resources/LumaCBuffers.hpp"
 #include "Resources/ResourceMirrors.hpp"
+#include "Resources/ResourcePool.hpp"
 #include "Resources/ResourceTagPolicy.hpp"
 #include "Resources/TextureLoader.hpp"
 #include "Shaders/D3D12/D3D12Database.hpp"
@@ -1228,6 +1229,7 @@ void ClearFrameTags(ID3D12Device* device)
       slot.tagged.Reset();
       slot.policy.ClearFrame();
    }
+   Allocator::D3D12::ReleaseIdle(device, Pool::GetOptions().idle_evict_frames);
 }
 
 // ---- Luma bindings and table views ----

@@ -1,4 +1,5 @@
-// HDR-weighted MSAA resolve drawn by "Draw::D3D11::ResolveMSAA" in place of a game's ResolveSubresource of an fp16 MSAA target.
+// HDR-weighted MSAA resolve drawn by "Draw::D3D11::ResolveMSAA" in place of a game's ResolveSubresource of an fp16 MSAA target, and by
+// "Draw::Vulkan::ResolveMSAA" in place of its vkCmdResolveImage.
 //
 // The hardware resolve is a plain average of samples whose values go above 1 before the tonemap or display map: a sample at 16 next
 // to one at 0 averages to 8, which still maps to white, so bright silhouettes look un-antialiased. Each sample is weighted by
@@ -23,6 +24,8 @@
 // MSAA_RESOLVE_GAMMA (a float; undefined = the samples as they are): the samples are gamma encoded with this power and are resolved in
 // linear light, then encoded back. An average of encoded samples is darker than the coverage it stands for, which leaves edges between
 // dark and bright looking coarser than the sample count (Resident Evil 4's scene has next to nothing above 1 for the weights to act on).
+// MSAA_RESOLVE_DEPTH (Vulkan only), t0 is a depth, resolved into the target's, and none of the others apply: 1: its first sample,
+// 2: the smallest one, 3: the largest one. An average would be a depth that exists on neither side of an edge.
 
 #include "Includes/Core/Math.hlsl"
 
@@ -35,6 +38,31 @@
 #ifndef MSAA_RESOLVE_ALPHA_MIN
 #define MSAA_RESOLVE_ALPHA_MIN 0
 #endif
+#ifndef MSAA_RESOLVE_DEPTH
+#define MSAA_RESOLVE_DEPTH 0
+#endif
+
+#if MSAA_RESOLVE_DEPTH
+Texture2DMS<float> depthMS : register(t0);
+
+float main(float4 pos : SV_Position) : SV_Depth
+{
+   float depth = depthMS.Load(int2(pos.xy), 0);
+#if MSAA_RESOLVE_DEPTH > 1
+   uint width, height, sampleCount;
+   depthMS.GetDimensions(width, height, sampleCount);
+   for (uint i = 1; i < sampleCount; i++)
+   {
+#if MSAA_RESOLVE_DEPTH == 2
+      depth = min(depth, depthMS.Load(int2(pos.xy), i));
+#else
+      depth = max(depth, depthMS.Load(int2(pos.xy), i));
+#endif
+   }
+#endif
+   return depth;
+}
+#else
 
 Texture2DMS<float4> sceneMS : register(t0);
 #if MSAA_RESOLVE_EXPOSURE == 1
@@ -127,3 +155,4 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 #endif
    return float4(resolvedColor, MSAA_RESOLVE_ALPHA_MIN ? alpha : (alpha / finiteCount));
 }
+#endif

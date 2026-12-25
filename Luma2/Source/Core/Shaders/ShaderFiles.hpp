@@ -15,7 +15,9 @@ namespace Shaders {
 namespace Files {
 enum class Kind : uint8_t
 {
-   // "Name_0x12345678.ps_5_0.hlsl": replaces the game shaders of its hashes
+   // "Name_0x12345678.ps_5_0.hlsl": replaces the game shaders of its hashes. A shader DXVK translated is named by DXVK's key instead
+   // (ShaderDxvkKey.hpp), one per DXVK generation: "Name_fs.<32 digits>_FS_<40 digits>.ps_5_0.hlsl". It has D3D's registers and semantics
+   // (ShaderDxvkBindings.hpp), while one named by the hash of the SPIR-V has the bindings of that SPIR-V.
    Replacement,
    // "Luma_Name.ps_5_0.hlsl" (or any file under Core/): Luma's own shaders, the programs found by name or registered with AddCustom
    Custom,
@@ -23,8 +25,8 @@ enum class Kind : uint8_t
 
 struct Hash
 {
-   uint32_t value = 0;
-   // Compiling for this hash defines "_<text>", with the 8 characters after "0x" as written
+   uint32_t value = 0; // DxvkKey::GetHash of a DXVK key
+   // Compiling for this hash defines "_<text>", with the 8 characters after "0x" as written, or the key with its '.' as '_'
    std::string text;
 
    friend bool operator==(const Hash&, const Hash&) = default;
@@ -47,6 +49,7 @@ struct File
    Kind kind = Kind::Replacement;
    std::string name; // Without ".hlsl": "Luma_Copy_PS.ps_5_0", "Output_HDR_0x########.ps_5_0"
    std::string target; // Replacements: "ps_5_0", from the name
+   std::string label; // Replacements: the name before the first hash, "Output_HDR"
    std::vector<Hash> hashes; // Replacements
    std::vector<Declaration> declarations; // Custom: none for a file without programs (an include, a sample)
 };

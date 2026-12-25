@@ -330,7 +330,8 @@ bool CreateSwapChainFrameGen(IDXGIFactory* factory, IUnknown* creator, const DXG
 bool CreateSwapChainForHwndFrameGen(IDXGIFactory2* factory, IUnknown* creator, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1* desc,
    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen_desc, IDXGIOutput* output, IDXGISwapChain1** out_swapchain)
 {
-   if (!Effects::FG::IsSelected())
+   // A Vulkan driver's own swapchain is generated for above it (Effects::FG::Vulkan)
+   if (!Effects::FG::IsSelected() || Display::Swapchain::Vulkan::IsCreatingSwapchain())
       return false;
    Hooks::Scope::Guard scope;
    ComPtr<ID3D12CommandQueue> queue;
@@ -736,7 +737,7 @@ void PrePresent(IDXGISwapChain* swapchain, UINT sync_interval, UINT& flags, bool
 #if DEVELOPMENT
    // What ran since the event passed through untraced: one entry stands for it
    if (present_work_done && Trace::Capture::IsCapturing())
-      Trace::Capture::Add({.type = Trace::Capture::EventType::ThirdPartyWork, .name = "ReShade and add-on work at the last present (effects, overlay, present handlers)"});
+      Trace::Capture::Add({.type = Trace::Capture::EventType::ThirdPartyWork, .name = std::string(Trace::Capture::PRESENT_WORK_NAME)});
    // Finish the captured frame after on_present, Display Composition, and ThirdPartyWork so they appear at the end of the trace
    if (Trace::Capture::IsCapturing())
    {

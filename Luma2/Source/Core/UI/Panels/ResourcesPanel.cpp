@@ -3,12 +3,17 @@
 #if DEVELOPMENT
 #include <algorithm>
 #include <array>
+#include <map>
 #include <format>
+#include <memory>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <imgui.h>
 
+#include "Game/GameRegistry.hpp"
 #include "Resources/ResourceChains.hpp"
 #include "Resources/ResourceDatabase.hpp"
 #include "Resources/ResourceMirrors.hpp"
@@ -17,12 +22,16 @@
 #include "Resources/ResourceScaling.hpp"
 #include "Resources/ResourceUpgrades.hpp"
 #include "Resources/SamplerMirrors.hpp"
+#include "Resources/Vulkan/VulkanResourceDatabase.hpp"
+#include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
+#include "Resources/Vulkan/VulkanUpgrades.hpp"
 #include "Trace/DebugDraw.hpp"
 #include "Trace/FrameCapture.hpp"
 #include "UI/Icons.hpp"
 #include "UI/Style.hpp"
 #include "UI/UI.hpp"
 #include "Utils/Format.hpp"
+#include "Utils/Vulkan/VulkanFormat.hpp"
 
 namespace Luma {
 namespace UI {
@@ -65,14 +74,25 @@ std::string FormatBytes(uint64_t bytes)
    return bytes >= (1ull << 20) ? std::format("{:.1f} MB", double(bytes) / double(1ull << 20)) : std::format("{:.1f} KB", double(bytes) / 1024.0);
 }
 
+// Of the images that didn't follow a change of the settings
+std::map<std::string, uint32_t> GetReasons()
+{
+   std::map<std::string, uint32_t> reasons;
+   for (const Resources::Upgrade::Vulkan::Live::Info& info : Resources::Upgrade::Vulkan::Live::GetInfos())
+   {
+      if (!info.reason.empty())
+         reasons[info.reason]++;
+   }
+   return reasons;
+}
+
 void DrawMirrors()
 {
    const Resources::Mirrors::Stats stats = Resources::Mirrors::GetStats();
    const Resources::Chains::Stats chains = Resources::Chains::GetStats();
    const Resources::Scaling::Stats scaling = Resources::Scaling::GetStats();
-   const bool in_place = Resources::Upgrade::GetRules().method == Resources::Upgrade::Method::InPlace;
-   const std::array<PropertyRow, 7> rows = {{
-      {"Rules", Resources::Upgrade::IsNeeded() ? std::format("{} formats, {}", Resources::Upgrade::GetRules().formats.size(), in_place ? "in place" : "mirrors") : std::string("none"),
+   std::vector<PropertyRow> rows = {
+      {"Rules", Resources::Upgrade::IsNeeded() ? std::format("{} formats, {}", Resources::Upgrade::GetRules().formats.size(), Resources::Mirrors::UsesInPlace() ? "in place" : "mirrors") : std::string("none"),
          Resources::Upgrade::IsNeeded() ? Tone::Info : Tone::Warning},
       {"In place", std::format("{} ({} resized, saved {})", stats.in_place, stats.in_place_resized, FormatBytes(stats.in_place_saved_bytes))},
       {"Mirrors", std::format("{} ({} scaled, {} pooled)", stats.mirrors, scaling.scaled_mirrors, scaling.pool_size)},
@@ -80,7 +100,20 @@ void DrawMirrors()
       {"Mirror memory", FormatBytes(stats.bytes)},
       {"Chains", std::format("{} ({} seeds, {} direct, {} indirect, {} pending)", Resources::Chains::GetModeName(chains.mode), chains.seeds, chains.direct_propagations, chains.indirect_propagations, chains.deferred_queued)},
       {"Scaling", std::format("{} ({}, {} invalidations, {} vp, {} blits)", Resources::Scaling::GetModeName(scaling.mode), scaling.active ? "active" : "idle", scaling.invalidations, scaling.viewport_rescales, scaling.scaled_blits)},
-   }};
+   };
+   if (Game::Registry::HasSupportedApi({Api::Vulkan}))
+   {
+      const Resources::Upgrade::Vulkan::Stats vulkan = Resources::Upgrade::Vulkan::GetStats();
+      const bool lost = vulkan.unhandled_copies != 0 || vulkan.skipped_secondaries != 0;
+      rows.push_back({"Vulkan", std::format("{} refused, {} pass formats, {} shader outputs, {} copies converted, {} skipped, {} command buffers skipped ({} again)", vulkan.refused_images, vulkan.passes, vulkan.shader_outputs, vulkan.converted_copies, vulkan.unhandled_copies, vulkan.skipped_secondaries, vulkan.stale_secondaries),
+         lost ? Tone::Warning : Tone::Info});
+      if (const Resources::Upgrade::Vulkan::Live::Stats live = Resources::Upgrade::Vulkan::Live::GetStats(); live.switches != 0 || live.behind != 0)
+         rows.push_back({"Switched live", std::format("{} images made again ({}), {} waiting", live.switched, FormatBytes(live.bytes), live.behind), live.behind != 0 ? Tone::Warning : Tone::Info});
+      for (const auto& [reason, count] : GetReasons())
+         rows.push_back({"Keep theirs", std::format("{} images: {}", count, reason), Tone::Warning});
+      if (vulkan.waiting_images != 0)
+         rows.push_back({"Waiting to be scaled", std::format("{} images get their new size when the game makes them again: change its resolution, or restart it", vulkan.waiting_images), Tone::Warning});
+   }
    Widgets::PropertyGrid("MirrorTotals", rows);
 
    std::vector<Resources::Mirrors::Info> infos = Resources::Mirrors::GetInfos();
@@ -136,14 +169,24 @@ void DrawMirrors()
 
 void DrawDatabase()
 {
-   constexpr std::array<TableColumn, 4> COLUMNS = {{{"Name", 0.f}, {"Kind", 96.f}, {"Owner", 64.f}, {"File", 0.f}}};
+   constexpr std::array<TableColumn, 5> COLUMNS = {{{"Name", 0.f}, {"Kind", 96.f}, {"Owner", 64.f}, {"File", 0.f}, {"Now (Vulkan)", 0.f}}};
    std::vector<TableRow> table;
+   std::unordered_map<std::string_view, std::string> textures;
+   for (const std::shared_ptr<Hooks::Vulkan::DeviceDispatch>& device : Hooks::Vulkan::GetDevices())
+   {
+      for (const Resources::Database::Vulkan::ManagedTexture& texture : Resources::Database::Vulkan::GetTextures(*device))
+      {
+         const VkExtent3D& extent = texture.image.extent;
+         textures[texture.name] = std::format("{}x{}x{} {}{}", extent.width, extent.height, extent.depth,
+            Utils::Format::GetName(Utils::Format::Vulkan::ToDXGI(texture.image.format)), texture.reference ? " (the game's)" : (texture.tagged ? " (tagged)" : ""));
+      }
+   }
    for (uint32_t index = 0; index < Resources::Database::GetCount(); index++)
    {
       const Resources::Database::Entry& entry = Resources::Database::Get(index);
       constexpr std::array<std::string_view, 3> KINDS = {"shader", "cbuffer", "texture"};
       const size_t kind = std::min<size_t>(size_t(entry.kind), KINDS.size() - 1);
-      table.push_back({{entry.name}, {std::string(KINDS[kind]), Tone::Info}, {entry.owner == Resources::Database::Owner::Core ? "Core" : "Game"}, {entry.file}});
+      table.push_back({{entry.name}, {std::string(KINDS[kind]), Tone::Info}, {entry.owner == Resources::Database::Owner::Core ? "Core" : "Game"}, {entry.file}, {textures[entry.name]}});
    }
    const float table_height = Widgets::GetFlexHeight(ImGui::GetTextLineHeightWithSpacing() * 6.f);
    Widgets::DataTable("Database", COLUMNS, table, table_height);

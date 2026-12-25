@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 #include <Windows.h>
 #ifndef VK_NO_PROTOTYPES
@@ -20,13 +21,33 @@ namespace Vulkan {
 void PostCreateDevice(VkDevice device, VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch* instance_dispatch);
 void OnDeviceDestroyed(VkDevice device);
 
-void PostCreateSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, const Display::Swapchain::Vulkan::SwapchainInfo& info, bool resize);
+// What Luma's graphics work needs of its images, and Game::Events::on_create_swapchain, which may change `info`. `families` lives as long as `info`.
+// Returns whether the mod wants the game's exclusive fullscreen replaced.
+bool PreCreateSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainCreateInfoKHR& info, std::vector<uint32_t>& families);
+// `game` is what the game asked for
+void PostCreateSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, const Display::Swapchain::Vulkan::SwapchainInfo& info, const VkSwapchainCreateInfoKHR& game);
 void OnDestroySwapchain(VkSwapchainKHR swapchain);
 
-// Runs per-frame Core work, Game::Events::on_present, and minimal Vulkan overlay.
-// Returns a replacement wait semaphore if the overlay submitted work to `queue`, else VK_NULL_HANDLE.
-VkSemaphore PrePresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue queue, VkSwapchainKHR swapchain, uint32_t image_index,
-   uint32_t wait_semaphore_count, const VkSemaphore* wait_semaphores);
+// Runs per-frame Core work, Game::Events::on_present, and draws Luma's composition and overlay on every swapchain of the present.
+// Returns the semaphore the present has to wait for instead of its own if work was submitted, else VK_NULL_HANDLE.
+VkSemaphore PrePresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue queue, const VkPresentInfoKHR& present);
+
+// Around the present that comes out below ReShade's layer, inside the one PrePresent was for: the overlay and the end of Luma's present work, which
+// PrePresent left for it. `present` is what the next layer gets. Nothing for another present.
+class PresentBelowReShade
+{
+public:
+   PresentBelowReShade(VkQueue queue, VkPresentInfoKHR& present);
+   PresentBelowReShade(const PresentBelowReShade&) = delete;
+   PresentBelowReShade& operator=(const PresentBelowReShade&) = delete;
+
+private:
+   VkSemaphore semaphore = VK_NULL_HANDLE;
+   VkPresentIdKHR ids = {};
+};
+
+// Game::Events::on_post_present, for a present that succeeded
+void PostPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, const VkPresentInfoKHR& present, VkResult result);
 } // namespace Vulkan
 } // namespace Handlers
 } // namespace Luma

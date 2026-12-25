@@ -1,0 +1,33 @@
+# A shader patch (a recipe) for a Vulkan game: as SM5/PS/example.recipe.yml.txt, but for SPIR-V, whose rules describe a calculation instead of
+# a sequence of instructions. A "PS", "VS", "CS" subfolder is the stage it applies to, none means any. It needs the DXP library: set UseLumaDXP
+# to true in the project. Rename this file to "example.recipe.yml" to use it. DXP's docs/spirv_recipe_schema.md has all the operations.
+version: 1
+# Values the steps use. They show in the settings view and can be changed live ([Recipes] in Luma.toml).
+# An `add_resource` step takes its `set` from one named LUMA_SPACE, which Luma sets to its descriptor set. The bindings and names there are those
+# of replaced shaders: Luma's cbuffers (LumaSettings: 13), its textures (112 to 127) and static samplers (32 on).
+env:
+  strength: 1.0
+# What Luma shows for it: its name makes it a setting of the settings view (without one it shows in Development builds only)
+meta:
+  name: Example Patch
+  description: What the patch does, for the user.
+  default_enabled: false
+  visibility: release
+  env:
+    strength:
+      label: Strength
+steps:
+  # Each step is a kind: apply_rule, add_resource, declare_function, check_opcode_count, check_resource_count, check_shader_version.
+  # `required: false` lets a shader the rule doesn't match go on unpatched.
+  - kind: apply_rule
+    name: example_rule
+    required: false
+    rule:
+      # The color that gets into output 0 through a clamp to 0..1
+      match:
+        op: saturate
+        capture: clamped
+        operands: [{ capture: color }]
+        feeds: { output: 0, components: xyz }
+      emit:
+        - { op: FMul, operands: [{ capture: color }, { constant: strength }], replace_captured: clamped }

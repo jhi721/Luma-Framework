@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -93,6 +95,43 @@ struct ScalingInfo
    uint32_t clear_rect_rescales = 0;
    uint32_t scaled_blits = 0;
    uint32_t cross_thread_overlaps = 0;
+   uint32_t waiting = 0; // Vulkan: images the game has to make again (another resolution, a restart) for them to get their new size
+};
+
+// Resources::Upgrade::Vulkan
+struct VulkanUpgradesInfo
+{
+   uint32_t images = 0; // Upgraded, the swapchain's too
+   uint32_t refused_images = 0; // Created as the game asked, the log says why
+   uint32_t pass_formats = 0; // Pipelines are made again for each
+   uint32_t converted_copies = 0;
+   uint32_t unhandled_copies = 0; // Skipped
+   uint32_t skipped_secondaries = 0; // Secondary command buffers recorded for other formats
+   uint32_t stale_secondaries = 0; // Of them, those the game ran again as they were: their draws go on missing
+   uint32_t patched_shaders = 0; // Whose storage images lost their declared format
+   uint32_t shader_outputs = 0; // Kinds of images known as an output of the seeds' shaders, upgraded when the game makes them
+
+   // An image that was made again when the settings changed, or that should have been
+   struct LiveImage
+   {
+      std::string game; // The handle the game has
+      std::string current; // The one its calls get, the trace shows
+      std::string game_format;
+      std::string format;
+      std::array<uint32_t, 2> game_size = {};
+      std::array<uint32_t, 2> size = {};
+      std::string reason; // Why it hasn't followed, empty when it has
+   };
+
+   struct Live
+   {
+      uint32_t switched = 0; // Images made again
+      uint64_t mb = 0; // Theirs, besides the game's own
+      uint32_t behind = 0;
+      uint32_t switches = 0;
+      uint32_t copies = 0; // Of the contents of one image
+      std::vector<LiveImage> images;
+   } live;
 };
 
 // Resources::Mirrors, Samplers, Chains and Scaling
@@ -111,9 +150,11 @@ struct ResourcesInfo
    float lod_bias_offset = 0.f;
    ChainsInfo chains;
    ScalingInfo scaling;
+   std::optional<VulkanUpgradesInfo> vulkan; // Only there
 };
 
-// Swapchain and Display: what the game asked for and what Luma presents, of the swapchain presented last
+// Swapchain and Display: what the game asked for and what Luma presents, of the swapchain presented last. On Vulkan the flip model, borderless,
+// fullscreen and wrapped fields stay false: they are DXGI's.
 struct OutputInfo
 {
    std::string mode; // "Mirror", "InPlace"
@@ -182,7 +223,7 @@ struct ValidationInfo
    uint64_t warnings = 0;
 };
 
-struct D3D12VariantsInfo
+struct PipelineVariantsInfo
 {
    uint32_t tracked = 0; // Game pipelines that can get a variant (their desc copied)
    uint32_t ready = 0;
@@ -238,6 +279,15 @@ struct ResourcePoolInfo
    float worst_drain_ms = 0.f;
 };
 
+struct AllocatedTextureInfo
+{
+   std::string name;
+   std::string api;
+   std::string format;
+   std::array<uint32_t, 3> size = {};
+   uint64_t kb = 0;
+};
+
 // Luma's own textures (Resources::Allocator): kept ones by key, and the pool of temporaries
 struct ResourceAllocatorInfo
 {
@@ -248,6 +298,7 @@ struct ResourceAllocatorInfo
    uint64_t created = 0;
    uint64_t transient_hits = 0;
    uint64_t transient_misses = 0;
+   std::vector<AllocatedTextureInfo> list; // The kept ones, the largest first: the database's and those of the upscalers and passes
 };
 
 struct D3D12Info
@@ -258,7 +309,7 @@ struct D3D12Info
    uint32_t dxil_shaders = 0;
    bool dxc_loaded = false;
    bool dxil_signer_loaded = false;
-   D3D12VariantsInfo variant_pipelines;
+   PipelineVariantsInfo variant_pipelines;
    D3D12LibraryInfo luma_pipeline_library;
    uint32_t extended_root_signatures = 0;
    uint32_t unextended_root_signatures = 0;
@@ -290,6 +341,67 @@ struct D3D12Info
    uint32_t unbounded_array_shaders = 0;
 };
 
+struct LumaTextureInfo
+{
+   std::string name; // luma_read_resource view=registered:<name>
+   std::string format;
+   std::array<uint32_t, 3> size = {};
+   uint32_t mips = 1;
+   uint64_t kb = 0; // 0 for the game's
+   bool tagged = false; // This frame, a copy of the game's image or that image itself (`game`)
+   bool game = false;
+   bool file = false;
+};
+
+// Of the device's adapter, as DXGI has it for this process
+struct VideoMemoryInfo
+{
+   uint64_t dedicated_mb = 0;
+   uint64_t budget_mb = 0;
+   uint64_t current_usage_mb = 0;
+};
+
+// What one of the driver's functions cost the game since the start
+struct TimedCallInfo
+{
+   uint64_t count = 0;
+   uint64_t last_second = 0;
+   double ms = 0.0;
+   double worst_ms = 0.0;
+};
+
+// The game's own images, buffers and memory, in Development builds: what a pool of them could save (Trace/Vulkan/VulkanMemoryStats.hpp)
+struct GameMemoryInfo
+{
+   std::map<std::string, TimedCallInfo> calls;
+   uint64_t frames = 0;
+   uint64_t slow_frames = 0; // With more than 1 ms of them
+   double worst_frame_ms = 0.0;
+   uint64_t allocated_mb = 0; // Since the start
+   uint64_t largest_allocation_kb = 0;
+   uint64_t reusable_allocations = 0;
+   double reusable_ms = 0.0;
+};
+
+struct VulkanInfo
+{
+   std::optional<GameMemoryInfo> game_memory;
+   std::optional<VideoMemoryInfo> video_memory;
+   std::vector<LumaTextureInfo> luma_textures;
+   uint32_t luma_pipelines = 0; // Of its passes
+   PipelineVariantsInfo variant_pipelines; // With replaced shaders
+   uint32_t format_variants = 0; // Pipelines made for the passes with upgraded images
+   uint32_t upgraded_samplers = 0;
+   // The game's descriptor sets bound as copies, as their samplers changed since the game wrote them
+   uint32_t replaced_sets = 0;
+   // Luma's descriptors in the game's descriptor heaps
+   uint32_t heap_tails = 0;
+   uint32_t heaps_without_tail = 0;
+   uint32_t heap_tail_blocks = 0;
+   uint32_t heap_tail_refusals = 0; // The game's shaders run in place of the replaced ones
+   std::string heap_tail_error; // The last one's reason
+};
+
 struct UnimplementedInfo
 {
    uint32_t enhanced_barrier_resources = 0;
@@ -318,6 +430,7 @@ struct FgInfo
    bool deferred_to_native_fg = false;
    bool using_d3d12_proxy = false;
    std::string active_type;
+   std::string unavailable_reason;
    std::string version;
    std::string active_low_latency;
    bool generating = false;
@@ -416,6 +529,7 @@ struct Status
    JobsInfo jobs;
    ValidationInfo validation;
    std::optional<D3D12Info> d3d12; // Once a D3D12 device was created
+   std::optional<VulkanInfo> vulkan; // With a Vulkan device
    UnimplementedInfo unimplemented;
    uint64_t virtual_used_mb = 0;
    uint64_t virtual_total_mb = 0;

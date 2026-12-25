@@ -802,7 +802,7 @@ bool PreUpdateSubresource(ID3D11DeviceContext* context, ID3D11Resource* resource
          .depth_pitch = depth_pitch,
       };
       if (box)
-         access.destination_box = std::array<uint32_t, 6>{box->left, box->top, box->front, box->right, box->bottom, box->back};
+         access.destination_box = std::array<uint64_t, 6>{box->left, box->top, box->front, box->right, box->bottom, box->back};
       Trace::Capture::D3D11::AddWrite(context, "UpdateSubresource", resource, access, Trace::Capture::EventType::CpuWrite);
    }
 #endif

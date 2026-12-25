@@ -22,6 +22,7 @@
 #include "Resources/D3D12/D3D12ResourceAllocator.hpp"
 #include "Resources/D3D12/D3D12ResourceDatabase.hpp"
 #include "Resources/LumaCBuffers.hpp"
+#include "Resources/ResourcePool.hpp"
 #include "Settings/SettingsRegistry.hpp"
 #if DEVELOPMENT
 #include "Trace/D3D12/D3D12Capture.hpp"
@@ -88,7 +89,8 @@ ID3D12Resource* EnsureUavOutput(ID3D12Device* device, ID3D12GraphicsCommandList*
       .width = uint32_t(desc.Width),
       .height = desc.Height,
       .format = desc.Format,
-      .usage = Resources::Allocator::Usage::ShaderRead | Resources::Allocator::Usage::UnorderedAccess};
+      .usage = Resources::Allocator::Usage::ShaderRead | Resources::Allocator::Usage::UnorderedAccess,
+      .invalidation = Resources::Database::Invalidation::Idle};
    if (!Resources::Allocator::D3D12::Acquire(device, UAV_OUTPUT, uav_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
       return nullptr;
    return Resources::Allocator::D3D12::Reference(command_list, device, UAV_OUTPUT);
@@ -145,6 +147,9 @@ void UpdateAtPresent(ID3D12Device* device)
       return;
    EnsureInitialized(*state, device);
    UpdateAtPresent(state->record, device);
+   // A command list that uses what goes here keeps it
+   if (CanReleaseUnselected(state->record))
+      Providers::ReleaseUnselected(state->backends, state->record.active_provider, Resources::Pool::GetOptions().idle_evict_frames, [](auto& provider) { ReleaseResources(provider.state); });
 }
 
 bool Draw(ID3D12GraphicsCommandList* command_list, const DrawOverrides& overrides)

@@ -10,7 +10,9 @@ void Register();
 // Presenting thread, when the output mode or the display changes: SDR output is SDR at 80 nits; HDR uses the
 // Display settings, the peak the display's unless the user set one. `shader_sdr` forces SDR in shaders when an
 // HDR swapchain cannot switch to an SDR swapchain live (InPlace mode or ReShade blocking resize).
-void ApplyOutputMode(bool hdr, const System::Display::Info& display, HWND window = nullptr, bool shader_sdr = false);
+// `restores`: nothing changed, only another swapchain's were applied in between. Both can present each frame: Windows' SDR brightness isn't
+// taken over again, and SDR doesn't end the other's HDR10+ Gaming.
+void ApplyOutputMode(bool hdr, const System::Display::Info& display, HWND window = nullptr, bool shader_sdr = false, bool restores = false);
 // Presenting thread: swapchain is in Native mode (Luma does not manage HDR output or white levels)
 void SetUnmanaged();
 // Presenting thread: re-syncs LumaSettings white levels after UI draw type or settings change

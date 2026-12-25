@@ -15,6 +15,8 @@ struct VideoMemoryInfo
 
 // The first hardware adapter, or the one matching `luid` when non-zero. Any thread outside the loader lock.
 std::optional<VideoMemoryInfo> QueryVideoMemory(uint64_t adapter_luid = 0);
+// The first adapter with the PCI ids
+std::optional<uint64_t> FindAdapterLuid(uint32_t vendor_id, uint32_t device_id);
 } // namespace DXGI
 } // namespace System
 } // namespace Luma

@@ -42,7 +42,7 @@ struct RecipeInfo
    std::filesystem::path path;
    std::string name;
    std::string description;
-   std::string shader_model; // "SM5" or "SM6"
+   std::string shader_model; // "SM5", "SM6" or "SPIRV"
    std::string stage; // Its stage folder, empty for any stage
    std::string key; // Its switch's setting
    Mode mode = Mode::Async;
@@ -105,7 +105,7 @@ struct Status
    uint32_t shaders = 0; // Considered so far
    uint32_t patched = 0;
    uint32_t unmatched = 0;
-   uint32_t failed = 0; // Matched, but unusable (a missing resource, D3D12 bindings) or the recipe failed
+   uint32_t failed = 0; // Matched, but unusable (a missing resource, a binding elsewhere) or the recipe failed
    uint32_t pending = 0; // Created since the last job
    uint32_t broken_recipes = 0; // Didn't parse: their shaders run as the game made them
    uint64_t generation = 0; // Moves with each finished job
@@ -119,6 +119,9 @@ const Options& GetOptions();
 void Register();
 bool IsSupported();
 bool IsNeeded();
+// A callback of the game's or a recipe may patch SPIR-V modules. Without either no Vulkan pipeline is followed for patches. A recipe added while
+// the game runs counts in Development builds only.
+bool PatchesSpirv();
 
 // Any thread, at each of the device's shader creations (Database::Track), once per hash: the sync callback and sync recipes run now, the rest at
 // the next present's job

@@ -8,6 +8,7 @@
 #include <system_error>
 #include <unordered_set>
 
+#include "Shaders/ShaderDxvkKey.hpp"
 #include "Utils/Debug.hpp"
 #include "Utils/Strings.hpp"
 
@@ -55,6 +56,17 @@ std::optional<uint32_t> ParseHash(std::string_view text)
    return value;
 }
 
+// The next "0x" or DXVK key, npos without one
+size_t FindHash(std::string_view name, size_t start)
+{
+   for (size_t i = start; i < name.size(); i++)
+   {
+      if (name.substr(i).starts_with("0x") || ((i == 0 || name[i - 1] == '_') && DxvkKey::Match(name.substr(i)) != 0))
+         return i;
+   }
+   return std::string_view::npos;
+}
+
 bool StartsWithIgnoreCase(std::string_view text, std::string_view prefix)
 {
    return text.size() >= prefix.size() &&
@@ -89,7 +101,8 @@ std::optional<File> Parse(std::string_view path, std::span<const Redirect> decla
    const size_t slash = path.rfind('/');
    std::string_view name = path.substr(slash == std::string_view::npos ? 0 : slash + 1);
    name.remove_suffix(EXTENSION.size());
-   const bool has_hash = name.find("0x") != std::string_view::npos;
+   const size_t first_hash = FindHash(name, 0);
+   const bool has_hash = first_hash != std::string_view::npos;
    const bool is_luma = name.starts_with(LUMA_PREFIX);
    ASSERT_ONCE_MSG(!is_luma || !has_hash, "Luma's own shaders start with \"Luma_\" and have no hash, a replacement doesn't start with it");
 
@@ -112,9 +125,23 @@ std::optional<File> Parse(std::string_view path, std::span<const Redirect> decla
       return std::nullopt;
    ASSERT_ONCE_MSG(dot > 2 + HASH_LENGTH, "A replacement has a name before its hash, to tell it from a dumped shader");
    file.target = std::string(target);
-   const size_t first_hash = name.find("0x");
-   for (size_t position = first_hash; position != std::string_view::npos; position = name.find("0x", position + 1))
+   std::string_view label = name.substr(0, first_hash);
+   if (label.ends_with('_') || label.ends_with('.'))
+      label.remove_suffix(1);
+   file.label = std::string(label);
+   size_t next = 0;
+   for (size_t position = first_hash; position != std::string_view::npos; position = FindHash(name, next))
    {
+      next = position + 1;
+      if (const size_t length = DxvkKey::Match(name.substr(position)))
+      {
+         next = position + length;
+         std::string text(name.substr(position, length));
+         const uint32_t value = DxvkKey::GetHash(text);
+         std::ranges::replace(text, '.', '_');
+         file.hashes.push_back({value, std::move(text)});
+         continue;
+      }
       const std::string_view text = name.substr(position + 2, HASH_LENGTH);
       if (text != REDIRECTED_HASH)
       {
@@ -123,12 +150,9 @@ std::optional<File> Parse(std::string_view path, std::span<const Redirect> decla
          continue;
       }
       // The hashes the game listed for the name before the first hash
-      std::string_view redirected_name = name.substr(0, first_hash);
-      if (redirected_name.ends_with('_'))
-         redirected_name.remove_suffix(1);
       for (const Redirect& redirect : declared)
       {
-         if (redirect.name != redirected_name)
+         if (redirect.name != label)
             continue;
          for (const uint32_t hash : redirect.hashes)
             file.hashes.push_back({hash, std::format("{:08X}", hash)});

@@ -10,6 +10,12 @@ inline constexpr Settings::Id<bool> RESOURCE_POOL = {"Luma.Resources.Pool"};
 // Luma's mirrors of the game's textures swapped in (Resources::Mirrors), Development
 inline constexpr Settings::Id<bool> UPGRADES = {"Luma.Resources.Upgrades"};
 
+// Development builds: formats upgraded besides the game's rules', by their DXGI names
+inline constexpr Settings::Id<std::string> UPGRADE_FORMATS = {"Development.Resources.UpgradeFormats"};
+
+// Development builds: shaders whose render targets are upgraded besides the game's own (Chains::Seed), by hash
+inline constexpr Settings::Id<std::string> UPGRADE_SHADERS = {"Development.Resources.UpgradeShaders"};
+
 // Chain propagation mode for indirect texture upgrades (Resources::Chains), Development
 inline constexpr Settings::Id<int32_t> CHAINS = {"Luma.Resources.Chains"};
 

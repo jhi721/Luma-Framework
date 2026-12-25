@@ -15,7 +15,8 @@ inline constexpr Settings::Id<bool> DUMP_SHADERS = {"Development.Shaders.Dump"};
 
 namespace Patching {
 namespace GlobalRecipes {
-inline constexpr std::string_view REMOVE_OUTPUT_SATURATE = "Global/SM5/PS/remove_output_saturate.recipe.yml";
+// D3D's in SM5, Vulkan's in SPIRV
+inline constexpr std::string_view REMOVE_OUTPUT_SATURATE = "Global/PS/remove_output_saturate.recipe.yml";
 } // namespace GlobalRecipes
 } // namespace Patching
 } // namespace Shaders

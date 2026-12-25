@@ -331,6 +331,11 @@ Found FindView(ID3D11DeviceContext* context, const View& requested, ShaderStage 
 Copy CopyView(ID3D11DeviceContext* context, const Target& target, const View& view, bool compute, uint64_t& bytes_left)
 {
    Copy copy = {.view = view};
+   if (view.space != 0)
+   {
+      copy.error = "D3D11 has no register spaces";
+      return copy;
+   }
    ComPtr<ID3D11Device> device;
    context->GetDevice(&device);
    if (view.kind == ViewKind::ConstantBuffer)
@@ -424,10 +429,10 @@ bool ReadAfterCall(const Game::D3D11::Call& call, Shaders::StageSet stages, bool
    MarkCopied();
    if (call.context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED)
    {
-      Finish(std::unexpected("the call is on a deferred context, which readbacks don't follow yet"));
+      Finish(target->request, std::unexpected("the call is on a deferred context, which readbacks don't follow yet"));
       return true;
    }
-   Pending copied = {.request = GetRequest()};
+   Pending copied = {.request = target->request};
    uint64_t bytes_left = target->max_bytes;
    for (const View& view : target->views)
       copied.copies.push_back(CopyView(call.context, *target, view, call.dispatch != nullptr, bytes_left));
@@ -453,21 +458,21 @@ void ReadBack(IDXGISwapChain* swapchain, ID3D11Device* device)
       ComPtr<ID3D11Texture2D> back_buffer;
       const ComPtr<IUnknown> game_buffer = Display::Swapchain::DXGI::GetGameBuffer(swapchain);
       if (game_buffer ? FAILED(game_buffer.As(&back_buffer)) : FAILED(swapchain->GetBuffer(0, IID_PPV_ARGS(&back_buffer))))
-         return Finish(std::unexpected("the swapchain has no back buffer"));
+         return Finish(target->request, std::unexpected("the swapchain has no back buffer"));
       // What the game drew is in its buffer's mirror while mirrors are swapped in
       if (ID3D11Resource* mirror = Resources::Mirrors::IsSwapping() ? Resources::Mirrors::FindMirror(back_buffer.Get()) : nullptr)
          mirror->QueryInterface(IID_PPV_ARGS(back_buffer.ReleaseAndGetAddressOf()));
       Result result = ReadTexture(context.Get(), back_buffer.Get(), Resources::Mirrors::FindBufferFormat(back_buffer.Get()), target->views.front().mip);
       if (result.texture)
          result.texture->resource = Capture::GetObjectId(back_buffer.Get());
-      return Finish(std::vector{std::move(result)});
+      return Finish(target->request, std::vector{std::move(result)});
    }
    std::optional<Pending> copied;
    {
       std::scoped_lock lock(mutex);
       copied = std::exchange(pending, std::nullopt);
    }
-   if (!copied || copied->request != GetRequest())
+   if (!copied || copied->request != target->request)
       return;
    std::vector<Result> results;
    for (Copy& copy : copied->copies)
@@ -488,7 +493,7 @@ void ReadBack(IDXGISwapChain* swapchain, ID3D11Device* device)
       // A pass's reads can add up to gigabytes
       copy.copied.Reset();
    }
-   Finish(std::move(results));
+   Finish(target->request, std::move(results));
 }
 } // namespace D3D11
 } // namespace Readback

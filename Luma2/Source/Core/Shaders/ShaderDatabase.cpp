@@ -23,9 +23,11 @@
 #include "Shaders/ShaderCache.hpp"
 #include "Shaders/ShaderCompiler.hpp"
 #include "Settings/SettingsRegistry.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "Shaders/ShaderInvariants.hpp"
 #include "Shaders/ShaderPatching.hpp"
 #include "Shaders/ShaderSignatures.hpp"
+#include "Shaders/ShaderSpirv.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "System/JobQueue.hpp"
@@ -102,7 +104,7 @@ void ScanDumped()
       {
          const std::wstring name = it->path().filename().wstring();
          uint32_t hash = 0;
-         if (it->path().extension() == L".cso" && name.starts_with(L"0x") && swscanf_s(name.c_str() + 2, L"%8x", &hash) == 1)
+         if ((it->path().extension() == L".cso" || it->path().extension() == L".spv") && name.starts_with(L"0x") && swscanf_s(name.c_str() + 2, L"%8x", &hash) == 1)
             dumped.insert(hash);
       }
    }
@@ -344,6 +346,36 @@ Reflection Reflect(const Shader& shader)
    Cache::WriteReflection(shader.hash, Utils::Json::Write(CachedReflection{ToList(reflection.constant_buffers), ToList(reflection.samplers), ToList(reflection.shader_resources), ToList(reflection.unordered_access), ToList(reflection.render_targets), reflection.found}));
    return reflection;
 }
+
+// The reflection's slots are descriptor set 0's, as they are register space 0's on D3D; `bindings` has every set
+void ReflectSpirv(Shader& shader, std::optional<Spirv::Module> module)
+{
+   if (!module)
+   {
+      Log::Warning("Shaders: the SPIR-V of 0x{:08X} couldn't be read", shader.hash);
+      return;
+   }
+   const auto set = [](auto& slots, uint32_t slot) {
+      if (slot < slots.size())
+         slots.set(slot);
+   };
+   for (const Container::Binding& binding : module->bindings.bindings)
+   {
+      if (binding.space != 0)
+         continue;
+      switch (binding.type)
+      {
+      case Container::BindingType::ConstantBuffer: set(shader.reflection.constant_buffers, binding.base); break;
+      case Container::BindingType::ShaderResource: set(shader.reflection.shader_resources, binding.base); break;
+      case Container::BindingType::UnorderedAccess: set(shader.reflection.unordered_access, binding.base); break;
+      case Container::BindingType::Sampler: set(shader.reflection.samplers, binding.base); break;
+      }
+   }
+   shader.reflection.render_targets = module->render_targets;
+   shader.reflection.found = true;
+   shader.reflection.constant_buffer_layouts = std::move(module->constant_buffers);
+   shader.bindings = std::move(module->bindings);
+}
 #endif
 } // namespace
 
@@ -366,7 +398,8 @@ std::string_view GetName(uint32_t hash)
       if (std::ranges::contains(entry.hashes, hash))
          return entry.name;
    }
-   return {};
+   const uint32_t key_hash = DxvkBindings::GetKeyHash(hash);
+   return key_hash != 0 ? GetName(key_hash) : std::string_view();
 }
 
 void SetCustomName(uint32_t hash, std::string name)
@@ -389,7 +422,9 @@ std::string GetDisplayName(uint32_t hash)
    if (const std::string_view name = GetName(hash); !name.empty())
       return std::string(name);
    std::lock_guard lock(custom_names_mutex);
-   const auto it = file_names.find(hash);
+   auto it = file_names.find(hash);
+   if (it == file_names.end())
+      it = file_names.find(DxvkBindings::GetKeyHash(hash));
    return it != file_names.end() ? it->second : std::string();
 }
 
@@ -446,10 +481,18 @@ Shader& FindOrAdd(ShaderStage stage, std::span<const uint8_t> bytecode, uint32_t
    auto added = std::make_unique<Shader>();
    added->hash = hash;
    added->stage = stage;
-   added->target = Container::GetTarget(bytecode);
+   const bool is_spirv = Spirv::IsSpirv(bytecode);
+   std::optional<Spirv::Module> module = is_spirv ? Spirv::Reflect(bytecode) : std::nullopt;
+   added->stages = module ? module->stages : StageSet();
+   added->stages.Set(stage);
+   added->target = is_spirv ? Spirv::GetTarget(stage) : Container::GetTarget(bytecode);
    added->size = uint32_t(bytecode.size());
+   DxvkBindings::Track(hash, bytecode);
+   if (const DxvkBindings::Shader* dxvk = DxvkBindings::Find(hash))
+      added->dxvk_key = dxvk->key;
    added->name = GetName(hash);
-   added->draw_callback = Game::Registry::FindDrawCallback(hash) != nullptr || Game::Registry::FindD3D12DrawCallback(hash) != nullptr;
+   added->draw_callback = Game::Registry::FindDrawCallback(hash) != nullptr || Game::Registry::FindD3D12DrawCallback(hash) != nullptr ||
+      Game::Registry::FindVulkanDrawCallback(hash) != nullptr;
 #if DEVELOPMENT || TEST
    added->bytecode.assign(bytecode.begin(), bytecode.end());
 #else
@@ -457,10 +500,18 @@ Shader& FindOrAdd(ShaderStage stage, std::span<const uint8_t> bytecode, uint32_t
       added->bytecode.assign(bytecode.begin(), bytecode.end());
 #endif
 #if DEVELOPMENT
-   added->reflection = Reflect(*added);
-   added->signature = Container::GetSignature(bytecode);
-   added->bindings = Container::GetBindings(bytecode);
-   CheckLumaSpace(*added);
+   if (is_spirv)
+      ReflectSpirv(*added, std::move(module));
+   else
+   {
+      added->reflection = Reflect(*added);
+      added->signature = Container::GetSignature(bytecode);
+      added->bindings = Container::GetBindings(bytecode);
+      CheckLumaSpace(*added);
+   }
+#else
+   if (module)
+      added->bindings = std::move(module->bindings);
 #endif
    return Add(std::move(added));
 }
@@ -478,7 +529,7 @@ Shader& Track(Store* store, ShaderStage stage, std::span<const uint8_t> bytecode
    // Replacements compiled before the game created their original are checked now
    for (const Variants::Variant& variant : Variants::GetVariants(*store, hash))
    {
-      if (!variant.compiled)
+      if (!variant.compiled || variant.hash != hash) // One by DXVK's key is checked with its bindings (Variants::Vulkan::Choose)
          continue;
       Signatures::Check(hash, kept.stage, store->api, kept.signature, variant.compiled->bytecode, variant.file);
       if (const std::string errors = Invariants::CheckVariant(store->api, hash, variant.file, *variant.compiled); !errors.empty())
@@ -536,7 +587,9 @@ std::filesystem::path Dump(const Shader& shader)
    const std::filesystem::path directory = System::Paths::GetShaderDump();
    std::error_code error;
    std::filesystem::create_directories(directory, error);
-   const std::filesystem::path path = directory / std::format(L"0x{:08X}{}{}.cso", shader.hash, shader.target.empty() ? L"" : L".", std::wstring(shader.target.begin(), shader.target.end()));
+   // With DXVK's key, which a replacement file has in its name the same way
+   const std::wstring key = shader.dxvk_key.empty() ? std::wstring() : L"_" + std::wstring(shader.dxvk_key.begin(), shader.dxvk_key.end());
+   const std::filesystem::path path = directory / std::format(L"0x{:08X}{}{}{}.{}", shader.hash, key, shader.target.empty() ? L"" : L".", std::wstring(shader.target.begin(), shader.target.end()), Spirv::IsSpirv(shader.bytecode) ? L"spv" : L"cso");
    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
    stream.write(reinterpret_cast<const char*>(shader.bytecode.data()), std::streamsize(shader.bytecode.size()));
    if (!stream)

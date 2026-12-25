@@ -9,7 +9,7 @@
 namespace Luma {
 namespace Effects {
 namespace LowLatency {
-// The states after Running are final for the device
+// The states after Running are final for the device, Unsupported on Vulkan for the swapchain
 enum class ReflexState : uint8_t
 {
    Inactive,
@@ -103,6 +103,8 @@ public:
    // Luma's frame generation or its D3D12 proxy handled the presents until now: it slept and marked the frames itself, which isn't
    // another owner, and set the driver's mode over Luma's
    void Restart();
+   // The backend has another swapchain: Reflex can work on it when it didn't on the last one, and the other way round. Vulkan only.
+   void Retarget();
    // Another system of Luma's takes over the presents
    void Pause();
 

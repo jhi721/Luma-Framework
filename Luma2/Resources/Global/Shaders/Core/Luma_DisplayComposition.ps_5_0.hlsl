@@ -3,8 +3,13 @@
 #include "Includes/Tonemap/Reinhard.hlsl"
 
 Texture2D<float4> sourceTexture : register(t0);
+// Vulkan has no null textures: only what it binds is declared, and the empty debug ones are 1x1
+#define HAS_UI_TEXTURE (!_VULKAN)
+#define HAS_DEBUG_TEXTURES DEVELOPMENT
+#if HAS_UI_TEXTURE
 Texture2D<float4> uiTexture : register(t1); // Optional: Pre-multiplied UI
-#if DEVELOPMENT
+#endif
+#if HAS_DEBUG_TEXTURES
 Texture2D<float4> debugTexture2D : register(t2);
 Texture2DMS<float4> debugTexture2DMS : register(t3);
 Texture2DArray<float4> debugTexture2DArray : register(t4);
@@ -12,7 +17,16 @@ Texture2DMSArray<float4> debugTexture2DMSArray : register(t5);
 Texture3D<float4> debugTexture3D : register(t6);
 Texture1D<float4> debugTexture1D : register(t7);
 Texture1DArray<float4> debugTexture1DArray : register(t8);
-// TODO: add TextureCube(s) support... Update "debug_draw_srv_slot_numbers" in c++ if you change this. And also for uint/sint textures.
+// TODO: add TextureCube(s) support... Update "debug_draw_srv_slot_numbers" in c++ if you change this. And also for uint/sint textures in D3D.
+#if _VULKAN
+Texture2D<uint4> debugTexture2DInteger : register(t9);
+Texture2DMS<uint4> debugTexture2DMSInteger : register(t10);
+Texture2DArray<uint4> debugTexture2DArrayInteger : register(t11);
+Texture2DMSArray<uint4> debugTexture2DMSArrayInteger : register(t12);
+Texture3D<uint4> debugTexture3DInteger : register(t13);
+Texture1D<uint4> debugTexture1DInteger : register(t14);
+Texture1DArray<uint4> debugTexture1DArrayInteger : register(t15);
+#endif
 #endif
 
 // Note: this might not always be set, only use in known cases
@@ -32,9 +46,36 @@ bool HasStage(uint stage) { return (LumaSettings.DisplayComposition.Stages & (1u
 #define STAGE_SCALE 4u // From the game's size to the real buffer's
 #define STAGE_DEVELOPMENT 5u // Debug draw, SDR/HDR split
 
-#if DEVELOPMENT
+#if HAS_DEBUG_TEXTURES
+#if _VULKAN
+bool IsDebugInteger()
+{
+	return (LumaData.CustomData2 & (1 << 23)) != 0;
+}
+
+// Divided by 255, whatever the size: a stencil or an ID stays readable
+float4 DecodeDebugInteger(uint4 value)
+{
+	uint signSize = (LumaData.CustomData2 >> 24) & 3; // 1, 2 or 3 for signed channels of 8, 16 or 32 bits
+	if (signSize == 0)
+		return value / 255.0;
+	uint shift = 32 - (4u << signSize);
+	return (int4(value << shift) >> shift) / 255.0;
+}
+
+#define DEBUG_GET_DIMENSIONS(name, arguments) if (IsDebugInteger()) name##Integer.GetDimensions arguments; else name.GetDimensions arguments
+#define DEBUG_LOAD(name, arguments) (IsDebugInteger() ? DecodeDebugInteger(name##Integer.Load arguments) : name.Load arguments)
+#else
+#define DEBUG_GET_DIMENSIONS(name, arguments) name.GetDimensions arguments
+#define DEBUG_LOAD(name, arguments) name.Load arguments
+#endif
+
 bool DrawDebugTexture(float3 pos, inout float4 outColor, float gamePaperWhite, float UIPaperWhite)
 {
+#if _VULKAN
+	if ((LumaData.CustomData2 & (1 << 22)) == 0) // Nothing is bound
+		return false;
+#endif
 	bool _texture2D = (LumaData.CustomData2 & (1 << 13)) != 0; // "_" as the name is seemengly taken in hlsl
 	bool _texture3D = (LumaData.CustomData2 & (1 << 14)) != 0;
 	bool _texture1D = !_texture2D && !_texture3D; // We don't have a flag for "no texture", we simply unbind all of them
@@ -44,33 +85,37 @@ bool DrawDebugTexture(float3 pos, inout float4 outColor, float gamePaperWhite, f
 	float debugWidth = 0.0, debugHeightOrArraySize = 1.0, debugDepthOrArraySize = 1.0, sampleCount = 1.0; // Default to 0 to make sure they stay zero if the texture wasn't bound
 	if (_texture1D && _textureArray)
 	{
-		debugTexture1DArray.GetDimensions(debugWidth, debugHeightOrArraySize);
+		DEBUG_GET_DIMENSIONS(debugTexture1DArray, (debugWidth, debugHeightOrArraySize));
 	}
 	else if (_texture1D)
 	{
-		debugTexture1D.GetDimensions(debugWidth);
+		DEBUG_GET_DIMENSIONS(debugTexture1D, (debugWidth));
 	}
 	else if (_texture3D)
 	{
-		debugTexture3D.GetDimensions(debugWidth, debugHeightOrArraySize, debugDepthOrArraySize);
+		DEBUG_GET_DIMENSIONS(debugTexture3D, (debugWidth, debugHeightOrArraySize, debugDepthOrArraySize));
 	}
 	else if (_textureMS && _textureArray)
 	{
-		debugTexture2DMSArray.GetDimensions(debugWidth, debugHeightOrArraySize, debugDepthOrArraySize, sampleCount);
+		DEBUG_GET_DIMENSIONS(debugTexture2DMSArray, (debugWidth, debugHeightOrArraySize, debugDepthOrArraySize, sampleCount));
 	}
 	else if (_textureMS)
 	{
-		debugTexture2DMS.GetDimensions(debugWidth, debugHeightOrArraySize, sampleCount);
+		DEBUG_GET_DIMENSIONS(debugTexture2DMS, (debugWidth, debugHeightOrArraySize, sampleCount));
 	}
 	else if (_textureArray)
 	{
-		debugTexture2DArray.GetDimensions(debugWidth, debugHeightOrArraySize, debugDepthOrArraySize);
+		DEBUG_GET_DIMENSIONS(debugTexture2DArray, (debugWidth, debugHeightOrArraySize, debugDepthOrArraySize));
 	}
 	else // _texture2D
 	{
-		debugTexture2D.GetDimensions(debugWidth, debugHeightOrArraySize);
+		DEBUG_GET_DIMENSIONS(debugTexture2D, (debugWidth, debugHeightOrArraySize));
 	}
-	// TODO: add better support for depth stencil formats? uint?
+#if _VULKAN
+	if (IsDebugInteger()) // Their average means nothing: the first sample
+		sampleCount = 1.0;
+#endif
+	// TODO: add better support for depth stencil formats? uint? (Vulkan has it)
 	// Skip if there's no texture. It might be undefined behaviour, but it seems to work on Nvidia
 	bool drew = false;
 	if (debugWidth != 0.0)
@@ -98,7 +143,7 @@ bool DrawDebugTexture(float3 pos, inout float4 outColor, float gamePaperWhite, f
 	
 		float3 debugPos = float3(pos.xy, 0.5);
 		int sliceWidth = debugWidth + 0.5;
-		debugPos.z = (uint(debugPos.x) / sliceWidth) + 0.5; // Basically: "depthOrArrayIndex"
+		debugPos.z = debugDepthOrArraySize != 1 ? ((uint(debugPos.x) / sliceWidth) + 0.5) : 0.0; // Basically: "depthOrArrayIndex"
 
 		float targetWidth;
 		float targetHeight;
@@ -141,7 +186,7 @@ bool DrawDebugTexture(float3 pos, inout float4 outColor, float gamePaperWhite, f
 
 		// TODO: should we also apply the "resolutionScale" around the center?
 		int3 debugPosInt;
-		debugPosInt.xy = round((debugPos.xy - 0.5) * resolutionScale) + 0.5;
+		debugPosInt.xy = floor(debugPos.xy * resolutionScale); // The texel the pixel's center is in
 		debugPosInt.z = debugPos.z * resolutionScale.x;
 
 		debugPos.xy *= resolutionScale;
@@ -152,41 +197,41 @@ bool DrawDebugTexture(float3 pos, inout float4 outColor, float gamePaperWhite, f
 		int sampleIndex = 0; // Expose for manual analysis if necessary
 		if (_texture1D && _textureArray)
 		{
-			color = debugTexture1DArray.Load(int3(debugPosInt.x, debugPosInt.y, mipLevel)); // The array elements are spread vertically
+			color = DEBUG_LOAD(debugTexture1DArray, (int3(debugPosInt.x, debugPosInt.y, mipLevel))); // The array elements are spread vertically
 		}
 		else if (_texture1D)
 		{
-			color = debugTexture1D.Load(int2(debugPosInt.x, mipLevel));
+			color = DEBUG_LOAD(debugTexture1D, (int2(debugPosInt.x, mipLevel)));
 		}
 		else if (_texture3D)
 		{
-			color = debugTexture3D.Load(int4(debugPosInt.x, debugPosInt.y, debugPosInt.z, mipLevel)); // The array elements are spread horizontally
+			color = DEBUG_LOAD(debugTexture3D, (int4(debugPosInt.x, debugPosInt.y, debugPosInt.z, mipLevel))); // The array elements are spread horizontally
 		}
 		// All "_texture2D" from here
 		else if (_textureMS && _textureArray)
 		{
 			for (; sampleIndex < sampleCount; sampleIndex++)
 			{
-				color += debugTexture2DMSArray.Load(int3(debugPosInt.x, debugPosInt.y, debugPosInt.z), sampleIndex); // The array elements are spread horizontally
+				color += DEBUG_LOAD(debugTexture2DMSArray, (int3(debugPosInt.x, debugPosInt.y, debugPosInt.z), sampleIndex)); // The array elements are spread horizontally
 			}
 		}
 		else if (_textureMS)
 		{
 			for (; sampleIndex < sampleCount; sampleIndex++) // Take all MS samples, to get a better overview of the texture
 			{
-				color += debugTexture2DMS.Load(int2(debugPosInt.xy), sampleIndex); // Ideally we'd average them in linear space, but whatever
+				color += DEBUG_LOAD(debugTexture2DMS, (int2(debugPosInt.xy), sampleIndex)); // Ideally we'd average them in linear space, but whatever
 			}
 		}
 		else if (_textureArray)
 		{
-			color = debugTexture2DArray.Load(int4(debugPosInt.x, debugPosInt.y, debugPosInt.z, mipLevel)); // The array elements are spread horizontally
+			color = DEBUG_LOAD(debugTexture2DArray, (int4(debugPosInt.x, debugPosInt.y, debugPosInt.z, mipLevel))); // The array elements are spread horizontally
 		}
 		else
 		{
 			if (bilinear) // TODO: implement for other texture types
 				color = debugTexture2D.SampleLevel(linearSampler, debugPos.xy / debugSize.xy, mipLevel);
 			else
-				color = debugTexture2D.Load(int3(debugPosInt.x, debugPosInt.y, mipLevel)); // Approximate to the closest texel (sharp!)
+				color = DEBUG_LOAD(debugTexture2D, (int3(debugPosInt.x, debugPosInt.y, mipLevel))); // Approximate to the closest texel (sharp!)
 		}
 		color /= sampleCount;
 
@@ -257,6 +302,7 @@ bool DrawDebugTexture(float3 pos, inout float4 outColor, float gamePaperWhite, f
 }
 #endif
 
+#if HAS_UI_TEXTURE
 float3 ComposeUI(float3 pos, float3 linearSceneColor, float gamePaperWhite, float UIPaperWhite)
 {
 	float4 UIColor = uiTexture.Load((int3)pos.xyz);
@@ -302,6 +348,7 @@ float3 ComposeUI(float3 pos, float3 linearSceneColor, float gamePaperWhite, floa
 		return linearComposedColor;
 	}
 }
+#endif
 
 // PQ input is already in scRGB units. Other paths apply paper white after gamut mapping.
 float3 MapDisplayGamut(float3 color, float paperWhiteScale)
@@ -327,7 +374,7 @@ float4 Compose(float4 pos)
     float gamePaperWhite = LumaSettings.GamePaperWhiteNits / sRGB_WhiteLevelNits;
     float UIPaperWhite = LumaSettings.UIPaperWhiteNits / sRGB_WhiteLevelNits;
 
-#if DEVELOPMENT
+#if HAS_DEBUG_TEXTURES
 	float4 debugTextureColor = 0.0;
 	if (HasStage(STAGE_DEVELOPMENT) && DrawDebugTexture(pos.xyz, debugTextureColor, gamePaperWhite, UIPaperWhite))
 	{
@@ -508,6 +555,7 @@ float4 Compose(float4 pos)
 				postLinearizationScale /= gamePaperWhite;
 		}
 	}
+#if HAS_UI_TEXTURE
 	else if (UI_DRAW_TYPE == 3)
 	{
 		if (!HasStage(STAGE_UI))
@@ -523,6 +571,7 @@ float4 Compose(float4 pos)
 			gamePaperWhite = UIPaperWhite;
 		}
 	}
+#endif
 
 	// Active mod with native HDR10 PQ input (POST_PROCESS_SPACE_TYPE == 3): decode PQ BT.2020 directly to linear scRGB units (1 = 80 nits)
 	if (POST_PROCESS_SPACE_TYPE == 3)

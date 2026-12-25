@@ -12,7 +12,7 @@ bool IsFrameGenerationCreate(const ffxApiHeader& header)
    return header.type == FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
 }
 
-uint32_t ConfigureFrameGeneration(ffxContext* context, const ffxApiHeader* desc, DescriptorCall configure)
+uint32_t ConfigureFrameGeneration(ffxContext* context, const ffxApiHeader* desc, DescriptorCall configure, bool vulkan)
 {
    if (desc->type != FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION)
       return configure(context, desc);
@@ -20,7 +20,7 @@ uint32_t ConfigureFrameGeneration(ffxContext* context, const ffxApiHeader* desc,
    const auto& options = *reinterpret_cast<const ffxConfigureDescFrameGeneration*>(desc);
    RecordFgCall();
    auto local = options;
-   if (ShouldMirrorResources() && UseMirror(local.HUDLessColor.resource))
+   if (UseUpgrade(local.HUDLessColor, nullptr, vulkan))
    {
       RecordMirroredResource();
       desc = &local.header;
@@ -31,20 +31,18 @@ uint32_t ConfigureFrameGeneration(ffxContext* context, const ffxApiHeader* desc,
    return result;
 }
 
-uint32_t DispatchFrameGeneration(ffxContext* context, const ffxApiHeader* desc, DescriptorCall dispatch)
+uint32_t DispatchFrameGeneration(ffxContext* context, const ffxApiHeader* desc, DescriptorCall dispatch, bool vulkan)
 {
    if (desc->type != FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE)
       return dispatch(context, desc);
    RecordFgCall();
-   if (!ShouldMirrorResources())
-      return dispatch(context, desc);
 
    // Only this legacy descriptor has the matching type ID. V2 and other dispatches pass through.
 #pragma warning(push)
 #pragma warning(disable : 4996)
    auto local = *reinterpret_cast<const ffxDispatchDescFrameGenerationPrepare*>(desc);
-   uint32_t changed = UseMirror(local.depth.resource);
-   changed += UseMirror(local.motionVectors.resource);
+   uint32_t changed = UseUpgrade(local.depth, local.commandList, vulkan);
+   changed += UseUpgrade(local.motionVectors, local.commandList, vulkan);
    if (changed)
       RecordMirroredResource(changed);
    return dispatch(context, changed ? &local.header : desc);

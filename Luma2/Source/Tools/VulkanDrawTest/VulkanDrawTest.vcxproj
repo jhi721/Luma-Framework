@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The game module of the draw test: a Luma whose draw events do what the test's app asks for -->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <LumaSupportWin32>true</LumaSupportWin32>
+  </PropertyGroup>
+  <Import Project="..\..\..\Props\Luma2.Configurations.props" />
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>18.0</VCProjectVersion>
+    <ProjectGuid>{5c1e7a5b-0e0c-4e0b-9b0f-6d2b51a3c7e4}</ProjectGuid>
+    <RootNamespace>VulkanDrawTest</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+    <LumaDllName>vulkan-1</LumaDllName>
+    <!-- For the recipes runs: DXP's SDK, see Luma2.Game.props -->
+    <UseLumaDXP Condition="'$(LumaDxpDir)'!=''">true</UseLumaDXP>
+    <UseLumaSpirv>true</UseLumaSpirv>
+    <UseLumaNGX>true</UseLumaNGX>
+    <UseLumaFSR>false</UseLumaFSR>
+    <UseLumaFSR4>false</UseLumaFSR4>
+    <UseLumaXeSS>false</UseLumaXeSS>
+    <UseLumaStreamline>true</UseLumaStreamline>
+    <UseLumaFSRFG>true</UseLumaFSRFG>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+  </PropertyGroup>
+  <Import Project="..\..\..\Props\Luma2.Common.props" />
+  <Import Project="..\..\..\Props\Luma2.Game.props" />
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="Shared">
+    <Import Project="..\..\Core\Core.vcxitems" Label="Shared" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ItemGroup>
+    <ClCompile Include="Effects.cpp" />
+    <ClCompile Include="Main.cpp" />
+    <ClCompile Include="Motion.cpp" />
+    <ClCompile Include="Passes.cpp" />
+    <ClCompile Include="Readback.cpp" />
+    <ClCompile Include="Splits.cpp" />
+    <ClCompile Include="Tracking.cpp" />
+    <ClCompile Include="Variants.cpp" />
+    <ClCompile Include="Trace.cpp" />
+    <ClInclude Include="EffectCases.hpp" />
+    <ClInclude Include="Effects.hpp" />
+    <ClInclude Include="FrameGenerationScene.hpp" />
+    <ClInclude Include="Live.hpp" />
+    <ClInclude Include="Motion.hpp" />
+    <ClInclude Include="Passes.hpp" />
+    <ClInclude Include="PassesCases.hpp" />
+    <ClInclude Include="Splits.hpp" />
+    <ClInclude Include="Steps.hpp" />
+    <ClInclude Include="Tracking.hpp" />
+    <ClInclude Include="Variants.hpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

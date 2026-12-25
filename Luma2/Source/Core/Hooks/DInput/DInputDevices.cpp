@@ -1,5 +1,6 @@
 #include "Hooks/DInput/DInputDevices.hpp"
 
+#include <atomic>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -27,7 +28,29 @@ struct MethodHook
 };
 
 std::unordered_map<const void*, MethodHook> method_hooks_by_detour;
-std::unordered_map<const void*, DeviceKind> device_kinds;
+
+struct DeviceState
+{
+   DeviceKind kind = DeviceKind::Other;
+   CooperativeLevel level; // The game's
+   bool shared = false; // Made non exclusive for the overlay
+   bool pending_acquire = false;
+   ULONGLONG next_acquire_try = 0; // GetTickCount64
+};
+
+std::unordered_map<const void*, DeviceState> devices;
+std::atomic<bool> has_exclusive_mouse = false; // Since the first one: devices are read a lot
+
+// From dinput.h
+constexpr DWORD EXCLUSIVE = 0x1; // DISCL_EXCLUSIVE
+constexpr DWORD NON_EXCLUSIVE = 0x2; // DISCL_NONEXCLUSIVE
+
+constexpr ULONGLONG ACQUIRE_INTERVAL_MS = 100;
+
+CooperativeLevel GetLevel(const DeviceState& state)
+{
+   return state.shared ? CooperativeLevel{state.level.window, (state.level.flags & ~EXCLUSIVE) | NON_EXCLUSIVE} : state.level;
+}
 
 void* GetMethod(const void* object, size_t index)
 {
@@ -39,16 +62,67 @@ void SetDeviceKind(const void* device, DeviceKind kind)
 {
    std::unique_lock lock(mutex);
    if (kind == DeviceKind::Other)
-      device_kinds.erase(device);
+      devices.erase(device);
    else
-      device_kinds[device] = kind;
+      devices[device] = {.kind = kind};
 }
 
 DeviceKind GetDeviceKind(const void* device)
 {
    std::shared_lock lock(mutex);
-   const auto it = device_kinds.find(device);
-   return it != device_kinds.end() ? it->second : DeviceKind::Other;
+   const auto it = devices.find(device);
+   return it != devices.end() ? it->second.kind : DeviceKind::Other;
+}
+
+CooperativeLevel SetGameLevel(const void* device, CooperativeLevel level, bool overlay_has_input, uint32_t version)
+{
+   const bool exclusive = (level.flags & EXCLUSIVE) != 0;
+   if (exclusive && GetDeviceKind(device) == DeviceKind::Mouse && !has_exclusive_mouse.exchange(true))
+      Log::Info("Hooks: the game's DirectInput {} mouse is exclusive, it's shared while the overlay is open", version);
+   std::unique_lock lock(mutex);
+   const auto it = devices.find(device);
+   if (it == devices.end() || it->second.kind != DeviceKind::Mouse)
+      return level;
+   it->second.level = level;
+   it->second.shared = exclusive && overlay_has_input;
+   return GetLevel(it->second);
+}
+
+std::optional<CooperativeLevel> TakeLevelChange(const void* device, bool overlay_has_input)
+{
+   if (!has_exclusive_mouse)
+      return std::nullopt;
+   std::unique_lock lock(mutex);
+   const auto it = devices.find(device);
+   if (it == devices.end() || !(it->second.level.flags & EXCLUSIVE) || it->second.shared == overlay_has_input)
+      return std::nullopt;
+   it->second.shared = overlay_has_input;
+   return GetLevel(it->second);
+}
+
+void SetPendingAcquire(const void* device, bool pending)
+{
+   std::unique_lock lock(mutex);
+   const auto it = devices.find(device);
+   if (it == devices.end())
+      return;
+   it->second.pending_acquire = pending;
+   it->second.next_acquire_try = 0;
+}
+
+bool TakeAcquireTry(const void* device)
+{
+   if (!has_exclusive_mouse)
+      return false;
+   std::unique_lock lock(mutex);
+   const auto it = devices.find(device);
+   if (it == devices.end() || !it->second.pending_acquire)
+      return false;
+   const ULONGLONG now = GetTickCount64();
+   if (now < it->second.next_acquire_try)
+      return false;
+   it->second.next_acquire_try = now + ACQUIRE_INTERVAL_MS;
+   return true;
 }
 
 void HookMethod(const void* object, size_t index, void* detour, const char* name)

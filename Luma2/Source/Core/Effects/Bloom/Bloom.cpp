@@ -22,7 +22,7 @@ void RegisterResources()
    if (!enabled) return;
    using namespace Resources::Database;
    auto add = [](const std::string& name) {
-      Register({.name_hash = Utils::Hash::Name(name), .name = name, .kind = Kind::RuntimeTexture, .invalidation = Invalidation::SwapchainResize | Invalidation::RenderResolutionChange});
+      Register({.name_hash = Utils::Hash::Name(name), .name = name, .kind = Kind::RuntimeTexture, .invalidation = Invalidation::SwapchainResize | Invalidation::RenderResolutionChange | Invalidation::Idle});
    };
    add("bloom_source");
    add("bloom_detail");

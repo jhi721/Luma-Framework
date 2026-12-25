@@ -1,0 +1,661 @@
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+
+#include "Effects/SuperResolution/Vulkan/VulkanSRBridge.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <expected>
+#include <format>
+#include <utility>
+
+#include "Draw/Draw.hpp"
+#include "Effects/SuperResolution/SRBridgeSession.hpp"
+#include "Hooks/HookScope.hpp"
+#include "Log/Log.hpp"
+#include "Resources/ResourceDatabase.hpp"
+#include "Resources/Vulkan/VulkanImports.hpp"
+#include "Resources/Vulkan/VulkanResourceDatabase.hpp"
+#include "Shaders/Shaders.hpp"
+#include "System/Modules.hpp"
+#include "Tracking/Vulkan/VulkanObjects.hpp"
+#include "Utils/Hash.hpp"
+#include "Utils/Vulkan/VulkanFormat.hpp"
+
+namespace Luma::Effects::SR::Vulkan::SRBridge {
+namespace {
+namespace DB = Luma::Resources::Database;
+namespace Imports = Luma::Resources::Imports::Vulkan;
+namespace Splits = Tracking::Vulkan::Splits;
+using DB::Vulkan::Image;
+using Hooks::Vulkan::DeviceDispatch;
+using SR::Bridge::Command;
+using SR::Bridge::Handle;
+using SR::Bridge::TextureInfo;
+using SR::Bridge::TEXTURES;
+constexpr auto& BINDINGS = INPUT_BINDINGS<Image>;
+static_assert(BINDINGS.size() == TEXTURES);
+constexpr size_t OUTPUT = std::ranges::find(BINDINGS, InputUsage::Output, &InputBinding<Image>::usage) - BINDINGS.begin();
+constexpr std::array SHADERS = {"SRBridgeSeed_CS"_h, "Copy_CS"_h, "CopyDepth_CS"_h};
+
+// Until the helper is ended. A provider may compile its pipelines at its first draw, and after a change.
+constexpr DWORD FIRST_REPLY_TIMEOUT = 30000, REPLY_TIMEOUT = 5000;
+// Of either under DXVK 3.2 and later: it gives the device up when the queue takes 5 seconds (DxvkSubmissionQueue's m_submissionTimeout), and the game ends
+constexpr DWORD DXVK_REPLY_TIMEOUT = 4000;
+
+// Of the draws of one helper. Their command buffers keep them.
+struct Fences
+{
+   Imports::Semaphore inputs; // Signaled by the game's queues only, waited for by the helper
+   Imports::Semaphore outputs; // The other way around: it's at its highest value once the helper is gone, which ends the queues' waits
+   Imports::Semaphore copied; // Between the game's queues
+};
+
+struct Textures
+{
+   std::array<TextureInfo, TEXTURES> infos = {};
+   std::array<Imports::AllocatedImage, TEXTURES> allocated;
+   std::array<Image, TEXTURES> images;
+};
+
+// None of them sRGB: the helper's shaders write them too
+VkFormat GetSharedFormat(size_t binding, VkFormat source)
+{
+   const auto field = BINDINGS[binding].field;
+   if (field == &DrawInputs<Image>::output_color || field == &DrawInputs<Image>::source_color)
+      return VK_FORMAT_R16G16B16A16_SFLOAT;
+   if (field == &DrawInputs<Image>::depth_buffer || field == &DrawInputs<Image>::exposure)
+      return VK_FORMAT_R32_SFLOAT;
+   if (field == &DrawInputs<Image>::motion_vectors)
+      return source == VK_FORMAT_R16G16_SFLOAT || source == VK_FORMAT_R16G16B16A16_SFLOAT ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_R32G32_SFLOAT;
+   return VK_FORMAT_R16_SFLOAT;
+}
+
+// 0 is none, which a Handle would try to close
+Handle TakeHandle(uint64_t& value)
+{
+   const uint64_t taken = std::exchange(value, 0);
+   return taken ? Handle(reinterpret_cast<HANDLE>(uintptr_t(taken))) : Handle();
+}
+
+std::expected<Imports::Semaphore, Imports::AllocationError> CreateTimeline(const std::shared_ptr<Imports::Owner>& owner)
+{
+   Hooks::Scope::Guard scope;
+   const VkSemaphoreTypeCreateInfo type = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+   const VkSemaphoreCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type};
+   VkSemaphore semaphore = VK_NULL_HANDLE;
+   if (const VkResult result = owner->functions.CreateSemaphore(owner->device, &info, nullptr, &semaphore); result != VK_SUCCESS)
+      return std::unexpected(Imports::AllocationError{"vkCreateSemaphore", result});
+   return Imports::Semaphore{semaphore, Imports::Owned(owner, &Hooks::Vulkan::DeviceFunctions::DestroySemaphore, semaphore)};
+}
+
+struct Connection : SR::Bridge::Process
+{
+   std::shared_ptr<Imports::Owner> owner;
+   std::shared_ptr<const Fences> fences;
+   std::shared_ptr<const Textures> textures;
+   std::atomic<uint64_t> value = 0; // The last one handed over with
+   uint64_t copied = 0; // And the last one whose output is copied back, on `queue`
+   VkQueue queue = VK_NULL_HANDLE;
+   std::shared_ptr<const RecordedDraw> sent; // Without its reply yet
+   std::shared_ptr<const RecordedDraw> last;
+   PTP_TIMER watchdog = nullptr;
+   std::atomic<bool> was_late = false; // The watchdog ended it
+
+   ~Connection()
+   {
+      Disarm();
+      if (watchdog)
+         CloseThreadpoolTimer(watchdog);
+      if (was_late)
+         process.Close(); // It's ending already, however long that takes
+      Stop(); // Before what it uses goes
+      EndWaits();
+   }
+
+   // The game's queues get all they wait for. The driver does it too once the process is gone, but that can take it seconds.
+   void EndWaits() const
+   {
+      if (!fences)
+         return;
+      const VkSemaphoreSignalInfo signal = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = fences->outputs.handle, .value = value + 1};
+      uint64_t reached = 0;
+      if (owner->functions.GetSemaphoreCounterValue(owner->device, signal.semaphore, &reached) == VK_SUCCESS && reached < signal.value)
+         owner->functions.SignalSemaphore(owner->device, &signal);
+   }
+
+   // The game may wait for the queue without another present: only the helper's end lets it go on
+   void Arm(DWORD timeout)
+   {
+      if (!watchdog)
+         watchdog = CreateThreadpoolTimer(&End, this, nullptr);
+      ULARGE_INTEGER due = {.QuadPart = ULONGLONG(-10000LL * timeout)};
+      FILETIME time = {due.LowPart, due.HighPart};
+      if (watchdog)
+         SetThreadpoolTimer(watchdog, &time, 0, 0);
+   }
+
+   static void CALLBACK End(PTP_CALLBACK_INSTANCE, void* connection, PTP_TIMER)
+   {
+      auto& late = *static_cast<Connection*>(connection);
+      // The reply may be there without the game having asked for it
+      if (WaitForSingleObject(late.reply.Get(), 0) != WAIT_OBJECT_0)
+      {
+         late.was_late = true;
+         TerminateProcess(late.process.Get(), ERROR_TIMEOUT);
+         late.EndWaits();
+      }
+      SetEvent(late.reply.Get()); // Also for who waits for one that is still ending
+   }
+
+   void Disarm() const
+   {
+      if (!watchdog)
+         return;
+      SetThreadpoolTimer(watchdog, nullptr, 0, 0);
+      WaitForThreadpoolTimerCallbacks(watchdog, TRUE);
+   }
+
+   std::expected<void, Imports::AllocationError> ImportFences(const std::shared_ptr<Imports::Owner>& device_owner)
+   {
+      owner = device_owner;
+      auto imported = std::make_shared<Fences>();
+      // All handles are closed, also after an error
+      auto inputs = Imports::ImportFence(owner, TakeHandle(message->fence));
+      auto outputs = Imports::ImportFence(owner, TakeHandle(message->output_fence));
+      auto own = CreateTimeline(owner);
+      for (auto* const semaphore : {&inputs, &outputs, &own})
+      {
+         if (!*semaphore)
+            return std::unexpected(semaphore->error());
+      }
+      imported->inputs = std::move(*inputs);
+      imported->outputs = std::move(*outputs);
+      imported->copied = std::move(*own);
+      fences = std::move(imported);
+      return {};
+   }
+};
+} // namespace
+
+struct RecordedDraw
+{
+   std::shared_ptr<Session> session;
+   // Of the helper it was recorded for
+   std::shared_ptr<const Fences> fences;
+   std::shared_ptr<const Textures> textures;
+   VkCommandBuffer part = VK_NULL_HANDLE; // That copies the output back
+   Type type = Type::None;
+   SettingsData settings;
+   DrawParams params;
+   std::shared_ptr<const Request> request;
+};
+
+struct Session : SR::Bridge::HelperSession<Connection>
+{
+   std::mutex mutex; // For all of it
+   std::optional<LUID> adapter;
+   DWORD longest_wait = FIRST_REPLY_TIMEOUT; // That the game's queue can have
+   std::string refusal; // Why the device can't have the helper
+   std::vector<Outcome> outcomes;
+};
+
+namespace {
+void Refuse(Session& session, std::string reason)
+{
+   Log::Warning("SR bridge: DLSS, FSR and XeSS don't run in this game, {}", reason);
+   session.connection.reset();
+   session.refusal = std::move(reason);
+}
+
+// For the log, of a helper that didn't answer
+std::string GetProcessStatus(const Connection& connection)
+{
+   DWORD code = 0;
+   GetExitCodeProcess(connection.process.Get(), &code);
+   if (connection.was_late)
+      code = ERROR_TIMEOUT;
+   return code == STILL_ACTIVE ? "it's still running" : std::format("process status {:#x}{}", code, code == ERROR_TIMEOUT ? ", it took too long" : "");
+}
+
+void AddOutcome(Session& session, const RecordedDraw& draw)
+{
+   session.outcomes.push_back({.type = draw.type, .request = draw.request});
+}
+
+// Waits for the reply the helper owes. False when it's gone, or was ended for it.
+bool Settle(Session& session)
+{
+   Connection* const connection = session.connection.get();
+   if (!connection || !connection->sent)
+      return connection != nullptr;
+   const std::shared_ptr<const RecordedDraw> draw = std::exchange(connection->sent, nullptr);
+   // Without a watchdog it's this wait that ends it
+   const bool replied = connection->Receive(FIRST_REPLY_TIMEOUT + 1000) && !connection->was_late;
+   connection->Disarm();
+   if (!replied)
+   {
+      Log::Warning("SR bridge: no reply from Luma-Upscaler.exe for {} ({})", GetTypeName(draw->type), GetProcessStatus(*connection));
+      AddOutcome(session, *draw);
+      session.DropFailed();
+      return false;
+   }
+   const SR::Bridge::Message& message = *connection->message;
+   const bool drew = message.success != 0;
+   if (drew)
+      session.attempts.OnFrame();
+   session.outcomes.push_back({.type = draw->type,
+      .request = draw->request,
+      .replied = true,
+      .drew = drew,
+      .supported = message.providers[size_t(draw->type)].supported != 0,
+      .phases = int(message.phases)});
+   return true;
+}
+
+void Send(Session& session, std::shared_ptr<const RecordedDraw> draw, uint64_t value)
+{
+   Connection& connection = *session.connection;
+   SR::Bridge::Message& message = *connection.message;
+   SR::Bridge::SetFrame(message, draw->type, draw->settings, draw->params);
+   message.input_value = value;
+   const RecordedDraw* const last = connection.last.get();
+   const bool is_first = !last || last->type != draw->type || last->settings != draw->settings || last->textures != draw->textures;
+   connection.Arm(std::min(is_first ? FIRST_REPLY_TIMEOUT : REPLY_TIMEOUT, session.longest_wait));
+   connection.last = connection.sent = std::move(draw);
+   if (!connection.Send(Command::Draw))
+      TerminateProcess(connection.process.Get(), ERROR_BROKEN_PIPE); // Its queue's wait ends then
+}
+
+// The helper's textures as they're wanted, made again when they change. The helper answers in between, on the CPU.
+std::expected<std::shared_ptr<const Textures>, Refusal> GetTextures(Session& session, const DeviceDispatch& dispatch, const std::array<TextureInfo, TEXTURES>& infos)
+{
+   constexpr VkImageUsageFlags USAGE = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+   const auto is_same = [](const TextureInfo& a, const TextureInfo& b) { return a.width == b.width && a.height == b.height && a.format == b.format; };
+   if (session.connection->textures && std::ranges::equal(session.connection->textures->infos, infos, is_same))
+      return session.connection->textures;
+   const auto get_desc = [](const TextureInfo& info) {
+      return Imports::ImageDesc{.format = Utils::Format::Vulkan::FromDXGI(DXGI_FORMAT(info.format)), .extent = {info.width, info.height}, .usage = USAGE};
+   };
+   const std::shared_ptr<Hooks::Vulkan::InstanceDispatch> instance = Hooks::Vulkan::FindInstance(dispatch.physical_device);
+   for (const TextureInfo& info : infos)
+   {
+      if (info.width && (!instance || !Imports::CanImport(*instance, dispatch.physical_device, get_desc(info))))
+         return std::unexpected(Refusal{std::format("the device can't share a texture of {}x{} with the 64 bit helper (DXGI_FORMAT {})", info.width, info.height, info.format), true});
+   }
+   if (!Settle(session))
+      return nullptr;
+   Connection& connection = *session.connection;
+   connection.textures.reset(); // The old ones go with the last command buffer that uses them
+#if DEVELOPMENT
+   MEMORYSTATUSEX before = {.dwLength = sizeof(before)}, after = before;
+   GlobalMemoryStatusEx(&before);
+#endif
+   std::ranges::copy(infos, connection.message->create);
+   if (!connection.Request(Command::Create, REPLY_TIMEOUT))
+   {
+      Log::Warning("SR bridge: Luma-Upscaler.exe made no textures ({})", GetProcessStatus(connection));
+      session.DropFailed();
+      return nullptr;
+   }
+   const bool created = connection.message->success != 0;
+   auto textures = std::make_shared<Textures>();
+   textures->infos = infos;
+   std::string error = created ? "" : "the 64 bit helper made no textures (see Luma-Upscaler.log)";
+   for (size_t i = 0; i < TEXTURES; i++)
+   {
+      Handle handle = TakeHandle(connection.message->textures[i]);
+      if (!created || !infos[i].width || !error.empty())
+         continue;
+      const Imports::ImageDesc desc = get_desc(infos[i]);
+      auto imported = Imports::ImportImage(DB::Vulkan::GetOwner(dispatch), std::move(handle), desc);
+      if (!imported)
+      {
+         error = std::format("a texture of the 64 bit helper couldn't be imported ({}, {})", imported.error().step, int32_t(imported.error().result));
+         continue;
+      }
+      textures->allocated[i] = std::move(*imported);
+      textures->images[i] = {.image = textures->allocated[i].handle,
+         .format = desc.format,
+         .extent = {desc.extent.width, desc.extent.height, 1},
+         .range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         .usage = desc.usage,
+         .layout = VK_IMAGE_LAYOUT_GENERAL};
+   }
+   if (!error.empty())
+      return std::unexpected(Refusal{std::move(error)});
+#if DEVELOPMENT
+   GlobalMemoryStatusEx(&after);
+   uint64_t size = 0;
+   for (const Imports::AllocatedImage& image : textures->allocated)
+      size += image.size;
+   Log::Info("SR bridge: textures of {:.1f} MiB for {}x{}, which take {:.1f} MiB of the game's address space ({:.0f} MiB are left)", double(size) / (1 << 20), infos[OUTPUT].width, infos[OUTPUT].height,
+      (double(before.ullAvailVirtual) - double(after.ullAvailVirtual)) / (1 << 20), double(after.ullAvailVirtual) / (1 << 20));
+#endif
+   return connection.textures = std::move(textures);
+}
+
+// The first part: the inputs for the helper, and what's shown without it
+bool RecordInputs(VkCommandBuffer command_buffer, const Textures& textures, const DrawInputs<Image>& inputs, const SettingsData& settings, const DrawParams& params)
+{
+   constexpr std::string_view NAME = "Super Resolution inputs";
+   const VkExtent3D color_size = inputs.source_color->GetSize();
+
+   const struct
+   {
+      uint32_t output_size[2];
+      float uv_scale[2];
+      float max_uv[2];
+   } constants = {{settings.output_width, settings.output_height},
+      {float(params.render_width) / float(color_size.width), float(params.render_height) / float(color_size.height)},
+      {(float(params.render_width) - 0.5f) / float(color_size.width), (float(params.render_height) - 0.5f) / float(color_size.height)}};
+
+   if (!Draw::Vulkan::DispatchCompute(command_buffer,
+          {.name = NAME,
+             .shader = "SRBridgeSeed_CS"_h,
+             .inputs = {.sources = {inputs.source_color, 1}, .constants = std::as_bytes(std::span(&constants, 1)), .linear_first = true},
+             .outputs = {textures.images[OUTPUT]},
+             .groups = {(settings.output_width + 7) / 8, (settings.output_height + 7) / 8, 1}}))
+      return false;
+   for (size_t i = 0; i < TEXTURES; i++)
+   {
+      const Image* const input = inputs.*BINDINGS[i].field;
+      if (!input || i == OUTPUT)
+         continue;
+      // Only the render area: the rest of a dynamic resolution's image is stale. The exposure isn't an image of the scene.
+      const VkExtent3D size = input->GetSize();
+      const bool is_whole = BINDINGS[i].field == &DrawInputs<Image>::exposure;
+      const uint32_t width = is_whole ? size.width : std::min(size.width, params.render_width), height = is_whole ? size.height : std::min(size.height, params.render_height);
+      if (!Draw::Vulkan::DispatchCompute(command_buffer,
+             {.name = NAME,
+                .shader = BINDINGS[i].field == &DrawInputs<Image>::depth_buffer ? "CopyDepth_CS"_h : "Copy_CS"_h,
+                .inputs = {.sources = {input, 1}},
+                .outputs = {textures.images[i]},
+                .groups = {(width + 7) / 8, (height + 7) / 8, 1}}))
+         return false;
+   }
+   return true;
+}
+} // namespace
+
+void RegisterShaders()
+{
+   Shaders::Files::AddCustom({.name = "SRBridgeSeed_CS", .file = "Core/Luma_SRBridgeSeed_CS.hlsl", .target = "cs_5_0"});
+}
+
+std::shared_ptr<Session> CreateSession()
+{
+   return std::make_shared<Session>();
+}
+
+bool Connect(Session& session, const DeviceDispatch& dispatch)
+{
+   std::scoped_lock lock(session.mutex);
+   if (!session.refusal.empty())
+      return false;
+   if (!session.adapter)
+   {
+      const std::shared_ptr<Hooks::Vulkan::InstanceDispatch> instance = Hooks::Vulkan::FindInstance(dispatch.physical_device);
+      std::expected<LUID, std::string> adapter = std::unexpected("the instance isn't known");
+      if (System::Modules::IsWine()) // It can't open a D3D fence of another process
+         adapter = std::unexpected("they need Windows in a 32-bit game");
+      else if (!dispatch.creation.HasStorageWithoutFormat())
+         adapter = std::unexpected("the device can't use storage images without their format in the shader");
+      else if (!dispatch.splits)
+         adapter = std::unexpected("its command buffers aren't followed");
+      else if (instance)
+         adapter = Imports::GetAdapter(*instance, dispatch);
+      if (!adapter)
+      {
+         Refuse(session, std::move(adapter.error()));
+         return false;
+      }
+      session.adapter = *adapter;
+      if (instance->is_dxvk && instance->engine_version >= VK_MAKE_API_VERSION(0, 3, 2, 0))
+         session.longest_wait = DXVK_REPLY_TIMEOUT;
+   }
+   if (session.IsConnected())
+      return true;
+   // Lost with a draw, it waits before it starts again
+   if (session.connection && session.connection->ready && Settle(session))
+      Log::Warning("SR bridge: Luma-Upscaler.exe ended, it's started again");
+   if (!session.Connect([&](Connection& connection) { return connection.Launch(*session.adapter, nullptr); }))
+      return false;
+   if (const auto imported = session.connection->ImportFences(DB::Vulkan::GetOwner(dispatch)); !imported)
+   {
+      Refuse(session, std::format("the device couldn't import the helper's fences ({}, {})", imported.error().step, int32_t(imported.error().result)));
+      return false;
+   }
+   return true;
+}
+
+bool IsRefused(Session& session)
+{
+   std::scoped_lock lock(session.mutex);
+   return !session.refusal.empty();
+}
+
+std::string GetStatus(Session& session)
+{
+   std::scoped_lock lock(session.mutex);
+   if (!session.refusal.empty())
+      return session.refusal;
+   if (session.IsConnected())
+      return {};
+   if (session.attempts.IsOtherVersion())
+      return "Luma-Upscaler.exe is of another Luma version";
+   return session.connection && !session.connection->ready ? "Luma-Upscaler.exe is starting" : "Luma-Upscaler.exe isn't running (see Luma.log)";
+}
+
+void Finish(Session& session)
+{
+   std::scoped_lock lock(session.mutex);
+   Settle(session);
+}
+
+void ReleaseTextures(Session& session)
+{
+   std::scoped_lock lock(session.mutex);
+   if (!session.IsConnected() || !session.connection->textures || !Settle(session))
+      return;
+   session.connection->textures.reset();
+   std::ranges::fill(session.connection->message->create, TextureInfo());
+   if (!session.connection->Request(Command::Create, REPLY_TIMEOUT))
+      session.DropFailed();
+}
+
+void Release(Session& session)
+{
+   std::scoped_lock lock(session.mutex);
+   session.connection.reset();
+   session.outcomes.clear();
+   session.refusal = "the device is gone";
+}
+
+std::vector<Outcome> TakeOutcomes(Session& session)
+{
+   std::scoped_lock lock(session.mutex);
+   return std::exchange(session.outcomes, {});
+}
+
+Submission::Submission(const DeviceDispatch& dispatch, VkQueue queue, std::span<const VkCommandBuffer> command_buffers) : queue(queue)
+{
+   if (!dispatch.splits || !dispatch.upscalers)
+      return;
+   for (const VkCommandBuffer command_buffer : command_buffers)
+   {
+      if (const std::shared_ptr<Tracking::Vulkan::CommandBuffer> found = dispatch.objects->command_buffers.Find(command_buffer))
+      {
+         for (const std::shared_ptr<const RecordedDraw>& draw : found->upscaled)
+            draws.push_back({.draw = draw});
+      }
+   }
+   if (draws.empty())
+      return;
+   session = draws.front().draw->session;
+   lock = std::unique_lock(session->mutex);
+   if (!session->IsConnected())
+      return;
+   Connection& connection = *session->connection;
+   bool waits_for_queue = connection.copied && connection.queue != queue;
+   for (Submitted& submitted : draws)
+   {
+      // Recorded for a helper or textures that are gone since: what the output was given is shown
+      if (submitted.draw->fences != connection.fences || submitted.draw->textures != connection.textures)
+         continue;
+      submitted.value = ++connection.value;
+      const Fences& fences = *submitted.draw->fences;
+      submitted.handoff = {.before_signals = {{fences.inputs.handle, submitted.value}},
+         .after_waits = {{fences.outputs.handle, submitted.value + 1}},
+         .after_signals = {{fences.copied.handle, submitted.value}}};
+      // Another queue may still copy the last output
+      if (std::exchange(waits_for_queue, false))
+         submitted.handoff.before_waits = {{fences.copied.handle, connection.copied}};
+   }
+}
+
+const Splits::Handoff* Submission::TakeHandoff(VkCommandBuffer part)
+{
+   if (next == draws.size() || draws[next].draw->part != part)
+      return nullptr;
+   const Submitted& submitted = draws[next++];
+   return submitted.value ? &submitted.handoff : nullptr;
+}
+
+void Submission::Finish(VkResult result)
+{
+   for (const Submitted& submitted : draws)
+   {
+      if (submitted.value && result == VK_SUCCESS && session->connection)
+      {
+         session->connection->copied = submitted.value;
+         session->connection->queue = queue;
+         // It takes one request at a time. One that is lost with the last one ends the queue's waits.
+         if (Settle(*session))
+         {
+            Send(*session, submitted.draw, submitted.value);
+            continue;
+         }
+      }
+      AddOutcome(*session, *submitted.draw);
+   }
+   if (lock)
+      lock.unlock();
+}
+
+bool Init(State& state, Type type)
+{
+   state.type = type;
+   state.capabilities = {};
+   if (!state.session)
+      return false;
+   std::scoped_lock lock(state.session->mutex);
+   if (!state.session->refusal.empty())
+      state.capabilities.initialized = true;
+   else if (state.session->IsConnected())
+      state.capabilities = SR::Bridge::GetCapabilities(*state.session->connection->message, type);
+   return state.capabilities.supported;
+}
+
+void Deinit(State& state)
+{
+   state = {.session = state.session};
+}
+
+void ReleaseResources(State&) {} // The providers share the session's, see ReleaseTextures
+
+bool UpdateSettings(State& state, VkCommandBuffer, const SettingsData& settings)
+{
+   state.settings = settings;
+   return state.session && state.capabilities.supported;
+}
+
+bool Evaluate(State& state, VkCommandBuffer command_buffer, const DrawInputs<Image>& inputs, const DrawParams& params)
+{
+   const DeviceDispatch* const dispatch = Hooks::Vulkan::FindDeviceCached(command_buffer);
+   Tracking::Vulkan::CommandBuffer* const recorded = dispatch ? Tracking::Vulkan::FindCommandBuffer(*dispatch, command_buffer) : nullptr;
+   if (!recorded || !HasRequiredInputs(inputs))
+      return false;
+   if (const std::string error = Splits::GetSplitError(*dispatch, *recorded); !error.empty())
+   {
+      state.refusal = {std::format("the command buffer can't be split for the 64 bit helper: {}", error), true};
+      return false;
+   }
+   if (std::ranges::any_of(SHADERS, [&](uint64_t shader) { return !DB::HasShader(dispatch->device, shader); }))
+      return false; // Still compiling: the game's own draw runs meanwhile
+
+   std::array<TextureInfo, TEXTURES> infos = {};
+   for (size_t i = 0; i < TEXTURES; i++)
+   {
+      const Image* const image = inputs.*BINDINGS[i].field;
+      if (!image)
+         continue;
+      const VkExtent3D size = image->GetSize();
+      const uint32_t format = uint32_t(Utils::Format::Vulkan::ToDXGI(GetSharedFormat(i, image->format)));
+      infos[i] = i == OUTPUT ? TextureInfo{state.settings.output_width, state.settings.output_height, format} : TextureInfo{size.width, size.height, format};
+   }
+   std::shared_ptr<const Textures> textures;
+   std::shared_ptr<const Fences> fences;
+   {
+      std::scoped_lock lock(state.session->mutex);
+      if (!state.session->IsConnected())
+         return false;
+      auto found = GetTextures(*state.session, *dispatch, infos);
+      if (!found)
+         state.refusal = std::move(found.error());
+      if (!found || !*found)
+         return false;
+      textures = std::move(*found);
+      fences = state.session->connection->fences;
+   }
+
+   Hooks::Scope::Guard scope;
+   DB::Vulkan::Reference(command_buffer, textures);
+   DB::Vulkan::Reference(command_buffer, fences);
+   std::vector<VkImage> images;
+   for (const Image& image : textures->images)
+   {
+      if (image)
+         images.push_back(image.image);
+   }
+   // What they had is done with, whoever wrote it last
+   Imports::BeginImages(dispatch->functions, command_buffer, images);
+   if (!RecordInputs(command_buffer, *textures, inputs, state.settings, params))
+   {
+      state.refusal = {"its passes couldn't be recorded (see Luma.log)"};
+      return false;
+   }
+   Imports::GiveImages(dispatch->functions, command_buffer, recorded->queue_family, images);
+   if (const std::expected<void, std::string> split = Splits::Split(*dispatch, *recorded); !split)
+   {
+      state.refusal = {std::format("the command buffer couldn't be split for the 64 bit helper: {}", split.error())};
+      return false;
+   }
+   Imports::TakeImages(dispatch->functions, command_buffer, recorded->queue_family, {&textures->images[OUTPUT].image, 1});
+   if (!Draw::Vulkan::DispatchCompute(command_buffer,
+          {.name = "Super Resolution output",
+             .shader = "Copy_CS"_h,
+             .inputs = {.sources = {&textures->images[OUTPUT], 1}},
+             .outputs = {*inputs.output_color},
+             .groups = {(state.settings.output_width + 7) / 8, (state.settings.output_height + 7) / 8, 1}}))
+   {
+      state.refusal = {"its passes couldn't be recorded (see Luma.log)"};
+      return false;
+   }
+   recorded->upscaled.push_back(std::make_shared<const RecordedDraw>(RecordedDraw{.session = state.session,
+      .fences = std::move(fences),
+      .textures = std::move(textures),
+      .part = Splits::GetRecorded(*recorded),
+      .type = state.type,
+      .settings = state.settings,
+      .params = params,
+      .request = state.request}));
+   return true;
+}
+
+int GetJitterPhases(const State& state)
+{
+   return state.phases;
+}
+} // namespace Luma::Effects::SR::Vulkan::SRBridge
+#endif

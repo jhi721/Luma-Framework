@@ -1,10 +1,11 @@
-// Runs the 32-bit games' super resolution bridge between two real processes, on WARP: this client (Win32, as the games) with Core's
+// Runs the 32-bit games' super resolution bridge between two real processes, on WARP or on the card of LUMA_TEST_GPU (nvidia, amd): this client (Win32, as the games) with Core's
 // D3D11SRBridge.cpp, and the x64 Luma-Upscaler.exe next to it, drawing with FSR 3. "Run.cmd" builds and runs it. The exit code is the
 // failure count.
 
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <string_view>
 
 #include <DirectXPackedVector.h>
 #include <d3dcompiler.h>
@@ -12,6 +13,7 @@
 
 // The session's insides are in its source
 #include "Effects/SuperResolution/D3D11/D3D11SRBridge.cpp"
+#include "System/Modules.hpp"
 
 using namespace Luma::Effects::SR;
 using Microsoft::WRL::ComPtr;
@@ -20,6 +22,7 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 int failures = 0;
+bool is_wine = false;
 Luma::Shaders::D3D11::Live copy_depth;
 
 #define CHECK(condition) Check(bool(condition), #condition, __LINE__)
@@ -50,7 +53,7 @@ void Assert(std::string_view expression, std::string_view, const char*, int)
 }
 } // namespace Luma::Notifications
 
-bool Luma::System::Modules::IsWine() { return false; }
+bool Luma::System::Modules::IsWine() { return is_wine; }
 
 const Luma::Shaders::D3D11::Live* Luma::Resources::Database::D3D11::GetShader(ID3D11Device*, uint64_t) { return &copy_depth; }
 
@@ -186,7 +189,126 @@ DWORD FindHelperOf(DWORD parent)
    return found;
 }
 
-// A game that dies while its helper is starting: the job takes the helper with it
+// What a Vulkan game does: the fences and the textures come from the helper. This client only opens them, in D3D11 as WARP has no Vulkan.
+void TestHelperCreates(ID3D11Device* device, ID3D11DeviceContext* context)
+{
+   ComPtr<ID3D11Device5> device5;
+   ComPtr<ID3D11DeviceContext4> context4;
+   ComPtr<IDXGIDevice> dxgi;
+   ComPtr<IDXGIAdapter> adapter;
+   DXGI_ADAPTER_DESC adapter_desc = {};
+   CHECK(SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device5))) && SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&context4))) &&
+      SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) && SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&adapter_desc)));
+   Bridge::Process helper;
+   CHECK(helper.Launch(adapter_desc.AdapterLuid, nullptr));
+   while (!helper.ready && helper.PollStart())
+      Sleep(16);
+   CHECK(helper.ready);
+   if (!helper.ready)
+      return;
+   Bridge::Message& message = *helper.message;
+   const auto is_supported = [&](Type type) { return message.providers[size_t(type)].supported != 0; };
+   CHECK(is_supported(Type::Dlss) == (adapter_desc.VendorId == 0x10DE));
+   ComPtr<ID3D11Fence> fence, output_fence;
+   const auto open = [](uint64_t& value) {
+      Bridge::Handle handle(reinterpret_cast<HANDLE>(uintptr_t(value)));
+      value = 0;
+      return handle;
+   };
+   CHECK(SUCCEEDED(device5->OpenSharedFence(open(message.fence).Get(), IID_PPV_ARGS(&fence))));
+   CHECK(SUCCEEDED(device5->OpenSharedFence(open(message.output_fence).Get(), IID_PPV_ARGS(&output_fence))));
+   if (!fence || !output_fence)
+      return;
+
+   uint64_t value = 1;
+   for (const auto& [width, height] : {std::pair(320u, 180u), std::pair(0u, 0u), std::pair(480u, 270u)})
+   {
+      constexpr UINT OUTPUT_WIDTH = 640, OUTPUT_HEIGHT = 360;
+      if (!width) // A texture D3D11 refuses, it can't be written: the helper says so and lives on
+      {
+         message.create[0].format = DXGI_FORMAT_BC7_UNORM;
+         CHECK(helper.Request(Bridge::Command::Create, 5000) && !message.success);
+         continue;
+      }
+      Scene scene(device, context, width, height, OUTPUT_WIDTH, OUTPUT_HEIGHT, width, height);
+      const std::vector<float> depths(width * height, 0.5f);
+      const ComPtr<ID3D11Texture2D> depth = scene.Create(width, height, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE, depths.data(), 4);
+      const DrawInputs<ID3D11Resource> own = {scene.output.Get(), scene.color.Get(), scene.mvs.Get(), depth.Get(), scene.exposure.Get(), scene.reactive.Get(), scene.transparency.Get()};
+      const auto get_own = [&](size_t i) { return static_cast<ID3D11Texture2D*>(own.*Bridge::BINDINGS[i].field); };
+      for (size_t i = 0; i < Bridge::TEXTURES; ++i)
+      {
+         D3D11_TEXTURE2D_DESC desc;
+         get_own(i)->GetDesc(&desc);
+         message.create[i] = {desc.Width, desc.Height, uint32_t(desc.Format)};
+      }
+      CHECK(helper.Request(Bridge::Command::Create, 5000) && message.success);
+      ComPtr<ID3D11Texture2D> shared[Bridge::TEXTURES], output;
+      for (size_t i = 0; i < Bridge::TEXTURES; ++i)
+      {
+         device5->OpenSharedResource1(open(message.textures[i]).Get(), IID_PPV_ARGS(&shared[i]));
+         CHECK(shared[i]);
+         if (!shared[i])
+            return;
+         if (Bridge::BINDINGS[i].usage == InputUsage::Output)
+            output = shared[i];
+         else
+            context->CopyResource(shared[i].Get(), get_own(i));
+      }
+      message.settings = {.output_width = OUTPUT_WIDTH, .output_height = OUTPUT_HEIGHT, .render_width = width, .render_height = height, .hdr = 1};
+      message.frame = {.width = width, .height = height, .scale_x = float(width), .scale_y = float(height), .fov = 1.f, .near_plane = 0.1f, .far_plane = 1000.f, .exposure = 1.f, .delta = 16.f};
+      const auto draw = [&](Type type, bool draws) {
+         message.provider = uint32_t(type);
+         context4->Signal(fence.Get(), value);
+         context->Flush();
+         message.input_value = value;
+         ++message.frame_index;
+         const bool replied = helper.Request(Bridge::Command::Draw, 30000);
+         CHECK(replied && (message.success != 0) == draws);
+         if (replied) // Otherwise nobody signals it
+            context4->Wait(output_fence.Get(), value + 1);
+         value += 2;
+         return replied;
+      };
+      for (int i = 0; i < 8; ++i)
+      {
+         if (!draw(Type::Fsr3, true))
+            return;
+      }
+      // One the card lacks is refused, which leaves FSR's image, and the helper goes on
+      for (const Type type : {Type::Dlss, Type::Fsr4, Type::XeSS})
+      {
+         if (is_supported(type))
+            continue;
+         std::printf("       without %s\n", std::string(GetTypeName(type)).c_str());
+         if (!draw(type, false))
+            return;
+      }
+      context->CopyResource(scene.output.Get(), output.Get());
+      CHECK(scene.GetError() < 0.05f);
+   }
+}
+
+// When a helper that failed may start again
+void TestAttempts()
+{
+   Bridge::Attempts attempts;
+   CHECK(attempts.CanStart());
+   attempts.OnStartFailed();
+   CHECK(!attempts.CanStart());
+   Bridge::Attempts on_wine;
+   is_wine = true;
+   CHECK(!on_wine.CanStart());
+   is_wine = false;
+   CHECK(!on_wine.CanStart()); // Asked once
+   Bridge::Attempts after_frames;
+   after_frames.OnFrameFailed();
+   CHECK(!after_frames.CanStart());
+   Bridge::Attempts of_other;
+   of_other.OnOtherVersion();
+   CHECK(!of_other.CanStart() && of_other.IsOtherVersion());
+}
+
+// A game that dies while its helper is starting: the job takes the helper with it. Suspended, as one inside a driver's call: it can't see the end of its game.
 void TestDeadGame()
 {
    wchar_t path[MAX_PATH];
@@ -202,15 +324,40 @@ void TestDeadGame()
    for (int i = 0; i < 2000 && !helper; ++i, Sleep(5))
       helper = FindHelperOf(game.dwProcessId);
    CHECK(helper);
-   const HANDLE process = helper ? OpenProcess(SYNCHRONIZE, FALSE, helper) : nullptr;
+   const HANDLE process = helper ? OpenProcess(SYNCHRONIZE | PROCESS_SUSPEND_RESUME | PROCESS_TERMINATE, FALSE, helper) : nullptr;
+   const auto suspend = reinterpret_cast<LONG(NTAPI*)(HANDLE)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSuspendProcess"));
+   CHECK(process && suspend && suspend(process) >= 0);
    TerminateProcess(game.hProcess, 1);
    CHECK(process && WaitForSingleObject(process, 2000) == WAIT_OBJECT_0);
    if (process)
+   {
+      TerminateProcess(process, 1); // What the job left
       CloseHandle(process);
+   }
    CloseHandle(game.hThread);
    CloseHandle(game.hProcess);
 }
 } // namespace
+
+// Null for WARP
+ComPtr<IDXGIAdapter1> FindCard()
+{
+   char name[16] = {};
+   GetEnvironmentVariableA("LUMA_TEST_GPU", name, DWORD(std::size(name)));
+   const UINT vendor = std::string_view(name) == "nvidia" ? 0x10DE : (std::string_view(name) == "amd" ? 0x1002 : 0);
+   ComPtr<IDXGIFactory1> factory;
+   ComPtr<IDXGIAdapter1> adapter;
+   if (!vendor || FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+      return nullptr;
+   for (UINT i = 0; SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i)
+   {
+      DXGI_ADAPTER_DESC1 desc = {};
+      if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == vendor)
+         return adapter;
+   }
+   CHECK(!"the card of LUMA_TEST_GPU");
+   return nullptr;
+}
 
 int main(int argc, char**)
 {
@@ -218,7 +365,8 @@ int main(int argc, char**)
    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_1;
    ComPtr<ID3D11Device> device;
    ComPtr<ID3D11DeviceContext> context;
-   if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1, D3D11_SDK_VERSION, &device, nullptr, &context)))
+   const ComPtr<IDXGIAdapter1> card = FindCard();
+   if (failures || FAILED(D3D11CreateDevice(card.Get(), card ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1, D3D11_SDK_VERSION, &device, nullptr, &context)))
       return 1;
    if (argc > 1) // TestDeadGame's
    {
@@ -235,6 +383,9 @@ int main(int argc, char**)
       FAILED(device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &shader)))
       return 1;
    copy_depth.object = shader;
+
+   std::printf("Attempts\n");
+   TestAttempts();
 
    std::printf("Start\n");
    ULONGLONG start = GetTickCount64();
@@ -283,8 +434,13 @@ int main(int argc, char**)
    std::printf("Shutdown\n");
    start = GetTickCount64();
    Bridge::ReleaseResources(state);
-   CHECK(!FindHelperOf(GetCurrentProcessId()));
    std::printf("       %llu ms\n", GetTickCount64() - start);
+   CHECK(GetTickCount64() - start < 900); // It left when asked, before the time to end it
+   CHECK(!FindHelperOf(GetCurrentProcessId()));
+
+   std::printf("The helper creates\n");
+   TestHelperCreates(device.Get(), context.Get());
+   CHECK(!FindHelperOf(GetCurrentProcessId()));
 
    std::printf("Dead game\n");
    TestDeadGame();

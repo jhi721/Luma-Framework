@@ -33,6 +33,7 @@ struct State
    void* fn_query = nullptr;
    void* fn_dispatch = nullptr;
    void* context = nullptr;
+   uint64_t last_use = 0; // The interop's fence
    int phase_count = 16;
    bool spoof_amd = false;
    ::FidelityFX::Fsr4ModelSupport model_support;

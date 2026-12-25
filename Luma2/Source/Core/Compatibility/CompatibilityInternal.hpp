@@ -10,11 +10,14 @@ namespace Luma {
 namespace Compatibility {
 namespace Ngx {
 void OnModuleLoaded(std::wstring_view name, void* base);
-}
+bool HasGameVulkanSession();
+void WatchVulkan();
+} // namespace Ngx
 
 namespace Streamline {
 void OnModuleLoaded(std::wstring_view name, void* base);
-}
+bool HasGameSession();
+} // namespace Streamline
 
 namespace FidelityFX {
 void OnModuleLoaded(std::wstring_view name, void* base);

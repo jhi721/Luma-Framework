@@ -11,10 +11,13 @@
 #include "System/Modules.hpp"
 
 // Most exports forward to System32\vulkan-1.dll; four entrypoints load it on demand.
+// On 32 bit those are decorated ("_Name@ArgumentsSize"), and GetProcAddress of the plain name (DXVK's) would find nothing.
 #ifdef _WIN64
 #define LUMA_VULKAN_PATH "\\\\.\\GLOBALROOT\\SystemRoot\\System32\\vulkan-1.dll."
+#define LUMA_VULKAN_FUNCTION(name, arguments_size) __pragma(comment(linker, "/EXPORT:" #name))
 #else
 #define LUMA_VULKAN_PATH "\\\\.\\GLOBALROOT\\SystemRoot\\SysWOW64\\vulkan-1.dll."
+#define LUMA_VULKAN_FUNCTION(name, arguments_size) __pragma(comment(linker, "/EXPORT:" #name "=_" #name "@" #arguments_size))
 #endif
 #define LUMA_VULKAN_EXPORT(name) __pragma(comment(linker, "/EXPORT:" #name "=" LUMA_VULKAN_PATH #name))
 
@@ -279,6 +282,10 @@ LUMA_VULKAN_EXPORT(vkUpdateDescriptorSetWithTemplate)
 LUMA_VULKAN_EXPORT(vkUpdateDescriptorSets)
 LUMA_VULKAN_EXPORT(vkWaitForFences)
 LUMA_VULKAN_EXPORT(vkWaitSemaphores)
+LUMA_VULKAN_FUNCTION(vkCreateDevice, 16)
+LUMA_VULKAN_FUNCTION(vkCreateInstance, 12)
+LUMA_VULKAN_FUNCTION(vkGetDeviceProcAddr, 8)
+LUMA_VULKAN_FUNCTION(vkGetInstanceProcAddr, 8)
 
 namespace {
 void* FindSystemExport(const char* name)
@@ -294,25 +301,25 @@ void* FindSystemExport(const char* name)
 
 extern "C"
 {
-   __declspec(dllexport) PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char* name)
+   PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char* name)
    {
       const auto function = reinterpret_cast<PFN_vkGetInstanceProcAddr>(FindSystemExport("vkGetInstanceProcAddr"));
       return function ? function(instance, name) : nullptr;
    }
 
-   __declspec(dllexport) PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char* name)
+   PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char* name)
    {
       const auto function = reinterpret_cast<PFN_vkGetDeviceProcAddr>(FindSystemExport("vkGetDeviceProcAddr"));
       return function ? function(device, name) : nullptr;
    }
 
-   __declspec(dllexport) VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* create_info, const VkAllocationCallbacks* allocator, VkInstance* instance)
+   VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* create_info, const VkAllocationCallbacks* allocator, VkInstance* instance)
    {
       const auto function = reinterpret_cast<PFN_vkCreateInstance>(FindSystemExport("vkCreateInstance"));
       return function ? function(create_info, allocator, instance) : VK_ERROR_INITIALIZATION_FAILED;
    }
 
-   __declspec(dllexport) VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physical_device, const VkDeviceCreateInfo* create_info, const VkAllocationCallbacks* allocator, VkDevice* device)
+   VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physical_device, const VkDeviceCreateInfo* create_info, const VkAllocationCallbacks* allocator, VkDevice* device)
    {
       const auto function = reinterpret_cast<PFN_vkCreateDevice>(FindSystemExport("vkCreateDevice"));
       return function ? function(physical_device, create_info, allocator, device) : VK_ERROR_INITIALIZATION_FAILED;

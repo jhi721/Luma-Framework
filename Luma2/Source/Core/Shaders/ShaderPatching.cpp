@@ -24,8 +24,14 @@
 #ifdef _WIN64
 #include <dxp/sm6/Recipe.hpp>
 #endif
+// From DXP 0.14 on: with an older one Luma patches D3D's shaders only
+#if __has_include(<dxp/spirv/Recipe.hpp>)
+#include <dxp/spirv/Recipe.hpp>
+#define LUMA_HAS_SPIRV_RECIPES 1
+#endif
 #endif
 
+#include "Game/GameRegistry.hpp"
 #include "Resources/ResourceBindings.hpp"
 #include "Resources/LumaCBuffers.hpp"
 #include "Resources/ResourceDatabase.hpp"
@@ -37,6 +43,7 @@
 #include "Shaders/ShaderContainer.hpp"
 #include "Shaders/ShaderDatabase.hpp"
 #include "Shaders/ShaderInvariants.hpp"
+#include "Shaders/ShaderSpirv.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShaderVariants.hpp"
@@ -83,12 +90,13 @@ struct RecipeOptions
 std::unordered_map<std::string, RecipeOptions> recipe_options;
 bool has_sync_recipes = false;
 bool needed = false;
+bool has_spirv_recipes = false; // Or, in Development builds, may get some while the game runs
 std::atomic<bool> loaded = true;
 
 #if DEVELOPMENT || TEST
 std::string GetDumpName(const Database::Shader& shader)
 {
-   return std::format("0x{:08X}.patched{}{}.cso", shader.hash, shader.target.empty() ? "" : ".", shader.target);
+   return std::format("0x{:08X}.patched{}{}.{}", shader.hash, shader.target.empty() ? "" : ".", shader.target, Spirv::IsSpirv(shader.bytecode) ? "spv" : "cso");
 }
 
 // The patched shader next to the game's dumps
@@ -107,6 +115,20 @@ void Dump(const Database::Shader& shader, std::span<const uint8_t> bytecode)
 // The game's bytecode patch on `shader`: its container with the new instructions, empty if the game left it as it is
 std::vector<uint8_t> RunCallback(BytecodePatcher patcher, const Database::Shader& shader)
 {
+   if (Spirv::IsSpirv(shader.bytecode))
+   {
+      std::optional<std::vector<uint8_t>> patched = patcher(shader.stage, shader.hash, shader.bytecode, shader.bytecode);
+      // A module with several entry points is offered as each of its stages, until the game patches it
+      for (size_t i = 0; !patched && i < STAGE_COUNT; i++)
+      {
+         if (const ShaderStage stage = ShaderStage(i); stage != shader.stage && shader.stages.Has(stage))
+            patched = patcher(stage, shader.hash, shader.bytecode, shader.bytecode);
+      }
+      if (!patched || Spirv::IsSpirv(*patched))
+         return std::move(patched).value_or(std::vector<uint8_t>());
+      Log::Error("Shaders: the game's patch of 0x{:08X} isn't a SPIR-V module, it's ignored", shader.hash);
+      return {};
+   }
    const std::span<const uint8_t> code = Container::GetProgramCode(shader.bytecode);
    if (code.empty())
       return {};
@@ -119,9 +141,15 @@ std::vector<uint8_t> RunCallback(BytecodePatcher patcher, const Database::Shader
    return container;
 }
 
-Variants::Variant MakeVariant(uint32_t hash, std::string file, std::shared_ptr<const CompiledShader> compiled)
+// Where the API has the bindings Luma adds: D3D12's space, Vulkan's descriptor set. D3D11 keeps SM5.0, which has no spaces.
+uint32_t GetLumaSpace(Api api)
 {
-   return {.hash = hash, .source = Variants::Source::Patch, .priority = Variants::PATCH_PRIORITY, .file = std::move(file), .compiled = std::move(compiled)};
+   switch (api)
+   {
+   case Api::D3D12: return Resources::Bindings::GetOptions().d3d12_space;
+   case Api::Vulkan: return Resources::Bindings::VULKAN_SET;
+   default: return 0;
+   }
 }
 
 #if LUMA_USE_DXP
@@ -129,13 +157,30 @@ enum class ShaderModel : uint8_t
 {
    Sm5,
    Sm6,
+   Spirv,
 };
 
+// Also the name of its folder in Recipes
+constexpr std::string_view GetModelName(ShaderModel model)
+{
+   switch (model)
+   {
+   case ShaderModel::Sm5: return "SM5";
+   case ShaderModel::Sm6: return "SM6";
+   default: return "SPIRV";
+   }
+}
+
+using ParsedRecipe = std::variant<std::shared_ptr<const dxp::sm5::Recipe>
 #ifdef _WIN64
-using ParsedRecipe = std::variant<std::shared_ptr<const dxp::sm5::Recipe>, std::shared_ptr<const dxp::sm6::Recipe>>;
-#else
-using ParsedRecipe = std::variant<std::shared_ptr<const dxp::sm5::Recipe>>;
+   ,
+   std::shared_ptr<const dxp::sm6::Recipe>
 #endif
+#ifdef LUMA_HAS_SPIRV_RECIPES
+   ,
+   std::shared_ptr<const dxp::spirv::Recipe>
+#endif
+   >;
 
 // Recipe settings point at these strings. Keep each recipe in the deque, including when its file is removed.
 struct Recipe
@@ -163,7 +208,7 @@ struct Recipe
    bool default_enabled = true;
    Mode mode = Mode::Async;
    std::vector<Env> env;
-   // The recipe's LUMA_SPACE, typed by its default: the host's value, not a setting (Luma's space on D3D12, 0 on D3D11)
+   // The recipe's LUMA_SPACE, typed by its default: the host's value, not a setting (GetLumaSpace)
    std::optional<dxp::PrimitiveValue> luma_space;
    // Replaced by a reload under recipes_mutex.
    std::optional<ParsedRecipe> parsed;
@@ -197,9 +242,8 @@ using Chain = std::vector<Link>;
 // Immutable snapshots shared by creation threads and workers. Invalidated under recipes_mutex.
 std::map<Api, std::shared_ptr<const Chain>> chains;
 
-constexpr std::pair<std::string_view, ShaderStage> SM5_STAGE_FOLDERS[] = {{"VS", ShaderStage::Vertex}, {"HS", ShaderStage::Hull}, {"DS", ShaderStage::Domain},
-   {"GS", ShaderStage::Geometry}, {"PS", ShaderStage::Pixel}, {"CS", ShaderStage::Compute}};
-constexpr std::pair<std::string_view, ShaderStage> SM6_STAGE_FOLDERS[] = {{"VS", ShaderStage::Vertex}, {"HS", ShaderStage::Hull}, {"DS", ShaderStage::Domain},
+// SM5 has none of the last two
+constexpr std::pair<std::string_view, ShaderStage> STAGE_FOLDERS[] = {{"VS", ShaderStage::Vertex}, {"HS", ShaderStage::Hull}, {"DS", ShaderStage::Domain},
    {"GS", ShaderStage::Geometry}, {"PS", ShaderStage::Pixel}, {"CS", ShaderStage::Compute}, {"AS", ShaderStage::Amplification}, {"MS", ShaderStage::Mesh}};
 
 std::optional<std::string> ReadFile(const std::filesystem::path& path)
@@ -276,34 +320,40 @@ void Parse(Recipe& recipe)
       return;
    }
    // Before DXP runs: a crash inside it (it can't report one) then names the recipe
-   Log::Info("Shaders: parsing {} recipe {}", recipe.model == ShaderModel::Sm6 ? "SM6" : "SM5", recipe.identity);
+   Log::Info("Shaders: parsing {} recipe {}", GetModelName(recipe.model), recipe.identity);
+   const auto parse = [&]<typename T>(std::type_identity<T>) {
+      auto parsed = T::ParseFromText(*text, recipe.identity);
+      // Executing it does this too, but then it fails on every shader and takes the other recipes' patches with it
+      if (const auto valid = parsed ? ValidateRecipe(*parsed) : std::expected<void, std::string>(); !valid)
+         parsed = std::unexpected(valid.error());
+      if (parsed)
+      {
+         recipe.parsed = std::make_shared<const T>(std::move(*parsed));
+         return true;
+      }
+      // Its shaders go back to the game's until it's fixed and reloaded
+      recipe.error = parsed.error();
+      recipe.parsed.reset();
+      Log::Error("Shaders: {} recipe {} doesn't parse: {}", GetModelName(recipe.model), recipe.identity, recipe.error);
+      return false;
+   };
+   bool parsed = false;
+   switch (recipe.model)
+   {
+   case ShaderModel::Sm5: parsed = parse(std::type_identity<dxp::sm5::Recipe>{}); break;
+   case ShaderModel::Sm6:
 #ifdef _WIN64
-   if (recipe.model == ShaderModel::Sm6)
-   {
-      auto parsed = dxp::sm6::Recipe::ParseFromText(*text, recipe.identity);
-      if (!parsed)
-      {
-         recipe.error = parsed.error();
-         recipe.parsed.reset();
-         Log::Error("Shaders: SM6 recipe {} doesn't parse: {}", recipe.identity, recipe.error);
-         return;
-      }
-      recipe.parsed = std::make_shared<const dxp::sm6::Recipe>(std::move(*parsed));
-   }
-   else
+      parsed = parse(std::type_identity<dxp::sm6::Recipe>{});
 #endif
-   {
-      auto parsed = dxp::sm5::Recipe::ParseFromText(*text, recipe.identity);
-      if (!parsed)
-      {
-         // Its shaders go back to the game's until it's fixed and reloaded
-         recipe.error = parsed.error();
-         recipe.parsed.reset();
-         Log::Error("Shaders: SM5 recipe {} doesn't parse: {}", recipe.identity, recipe.error);
-         return;
-      }
-      recipe.parsed = std::make_shared<const dxp::sm5::Recipe>(std::move(*parsed));
+      break;
+   case ShaderModel::Spirv:
+#ifdef LUMA_HAS_SPIRV_RECIPES
+      parsed = parse(std::type_identity<dxp::spirv::Recipe>{});
+#endif
+      break;
    }
+   if (!parsed)
+      return;
    recipe.error.clear();
    recipe.content = Utils::Hash::Name(*text);
    recipe.luma_space.reset();
@@ -312,7 +362,18 @@ void Parse(Recipe& recipe)
       recipe.luma_space = it->second;
 }
 
-// The recipe files under Recipes/SM5 and Recipes/SM6: each model root for any stage, its stage folders for one.
+// Whether `name`, a recipe's identity or that without its model ("Global/PS/example.recipe.yml"), is this one's
+bool IsNamed(std::string_view name, std::string_view identity, ShaderModel model)
+{
+   if (name == identity)
+      return true;
+   const std::string folder = std::format("{}/", GetModelName(model));
+   const size_t start = identity.find(folder);
+   return start != std::string_view::npos && name.size() == identity.size() - folder.size() && name.starts_with(identity.substr(0, start)) &&
+      name.substr(start) == identity.substr(start + folder.size());
+}
+
+// The recipe files under Recipes/SM5, Recipes/SM6 and Recipes/SPIRV, of the APIs the game has: each model root for any stage, its stage folders for one.
 void Scan(std::deque<Recipe>& found, const std::filesystem::path& root, std::string_view prefix)
 {
    const auto scan_folder = [&](const std::filesystem::path& folder, ShaderModel model, std::optional<ShaderStage> stage, std::string_view stage_name) {
@@ -329,7 +390,7 @@ void Scan(std::deque<Recipe>& found, const std::filesystem::path& root, std::str
       {
          std::string identity(prefix);
          identity += Utils::Strings::ToUtf8(std::filesystem::path(path.lexically_relative(root).generic_wstring()));
-         if (!prefix.empty() && !global_recipes.contains(identity))
+         if (!prefix.empty() && std::ranges::none_of(global_recipes, [&](const std::string& name) { return IsNamed(name, identity, model); }))
             continue;
          Recipe& recipe = found.emplace_back();
          recipe.identity = std::move(identity);
@@ -339,7 +400,10 @@ void Scan(std::deque<Recipe>& found, const std::filesystem::path& root, std::str
          recipe.stage_name = stage_name;
       }
    };
-   const auto scan_model = [&](const std::filesystem::path& model_root, ShaderModel model, std::span<const std::pair<std::string_view, ShaderStage>> stages) {
+   const auto scan_model = [&](ShaderModel model, ApiSet apis, std::span<const std::pair<std::string_view, ShaderStage>> stages) {
+      if (!Game::Registry::GetSupportedApis().Intersects(apis))
+         return;
+      const std::filesystem::path model_root = root / GetModelName(model);
       scan_folder(model_root, model, std::nullopt, {});
       for (const auto& [name, stage] : stages)
          scan_folder(model_root / name, model, stage, name);
@@ -348,12 +412,15 @@ void Scan(std::deque<Recipe>& found, const std::filesystem::path& root, std::str
       {
          const std::string name = Utils::Strings::ToUtf8(it->path().filename());
          if (it->is_directory(error) && !std::ranges::contains(stages, name, &std::pair<std::string_view, ShaderStage>::first))
-            Log::Warning("Shaders: recipe folder {}/{} isn't a valid stage, it's ignored", model == ShaderModel::Sm6 ? "SM6" : "SM5", name);
+            Log::Warning("Shaders: recipe folder {}/{} isn't a valid stage, it's ignored", GetModelName(model), name);
       }
    };
-   scan_model(root / "SM5", ShaderModel::Sm5, SM5_STAGE_FOLDERS);
+   scan_model(ShaderModel::Sm5, {Api::D3D11, Api::D3D12}, std::span(STAGE_FOLDERS).first<6>());
 #ifdef _WIN64
-   scan_model(root / "SM6", ShaderModel::Sm6, SM6_STAGE_FOLDERS);
+   scan_model(ShaderModel::Sm6, {Api::D3D11, Api::D3D12}, STAGE_FOLDERS);
+#endif
+#ifdef LUMA_HAS_SPIRV_RECIPES
+   scan_model(ShaderModel::Spirv, {Api::Vulkan}, STAGE_FOLDERS);
 #endif
    // Global also holds engine-specific recipes loaded directly by their consumers.
    if (!prefix.empty())
@@ -362,10 +429,10 @@ void Scan(std::deque<Recipe>& found, const std::filesystem::path& root, std::str
    for (std::filesystem::directory_iterator it(root, error), end; !error && it != end; it.increment(error))
    {
       const std::string name = Utils::Strings::ToUtf8(it->path().filename());
-      if (it->is_directory(error) && name != "SM5" && name != "SM6")
-         Log::Warning("Shaders: recipe folder {} must live under Recipes/SM5 or Recipes/SM6, it's ignored", name);
+      if (it->is_directory(error) && name != "SM5" && name != "SM6" && name != "SPIRV")
+         Log::Warning("Shaders: recipe folder {} must live under Recipes/SM5, Recipes/SM6 or Recipes/SPIRV, it's ignored", name);
       else if (it->is_regular_file(error) && name.ends_with(".recipe.yml"))
-         Log::Warning("Shaders: recipe {} must live under Recipes/SM5 or Recipes/SM6, it's ignored", name);
+         Log::Warning("Shaders: recipe {} must live under Recipes/SM5, Recipes/SM6 or Recipes/SPIRV, it's ignored", name);
    }
 }
 
@@ -462,10 +529,13 @@ std::vector<const Settings::Setting*> ReadRecipes()
       if (recipe.key.empty())
       {
          ReadMeta(recipe);
-         if (const auto it = recipe_options.find(recipe.identity); it != recipe_options.end())
+         for (const auto& [name, set] : recipe_options)
          {
-            recipe.default_enabled = it->second.default_enabled.value_or(recipe.default_enabled);
-            recipe.mode = it->second.mode;
+            if (!IsNamed(name, recipe.identity, recipe.model))
+               continue;
+            recipe.default_enabled = set.default_enabled.value_or(recipe.default_enabled);
+            if (set.mode == Mode::Sync)
+               recipe.mode = Mode::Sync;
          }
          if (recipe.parsed)
             RegisterSettings(recipe, added_settings);
@@ -498,12 +568,10 @@ std::shared_ptr<const Chain> MakeChain(Api api)
          link.options.SetEnv(variable.name, value);
          link.key += std::format(";{}={}", variable.name, ToText(value));
       }
-      // D3D12 gets the recipe's additions in Luma's space (SM5.1 with `upgrade_to_sm51: auto`), D3D11 keeps SM5.0 in space 0. In the
-      // key, so the two APIs never share a cache entry.
+      // D3D12's shader becomes SM5.1 to name it (`upgrade_to_sm51: auto`). In the key, so D3D11 and D3D12 never share a cache entry.
       if (recipe.luma_space)
       {
-         const int32_t space = api == Api::D3D12 ? int32_t(Resources::Bindings::GetOptions().d3d12_space) : 0;
-         const dxp::PrimitiveValue value = FromSetting(Settings::Value(space), *recipe.luma_space);
+         const dxp::PrimitiveValue value = FromSetting(Settings::Value(int32_t(GetLumaSpace(api))), *recipe.luma_space);
          link.options.SetEnv(std::string(LUMA_SPACE), value);
          link.key += std::format(";{}={}", LUMA_SPACE, ToText(value));
       }
@@ -577,15 +645,14 @@ struct ChainResult
    std::string report;
 };
 
-ChainResult RunChain(const Database::Shader& shader, const Chain& chain, bool dxil, bool sync)
+ChainResult RunChain(const Database::Shader& shader, const Chain& chain, ShaderModel model, bool sync)
 {
    ChainResult result;
-   const ShaderModel target_model = dxil ? ShaderModel::Sm6 : ShaderModel::Sm5;
    std::string chain_key = std::format("dxp {}", DXP_VERSION_STRING);
    std::vector<const Link*> links;
    for (const Link& link : chain)
    {
-      if (link.model != target_model || (link.stage && *link.stage != shader.stage))
+      if (link.model != model || (link.stage && !shader.stages.Has(*link.stage)))
          continue;
       if (sync && link.mode == Mode::Async)
       {
@@ -669,7 +736,7 @@ ChainResult RunChain(const Database::Shader& shader, const Chain& chain, bool dx
    }
    if (!result.error.empty())
       return result;
-   if (dxil && !code.empty() && !Compiler::IsSignedDxil(code))
+   if (model == ShaderModel::Sm6 && !code.empty() && !Compiler::IsSignedDxil(code))
    {
       if (std::expected<Bytecode, std::string> signed_dxil = Compiler::SignDxil(code))
          code = std::move(*signed_dxil);
@@ -715,27 +782,32 @@ struct Job
    std::vector<Outcome> outcomes;
 };
 
-// D3D12 binds Luma's cbuffers at their root slots and its textures through its table, all in its space: a binding elsewhere can't be
-// read. An empty string when it's where D3D12 has it.
-std::string CheckD3D12Register(const BindingInfo& binding, uint32_t entry)
+// D3D12 and Vulkan bind Luma's cbuffers at their slots and its textures and samplers through its table or set, all in its space: a binding
+// elsewhere can't be read. An empty string when it's where the API has it.
+std::string CheckRegister(Api api, const BindingInfo& binding, std::optional<uint32_t> entry)
 {
-   const uint32_t space = Resources::Bindings::GetOptions().d3d12_space;
+   const uint32_t space = GetLumaSpace(api);
+   const std::string_view api_name = api == Api::Vulkan ? "Vulkan" : "D3D12";
    if (binding.kind == "cbuffer")
    {
-      const std::optional<uint32_t> root_index = Resources::LumaCBuffers::GetRootIndex(entry);
+      const std::optional<uint32_t> root_index = entry ? Resources::LumaCBuffers::GetRootIndex(*entry) : std::nullopt;
       const Resources::LumaCBuffers::Options& cbuffers = Resources::LumaCBuffers::GetOptions();
       const uint32_t slot = root_index == 0 ? cbuffers.settings_slot : cbuffers.data_slot;
       if (root_index && binding.slot == slot && binding.space == space)
          return {};
-      return std::format("cbuffer \"{}\" is at b{} space{}, D3D12 binds it at b{} space{} (the recipe's `space: LUMA_SPACE`)\n", binding.handle, binding.slot,
-         binding.space, slot, space);
+      return std::format("cbuffer \"{}\" is at b{} space{}, {} binds it at b{} space{} (the recipe's LUMA_SPACE)\n", binding.handle, binding.slot, binding.space,
+         api_name, slot, space);
    }
-   const uint32_t first = Resources::Bindings::D3D12_FIRST_TEXTURE_REGISTER;
-   const uint32_t last = first + Resources::Bindings::D3D12_TEXTURE_REGISTERS - 1;
+   static_assert(Resources::Bindings::VULKAN_FIRST_TEXTURE == Resources::Bindings::D3D12_FIRST_TEXTURE_REGISTER);
+   static_assert(Resources::Bindings::VULKAN_TEXTURES == Resources::Bindings::D3D12_TEXTURE_REGISTERS);
+   const bool sampler = binding.kind == "sampler";
+   const uint32_t first = sampler ? Resources::Bindings::VULKAN_FIRST_SAMPLER : Resources::Bindings::D3D12_FIRST_TEXTURE_REGISTER;
+   const uint32_t last = first + (sampler ? Resources::Bindings::D3D12_STATIC_SAMPLERS : Resources::Bindings::D3D12_TEXTURE_REGISTERS) - 1;
    if (binding.space == space && binding.slot >= first && binding.slot <= last)
       return {};
-   return std::format("texture \"{}\" is at t{} space{}, D3D12 reads Luma's textures at t{} to t{} space{} (`space: LUMA_SPACE` and `reverse_bind`)\n",
-      binding.handle, binding.slot, binding.space, first, last, space);
+   const char type = sampler ? 's' : 't';
+   return std::format("{} \"{}\" is at {}{} space{}, {} has Luma's at {}{} to {}{} space{} (the recipe's LUMA_SPACE{})\n", binding.kind, binding.handle, type, binding.slot,
+      binding.space, api_name, type, first, type, last, space, api == Api::D3D12 ? " and `reverse_bind`" : "");
 }
 
 // Temps and signature inputs/outputs a recipe adds live in the shader: nothing for Luma to bind. ("other" is how older cache
@@ -746,7 +818,7 @@ bool IsInShader(std::string_view kind)
 }
 
 // The requests of a patch's bindings, by Resources::Database name. False, with `info.error`, when one can't be had.
-bool ResolveBindings(PatchInfo& info, std::vector<Request>& requests, bool d3d12)
+bool ResolveBindings(PatchInfo& info, std::vector<Request>& requests, Api api)
 {
    bool usable = true;
    for (BindingInfo& binding : info.bindings)
@@ -754,6 +826,15 @@ bool ResolveBindings(PatchInfo& info, std::vector<Request>& requests, bool d3d12
       if (IsInShader(binding.kind))
       {
          binding.resolved = true;
+         continue;
+      }
+      // Luma's static samplers have no entry, they are known by their binding
+      if (api == Api::Vulkan && binding.kind == "sampler")
+      {
+         const std::string error = CheckRegister(api, binding, {});
+         binding.resolved = error.empty();
+         usable &= binding.resolved;
+         info.error += error;
          continue;
       }
       const std::optional<uint32_t> entry = Resources::Database::Find(Utils::Hash::Name(binding.handle));
@@ -768,9 +849,9 @@ bool ResolveBindings(PatchInfo& info, std::vector<Request>& requests, bool d3d12
          usable = false;
          continue;
       }
-      if (d3d12)
+      if (api != Api::D3D11)
       {
-         if (const std::string error = CheckD3D12Register(binding, *entry); !error.empty())
+         if (const std::string error = CheckRegister(api, binding, entry); !error.empty())
          {
             info.error += error;
             usable = false;
@@ -802,9 +883,13 @@ Outcome Patch(const Database::Shader& shader, const Job& job)
 #if LUMA_USE_DXP
    if (bytecode.empty() && job.chain && !job.chain->empty())
    {
-      const std::optional<Container::Program> program = Container::GetProgram(shader.bytecode);
-      const bool dxil = program && program->dxil;
-      ChainResult result = RunChain(shader, *job.chain, dxil, job.sync);
+      ShaderModel model = ShaderModel::Spirv;
+      if (!Spirv::IsSpirv(shader.bytecode))
+      {
+         const std::optional<Container::Program> program = Container::GetProgram(shader.bytecode);
+         model = program && program->dxil ? ShaderModel::Sm6 : ShaderModel::Sm5;
+      }
+      ChainResult result = RunChain(shader, *job.chain, model, job.sync);
       outcome.has_async = result.has_async;
       outcome.considered = result.ran;
       info.cached = result.cached;
@@ -819,15 +904,28 @@ Outcome Patch(const Database::Shader& shader, const Job& job)
    if (bytecode.empty())
       return outcome;
    std::vector<Request> requests;
-   if (!info.error.empty() || !ResolveBindings(info, requests, job.api == Api::D3D12))
+   if (!info.error.empty() || !ResolveBindings(info, requests, job.api))
       return outcome;
 #if DEVELOPMENT || TEST
    if (!info.cached)
       Dump(shader, bytecode);
 #endif
    auto compiled = std::make_shared<CompiledShader>();
+   if (job.api == Api::Vulkan)
+   {
+      const std::optional<Spirv::Module> module = Spirv::Reflect(bytecode);
+      const std::optional<Spirv::Module> original = Spirv::Reflect(shader.bytecode);
+      if (!module || !original)
+      {
+         info.error = "The patch isn't SPIR-V";
+         return outcome;
+      }
+      AddRequests(*compiled, *module, &*original);
+      requests = std::move(compiled->requests);
+   }
    compiled->bytecode = std::move(bytecode);
    compiled->requests = std::move(requests);
+   compiled->is_patch = true;
    outcome.compiled = std::move(compiled);
    return outcome;
 }
@@ -863,14 +961,13 @@ System::Jobs::Outcome Publish(Store& store, Job& job)
             continue;
          if (job.sync && outcome.info.callback && loaded)
             state.sync_patched.insert(hash);
-         const bool considered = outcome.considered;
          outcome.info.patched = outcome.compiled && loaded;
          if (outcome.info.patched)
          {
             std::string file = outcome.info.callback ? "the game's bytecode patch" : "";
             for (const std::string& recipe : outcome.info.recipes)
                file += (file.empty() ? "" : ", ") + recipe;
-            changed.push_back(MakeVariant(hash, std::move(file), std::move(outcome.compiled)));
+            changed.push_back({.hash = hash, .source = Variants::Source::Patch, .priority = Variants::PATCH_PRIORITY, .file = std::move(file), .compiled = std::move(outcome.compiled)});
             patched++;
             cached += outcome.info.cached;
          }
@@ -879,7 +976,7 @@ System::Jobs::Outcome Publish(Store& store, Job& job)
             removed.push_back(hash);
             failed += !outcome.info.error.empty();
          }
-         if (considered)
+         if (outcome.considered)
             state.patches.insert_or_assign(hash, std::move(outcome.info));
          else
             state.patches.erase(hash);
@@ -1014,22 +1111,37 @@ void Register()
       Log::Info("Shaders: found {} recipe{}", recipes.size(), recipes.size() == 1 ? "" : "s");
    // A recipe can be added after startup. Keep original bytecode and pipeline descriptions even with an empty Recipes folder.
    needed = true;
+#ifdef LUMA_HAS_SPIRV_RECIPES
+#if DEVELOPMENT
+   has_spirv_recipes = Game::Registry::GetSupportedApis().Has(Api::Vulkan);
+#else
+   has_spirv_recipes = std::ranges::contains(recipes, ShaderModel::Spirv, &Recipe::model);
+#endif
+#endif
 #else
    std::error_code error;
    if (std::filesystem::exists(System::Paths::GetRecipes(), error) && !std::filesystem::is_empty(System::Paths::GetRecipes(), error))
       Log::Warning("Shaders: this build has no DXP (UseLumaDXP), the recipes are ignored");
 #endif
-   needed |= options.patch_sync != nullptr || options.patch_async != nullptr;
+   needed |= options.patch_sync || options.patch_async;
    if (needed)
       Settings::AddChangeListener(&OnSettingChanged);
 }
 
+bool PatchesSpirv()
+{
+   return options.patch_sync || options.patch_async || has_spirv_recipes;
+}
+
 bool IsSupported()
 {
+   if (PatchesSpirv() && Game::Registry::HasSupportedApi({Api::Vulkan}))
+      return true;
+   const bool supported = Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12});
 #if LUMA_USE_DXP
-   return Shaders::IsSupported();
+   return supported;
 #else
-   return Shaders::IsSupported() && IsNeeded();
+   return supported && IsNeeded();
 #endif
 }
 
@@ -1205,7 +1317,7 @@ std::vector<RecipeInfo> GetRecipes([[maybe_unused]] const Store* store)
          info.path = recipe.path;
          info.name = recipe.name;
          info.description = recipe.description;
-         info.shader_model = recipe.model == ShaderModel::Sm6 ? "SM6" : "SM5";
+         info.shader_model = GetModelName(recipe.model);
          info.stage = recipe.stage_name;
          info.key = recipe.key;
          info.mode = recipe.mode;

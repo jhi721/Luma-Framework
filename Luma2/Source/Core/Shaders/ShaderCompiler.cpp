@@ -18,7 +18,9 @@
 
 #include "Log/Log.hpp"
 #include "Notifications/NotificationsModule.hpp"
+#include "Shaders/ShaderCompilerBridge.hpp"
 #include "Shaders/ShaderContainer.hpp"
+#include "Shaders/ShaderSpirv.hpp"
 #include "System/Modules.hpp"
 #include "System/Paths.hpp"
 #include "Utils/Strings.hpp"
@@ -48,6 +50,10 @@ Library library;
 std::once_flag load_once;
 DxcLibrary dxc_library;
 std::once_flag dxc_load_once;
+DxcCreateInstanceProc create_spirv_instance = nullptr;
+std::once_flag spirv_load_once;
+constexpr std::string_view SPIRV_SUFFIX = "_spirv";
+constexpr std::string_view OWN_SPIRV_SUFFIX = "_own_spirv";
 
 uint64_t GetProductVersion(const std::filesystem::path& path)
 {
@@ -160,6 +166,50 @@ const DxcLibrary& GetDxc()
    return dxc_library;
 }
 
+// The Windows SDK's DXC is built without SPIR-V, so Vulkan has its own: the one shipped with the mod, or the Vulkan SDK's
+void LoadSpirvDxc()
+{
+   std::vector<std::filesystem::path> paths = {System::Paths::GetRoot() / L"Bin" / L"DXC-SPIRV" / L"dxcompiler.dll"};
+   if (std::filesystem::path path = Spirv::FindSdkFile(L"dxcompiler.dll"); !path.empty())
+      paths.push_back(std::move(path));
+   for (const std::filesystem::path& path : paths)
+   {
+      std::error_code error;
+      if (!std::filesystem::is_regular_file(path, error))
+         continue;
+      const HMODULE module = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+      if (!module)
+      {
+         Log::Warning("Shaders: {} couldn't be loaded ({})", Utils::Strings::ToUtf8(path), GetLastError());
+         continue;
+      }
+      create_spirv_instance = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(module, "DxcCreateInstance"));
+      Log::Info("Shaders: compiling SPIR-V with {}", Utils::Strings::ToUtf8(path));
+      return;
+   }
+   Log::Error("Shaders: no DXC with SPIR-V in \"Luma\\Bin\\DXC-SPIRV\", no Vulkan shader can be compiled");
+}
+
+struct DxcTools
+{
+   ComPtr<IDxcUtils> utils;
+   ComPtr<IDxcCompiler3> compiler;
+};
+
+// The error says why there are none
+std::expected<DxcTools, std::string> CreateDxc(bool spirv)
+{
+   if (spirv)
+      std::call_once(spirv_load_once, &LoadSpirvDxc);
+   const DxcCreateInstanceProc create_instance = spirv ? create_spirv_instance : GetDxc().create_instance;
+   if (!create_instance)
+      return std::unexpected(spirv ? "there's no DXC with SPIR-V" : "dxcompiler.dll isn't loaded");
+   DxcTools tools;
+   if (FAILED(create_instance(CLSID_DxcUtils, IID_PPV_ARGS(&tools.utils))) || FAILED(create_instance(CLSID_DxcCompiler, IID_PPV_ARGS(&tools.compiler))))
+      return std::unexpected("DXC interfaces couldn't be created");
+   return tools;
+}
+
 // Compare product versions because System32 uses a different file version scheme.
 // Prefer the system compiler on ties, as it may already be loaded by the game.
 void Load()
@@ -189,28 +239,15 @@ const Library& GetLibrary()
    return library;
 }
 
-std::optional<std::string> ReadPath(const std::filesystem::path& path)
+std::optional<std::string> ReadFile(std::vector<SourceFile>& sources, std::span<const std::filesystem::path> roots, std::string_view file, std::filesystem::path* resolved = nullptr)
 {
-   std::ifstream stream(path, std::ios::binary);
-   if (!stream)
-      return std::nullopt;
-   return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
-}
-
-std::optional<std::string> ReadRelative(std::span<const std::filesystem::path> roots, const std::filesystem::path& relative, std::filesystem::path* resolved = nullptr)
-{
-   const std::filesystem::path path = System::Paths::Find(roots, relative);
+   const std::filesystem::path path = System::Paths::Find(roots, std::filesystem::path(std::u8string(file.begin(), file.end())));
    if (path.empty())
       return std::nullopt;
-   std::optional<std::string> text = ReadPath(path);
+   std::optional<std::string> text = ReadPath(sources, path);
    if (text && resolved)
       *resolved = path;
    return text;
-}
-
-std::optional<std::string> ReadFile(std::span<const std::filesystem::path> roots, std::string_view file, std::filesystem::path* resolved = nullptr)
-{
-   return ReadRelative(roots, std::filesystem::path(std::u8string(file.begin(), file.end())), resolved);
 }
 
 bool IsInRoots(std::span<const std::filesystem::path> roots, const std::filesystem::path& path)
@@ -224,11 +261,11 @@ bool IsInRoots(std::span<const std::filesystem::path> roots, const std::filesyst
 struct Include final : ID3DInclude
 {
    std::span<const std::filesystem::path> roots;
-   std::vector<std::filesystem::path> dependencies;
+   std::vector<SourceFile>& sources;
    // Where each open buffer came from: a quoted include is first looked up next to the file that includes it
    std::unordered_map<LPCVOID, std::filesystem::path> opened;
 
-   explicit Include(std::span<const std::filesystem::path> roots) : roots(roots) {}
+   Include(std::span<const std::filesystem::path> roots, std::vector<SourceFile>& sources) : roots(roots), sources(sources) {}
 
    HRESULT STDMETHODCALLTYPE Open(D3D_INCLUDE_TYPE type, LPCSTR name, LPCVOID parent_data, LPCVOID* data, UINT* size) override
    {
@@ -237,11 +274,11 @@ struct Include final : ID3DInclude
       if (const auto parent = type == D3D_INCLUDE_LOCAL ? opened.find(parent_data) : opened.end(); parent != opened.end())
       {
          const std::filesystem::path sibling = (parent->second.parent_path() / std::filesystem::path(std::u8string(name, name + std::strlen(name)))).lexically_normal();
-         if (IsInRoots(roots, sibling) && (text = ReadPath(sibling)))
+         if (IsInRoots(roots, sibling) && (text = ReadPath(sources, sibling)))
             resolved = sibling;
       }
       if (!text)
-         text = ReadFile(roots, name, &resolved);
+         text = ReadFile(sources, roots, name, &resolved);
       if (!text)
          return E_FAIL;
       char* copy = static_cast<char*>(std::malloc(text->size() + 1));
@@ -249,11 +286,7 @@ struct Include final : ID3DInclude
       *data = copy;
       *size = UINT(text->size());
       if (!resolved.empty())
-      {
-         if (!std::ranges::contains(dependencies, resolved))
-            dependencies.push_back(resolved);
          opened[copy] = std::move(resolved);
-      }
       return S_OK;
    }
 
@@ -328,9 +361,10 @@ struct DxcInclude final : IDxcIncludeHandler
 {
    IDxcUtils* utils = nullptr;
    std::span<const std::filesystem::path> roots;
-   std::vector<std::filesystem::path> dependencies;
+   std::vector<SourceFile>& sources;
+   std::vector<std::string>* lookups = nullptr;
 
-   DxcInclude(IDxcUtils* utils, std::span<const std::filesystem::path> roots) : utils(utils), roots(roots) {}
+   DxcInclude(IDxcUtils* utils, std::span<const std::filesystem::path> roots, std::vector<SourceFile>& sources) : utils(utils), roots(roots), sources(sources) {}
 
    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override
    {
@@ -355,12 +389,11 @@ struct DxcInclude final : IDxcIncludeHandler
       std::ranges::replace(normalized, '\\', '/');
       while (normalized.starts_with("./"))
          normalized.erase(0, 2);
-      std::filesystem::path resolved;
-      const std::optional<std::string> text = ReadFile(roots, normalized, &resolved);
+      const std::optional<std::string> text = ReadFile(sources, roots, normalized);
+      if (lookups && !std::ranges::contains(*lookups, normalized))
+         lookups->push_back(normalized);
       if (!text)
          return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
-      if (!resolved.empty() && !std::ranges::contains(dependencies, resolved))
-         dependencies.push_back(std::move(resolved));
       ComPtr<IDxcBlobEncoding> blob;
       const HRESULT hr = utils->CreateBlob(text->data(), UINT32(text->size()), DXC_CP_UTF8, &blob);
       if (FAILED(hr))
@@ -396,50 +429,64 @@ std::vector<std::wstring> BuildDxcDefineArgs(std::span<const Define> defines)
    return args;
 }
 
-Preprocessed PreprocessDxc(std::span<const std::filesystem::path> roots, std::string_view file, std::span<const Define> defines)
+// The oldest environment that has the shader model's features: a game's device can be a Vulkan 1.0 one (DOOM's)
+void AddSpirvArgs(std::vector<std::wstring>& args, std::string_view target)
 {
-   const DxcLibrary& dxc = GetDxc();
-   if (!dxc.create_instance)
-      return {{}, "dxcompiler.dll isn't loaded", true};
-   ComPtr<IDxcUtils> utils;
-   ComPtr<IDxcCompiler3> compiler;
-   if (FAILED(dxc.create_instance(CLSID_DxcUtils, IID_PPV_ARGS(&utils))) || FAILED(dxc.create_instance(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))))
-      return {{}, "DXC interfaces couldn't be created", true};
+   const char minor = target.size() > 5 ? target[5] : '0'; // "ps_6_0"
+   args.emplace_back(L"-spirv");
+   args.emplace_back(minor == '0' ? L"-fspv-target-env=vulkan1.0" : (minor < '5' ? L"-fspv-target-env=vulkan1.1" : L"-fspv-target-env=vulkan1.1spirv1.4"));
+   if (!target.ends_with(OWN_SPIRV_SUFFIX))
+      return;
+   args.insert(args.end(), {L"-fvk-b-shift", std::to_wstring(OWN_SPIRV_CBUFFER_SHIFT), L"0", L"-fvk-s-shift", std::to_wstring(OWN_SPIRV_SAMPLER_SHIFT), L"all", L"-fvk-u-shift", std::to_wstring(OWN_SPIRV_UAV_SHIFT), L"all"});
+   // HLSL doesn't say an output's format: DXC would guess it from the type, and the texture has another one
+   args.emplace_back(L"-fspv-use-unknown-image-format");
+}
+
+Preprocessed PreprocessDxc(std::span<const std::filesystem::path> roots, std::string_view file, std::span<const Define> defines, std::string_view target)
+{
+   const bool spirv = IsSpirvTarget(target);
+   const std::expected<DxcTools, std::string> dxc = CreateDxc(spirv);
+   if (!dxc)
+      return {{}, dxc.error(), true};
    const std::string source = GetSource(file);
    const DxcBuffer buffer = {.Ptr = source.data(), .Size = source.size(), .Encoding = DXC_CP_UTF8};
    std::vector<std::wstring> storage = BuildDxcDefineArgs(defines);
    storage.emplace_back(L"-P");
    storage.emplace_back(L"-HV");
    storage.emplace_back(L"2018");
+   if (spirv)
+      AddSpirvArgs(storage, target); // Defines __spirv__
    std::vector<LPCWSTR> args;
    args.reserve(storage.size());
    for (const std::wstring& arg : storage)
       args.push_back(arg.c_str());
-   DxcInclude include(utils.Get(), roots);
+   std::vector<SourceFile> sources;
+   std::vector<std::string> lookups;
+   DxcInclude include(dxc->utils.Get(), roots, sources);
+   if (spirv)
+      include.lookups = &lookups;
    ComPtr<IDxcResult> result;
-   const HRESULT call_hr = compiler->Compile(&buffer, args.data(), UINT32(args.size()), &include, IID_PPV_ARGS(&result));
+   const HRESULT call_hr = dxc->compiler->Compile(&buffer, args.data(), UINT32(args.size()), &include, IID_PPV_ARGS(&result));
    if (FAILED(call_hr) || !result)
       return {{}, std::format("DXC preprocess failed (0x{:08X})", uint32_t(call_hr)), true};
    HRESULT status = E_FAIL;
    result->GetStatus(&status);
-   return {GetDxcText(result.Get(), DXC_OUT_HLSL), GetDxcText(result.Get(), DXC_OUT_ERRORS), FAILED(status), std::move(include.dependencies)};
+   return {GetDxcText(result.Get(), DXC_OUT_HLSL), GetDxcText(result.Get(), DXC_OUT_ERRORS), FAILED(status), std::move(sources), std::move(lookups)};
 }
 
 Compiled CompileDxc(std::span<const std::filesystem::path> roots, std::string_view file, std::span<const Define> defines, std::string_view target,
-   std::string_view entry)
+   std::string_view entry, std::vector<SourceFile>& sources)
 {
-   const DxcLibrary& dxc = GetDxc();
-   if (!dxc.create_instance)
-      return {{}, "dxcompiler.dll isn't loaded", true};
-   ComPtr<IDxcUtils> utils;
-   ComPtr<IDxcCompiler3> compiler;
-   if (FAILED(dxc.create_instance(CLSID_DxcUtils, IID_PPV_ARGS(&utils))) || FAILED(dxc.create_instance(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))))
-      return {{}, "DXC interfaces couldn't be created", true};
+   const bool spirv = IsSpirvTarget(target);
+   const std::expected<DxcTools, std::string> dxc = CreateDxc(spirv);
+   if (!dxc)
+      return {{}, dxc.error(), true};
    const std::string source = GetSource(file);
    const DxcBuffer buffer = {.Ptr = source.data(), .Size = source.size(), .Encoding = DXC_CP_UTF8};
    std::vector<std::wstring> storage = BuildDxcDefineArgs(defines);
    storage.emplace_back(L"-T");
-   storage.push_back(ToWide(target));
+   const std::string_view suffix = !spirv ? std::string_view() : (target.ends_with(OWN_SPIRV_SUFFIX) ? OWN_SPIRV_SUFFIX : SPIRV_SUFFIX);
+   storage.push_back(ToWide(target.substr(0, target.size() - suffix.size())));
    if (!target.starts_with("lib_") && !entry.empty())
    {
       storage.emplace_back(L"-E");
@@ -448,14 +495,22 @@ Compiled CompileDxc(std::span<const std::filesystem::path> roots, std::string_vi
    storage.emplace_back(L"-HV");
    storage.emplace_back(L"2018");
    storage.emplace_back(L"-O3");
-   storage.emplace_back(L"-Qstrip_debug");
+   if (spirv)
+   {
+      AddSpirvArgs(storage, target);
+      // Not for the preprocessor, which has no stage
+      if (target.starts_with("vs_") && target.ends_with(OWN_SPIRV_SUFFIX))
+         storage.emplace_back(L"-fvk-invert-y");
+   }
+   else
+      storage.emplace_back(L"-Qstrip_debug");
    std::vector<LPCWSTR> args;
    args.reserve(storage.size());
    for (const std::wstring& arg : storage)
       args.push_back(arg.c_str());
-   DxcInclude include(utils.Get(), roots);
+   DxcInclude include(dxc->utils.Get(), roots, sources);
    ComPtr<IDxcResult> result;
-   const HRESULT call_hr = compiler->Compile(&buffer, args.data(), UINT32(args.size()), &include, IID_PPV_ARGS(&result));
+   const HRESULT call_hr = dxc->compiler->Compile(&buffer, args.data(), UINT32(args.size()), &include, IID_PPV_ARGS(&result));
    if (FAILED(call_hr) || !result)
       return {{}, std::format("DXC compile failed (0x{:08X})", uint32_t(call_hr)), true};
    HRESULT status = E_FAIL;
@@ -472,7 +527,7 @@ Compiled CompileDxc(std::span<const std::filesystem::path> roots, std::string_vi
       else
          compiled.failed = true;
    }
-   if (!compiled.failed && !IsSignedDxil(compiled.bytecode))
+   if (!compiled.failed && !spirv && !IsSignedDxil(compiled.bytecode))
    {
       if (std::expected<Bytecode, std::string> signed_dxil = SignDxil(compiled.bytecode))
       {
@@ -501,6 +556,21 @@ bool IsDxilTarget(std::string_view target)
 {
    const size_t separator = target.find('_');
    return separator != std::string_view::npos && target.substr(separator + 1).starts_with('6');
+}
+
+bool IsSpirvTarget(std::string_view target)
+{
+   return target.ends_with(SPIRV_SUFFIX);
+}
+
+std::string GetDxilTarget(std::string_view target)
+{
+   return IsDxilTarget(target) ? std::string(target) : std::format("{}_6_0", target.substr(0, target.find('_')));
+}
+
+std::string GetOwnSpirvTarget(std::string_view target)
+{
+   return GetDxilTarget(target) + "_own";
 }
 
 bool IsSignedDxil(std::span<const uint8_t> bytecode)
@@ -554,28 +624,50 @@ DxcStatus GetDxcStatus()
    return GetDxc().status;
 }
 
+std::optional<std::string> ReadPath(std::vector<SourceFile>& sources, const std::filesystem::path& path)
+{
+   if (const auto it = std::ranges::find(sources, path, &SourceFile::path); it != sources.end())
+      return it->text;
+   // Before the text: a later write is then newer than it
+   std::error_code error;
+   const auto write_time = std::filesystem::last_write_time(path, error);
+   std::ifstream stream(path, std::ios::binary);
+   if (error || !stream)
+      return std::nullopt;
+   return sources.emplace_back(path, std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()), write_time).text;
+}
+
 Preprocessed Preprocess(std::span<const std::filesystem::path> roots, std::string_view file, std::span<const Define> defines, std::string_view target)
 {
+#ifndef _WIN64
+   if (IsSpirvTarget(target))
+      return Bridge::Preprocess(roots, file, defines, target);
+#endif
    if (IsDxilTarget(target))
-      return PreprocessDxc(roots, file, defines);
+      return PreprocessDxc(roots, file, defines, target);
    const Library& fxc = GetLibrary();
    if (!fxc.preprocess)
       return {{}, "D3DCompiler_47.dll isn't loaded", true};
    const std::string source = GetSource(file);
    const std::string name(file);
    const std::vector<D3D_SHADER_MACRO> macros = GetMacros(defines);
-   Include include(roots);
+   std::vector<SourceFile> sources;
+   Include include(roots, sources);
    ComPtr<ID3DBlob> text;
    ComPtr<ID3DBlob> messages;
    const HRESULT result = fxc.preprocess(source.data(), source.size(), name.c_str(), macros.data(), &include, &text, &messages);
-   return {GetText(text.Get()), GetText(messages.Get()), FAILED(result), std::move(include.dependencies)};
+   return {GetText(text.Get()), GetText(messages.Get()), FAILED(result), std::move(sources)};
 }
 
 Compiled Compile(std::span<const std::filesystem::path> roots, std::string_view file, std::span<const Define> defines, std::string_view target,
-   std::string_view entry)
+   std::string_view entry, std::vector<SourceFile>& sources)
 {
+#ifndef _WIN64
+   if (IsSpirvTarget(target))
+      return Bridge::Compile(roots, file, defines, target, entry, sources);
+#endif
    if (IsDxilTarget(target))
-      return CompileDxc(roots, file, defines, target, entry);
+      return CompileDxc(roots, file, defines, target, entry, sources);
    const Library& fxc = GetLibrary();
    if (!fxc.compile)
       return {{}, "D3DCompiler_47.dll isn't loaded", true};
@@ -588,7 +680,7 @@ Compiled Compile(std::span<const std::filesystem::path> roots, std::string_view 
    const std::string entry_name(entry);
    const std::string target_name(target);
    const std::vector<D3D_SHADER_MACRO> macros = GetMacros(defines);
-   Include include(roots);
+   Include include(roots, sources);
    ComPtr<ID3DBlob> code;
    ComPtr<ID3DBlob> messages;
    const HRESULT result =
@@ -628,6 +720,8 @@ std::optional<std::string> Disassemble(std::span<const uint8_t> bytecode)
 {
    if (bytecode.empty())
       return std::nullopt;
+   if (Spirv::IsSpirv(bytecode))
+      return Spirv::Disassemble(bytecode);
    if (Container::HasChunk(bytecode, "DXIL"))
    {
       const DxcLibrary& dxc = GetDxc();

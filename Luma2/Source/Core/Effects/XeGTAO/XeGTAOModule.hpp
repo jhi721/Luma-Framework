@@ -7,6 +7,7 @@ bool IsEnabled();
 void RegisterResources();
 void RegisterShaders();
 std::array<uint16_t, 4096> HilbertLut();
+inline constexpr uint32_t DEPTH_MIPS = 5; // Of the prefiltered depth
 
 struct Constants
 {
@@ -32,4 +33,5 @@ enum Pass : unsigned
 };
 
 std::array<uint64_t, Count> ShadersFor(const Params& p, bool normals);
+std::array<uint32_t, 3> Groups(const Params& p, Pass pass);
 } // namespace Luma::Effects::XeGTAO

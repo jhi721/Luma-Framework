@@ -44,15 +44,6 @@ struct Attachment
 // Under UI::Lock
 std::optional<Attachment> attached;
 
-bool WantsDetached()
-{
-#if DEVELOPMENT
-   return Settings::Get(UI::Keys::OVERLAY_DETACHED);
-#else
-   return false;
-#endif
-}
-
 bool IsEligible(const DXGI_SWAP_CHAIN_DESC& desc)
 {
    const HWND window = Display::D3D11::D3D12SwapchainProxy::GetGameWindow(desc.OutputWindow);

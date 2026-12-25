@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 
 #include <Windows.h>
 #ifndef VK_NO_PROTOTYPES
@@ -19,7 +20,10 @@ namespace UI {
 namespace Vulkan {
 // Attaches the ImGui renderer to the first eligible Vulkan swapchain and draws the overlay before vkQueuePresentKHR. Returns the semaphore the present waits on, or VK_NULL_HANDLE if nothing was drawn.
 VkSemaphore DrawOverlay(const Hooks::Vulkan::DeviceDispatch& dispatch, const Display::Swapchain::Vulkan::SwapchainInfo& swapchain, VkQueue queue,
-   uint32_t image_index, uint32_t wait_semaphore_count, const VkSemaphore* wait_semaphores);
+   uint32_t image_index, std::span<const VkSemaphore> wait_semaphores);
+
+// After the present of the swapchains, whatever its result: the overlay's own windows when it's detached from the game's
+void RenderDetachedOverlay(std::span<const VkSwapchainKHR> swapchains);
 
 void DetachFromSwapchain(VkSwapchainKHR swapchain);
 void DetachFromDevice(VkDevice device);

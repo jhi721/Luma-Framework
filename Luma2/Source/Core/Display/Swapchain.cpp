@@ -5,6 +5,7 @@
 #include <span>
 
 #include "Game/GameRegistry.hpp"
+#include "Log/Log.hpp"
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
 #include "System/WindowPolicy.hpp"
@@ -24,12 +25,22 @@ constexpr std::array<std::string_view, 2> AUTO_SOURCES = {"Display", "Game"};
 
 std::optional<std::string> GetNoFlipModelReason(std::string_view what)
 {
-   if (Settings::Get(Display::Keys::SWAPCHAIN_FLIP_MODEL))
+   if (UsesFlipModel())
       return std::nullopt;
    return std::format("{} needs the flip model (Swapchain > Flip Model)", what);
 }
 
 constexpr std::array RULES = {
+   Settings::Compatibility::Rule{.id = "swapchain.in-place-dxgi",
+      .setting = Display::Keys::SWAPCHAIN_MODE.key,
+      .option = int32_t(Mode::InPlace),
+      .check = []() -> std::optional<std::string> {
+         if (UsesDxgi())
+            return std::nullopt;
+         return "Not on Vulkan";
+      },
+      .fallback = int32_t(Mode::Mirror),
+      .prerequisite = true},
    Settings::Compatibility::Rule{
       .id = "swapchain.hdr10-flip-model", .setting = Display::Keys::OUTPUT_MODE.key, .option = 1, .check = [] { return GetNoFlipModelReason("HDR"); }, .fallback = 3, .prerequisite = true},
    Settings::Compatibility::Rule{
@@ -57,7 +68,7 @@ const std::array LUMA_SETTINGS = {
       .key = Display::Keys::OUTPUT_MODE.key,
       .label = "Output Format",
       .tooltip = "The format sent to the display. Display Mode separately controls HDR or SDR appearance. Switches live in Mirror mode; in In place mode the picture changes to SDR immediately and "
-                 "the swapchain format updates on resize or restart.\n"
+                 "the swapchain format updates on resize or restart. On Vulkan the game is asked for another swapchain, one that doesn't answer changes on resize or restart.\n"
                  "Auto - Follows Windows HDR by default; the mod can also require the game's HDR option. SDR when HDR is unavailable or disabled\n"
                  "HDR10 - 10 bit PQ, BT.2020\nscRGB - 16 bit float, linear\nSDR - 8 bit gamma 2.2",
       .section = Settings::Section::Display,
@@ -87,7 +98,7 @@ const std::array LUMA_SETTINGS = {
       .visibility = Settings::Visibility::Test,
       .default_value = true,
       .requires_restart = &Settings::ChangedSinceLaunch,
-      .is_visible = &IsSupported,
+      .is_visible = &UsesDxgi,
    },
    Settings::Setting{
       .key = Display::Keys::SWAPCHAIN_TEARING.key,
@@ -97,7 +108,7 @@ const std::array LUMA_SETTINGS = {
       .visibility = Settings::Visibility::Test,
       .default_value = true,
       .requires_restart = &Settings::ChangedSinceLaunch,
-      .is_visible = &IsSupported,
+      .is_visible = &UsesDxgi,
    },
    Settings::Setting{
       .key = Display::Keys::SWAPCHAIN_WRAP.key,
@@ -108,7 +119,7 @@ const std::array LUMA_SETTINGS = {
       .visibility = Settings::Visibility::Test,
       .default_value = true,
       .requires_restart = &Settings::ChangedSinceLaunch,
-      .is_visible = &IsSupported,
+      .is_visible = &UsesDxgi,
    },
    Settings::Setting{
       .key = Display::Keys::SWAPCHAIN_COMPATIBILITY_MODE.key,
@@ -167,12 +178,14 @@ const std::array DEV_SETTINGS = {
    Settings::Setting{
       .key = Display::Keys::SWAPCHAIN_SCALE.key,
       .label = "Swapchain Scale",
-      .tooltip = "The real swapchain's size over the game's back buffer: composition scales the image (Mirror mode only).",
+      .tooltip = "The real swapchain's size over the game's back buffer: composition scales the image (Mirror mode only). On Vulkan not with frame generation, and "
+                 "it has to be on when the game starts.",
       .section = Settings::Section::Swapchain,
       .visibility = Settings::Visibility::Development,
       .default_value = 1.f,
       .range = Settings::Range{0.25f, 2.f},
       .format = "%.2f",
+      .requires_restart = [](const Settings::Setting&) { return !UsesDxgi() && GetScale() != 1.f && !StartsScaled(); },
       .is_visible = &IsSupported,
    },
 };
@@ -213,6 +226,11 @@ const Options& GetOptions()
 
 bool IsSupported()
 {
+   return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan});
+}
+
+bool UsesDxgi()
+{
    return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12});
 }
 
@@ -230,7 +248,7 @@ void Register()
 
 Mode GetMode()
 {
-   switch (Settings::Get(Display::Keys::SWAPCHAIN_MODE))
+   switch (Settings::Compatibility::GetEffective(Display::Keys::SWAPCHAIN_MODE))
    {
    case 0: return Mode::Mirror;
    case 1: return Mode::InPlace;
@@ -251,7 +269,7 @@ bool UpgradesBuffer()
 
 bool UsesFlipModel()
 {
-   return Settings::Get(Display::Keys::SWAPCHAIN_FLIP_MODEL);
+   return !UsesDxgi() || Settings::Get(Display::Keys::SWAPCHAIN_FLIP_MODEL);
 }
 
 bool Wraps()
@@ -295,6 +313,17 @@ float GetScale()
 #endif
 }
 
+bool StartsScaled()
+{
+#if DEVELOPMENT
+   const std::optional<Settings::Value> value = Settings::GetLaunchValue(Display::Keys::SWAPCHAIN_SCALE.key);
+   const float* const scale = value ? std::get_if<float>(&*value) : nullptr;
+   return scale && *scale != 1.f;
+#else
+   return false;
+#endif
+}
+
 AutoSource GetAutoSource()
 {
 #if DEVELOPMENT
@@ -329,6 +358,17 @@ bool RequestsHdr(bool game_hdr)
       return false;
    const int32_t picked = Settings::Get(Display::Keys::OUTPUT_MODE);
    return picked == 1 || picked == 2 || (picked == 0 && game_hdr && GetAutoSource() == AutoSource::Game);
+}
+
+bool HasDisplayChanged(const System::Display::Info& before, const System::Display::Info& now)
+{
+   return now.hdr_enabled != before.hdr_enabled || now.monitor != before.monitor || now.peak_nits != before.peak_nits || now.sdr_white_nits != before.sdr_white_nits;
+}
+
+void LogDisplay(const System::Display::Info& display)
+{
+   Log::Info("Swapchain: display {} HDR {}{}, peak {:.0f} nits, SDR white {:.0f} nits", static_cast<void*>(display.monitor), display.hdr_enabled ? "on" : "off",
+      display.hdr_supported ? "" : " (unsupported)", display.peak_nits, display.sdr_white_nits);
 }
 
 std::string_view GetName(Mode mode)

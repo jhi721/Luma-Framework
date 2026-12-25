@@ -1,0 +1,19 @@
+@echo off
+rem Luma's draw events, passes, managed textures and sampler upgrades on Vulkan: builds the test in %TEMP% and runs it on both gpus.
+rem Needs the x64 Development and Publishing builds of Luma2.slnx's "Tools\VulkanDrawTest", the Vulkan SDK (VULKAN_SDK) and Python with numpy.
+rem The effects runs compare RCAS, SMAA, bloom and XeGTAO with their D3D11 output on the same gpu.
+rem The uploads runs check how the contents of Luma's textures get to the GPU: past work that waits, on two queues, and without memory.
+rem The variants runs check the replaced shaders of pipelines that games make and bind in rarer ways, and what may replace a shader.
+rem The readback runs check what a game's mod and the dev MCP read of the app's buffers, and which ones they can't.
+rem The tracking runs check how Luma's passes fit between the game's commands.
+rem The ways runs, only when named, tell how a driver gets from a pipeline back to shader objects without Luma.
+rem The passescopied and passesplain runs are only made when named: they tell whether a failed passes run is Luma's error, the app's or the driver's.
+rem The split runs check what is left of a command buffer after it goes on in another one. splitclassic, splitsets...: those runs with a split before each draw.
+rem The latency runs check who lowers the latency: Reflex, Luma's frame pacer, or an app's own Reflex.
+rem With DXVK set to the folder of a DXVK release, a D3D11 app runs on it too, with Luma's passes before each of its calls.
+rem With RESHADE set to a ReShade64.dll with add-on support, the reshadereal runs check what the reshade ones do with the test's own.
+rem The recipes runs check what DXP's recipes change. They need LumaDxpDir, the folder of DXP's SDK, set here and for the builds of Tools\VulkanDrawTest.
+rem OUT: another folder than %TEMP%\LumaVulkanDrawTest_<the checkout's folder>. Arguments: the runs, all of them without any (nvidia-classic amd-modern...).
+rem Exit code: the failed runs.
+python "%~dp0Run.py" %*
+exit /b %ERRORLEVEL%

@@ -28,6 +28,7 @@ struct State
    Display::D3D11::D3D12Interop::Context* interop = nullptr;
    HMODULE module = nullptr;
    bool native_dx11 = false;
+   void* fn_create_context = nullptr;
    void* fn_init_11 = nullptr;
    void* fn_execute_11 = nullptr;
    void* fn_init_12 = nullptr;
@@ -37,6 +38,7 @@ struct State
    void* fn_set_velocity_scale = nullptr;
    void* fn_set_exposure_multiplier = nullptr;
    void* context = nullptr;
+   uint64_t last_use = 0; // The interop's fence, without native_dx11
    bool context_initialized = false;
    bool exposure_texture = false; // The context was initialized to take the game's exposure texture
    bool responsive_mask = false; // Likewise its reactive mask, XeSS's responsive pixel mask

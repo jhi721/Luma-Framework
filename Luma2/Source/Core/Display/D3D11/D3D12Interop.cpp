@@ -245,6 +245,11 @@ bool WaitForIdle(Context& context)
    return !context.poisoned && (!context.fence_12 || WaitForFence(context, context.fence_value));
 }
 
+bool HasPassed(const Context& context, UINT64 fence_value)
+{
+   return !context.poisoned && context.fence_12 && context.fence_12->GetCompletedValue() >= fence_value;
+}
+
 void Deinit(Context& context)
 {
    // Idle by now: the slots' D3D12 sides go with the D3D12 device
@@ -265,6 +270,22 @@ bool UpdateSharedTexture(Context& context, SharedTexture& texture, UINT width, U
    if (texture.resource_11 && texture.width == width && texture.height == height && texture.format == format && (texture.uav_11 != nullptr) == unordered_access)
       return true;
    return CreateSharedTexture(context, texture, width, height, format, unordered_access);
+}
+
+void ReleaseTextures(Context& context, std::span<const TextureSlot> slots)
+{
+   if (!context.initialized || context.poisoned)
+      return;
+   for (const TextureSlot slot : slots)
+   {
+      context.textures[size_t(slot)] = {};
+      Resources::Allocator::D3D11::Release(context.device_11.Get(), GetKey(size_t(slot)), GetSharedWith(context));
+      if (slot == TextureSlot::Depth)
+      {
+         context.depth_source.Reset();
+         context.depth_source_srv.Reset();
+      }
+   }
 }
 
 bool UpdateSharedTextureFrom(Context& context, SharedTexture& texture, ID3D11Resource* source, bool is_depth, bool unordered_access)

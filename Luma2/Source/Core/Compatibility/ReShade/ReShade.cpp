@@ -3,6 +3,7 @@
 #include "Display/DisplayKeys.hpp"
 #include "Compatibility/ReShade/AddonEvents.hpp"
 #include "Compatibility/ReShade/ReShadeABI.hpp"
+#include "Compatibility/ReShade/Vulkan/VulkanReShade.hpp"
 
 #include <array>
 #include <atomic>
@@ -11,6 +12,7 @@
 #include <mutex>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include <Windows.h>
@@ -41,30 +43,28 @@ constexpr const wchar_t* FILE_NAME = L"ReShade64.dll";
 #else
 constexpr const wchar_t* FILE_NAME = L"ReShade32.dll";
 #endif
-// Without it, an injected ReShade's DllMain fails unless a "ReShade.ini" is in the game's folder
-constexpr const wchar_t* LOADING_CHECK_VARIABLE = L"RESHADE_DISABLE_LOADING_CHECK";
 
 const std::array SETTINGS = {
    Settings::Setting{
       .key = Compatibility::ReShade::Keys::LOAD_RESHADE.key,
       .label = "Load ReShade",
-      .tooltip = "Loads ReShade64.dll when it's next to Luma, so ReShade's effects and add-ons run on top of Luma.",
+      .tooltip = "Loads ReShade64.dll when it's next to Luma, so ReShade's effects and add-ons run on top of Luma. "
+                 "In a Vulkan game it's added to the game's instance as a layer.",
       .section = Settings::Section::ReShade,
       .visibility = Settings::Visibility::Test,
       .default_value = true,
       .requires_restart = &Settings::ChangedSinceLaunch,
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12}); },
    },
    Settings::Setting{
       .key = Compatibility::ReShade::Keys::RESHADE_BRIDGE.key,
       .label = "ReShade Bridge",
       .tooltip = "Luma registers as a ReShade add-on, so its display composition runs before ReShade's effects and its overlay after them. "
-                 "Off, ReShade's effects see the image before the composition.",
+                 "Off, ReShade's effects see the image before the composition. In a Vulkan game the order of the layers decides that, "
+                 "off only lets both overlays be open at once.",
       .section = Settings::Section::ReShade,
       .visibility = Settings::Visibility::Test,
       .default_value = true,
       .requires_restart = &Settings::ChangedSinceLaunch,
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12}); },
    },
 };
 
@@ -95,7 +95,8 @@ constexpr std::array CREATION_EXPORTS = {
 std::string reshade_module_name;
 uintptr_t reshade_module_base = 0;
 std::atomic<LoadState> load_state = LoadState::NotLoaded;
-// Written once by Load, when ReShade isn't loaded
+// Written by Load when ReShade isn't loaded, and in a Vulkan game by the creation of its instances
+std::mutex not_loaded_mutex; // Never held with another lock
 std::string not_loaded_reason = "not loaded";
 std::atomic<HookOrder> hook_order = HookOrder::Unchecked;
 
@@ -116,9 +117,16 @@ std::atomic<uint64_t> present_event_at_last_effects = UINT64_MAX; // "present_ev
 std::atomic<int64_t> effects_begin_ticks = 0;
 std::atomic<float> effects_cpu_ms = 0.f;
 std::atomic<bool> last_present_work_at_event = false;
+std::atomic<bool> overlay_draws_below = false; // Vulkan's
 std::atomic<uint32_t> live_effect_runtimes = 0;
 std::atomic<uint32_t> effect_runtime_inits = 0;
 std::atomic<bool> reshade_overlay_open = false;
+
+void SetNotLoadedReason(std::string reason)
+{
+   std::scoped_lock lock(not_loaded_mutex);
+   not_loaded_reason = std::move(reason);
+}
 
 // Before Startup::Initialize registered them, a setting is at its default (on)
 bool IsSettingOnOrUnregistered(Settings::Id<bool> id)
@@ -156,6 +164,24 @@ void RecordReShadeModule(HMODULE module, LoadState loaded_as)
       Hooks::SwapchainProxy::SetReShadeModule(module, info.SizeOfImage);
    }
    load_state.store(loaded_as, std::memory_order_release);
+   Vulkan::HookModule(module);
+}
+
+std::filesystem::path GetOwnPath()
+{
+   return System::Modules::GetSelfDirectory() / FILE_NAME;
+}
+
+bool IsOwnModule(HMODULE module)
+{
+   std::error_code error;
+   return std::filesystem::equivalent(System::Modules::GetPath(module), GetOwnPath(), error);
+}
+
+// ReShade is a layer in this process, or can only be one
+bool IsVulkan()
+{
+   return Vulkan::GetLayerOrder() != Vulkan::LayerOrder::Unknown || Vulkan::IsLayerGame();
 }
 
 bool IsAddressInLuma(const void* address)
@@ -296,12 +322,13 @@ bool __cdecl OnOpenOverlay(void*, bool open, int32_t)
 }
 
 // Before ReShade loads its add-ons, so Luma's present handler runs before theirs
-void RegisterBridge()
+void RegisterBridge(bool before_addons)
 {
    if (!IsReShadeLoaded(load_state.load(std::memory_order_acquire)) || bridge_attempted.exchange(true))
       return;
-   AddonEvents::Install(reinterpret_cast<HMODULE>(reshade_module_base), load_state.load(std::memory_order_acquire) != LoadState::LoadedByLuma);
-   constexpr const char* FALLBACK = "Luma's present work runs at the proxy's Present: ReShade's effects and add-ons see the image before Luma's display composition";
+   AddonEvents::Install(reinterpret_cast<HMODULE>(reshade_module_base), !before_addons);
+   const char* const FALLBACK = IsVulkan() ? "ReShade's effects and Luma's overlay are where they'd be with it, but both overlays can be open at once"
+                                           : "Luma's present work runs at the proxy's Present: ReShade's effects and add-ons see the image before Luma's display composition";
    if (!IsSettingOnOrUnregistered(Compatibility::ReShade::Keys::RESHADE_BRIDGE))
    {
       bridge_state.store(BridgeState::TurnedOff, std::memory_order_relaxed);
@@ -350,16 +377,16 @@ void Load()
       RecordReShadeModule(loaded, LoadState::LoadedByAnotherModule);
       Log::Info("ReShade: already loaded as {} ({}), Luma doesn't load another: it runs as a proxy or was injected by something else", reshade_module_name,
          Utils::Strings::ToUtf8(System::Modules::GetPath(loaded)));
-      RegisterBridge();
+      RegisterBridge(false);
       return;
    }
 
-   const std::filesystem::path path = System::Modules::GetSelfDirectory() / FILE_NAME;
+   const std::filesystem::path path = GetOwnPath();
    std::error_code error;
    const std::string file = Utils::Strings::ToUtf8(FILE_NAME);
    if (!std::filesystem::is_regular_file(path, error))
    {
-      not_loaded_reason = std::format("no {} next to Luma", file);
+      SetNotLoadedReason(std::format("no {} next to Luma", file));
       Log::Info("ReShade: absent (no {} next to Luma)", file);
       return;
    }
@@ -367,22 +394,29 @@ void Load()
    // loaded once that happened, from the loader notification or the game's first call, would put its hooks under Luma's.
    if (!Startup::IsInitialized())
    {
-      not_loaded_reason = std::format("{} next to Luma, not loaded: Luma loaded before the game's graphics dll, the swapchain mode wasn't known", file);
+      SetNotLoadedReason(std::format("{} next to Luma, not loaded: Luma loaded before the game's graphics dll, the swapchain mode wasn't known", file));
       Log::Warning("ReShade: {} not loaded, Luma's dll loaded before the game's graphics dll, so the swapchain mode and Luma's settings aren't "
-                   "known yet, and ReShade can't be loaded in Mirror mode without them",
+                   "known yet, and ReShade can't be loaded in Mirror mode without them. A Vulkan game still loads it with its instance",
          Utils::Strings::ToUtf8(path));
       return;
    }
    if (!Settings::Get(Compatibility::ReShade::Keys::LOAD_RESHADE))
    {
-      not_loaded_reason = std::format("{} next to Luma, not loaded: turned off in Luma.toml", file);
+      SetNotLoadedReason(std::format("{} next to Luma, not loaded: turned off in Luma.toml", file));
       Log::Info("ReShade: {} not loaded, turned off in Luma.toml ({} = false)", Utils::Strings::ToUtf8(path), Compatibility::ReShade::Keys::LOAD_RESHADE.key);
+      return;
+   }
+   // Only as a layer does it hook Vulkan, and there can't be two in the process: the loader loads it (Vulkan::LayerRequest)
+   if (Vulkan::IsLayerGame())
+   {
+      SetNotLoadedReason(std::format("{} next to Luma, not loaded yet: it's loaded as a layer of the game's Vulkan instance", file));
+      Log::Info("ReShade: {} is loaded as a layer when the game creates its Vulkan instance", Utils::Strings::ToUtf8(path));
       return;
    }
    // Mirror tells ReShade's own reads from the game's in the proxy the game holds
    if (Display::Swapchain::GetMode() == Display::Swapchain::Mode::Mirror && !Display::Swapchain::Wraps())
    {
-      not_loaded_reason = std::format("{} next to Luma, not loaded: the swapchain is in Mirror mode without the swapchain wrapper", file);
+      SetNotLoadedReason(std::format("{} next to Luma, not loaded: the swapchain is in Mirror mode without the swapchain wrapper", file));
       Log::Info("ReShade: {} not loaded, the game's swapchain is in Mirror mode without the swapchain wrapper ({} = false), where ReShade would "
                 "hand the game Luma's real buffers",
          Utils::Strings::ToUtf8(path), Display::Keys::SWAPCHAIN_WRAP.key);
@@ -400,7 +434,7 @@ void Load()
       SetEnvironmentVariableW(LOADING_CHECK_VARIABLE, nullptr);
    if (!module)
    {
-      not_loaded_reason = std::format("{} next to Luma failed to load (error {}), see Luma.log", file, load_error);
+      SetNotLoadedReason(std::format("{} next to Luma failed to load (error {}), see Luma.log", file, load_error));
       Log::Error("ReShade: loading {} failed (error {})", Utils::Strings::ToUtf8(path), load_error);
       return;
    }
@@ -408,10 +442,33 @@ void Load()
    Log::Info("ReShade: injected by Luma, {} loaded at {}, after Luma's loader notification so its hooks go in on top of Luma's", Utils::Strings::ToUtf8(path),
       static_cast<void*>(module));
    // Still in DllMain, as the load: the registration reads ReShade's config and Luma's version resource, nothing waits
-   RegisterBridge();
+   RegisterBridge(true);
 }
 
-void FindReShadeLoadedAfterLuma()
+void OnModuleLoaded(std::wstring_view name, void* base)
+{
+   if (Utils::Strings::EqualsIgnoreCase(name, FILE_NAME))
+      Vulkan::HookModule(static_cast<HMODULE>(base));
+}
+
+std::filesystem::path FindOwnLibrary()
+{
+   const std::filesystem::path path = GetOwnPath();
+   std::error_code error;
+   if (!std::filesystem::is_regular_file(path, error) || !Settings::Get(Compatibility::ReShade::Keys::LOAD_RESHADE))
+      return {};
+   // Its own of an earlier instance is fine
+   const HMODULE loaded = FindLoadedReShadeModule();
+   return !loaded || IsOwnModule(loaded) ? path : std::filesystem::path();
+}
+
+void ReportNoLayer(std::string_view reason)
+{
+   SetNotLoadedReason(std::format("{} next to Luma, not loaded: {}", Utils::Strings::ToUtf8(FILE_NAME), reason));
+   Log::Warning("ReShade: {} isn't loaded, {}", Utils::Strings::ToUtf8(GetOwnPath()), reason);
+}
+
+void FindReShadeLoadedAfterLuma(bool before_addons)
 {
    // ReShade as the game's dxgi.dll, with Luma under another dll name, can load after Luma
    if (load_state.load(std::memory_order_acquire) != LoadState::NotLoaded)
@@ -423,10 +480,19 @@ void FindReShadeLoadedAfterLuma()
    const HMODULE loaded = FindLoadedReShadeModule();
    if (!loaded)
       return;
-   RecordReShadeModule(loaded, LoadState::LoadedByAnotherModule);
-   Log::Info("ReShade: loaded after Luma as {} ({}), not by Luma", reshade_module_name, Utils::Strings::ToUtf8(System::Modules::GetPath(loaded)));
-   // Its add-ons may have registered before: their present handlers run before Luma's
-   RegisterBridge();
+   const std::string path = Utils::Strings::ToUtf8(System::Modules::GetPath(loaded));
+   if (Vulkan::IsLayerGame() && IsOwnModule(loaded))
+   {
+      RecordReShadeModule(loaded, LoadState::LoadedByLuma);
+      Log::Info("ReShade: added to the game's Vulkan instance by Luma, {} loaded at {}", path, static_cast<void*>(loaded));
+   }
+   else
+   {
+      RecordReShadeModule(loaded, LoadState::LoadedByAnotherModule);
+      Log::Info("ReShade: loaded after Luma as {} ({}), not by Luma", reshade_module_name, path);
+   }
+   // Otherwise its add-ons may have registered before: their present handlers run before Luma's
+   RegisterBridge(before_addons);
 }
 
 void CheckHookOrderAtFirstPresent()
@@ -438,6 +504,23 @@ void CheckHookOrderAtFirstPresent()
    const LoadState state = load_state.load(std::memory_order_acquire);
    if (!IsReShadeLoaded(state))
       return;
+   if (IsVulkan())
+   {
+      switch (Vulkan::GetLayerOrder())
+      {
+      case Vulkan::LayerOrder::LumaAbove:
+         Log::Info("ReShade: at the first present, its Vulkan layer is below Luma, as intended: it gets the swapchain in Luma's format and color space, and its effects draw on the composed image");
+         break;
+      case Vulkan::LayerOrder::ReShadeAbove:
+         Log::Warning("ReShade: at the first present, its Vulkan layer is above Luma's: its effects draw on the game's image, before Luma's display composition, and Luma's overlay after them. "
+                      "Luma as the game's vulkan-1.dll is always above it");
+         break;
+      case Vulkan::LayerOrder::Unknown:
+         Log::Warning("ReShade: at the first present, {} is loaded, but not as a layer of the game's Vulkan device: its effects don't run", reshade_module_name);
+         break;
+      }
+      return;
+   }
    CheckAndLogHookOrder(state);
    if (state != LoadState::LoadedByAnotherModule || Display::Swapchain::GetMode() != Display::Swapchain::Mode::Mirror)
       return;
@@ -473,6 +556,22 @@ void RecordWherePresentWorkRan(bool at_event)
                 "Luma's overlay after them");
 }
 
+void RecordWhereOverlayDrew(bool below)
+{
+   overlay_draws_below.store(below, std::memory_order_relaxed);
+   if (below)
+   {
+      static std::atomic<bool> logged = false;
+      if (!logged.exchange(true))
+         Log::Info("ReShade: Luma's overlay draws below ReShade's Vulkan layer, on top of its effects and its overlay");
+      return;
+   }
+   static std::atomic<bool> logged = false;
+   if (Vulkan::GetLayerOrder() != Vulkan::LayerOrder::LumaAbove || logged.load(std::memory_order_relaxed) || logged.exchange(true))
+      return;
+   Log::Info("ReShade: a present whose overlay Luma draws before ReShade's Vulkan layer gets it, so its effects change the overlay too: the queue has no graphics, or frame generation has the swapchain. Logged once.");
+}
+
 bool IsOverlayOpen()
 {
    return reshade_overlay_open.load(std::memory_order_relaxed);
@@ -487,8 +586,21 @@ std::string DescribeLoadState()
 {
    const LoadState state = load_state.load(std::memory_order_acquire);
    if (state == LoadState::NotLoaded)
+   {
+      std::scoped_lock lock(not_loaded_mutex);
       return not_loaded_reason;
+   }
    std::string_view hook_order_text;
+   if (IsVulkan())
+   {
+      switch (Vulkan::GetLayerOrder())
+      {
+      case Vulkan::LayerOrder::Unknown: hook_order_text = "not a layer of the game's Vulkan device"; break;
+      case Vulkan::LayerOrder::LumaAbove: hook_order_text = "its Vulkan layer below Luma"; break;
+      case Vulkan::LayerOrder::ReShadeAbove: hook_order_text = "its Vulkan layer above Luma's (not the intended order)"; break;
+      }
+      return std::format("{}, {}, {}", reshade_module_name, state == LoadState::LoadedByLuma ? "added by Luma" : "not loaded by Luma (installed for the game)", hook_order_text);
+   }
    switch (hook_order.load(std::memory_order_relaxed))
    {
    case HookOrder::Unchecked: hook_order_text = "hook order not checked yet"; break;
@@ -504,6 +616,15 @@ std::string DescribeMirrorSwapchainView()
 {
    if (!IsReShadeLoaded(load_state.load(std::memory_order_acquire)))
       return "no ReShade";
+   if (IsVulkan())
+   {
+      switch (Vulkan::GetLayerOrder())
+      {
+      case Vulkan::LayerOrder::Unknown: return "none, it isn't a layer of the game's Vulkan device";
+      case Vulkan::LayerOrder::LumaAbove: return "Luma's swapchain, effects draw on the composed image";
+      case Vulkan::LayerOrder::ReShadeAbove: return "the game's swapchain, effects draw before Luma's composition";
+      }
+   }
    const Display::Swapchain::DXGI::Status status = Display::Swapchain::DXGI::GetStatus();
    if (!status.known)
       return "no swapchain yet";
@@ -529,11 +650,17 @@ std::string DescribeBridge()
    case BridgeState::Refused: off_reason = "ReShade refused the registration, see ReShade.log"; break;
    case BridgeState::On: break;
    }
+   if (!off_reason.empty() && IsVulkan())
+      return std::format("off ({}), both overlays can be open at once; {}", off_reason, AddonEvents::Describe());
    if (!off_reason.empty())
       return std::format("off ({}), Luma's present work runs at the proxy's Present: ReShade's effects run before Luma's composition; {}", off_reason, AddonEvents::Describe());
    const bool effects_ran = present_event_at_last_effects.load(std::memory_order_relaxed) == present_events.load(std::memory_order_relaxed);
-   return std::format("on (API {}), Luma's present work runs at {}; effects {}; effect runtime {} ({} inits); ReShade's overlay {}; {}", ABI::API_VERSION,
-      last_present_work_at_event.load(std::memory_order_relaxed) ? "ReShade's present event" : "the proxy's Present (no event before the last present)",
+   const std::string_view overlay_place = overlay_draws_below.load(std::memory_order_relaxed) || Vulkan::GetLayerOrder() == Vulkan::LayerOrder::ReShadeAbove ? "after" : "before";
+   const std::string present_work = IsVulkan()                     ? std::format("Luma's overlay draws {} ReShade's effects", overlay_place)
+      : last_present_work_at_event.load(std::memory_order_relaxed) ? "Luma's present work runs at ReShade's present event"
+                                                                   : "Luma's present work runs at the proxy's Present (no event before the last present)";
+   return std::format("on (API {}), {}; effects {}; effect runtime {} ({} inits); ReShade's overlay {}; {}", ABI::API_VERSION,
+      present_work,
       effects_ran ? std::format("ran in the last frame, {:.2f} ms CPU", effects_cpu_ms.load(std::memory_order_relaxed)) : std::string("didn't run in the last frame"),
       live_effect_runtimes.load(std::memory_order_relaxed) != 0 ? "ready" : "not initialized", effect_runtime_inits.load(std::memory_order_relaxed),
       reshade_overlay_open.load(std::memory_order_relaxed) ? "open" : "closed", AddonEvents::Describe());

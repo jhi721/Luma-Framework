@@ -5,7 +5,10 @@
 #include <bit>
 #include <cfloat>
 #include <cmath>
+#include <deque>
+#include <mutex>
 
+#include "DeviceData/DeviceData.hpp"
 #include "Log/Log.hpp"
 #include "Notifications/NotificationsModule.hpp"
 #include "Utils/Debug.hpp"
@@ -15,8 +18,13 @@ namespace Luma {
 namespace Resources {
 namespace Upgrade {
 namespace {
-Rules rules;
-bool set = false;
+// The older ones stay: another thread may be reading them
+std::mutex rules_mutex;
+std::deque<Rules> all_rules;
+const Rules NO_RULES;
+std::atomic<const Rules*> rules = &NO_RULES;
+std::atomic<uint64_t> rules_generation = 0;
+std::atomic<bool> set = false;
 
 bool IsMipOf(uint32_t base_width, uint32_t base_height, uint32_t width, uint32_t height)
 {
@@ -53,7 +61,7 @@ void WarnAboutSquareOutput(SizeFilters filters, Math::uint2 output)
 
 bool MatchesSize(const TextureInfo& desc, const FrameState& state)
 {
-   const SizeFilters filters = rules.size_filters;
+   const SizeFilters filters = GetRules().size_filters;
    if (filters == SizeFilters::All)
       return true;
    WarnAboutSquareOutput(filters, state.output);
@@ -83,7 +91,7 @@ bool MatchesSize(const TextureInfo& desc, const FrameState& state)
    else
       matches |= desc.cube;
    // Scaled from the smallest dimension, which leaves more threshold (engines round downscales in several ways)
-   const float threshold = float(rules.aspect_ratio_pixel_threshold);
+   const float threshold = float(GetRules().aspect_ratio_pixel_threshold);
    const float width = float(desc.width);
    const float height = float(desc.height);
    const float min_ratio = desc.width <= desc.height ? (width - threshold) / height : width / (height + threshold);
@@ -96,9 +104,9 @@ bool MatchesSize(const TextureInfo& desc, const FrameState& state)
    if (Has(filters, SizeFilters::DisplayAspectRatio))
       matches |= within(float(display.x) / float(display.y));
    if (Has(filters, SizeFilters::CustomAspectRatio))
-      matches |= std::ranges::any_of(rules.custom_aspect_ratios, within);
+      matches |= std::ranges::any_of(GetRules().custom_aspect_ratios, within);
    if (Has(filters, SizeFilters::CustomSize))
-      matches |= std::ranges::any_of(rules.custom_sizes, [&](const Math::uint2& size) { return desc.width == size.x && desc.height == size.y; });
+      matches |= std::ranges::any_of(GetRules().custom_sizes, [&](const Math::uint2& size) { return desc.width == size.x && desc.height == size.y; });
    if (Has(filters, SizeFilters::Mips))
    {
       const Math::uint2 largest = output.y >= render.y ? output : render;
@@ -111,10 +119,10 @@ bool MatchesSize(const TextureInfo& desc, const FrameState& state)
 
 bool IsLut(const TextureInfo& desc)
 {
-   const uint32_t size = rules.lut.size;
+   const uint32_t size = GetRules().lut.size;
    if (size == UINT32_MAX)
       return false;
-   switch (rules.lut.dimensions)
+   switch (GetRules().lut.dimensions)
    {
    case LutDimensions::_1D:
       return (desc.dimension == Dimension::Texture1D || desc.dimension == Dimension::Texture2D) && desc.width == size && desc.height == 1 && desc.levels == 1;
@@ -124,7 +132,7 @@ bool IsLut(const TextureInfo& desc)
    {
       const bool lut_2d = desc.dimension == Dimension::Texture2D && desc.width == size * size && desc.height == size && desc.depth_or_layers == 1 && desc.levels == 1 &&
          desc.samples == 1;
-      const bool lut_3d = rules.lut.dimensions == LutDimensions::_2DAnd3D && desc.dimension == Dimension::Texture3D && desc.width == size && desc.height == size &&
+      const bool lut_3d = GetRules().lut.dimensions == LutDimensions::_2DAnd3D && desc.dimension == Dimension::Texture3D && desc.width == size && desc.height == size &&
          desc.depth_or_layers == size && desc.levels == 1;
       return lut_2d || lut_3d;
    }
@@ -139,9 +147,9 @@ uint32_t GetMaxMipLevels(uint32_t width, uint32_t height, uint32_t depth)
 
 bool ApplyCustomDimensions(const TextureInfo& desc, bool has_initial_data, TextureInfo& upgraded)
 {
-   if (has_initial_data || rules.custom_dimensions.empty())
+   if (has_initial_data || GetRules().custom_dimensions.empty())
       return false;
-   for (const CustomDimensions& rule : rules.custom_dimensions)
+   for (const CustomDimensions& rule : GetRules().custom_dimensions)
    {
       if (rule.format != DXGI_FORMAT_UNKNOWN && rule.format != desc.format)
          continue;
@@ -246,13 +254,23 @@ std::optional<UpgradeInfo> GetInPlaceUpgradeInfo(UpgradeInfo info)
 
 void SetRules(const Rules& value)
 {
-   rules = value;
-   set = !rules.formats.empty() || !rules.depth_formats.empty() || !rules.custom_dimensions.empty();
+   std::scoped_lock lock(rules_mutex);
+   if (value == GetRules())
+      return;
+   const Rules& added = all_rules.emplace_back(value);
+   rules.store(&added, std::memory_order_release);
+   set = !added.formats.empty() || !added.depth_formats.empty() || !added.custom_dimensions.empty();
+   rules_generation++;
 }
 
 const Rules& GetRules()
 {
-   return rules;
+   return *rules.load(std::memory_order_acquire);
+}
+
+uint64_t GetRulesGeneration()
+{
+   return rules_generation.load(std::memory_order_acquire);
 }
 
 bool IsNeeded()
@@ -268,10 +286,10 @@ std::optional<UpgradeInfo> GetUpgradeInfo(const TextureInfo& game, const FrameSt
       return std::nullopt;
 
    UpgradeInfo info = {.game = game, .upgraded = game};
-   info.resized = ApplyCustomDimensions(game, options.has_initial_data, info.upgraded);
+   info.resized = !options.format_only && ApplyCustomDimensions(game, options.has_initial_data, info.upgraded);
 
    const bool format_matches =
-      options.force_format || (game.depth_stencil ? Contains(rules.depth_formats, game.format) : (color && Contains(rules.formats, game.format)));
+      options.force_format || (game.depth_stencil ? Contains(GetRules().depth_formats, game.format) : (color && Contains(GetRules().formats, game.format)));
    if (!format_matches && !info.resized)
       return std::nullopt;
 
@@ -302,9 +320,11 @@ std::optional<UpgradeInfo> GetUpgradeInfo(const TextureInfo& game, const FrameSt
    }
    if (!info.resized && info.upgraded.format == info.game.format)
       return std::nullopt;
-   if (!options.force_format && rules.filter_upgrade_resource && !rules.filter_upgrade_resource(game, options.has_initial_data))
+   if (!options.force_format && GetRules().filter_upgrade_resource && !GetRules().filter_upgrade_resource(game, options.has_initial_data))
       return std::nullopt;
-   if (rules.method == Method::InPlace && !options.mirror)
+   if (options.format_only)
+      return GetInPlaceUpgradeInfo(info);
+   if (GetRules().method == Method::InPlace && !options.mirror)
    {
       if (std::optional<UpgradeInfo> in_place = GetInPlaceUpgradeInfo(info))
          return in_place;
@@ -313,6 +333,13 @@ std::optional<UpgradeInfo> GetUpgradeInfo(const TextureInfo& game, const FrameSt
          return std::nullopt;
    }
    return info;
+}
+
+FrameState GetFrameState(Device device)
+{
+   const DeviceData* data = Devices::Find(device);
+   const Resolutions resolutions = data ? data->GetResolutions() : Devices::DefaultResolutions();
+   return {.render = resolutions.render, .output = resolutions.output, .display = resolutions.display};
 }
 
 uint32_t GetMipSize(uint32_t size, uint32_t level)

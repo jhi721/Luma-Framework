@@ -1,15 +1,12 @@
 #include "Effects/FrameGeneration/D3D12/D3D12FfxFg.hpp"
 
 #if defined(LUMA_USE_FSR_FG) && LUMA_USE_FSR_FG
-#include <DirectXMath.h>
 #include <algorithm>
 #include <atomic>
-#include <cfloat>
 #include <mutex>
 #include <optional>
 #include <vector>
 
-#include <framegeneration/include/ffx_framegeneration.h>
 #include <framegeneration/include/dx12/ffx_api_framegeneration_dx12.h>
 
 #include "Hooks/HookScope.hpp"
@@ -32,17 +29,8 @@ namespace {
 constexpr wchar_t LOADER_DLL[] = L"amd_fidelityfx_loader_dx12.dll";
 constexpr wchar_t FG_DLL[] = L"amd_fidelityfx_framegeneration_dx12.dll";
 
-struct Api
-{
-   PfnFfxCreateContext create = nullptr;
-   PfnFfxDestroyContext destroy = nullptr;
-   PfnFfxConfigure configure = nullptr;
-   PfnFfxDispatch dispatch = nullptr;
-   PfnFfxQuery query = nullptr;
-};
-
 std::once_flag api_once;
-Api api;
+Ffx::Api api;
 
 bool LoadApi()
 {
@@ -64,15 +52,8 @@ bool LoadApi()
          Log::Warning("FG FSR: runtime unavailable at {}", folder.string());
          return;
       }
-      const auto find = [loader]<typename T>(T& target, const char* name) { target = reinterpret_cast<T>(GetProcAddress(loader, name)); };
-      find(api.create, "ffxCreateContext");
-      find(api.destroy, "ffxDestroyContext");
-      find(api.configure, "ffxConfigure");
-      find(api.dispatch, "ffxDispatch");
-      find(api.query, "ffxQuery");
-      if (!api.create || !api.destroy || !api.configure || !api.dispatch || !api.query)
+      if (!Ffx::FindFunctions(api, loader))
       {
-         api = {};
          FreeLibrary(loader);
          FreeLibrary(fg);
          Log::Warning("FG FSR: runtime is missing required exports");
@@ -91,32 +72,6 @@ bool Check(State& state, const char* operation, ffxReturnCode_t result)
    if (std::exchange(state.last_error, uint32_t(result)) != uint32_t(result))
       Log::Warning("FG FSR: {} failed ({})", operation, uint32_t(result));
    return false;
-}
-
-void FindVersions(State& state)
-{
-   uint64_t count = 0;
-   ffxQueryDescGetVersions query = {};
-   query.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
-   query.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
-   query.device = state.device;
-   query.outputCount = &count;
-   if (api.query(nullptr, &query.header) != FFX_API_RETURN_OK || !count)
-      return;
-   std::vector<uint64_t> ids(count);
-   std::vector<const char*> names(count);
-   query.versionIds = ids.data();
-   query.versionNames = names.data();
-   if (api.query(nullptr, &query.header) != FFX_API_RETURN_OK)
-      return;
-   for (size_t i = 0; i < std::min<size_t>(count, names.size()); ++i)
-   {
-      const std::string_view name = names[i] ? names[i] : "";
-      if (!state.analytical_version && name.contains("3.1."))
-         state.analytical_version = ids[i];
-      if (!state.ml_version && name.contains("4.0."))
-         state.ml_version = ids[i];
-   }
 }
 
 ffxReturnCode_t DispatchGeneration(ffxDispatchDescFrameGeneration* desc, void* user_context)
@@ -159,15 +114,7 @@ FfxApiResource FindFfxResource(ID3D12Resource* resource, D3D12_RESOURCE_STATES s
 
 uint32_t GetFlags(const State& state)
 {
-   const uint32_t flags = state.swapchain ? 0u : uint32_t(FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY);
-   switch (state.debug_view)
-   {
-   case DebugView::Overlay: return flags | FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW;
-   case DebugView::TearLines: return flags | FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_TEAR_LINES;
-   case DebugView::ResetIndicators: return flags | FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_RESET_INDICATORS;
-   case DebugView::PacingLines: return flags | FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_PACING_LINES;
-   default: return flags;
-   }
+   return Ffx::GetDebugFlags(state.debug_view) | (state.swapchain ? 0u : uint32_t(FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY));
 }
 
 bool Configure(State& state, uint64_t frame_id, bool generate, ID3D12Resource* hudless = nullptr, D3D12_RESOURCE_STATES hudless_state = D3D12_RESOURCE_STATE_COMMON)
@@ -224,31 +171,24 @@ bool CreateGenerationContext(State& state, uint64_t provider_version, uint32_t f
    if (!DestroyGenerationContext(state))
       return false;
 
-   ffxOverrideVersion version_override = {};
-   version_override.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
-   version_override.versionId = provider_version;
    ffxCreateBackendDX12Desc backend = {};
-   backend.header = {FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12, &version_override.header};
+   backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
    backend.device = state.device;
-   ffxCreateContextDescFrameGenerationVersion version = {};
-   version.header = {FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION, &backend.header};
-   version.version = FFX_FRAMEGENERATION_VERSION;
-   ffxCreateContextDescFrameGeneration desc = {};
-   desc.header = {FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, &version.header};
-   desc.flags = flags;
-   desc.maxRenderSize = {max_size.x, max_size.y};
-   desc.displaySize = {state.desc.Width, state.desc.Height};
-   desc.backBufferFormat = ffxApiGetSurfaceFormatDX12(state.desc.Format);
-   if (!Check(state, "creating frame generation context", api.create(&state.generation_context, &desc.header, nullptr)))
+   const Ffx::ContextRequest request = {
+      .version = provider_version,
+      .flags = flags,
+      .max_render_size = max_size,
+      .display_size = {state.desc.Width, state.desc.Height},
+      .format = ffxApiGetSurfaceFormatDX12(state.desc.Format),
+   };
+   if (!Check(state, "creating frame generation context", Ffx::CreateContext(api, state.generation_context, backend.header, request)))
       return false;
    state.max_render_size = max_size;
    state.context_flags = flags;
    state.active_version = provider_version;
    state.reset = true;
-   ffxQueryGetProviderVersion provider = {};
-   provider.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
-   if (api.query(&state.generation_context, &provider.header) == FFX_API_RETURN_OK && provider.versionName)
-      state.capabilities.version = provider.versionName;
+   if (const char* const name = Ffx::FindVersionName(api, state.generation_context))
+      state.capabilities.version = name;
    return true;
 }
 
@@ -293,41 +233,9 @@ bool RegisterUi(State& state, ID3D12Resource* ui, D3D12_RESOURCE_STATES ui_state
    return true;
 }
 
-void SetCamera(ffxDispatchDescFrameGenerationPrepareV2& prepare, const FrameConstants& frame)
-{
-   DirectX::XMFLOAT4X4 world_to_view;
-   std::memcpy(&world_to_view, frame.world_to_view, sizeof(world_to_view));
-   const DirectX::XMMATRIX view = DirectX::XMMatrixInverse(nullptr, DirectX::XMLoadFloat4x4(&world_to_view));
-   const auto store = [](float (&out)[3], DirectX::FXMVECTOR value) {
-      DirectX::XMFLOAT3 components;
-      DirectX::XMStoreFloat3(&components, value);
-      out[0] = components.x;
-      out[1] = components.y;
-      out[2] = components.z;
-   };
-   store(prepare.cameraPosition, view.r[3]);
-   store(prepare.cameraRight, DirectX::XMVector3Normalize(view.r[0]));
-   store(prepare.cameraUp, DirectX::XMVector3Normalize(view.r[1]));
-   store(prepare.cameraForward, DirectX::XMVector3Normalize(view.r[2]));
-}
-
-// 0 when there's none for this frame
-uint64_t SelectVersion(const State& state, const FrameConstants& frame)
-{
-   return frame.has_camera_matrices && state.ml_version ? state.ml_version : state.analytical_version;
-}
-
 bool UpdateGenerationContext(State& state, uint64_t provider, const FrameConstants& frame, bool hdr)
 {
-   uint32_t flags = state.swapchain ? 0u : uint32_t(FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT);
-   if (frame.inverted_depth)
-      flags |= FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED;
-   if (frame.far_plane == FLT_MAX)
-      flags |= FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE;
-   if (frame.mvs_jittered)
-      flags |= FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
-   if (hdr)
-      flags |= FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
+   const uint32_t flags = Ffx::GetContextFlags(frame, hdr) | (state.swapchain ? 0u : uint32_t(FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT));
    // Luma's motion vectors are always rendered into the top-left render_size sub-rect in render-pixel units,
    // even when the backing texture is display-sized for dynamic resolution.
    const Math::uint2 max_size = {std::max(state.desc.Width, frame.render_size.x), std::max(state.desc.Height, frame.render_size.y)};
@@ -338,24 +246,11 @@ bool UpdateGenerationContext(State& state, uint64_t provider, const FrameConstan
 
 ffxDispatchDescFrameGenerationPrepareV2 MakePrepare(const State& state, const FrameInputs& inputs, ID3D12GraphicsCommandList* command_list, uint64_t frame_id)
 {
-   const FrameConstants& frame = inputs.constants;
-   ffxDispatchDescFrameGenerationPrepareV2 prepare = {};
-   prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
-   prepare.frameID = frame_id;
+   ffxDispatchDescFrameGenerationPrepareV2 prepare = Ffx::MakePrepare(inputs.constants, frame_id, state.reset);
    prepare.flags = state.swapchain ? 0u : GetFlags(state);
    prepare.commandList = command_list;
-   prepare.renderSize = {frame.render_size.x, frame.render_size.y};
-   prepare.jitterOffset = {frame.jitter_x, frame.jitter_y};
-   prepare.motionVectorScale = {frame.mvs_scale.x, frame.mvs_scale.y};
-   prepare.frameTimeDelta = std::max(0.1f, frame.time_delta * 1000.f);
-   prepare.reset = frame.reset || state.reset;
-   prepare.cameraNear = frame.near_plane;
-   prepare.cameraFar = frame.far_plane;
-   prepare.cameraFovAngleVertical = frame.vert_fov > 0.f ? frame.vert_fov : 1.0472f;
-   prepare.viewSpaceToMetersFactor = 1.f;
    prepare.depth = FindFfxResource(inputs.depth, inputs.states.depth);
    prepare.motionVectors = FindFfxResource(inputs.motion_vectors, inputs.states.motion_vectors);
-   SetCamera(prepare, frame);
    return prepare;
 }
 } // namespace
@@ -368,8 +263,8 @@ std::optional<Capabilities> Load([[maybe_unused]] State& state, [[maybe_unused]]
    if (!LoadApi())
       return std::nullopt;
    state.device = device;
-   FindVersions(state);
-   if (!state.analytical_version && !state.ml_version)
+   state.versions = Ffx::FindVersions(api, device);
+   if (!state.versions.analytical && !state.versions.ml)
       return std::nullopt;
    state.capabilities.version = "FSR SDK 2.4.0";
    return state.capabilities;
@@ -428,7 +323,7 @@ bool TagFrame([[maybe_unused]] State& state, [[maybe_unused]] const Config& conf
 #if defined(LUMA_USE_FSR_FG) && LUMA_USE_FSR_FG
    const FrameConstants& frame = inputs.constants;
    state.debug_view = config.debug_view;
-   const uint64_t provider = SelectVersion(state, frame);
+   const uint64_t provider = state.versions.Select(frame);
    if (state.prepare_failed || !config.generate || !provider || frame.render_size.x <= 1 || frame.render_size.y <= 1)
    {
       Configure(state, frame_id, false);
@@ -509,7 +404,7 @@ bool Generate([[maybe_unused]] State& state, [[maybe_unused]] const GenerateRequ
 #if defined(LUMA_USE_FSR_FG) && LUMA_USE_FSR_FG
    const FrameInputs& inputs = request.inputs;
    const FrameConstants& frame = inputs.constants;
-   const uint64_t provider = SelectVersion(state, frame);
+   const uint64_t provider = state.versions.Select(frame);
    state.debug_view = request.debug_view;
    if (!provider || frame.render_size.x <= 1 || frame.render_size.y <= 1 || !UpdateGenerationContext(state, provider, frame, inputs.hdr))
       return false;

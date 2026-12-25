@@ -215,6 +215,8 @@ std::string Answer(const Request& request)
       return Tools::ReadCbuffer(request);
    if (request.tool == "read_pass")
       return Tools::ReadPass(request);
+   if (request.tool == "debug_draw")
+      return Tools::DebugDraw(request);
    if (request.tool == "sr_state")
       return Tools::SrState(request);
    if (request.tool == "sr_capture")
@@ -241,7 +243,7 @@ std::string Answer(const Request& request)
    if (request.tool == "hitch_get")
       return Tools::HitchGet(request);
    return Error(std::format("unknown tool '{}' (Luma 2 serves status, get_settings, set_setting, shader_list, shader_state, dump_shader, reload_shaders, dump_stats, "
-                            "patch_state, set_recipe, reload_patches, trace_capture, trace_list, trace_get, read_resource, read_cbuffer, read_pass, sr_state, sr_capture, fg_state, mv_patches, dev_values, "
+                            "patch_state, set_recipe, reload_patches, trace_capture, trace_list, trace_get, read_resource, read_cbuffer, read_pass, debug_draw, sr_state, sr_capture, fg_state, mv_patches, dev_values, "
                             "set_dev_value, watch, wait_frames, perf, profile, hitch_list and hitch_get; the other luma_ tools are the bridge's)",
       request.tool));
 }

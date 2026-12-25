@@ -61,7 +61,7 @@ struct DeferredListState
 D3D11Snapshot active_snapshot;
 std::shared_ptr<Draw::D3D11::StateStack> frozen_input_state;
 
-bool MatchesD3D11Target(ID3D11Resource* resource, uintptr_t address)
+bool MatchesD3D11Target(ID3D11Resource* resource, uint64_t address)
 {
    if (!resource || !address)
       return false;
@@ -547,7 +547,7 @@ void SnapshotOrRecord(ID3D11DeviceContext* context, ID3D11Resource* resource, DX
 
 void CaptureViewD3D11(ID3D11DeviceContext* context, const PassTarget& target, bool is_compute)
 {
-   if (!context)
+   if (!context || Internal::RefuseSpace(target, "D3D11 has no register spaces"))
       return;
    const ExtractedView view = ExtractViewD3D11(context, target, is_compute);
    const bool stencil = target.mode == ViewMode::Stencil;
@@ -732,7 +732,7 @@ bool MatchesCurrentD3D11Pass(ID3D11DeviceContext* context, Shaders::StageSet sta
    return Internal::MatchesPassIdentity(target, options, pipeline_hash, shader->hash, native_object, GetCurrentThreadId());
 }
 
-ExtractedView FindBoundOutputD3D11(ID3D11DeviceContext* context, uintptr_t address, bool is_compute)
+ExtractedView FindBoundOutputD3D11(ID3D11DeviceContext* context, uint64_t address, bool is_compute)
 {
    ExtractedView match;
    if (!is_compute)
@@ -796,7 +796,7 @@ ExtractedView FindBoundOutputD3D11(ID3D11DeviceContext* context, uintptr_t addre
    return match;
 }
 
-ExtractedView FindBoundSrvD3D11(ID3D11DeviceContext* context, uintptr_t address, Shaders::StageSet stages)
+ExtractedView FindBoundSrvD3D11(ID3D11DeviceContext* context, uint64_t address, Shaders::StageSet stages)
 {
    ExtractedView match;
    std::array<ID3D11ShaderResourceView*, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> srvs = {};
@@ -855,7 +855,7 @@ void ResetD3D11FrozenInputsLocked()
 
 void CaptureD3D11(ID3D11DeviceContext* context, ID3D11Resource* resource)
 {
-   const uintptr_t address = Internal::target_address.load(std::memory_order_acquire);
+   const uint64_t address = Internal::target_address.load(std::memory_order_acquire);
    if (!context || !MatchesD3D11Target(resource, address))
       return;
    if (ID3D11Resource* mirror = Resources::Mirrors::FindMirror(resource))
@@ -915,7 +915,7 @@ bool CaptureCallD3D11(const Game::D3D11::Call& call, Shaders::StageSet stages, b
    if (!Internal::pass_active.load(std::memory_order_acquire))
    {
       restore_blend();
-      const uintptr_t address = Internal::target_address.load(std::memory_order_acquire);
+      const uint64_t address = Internal::target_address.load(std::memory_order_acquire);
       if (!address)
          return handled;
       const bool is_compute = call.dispatch != nullptr;
@@ -1132,7 +1132,7 @@ void CaptureSrPassD3D11(ID3D11DeviceContext* context, std::string_view pass_name
       }
       return;
    }
-   const uintptr_t address = Internal::target_address.load(std::memory_order_acquire);
+   const uint64_t address = Internal::target_address.load(std::memory_order_acquire);
    if (!address)
       return;
    if (MatchesD3D11Target(output, address))

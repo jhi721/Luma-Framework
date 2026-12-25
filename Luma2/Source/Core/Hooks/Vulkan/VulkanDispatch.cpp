@@ -3,7 +3,12 @@
 #include <atomic>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
+
+#include "Hooks/Vulkan/VulkanQueues.hpp"
 
 namespace Luma {
 namespace Hooks {
@@ -13,45 +18,60 @@ std::shared_mutex instance_mutex;
 std::unordered_map<const void*, std::shared_ptr<InstanceDispatch>> instances;
 
 std::shared_mutex device_mutex;
-std::unordered_map<const void*, std::shared_ptr<DeviceDispatch>> devices;
-std::atomic<uint32_t> live_device_count = 0;
+// Never destroyed: a game can exit with its device alive, and what Luma made on it would call a driver that's gone
+auto& devices = *new std::unordered_map<const void*, std::shared_ptr<DeviceDispatch>>;
+// Changes with `devices`: the threads' cached one is found again
+std::atomic<uint64_t> device_generation = 1;
 
 std::shared_mutex surface_mutex;
-std::unordered_map<uint64_t, HWND> surfaces;
+std::unordered_map<VkSurfaceKHR, HWND> surfaces;
+VkSurfaceKHR last_surface = VK_NULL_HANDLE;
 
 std::shared_mutex queue_mutex;
 std::unordered_map<VkQueue, uint32_t> queue_families;
 
-template <typename Fn>
-Fn LoadInstanceProc(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, const char* name)
+VkResult VKAPI_CALL AllocateLayerCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo* info, VkCommandBuffer* command_buffers)
 {
-   return gipa ? reinterpret_cast<Fn>(gipa(instance, name)) : nullptr;
-}
-
-template <typename Fn>
-Fn LoadDeviceProc(VkDevice device, PFN_vkGetDeviceProcAddr gdpa, const char* name)
-{
-   return gdpa ? reinterpret_cast<Fn>(gdpa(device, name)) : nullptr;
+   const DeviceDispatch* dispatch = FindDeviceCached(device);
+   if (!dispatch)
+      return VK_ERROR_DEVICE_LOST;
+   const VkResult result = dispatch->allocate_command_buffers(device, info, command_buffers);
+   for (uint32_t i = 0; result == VK_SUCCESS && i < info->commandBufferCount; i++)
+      dispatch->set_loader_data(device, command_buffers[i]);
+   return result;
 }
 } // namespace
 
-void RegisterInstance(VkInstance instance, PFN_vkGetInstanceProcAddr next_gipa)
+void RegisterInstance(VkInstance instance, PFN_vkGetInstanceProcAddr next_gipa, uint32_t api_version, const VkApplicationInfo* application)
 {
    if (!instance || !next_gipa)
       return;
    auto dispatch = std::make_shared<InstanceDispatch>();
+   const auto load = [&]<typename Fn>(Fn& function, const char* name) { function = reinterpret_cast<Fn>(next_gipa(instance, name)); };
    dispatch->instance = instance;
+   dispatch->api_version = api_version;
+   dispatch->is_dxvk = application && application->pEngineName && std::string_view(application->pEngineName) == "DXVK";
+   dispatch->engine_version = application ? application->engineVersion : 0;
    dispatch->get_instance_proc_addr = next_gipa;
-   dispatch->destroy_instance = LoadInstanceProc<PFN_vkDestroyInstance>(instance, next_gipa, "vkDestroyInstance");
-   dispatch->create_device = LoadInstanceProc<PFN_vkCreateDevice>(instance, next_gipa, "vkCreateDevice");
-   dispatch->create_win32_surface = LoadInstanceProc<PFN_vkCreateWin32SurfaceKHR>(instance, next_gipa, "vkCreateWin32SurfaceKHR");
-   dispatch->destroy_surface = LoadInstanceProc<PFN_vkDestroySurfaceKHR>(instance, next_gipa, "vkDestroySurfaceKHR");
-   dispatch->get_physical_device_properties =
-      LoadInstanceProc<PFN_vkGetPhysicalDeviceProperties>(instance, next_gipa, "vkGetPhysicalDeviceProperties");
-   dispatch->get_physical_device_queue_family_properties =
-      LoadInstanceProc<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(instance, next_gipa, "vkGetPhysicalDeviceQueueFamilyProperties");
-   dispatch->get_physical_device_memory_properties =
-      LoadInstanceProc<PFN_vkGetPhysicalDeviceMemoryProperties>(instance, next_gipa, "vkGetPhysicalDeviceMemoryProperties");
+   load(dispatch->destroy_instance, "vkDestroyInstance");
+   load(dispatch->create_win32_surface, "vkCreateWin32SurfaceKHR");
+   load(dispatch->destroy_surface, "vkDestroySurfaceKHR");
+   load(dispatch->get_physical_device_properties, "vkGetPhysicalDeviceProperties");
+   load(dispatch->get_physical_device_features, "vkGetPhysicalDeviceFeatures");
+   load(dispatch->get_physical_device_format_properties, "vkGetPhysicalDeviceFormatProperties");
+   load(dispatch->get_physical_device_queue_family_properties, "vkGetPhysicalDeviceQueueFamilyProperties");
+   load(dispatch->get_physical_device_memory_properties, "vkGetPhysicalDeviceMemoryProperties");
+   if (api_version >= VK_API_VERSION_1_1)
+      load(dispatch->get_physical_device_features2, "vkGetPhysicalDeviceFeatures2");
+   load(dispatch->enumerate_device_extension_properties, "vkEnumerateDeviceExtensionProperties");
+   load(dispatch->get_physical_device_image_format_properties, "vkGetPhysicalDeviceImageFormatProperties");
+   load(dispatch->get_physical_device_surface_capabilities, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+   load(dispatch->get_physical_device_surface_capabilities2, "vkGetPhysicalDeviceSurfaceCapabilities2KHR");
+   load(dispatch->get_physical_device_surface_formats2, "vkGetPhysicalDeviceSurfaceFormats2KHR");
+   load(dispatch->get_physical_device_surface_formats, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+   load(dispatch->get_physical_device_surface_present_modes, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+   load(dispatch->get_physical_device_surface_support, "vkGetPhysicalDeviceSurfaceSupportKHR");
+   load(dispatch->get_physical_device_win32_presentation_support, "vkGetPhysicalDeviceWin32PresentationSupportKHR");
    std::unique_lock lock(instance_mutex);
    instances[GetDispatchKey(instance)] = std::move(dispatch);
 }
@@ -75,32 +95,58 @@ std::shared_ptr<InstanceDispatch> FindInstance(const void* dispatchable_handle)
 }
 
 void RegisterDevice(VkDevice device, VkPhysicalDevice physical_device, VkInstance instance, PFN_vkGetInstanceProcAddr next_gipa,
-   PFN_vkGetDeviceProcAddr next_gdpa, uint32_t graphics_queue_family)
+   PFN_vkGetDeviceProcAddr next_gdpa, uint32_t graphics_queue_family, DeviceCreation creation)
 {
    if (!device || !next_gdpa)
       return;
    auto dispatch = std::make_shared<DeviceDispatch>();
+   const auto load = [&]<typename Fn>(Fn& function, const std::string& name) { function = reinterpret_cast<Fn>(next_gdpa(device, name.c_str())); };
+   // By its own name or, on a device of an older version, its extension's
+   const auto load_promoted = [&](auto& function, const std::string& name) {
+      for (const char* suffix : {"", "KHR", "EXT", "AMD"})
+      {
+         if (!function)
+            load(function, name + suffix);
+      }
+   };
    dispatch->device = device;
    dispatch->physical_device = physical_device;
    dispatch->instance = instance;
    dispatch->get_instance_proc_addr = next_gipa;
    dispatch->get_device_proc_addr = next_gdpa;
-   dispatch->destroy_device = LoadDeviceProc<PFN_vkDestroyDevice>(device, next_gdpa, "vkDestroyDevice");
-   dispatch->get_device_queue = LoadDeviceProc<PFN_vkGetDeviceQueue>(device, next_gdpa, "vkGetDeviceQueue");
-   dispatch->get_device_queue2 = LoadDeviceProc<PFN_vkGetDeviceQueue2>(device, next_gdpa, "vkGetDeviceQueue2");
-   dispatch->create_swapchain = LoadDeviceProc<PFN_vkCreateSwapchainKHR>(device, next_gdpa, "vkCreateSwapchainKHR");
-   dispatch->destroy_swapchain = LoadDeviceProc<PFN_vkDestroySwapchainKHR>(device, next_gdpa, "vkDestroySwapchainKHR");
-   dispatch->get_swapchain_images = LoadDeviceProc<PFN_vkGetSwapchainImagesKHR>(device, next_gdpa, "vkGetSwapchainImagesKHR");
-   dispatch->queue_present = LoadDeviceProc<PFN_vkQueuePresentKHR>(device, next_gdpa, "vkQueuePresentKHR");
-   dispatch->queue_submit = LoadDeviceProc<PFN_vkQueueSubmit>(device, next_gdpa, "vkQueueSubmit");
-   dispatch->queue_wait_idle = LoadDeviceProc<PFN_vkQueueWaitIdle>(device, next_gdpa, "vkQueueWaitIdle");
-   dispatch->device_wait_idle = LoadDeviceProc<PFN_vkDeviceWaitIdle>(device, next_gdpa, "vkDeviceWaitIdle");
+   load(dispatch->destroy_device, "vkDestroyDevice");
+   load(dispatch->get_device_queue, "vkGetDeviceQueue");
+   load(dispatch->get_device_queue2, "vkGetDeviceQueue2");
+   load(dispatch->create_swapchain, "vkCreateSwapchainKHR");
+   load(dispatch->destroy_swapchain, "vkDestroySwapchainKHR");
+   load(dispatch->get_swapchain_images, "vkGetSwapchainImagesKHR");
+   load(dispatch->queue_present, "vkQueuePresentKHR");
+   load(dispatch->device_wait_idle, "vkDeviceWaitIdle");
+   load(dispatch->acquire_next_image, "vkAcquireNextImageKHR");
+   load(dispatch->acquire_next_image2, "vkAcquireNextImage2KHR");
    dispatch->graphics_queue_family = graphics_queue_family;
+   dispatch->creation = std::move(creation);
+   if (dispatch->creation.HasGraphics() && !(dispatch->creation.compute_families.empty() && dispatch->creation.other_families.empty()))
+      dispatch->graphics_queue_use = std::make_shared<GraphicsQueueUse>();
+#define LUMA_LOAD_OWN(name) load_promoted(dispatch->functions.name, "vk" #name);
+#define LUMA_LOAD_HOOKED(group, name) LUMA_LOAD_OWN(name)
+   LUMA_VULKAN_HOOKED_FUNCTIONS(LUMA_LOAD_HOOKED)
+   LUMA_VULKAN_OWN_FUNCTIONS(LUMA_LOAD_OWN)
+#undef LUMA_LOAD_HOOKED
+#undef LUMA_LOAD_OWN
 
    std::unique_lock lock(device_mutex);
-   const bool inserted = devices.insert_or_assign(GetDispatchKey(device), std::move(dispatch)).second;
-   if (inserted)
-      live_device_count.fetch_add(1, std::memory_order_relaxed);
+   devices.insert_or_assign(GetDispatchKey(device), std::move(dispatch));
+   device_generation.fetch_add(1, std::memory_order_release);
+}
+
+void SetLoaderDataSetter(VkDevice device, PFN_vkSetDeviceLoaderData setter)
+{
+   const std::shared_ptr<DeviceDispatch> dispatch = FindDevice(device);
+   if (!dispatch || !setter)
+      return;
+   dispatch->set_loader_data = setter;
+   dispatch->allocate_command_buffers = std::exchange(dispatch->functions.AllocateCommandBuffers, &AllocateLayerCommandBuffers);
 }
 
 void UnregisterDevice(VkDevice device)
@@ -108,8 +154,8 @@ void UnregisterDevice(VkDevice device)
    if (!device)
       return;
    std::unique_lock lock(device_mutex);
-   if (devices.erase(GetDispatchKey(device)) > 0)
-      live_device_count.fetch_sub(1, std::memory_order_relaxed);
+   device_generation.fetch_add(1, std::memory_order_release);
+   devices.erase(GetDispatchKey(device));
 }
 
 std::shared_ptr<DeviceDispatch> FindDevice(const void* dispatchable_handle)
@@ -120,6 +166,23 @@ std::shared_ptr<DeviceDispatch> FindDevice(const void* dispatchable_handle)
    std::shared_lock lock(device_mutex);
    const auto it = devices.find(key);
    return it != devices.end() ? it->second : nullptr;
+}
+
+const DeviceDispatch* FindDeviceCached(const void* dispatchable_handle)
+{
+   struct Cached
+   {
+      const void* key = nullptr;
+      uint64_t generation = 0;
+      std::shared_ptr<DeviceDispatch> dispatch;
+   };
+
+   thread_local Cached cached;
+   const void* key = GetDispatchKey(dispatchable_handle);
+   const uint64_t generation = device_generation.load(std::memory_order_acquire);
+   if (cached.key != key || cached.generation != generation)
+      cached = {key, generation, FindDevice(dispatchable_handle)};
+   return cached.dispatch.get();
 }
 
 void RecordDeviceQueue(VkDevice device, uint32_t queue_family_index, VkQueue queue)
@@ -152,7 +215,8 @@ void RegisterSurface(VkSurfaceKHR surface, HWND hwnd)
    if (surface == VK_NULL_HANDLE || !hwnd)
       return;
    std::unique_lock lock(surface_mutex);
-   surfaces[(uint64_t)surface] = hwnd;
+   surfaces[surface] = hwnd;
+   last_surface = surface;
 }
 
 void UnregisterSurface(VkSurfaceKHR surface)
@@ -160,7 +224,9 @@ void UnregisterSurface(VkSurfaceKHR surface)
    if (surface == VK_NULL_HANDLE)
       return;
    std::unique_lock lock(surface_mutex);
-   surfaces.erase((uint64_t)surface);
+   surfaces.erase(surface);
+   if (last_surface == surface)
+      last_surface = VK_NULL_HANDLE;
 }
 
 HWND FindSurfaceWindow(VkSurfaceKHR surface)
@@ -168,13 +234,30 @@ HWND FindSurfaceWindow(VkSurfaceKHR surface)
    if (surface == VK_NULL_HANDLE)
       return nullptr;
    std::shared_lock lock(surface_mutex);
-   const auto it = surfaces.find((uint64_t)surface);
+   const auto it = surfaces.find(surface);
+   return it != surfaces.end() ? it->second : nullptr;
+}
+
+HWND GetLastSurfaceWindow()
+{
+   std::shared_lock lock(surface_mutex);
+   const auto it = surfaces.find(last_surface);
    return it != surfaces.end() ? it->second : nullptr;
 }
 
 uint32_t GetDeviceCount()
 {
-   return live_device_count.load(std::memory_order_relaxed);
+   std::shared_lock lock(device_mutex);
+   return uint32_t(devices.size());
+}
+
+std::vector<std::shared_ptr<DeviceDispatch>> GetDevices()
+{
+   std::shared_lock lock(device_mutex);
+   std::vector<std::shared_ptr<DeviceDispatch>> found;
+   for (const auto& [key, dispatch] : devices)
+      found.push_back(dispatch);
+   return found;
 }
 } // namespace Vulkan
 } // namespace Hooks

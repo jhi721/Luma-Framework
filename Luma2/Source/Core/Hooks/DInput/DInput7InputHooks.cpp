@@ -92,6 +92,7 @@ HRESULT STDMETHODCALLTYPE GetDeviceState(Device* device, DWORD data_size, LPVOID
    const auto original = DInput::GetOriginal(&GetDeviceState<Device>);
    if (!original)
       return DIERR_GENERIC;
+   DInput::UpdateLevel<7>(device);
    const HRESULT hr = original(device, data_size, data);
    if (SUCCEEDED(hr) && data)
    {
@@ -113,6 +114,7 @@ HRESULT STDMETHODCALLTYPE GetDeviceData(Device* device, DWORD object_data_size, 
    const auto original = DInput::GetOriginal(&GetDeviceData<Device>);
    if (!original)
       return DIERR_GENERIC;
+   DInput::UpdateLevel<7>(device);
    HRESULT hr = original(device, object_data_size, object_data, in_out, flags);
    if (SUCCEEDED(hr) && (flags & DIGDD_PEEK) == 0 && (object_data != nullptr && in_out != nullptr && *in_out != 0))
    {
@@ -141,6 +143,8 @@ void HookDevice(Device* device, REFGUID guid)
       return;
    const std::string name = DeviceName<Device>::VALUE;
    DInput::HookMethod(device, GET_DEVICE_STATE_INDEX, reinterpret_cast<void*>(&GetDeviceState<Device>), (name + "::GetDeviceState").c_str());
+   DInput::HookMethod(device, DInput::UNACQUIRE_INDEX, reinterpret_cast<void*>(&DInput::Unacquire<Device, 7>), (name + "::Unacquire").c_str());
+   DInput::HookMethod(device, DInput::SET_COOPERATIVE_LEVEL_INDEX, reinterpret_cast<void*>(&DInput::SetCooperativeLevel<Device, 7>), (name + "::SetCooperativeLevel").c_str());
    DInput::HookMethod(device, GET_DEVICE_DATA_INDEX, reinterpret_cast<void*>(&GetDeviceData<Device>), (name + "::GetDeviceData").c_str());
 }
 

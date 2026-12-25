@@ -1,30 +1,25 @@
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
 
 #include "Effects/SuperResolution/D3D11/D3D11SRBridge.hpp"
-#include "Effects/SuperResolution/D3D11/SRBridgeProtocol.hpp"
+#include "Effects/SuperResolution/SRBridgeSession.hpp"
 
 #include <algorithm>
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
-#include <format>
 #include <wrl/client.h>
-#include <wrl/wrappers/corewrappers.h>
 
 #include "Log/Log.hpp"
 #include "Resources/D3D11/D3D11ResourceDatabase.hpp"
-#include "System/Modules.hpp"
 #include "Utils/DXGI/DXGIFormat.hpp"
 #include "Utils/Hash.hpp"
 
 namespace Luma::Effects::SR::Bridge {
 namespace {
 using Microsoft::WRL::ComPtr;
-namespace Wrappers = Microsoft::WRL::Wrappers;
-using Handle = Wrappers::HandleT<Wrappers::HandleTraits::HANDLETraits>;
 namespace Format = Utils::Format::DXGI;
 constexpr uint64_t COPY_DEPTH_CS_HASH = "CopyDepth_CS"_h;
 constexpr auto& BINDINGS = INPUT_BINDINGS<ID3D11Resource>;
-static_assert(BINDINGS.size() == TEXTURES && TYPE_COUNT == PROVIDERS);
+static_assert(BINDINGS.size() == TEXTURES);
 
 struct Surface
 {
@@ -106,40 +101,15 @@ struct Surface
    }
 };
 
-struct Connection
+struct Connection : Process
 {
-   Handle mapping, request, reply, process, job, shared_fence;
-   Message* message = nullptr;
+   Handle shared_fence;
    ComPtr<ID3D11Fence> fence;
    Surface surfaces[TEXTURES];
-   bool pending = false;
-   bool ready = false; // The helper replied to Initialize
-   ULONGLONG start_deadline = 0;
    uint32_t last_provider = UINT32_MAX;
 
-   ~Connection()
-   {
-      if (process.IsValid())
-      {
-         if (!pending)
-         {
-            message->command = Command::Shutdown;
-            SetEvent(request.Get());
-         }
-         if (WaitForSingleObject(process.Get(), 1000) == WAIT_TIMEOUT)
-            TerminateProcess(process.Get(), ERROR_TIMEOUT);
-      }
-      if (message)
-         UnmapViewOfFile(message);
-   }
+   ~Connection() { Stop(); } // Before what it uses goes
 
-   bool Wait(HANDLE event, DWORD timeout)
-   {
-      const HANDLE events[] = {process.Get(), event};
-      return WaitForMultipleObjects(2, events, FALSE, timeout) == WAIT_OBJECT_0 + 1;
-   }
-
-   // Launches the helper. Its providers take seconds to load, so the game doesn't wait: see PollStart.
    bool Start(ID3D11Device* device)
    {
       ComPtr<IDXGIDevice> dxgi;
@@ -151,50 +121,7 @@ struct Connection
          FAILED(device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence))) ||
          FAILED(fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, shared_fence.GetAddressOf())))
          return false;
-      mapping.Attach(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Message), nullptr));
-      request.Attach(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-      reply.Attach(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-      if (!mapping.IsValid() || !request.IsValid() || !reply.IsValid())
-         return false;
-      message = static_cast<Message*>(MapViewOfFile(mapping.Get(), FILE_MAP_WRITE, 0, 0, sizeof(Message)));
-      if (!message)
-         return false;
-      *message = {.version = VERSION, .command = Command::Initialize, .luid_low = desc.AdapterLuid.LowPart, .luid_high = desc.AdapterLuid.HighPart, .fence = uintptr_t(shared_fence.Get())};
-
-      const auto path = System::Modules::GetSelfDirectory() / L"Luma-Upscaler.exe";
-      auto args = std::format(L"\"{}\" {} {} {} {}", path.native(), GetCurrentProcessId(), uintptr_t(mapping.Get()),
-         uintptr_t(request.Get()), uintptr_t(reply.Get()));
-      STARTUPINFOW startup = {.cb = sizeof(STARTUPINFOW)};
-      PROCESS_INFORMATION info = {};
-      if (!CreateProcessW(path.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, path.parent_path().c_str(), &startup, &info))
-      {
-         Log::Warning("SR bridge: can't start Luma-Upscaler.exe (error {})", GetLastError());
-         return false;
-      }
-      process.Attach(info.hProcess);
-      // Goes with the game, even when it crashes while the helper is inside a driver call and can't see it
-      job.Attach(CreateJobObjectW(nullptr, nullptr));
-      JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
-      limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-      if (!job.IsValid() || !SetInformationJobObject(job.Get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)) || !AssignProcessToJobObject(job.Get(), process.Get()))
-         Log::Warning("SR bridge: no job object for Luma-Upscaler.exe (error {})", GetLastError());
-      ResumeThread(info.hThread);
-      CloseHandle(info.hThread);
-      pending = true;
-      start_deadline = GetTickCount64() + 30000;
-      return true;
-   }
-
-   // False once the start failed. `ready` tells when it's done.
-   bool PollStart()
-   {
-      if (Wait(reply.Get(), 0))
-      {
-         pending = false;
-         ready = message->success != 0;
-         return ready;
-      }
-      return WaitForSingleObject(process.Get(), 0) == WAIT_TIMEOUT && GetTickCount64() < start_deadline;
+      return Launch(desc.AdapterLuid, shared_fence.Get());
    }
 
    bool Prepare(ID3D11Device* device, ID3D11DeviceContext* context, const DrawInputs<ID3D11Resource>& inputs)
@@ -295,26 +222,22 @@ struct Connection
       // (exiting without setting reply on failure), so a GPU-side wait afterwards is safe.
       const uint64_t value = message->input_value ? message->input_value + 2 : 1;
       message->input_value = value;
-      message->command = Command::Draw;
-      message->success = 0;
       if (HRESULT hr = immediate->Signal(fence.Get(), value); FAILED(hr))
       {
          Log::Warning("SR bridge: immediate->Signal failed (hr=0x{:08X})", uint32_t(hr));
          return false;
       }
       context->Flush();
-      pending = true;
       // Each provider may compile pipelines on its first dispatch, including after a switch.
       const DWORD timeout = last_provider != message->provider || message->frame.reset ? 30000 : 5000;
       last_provider = message->provider;
-      if (!SetEvent(request.Get()) || !Wait(reply.Get(), timeout))
+      if (!Request(Command::Draw, timeout))
       {
          DWORD code = 0;
          GetExitCodeProcess(process.Get(), &code);
          Log::Warning("SR bridge: no reply from helper for provider {} (process status {:#x})", last_provider, code);
          return false;
       }
-      pending = false;
       if (HRESULT hr = immediate->Wait(fence.Get(), value + 1); FAILED(hr))
       {
          Log::Warning("SR bridge: immediate->Wait failed (hr=0x{:08X})", uint32_t(hr));
@@ -330,62 +253,25 @@ struct Connection
 } // namespace
 
 // One process per game device, serialized by D3D11SuperResolution's DeviceState mutex.
-struct Session
+struct Session : HelperSession<Connection>
 {
-   std::unique_ptr<Connection> connection;
-   ULONGLONG retry_after = 0;
-   uint32_t consecutive_failures = 0;
-
-   // Never waits: launches the helper, then finds it ready at a later call. True once it is.
-   bool Connect(ID3D11Device* device)
-   {
-      if (!device)
-         return false;
-      if (connection && !connection->ready)
-      {
-         if (connection->PollStart())
-         {
-            if (connection->ready)
-               Log::Info("SR bridge: Luma-Upscaler.exe is ready");
-            return connection->ready;
-         }
-         Log::Warning("SR bridge: failed to initialize Luma-Upscaler.exe");
-         retry_after = GetTickCount64() + 5000;
-      }
-      connection.reset();
-      if (GetTickCount64() < retry_after)
-         return false;
-      // Wine can't open a D3D11 fence of another process: the import hangs or crashes
-      if (System::Modules::IsWine())
-      {
-         Log::Info("SR bridge: DLSS, FSR and XeSS need Windows in a 32-bit game");
-         retry_after = ULLONG_MAX;
-         return false;
-      }
-      auto next = std::make_unique<Connection>();
-      if (next->Start(device))
-         connection = std::move(next);
-      else
-         retry_after = GetTickCount64() + 5000;
-      return false;
-   }
 };
 
 std::shared_ptr<Session> CreateSession(ID3D11Device* device)
 {
    auto session = std::make_shared<Session>();
-   session->Connect(device);
+   Reconnect(*session, device);
    return session;
 }
 
 bool Connected(const Session& session)
 {
-   return session.connection && session.connection->ready && WaitForSingleObject(session.connection->process.Get(), 0) == WAIT_TIMEOUT;
+   return session.IsConnected();
 }
 
 bool Reconnect(Session& session, ID3D11Device* device)
 {
-   return session.Connect(device);
+   return device && session.Connect([device](Connection& connection) { return connection.Start(device); });
 }
 
 bool Initialize(State& state, Type type)
@@ -394,9 +280,7 @@ bool Initialize(State& state, Type type)
    state.capabilities = {};
    if (!state.session || !Connected(*state.session))
       return false;
-   const auto& cap = state.session->connection->message->providers[size_t(type)];
-   // Interop runs entirely in the helper, never on the game's D3D11 device.
-   state.capabilities = {cap.initialized != 0, cap.supported != 0, cap.automatic != 0, cap.minimum, cap.version, cap.models, false};
+   state.capabilities = GetCapabilities(*state.session->connection->message, type);
    return state.capabilities.supported;
 }
 
@@ -429,27 +313,17 @@ bool Evaluate(State& state, ID3D11DeviceContext* context, const DrawInputs<ID3D1
       return false;
    auto& connection = *state.session->connection;
    auto& message = *connection.message;
-   const auto& s = state.settings;
-   message.provider = uint32_t(state.type);
-   message.settings = {s.output_width, s.output_height, s.render_width, s.render_height, s.dynamic_resolution, s.hdr,
-      s.inverted_depth, s.mvs_jittered, s.auto_exposure, s.render_preset, s.firefly_swatter, uint32_t(s.fsr4_model)};
-   message.frame_index = params.frame_index;
-   message.frame = {params.render_width, params.render_height, params.jitter_x, params.jitter_y, params.mvs_scale.x, params.mvs_scale.y,
-      params.vert_fov, params.near_plane, params.far_plane, params.pre_exposure, params.time_delta, params.reset, params.user_sharpness, params.fsr_velocity_factor, params.debug_view};
+   SetFrame(message, state.type, state.settings, params);
    if (!connection.Submit(context, inputs))
    {
-      const ULONGLONG backoff = (std::min<ULONGLONG>)(15000, 1000ULL << (std::min<uint32_t>)(state.session->consecutive_failures, 4));
-      ++state.session->consecutive_failures;
-      Log::Warning("SR bridge: frame failed, retrying helper in {} ms", backoff);
-      ReleaseResources(state);
-      state.session->retry_after = GetTickCount64() + backoff;
+      state.session->DropFailed();
       return false;
    }
    state.phases = int(message.phases);
    state.capabilities.supported = message.providers[message.provider].supported != 0;
    if (message.success != 0)
    {
-      state.session->consecutive_failures = 0;
+      state.session->attempts.OnFrame();
       return true;
    }
    return false;

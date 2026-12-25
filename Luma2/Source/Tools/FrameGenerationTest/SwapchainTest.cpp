@@ -1,0 +1,536 @@
+// Core's frame generation on Vulkan (Effects/FrameGeneration/Vulkan) with a provider that generates nothing and a driver that only notes its calls:
+// whose swapchain the provider gets, what a game's other windows change for it, and what the user is told. No Vulkan call leaves this process.
+
+#include <cstdio>
+#include <map>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "Compatibility/CompatibilityModule.hpp"
+#include "DeviceData/DeviceData.hpp"
+#include "Display/DisplayKeys.hpp"
+#include "Display/Swapchain.hpp"
+#include "Effects/FrameGeneration/FrameGenerationKeys.hpp"
+#include "Effects/FrameGeneration/Vulkan/VulkanFrameGeneration.hpp"
+#include "Effects/FrameGeneration/Vulkan/VulkanFrameGenerationProviders.hpp"
+#include "Effects/LowLatency/LowLatencyModule.hpp"
+#include "Effects/SMAA/SmaaModule.hpp"
+#include "Effects/SuperResolution/SuperResolutionModule.hpp"
+#include "Game/GameRegistry.hpp"
+#include "Hooks/HookScope.hpp"
+#include "Hooks/Vulkan/VulkanExportHooks.hpp"
+#include "Hooks/Vulkan/VulkanQueues.hpp"
+#include "Log/Log.hpp"
+#include "Resources/ResourceDatabase.hpp"
+#include "Resources/Vulkan/VulkanResourceDatabase.hpp"
+#include "Settings/SettingsRegistry.hpp"
+#include "Shaders/Shaders.hpp"
+#include "System/MonitorDisplay.hpp"
+
+using namespace Luma;
+using namespace Luma::Effects;
+using Hooks::Vulkan::DeviceDispatch;
+
+namespace {
+int failures = 0;
+
+void Check(bool passed, const char* what)
+{
+   std::printf("%s %s\n", passed ? "  ok  " : "FAILED", what);
+   failures += passed ? 0 : 1;
+}
+
+template <typename Handle>
+Handle ToHandle(uint64_t value)
+{
+   return (Handle)value;
+}
+
+const VkSwapchainKHR MAIN = ToHandle<VkSwapchainKHR>(1001), OTHER = ToHandle<VkSwapchainKHR>(2001);
+const VkSemaphore READ = ToHandle<VkSemaphore>(3001);
+
+struct
+{
+   std::shared_ptr<DeviceDispatch> dispatch;
+   std::map<std::string, Settings::Value, std::less<>> settings;
+   std::vector<Settings::Compatibility::Rule> rules;
+   std::set<std::string> resources;
+   bool native_fg = false; // The game's own
+   bool has_inputs = false; // The game tagged them this frame
+   FrameInfo frame;
+   std::vector<std::string> calls; // The driver's and the provider's
+   bool driver_has_turn = false, provider_has_turn = false; // At the last call of each: no other thread's can be on the queue
+   uint64_t next_handle = 5000;
+} world;
+
+// Asked on another thread: the lock is a recursive one
+bool HasTurn()
+{
+   bool free = false;
+   std::thread([&] {
+      std::unique_lock lock(world.dispatch->graphics_queue_use->mutex, std::try_to_lock);
+      free = lock.owns_lock();
+   }).join();
+   return !free;
+}
+
+// ---- The provider ----
+
+struct FakeProvider final : FG::Vulkan::Provider
+{
+   FG::Capabilities capabilities = {.max_generated_frames = 1, .version = "a test"};
+   std::string refusal;
+   uint32_t swapchains = 0;
+   bool asks_for_another = false; // The game's other thread makes a swapchain meanwhile
+   VkSwapchainKHR other = VK_NULL_HANDLE;
+   std::vector<uint64_t> frame_ids;
+   bool had_inputs = false;
+   const char* idle_reason = nullptr;
+
+   FG::Type GetType() const override { return FG::Type::FsrFg; }
+
+   std::optional<FG::LowLatencyType> GetLowLatency() const override { return FG::LowLatencyType::Reflex; }
+
+   const FG::Capabilities& GetCapabilities() const override { return capabilities; }
+
+   std::expected<Hooks::Vulkan::DeviceAdditions, std::string> Prepare(VkPhysicalDevice, const Hooks::Vulkan::InstanceDispatch&, const VkDeviceCreateInfo&) override { return {}; }
+
+   void OnCreateDevice(const DeviceDispatch&, std::span<const Hooks::Vulkan::AddedQueues>) override {}
+
+   std::expected<VkSwapchainKHR, std::string> CreateSwapchain(const VkSwapchainCreateInfoKHR& info, HWND) override
+   {
+      if (!refusal.empty())
+         return std::unexpected(refusal);
+      swapchains++;
+      if (std::exchange(asks_for_another, false))
+         other = FG::Vulkan::CreateSwapchain(*world.dispatch, info, ToHandle<HWND>(2));
+      return MAIN;
+   }
+
+   void DestroySwapchain() override {}
+
+   VkResult GetImages(uint32_t*, VkImage*) override { return VK_SUCCESS; }
+
+   VkResult Acquire(uint64_t, VkSemaphore, VkFence, uint32_t*) override { return VK_SUCCESS; }
+
+   VkResult Present(VkQueue, const VkPresentInfoKHR&) override
+   {
+      world.calls.push_back("provider");
+      world.provider_has_turn = HasTurn();
+      return VK_SUCCESS;
+   }
+
+   void SetHdrMetadata(const VkHdrMetadataEXT&) override {}
+
+   VkResult WaitIdle() override { return VK_SUCCESS; }
+
+   bool BeginFrame(const FG::Vulkan::FrameRequest& frame) override
+   {
+      frame_ids.push_back(frame.frame_id);
+      had_inputs = frame.inputs.depth && frame.inputs.motion_vectors;
+      idle_reason = frame.idle_reason;
+      return frame.config.generate;
+   }
+
+   FG::Vulkan::PresentResult EndFrame(uint64_t) override { return {.frames = 2, .inputs_ready = READ, .inputs_value = frame_ids.size()}; }
+
+   bool TurnOff() override { return true; }
+};
+
+// ---- The driver ----
+
+VkResult VKAPI_CALL QueuePresent(VkQueue, const VkPresentInfoKHR*)
+{
+   world.calls.push_back("driver");
+   world.driver_has_turn = HasTurn();
+   return VK_SUCCESS;
+}
+
+VkResult VKAPI_CALL WaitSemaphores(VkDevice, const VkSemaphoreWaitInfo* info, uint64_t)
+{
+   world.calls.push_back(info->pSemaphores[0] == READ ? "wait " + std::to_string(info->pValues[0]) : "wait for another");
+   return VK_SUCCESS;
+}
+
+VkResult VKAPI_CALL CreateFenceFake(VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence* fence)
+{
+   *fence = ToHandle<VkFence>(world.next_handle++);
+   return VK_SUCCESS;
+}
+
+VkResult VKAPI_CALL CreateSwapchainFake(VkDevice, const VkSwapchainCreateInfoKHR*, const VkAllocationCallbacks*, VkSwapchainKHR*)
+{
+   return VK_ERROR_UNKNOWN; // Only that there is one
+}
+
+// A device made for the provider, and what the game's main thread does with it
+struct Game
+{
+   FakeProvider* provider = nullptr;
+
+   Game()
+   {
+      world.settings = {{std::string(FG::Keys::FG_PROVIDER.key), int32_t(FG::Provider::Auto)}};
+      world.calls.clear();
+      world.has_inputs = false;
+      world.frame = {};
+      DeviceDispatch dispatch;
+      dispatch.device = ToHandle<VkDevice>(11);
+      dispatch.graphics_queue_family = 0;
+      dispatch.create_swapchain = CreateSwapchainFake;
+      dispatch.destroy_swapchain = [](VkDevice, VkSwapchainKHR, const VkAllocationCallbacks*) {};
+      dispatch.queue_present = QueuePresent;
+      dispatch.device_wait_idle = [](VkDevice) {
+         world.driver_has_turn = HasTurn();
+         return VK_SUCCESS;
+      };
+      dispatch.functions.QueueWaitIdle = [](VkQueue) { return VK_SUCCESS; };
+      dispatch.functions.WaitSemaphores = WaitSemaphores;
+      dispatch.functions.GetSemaphoreCounterValue = [](VkDevice, VkSemaphore, uint64_t* value) {
+         *value = 0;
+         return VK_SUCCESS;
+      };
+      dispatch.functions.CreateFence = CreateFenceFake;
+      dispatch.functions.DestroyFence = [](VkDevice, VkFence, const VkAllocationCallbacks*) {};
+      dispatch.functions.GetFenceStatus = [](VkDevice, VkFence) { return VK_NOT_READY; };
+      dispatch.functions.WaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) { return VK_SUCCESS; };
+      dispatch.functions.QueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) { return VK_SUCCESS; };
+      world.dispatch = std::make_shared<DeviceDispatch>(dispatch);
+      auto created = std::make_unique<FakeProvider>();
+      provider = created.get();
+      FG::Vulkan::DevicePlan plan;
+      plan.provider = std::move(created);
+      FG::Vulkan::OnCreateDevice(world.dispatch->device, std::move(plan), {});
+   }
+
+   ~Game()
+   {
+      FG::Vulkan::Suspend(*world.dispatch);
+      FG::Vulkan::OnDestroyDevice(*world.dispatch);
+      world.dispatch.reset();
+   }
+
+   VkSwapchainKHR Create(uint64_t window = 1)
+   {
+      const VkSwapchainCreateInfoKHR info = {
+         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .imageFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32, .imageExtent = {1920, 1080}};
+      return FG::Vulkan::CreateSwapchain(*world.dispatch, info, ToHandle<HWND>(window));
+   }
+
+   void Destroy() { world.dispatch->destroy_swapchain(world.dispatch->device, MAIN, nullptr); }
+
+   // What Luma's part of a present does before the driver's (VulkanHandlers)
+   void Update(VkSwapchainKHR swapchain)
+   {
+      const bool ends_frame = FG::Vulkan::EndsFrame(*world.dispatch, {&swapchain, 1});
+      FG::Vulkan::UpdateAtPresent(*world.dispatch, {&swapchain, 1});
+      if (ends_frame)
+         world.has_inputs = false;
+   }
+
+   void Present(VkSwapchainKHR swapchain)
+   {
+      const uint32_t image = 0;
+      const VkPresentInfoKHR info = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
+      world.dispatch->queue_present(VK_NULL_HANDLE, &info);
+   }
+
+   // What the user is told after a present
+   std::string GetReason()
+   {
+      Update(MAIN);
+      Present(MAIN);
+      return FG::GetRuntimeInfo().unavailable_reason;
+   }
+};
+
+// ---- Tests ----
+
+void TestCreation()
+{
+   {
+      Game game;
+      world.settings[std::string(FG::Keys::FG_PROVIDER.key)] = int32_t(FG::Provider::Off);
+      const bool made = game.Create() == MAIN;
+      const auto generates = [&] {
+         world.has_inputs = true;
+         game.Update(MAIN);
+         game.Present(MAIN);
+         return FG::GetRuntimeInfo().generating;
+      };
+      Check(made && !generates(), "creation: while it's off, the swapchain is the provider's, which generates nothing");
+      world.settings[std::string(FG::Keys::FG_PROVIDER.key)] = int32_t(FG::Provider::Auto);
+      Check(generates(), "creation: turned on after it, it generates");
+   }
+   {
+      Game game;
+      world.native_fg = true;
+      Check(game.Create() == VK_NULL_HANDLE && game.provider->swapchains == 0, "creation: with the game's own frame generation, it's the driver's");
+      world.native_fg = false;
+   }
+   {
+      Game game;
+      game.provider->refusal = "no memory";
+      Check(game.Create() == VK_NULL_HANDLE && game.GetReason().contains("no memory"), "creation: a refusal's reason is shown");
+      game.provider->refusal.clear();
+      Check(game.Create() == MAIN, "creation: the next one can work");
+      game.Destroy();
+      Check(game.GetReason().empty(), "creation: and the old reason is gone after it too");
+   }
+   {
+      Game game;
+      game.provider->asks_for_another = true;
+      Check(game.Create() == MAIN && game.provider->swapchains == 1 && game.provider->other == VK_NULL_HANDLE,
+         "creation: another window's swapchain during the provider's is the driver's");
+      Check(game.Create(2) == VK_NULL_HANDLE && game.provider->swapchains == 1, "creation: and one after it");
+      game.Destroy();
+      Check(game.Create(2) == MAIN && game.provider->swapchains == 2, "creation: once it's destroyed, the provider makes another");
+   }
+}
+
+void TestWindows()
+{
+   Game game;
+   game.Create();
+   const auto play = [&](uint64_t frame_index) {
+      world.frame.timing.frame_index = frame_index;
+      world.has_inputs = true;
+      game.Update(MAIN);
+      game.Present(MAIN);
+   };
+   play(1);
+   Check(game.provider->had_inputs && FG::GetRuntimeInfo().generating, "windows: the main one's frame has its inputs");
+   play(2);
+
+   world.calls.clear();
+   game.Present(OTHER);
+   Check(world.calls == std::vector<std::string>{"wait 2", "driver"}, "windows: another one's present comes after the provider has read its inputs");
+
+   world.frame.timing.frame_index = 3;
+   world.has_inputs = true;
+   game.Update(OTHER);
+   game.Present(OTHER);
+   game.Update(MAIN);
+   game.Update(OTHER); // Between Luma's part of the main one's present and the provider's
+   game.Present(MAIN);
+   Check(game.provider->had_inputs && !game.provider->idle_reason, "windows: other ones' presents leave the main one's inputs");
+   play(20); // Whatever the game's frame counter does
+   Check(game.provider->frame_ids == std::vector<uint64_t>{1, 2, 3, 4}, "windows: FSR's frame ids count up by one");
+
+   bool ends_frame = false;
+   for (uint32_t i = 0; i < 100; i++)
+   {
+      ends_frame |= FG::Vulkan::EndsFrame(*world.dispatch, {&OTHER, 1});
+      game.Update(OTHER);
+   }
+   Check(!ends_frame && FG::Vulkan::EndsFrame(*world.dispatch, {&MAIN, 1}), "windows: only the main one's present ends a frame");
+   for (uint32_t i = 0; i < 100; i++)
+      game.Update(OTHER);
+   Check(FG::Vulkan::EndsFrame(*world.dispatch, {&OTHER, 1}), "windows: unless the game has stopped presenting it");
+   play(21);
+   Check(!FG::Vulkan::EndsFrame(*world.dispatch, {&OTHER, 1}), "windows: until it does again");
+   Check(FG::Vulkan::OwnsLatency(*world.dispatch), "windows: the provider's Reflex is the device's");
+   game.Destroy();
+   Check(FG::Vulkan::EndsFrame(*world.dispatch, {&OTHER, 1}) && !FG::Vulkan::OwnsLatency(*world.dispatch), "windows: without the provider's swapchain every present ends one");
+}
+
+void TestTurns()
+{
+   Game game;
+   const VkQueue queue = world.dispatch->graphics_queue = ToHandle<VkQueue>(21);
+   const auto present = [&](VkSwapchainKHR swapchain) {
+      const uint32_t image = 0;
+      const VkPresentInfoKHR info = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
+      world.dispatch->queue_present(queue, &info);
+   };
+   present(OTHER);
+   world.dispatch->device_wait_idle(world.dispatch->device);
+   Check(!world.driver_has_turn, "turns: the game's calls take no lock while no library uses the queue");
+   game.Create();
+   Hooks::Vulkan::TakeTurns(*world.dispatch, queue); // As FSR's
+   present(OTHER);
+   Check(world.driver_has_turn, "turns: another window's present takes its turn with the library's calls");
+   present(MAIN);
+   Check(!world.provider_has_turn, "turns: the provider's own present doesn't keep the queue from the library's threads");
+   game.Destroy();
+   world.driver_has_turn = false;
+   world.dispatch->device_wait_idle(world.dispatch->device);
+   Check(world.driver_has_turn, "turns: the game's vkDeviceWaitIdle does too, while the provider's swapchain is made or destroyed");
+   Hooks::Vulkan::EndTurns(*world.dispatch);
+}
+
+void TestSettings()
+{
+   const auto get_reason = [](std::string_view id) -> std::string {
+      for (const Settings::Compatibility::Rule& rule : world.rules)
+         if (rule.id == id)
+            return rule.check().value_or("");
+      return "no rule";
+   };
+   // This build has XeSS-FG and FSR FG, the game is a Vulkan one
+   FG::PublishRuntimeInfo({});
+   world.settings[std::string(Display::Keys::OUTPUT_MODE.key)] = 2; // scRGB
+   world.settings[std::string(FG::Keys::FG_PROVIDER.key)] = int32_t(FG::Provider::Off);
+   Check(get_reason("fg.auto-scrgb").contains("FSR FG") && get_reason("fg.fsr-fg-scrgb").contains("FSR FG"), "settings: scRGB names the provider that would run");
+   Check(get_reason("fg.xess-fg-scrgb").empty(), "settings: not XeSS-FG, which has no Vulkan");
+   world.settings[std::string(FG::Keys::FG_PROVIDER.key)] = int32_t(FG::Provider::Auto);
+   Check(get_reason("fg.scrgb-output").contains("FSR FG"), "settings: nor for the output");
+}
+
+void TestSmaa()
+{
+   SMAA::SetEnabled(true);
+   SMAA::RegisterResources();
+   Check(world.resources.contains("smaa_velocity") && !world.resources.contains("smaa_t2x_a"), "SMAA: its velocity input has an entry without T2x");
+}
+} // namespace
+
+// Of the rest of Core, as much as these need
+namespace Luma {
+void Log::Write(Level, std::string_view) {}
+
+namespace Settings {
+bool Register(std::span<const Setting>, Kind)
+{
+   return true;
+}
+
+std::optional<Value> GetValue(std::string_view key)
+{
+   const auto found = world.settings.find(key);
+   return found != world.settings.end() ? std::optional(found->second) : std::nullopt;
+}
+
+bool IsEnabled()
+{
+   return true;
+}
+
+bool ChangedSinceLaunch(const Setting&)
+{
+   return false;
+}
+
+void Compatibility::Register(std::span<const Rule> rules)
+{
+   world.rules.assign(rules.begin(), rules.end());
+}
+} // namespace Settings
+
+bool Game::Registry::HasSupportedApi(ApiSet apis)
+{
+   return apis.Intersects({Api::Vulkan});
+}
+
+bool Compatibility::HasNativeFg()
+{
+   return world.native_fg;
+}
+
+void Compatibility::WatchVulkanNgx() {}
+
+bool Display::Swapchain::IsCompatibilityMode()
+{
+   return false;
+}
+
+uint32_t System::Display::GetRefreshRate(HWND)
+{
+   return 0;
+}
+
+DeviceData::DeviceData(Device device, const Resolutions&) : device(device) {}
+
+FrameInfo DeviceData::GetFrameInfo() const
+{
+   return world.frame;
+}
+
+DeviceData* Devices::Find(Device)
+{
+   static DeviceData data({}, {});
+   return &data;
+}
+
+namespace Resources::Database {
+std::optional<uint32_t> Register(Entry entry)
+{
+   world.resources.insert(entry.name);
+   return 0;
+}
+
+// The scene's inputs, Luma's own copies
+Vulkan::Image Vulkan::FindSubmitted(VkDevice, uint64_t name)
+{
+   static const auto OBJECT = std::make_shared<int>();
+   Image found;
+   if (!world.has_inputs || (name != Scene::DEPTH && name != Scene::MOTION_VECTORS))
+      return found;
+   found.image = ToHandle<VkImage>(7000);
+   found.object = {OBJECT, reinterpret_cast<const Allocator::Vulkan::Image*>(OBJECT.get())};
+   return found;
+}
+} // namespace Resources::Database
+
+void Shaders::Files::AddCustom(const CustomShader&) {}
+
+const SR::Options& SR::GetOptions()
+{
+   static const Options OPTIONS;
+   return OPTIONS;
+}
+
+LowLatency::Mode LowLatency::GetMode()
+{
+   return Mode::On;
+}
+
+std::unique_ptr<FG::Vulkan::Provider> FG::Vulkan::CreateDlssG()
+{
+   return nullptr;
+}
+
+std::unique_ptr<FG::Vulkan::Provider> FG::Vulkan::CreateFsrFg()
+{
+   return nullptr;
+}
+
+namespace Hooks {
+Scope::Guard::Guard() {}
+
+Scope::Guard::~Guard() {}
+
+bool Vulkan::IsLayer()
+{
+   return false;
+}
+
+void Vulkan::WatchProviderCalls() {}
+
+std::shared_ptr<Vulkan::DeviceDispatch> Vulkan::FindDevice(const void*)
+{
+   return world.dispatch;
+}
+
+uint32_t Vulkan::FindQueueFamily(VkQueue)
+{
+   return 0;
+}
+} // namespace Hooks
+} // namespace Luma
+
+int main()
+{
+   setvbuf(stdout, nullptr, _IONBF, 0); // A crash comes after the last check
+   FG::SetOptions({.enable = true});
+   FG::Register();
+   TestCreation();
+   TestWindows();
+   TestTurns();
+   TestSettings();
+   TestSmaa();
+   std::printf("%d failed\n", failures);
+   return failures;
+}

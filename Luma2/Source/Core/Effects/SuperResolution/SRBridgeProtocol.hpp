@@ -1,0 +1,78 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+
+// Single outstanding request. The host publishes with the request event, the helper
+// replies with the completion event. All handle values refer to the host process.
+// Who creates the fence and the textures is settled by Initialize. A D3D11 host gives its fence there, and its textures with each Draw.
+// A Vulkan one can't share its own with D3D11: it gives no fence, the helper replies with two, and Command::Create asks for the textures.
+namespace Luma::Effects::SR::Bridge {
+inline constexpr uint32_t VERSION = 6;
+inline constexpr int EXIT_OTHER_VERSION = 2; // Of the helper's process
+inline constexpr size_t TEXTURES = 7; // INPUT_BINDINGS order
+inline constexpr size_t PROVIDERS = 5; // SR::Type order
+enum class Command : uint32_t
+{
+   Initialize,
+   Draw,
+   Shutdown,
+   Create
+};
+
+#pragma pack(push, 8)
+
+struct ProviderInfo
+{
+   uint32_t initialized, supported, automatic, minimum, models;
+   char version[44];
+};
+
+struct Configuration
+{
+   uint32_t output_width, output_height, render_width, render_height;
+   uint32_t dynamic, hdr, inverted, jittered;
+   uint32_t auto_exposure, preset, firefly, model;
+};
+
+struct Frame
+{
+   uint32_t width, height;
+   float jitter_x, jitter_y, scale_x, scale_y, fov, near_plane, far_plane, exposure, delta;
+   uint32_t reset;
+   float sharpness, velocity;
+   uint32_t debug, reserved;
+};
+
+struct TextureInfo
+{
+   uint32_t width, height, format, reserved; // DXGI_FORMAT. A width of 0: no such texture.
+};
+
+struct alignas(8) Message
+{
+   uint32_t version;
+   Command command;
+   uint32_t luid_low;
+   int32_t luid_high;
+   uint32_t provider, success, phases, generation;
+   uint64_t fence, textures[TEXTURES], frame_index, input_value;
+   Configuration settings;
+   Frame frame;
+   ProviderInfo providers[PROVIDERS];
+   // Create's. The handles of the new textures are in "textures", those of the previous ones aren't touched. The host closes all of them,
+   // also the ones it gets without "success".
+   TextureInfo create[TEXTURES];
+   // Of a helper that gives the fences: it signals this one, and the host only "fence". A helper that ends leaves its fence at the highest value,
+   // which a later signal of the host's would take back.
+   uint64_t output_fence;
+};
+
+#pragma pack(pop)
+
+static_assert(sizeof(ProviderInfo) == 64 && sizeof(Configuration) == 48 && sizeof(Frame) == 64 && sizeof(TextureInfo) == 16);
+static_assert(std::is_trivially_copyable_v<Message> && std::is_standard_layout_v<Message>);
+static_assert(sizeof(Message) == 664 && alignof(Message) == 8);
+static_assert(offsetof(Message, fence) == 32 && offsetof(Message, settings) == 112 && offsetof(Message, providers) == 224 && offsetof(Message, create) == 544 && offsetof(Message, output_fence) == 656);
+} // namespace Luma::Effects::SR::Bridge

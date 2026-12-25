@@ -4,12 +4,14 @@
 #include <array>
 #include <atomic>
 #include <format>
+#include <iterator>
 #include <mutex>
 #include <unordered_map>
 
 #include "Game/GameRegistry.hpp"
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
+#include "System/Modules.hpp"
 #include "Log/Log.hpp"
 
 namespace Luma {
@@ -20,33 +22,34 @@ const std::array SETTINGS = {
    Settings::Setting{
       .key = Validation::Keys::DEBUG_LAYER.key,
       .label = "Debug Layer",
-      .tooltip = "D3D11/D3D12: enables the API debug layer and logs validation messages to Luma.log (requires Windows Graphics Tools).",
+      .tooltip = "Enables the API debug layer and logs validation messages to Luma.log (D3D11/D3D12: requires Windows Graphics Tools, Vulkan: the Vulkan SDK).",
       .section = Settings::Section::Validation,
       .visibility = Settings::Visibility::Development,
       .default_value = DEBUG_LAYER,
       .requires_restart = &Settings::ChangedSinceLaunch,
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12}); },
+      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan}); },
    },
    Settings::Setting{
       .key = Validation::Keys::GPU_VALIDATION.key,
       .label = "GPU Validation",
-      .tooltip = "D3D12: enables the debug layer with GPU-based validation (slow; for finding GPU errors with Luma's changes).",
+      .tooltip = "D3D12/Vulkan: enables the debug layer with GPU-based validation (slow; for finding GPU errors with Luma's changes).",
       .section = Settings::Section::Validation,
       .visibility = Settings::Visibility::Development,
       .default_value = GPU_VALIDATION,
       .requires_restart = &Settings::ChangedSinceLaunch,
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D12}); },
+      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D12, Api::Vulkan}); },
    },
    Settings::Setting{
       .key = Validation::Keys::DRED.key,
       .label = "Device Removed Extended Data (DRED)",
       .tooltip = "D3D12: records what the GPU was running (DRED breadcrumbs and page faults) and logs it when the device is lost. Cheap, and "
-                 "without the debug layer, which can hide a hang that depends on timing.",
+                 "without the debug layer, which can hide a hang that depends on timing.\nVulkan: logs the driver's report of the fault (VK_EXT_device_fault) and "
+                 "Luma's last passes.",
       .section = Settings::Section::Validation,
       .visibility = Settings::Visibility::Development,
       .default_value = false,
       .requires_restart = &Settings::ChangedSinceLaunch,
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D12}); },
+      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D12, Api::Vulkan}); },
    },
 };
 #endif
@@ -152,6 +155,22 @@ void Report(Api api, Severity severity, int32_t id, std::string_view text)
    if (reports > LOGGED_PER_ID)
       return;
    Log::Write(GetLogLevel(severity), std::format("{} validation [{} #{}]{}: {}", Luma::GetName(api), GetName(severity), id, reports == LOGGED_PER_ID ? " (last time logged, still counted)" : "", text));
+}
+
+std::string DescribeStack()
+{
+   void* frames[40] = {};
+   const USHORT count = CaptureStackBackTrace(2, USHORT(std::size(frames)), frames, nullptr);
+   std::string text;
+   for (USHORT i = 0; i < count; i++)
+   {
+      HMODULE module = nullptr;
+      GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(frames[i]),
+         &module);
+      const std::string name = module ? System::Modules::GetPath(module).filename().string() : std::string("?");
+      text += std::format("{}{}+0x{:X}", i ? " <- " : "", name, uintptr_t(frames[i]) - uintptr_t(module));
+   }
+   return text;
 }
 
 Counts GetCounts()

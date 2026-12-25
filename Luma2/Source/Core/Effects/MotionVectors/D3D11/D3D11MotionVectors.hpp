@@ -148,17 +148,6 @@ struct Config
    constexpr uint32_t GetReactiveSlot() const { return reactive_slot != UINT32_MAX ? reactive_slot : layout.target_slot + 1; }
 };
 
-// The rows of a matrix product, in double (absolute world translations)
-struct Matrix44D
-{
-   std::array<double, 16> m = {1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0};
-
-   Matrix44D GetTransposed() const;
-   // Not finite when singular
-   Matrix44D GetInverted() const;
-   friend Matrix44D operator*(const Matrix44D& a, const Matrix44D& b);
-};
-
 // The version of a shader's code a patched one was made from: a variant's (a recipe's or the game's bytecode patch, a replacement
 // file), null for the game's
 using PatchSource = std::shared_ptr<const Shaders::CompiledShader>;

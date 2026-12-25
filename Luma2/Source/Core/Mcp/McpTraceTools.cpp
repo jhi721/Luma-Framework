@@ -16,6 +16,8 @@
 
 #include "Resources/ResourceChains.hpp"
 #include "Shaders/ShaderDatabase.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
+#include "Shaders/ShaderDxvkKey.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShaderVariants.hpp"
 #include "Shaders/ShadersModule.hpp"
@@ -69,6 +71,7 @@ struct TraceEntry
    std::optional<std::string> stage; // The primary shader's (PS, else VS, else CS)
    std::optional<std::string> stages; // Every stage of the call with a shader, "VS PS"
    std::optional<std::string> hash;
+   std::optional<std::string> dxvk_key; // What a replacement file is named by, if DXVK translated it
    std::optional<std::string> replaced; // none, file
    std::optional<std::string> variant; // original, file
    std::optional<bool> cancelled_or_replaced;
@@ -98,6 +101,7 @@ struct TraceShader
 {
    std::string stage;
    std::optional<std::string> hash;
+   std::optional<std::string> dxvk_key;
    std::optional<std::string> name;
    std::optional<std::string> luma_shader;
    std::optional<std::string> replaced;
@@ -240,6 +244,9 @@ struct TraceCopy
    std::array<uint64_t, 3> dest_offset = {};
    std::optional<std::array<uint64_t, 6>> source_box;
    std::optional<std::string> resolve_format;
+   std::optional<uint32_t> regions; // More than the one described
+   std::optional<std::array<uint64_t, 6>> dest_box;
+   std::optional<uint64_t> buffer_offset;
 };
 
 struct TraceCpuAccess
@@ -247,7 +254,7 @@ struct TraceCpuAccess
    std::string api_function;
    std::optional<std::string> map_type;
    uint32_t subresource = 0;
-   std::optional<std::array<uint32_t, 6>> dest_box;
+   std::optional<std::array<uint64_t, 6>> dest_box;
    uint32_t row_pitch = 0;
    uint32_t depth_pitch = 0;
 };
@@ -303,6 +310,7 @@ struct TraceGet
    std::optional<std::string> stage;
    std::optional<std::string> stages;
    std::optional<std::string> hash;
+   std::optional<std::string> dxvk_key;
    std::optional<std::string> replaced;
    std::optional<std::string> variant;
    std::optional<bool> cancelled_or_replaced;
@@ -383,6 +391,12 @@ std::optional<std::string> GetVariantName(const Trace::Capture::Shader& shader)
    return shader.variants.empty() ? std::nullopt : std::optional<std::string>("original");
 }
 
+std::optional<std::string> GetDxvkKey(uint32_t hash)
+{
+   const Shaders::DxvkBindings::Shader* shader = Shaders::DxvkBindings::Find(hash);
+   return shader ? std::optional(shader->key) : std::nullopt;
+}
+
 std::optional<Replies::TraceCustomShader> FindCustomShader(uint32_t hash)
 {
    const std::shared_ptr<Shaders::Store> store = Shaders::GetShownStore();
@@ -391,7 +405,7 @@ std::optional<Replies::TraceCustomShader> FindCustomShader(uint32_t hash)
       if (variant.source != Shaders::Variants::Source::File)
          continue;
       const std::span<const std::filesystem::path> roots = System::Paths::GetShaderRoots();
-      Replies::TraceCustomShader custom_shader = {.file = Utils::Strings::ToUtf8(System::Paths::Find(roots, variant.file)), .compilation_failed = variant.failed, .defines = {{"_" + FormatHash(hash), "1"}}};
+      Replies::TraceCustomShader custom_shader = {.file = Utils::Strings::ToUtf8(System::Paths::Find(roots, variant.file)), .compilation_failed = variant.failed, .defines = {{variant.hash == hash ? "_" + FormatHash(hash) : Shaders::DxvkKey::GetDefine(GetDxvkKey(hash).value_or("")), "1"}}};
       for (const std::filesystem::path& root : roots)
          custom_shader.include_dirs.push_back(Utils::Strings::ToUtf8(root));
       return custom_shader;
@@ -456,6 +470,7 @@ void WriteSummary(Reply& reply, const Event& event, size_t index)
       if (event.type != EventType::LumaPass)
       {
          reply.hash = FormatHash(shader->hash);
+         reply.dxvk_key = GetDxvkKey(shader->hash);
          reply.replaced = GetReplacedName(*shader);
          if (std::string name = Shaders::Database::GetDisplayName(shader->hash); !name.empty())
             reply.name = std::move(name);
@@ -599,6 +614,13 @@ void PopulateMirrorInfo(Reply& reply, const Trace::Capture::Resource& resource)
    if (resource.in_place_from)
       reply.in_place_from = std::string(Utils::Format::GetName(DXGI_FORMAT(*resource.in_place_from)));
    reply.in_place_game_size = resource.in_place_game_size;
+   const auto set_origin = [&](const Resources::Chains::Origin& origin) {
+      reply.mirror_origin = std::string(Resources::Chains::GetOriginName(origin.kind));
+      if (origin.shader_hash != 0)
+         reply.mirror_origin_shader = FormatHash(origin.shader_hash);
+   };
+   if (resource.in_place_origin)
+      set_origin(*resource.in_place_origin);
    reply.mirror = resource.mirror;
    if (!resource.mirror_info)
       return;
@@ -612,9 +634,7 @@ void PopulateMirrorInfo(Reply& reply, const Trace::Capture::Resource& resource)
    reply.mirror_size = info.size;
    if (info.is_scaled)
       reply.mirror_scale = info.scale;
-   reply.mirror_origin = std::string(Resources::Chains::GetOriginName(info.origin.kind));
-   if (info.origin.shader_hash != 0)
-      reply.mirror_origin_shader = FormatHash(info.origin.shader_hash);
+   set_origin(info.origin);
 }
 
 Replies::TraceView ToReply(const Trace::Capture::View& view)
@@ -789,7 +809,8 @@ std::string TraceGet(const Request& request)
       {
          constexpr std::string_view KINDS[] = {"resource", "region", "resolve", "buffer_region"};
          reply.copy = Replies::TraceCopy{std::string(KINDS[size_t(copy->kind)]), copy->source_subresource, copy->destination_subresource, copy->destination_offset,
-            copy->source_box, copy->kind == Trace::Capture::CopyKind::Resolve ? std::optional(std::string(Utils::Format::GetName(copy->resolve_format))) : std::nullopt};
+            copy->source_box, copy->kind == Trace::Capture::CopyKind::Resolve ? std::optional(std::string(Utils::Format::GetName(copy->resolve_format))) : std::nullopt,
+            copy->regions != 1 ? std::optional(copy->regions) : std::nullopt, copy->destination_box, copy->buffer_offset};
       }
       if (event.copy_scaled)
          reply.copy_scaled = true;
@@ -818,6 +839,7 @@ std::string TraceGet(const Request& request)
          continue;
       }
       entry.hash = FormatHash(shader.hash);
+      entry.dxvk_key = GetDxvkKey(shader.hash);
       if (!shader.name.empty())
          entry.name = shader.name;
       entry.replaced = GetReplacedName(shader);

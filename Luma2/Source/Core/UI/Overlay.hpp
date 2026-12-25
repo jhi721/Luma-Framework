@@ -47,6 +47,8 @@ void OnRawMouse(USHORT button_flags, USHORT button_data);
 
 bool IsOpen();
 bool IsDetached();
+// The setting, for the presentation to attach again when it changes. Always false outside of Development builds.
+bool WantsDetached();
 void SetOpen(bool open);
 void ResetLayout();
 } // namespace UI

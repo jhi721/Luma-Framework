@@ -10,9 +10,12 @@
 #include <vector>
 
 #include "Effects/MotionVectors/D3D11/D3D11MotionVectors.hpp"
+#include "Effects/MotionVectors/Vulkan/VulkanMotionVectors.hpp"
+#include "Hooks/Vulkan/VulkanTable.hpp"
 #include "Trace/FrameCapture.hpp"
 #include "Utils/Format.hpp"
 #include "Utils/Json.hpp"
+#include "Utils/Vulkan/VulkanFormat.hpp"
 
 namespace Luma {
 namespace Mcp {
@@ -42,11 +45,15 @@ struct MvTexture
 
 struct MvDevice
 {
+   std::string api;
    bool masks_only = false;
    bool active = false;
    uint32_t frame = 0;
    std::map<std::string, uint32_t> last_stats; // The last complete frame's
    std::vector<MvTexture> textures;
+   // Vulkan's: the passes and pipelines without motion vectors by the reason, and what was copied for the next frame
+   std::map<std::string, uint32_t> refusals;
+   std::optional<uint64_t> history_bytes;
 };
 
 struct MvTotals
@@ -120,17 +127,31 @@ namespace Tools {
 std::string MvPatches(const Request& request)
 {
    std::vector<MV::D3D11::Snapshot> snapshots = MV::D3D11::GetSnapshots();
-   if (snapshots.empty())
-      return Error("this game doesn't use Core's motion vector module (Effects/MotionVectors, D3D11), or has no device yet");
+   std::vector<MV::Vulkan::Snapshot> vulkan_snapshots = MV::Vulkan::GetSnapshots();
+   if (snapshots.empty() && vulkan_snapshots.empty())
+      return Error("this game doesn't use Core's motion vector module (Effects/MotionVectors, D3D11 or Vulkan), or has no device yet");
    const bool refused_only = GetBool(request, "refused_only");
    const auto stage = request.args.find("stage");
    const uint32_t limit = GetNumber(request, "limit", 200, 1, 100000);
    Replies::MvPatches reply;
    reply.offset = GetNumber(request, "offset", 0, 0, UINT32_MAX);
    reply.ignored_args = GetIgnoredArgs(request, {"refused_only", "stage", "offset", "limit"});
+   // The place in the reply of a shader counted already, null when it isn't asked for
+   const auto add = [&](uint32_t hash, ShaderStage shader_stage, std::string& patch, bool patched, std::string& refusal) -> Replies::MvShader* {
+      const std::string_view stage_name = GetStageName(shader_stage);
+      if ((refused_only && patched) || (stage != request.args.end() && _stricmp(stage->second.c_str(), stage_name.data()) != 0))
+         return nullptr;
+      const size_t index = reply.matched++;
+      if (index < reply.offset || index - reply.offset >= limit)
+         return nullptr;
+      Replies::MvShader& shader = reply.shaders.emplace_back(Replies::MvShader{.hash = FormatHash(hash), .stage = std::string(stage_name), .patch = std::move(patch), .patched = patched});
+      if (!patched)
+         shader.refusal = std::move(refusal);
+      return &shader;
+   };
    for (MV::D3D11::Snapshot& snapshot : snapshots)
    {
-      Replies::MvDevice& device = reply.devices.emplace_back(Replies::MvDevice{.masks_only = snapshot.masks_only, .active = snapshot.active, .frame = snapshot.frame, .last_stats = GetStats(snapshot.last_stats)});
+      Replies::MvDevice& device = reply.devices.emplace_back(Replies::MvDevice{.api = "D3D11", .masks_only = snapshot.masks_only, .active = snapshot.active, .frame = snapshot.frame, .last_stats = GetStats(snapshot.last_stats)});
       for (const MV::D3D11::TextureRecord& texture : snapshot.textures)
          device.textures.push_back({texture.name, Trace::Capture::GetObjectId(texture.resource), texture.size.x, texture.size.y, std::string(Utils::Format::GetName(texture.format))});
       // The maps' order changes as they grow: sorted, so paging holds
@@ -138,23 +159,32 @@ std::string MvPatches(const Request& request)
       for (MV::D3D11::PatchRecord& record : snapshot.shaders)
       {
          const bool vertex = record.stage == ShaderStage::Vertex;
-         const std::string_view stage_name = GetStageName(record.stage);
          if (vertex)
             (record.patched ? reply.totals.vs_patched : reply.totals.vs_refused)++;
          else
             (record.patched ? reply.totals.ps_patched : reply.totals.ps_refused)++;
-         if ((refused_only && record.patched) || (stage != request.args.end() && _stricmp(stage->second.c_str(), stage_name.data()) != 0))
+         Replies::MvShader* const shader = add(record.hash, record.stage, record.patch, record.patched, record.refusal);
+         if (!shader)
             continue;
-         const size_t index = reply.matched++;
-         if (index < reply.offset || index - reply.offset >= limit)
-            continue;
-         Replies::MvShader& shader = reply.shaders.emplace_back(Replies::MvShader{.hash = FormatHash(record.hash), .stage = std::string(stage_name), .patch = std::move(record.patch), .patched = record.patched});
          if (!record.variant.empty())
-            shader.variant = std::move(record.variant);
-         if (!record.patched)
-            shader.refusal = std::move(record.refusal);
-         else if (vertex)
-            shader.camera_offset = record.camera_offset;
+            shader->variant = std::move(record.variant);
+         if (record.patched && vertex)
+            shader->camera_offset = record.camera_offset;
+      }
+   }
+   for (MV::Vulkan::Snapshot& snapshot : vulkan_snapshots)
+   {
+      Replies::MvDevice& device = reply.devices.emplace_back(Replies::MvDevice{
+         .api = "Vulkan", .active = snapshot.active, .frame = snapshot.frame, .last_stats = GetStats(snapshot.last_stats), .history_bytes = snapshot.history_bytes});
+      if (const Resources::Database::Vulkan::Image& texture = snapshot.texture)
+         device.textures.push_back({"mv_motion_vectors", Trace::Capture::GetObjectId(reinterpret_cast<const void*>(uintptr_t(Hooks::Vulkan::ToId(texture.image)))),
+            texture.extent.width, texture.extent.height, std::string(Utils::Format::GetName(Utils::Format::Vulkan::ToDXGI(texture.format)))});
+      for (const MV::Vulkan::RefusalRecord& refusal : snapshot.refusals)
+         device.refusals.emplace(refusal.reason, refusal.count);
+      for (MV::Vulkan::PatchRecord& record : snapshot.shaders)
+      {
+         (record.patched ? reply.totals.vs_patched : reply.totals.vs_refused)++;
+         add(record.hash, ShaderStage::Vertex, record.patch, record.patched, record.refusal);
       }
    }
    reply.returned = reply.shaders.size();

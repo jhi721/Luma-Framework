@@ -46,16 +46,12 @@ bool NotifyDxgiSwapchainCreated(const void* dxgi_swapchain)
 
 bool IsVulkanDxgiSwapchain(const void* dxgi_swapchain)
 {
-   if (!dxgi_swapchain)
-      return false;
    std::shared_lock lock(swapchains_mutex);
    return vulkan_dxgi_swapchains.contains(dxgi_swapchain);
 }
 
 void NotifyDxgiSwapchainDestroyed(const void* dxgi_swapchain)
 {
-   if (!dxgi_swapchain)
-      return;
    std::unique_lock lock(swapchains_mutex);
    vulkan_dxgi_swapchains.erase(dxgi_swapchain);
 }
@@ -76,8 +72,6 @@ void TrackCreated(const SwapchainInfo& info)
 
 void TrackDestroyed(VkSwapchainKHR swapchain)
 {
-   if (swapchain == VK_NULL_HANDLE)
-      return;
    std::unique_lock lock(swapchains_mutex);
    const auto it = std::ranges::find(swapchains, swapchain, &SwapchainInfo::swapchain);
    if (it == swapchains.end())
@@ -89,8 +83,6 @@ void TrackDestroyed(VkSwapchainKHR swapchain)
 
 void ForgetDevice(VkDevice device)
 {
-   if (device == VK_NULL_HANDLE)
-      return;
    std::unique_lock lock(swapchains_mutex);
    for (const SwapchainInfo& entry : swapchains)
    {
@@ -102,8 +94,6 @@ void ForgetDevice(VkDevice device)
 
 std::optional<SwapchainInfo> Find(VkSwapchainKHR swapchain)
 {
-   if (swapchain == VK_NULL_HANDLE)
-      return std::nullopt;
    std::shared_lock lock(swapchains_mutex);
    const auto it = std::ranges::find(swapchains, swapchain, &SwapchainInfo::swapchain);
    return it != swapchains.end() ? std::optional(*it) : std::nullopt;

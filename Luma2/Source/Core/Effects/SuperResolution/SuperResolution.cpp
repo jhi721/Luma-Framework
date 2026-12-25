@@ -6,6 +6,7 @@
 #include <array>
 #include <cfloat>
 #include <cmath>
+#include <format>
 #include <mutex>
 #include <string_view>
 
@@ -32,17 +33,10 @@ constexpr std::array<std::string_view, size_t(Provider::Count)> PROVIDER_LABELS 
 constexpr std::array<std::string_view, 7> DLSS_PRESET_LABELS = {"Default", "E (CNN)", "F (CNN)", "J", "K", "L", "M"};
 constexpr std::array<uint32_t, 7> DLSS_PRESET_VALUES = {0u, 5u, 6u, 10u, 11u, 12u, 13u};
 constexpr std::array<std::string_view, 3> AUTO_EXPOSURE_LABELS = {"Default", "Force Off", "Force On"};
+// Auto prefers DLSS, then FSR 4 (AMD), XeSS (Intel), FSR 3, and Luma TAA when none of them works
+constexpr std::array<Type, TYPE_COUNT> AUTO_ORDER = {Type::Dlss, Type::Fsr4, Type::XeSS, Type::Fsr3, Type::LumaTaa};
 constexpr std::array<std::string_view, LumaTaa::QUALITY_COUNT> LUMA_TAA_QUALITY_LABELS = {"Low", "Medium", "High"};
 } // namespace
-
-bool SettingsData::operator==(const SettingsData& other) const
-{
-   return output_width == other.output_width && output_height == other.output_height && render_width == other.render_width &&
-      render_height == other.render_height && max_render_width == other.max_render_width && max_render_height == other.max_render_height &&
-      dynamic_resolution == other.dynamic_resolution && hdr == other.hdr &&
-      inverted_depth == other.inverted_depth && mvs_jittered == other.mvs_jittered && auto_exposure == other.auto_exposure && render_preset == other.render_preset &&
-      firefly_swatter == other.firefly_swatter && fsr4_model == other.fsr4_model && luma_taa_quality == other.luma_taa_quality;
-}
 
 float GetMipLODBias(float render_height, float output_height)
 {
@@ -53,12 +47,10 @@ float GetMipLODBias(float render_height, float output_height)
 
 Type GetAutoProvider(const std::array<Capabilities, TYPE_COUNT>& backends)
 {
-   // Auto prefers DLSS, then FSR 4 (AMD), XeSS (Intel), FSR 3, and Luma TAA when none of them works
-   constexpr std::array<Type, TYPE_COUNT> ORDER = {Type::Dlss, Type::Fsr4, Type::XeSS, Type::Fsr3, Type::LumaTaa};
-   for (const Type type : ORDER)
+   for (const Type type : AUTO_ORDER)
    {
       const Capabilities& cap = backends[size_t(type)];
-      if (cap.supported && cap.auto_selectable)
+      if (cap.supported && cap.auto_selectable && cap.refusal.empty())
          return type;
    }
    return Type::None;
@@ -84,8 +76,9 @@ Type ResolveActiveProvider(Provider provider, const std::array<Capabilities, TYP
    for (size_t i = 0; i < TYPE_COUNT; i++)
    {
       const Type type = Type(i);
+      // One that works but refuses what the game draws isn't switched behind the user's back
       if (MatchesProvider(provider, type) && backends[i].supported)
-         return type;
+         return backends[i].refusal.empty() ? type : Type::None;
    }
    return GetAutoProvider(backends);
 }
@@ -161,6 +154,8 @@ std::optional<std::string> GetUnavailableReason(Type type)
    const RuntimeInfo info = GetRuntimeInfo();
    if (info.backends[size_t(type)].supported)
       return std::nullopt;
+   if (const std::string& refusal = info.backends[size_t(type)].refusal; !refusal.empty())
+      return std::format("Not available: {}", refusal);
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
    if (type != Type::LumaTaa && System::Modules::IsWine())
       return "Needs Windows in a 32-bit game";
@@ -192,7 +187,8 @@ constexpr std::array RULES = {
       .check = []() -> std::optional<std::string> {
          if (GetAutoProvider(GetRuntimeInfo().backends) != Type::None)
             return std::nullopt;
-         return "No super resolution backend loaded here (see Luma.log)";
+         const std::string refusal = GetRefusal(GetRuntimeInfo());
+         return refusal.empty() ? "No super resolution backend loaded here (see Luma.log)" : refusal;
       }},
    Settings::Compatibility::Rule{
       .id = "sr.dlss-unavailable", .setting = Effects::SR::Keys::SR_PROVIDER.key, .option = int32_t(Provider::Dlss), .check = [] { return GetUnavailableReason(Type::Dlss); }, .fallback = int32_t(Provider::Auto)},
@@ -237,7 +233,7 @@ void Register()
          .section = Settings::Section::SuperResolution,
          .default_value = int32_t(Provider::Auto),
          .enum_labels = PROVIDER_LABELS,
-         .is_visible = []() { return options.enable && Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12}); },
+         .is_visible = []() { return options.enable && Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan}); },
       },
       Settings::Setting{
          .key = Effects::SR::Keys::SR_DLSS_PRESET.key,
@@ -406,6 +402,17 @@ RuntimeInfo GetRuntimeInfo()
    return runtime_info;
 }
 
+std::string GetRefusal(const RuntimeInfo& info)
+{
+   for (const Type type : AUTO_ORDER)
+   {
+      const Capabilities& cap = info.backends[size_t(type)];
+      if (cap.supported && !cap.refusal.empty() && (info.provider == Provider::Auto ? cap.auto_selectable : MatchesProvider(info.provider, type)))
+         return std::format("{} doesn't run: {}", GetTypeName(type), cap.refusal);
+   }
+   return {};
+}
+
 bool IsActive()
 {
    return options.enable && GetProvider() != Provider::None && GetRuntimeInfo().active_provider != Type::None;
@@ -449,6 +456,12 @@ void UpdateAtPresent(Record& record, Device device)
    // Before the draw is forgotten: the dev tools see the frame that just ended
    PublishRecord(record);
    record.drew_this_frame = false;
+}
+
+bool CanReleaseUnselected(const Record& record)
+{
+   // Not while Luma is off, nor while the user's choice can't run now: either can end at any time
+   return Settings::IsEnabled() && (record.active_provider != Type::None || GetProvider() == Provider::None);
 }
 
 std::optional<Prepared> PrepareDraw(const Record& record, Device device, const DrawOverrides& overrides)

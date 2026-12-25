@@ -1,0 +1,19 @@
+# The factor 3 of RecipesTest.cpp's shaders is the user's
+version: 1
+env:
+  strength: 5.0
+meta:
+  name: Scale
+  default_enabled: false
+  env:
+    strength:
+      label: Strength
+steps:
+  - kind: apply_rule
+    name: scale
+    match_mode: match_all
+    required: false
+    rule:
+      match: { op: FMul, capture: product, operands: [{ capture: color }, { constant: 3 }] }
+      emit:
+        - { op: FMul, operands: [{ capture: color }, { constant: strength }], replace_captured: product }

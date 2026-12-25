@@ -9,6 +9,7 @@
 #include "Compatibility/CompatibilityModule.hpp"
 #include "Compatibility/ReShade/AddonEvents.hpp"
 #include "Compatibility/ReShade/ReShade.hpp"
+#include "Compatibility/ReShade/Vulkan/VulkanReShade.hpp"
 #include "Hooks/ThirdPartyModules.hpp"
 #include "Hooks/HookManager.hpp"
 #include "Log/Log.hpp"
@@ -70,6 +71,7 @@ VOID CALLBACK OnDllNotification(ULONG reason, const LdrDllNotificationData* data
    {
       Hooks::ThirdPartyModules::OnModuleUnloaded(data->dll_base);
       Compatibility::ReShade::AddonEvents::OnModuleUnloaded(data->dll_base);
+      Compatibility::ReShade::Vulkan::OnModuleUnloaded(data->dll_base);
       return;
    }
    if (reason != LDR_DLL_NOTIFICATION_REASON_LOADED)
@@ -83,6 +85,7 @@ VOID CALLBACK OnDllNotification(ULONG reason, const LdrDllNotificationData* data
    {
       Hooks::OnModuleLoaded(name);
       Compatibility::OnModuleLoaded(name, data->dll_base);
+      Compatibility::ReShade::OnModuleLoaded(name, data->dll_base);
    }
 }
 

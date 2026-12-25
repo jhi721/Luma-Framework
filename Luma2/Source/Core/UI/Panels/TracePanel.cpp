@@ -27,6 +27,7 @@
 #include "Shaders/ShaderDatabase.hpp"
 #include "Shaders/ShaderDecompiler.hpp"
 #include "Shaders/ShaderVariants.hpp"
+#include "Shaders/Vulkan/VulkanPurple.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Trace/CbufferTracker.hpp"
 #include "Trace/Cbuffers.hpp"
@@ -94,16 +95,8 @@ std::optional<Trace::DebugDraw::PassTarget> MakeBasePassTarget(const Event& even
    const uint32_t thread_filter = opts.filter_by_thread ? event.thread : 0;
    if (event.type == EventType::LumaPass)
    {
-      int32_t instance = 0;
-      for (size_t i = 0; i < index && i < frame->events.size(); i++)
-      {
-         const Event& other = frame->events[i];
-         if (thread_filter != 0 && other.thread != thread_filter)
-            continue;
-         if (other.type == EventType::LumaPass && other.name == event.name)
-            instance++;
-      }
-      return Trace::DebugDraw::PassTarget{.stage = ShaderStage::Pixel, .luma_pass = event.name, .instance = instance, .thread_id = thread_filter};
+      const uint32_t instance = Trace::Capture::GetNamedPassInstance(*frame, index, event.name, thread_filter);
+      return Trace::DebugDraw::PassTarget{.stage = ShaderStage::Pixel, .luma_pass = event.name, .instance = int32_t(instance), .thread_id = thread_filter};
    }
    if (event.type == EventType::Draw || event.type == EventType::Dispatch)
    {
@@ -128,111 +121,8 @@ std::optional<Trace::DebugDraw::PassTarget> MakeBasePassTarget(const Event& even
 bool SelectPassDebugDraw(const Event& event, size_t index, bool keep_mode)
 {
    std::optional<Trace::DebugDraw::PassTarget> target = MakeBasePassTarget(event, index);
-   if (!target)
+   if (!target || !Trace::DebugDraw::PickView(event, keep_mode, *target))
       return false;
-
-   const auto has_slot = [&](Trace::DebugDraw::ViewMode mode, uint32_t slot, uint32_t& out_mip) -> bool {
-      switch (mode)
-      {
-      case Trace::DebugDraw::ViewMode::RenderTarget:
-         for (const Trace::Capture::View& v : event.render_targets)
-         {
-            if (v.slot == slot && v.resource.type != "Buffer")
-            {
-               out_mip = v.mip;
-               return true;
-            }
-         }
-         return false;
-      case Trace::DebugDraw::ViewMode::ShaderResource:
-         for (const Trace::Capture::View& v : event.shader_resources)
-         {
-            if (v.slot == slot && v.resource.type != "Buffer")
-            {
-               out_mip = v.mip;
-               return true;
-            }
-         }
-         return false;
-      case Trace::DebugDraw::ViewMode::UnorderedAccess:
-         for (const Trace::Capture::View& v : event.unordered_access)
-         {
-            if (v.slot == slot && v.resource.type != "Buffer")
-            {
-               out_mip = v.mip;
-               return true;
-            }
-         }
-         return false;
-      case Trace::DebugDraw::ViewMode::Depth:
-      case Trace::DebugDraw::ViewMode::Stencil:
-         out_mip = 0;
-         return event.depth_stencil_view.has_value();
-      default: return false;
-      }
-   };
-
-   const Trace::DebugDraw::ViewMode prev_mode = Trace::DebugDraw::GetLastViewMode();
-   const uint32_t prev_slot = Trace::DebugDraw::GetLastViewSlot();
-   Trace::DebugDraw::ViewMode mode = prev_mode;
-   uint32_t slot = prev_slot;
-   uint32_t mip = 0;
-
-   if (!keep_mode || mode == Trace::DebugDraw::ViewMode::Resource)
-   {
-      mode = target->stage == ShaderStage::Pixel ? Trace::DebugDraw::ViewMode::RenderTarget
-         : target->stage == ShaderStage::Compute ? Trace::DebugDraw::ViewMode::UnorderedAccess
-                                                 : Trace::DebugDraw::ViewMode::ShaderResource;
-      slot = 0;
-   }
-
-   if (!has_slot(mode, slot, mip))
-   {
-      slot = 0;
-      if (!has_slot(mode, slot, mip))
-      {
-         // Falls back across the views: RTV, DSV, UAV, SRV
-         if (!event.render_targets.empty() && event.render_targets.front().resource.type != "Buffer")
-         {
-            mode = Trace::DebugDraw::ViewMode::RenderTarget;
-            slot = event.render_targets.front().slot;
-            mip = event.render_targets.front().mip;
-         }
-         else if (event.depth_stencil_view)
-         {
-            mode = Trace::DebugDraw::ViewMode::Depth;
-            slot = 0;
-            mip = 0;
-         }
-         else if (!event.unordered_access.empty() && event.unordered_access.front().resource.type != "Buffer")
-         {
-            mode = Trace::DebugDraw::ViewMode::UnorderedAccess;
-            slot = event.unordered_access.front().slot;
-            mip = event.unordered_access.front().mip;
-         }
-         else
-         {
-            bool found = false;
-            for (const Trace::Capture::View& v : event.shader_resources)
-            {
-               if (v.resource.type != "Buffer")
-               {
-                  mode = Trace::DebugDraw::ViewMode::ShaderResource;
-                  slot = v.slot;
-                  mip = v.mip;
-                  found = true;
-                  break;
-               }
-            }
-            if (!found)
-               return false;
-         }
-      }
-   }
-
-   target->mode = mode;
-   target->slot = slot;
-   target->mip = mip;
    Trace::DebugDraw::SetPassTarget(std::move(*target));
    return true;
 }
@@ -624,6 +514,7 @@ void DrawViews(const Event& event, size_t index, std::string_view slot_prefix, s
       {
          target->mode = mode;
          target->slot = view.slot;
+         target->space = view.space;
          target->mip = view.mip;
       }
       DrawResourceCard(badge, fields, view.resource, true, target);
@@ -719,6 +610,14 @@ void DrawShader(const Trace::Capture::Shader& shader)
    Shaders::Database::Shader* live = Shaders::Database::Find(shader.hash);
    if (live)
    {
+      if (!live->dxvk_key.empty())
+      {
+         Widgets::RowLabel("DXVK key");
+         if (Widgets::Button("Copy key", Widgets::ButtonKind::Secondary, "DXVK's name for the game's shader, which a replacement file has in its name in place of the hash"))
+            ImGui::SetClipboardText(live->dxvk_key.c_str());
+         ImGui::SameLine();
+         Widgets::TextDim(live->dxvk_key);
+      }
       Widgets::RowLabel("Custom name");
       std::string custom_name = display_name;
       if (Widgets::TextInput("ShaderCustomName", custom_name))
@@ -737,7 +636,8 @@ void DrawShader(const Trace::Capture::Shader& shader)
             file.empty() ? "The shader couldn't be dumped" : std::format("Dumped {}", file.filename().string()));
       }
       ImGui::SameLine();
-      const bool supports_purple = shader.stage == ShaderStage::Pixel || shader.stage == ShaderStage::Compute;
+      const std::shared_ptr<Shaders::Store> store = Shaders::GetShownStore();
+      const bool supports_purple = Shaders::Variants::CanDrawPurple(store.get(), shader.stage);
       int32_t action = live->skip_draws ? 1 : (supports_purple && live->draw_purple ? 2 : 0);
       constexpr std::array<std::string_view, 3> ACTIONS_FULL = {"Normal", "Skip", "Purple"};
       constexpr std::array<std::string_view, 2> ACTIONS_BASIC = {"Normal", "Skip"};
@@ -745,9 +645,11 @@ void DrawShader(const Trace::Capture::Shader& shader)
       if (Widgets::EnumSelector("ShaderAction", action, choices))
       {
          live->skip_draws = (action == 1);
-         live->draw_purple = (action == 2);
+         Shaders::Variants::SetDrawPurple(*live, action == 2);
       }
-      Widgets::Tooltip("Normal: run shader | Skip: skip its draws | Purple: draw magenta debug shader");
+      Widgets::Tooltip("Normal: run shader | Skip: skip its draws | Purple: draw magenta debug shader. On Vulkan the game's shader writes magenta to its float targets or images.");
+      if (const std::string error = live->draw_purple ? Shaders::Variants::Vulkan::GetPurpleError(live->hash) : std::string(); !error.empty())
+         Widgets::TextDim(std::format("Not purple: {}", error));
    }
    ImGui::PopID();
 }
@@ -1232,7 +1134,7 @@ void DrawDisassemblyTab(const Event& event)
       if (bytecode.empty())
          cached_disasm_text = std::format("No {} bytecode available for 0x{:08X}.", SOURCES[size_t(disasm_source)], shader->hash);
       else
-         cached_disasm_text = Shaders::Compiler::Disassemble(bytecode).value_or("Disassembly failed (DXBC requires D3DCompiler_47.dll; DXIL requires dxcompiler.dll).");
+         cached_disasm_text = Shaders::Compiler::Disassemble(bytecode).value_or("Disassembly failed (DXBC requires D3DCompiler_47.dll, DXIL dxcompiler.dll, SPIR-V the Vulkan SDK).");
    }
    ImGui::SameLine();
    if (Widgets::Button(std::format("{} Copy", Icons::COPY), Widgets::ButtonKind::Secondary, "Copies the disassembly text to the clipboard"))
@@ -1265,9 +1167,9 @@ void DrawHlslTab(const Event& event)
    {
       std::optional<Shaders::Variants::Variant> replacement;
       const std::shared_ptr<Shaders::Store> store = Shaders::GetShownStore();
-      for (Shaders::Variants::Variant& variant : store ? Shaders::Variants::GetAll(*store) : std::vector<Shaders::Variants::Variant>())
+      for (Shaders::Variants::Variant& variant : store ? Shaders::Variants::GetVariants(*store, shader->hash) : std::vector<Shaders::Variants::Variant>())
       {
-         if (variant.hash == shader->hash && variant.source == Shaders::Variants::Source::File)
+         if (variant.source == Shaders::Variants::Source::File)
          {
             replacement = std::move(variant);
             break;
@@ -1307,7 +1209,7 @@ void DrawHlslTab(const Event& event)
    ImGui::SameLine();
    if (result.state != Shaders::Decompiler::State::Running &&
       Widgets::Button(result.state == Shaders::Decompiler::State::Ready ? std::format("{} Re-decompile", Icons::RELOAD) : std::format("{} Decompile", Icons::CODE),
-         Widgets::ButtonKind::Primary, "Runs 3DMigoto cmd_Decompiler.exe (DXBC) or RenoDX decomp.exe --flatten --use-do-while (DXIL) asynchronously"))
+         Widgets::ButtonKind::Primary, "Runs 3DMigoto cmd_Decompiler.exe (DXBC), RenoDX decomp.exe --flatten --use-do-while (DXIL) or the Vulkan SDK's spirv-cross.exe (SPIR-V) asynchronously"))
    {
       Shaders::Bytecode bytes;
       if (hlsl_source == 0 && live)
@@ -1373,7 +1275,9 @@ void DrawResourceEvent(const Event& event, size_t index)
       std::vector<PropertyRow> rows = {
          {"Index", std::to_string(index)},
          {"Function", event.name},
-         {"Thread", event.command_list_id.empty() ? std::format("{}{}", event.thread, event.deferred ? " (deferred context)" : " (immediate context)") : std::format("{} (command list {}, queue {})", event.thread, event.command_list_id, event.queue)},
+         {"Thread", event.command_list_id.empty() ? std::format("{}{}", event.thread, event.cpu_access && event.cpu_access->api_function.starts_with("vk") ? "" : event.deferred ? " (deferred context)"
+                                                                                                                                                                                 : " (immediate context)")
+                                                  : std::format("{} (command list {}, queue {})", event.thread, event.command_list_id, event.queue)},
       };
       if (const std::optional<Trace::Capture::Copy>& copy = event.copy)
       {
@@ -1398,6 +1302,15 @@ void DrawResourceEvent(const Event& event, size_t index)
                rows.push_back({"Source box", std::format("{}, {}, {} to {}, {}, {}", box[0], box[1], box[2], box[3], box[4], box[5])});
             }
          }
+         if (copy->destination_box)
+         {
+            const std::array<uint64_t, 6>& box = *copy->destination_box;
+            rows.push_back({"Destination box", std::format("{}, {}, {} to {}, {}, {}", box[0], box[1], box[2], box[3], box[4], box[5])});
+         }
+         if (copy->buffer_offset)
+            rows.push_back({"Buffer offset", std::format("{} bytes", *copy->buffer_offset)});
+         if (copy->regions != 1)
+            rows.push_back({"Regions", std::format("{}, the first is shown", copy->regions)});
          if (copy->kind == Trace::Capture::CopyKind::Resolve)
             rows.push_back({"Resolve format", std::string(Utils::Format::GetName(copy->resolve_format))});
       }
@@ -1408,7 +1321,7 @@ void DrawResourceEvent(const Event& event, size_t index)
          rows.push_back({"Subresource", std::to_string(access->subresource)});
          if (access->destination_box)
          {
-            const std::array<uint32_t, 6>& box = *access->destination_box;
+            const std::array<uint64_t, 6>& box = *access->destination_box;
             rows.push_back({"Destination box", std::format("{}, {}, {} to {}, {}, {}", box[0], box[1], box[2], box[3], box[4], box[5])});
          }
          if (access->row_pitch)
@@ -1586,8 +1499,8 @@ void DrawFilters()
    chip("Unique", unique_only, "Only the first call of each shader");
    chip("Copies", filter.copies, "Lists CopyResource, CopySubresourceRegion, and ResolveSubresource");
    chip("Clears", filter.clears, "Lists ClearRenderTargetView, ClearDepthStencilView, and ClearUnorderedAccessView");
-   chip("CPU Writes", filter.cpu_writes, "Lists Map (write) and UpdateSubresource");
-   chip("CPU Reads", filter.cpu_reads, "Lists Map (read)");
+   chip("CPU Writes", filter.cpu_writes, "Lists Map (write) and UpdateSubresource. On Vulkan vkCmdUpdateBuffer, vkMapMemory, vkUnmapMemory and vkFlushMappedMemoryRanges: what a game writes to coherent memory it keeps mapped can't be seen.");
+   chip("CPU Reads", filter.cpu_reads, "Lists Map (read). On Vulkan vkInvalidateMappedMemoryRanges.");
    chip("Buffers", filter.buffer_writes, "Also lists CPU reads/writes to buffers (cbuffer uploads, many per frame).");
    chip("Third-party", filter.third_party, "Lists game draws intercepted by ReShade add-ons and third-party present work.");
    if (!last_tracked_resource.empty())
@@ -1702,6 +1615,11 @@ void DrawDebugDrawBar()
       Widgets::TextDim(std::format("{} {}x{}x{}x{}", Utils::Format::GetName(uint32_t(info.format)), info.size[0], info.size[1], info.size[2], info.size[3]));
    }
 
+   if (const std::string problem = Trace::DebugDraw::GetProblem(); !problem.empty())
+      Widgets::TextDim(std::format("Not shown: {}", problem));
+   if (const std::string problem = Trace::DebugDraw::GetOptionProblem(); !problem.empty())
+      Widgets::TextDim(std::format("Not applied: {}", problem));
+
    float line_used = 0.f;
    const auto flag_chip = [&](std::string_view label, bool& value, std::string_view tooltip) {
       if (line_used > 0.f)
@@ -1739,11 +1657,9 @@ void DrawDebugDrawBar()
    flag_chip("Auto Clear", opts.auto_clear_texture, "Clear snapshot each frame if the target pass stops drawing");
    if (current_pass)
    {
-      const std::shared_ptr<Shaders::Store> store = Shaders::GetShownStore();
-      const bool is_d3d11 = store && store->api == Api::D3D11;
-      if (is_d3d11)
+      if (Trace::DebugDraw::HasCallOptions(Shaders::GetShownStore().get()))
       {
-         flag_chip("Freeze Inputs", opts.freeze_inputs, "Freezes the pass inputs/cbuffers so you can live-edit the shader");
+         flag_chip("Freeze Inputs", opts.freeze_inputs, "Freezes the pass inputs/cbuffers so you can live-edit the shader. On Vulkan: textures, uniform and read only storage buffers and push constants.");
          flag_chip("Disable Blends", opts.disable_blends, "Disables HW blending on the target draw to inspect raw PS output");
          flag_chip("Replaced Pass", opts.replaced_pass, "Inspect the replaced pass output instead of the original game pass");
       }

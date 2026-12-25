@@ -3,11 +3,78 @@
 #include <cmath>
 #include <utility>
 
+#include <wrl/client.h>
+
+#include "Effects/LowLatency/Vulkan/VulkanFrameEnds.hpp"
+
 using Microsoft::WRL::ComPtr;
 
 namespace Luma {
 namespace Effects {
 namespace LowLatency {
+namespace {
+class D3DFrameEnds final : public FrameEnds
+{
+public:
+   ~D3DFrameEnds() override
+   {
+      if (reached_event)
+         CloseHandle(reached_event);
+   }
+
+   bool Start(const PresentQueue& queue)
+   {
+      reached_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      if (!reached_event)
+         return false;
+      if (ID3D11Device* const* device = std::get_if<ID3D11Device*>(&queue))
+      {
+         ComPtr<ID3D11Device5> device_5;
+         ComPtr<ID3D11DeviceContext> context;
+         (*device)->GetImmediateContext(&context);
+         return SUCCEEDED((*device)->QueryInterface(IID_PPV_ARGS(&device_5))) && SUCCEEDED(context.As(&context_11)) &&
+            SUCCEEDED(device_5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_11)));
+      }
+      ComPtr<ID3D12Device> device_12;
+      return SUCCEEDED(std::get<ID3D12CommandQueue*>(queue)->GetDevice(IID_PPV_ARGS(&device_12))) &&
+         SUCCEEDED(device_12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_12)));
+   }
+
+   bool Signal(const PresentQueue& queue, uint64_t id) override
+   {
+      return SUCCEEDED(fence_11 ? context_11->Signal(fence_11.Get(), id) : std::get<ID3D12CommandQueue*>(queue)->Signal(fence_12.Get(), id));
+   }
+
+   bool Wait(uint64_t id, HANDLE stop_event) override
+   {
+      if (FAILED(fence_11 ? fence_11->SetEventOnCompletion(id, reached_event) : fence_12->SetEventOnCompletion(id, reached_event)))
+         return false;
+      const std::array events = {stop_event, reached_event};
+      if (WaitForMultipleObjects(DWORD(events.size()), events.data(), FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
+         return false;
+      // A removed device completes every value
+      return (fence_11 ? fence_11->GetCompletedValue() : fence_12->GetCompletedValue()) != UINT64_MAX;
+   }
+
+private:
+   ComPtr<ID3D11DeviceContext4> context_11;
+   ComPtr<ID3D11Fence> fence_11;
+   ComPtr<ID3D12Fence> fence_12;
+   HANDLE reached_event = nullptr;
+};
+
+// Null if fences don't work here
+std::unique_ptr<FrameEnds> CreateFrameEnds(const PresentQueue& queue)
+{
+   if (VulkanPresent* const* present = std::get_if<VulkanPresent*>(&queue))
+      return VulkanFrameEnds::Create((*present)->dispatch);
+   auto ends = std::make_unique<D3DFrameEnds>();
+   if (!ends->Start(queue))
+      return nullptr;
+   return ends;
+}
+} // namespace
+
 PresentPacer::~PresentPacer()
 {
    Stop();
@@ -15,27 +82,15 @@ PresentPacer::~PresentPacer()
 
 bool PresentPacer::Start(const PresentQueue& queue)
 {
-   if (ID3D11Device* const* device = std::get_if<ID3D11Device*>(&queue))
-   {
-      ComPtr<ID3D11Device5> device_5;
-      ComPtr<ID3D11DeviceContext> context;
-      (*device)->GetImmediateContext(&context);
-      if (FAILED((*device)->QueryInterface(IID_PPV_ARGS(&device_5))) || FAILED(context.As(&context_11)) ||
-         FAILED(device_5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_11))))
-         return false;
-   }
-   else
-   {
-      ComPtr<ID3D12Device> device_12;
-      if (FAILED(std::get<ID3D12CommandQueue*>(queue)->GetDevice(IID_PPV_ARGS(&device_12))) ||
-         FAILED(device_12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_12))))
-         return false;
-   }
+   ends = CreateFrameEnds(queue);
    stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-   reached_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
    ended_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-   if (!stop_event || !reached_event || !ended_event)
+   if (!ends || !stop_event || !ended_event)
       return false;
+   // The new fences count from the start
+   frame_id = 0;
+   ended_id = 0;
+   pacer = {};
    watcher = std::thread(&PresentPacer::Watch, this);
    return true;
 }
@@ -47,41 +102,19 @@ void PresentPacer::Stop()
       SetEvent(stop_event);
       watcher.join();
    }
-   for (HANDLE* const event : {&stop_event, &reached_event, &ended_event})
+   for (HANDLE* const event : {&stop_event, &ended_event})
       if (*event)
          CloseHandle(std::exchange(*event, nullptr));
-   fence_11.Reset();
-   context_11.Reset();
-   fence_12.Reset();
-}
-
-HRESULT PresentPacer::Signal(uint64_t id)
-{
-   return fence_11 ? context_11->Signal(fence_11.Get(), id) : queue_12->Signal(fence_12.Get(), id);
-}
-
-HRESULT PresentPacer::SetEventOnCompletion(uint64_t id)
-{
-   return fence_11 ? fence_11->SetEventOnCompletion(id, reached_event) : fence_12->SetEventOnCompletion(id, reached_event);
-}
-
-uint64_t PresentPacer::GetCompletedValue()
-{
-   return fence_11 ? fence_11->GetCompletedValue() : fence_12->GetCompletedValue();
+   ends.reset();
+   signaled = false;
 }
 
 void PresentPacer::Watch()
 {
    // It has to wake up at once for the times to be right, and does next to nothing
    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-   for (uint64_t id = 1; SUCCEEDED(SetEventOnCompletion(id)); id++)
+   for (uint64_t id = 1; ends->Wait(id, stop_event); id++)
    {
-      const std::array events = {stop_event, reached_event};
-      if (WaitForMultipleObjects(DWORD(events.size()), events.data(), FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
-         return;
-      // A removed device completes every value
-      if (GetCompletedValue() == UINT64_MAX)
-         return;
       ends_ms[id % ends_ms.size()] = GetTimeMs();
       ended_id.store(id, std::memory_order_release);
       SetEvent(ended_event);
@@ -107,9 +140,7 @@ void PresentPacer::BeginPresent(const PresentQueue& queue)
       Stop();
       return;
    }
-   if (ID3D12CommandQueue* const* present_queue = std::get_if<ID3D12CommandQueue*>(&queue))
-      queue_12 = *present_queue;
-   if (SUCCEEDED(Signal(frame_id + 1)))
+   if (ends->Signal(queue, frame_id + 1))
    {
       frame_id++;
       signaled = true;

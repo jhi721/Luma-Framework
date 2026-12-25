@@ -24,8 +24,8 @@ struct Result
 {
    State state = State::Idle;
    bool cached = false;
-   std::string tool; // "cmd_Decompiler.exe" or "decomp.exe"
-   std::string hlsl;
+   std::string tool; // "cmd_Decompiler.exe", "decomp.exe" or "spirv-cross.exe"
+   std::string hlsl; // GLSL for SPIR-V that HLSL has no words for
    std::string error;
 };
 
@@ -33,6 +33,10 @@ struct Result
 Result GetResult(uint32_t hash, std::string_view tag);
 // Queues only if uncached and idle; persists results in Luma/Shaders/Cache/Decomp.
 void Request(uint32_t hash, std::string_view tag, Bytecode bytecode);
+// The same on the calling thread, which waits for it
+Result Decompile(uint32_t hash, std::string_view tag, const Bytecode& bytecode);
+// Where its text is kept
+std::filesystem::path GetFile(uint32_t hash, std::string_view tag);
 // The source file as Luma resolves it, with the game's root taking precedence over Global's.
 std::filesystem::path FindSourceFile(std::string_view file);
 // Reads an HLSL file from the shader roots (optionally preprocessed with #includes inlined).

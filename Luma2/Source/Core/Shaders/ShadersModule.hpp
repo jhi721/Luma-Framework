@@ -14,6 +14,10 @@
 
 namespace Luma {
 namespace Shaders {
+namespace Spirv {
+struct Module;
+}
+
 struct BuildInfo
 {
    uint64_t id = 0; // Of the last finished build, 0 before the first one
@@ -39,6 +43,8 @@ Hooks::D3D11::Functions GetD3D11Functions();
 // Pipeline and root signature creation (the database, the extended signatures, the variants), the binds and draws (the variants
 // and their requests). None if it isn't needed.
 Hooks::D3D12::Functions GetD3D12Functions();
+// Module and pipeline creation, what a variant pipeline keeps alive, and the binds. None if it isn't needed.
+Hooks::Vulkan::Functions GetVulkanFunctions();
 
 // Any thread, at each device's creation, before its first shader: its store, built for its API (D3D12: SM5.1, Luma's cbuffers in
 // their own register space) from now on
@@ -51,8 +57,12 @@ std::shared_ptr<Store> GetStore(Device device);
 std::vector<std::shared_ptr<Store>> GetStores();
 // Any thread, for the dev tools: the store of the device that presented last, else of a live one. Null before any device.
 std::shared_ptr<Store> GetShownStore();
-// On D3D12 upgrades DXBC <5.1 to 5.1 and keeps 6.x (DXIL); on D3D11 keeps DXBC and returns empty for 6.x
+// On D3D12 upgrades DXBC <5.1 to 5.1 and keeps 6.x (DXIL); on D3D11 keeps DXBC and returns empty for 6.x; on Vulkan "ps_6_0_spirv", for
+// 5.x too
 std::string GetTarget(std::string_view target, Api api);
+// Of a SPIR-V module: what it declares in Luma's set, which a pipeline with any of it needs a layout of its own for. A patched one has its original's
+// too, which are the game's.
+void AddRequests(CompiledShader& compiled, const Spirv::Module& module, const Spirv::Module* original);
 // Hashes with a replacement file, from the scans so far
 bool HasReplacementFile(uint32_t hash);
 

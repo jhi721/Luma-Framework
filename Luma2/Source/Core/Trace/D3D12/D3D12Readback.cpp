@@ -280,7 +280,6 @@ std::variant<Copy, Result> CopyLumaPassView(ID3D12GraphicsCommandList* command_l
 // Once the list executes: the results come with a later present
 void SetPending(Pending copied, ID3D12GraphicsCommandList* command_list)
 {
-   copied.request = GetRequest();
    copied.command_list = command_list;
    std::scoped_lock lock(mutex);
    pending = std::move(copied);
@@ -302,12 +301,17 @@ bool ReadAfterCall(const Game::D3D12::Call& call, Shaders::StageSet stages, bool
    {
       if (view.kind != ViewKind::ConstantBuffer)
       {
+         if (view.space != 0)
+         {
+            found.emplace_back(Result{.error = "views outside space 0 aren't read back on D3D12 yet"});
+            continue;
+         }
          found.emplace_back(Capture::D3D12::FindBoundView(call.command_list, view.kind, target->stage, view.slot));
          continue;
       }
-      std::optional<Capture::ConstantBuffer> buffer = Capture::D3D12::ReadConstantBuffer(call.command_list, target->stage, shader, view.slot, 0);
+      std::optional<Capture::ConstantBuffer> buffer = Capture::D3D12::ReadConstantBuffer(call.command_list, target->stage, shader, view.slot, view.space);
       if (!buffer)
-         found.emplace_back(Result{.error = std::format("the shader reads no constant buffer at b{} space0", view.slot)});
+         found.emplace_back(Result{.error = std::format("the shader reads no constant buffer at b{} space{}", view.slot, view.space)});
       else if (buffer->contents.empty())
          found.emplace_back(Result{.error = "the constant buffer isn't in memory the CPU can read"});
       else
@@ -315,7 +319,7 @@ bool ReadAfterCall(const Game::D3D12::Call& call, Shaders::StageSet stages, bool
    }
    if (!handled)
       Draw::RunOriginal(call);
-   Pending copied;
+   Pending copied = {.request = target->request};
    uint64_t bytes_left = target->max_bytes;
    for (size_t i = 0; i < found.size(); i++)
    {
@@ -338,7 +342,7 @@ void ReadAfterLumaPass(ID3D12GraphicsCommandList* command_list, std::string_view
    const std::shared_ptr<const Target> target = GetTarget();
    if (!target || target->luma_pass.empty() || target->luma_pass != name || !CountCall())
       return;
-   Pending copied;
+   Pending copied = {.request = target->request};
    uint64_t bytes_left = target->max_bytes;
    for (const View& view : target->views)
       copied.reads.emplace_back(CopyLumaPassView(command_list, name, *target, view, targets, formats, requests, bytes_left));
@@ -370,7 +374,7 @@ void ReadBack(IDXGISwapChain* swapchain, ID3D12CommandQueue* queue)
    if (!target)
       return;
    if (target->views.front().kind == ViewKind::Swapchain)
-      return Finish(std::vector{ReadBackBuffer(swapchain, queue, target->views.front().mip)});
+      return Finish(target->request, std::vector{ReadBackBuffer(swapchain, queue, target->views.front().mip)});
    std::optional<Pending> copied;
    {
       std::scoped_lock lock(mutex);
@@ -381,10 +385,10 @@ void ReadBack(IDXGISwapChain* swapchain, ID3D12CommandQueue* queue)
    }
    // Waited for even when it's an earlier request's: its buffers are freed here
    const bool waited = WaitForQueue(copied->queue.Get());
-   if (copied->request != GetRequest())
+   if (copied->request != target->request)
       return;
    if (!waited)
-      return Finish(std::unexpected("the readback couldn't be waited for"));
+      return Finish(target->request, std::unexpected("the readback couldn't be waited for"));
    std::vector<Result> results;
    for (std::variant<Copy, Result>& read : copied->reads)
    {
@@ -397,7 +401,7 @@ void ReadBack(IDXGISwapChain* swapchain, ID3D12CommandQueue* queue)
       // A pass's reads can add up to gigabytes
       read = Result{};
    }
-   Finish(std::move(results));
+   Finish(target->request, std::move(results));
 }
 } // namespace D3D12
 } // namespace Readback

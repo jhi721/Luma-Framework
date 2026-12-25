@@ -4,9 +4,11 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <dxgiformat.h>
 
+#include "Common/Api.hpp"
 #include "Resources/ResourceTypes.hpp"
 
 namespace Luma {
@@ -76,6 +78,20 @@ struct Stats
 // Any thread: across devices and APIs
 Stats GetStats();
 
+struct TextureInfo
+{
+   std::string name;
+   Api api = Api::D3D11;
+   uint32_t width = 0;
+   uint32_t height = 0;
+   uint32_t depth = 1;
+   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+   uint64_t bytes = 0;
+};
+
+// Any thread: the persistent ones, across devices and APIs
+std::vector<TextureInfo> GetTextures();
+
 namespace Internal {
 struct Counters
 {
@@ -89,6 +105,13 @@ struct Counters
 };
 
 extern Counters counters;
+
+// Counts a temporary's memory: with `count` -1 once it's released
+void CountTransient(int64_t count, uint64_t bytes);
+
+// A persistent texture, counted and listed under what holds it from its creation to its release
+void AddTexture(const void* holder, TextureInfo info);
+void RemoveTexture(const void* holder);
 } // namespace Internal
 } // namespace Allocator
 } // namespace Resources

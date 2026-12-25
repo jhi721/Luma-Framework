@@ -13,6 +13,7 @@
 #include "Shaders/ShaderStages.hpp"
 #include "Resources/Resources.hpp"
 #include "Common/Math.hpp"
+#include "Draw/Vulkan/VulkanDraw.hpp"
 
 namespace Luma {
 namespace Game {
@@ -27,6 +28,10 @@ namespace Game {
 namespace D3D12 {
 struct Call;
 } // namespace D3D12
+
+namespace Vulkan {
+struct Call;
+} // namespace Vulkan
 } // namespace Game
 } // namespace Luma
 
@@ -135,6 +140,7 @@ inline constexpr StateMask FULLSCREEN_PASS = {.shaders = VERTEX_AND_PIXEL,
 // From a draw event: the game's call, with what's bound now (on D3D12, Luma's resources for the variant bound included)
 void RunOriginal(const Game::D3D11::Call& call);
 void RunOriginal(const Game::D3D12::Call& call);
+void RunOriginal(const Game::Vulkan::Call& call);
 } // namespace Draw
 } // namespace Luma
 

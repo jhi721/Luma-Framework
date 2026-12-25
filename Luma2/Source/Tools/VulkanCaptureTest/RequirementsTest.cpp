@@ -1,0 +1,832 @@
+// What Luma adds to a game's VkDeviceCreateInfo, and how its calls on the game's graphics queue take turns with the game's, checked without a driver: no Vulkan call leaves this process, so it needs no GPU lock.
+// Exit code: the failures.
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "Hooks/Vulkan/VulkanQueues.cpp"
+#include "Hooks/Vulkan/VulkanRequirements.cpp"
+
+using namespace Luma;
+using Hooks::Vulkan::UpscalerFeature;
+
+uint32_t Hooks::Vulkan::FindQueueFamily(VkQueue queue)
+{
+   return queue == reinterpret_cast<VkQueue>(uintptr_t(2)) ? 2 : 0;
+}
+
+namespace {
+UpscalerFeature missing_feature = UpscalerFeature::Count; // The driver's extension comes without it
+std::string warnings;
+bool mirrors_needed = false;
+bool draws = false;
+bool samplers_needed = false;
+bool starts_scaled = false;
+bool wants_dred = false;
+bool optional_supported = true; // Swapchain scaling and the fault report
+bool address_supported = true;
+bool storage_supported = true;
+std::vector<const char*> driver_extensions;
+int failures = 0;
+
+const VkQueue GRAPHICS_QUEUE = reinterpret_cast<VkQueue>(uintptr_t(1)), COMPUTE_QUEUE = reinterpret_cast<VkQueue>(uintptr_t(2));
+std::atomic<int> queue_users = 0;
+std::atomic<bool> overlapped = false;
+std::atomic<bool> waiting = false, presented = false;
+
+void Check(bool passed, const char* name)
+{
+   std::printf("  %s %s\n", passed ? "ok  " : "FAIL", name);
+   failures += passed ? 0 : 1;
+}
+
+VkResult VKAPI_CALL EnumerateExtensions(VkPhysicalDevice, const char*, uint32_t* count, VkExtensionProperties* properties)
+{
+   for (uint32_t i = 0; properties && i < *count; ++i)
+      strcpy_s(properties[i].extensionName, driver_extensions[i]);
+   *count = uint32_t(driver_extensions.size());
+   return VK_SUCCESS;
+}
+
+void VKAPI_CALL GetFeatures(VkPhysicalDevice, VkPhysicalDeviceFeatures* features)
+{
+   *features = {};
+   features->shaderStorageImageReadWithoutFormat = storage_supported;
+   features->shaderStorageImageWriteWithoutFormat = storage_supported;
+   features->samplerAnisotropy = VK_TRUE; // Without sampleRateShading
+   features->fragmentStoresAndAtomics = VK_TRUE;
+   features->shaderInt16 = VK_TRUE;
+}
+
+void VKAPI_CALL GetFeatures2(VkPhysicalDevice physical_device, VkPhysicalDeviceFeatures2* features)
+{
+   GetFeatures(physical_device, &features->features);
+   for (auto* structure = static_cast<VkBaseOutStructure*>(features->pNext); structure; structure = structure->pNext)
+   {
+      if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES)
+         reinterpret_cast<VkPhysicalDeviceBufferDeviceAddressFeatures*>(structure)->bufferDeviceAddress = address_supported;
+      if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT)
+         reinterpret_cast<VkPhysicalDeviceDescriptorBufferFeaturesEXT*>(structure)->descriptorBufferPushDescriptors = VK_TRUE;
+      if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT)
+         reinterpret_cast<VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT*>(structure)->swapchainMaintenance1 = optional_supported;
+      if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT)
+         reinterpret_cast<VkPhysicalDeviceFaultFeaturesEXT*>(structure)->deviceFault = optional_supported;
+      for (const Hooks::Vulkan::UpscalerFeatureInfo& feature : Hooks::Vulkan::UPSCALER_FEATURES)
+      {
+         if (feature.type == structure->sType && feature.feature != UpscalerFeature::BufferDeviceAddress && feature.feature != missing_feature)
+            Hooks::Vulkan::GetFeature(static_cast<void*>(structure), feature.offset) = VK_TRUE;
+      }
+   }
+}
+
+void VKAPI_CALL GetProperties2(VkPhysicalDevice, VkPhysicalDeviceProperties2* properties)
+{
+   for (auto* structure = static_cast<VkBaseOutStructure*>(properties->pNext); structure; structure = structure->pNext)
+   {
+      if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT)
+         reinterpret_cast<VkPhysicalDeviceDescriptorBufferPropertiesEXT*>(structure)->bufferlessPushDescriptors = VK_TRUE;
+   }
+}
+
+PFN_vkVoidFunction VKAPI_CALL GetInstanceProc(VkInstance, const char* name)
+{
+   return std::strcmp(name, "vkGetPhysicalDeviceProperties2") == 0 ? reinterpret_cast<PFN_vkVoidFunction>(GetProperties2) : nullptr;
+}
+
+struct Result
+{
+   bool changed = false;
+   bool has_extension = false;
+   bool address_on = false;
+   bool storage_on = false;
+   bool storage_reported = false;
+   bool anisotropy_reported = false;
+   bool sample_shading_reported = false;
+   bool pushes_on = false;
+   bool pushes_reported = false;
+   bool low_latency = false;
+   Hooks::Vulkan::DeviceCreation creation;
+   Hooks::Vulkan::UpscalerFeatures upscaler_features;
+   std::vector<std::string> extensions;
+   std::vector<VkStructureType> chain;
+   std::vector<const void*> structures;
+};
+
+// What the driver would get
+Result Create(const void* chain, std::vector<const char*> extensions = {}, uint32_t api_version = VK_API_VERSION_1_3)
+{
+   warnings.clear();
+   const Hooks::Vulkan::InstanceDispatch dispatch = {
+      .api_version = api_version,
+      .get_instance_proc_addr = GetInstanceProc,
+      .get_physical_device_features = GetFeatures,
+      .get_physical_device_features2 = GetFeatures2,
+      .enumerate_device_extension_properties = EnumerateExtensions,
+   };
+   const VkDeviceCreateInfo game = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = chain,
+      .enabledExtensionCount = uint32_t(extensions.size()),
+      .ppEnabledExtensionNames = extensions.data(),
+   };
+   const Hooks::Vulkan::DeviceRequirements requirements(game, VK_NULL_HANDLE, &dispatch);
+   const VkDeviceCreateInfo& info = requirements.Get() ? *requirements.Get() : game;
+   const Hooks::Vulkan::DeviceCreation creation = Hooks::Vulkan::GetCreation(info, VK_NULL_HANDLE, &dispatch, game);
+   Result result = {.changed = requirements.Get() != nullptr,
+      .storage_reported = creation.HasStorageWithoutFormat(),
+      .anisotropy_reported = creation.sampler_anisotropy,
+      .sample_shading_reported = creation.sample_rate_shading,
+      .pushes_reported = creation.descriptors.pushes_with_buffers,
+      .low_latency = creation.low_latency,
+      .creation = creation,
+      .upscaler_features = creation.upscaler_features,
+      .extensions = creation.extensions};
+   for (uint32_t i = 0; i < info.enabledExtensionCount; ++i)
+      result.has_extension |= std::strcmp(info.ppEnabledExtensionNames[i], VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) == 0;
+   const VkPhysicalDeviceFeatures* features = info.pEnabledFeatures;
+   for (auto* structure = static_cast<const VkBaseInStructure*>(info.pNext); structure; structure = structure->pNext)
+   {
+      result.chain.push_back(structure->sType);
+      result.structures.push_back(structure);
+      if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+         result.address_on |= reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(structure)->bufferDeviceAddress == VK_TRUE;
+      if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES)
+         result.address_on |= reinterpret_cast<const VkPhysicalDeviceBufferDeviceAddressFeatures*>(structure)->bufferDeviceAddress == VK_TRUE;
+      if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT)
+         result.pushes_on |= reinterpret_cast<const VkPhysicalDeviceDescriptorBufferFeaturesEXT*>(structure)->descriptorBufferPushDescriptors == VK_TRUE;
+      if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
+         features = &reinterpret_cast<const VkPhysicalDeviceFeatures2*>(structure)->features;
+   }
+   result.storage_on = features && features->shaderStorageImageReadWithoutFormat && features->shaderStorageImageWriteWithoutFormat;
+   return result;
+}
+
+template <typename T>
+bool IsSame(const T& a, const T& b)
+{
+   return std::memcmp(&a, &b, sizeof(T)) == 0;
+}
+
+// A call of the driver's on the graphics queue
+void UseQueue()
+{
+   if (queue_users.fetch_add(1) != 0)
+      overlapped = true;
+   std::this_thread::yield();
+   queue_users.fetch_sub(1);
+}
+
+VkResult VKAPI_CALL CreateFence(VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence*)
+{
+   return VK_SUCCESS;
+}
+
+void VKAPI_CALL DestroyFence(VkDevice, VkFence, const VkAllocationCallbacks*)
+{
+}
+
+VkResult VKAPI_CALL QueueSubmit(VkQueue, uint32_t, const VkSubmitInfo*, VkFence)
+{
+   UseQueue();
+   return VK_SUCCESS;
+}
+
+// For work that waits for what the presenting thread does next
+VkResult VKAPI_CALL WaitForFences(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t)
+{
+   waiting = true;
+   const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+   while (!presented && std::chrono::steady_clock::now() < end)
+      std::this_thread::yield();
+   return presented ? VK_SUCCESS : VK_TIMEOUT;
+}
+
+VkResult VKAPI_CALL QueueWaitIdle(VkQueue)
+{
+   return WaitForFences(VK_NULL_HANDLE, 0, nullptr, VK_TRUE, 0);
+}
+
+int pools = 0;
+bool out_of_memory = false;
+
+VkResult VKAPI_CALL CreateCommandPool(VkDevice, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*, VkCommandPool* pool)
+{
+   pools++;
+   *pool = (VkCommandPool)uintptr_t(1);
+   return VK_SUCCESS;
+}
+
+void VKAPI_CALL DestroyCommandPool(VkDevice, VkCommandPool pool, const VkAllocationCallbacks*)
+{
+   pools -= pool != VK_NULL_HANDLE ? 1 : 0;
+}
+
+VkResult VKAPI_CALL AllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer* command_buffer)
+{
+   *command_buffer = out_of_memory ? VK_NULL_HANDLE : reinterpret_cast<VkCommandBuffer>(uintptr_t(1));
+   return out_of_memory ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
+}
+
+std::unique_ptr<Hooks::Vulkan::DeviceDispatch> CreateDispatch(std::vector<uint32_t> compute_families)
+{
+   auto dispatch = std::make_unique<Hooks::Vulkan::DeviceDispatch>();
+   dispatch->creation.queue_families = compute_families;
+   dispatch->creation.queue_families.push_back(0);
+   dispatch->creation.compute_families = std::move(compute_families);
+   dispatch->graphics_queue_family = 0;
+   dispatch->graphics_queue = GRAPHICS_QUEUE;
+   if (!dispatch->creation.compute_families.empty())
+      dispatch->graphics_queue_use = std::make_shared<Hooks::Vulkan::GraphicsQueueUse>();
+   dispatch->functions.CreateFence = &CreateFence;
+   dispatch->functions.DestroyFence = &DestroyFence;
+   dispatch->functions.QueueSubmit = &QueueSubmit;
+   dispatch->functions.QueueWaitIdle = &QueueWaitIdle;
+   dispatch->functions.WaitForFences = &WaitForFences;
+   dispatch->functions.CreateCommandPool = &CreateCommandPool;
+   dispatch->functions.DestroyCommandPool = &DestroyCommandPool;
+   dispatch->functions.AllocateCommandBuffers = &AllocateCommandBuffers;
+   return dispatch;
+}
+
+void CheckQueues()
+{
+   using namespace Hooks::Vulkan;
+   const auto one_family = CreateDispatch({});
+   Check(!LacksGraphics(*one_family, GRAPHICS_QUEUE) && ShareGraphicsQueue(*one_family) == VK_NULL_HANDLE, "queues: nothing is shared on a device with graphics queues only");
+   const auto both = CreateDispatch({2});
+   Check(LacksGraphics(*both, COMPUTE_QUEUE) && !LacksGraphics(*both, GRAPHICS_QUEUE), "queues: which have no graphics");
+   const auto transfer = CreateDispatch({});
+   transfer->creation.other_families = {2};
+   Check(LacksGraphics(*transfer, COMPUTE_QUEUE) && !LacksGraphics(*transfer, GRAPHICS_QUEUE), "queues: nor has one without compute");
+   {
+      const QueueCall call(*both, GRAPHICS_QUEUE);
+      const QueueCall other(*both, COMPUTE_QUEUE);
+      Check(both->graphics_queue_use->calls == 1 && both->graphics_queue_use->mutex.try_lock(), "queues: no lock before the first present without graphics");
+      both->graphics_queue_use->mutex.unlock();
+   }
+
+   // The game's thread is in any place of its calls when the queue gets shared, or a library starts to use it: the graphics queue, or another one
+   // Fewer rounds when other work takes the processors, but each of the three kinds
+   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+   for (int round = 0; round < 900 && (round < 3 || std::chrono::steady_clock::now() < deadline); round++)
+   {
+      const auto dispatch = CreateDispatch({2});
+      const VkQueue used = round % 3 == 2 ? COMPUTE_QUEUE : GRAPHICS_QUEUE;
+      std::atomic<bool> started = false, stop = false;
+      std::thread game([&] {
+         while (!stop)
+         {
+            const QueueCall call(*dispatch, used);
+            UseQueue();
+            started = true;
+         }
+      });
+      while (!started)
+         std::this_thread::yield();
+      if (round % 3 == 0)
+         ShareGraphicsQueue(*dispatch);
+      else
+         TakeTurns(*dispatch, used);
+      for (int i = 0; i < 20; i++)
+      {
+         const QueueCall call(*dispatch, used);
+         const QueueCall nested(*dispatch, used);
+         UseQueue();
+      }
+      stop = true;
+      game.join();
+   }
+   Check(!overlapped, "queues: the game's calls and Luma's take turns");
+
+   {
+      TakeTurns(*both, GRAPHICS_QUEUE);
+      const QueueCall present(*both, GRAPHICS_QUEUE, QueueCall::Kind::Present);
+      const QueueCall other(*both, COMPUTE_QUEUE);
+      bool submitted = false;
+      std::thread([&] {
+         submitted = both->graphics_queue_use->mutex.try_lock();
+         if (submitted)
+            both->graphics_queue_use->mutex.unlock();
+      }).join();
+      Check(submitted, "queues: a library's thread can use the queue in the game's present, and no other queue takes turns");
+      EndTurns(*both);
+      const QueueCall call(*both, GRAPHICS_QUEUE);
+      Check(both->graphics_queue_use->calls == 2, "queues: no lock once the library is done with it");
+   }
+
+   const auto dispatch = CreateDispatch({2});
+   VkResult result = VK_NOT_READY;
+   std::thread game([&] { result = WaitIdle(*dispatch, GRAPHICS_QUEUE); });
+   while (!waiting)
+      std::this_thread::yield();
+   {
+      const QueueCall call(*dispatch, ShareGraphicsQueue(*dispatch));
+      presented = true;
+   }
+   game.join();
+   Check(result == VK_SUCCESS, "queues: a present goes on while the game waits for the graphics queue");
+
+   VkCommandPool pool = VK_NULL_HANDLE;
+   VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+   out_of_memory = true;
+   Check(CreateCommandBuffer(*dispatch, 0, pool, command_buffer) != VK_SUCCESS && pool == VK_NULL_HANDLE && pools == 0, "queues: no pool is left without its command buffer");
+   out_of_memory = false;
+   Check(CreateCommandBuffer(*dispatch, 0, pool, command_buffer) == VK_SUCCESS && pool && command_buffer && pools == 1, "queues: the next present makes both");
+}
+
+// Ends the process when a check doesn't: its threads can't be stopped, and the next GPU tests wait for this one's lock
+class Watchdog
+{
+public:
+   explicit Watchdog(const char* name) : thread([this, name] {
+                                            std::unique_lock lock(mutex);
+                                            if (changed.wait_for(lock, std::chrono::seconds(60), [this] { return done; }))
+                                               return;
+                                            std::printf("  FAIL %s: it hangs after the last line above\n", name);
+                                            std::fflush(stdout);
+                                            std::_Exit(1);
+                                         })
+   {
+   }
+
+   Watchdog(const Watchdog&) = delete;
+   Watchdog& operator=(const Watchdog&) = delete;
+
+   ~Watchdog()
+   {
+      {
+         std::scoped_lock lock(mutex);
+         done = true;
+      }
+      changed.notify_one();
+      thread.join();
+   }
+
+private:
+   std::mutex mutex;
+   std::condition_variable changed;
+   bool done = false;
+   std::thread thread;
+};
+
+// ---- What a provider of frame generation asks for ----
+
+std::array<VkQueueFamilyProperties, 3> families;
+uint32_t presenting_family = 0;
+
+void VKAPI_CALL GetFamilies(VkPhysicalDevice, uint32_t* count, VkQueueFamilyProperties* properties)
+{
+   *count = uint32_t(families.size());
+   if (properties)
+      std::ranges::copy(families, properties);
+}
+
+VkBool32 VKAPI_CALL CanPresent(VkPhysicalDevice, uint32_t family)
+{
+   return family == presenting_family;
+}
+
+struct Planned
+{
+   std::string refusal;
+   std::vector<Hooks::Vulkan::AddedQueues> added;
+   // Of the driver's create info
+   std::vector<VkDeviceQueueCreateInfo> queues;
+   std::vector<std::vector<float>> priorities;
+   Hooks::Vulkan::DeviceCreation creation;
+};
+
+Planned Plan(const VkDeviceCreateInfo& game, const Hooks::Vulkan::DeviceAdditions& additions, uint32_t api_version = VK_API_VERSION_1_3)
+{
+   const Hooks::Vulkan::InstanceDispatch dispatch = {
+      .api_version = api_version,
+      .get_instance_proc_addr = GetInstanceProc,
+      .get_physical_device_features = GetFeatures,
+      .get_physical_device_queue_family_properties = GetFamilies,
+      .get_physical_device_features2 = GetFeatures2,
+      .enumerate_device_extension_properties = EnumerateExtensions,
+      .get_physical_device_win32_presentation_support = CanPresent,
+   };
+   const Hooks::Vulkan::DeviceRequirements requirements(game, VK_NULL_HANDLE, &dispatch, &additions);
+   const VkDeviceCreateInfo& info = requirements.Get() ? *requirements.Get() : game;
+   Planned planned = {.refusal = requirements.GetRefusal(),
+      .added = requirements.GetAddedQueues(),
+      .queues = {info.pQueueCreateInfos, info.pQueueCreateInfos + info.queueCreateInfoCount},
+      .creation = Hooks::Vulkan::GetCreation(info, VK_NULL_HANDLE, &dispatch, game)};
+   for (const VkDeviceQueueCreateInfo& queues : planned.queues)
+      planned.priorities.emplace_back(queues.pQueuePriorities, queues.pQueuePriorities + queues.queueCount);
+   return planned;
+}
+
+void CheckAdditions(VkPhysicalDeviceVulkan12Features* features12)
+{
+   constexpr VkQueueFlags GRAPHICS = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+   families = {VkQueueFamilyProperties{.queueFlags = GRAPHICS, .queueCount = 4}, {.queueFlags = VK_QUEUE_TRANSFER_BIT, .queueCount = 2}, {.queueFlags = VK_QUEUE_COMPUTE_BIT, .queueCount = 2}};
+   driver_extensions = {VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+   constexpr float GAME_PRIORITIES[] = {0.25f, 0.5f};
+   const VkDeviceQueueCreateInfo game_queues[] = {
+      {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .flags = VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT, .queueCount = 1, .pQueuePriorities = GAME_PRIORITIES},
+      {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 2, .pQueuePriorities = GAME_PRIORITIES}};
+   const VkDeviceCreateInfo game = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = features12, .queueCreateInfoCount = 2, .pQueueCreateInfos = game_queues};
+   Hooks::Vulkan::DeviceAdditions additions = {
+      .extensions = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME}, .queues = {{.flags = VK_QUEUE_GRAPHICS_BIT}, {.flags = VK_QUEUE_COMPUTE_BIT, .count = 2}}};
+   additions.features[size_t(UpscalerFeature::Synchronization2)] = true;
+   features12->timelineSemaphore = VK_FALSE;
+
+   Planned planned = Plan(game, additions);
+   Check(planned.refusal.empty() && planned.creation.upscaler_features[size_t(UpscalerFeature::Synchronization2)] &&
+         std::ranges::contains(planned.creation.extensions, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME),
+      "frame generation: its features and extensions");
+   Check(planned.added.size() == 2 && planned.added[0].family == 0 && planned.added[0].first == 3 && planned.added[1].family == 2 && planned.added[1].first == 0,
+      "frame generation: its queues come after the game's, the compute ones away from graphics");
+   Check(planned.priorities == std::vector<std::vector<float>>{{0.25f}, {0.25f, 0.5f, 1.f}, {1.f, 1.f}} && planned.queues[0].flags == game_queues[0].flags && game_queues[1].queueCount == 2,
+      "frame generation: the game's queues keep their priorities, in copies");
+   Check(planned.creation.queue_families == std::vector<uint32_t>{0}, "frame generation: its queues aren't the game's");
+
+   Check(!planned.creation.Has(UpscalerFeature::PartiallyBound), "frame generation: none of an SDK's features without it");
+   driver_extensions.push_back(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+   additions.sdks = Hooks::Vulkan::SDK_FSR;
+   planned = Plan(game, additions);
+   Check(planned.refusal.empty() && planned.creation.Has(UpscalerFeature::PartiallyBound) && !planned.creation.Has(UpscalerFeature::MemoryModel) && planned.creation.shader_int16,
+      "frame generation: those of its SDK's features the device has");
+   additions.sdks = 0;
+
+   additions.queues = {{.flags = VK_QUEUE_COMPUTE_BIT, .count = 2}, {.flags = VK_QUEUE_COMPUTE_BIT}};
+   planned = Plan(game, additions);
+   Check(planned.refusal.empty() && planned.added.size() == 2 && planned.added[1].family == 0 && planned.added[1].first == 3, "frame generation: compute in the graphics family when the others are full");
+   additions.queues.push_back({.flags = VK_QUEUE_GRAPHICS_BIT});
+   Check(!Plan(game, additions).refusal.empty(), "frame generation: refused without enough queues");
+   additions.queues = {{.flags = VK_QUEUE_COMPUTE_BIT, .presents = true}};
+   planned = Plan(game, additions);
+   Check(planned.refusal.empty() && planned.added[0].family == 0, "frame generation: a queue that presents is of a family that can");
+   presenting_family = 1;
+   Check(!Plan(game, additions).refusal.empty(), "frame generation: refused when none can");
+   presenting_family = 0;
+   const VkDeviceQueueCreateInfo present_queues[] = {
+      game_queues[1], {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = 1, .queueCount = 1, .pQueuePriorities = GAME_PRIORITIES}};
+   VkDeviceCreateInfo with_transfer = game;
+   with_transfer.pQueueCreateInfos = present_queues;
+   planned = Plan(with_transfer, {});
+   Check(planned.creation.queue_families == std::vector<uint32_t>{0} && planned.creation.compute_families.empty() && planned.creation.other_families == std::vector<uint32_t>{1} && planned.creation.HasGraphics(),
+      "queues: a family without graphics and compute is known as one, and shares no image");
+
+   Check(Plan(game, additions, VK_API_VERSION_1_0).refusal.contains("1.1"), "frame generation: refused on a 1.0 instance");
+   missing_feature = UpscalerFeature::Synchronization2;
+   Check(Plan(game, additions).refusal.contains("synchronization2"), "frame generation: refused without a feature, which is named");
+   missing_feature = UpscalerFeature::Count;
+   additions.extensions.push_back(VK_NV_OPTICAL_FLOW_EXTENSION_NAME);
+   Check(Plan(game, additions).refusal.contains(VK_NV_OPTICAL_FLOW_EXTENSION_NAME), "frame generation: refused without an extension, which is named");
+}
+} // namespace
+
+void Log::Write(Level level, std::string_view message)
+{
+   if (level >= Level::Warning)
+      warnings.append(message).append("\n");
+}
+
+bool Resources::Mirrors::IsNeeded()
+{
+   return mirrors_needed;
+}
+
+bool Resources::Samplers::IsNeeded()
+{
+   return samplers_needed;
+}
+
+bool Display::Swapchain::StartsScaled()
+{
+   return starts_scaled;
+}
+
+bool Validation::WantsDred()
+{
+   return wants_dred;
+}
+
+bool Game::Registry::HasVulkanDrawCallbacks()
+{
+   return draws;
+}
+
+void CheckOptional()
+{
+   const auto has = [](const Result& result, const char* extension, VkStructureType type) {
+      const bool enabled = std::ranges::contains(result.extensions, extension);
+      return enabled && std::ranges::contains(result.chain, type);
+   };
+   const auto scales = [&](const Result& result) {
+      return has(result, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT);
+   };
+   const auto reports = [&](const Result& result) {
+      return has(result, VK_EXT_DEVICE_FAULT_EXTENSION_NAME, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT);
+   };
+   driver_extensions = {VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME, VK_EXT_DEVICE_FAULT_EXTENSION_NAME};
+   Check(!Create(nullptr, {VK_KHR_SWAPCHAIN_EXTENSION_NAME}).changed, "optional: neither scaling nor the fault report unless asked for");
+   starts_scaled = true;
+   Check(!Create(nullptr).changed, "optional: no scaling without a swapchain");
+   Result result = Create(nullptr, {VK_KHR_SWAPCHAIN_EXTENSION_NAME});
+   Check(scales(result) && !reports(result), "optional: scaling with a swapchain");
+   starts_scaled = false;
+   wants_dred = true;
+   result = Create(nullptr);
+   Check(reports(result) && !scales(result), "optional: the fault report");
+   starts_scaled = true;
+   optional_supported = false;
+   Check(!Create(nullptr, {VK_KHR_SWAPCHAIN_EXTENSION_NAME}).changed, "optional: the driver has the extensions without their features");
+   optional_supported = true;
+   driver_extensions.clear();
+   Check(!Create(nullptr, {VK_KHR_SWAPCHAIN_EXTENSION_NAME}).changed, "optional: the driver has no such extensions");
+   starts_scaled = false;
+   wants_dred = false;
+}
+
+int main()
+{
+   CheckOptional();
+   driver_extensions = {VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+   // Newer than Luma's headers
+   VkBaseInStructure unknown = {.sType = VkStructureType(1999999000)};
+
+   Check(!Create(nullptr).changed, "nothing is added when nothing is asked for");
+   Hooks::Vulkan::SetRequirementOptions({.upscalers = true});
+
+   Result result = Create(nullptr);
+   Check(result.has_extension && result.address_on && result.chain.size() == 1, "no structure of the game: Luma's own");
+   result = Create(&unknown);
+   Check(result.has_extension && result.address_on && result.structures.back() == &unknown, "Luma's own goes ahead of the game's unknown structure");
+
+   // Zeroed whole, for the padding
+   VkPhysicalDeviceVulkan13Features features13;
+   std::memset(&features13, 0, sizeof(features13));
+   features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+   features13.dynamicRendering = VK_TRUE;
+   VkPhysicalDeviceVulkan12Features features12;
+   std::memset(&features12, 0, sizeof(features12));
+   features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+   features12.pNext = &features13;
+   features12.timelineSemaphore = VK_TRUE;
+   const VkPhysicalDeviceVulkan12Features game12 = features12;
+   result = Create(&features12);
+   Check(result.has_extension && result.address_on, "off in the game's Vulkan 1.2 features: turned on");
+   Check(IsSame(features12, game12) && result.structures[0] != &features12, "the game's own structure isn't written to");
+   Check(result.chain == std::vector{features12.sType, features13.sType} && result.structures[1] == &features13, "the rest of the chain is the game's");
+
+   VkLayerDeviceCreateInfo loader = {.sType = VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO, .pNext = &features12, .function = VK_LAYER_LINK_INFO};
+   VkLayerDeviceLink link = {};
+   loader.u.pLayerInfo = &link;
+   const VkLayerDeviceCreateInfo game_loader = loader;
+   result = Create(&loader);
+   Check(result.address_on && result.chain == std::vector{loader.sType, features12.sType, features13.sType}, "behind the loader's structure: turned on, in the same order");
+   Check(IsSame(loader, game_loader) && loader.pNext == &features12, "the loader's structure isn't written to");
+
+   unknown.pNext = reinterpret_cast<const VkBaseInStructure*>(&features12);
+   result = Create(&unknown);
+   Check(!result.has_extension && !result.address_on && !warnings.empty(), "behind an unknown structure: no extension, and a warning");
+   Check(result.structures[0] == &unknown && result.structures[1] == &features12, "behind an unknown structure: the game's chain");
+   features12.bufferDeviceAddress = VK_TRUE;
+   result = Create(&unknown);
+   Check(result.has_extension && result.structures[1] == &features12 && warnings.empty(), "on in the game's: nothing is copied");
+
+   VkPhysicalDeviceBufferDeviceAddressFeatures khr = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, .pNext = &features13};
+   result = Create(&khr, {VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME});
+   Check(result.address_on && result.chain.size() == 2 && !khr.bufferDeviceAddress, "off in the extension's own structure: turned on in a copy");
+
+   result = Create(nullptr, {VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME});
+   Check(!result.has_extension && result.chain.empty(), "the EXT version is on: left alone");
+   Check(!Create(nullptr, {}, VK_API_VERSION_1_0).changed, "a 1.0 instance: nothing");
+   address_supported = false;
+   result = Create(nullptr);
+   Check(!result.has_extension && result.chain.empty(), "the driver has no such feature: no extension");
+   address_supported = true;
+   driver_extensions = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+   Check(Create(nullptr).chain.empty(), "the driver has no such extension: no feature");
+   driver_extensions.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+
+   mirrors_needed = true;
+   features12.bufferDeviceAddress = VK_FALSE;
+   VkPhysicalDeviceFeatures2 features2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+   features2.features.samplerAnisotropy = VK_TRUE;
+   features13.pNext = &features2;
+   result = Create(&features12);
+   Check(result.storage_on && result.storage_reported && result.address_on, "both features, the storage one behind others");
+   Check(!features2.features.shaderStorageImageWriteWithoutFormat && !features12.bufferDeviceAddress && features13.pNext == &features2, "both features: the game's aren't written to");
+   Check(result.chain == std::vector{features12.sType, features13.sType, features2.sType}, "both features: each structure once");
+   Hooks::Vulkan::SetRequirementOptions({});
+   result = Create(nullptr);
+   Check(result.storage_on && result.storage_reported, "storage without a format, no features of the game");
+   unknown.pNext = reinterpret_cast<const VkBaseInStructure*>(&features2);
+   result = Create(&unknown);
+   Check(!result.storage_on && !result.storage_reported && !warnings.empty(), "storage without a format behind an unknown structure: not reported, and a warning");
+   storage_supported = false;
+   Check(!Create(&features2).storage_reported, "storage without a format: the driver has none");
+
+   // The same way for what Luma's own passes and samplers need
+   storage_supported = true;
+   mirrors_needed = false;
+   samplers_needed = true;
+   features2.features.samplerAnisotropy = VK_FALSE;
+   VkPhysicalDeviceVulkan11Features features11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &features2};
+   result = Create(&features11);
+   Check(result.anisotropy_reported && result.storage_on && !features2.features.samplerAnisotropy && result.chain.size() == 2, "Luma's samplers: on in a copy, behind another structure");
+   Check(!result.sample_shading_reported, "what the driver hasn't isn't asked for");
+   samplers_needed = false;
+   draws = true;
+   Check(Create(nullptr).anisotropy_reported && Create(&features11).anisotropy_reported, "the same for a module's draw callbacks");
+   Check(Create(nullptr).creation.pixel_shader_writes, "what its pixel shaders write needs a feature too");
+   draws = false;
+
+   VkPhysicalDeviceDescriptorBufferFeaturesEXT buffers = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT, .descriptorBuffer = VK_TRUE};
+   features11.pNext = &buffers;
+   result = Create(&features11, {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME});
+   Check(result.pushes_on && result.pushes_reported && !buffers.descriptorBufferPushDescriptors, "descriptor buffers: pushes next to them, in a copy");
+
+   // VkPhysicalDeviceDescriptorHeapFeaturesEXT, as DXVK has them
+   struct
+   {
+      VkStructureType sType = VkStructureType(1000135009);
+      const void* pNext = nullptr;
+      VkBool32 descriptorHeap = VK_FALSE;
+      VkBool32 descriptorHeapCaptureReplay = VK_TRUE;
+   } newer;
+
+   newer.pNext = &buffers;
+   result = Create(&newer, {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME});
+   Check(result.pushes_on && result.pushes_reported && !buffers.descriptorBufferPushDescriptors && newer.pNext == &buffers, "descriptor buffers behind a structure newer than the headers: pushes in a copy");
+   Check(result.structures[0] != &newer && static_cast<const decltype(newer)*>(result.structures[0])->descriptorHeapCaptureReplay, "the newer structure is copied whole");
+   unknown.pNext = reinterpret_cast<const VkBaseInStructure*>(&buffers);
+   result = Create(&unknown, {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME});
+   Check(!result.pushes_on && !result.pushes_reported && !warnings.empty(), "descriptor buffers behind an unknown structure: not reported, and a warning");
+   buffers.descriptorBufferPushDescriptors = VK_TRUE;
+   Check(Create(&unknown, {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME}).pushes_reported && warnings.empty(), "the game's own pushes: nothing is copied");
+   result = Create(&buffers, {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME});
+   Check(!result.changed && result.pushes_reported, "a device with the game's own pushes and nothing of Luma's");
+
+   // Each of the upscalers' features, alone on the device
+   Hooks::Vulkan::SetRequirementOptions({.upscalers = true});
+   features11.pNext = nullptr;
+   features12.pNext = nullptr;
+   features13.pNext = nullptr;
+   features12.timelineSemaphore = VK_FALSE;
+   std::vector<Hooks::Vulkan::UpscalerFeatureInfo> upscaler_features;
+   Hooks::Vulkan::UpscalerFeatures upscaler_bits;
+   for (const Hooks::Vulkan::UpscalerFeatureInfo& feature : Hooks::Vulkan::UPSCALER_FEATURES)
+   {
+      if (!(feature.sdks & ~(Hooks::Vulkan::REFLEX | Hooks::Vulkan::SR_BRIDGE)))
+         continue; // Reflex's, frame generation's own, and the 32 bit bridge's, which this test is built without
+      upscaler_features.push_back(feature);
+      upscaler_bits[size_t(feature.feature)] = true;
+   }
+   for (const Hooks::Vulkan::UpscalerFeatureInfo& feature : upscaler_features)
+   {
+      driver_extensions = {feature.extension};
+      Hooks::Vulkan::UpscalerFeatures all;
+      for (const Hooks::Vulkan::UpscalerFeatureInfo& other : upscaler_features)
+         all[size_t(other.feature)] = std::strcmp(other.extension, feature.extension) == 0;
+      const Result with = Create(nullptr);
+      const bool with_extension = with.upscaler_features == all && with.creation.supported_features == all && warnings.empty();
+      missing_feature = feature.feature;
+      address_supported = feature.feature != UpscalerFeature::BufferDeviceAddress;
+      Hooks::Vulkan::UpscalerFeatures rest = all;
+      rest[size_t(feature.feature)] = false;
+      const Result without = Create(nullptr);
+      missing_feature = UpscalerFeature::Count;
+      address_supported = true;
+      const bool is_missing = without.upscaler_features == rest && without.extensions.size() == (rest.any() ? 1 : 0);
+      // In the game's structure of a Vulkan version, or in the extension's own
+      bool in_core = true;
+      if (feature.core_type != VK_STRUCTURE_TYPE_MAX_ENUM)
+      {
+         void* const core = feature.core_type == features11.sType ? static_cast<void*>(&features11) : feature.core_type == features12.sType ? static_cast<void*>(&features12)
+                                                                                                                                            : &features13;
+         Hooks::Vulkan::GetFeature(core, feature.core_offset) = VK_FALSE;
+         const Result with_core = Create(core);
+         in_core = with_core.upscaler_features == all && with_core.chain.size() == 1 && with_core.structures[0] != core &&
+            with_core.extensions.empty() == (std::strcmp(feature.extension, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME) == 0) && !Hooks::Vulkan::GetFeature(core, feature.core_offset);
+      }
+      alignas(8) std::byte own[1024] = {};
+      reinterpret_cast<VkBaseOutStructure*>(own)->sType = feature.type;
+      const Result with_own = Create(own);
+      const bool in_own = with_own.upscaler_features == all && with_own.chain.size() == 1 && !Hooks::Vulkan::GetFeature(static_cast<const void*>(own), feature.offset);
+      Check(with_extension && is_missing && in_core && in_own, feature.name);
+   }
+   driver_extensions.clear();
+   for (const Hooks::Vulkan::UpscalerFeatureInfo& feature : upscaler_features)
+   {
+      if (std::ranges::none_of(driver_extensions, [&](const char* extension) { return std::strcmp(extension, feature.extension) == 0; }))
+         driver_extensions.push_back(feature.extension);
+   }
+   result = Create(nullptr);
+   std::vector<VkStructureType> types = result.chain;
+   std::ranges::sort(types);
+   Check(result.upscaler_features == upscaler_bits && std::ranges::adjacent_find(types) == types.end(), "all the upscalers' features: each structure once");
+   features11.pNext = &features12;
+   features12.pNext = &features13;
+   result = Create(&features11);
+   Check(result.upscaler_features == upscaler_bits && std::ranges::none_of(result.chain, [](VkStructureType type) {
+      return std::ranges::any_of(Hooks::Vulkan::UPSCALER_FEATURES,
+         [&](const Hooks::Vulkan::UpscalerFeatureInfo& feature) { return feature.type == type && feature.core_type != VK_STRUCTURE_TYPE_MAX_ENUM; });
+   }),
+      "all of them with a game of Vulkan 1.3: no structure is there twice under two names");
+   Check(result.storage_on, "storage without a format, for the upscalers");
+   Check(result.creation.shader_int16, "16-bit integers, for FSR");
+   constexpr std::array NEEDED = {UpscalerFeature::PartiallyBound};
+   Check(Hooks::Vulkan::FindMissingFeature(result.creation, Hooks::Vulkan::SDK_FSR, NEEDED).empty(), "FSR: nothing is missing");
+   unknown.pNext = reinterpret_cast<const VkBaseInStructure*>(&features11);
+   result = Create(&unknown);
+   Check(!result.upscaler_features[size_t(UpscalerFeature::Int8)] && result.upscaler_features[size_t(UpscalerFeature::MutableDescriptorType)] &&
+         !std::ranges::contains(result.extensions, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME) && warnings.contains("shaderInt8"),
+      "the upscalers' features behind an unknown structure: off, and a warning names them");
+   Check(result.creation.supported_features == upscaler_bits && !Hooks::Vulkan::FindMissingFeature(result.creation, Hooks::Vulkan::SDK_FSR, {}).empty(),
+      "FSR: a feature the card has and the device wasn't made with is missing");
+   missing_feature = UpscalerFeature::CooperativeMatrix;
+   result = Create(nullptr);
+   Check(Hooks::Vulkan::FindMissingFeature(result.creation, Hooks::Vulkan::SDK_FSR, NEEDED).empty(), "FSR: one the card doesn't have isn't");
+   missing_feature = UpscalerFeature::PartiallyBound;
+   result = Create(nullptr);
+   Check(Hooks::Vulkan::FindMissingFeature(result.creation, Hooks::Vulkan::SDK_FSR, NEEDED) == "descriptorBindingPartiallyBound", "FSR: but one that it needs is");
+   missing_feature = UpscalerFeature::Count;
+   VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrices = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+   unknown.pNext = reinterpret_cast<const VkBaseInStructure*>(&matrices);
+   result = Create(&unknown);
+   Check(!result.upscaler_features[size_t(UpscalerFeature::CooperativeMatrix)] && !result.upscaler_features[size_t(UpscalerFeature::Float8CooperativeMatrix)] &&
+         result.upscaler_features[size_t(UpscalerFeature::Float8)],
+      "matrices of 8-bit floats aren't turned on without the matrices");
+
+   // What an SDK asks for, against what the device has
+   Hooks::Vulkan::DeviceCreation creation;
+   VkPhysicalDeviceVulkan12Features wanted12 = {.sType = features12.sType, .shaderInt8 = VK_TRUE};
+   VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT wanted_mutable = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT, .pNext = &wanted12, .mutableDescriptorType = VK_TRUE};
+   VkPhysicalDeviceFeatures2 wanted = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &wanted_mutable};
+   wanted.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+   // The four bytes after an odd number of booleans are never set
+   for (const auto& [structure, size] : {std::pair<void*, size_t>(&wanted12, sizeof(wanted12)), {&wanted_mutable, sizeof(wanted_mutable)}, {&wanted, sizeof(wanted)}})
+      Hooks::Vulkan::GetFeature(structure, size - sizeof(VkBool32)) = VK_TRUE;
+   std::vector<std::string> missing;
+   missing.push_back(Hooks::Vulkan::FindMissingFeature(creation, &wanted));
+   creation.storage_write_without_format = true;
+   missing.push_back(Hooks::Vulkan::FindMissingFeature(creation, &wanted));
+   creation.upscaler_features[size_t(UpscalerFeature::MutableDescriptorType)] = true;
+   missing.push_back(Hooks::Vulkan::FindMissingFeature(creation, &wanted));
+   creation.upscaler_features[size_t(UpscalerFeature::Int8)] = true;
+   missing.push_back(Hooks::Vulkan::FindMissingFeature(creation, &wanted));
+   Check(missing == std::vector<std::string>{"shaderStorageImageWriteWithoutFormat", "mutableDescriptorType", "shaderInt8", ""}, "an SDK's features: those the device lacks are named");
+   wanted.features.shaderFloat64 = VK_TRUE;
+   unknown.pNext = nullptr;
+   Check(!Hooks::Vulkan::FindMissingFeature(creation, &wanted).empty() && !Hooks::Vulkan::FindMissingFeature(creation, &unknown).empty(), "an SDK's features Luma doesn't track: missing");
+   // In the extension's structure, whose booleans are even, shaderInt8 is the last. An odd number has four bytes after it that nobody sets,
+   // also in the structures without a feature that Luma tracks.
+   VkPhysicalDeviceShaderFloat16Int8Features wanted_int8 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, .shaderInt8 = VK_TRUE};
+   Check(Hooks::Vulkan::FindMissingFeature(creation, &wanted_int8).empty() && Hooks::Vulkan::FindMissingFeature({}, &wanted_int8) == "shaderInt8", "an SDK's features: the last of a structure");
+   VkPhysicalDeviceTransformFeedbackFeaturesEXT untracked_even = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
+   VkPhysicalDeviceShaderQuadControlFeaturesKHR untracked_odd = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR, .pNext = &untracked_even};
+   Hooks::Vulkan::GetFeature(static_cast<void*>(&untracked_odd), offsetof(VkPhysicalDeviceShaderQuadControlFeaturesKHR, shaderQuadControl) + sizeof(VkBool32)) = VK_TRUE;
+   Check(Hooks::Vulkan::FindMissingFeature(creation, &untracked_odd).empty(), "an SDK's features: what's after a structure's booleans isn't one");
+   untracked_even.geometryStreams = VK_TRUE;
+   Check(!Hooks::Vulkan::FindMissingFeature(creation, &untracked_odd).empty(), "an SDK's features: the last of a structure Luma doesn't track");
+
+   Hooks::Vulkan::SetRequirementOptions({});
+   Check(!Create(nullptr).changed && Create(&features11).upscaler_features.none(), "none of them for a module without super resolution");
+
+   // Reflex
+   const std::vector<const char*> game_extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+   driver_extensions = {VK_NV_LOW_LATENCY_2_EXTENSION_NAME, VK_KHR_PRESENT_ID_EXTENSION_NAME, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME};
+   Check(!Create(nullptr, game_extensions).changed, "Reflex: nothing for a module that doesn't want it");
+   Hooks::Vulkan::SetRequirementOptions({.low_latency = true});
+   result = Create(nullptr, game_extensions);
+   Check(result.low_latency && result.extensions.size() == 4 && result.chain.size() == 2, "Reflex: its extension and what that depends on");
+   result = Create(&features11, game_extensions);
+   Check(result.low_latency && result.chain.size() == 4 && !features12.timelineSemaphore, "Reflex: in a copy of the game's features");
+   Check(!Create(nullptr).changed, "Reflex: nothing for a device without swapchains");
+   Check(!Create(nullptr, game_extensions, VK_API_VERSION_1_0).changed, "Reflex: nothing on a 1.0 instance");
+   for (const Hooks::Vulkan::UpscalerFeature feature : {UpscalerFeature::TimelineSemaphore, UpscalerFeature::PresentId})
+   {
+      missing_feature = feature;
+      result = Create(nullptr, game_extensions);
+      Check(!result.low_latency && !std::ranges::contains(result.extensions, VK_NV_LOW_LATENCY_2_EXTENSION_NAME), "Reflex: not without a feature it depends on");
+   }
+   missing_feature = UpscalerFeature::Count;
+   driver_extensions.erase(driver_extensions.begin());
+   Check(!Create(nullptr, game_extensions).changed, "Reflex: nothing on another vendor's GPU");
+
+   {
+      const Watchdog watchdog("queues");
+      CheckQueues();
+   }
+   Hooks::Vulkan::SetRequirementOptions({});
+   features11.pNext = features12.pNext = features13.pNext = nullptr;
+   CheckAdditions(&features12);
+
+   std::printf("  %d failures\n", failures);
+   return failures;
+}

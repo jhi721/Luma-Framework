@@ -18,6 +18,7 @@
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
 #include "Log/Log.hpp"
 #include "Notifications/Notifications.hpp"
+#include "Resources/ResourceDatabase.hpp"
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
 #include "Utils/Debug.hpp"
@@ -106,6 +107,12 @@ constexpr bool IsBuilt(Type type)
 #endif
 }
 
+// Those that can run in the game: XeSS-FG has no Vulkan
+bool CanRun(Type type)
+{
+   return IsBuilt(type) && !(type == Type::XeSSFG && Game::Registry::HasSupportedApi({Api::Vulkan}));
+}
+
 // ---- Compatibility rules ----
 
 // The real swapchain may be scRGB: no backend that can't present it runs or may start at the next swapchain creation
@@ -117,7 +124,7 @@ std::optional<Type> GetScRgbBlocker()
    if (!IsSelected())
       return std::nullopt;
    for (const Type type : GetCandidates(GetProvider(), 0))
-      if (IsBuilt(type))
+      if (CanRun(type))
          return type;
    return std::nullopt;
 }
@@ -163,7 +170,7 @@ std::optional<std::string> GetScRgbProviderReason(Provider provider)
    if (Settings::Get(Display::Keys::OUTPUT_MODE) != 2 || GetScRgbBlocker())
       return std::nullopt;
    for (const Type type : GetCandidates(provider, 0))
-      if (IsBuilt(type))
+      if (CanRun(type))
          return std::format("Output Format is scRGB, which {} can't present: pick HDR10 first", GetTypeName(type));
    return std::nullopt;
 }
@@ -189,6 +196,15 @@ constexpr std::array RULES = {
    Settings::Compatibility::Rule{
       .id = "fg.multiplier-6x", .setting = Effects::FG::Keys::FG_MULTIPLIER.key, .option = 4, .check = [] { return GetMultiplierReason(5); }},
    Settings::Compatibility::Rule{.id = "fg.scrgb-output", .setting = Display::Keys::OUTPUT_MODE.key, .option = 2, .check = &GetScRgbOutputReason, .fallback = 1},
+   Settings::Compatibility::Rule{.id = "fg.xess-fg-vulkan",
+      .setting = Effects::FG::Keys::FG_PROVIDER.key,
+      .option = int32_t(Provider::XeSSFG),
+      .check = []() -> std::optional<std::string> {
+         if (Game::Registry::HasSupportedApi({Api::Vulkan}))
+            return "Not available in Vulkan games";
+         return std::nullopt;
+      },
+      .fallback = int32_t(Provider::Off)},
 #if defined(LUMA_USE_FG_BRIDGE) && LUMA_USE_FG_BRIDGE
    Settings::Compatibility::Rule{.id = "fg.xess-fg-32bit",
       .setting = Effects::FG::Keys::FG_PROVIDER.key,
@@ -343,6 +359,17 @@ void Register()
 {
    Settings::Register(SETTINGS, Settings::Kind::Luma);
    Settings::Compatibility::Register(RULES);
+}
+
+void RegisterResources()
+{
+   if (!options.enable || !Game::Registry::HasSupportedApi({Api::Vulkan}))
+      return;
+   Resources::Database::Register({.name_hash = Resources::Database::Fg::COMPOSED_HUDLESS,
+      .name = "fg_composed_hudless",
+      .kind = Resources::Database::Kind::RuntimeTexture,
+      .owner = Resources::Database::Owner::Core,
+      .invalidation = Resources::Database::Invalidation::SwapchainResize | Resources::Database::Invalidation::Idle});
 }
 
 bool IsNeeded()

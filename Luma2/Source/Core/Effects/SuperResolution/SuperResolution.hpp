@@ -7,6 +7,7 @@
 
 struct ID3D11DeviceContext;
 struct ID3D12GraphicsCommandList;
+struct VkCommandBuffer_T;
 
 namespace Luma {
 namespace Effects {
@@ -52,6 +53,8 @@ bool IsActive();
 // replaces the draw (true) when it's active, with the device's camera and resolutions. The state it changes is restored.
 bool Draw(ID3D11DeviceContext* context, const DrawOverrides& overrides = {});
 bool Draw(ID3D12GraphicsCommandList* command_list, const DrawOverrides& overrides = {});
+// On the command buffer of a draw event. The game's render pass is left, as for Draw::Vulkan's passes: false, with a log, where it can't be.
+bool Draw(VkCommandBuffer_T* command_buffer, const DrawOverrides& overrides = {});
 } // namespace SR
 } // namespace Effects
 } // namespace Luma

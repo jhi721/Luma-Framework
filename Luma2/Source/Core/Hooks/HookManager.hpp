@@ -46,6 +46,8 @@ struct Hook
    void** original; // Written before the hook is enabled
    // For detours that only differ by the original they call: a function shared by two is hooked once
    bool interchangeable = false;
+   // An export older versions of the dll lack: not an error then
+   bool optional = false;
 };
 
 struct Counts

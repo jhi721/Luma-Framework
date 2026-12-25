@@ -48,6 +48,7 @@
 #if DEVELOPMENT
 #include "Trace/FrameCapture.hpp"
 #include "Trace/D3D12/D3D12Stats.hpp"
+#include "Trace/Vulkan/VulkanCapture.hpp"
 #endif
 #include "Profile/ThreadNames.hpp"
 #include "Trace/RuntimeStatus.hpp"
@@ -151,7 +152,14 @@ Hooks::D3D11::Functions GetCoreFunctions()
 
 Hooks::Vulkan::Functions GetCoreVulkanFunctions()
 {
-   return Game::Registry::GetRequestedVulkanFunctions();
+   Hooks::Vulkan::Functions functions = Shaders::GetVulkanFunctions();
+   functions |= Resources::Mirrors::GetVulkanFunctions();
+   functions.set(size_t(Hooks::Vulkan::Function::Queue));
+   functions |= Game::Registry::GetRequestedVulkanFunctions();
+#if DEVELOPMENT
+   functions |= Trace::Vulkan::GetCaptureFunctions();
+#endif
+   return functions;
 }
 
 // Install after Init and settings load, when feature declarations and defaults are known.
@@ -250,6 +258,7 @@ void InitializeOnce(bool from_loader)
    Display::Composition::RegisterResources();
    // After Core's cbuffers, whose names a file can't take
    Effects::Bloom::RegisterResources();
+   Effects::FG::RegisterResources();
    Effects::SMAA::RegisterResources();
    Effects::XeGTAO::RegisterResources();
    Effects::Bloom::RegisterShaders();
@@ -263,10 +272,14 @@ void InitializeOnce(bool from_loader)
    UI::Initialize();
    if (!Settings::Storage::Load(settings_path))
       Log::Warning("Core: {} couldn't be read, using default settings", Utils::Strings::ToUtf8(settings_path));
-   // Written on first boot, so every setting can be edited by hand
+   // Written on first boot, so the settings can be edited by hand
    else if (std::error_code error; !std::filesystem::exists(settings_path, error) && !Settings::Storage::Save(settings_path))
       Log::Warning("Core: {} couldn't be created", Utils::Strings::ToUtf8(settings_path));
    Settings::RecordLaunchValues();
+#if DEVELOPMENT
+   Resources::Mirrors::AddDevelopmentFormats();
+   Resources::Chains::AddDevelopmentSeeds();
+#endif
    UI::SaveSettingsTo(settings_path);
    // LumaSettings with what the settings bound to it loaded, for the draws before the first present
    Resources::LumaCBuffers::MarkSettingsDirty();

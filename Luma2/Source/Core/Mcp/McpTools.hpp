@@ -71,6 +71,7 @@ std::string TraceGet(const Request& request);
 std::string ReadResource(const Request& request);
 std::string ReadCbuffer(const Request& request);
 std::string ReadPass(const Request& request);
+std::string DebugDraw(const Request& request);
 
 // ---- Super resolution and frame generation ----
 

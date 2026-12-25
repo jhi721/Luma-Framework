@@ -70,6 +70,8 @@ void SetOptions(const Options& options);
 const Options& GetOptions();
 bool IsNeeded();
 bool IsEnabled();
+// Textures get their size when they're made, on this device: the setting waits for a restart
+void SetFixedAtCreation();
 std::string_view GetModeName(Mode mode);
 Hooks::D3D11::Functions GetD3D11Functions();
 Hooks::D3D12::Functions GetD3D12Functions();
@@ -85,10 +87,14 @@ bool ShouldDeactivateAt(uint32_t shader_hash);
 
 // Returns true if render or output resolution changed since the last check (triggers scaled mirror invalidation)
 bool ConsumeResolutionChange(Device device, Math::uint2 render, Math::uint2 output);
+// Returns true if scaling was active last frame and is now inactive or disabled (triggers suspended rule mirror restore)
+bool ConsumeScalingDeactivated(Device device);
 
 // ---- Pure scaling math helpers ----
 
 bool ShouldScaleTexture(const Upgrade::TextureInfo& desc, const Upgrade::FrameState& state, ScaleContext context);
+// A chain goes on to a texture of the source's format only to scale it. Vulkan's: the D3D mirrors' files have their own, as in Izueh's fork.
+bool CanScaleSameFormat(const Upgrade::TextureInfo& source, const Upgrade::TextureInfo& target);
 Math::uint2 ComputeScaledSize(Math::uint2 original, Math::uint2 render, Math::uint2 output);
 Viewport RescaleViewport(const Viewport& viewport, Math::float2 scale);
 Rect RescaleRect(const Rect& rect, Math::float2 scale);

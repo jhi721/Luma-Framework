@@ -11,6 +11,7 @@
 #include "Resources/ResourceBindings.hpp"
 #include "Resources/ResourceDatabase.hpp"
 #include "Shaders/ShaderDatabase.hpp"
+#include "Shaders/ShaderSpirv.hpp"
 #include "Utils/Debug.hpp"
 #include "Log/Log.hpp"
 
@@ -70,6 +71,51 @@ bool IsLumas(const Container::Binding& binding, const D3D12Rules& rules)
    default: return false;
    }
 }
+
+// The game's pipeline layout and descriptor sets are made for its own shader: anything else read is undefined, or a lost device
+std::string CheckVulkan([[maybe_unused]] uint32_t hash, const CompiledShader& compiled)
+{
+   const std::optional<Spirv::Module> module = Spirv::Reflect(compiled.bytecode);
+   if (!module)
+      return "it isn't SPIR-V\n";
+   std::string errors;
+#if DEVELOPMENT
+   const Database::Shader* original = Database::Find(hash);
+   if (!original || !original->bindings.found)
+      return errors;
+   const std::optional<Spirv::Module> game = Spirv::Reflect(original->bytecode, compiled.stage);
+   if (!game)
+      return compiled.stage ? std::format("it's a {} shader, and the game's module has no entry point of that stage\n", Spirv::GetTarget(*compiled.stage)) : "the game's SPIR-V can't be read\n";
+   const auto is_storage_buffer = [](const Spirv::Module& shader, const Container::Binding& binding) {
+      return std::ranges::any_of(shader.descriptors, [&](const Spirv::Descriptor& descriptor) {
+         return descriptor.kind == Spirv::Descriptor::Kind::StorageBuffer && descriptor.space == binding.space && descriptor.slot == binding.base;
+      });
+   };
+   for (const Container::Binding& binding : module->bindings.bindings)
+   {
+      if (Container::Declares(original->bindings, binding.type, binding.space, binding.base))
+         continue;
+      // A StructuredBuffer reads the game's RWStructuredBuffer: both are the same descriptor
+      if (binding.type == Container::BindingType::ShaderResource && is_storage_buffer(*module, binding) && is_storage_buffer(*game, binding))
+         continue;
+      const Resources::LumaCBuffers::Options& cbuffers = Resources::LumaCBuffers::GetOptions();
+      if (binding.space == Resources::Bindings::VULKAN_SET &&
+         ((binding.type == Container::BindingType::ConstantBuffer && (binding.base == cbuffers.settings_slot || binding.base == cbuffers.data_slot)) ||
+            (binding.type == Container::BindingType::ShaderResource && binding.base - Resources::Bindings::VULKAN_FIRST_TEXTURE < Resources::Bindings::VULKAN_TEXTURES) ||
+            (binding.type == Container::BindingType::Sampler && binding.base - Resources::Bindings::VULKAN_FIRST_SAMPLER < Resources::Bindings::D3D12_STATIC_SAMPLERS)))
+         continue;
+      errors += binding.space == Spirv::PUSH_CONSTANT_SPACE ? std::string("it reads push constants, which the game's shader doesn't\n")
+                                                            : std::format("it declares {}, which the game's shader doesn't\n", Describe(binding));
+   }
+   // DXC numbers the inputs in the order they're declared, whatever their semantic's index
+   for (uint32_t location = 0; location < 32; location++)
+   {
+      if (module->inputs & ~game->inputs & (1u << location))
+         errors += std::format("it reads the input at location {}, which the game's shader doesn't: give it the game's with [[vk::location(N)]]\n", location);
+   }
+#endif
+   return errors;
+}
 } // namespace
 
 Findings CheckD3D12(std::span<const uint8_t> bytecode, const D3D12Rules& rules)
@@ -128,6 +174,16 @@ Findings CheckD3D12(std::span<const uint8_t> bytecode, const D3D12Rules& rules)
 
 std::string CheckVariant(Api api, uint32_t hash, std::string_view source, const CompiledShader& compiled)
 {
+   if (api == Api::Vulkan)
+   {
+      std::string errors = CheckVulkan(hash, compiled);
+      if (!errors.empty())
+      {
+         rejected++;
+         Log::Error("Shaders: 0x{:08X} ({}) can't run in the game's Vulkan pipelines, the game's shader runs:\n{}", hash, source, errors);
+      }
+      return errors;
+   }
    if (api != Api::D3D12)
       return {};
    std::vector<uint32_t> textures;

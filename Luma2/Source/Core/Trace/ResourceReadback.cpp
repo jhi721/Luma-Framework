@@ -16,6 +16,8 @@ constexpr uint32_t MAX_MISSED_FRAMES = 3;
 std::atomic<bool> armed = false;
 std::atomic<uint32_t> calls = 0;
 std::atomic<bool> copied = false;
+// The frame it was armed in is under way: its calls so far weren't counted
+std::atomic<bool> counting = false;
 // Never held with another lock
 std::mutex mutex;
 std::shared_ptr<const Target> target;
@@ -30,12 +32,13 @@ std::expected<std::vector<Result>, std::string> Read(Target requested, std::chro
       std::scoped_lock lock(mutex);
       if (target)
          return std::unexpected("another readback is running");
+      requested.request = ++request;
       target = std::make_shared<const Target>(std::move(requested));
-      request++;
       results.reset();
       missed = 0;
       calls = 0;
       copied = false;
+      counting = false;
       armed = true;
    }
    while (true)
@@ -83,7 +86,7 @@ bool CountCall()
 {
    const std::shared_ptr<const Target> armed_target = GetTarget();
    // Once copied, later calls of the frame don't count: the next frame's instance would be read again otherwise
-   return armed_target && !copied.load(std::memory_order_relaxed) && calls.fetch_add(1, std::memory_order_relaxed) == armed_target->instance;
+   return armed_target && counting && !copied.load(std::memory_order_relaxed) && calls.fetch_add(1, std::memory_order_relaxed) == armed_target->instance;
 }
 
 void MarkCopied()
@@ -91,10 +94,19 @@ void MarkCopied()
    copied = true;
 }
 
-void Finish(std::expected<std::vector<Result>, std::string> finished)
+void Retry(uint64_t copied_request)
 {
    std::scoped_lock lock(mutex);
-   if (target && !results)
+   if (!target || results || request != copied_request)
+      return;
+   missed = 0;
+   copied = false;
+}
+
+void Finish(uint64_t finished_request, std::expected<std::vector<Result>, std::string> finished)
+{
+   std::scoped_lock lock(mutex);
+   if (target && !results && request == finished_request)
       results = std::move(finished);
 }
 
@@ -102,7 +114,9 @@ void CompletePending()
 {
    calls = 0;
    std::scoped_lock lock(mutex);
-   if (!target || results || target->views.front().kind == ViewKind::Swapchain || copied)
+   if (!target || results || target->IsPresent() || copied)
+      return;
+   if (!counting.exchange(true))
       return;
    if (++missed >= MAX_MISSED_FRAMES)
       results = std::unexpected(std::format("the call wasn't reached in {} frames (check \"instance\")", MAX_MISSED_FRAMES));
@@ -123,6 +137,7 @@ std::string_view GetName(ViewKind view)
    case ViewKind::Depth: return "depth";
    case ViewKind::Stencil: return "stencil";
    case ViewKind::ConstantBuffer: return "cb";
+   case ViewKind::Registered: return "registered";
    default: return "swapchain";
    }
 }

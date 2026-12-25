@@ -57,7 +57,7 @@ struct Slot
    std::string name;
    Hooks::Lifetime::D3D12::RetainedObject object;
    TextureDesc desc; // `name` points at `Slot::name`
-   uint64_t bytes = 0;
+   uint64_t last_used = 0; // DeviceState::frame
    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
    D3D12_CPU_DESCRIPTOR_HANDLE rtv = {};
    D3D12_CPU_DESCRIPTOR_HANDLE srv = {};
@@ -80,6 +80,7 @@ struct DeviceState
    std::mutex mutex; // After the database's, before RetainedObject::mutex
    bool released = false;
    std::vector<std::unique_ptr<Slot>> slots; // Never erased: a key keeps its descriptors
+   uint64_t frame = 0; // Of ReleaseIdle
    DescriptorHeaps rtv_heaps = {.type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV};
    DescriptorHeaps srv_uav_heaps = {.type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV};
    DescriptorHeaps dsv_heaps = {.type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV};
@@ -136,8 +137,7 @@ void DropIdleStale(DeviceState& state)
    std::erase_if(state.transients, [](const std::unique_ptr<TransientEntry>& entry) {
       if (!entry->stale || !IsIdle(entry->resource.Get()))
          return false;
-      counters.transient_textures--;
-      counters.transient_bytes -= int64_t(entry->bytes);
+      Internal::CountTransient(-1, entry->bytes);
       return true;
    });
 }
@@ -147,10 +147,8 @@ void Drop(Slot& slot)
 {
    if (!slot.object.current.load(std::memory_order_relaxed))
       return;
-   counters.textures--;
-   counters.bytes -= int64_t(slot.bytes);
+   Internal::RemoveTexture(&slot);
    Hooks::Lifetime::D3D12::Replace(slot.object, nullptr);
-   slot.bytes = 0;
 }
 
 void WriteViews(ID3D12Device* device, DeviceState& state, Slot& slot, ID3D12Resource* resource)
@@ -214,10 +212,7 @@ void ReleaseDeviceObjects(ID3D12Device* device)
    for (const std::unique_ptr<Slot>& slot : state->slots)
       Drop(*slot);
    for (const std::unique_ptr<TransientEntry>& entry : state->transients)
-   {
-      counters.transient_textures--;
-      counters.transient_bytes -= int64_t(entry->bytes);
-   }
+      Internal::CountTransient(-1, entry->bytes);
    state->transients.clear();
    state->rtv_heaps.heaps.clear();
    state->srv_uav_heaps.heaps.clear();
@@ -238,6 +233,7 @@ std::optional<Texture> Acquire(ID3D12Device* device, uint64_t key, const Texture
       slot = state->slots.emplace_back(std::make_unique<Slot>()).get();
       slot->key = key;
    }
+   slot->last_used = state->frame;
    if (slot->object.current.load(std::memory_order_relaxed) && Fits(slot->desc, desc))
       return ToTexture(*slot);
 
@@ -260,11 +256,8 @@ std::optional<Texture> Acquire(ID3D12Device* device, uint64_t key, const Texture
    slot->desc = desc;
    slot->desc.name = slot->name;
    slot->state = initial_state;
-   slot->bytes = GetBytes(device, resource_desc);
    WriteViews(device, *state, *slot, resource.Get());
-   counters.textures++;
-   counters.bytes += int64_t(slot->bytes);
-   counters.created++;
+   Internal::AddTexture(slot, {.name = slot->name, .api = Api::D3D12, .width = desc.width, .height = desc.height, .format = desc.format, .bytes = GetBytes(device, resource_desc)});
    Hooks::Lifetime::D3D12::Replace(slot->object, std::move(resource));
    Texture texture = ToTexture(*slot);
    texture.created = true;
@@ -277,9 +270,10 @@ std::optional<Texture> Find(ID3D12Device* device, uint64_t key)
    if (!state)
       return std::nullopt;
    std::scoped_lock lock(state->mutex);
-   const Slot* slot = FindSlot(*state, key);
+   Slot* slot = FindSlot(*state, key);
    if (!slot || !slot->object.current.load(std::memory_order_relaxed))
       return std::nullopt;
+   slot->last_used = state->frame;
    return ToTexture(*slot);
 }
 
@@ -292,6 +286,7 @@ std::optional<ReferencedTexture> ReferenceWithState(ID3D12GraphicsCommandList* c
    Slot* slot = FindSlot(*state, key);
    if (!slot || !slot->object.object || (expected && slot->object.object.Get() != expected))
       return std::nullopt;
+   slot->last_used = state->frame;
    auto* resource = static_cast<ID3D12Resource*>(Hooks::Lifetime::D3D12::Reference(command_list, slot->object));
    return ReferencedTexture{resource, slot->state};
 }
@@ -336,6 +331,26 @@ void Invalidate(ID3D12Device* device, Database::Invalidation reason)
    for (const std::unique_ptr<TransientEntry>& entry : state->transients)
       entry->stale = true;
    DropIdleStale(*state);
+}
+
+void ReleaseIdle(ID3D12Device* device, uint32_t frames)
+{
+   DeviceState* state = GetDeviceState(device);
+   if (!state)
+      return;
+   std::scoped_lock lock(state->mutex);
+   state->frame++;
+   if (frames == 0)
+      return;
+   for (const std::unique_ptr<Slot>& slot : state->slots)
+   {
+      if (!slot->object.object || !Database::HasInvalidation(slot->desc.invalidation, Database::Invalidation::Idle) || state->frame - slot->last_used < frames)
+         continue;
+      if (IsIdle(static_cast<ID3D12Resource*>(slot->object.object.Get())))
+         Drop(*slot);
+      else
+         slot->last_used = state->frame; // A list that hasn't been reset can run again
+   }
 }
 
 void Transient::Transition(ID3D12GraphicsCommandList* command_list, D3D12_RESOURCE_STATES state)
@@ -404,8 +419,7 @@ Transient AcquireTransient(ID3D12GraphicsCommandList* command_list, const D3D12_
          entry->desc = desc;
          entry->state = state;
          entry->bytes = GetBytes(device.Get(), desc);
-         counters.transient_textures++;
-         counters.transient_bytes += int64_t(entry->bytes);
+         Internal::CountTransient(1, entry->bytes);
          counters.transient_misses++;
       }
       // The list holds it from here: it stays out of the pool until the list has executed and been reset

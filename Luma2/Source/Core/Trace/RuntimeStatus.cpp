@@ -11,6 +11,7 @@
 
 #include "Common/Api.hpp"
 #include "Compatibility/ReShade/ReShade.hpp"
+#include "Draw/Vulkan/VulkanDrawObjects.hpp"
 #include "Effects/LowLatency/LowLatencyModule.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
 #include "Game/GameRegistry.hpp"
@@ -28,6 +29,11 @@
 #include "Resources/ResourceUpgrades.hpp"
 #include "Resources/LumaCBuffers.hpp"
 #include "Resources/SamplerMirrors.hpp"
+#include "Resources/Vulkan/VulkanHeapTail.hpp"
+#include "Resources/Vulkan/VulkanResourceDatabase.hpp"
+#include "Resources/Vulkan/VulkanSamplers.hpp"
+#include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
+#include "Resources/Vulkan/VulkanUpgrades.hpp"
 #include "Shaders/D3D11/D3D11Variants.hpp"
 #include "Shaders/D3D12/D3D12Database.hpp"
 #include "Shaders/D3D12/D3D12PipelineLibrary.hpp"
@@ -35,7 +41,9 @@
 #include "Shaders/D3D12/D3D12Variants.hpp"
 #include "Shaders/ShaderInvariants.hpp"
 #include "Hooks/HookManager.hpp"
+#include "Hooks/User32/User32DisplayHooks.hpp"
 #include "Trace/Performance.hpp"
+#include "Trace/Vulkan/VulkanMemoryStats.hpp"
 #include "Hooks/DeviceProxy.hpp"
 #include "Hooks/ThirdPartyModules.hpp"
 #include "Shaders/ShaderDatabase.hpp"
@@ -45,11 +53,17 @@
 #include "Shaders/ShadersModule.hpp"
 #include "Compatibility/CompatibilityModule.hpp"
 #include "Display/DXGI/DXGISwapchain.hpp"
+#include "Display/Swapchain.hpp"
+#include "Display/Vulkan/VulkanMirror.hpp"
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
 #include "Shaders/ShaderVariants.hpp"
+#include "Shaders/Vulkan/VulkanVariants.hpp"
 #include "System/Paths.hpp"
+#include "System/Vulkan/VulkanAdapter.hpp"
 #include "System/Modules.hpp"
+#include "Utils/Format.hpp"
 #include "Utils/Strings.hpp"
+#include "Utils/Vulkan/VulkanFormat.hpp"
 #include "Validation/Validation.hpp"
 
 namespace Luma {
@@ -75,6 +89,18 @@ std::vector<RegisteredPropertyProvider> property_providers;
 bool HasD3D12Device()
 {
    return std::ranges::any_of(Shaders::GetStores(), [](const std::shared_ptr<Shaders::Store>& store) { return store->api == Api::D3D12; });
+}
+
+// DXGI's names for the ones it has too
+std::string GetColorSpaceName(VkColorSpaceKHR color_space)
+{
+   switch (color_space)
+   {
+   case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: return std::string(Display::Swapchain::DXGI::GetName(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709));
+   case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT: return std::string(Display::Swapchain::DXGI::GetName(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709));
+   case VK_COLOR_SPACE_HDR10_ST2084_EXT: return std::string(Display::Swapchain::DXGI::GetName(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020));
+   default: return std::format("VkColorSpaceKHR {}", uint32_t(color_space));
+   }
 }
 } // namespace
 
@@ -147,6 +173,7 @@ FgInfo GetFrameGenerationInfo()
       .deferred_to_native_fg = info.deferred_to_native_fg,
       .using_d3d12_proxy = info.using_d3d12_proxy,
       .active_type = info.active_provider ? std::string(Effects::FG::GetTypeName(*info.active_provider)) : "None",
+      .unavailable_reason = info.unavailable_reason,
       .version = info.capabilities.version,
       .active_low_latency = info.active_low_latency ? std::string(Effects::FG::GetLowLatencyName(*info.active_low_latency)) : "None",
       .generating = info.generating,
@@ -246,7 +273,7 @@ Status GetStatus(bool overlay_open)
    status.resources = {
       .upgrades = Resources::Mirrors::IsNeeded(),
       .samplers = Resources::Samplers::IsNeeded(),
-      .method = Resources::Upgrade::GetRules().method == Resources::Upgrade::Method::InPlace ? "InPlace" : "Mirror",
+      .method = Resources::Mirrors::UsesInPlace() ? "InPlace" : "Mirror",
       .mirrors = mirrors.mirrors,
       .mirror_mb = mirrors.bytes >> 20,
       .views = mirrors.views,
@@ -274,6 +301,7 @@ Status GetStatus(bool overlay_open)
          .clear_rect_rescales = scaling.clear_rect_rescales,
          .scaled_blits = scaling.scaled_blits,
          .cross_thread_overlaps = scaling.cross_thread_overlaps,
+         .waiting = Resources::Upgrade::Vulkan::GetStats().waiting_images,
       },
    };
    const Effects::SR::RuntimeInfo sr_info = Effects::SR::GetRuntimeInfo();
@@ -318,9 +346,34 @@ Status GetStatus(bool overlay_open)
       .mirrored_resources = mw.mirrored_resources,
       .hdr_overrides = mw.hdr_overrides,
    };
-   if (const Display::Swapchain::DXGI::Status output = Display::Swapchain::DXGI::GetStatus(); output.known)
+   if (const std::optional<Display::Swapchain::Vulkan::Status> presented = Display::Swapchain::Vulkan::GetStatus())
    {
-      const CB::LumaGlobalSettings& settings = Resources::LumaCBuffers::cb_luma_global_settings;
+      const Display::Swapchain::Vulkan::SwapchainInfo& real = presented->swapchain;
+      status.output = OutputInfo{
+         .mode = std::string(Display::Swapchain::GetName(presented->mirror ? Display::Swapchain::Mode::Mirror : Display::Swapchain::Mode::Native)),
+         .output_mode = std::string(Display::Swapchain::GetName(presented->output)),
+         .color_space = GetColorSpaceName(real.color_space),
+         .game_color_space = GetColorSpaceName(presented->game_color_space),
+         .game_format = uint32_t(Utils::Format::Vulkan::ToDXGI(presented->game_format)),
+         .real_format = uint32_t(Utils::Format::Vulkan::ToDXGI(real.format)),
+         .game_width = presented->game_size.width,
+         .game_height = presented->game_size.height,
+         .real_width = real.width,
+         .real_height = real.height,
+         .game_buffers = real.image_count, // The mirror has as many
+         .real_buffers = real.image_count,
+         .tearing = real.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR || real.present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR, // As created
+         .borderless = Display::Swapchain::IsBorderless(),
+         .game_fullscreen = real.exclusive_replaced || Hooks::DisplaySettings::User32::IsModeKept(),
+         .composed = presented->composed,
+         .hdr_supported = presented->display.hdr_supported,
+         .hdr_enabled = presented->display.hdr_enabled,
+         .peak_nits = presented->display.peak_nits,
+         .sdr_white_nits = presented->display.sdr_white_nits,
+      };
+   }
+   else if (const Display::Swapchain::DXGI::Status output = Display::Swapchain::DXGI::GetStatus(); output.known)
+   {
       status.output = OutputInfo{
          .mode = output.mode,
          .output_mode = output.output_mode,
@@ -344,12 +397,16 @@ Status GetStatus(bool overlay_open)
          .hdr_enabled = output.hdr_enabled,
          .peak_nits = output.peak_nits,
          .sdr_white_nits = output.sdr_white_nits,
-         // Written on the presenting thread: a torn read only mixes two frames' values
-         .display_mode = settings.DisplayMode,
-         .peak_white_nits = settings.PeakWhiteNits,
-         .game_paper_white_nits = settings.GamePaperWhiteNits,
-         .ui_paper_white_nits = settings.UIPaperWhiteNits,
       };
+   }
+   if (status.output)
+   {
+      // Written on the presenting thread: a torn read only mixes two frames' values
+      const CB::LumaGlobalSettings& settings = Resources::LumaCBuffers::cb_luma_global_settings;
+      status.output->display_mode = settings.DisplayMode;
+      status.output->peak_white_nits = settings.PeakWhiteNits;
+      status.output->game_paper_white_nits = settings.GamePaperWhiteNits;
+      status.output->ui_paper_white_nits = settings.UIPaperWhiteNits;
    }
    const System::Jobs::Status jobs = System::Jobs::GetStatus();
    status.shaders.job = jobs.name;
@@ -421,8 +478,69 @@ Status GetStatus(bool overlay_open)
       d3d12.game_register_spaces.assign(spaces.begin(), spaces.end());
 #endif
    }
+   for (const std::shared_ptr<Hooks::Vulkan::DeviceDispatch>& device : Hooks::Vulkan::GetDevices())
+   {
+      VulkanInfo& vulkan = status.vulkan ? *status.vulkan : status.vulkan.emplace();
+      if (const std::optional<System::DXGI::VideoMemoryInfo> memory = System::Vulkan::QueryVideoMemory(device->device))
+         vulkan.video_memory = {memory->dedicated_mb, memory->budget_mb, memory->current_usage_mb};
+      for (const Resources::Database::Vulkan::ManagedTexture& texture : Resources::Database::Vulkan::GetTextures(*device))
+      {
+         const VkExtent3D& extent = texture.image.extent;
+         vulkan.luma_textures.push_back({std::string(texture.name), std::string(Utils::Format::GetName(Utils::Format::Vulkan::ToDXGI(texture.image.format))),
+            {extent.width, extent.height, extent.depth}, texture.image.range.levelCount, texture.bytes >> 10, texture.tagged, texture.reference, texture.loaded});
+      }
+      vulkan.luma_pipelines += Draw::Vulkan::GetPipelineCount(*device);
+      const Shaders::Variants::Vulkan::Stats variants = Shaders::Variants::Vulkan::GetStats(*device);
+      vulkan.variant_pipelines.tracked += variants.pipelines;
+      vulkan.variant_pipelines.ready += variants.ready;
+      vulkan.variant_pipelines.pending += variants.pending;
+      vulkan.variant_pipelines.failed += variants.failed;
+      vulkan.format_variants += variants.format_variants;
+      const Resources::Samplers::Vulkan::Stats samplers = Resources::Samplers::Vulkan::GetStats(*device);
+      vulkan.upgraded_samplers += samplers.samplers;
+      vulkan.replaced_sets += samplers.sets;
+   }
+   if (status.vulkan)
+   {
+#if DEVELOPMENT
+      const Stats::Vulkan::MemoryStats memory = Stats::Vulkan::GetMemoryStats();
+      GameMemoryInfo& game_memory = status.vulkan->game_memory.emplace();
+      for (size_t i = 0; i < memory.calls.size(); i++)
+      {
+         const Stats::Vulkan::MemoryCallStats& call = memory.calls[i];
+         game_memory.calls[std::string(Stats::Vulkan::MEMORY_CALL_NAMES[i])] = {call.count, call.last_second, call.ms, call.worst_ms};
+      }
+      game_memory.frames = memory.frames;
+      game_memory.slow_frames = memory.slow_frames;
+      game_memory.worst_frame_ms = memory.worst_frame_ms;
+      game_memory.allocated_mb = memory.allocated_bytes >> 20;
+      game_memory.largest_allocation_kb = memory.largest_allocation >> 10;
+      game_memory.reusable_allocations = memory.reusable;
+      game_memory.reusable_ms = memory.reusable_ms;
+#endif
+      const Resources::HeapTail::Vulkan::Stats tails = Resources::HeapTail::Vulkan::GetStats();
+      status.vulkan->heap_tails = tails.heaps;
+      status.vulkan->heaps_without_tail = tails.without_tail;
+      status.vulkan->heap_tail_blocks = tails.blocks;
+      status.vulkan->heap_tail_refusals = tails.refusals;
+      status.vulkan->heap_tail_error = tails.error;
+   }
    status.unimplemented.stream_output_variants = Shaders::Variants::D3D11::GetStreamOutputVariants();
    status.unimplemented.resolves_between_formats = Resources::Mirrors::D3D11::GetUnhandledResolves();
+   if (Game::Registry::HasSupportedApi({Api::Vulkan}))
+   {
+      const Resources::Upgrade::Vulkan::Stats upgrades = Resources::Upgrade::Vulkan::GetStats();
+      status.resources.vulkan = {upgrades.images, upgrades.refused_images, upgrades.passes, upgrades.converted_copies, upgrades.unhandled_copies, upgrades.skipped_secondaries, upgrades.stale_secondaries,
+         upgrades.patched_shaders, upgrades.shader_outputs};
+      const Resources::Upgrade::Vulkan::Live::Stats live = Resources::Upgrade::Vulkan::Live::GetStats();
+      status.resources.vulkan->live = {live.switched, live.bytes >> 20, live.behind, live.switches, live.copies};
+      const auto get_name = [](VkFormat format) { return std::string(Utils::Format::GetName(Utils::Format::Vulkan::ToDXGI(format))); };
+      for (const Resources::Upgrade::Vulkan::Live::Info& image : Resources::Upgrade::Vulkan::Live::GetInfos())
+      {
+         status.resources.vulkan->live.images.push_back({image.game, image.current, get_name(image.game_format), get_name(image.format), {image.game_size.width, image.game_size.height},
+            {image.size.width, image.size.height}, image.reason});
+      }
+   }
    {
       const Resources::Pool::Stats pool = Resources::Pool::GetStats();
       status.resource_pool = {pool.enabled, pool.active, pool.upload_hits, pool.upload_misses, pool.readback_hits, pool.readback_misses,
@@ -433,6 +551,9 @@ Status GetStatus(bool overlay_open)
       const Resources::Allocator::Stats allocator = Resources::Allocator::GetStats();
       status.resource_allocator = {allocator.textures, allocator.bytes >> 20, allocator.transient_textures, allocator.transient_bytes >> 20, allocator.created,
          allocator.transient_hits, allocator.transient_misses};
+      for (const Resources::Allocator::TextureInfo& texture : Resources::Allocator::GetTextures())
+         status.resource_allocator.list.push_back({texture.name, std::string(GetName(texture.api)), std::string(Utils::Format::GetName(texture.format)),
+            {texture.width, texture.height, texture.depth}, texture.bytes >> 10});
    }
 
    const Validation::Counts validation = Validation::GetCounts();

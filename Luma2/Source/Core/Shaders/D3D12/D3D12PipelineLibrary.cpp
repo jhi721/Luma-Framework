@@ -10,6 +10,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <span>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
 
@@ -17,6 +18,7 @@
 #include "System/JobQueue.hpp"
 #include "System/Paths.hpp"
 #include "Log/Log.hpp"
+#include "Utils/Files.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -83,23 +85,9 @@ void LoadFormats()
 
 int64_t Now();
 
-void WriteAtomically(const std::filesystem::path& path, std::span<const char> bytes)
+void Write(const std::filesystem::path& path, std::span<const char> bytes)
 {
-   std::error_code error;
-   std::filesystem::create_directories(path.parent_path(), error);
-   std::filesystem::path temporary = path;
-   temporary += L".tmp";
-   {
-      std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-      file.write(bytes.data(), std::streamsize(bytes.size()));
-      if (!file)
-      {
-         Log::Error("D3D12: {} couldn't be written", path.filename().string());
-         return;
-      }
-   }
-   std::filesystem::rename(temporary, path, error);
-   if (error)
+   if (const std::error_code error = Utils::Files::WriteAtomically(path, bytes))
       Log::Error("D3D12: {} couldn't be written ({})", path.filename().string(), error.message());
 }
 
@@ -252,7 +240,7 @@ void Save()
                formats.insert(formats.end(), bytes, bytes + sizeof(record));
             }
          }
-         WriteAtomically(GetFormatsPath(), formats);
+         Write(GetFormatsPath(), formats);
          std::vector<char> bytes;
          {
             // Serialize can't run beside a store
@@ -267,7 +255,7 @@ void Save()
                return;
             }
          }
-         WriteAtomically(GetPath(), bytes);
+         Write(GetPath(), bytes);
       },
       [] {
          saving = false;

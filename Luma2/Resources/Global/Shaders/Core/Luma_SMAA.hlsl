@@ -28,6 +28,9 @@
 #elif BLEND_PASS
 #define tex0 smaa_source
 #define tex1 smaa_weights
+#if SMAA_REPROJECTION
+#define tex2 smaa_velocity
+#endif
 #else
 #define tex0 smaa_edge_source
 #define tex1 smaa_predication

@@ -41,7 +41,7 @@ void AttachInPlaceBuffer(IDXGISwapChain* swapchain, DXGI_FORMAT game_format);
 // a Mirror buffer then gets the game's image copied, or black.
 bool Compose(IDXGISwapChain* swapchain, ID3D11Device* device, ID3D11Texture2D* game_buffer, Composition& composition, const Display::Composition::Pass& pass);
 // Frame generation's hudless image: Resources::Database's "fg_hudless" (drawn by the game mod like the game's image, without its UI, in
-// its encoding and size) composed like it with `pass` (MakeHudlessPass) into a texture of the real buffer's format and size, which FG
+// its encoding and size) composed like it with the same `pass` into a texture of the real buffer's format and size, which FG
 // interpolates. Null when there's none this frame, it isn't the game's image's size, or composition's shaders aren't ready.
 ID3D11Texture2D* ComposeHudless(IDXGISwapChain* swapchain, ID3D11Device* device, UINT game_width, UINT game_height, Composition& composition,
    const Display::Composition::Pass& pass);

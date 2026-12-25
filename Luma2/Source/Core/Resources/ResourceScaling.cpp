@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cfloat>
 #include <cmath>
+#include <format>
 #include <mutex>
 
 #include <Windows.h>
@@ -17,6 +18,7 @@
 #include "Resources/ResourceChains.hpp"
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "Utils/Debug.hpp"
 
 namespace Luma {
@@ -25,6 +27,7 @@ namespace Scaling {
 namespace {
 Options options;
 std::atomic<bool> enabled = true;
+std::atomic<bool> fixed_at_creation = false;
 std::atomic<uint32_t> scaled_mirrors = 0;
 std::atomic<int32_t> pool_size = 0;
 std::atomic<uint32_t> invalidations = 0;
@@ -44,7 +47,8 @@ const std::array SETTINGS = {
       .section = Settings::Section::Resources,
       .visibility = Settings::Visibility::Development,
       .default_value = true,
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12}) && IsNeeded(); },
+      .requires_restart = [](const Settings::Setting& setting) { return fixed_at_creation.load(std::memory_order_relaxed) && Settings::ChangedSinceLaunch(setting); },
+      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan}) && IsNeeded(); },
    },
 };
 
@@ -56,6 +60,8 @@ struct DeviceState
    Math::uint2 target_resolution = {};
    Math::uint2 last_render = {};
    Math::uint2 last_output = {};
+   bool used_this_frame = false;
+   bool used_last_frame = false;
 };
 
 DeviceTable<DeviceState> device_states;
@@ -100,6 +106,11 @@ bool IsEnabled()
    return Settings::IsEnabled() && enabled.load(std::memory_order_relaxed);
 }
 
+void SetFixedAtCreation()
+{
+   fixed_at_creation.store(true, std::memory_order_relaxed);
+}
+
 std::string_view GetModeName(Mode mode)
 {
    switch (mode)
@@ -141,6 +152,8 @@ void Begin(Device device)
       const uint32_t thread_id = GetCurrentThreadId();
       state->active_thread_id.store(thread_id, std::memory_order_release);
       last_active_thread.store(thread_id, std::memory_order_relaxed);
+      std::scoped_lock lock(state->mutex);
+      state->used_this_frame = true;
    }
 }
 
@@ -213,14 +226,26 @@ Math::uint2 GetTargetResolution(Device device)
    return data ? data->GetResolutions().output : Devices::DefaultResolutions().output;
 }
 
+namespace {
+bool Contains(const std::vector<uint32_t>& hashes, uint32_t shader_hash)
+{
+   if (hashes.empty())
+      return false;
+   if (std::ranges::contains(hashes, shader_hash))
+      return true;
+   const uint32_t key_hash = Shaders::DxvkBindings::GetKeyHash(shader_hash);
+   return key_hash != 0 && std::ranges::contains(hashes, key_hash);
+}
+} // namespace
+
 bool ShouldActivateAfter(uint32_t shader_hash)
 {
-   return std::ranges::find(options.activate_after_hashes, shader_hash) != options.activate_after_hashes.end();
+   return Contains(options.activate_after_hashes, shader_hash);
 }
 
 bool ShouldDeactivateAt(uint32_t shader_hash)
 {
-   return std::ranges::find(options.deactivate_at_hashes, shader_hash) != options.deactivate_at_hashes.end();
+   return Contains(options.deactivate_at_hashes, shader_hash);
 }
 
 bool ConsumeResolutionChange(Device device, Math::uint2 render, Math::uint2 output)
@@ -234,6 +259,19 @@ bool ConsumeResolutionChange(Device device, Math::uint2 render, Math::uint2 outp
    state->last_render = render;
    state->last_output = output;
    return changed;
+}
+
+bool ConsumeScalingDeactivated(Device device)
+{
+   DeviceState* state = FindDeviceState(device);
+   if (!state)
+      return false;
+   std::scoped_lock lock(state->mutex);
+   const bool enabled_now = IsEnabled();
+   const bool deactivated = state->used_last_frame && (!state->used_this_frame || !enabled_now);
+   state->used_last_frame = state->used_this_frame && enabled_now;
+   state->used_this_frame = false;
+   return deactivated;
 }
 
 bool ShouldScaleTexture(const Upgrade::TextureInfo& desc, const Upgrade::FrameState& state, ScaleContext context)
@@ -268,6 +306,11 @@ Math::uint2 ComputeScaledSize(Math::uint2 original, Math::uint2 render, Math::ui
    const uint32_t width = std::clamp(uint32_t(std::lround(double(original.x) * double(output.x) / double(render.x))), 1u, output.x);
    const uint32_t height = std::clamp(uint32_t(std::lround(double(original.y) * double(output.y) / double(render.y))), 1u, output.y);
    return {width, height};
+}
+
+bool CanScaleSameFormat(const Upgrade::TextureInfo& source, const Upgrade::TextureInfo& target)
+{
+   return target.format == source.format && target.gpu_only && target.depth_or_layers == 1 && !target.cube && target.samples == 1 && !target.depth_stencil;
 }
 
 Viewport RescaleViewport(const Viewport& viewport, Math::float2 scale)

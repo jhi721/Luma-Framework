@@ -1,0 +1,611 @@
+// A small Vulkan 1.0 "game" with a TAA for Luma's super resolution. Its scene moves by known motion vectors under a known jitter, and its TAA
+// only scales the scene up. The test's module (Main.cpp) gives that draw to an upscaler: the output is compared with the scene drawn at the
+// output's size with 64 samples, and must be nearer to it than the game's own. What the game draws after it in the same pass proves that its
+// state came back.
+// Usage: VulkanSrTest.exe nvidia|amd <the provider it must get, or None> <the module's vulkan-1.dll> [validate]. Presents the last step until
+// its stdin closes.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <format>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <Windows.h>
+
+#include "../VulkanCaptureTest/VulkanApp.hpp"
+#include "Frames.hpp"
+#include "Steps.hpp"
+
+namespace {
+constexpr VkFormat SRGB_FORMAT = VK_FORMAT_R8G8B8A8_SRGB;
+constexpr VkFormat COLOR_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT, MOTION_FORMAT = VK_FORMAT_R16G16_SFLOAT, DEPTH_FORMAT = VK_FORMAT_D32_SFLOAT_S8_UINT;
+constexpr uint32_t FRAMES_IN_FLIGHT = 2;
+constexpr int PRESENT_EVERY = 8; // The display's rate would be most of the test's time
+constexpr float SRGB_BRIGHTNESS = 1.f / 16.f; // The scene fits
+constexpr double SRGB_ERROR = 0.004; // What its 8 bits add
+constexpr double OWN_ERROR = 0.0589, OWN_ERROR_RANGE = 0.004; // Of the game's own upscaling from 640x360 to 1280x720, and where the other steps' scenes are. The upscalers' stay below.
+constexpr double MIN_OWN_ERROR = 0.03; // Of other sizes
+
+struct Push
+{
+   float size[2];
+   float jitter[2];
+   float time;
+   float cut;
+   float brightness;
+   float unused;
+   std::array<float, 4> marker;
+};
+
+VkBool32 VKAPI_CALL OnSrMessage(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* data, void*)
+{
+   // NGX makes its images in the wrong layout, once
+   if (data->pMessageIdName && strcmp(data->pMessageIdName, "VUID-VkImageMemoryBarrier-oldLayout-01197") == 0 && strstr(data->pMessage, "[nv.ngx.dlss."))
+      return VK_FALSE;
+   ReportValidationError(*data, data->pMessage);
+   return VK_FALSE;
+}
+
+struct Image
+{
+   VkImage image = VK_NULL_HANDLE;
+   VkImageView view = VK_NULL_HANDLE;
+};
+
+// `families`: of the queues that use it, for more than one
+Image CreateImage(Size size, VkFormat format, VkImageUsageFlags usage, std::span<const uint32_t> families = {})
+{
+   const VkImageAspectFlags aspects = format == DEPTH_FORMAT ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+   VkImageCreateInfo info = GetImageInfo(size.width, size.height, format, usage | VK_IMAGE_USAGE_SAMPLED_BIT);
+   if (!families.empty())
+   {
+      info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+      info.queueFamilyIndexCount = uint32_t(families.size());
+      info.pQueueFamilyIndices = families.data();
+   }
+   const VkImage image = CreateBoundImage(info);
+   return {.image = image, .view = CreateView(image, format, aspects)};
+}
+
+// Which shaders can write as UNORM, and the game draws to as sRGB
+Image CreateSrgbTarget(Size size)
+{
+   VkImageCreateInfo info = GetImageInfo(size.width, size.height, VK_FORMAT_R8G8B8A8_UNORM,
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+   info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+   const VkImage image = CreateBoundImage(info);
+   constexpr VkImageViewUsageCreateInfo USAGE = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+   const VkImageViewCreateInfo view = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &USAGE, .image = image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = SRGB_FORMAT, .subresourceRange = COLOR_RANGE};
+   return {.image = image, .view = CREATE(ImageView, view)};
+}
+
+VkRenderPass CreateRenderPass(const std::vector<VkFormat>& formats, bool depth)
+{
+   std::vector<VkAttachmentDescription> attachments;
+   std::vector<VkAttachmentReference> references;
+   for (const VkFormat format : formats)
+   {
+      references.push_back({uint32_t(attachments.size()), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
+      attachments.push_back({.format = format,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+   }
+   const VkAttachmentReference depth_reference = {uint32_t(attachments.size()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+   if (depth)
+      attachments.push_back({.format = DEPTH_FORMAT,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL});
+   const VkSubpassDescription subpass = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+      .colorAttachmentCount = uint32_t(references.size()),
+      .pColorAttachments = references.data(),
+      .pDepthStencilAttachment = depth ? &depth_reference : nullptr};
+   constexpr VkPipelineStageFlags OUTPUT = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+   constexpr VkAccessFlags WRITE = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+   constexpr VkAccessFlags READ = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+   const VkSubpassDependency dependencies[] = {{VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, OUTPUT, VK_ACCESS_MEMORY_WRITE_BIT, READ | WRITE, 0},
+      {0, VK_SUBPASS_EXTERNAL, OUTPUT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, WRITE, VK_ACCESS_MEMORY_READ_BIT, 0}};
+   const VkRenderPassCreateInfo info = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+      .attachmentCount = uint32_t(attachments.size()),
+      .pAttachments = attachments.data(),
+      .subpassCount = 1,
+      .pSubpasses = &subpass,
+      .dependencyCount = 2,
+      .pDependencies = dependencies};
+   return CREATE(RenderPass, info);
+}
+
+VkPipeline CreatePipeline(VkPipelineLayout layout, VkRenderPass pass, uint32_t colors, bool depth, const char* pixel)
+{
+   static const VkShaderModule vertex = LoadShader("FullscreenVS");
+   GraphicsPipelineState state(layout, pass, GetStage(VK_SHADER_STAGE_VERTEX_BIT, vertex, "FullscreenVS"), GetStage(VK_SHADER_STAGE_FRAGMENT_BIT, LoadShader(pixel), pixel));
+   state.depth_stencil.depthTestEnable = state.depth_stencil.depthWriteEnable = depth;
+   state.depth_stencil.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+   state.blend.attachmentCount = colors;
+   return state.Create();
+}
+
+void ReadBack(VkCommandBuffer commands, const Image& image, Size size, const Buffer& buffer)
+{
+   Transition(commands, image.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+   CopyToBuffer(commands, image.image, size.width, size.height, buffer);
+}
+
+// The sRGB image that was read back, as the others are
+void Decode(const Buffer& image, Size size)
+{
+   const auto* codes = reinterpret_cast<const uint8_t*>(image.data);
+   auto* halves = reinterpret_cast<uint16_t*>(image.data);
+   std::array<uint16_t, 256> decoded;
+   for (size_t code = 0; code < decoded.size(); code++)
+   {
+      const float value = float(code) / 255.f;
+      decoded[code] = XMConvertFloatToHalf(value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f));
+   }
+   // From the end: the halves are twice as large, in the same memory
+   for (size_t i = size_t(size.width) * size.height * 4; i-- > 0;)
+      halves[i] = i % 4 == 3 ? XMConvertFloatToHalf(float(codes[i]) / 255.f) : decoded[codes[i]];
+}
+
+// As the eye would see their differences: x / (1 + x)
+std::vector<float> Compress(const Buffer& image, Size size, float brightness = 1.f)
+{
+   const auto* halves = reinterpret_cast<const uint16_t*>(image.data);
+   std::vector<float> values(size_t(size.width) * size.height * 4);
+   for (size_t i = 0; i < values.size(); i++)
+   {
+      const float value = XMConvertHalfToFloat(halves[i]) / (i % 4 == 3 ? 1.f : brightness);
+      values[i] = value / (1.f + value);
+   }
+   return values;
+}
+
+// How many texels outside `size` aren't as the game's pass cleared them
+size_t CountOutside(const Buffer& image, Size size, Size whole)
+{
+   const auto* texels = reinterpret_cast<const uint64_t*>(image.data);
+   size_t count = 0;
+   for (uint32_t y = 0; y < whole.height; y++)
+   {
+      for (uint32_t x = 0; x < whole.width; x++)
+         count += (x >= size.width || y >= size.height) && texels[size_t(y) * whole.width + x] != 0;
+   }
+   return count;
+}
+
+// The mean difference, of the first's mean
+double GetDifference(const std::vector<float>& first, const std::vector<float>& second)
+{
+   double difference = 0., sum = 0.;
+   for (size_t i = 0; i < first.size(); i++)
+   {
+      difference += std::abs(first[i] - second[i]);
+      sum += first[i];
+   }
+   return difference / sum;
+}
+
+// The game's images at a render and an output size
+struct Targets
+{
+   Size render, output;
+   Size whole; // Of the image the output is in
+   Image color, motion, depth, resolved, reference;
+   VkRenderPass pass = VK_NULL_HANDLE; // Of the TAA, null when it's a dispatch
+   VkPipeline taa_pipeline = VK_NULL_HANDLE, marker_pipeline = VK_NULL_HANDLE;
+   VkFramebuffer scene = VK_NULL_HANDLE, taa = VK_NULL_HANDLE, truth = VK_NULL_HANDLE;
+   VkDescriptorSet set = VK_NULL_HANDLE;
+};
+
+struct Frame
+{
+   VkCommandBuffer commands = VK_NULL_HANDLE;
+   VkFence fence = VK_NULL_HANDLE;
+   VkSemaphore acquired = VK_NULL_HANDLE;
+   // Of a TAA on the compute queue, and what follows it
+   VkCommandBuffer compute = VK_NULL_HANDLE, after = VK_NULL_HANDLE;
+   VkSemaphore drawn = VK_NULL_HANDLE, computed = VK_NULL_HANDLE;
+};
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+   if (argc < 4)
+      Fail("usage: nvidia|amd <provider> <the module's vulkan-1.dll> [validate]", argc);
+   const std::string provider = argv[2];
+   const bool upscales = provider != "None";
+   const bool validate = argc > 4 && strcmp(argv[4], "validate") == 0;
+   const HMODULE luma = LoadLibraryA(argv[3]);
+   if (!luma)
+      Fail("the module's vulkan-1.dll", GetLastError());
+   const auto is_ready = reinterpret_cast<bool (*)()>(GetProcAddress(luma, "LumaSrTestReady"));
+   const auto set_step = reinterpret_cast<void (*)(int, int)>(GetProcAddress(luma, "LumaSrTestStep"));
+   const auto set_frame = reinterpret_cast<void (*)(float, float, bool, uint32_t, uint32_t)>(GetProcAddress(luma, "LumaSrTestFrame"));
+   const auto get_errors = reinterpret_cast<const char* (*)(const char*)>(GetProcAddress(luma, "LumaSrTestErrors"));
+   const auto get_provider = reinterpret_cast<const char* (*)()>(GetProcAddress(luma, "LumaSrTestProvider"));
+   const auto get_status = reinterpret_cast<const char* (*)()>(GetProcAddress(luma, "LumaSrTestStatus"));
+   if (!is_ready || !set_step || !set_frame || !get_errors || !get_provider || !get_status)
+      Fail("the module isn't this test's", 0);
+
+   CreateInstance("Luma SR test", VK_API_VERSION_1_0, validate ? &OnSrMessage : nullptr);
+   FindGpu(argv[1]);
+   const uint32_t family = FindGraphicsFamily();
+   WindowSwapchain swapchain = {.window = CreateAppWindow(L"Luma Vulkan SR test", 160, 90)};
+   SetWindowPos(swapchain.window, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+   swapchain.surface = CreateSurface(swapchain.window, family);
+   const std::array families = {family, FindComputeFamily()};
+   const VkDeviceQueueCreateInfo queue_infos[] = {GetQueueInfo(families[0]), GetQueueInfo(families[1])};
+   constexpr const char* EXTENSIONS[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_MAINTENANCE_2_EXTENSION_NAME};
+   // What Luma TAA needs, of a game whose device Luma leaves alone
+   const VkBool32 has_storage = HasVariable("LUMA_TEST_GAME_DEVICE");
+   const VkPhysicalDeviceFeatures features = {.shaderStorageImageReadWithoutFormat = has_storage, .shaderStorageImageWriteWithoutFormat = has_storage};
+   CreateDevice({.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .queueCreateInfoCount = uint32_t(std::size(queue_infos)),
+      .pQueueCreateInfos = queue_infos,
+      .enabledExtensionCount = uint32_t(std::size(EXTENSIONS)),
+      .ppEnabledExtensionNames = EXTENSIONS,
+      .pEnabledFeatures = &features});
+   const VkQueue queue = GetQueue(family), compute_queue = GetQueue(families[1]);
+
+   const VkCommandPool pool = CreateCommandPool(family), compute_pool = CreateCommandPool(families[1]);
+   std::array<Frame, FRAMES_IN_FLIGHT> frames;
+   for (Frame& frame : frames)
+      frame = {.commands = AllocateCommands(pool), .fence = CreateFence(VK_FENCE_CREATE_SIGNALED_BIT), .acquired = CreateSemaphoreObject(), .compute = AllocateCommands(compute_pool), .after = AllocateCommands(pool), .drawn = CreateSemaphoreObject(), .computed = CreateSemaphoreObject()};
+
+   // One layout for every draw: the game sets its state once per pass
+   constexpr VkSamplerCreateInfo SAMPLER_INFO = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_LINEAR,
+      .minFilter = VK_FILTER_LINEAR,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+   const VkSampler sampler = CREATE(Sampler, SAMPLER_INFO);
+   constexpr VkShaderStageFlags STAGES = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+   constexpr VkDescriptorSetLayoutBinding BINDINGS[] = {
+      {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, STAGES}, {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, STAGES}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
+   const VkDescriptorSetLayout set_layout = CreateSetLayout(BINDINGS);
+   const VkPipelineLayout layout = CreatePipelineLayout({&set_layout, 1}, {STAGES, 0, sizeof(Push)});
+   constexpr VkDescriptorPoolSize POOL_SIZES[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16}, {VK_DESCRIPTOR_TYPE_SAMPLER, 16}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16}};
+   const VkDescriptorPool descriptor_pool = CreateSetPool(16, POOL_SIZES);
+   constexpr VkQueryPoolCreateInfo QUERY_INFO = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 1};
+   const VkQueryPool queries = CREATE(QueryPool, QUERY_INFO);
+
+   const VkRenderPass scene_pass = CreateRenderPass({COLOR_FORMAT, MOTION_FORMAT}, true), output_pass = CreateRenderPass({COLOR_FORMAT}, false), srgb_pass = CreateRenderPass({SRGB_FORMAT}, false);
+   const VkPipeline scene_pipeline = CreatePipeline(layout, scene_pass, 2, true, "ScenePS"), reference_pipeline = CreatePipeline(layout, output_pass, 1, false, "ReferencePS"),
+                    taa_pipeline = CreatePipeline(layout, output_pass, 1, false, "TaaPS"), marker_pipeline = CreatePipeline(layout, output_pass, 1, false, "MarkerPS"),
+                    srgb_taa_pipeline = CreatePipeline(layout, srgb_pass, 1, false, "TaaPS"), srgb_marker_pipeline = CreatePipeline(layout, srgb_pass, 1, false, "MarkerPS"),
+                    compute_taa_pipeline = CreateComputePipeline(layout, LoadShader("TaaCS"), "TaaCS"), compute_marker_pipeline = CreateComputePipeline(layout, LoadShader("MarkerCS"), "MarkerCS");
+
+   // Whose TAA is a pass to a view of `format`, or a dispatch without one
+   const auto create_targets = [&](Size render, Size output, VkImageUsageFlags usage, Size whole, VkFormat format = COLOR_FORMAT) {
+      constexpr VkImageUsageFlags TARGET = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      const bool dispatches = format == VK_FORMAT_UNDEFINED, is_srgb = format == SRGB_FORMAT;
+      const std::span<const uint32_t> users = dispatches ? std::span<const uint32_t>(families) : std::span<const uint32_t>();
+      Targets targets = {.render = render,
+         .output = output,
+         .whole = whole,
+         .color = CreateImage(render, COLOR_FORMAT, TARGET, users),
+         .motion = CreateImage(render, MOTION_FORMAT, TARGET, users),
+         .depth = CreateImage(render, DEPTH_FORMAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, users),
+         .resolved = is_srgb ? CreateSrgbTarget(whole) : CreateImage(whole, COLOR_FORMAT, (dispatches ? 0 : TARGET) | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | usage, users),
+         .reference = CreateImage(output, COLOR_FORMAT, TARGET | VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
+         .pass = dispatches ? VK_NULL_HANDLE : (is_srgb ? srgb_pass : output_pass),
+         .taa_pipeline = dispatches ? compute_taa_pipeline : (is_srgb ? srgb_taa_pipeline : taa_pipeline),
+         .marker_pipeline = dispatches ? compute_marker_pipeline : (is_srgb ? srgb_marker_pipeline : marker_pipeline)};
+      targets.scene = CreateFramebuffer(scene_pass, render.width, render.height, std::array{targets.color.view, targets.motion.view, targets.depth.view});
+      if (!dispatches)
+         targets.taa = CreateFramebuffer(targets.pass, whole.width, whole.height, {&targets.resolved.view, 1});
+      targets.truth = CreateFramebuffer(output_pass, output.width, output.height, {&targets.reference.view, 1});
+      targets.set = AllocateSet(descriptor_pool, set_layout);
+      const VkDescriptorImageInfo image_info = {.imageView = targets.color.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, sampler_info = {.sampler = sampler},
+                                  output_info = {.imageView = targets.resolved.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+      const VkWriteDescriptorSet writes[] = {{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                                .dstSet = targets.set,
+                                                .dstBinding = 0,
+                                                .descriptorCount = 1,
+                                                .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                                .pImageInfo = &image_info},
+         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = targets.set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &sampler_info},
+         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = targets.set, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &output_info}};
+      vkUpdateDescriptorSets(device, dispatches ? 3 : 2, writes, 0, nullptr);
+      return targets;
+   };
+   constexpr Size SMALL = {640, 360}, MIDDLE = {960, 540}, LARGE = {1280, 720};
+   Size swapchain_size = LARGE;
+   swapchain.Create(LARGE.width, LARGE.height);
+   // Shaders can write the first two's outputs, but NGX also clears them: only `stored` can be written in place
+   constexpr VkImageUsageFlags STORAGE = VK_IMAGE_USAGE_STORAGE_BIT;
+   const Targets stored = create_targets(SMALL, LARGE, STORAGE | VK_IMAGE_USAGE_TRANSFER_DST_BIT, LARGE), native = create_targets(MIDDLE, MIDDLE, STORAGE, MIDDLE),
+                 upscaled = create_targets(SMALL, LARGE, 0, LARGE), quality = create_targets(SMALL, MIDDLE, 0, MIDDLE), dynamic = create_targets(MIDDLE, LARGE, 0, LARGE),
+                 region = create_targets(SMALL, MIDDLE, 0, LARGE), srgb = create_targets(SMALL, LARGE, 0, LARGE, SRGB_FORMAT),
+                 dispatched = create_targets(SMALL, LARGE, STORAGE, LARGE, VK_FORMAT_UNDEFINED);
+   const auto get_targets = [&](Step step) -> const Targets& {
+      switch (step)
+      {
+      case Step::Storage: return stored;
+      case Step::Quality: return quality;
+      case Step::Native: return native;
+      case Step::Dynamic: return dynamic;
+      case Step::Region: return region;
+      case Step::Srgb: return srgb;
+      case Step::Compute: return dispatched;
+      default: return upscaled;
+      }
+   };
+   constexpr VkDeviceSize READBACK_SIZE = VkDeviceSize(LARGE.width) * LARGE.height * 8;
+   const Buffer output_readback = CreateBuffer(READBACK_SIZE, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true), reference_readback = CreateBuffer(READBACK_SIZE, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+
+   int frame_index = 0;
+   float cut = 0.f, brightness = 1.f;
+   // `last`: with the reference, read back
+   const auto draw_frame = [&](const Targets& targets, bool present, bool last, bool reset, bool query) {
+      PumpMessages();
+      const Frame& frame = frames[frame_index % FRAMES_IN_FLIGHT];
+      WaitAndReset(frame.fence);
+      const uint32_t index = present ? swapchain.Acquire(frame.acquired) : 0;
+      const int phase = frame_index % 32 + 1;
+      const float jitter_x = Halton(phase, 2) - 0.5f, jitter_y = Halton(phase, 3) - 0.5f;
+      const float time = float(frame_index % 64); // It starts again before the box leaves
+      const bool restarts = frame_index % 64 == 0;
+      // Dynamic resolution: another one every 4 frames, up to the images'
+      const uint32_t part = uint32_t(frame_index / 4) % 5;
+      const Size render = &targets == &dynamic ? Size{SMALL.width + part * 80, SMALL.height + part * 45} : targets.render;
+      set_frame(jitter_x, jitter_y, reset || restarts, render.width, render.height);
+      frame_index++;
+
+      VkCommandBuffer commands = frame.commands;
+      Begin(commands);
+      const auto set_constants = [&](Size size, bool jittered) {
+         const Push push = {.size = {float(size.width), float(size.height)}, .jitter = {jittered ? jitter_x : 0.f, jittered ? jitter_y : 0.f}, .time = time, .cut = cut, .brightness = brightness, .marker = MARKER};
+         vkCmdPushConstants(commands, layout, STAGES, 0, sizeof(push), &push);
+      };
+      if (query)
+         vkCmdResetQueryPool(commands, queries, 0, 1);
+      const auto begin_pass = [&](VkRenderPass pass, VkFramebuffer framebuffer, VkPipeline pipeline, Size whole, Size size, bool jittered) {
+         constexpr VkClearValue CLEARS[3] = {};
+         const VkRenderPassBeginInfo info = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = pass,
+            .framebuffer = framebuffer,
+            .renderArea = {{0, 0}, {whole.width, whole.height}},
+            .clearValueCount = 3,
+            .pClearValues = CLEARS};
+         vkCmdBeginRenderPass(commands, &info, VK_SUBPASS_CONTENTS_INLINE);
+         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+         const VkViewport viewport = {0.f, 0.f, float(size.width), float(size.height), 0.f, 1.f};
+         const VkRect2D scissor = {{0, 0}, {size.width, size.height}};
+         vkCmdSetViewport(commands, 0, 1, &viewport);
+         vkCmdSetScissor(commands, 0, 1, &scissor);
+         set_constants(size, jittered);
+      };
+      begin_pass(scene_pass, targets.scene, scene_pipeline, targets.render, render, true);
+      vkCmdDraw(commands, 3, 1, 0, 0);
+      vkCmdEndRenderPass(commands);
+      if (last)
+      {
+         begin_pass(output_pass, targets.truth, reference_pipeline, targets.output, targets.output, false);
+         vkCmdDraw(commands, 3, 1, 0, 0);
+         vkCmdEndRenderPass(commands);
+         ReadBack(commands, targets.reference, targets.output, reference_readback);
+      }
+      VkSemaphore acquired = present ? frame.acquired : VK_NULL_HANDLE;
+      if (!targets.pass)
+      {
+         End(commands);
+         Submit(queue, commands, acquired, frame.drawn, VK_NULL_HANDLE);
+         commands = frame.compute;
+         Begin(commands);
+         Transition(commands, targets.resolved.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, targets.taa_pipeline);
+         vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &targets.set, 0, nullptr);
+         set_constants(targets.output, false);
+         vkCmdDispatch(commands, (targets.output.width + 7) / 8, (targets.output.height + 7) / 8, 1);
+         Transition(commands, targets.resolved.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, targets.marker_pipeline);
+         vkCmdDispatch(commands, MARKER_SIZE / 8, MARKER_SIZE / 8, 1);
+         Transition(commands, targets.resolved.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+         End(commands);
+         Submit(compute_queue, commands, frame.drawn, frame.computed, VK_NULL_HANDLE);
+         commands = frame.after;
+         acquired = frame.computed;
+         Begin(commands);
+      }
+      else
+      {
+         begin_pass(targets.pass, targets.taa, targets.taa_pipeline, targets.whole, targets.output, false);
+         vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &targets.set, 0, nullptr);
+         if (query)
+            vkCmdBeginQuery(commands, queries, 0, 0);
+         vkCmdDraw(commands, 3, 1, 0, 0);
+         if (query)
+            vkCmdEndQuery(commands, queries, 0);
+         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, targets.marker_pipeline);
+         constexpr VkRect2D MARKER_AREA = {{0, 0}, {MARKER_SIZE, MARKER_SIZE}};
+         vkCmdSetScissor(commands, 0, 1, &MARKER_AREA);
+         vkCmdDraw(commands, 3, 1, 0, 0);
+         vkCmdEndRenderPass(commands);
+      }
+      if (last)
+         ReadBack(commands, targets.resolved, targets.whole, output_readback);
+      if (present)
+         ClearForPresent(commands, swapchain.images[index]);
+      End(commands);
+      const VkSemaphore rendered = present ? swapchain.rendered[index] : VK_NULL_HANDLE;
+      Submit(queue, commands, acquired, rendered, frame.fence);
+      if (last)
+         Wait(frame.fence);
+      if (present)
+         Present(queue, swapchain.handle, index, rendered);
+   };
+
+   WatchStdin();
+
+   constexpr const char* NAMES[] = {"Luma off", "no provider", "640x360 to 1280x720", "into a storage image", "images given twice", "960x540 after a resize", "native resolution", "providers switched", "a provider released", "a cut", "an exposure", "another exposure",
+      "a reactive mask", "a transparency mask", "sharpening", "a pre-exposure", "auto exposure", "no exposure", "a dynamic resolution", "an output in a larger target", "an sRGB target", "a dispatch on the compute queue", "a mask with mips", "refused images", "an occlusion query", "1280x720 again"};
+   static_assert(std::size(NAMES) == size_t(Step::Count));
+   // FSR refuses the outputs that are 1280 wide, and the run's provider takes over at the present after its first draw
+   const bool fsr_refuses = HasVariable("LUMA_TEST_REFUSING");
+   const bool chosen = HasVariable("LUMA_TEST_PROVIDER"); // Not by Auto
+   const uint64_t start = GetTickCount64();
+   char helper[32] = {};
+   const bool tests_helper = GetEnvironmentVariableA("LUMA_TEST_HELPER", helper, DWORD(std::size(helper))) != 0;
+   if (tests_helper)
+      PrepareHelperFiles();
+   set_step(int(Step::Off), 0);
+   while (!is_ready() && GetTickCount64() - start < 30000)
+      draw_frame(upscaled, true, false, false, false);
+   Report(is_ready(), "the module's shaders and providers");
+   if (tests_helper)
+   {
+      if (strcmp(helper, "killed") != 0)
+      {
+         SwapHelper();
+         draw_frame(upscaled, true, false, false, false); // Luma starts it at the present
+      }
+      set_step(int(Step::Upscale), 0);
+      frame_index = 0;
+      draw_frame(upscaled, true, false, false, false); // The settings are there after it
+      if (IsDestroyMode(helper))
+      {
+         TestDestroyed(helper, get_provider, [&](bool presents) { draw_frame(upscaled, presents, false, false, false); }, [&] { DestroyDevice(swapchain.handle); });
+         EndApp();
+      }
+      TestHelper(helper, output_readback, reference_readback, upscaled.output, get_provider, get_status, 5000., [&](bool reads) { draw_frame(upscaled, true, reads, false, false); });
+   }
+   std::vector<float> exposed;
+   for (int i = tests_helper ? int(Step::Count) : 0; i < int(Step::Count); i++)
+   {
+      const Step step = Step(i);
+      const std::string name = NAMES[i];
+      const Targets& targets = get_targets(step);
+      const std::string expected = fsr_refuses && (step == Step::Off || targets.output.width != LARGE.width) ? "FSR 3" : provider;
+      if (targets.whole != swapchain_size)
+      {
+         swapchain_size = targets.whole;
+         swapchain.Create(swapchain_size.width, swapchain_size.height);
+      }
+      brightness = step == Step::PreExposure ? 4.f : (step == Step::Srgb ? SRGB_BRIGHTNESS : 1.f);
+      frame_index = 0;
+      // Luma takes its settings when it presents. A cut must be right at its first frames, and what isn't upscaled needs no history.
+      const bool refuses = step == Step::Refusals || step == Step::Query || (step == Step::Mips && !HAS_HELPER && provider.starts_with("FSR"));
+      // Auto goes on to Luma TAA with the mask that FSR can't take
+      const bool moves_on = step == Step::Mips && refuses && !chosen;
+      const bool own = !upscales || step == Step::Off || step == Step::None || (refuses && !moves_on);
+      const int present_every = refuses || fsr_refuses || step == Step::Release ? 1 : PRESENT_EVERY;
+      const int count = step == Step::Switch ? 2 * STEP_FRAMES : (step == Step::Release ? RELEASE_FRAMES + STEP_FRAMES : (step == Step::Cut ? 1 : (own ? 4 : STEP_FRAMES)));
+      int part = 0;
+      if (step == Step::Release)
+      {
+         for (const int presents : {RELEASE_FRAMES + 8, 8})
+         {
+            set_step(i, part++);
+            for (int j = 0; j < presents; j++)
+               draw_frame(targets, true, false, false, false);
+         }
+         frame_index = 0;
+      }
+      if (step == Step::Cut)
+      {
+         // What the cut comes from must leave nothing
+         std::vector<float> images[2];
+         for (size_t from = 0; from < std::size(images); from++)
+         {
+            set_step(i, 0);
+            cut = from == 0 ? 0.f : 0.7f;
+            for (frame_index = 1; frame_index < 12;)
+               draw_frame(targets, frame_index == 1 || fsr_refuses, false, false, false);
+            cut = 0.37f;
+            frame_index = 0;
+            draw_frame(targets, false, true, true, false);
+            images[from] = Compress(output_readback, targets.output);
+         }
+         const double difference = GetDifference(images[0], images[1]);
+         Report(difference < 0.001, name + ", the image doesn't depend on what was before", std::to_string(difference * 100.) + "%");
+         frame_index = 0;
+      }
+      ULONGLONG longest = 0;
+      for (int j = 0; j < count; j++)
+      {
+         const ULONGLONG before = GetTickCount64();
+         if (j == 0 || (step == Step::Switch && j < STEP_FRAMES && j % 4 == 0))
+         {
+            set_step(i, part + j / 4);
+            draw_frame(targets, true, false, false, step == Step::Query);
+         }
+         draw_frame(targets, j % present_every == present_every - 1, j == count - 1, false, step == Step::Query);
+         longest = std::max(longest, GetTickCount64() - before);
+      }
+      if (step == Step::Switch)
+         printf("       %s, the longest frame %llu ms\n", name.c_str(), longest); // The providers make their pipelines
+      if (step == Step::Exposure)
+         exposed = Compress(output_readback, targets.output);
+      if (step == Step::OtherExposure)
+      {
+         const double difference = GetDifference(exposed, Compress(output_readback, targets.output));
+         // Luma TAA has none
+         const bool reads_exposure = !own && provider != "Luma TAA";
+         Report(reads_exposure ? difference > 0.001 : difference == 0., name + (reads_exposure ? ", the image depends on it" : ", the image doesn't depend on it"),
+            std::to_string(difference * 100.) + "%");
+      }
+      // Against the same frames without what the step adds. DLSS gives other images only for its own inputs, up to its rounding.
+      // Luma TAA's Low doesn't read the reactive mask.
+      if (step >= Step::Reactive && step <= Step::PreExposure && !own)
+      {
+         const double difference = GetDifference(exposed, Compress(output_readback, targets.output, brightness));
+         const bool depends = step == Step::Reactive ? provider != "DLSS" && !(provider == "Luma TAA" && IsLowQuality()) : (step == Step::Transparency ? provider == "FSR 3" : (step == Step::Sharpened && provider.starts_with("FSR")));
+         const double limit = step == Step::PreExposure ? 0.01 : 0.001;
+         Report(depends ? difference > limit : difference < limit, name + (depends ? ", the image depends on it" : ", the image doesn't depend on it"), std::to_string(difference * 100.) + "%");
+      }
+      if (step == Step::Region)
+      {
+         const size_t outside = CountOutside(output_readback, targets.output, targets.whole);
+         Report(outside == 0, name + ", the rest of the target", std::to_string(outside) + " texels were written");
+      }
+      // RCAS limits itself by the four neighbours only: a texel darker than all of them can get slightly below 0, more so in FSR's D3D11 library
+      const float min_value = step == Step::Sharpened && provider.starts_with("FSR") ? (HAS_HELPER ? -0.05f : -0.01f) : 0.f;
+      if (step == Step::Srgb)
+         Decode(output_readback, targets.whole);
+      const Comparison result = Compare(output_readback, reference_readback, targets.output, targets.whole.width, brightness, min_value, step == Step::Srgb);
+      char text[128];
+      snprintf(text, sizeof(text), "error %.2f%%, highlights %.3f", result.error * 100., result.highlights);
+      Report(result.invalid == 0, name + ", every value is a color", std::to_string(result.invalid) + " aren't" + result.first_invalid);
+      Report(result.marker == 0.f, name + ", what the game draws after it", std::to_string(result.marker));
+      const std::string used = get_provider();
+      if (moves_on)
+         Report(used == "Luma TAA", name + ", the provider Auto goes on to", used);
+      const bool is_worse = step == Step::Reactive || step == Step::Transparency || step == Step::Sharpened || step == Step::AutoExposure || step == Step::NoExposure;
+      if (!own && (is_worse || (step == Step::OtherExposure && provider != "DLSS")))
+         printf("       %s, %s\n", name.c_str(), text); // How much worse than without it depends on the provider
+      else if (own)
+      {
+         const bool is_known = (&targets == &upscaled || &targets == &stored) && step != Step::Switch && step != Step::Release;
+         Report(is_known ? std::abs(result.error - OWN_ERROR) < OWN_ERROR_RANGE : result.error > MIN_OWN_ERROR, name + ", the game's own image", text);
+      }
+      else if (step == Step::OtherExposure)
+         Report(result.error > MIN_OWN_ERROR, name + ", the worse image of a wrong one", text);
+      else
+         Report(result.error < GetMaxError(moves_on ? used : expected, step) + (step == Step::Srgb ? SRGB_ERROR : 0.) && result.highlights > 0.92 && result.highlights < 1.08, name + ", the upscaled image", text);
+      const std::string errors = get_errors(expected.c_str());
+      Report(errors.empty(), name + ", the module's checks", errors);
+   }
+   printf("ready, %d failures\n", failures);
+   fflush(stdout);
+   while (!quit)
+      draw_frame(upscaled, true, false, false, false);
+   DestroyDevice(swapchain.handle);
+   EndApp();
+}

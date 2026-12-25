@@ -1,0 +1,948 @@
+// Luma's frame generation on Vulkan, in an app that clears and presents: the module (Main.cpp) gives it depth, motion vectors, an image without the UI
+// and the UI. Each step tells what frame generation must do in it; then the app presents until its stdin closes, and does it again on another device.
+// It also moves an object behind a UI, and checks the images that reach the driver (PresentLayer.cpp): between two of its own there must be one with
+// the object halfway, and nothing else may change. Then again with a jittered camera, and with another window's swapchain in each present.
+// Usage: FrameGenerationTest.exe nvidia|amd generates|idle <the module's vulkan-1.dll> [once|fsr|compute|transfer|d3d11|d3d11dlss] [the app's own device extensions]
+// "once": only the first device. "fsr": the provider is FSR, which generates on each of the devices. "compute": it presents on a queue without graphics. "transfer": on one without compute either. "d3d11": the app also has a D3D11 device until its end. "d3d11dlss": and Luma's DLSS runs on it, before and after each Vulkan device ends.
+// "idle": there is no provider for the device, which must present as without Luma's. Exit code: the failures.
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <Windows.h>
+#include <d3d11.h>
+
+#include "../VulkanCaptureTest/VulkanApp.hpp"
+#include "FrameGenerationScene.hpp"
+#include "OverlayControl.hpp"
+#include "PresentLayer.hpp"
+
+namespace {
+std::atomic<int> sdk_errors = 0;
+std::atomic<int> sleep_races = 0;
+std::atomic<size_t> swapchain_images = 0; // Of all the swapchains the app made
+
+// Streamline and NGX do some things wrong with their own images and semaphores, which have names. What they do with another's is Luma's to give them right.
+bool IsAboutSdk(std::string_view message)
+{
+   if (!message.contains("[nv."))
+      return false;
+   for (size_t image = message.find("VkImage 0x"); image != std::string_view::npos; image = message.find("VkImage 0x", image + 1))
+   {
+      const std::string_view name = message.substr(std::min(message.size(), message.find_first_not_of("0123456789abcdef", image + 10)));
+      if (!name.starts_with("[nv."))
+         return false;
+   }
+   return true;
+}
+
+// The modules of the calls on this thread, the last one first
+std::string GetCallers()
+{
+   void* frames[62] = {};
+   const USHORT count = CaptureStackBackTrace(1, ARRAYSIZE(frames), frames, nullptr);
+   std::string callers, last;
+   for (USHORT i = 0; i < count; i++)
+   {
+      HMODULE module = nullptr;
+      char path[MAX_PATH] = "?";
+      if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<const char*>(frames[i]), &module))
+         GetModuleFileNameA(module, path, MAX_PATH);
+      const std::string name = std::string(path).substr(std::string_view(path).find_last_of('\\') + 1);
+      if (name != last)
+         callers += (callers.empty() ? "" : " < ") + name;
+      last = name;
+   }
+   return callers;
+}
+
+// A known issue of Streamline 2.14.16. Vulkan wants a swapchain's present and acquire alone with it. DLSS-G does both on a thread of its own, at a
+// time no caller can know, and its guide has the app call slReflexSleep in each frame: only Streamline can keep its vkLatencySleepNV apart from
+// them. Luma's own vkLatencySleepNV, without Streamline among the callers, stays an error.
+bool IsSleepRace(const VkDebugUtilsMessengerCallbackDataEXT& data, const std::string& callers)
+{
+   const std::string_view id = data.pMessageIdName ? data.pMessageIdName : "", message = data.pMessage;
+   // By which of the two threads the other's call was found
+   const bool sleeps = id == "UNASSIGNED-Threading-MultipleThreads-Read" && message.starts_with("vkLatencySleepNV()");
+   const bool pacer_calls = id == "UNASSIGNED-Threading-MultipleThreads-Write" && (message.starts_with("vkQueuePresentKHR()") || message.starts_with("vkAcquireNextImageKHR()"));
+   const bool presents = message.contains("\"nv.sl.dlss_g.thread.pacer\" (vkQueuePresentKHR)") || message.contains("\"nv.sl.dlss_g.thread.pacer\" (vkAcquireNextImageKHR)");
+   return (sleeps || pacer_calls) && message.contains("object of type VkSwapchainKHR") && message.contains("(vkLatencySleepNV)") &&
+      presents && callers.contains("sl.");
+}
+
+// A known issue of AMD's library 4.0.2.4555: it makes some semaphores of each swapchain twice, one per image. Nothing else may be left, and no
+// more of them however many frames were presented.
+bool IsFsrLeak(const VkDebugUtilsMessengerCallbackDataEXT& data)
+{
+   const std::string_view message = data.pMessage;
+   if (!data.pMessageIdName || strcmp(data.pMessageIdName, "VUID-vkDestroyDevice-device-05137") != 0)
+      return false;
+   size_t leaked = 0, known = 0;
+   for (size_t at = message.find(" leaked objects"); at != std::string_view::npos && at > 0 && isdigit(message[at - 1]); at--)
+      leaked = strtoull(message.data() + at - 1, nullptr, 10);
+   for (size_t at = 0; (at = message.find("[AMD FSR FrameRenderedSemaphore ", at)) != std::string_view::npos; at++)
+      known++;
+   return leaked != 0 && known == leaked && leaked <= swapchain_images;
+}
+
+// Another, in calls of its own
+bool IsAboutFsr(const VkDebugUtilsMessengerCallbackDataEXT& data, const std::string& callers)
+{
+   constexpr std::pair<std::string_view, std::string_view> KNOWN[] = {
+      // Three components for an image of four: the generated image's alpha is undefined, which nothing shows
+      {"VUID-vkCmdDispatch-OpImageWrite-08795", "variable \"rw_output\""},
+   };
+   const std::string_view id = data.pMessageIdName ? data.pMessageIdName : "", message = data.pMessage;
+   return (callers.contains("VkLayer_khronos_validation.dll < amd_fidelityfx_framegeneration_vk.dll") ||
+             callers.contains("VkLayer_khronos_validation.dll < vulkan-1.dll < amd_fidelityfx_framegeneration_vk.dll")) &&
+      std::ranges::any_of(KNOWN, [&](const auto& known) { return id == known.first && message.contains(known.second); });
+}
+
+VkBool32 VKAPI_CALL OnFrameGenerationMessage(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* data, void*)
+{
+   if (IsAboutSdk(data->pMessage))
+   {
+      ++sdk_errors;
+      return VK_FALSE;
+   }
+   const std::string callers = GetCallers();
+   if (IsFsrLeak(*data) || IsAboutFsr(*data, callers))
+   {
+      ++sdk_errors;
+      return VK_FALSE;
+   }
+   if (IsSleepRace(*data, callers))
+   {
+      if (++sleep_races == 1)
+         printf("  Streamline's own race: %.900s\n    called by %s\n", data->pMessage, callers.c_str());
+      return VK_FALSE;
+   }
+   // On the library's own thread, with work of the library's on the GPU: ending the app in the middle of it is a driver error by itself. The app
+   // fails at its end, and the call waits for the GPU before it goes on.
+   if (callers.contains("VkLayer_khronos_validation.dll < amd_fidelityfx_framegeneration_vk.dll < KERNEL32.DLL"))
+   {
+      PrintValidationError(*data, data->pMessage, callers.c_str());
+      Sleep(100);
+      return VK_FALSE;
+   }
+   ReportValidationError(*data, data->pMessage, callers.c_str());
+   return VK_FALSE;
+}
+
+HMODULE luma = nullptr; // The module's vulkan-1.dll
+
+// What the instance gives for all of its devices. The driver's would take the provider's object for a swapchain: the app ends before such a call.
+template <typename Function>
+void LoadOfInstance(Function& function, const char* name)
+{
+   function = reinterpret_cast<Function>(vkGetInstanceProcAddr(instance, name));
+   HMODULE module = nullptr;
+   GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<const char*>(function), &module);
+   Report(module == luma, std::string("vkGetInstanceProcAddr's ") + name, module == luma ? "Luma's" : "isn't Luma's");
+   if (module != luma)
+      Fail(name, 0);
+}
+
+struct App
+{
+   VkSurfaceKHR surface = VK_NULL_HANDLE;
+   HWND window = nullptr;
+   uint32_t family = 0;
+   uint32_t present_family = 0;
+   VkSurfaceKHR other_surface = VK_NULL_HANDLE; // Of another window. Null: the app has one.
+   std::vector<const char*> extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+   bool uses_instance_functions = false; // vkGetInstanceProcAddr's instead of the device's own
+};
+
+constexpr VkExtent2D OTHER_EXTENT = {320, 180};
+
+struct Frame
+{
+   VkCommandBuffer commands = VK_NULL_HANDLE;
+   VkSemaphore acquired = VK_NULL_HANDLE;
+   VkSemaphore other_acquired = VK_NULL_HANDLE;
+   VkFence done = VK_NULL_HANDLE;
+   Buffer scene; // Its texels, once it's drawn
+};
+
+// What a present shows instead of a flat color
+struct SceneFrame
+{
+   Scene::Frame frame;
+   void (*set)(VkBuffer, Scene::Jitter) = nullptr; // The module's
+};
+
+// A device and what the app has on it
+class Presenter
+{
+public:
+   explicit Presenter(const App& app) : app(app)
+   {
+      const VkDeviceQueueCreateInfo queue_infos[] = {GetQueueInfo(app.family), GetQueueInfo(app.present_family)};
+      CreateDevice({.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+         .queueCreateInfoCount = app.present_family == app.family ? 1u : 2u,
+         .pQueueCreateInfos = queue_infos,
+         .enabledExtensionCount = uint32_t(app.extensions.size()),
+         .ppEnabledExtensionNames = app.extensions.data()});
+      if (app.uses_instance_functions)
+      {
+         LoadOfInstance(vkAcquireNextImageKHR, "vkAcquireNextImageKHR");
+         LoadOfInstance(vkDeviceWaitIdle, "vkDeviceWaitIdle");
+      }
+      queue = GetQueue(app.family);
+      present_queue = GetQueue(app.present_family);
+      const VkCommandPool pool = CreateCommandPool(app.family);
+      for (Frame* const frame : {&frames[0], &frames[1], &other_frames[0], &other_frames[1]})
+         *frame = {AllocateCommands(pool), CreateSemaphoreObject(), CreateSemaphoreObject(), CreateFence(VK_FENCE_CREATE_SIGNALED_BIT)};
+      pipeline = CreateComputePipeline(CreatePipelineLayout({}), LoadShader("EmptyCS"), "EmptyCS");
+   }
+
+   ~Presenter()
+   {
+      DestroySwapchain();
+      DestroyOther();
+      DestroyDevice();
+   }
+
+   Presenter(const Presenter&) = delete;
+   Presenter& operator=(const Presenter&) = delete;
+
+   void DestroySwapchain()
+   {
+      Check(vkDeviceWaitIdle(device), "vkDeviceWaitIdle");
+      vkDestroySwapchainKHR(device, std::exchange(swapchain, VK_NULL_HANDLE), nullptr);
+   }
+
+   // From the old one if it's still there. Without `idles` only the app's own work is done then, not the presents.
+   void CreateSwapchain(uint32_t width, uint32_t height, bool idles = true)
+   {
+      SetWindowPos(app.window, nullptr, 0, 0, int(width), int(height), SWP_NOZORDER);
+      if (idles)
+         Check(vkDeviceWaitIdle(device), "vkDeviceWaitIdle");
+      else
+      {
+         for (const Frame& frame : frames)
+            Wait(frame.done);
+         rendered.clear(); // Presents may still wait for them
+      }
+      const uint32_t families[] = {app.family, app.present_family};
+      VkSwapchainCreateInfoKHR info = GetSwapchainInfo(app.surface, width, height);
+      if (app.present_family != app.family)
+      {
+         info.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
+         info.queueFamilyIndexCount = 2;
+         info.pQueueFamilyIndices = families;
+      }
+      info.oldSwapchain = swapchain;
+      const VkSwapchainKHR old = std::exchange(swapchain, ::CreateSwapchain(info));
+      vkDestroySwapchainKHR(device, old, nullptr);
+      images = GetSwapchainImages(swapchain);
+      swapchain_images += images.size();
+      extent = {width, height};
+      while (rendered.size() < images.size())
+         rendered.push_back(CreateSemaphoreObject());
+   }
+
+   // The other window's, which each present shows too from then on. `apart`: with a present of its own, between the work of the first window's and its
+   // present, as a thread of its own can.
+   void CreateOther(bool apart = false)
+   {
+      other = ::CreateSwapchain(GetSwapchainInfo(app.other_surface, OTHER_EXTENT.width, OTHER_EXTENT.height));
+      other_images = GetSwapchainImages(other);
+      swapchain_images += other_images.size();
+      other_apart = moves_overlay = apart;
+      while (other_rendered.size() < other_images.size())
+         other_rendered.push_back(CreateSemaphoreObject());
+   }
+
+   void DestroyOther()
+   {
+      Check(vkDeviceWaitIdle(device), "vkDeviceWaitIdle");
+      vkDestroySwapchainKHR(device, std::exchange(other, VK_NULL_HANDLE), nullptr);
+   }
+
+   // With a function of the instance's. The app has no use for the extension: the module turns it on.
+   void SetHdrMetadata()
+   {
+      PFN_vkSetHdrMetadataEXT function = nullptr;
+      LoadOfInstance(function, "vkSetHdrMetadataEXT");
+      const VkHdrMetadataEXT metadata = {.sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT, .maxLuminance = 1000.f};
+      function(device, 1, &swapchain, &metadata);
+   }
+
+   uint32_t GetWidth() const { return extent.width; }
+
+   void Present(const SceneFrame* scene = nullptr)
+   {
+      PumpMessages();
+      Frame& frame = frames[++frame_id % 2];
+      WaitAndReset(frame.done);
+      uint32_t image = 0;
+      Check(vkAcquireNextImageKHR(device, swapchain, 5'000'000'000, frame.acquired, VK_NULL_HANDLE, &image), "vkAcquireNextImageKHR");
+      uint32_t other_image = 0;
+      const bool with_other = other && !other_apart;
+      if (with_other)
+         Check(vkAcquireNextImageKHR(device, other, 5'000'000'000, frame.other_acquired, VK_NULL_HANDLE, &other_image), "vkAcquireNextImageKHR");
+      if (scene)
+      {
+         const size_t texels = size_t(extent.width) * extent.height * size_t(Scene::Input::Count);
+         if (!frame.scene.buffer)
+            frame.scene = CreateBuffer(texels * sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+         Scene::Fill({reinterpret_cast<uint32_t*>(frame.scene.data), texels}, extent.width, extent.height, scene->frame);
+         scene->set(frame.scene.buffer, scene->frame.jitter);
+      }
+      Begin(frame.commands);
+      // Where the module tags its images
+      vkCmdBindPipeline(frame.commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+      vkCmdDispatch(frame.commands, 1, 1, 1);
+      constexpr VkClearColorValue COLOR = {.float32 = {0.25f, 0.5f, 0.75f, 1.f}};
+      if (scene)
+      {
+         scene->set(VK_NULL_HANDLE, {});
+         Transition(frame.commands, images[image], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+         const VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {extent.width, extent.height, 1}}; // Input::Color
+         vkCmdCopyBufferToImage(frame.commands, frame.scene.buffer, images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+         Transition(frame.commands, images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+      }
+      else
+         ClearForPresent(frame.commands, images[image], COLOR);
+      if (with_other)
+         ClearForPresent(frame.commands, other_images[other_image], COLOR);
+      End(frame.commands);
+      const VkSemaphore waits[] = {frame.acquired, frame.other_acquired};
+      const VkPipelineStageFlags stages[] = {VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT};
+      const uint32_t count = with_other ? 2 : 1;
+      const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .waitSemaphoreCount = count,
+         .pWaitSemaphores = waits,
+         .pWaitDstStageMask = stages,
+         .commandBufferCount = 1,
+         .pCommandBuffers = &frame.commands,
+         .signalSemaphoreCount = 1,
+         .pSignalSemaphores = &rendered[image]};
+      Check(vkQueueSubmit(queue, 1, &submit, frame.done), "vkQueueSubmit");
+      if (other && other_apart)
+      {
+         PresentOther();
+         // Luma's overlay leaves the window for this one, whose present may still wait for what it signaled there
+         if (std::exchange(moves_overlay, false))
+            Sleep(1100); // VulkanOverlay.cpp's HANDOFF_MS
+      }
+      const VkSwapchainKHR swapchains[] = {swapchain, other};
+      const uint32_t image_indices[] = {image, other_image};
+      const VkPresentInfoKHR present_info = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+         .waitSemaphoreCount = 1,
+         .pWaitSemaphores = &rendered[image],
+         .swapchainCount = count,
+         .pSwapchains = swapchains,
+         .pImageIndices = image_indices};
+      const VkResult presented = vkQueuePresentKHR(present_queue, &present_info);
+      // Asked of a game once, to leave the provider's swapchain
+      if (presented == VK_ERROR_OUT_OF_DATE_KHR && app.present_family != app.family && ++refused_presents == 1)
+         return CreateSwapchain(extent.width, extent.height);
+      // Or for another output mode
+      if (presented == VK_ERROR_OUT_OF_DATE_KHR && replacements > 0)
+      {
+         replacements--;
+         return CreateSwapchain(extent.width, extent.height);
+      }
+      Check(presented, "vkQueuePresentKHR");
+   }
+
+   uint32_t replacements = 0; // Presents that may still ask for another swapchain
+
+private:
+   void PresentOther()
+   {
+      Frame& frame = other_frames[frame_id % 2];
+      WaitAndReset(frame.done);
+      uint32_t image = 0;
+      Check(vkAcquireNextImageKHR(device, other, 5'000'000'000, frame.acquired, VK_NULL_HANDLE, &image), "vkAcquireNextImageKHR");
+      Begin(frame.commands);
+      ClearForPresent(frame.commands, other_images[image], {.float32 = {0.25f, 0.5f, 0.75f, 1.f}});
+      End(frame.commands);
+      constexpr VkPipelineStageFlags STAGE = VK_PIPELINE_STAGE_TRANSFER_BIT;
+      const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .waitSemaphoreCount = 1,
+         .pWaitSemaphores = &frame.acquired,
+         .pWaitDstStageMask = &STAGE,
+         .commandBufferCount = 1,
+         .pCommandBuffers = &frame.commands,
+         .signalSemaphoreCount = 1,
+         .pSignalSemaphores = &other_rendered[image]};
+      Check(vkQueueSubmit(queue, 1, &submit, frame.done), "vkQueueSubmit");
+      const VkPresentInfoKHR present_info = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+         .waitSemaphoreCount = 1,
+         .pWaitSemaphores = &other_rendered[image],
+         .swapchainCount = 1,
+         .pSwapchains = &other,
+         .pImageIndices = &image};
+      Check(vkQueuePresentKHR(present_queue, &present_info), "vkQueuePresentKHR");
+   }
+
+   const App& app;
+   VkQueue queue = VK_NULL_HANDLE;
+   VkQueue present_queue = VK_NULL_HANDLE;
+   Frame frames[2];
+   Frame other_frames[2]; // Of its own presents
+   VkPipeline pipeline = VK_NULL_HANDLE;
+   VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+   VkExtent2D extent = {};
+   std::vector<VkImage> images;
+   std::vector<VkSemaphore> rendered; // One per image
+   VkSwapchainKHR other = VK_NULL_HANDLE;
+   std::vector<VkImage> other_images;
+   std::vector<VkSemaphore> other_rendered; // One per image, for its own presents
+   bool other_apart = false;
+   bool moves_overlay = false; // At the next present
+   uint64_t frame_id = 0;
+   uint32_t refused_presents = 0;
+};
+
+using Color = std::array<float, 3>;
+
+// The code values the display gets, in [0, 1]
+Color GetTexel(const PresentedImage& image, uint32_t x, uint32_t y)
+{
+   const uint32_t texel = image.pixels[size_t(y) * image.extent.width + x];
+   if (image.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+      return {float(texel & 0x3FF) / 1023.f, float(texel >> 10 & 0x3FF) / 1023.f, float(texel >> 20 & 0x3FF) / 1023.f};
+   return {float(texel >> 16 & 0xFF) / 255.f, float(texel >> 8 & 0xFF) / 255.f, float(texel & 0xFF) / 255.f}; // B8G8R8A8_UNORM
+}
+
+float GetDifference(const Color& a, const Color& b)
+{
+   return std::max({std::abs(a[0] - b[0]), std::abs(a[1] - b[1]), std::abs(a[2] - b[2])});
+}
+
+struct Difference
+{
+   void Add(float value)
+   {
+      largest = std::max(largest, value);
+      sum += value;
+      count++;
+   }
+
+   float GetMean() const { return count ? float(sum / count) : 0.f; }
+
+   float largest = 0.f;
+   double sum = 0.0;
+   uint32_t count = 0;
+};
+
+// How far the object has moved, in frames, by the red texels outside the UI's rows
+float FindObject(const PresentedImage& image)
+{
+   double sum = 0.0, count = 0.0;
+   for (uint32_t y = Scene::OBJECT_TOP; y < Scene::OBJECT_TOP + Scene::OBJECT_SIZE; y++)
+   {
+      if (y + 4 >= Scene::UI.top && y < Scene::UI.bottom + 4)
+         continue;
+      for (uint32_t x = 0; x < image.extent.width; x++)
+      {
+         const Color color = GetTexel(image, x, y);
+         if (color[0] > color[2] + 0.06f)
+         {
+            sum += x + 0.5;
+            count++;
+         }
+      }
+   }
+   return count == 0.0 ? -1.f : float((sum / count - Scene::OBJECT_SIZE / 2 - Scene::FIRST_X) / Scene::STEP);
+}
+
+// PresentLayer.dll's
+struct Layer
+{
+   PresentLayerCapture capture = nullptr;
+   PresentLayerGet get = nullptr;
+   PresentLayerCountIdles count_idles = nullptr;
+   PresentLayerRefusePass refuse_pass = nullptr;
+   PresentLayerRefuseFramebuffer refuse_framebuffer = nullptr;
+   PresentLayerHideCompute hide_compute = nullptr;
+};
+
+Layer layer;
+
+// The object moves by a known distance per frame, and what is presented from then on is what the scene is halfway between two frames, or in one. A
+// failure leaves the images next to the app.
+void CheckImages(Presenter& presenter, void (*set)(VkBuffer, Scene::Jitter), bool fsr, const std::string& when = "", bool jitters = false)
+{
+   constexpr uint32_t STILL_FRAMES = 20, MOVING_FRAMES = 28, FIRST_KEPT = 7, KEPT = 26;
+   const int failures_before = failures;
+   constexpr Scene::Jitter JITTERS[] = {{-0.375f, 0.125f}, {0.375f, -0.375f}, {-0.125f, 0.375f}, {0.25f, -0.125f}};
+   const auto get_jitter = [&](uint32_t frame) { return jitters ? JITTERS[frame % std::size(JITTERS)] : Scene::Jitter{}; };
+   for (uint32_t frame = 0; frame < STILL_FRAMES + MOVING_FRAMES; frame++)
+   {
+      const uint32_t moved = frame < STILL_FRAMES ? 0 : frame - STILL_FRAMES + 1;
+      if (moved == FIRST_KEPT)
+         layer.capture(KEPT, presenter.GetWidth());
+      const SceneFrame scene = {.frame = {.object_x = Scene::FIRST_X + moved * Scene::STEP, .moves = moved != 0, .jitter = get_jitter(frame)}, .set = set};
+      presenter.Present(&scene);
+   }
+   std::vector<PresentedImage> presented(KEPT);
+   for (uint32_t i = 0; i < KEPT; i++)
+   {
+      if (!layer.get(i, &presented[i]))
+         return Report(false, "the images", "only " + std::to_string(i) + " were presented");
+   }
+
+   // The colors as they're presented, by the first of the app's frames that has them
+   std::array<Color, Scene::COLORS> palette = {};
+   std::array<bool, Scene::COLORS> known = {};
+   std::vector<float> positions;
+   for (const PresentedImage& image : presented)
+      positions.push_back(FindObject(image));
+   const auto is_own = [&](float position) { return std::abs(position - std::round(position)) < 0.25f; };
+   if (std::ranges::none_of(positions, is_own))
+      return Report(false, "the images", "none is the app's");
+   for (size_t i = 0; i < presented.size(); i++)
+   {
+      const uint32_t object_x = Scene::FIRST_X + uint32_t(std::lround(std::max(positions[i], 0.f))) * Scene::STEP;
+      for (uint32_t texel = 0; texel < presented[i].extent.width * presented[i].extent.height && is_own(positions[i]); texel++)
+      {
+         const uint32_t x = texel % presented[i].extent.width, y = texel / presented[i].extent.width, color = Scene::GetColor(x, y, object_x, true);
+         if (!std::exchange(known[color], true))
+            palette[color] = GetTexel(presented[i], x, y);
+      }
+   }
+
+   // What the SDKs' guides make of a translucent UI, from the frame after the generated one. DLSS-G blends the presented values, which only equals
+   // the app's blend in SDR. FSR finds the UI by the image without it, and leaves its pixels as they are in that frame, with the scene behind them.
+   const auto get_translucent = [&](uint32_t x, uint32_t y, uint32_t object_x) {
+      const uint32_t next_x = object_x + Scene::STEP / 2;
+      const Color &shown = palette[Scene::GetColor(x, y, next_x, true)], &behind = palette[Scene::GetColor(x, y, object_x, false)], &next = palette[Scene::GetColor(x, y, next_x, false)];
+      const float through = fsr ? 0.f : 1.f - float(Scene::TRANSLUCENT[0] >> 24) / 255.f;
+      Color result;
+      for (size_t i = 0; i < result.size(); i++)
+         result[i] = shown[i] + through * (behind[i] - next[i]);
+      return result;
+   };
+   uint32_t generated = 0;
+   float worst_step = 0.f, worst_place = 0.f;
+   Difference app, background;
+   float ui = 0.f, translucent = 0.f, translucent_guide = 0.f, guide = 0.f, object = 0.f, stripes = 0.f; // The worst image's means
+   for (size_t i = 0; i < presented.size(); i++)
+   {
+      if (i > 0)
+         worst_step = std::max(worst_step, std::abs(positions[i] - positions[i - 1] - 0.5f));
+      const PresentedImage& image = presented[i];
+      const bool is_generated = !is_own(positions[i]);
+      // The nearest place it can be in
+      const float place = is_generated ? std::floor(positions[i]) + 0.5f : std::round(positions[i]);
+      const uint32_t object_x = Scene::FIRST_X + uint32_t(std::max(place, 0.f) * Scene::STEP);
+      const Scene::Rect at = Scene::GetObject(object_x);
+      generated += is_generated;
+      worst_place = std::max(worst_place, std::abs(positions[i] - place) * Scene::STEP);
+      constexpr uint32_t EDGE = 12; // What the object uncovers has to be made up
+      const Scene::Rect inside = {at.left + EDGE, at.top + EDGE, at.right - EDGE, at.bottom - EDGE}, around = {at.left - EDGE, at.top - EDGE, at.right + EDGE, at.bottom + EDGE};
+      Difference of_ui, of_translucent, of_translucent_guide, of_guide, of_object, of_stripes;
+      for (uint32_t y = 0; y < image.extent.height; y++)
+      {
+         for (uint32_t x = 0; x < image.extent.width; x++)
+         {
+            const float difference = GetDifference(GetTexel(image, x, y), palette[Scene::GetColor(x, y, object_x, true)]);
+            if (!is_generated)
+               app.Add(difference);
+            else if (Scene::UI.Has(x, y))
+               of_ui.Add(difference);
+            else if (Scene::TRANSLUCENT_UI.Has(x, y) && (inside.Has(x, y) || !around.Has(x, y)))
+            {
+               const Color expected = get_translucent(x, y, object_x);
+               of_translucent.Add(difference);
+               of_translucent_guide.Add(GetDifference(GetTexel(image, x, y), expected));
+               of_guide.Add(GetDifference(expected, palette[Scene::GetColor(x, y, object_x, true)]));
+            }
+            else if (inside.Has(x, y))
+               (y < Scene::STRIPES_TOP ? of_object : of_stripes).Add(difference);
+            else if (!around.Has(x, y))
+               background.Add(difference);
+         }
+      }
+      ui = std::max(ui, of_ui.GetMean());
+      translucent = std::max(translucent, of_translucent.GetMean());
+      translucent_guide = std::max(translucent_guide, of_translucent_guide.GetMean());
+      guide = std::max(guide, of_guide.GetMean());
+      object = std::max(object, of_object.GetMean());
+      stripes = std::max(stripes, of_stripes.GetMean());
+   }
+   const auto report = [&](bool passed, const char* what, const char* format, auto... values) {
+      char detail[128];
+      snprintf(detail, sizeof(detail), format, values...);
+      Report(passed, what + when, detail);
+   };
+   report(app.largest < 0.003f, "the app's own images", "%.4f off", app.largest);
+   report(generated == KEPT / 2 && worst_step < 0.25f && worst_place < 3.f, "one image between two of the app's", "%u of %u, the object %.1f pixels off the middle", generated, KEPT, worst_place);
+   report(object < 0.003f && stripes < 0.003f, "the object in them", "%.4f off, its stripes %.4f", object, stripes);
+   report(ui < 0.003f, "the UI in them", "%.4f off", ui);
+   report(fsr ? translucent_guide < 0.003f : translucent < std::max(0.003f, guide), "the translucent UI in them", "%.4f off, %.4f by the SDK's guide, %.4f between the two", translucent, guide, translucent_guide);
+   report(background.largest < 0.03f, "the background in them", "%.4f off", background.largest);
+   // PQ's of 203 nits, the paper white of the run. Luma presents SDR where the surface has no HDR10.
+   const float white = presented[0].color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? 0.5806f : 1.f;
+   Report(GetDifference(palette[Scene::WHITE_INDEX], {white, white, white}) < 0.004f && GetDifference(palette[Scene::BLACK_INDEX], {}) < 0.002f, "the levels of white and black" + when,
+      std::to_string(palette[Scene::WHITE_INDEX][1]) + ", " + std::to_string(palette[Scene::BLACK_INDEX][1]));
+   for (size_t i = 0; i < presented.size() && failures != failures_before; i++)
+   {
+      std::ofstream file("presented_" + std::to_string(i) + ".ppm", std::ios::binary);
+      file << "P6 " << presented[i].extent.width << " " << presented[i].extent.height << " 255\n";
+      for (uint32_t texel = 0; texel < presented[i].extent.width * presented[i].extent.height; texel++)
+      {
+         for (const float channel : GetTexel(presented[i], texel % presented[i].extent.width, texel / presented[i].extent.width))
+            file.put(char(std::lround(channel * 255.f)));
+      }
+   }
+}
+
+// The window with the focus: its process, class and title
+std::string GetFocused()
+{
+   const HWND window = GetForegroundWindow();
+   DWORD process_id = 0;
+   char path[MAX_PATH] = "?", name[64] = "", title[64] = "";
+   GetWindowThreadProcessId(window, &process_id);
+   if (const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id))
+   {
+      DWORD length = MAX_PATH;
+      QueryFullProcessImageNameA(process, 0, path, &length);
+      CloseHandle(process);
+   }
+   GetClassNameA(window, name, sizeof(name));
+   GetWindowTextA(window, title, sizeof(title));
+   return std::string(path).substr(std::string_view(path).find_last_of('\\') + 1) + " " + std::to_string(process_id) + " (" + name + ", \"" + title + "\")";
+}
+
+// Only one window has the focus: the apps that generate take turns, each from a TakeFocus to EndFocusTurn or its end
+HANDLE focus_turn = nullptr;
+bool has_turn = false;
+
+void EndFocusTurn()
+{
+   if (!std::exchange(has_turn, false))
+      return;
+   SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+   ReleaseMutex(focus_turn);
+}
+
+// DLSS-G only generates for the foreground window, and Windows gives it to the process of the last input. FSR needs no focus, but its images come out of order beside another app that generates.
+void TakeFocus(HWND window)
+{
+   if (!std::exchange(has_turn, true))
+   {
+      if (!focus_turn)
+         focus_turn = CreateMutexW(nullptr, FALSE, L"LumaTestFocus");
+      DWORD result = WAIT_TIMEOUT;
+      const uint64_t start = GetTickCount64();
+      do
+      {
+         PumpMessages(); // Windows puts a window of its own, with the focus, over one that takes none for 5 seconds
+         result = MsgWaitForMultipleObjects(1, &focus_turn, FALSE, 100, QS_ALLINPUT);
+      } while ((result == WAIT_TIMEOUT || result == WAIT_OBJECT_0 + 1) && GetTickCount64() - start < 120'000);
+      if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED_0) // Abandoned: by one that failed
+         Fail("the others' apps didn't end their turns with the focus", result);
+      SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS); // The images' order depends on the providers' threads, and other apps run beside it
+   }
+   for (int i = 0; i < 100 && GetForegroundWindow() != window; i++)
+   {
+      keybd_event(VK_MENU, 0, 0, 0);
+      SetForegroundWindow(window);
+      keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+      Sleep(25);
+   }
+   if (GetForegroundWindow() != window)
+      Fail(("the window can't get the focus, " + GetFocused() + " has it").c_str(), 0);
+}
+
+// The user, or another program, can take it back: what fails after that says nothing about Luma. Told once.
+void CheckFocus(HWND window, const std::string& what)
+{
+   static bool lost = false;
+   if (!lost && GetForegroundWindow() != window)
+   {
+      lost = true;
+      Report(false, "the focus, " + what, GetFocused() + " took it, and nothing is generated without it: run this again without using the PC");
+   }
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+   RequireGpuLock();
+   if (argc < 4)
+      Fail("usage: nvidia|amd generates|idle <the module's vulkan-1.dll> [device extensions]", argc);
+   const bool amd = strcmp(argv[1], "amd") == 0;
+   const bool generates = strcmp(argv[2], "generates") == 0;
+   SetEnvironmentVariableA("LUMA_TEST_FRAME_GENERATION", "1"); // The module's option
+   const std::string_view mode = argc > 4 ? argv[4] : "";
+   const bool once = mode == "once", fsr = mode == "fsr", transfer = mode == "transfer", compute = transfer || mode == "compute", d3d11 = mode.starts_with("d3d11"), only_other = mode == "other";
+   const bool hdr = GetEnvironmentVariableA("LUMA_TEST_HDR", nullptr, 0) != 0; // The module's output mode
+   if (d3d11)
+      SetEnvironmentVariableA("LUMA_TEST_D3D11", "1");
+   luma = LoadLibraryA(argv[3]);
+   if (!luma)
+      Fail("the module's vulkan-1.dll", GetLastError());
+   // What the last present did, and the setting (off or the provider of the start), with or without the module's images
+   const auto get_state = reinterpret_cast<const char* (*)()>(GetProcAddress(luma, "LumaFrameGenerationState"));
+   const auto set = reinterpret_cast<void (*)(bool, bool)>(GetProcAddress(luma, "LumaFrameGenerationSet"));
+   const auto upscales = reinterpret_cast<bool (*)()>(GetProcAddress(luma, "LumaFrameGenerationUpscales"));
+   const auto run_d3d11_dlss = reinterpret_cast<const char* (*)()>(GetProcAddress(luma, "LumaD3D11Dlss"));
+   const auto set_setting = reinterpret_cast<bool (*)(const char*, const char*)>(GetProcAddress(luma, "LumaSettingSet"));
+   const auto set_scene = reinterpret_cast<void (*)(VkBuffer, Scene::Jitter)>(GetProcAddress(luma, "LumaFrameGenerationScene"));
+   OverlayControl overlay;
+   if (!get_state || !set || !upscales || !run_d3d11_dlss || !set_scene || !set_setting || !overlay.Load(luma))
+      Fail("the module isn't this test's", 0);
+   ID3D11Device* d3d11_device = nullptr;
+   if (d3d11)
+   {
+      const auto create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(LoadLibraryW(L"d3d11.dll"), "D3D11CreateDevice"));
+      if (const HRESULT created = create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &d3d11_device, nullptr, nullptr); FAILED(created))
+         Fail("D3D11CreateDevice", created);
+   }
+
+   App app;
+   app.extensions.insert(app.extensions.end(), argv + 4 + (once || fsr || compute || d3d11 || only_other), argv + argc);
+   constexpr const wchar_t* TITLE = L"Luma Vulkan frame generation test";
+   app.window = generates ? CreateAppWindow(TITLE, 640, 360, SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW) : CreateAppWindow(TITLE, 640, 360);
+   CreateInstance("Luma frame generation test", VK_API_VERSION_1_2, &OnFrameGenerationMessage, {"VK_LAYER_LUMA_present", VALIDATION_LAYER}); // What the first does is validated too
+   const HMODULE layer_module = GetModuleHandleW(L"PresentLayer.dll");
+   layer = {reinterpret_cast<PresentLayerCapture>(GetProcAddress(layer_module, "Capture")), reinterpret_cast<PresentLayerGet>(GetProcAddress(layer_module, "GetPresented")),
+      reinterpret_cast<PresentLayerCountIdles>(GetProcAddress(layer_module, "CountIdles")), reinterpret_cast<PresentLayerRefusePass>(GetProcAddress(layer_module, "RefusePass")),
+      reinterpret_cast<PresentLayerRefuseFramebuffer>(GetProcAddress(layer_module, "RefuseFramebuffer")),
+      reinterpret_cast<PresentLayerHideCompute>(GetProcAddress(layer_module, "HideCompute"))};
+   if (!layer.capture || !layer.get || !layer.count_idles || !layer.refuse_pass || !layer.refuse_framebuffer || !layer.hide_compute)
+      Fail("PresentLayer.dll", 0);
+   FindGpu(argv[1]);
+   app.family = FindGraphicsFamily();
+   app.present_family = compute ? FindComputeFamily() : app.family;
+   if (app.present_family == UINT32_MAX)
+      Fail("no queue without graphics", 0);
+   if (transfer)
+      layer.hide_compute();
+   app.surface = CreateSurface(app.window, app.present_family);
+   const bool with_other = generates && !hdr && (fsr || only_other);
+   if (with_other)
+   {
+      const HWND other_window = CreateAppWindow(L"Luma Vulkan frame generation test, the other window", OTHER_EXTENT.width, OTHER_EXTENT.height, SW_HIDE);
+      SetWindowPos(other_window, nullptr, 0, 500, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+      app.other_surface = CreateSurface(other_window, app.family);
+   }
+
+   const auto expect_d3d11_dlss = [&](const std::string& when) {
+      if (mode != "d3d11dlss")
+         return;
+      const char* const error = run_d3d11_dlss();
+      Report(!error, "D3D11's DLSS, " + when, error ? error : "upscales");
+   };
+   // The state after a few frames, or as soon as it's the wanted one: an SDK takes some to start
+   const auto expect = [&](Presenter& presenter, const std::string& what, const std::string& wanted, int frames = 240) {
+      std::string state;
+      for (int i = 0; i < frames && state != wanted; i++)
+      {
+         presenter.Present();
+         state = i < 8 ? "" : get_state(); // What it was before the step
+      }
+      CheckFocus(app.window, what);
+      Report(state == wanted, what, state + (state == wanted ? "" : " instead of " + wanted));
+   };
+   // DLSS has nothing to do with whether frames are generated
+   const auto expect_dlss = [&](Presenter& presenter, const std::string& what) {
+      bool done = amd;
+      for (int i = 0; i < 240 && !done; i++)
+      {
+         presenter.Present();
+         done = i >= 8 && upscales();
+      }
+      Report(done, what + ", DLSS", done ? "upscales" : "doesn't upscale");
+   };
+   // Check.py knows the others' reasons
+   const auto expect_none = [&](Presenter& presenter, const std::string& what, std::string_view reason) {
+      for (int i = 0; i < 30; i++)
+         presenter.Present();
+      const std::string_view state = get_state();
+      Report(state.starts_with("no provider: ") && state.contains(reason), what, std::string(state));
+   };
+   const auto expect_shown = [](Presenter& presenter, const char* what, uint32_t width) {
+      constexpr uint32_t COUNT = 4;
+      layer.capture(COUNT, width);
+      for (uint32_t i = 0; i < 2 * COUNT; i++)
+         presenter.Present();
+      PresentedImage image;
+      const bool shown = layer.get(COUNT - 1, &image);
+      Report(shown && GetDifference(GetTexel(image, 10, 10), {0.25f, 0.5f, 0.75f}) < 0.003f, what, shown ? "shows the app's color" : "isn't presented");
+   };
+   const std::string on = "generating 2 frames with hudless and ui", off = "presenting 1 frames";
+   // Its presents go past the provider, whose swapchain the app keeps
+   const auto expect_detached = [&](Presenter& presenter, const std::string& where) {
+      overlay.set(true, 203.f);
+      overlay.detach(true);
+      for (int i = 0; i < 60 && !overlay.GetWindow(); i++)
+         presenter.Present();
+      const HWND window = overlay.GetWindow();
+      Report(window, "the detached overlay" + where, window ? "has its window" : "has no window");
+      for (int i = 0; i < 8; i++)
+         presenter.Present();
+      TakeFocus(app.window); // From the overlay's
+      expect(presenter, "with the detached overlay" + where, on);
+      CheckImages(presenter, set_scene, fsr, ", with the detached overlay" + where);
+      CheckFocus(app.window, "with the detached overlay");
+      RECT client = {};
+      GetClientRect(window, &client);
+      layer.capture(4, uint32_t(client.right));
+      PresentedImage image;
+      bool shown = false;
+      for (int i = 0; i < 120 && !shown; i++)
+      {
+         presenter.Present();
+         shown = layer.get(3, &image);
+      }
+      Report(shown && image.extent.height == uint32_t(client.bottom), "the overlay's own window" + where, shown ? "is presented" : "isn't presented");
+      overlay.detach(false);
+      overlay.set(false, 203.f);
+      for (int i = 0; i < 8; i++)
+         presenter.Present();
+      Report(!overlay.GetWindow(), "the overlay put back" + where, overlay.GetWindow() ? "still has its window" : "is closed");
+      TakeFocus(app.window);
+   };
+   const auto wait_until_closed = [](Presenter& presenter) {
+      printf("ready\n");
+      fflush(stdout);
+      WatchStdin();
+      while (!quit)
+         presenter.Present();
+   };
+   const auto report_end = [] {
+      Report(validation_errors == 0, "validation", std::to_string(validation_errors) + " errors, " + std::to_string(sdk_errors) + " of the SDK's own, " + std::to_string(sleep_races) + " of its sleep and present");
+      printf("%d failures\n", failures);
+      fflush(stdout);
+      return failures ? 1u : 0u;
+   };
+   {
+      Presenter presenter(app);
+      presenter.CreateSwapchain(640, 360);
+      if (generates)
+      {
+         TakeFocus(app.window);
+         expect(presenter, "generation", on);
+         if (!d3d11 && !only_other) // The first run's
+         {
+            CheckImages(presenter, set_scene, fsr);
+            CheckImages(presenter, set_scene, fsr, ", with a jittered camera", true);
+            CheckFocus(app.window, "after the images");
+         }
+         if (with_other)
+         {
+            expect_detached(presenter, "");
+            presenter.CreateOther();
+            presenter.CreateSwapchain(640, 360); // Luma's size is the last one's
+            expect(presenter, "with another swapchain in the same presents", on);
+            CheckImages(presenter, set_scene, fsr, ", with another swapchain");
+            expect_shown(presenter, "the other swapchain", OTHER_EXTENT.width);
+            presenter.DestroyOther();
+            presenter.CreateOther(true);
+            presenter.CreateSwapchain(640, 360);
+            expect(presenter, "with another window's own presents", on);
+            CheckImages(presenter, set_scene, fsr, ", with another window's own presents");
+            expect_shown(presenter, "the other window", OTHER_EXTENT.width);
+            expect_detached(presenter, " of the other window");
+            // NVIDIA's driver 610.88 reads a null pointer in vkDestroyDevice once DLSS-G has generated and another swapchain was made beside its own,
+            // presented or not. The device is left to the process's end there, so nothing checks that a game with two windows closes. A newer driver goes on.
+            VkPhysicalDeviceProperties properties = {};
+            vkGetPhysicalDeviceProperties(physical_device, &properties);
+            constexpr uint32_t CRASHING_DRIVER = 610u << 22 | 88u << 14;
+            if (only_other && properties.driverVersion <= CRASHING_DRIVER)
+            {
+               printf("  skipped: the end of a device with two swapchains after DLSS-G, NVIDIA's driver up to 610.88 crashes in it\n");
+               wait_until_closed(presenter);
+               presenter.DestroySwapchain();
+               presenter.DestroyOther();
+               TerminateProcess(GetCurrentProcess(), report_end()); // ExitProcess would run the destructors of what uses the device
+            }
+            presenter.DestroyOther();
+         }
+         set(false, true);
+         expect(presenter, "turned off", off);
+         set(true, true);
+         expect(presenter, "turned on again", on);
+         set(true, false);
+         expect(presenter, "a frame without depth and motion vectors", off);
+         set(true, true);
+         expect(presenter, "with them again", on);
+         const uint32_t idles = layer.count_idles();
+         presenter.CreateSwapchain(800, 450, false);
+         Report(layer.count_idles() == idles, "a new swapchain", "is made without a wait for the whole device, whose queues other threads can be using");
+         if (fsr)
+            layer.refuse_framebuffer(); // That of the first image without the UI, which the image's next present makes again
+         expect(presenter, "a new swapchain in place of the old one", on);
+         presenter.DestroySwapchain();
+         if (fsr)
+         {
+            layer.refuse_pass(); // Composition's, once the provider has a swapchain
+            presenter.CreateSwapchain(720, 400);
+            expect_shown(presenter, "the app's own swapchain when Luma can't draw to the provider's", 720);
+            presenter.DestroySwapchain(); // The library can't replace a swapchain that isn't its own
+         }
+         presenter.CreateSwapchain(720, 400);
+         expect(presenter, "a new swapchain after the old one", on);
+         set(false, true);
+         presenter.CreateSwapchain(640, 360);
+         expect(presenter, "a new swapchain while it's off", off);
+         set(true, true);
+         expect(presenter, "turned on after it", on);
+         // On a display whose HDR is on already: Luma would turn it on
+         for (const char* const output : GetEnvironmentVariableA("LUMA_TEST_SWITCHES", nullptr, 0) != 0 ? std::vector{"HDR10", "SDR"} : std::vector<const char*>())
+         {
+            const std::string name = std::string("switched to ") + output;
+            presenter.replacements = 1;
+            set_setting("Luma.Display.OutputMode", output);
+            expect(presenter, name, on);
+            Report(presenter.replacements == 0, name + ", its swapchain", presenter.replacements ? "is still the old one" : "was made again");
+         }
+      }
+      else
+      {
+         expect_none(presenter, "without a provider", "");
+         presenter.CreateSwapchain(800, 450);
+         expect_none(presenter, "without a provider, another swapchain", "");
+      }
+      expect_dlss(presenter, "the first device");
+      expect_d3d11_dlss("with the first device");
+      wait_until_closed(presenter);
+   }
+   EndFocusTurn();
+   expect_d3d11_dlss("after the first device");
+   for (const std::string what : once ? std::vector<const char*>() : std::vector{"another device", "a third one"})
+   {
+      // Streamline has one device per process
+      app.uses_instance_functions = what == "a third one";
+      Presenter presenter(app);
+      presenter.CreateSwapchain(640, 360);
+      if (app.uses_instance_functions)
+         presenter.SetHdrMetadata();
+      if (generates && fsr)
+      {
+         TakeFocus(app.window);
+         expect(presenter, what, on);
+         EndFocusTurn();
+      }
+      else
+         expect_none(presenter, what, generates ? "restart the game" : "");
+      expect_dlss(presenter, what);
+   }
+   expect_d3d11_dlss("after the last device");
+   vkDestroySurfaceKHR(instance, app.surface, nullptr);
+   if (with_other)
+      vkDestroySurfaceKHR(instance, app.other_surface, nullptr);
+   if (d3d11_device)
+      d3d11_device->Release();
+   ExitProcess(report_end());
+}

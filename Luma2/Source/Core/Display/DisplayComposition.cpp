@@ -334,13 +334,6 @@ std::optional<Pass> Plan(const Inputs& inputs)
    return pass;
 }
 
-Pass MakeHudlessPass(const Pass& pass)
-{
-   Pass hudless = pass;
-   hudless.data.Stages &= ~((1u << uint32_t(Stage::UI)) | (1u << uint32_t(Stage::DevelopmentViews)));
-   return hudless;
-}
-
 bool ReadsEncoded(const Pass& pass)
 {
    return pass.data.InputMode == 0 && Resources::LumaCBuffers::cb_luma_global_settings.DisplayComposition.PostProcessSpaceType != 1;

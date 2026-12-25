@@ -69,16 +69,23 @@ using Functions = std::bitset<size_t(Function::Count)>;
 } // namespace D3D12
 
 namespace Vulkan {
-// The Vulkan functions hooked on request. Instance, surface, device, swapchain creation/destruction and QueuePresentKHR are always hooked.
+// The Vulkan functions hooked on request, in groups (LUMA_VULKAN_HOOKED_FUNCTIONS). Instance, surface, device, swapchain creation/destruction
+// and QueuePresentKHR are always hooked.
 enum class Function : uint32_t
 {
-   CreateShaderModule,
-   CreateGraphicsPipelines,
-   CreateComputePipelines,
-   CreateImage,
-   CreateBuffer,
-   CmdDraw,
-   CmdDispatch,
+   ShaderModule, // Creation and destruction, as in the ones below
+   Pipeline,
+   Resource, // Images, buffers, their views and samplers
+   Memory, // Buffers bound to memory, and what the game maps
+   Descriptor, // Set layouts, sets and their updates
+   RenderPass, // Render passes and framebuffers, and their commands
+   CommandBuffer, // Allocation, begin and secondary ones
+   Queue, // Submits and waits. Always hooked.
+   State, // Pipelines, descriptor sets, push constants and dynamic state set on a command buffer
+   Draw, // Direct and indirect
+   Dispatch,
+   Copy, // Copies, blits, resolves, buffer fills, and mapped memory's flushes
+   Clear, // Outside a render pass's load
 
    Count,
 };

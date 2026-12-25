@@ -18,6 +18,7 @@ struct BackendReply
    bool supported = false;
    bool auto_selectable = false;
    std::string provider_version;
+   std::string refusal; // Why it can't run what the game draws now
 };
 
 struct FgStateReply
@@ -109,7 +110,7 @@ std::string SrState(const Request& request)
    {
       const Effects::SR::Capabilities& cap = info.backends[i];
       reply.backends.push_back({std::string(Effects::SR::GetTypeName(Effects::SR::Type(i))), cap.initialized, cap.supported, cap.auto_selectable,
-         cap.provider_version});
+         cap.provider_version, cap.refusal});
    }
    reply.ignored_args = GetIgnoredArgs(request, {});
    return Utils::Json::Write(reply);

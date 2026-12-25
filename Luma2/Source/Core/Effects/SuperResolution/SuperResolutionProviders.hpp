@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <functional>
 #include <tuple>
 #include <utility>
@@ -18,9 +19,10 @@ struct Provider
    static constexpr Type type = Kind;
    static constexpr auto initialize = Initialize;
    State state;
+   uint32_t unselected_frames = 0; // Of ReleaseUnselected
 };
 
-// Every provider remains resident. Visiting a different type changes neither its object nor its history.
+// Every provider remains initialized. Visiting a different type changes neither its object nor its history: ReleaseUnselected does, later.
 // Tuple order is initialization order, including D3D12's requirement that FSR 4 initializes before FSR 3.
 template <typename... Providers>
 struct Set
@@ -59,6 +61,25 @@ template <typename... Providers, typename Fn>
 bool Visit(Set<Providers...>& set, Type type, Fn&& fn)
 {
    return std::apply([&](auto&... provider) { return ((type == Providers::type && std::invoke(fn, provider)) || ...); }, set.providers);
+}
+
+// Once a frame: calls `release` once for each provider that hasn't been `selected` for `frames` of these calls (0: never). It gives back what
+// the provider made to draw (a vendor's context, histories), which its next draw makes again. By selection and not by draws, so a menu or a
+// loading screen releases nothing. True if it was called.
+template <typename... Providers, typename Fn>
+bool ReleaseUnselected(Set<Providers...>& set, Type selected, uint32_t frames, Fn&& release)
+{
+   bool released = false;
+   ForEach(set, [&](auto& provider) {
+      if (provider.type == selected)
+         provider.unselected_frames = 0;
+      else if (provider.unselected_frames < frames && ++provider.unselected_frames == frames)
+      {
+         std::invoke(release, provider);
+         released = true;
+      }
+   });
+   return released;
 }
 } // namespace Providers
 } // namespace SR

@@ -128,7 +128,7 @@ const std::array SETTINGS = {
 
 // ---- LumaSettings from the state and the settings ----
 
-void Write()
+void Write(bool restores = false)
 {
    CB::LumaGlobalSettings& settings = Resources::LumaCBuffers::cb_luma_global_settings;
    if (!HasHdrOutput())
@@ -168,7 +168,7 @@ void Write()
       settings.PeakWhiteNits = peak > 0.f ? peak : display.peak_nits;
       settings.DisplayMode = 1;
    }
-   if (has_output_mode)
+   if (has_output_mode && (!restores || settings.DisplayMode == 1))
       System::Display::UpdateHdr10PlusGaming(&display, settings.DisplayMode == 1);
    Resources::LumaCBuffers::MarkSettingsDirty();
 }
@@ -219,7 +219,7 @@ void Register()
    Settings::AddChangeListener(&OnSettingChanged);
 }
 
-void ApplyOutputMode(bool hdr, const System::Display::Info& info, HWND window, bool shader_sdr)
+void ApplyOutputMode(bool hdr, const System::Display::Info& info, HWND window, bool shader_sdr, bool restores)
 {
    const bool first_apply = !has_output_mode;
    const bool sdr_white_changed = display.sdr_white_nits != info.sdr_white_nits;
@@ -231,13 +231,13 @@ void ApplyOutputMode(bool hdr, const System::Display::Info& info, HWND window, b
    display = info;
    if (info.peak_nits >= System::Display::MIN_PEAK_NITS)
       Settings::SetDefault(Keys::PEAK_WHITE, info.peak_nits);
-   if ((first_apply || sdr_white_changed) && Settings::Get(Display::Keys::LINK_OS_WHITE_LEVEL) && hdr && info.hdr_enabled && info.sdr_white_nits >= System::Display::SRGB_WHITE_NITS)
+   if (!restores && (first_apply || sdr_white_changed) && Settings::Get(Display::Keys::LINK_OS_WHITE_LEVEL) && hdr && info.hdr_enabled && info.sdr_white_nits >= System::Display::SRGB_WHITE_NITS)
    {
       syncing_os_white = true;
       Settings::Set(Display::Keys::PAPER_WHITE, std::clamp(info.sdr_white_nits, System::Display::SRGB_WHITE_NITS, System::Display::MAX_OS_SDR_WHITE_NITS));
       syncing_os_white = false;
    }
-   Write();
+   Write(restores);
 }
 
 void SetUnmanaged()

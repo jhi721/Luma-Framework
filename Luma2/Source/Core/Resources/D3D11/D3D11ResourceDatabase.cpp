@@ -22,6 +22,7 @@
 #include "Resources/D3D11/D3D11Mirrors.hpp"
 #include "Resources/D3D11/D3D11ResourceAllocator.hpp"
 #include "Resources/ResourceDatabase.hpp"
+#include "Resources/ResourcePool.hpp"
 #include "Resources/ResourceTagPolicy.hpp"
 #include "Resources/ResourceMirrors.hpp"
 #include "Resources/TextureLoader.hpp"
@@ -541,6 +542,7 @@ void ClearFrameTags(ID3D11Device* device)
       device_resources->objects[index].runtime.tagged_srv.Reset();
       device_resources->objects[index].runtime.policy.ClearFrame();
    }
+   Allocator::D3D11::ReleaseIdle(device, Pool::GetOptions().idle_evict_frames);
 }
 
 void Invalidate(ID3D11Device* device, Invalidation reason)

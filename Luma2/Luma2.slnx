@@ -12,6 +12,11 @@
       <Platform Solution="*|Win32" Project="x64" />
       <Build Solution="*|Win32" Project="false" />
     </Project>
+    <Project Path="Source/Tools/VulkanDrawTest/VulkanDrawTest.vcxproj" Id="5c1e7a5b-0e0c-4e0b-9b0f-6d2b51a3c7e4" />
+    <Project Path="Source/Tools/VulkanSrTest/VulkanSrBridgeTest.vcxproj" Id="4e6a1c83-52d7-4f0b-9c1e-7ab3f2d86c15">
+      <Build Solution="*|Win32" Project="false" />
+    </Project>
+    <Project Path="Source/Tools/VulkanSrTest/VulkanSrTest.vcxproj" Id="9d3b0f52-7c41-4b8e-a6f3-2e8c5d10b7a9" />
   </Folder>
   <Folder Name="/Games/">
     <Project Path="Source/Games/Arkham Engine/Arkham Engine.vcxproj" Id="6759e461-5ed5-49cb-9676-72157f81db41" />

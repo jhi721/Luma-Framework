@@ -43,9 +43,14 @@ struct SwapchainInfo
    uint32_t height = 0;
    VkFormat format = VK_FORMAT_UNDEFINED;
    VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+   VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
    uint32_t image_count = 0;
    PresentationPath path = PresentationPath::NativeVulkan;
    const void* dxgi_swapchain = nullptr;
+   VkImageLayout present_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; // Of its images after Luma's work: a frame generation SDK can want another
+   bool low_latency = false; // Made for Reflex (VK_NV_low_latency2)
+   bool concurrent = false; // Its images belong to several queue families at once
+   bool exclusive_replaced = false; // The game's exclusive fullscreen is a borderless window
 };
 
 // Thread-local scope set around vkCreateSwapchainKHR so DXGIHandlers can detect driver-internal Vulkan-on-DXGI swapchains

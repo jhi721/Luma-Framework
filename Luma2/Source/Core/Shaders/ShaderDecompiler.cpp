@@ -16,6 +16,7 @@
 #include "Shaders/ShaderCompiler.hpp"
 #include "Shaders/ShaderContainer.hpp"
 #include "Shaders/ShaderDefines.hpp"
+#include "Shaders/ShaderSpirv.hpp"
 #include "System/JobQueue.hpp"
 #include "System/Modules.hpp"
 #include "System/Paths.hpp"
@@ -27,6 +28,7 @@ namespace Decompiler {
 namespace {
 std::mutex mutex;
 std::unordered_map<std::string, Result> results;
+std::mutex tool_mutex; // One tool at a time: two of a shader would share their files
 
 std::string MakeKey(uint32_t hash, std::string_view tag)
 {
@@ -38,7 +40,7 @@ std::filesystem::path GetCachePath(std::string_view key)
    return System::Paths::GetShaderCache() / L"Decomp" / std::format("{}.hlsl", key);
 }
 
-std::filesystem::path FindDecompilerTool(std::wstring_view exe_name)
+std::filesystem::path FindDecompilerTool(std::string_view exe_name)
 {
    std::vector<std::filesystem::path> candidates = {
       System::Paths::GetRoot() / L"Decompilers" / exe_name,
@@ -100,30 +102,69 @@ bool RunProcessCapture(const std::wstring& command_line, const std::filesystem::
    return true;
 }
 
+// With the Vulkan SDK's SPIRV-Cross. HLSL has no ray tracing or mesh shaders there: GLSL then.
+Result DecompileSpirv(const std::filesystem::path& tool, const std::filesystem::path& code, const std::filesystem::path& output)
+{
+   Result result = {.state = State::Failed, .tool = "spirv-cross.exe"};
+   for (const std::wstring_view language : {L"--hlsl --shader-model 60", L"-V --version 460 --no-es"})
+   {
+      std::string messages;
+      DWORD exit_code = 1;
+      const std::wstring command = std::format(L"\"{}\" \"{}\" {} --output \"{}\"", tool.wstring(), code.wstring(), language, output.wstring());
+      if (!RunProcessCapture(command, code.parent_path(), messages, exit_code))
+      {
+         result.error = std::format("Failed to launch {}", Utils::Strings::ToUtf8(tool));
+         return result;
+      }
+      std::error_code error;
+      result.hlsl = exit_code == 0 ? ReadTextFile(output).value_or("") : "";
+      std::filesystem::remove(output, error);
+      if (!result.hlsl.empty())
+      {
+         result.state = State::Ready;
+         result.error.clear();
+         return result;
+      }
+      result.error += std::format("{}{} exited with code {}: {}", result.error.empty() ? "" : "\n", result.tool, exit_code, messages);
+   }
+   return result;
+}
+
 Result DecompileSync(const std::string& key, const Bytecode& bytecode)
 {
+   std::scoped_lock tool_lock(tool_mutex);
    const std::filesystem::path cache_path = GetCachePath(key);
    if (const std::optional<std::string> cached = ReadTextFile(cache_path); cached && !cached->empty())
       return {.state = State::Ready, .cached = true, .tool = "cache", .hlsl = *cached};
 
+   std::error_code error;
+   const auto keep = [&](std::string_view text) {
+      std::filesystem::create_directories(cache_path.parent_path(), error);
+      if (std::ofstream cache_out(cache_path, std::ios::binary | std::ios::trunc); cache_out)
+         cache_out.write(text.data(), std::streamsize(text.size()));
+   };
+   // Where it was kept before: GetFile's callers look for it in the new place
    if (const auto cached = ReadTextFile(System::Paths::GetCache() / L"Decomp" / cache_path.filename()); cached && !cached->empty())
+   {
+      keep(*cached);
       return {.state = State::Ready, .cached = true, .tool = "cache", .hlsl = *cached};
+   }
 
+   const bool is_spirv = Spirv::IsSpirv(bytecode);
    const bool is_dxil = Container::HasChunk(bytecode, "DXIL");
-   const std::wstring_view exe_name = is_dxil ? L"decomp.exe" : L"cmd_Decompiler.exe";
-   const std::string tool_name = is_dxil ? "decomp.exe" : "cmd_Decompiler.exe";
-   const std::filesystem::path tool_path = FindDecompilerTool(exe_name);
+   const std::string tool_name = is_spirv ? "spirv-cross.exe" : (is_dxil ? "decomp.exe" : "cmd_Decompiler.exe");
+   const std::filesystem::path tool_path = is_spirv ? Spirv::FindSdkFile(L"spirv-cross.exe") : FindDecompilerTool(tool_name);
    if (tool_path.empty())
    {
       return {
          .state = State::Failed,
          .tool = tool_name,
-         .error = is_dxil ? "RenoDX decomp.exe not found. Place decomp.exe in Luma2/External/Decompilers/ or Luma/Decompilers/ to decompile DXIL shaders."
-                          : "3DMigoto cmd_Decompiler.exe not found. Place cmd_Decompiler.exe in Luma2/External/Decompilers/ or Luma/Decompilers/.",
+         .error = is_spirv ? "spirv-cross.exe not found. Install the Vulkan SDK (VULKAN_SDK) to decompile SPIR-V shaders."
+            : is_dxil      ? "RenoDX decomp.exe not found. Place decomp.exe in Luma2/External/Decompilers/ or Luma/Decompilers/ to decompile DXIL shaders."
+                           : "3DMigoto cmd_Decompiler.exe not found. Place cmd_Decompiler.exe in Luma2/External/Decompilers/ or Luma/Decompilers/.",
       };
    }
 
-   std::error_code error;
    const std::filesystem::path work_dir = System::Paths::GetShaderCache() / L"Decomp" / L"Temp";
    std::filesystem::create_directories(work_dir, error);
    const std::filesystem::path cso_path = work_dir / std::format("{}.bin", key);
@@ -133,6 +174,15 @@ Result DecompileSync(const std::string& key, const Bytecode& bytecode)
       if (!out)
          return {.state = State::Failed, .tool = tool_name, .error = "Failed to write temporary shader binary for decompilation."};
       out.write(reinterpret_cast<const char*>(bytecode.data()), std::streamsize(bytecode.size()));
+   }
+
+   if (is_spirv)
+   {
+      Result result = DecompileSpirv(tool_path, cso_path, out_hlsl_path);
+      std::filesystem::remove(cso_path, error);
+      if (result.state == State::Ready)
+         keep(result.hlsl);
+      return result;
    }
 
    // Invoke RenoDX decomp.exe as "{cso} {hlsl} --flatten --use-do-while" with working_dir set to dxcompiler.dll's directory so
@@ -181,10 +231,7 @@ Result DecompileSync(const std::string& key, const Bytecode& bytecode)
       };
    }
 
-   std::filesystem::create_directories(cache_path.parent_path(), error);
-   if (std::ofstream cache_out(cache_path, std::ios::binary | std::ios::trunc); cache_out)
-      cache_out.write(hlsl.data(), std::streamsize(hlsl.size()));
-
+   keep(hlsl);
    return {.state = State::Ready, .cached = false, .tool = tool_name, .hlsl = std::move(hlsl)};
 }
 } // namespace
@@ -231,6 +278,24 @@ void Request(uint32_t hash, std::string_view tag, Bytecode bytecode)
          return System::Jobs::Outcome{};
       },
       System::Jobs::Priority::Low);
+}
+
+Result Decompile(uint32_t hash, std::string_view tag, const Bytecode& bytecode)
+{
+   if (Result known = GetResult(hash, tag); known.state == State::Ready)
+      return known;
+   const std::string key = MakeKey(hash, tag);
+   Result result = DecompileSync(key, bytecode);
+   std::scoped_lock lock(mutex);
+   Result& kept = results[key];
+   if (kept.state != State::Running) // Its job sets it
+      kept = result;
+   return result;
+}
+
+std::filesystem::path GetFile(uint32_t hash, std::string_view tag)
+{
+   return GetCachePath(MakeKey(hash, tag));
 }
 
 std::filesystem::path FindSourceFile(std::string_view file)

@@ -67,6 +67,8 @@ std::optional<Texture> Find(ID3D11Device* device, uint64_t key);
 void Release(ID3D11Device* device, uint64_t key, const SharedWith& shared = {});
 // Drops the textures whose description opted into `reason`
 void Invalidate(ID3D11Device* device, Database::Invalidation reason);
+// Once a frame: drops the textures whose description opted into Invalidation::Idle, after `frames` of these without use. 0: none.
+void ReleaseIdle(ID3D11Device* device, uint32_t frames);
 // Releases the D3D12 sides of replaced shared textures whose fence has passed
 void ReleaseRetired(ID3D11Device* device);
 

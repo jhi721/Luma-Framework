@@ -218,26 +218,27 @@ bool Draw(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, ID3D12Resource
    list->SetComputeRootSignature(state->root.Get());
    list->SetComputeRoot32BitConstants(0, sizeof(Constants) / 4, &constants, 0);
    const auto hashes = ShadersFor(p, normals != nullptr);
-   const auto dispatch = [&](Pass pass, UINT slot, ID3D12Resource* dest, UINT x, UINT y) {
+   const auto dispatch = [&](Pass pass, UINT slot, ID3D12Resource* dest) {
       if (dest != output) Transition(list, dest, READ, WRITE);
       auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
       gpu.ptr += UINT64(slot) * STRIDE * increment;
       list->SetComputeRootDescriptorTable(1, gpu);
       list->SetPipelineState(psos[pass]);
-      list->Dispatch((p.width + x - 1) / x, (p.height + y - 1) / y, 1);
+      const auto groups = Groups(p, pass);
+      list->Dispatch(groups[0], groups[1], groups[2]);
       Trace::Capture::RecordLumaPass(list, DB::GetName(hashes[pass]), ShaderStage::Compute);
       if (dest != output) Transition(list, dest, WRITE, READ);
    };
-   dispatch(Prefilter, 0, state->depth.Get(), 16, 16);
-   dispatch(Main, 1, ao[0].Get(), 8, 8);
+   dispatch(Prefilter, 0, state->depth.Get());
+   dispatch(Main, 1, ao[0].Get());
    Transition(list, state->lut.Get(), READ, COPY);
    for (UINT i = 1; i < p.denoise_passes; ++i)
-      dispatch(Denoise, 2 + ((i - 1) & 1), ao[i & 1].Get(), 16, 8);
+      dispatch(Denoise, 2 + ((i - 1) & 1), ao[i & 1].Get());
    D3D12_RESOURCE_BARRIER barrier = {};
    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
    barrier.UAV.pResource = output;
    list->ResourceBarrier(1, &barrier);
-   dispatch(Final, 4, output, p.denoise_passes ? 16 : 8, 8);
+   dispatch(Final, 4, output);
    list->ResourceBarrier(1, &barrier);
    // A graphics-only caller may have no compute root signature to replay.
    list->SetComputeRootSignature(nullptr);

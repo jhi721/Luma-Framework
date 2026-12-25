@@ -10,6 +10,7 @@
 #include <dxgi1_4.h>
 
 #include "Compatibility/DXGI/DXGIFidelityFXSpoofing.hpp"
+#include "Effects/SuperResolution/FfxCommon.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/ObjectLifetime.hpp"
 #include "Resources/D3D12/D3D12ResourceAllocator.hpp"
@@ -221,23 +222,7 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D12Graphi
    DestroyContext(state);
 
    ffxCreateContextDescUpscale desc = {};
-   desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-   desc.maxUpscaleSize = {settings.output_width, settings.output_height};
-   desc.maxRenderSize = settings.dynamic_resolution ? FfxApiDimensions2D{settings.output_width, settings.output_height}
-                                                    : FfxApiDimensions2D{settings.render_width, settings.render_height};
-   if (settings.auto_exposure)
-      desc.flags |= FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
-   if (settings.hdr)
-      desc.flags |= FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE;
-   if (settings.dynamic_resolution)
-      desc.flags |= FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
-   if (settings.inverted_depth)
-      desc.flags |= FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
-   if (settings.mvs_jittered)
-      desc.flags |= FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
-#if DEVELOPMENT
-   desc.flags |= FFX_UPSCALE_ENABLE_DEBUG_CHECKING | FFX_UPSCALE_ENABLE_DEBUG_VISUALIZATION;
-#endif
+   FfxCommon::SetCreateValues(desc, settings);
    desc.fpMessage = FfxMessageCallback;
 
    ffxCreateBackendDX12Desc backend = {};
@@ -321,7 +306,7 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D12GraphicsComm
    }
 
    ffxDispatchDescUpscale dispatch = {};
-   dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+   FfxCommon::SetDispatchValues(dispatch, state.settings, params);
    dispatch.commandList = command_list;
    dispatch.color = ffxApiGetResourceDX12(inputs.source_color, FFX_API_RESOURCE_STATE_COMPUTE_READ);
    dispatch.depth = ffxApiGetResourceDX12(inputs.depth_buffer, FFX_API_RESOURCE_STATE_COMPUTE_READ);
@@ -355,24 +340,6 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D12GraphicsComm
       dispatch.transparencyAndComposition = ffxApiGetResourceDX12(inputs.transparency_alpha, FFX_API_RESOURCE_STATE_COMPUTE_READ);
    dispatch.output = ffxApiGetResourceDX12(inputs.output_color, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
 
-   dispatch.upscaleSize = {state.settings.output_width, state.settings.output_height};
-   dispatch.renderSize = {params.render_width ? params.render_width : state.settings.render_width,
-      params.render_height ? params.render_height : state.settings.render_height};
-   dispatch.jitterOffset = {params.jitter_x, params.jitter_y};
-   dispatch.motionVectorScale = {params.mvs_scale.x, params.mvs_scale.y};
-   dispatch.preExposure = params.pre_exposure == 0.f ? 1.f : params.pre_exposure;
-   dispatch.cameraFovAngleVertical = params.vert_fov;
-   dispatch.cameraNear = state.settings.inverted_depth ? params.far_plane : params.near_plane;
-   dispatch.cameraFar = state.settings.inverted_depth ? params.near_plane : params.far_plane;
-   dispatch.viewSpaceToMetersFactor = 1.f;
-   dispatch.reset = params.reset;
-   dispatch.enableSharpening = params.user_sharpness >= 0.f;
-   dispatch.sharpness = dispatch.enableSharpening ? params.user_sharpness : 0.f;
-   dispatch.frameTimeDelta = (params.time_delta > 0.f ? params.time_delta : (1.f / 60.f)) * 1000.f;
-#if DEVELOPMENT
-   if (params.debug_view)
-      dispatch.flags |= FFX_UPSCALE_FLAG_DRAW_DEBUG_VIEW;
-#endif
    const ffxReturnCode_t ret = reinterpret_cast<PfnFfxDispatch>(state.fn_dispatch)(&state.context, &dispatch.header);
    if (ret != FFX_API_RETURN_OK && state.logged_errors++ < 10)
       Log::Error("SR: D3D12 FSR ffxDispatch failed, err = {}", ret);

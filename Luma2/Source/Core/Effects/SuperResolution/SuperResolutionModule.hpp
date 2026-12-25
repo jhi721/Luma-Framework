@@ -89,7 +89,7 @@ struct SettingsData
    uint32_t max_render_height = 1;
    uint32_t luma_taa_quality = 1; // 0 Low, 1 Medium, 2 High
 
-   bool operator==(const SettingsData& other) const;
+   bool operator==(const SettingsData&) const = default;
 };
 
 struct Capabilities
@@ -101,6 +101,7 @@ struct Capabilities
    std::string provider_version;
    uint32_t fsr4_supported_models = 0;
    bool requires_dx12_interop = false;
+   std::string refusal; // Vulkan: why it can't run what the game draws now, empty when it can
 };
 
 struct DrawParams
@@ -246,6 +247,8 @@ void ChooseActiveProvider(Record& record);
 // At the device's present: the user's choice applied, SRType and the sampler LOD bias set, the record published, the frame's draw
 // forgotten
 void UpdateAtPresent(Record& record, Device device);
+// Whether that present counts for Providers::ReleaseUnselected
+bool CanReleaseUnselected(const Record& record);
 // Empty without an active provider, or below its minimum size
 std::optional<Prepared> PrepareDraw(const Record& record, Device device, const DrawOverrides& overrides);
 void FinishDraw(Record& record, Device device, const Prepared& prepared, bool succeeded);
@@ -275,6 +278,8 @@ Hooks::D3D12::Functions GetD3D12Functions();
 // Runtime status snapshot (any thread) for UI, luma_status, and luma_sr_state
 void PublishRuntimeInfo(const RuntimeInfo& info);
 RuntimeInfo GetRuntimeInfo();
+// Why the user's choice doesn't run what the game draws now, Auto's first one. Empty when that's not why.
+std::string GetRefusal(const RuntimeInfo& info);
 std::array<bool, size_t(Provider::Count)> GetD3D11InteropRequirements();
 } // namespace SR
 } // namespace Effects

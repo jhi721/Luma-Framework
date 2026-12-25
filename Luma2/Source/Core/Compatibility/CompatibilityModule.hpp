@@ -20,7 +20,7 @@ struct Status
    std::string native_fg_provider;
    uint64_t sr_calls = 0;
    uint64_t fg_calls = 0;
-   uint64_t mirrored_resources = 0;
+   uint64_t mirrored_resources = 0; // On Vulkan: upgraded images the game passed with their old format
    uint64_t hdr_overrides = 0;
 };
 
@@ -36,6 +36,13 @@ void OnModuleLoaded(std::wstring_view name, void* base);
 // The game started its own FG (Streamline DLSS-G, native FSR FG or native XeSS-FG): Effects::FG stands down, so it never initializes
 // Streamline twice or wraps a swapchain twice
 bool HasNativeFg();
+
+// The game, or a plugin of its, started Streamline and didn't shut it down. Luma never calls slInit then.
+bool HasGameStreamline();
+// The same for NGX on Vulkan, where Luma's shutdown would end the game's too
+bool HasGameVulkanNgx();
+// Luma loaded NGX for its first Vulkan device, before there was one
+void WatchVulkanNgx();
 
 Status GetStatus();
 } // namespace Compatibility

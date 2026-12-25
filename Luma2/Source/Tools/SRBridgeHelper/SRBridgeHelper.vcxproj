@@ -52,6 +52,8 @@
     <ClCompile Include="Main.cpp" />
     <ClCompile Include="FrameGeneration.cpp" />
     <ClInclude Include="FrameGeneration.hpp" />
+    <ClCompile Include="ShaderCompiler.cpp" />
+    <ClInclude Include="ShaderCompiler.hpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

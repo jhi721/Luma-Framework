@@ -20,7 +20,12 @@
 #include "Draw/DrawModule.hpp"
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
 #include "Effects/LowLatency/LowLatencyModule.hpp"
+#include "Effects/MotionVectors/Vulkan/VulkanMotionVectorsModule.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+#include "Effects/SuperResolution/Vulkan/VulkanSRBridge.hpp"
+#endif
+#include "Game/Vulkan/VulkanCommandEvents.hpp"
 #include "Hooks/DeviceProxy.hpp"
 #include "Notifications/NotificationsModule.hpp"
 #include "Resources/ResourceBindings.hpp"
@@ -31,9 +36,13 @@
 #include "Resources/SamplerMirrors.hpp"
 #include "Resources/TextureLoader.hpp"
 #include "Resources/ResourceUpgrades.hpp"
+#include "Resources/Vulkan/VulkanResourceDatabase.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "Shaders/ShaderPatching.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShadersModule.hpp"
+#include "System/Modules.hpp"
+#include "Tracking/Vulkan/VulkanSplits.hpp"
 #include "Utils/Debug.hpp"
 #include "Log/Log.hpp"
 
@@ -46,11 +55,13 @@ struct Declarations
    Events events;
    D3D11::Events d3d11_events;
    D3D12::Events d3d12_events;
+   Vulkan::Events vulkan_events;
    GameDeviceDataType device_data;
    ApiSet supported_apis = {Api::D3D11, Api::D3D12};
    bool options_set = false;
    std::unordered_map<uint32_t, D3D11::DrawCallback> draw_callbacks;
    std::unordered_map<uint32_t, D3D12::DrawCallback> d3d12_draw_callbacks;
+   std::unordered_map<uint32_t, Vulkan::DrawCallback> vulkan_draw_callbacks;
 };
 
 Declarations declarations;
@@ -105,6 +116,12 @@ void SetEvents(const D3D12::Events& events)
    IndexShaderDraws(events.on_shader_draw, declarations.d3d12_draw_callbacks, Api::D3D12);
 }
 
+void SetEvents(const Vulkan::Events& events)
+{
+   declarations.vulkan_events = events;
+   IndexShaderDraws(events.on_shader_draw, declarations.vulkan_draw_callbacks, Api::Vulkan);
+}
+
 void SetOptions(const Options& options)
 {
    if (declarations.options_set)
@@ -139,7 +156,17 @@ void SetOptions(const Options& options)
    Effects::LowLatency::SetOptions(options.low_latency);
    Compatibility::SetOptions(options.compatibility);
    declarations.device_data = options.device_data;
+   Hooks::Vulkan::SetRequirementOptions({.upscalers = options.vulkan.upscalers || options.sr.enable || options.fg.enable,
+      .low_latency = options.low_latency.enable,
+      .frame_generation = options.fg.enable});
    declarations.supported_apis = options.supported_apis;
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   if (options.sr.enable && options.supported_apis.Has(Api::Vulkan) && !System::Modules::IsWine())
+   {
+      Tracking::Vulkan::Splits::SetEnabled(true);
+      Effects::SR::Vulkan::SRBridge::RegisterShaders();
+   }
+#endif
 }
 
 namespace Registry {
@@ -161,6 +188,11 @@ const D3D11::Events& GetD3D11Events()
 const D3D12::Events& GetD3D12Events()
 {
    return declarations.d3d12_events;
+}
+
+const Vulkan::Events& GetVulkanEvents()
+{
+   return declarations.vulkan_events;
 }
 
 ApiSet GetSupportedApis()
@@ -197,6 +229,32 @@ bool HasD3D12DrawCallbacks()
 {
    const D3D12::Events& events = declarations.d3d12_events;
    return !declarations.d3d12_draw_callbacks.empty() || events.on_draw_or_dispatch || events.on_variant_draw;
+}
+
+Vulkan::DrawCallback FindVulkanDrawCallback(uint32_t hash)
+{
+   auto it = declarations.vulkan_draw_callbacks.find(hash);
+   if (it == declarations.vulkan_draw_callbacks.end() && !declarations.vulkan_draw_callbacks.empty())
+   {
+      if (const uint32_t key_hash = Shaders::DxvkBindings::GetKeyHash(hash))
+         it = declarations.vulkan_draw_callbacks.find(key_hash);
+   }
+   return it != declarations.vulkan_draw_callbacks.end() ? it->second : nullptr;
+}
+
+bool HasVulkanDrawCallbacks()
+{
+   const Vulkan::Events& events = declarations.vulkan_events;
+   // Luma's passes can run in these too: they need to know what the game bound
+   const bool records_elsewhere = events.on_copy || events.on_end_pass || events.on_begin_command_buffer || events.on_end_command_buffer;
+   return !declarations.vulkan_draw_callbacks.empty() || HasVulkanCallbacksForEveryDraw() || events.on_draw_while_off || records_elsewhere ||
+      Effects::MotionVectors::Vulkan::IsConfigured();
+}
+
+bool HasVulkanCallbacksForEveryDraw()
+{
+   const Vulkan::Events& events = declarations.vulkan_events;
+   return events.on_draw_or_dispatch || events.on_variant_draw;
 }
 
 Hooks::D3D12::Functions GetRequestedD3D12Functions()
@@ -295,7 +353,30 @@ Hooks::D3D11::Functions GetRequestedFunctions()
 
 Hooks::Vulkan::Functions GetRequestedVulkanFunctions()
 {
-   return {};
+   using enum Hooks::Vulkan::Function;
+   Hooks::Vulkan::Functions functions;
+   const Vulkan::Events& events = declarations.vulkan_events;
+   // The shaders of a pipeline and the entries of an update template are only known from their creation
+   const bool needs_objects = events.on_create_graphics_pipeline || events.on_init_graphics_pipeline || events.on_init_compute_pipeline || events.on_push_descriptors;
+   if (HasVulkanDrawCallbacks() || needs_objects || Resources::Database::Vulkan::IsNeeded() || Resources::Samplers::IsNeeded() || Resources::Chains::NeedsVulkanCalls() ||
+      Resources::Scaling::IsNeeded() || Resources::Bindings::GetOptions().read_buffers || Tracking::Vulkan::Splits::IsEnabled())
+   {
+      // The calls, and all that tells what they run and read
+      for (const Hooks::Vulkan::Function function : {ShaderModule, Pipeline, Resource, Memory, Descriptor, RenderPass, CommandBuffer, State, Draw, Dispatch})
+         functions.set(size_t(function));
+   }
+   return functions;
+}
+
+// The groups of the functions its command events hook, one by one (Hooks::Vulkan::LookupFeatureDetour)
+Hooks::Vulkan::Functions GetVulkanEventFunctions()
+{
+   using enum Hooks::Vulkan::Function;
+   Hooks::Vulkan::Functions functions;
+#define LUMA_EVENT_FUNCTION(group, name) functions[size_t(group)] = functions[size_t(group)] || CommandEvents::Vulkan::CommandEvent<&Hooks::Vulkan::DeviceFunctions::name>::IsNeeded();
+   LUMA_VULKAN_HOOKED_FUNCTIONS(LUMA_EVENT_FUNCTION)
+#undef LUMA_EVENT_FUNCTION
+   return functions;
 }
 
 void LogDeclarations()
@@ -308,9 +389,10 @@ void LogDeclarations()
       if (apis.Has(api))
          used += std::format("{}{}", used.empty() ? "" : ", ", GetName(api));
    }
-   Log::Info("Game: {} {} uses {}. Its events need {} DXGI, {} D3D11 and {} D3D12 functions, with draw callbacks for {} D3D11 and {} D3D12 shaders",
+   Log::Info("Game: {} {} uses {}. Its events need {} DXGI, {} D3D11, {} D3D12 and {} Vulkan functions, with draw callbacks for {} D3D11, {} D3D12 and {} Vulkan shaders",
       info.name.empty() ? "(unnamed game)" : info.name, info.version, used.empty() ? "no API" : used, GetRequestedDXGIFunctions().count(),
-      GetRequestedFunctions().count(), GetRequestedD3D12Functions().count(), declarations.draw_callbacks.size(), declarations.d3d12_draw_callbacks.size());
+      GetRequestedFunctions().count(), GetRequestedD3D12Functions().count(), (GetRequestedVulkanFunctions() | GetVulkanEventFunctions()).count(), declarations.draw_callbacks.size(), declarations.d3d12_draw_callbacks.size(),
+      declarations.vulkan_draw_callbacks.size());
 }
 
 void Reset()
@@ -328,6 +410,8 @@ void Reset()
    Resources::Scaling::SetOptions({});
    Resources::Upgrade::SetRules({});
    Effects::LowLatency::SetOptions({});
+   Effects::MotionVectors::Vulkan::Reset();
+   Tracking::Vulkan::Splits::SetEnabled(false);
    Display::Swapchain::SetOptions({});
    Display::Composition::SetOptions({});
    Draw::SetOptions({});

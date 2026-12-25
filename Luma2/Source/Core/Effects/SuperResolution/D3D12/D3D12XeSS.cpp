@@ -1,12 +1,11 @@
 #include "Effects/SuperResolution/D3D12/D3D12XeSS.hpp"
 
-#include <climits>
-#include <cmath>
 #include <filesystem>
 #include <format>
 
 #include <dxgi1_4.h>
 
+#include "Effects/SuperResolution/XeSSCommon.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/ObjectLifetime.hpp"
 #include "Log/Log.hpp"
@@ -26,13 +25,9 @@ namespace D3D12 {
 namespace XeSS {
 #if defined(LUMA_USE_XESS) && LUMA_USE_XESS
 namespace {
+using XeSSCommon::Failed;
 constexpr UINT VENDOR_ID_INTEL = 0x8086;
 constexpr const wchar_t* XESS_DLL = L"libxess.dll";
-
-bool Failed(xess_result_t r)
-{
-   return r < XESS_RESULT_SUCCESS;
-}
 
 bool IsIntelAdapter(ID3D12Device* device)
 {
@@ -41,6 +36,34 @@ bool IsIntelAdapter(ID3D12Device* device)
    DXGI_ADAPTER_DESC1 desc = {};
    return SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) &&
       SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == VENDOR_ID_INTEL;
+}
+
+// Replaces the state's: the command lists that use the old one keep it until they've executed
+bool CreateContext(State& state)
+{
+   struct RetiredXeSS
+   {
+      void* context = nullptr;
+      void* fn_destroy = nullptr;
+   };
+
+   Hooks::Scope::Guard scope;
+   void* context = nullptr;
+   if (Failed(reinterpret_cast<decltype(&xessD3D12CreateContext)>(state.fn_create_context)(state.device.Get(), reinterpret_cast<xess_context_handle_t*>(&context))))
+      return false;
+   ComPtr<IUnknown> holder;
+   holder.Attach(Hooks::Lifetime::CreateStateHolder(new RetiredXeSS{context, state.fn_destroy_context}, [](void* p) {
+      auto* r = static_cast<RetiredXeSS*>(p);
+      if (r->context && r->fn_destroy)
+      {
+         Hooks::Scope::Guard guard;
+         reinterpret_cast<decltype(&xessDestroyContext)>(r->fn_destroy)(static_cast<xess_context_handle_t>(r->context));
+      }
+      delete r;
+   }));
+   Hooks::Lifetime::D3D12::Replace(state.context_lifetime, std::move(holder));
+   state.context = context;
+   return true;
 }
 } // namespace
 #endif
@@ -76,32 +99,11 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] ID3D12Device* device)
       Deinit(state);
       return false;
    }
-   Hooks::Scope::Guard scope;
-   auto create_ctx = reinterpret_cast<decltype(&xessD3D12CreateContext)>(state.fn_create_context);
-   if (Failed(create_ctx(device, reinterpret_cast<xess_context_handle_t*>(&state.context))))
+   if (!CreateContext(state))
    {
       Deinit(state);
       return false;
    }
-
-   struct RetiredXeSS
-   {
-      void* context = nullptr;
-      void* fn_destroy = nullptr;
-   };
-
-   auto* retired = new RetiredXeSS{state.context, state.fn_destroy_context};
-   ComPtr<IUnknown> holder;
-   holder.Attach(Hooks::Lifetime::CreateStateHolder(retired, [](void* p) {
-      auto* r = static_cast<RetiredXeSS*>(p);
-      if (r->context && r->fn_destroy)
-      {
-         Hooks::Scope::Guard guard;
-         reinterpret_cast<decltype(&xessDestroyContext)>(r->fn_destroy)(static_cast<xess_context_handle_t>(r->context));
-      }
-      delete r;
-   }));
-   Hooks::Lifetime::D3D12::Replace(state.context_lifetime, std::move(holder));
    xess_version_t ver = {};
    get_version(&ver);
    state.capabilities.supported = true;
@@ -115,7 +117,12 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] ID3D12Device* device)
 #endif
 }
 
-void ReleaseResources([[maybe_unused]] State& state) {}
+void ReleaseResources(State& state)
+{
+   state.context = nullptr;
+   state.context_initialized = false;
+   Hooks::Lifetime::D3D12::Replace(state.context_lifetime, nullptr);
+}
 
 void Deinit([[maybe_unused]] State& state)
 {
@@ -142,72 +149,19 @@ namespace {
 bool InitContext(State& state, const SettingsData& settings, bool exposure_texture, bool responsive_mask)
 {
    Hooks::Scope::Guard scope;
-   if (state.context_initialized && state.fn_create_context && state.device)
+   // Re-initializing XeSS in place while the GPU uses it is unsafe: a fresh context is created and the old one retired by fence
+   if ((state.context_initialized || !state.context) && !CreateContext(state))
    {
-      // Re-initializing XeSS in place while the GPU uses it is unsafe: a fresh context is created and the old one retired by fence
-      void* next_ctx = nullptr;
-      auto create_ctx = reinterpret_cast<decltype(&xessD3D12CreateContext)>(state.fn_create_context);
-      if (Failed(create_ctx(state.device.Get(), reinterpret_cast<xess_context_handle_t*>(&next_ctx))))
-         return false;
-
-      struct RetiredXeSS
-      {
-         void* context = nullptr;
-         void* fn_destroy = nullptr;
-      };
-
-      auto* retired = new RetiredXeSS{next_ctx, state.fn_destroy_context};
-      ComPtr<IUnknown> holder;
-      holder.Attach(Hooks::Lifetime::CreateStateHolder(retired, [](void* p) {
-         auto* r = static_cast<RetiredXeSS*>(p);
-         if (r->context && r->fn_destroy)
-         {
-            Hooks::Scope::Guard guard;
-            reinterpret_cast<decltype(&xessDestroyContext)>(r->fn_destroy)(static_cast<xess_context_handle_t>(r->context));
-         }
-         delete r;
-      }));
-      Hooks::Lifetime::D3D12::Replace(state.context_lifetime, std::move(holder));
-      state.context = next_ctx;
+      if (state.logged_errors++ < 10)
+         Log::Error("SR: D3D12 XeSS context creation failed");
+      return false;
    }
    state.context_initialized = false;
 
    const xess_2d_t output_res = {.x = settings.output_width, .y = settings.output_height};
-   auto get_optimal = reinterpret_cast<decltype(&xessGetOptimalInputResolution)>(state.fn_get_optimal);
-   xess_quality_settings_t quality = XESS_QUALITY_SETTING_AA;
-   if (settings.dynamic_resolution)
-      quality = XESS_QUALITY_SETTING_ULTRA_PERFORMANCE;
-   else if (settings.render_width < settings.output_width || settings.render_height < settings.output_height)
-   {
-      uint32_t best_delta = UINT_MAX;
-      for (int i = XESS_QUALITY_SETTING_ULTRA_PERFORMANCE; i < XESS_QUALITY_SETTING_AA; i++)
-      {
-         xess_2d_t opt = {}, mn = {}, mx = {};
-         if (Failed(get_optimal(static_cast<xess_context_handle_t>(state.context), &output_res, xess_quality_settings_t(i), &opt, &mn, &mx)))
-            continue;
-         const uint32_t delta = uint32_t(std::abs(int(opt.x) - int(settings.render_width)) + std::abs(int(opt.y) - int(settings.render_height)));
-         if (delta < best_delta)
-         {
-            best_delta = delta;
-            quality = xess_quality_settings_t(i);
-         }
-      }
-   }
-
-   uint32_t init_flags = 0;
-   if (settings.inverted_depth)
-      init_flags |= XESS_INIT_FLAG_INVERTED_DEPTH;
-   if (settings.mvs_jittered)
-      init_flags |= XESS_INIT_FLAG_JITTERED_MV;
-   if (settings.auto_exposure)
-      init_flags |= XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE;
-   if (exposure_texture)
-      init_flags |= XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE;
-   if (responsive_mask)
-      init_flags |= XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK;
-   if (!settings.hdr)
-      init_flags |= XESS_INIT_FLAG_LDR_INPUT_COLOR;
-
+   const xess_quality_settings_t quality =
+      XeSSCommon::SelectQuality(reinterpret_cast<decltype(&xessGetOptimalInputResolution)>(state.fn_get_optimal), static_cast<xess_context_handle_t>(state.context), settings);
+   const uint32_t init_flags = XeSSCommon::GetInitFlags(settings, exposure_texture, responsive_mask);
    const xess_d3d12_init_params_t init_params = {.outputResolution = output_res, .qualitySetting = quality, .initFlags = init_flags};
    const xess_result_t res =
       reinterpret_cast<decltype(&xessD3D12Init)>(state.fn_init_12)(static_cast<xess_context_handle_t>(state.context), &init_params);
@@ -231,7 +185,7 @@ bool InitContext(State& state, const SettingsData& settings, bool exposure_textu
 bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D12GraphicsCommandList* command_list, [[maybe_unused]] const SettingsData& settings)
 {
 #if defined(LUMA_USE_XESS) && LUMA_USE_XESS
-   if (!command_list || !state.capabilities.supported || !state.context)
+   if (!command_list || !state.capabilities.supported)
       return false;
    if (state.context_initialized && state.settings == settings)
       return true;
@@ -296,10 +250,7 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D12GraphicsComm
 
 int GetJitterPhases(const State& state)
 {
-   if (state.settings.render_width == 0)
-      return GetDefaultJitterPhases();
-   const float scale = float(state.settings.output_width) / float(state.settings.render_width);
-   return int(std::ceil(float(GetDefaultJitterPhases()) * scale * scale));
+   return XeSSCommon::ComputeJitterPhases(state.settings);
 }
 } // namespace XeSS
 } // namespace D3D12

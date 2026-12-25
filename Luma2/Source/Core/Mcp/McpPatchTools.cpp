@@ -32,7 +32,7 @@ struct PatchRecipe
    std::string identity;
    std::string name;
    std::optional<std::string> description;
-   std::string shader_model; // "SM5" or "SM6"
+   std::string shader_model; // "SM5", "SM6" or "SPIRV"
    std::optional<std::string> stage; // Its stage folder, none for any stage
    std::string key;
    bool enabled = false;
@@ -120,7 +120,7 @@ std::optional<std::string> WaitForPatches(uint64_t previous_generation, uint32_t
    {
       const std::shared_ptr<Shaders::Store> store = Shaders::GetShownStore();
       const Shaders::Patching::Status status = Shaders::Patching::GetStatus(store.get());
-      if (!store || !status.needed || (status.generation != previous_generation && !status.running))
+      if (!store || !status.needed || !status.loaded || (status.generation != previous_generation && !status.running))
          return std::nullopt;
       if (std::chrono::steady_clock::now() > deadline || IsClientGone())
          return Error(std::format("the shaders weren't patched in {} ms (see luma_status)", timeout));
@@ -135,7 +135,8 @@ std::string PatchState(const Request& request)
 {
    Replies::PatchState reply;
    reply.ignored_args = GetIgnoredArgs(request, {"hash", "include_unmatched"});
-   const Shaders::Patching::Status status = Shaders::Patching::GetStatus(Shaders::GetShownStore().get());
+   const std::shared_ptr<Shaders::Store> store = Shaders::GetShownStore();
+   const Shaders::Patching::Status status = Shaders::Patching::GetStatus(store.get());
    reply.needed = status.needed;
    reply.loaded = status.loaded;
    reply.running = status.running;
@@ -144,7 +145,7 @@ std::string PatchState(const Request& request)
    reply.failed = status.failed;
    reply.pending = status.pending;
    reply.broken_recipes = status.broken_recipes;
-   for (Shaders::Patching::RecipeInfo& recipe : Shaders::Patching::GetRecipes(Shaders::GetShownStore().get()))
+   for (Shaders::Patching::RecipeInfo& recipe : Shaders::Patching::GetRecipes(store.get()))
    {
       Replies::PatchRecipe& info = reply.recipes.emplace_back();
       info.identity = std::move(recipe.identity);
@@ -168,7 +169,6 @@ std::string PatchState(const Request& request)
       const std::optional<uint32_t> hash = GetHash(request);
       if (!hash)
          return Error("'hash' is a shader hash, like 0x12345678");
-      const std::shared_ptr<Shaders::Store> store = Shaders::GetShownStore();
       const std::optional<Shaders::Patching::PatchInfo> info = store ? Shaders::Patching::FindPatch(*store, *hash) : std::nullopt;
       if (!info)
          return Error(std::format("no patch was tried on {} (no recipe for its stage, or the game didn't create it)", FormatHash(*hash)));
@@ -176,7 +176,6 @@ std::string PatchState(const Request& request)
       return Utils::Json::Write(reply);
    }
    const bool include_unmatched = GetBool(request, "include_unmatched");
-   const std::shared_ptr<Shaders::Store> store = Shaders::GetShownStore();
    for (const Shaders::Patching::PatchInfo& info : store ? Shaders::Patching::GetPatches(*store) : std::vector<Shaders::Patching::PatchInfo>())
    {
       if (info.patched || !info.error.empty() || include_unmatched)
@@ -212,9 +211,7 @@ std::string SetRecipe(const Request& request)
          if (const auto env = request.args.find("env"); env != request.args.end())
          {
             const auto variable = std::ranges::find(recipe->env, env->second, &Shaders::Patching::EnvValue::name);
-            if (variable == recipe->env.end())
-               return Error(std::format("recipe '{}' has no env '{}'", identity, env->second));
-            const Settings::Setting* setting = Settings::Find(variable->key);
+            const Settings::Setting* setting = variable != recipe->env.end() ? Settings::Find(variable->key) : nullptr;
             if (!setting)
                return Error(std::format("recipe '{}' has no env '{}'", identity, env->second));
             const std::optional<Settings::Value> before = Settings::GetValue(variable->key);

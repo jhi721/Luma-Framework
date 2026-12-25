@@ -73,6 +73,22 @@ std::optional<VideoMemoryInfo> QueryVideoMemory(uint64_t adapter_luid)
    }
    return info;
 }
+
+std::optional<uint64_t> FindAdapterLuid(uint32_t vendor_id, uint32_t device_id)
+{
+   Hooks::Scope::Guard scope;
+   ComPtr<IDXGIFactory1> factory;
+   if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory)
+      return std::nullopt;
+   ComPtr<IDXGIAdapter1> adapter;
+   for (UINT i = 0; SUCCEEDED(factory->EnumAdapters1(i, &adapter)); i++)
+   {
+      DXGI_ADAPTER_DESC1 desc = {};
+      if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == vendor_id && desc.DeviceId == device_id)
+         return PackLuid(desc.AdapterLuid);
+   }
+   return std::nullopt;
+}
 } // namespace DXGI
 } // namespace System
 } // namespace Luma

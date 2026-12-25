@@ -30,7 +30,7 @@ struct Findings
 };
 
 Findings CheckD3D12(std::span<const uint8_t> bytecode, const D3D12Rules& rules);
-// Any thread; returns errors (empty if valid or not D3D12)
+// Any thread; returns errors (empty if valid or D3D11, which has nothing to check)
 std::string CheckVariant(Api api, uint32_t hash, std::string_view source, const CompiledShader& compiled);
 uint32_t GetRejectedCount();
 } // namespace Invariants

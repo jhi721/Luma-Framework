@@ -52,7 +52,7 @@ SwapchainResult CreateSwapchain(DlssProvider& provider, const SwapchainRequest& 
 bool BeginFrame(DlssProvider& provider, const FrameRequest& frame)
 {
    const bool reflex_failed = !Reflex::SetMode(provider.reflex, frame.low_latency);
-   bool generate = frame.config.generate && !reflex_failed;
+   const bool generate = frame.config.generate && !reflex_failed;
    const FrameInputs tags = generate ? frame.inputs : FrameInputs{};
    const bool tagged = DlssG::TagFrame(provider.state, provider.reflex, tags, frame.frame_id);
    // Coordinator policy takes precedence over a tagging error or a latency failure.
@@ -60,24 +60,19 @@ bool BeginFrame(DlssProvider& provider, const FrameRequest& frame)
       provider.state.idle_reason = frame.idle_reason;
    else if (reflex_failed)
       provider.state.idle_reason = "Reflex couldn't be turned on";
-   generate = tagged && generate;
    Config config = frame.config;
-   config.generate = generate;
-   if (!DlssG::Configure(provider.state, config))
-   {
-      provider.state.idle_reason = "slDLSSGSetOptions failed";
-      generate = false;
-   }
+   config.generate = tagged && generate;
+   config = FG::DlssG::ConfigureFrame(provider.state, config);
    provider.rendered_interval_ms = config.GetRenderedIntervalMs();
    Reflex::MarkPresentStart(provider.reflex, frame.frame_id);
-   return generate;
+   return config.generate;
 }
 
 PresentResult EndFrame(DlssProvider& provider, uint64_t frame_id)
 {
    Reflex::MarkPresentEnd(provider.reflex, frame_id);
-   const auto status = DlssG::GetPresentStatus(provider.state);
-   DlssG::LogGenerating(provider.state, status);
+   const auto status = FG::DlssG::GetPresentStatus(provider.state);
+   FG::DlssG::LogGenerating(provider.state, status, DlssG::GetWindow(provider.state));
    PresentResult result;
    // Streamline also pauses when the window loses focus.
    result.generating = status && status->frames > 1 && status->status == 0;
@@ -86,7 +81,7 @@ PresentResult EndFrame(DlssProvider& provider, uint64_t frame_id)
       result.frames = std::max(1u, status->frames);
       result.sdk_frames = status->frames;
       result.sdk_status = status->status;
-      result.inputs_ready = status->inputs_ready;
+      result.inputs_ready = static_cast<ID3D12Fence*>(status->inputs_ready);
       result.inputs_value = status->inputs_value;
    }
    // Not Reflex's own limit, which another tool (Display Commander) can replace

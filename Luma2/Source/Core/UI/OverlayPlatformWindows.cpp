@@ -259,6 +259,21 @@ void UpdatePlatformWindow(ImGuiViewport* viewport)
    });
 }
 
+// Windows keeps a window with a title bar within the screen. ImGui drops what a window reports while it's made, so it would go on with the size
+// it asked for: it's told in the next frame.
+void SetPlatformWindowSize(ImGuiViewport* viewport, ImVec2 size)
+{
+   Invoke([&] {
+      backend.set_size(viewport, size);
+      RECT client = {};
+      if (GetClientRect(GetWindow(viewport), &client) && (client.right != LONG(size.x) || client.bottom != LONG(size.y)))
+      {
+         messages.push_back({GetWindow(viewport), WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom)});
+         ForwardMessages();
+      }
+   });
+}
+
 // The backend's function on the windows' thread
 template <auto FUNCTION, typename... Args>
 void Forward(ImGuiViewport* viewport, Args... args)
@@ -299,7 +314,7 @@ bool Start()
    platform_io.Platform_SetWindowFocus = &SetPlatformWindowFocus;
    platform_io.Platform_UpdateWindow = &UpdatePlatformWindow;
    platform_io.Platform_SetWindowPos = &Forward<&Backend::set_position, ImVec2>;
-   platform_io.Platform_SetWindowSize = &Forward<&Backend::set_size, ImVec2>;
+   platform_io.Platform_SetWindowSize = &SetPlatformWindowSize;
    platform_io.Platform_SetWindowTitle = &Forward<&Backend::set_title, const char*>;
    platform_io.Platform_SetWindowAlpha = &Forward<&Backend::set_alpha, float>;
    return true;

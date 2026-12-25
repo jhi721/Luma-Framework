@@ -122,6 +122,13 @@ TomlValue& GetNode(Placement place)
    }
    return (*table)[std::string(place.leaf)];
 }
+
+// A developer's setting keeps the mod's own value in the other builds: a value saved by an older version would beat a new default that the
+// player can't see. Those for testers stay in the file, to be edited by hand.
+bool IsStored(const Setting& setting)
+{
+   return setting.visibility != Visibility::Development || IsVisibleInBuild(setting.visibility);
+}
 } // namespace
 
 bool Load(const std::filesystem::path& path)
@@ -138,7 +145,7 @@ bool Load(const std::filesystem::path& path)
 void ApplySaved(const Setting& setting)
 {
    const Setting* registered = Find(setting.key);
-   if (!registered)
+   if (!registered || !IsStored(*registered))
       return;
    const TomlValue* node = FindNode(*registered->placement);
    if (!node)
@@ -152,6 +159,8 @@ void ApplySaved(const Setting& setting)
 bool Save(const std::filesystem::path& path)
 {
    ForEach([](const Setting& setting, const Value& value) {
+      if (!IsStored(setting))
+         return;
       GetNode(*setting.placement) = WriteValue(setting, setting.save_value ? setting.save_value(setting, value) : value);
    });
    return Utils::Toml::Save(path, document);

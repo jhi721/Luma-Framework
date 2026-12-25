@@ -1,0 +1,35 @@
+# Luma's cbuffer, a texture and a static sampler in RecipesResourcesPS: (the swapchain's width, 3, 0.375, the game's alpha)
+version: 1
+env:
+  LUMA_SPACE: 0
+  texture_binding: 114 # Another one than Luma's has no texture
+meta:
+  name: Resources
+  default_enabled: false
+steps:
+  - kind: apply_rule
+    name: find
+    rule:
+      match: { op: FMul, operands: [{}, { constant: 5 }] }
+  - kind: add_resource
+    name: add
+    cbuffers:
+      - handle: LumaSettings
+        set: LUMA_SPACE
+        binding: 13
+        type: Settings
+        fields:
+          - { name: size, type: F32, width: 2 }
+    textures:
+      - { handle: test_file, set: LUMA_SPACE, binding: texture_binding }
+    samplers:
+      - { handle: point_clamp, set: LUMA_SPACE, binding: 32 }
+  - kind: apply_rule
+    name: read
+    rule:
+      match: { op: FMul, capture: product, operands: [{ capture: color }, { constant: 5 }] }
+      emit:
+        - { name: texel, op: ImageSampleExplicitLod, operands: [{ resource: test_file }, { resource: point_clamp }, { constant: [1.2, 0.5] }, { constant: 0 }] }
+        - op: CompositeConstruct
+          operands: [{ resource: LumaSettings, field: size, components: x }, { capture: texel, components: x }, { capture: texel, components: z }, { capture: product, components: w }]
+          replace_captured: product

@@ -33,7 +33,8 @@ void Open(const std::filesystem::path& path)
    std::scoped_lock lock(mutex);
    if (file)
       return;
-   file = _wfsopen(path.c_str(), L"w", _SH_DENYWR);
+   // Not inherited (N): the updaters NGX starts outlive the game, and would keep the next one from opening its log
+   file = _wfsopen(path.c_str(), L"wN", _SH_DENYWR);
    if (!file)
       return;
    for (const std::string& line : pending_lines)

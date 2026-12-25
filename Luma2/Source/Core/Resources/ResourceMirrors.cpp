@@ -1,18 +1,25 @@
 #include "Resources/ResourceMirrors.hpp"
 #include "Resources/ResourceKeys.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 
 #include "Display/Swapchain.hpp"
 #include "Game/GameRegistry.hpp"
+#include "Resources/ResourceScaling.hpp"
 #include "Resources/SamplerMirrors.hpp"
+#include "Resources/Vulkan/VulkanScaling.hpp"
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
 #include "Log/Log.hpp"
 #include "Utils/DXGI/DXGIFormat.hpp"
+#include "Utils/Format.hpp"
+#include "Utils/Strings.hpp"
 
 namespace Luma {
 namespace Resources {
@@ -25,20 +32,47 @@ std::atomic<uint32_t> views = 0;
 std::atomic<uint32_t> in_place = 0;
 std::atomic<int64_t> in_place_saved_bytes = 0;
 std::atomic<uint32_t> in_place_resized = 0;
+std::atomic<uint32_t> images_behind = 0;
+
+bool IsVulkanOnly()
+{
+   return !Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12});
+}
+
+#if DEVELOPMENT
+std::optional<Upgrade::Rules> game_rules; // Without the setting's formats
+void SetDevelopmentFormats(std::string_view names);
+#endif
 
 const std::array SETTINGS = {
    Settings::Setting{
       .key = Resources::Keys::UPGRADES.key,
       .label = "Texture Upgrades",
       .tooltip = "Luma's higher precision copies of the game's textures (mirrors) in place of the game's. Off shows the game's own formats; the mirrors are "
-                 "kept, so switching back is immediate. Textures upgraded in place (a game's rules may ask for it) stay upgraded.",
+                 "kept, so switching back is immediate. Textures upgraded in place (a game's rules may ask for it) stay upgraded. On Vulkan they're "
+                 "made again in the other format within a few frames, but for those that can't be (the log and the Resources panel say why).",
       .section = Settings::Section::Resources,
       .visibility = Settings::Visibility::Development,
       .default_value = true,
-      // Only textures upgraded in place wait for the next launch
-      .requires_restart = [](const Settings::Setting& setting) { return in_place.load(std::memory_order_relaxed) > 0 && Settings::ChangedSinceLaunch(setting); },
+      // Only textures upgraded in place wait for the next launch, of Vulkan's the ones that couldn't follow
+      .requires_restart = [](const Settings::Setting& setting) {
+         const uint32_t waiting = IsVulkanOnly() ? images_behind.load(std::memory_order_relaxed) : in_place.load(std::memory_order_relaxed);
+         return waiting > 0 && Settings::ChangedSinceLaunch(setting); },
       .is_visible = [] { return IsSupported() && IsNeeded(); },
    },
+#if DEVELOPMENT
+   Settings::Setting{
+      .key = Resources::Keys::UPGRADE_FORMATS.key,
+      .label = "More Upgraded Formats",
+      .tooltip = "Formats upgraded besides the ones of the game's rules, to see which of its textures clip before writing any: DXGI names without the prefix, "
+                 "with commas (R8G8B8A8_UNORM, R11G11B10_FLOAT). The rules' size filters apply.",
+      .section = Settings::Section::Resources,
+      .visibility = Settings::Visibility::Development,
+      .default_value = std::string(),
+      .requires_restart = [](const Settings::Setting& setting) { return !IsVulkanOnly() && Settings::ChangedSinceLaunch(setting); },
+      .is_visible = IsSupported,
+   },
+#endif
 };
 
 #if DEVELOPMENT
@@ -55,7 +89,7 @@ bool UsesD3D11Swapchain(Display::Swapchain::Mode mode)
 
 bool IsSupported()
 {
-   return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12});
+   return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan});
 }
 
 void Register()
@@ -63,9 +97,45 @@ void Register()
    Settings::Register(SETTINGS, Settings::Kind::Luma);
    Settings::AddChangeListener([](const Settings::Setting& setting, const Settings::Value& value) {
       if (setting.key == Resources::Keys::UPGRADES.key)
+      {
          upgrades = std::get<bool>(value);
+         images_behind = 0; // Counted again with the next frame
+      }
+#if DEVELOPMENT
+      if (setting.key == Resources::Keys::UPGRADE_FORMATS.key && game_rules && IsVulkanOnly())
+         SetDevelopmentFormats(std::get<std::string>(value));
+#endif
    });
 }
+
+#if DEVELOPMENT
+namespace {
+void SetDevelopmentFormats(std::string_view names)
+{
+   Upgrade::Rules rules = *game_rules;
+   for (const std::string_view name : Utils::Strings::SplitList(names))
+   {
+      uint32_t format = DXGI_FORMAT_B4G4R4A4_UNORM;
+      while (format != DXGI_FORMAT_UNKNOWN && Utils::Format::GetName(format) != name)
+         format--;
+      if (format == DXGI_FORMAT_UNKNOWN)
+      {
+         Log::Warning("Upgrades: {} isn't a format ({})", name, Resources::Keys::UPGRADE_FORMATS.key);
+         continue;
+      }
+      (name.starts_with('D') ? rules.depth_formats : rules.formats).push_back(DXGI_FORMAT(format));
+      Log::Info("Upgrades: {} too, as {} asks", name, Resources::Keys::UPGRADE_FORMATS.key);
+   }
+   Upgrade::SetRules(rules);
+}
+} // namespace
+
+void AddDevelopmentFormats()
+{
+   game_rules = Upgrade::GetRules();
+   SetDevelopmentFormats(Settings::Get(Resources::Keys::UPGRADE_FORMATS));
+}
+#endif
 
 bool IsNeeded()
 {
@@ -76,6 +146,16 @@ bool IsNeeded()
 bool IsSwapping()
 {
    return Settings::IsEnabled() && upgrades.load(std::memory_order_relaxed);
+}
+
+bool AreUpgradesOn()
+{
+   return upgrades.load(std::memory_order_relaxed);
+}
+
+bool UsesInPlace()
+{
+   return Upgrade::GetRules().method == Upgrade::Method::InPlace || IsVulkanOnly();
 }
 
 bool HasAnyMirrors()
@@ -138,6 +218,21 @@ Hooks::D3D12::Functions GetD3D12Functions()
    return functions;
 }
 
+Hooks::Vulkan::Functions GetVulkanFunctions()
+{
+   using enum Hooks::Vulkan::Function;
+   Hooks::Vulkan::Functions functions;
+   if (!IsNeeded())
+      return functions;
+   // Everything that names a format: images and their views, passes and the pipelines drawing in them, storage images' shaders, copies.
+   // Descriptor: the pipeline layouts the pipelines' copies keep.
+   for (const Hooks::Vulkan::Function function : {ShaderModule, Pipeline, Resource, Descriptor, RenderPass, CommandBuffer, State, Copy})
+      functions.set(size_t(function));
+   // And clears, of an image that was made again, and in a pass of resized ones
+   functions.set(size_t(Clear));
+   return functions;
+}
+
 Stats GetStats()
 {
    return {mirrors.load(), uint64_t(std::max<int64_t>(bytes.load(), 0)), views.load(), in_place.load(), uint64_t(std::max<int64_t>(in_place_saved_bytes.load(), 0)),
@@ -160,6 +255,11 @@ bool HasAnyResizedInPlace()
 bool HasAnyInPlace()
 {
    return in_place.load(std::memory_order_relaxed) != 0;
+}
+
+void SetImagesBehind(uint32_t count)
+{
+   images_behind.store(count, std::memory_order_relaxed);
 }
 
 void CountMirror(int32_t count, int64_t size)

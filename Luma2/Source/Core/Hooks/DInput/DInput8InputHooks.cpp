@@ -41,6 +41,7 @@ HRESULT STDMETHODCALLTYPE GetDeviceState(Device* device, DWORD data_size, LPVOID
    const auto original = DInput::GetOriginal(&GetDeviceState<Device>);
    if (!original)
       return DIERR_GENERIC;
+   DInput::UpdateLevel<8>(device);
    const HRESULT result = original(device, data_size, data);
    if (SUCCEEDED(result) && data && IsBlocking())
    {
@@ -77,6 +78,7 @@ HRESULT STDMETHODCALLTYPE GetDeviceData(Device* device, DWORD object_data_size, 
    const auto original = DInput::GetOriginal(&GetDeviceData<Device>);
    if (!original)
       return DIERR_GENERIC;
+   DInput::UpdateLevel<8>(device);
    HRESULT result = original(device, object_data_size, object_data, in_out, flags);
    if (SUCCEEDED(result) && (flags & DIGDD_PEEK) == 0 && object_data && in_out && *in_out != 0 && IsBlocking())
    {
@@ -106,6 +108,8 @@ HRESULT STDMETHODCALLTYPE CreateDevice(DirectInput* direct_input, REFGUID guid, 
       return result;
    constexpr bool IS_WIDE = std::is_same_v<Device, IDirectInputDevice8W>;
    DInput::HookMethod(*device, GET_DEVICE_STATE_INDEX, reinterpret_cast<void*>(&GetDeviceState<Device>), IS_WIDE ? "IDirectInputDevice8W::GetDeviceState" : "IDirectInputDevice8A::GetDeviceState");
+   DInput::HookMethod(*device, DInput::UNACQUIRE_INDEX, reinterpret_cast<void*>(&DInput::Unacquire<Device, 8>), IS_WIDE ? "IDirectInputDevice8W::Unacquire" : "IDirectInputDevice8A::Unacquire");
+   DInput::HookMethod(*device, DInput::SET_COOPERATIVE_LEVEL_INDEX, reinterpret_cast<void*>(&DInput::SetCooperativeLevel<Device, 8>), IS_WIDE ? "IDirectInputDevice8W::SetCooperativeLevel" : "IDirectInputDevice8A::SetCooperativeLevel");
    DInput::HookMethod(*device, GET_DEVICE_DATA_INDEX, reinterpret_cast<void*>(&GetDeviceData<Device>), IS_WIDE ? "IDirectInputDevice8W::GetDeviceData" : "IDirectInputDevice8A::GetDeviceData");
    return result;
 }

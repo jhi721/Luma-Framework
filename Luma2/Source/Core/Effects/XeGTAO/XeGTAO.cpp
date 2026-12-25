@@ -17,8 +17,9 @@ void RegisterResources()
 {
    if (!enabled) return;
    using namespace Resources::Database;
-   for (const std::string name : {"xegtao_ao", "xegtao_ping"})
-      Register({.name_hash = Utils::Hash::Name(name), .name = name, .kind = Kind::RuntimeTexture, .invalidation = Invalidation::SwapchainResize | Invalidation::RenderResolutionChange});
+   Register({.name_hash = "xegtao_lut"_h, .name = "xegtao_lut", .kind = Kind::RuntimeTexture});
+   for (const std::string name : {"xegtao_depth", "xegtao_ao", "xegtao_ping"})
+      Register({.name_hash = Utils::Hash::Name(name), .name = name, .kind = Kind::RuntimeTexture, .invalidation = Invalidation::SwapchainResize | Invalidation::RenderResolutionChange | Invalidation::Idle});
 }
 
 void RegisterShaders()
@@ -66,6 +67,13 @@ std::array<uint64_t, Count> ShadersFor(const Params& p, bool normals)
 {
    const auto main = p.mode == Mode::GTVBAO ? (normals ? "GTVBAO_Normals"_h : "GTVBAO_Main"_h) : (normals ? "XeGTAO_Normals"_h : "XeGTAO_Main"_h);
    return {"XeGTAO_Prefilter"_h, main, p.denoise_passes > 1 ? "XeGTAO_Denoise"_h : 0, p.denoise_passes ? "XeGTAO_Final"_h : "XeGTAO_Resolve"_h};
+}
+
+std::array<uint32_t, 3> Groups(const Params& p, Pass pass)
+{
+   // Pixels per group. The denoiser does two pixels per thread, the resolve one.
+   const uint32_t x = pass == Prefilter || pass == Denoise || (pass == Final && p.denoise_passes) ? 16 : 8, y = pass == Prefilter ? 16 : 8;
+   return {(p.width + x - 1) / x, (p.height + y - 1) / y, 1};
 }
 
 std::array<uint16_t, 4096> HilbertLut()

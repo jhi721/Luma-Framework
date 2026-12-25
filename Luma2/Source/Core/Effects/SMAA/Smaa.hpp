@@ -33,7 +33,7 @@ struct Features
    // `predication` already is the edge-ness of the pixel's left and top edges (0.5 = an edge), from "Includes/Effects/DepthEdges.hlsl",
    // rather than a value to compare with the neighbors'
    bool edgeness_predication = false;
-   // The shaders of D3D11::DrawT2x
+   // The shaders of DrawT2x (D3D11 and Vulkan)
    bool t2x = false;
    // Its velocity is in UV space (the delta from the current to the previous position), not in pixels
    bool t2x_uv_velocity = false;

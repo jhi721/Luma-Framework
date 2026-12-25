@@ -33,9 +33,7 @@
 #include "System/JobQueue.hpp"
 #include "Trace/Performance.hpp"
 #include "Trace/RuntimeStatus.hpp"
-#if DEVELOPMENT
-#include "Trace/D3D12/D3D12Stats.hpp"
-#endif
+#include "Trace/Stats.hpp"
 #include "UI/Icons.hpp"
 #include "UI/Overlay.hpp"
 #include "UI/OverlayInput.hpp"
@@ -291,7 +289,8 @@ void DrawFgState(const Effects::FG::RuntimeInfo& fg)
          Widgets::Tag(std::format("{} Restart to start it", Icons::WARNING), Tone::Warning,
             "This swapchain can't start frame generation during play. If it doesn't start after a restart, see Luma.log.");
       else
-         Widgets::Tag(std::format("{} Provider unavailable", Icons::WARNING), Tone::Warning, "See Luma.log for provider initialization results");
+         Widgets::Tag(std::format("{} Provider unavailable", Icons::WARNING), Tone::Warning,
+            fg.unavailable_reason.empty() ? "See Luma.log for provider initialization results" : fg.unavailable_reason);
       return;
    }
    const std::string name(Effects::FG::GetTypeName(*fg.active_provider));
@@ -381,7 +380,8 @@ void DrawSection(const SettingsSection& section, std::optional<bool> force_open,
          }
          else if (sr.active_provider == Effects::SR::Type::None)
          {
-            Widgets::Tag(std::format("{} No active super resolution provider", Icons::WARNING), Tone::Warning,
+            const std::string refusal = Effects::SR::GetRefusal(sr);
+            Widgets::Tag(std::format("{} {}", Icons::WARNING, refusal.empty() ? "No active super resolution provider" : refusal), Tone::Warning,
                "Check provider availability and initialization in the Super Resolution settings and Luma log");
          }
          else
@@ -621,9 +621,9 @@ void DrawInfo(const Trace::Status& status, DeviceData* device_data)
 
    Widgets::BeginFlexItem();
 #if DEVELOPMENT
-   if (Trace::Stats::D3D12::HasData() &&
-      Widgets::Button("Write D3D12 Stats", Widgets::ButtonKind::Secondary, "Writes Luma/Dump/D3D12Stats.json (also written with each frame capture): what the game does on D3D12, for porting research"))
-      Trace::Stats::D3D12::Write();
+   if (Trace::Stats::HasData() &&
+      Widgets::Button("Write API Stats", Widgets::ButtonKind::Secondary, "Writes Luma/Dump/D3D12Stats.json or VulkanStats.json (also written with each frame capture): what the game does with its API, for porting research"))
+      Trace::Stats::Write();
 #endif
    DrawAbout(true, device_data);
    Widgets::EndFlexItem();
@@ -687,7 +687,7 @@ bool IsTabVisible(Tab tab)
    case Tab::Shaders: return Shaders::IsSupported();
    case Tab::Patches: return Shaders::Patching::IsSupported();
    case Tab::Resources: return Resources::Mirrors::IsSupported();
-   case Tab::Trace: return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12});
+   case Tab::Trace: return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan});
    case Tab::Profile: return true;
 #endif
 #if DEVELOPMENT || TEST

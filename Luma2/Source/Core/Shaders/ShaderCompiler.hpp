@@ -32,12 +32,22 @@ struct Define
    friend bool operator==(const Define&, const Define&) = default;
 };
 
+struct SourceFile
+{
+   std::filesystem::path path;
+   std::string text;
+   std::filesystem::file_time_type write_time{};
+};
+
 struct Preprocessed
 {
    std::string text;
    std::string messages;
    bool failed = false;
-   std::vector<std::filesystem::path> dependencies;
+   std::vector<SourceFile> sources; // The files it read, for Compile
+   // SPIR-V targets only
+   std::vector<std::string> lookups; // Every name it looked for in the roots, found or not
+   std::optional<uint64_t> source_hash; // Cache::GetSourceHash of a text that stayed in the helper (ShaderCompilerBridge.hpp)
 };
 
 struct Compiled
@@ -54,7 +64,6 @@ struct Binding
    uint32_t space = 0;
 };
 
-#if DEVELOPMENT
 struct Variable
 {
    enum class Kind : uint8_t
@@ -82,18 +91,33 @@ struct ConstantBuffer
    std::string name;
    uint32_t slot = 0;
    uint32_t size = 0;
+   uint32_t space = 0; // Vulkan: the descriptor set. D3D layouts are space 0's only.
    std::vector<Variable> variables;
 };
-#endif
 
 bool IsDxilTarget(std::string_view target);
+// "ps_6_0" for "ps_5_0"
+std::string GetDxilTarget(std::string_view target);
+// "ps_6_0_spirv": HLSL compiled for Vulkan. Also a DXIL target by its number: ask this first.
+bool IsSpirvTarget(std::string_view target);
+// "ps_6_0_own" for "ps_5_0": the target of one of Luma's own programs on Vulkan, before Shaders::GetTarget. Its cbuffers, samplers and UAVs have
+// bindings of their own (HLSL's registers of each type start at 0), its vertex shader's Y points down.
+std::string GetOwnSpirvTarget(std::string_view target);
+inline constexpr uint32_t OWN_SPIRV_CBUFFER_SHIFT = 48; // In space 0 only: Luma's cbuffers have their slots in every shader
+inline constexpr uint32_t OWN_SPIRV_SAMPLER_SHIFT = 64;
+inline constexpr uint32_t OWN_SPIRV_UAV_SHIFT = 96;
 bool IsSignedDxil(std::span<const uint8_t> bytecode);
 std::expected<Bytecode, std::string> SignDxil(std::span<const uint8_t> bytecode);
 DxcStatus GetDxcStatus();
 
+// The file's text, from `sources` or read into them. Each file is read once.
+std::optional<std::string> ReadPath(std::vector<SourceFile>& sources, const std::filesystem::path& path);
+
+// SPIR-V targets in a 32 bit process: by the x64 helper (ShaderCompilerBridge.hpp), as Compile
 Preprocessed Preprocess(std::span<const std::filesystem::path> roots, std::string_view file, std::span<const Define> defines, std::string_view target = {});
+// `sources`: the preprocessor's, so that an edit between the two isn't cached as the older text's bytecode. Files it doesn't have are added.
 Compiled Compile(std::span<const std::filesystem::path> roots, std::string_view file, std::span<const Define> defines, std::string_view target,
-   std::string_view entry);
+   std::string_view entry, std::vector<SourceFile>& sources);
 
 // D3DReflect: `iid` is the API's reflection interface. False if FXC isn't there or the bytecode has no reflection data.
 bool Reflect(std::span<const uint8_t> bytecode, REFIID iid, void** reflector);

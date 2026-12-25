@@ -14,6 +14,7 @@
 
 #include "System/Paths.hpp"
 #include "Log/Log.hpp"
+#include "Utils/Files.hpp"
 #include "Utils/Strings.hpp"
 
 namespace Luma {
@@ -21,7 +22,7 @@ namespace Shaders {
 namespace Cache {
 namespace {
 // Bump when the key or Compiler's flags change, so older entries miss
-constexpr uint64_t VERSION = 1;
+constexpr uint64_t VERSION = 2;
 
 constexpr uint64_t FNV_OFFSET = 0xCBF29CE484222325ull;
 constexpr uint64_t FNV_PRIME = 0x100000001B3ull;
@@ -49,30 +50,21 @@ std::optional<std::string> Read(const std::filesystem::path& path)
    return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
 }
 
-// Through a file of the writing thread's, renamed: a crash or another thread never leaves a partial file under the name
 void Write(const std::filesystem::path& path, std::string_view data)
 {
-   std::error_code error;
-   std::filesystem::create_directories(path.parent_path(), error);
-   std::filesystem::path temporary = path;
-   temporary += std::format(L".{}.tmp", GetCurrentThreadId());
-   {
-      std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
-      stream.write(data.data(), std::streamsize(data.size()));
-      if (!stream)
-      {
-         Log::Warning("Shaders: couldn't write {} to the cache", Utils::Strings::ToUtf8(path.filename()));
-         return;
-      }
-   }
-   std::filesystem::rename(temporary, path, error);
-   if (error)
-      std::filesystem::remove(temporary, error);
+   // One that couldn't be renamed is another thread's or process' too, with the same contents
+   if (Utils::Files::WriteAtomically(path, data) == std::errc::io_error)
+      Log::Warning("Shaders: couldn't write {} to the cache", Utils::Strings::ToUtf8(path.filename()));
 }
 
 std::filesystem::path GetShaderPath(uint64_t key)
 {
    return GetDirectory() / std::format(L"{:016X}.cso", key);
+}
+
+std::filesystem::path GetInputsPath(uint64_t key)
+{
+   return GetDirectory() / L"Inputs" / std::format(L"{:016X}.json", key);
 }
 
 std::filesystem::path GetReflectionPath(uint32_t hash)
@@ -81,7 +73,7 @@ std::filesystem::path GetReflectionPath(uint32_t hash)
 }
 } // namespace
 
-uint64_t GetKey(std::string_view preprocessed, std::string_view target, std::string_view entry)
+uint64_t GetSourceHash(std::string_view preprocessed)
 {
    uint64_t hash = Hash(std::string_view(reinterpret_cast<const char*>(&VERSION), sizeof(VERSION)), FNV_OFFSET);
    size_t start = 0;
@@ -94,7 +86,12 @@ uint64_t GetKey(std::string_view preprocessed, std::string_view target, std::str
          hash = Hash(line, hash);
       start = end;
    }
-   hash = Hash(target, Hash("|", hash));
+   return hash;
+}
+
+uint64_t GetKey(uint64_t source_hash, std::string_view target, std::string_view entry)
+{
+   uint64_t hash = Hash(target, Hash("|", source_hash));
    // Tag DXC flags separately from FXC so flag changes don't invalidate FXC caches
    if (const size_t sep = target.find('_'); sep != std::string_view::npos && target.substr(sep + 1).starts_with('6'))
       hash = Hash("|dxc:O3:2018", hash);
@@ -122,6 +119,19 @@ std::optional<Bytecode> ReadShader(uint64_t key)
 void WriteShader(uint64_t key, std::span<const uint8_t> bytecode)
 {
    Write(GetShaderPath(key), std::string_view(reinterpret_cast<const char*>(bytecode.data()), bytecode.size()));
+}
+
+std::optional<std::string> ReadInputs(uint64_t key)
+{
+   const auto path = GetInputsPath(key);
+   if (auto text = Read(path))
+      return text;
+   return Read(System::Paths::GetCache() / L"Shaders" / L"Inputs" / path.filename());
+}
+
+void WriteInputs(uint64_t key, std::string_view text)
+{
+   Write(GetInputsPath(key), text);
 }
 
 namespace {

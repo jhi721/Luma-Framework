@@ -8,6 +8,8 @@
 
 #include "Display/DisplayComposition.hpp"
 #include "Resources/ResourceDatabase.hpp"
+#include "Shaders/ShaderStore.hpp"
+#include "Trace/FrameCapture.hpp"
 #include "Utils/DXGI/DXGIFormat.hpp"
 
 namespace Luma {
@@ -16,7 +18,7 @@ namespace DebugDraw {
 namespace Internal {
 std::atomic<bool> active = false;
 std::atomic<bool> pass_active = false;
-std::atomic<uintptr_t> target_address = 0;
+std::atomic<uint64_t> target_address = 0;
 std::atomic<uint64_t> target_generation = 1;
 std::atomic<int32_t> frame_instance_counter = 0;
 std::atomic<int32_t> expected_local_offset = 0;
@@ -25,10 +27,13 @@ std::string target_id;
 std::optional<PassTarget> pass_target;
 ViewMode last_view_mode = ViewMode::RenderTarget;
 uint32_t last_view_slot = 0;
+uint32_t last_view_space = 0;
 Options current_options;
 SnapshotInfo snapshot_info;
 bool captured_this_frame = false;
 bool captured_prev_frame = false;
+std::string problem;
+std::string option_problem;
 
 bool MatchesPassIdentity(const PassTarget& target, const Options& options, uint64_t pipeline_hash, uint32_t shader_hash, uintptr_t native_object,
    uint32_t current_thread_id)
@@ -42,6 +47,23 @@ bool MatchesPassIdentity(const PassTarget& target, const Options& options, uint6
    if (target.shader_hash != 0)
       return shader_hash == target.shader_hash;
    return false;
+}
+
+bool RefuseSpace(const PassTarget& target, std::string_view reason)
+{
+   if (target.space == 0 || (target.mode != ViewMode::ShaderResource && target.mode != ViewMode::UnorderedAccess))
+      return false;
+   std::scoped_lock lock(mutex);
+   if (pass_target == target)
+      problem = reason;
+   return true;
+}
+
+void SetOptionProblem(uint64_t generation, std::string text)
+{
+   std::scoped_lock lock(mutex);
+   if (generation == target_generation.load(std::memory_order_relaxed))
+      option_problem = std::move(text);
 }
 
 bool IsDisplayCompositionTargetLocked()
@@ -99,11 +121,11 @@ DXGI_FORMAT GetReadableSrvFormat(DXGI_FORMAT format, bool stencil, DXGI_FORMAT* 
    return format;
 }
 
-uintptr_t ParseAddress(std::string_view text)
+uint64_t ParseAddress(std::string_view text)
 {
    if (text.starts_with("0x") || text.starts_with("0X"))
       text.remove_prefix(2);
-   uintptr_t value = 0;
+   uint64_t value = 0;
    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value, 16);
    return ec == std::errc() && ptr == text.data() + text.size() ? value : 0;
 }
@@ -133,45 +155,52 @@ bool IsDepthOrStencilMode(ViewMode mode)
 {
    return mode == ViewMode::Depth || mode == ViewMode::Stencil;
 }
-} // namespace
 
-// ---- Targeting and lifecycle ----
-
-bool IsActive()
+// For another target, or none
+void ForgetSnapshotLocked()
 {
-   return Internal::active.load(std::memory_order_relaxed);
-}
-
-void SetTarget(std::string resource_id)
-{
-   const uintptr_t address = Internal::ParseAddress(resource_id);
-   std::scoped_lock lock(Internal::mutex);
-   if (Internal::pass_target && IsDepthOrStencilMode(Internal::pass_target->mode))
-      Internal::current_options.red_only = false;
-   Internal::current_options.freeze_inputs = false;
-   Internal::pass_target.reset();
-   Internal::pass_active.store(false, std::memory_order_release);
-   Internal::frame_instance_counter.store(0, std::memory_order_relaxed);
-   Internal::target_generation.fetch_add(1, std::memory_order_release);
-   Internal::target_id = address ? std::move(resource_id) : std::string();
-   Internal::target_address.store(address, std::memory_order_release);
-   Internal::active.store(address != 0, std::memory_order_release);
    Internal::ClearD3D11StateLocked(true);
    Internal::ClearD3D12StateLocked();
+   Internal::ClearVulkanStateLocked(true);
+   Internal::problem.clear();
+   Internal::option_problem.clear();
    Internal::snapshot_info = {};
    Internal::captured_this_frame = false;
    Internal::captured_prev_frame = false;
 }
 
-std::string GetTarget()
+// Under Internal::mutex
+struct MvView
 {
-   std::scoped_lock lock(Internal::mutex);
-   return Internal::target_id;
+   int32_t mode = MV_VIEW_OFF;
+   std::optional<PassTarget> target; // While it's the one shown
+   bool lost = false; // To another target, until the mode changes
+   Options previous; // From before it, for those it sets
+};
+
+MvView mv_view;
+
+void RestoreMvOptionsLocked()
+{
+   Options& options = Internal::current_options;
+   options.do_abs = mv_view.previous.do_abs;
+   options.red_only = mv_view.previous.red_only;
+   options.uv_to_pixel_space = mv_view.previous.uv_to_pixel_space;
+   options.auto_clear_texture = mv_view.previous.auto_clear_texture;
 }
 
-void SetPassTarget(PassTarget target)
+// For a target that isn't the view's
+void LoseMvViewLocked()
 {
-   std::scoped_lock lock(Internal::mutex);
+   if (!mv_view.target)
+      return;
+   RestoreMvOptionsLocked();
+   mv_view.target.reset();
+   mv_view.lost = true;
+}
+
+void SetPassTargetLocked(PassTarget target)
+{
    const bool prev_depth_stencil = Internal::pass_target && IsDepthOrStencilMode(Internal::pass_target->mode);
    const bool next_depth_stencil = IsDepthOrStencilMode(target.mode);
    if (next_depth_stencil)
@@ -190,6 +219,7 @@ void SetPassTarget(PassTarget target)
    Internal::current_options.freeze_inputs = false;
    Internal::last_view_mode = target.mode;
    Internal::last_view_slot = target.slot;
+   Internal::last_view_space = target.space;
    Internal::target_id.clear();
    Internal::target_address.store(0, std::memory_order_release);
    Internal::pass_target = std::move(target);
@@ -198,11 +228,66 @@ void SetPassTarget(PassTarget target)
    Internal::target_generation.fetch_add(1, std::memory_order_release);
    Internal::pass_active.store(true, std::memory_order_release);
    Internal::active.store(true, std::memory_order_release);
-   Internal::ClearD3D11StateLocked(true);
-   Internal::ClearD3D12StateLocked();
-   Internal::snapshot_info = {};
-   Internal::captured_this_frame = false;
-   Internal::captured_prev_frame = false;
+   ForgetSnapshotLocked();
+}
+
+void ClearLocked()
+{
+   if (Internal::pass_target && IsDepthOrStencilMode(Internal::pass_target->mode))
+      Internal::current_options.red_only = false;
+   Internal::current_options.freeze_inputs = false;
+   Internal::target_id.clear();
+   Internal::target_address.store(0, std::memory_order_release);
+   Internal::pass_target.reset();
+   Internal::pass_active.store(false, std::memory_order_release);
+   Internal::frame_instance_counter.store(0, std::memory_order_relaxed);
+   Internal::target_generation.fetch_add(1, std::memory_order_release);
+   Internal::active.store(false, std::memory_order_release);
+   ForgetSnapshotLocked();
+}
+} // namespace
+
+// ---- Targeting and lifecycle ----
+
+bool IsActive()
+{
+   return Internal::active.load(std::memory_order_relaxed);
+}
+
+bool IsAddress(std::string_view resource_id)
+{
+   return Internal::ParseAddress(resource_id) != 0;
+}
+
+void SetTarget(std::string resource_id)
+{
+   const uint64_t address = Internal::ParseAddress(resource_id);
+   std::scoped_lock lock(Internal::mutex);
+   LoseMvViewLocked();
+   if (Internal::pass_target && IsDepthOrStencilMode(Internal::pass_target->mode))
+      Internal::current_options.red_only = false;
+   Internal::current_options.freeze_inputs = false;
+   Internal::pass_target.reset();
+   Internal::pass_active.store(false, std::memory_order_release);
+   Internal::frame_instance_counter.store(0, std::memory_order_relaxed);
+   Internal::target_generation.fetch_add(1, std::memory_order_release);
+   Internal::target_id = address ? std::move(resource_id) : std::string();
+   Internal::target_address.store(address, std::memory_order_release);
+   Internal::active.store(address != 0, std::memory_order_release);
+   ForgetSnapshotLocked();
+}
+
+std::string GetTarget()
+{
+   std::scoped_lock lock(Internal::mutex);
+   return Internal::target_id;
+}
+
+void SetPassTarget(PassTarget target)
+{
+   std::scoped_lock lock(Internal::mutex);
+   LoseMvViewLocked();
+   SetPassTargetLocked(std::move(target));
 }
 
 void SetShaderHashTarget(uint32_t shader_hash, ShaderStage stage)
@@ -245,16 +330,62 @@ bool IsSamePass(const PassTarget& target)
    return Internal::pass_target && Internal::pass_target->SamePass(target);
 }
 
-ViewMode GetLastViewMode()
+bool PickView(const Capture::Event& event, bool keep_last, PassTarget& target)
 {
-   std::scoped_lock lock(Internal::mutex);
-   return Internal::last_view_mode;
-}
-
-uint32_t GetLastViewSlot()
-{
-   std::scoped_lock lock(Internal::mutex);
-   return Internal::last_view_slot;
+   ViewMode mode = ViewMode::Resource;
+   uint32_t slot = 0;
+   uint32_t space = 0;
+   if (keep_last)
+   {
+      std::scoped_lock lock(Internal::mutex);
+      mode = Internal::last_view_mode;
+      slot = Internal::last_view_slot;
+      space = Internal::last_view_space;
+   }
+   if (mode == ViewMode::Resource)
+   {
+      mode = target.stage == ShaderStage::Pixel ? ViewMode::RenderTarget : target.stage == ShaderStage::Compute ? ViewMode::UnorderedAccess
+                                                                                                                : ViewMode::ShaderResource;
+      slot = 0;
+      space = 0;
+   }
+   const auto is_texture = [](const Capture::View& view) { return view.resource.type != "Buffer"; };
+   const auto pick = [&](ViewMode picked, const Capture::View& view) {
+      target.mode = picked;
+      target.slot = view.slot;
+      target.space = view.space;
+      target.mip = view.mip;
+      return true;
+   };
+   const auto pick_depth = [&](ViewMode picked) {
+      target.mode = picked;
+      target.slot = target.space = target.mip = 0;
+      return event.depth_stencil_view.has_value();
+   };
+   if (IsDepthOrStencilMode(mode) && pick_depth(mode))
+      return true;
+   if (!IsDepthOrStencilMode(mode))
+   {
+      const std::vector<Capture::View>& views = mode == ViewMode::RenderTarget ? event.render_targets : mode == ViewMode::ShaderResource ? event.shader_resources
+                                                                                                                                         : event.unordered_access;
+      const auto same_space = std::ranges::find_if(views, [&](const Capture::View& view) { return view.slot == slot && view.space == space && is_texture(view); });
+      if (same_space != views.end())
+         return pick(mode, *same_space);
+      for (const uint32_t wanted : {slot, 0u})
+      {
+         const auto view = std::ranges::find_if(views, [&](const Capture::View& view) { return view.slot == wanted && is_texture(view); });
+         if (view != views.end())
+            return pick(mode, *view);
+      }
+   }
+   if (!event.render_targets.empty() && is_texture(event.render_targets.front()))
+      return pick(ViewMode::RenderTarget, event.render_targets.front());
+   if (pick_depth(ViewMode::Depth))
+      return true;
+   if (!event.unordered_access.empty() && is_texture(event.unordered_access.front()))
+      return pick(ViewMode::UnorderedAccess, event.unordered_access.front());
+   const auto view = std::ranges::find_if(event.shader_resources, is_texture);
+   return view != event.shader_resources.end() && pick(ViewMode::ShaderResource, *view);
 }
 
 std::string DescribeTarget()
@@ -277,6 +408,23 @@ std::string DescribeTarget()
    return {};
 }
 
+std::string GetProblem()
+{
+   std::scoped_lock lock(Internal::mutex);
+   return Internal::problem;
+}
+
+std::string GetOptionProblem()
+{
+   std::scoped_lock lock(Internal::mutex);
+   return Internal::option_problem;
+}
+
+bool HasCallOptions(const Shaders::Store* store)
+{
+   return store && store->api != Api::D3D12;
+}
+
 SnapshotInfo GetSnapshotInfo()
 {
    std::scoped_lock lock(Internal::mutex);
@@ -286,21 +434,8 @@ SnapshotInfo GetSnapshotInfo()
 void Clear()
 {
    std::scoped_lock lock(Internal::mutex);
-   if (Internal::pass_target && IsDepthOrStencilMode(Internal::pass_target->mode))
-      Internal::current_options.red_only = false;
-   Internal::current_options.freeze_inputs = false;
-   Internal::target_id.clear();
-   Internal::target_address.store(0, std::memory_order_release);
-   Internal::pass_target.reset();
-   Internal::pass_active.store(false, std::memory_order_release);
-   Internal::frame_instance_counter.store(0, std::memory_order_relaxed);
-   Internal::target_generation.fetch_add(1, std::memory_order_release);
-   Internal::active.store(false, std::memory_order_release);
-   Internal::ClearD3D11StateLocked(true);
-   Internal::ClearD3D12StateLocked();
-   Internal::snapshot_info = {};
-   Internal::captured_this_frame = false;
-   Internal::captured_prev_frame = false;
+   LoseMvViewLocked();
+   ClearLocked();
 }
 
 void ResetFrame()
@@ -310,13 +445,46 @@ void ResetFrame()
       return;
    std::scoped_lock lock(Internal::mutex);
    Internal::captured_prev_frame = Internal::captured_this_frame;
+   Internal::EndVulkanFrameLocked();
    if (Internal::current_options.auto_clear_texture && !Internal::captured_this_frame)
    {
       Internal::ClearD3D11StateLocked(false);
       Internal::ClearD3D12StateLocked();
+      Internal::ClearVulkanStateLocked(false);
       Internal::snapshot_info.valid = false;
    }
    Internal::captured_this_frame = false;
+}
+
+bool ShowMvView(int32_t mode, const std::optional<PassTarget>& target)
+{
+   std::scoped_lock lock(Internal::mutex);
+   if (mode != mv_view.mode)
+   {
+      if (mv_view.target)
+      {
+         ClearLocked();
+         RestoreMvOptionsLocked();
+      }
+      mv_view = {.mode = mode};
+   }
+   if (mv_view.lost)
+      return false;
+   if (mode == MV_VIEW_OFF || !target || target == mv_view.target)
+      return true;
+   SetPassTargetLocked(*target);
+   // Once: the user can change them then
+   if (!mv_view.target)
+   {
+      Options& options = Internal::current_options;
+      mv_view.previous = options;
+      options.do_abs = mode == MV_VIEW_MOTION_VECTORS;
+      options.red_only = mode >= MV_VIEW_FIRST_MASK;
+      options.uv_to_pixel_space = false;
+      options.auto_clear_texture = true; // Never the texture of an older frame
+   }
+   mv_view.target = target;
+   return true;
 }
 
 // ---- Display options ----
@@ -332,8 +500,12 @@ void SetOptions(const Options& options)
    std::scoped_lock lock(Internal::mutex);
    const bool freeze_changed = Internal::current_options.freeze_inputs != options.freeze_inputs;
    Internal::current_options = options;
+   Internal::option_problem.clear();
    if (freeze_changed)
+   {
       Internal::ResetD3D11FrozenInputsLocked();
+      Internal::ResetVulkanFrozenInputsLocked();
+   }
 }
 
 uint32_t PackFlags(const Options& options, uint32_t dimension_bits)

@@ -9,8 +9,10 @@
 
 #include <wrl/client.h>
 
+#include "Display/D3D11/D3D12Interop.hpp"
 #include "Draw/D3D11/D3D11Draw.hpp"
 #include "DeviceData/DeviceData.hpp"
+#include "Effects/FrameGeneration/FrameGenerationModule.hpp"
 #include "Effects/SuperResolution/D3D11/D3D11Providers.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/ObjectLifetime.hpp"
@@ -18,6 +20,7 @@
 #include "Resources/D3D11/D3D11ResourceAllocator.hpp"
 #include "Resources/D3D11/D3D11ResourceDatabase.hpp"
 #include "Resources/LumaCBuffers.hpp"
+#include "Resources/ResourcePool.hpp"
 #include "Settings/SettingsRegistry.hpp"
 #if DEVELOPMENT
 #include "Trace/D3D11/D3D11Capture.hpp"
@@ -115,6 +118,27 @@ void EnsureInitialized(DeviceState& state, ID3D11Device* device)
    ChooseActiveProvider(state.record);
 }
 
+void ReleaseUnselected(DeviceState& state, ID3D11Device* device)
+{
+   const Type selected = state.record.active_provider;
+   if (!CanReleaseUnselected(state.record))
+      return;
+   const bool released = Providers::ReleaseUnselected(state.backends, selected, Resources::Pool::GetOptions().idle_evict_frames, []<typename ProviderT>(ProviderT& provider) {
+      // Those of the x86 helper share its process, which releases its own
+      if constexpr (!IS_BRIDGED<ProviderT>)
+         ReleaseResources(provider.state);
+   });
+   if (!released || (selected != Type::None && state.record.capabilities[size_t(selected)].requires_dx12_interop))
+      return;
+   using enum Display::D3D11::D3D12Interop::TextureSlot;
+   if (auto* const interop = Display::D3D11::D3D12Interop::Find(device))
+   {
+      Display::D3D11::D3D12Interop::ReleaseTextures(*interop, std::array{Color, Exposure, Reactive, Transparency, Output});
+      if (!FG::IsSelected())
+         Display::D3D11::D3D12Interop::ReleaseTextures(*interop, std::array{Depth, MotionVectors});
+   }
+}
+
 ID3D11Resource* EnsureUavOutput(ID3D11Device* device, ID3D11Resource* output_resource, bool& needs_copy_back)
 {
    needs_copy_back = false;
@@ -132,7 +156,8 @@ ID3D11Resource* EnsureUavOutput(ID3D11Device* device, ID3D11Resource* output_res
       .width = desc.Width,
       .height = desc.Height,
       .format = desc.Format,
-      .usage = Usage::ShaderRead | Usage::UnorderedAccess | ((desc.BindFlags & D3D11_BIND_RENDER_TARGET) ? Usage::RenderTarget : Usage::None)};
+      .usage = Usage::ShaderRead | Usage::UnorderedAccess | ((desc.BindFlags & D3D11_BIND_RENDER_TARGET) ? Usage::RenderTarget : Usage::None),
+      .invalidation = Resources::Database::Invalidation::Idle};
    const std::optional<Resources::Allocator::D3D11::Texture> temp = Resources::Allocator::D3D11::Acquire(device, "sr_output_uav"_h, uav_desc);
    return temp ? temp->resource : nullptr;
 }
@@ -200,6 +225,7 @@ void UpdateAtPresent(ID3D11Device* device)
       return;
    EnsureInitialized(*state, device);
    UpdateAtPresent(state->record, device);
+   ReleaseUnselected(*state, device);
 }
 
 bool Draw(ID3D11DeviceContext* context, const DrawOverrides& overrides)

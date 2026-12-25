@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -59,7 +60,7 @@ void Register();
 // Whether the debug layer / GPU validation is requested for new devices (build prop or setting)
 bool WantsDebugLayer();
 bool WantsGpuValidation();
-// D3D12's Device Removed Extended Data, for new devices (Development setting)
+// D3D12's Device Removed Extended Data or Vulkan's VK_EXT_device_fault, for new devices (Development setting)
 bool WantsDred();
 bool IsDebugLayerOn();
 bool IsGpuValidationOn();
@@ -69,6 +70,8 @@ void SetActiveLayers(bool debug_layer, bool gpu_validation);
 
 // Each message id is logged a few times, then only counted
 void Report(Api api, Severity severity, int32_t id, std::string_view text);
+// "module+offset" of each frame above a debug layer's callback, the culprit's call among them
+std::string DescribeStack();
 Counts GetCounts();
 void Reset();
 

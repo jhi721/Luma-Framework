@@ -140,6 +140,7 @@ struct RuntimeInfo
 {
    Provider provider = Provider::Off;
    std::optional<Type> active_provider;
+   std::string unavailable_reason; // Without one, where the backend tells it
    std::optional<LowLatencyType> active_low_latency;
    bool deferred_to_native_fg = false;
    bool using_d3d12_proxy = false;
@@ -169,6 +170,8 @@ struct RuntimeInfo
 void SetOptions(const Options& options);
 const Options& GetOptions();
 void Register();
+// After the entries every game has
+void RegisterResources();
 bool IsNeeded();
 // The user chose a provider and the game doesn't run its own FG
 bool IsSelected();

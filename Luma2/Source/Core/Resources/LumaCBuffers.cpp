@@ -79,6 +79,12 @@ uint32_t FindFreeSlot(uint32_t value, const std::unordered_set<uint32_t>& exclud
    return value;
 }
 
+// The UI cbuffer gets a free slot too: the compiler fails on two cbuffers with the same one
+uint32_t GetUiSlot()
+{
+   return FindFreeSlot(SLOT_COUNT / 2 - 2, {options.settings_slot, options.data_slot});
+}
+
 std::optional<float> ReadNumber(std::string_view& text)
 {
    while (!text.empty() && (text.front() == ' ' || text.front() == ','))
@@ -137,7 +143,7 @@ void Register()
          .range = Settings::Range{dev_setting.min, dev_setting.max, false},
          .source = Settings::Sources::Binding{&(cb_luma_global_settings.*DEV_SETTING_FIELDS[i])},
          .live = true,
-         .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12}); },
+         .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan}); },
       };
    }
    Settings::Register(dev_settings, Settings::Kind::Development);
@@ -192,30 +198,37 @@ std::optional<uint32_t> GetRootIndex(uint32_t entry)
    return std::nullopt;
 }
 
+uint32_t GetCompositionSlot()
+{
+   return FindFreeSlot(SLOT_COUNT / 2 - 3, {options.settings_slot, options.data_slot, GetUiSlot()});
+}
+
 std::vector<Shaders::Compiler::Define> GetDefines(Api api)
 {
    const uint32_t settings_slot = options.settings_slot;
    const uint32_t data_slot = options.data_slot;
    ASSERT_ONCE_MSG(settings_slot < SLOT_COUNT && data_slot < SLOT_COUNT && settings_slot != data_slot, "The Luma cbuffer slots must be two different ones of 0 to 13");
-   // The UI cbuffer gets a free slot too: the compiler fails on two cbuffers with the same one
-   const uint32_t ui_slot = FindFreeSlot(SLOT_COUNT / 2 - 2, {settings_slot, data_slot});
-   // Display composition's own (Display::Composition), below the others
-   const uint32_t composition_slot = FindFreeSlot(SLOT_COUNT / 2 - 3, {settings_slot, data_slot, ui_slot});
-   const std::string space = api == Api::D3D12 ? std::format(", space{}", Bindings::GetOptions().d3d12_space) : std::string();
+   const uint32_t ui_slot = GetUiSlot();
+   const uint32_t composition_slot = GetCompositionSlot();
+   const uint32_t space = (api == Api::Vulkan ? Bindings::VULKAN_SET : Bindings::GetOptions().d3d12_space);
+   const std::string suffix = api == Api::D3D12 || api == Api::Vulkan ? std::format(", space{}", space) : std::string();
    std::vector<Shaders::Compiler::Define> defines = {
-      {"LUMA_SETTINGS_CB_INDEX", std::format("b{}{}", settings_slot, space)},
-      {"LUMA_DATA_CB_INDEX", std::format("b{}{}", data_slot, space)},
-      {"LUMA_UI_DATA_CB_INDEX", std::format("b{}{}", ui_slot, space)},
-      {"LUMA_COMPOSITION_CB_INDEX", std::format("b{}{}", composition_slot, space)},
+      {"LUMA_SETTINGS_CB_INDEX", std::format("b{}{}", settings_slot, suffix)},
+      {"LUMA_DATA_CB_INDEX", std::format("b{}{}", data_slot, suffix)},
+      {"LUMA_UI_DATA_CB_INDEX", std::format("b{}{}", ui_slot, suffix)},
+      {"LUMA_COMPOSITION_CB_INDEX", std::format("b{}{}", composition_slot, suffix)},
+   };
+   const auto add_table = [&](uint32_t first_texture, uint32_t first_sampler, bool has_samplers) {
+      defines.push_back({"LUMA_TEXTURE_SPACE", std::format("space{}", space)});
+      defines.push_back({"LUMA_TABLE_TEXTURE_INDEX", std::format("t{}{}", first_texture, suffix)});
+      for (uint32_t i = 0; has_samplers && i < Bindings::D3D12_STATIC_SAMPLERS; i++)
+         defines.push_back({Bindings::D3D12_STATIC_SAMPLER_DEFINES[i], std::format("s{}{}", first_sampler + i, suffix)});
    };
    // D3D12: a shader reading one of Luma's textures by name declares it in Luma's table (t112 to t127 of this space)
-   if (api == Api::D3D12 && Bindings::GetOptions().d3d12_space != 0)
-   {
-      defines.push_back({"LUMA_TEXTURE_SPACE", std::format("space{}", Bindings::GetOptions().d3d12_space)});
-      defines.push_back({"LUMA_TABLE_TEXTURE_INDEX", std::format("t{}, space{}", Bindings::D3D12_FIRST_TEXTURE_REGISTER, Bindings::GetOptions().d3d12_space)});
-      for (uint32_t i = 0; Bindings::GetOptions().static_samplers && i < Bindings::D3D12_STATIC_SAMPLERS; i++)
-         defines.push_back({Bindings::D3D12_STATIC_SAMPLER_DEFINES[i], std::format("s{}, space{}", i, Bindings::GetOptions().d3d12_space)});
-   }
+   if (api == Api::D3D12 && space != 0)
+      add_table(Bindings::D3D12_FIRST_TEXTURE_REGISTER, 0, Bindings::GetOptions().static_samplers);
+   else if (api == Api::Vulkan)
+      add_table(Bindings::VULKAN_FIRST_TEXTURE, Bindings::VULKAN_FIRST_SAMPLER, true);
    return defines;
 }
 

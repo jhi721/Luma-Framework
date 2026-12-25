@@ -1,0 +1,11 @@
+// What tells DXVK's dxgi.dll from Windows's
+1 VERSIONINFO FILEVERSION 10,0,17763,1
+{
+   BLOCK "StringFileInfo"
+   {
+      BLOCK "080904b0"
+      {
+         VALUE "ProductName", "DXVK\0"
+      }
+   }
+}

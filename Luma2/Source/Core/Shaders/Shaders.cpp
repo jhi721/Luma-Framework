@@ -12,19 +12,24 @@
 #include <utility>
 
 #include "Common/DeviceTable.hpp"
+#include "Display/DisplayComposition.hpp"
 #include "Game/GameRegistry.hpp"
 #include "Hooks/DeviceProxy.hpp"
 #include "Resources/LumaCBuffers.hpp"
+#include "Resources/ResourceBindings.hpp"
 #include "Resources/ResourceDatabase.hpp"
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
 #include "Shaders/ShaderCache.hpp"
 #include "Shaders/ShaderCompiler.hpp"
+#include "Shaders/ShaderCompilerBridge.hpp"
 #include "Shaders/ShaderDatabase.hpp"
 #include "Shaders/ShaderDefines.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "Shaders/ShaderFiles.hpp"
 #include "Shaders/ShaderInvariants.hpp"
 #include "Shaders/ShaderPatching.hpp"
+#include "Shaders/ShaderSpirv.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "System/JobQueue.hpp"
 #include "Shaders/ShaderVariants.hpp"
@@ -86,19 +91,12 @@ std::string MakeCompiledCacheKey(Api build_api, std::string_view file, std::stri
    return key;
 }
 
-std::vector<FileStamp> SnapshotDependencies(std::span<const std::filesystem::path> paths)
+std::vector<FileStamp> GetStamps(std::span<const Compiler::SourceFile> sources)
 {
    std::vector<FileStamp> stamps;
-   stamps.reserve(paths.size());
-   for (const std::filesystem::path& path : paths)
-   {
-      std::error_code ec_time;
-      std::error_code ec_size;
-      const auto write_time = std::filesystem::last_write_time(path, ec_time);
-      const auto file_size = std::filesystem::file_size(path, ec_size);
-      if (!ec_time && !ec_size)
-         stamps.push_back({path, write_time, file_size});
-   }
+   stamps.reserve(sources.size());
+   for (const Compiler::SourceFile& source : sources)
+      stamps.push_back({source.path, source.write_time, source.text.size()});
    return stamps;
 }
 
@@ -123,6 +121,7 @@ struct Build
    std::vector<Variants::Variant> replacements;
    std::vector<std::pair<uint32_t, Resources::Database::ShaderState>> luma_shaders;
    BuildInfo info;
+   bool needs_helper = false; // Stopped: a shader isn't in the cache (Run's `without_helper`)
 };
 
 struct Result
@@ -130,6 +129,7 @@ struct Result
    std::shared_ptr<const CompiledShader> compiled;
    std::string messages;
    bool failed = false;
+   bool needs_helper = false;
 };
 
 // "ps_5_0": the pixel stage
@@ -165,6 +165,13 @@ std::string_view GetStageDefine(ShaderStage stage)
 std::shared_ptr<const CompiledShader> MakeCompiledShader(Bytecode bytecode)
 {
    auto compiled = std::make_shared<CompiledShader>();
+   if (const std::optional<Spirv::Module> module = Spirv::Reflect(bytecode))
+   {
+      AddRequests(*compiled, *module, nullptr);
+      compiled->stage = module->stage;
+      compiled->bytecode = std::move(bytecode);
+      return compiled;
+   }
    compiled->requests = Resources::LumaCBuffers::GetRequests();
    for (const Compiler::Binding& binding : Compiler::ReflectConstantBufferBindings(bytecode))
    {
@@ -183,9 +190,10 @@ std::shared_ptr<const CompiledShader> MakeCompiledShader(Bytecode bytecode)
    return compiled;
 }
 
-// Worker thread. From the cache when the preprocessed source was compiled before.
+// Worker thread. From the cache when the preprocessed source was compiled before. `without_helper`: on the game's thread, which must not wait for
+// the process that compiles SPIR-V for 32 bit games.
 Result Compile(std::span<const std::filesystem::path> roots, std::string_view file, std::span<const Compiler::Define> defines, std::string_view declared,
-   Api build_api, std::string_view entry, BuildInfo& info)
+   Api build_api, std::string_view entry, bool without_helper, BuildInfo& info)
 {
    const std::string target = GetTarget(declared, build_api);
    if (target.empty())
@@ -202,18 +210,29 @@ Result Compile(std::span<const std::filesystem::path> roots, std::string_view fi
          return {it->second.compiled, it->second.messages, false};
       }
    }
-   const Compiler::Preprocessed preprocessed = Compiler::Preprocess(roots, file, defines, target);
+   Compiler::Preprocessed preprocessed;
+#ifndef _WIN64
+   if (without_helper)
+   {
+      std::optional<Compiler::Preprocessed> found = Compiler::Bridge::FindPreprocessed(roots, file, defines, target);
+      if (!found)
+         return {.needs_helper = true};
+      preprocessed = std::move(*found);
+   }
+   else
+#endif
+      preprocessed = Compiler::Preprocess(roots, file, defines, target);
    if (preprocessed.failed)
    {
       info.failed++;
       return {nullptr, preprocessed.messages, true};
    }
-   const uint64_t key = Cache::GetKey(preprocessed.text, target, entry);
+   const uint64_t key = Cache::GetKey(preprocessed.source_hash ? *preprocessed.source_hash : Cache::GetSourceHash(preprocessed.text), target, entry);
    if (std::optional<Bytecode> cached = Cache::ReadShader(key))
    {
       info.cached++;
       auto compiled_shader = MakeCompiledShader(std::move(*cached));
-      std::vector<FileStamp> stamps = SnapshotDependencies(preprocessed.dependencies);
+      std::vector<FileStamp> stamps = GetStamps(preprocessed.sources);
       if (!stamps.empty())
       {
          std::scoped_lock lock(compiled_cache_mutex);
@@ -221,7 +240,9 @@ Result Compile(std::span<const std::filesystem::path> roots, std::string_view fi
       }
       return {std::move(compiled_shader)};
    }
-   Compiler::Compiled compiled = Compiler::Compile(roots, file, defines, target, entry);
+   if (without_helper)
+      return {.needs_helper = true};
+   Compiler::Compiled compiled = Compiler::Compile(roots, file, defines, target, entry, preprocessed.sources);
    if (compiled.failed)
    {
       info.failed++;
@@ -230,7 +251,7 @@ Result Compile(std::span<const std::filesystem::path> roots, std::string_view fi
    info.compiled++;
    Cache::WriteShader(key, compiled.bytecode);
    auto compiled_shader = MakeCompiledShader(std::move(compiled.bytecode));
-   std::vector<FileStamp> stamps = SnapshotDependencies(preprocessed.dependencies);
+   std::vector<FileStamp> stamps = GetStamps(preprocessed.sources);
    if (!stamps.empty())
    {
       std::scoped_lock lock(compiled_cache_mutex);
@@ -281,23 +302,28 @@ void AddReplaced(const std::vector<Files::File>& files)
       std::scoped_lock lock(replaced_mutex);
       for (const Files::File& file : files)
       {
-         std::string_view prefix = std::string_view(file.name).substr(0, file.name.find("0x"));
-         if (prefix.ends_with('_') || prefix.ends_with('.'))
-            prefix.remove_suffix(1);
          for (const Files::Hash& hash : file.hashes)
          {
             replaced.insert(hash.value);
-            if (!prefix.empty())
-               file_names.try_emplace(hash.value, prefix);
+            if (!file.label.empty())
+               file_names.try_emplace(hash.value, file.label);
          }
       }
    }
    Database::SetFileNames(std::move(file_names));
 }
 
-// Worker threads (all shaders in parallel via System::Jobs). Stops when the device is released.
-Build Run(std::vector<Compiler::Define> defines, Api build_api, const std::weak_ptr<Store>& store, System::Jobs::Concurrency concurrency)
+// Worker threads (all shaders in parallel via System::Jobs). Stops when the device is released. `composition_first`: the first image waits for the
+// composition's shaders (Display::Composition::Vulkan), which are published as soon as they're compiled.
+Build Run(std::vector<Compiler::Define> defines, Api build_api, const std::weak_ptr<Store>& store, System::Jobs::Concurrency concurrency, bool without_helper = false,
+   bool composition_first = false)
 {
+   constexpr uint32_t COMPOSITION_PRIORITY = 4;
+#ifndef _WIN64
+   std::optional<Compiler::Bridge::Batch> batch;
+   if (!without_helper)
+      batch.emplace();
+#endif
    const std::span<const std::filesystem::path> roots = System::Paths::GetShaderRoots();
    const std::vector<Files::File> files = Files::Scan(roots);
    AddReplaced(files);
@@ -308,7 +334,7 @@ Build Run(std::vector<Compiler::Define> defines, Api build_api, const std::weak_
       bool is_replacement = false;
       std::string_view file_path;
       std::string_view file_name;
-      std::string_view target;
+      std::string target; // Owned: on Vulkan it is made for the task
       std::string_view entry;
       uint32_t hash_value = 0;
       uint32_t entry_index = 0;
@@ -339,7 +365,7 @@ Build Run(std::vector<Compiler::Define> defines, Api build_api, const std::weak_
                .is_replacement = true,
                .file_path = file.path,
                .file_name = file.name,
-               .target = file.target,
+               .target = std::string(file.target),
                .entry = "main",
                .hash_value = hash.value,
                .priority = priority,
@@ -350,7 +376,8 @@ Build Run(std::vector<Compiler::Define> defines, Api build_api, const std::weak_
       for (const Files::Declaration& declared : file.declarations)
       {
          // Registered by Start: a program declared since needs a restart
-         const std::optional<uint32_t> entry = Resources::Database::Find(Utils::Hash::Name(declared.name));
+         const uint64_t name_hash = Utils::Hash::Name(declared.name);
+         const std::optional<uint32_t> entry = Resources::Database::Find(name_hash);
          if (!entry)
             continue;
          std::vector<Compiler::Define> shader_defines = defines;
@@ -362,10 +389,10 @@ Build Run(std::vector<Compiler::Define> defines, Api build_api, const std::weak_
             .is_replacement = false,
             .file_path = file.path,
             .file_name = file.name,
-            .target = declared.target,
+            .target = build_api == Api::Vulkan ? Compiler::GetOwnSpirvTarget(declared.target) : std::string(declared.target),
             .entry = declared.entry,
             .entry_index = *entry,
-            .priority = 3,
+            .priority = composition_first && (name_hash == Display::Composition::VERTEX_SHADER || name_hash == Display::Composition::PIXEL_SHADER) ? COMPOSITION_PRIORITY : 3,
             .task_defines = std::move(shader_defines),
          });
       }
@@ -380,22 +407,31 @@ Build Run(std::vector<Compiler::Define> defines, Api build_api, const std::weak_
 
    std::vector<TaskResult> results(tasks.size());
    std::atomic<uint32_t> done{0};
+   std::atomic<bool> needs_helper = false;
    const std::thread::id calling_thread = std::this_thread::get_id();
 
    System::Jobs::ParallelFor(
       tasks.size(),
       [&](size_t i) {
-         if (store.expired())
+         if (store.expired() || needs_helper)
             return;
          const Task& task = tasks[i];
          TaskResult& out = results[i];
-         out.result = Compile(roots, task.file_path, task.task_defines, task.target, build_api, task.entry, out.stats);
-         out.completed = true;
+         out.result = Compile(roots, task.file_path, task.task_defines, task.target, build_api, task.entry, without_helper, out.stats);
+         out.completed = !out.result.needs_helper;
+         if (out.result.needs_helper)
+            needs_helper = true;
+         if (task.priority == COMPOSITION_PRIORITY)
+         {
+            if (const std::shared_ptr<Store> alive = store.lock())
+               Resources::Database::PublishShaders(*alive, {{task.entry_index, {out.result.compiled, out.result.messages, out.result.failed}}});
+         }
          const uint32_t finished = done.fetch_add(1, std::memory_order_relaxed) + 1;
          if (std::this_thread::get_id() == calling_thread)
             System::Jobs::SetProgress(finished, total);
       },
       concurrency);
+   build.needs_helper = needs_helper;
 
    for (size_t i = 0; i < tasks.size(); i++)
    {
@@ -529,11 +565,6 @@ System::Jobs::Outcome Publish(const std::shared_ptr<Store>& alive, Build build, 
 void StartBuild(const std::shared_ptr<Store>& shared, BuildMode mode)
 {
    Store& store = *shared;
-   if (store.api == Api::Vulkan)
-   {
-      LUMA_UNIMPLEMENTED("Shaders::Vulkan");
-      return;
-   }
    if (store.building)
    {
       store.reload_pending = true;
@@ -565,20 +596,25 @@ void StartBuild(const std::shared_ptr<Store>& shared, BuildMode mode)
          return;
       }
    }
+   const bool composition_first = mode == BuildMode::Synchronous;
    if (mode == BuildMode::Synchronous)
    {
-      Build completed = Run(defines, store.api, weak, System::Jobs::Concurrency::Burst);
-      if (!weak.expired())
-         StoreProcessBuild(store.api, defines, completed);
-      Publish(shared, std::move(completed), compiled_defines);
-      return;
+      const bool without_helper = sizeof(void*) == 4 && store.api == Api::Vulkan;
+      Build completed = Run(defines, store.api, weak, System::Jobs::Concurrency::Burst, without_helper);
+      if (!completed.needs_helper)
+      {
+         if (!weak.expired())
+            StoreProcessBuild(store.api, defines, completed);
+         Publish(shared, std::move(completed), compiled_defines);
+         return;
+      }
    }
    auto build = std::make_shared<Build>();
    active_builds.fetch_add(1, std::memory_order_acq_rel);
    System::Jobs::Queue(
       "Compiling shaders",
-      [build, defines, api = store.api, weak] {
-         *build = Run(defines, api, weak, System::Jobs::Concurrency::Background);
+      [build, defines, api = store.api, weak, composition_first] {
+         *build = Run(defines, api, weak, System::Jobs::Concurrency::Background, false, composition_first);
          if (!weak.expired())
             StoreProcessBuild(api, defines, *build);
       },
@@ -664,7 +700,7 @@ void Start()
 #if DEVELOPMENT || TEST
    needed = true;
 #else
-   needed = Game::Registry::HasDrawCallbacks() || Patching::IsNeeded() ||
+   needed = Game::Registry::HasDrawCallbacks() || Game::Registry::HasVulkanDrawCallbacks() || Patching::IsNeeded() ||
       std::ranges::any_of(files, [](const Files::File& file) { return file.kind == Files::Kind::Replacement; });
 #endif
    started = true;
@@ -673,12 +709,48 @@ void Start()
 
 bool IsSupported()
 {
-   return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12});
+   return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan});
 }
 
 bool IsNeeded()
 {
    return needed;
+}
+
+// Only what it declares in Luma's set: a pipeline with any of it needs a layout of its own
+void AddRequests(CompiledShader& compiled, const Spirv::Module& module, const Spirv::Module* original)
+{
+   using Kind = Spirv::Descriptor::Kind;
+   namespace Bindings = Resources::Bindings;
+   const std::vector<Request> cbuffers = Resources::LumaCBuffers::GetRequests();
+   for (const Spirv::Descriptor& descriptor : module.descriptors)
+   {
+      const auto is_same = [&](const Spirv::Descriptor& other) { return other.space == descriptor.space && other.slot == descriptor.slot; };
+      if (descriptor.space != Bindings::VULKAN_SET || (original && std::ranges::any_of(original->descriptors, is_same)))
+         continue;
+      compiled.luma_set = true;
+      if (descriptor.kind == Kind::UniformBuffer)
+      {
+         if (const auto request = std::ranges::find(cbuffers, descriptor.slot, &Request::slot); request != cbuffers.end())
+         {
+            compiled.requests.push_back(*request);
+            continue;
+         }
+      }
+      else if (descriptor.kind == Kind::SampledImage && !descriptor.array && descriptor.slot >= Bindings::VULKAN_FIRST_TEXTURE &&
+         descriptor.slot < Bindings::VULKAN_FIRST_TEXTURE + Bindings::VULKAN_TEXTURES)
+      {
+         const std::optional<uint32_t> entry = Resources::Database::Find(Utils::Hash::Name(descriptor.name));
+         if (entry && Resources::Database::IsTexture(Resources::Database::Get(*entry).kind))
+         {
+            compiled.requests.push_back({*entry, descriptor.slot});
+            continue;
+         }
+      }
+      else if (descriptor.kind == Kind::Sampler)
+         continue;
+      compiled.unknown_resource = descriptor.name;
+   }
 }
 
 Hooks::D3D11::Functions GetD3D11Functions()
@@ -712,6 +784,17 @@ Hooks::D3D12::Functions GetD3D12Functions()
          Reset, ClearState, SetPipelineState,
          // Luma's cbuffers at Luma's root parameters, its textures in the heaps' tails
          SetRootSignature, Draw, Dispatch, ExecuteIndirect, ExecuteBundle, CreateDescriptorHeap, SetDescriptorHeaps})
+      functions.set(size_t(function));
+   return functions;
+}
+
+Hooks::Vulkan::Functions GetVulkanFunctions()
+{
+   using enum Hooks::Vulkan::Function;
+   Hooks::Vulkan::Functions functions;
+   if (!needed)
+      return functions;
+   for (const Hooks::Vulkan::Function function : {ShaderModule, Pipeline, Descriptor, RenderPass, CommandBuffer, State, Draw, Dispatch})
       functions.set(size_t(function));
    return functions;
 }
@@ -766,6 +849,8 @@ std::shared_ptr<Store> GetShownStore()
 
 std::string GetTarget(std::string_view target, Api build_api)
 {
+   if (build_api == Api::Vulkan)
+      return Compiler::GetDxilTarget(target) + "_spirv";
    if (Compiler::IsDxilTarget(target))
       return build_api == Api::D3D12 ? std::string(target) : std::string();
    if (build_api != Api::D3D12)
@@ -779,10 +864,16 @@ std::string GetTarget(std::string_view target, Api build_api)
    return std::string(target);
 }
 
+uint32_t GetKeyHash(uint32_t hash)
+{
+   return DxvkBindings::GetKeyHash(hash);
+}
+
 bool HasReplacementFile(uint32_t hash)
 {
+   const uint32_t key_hash = DxvkBindings::GetKeyHash(hash);
    std::scoped_lock lock(replaced_mutex);
-   return replaced.contains(hash);
+   return replaced.contains(hash) || (key_hash != 0 && replaced.contains(key_hash));
 }
 
 bool IsCompiling()

@@ -1,4 +1,5 @@
 #include "Trace/GpuTimer.hpp"
+#include "Trace/GpuTimerInternal.hpp"
 
 #if DEVELOPMENT
 #include <algorithm>
@@ -63,16 +64,7 @@ uint64_t timed_measurement = 0; // The one the timers are of
 std::mutex mutex;
 Frames frames;
 
-void AddFrame(std::optional<double> milliseconds)
-{
-   std::scoped_lock lock(mutex);
-   if (measurement != timed_measurement)
-      return;
-   if (milliseconds)
-      frames.milliseconds.push_back(*milliseconds);
-   else
-      frames.disjoint++;
-}
+using Internal::AddFrame;
 
 void SetDevice(Device device)
 {
@@ -153,6 +145,41 @@ void Collect(Timer12& timer)
    timer.readback->Unmap(0, &nothing_written);
 }
 } // namespace
+
+namespace Internal {
+bool IsRunning()
+{
+   return running;
+}
+
+bool IsStale()
+{
+   return timed_measurement != measurement;
+}
+
+void Begin(Device device)
+{
+   timed_measurement = measurement;
+   allocated = true;
+   SetDevice(device);
+}
+
+void End()
+{
+   allocated = false;
+}
+
+void AddFrame(std::optional<double> milliseconds)
+{
+   std::scoped_lock lock(mutex);
+   if (IsStale())
+      return;
+   if (milliseconds)
+      frames.milliseconds.push_back(*milliseconds);
+   else
+      frames.disjoint++;
+}
+} // namespace Internal
 
 void Start()
 {

@@ -13,6 +13,14 @@ namespace Bindings {
 inline constexpr uint32_t D3D12_TEXTURE_REGISTERS = 16;
 inline constexpr uint32_t D3D12_FIRST_TEXTURE_REGISTER = 128 - D3D12_TEXTURE_REGISTERS;
 
+// Vulkan: the descriptor set of Luma's resources, the last one every device can bind. A cbuffer's binding is its slot, a texture's its
+// register (D3D12's), the static samplers come between. They are after the shift of the samplers in Luma's own programs
+// (Shaders::Compiler::GetOwnSpirvTarget).
+inline constexpr uint32_t VULKAN_SET = 7;
+inline constexpr uint32_t VULKAN_TEXTURES = D3D12_TEXTURE_REGISTERS;
+inline constexpr uint32_t VULKAN_FIRST_TEXTURE = D3D12_FIRST_TEXTURE_REGISTER;
+inline constexpr uint32_t VULKAN_FIRST_SAMPLER = 32;
+
 // Order is HLSL s0 through s4 in Luma's register space.
 enum class StaticSampler : uint32_t
 {

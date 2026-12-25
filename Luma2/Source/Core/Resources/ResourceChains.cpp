@@ -5,11 +5,16 @@
 #include <array>
 #include <atomic>
 #include <cfloat>
+#include <charconv>
+#include <string>
 
 #include "Game/GameRegistry.hpp"
+#include "Log/Log.hpp"
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "Utils/DXGI/DXGIFormat.hpp"
+#include "Utils/Strings.hpp"
 
 namespace Luma {
 namespace Resources {
@@ -27,13 +32,28 @@ const std::array SETTINGS = {
    Settings::Setting{
       .key = Resources::Keys::CHAINS.key,
       .label = "Upgrade Chains",
-      .tooltip = "Propagates texture mirrors across copies (Direct) or also across draws and dispatches reading a mirror (Direct & Indirect).",
+      .tooltip = "Propagates texture mirrors across copies (Direct) or also across draws and dispatches reading a mirror (Direct & Indirect). On Vulkan from the "
+                 "next time the game makes the texture, at the latest with its next start.",
       .section = Settings::Section::Resources,
       .visibility = Settings::Visibility::Development,
       .default_value = 0,
       .enum_labels = MODE_LABELS,
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12}) && IsNeeded(); },
+      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan}) && IsNeeded(); },
    },
+#if DEVELOPMENT
+   Settings::Setting{
+      .key = Resources::Keys::UPGRADE_SHADERS.key,
+      .label = "Upgraded Shader Outputs",
+      .tooltip = "Shaders whose outputs are upgraded whatever the rules say: hashes with commas, each with the render target's slot after a colon when it isn't "
+                 "the first (0x12345678, 0x9ABCDEF0:1), or with a u and what a compute shader writes (0x12345678:u0), which is a storage image's binding on "
+                 "Vulkan. On Vulkan from the next time the game makes the texture, at the latest with its next start.",
+      .section = Settings::Section::Resources,
+      .visibility = Settings::Visibility::Development,
+      .default_value = std::string(),
+      .requires_restart = Settings::ChangedSinceLaunch,
+      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan}); },
+   },
+#endif
 };
 } // namespace
 
@@ -52,6 +72,39 @@ void SetOptions(const Options& value)
    active_mode.store(uint8_t(options.mode), std::memory_order_relaxed);
    Settings::SetDefault(Resources::Keys::CHAINS, int32_t(options.mode));
 }
+
+#if DEVELOPMENT
+void AddDevelopmentSeeds()
+{
+   // What the setting turns on has to be hooked
+   options.mode = std::max(options.mode, GetMode());
+   const std::string shaders = Settings::Get(Resources::Keys::UPGRADE_SHADERS);
+   for (const std::string_view name : Utils::Strings::SplitList(shaders))
+   {
+      std::string_view text = name;
+      if (text.starts_with("0x"))
+         text.remove_prefix(2);
+      uint32_t hash = 0;
+      uint8_t slot = 0;
+      const char* const last = text.data() + text.size();
+      std::from_chars_result result = std::from_chars(text.data(), last, hash, 16);
+      bool writes = false;
+      if (result.ec == std::errc() && result.ptr != last && *result.ptr == ':')
+      {
+         const char* const digits = result.ptr + 1;
+         writes = digits != last && *digits == 'u';
+         result = std::from_chars(digits + writes, last, slot);
+      }
+      if (result.ec != std::errc() || result.ptr != last || (!writes && slot >= D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT))
+      {
+         Log::Warning("Upgrades: {} isn't a shader's hash and slot ({})", name, Resources::Keys::UPGRADE_SHADERS.key);
+         continue;
+      }
+      (writes ? options.seeds[hash].uav_slots : options.seeds[hash].rtv_slots).push_back(slot);
+      Log::Info("Upgrades: what 0x{:08X} {} slot {} too, as {} asks", hash, writes ? "writes to" : "draws to", slot, Resources::Keys::UPGRADE_SHADERS.key);
+   }
+}
+#endif
 
 const Options& GetOptions()
 {
@@ -72,7 +125,12 @@ const Seed* FindSeed(uint32_t shader_hash)
 {
    if (options.seeds.empty())
       return nullptr;
-   const auto it = options.seeds.find(shader_hash);
+   auto it = options.seeds.find(shader_hash);
+   if (it == options.seeds.end() && !options.seeds.empty())
+   {
+      if (const uint32_t key_hash = Shaders::DxvkBindings::GetKeyHash(shader_hash))
+         it = options.seeds.find(key_hash);
+   }
    return it != options.seeds.end() ? &it->second : nullptr;
 }
 
@@ -167,6 +225,11 @@ Hooks::D3D12::Functions GetD3D12Functions()
          functions.set(size_t(function));
    }
    return functions;
+}
+
+bool NeedsVulkanCalls()
+{
+   return options.mode >= Mode::DirectAndIndirect || std::ranges::any_of(options.seeds, [](const auto& seed) { return !seed.second.uav_slots.empty(); });
 }
 
 void CountDirectPropagation()

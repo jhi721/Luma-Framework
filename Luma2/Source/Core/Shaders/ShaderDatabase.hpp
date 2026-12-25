@@ -16,6 +16,7 @@
 #include "Shaders/ShaderContainer.hpp"
 #include "Shaders/ShaderCompiler.hpp"
 #include "Shaders/ShadersModule.hpp"
+#include "Shaders/ShaderStages.hpp"
 #include "Shaders/ShaderVariants.hpp"
 
 namespace Luma {
@@ -40,16 +41,19 @@ struct Reflection
 struct Shader
 {
    uint32_t hash = 0;
-   ShaderStage stage = ShaderStage::Pixel;
+   ShaderStage stage = ShaderStage::Pixel; // The first one's, for a SPIR-V module with several entry points
+   StageSet stages; // Of all of them
    std::string target; // "ps_5_0", empty if the bytecode doesn't say
 #if DEVELOPMENT
    // What a replacement must link like (Signatures::Check)
    Container::Signature signature;
-   // The registers it declares, in every space (trace reads them; Luma's space is checked against them)
-   Container::Bindings bindings;
 #endif
+   // The registers it declares, in every space (trace reads them; Luma's space is checked against them). Outside Development builds only a
+   // Vulkan shader's.
+   Container::Bindings bindings;
    uint32_t size = 0;
    std::string_view name; // SetDebugName
+   std::string dxvk_key; // Of a shader DXVK translated (DxvkKey::Find): the same one in all its SPIR-V. Empty for the others.
    bool draw_callback = false; // A game's on_shader_draw named it
    std::atomic<uint32_t> objects = 0;
    // Kept for dumping (Development and Test builds) and patching (Shaders::Patching, which patches again after a change)
@@ -86,7 +90,7 @@ std::vector<const Shader*> GetShaders();
 #if DEVELOPMENT || TEST
 // Presenting thread: dumps the shaders created since the last present to Luma/Shaders/Dump, once each, on the job queue
 void QueueDumps();
-// Writes "0x<hash>.<target>.cso" to Luma/Shaders/Dump now, and returns its path. Empty if it couldn't.
+// Writes "0x<hash>.<target>.cso" (".spv" on Vulkan, "0x<hash>_<key>.<target>.spv" for one of DXVK's) to Luma/Shaders/Dump now, and returns its path. Empty if it couldn't.
 std::filesystem::path Dump(const Shader& shader);
 #endif
 } // namespace Database
