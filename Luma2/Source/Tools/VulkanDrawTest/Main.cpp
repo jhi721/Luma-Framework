@@ -653,7 +653,9 @@ DrawResult OnAnyCall(const Game::Vulkan::Call& call)
 void OnCreateSwapchain(Game::SwapchainDesc& desc)
 {
    Expect(desc.api == Api::Vulkan && desc.format != DXGI_FORMAT_UNKNOWN && desc.buffer_count != 0 && desc.resize == !swapchains.empty(), "what on_create_swapchain tells");
-   asked_images = ++desc.buffer_count;
+   if (swapchain_edit != SwapchainEdit::SameCount)
+      desc.buffer_count++;
+   asked_images = desc.buffer_count;
    if (swapchain_edit == SwapchainEdit::Tearing)
       desc.flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
    else if (swapchain_edit == SwapchainEdit::NoTearing)

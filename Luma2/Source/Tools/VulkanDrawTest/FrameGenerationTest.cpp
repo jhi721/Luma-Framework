@@ -173,6 +173,7 @@ struct App
    VkSurfaceKHR other_surface = VK_NULL_HANDLE; // Of another window. Null: the app has one.
    std::vector<const char*> extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
    VkFormat format = VK_FORMAT_B8G8R8A8_UNORM; // Of its swapchains
+   uint32_t image_count = 0; // That it asks for and can't do with more, as DOOM (2016). 0: the test's usual one.
    bool uses_instance_functions = false; // vkGetInstanceProcAddr's instead of the device's own
 };
 
@@ -256,10 +257,14 @@ public:
          info.queueFamilyIndexCount = 2;
          info.pQueueFamilyIndices = families;
       }
+      if (app.image_count != 0)
+         info.minImageCount = app.image_count;
       info.oldSwapchain = swapchain;
       const VkSwapchainKHR old = std::exchange(swapchain, ::CreateSwapchain(info));
       vkDestroySwapchainKHR(device, old, nullptr);
       images = GetSwapchainImages(swapchain);
+      if (app.image_count != 0)
+         Report(images.size() == app.image_count, "as many images as the app asked for", std::to_string(images.size()) + " for " + std::to_string(app.image_count));
       swapchain_images += images.size();
       extent = {width, height};
       while (rendered.size() < images.size())
@@ -907,8 +912,9 @@ int main(int argc, char** argv)
    const auto set_setting = reinterpret_cast<bool (*)(const char*, const char*)>(GetProcAddress(luma, "LumaSettingSet"));
    const auto trace = reinterpret_cast<TraceFunction>(GetProcAddress(luma, "LumaTrace"));
    const auto set_scene = reinterpret_cast<void (*)(VkBuffer, Scene::Jitter)>(GetProcAddress(luma, "LumaFrameGenerationScene"));
+   const auto edit_swapchain = reinterpret_cast<void (*)(SwapchainEdit)>(GetProcAddress(luma, "LumaSwapchainEdit"));
    OverlayControl overlay;
-   if (!get_state || !get_reason || !set || !upscales || !shaders_ready || !run_d3d11_dlss || !set_scene || !set_setting || !overlay.Load(luma))
+   if (!get_state || !get_reason || !set || !upscales || !shaders_ready || !run_d3d11_dlss || !set_scene || !set_setting || !edit_swapchain || !overlay.Load(luma))
       Fail("the module isn't this test's", 0);
    if (const char* const error = xess || colors || measure ? DxgiCapture::Install() : nullptr)
       Fail(error, 0);
@@ -942,6 +948,11 @@ int main(int argc, char** argv)
    if (transfer)
       layer.hide_compute();
    app.surface = CreateSurface(app.window, app.present_family);
+   if (xess)
+   {
+      app.image_count = 2;
+      edit_swapchain(SwapchainEdit::SameCount);
+   }
    const bool on_each_device = fsr || bridge || xess;
    const bool with_other = generates && !hdr && ((xess && !xess_lost) || fsr || only_other || mode == "bridgedlss");
    if (with_other)

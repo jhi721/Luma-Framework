@@ -8,6 +8,7 @@
 enum class SwapchainEdit : uint8_t
 {
    None,
+   SameCount, // Without the image more that the module asks for
    Tearing,
    NoTearing,
    Windowed,

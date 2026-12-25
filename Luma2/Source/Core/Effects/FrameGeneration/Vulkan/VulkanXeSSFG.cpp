@@ -427,7 +427,8 @@ private:
    // The game's
    std::string CreateImages(const VkSwapchainCreateInfoKHR& info)
    {
-      for (uint32_t i = 0; i < std::max(info.minImageCount, SLOTS); i++)
+      // As many as a driver gives: DOOM (2016) asks for 2 and ends with an error when it gets more. The slots have copies of their own.
+      for (uint32_t i = 0; i < std::max(info.minImageCount, 2u); i++)
       {
          auto image = Resources::Allocator::Vulkan::Allocate(owner,
             {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
