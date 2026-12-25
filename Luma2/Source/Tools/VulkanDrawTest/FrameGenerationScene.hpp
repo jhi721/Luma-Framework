@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <span>
 
+#include <Windows.h>
+
 // What FrameGenerationTest.cpp draws and its module (Main.cpp) tags: an object that moves over a still background, behind a UI that's still too,
 // with a part it shows through
 namespace Scene {
@@ -15,10 +17,17 @@ enum class Input : uint32_t
    Color, // With the UI
    Hudless,
    Ui,
-   Depth, // R32_SFLOAT
+   Depth, // R32_SFLOAT, in the render resolution like the next
    MotionVectors, // R16G16_SFLOAT, in UV, to where the pixel was
    Count
 };
+
+// The output's size by the render resolution's. The runs in HDR10 have half of it, so what is in pixels of the wrong one shows.
+inline uint32_t GetRenderDivisor()
+{
+   static const uint32_t divisor = GetEnvironmentVariableA("LUMA_TEST_HDR", nullptr, 0) != 0 ? 2 : 1;
+   return divisor;
+}
 
 constexpr uint32_t STEP = 16; // Pixels per frame, to the right
 constexpr uint32_t FIRST_X = 40; // The object's left edge before it moves
@@ -111,6 +120,7 @@ inline void Fill(std::span<uint32_t> texels, uint32_t width, uint32_t height, co
    const auto get = [&](Input input) { return texels.subspan(size_t(input) * size, size); };
    const auto color = get(Input::Color), hudless = get(Input::Hudless), ui = get(Input::Ui), depth = get(Input::Depth), motion_vectors = get(Input::MotionVectors);
    const Rect object = GetObject(frame.object_x);
+   const uint32_t divisor = GetRenderDivisor();
    for (uint32_t y = 0; y < height; y++)
    {
       for (uint32_t x = 0; x < width; x++)
@@ -123,8 +133,11 @@ inline void Fill(std::span<uint32_t> texels, uint32_t width, uint32_t height, co
          hudless[i] = behind;
          ui[i] = over;
          color[i] = Blend(over, behind);
-         depth[i] = is_object ? object_depth : background_depth;
-         motion_vectors[i] = is_object ? motion : 0;
+         if (x % divisor != 0 || y % divisor != 0)
+            continue;
+         const size_t rendered = size_t(y / divisor) * (width / divisor) + x / divisor;
+         depth[rendered] = is_object ? object_depth : background_depth;
+         motion_vectors[rendered] = is_object ? motion : 0;
       }
    }
 }

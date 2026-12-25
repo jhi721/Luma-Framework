@@ -20,7 +20,7 @@
 namespace {
 using namespace Luma::Effects::SR::Bridge;
 using Microsoft::WRL::ComPtr;
-constexpr int GOOD_DRAWS = 12; // Before it fails: the first one has a longer limit
+constexpr int GOOD_DRAWS = 12; // Before it fails
 constexpr size_t DLSS = 0, OUTPUT = 3; // SR::Type::Dlss, and Sr::OUTPUT of the bindings
 
 HANDLE Move(HANDLE handle, HANDLE from, HANDLE to, DWORD options)
@@ -189,6 +189,15 @@ int wmain(int argc, wchar_t** argv)
             context->ClearRenderTargetView(view.Get(), HELPER_COLOR);
          }
          message->success = 1;
+         continue;
+      }
+      if (message->command == Command::Prepare)
+      {
+         if (mode == "prepare")
+            Sleep(HELPER_PREPARE_TIME);
+         if (mode == "prepareends")
+            return 8;
+         message->success = mode != "preparerefused";
          continue;
       }
       if (draws++ == GOOD_DRAWS)

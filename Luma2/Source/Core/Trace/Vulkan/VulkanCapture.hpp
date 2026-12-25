@@ -15,6 +15,7 @@
 #include "Hooks/HookFunctions.hpp"
 #include "Resources/Resources.hpp"
 #include "Resources/Vulkan/VulkanLumaCBuffers.hpp"
+#include "Resources/Vulkan/VulkanUpgrades.hpp"
 #include "Shaders/Vulkan/VulkanVariants.hpp"
 #include "Trace/CbufferTracker.hpp"
 #include "Trace/FrameCapture.hpp"
@@ -46,6 +47,7 @@ struct RecordedCall
    // A draw on a secondary command buffer that wasn't told its targets: they're found when the primary one runs it
    bool needs_targets = false;
    BlendState blend;
+   std::shared_ptr<const Resources::Upgrade::Vulkan::Learned> learned; // Null for nothing. Complete at the submit.
 };
 
 // Of a constant buffer the CPU hasn't mapped, made at the call
@@ -152,6 +154,15 @@ struct LumaPass
    uint32_t constants_register = 0;
    std::span<const std::byte> settings; // Of Luma's cbuffers
    std::span<const std::byte> data;
+
+   struct CBuffer
+   {
+      uint32_t entry = 0; // Of Resources::Database
+      uint32_t slot = 0;
+      std::span<const std::byte> contents;
+   };
+
+   std::vector<CBuffer> cbuffers; // All in Luma's set, for a pass that binds others than those two
    // Of a draw
    VkViewport viewport = {};
    VkRect2D scissor = {};
@@ -195,6 +206,8 @@ Capture::Resource Describe(const Objects& objects, BufferHandle buffer);
 
 // Before a submit: publishes what its command buffers recorded, in order
 void OnSubmit(const DeviceDispatch& dispatch, VkQueue queue, std::span<const VkCommandBuffer> command_buffers);
+// The same for a command buffer of Luma's own, which the statistics of the game's calls leave out
+void OnSubmitLumaPasses(const DeviceDispatch& dispatch, VkQueue queue, std::span<const VkCommandBuffer> command_buffers);
 // Presenting thread, once a frame
 void ReadBackTracked();
 

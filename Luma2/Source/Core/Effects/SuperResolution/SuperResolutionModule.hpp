@@ -101,8 +101,10 @@ struct Capabilities
    std::string provider_version;
    uint32_t fsr4_supported_models = 0;
    bool requires_dx12_interop = false;
-   std::string refusal; // Vulkan: why it can't run what the game draws, empty when it can. Another one runs until it's asked again.
+   std::string refusal; // Vulkan, and the 64 bit helper of 32 bit games: why it can't run what the game draws, empty when it can. Another one runs until it's asked again.
    uint32_t retry_seconds = 0; // Until then it isn't asked again
+   bool prepared = true; // The 64 bit helper can draw with it at once. Another one draws until then.
+   bool preparing = false; // It's making its pipelines now
 };
 
 struct DrawParams
@@ -187,6 +189,7 @@ constexpr float HaltonSequence(uint32_t index, uint32_t base)
 struct Record
 {
    std::array<Capabilities, TYPE_COUNT> capabilities = {};
+   std::optional<Provider> provider; // The user's choice, which only a present changes
    Type active_provider = Type::None;
    bool drew_this_frame = false;
    // A provider change or a failed draw: the next draw that succeeds starts the provider's history again
@@ -250,8 +253,8 @@ void ChooseActiveProvider(Record& record);
 void UpdateAtPresent(Record& record, Device device);
 // Whether that present counts for Providers::ReleaseUnselected
 bool CanReleaseUnselected(const Record& record);
-// Empty without an active provider, or below its minimum size
-std::optional<Prepared> PrepareDraw(const Record& record, Device device, const DrawOverrides& overrides);
+// For the active provider, or one that may become it. Empty without one, or below its minimum size.
+std::optional<Prepared> PrepareDraw(const Record& record, Type type, Device device, const DrawOverrides& overrides);
 void FinishDraw(Record& record, Device device, const Prepared& prepared, bool succeeded);
 #if DEVELOPMENT
 Trace::Capture::SrInfo DescribeDraw(const Record& record, const Prepared& prepared, bool succeeded, bool copy_back);
@@ -263,6 +266,8 @@ float GetMipLODBias(float render_height, float output_height);
 std::array<Type, TYPE_COUNT> GetProviderOrder(Provider provider, const std::array<Capabilities, TYPE_COUNT>& backends);
 Type GetAutoProvider(const std::array<Capabilities, TYPE_COUNT>& backends);
 // The first of the order that isn't refused. The saved choice stays what the user picked.
+Type GetWantedType(Provider provider, const std::array<Capabilities, TYPE_COUNT>& backends);
+// That one once the 64 bit helper can draw with it, Luma TAA until then
 Type ResolveActiveProvider(Provider provider, const std::array<Capabilities, TYPE_COUNT>& backends);
 SettingsData BuildSettingsData(const Options& options, const Resolutions& resolutions, const DrawOverrides& overrides);
 DrawParams BuildDrawParams(const Resolutions& resolutions, const Camera& camera, const Timing& timing, const DrawOverrides& overrides);
@@ -284,6 +289,8 @@ void PublishRuntimeInfo(const RuntimeInfo& info);
 RuntimeInfo GetRuntimeInfo();
 // Why the user's choice, or Auto's first one, doesn't run what the game draws. Empty when it runs, or when that's not why.
 std::string GetRefusal(const RuntimeInfo& info);
+// That the user's provider is being prepared, and what runs until then. Empty when it isn't.
+std::string GetPreparationStatus(const RuntimeInfo& info);
 // When that one is asked again, empty without a refusal
 std::string GetRetry(const RuntimeInfo& info);
 

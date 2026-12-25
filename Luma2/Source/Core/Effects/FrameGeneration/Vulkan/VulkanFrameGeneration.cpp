@@ -125,14 +125,18 @@ void ClearUnavailable()
 
 std::unique_ptr<Provider> CreateProvider(Type type)
 {
+#if defined(LUMA_USE_FG_BRIDGE) && LUMA_USE_FG_BRIDGE
+   return type == Type::DlssG || type == Type::FsrFg ? CreateBridge(type) : nullptr;
+#else
    switch (type)
    {
    case Type::DlssG: return CreateDlssG();
    case Type::FsrFg: return CreateFsrFg();
-   case Type::XeSSFG: // D3D12 only
+   case Type::XeSSFG: return CreateXeSSFG();
    case Type::Count: break;
    }
    return nullptr;
+#endif
 }
 
 // ---- Present ----
@@ -262,6 +266,8 @@ void BeginPresent(DeviceState& state)
    info.active_low_latency = provider.GetLowLatency();
    info.capabilities = provider.GetCapabilities();
    info.generating = generate;
+   if (!generate)
+      info.unavailable_reason = provider.GetIdleReason();
    info.requested_multiplier = config.generated_frames + 1;
    info.fps_limit = generate ? config.fps_limit : 0.f;
    info.has_depth = bool(inputs.depth);
@@ -547,7 +553,7 @@ std::vector<std::string_view> GetHiddenExtensions(VkPhysicalDevice physical_devi
    for (const Type type : GetCandidates(GetProvider(), properties.vendorID))
    {
       if (const std::unique_ptr<Provider> provider = CreateProvider(type))
-         extensions.append_range(provider->GetRefusedExtensions());
+         extensions.append_range(provider->GetRefusedExtensions(instance));
    }
    return extensions;
 }
@@ -573,7 +579,7 @@ std::vector<DevicePlan> PlanDevice(VkPhysicalDevice physical_device, const Hooks
       plan.provider = CreateProvider(type);
       if (!plan.provider)
          continue;
-      if (const auto refused = std::ranges::find_first_of(extensions, plan.provider->GetRefusedExtensions(), std::ranges::equal_to{}, [](const char* name) { return std::string_view(name); });
+      if (const auto refused = std::ranges::find_first_of(extensions, plan.provider->GetRefusedExtensions(*instance), std::ranges::equal_to{}, [](const char* name) { return std::string_view(name); });
          refused != extensions.end())
       {
          ReportUnavailable(*plan.provider, std::format("the game uses {}", *refused));
@@ -590,6 +596,11 @@ std::vector<DevicePlan> PlanDevice(VkPhysicalDevice physical_device, const Hooks
    }
    Compatibility::WatchVulkanNgx();
    return plans;
+}
+
+std::string FindObstacle(Provider& provider, VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance)
+{
+   return provider.FindObstacle(physical_device, instance);
 }
 
 void ReportUnavailable(const Provider& provider, std::string_view reason)
@@ -805,6 +816,11 @@ void SetComposedHudless(const DeviceDispatch& dispatch, const Image& hudless)
 bool OwnsLatency(const DeviceDispatch& dispatch)
 {
    return dispatch.frame_generation && HasSwapchain(GetState(dispatch)) && GetState(dispatch).provider->GetLowLatency();
+}
+
+bool PresentsInD3D12(const DeviceDispatch& dispatch)
+{
+   return dispatch.frame_generation && HasSwapchain(GetState(dispatch)) && GetState(dispatch).provider->GetType() == Type::XeSSFG;
 }
 } // namespace Vulkan
 } // namespace FG

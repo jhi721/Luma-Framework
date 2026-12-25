@@ -60,7 +60,7 @@ void Register();
 // Whether the debug layer / GPU validation is requested for new devices (build prop or setting)
 bool WantsDebugLayer();
 bool WantsGpuValidation();
-// D3D12's Device Removed Extended Data or Vulkan's VK_EXT_device_fault, for new devices (Development setting)
+// D3D12's Device Removed Extended Data or Vulkan's own (Validation/Vulkan/VulkanProgress.hpp), for new devices (Development setting)
 bool WantsDred();
 bool IsDebugLayerOn();
 bool IsGpuValidationOn();

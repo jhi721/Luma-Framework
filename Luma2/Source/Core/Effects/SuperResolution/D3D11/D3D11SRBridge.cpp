@@ -21,6 +21,16 @@ constexpr uint64_t COPY_DEPTH_CS_HASH = "CopyDepth_CS"_h;
 constexpr auto& BINDINGS = INPUT_BINDINGS<ID3D11Resource>;
 static_assert(BINDINGS.size() == TEXTURES);
 
+bool HasDepth(size_t binding)
+{
+   return BINDINGS[binding].field == &DrawInputs<ID3D11Resource>::depth_buffer;
+}
+
+DXGI_FORMAT GetSharedFormat(DXGI_FORMAT source, bool depth)
+{
+   return depth ? DXGI_FORMAT_R32_FLOAT : Format::GetDefaultTyped(source);
+}
+
 struct Surface
 {
    ComPtr<ID3D11Texture2D> shared;
@@ -59,7 +69,7 @@ struct Surface
          if (HRESULT hr = device->CreateShaderResourceView(readable_depth.Get(), &view, &srv); FAILED(hr))
             return fail("CreateShaderResourceView(depth)", hr, view.Format);
       }
-      desc.Format = depth ? DXGI_FORMAT_R32_FLOAT : Format::GetDefaultTyped(format);
+      desc.Format = GetSharedFormat(format, depth);
       if (output || srv)
          desc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
       desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
@@ -101,12 +111,11 @@ struct Surface
    }
 };
 
-struct Connection : Process
+struct Connection : Helper
 {
    Handle shared_fence;
    ComPtr<ID3D11Fence> fence;
    Surface surfaces[TEXTURES];
-   uint32_t last_provider = UINT32_MAX;
 
    ~Connection() { Stop(); } // Before what it uses goes
 
@@ -124,7 +133,7 @@ struct Connection : Process
       return Launch(desc.AdapterLuid, shared_fence.Get());
    }
 
-   bool Prepare(ID3D11Device* device, ID3D11DeviceContext* context, const DrawInputs<ID3D11Resource>& inputs)
+   bool CopyInputs(ID3D11Device* device, ID3D11DeviceContext* context, const DrawInputs<ID3D11Resource>& inputs)
    {
       struct GenerationGuard
       {
@@ -170,7 +179,7 @@ struct Connection : Process
          if (!surface.shared || surface.width != desc.Width || surface.height != desc.Height || surface.format != desc.Format)
          {
             Surface replacement;
-            if (!replacement.Create(device, desc, binding.field == &DrawInputs<ID3D11Resource>::depth_buffer, output))
+            if (!replacement.Create(device, desc, HasDepth(i), output))
             {
                Log::Warning("SR bridge: slot {} Surface::Create failed", i);
                return false;
@@ -215,7 +224,7 @@ struct Connection : Process
       }
       ComPtr<ID3D11Device> device;
       context->GetDevice(&device);
-      if (!Prepare(device.Get(), context, inputs))
+      if (!CopyInputs(device.Get(), context, inputs))
          return false;
       // Odd values publish the inputs, even values publish the output. The helper only
       // signals reply after queuing and flushing fence (value + 1) on its D3D11 device
@@ -228,14 +237,11 @@ struct Connection : Process
          return false;
       }
       context->Flush();
-      // Each provider may compile pipelines on its first dispatch, including after a switch.
-      const DWORD timeout = last_provider != message->provider || message->frame.reset ? 30000 : 5000;
-      last_provider = message->provider;
-      if (!Request(Command::Draw, timeout))
+      if (!Request(Command::Draw, REPLY_TIMEOUT))
       {
          DWORD code = 0;
          GetExitCodeProcess(process.Get(), &code);
-         Log::Warning("SR bridge: no reply from helper for provider {} (process status {:#x})", last_provider, code);
+         Log::Warning("SR bridge: no reply from helper for provider {} (process status {:#x})", message->provider, code);
          return false;
       }
       if (HRESULT hr = immediate->Wait(fence.Get(), value + 1); FAILED(hr))
@@ -271,6 +277,7 @@ bool Connected(const Session& session)
 
 bool Reconnect(Session& session, ID3D11Device* device)
 {
+   session.IsIdle(); // The loss of a helper that prepared something is counted, before another starts
    return device && session.Connect([device](Connection& connection) { return connection.Start(device); });
 }
 
@@ -282,6 +289,41 @@ bool Initialize(State& state, Type type)
       return false;
    state.capabilities = GetCapabilities(*state.session->connection->message, type);
    return state.capabilities.supported;
+}
+
+bool IsPrepared(const Session& session, Type type)
+{
+   return Connected(session) && session.connection->prepared && session.connection->prepared->type == type;
+}
+
+bool IsPreparing(const Session& session, Type type)
+{
+   return session.connection && session.connection->preparing && session.connection->preparing->type == type;
+}
+
+std::optional<Preparation> GetPreparation(Type type, const SettingsData& settings, const DrawInputs<ID3D11Resource>& inputs)
+{
+   Preparation wanted = {.type = type, .settings = settings};
+   for (size_t i = 0; i < TEXTURES; i++)
+   {
+      ID3D11Resource* const input = inputs.*BINDINGS[i].field;
+      if (!input)
+         continue;
+      ComPtr<ID3D11Texture2D> texture;
+      D3D11_TEXTURE2D_DESC desc = {};
+      if (FAILED(input->QueryInterface(IID_PPV_ARGS(&texture))))
+         return std::nullopt;
+      texture->GetDesc(&desc);
+      wanted.textures[i] = {desc.Width, desc.Height, uint32_t(GetSharedFormat(desc.Format, HasDepth(i)))};
+   }
+   return wanted;
+}
+
+std::expected<bool, std::string> Prepare(Session& session, const Preparation& wanted, const DrawParams& params)
+{
+   if (!session.IsIdle() || !Connected(session))
+      return false;
+   return session.preparations.Ask(*session.connection, wanted, params, GetTickCount64());
 }
 
 void Deinit(State& state)
@@ -299,17 +341,13 @@ bool UpdateSettings(State& state, ID3D11DeviceContext* context, const SettingsDa
 {
    if (!context || !state.session || !state.capabilities.supported)
       return false;
-   ComPtr<ID3D11Device> device;
-   context->GetDevice(&device);
    state.settings = settings;
-   if (Connected(*state.session))
-      return true;
-   return Reconnect(*state.session, device.Get()) && Initialize(state, state.type);
+   return IsPrepared(*state.session, state.type);
 }
 
 bool Evaluate(State& state, ID3D11DeviceContext* context, const DrawInputs<ID3D11Resource>& inputs, const DrawParams& params)
 {
-   if (!context || !HasRequiredInputs(inputs) || !state.session || !state.session->connection || !state.session->connection->ready)
+   if (!context || !HasRequiredInputs(inputs) || !state.session || !IsPrepared(*state.session, state.type))
       return false;
    auto& connection = *state.session->connection;
    auto& message = *connection.message;

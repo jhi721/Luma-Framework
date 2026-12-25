@@ -27,7 +27,7 @@ std::array<Type, TYPE_COUNT> GetProviderOrder(Provider provider, const std::arra
    return order;
 }
 
-Type ResolveActiveProvider(Provider provider, const std::array<Capabilities, TYPE_COUNT>& backends)
+Type GetWantedType(Provider provider, const std::array<Capabilities, TYPE_COUNT>& backends)
 {
    // A selection that isn't supported, that failed, or that refuses what the game draws falls back to Auto
    for (const Type type : GetProviderOrder(provider, backends))
@@ -38,9 +38,18 @@ Type ResolveActiveProvider(Provider provider, const std::array<Capabilities, TYP
    return Type::None;
 }
 
+Type ResolveActiveProvider(Provider provider, const std::array<Capabilities, TYPE_COUNT>& backends)
+{
+   const Type wanted = GetWantedType(provider, backends);
+   if (wanted == Type::None || backends[size_t(wanted)].prepared)
+      return wanted;
+   const Capabilities& stand_in = backends[size_t(Type::LumaTaa)];
+   return stand_in.supported && stand_in.refusal.empty() ? Type::LumaTaa : Type::None;
+}
+
 Type GetAutoProvider(const std::array<Capabilities, TYPE_COUNT>& backends)
 {
-   return ResolveActiveProvider(Provider::Auto, backends);
+   return GetWantedType(Provider::Auto, backends);
 }
 
 std::string GetRefusal(const RuntimeInfo& info)

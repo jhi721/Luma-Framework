@@ -1350,7 +1350,7 @@ void DrawMotionVectors(const DeviceDispatch& dispatch, Vk::CommandBuffer& comman
    }
    recording.sequence = ++state.sequence;
 #if DEVELOPMENT
-   Validation::Vulkan::RecordPass(PASS_NAME); // For the report of a lost device
+   Validation::Vulkan::RecordPass(handle, PASS_NAME); // For the report of a lost device
    Trace::Vulkan::RecordLumaPass(dispatch, handle,
       {.name = PASS_NAME,
          .views = {{.image = state.texture, .role = "Motion Vectors"}},

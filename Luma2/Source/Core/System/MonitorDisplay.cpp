@@ -37,8 +37,9 @@ struct alignas(4) DisplayConfigSetSdrWhiteLevel
    BYTE final_value;
 };
 
-// Luma's own factory, from the system's dxgi.dll: the game's may be a proxy's
-ComPtr<IDXGIFactory1> factory;
+// Luma's own factory, from the system's dxgi.dll: the game's may be a proxy's. Never destroyed: DXGI raises an exception when the process's last
+// factory is released while its DLLs are unloaded.
+auto& factory = *new ComPtr<IDXGIFactory1>;
 std::atomic<uint32_t> change_count = 0; // Factories that went stale
 std::atomic<bool> wants_hdr10_plus = false;
 

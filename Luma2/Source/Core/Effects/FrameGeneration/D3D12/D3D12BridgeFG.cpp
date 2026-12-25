@@ -18,13 +18,13 @@
 #include <wrl/implements.h>
 #include <wrl/wrappers/corewrappers.h>
 
-#include "Effects/FrameGeneration/D3D12/FGBridgeProtocol.hpp"
+#include "Effects/FrameGeneration/FGBridgeProcess.hpp"
+#include "Effects/FrameGeneration/FramePacing.hpp"
 #include "Effects/LowLatency/FramePacer.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Log/Log.hpp"
 #include "Notifications/Notifications.hpp"
 #include "System/Modules.hpp"
-#include "System/Paths.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -34,28 +34,13 @@ namespace FG {
 namespace D3D12 {
 namespace BridgeFG {
 namespace {
-namespace Wrappers = Microsoft::WRL::Wrappers;
-using Handle = Wrappers::HandleT<Wrappers::HandleTraits::HANDLETraits>;
+using Bridge::Handle;
+using Bridge::HelperStatus;
 using LowLatency::GetTimeMs;
 using LowLatency::SleepUntil;
 
 constexpr UINT MIN_BUFFER_COUNT = 4;
 constexpr DWORD MAX_WAIT_MS = 5000; // For the game's GPU: longer than Windows lets it hang, and a removed device ends every wait
-constexpr DWORD MAX_HELPER_WAIT_MS = 1000; // For a generated frame
-
-bool HasFile(const std::filesystem::path& path)
-{
-   std::error_code error;
-   return std::filesystem::is_regular_file(path, error);
-}
-
-bool HasRuntime(Type type)
-{
-   if (type == Type::DlssG)
-      return HasFile(System::Paths::GetRuntimeDirectory(L"Streamline", L"nvngx_dlssg.dll", L"Streamline") / L"nvngx_dlssg.dll");
-   constexpr std::wstring_view FSR_DLL = L"amd_fidelityfx_framegeneration_dx12.dll";
-   return type == Type::FsrFg && HasFile(System::Paths::GetRuntimeDirectory(L"FidelityFXFG", FSR_DLL, L"FidelityFXFG") / FSR_DLL);
-}
 
 // Both go back to the states they were in (`target` to COMMON)
 void Copy(ID3D12GraphicsCommandList* list, ID3D12Resource* target, ID3D12Resource* source, D3D12_RESOURCE_STATES source_state)
@@ -84,7 +69,7 @@ bool CreateSharedTexture(ID3D12Device* device, uint64_t width, uint32_t height, 
 // False once the fence can't reach it: the time is over, or `process` ended
 bool WaitForFence(ID3D12Fence* fence, uint64_t value, HANDLE event, HANDLE process = nullptr)
 {
-   const DWORD max_wait_ms = process ? MAX_HELPER_WAIT_MS : MAX_WAIT_MS;
+   const DWORD max_wait_ms = process ? Bridge::MAX_HELPER_WAIT_MS : MAX_WAIT_MS;
    if (fence->GetCompletedValue() >= value)
       return true;
    if (FAILED(fence->SetEventOnCompletion(value, event)))
@@ -117,34 +102,16 @@ struct HelperInputs
    bool operator==(const HelperInputs&) const = default;
 };
 
-// The helper's process with everything it shares, for one HelperInputs. The frames it generates for hold it too.
-struct Helper
+// The helper with everything it shares, for one HelperInputs. The frames it generates for hold it too.
+struct Helper : Bridge::Process
 {
    HelperInputs inputs;
-   Type type = Type::FsrFg;
-   Handle process, job, mapping, frames;
-   Bridge::Message* message = nullptr;
    std::vector<Handle> shared; // The helper opens them from this process
    ComPtr<ID3D12Resource> textures[Bridge::SLOTS][Bridge::TEXTURE_COUNT]; // From DEPTH on
    // Shared, so Windows sets them to UINT64_MAX when the helper dies: what this process releases or reads never relies on them
    ComPtr<ID3D12Fence> fence_in, fence_out;
-   bool ready = false;
-   std::atomic<bool> stuck = false; // Set by the watcher: it runs, without an answer
 
-   ~Helper()
-   {
-      if (process.IsValid())
-      {
-         message->stop = 1;
-         ReleaseSemaphore(frames.Get(), 1, nullptr);
-         if (WaitForSingleObject(process.Get(), 500) == WAIT_TIMEOUT)
-            TerminateProcess(process.Get(), ERROR_TIMEOUT);
-      }
-      if (message)
-         UnmapViewOfFile(message);
-   }
-
-   bool IsRunning() const { return WaitForSingleObject(process.Get(), 0) == WAIT_TIMEOUT; }
+   ~Helper() { Stop(); }
 
    uint64_t Share(ID3D12Device* device, ID3D12DeviceChild* object)
    {
@@ -157,26 +124,20 @@ struct Helper
    // Null when it started, else what failed. It's ready at a later Poll, as its SDKs take a while to load.
    const char* Start(ID3D12Device* device, const FrameTextures& frame_textures, const DXGI_SWAP_CHAIN_DESC1& desc)
    {
-      mapping.Attach(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Bridge::Message), nullptr));
-      frames.Attach(CreateSemaphoreW(nullptr, 0, LONG_MAX, nullptr));
-      if (mapping.IsValid())
-         message = static_cast<Bridge::Message*>(MapViewOfFile(mapping.Get(), FILE_MAP_WRITE, 0, 0, sizeof(Bridge::Message)));
-      if (!message || !frames.IsValid())
+      if (!CreateMessage(device->GetAdapterLuid()))
          return "Windows refused its shared memory";
-      const LUID luid = device->GetAdapterLuid();
-      message->version = Bridge::VERSION;
-      message->type = type;
-      message->luid_low = luid.LowPart;
-      message->luid_high = luid.HighPart;
       message->width = desc.Width;
       message->height = desc.Height;
       message->format = desc.Format;
       message->input_width = uint32_t(inputs.depth_width);
       message->input_height = inputs.depth_height;
+      message->motion_vectors_width = uint32_t(inputs.motion_vectors_width);
+      message->motion_vectors_height = inputs.motion_vectors_height;
+      message->depth_format = inputs.depth_format;
+      message->motion_vectors_format = inputs.motion_vectors_format;
       message->hdr = inputs.hdr;
       message->inverted_depth = inputs.inverted_depth;
       message->generated_frames = inputs.generated_frames;
-      message->frames = uintptr_t(frames.Get());
 
       const uint32_t used_textures = Bridge::GENERATED + inputs.generated_frames;
       bool created = SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence_in))) && SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence_out)));
@@ -196,26 +157,7 @@ struct Helper
       message->fence_out = Share(device, fence_out.Get());
       if (!created || !message->fence_in || !message->fence_out)
          return "the graphics driver refused its shared textures";
-
-      const std::filesystem::path path = System::Modules::GetSelfDirectory() / Bridge::HELPER_NAME;
-      std::wstring arguments = std::format(L"\"{}\" {} {} {}", path.native(), Bridge::HELPER_ARGUMENT, GetCurrentProcessId(), uintptr_t(mapping.Get()));
-      STARTUPINFOW startup = {.cb = sizeof(STARTUPINFOW)};
-      PROCESS_INFORMATION info = {};
-      if (!CreateProcessW(path.c_str(), arguments.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, path.parent_path().c_str(), &startup, &info))
-      {
-         Log::Warning("FG bridge: can't start Luma-Upscaler.exe (error {})", GetLastError());
-         return "Luma-Upscaler.exe couldn't start";
-      }
-      process.Attach(info.hProcess);
-      // Goes with the game, even when it crashes
-      job.Attach(CreateJobObjectW(nullptr, nullptr));
-      JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
-      limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-      if (!job.IsValid() || !SetInformationJobObject(job.Get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)) || !AssignProcessToJobObject(job.Get(), process.Get()))
-         Log::Warning("FG bridge: no job object for Luma-Upscaler.exe (error {})", GetLastError());
-      ResumeThread(info.hThread);
-      CloseHandle(info.hThread);
-      return nullptr;
+      return Launch() ? nullptr : "Luma-Upscaler.exe couldn't start";
    }
 };
 
@@ -463,47 +405,18 @@ private:
    // False if the helper can't be used in this frame
    bool Poll(State& state)
    {
-      if (helper->ready)
-      {
-         if (helper->IsRunning() && !helper->stuck)
-            return true;
-         Fail(helper->stuck ? "its helper doesn't answer, see Luma-FrameGeneration.log next to the game's executable" : "its helper stopped, see Luma-FrameGeneration.log next to the game's executable");
-         return false;
-      }
-      const Bridge::HelperState reply = helper->message->state.load(std::memory_order_acquire);
-      if (reply == Bridge::HelperState::Ready)
-      {
-         helper->ready = true;
-         const char* const name = helper->message->version_name;
-         state.capabilities.version = std::string(name, strnlen(name, sizeof(helper->message->version_name)));
-         state.capabilities.max_generated_frames = std::clamp(helper->message->max_generated, 1u, Bridge::MAX_GENERATED);
-         Log::Info("FG bridge: the helper is ready ({}), up to {}x", state.capabilities.version, state.capabilities.max_generated_frames + 1);
-         return true;
-      }
-      if (reply == Bridge::HelperState::WrongVersion)
-      {
-         Fail(std::format("Luma-Upscaler.exe is of another Luma version (protocol {}, this one needs {}), install both from the same archive", helper->message->helper_version, Bridge::VERSION));
-         return false;
-      }
-      if (reply == Bridge::HelperState::Starting && helper->IsRunning())
-         return false;
-      if (reply == Bridge::HelperState::Starting && helper->message->helper_version == 0)
-      {
-         DWORD code = 0;
-         GetExitCodeProcess(helper->process.Get(), &code);
-         Fail(std::format("Luma-Upscaler.exe has no frame generation or stopped at once (exit code {}), install it from the same archive as Luma's dll", code));
-         return false;
-      }
-      if (state.type == Type::DlssG && GetProvider() == Provider::Auto && HasRuntime(Type::FsrFg))
+      std::string reason;
+      const HelperStatus status = helper->Poll(state.capabilities, reason);
+      if (status == HelperStatus::Refused && state.type == Type::DlssG && GetProvider() == Provider::Auto && Bridge::HasFiles(Type::FsrFg))
       {
          Log::Info("FG bridge: DLSS-G could not start, using FSR FG (see Luma-FrameGeneration.log)");
          StopHelper();
          state.type = Type::FsrFg;
          state.capabilities = {};
-         return false;
       }
-      Fail(std::format("{} refused to start, see Luma-FrameGeneration.log next to the game's executable", GetTypeName(state.type)));
-      return false;
+      else if (status == HelperStatus::Refused || status == HelperStatus::Failed)
+         Fail(reason);
+      return status == HelperStatus::Ready;
    }
 
    void StopHelper()
@@ -601,59 +514,31 @@ private:
       Hooks::Scope::Guard scope;
       SetThreadDescription(GetCurrentThread(), L"Luma FG presenter");
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-      constexpr double MAX_FRAME_MS = 100.0; // Longer ones are loading or a pause, not a pace to follow
-      constexpr double SMOOTHING = 0.1;
-      constexpr double CATCH_UP = 0.8; // Of the pace, for late frames. Shown at once instead, they'd come in pairs.
-      constexpr double MARGIN = 0.05; // Of a rendered frame, for the jitter of both clocks
-      // Of a rendered frame. DLSS holds the GPU for about 2 ms without a break, right when one of many frames is due: this moves them off it.
-      constexpr double MULTI_FRAME_PHASE = 0.15;
-      double average_ms = 0.0, copy_ms = 0.0; // Of a rendered frame, and of the copy to the swapchain
-      double last_done_ms = 0.0, last_shown_ms = 0.0;
+      FramePacing pacing;
       SubmittedFrame frame;
       while (Take(done_frames, frame))
       {
-         const double frame_ms = frame.done_ms - last_done_ms;
-         last_done_ms = frame.done_ms;
-         if (frame_ms > MAX_FRAME_MS)
-         {
-            average_ms = 0.0;
-            last_shown_ms = 0.0;
-         }
-         else
-            average_ms = average_ms > 0.0 ? std::lerp(average_ms, frame_ms, SMOOTHING) : frame_ms;
          const uint32_t slot = uint32_t(frame.n % Bridge::SLOTS);
-         const uint32_t generated = average_ms > 0.0 ? frame.generated : 0;
+         const uint32_t generated = pacing.StartFrame(frame.done_ms, frame.generated);
          ID3D12Resource* rendered = frame_textures[slot][Bridge::FRAME].Get();
          if (generated > 0 && debug_view == DebugView::GeneratedOnly)
             rendered = frame.helper->textures[slot][Bridge::GENERATED + generated - 1].Get();
          const double copy_start_ms = GetTimeMs();
          CopyToSwapchain(generated > 0 ? frame.helper->textures[slot][Bridge::GENERATED].Get() : rendered);
          WaitForFence(present_fence.Get(), present_value, present_event.Get());
-         const double last_copy_ms = GetTimeMs() - copy_start_ms;
-         copy_ms = copy_ms > 0.0 ? std::lerp(copy_ms, last_copy_ms, SMOOTHING) : last_copy_ms;
-         if (generated > 0)
+         double target_ms = pacing.GetFirstMs(GetTimeMs() - copy_start_ms);
+         for (uint32_t i = 1; i <= generated; i++)
          {
-            const double step_ms = average_ms / (1 + generated);
-            const double earliest_ms = frame.done_ms + copy_ms + average_ms * (MARGIN + (generated > 1 ? MULTI_FRAME_PHASE : 0.0));
-            // A little faster than the pace, or a delay would stay for good
-            const double cadence_ms = last_shown_ms > 0.0 ? last_shown_ms + step_ms - average_ms * 0.02 : earliest_ms;
-            double target_ms = std::max(std::clamp(cadence_ms, earliest_ms, earliest_ms + step_ms * 0.75), last_shown_ms + step_ms * CATCH_UP);
-            for (uint32_t i = 1; i <= generated; i++)
-            {
-               SleepUntil(target_ms);
-               ShowBuffer(frame);
-               CopyToSwapchain(i < generated ? frame.helper->textures[slot][Bridge::GENERATED + i].Get() : rendered);
-               const bool is_behind = [this] {
-                  const std::scoped_lock lock(mutex);
-                  return !done_frames.empty();
-               }();
-               target_ms += step_ms * (is_behind ? CATCH_UP : 1.0);
-            }
             SleepUntil(target_ms);
-            last_shown_ms = target_ms;
+            ShowBuffer(frame);
+            CopyToSwapchain(i < generated ? frame.helper->textures[slot][Bridge::GENERATED + i].Get() : rendered);
+            const bool is_behind = [this] {
+               const std::scoped_lock lock(mutex);
+               return !done_frames.empty();
+            }();
+            target_ms = pacing.GetNextMs(is_behind);
          }
-         else
-            last_shown_ms = 0.0;
+         SleepUntil(target_ms);
          ShowBuffer(frame);
          WaitForFence(present_fence.Get(), present_value, present_event.Get()); // The game draws into the slot again
          const uint64_t n = frame.n;
@@ -819,7 +704,7 @@ std::optional<Capabilities> Load(State& state, ID3D12Device*)
       Log::Info("FG bridge: frame generation needs Windows in a 32-bit game");
       return std::nullopt;
    }
-   if (!HasFile(System::Modules::GetSelfDirectory() / Bridge::HELPER_NAME) || !HasRuntime(state.type))
+   if (!Bridge::HasFiles(state.type))
    {
       Log::Warning("FG bridge: Luma-Upscaler.exe or the files of {} are missing", GetTypeName(state.type));
       return std::nullopt;

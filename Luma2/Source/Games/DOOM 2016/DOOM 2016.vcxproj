@@ -17,6 +17,7 @@
     <UseLumaFSR>false</UseLumaFSR>
     <UseLumaFSR4>true</UseLumaFSR4>
     <UseLumaXeSS>true</UseLumaXeSS>
+    <UseLumaXeSSFG>true</UseLumaXeSSFG>
     <UseLumaStreamline>true</UseLumaStreamline>
     <UseLumaFSRFG>true</UseLumaFSRFG>
   </PropertyGroup>

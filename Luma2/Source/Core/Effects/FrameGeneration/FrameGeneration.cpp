@@ -124,12 +124,6 @@ constexpr bool IsBuilt(Type type)
 #endif
 }
 
-// Those that can run in the game: XeSS-FG has no Vulkan
-bool CanRun(Type type)
-{
-   return IsBuilt(type) && !(type == Type::XeSSFG && Game::Registry::HasSupportedApi({Api::Vulkan}));
-}
-
 // ---- Compatibility rules ----
 
 // The real swapchain may be scRGB: no backend that can't present it runs or may start at the next swapchain creation
@@ -141,7 +135,7 @@ std::optional<Type> GetScRgbBlocker()
    if (!IsSelected())
       return std::nullopt;
    for (const Type type : GetCandidates(GetProvider(), 0))
-      if (CanRun(type))
+      if (IsBuilt(type))
          return type;
    return std::nullopt;
 }
@@ -194,7 +188,7 @@ std::optional<std::string> GetScRgbReason(Provider provider)
    if (Settings::Get(Display::Keys::OUTPUT_MODE) != 2)
       return std::nullopt;
    for (const Type type : GetCandidates(provider, 0))
-      if (CanRun(type))
+      if (IsBuilt(type))
          return std::format("Output Format is scRGB, which {} can't present: pick HDR10 first", GetTypeName(type));
    return std::nullopt;
 }
@@ -232,14 +226,6 @@ constexpr std::array RULES = {
    Settings::Compatibility::Rule{
       .id = "fg.multiplier-6x", .setting = Effects::FG::Keys::FG_MULTIPLIER.key, .option = 4, .check = [] { return GetMultiplierReason(5); }},
    Settings::Compatibility::Rule{.id = "fg.scrgb-output", .setting = Display::Keys::OUTPUT_MODE.key, .option = 2, .check = &GetScRgbOutputReason, .fallback = 1},
-   Settings::Compatibility::Rule{.id = "fg.xess-fg-vulkan",
-      .setting = Effects::FG::Keys::FG_PROVIDER.key,
-      .option = int32_t(Provider::XeSSFG),
-      .check = []() -> std::optional<std::string> {
-         if (Game::Registry::HasSupportedApi({Api::Vulkan}))
-            return "Not available in Vulkan games";
-         return std::nullopt;
-      }},
 #if defined(LUMA_USE_FG_BRIDGE) && LUMA_USE_FG_BRIDGE
    Settings::Compatibility::Rule{.id = "fg.xess-fg-32bit",
       .setting = Effects::FG::Keys::FG_PROVIDER.key,

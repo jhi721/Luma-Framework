@@ -34,6 +34,7 @@ bool samplers_needed = false;
 bool starts_scaled = false;
 bool wants_dred = false;
 bool optional_supported = true; // Swapchain scaling and the fault report
+bool has_debug_utils = true; // The instance
 bool address_supported = true;
 bool storage_supported = true;
 std::vector<const char*> driver_extensions;
@@ -85,6 +86,8 @@ void VKAPI_CALL GetFeatures2(VkPhysicalDevice physical_device, VkPhysicalDeviceF
          reinterpret_cast<VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT*>(structure)->swapchainMaintenance1 = optional_supported;
       if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT)
          reinterpret_cast<VkPhysicalDeviceFaultFeaturesEXT*>(structure)->deviceFault = optional_supported;
+      if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT)
+         reinterpret_cast<VkPhysicalDeviceAddressBindingReportFeaturesEXT*>(structure)->reportAddressBinding = optional_supported;
       for (const Hooks::Vulkan::UpscalerFeatureInfo& feature : Hooks::Vulkan::UPSCALER_FEATURES)
       {
          if (feature.type == structure->sType && feature.feature != UpscalerFeature::BufferDeviceAddress && feature.feature != missing_feature)
@@ -102,9 +105,21 @@ void VKAPI_CALL GetProperties2(VkPhysicalDevice, VkPhysicalDeviceProperties2* pr
    }
 }
 
+VkResult VKAPI_CALL EnumerateInstanceExtensions(const char*, uint32_t* count, VkExtensionProperties* properties)
+{
+   if (properties && *count > 0)
+      strcpy_s(properties[0].extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+   *count = 1;
+   return VK_SUCCESS;
+}
+
 PFN_vkVoidFunction VKAPI_CALL GetInstanceProc(VkInstance, const char* name)
 {
-   return std::strcmp(name, "vkGetPhysicalDeviceProperties2") == 0 ? reinterpret_cast<PFN_vkVoidFunction>(GetProperties2) : nullptr;
+   if (std::strcmp(name, "vkGetPhysicalDeviceProperties2") == 0)
+      return reinterpret_cast<PFN_vkVoidFunction>(GetProperties2);
+   if (std::strcmp(name, "vkEnumerateInstanceExtensionProperties") == 0)
+      return reinterpret_cast<PFN_vkVoidFunction>(EnumerateInstanceExtensions);
+   return has_debug_utils && std::strcmp(name, "vkCreateDebugUtilsMessengerEXT") == 0 ? reinterpret_cast<PFN_vkVoidFunction>(GetProperties2) : nullptr; // Never called
 }
 
 struct Result
@@ -609,8 +624,20 @@ void CheckOptional()
    const auto reports = [&](const Result& result) {
       return has(result, VK_EXT_DEVICE_FAULT_EXTENSION_NAME, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT);
    };
-   driver_extensions = {VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME, VK_EXT_DEVICE_FAULT_EXTENSION_NAME};
-   Check(!Create(nullptr, {VK_KHR_SWAPCHAIN_EXTENSION_NAME}).changed, "optional: neither scaling nor the fault report unless asked for");
+   const auto reports_addresses = [&](const Result& result) {
+      return has(result, VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT);
+   };
+   const auto has_markers = [](const Result& result) { return std::ranges::contains(result.extensions, VK_AMD_BUFFER_MARKER_EXTENSION_NAME); };
+   const auto adds_messages = [] {
+      const VkInstanceCreateInfo game = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+      const Hooks::Vulkan::InstanceRequirements requirements(game, GetInstanceProc);
+      const VkInstanceCreateInfo* const info = requirements.Get();
+      return info && info->enabledExtensionCount == 1 && std::strcmp(info->ppEnabledExtensionNames[0], VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0;
+   };
+   driver_extensions = {
+      VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME, VK_EXT_DEVICE_FAULT_EXTENSION_NAME, VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME, VK_AMD_BUFFER_MARKER_EXTENSION_NAME};
+   Check(!Create(nullptr, {VK_KHR_SWAPCHAIN_EXTENSION_NAME}).changed, "optional: neither scaling nor the report of a lost device unless asked for");
+   Check(!adds_messages(), "optional: no VK_EXT_debug_utils for the instance unless asked for");
    starts_scaled = true;
    Check(!Create(nullptr).changed, "optional: no scaling without a swapchain");
    Result result = Create(nullptr, {VK_KHR_SWAPCHAIN_EXTENSION_NAME});
@@ -619,9 +646,18 @@ void CheckOptional()
    wants_dred = true;
    result = Create(nullptr);
    Check(reports(result) && !scales(result), "optional: the fault report");
+   Check(reports_addresses(result), "optional: with the objects' addresses");
+   Check(has_markers(result), "optional: with the markers of the GPU's progress");
+   Check(adds_messages(), "optional: with VK_EXT_debug_utils for the instance, which the addresses come through");
+   has_debug_utils = false;
+   result = Create(nullptr);
+   Check(reports(result) && has_markers(result) && !reports_addresses(result), "optional: no addresses from an instance without VK_EXT_debug_utils");
+   has_debug_utils = true;
    starts_scaled = true;
    optional_supported = false;
-   Check(!Create(nullptr, {VK_KHR_SWAPCHAIN_EXTENSION_NAME}).changed, "optional: the driver has the extensions without their features");
+   result = Create(nullptr, {VK_KHR_SWAPCHAIN_EXTENSION_NAME});
+   Check(result.chain.empty() && !reports(result) && !reports_addresses(result) && !scales(result), "optional: the driver has the extensions without their features");
+   Check(has_markers(result), "optional: the markers have no feature");
    optional_supported = true;
    driver_extensions.clear();
    Check(!Create(nullptr, {VK_KHR_SWAPCHAIN_EXTENSION_NAME}).changed, "optional: the driver has no such extensions");

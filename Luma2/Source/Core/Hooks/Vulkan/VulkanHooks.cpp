@@ -61,6 +61,7 @@
 #include "Tracking/Vulkan/VulkanSplits.hpp"
 #include "Utils/Debug.hpp"
 #include "Validation/Validation.hpp"
+#include "Validation/Vulkan/VulkanProgress.hpp"
 #include "Validation/Vulkan/VulkanValidation.hpp"
 
 namespace Luma {
@@ -197,6 +198,11 @@ CreatedDevice CreateDeviceWithRequirements(PFN_vkCreateDevice next_create, const
          Effects::FG::Vulkan::ReportUnavailable(*plan.provider, requirements.GetRefusal());
          continue;
       }
+      if (const std::string obstacle = Effects::FG::Vulkan::FindObstacle(*plan.provider, physical_device, *instance_dispatch); !obstacle.empty())
+      {
+         Effects::FG::Vulkan::ReportUnavailable(*plan.provider, obstacle);
+         continue;
+      }
       CreatedDevice created = create(requirements.Get() ? *requirements.Get() : create_info);
       if (created.result != VK_SUCCESS)
       {
@@ -267,6 +273,7 @@ VkResult VKAPI_CALL DetourCreateInstance(const VkInstanceCreateInfo* create_info
          dispatch->is_dxvk_untold = true;
          dispatch->asked_for_nvidia = application->asked_for_nvidia;
       }
+      Validation::Vulkan::WatchAddresses(*instance, next_gipa);
       Log::Info("Vulkan: instance {} created ({})", static_cast<void*>(*instance), is_layer ? "layer" : "hook");
    }
    return result;
@@ -443,6 +450,7 @@ VkResult VKAPI_CALL DetourCreateDevice(VkPhysicalDevice physical_device, const V
       Effects::FG::Vulkan::OnCreateDevice(*device, std::move(created.plan), created.queues);
    Tracking::Vulkan::OnCreateDevice(*device);
    Tracking::Vulkan::Splits::OnCreateDevice(*device);
+   Validation::Vulkan::Progress::OnCreateDevice(*device);
 #if DEVELOPMENT
    Trace::Stats::Vulkan::RecordDevice(physical_device, *create_info);
 #endif
@@ -484,6 +492,7 @@ void VKAPI_CALL DetourDestroyDevice(VkDevice device, const VkAllocationCallbacks
       Resources::Database::Vulkan::OnDestroyDevice(*dispatch);
       Effects::FG::Vulkan::OnDestroyDevice(*dispatch);
       Effects::SR::Vulkan::NgxSession::OnDestroyDevice(device);
+      Validation::Vulkan::Progress::OnDestroyDevice(*dispatch);
       Vulkan::UnregisterDevice(device);
    }
    if (next)
@@ -521,7 +530,11 @@ void ReleaseSwapchain(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain)
    if (!dispatch.objects)
       return;
    for (const VkImage image : dispatch.upgrades ? dispatch.GetSwapchainImages(swapchain) : std::vector<VkImage>())
-      Resources::Upgrade::Vulkan::RemoveImage(*dispatch.upgrades, image);
+   {
+      // NVIDIA's driver gives a retired swapchain's handles to new images while it still exists
+      if (const std::shared_ptr<const Tracking::Vulkan::Image> tracked = dispatch.objects->images.Find(image); tracked && tracked->swapchain == swapchain)
+         Resources::Upgrade::Vulkan::RemoveImage(*dispatch.upgrades, image);
+   }
    Tracking::Vulkan::RemoveSwapchainImages(*dispatch.objects, swapchain);
 }
 
@@ -787,6 +800,16 @@ VkResult VKAPI_CALL DetourGetFenceStatus(VkDevice device, VkFence fence)
    return result;
 }
 
+// The same: the report names the objects as the game does
+VkResult VKAPI_CALL DetourSetDebugUtilsObjectNameEXT(VkDevice device, const VkDebugUtilsObjectNameInfoEXT* info)
+{
+   const DeviceDispatch* dispatch = Vulkan::FindDeviceCached(device);
+   if (!dispatch || !dispatch->functions.SetDebugUtilsObjectNameEXT)
+      return VK_SUCCESS; // It changes nothing the game sees
+   Validation::Vulkan::NameObject(*info);
+   return dispatch->functions.SetDebugUtilsObjectNameEXT(device, info);
+}
+
 VkResult VKAPI_CALL DetourQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* present_info)
 {
    const std::shared_ptr<DeviceDispatch> dispatch = Vulkan::FindDevice(queue);
@@ -867,6 +890,7 @@ PFN_vkVoidFunction LookupDeviceDetour(std::string_view name)
    {
       LUMA_DETOUR(WaitForFences)
       LUMA_DETOUR(GetFenceStatus)
+      LUMA_DETOUR(SetDebugUtilsObjectNameEXT)
    }
    return Vulkan::LookupFeatureDetour(name);
 }

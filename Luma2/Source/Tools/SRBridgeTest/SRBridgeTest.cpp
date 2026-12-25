@@ -136,6 +136,29 @@ struct Scene
    }
 };
 
+// As the module's calls of each frame do. The time is of the longest one.
+bool PrepareFrames(Bridge::State& state, const SettingsData& settings, const DrawInputs<ID3D11Resource>& inputs, const DrawParams& params)
+{
+   const std::optional<Bridge::Preparation> wanted = Bridge::GetPreparation(state.type, settings, inputs);
+   if (!wanted)
+      return false;
+   const ULONGLONG start = GetTickCount64();
+   ULONGLONG longest = 0;
+   std::expected<bool, std::string> ready = false;
+   while (true)
+   {
+      const ULONGLONG before = GetTickCount64();
+      ready = Bridge::Prepare(*state.session, *wanted, params);
+      longest = std::max(longest, GetTickCount64() - before);
+      if (!ready || *ready || !Bridge::Connected(*state.session) || GetTickCount64() - start > 60000)
+         break;
+      Sleep(16);
+   }
+   std::printf("       prepared after %llu ms, the longest call %llu ms%s%s\n", GetTickCount64() - start, longest, ready ? "" : ", ", ready ? "" : ready.error().c_str());
+   CHECK(longest < 100);
+   return ready.value_or(false);
+}
+
 bool DrawFrames(Bridge::State& state, const Scene& scene, UINT area_width, UINT area_height, bool dynamic, int frames)
 {
    SettingsData settings;
@@ -144,9 +167,10 @@ bool DrawFrames(Bridge::State& state, const Scene& scene, UINT area_width, UINT 
    settings.render_width = area_width;
    settings.render_height = area_height;
    settings.dynamic_resolution = dynamic;
-   if (!Bridge::UpdateSettings(state, scene.context, settings))
-      return false;
    const DrawInputs<ID3D11Resource> inputs = {scene.output.Get(), scene.color.Get(), scene.mvs.Get(), scene.depth.Get(), scene.exposure.Get(), scene.reactive.Get(), scene.transparency.Get()};
+   const DrawParams first = {.render_width = area_width, .render_height = area_height, .mvs_scale = {float(area_width), float(area_height)}, .vert_fov = 1.f, .pre_exposure = 1.f, .reset = true};
+   if (!PrepareFrames(state, settings, inputs, first) || !Bridge::UpdateSettings(state, scene.context, settings))
+      return false;
    static uint64_t frame_index = 0;
    for (int i = 0; i < frames; ++i)
    {
@@ -190,6 +214,17 @@ DWORD FindHelperOf(DWORD parent)
 }
 
 // What a Vulkan game does: the fences and the textures come from the helper. This client only opens them, in D3D11 as WARP has no Vulkan.
+// One that didn't leave in time was terminated: Windows doesn't wait until it's gone, and the driver can take seconds to let one go
+bool IsHelperGone()
+{
+   constexpr ULONGLONG LONGEST = 30000;
+   const ULONGLONG start = GetTickCount64();
+   while (FindHelperOf(GetCurrentProcessId()) && GetTickCount64() - start < LONGEST)
+      Sleep(10);
+   std::printf("       gone %llu ms later\n", GetTickCount64() - start);
+   return GetTickCount64() - start < LONGEST;
+}
+
 void TestHelperCreates(ID3D11Device* device, ID3D11DeviceContext* context)
 {
    ComPtr<ID3D11Device5> device5;
@@ -256,6 +291,9 @@ void TestHelperCreates(ID3D11Device* device, ID3D11DeviceContext* context)
       }
       message.settings = {.output_width = OUTPUT_WIDTH, .output_height = OUTPUT_HEIGHT, .render_width = width, .render_height = height, .hdr = 1};
       message.frame = {.width = width, .height = height, .scale_x = float(width), .scale_y = float(height), .fov = 1.f, .near_plane = 0.1f, .far_plane = 1000.f, .exposure = 1.f, .delta = 16.f};
+      message.provider = uint32_t(Type::Fsr3);
+      message.frame.reset = 1;
+      CHECK(helper.Request(Bridge::Command::Prepare, 60000) && message.success); // Without the textures of its frames
       const auto draw = [&](Type type, bool draws) {
          message.provider = uint32_t(type);
          context4->Signal(fence.Get(), value);
@@ -308,6 +346,78 @@ void TestAttempts()
    CHECK(!of_other.CanStart() && of_other.IsOtherVersion());
 }
 
+// Its replies are a helper's that isn't there: this process stands for it, or one that has ended
+void TestPreparations()
+{
+   const auto make = [](Bridge::Helper& helper, bool runs) {
+      helper.mapping = Bridge::Handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Bridge::Message), nullptr));
+      helper.message = static_cast<Bridge::Message*>(MapViewOfFile(helper.mapping.Get(), FILE_MAP_WRITE, 0, 0, sizeof(Bridge::Message)));
+      helper.request = Bridge::Handle(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+      helper.reply = Bridge::Handle(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+      wchar_t path[] = L"cmd.exe /c exit 8";
+      STARTUPINFOW startup = {.cb = sizeof(startup)};
+      PROCESS_INFORMATION info = {};
+      CHECK(CreateProcessW(nullptr, path, nullptr, nullptr, FALSE, CREATE_NO_WINDOW | (runs ? CREATE_SUSPENDED : 0), nullptr, nullptr, &startup, &info));
+      CloseHandle(info.hThread);
+      helper.process = Bridge::Handle(info.hProcess);
+      if (!runs)
+         WaitForSingleObject(info.hProcess, 5000);
+   };
+   using enum Bridge::Preparations::Progress;
+   constexpr ULONGLONG NOW = 1000000;
+   const Bridge::Preparation wanted = {.type = Type::Dlss, .settings = {.output_width = 1280, .output_height = 720}};
+   Bridge::Preparation other = wanted;
+   other.settings.output_width = 1920;
+   {
+      Bridge::Preparations preparations;
+      Bridge::Helper helper;
+      make(helper, true);
+      CHECK(preparations.Poll(helper, NOW) == Idle);
+      CHECK(preparations.Ask(helper, wanted, {}, NOW) == false && helper.message->command == Bridge::Command::Prepare);
+      CHECK(preparations.Poll(helper, NOW + 1) == Busy);
+      helper.message->success = 1;
+      SetEvent(helper.reply.Get());
+      CHECK(preparations.Poll(helper, NOW + 2) == Idle && preparations.Ask(helper, wanted, {}, NOW + 2) == true);
+      // Another size is prepared again, and one it can't draw is said once
+      CHECK(preparations.Ask(helper, other, {}, NOW + 3) == false && !helper.prepared);
+      helper.message->success = 0;
+      SetEvent(helper.reply.Get());
+      CHECK(preparations.Poll(helper, NOW + 4) == Idle && !preparations.Ask(helper, other, {}, NOW + 4).has_value());
+      // Also when another is asked for in between, as by a game that alternates
+      CHECK(preparations.Ask(helper, other, {}, NOW + 4) == false);
+      SetEvent(helper.reply.Get());
+      CHECK(preparations.Poll(helper, NOW + 4) == Idle && preparations.Ask(helper, wanted, {}, NOW + 4) == false);
+      helper.message->success = 1;
+      SetEvent(helper.reply.Get());
+      CHECK(preparations.Poll(helper, NOW + 4) == Idle && !preparations.Ask(helper, other, {}, NOW + 4).has_value() && helper.prepared == wanted);
+      helper.prepared.reset();
+      // Too long: it's ended, and DLSS isn't tried again
+      CHECK(preparations.Ask(helper, wanted, {}, NOW + 5) == false);
+      CHECK(preparations.Poll(helper, NOW + 4 + Bridge::PREPARE_TIMEOUT) == Busy);
+      CHECK(preparations.Poll(helper, NOW + 5 + Bridge::PREPARE_TIMEOUT) == Lost);
+      CHECK(WaitForSingleObject(helper.process.Get(), 5000) == WAIT_OBJECT_0);
+      Bridge::Helper next;
+      make(next, true);
+      const std::expected<bool, std::string> ready = preparations.Ask(next, wanted, {}, NOW + 6);
+      CHECK(!ready && ready.error().contains("took over 2 minutes to prepare DLSS"));
+      Bridge::Preparation of_fsr = wanted;
+      of_fsr.type = Type::Fsr3;
+      CHECK(preparations.Ask(next, of_fsr, {}, NOW + 6) == false); // The others are
+      TerminateProcess(next.process.Get(), 0);
+   }
+   Bridge::Preparations preparations;
+   for (int i = 0; i < 4; ++i)
+   {
+      Bridge::Helper helper;
+      make(helper, false);
+      const std::expected<bool, std::string> ready = preparations.Ask(helper, wanted, {}, NOW);
+      if (i < 3)
+         CHECK(ready == false && preparations.Poll(helper, NOW) == Lost);
+      else
+         CHECK(!ready && ready.error().contains("ended 3 times while it prepared DLSS"));
+   }
+}
+
 // A game that dies while its helper is starting: the job takes the helper with it. Suspended, as one inside a driver's call: it can't see the end of its game.
 void TestDeadGame()
 {
@@ -328,7 +438,9 @@ void TestDeadGame()
    const auto suspend = reinterpret_cast<LONG(NTAPI*)(HANDLE)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSuspendProcess"));
    CHECK(process && suspend && suspend(process) >= 0);
    TerminateProcess(game.hProcess, 1);
-   CHECK(process && WaitForSingleObject(process, 2000) == WAIT_OBJECT_0);
+   const ULONGLONG start = GetTickCount64();
+   CHECK(process && WaitForSingleObject(process, 30000) == WAIT_OBJECT_0); // NVIDIA's driver took more than 10 seconds to let one go, on a busy PC
+   std::printf("       gone after %llu ms\n", GetTickCount64() - start);
    if (process)
    {
       TerminateProcess(process, 1); // What the job left
@@ -387,6 +499,9 @@ int main(int argc, char**)
    std::printf("Attempts\n");
    TestAttempts();
 
+   std::printf("Preparations\n");
+   TestPreparations();
+
    std::printf("Start\n");
    ULONGLONG start = GetTickCount64();
    Bridge::State state;
@@ -421,7 +536,9 @@ int main(int argc, char**)
 
    std::printf("Lost helper\n");
    TerminateProcess(state.session->connection->process.Get(), 1);
-   WaitForSingleObject(state.session->connection->process.Get(), 1000);
+   start = GetTickCount64();
+   CHECK(WaitForSingleObject(state.session->connection->process.Get(), 30'000) == WAIT_OBJECT_0); // Its memory and GPU objects go first: seconds on a busy PC
+   std::printf("       the helper ended after %llu ms\n", GetTickCount64() - start);
    CHECK(!Bridge::Connected(*state.session));
    start = GetTickCount64();
    CHECK(!DrawFrames(state, scene, 400, 224, true, 1));
@@ -436,11 +553,11 @@ int main(int argc, char**)
    Bridge::ReleaseResources(state);
    std::printf("       %llu ms\n", GetTickCount64() - start);
    CHECK(GetTickCount64() - start < 900); // It left when asked, before the time to end it
-   CHECK(!FindHelperOf(GetCurrentProcessId()));
+   CHECK(IsHelperGone());
 
    std::printf("The helper creates\n");
    TestHelperCreates(device.Get(), context.Get());
-   CHECK(!FindHelperOf(GetCurrentProcessId()));
+   CHECK(IsHelperGone());
 
    std::printf("Dead game\n");
    TestDeadGame();

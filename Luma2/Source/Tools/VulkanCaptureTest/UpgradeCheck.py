@@ -61,6 +61,9 @@ class App:
             self.name += "-publishing"
         if start == "split":
             self.name += "-split"
+        self.traced = chains and dll == MODULE  # The app looks at the trace itself
+        if self.traced:
+            self.name += "-traced"
         self.folder = make_run_folder(os.path.join(FOLDER, f"{GPU}-upgrades", f"{mode}-{self.name}"), [os.path.join(FOLDER, "UpgradeTest.exe"), dll], UPGRADE_FORMATS)
         own_shaders(FOLDER, self.folder, SHADERS, RUN)
         if scaling:  # The shaders of Luma's passes, and Publishing's compiler, as in a released mod
@@ -144,6 +147,7 @@ else:
 if not any(lacks_changes(module, LUMA) for module in (MODULE, MODULE_PUBLISHING)):
     starts += [("modern", "buffer", MODULE_PUBLISHING, "scRGB", "first"), ("modern", "buffer", MODULE_PUBLISHING, "scRGB", "", "first")]
     later[0] += [("modern", "buffer", MODULE_PUBLISHING, "scRGB", "again"), ("modern", "buffer", MODULE_PUBLISHING, "scRGB", "", "again")]
+    starts.append(("modern", "buffer", MODULE, "scRGB", "", "first"))
     starts += [(mode, upgraded, module, "scRGB", "", "", scaling) for scaling, upgraded in (("scaling", "off"), ("dimensions", "buffer"))
                for mode, module in (("classic", MODULE), ("modern", MODULE), ("modern", MODULE_PUBLISHING))]
     starts += [(mode, "buffer", module, "scRGB", "", "", "live") for mode, module in (("classic", MODULE), ("modern", MODULE), ("modern", MODULE_PUBLISHING))]
@@ -287,6 +291,7 @@ def examine_resources(app):
     check(f"{name}: status", scaling.get("mode") == "Resources & Viewports" and scaling.get("scaled_mirrors") == 1 and scaling.get("waiting") == 1 and resources.get("in_place_resized") == 1 and
           all(scaling.get(counter, 0) > 0 for counter in ("viewport_rescales", "scissor_rescales", "copy_box_rescales", "clear_rect_rescales", "scaled_blits")), resources)
     check(f"{name}: the setting is offered", is_scaling_offered(name))
+    check(f"{name}: the app traced its first frame", "Trace: captured" in log, log[-2000:])
     if first:
         deadline = time.time() + Harness.LIMIT_SECONDS
         # A job of low priority writes it after each kind: the app may only end once it has them all. KnownHeader, then the ScaledKinds.
@@ -408,6 +413,8 @@ def examine_chains(app):
     global outputs_of_chains
     app.ready.wait(30)
     Harness.game = app.process
+    if app.traced:
+        return check("chains, traced: the app traced its frames", app.get_log().count("Trace: captured") == 3, app.get_log()[-2000:])
     if app.process.poll() is not None:
         return
     name, (mode, read, direct, indirect) = f"chains, {app.chains}", CHAINED[app.chains]

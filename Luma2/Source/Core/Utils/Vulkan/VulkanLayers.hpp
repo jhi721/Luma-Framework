@@ -1,5 +1,7 @@
 #pragma once
 
+#include <Windows.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <string_view>
@@ -24,6 +26,12 @@ inline bool HasLayer(PFN_vkGetInstanceProcAddr next_gipa, std::string_view name)
    enumerate(&count, found.data());
    found.resize(count);
    return std::ranges::any_of(found, [name](const VkLayerProperties& layer) { return name == layer.layerName; });
+}
+
+// Khronos' validation layer, whoever turned it on: the loader keeps it loaded while an instance has it
+inline bool IsValidationLayerLoaded()
+{
+   return GetModuleHandleW(L"VkLayer_khronos_validation.dll") != nullptr;
 }
 } // namespace Vulkan
 } // namespace Utils

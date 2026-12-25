@@ -33,6 +33,8 @@ namespace Luma {
 namespace Effects {
 namespace SR {
 namespace {
+template <typename ProviderT>
+constexpr bool IS_BRIDGED = requires(ProviderT& provider) { provider.state.session; };
 
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
 using Backends = Providers::BridgeBackends;
@@ -49,6 +51,7 @@ struct DeviceState
    std::shared_ptr<Bridge::Session> session;
    // `initialized` is for the providers of the helper, which can restart
    bool native_initialized = false;
+   std::array<std::optional<Bridge::Preparation>, TYPE_COUNT> refused; // By the helper, which isn't asked for the same again
 #endif
    Backends backends;
    Record record;
@@ -56,13 +59,20 @@ struct DeviceState
 
 void RefreshCapabilities(DeviceState& state)
 {
-   Providers::ForEach(state.backends, [&](const auto& provider) {
-      state.record.capabilities[size_t(provider.type)] = provider.state.capabilities;
+   Providers::ForEach(state.backends, [&]<typename ProviderT>(const ProviderT& provider) {
+      Capabilities& known = state.record.capabilities[size_t(provider.type)];
+      std::string refusal = std::move(known.refusal);
+      known = provider.state.capabilities;
+      known.refusal = std::move(refusal);
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+      if constexpr (IS_BRIDGED<ProviderT>)
+      {
+         known.prepared = state.session && Bridge::IsPrepared(*state.session, provider.type);
+         known.preparing = state.session && Bridge::IsPreparing(*state.session, provider.type);
+      }
+#endif
    });
 }
-
-template <typename ProviderT>
-constexpr bool IS_BRIDGED = requires(ProviderT& provider) { provider.state.session; };
 
 void EnsureInitialized(DeviceState& state, ID3D11Device* device)
 {
@@ -138,6 +148,46 @@ void ReleaseUnselected(DeviceState& state, ID3D11Device* device)
          Display::D3D11::D3D12Interop::ReleaseTextures(*interop, std::array{Depth, MotionVectors});
    }
 }
+
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+// Whether the helper can draw with the user's provider now. Until then Luma TAA stands in.
+void UpdatePreparation(DeviceState& state, ID3D11Device* device, const DrawInputs<ID3D11Resource>& inputs, const DrawOverrides& overrides)
+{
+   Record& record = state.record;
+   const auto get_preparation = [&](Type type) {
+      const std::optional<Prepared> draw = PrepareDraw(record, type, device, overrides);
+      return draw ? Bridge::GetPreparation(type, draw->settings, inputs) : std::nullopt;
+   };
+   // What it refused isn't what the game draws anymore
+   for (size_t i = 0; i < TYPE_COUNT; i++)
+   {
+      if (state.refused[i] && get_preparation(Type(i)) != state.refused[i])
+      {
+         state.refused[i].reset();
+         record.capabilities[i].refusal.clear();
+      }
+   }
+   const Type wanted = GetWantedType(*record.provider, record.capabilities);
+   const bool is_bridged = Providers::Visit(state.backends, wanted, []<typename ProviderT>(ProviderT&) { return IS_BRIDGED<ProviderT>; });
+   if (const std::optional<Bridge::Preparation> preparation = is_bridged ? get_preparation(wanted) : std::nullopt)
+   {
+      Capabilities& capabilities = record.capabilities[size_t(wanted)];
+      const std::expected<bool, std::string> ready = Bridge::Prepare(*state.session, *preparation, PrepareDraw(record, wanted, device, overrides)->params);
+      capabilities.prepared = ready.value_or(false);
+      if (!ready)
+      {
+         Log::Error("SR: {} doesn't run, {}", GetTypeName(wanted), ready.error());
+         capabilities.refusal = ready.error();
+         state.refused[size_t(wanted)] = preparation;
+      }
+   }
+   if (const Type last = record.active_provider; ResolveActiveProvider(*record.provider, record.capabilities) != last)
+   {
+      ChooseActiveProvider(record);
+      record.force_reset = true;
+   }
+}
+#endif
 
 ID3D11Resource* EnsureUavOutput(ID3D11Device* device, ID3D11Resource* output_resource, bool& needs_copy_back)
 {
@@ -224,6 +274,9 @@ void UpdateAtPresent(ID3D11Device* device)
    if (state->released)
       return;
    EnsureInitialized(*state, device);
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   RefreshCapabilities(*state); // The user may have chosen another provider than the one that is prepared
+#endif
    UpdateAtPresent(state->record, device);
    ReleaseUnselected(*state, device);
 }
@@ -244,8 +297,10 @@ bool Draw(ID3D11DeviceContext* context, const DrawOverrides& overrides)
    EnsureInitialized(*state, device.Get());
    Record& record = state->record;
 
+#if !defined(LUMA_USE_SR_BRIDGE) || !LUMA_USE_SR_BRIDGE
    if (record.active_provider == Type::None)
       return false;
+#endif
    DrawInputs<ID3D11Resource> inputs;
    constexpr auto& bindings = INPUT_BINDINGS<ID3D11Resource>;
    std::array<ComPtr<ID3D11Resource>, bindings.size()> pinned;
@@ -256,7 +311,10 @@ bool Draw(ID3D11DeviceContext* context, const DrawOverrides& overrides)
    }
    if (!HasRequiredInputs(inputs))
       return false;
-   const std::optional<Prepared> prepared = PrepareDraw(record, device.Get(), overrides);
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   UpdatePreparation(*state, device.Get(), inputs, overrides);
+#endif
+   const std::optional<Prepared> prepared = PrepareDraw(record, record.active_provider, device.Get(), overrides);
    if (!prepared)
       return false;
 

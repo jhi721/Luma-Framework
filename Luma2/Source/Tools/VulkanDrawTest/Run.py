@@ -4,6 +4,7 @@ import ctypes
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -11,6 +12,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VulkanCaptureTest"))
+import Builds
 from Runner import APP, BUILDS, CAPTURE_TEST, LAYER, LUMA2, OUT, SOURCE, X86, build, check, check_builds, do_runs, make_folder, stopped
 from RunTools import copy_resources
 
@@ -28,7 +30,7 @@ SHADERS = [("QuadVS", "vs", "Scene.hlsl"), ("FillCS", "cs", "Scene.hlsl"), ("Emp
            ("PatchedPatchCS", "cs", "Variants.hlsl", "-fspv-entrypoint-name=PatchCS"), ("PatchedUnknownCS", "cs", "Variants.hlsl", "-fspv-entrypoint-name=UnknownCS"),
            ("ReadbackCS", "cs", "Readback.hlsl"),
            ("PositionVS", "vs", "Tracking.hlsl"), ("TargetPS", "ps", "Tracking.hlsl"), ("TwoTargetsPS", "ps", "Tracking.hlsl"), ("CornerHS", "hs", "Tracking.hlsl"), ("CornerDS", "ds", "Tracking.hlsl"), ("CornerGS", "gs", "Tracking.hlsl"),
-           ("TriangleAS", "as", "Tracking.hlsl"), ("TriangleMS", "ms", "Tracking.hlsl"), ("BrightPS", "ps", "Tracking.hlsl"), ("OverriddenCS", "cs", "Tracking.hlsl"), ("TrackingFeedback", "vert", "TrackingFeedback.vert"),
+           ("TriangleAS", "as", "Tracking.hlsl"), ("TriangleMS", "ms", "Tracking.hlsl"), ("BrightPS", "ps", "Tracking.hlsl"), ("OverriddenCS", "cs", "Tracking.hlsl"), ("EndlessCS", "cs", "Tracking.hlsl"), ("TrackingFeedback", "vert", "TrackingFeedback.vert"),
            *((name, name[-2:].lower(), "Motion.hlsl") for name in ("MotionUniformVS", "MotionPushVS", "MotionInstancedVS", "MotionSkinnedVS", "MotionStreamVS", "MotionLastVS", "MotionOffsetVS", "MotionPlainVS",
                                                                    "MotionReplacedVS", "MotionWritingVS", "MotionGS", "MotionHS", "MotionDS", "MotionPS", "MotionCutPS", "MotionDepthPS")),
            ("PassesVS", "vs", "Passes.hlsl"), ("PassesPS", "ps", "Passes.hlsl"), ("SamplesPS", "ps", "Passes.hlsl"), ("PassesDepthPS", "ps", "Passes.hlsl"), ("SamplesCS", "cs", "Passes.hlsl"),
@@ -41,10 +43,14 @@ REPLACEMENTS = {"ReplacedPS": "Replaced.hlsl", "ReplacedCS": "Variants.cs_5_0.hl
 DXVK = os.environ.get("DXVK")
 # The run's app, else DXVK's
 APPS = dict.fromkeys(("classic", "modern", "upgraded", "upgradedmodern", "publishing"), "VulkanDrawTest") | {
-    "effects": "EffectsTest", "uploads": "UploadTest", "variants": "VariantsTest", "readback": "ReadbackTest", "readbackpublishing": "ReadbackTest", "tracking": "TrackingTest", "ways": "TrackingTest", "motion": "MotionTest", "passes": "PassesTest", "passescopied": "PassesTest", "passesplain": "PassesTest", "latency": "LatencyTest", "latencygame": "LatencyTest", "latencyids": "LatencyTest", "display": "DisplayTest", "surface": "DisplayTest", "reshade": "DisplayTest", "reshadelayer": "DisplayTest", "reshadereal": "DisplayTest", "dlssg": "FrameGenerationTest", "fsrfg": "FrameGenerationTest", "split": "SplitTest",
+    "effects": "EffectsTest", "uploads": "UploadTest", "variants": "VariantsTest", "readback": "ReadbackTest", "readbackpublishing": "ReadbackTest", "tracking": "TrackingTest", "trackingdred": "TrackingTest", "drawcost": "TrackingTest", "ways": "TrackingTest", "motion": "MotionTest", "passes": "PassesTest", "passescopied": "PassesTest", "passesplain": "PassesTest", "latency": "LatencyTest", "latencygame": "LatencyTest", "latencyids": "LatencyTest", "display": "DisplayTest", "displaypublishing": "DisplayTest", "surface": "DisplayTest", "reshade": "DisplayTest", "reshadelayer": "DisplayTest", "reshadereal": "DisplayTest", "dlssg": "FrameGenerationTest", "fsrfg": "FrameGenerationTest", "xessfg": "FrameGenerationTest", "fgmeasure": "FrameGenerationTest", "split": "SplitTest",
     "splitclassic": "VulkanDrawTest", "splitmodern": "VulkanDrawTest", "splitpublishing": "VulkanDrawTest", "splittracking": "TrackingTest", "splitvariants": "VariantsTest",
     "recipes": "RecipesTest", "recipesobjects": "RecipesTest", "recipespublishing": "RecipesTest", "splitrecipes": "RecipesTest"}
-NAMED = ("passescopied", "passesplain", "ways")  # To find whose error a failed passes run is, and what a driver does without Luma: only when they are asked for
+# A real lost device hangs the GPU until Windows resets its driver, which freezes the screen and can crash the PC: there is no such run unless this asks for it
+if os.environ.get("LUMA_TEST_LOSE_DEVICE") == "1":
+    APPS["lostdevice"] = "TrackingTest"
+# To find whose error a failed passes run is, what a driver does without Luma, and what Development.Validation.Dred costs: only when they are asked for
+NAMED = ("passescopied", "passesplain", "ways", "drawcost", "lostdevice", "fgmeasure")
 RESHADE = os.environ.get("RESHADE")  # The real one's x64 dll with add-ons, for the runs with it. The runs with ReShade are x64 ones
 DXP = os.environ.get("LumaDxpDir")  # DXP's SDK, which the builds of Luma then have too (Luma2.Game.props)
 EFFECT = """#include "ReShade.fxh"
@@ -76,12 +82,26 @@ void PostProcessVS(in uint id : SV_VertexID, out float4 position : SV_Position, 
 """
 # The starts of these runs' apps, in Check.py: at once, each in a folder of its own. AMD's are one after another, in Check.py's order.
 PARTS = {"nvidia-dlssg": {"dlssg": ("d3d11dlss", "SDR", "other", "HDR10"), "dlssgidle": ("wait", "compute", "d3d11")},
-         "nvidia-fsrfg": {"fsrfg": ("SDR", "HDR10"), "fsrfgidle": ("id", "compute", "transfer", "version", "nodll")}}
+         "nvidia-fsrfg": {"fsrfg": ("SDR", "HDR10"), "fsrfgidle": ("id", "compute", "transfer", "version", "nodll")},
+         "nvidia-xessfg": {"xessfg": ("SDR", "lost", "colors", "HDR10"), "xessfgidle": ("id", "compute", "transfer", "nodll")}}
+# Frame generation in the 64 bit helper: a 32 bit app's, and in 64 bit, for the validation layer, that of VulkanDrawBridgeTest's Development build with the
+# helper and the SDKs of the 32 bit one's. A run's apps start one after another: each part takes the focus, and has a helper with a device of its own.
+BRIDGE = os.path.join(LUMA2, "Binaries", "Development-Release", "VulkanDrawBridgeTest", "vulkan-1.dll")
+BRIDGE_HELPER = os.path.join(LUMA2, "Binaries", "Development-Release", "Win32", "VulkanDrawTest")
+has_bridge = X86 or os.path.exists(BRIDGE) and os.path.exists(BRIDGE_HELPER)
+BRIDGED = {"bridgedlssg": ("SDR", "HDR10", "auto"), "bridgefsrfg": ("SDR", "HDR10", "id", "wait", "compute", "transfer", "unshared", "version", "refuse", "old", "nodll")}
+APPS |= dict.fromkeys(BRIDGED, "FrameGenerationTest")
+if X86:  # There is no other
+    del APPS["dlssg"], APPS["fsrfg"], APPS["xessfg"], APPS["fgmeasure"]
+    PARTS = {}
 # One app generates at a time, with the focus: they start beside the others, and take turns with it by themselves (FrameGenerationTest.cpp)
 others, others_lock, others_ended = 0, threading.Lock(), threading.Event()  # NVIDIA's other checks
-SDKS = {"dlssg": ("Streamline", "DLSS"), "fsrfg": ("FidelityFXFG", "DLSS"), "dxvkdlssg": ("Streamline", "DLSS"), **dict.fromkeys(("dxvkfsrfg", "dxvkvsync30", "dxvkvsync5"), ("FidelityFXFG", "DLSS")),
-        "dxvkvsync30fsr": ("FidelityFXFG", "FidelityFXSR"), "dxvkvsync30taa": ("FidelityFXFG",), "dxvkoffvsync30": ("FidelityFXFG", "DLSS")}  # What the cards without DLSS upscale with
-RUNS = [f"{gpu}-{mode}" for gpu in ("nvidia", "amd") for mode in APPS if (RESHADE or mode != "reshadereal") and (DXP or "recipes" not in mode) and not (X86 and mode.startswith("reshade")) and (gpu, mode) not in (("amd", "latencygame"), ("amd", "latencyids"), ("amd", "dlssg"))]
+SDKS = {"dlssg": ("Streamline", "DLSS"), "fsrfg": ("FidelityFXFG", "DLSS"), "xessfg": ("XeSS", "DLSS"), "fgmeasure": ("Streamline", "FidelityFXFG", "XeSS", "DLSS"), "dxvkxessfg": ("XeSS", "DLSS"), "dxvkdlssg": ("Streamline", "DLSS"), **dict.fromkeys(("dxvkfsrfg", "dxvkvsync30", "dxvkvsync5"), ("FidelityFXFG", "DLSS")),
+        "dxvkvsync30fsr": ("FidelityFXFG", "FidelityFXSR"), "dxvkvsync30taa": ("FidelityFXFG",), "dxvkoffvsync30": ("FidelityFXFG", "DLSS"),  # What the cards without DLSS upscale with
+        "bridgedlssg": ("Streamline", "FidelityFXFG", "DLSS"), "bridgefsrfg": ("FidelityFXFG", "DLSS")}
+if X86:
+    SDKS["dxvkdlssg"] = SDKS["bridgedlssg"]
+RUNS = [f"{gpu}-{mode}" for gpu in ("nvidia", "amd") for mode in APPS if (RESHADE or mode != "reshadereal") and (DXP or "recipes" not in mode) and not (X86 and mode.startswith("reshade")) and (gpu, mode) not in (("amd", "latencygame"), ("amd", "latencyids"), ("amd", "dlssg"), ("amd", "bridgedlssg"))]
 # 32 bit D3D9 games on DXVK 3 and, with DXVK_OLD set to the folder of a 32 bit d3d9.dll, on 1.x or 2.x, whose shader keys are others
 D3D9 = {"d3d9": os.path.join(DXVK, "x32") if DXVK else None, "d3d9old": os.environ.get("DXVK_OLD")} if X86 else {}
 D3D9 |= {"split" + mode: folder for mode, folder in D3D9.items()}
@@ -91,7 +111,8 @@ DXVK_RUNS = [f"{gpu}-{mode}" for gpu in ("nvidia", "amd") for mode in D3D9 if D3
 
 # With frame generation: one after another, on both cards, after all of NVIDIA's others, as each needs the focus to itself. One lost the GPU (nvlddmkm 153) while DXVK made its swapchains
 # again: it didn't come back in five full runs since VkQueue calls are serialized (VulkanQueues.hpp), its cause stays unproven.
-DXVK_FG_RUNS = [] if X86 else ["nvidia-dxvkdlssg"] + [f"{gpu}-{mode}" for gpu in ("nvidia", "amd") for mode in ("dxvkfsrfg", "dxvkoffvsync30", "dxvkvsync30", "dxvkvsync30fsr", "dxvkvsync30taa", "dxvkvsync5")]
+# None in 32 bit: the helper's is refused there (VulkanBridgeFG.cpp), which the run "sets" checks
+DXVK_FG_RUNS = [] if X86 else ["nvidia-dxvkdlssg"] + [f"{gpu}-{mode}" for gpu in ("nvidia", "amd") for mode in ("dxvkfsrfg", "dxvkxessfg", "dxvkoffvsync30", "dxvkvsync30", "dxvkvsync30fsr", "dxvkvsync30taa", "dxvkvsync5")]
 DXVK_RUNS += DXVK_FG_RUNS
 undone, undone_lock = set(), threading.Lock()  # What they wait for
 
@@ -145,7 +166,7 @@ def add_recipes(folder):
 def prepare(name, mode):
     app = APPS.get(mode)
     reshade = [RESHADE if mode == "reshadereal" else os.path.join(OUT, "ReShadeLayer.dll")] if mode.startswith("reshade") else []
-    bins = [os.path.join(BUILDS["Development"], "Luma", "Bin", sdk) for sdk in SDKS.get(mode, ())]
+    bins = [os.path.join(BRIDGE_HELPER if mode in BRIDGED else BUILDS["Development"], "Luma", "Bin", sdk) for sdk in SDKS.get(mode, ())]
     if app:
         folder = make_folder(name, [os.path.join(OUT, app + ".exe")], [os.path.join(OUT, shader + ".spv") for shader, *_ in SHADERS] + ([os.path.join(OUT, "TrackingTest.pdb")] if app == "TrackingTest" else []),
                              [*reshade, *(entry.path for sdk in bins for entry in os.scandir(sdk) if entry.is_file())], bins)
@@ -154,6 +175,9 @@ def prepare(name, mode):
     else:
         app_name = "DxvkFrameGenerationTest.exe" if mode in SDKS else "DxvkCaptureTest.exe"
         folder = make_folder(name, [os.path.join(OUT, app_name), *in_dxvk()], [], [entry.path for sdk in bins for entry in os.scandir(sdk) if entry.is_file()], bins)
+    if mode in BRIDGED:
+        for file in (*([] if X86 else [BRIDGE]), os.path.join(BRIDGE_HELPER, "Luma-Upscaler.exe"), os.path.join(OUT, "helper", "Fake-Upscaler.exe")):
+            shutil.copy2(file, folder)
     shaders, textures = os.path.join(folder, "Luma", "Shaders"), os.path.join(folder, "Luma", "Textures")
     copy_resources("Textures", folder)
     for file in os.listdir(os.path.join(SOURCE, "Shaders")):
@@ -229,7 +253,7 @@ def get_parts(name):
 
 def do_run(name):
     if name in DXVK_FG_RUNS:
-        while undone and not stopped.wait(0.5):
+        while undone and not X86 and not stopped.wait(0.5):  # Those of DXVK go one after another there by themselves
             pass
         with focus_turn():
             return check(prepare(name, name.split("-")[1]), *name.split("-"))
@@ -242,6 +266,20 @@ def do_run(name):
 
 def do_other_run(name):
     gpu, mode = name.split("-")
+    if mode in BRIDGED:
+        done = []
+        shared = prepare(name, mode) if gpu == "amd" else None  # Its starts are of one device (make_folder in Runner.py)
+        for part in ("SDR", "HDR10") if shared else BRIDGED[mode]:
+            # Not in the last one's folder: its helper can still be ending
+            folder = shared or prepare(f"{name}-{part.lower()}", mode)
+            # A 32 bit app's shaders are compiled in the helper, which Fake-Upscaler.exe can't do: they're the first part's
+            cache = os.path.join("Luma", "Shaders", "Cache")
+            if done and not shared:
+                shutil.copytree(os.path.join(OUT, f"{name}-{BRIDGED[mode][0].lower()}", cache), os.path.join(folder, cache), dirs_exist_ok=True)
+            done.append(check(folder, gpu, mode, part))
+            if shared and done[-1][0]:
+                break
+        return max(code for code, _ in done), "\n".join(output for _, output in done)
     if name in PARTS:
         parts = get_parts(name)
         with ThreadPoolExecutor(len(parts)) as pool:
@@ -252,35 +290,43 @@ def do_other_run(name):
 
 
 known = RUNS + (DXVK_RUNS if DXVK else [])
-runs = sys.argv[1:] or [run for run in known if not run.endswith(NAMED)]
+if any(run.endswith("-lostdevice") for run in sys.argv[1:]) and (os.environ.get("LUMA_TEST_LOSE_DEVICE") != "1" or len(sys.argv) != 2):
+    sys.exit("lostdevice hangs the GPU until Windows resets its driver, which freezes the screen and can crash the PC: alone, and only with LUMA_TEST_LOSE_DEVICE=1")
+runs = sys.argv[1:] or [run for run in known if not run.endswith(NAMED) and (has_bridge or not run.endswith(tuple(BRIDGED)))]
 if unknown := set(runs) - set(known):
     sys.exit(f"{unknown} aren't among {known}" + ("" if DXVK else f", and {DXVK_RUNS} need DXVK"))
+if not has_bridge and any(run.endswith(tuple(BRIDGED)) for run in runs):
+    sys.exit("Build Tools\\VulkanDrawBridgeTest x64 and Tools\\VulkanDrawTest Win32, Development-Release")
 undone.update(run for run in runs if run.startswith("nvidia-") and run not in DXVK_FG_RUNS)
 check_builds(runs)
-# TrackingTest with symbols, for a stack in a driver
-files = [(source, (*APP, "/Z7", "/DEBUG") if source.endswith("TrackingTest.cpp") else APP) for source in in_source(*(app + ".cpp" for app in (*dict.fromkeys(APPS.values()), "ClampTest", "MotionVectorShaderTest")))] + [(source, LAYER) for source in in_source("PresentLayer.cpp", *([] if X86 else ["ReShadeLayer.cpp"]))]
+# With symbols, for a crash's stack in a driver
+files = [(source, (*APP, "dbghelp.lib", "pdh.lib", "/Z7", "/DEBUG") if source.endswith(("TrackingTest.cpp", "FrameGenerationTest.cpp")) else APP) for source in in_source(*(app + ".cpp" for app in (*dict.fromkeys(APPS.values()), "ClampTest", "LostDeviceTest", "MotionVectorShaderTest")))] + [(source, LAYER) for source in in_source("PresentLayer.cpp", *([] if X86 else ["ReShadeLayer.cpp"]))]
 if any("recipes" in run for run in runs):
     files.append((*in_source("RecipesD3D11Test.cpp"), (*APP, "d3dcompiler.lib")))
 if DXVK:
     files.append((os.path.join(CAPTURE_TEST, "DxvkCaptureTest.cpp"), (*APP, "d3dcompiler.lib")))
-    if not X86:
-        files.append((*in_source("DxvkFrameGenerationTest.cpp"), (*APP, "d3dcompiler.lib", "dbghelp.lib", "/Z7", "/DEBUG")))  # With symbols, for a crash's stack
+    files.append((*in_source("DxvkFrameGenerationTest.cpp"), (*APP, "d3dcompiler.lib", "dbghelp.lib", "/Z7", "/DEBUG")))  # With symbols, for a crash's stack
 if X86:
     files.append((*in_source("Dxvk9Test.cpp"), (*APP, "d3dcompiler.lib")))
 shutil.copy2(*in_source("PresentLayer.json"), OUT)
 build(SHADERS, files)
+os.makedirs(os.path.join(OUT, "helper"), exist_ok=True)
+Builds.build_programs([Builds.Program("Fake-Upscaler.exe", tuple(in_source("FakeFrameGenerator.cpp")), ("/O2", "/I", Builds.CORE, "/I", Builds.SHARED, "/I", Builds.SHADERS), ())], {"x64": os.path.join(OUT, "helper")}, {"x64": ("x64", ())})
 print("the clamp of SPIR-V outputs:")
 if ClampCheck.main(os.path.join(OUT, "ClampTest.exe"), os.path.join(OUT, "clamps")):
     sys.exit("1 failed")
+print("the report of a lost device:")
+if code := subprocess.run([os.path.join(OUT, "LostDeviceTest.exe")]).returncode:
+    sys.exit(f"{code} failed")
 print("the shared shader includes as SPIR-V:")
 if IncludesCheck.main(os.path.join(OUT, "includes")):
     sys.exit("1 failed")
 print("the motion vectors of SPIR-V vertex shaders:")
 if MotionVectorShaderCheck.main(os.path.join(OUT, "MotionVectorShaderTest.exe"), os.path.join(OUT, "motionvectors")):
     sys.exit("1 failed")
-others = sum(name.startswith("nvidia-") for name in runs if name not in PARTS and name not in DXVK_FG_RUNS) + sum(kind.endswith("idle") for name in runs if name in PARTS for kind, _ in get_parts(name))
+others = sum(name.startswith("nvidia-") and not name.endswith(tuple(BRIDGED)) for name in runs if name not in PARTS and name not in DXVK_FG_RUNS) + sum(kind.endswith("idle") for name in runs if name in PARTS for kind, _ in get_parts(name))
 if others:
     kept = threading.Event()
     threading.Thread(target=keep_turn, daemon=True).start()  # It ends with this process, however that ends, and the turn with it
     kept.wait()
-do_runs(runs, do_run, alone=[run for run in DXVK_FG_RUNS if run.startswith("nvidia-")], skipped=[] if sys.argv[1:] else [f"the {what} runs, {what.upper()} isn't set" for what, found in (("DXVK", DXVK), ("ReShade", RESHADE), ("LumaDxpDir", DXP)) if not found])
+do_runs(runs, do_run, alone=[run for run in DXVK_FG_RUNS if run.startswith("nvidia-")], dxvk=DXVK_RUNS if DXVK else [], skipped=[] if sys.argv[1:] else [*([] if has_bridge else ["the bridge runs, VulkanDrawBridgeTest and the Win32 VulkanDrawTest aren't built"]), *(f"the {what} runs, {what.upper()} isn't set" for what, found in (("DXVK", DXVK), ("ReShade", RESHADE), ("LumaDxpDir", DXP)) if not found)])

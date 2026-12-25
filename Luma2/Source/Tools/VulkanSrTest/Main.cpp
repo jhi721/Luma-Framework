@@ -143,12 +143,28 @@ SR::DrawOverrides GetOverrides(VkCommandBuffer commands)
       if (Expect(mask.has_value(), "the mask"))
          Database::TagResource(commands, step == Step::Reactive ? Database::Sr::REACTIVE : Database::Sr::TRANSPARENCY, *mask);
    }
-   if (step == Step::Mips)
+   if (step == Step::Format)
    {
-      static const std::vector<uint8_t> NONE(640 * 360 + 320 * 180);
-      const auto mask = Database::GetTexture(device, "sr_test_mips"_h, {.width = 640, .height = 360, .mips = 2, .format = VK_FORMAT_R8_UNORM, .data = std::as_bytes(std::span(NONE))});
-      if (Expect(mask.has_value(), "the mask with mips"))
+      const auto mask = Database::GetTexture(device, "sr_test_format"_h, {.width = 640, .height = 360, .format = VK_FORMAT_R16G16_UNORM});
+      if (Expect(mask.has_value(), "the mask of another format"))
          Database::TagResource(commands, Database::Sr::TRANSPARENCY, *mask);
+   }
+   if (step == Step::Nested)
+   {
+      // Their second mips are the right ones
+      const auto tag = [&]<typename T>(uint64_t entry, uint64_t texture, Math::uint2 size, VkFormat format, T wrong, T right) {
+         std::vector<T> texels(size_t(size.x) * size.y * 4, wrong);
+         texels.resize(texels.size() + size_t(size.x) * size.y, right);
+         auto image = Database::GetTexture(device, texture, {.width = size.x * 2, .height = size.y * 2, .mips = 2, .format = format, .data = std::as_bytes(std::span(texels))});
+         if (!Expect(image.has_value(), "a texture with mips"))
+            return;
+         image->range.baseMipLevel = 1;
+         image->range.levelCount = 1;
+         Database::TagResource(commands, entry, *image);
+      };
+      tag(Database::Sr::TRANSPARENCY, "sr_test_mip_mask"_h, {640, 360}, VK_FORMAT_R8_UNORM, uint8_t(0), uint8_t(255));
+      tag(Database::Sr::REACTIVE, "sr_test_mip_reactive"_h, {640, 360}, VK_FORMAT_R8_UNORM, uint8_t(255), uint8_t(0));
+      tag(Database::Sr::EXPOSURE, "sr_test_mip_exposure"_h, {1, 1}, VK_FORMAT_R32_SFLOAT, EXPOSURES[1], EXPOSURES[0]);
    }
    SR::DrawOverrides overrides;
    if (step == Step::Sharpened)
@@ -163,6 +179,8 @@ SR::DrawOverrides GetOverrides(VkCommandBuffer commands)
       overrides.output_size = Math::uint2{960, 540};
    return overrides;
 }
+
+SR::Type small_drawer = SR::Type::None; // Who drew an output below the render resolution in the helper, once DLSS was refused for it
 
 // Images super resolution can't use: the draw stays the game's, and the log says why once
 void TryRefusals(DeviceData& data, VkCommandBuffer commands, const Image& color, const Image& output)
@@ -179,9 +197,18 @@ void TryRefusals(DeviceData& data, VkCommandBuffer commands, const Image& color,
    Database::TagResource(commands, Database::Sr::OUTPUT, Database::FindResource(device, Database::Scene::DEPTH));
    Expect(!SR::Draw(commands, {.output_size = Math::uint2{640, 360}}), "an output that can't be written");
    Database::TagResource(commands, Database::Sr::OUTPUT, output);
-   // Only the two that say so themselves
-   if (const SR::Type active = SR::GetActiveType(device); active == SR::Type::Dlss || active == SR::Type::LumaTaa)
-      Expect(SR::Draw(commands, {.output_size = Math::uint2{320, 180}}) == (HAS_HELPER && active == SR::Type::Dlss), "an output below the render resolution"); // The helper refuses it later
+   // Only the two that say so themselves. Also with none active: once Luma TAA has refused in the picked DLSS's place, the helper's own answer can still come,
+   // and only another draw like it passes that on.
+   const SR::Type active = SR::GetActiveType(device);
+   if (active == SR::Type::Dlss || active == SR::Type::LumaTaa || (active == SR::Type::None && SR::GetProvider() == SR::Provider::Dlss))
+   {
+      // Once the helper has said no, another provider that it prepared for that size may draw it
+      const bool drew = SR::Draw(commands, {.output_size = Math::uint2{320, 180}});
+      const SR::Type drawer = SR::GetActiveType(device);
+      Expect(!drew || (HAS_HELPER && drawer != SR::Type::Dlss && drawer != SR::Type::LumaTaa), "an output below the render resolution");
+      if (drew)
+         small_drawer = drawer;
+   }
    if (SR::GetActiveType(device) == SR::Type::LumaTaa)
    {
       data.SetRenderRange(RenderSizeRange{{640, 360}, {640, 360}});
@@ -236,7 +263,7 @@ DrawResult OnTaa(const Game::Vulkan::Call& call)
       TryRefusals(*call.device_data, commands, color, output);
    const bool drew = step != Step::Refusals && SR::Draw(commands, GetOverrides(commands));
    (drew ? upscaled : refused)++;
-   const bool can_refuse = HasVariable("LUMA_TEST_REFUSING") || (step == Step::Mips && !HAS_HELPER && SR::GetTypeName(SR::GetActiveType(device)).starts_with("FSR"));
+   const bool can_refuse = HasVariable("LUMA_TEST_REFUSING") || (step == Step::Format && !HAS_HELPER && SR::GetTypeName(SR::GetActiveType(device)).starts_with("FSR"));
    if (!drew && can_draw && can_refuse)
       lost++;
    else
@@ -280,11 +307,13 @@ extern "C" __declspec(dllexport) bool LumaSrTestReady()
 
 extern "C" __declspec(dllexport) void LumaSrTestStep(int value, int part)
 {
+   static int last_part = -1;
+   const bool repeats = part == std::exchange(last_part, part) && step == Step(value); // The app counts from here again
    step = Step(value);
    scenes = upscaled = refused = lost = 0;
    fsr_refusals = GetFsrRefusals();
    // NVIDIA's guide: J and K read the exposure, the others always make their own, and differ a little after a reset
-   Settings::Set(SR::Keys::SR_DLSS_PRESET, step >= Step::Cut && step <= Step::NoExposure ? 4 : 0);
+   Settings::Set(SR::Keys::SR_DLSS_PRESET, (step >= Step::Cut && step <= Step::NoExposure) || step == Step::PlainDepth || step == Step::Nested ? 4 : 0);
    using enum SR::Provider;
    if (!chosen)
       ReadChosen();
@@ -296,7 +325,7 @@ extern "C" __declspec(dllexport) void LumaSrTestStep(int value, int part)
    Settings::Set(SR::Keys::SR_FSR4_MODEL, switches_models && index < MODELS.size() ? MODELS[index] : fsr4_model);
    // The app presents RELEASE_FRAMES and more in the parts 0 and 2, and less in 1
    static SR::Type own = SR::Type::None;
-   if (step == Step::Release)
+   if (step == Step::Release && !repeats)
    {
       const bool has_textures = HasLumaTaaTextures();
       if (part == 0)
@@ -315,7 +344,27 @@ extern "C" __declspec(dllexport) void LumaSrTestStep(int value, int part)
       provider = None;
    else if (step == Step::Release && part == 0)
       provider = own == SR::Type::LumaTaa ? None : LumaTaa;
+   else if (step == Step::Refusals && HAS_HELPER && chosen == Auto && SR::GetRuntimeInfo().backends[size_t(SR::Type::Dlss)].supported)
+      provider = Dlss; // Auto goes on to others while the helper still owes DLSS's refusal
    Settings::Set(SR::Keys::SR_PROVIDER, int32_t(provider));
+}
+
+// The card says that it hasn't the feature, which the device is then made without. Before the device.
+extern "C" __declspec(dllexport) void LumaSrTestHideSeparateLayouts(VkInstance instance)
+{
+   static PFN_vkGetPhysicalDeviceFeatures2 driver = nullptr;
+   Hooks::Vulkan::InstanceDispatch& dispatch = *Hooks::Vulkan::FindInstance(instance);
+   driver = dispatch.get_physical_device_features2;
+   dispatch.get_physical_device_features2 = [](VkPhysicalDevice physical_device, VkPhysicalDeviceFeatures2* features) {
+      driver(physical_device, features);
+      for (auto* structure = static_cast<VkBaseOutStructure*>(features->pNext); structure; structure = structure->pNext)
+      {
+         if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES)
+            reinterpret_cast<VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures*>(structure)->separateDepthStencilLayouts = VK_FALSE;
+         else if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+            reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(structure)->separateDepthStencilLayouts = VK_FALSE;
+      }
+   };
 }
 
 // Another than the run's, for the next step
@@ -344,11 +393,25 @@ extern "C" __declspec(dllexport) const char* LumaSrTestProvider()
    return SR::GetTypeName(SR::GetActiveType(device)).data();
 }
 
-// Why DLSS isn't there
+// Whether another provider draws until the 64 bit helper has the chosen one prepared for the step
+extern "C" __declspec(dllexport) bool LumaSrTestPreparing()
+{
+   const SR::RuntimeInfo info = SR::GetRuntimeInfo();
+   const SR::Type wanted = SR::GetWantedType(info.provider, info.backends);
+   // None is wanted while all refuse, but the helper may still owe its own refusal
+   if (step == Step::Refusals && std::ranges::any_of(info.backends, &SR::Capabilities::preparing))
+      return true;
+   return step != Step::Off && step != Step::Query && wanted != SR::Type::None && !info.backends[size_t(wanted)].prepared;
+}
+
+// Why DLSS isn't there, or that it's being prepared
 extern "C" __declspec(dllexport) const char* LumaSrTestStatus()
 {
    static std::string status;
-   status = SR::GetRuntimeInfo().backends[size_t(SR::Type::Dlss)].refusal;
+   const SR::RuntimeInfo info = SR::GetRuntimeInfo();
+   status = info.backends[size_t(SR::Type::Dlss)].refusal;
+   if (status.empty())
+      status = SR::GetPreparationStatus(info);
    return status.c_str();
 }
 
@@ -356,18 +419,20 @@ extern "C" __declspec(dllexport) const char* LumaSrTestStatus()
 extern "C" __declspec(dllexport) const char* LumaSrTestErrors(const char* provider)
 {
    const bool upscales = std::string_view(provider) != "None";
-   const bool refuses = step == Step::Refusals || step == Step::Query || (step == Step::Mips && !HAS_HELPER && std::string_view(provider).starts_with("FSR"));
+   const bool refuses = step == Step::Refusals || step == Step::Query || (step == Step::Format && !HAS_HELPER && std::string_view(provider).starts_with("FSR"));
    const bool own = !upscales || step == Step::Off || step == Step::None || refuses;
    // The next provider takes the mask that FSR can't
-   const bool moves_on = step == Step::Mips && refuses;
+   const bool moves_on = step == Step::Format && refuses;
    Expect(step == Step::Off ? scenes == 0 : scenes > 0 && scenes == upscaled + refused, std::format("{} scenes, {} upscaled, {} not", scenes, upscaled, refused));
    Expect((own && !moves_on) || upscaled > 0, std::format("{} draws upscaled, {} not", upscaled, refused));
    const SR::Type active = SR::GetActiveType(device);
-   Expect(SR::GetTypeName(active) == (moves_on ? SR::GetTypeName(SR::GetAutoProvider(SR::GetRuntimeInfo().backends)) : (step == Step::None || refuses ? "None" : provider)), std::format("{} is active", SR::GetTypeName(active)));
+   // The helper prepares nothing while Luma is off
+   const bool stands_in = HAS_HELPER && ((step == Step::Off && active == SR::Type::LumaTaa) || (step == Step::Refusals && active != SR::Type::None && active == small_drawer));
+   Expect(stands_in || SR::GetTypeName(active) == (moves_on ? SR::GetTypeName(SR::GetAutoProvider(SR::GetRuntimeInfo().backends)) : (step == Step::None || refuses ? "None" : provider)), std::format("{} is active", SR::GetTypeName(active)));
    Expect(SR::IsActive() == (active != SR::Type::None), "super resolution says that it's active, or that it isn't");
    const std::string refusal = SR::GetRefusal(SR::GetRuntimeInfo());
    Expect(refusal.empty() != (upscales && (refuses || (HasVariable("LUMA_TEST_REFUSING") && active != SR::Type::None && active != SR::Type::Fsr3))), std::format("the reason \"{}\"", refusal));
-   Expect(step != Step::Mips || !refuses || refusal.contains("the transparency mask is an image with several mips"), std::format("the mips' reason \"{}\"", refusal));
+   Expect(step != Step::Format || !refuses || refusal.contains("FSR doesn't have the format of the transparency mask"), std::format("the format's reason \"{}\"", refusal));
    // As many as are tried in a row
    Expect(lost <= 3 && GetFsrRefusals() - fsr_refusals <= 3, std::format("{} draws lost, FSR refused {}", lost, GetFsrRefusals() - fsr_refusals));
    Expect(step != Step::Release || HasLumaTaaTextures() == (active == SR::Type::LumaTaa), "Luma TAA's textures long after the switch");
@@ -404,7 +469,10 @@ void Luma::Game::Init()
    Database::RegisterRuntimeTexture("sr_test_small");
    Database::RegisterRuntimeTexture("sr_test_exposure");
    Database::RegisterRuntimeTexture("sr_test_mask");
-   Database::RegisterRuntimeTexture("sr_test_mips");
+   Database::RegisterRuntimeTexture("sr_test_format");
+   Database::RegisterRuntimeTexture("sr_test_mip_mask");
+   Database::RegisterRuntimeTexture("sr_test_mip_reactive");
+   Database::RegisterRuntimeTexture("sr_test_mip_exposure");
    Database::RegisterRuntimeTexture("sr_test_other_exposure");
    SetEvents(Events{.on_init_device = [](DeviceData& data) { device = std::get<VkDevice>(data.device); }});
    scene_hash = {HashFile(L"ScenePS.spv")};

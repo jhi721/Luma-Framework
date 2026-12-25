@@ -9,6 +9,7 @@
 #include <span>
 #include <string_view>
 #include <utility>
+#include <vector>
 #include <wrl/client.h>
 #include <wrl/wrappers/corewrappers.h>
 
@@ -17,7 +18,7 @@
 #include <nvsdk_ngx_helpers_dlssg_d3d.h>
 
 #include "Effects/FrameGeneration/D3D12/D3D12FfxFg.hpp"
-#include "Effects/FrameGeneration/D3D12/FGBridgeProtocol.hpp"
+#include "Effects/FrameGeneration/FGBridgeProtocol.hpp"
 #include "Effects/SuperResolution/DlssCommon.hpp"
 #include "Log/Log.hpp"
 #include "Log/LogFile.hpp"
@@ -177,6 +178,8 @@ struct Dlss
          .RenderHeight = message.input_height,
          .DynamicResolutionScaling = true, // The game can draw into a part of the textures
       };
+      // Like Streamline's provider: the images without the UI are interpolated, and the UI goes over them
+      NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled, message.ui_format != 0);
       ID3D12GraphicsCommandList* const list = gpu.Open();
       if (!list)
          return false;
@@ -218,8 +221,9 @@ struct Dlss
       options.multiFrameCount = message.generated_frames;
       options.jitterOffset[0] = constants.jitter_x;
       options.jitterOffset[1] = constants.jitter_y;
-      options.mvecScale[0] = constants.mvs_scale.x / float(constants.render_size.x);
-      options.mvecScale[1] = constants.mvs_scale.y / float(constants.render_size.y);
+      // To pixels of the render resolution. Streamline takes a scale to UV and makes this one from it.
+      options.mvecScale[0] = constants.mvs_scale.x;
+      options.mvecScale[1] = constants.mvs_scale.y;
       store_vector(options.cameraRight, XMVector3Normalize(view_to_world.r[0]));
       store_vector(options.cameraUp, XMVector3Normalize(view_to_world.r[1]));
       store_vector(options.cameraFwd, XMVector3Normalize(view_to_world.r[2]));
@@ -241,6 +245,7 @@ struct Dlss
          .pDepth = textures[DEPTH].Get(),
          .pMVecs = textures[MOTION_VECTORS].Get(),
          .pHudless = frame.has_hudless ? textures[HUDLESS].Get() : nullptr,
+         .pUI = frame.has_ui ? textures[UI].Get() : nullptr,
       };
       NVSDK_NGX_Parameter_SetULL(parameters, NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, frame.n);
       for (uint32_t i = 0; i < message.generated_frames; i++)
@@ -270,6 +275,47 @@ void LoadReShade()
       Log::Info("Loaded ReShade64.dll from DLSS-G's directory");
    else
       Log::Warning("ReShade64.dll in DLSS-G's directory didn't load (error {})", GetLastError());
+}
+
+// For a game that has no D3D device: the textures and the fences, and their handles in its process
+bool CreateShared(const Gpu& gpu, HANDLE parent, Message& message, std::span<SlotTextures, SLOTS> textures, ComPtr<ID3D12Fence>& fence_in, ComPtr<ID3D12Fence>& fence_out)
+{
+   const auto give = [&](ID3D12DeviceChild* object, uint64_t& given) {
+      HANDLE shared = nullptr, result = nullptr;
+      if (FAILED(gpu.device->CreateSharedHandle(object, nullptr, GENERIC_ALL, nullptr, &shared)))
+         return false;
+      const bool moved = DuplicateHandle(GetCurrentProcess(), shared, parent, &result, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+      given = uintptr_t(result);
+      return moved;
+   };
+   const auto create_texture = [&](uint32_t index, ComPtr<ID3D12Resource>& texture) {
+      constexpr D3D12_HEAP_PROPERTIES HEAP = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+      D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = message.width, .Height = message.height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT(message.format), .SampleDesc = {.Count = 1}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+      if (index == DEPTH)
+      {
+         desc.Width = message.input_width;
+         desc.Height = message.input_height;
+         desc.Format = DXGI_FORMAT(message.depth_format);
+      }
+      else if (index == MOTION_VECTORS)
+      {
+         desc.Width = message.motion_vectors_width;
+         desc.Height = message.motion_vectors_height;
+         desc.Format = DXGI_FORMAT(message.motion_vectors_format);
+      }
+      else if (index == UI)
+         desc.Format = DXGI_FORMAT(message.ui_format);
+      const HRESULT result = gpu.device->CreateCommittedResource(&HEAP, D3D12_HEAP_FLAG_SHARED, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&texture));
+      if (FAILED(result))
+         Log::Error("D3D12 refused a shared {}x{} texture (format {}, 0x{:08X})", desc.Width, desc.Height, int(desc.Format), uint32_t(result));
+      return SUCCEEDED(result);
+   };
+   for (uint32_t slot = 0; slot < SLOTS; slot++)
+      for (uint32_t i = 0; i < TEXTURE_COUNT; i++)
+         if (IsUsed(message, i) && (!create_texture(i, textures[slot][i]) || !give(textures[slot][i].Get(), message.textures[slot][i])))
+            return false;
+   return SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence_in))) && give(fence_in.Get(), message.fence_in) &&
+      SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence_out))) && give(fence_out.Get(), message.fence_out);
 }
 
 // The oldest frame after `last`. One the game is still writing is newer than all that are ready.
@@ -307,14 +353,14 @@ int Generate(HANDLE parent, Message& message)
       const Handle handle = duplicate(value);
       return handle.IsValid() && SUCCEEDED(gpu.device->OpenSharedHandle(handle.Get(), IID_PPV_ARGS(&target)));
    };
-   const uint32_t used_textures = GENERATED + message.generated_frames;
    SlotTextures textures[SLOTS];
    ComPtr<ID3D12Fence> fence_in, fence_out;
    const Handle frames = duplicate(message.frames);
-   bool opened = frames.IsValid() && open(message.fence_in, fence_in) && open(message.fence_out, fence_out);
-   for (uint32_t slot = 0; slot < SLOTS; slot++)
-      for (uint32_t i = 0; i < used_textures; i++)
-         opened = opened && open(message.textures[slot][i], textures[slot][i]);
+   const bool creates = message.fence_in == 0;
+   bool opened = frames.IsValid() && (creates || (open(message.fence_in, fence_in) && open(message.fence_out, fence_out)));
+   for (uint32_t slot = 0; slot < SLOTS && !creates; slot++)
+      for (uint32_t i = 0; i < TEXTURE_COUNT; i++)
+         opened = opened && (!IsUsed(message, i) || open(message.textures[slot][i], textures[slot][i]));
    if (!opened)
       return fail("The shared textures didn't open");
 
@@ -322,6 +368,8 @@ int Generate(HANDLE parent, Message& message)
    Dlss dlss;
    if (!(is_dlss ? dlss.Create(gpu, message) : fsr.Create(gpu, message)))
       return fail("Frame generation didn't start");
+   if (creates && !CreateShared(gpu, parent, message, textures, fence_in, fence_out))
+      return fail("The shared textures weren't made");
    Log::Info("Ready: {}, {}x{}, format {}, {}, {} generated per rendered frame (up to {})", message.version_name, message.width, message.height, message.format, message.hdr ? "HDR" : "SDR", message.generated_frames, message.max_generated);
    message.state.store(HelperState::Ready, std::memory_order_release);
 
@@ -336,19 +384,20 @@ int Generate(HANDLE parent, Message& message)
       const FrameMessage frame = *next;
       last = frame.n;
       const SlotTextures& slot = textures[frame.n % SLOTS];
-      D3D12_RESOURCE_BARRIER barriers[TEXTURE_COUNT];
-      for (uint32_t i = 0; i < used_textures; i++)
-         barriers[i] = {.Transition = {slot[i].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, i < GENERATED ? READ_STATE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS}};
+      std::vector<D3D12_RESOURCE_BARRIER> barriers;
+      for (uint32_t i = 0; i < TEXTURE_COUNT; i++)
+         if (IsUsed(message, i))
+            barriers.push_back({.Transition = {slot[i].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, i < GENERATED || i == UI ? READ_STATE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS}});
       ID3D12GraphicsCommandList* const list = gpu.Open();
       bool generated = list != nullptr;
       if (generated)
       {
          gpu.queue->Wait(fence_in.Get(), frame.n);
-         list->ResourceBarrier(used_textures, barriers);
+         list->ResourceBarrier(UINT(barriers.size()), barriers.data());
          generated = is_dlss ? dlss.Generate(gpu, message, frame, slot) : fsr.Generate(gpu, message, frame, slot);
-         for (D3D12_RESOURCE_BARRIER& barrier : std::span(barriers, used_textures))
+         for (D3D12_RESOURCE_BARRIER& barrier : barriers)
             std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-         list->ResourceBarrier(used_textures, barriers);
+         list->ResourceBarrier(UINT(barriers.size()), barriers.data());
          generated = gpu.Execute() && generated;
       }
       gpu.queue->Signal(fence_out.Get(), generated ? frame.n : UINT64_MAX);

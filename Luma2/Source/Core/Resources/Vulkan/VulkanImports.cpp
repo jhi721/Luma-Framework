@@ -46,10 +46,27 @@ void ChangeOwner(const Hooks::Vulkan::DeviceFunctions& functions, VkCommandBuffe
 }
 } // namespace
 
+std::expected<LUID, std::string> FindAdapter(const Hooks::Vulkan::InstanceDispatch& instance, VkPhysicalDevice physical_device)
+{
+   const auto get_properties = Find<PFN_vkGetPhysicalDeviceProperties2>(instance, "vkGetPhysicalDeviceProperties2");
+   if (instance.api_version < VK_API_VERSION_1_1 || !get_properties)
+      return std::unexpected("the instance is older than Vulkan 1.1");
+   VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+   VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id};
+   get_properties(physical_device, &properties);
+   if (!id.deviceLUIDValid)
+      return std::unexpected("the device is no adapter of D3D's");
+   LUID adapter;
+   std::memcpy(&adapter, id.deviceLUID, sizeof(adapter));
+   return adapter;
+}
+
 std::expected<LUID, std::string> GetAdapter(const Hooks::Vulkan::InstanceDispatch& instance, const Hooks::Vulkan::DeviceDispatch& dispatch)
 {
-   if (instance.api_version < VK_API_VERSION_1_1)
-      return std::unexpected("the instance is older than Vulkan 1.1");
+   // First: an instance that is too old is also why the device has no extensions
+   std::expected<LUID, std::string> adapter = FindAdapter(instance, dispatch.physical_device);
+   if (!adapter)
+      return adapter;
    for (const char* const extension : DEVICE_EXTENSIONS)
    {
       if (!std::ranges::contains(dispatch.creation.extensions, extension))
@@ -57,9 +74,8 @@ std::expected<LUID, std::string> GetAdapter(const Hooks::Vulkan::InstanceDispatc
    }
    if (!dispatch.creation.Has(Hooks::Vulkan::UpscalerFeature::TimelineSemaphore))
       return std::unexpected("the device was made without timelineSemaphore");
-   const auto get_properties = Find<PFN_vkGetPhysicalDeviceProperties2>(instance, "vkGetPhysicalDeviceProperties2");
    const auto get_semaphore_properties = Find<PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(instance, "vkGetPhysicalDeviceExternalSemaphoreProperties");
-   if (!get_properties || !get_semaphore_properties)
+   if (!get_semaphore_properties)
       return std::unexpected("the device can't be asked what it shares");
 
    const VkSemaphoreTypeCreateInfo type = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
@@ -69,14 +85,6 @@ std::expected<LUID, std::string> GetAdapter(const Hooks::Vulkan::InstanceDispatc
    get_semaphore_properties(dispatch.physical_device, &semaphore, &shared);
    if (!(shared.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT))
       return std::unexpected("the device can't import D3D's fences");
-
-   VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
-   VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id};
-   get_properties(dispatch.physical_device, &properties);
-   if (!id.deviceLUIDValid)
-      return std::unexpected("the device is no adapter of D3D's");
-   LUID adapter;
-   std::memcpy(&adapter, id.deviceLUID, sizeof(adapter));
    return adapter;
 }
 
@@ -147,20 +155,34 @@ std::expected<Semaphore, AllocationError> ImportFence(const std::shared_ptr<Owne
 {
    if (!handle.IsValid())
       return std::unexpected(AllocationError{"the other process", VK_ERROR_INVALID_EXTERNAL_HANDLE});
+   std::expected<Semaphore, AllocationError> semaphore = CreateTimeline(owner);
+   if (!semaphore)
+      return semaphore;
+   Hooks::Scope::Guard scope;
+   const VkImportSemaphoreWin32HandleInfoKHR import = {.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR,
+      .semaphore = semaphore->handle,
+      .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT, // D3D11's too
+      .handle = handle.Get()};
+   if (const VkResult result = owner->functions.ImportSemaphoreWin32HandleKHR(owner->device, &import); result != VK_SUCCESS)
+      return std::unexpected(AllocationError{"vkImportSemaphoreWin32HandleKHR", result});
+   return semaphore;
+}
+
+std::expected<Semaphore, AllocationError> CreateTimeline(const std::shared_ptr<Owner>& owner)
+{
    Hooks::Scope::Guard scope;
    const VkSemaphoreTypeCreateInfo type = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
    const VkSemaphoreCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type};
    VkSemaphore semaphore = VK_NULL_HANDLE;
    if (const VkResult result = owner->functions.CreateSemaphore(owner->device, &info, nullptr, &semaphore); result != VK_SUCCESS)
       return std::unexpected(AllocationError{"vkCreateSemaphore", result});
-   Owned owned(owner, &Hooks::Vulkan::DeviceFunctions::DestroySemaphore, semaphore);
-   const VkImportSemaphoreWin32HandleInfoKHR import = {.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR,
-      .semaphore = semaphore,
-      .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT, // D3D11's too
-      .handle = handle.Get()};
-   if (const VkResult result = owner->functions.ImportSemaphoreWin32HandleKHR(owner->device, &import); result != VK_SUCCESS)
-      return std::unexpected(AllocationError{"vkImportSemaphoreWin32HandleKHR", result});
-   return Semaphore{semaphore, std::move(owned)};
+   return Semaphore{semaphore, Owned(owner, &Hooks::Vulkan::DeviceFunctions::DestroySemaphore, semaphore)};
+}
+
+Handle TakeHandle(uint64_t& value)
+{
+   const uint64_t taken = std::exchange(value, 0);
+   return taken ? Handle(reinterpret_cast<HANDLE>(uintptr_t(taken))) : Handle();
 }
 
 void BeginImages(const Hooks::Vulkan::DeviceFunctions& functions, VkCommandBuffer commands, std::span<const VkImage> images)

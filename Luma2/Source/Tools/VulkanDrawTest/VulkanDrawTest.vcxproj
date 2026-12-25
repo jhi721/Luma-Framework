@@ -18,8 +18,10 @@
     <UseLumaFSR>false</UseLumaFSR>
     <UseLumaFSR4>true</UseLumaFSR4>
     <UseLumaXeSS>false</UseLumaXeSS>
+    <UseLumaXeSSFG>true</UseLumaXeSSFG>
     <UseLumaStreamline>true</UseLumaStreamline>
     <UseLumaFSRFG>true</UseLumaFSRFG>
+    <UseLumaFGBridge>true</UseLumaFGBridge>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Label="Configuration">
@@ -53,6 +55,7 @@
     <ClInclude Include="PassesCases.hpp" />
     <ClInclude Include="Splits.hpp" />
     <ClInclude Include="Steps.hpp" />
+    <ClInclude Include="TracedFrame.hpp" />
     <ClInclude Include="Tracking.hpp" />
     <ClInclude Include="Variants.hpp" />
   </ItemGroup>

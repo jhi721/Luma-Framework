@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -43,6 +44,13 @@ bool IsRefused(Session& session);
 std::string GetStatus(Session& session);
 // Before the game presents: waits for the helper's reply to the last draw, up to a limit that ends the helper
 void Finish(Session& session);
+// Before the draws of a provider: true once the helper can draw that with it, false while it prepares it, or why it can't. Never waits for that.
+std::expected<bool, Refusal> Prepare(Session& session, const Hooks::Vulkan::DeviceDispatch& dispatch, Type type, const SettingsData& settings, const DrawParams& params,
+   std::span<const Resources::Database::Vulkan::Image, INPUT_BINDINGS<int>.size()> images);
+// For its last Prepare
+bool IsPrepared(Session& session, Type type);
+// The helper is at it
+bool IsPreparing(Session& session, Type type);
 // While no provider of the helper is selected
 void ReleaseTextures(Session& session);
 // While the device lives, after its command buffers are forgotten

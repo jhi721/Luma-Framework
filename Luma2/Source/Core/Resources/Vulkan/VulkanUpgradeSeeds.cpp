@@ -157,13 +157,17 @@ std::string_view GetVerb(Kind kind)
    }
 }
 
-void Learn(DeviceState& state, Kind kind, uint32_t shader_hash, uint32_t slot, const Image& image)
+// Whether that was news
+bool Learn(DeviceState& state, Kind kind, uint32_t shader_hash, uint32_t slot, const Image& image)
 {
    // In place already, or the swapchain's, which has a rule of its own
    if (image.HasOtherFormat() || image.swapchain)
-      return;
+      return false;
    if (!CanUpgrade(image.format.game))
-      return LogOnce(state, std::format("0x{:08X} {} a {}x{} image of VkFormat {}, which isn't one Luma upgrades", shader_hash, GetVerb(kind), image.game_extent.width, image.game_extent.height, uint32_t(image.format.game)));
+   {
+      LogOnce(state, std::format("0x{:08X} {} a {}x{} image of VkFormat {}, which isn't one Luma upgrades", shader_hash, GetVerb(kind), image.game_extent.width, image.game_extent.height, uint32_t(image.format.game)));
+      return false;
+   }
    const Output output = {
       .kind = kind,
       .shader_hash = shader_hash,
@@ -178,12 +182,13 @@ void Learn(DeviceState& state, Kind kind, uint32_t shader_hash, uint32_t slot, c
          return same && AreAlike(known.made, output.made) && AreSame(known.made.size, output.made.size);
       };
       if (outputs.size() >= MAX_OUTPUTS || std::ranges::any_of(outputs, is_known))
-         return;
+         return false;
       outputs.push_back(output);
    }
    Log::Info("Upgrades: {} {} a {}x{} image of VkFormat {}. It and those made like it are upgraded when the game makes them again, at the latest with its next start",
       kind == Kind::Copy ? std::string("the game") : std::format("0x{:08X}", shader_hash), GetVerb(kind), output.made.size.width, output.made.size.height, uint32_t(output.made.format));
    System::Jobs::Queue("Saving shader outputs", Save, [] { return System::Jobs::Outcome(); }, System::Jobs::Priority::Low);
+   return true;
 }
 
 // Whether a chain could still upgrade it
@@ -193,12 +198,13 @@ bool IsCandidate(const Image& image)
 }
 
 // As the D3D chains decide it
-void LearnChained(DeviceState& state, Kind kind, uint32_t shader_hash, const Image& source, const Image& target)
+bool LearnChained(DeviceState& state, Kind kind, uint32_t shader_hash, const Image& source, const Image& target)
 {
    if (!IsCandidate(target) || !Chains::CanPropagate(Describe(source, source.format.real), Describe(target, target.format.game), GetRules().aspect_ratio_pixel_threshold))
-      return;
-   Learn(state, kind, shader_hash, 0, target);
+      return false;
+   const bool news = Learn(state, kind, shader_hash, 0, target);
    target.learned.store(true, std::memory_order_relaxed);
+   return news;
 }
 
 bool Reads(const Shaders::Database::Shader& shader, const Tracking::Vulkan::Visited& visited)
@@ -206,6 +212,13 @@ bool Reads(const Shaders::Database::Shader& shader, const Tracking::Vulkan::Visi
    using Shaders::Container::BindingType;
    const BindingType type = visited.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? BindingType::UnorderedAccess : BindingType::ShaderResource;
    return !shader.bindings.found || Shaders::Container::Declares(shader.bindings, type, visited.space, visited.slot);
+}
+
+const std::shared_ptr<Learned>& GetLearned(Recording& recording)
+{
+   if (!recording.learned)
+      recording.learned = std::make_shared<Learned>();
+   return recording.learned;
 }
 
 struct Bound
@@ -226,7 +239,7 @@ void LearnScales(const DeviceDispatch& dispatch, DeviceState& state, const Learn
       if (!image)
          continue;
       if (descriptor.storage && compute && seed && seed->scale && std::ranges::contains(seed->uav_slots, descriptor.slot))
-         LearnScale(dispatch, state, *image, {Chains::OriginKind::Seed, call.shader->hash});
+         call.learned->seed |= LearnScale(dispatch, state, *image, {Chains::OriginKind::Seed, call.shader->hash});
       else if (descriptor.storage && compute && !seed && MayScale(dispatch, state, *image))
          targets.push_back(image);
       sources.push_back(std::move(image));
@@ -236,7 +249,7 @@ void LearnScales(const DeviceDispatch& dispatch, DeviceState& state, const Learn
       for (const std::shared_ptr<const Image>& target : targets)
       {
          if (source != target)
-            LearnScaleFromCall(dispatch, state, call.shader->hash, *source, *target);
+            call.learned->propagated |= LearnScaleFromCall(dispatch, state, call.shader->hash, *source, *target);
       }
    }
 }
@@ -268,15 +281,15 @@ void LearnFromCall(const DeviceDispatch& dispatch, DeviceState& state, const Lea
    if (seed)
    {
       for (const auto& [slot, image] : written)
-         Learn(state, Kind::Storage, call.shader->hash, slot, *image);
+         call.learned->seed |= Learn(state, Kind::Storage, call.shader->hash, slot, *image);
       return;
    }
    for (const std::shared_ptr<const Image>& source : sources)
    {
       for (const auto& [slot, image] : written)
-         LearnChained(state, Kind::Draw, call.shader->hash, *source, *image);
+         call.learned->propagated |= LearnChained(state, Kind::Draw, call.shader->hash, *source, *image);
       for (const std::shared_ptr<const Image>& image : call.targets)
-         LearnChained(state, Kind::Draw, call.shader->hash, *source, *image);
+         call.learned->propagated |= LearnChained(state, Kind::Draw, call.shader->hash, *source, *image);
    }
 }
 
@@ -304,7 +317,7 @@ uint32_t GetAttachment(const Info& info, uint32_t subpass, uint32_t slot)
 }
 
 // The bound pipeline draws in the pass the recording is in
-void LearnFromPass(DeviceState& state, const Recording& recording)
+void LearnFromPass(DeviceState& state, Recording& recording)
 {
    const std::shared_ptr<const SeedPipeline> seed = state.seed_pipelines.Find(recording.pipeline);
    // Bound ahead of its own pass
@@ -319,7 +332,7 @@ void LearnFromPass(DeviceState& state, const Recording& recording)
          attachment = recording.render_pass->extended ? GetAttachment(recording.render_pass->info2, seed->subpass, slot) : GetAttachment(recording.render_pass->info, seed->subpass, slot);
       }
       if (attachment < recording.targets.size() && recording.targets[attachment])
-         Learn(state, Kind::Target, seed->shader_hash, slot, *recording.targets[attachment]->image);
+         GetLearned(recording)->seed |= Learn(state, Kind::Target, seed->shader_hash, slot, *recording.targets[attachment]->image);
    }
 }
 } // namespace
@@ -503,7 +516,7 @@ void OnCall(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, bool
       {
          const Tracking::Vulkan::ImageView* view = slot < bound.targets.colors.size() ? bound.targets.colors[slot].view.get() : nullptr;
          if (const std::shared_ptr<const Image> image = FindImage(state, view))
-            LearnScale(dispatch, state, *image, {Chains::OriginKind::Seed, shader->hash});
+            GetLearned(*recording)->seed |= LearnScale(dispatch, state, *image, {Chains::OriginKind::Seed, shader->hash});
       }
    }
    if (seed ? seed->uav_slots.empty() : Chains::GetMode() < Chains::Mode::DirectAndIndirect)
@@ -521,10 +534,17 @@ void OnCall(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, bool
          return;
    }
    learning.descriptors = Tracking::Vulkan::GetBound(bound, compute);
+   learning.learned = GetLearned(*recording);
    if (Tracking::Vulkan::AreInMemory(learning.descriptors))
       recording->calls_in_memory.push_back(std::move(learning));
    else
       LearnFromCall(dispatch, state, learning);
+}
+
+std::shared_ptr<const Learned> TakeLearned(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
+{
+   Recording* recording = dispatch.upgrades && dispatch.upgrades->learned_usages != 0 ? FindRecording(*dispatch.upgrades, command_buffer) : nullptr;
+   return recording ? std::exchange(recording->learned, nullptr) : nullptr;
 }
 
 void OnSubmit(const DeviceDispatch& dispatch, std::span<const VkCommandBuffer> command_buffers)

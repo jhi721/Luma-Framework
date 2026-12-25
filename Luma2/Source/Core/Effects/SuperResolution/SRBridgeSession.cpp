@@ -3,12 +3,77 @@
 #include "Effects/SuperResolution/SRBridgeSession.hpp"
 
 #include <algorithm>
+#include <format>
+#include <utility>
 
 #include "Log/Log.hpp"
 #include "System/Modules.hpp"
 
 namespace Luma::Effects::SR::Bridge {
 static_assert(TYPE_COUNT == PROVIDERS);
+
+Preparations::Progress Preparations::Poll(Helper& helper, ULONGLONG now)
+{
+   if (!helper.preparing)
+      return Progress::Idle;
+   const size_t type = size_t(helper.preparing->type);
+   const std::string_view name = GetTypeName(helper.preparing->type);
+   if (helper.Receive(0))
+   {
+      ends[type] = 0;
+      Log::Info("SR bridge: Luma-Upscaler.exe {} {} in {:.1f} s", helper.message->success ? "prepared" : "couldn't prepare", name,
+         double(now + PREPARE_TIMEOUT - helper.prepare_deadline) / 1000.);
+      if (helper.message->success)
+         helper.prepared = std::exchange(helper.preparing, std::nullopt);
+      else
+      {
+         constexpr size_t MAX_REFUSED = 16; // A game that changes its sizes may never ask for some again
+         if (refused.size() == MAX_REFUSED)
+            refused.erase(refused.begin());
+         refused.push_back(*std::exchange(helper.preparing, std::nullopt));
+      }
+      return Progress::Idle;
+   }
+   if (WaitForSingleObject(helper.process.Get(), 0) == WAIT_OBJECT_0)
+   {
+      DWORD code = 0;
+      GetExitCodeProcess(helper.process.Get(), &code);
+      Log::Warning("SR bridge: Luma-Upscaler.exe ended while it prepared {} (process status {:#x})", name, code);
+      if (++ends[type] >= MAX_ENDS)
+         given_up[type] = std::format("Luma-Upscaler.exe ended {} times while it prepared {}, it's tried again at the game's next start", MAX_ENDS, name);
+   }
+   else if (now >= helper.prepare_deadline)
+   {
+      given_up[type] = std::format("Luma-Upscaler.exe took over {} minutes to prepare {}, it's tried again at the game's next start", PREPARE_TIMEOUT / 60000, name);
+      Log::Warning("SR bridge: {}", given_up[type]);
+      TerminateProcess(helper.process.Get(), ERROR_TIMEOUT);
+   }
+   else
+      return Progress::Busy;
+   helper.preparing.reset();
+   return Progress::Lost;
+}
+
+std::expected<bool, std::string> Preparations::Ask(Helper& helper, const Preparation& wanted, const DrawParams& params, ULONGLONG now)
+{
+   if (helper.prepared == wanted)
+      return true;
+   if (const std::string& reason = given_up[size_t(wanted.type)]; !reason.empty())
+      return std::unexpected(reason);
+   const SettingsData& settings = wanted.settings;
+   if (const auto found = std::ranges::find(refused, wanted); found != refused.end())
+   {
+      refused.erase(found);
+      return std::unexpected(std::format("the 64 bit helper couldn't draw {}x{} to {}x{} (see Luma-Upscaler.log)", settings.render_width, settings.render_height, settings.output_width, settings.output_height));
+   }
+   helper.prepared.reset();
+   SetFrame(*helper.message, wanted.type, settings, params);
+   std::ranges::copy(wanted.textures, helper.message->create);
+   helper.preparing = wanted;
+   helper.prepare_deadline = now + PREPARE_TIMEOUT;
+   helper.Send(Command::Prepare);
+   return false;
+}
 
 bool Attempts::CanStart()
 {

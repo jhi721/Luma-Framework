@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
+#include <utility>
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -16,7 +17,7 @@
 #include "System/Modules.hpp"
 #include "System/Paths.hpp"
 
-#include "Effects/FrameGeneration/D3D12/FGBridgeProtocol.hpp"
+#include "Effects/FrameGeneration/FGBridgeProtocol.hpp"
 #include "FrameGeneration.hpp"
 #include "ShaderCompiler.hpp"
 #include "Shaders/ShaderCompilerProtocol.hpp"
@@ -51,6 +52,23 @@ uint64_t Give(HANDLE parent, HANDLE handle)
    return uintptr_t(result);
 }
 
+// For Prepare. Its content doesn't matter, but for an exposure that isn't 0.
+ComPtr<ID3D11Texture2D> CreateInput(ID3D11Device* device, ID3D11DeviceContext* context, const TextureInfo& info)
+{
+   ComPtr<ID3D11Texture2D> texture;
+   ComPtr<ID3D11RenderTargetView> view;
+   D3D11_TEXTURE2D_DESC desc = {info.width, info.height, 1, 1, DXGI_FORMAT(info.format), {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET, 0, 0};
+   if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture)))
+   {
+      desc.BindFlags = D3D11_BIND_SHADER_RESOURCE; // A format that isn't written
+      device->CreateTexture2D(&desc, nullptr, &texture);
+   }
+   constexpr float GRAY[] = {0.5f, 0.5f, 0.5f, 0.5f};
+   if (texture && SUCCEEDED(device->CreateRenderTargetView(texture.Get(), nullptr, &view)))
+      context->ClearRenderTargetView(view.Get(), GRAY);
+   return texture;
+}
+
 struct Renderer
 {
    ComPtr<ID3D11Device5> device;
@@ -59,6 +77,7 @@ struct Renderer
    Native::Backends backends;
    ComPtr<ID3D11Texture2D> textures[TEXTURES];
    uint32_t generation = 0;
+   bool starts_over = false; // The histories have a Prepare's frames
    bool creates = false; // The textures and the fences are the helper's
 
    ~Renderer()
@@ -173,15 +192,54 @@ struct Renderer
       }
       if (!HasRequiredInputs(inputs) || FAILED(context->Wait(fence.Get(), message.input_value)))
          return false;
+      message.success = DrawWith(message, inputs, message.frame.reset != 0 || generation != message.generation || std::exchange(starts_over, false));
+      generation = message.generation;
+      Providers::ReleaseUnselected(backends, Type(message.provider), Luma::Resources::Pool::GetOptions().idle_evict_frames,
+         [](auto& provider) { ReleaseResources(provider.state); });
+      if (FAILED(context->Signal(output_fence.Get(), message.input_value + 1)))
+         return false;
+      context->Flush();
+      return true;
+   }
+
+   // Its answer waits for the GPU: a driver may compile on threads of its own, which only its commands wait for
+   bool Prepare(Message& message)
+   {
+      if (message.provider >= TYPE_COUNT)
+         return false;
+      ComPtr<ID3D11Texture2D> own[TEXTURES];
+      DrawInputs<ID3D11Resource> inputs;
+      for (size_t i = 0; i < TEXTURES; ++i)
+      {
+         if (message.create[i].width)
+            own[i] = CreateInput(device.Get(), context.Get(), message.create[i]);
+         inputs.*INPUT_BINDINGS<ID3D11Resource>[i].field = own[i].Get();
+      }
+      starts_over = true;
+      // With and without a history: they can take other shaders
+      if (!HasRequiredInputs(inputs) || !DrawWith(message, inputs, true) || !DrawWith(message, inputs, false))
+         return false;
+      ComPtr<ID3D11Query> query;
+      constexpr D3D11_QUERY_DESC EVENT = {D3D11_QUERY_EVENT, 0};
+      if (FAILED(device->CreateQuery(&EVENT, &query)))
+         return false;
+      context->End(query.Get());
+      HRESULT result = S_FALSE;
+      while ((result = context->GetData(query.Get(), nullptr, 0, 0)) == S_FALSE)
+         Sleep(1);
+      return result == S_OK;
+   }
+
+   bool DrawWith(Message& message, const DrawInputs<ID3D11Resource>& inputs, bool reset)
+   {
       const auto& s = message.settings;
       const SettingsData settings = {s.output_width, s.output_height, s.render_width, s.render_height, s.dynamic != 0,
          s.hdr != 0, s.inverted != 0, s.jittered != 0, s.auto_exposure != 0, s.preset,
          s.firefly != 0, ::FidelityFX::Fsr4Model(s.model)};
       const auto& f = message.frame;
       const DrawParams params = {f.width, f.height, f.jitter_x, f.jitter_y, {f.scale_x, f.scale_y}, f.fov, f.near_plane, f.far_plane, f.exposure,
-         f.delta, message.frame_index, f.reset != 0 || generation != message.generation, f.sharpness, f.velocity, f.debug != 0};
-      generation = message.generation;
-      message.success = Providers::Visit(backends, Type(message.provider), [&](auto& provider) {
+         f.delta, message.frame_index, reset, f.sharpness, f.velocity, f.debug != 0};
+      const bool drew = Providers::Visit(backends, Type(message.provider), [&](auto& provider) {
          auto& state = provider.state;
          const bool ok = UpdateSettings(state, context.Get(), settings) && Evaluate(state, context.Get(), inputs, params);
          message.phases = uint32_t(GetJitterPhases(state));
@@ -189,12 +247,7 @@ struct Renderer
          return ok;
       });
       context->ClearState();
-      Providers::ReleaseUnselected(backends, Type(message.provider), Luma::Resources::Pool::GetOptions().idle_evict_frames,
-         [](auto& provider) { ReleaseResources(provider.state); });
-      if (FAILED(context->Signal(output_fence.Get(), message.input_value + 1)))
-         return false;
-      context->Flush();
-      return true;
+      return drew;
    }
 };
 
@@ -216,6 +269,8 @@ int Run(HANDLE parent, HANDLE request, HANDLE reply, Message& message)
          return 4;
       if (message.command == Command::Create && renderer.creates)
          message.success = renderer.CreateTextures(parent, message);
+      else if (message.command == Command::Prepare)
+         message.success = renderer.Prepare(message);
       else if (message.command != Command::Draw || !renderer.DrawFrame(parent, message))
          return 4;
    }

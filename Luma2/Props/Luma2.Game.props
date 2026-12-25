@@ -153,7 +153,7 @@
     <LumaXeSSNotices Include="$(LumaXeSSRoot)LICENSE.txt;$(LumaXeSSRoot)third-party-programs.txt" Condition="'@(LumaXeSSRuntime)'!=''" />
     <LumaStreamlineRuntime Include="$(LumaStreamlineRoot)bin\x64\sl.interposer.dll;$(LumaStreamlineRoot)bin\x64\sl.common.dll;$(LumaStreamlineRoot)bin\x64\sl.dlss_g.dll;$(LumaStreamlineRoot)bin\x64\sl.reflex.dll;$(LumaStreamlineRoot)bin\x64\sl.pcl.dll;$(LumaStreamlineRoot)bin\x64\nvngx_dlssg.dll;$(LumaStreamlineRoot)bin\x64\reflex.license.txt;$(LumaStreamlineRoot)license.txt;$(LumaStreamlineRoot)3rd-party-licenses.md" Condition="'$(UseLumaStreamline)'=='true'" />
     <LumaFSRFGRuntime Include="$(LumaFSRFGRoot)LICENSE.md;$(LumaFSRFGRoot)3rdpartynotice.md" Condition="'$(UseLumaFSRFG)'=='true' or '$(UseLumaFGBridge)'=='true'" />
-    <LumaFSRFGRuntime Include="$(LumaFSRFGRoot)Kits\FidelityFX\signedbin\*_dx12.dll" Condition="('$(UseLumaFSRFG)'=='true' or '$(UseLumaFGBridge)'=='true') and '$(LumaDllName)'!='vulkan-1'" />
+    <LumaFSRFGRuntime Include="$(LumaFSRFGRoot)Kits\FidelityFX\signedbin\*_dx12.dll" Condition="('$(UseLumaFSRFG)'=='true' and '$(LumaDllName)'!='vulkan-1') or '$(UseLumaFGBridge)'=='true'" />
     <LumaFSRFGRuntime Include="$(LumaFSRFGRoot)Kits\FidelityFX\signedbin\*_vk.dll" Condition="'$(UseLumaFSRFG)'=='true' and '$(LumaDllName)'=='vulkan-1'" />
     <!-- The helper runs DLSS-G without Streamline -->
     <LumaStreamlineRuntime Include="$(Luma2ExternalDir)Streamline\bin\x64\nvngx_dlssg.dll" Condition="'$(UseLumaFGBridge)'=='true'" />

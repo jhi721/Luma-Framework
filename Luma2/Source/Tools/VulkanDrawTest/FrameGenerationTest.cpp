@@ -2,8 +2,13 @@
 // and the UI. Each step tells what frame generation must do in it; then the app presents until its stdin closes, and does it again on another device.
 // It also moves an object behind a UI, and checks the images that reach the driver (PresentLayer.cpp): between two of its own there must be one with
 // the object halfway, and nothing else may change. Then again with a jittered camera, and with another window's swapchain in each present.
-// Usage: FrameGenerationTest.exe nvidia|amd generates|idle <the module's vulkan-1.dll> [once|fsr|compute|transfer|d3d11|d3d11dlss] [the app's own device extensions]
+// Usage: FrameGenerationTest.exe nvidia|amd generates|idle <the module's vulkan-1.dll> [once|fsr|xess|xesslost|colors|measure|compute|transfer|d3d11|d3d11dlss|bridgefsr|bridgedlss|bridgestarts|bridgefails] [the app's own device extensions]
 // "once": only the first device. "fsr": the provider is FSR, which generates on each of the devices. "compute": it presents on a queue without graphics. "transfer": on one without compute either. "d3d11": the app also has a D3D11 device until its end. "d3d11dlss": and Luma's DLSS runs on it, before and after each Vulkan device ends.
+// "xess": the provider is XeSS-FG, as "fsr", whose images are DXGI's (DxgiCapture.hpp). "xesslost": and its D3D12 presents fail. "colors": only writes
+// what the display gets of the scene, for Check.py to compare a provider's swapchain with the driver's.
+// "measure": only prints the GPU's time per frame, its memory and the latency, in the size of LUMA_TEST_SIZE ("2560x1440").
+// "bridgefsr", "bridgedlss": the provider runs in the 64 bit helper, which takes seconds to start, and which the app ends and suspends. "bridgestarts": only
+// that it generates, on the first device. "bridgefails": that it doesn't, and that the app's images are shown.
 // "idle": there is no provider for the device, which must present as without Luma's. Exit code: the failures.
 
 #include <algorithm>
@@ -20,12 +25,18 @@
 #include <vector>
 
 #include <Windows.h>
+#include <Pdh.h>
+#include <PdhMsg.h>
 #include <d3d11.h>
+#include <tlhelp32.h>
 
 #include "../VulkanCaptureTest/VulkanApp.hpp"
 #include "FrameGenerationScene.hpp"
+#include "CrashReport.hpp"
+#include "DxgiCapture.hpp"
 #include "OverlayControl.hpp"
 #include "PresentLayer.hpp"
+#include "TracedFrame.hpp"
 
 namespace {
 std::atomic<int> sdk_errors = 0;
@@ -161,6 +172,7 @@ struct App
    uint32_t present_family = 0;
    VkSurfaceKHR other_surface = VK_NULL_HANDLE; // Of another window. Null: the app has one.
    std::vector<const char*> extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+   VkFormat format = VK_FORMAT_B8G8R8A8_UNORM; // Of its swapchains
    bool uses_instance_functions = false; // vkGetInstanceProcAddr's instead of the device's own
 };
 
@@ -237,7 +249,7 @@ public:
       }
       const uint32_t families[] = {app.family, app.present_family};
       wanted = {width, height};
-      VkSwapchainCreateInfoKHR info = GetSwapchainInfo(app.surface, width, height);
+      VkSwapchainCreateInfoKHR info = GetSwapchainInfo(app.surface, width, height, app.format);
       if (app.present_family != app.family)
       {
          info.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
@@ -327,7 +339,7 @@ public:
       // Where the module tags its images
       vkCmdBindPipeline(frame.commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
       vkCmdDispatch(frame.commands, 1, 1, 1);
-      constexpr VkClearColorValue COLOR = {.float32 = {0.25f, 0.5f, 0.75f, 1.f}};
+      const VkClearColorValue COLOR = {.float32 = {float(red) / 255.f, 0.5f, 0.75f, 1.f}};
       if (scene)
       {
          scene->set(VK_NULL_HANDLE, {});
@@ -377,15 +389,34 @@ public:
       if ((presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR) && replacements > 0)
       {
          replacements--;
+         if (std::exchange(acquires_again, false) && presented == VK_ERROR_OUT_OF_DATE_KHR)
+            next_acquire = AcquireAgain();
          return CreateSwapchain(wanted.width, wanted.height);
       }
       Check(presented, "vkQueuePresentKHR");
    }
 
+   uint32_t red = 64; // Of the flat color
    uint32_t replacements = 0; // Presents that may still ask for another swapchain
    ResultCounts results; // Of the app's presents
+   bool acquires_again = false; // After the next of these, into:
+   VkResult next_acquire = VK_SUCCESS;
 
 private:
+   // As a game does that looks only at this result
+   VkResult AcquireAgain()
+   {
+      constexpr VkFenceCreateInfo FENCE = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+      VkFence fence = VK_NULL_HANDLE;
+      Check(vkCreateFence(device, &FENCE, nullptr, &fence), "vkCreateFence");
+      uint32_t image = 0;
+      const VkResult result = vkAcquireNextImageKHR(device, swapchain, 1'000'000'000, VK_NULL_HANDLE, fence, &image);
+      if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
+         Check(vkWaitForFences(device, 1, &fence, VK_TRUE, 5'000'000'000), "vkWaitForFences");
+      vkDestroyFence(device, fence, nullptr);
+      return result;
+   }
+
    void PresentOther()
    {
       Frame& frame = other_frames[frame_id % 2];
@@ -498,13 +529,49 @@ struct Layer
    PresentLayerHideCompute hide_compute = nullptr;
    PresentLayerTakeResults take_results = nullptr;
    PresentLayerMakeSuboptimal make_suboptimal = nullptr;
+   PresentLayerHoldShared hold_shared = nullptr;
 };
 
 Layer layer;
 
+// The next presents, of whichever swapchain the window has: the driver's, or a provider's of DXGI
+void Capture(uint32_t count, uint32_t width)
+{
+   DxgiCapture::Capture(count, width);
+   layer.capture(count, width);
+}
+
+bool GetPresented(uint32_t index, PresentedImage* image)
+{
+   return DxgiCapture::GetPresented(index, image) || layer.get(index, image);
+}
+
+// What the display gets of the scene that doesn't move, as it is: the color space, whether it's 10 bit, and the texels
+void WriteColors(Presenter& presenter, void (*set)(VkBuffer, Scene::Jitter), const char* path)
+{
+   const SceneFrame scene = {.frame = {.object_x = Scene::FIRST_X}, .set = set};
+   for (int i = 0; i < 20; i++)
+      presenter.Present(&scene);
+   Capture(1, presenter.GetWidth());
+   PresentedImage image;
+   bool shown = false;
+   for (int i = 0; i < 20 && !shown; i++)
+   {
+      presenter.Present(&scene);
+      shown = GetPresented(0, &image);
+   }
+   Report(shown, path, shown ? "written" : "nothing was presented");
+   if (!shown)
+      return;
+   const uint32_t header[] = {uint32_t(image.color_space), image.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32, image.extent.width, image.extent.height};
+   std::ofstream file(path, std::ios::binary);
+   file.write(reinterpret_cast<const char*>(header), sizeof(header));
+   file.write(reinterpret_cast<const char*>(image.pixels), std::streamsize(image.extent.width) * image.extent.height * sizeof(uint32_t));
+}
+
 // The object moves by a known distance per frame, and what is presented from then on is what the scene is halfway between two frames, or in one. A
 // failure leaves the images next to the app.
-void CheckImages(Presenter& presenter, void (*set)(VkBuffer, Scene::Jitter), bool fsr, const std::string& when = "", bool jitters = false)
+void CheckImages(Presenter& presenter, void (*set)(VkBuffer, Scene::Jitter), bool fsr, const std::string& when = "", bool jitters = false, bool xess = false)
 {
    constexpr uint32_t STILL_FRAMES = 20, MOVING_FRAMES = 28, FIRST_KEPT = 7, KEPT = 26;
    const int failures_before = failures;
@@ -514,14 +581,14 @@ void CheckImages(Presenter& presenter, void (*set)(VkBuffer, Scene::Jitter), boo
    {
       const uint32_t moved = frame < STILL_FRAMES ? 0 : frame - STILL_FRAMES + 1;
       if (moved == FIRST_KEPT)
-         layer.capture(KEPT, presenter.GetWidth());
+         Capture(KEPT, presenter.GetWidth());
       const SceneFrame scene = {.frame = {.object_x = Scene::FIRST_X + moved * Scene::STEP, .moves = moved != 0, .jitter = get_jitter(frame)}, .set = set};
       presenter.Present(&scene);
    }
    std::vector<PresentedImage> presented(KEPT);
    for (uint32_t i = 0; i < KEPT; i++)
    {
-      if (!layer.get(i, &presented[i]))
+      if (!GetPresented(i, &presented[i]))
          return Report(false, "the images", "only " + std::to_string(i) + " were presented");
    }
 
@@ -547,10 +614,12 @@ void CheckImages(Presenter& presenter, void (*set)(VkBuffer, Scene::Jitter), boo
 
    // What the SDKs' guides make of a translucent UI, from the frame after the generated one. DLSS-G blends the presented values, which only equals
    // the app's blend in SDR. FSR finds the UI by the image without it, and leaves its pixels as they are in that frame, with the scene behind them.
+   // XeSS-FG does that too where the presented image isn't the UI's texture blended over the one without it by the presented values: in HDR10.
+   const bool from_next = fsr || (xess && presented[0].color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT);
    const auto get_translucent = [&](uint32_t x, uint32_t y, uint32_t object_x) {
       const uint32_t next_x = object_x + Scene::STEP / 2;
       const Color &shown = palette[Scene::GetColor(x, y, next_x, true)], &behind = palette[Scene::GetColor(x, y, object_x, false)], &next = palette[Scene::GetColor(x, y, next_x, false)];
-      const float through = fsr ? 0.f : 1.f - float(Scene::TRANSLUCENT[0] >> 24) / 255.f;
+      const float through = from_next ? 0.f : 1.f - float(Scene::TRANSLUCENT[0] >> 24) / 255.f;
       Color result;
       for (size_t i = 0; i < result.size(); i++)
          result[i] = shown[i] + through * (behind[i] - next[i]);
@@ -611,9 +680,13 @@ void CheckImages(Presenter& presenter, void (*set)(VkBuffer, Scene::Jitter), boo
    };
    report(app.largest < 0.003f, "the app's own images", "%.4f off", app.largest);
    report(generated == KEPT / 2 && worst_step < 0.25f && worst_place < 3.f, "one image between two of the app's", "%u of %u, the object %.1f pixels off the middle", generated, KEPT, worst_place);
-   report(object < 0.003f && stripes < 0.003f, "the object in them", "%.4f off, its stripes %.4f", object, stripes);
+   // DLSS-G itself draws the stripes' edges softer from vectors of half the size: 0.0038 through Streamline too
+   const float sharp = !fsr && Scene::GetRenderDivisor() > 1 ? 0.005f : 0.003f;
+   // XeSS-FG's first images after the object starts to move are up to 0.0058 and 0.0109 off in SDR, the same on D3D12 without Luma
+   const bool xess_sdr = xess && presented[0].color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+   report(object < (xess_sdr ? 0.007f : sharp) && stripes < (xess_sdr ? 0.013f : sharp), "the object in them", "%.4f off, its stripes %.4f", object, stripes);
    report(ui < 0.003f, "the UI in them", "%.4f off", ui);
-   report(fsr ? translucent_guide < 0.003f : translucent < std::max(0.003f, guide), "the translucent UI in them", "%.4f off, %.4f by the SDK's guide, %.4f between the two", translucent, guide, translucent_guide);
+   report(from_next ? translucent_guide < 0.003f : translucent < std::max(0.003f, guide), "the translucent UI in them", "%.4f off, %.4f by the SDK's guide, %.4f between the two", translucent, guide, translucent_guide);
    report(background.largest < 0.03f, "the background in them", "%.4f off", background.largest);
    // PQ's of 203 nits, the paper white of the run. Luma presents SDR where the surface has no HDR10.
    const float white = presented[0].color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? 0.5806f : 1.f;
@@ -629,6 +702,93 @@ void CheckImages(Presenter& presenter, void (*set)(VkBuffer, Scene::Jitter), boo
             file.put(char(std::lround(channel * 255.f)));
       }
    }
+}
+
+// What Windows counts of this process on the GPUs, as the Task Manager shows it
+class GpuCounters
+{
+public:
+   GpuCounters()
+   {
+      const std::wstring process = L"(pid_" + std::to_wstring(GetCurrentProcessId()) + L"_*)";
+      if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS || PdhAddEnglishCounterW(query, (L"\\GPU Engine" + process + L"\\Running Time").c_str(), 0, &time) != ERROR_SUCCESS ||
+         PdhAddEnglishCounterW(query, (L"\\GPU Process Memory" + process + L"\\Dedicated Usage").c_str(), 0, &memory) != ERROR_SUCCESS)
+         Fail("the GPU's performance counters", 0);
+   }
+
+   ~GpuCounters() { PdhCloseQuery(query); }
+
+   GpuCounters(const GpuCounters&) = delete;
+   GpuCounters& operator=(const GpuCounters&) = delete;
+
+   void Update() { PdhCollectQueryData(query); }
+
+   // Of all its engines, in 100 ns
+   int64_t GetTime() const { return Sum(time); }
+
+   int64_t GetMemory() const { return Sum(memory); }
+
+private:
+   static int64_t Sum(PDH_HCOUNTER counter)
+   {
+      DWORD size = 0, count = 0;
+      if (PdhGetRawCounterArrayW(counter, &size, &count, nullptr) != PDH_MORE_DATA)
+         return 0;
+      std::vector<std::byte> data(size);
+      auto* const items = reinterpret_cast<PDH_RAW_COUNTER_ITEM_W*>(data.data());
+      int64_t sum = 0;
+      if (PdhGetRawCounterArrayW(counter, &size, &count, items) == ERROR_SUCCESS)
+         for (DWORD i = 0; i < count; i++)
+            sum += items[i].RawValue.FirstValue;
+      return sum;
+   }
+
+   PDH_HQUERY query = nullptr;
+   PDH_HCOUNTER time = nullptr, memory = nullptr;
+};
+
+void Measure(Presenter& presenter, const char* what)
+{
+   constexpr uint32_t FRAMES = 600, KEPT = 40;
+   GpuCounters counters;
+   for (uint32_t i = 0; i < 120; i++)
+      presenter.Present();
+   counters.Update();
+   const int64_t gpu_time = counters.GetTime(), start = GetMicroseconds();
+   for (uint32_t i = 0; i < FRAMES; i++)
+      presenter.Present();
+   const int64_t took = GetMicroseconds() - start;
+   counters.Update();
+   printf("  %s: %.3f ms of the GPU per frame, %.1f frames per second, %lld MB of its memory\n", what, double(counters.GetTime() - gpu_time) / 10'000.0 / FRAMES, 1e6 * FRAMES / double(took), counters.GetMemory() >> 20);
+
+   // Each frame has a red of its own, which its generated ones don't have: their images are made from the one without the UI
+   std::vector<int64_t> starts;
+   Capture(KEPT, presenter.GetWidth());
+   for (uint32_t i = 0; i < 2 * KEPT; i++)
+   {
+      presenter.red = 100 + i;
+      starts.push_back(GetMicroseconds());
+      presenter.Present();
+   }
+   presenter.red = 64;
+   double latency = 0.0, in_flight = 0.0;
+   uint32_t found = 0;
+   std::vector<char> known(starts.size());
+   for (uint32_t i = 0; i < KEPT; i++)
+   {
+      PresentedImage image;
+      if (!GetPresented(i, &image))
+         break;
+      const Color color = GetTexel(image, 10, 10);
+      const long frame = std::lround(color[0] * 255.f) - 100;
+      if (frame < 0 || frame >= long(starts.size()) || std::abs(color[1] - 0.5f) > 0.01f || std::exchange(known[size_t(frame)], char(1)) != 0)
+         continue;
+      latency += double(image.returned - starts[size_t(frame)]);
+      in_flight += double(std::ranges::count_if(starts, [&](int64_t other) { return other > starts[size_t(frame)] && other < image.returned; }));
+      found++;
+   }
+   printf("  %s: a frame is shown %.2f ms after the app starts it, which has started %.2f others by then (%u frames)\n", what, latency / std::max(found, 1u) / 1000.0, in_flight / std::max(found, 1u), found);
+   Report(found > KEPT / 4, what, std::to_string(found) + " frames were found");
 }
 
 // The window with the focus: its process, class and title
@@ -704,6 +864,7 @@ void CheckFocus(HWND window, const std::string& what)
 
 int main(int argc, char** argv)
 {
+   CrashReport::Install();
    RequireGpuLock();
    if (argc < 4)
       Fail("usage: nvidia|amd generates|idle <the module's vulkan-1.dll> [device extensions]", argc);
@@ -711,7 +872,9 @@ int main(int argc, char** argv)
    const bool generates = strcmp(argv[2], "generates") == 0;
    SetEnvironmentVariableA("LUMA_TEST_FRAME_GENERATION", "1"); // The module's option
    const std::string_view mode = argc > 4 ? argv[4] : "";
-   const bool once = mode == "once", fsr = mode == "fsr", transfer = mode == "transfer", compute = transfer || mode == "compute", d3d11 = mode.starts_with("d3d11"), only_other = mode == "other";
+   const bool bridge = mode.starts_with("bridge"), bridge_starts = mode == "bridgestarts", bridge_fails = mode == "bridgefails";
+   const bool xess = mode.starts_with("xess"), xess_lost = mode == "xesslost", colors = mode == "colors", measure = mode == "measure";
+   const bool once = mode == "once" || bridge_starts || bridge_fails || xess_lost || colors || measure, fsr = mode == "fsr" || mode == "bridgefsr", transfer = mode == "transfer", compute = transfer || mode == "compute", d3d11 = mode.starts_with("d3d11"), only_other = mode == "other";
    const bool hdr = GetEnvironmentVariableA("LUMA_TEST_HDR", nullptr, 0) != 0; // The module's output mode
    if (d3d11)
       SetEnvironmentVariableA("LUMA_TEST_D3D11", "1");
@@ -720,14 +883,19 @@ int main(int argc, char** argv)
       Fail("the module's vulkan-1.dll", GetLastError());
    // What the last present did, and the toggle (off, or as at the start), with or without the module's images
    const auto get_state = reinterpret_cast<const char* (*)()>(GetProcAddress(luma, "LumaFrameGenerationState"));
+   const auto get_reason = reinterpret_cast<const char* (*)()>(GetProcAddress(luma, "LumaFrameGenerationReason"));
    const auto set = reinterpret_cast<void (*)(bool, bool)>(GetProcAddress(luma, "LumaFrameGenerationSet"));
    const auto upscales = reinterpret_cast<bool (*)()>(GetProcAddress(luma, "LumaFrameGenerationUpscales"));
+   const auto shaders_ready = reinterpret_cast<bool (*)()>(GetProcAddress(luma, "LumaShadersReady"));
    const auto run_d3d11_dlss = reinterpret_cast<const char* (*)()>(GetProcAddress(luma, "LumaD3D11Dlss"));
    const auto set_setting = reinterpret_cast<bool (*)(const char*, const char*)>(GetProcAddress(luma, "LumaSettingSet"));
+   const auto trace = reinterpret_cast<TraceFunction>(GetProcAddress(luma, "LumaTrace"));
    const auto set_scene = reinterpret_cast<void (*)(VkBuffer, Scene::Jitter)>(GetProcAddress(luma, "LumaFrameGenerationScene"));
    OverlayControl overlay;
-   if (!get_state || !set || !upscales || !run_d3d11_dlss || !set_scene || !set_setting || !overlay.Load(luma))
+   if (!get_state || !get_reason || !set || !upscales || !shaders_ready || !run_d3d11_dlss || !set_scene || !set_setting || !overlay.Load(luma))
       Fail("the module isn't this test's", 0);
+   if (const char* const error = xess || colors || measure ? DxgiCapture::Install() : nullptr)
+      Fail(error, 0);
    ID3D11Device* d3d11_device = nullptr;
    if (d3d11)
    {
@@ -737,17 +905,18 @@ int main(int argc, char** argv)
    }
 
    App app;
-   app.extensions.insert(app.extensions.end(), argv + 4 + (once || fsr || compute || d3d11 || only_other), argv + argc);
+   app.extensions.insert(app.extensions.end(), argv + 4 + (once || fsr || xess || compute || d3d11 || only_other || bridge), argv + argc);
    constexpr const wchar_t* TITLE = L"Luma Vulkan frame generation test";
    app.window = generates ? CreateAppWindow(TITLE, 640, 360, SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW) : CreateAppWindow(TITLE, 640, 360);
-   CreateInstance("Luma frame generation test", VK_API_VERSION_1_2, &OnFrameGenerationMessage, {"VK_LAYER_LUMA_present", VALIDATION_LAYER}); // What the first does is validated too
+   CreateInstance("Luma frame generation test", VK_API_VERSION_1_2, measure ? nullptr : &OnFrameGenerationMessage, measure ? std::vector{"VK_LAYER_LUMA_present"} : std::vector{"VK_LAYER_LUMA_present", VALIDATION_LAYER}); // What the first does is validated too
    const HMODULE layer_module = GetModuleHandleW(L"PresentLayer.dll");
    layer = {reinterpret_cast<PresentLayerCapture>(GetProcAddress(layer_module, "Capture")), reinterpret_cast<PresentLayerGet>(GetProcAddress(layer_module, "GetPresented")),
       reinterpret_cast<PresentLayerCountIdles>(GetProcAddress(layer_module, "CountIdles")), reinterpret_cast<PresentLayerRefusePass>(GetProcAddress(layer_module, "RefusePass")),
       reinterpret_cast<PresentLayerRefuseFramebuffer>(GetProcAddress(layer_module, "RefuseFramebuffer")),
       reinterpret_cast<PresentLayerHideCompute>(GetProcAddress(layer_module, "HideCompute")),
-      reinterpret_cast<PresentLayerTakeResults>(GetProcAddress(layer_module, "TakeResults")), reinterpret_cast<PresentLayerMakeSuboptimal>(GetProcAddress(layer_module, "MakeSuboptimal"))};
-   if (!layer.capture || !layer.get || !layer.count_idles || !layer.refuse_pass || !layer.refuse_framebuffer || !layer.hide_compute || !layer.take_results || !layer.make_suboptimal)
+      reinterpret_cast<PresentLayerTakeResults>(GetProcAddress(layer_module, "TakeResults")), reinterpret_cast<PresentLayerMakeSuboptimal>(GetProcAddress(layer_module, "MakeSuboptimal")),
+      reinterpret_cast<PresentLayerHoldShared>(GetProcAddress(layer_module, "HoldShared"))};
+   if (!layer.capture || !layer.get || !layer.count_idles || !layer.refuse_pass || !layer.refuse_framebuffer || !layer.hide_compute || !layer.take_results || !layer.make_suboptimal || !layer.hold_shared)
       Fail("PresentLayer.dll", 0);
    FindGpu(argv[1]);
    app.family = FindGraphicsFamily();
@@ -757,7 +926,8 @@ int main(int argc, char** argv)
    if (transfer)
       layer.hide_compute();
    app.surface = CreateSurface(app.window, app.present_family);
-   const bool with_other = generates && !hdr && (fsr || only_other);
+   const bool on_each_device = fsr || bridge || xess;
+   const bool with_other = generates && !hdr && ((xess && !xess_lost) || fsr || only_other || mode == "bridgedlss");
    if (with_other)
    {
       const HWND other_window = CreateAppWindow(L"Luma Vulkan frame generation test, the other window", OTHER_EXTENT.width, OTHER_EXTENT.height, SW_HIDE);
@@ -774,7 +944,9 @@ int main(int argc, char** argv)
    // The state after a few frames, or as soon as it's the wanted one: an SDK takes some to start
    const auto expect = [&](Presenter& presenter, const std::string& what, const std::string& wanted, int frames = 240) {
       std::string state;
-      for (int i = 0; i < frames && state != wanted; i++)
+      // The helper's start takes seconds, however many frames those are
+      const uint64_t start = GetTickCount64();
+      for (int i = 0; (i < frames || (bridge && GetTickCount64() - start < 20'000)) && state != wanted; i++)
       {
          presenter.Present();
          state = i < 8 ? "" : get_state(); // What it was before the step
@@ -784,8 +956,10 @@ int main(int argc, char** argv)
    };
    // DLSS has nothing to do with whether frames are generated
    const auto expect_dlss = [&](Presenter& presenter, const std::string& what) {
-      bool done = amd;
-      for (int i = 0; i < 240 && !done; i++)
+      bool done = amd || (bridge && !hdr); // Check.py turned it off then
+      const uint64_t start = GetTickCount64();
+      // In the runs with the 64 bit helper it starts that first, whatever the mode
+      for (int i = 0; (i < 240 || GetTickCount64() - start < 20'000) && !done; i++)
       {
          presenter.Present();
          done = i >= 8 && upscales();
@@ -799,16 +973,99 @@ int main(int argc, char** argv)
       const std::string_view state = get_state();
       Report(state.starts_with("no provider: ") && state.contains(reason), what, std::string(state));
    };
-   const auto expect_shown = [](Presenter& presenter, const char* what, uint32_t width) {
+   const auto expect_shown = [&](Presenter& presenter, const char* what, uint32_t width) {
       constexpr uint32_t COUNT = 4;
-      layer.capture(COUNT, width);
+      Capture(COUNT, width);
       for (uint32_t i = 0; i < 2 * COUNT; i++)
          presenter.Present();
       PresentedImage image;
-      const bool shown = layer.get(COUNT - 1, &image);
-      Report(shown && GetDifference(GetTexel(image, 10, 10), {0.25f, 0.5f, 0.75f}) < 0.003f, what, shown ? "shows the app's color" : "isn't presented");
+      const bool shown = GetPresented(COUNT - 1, &image);
+      Color color = shown ? GetTexel(image, 10, 10) : Color{};
+      const Color wanted = {0.25f, 0.5f, 0.75f};
+      // XeSS-FG makes a flat image from the one without the UI alone, whose color is another. The app's is before it then.
+      if (shown && xess && GetDifference(color, {0.502f, 0.251f, 0.125f}) < 0.003f && GetPresented(COUNT - 2, &image))
+         color = GetTexel(image, 10, 10);
+      char detail[64] = "isn't presented";
+      if (shown)
+         snprintf(detail, sizeof(detail), "shows %.3f, %.3f, %.3f", color[0], color[1], color[2]);
+      Report(shown && GetDifference(color, wanted) < 0.003f, what, detail);
    };
    const std::string on = "generating 2 frames with hudless and ui", off = "presenting 1 frames";
+   // Without generated frames for a reason of the provider's own, and the app's images are shown all the same
+   const std::string idle = "presenting 1 frames with hudless and ui";
+   const auto expect_reason = [&](Presenter& presenter, const std::string& what, std::string_view wanted) {
+      std::string reason;
+      const uint64_t start = GetTickCount64();
+      double longest_ms = 0.0;
+      while (GetTickCount64() - start < 20'000 && !reason.contains(wanted))
+      {
+         LARGE_INTEGER frequency, before, after;
+         QueryPerformanceFrequency(&frequency);
+         QueryPerformanceCounter(&before);
+         presenter.Present();
+         QueryPerformanceCounter(&after);
+         longest_ms = std::max(longest_ms, 1000.0 * double(after.QuadPart - before.QuadPart) / double(frequency.QuadPart));
+         reason = get_reason();
+      }
+      const std::string state = get_state();
+      Report(reason.contains(wanted) && state == idle, what, state + ", " + reason + ", the longest present " + std::to_string(int(longest_ms)) + " ms");
+      expect_shown(presenter, (what + ", the app's image").c_str(), presenter.GetWidth());
+   };
+   // The helper of frame generation: Luma has others for the upscalers and the shaders
+   const auto open_helper = [] {
+      using Query = LONG(NTAPI*)(HANDLE, int, void*, ULONG, ULONG*);
+      const auto query = reinterpret_cast<Query>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
+      const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+      PROCESSENTRY32W entry = {.dwSize = sizeof(entry)};
+      HANDLE found = nullptr;
+      for (BOOL more = Process32FirstW(snapshot, &entry); more && !found; more = Process32NextW(snapshot, &entry))
+      {
+         if (entry.th32ParentProcessID != GetCurrentProcessId())
+            continue;
+         const HANDLE process = OpenProcess(PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, entry.th32ProcessID);
+         struct
+         {
+            USHORT length, size;
+            const wchar_t* text;
+            wchar_t buffer[1024];
+         } line = {};
+         constexpr int COMMAND_LINE = 60; // ProcessCommandLineInformation
+         if (process && query(process, COMMAND_LINE, &line, sizeof(line), nullptr) >= 0 && std::wstring_view(line.text, line.length / 2).contains(L"\" framegen "))
+            found = process;
+         else if (process)
+            CloseHandle(process);
+      }
+      CloseHandle(snapshot);
+      return found;
+   };
+   const auto expect_helper_failures = [&](Presenter& presenter) {
+      const auto suspend = reinterpret_cast<LONG(NTAPI*)(HANDLE)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSuspendProcess"));
+      for (const bool ends : {true, false})
+      {
+         const std::string what = ends ? "a helper that ends" : "a helper that doesn't answer";
+         const HANDLE helper = open_helper();
+         Report(helper && (ends ? TerminateProcess(helper, 9) != 0 : suspend(helper) >= 0), what, helper ? "found" : "there is none");
+         if (!helper)
+            return;
+         expect_reason(presenter, what, ends ? "its helper stopped" : "its helper doesn't answer");
+         const ULONGLONG stopped = GetTickCount64();
+         const bool has_ended = WaitForSingleObject(helper, 60'000) == WAIT_OBJECT_0;
+         const ULONGLONG took = GetTickCount64() - stopped;
+         Report(has_ended && took < 5000, what + ", its process", (has_ended ? "ended after " : "is still there after ") + std::to_string(took) + " ms");
+         CloseHandle(helper);
+         set(false, true);
+         expect(presenter, what + ", turned off", off);
+         set(true, true);
+         expect(presenter, what + ", turned on again", on);
+      }
+      shaders_ready(); // Takes away the messages about the helper, which are over the images that later steps compare
+      const HWND front = CreateAppWindow(L"Luma Vulkan frame generation test, the window in front", 200, 100, SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW);
+      TakeFocus(front);
+      expect_reason(presenter, "with another window in front", "The game's window isn't in front");
+      DestroyWindow(front);
+      TakeFocus(app.window);
+      expect(presenter, "in front again", on);
+   };
    // Its presents go past the provider, whose swapchain the app keeps
    const auto expect_detached = [&](Presenter& presenter, const std::string& where) {
       overlay.set(true, 203.f);
@@ -821,7 +1078,7 @@ int main(int argc, char** argv)
          presenter.Present();
       TakeFocus(app.window); // From the overlay's
       expect(presenter, "with the detached overlay" + where, on);
-      CheckImages(presenter, set_scene, fsr, ", with the detached overlay" + where);
+      CheckImages(presenter, set_scene, fsr, ", with the detached overlay" + where, false, xess);
       CheckFocus(app.window, "with the detached overlay");
       RECT client = {};
       GetClientRect(window, &client);
@@ -857,14 +1114,89 @@ int main(int argc, char** argv)
    {
       Presenter presenter(app);
       presenter.CreateSwapchain(640, 360);
-      if (generates)
+      if (bridge_fails || bridge_starts || generates)
+         TakeFocus(app.window); // Before the first present, where FSR starts
+      const uint64_t start = GetTickCount64();
+      while (!shaders_ready() && GetTickCount64() - start < 60'000)
       {
-         TakeFocus(app.window);
+         presenter.Present();
+         Sleep(10);
+      }
+      for (int i = 0; i < 8; i++) // The message comes in a present
+         presenter.Present();
+      Report(shaders_ready(), "Luma's shaders", "ready after " + std::to_string(GetTickCount64() - start) + " ms");
+      if (colors)
+      {
+         const std::string name = std::string("colors_") + (generates ? "provider" : "driver");
+         if (generates) // The provider's swapchain stays, without images of its own
+         {
+            set(false, true);
+            expect(presenter, "the provider's swapchain, turned off", off);
+         }
+         WriteColors(presenter, set_scene, (name + ".bin").c_str());
+         app.format = VK_FORMAT_B8G8R8A8_SRGB;
+         presenter.CreateSwapchain(640, 360);
+         if (generates)
+            expect(presenter, "the provider's sRGB swapchain", off);
+         WriteColors(presenter, set_scene, (name + "_srgb.bin").c_str());
+         app.format = VK_FORMAT_B8G8R8A8_UNORM;
+      }
+      else if (measure)
+      {
+         uint32_t width = 2560, height = 1440;
+         char size[32] = "";
+         if (GetEnvironmentVariableA("LUMA_TEST_SIZE", size, sizeof(size)) != 0)
+            sscanf_s(size, "%ux%u", &width, &height);
+         presenter.CreateSwapchain(width, height);
+         if (generates)
+         {
+            expect(presenter, "generation", on);
+            Measure(presenter, "generating");
+            set(false, true);
+            expect(presenter, "turned off", off);
+         }
+         Measure(presenter, generates ? "the provider's swapchain, turned off" : "the driver's swapchain");
+      }
+      else if (xess_lost)
+      {
          expect(presenter, "generation", on);
+         // As behind another window in fullscreen: the presents go on
+         DxgiCapture::outcome = DxgiCapture::Outcome::Occluded;
+         for (int i = 0; i < 30; i++)
+            presenter.Present();
+         expect(presenter, "while nobody sees it, without generated frames", idle);
+         DxgiCapture::outcome = DxgiCapture::Outcome::Real;
+         expect(presenter, "seen again", on);
+         // The validation layer tells what goes too early, and what never goes
+         layer.hold_shared(true);
+         presenter.DestroySwapchain();
+         layer.hold_shared(false);
+         presenter.CreateSwapchain(640, 360);
+         expect(presenter, "after a swapchain whose frames the GPU wasn't done with", on);
+         DxgiCapture::LoseDevice();
+         presenter.replacements = 1;
+         const uint64_t lost = GetTickCount64();
+         expect_none(presenter, "its D3D12 device is lost", "restart the game");
+         const uint64_t took = GetTickCount64() - lost;
+         Report(presenter.replacements == 0 && took < 5000, "the app is told, and waits for nothing", std::to_string(took) + " ms");
+         expect_shown(presenter, "the app's image in the driver's swapchain", presenter.GetWidth());
+      }
+      else if (bridge_fails)
+         expect_reason(presenter, "generation that can't start", "It's off: ");
+      else if (bridge_starts)
+         expect(presenter, "generation", on);
+      else if (generates)
+      {
+         expect(presenter, "generation", on);
+         if (!trace)
+            Fail("LumaTrace", 0);
+         // The shown image and the one without the UI. Not the provider's own presents.
+         const std::string traced = CheckTracedFrame(trace, [&] { presenter.Present(); }, 2);
+         Report(traced.empty(), "a captured frame", traced.empty() ? "ends once, with both compositions" : traced);
          if (!d3d11 && !only_other) // The first run's
          {
-            CheckImages(presenter, set_scene, fsr);
-            CheckImages(presenter, set_scene, fsr, ", with a jittered camera", true);
+            CheckImages(presenter, set_scene, fsr, "", false, xess);
+            CheckImages(presenter, set_scene, fsr, ", with a jittered camera", true, xess);
             CheckFocus(app.window, "after the images");
          }
          if (with_other)
@@ -873,13 +1205,13 @@ int main(int argc, char** argv)
             presenter.CreateOther();
             presenter.CreateSwapchain(640, 360); // Luma's size is the last one's
             expect(presenter, "with another swapchain in the same presents", on);
-            CheckImages(presenter, set_scene, fsr, ", with another swapchain");
+            CheckImages(presenter, set_scene, fsr, ", with another swapchain", false, xess);
             expect_shown(presenter, "the other swapchain", OTHER_EXTENT.width);
             presenter.DestroyOther();
             presenter.CreateOther(true);
             presenter.CreateSwapchain(640, 360);
             expect(presenter, "with another window's own presents", on);
-            CheckImages(presenter, set_scene, fsr, ", with another window's own presents");
+            CheckImages(presenter, set_scene, fsr, ", with another window's own presents", false, xess);
             expect_shown(presenter, "the other window", OTHER_EXTENT.width);
             expect_detached(presenter, " of the other window");
             // NVIDIA's driver 610.88 reads a null pointer in vkDestroyDevice once DLSS-G has generated and another swapchain was made beside its own,
@@ -897,6 +1229,8 @@ int main(int argc, char** argv)
             }
             presenter.DestroyOther();
          }
+         if (bridge && !hdr)
+            expect_helper_failures(presenter);
          set(false, true);
          expect(presenter, "turned off", off);
          set(true, true);
@@ -908,11 +1242,11 @@ int main(int argc, char** argv)
          const uint32_t idles = layer.count_idles();
          presenter.CreateSwapchain(800, 450, false);
          Report(layer.count_idles() == idles, "a new swapchain", "is made without a wait for the whole device, whose queues other threads can be using");
-         if (fsr)
+         if (on_each_device)
             layer.refuse_framebuffer(); // That of the first image without the UI, which the image's next present makes again
          expect(presenter, "a new swapchain in place of the old one", on);
          presenter.DestroySwapchain();
-         if (fsr)
+         if (on_each_device)
          {
             layer.refuse_pass(); // Composition's, once the provider has a swapchain
             presenter.CreateSwapchain(720, 400);
@@ -926,7 +1260,7 @@ int main(int argc, char** argv)
          expect(presenter, "a new swapchain while it's off", off);
          set(true, true);
          expect(presenter, "turned on after it", on);
-         if (fsr)
+         if (fsr || xess)
          {
             // The library's thread has frames it can't present any more then
             constexpr VkExtent2D SIZES[] = {{800, 450}, {560, 320}, {720, 400}, {640, 360}, {800, 450}, {640, 360}};
@@ -935,20 +1269,23 @@ int main(int argc, char** argv)
                const std::string name = "the window resized to " + std::to_string(SIZES[i].width);
                DriverResults driver;
                layer.take_results(&driver);
+               presenter.acquires_again = bridge || xess;
                const std::string told = presenter.Resize(SIZES[i].width, SIZES[i].height);
                layer.take_results(&driver);
                printf("  the driver's presents: %u succeed, %u suboptimal, %u out of date. Its acquires: %u, %u, %u.\n", driver.presents.succeeded, driver.presents.suboptimal, driver.presents.out_of_date,
                   driver.acquires.succeeded, driver.acquires.suboptimal, driver.acquires.out_of_date);
-               const bool tells = driver.presents.suboptimal + driver.presents.out_of_date + driver.acquires.suboptimal + driver.acquires.out_of_date != 0;
+               const bool tells = xess || driver.presents.suboptimal + driver.presents.out_of_date + driver.acquires.suboptimal + driver.acquires.out_of_date != 0;
                Report(tells ? told == "out of date" || told == "suboptimal" : told.empty(), name + ", what the app is told", told.empty() ? "nothing, it sees the window's size" : told);
+               if ((bridge || xess) && told == "out of date")
+                  Report(presenter.next_acquire == VK_ERROR_OUT_OF_DATE_KHR, name + ", its next acquire", "result " + std::to_string(presenter.next_acquire));
                expect(presenter, name, on);
                if (!hdr)
                   expect_shown(presenter, (name + ", its images").c_str(), SIZES[i].width);
                if (i == 3) // The scene has the first swapchain's size, and Check.py reads the flat color's images at the end
-                  CheckImages(presenter, set_scene, fsr, ", after the window's sizes");
+                  CheckImages(presenter, set_scene, fsr, ", after the window's sizes", false, xess);
             }
             // As a driver's that scales the images: nothing may keep it from the app
-            for (const bool generated : {true, false})
+            for (const bool generated : xess ? std::vector<bool>() : std::vector{true, false})
             {
                const std::string name = generated ? "a suboptimal present" : "a suboptimal present while it's off";
                set(generated, true);
@@ -984,7 +1321,8 @@ int main(int argc, char** argv)
          presenter.CreateSwapchain(800, 450);
          expect_none(presenter, "without a provider, another swapchain", "");
       }
-      expect_dlss(presenter, "the first device");
+      if (!colors && !measure)
+         expect_dlss(presenter, "the first device");
       expect_d3d11_dlss("with the first device");
       wait_until_closed(presenter);
    }
@@ -998,7 +1336,7 @@ int main(int argc, char** argv)
       presenter.CreateSwapchain(640, 360);
       if (app.uses_instance_functions)
          presenter.SetHdrMetadata();
-      if (generates && fsr)
+      if (generates && on_each_device)
       {
          TakeFocus(app.window);
          expect(presenter, what, on);

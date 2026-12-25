@@ -1,12 +1,12 @@
 #pragma once
 
 #include <Windows.h>
-#include <wrl/wrappers/corewrappers.h>
 
 #include "Effects/SuperResolution/SRBridgeProtocol.hpp"
+#include "System/UpscalerProcess.hpp"
 
 namespace Luma::Effects::SR::Bridge {
-using Handle = Microsoft::WRL::Wrappers::HandleT<Microsoft::WRL::Wrappers::HandleTraits::HANDLETraits>;
+using System::UpscalerProcess::Handle;
 
 // A game's Luma-Upscaler.exe and the message they share. It knows nothing of the game's graphics API: the clients add their textures and fence.
 struct Process

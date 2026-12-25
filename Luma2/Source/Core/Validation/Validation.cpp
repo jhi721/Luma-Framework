@@ -43,8 +43,8 @@ const std::array SETTINGS = {
       .key = Validation::Keys::DRED.key,
       .label = "Device Removed Extended Data (DRED)",
       .tooltip = "D3D12: records what the GPU was running (DRED breadcrumbs and page faults) and logs it when the device is lost. Cheap, and "
-                 "without the debug layer, which can hide a hang that depends on timing.\nVulkan: logs the driver's report of the fault (VK_EXT_device_fault) and "
-                 "Luma's last passes.",
+                 "without the debug layer, which can hide a hang that depends on timing.\nVulkan: the same, from the device's extensions: the driver's report of the "
+                 "fault, the objects at its address, and how far the GPU got in each queue (VK_AMD_buffer_marker, which NVIDIA has too).",
       .section = Settings::Section::Validation,
       .visibility = Settings::Visibility::Development,
       .default_value = false,

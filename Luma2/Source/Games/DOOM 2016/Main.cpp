@@ -117,7 +117,7 @@ struct Luma::Game::GameDeviceData
 namespace {
 constexpr std::string_view DESCRIPTION =
    "Luma for \"DOOM\" (2016), its Vulkan renderer (DOOMx64vk.exe).\n"
-   "It adds HDR and replaces the game's TAA with DLAA, FSR 3/4 or XeSS native anti-aliasing, or Luma TAA. Frame generation is DLSS's or FSR's.\n"
+   "It adds HDR and replaces the game's TAA with DLAA, FSR 3/4 or XeSS native anti-aliasing, or Luma TAA. Frame generation is DLSS's, XeSS's or FSR's.\n"
    "Set Anti-Aliasing to TSSAA (8TX) and Resolution Scaling to 100% in the game's video settings for them. To render at a lower resolution use Luma's Render Scale.";
 constexpr std::array<std::string_view, 9> CREDITS = {
    "Main:",

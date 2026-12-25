@@ -367,10 +367,6 @@ VkSemaphore PrePresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue qu
       Resources::Scaling::ResetFrame(dispatch.device);
 
 #if DEVELOPMENT
-   // One entry stands for what ReShade's layer did below Luma
-   if (reshade_ran.exchange(false) && Trace::Capture::IsCapturing())
-      Trace::Capture::Add({.type = Trace::Capture::EventType::ThirdPartyWork, .name = std::string(Trace::Capture::PRESENT_WORK_NAME)});
-   Trace::Capture::FinishFrame();
    Trace::Stats::Vulkan::CountFrame();
    Trace::Stats::Vulkan::CountMemoryFrame();
 #endif
@@ -393,6 +389,10 @@ VkSemaphore PrePresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue qu
       waits.Follow(composed);
    }
 #if DEVELOPMENT
+   // As on DXGI, composition is a part of the frame it shows. One entry stands for what ReShade's layer did below Luma
+   if (reshade_ran.exchange(false) && Trace::Capture::IsCapturing())
+      Trace::Capture::Add({.type = Trace::Capture::EventType::ThirdPartyWork, .name = std::string(Trace::Capture::PRESENT_WORK_NAME)});
+   Trace::Capture::FinishFrame();
    Trace::DebugDraw::ResetFrame();
    if (dispatch.objects)
    {

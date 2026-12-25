@@ -36,13 +36,18 @@ inline void Write(EXCEPTION_POINTERS* exception)
    GetEnvironmentVariableA("VULKAN_SDK", sdk, MAX_PATH);
    SymInitialize(process, (std::string(".;") + sdk + "\\Bin").c_str(), TRUE);
 #ifdef _M_X64
+   constexpr DWORD MACHINE = IMAGE_FILE_MACHINE_AMD64;
    STACKFRAME64 frame = {.AddrPC = {context.Rip, 0, AddrModeFlat}, .AddrFrame = {context.Rbp, 0, AddrModeFlat}, .AddrStack = {context.Rsp, 0, AddrModeFlat}};
-   for (int i = 0; i < 48 && StackWalk64(IMAGE_FILE_MACHINE_AMD64, process, GetCurrentThread(), &frame, &context, nullptr, SymFunctionTableAccess64, SymGetModuleBase64, nullptr) && frame.AddrPC.Offset; i++)
+#else
+   constexpr DWORD MACHINE = IMAGE_FILE_MACHINE_I386;
+   STACKFRAME64 frame = {.AddrPC = {context.Eip, 0, AddrModeFlat}, .AddrFrame = {context.Ebp, 0, AddrModeFlat}, .AddrStack = {context.Esp, 0, AddrModeFlat}};
+#endif
+   for (int i = 0; i < 48 && StackWalk64(MACHINE, process, GetCurrentThread(), &frame, &context, nullptr, SymFunctionTableAccess64, SymGetModuleBase64, nullptr) && frame.AddrPC.Offset; i++)
    {
       const DWORD64 address = frame.AddrPC.Offset;
       char module[MAX_PATH] = "?";
       const DWORD64 base = SymGetModuleBase64(process, address);
-      GetModuleFileNameA(reinterpret_cast<HMODULE>(base), module, MAX_PATH);
+      GetModuleFileNameA(reinterpret_cast<HMODULE>(uintptr_t(base)), module, MAX_PATH);
       const char* const name = strrchr(module, '\\') ? strrchr(module, '\\') + 1 : module;
       alignas(SYMBOL_INFO) char buffer[sizeof(SYMBOL_INFO) + 512] = {};
       auto& symbol = *reinterpret_cast<SYMBOL_INFO*>(buffer);
@@ -54,7 +59,6 @@ inline void Write(EXCEPTION_POINTERS* exception)
       else
          printf("  %s+0x%llX\n", name, address - base);
    }
-#endif
    fflush(stdout);
 }
 

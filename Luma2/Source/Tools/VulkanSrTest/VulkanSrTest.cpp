@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <Windows.h>
@@ -26,7 +27,8 @@
 
 namespace {
 constexpr VkFormat SRGB_FORMAT = VK_FORMAT_R8G8B8A8_SRGB;
-constexpr VkFormat COLOR_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT, MOTION_FORMAT = VK_FORMAT_R16G16_SFLOAT, DEPTH_FORMAT = VK_FORMAT_D32_SFLOAT_S8_UINT;
+constexpr VkFormat COLOR_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT, MOTION_FORMAT = VK_FORMAT_R16G16_SFLOAT, DEPTH_FORMAT = VK_FORMAT_D32_SFLOAT_S8_UINT, PLAIN_DEPTH_FORMAT = VK_FORMAT_D32_SFLOAT;
+constexpr float GUARD = 0.25f; // In the other mips and layers of a nested image
 constexpr uint32_t FRAMES_IN_FLIGHT = 2;
 constexpr int PRESENT_EVERY = 8; // The display's rate would be most of the test's time
 constexpr float SRGB_BRIGHTNESS = 1.f / 16.f; // The scene fits
@@ -64,12 +66,28 @@ struct Image
 {
    VkImage image = VK_NULL_HANDLE;
    VkImageView view = VK_NULL_HANDLE;
+   uint32_t level = 0; // The view's mip, and its layer
 };
 
-// `families`: of the queues that use it, for more than one
-Image CreateImage(Size size, VkFormat format, VkImageUsageFlags usage, std::span<const uint32_t> families = {})
+// Between any two uses
+void Move(VkCommandBuffer commands, VkImage image, const VkImageSubresourceRange& range, VkImageLayout from, VkImageLayout to)
 {
-   const VkImageAspectFlags aspects = format == DEPTH_FORMAT ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+   const VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+      .oldLayout = from,
+      .newLayout = to,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = image,
+      .subresourceRange = range};
+   vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+}
+
+// `families`: of the queues that use it, for more than one. `nested`: the second mip of the second layer of one twice as large.
+Image CreateImage(Size size, VkFormat format, VkImageUsageFlags usage, std::span<const uint32_t> families = {}, bool nested = false)
+{
+   const VkImageAspectFlags aspects = format == DEPTH_FORMAT ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : (format == PLAIN_DEPTH_FORMAT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
    VkImageCreateInfo info = GetImageInfo(size.width, size.height, format, usage | VK_IMAGE_USAGE_SAMPLED_BIT);
    if (!families.empty())
    {
@@ -77,8 +95,18 @@ Image CreateImage(Size size, VkFormat format, VkImageUsageFlags usage, std::span
       info.queueFamilyIndexCount = uint32_t(families.size());
       info.pQueueFamilyIndices = families.data();
    }
+   if (nested)
+   {
+      info.extent = {size.width * 2, size.height * 2, 1};
+      info.mipLevels = info.arrayLayers = 2;
+      info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT; // For GUARD
+   }
    const VkImage image = CreateBoundImage(info);
-   return {.image = image, .view = CreateView(image, format, aspects)};
+   if (!nested)
+      return {.image = image, .view = CreateView(image, format, aspects)};
+   const VkImageViewCreateInfo view = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format, .subresourceRange = {aspects, 1, 1, 1, 1}};
+   return {.image = image, .view = CREATE(ImageView, view), .level = 1};
 }
 
 // Which shaders can write as UNORM, and the game draws to as sRGB
@@ -94,7 +122,7 @@ Image CreateSrgbTarget(Size size)
    return {.image = image, .view = CREATE(ImageView, view)};
 }
 
-VkRenderPass CreateRenderPass(const std::vector<VkFormat>& formats, bool depth)
+VkRenderPass CreateRenderPass(const std::vector<VkFormat>& formats, VkFormat depth = VK_FORMAT_UNDEFINED)
 {
    std::vector<VkAttachmentDescription> attachments;
    std::vector<VkAttachmentReference> references;
@@ -110,7 +138,7 @@ VkRenderPass CreateRenderPass(const std::vector<VkFormat>& formats, bool depth)
    }
    const VkAttachmentReference depth_reference = {uint32_t(attachments.size()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
    if (depth)
-      attachments.push_back({.format = DEPTH_FORMAT,
+      attachments.push_back({.format = depth,
          .samples = VK_SAMPLE_COUNT_1_BIT,
          .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -147,10 +175,62 @@ VkPipeline CreatePipeline(VkPipelineLayout layout, VkRenderPass pass, uint32_t c
    return state.Create();
 }
 
+// After the copies to a buffer
+void MakeVisibleToHost(VkCommandBuffer commands)
+{
+   const VkMemoryBarrier host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+   vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+}
+
 void ReadBack(VkCommandBuffer commands, const Image& image, Size size, const Buffer& buffer)
 {
-   Transition(commands, image.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-   CopyToBuffer(commands, image.image, size.width, size.height, buffer);
+   Move(commands, image.image, {VK_IMAGE_ASPECT_COLOR_BIT, image.level, 1, image.level, 1}, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+   const VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, image.level, image.level, 1}, .imageExtent = {size.width, size.height, 1}};
+   vkCmdCopyImageToBuffer(commands, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer.buffer, 1, &copy);
+   MakeVisibleToHost(commands);
+}
+
+// Of a nested image, which nothing uses: the first layer's mips and the second one's first
+constexpr VkImageSubresourceLayers UNUSED[] = {{0, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}};
+
+// All of a nested image, before its first use
+void FillGuards(VkCommandBuffer commands, const Image& image, bool is_depth)
+{
+   const VkImageSubresourceRange range = {VkImageAspectFlags(is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 2, 0, 2};
+   Move(commands, image.image, range, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+   constexpr VkClearColorValue COLOR = {.float32 = {GUARD, GUARD, GUARD, GUARD}};
+   constexpr VkClearDepthStencilValue DEPTH = {GUARD, 1};
+   if (is_depth)
+      vkCmdClearDepthStencilImage(commands, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &DEPTH, 1, &range);
+   else
+      vkCmdClearColorImage(commands, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &COLOR, 1, &range);
+   Move(commands, image.image, range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+// `size`: of the used part. The bytes written to the buffer.
+VkDeviceSize ReadGuards(VkCommandBuffer commands, const Image& image, Size size, VkDeviceSize texel, bool is_depth, const Buffer& buffer)
+{
+   VkDeviceSize offset = 0;
+   for (VkImageSubresourceLayers part : UNUSED)
+   {
+      const VkImageAspectFlags aspects = is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+      // From where it was left: the validation layer says when it's elsewhere
+      Move(commands, image.image, {aspects, part.mipLevel, 1, part.baseArrayLayer, 1}, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+      part.aspectMask = is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+      const VkExtent3D extent = {size.width * 2 >> part.mipLevel, size.height * 2 >> part.mipLevel, 1};
+      const VkBufferImageCopy copy = {.bufferOffset = offset, .imageSubresource = part, .imageExtent = extent};
+      vkCmdCopyImageToBuffer(commands, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer.buffer, 1, &copy);
+      offset += extent.width * extent.height * texel;
+   }
+   MakeVisibleToHost(commands);
+   return offset;
+}
+
+size_t CountChangedGuards(const Buffer& buffer, VkDeviceSize bytes, bool is_depth)
+{
+   if (is_depth)
+      return size_t(std::ranges::count_if(std::span(reinterpret_cast<const float*>(buffer.data), bytes / sizeof(float)), [](float value) { return value != GUARD; }));
+   return size_t(std::ranges::count_if(std::span(reinterpret_cast<const uint16_t*>(buffer.data), bytes / sizeof(uint16_t)), [half = XMConvertFloatToHalf(GUARD)](uint16_t value) { return value != half; }));
 }
 
 // The sRGB image that was read back, as the others are
@@ -222,12 +302,21 @@ double GetDifference(const std::vector<float>& first, const std::vector<float>& 
    return difference / sum;
 }
 
+enum class Kind
+{
+   Usual,
+   PlainDepth, // Without a stencil
+   Nested, // All of them are parts of larger ones
+};
+
 // The game's images at a render and an output size
 struct Targets
 {
    Size render, output;
    Size whole; // Of the image the output is in
    Image color, motion, depth, resolved, reference;
+   VkRenderPass scene_pass = VK_NULL_HANDLE;
+   VkPipeline scene_pipeline = VK_NULL_HANDLE;
    VkRenderPass pass = VK_NULL_HANDLE; // Of the TAA, null when it's a dispatch
    VkPipeline taa_pipeline = VK_NULL_HANDLE, marker_pipeline = VK_NULL_HANDLE;
    VkFramebuffer scene = VK_NULL_HANDLE, taa = VK_NULL_HANDLE, truth = VK_NULL_HANDLE;
@@ -263,10 +352,13 @@ int main(int argc, char** argv)
    const auto get_errors = reinterpret_cast<const char* (*)(const char*)>(GetProcAddress(luma, "LumaSrTestErrors"));
    const auto get_provider = reinterpret_cast<const char* (*)()>(GetProcAddress(luma, "LumaSrTestProvider"));
    const auto get_status = reinterpret_cast<const char* (*)()>(GetProcAddress(luma, "LumaSrTestStatus"));
-   if (!is_ready || !set_step || !set_frame || !get_errors || !get_provider || !get_status)
+   const auto is_preparing = reinterpret_cast<bool (*)()>(GetProcAddress(luma, "LumaSrTestPreparing"));
+   if (!is_ready || !set_step || !set_frame || !get_errors || !get_provider || !get_status || !is_preparing)
       Fail("the module isn't this test's", 0);
 
    CreateInstance("Luma SR test", VK_API_VERSION_1_0, validate ? &OnSrMessage : nullptr);
+   if (HasVariable("LUMA_TEST_NO_SEPARATE_LAYOUTS"))
+      reinterpret_cast<void (*)(VkInstance)>(GetProcAddress(luma, "LumaSrTestHideSeparateLayouts"))(instance);
    FindGpu(argv[1]);
    const uint32_t family = FindGraphicsFamily();
    WindowSwapchain swapchain = {.window = CreateAppWindow(L"Luma Vulkan SR test", 160, 90)};
@@ -309,29 +401,32 @@ int main(int argc, char** argv)
    constexpr VkQueryPoolCreateInfo QUERY_INFO = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 1};
    const VkQueryPool queries = CREATE(QueryPool, QUERY_INFO);
 
-   const VkRenderPass scene_pass = CreateRenderPass({COLOR_FORMAT, MOTION_FORMAT}, true), output_pass = CreateRenderPass({COLOR_FORMAT}, false), srgb_pass = CreateRenderPass({SRGB_FORMAT}, false);
-   const VkPipeline scene_pipeline = CreatePipeline(layout, scene_pass, 2, true, "ScenePS"), reference_pipeline = CreatePipeline(layout, output_pass, 1, false, "ReferencePS"),
+   const VkRenderPass scene_pass = CreateRenderPass({COLOR_FORMAT, MOTION_FORMAT}, DEPTH_FORMAT), plain_scene_pass = CreateRenderPass({COLOR_FORMAT, MOTION_FORMAT}, PLAIN_DEPTH_FORMAT),
+                      output_pass = CreateRenderPass({COLOR_FORMAT}), srgb_pass = CreateRenderPass({SRGB_FORMAT});
+   const VkPipeline scene_pipeline = CreatePipeline(layout, scene_pass, 2, true, "ScenePS"), plain_scene_pipeline = CreatePipeline(layout, plain_scene_pass, 2, true, "ScenePS"), reference_pipeline = CreatePipeline(layout, output_pass, 1, false, "ReferencePS"),
                     taa_pipeline = CreatePipeline(layout, output_pass, 1, false, "TaaPS"), marker_pipeline = CreatePipeline(layout, output_pass, 1, false, "MarkerPS"),
                     srgb_taa_pipeline = CreatePipeline(layout, srgb_pass, 1, false, "TaaPS"), srgb_marker_pipeline = CreatePipeline(layout, srgb_pass, 1, false, "MarkerPS"),
                     compute_taa_pipeline = CreateComputePipeline(layout, LoadShader("TaaCS"), "TaaCS"), compute_marker_pipeline = CreateComputePipeline(layout, LoadShader("MarkerCS"), "MarkerCS");
 
    // Whose TAA is a pass to a view of `format`, or a dispatch without one
-   const auto create_targets = [&](Size render, Size output, VkImageUsageFlags usage, Size whole, VkFormat format = COLOR_FORMAT) {
+   const auto create_targets = [&](Size render, Size output, VkImageUsageFlags usage, Size whole, VkFormat format = COLOR_FORMAT, Kind kind = Kind::Usual) {
       constexpr VkImageUsageFlags TARGET = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-      const bool dispatches = format == VK_FORMAT_UNDEFINED, is_srgb = format == SRGB_FORMAT;
+      const bool dispatches = format == VK_FORMAT_UNDEFINED, is_srgb = format == SRGB_FORMAT, plain = kind == Kind::PlainDepth, nested = kind == Kind::Nested;
       const std::span<const uint32_t> users = dispatches ? std::span<const uint32_t>(families) : std::span<const uint32_t>();
       Targets targets = {.render = render,
          .output = output,
          .whole = whole,
-         .color = CreateImage(render, COLOR_FORMAT, TARGET, users),
-         .motion = CreateImage(render, MOTION_FORMAT, TARGET, users),
-         .depth = CreateImage(render, DEPTH_FORMAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, users),
-         .resolved = is_srgb ? CreateSrgbTarget(whole) : CreateImage(whole, COLOR_FORMAT, (dispatches ? 0 : TARGET) | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | usage, users),
+         .color = CreateImage(render, COLOR_FORMAT, TARGET, users, nested),
+         .motion = CreateImage(render, MOTION_FORMAT, TARGET, users, nested),
+         .depth = CreateImage(render, plain ? PLAIN_DEPTH_FORMAT : DEPTH_FORMAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, users, nested),
+         .resolved = is_srgb ? CreateSrgbTarget(whole) : CreateImage(whole, COLOR_FORMAT, (dispatches ? 0 : TARGET) | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | usage, users, nested),
          .reference = CreateImage(output, COLOR_FORMAT, TARGET | VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
+         .scene_pass = plain ? plain_scene_pass : scene_pass,
+         .scene_pipeline = plain ? plain_scene_pipeline : scene_pipeline,
          .pass = dispatches ? VK_NULL_HANDLE : (is_srgb ? srgb_pass : output_pass),
          .taa_pipeline = dispatches ? compute_taa_pipeline : (is_srgb ? srgb_taa_pipeline : taa_pipeline),
          .marker_pipeline = dispatches ? compute_marker_pipeline : (is_srgb ? srgb_marker_pipeline : marker_pipeline)};
-      targets.scene = CreateFramebuffer(scene_pass, render.width, render.height, std::array{targets.color.view, targets.motion.view, targets.depth.view});
+      targets.scene = CreateFramebuffer(targets.scene_pass, render.width, render.height, std::array{targets.color.view, targets.motion.view, targets.depth.view});
       if (!dispatches)
          targets.taa = CreateFramebuffer(targets.pass, whole.width, whole.height, {&targets.resolved.view, 1});
       targets.truth = CreateFramebuffer(output_pass, output.width, output.height, {&targets.reference.view, 1});
@@ -357,7 +452,8 @@ int main(int argc, char** argv)
    const Targets stored = create_targets(SMALL, LARGE, STORAGE | VK_IMAGE_USAGE_TRANSFER_DST_BIT, LARGE), native = create_targets(MIDDLE, MIDDLE, STORAGE, MIDDLE),
                  upscaled = create_targets(SMALL, LARGE, 0, LARGE), quality = create_targets(SMALL, MIDDLE, 0, MIDDLE), dynamic = create_targets(MIDDLE, LARGE, 0, LARGE),
                  region = create_targets(SMALL, MIDDLE, 0, LARGE), srgb = create_targets(SMALL, LARGE, 0, LARGE, SRGB_FORMAT),
-                 dispatched = create_targets(SMALL, LARGE, STORAGE, LARGE, VK_FORMAT_UNDEFINED);
+                 dispatched = create_targets(SMALL, LARGE, STORAGE, LARGE, VK_FORMAT_UNDEFINED), plain = create_targets(SMALL, LARGE, 0, LARGE, COLOR_FORMAT, Kind::PlainDepth),
+                 nested = create_targets(SMALL, LARGE, STORAGE | VK_IMAGE_USAGE_TRANSFER_DST_BIT, LARGE, COLOR_FORMAT, Kind::Nested);
    const auto get_targets = [&](Step step) -> const Targets& {
       switch (step)
       {
@@ -368,6 +464,8 @@ int main(int argc, char** argv)
       case Step::Region: return region;
       case Step::Srgb: return srgb;
       case Step::Compute: return dispatched;
+      case Step::PlainDepth: return plain;
+      case Step::Nested: return nested;
       default: return upscaled;
       }
    };
@@ -378,17 +476,45 @@ int main(int argc, char** argv)
    const VkQueryPool times = measures ? CREATE(QueryPool, TIMES_INFO) : VK_NULL_HANDLE;
 
    const VkFence submitted = CreateFence(VK_FENCE_CREATE_SIGNALED_BIT);
+   const auto run_once = [&](auto&& record) {
+      WaitAndReset(submitted);
+      Begin(frames[0].commands);
+      record(frames[0].commands);
+      End(frames[0].commands);
+      Submit(queue, frames[0].commands, VK_NULL_HANDLE, VK_NULL_HANDLE, submitted);
+      Wait(submitted);
+   };
+   run_once([&](VkCommandBuffer commands) {
+      for (const Image& image : {nested.color, nested.motion, nested.resolved})
+         FillGuards(commands, image, false);
+      FillGuards(commands, nested.depth, true);
+   });
    int frame_index = 0;
    float cut = 0.f, brightness = 1.f;
+
+   struct
+   {
+      ULONGLONG time = 0;
+      const char* name = "none";
+   } slowest; // Of the frames' parts, since it was reset
+
    bool drops = false; // The next frame is recorded and never submitted
    // `last`: with the reference, read back
    const auto draw_frame = [&](const Targets& targets, bool present, bool last, bool reset, bool query) {
       PumpMessages();
       const Frame& frame = frames[frame_index % FRAMES_IN_FLIGHT];
+      ULONGLONG part_start = GetTickCount64();
+      const auto end_part = [&](const char* name) {
+         const ULONGLONG now = GetTickCount64();
+         if (const ULONGLONG time = now - std::exchange(part_start, now); time > slowest.time)
+            slowest = {time, name};
+      };
       Wait(frame.fence);
       if (!drops)
          Check(vkResetFences(device, 1, &frame.fence), "vkResetFences");
+      end_part("the wait for the GPU");
       const uint32_t index = present ? swapchain.Acquire(frame.acquired) : 0;
+      end_part("vkAcquireNextImageKHR");
       const int phase = frame_index % 32 + 1;
       const float jitter_x = Halton(phase, 2) - 0.5f, jitter_y = Halton(phase, 3) - 0.5f;
       const float time = float(frame_index % 64); // It starts again before the box leaves
@@ -423,7 +549,7 @@ int main(int argc, char** argv)
          vkCmdSetScissor(commands, 0, 1, &scissor);
          set_constants(size, jittered);
       };
-      begin_pass(scene_pass, targets.scene, scene_pipeline, targets.render, render, true);
+      begin_pass(targets.scene_pass, targets.scene, targets.scene_pipeline, targets.render, render, true);
       vkCmdDraw(commands, 3, 1, 0, 0);
       vkCmdEndRenderPass(commands);
       if (last)
@@ -496,20 +622,24 @@ int main(int argc, char** argv)
       if (present)
          ClearForPresent(commands, swapchain.images[index]);
       End(commands);
+      end_part("the recording");
       if (drops)
          return;
       const VkSemaphore rendered = present ? swapchain.rendered[index] : VK_NULL_HANDLE;
       Submit(queue, commands, acquired, rendered, frame.fence);
+      end_part("vkQueueSubmit");
       if (last)
          Wait(frame.fence);
+      end_part("the wait for the last frame");
       if (present)
          Present(queue, swapchain.handle, index, rendered);
+      end_part("vkQueuePresentKHR");
    };
 
    WatchStdin();
 
    constexpr const char* NAMES[] = {"Luma off", "no provider", "640x360 to 1280x720", "into a storage image", "images given twice", "960x540 after a resize", "native resolution", "providers switched", "a provider released", "a cut", "a dropped command buffer", "an exposure", "another exposure",
-      "a reactive mask", "a transparency mask", "sharpening", "a pre-exposure", "auto exposure", "no exposure", "a dynamic resolution", "an output in a larger target", "an sRGB target", "a dispatch on the compute queue", "a mask with mips", "refused images", "an occlusion query", "1280x720 again"};
+      "a reactive mask", "a transparency mask", "sharpening", "a pre-exposure", "auto exposure", "no exposure", "a dynamic resolution", "an output in a larger target", "an sRGB target", "a dispatch on the compute queue", "a depth without stencil", "images in mips and layers", "a mask of another format", "refused images", "an occlusion query", "1280x720 again"};
    static_assert(std::size(NAMES) == size_t(Step::Count));
    // FSR refuses the outputs that are 1280 wide, or all of its draws, and the run's provider takes over at the present after its first draw
    char refusing[16] = {};
@@ -560,8 +690,34 @@ int main(int argc, char** argv)
          TestDestroyed(helper, get_provider, [&](bool presents) { draw_frame(upscaled, presents, false, false, false); }, [&] { DestroyDevice(swapchain.handle); });
          EndApp();
       }
-      TestHelper(helper, output_readback, reference_readback, upscaled.output, get_provider, get_status, 5000., [&](bool reads) { draw_frame(upscaled, true, reads, false, false); });
+      TestHelper(helper, output_readback, reference_readback, upscaled.output, get_provider, get_status, [&](bool reads) { draw_frame(upscaled, true, reads, false, false); });
    }
+   // Luma takes the step's settings at the present after its first draw, and the helper may have to prepare the provider for them
+   ULONGLONG longest_preparing = 0;
+   std::string longest_name;
+   const auto start_step = [&](const Targets& targets, int step, int part) {
+      set_step(step, part);
+      if (!HAS_HELPER)
+         return;
+      const ULONGLONG start = GetTickCount64();
+      frame_index = 0;
+      // And a few more with it: its textures are made at its first draw
+      for (int left = 4; left > 0 && GetTickCount64() - start < 120000; left--)
+      {
+         if (is_preparing())
+            left = 4;
+         const ULONGLONG before = GetTickCount64();
+         slowest = {};
+         draw_frame(targets, true, false, false, Step(step) == Step::Query);
+         if (const ULONGLONG time = GetTickCount64() - before; time > longest_preparing)
+         {
+            longest_preparing = time;
+            longest_name = std::string(NAMES[step]) + ", " + std::to_string(slowest.time) + " ms of it for " + slowest.name;
+         }
+      }
+      frame_index = 0;
+      set_step(step, part); // Only the frames after it count
+   };
    if (provider == "FSR 4" && !HAS_HELPER && !HasVariable("LUMA_TEST_FSR4_MODEL"))
    {
       // The library calls all its models the same
@@ -583,7 +739,7 @@ int main(int argc, char** argv)
       }
       choose("FSR 4", 0);
    }
-   std::vector<float> exposed, early_exposed, early;
+   std::vector<float> exposed, masked, early_exposed, early;
    for (int i = tests_helper ? int(Step::Count) : 0; i < int(Step::Count); i++)
    {
       const Step step = Step(i);
@@ -599,9 +755,9 @@ int main(int argc, char** argv)
       brightness = step == Step::PreExposure ? 4.f : (step == Step::Srgb ? SRGB_BRIGHTNESS : 1.f);
       frame_index = 0;
       // Luma takes its settings when it presents. A cut must be right at its first frames, and what isn't upscaled needs no history.
-      const bool refuses = step == Step::Refusals || step == Step::Query || (step == Step::Mips && !HAS_HELPER && provider.starts_with("FSR"));
+      const bool refuses = step == Step::Refusals || step == Step::Query || (step == Step::Format && !HAS_HELPER && provider.starts_with("FSR"));
       // The next provider takes the mask that FSR can't. The module knows which one.
-      const bool moves_on = step == Step::Mips && refuses;
+      const bool moves_on = step == Step::Format && refuses;
       const bool own = !upscales || step == Step::Off || step == Step::None || (refuses && !moves_on);
       const int present_every = refuses || fsr_refuses || step == Step::Release ? 1 : PRESENT_EVERY;
       const int count = step == Step::Switch ? 2 * STEP_FRAMES : (step == Step::Release ? RELEASE_FRAMES + STEP_FRAMES : (step == Step::Cut ? 1 : (own ? 4 : STEP_FRAMES)));
@@ -610,7 +766,7 @@ int main(int argc, char** argv)
       {
          for (const int presents : {RELEASE_FRAMES + 8, 8})
          {
-            set_step(i, part++);
+            start_step(targets, i, part++);
             for (int j = 0; j < presents; j++)
                draw_frame(targets, true, false, false, false);
          }
@@ -622,7 +778,7 @@ int main(int argc, char** argv)
          std::vector<float> images[2];
          for (size_t from = 0; from < std::size(images); from++)
          {
-            set_step(i, 0);
+            start_step(targets, i, 0);
             cut = from == 0 ? 0.f : 0.7f;
             for (frame_index = 1; frame_index < 12;)
                draw_frame(targets, frame_index == 1 || fsr_refuses, false, false, false);
@@ -642,9 +798,14 @@ int main(int argc, char** argv)
          std::vector<float> images[2];
          for (size_t dropped = 0; dropped < std::size(images); dropped++)
          {
-            set_step(i, 0);
-            for (frame_index = 4; frame_index < 8;)
-               draw_frame(dynamic, frame_index == 4, false, false, false);
+            if (HAS_HELPER) // Which prepares it, however long that takes
+               start_step(targets, i, 0);
+            else
+            {
+               set_step(i, 0);
+               for (frame_index = 4; frame_index < 8;)
+                  draw_frame(dynamic, frame_index == 4, false, false, false);
+            }
             frame_index = 0;
             drops = dropped != 0;
             if (drops)
@@ -658,10 +819,16 @@ int main(int argc, char** argv)
          Report(difference < 0.001, name + ", the image is the same without it", std::to_string(difference * 100.) + "%");
          frame_index = 0;
       }
+      if (step != Step::Release && step != Step::Cut && step != Step::Switch)
+         start_step(targets, i, part);
       ULONGLONG longest = 0;
+      std::string longest_part;
       for (int j = 0; j < count; j++)
       {
+         if (step == Step::Switch && j == STEP_FRAMES)
+            start_step(targets, i, part + (j - 1) / 4);
          const ULONGLONG before = GetTickCount64();
+         slowest = {};
          if (j == 0 || (step == Step::Switch && j < STEP_FRAMES && j % 4 == 0))
          {
             set_step(i, part + j / 4);
@@ -671,10 +838,17 @@ int main(int argc, char** argv)
          draw_frame(targets, j % present_every == present_every - 1, is_early || j == count - 1, false, step == Step::Query);
          if (is_early)
             early = GetLeftHalf(Compress(output_readback, targets.output), targets.output);
-         longest = std::max(longest, GetTickCount64() - before);
+         if (const ULONGLONG time = GetTickCount64() - before; time > longest)
+         {
+            longest = time;
+            longest_part = "frame " + std::to_string(j) + ", " + std::to_string(slowest.time) + " ms of it for " + slowest.name;
+         }
       }
       if (step == Step::Switch)
-         printf("       %s, the longest frame %llu ms\n", name.c_str(), longest); // The providers make their pipelines
+      {
+         printf("       %s, the longest frame %llu ms (%s)\n", name.c_str(), longest, longest_part.c_str()); // The providers make their pipelines
+         Report(!HAS_HELPER || double(longest) < MAX_FRAME, name + ", no frame waits for the helper", std::to_string(longest) + " ms");
+      }
       if (step == Step::Exposure)
       {
          exposed = Compress(output_readback, targets.output);
@@ -698,6 +872,27 @@ int main(int argc, char** argv)
          const double limit = step == Step::PreExposure ? 0.01 : (is_early ? 1e-7 : 0.001);
          Report(depends ? difference > limit : difference < limit, name + (depends ? ", the image depends on it" : ", the image doesn't depend on it"), std::to_string(difference * 100.) + "%");
       }
+      if (step == Step::Transparency)
+         masked = Compress(output_readback, targets.output);
+      // The same frames in other images. The helper's FSR 4 doesn't always give the same (EARLY_FRAMES).
+      if (!own && (step == Step::PlainDepth || step == Step::Nested) && !(HAS_HELPER && provider == "FSR 4"))
+      {
+         const double difference = GetDifference(step == Step::Nested ? masked : exposed, Compress(output_readback, targets.output));
+         Report(difference < 0.001, name + ", the image is the usual one", std::to_string(difference * 100.) + "%");
+      }
+      if (step == Step::Nested)
+      {
+         static const Buffer guards = CreateBuffer(VkDeviceSize(LARGE.width) * LARGE.height * 8 * 9, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true); // Two mips 4 times as large and one as large
+         for (const auto& [image, what, size, texel] : {std::tuple(targets.color, "color", targets.render, 8), std::tuple(targets.motion, "motion vectors", targets.render, 4),
+                 std::tuple(targets.depth, "depth", targets.render, 4), std::tuple(targets.resolved, "output", targets.output, 8)})
+         {
+            const bool is_depth = image.image == targets.depth.image;
+            VkDeviceSize bytes = 0;
+            run_once([&](VkCommandBuffer commands) { bytes = ReadGuards(commands, image, size, VkDeviceSize(texel), is_depth, guards); });
+            const size_t changed = CountChangedGuards(guards, bytes, is_depth);
+            Report(changed == 0, std::format("{}, the other mips and layers of the {}", name, what), std::format("{} values changed", changed));
+         }
+      }
       if (step == Step::Region)
       {
          const size_t outside = CountOutside(output_readback, targets.output, targets.whole);
@@ -717,7 +912,7 @@ int main(int argc, char** argv)
          Report(result.min_alpha == 1.f && result.max_alpha == 1.f, name + ", its alpha", std::format("{} to {}", result.min_alpha, result.max_alpha));
       if (moves_on)
          Report(used != provider && used != "None", name + ", the provider that takes over", used);
-      const bool is_worse = step == Step::Reactive || step == Step::Transparency || step == Step::Sharpened || step == Step::AutoExposure || step == Step::NoExposure;
+      const bool is_worse = step == Step::Reactive || step == Step::Transparency || step == Step::Sharpened || step == Step::AutoExposure || step == Step::NoExposure || step == Step::Nested;
       if (!own && (is_worse || (step == Step::OtherExposure && provider != "DLSS")))
          printf("       %s, %s\n", name.c_str(), text); // How much worse than without it depends on the provider
       else if (own)
@@ -731,6 +926,11 @@ int main(int argc, char** argv)
          Report(result.error < GetMaxError(moves_on ? used : expected, step) + (step == Step::Srgb ? SRGB_ERROR : 0.) && result.highlights > 0.92 && result.highlights < 1.08, name + ", the upscaled image", text);
       const std::string errors = get_errors(expected.c_str());
       Report(errors.empty(), name + ", the module's checks", errors);
+   }
+   if (HAS_HELPER && !tests_helper)
+   {
+      printf("       the longest frame while the helper prepares a provider: %llu ms (%s)\n", longest_preparing, longest_name.c_str());
+      Report(double(longest_preparing) < MAX_FRAME, "no frame waits for a provider's preparation", std::to_string(longest_preparing) + " ms");
    }
    printf("ready, %d failures\n", failures);
    fflush(stdout);

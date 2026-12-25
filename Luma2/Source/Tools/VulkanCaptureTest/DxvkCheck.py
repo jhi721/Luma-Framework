@@ -65,8 +65,8 @@ with running([os.path.join(FOLDER, "DxvkCaptureTest.exe"), os.path.join(FOLDER, 
     # The final draw reads the scene's target, through a descriptor of this mode
     check("a chain finds the final draw's target", "reads an upgraded image for a 640x360 image of VkFormat" in read_log(FOLDER))
     entries = list_calls(include_vs=True)
-    calls = [entry.get("stage") or entry["type"] for entry in entries]
-    if check("the calls, in submission order", calls == ["CS", "PS", "PS", "PS", "present"], calls):
+    calls = [entry.get("name") or entry.get("stage") or entry["type"] for entry in entries]
+    if check("the calls, in submission order", calls == ["CS", "PS", "PS", "PS", "DisplayComposition", "Present"], calls):
         fill, scene, final, present = entries[:4]
         uav = details_of("the compute call", fill["index"], uavs={"format": "R16G16B16A16_FLOAT", "size": [64, 64, 1, 1]}).get("uavs", [{}])[0]
         constants = details_of("the scene draw", scene["index"], rtvs={"format": "R16G16B16A16_FLOAT", "in_place_from": "R11G11B10_FLOAT"}, depth_stencil={"depth_enable": True, "depth_func": "LESS"},

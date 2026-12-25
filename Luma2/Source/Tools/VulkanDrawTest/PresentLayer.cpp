@@ -32,6 +32,7 @@ struct Swapchain
    VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
    std::vector<VkImage> images;
    std::vector<VkSemaphore> copied; // One per image, free again once the image is acquired
+   std::vector<VkImage> reused; // SetReused's
 };
 
 struct Kept
@@ -55,6 +56,7 @@ std::atomic<uint32_t> exclusives = 0;
 std::atomic<void (*)()> drivers_work = nullptr;
 std::atomic<bool> makes_suboptimal = false;
 std::atomic<bool> loses_at_present = false, loses_at_wait = false;
+std::atomic<VkDeviceAddress> fault_address = 0x12345000;
 
 // What the submits do, from Track on
 using Move = std::tuple<VkImage, uint32_t, uint32_t>; // From a queue family to another
@@ -73,6 +75,9 @@ struct Tracked
 };
 
 std::map<VkDevice, Tracked> tracked; // Two devices can have the same handles
+std::atomic<bool> holds_shared = false;
+std::set<VkSemaphore> imported; // D3D's fences, never forgotten
+std::set<VkFence> shared_fences; // Of the submits that signal one of them
 uint32_t submits_left = 0; // The one that reaches 0 is refused
 bool refuses_after_present = false;
 LayerCounts counts;
@@ -222,6 +227,22 @@ VkResult VKAPI_CALL CreateSwapchain(VkDevice device, const VkSwapchainCreateInfo
    std::scoped_lock lock(mutex);
    swapchains[*created] = std::move(swapchain);
    return result;
+}
+
+VkResult VKAPI_CALL GetSwapchainImages(VkDevice device, VkSwapchainKHR swapchain, uint32_t* count, VkImage* images)
+{
+   {
+      std::scoped_lock lock(mutex);
+      if (const auto found = swapchains.find(swapchain); found != swapchains.end() && !found->second.reused.empty())
+      {
+         const std::vector<VkImage>& reused = found->second.reused;
+         *count = images ? std::min(*count, uint32_t(reused.size())) : uint32_t(reused.size());
+         if (images)
+            std::copy_n(reused.begin(), *count, images);
+         return *count < reused.size() ? VK_INCOMPLETE : VK_SUCCESS;
+      }
+   }
+   return NEXT(device, vkGetSwapchainImagesKHR)(device, swapchain, count, images);
 }
 
 void VKAPI_CALL DestroySwapchain(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* allocator)
@@ -534,6 +555,12 @@ VkResult VKAPI_CALL WaitForFences(VkDevice device, uint32_t count, const VkFence
 {
    if (loses_at_wait)
       return VK_ERROR_DEVICE_LOST;
+   if (holds_shared && timeout != UINT64_MAX)
+   {
+      std::scoped_lock lock(tracking_mutex);
+      if (std::any_of(fences, fences + count, [](VkFence fence) { return shared_fences.contains(fence); }))
+         return VK_TIMEOUT;
+   }
    if (tracks)
    {
       std::scoped_lock lock(tracking_mutex);
@@ -582,8 +609,25 @@ void VKAPI_CALL PipelineBarrier(VkCommandBuffer commands, VkPipelineStageFlags f
    NEXT(commands, vkCmdPipelineBarrier)(commands, from, to, flags, memory_count, memory, buffer_count, buffers, image_count, images);
 }
 
+VkResult VKAPI_CALL ImportSemaphore(VkDevice device, const VkImportSemaphoreWin32HandleInfoKHR* info)
+{
+   {
+      std::scoped_lock lock(tracking_mutex);
+      imported.insert(info->semaphore);
+   }
+   return NEXT(device, vkImportSemaphoreWin32HandleKHR)(device, info);
+}
+
 VkResult VKAPI_CALL QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence)
 {
+   if (fence)
+   {
+      std::scoped_lock lock(tracking_mutex);
+      if (!imported.empty() && std::any_of(submits, submits + count, [](const VkSubmitInfo& submit) {
+             return std::any_of(submit.pSignalSemaphores, submit.pSignalSemaphores + submit.signalSemaphoreCount, [](VkSemaphore semaphore) { return imported.contains(semaphore); });
+          }))
+         shared_fences.insert(fence);
+   }
    if (!tracks)
       return NEXT(queue, vkQueueSubmit)(queue, count, submits, fence);
    std::unique_lock lock(mutex);
@@ -752,7 +796,7 @@ VkResult VKAPI_CALL GetFault(VkDevice, VkDeviceFaultCountsEXT* fault_counts, VkD
    if (info)
    {
       strcpy_s(info->description, "the layer's fault");
-      info->pAddressInfos[0] = {VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT, 0x12345000, 0x1000};
+      info->pAddressInfos[0] = {VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT, fault_address, 0x1000};
       info->pVendorInfos[0] = {"the layer's code", 7, 9};
    }
    fault_counts->addressInfoCount = 1;
@@ -769,6 +813,7 @@ PFN_vkVoidFunction FindOwn(const char* name)
    OWN(vkGetDeviceQueue, GetDeviceQueue)
    OWN(vkGetDeviceQueue2, GetDeviceQueue2)
    OWN(vkCreateSwapchainKHR, CreateSwapchain)
+   OWN(vkGetSwapchainImagesKHR, GetSwapchainImages)
    OWN(vkDestroySwapchainKHR, DestroySwapchain)
    OWN(vkQueuePresentKHR, QueuePresent)
    OWN(vkAcquireNextImageKHR, AcquireNextImage)
@@ -797,6 +842,7 @@ PFN_vkVoidFunction FindOwn(const char* name)
    OWN(vkBeginCommandBuffer, BeginCommandBuffer)
    OWN(vkCmdPipelineBarrier, PipelineBarrier)
    OWN(vkQueueSubmit, QueueSubmit)
+   OWN(vkImportSemaphoreWin32HandleKHR, ImportSemaphore)
    OWN(vkCreateGraphicsPipelines, CreateGraphicsPipelines)
    OWN(vkCreateComputePipelines, CreateComputePipelines)
    OWN(vkDestroyPipeline, DestroyPipeline)
@@ -957,6 +1003,12 @@ EXPORT void SetFormats(SurfaceFormats formats)
    surface_formats = formats;
 }
 
+EXPORT void SetReused(VkSwapchainKHR swapchain, const VkImage* images, uint32_t count)
+{
+   std::scoped_lock lock(mutex);
+   swapchains.at(swapchain).reused.assign(images, images + count);
+}
+
 EXPORT uint32_t CountExclusive()
 {
    return exclusives;
@@ -965,6 +1017,16 @@ EXPORT uint32_t CountExclusive()
 EXPORT void LoseDevice(bool at_present)
 {
    (at_present ? loses_at_present : loses_at_wait) = true;
+}
+
+EXPORT void SetFaultAddress(VkDeviceAddress address)
+{
+   fault_address = address;
+}
+
+EXPORT void HoldShared(bool hold)
+{
+   holds_shared = hold;
 }
 
 EXPORT void HideCompute()

@@ -59,11 +59,18 @@ public:
    virtual Type GetType() const = 0;
    virtual std::optional<LowLatencyType> GetLowLatency() const = 0;
    virtual const Capabilities& GetCapabilities() const = 0;
-   // Of the device: a game that uses one can't have the provider. Literals.
-   virtual std::span<const std::string_view> GetRefusedExtensions() const = 0;
+   // Of the device: a game that uses one can't have the provider. Literals. None when Prepare says no anyway.
+   virtual std::span<const std::string_view> GetRefusedExtensions(const Hooks::Vulkan::InstanceDispatch& instance) const = 0;
+
+   // Why the last BeginFrame said no, for the user. Empty when the provider has nothing to add to what the frame lacks.
+   virtual std::string GetIdleReason() const { return {}; }
 
    // In vkCreateDevice: what the device needs, or why the provider can't run on it.
    virtual std::expected<Hooks::Vulkan::DeviceAdditions, std::string> Prepare(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance) = 0;
+
+   // Asked last, right before the device is made for the provider: why it can't run on it, where finding out takes long. Empty when it can.
+   virtual std::string FindObstacle(VkPhysicalDevice, const Hooks::Vulkan::InstanceDispatch&) { return {}; }
+
    // By request of the additions. The dispatch's functions are still the driver's.
    virtual void OnCreateDevice(const DeviceDispatch& dispatch, std::span<const Hooks::Vulkan::AddedQueues> queues) = 0;
 
@@ -101,6 +108,9 @@ void RestoreDxvk();
 inline constexpr const char* PICKED_LATER = "it was picked after the game's start: restart the game";
 std::unique_ptr<Provider> CreateDlssG();
 std::unique_ptr<Provider> CreateFsrFg();
+std::unique_ptr<Provider> CreateXeSSFG();
+// In a 32 bit game: either of them, in the 64 bit helper
+std::unique_ptr<Provider> CreateBridge(Type type);
 } // namespace Vulkan
 } // namespace FG
 } // namespace Effects

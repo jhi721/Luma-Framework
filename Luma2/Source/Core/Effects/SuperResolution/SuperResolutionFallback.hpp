@@ -187,6 +187,21 @@ public:
       return attempt.drew;
    }
 
+   // The first one the user would rather have that can be asked for the draw, if a helper process has to prepare it before: `is_in_helper`, bool(Type)
+   template <typename IsInHelper>
+   Type FindToPrepare(const Record& record, const Request& request, Time now, IsInHelper&& is_in_helper)
+   {
+      if (!draw.CanAsk(request, now, false))
+         return Type::None;
+      const Type next = GetWantedType(selection.provider, record.capabilities);
+      for (const Type type : GetProviderOrder(selection.provider, record.capabilities))
+      {
+         if (type != Type::None && (type == next || is_in_helper(type)) && providers[size_t(type)].CanAsk(request, now, type != next))
+            return is_in_helper(type) ? type : Type::None;
+      }
+      return Type::None;
+   }
+
    void Accept(Type type, const Request& request) { providers[size_t(type)].Accept(request); }
 
    // By `type`, or by the draw itself without one. Each is logged once.
@@ -232,6 +247,8 @@ private:
    // The first one the user would rather have than the active one, which refused other draws than this
    Type FindWanted(const Record& record, const Request& request, Time now)
    {
+      // It's the game's as soon as it's prepared, whoever stands in for it
+      const Type next = GetWantedType(selection.provider, record.capabilities);
       Type wanted = Type::None;
       bool is_before = true;
       for (const Type type : GetProviderOrder(selection.provider, record.capabilities))
@@ -244,11 +261,11 @@ private:
             continue;
          }
          Refusals<Request>& refusals = providers[size_t(type)];
-         if (!refusals.CanAsk(request, now, true))
+         if (!refusals.CanAsk(request, now, type != next))
             continue;
          if (!is_before)
             refusals.Allow();
-         else if (wanted == Type::None && refusals.IsRefused())
+         else if (wanted == Type::None && refusals.IsRefused() && record.capabilities[size_t(type)].prepared)
             wanted = type;
       }
       return wanted;

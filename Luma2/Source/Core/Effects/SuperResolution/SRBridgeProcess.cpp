@@ -5,7 +5,6 @@
 #include <format>
 
 #include "Log/Log.hpp"
-#include "System/Modules.hpp"
 
 namespace Luma::Effects::SR::Bridge {
 bool Process::Launch(const LUID& adapter, HANDLE fence)
@@ -20,25 +19,8 @@ bool Process::Launch(const LUID& adapter, HANDLE fence)
       return false;
    *message = {.version = VERSION, .command = Command::Initialize, .luid_low = adapter.LowPart, .luid_high = adapter.HighPart, .fence = uintptr_t(fence)};
 
-   const auto path = System::Modules::GetSelfDirectory() / L"Luma-Upscaler.exe";
-   auto args = std::format(L"\"{}\" {} {} {} {}", path.native(), GetCurrentProcessId(), uintptr_t(mapping.Get()),
-      uintptr_t(request.Get()), uintptr_t(reply.Get()));
-   STARTUPINFOW startup = {.cb = sizeof(STARTUPINFOW)};
-   PROCESS_INFORMATION info = {};
-   if (!CreateProcessW(path.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, path.parent_path().c_str(), &startup, &info))
-   {
-      Log::Warning("SR bridge: can't start Luma-Upscaler.exe (error {})", GetLastError());
+   if (!System::UpscalerProcess::Start(std::format(L"{} {} {} {}", GetCurrentProcessId(), uintptr_t(mapping.Get()), uintptr_t(request.Get()), uintptr_t(reply.Get())), "SR bridge", process, job))
       return false;
-   }
-   process.Attach(info.hProcess);
-   // Goes with the game, even when it crashes while the helper is inside a driver call and can't see it
-   job.Attach(CreateJobObjectW(nullptr, nullptr));
-   JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
-   limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-   if (!job.IsValid() || !SetInformationJobObject(job.Get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)) || !AssignProcessToJobObject(job.Get(), process.Get()))
-      Log::Warning("SR bridge: no job object for Luma-Upscaler.exe (error {})", GetLastError());
-   ResumeThread(info.hThread);
-   CloseHandle(info.hThread);
    pending = true;
    start_deadline = GetTickCount64() + 30000;
    return true;
@@ -93,12 +75,14 @@ void Process::Stop()
 {
    if (process.IsValid())
    {
-      if (!pending)
+      // One that still has a request wouldn't look at another
+      const bool leaves = !pending;
+      if (leaves)
       {
          message->command = Command::Shutdown;
          SetEvent(request.Get());
       }
-      if (WaitForSingleObject(process.Get(), 1000) == WAIT_TIMEOUT)
+      if (WaitForSingleObject(process.Get(), leaves ? 1000 : 0) == WAIT_TIMEOUT)
          TerminateProcess(process.Get(), ERROR_TIMEOUT);
       process.Close();
    }

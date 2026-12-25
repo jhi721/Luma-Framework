@@ -19,6 +19,7 @@
 #include <framegeneration/include/vk/ffx_api_framegeneration_vk.h>
 
 #include "Effects/FrameGeneration/Ffx.hpp"
+#include "Effects/FrameGeneration/Vulkan/VulkanSharedImages.hpp"
 #include "Effects/LowLatency/FramePacer.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/Vulkan/VulkanQueues.hpp"
@@ -43,13 +44,6 @@ constexpr uint32_t MAX_IMAGES = 6;
 
 // The library keeps the last device it was given in a global. Only compared.
 std::atomic<VkDevice> active_device = VK_NULL_HANDLE;
-
-// The game gets a handle that is the library's object, not a swapchain: nothing but the functions the library replaces can take it. Nor can the
-// game wait on presents whose ids and fences it doesn't pass on.
-constexpr std::array<std::string_view, 13> REFUSED_EXTENSIONS = {VK_KHR_PRESENT_ID_EXTENSION_NAME, "VK_KHR_present_id2", VK_KHR_PRESENT_WAIT_EXTENSION_NAME,
-   "VK_KHR_present_wait2", VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME, "VK_KHR_swapchain_maintenance1", VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME,
-   VK_EXT_DISPLAY_CONTROL_EXTENSION_NAME, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, "VK_EXT_present_timing", VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME,
-   VK_AMD_DISPLAY_NATIVE_HDR_EXTENSION_NAME, VK_NV_LOW_LATENCY_2_EXTENSION_NAME};
 
 // ---- The library's own calls ----
 
@@ -308,7 +302,7 @@ public:
 
    const Capabilities& GetCapabilities() const override { return capabilities; }
 
-   std::span<const std::string_view> GetRefusedExtensions() const override { return REFUSED_EXTENSIONS; }
+   std::span<const std::string_view> GetRefusedExtensions(const Hooks::Vulkan::InstanceDispatch&) const override { return OWN_SWAPCHAIN_REFUSED_EXTENSIONS; }
 
    std::expected<Hooks::Vulkan::DeviceAdditions, std::string> Prepare(VkPhysicalDevice, const Hooks::Vulkan::InstanceDispatch& instance) override
    {

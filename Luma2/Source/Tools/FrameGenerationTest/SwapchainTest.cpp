@@ -69,7 +69,7 @@ struct
    std::vector<std::string> calls; // The driver's and the provider's
    bool driver_has_turn = false, provider_has_turn = false; // At the last call of each: no other thread's can be on the queue
    uint64_t next_handle = 5000;
-   bool has_providers = false; // FSR and DLSS-G can be made
+   bool has_providers = false; // They can be made
    bool is_layer = false;
    uint32_t vendor = 0x10DE;
 } world;
@@ -121,7 +121,7 @@ struct FakeProvider final : FG::Vulkan::Provider
 
    FG::Type GetType() const override { return type; }
 
-   std::span<const std::string_view> GetRefusedExtensions() const override { return refused_extensions; }
+   std::span<const std::string_view> GetRefusedExtensions(const Hooks::Vulkan::InstanceDispatch&) const override { return refused_extensions; }
 
    std::optional<FG::LowLatencyType> GetLowLatency() const override { return FG::LowLatencyType::Reflex; }
 
@@ -331,7 +331,7 @@ void TestExtensions()
    Check(get_hidden(FG::Provider::Auto).empty(), "none when Luma is a layer, which generates nothing");
    world.is_layer = false;
    get_hidden(FG::Provider::Auto);
-   Check(plan({}) == "DLSS-GFSR FG", "both providers for a game that uses none of them");
+   Check(plan({}) == "DLSS-GXeSS-FGFSR FG", "every provider for a game that uses none of them, in D3D's order for the card");
    Check(plan({"VK_id"}) == "DLSS-G" && get_reason() == "FSR FG isn't available, the game uses VK_id", "one that refuses a game's extension is left out, with the reason");
    Check(plan({"VK_other", "VK_wait"}).empty() && get_reason() == "FSR FG isn't available, the game uses VK_wait", "none for a game that waits for its presents, with the reason");
    world.has_providers = false;
@@ -534,13 +534,14 @@ void TestSettings()
    Launch(FG::Provider::Auto, false);
    world.settings[std::string(Display::Keys::OUTPUT_MODE.key)] = 2; // scRGB
    Check(get_reason("fg.scrgb-output").empty() && get_reason("fg.auto-scrgb").empty() && get_reason("fg.fsr-fg-scrgb").empty(), "scRGB: while it's off, any output and any provider can be picked");
-   Check(get_reason("fg.scrgb").contains("FSR FG"), "scRGB: it can't be turned on, the reason names the provider that would run");
+   Check(get_reason("fg.scrgb").contains("XeSS-FG"), "scRGB: it can't be turned on, the reason names the provider that would run");
    Pick(FG::Provider::XeSSFG);
-   Check(get_reason("fg.scrgb").empty(), "scRGB: not XeSS-FG, which has no Vulkan");
+   Check(get_reason("fg.scrgb").contains("XeSS-FG") && get_reason("fg.xess-fg-vulkan") == "no rule", "scRGB: nor with XeSS-FG, which can be picked in a Vulkan game");
+   Pick(FG::Provider::DlssG); // This build doesn't have it, so nothing keeps the output from being scRGB
    Turn(true);
-   Check(get_reason("fg.fsr-fg-scrgb").contains("FSR FG"), "scRGB: while it's on, the provider that would run can't be picked");
+   Check(get_reason("fg.fsr-fg-scrgb").contains("FSR FG") && get_reason("fg.xess-fg-scrgb").contains("XeSS-FG"), "scRGB: while it's on, the provider that would run can't be picked");
    Pick(FG::Provider::Auto);
-   Check(get_reason("fg.scrgb-output").contains("FSR FG"), "scRGB: nor the output");
+   Check(get_reason("fg.scrgb-output").contains("XeSS-FG"), "scRGB: nor the output");
    Check(get_reason("fg.scrgb").empty(), "scRGB: but it can be turned off");
    FG::PublishRuntimeInfo({.active_provider = FG::Type::FsrFg});
    Turn(false);
@@ -702,6 +703,11 @@ void FG::Vulkan::RestoreDxvk() {}
 std::unique_ptr<FG::Vulkan::Provider> FG::Vulkan::CreateDlssG()
 {
    return CreateFake(Type::DlssG, {"VK_wait"});
+}
+
+std::unique_ptr<FG::Vulkan::Provider> FG::Vulkan::CreateXeSSFG()
+{
+   return CreateFake(Type::XeSSFG, {"VK_wait", "VK_id"});
 }
 
 std::unique_ptr<FG::Vulkan::Provider> FG::Vulkan::CreateFsrFg()

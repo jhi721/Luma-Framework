@@ -108,7 +108,7 @@ public:
 
    const Capabilities& GetCapabilities() const override { return state.capabilities; }
 
-   std::span<const std::string_view> GetRefusedExtensions() const override { return REFUSED_EXTENSIONS; }
+   std::span<const std::string_view> GetRefusedExtensions(const Hooks::Vulkan::InstanceDispatch&) const override { return REFUSED_EXTENSIONS; }
 
    std::expected<Hooks::Vulkan::DeviceAdditions, std::string> Prepare(VkPhysicalDevice physical_device_, const Hooks::Vulkan::InstanceDispatch& instance_dispatch) override
    {

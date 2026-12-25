@@ -49,6 +49,8 @@ std::vector<std::string_view> GetHiddenExtensions(VkPhysicalDevice physical_devi
 // In vkCreateDevice, before the driver's: the providers that can run on the device, best first. Empty when frame generation is off, or with the
 // reasons logged.
 std::vector<DevicePlan> PlanDevice(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch* instance, const VkDeviceCreateInfo& game);
+// Of a plan whose turn has come: why its provider can't run on the device after all, empty when it can
+std::string FindObstacle(Provider& provider, VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance);
 // Why the picked provider doesn't run: logged, and shown until a device is made for one
 void ReportUnavailable(const Provider& provider, std::string_view reason);
 // The device was made with the plan's additions. Before the game gets it.
@@ -87,6 +89,8 @@ void SetComposedHudless(const Hooks::Vulkan::DeviceDispatch& dispatch, const Res
 
 // The provider runs, with its own Reflex: Effects::LowLatency leaves all of the device's swapchains alone, as two sleeps in a frame add up
 bool OwnsLatency(const Hooks::Vulkan::DeviceDispatch& dispatch);
+// Its swapchain is D3D12's: what lowers the latency there doesn't see the game's own work (LowLatencyPolicy.hpp)
+bool PresentsInD3D12(const Hooks::Vulkan::DeviceDispatch& dispatch);
 } // namespace Vulkan
 } // namespace FG
 } // namespace Effects

@@ -14,6 +14,7 @@
 
 #include "Compatibility/DXGI/DXGIFidelityFXSpoofing.hpp"
 #include "Compatibility/Vulkan/VulkanFidelityFXSpoofing.hpp"
+#include "Draw/Draw.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/Vulkan/VulkanRequirements.hpp"
 #include "Hooks/Vulkan/VulkanUpscalerFeatures.hpp"
@@ -210,36 +211,66 @@ VkDeviceContext GetDeviceContext(const DeviceDispatch& dispatch)
    return {dispatch.device, dispatch.physical_device, dispatch.get_device_proc_addr};
 }
 
-// The library only takes whole images: its views are of every layer, and its barriers of every mip too
-std::expected<FfxApiResource, std::string> GetResource(const DeviceDispatch& dispatch, const Image* image, std::string_view name, bool output = false)
+// Whether the library can read it as it is: its views are of every layer, and its barriers of every mip, and of a depth without its stencil
+bool IsWhole(const DeviceDispatch& dispatch, const Image& image)
 {
-   FfxApiResource resource = {};
-   if (!image || !*image)
-      return resource;
-   if (image->type != VK_IMAGE_TYPE_2D || GetMipsAndLayers(dispatch, *image) != Math::uint2{1, 1})
-      return std::unexpected(std::format("the {} is an image with several mips or layers, which FSR can't take", name));
-   const FfxApiSurfaceFormat format = GetFormat(image->format);
+   constexpr VkImageAspectFlags DEPTH_STENCIL = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   return GetMipsAndLayers(dispatch, image) == Math::uint2{1, 1} &&
+      (Utils::Format::Vulkan::GetAspects(image.format) != DEPTH_STENCIL || dispatch.creation.Has(UpscalerFeature::SeparateDepthStencilLayouts));
+}
+
+// Holds the values of any format of GetFormat, and shaders write it on every device
+VkFormat GetCopyFormat(VkFormat format)
+{
+   if (Utils::Format::Vulkan::GetAspects(format) & VK_IMAGE_ASPECT_DEPTH_BIT)
+      return VK_FORMAT_R32_SFLOAT;
+   switch (format)
+   {
+   case VK_FORMAT_R8_UNORM:
+   case VK_FORMAT_R16_UNORM:
+   case VK_FORMAT_R16_SNORM:
+   case VK_FORMAT_R16_SFLOAT:
+   case VK_FORMAT_R32_SFLOAT: return VK_FORMAT_R32_SFLOAT;
+   case VK_FORMAT_R32G32_SFLOAT:
+   case VK_FORMAT_R32G32B32A32_SFLOAT: return VK_FORMAT_R32G32B32A32_SFLOAT;
+   default: return VK_FORMAT_R16G16B16A16_SFLOAT;
+   }
+}
+
+// The mip and layer that `image` is of, in an image of Luma's. By a shader: games leave the usage for copies out.
+std::expected<Image, Refusal> Copy(VkCommandBuffer command_buffer, const Image& image, std::string_view name)
+{
+   const VkExtent3D size = image.GetSize();
+   Image copy = Resources::Allocator::Vulkan::AcquireTransient(
+      command_buffer, {.width = size.width, .height = size.height, .format = GetCopyFormat(image.format), .usage = VK_IMAGE_USAGE_STORAGE_BIT});
+   if (!copy)
+      return std::unexpected(Refusal{std::format("the device has no memory for a copy of the {}", name), true});
+   if (!Draw::Vulkan::DispatchCompute(command_buffer,
+          {.name = "Super Resolution input copy", .shader = "Copy_CS"_h, .inputs = {.sources = {&image, 1}}, .outputs = {copy}, .groups = {(size.width + 7) / 8, (size.height + 7) / 8, 1}}))
+      return std::unexpected(Refusal{std::format("the {} couldn't be copied (see Luma.log)", name), true});
+   return copy;
+}
+
+std::expected<FfxApiResource, std::string> GetResource(const Image& image, std::string_view name, bool output)
+{
+   const FfxApiSurfaceFormat format = GetFormat(image.format);
    if (format == FFX_API_SURFACE_FORMAT_UNKNOWN)
-      return std::unexpected(std::format("FSR doesn't have the format of the {} (VkFormat {})", name, uint32_t(image->format)));
-   resource.resource = image->image;
+      return std::unexpected(std::format("FSR doesn't have the format of the {} (VkFormat {})", name, uint32_t(image.format)));
+   FfxApiResource resource = {};
+   resource.resource = image.image;
    resource.state = output ? FFX_API_RESOURCE_STATE_UNORDERED_ACCESS : FFX_API_RESOURCE_STATE_COMPUTE_READ;
    resource.description.type = FFX_API_RESOURCE_TYPE_TEXTURE2D;
    resource.description.format = format;
-   resource.description.width = image->extent.width;
-   resource.description.height = image->extent.height;
+   resource.description.width = image.extent.width;
+   resource.description.height = image.extent.height;
    resource.description.depth = 1;
    resource.description.mipCount = 1;
    resource.description.usage = output ? FFX_API_RESOURCE_USAGE_UAV : FFX_API_RESOURCE_USAGE_READ_ONLY;
-   if (image->range.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)
+   if (image.range.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)
    {
       resource.description.usage |= FFX_API_RESOURCE_USAGE_DEPTHTARGET;
-      if (Utils::Format::Vulkan::GetAspects(image->format) & VK_IMAGE_ASPECT_STENCIL_BIT)
-      {
-         // Its barriers leave the stencil out
-         if (!dispatch.creation.Has(UpscalerFeature::SeparateDepthStencilLayouts))
-            return std::unexpected("the device has no separateDepthStencilLayouts for a depth with a stencil");
+      if (Utils::Format::Vulkan::GetAspects(image.format) & VK_IMAGE_ASPECT_STENCIL_BIT)
          resource.description.usage |= FFX_API_RESOURCE_USAGE_STENCILTARGET;
-      }
    }
    return resource;
 }
@@ -425,12 +456,29 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuffer co
    if (state.want_fsr4)
       desc.flags &= ~uint32_t(FFX_UPSCALE_FLAG_DRAW_DEBUG_VIEW);
    const auto set = [&](FfxApiResource& resource, const Image* image, std::string_view name, bool output = false) {
-      std::expected<FfxApiResource, std::string> result = GetResource(*dispatch, image, name, output);
-      if (result)
-         resource = *result;
-      else
+      if (!image)
+         return true;
+      // Before a copy, whose format is another
+      std::expected<FfxApiResource, std::string> result = GetResource(*image, name, output);
+      if (!result)
+      {
          state.refusal = {std::move(result.error())};
-      return result.has_value();
+         return false;
+      }
+      // The output is whole: Bind's stand-in where the game's isn't
+      if (!output && !IsWhole(*dispatch, *image))
+      {
+         std::expected<Image, Refusal> copy = Copy(command_buffer, *image, name);
+         if (!copy)
+         {
+            if (Resources::Database::HasShader(state.device, "Copy_CS"_h)) // Otherwise it still compiles
+               state.refusal = std::move(copy.error());
+            return false;
+         }
+         result = GetResource(*copy, name, output);
+      }
+      resource = *result;
+      return true;
    };
    if (!set(desc.color, inputs.source_color, "color") || !set(desc.depth, inputs.depth_buffer, "depth") || !set(desc.motionVectors, inputs.motion_vectors, "motion vectors") ||
       !set(desc.exposure, exposure, "exposure") || !set(desc.reactive, inputs.bias_mask, "reactive mask") ||

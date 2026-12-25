@@ -179,6 +179,7 @@ struct LearningCall
    std::vector<std::shared_ptr<const Image>> targets; // A draw's, for the chains
    bool scales = false; // In the scaling window
    std::vector<std::shared_ptr<const Image>> scale_targets; // A draw's, for the scaling
+   std::shared_ptr<Learned> learned; // What came of it, never null
 };
 
 // An image of the game's format a copy goes through
@@ -245,6 +246,7 @@ struct Recorded
    std::optional<uint32_t> candidates_pass; // The pass_order `candidates` is of
    std::vector<std::shared_ptr<const Image>> candidates; // The pass's targets a draw could tell something about
    std::vector<LearningCall> calls_in_memory; // Their descriptors are read at the submit
+   std::shared_ptr<Learned> learned; // Since the last TakeLearned, null for nothing
 };
 
 struct Recording : Recorded
@@ -419,14 +421,15 @@ void KeepSize(DeviceState& state, const Image& image, std::string_view reason);
 // The window is open on this thread
 bool IsScaling(const DeviceDispatch& dispatch, const DeviceState& state);
 // A seed draws or writes to it in the window
-void LearnScale(const DeviceDispatch& dispatch, DeviceState& state, const Image& image, const Chains::Origin& origin);
+// Whether that was news
+bool LearnScale(const DeviceDispatch& dispatch, DeviceState& state, const Image& image, const Chains::Origin& origin);
 void LearnScaleFromCopy(const DeviceDispatch& dispatch, DeviceState& state, VkImage source, VkImage target);
 // Those made like it are, it may still have the game's size itself
 bool IsToBeScaled(const DeviceDispatch& dispatch, const DeviceState& state, const Image& image);
 // Of a draw's targets or a dispatch's storage images those that aren't decided on yet
 bool MayScale(const DeviceDispatch& dispatch, const DeviceState& state, const Image& image);
 // A draw or a dispatch of the window reads `source` for `target`
-void LearnScaleFromCall(const DeviceDispatch& dispatch, DeviceState& state, uint32_t shader_hash, const Image& source, const Image& target);
+bool LearnScaleFromCall(const DeviceDispatch& dispatch, DeviceState& state, uint32_t shader_hash, const Image& source, const Image& target);
 // A pass draws to all of `views`, null for the ones Luma doesn't know: all are scaled or none is. `fixed`: it has another one.
 void AgreeOnScale(const DeviceDispatch& dispatch, DeviceState& state, const Views& views, bool fixed);
 // Their sizes don't fit together: those made like the resized ones aren't resized any more

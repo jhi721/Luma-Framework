@@ -29,7 +29,10 @@ enum class Step : int
    Region, // The output is 960x540 in a target of 1280x720
    Srgb, // Into the sRGB view of an image that shaders can write
    Compute, // The TAA is a dispatch on the compute queue, into an image that only shaders can write
-   Mips, // The transparency and composition mask has two, which FSR can't take
+   // The same frames as before, in other images
+   PlainDepth, // The depth has no stencil
+   Nested, // All are a mip and a layer of larger ones, with the transparency step's mask
+   Format, // The transparency and composition mask has one that FSR doesn't
    Refusals,
    Query, // The TAA draw is in an occlusion query: its pass can't be left
    Again, // As Upscale after all that, until the app ends: Check.py reads its frames
@@ -55,4 +58,4 @@ constexpr bool HAS_HELPER = sizeof(void*) == 4;
 constexpr float HELPER_COLOR[] = {0.125f, 0.25f, 0.5f, 1.f};
 constexpr const wchar_t* HELPER_FAILED = L"HelperFailed.txt"; // It has failed once
 constexpr const wchar_t* HELPER_ASKED = L"HelperAsked.txt"; // The app wants it to fail at its next draw, for "destroy" and "noreply"
-constexpr unsigned long HELPER_START_DELAY = 3000, HELPER_SLOW_REPLY = 1000; // Milliseconds
+constexpr unsigned long HELPER_START_DELAY = 3000, HELPER_SLOW_REPLY = 1000, HELPER_PREPARE_TIME = 30000; // Milliseconds

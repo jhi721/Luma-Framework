@@ -1,6 +1,6 @@
 """Starts an app with the draw test's module and checks its own report and what the dev MCP says of Luma's passes, textures and samplers.
 
-Usage: Check.py <luma_mcp.py> <the run's folder> nvidia|amd classic|modern|upgraded|upgradedmodern|publishing|effects|uploads|variants|readback|readbackpublishing|tracking|ways|motion|passes|passescopied|passesplain|latency|latencygame|latencyids|display|surface|recipes|recipesobjects|recipespublishing|reshade|reshadelayer|reshadereal|dlssg|fsrfg|dlssgidle|fsrfgidle|dxvkdlssg|dxvkfsrfg|dxvkoffvsync30|dxvkvsync30|dxvkvsync30fsr|dxvkvsync30taa|dxvkvsync5|split|sets|buffer|heap|d3d9|d3d9old|d3d9publishing
+Usage: Check.py <luma_mcp.py> <the run's folder> nvidia|amd classic|modern|upgraded|upgradedmodern|publishing|effects|uploads|variants|readback|readbackpublishing|tracking|trackingdred|drawcost|lostdevice|ways|motion|passes|passescopied|passesplain|latency|latencygame|latencyids|display|displaypublishing|surface|recipes|recipesobjects|recipespublishing|reshade|reshadelayer|reshadereal|dlssg|fsrfg|dlssgidle|fsrfgidle|dxvkdlssg|dxvkfsrfg|dxvkoffvsync30|dxvkvsync30|dxvkvsync30fsr|dxvkvsync30taa|dxvkvsync5|xessfg|xessfgidle|fgmeasure|dxvkxessfg|bridgedlssg|bridgefsrfg|split|sets|buffer|heap|d3d9|d3d9old|d3d9publishing
 "split" before classic, modern, publishing, tracking, variants, recipes or a DXVK mode: with a split before each draw and dispatch.
 """
 import contextlib
@@ -795,11 +795,13 @@ def get_frame_generation(provider):
 
 
 def check_no_provider(environment):
-    """Frame generation is wanted, and no provider runs in 32 bit: DXVK must be as without"""
+    """Frame generation is wanted, which the 64 bit helper doesn't do on DXVK: it must be as without"""
     set_output(FOLDER, "SDR", get_frame_generation("Auto"))
     with running([os.path.join(FOLDER, "DxvkCaptureTest.exe"), MODULE], cwd=FOLDER, env=environment | {"LUMA_TEST_FRAME_GENERATION": "1"}):
         wait_for_shaders(FOLDER)
         expect("frames without a provider", "wait_frames", frames=3)
+        info = expect("no provider: the state for MCP", "fg_state").get("frame_generation", {})
+        check("no provider: its reason", "it doesn't work on DXVK in a 32-bit game yet" in info.get("unavailable_reason", ""), info)
     used = set(re.findall(r"(?m)^info:\s+(VK_\w+)$", check_dxvk_log(FOLDER)))
     check("no provider: nothing is hidden from DXVK", used & {"VK_KHR_present_wait", "VK_KHR_present_wait2"}, used)
     check("no provider: the driver is told that it's DXVK", "isn't told that the engine is DXVK" not in read_log(FOLDER))
@@ -1126,6 +1128,12 @@ def check_display():
           len(back) == 2 and "vkQueueSubmit failed" in back[0] and "can't present to its window" in back[1], back)
 
 
+def check_display_publishing():
+    """DisplayTest.exe publishing: composition's shader of a mod, in a released one"""
+    set_output(FOLDER, "SDR")
+    run_app([os.path.join(FOLDER, "DisplayTest.exe"), GPU, MODULE, "publishing"], cwd=FOLDER, env=VALIDATED)
+
+
 def check_surface():
     """DisplayTest.exe surface: a display, a surface and a lost device of the test's own"""
     set_output(FOLDER, "SDR", '[Development.Swapchain]\nScale = 1.5\n[Development.Validation]\nDred = true\n')
@@ -1135,10 +1143,40 @@ def check_surface():
     for text in ("turning Windows HDR on for the HDR output picked: done", "can't change the format on Vulkan", "can only change the tearing flag", "have no meaning on Vulkan",
                  "can't give a game exclusive fullscreen", "asks for the display mode 1234x777"):
         check(f"the log has \"{text}\"", log.count(text) == 1, log.count(text))
-    faults = [line.split("Vulkan fault: ")[-1] for line in log.splitlines() if "Vulkan fault: " in line]
-    check("a lost device is reported once, with the driver's report and Luma's last 16 passes", log.count("was lost (vkWaitForFences)") == 1 and faults ==
-          ["the layer's fault", "invalid write at 0x12345000 (within 0x1000)", "the layer's code (code 0x7, data 0x9)",
-           "Luma's passes recorded last, the newest at the end: " + ", ".join(f"pass {i}" for i in range(4, 20))], faults)
+    check_report(log, has_validation=os.environ.get("LUMA_TEST_ARCH") != "x86")
+    # In a folder of its own: a driver must not see an exe path with another device
+    folder = os.path.join(FOLDER, "handles")
+    shutil.copytree(FOLDER, folder, ignore=shutil.ignore_patterns("handles"), dirs_exist_ok=True)
+    set_output(folder, "SDR", DRED)
+    run_app([os.path.join(folder, "DisplayTest.exe"), GPU, os.path.join(folder, "vulkan-1.dll"), "handles"], cwd=folder, env=dict(os.environ, LUMA_TEST_SEEDS="1"))
+    check_report(read_log(folder), has_validation=False)
+
+
+def check_report(log, has_validation):
+    """Of the lost device that DisplayTest.cpp's CheckLostDevice invents"""
+    faults = get_faults(log)
+    knows_addresses = "the objects at its address," in log  # VK_EXT_device_address_binding_report
+    objects = [line for line in faults if line.startswith(("  existing ", "  recently freed ", "  no object is there")) or "what is at an address isn't known" in line]
+    queues = [line for line in faults if line.startswith("queue ")]
+    rest = [line for line in faults if line not in objects and line not in queues]
+    check("a lost device is reported once, with the driver's report and Luma's last 16 passes", log.count("was lost (vkWaitForFences)") == 1 and len(rest) == 4 and rest[0] == "the layer's fault" and
+          re.fullmatch(r"invalid write at 0x[0-9A-F]+ \(within 0x1000\)", rest[1]) and rest[2:] ==
+          ["the layer's code (code 0x7, data 0x9)", "Luma's passes recorded last, the newest at the end: " + ", ".join([*(f"pass {i}" for i in range(5, 20)), "DisplayComposition"])], faults)
+    check("the report has the buffer that was at the address", any(re.match(r'  recently freed (buffer|memory) 0x[0-9A-F]+ "Gone \1", 0x[0-9A-F]+ bytes at 0x', line) for line in objects) if knows_addresses
+          else len(objects) == 1 and ("not with the validation layer" if has_validation else "not on this device") in objects[0], objects)
+    check("validation has handles of its own", not (has_validation and knows_addresses), knows_addresses)
+    freed = [line.split(' "')[0].split(",")[0] for line in objects if line.startswith("  recently freed ")]
+    check("each object once", len(set(freed)) == len(freed), objects)
+    # The GPU is ahead of it: it waits for the CPU
+    gated = [line for line in queues if '"Gated"' in line]
+    check("and the command buffer that waits, with the game's shader", len(gated) == 1 and re.fullmatch(
+        r"queue 0x[0-9A-F]+ \(graphics\), command buffer 0x[0-9A-F]+ \"Gated\" \(the game's\): 0 of 3 operations done; around the first not done \(>\): >FillBuffer, Dispatch cs "
+        + get_hash("EmptyCS") + ", FillBuffer", gated[0]), queues)
+    check("and the last operation before it", sum(bool(re.fullmatch(r"queue 0x[0-9A-F]+ \(graphics\): the last done before that: \w+.* in command buffer 0x[0-9A-F]+ \((Luma's|the game's)\)", line)) for line in queues) == 1, queues)
+
+
+def get_faults(log):
+    return [line.split("Vulkan fault: ")[-1] for line in log.splitlines() if "Vulkan fault: " in line]
 
 
 def check_reshade():
@@ -1246,6 +1284,40 @@ def check_tracking():
     set_output(FOLDER, "SDR")
     run_app([os.path.join(FOLDER, "TrackingTest.exe"), GPU, MODULE], timeout=120, cwd=FOLDER, env=VALIDATED)
     run_app(get_alone(), timeout=60, cwd=os.path.join(FOLDER, "alone"), env=VALIDATED)
+
+
+def check_tracking_dred():
+    """The same with the progress markers of a lost device's report between all commands: the validation layer knows where they aren't allowed"""
+    set_output(FOLDER, "SDR", DRED)
+    run_app([os.path.join(FOLDER, "TrackingTest.exe"), GPU, MODULE, "dred"], timeout=120, cwd=FOLDER, env=VALIDATED)
+    faults = get_faults(read_log(FOLDER))
+    queues = [line for line in faults if line.startswith("queue ")]
+    check("the report of a device that did everything", queues and all("every command buffer finished" in line for line in queues), faults)
+    check("its last operation is Luma's pass", any(re.search(r"finished, the last with Dispatch \(Luma's \"TrackingTest compute\"\) in command buffer 0x[0-9A-F]+ \(the game's\)", line) for line in queues), queues)
+
+
+DRED = "[Development.Validation]\nDred = true\n"
+
+
+def check_draw_cost():
+    """What the option costs the CPU at a draw. A folder each: a driver must not see an exe path with another device"""
+    for name, more in (("off", ""), ("on", DRED)):
+        folder = os.path.join(FOLDER, name)
+        shutil.copytree(FOLDER, folder, ignore=shutil.ignore_patterns("on", "off"), dirs_exist_ok=True)
+        set_output(folder, "SDR", more)
+        output = run_app([os.path.join(folder, "TrackingTest.exe"), GPU, os.path.join(folder, "vulkan-1.dll"), "cost"], timeout=120, cwd=folder)
+        found = re.search(r"a draw takes ([0-9.]+) ns", output)
+        check(f"a draw with the option {name}", found, output[-300:])
+        print(f"  with the option {name}: {found[1] if found else '?'} ns")
+
+
+def check_lost_device():
+    """A real one, by a dispatch without an end. Windows logs a driver error, which fails the run by itself: read the report"""
+    set_output(FOLDER, "SDR", DRED)
+    run_app([os.path.join(FOLDER, "TrackingTest.exe"), GPU, MODULE, "lose"], timeout=120, cwd=FOLDER)
+    log = read_log(FOLDER)
+    print("\n".join("  " + line for line in log.splitlines() if "Vulkan fault: " in line or "was lost (" in line))
+    check("the report has the shader the GPU stopped in", re.search(r"1 of 3 operations done.*: FillBuffer, >Dispatch cs " + get_hash("EndlessCS") + ", FillBuffer", log), get_faults(log))
 
 
 def get_alone():
@@ -1425,7 +1497,7 @@ def check_depths_and_samplers(passes):
 
 
 X86 = os.environ.get("LUMA_TEST_ARCH") == "x86"
-PROVIDER = "DLSS-G" if "dlssg" in MODE else "FSR FG"
+PROVIDER = "DLSS-G" if "dlssg" in MODE else "XeSS-FG" if "xessfg" in MODE else "FSR FG"
 PARTS = sys.argv[5:]  # The starts of the frame generation apps to do, all of them without any
 
 
@@ -1434,17 +1506,17 @@ def has_part(name):
 
 
 @contextlib.contextmanager
-def frame_generation(name, *arguments, output="SDR", logged=(), unavailable=None):
+def frame_generation(name, *arguments, output="SDR", logged=(), unavailable=None, provider=PROVIDER, upscales=True, seconds=40, idle=MODE.endswith("idle"), **environment):
     """FrameGenerationTest.exe checks what each of its steps generates by itself. In the block it presents with the last one's state.
     `unavailable`: there is no provider, for this reason."""
-    set_output(FOLDER, output, get_frame_generation(PROVIDER))
-    if not MODE.endswith("idle"):
+    set_output(FOLDER, output, get_frame_generation(provider) + ("" if upscales else '[Luma.SuperResolution]\nProvider = "None"\n'))
+    if not idle:
         Harness.LIMIT_SECONDS = 150  # It presents once it has the focus, after the others that wait for it
     app_log.clear()
     hdr = {"LUMA_TEST_HDR": "1"} if output == "HDR10" else {"LUMA_TEST_SWITCHES": "1"} if is_hdr_on() and GPU == "nvidia" else {}
-    with running([os.path.join(FOLDER, "FrameGenerationTest.exe"), GPU, "idle" if MODE.endswith("idle") else "generates", MODULE, *arguments], cwd=FOLDER, quit_time=30,  # It goes on with two more devices then
-                 env=dict(VALIDATED, **hdr, VK_KHRONOS_VALIDATION_DUPLICATE_MESSAGE_LIMIT="100")):
-        wait_ready(f"{name}: the app did all its steps", 40)
+    with running([os.path.join(FOLDER, "FrameGenerationTest.exe"), GPU, "idle" if idle else "generates", MODULE, *arguments], cwd=FOLDER, quit_time=30,  # It goes on with two more devices then
+                 env=dict(VALIDATED, **hdr, **environment, VK_KHRONOS_VALIDATION_DUPLICATE_MESSAGE_LIMIT="100")):
+        wait_ready(f"{name}: the app did all its steps", seconds)
         if unavailable:
             reason = expect(f"{name}: the state for MCP", "fg_state").get("frame_generation", {}).get("unavailable_reason", "")
             check(f"{name}: the reason for the overlay and MCP", reason == f"{PROVIDER} isn't available, {unavailable}", reason)
@@ -1460,9 +1532,9 @@ def check_logged(name, text):
     check(f"{name}: the log has \"{text}\"", text in log, [line for line in log.splitlines() if "FG" in line or "Streamline" in line])
 
 
-def check_compute_present(mode="compute"):
+def check_compute_present(mode="compute", **options):
     name = f"a game that presents on a {mode} queue"
-    with frame_generation(name, mode, logged=[f"FG: {PROVIDER} started"], unavailable="the game presents from a queue without graphics"):
+    with frame_generation(name, mode, **options, logged=[f"FG: {PROVIDER} started"], unavailable="the game presents from a queue without graphics"):
         read("the app's image without a provider", [0.25, 0.5, 0.75], tolerance=0.006, view="swapchain")
         log = read_log(FOLDER)
         count = log.count("the game presents from a queue without graphics")
@@ -1536,6 +1608,93 @@ def check_fsrfg_idle():
             pass
 
 
+def check_latency_owner():
+    """XeLL's while it generates on NVIDIA, Luma's pacer once it's turned off, and never Reflex, which doesn't see DXGI's presents. On AMD the pacer goes on beside XeLL, as on D3D"""
+    for on in (True, False, True):
+        name = "XeSS-FG" if on else "Off"
+        expect(f"{name}: the toggle", "set_setting", name="Luma.FrameGeneration.Enabled", value=str(on).lower())
+        wanted = "Frame generation's own" if on and GPU == "nvidia" else "Luma's frame pacer"
+        activity, deadline = None, time.time() + 5
+        while activity != wanted and time.time() < deadline:
+            time.sleep(0.1)
+            activity = (call("status").get("low_latency") or {}).get("activity")
+        info = expect(f"{name}: the state for MCP", "fg_state").get("frame_generation", {})
+        check(f"{name}: the state for MCP says the same", info.get("active_type") == "XeSS-FG" and info.get("generating") is on, info)
+        check(f"{name}: who lowers the latency", activity == wanted, f"{activity} instead of {wanted}")
+
+
+def check_xessfg():
+    started = "FG: XeSS-FG started"
+    for output in ("SDR", "HDR10"):
+        if not has_part(output) or (output == "HDR10" and not has_hdr()):
+            continue
+        with frame_generation(output, "xess", output=output, logged=[started]) as ready:
+            if output == "SDR":
+                read_sdr_images()
+                check_frame_rate(ready)
+                check_latency_owner()
+        if GPU == "amd" and "the surface can't present HDR10" in read_log(FOLDER):
+            print("  HDR10: the surface can't present it, SDR instead")
+        elif output == "HDR10":
+            check_logged(output, "presents HDR10")
+        errors = [line for line in read_log(FOLDER).splitlines() if "FG XeSS-FG: " in line and (" failed" in line or "couldn't" in line or "refused" in line)]
+        check(f"{output}: nothing of XeSS-FG's failed", not errors, errors)
+    if has_part("lost"):
+        with frame_generation("a D3D12 device that is lost", "xesslost", logged=[started, "FG XeSS-FG: the GPU isn't done with the last frames", "FG XeSS-FG: a present failed"]):
+            pass
+    if has_part("colors"):
+        check_colors()
+
+
+def check_colors():
+    """What the display gets through the provider's swapchain is what it gets through the driver's, bit for bit"""
+    for output in ("SDR", "HDR10"):
+        if output == "HDR10" and not has_hdr():
+            continue
+        for name, idle in (("provider", False), ("driver", True)):
+            with frame_generation(f"{output}, the {name}'s swapchain", "colors", output=output, provider="Off" if idle else PROVIDER, idle=idle):
+                pass
+        for name in ("", "_srgb"):
+            images = [os.path.join(FOLDER, f"colors_{source}{name}.bin") for source in ("provider", "driver")]
+            if not all(os.path.exists(image) for image in images):
+                check(f"{output}{name}: both images", False, images)
+                continue
+            data = [open(image, "rb").read() for image in images]
+            headers = [struct.unpack("<4I", image[:16]) for image in data]
+            check(f"{output}{name}: the color space, the format and the size are the driver's", headers[0] == headers[1], headers)
+            wanted = 1000104008 if output == "HDR10" and not (GPU == "amd" and "the surface can't present HDR10" in read_log(FOLDER)) else 0  # VK_COLOR_SPACE_HDR10_ST2084_EXT
+            check(f"{output}{name}: it's in {output}", headers[0][0] == wanted, headers[0])
+            texels = [np.frombuffer(image, np.uint32, offset=16) & (0x3FFFFFFF if headers[0][1] else 0xFFFFFF) for image in data]  # Nothing shows the alpha
+            same = texels[0].shape == texels[1].shape and np.array_equal(*texels)
+            check(f"{output}{name}: every texel is the driver's", same, texels[0].shape == texels[1].shape and f"{np.count_nonzero(texels[0] != texels[1])} differ")
+            check(f"{output}{name}: the scene is in it", len(np.unique(texels[0])) > 5, np.unique(texels[0])[:8])
+            for image in images:
+                os.remove(image)
+
+
+def check_fg_measure():
+    """Numbers, for a person: nothing else may run beside it"""
+    for size in ("2560x1440", "3840x2160"):
+        for provider in ("Off", "FSR FG", "XeSS-FG", *(["DLSS-G"] if GPU == "nvidia" else [])):
+            print(f"{size}, {provider}:")
+            with frame_generation(f"{size}, {provider}", "measure", provider=provider, idle=provider == "Off", upscales=False, seconds=120, LUMA_TEST_SIZE=size):
+                pass
+
+
+def check_xessfg_idle():
+    if has_part("id"):
+        with frame_generation("a game with present ids", "xess", "VK_KHR_present_id", unavailable="the game uses VK_KHR_present_id"):
+            pass
+    for mode in ("compute", "transfer"):
+        if has_part(mode):
+            check_compute_present(mode)
+    for library in ("libxell.dll", "libxess_fg.dll"):
+        if has_part("nodll"):
+            os.remove(os.path.join(FOLDER, "Luma", "Bin", "XeSS", library))
+            with frame_generation(f"without {library}", "xess", unavailable=f"no {library} next to Luma"):
+                pass
+
+
 def check_dlssg():
     started, ended = "FG: DLSS-G started", "FG Streamline: shut down with its device"
     # Neither the game's nor a D3D device can use NGX then; the next devices only have DLSS
@@ -1568,9 +1727,70 @@ def check_dlssg_idle():
             pass
 
 
+def check_bridge():
+    """Frame generation in the 64 bit helper, the one of a 32 bit game: each part is a start of the app"""
+    argument = "bridgefsr" if PROVIDER == "FSR FG" else "bridgedlss"
+    started = [f"FG: {PROVIDER} started", "FG bridge: the helper is ready"]
+    helper, real = (os.path.join(FOLDER, name) for name in ("Luma-Upscaler.exe", "Real-Upscaler.exe"))
+
+    def check_reason(name, wanted):
+        info = expect(f"{name}: the state for MCP", "fg_state").get("frame_generation", {})
+        reason = info.get("unavailable_reason", "")
+        check(f"{name}: the reason for the overlay and MCP", wanted in reason and not info.get("generating"), info)
+
+    if has_part("SDR"):
+        with frame_generation("SDR", argument, logged=started, upscales=False, seconds=120) as ready:
+            read_sdr_images()
+            check_frame_rate(ready)
+    # With the upscalers' helper beside it
+    if has_part("HDR10") and has_hdr():
+        with frame_generation("HDR10", argument, output="HDR10", logged=started, seconds=120):
+            pass
+        # AMD's driver offers no HDR to a window on another GPU's display
+        if GPU == "amd" and "the surface can't present HDR10" in read_log(FOLDER):
+            print("  HDR10: the surface can't present it, SDR instead")
+        else:
+            check_logged("HDR10", "presents HDR10")
+    if has_part("id"):  # Tells nothing without what waits for them
+        with frame_generation("a game with present ids", "bridgestarts", "VK_KHR_present_id", logged=started, upscales=False):
+            pass
+    if has_part("wait"):
+        with frame_generation("a game that waits for presents", "VK_KHR_present_id", "VK_KHR_present_wait", unavailable="the game uses VK_KHR_present_wait", upscales=False, idle=True):
+            pass
+    for mode in ("compute", "transfer"):
+        if has_part(mode):
+            check_compute_present(mode, upscales=False, idle=True)
+    if has_part("unshared"):
+        name = "a depth that D3D doesn't have"
+        with frame_generation(name, "bridgefails", upscales=False, LUMA_TEST_UNSHARED="1"):
+            check_reason(name, "the device can't share depth of 640x360 with the 64 bit helper (VkFormat 58)")
+    if any(map(has_part, ("version", "refuse", "old", "auto"))):
+        os.replace(helper, real)
+        shutil.copy2(os.path.join(FOLDER, "Fake-Upscaler.exe"), helper)
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Core", "Effects", "FrameGeneration", "FGBridgeProtocol.hpp"), encoding="utf-8") as file:
+        version = int(re.search(r"VERSION = (\d+);", file.read())[1])
+    for mode, wanted in (("version", f"Luma-Upscaler.exe is of another Luma version (protocol {version + 1}, this one needs {version})"), ("refuse", f"{PROVIDER} refused to start, see Luma-FrameGeneration.log"),
+                         ("old", "Luma-Upscaler.exe has no frame generation or stopped at once (exit code 1)")):
+        if has_part(mode):
+            name = f"the helper: {mode}"
+            with frame_generation(name, "bridgefails", upscales=False, LUMA_TEST_HELPER=mode):
+                check_reason(name, wanted)
+    if has_part("auto"):
+        name = "Auto, when DLSS-G can't start"
+        with frame_generation(name, "bridgestarts", provider="Auto", logged=["FG: DLSS-G started", "DLSS-G could not start, using FSR FG"], upscales=False, LUMA_TEST_HELPER="refusedlss"):
+            info = expect(f"{name}: the state for MCP", "fg_state").get("frame_generation", {})
+            check(f"{name}: FSR FG runs", info.get("active_type") == "FSR FG" and info.get("generating"), info)
+    if has_part("nodll"):
+        os.remove(os.path.join(FOLDER, "Luma", "Bin", "FidelityFXFG", "amd_fidelityfx_framegeneration_dx12.dll"))
+        with frame_generation("without its library", unavailable="Luma-Upscaler.exe or its files are missing", upscales=False, idle=True):
+            pass
+
+
 # What each provider refuses, of what DXVK uses
 WAITS = ("VK_KHR_present_wait", "VK_KHR_present_wait2", "VK_EXT_present_timing", "VK_EXT_swapchain_maintenance1", "VK_KHR_swapchain_maintenance1")
-REFUSED = {"DLSS-G": WAITS, "FSR FG": (*WAITS, "VK_KHR_present_id", "VK_KHR_present_id2", "VK_EXT_full_screen_exclusive", "VK_NV_low_latency2")}
+BRIDGE_REFUSED = (*WAITS, "VK_KHR_shared_presentable_image", "VK_GOOGLE_display_timing")
+REFUSED = dict.fromkeys(("DLSS-G", "FSR FG"), BRIDGE_REFUSED) if X86 else {"DLSS-G": WAITS, "FSR FG": (*WAITS, "VK_KHR_present_id", "VK_KHR_present_id2", "VK_EXT_full_screen_exclusive", "VK_NV_low_latency2")}
+REFUSED["XeSS-FG"] = REFUSED["FSR FG"]
 
 
 def get_used_extensions(log):
@@ -1606,7 +1826,7 @@ def check_dxvk_frame_generation():
         set_output(FOLDER, "SDR", get_frame_generation(provider))
         app_log.clear()
         with running([os.path.join(FOLDER, "DxvkFrameGenerationTest.exe"), MODULE, mode], cwd=FOLDER, env=environment):
-            wait_ready(f"{name}: the app did all its steps", 60)
+            wait_ready(f"{name}: the app did all its steps", 120 if X86 else 60)
             if mode not in ("off", "later"):
                 check_frame_rate(time.time())
         check_app()
@@ -1616,9 +1836,14 @@ def check_dxvk_frame_generation():
         check(f"{name}: DXVK uses none of what the providers refuse", not used & set(hidden), used & set(hidden))
         return used
 
-    run(PROVIDER, PROVIDER, "fsr" if PROVIDER == "FSR FG" else "dlssg", REFUSED[PROVIDER])
+    # Only Streamline can't have a second device: the helper is as FSR's
+    run(PROVIDER, PROVIDER, "xess" if PROVIDER == "XeSS-FG" else "fsr" if PROVIDER == "FSR FG" or X86 else "dlssg", REFUSED[PROVIDER])
     check_logged(PROVIDER, f"FG: {PROVIDER} started")
-    if GPU == "nvidia" and PROVIDER == "DLSS-G":
+    if X86:
+        check_logged(PROVIDER, "FG bridge: the helper is ready")
+        check(f"{PROVIDER}: the driver is told that it's DXVK", "isn't told that the engine is DXVK" not in read_log(FOLDER))
+        run("later", "Off", "later", ())
+    elif GPU == "nvidia" and PROVIDER == "DLSS-G":
         check_logged(PROVIDER, "DXVK shows the game the NVIDIA GPU as such")
         run("Auto", "Auto", "dlssg", REFUSED["FSR FG"], "dxgi.hideNvidiaGpu = False")  # Else Streamline finds no NVIDIA GPU in DXVK's dxgi.dll
         check_logged("Auto", "FG: DLSS-G started")
@@ -1662,8 +1887,9 @@ def check_dxvk_vsync():
 
 
 CHECKS = {"d3d9": check_d3d9, "d3d9old": check_d3d9, "d3d9publishing": check_d3d9_publishing} | dict.fromkeys(("classic", "modern", "upgraded", "upgradedmodern"), check_native) | {
-    "publishing": check_publishing, "effects": check_effects, "uploads": check_uploads, "variants": check_variants, "readback": check_readback, "readbackpublishing": check_readback, "tracking": check_tracking, "ways": check_ways, "motion": check_motion, "passes": check_passes, "passescopied": check_passes, "passesplain": check_passes_plain, "latency": check_latency, "latencygame": check_latency, "latencyids": check_latency, "display": check_display, "surface": check_surface, "reshade": check_reshade, "reshadelayer": check_reshade, "reshadereal": check_reshade,
-    "dlssg": check_dlssg, "dlssgidle": check_dlssg_idle, "fsrfg": check_fsrfg, "fsrfgidle": check_fsrfg_idle, "split": check_split, "recipes": check_recipes, "recipesobjects": check_recipes, "recipespublishing": check_recipes_publishing,
+    "publishing": check_publishing, "effects": check_effects, "uploads": check_uploads, "variants": check_variants, "readback": check_readback, "readbackpublishing": check_readback, "tracking": check_tracking, "trackingdred": check_tracking_dred, "drawcost": check_draw_cost, "lostdevice": check_lost_device, "ways": check_ways, "motion": check_motion, "passes": check_passes, "passescopied": check_passes, "passesplain": check_passes_plain, "latency": check_latency, "latencygame": check_latency, "latencyids": check_latency, "display": check_display, "displaypublishing": check_display_publishing, "surface": check_surface, "reshade": check_reshade, "reshadelayer": check_reshade, "reshadereal": check_reshade,
+    "dlssg": check_dlssg, "dlssgidle": check_dlssg_idle, "fsrfg": check_fsrfg, "fsrfgidle": check_fsrfg_idle, "xessfg": check_xessfg, "xessfgidle": check_xessfg_idle, "fgmeasure": check_fg_measure, "dxvkxessfg": check_dxvk_frame_generation, "split": check_split, "recipes": check_recipes, "recipesobjects": check_recipes, "recipespublishing": check_recipes_publishing,
+    "bridgedlssg": check_bridge, "bridgefsrfg": check_bridge,
     "dxvkdlssg": check_dxvk_frame_generation, "dxvkfsrfg": check_dxvk_frame_generation, "dxvkoffvsync30": check_dxvk_vsync, "dxvkvsync30": check_dxvk_vsync, "dxvkvsync30fsr": check_dxvk_vsync, "dxvkvsync30taa": check_dxvk_vsync, "dxvkvsync5": check_dxvk_vsync}
 CHECKS.get(MODE, check_dxvk)()
 check_splits()

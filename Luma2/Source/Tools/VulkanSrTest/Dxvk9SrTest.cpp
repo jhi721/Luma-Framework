@@ -173,9 +173,8 @@ struct Game
 int main(int argc, char** argv)
 {
    RequireGpuLock();
-   const std::string provider = argc == 4 ? argv[1] : "";
-   const double reply_limit = argc == 4 && atoi(argv[3]) >= 3 ? 4000. : 5000.; // Before DXVK 3.2 gives the device up
-   const HMODULE luma = argc == 4 ? LoadLibraryA(argv[2]) : nullptr;
+   const std::string provider = argc == 3 ? argv[1] : "";
+   const HMODULE luma = argc == 3 ? LoadLibraryA(argv[2]) : nullptr;
    if (!luma)
       Fail("usage: <provider> <the module's vulkan-1.dll> <DXVK's major version>", GetLastError());
    const auto is_ready = reinterpret_cast<bool (*)()>(GetProcAddress(luma, "LumaSrTestReady"));
@@ -339,10 +338,14 @@ int main(int argc, char** argv)
       Report(IsHelperColor(output, OUTPUT), "another device, the helper's image");
    }
    else if (tests_helper)
-      TestHelper(helper, output, reference, OUTPUT, get_provider, get_status, reply_limit, [&](bool reads) { draw_frame(true, reads); });
+      TestHelper(helper, output, reference, OUTPUT, get_provider, get_status, [&](bool reads) { draw_frame(true, reads); });
    else
    {
+      longest = 0.;
+      const uint64_t start = GetTickCount64();
       wait_for("the provider", has_provider);
+      Report(longest < MAX_FRAME, "no frame waits for the provider's preparation", std::format("{:.0f} ms", longest));
+      printf("       the provider's preparation: %.1f s, the longest frame %.0f ms\n", double(GetTickCount64() - start) / 1000., longest);
       test_frames("640x360 to 1280x720");
       game.Reset();
       test_frames("after a reset");

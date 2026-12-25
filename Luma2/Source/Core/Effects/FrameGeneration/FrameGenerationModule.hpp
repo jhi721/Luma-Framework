@@ -140,7 +140,7 @@ struct RuntimeInfo
 {
    Provider provider = Provider::Off;
    std::optional<Type> active_provider;
-   std::string unavailable_reason; // Without one, where the backend tells it
+   std::string unavailable_reason; // Without one, or why it doesn't generate, where the backend tells it
    std::optional<LowLatencyType> active_low_latency;
    bool deferred_to_native_fg = false;
    bool using_d3d12_proxy = false;

@@ -202,6 +202,8 @@ std::string GetIdleFgReason(const Effects::FG::RuntimeInfo& fg)
       return std::format("{} can't present this output mode's format (scRGB): pick HDR10", Effects::FG::GetTypeName(*fg.active_provider));
    if (!fg.has_depth || !fg.has_motion_vectors)
       return "This frame had no depth or motion vectors (menus, loading screens)";
+   if (!fg.unavailable_reason.empty())
+      return fg.unavailable_reason;
    return "The provider skipped this frame";
 }
 
@@ -368,6 +370,8 @@ void DrawSection(const SettingsSection& section, std::optional<bool> force_open,
       const Effects::SR::RuntimeInfo sr = Effects::SR::GetRuntimeInfo();
       if (sr.provider != Effects::SR::Provider::None)
       {
+         if (const std::string status = Effects::SR::GetPreparationStatus(sr); !status.empty())
+            Widgets::Tag(std::format("{} {}", Icons::WARNING, status), Tone::Warning, "The graphics driver compiles its shaders. The first time it can take half a minute.");
          const std::string refusal = Effects::SR::GetRefusal(sr);
          if (sr.drew_this_frame && sr.active_provider != Effects::SR::Type::None)
          {

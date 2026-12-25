@@ -637,6 +637,11 @@ IDXGISwapChain* Display::D3D11::D3D12SwapchainProxy::GetFrameGenerationSwapchain
    return nullptr;
 }
 
+std::shared_ptr<Hooks::Vulkan::InstanceDispatch> Hooks::Vulkan::FindInstance(const void*)
+{
+   return nullptr;
+}
+
 void Log::Write(Level, std::string_view) {}
 
 void Trace::RegisterValue(std::string_view, double (*)()) {}
@@ -666,6 +671,11 @@ std::optional<Type> D3D12::GetSwapchainType(IDXGISwapChain*)
 bool FG::Vulkan::OwnsSwapchain(const Hooks::Vulkan::DeviceDispatch&, VkSwapchainKHR swapchain)
 {
    return game.provider_swapchain != 0 && (uint64_t)swapchain == game.provider_swapchain;
+}
+
+bool FG::Vulkan::PresentsInD3D12(const Hooks::Vulkan::DeviceDispatch&)
+{
+   return false;
 }
 
 bool FG::Vulkan::OwnsLatency(const Hooks::Vulkan::DeviceDispatch&)

@@ -183,7 +183,7 @@ bool Draw(ID3D12GraphicsCommandList* command_list, const DrawOverrides& override
    }
    if (!HasRequiredInputs(inputs))
       return false;
-   const std::optional<Prepared> prepared = PrepareDraw(record, device.Get(), overrides);
+   const std::optional<Prepared> prepared = PrepareDraw(record, record.active_provider, device.Get(), overrides);
    if (!prepared)
       return false;
 

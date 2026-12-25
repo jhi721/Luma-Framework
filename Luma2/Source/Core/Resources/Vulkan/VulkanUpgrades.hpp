@@ -295,6 +295,17 @@ std::span<const VkCommandBuffer> ExecuteCommands(const DeviceDispatch& dispatch,
 bool FollowsCalls(const DeviceDispatch& dispatch);
 // Before a draw or a dispatch of the game's, both only when FollowsCalls
 void OnCall(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, bool compute);
+
+// What a call taught Luma of the images it writes: a seed's are upgraded or scaled from now on, or those a call makes of such ones
+struct Learned
+{
+   bool seed = false;
+   bool propagated = false;
+};
+
+// For the trace, after OnCall: of the call, and of the bind or the pass before it. Null when they had nothing to teach. One with descriptors in memory teaches
+// at its submit, so it's to be read after that.
+std::shared_ptr<const Learned> TakeLearned(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer);
 // Before a submit: the calls whose descriptors the game can write until then
 void OnSubmit(const DeviceDispatch& dispatch, std::span<const VkCommandBuffer> command_buffers);
 

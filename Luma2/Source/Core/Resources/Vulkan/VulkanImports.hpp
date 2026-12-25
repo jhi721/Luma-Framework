@@ -11,8 +11,8 @@
 
 #include "Resources/Vulkan/VulkanResourceAllocator.hpp"
 
-// Textures and fences that another process made in D3D, as images and semaphores of the game's device: a 32 bit game's helper makes them, as
-// Vulkan can't share its own with D3D. The device needs DEVICE_EXTENSIONS and UpscalerFeature::TimelineSemaphore.
+// Textures and fences made in D3D, as images and semaphores of the game's device: a 32 bit game's helper makes them in its process, and XeSS-FG's
+// provider in this one, as Vulkan can't share its own with D3D. The device needs DEVICE_EXTENSIONS and UpscalerFeature::TimelineSemaphore.
 namespace Luma::Resources::Imports::Vulkan {
 using Allocator::Vulkan::AllocatedImage;
 using Allocator::Vulkan::AllocationError;
@@ -22,7 +22,9 @@ using Handle = Microsoft::WRL::Wrappers::HandleT<Microsoft::WRL::Wrappers::Handl
 
 inline constexpr const char* DEVICE_EXTENSIONS[] = {VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME};
 
-// The adapter the other process has to use, or why the device can't import anything
+// Of the card, for a device that isn't made yet
+std::expected<LUID, std::string> FindAdapter(const Hooks::Vulkan::InstanceDispatch& instance, VkPhysicalDevice physical_device);
+// The adapter the other device has to use, or why the device can't import anything
 std::expected<LUID, std::string> GetAdapter(const Hooks::Vulkan::InstanceDispatch& instance, const Hooks::Vulkan::DeviceDispatch& dispatch);
 
 struct ImageDesc
@@ -47,6 +49,12 @@ struct Semaphore
 // A D3D11 or D3D12 fence, as a timeline semaphore with its values. It reads UINT64_MAX once the process that made it has ended, which also
 // ends every wait for it. The handle is closed, whatever the result.
 std::expected<Semaphore, AllocationError> ImportFence(const std::shared_ptr<Owner>& owner, Handle handle);
+
+// One of the device's own, at 0
+std::expected<Semaphore, AllocationError> CreateTimeline(const std::shared_ptr<Owner>& owner);
+
+// A handle that the other process gave this one in their message, which has 0 for none from then on
+Handle TakeHandle(uint64_t& value);
 
 // The images stay in VK_IMAGE_LAYOUT_GENERAL, where the other device expects them. Each hand-over needs the fence too: signaled after GiveImages,
 // waited for before TakeImages. `family`: the command buffer's.

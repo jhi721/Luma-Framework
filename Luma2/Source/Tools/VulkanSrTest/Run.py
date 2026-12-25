@@ -15,6 +15,7 @@ APP_SOURCE, DXVK_SOURCE, REFUSING_SOURCE = (os.path.join(SOURCE, file) for file 
 # refusing: without DLSS's dll, and FSR's makes no context for an output 1280 wide. failing: FSR 3 is chosen, and none of its draws works. lumataa: Luma leaves the game's device alone.
 # fsr4, fsr4rdna2, fsr4lite: with each of its INT8 models. AMD's library has them for the Radeon RX 6000 and later, and Luma for other vendors' cards: none for
 # the small integrated Radeon ones before RDNA 3.
+# fsr3combined, and fsr4lite too: on a card without separateDepthStencilLayouts, where FSR gets a copy of the depth that has a stencil.
 # measure: only when it's asked for. The GPU time, the video memory and the image of each upscaler, and its images in the run's folder (Publishing's build).
 RUNS = {
     "nvidia-classic": "DLSS",
@@ -28,6 +29,7 @@ RUNS = {
     "nvidia-fsr4": "FSR 4",
     "nvidia-fsr4rdna2": "FSR 4",
     "nvidia-fsr4lite": "FSR 4",
+    "nvidia-fsr3combined": "FSR 3",
     "nvidia-xess": "XeSS",
     "nvidia-lumataa": "Luma TAA",
     "nvidia-lumataalow": "Luma TAA",
@@ -40,6 +42,7 @@ RUNS = {
     "amd-refusing": "Luma TAA",
     "amd-failing": "Luma TAA",
     "amd-fsr3": "FSR 3",
+    "amd-fsr3combined": "FSR 3",
     "amd-xess": "XeSS",
     "amd-lumataa": "Luma TAA",
     "amd-lumataalow": "Luma TAA",
@@ -47,17 +50,19 @@ RUNS = {
 }
 # What the 64 bit helper of a 32 bit app may do: the real one is ended between two frames, the others are FakeUpscaler.cpp's. It's of another version, starts late,
 # refuses the draws, replies late, dies while the queue waits, or never replies: the app waits for its image, or only presents, or the driver doesn't end
-# the queue's wait with the helper (hangfences). The app destroys its device while the helper
+# the queue's wait with the helper (hangfences). It needs 30 seconds to prepare DLSS, can't, or ends each time it tries. The app destroys its device while the helper
 # has a draw, or owes only the reply.
-HELPERS = ("killed", "version", "late", "refuse", "slow", "die", "hang", "hangpresent", "hangfences", "destroy", "noreply")
+HELPERS = ("killed", "version", "late", "refuse", "slow", "die", "hang", "hangpresent", "hangfences", "prepare", "preparerefused", "prepareends", "destroy", "noreply")
 # A D3D9 game on DXVK 3 and, with DXVK_OLD set to the folder of a 32 bit d3d9.dll, on 2.x
 DXVK = {"d3d9": os.path.join(os.environ["DXVK"], "x32") if "DXVK" in os.environ else None, "d3d9old": os.environ.get("DXVK_OLD")} if X86 else {}
-DXVK_HELPERS = ("slow", "die", "hang", "hangpresent", "hangfences", "destroy", "noreply")
+DXVK_HELPERS = ("slow", "die", "hang", "hangpresent", "hangfences", "prepare", "destroy", "noreply")
 MEASURE = [] if X86 else ["nvidia-measurepublishing"]
 if X86:  # The upscalers are the helper's, for D3D11, where FSR 3 needs no dll: the runs about the Vulkan ones are left out
-    RUNS = {name: "FSR 3" if name.endswith("nodll") else provider for name, provider in RUNS.items() if not name.endswith(("olddll", "refusing", "failing", "rdna2", "lite"))}
+    RUNS = {name: "FSR 3" if name.endswith("nodll") else provider for name, provider in RUNS.items() if not name.endswith(("olddll", "refusing", "failing", "combined", "rdna2", "lite"))}
     RUNS |= {f"{gpu}-{helper}": "DLSS" for gpu in ("nvidia", "amd") for helper in HELPERS if (gpu, helper) != ("amd", "killed")}
     RUNS |= {f"{gpu}-{version}": {"nvidia": "DLSS", "amd": "FSR 3"}[gpu] for gpu in ("nvidia", "amd") for version, folder in DXVK.items() if folder}
+    # After a new build of the helper, the driver has to compile its shaders first, which takes up to half a minute
+    RUNS |= {f"nvidia-{version}fsr4": "FSR 4" for version, folder in DXVK.items() if folder}
     RUNS |= {f"{gpu}-{version}{helper}": "DLSS" for gpu in ("nvidia", "amd") for version, folder in DXVK.items() if folder for helper in DXVK_HELPERS}
 
 
@@ -121,4 +126,4 @@ if X86 or any("-bridge" in name for name in runs):
 if any("-bridge" in name for name in runs):
     options = ("/O2", "/external:W0", "/external:I", os.path.join(Builds.LUMA2, "External", "Vulkan"), "/I", Builds.CORE, "/DLUMA_USE_SR_BRIDGE=1")
     Builds.build_programs([Builds.Program(BRIDGE_APP + ".exe", (APP_SOURCE,), options, ("user32.lib",))], {"x64": OUT}, {"x64": ("x64", ())})
-do_runs(runs, do_run, skipped=[] if sys.argv[1:] else [*([] if X86 or has_bridge else ["the bridge runs, VulkanSrBridgeTest and the Win32 VulkanSrTest aren't built"]), *(f"the {version} runs, {variable} isn't set" for version, variable in (("d3d9", "DXVK"), ("d3d9old", "DXVK_OLD")) if version in DXVK and not DXVK[version])])
+do_runs(runs, do_run, dxvk=[run for run in runs if "-d3d9" in run], skipped=[] if sys.argv[1:] else [*([] if X86 or has_bridge else ["the bridge runs, VulkanSrBridgeTest and the Win32 VulkanSrTest aren't built"]), *(f"the {version} runs, {variable} isn't set" for version, variable in (("d3d9", "DXVK"), ("d3d9old", "DXVK_OLD")) if version in DXVK and not DXVK[version])])

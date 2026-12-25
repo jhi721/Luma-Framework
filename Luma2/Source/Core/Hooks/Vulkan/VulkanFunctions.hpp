@@ -249,6 +249,8 @@ using PFN_vkCmdEndRendering2 = PFN_vkCmdEndRendering2KHR;
    X(AcquireFullScreenExclusiveModeEXT) \
    X(ReleaseFullScreenExclusiveModeEXT) \
    X(GetDeviceFaultInfoEXT) \
+   X(SetDebugUtilsObjectNameEXT) \
+   X(CmdWriteBufferMarkerAMD) \
    X(GetDescriptorSetLayoutBindingOffsetEXT) \
    X(CreateFence) \
    X(DestroyFence) \

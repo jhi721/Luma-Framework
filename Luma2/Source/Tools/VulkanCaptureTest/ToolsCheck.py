@@ -40,7 +40,7 @@ TOOLS_CALLS = ["ExtendedPS", "SecondaryFirstPS", "SecondaryLastPS", "SecondaryCS
                "SignedPS", "SignedPS", "SignedPS", "IntegerMsaaPS", "StencilPS", "ObjectPS", "ObjectPS", "ObjectCS", "GeneratedCS", *(["PickedCS"] if PICKS else []), "RayGen",
                "vkCmdClearColorImage", "InputsPS", "InputsPS", "PushedPS", "LatePS", "InputsCS", "InputsCS",
                "vkCmdCopyBuffer", "vkCmdCopyBufferToImage", "vkCmdCopyImage", "vkCmdBlitImage", "vkCmdClearColorImage", "vkCmdResolveImage2"]
-LAST_CALLS = ["vkCmdClearDepthStencilImage", "PresentPS", "PresentPS", "DepthCS", "Present"]
+LAST_CALLS = ["vkCmdClearDepthStencilImage", "PresentPS", "PresentPS", "DepthCS", "DisplayComposition", "DisplayComposition", "Present"]  # Luma's composition, for each window
 IMAGES = ([0.75, 0.5, 0.25], [0.25, 0.5, 0.75])  # The two windows'
 
 
@@ -128,6 +128,27 @@ def check_readbacks(index):
         read(f"the swapchain at {place} of the present", IMAGES[place], tolerance=0.003, view="swapchain", slot=place)
     fails("a swapchain the present doesn't have", "the present has 2 swapchains", "read_resource", view="swapchain", slot=2)
     fails("a secondary draw's target with them", "1 later draws or clears", "read_pass", hash=by_name["SecondaryFirstPS"], reads=["srv:1", "rtv:0"])
+
+
+def check_composition(entries):
+    """Luma's own draw to each window, which the tools read as they read a call of the game's"""
+    calls = [entry["index"] for entry in entries if entry.get("name") == "DisplayComposition"]
+    for place, call in enumerate(calls):
+        name = f"composition {place}"
+        details_of(name, call, draw={"vertex_count": 4}, rtvs={"slot": 0}, srvs={"slot": 0}, samplers={"slot": 0})
+        read(f"{name}'s game image", IMAGES[place], tolerance=0.003, index=call, view="srv", slot=0)
+        read(f"{name}'s target", IMAGES[place], tolerance=0.003, index=call)
+        reads = expect(f"{name}'s views of one frame", "read_pass", index=call, reads=["srv:0", "rtv:0"]).get("reads", [])
+        check(f"{name}'s views are both read", len(reads) == 2 and not any("error" in entry for entry in reads), reads)
+        slots = {entry.get("resource"): entry.get("slot") for entry in expect(name, "trace_get", index=call).get("cbs", []) if entry.get("space") == 7}
+        check(f"{name}'s constant buffers", "LumaComposition" in slots, slots)
+        constants = expect(f"{name}'s constants", "read_cbuffer", index=call, slot=slots.get("LumaComposition", 0), space=7)
+        dwords = re.findall("0x(\\w+)", constants.get("rows", [""])[0])
+        # LumaCompositionData: sRGB, the stages, a game image of the window's size
+        check(f"{name}'s constants' values", constants.get("resource") == "LumaComposition" and dwords[:1] == ["00000002"] and dwords[2:4] == ["3F800000"] * 2, constants)
+        state = expect(f"{name}'s target to show", "debug_draw", index=call)
+        check(f"{name}'s target is shown", state.get("shown") and not state.get("problem"), state)
+        expect("the debug draw off", "debug_draw", off=True)
 
 
 def check_debug_draw(index):
@@ -491,6 +512,7 @@ def check_tools():
     check_trace(index)
     check_readbacks(index)
     check_transfers()
+    check_composition(entries)
     check_debug_draw(index)
     check_frozen_inputs()
     check_disabled_blends()

@@ -8,8 +8,10 @@
 // replies with the completion event. All handle values refer to the host process.
 // Who creates the fence and the textures is settled by Initialize. A D3D11 host gives its fence there, and its textures with each Draw.
 // A Vulkan one can't share its own with D3D11: it gives no fence, the helper replies with two, and Command::Create asks for the textures.
+// Command::Prepare makes the provider for "settings", and draws with it into textures of the helper's own, of the sizes and formats in "create"
+// (without a missing input's). It takes as long as the drivers take to compile, up to half a minute, so that no Draw of the same settings does.
 namespace Luma::Effects::SR::Bridge {
-inline constexpr uint32_t VERSION = 6;
+inline constexpr uint32_t VERSION = 7;
 inline constexpr int EXIT_OTHER_VERSION = 2; // Of the helper's process
 inline constexpr size_t TEXTURES = 7; // INPUT_BINDINGS order
 inline constexpr size_t PROVIDERS = 5; // SR::Type order
@@ -18,7 +20,8 @@ enum class Command : uint32_t
    Initialize,
    Draw,
    Shutdown,
-   Create
+   Create,
+   Prepare
 };
 
 #pragma pack(push, 8)
@@ -48,6 +51,8 @@ struct Frame
 struct TextureInfo
 {
    uint32_t width, height, format, reserved; // DXGI_FORMAT. A width of 0: no such texture.
+
+   bool operator==(const TextureInfo&) const = default;
 };
 
 struct alignas(8) Message
@@ -61,7 +66,7 @@ struct alignas(8) Message
    Configuration settings;
    Frame frame;
    ProviderInfo providers[PROVIDERS];
-   // Create's. The handles of the new textures are in "textures", those of the previous ones aren't touched. The host closes all of them,
+   // Create's and Prepare's. For Create the handles of the new textures are in "textures", those of the previous ones aren't touched. The host closes all of them,
    // also the ones it gets without "success".
    TextureInfo create[TEXTURES];
    // Of a helper that gives the fences: it signals this one, and the host only "fence". A helper that ends leaves its fence at the highest value,

@@ -62,6 +62,16 @@ Levels GetLevels()
       output.Append(corners[i]);
 }
 
+// Until the second value is set, which nothing does: the driver gives up the device (nvidia-lostdevice)
+[[vk::binding(0, 0)]] globallycoherent RWByteAddressBuffer rw_endless;
+
+[numthreads(1, 1, 1)] void EndlessCS()
+{
+   uint count = 0;
+   while (rw_endless.Load(4) != 0xFFFFFFFF)
+      rw_endless.InterlockedAdd(0, 1, count);
+}
+
 #if __SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 5
 struct Payload
 {

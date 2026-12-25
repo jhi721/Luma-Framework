@@ -30,8 +30,10 @@
 #include "Passes.hpp"
 #include "Splits.hpp"
 #include "Steps.hpp"
+#include "TracedFrame.hpp"
 #include "Tracking.hpp"
 #include "Variants.hpp"
+#include "Display/DisplayComposition.hpp"
 #include "Effects/FrameGeneration/FrameGenerationKeys.hpp"
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
 #include "Compatibility/ReShade/Vulkan/VulkanReShade.hpp"
@@ -44,6 +46,7 @@
 #include "Hooks/InputHooks.hpp"
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 #include "Hooks/Vulkan/VulkanFeatureHooks.hpp"
+#include "Notifications/NotificationsModule.hpp"
 #include "Resources/ResourceAllocator.hpp"
 #include "Resources/ResourceKeys.hpp"
 #include "Resources/ResourceScaling.hpp"
@@ -54,11 +57,13 @@
 #include "Settings/SettingsStorage.hpp"
 #include "Shaders/ShaderKeys.hpp"
 #include "Shaders/ShaderOutputClamp.hpp"
+#include "Shaders/ShadersModule.hpp"
 #include "Shaders/Vulkan/VulkanVariants.hpp"
 #include "System/Modules.hpp"
 #include "System/MonitorDisplay.hpp"
 #include "System/Vulkan/VulkanAdapter.hpp"
 #include "Trace/DebugDraw.hpp"
+#include "Trace/FrameCapture.hpp"
 #include "Trace/ResourceReadback.hpp"
 #include "Trace/RuntimeStatus.hpp"
 #include "Tracking/Vulkan/VulkanPasses.hpp"
@@ -79,6 +84,7 @@ constexpr uint32_t SIZE = 64;
 constexpr uint32_t SOURCE_MIPS = 9; // Of the app's source image, cleared in its first frame
 constexpr VkFormat FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr std::array<float, 4> PASS_COLOR = {0.5f, 0.25f, 0.125f, 1.f};
+constexpr std::array<float, 4> TEST_COMPOSITION = {0.5f, 0.25f, 0.75f, 1.f};
 constexpr std::array<std::string_view, 29> TEXTURES = {"test_rt", "test_rt_2", "test_uav", "test_never", "test_copy", "test_reference", "test_sized", "test_copied",
    "test_scaled", "test_rgba", "test_alpha", "test_mips", "test_karis_source", "test_karis", "test_lut_source", "test_lut", "test_async", "test_threads", "test_kept",
    "test_upload", "test_upload_graphics", "test_upload_compute", "test_upload_beside", "test_upload_large", "test_upload_later", "test_original",
@@ -949,7 +955,7 @@ extern "C" __declspec(dllexport) bool LumaReShadeRunsBelow(const void* table)
 }
 
 // One of the scene's images, into Luma's texture of the name
-void TagSceneImage(const Game::Vulkan::Call& call, Math::uint2 size, Scene::Input input, uint64_t name, VkFormat format)
+void TagSceneImage(const Game::Vulkan::Call& call, Math::uint2 output, Math::uint2 size, Scene::Input input, uint64_t name, VkFormat format)
 {
    const Hooks::Vulkan::DeviceFunctions& vk = Hooks::Vulkan::FindDevice(call.device)->functions;
    const auto texture = Database::GetTexture(call.device, name, size.x, size.y, format, 0);
@@ -966,7 +972,7 @@ void TagSceneImage(const Game::Vulkan::Call& call, Math::uint2 size, Scene::Inpu
       .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
    vk.CmdPipelineBarrier(call.command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
    const VkBufferImageCopy region = {
-      .bufferOffset = VkDeviceSize(input) * size.x * size.y * sizeof(uint32_t), .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {size.x, size.y, 1}};
+      .bufferOffset = VkDeviceSize(input) * output.x * output.y * sizeof(uint32_t), .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {size.x, size.y, 1}};
    vk.CmdCopyBufferToImage(call.command_buffer, scene, texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
    std::swap(barrier.srcAccessMask, barrier.dstAccessMask);
    std::swap(barrier.oldLayout, barrier.newLayout);
@@ -980,29 +986,32 @@ DrawResult OnFrameGenerationCall(const Game::Vulkan::Call& call)
    if (!tags_frame_generation || !call.dispatch)
       return DrawResult::None;
    const Math::uint2 size = call.device_data->GetResolutions().output;
-   const auto tag = [&](uint64_t name, VkFormat format, uint32_t texel) {
+   const Math::uint2 render = {size.x / Scene::GetRenderDivisor(), size.y / Scene::GetRenderDivisor()};
+   const auto tag = [&](uint64_t name, Math::uint2 size, VkFormat format, uint32_t texel) {
       const std::vector<uint32_t> data(size_t(size.x) * size.y, texel);
       Database::GetTexture(call.device, name, TextureDesc{.width = size.x, .height = size.y, .format = format, .data = GetBytes(data)});
       Database::TagResource(call.command_buffer, name);
    };
    if (scene)
    {
-      TagSceneImage(call, size, Scene::Input::Depth, Database::Scene::DEPTH, VK_FORMAT_R32_SFLOAT);
-      TagSceneImage(call, size, Scene::Input::MotionVectors, Database::Scene::MOTION_VECTORS, VK_FORMAT_R16G16_SFLOAT);
-      TagSceneImage(call, size, Scene::Input::Hudless, Database::Fg::HUDLESS, VK_FORMAT_B8G8R8A8_UNORM);
-      TagSceneImage(call, size, Scene::Input::Ui, Database::Fg::UI, VK_FORMAT_B8G8R8A8_UNORM);
+      TagSceneImage(call, size, render, Scene::Input::Depth, Database::Scene::DEPTH, VK_FORMAT_R32_SFLOAT);
+      TagSceneImage(call, size, render, Scene::Input::MotionVectors, Database::Scene::MOTION_VECTORS, VK_FORMAT_R16G16_SFLOAT);
+      TagSceneImage(call, size, size, Scene::Input::Hudless, Database::Fg::HUDLESS, VK_FORMAT_B8G8R8A8_UNORM);
+      TagSceneImage(call, size, size, Scene::Input::Ui, Database::Fg::UI, VK_FORMAT_B8G8R8A8_UNORM);
    }
    else
    {
-      tag(Database::Scene::DEPTH, VK_FORMAT_R32_SFLOAT, std::bit_cast<uint32_t>(0.5f));
-      tag(Database::Scene::MOTION_VECTORS, VK_FORMAT_R16G16_SFLOAT, 0);
-      tag(Database::Fg::HUDLESS, VK_FORMAT_B8G8R8A8_UNORM, 0xFF804020); // Not the color the app presents
-      tag(Database::Fg::UI, VK_FORMAT_B8G8R8A8_UNORM, 0);
+      // D3D has no such order of channels, so the 64 bit helper can't get it
+      static const bool unshared = GetEnvironmentVariableA("LUMA_TEST_UNSHARED", nullptr, 0) != 0;
+      tag(Database::Scene::DEPTH, render, unshared ? VK_FORMAT_A2R10G10B10_UNORM_PACK32 : VK_FORMAT_R32_SFLOAT, std::bit_cast<uint32_t>(0.5f));
+      tag(Database::Scene::MOTION_VECTORS, render, VK_FORMAT_R16G16_SFLOAT, 0);
+      tag(Database::Fg::HUDLESS, size, VK_FORMAT_B8G8R8A8_UNORM, 0xFF804020); // Not the color the app presents
+      tag(Database::Fg::UI, size, VK_FORMAT_B8G8R8A8_UNORM, 0);
    }
    // NGX is shared with DLSS-G
-   const Camera camera = {.jitter_pixels = {scene_jitter.x, scene_jitter.y}, .mvs_scale = {float(size.x), float(size.y)}, .vert_fov = 1.f, .near_plane = 0.1f, .far_plane = 1000.f};
-   call.device_data->SetRenderResolution(size, &camera);
-   tag(Database::Sr::COLOR, VK_FORMAT_B8G8R8A8_UNORM, 0xFF804020);
+   const Camera camera = {.jitter_pixels = {scene_jitter.x, scene_jitter.y}, .mvs_scale = {float(render.x), float(render.y)}, .vert_fov = 1.f, .near_plane = 0.1f, .far_plane = 1000.f};
+   call.device_data->SetRenderResolution(render, &camera);
+   tag(Database::Sr::COLOR, render, VK_FORMAT_B8G8R8A8_UNORM, 0xFF804020);
    Database::GetTexture(call.device, Database::Sr::OUTPUT, size.x, size.y, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
    Database::TagResource(call.command_buffer, Database::Sr::OUTPUT);
    upscales = Effects::SR::Draw(call.command_buffer, {.auto_exposure = true}) && Effects::SR::GetActiveType(call.device) == Effects::SR::Type::Dlss;
@@ -1019,11 +1028,28 @@ extern "C" __declspec(dllexport) const char* LumaFrameGenerationState()
    return result.c_str();
 }
 
+// Why the last present had no generated frames, empty when nothing tells
+extern "C" __declspec(dllexport) const char* LumaFrameGenerationReason()
+{
+   static std::string result;
+   result = Effects::FG::GetRuntimeInfo().unavailable_reason;
+   return result.c_str();
+}
+
 // From the next call on
 extern "C" __declspec(dllexport) void LumaFrameGenerationScene(VkBuffer buffer, Scene::Jitter jitter)
 {
    scene = buffer;
    scene_jitter = jitter;
+}
+
+// False while its shaders compile, as with an empty cache. Then takes away the message about them, which is over the app's images.
+extern "C" __declspec(dllexport) bool LumaShadersReady()
+{
+   if (Shaders::IsCompiling())
+      return false;
+   Notifications::ClearToasts();
+   return true;
 }
 
 extern "C" __declspec(dllexport) bool LumaFrameGenerationUpscales()
@@ -1191,6 +1217,12 @@ extern "C" __declspec(dllexport) bool LumaSettingSet(const char* key, const char
    return value && Settings::Set(key, *value);
 }
 
+// The files again. As the dev MCP does, on the presenting thread.
+extern "C" __declspec(dllexport) void LumaReloadShaders()
+{
+   Shaders::Load();
+}
+
 extern "C" __declspec(dllexport) void LumaSwapchainEdit(SwapchainEdit edit)
 {
    swapchain_edit = edit;
@@ -1213,11 +1245,24 @@ extern "C" __declspec(dllexport) bool LumaWantsHdr10Plus()
    return System::Display::WantsHdr10PlusGaming();
 }
 
+// Upgraded and alive
+extern "C" __declspec(dllexport) uint32_t LumaUpgradedImages()
+{
+   return Resources::Upgrade::Vulkan::GetStats().images;
+}
+
 // More than the report of a lost device keeps
 extern "C" __declspec(dllexport) void LumaRecordPasses()
 {
    for (int i = 0; i < 20; i++)
-      Validation::Vulkan::RecordPass(std::format("pass {}", i));
+      Validation::Vulkan::RecordPass(VK_NULL_HANDLE, std::format("pass {}", i));
+}
+
+// As when a call on it had told so
+extern "C" __declspec(dllexport) void LumaReportLost(VkDevice game_device)
+{
+   if (const auto dispatch = Hooks::Vulkan::FindDevice(game_device))
+      Validation::Vulkan::ReportDeviceLost(*dispatch, "the test");
 }
 
 // Opens or closes the overlay, with its HDR brightness. How many frames its window has had, 0 without one.
@@ -1360,6 +1405,32 @@ extern "C" __declspec(dllexport) void LumaScalingCount(uint32_t* viewports, uint
    *viewports = stats.viewport_rescales;
    *scissors = stats.scissor_rescales;
    *overlaps = stats.cross_thread_overlaps;
+}
+
+// See TraceFunction
+extern "C" __declspec(dllexport) bool LumaTrace([[maybe_unused]] bool request, TracedFrame* last)
+{
+   *last = {};
+#if DEVELOPMENT
+   using Trace::Capture::Event;
+   if (request)
+      Trace::Capture::Request();
+   if (const std::shared_ptr<const Trace::Capture::Frame> frame = Trace::Capture::GetLast())
+   {
+      const auto is_composition = [](const Event& event) { return event.type == Trace::Capture::EventType::LumaPass && event.name == Resources::Database::GetName(Display::Composition::PIXEL_SHADER); };
+      *last = {
+         .captures = frame->id,
+         .presents = uint32_t(std::ranges::count(frame->events, Trace::Capture::EventType::Present, &Event::type)),
+         .compositions = uint32_t(std::ranges::count_if(frame->events, is_composition)),
+         .ends_with_composition = frame->events.size() > 1 && is_composition(frame->events[frame->events.size() - 2]),
+         .seeds = uint32_t(std::ranges::count(frame->events, true, &Event::chain_seed)),
+         .propagated = uint32_t(std::ranges::count(frame->events, true, &Event::chain_propagated)),
+      };
+   }
+   return Trace::Capture::IsCapturing();
+#else
+   return false;
+#endif
 }
 
 extern "C" __declspec(dllexport) uint32_t LumaScalingRunPasses(bool run)
@@ -1565,6 +1636,12 @@ void Luma::Game::Init()
    for (const std::string_view name : TEXTURES)
       Database::RegisterRuntimeTexture(name);
    Database::RegisterRuntimeTexture("test_idle", Database::Invalidation::Idle);
+   // A mod's own, which only DisplayTest's composition shader reads
+   Database::Register({.name_hash = "TestComposition"_h,
+      .name = "TestComposition",
+      .kind = Database::Kind::ConstantBuffer,
+      .size = sizeof(TEST_COMPOSITION),
+      .write = [](std::span<std::byte> destination, const Database::CustomData&, const Database::WriteTarget&) { std::memcpy(destination.data(), TEST_COMPOSITION.data(), sizeof(TEST_COMPOSITION)); }});
 #if DEVELOPMENT
    Settings::Register(TEST_SETTINGS);
 #endif

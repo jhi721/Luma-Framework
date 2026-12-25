@@ -18,6 +18,7 @@
 #include "Resources/ResourceMirrors.hpp"
 #include "Resources/SamplerMirrors.hpp"
 #include "Utils/Vulkan/VulkanChain.hpp"
+#include "Utils/Vulkan/VulkanLayers.hpp"
 #include "Validation/Validation.hpp"
 
 namespace Luma {
@@ -258,6 +259,8 @@ InstanceRequirements::InstanceRequirements(const VkInstanceCreateInfo& game_info
       for (const char* extension : FRAME_GENERATION_INSTANCE_EXTENSIONS)
          add(extension);
    }
+   if (Validation::WantsDred())
+      add(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 
    changed = application.apiVersion != game_version || extensions.size() != game_info.enabledExtensionCount;
    if (!changed)
@@ -288,8 +291,16 @@ DeviceRequirements::DeviceRequirements(const VkDeviceCreateInfo& game_info, VkPh
       AddOptional(physical_device, *instance_dispatch, available, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT, offsetof(VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT, swapchainMaintenance1));
    if (Validation::WantsDred())
+   {
       AddOptional(physical_device, *instance_dispatch, available, VK_EXT_DEVICE_FAULT_EXTENSION_NAME, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT,
          offsetof(VkPhysicalDeviceFaultFeaturesEXT, deviceFault));
+      // Its reports are messages of VK_EXT_debug_utils, which the instance must have. With it the validation layer passes the driver's handles on, and NVIDIA's
+      // driver gives new images those of a retired swapchain that still exists: the layer then takes images that live for destroyed ones.
+      if (!Utils::Vulkan::IsValidationLayerLoaded() && instance_dispatch->get_instance_proc_addr && instance_dispatch->get_instance_proc_addr(instance_dispatch->instance, "vkCreateDebugUtilsMessengerEXT"))
+         AddOptional(physical_device, *instance_dispatch, available, VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME,
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT, offsetof(VkPhysicalDeviceAddressBindingReportFeaturesEXT, reportAddressBinding));
+      AddExtension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME, available);
+   }
    if (instance_dispatch->api_version < VK_API_VERSION_1_1)
       AddExtension(LAYOUT_DEVICE_EXTENSION, available);
    std::vector<VkBool32 VkPhysicalDeviceFeatures::*> wanted;

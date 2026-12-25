@@ -26,6 +26,7 @@
 #include "VulkanApp.hpp"
 // After it, which has the functions of its own
 #include "../VulkanDrawTest/Live.hpp"
+#include "../VulkanDrawTest/TracedFrame.hpp"
 
 namespace {
 // The swapchain's aspect ratio: the rules' size filters take the images for part of the frame
@@ -1906,7 +1907,8 @@ struct ChainFrame
 // ColorPS is named, so what it draws to is upgraded, and from there it goes on: to what that is copied to, and what shaders make of it. Each
 // step is learned when the one before it is upgraded, a round later. `state` is what an earlier start left: nothing ("first"), all ("again"),
 // all but only copies go on now ("direct"), or only what ColorPS draws to, the rules having changed ("dropped").
-ChainFrame TestChains(std::string_view state)
+// `trace`: null without the module of VulkanDrawTest.
+ChainFrame TestChains(std::string_view state, Swapchain& swapchain, TraceFunction trace)
 {
    constexpr VkImageUsageFlags SAMPLED = VK_IMAGE_USAGE_SAMPLED_BIT | TRANSFER;
    constexpr VkImageCreateFlags MUTABLE = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
@@ -1979,11 +1981,20 @@ ChainFrame TestChains(std::string_view state)
       expect("a storage image the shader doesn't write", unwritten, 0, false);
       BindImage(2, written);
 
+      // They're learned at the submit, in the round after the source's: once each
+      TracedFrame traced;
+      const bool is_traced = trace && round > 0 && StartTrace(trace, [&] { Present(swapchain, BRIGHT); }, traced);
       for (const bool in_secondary : {false, true})
       {
          const Image target = make(SAMPLED | VK_IMAGE_USAGE_STORAGE_BIT | (in_secondary ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0), {.flags = in_secondary ? 0 : MUTABLE | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT});
          copy_from_memory.Copy(source, target, in_secondary);
          expect(in_secondary ? "what one in a secondary command buffer writes, its descriptors in memory" : "what one with descriptors in memory writes", target, 2, draws);
+      }
+      if (is_traced)
+      {
+         Present(swapchain, BRIGHT);
+         trace(false, &traced);
+         Expect("the trace's calls with descriptors in memory that taught Luma, round " + std::to_string(round), traced.seeds == 0 && traced.propagated == (round == 1 ? 2u : 0u), std::to_string(traced.seeds) + " seeds, " + std::to_string(traced.propagated) + " chained");
       }
    }
    vkDestroyPipeline(device, multisampled, nullptr);
@@ -2000,6 +2011,7 @@ struct ScalingModule
    void (*count)(uint32_t* viewports, uint32_t* scissors, uint32_t* overlaps) = nullptr;
    void (*render)(uint32_t width, uint32_t height) = nullptr; // The resolution the game renders at
    void (*seeded)(uint32_t* scaled, uint32_t* viewport_width) = nullptr; // What the last draw of TwoPS had
+   TraceFunction trace = nullptr;
    uint32_t (*run_passes)(bool run) = nullptr; // Whether the draws get a pass of Luma's before them. Returns how many did.
 
    void Open() const { set(true, SIZE.width, SIZE.height); }
@@ -3105,9 +3117,17 @@ ScalingFrame TestResources(const ScalingModule& scaling, bool again, Swapchain& 
    for (const bool known : {false, true})
    {
       const bool scaled = again || known;
+      // The first frame is the one that teaches Luma, but for a start with the last one's file
+      TracedFrame traced;
+      const bool is_traced = !known && StartTrace(scaling.trace, [&] { Present(swapchain, BRIGHT); }, traced);
       frame = CreateScaledFrame(RENDER);
       TestScaledFrame(scaling, known ? "made again" : "made first", frame, RENDER, WINDOW, scaled ? WINDOW : RENDER, again, scaled, again);
       blit(known ? "the swapchain, made again" : "the swapchain, made first");
+      if (is_traced)
+      {
+         scaling.trace(false, &traced);
+         Expect("the trace's calls that taught Luma", again ? traced.seeds == 0 && traced.propagated == 0 : traced.seeds > 0 && traced.propagated > 0, std::to_string(traced.seeds) + " seeds, " + std::to_string(traced.propagated) + " chained");
+      }
       if (known)
          break;
       // The game makes one of a pass's two again: until the other one is too, the pass has the game's size
@@ -4137,7 +4157,7 @@ int main(int argc, char** argv)
    ScalingFrame scaling_frame;
    ScalingModule scaling_module;
    if (chains)
-      chain_frame = TestChains(argv[6]);
+      chain_frame = TestChains(argv[6], swapchain, reinterpret_cast<TraceFunction>(GetProcAddress(vulkan, "LumaTrace")));
    else if (scaling)
    {
       const auto load = [&](auto& function, const char* name) {
@@ -4151,6 +4171,7 @@ int main(int argc, char** argv)
       load(scaling_module.render, "LumaScalingRender");
       load(scaling_module.seeded, "LumaScalingSeeded");
       load(scaling_module.run_passes, "LumaScalingRunPasses");
+      load(scaling_module.trace, "LumaTrace");
       scaling_frame = resources ? TestResources(scaling_module, strcmp(argv[6], "again") == 0, swapchain) : dimensions ? TestDimensions(scaling_module)
                                                                                                                        : TestScaling(scaling_module, swapchain);
    }

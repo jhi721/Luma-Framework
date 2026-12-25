@@ -98,6 +98,14 @@ struct State;
 } // namespace MotionVectors
 } // namespace Effects
 
+namespace Validation {
+namespace Vulkan {
+namespace Progress {
+struct DeviceState;
+} // namespace Progress
+} // namespace Vulkan
+} // namespace Validation
+
 namespace Hooks {
 namespace Vulkan {
 // Vulkan loader dispatch key: the first pointer-sized word of every dispatchable handle
@@ -252,6 +260,8 @@ struct DeviceDispatch
    std::shared_ptr<Tracking::Vulkan::Objects> objects;
    // Of the split command buffers, null when the game's module doesn't ask for them: `functions` then record on their parts. Set before the game gets the device.
    std::shared_ptr<Tracking::Vulkan::Splits::DeviceState> splits;
+   // Of the report of a lost device, null without Validation::WantsDred: `functions` then write how far the GPU got too. Set before the game gets the device.
+   std::shared_ptr<Validation::Vulkan::Progress::DeviceState> progress;
    // The upgraded images and what follows them, null when nothing is upgraded. Set before the game gets the device.
    std::shared_ptr<Resources::Upgrade::Vulkan::DeviceState> upgrades;
    // The images made again when the settings change, null when nothing is upgraded. Set before the game gets the device.

@@ -41,7 +41,10 @@ SINCE = DriverErrors.get_time()
 NOT_RUN = 1, "  FAIL not run: a display driver logged an error"
 stopped = threading.Event()  # By such an error: nothing starts anymore
 running, running_lock = set(), threading.Lock()  # The check scripts
-SLOTS = threading.BoundedSemaphore(int(os.environ.get("LUMA_TEST_APPS", 12)))  # More apps than that at once only wait for the CPU
+# More apps than that at once only wait for the CPU. In 32 bit each has a helper with D3D11 and D3D12 devices of its own: 4 at most, as a precaution
+# after NVIDIA's driver logged an error while 12 of them ran, some on DXVK. What caused it isn't known.
+APPS_AT_ONCE = min(int(os.environ.get("LUMA_TEST_APPS", 12)), 4 if X86 else 12)
+SLOTS = threading.BoundedSemaphore(APPS_AT_ONCE)
 
 
 def compile_test_shader(shader):
@@ -141,11 +144,13 @@ def stop_at_driver_error():
     return stopped.is_set()
 
 
-def do_runs(runs, do_run, alone=(), skipped=()):
-    """Ends the script. `do_run` gives a run's exit code and output, those of `alone` go one after another. `skipped`: what the last line names beside the runs' own."""
+def do_runs(runs, do_run, alone=(), skipped=(), dxvk=()):
+    """Ends the script. `do_run` gives a run's exit code and output, those of `alone` go one after another, and in 32 bit those of `dxvk` too, once all others ended (see SLOTS). `skipped`: what the last line names beside the runs' own."""
     # So do AMD's, and none after one that failed: a driver in trouble takes the whole PC down
-    lanes = [[run] for run in runs if not run.startswith("amd-") and run not in alone]
-    lanes += [[run for run in runs if run.startswith("amd-")], [run for run in runs if run in alone]]
+    last = [run for run in runs if X86 and run in dxvk]
+    first = [run for run in runs if run not in last]
+    lanes = [[run] for run in first if not run.startswith("amd-") and run not in alone]
+    lanes += [[run for run in first if run.startswith("amd-")], [run for run in first if run in alone]]
     ended = threading.Event()
 
     def watch():
@@ -158,7 +163,7 @@ def do_runs(runs, do_run, alone=(), skipped=()):
             is_amd = run.startswith("amd-")
             if is_amd and any(code for code, _ in done.values()):
                 done[run] = 1, "  FAIL not run: the one before it failed"
-            elif stop_at_driver_error() if is_amd else stopped.is_set():
+            elif stop_at_driver_error() if is_amd or run in last else stopped.is_set():
                 done[run] = NOT_RUN
             else:
                 try:
@@ -171,6 +176,7 @@ def do_runs(runs, do_run, alone=(), skipped=()):
     watcher.start()
     with ThreadPoolExecutor(len(lanes)) as pool:
         done = {run: result for lane in pool.map(do_lane, lanes) for run, result in lane.items()}
+    done |= do_lane(last)
     ended.set()
     watcher.join()
     sys.exit(RunTools.report({run: done[run] for run in runs}, SINCE, skipped))

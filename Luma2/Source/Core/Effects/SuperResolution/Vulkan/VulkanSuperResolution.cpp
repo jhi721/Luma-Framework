@@ -28,6 +28,7 @@
 #include "Tracking/Vulkan/VulkanObjects.hpp"
 #include "Tracking/Vulkan/VulkanPasses.hpp"
 #include "Utils/Vulkan/VulkanFormat.hpp"
+#include "Validation/Vulkan/VulkanValidation.hpp"
 #if DEVELOPMENT
 #include "Trace/Vulkan/VulkanCapture.hpp"
 #include "Trace/Vulkan/VulkanDebugDraw.hpp"
@@ -125,6 +126,21 @@ void TakeOutcomes(DeviceState& state)
 }
 #endif
 
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+// As the helper is now, for the next choice of a provider
+void MarkPrepared(DeviceState& state)
+{
+   Providers::ForEach(state.backends, [&]<typename ProviderT>(const ProviderT& provider) {
+      if constexpr (IS_IN_HELPER<ProviderT>)
+      {
+         Capabilities& capabilities = state.record.capabilities[size_t(provider.type)];
+         capabilities.prepared = SRBridge::IsPrepared(*state.session, provider.type);
+         capabilities.preparing = SRBridge::IsPreparing(*state.session, provider.type);
+      }
+   });
+}
+#endif
+
 void EnsureInitialized(DeviceState& state, const DeviceDispatch& dispatch)
 {
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
@@ -149,6 +165,7 @@ void EnsureInitialized(DeviceState& state, const DeviceDispatch& dispatch)
          Providers::Init(provider, dispatch.device);
       state.record.capabilities[size_t(provider.type)] = provider.state.capabilities;
    });
+   MarkPrepared(state);
    ChooseActiveProvider(state.record);
    state.record.force_reset |= state.record.active_provider != last;
 #else
@@ -200,7 +217,8 @@ std::expected<Bound, BindError> Bind(DeviceState& state, Type type, const Device
    const bool is_storage = (target.usage & VK_IMAGE_USAGE_STORAGE_BIT) && !Utils::Format::Vulkan::IsSrgb(target.format); // No sRGB format is written by shaders
    const bool can_clear = type != Type::Dlss || (target.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT); // As NGX may
    const bool writes_alpha = type != Type::Fsr4; // Its shaders leave it to the driver, NaN too: the copy writes 1, as the others do
-   if (is_input || !is_storage || !can_clear || !writes_alpha)
+   const bool is_whole = type != Type::Fsr3 || request.inputs[OUTPUT].mips_and_layers == Math::uint2{1, 1}; // AMD's library takes no part of an image
+   if (is_input || !is_storage || !can_clear || !writes_alpha || !is_whole)
    {
       const bool is_provider = !is_input && is_storage;
       bound.dispatches_copy = is_storage && dispatch.creation.HasStorageWithoutFormat();
@@ -264,6 +282,46 @@ Request GetRequest(const DeviceDispatch& dispatch, const Tracking::Vulkan::Comma
    return request;
 }
 
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+// Has the helper prepare the provider that is wanted now. Until it can draw, Luma TAA stands in: it's the active one after this.
+template <typename IsInHelper>
+void UpdatePreparation(DeviceState& state, const DeviceDispatch& dispatch, Tracking::Vulkan::CommandBuffer& recorded, const Images& images, const Request& request, const DrawOverrides& overrides, IsInHelper&& is_in_helper)
+{
+   Record& record = state.record;
+   const auto now = std::chrono::steady_clock::now();
+   const Type wanted = state.fallback.FindToPrepare(record, request, now, is_in_helper);
+   if (const std::optional<Prepared> draw = PrepareDraw(record, wanted, dispatch.device, overrides))
+   {
+      // Not for what no provider can draw: the helper would refuse it as this one's fault
+      const std::expected<Bound, BindError> bound = Bind(state, wanted, dispatch, recorded, images, request);
+      if (!bound && !bound.error().is_provider)
+         return state.fallback.Refuse(record, Type::None, request, bound.error().refusal, now);
+      const std::expected<bool, Refusal> ready =
+         bound ? SRBridge::Prepare(*state.session, dispatch, wanted, draw->settings, draw->params, bound->images) : std::unexpected(bound.error().refusal);
+      // The helper has one at a time, and its textures are for one draw's sizes
+      for (size_t i = 0; i < TYPE_COUNT; i++)
+         record.capabilities[i].prepared = !is_in_helper(Type(i));
+      Capabilities& capabilities = record.capabilities[size_t(wanted)];
+      capabilities.prepared = ready.value_or(false);
+      if (!ready)
+      {
+         state.fallback.Refuse(record, wanted, request, ready.error(), now);
+         capabilities.refusal = ready.error().reason;
+      }
+      else if (*ready && !capabilities.refusal.empty())
+      {
+         // It refused other draws. The helper has drawn this one with it, into its own textures.
+         state.fallback.Accept(wanted, request);
+         capabilities.refusal.clear();
+      }
+   }
+   if (ResolveActiveProvider(*record.provider, record.capabilities) == record.active_provider)
+      return;
+   ChooseActiveProvider(record);
+   record.force_reset = true;
+}
+#endif
+
 void Move(VkCommandBuffer command_buffer, Bound& bound, const ImageLayouts& layouts)
 {
    for (size_t i = 0; i < BINDINGS.size(); i++)
@@ -288,7 +346,7 @@ Attempt Run(DeviceState& state, Record& record, Purpose purpose, const DeviceDis
 {
    const VkCommandBuffer command_buffer = recorded.handle;
    const Type type = record.active_provider;
-   const std::optional<Prepared> prepared = PrepareDraw(record, dispatch.device, overrides);
+   const std::optional<Prepared> prepared = PrepareDraw(record, type, dispatch.device, overrides);
    if (!prepared)
       return {.refusal = Refusal{"the draw is too small"}, .is_provider = false};
    std::expected<Bound, BindError> bound = Bind(state, type, dispatch, recorded, images, request);
@@ -329,6 +387,7 @@ Attempt Run(DeviceState& state, Record& record, Purpose purpose, const DeviceDis
          ReleaseResources(provider.state); // Providers::ReleaseUnselected was there before
       return drew;
    });
+   Validation::Vulkan::RecordPass(command_buffer, "Super Resolution"); // For the report of a lost device
    // What the SDK wrote is there for all that follows
    Tracking::Vulkan::Synchronize(dispatch, command_buffer);
    Move(command_buffer, *bound, found);
@@ -425,6 +484,7 @@ void UpdateAtPresent(VkDevice device)
             state->record.capabilities[size_t(provider.type)].refusal = status;
       });
    }
+   Vulkan::MarkPrepared(*state);
 #endif
    UpdateAtPresent(state->record, device);
    // A command buffer that uses what goes here keeps it
@@ -470,6 +530,9 @@ bool Draw(VkCommandBuffer command_buffer, const DrawOverrides& overrides)
    const auto is_in_helper = [&](Type type) {
       return Providers::Visit(state.backends, type, []<typename ProviderT>(ProviderT&) { return IS_IN_HELPER<ProviderT>; });
    };
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   UpdatePreparation(state, *dispatch, *recorded, images, request, overrides, is_in_helper);
+#endif
    return state.fallback.Draw(record, request, std::chrono::steady_clock::now(), is_in_helper,
       [&](Record& drawn, Purpose purpose) { return Run(state, drawn, purpose, *dispatch, *recorded, images, request, overrides); });
 }

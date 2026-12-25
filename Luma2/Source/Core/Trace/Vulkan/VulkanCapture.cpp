@@ -211,6 +211,21 @@ std::optional<Capture::ConstantBuffer> DescribePushConstants(const Shaders::Data
    return std::nullopt;
 }
 
+Capture::ConstantBuffer DescribeLumaBuffer(const Resources::Database::Entry& entry, ShaderStage stage, uint32_t slot, std::span<const std::byte> contents)
+{
+   return {.stage = stage,
+      .slot = slot,
+      .id = entry.name,
+      .size = entry.size,
+      .constant_count = entry.size / 16,
+      .contents = {contents.begin(), contents.end()},
+      .contents_ranged = true,
+      .space = Resources::Bindings::VULKAN_SET,
+      .heap_type = "Mapped",
+      .view_size = entry.size,
+      .luma_name = entry.name};
+}
+
 // Luma's cbuffers the shader reads, with what they hold
 std::vector<Capture::ConstantBuffer> DescribeLumaBuffers(const Shaders::CompiledShader& compiled, ShaderStage stage, std::span<const std::byte> settings,
    std::span<const std::byte> data)
@@ -222,18 +237,7 @@ std::vector<Capture::ConstantBuffer> DescribeLumaBuffers(const Shaders::Compiled
       if (entry.kind != Resources::Database::Kind::ConstantBuffer)
          continue;
       const bool is_settings = request.slot == Resources::LumaCBuffers::GetOptions().settings_slot;
-      const std::span<const std::byte> contents = is_settings ? settings : data;
-      buffers.push_back({.stage = stage,
-         .slot = request.slot,
-         .id = entry.name,
-         .size = entry.size,
-         .constant_count = entry.size / 16,
-         .contents = {contents.begin(), contents.end()},
-         .contents_ranged = true,
-         .space = Resources::Bindings::VULKAN_SET,
-         .heap_type = "Mapped",
-         .view_size = entry.size,
-         .luma_name = entry.name});
+      buffers.push_back(DescribeLumaBuffer(entry, stage, request.slot, is_settings ? settings : data));
    }
    return buffers;
 }
@@ -720,8 +724,13 @@ void HandleCall(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, 
    recording.draws++;
    recording.writes++;
    std::optional<RecordedCall> recorded;
+   // Taken without a capture too: the next call didn't teach it
+   std::shared_ptr<const Resources::Upgrade::Vulkan::Learned> learned = Resources::Upgrade::Vulkan::TakeLearned(dispatch, command_buffer);
    if (Capture::IsRecording())
+   {
       recorded = DescribeCall(Shaders::GetStore(dispatch.device).get(), *found, *pipeline, call);
+      recorded->learned = std::move(learned);
+   }
    if (Track::HasTarget())
    {
       if (const std::optional<Track::MatchedCall> matched = Track::MatchPass(pipeline->shaders, pipeline->stages, pipeline->hash))
@@ -863,6 +872,8 @@ void RecordLumaPass(const DeviceDispatch& dispatch, VkCommandBuffer command_buff
          event.samplers.push_back(sampler ? DescribeSampler(*sampler, slot, 0) : Capture::Sampler{.slot = slot, .filter = "Unknown"});
       if (!pass.shaders[0].compiled && !pass.shaders[1].compiled) // The game's draws again: what a readback finds the pass by
          event.shaders.push_back({.stage = ShaderStage::Pixel, .luma_shader = event.name});
+      for (const LumaPass::CBuffer& cbuffer : pass.cbuffers)
+         event.constant_buffers.push_back(DescribeLumaBuffer(Resources::Database::Get(cbuffer.entry), pass.compute ? ShaderStage::Compute : ShaderStage::Pixel, cbuffer.slot, cbuffer.contents));
       for (size_t i = 0; i < pass.shaders.size(); i++)
       {
          const auto& [name, compiled] = pass.shaders[i];
@@ -871,7 +882,8 @@ void RecordLumaPass(const DeviceDispatch& dispatch, VkCommandBuffer command_buff
          const ShaderStage stage = pass.compute ? ShaderStage::Compute : i == 0 ? ShaderStage::Vertex
                                                                                 : ShaderStage::Pixel;
          event.shaders.push_back({.stage = stage, .luma_shader = std::string(name)});
-         event.constant_buffers.append_range(DescribeLumaBuffers(*compiled, stage, pass.settings, pass.data));
+         if (pass.cbuffers.empty())
+            event.constant_buffers.append_range(DescribeLumaBuffers(*compiled, stage, pass.settings, pass.data));
          const std::optional<Shaders::Spirv::Module> module = Shaders::Spirv::Reflect(compiled->bytecode);
          for (const Descriptor& descriptor : module ? module->descriptors : std::vector<Descriptor>())
          {
@@ -917,6 +929,11 @@ void OnSubmit(const DeviceDispatch& dispatch, VkQueue queue, std::span<const VkC
 {
    Stats::Vulkan::Add(Stats::Vulkan::Counter::Submits);
    Stats::Vulkan::Add(Stats::Vulkan::Counter::CommandBuffers, command_buffers.size());
+   OnSubmitLumaPasses(dispatch, queue, command_buffers);
+}
+
+void OnSubmitLumaPasses(const DeviceDispatch& dispatch, VkQueue queue, std::span<const VkCommandBuffer> command_buffers)
+{
    if (DebugDraw::IsActive())
       DebugDraw::Vulkan::OnSubmit(dispatch, queue, command_buffers);
    const bool capturing = Capture::IsCapturing();
@@ -943,6 +960,11 @@ void OnSubmit(const DeviceDispatch& dispatch, VkQueue queue, std::span<const VkC
          Capture::Event event = call.event;
          event.queue = queue_id;
          event.command_list_id = Capture::GetObjectId(handle);
+         if (call.learned)
+         {
+            event.chain_seed = call.learned->seed;
+            event.chain_propagated = call.learned->propagated;
+         }
          if (call.bound.pipeline)
          {
             DescribeDescriptors(*dispatch.objects, event, call.bound);

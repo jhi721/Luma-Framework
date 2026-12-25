@@ -3,7 +3,8 @@
 // With "surface": what Luma asks of the surface and the driver for an app's swapchain, on a display and a surface that only the test has.
 // With "reshade": what a ReShade's effects see and change, and who draws on top, with the test's own (ReShadeLayer.cpp) or the real one as ReShade64.dll.
 // "reshadelayer": the same one enabled by the app, as one that is installed for it. Both present until stdin closes, for the trace.
-// Usage: DisplayTest.exe nvidia|amd <the module's vulkan-1.dll> [surface|reshade|reshadelayer]. Exit code: the failures.
+// "publishing": only composition with a mod's shader, for the module's Publishing build.
+// Usage: DisplayTest.exe nvidia|amd <the module's vulkan-1.dll> [surface|publishing|reshade|reshadelayer]. Exit code: the failures.
 
 #include <algorithm>
 #include <array>
@@ -25,6 +26,7 @@
 #include "OverlayControl.hpp"
 #include "PresentLayer.hpp"
 #include "ReShadeLayer.hpp"
+#include "TracedFrame.hpp"
 
 namespace {
 constexpr VkExtent2D EXTENT = {640, 360}, OTHER_EXTENT = {320, 180};
@@ -497,16 +499,21 @@ struct Module
    void (*edit)(SwapchainEdit edit) = nullptr;
    void (*get_output)(OutputState* state) = nullptr;
    void (*record_passes)() = nullptr;
+   uint32_t (*count_upgraded)() = nullptr;
    void (*set_game_hdr)(bool hdr) = nullptr;
    bool (*wants_hdr10_plus)() = nullptr;
+   void (*reload_shaders)() = nullptr;
+   TraceFunction trace = nullptr;
 };
 
 struct SurfaceLayer
 {
    PresentLayerGetCreatedChain get_chain = nullptr;
    PresentLayerSetFormats set_formats = nullptr;
+   PresentLayerSetReused set_reused = nullptr;
    PresentLayerCountExclusive count_exclusive = nullptr;
    PresentLayerLoseDevice lose_device = nullptr;
+   PresentLayerSetFaultAddress set_fault_address = nullptr;
 };
 
 Module module;
@@ -659,6 +666,76 @@ void CheckDisplayMode(Presenter& presenter, HWND window)
    Report(validated == ERROR_SUCCESS && GetOutput().game_fullscreen, "SetDisplayConfig's validation", "Windows answers " + std::to_string(validated));
 }
 
+std::string ReadText(const std::filesystem::path& path)
+{
+   std::ifstream file(path, std::ios::binary);
+   return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
+// Composition's shader as a mod can bring its own: with a constant buffer the module registered (Main.cpp), then with one that nobody did
+void CheckCompositionShader(Presenter& presenter)
+{
+   wchar_t exe[MAX_PATH] = {};
+   GetModuleFileNameW(nullptr, exe, MAX_PATH);
+   const std::filesystem::path luma = std::filesystem::path(exe).parent_path() / "Luma", path = luma / "Shaders/Core/Luma_DisplayComposition.ps_5_0.hlsl";
+   const std::string original = ReadText(path);
+   if (original.empty())
+      Fail("composition's shader isn't in the run's folder", 0);
+   const auto load = [&](const std::string& code) {
+      std::ofstream(path, std::ios::binary | std::ios::trunc) << code;
+      module.reload_shaders();
+   };
+   const auto wait_for = [&](const std::function<bool()>& is_there) {
+      const ULONGLONG start = GetTickCount64();
+      while (!is_there())
+      {
+         if (GetTickCount64() - start > 60'000)
+            return false;
+         presenter.Present();
+      }
+      return true;
+   };
+   const Color before = presenter.GetColor();
+   const int scale = GetCreated().imageFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? 1023 : 255;
+   const Color wanted = {int(std::lround(0.5 * scale)), int(std::lround(0.25 * scale)), int(std::lround(0.75 * scale))}; // TEST_COMPOSITION
+   load("cbuffer TestComposition : register(b20, space7) { float4 color; }\nfloat4 main() : SV_Target0 { return color; }\n");
+   const bool shows = wait_for([&] { return IsNear(presenter.GetColor(), wanted, 1); });
+   Report(shows, "composition with a constant buffer of the mod's", ToString(presenter.GetColor()) + ", the mod wrote " + ToString(wanted));
+   load("cbuffer Nobodys : register(b21, space7) { float4 color; }\nfloat4 main() : SV_Target0 { return color; }\n");
+   const std::string refusal = "it reads \"Nobodys\", which isn't one of the registered constant buffers";
+   const bool refused = wait_for([&] { return ReadText(luma / "Luma.log").contains(refusal); });
+   presenter.Present(4);
+   const std::string log = ReadText(luma / "Luma.log");
+   const size_t first = log.find(refusal);
+   Report(refused && first != std::string::npos && log.find(refusal, first + 1) == std::string::npos, "composition with one that nobody registered", refused ? "is refused, the log says so" : "isn't refused");
+   Report(IsNear(presenter.GetColor(), wanted, 1), "the image after it", ToString(presenter.GetColor()) + ", the last shader's " + ToString(wanted));
+   load(original);
+   const bool back = wait_for([&] { return presenter.GetColor() == before; });
+   Report(back, "composition's own shader again", ToString(presenter.GetColor()) + ", before " + ToString(before));
+}
+
+void CheckTrace(Presenter& presenter, const char* name, uint32_t compositions, const std::function<void()>& inside = nullptr)
+{
+   const std::string error = CheckTracedFrame(module.trace, [&] { presenter.Present(); }, compositions, inside);
+   Report(error.empty(), name, error.empty() ? "ends once, with " + std::to_string(compositions) + " compositions" : error);
+}
+
+// The window's size changes while a frame is captured
+void CheckTracedResize(Presenter& presenter, HWND window)
+{
+   const auto resize = [&](VkExtent2D size) {
+      SetWindowPos(window, nullptr, 0, 0, int(size.width), int(size.height), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+      RECT client = {};
+      GetClientRect(window, &client);
+      presenter.Create(GetSwapchainInfo(presenter.surface, uint32_t(client.right), uint32_t(client.bottom)));
+   };
+   RECT rect = {};
+   GetWindowRect(window, &rect);
+   const VkExtent2D size = {uint32_t(rect.right - rect.left), uint32_t(rect.bottom - rect.top)};
+   CheckTrace(presenter, "a captured frame with a resize in it", 1, [&] { resize({size.width - 64, size.height - 32}); });
+   resize(size);
+}
+
 // The game's own HDR option, on an HDR10 swapchain. And HDR10+ Gaming, a mode of the monitor: with Luma's HDR image alone, until the last swapchain is gone.
 void CheckGameHdr(Presenter& presenter)
 {
@@ -680,6 +757,98 @@ void CheckGameHdr(Presenter& presenter)
    Report(!module.wants_hdr10_plus(), "HDR10+ Gaming without a swapchain", module.wants_hdr10_plus() ? "is still wanted" : "isn't wanted");
    presenter.Create(GetSwapchainInfo(presenter.surface, EXTENT.width, EXTENT.height));
    Report(module.wants_hdr10_plus(), "HDR10+ Gaming with the next one", module.wants_hdr10_plus() ? "is wanted" : "isn't wanted");
+}
+
+template <typename Handle>
+void Name(VkObjectType type, Handle handle, const char* name)
+{
+   static const auto set_name = reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(GetDeviceFunction("vkSetDebugUtilsObjectNameEXT"));
+   if (!set_name)
+      Fail("vkSetDebugUtilsObjectNameEXT", 0);
+   const VkDebugUtilsObjectNameInfoEXT info = {.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT, .objectType = type, .objectHandle = uint64_t(handle), .pObjectName = name};
+   Check(set_name(device, &info), "vkSetDebugUtilsObjectNameEXT");
+}
+
+VkDeviceAddress bound_address = 0; // The last one the driver told of
+
+VkBool32 VKAPI_CALL OnAddress(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* data, void*)
+{
+   for (auto* structure = static_cast<const VkBaseInStructure*>(data->pNext); structure; structure = structure->pNext)
+   {
+      if (structure->sType != VK_STRUCTURE_TYPE_DEVICE_ADDRESS_BINDING_CALLBACK_DATA_EXT)
+         continue;
+      const auto& binding = *reinterpret_cast<const VkDeviceAddressBindingCallbackDataEXT*>(structure);
+      if (binding.bindingType == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT)
+         bound_address = binding.baseAddress;
+   }
+   return VK_FALSE;
+}
+
+// The address of a buffer that is gone, 0 when the driver doesn't tell any. Luma turned the extension on.
+VkDeviceAddress FreeBuffer()
+{
+   const auto create = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
+   const auto destroy = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT"));
+   if (!create || !destroy)
+      return 0; // A 32 bit app without validation
+   constexpr VkDebugUtilsMessengerCreateInfoEXT MESSENGER = {.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+      .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+         VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+      .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT,
+      .pfnUserCallback = &OnAddress};
+   VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
+   Check(create(instance, &MESSENGER, nullptr, &messenger), "vkCreateDebugUtilsMessengerEXT");
+   constexpr VkBufferCreateInfo INFO = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 32 << 20, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+   VkBuffer buffer = VK_NULL_HANDLE;
+   Check(vkCreateBuffer(device, &INFO, nullptr, &buffer), "vkCreateBuffer");
+   Name(VK_OBJECT_TYPE_BUFFER, buffer, "Gone buffer");
+   VkMemoryRequirements requirements = {};
+   vkGetBufferMemoryRequirements(device, buffer, &requirements);
+   uint32_t type = 0;
+   while (!(requirements.memoryTypeBits & 1u << type))
+      type++;
+   const VkMemoryAllocateInfo allocate = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = requirements.size, .memoryTypeIndex = type};
+   VkDeviceMemory memory = VK_NULL_HANDLE;
+   Check(vkAllocateMemory(device, &allocate, nullptr, &memory), "vkAllocateMemory");
+   Name(VK_OBJECT_TYPE_DEVICE_MEMORY, memory, "Gone memory");
+   Check(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory");
+   vkDestroyBuffer(device, buffer, nullptr);
+   vkFreeMemory(device, memory, nullptr);
+   destroy(instance, messenger, nullptr);
+   return bound_address;
+}
+
+// While a command buffer waits for the CPU: the report has to say that the GPU isn't in it yet
+void CheckLostDevice(Presenter& main)
+{
+   module.record_passes();
+   main.Present(); // With composition's
+   Check(vkDeviceWaitIdle(device), "vkDeviceWaitIdle");
+   constexpr VkSemaphoreTypeCreateInfo TIMELINE = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+   constexpr uint64_t OPEN = 1;
+   constexpr VkPipelineStageFlags STAGE = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+   const VkSemaphore gate = CreateSemaphoreObject(&TIMELINE);
+   const VkCommandBuffer commands = AllocateCommands(CreateCommandPool(FindGraphicsFamily()));
+   Name(VK_OBJECT_TYPE_COMMAND_BUFFER, commands, "Gated");
+   const Buffer filled = CreateBuffer(64, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   const VkPipeline pipeline = CreateComputePipeline(CreatePipelineLayout({}), LoadShader("EmptyCS"), "EmptyCS");
+   Begin(commands);
+   vkCmdFillBuffer(commands, filled.buffer, 0, 32, 1);
+   vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+   vkCmdDispatch(commands, 1, 1, 1);
+   vkCmdFillBuffer(commands, filled.buffer, 32, 32, 1);
+   End(commands);
+   const VkTimelineSemaphoreSubmitInfo values = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &OPEN};
+   const VkSubmitInfo submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &values, .waitSemaphoreCount = 1, .pWaitSemaphores = &gate, .pWaitDstStageMask = &STAGE, .commandBufferCount = 1, .pCommandBuffers = &commands};
+   if (const VkDeviceAddress address = FreeBuffer())
+      surface_layer.set_fault_address(address);
+   Check(vkQueueSubmit(main.queue, 1, &submit, VK_NULL_HANDLE), "vkQueueSubmit");
+   surface_layer.lose_device(false);
+   Report(vkWaitForFences(device, 1, &main.frames[0].done, VK_TRUE, 0) == VK_ERROR_DEVICE_LOST && vkWaitForFences(device, 1, &main.frames[0].done, VK_TRUE, 0) == VK_ERROR_DEVICE_LOST, "a lost device", "is the app's to handle");
+   const VkSemaphoreSignalInfo signal = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = gate, .value = OPEN};
+   Check(reinterpret_cast<PFN_vkSignalSemaphore>(GetDeviceFunction("vkSignalSemaphore"))(device, &signal), "vkSignalSemaphore");
+   Check(vkDeviceWaitIdle(device), "vkDeviceWaitIdle"); // Luma waits for a queue with a fence, which the layer's loss ends at once
 }
 
 void CheckSurface(Presenter& main, HWND window)
@@ -754,10 +923,23 @@ void CheckSurface(Presenter& main, HWND window)
    CheckExclusive(main, window);
    CheckDisplayMode(main, window);
 
-   module.record_passes();
-   Check(vkDeviceWaitIdle(device), "vkDeviceWaitIdle");
-   surface_layer.lose_device(false);
-   Report(vkWaitForFences(device, 1, &main.frames[0].done, VK_TRUE, 0) == VK_ERROR_DEVICE_LOST && vkWaitForFences(device, 1, &main.frames[0].done, VK_TRUE, 0) == VK_ERROR_DEVICE_LOST, "a lost device", "is the app's to handle");
+   CheckLostDevice(main);
+}
+
+// Without validation, which gives the app and Luma handles of its own and keeps the objects' addresses from the report
+void CheckDriversHandles(Presenter& main)
+{
+   VkSwapchainCreateInfoKHR info = GetSwapchainInfo(main.surface, EXTENT.width, EXTENT.height);
+   main.Create(info);
+   info.oldSwapchain = main.handle;
+   main.handle = CreateSwapchain(info);
+   main.images = GetSwapchainImages(main.handle);
+   surface_layer.set_reused(info.oldSwapchain, main.images.data(), uint32_t(main.images.size()));
+   vkDestroySwapchainKHR(device, info.oldSwapchain, nullptr);
+   const uint32_t upgraded = module.count_upgraded();
+   Report(upgraded == main.images.size(), "a swapchain whose images have the handles of the one before it", "Luma knows " + std::to_string(upgraded) + " of its " + std::to_string(main.images.size()) + " images");
+   main.Present(4);
+   CheckLostDevice(main);
 }
 
 // ---- The ReShade runs ----
@@ -954,17 +1136,22 @@ int main(int argc, char** argv)
    load_module(module.edit, "LumaSwapchainEdit");
    load_module(module.get_output, "LumaOutputGet");
    load_module(module.record_passes, "LumaRecordPasses");
+   load_module(module.count_upgraded, "LumaUpgradedImages");
    load_module(module.set_game_hdr, "LumaGameHdrSet");
    load_module(module.wants_hdr10_plus, "LumaWantsHdr10Plus");
-   const bool only_surface = argc > 3 && strcmp(argv[3], "surface") == 0;
+   load_module(module.reload_shaders, "LumaReloadShaders");
+   load_module(module.trace, "LumaTrace");
    const std::string mode = argc > 3 ? argv[3] : "";
+   const bool only_surface = mode == "surface", drivers_handles = mode == "handles";
    const bool reshade = mode.starts_with("reshade");
-   if ((only_surface || reshade) && !module.fake_display())
+   if ((only_surface || drivers_handles || reshade) && !module.fake_display())
       Fail("the test's display: Luma could change the PC's", 0);
    const char* const changes_error = check_changes();
    Report(!changes_error, "a change of the display's configuration", changes_error ? changes_error : "each swapchain sees it, once");
 
    std::vector<const char*> layers = {"VK_LAYER_LUMA_present", VALIDATION_LAYER};
+   if (drivers_handles)
+      layers.pop_back();
    if (mode == "reshadelayer")
       layers.insert(layers.begin(), "VK_LAYER_LUMA_test_reshade");
    if (reshade)
@@ -974,7 +1161,9 @@ int main(int argc, char** argv)
          LoadOtherReShade();
       MakeOtherInstance(layers);
    }
-   CreateInstance("Luma display test", VK_API_VERSION_1_2, mode == "reshadereal" ? &OnReShadeMessage : &OnMessage, layers);
+   CreateInstance("Luma display test", VK_API_VERSION_1_2, drivers_handles ? nullptr : mode == "reshadereal" ? &OnReShadeMessage
+                                                                                                             : &OnMessage,
+      layers);
    if (mode == "reshade")
       LoadOtherReShade(); // Beside the one the instance loaded
    const HMODULE layer_module = GetModuleHandleW(L"PresentLayer.dll");
@@ -998,8 +1187,10 @@ int main(int argc, char** argv)
    load(layer.has_swapchain, "HasSwapchain");
    load(surface_layer.get_chain, "GetCreatedChain");
    load(surface_layer.set_formats, "SetFormats");
+   load(surface_layer.set_reused, "SetReused");
    load(surface_layer.count_exclusive, "CountExclusive");
    load(surface_layer.lose_device, "LoseDevice");
+   load(surface_layer.set_fault_address, "SetFaultAddress");
    layer.track();
    if (reshade)
       surface_layer.set_formats(SurfaceFormats::Hdr);
@@ -1019,7 +1210,9 @@ int main(int argc, char** argv)
    std::vector<const char*> extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME};
    if (only_surface)
       extensions.push_back(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+   const VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .timelineSemaphore = VK_TRUE};
    CreateDevice({.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = only_surface || drivers_handles ? &timeline : nullptr,
       .queueCreateInfoCount = 2,
       .pQueueCreateInfos = queue_infos,
       .enabledExtensionCount = uint32_t(extensions.size()),
@@ -1030,10 +1223,21 @@ int main(int argc, char** argv)
       vkDestroySurfaceKHR(instance, other_surface, nullptr);
       EndApp();
    };
-   if (only_surface)
+   if (only_surface || drivers_handles)
    {
       Presenter presenter(surface, family);
-      CheckSurface(presenter, window);
+      if (only_surface)
+         CheckSurface(presenter, window);
+      else
+         CheckDriversHandles(presenter);
+      presenter.Destroy();
+      end_app();
+   }
+   if (mode == "publishing")
+   {
+      Presenter presenter(surface, family);
+      presenter.Create(GetSwapchainInfo(surface, EXTENT.width, EXTENT.height));
+      CheckCompositionShader(presenter);
       presenter.Destroy();
       end_app();
    }
@@ -1097,12 +1301,18 @@ int main(int argc, char** argv)
       Report(beside == color, "the image beside a swapchain Luma doesn't present to", ToString(beside) + ", before " + ToString(color));
       const Color other_color = other.GetColor();
       Report(std::abs(other_color[2] - 191) <= 1, "that swapchain's image", ToString(other_color));
+      CheckTrace(other, "a captured frame without composition", 0);
       other.Create(GetSwapchainInfo(other_surface, OTHER_EXTENT.width, OTHER_EXTENT.height)); // Luma's now
       other.GetColor();
       const Color again = main.GetColor();
       Report(again == color, "the image beside another swapchain of Luma's", ToString(again) + ", before " + ToString(color));
       other.Destroy();
    }
+
+   CheckTrace(main, "a captured frame", 1);
+   CheckTracedResize(main, window);
+   CheckCompositionShader(main);
+   Report(IsApps(CaptureWithoutToast(main, color), color), "the app's images without the reload's toast", "all of them the app's"); // It'd be the overlay in all that follows
 
    // A drag of the slider
    constexpr float DARK = 100.f;

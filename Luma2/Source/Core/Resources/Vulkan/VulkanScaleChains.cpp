@@ -227,17 +227,16 @@ void Keep(const Made& made)
 }
 
 // Between the images of a chain, as the Direct3D ones decide it
-void LearnFrom(const DeviceDispatch& dispatch, DeviceState& state, const Image& source, const Image& target, const Chains::Origin& origin)
+bool LearnFrom(const DeviceDispatch& dispatch, DeviceState& state, const Image& source, const Image& target, const Chains::Origin& origin)
 {
    const bool source_scaled = GetScaleState(dispatch, state, source) == ScaleState::Scaled;
    if (!source_scaled && !source.upgraded)
-      return;
+      return false;
    const FrameState frame = GetFrameState(dispatch.device);
    if (!source_scaled && (source.extent.width != frame.output.x || source.extent.height != frame.output.y))
-      return;
+      return false;
    const TextureInfo from = Describe(source, source.format.real), to = DescribeGame(target);
-   if (Scaling::CanScaleSameFormat(from, to) || Chains::CanPropagate(from, to, GetRules().aspect_ratio_pixel_threshold))
-      LearnScale(dispatch, state, target, origin);
+   return (Scaling::CanScaleSameFormat(from, to) || Chains::CanPropagate(from, to, GetRules().aspect_ratio_pixel_threshold)) && LearnScale(dispatch, state, target, origin);
 }
 } // namespace
 
@@ -328,7 +327,7 @@ bool MayScale(const DeviceDispatch& dispatch, const DeviceState& state, const Im
    return known == ScaleState::Unknown && CanScale(image, GetFrameState(dispatch.device));
 }
 
-void LearnScale(const DeviceDispatch& dispatch, DeviceState& state, const Image& image, const Chains::Origin& origin)
+bool LearnScale(const DeviceDispatch& dispatch, DeviceState& state, const Image& image, const Chains::Origin& origin)
 {
    const ScaleState known = GetScaleState(dispatch, state, image);
    if (known == ScaleState::Scaled && !image.scaled)
@@ -340,7 +339,7 @@ void LearnScale(const DeviceDispatch& dispatch, DeviceState& state, const Image&
    if (known == ScaleState::Scaled && image.scaled && image.game_extent.width == frame.render.x && image.game_extent.height == frame.render.y)
       SetWaiting(image, image.extent.width != frame.output.x || image.extent.height != frame.output.y);
    if (known != ScaleState::Unknown || !CanScale(image, frame))
-      return;
+      return false;
    const Made made = DescribeMade(state, image);
    {
       std::scoped_lock lock(kinds_mutex);
@@ -349,10 +348,10 @@ void LearnScale(const DeviceDispatch& dispatch, DeviceState& state, const Image&
          // Known by the resolution the game renders at now, the last answer was for another one
          image.scale_state.store(generation.load(std::memory_order_relaxed) << 2 | uint32_t(kind->state), std::memory_order_relaxed);
          SetWaiting(image, kind->state == ScaleState::Scaled);
-         return;
+         return false;
       }
       if (kinds.size() >= MAX_KINDS)
-         return;
+         return false;
       kinds.push_back({.made = made, .render = {frame.render.x, frame.render.y}, .output = {frame.output.x, frame.output.y}, .state = ScaleState::Scaled, .origin = origin.kind, .shader_hash = origin.shader_hash});
    }
    SetWaiting(image, true);
@@ -360,6 +359,7 @@ void LearnScale(const DeviceDispatch& dispatch, DeviceState& state, const Image&
    Log::Info("Scaling: a {}x{} image of VkFormat {} ({} 0x{:08X}) and those made like it get {}x{} when the game makes them again, at the latest with its next start",
       image.game_extent.width, image.game_extent.height, uint32_t(image.format.game), Chains::GetOriginName(origin.kind), origin.shader_hash, size.x, size.y);
    OnChange();
+   return true;
 }
 
 void LearnScaleFromCopy(const DeviceDispatch& dispatch, DeviceState& state, VkImage source, VkImage target)
@@ -371,9 +371,9 @@ void LearnScaleFromCopy(const DeviceDispatch& dispatch, DeviceState& state, VkIm
       LearnFrom(dispatch, state, *from, *to, {Chains::OriginKind::DirectChain});
 }
 
-void LearnScaleFromCall(const DeviceDispatch& dispatch, DeviceState& state, uint32_t shader_hash, const Image& source, const Image& target)
+bool LearnScaleFromCall(const DeviceDispatch& dispatch, DeviceState& state, uint32_t shader_hash, const Image& source, const Image& target)
 {
-   LearnFrom(dispatch, state, source, target, {Chains::OriginKind::IndirectChain, shader_hash});
+   return LearnFrom(dispatch, state, source, target, {Chains::OriginKind::IndirectChain, shader_hash});
 }
 
 void AgreeOnScale(const DeviceDispatch& dispatch, DeviceState& state, const Views& views, bool fixed)

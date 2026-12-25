@@ -389,6 +389,14 @@ RuntimeInfo GetRuntimeInfo()
    return runtime_info;
 }
 
+std::string GetPreparationStatus(const RuntimeInfo& info)
+{
+   const Type wanted = GetWantedType(info.provider, info.backends);
+   if (wanted == Type::None || !info.backends[size_t(wanted)].preparing)
+      return {};
+   return std::format("{} is being prepared, {} until then", GetTypeName(wanted), info.active_provider == Type::LumaTaa ? "Luma TAA runs" : "the game's own image is shown");
+}
+
 bool IsActive()
 {
    return options.enable && GetProvider() != Provider::None && GetRuntimeInfo().active_provider != Type::None;
@@ -408,13 +416,16 @@ void PublishRecord(const Record& record)
 
 void ChooseActiveProvider(Record& record)
 {
-   record.active_provider = ResolveActiveProvider(GetProvider(), record.capabilities);
+   if (!record.provider)
+      record.provider = GetProvider();
+   record.active_provider = ResolveActiveProvider(*record.provider, record.capabilities);
    PublishRecord(record);
 }
 
 void UpdateAtPresent(Record& record, Device device)
 {
-   const Type next_type = ResolveActiveProvider(GetProvider(), record.capabilities);
+   record.provider = GetProvider();
+   const Type next_type = ResolveActiveProvider(*record.provider, record.capabilities);
    if (next_type != record.active_provider)
    {
       record.active_provider = next_type;
@@ -440,19 +451,19 @@ bool CanReleaseUnselected(const Record& record)
    return Settings::IsEnabled() && (record.active_provider != Type::None || GetProvider() == Provider::None);
 }
 
-std::optional<Prepared> PrepareDraw(const Record& record, Device device, const DrawOverrides& overrides)
+std::optional<Prepared> PrepareDraw(const Record& record, Type type, Device device, const DrawOverrides& overrides)
 {
-   if (record.active_provider == Type::None || record.active_provider == Type::Count)
+   if (type == Type::None || type == Type::Count)
       return std::nullopt;
    const DeviceData* data = Devices::Find(device);
    const FrameInfo frame = data ? data->GetFrameInfo() : FrameInfo{.resolutions = Devices::DefaultResolutions()};
    Prepared prepared = {BuildSettingsData(GetOptions(), frame.resolutions, overrides), BuildDrawParams(frame.resolutions, frame.camera, frame.timing, overrides)};
-   if (record.active_provider == Type::Fsr4)
+   if (type == Type::Fsr4)
       prepared.settings.fsr4_model = ::FidelityFX::GetFsr4Model(uint32_t(Settings::Get(Effects::SR::Keys::SR_FSR4_MODEL)));
-   else if (record.active_provider == Type::LumaTaa)
+   else if (type == Type::LumaTaa)
       prepared.settings.luma_taa_quality = uint32_t(std::clamp(Settings::Get(Effects::SR::Keys::SR_LUMA_TAA_QUALITY), 0, int32_t(LumaTaa::QUALITY_COUNT) - 1));
    prepared.params.reset |= record.force_reset;
-   const uint32_t min_res = record.capabilities[size_t(record.active_provider)].min_resolution;
+   const uint32_t min_res = record.capabilities[size_t(type)].min_resolution;
    if (prepared.settings.output_width < min_res || prepared.settings.output_height < min_res || prepared.params.render_width < min_res ||
       prepared.params.render_height < min_res)
       return std::nullopt;

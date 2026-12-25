@@ -128,7 +128,7 @@ with running(COMMAND, cwd=RUN):
 
     entries = list_calls(include_vs=True)
     order = [hashes.get(entry.get("hash"), entry.get("name") or entry["type"]) for entry in entries]
-    check("the calls, in submission order", order == ["FillCS", "ScenePS", "AddPS", "vkCmdClearColorImage", "FinalPS", "Present"], order)
+    check("the calls, in submission order", order == ["FillCS", "ScenePS", "AddPS", "vkCmdClearColorImage", "FinalPS", "DisplayComposition", "Present"], order)
     index = {name: entry["index"] for name, entry in zip(order, entries)}
 
     def details(shader, **wanted):

@@ -376,9 +376,24 @@ void FinishPresent(IDXGISwapChain* swapchain, Device device)
 
 namespace Vulkan {
 namespace {
-PresentConditions GetConditions(const Hooks::Vulkan::DeviceDispatch& dispatch)
+PresentConditions GetConditions(const Hooks::Vulkan::DeviceDispatch& dispatch, const DeviceState& state)
 {
-   return {.fg_owns_latency = FG::Vulkan::OwnsLatency(dispatch), .native_fg = Compatibility::HasNativeFg(), .force_pacer = IsPacerForced()};
+   const bool in_d3d12 = FG::Vulkan::PresentsInD3D12(dispatch);
+   return {
+      .fg_owns_latency = !in_d3d12 && FG::Vulkan::OwnsLatency(dispatch),
+      .native_fg = Compatibility::HasNativeFg(),
+      .via_d3d12_proxy = in_d3d12,
+      .xell_on_nvidia = in_d3d12 && state.vendor_id == VENDOR_NVIDIA && FG::GetRuntimeInfo().generating,
+      .force_pacer = IsPacerForced(),
+   };
+}
+
+uint32_t GetVendorId(const Hooks::Vulkan::DeviceDispatch& dispatch)
+{
+   VkPhysicalDeviceProperties properties = {};
+   if (const std::shared_ptr<Hooks::Vulkan::InstanceDispatch> instance = Hooks::Vulkan::FindInstance(dispatch.physical_device); instance && instance->get_physical_device_properties)
+      instance->get_physical_device_properties(dispatch.physical_device, &properties);
+   return properties.vendorID;
 }
 
 uint64_t GetSwapchainKey(VkSwapchainKHR swapchain)
@@ -426,13 +441,14 @@ VkSemaphore BeginPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue 
    }
    if (changes)
    {
+      state->vendor_id = GetVendorId(dispatch);
       // Both are the swapchain's
       state->pacer.Stop();
       state->vulkan_reflex.SetTarget(swapchain.low_latency ? &dispatch : nullptr, swapchain.swapchain, swapchain.window);
       if (state->presents != 0)
          state->session.Retarget();
    }
-   StartFrame(*state, GetConditions(dispatch));
+   StartFrame(*state, GetConditions(dispatch, *state));
    if (!state->plan.paces)
       return VK_NULL_HANDLE;
    VulkanPresent present = {.dispatch = dispatch, .queue = queue, .swapchain = swapchain.swapchain, .image_index = image_index, .wait_semaphores = wait_semaphores};
@@ -449,7 +465,7 @@ void FinishPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, const VkPresen
    if (!state->is_presenting || !std::ranges::contains(std::span(present.pSwapchains, present.swapchainCount), state->swapchain, &GetSwapchainKey))
       return;
    lock.unlock(); // It sleeps
-   FinishFrame(*state, GetConditions(dispatch));
+   FinishFrame(*state, GetConditions(dispatch, *state));
    lock.lock();
    state->is_presenting = false;
 }

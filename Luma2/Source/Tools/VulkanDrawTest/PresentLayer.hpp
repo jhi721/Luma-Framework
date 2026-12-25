@@ -123,10 +123,16 @@ enum class SurfaceFormats : uint8_t
 };
 
 using PresentLayerSetFormats = void (*)(SurfaceFormats formats);
+// The handles that the images of a replaced swapchain have from then on: NVIDIA's driver gives them to new images while it still exists
+using PresentLayerSetReused = void (*)(VkSwapchainKHR swapchain, const VkImage* images, uint32_t count);
 // How often exclusive fullscreen was asked for. It never gets to the driver.
 using PresentLayerCountExclusive = uint32_t (*)();
 // From then on every fence wait, or every present, tells that the device is lost, and vkGetDeviceFaultInfoEXT has a report
 using PresentLayerLoseDevice = void (*)(bool at_present);
+// Where that report has the fault
+using PresentLayerSetFaultAddress = void (*)(VkDeviceAddress address);
+// While it holds, the fences of the submits that signal D3D's aren't signaled for a wait with an end
+using PresentLayerHoldShared = void (*)(bool hold);
 // From then on the families without graphics have no compute either, as those of a GPU that presents from its transfer queues
 using PresentLayerHideCompute = void (*)();
 // From then on the compute pipelines made with the module are one with one handle, which goes with the last one's destruction

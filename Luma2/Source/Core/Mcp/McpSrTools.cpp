@@ -20,6 +20,8 @@ struct BackendReply
    std::string provider_version;
    std::string refusal; // Why it can't run what the game draws now
    uint32_t retry_seconds = 0;
+   bool prepared = true; // The 64 bit helper can draw with it at once, as for the game's last frame
+   bool preparing = false; // It's making its pipelines now
 };
 
 struct FgStateReply
@@ -115,7 +117,7 @@ std::string SrState(const Request& request)
    {
       const Effects::SR::Capabilities& cap = info.backends[i];
       reply.backends.push_back({std::string(Effects::SR::GetTypeName(Effects::SR::Type(i))), cap.initialized, cap.supported, cap.auto_selectable,
-         cap.provider_version, cap.refusal, cap.retry_seconds});
+         cap.provider_version, cap.refusal, cap.retry_seconds, cap.prepared, cap.preparing});
    }
    reply.ignored_args = GetIgnoredArgs(request, {});
    return Utils::Json::Write(reply);

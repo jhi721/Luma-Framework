@@ -65,7 +65,7 @@ VkImageView Image::GetView(const ViewDesc& view) const
 
 std::expected<AllocatedImage, AllocationError> Allocate(const std::shared_ptr<Owner>& owner, VkImageCreateInfo info)
 {
-   if (const std::vector<uint32_t>& families = owner->creation.queue_families; families.size() > 1)
+   if (const std::vector<uint32_t>& families = owner->creation.queue_families; families.size() > 1 && info.queueFamilyIndexCount == 0)
    {
       info.sharingMode = VK_SHARING_MODE_CONCURRENT;
       info.queueFamilyIndexCount = uint32_t(families.size());

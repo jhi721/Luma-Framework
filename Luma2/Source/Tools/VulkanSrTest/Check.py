@@ -1,6 +1,6 @@
 """Starts the super resolution test's app and checks its own report, Luma's log and what the dev MCP says of the upscaler.
 
-Usage: Check.py <luma_mcp.py> <the run's folder> nvidia|amd classic|publishing|nodll|olddll|noextensions|refusing|failing|fsr3|fsr4|fsr4rdna2|fsr4lite|xess|lumataa|lumataalow|lumataahigh|d3d9|d3d9old|bridge|<one of Run.py's HELPERS, after one of those three for its app> <the provider it must get>
+Usage: Check.py <luma_mcp.py> <the run's folder> nvidia|amd classic|publishing|nodll|olddll|noextensions|refusing|failing|fsr3|fsr3combined|fsr4|fsr4rdna2|fsr4lite|xess|lumataa|lumataalow|lumataahigh|d3d9|d3d9old|d3d9fsr4|d3d9oldfsr4|bridge|<one of Run.py's HELPERS, after one of those three for its app> <the provider it must get>
 """
 import os
 import sys
@@ -17,7 +17,7 @@ if IS_BRIDGE_APP:
     MODE = MODE.removeprefix("bridge") or "classic"
 DXVK = next((version for version in ("d3d9old", "d3d9") if MODE.startswith(version)), "")
 HELPER = MODE.removeprefix(DXVK)  # How it fails, in the runs about that
-HELPER = HELPER if HELPER in ("killed", "version", "late", "refuse", "slow", "die", "hang", "hangpresent", "hangfences", "destroy", "noreply") else ""
+HELPER = HELPER if HELPER in ("killed", "version", "late", "refuse", "slow", "die", "hang", "hangpresent", "hangfences", "prepare", "preparerefused", "prepareends", "destroy", "noreply") else ""
 CHOSEN = "FSR 3" if MODE == "failing" else PROVIDER
 AUTO = MODE in ("classic", "publishing", "nodll", "olddll", "noextensions", "refusing")
 SUPPORTED = [] if MODE == "noextensions" else ["Luma TAA"]
@@ -31,6 +31,7 @@ if MODE not in ("nodll", "noextensions", "lumataa"):
         SUPPORTED += ["FSR 4"]
     if MODE == "refusing" and "DLSS" in SUPPORTED:
         SUPPORTED.remove("DLSS")
+NO_SEPARATE_LAYOUTS = MODE in ("fsr3combined", "fsr4lite") and not IN_HELPER
 COMMAND = [os.path.join(FOLDER, "VulkanSrBridgeTest.exe" if IS_BRIDGE_APP else "VulkanSrTest.exe"), GPU, PROVIDER, os.path.join(FOLDER, "vulkan-1.dll"), "validate"]
 ENVIRONMENT = dict(os.environ, VK_KHRONOS_VALIDATION_VALIDATE_SYNC="1")
 
@@ -104,6 +105,8 @@ def check_mcp():
     names = [entry.get("name") for entry in entries]
     if not check("the upscaler and its copy are in the capture", f"Super Resolution ({PROVIDER})" in names and "Super Resolution copy" in names, names):
         return
+    copies = names.count("Super Resolution input copy")
+    check("only the depth that FSR can't read is copied before", copies == NO_SEPARATE_LAYOUTS, copies)
     index = entries[names.index(f"Super Resolution ({PROVIDER})")]["index"]
     details = expect("its details", "trace_get", index=index)
     roles = [view.get("role") for view in details.get("srvs", []) + details.get("rtvs", [])]
@@ -128,14 +131,18 @@ def check_helper_log():
     print("".join(f"       {line}\n" for line in lines), end="")
     # The app also ends the real one before the others
     # One that dies says 0x9, or this too when the driver holds it for the 5 seconds that Luma waits, which the app allows too (Frames.hpp)
-    wanted = {"version": ["is of another Luma version, install both from the same archive"], "killed": [], "refuse": [], "late": [], "slow": [], "destroy": [], "noreply": [],
+    wanted = {"version": ["is of another Luma version, install both from the same archive"], "killed": [], "refuse": [], "late": [], "slow": [], "destroy": [], "noreply": [], "prepare": [], "preparerefused": [], "prepareends": [],
               "die": ["no reply from Luma-Upscaler.exe for DLSS (process status {})".format("0x9" if any("(process status 0x9)" in line for line in lines) else TOO_LONG)]}.get(HELPER, [f"no reply from Luma-Upscaler.exe for DLSS (process status {TOO_LONG})"])
     check("the helper's end is logged once", all(sum(text in line for line in lines) == 1 for text in [*wanted, "ended, it's started again"]), lines)
     check("nothing else is", sum(("no reply" in line or "another Luma version" in line) for line in lines) == len(wanted), lines)
     starts = sum("is ready" in line for line in lines)
-    check("its starts", starts == {"version": 1, "killed": 2, "late": 2, "refuse": 2, "slow": 2, **({} if DXVK else {"destroy": 2, "noreply": 2})}.get(HELPER, 3), starts)
+    check("its starts", starts == {"version": 1, "killed": 2, "late": 2, "refuse": 2, "slow": 2, "prepare": 2, "preparerefused": 2, "prepareends": 5, **({} if DXVK else {"destroy": 2, "noreply": 2})}.get(HELPER, 3), starts)
+    ends = sum("ended while it prepared DLSS (process status 0x8)" in line for line in lines)
+    check("its ends while it prepares", ends == (3 if HELPER == "prepareends" else 0), ends)
     errors = [line for line in log.splitlines() if "[ERROR]" in line]
-    check("the log's errors", len(errors) == (HELPER == "refuse") and all("the 64 bit helper couldn't draw 640x360 to 1280x720" in line for line in errors), errors)
+    reasons = {"refuse": ["the 64 bit helper couldn't draw 640x360 to 1280x720"], "preparerefused": ["the 64 bit helper couldn't draw 640x360 to 1280x720"],
+               "prepareends": ["Luma-Upscaler.exe ended 3 times while it prepared DLSS"]}.get(HELPER, [])
+    check("the log's errors", len(errors) == len(reasons) and all(reason in line for reason, line in zip(reasons, errors)), errors)
 
 
 def check_log():
@@ -193,15 +200,18 @@ def check_log():
     refused = "the 64 bit helper couldn't draw 640x360 to 320x180 (see Luma-Upscaler.log)" if IN_HELPER else "NGX made no feature (0xBAD00005), 640x360 to 320x180"
     dlss = [f"super resolution doesn't run with DLSS, {refused}"]
     provoked += {"DLSS": dlss,
-                 **{fsr: [] if IN_HELPER else [f"super resolution doesn't run with {fsr}, the transparency mask is an image with several mips or layers, which FSR can't take"] for fsr in ("FSR 3", "FSR 4")},
+                 **{fsr: [] if IN_HELPER else [f"super resolution doesn't run with {fsr}, FSR doesn't have the format of the transparency mask (VkFormat 77)"] for fsr in ("FSR 3", "FSR 4")},
                  "Luma TAA": too_large}.get(PROVIDER, [])
     # The next ones get the same: DLSS after the others, and Luma TAA after DLSS where FSR 3 isn't there to take it
     if "DLSS" in SUPPORTED and (PROVIDER == "Luma TAA" or PROVIDER in ("FSR 3", "FSR 4") and not IN_HELPER):  # FSR refused the mask before
         provoked += dlss
-    if MODE in ("olddll", "failing") and PROVIDER == "DLSS" or PROVIDER == "FSR 3" and not IN_HELPER:
+    # And it stands in for DLSS while the helper tries to prepare that
+    if MODE in ("olddll", "failing") and PROVIDER == "DLSS" or PROVIDER == "FSR 3" and not IN_HELPER or IN_HELPER and PROVIDER == "DLSS":
         provoked += too_large
     if MODE == "failing":
-        provoked += ["super resolution doesn't run with FSR 3, its execution failed (3)"]
+        provoked += ["super resolution doesn't run with FSR 3, its execution failed (3)",
+                     # The preset changes before that step, so the choice is asked again
+                     "super resolution doesn't run with FSR 3, FSR doesn't have the format of the transparency mask (VkFormat 77)"]
     if MODE == "refusing":
         provoked += ["super resolution doesn't run with FSR 3, it made no context (5), 640x360 to 1280x720, flags 0x299"]
     errors = [line.split("[ERROR] ", 1)[1].removeprefix("Vulkan: ") for line in log.splitlines() if "[ERROR]" in line]
@@ -223,14 +233,16 @@ if MODE == "measurepublishing":
     finish()
 if variable := {"refusing": "LUMA_TEST_REFUSING", "lumataa": "LUMA_TEST_GAME_DEVICE"}.get(MODE):
     ENVIRONMENT[variable] = "1"
+if NO_SEPARATE_LAYOUTS:
+    ENVIRONMENT["LUMA_TEST_NO_SEPARATE_LAYOUTS"] = "1"
 if MODE == "failing":
     ENVIRONMENT["LUMA_TEST_REFUSING"] = "execution"
 if HELPER:
     ENVIRONMENT["LUMA_TEST_HELPER"] = HELPER
-if HELPER or DXVK:
+if HELPER or (DXVK and not MODE.endswith("fsr4")):
     del ENVIRONMENT["LUMA_TEST_PROVIDER"]
 if DXVK:
-    run_app([os.path.join(FOLDER, "Dxvk9SrTest.exe"), PROVIDER, os.path.join(FOLDER, "vulkan-1.dll"), "2" if DXVK == "d3d9old" else "3"], cwd=FOLDER, env=get_dxvk_environment(GPU, FOLDER, **{name: value for name, value in ENVIRONMENT.items() if name not in os.environ}))
+    run_app([os.path.join(FOLDER, "Dxvk9SrTest.exe"), PROVIDER, os.path.join(FOLDER, "vulkan-1.dll")], cwd=FOLDER, env=get_dxvk_environment(GPU, FOLDER, **{name: value for name, value in ENVIRONMENT.items() if name not in os.environ}))
     check_dxvk_log(FOLDER)
     if HELPER:
         check_helper_log()

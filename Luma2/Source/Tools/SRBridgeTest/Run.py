@@ -19,6 +19,6 @@ OPTIONS = ("/O2", "/bigobj", "/Zc:preprocessor", "/DDEVELOPMENT=1", "/DTEST=0", 
            "/external:anglebrackets", "/external:W0", "/I", os.path.join(LUMA2, "External", "Vulkan"), "/I", os.path.join(EXTERNAL, "WDK", "includes"))
 TEST = Program("SRBridgeTest.exe", (os.path.join(os.path.dirname(os.path.abspath(__file__)), "SRBridgeTest.cpp"), os.path.join(CORE, "Effects", "SuperResolution", "SRBridgeProcess.cpp"),
                                      os.path.join(CORE, "Effects", "SuperResolution", "SRBridgeSession.cpp"),
-                                     os.path.join(CORE, "Utils", "DXGI", "DXGIFormat.cpp")), OPTIONS,
+                                     os.path.join(CORE, "System", "UpscalerProcess.cpp"), os.path.join(CORE, "Utils", "DXGI", "DXGIFormat.cpp")), OPTIONS,
                ("d3d11.lib", "dxgi.lib", "d3dcompiler.lib", "dxguid.lib"))
 main("LumaSRBridgeTest", [TEST], [("", "SRBridgeTest.exe")], {"x86": ("x86", ())})

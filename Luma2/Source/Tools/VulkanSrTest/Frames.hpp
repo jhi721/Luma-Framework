@@ -31,6 +31,8 @@ using DirectX::PackedVector::XMConvertHalfToFloat;
 
 inline constexpr uint32_t MARKER_SIZE = 16;
 inline constexpr double MAX_OWN_ERROR = 0.085; // Of any frame: up to 7.8%, by its jitter
+inline constexpr double REPLY_LIMIT = 4000.; // Of the bridge, in milliseconds, for a helper that never replies
+inline constexpr double MAX_FRAME = 300.; // While the helper prepares a provider, however long that takes: nothing waits for it
 inline constexpr std::array<float, 4> MARKER = {0.25f, 0.5f, 0.75f, 1.f};
 
 struct Size
@@ -314,17 +316,20 @@ struct HelperRun
 };
 
 // What a helper that `mode` says fails: every frame is a whole image, none takes longer than the limit, and another provider or the game's
-// own image stands in until the helper is back. `reply_limit`: in milliseconds, of a helper that never replies.
+// own image stands in until the helper is back
 template <typename DrawFrame>
-void TestHelper(std::string_view mode, const Buffer& output, const Buffer& reference, Size size, const char* (*get_provider)(), const char* (*get_status)(), double reply_limit, DrawFrame&& draw_frame)
+void TestHelper(std::string_view mode, const Buffer& output, const Buffer& reference, Size size, const char* (*get_provider)(), const char* (*get_status)(), DrawFrame&& draw_frame)
 {
    const bool is_real = mode == "killed";
    const HelperRun run = mode == "version" ? HelperRun{0., 1000., false, false, "is of another Luma version"}
       : mode == "late"                     ? HelperRun{0., 1000., true, true, "is starting"}
+      : mode == "prepare"                  ? HelperRun{0., MAX_FRAME, true, true, "DLSS is being prepared, Luma TAA runs until then"}
+      : mode == "preparerefused"           ? HelperRun{0., 1000., false, false, "couldn't draw 640x360 to 1280x720"}
+      : mode == "prepareends"              ? HelperRun{0., 1500., false, false, "ended 3 times while it prepared DLSS"}
       : mode == "refuse"                   ? HelperRun{0., 1000., true, false, "couldn't draw 640x360 to 1280x720"}
       : mode == "slow"                     ? HelperRun{900., 2500., true, true, ""}
-      : mode.starts_with("hang")           ? HelperRun{reply_limit - 100., reply_limit + 2000., true, true, "isn't running"}
-                                           : HelperRun{0., reply_limit + 2000., true, true, is_real ? "is starting" : "isn't running"}; // The driver may take that long to end it
+      : mode.starts_with("hang")           ? HelperRun{REPLY_LIMIT - 100., REPLY_LIMIT + 2000., true, true, "isn't running"}
+                                           : HelperRun{0., REPLY_LIMIT + 2000., true, true, is_real ? "is starting" : "isn't running"}; // The driver may take that long to end it
    std::string sequence, wrong, statuses;
    double longest = 0.;
    int helper_frames = 0, frames = 0, drawn = 0;
@@ -333,7 +338,7 @@ void TestHelper(std::string_view mode, const Buffer& output, const Buffer& refer
    LARGE_INTEGER frequency, before, after;
    QueryPerformanceFrequency(&frequency);
    // Until it's as it must be at the end, for a while
-   for (int settled = 0; settled < 30 && GetTickCount64() - start < 40000; frames++)
+   for (int settled = 0; settled < 30 && GetTickCount64() - start < 40000 + (mode == "prepare" ? HELPER_PREPARE_TIME : 0); frames++)
    {
       const bool reads = mode != "hangpresent" || longest > run.min_gap; // Otherwise only the present waits
       QueryPerformanceCounter(&before);
@@ -365,7 +370,7 @@ void TestHelper(std::string_view mode, const Buffer& output, const Buffer& refer
       const bool must_fail = mode == "die" || mode.starts_with("hang") || is_real;
       const bool is_end = run.returns ? shown == (is_real ? 'D' : 'H') && (!must_fail || failed) && drawn > 40 : !is_helper_active && (failed || !run.draws);
       settled = is_end ? settled + 1 : 0;
-      if (!run.draws && frames < 60)
+      if (!run.draws && (frames < 60 || !has_status))
          settled = 0;
    }
    // Runs of the same letter: H and D are the helper's, s the frame's own color, T Luma TAA, n the game's

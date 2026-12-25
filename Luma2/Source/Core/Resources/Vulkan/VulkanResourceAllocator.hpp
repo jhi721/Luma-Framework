@@ -65,7 +65,7 @@ struct AllocationError
    VkResult result = VK_SUCCESS;
 };
 
-// Without a log. `info` as for an image of one queue family: the game's passes on any of its queues may use it.
+// Without a log. `info` without queue families: the game's passes on any of its queues may use the image. Else only those it names may.
 std::expected<AllocatedImage, AllocationError> Allocate(const std::shared_ptr<Owner>& owner, VkImageCreateInfo info);
 // Null, without a log, if the driver refuses it
 VkImageView CreateView(const std::shared_ptr<Owner>& owner, VkImage image, VkImageViewType type, VkFormat format, const VkImageSubresourceRange& range, Owned& owned);

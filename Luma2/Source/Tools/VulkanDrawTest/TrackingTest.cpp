@@ -1,7 +1,7 @@
 // What Luma follows of a game's commands so that its passes fit between them: first in the module alone, then with commands that the validation layer
 // checks before the driver gets them.
-// Usage: TrackingTest.exe nvidia|amd <the module's vulkan-1.dll>|none [<way> [<step>]]. Exit code: the failures. "none" does what Luma does around its passes without it,
-// one of the ways back from them at a time, from a step on (Check.py).
+// Usage: TrackingTest.exe nvidia|amd <the module's vulkan-1.dll> [dred|cost|lose], or TrackingTest.exe nvidia|amd none [<way> [<step>]]. Exit code: the failures. "none" does
+// what Luma does around its passes without it, one of the ways back from them at a time, from a step on (Check.py).
 
 #include <algorithm>
 #include <array>
@@ -1633,6 +1633,50 @@ void TestSrgb(Test& test, HMODULE luma)
       ExpectPasses("a pass that reads an sRGB storage image of the game's", test.DrawAlone(commands, TrackingStep::Source), 0, 1);
    });
 }
+
+// What recording a draw costs the CPU, the module's callback included. Nothing is submitted.
+void MeasureDraws(const Test& test)
+{
+   constexpr int ROUNDS = 50, DRAWS = 10'000;
+   const VkCommandBuffer commands = AllocateCommands(test.pool);
+   int64_t best = INT64_MAX, frequency = 0;
+   QueryPerformanceFrequency(reinterpret_cast<LARGE_INTEGER*>(&frequency));
+   for (int round = 0; round < ROUNDS; round++)
+   {
+      Begin(commands);
+      test.BeginPass(commands, {&test.target, 1});
+      vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, test.triangle);
+      LARGE_INTEGER start, end;
+      QueryPerformanceCounter(&start);
+      for (int draw = 0; draw < DRAWS; draw++)
+         vkCmdDraw(commands, 3, 1, 0, 0);
+      QueryPerformanceCounter(&end);
+      best = std::min(best, end.QuadPart - start.QuadPart);
+      vkCmdEndRendering(commands);
+      End(commands);
+   }
+   printf("a draw takes %.1f ns\n", double(best) * 1e9 / double(frequency) / DRAWS);
+}
+
+// A real one: it freezes the screen for some seconds, and can take the whole driver along
+void LoseDevice(const Test& test)
+{
+   const VkPipeline endless = CreateComputePipeline(test.layout, LoadShader("EndlessCS"), "EndlessCS");
+   memset(test.result.data, 0, 8);
+   const VkCommandBuffer commands = AllocateCommands(test.pool);
+   Begin(commands);
+   vkCmdFillBuffer(commands, test.result.buffer, 16, 16, 1);
+   vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, endless);
+   vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, test.layout, 0, 1, &test.set, 0, nullptr);
+   vkCmdDispatch(commands, 1, 1, 1);
+   vkCmdFillBuffer(commands, test.result.buffer, 32, 16, 1);
+   End(commands);
+   Submit(test.queue, commands, VK_NULL_HANDLE, VK_NULL_HANDLE, test.fence);
+   const VkResult result = vkWaitForFences(device, 1, &test.fence, VK_TRUE, 60'000'000'000);
+   Report(result == VK_ERROR_DEVICE_LOST, "a dispatch without an end", "the wait returned " + std::to_string(result));
+   memset(test.result.data + 4, 0xFF, 4); // In case it still runs
+   EndApp(); // Without destroying what the GPU may still use
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -1640,6 +1684,9 @@ int main(int argc, char** argv)
    if (argc < 3)
       Fail("usage: nvidia|amd <the module's vulkan-1.dll>", argc);
    const bool with_luma = strcmp(argv[2], "none") != 0;
+   // With Development.Validation.Dred: "dred" reports at the end, "cost" measures a draw, "lose" loses the device
+   const std::string mode = with_luma && argc > 3 ? argv[3] : "";
+   const bool is_plain = mode == "cost" || mode == "lose"; // The driver's own report and time
    SetEnvironmentVariableA("LUMA_TEST_TRACKING", "1");
    const HMODULE luma = with_luma ? LoadLibraryA(argv[2]) : nullptr;
    if (with_luma)
@@ -1648,7 +1695,10 @@ int main(int argc, char** argv)
          Fail("the module's vulkan-1.dll", GetLastError());
       const std::string failed = Get<const char* (*)()>(luma, "LumaTrackingCheck")();
       Report(failed.empty(), "what is followed of a game's commands", failed);
-      CreateInstance("Luma tracking test", VK_API_VERSION_1_3, &OnMessage, {"VK_LAYER_LUMA_present", VALIDATION_LAYER});
+      if (is_plain)
+         CreateInstance("Luma tracking test", VK_API_VERSION_1_3, nullptr);
+      else
+         CreateInstance("Luma tracking test", VK_API_VERSION_1_3, &OnMessage, {"VK_LAYER_LUMA_present", VALIDATION_LAYER});
    }
    else
       CreateInstance("Luma tracking test", VK_API_VERSION_1_3, &OnMessage);
@@ -1772,6 +1822,15 @@ int main(int argc, char** argv)
          Fail("Luma's shaders aren't compiled", 0);
       test.present();
    } while (!is_ready(device, "ReplacedCS") || !is_ready(device, "LibraryPS") || !is_ready(device, "BrightPS"));
+   if (mode == "cost")
+      MeasureDraws(test);
+   if (mode == "lose")
+      LoseDevice(test);
+   if (is_plain)
+   {
+      DestroyDevice(swapchain.handle);
+      EndApp();
+   }
 
    TestStrides(test);
    TestScopes(test, compute);
@@ -1800,6 +1859,12 @@ int main(int argc, char** argv)
       TestScaled(test, luma);
       TestMixed(test, compute);
       TestShaderObjects(test, luma); // Last: it changes a replacement
+   }
+   if (mode == "dred")
+   {
+      test.Run([&](VkCommandBuffer) { test.set_step(TrackingStep::End); });
+      Check(vkDeviceWaitIdle(device), "vkDeviceWaitIdle");
+      Get<void (*)(VkDevice)>(luma, "LumaReportLost")(device);
    }
 
    DestroyDevice(swapchain.handle);

@@ -848,7 +848,7 @@ Expected<std::array<Shader, 2>> FindShaders(const DeviceDispatch& dispatch, std:
 // After the pass, whose images are back in their layouts: the dev tools read and show it by its name
 void RecordTrace(const Recorded& recorded, Trace::Vulkan::LumaPass& pass, std::span<const Image> sources)
 {
-   Validation::Vulkan::RecordPass(pass.name); // For the report of a lost device, whether anything looks or not
+   Validation::Vulkan::RecordPass(recorded.command_buffer->handle, pass.name); // For the report of a lost device, whether anything looks or not
    if (!IsTraced())
       return;
    Trace::Vulkan::RecordLumaPass(*recorded.dispatch, recorded.command_buffer->handle, pass);

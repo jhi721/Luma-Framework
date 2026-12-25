@@ -1,7 +1,7 @@
 // Luma's frame generation in a D3D11 app on DXVK's d3d11.dll and dxgi.dll, which waits for its presents where the device lets it. Each frame has a color
 // of its own, so the images that reach the driver (PresentLayer.cpp) tell which frame each is of. A present, or a wait for the swapchain, that doesn't
 // come back in ten seconds ends the app.
-// Usage: DxvkFrameGenerationTest.exe <the module's vulkan-1.dll> fsr|dlssg|off|later|vsync30|vsync5|offvsync30. "off": frame generation is off at the start. "later":
+// Usage: DxvkFrameGenerationTest.exe <the module's vulkan-1.dll> fsr|xess|dlssg|off|later|vsync30|vsync5|offvsync30. "off": frame generation is off at the start. "later":
 // DLSS-G is picked while the app runs, and DXVK's instance outlives the device. "vsync": only VSync on
 // and off with FSR's, every so many frames, and new sizes, under the validation layer (DXVK_DEBUG=validation), whose errors end the app. After its steps it
 // presents until its stdin closes, and does some of it again on another device. Exit code: the failures.
@@ -30,6 +30,7 @@
 
 #include "../VulkanCaptureTest/GpuLock.hpp"
 #include "CrashReport.hpp"
+#include "DxgiCapture.hpp"
 #include "PresentLayer.hpp"
 
 using Microsoft::WRL::ComPtr;
@@ -37,6 +38,8 @@ using Microsoft::WRL::ComPtr;
 namespace {
 constexpr uint32_t COLORS = 24; // Of as many frames
 constexpr const char* FILL = "RWTexture2D<float4> output : register(u0); [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) { output[id.xy] = 0.5; }";
+
+constexpr bool HAS_HELPER = sizeof(void*) == 4; // Frame generation runs in Luma-Upscaler.exe then
 
 int failures = 0;
 std::atomic<bool> quit = false;
@@ -55,6 +58,14 @@ void Report(bool passed, const std::string& what, const std::string& detail)
    printf("FAILED: %s (0x%08X), at %s\n", what, code, step.load());
    fflush(stdout);
    TerminateProcess(GetCurrentProcess(), 1); // Nothing more goes to a device that may be lost
+   std::abort();
+}
+
+// Crash.dmp has the stacks of all threads then
+[[noreturn]] void FailStuck(const char* what)
+{
+   printf("FAILED: %s, at %s\n", what, step.load());
+   CrashReport::WriteHere(WAIT_TIMEOUT);
    std::abort();
 }
 
@@ -191,7 +202,7 @@ public:
       while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
          DispatchMessageW(&message);
       if (latency && WaitForSingleObject(latency, 9000) != WAIT_OBJECT_0)
-         Fail("the swapchain's latency object isn't signaled", GetLastError());
+         FailStuck("the swapchain's latency object isn't signaled");
       // Where the module tags its images
       context->CSSetShader(shader.Get(), nullptr, 0);
       context->CSSetUnorderedAccessViews(0, 1, view.GetAddressOf(), nullptr);
@@ -248,10 +259,17 @@ int main(int argc, char** argv)
       mode.remove_prefix(3);
    const uint32_t switch_frames = mode == "vsync30" ? 30 : mode == "vsync5" ? 5
                                                                             : 0;
-   if (mode != "fsr" && mode != "dlssg" && mode != "off" && mode != "later" && switch_frames == 0)
-      Fail("usage: <the module's vulkan-1.dll> fsr|dlssg|off|later|vsync30|vsync5|offvsync30", 0);
+   if (mode != "fsr" && mode != "xess" && mode != "dlssg" && mode != "off" && mode != "later" && switch_frames == 0)
+      Fail("usage: <the module's vulkan-1.dll> fsr|xess|dlssg|off|later|vsync30|vsync5|offvsync30", 0);
+   const bool any_device = mode == "fsr" || mode == "xess"; // Streamline has one per process
    SetEnvironmentVariableA("LUMA_TEST_FRAME_GENERATION", "1"); // The module's option
    const HMODULE luma = LoadLibraryA(argv[1]); // Before Vulkan is loaded, as a proxy dll of a game is
+   if (mode == "xess")
+   {
+      LoadLibraryW(L"dxgi.dll"); // DXVK's, first: the system's would be the one of this name for the app and d3d11.dll
+      if (const char* const error = DxgiCapture::Install())
+         Fail(error, 0);
+   }
    const auto get_state = reinterpret_cast<const char* (*)()>(GetProcAddress(luma, "LumaFrameGenerationState"));
    const auto set = reinterpret_cast<void (*)(bool, bool)>(GetProcAddress(luma, "LumaFrameGenerationSet"));
    const auto set_setting = reinterpret_cast<bool (*)(const char*, const char*)>(GetProcAddress(luma, "LumaSettingSet"));
@@ -264,7 +282,7 @@ int main(int argc, char** argv)
    std::thread([] {
       while (last_progress == 0 || GetMilliseconds() - last_progress < 10'000)
          Sleep(100);
-      Fail("the app hangs", 0);
+      FailStuck("the app hangs");
    }).detach();
    std::thread([] {
       while (getchar() != EOF)
@@ -281,7 +299,9 @@ int main(int argc, char** argv)
    const auto expect = [&](Presenter& presenter, const char* what, const std::string& wanted, HWND focus) {
       step = what;
       std::string state;
-      for (int i = 0; i < 400 && state != wanted; i++)
+      // The helper starts again for each size, in up to seconds, however many frames those are
+      const int64_t start = GetMilliseconds();
+      for (int i = 0; (i < 400 || (HAS_HELPER && GetMilliseconds() - start < 20'000)) && state != wanted; i++)
       {
          presenter.Present();
          state = i < 12 ? "" : get_state(); // What it was before the step
@@ -296,6 +316,7 @@ int main(int argc, char** argv)
    const auto check_order = [&](this const auto& self, Presenter& presenter, const char* what, bool generates, uint32_t KEPT = 40, int tries = 3) {
       step = what;
       capture(KEPT, presenter.width);
+      DxgiCapture::Capture(KEPT, presenter.width);
       const size_t first = presenter.starts.size();
       for (uint32_t i = 0; i < 2 * KEPT; i++)
          presenter.Present();
@@ -303,10 +324,11 @@ int main(int argc, char** argv)
       int last = -1, frames = 0, others = 0, of_last = 0, wrong = 0;
       size_t last_frame = 0; // In `starts`
       int64_t last_returned = 0;
+      double latency = 0.0, in_flight = 0.0; // From each frame's present to its own image's, in microseconds and in the app's presents
       for (uint32_t i = 0; i < KEPT; i++)
       {
          PresentedImage image;
-         if (!get_presented(i, &image))
+         if (!DxgiCapture::GetPresented(i, &image) && !get_presented(i, &image))
             return Report(false, what, "only " + std::to_string(i) + " images were presented");
          const int found = FindFrame(image);
          order += (order.empty() ? "" : " ") + (found < 0 ? std::string("-") : std::to_string(found));
@@ -330,6 +352,11 @@ int main(int argc, char** argv)
             last = found;
             last_frame = shown;
             of_last = 1;
+            if (shown < presenter.starts.size())
+            {
+               latency += double(image.returned - presenter.starts[shown]);
+               in_flight += double(std::ranges::count_if(presenter.starts, [&](int64_t start) { return start > presenter.starts[shown] && start < image.returned; }));
+            }
             frames++;
          }
          last_returned = image.returned;
@@ -341,6 +368,7 @@ int main(int argc, char** argv)
             return self(presenter, what, generates, KEPT, tries - 1);
          wrong++;
       }
+      printf("  %s: a frame is shown %.1f ms after the app's present, which has presented %.1f others by then\n", what, latency / std::max(frames, 1) / 1000.0, in_flight / std::max(frames, 1));
       const int wanted = generates ? KEPT / 2 : KEPT;
       Report(wrong == 0 && std::abs(frames - wanted) <= 1 && (generates || others == 0), what, std::to_string(frames) + " of the app's frames in " + std::to_string(KEPT) + " images: " + order);
    };
@@ -492,10 +520,11 @@ int main(int argc, char** argv)
          }
          expect(presenter, "after some quick switches", on, window);
          TakeFocus(other_window);
-         expect(presenter, "the focus on another window of the app", on, other_window);
+         const std::string paused = "presenting 1 frames with hudless and ui";
+         expect(presenter, "the focus on another window of the app", HAS_HELPER ? paused : on, other_window); // As on D3D
          const HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
          TakeFocus(taskbar);
-         expect(presenter, "without the focus", mode == "fsr" ? on : "presenting 1 frames with hudless and ui", taskbar); // Only Streamline pauses, by itself
+         expect(presenter, "without the focus", any_device && !HAS_HELPER ? on : paused, taskbar); // Streamline pauses by itself
          presenter.Resize(800, 450);
          TakeFocus(window);
          expect(presenter, "with the focus, and a new size meanwhile", on, window);
@@ -527,7 +556,7 @@ int main(int argc, char** argv)
       if (switch_frames != 0)
          set_messenger(nullptr);
    }
-   if (mode == "fsr" || mode == "dlssg" || mode == "later")
+   if (any_device || mode == "dlssg" || mode == "later")
    {
       Presenter presenter(window);
       load_layer();
@@ -538,7 +567,7 @@ int main(int argc, char** argv)
             presenter.Present();
          check_restart("another device of the same instance");
       }
-      else if (mode == "fsr")
+      else if (any_device)
          expect(presenter, "another device", on, window);
       else
       {
@@ -547,7 +576,7 @@ int main(int argc, char** argv)
          const std::string state = get_state();
          Report(state.starts_with("no provider"), "another device", state); // Streamline has one per process. The reason is the last provider's Auto tried.
       }
-      check_order(presenter, "the other device's images", mode == "fsr");
+      check_order(presenter, "the other device's images", any_device);
    }
    printf("%d failures\n", failures);
    fflush(stdout);
