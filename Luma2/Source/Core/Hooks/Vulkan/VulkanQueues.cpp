@@ -124,6 +124,12 @@ VkQueue ShareGraphicsQueue(const DeviceDispatch& dispatch)
    return dispatch.graphics_queue;
 }
 
+bool IsOver(const DeviceFunctions& functions, VkDevice device, VkFence fence, uint64_t timeout_ns)
+{
+   const VkResult result = functions.WaitForFences(device, 1, &fence, VK_TRUE, timeout_ns);
+   return result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST;
+}
+
 VkResult CreateCommandBuffer(const DeviceDispatch& dispatch, uint32_t family, VkCommandPool& pool, VkCommandBuffer& command_buffer)
 {
    const VkCommandPoolCreateInfo pool_info = {

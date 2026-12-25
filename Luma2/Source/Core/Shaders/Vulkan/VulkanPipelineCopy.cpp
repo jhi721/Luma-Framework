@@ -384,17 +384,6 @@ uint32_t GetPushDataEnd(const VkPipelineShaderStageCreateInfo& stage, uint32_t c
    return end;
 }
 
-uint32_t GetPushDataEnd(const Spirv::Module& code)
-{
-   uint32_t end = 0;
-   for (const Container::Binding& binding : code.bindings.bindings)
-   {
-      if (binding.space == Spirv::PUSH_CONSTANT_SPACE)
-         end = std::max(end, binding.size);
-   }
-   return end;
-}
-
 bool SetModule(VkPipelineShaderStageCreateInfo& stage, VkShaderModule module, bool is_patch, std::span<const VkDescriptorSetAndBindingMappingEXT> added, Arena& arena)
 {
    const auto* next = static_cast<const VkBaseInStructure*>(stage.pNext);

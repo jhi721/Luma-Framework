@@ -40,11 +40,6 @@ struct ViewState
    ~ViewState() { CountView(-1); }
 };
 
-struct OriginalViewState
-{
-   ID3D11View* original = nullptr;
-};
-
 struct ResourceViewList
 {
    std::mutex mutex; // Never held with another
@@ -197,7 +192,7 @@ View* CreateMirroredView(ID3D11Device* device, ID3D11Resource* resource, const D
       return nullptr;
    }
    View* raw = static_cast<View*>(mirror_view.Get());
-   Hooks::Lifetime::SetState<OriginalViewState>(mirror_view.Get(), static_cast<ID3D11View*>(view));
+   LinkOriginal<ID3D11View>(mirror_view.Get(), view);
    RegisterViewResource(state->mirror.Get(), mirror_view.Get());
    CountView(1);
    Hooks::Lifetime::SetState<ViewState>(view, std::move(mirror_view), state->mirror.Get(), state->generation);
@@ -213,6 +208,11 @@ View* CreateMirrorViewLazily(View* view)
    const ResourceMirrorState* state = FindMirrorState<OwnedResource>(resource);
    if (!state)
       return nullptr;
+   // Another thread's would destroy the one just returned
+   static std::mutex creating;
+   std::scoped_lock lock(creating);
+   if (const ViewState* existing = Hooks::Lifetime::GetState<ViewState>(view); existing && existing->mirror_resource == state->mirror.Get() && existing->generation == state->generation)
+      return static_cast<View*>(existing->mirror.Get());
    ComPtr<ID3D11Device> device;
    view->GetDevice(&device);
    if (!device)
@@ -247,8 +247,19 @@ View* CreateMirrorViewLazily(View* view)
    }
 }
 
+void RestoreSuspended(ID3D11DeviceContext* context, ID3D11View* view, ID3D11Resource* resource)
+{
+   if (!context || !Internal::HasSuspendedRuleMirrors())
+      return;
+   ComPtr<ID3D11Device> device;
+   view->GetDevice(&device);
+   if (device && !Scaling::IsActive(device.Get()))
+      Internal::TryRestoreSuspendedRuleMirror(context, resource);
+}
+
+// `context`: the one that binds it. Without one a suspended rule mirror isn't made again, the game's texture has the contents until then.
 template <typename View>
-View* FindMirrorViewImpl(View* view)
+View* FindMirrorViewImpl(ID3D11DeviceContext* context, View* view)
 {
    if (!view)
       return nullptr;
@@ -265,14 +276,8 @@ View* FindMirrorViewImpl(View* view)
          return static_cast<View*>(state->mirror.Get());
       if (!mirror)
       {
-         if (Internal::HasSuspendedRuleMirrors())
-         {
-            ComPtr<ID3D11Device> device;
-            view->GetDevice(&device);
-            if (device && !Scaling::IsActive(device.Get()) && Internal::TryRestoreSuspendedRuleMirror(device.Get(), resource))
-               return CreateMirrorViewLazily(view);
-         }
-         return nullptr;
+         RestoreSuspended(context, view, resource);
+         return CreateMirrorViewLazily(view); // Another thread may have made it
       }
       return CreateMirrorViewLazily(view);
    }
@@ -281,10 +286,7 @@ View* FindMirrorViewImpl(View* view)
       ID3D11Resource* resource = GetViewResource(view);
       if (!FindMirrorState<OwnedResource>(resource))
       {
-         ComPtr<ID3D11Device> device;
-         view->GetDevice(&device);
-         if (device && !Scaling::IsActive(device.Get()))
-            Internal::TryRestoreSuspendedRuleMirror(device.Get(), resource);
+         RestoreSuspended(context, view, resource);
       }
    }
    if (Chains::IsNeeded() || scaled_mirrors_needed)
@@ -293,14 +295,14 @@ View* FindMirrorViewImpl(View* view)
 }
 
 template <typename View>
-bool Swap(View** views, UINT count)
+bool Swap(ID3D11DeviceContext* context, View** views, UINT count)
 {
    if (!views || (!HasAnyMirrors() && !Internal::HasSuspendedRuleMirrors()))
       return false;
    bool any = false;
    for (UINT i = 0; i < count; i++)
    {
-      if (View* mirror = FindMirrorViewImpl(views[i]))
+      if (View* mirror = FindMirrorViewImpl(context, views[i]))
       {
          views[i] = mirror;
          any = true;
@@ -390,7 +392,7 @@ const D3D11_DEPTH_STENCIL_VIEW_DESC* UpgradeView(ID3D11Device* device, ID3D11Res
 
 void SwapViews(ID3D11ShaderResourceView** views, UINT count)
 {
-   Swap(views, count);
+   Swap(nullptr, views, count);
 }
 
 void SwapViews(ID3D11DeviceContext* context, ShaderStage stage, UINT start, ID3D11ShaderResourceView** views, UINT count)
@@ -404,7 +406,7 @@ void SwapViews(ID3D11DeviceContext* context, ShaderStage stage, UINT start, ID3D
       bool upgraded = false;
       if (HasAnyMirrors() || Internal::HasSuspendedRuleMirrors())
       {
-         if (ID3D11ShaderResourceView* mirror = FindMirrorView(views[i]))
+         if (ID3D11ShaderResourceView* mirror = FindMirrorViewImpl(context, views[i]))
          {
             views[i] = mirror;
             upgraded = true;
@@ -427,7 +429,7 @@ void SwapViews(ID3D11DeviceContext* context, ShaderStage stage, UINT start, ID3D
    }
 }
 
-void SwapViews(ID3D11RenderTargetView** views, UINT count)
+void SwapViews(ID3D11DeviceContext* context, ID3D11RenderTargetView** views, UINT count)
 {
    if (!views || (!HasAnyMirrors() && !Internal::HasSuspendedRuleMirrors()))
       return;
@@ -443,7 +445,7 @@ void SwapViews(ID3D11RenderTargetView** views, UINT count)
       {
          if (!views[i])
             continue;
-         ID3D11RenderTargetView* mirror = FindMirrorViewImpl(views[i]);
+         ID3D11RenderTargetView* mirror = FindMirrorViewImpl(context, views[i]);
          candidates[i] = mirror ? mirror : views[i];
          ID3D11Resource* res = GetViewResource(views[i]);
          const ResourceMirrorState* ms = mirror ? FindMirrorState<OwnedResource>(res) : nullptr;
@@ -486,12 +488,12 @@ void SwapViews(ID3D11RenderTargetView** views, UINT count)
       }
       return;
    }
-   Swap(views, count);
+   Swap(context, views, count);
 }
 
 void SwapViews(ID3D11UnorderedAccessView** views, UINT count)
 {
-   Swap(views, count);
+   Swap(nullptr, views, count);
 }
 
 void SwapViews(ID3D11DeviceContext* context, ShaderStage stage, UINT start, ID3D11UnorderedAccessView** views, UINT count)
@@ -505,7 +507,7 @@ void SwapViews(ID3D11DeviceContext* context, ShaderStage stage, UINT start, ID3D
       bool upgraded = false;
       if (HasAnyMirrors() || Internal::HasSuspendedRuleMirrors())
       {
-         if (ID3D11UnorderedAccessView* mirror = FindMirrorView(views[i]))
+         if (ID3D11UnorderedAccessView* mirror = FindMirrorViewImpl(context, views[i]))
          {
             views[i] = mirror;
             upgraded = true;
@@ -528,32 +530,32 @@ void SwapViews(ID3D11DeviceContext* context, ShaderStage stage, UINT start, ID3D
    }
 }
 
-void SwapView(ID3D11DepthStencilView*& view)
+void SwapView(ID3D11DeviceContext* context, ID3D11DepthStencilView*& view)
 {
-   if (!HasAnyMirrors())
+   if (!HasAnyMirrors() && !Internal::HasSuspendedRuleMirrors())
       return;
-   if (ID3D11DepthStencilView* mirror = FindMirrorView(view))
+   if (ID3D11DepthStencilView* mirror = FindMirrorViewImpl(context, view))
       view = mirror;
 }
 
 ID3D11ShaderResourceView* FindMirrorView(ID3D11ShaderResourceView* view)
 {
-   return FindMirrorViewImpl(view);
+   return FindMirrorViewImpl(nullptr, view);
 }
 
 ID3D11RenderTargetView* FindMirrorView(ID3D11RenderTargetView* view)
 {
-   return FindMirrorViewImpl(view);
+   return FindMirrorViewImpl(nullptr, view);
 }
 
 ID3D11UnorderedAccessView* FindMirrorView(ID3D11UnorderedAccessView* view)
 {
-   return FindMirrorViewImpl(view);
+   return FindMirrorViewImpl(nullptr, view);
 }
 
 ID3D11DepthStencilView* FindMirrorView(ID3D11DepthStencilView* view)
 {
-   return FindMirrorViewImpl(view);
+   return FindMirrorViewImpl(nullptr, view);
 }
 
 ID3D11View* FindMirrorView(ID3D11View* view)
@@ -569,16 +571,16 @@ ID3D11View* FindMirrorView(ID3D11View* view)
    }
    ComPtr<ID3D11ShaderResourceView> srv;
    if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&srv))))
-      return FindMirrorViewImpl(srv.Get());
+      return FindMirrorViewImpl(nullptr, srv.Get());
    ComPtr<ID3D11RenderTargetView> rtv;
    if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&rtv))))
-      return FindMirrorViewImpl(rtv.Get());
+      return FindMirrorViewImpl(nullptr, rtv.Get());
    ComPtr<ID3D11UnorderedAccessView> uav;
    if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&uav))))
-      return FindMirrorViewImpl(uav.Get());
+      return FindMirrorViewImpl(nullptr, uav.Get());
    ComPtr<ID3D11DepthStencilView> dsv;
    if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&dsv))))
-      return FindMirrorViewImpl(dsv.Get());
+      return FindMirrorViewImpl(nullptr, dsv.Get());
    return nullptr;
 }
 
@@ -586,8 +588,7 @@ ID3D11View* FindOriginalView(ID3D11View* mirror_view)
 {
    if (!mirror_view || !HasAnyMirrors())
       return nullptr;
-   const OriginalViewState* state = Hooks::Lifetime::GetState<OriginalViewState>(mirror_view);
-   return state ? state->original : nullptr;
+   return FindLinkedOriginal(mirror_view);
 }
 
 void TrackView(ID3D11Resource* resource, ID3D11View* view)

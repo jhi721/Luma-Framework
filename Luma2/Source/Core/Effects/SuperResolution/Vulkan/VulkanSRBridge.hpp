@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "Effects/SuperResolution/Vulkan/VulkanRefusals.hpp"
+#include "Effects/SuperResolution/Vulkan/VulkanRequest.hpp"
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 #include "Tracking/Vulkan/VulkanSplits.hpp"
 

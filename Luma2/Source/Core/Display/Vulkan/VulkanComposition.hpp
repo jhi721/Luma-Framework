@@ -52,6 +52,8 @@ public:
    VkSemaphore Compose(const DeviceDispatch& dispatch, VkQueue queue, uint32_t image_index, const Pass& pass, std::span<const VkSemaphore> wait_semaphores, Hudless& hudless);
    // In place of Compose, on any queue: a target that never got its layout can't be presented, so it gets it without contents. Returns as Compose does.
    VkSemaphore Prepare(const DeviceDispatch& dispatch, VkQueue queue, uint32_t image_index, std::span<const VkSemaphore> wait_semaphores);
+   // Whether the GPU is done with all of its work, after at most that long
+   bool WaitForWork(uint64_t timeout_ns);
 
 private:
    // One composed image
@@ -102,7 +104,7 @@ private:
    // Ends it too. Returns as Compose does.
    VkSemaphore Submit(const DeviceDispatch& dispatch, VkQueue queue, Frame& frame, std::span<const VkSemaphore> wait_semaphores);
    // In the frame's command buffer. False when it can't be drawn, nothing is recorded then.
-   bool Draw(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkRenderPass target_pass, Output& output, const Pass& pass) const;
+   bool Draw(const DeviceDispatch& dispatch, VkQueue queue, VkCommandBuffer command_buffer, VkRenderPass target_pass, Output& output, const Pass& pass) const;
 
    VkDevice device = VK_NULL_HANDLE;
    Hooks::Vulkan::DeviceFunctions functions;

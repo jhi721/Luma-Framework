@@ -3,6 +3,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
@@ -18,6 +19,7 @@ using TomlValue = Utils::Toml::Value;
 
 // The last loaded file, so unknown keys survive a save
 Table document;
+std::vector<Migration> migrations;
 
 // Integers are accepted where floats are expected ("value = 1")
 std::optional<double> ReadNumber(const TomlValue& node)
@@ -138,6 +140,13 @@ bool Load(const std::filesystem::path& path)
       return false;
    document = std::move(loaded);
 
+   bool migrated = false;
+   for (const Migration migration : migrations)
+      migrated |= migration();
+   // At once, so it happens once. If it can't be written, the next start migrates again.
+   if (migrated && Utils::Toml::Save(path, document))
+      Log::Info("Settings: updated the file of an older version");
+
    ForEach([](const Setting& setting, const Value&) { ApplySaved(setting); });
    return true;
 }
@@ -164,6 +173,32 @@ bool Save(const std::filesystem::path& path)
       GetNode(*setting.placement) = WriteValue(setting, setting.save_value ? setting.save_value(setting, value) : value);
    });
    return Utils::Toml::Save(path, document);
+}
+
+void AddMigration(Migration migration)
+{
+   migrations.push_back(migration);
+}
+
+std::optional<Value> Read(Placement place)
+{
+   const TomlValue* node = FindNode(place);
+   if (!node)
+      return std::nullopt;
+   if (const bool* value = std::get_if<bool>(&node->data))
+      return Value(*value);
+   if (const int64_t* value = std::get_if<int64_t>(&node->data))
+      return Value(static_cast<int32_t>(*value));
+   if (const double* value = std::get_if<double>(&node->data))
+      return Value(static_cast<float>(*value));
+   if (const std::string* value = std::get_if<std::string>(&node->data))
+      return Value(*value);
+   return std::nullopt;
+}
+
+void Write(Placement place, const Value& value)
+{
+   GetNode(place) = WriteValue({}, value);
 }
 
 std::string ReadString(Placement place)
@@ -199,6 +234,7 @@ void WriteString(Placement place, std::string_view text)
 void Reset()
 {
    document = {};
+   migrations.clear();
 }
 } // namespace Storage
 } // namespace Settings

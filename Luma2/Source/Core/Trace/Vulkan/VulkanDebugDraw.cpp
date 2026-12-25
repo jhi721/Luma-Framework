@@ -15,6 +15,7 @@
 #include <Windows.h>
 
 #include "Hooks/HookScope.hpp"
+#include "Hooks/Vulkan/VulkanQueues.hpp"
 #include "Resources/Vulkan/VulkanResourceAllocator.hpp"
 #include "Resources/Vulkan/VulkanResourceDatabase.hpp"
 #include "Trace/DebugDrawInternal.hpp"
@@ -63,7 +64,22 @@ struct Blanks
    std::array<Owned, SLOT_COUNT> owned_views;
    std::array<VkImageView, SLOT_COUNT> views = {};
    bool ready = false; // In their layout
+   VkQueue queue = VK_NULL_HANDLE; // The last one composition drew on
 };
+
+// A copy in a submit
+struct Submitted
+{
+   VkDevice device = VK_NULL_HANDLE;
+   VkQueue queue = VK_NULL_HANDLE;
+   uint64_t generation = 0;
+   std::shared_ptr<Snapshot> snapshot;
+   VkFence fence = VK_NULL_HANDLE; // After it
+   Owned owned_fence;
+};
+
+// More than the frames a game has in flight: a queue that is behind them doesn't get any more until it has made one
+constexpr size_t MAX_UNFINISHED = 4;
 
 // Of the target whose descriptor is in memory: known when the call is submitted, and copied in the next frames if it stays the same
 struct Learned
@@ -89,6 +105,12 @@ struct LateView
 // All below under Internal::mutex. The list owns the snapshots: one that nothing else holds is copied to again, or destroyed.
 std::vector<std::shared_ptr<Snapshot>> snapshots;
 std::shared_ptr<Snapshot> active_snapshot;
+VkQueue active_queue = VK_NULL_HANDLE; // Whose later work alone can read it. Null once the GPU has made it: any queue's can.
+std::vector<Submitted> submitting; // Between OnSubmit and OnSubmitted
+std::atomic<bool> has_submitting = false;
+// Made on another queue than composition's. No semaphore orders the two: composition would wait for work that may wait for the game's next submit or present.
+// It shows the last copy that is finished instead, some frames old.
+std::vector<Submitted> unfinished;
 std::vector<Blanks> blanks;
 Learned learned; // Of the current target
 } // namespace
@@ -392,14 +414,62 @@ void CaptureAddress(const DeviceDispatch& dispatch, CommandBuffer& recorded, uin
 }
 
 // Under Internal::mutex
-void Show(std::shared_ptr<Snapshot> snapshot)
+void Show(std::shared_ptr<Snapshot> snapshot, VkQueue queue)
 {
    Internal::snapshot_info = {.valid = true,
       .format = snapshot->format,
       .size = {snapshot->info.extent.width, snapshot->info.extent.height, std::max(snapshot->info.extent.depth, snapshot->info.arrayLayers), snapshot->info.mipLevels}};
-   Internal::captured_this_frame = true;
    Internal::problem.clear();
    active_snapshot = std::move(snapshot);
+   active_queue = queue;
+}
+
+// Under Internal::mutex
+void AddSubmitting(const DeviceDispatch& dispatch, VkQueue queue, uint64_t generation, std::shared_ptr<Snapshot> snapshot)
+{
+   submitting.push_back({.device = dispatch.device, .queue = queue, .generation = generation, .snapshot = std::move(snapshot)});
+   has_submitting.store(true, std::memory_order_relaxed);
+}
+
+// Under Internal::mutex
+std::vector<Submitted> TakeSubmitting(VkQueue queue)
+{
+   std::vector<Submitted> taken;
+   for (Submitted& copy : submitting)
+   {
+      if (copy.queue == queue)
+         taken.push_back(std::move(copy));
+   }
+   std::erase_if(submitting, [](const Submitted& copy) { return !copy.snapshot; });
+   has_submitting.store(!submitting.empty(), std::memory_order_relaxed);
+   return taken;
+}
+
+// Under Internal::mutex, right after the copy's submit. False when nothing would tell that it's made.
+bool AddUnfinished(const DeviceDispatch& dispatch, Submitted copy)
+{
+   if (std::ranges::count(unfinished, dispatch.device, &Submitted::device) >= ptrdiff_t(MAX_UNFINISHED))
+      return false;
+   const VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   if (dispatch.functions.CreateFence(dispatch.device, &info, nullptr, &copy.fence) != VK_SUCCESS)
+      return false;
+   copy.owned_fence = Owned(Resources::Database::Vulkan::GetOwner(dispatch), &Hooks::Vulkan::DeviceFunctions::DestroyFence, copy.fence);
+   if (dispatch.functions.QueueSubmit(copy.queue, 0, nullptr, copy.fence) != VK_SUCCESS)
+      return false;
+   unfinished.push_back(std::move(copy));
+   return true;
+}
+
+// Under Internal::mutex: the last one that the GPU has made
+void ShowFinished(const DeviceDispatch& dispatch)
+{
+   std::erase_if(unfinished, [&](Submitted& copy) {
+      if (copy.device != dispatch.device || !Hooks::Vulkan::IsOver(dispatch.functions, dispatch.device, copy.fence, 0))
+         return false;
+      if (IsCurrent(copy.generation))
+         Show(std::move(copy.snapshot), VK_NULL_HANDLE);
+      return true;
+   });
 }
 
 bool IsImage(const std::optional<BoundView>& view)
@@ -408,13 +478,13 @@ bool IsImage(const std::optional<BoundView>& view)
 }
 
 // The place of the picked instance in a command buffer that is submitted: negative for its last call. None if another one has it.
-std::optional<int32_t> PickCall(const Recorded& state)
+std::optional<int32_t> PickCall(const DeviceDispatch& dispatch, VkQueue queue, const Recorded& state)
 {
    std::scoped_lock lock(Internal::mutex);
    if (!IsCurrent(state.generation))
       return std::nullopt;
    if (state.address_snapshot)
-      Show(state.address_snapshot);
+      AddSubmitting(dispatch, queue, state.generation, state.address_snapshot);
    if (state.match_count == 0 || !Internal::pass_target)
       return std::nullopt;
    const int32_t instance = Internal::pass_target->instance;
@@ -645,8 +715,13 @@ void OnExecuteCommands(const DeviceDispatch& dispatch, VkCommandBuffer command_b
    }
 }
 
-void OnSubmit(const DeviceDispatch& dispatch, std::span<const VkCommandBuffer> command_buffers)
+void OnSubmit(const DeviceDispatch& dispatch, VkQueue queue, std::span<const VkCommandBuffer> command_buffers)
 {
+   if (has_submitting.load(std::memory_order_relaxed))
+   {
+      std::scoped_lock lock(Internal::mutex);
+      TakeSubmitting(queue); // Of a submit that failed
+   }
    const uint64_t generation = Internal::target_generation.load(std::memory_order_acquire);
    for (const VkCommandBuffer handle : command_buffers)
    {
@@ -655,7 +730,7 @@ void OnSubmit(const DeviceDispatch& dispatch, std::span<const VkCommandBuffer> c
          continue;
       OnSubmitFrozen(command_buffer->recording);
       const std::shared_ptr<const Recorded> state = command_buffer->recording->debug_draw;
-      const std::optional<int32_t> picked = state && state->generation == generation ? PickCall(*state) : std::nullopt;
+      const std::optional<int32_t> picked = state && state->generation == generation ? PickCall(dispatch, queue, *state) : std::nullopt;
       if (!picked)
          continue;
       const auto is_picked = [&](int32_t local_index) { return *picked < 0 || local_index == *picked; };
@@ -674,11 +749,29 @@ void OnSubmit(const DeviceDispatch& dispatch, std::span<const VkCommandBuffer> c
             continue;
       }
       if (state->candidate && state->captured_local_index >= 0 && is_picked(state->captured_local_index))
-         Show(state->candidate);
+         AddSubmitting(dispatch, queue, state->generation, state->candidate);
    }
 }
 
-bool Bind(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkDescriptorSet set, std::shared_ptr<const void>& kept, uint32_t& custom_data_2,
+void OnSubmitted(const DeviceDispatch& dispatch, VkQueue queue)
+{
+   if (!has_submitting.load(std::memory_order_relaxed))
+      return;
+   std::scoped_lock lock(Internal::mutex);
+   std::vector<Submitted> taken = TakeSubmitting(queue);
+   std::erase_if(taken, [](const Submitted& copy) { return !IsCurrent(copy.generation); });
+   if (taken.empty())
+      return;
+   Internal::captured_this_frame = true;
+   const auto own = std::ranges::find(blanks, dispatch.device, &Blanks::device);
+   if (own != blanks.end() && own->queue == queue)
+      return Show(std::move(taken.back().snapshot), queue);
+   AddUnfinished(dispatch, std::move(taken.back()));
+   if (!active_snapshot)
+      Internal::problem = "the copy is on another queue than Luma's image, and the GPU hasn't made one yet";
+}
+
+bool Bind(const DeviceDispatch& dispatch, VkQueue queue, VkCommandBuffer command_buffer, VkDescriptorSet set, std::shared_ptr<const void>& kept, uint32_t& custom_data_2,
    float& custom_data_3)
 {
    std::scoped_lock lock(Internal::mutex);
@@ -691,7 +784,9 @@ bool Bind(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkDesc
       for (const AllocatedImage& image : own->images)
          Trace::Vulkan::MoveImage(dispatch, command_buffer, image.handle, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
    }
-   const Snapshot* shown = IsActive() && active_snapshot && active_snapshot->device == dispatch.device && Internal::HasFreshSnapshotLocked() ? active_snapshot.get() : nullptr;
+   own->queue = queue;
+   ShowFinished(dispatch);
+   const Snapshot* shown = IsActive() && active_snapshot && active_snapshot->device == dispatch.device && (!active_queue || active_queue == queue) && Internal::HasFreshSnapshotLocked() ? active_snapshot.get() : nullptr;
    const uint32_t shown_slot = shown ? uint32_t(shown->slot) + (shown->shader_bits & Internal::INTEGER_BIT ? KIND_COUNT : 0) : 0;
    std::array<VkDescriptorImageInfo, SLOT_COUNT> images;
    std::array<VkWriteDescriptorSet, SLOT_COUNT> writes;
@@ -708,6 +803,9 @@ bool Bind(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkDesc
    dispatch.functions.UpdateDescriptorSets(dispatch.device, uint32_t(writes.size()), writes.data(), 0, nullptr);
    if (shown)
    {
+      if (!active_queue)
+         Trace::Vulkan::MoveImage(dispatch, command_buffer, shown->own.handle, {Utils::Format::Vulkan::GetAspects(shown->info.format), 0, shown->info.mipLevels, 0, shown->info.arrayLayers},
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); // For this queue's caches: the layout stays
       kept = active_snapshot;
       Options effective = ResolveBindOptions(Internal::current_options, shown->format);
       effective.bilinear &= shown->linear_filter;
@@ -728,6 +826,8 @@ void Release(VkDevice device)
       Internal::snapshot_info = {};
    }
    learned = {};
+   for (std::vector<Submitted>* const copies : {&submitting, &unfinished})
+      std::erase_if(*copies, [&](const Submitted& copy) { return copy.device == device; });
    // The device is idle: command buffers that still hold some don't run
    std::erase_if(snapshots, [&](const std::shared_ptr<Snapshot>& snapshot) { return snapshot->device == device; });
    std::erase_if(blanks, [&](const Blanks& own) { return own.device == device; });
@@ -739,6 +839,7 @@ namespace Internal {
 void ClearVulkanStateLocked(bool clear_learned)
 {
    Vulkan::active_snapshot.reset();
+   Vulkan::active_queue = VK_NULL_HANDLE;
    if (!clear_learned)
       return;
    Vulkan::learned = {};

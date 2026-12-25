@@ -15,6 +15,7 @@ enum class SwapchainRefusal
 std::atomic<int> passes_left = 0; // The call that reaches 0 is refused
 std::atomic<int> framebuffers_left = 0;
 std::atomic<int> pipelines_left = 0;
+std::atomic<int> pipelines_refused = 0; // After that one
 std::atomic<VkResult> memory_refusal = VK_SUCCESS;
 std::atomic<SwapchainRefusal> swapchain_refusal = SwapchainRefusal::None;
 
@@ -45,7 +46,7 @@ VkResult VKAPI_CALL CreateFramebuffer(VkDevice device, const VkFramebufferCreate
 VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator,
    VkPipeline* pipelines)
 {
-   if (!IsRefused(pipelines_left))
+   if (!IsRefused(pipelines_left) && (pipelines_left > 0 || pipelines_refused <= 0 || pipelines_refused-- <= 0))
       return NEXT(device, vkCreateGraphicsPipelines)(device, cache, count, infos, allocator, pipelines);
    for (uint32_t i = 0; i < count; i++)
       pipelines[i] = VK_NULL_HANDLE;
@@ -108,10 +109,12 @@ EXPORT void Refuse(int pass, int framebuffer)
    framebuffers_left = framebuffer;
 }
 
-// The same for the calls that make graphics pipelines
-EXPORT void RefusePipelines(int call)
+// The same for the calls that make graphics pipelines, and for the `more` calls after it
+EXPORT void RefusePipelines(int call, int more)
 {
+   pipelines_refused = 0;
    pipelines_left = call;
+   pipelines_refused = more;
 }
 
 // All memory from now on, with this result. VK_SUCCESS: none.

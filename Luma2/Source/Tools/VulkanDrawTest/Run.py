@@ -24,6 +24,7 @@ SHADERS = [("QuadVS", "vs", "Scene.hlsl"), ("FillCS", "cs", "Scene.hlsl"), ("Emp
            ("EffectVS", "vs", "Effects.hlsl"), ("EffectPS", "ps", "Effects.hlsl"), ("EffectCS", "cs", "Effects.hlsl"),
            *((name, name[-2:].lower(), "Variants.hlsl") for name in ("ReplacedCS", "SharedCS", "PlainCS", "PatchCS", "UnknownCS", "HeapCS", "HeapPlainCS", "TexturesCS", "HeapTexturesCS", "TriangleVS", "LibraryPS", "TexturesPS", "BlendedPS",
                                                                      "FittingPS", "OtherInputPS", "WritingPS", "ImagePS", "MissingPS", "DxvkLightPS", "DxvkArrayPS")),
+           ("HeapFullCS", "cs", "Variants.hlsl", "-DLAST_PAIRS=1"), ("HeapOverCS", "cs", "Variants.hlsl", "-DLAST_PAIRS=2"),
            ("PatchedPatchCS", "cs", "Variants.hlsl", "-fspv-entrypoint-name=PatchCS"), ("PatchedUnknownCS", "cs", "Variants.hlsl", "-fspv-entrypoint-name=UnknownCS"),
            ("ReadbackCS", "cs", "Readback.hlsl"),
            ("PositionVS", "vs", "Tracking.hlsl"), ("TargetPS", "ps", "Tracking.hlsl"), ("TwoTargetsPS", "ps", "Tracking.hlsl"), ("CornerHS", "hs", "Tracking.hlsl"), ("CornerDS", "ds", "Tracking.hlsl"), ("CornerGS", "gs", "Tracking.hlsl"),
@@ -34,7 +35,7 @@ SHADERS = [("QuadVS", "vs", "Scene.hlsl"), ("FillCS", "cs", "Scene.hlsl"), ("Emp
            ("Both", "lib", "Variants.hlsl"), ("HeapRays", "lib", "Variants.hlsl"), ("VariantsGame", "frag", "VariantsGame.frag"),
            ("RecipesVS", "vs", "Recipes.hlsl"), *((name, "ps", "Recipes.hlsl") for name in ("RecipesClampedPS", "RecipesCallbackPS", "RecipesResourcesPS", "RecipesUnknownPS")), ("RecipesCalls", "frag", "RecipesCalls.frag")]
 # Shaders/'s that replace a shader of the test's: the copies have its hash in their names
-REPLACEMENTS = {"ReplacedPS": "Replaced.hlsl", "ReplacedCS": "Variants.cs_5_0.hlsl", "SharedCS": "Variants.cs_5_0.hlsl", "HeapCS": "VariantsHeap.cs_5_0.hlsl",
+REPLACEMENTS = {"ReplacedPS": "Replaced.hlsl", "ReplacedCS": "Variants.cs_5_0.hlsl", "SharedCS": "Variants.cs_5_0.hlsl", "HeapCS": "VariantsHeap.cs_5_0.hlsl", "HeapFullCS": "VariantsHeap.cs_5_0.hlsl", "HeapOverCS": "VariantsHeap.cs_5_0.hlsl",
                 "TexturesCS": "VariantsTextures.cs_5_0.hlsl", "HeapTexturesCS": "VariantsHeapTextures.cs_5_0.hlsl", "TexturesPS": "VariantsTextures.ps_5_0.hlsl", "Both": "Variants.ps_5_0.hlsl",
                 "LibraryPS": "Variants.ps_5_0.hlsl", "BrightPS": "Tracking.ps_5_0.hlsl", "MotionReplacedVS": "Motion.vs_5_0.hlsl"}
 DXVK = os.environ.get("DXVK")

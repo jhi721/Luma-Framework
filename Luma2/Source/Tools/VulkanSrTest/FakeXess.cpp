@@ -12,6 +12,7 @@
 namespace {
 std::atomic<int> inside = 0, overlaps = 0, inits = 0;
 std::atomic<void (*)()> submit = nullptr;
+std::atomic<bool (*)(void*, VkCommandBuffer, bool)> execute = nullptr;
 
 struct Call
 {
@@ -26,7 +27,7 @@ struct Call
 };
 } // namespace
 
-#pragma comment(linker, "/export:TestReadFeatures /export:TestGetOverlaps /export:TestGetInits /export:TestSetSubmit")
+#pragma comment(linker, "/export:TestReadFeatures /export:TestGetOverlaps /export:TestGetInits /export:TestSetSubmit /export:TestSetExecute")
 #pragma comment(linker, "/export:xessGetVersion /export:xessVKGetRequiredInstanceExtensions /export:xessVKGetRequiredDeviceExtensions /export:xessVKGetRequiredDeviceFeatures")
 #pragma comment(linker, "/export:xessVKCreateContext /export:xessVKInit /export:xessVKExecute /export:xessDestroyContext /export:xessGetOptimalInputResolution")
 #pragma comment(linker, "/export:xessSetVelocityScale /export:xessSetExposureMultiplier")
@@ -53,6 +54,12 @@ extern "C"
    void TestSetSubmit(void (*function)())
    {
       submit = function;
+   }
+
+   // What an execution does with the context, the command buffer and whether it resets the history: false for an error
+   void TestSetExecute(bool (*function)(void*, VkCommandBuffer, bool))
+   {
+      execute = function;
    }
 
    xess_result_t xessGetVersion(xess_version_t* version)
@@ -87,7 +94,7 @@ extern "C"
    xess_result_t xessVKCreateContext(VkInstance, VkPhysicalDevice, VkDevice, xess_context_handle_t* context)
    {
       const Call call;
-      *context = reinterpret_cast<xess_context_handle_t>(&inside);
+      *context = reinterpret_cast<xess_context_handle_t>(new int);
       return XESS_RESULT_SUCCESS;
    }
 
@@ -100,10 +107,11 @@ extern "C"
       return params->initFlags & XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK ? XESS_RESULT_ERROR_UNSUPPORTED : XESS_RESULT_SUCCESS;
    }
 
-   xess_result_t xessVKExecute(xess_context_handle_t, VkCommandBuffer, const xess_vk_execute_params_t*)
+   xess_result_t xessVKExecute(xess_context_handle_t context, VkCommandBuffer command_buffer, const xess_vk_execute_params_t* params)
    {
       const Call call;
-      return XESS_RESULT_SUCCESS;
+      const auto function = execute.load();
+      return !function || function(context, command_buffer, params->resetHistory != 0) ? XESS_RESULT_SUCCESS : XESS_RESULT_ERROR_UNKNOWN;
    }
 
    xess_result_t xessDestroyContext(xess_context_handle_t)

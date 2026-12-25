@@ -79,17 +79,19 @@ bool ConvertingCopy(ID3D12GraphicsCommandList* command_list, ID3D12Resource* des
    const UINT source_subresource = region.source_subresource;
    const D3D12_RESOURCE_DESC destination_desc = destination->GetDesc();
    const D3D12_RESOURCE_DESC source_desc = source->GetDesc();
-   if (region.whole_resource && (destination_desc.MipLevels != 1 || source_desc.MipLevels != 1))
+   if (region.whole_resource && (destination_desc.MipLevels != 1 || source_desc.MipLevels != 1 || source_desc.DepthOrArraySize != 1))
       return false;
    if (region.offset != std::array<UINT, 3>{})
       return false;
-   const UINT src_width = UINT(std::max<UINT64>(source_desc.Width >> source_subresource, 1));
-   const UINT src_height = std::max<UINT>(source_desc.Height >> source_subresource, 1);
+   const UINT source_level = source_subresource % std::max<UINT16>(source_desc.MipLevels, 1);
+   const UINT destination_level = destination_subresource % std::max<UINT16>(destination_desc.MipLevels, 1);
+   const UINT src_width = Upgrade::GetMipSize(UINT(source_desc.Width), source_level);
+   const UINT src_height = Upgrade::GetMipSize(source_desc.Height, source_level);
    if (region.box &&
       (region.box->left != 0 || region.box->top != 0 || region.box->front != 0 || region.box->right != src_width || region.box->bottom != src_height || region.box->back != 1))
       return false;
-   const UINT dst_width = UINT(std::max<UINT64>(destination_desc.Width >> destination_subresource, 1));
-   const UINT dst_height = std::max<UINT>(destination_desc.Height >> destination_subresource, 1);
+   const UINT dst_width = Upgrade::GetMipSize(UINT(destination_desc.Width), destination_level);
+   const UINT dst_height = Upgrade::GetMipSize(destination_desc.Height, destination_level);
    const bool same_size = dst_width == src_width && dst_height == src_height;
    const Draw::D3D12::CopyOptions options = {.destination_subresource = destination_subresource, .source_subresource = source_subresource};
    if (!(same_size ? Draw::D3D12::Copy(command_list, destination, source, options) : Draw::D3D12::Scale(command_list, destination, source, options)))
@@ -160,46 +162,60 @@ bool SwapHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle, UINT rect_count = 0, const 
    return true;
 }
 
+// The game's region is all of both its subresources: the only one ConvertingCopy can scale
+bool IsWholeRegion(ID3D12Resource* destination, ID3D12Resource* source, const CopyRegion& region)
+{
+   const D3D12_RESOURCE_DESC destination_desc = destination->GetDesc();
+   const D3D12_RESOURCE_DESC source_desc = source->GetDesc();
+   const UINT destination_level = region.destination_subresource % std::max<UINT16>(destination_desc.MipLevels, 1);
+   const UINT source_level = region.source_subresource % std::max<UINT16>(source_desc.MipLevels, 1);
+   const Math::uint2 size = {Upgrade::GetMipSize(uint32_t(source_desc.Width), source_level), Upgrade::GetMipSize(source_desc.Height, source_level)};
+   if (size != Math::uint2{Upgrade::GetMipSize(uint32_t(destination_desc.Width), destination_level), Upgrade::GetMipSize(destination_desc.Height, destination_level)})
+      return false;
+   if (region.offset != std::array<UINT, 3>{})
+      return false;
+   return !region.box || (region.box->left == 0 && region.box->top == 0 && region.box->front == 0 && region.box->right == size.x && region.box->bottom == size.y && region.box->back == 1);
+}
+
 bool SwapCopy(ID3D12GraphicsCommandList* command_list, ID3D12Resource*& destination, ID3D12Resource*& source, CopyRegion& region)
 {
    Internal::TryQueueDirectChain(command_list, destination, source);
    const CopyPlan<ID3D12Resource> plan = PlanCopy(destination, source, &FindMirror, &GetFormat);
    if (plan.action == CopyAction::Original)
       return false;
-   const bool same_size = SameDimensions2D(plan.destination, plan.source);
-   if (plan.action == CopyAction::DirectMirrorCopy && same_size)
+   const Math::float2 source_scale = GetMirrorScale(FindMirrorState<OwnedResource>(source));
+   const Math::float2 destination_scale = GetMirrorScale(FindMirrorState<OwnedResource>(destination));
+   // Equal sizes aren't enough: a scaled mirror can be as large as a texture that isn't scaled
+   if (plan.action == CopyAction::DirectMirrorCopy && source_scale == destination_scale)
    {
-      const ResourceMirrorState* src_mirror = FindMirrorState<OwnedResource>(source);
-      const ResourceMirrorState* dst_mirror = FindMirrorState<OwnedResource>(destination);
-      if (src_mirror && src_mirror->is_scaled && region.box)
+      if (source_scale != NO_SCALE && region.box)
       {
-         const Math::float2 scale = {
-            float(src_mirror->info.width) / float(std::max(src_mirror->original_info.width, 1u)),
-            float(src_mirror->info.height) / float(std::max(src_mirror->original_info.height, 1u)),
-         };
          const Scaling::Box rescaled =
-            Scaling::RescaleBox({region.box->left, region.box->top, region.box->front, region.box->right, region.box->bottom, region.box->back}, scale);
+            Scaling::RescaleBox({region.box->left, region.box->top, region.box->front, region.box->right, region.box->bottom, region.box->back}, source_scale);
+         const D3D12_RESOURCE_DESC source_desc = plan.source->GetDesc();
+         const UINT source_level = region.source_subresource % std::max<UINT16>(source_desc.MipLevels, 1);
          thread_local D3D12_BOX scaled_box;
-         scaled_box = {rescaled.left, rescaled.top, rescaled.front, rescaled.right, rescaled.bottom, rescaled.back};
+         // The size of a mip is rounded down, its scaled edge isn't
+         scaled_box = {rescaled.left, rescaled.top, rescaled.front, std::min(rescaled.right, Upgrade::GetMipSize(uint32_t(source_desc.Width), source_level)),
+            std::min(rescaled.bottom, Upgrade::GetMipSize(source_desc.Height, source_level)), rescaled.back};
          region.box = &scaled_box;
          Scaling::CountCopyBoxRescale();
       }
-      if (dst_mirror && dst_mirror->is_scaled && (region.offset[0] != 0 || region.offset[1] != 0))
-      {
-         const Math::float2 scale = {
-            float(dst_mirror->info.width) / float(std::max(dst_mirror->original_info.width, 1u)),
-            float(dst_mirror->info.height) / float(std::max(dst_mirror->original_info.height, 1u)),
-         };
-         region.offset[0] = UINT(std::lround(double(region.offset[0]) * double(scale.x)));
-         region.offset[1] = UINT(std::lround(double(region.offset[1]) * double(scale.y)));
-      }
+      region.offset[0] = UINT(std::lround(double(region.offset[0]) * double(destination_scale.x)));
+      region.offset[1] = UINT(std::lround(double(region.offset[1]) * double(destination_scale.y)));
       destination = plan.destination;
       source = plan.source;
       return false;
    }
    if (!source || !destination)
       return false;
-   if (region.convertible && ConvertingCopy(command_list, plan.destination, plan.source, region))
+   CopyRegion converted = region;
+   if (source_scale != NO_SCALE || destination_scale != NO_SCALE)
+   {
+      converted.convertible = region.convertible && IsWholeRegion(destination, source, region);
+      converted.box = nullptr;
+   }
+   if (converted.convertible && ConvertingCopy(command_list, plan.destination, plan.source, converted))
    {
       Internal::converted_copies++;
       return true;

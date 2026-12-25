@@ -33,8 +33,6 @@ constexpr std::array<std::string_view, size_t(Provider::Count)> PROVIDER_LABELS 
 constexpr std::array<std::string_view, 7> DLSS_PRESET_LABELS = {"Default", "E (CNN)", "F (CNN)", "J", "K", "L", "M"};
 constexpr std::array<uint32_t, 7> DLSS_PRESET_VALUES = {0u, 5u, 6u, 10u, 11u, 12u, 13u};
 constexpr std::array<std::string_view, 3> AUTO_EXPOSURE_LABELS = {"Default", "Force Off", "Force On"};
-// Auto prefers DLSS, then FSR 4 (AMD), XeSS (Intel), FSR 3, and Luma TAA when none of them works
-constexpr std::array<Type, TYPE_COUNT> AUTO_ORDER = {Type::Dlss, Type::Fsr4, Type::XeSS, Type::Fsr3, Type::LumaTaa};
 constexpr std::array<std::string_view, LumaTaa::QUALITY_COUNT> LUMA_TAA_QUALITY_LABELS = {"Low", "Medium", "High"};
 } // namespace
 
@@ -43,17 +41,6 @@ float GetMipLODBias(float render_height, float output_height)
    if (render_height <= 0.f || output_height <= 0.f)
       return 0.f;
    return std::min(std::log2(render_height / output_height) - 1.f, 0.f);
-}
-
-Type GetAutoProvider(const std::array<Capabilities, TYPE_COUNT>& backends)
-{
-   for (const Type type : AUTO_ORDER)
-   {
-      const Capabilities& cap = backends[size_t(type)];
-      if (cap.supported && cap.auto_selectable && cap.refusal.empty())
-         return type;
-   }
-   return Type::None;
 }
 
 std::array<bool, size_t(Provider::Count)> GetD3D11InteropRequirements()
@@ -68,19 +55,13 @@ std::array<bool, size_t(Provider::Count)> GetD3D11InteropRequirements()
    return required;
 }
 
-Type ResolveActiveProvider(Provider provider, const std::array<Capabilities, TYPE_COUNT>& backends)
+Selection GetSelection()
 {
-   if (provider == Provider::None)
-      return Type::None;
-   // A selection that isn't supported, or a backend that failed and was disabled, falls back to Auto
-   for (size_t i = 0; i < TYPE_COUNT; i++)
-   {
-      const Type type = Type(i);
-      // One that works but refuses what the game draws isn't switched behind the user's back
-      if (MatchesProvider(provider, type) && backends[i].supported)
-         return backends[i].refusal.empty() ? type : Type::None;
-   }
-   return GetAutoProvider(backends);
+   return {.provider = GetProvider(),
+      .dlss_preset = GetDlssRenderPreset(),
+      .fsr4_model = Settings::Get(Effects::SR::Keys::SR_FSR4_MODEL),
+      .luma_taa_quality = Settings::Get(Effects::SR::Keys::SR_LUMA_TAA_QUALITY),
+      .auto_exposure = Settings::Get(Effects::SR::Keys::SR_AUTO_EXPOSURE)};
 }
 
 SettingsData BuildSettingsData(const Options& opts, const Resolutions& resolutions, const DrawOverrides& overrides)
@@ -221,6 +202,13 @@ constexpr std::array RULES = {
       .check = &GetFsr4ModelUnavailableReason<::FidelityFX::Fsr4Model::Int8Lite>,
       .fallback = int32_t(::FidelityFX::Fsr4Model::Auto)},
 };
+
+// It runs, or would if it didn't refuse to: its settings may be why
+bool IsWanted(Type type)
+{
+   const RuntimeInfo info = GetRuntimeInfo();
+   return info.active_provider == type || (type != Type::None && GetProviderOrder(info.provider, info.backends)[0] == type);
+}
 } // namespace
 
 void Register()
@@ -242,7 +230,7 @@ void Register()
          .section = Settings::Section::SuperResolution,
          .default_value = 0,
          .enum_labels = DLSS_PRESET_LABELS,
-         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::Dlss; },
+         .is_visible = []() { return options.enable && IsWanted(Type::Dlss); },
       },
       Settings::Setting{
          .key = Effects::SR::Keys::SR_FSR4_MODEL.key,
@@ -251,7 +239,7 @@ void Register()
          .section = Settings::Section::SuperResolution,
          .default_value = 0,
          .enum_labels = ::FidelityFX::FSR4_MODEL_LABELS,
-         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::Fsr4; },
+         .is_visible = []() { return options.enable && IsWanted(Type::Fsr4); },
       },
       Settings::Setting{
          .key = Effects::SR::Keys::SR_LUMA_TAA_QUALITY.key,
@@ -260,7 +248,7 @@ void Register()
          .section = Settings::Section::SuperResolution,
          .default_value = int32_t(LumaTaa::MEDIUM_QUALITY),
          .enum_labels = LUMA_TAA_QUALITY_LABELS,
-         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::LumaTaa; },
+         .is_visible = []() { return options.enable && IsWanted(Type::LumaTaa); },
       },
       Settings::Setting{
          .key = Effects::SR::Keys::SR_VELOCITY_FACTOR.key,
@@ -271,7 +259,7 @@ void Register()
          .default_value = 1.f,
          .range = Settings::Range{0.f, 1.f},
          .format = "%.2f",
-         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::Fsr3; },
+         .is_visible = []() { return options.enable && IsWanted(Type::Fsr3); },
       },
       Settings::Setting{
          .key = Effects::SR::Keys::SR_DEBUG_VIEW.key,
@@ -281,8 +269,7 @@ void Register()
          .visibility = Settings::Visibility::Development,
          .default_value = false,
          .is_visible = []() {
-            const Type t = GetRuntimeInfo().active_provider;
-            return options.enable && (t == Type::Fsr3 || t == Type::Fsr4);
+            return options.enable && (IsWanted(Type::Fsr3) || IsWanted(Type::Fsr4));
          },
       },
       Settings::Setting{
@@ -313,7 +300,7 @@ void Register()
          .section = Settings::Section::SuperResolution,
          .visibility = Settings::Visibility::Development,
          .default_value = true,
-         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::LumaTaa; },
+         .is_visible = []() { return options.enable && IsWanted(Type::LumaTaa); },
       },
       Settings::Setting{
          .key = Effects::SR::Keys::SR_LUMA_TAA_MOVING_EDGE.key,
@@ -322,7 +309,7 @@ void Register()
          .section = Settings::Section::SuperResolution,
          .visibility = Settings::Visibility::Development,
          .default_value = true,
-         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::LumaTaa; },
+         .is_visible = []() { return options.enable && IsWanted(Type::LumaTaa); },
       },
       Settings::Setting{
          .key = Effects::SR::Keys::SR_LUMA_TAA_REPEAT_CHECK.key,
@@ -331,7 +318,7 @@ void Register()
          .section = Settings::Section::SuperResolution,
          .visibility = Settings::Visibility::Development,
          .default_value = true,
-         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::LumaTaa; },
+         .is_visible = []() { return options.enable && IsWanted(Type::LumaTaa); },
       },
    };
    Settings::Register(settings, Settings::Kind::Luma);
@@ -400,17 +387,6 @@ RuntimeInfo GetRuntimeInfo()
 {
    std::scoped_lock lock(runtime_info_mutex);
    return runtime_info;
-}
-
-std::string GetRefusal(const RuntimeInfo& info)
-{
-   for (const Type type : AUTO_ORDER)
-   {
-      const Capabilities& cap = info.backends[size_t(type)];
-      if (cap.supported && !cap.refusal.empty() && (info.provider == Provider::Auto ? cap.auto_selectable : MatchesProvider(info.provider, type)))
-         return std::format("{} doesn't run: {}", GetTypeName(type), cap.refusal);
-   }
-   return {};
 }
 
 bool IsActive()

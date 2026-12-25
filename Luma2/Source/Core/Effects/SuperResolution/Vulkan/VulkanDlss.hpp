@@ -4,7 +4,8 @@
 #include <optional>
 
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
-#include "Effects/SuperResolution/Vulkan/VulkanRefusals.hpp"
+#include "Effects/SuperResolution/Vulkan/VulkanFirstUses.hpp"
+#include "Effects/SuperResolution/Vulkan/VulkanRequest.hpp"
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 
 struct NVSDK_NGX_Parameter;
@@ -22,7 +23,8 @@ struct State
    SettingsData settings; // The feature's
    VkDevice device = VK_NULL_HANDLE;
    NVSDK_NGX_Parameter* capabilities_params = nullptr;
-   std::shared_ptr<Feature> feature; // Also held by the command buffers that use it
+   std::shared_ptr<Feature> feature; // The draw's, also held by the command buffers that use it
+   FirstUses<Feature> features;
    std::optional<Refusal> refusal; // Why the last draw failed
 };
 

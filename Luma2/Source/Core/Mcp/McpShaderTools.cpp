@@ -264,14 +264,23 @@ std::string ShaderState(const Request& request)
       reply.ignored_args = GetIgnoredArgs(request, {"hash", "disasm", "variant", "action"});
       reply.hash = FormatHash(*hash);
       Shaders::Database::Shader* shader = Shaders::Database::Find(*hash);
-      // The trace's variant picker: what the hash's binds take from now on, "auto" to clear it
-      if (const auto variant = request.args.find("variant"); variant != request.args.end())
+      const auto wanted = request.args.find("variant"), action = request.args.find("action");
+      if (!shader && (wanted != request.args.end() || action != request.args.end()))
+         return Error(std::format("shader {} was never created by the game", FormatHash(*hash)));
+      // Ahead of the first change: a refused call changes nothing
+      if (action != request.args.end())
       {
-         if (!shader)
-            return Error(std::format("shader {} was never created by the game", FormatHash(*hash)));
+         if (action->second != "normal" && action->second != "skip" && action->second != "purple")
+            return Error("'action' is normal, skip or purple");
+         if (action->second == "purple" && !Shaders::Variants::CanDrawPurple(store.get(), shader->stage))
+            return Error("purple is for pixel and compute shaders, on D3D11 and Vulkan");
+      }
+      // The trace's variant picker: what the hash's binds take from now on, "auto" to clear it
+      if (wanted != request.args.end())
+      {
          constexpr std::array CHOICES = {Shaders::Variants::Choice::Auto, Shaders::Variants::Choice::Original, Shaders::Variants::Choice::File,
             Shaders::Variants::Choice::Patch};
-         const auto choice = std::ranges::find(CHOICES, variant->second, [](Shaders::Variants::Choice choice) { return Shaders::Variants::GetName(choice); });
+         const auto choice = std::ranges::find(CHOICES, wanted->second, [](Shaders::Variants::Choice choice) { return Shaders::Variants::GetName(choice); });
          if (choice == CHOICES.end())
             return Error("'variant' is auto, original, file or patch");
          shader->forced_variant = *choice;
@@ -279,14 +288,8 @@ std::string ShaderState(const Request& request)
          reply.applied = WaitForVariants(GetTimeout(request), PAUSED_MS);
       }
       // And its action
-      if (const auto action = request.args.find("action"); action != request.args.end())
+      if (action != request.args.end())
       {
-         if (!shader)
-            return Error(std::format("shader {} was never created by the game", FormatHash(*hash)));
-         if (action->second != "normal" && action->second != "skip" && action->second != "purple")
-            return Error("'action' is normal, skip or purple");
-         if (action->second == "purple" && !Shaders::Variants::CanDrawPurple(store.get(), shader->stage))
-            return Error("purple is for pixel and compute shaders, on D3D11 and Vulkan");
          shader->skip_draws = action->second == "skip";
          Shaders::Variants::SetDrawPurple(*shader, action->second == "purple");
          reply.applied = WaitForVariants(GetTimeout(request), PAUSED_MS);

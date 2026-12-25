@@ -569,6 +569,11 @@ def check_recipes():
         recipes = {recipe["identity"]: recipe for recipe in state.get("recipes", [])}
         check("Vulkan's recipes are listed, with the global one", set(recipes) == {SCALE, RESOURCES, UNKNOWN, BROKEN, UNCLAMP} and all(recipe["shader_model"] == "SPIRV" and recipe.get("stage") == "PS" for recipe in recipes.values()), recipes)
         check("the broken one says why", "NoSuchInstruction" in recipes.get(BROKEN, {}).get("error", "") and state.get("broken_recipes") == 1, recipes.get(BROKEN))
+        # What's refused changes nothing: a wrong name, value, or none, beside a right switch
+        for problem, args in (("has no env 'nothing'", {"env": "nothing", "value": "1"}), ("'text' isn't a", {"env": "strength", "value": "text"}), ("'env' takes a 'value'", {"env": "strength"})):
+            fails(f"a recipe on, with {args}", problem, "set_recipe", identity=SCALE, enabled=True, **args)
+            found = next((recipe for recipe in expect("the patches after it", "patch_state").get("recipes", []) if recipe["identity"] == SCALE), {})
+            check("the recipe is still off", found.get("enabled") is False, found)
         set_recipe(SCALE, enabled=True)
         expect_texels("a recipe on", RecipesClampedPS=(1, 1, 1, 1), RecipesCallbackPS=(2.5, 1.25, 5, 10), RecipesCalls=(1, 1, 1, 1))
         set_recipe(UNCLAMP, enabled=True)
@@ -784,9 +789,14 @@ def check_dxvk():
         check_no_provider(environment)
 
 
+def get_frame_generation(provider):
+    """Its settings in the file, `provider` "Off" for the toggle"""
+    return "[Luma.FrameGeneration]\nEnabled = false\n" if provider == "Off" else f'[Luma.FrameGeneration]\nEnabled = true\nProvider = "{provider}"\n'
+
+
 def check_no_provider(environment):
     """Frame generation is wanted, and no provider runs in 32 bit: DXVK must be as without"""
-    set_output(FOLDER, "SDR", '[Luma.FrameGeneration]\nProvider = "Auto"\n')
+    set_output(FOLDER, "SDR", get_frame_generation("Auto"))
     with running([os.path.join(FOLDER, "DxvkCaptureTest.exe"), MODULE], cwd=FOLDER, env=environment | {"LUMA_TEST_FRAME_GENERATION": "1"}):
         wait_for_shaders(FOLDER)
         expect("frames without a provider", "wait_frames", frames=3)
@@ -1427,7 +1437,7 @@ def has_part(name):
 def frame_generation(name, *arguments, output="SDR", logged=(), unavailable=None):
     """FrameGenerationTest.exe checks what each of its steps generates by itself. In the block it presents with the last one's state.
     `unavailable`: there is no provider, for this reason."""
-    set_output(FOLDER, output, f'[Luma.FrameGeneration]\nProvider = "{PROVIDER}"\n')
+    set_output(FOLDER, output, get_frame_generation(PROVIDER))
     if not MODE.endswith("idle"):
         Harness.LIMIT_SECONDS = 150  # It presents once it has the focus, after the others that wait for it
     app_log.clear()
@@ -1474,6 +1484,14 @@ def read_sdr_images():
     read("the app's image", [0.25, 0.5, 0.75], tolerance=0.006, view="swapchain")
 
 
+def check_hdr10_plus(name, log):
+    """Frame generation's old swapchain goes before the one that replaces it: the monitor's mode stays then"""
+    events = re.findall(r"HDR10\+ Gaming is (asked|no longer asked)|Vulkan: \w+ swapchain \S+ (recreated|created)", log)
+    events = [asked or created for asked, created in events]
+    check(f"{name}: HDR10+ Gaming stays wanted while a swapchain is replaced", "asked" in events and "recreated" in events and
+          ("no longer asked", "recreated") not in zip(events, events[1:]), events)
+
+
 def check_fsrfg():
     for output in ("SDR", "HDR10"):
         if not has_part(output) or (output == "HDR10" and not has_hdr()):
@@ -1488,6 +1506,7 @@ def check_fsrfg():
             print("  HDR10: the surface can't present it, SDR instead")
         elif output == "HDR10":
             check_logged(output, "presents HDR10")
+            check_hdr10_plus(output, log)
         failed = [line for line in log.splitlines() if " failed (" in line]
         refused = ("composition couldn't be created, vkCreateRenderPass failed (-1)", "Luma's swapchain failed (-2), creating the game's")
         check(f"{output}: nothing failed in it but what the app refused", "FG FSR: " in log and len(failed) == 2 and all(text in line for text, line in zip(refused, failed)), failed)
@@ -1584,7 +1603,7 @@ def check_dxvk_frame_generation():
 
     def run(name, provider, mode, hidden, config=""):
         environment["DXVK_CONFIG"] = config
-        set_output(FOLDER, "SDR", f'[Luma.FrameGeneration]\nProvider = "{provider}"\n')
+        set_output(FOLDER, "SDR", get_frame_generation(provider))
         app_log.clear()
         with running([os.path.join(FOLDER, "DxvkFrameGenerationTest.exe"), MODULE, mode], cwd=FOLDER, env=environment):
             wait_ready(f"{name}: the app did all its steps", 60)
@@ -1619,7 +1638,7 @@ def check_dxvk_frame_generation():
 def check_dxvk_vsync():
     """Only the steps in which DXVK makes its swapchains again, for VSync and new sizes, under the validation layer: the app ends before a call that uses what is gone or in use"""
     generates = not MODE.startswith("dxvkoff")
-    set_output(FOLDER, "SDR", f'[Luma.FrameGeneration]\nProvider = "{"FSR FG" if generates else "Off"}"\n')
+    set_output(FOLDER, "SDR", get_frame_generation("FSR FG" if generates else "Off"))
     environment = get_dxvk_environment(GPU, FOLDER, VK_INSTANCE_LAYERS="VK_LAYER_LUMA_present", DXVK_DEBUG="validation", VK_KHRONOS_VALIDATION_VALIDATE_SYNC="1",
                                        VK_KHRONOS_VALIDATION_THREAD_SAFETY="1", VK_KHRONOS_VALIDATION_DUPLICATE_MESSAGE_LIMIT="1000")
     with running([os.path.join(FOLDER, "DxvkFrameGenerationTest.exe"), MODULE, re.match(r"dxvk((off)?vsync\d+)", MODE)[1]], cwd=FOLDER, env=environment):

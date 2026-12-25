@@ -212,6 +212,7 @@ struct GamePipeline
    LumaLayoutResult luma; // Without a layout for Heaps
    std::atomic<std::shared_ptr<const Built>> built; // What binds take, null for the game's
    std::atomic<bool> failed = false; // Its replaced shaders couldn't be built
+   bool lost_logged = false; // MakeFormatted: tried again at each bind. With `mutex`.
 
    // Of a graphics one, to know the passes it draws in. Null and empty for one that couldn't be copied: it's taken to fit.
    const std::string* game_pass = nullptr;
@@ -790,7 +791,7 @@ std::shared_ptr<const Built> FindFormatted(const GamePipeline& pipeline, const B
    return nullptr;
 }
 
-// The same, made if it wasn't yet. With the pipeline's mutex held.
+// The same, made if it wasn't yet. Null when the driver refuses even one that draws nothing. With the pipeline's mutex held.
 std::shared_ptr<const Built> MakeFormatted(DeviceState& state, GamePipeline& pipeline, const std::shared_ptr<const Built>& base, const TargetFormats& formats)
 {
    if (std::shared_ptr<const Built> made = FindFormatted(pipeline, base.get(), formats))
@@ -802,20 +803,22 @@ std::shared_ptr<const Built> MakeFormatted(DeviceState& state, GamePipeline& pip
    std::expected<Created, std::string> created = CreateOutput(state, pipeline, next.compiled, next.textures, {&formats});
    if (!created && base)
    {
-      Log::Error("Upgrades: a pipeline with replaced shaders couldn't be made for upgraded images, the game's run: {}. {}", DescribeStages(pipeline, next.compiled), created.error());
+      if (!pipeline.lost_logged)
+         Log::Error("Upgrades: a pipeline with replaced shaders couldn't be made for upgraded images, the game's run: {}. {}", DescribeStages(pipeline, next.compiled), created.error());
       next = Built{.formats = &formats};
       created = CreateOutput(state, pipeline, {}, {}, {&formats});
    }
    if (!created)
    {
-      if (pipeline.shaders.stages.Any() || !state.unknown_logged.exchange(true))
+      if (!pipeline.lost_logged && (pipeline.shaders.stages.Any() || !state.unknown_logged.exchange(true)))
          Log::Error("Upgrades: a pipeline couldn't be made for upgraded images, what it draws is lost: {}. {}", DescribeStages(pipeline, next.compiled), created.error());
       created = CreateEmpty(state, pipeline, formats);
       next = Built{.formats = &formats};
       if (!created)
       {
-         Log::Error("Upgrades: nor could one that draws nothing. {}", created.error());
-         return base;
+         if (!std::exchange(pipeline.lost_logged, true))
+            Log::Error("Upgrades: nor could one that draws nothing: the game is told there's no memory left. {}", created.error());
+         return nullptr;
       }
    }
    next.handle = created->handle;
@@ -949,7 +952,7 @@ ModuleCode ReadCode(const DeviceState& state, const VkShaderModuleCreateInfo& in
    DxvkBindings::Track(hash, code);
    if (patches && module && module->stage)
       Patching::TrackShader(*state.store, Database::Track(nullptr, *module->stage, code));
-   return {.hash = hash, .push_data_end = has_push_data && module ? GetPushDataEnd(*module) : 0};
+   return {.hash = hash, .push_data_end = has_push_data && module ? module->push_constants_end : 0};
 }
 
 GameShaders FindShaders(DeviceState& state, std::span<const VkPipelineShaderStageCreateInfo> stages)
@@ -1582,8 +1585,14 @@ std::shared_ptr<const Built> FindVariant(const DeviceDispatch& dispatch, VkComma
       return base;
    if (std::shared_ptr<const Built> made = FindFormatted(*found, base.get(), *formats))
       return made;
-   std::scoped_lock lock(found->mutex);
-   return MakeFormatted(state, *found, base, *formats);
+   if (!Resources::Upgrade::Vulkan::IsRefused(dispatch, command_buffer))
+   {
+      std::scoped_lock lock(found->mutex);
+      if (std::shared_ptr<const Built> made = MakeFormatted(state, *found, base, *formats))
+         return made;
+      Resources::Upgrade::Vulkan::Refuse(dispatch, command_buffer);
+   }
+   return base; // For other images than the pass's, but its draws are left out and its commands never run
 }
 
 namespace {

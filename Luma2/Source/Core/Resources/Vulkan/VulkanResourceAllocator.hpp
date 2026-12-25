@@ -46,6 +46,7 @@ struct ViewDesc
    VkImageViewType type = VK_IMAGE_VIEW_TYPE_2D;
    VkFormat format = VK_FORMAT_UNDEFINED;
    VkImageSubresourceRange range = {};
+   bool opaque = false; // Its alpha reads as 1
 
    bool operator==(const ViewDesc& other) const;
 };

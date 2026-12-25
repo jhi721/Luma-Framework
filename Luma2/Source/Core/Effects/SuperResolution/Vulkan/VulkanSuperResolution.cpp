@@ -15,7 +15,7 @@
 #include "Effects/SuperResolution/Vulkan/VulkanDlss.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanFfxFsr.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanLumaTaa.hpp"
-#include "Effects/SuperResolution/Vulkan/VulkanRefusals.hpp"
+#include "Effects/SuperResolution/Vulkan/VulkanRequest.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanSRBridge.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanXeSS.hpp"
 #include "Hooks/HookScope.hpp"
@@ -81,9 +81,7 @@ struct DeviceState
    Record record;
    // Written in place of an output that the providers can't write, or that is also an input
    std::shared_ptr<const Allocator::Image> stand_in;
-   std::array<Refusals, TYPE_COUNT> refusals;
-   Math::uint2 output; // The device's at the last present
-   std::vector<std::string> reported; // The refusals already logged
+   Fallback<Request> fallback{"Vulkan"};
 };
 
 namespace {
@@ -91,23 +89,6 @@ std::shared_ptr<DeviceState> FindState(VkDevice device)
 {
    const std::shared_ptr<DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(device);
    return dispatch ? dispatch->upscalers : nullptr;
-}
-
-// By `type`, or by all of them without one. Each is logged once.
-void Refuse(DeviceState& state, Type type, const Request& request, const Refusal& refusal)
-{
-   for (size_t i = 0; i < TYPE_COUNT; i++)
-   {
-      if (type == Type::None || type == Type(i))
-         state.refusals[i].Refuse(request, refusal, std::chrono::steady_clock::now());
-   }
-   state.record.force_reset = true; // The history misses a frame
-   std::string text = type == Type::None ? std::format("Vulkan: super resolution doesn't run, {}", refusal.reason)
-                                         : std::format("Vulkan: super resolution doesn't run with {}, {}", GetTypeName(type), refusal.reason);
-   if (std::ranges::contains(state.reported, text))
-      return;
-   Log::Error("{}", text);
-   state.reported.push_back(std::move(text));
 }
 
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
@@ -118,7 +99,7 @@ void TakeOutcomes(DeviceState& state)
    {
       if (!outcome.replied)
       {
-         state.record.force_reset = true; // The history misses a frame
+         state.record.force_reset |= outcome.type == state.record.active_provider; // The history misses a frame
          continue;
       }
       Providers::Visit(state.backends, outcome.type, [&]<typename ProviderT>(ProviderT& provider) {
@@ -131,12 +112,14 @@ void TakeOutcomes(DeviceState& state)
       });
       state.record.capabilities[size_t(outcome.type)].supported = outcome.supported;
       if (outcome.drew)
-         state.refusals[size_t(outcome.type)].Accept(*outcome.request);
+         state.fallback.Accept(outcome.type, *outcome.request);
       else
       {
          const SettingsData& settings = outcome.request->settings;
-         Refuse(state, outcome.type, *outcome.request,
-            {std::format("the 64 bit helper couldn't draw {}x{} to {}x{} (see Luma-Upscaler.log)", settings.render_width, settings.render_height, settings.output_width, settings.output_height)});
+         // It doesn't say whether that can heal
+         state.fallback.Refuse(state.record, outcome.type, *outcome.request,
+            {std::format("the 64 bit helper couldn't draw {}x{} to {}x{} (see Luma-Upscaler.log)", settings.render_width, settings.render_height, settings.output_width, settings.output_height), true},
+            std::chrono::steady_clock::now());
       }
    }
 }
@@ -179,23 +162,6 @@ void EnsureInitialized(DeviceState& state, const DeviceDispatch& dispatch)
 #endif
 }
 
-// Which providers can be asked for the draw. Those the game doesn't get now are only looked at: the next present may pick one.
-bool CanAsk(DeviceState& state, const Request& request)
-{
-   const auto now = std::chrono::steady_clock::now();
-   const Type active = state.record.active_provider;
-   bool can_ask = false;
-   for (size_t i = 0; i < TYPE_COUNT; i++)
-   {
-      const bool allowed = state.refusals[i].CanAsk(request, now, active != Type::None && active != Type(i));
-      if (active == Type(i))
-         can_ask = allowed;
-      else if (allowed)
-         state.refusals[i].Allow();
-   }
-   return can_ask;
-}
-
 // The images for a draw, with the views the providers need
 struct Bound
 {
@@ -204,11 +170,17 @@ struct Bound
    bool dispatches_copy = false; // From there: storage images take a dispatch, which every queue has
 };
 
+struct BindError
+{
+   Refusal refusal;
+   bool is_provider = false; // Another one can take the images
+};
+
 // The first mip and layer of each: what the providers read or write
-std::expected<Bound, Refusal> Bind(DeviceState& state, const DeviceDispatch& dispatch, Tracking::Vulkan::CommandBuffer& recorded, Images images, const Request& request)
+std::expected<Bound, BindError> Bind(DeviceState& state, Type type, const DeviceDispatch& dispatch, Tracking::Vulkan::CommandBuffer& recorded, Images images, const Request& request)
 {
    const Math::uint2 output_size = {request.settings.output_width, request.settings.output_height};
-   const auto refuse = [](std::string reason, bool lasting = true) { return std::unexpected(Refusal{std::move(reason), lasting}); };
+   const auto refuse = [](std::string reason, bool is_provider = false, bool can_heal = false) { return std::unexpected(BindError{{std::move(reason), can_heal}, is_provider}); };
    Resources::Vulkan::CommandArena* const arena = Database::Vulkan::GetArena(dispatch, recorded);
    if (!arena)
       return refuse("the device is gone");
@@ -226,27 +198,30 @@ std::expected<Bound, Refusal> Bind(DeviceState& state, const DeviceDispatch& dis
       return refuse(std::format("\"{}\" is {}x{}, smaller than the output's {}x{}", target_name, target_size.width, target_size.height, output_size.x, output_size.y));
    const bool is_input = std::ranges::count(bound.images, target.image, &Image::image) > 1;
    const bool is_storage = (target.usage & VK_IMAGE_USAGE_STORAGE_BIT) && !Utils::Format::Vulkan::IsSrgb(target.format); // No sRGB format is written by shaders
-   const bool can_clear = state.record.active_provider != Type::Dlss || (target.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT); // As NGX may
-   if (is_input || !is_storage || !can_clear)
+   const bool can_clear = type != Type::Dlss || (target.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT); // As NGX may
+   const bool writes_alpha = type != Type::Fsr4; // Its shaders leave it to the driver, NaN too: the copy writes 1, as the others do
+   if (is_input || !is_storage || !can_clear || !writes_alpha)
    {
+      const bool is_provider = !is_input && is_storage;
       bound.dispatches_copy = is_storage && dispatch.creation.HasStorageWithoutFormat();
       if (!bound.dispatches_copy && !(target.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
-         return refuse(std::format("\"{}\" is neither a storage image nor a color target", target_name));
+         return refuse(std::format("\"{}\" is neither a storage image nor a color target", target_name), is_provider);
       if (!bound.dispatches_copy && !request.has_graphics)
-         return refuse(std::format("\"{}\" can only be written by a draw, which its queue doesn't have", target_name));
+         return refuse(std::format("\"{}\" can only be written by a draw, which its queue doesn't have", target_name), is_provider);
       const Allocator::ImageDesc desc = {
          .name = "SR output", .format = STAND_IN_FORMAT, .extent = {output_size.x, output_size.y, 1}, .usage = VK_IMAGE_USAGE_STORAGE_BIT};
       if (!state.stand_in || !Allocator::Fits(state.stand_in->GetDesc(), desc))
          state.stand_in = Allocator::Create(Database::Vulkan::GetOwner(dispatch), desc);
       if (!state.stand_in)
-         return refuse("the output's stand-in couldn't be made", false);
+         return refuse("the output's stand-in couldn't be made", is_provider, true);
       bound.output = std::exchange(target,
          Image{.image = state.stand_in->GetHandle(),
             .format = desc.format,
             .extent = desc.extent,
             .range = state.stand_in->GetRange(),
             .usage = desc.usage | VK_IMAGE_USAGE_SAMPLED_BIT,
-            .object = state.stand_in});
+            .object = state.stand_in,
+            .opaque = !writes_alpha});
    }
    for (size_t i = 0; i < BINDINGS.size(); i++)
    {
@@ -306,6 +281,94 @@ void Move(VkCommandBuffer command_buffer, Bound& bound, const ImageLayouts& layo
          image.layout = layouts[i];
    }
 }
+
+// With the provider that `record` has
+Attempt Run(DeviceState& state, Record& record, Purpose purpose, const DeviceDispatch& dispatch, Tracking::Vulkan::CommandBuffer& recorded, const Images& images, const Request& request,
+   const DrawOverrides& overrides)
+{
+   const VkCommandBuffer command_buffer = recorded.handle;
+   const Type type = record.active_provider;
+   const std::optional<Prepared> prepared = PrepareDraw(record, dispatch.device, overrides);
+   if (!prepared)
+      return {.refusal = Refusal{"the draw is too small"}, .is_provider = false};
+   std::expected<Bound, BindError> bound = Bind(state, type, dispatch, recorded, images, request);
+   if (!bound)
+      return {.refusal = std::move(bound.error().refusal), .is_provider = bound.error().is_provider};
+   // The copy of a stand-in may be a draw
+   const VkPipelineBindPoint bind_point = bound->output && !bound->dispatches_copy ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE;
+   if (std::string error = Tracking::Vulkan::GetPassError(recorded, bind_point); !error.empty())
+      return {.refusal = Refusal{std::move(error)}, .is_provider = false};
+   if (!Draw::Vulkan::LeaveRenderPass(command_buffer, "Super Resolution"))
+      return {.refusal = Refusal{"its commands couldn't be recorded (see Luma.log)", true}, .is_provider = false};
+
+   DrawInputs<Image> inputs;
+   ImageLayouts found, wanted;
+   wanted.fill(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+   wanted[OUTPUT] = VK_IMAGE_LAYOUT_GENERAL;
+   for (size_t i = 0; i < BINDINGS.size(); i++)
+   {
+      inputs.*BINDINGS[i].field = bound->images[i] ? &bound->images[i] : nullptr;
+      found[i] = bound->images[i].layout;
+   }
+   if (bound->output) // The stand-in stays where it is: it's written whole each time
+      found[OUTPUT] = wanted[OUTPUT];
+   Move(command_buffer, *bound, wanted);
+   Attempt attempt;
+   attempt.drew = Providers::Visit(state.backends, type, [&]<typename ProviderT>(ProviderT& provider) {
+      provider.state.refusal.reset();
+      if constexpr (IS_IN_HELPER<ProviderT>)
+         provider.state.request = std::make_shared<const Request>(request);
+      bool drew = UpdateSettings(provider.state, command_buffer, prepared->settings);
+      if (drew)
+      {
+         record.last_jitter_phases = GetJitterPhases(provider.state);
+         drew = Evaluate(provider.state, command_buffer, inputs, prepared->params);
+      }
+      attempt.refusal = std::move(provider.state.refusal);
+      if (purpose != Purpose::Draw && attempt.refusal)
+         ReleaseResources(provider.state); // Providers::ReleaseUnselected was there before
+      return drew;
+   });
+   // What the SDK wrote is there for all that follows
+   Tracking::Vulkan::Synchronize(dispatch, command_buffer);
+   Move(command_buffer, *bound, found);
+   if (purpose == Purpose::Ask || (purpose == Purpose::Try && !attempt.drew))
+      return attempt;
+   if (attempt.drew && bound->output)
+   {
+      constexpr std::string_view NAME = "Super Resolution copy";
+      const Math::uint2 size = {prepared->settings.output_width, prepared->settings.output_height};
+      if (bound->dispatches_copy)
+         attempt.drew = Draw::Vulkan::DispatchCompute(command_buffer,
+            {.name = NAME, .shader = "Copy_CS"_h, .inputs = {.sources = {inputs.output_color, 1}}, .outputs = {bound->output}, .groups = {(size.x + 7) / 8, (size.y + 7) / 8, 1}});
+      else
+         attempt.drew = Draw::Vulkan::DrawFullscreen(command_buffer,
+            {.name = NAME, .vertex_shader = "Copy_VS"_h, .pixel_shader = "Copy_PS"_h, .inputs = {.sources = {inputs.output_color, 1}}, .target = bound->output, .viewport_size = size});
+      if (!attempt.drew && Database::HasShader(dispatch.device, bound->dispatches_copy ? "Copy_CS"_h : "Copy_PS"_h))
+      {
+         attempt.refusal = Refusal{"its image couldn't be copied to the output (see Luma.log)", true};
+         attempt.is_provider = false;
+      }
+   }
+   FinishDraw(record, dispatch.device, *prepared, attempt.drew);
+#if DEVELOPMENT
+   const Image& written = bound->output ? bound->output : *inputs.output_color;
+   const std::array<const Image*, 6> sources = {inputs.source_color, inputs.depth_buffer, inputs.motion_vectors, inputs.exposure, inputs.bias_mask, inputs.transparency_alpha};
+   if (Trace::Capture::IsRecording())
+      Trace::Vulkan::AddSrPass(dispatch, command_buffer, DescribeDraw(record, *prepared, attempt.drew, bool(bound->output)), sources, written);
+   if (Trace::Readback::IsArmed() || Trace::DebugDraw::IsActive())
+   {
+      std::vector<Trace::Readback::Vulkan::PassView> views = {{Trace::Readback::ViewKind::RenderTarget, 0, &written}};
+      for (uint32_t slot = 0; slot < sources.size(); slot++)
+         views.push_back({Trace::Readback::ViewKind::ShaderResource, slot, sources[slot]});
+      const std::string name = Trace::Vulkan::GetSrPassName(GetTypeName(type));
+      Trace::Readback::Vulkan::ReadAfterPass(dispatch, recorded, name, views);
+      if (Trace::DebugDraw::IsActive())
+         Trace::DebugDraw::Vulkan::CaptureLumaPass(dispatch, recorded, name, views);
+   }
+#endif
+   return attempt;
+}
 } // namespace
 
 Math::uint2 GetMipsAndLayers(const DeviceDispatch& dispatch, const Image& image)
@@ -353,15 +416,7 @@ void UpdateAtPresent(VkDevice device)
    std::scoped_lock lock(state->mutex);
    Vulkan::EnsureInitialized(*state, *dispatch);
    const DeviceData* const data = Devices::Find(device);
-   // Another output is worth asking for, also when the game's module only draws while super resolution is active
-   if (const Math::uint2 output = data ? data->GetResolutions().output : state->output; std::exchange(state->output, output) != output)
-      state->refusals = {};
-   const Type active = state->record.active_provider;
-   for (size_t i = 0; i < TYPE_COUNT; i++)
-   {
-      state->refusals[i].EndFrame(std::chrono::steady_clock::now(), active != Type::None && active != Type(i));
-      state->record.capabilities[i].refusal = state->refusals[i].GetReason();
-   }
+   state->fallback.Update(state->record, data ? data->GetResolutions().output : Math::uint2{}, GetSelection(), std::chrono::steady_clock::now());
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
    if (const std::string status = Vulkan::SRBridge::GetStatus(*state->session); !status.empty())
    {
@@ -412,102 +467,11 @@ bool Draw(VkCommandBuffer command_buffer, const DrawOverrides& overrides)
          return false;
    }
    const Request request = GetRequest(*dispatch, *recorded, images, overrides);
-   if (!CanAsk(state, request))
-      return false;
-   const Type active = record.active_provider;
-   const std::optional<Prepared> prepared = PrepareDraw(record, dispatch->device, overrides);
-   if (!prepared)
-   {
-      Refuse(state, Type::None, request, {"the draw is too small", true});
-      return false;
-   }
-   std::expected<Bound, Refusal> bound = Bind(state, *dispatch, *recorded, std::move(images), request);
-   if (!bound)
-   {
-      Refuse(state, Type::None, request, bound.error());
-      return false;
-   }
-   // The copy of a stand-in may be a draw
-   const VkPipelineBindPoint bind_point = bound->output && !bound->dispatches_copy ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE;
-   if (const std::string error = Tracking::Vulkan::GetPassError(*recorded, bind_point); !error.empty())
-   {
-      Refuse(state, Type::None, request, {error, true});
-      return false;
-   }
-   if (!Draw::Vulkan::LeaveRenderPass(command_buffer, "Super Resolution"))
-   {
-      Refuse(state, Type::None, request, {"its commands couldn't be recorded (see Luma.log)"});
-      return false;
-   }
-
-   DrawInputs<Image> inputs;
-   ImageLayouts found, wanted;
-   wanted.fill(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-   wanted[OUTPUT] = VK_IMAGE_LAYOUT_GENERAL;
-   for (size_t i = 0; i < BINDINGS.size(); i++)
-   {
-      inputs.*BINDINGS[i].field = bound->images[i] ? &bound->images[i] : nullptr;
-      found[i] = bound->images[i].layout;
-   }
-   if (bound->output) // The stand-in stays where it is: it's written whole each time
-      found[OUTPUT] = wanted[OUTPUT];
-   Move(command_buffer, *bound, wanted);
-   std::optional<Refusal> refusal;
-   bool is_in_helper = false;
-   bool ok = Providers::Visit(state.backends, active, [&]<typename ProviderT>(ProviderT& provider) {
-      provider.state.refusal.reset();
-      if constexpr (IS_IN_HELPER<ProviderT>)
-      {
-         is_in_helper = true;
-         provider.state.request = std::make_shared<const Request>(request);
-      }
-      bool drew = UpdateSettings(provider.state, command_buffer, prepared->settings);
-      if (drew)
-      {
-         record.last_jitter_phases = GetJitterPhases(provider.state);
-         drew = Evaluate(provider.state, command_buffer, inputs, prepared->params);
-      }
-      refusal = std::move(provider.state.refusal);
-      return drew;
-   });
-   // What the SDK wrote is there for all that follows
-   Tracking::Vulkan::Synchronize(*dispatch, command_buffer);
-   Move(command_buffer, *bound, found);
-   if (ok && bound->output)
-   {
-      constexpr std::string_view NAME = "Super Resolution copy";
-      const Math::uint2 size = {prepared->settings.output_width, prepared->settings.output_height};
-      if (bound->dispatches_copy)
-         ok = Draw::Vulkan::DispatchCompute(command_buffer,
-            {.name = NAME, .shader = "Copy_CS"_h, .inputs = {.sources = {inputs.output_color, 1}}, .outputs = {bound->output}, .groups = {(size.x + 7) / 8, (size.y + 7) / 8, 1}});
-      else
-         ok = Draw::Vulkan::DrawFullscreen(command_buffer,
-            {.name = NAME, .vertex_shader = "Copy_VS"_h, .pixel_shader = "Copy_PS"_h, .inputs = {.sources = {inputs.output_color, 1}}, .target = bound->output, .viewport_size = size});
-      if (!ok && Database::HasShader(dispatch->device, bound->dispatches_copy ? "Copy_CS"_h : "Copy_PS"_h))
-         refusal = {"its image couldn't be copied to the output (see Luma.log)"};
-   }
-   if (ok && !is_in_helper) // The helper tells later (TakeOutcomes)
-      state.refusals[size_t(active)].Accept(request);
-   else if (refusal)
-      Refuse(state, active, request, *refusal);
-   FinishDraw(record, dispatch->device, *prepared, ok);
-#if DEVELOPMENT
-   const Image& written = bound->output ? bound->output : *inputs.output_color;
-   const std::array<const Image*, 6> sources = {inputs.source_color, inputs.depth_buffer, inputs.motion_vectors, inputs.exposure, inputs.bias_mask, inputs.transparency_alpha};
-   if (Trace::Capture::IsRecording())
-      Trace::Vulkan::AddSrPass(*dispatch, command_buffer, DescribeDraw(record, *prepared, ok, bool(bound->output)), sources, written);
-   if (Trace::Readback::IsArmed() || Trace::DebugDraw::IsActive())
-   {
-      std::vector<Trace::Readback::Vulkan::PassView> views = {{Trace::Readback::ViewKind::RenderTarget, 0, &written}};
-      for (uint32_t slot = 0; slot < sources.size(); slot++)
-         views.push_back({Trace::Readback::ViewKind::ShaderResource, slot, sources[slot]});
-      const std::string name = Trace::Vulkan::GetSrPassName(GetTypeName(record.active_provider));
-      Trace::Readback::Vulkan::ReadAfterPass(*dispatch, *recorded, name, views);
-      if (Trace::DebugDraw::IsActive())
-         Trace::DebugDraw::Vulkan::CaptureLumaPass(*dispatch, *recorded, name, views);
-   }
-#endif
-   return ok;
+   const auto is_in_helper = [&](Type type) {
+      return Providers::Visit(state.backends, type, []<typename ProviderT>(ProviderT&) { return IS_IN_HELPER<ProviderT>; });
+   };
+   return state.fallback.Draw(record, request, std::chrono::steady_clock::now(), is_in_helper,
+      [&](Record& drawn, Purpose purpose) { return Run(state, drawn, purpose, *dispatch, *recorded, images, request, overrides); });
 }
 
 Type GetActiveType(VkDevice device)

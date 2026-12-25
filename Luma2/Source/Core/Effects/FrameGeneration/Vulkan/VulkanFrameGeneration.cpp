@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <format>
 #include <map>
 #include <mutex>
@@ -12,7 +13,6 @@
 
 #include "Compatibility/CompatibilityModule.hpp"
 #include "DeviceData/DeviceData.hpp"
-#include "Effects/FrameGeneration/FrameGenerationKeys.hpp"
 #include "Effects/FrameGeneration/Vulkan/VulkanFrameGenerationProviders.hpp"
 #include "Effects/LowLatency/LowLatencyModule.hpp"
 #include "Hooks/HookScope.hpp"
@@ -20,8 +20,6 @@
 #include "Hooks/Vulkan/VulkanQueues.hpp"
 #include "Log/Log.hpp"
 #include "Resources/Vulkan/VulkanResourceDatabase.hpp"
-#include "Settings/Settings.hpp"
-#include "Settings/SettingsRegistry.hpp"
 #include "System/MonitorDisplay.hpp"
 
 namespace Luma {
@@ -158,10 +156,26 @@ uint32_t GetRefreshRate(DeviceState& state)
    return state.refresh_rate;
 }
 
-VkResult WaitUntilRead(const DeviceDispatch& dispatch, const InputsRead& read)
+VkResult WaitUntilRead(const DeviceDispatch& dispatch, const InputsRead& read, uint64_t timeout_ns)
 {
    const VkSemaphoreWaitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &read.semaphore, .pValues = &read.value};
-   return read.semaphore ? dispatch.functions.WaitSemaphores(dispatch.device, &wait, UINT64_MAX) : VK_SUCCESS;
+   return read.semaphore ? dispatch.functions.WaitSemaphores(dispatch.device, &wait, timeout_ns) : VK_SUCCESS;
+}
+
+// For all of them together. Those that aren't done by then stay for a later ReleaseHeld.
+VkResult WaitForHeld(const DeviceDispatch& dispatch, const DeviceState& state, uint64_t timeout_ns)
+{
+   const auto start = std::chrono::steady_clock::now();
+   const auto get_left = [&] { return timeout_ns - std::min(timeout_ns, uint64_t((std::chrono::steady_clock::now() - start) / std::chrono::nanoseconds(1))); };
+   for (const HeldInputs& held : state.held)
+   {
+      VkResult result = dispatch.functions.WaitForFences(dispatch.device, 1, &held.fence, VK_TRUE, get_left());
+      if (result == VK_SUCCESS)
+         result = WaitUntilRead(dispatch, held.read, get_left());
+      if (result != VK_SUCCESS)
+         return result;
+   }
+   return VK_SUCCESS;
 }
 
 void ReleaseHeld(const DeviceDispatch& dispatch, DeviceState& state, bool all)
@@ -368,7 +382,7 @@ void WaitBeforeDriverPresent(const DeviceDispatch& dispatch, DeviceState& state)
    if (IsGraphicsQueueShared(dispatch))
       return;
    std::scoped_lock lock(state.read_mutex);
-   WaitUntilRead(dispatch, state.last_read);
+   WaitUntilRead(dispatch, state.last_read, UINT64_MAX);
 }
 
 VkResult VKAPI_CALL QueuePresent(VkQueue queue, const VkPresentInfoKHR* present)
@@ -486,6 +500,13 @@ void VKAPI_CALL DestroySwapchain(VkDevice device, VkSwapchainKHR swapchain, cons
    if (state.GetOwner(swapchain) == Owner::Provider)
    {
       state.provider->DestroySwapchain();
+      // It waited for its own work, and its semaphores are gone
+      for (HeldInputs& held : state.held)
+         held.read = {};
+      std::unique_lock read_lock(state.read_mutex);
+      state.last_read = {};
+      read_lock.unlock();
+      ReleaseHeld(*dispatch, state, false);
       std::scoped_lock lock(state.mutex);
       state.swapchain = VK_NULL_HANDLE;
    }
@@ -615,6 +636,8 @@ void OnDestroyDevice(const DeviceDispatch& dispatch)
    state.retired.clear();
    while (!state.split_waits.empty())
       DestroySplitWaits(dispatch, state, state.split_waits.begin()->first);
+   WaitForHeld(dispatch, state, UINT64_MAX); // The game's own work is over
+   ReleaseHeld(dispatch, state, true);
    for (const VkFence fence : state.fences)
       dispatch.functions.DestroyFence(dispatch.device, fence, nullptr);
    state.fences.clear();
@@ -680,15 +703,10 @@ void Suspend(const DeviceDispatch& dispatch)
    if (!state.provider->TurnOff())
       Log::Warning("FG: {} couldn't be turned off", GetTypeName(state.provider->GetType()));
    // Not vkDeviceWaitIdle: the game's other threads can be using its queues
-   for (const HeldInputs& held : state.held)
-   {
-      VkResult result = dispatch.functions.WaitForFences(dispatch.device, 1, &held.fence, VK_TRUE, UINT64_MAX);
-      if (result == VK_SUCCESS)
-         result = WaitUntilRead(dispatch, held.read);
-      if (result != VK_SUCCESS)
-         Log::Warning("FG: the wait for {}'s work failed ({})", GetTypeName(state.provider->GetType()), int32_t(result));
-   }
-   ReleaseHeld(dispatch, state, true);
+   const VkResult result = WaitForHeld(dispatch, state, 2'000'000'000);
+   if (result != VK_SUCCESS)
+      Log::Warning("FG: the wait for {}'s work failed ({})", GetTypeName(state.provider->GetType()), int32_t(result));
+   ReleaseHeld(dispatch, state, result == VK_ERROR_DEVICE_LOST);
    state.pending = {};
 }
 
@@ -741,7 +759,7 @@ void UpdateAtPresent(const DeviceDispatch& dispatch, std::span<const VkSwapchain
       info.unavailable_reason = unavailable_reason;
       lock.unlock();
       // Whatever the device lacks, it was made for another choice
-      if (const Settings::Setting* const setting = Settings::Find(Keys::FG_PROVIDER.key); setting && IsSelected() && Settings::IsRestartPending(*setting))
+      if (IsSelected() && IsRestartPending())
          info.unavailable_reason = PICKED_LATER;
       return PublishRuntimeInfo(info);
    }

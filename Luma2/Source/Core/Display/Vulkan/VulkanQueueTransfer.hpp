@@ -53,6 +53,8 @@ private:
    std::vector<Image> images;
 };
 
+// Whether the GPU is done with its work for the swapchain, after at most that long
+bool WaitForTransfer(VkSwapchainKHR swapchain, uint64_t timeout_ns);
 // While the device lives. Wait for their work.
 void RemoveTransfer(VkSwapchainKHR swapchain);
 void RemoveTransfers(VkDevice device);

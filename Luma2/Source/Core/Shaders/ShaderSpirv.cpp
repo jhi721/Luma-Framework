@@ -519,7 +519,10 @@ void AddVariable(const Parsed& parsed, const Variable& variable, Module& module)
    };
    const auto add = [&](BindingType binding_type) { module.bindings.bindings.push_back({.type = binding_type, .space = set, .base = binding, .count = 1}); };
    if (variable.storage == PUSH_CONSTANT)
+   {
+      module.push_constants_end = std::max(module.push_constants_end, GetSize(parsed, type_id, {}, false, 0));
       return add_block(PUSH_CONSTANT_SPACE, 0);
+   }
    Descriptor descriptor;
    if (variable.storage == STORAGE_BUFFER || (variable.storage == UNIFORM && parsed.GetDecoration(type_id, BUFFER_BLOCK)))
    {

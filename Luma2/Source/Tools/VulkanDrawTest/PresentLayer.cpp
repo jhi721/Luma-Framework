@@ -61,6 +61,9 @@ using Move = std::tuple<VkImage, uint32_t, uint32_t>; // From a queue family to 
 std::atomic<bool> tracks = false;
 std::mutex tracking_mutex; // Of these
 
+bool holds = false;
+std::set<VkFence> app_fences; // Hold's
+
 struct Tracked
 {
    std::map<VkCommandBuffer, std::vector<Move>> recorded_moves;
@@ -116,6 +119,29 @@ void End(const Device& device, const char* error)
    }
    TerminateProcess(GetCurrentProcess(), 1);
 }
+
+void CountHeldDestroy()
+{
+   std::scoped_lock lock(tracking_mutex);
+   counts.held_destroys += holds;
+}
+
+#define HELD_DESTROY(vulkan, function, Handle)                                                      \
+   void VKAPI_CALL function(VkDevice device, Handle object, const VkAllocationCallbacks* allocator) \
+   {                                                                                                \
+      if (object != VK_NULL_HANDLE)                                                                 \
+         CountHeldDestroy();                                                                        \
+      NEXT(device, vulkan)(device, object, allocator);                                              \
+   }
+HELD_DESTROY(vkDestroyCommandPool, DestroyCommandPool, VkCommandPool)
+HELD_DESTROY(vkDestroySemaphore, DestroySemaphore, VkSemaphore)
+HELD_DESTROY(vkDestroyFramebuffer, DestroyFramebuffer, VkFramebuffer)
+HELD_DESTROY(vkDestroyRenderPass, DestroyRenderPass, VkRenderPass)
+HELD_DESTROY(vkDestroyImageView, DestroyImageView, VkImageView)
+HELD_DESTROY(vkDestroyDescriptorPool, DestroyDescriptorPool, VkDescriptorPool)
+HELD_DESTROY(vkDestroyBuffer, DestroyBuffer, VkBuffer)
+HELD_DESTROY(vkFreeMemory, FreeMemory, VkDeviceMemory)
+#undef HELD_DESTROY
 
 void DestroySemaphores(const Swapchain& swapchain)
 {
@@ -200,6 +226,8 @@ VkResult VKAPI_CALL CreateSwapchain(VkDevice device, const VkSwapchainCreateInfo
 
 void VKAPI_CALL DestroySwapchain(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* allocator)
 {
+   if (swapchain != VK_NULL_HANDLE)
+      CountHeldDestroy();
    {
       const DriversCall call;
       NEXT(device, vkDestroySwapchainKHR)(device, swapchain, allocator);
@@ -487,6 +515,7 @@ void VKAPI_CALL DestroyFence(VkDevice device, VkFence fence, const VkAllocationC
    {
       std::scoped_lock lock(tracking_mutex);
       tracked[device].idle_fences.erase(fence);
+      counts.held_destroys += holds && fence != VK_NULL_HANDLE;
    }
    NEXT(device, vkDestroyFence)(device, fence, allocator);
 }
@@ -515,6 +544,12 @@ VkResult VKAPI_CALL WaitForFences(VkDevice device, uint32_t count, const VkFence
             counts.dead_waits++;
             return VK_TIMEOUT;
          }
+      }
+      if (holds && std::any_of(fences, fences + count, [](VkFence fence) { return !app_fences.contains(fence); }))
+      {
+         counts.held_waits++;
+         counts.endless_waits += timeout == UINT64_MAX;
+         return VK_TIMEOUT;
       }
    }
    return NEXT(device, vkWaitForFences)(device, count, fences, all, timeout);
@@ -642,6 +677,8 @@ void VKAPI_CALL DestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAl
       if (shared_count > 0 && device == shared_device && pipeline == shared_pipeline && --shared_count > 0)
          return;
    }
+   if (pipeline != VK_NULL_HANDLE)
+      CountHeldDestroy();
    NEXT(device, vkDestroyPipeline)(device, pipeline, allocator);
 }
 
@@ -747,6 +784,14 @@ PFN_vkVoidFunction FindOwn(const char* name)
    OWN(vkSetLatencyMarkerNV, SetLatencyMarker)
    OWN(vkCreateFence, CreateFence)
    OWN(vkDestroyFence, DestroyFence)
+   OWN(vkDestroyCommandPool, DestroyCommandPool)
+   OWN(vkDestroySemaphore, DestroySemaphore)
+   OWN(vkDestroyFramebuffer, DestroyFramebuffer)
+   OWN(vkDestroyRenderPass, DestroyRenderPass)
+   OWN(vkDestroyImageView, DestroyImageView)
+   OWN(vkDestroyDescriptorPool, DestroyDescriptorPool)
+   OWN(vkDestroyBuffer, DestroyBuffer)
+   OWN(vkFreeMemory, FreeMemory)
    OWN(vkResetFences, ResetFences)
    OWN(vkWaitForFences, WaitForFences)
    OWN(vkBeginCommandBuffer, BeginCommandBuffer)
@@ -853,6 +898,19 @@ EXPORT void RefuseSubmitAfterPresent()
 {
    std::scoped_lock lock(tracking_mutex);
    refuses_after_present = true;
+}
+
+EXPORT void Hold(bool hold, const VkFence* fences, uint32_t count)
+{
+   std::scoped_lock lock(tracking_mutex);
+   holds = hold;
+   app_fences = std::set<VkFence>(fences, fences + count);
+}
+
+EXPORT bool HasSwapchain(VkSwapchainKHR swapchain)
+{
+   std::scoped_lock lock(mutex);
+   return swapchains.contains(swapchain);
 }
 
 EXPORT void TakeResults(DriverResults* results)

@@ -1075,8 +1075,8 @@ extern "C" __declspec(dllexport) const char* LumaD3D11Dlss()
 
 extern "C" __declspec(dllexport) void LumaFrameGenerationSet(bool on, bool tags)
 {
-   static const int32_t provider = Settings::Get(Effects::FG::Keys::FG_PROVIDER);
-   Settings::Set(Effects::FG::Keys::FG_PROVIDER, on ? provider : 0);
+   static const bool was_on = Settings::Get(Effects::FG::Keys::FG_ENABLED);
+   Settings::Set(Effects::FG::Keys::FG_ENABLED, on && was_on);
    tags_frame_generation = tags;
 }
 
@@ -1199,7 +1199,18 @@ extern "C" __declspec(dllexport) void LumaSwapchainEdit(SwapchainEdit edit)
 extern "C" __declspec(dllexport) void LumaOutputGet(OutputState* state)
 {
    const std::optional<Trace::OutputInfo> output = Trace::GetStatus(false).output;
-   *state = output ? OutputState{output->game_width, output->real_width, output->borderless, output->game_fullscreen} : OutputState();
+   *state = output ? OutputState{output->game_width, output->real_width, output->borderless, output->game_fullscreen, output->display_mode, output->game_paper_white_nits} : OutputState();
+}
+
+// As a mod tells that the game's own HDR option changed
+extern "C" __declspec(dllexport) void LumaGameHdrSet(bool hdr)
+{
+   Display::DisplayMode::SetGameHdr(hdr);
+}
+
+extern "C" __declspec(dllexport) bool LumaWantsHdr10Plus()
+{
+   return System::Display::WantsHdr10PlusGaming();
 }
 
 // More than the report of a lost device keeps

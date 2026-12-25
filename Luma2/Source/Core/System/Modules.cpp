@@ -1,9 +1,11 @@
 #include "System/Modules.hpp"
 
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 
 #include <winternl.h>
 
@@ -16,6 +18,25 @@ namespace Modules {
 namespace {
 HMODULE self = nullptr;
 std::atomic<bool> pinned = false;
+
+// Hooks of DXGI, and layers of Vulkan
+constexpr std::array OVERLAY_MODULES = {
+#ifdef _WIN64
+   L"RTSSHooks64.dll",
+   L"RTSSVkLayer64.dll",
+   L"GameOverlayRenderer64.dll", // Steam
+   L"SteamOverlayVulkanLayer64.dll",
+   L"DiscordHook64.dll",
+   L"nvspcap64.dll", // NVIDIA overlay
+#else
+   L"RTSSHooks.dll",
+   L"RTSSVkLayer32.dll",
+   L"GameOverlayRenderer.dll",
+   L"SteamOverlayVulkanLayer.dll",
+   L"DiscordHook.dll",
+   L"nvspcap.dll",
+#endif
+};
 
 // Luma's dll, also when SetSelf wasn't called (Tests links Core into its executable)
 HMODULE FindSelf()
@@ -194,6 +215,24 @@ bool IsWine()
 {
    static const bool IS_WINE = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
    return IS_WINE;
+}
+
+void LogOverlays()
+{
+   std::string loaded;
+   for (const wchar_t* name : OVERLAY_MODULES)
+   {
+      if (GetModuleHandleW(name))
+         loaded += (loaded.empty() ? "" : ", ") + Utils::Strings::ToUtf8(name);
+   }
+   static std::mutex mutex;
+   static std::string logged;
+   std::scoped_lock lock(mutex);
+   if (loaded != logged)
+   {
+      Log::Info("Core: overlays loaded: {}", loaded.empty() ? "none" : loaded);
+      logged = loaded;
+   }
 }
 
 void Pin()

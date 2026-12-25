@@ -3,6 +3,7 @@
 #if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
 #include <mutex>
 
+#include "Effects/SuperResolution/NgxUsers.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Log/Log.hpp"
 
@@ -49,10 +50,15 @@ bool Start(ID3D12Device* device)
    adapter.deviceLUIDSizeInBytes = sizeof(luid);
    if (FG::Streamline::GetAdapterSupport(adapter) != sl::Result::eOk)
       return false;
-   if (const sl::Result result = FG::Streamline::GetApi().set_device(device); result != sl::Result::eOk)
    {
-      Log::Warning("FG Streamline: slSetD3DDevice failed ({})", int(result));
-      return false;
+      // Streamline starts NGX for DLSS-G and keeps it, as it stays initialized: from here on neither the game nor Luma's DLSS may shut it down
+      std::scoped_lock ngx_lock(SR::NgxUsers::d3d12.mutex);
+      if (const sl::Result result = FG::Streamline::GetApi().set_device(device); result != sl::Result::eOk)
+      {
+         Log::Warning("FG Streamline: slSetD3DDevice failed ({})", int(result));
+         return false;
+      }
+      SR::NgxUsers::d3d12.count++;
    }
    FG::Streamline::IgnoreModules();
    failed = false;

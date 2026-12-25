@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -223,6 +224,25 @@ struct BufferWrite
    VkDeviceSize size = 0;
 };
 
+// Something a command buffer does once, for others to build on: a library's setup of its images. They may only once it was submitted.
+struct FirstUse
+{
+   enum class State
+   {
+      Recorded,
+      Submitted,
+      Dropped // Its command buffer was recorded again or freed without a submit
+   };
+
+   std::atomic<State> state = State::Recorded;
+
+   void Drop()
+   {
+      State expected = State::Recorded;
+      state.compare_exchange_strong(expected, State::Dropped);
+   }
+};
+
 struct CommandBuffer
 {
    VkCommandBuffer handle = VK_NULL_HANDLE;
@@ -310,6 +330,7 @@ struct CommandBuffer
    std::vector<std::shared_ptr<Resources::Database::Vulkan::RecordedTag>> tags; // The same, of the database's entries
    std::shared_ptr<Resources::Vulkan::CommandArena> arena;
    std::shared_ptr<Splits::Parts> parts; // Of a split one
+   std::vector<std::shared_ptr<FirstUse>> first_uses; // Its secondary ones' included
    std::vector<std::shared_ptr<const Effects::SR::Vulkan::SRBridge::RecordedDraw>> upscaled; // By the 64 bit helper, between its parts
 #if DEVELOPMENT
    std::shared_ptr<Trace::Vulkan::Recording> recording;
@@ -320,6 +341,9 @@ struct CommandBuffer
       arena.reset();
       parts.reset();
       upscaled.clear();
+      for (const std::shared_ptr<FirstUse>& first_use : first_uses)
+         first_use->Drop();
+      first_uses.clear();
       kept.clear();
       readbacks.clear();
       tags.clear();
@@ -371,6 +395,10 @@ void OnCopyToBuffer(const DeviceDispatch& dispatch, VkCommandBuffer command_buff
       OnWriteBuffer(dispatch, command_buffer, buffer, region.dstOffset, region.size);
 }
 
+// Of the command buffer from here on. Never submitted for one that isn't followed.
+std::shared_ptr<FirstUse> AddFirstUse(VkCommandBuffer command_buffer);
+// Those of command buffers the game submits. Before the submit: the game may record them again right after it.
+void GetFirstUses(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, std::vector<std::shared_ptr<FirstUse>>& first_uses);
 // Those of command buffers the game submits, maybe recorded many frames ago
 void OnSubmitWrites(const DeviceDispatch& dispatch, std::span<const VkCommandBuffer> command_buffers);
 void OnBindPipeline(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipeline pipeline,

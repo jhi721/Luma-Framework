@@ -19,6 +19,7 @@ struct BackendReply
    bool auto_selectable = false;
    std::string provider_version;
    std::string refusal; // Why it can't run what the game draws now
+   uint32_t retry_seconds = 0;
 };
 
 struct FgStateReply
@@ -34,6 +35,8 @@ struct SrStateReply
    bool enabled = false;
    std::string user_type;
    std::string active_type;
+   std::string refusal; // Why the user's choice (Auto's first one) doesn't run
+   std::string next_try;
    bool drew_this_frame = false;
    uint32_t output_width = 0;
    uint32_t output_height = 0;
@@ -91,6 +94,8 @@ std::string SrState(const Request& request)
    reply.enabled = info.enabled;
    reply.user_type = ProviderName(info.provider);
    reply.active_type = std::string(Effects::SR::GetTypeName(info.active_provider));
+   reply.refusal = Effects::SR::GetRefusal(info);
+   reply.next_try = Effects::SR::GetRetry(info);
    reply.drew_this_frame = info.drew_this_frame;
    reply.output_width = info.settings.output_width;
    reply.output_height = info.settings.output_height;
@@ -110,7 +115,7 @@ std::string SrState(const Request& request)
    {
       const Effects::SR::Capabilities& cap = info.backends[i];
       reply.backends.push_back({std::string(Effects::SR::GetTypeName(Effects::SR::Type(i))), cap.initialized, cap.supported, cap.auto_selectable,
-         cap.provider_version, cap.refusal});
+         cap.provider_version, cap.refusal, cap.retry_seconds});
    }
    reply.ignored_args = GetIgnoredArgs(request, {});
    return Utils::Json::Write(reply);

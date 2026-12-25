@@ -23,6 +23,21 @@ struct RaysPush
    vk::RawBufferStore<uint4>(push.target + 16, push.last);
    vk::RawBufferStore<uint2>(push.target + 32, push.others[13].zw); // The indices of Luma's descriptors
 }
+#elif defined(LAST_PAIRS)
+// Up to where Luma's push data begins with 256 bytes of it (1), and 8 bytes past that (2)
+struct LongPush
+{
+   uint64_t target;
+   uint2 unused;
+   uint4 others[13];
+   uint2 last[LAST_PAIRS];
+};
+
+[[vk::push_constant]] LongPush push;
+
+[numthreads(1, 1, 1)] void HeapFullCS() { vk::RawBufferStore<uint>(push.target, push.last[0].x == 7 ? 1 : 0); }
+
+[numthreads(1, 1, 1)] void HeapOverCS() { vk::RawBufferStore<uint>(push.target, push.last[LAST_PAIRS - 1].x == 7 ? 1 : 0); }
 #else
 struct HeapPush
 {
@@ -35,6 +50,7 @@ struct HeapPush
 
    [numthreads(1, 1, 1)] void HeapPlainCS()
 {}
+
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<uint> result : register(u0);
 

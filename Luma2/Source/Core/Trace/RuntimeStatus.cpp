@@ -308,6 +308,7 @@ Status GetStatus(bool overlay_open)
    status.sr = {
       .enabled = sr_info.enabled,
       .active_type = std::string(Effects::SR::GetTypeName(sr_info.active_provider)),
+      .refusal = Effects::SR::GetRefusal(sr_info),
       .drew_this_frame = sr_info.drew_this_frame,
       .render_width = sr_info.last_draw.render_width ? sr_info.last_draw.render_width : sr_info.settings.render_width,
       .render_height = sr_info.last_draw.render_height ? sr_info.last_draw.render_height : sr_info.settings.render_height,
@@ -407,6 +408,7 @@ Status GetStatus(bool overlay_open)
       status.output->peak_white_nits = settings.PeakWhiteNits;
       status.output->game_paper_white_nits = settings.GamePaperWhiteNits;
       status.output->ui_paper_white_nits = settings.UIPaperWhiteNits;
+      status.output->wants_hdr10_plus = System::Display::WantsHdr10PlusGaming();
    }
    const System::Jobs::Status jobs = System::Jobs::GetStatus();
    status.shaders.job = jobs.name;

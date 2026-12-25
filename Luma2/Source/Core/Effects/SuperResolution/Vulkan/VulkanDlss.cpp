@@ -168,6 +168,7 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] VkDevice device)
 void ReleaseResources(State& state)
 {
    state.feature.reset();
+   state.features.Clear();
 }
 
 void Deinit(State& state)
@@ -186,14 +187,26 @@ void Deinit(State& state)
    state = {};
 }
 
+#if defined(LUMA_USE_NGX) && LUMA_USE_NGX
+namespace {
+// The rest is about what it's asked for, the driver's version or the game's right to it
+bool CanHeal(NVSDK_NGX_Result result)
+{
+   return result == NVSDK_NGX_Result_Fail || result == NVSDK_NGX_Result_FAIL_PlatformError || result == NVSDK_NGX_Result_FAIL_OutOfGPUMemory;
+}
+} // namespace
+#endif
+
 bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuffer command_buffer, [[maybe_unused]] const SettingsData& settings)
 {
 #if defined(LUMA_USE_NGX) && LUMA_USE_NGX
    if (!state.capabilities.supported)
       return false;
-   if (state.feature && state.settings == settings)
+   if (state.settings != settings)
+      ReleaseResources(state);
+   state.feature = state.features.Find(command_buffer);
+   if (state.feature)
       return true;
-   ReleaseResources(state);
    state.settings = settings;
 
    auto feature = std::make_shared<Feature>();
@@ -218,7 +231,8 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuf
    if (NVSDK_NGX_FAILED(result) || !feature->handle)
    {
       state.refusal = {std::format("NGX made no feature (0x{:08X}), {}x{} to {}x{}", uint32_t(result), settings.render_width, settings.render_height, settings.output_width,
-         settings.output_height)};
+                          settings.output_height),
+         CanHeal(result)};
       return false;
    }
    int quality_mode = 0, flags = 0;
@@ -226,6 +240,8 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuf
    NVSDK_NGX_Parameter_GetI(feature->params, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, &flags);
    Log::Info("SR: Vulkan DLSS makes {}x{} from {}x{}, mode {}, flags 0x{:X}, preset {}", settings.output_width, settings.output_height, settings.render_width,
       settings.render_height, quality_mode, flags, settings.render_preset);
+   state.features.Add(feature);
+   state.features.Use(command_buffer);
    state.feature = std::move(feature);
    return true;
 #else
@@ -259,12 +275,12 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuffer co
    NVSDK_NGX_Parameter_SetF(values, NVSDK_NGX_Parameter_DLSS_Pre_Exposure, params.pre_exposure == 0.f ? 1.f : params.pre_exposure);
    NVSDK_NGX_Parameter_SetF(values, NVSDK_NGX_Parameter_DLSS_Exposure_Scale, 1.f);
    NVSDK_NGX_Parameter_SetF(values, NVSDK_NGX_Parameter_Sharpness, 0.f);
-   NVSDK_NGX_Parameter_SetI(values, NVSDK_NGX_Parameter_Reset, params.reset ? 1 : 0);
+   NVSDK_NGX_Parameter_SetI(values, NVSDK_NGX_Parameter_Reset, params.reset || !state.features.HasHistory() ? 1 : 0);
    NVSDK_NGX_Parameter_SetUI(values, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, params.render_width);
    NVSDK_NGX_Parameter_SetUI(values, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, params.render_height);
    const NVSDK_NGX_Result result = NVSDK_NGX_VULKAN_EvaluateFeature_C(command_buffer, state.feature->handle, values, nullptr);
    if (NVSDK_NGX_FAILED(result))
-      state.refusal = {std::format("its evaluation failed (0x{:08X})", uint32_t(result))};
+      state.refusal = {std::format("its evaluation failed (0x{:08X})", uint32_t(result)), CanHeal(result)};
    return NVSDK_NGX_SUCCEED(result);
 #else
    return false;

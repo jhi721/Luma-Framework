@@ -45,6 +45,8 @@
 #include "Shaders/ShadersModule.hpp"
 #include "Shaders/Vulkan/VulkanVariants.hpp"
 #include "System/JobQueue.hpp"
+#include "System/Modules.hpp"
+#include "System/MonitorDisplay.hpp"
 #include "System/WindowPolicy.hpp"
 #if DEVELOPMENT
 #include "Trace/DebugDraw.hpp"
@@ -151,6 +153,7 @@ void OnDeviceDestroyed(VkDevice device)
          Display::Swapchain::Vulkan::RemoveTransfers(device);
          Display::Swapchain::Vulkan::RemoveMirrors(device);
          Display::Swapchain::Vulkan::ForgetDevice(device);
+         ReleaseOutput();
       },
       [] {});
 }
@@ -233,6 +236,7 @@ void PostCreateSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, const Di
       reinterpret_cast<const void*>(info.swapchain), resize ? "recreated" : "created", info.width, info.height, uint32_t(info.format),
       uint32_t(info.color_space), info.image_count, static_cast<void*>(info.window), info.dxgi_swapchain);
 
+   System::Modules::LogOverlays();
    const std::string api_label = info.path == Display::Swapchain::Vulkan::PresentationPath::VulkanOnDxgi ? "Vulkan (DXGI)" : "Vulkan";
    Trace::SetSwapchain({(uint64_t)info.swapchain, api_label, info.width, info.height, uint32_t(Utils::Format::Vulkan::ToDXGI(info.format)), info.image_count});
 
@@ -281,6 +285,18 @@ void OnDestroySwapchain(VkSwapchainKHR swapchain)
    Display::Swapchain::Vulkan::RemoveMirror(swapchain);
    Display::Swapchain::Vulkan::TrackDestroyed(swapchain);
    Log::Info("Vulkan: swapchain {} destroyed", reinterpret_cast<const void*>(swapchain));
+}
+
+bool WaitForSwapchain(VkSwapchainKHR swapchain, uint64_t timeout_ns)
+{
+   return UI::Vulkan::WaitForWork(swapchain, timeout_ns) && Display::Swapchain::Vulkan::WaitForMirror(swapchain, timeout_ns) &&
+      Display::Swapchain::Vulkan::WaitForTransfer(swapchain, timeout_ns);
+}
+
+void ReleaseOutput()
+{
+   if (!Display::Swapchain::Vulkan::HasSwapchains())
+      System::Display::UpdateHdr10PlusGaming(nullptr, false);
 }
 
 // After the overlay and the images' way back to the present's queue. `waits`: null when the present doesn't go on to the driver.
@@ -358,6 +374,8 @@ VkSemaphore PrePresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue qu
    Trace::Stats::Vulkan::CountFrame();
    Trace::Stats::Vulkan::CountMemoryFrame();
 #endif
+   // As on DXGI: a switch of the game's own HDR option this frame, its on_present included
+   Display::DisplayMode::Update();
    PresentWaits waits(present);
    // Luma draws on the game's graphics queue if this one has no graphics
    Display::Swapchain::Vulkan::QueueTransfer transfer(dispatch, queue);

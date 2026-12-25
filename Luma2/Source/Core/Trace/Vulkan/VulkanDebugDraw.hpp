@@ -51,12 +51,14 @@ void CaptureLumaPass(const DeviceDispatch& dispatch, CommandBuffer& recorded, st
 // After the end of a pass, before OnEndPass: copies the target when it's one of its attachments
 void CapturePassEnd(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer);
 void OnExecuteCommands(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, std::span<const VkCommandBuffer> secondaries);
-// Before a submit: the last copy in the order of the submits is shown
-void OnSubmit(const DeviceDispatch& dispatch, std::span<const VkCommandBuffer> command_buffers);
+// Before a submit: finds the copy that is shown, the last one in the order of the submits
+void OnSubmit(const DeviceDispatch& dispatch, VkQueue queue, std::span<const VkCommandBuffer> command_buffers);
+// After it succeeded, inside its QueueCall: shows it, on another queue than composition's once the GPU has made it. Costs nothing without one.
+void OnSubmitted(const DeviceDispatch& dispatch, VkQueue queue);
 
 // Presenting thread, always: writes composition's textures with the copy, and with images of Luma's where there is none (Vulkan has no null
 // ones). `kept` lives until the GPU is done with `command_buffer`. False when the images couldn't be made: the set can't be used then.
-bool Bind(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkDescriptorSet set, std::shared_ptr<const void>& kept, uint32_t& custom_data_2,
+bool Bind(const DeviceDispatch& dispatch, VkQueue queue, VkCommandBuffer command_buffer, VkDescriptorSet set, std::shared_ptr<const void>& kept, uint32_t& custom_data_2,
    float& custom_data_3);
 // While the device lives
 void Release(VkDevice device);

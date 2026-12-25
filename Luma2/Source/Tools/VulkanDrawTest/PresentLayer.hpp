@@ -56,6 +56,9 @@ struct LayerCounts
    uint32_t refused_submits = 0; // By RefuseSubmit. vkQueueSubmit2's aren't, nor counted: Luma doesn't call it.
    uint32_t moves = 0; // Images released by a queue family and then acquired by the other
    uint32_t dead_waits = 0; // For a fence that nothing signals: they end at once, as if the time was over
+   uint32_t held_waits = 0; // During Hold
+   uint32_t endless_waits = 0; // Those of them without a timeout, which end at once
+   uint32_t held_destroys = 0; // What was destroyed during Hold, by Luma or the app
    uint32_t dead_semaphores = 0; // Presents that wait for a semaphore that nothing signals: they go on without it
 };
 
@@ -69,6 +72,11 @@ using PresentLayerRefuseSubmitAfterPresent = void (*)();
 using PresentLayerRefuseSurfaces = void (*)(bool refuse);
 // SlowPresents: every present takes that long, 0 for as long as it does
 using PresentLayerSlowPresents = void (*)(uint32_t milliseconds);
+// From then on no fence but these of the app ends in time for whoever waits, as if the GPU still worked for them: it really is done, so that what is
+// destroyed too early can't hurt it. Until `hold` is false.
+using PresentLayerHold = void (*)(bool hold, const VkFence* app_fences, uint32_t count);
+// Whether the driver still has it
+using PresentLayerHasSwapchain = bool (*)(VkSwapchainKHR swapchain);
 using PresentLayerGetCounts = void (*)(LayerCounts* counts);
 
 // Of presents or acquires

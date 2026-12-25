@@ -12,8 +12,10 @@ SHADERS = [("FullscreenVS", "vs", "Scene.hlsl"), *((name, "ps", "Scene.hlsl") fo
 APP_SOURCE, DXVK_SOURCE, REFUSING_SOURCE = (os.path.join(SOURCE, file) for file in ("VulkanSrTest.cpp", "Dxvk9SrTest.cpp", "RefusingFsr.cpp"))
 # And the provider each must get: a run named after one chooses it (Luma TAA at each quality), the others leave it to Auto.
 # nodll: without the upscalers' dlls. olddll: FSR's is one without its functions. noextensions: the device has only what the game asks for, and the module has no Luma TAA.
-# refusing: without DLSS's dll, and FSR's makes no context for an output 1280 wide. lumataa: Luma leaves the game's device alone.
-# FSR 4 isn't expected on either card: AMD has it for the Radeon RX 6000 and later, and none of the small integrated ones before RDNA 3.
+# refusing: without DLSS's dll, and FSR's makes no context for an output 1280 wide. failing: FSR 3 is chosen, and none of its draws works. lumataa: Luma leaves the game's device alone.
+# fsr4, fsr4rdna2, fsr4lite: with each of its INT8 models. AMD's library has them for the Radeon RX 6000 and later, and Luma for other vendors' cards: none for
+# the small integrated Radeon ones before RDNA 3.
+# measure: only when it's asked for. The GPU time, the video memory and the image of each upscaler, and its images in the run's folder (Publishing's build).
 RUNS = {
     "nvidia-classic": "DLSS",
     "nvidia-publishing": "DLSS",
@@ -21,7 +23,11 @@ RUNS = {
     "nvidia-olddll": "DLSS",
     "nvidia-noextensions": "None",
     "nvidia-refusing": "Luma TAA",
+    "nvidia-failing": "DLSS",
     "nvidia-fsr3": "FSR 3",
+    "nvidia-fsr4": "FSR 4",
+    "nvidia-fsr4rdna2": "FSR 4",
+    "nvidia-fsr4lite": "FSR 4",
     "nvidia-xess": "XeSS",
     "nvidia-lumataa": "Luma TAA",
     "nvidia-lumataalow": "Luma TAA",
@@ -32,6 +38,7 @@ RUNS = {
     "amd-olddll": "Luma TAA",
     "amd-noextensions": "None",
     "amd-refusing": "Luma TAA",
+    "amd-failing": "Luma TAA",
     "amd-fsr3": "FSR 3",
     "amd-xess": "XeSS",
     "amd-lumataa": "Luma TAA",
@@ -46,8 +53,9 @@ HELPERS = ("killed", "version", "late", "refuse", "slow", "die", "hang", "hangpr
 # A D3D9 game on DXVK 3 and, with DXVK_OLD set to the folder of a 32 bit d3d9.dll, on 2.x
 DXVK = {"d3d9": os.path.join(os.environ["DXVK"], "x32") if "DXVK" in os.environ else None, "d3d9old": os.environ.get("DXVK_OLD")} if X86 else {}
 DXVK_HELPERS = ("slow", "die", "hang", "hangpresent", "hangfences", "destroy", "noreply")
+MEASURE = [] if X86 else ["nvidia-measurepublishing"]
 if X86:  # The upscalers are the helper's, for D3D11, where FSR 3 needs no dll: the runs about the Vulkan ones are left out
-    RUNS = {name: "FSR 3" if name.endswith("nodll") else provider for name, provider in RUNS.items() if not name.endswith(("olddll", "refusing"))}
+    RUNS = {name: "FSR 3" if name.endswith("nodll") else provider for name, provider in RUNS.items() if not name.endswith(("olddll", "refusing", "failing", "rdna2", "lite"))}
     RUNS |= {f"{gpu}-{helper}": "DLSS" for gpu in ("nvidia", "amd") for helper in HELPERS if (gpu, helper) != ("amd", "killed")}
     RUNS |= {f"{gpu}-{version}": {"nvidia": "DLSS", "amd": "FSR 3"}[gpu] for gpu in ("nvidia", "amd") for version, folder in DXVK.items() if folder}
     RUNS |= {f"{gpu}-{version}{helper}": "DLSS" for gpu in ("nvidia", "amd") for version, folder in DXVK.items() if folder for helper in DXVK_HELPERS}
@@ -58,6 +66,7 @@ BRIDGE_APP = "VulkanSrBridgeTest"
 BRIDGE = os.path.join(Builds.LUMA2, "Binaries", "Development-Release", BRIDGE_APP, "vulkan-1.dll")
 BRIDGE_HELPERS = [os.path.join(Builds.LUMA2, "Binaries", name + "-Release", "Win32", "VulkanSrTest") for name in ("Development", "Publishing")]
 if not X86:
+    RUNS["nvidia-bridgefsr4"] = "FSR 4"  # D3D11's, with the same frames
     RUNS |= {f"{gpu}-bridge{helper}": "FSR 3" if (gpu, helper) == ("amd", "") else "DLSS" for gpu in ("nvidia", "amd") for helper in ("", *HELPERS) if (gpu, helper) != ("amd", "killed")}
 has_bridge = os.path.exists(BRIDGE) and all(map(os.path.exists, BRIDGE_HELPERS))
 
@@ -91,16 +100,16 @@ def do_run(name):
     dlls = os.path.join(folder, "Luma", "Bin")
     if name.endswith("olddll"):
         shutil.copy2(os.path.join(built, "d3dcompiler_47.dll"), os.path.join(dlls, "FidelityFXSR", "amd_fidelityfx_upscaler_vk.dll"))
-    if name.endswith("refusing"):
+    if name.endswith(("refusing", "failing")):
         library = os.path.join(dlls, "FidelityFXSR", "amd_fidelityfx_upscaler_vk.dll")
         os.replace(library, os.path.join(dlls, "FidelityFXSR", "real.dll"))
         shutil.copy2(os.path.join(OUT, "RefusingFsr.dll"), library)
-    return check(folder, *name.split("-"), RUNS[name])
+    return check(folder, *name.split("-"), RUNS.get(name, "None"))
 
 
 known = [*([] if X86 else ["compatibility"]), *RUNS]
 runs = sys.argv[1:] or [name for name in known if has_bridge or "-bridge" not in name]
-if unknown := set(runs) - set(known):
+if unknown := set(runs) - set(known + MEASURE):
     sys.exit(f"{unknown} aren't among {known}")
 if not has_bridge and any("-bridge" in name for name in runs):
     sys.exit("Build Tools\\VulkanSrBridgeTest x64 Development-Release, and Tools\\VulkanSrTest Win32")

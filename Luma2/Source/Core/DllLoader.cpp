@@ -69,6 +69,7 @@ VOID CALLBACK OnDllNotification(ULONG reason, const LdrDllNotificationData* data
       return;
    if (reason == LDR_DLL_NOTIFICATION_REASON_UNLOADED)
    {
+      Hooks::OnModuleUnloaded(data->dll_base, data->size_of_image);
       Hooks::ThirdPartyModules::OnModuleUnloaded(data->dll_base);
       Compatibility::ReShade::AddonEvents::OnModuleUnloaded(data->dll_base);
       Compatibility::ReShade::Vulkan::OnModuleUnloaded(data->dll_base);

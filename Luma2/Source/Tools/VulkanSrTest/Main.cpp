@@ -58,11 +58,12 @@ uint32_t scenes = 0, upscaled = 0, refused = 0;
 uint32_t lost = 0; // The draws before another provider takes over
 VkDevice device = VK_NULL_HANDLE;
 
-// The one the run is for (LUMA_TEST_PROVIDER), Auto without a name
-SR::Provider GetChosenProvider()
+std::optional<SR::Provider> chosen; // The run's
+int32_t fsr4_model = 0;
+
+// Auto without a name
+SR::Provider FindProvider(std::string_view name)
 {
-   char name[32] = {};
-   GetEnvironmentVariableA("LUMA_TEST_PROVIDER", name, DWORD(std::size(name)));
    for (size_t i = 0; i < SR::TYPE_COUNT; i++)
    {
       for (size_t j = 0; j < size_t(SR::Provider::Count); j++)
@@ -72,6 +73,16 @@ SR::Provider GetChosenProvider()
       }
    }
    return SR::Provider::Auto;
+}
+
+// What the run is for: LUMA_TEST_PROVIDER and LUMA_TEST_FSR4_MODEL
+void ReadChosen()
+{
+   char name[32] = {}, model[4] = {};
+   GetEnvironmentVariableA("LUMA_TEST_PROVIDER", name, DWORD(std::size(name)));
+   GetEnvironmentVariableA("LUMA_TEST_FSR4_MODEL", model, DWORD(std::size(model)));
+   chosen = FindProvider(name);
+   fsr4_model = std::atoi(model);
 }
 
 // Of RefusingFsr.cpp, 0 without it
@@ -225,7 +236,7 @@ DrawResult OnTaa(const Game::Vulkan::Call& call)
       TryRefusals(*call.device_data, commands, color, output);
    const bool drew = step != Step::Refusals && SR::Draw(commands, GetOverrides(commands));
    (drew ? upscaled : refused)++;
-   const bool can_refuse = HasVariable("LUMA_TEST_REFUSING") || (step == Step::Mips && !HAS_HELPER && SR::GetActiveType(device) == SR::Type::Fsr3);
+   const bool can_refuse = HasVariable("LUMA_TEST_REFUSING") || (step == Step::Mips && !HAS_HELPER && SR::GetTypeName(SR::GetActiveType(device)).starts_with("FSR"));
    if (!drew && can_draw && can_refuse)
       lost++;
    else
@@ -275,8 +286,14 @@ extern "C" __declspec(dllexport) void LumaSrTestStep(int value, int part)
    // NVIDIA's guide: J and K read the exposure, the others always make their own, and differ a little after a reset
    Settings::Set(SR::Keys::SR_DLSS_PRESET, step >= Step::Cut && step <= Step::NoExposure ? 4 : 0);
    using enum SR::Provider;
-   static const SR::Provider chosen = GetChosenProvider();
-   const std::array switched = {None, Dlss, XeSS, LumaTaa, Fsr4, Fsr3, None, chosen};
+   if (!chosen)
+      ReadChosen();
+   // FSR 4's own run also goes through its models, the last one of which only AMD's cards have
+   const bool switches_models = step == Step::Switch && *chosen == Fsr4;
+   const std::array switched = switches_models ? std::array{None, Dlss, Fsr4, Fsr4, Fsr4, Fsr3, Fsr4, *chosen} : std::array{None, Dlss, XeSS, LumaTaa, Fsr4, Fsr3, None, *chosen};
+   constexpr std::array MODELS = {0, 0, 2, 3, 4, 0, 1};
+   const size_t index = size_t(part) % switched.size();
+   Settings::Set(SR::Keys::SR_FSR4_MODEL, switches_models && index < MODELS.size() ? MODELS[index] : fsr4_model);
    // The app presents RELEASE_FRAMES and more in the parts 0 and 2, and less in 1
    static SR::Type own = SR::Type::None;
    if (step == Step::Release)
@@ -293,12 +310,19 @@ extern "C" __declspec(dllexport) void LumaSrTestStep(int value, int part)
    if (GetEnvironmentVariableA("LUMA_TEST_QUALITY", quality, DWORD(std::size(quality))) != 0)
       Settings::Set(SR::Keys::SR_LUMA_TAA_QUALITY, std::atoi(quality));
    Settings::Set(Settings::Core::ENABLED, step != Step::Off);
-   SR::Provider provider = step == Step::Switch ? switched[size_t(part) % switched.size()] : chosen;
+   SR::Provider provider = step == Step::Switch ? switched[index] : *chosen;
    if (step == Step::None)
       provider = None;
    else if (step == Step::Release && part == 0)
       provider = own == SR::Type::LumaTaa ? None : LumaTaa;
    Settings::Set(SR::Keys::SR_PROVIDER, int32_t(provider));
+}
+
+// Another than the run's, for the next step
+extern "C" __declspec(dllexport) void LumaSrTestChoose(const char* provider, int model)
+{
+   chosen = std::string_view(provider) == "None" ? SR::Provider::None : FindProvider(provider);
+   fsr4_model = model;
 }
 
 // How the frame's samples are moved (the image moves the other way), and its render resolution
@@ -314,7 +338,7 @@ extern "C" __declspec(dllexport) void LumaSrTestQueueFrame(float jitter_x, float
    frames.push_back({.jitter = {-jitter_x, -jitter_y}, .reset = cut, .render_size = {width, height}});
 }
 
-// The one that works now. Another than the run's where Auto went on from it.
+// The one that works now. Another than the user's choice where that refused.
 extern "C" __declspec(dllexport) const char* LumaSrTestProvider()
 {
    return SR::GetTypeName(SR::GetActiveType(device)).data();
@@ -334,18 +358,18 @@ extern "C" __declspec(dllexport) const char* LumaSrTestErrors(const char* provid
    const bool upscales = std::string_view(provider) != "None";
    const bool refuses = step == Step::Refusals || step == Step::Query || (step == Step::Mips && !HAS_HELPER && std::string_view(provider).starts_with("FSR"));
    const bool own = !upscales || step == Step::Off || step == Step::None || refuses;
-   // Auto goes on to the next provider, which takes the mask that FSR can't. One that the user picked isn't switched.
-   const bool moves_on = step == Step::Mips && refuses && SR::GetProvider() == SR::Provider::Auto;
+   // The next provider takes the mask that FSR can't
+   const bool moves_on = step == Step::Mips && refuses;
    Expect(step == Step::Off ? scenes == 0 : scenes > 0 && scenes == upscaled + refused, std::format("{} scenes, {} upscaled, {} not", scenes, upscaled, refused));
    Expect((own && !moves_on) || upscaled > 0, std::format("{} draws upscaled, {} not", upscaled, refused));
    const SR::Type active = SR::GetActiveType(device);
-   Expect(SR::GetTypeName(active) == (moves_on ? "Luma TAA" : (step == Step::None || refuses ? "None" : provider)), std::format("{} is active", SR::GetTypeName(active)));
+   Expect(SR::GetTypeName(active) == (moves_on ? SR::GetTypeName(SR::GetAutoProvider(SR::GetRuntimeInfo().backends)) : (step == Step::None || refuses ? "None" : provider)), std::format("{} is active", SR::GetTypeName(active)));
    Expect(SR::IsActive() == (active != SR::Type::None), "super resolution says that it's active, or that it isn't");
    const std::string refusal = SR::GetRefusal(SR::GetRuntimeInfo());
-   Expect(refusal.empty() != (upscales && (refuses || (HasVariable("LUMA_TEST_REFUSING") && active == SR::Type::LumaTaa))), std::format("the reason \"{}\"", refusal));
+   Expect(refusal.empty() != (upscales && (refuses || (HasVariable("LUMA_TEST_REFUSING") && active != SR::Type::None && active != SR::Type::Fsr3))), std::format("the reason \"{}\"", refusal));
    Expect(step != Step::Mips || !refuses || refusal.contains("the transparency mask is an image with several mips"), std::format("the mips' reason \"{}\"", refusal));
-   // The settings the step asks for are there one draw later
-   Expect(lost <= 2 && GetFsrRefusals() - fsr_refusals <= 2, std::format("{} draws lost, FSR asked for a context {} times", lost, GetFsrRefusals() - fsr_refusals));
+   // As many as are tried in a row
+   Expect(lost <= 3 && GetFsrRefusals() - fsr_refusals <= 3, std::format("{} draws lost, FSR refused {}", lost, GetFsrRefusals() - fsr_refusals));
    Expect(step != Step::Release || HasLumaTaaTextures() == (active == SR::Type::LumaTaa), "Luma TAA's textures long after the switch");
    if (!own)
    {

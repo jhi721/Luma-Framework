@@ -4,16 +4,21 @@
 
 #include <algorithm>
 #include <array>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <string>
 #include <string_view>
 
+#include <vector>
+
 #include <Windows.h>
 #include <TlHelp32.h>
+#include <dxgi1_4.h>
 #include <winternl.h>
 
 #include <DirectXPackedVector.h>
@@ -65,6 +70,12 @@ inline double GetMaxError(std::string_view provider, Step step)
    }
    if (provider == "XeSS")
       return 0.04; // 3.5% and 4.6%
+   if (provider == "FSR 4")
+   {
+      // Up to 2.7% before the step with a dropped command buffer, and in those with another size. The others: 2.9%.
+      const bool is_best = step < Step::Dropped || step == Step::Dynamic || step == Step::Region;
+      return is_best ? 0.0275 : 0.0305;
+   }
    if (provider != "Luma TAA")
       return 0.041; // FSR 3: 3.6% and 4.6%
    return IsLowQuality() ? 0.047 : 0.0365; // Low: 4.2% and 5.2%, the others: 3.3% and 4.0%
@@ -75,6 +86,7 @@ struct Comparison
    double error = 0.; // Mean difference of x / (1 + x), of the reference's mean
    double highlights = 0.; // The mean of the brightest places, of the reference's
    float marker = 0.f; // The largest difference where the marker is
+   float min_alpha = FLT_MAX, max_alpha = -FLT_MAX; // FSR 4 itself writes none
    size_t invalid = 0;
    std::string first_invalid;
 };
@@ -89,6 +101,12 @@ inline Comparison Compare(const Buffer& output, const Buffer& reference, Size si
    {
       for (uint32_t x = 0; x < size.width; x++, found += 4, wanted += 4)
       {
+         if (x >= MARKER_SIZE || y >= MARKER_SIZE)
+         {
+            const float value = XMConvertHalfToFloat(found[3]), alpha = std::isfinite(value) ? value : FLT_MAX;
+            result.min_alpha = std::min(result.min_alpha, alpha);
+            result.max_alpha = std::max(result.max_alpha, alpha);
+         }
          for (size_t channel = 0; channel < 3; channel++)
          {
             const bool in_marker = x < MARKER_SIZE && y < MARKER_SIZE;
@@ -117,6 +135,122 @@ inline Comparison Compare(const Buffer& output, const Buffer& reference, Size si
    result.error /= wanted_sum;
    result.highlights = bright_wanted > 0. ? bright_found / bright_wanted : 0.;
    return result;
+}
+
+// This process's, in MB
+inline double GetVideoMemory()
+{
+   static IDXGIAdapter3* const adapter = [] {
+      VkPhysicalDeviceProperties properties = {};
+      vkGetPhysicalDeviceProperties(physical_device, &properties);
+      const auto create = reinterpret_cast<decltype(&CreateDXGIFactory1)>(GetProcAddress(LoadLibraryW(L"dxgi.dll"), "CreateDXGIFactory1"));
+      IDXGIFactory1* factory = nullptr;
+      IDXGIAdapter3* found = nullptr;
+      IDXGIAdapter* candidate = nullptr;
+      if (FAILED(create(IID_PPV_ARGS(&factory))))
+         Fail("CreateDXGIFactory1", 0);
+      for (UINT i = 0; !found && SUCCEEDED(factory->EnumAdapters(i, &candidate)); i++)
+      {
+         DXGI_ADAPTER_DESC desc = {};
+         candidate->GetDesc(&desc);
+         if (desc.VendorId == properties.vendorID && desc.DeviceId == properties.deviceID)
+            candidate->QueryInterface(IID_PPV_ARGS(&found));
+         candidate->Release();
+      }
+      factory->Release();
+      return found;
+   }();
+   DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+   if (adapter)
+      adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info);
+   return double(info.CurrentUsage) / 1048576.;
+}
+
+// The GPU time, the video memory and the image of each upscaler with the same frames, a line each. Every frame is a submit of its own, and the
+// upscalers take turns, so that what else the PC does is spread over them. The images of the first round go to files, as their halves.
+template <typename DrawFrame>
+void MeasureUpscalers(Size render, Size output, void (*choose)(const char*, int), void (*set_step)(int, int), const char* (*get_provider)(), const Buffer& image, const Buffer& reference, int& frame_index,
+   DrawFrame&& draw_frame)
+{
+   struct Upscaler
+   {
+      const char* provider;
+      int model;
+      const char* name;
+      std::vector<double> times = {}; // Of each round, the median in ms
+      double error = 0., highlights = 0., memory = 0.;
+   };
+
+   constexpr int ROUNDS = 5, WARM = 32, FRAMES = 64;
+   std::array upscalers = {Upscaler{"None", 0, "none"}, Upscaler{"FSR 3", 0, "FSR 3"}, Upscaler{"FSR 4", 2, "FSR 4 INT8"}, Upscaler{"FSR 4", 3, "FSR 4 INT8 RDNA 2"}, Upscaler{"FSR 4", 4, "FSR 4 INT8 Lite"}, Upscaler{"DLSS", 0, "DLSS"}};
+   VkPhysicalDeviceProperties properties = {};
+   vkGetPhysicalDeviceProperties(physical_device, &properties);
+   for (int round = 0; round < ROUNDS; round++)
+   {
+      for (Upscaler& upscaler : upscalers)
+      {
+         double without = 0.;
+         if (round == 0)
+         {
+            choose("None", 0);
+            set_step(int(Step::Upscale), 0);
+            for (int i = 0; i < 3 * RELEASE_FRAMES; i++) // What the one before had is released
+               draw_frame(true, false);
+            Sleep(500); // The system counts what the driver frees later
+            draw_frame(true, false);
+            without = GetVideoMemory();
+         }
+         choose(upscaler.provider, upscaler.model);
+         set_step(int(Step::Upscale), 0);
+         for (int i = 0; i < WARM; i++)
+            draw_frame(true, false);
+         if (round == 0)
+         {
+            Sleep(500);
+            const double with = GetVideoMemory();
+            upscaler.memory = with - without;
+            printf("       %s: %.0f MB without it, %.0f MB with it\n", upscaler.name, without, with);
+         }
+         frame_index = 0; // The scene starts again, with a reset
+         std::vector<double> times;
+         int compared = 0;
+         for (int i = 0; i < FRAMES; i++)
+         {
+            const bool reads = round == 0 && i >= FRAMES / 2 && i % 8 == 7;
+            const double time = double(draw_frame(i % 8 == 0, reads)) * properties.limits.timestampPeriod / 1e6;
+            if (!reads && i >= 8)
+               times.push_back(time);
+            if (!reads)
+               continue;
+            const Comparison result = Compare(image, reference, output, output.width, 1.f, 0.f, false);
+            Report(result.invalid == 0, std::string(upscaler.name) + ", every value is a color", std::to_string(result.invalid) + result.first_invalid);
+            upscaler.error += result.error;
+            upscaler.highlights += result.highlights;
+            compared++;
+         }
+         if (round == 0)
+         {
+            upscaler.error /= compared;
+            upscaler.highlights /= compared;
+            Report(std::string_view(get_provider()) == upscaler.provider, std::string(upscaler.name) + " runs", get_provider());
+            const auto save = [&](const std::string& name, const Buffer& buffer) {
+               std::ofstream(std::format("{} {}x{} from {}x{}.half", name, output.width, output.height, render.width, render.height), std::ios::binary).write(reinterpret_cast<const char*>(buffer.data), std::streamsize(output.width) * output.height * 8);
+            };
+            save(upscaler.name, image);
+            if (&upscaler == upscalers.data())
+               save("reference", reference);
+         }
+         std::ranges::nth_element(times, times.begin() + times.size() / 2);
+         upscaler.times.push_back(times[times.size() / 2]);
+      }
+   }
+   for (Upscaler& upscaler : upscalers)
+   {
+      std::ranges::sort(upscaler.times);
+      printf("measured | %ux%u from %ux%u | %s | %.3f ms (%.3f to %.3f) | %.0f MB | error %.2f%% | highlights %.3f\n", output.width, output.height, render.width, render.height, upscaler.name, upscaler.times[ROUNDS / 2],
+         upscaler.times.front(), upscaler.times.back(), upscaler.memory, upscaler.error * 100., upscaler.highlights);
+   }
+   fflush(stdout);
 }
 
 // Whether all but the marker is FakeUpscaler.cpp's

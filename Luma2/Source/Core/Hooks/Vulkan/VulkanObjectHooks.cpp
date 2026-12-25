@@ -27,6 +27,7 @@
 #include "Trace/Vulkan/VulkanCapture.hpp"
 #include "Trace/Vulkan/VulkanMemoryStats.hpp"
 #include "Trace/Vulkan/VulkanRayTracing.hpp"
+#include "Trace/Vulkan/VulkanDebugDraw.hpp"
 #include "Trace/Vulkan/VulkanReadback.hpp"
 #include "Trace/Vulkan/VulkanTransfers.hpp"
 #endif
@@ -302,6 +303,16 @@ VkResult HandleSubmit(const Context& context, VkResult(VKAPI_PTR* submit)(VkQueu
             live.Add(GetHandle(item));
       }
    }
+   // Only of those that are left to run
+   std::vector<std::shared_ptr<Vk::FirstUse>> first_uses;
+   if (context.followed && context->upscalers)
+   {
+      for (const Submit& info : std::span(submits, count))
+      {
+         for (const Item& item : std::span(info.*list, info.*size))
+            Vk::GetFirstUses(*context.dispatch, GetHandle(item), first_uses);
+      }
+   }
    // After: they know the game's command buffers, whose parts all go with the images it began with
    Vk::Splits::GetHandoff get_handoff;
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
@@ -321,11 +332,19 @@ VkResult HandleSubmit(const Context& context, VkResult(VKAPI_PTR* submit)(VkQueu
 #endif
    if (result == VK_ERROR_DEVICE_LOST)
       Validation::Vulkan::ReportDeviceLost(*context.dispatch, "vkQueueSubmit");
+   for (const std::shared_ptr<Vk::FirstUse>& first_use : first_uses)
+   {
+      if (result == VK_SUCCESS)
+         first_use->state = Vk::FirstUse::State::Submitted;
+   }
    if (result == VK_SUCCESS)
       Readbacks::OnSubmitted(*context.dispatch, queue, readbacks);
 #if DEVELOPMENT
    if (context.followed && result == VK_SUCCESS)
+   {
       Trace::Readback::Vulkan::OnSubmitted(*context.dispatch, queue, command_buffers);
+      Trace::DebugDraw::Vulkan::OnSubmitted(*context.dispatch, queue);
+   }
 #endif
    call.reset(); // It has a lock of its own, which comes before the queue's
    live.Finish(result == VK_SUCCESS);

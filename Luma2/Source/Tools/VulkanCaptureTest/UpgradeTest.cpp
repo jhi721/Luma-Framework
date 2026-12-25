@@ -1547,6 +1547,28 @@ void TestRefusals()
       ExpectColor("the framebuffer once it isn't refused", single, Bright());
       vkDestroyFramebuffer(device, imageless, nullptr);
    }
+   // Neither the pipeline for the upgraded image nor one that draws nothing, when it's made and when it's bound: the game's own is for its format
+   const auto refuse_pipelines = reinterpret_cast<void (*)(int call, int more)>(GetProcAddress(GetModuleHandleW(L"RefuseLayer.dll"), "RefusePipelines"));
+   if (!refuse_pipelines)
+      Fail("RefuseLayer.dll", GetLastError());
+   const VkFramebuffer whole = CreateFramebuffer(begun, {single.view});
+   refuse_pipelines(2, 1000);
+   const VkPipeline lost = CreatePipeline({.pass = begun});
+   Clear(single);
+   const VkCommandBuffer commands = AllocateCommands(pool);
+   Begin(commands);
+   InPass(commands, GetBegin(begun, whole), [&](VkCommandBuffer inside) { Draw(inside, lost); });
+   expect_refused("a command buffer with a refused pipeline", vkEndCommandBuffer(commands));
+   refuse_pipelines(0, 0);
+   Submit(queue, commands, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
+   Check(vkQueueWaitIdle(queue), "vkQueueWaitIdle");
+   ExpectColor("it's submitted", single, GRAY);
+   vkFreeCommandBuffers(device, pool, 1, &commands);
+   InPass(begun, whole, [&](VkCommandBuffer inside) { Draw(inside, lost); });
+   ExpectColor("the pipeline once it isn't refused", single, Bright());
+   vkDestroyPipeline(device, lost, nullptr);
+   vkDestroyFramebuffer(device, whole, nullptr);
+
    vkDestroyPipeline(device, pipeline, nullptr);
    for (const VkRenderPass created : {pass, made, begun})
       vkDestroyRenderPass(device, created, nullptr);
@@ -2321,12 +2343,12 @@ ScalingFrame TestScaling(const ScalingModule& scaling, const Swapchain& swapchai
    Destroy(storage);
 
    // A driver that doesn't make the pipeline as Luma asks: the game gets its own, with its own viewport
-   const auto refuse = reinterpret_cast<void (*)(int call)>(GetProcAddress(GetModuleHandleW(L"RefuseLayer.dll"), "RefusePipelines"));
+   const auto refuse = reinterpret_cast<void (*)(int call, int more)>(GetProcAddress(GetModuleHandleW(L"RefuseLayer.dll"), "RefusePipelines"));
    if (!refuse)
       Fail("RefuseLayer.dll", GetLastError());
-   refuse(1);
+   refuse(1, 0);
    const VkPipeline refused = make({});
-   refuse(0);
+   refuse(0, 0);
    scaling.Open();
    draw([&](VkCommandBuffer inside) {
       draw_dynamic(inside);

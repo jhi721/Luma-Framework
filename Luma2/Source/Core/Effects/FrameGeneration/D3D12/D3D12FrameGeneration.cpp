@@ -223,15 +223,10 @@ DeviceState* FindState(ID3D12CommandQueue* queue)
 
 void PublishInfo(const DeviceState& state)
 {
-   if (!state.session)
-   {
-      RuntimeInfo info = GetBaseRuntimeInfo();
-      info.has_depth = state.pending_inputs.depth != nullptr;
-      info.has_motion_vectors = state.pending_inputs.motion_vectors != nullptr;
-      PublishRuntimeInfo(info);
-      return;
-   }
-   PublishRuntimeInfo(state.session->info);
+   if (state.session)
+      PublishRuntimeInfo(state.session->info);
+   else
+      PublishWithoutProvider(state.pending_inputs.depth != nullptr, state.pending_inputs.motion_vectors != nullptr);
 }
 
 // The display's now: the window can move to another, and the mode can change

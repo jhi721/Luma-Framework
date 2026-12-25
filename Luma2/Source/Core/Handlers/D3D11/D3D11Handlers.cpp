@@ -633,8 +633,8 @@ bool PreOMSetRenderTargets(ID3D11DeviceContext* context, UINT count, ID3D11Rende
    if (Resources::Mirrors::IsNeeded() && Resources::Mirrors::IsSwapping())
    {
       if (views)
-         Resources::Mirrors::D3D11::SwapViews(views, count);
-      Resources::Mirrors::D3D11::SwapView(depth_stencil);
+         Resources::Mirrors::D3D11::SwapViews(context, views, count);
+      Resources::Mirrors::D3D11::SwapView(context, depth_stencil);
    }
    return Game::Registry::Call(GameEvents().on_bind_render_targets, context, count, views, depth_stencil);
 }
@@ -659,8 +659,8 @@ bool PreOMSetRenderTargetsAndUnorderedAccessViews(ID3D11DeviceContext* context, 
       if (count != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
       {
          if (views)
-            Resources::Mirrors::D3D11::SwapViews(views, count);
-         Resources::Mirrors::D3D11::SwapView(depth_stencil);
+            Resources::Mirrors::D3D11::SwapViews(context, views, count);
+         Resources::Mirrors::D3D11::SwapView(context, depth_stencil);
       }
       if (uavs && uav_count != D3D11_KEEP_UNORDERED_ACCESS_VIEWS)
          Resources::Mirrors::D3D11::SwapViews(context, ShaderStage::Pixel, uav_start, uavs, uav_count);

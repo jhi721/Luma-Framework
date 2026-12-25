@@ -2,6 +2,7 @@
 // Luma's mirrors. No Vulkan or D3D call is made, so it needs no GPU lock. Exit code: the failures.
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -22,6 +23,7 @@
 #include "Compatibility/CompatibilityInternal.hpp"
 #include "Compatibility/CompatibilityKeys.hpp"
 #include "Compatibility/CompatibilityModule.hpp"
+#include "Effects/FrameGeneration/D3D12/D3D12Streamline.hpp"
 #include "Effects/SuperResolution/NgxUsers.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanNgxApi.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanNgxSession.hpp"
@@ -312,6 +314,38 @@ void TestNgxShutdown()
       Effects::SR::NgxUsers::d3d11, &Compatibility::HasGameD3D11Ngx, "NGX on D3D11: ");
    test(CALL(ngx, "NVSDK_NGX_D3D12_AllocateParameters", NgxD3DAllocate<12>), Export(ngx, "NVSDK_NGX_D3D12_Shutdown1", &NgxD3DShutdownDevice<12, ID3D12Device>), reinterpret_cast<ID3D12Device*>(&ngx_handle),
       Effects::SR::NgxUsers::d3d12, &Compatibility::HasGameD3D12Ngx, "NGX on D3D12: ");
+}
+
+// ---- Luma's DLSS-G on D3D12, whose Streamline is a user of NGX that never ends ----
+
+sl::Result SlLumaSetDevice(void*)
+{
+   return sl::Result::eOk;
+}
+
+// The last function of ID3D12Device, the only one that is called
+LUID* STDMETHODCALLTYPE GetAdapterLuid(ID3D12Device*, LUID* luid)
+{
+   *luid = {};
+   return luid;
+}
+
+void TestNgxOfDlssG()
+{
+   namespace Streamline = Effects::FG::D3D12::Streamline;
+   std::array<void*, 44> functions = {};
+   functions.back() = reinterpret_cast<void*>(&GetAdapterLuid);
+   void** object = functions.data();
+   auto* const device = reinterpret_cast<ID3D12Device*>(&object);
+   const auto allocate = CALL(ngx, "NVSDK_NGX_D3D12_AllocateParameters", NgxD3DAllocate<12>);
+   const auto shutdown = Export(ngx, "NVSDK_NGX_D3D12_Shutdown1", &NgxD3DShutdownDevice<12, ID3D12Device>);
+   NVSDK_NGX_Parameter* params = nullptr;
+   uint32_t remaining = 0;
+   ngx_shutdowns = 0;
+   Check(Streamline::Start(device) && Streamline::Start(device) && Effects::SR::NgxUsers::d3d12.count == 1, "NGX: DLSS-G is one user of it on D3D12");
+   allocate(&params);
+   shutdown(device, &remaining);
+   Check(ngx_shutdowns == 0 && remaining == 1, "NGX: the game's shutdown leaves it to DLSS-G");
 }
 
 // ---- XeSS ----
@@ -652,6 +686,26 @@ std::vector<std::shared_ptr<Vulkan::DeviceDispatch>> Vulkan::GetDevices()
 }
 } // namespace Hooks
 
+namespace Effects::FG::Streamline {
+bool Initialize(sl::RenderAPI)
+{
+   return true;
+}
+
+sl::Result GetAdapterSupport(const sl::AdapterInfo&)
+{
+   return sl::Result::eOk;
+}
+
+void IgnoreModules() {}
+
+const Api& GetApi()
+{
+   static const Api api = {.set_device = &SlLumaSetDevice};
+   return api;
+}
+} // namespace Effects::FG::Streamline
+
 VkFormat Resources::Upgrade::Vulkan::GetRealFormat(const DeviceDispatch&, VkImage image)
 {
    return image == UPGRADED ? REAL_FORMAT : VK_FORMAT_UNDEFINED;
@@ -748,6 +802,7 @@ int main()
    Compatibility::OnModuleLoaded(L"sl.interposer.dll", &streamline);
    TestNgx();
    TestNgxShutdown();
+   TestNgxOfDlssG();
    TestNgxSession(false);
    TestXess();
    TestFfx();

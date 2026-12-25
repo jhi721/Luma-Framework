@@ -49,6 +49,7 @@ struct Image
    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
    // Luma's, kept alive. Null for the game's.
    std::shared_ptr<const Allocator::Vulkan::Image> object;
+   bool opaque = false; // Shaders read its alpha as 1
 };
 
 // Luma's own texture for an entry. Its holder keeps it alive. What the game's command buffers use of it stays until they're done.

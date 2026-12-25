@@ -80,6 +80,7 @@ struct ConvertingCopyOptions
    DXGI_FORMAT resolve_format = DXGI_FORMAT_UNKNOWN;
    bool while_off = false;
    Math::uint2 target_size = {};
+   bool copy_source = false; // It may be bound for writing: read through a copy
 };
 
 // Converts and/or scales a 2D texture subresource (or partial region) through a shader blit.
@@ -158,7 +159,7 @@ bool ConvertingCopySubresourceRegion(ID3D11DeviceContext* context, ID3D11Resourc
          read = cropped_proxy.Get();
       }
    }
-   else if (!full_src_box || !(source_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE))
+   else if (!full_src_box || options.copy_source || !(source_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE))
    {
       read_proxy = AcquireProxy(device.Get(), source_desc, D3D11_BIND_SHADER_RESOURCE, copy_w, copy_h);
       if (!read_proxy)
@@ -228,11 +229,6 @@ bool ConvertingCopySubresourceRegion(ID3D11DeviceContext* context, ID3D11Resourc
    return true;
 }
 
-bool ConvertingCopy(ID3D11DeviceContext* context, ID3D11Resource* destination, ID3D11Resource* source)
-{
-   return ConvertingCopySubresourceRegion(context, destination, 0, 0, 0, 0, source, 0, nullptr);
-}
-
 DXGI_FORMAT GetFormat(ID3D11Resource* resource)
 {
    D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
@@ -289,6 +285,22 @@ uint32_t GetSubresourceCount(ID3D11Resource* resource)
    return std::max(info->levels, 1u) * std::max(layers, 1u);
 }
 
+// Each mip and layer both have: an upgraded texture can have more mips than the game's
+bool ConvertingCopy(ID3D11DeviceContext* context, ID3D11Resource* destination, ID3D11Resource* source, const ConvertingCopyOptions& options = {})
+{
+   bool converted = true;
+   const uint32_t destination_levels = GetLevels(destination);
+   const uint32_t source_levels = GetLevels(source);
+   const uint32_t levels = std::min(destination_levels, source_levels);
+   const uint32_t layers = GetSubresourceCount(source) / source_levels;
+   for (uint32_t layer = 0; layer < layers; layer++)
+   {
+      for (uint32_t level = 0; level < levels; level++)
+         converted &= ConvertingCopySubresourceRegion(context, destination, level + layer * destination_levels, 0, 0, 0, source, level + layer * source_levels, nullptr, options);
+   }
+   return converted;
+}
+
 // A copy between an in-place texture and one whose format it can't be copied to natively, or of another size (the runtime would drop it)
 bool IsInPlaceMismatch(ID3D11Resource* destination, ID3D11Resource* source)
 {
@@ -304,9 +316,11 @@ bool IsInPlaceMismatch(ID3D11Resource* destination, ID3D11Resource* source)
    return resized && (!SameDimensions2D(destination, source) || GetSubresourceCount(destination) != GetSubresourceCount(source));
 }
 
-UINT RemapInPlaceSubresource(const InPlaceState* state, UINT subresource)
+// The game's, in a texture upgraded in place or in a mirror
+template <typename State>
+UINT RemapSubresource(const State* state, UINT subresource)
 {
-   if (!state || !state->resized || state->info.levels == state->original_info.levels)
+   if (!state || state->info.levels == state->original_info.levels)
       return subresource;
    const uint32_t game_levels = std::max(state->original_info.levels, 1u);
    return (subresource % game_levels) + (subresource / game_levels) * std::max(state->info.levels, 1u);
@@ -327,20 +341,46 @@ bool RedirectInPlaceCopy(ID3D11DeviceContext* context, ID3D11Resource* destinati
 {
    if (!IsInPlaceMismatch(destination, source))
       return false;
-   bool converted = true;
-   // The game's CopyResource has the same mips and layers on both: an in-place texture with more mips copies the game's
-   const uint32_t destination_levels = GetLevels(destination);
-   const uint32_t source_levels = GetLevels(source);
-   const uint32_t levels = std::min(destination_levels, source_levels);
-   const uint32_t layers = GetSubresourceCount(source) / source_levels;
-   for (uint32_t layer = 0; layer < layers; layer++)
-   {
-      for (uint32_t level = 0; level < levels; level++)
-         converted &= ConvertingCopySubresourceRegion(context, destination, level + layer * destination_levels, 0, 0, 0, source, level + layer * source_levels, nullptr,
-            {.while_off = true});
-   }
+   [[maybe_unused]] const bool converted = ConvertingCopy(context, destination, source, {.while_off = true});
    ASSERT_ONCE_MSG(converted, "A copy between a texture upgraded in place and one of another format couldn't be converted: it was skipped");
    return true;
+}
+
+// One side of a region copy: a mip of the game's texture, and what it's in
+struct RegionSide
+{
+   Math::uint2 game_size;
+   Math::uint2 size;
+   Math::float2 scale = {1.f, 1.f};
+};
+
+RegionSide GetRegionSide(const Upgrade::TextureInfo& game, const Upgrade::TextureInfo& real, Math::float2 scale, UINT game_subresource)
+{
+   const uint32_t level = game_subresource % std::max(game.levels, 1u);
+   return {{Upgrade::GetMipSize(game.width, level), Upgrade::GetMipSize(game.height, level)}, {Upgrade::GetMipSize(real.width, level), Upgrade::GetMipSize(real.height, level)}, scale};
+}
+
+// The game's region in the textures it's copied between
+struct ScaledRegion
+{
+   UINT x = 0;
+   UINT y = 0;
+   std::optional<D3D11_BOX> box;
+   Math::uint2 target_size;
+};
+
+ScaledRegion ScaleRegion(const RegionSide& destination, const RegionSide& source, UINT x, UINT y, const D3D11_BOX* box)
+{
+   ScaledRegion region;
+   if (box)
+      region.box = ClampBoxToMip(Scaling::RescaleBox({box->left, box->top, box->front, box->right, box->bottom, box->back}, source.scale), source.size.x, source.size.y);
+   region.x = std::min(UINT(std::lround(double(x) * double(destination.scale.x))), destination.size.x - 1u);
+   region.y = std::min(UINT(std::lround(double(y) * double(destination.scale.y))), destination.size.y - 1u);
+   const uint32_t width = box ? box->right - box->left : source.game_size.x;
+   const uint32_t height = box ? box->bottom - box->top : source.game_size.y;
+   region.target_size = {std::clamp(uint32_t(std::lround(double(width) * double(destination.scale.x))), 1u, destination.size.x - region.x),
+      std::clamp(uint32_t(std::lround(double(height) * double(destination.scale.y))), 1u, destination.size.y - region.y)};
+   return region;
 }
 
 bool RedirectInPlaceCopyRegion(ID3D11DeviceContext* context, ID3D11Resource* destination, UINT destination_subresource, UINT x, UINT y, UINT z, ID3D11Resource* source,
@@ -358,40 +398,20 @@ bool RedirectInPlaceCopyRegion(ID3D11DeviceContext* context, ID3D11Resource* des
    const bool rescaled = source_scale != Math::float2{1.f, 1.f} || destination_scale != Math::float2{1.f, 1.f};
    if (compatible && !rescaled)
       return false;
-   const UINT mapped_dst_subresource = RemapInPlaceSubresource(destination_state, destination_subresource);
-   const UINT mapped_src_subresource = RemapInPlaceSubresource(source_state, source_subresource);
-   const Upgrade::TextureInfo game_source = source_state ? source_state->original_info : Internal::DescribeResource(source).value_or(Upgrade::TextureInfo{});
-   const Upgrade::TextureInfo real_source = source_state ? source_state->info : game_source;
-   const Upgrade::TextureInfo real_destination = destination_state ? destination_state->info : Internal::DescribeResource(destination).value_or(Upgrade::TextureInfo{});
-   const uint32_t source_level = source_subresource % std::max(game_source.levels, 1u);
-   const uint32_t dst_game_levels = destination_state ? std::max(destination_state->original_info.levels, 1u) : std::max(real_destination.levels, 1u);
-   const uint32_t destination_level = destination_subresource % dst_game_levels;
-   const uint32_t src_mip_w = Upgrade::GetMipSize(real_source.width, source_level);
-   const uint32_t src_mip_h = Upgrade::GetMipSize(real_source.height, source_level);
-   const uint32_t dst_mip_w = Upgrade::GetMipSize(real_destination.width, destination_level);
-   const uint32_t dst_mip_h = Upgrade::GetMipSize(real_destination.height, destination_level);
-   std::optional<D3D11_BOX> source_box;
-   if (box)
-   {
-      const Scaling::Box scaled = Scaling::RescaleBox({box->left, box->top, box->front, box->right, box->bottom, box->back}, source_scale);
-      source_box = ClampBoxToMip(scaled, src_mip_w, src_mip_h);
-   }
-   const UINT destination_x = std::min(UINT(std::lround(double(x) * double(destination_scale.x))), dst_mip_w > 0 ? dst_mip_w - 1u : 0u);
-   const UINT destination_y = std::min(UINT(std::lround(double(y) * double(destination_scale.y))), dst_mip_h > 0 ? dst_mip_h - 1u : 0u);
+   const UINT mapped_dst_subresource = RemapSubresource(destination_state, destination_subresource);
+   const UINT mapped_src_subresource = RemapSubresource(source_state, source_subresource);
+   const Upgrade::TextureInfo real_source = Internal::DescribeResource(source).value_or(Upgrade::TextureInfo{});
+   const Upgrade::TextureInfo real_destination = Internal::DescribeResource(destination).value_or(Upgrade::TextureInfo{});
+   const ScaledRegion region = ScaleRegion(GetRegionSide(destination_state ? destination_state->original_info : real_destination, real_destination, destination_scale, destination_subresource),
+      GetRegionSide(source_state ? source_state->original_info : real_source, real_source, source_scale, source_subresource), x, y, box);
+   const D3D11_BOX* source_box = region.box ? &*region.box : nullptr;
    if (compatible && source_scale == destination_scale)
    {
-      context->CopySubresourceRegion(destination, mapped_dst_subresource, destination_x, destination_y, z, source, mapped_src_subresource,
-         source_box ? &*source_box : nullptr);
+      context->CopySubresourceRegion(destination, mapped_dst_subresource, region.x, region.y, z, source, mapped_src_subresource, source_box);
       return true;
    }
-   const uint32_t game_w = box ? box->right - box->left : Upgrade::GetMipSize(game_source.width, source_level);
-   const uint32_t game_h = box ? box->bottom - box->top : Upgrade::GetMipSize(game_source.height, source_level);
-   const uint32_t max_target_w = dst_mip_w > destination_x ? dst_mip_w - destination_x : 1u;
-   const uint32_t max_target_h = dst_mip_h > destination_y ? dst_mip_h - destination_y : 1u;
-   const Math::uint2 target_size = {std::clamp(uint32_t(std::lround(double(game_w) * double(destination_scale.x))), 1u, max_target_w),
-      std::clamp(uint32_t(std::lround(double(game_h) * double(destination_scale.y))), 1u, max_target_h)};
-   [[maybe_unused]] const bool converted = ConvertingCopySubresourceRegion(context, destination, mapped_dst_subresource, destination_x, destination_y, z, source,
-      mapped_src_subresource, source_box ? &*source_box : nullptr, {.while_off = true, .target_size = target_size});
+   [[maybe_unused]] const bool converted = ConvertingCopySubresourceRegion(context, destination, mapped_dst_subresource, region.x, region.y, z, source,
+      mapped_src_subresource, source_box, {.while_off = true, .target_size = region.target_size});
    ASSERT_ONCE_MSG(converted, "A region copy between a texture upgraded in place and one of another format couldn't be converted: it was skipped");
    return true;
 }
@@ -406,8 +426,8 @@ bool RedirectInPlaceResolve(ID3D11DeviceContext* context, ID3D11Resource* destin
    const InPlaceState* destination_state = FindInPlace(destination);
    if (!source_state && !destination_state)
       return false;
-   const UINT mapped_dst_subresource = RemapInPlaceSubresource(destination_state, destination_subresource);
-   const UINT mapped_src_subresource = RemapInPlaceSubresource(source_state, source_subresource);
+   const UINT mapped_dst_subresource = RemapSubresource(destination_state, destination_subresource);
+   const UINT mapped_src_subresource = RemapSubresource(source_state, source_subresource);
    const DXGI_FORMAT destination_format = GetFormat(destination);
    const DXGI_FORMAT source_format = GetFormat(source);
    const DXGI_FORMAT game_source_format = source_state ? source_state->original_info.format : source_format;
@@ -438,27 +458,14 @@ struct MappedMirrors
    std::vector<MappedMirrorEntry> entries;
 };
 
-void WriteToMirror(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT subresource, const D3D11_BOX* box, const void* data, UINT row_pitch, UINT depth_pitch)
-{
-   const ResourceMirrorState* state = FindMirrorState<OwnedResource>(resource);
-   if (!state || !data)
-      return;
-   const std::optional<Converted> converted = ConvertUpload(state->original_info, state->info.format, subresource, box, data, row_pitch, depth_pitch);
-   if (!converted)
-   {
-      ASSERT_ONCE_MSG(false, "CPU data written to a mirrored texture can't be converted to its mirror's format: the mirror is stale");
-      return;
-   }
-   context->UpdateSubresource(state->mirror.Get(), subresource, box, converted->bytes.data(), converted->row_pitch, converted->depth_pitch);
-}
-
-// CPU data of the game's size: into a texture of its size, scaled into the resized one
-bool WriteResizedInPlace(ID3D11DeviceContext* context, ID3D11Resource* resource, const InPlaceState& state, UINT subresource, const D3D11_BOX* box, const void* data,
+// CPU data of the game's size: into a texture of its size, scaled into the resized one (`state` of a texture upgraded in place or of a mirror)
+template <typename State>
+bool WriteResized(ID3D11DeviceContext* context, ID3D11Resource* resource, const State& state, Math::float2 scale, UINT subresource, const D3D11_BOX* box, const void* data,
    UINT row_pitch, UINT depth_pitch)
 {
-   const uint32_t level = subresource % std::max(state.original_info.levels, 1u);
-   const uint32_t game_w = box ? box->right - box->left : Upgrade::GetMipSize(state.original_info.width, level);
-   const uint32_t game_h = box ? box->bottom - box->top : Upgrade::GetMipSize(state.original_info.height, level);
+   const RegionSide destination = GetRegionSide(state.original_info, state.info, scale, subresource);
+   const uint32_t game_w = box ? box->right - box->left : destination.game_size.x;
+   const uint32_t game_h = box ? box->bottom - box->top : destination.game_size.y;
    std::optional<Converted> converted;
    if (state.info.format != state.original_info.format)
    {
@@ -482,17 +489,31 @@ bool WriteResizedInPlace(ID3D11DeviceContext* context, ID3D11Resource* resource,
    if (!upload)
       return false;
    context->UpdateSubresource(upload.Get(), 0, nullptr, upload_data.pSysMem, upload_data.SysMemPitch, upload_data.SysMemSlicePitch);
-   const Math::float2 scale = GetInPlaceScale(&state);
-   const uint32_t dst_mip_w = Upgrade::GetMipSize(state.info.width, level);
-   const uint32_t dst_mip_h = Upgrade::GetMipSize(state.info.height, level);
-   const UINT x = box ? std::min(UINT(std::lround(double(box->left) * double(scale.x))), dst_mip_w > 0 ? dst_mip_w - 1u : 0u) : 0;
-   const UINT y = box ? std::min(UINT(std::lround(double(box->top) * double(scale.y))), dst_mip_h > 0 ? dst_mip_h - 1u : 0u) : 0;
-   const uint32_t max_target_w = dst_mip_w > x ? dst_mip_w - x : 1u;
-   const uint32_t max_target_h = dst_mip_h > y ? dst_mip_h - y : 1u;
-   const Math::uint2 target_size = {std::clamp(uint32_t(std::lround(double(game_w) * double(scale.x))), 1u, max_target_w),
-      std::clamp(uint32_t(std::lround(double(game_h) * double(scale.y))), 1u, max_target_h)};
-   return ConvertingCopySubresourceRegion(context, resource, RemapInPlaceSubresource(&state, subresource), x, y, 0, upload.Get(), 0, nullptr,
-      {.while_off = true, .target_size = target_size});
+   const Math::uint2 upload_size = {game_w, game_h};
+   const ScaledRegion region = ScaleRegion(destination, {upload_size, upload_size}, box ? box->left : 0, box ? box->top : 0, nullptr);
+   return ConvertingCopySubresourceRegion(context, resource, RemapSubresource(&state, subresource), region.x, region.y, 0, upload.Get(), 0, nullptr,
+      {.while_off = true, .target_size = region.target_size});
+}
+
+void WriteToMirror(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT subresource, const D3D11_BOX* box, const void* data, UINT row_pitch, UINT depth_pitch)
+{
+   const ResourceMirrorState* state = FindMirrorState<OwnedResource>(resource);
+   if (!state || !data)
+      return;
+   if (state->is_scaled)
+   {
+      // The game's data ends before the mirror's size does
+      [[maybe_unused]] const bool written = WriteResized(context, state->mirror.Get(), *state, GetMirrorScale(state), subresource, box, data, row_pitch, depth_pitch);
+      ASSERT_ONCE_MSG(written, "CPU data written to a texture with a scaled mirror couldn't be scaled into it: the mirror is stale");
+      return;
+   }
+   const std::optional<Converted> converted = ConvertUpload(state->original_info, state->info.format, subresource, box, data, row_pitch, depth_pitch);
+   if (!converted)
+   {
+      ASSERT_ONCE_MSG(false, "CPU data written to a mirrored texture can't be converted to its mirror's format: the mirror is stale");
+      return;
+   }
+   context->UpdateSubresource(state->mirror.Get(), subresource, box, converted->bytes.data(), converted->row_pitch, converted->depth_pitch);
 }
 
 bool WriteInPlace(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT subresource, const D3D11_BOX* box, const void* data, UINT row_pitch, UINT depth_pitch)
@@ -503,7 +524,7 @@ bool WriteInPlace(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT s
    if (state->resized)
    {
       // The game's call would write its texels at the wrong size
-      [[maybe_unused]] const bool written = WriteResizedInPlace(context, resource, *state, subresource, box, data, row_pitch, depth_pitch);
+      [[maybe_unused]] const bool written = WriteResized(context, resource, *state, GetInPlaceScale(state), subresource, box, data, row_pitch, depth_pitch);
       ASSERT_ONCE_MSG(written, "CPU data written to a resized texture upgraded in place couldn't be scaled into it: the write was skipped");
       return true;
    }
@@ -517,7 +538,40 @@ bool WriteInPlace(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT s
    context->UpdateSubresource(resource, subresource, box, converted->bytes.data(), converted->row_pitch, converted->depth_pitch);
    return true;
 }
+
+// A copy into a part of a texture that gets another mirror for it: the rest is what the texture had
+void PropagateDirectChain(ID3D11DeviceContext* context, ID3D11Resource* destination, ID3D11Resource* source, bool partial)
+{
+   const ComPtr<ID3D11Resource> previous = partial ? GetEffectiveResource(destination) : nullptr;
+   Internal::TryPropagateDirectChain(context, destination, source);
+   if (!previous)
+      return;
+   if (ID3D11Resource* mirror = FindMirror(destination); mirror && mirror != previous.Get())
+      Internal::LoadMirror(context, mirror, previous.Get());
+}
+
+bool IsPartialCopy(ID3D11Resource* destination, UINT x, UINT y, UINT z, ID3D11Resource* source, UINT source_subresource, const D3D11_BOX* box)
+{
+   const std::optional<Upgrade::TextureInfo> to = Internal::DescribeResource(destination), from = Internal::DescribeResource(source);
+   if (!to || !from || x != 0 || y != 0 || z != 0 || to->levels != 1 || to->depth_or_layers != 1)
+      return true;
+   const uint32_t level = source_subresource % std::max(from->levels, 1u);
+   const Math::uint2 size = box ? Math::uint2{box->right - box->left, box->bottom - box->top}
+                                : Math::uint2{Upgrade::GetMipSize(from->width, level), Upgrade::GetMipSize(from->height, level)};
+   return size != Math::uint2{to->width, to->height};
+}
 } // namespace
+
+void Internal::LoadMirror(ID3D11DeviceContext* context, ID3D11Resource* mirror, ID3D11Resource* source)
+{
+   const std::optional<Upgrade::TextureInfo> to = DescribeResource(mirror), from = DescribeResource(source);
+   if (!to || !from || to->depth_stencil || from->depth_stencil || IsInteger(to->format) || IsInteger(from->format))
+      return;
+   if (AreCopyCompatible(to->format, from->format) && to->width == from->width && to->height == from->height && to->samples == from->samples && to->levels == from->levels)
+      context->CopyResource(mirror, source);
+   else
+      ConvertingCopy(context, mirror, source, {.while_off = true, .copy_source = from->unordered_access});
+}
 
 void PrepareCopyTargets(ID3D11DeviceContext* context, ID3D11Resource*& destination, ID3D11Resource*& source)
 {
@@ -553,37 +607,31 @@ bool RedirectCopyRegion(ID3D11DeviceContext* context, ID3D11Resource* destinatio
 {
    if (!IsSwapping())
       return RedirectInPlaceCopyRegion(context, destination, destination_subresource, x, y, z, source, source_subresource, box);
-   Internal::TryPropagateDirectChain(context, destination, source);
+   PropagateDirectChain(context, destination, source, IsPartialCopy(destination, x, y, z, source, source_subresource, box));
    const CopyPlan<ID3D11Resource> plan = PlanCopy(destination, source, &FindMirror, &GetFormat);
    if (plan.action == CopyAction::Original)
       return RedirectInPlaceCopyRegion(context, destination, destination_subresource, x, y, z, source, source_subresource, box);
-   const bool same_size = SameDimensions2D(plan.destination, plan.source);
-   if (plan.action == CopyAction::DirectMirrorCopy && same_size)
+   const ResourceMirrorState* source_mirror = FindMirrorState<OwnedResource>(source);
+   const ResourceMirrorState* destination_mirror = FindMirrorState<OwnedResource>(destination);
+   const Math::float2 source_scale = GetMirrorScale(source_mirror);
+   const Math::float2 destination_scale = GetMirrorScale(destination_mirror);
+   ScaledRegion region;
+   const D3D11_BOX* use_box = box;
+   if ((source_mirror && source_mirror->is_scaled) || (destination_mirror && destination_mirror->is_scaled))
    {
-      D3D11_BOX scaled_box = {};
-      const D3D11_BOX* use_box = box;
-      const ResourceMirrorState* src_mirror = FindMirrorState<OwnedResource>(source);
-      const ResourceMirrorState* dst_mirror = FindMirrorState<OwnedResource>(destination);
-      if (src_mirror && src_mirror->is_scaled && box)
-      {
-         const Math::float2 scale = {
-            float(src_mirror->info.width) / float(std::max(src_mirror->original_info.width, 1u)),
-            float(src_mirror->info.height) / float(std::max(src_mirror->original_info.height, 1u)),
-         };
-         const Scaling::Box rescaled = Scaling::RescaleBox({box->left, box->top, box->front, box->right, box->bottom, box->back}, scale);
-         scaled_box = {rescaled.left, rescaled.top, rescaled.front, rescaled.right, rescaled.bottom, rescaled.back};
-         use_box = &scaled_box;
+      const auto describe = [](ID3D11Resource* resource) { return Internal::DescribeResource(resource).value_or(Upgrade::TextureInfo{}); };
+      region = ScaleRegion(GetRegionSide(describe(destination), describe(plan.destination), destination_scale, destination_subresource),
+         GetRegionSide(describe(source), describe(plan.source), source_scale, source_subresource), x, y, box);
+      x = region.x;
+      y = region.y;
+      use_box = region.box ? &*region.box : nullptr;
+      if (box)
          Scaling::CountCopyBoxRescale();
-      }
-      if (dst_mirror && dst_mirror->is_scaled && (x != 0 || y != 0))
-      {
-         const Math::float2 scale = {
-            float(dst_mirror->info.width) / float(std::max(dst_mirror->original_info.width, 1u)),
-            float(dst_mirror->info.height) / float(std::max(dst_mirror->original_info.height, 1u)),
-         };
-         x = UINT(std::lround(double(x) * double(scale.x)));
-         y = UINT(std::lround(double(y) * double(scale.y)));
-      }
+   }
+   destination_subresource = RemapSubresource(destination_mirror, destination_subresource);
+   source_subresource = RemapSubresource(source_mirror, source_subresource);
+   if (plan.action == CopyAction::DirectMirrorCopy && source_scale == destination_scale)
+   {
       ComPtr<ID3D11DeviceContext1> context1;
       if (copy_flags && SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&context1))))
          context1->CopySubresourceRegion1(plan.destination, destination_subresource, x, y, z, plan.source, source_subresource, use_box, copy_flags);
@@ -591,7 +639,7 @@ bool RedirectCopyRegion(ID3D11DeviceContext* context, ID3D11Resource* destinatio
          context->CopySubresourceRegion(plan.destination, destination_subresource, x, y, z, plan.source, source_subresource, use_box);
       return true;
    }
-   if (ConvertingCopySubresourceRegion(context, plan.destination, destination_subresource, x, y, z, plan.source, source_subresource, box))
+   if (ConvertingCopySubresourceRegion(context, plan.destination, destination_subresource, x, y, z, plan.source, source_subresource, use_box, {.target_size = region.target_size}))
       return true;
    ASSERT_ONCE_MSG(false, "A region copy between a mirror and a texture of another format couldn't be converted: the game's textures are copied, the mirror is stale");
    return false;
@@ -602,7 +650,7 @@ bool RedirectResolve(ID3D11DeviceContext* context, ID3D11Resource* destination, 
 {
    if (!IsSwapping())
       return RedirectInPlaceResolve(context, destination, destination_subresource, source, source_subresource, format);
-   Internal::TryPropagateDirectChain(context, destination, source);
+   PropagateDirectChain(context, destination, source, GetSubresourceCount(destination) > 1);
    const CopyPlan<ID3D11Resource> plan = PlanCopy(destination, source, &FindMirror, &GetFormat);
    if (plan.action == CopyAction::Original)
       return RedirectInPlaceResolve(context, destination, destination_subresource, source, source_subresource, format);
@@ -610,8 +658,8 @@ bool RedirectResolve(ID3D11DeviceContext* context, ID3D11Resource* destination, 
    const DXGI_FORMAT source_format = GetFormat(plan.source);
    // ResolveSubresource requires source and destination to share the same typeless format family (stricter than CopyResource,
    // which allows cross-family copies of equal-bit-size formats). When a mirror crosses families, resolve into a temporary
-   // single-sample texture of the source's family and blit-convert into the destination.
-   if (GetTypeless(destination_format) != GetTypeless(source_format) || destination_format == DXGI_FORMAT_UNKNOWN)
+   // single-sample texture of the source's family and blit-convert into the destination. The same for a scaled mirror: both need one size.
+   if (GetTypeless(destination_format) != GetTypeless(source_format) || destination_format == DXGI_FORMAT_UNKNOWN || !SameDimensions2D(plan.destination, plan.source))
    {
       const DXGI_FORMAT resolve_format = GetResolveFormat(format, GetFormat(source), source_format);
       if (ConvertingCopySubresourceRegion(context, plan.destination, destination_subresource, 0, 0, 0, plan.source, source_subresource, nullptr,

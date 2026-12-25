@@ -718,7 +718,7 @@ int main(int argc, char** argv)
    luma = LoadLibraryA(argv[3]);
    if (!luma)
       Fail("the module's vulkan-1.dll", GetLastError());
-   // What the last present did, and the setting (off or the provider of the start), with or without the module's images
+   // What the last present did, and the toggle (off, or as at the start), with or without the module's images
    const auto get_state = reinterpret_cast<const char* (*)()>(GetProcAddress(luma, "LumaFrameGenerationState"));
    const auto set = reinterpret_cast<void (*)(bool, bool)>(GetProcAddress(luma, "LumaFrameGenerationSet"));
    const auto upscales = reinterpret_cast<bool (*)()>(GetProcAddress(luma, "LumaFrameGenerationUpscales"));

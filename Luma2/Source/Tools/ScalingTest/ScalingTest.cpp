@@ -4,10 +4,15 @@
 // window or GPU is needed. "Run.cmd" builds it for x64 and Win32 and runs it. The exit code is the failure count.
 
 #include <array>
+#include <cmath>
 #include <cstdio>
+#include <chrono>
 #include <cstdlib>
+#include <functional>
 #include <optional>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <d3d11_4.h>
@@ -27,6 +32,7 @@
 #include "Log/Log.hpp"
 #include "Notifications/NotificationsModule.hpp"
 #include "Resources/D3D11/D3D11Mirrors.hpp"
+#include "Resources/D3D11/D3D11MirrorsInternal.hpp"
 #include "Resources/D3D11/D3D11ResourceAllocator.hpp"
 #include "Resources/D3D12/D3D12Descriptors.hpp"
 #include "Resources/D3D12/D3D12HeapTail.hpp"
@@ -63,6 +69,7 @@ namespace {
 constexpr uint2 RENDER = {64, 32};
 constexpr uint2 OUTPUT = {128, 64};
 constexpr uint32_t SEED = 0x5EED, OTHER = 0x07E4;
+constexpr uint2 CUSTOM = {24, 24};
 // The rules' format, one they don't have, and one a chain can't upgrade
 constexpr DXGI_FORMAT RULE = DXGI_FORMAT_R8G8B8A8_UNORM, PLAIN = DXGI_FORMAT_R10G10B10A2_UNORM, NARROW = DXGI_FORMAT_R8G8_UNORM;
 constexpr DXGI_FORMAT UPGRADED = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -73,6 +80,8 @@ Shaders::Database::Shader shader; // The bound pixel shader
 Shaders::Variants::D3D11::BoundShaders bound_shaders;
 Shaders::Database::D3D12::Pipeline pipeline;
 int failures = 0;
+std::function<void()> on_blit; // In the next D3D11 one
+std::vector<std::array<ID3D12Resource*, 2>> d3d12_blits; // Destination and source of each
 
 #define CHECK(condition) Check(bool(condition), #condition, __LINE__)
 
@@ -90,6 +99,12 @@ void CheckResult(HRESULT result, const char* what)
       return;
    std::printf("%s failed (0x%08lX)\n", what, result);
    std::exit(1);
+}
+
+// `custom`: the size CUSTOM textures get
+void SetRules(uint2 custom)
+{
+   Resources::Upgrade::SetRules({.formats = {RULE}, .size_filters = Resources::Upgrade::SizeFilters::RenderResolution, .custom_dimensions = {{.filter = {CUSTOM.x, CUSTOM.y}, .format = RULE, .size = {custom.x, custom.y}}}});
 }
 
 struct Target
@@ -226,11 +241,24 @@ std::optional<Descriptors::D3D12::Descriptor> Descriptors::D3D12::Read(D3D12_CPU
 std::optional<HeapTail::D3D12::RingRange> HeapTail::D3D12::AllocateRing(ID3D12GraphicsCommandList*, ID3D12DescriptorHeap*, uint32_t) { return std::nullopt; }
 
 namespace Allocator {
-D3D11::Transient::~Transient() {}
+D3D11::Transient::~Transient()
+{
+   if (resource)
+      resource->Release();
+}
 
-D3D11::Transient& D3D11::Transient::operator=(Transient&&) noexcept { return *this; }
+D3D11::Transient& D3D11::Transient::operator=(Transient&& other) noexcept
+{
+   std::swap(resource, other.resource);
+   return *this;
+}
 
-D3D11::Transient D3D11::AcquireTransient(ID3D11Device*, const D3D11_TEXTURE2D_DESC&) { return {}; }
+D3D11::Transient D3D11::AcquireTransient(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& desc)
+{
+   Transient texture;
+   CheckResult(device->CreateTexture2D(&desc, nullptr, &texture.resource), "CreateTexture2D");
+   return texture;
+}
 
 D3D12::Transient D3D12::AcquireTransient(ID3D12GraphicsCommandList*, const D3D12_RESOURCE_DESC&, D3D12_RESOURCE_STATES) { return {}; }
 
@@ -241,13 +269,63 @@ void D3D12::Transient::Transition(ID3D12GraphicsCommandList*, D3D12_RESOURCE_STA
 } // namespace Resources
 
 namespace Draw {
-bool D3D11::Copy(ID3D11DeviceContext*, ID3D11ShaderResourceView*, ID3D11RenderTargetView*, CopyOptions) { return false; }
+// The nearest texel of all of the view, into all of the target
+bool D3D11::Copy(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11RenderTargetView* target, CopyOptions)
+{
+   constexpr std::string_view SOURCE = "Texture2D t : register(t0); float4 VS(uint i : SV_VertexID, out float2 uv : UV) : SV_Position { uv = float2(i == 1 ? 2 : 0, i == 2 ? 2 : 0); return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); }"
+                                       "float4 PS(float4 p : SV_Position, float2 uv : UV) : SV_Target { float2 s; t.GetDimensions(s.x, s.y); return t.Load(int3(uv * s, 0)); }";
+   static ComPtr<ID3DBlob> vs, ps;
+   if (!vs)
+   {
+      CheckResult(D3DCompile(SOURCE.data(), SOURCE.size(), nullptr, nullptr, nullptr, "VS", "vs_5_0", 0, 0, &vs, nullptr), "VS");
+      CheckResult(D3DCompile(SOURCE.data(), SOURCE.size(), nullptr, nullptr, nullptr, "PS", "ps_5_0", 0, 0, &ps, nullptr), "PS");
+   }
+   ComPtr<ID3D11Device> device;
+   ComPtr<ID3D11Device1> device1;
+   ComPtr<ID3D11DeviceContext1> context1;
+   ComPtr<ID3DDeviceContextState> own, game;
+   ComPtr<ID3D11VertexShader> vertex_shader;
+   ComPtr<ID3D11PixelShader> pixel_shader;
+   ComPtr<ID3D11Resource> resource;
+   ComPtr<ID3D11Texture2D> texture;
+   context->GetDevice(&device);
+   CheckResult(device.As(&device1), "ID3D11Device1");
+   CheckResult(context->QueryInterface(IID_PPV_ARGS(&context1)), "ID3D11DeviceContext1");
+   const D3D_FEATURE_LEVEL level = device->GetFeatureLevel();
+   CheckResult(device1->CreateDeviceContextState(0, &level, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device1), nullptr, &own), "CreateDeviceContextState");
+   CheckResult(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex_shader), "CreateVertexShader");
+   CheckResult(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel_shader), "CreatePixelShader");
+   target->GetResource(&resource);
+   CheckResult(resource.As(&texture), "ID3D11Texture2D");
+   D3D11_TEXTURE2D_DESC desc;
+   D3D11_RENDER_TARGET_VIEW_DESC view_desc;
+   texture->GetDesc(&desc);
+   target->GetDesc(&view_desc);
+   const UINT mip = view_desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY ? view_desc.Texture2DArray.MipSlice : view_desc.Texture2D.MipSlice;
+   const D3D11_VIEWPORT viewport = {0.f, 0.f, float(std::max(desc.Width >> mip, 1u)), float(std::max(desc.Height >> mip, 1u)), 0.f, 1.f};
+   context1->SwapDeviceContextState(own.Get(), &game);
+   context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   context->VSSetShader(vertex_shader.Get(), nullptr, 0);
+   context->PSSetShader(pixel_shader.Get(), nullptr, 0);
+   context->PSSetShaderResources(0, 1, &source);
+   context->RSSetViewports(1, &viewport);
+   context->OMSetRenderTargets(1, &target, nullptr);
+   context->Draw(3, 0);
+   context1->SwapDeviceContextState(game.Get(), nullptr);
+   if (on_blit)
+      std::exchange(on_blit, {})();
+   return true;
+}
 
-bool D3D11::Scale(ID3D11DeviceContext*, ID3D11ShaderResourceView*, ID3D11RenderTargetView*, CopyOptions) { return false; }
+bool D3D11::Scale(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11RenderTargetView* target, CopyOptions options) { return Copy(context, source, target, options); }
 
-bool D3D12::Copy(ID3D12GraphicsCommandList*, ID3D12Resource*, ID3D12Resource*, const CopyOptions&) { return false; }
+bool D3D12::Copy(ID3D12GraphicsCommandList*, ID3D12Resource* destination, ID3D12Resource* source, const CopyOptions&)
+{
+   d3d12_blits.push_back({destination, source});
+   return true;
+}
 
-bool D3D12::Scale(ID3D12GraphicsCommandList*, ID3D12Resource*, ID3D12Resource*, const CopyOptions&) { return false; }
+bool D3D12::Scale(ID3D12GraphicsCommandList* list, ID3D12Resource* destination, ID3D12Resource* source, const CopyOptions& options) { return Copy(list, destination, source, options); }
 
 void D3D12::RecordViewports(ID3D12GraphicsCommandList*, UINT, const D3D12_VIEWPORT*) {}
 
@@ -290,14 +368,26 @@ struct D3D11Game
       Scaling::DestroyDeviceState(device.Get());
    }
 
-   // `slices`: with more than one, a texture that is never scaled
-   Texture Create(DXGI_FORMAT format, UINT slices = 1, bool back_buffer = false)
+   ComPtr<ID3D11Texture2D> CreateTexture(const D3D11_TEXTURE2D_DESC1& desc, bool back_buffer = false)
    {
-      const D3D11_TEXTURE2D_DESC1 desc = {.Width = RENDER.x, .Height = RENDER.y, .MipLevels = 1, .ArraySize = slices, .Format = format, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_RENDER_TARGET};
-      const D3D11_TEXTURE2D_DESC desc0 = {desc.Width, desc.Height, desc.MipLevels, desc.ArraySize, desc.Format, desc.SampleDesc, desc.Usage, desc.BindFlags};
+      const D3D11_TEXTURE2D_DESC desc0 = {desc.Width, desc.Height, desc.MipLevels, desc.ArraySize, desc.Format, desc.SampleDesc, desc.Usage, desc.BindFlags, desc.CPUAccessFlags, desc.MiscFlags};
       ComPtr<ID3D11Texture2D> texture;
       CheckResult(device->CreateTexture2D(&desc0, nullptr, &texture), "CreateTexture2D");
       Mirrors::D3D11::UpgradeTexture(device.Get(), desc, nullptr, texture.Get(), back_buffer);
+      return texture;
+   }
+
+   static ComPtr<ID3D11Resource> GetResource(const Texture& target)
+   {
+      ComPtr<ID3D11Resource> resource;
+      target->GetResource(&resource);
+      return resource;
+   }
+
+   // `slices`: with more than one, a texture that is never scaled
+   Texture Create(DXGI_FORMAT format, UINT slices = 1, bool back_buffer = false, uint2 size = RENDER)
+   {
+      const ComPtr<ID3D11Texture2D> texture = CreateTexture({.Width = size.x, .Height = size.y, .MipLevels = 1, .ArraySize = slices, .Format = format, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_RENDER_TARGET}, back_buffer);
       D3D11_RENDER_TARGET_VIEW_DESC1 view_desc = {.Format = format, .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D}, game_desc;
       if (slices > 1)
       {
@@ -337,7 +427,7 @@ struct D3D11Game
       std::array<ID3D11RenderTargetView*, 8> views = {};
       for (size_t i = 0; i < targets.size(); i++)
          views[i] = targets[i].Get();
-      Mirrors::D3D11::SwapViews(views.data(), UINT(targets.size()));
+      Mirrors::D3D11::SwapViews(context.Get(), views.data(), UINT(targets.size()));
       context->OMSetRenderTargets(UINT(targets.size()), views.data(), nullptr);
       const D3D11_VIEWPORT viewport = {0.f, 0.f, float(RENDER.x), float(RENDER.y), 0.f, 1.f};
       context->RSSetViewports(1, &viewport);
@@ -360,6 +450,45 @@ struct D3D11Game
       return drawn;
    }
 
+   // UpdateSubresource of a RGBA8 texture, each texel `red` of its position in it
+   template <typename Red>
+   void Upload(const ComPtr<ID3D11Resource>& resource, const D3D11_BOX& box, Red red, UINT subresource = 0)
+   {
+      const UINT width = box.right - box.left, height = box.bottom - box.top;
+      std::vector<uint32_t> texels(size_t(width) * height);
+      for (UINT i = 0; i < texels.size(); i++)
+         texels[i] = uint32_t(red(box.left + i % width, box.top + i / width));
+      if (!Mirrors::D3D11::WriteSubresource(context.Get(), resource.Get(), subresource, &box, texels.data(), width * 4, 0))
+         context->UpdateSubresource(resource.Get(), subresource, &box, texels.data(), width * 4, 0);
+   }
+
+   void CopyRegion(const ComPtr<ID3D11Resource>& destination, UINT x, UINT y, const ComPtr<ID3D11Resource>& source, const D3D11_BOX* box = nullptr)
+   {
+      if (!Mirrors::D3D11::RedirectCopyRegion(context.Get(), destination.Get(), 0, x, y, 0, source.Get(), 0, box, 0))
+         context->CopySubresourceRegion(destination.Get(), 0, x, y, 0, source.Get(), 0, box);
+   }
+
+   // Red (0 to 255) of what Luma has the texture's texel in
+   int Read(const ComPtr<ID3D11Resource>& game_resource, UINT x, UINT y, UINT subresource = 0)
+   {
+      ID3D11Resource* resource = Mirrors::GetEffectiveResource(game_resource.Get());
+      ComPtr<ID3D11Texture2D> texture, copy;
+      CheckResult(resource->QueryInterface(IID_PPV_ARGS(&texture)), "ID3D11Texture2D");
+      D3D11_TEXTURE2D_DESC desc;
+      texture->GetDesc(&desc);
+      const D3D11_BOX box = {x, y, 0, x + 1, y + 1, 1};
+      desc = {1, 1, 1, 1, desc.Format, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ};
+      CheckResult(device->CreateTexture2D(&desc, nullptr, &copy), "CreateTexture2D");
+      context->CopySubresourceRegion(copy.Get(), 0, 0, 0, 0, resource, subresource, &box);
+      D3D11_MAPPED_SUBRESOURCE mapped;
+      CheckResult(context->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map");
+      const uint16_t half = *static_cast<const uint16_t*>(mapped.pData);
+      context->Unmap(copy.Get(), 0);
+      if (desc.Format != UPGRADED)
+         return half & 0xFF;
+      return half ? int(std::lround(std::ldexp(1.0 + (half & 0x3FF) / 1024.0, (half >> 10) - 15) * 255.0)) : 0;
+   }
+
    // The last pixel was drawn
    bool IsCovered(ID3D11RenderTargetView* view)
    {
@@ -378,6 +507,17 @@ struct D3D11Game
       const bool covered = *static_cast<const uint8_t*>(mapped.pData) != 0 || static_cast<const uint8_t*>(mapped.pData)[1] != 0;
       context->Unmap(copy.Get(), 0);
       return covered;
+   }
+
+   // As a draw of a deferred context asks for one, until the present
+   void Queue(const Texture& target)
+   {
+      const ComPtr<ID3D11Resource> resource = GetResource(target);
+      const Resources::Upgrade::TextureInfo info = *Mirrors::D3D11::Internal::DescribeResource(resource.Get());
+      Resources::Upgrade::TextureInfo scaled = info;
+      scaled.width = output.x;
+      scaled.height = output.y;
+      Mirrors::D3D11::Internal::QueueDeferredChainMirror(device.Get(), resource.Get(), info, scaled, {Resources::Chains::OriginKind::Seed, SEED});
    }
 
    // The mirrors its draw needs are there at once
@@ -501,6 +641,22 @@ struct D3D12Game
       return drawn;
    }
 
+   // The texture with a copy of its view, in another descriptor
+   Texture CopyView(const Texture& texture)
+   {
+      Texture copy = {texture.resource, heap->GetCPUDescriptorHandleForHeapStart()};
+      copy.view.ptr += SIZE_T(views++) * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+      CopyView(copy.view, texture.view);
+      return copy;
+   }
+
+   void CopyView(D3D12_CPU_DESCRIPTOR_HANDLE destination, D3D12_CPU_DESCRIPTOR_HANDLE source)
+   {
+      Mirrors::D3D12::TrackCopiedDescriptors(device.Get(), destination, source, 1, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, true, true);
+   }
+
+   void Queue(const Texture& target) { Draw(SEED, {target}); }
+
    // The mirrors its draw asked for are made at the present
    std::vector<Target> DrawScaled(const std::vector<Texture>& targets)
    {
@@ -587,6 +743,298 @@ void TestMultipleTargets()
    CHECK(game.Draw(OTHER, {scene, velocity}) == (std::vector<Target>{{OUTPUT, UPGRADED}, {OUTPUT, NARROW}}));
 }
 
+// What the game writes to a texture lands in the same place of its scaled mirror
+void TestD3D11Copies()
+{
+   D3D11Game game;
+   const auto scene = game.Create(RULE), other = game.Create(RULE), layers = game.Create(RULE, 2);
+   const auto scene_texture = game.GetResource(scene), other_texture = game.GetResource(other), layers_texture = game.GetResource(layers);
+   Scaling::Begin(game.device.Get());
+   CHECK(game.DrawScaled({scene})[0].size == OUTPUT && game.DrawScaled({other})[0].size == OUTPUT);
+   CHECK(game.GetMirror(layers) == Target{});
+
+   // CPU data: all of it, then a part
+   const auto texel = [](UINT x, UINT y) { return x * 2 + y; };
+   game.Upload(scene_texture, {0, 0, 0, RENDER.x, RENDER.y, 1}, texel);
+   CHECK(game.Read(scene_texture, 0, 0) == 0 && game.Read(scene_texture, 81, 21) == int(texel(40, 10)) && game.Read(scene_texture, 127, 63) == int(texel(63, 31)));
+   game.Upload(scene_texture, {32, 16, 0, 64, 32, 1}, [](UINT, UINT) { return 255; });
+   CHECK(game.Read(scene_texture, 64, 32) == 255 && game.Read(scene_texture, 127, 63) == 255 && game.Read(scene_texture, 63, 31) == int(texel(31, 15)));
+
+   // Regions, between two scales and in one
+   const D3D11_BOX box = {8, 4, 0, 24, 12, 1};
+   game.CopyRegion(layers_texture, 32, 16, scene_texture, &box);
+   CHECK(game.Read(layers_texture, 32, 16) == int(texel(8, 4)) && game.Read(layers_texture, 47, 23) == int(texel(23, 11)));
+   game.CopyRegion(other_texture, 0, 0, layers_texture);
+   CHECK(game.Read(other_texture, 64, 32) == int(texel(8, 4)) && game.Read(other_texture, 95, 47) == int(texel(23, 11)));
+   game.CopyRegion(other_texture, 0, 16, scene_texture, &box);
+   CHECK(game.Read(other_texture, 0, 32) == int(texel(8, 4)) && game.Read(other_texture, 31, 47) == int(texel(23, 11)));
+
+   // A texture that isn't scaled, as large as the mirror
+   const auto large = game.CreateTexture({.Width = OUTPUT.x, .Height = OUTPUT.y, .MipLevels = 1, .ArraySize = 2, .Format = RULE, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_SHADER_RESOURCE});
+   game.Upload(large, {0, 0, 0, OUTPUT.x, OUTPUT.y, 1}, texel);
+   const D3D11_BOX corner = {0, 0, 0, RENDER.x, RENDER.y, 1};
+   game.CopyRegion(scene_texture, 0, 0, large, &corner);
+   CHECK(game.Read(scene_texture, 127, 63) == int(texel(63, 31)));
+
+   // A resolve of samples that aren't scaled
+   const auto samples = game.CreateTexture({.Width = RENDER.x, .Height = RENDER.y, .MipLevels = 1, .ArraySize = 1, .Format = RULE, .SampleDesc = {4, 0}, .BindFlags = D3D11_BIND_RENDER_TARGET});
+   ComPtr<ID3D11RenderTargetView> samples_view;
+   ID3D11Resource* effective = Mirrors::GetEffectiveResource(samples.Get());
+   CheckResult(game.device->CreateRenderTargetView(effective, nullptr, &samples_view), "CreateRenderTargetView");
+   constexpr FLOAT WHITE[4] = {1.f, 1.f, 1.f, 1.f};
+   game.context->ClearRenderTargetView(samples_view.Get(), WHITE);
+   // Through Luma's blit: Direct3D resolves only between equal sizes, though WARP does others too
+   bool converted = false;
+   on_blit = [&] { converted = true; };
+   CHECK(effective != samples.Get() && Mirrors::D3D11::RedirectResolve(game.context.Get(), scene_texture.Get(), 0, samples.Get(), 0, RULE) && converted);
+   on_blit = {};
+   CHECK(game.Read(scene_texture, 0, 0) == 255 && game.Read(scene_texture, 127, 63) == 255);
+
+   // Each mip of a copy that is converted
+   const auto mips = game.CreateTexture({.Width = RENDER.x, .Height = RENDER.y, .MipLevels = 2, .ArraySize = 1, .Format = RULE, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_RENDER_TARGET});
+   const auto plain = game.CreateTexture({.Width = RENDER.x, .Height = RENDER.y, .MipLevels = 2, .ArraySize = 1, .Format = RULE, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_STAGING, .CPUAccessFlags = D3D11_CPU_ACCESS_READ});
+   CHECK(Mirrors::FindMirror(mips.Get()) && !Mirrors::FindMirror(plain.Get()));
+   game.Upload(mips, {0, 0, 0, RENDER.x / 2, RENDER.y / 2, 1}, texel, 1);
+   CHECK(Mirrors::D3D11::RedirectCopy(game.context.Get(), plain.Get(), mips.Get()));
+   CHECK(game.Read(plain, 20, 10, 1) == int(texel(20, 10)));
+}
+
+void TestD3D12Copies()
+{
+   D3D12Game game;
+   const auto scene = game.Create(RULE), other = game.Create(RULE), layers = game.Create(RULE, 2);
+   Scaling::Begin(game.device.Get());
+   CHECK(game.DrawScaled({scene})[0].size == OUTPUT && game.DrawScaled({other})[0].size == OUTPUT);
+   ID3D12Resource* const scene_mirror = Mirrors::FindMirror(scene.resource.Get());
+   const auto large = game.Create(PLAIN, 2, false, OUTPUT);
+
+   struct Copied
+   {
+      bool converted = false;
+      ID3D12Resource* destination = nullptr;
+      ID3D12Resource* source = nullptr;
+      Mirrors::D3D12::CopyRegion region;
+   };
+
+   const auto copy = [&](ID3D12Resource* destination, ID3D12Resource* source, const Mirrors::D3D12::CopyRegion& region) {
+      d3d12_blits.clear();
+      Copied copied = {.destination = destination, .source = source, .region = region};
+      copied.converted = Mirrors::D3D12::Copy(game.list.Get(), copied.destination, copied.source, copied.region, true);
+      return copied;
+   };
+
+   // Two scaled ones: the region in both
+   const D3D12_BOX part = {8, 4, 0, 24, 12, 1}, whole = {0, 0, 0, RENDER.x, RENDER.y, 1};
+   Copied copied = copy(other.resource.Get(), scene.resource.Get(), {.convertible = true, .offset = {32, 16, 0}, .box = &part});
+   CHECK(!copied.converted && copied.source == scene_mirror && copied.region.offset == (std::array<UINT, 3>{64, 32, 0}));
+   CHECK(copied.region.box->left == 16 && copied.region.box->top == 8 && copied.region.box->right == 48 && copied.region.box->bottom == 24);
+
+   // From a scaled one to one that isn't: all of it is scaled, also when the game names all of it
+   for (const D3D12_BOX* box : {static_cast<const D3D12_BOX*>(nullptr), &whole})
+   {
+      copied = copy(layers.resource.Get(), scene.resource.Get(), {.convertible = true, .box = box});
+      CHECK(copied.converted && d3d12_blits == (std::vector<std::array<ID3D12Resource*, 2>>{{layers.resource.Get(), scene_mirror}}));
+   }
+
+   // A part can't be: the game's textures, with the game's region
+   copied = copy(layers.resource.Get(), scene.resource.Get(), {.convertible = true, .offset = {32, 16, 0}, .box = &part});
+   CHECK(!copied.converted && d3d12_blits.empty() && copied.source == scene.resource.Get() && copied.region.box == &part && copied.region.offset[0] == 32);
+
+   // A texture that isn't scaled, as large as the mirror: the game's copy is a quarter of it
+   copied = copy(large.resource.Get(), scene.resource.Get(), {.convertible = true});
+   CHECK(!copied.converted && d3d12_blits.empty() && copied.destination == large.resource.Get() && copied.source == scene.resource.Get());
+}
+
+void TestD3D12CopiedViews()
+{
+   D3D12Game game;
+   const auto scene = game.Create(RULE), other = game.Create(RULE), plain = game.Create(PLAIN);
+   const auto copy = game.CopyView(scene), overwritten = game.CopyView(scene), plain_copy = game.CopyView(plain);
+   game.CopyView(overwritten.view, other.view);
+
+   // A copy follows its texture to each mirror it gets
+   Scaling::Begin(game.device.Get());
+   CHECK(game.DrawScaled({scene})[0].size == OUTPUT && game.DrawScaled({plain})[0].size == OUTPUT);
+   const auto is_bound_to = [](const D3D12Game::Texture& view, const D3D12Game::Texture& texture) {
+      const D3D12_CPU_DESCRIPTOR_HANDLE mirror = Mirrors::D3D12::FindMirrorHandle(view.view), wanted = Mirrors::D3D12::FindMirrorHandle(texture.view);
+      return mirror.ptr && wanted.ptr && Mirrors::D3D12::GetDescriptorResource(view.view) == texture.resource.Get();
+   };
+   CHECK(is_bound_to(copy, scene) && is_bound_to(plain_copy, plain) && is_bound_to(overwritten, other));
+   CHECK(game.Draw(OTHER, {copy})[0].size == OUTPUT && game.Draw(OTHER, {plain_copy})[0].size == OUTPUT);
+   Mirrors::InvalidateScaledMirrors(game.device.Get());
+   CHECK(is_bound_to(copy, scene) && is_bound_to(overwritten, other) && !Mirrors::D3D12::FindMirrorHandle(plain_copy.view).ptr);
+}
+
+void TestRects()
+{
+   // Off, as some games set it
+   const Scaling::Rect off = Scaling::RescaleRect({INT32_MIN, INT32_MIN, INT32_MAX, INT32_MAX}, {2.f, 1.5f});
+   CHECK(off.left == INT32_MIN && off.top == INT32_MIN && off.right == INT32_MAX && off.bottom == INT32_MAX);
+   const Scaling::Rect part = Scaling::RescaleRect({-3, 5, 64, 32}, {2.f, 1.5f});
+   CHECK(part.left == -6 && part.top == 8 && part.right == 128 && part.bottom == 48);
+}
+
+template <typename Game>
+void TestCustomDimensions()
+{
+   // What the rules size doesn't come and go with the scaling
+   Game game;
+   const auto texture = game.Create(RULE, 1, false, CUSTOM);
+   CHECK(game.GetMirror(texture) == (Target{{48, 48}, RULE}));
+   for (const bool restore_rules : {false, true})
+   {
+      Scaling::Begin(game.device.Get());
+      Mirrors::InvalidateScaledMirrors(game.device.Get(), restore_rules);
+      CHECK(game.GetMirror(texture) == (Target{{48, 48}, RULE}));
+   }
+   SetRules({36, 36});
+   Mirrors::InvalidateScaledMirrors(game.device.Get());
+   CHECK(game.GetMirror(texture) == (Target{{36, 36}, RULE}));
+   SetRules({48, 48});
+}
+
+// A mirror that comes or goes in the middle of a texture's life takes its image along
+void TestD3D11Contents()
+{
+   D3D11Game game;
+   const auto texel = [](UINT x, UINT y) { return x * 2 + y; };
+   const D3D11_BOX all = {0, 0, 0, RENDER.x, RENDER.y, 1};
+   const auto upload = [&](const D3D11Game::Texture& target) { game.Upload(game.GetResource(target), all, texel); };
+   const auto keeps = [&](const D3D11Game::Texture& target) {
+      const UINT scale = Mirrors::FindMirrorSummary(game.GetResource(target).Get())->mirror_info.width / RENDER.x;
+      return game.Read(game.GetResource(target), 63 * scale, 31 * scale) == int(texel(63, 31)) && game.Read(game.GetResource(target), 8 * scale, 4 * scale) == int(texel(8, 4));
+   };
+
+   // Dropped, then made again at a bind, from what the game's texture got in between
+   const auto scene = game.Create(RULE), other = game.Create(RULE);
+   Scaling::Begin(game.device.Get());
+   game.DrawScaled({scene});
+   game.DrawScaled({other});
+   Scaling::End(game.device.Get());
+   Mirrors::InvalidateScaledMirrors(game.device.Get(), false);
+   upload(scene);
+   ID3D11RenderTargetView* view = scene.Get();
+   Mirrors::D3D11::SwapViews(game.context.Get(), &view, 1);
+   CHECK(view != scene.Get() && keeps(scene));
+
+   // Two threads bind it at once: neither has the game's
+   upload(other);
+   ComPtr<ID3D11DeviceContext> deferred;
+   CheckResult(game.device->CreateDeferredContext(0, &deferred), "CreateDeferredContext");
+   ID3D11RenderTargetView *first = other.Get(), *second = other.Get();
+   std::thread thread;
+   on_blit = [&] {
+      thread = std::thread([&] { Mirrors::D3D11::SwapViews(deferred.Get(), &second, 1); });
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+   };
+   Mirrors::D3D11::SwapViews(game.context.Get(), &first, 1);
+   if (thread.joinable())
+      thread.join();
+   on_blit = {};
+   CHECK(first != other.Get() && second == first && keeps(other));
+
+   // A rule's mirror made again with the scaling's end: the scaled one had the image
+   Scaling::Begin(game.device.Get());
+   game.DrawScaled({scene});
+   upload(scene);
+   Mirrors::InvalidateScaledMirrors(game.device.Get());
+   CHECK(game.GetMirror(scene).size == RENDER && keeps(scene));
+
+   // A copy into a part of a texture that gets a scaled mirror for it
+   const auto target = game.Create(RULE), plain = game.Create(PLAIN);
+   Scaling::Begin(game.device.Get());
+   game.DrawScaled({scene});
+   upload(target);
+   const D3D11_BOX box = {0, 0, 0, 4, 4, 1};
+   game.CopyRegion(game.GetResource(target), 16, 8, game.GetResource(scene), &box);
+   CHECK(game.GetMirror(target).size == OUTPUT && keeps(target));
+
+   // A blended draw over it: the image is still there under it. Not one that covers all of it.
+   for (const bool blended : {true, false})
+   {
+      const auto drawn = game.Create(RULE);
+      upload(drawn);
+      const Resources::Upgrade::TextureInfo info = *Mirrors::D3D11::Internal::DescribeResource(game.GetResource(drawn).Get());
+      Resources::Upgrade::TextureInfo scaled = info;
+      scaled.format = UPGRADED;
+      scaled.width = OUTPUT.x;
+      scaled.height = OUTPUT.y;
+      ComPtr<ID3D11BlendState> blend;
+      D3D11_BLEND_DESC desc = {};
+      desc.RenderTarget[0] = {blended, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
+      CheckResult(game.device->CreateBlendState(&desc, &blend), "CreateBlendState");
+      ID3D11RenderTargetView* bound = drawn.Get();
+      Mirrors::D3D11::SwapViews(game.context.Get(), &bound, 1);
+      game.context->OMSetRenderTargets(1, &bound, nullptr);
+      game.context->OMSetBlendState(blend.Get(), nullptr, 0xFFFFFFFF);
+      const D3D11_VIEWPORT viewport = {0.f, 0.f, float(RENDER.x), float(RENDER.y), 0.f, 1.f};
+      game.context->RSSetViewports(1, &viewport);
+      bool loaded = false;
+      on_blit = [&] { loaded = true; };
+      CHECK(Mirrors::D3D11::Internal::MaterializeChainMirror(game.device.Get(), game.GetResource(drawn).Get(), info, scaled, {Resources::Chains::OriginKind::IndirectChain, OTHER}));
+      on_blit = {};
+      CHECK(loaded == blended && (!blended || keeps(drawn)));
+      game.context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+   }
+}
+
+void TestD3D11NewTextures()
+{
+   // A new texture doesn't get the mirror another had, with its image
+   D3D11Game game;
+   const auto scene = game.Create(RULE);
+   game.Upload(game.GetResource(scene), {0, 0, 0, RENDER.x, RENDER.y, 1}, [](UINT, UINT) { return 255; });
+   Scaling::Begin(game.device.Get());
+   game.DrawScaled({scene}); // Its own mirror is free now
+   for (int i = 0; i < 3; i++)
+      game.Present();
+   const auto created = game.Create(RULE);
+   CHECK(Scaling::GetStats(game.device.Get()).pool_size > 0 && game.Read(game.GetResource(created), 63, 31) == 0);
+}
+
+void TestReleasedTargets()
+{
+   // The game releases what it bound: the mirror and its view stay in the context, without what they were made for
+   D3D11Game game;
+   auto scene = game.Create(RULE);
+   const auto kept = game.Create(RULE);
+   Scaling::Begin(game.device.Get());
+   game.DrawScaled({kept});
+   game.DrawScaled({scene});
+   ComPtr<ID3D11RenderTargetView> bound;
+   game.context->OMGetRenderTargets(1, &bound, nullptr);
+   const ComPtr<ID3D11Resource> mirror = game.GetResource(bound);
+   CHECK(Mirrors::D3D11::FindOriginalView(bound.Get()) == scene.Get() && Mirrors::FindOriginal(mirror.Get()) == game.GetResource(scene).Get());
+   scene.Reset();
+   game.context->Flush(); // Destroyed now
+   CHECK(!Mirrors::D3D11::FindOriginalView(bound.Get()) && !Mirrors::FindOriginal(mirror.Get()));
+
+   // One that was only replaced still names it
+   const ComPtr<ID3D11Resource> kept_texture = game.GetResource(kept);
+   const ComPtr<ID3D11Resource> replaced = Mirrors::FindMirror(kept_texture.Get());
+   Mirrors::InvalidateScaledMirrors(game.device.Get());
+   CHECK(Mirrors::FindMirror(kept_texture.Get()) != replaced.Get() && Mirrors::FindOriginal(replaced.Get()) == kept_texture.Get());
+}
+
+template <typename Game>
+void TestResolutionChange()
+{
+   // A mirror asked for in the frame before the change isn't made in the old size
+   Game game;
+   const auto texture = game.Create(PLAIN);
+   game.Present();
+   Scaling::Begin(game.device.Get());
+   game.Queue(texture);
+   output = {256, 128};
+   game.Present();
+   CHECK(game.GetMirror(texture) == Target{});
+   Scaling::Begin(game.device.Get());
+   game.Queue(texture);
+   game.Present();
+   CHECK(game.GetMirror(texture).size == output);
+   output = OUTPUT;
+}
+
 template <typename Game>
 void Run(const char* api)
 {
@@ -594,6 +1042,8 @@ void Run(const char* api)
    TestRuleMirrors<Game>();
    TestBackBuffer<Game>();
    TestMultipleTargets<Game>();
+   TestCustomDimensions<Game>();
+   TestResolutionChange<Game>();
 }
 
 // ---- Vulkan: what the images made like one a seed drew to get, with the rules D3D12's mirrors have ----
@@ -722,13 +1172,21 @@ void TestVulkanSizes()
 
 int main()
 {
+   std::setvbuf(stdout, nullptr, _IONBF, 0); // A crash leaves what failed before it
    bound_shaders.shaders[size_t(ShaderStage::Pixel)] = &shader;
    pipeline.shaders[size_t(ShaderStage::Pixel)] = &shader;
-   Resources::Upgrade::SetRules({.formats = {RULE}, .size_filters = Resources::Upgrade::SizeFilters::RenderResolution});
+   SetRules({48, 48});
    Resources::Chains::SetOptions({.mode = Resources::Chains::Mode::DirectAndIndirect, .seeds = {{SEED, {.rtv_slots = {0}, .scale = true}}}});
    Scaling::SetOptions({.mode = Scaling::Mode::ResourcesAndViewports});
+   TestRects();
    Run<D3D11Game>("D3D11");
+   TestD3D11Copies();
+   TestReleasedTargets();
+   TestD3D11Contents();
+   TestD3D11NewTextures();
    Run<D3D12Game>("D3D12");
+   TestD3D12Copies();
+   TestD3D12CopiedViews();
    TestVulkanSizes();
    std::printf("%d failed\n", failures);
    return failures;

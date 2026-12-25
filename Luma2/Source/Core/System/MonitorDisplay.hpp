@@ -38,6 +38,8 @@ struct Info
 Info Query(HWND window, IDXGIOutput* output = nullptr);
 // Only the active HDR output should use HDR10+ Gaming. Pass nullptr at swapchain teardown.
 void UpdateHdr10PlusGaming(const Info* display, bool hdr);
+// What the last call of it asked for, also without a monitor that has it
+bool WantsHdr10PlusGaming();
 // Any display's configuration changed since the query (Windows' HDR switch, a mode, a monitor): DXGI's own sign (a factory that isn't current). Cheap enough for every present.
 bool HasChanged(const Info& queried);
 // Turns Windows HDR on or off for the display the window is on. True if it now is as asked.

@@ -336,12 +336,29 @@ void Remember(uint64_t handle, std::shared_ptr<Slot> slot)
    Internal::entry_count += added;
 }
 
+void EraseUnmirroredViewLocked(std::map<uint64_t, TrackedUnmirroredView>::iterator it)
+{
+   if (auto res_it = unmirrored_by_resource.find(it->second.resource); res_it != unmirrored_by_resource.end())
+      std::erase(res_it->second, it->first);
+   unmirrored_by_handle.erase(it);
+}
+
+void ForgetUnmirroredView(uint64_t handle)
+{
+   if (!(Chains::IsNeeded() || Scaling::IsNeeded()))
+      return;
+   std::scoped_lock lock(unmirrored_views_mutex);
+   if (const auto it = unmirrored_by_handle.find(handle); it != unmirrored_by_handle.end())
+      EraseUnmirroredViewLocked(it);
+}
+
 void RememberUnmirroredView(uint64_t handle, ViewKind kind, ID3D12Resource* resource, const void* desc)
 {
-   if (!(Chains::IsNeeded() || Scaling::IsNeeded()) || !resource || kind == ViewKind::ConstantBuffer || IsShaderVisible(handle))
+   if (!(Chains::IsNeeded() || Scaling::IsNeeded()))
       return;
-   if (resource->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
-      return;
+   // What the handle had is overwritten either way
+   if (!resource || kind == ViewKind::ConstantBuffer || IsShaderVisible(handle) || resource->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+      return ForgetUnmirroredView(handle);
    TrackedUnmirroredView entry = {.handle = handle, .kind = kind, .resource = resource, .has_desc = desc != nullptr};
    if (desc)
    {
@@ -367,17 +384,27 @@ void RememberUnmirroredView(uint64_t handle, ViewKind kind, ID3D12Resource* reso
    Hooks::Lifetime::GetOrCreateState<UnmirroredViewCleanup>(resource, [resource] { return new UnmirroredViewCleanup{resource}; });
 }
 
-void ForgetUnmirroredView(uint64_t handle)
+// The copies stand for the same textures: they follow their mirrors too
+void CopyUnmirroredViews(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination, D3D12_CPU_DESCRIPTOR_HANDLE source, UINT count, D3D12_DESCRIPTOR_HEAP_TYPE type)
 {
-   if (!(Chains::IsNeeded() || Scaling::IsNeeded()))
+   if (!(Chains::IsNeeded() || Scaling::IsNeeded()) || type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER || !device || !count || IsShaderVisible(destination.ptr))
       return;
+   const uint64_t size = uint64_t(count) * Internal::GetIncrement(device, type);
+   thread_local std::vector<TrackedUnmirroredView> copied;
+   copied.clear();
    std::scoped_lock lock(unmirrored_views_mutex);
-   const auto it = unmirrored_by_handle.find(handle);
-   if (it == unmirrored_by_handle.end())
-      return;
-   if (auto res_it = unmirrored_by_resource.find(it->second.resource); res_it != unmirrored_by_resource.end())
-      std::erase(res_it->second, handle);
-   unmirrored_by_handle.erase(it);
+   for (auto it = unmirrored_by_handle.lower_bound(source.ptr); it != unmirrored_by_handle.end() && it->first < source.ptr + size; ++it)
+   {
+      copied.push_back(it->second);
+      copied.back().handle = destination.ptr + (it->first - source.ptr);
+   }
+   for (auto it = unmirrored_by_handle.lower_bound(destination.ptr); it != unmirrored_by_handle.end() && it->first < destination.ptr + size;)
+      EraseUnmirroredViewLocked(it++);
+   for (const TrackedUnmirroredView& view : copied)
+   {
+      unmirrored_by_handle[view.handle] = view;
+      unmirrored_by_resource[view.resource].push_back(view.handle);
+   }
 }
 
 void SwapCopiedDescriptors(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination, D3D12_CPU_DESCRIPTOR_HANDLE source, UINT count, D3D12_DESCRIPTOR_HEAP_TYPE type,
@@ -736,6 +763,7 @@ DXGI_FORMAT PrepareView(ID3D12Device*, D3D12_CPU_DESCRIPTOR_HANDLE destination, 
 void TrackCopiedDescriptors(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination, D3D12_CPU_DESCRIPTOR_HANDLE source, UINT count, D3D12_DESCRIPTOR_HEAP_TYPE type,
    bool swap_views, bool swap_samplers)
 {
+   CopyUnmirroredViews(device, destination, source, count, type);
    SwapCopiedDescriptors(device, destination, source, count, type, swap_views, swap_samplers);
    CopyInPlaceTargets(device, destination, source, count, type);
 }

@@ -1,5 +1,6 @@
 #include "Display/Vulkan/VulkanComposition.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <format>
@@ -380,9 +381,14 @@ Renderer::~Renderer()
 
 bool Renderer::Wait(Frame& frame, uint64_t timeout_ns) const
 {
-   if (frame.in_flight && functions.WaitForFences(device, 1, &frame.fence, VK_TRUE, timeout_ns) == VK_SUCCESS)
+   if (frame.in_flight && Hooks::Vulkan::IsOver(functions, device, frame.fence, timeout_ns))
       frame.in_flight = false;
    return !frame.in_flight;
+}
+
+bool Renderer::WaitForWork(uint64_t timeout_ns)
+{
+   return std::ranges::all_of(frames, [&](Frame& frame) { return Wait(frame, timeout_ns); });
 }
 
 void Renderer::UpdatePipeline()
@@ -392,6 +398,9 @@ void Renderer::UpdatePipeline()
    std::shared_ptr<const Shaders::CompiledShader> vertex = GetShader(device, VERTEX_SHADER).compiled;
    std::shared_ptr<const Shaders::CompiledShader> pixel = GetShader(device, PIXEL_SHADER).compiled;
    if (!vertex || !pixel || (vertex == vertex_shader && pixel == pixel_shader))
+      return;
+   // Only after a reload: the frames in flight use the old one. At the next present when they take long.
+   if (pipeline != VK_NULL_HANDLE && !WaitForWork(PRESENT_WAIT_NS))
       return;
    vertex_shader = std::move(vertex);
    pixel_shader = std::move(pixel);
@@ -444,18 +453,15 @@ void Renderer::UpdatePipeline()
       Log::Error("Display: composition's Vulkan pipeline couldn't be created ({})", int32_t(result));
       return;
    }
-   // Only after a reload: the frames in flight use the old one
-   for (Frame& frame : frames)
-      Wait(frame, DESTROY_WAIT_NS);
    functions.DestroyPipeline(device, pipeline, nullptr);
    pipeline = created;
 }
 
-bool Renderer::Draw([[maybe_unused]] const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkRenderPass target_pass, Output& output, const Pass& pass) const
+bool Renderer::Draw([[maybe_unused]] const DeviceDispatch& dispatch, [[maybe_unused]] VkQueue queue, VkCommandBuffer command_buffer, VkRenderPass target_pass, Output& output, const Pass& pass) const
 {
    Resources::Database::CustomData custom = pass.custom;
 #if DEVELOPMENT
-   if (!Trace::DebugDraw::Vulkan::Bind(dispatch, command_buffer, output.views, output.debug_draw, custom.custom_data_2, custom.custom_data_3))
+   if (!Trace::DebugDraw::Vulkan::Bind(dispatch, queue, command_buffer, output.views, output.debug_draw, custom.custom_data_2, custom.custom_data_3))
       return false;
 #endif
    const Resources::Database::WriteTarget target = {.device = Device(device), .device_data = Devices::Find(device)};
@@ -491,9 +497,10 @@ bool Renderer::Begin(const DeviceDispatch& dispatch, VkQueue queue, Frame& frame
    const uint32_t family = Hooks::Vulkan::FindQueueFamily(queue);
    if (family != queue_family)
    {
+      if (!WaitForWork(PRESENT_WAIT_NS))
+         return false;
       for (Frame& other : frames)
       {
-         Wait(other, DESTROY_WAIT_NS);
          functions.DestroyCommandPool(device, other.command_pool, nullptr);
          other.command_pool = VK_NULL_HANDLE;
       }
@@ -544,7 +551,7 @@ VkSemaphore Renderer::Compose(const DeviceDispatch& dispatch, VkQueue queue, uin
       .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
    };
    functions.CmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-   if (!Draw(dispatch, command_buffer, render_pass, frame.shown, pass))
+   if (!Draw(dispatch, queue, command_buffer, render_pass, frame.shown, pass))
    {
       functions.EndCommandBuffer(command_buffer); // It can't be begun again while it's recorded
       return VK_NULL_HANDLE;
@@ -554,7 +561,7 @@ VkSemaphore Renderer::Compose(const DeviceDispatch& dispatch, VkQueue queue, uin
    {
       frame.hudless_source = hudless.source;
       WriteView(frame.hudless, hudless.source.view);
-      if (Draw(dispatch, command_buffer, hudless_pass, frame.hudless, pass))
+      if (Draw(dispatch, queue, command_buffer, hudless_pass, frame.hudless, pass))
          hudless.composed = frame.hudless_target;
    }
    std::swap(barrier.oldLayout, barrier.newLayout);

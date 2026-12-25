@@ -33,6 +33,9 @@ namespace Vulkan {
 namespace {
 constexpr uint32_t MIN_SIZE = 64;
 constexpr ULONGLONG HANDOFF_MS = 1000;
+constexpr uint64_t PRESENT_WAIT_NS = 2'000'000'000;
+// For the last frames of a renderer that another one replaces: a GPU that needs longer gets the next present's too
+constexpr uint64_t REPLACE_WAIT_NS = 100'000'000;
 
 struct LoaderContext
 {
@@ -68,9 +71,20 @@ struct FrameResources
    std::shared_ptr<const Pipeline> pipeline; // In its last commands
 };
 
+// ImGui destroys the buffer of a texture's upload right after its wait, which can be over before the GPU is: it's kept until then
+struct Upload
+{
+   VkFence fence = VK_NULL_HANDLE;
+   bool in_flight = false;
+   std::vector<VkBuffer> buffers;
+   std::vector<VkDeviceMemory> memories;
+};
+
 struct RendererState
 {
    VkDevice device = VK_NULL_HANDLE;
+   VkQueue queue = VK_NULL_HANDLE; // The last one it drew on
+   uint32_t queue_family = 0; // Of the command pools, ImGui's too
    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
    uint32_t width = 0;
    uint32_t height = 0;
@@ -85,6 +99,7 @@ struct RendererState
    VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
    VkRenderPass render_pass = VK_NULL_HANDLE;
    std::vector<FrameResources> frames;
+   Upload upload;
    bool imgui_initialized = false;
    bool detached = false; // As the setting was
    bool frame_built = false; // Its windows are yet to be drawn
@@ -120,27 +135,79 @@ bool IsInstanceFunction(std::string_view name)
    return name.starts_with("vkGetPhysicalDevice") || name.starts_with("vkEnumerate") || name == "vkDestroySurfaceKHR";
 }
 
-// ImGui submits its textures and waits for them: the queue can be shared
-VkResult VKAPI_CALL SubmitForImGui(VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence)
+bool Wait(FrameResources& frame, uint64_t timeout_ns)
 {
-   const std::shared_ptr<Hooks::Vulkan::DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(queue);
-   if (!dispatch)
-      return VK_ERROR_DEVICE_LOST;
-   const Hooks::Vulkan::QueueCall call(*dispatch, queue);
-   return dispatch->functions.QueueSubmit(queue, count, submits, fence);
-}
-
-VkResult VKAPI_CALL WaitForImGui(VkQueue queue)
-{
-   const std::shared_ptr<Hooks::Vulkan::DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(queue);
-   return dispatch ? Hooks::Vulkan::WaitIdle(*dispatch, queue) : VK_ERROR_DEVICE_LOST;
-}
-
-bool Wait(FrameResources& frame)
-{
-   if (frame.in_flight && state->functions.WaitForFences(state->device, 1, &frame.fence, VK_TRUE, 2'000'000'000ull) == VK_SUCCESS)
+   if (frame.in_flight && Hooks::Vulkan::IsOver(state->functions, state->device, frame.fence, timeout_ns))
       frame.in_flight = false;
    return !frame.in_flight;
+}
+
+bool IsUploaded(uint64_t timeout_ns)
+{
+   Upload& upload = state->upload;
+   if (upload.in_flight && !Hooks::Vulkan::IsOver(state->functions, state->device, upload.fence, timeout_ns))
+      return false;
+   upload.in_flight = false;
+   for (const VkBuffer buffer : std::exchange(upload.buffers, {}))
+      state->functions.DestroyBuffer(state->device, buffer, nullptr);
+   for (const VkDeviceMemory memory : std::exchange(upload.memories, {}))
+      state->functions.FreeMemory(state->device, memory, nullptr);
+   return true;
+}
+
+// Whether nothing that the renderer has is in use, after at most that long for each part of it
+bool IsIdle(uint64_t timeout_ns)
+{
+   return std::ranges::all_of(state->frames, [&](FrameResources& frame) { return Wait(frame, timeout_ns); }) && IsUploaded(timeout_ns) && Windows::WaitForWork(timeout_ns);
+}
+
+// ImGui submits its textures one by one and waits for each: on the queue of this present, which can be shared
+VkResult VKAPI_CALL SubmitForImGui(VkQueue, uint32_t count, const VkSubmitInfo* submits, VkFence)
+{
+   const std::shared_ptr<Hooks::Vulkan::DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(state->device);
+   if (!dispatch)
+      return VK_ERROR_DEVICE_LOST;
+   state->functions.ResetFences(state->device, 1, &state->upload.fence);
+   const Hooks::Vulkan::QueueCall call(*dispatch, state->queue);
+   const VkResult result = state->functions.QueueSubmit(state->queue, count, submits, state->upload.fence);
+   state->upload.in_flight = result == VK_SUCCESS;
+   return result;
+}
+
+// Not for ever: the queue may be waiting for what this thread has yet to do
+VkResult VKAPI_CALL WaitForImGui(VkQueue)
+{
+   return IsUploaded(PRESENT_WAIT_NS) ? VK_SUCCESS : VK_TIMEOUT;
+}
+
+void VKAPI_CALL DestroyBufferForImGui(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks*)
+{
+   if (state->upload.in_flight)
+      state->upload.buffers.push_back(buffer);
+   else
+      state->functions.DestroyBuffer(device, buffer, nullptr);
+}
+
+void VKAPI_CALL FreeMemoryForImGui(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks*)
+{
+   if (state->upload.in_flight)
+      state->upload.memories.push_back(memory);
+   else
+      state->functions.FreeMemory(device, memory, nullptr);
+}
+
+// Before anything draws with them, which would upload them itself. False when the GPU takes long: ImGui has one command buffer for all of them.
+bool UploadTextures(const ImDrawData& draw_data)
+{
+   for (ImTextureData* const texture : *draw_data.Textures)
+   {
+      if (texture->Status == ImTextureStatus_OK)
+         continue;
+      ImGui_ImplVulkan_UpdateTexture(texture);
+      if (state->upload.in_flight)
+         return false;
+   }
+   return true;
 }
 
 // With Luma's fragment shader. When it can't be made the last one stays, if there is one.
@@ -195,6 +262,10 @@ PFN_vkVoidFunction LoadVulkanFunction(const char* name, void* user_data)
       return reinterpret_cast<PFN_vkVoidFunction>(&SubmitForImGui);
    if (std::string_view(name) == "vkQueueWaitIdle")
       return reinterpret_cast<PFN_vkVoidFunction>(&WaitForImGui);
+   if (std::string_view(name) == "vkDestroyBuffer")
+      return reinterpret_cast<PFN_vkVoidFunction>(&DestroyBufferForImGui);
+   if (std::string_view(name) == "vkFreeMemory")
+      return reinterpret_cast<PFN_vkVoidFunction>(&FreeMemoryForImGui);
    if (std::string_view(name) == "vkCreateGraphicsPipelines")
       return reinterpret_cast<PFN_vkVoidFunction>(&CreatePipelineForImGui);
    if (std::string_view(name) == "vkDestroyPipeline")
@@ -216,15 +287,13 @@ void OnImGuiResult(VkResult result)
       Log::Error("UI: a Vulkan call of the overlay failed: {}", int32_t(result));
 }
 
-// `presents`: see Windows::Release
-void DestroyRenderer(bool presents)
+// Once IsIdle says so
+void DestroyRenderer()
 {
    if (!state)
       return;
    RendererState& current = *state;
-   for (FrameResources& frame : current.frames)
-      Wait(frame);
-   Windows::Release(presents);
+   Windows::Release();
    if (current.imgui_initialized)
       ImGui_ImplVulkan_Shutdown();
    for (const FrameResources& frame : current.frames)
@@ -234,11 +303,20 @@ void DestroyRenderer(bool presents)
       current.functions.DestroyFramebuffer(current.device, frame.framebuffer, nullptr);
       current.functions.DestroyImageView(current.device, frame.image_view, nullptr);
    }
+   current.functions.DestroyFence(current.device, current.upload.fence, nullptr);
    current.functions.DestroyRenderPass(current.device, current.render_pass, nullptr);
    current.functions.DestroyDescriptorPool(current.device, current.descriptor_pool, nullptr);
    DetachWindow();
    Log::Info("UI: Vulkan overlay detached from swapchain {}", reinterpret_cast<const void*>(current.swapchain));
    state.reset();
+}
+
+uint32_t FindFamily(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue queue)
+{
+   const uint32_t family = Hooks::Vulkan::FindQueueFamily(queue);
+   if (family != UINT32_MAX)
+      return family;
+   return dispatch.graphics_queue_family != UINT32_MAX ? dispatch.graphics_queue_family : 0;
 }
 
 // After an error the caller destroys what it made
@@ -257,9 +335,9 @@ bool InitializeRenderer(const Hooks::Vulkan::DeviceDispatch& dispatch, const Dis
    next.swapchain = swapchain.swapchain;
    next.width = swapchain.width;
    next.height = swapchain.height;
-   const uint32_t present_family = Hooks::Vulkan::FindQueueFamily(queue);
-   const uint32_t queue_family = present_family != UINT32_MAX ? present_family
-                                                              : (dispatch.graphics_queue_family != UINT32_MAX ? dispatch.graphics_queue_family : 0);
+   const uint32_t queue_family = FindFamily(dispatch, queue);
+   next.queue = queue;
+   next.queue_family = queue_family;
    next.loader = {dispatch.instance, dispatch.device, dispatch.get_instance_proc_addr, dispatch.get_device_proc_addr,
       dispatch.functions.AllocateCommandBuffers};
    next.functions = dispatch.functions;
@@ -289,6 +367,8 @@ bool InitializeRenderer(const Hooks::Vulkan::DeviceDispatch& dispatch, const Dis
       return false;
 
    const VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   if (next.functions.CreateFence(dispatch.device, &fence_info, nullptr, &next.upload.fence) != VK_SUCCESS)
+      return false;
    next.frames.resize(image_count);
    for (uint32_t i = 0; i < image_count; i++)
    {
@@ -346,6 +426,13 @@ bool InitializeRenderer(const Hooks::Vulkan::DeviceDispatch& dispatch, const Dis
       detached ? ", detached" : "");
    return true;
 }
+
+// The game is done with what it presented, and so with all that the overlay's work comes after on the queue: it ends. A lost device ends the wait.
+void Detach()
+{
+   IsIdle(UINT64_MAX);
+   DestroyRenderer();
+}
 } // namespace
 
 VkSemaphore DrawOverlay(const Hooks::Vulkan::DeviceDispatch& dispatch, const Display::Swapchain::Vulkan::SwapchainInfo& swapchain, VkQueue queue,
@@ -358,25 +445,36 @@ VkSemaphore DrawOverlay(const Hooks::Vulkan::DeviceDispatch& dispatch, const Dis
    const bool attached = state && state->swapchain == swapchain.swapchain;
    if (state && !attached && now - state->last_present < HANDOFF_MS)
       return VK_NULL_HANDLE;
-   if (!attached || state->detached != WantsDetached())
+   // Another family needs other command pools, and has no right to ImGui's textures
+   if (!attached || state->detached != WantsDetached() || (state->queue_family != FindFamily(dispatch, queue) && BeginPresent()))
    {
-      DestroyRenderer(attached);
+      if (state && !IsIdle(REPLACE_WAIT_NS))
+         return VK_NULL_HANDLE;
+      DestroyRenderer();
       if (!InitializeRenderer(dispatch, swapchain, queue))
       {
-         DestroyRenderer(true);
+         DestroyRenderer();
          return VK_NULL_HANDLE;
       }
    }
    state->last_present = now;
 
-   if (!BeginPresent() || image_index >= state->frames.size())
+   if (!BeginPresent() || image_index >= state->frames.size() || !IsUploaded(0))
       return VK_NULL_HANDLE;
+   // The work on two queues has no order
+   if (state->queue != queue)
+   {
+      if (!IsIdle(PRESENT_WAIT_NS))
+         return VK_NULL_HANDLE;
+      state->queue = queue;
+      Windows::SetQueue(queue);
+   }
 
    const Hooks::Vulkan::DeviceFunctions& functions = dispatch.functions;
    FrameResources& frame = state->frames[image_index];
    using Display::Swapchain::Vulkan::PresentWork;
    const VkSemaphore render_finished = Display::Swapchain::Vulkan::GetPresentSemaphore(dispatch, swapchain.swapchain, PresentWork::Overlay, image_index);
-   if (!render_finished || !Wait(frame))
+   if (!render_finished || !Wait(frame, PRESENT_WAIT_NS))
       return VK_NULL_HANDLE;
 
    // Its slider is live: only the pipeline is made again, the window that's being used stays
@@ -390,7 +488,12 @@ VkSemaphore DrawOverlay(const Hooks::Vulkan::DeviceDispatch& dispatch, const Dis
 
    ImGui_ImplVulkan_NewFrame();
    BuildFrame({state->width, state->height}, Api::Vulkan, Devices::Find(state->device));
-   state->frame_built = true;
+   state->frame_built = UploadTextures(*ImGui::GetDrawData());
+   if (!state->frame_built)
+   {
+      EndFrame();
+      return VK_NULL_HANDLE;
+   }
    if (IsDetached() && ImGui::GetDrawData()->TotalVtxCount == 0)
    {
       EndFrame();
@@ -446,12 +549,19 @@ void RenderDetachedOverlay(std::span<const VkSwapchainKHR> swapchains)
    }
 }
 
+bool WaitForWork(VkSwapchainKHR swapchain, uint64_t timeout_ns)
+{
+   Hooks::Scope::Guard scope;
+   const auto lock = Lock();
+   return !state || state->swapchain != swapchain || IsIdle(timeout_ns);
+}
+
 void DetachFromSwapchain(VkSwapchainKHR swapchain)
 {
    Hooks::Scope::Guard scope;
    const auto lock = Lock();
    if (state && state->swapchain == swapchain)
-      DestroyRenderer(false);
+      Detach();
 }
 
 void DetachFromDevice(VkDevice device)
@@ -459,7 +569,7 @@ void DetachFromDevice(VkDevice device)
    Hooks::Scope::Guard scope;
    const auto lock = Lock();
    if (state && state->device == device)
-      DestroyRenderer(false);
+      Detach();
 }
 
 VkSwapchainKHR GetSwapchain()

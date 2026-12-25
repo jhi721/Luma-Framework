@@ -21,7 +21,7 @@ bool Fits(const ImageDesc& existing, const ImageDesc& requested)
 bool ViewDesc::operator==(const ViewDesc& other) const
 {
    return type == other.type && format == other.format && range.aspectMask == other.range.aspectMask && range.baseMipLevel == other.range.baseMipLevel &&
-      range.levelCount == other.range.levelCount && range.baseArrayLayer == other.range.baseArrayLayer && range.layerCount == other.range.layerCount;
+      range.levelCount == other.range.levelCount && range.baseArrayLayer == other.range.baseArrayLayer && range.layerCount == other.range.layerCount && opaque == other.opaque;
 }
 
 Image::~Image()
@@ -44,8 +44,12 @@ VkImageView Image::GetView(const ViewDesc& view) const
    std::scoped_lock lock(mutex);
    if (const auto it = std::ranges::find(views, view, &std::pair<ViewDesc, VkImageView>::first); it != views.end())
       return it->second;
-   const VkImageViewCreateInfo info = {
-      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = allocated.handle, .viewType = view.type, .format = view.format, .subresourceRange = view.range};
+   const VkImageViewCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = allocated.handle,
+      .viewType = view.type,
+      .format = view.format,
+      .components = {.a = view.opaque ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_IDENTITY},
+      .subresourceRange = view.range};
    VkImageView created = VK_NULL_HANDLE;
    Hooks::Scope::Guard scope;
    if (const VkResult result = owner->functions.CreateImageView(owner->device, &info, nullptr, &created); result != VK_SUCCESS)

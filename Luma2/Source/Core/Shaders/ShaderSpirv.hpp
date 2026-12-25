@@ -73,6 +73,7 @@ struct Module
    std::vector<Descriptor> descriptors; // Of all the entry points, as all but the inputs and outputs is
    Container::Bindings bindings;
    std::vector<Compiler::ConstantBuffer> constant_buffers;
+   uint32_t push_constants_end = 0; // Of the declared block, in bytes. `bindings` has it in whole registers.
    uint32_t render_targets = 0; // A bit per location the pixel shader writes
    uint32_t inputs = 0; // A bit per location a vertex or pixel shader reads
 };

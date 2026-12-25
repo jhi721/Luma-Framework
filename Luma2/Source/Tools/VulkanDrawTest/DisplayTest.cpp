@@ -44,6 +44,8 @@ struct Layer
    PresentLayerRefuseSurfaces refuse_surfaces = nullptr;
    PresentLayerSlowPresents slow_presents = nullptr;
    PresentLayerCountIdles count_idles = nullptr;
+   PresentLayerHold hold = nullptr;
+   PresentLayerHasSwapchain has_swapchain = nullptr;
 };
 
 Layer layer;
@@ -163,8 +165,8 @@ Color Presenter::GetColor()
    return color;
 }
 
-// COLOR, which has gamma 2.2, at the run's paper white of 203 nits: as BT.2020 in PQ's 10 bits, or as it is in 8
-Color GetComposed(bool hdr)
+// COLOR, which has gamma 2.2, at the run's paper white: as BT.2020 in PQ's 10 bits, or as it is in 8
+Color GetComposed(bool hdr, double paper_white_nits = 203.)
 {
    if (!hdr)
       return {64, 128, 191};
@@ -174,7 +176,7 @@ Color GetComposed(bool hdr)
    {
       double nits = 0.;
       for (size_t channel = 0; channel < 3; channel++)
-         nits += TO_BT2020[row][channel] * std::pow(double(COLOR.float32[channel]), 2.2) * 203.;
+         nits += TO_BT2020[row][channel] * std::pow(double(COLOR.float32[channel]), 2.2) * paper_white_nits;
       const double y = std::pow(nits / 10000., 0.1593017578125);
       composed[row] = int(std::lround(std::pow((0.8359375 + 18.8515625 * y) / (1. + 18.6875 * y), 78.84375) * 1023.));
    }
@@ -430,6 +432,60 @@ void CheckDetaching(Presenter& presenter, const OverlayControl& overlay, const C
    Report(layer.count_idles() == idles + 1, "vkDeviceWaitIdle", std::to_string(layer.count_idles() - idles) + " times, the app's");
 }
 
+// The GPU takes longer than Luma waits for the overlay's, composition's and the queue transfers' work: nothing of it is destroyed before it's done, and no
+// call of the app waits for ever. The overlay is open in its own window.
+void CheckLongWork(Presenter& presenter, const OverlayControl& overlay, const Color& color)
+{
+   const auto hold = [&](bool holds) {
+      const VkFence fences[] = {presenter.frames[0].done, presenter.frames[1].done};
+      layer.hold(holds, fences, 2);
+   };
+   const LayerCounts start = GetCounts();
+   uint32_t waits = start.held_waits;
+   const auto report = [&](const std::string& name) {
+      const LayerCounts now = GetCounts();
+      const bool waited = std::exchange(waits, now.held_waits) != now.held_waits;
+      Report(waited && now.held_destroys == start.held_destroys && now.endless_waits == start.endless_waits, name,
+         std::to_string(now.held_destroys - start.held_destroys) + " objects were destroyed, " + std::to_string(now.endless_waits - start.endless_waits) + " waits had no end" + (waited ? "" : ", none was held"));
+   };
+   const auto create = [&] { presenter.Create(GetSwapchainInfo(presenter.surface, EXTENT.width, EXTENT.height)); };
+
+   hold(true);
+   overlay.detach(false);
+   presenter.Present(2);
+   report("the overlay put back during long work");
+   const VkSwapchainKHR replaced = presenter.handle;
+   create();
+   presenter.Present(2);
+   report("a swapchain replaced during long work");
+   Report(layer.has_swapchain(replaced), "that swapchain", layer.has_swapchain(replaced) ? "stays" : "is gone");
+   hold(false);
+   presenter.Present();
+   Report(!layer.has_swapchain(replaced), "that swapchain after the work", layer.has_swapchain(replaced) ? "is still there" : "is gone");
+   CheckAttached(presenter, overlay, color, "the overlay after long work");
+
+   hold(true);
+   const VkSwapchainKHR destroyed = presenter.handle;
+   presenter.Destroy();
+   report("a swapchain destroyed during long work");
+   create(); // Its window has to be free
+   presenter.Present(2);
+   hold(false);
+   presenter.Present();
+   Report(!layer.has_swapchain(destroyed), "the window's next swapchain", "took the place of the one that stayed");
+   CheckAttached(presenter, overlay, color, "the overlay on it");
+
+   // ImGui's upload of its font
+   presenter.Destroy();
+   create();
+   hold(true);
+   waits = GetCounts().held_waits;
+   presenter.Present(2);
+   report("the overlay's textures during long work");
+   hold(false);
+   CheckAttached(presenter, overlay, color, "the overlay after its textures");
+}
+
 // ---- The surface run ----
 
 // The test's module (Main.cpp)
@@ -441,6 +497,8 @@ struct Module
    void (*edit)(SwapchainEdit edit) = nullptr;
    void (*get_output)(OutputState* state) = nullptr;
    void (*record_passes)() = nullptr;
+   void (*set_game_hdr)(bool hdr) = nullptr;
+   bool (*wants_hdr10_plus)() = nullptr;
 };
 
 struct SurfaceLayer
@@ -596,6 +654,32 @@ void CheckDisplayMode(Presenter& presenter, HWND window)
    Report(rect.left == monitor.rcMonitor.left + (monitor.rcMonitor.right - monitor.rcMonitor.left - LONG(EXTENT.width)) / 2 && GetOutput().game_fullscreen, "the window for that mode", "is at " + std::to_string(rect.left) + ", " + std::to_string(rect.top));
    ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, CDS_TEST, nullptr);
    Report(GetOutput().game_fullscreen, "a test of the desktop's mode", "changes nothing");
+   // The newer way is Windows' alone: Luma keeps no mode that is set with it. Only a validation, of what Windows has already.
+   const LONG validated = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_VALIDATE | SDC_USE_DATABASE_CURRENT);
+   Report(validated == ERROR_SUCCESS && GetOutput().game_fullscreen, "SetDisplayConfig's validation", "Windows answers " + std::to_string(validated));
+}
+
+// The game's own HDR option, on an HDR10 swapchain. And HDR10+ Gaming, a mode of the monitor: with Luma's HDR image alone, until the last swapchain is gone.
+void CheckGameHdr(Presenter& presenter)
+{
+   const auto report = [&](const std::string& name, bool hdr) {
+      const Color color = presenter.GetColor(), wanted = GetComposed(true, hdr ? 203. : 80.);
+      const OutputState output = GetOutput();
+      Report(IsNear(color, wanted, 2), name + ", the image", ToString(color) + ", as calculated " + ToString(wanted));
+      Report(output.display_mode == (hdr ? 1u : 0u) && output.paper_white_nits == (hdr ? 203.f : 80.f), name + ", the shaders' settings", "display mode " + std::to_string(output.display_mode) + ", " + std::to_string(output.paper_white_nits) + " nits");
+      Report(module.wants_hdr10_plus() == hdr, name + ", HDR10+ Gaming", module.wants_hdr10_plus() ? "is wanted" : "isn't wanted");
+   };
+   report("the game's HDR", true);
+   module.set_game_hdr(false); // Of this very present
+   report("the game's HDR turned off", false);
+   module.set_game_hdr(true);
+   report("the game's HDR turned on", true);
+   presenter.Create(GetSwapchainInfo(presenter.surface, EXTENT.width, EXTENT.height));
+   Report(module.wants_hdr10_plus(), "HDR10+ Gaming after a swapchain was replaced", module.wants_hdr10_plus() ? "is still wanted" : "isn't wanted");
+   presenter.Destroy();
+   Report(!module.wants_hdr10_plus(), "HDR10+ Gaming without a swapchain", module.wants_hdr10_plus() ? "is still wanted" : "isn't wanted");
+   presenter.Create(GetSwapchainInfo(presenter.surface, EXTENT.width, EXTENT.height));
+   Report(module.wants_hdr10_plus(), "HDR10+ Gaming with the next one", module.wants_hdr10_plus() ? "is wanted" : "isn't wanted");
 }
 
 void CheckSurface(Presenter& main, HWND window)
@@ -635,6 +719,7 @@ void CheckSurface(Presenter& main, HWND window)
    SwitchOutput(main, "HDR10", VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT);
    Report(module.is_hdr(), "the display's HDR", module.is_hdr() ? "was turned on" : "is off");
    Report(IsNear(main.GetColor(), GetComposed(true), 2), "the HDR10 image", ToString(main.GetColor()) + ", as calculated " + ToString(GetComposed(true)));
+   CheckGameHdr(main);
    if (has_scrgb)
       SwitchOutput(main, "scRGB", VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT);
    else
@@ -869,6 +954,8 @@ int main(int argc, char** argv)
    load_module(module.edit, "LumaSwapchainEdit");
    load_module(module.get_output, "LumaOutputGet");
    load_module(module.record_passes, "LumaRecordPasses");
+   load_module(module.set_game_hdr, "LumaGameHdrSet");
+   load_module(module.wants_hdr10_plus, "LumaWantsHdr10Plus");
    const bool only_surface = argc > 3 && strcmp(argv[3], "surface") == 0;
    const std::string mode = argc > 3 ? argv[3] : "";
    const bool reshade = mode.starts_with("reshade");
@@ -907,6 +994,8 @@ int main(int argc, char** argv)
    load(layer.refuse_surfaces, "RefuseSurfaces");
    load(layer.slow_presents, "SlowPresents");
    load(layer.count_idles, "CountIdles");
+   load(layer.hold, "Hold");
+   load(layer.has_swapchain, "HasSwapchain");
    load(surface_layer.get_chain, "GetCreatedChain");
    load(surface_layer.set_formats, "SetFormats");
    load(surface_layer.count_exclusive, "CountExclusive");
@@ -1073,6 +1162,9 @@ int main(int argc, char** argv)
    overlay.set(true, DARK);
    overlay.detach(true);
    CheckDetached(compute, overlay, color, "the detached overlay of the queue without graphics");
+   CheckLongWork(compute, overlay, color);
+   overlay.detach(true);
+   CheckDetached(compute, overlay, color, "the detached overlay after long work");
    compute.Destroy();
    Report(!overlay.GetWindow(), "the overlay's window without the app's swapchain", overlay.GetWindow() ? "is still there" : "is gone");
 
@@ -1080,6 +1172,10 @@ int main(int argc, char** argv)
    compute.Create(GetSwapchainInfo(surface, EXTENT.width, EXTENT.height));
    surface_layer.lose_device(true);
    Report(compute.TryPresent() == VK_ERROR_DEVICE_LOST && compute.TryPresent() == VK_ERROR_DEVICE_LOST, "a present to a lost device", "is the app's to handle");
+   // One that still stays when the device goes: validation reports what is left
+   const VkFence fences[] = {compute.frames[0].done, compute.frames[1].done};
+   layer.hold(true, fences, 2);
    compute.Destroy();
+   layer.hold(false, nullptr, 0);
    end_app();
 }

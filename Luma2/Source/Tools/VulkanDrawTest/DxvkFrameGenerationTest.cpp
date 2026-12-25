@@ -440,6 +440,7 @@ int main(int argc, char** argv)
             presenter.Present();
          check_order(presenter, "frame generation off from the start", false);
          set_setting("Luma.FrameGeneration.Provider", "Auto");
+         set_setting("Luma.FrameGeneration.Enabled", "true");
          for (int i = 0; i < 60; i++)
             presenter.Present();
          check_order(presenter, "turned on without a restart", false);
@@ -451,6 +452,7 @@ int main(int argc, char** argv)
             presenter.Present();
          printf("  before: %s\n", get_state());
          set_setting("Luma.FrameGeneration.Provider", "DLSS-G");
+         set_setting("Luma.FrameGeneration.Enabled", "true");
          for (int i = 0; i < 60; i++)
             presenter.Present();
          check_restart("DLSS-G picked in the running app");

@@ -1,4 +1,5 @@
-// FSR's library, whose contexts for an output 1280 wide always fail as for want of memory. The real one is next to it (Run.py).
+// FSR's library, whose contexts for an output 1280 wide always fail as for want of memory, or with LUMA_TEST_REFUSING=execution all its draws,
+// as for an error of the driver. The real one is next to it (Run.py).
 
 #include <Windows.h>
 
@@ -7,6 +8,13 @@
 
 namespace {
 int refusals = 0;
+
+bool RefusesExecution()
+{
+   char mode[16] = {};
+   static const bool refuses = GetEnvironmentVariableA("LUMA_TEST_REFUSING", mode, sizeof(mode)) && strcmp(mode, "execution") == 0;
+   return refuses;
+}
 
 template <typename Function>
 Function GetReal(Function, const char* name)
@@ -36,7 +44,7 @@ extern "C"
 
    ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader* desc, const ffxAllocationCallbacks* memory)
    {
-      if (desc->type == FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE && reinterpret_cast<const ffxCreateContextDescUpscale*>(desc)->maxUpscaleSize.width == 1280)
+      if (!RefusesExecution() && desc->type == FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE && reinterpret_cast<const ffxCreateContextDescUpscale*>(desc)->maxUpscaleSize.width == 1280)
       {
          refusals++;
          return FFX_API_RETURN_ERROR_MEMORY;
@@ -61,6 +69,11 @@ extern "C"
 
    ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* desc)
    {
+      if (RefusesExecution())
+      {
+         refusals++;
+         return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+      }
       return REAL(ffxDispatch)(context, desc);
    }
 }

@@ -521,6 +521,12 @@ bool AddMirror(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain, const V
    return true;
 }
 
+bool WaitForMirror(VkSwapchainKHR swapchain, uint64_t timeout_ns)
+{
+   const std::shared_ptr<const Mirror> mirror = FindMirror(swapchain);
+   return !mirror || !mirror->renderer || mirror->renderer->WaitForWork(timeout_ns);
+}
+
 void RemoveMirror(VkSwapchainKHR swapchain)
 {
    {

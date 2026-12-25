@@ -943,18 +943,20 @@ LUMA_AFTER_DETOUR(CmdEndTransformFeedbackEXT,
 // ---- Draws and dispatches ----
 
 // The last argument is the call as the trace shows it. By reference: a std::function with what most of them capture would allocate.
-#define LUMA_CALL_DETOUR(name, parameters, arguments, ...)                    \
-   void VKAPI_CALL Detour##name parameters                                    \
-   {                                                                          \
-      LUMA_CONTEXT(command_buffer)                                            \
-      const auto original = [&] { context->functions.name arguments; };       \
-      const Vk::Call call = __VA_ARGS__;                                      \
-      if (context.from_game)                                                  \
-         Variants::BindLuma(*context.dispatch, command_buffer, call.compute); \
-      if (context.followed)                                                   \
-         HandleCall(context, command_buffer, call, std::cref(original));      \
-      else                                                                    \
-         original();                                                          \
+#define LUMA_CALL_DETOUR(name, parameters, arguments, ...)                             \
+   void VKAPI_CALL Detour##name parameters                                             \
+   {                                                                                   \
+      LUMA_CONTEXT(command_buffer)                                                     \
+      const auto original = [&] { context->functions.name arguments; };                \
+      const Vk::Call call = __VA_ARGS__;                                               \
+      if (context.from_game && Upgrades::IsRefused(*context.dispatch, command_buffer)) \
+         return;                                                                       \
+      if (context.from_game)                                                           \
+         Variants::BindLuma(*context.dispatch, command_buffer, call.compute);          \
+      if (context.followed)                                                            \
+         HandleCall(context, command_buffer, call, std::cref(original));               \
+      else                                                                             \
+         original();                                                                   \
    }
 
 LUMA_CALL_DETOUR(CmdDraw, (VkCommandBuffer command_buffer, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance),

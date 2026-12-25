@@ -183,6 +183,7 @@ struct OutputInfo
    float peak_white_nits = 0.f;
    float game_paper_white_nits = 0.f;
    float ui_paper_white_nits = 0.f;
+   bool wants_hdr10_plus = false; // HDR10+ Gaming is asked of the monitor, which can lack it
 };
 
 // What the ReShade module reports
@@ -417,6 +418,7 @@ struct SrInfo
 {
    bool enabled = false;
    std::string active_type;
+   std::string refusal; // Why the user's choice doesn't run
    bool drew_this_frame = false;
    uint32_t render_width = 0;
    uint32_t render_height = 0;

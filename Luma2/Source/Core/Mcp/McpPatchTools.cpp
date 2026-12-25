@@ -201,6 +201,25 @@ std::string SetRecipe(const Request& request)
             return Error(std::format("no recipe '{}' (see luma_patch_state)", identity));
          if (recipe->key.empty())
             return Error(std::format("recipe '{}' has no settings until it parses (see luma_patch_state)", identity));
+         // All of the call is checked ahead of its first change: a refused one changes nothing
+         const Settings::Setting* env_setting = nullptr;
+         std::optional<Settings::Value> env_value; // Empty to reset it
+         if (const auto env = request.args.find("env"); env != request.args.end())
+         {
+            const auto variable = std::ranges::find(recipe->env, env->second, &Shaders::Patching::EnvValue::name);
+            env_setting = variable != recipe->env.end() ? Settings::Find(variable->key) : nullptr;
+            if (!env_setting)
+               return Error(std::format("recipe '{}' has no env '{}'", identity, env->second));
+            if (!GetBool(request, "reset"))
+            {
+               const auto text = request.args.find("value");
+               if (text == request.args.end())
+                  return Error("'env' takes a 'value', or 'reset'");
+               env_value = Settings::Parse(*env_setting, text->second);
+               if (!env_value)
+                  return Error(std::format("'{}' isn't a {} value", text->second, Settings::GetTypeName(*env_setting)));
+            }
+         }
          bool changed = false;
          if (const auto enabled = request.args.find("enabled"); enabled != request.args.end())
          {
@@ -208,25 +227,14 @@ std::string SetRecipe(const Request& request)
             changed |= Settings::Get<bool>(recipe->key) != value;
             Settings::Set(recipe->key, value);
          }
-         if (const auto env = request.args.find("env"); env != request.args.end())
+         if (env_setting)
          {
-            const auto variable = std::ranges::find(recipe->env, env->second, &Shaders::Patching::EnvValue::name);
-            const Settings::Setting* setting = variable != recipe->env.end() ? Settings::Find(variable->key) : nullptr;
-            if (!setting)
-               return Error(std::format("recipe '{}' has no env '{}'", identity, env->second));
-            const std::optional<Settings::Value> before = Settings::GetValue(variable->key);
-            if (GetBool(request, "reset"))
-               Settings::Reset(variable->key);
-            else if (const auto text = request.args.find("value"); text != request.args.end())
-            {
-               const std::optional<Settings::Value> value = Settings::Parse(*setting, text->second);
-               if (!value)
-                  return Error(std::format("'{}' isn't a {} value", text->second, Settings::GetTypeName(*setting)));
-               Settings::Set(variable->key, *value);
-            }
+            const std::optional<Settings::Value> before = Settings::GetValue(env_setting->key);
+            if (env_value)
+               Settings::Set(env_setting->key, *env_value);
             else
-               return Error("'env' takes a 'value', or 'reset'");
-            changed |= Settings::GetValue(variable->key) != before;
+               Settings::Reset(env_setting->key);
+            changed |= Settings::GetValue(env_setting->key) != before;
          }
          return changed ? std::string() : std::string(UNCHANGED);
       },

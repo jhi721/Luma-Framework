@@ -1,4 +1,4 @@
-// Which settings each build reads from the TOML file and writes to it. Run.cmd builds it as Development, Test and Publishing.
+// Which settings each build reads from the TOML file and writes to it, and what it makes of an older version's. Run.cmd builds it as Development, Test and Publishing.
 // Exit code: the failures.
 
 #include <cstdio>
@@ -6,7 +6,10 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <string_view>
 
+#include "Effects/FrameGeneration/FrameGenerationKeys.hpp"
+#include "Effects/FrameGeneration/FrameGenerationMigration.hpp"
 #include "Log/Log.hpp"
 #include "Notifications/NotificationsModule.hpp"
 #include "Settings/Settings.hpp"
@@ -66,6 +69,78 @@ void Start(int32_t developer_default)
    // As a game's Init does
    Settings::SetDefault(DEVELOPER, developer_default);
 }
+
+// ---- Frame generation, whose provider had Off as its first option before it had a toggle ----
+
+using Effects::FG::Keys::FG_ENABLED, Effects::FG::Keys::FG_PROVIDER;
+constexpr std::string_view PROVIDERS[] = {"Auto", "DLSS-G", "XeSS-FG", "FSR FG"};
+
+void StartFrameGeneration(const std::filesystem::path& path)
+{
+   Settings::Clear();
+   Settings::Storage::Reset();
+   const Settings::Setting settings[] = {
+      {.key = FG_ENABLED.key, .default_value = false},
+      {.key = FG_PROVIDER.key, .default_value = 0, .enum_labels = PROVIDERS},
+   };
+   Settings::Register(settings, Settings::Kind::Luma);
+   Settings::Storage::AddMigration(&Effects::FG::MigrateSettings);
+   Settings::Storage::Load(path);
+}
+
+bool Has(bool enabled, std::string_view provider)
+{
+   return Settings::Get(FG_ENABLED) == enabled && PROVIDERS[Settings::Get(FG_PROVIDER)] == provider;
+}
+
+void TestFrameGeneration(const std::filesystem::path& path)
+{
+   const auto start_with = [&](std::string_view lines) {
+      std::ofstream(path) << "[Luma.FrameGeneration]\n"
+                          << lines << "\nMultiplier = \"3x\"\n";
+      StartFrameGeneration(path);
+   };
+
+   struct Old
+   {
+      std::string_view value;
+      bool enabled;
+      std::string_view provider;
+      const char* name;
+   };
+
+   constexpr Old OLD[] = {
+      {"\"Off\"", false, "Auto", "an old Off is the toggle off, and Auto"},
+      {"\"Auto\"", true, "Auto", "an old Auto is on"},
+      {"\"DLSS-G\"", true, "DLSS-G", "an old DLSS-G is on"},
+      {"\"XeSS-FG\"", true, "XeSS-FG", "an old XeSS-FG is on"},
+      {"\"FSR FG\"", true, "FSR FG", "an old FSR FG is on"},
+      {"0", false, "Auto", "an old index 0 was Off"},
+      {"2", true, "DLSS-G", "an old index 2 was DLSS-G"},
+      {"4", true, "FSR FG", "an old index 4 was FSR FG"},
+      {"\"Unknown\"", false, "Auto", "an unknown one is off, as it was"},
+   };
+   for (const Old& old : OLD)
+   {
+      start_with("Provider = " + std::string(old.value));
+      Check(Has(old.enabled, old.provider), old.name);
+   }
+
+   start_with("Provider = \"DLSS-G\"");
+   const std::string text = ReadText(path);
+   Check(text.contains("Enabled = true") && text.contains("Provider = \"DLSS-G\"") && text.contains("Multiplier = \"3x\""), "the migrated file is saved at once, with the rest of it");
+   Settings::Set(FG_ENABLED, false);
+   Settings::Storage::Save(path);
+   StartFrameGeneration(path);
+   Check(Has(false, "DLSS-G"), "it's migrated once: turned off, it stays so, and the provider is kept");
+   start_with("Enabled = true\nProvider = 2");
+   Check(Has(true, "XeSS-FG"), "an index next to the toggle is one of today's options");
+   start_with("Enabled = true\nProvider = \"Off\"");
+   Check(Has(false, "Auto"), "an older version, run again, turned it off");
+   std::filesystem::remove(path);
+   StartFrameGeneration(path);
+   Check(Has(false, "Auto") && !std::filesystem::exists(path), "without a file there is nothing to migrate");
+}
 } // namespace
 
 int main()
@@ -97,6 +172,7 @@ int main()
    text = ReadText(path);
    Check(text.contains("Developer = 7"), "what a Development build saved stays in the file");
 
+   TestFrameGeneration(path);
    std::filesystem::remove(path);
    std::printf("%d failures\n", failures);
    return failures;

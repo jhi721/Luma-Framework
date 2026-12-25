@@ -51,6 +51,7 @@
 #include "Shaders/ShaderDatabase.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "System/JobQueue.hpp"
+#include "System/Modules.hpp"
 #if DEVELOPMENT
 #include "Trace/DebugDraw.hpp"
 #include "Trace/FrameCapture.hpp"
@@ -69,7 +70,6 @@
 #include "UI/DXGI/DXGIOverlay.hpp"
 #include "UI/Overlay.hpp"
 #include "Log/Log.hpp"
-#include "Utils/Strings.hpp"
 #include "Validation/D3D11/D3D11Validation.hpp"
 #include "Validation/D3D12/D3D12Validation.hpp"
 #include "Utils/Overloaded.hpp"
@@ -128,33 +128,6 @@ std::optional<Presenter> GetPresenter(IUnknown* creator)
    if (ComPtr<ID3D11Device> device; SUCCEEDED(creator->QueryInterface(IID_PPV_ARGS(&device))))
       return device.Get();
    return std::nullopt;
-}
-
-// Overlays hooking DXGI too explain most present and resize issues
-constexpr std::array<const wchar_t*, 4> OVERLAY_MODULES = {
-   L"RTSSHooks64.dll",
-   L"GameOverlayRenderer64.dll", // Steam
-   L"DiscordHook64.dll",
-   L"nvspcap64.dll", // NVIDIA overlay
-};
-
-// When the set changes: overlays are often injected after the first swapchain
-void LogOverlays()
-{
-   std::string loaded;
-   for (const wchar_t* name : OVERLAY_MODULES)
-   {
-      if (GetModuleHandleW(name))
-         loaded += (loaded.empty() ? "" : ", ") + Utils::Strings::ToUtf8(name);
-   }
-   static std::mutex mutex;
-   static std::string logged;
-   std::scoped_lock lock(mutex);
-   if (loaded != logged)
-   {
-      Log::Info("DXGI: overlays loaded: {}", loaded.empty() ? "none" : loaded);
-      logged = loaded;
-   }
 }
 
 DXGI_SWAP_CHAIN_DESC Describe(IDXGISwapChain* swapchain, const Presenter& presenter, const char* event)
@@ -247,6 +220,7 @@ void PreCreateSwapChain(IUnknown* creator, DXGI_SWAP_CHAIN_DESC& desc, std::opti
       (known_api && Game::Registry::GetSupportedApis().Has(*known_api)) ? known_api : GetCreatorApi(creator);
    if (!api)
       return;
+   Effects::FG::OnCreateSwapchain();
    if (Game::Registry::GetEvents().on_create_swapchain)
    {
       Game::SwapchainDesc reported = {*api, desc.BufferDesc.Format, desc.BufferCount, desc.Flags, desc.SwapEffect, desc.SampleDesc.Count, desc.Windowed != FALSE};
@@ -276,6 +250,7 @@ void PreCreateSwapChainForHwnd(IUnknown* creator, DXGI_SWAP_CHAIN_DESC1& desc, D
    const std::optional<Api> api = GetCreatorApi(creator);
    if (!api)
       return;
+   Effects::FG::OnCreateSwapchain();
    if (Game::Registry::GetEvents().on_create_swapchain)
    {
       Game::SwapchainDesc reported = {*api, desc.Format, desc.BufferCount, desc.Flags, desc.SwapEffect, desc.SampleDesc.Count, fullscreen_desc.Windowed != FALSE};
@@ -390,7 +365,7 @@ void PostCreateSwapChain(IDXGISwapChain* swapchain, IUnknown* creator)
       RetirePhysicalSwapchain(swapchain);
       return;
    }
-   LogOverlays();
+   System::Modules::LogOverlays();
    ReportInitSwapchain(swapchain, *presenter, false);
 }
 
@@ -596,7 +571,7 @@ HRESULT PostResizeBuffers(IDXGISwapChain* swapchain, HRESULT result)
    }
    else
       Resources::Database::Invalidate(device, Resources::Database::Invalidation::SwapchainResize);
-   LogOverlays();
+   System::Modules::LogOverlays();
    ReportInitSwapchain(swapchain, *presenter, true);
    return result;
 }

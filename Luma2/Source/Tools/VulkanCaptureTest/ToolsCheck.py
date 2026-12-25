@@ -165,6 +165,8 @@ def check_debug_draw(index):
         check(name + "'s format", state.get("format") == "_".join(("".join(f"{channel}{bits}" for channel in "RGBA"), "SINT")), state)
     expect("the option back", "debug_draw", options="abs=0")
     shown("a target of floats after them", [encoded(0.5), 0, 0], index=index["SubSecondPS"])
+    shown("an image the compute queue wrote", [encoded(0.25), 0, 0], index=index["DepthCS"], view="uav", slot=2)
+    shown("a target after the other queue's", [encoded(0.5), 0, 0], index=index["SubSecondPS"])
     refused("a buffer", "it's a buffer", index=index["BufferCS"], view="uav", slot=4)
     refused("a view that isn't bound", "the call has no srv at slot 9", index=index["SecondaryFirstPS"], view="srv", slot=9)
     refused("a secondary command buffer's draw", "secondary command buffer's render pass, which can't be split", index=index["SecondaryLastPS"])
@@ -472,6 +474,9 @@ def check_other_tools():
     expect("super resolution back", "set_setting", name="Luma.SuperResolution.Provider", value="1")
     fails("the motion vector patches", "motion vector module", "mv_patches")
     fails("a recipe that isn't", "no recipe", "set_recipe", identity="PS/none.recipe.yml", enabled=True)
+    fails("a shader's action that isn't", "'action' is normal", "shader_state", hash=by_name["MsaaPS"], variant="original", action="none")
+    kept = expect("the shader after it", "shader_state", hash=by_name["MsaaPS"])
+    check("keeps its variant", kept.get("forced") == "auto", kept)
     fails("a hitch that isn't", "no such report", "hitch_get", id=12345)
     fails("Luma's UI texture", "'view' must be", "read_resource", view="ui")
 
@@ -557,6 +562,7 @@ def check_queues():
                         check(name + "'s values", np.abs(found - wanted).max() < 0.05, (found, wanted))
             if mode == "SDR":
                 shown("a target", [encoded(0.5), 0, 0], hash=own["SubSecondPS"], options="tonemap=0,auto_gamma=0")
+                shown("an image of the compute queue", [encoded(0.25), 0, 0], hash=own["DepthCS"], view="uav", slot=2)
                 expect("the debug draw off", "debug_draw", off=True)
             texel(f"{mode}: an image the compute queue wrote", [0.25, 0, 0, 1], hash=own["DepthCS"], view="uav", slot=2)
             expect(f"{mode}: more frames", "wait_frames", frames=100)

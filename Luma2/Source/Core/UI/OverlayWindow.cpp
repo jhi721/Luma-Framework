@@ -277,12 +277,11 @@ void DrawFgState(const Effects::FG::RuntimeInfo& fg)
    {
       if (fg.using_d3d12_proxy)
          Widgets::Tag(std::format("{} DX12 presenter active", Icons::INFO), Tone::Info,
-            "Frame generation is off. DX11 still copies each frame to the existing DX12 swapchain. Restart with Off to present directly.");
+            "Frame generation is off. DX11 still copies each frame to the existing DX12 swapchain. Restart the game with it off to present directly.");
       return;
    }
-   // The provider row's own Restart tag decides: only a change since launch that this swapchain can't apply live
-   const Settings::Setting* provider_setting = Settings::Find(Effects::FG::Keys::FG_PROVIDER.key);
-   const bool restart_pending = provider_setting && Settings::IsRestartPending(*provider_setting);
+   // As the rows' own Restart tags: only a change since launch that this swapchain can't apply live
+   const bool restart_pending = Effects::FG::IsRestartPending();
    if (!fg.active_provider)
    {
       if (restart_pending)
@@ -341,7 +340,6 @@ void DrawD3D11SettingsRow(const Settings::Setting& setting)
       using Effects::FG::Provider;
       std::array<bool, size_t(Provider::Count)> required;
       required.fill(true);
-      required[size_t(Provider::Off)] = false;
       DrawInteropRow<Provider>(setting, required);
    }
    else
@@ -370,6 +368,7 @@ void DrawSection(const SettingsSection& section, std::optional<bool> force_open,
       const Effects::SR::RuntimeInfo sr = Effects::SR::GetRuntimeInfo();
       if (sr.provider != Effects::SR::Provider::None)
       {
+         const std::string refusal = Effects::SR::GetRefusal(sr);
          if (sr.drew_this_frame && sr.active_provider != Effects::SR::Type::None)
          {
             const std::string res = (sr.last_draw.render_width == sr.settings.output_width && sr.last_draw.render_height == sr.settings.output_height)
@@ -380,15 +379,19 @@ void DrawSection(const SettingsSection& section, std::optional<bool> force_open,
          }
          else if (sr.active_provider == Effects::SR::Type::None)
          {
-            const std::string refusal = Effects::SR::GetRefusal(sr);
-            Widgets::Tag(std::format("{} {}", Icons::WARNING, refusal.empty() ? "No active super resolution provider" : refusal), Tone::Warning,
-               "Check provider availability and initialization in the Super Resolution settings and Luma log");
+            if (refusal.empty())
+               Widgets::Tag(std::format("{} No active super resolution provider", Icons::WARNING), Tone::Warning,
+                  "Check provider availability and initialization in the Super Resolution settings and Luma log");
          }
          else
          {
             Widgets::Tag(std::format("{} {} Ready (inactive in current scene)", Icons::WARNING, Effects::SR::GetTypeName(sr.active_provider)), Tone::Warning,
                "Super Resolution is initialized but did not draw on the last frame (e.g. menu or unsupported pass)");
          }
+         if (!refusal.empty())
+            Widgets::Tag(std::format("{} {}", Icons::WARNING, refusal), Tone::Warning,
+               std::format("{}Asked again {}.", sr.active_provider == Effects::SR::Type::None ? "" : std::format("{} runs instead, your choice is kept. ", Effects::SR::GetTypeName(sr.active_provider)),
+                  Effects::SR::GetRetry(sr)));
       }
    }
    if (section.id == Settings::Section::FrameGeneration)

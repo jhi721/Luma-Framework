@@ -1,8 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <format>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -53,11 +56,47 @@ struct Info
 };
 #endif
 
-template <typename Resource>
+// From a mirror (or its view) to the game's, null once the game destroyed it: Luma's stays bound without it
+template <typename Object>
+struct OriginalLink
+{
+   std::atomic<Object*> original = nullptr;
+};
+
+// On the original
+template <typename Object>
+struct OriginalLinkOwner
+{
+   std::shared_ptr<OriginalLink<Object>> link;
+
+   ~OriginalLinkOwner() { link->original = nullptr; }
+};
+
+// On its mirrors, also the ones another replaced
+template <typename Object>
 struct OriginalState
 {
-   Resource* original = nullptr;
+   std::shared_ptr<OriginalLink<Object>> link;
 };
+
+template <typename Object>
+void LinkOriginal(Object* mirror, Object* original)
+{
+   const OriginalLinkOwner<Object>* owner = Hooks::Lifetime::GetOrCreateState<OriginalLinkOwner<Object>>(original, [original] {
+      auto link = std::make_shared<OriginalLink<Object>>();
+      link->original = original;
+      return new OriginalLinkOwner<Object>{std::move(link)};
+   });
+   if (owner)
+      Hooks::Lifetime::SetState<OriginalState<Object>>(mirror, owner->link);
+}
+
+template <typename Object>
+Object* FindLinkedOriginal(Object* mirror)
+{
+   const auto* state = Hooks::Lifetime::GetState<OriginalState<Object>>(mirror);
+   return state ? state->link->original.load() : nullptr;
+}
 
 enum class CopyAction : uint8_t
 {
@@ -188,7 +227,7 @@ void AttachMirror(Resource* original, OwnedResource mirror, const Upgrade::Textu
 {
    const int64_t bytes = int64_t(EstimateBytes(mirror_info));
    const bool scaled = mirror_info.width != original_info.width || mirror_info.height != original_info.height;
-   Hooks::Lifetime::SetState<OriginalState<Resource>>(mirror.Get(), original);
+   LinkOriginal<Resource>(mirror.Get(), original);
    // Count before attachment: a failed SetState destroys the state and rolls these counters back.
    CountMirror(1, bytes);
    if (scaled)
@@ -216,13 +255,47 @@ Resource* FindMirror(Resource* resource)
    return state ? state->mirror.Get() : nullptr;
 }
 
+// The rules made it, or the one it replaced: the texture gets it back when a scaled one goes
+template <typename Resource, typename OwnedResource>
+bool IsRuleMirror(const MirrorState<Resource, OwnedResource>& state)
+{
+   return state.was_rule_mirror || state.origin.kind == Chains::OriginKind::Rule || state.origin.kind == Chains::OriginKind::CustomDimensions;
+}
+
+// What the rules make of a texture that had a rule's mirror. Forced when they don't match it now: it had one already, and Luma's back buffer has one without matching them.
+inline std::optional<Upgrade::UpgradeInfo> GetRestoredUpgrade(const Upgrade::TextureInfo& original, const Upgrade::FrameState& frame_state)
+{
+   Upgrade::UpgradeOptions options = {.allow_writable_sr = Chains::GetMode() >= Chains::Mode::Direct, .mirror = true};
+   if (const std::optional<Upgrade::UpgradeInfo> upgrade = Upgrade::GetUpgradeInfo(original, frame_state, options))
+      return upgrade;
+   options.force_format = true;
+   return Upgrade::GetUpgradeInfo(original, frame_state, options);
+}
+
+// One of a rule's custom dimensions, which are still the ones the texture gets: the scaling isn't what sized it
+template <typename Resource, typename OwnedResource>
+bool KeepsCustomDimensions(const MirrorState<Resource, OwnedResource>& state, const Upgrade::FrameState& frame_state)
+{
+   if (state.origin.kind != Chains::OriginKind::CustomDimensions)
+      return false;
+   const std::optional<Upgrade::UpgradeInfo> upgrade = GetRestoredUpgrade(state.original_info, frame_state);
+   return upgrade && upgrade->resized && upgrade->upgraded.width == state.info.width && upgrade->upgraded.height == state.info.height;
+}
+
+template <typename Resource, typename OwnedResource>
+Math::float2 GetMirrorScale(const MirrorState<Resource, OwnedResource>* state)
+{
+   if (!state || !state->is_scaled)
+      return {1.f, 1.f};
+   return {float(state->info.width) / float(std::max(state->original_info.width, 1u)), float(state->info.height) / float(std::max(state->original_info.height, 1u))};
+}
+
 template <typename Resource>
 Resource* FindOriginal(Resource* mirror)
 {
    if (!mirror || !HasAnyMirrors())
       return nullptr;
-   const auto* state = Hooks::Lifetime::GetState<OriginalState<Resource>>(mirror);
-   return state ? state->original : nullptr;
+   return FindLinkedOriginal(mirror);
 }
 
 template <typename Resource, typename GetFormatFn>

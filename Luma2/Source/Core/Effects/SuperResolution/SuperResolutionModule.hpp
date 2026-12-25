@@ -101,7 +101,8 @@ struct Capabilities
    std::string provider_version;
    uint32_t fsr4_supported_models = 0;
    bool requires_dx12_interop = false;
-   std::string refusal; // Vulkan: why it can't run what the game draws now, empty when it can
+   std::string refusal; // Vulkan: why it can't run what the game draws, empty when it can. Another one runs until it's asked again.
+   uint32_t retry_seconds = 0; // Until then it isn't asked again
 };
 
 struct DrawParams
@@ -258,7 +259,10 @@ Trace::Capture::SrInfo DescribeDraw(const Record& record, const Prepared& prepar
 
 float GetMipLODBias(float render_height, float output_height);
 
+// The supported ones in the order they're wanted: the user's choice, then Auto's. Type::None after the last.
+std::array<Type, TYPE_COUNT> GetProviderOrder(Provider provider, const std::array<Capabilities, TYPE_COUNT>& backends);
 Type GetAutoProvider(const std::array<Capabilities, TYPE_COUNT>& backends);
+// The first of the order that isn't refused. The saved choice stays what the user picked.
 Type ResolveActiveProvider(Provider provider, const std::array<Capabilities, TYPE_COUNT>& backends);
 SettingsData BuildSettingsData(const Options& options, const Resolutions& resolutions, const DrawOverrides& overrides);
 DrawParams BuildDrawParams(const Resolutions& resolutions, const Camera& camera, const Timing& timing, const DrawOverrides& overrides);
@@ -278,8 +282,24 @@ Hooks::D3D12::Functions GetD3D12Functions();
 // Runtime status snapshot (any thread) for UI, luma_status, and luma_sr_state
 void PublishRuntimeInfo(const RuntimeInfo& info);
 RuntimeInfo GetRuntimeInfo();
-// Why the user's choice doesn't run what the game draws now, Auto's first one. Empty when that's not why.
+// Why the user's choice, or Auto's first one, doesn't run what the game draws. Empty when it runs, or when that's not why.
 std::string GetRefusal(const RuntimeInfo& info);
+// When that one is asked again, empty without a refusal
+std::string GetRetry(const RuntimeInfo& info);
+
+// What the user picked for the providers: after a change, what they refused is asked again
+struct Selection
+{
+   Provider provider = Provider::None;
+   uint32_t dlss_preset = 0;
+   int32_t fsr4_model = 0;
+   int32_t luma_taa_quality = 0;
+   int32_t auto_exposure = 0;
+
+   bool operator==(const Selection&) const = default;
+};
+
+Selection GetSelection();
 std::array<bool, size_t(Provider::Count)> GetD3D11InteropRequirements();
 } // namespace SR
 } // namespace Effects

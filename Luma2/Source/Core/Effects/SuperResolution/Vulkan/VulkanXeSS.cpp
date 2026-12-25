@@ -116,11 +116,18 @@ std::string FindMissing(const Library& library, const Hooks::Vulkan::DeviceDispa
    return Hooks::Vulkan::FindMissingFeature(dispatch.creation, features);
 }
 
-std::expected<std::shared_ptr<Context>, std::string> CreateContext(const State& state)
+// The rest is about what it's asked for, the card or the driver
+bool CanHeal(xess_result_t result)
+{
+   return result == XESS_RESULT_ERROR_DEVICE_OUT_OF_MEMORY || result == XESS_RESULT_ERROR_DEVICE || result == XESS_RESULT_ERROR_OPERATION_IN_PROGRESS ||
+      result == XESS_RESULT_ERROR_UNKNOWN;
+}
+
+std::expected<std::shared_ptr<Context>, Refusal> CreateContext(const State& state)
 {
    const std::shared_ptr<Hooks::Vulkan::DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(state.device);
    if (!dispatch)
-      return std::unexpected("the device is gone");
+      return std::unexpected(Refusal{"the device is gone"});
    auto context = std::make_shared<Context>(state.library);
    xess_result_t result = XESS_RESULT_ERROR_UNKNOWN;
    {
@@ -130,22 +137,22 @@ std::expected<std::shared_ptr<Context>, std::string> CreateContext(const State& 
    }
    if (!Failed(result) && context->handle)
       return context;
-   return std::unexpected(std::format("it made no context ({})", int(result)));
+   return std::unexpected(Refusal{std::format("it made no context ({})", int(result)), CanHeal(result)});
 }
 
-std::expected<void, std::string> InitContext(State& state, uint32_t flags)
+std::expected<void, Refusal> InitContext(State& state, uint32_t flags)
 {
    // One that the GPU may still use isn't initialized again: it lives on in its command buffers
    if (!state.context || state.context->flags)
    {
-      std::expected<std::shared_ptr<Context>, std::string> context = CreateContext(state);
+      std::expected<std::shared_ptr<Context>, Refusal> context = CreateContext(state);
       if (!context)
          return std::unexpected(std::move(context.error()));
       state.context = std::move(*context);
    }
    const std::shared_ptr<Hooks::Vulkan::DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(state.device);
    if (!dispatch)
-      return std::unexpected("the device is gone");
+      return std::unexpected(Refusal{"the device is gone"});
    const SettingsData& settings = state.settings;
    Hooks::Scope::Guard scope;
    std::scoped_lock lock(xess_mutex);
@@ -160,8 +167,9 @@ std::expected<void, std::string> InitContext(State& state, uint32_t flags)
    }
    state.context->flags = flags;
    if (Failed(result))
-      return std::unexpected(std::format("its init failed ({}), {}x{} to {}x{}, flags 0x{:X}", int(result), settings.render_width, settings.render_height,
-         settings.output_width, settings.output_height, flags));
+      return std::unexpected(Refusal{std::format("its init failed ({}), {}x{} to {}x{}, flags 0x{:X}", int(result), settings.render_width, settings.render_height,
+                                        settings.output_width, settings.output_height, flags),
+         CanHeal(result)});
    Log::Info("SR: Vulkan XeSS makes {}x{} from {}x{}, quality {}, flags 0x{:X}", settings.output_width, settings.output_height, settings.render_width, settings.render_height,
       int(params.qualitySetting), flags);
    return {};
@@ -207,11 +215,11 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] VkDevice device)
    state.device = device;
    state.library = std::move(*library);
    // Says whether XeSS runs on the card
-   std::expected<std::shared_ptr<Context>, std::string> context = CreateContext(state);
+   std::expected<std::shared_ptr<Context>, Refusal> context = CreateContext(state);
    if (!context)
    {
       state.library.reset();
-      return refuse(context.error());
+      return refuse(context.error().reason);
    }
    state.context = std::move(*context);
    VkPhysicalDeviceProperties properties = {};
@@ -230,6 +238,7 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] VkDevice device)
 void ReleaseResources(State& state)
 {
    state.context.reset();
+   state.contexts.Clear();
 }
 
 void Deinit(State& state)
@@ -245,8 +254,8 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuf
    if (state.settings != settings)
    {
       // The next one is initialized at the draw: its flags also depend on the inputs
-      if (state.context && state.context->flags)
-         state.context.reset();
+      if (!state.context || state.context->flags)
+         ReleaseResources(state);
       state.settings = settings;
    }
    return true;
@@ -263,14 +272,19 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuffer co
    using View = xess_vk_image_view_info;
    const bool has_exposure = inputs.exposure && !state.settings.auto_exposure;
    const uint32_t flags = XeSSCommon::GetInitFlags(state.settings, has_exposure, inputs.bias_mask != nullptr);
+   if (state.context && state.context->flags)
+      state.context = state.contexts.Find(command_buffer);
    if (!state.context || state.context->flags != flags)
    {
-      if (std::expected<void, std::string> result = InitContext(state, flags); !result)
+      if (state.context)
+         state.contexts.Clear();
+      if (std::expected<void, Refusal> result = InitContext(state, flags); !result)
       {
          state.context.reset();
-         state.refusal = {std::move(result.error())};
+         state.refusal = std::move(result.error());
          return false;
       }
+      state.contexts.Add(state.context);
    }
    Resources::Database::Vulkan::Reference(command_buffer, state.context);
    const float inverse_pre_exposure = params.pre_exposure == 0.f ? 1.f : (1.f / params.pre_exposure);
@@ -284,19 +298,25 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuffer co
       .jitterOffsetX = params.jitter_x,
       .jitterOffsetY = params.jitter_y,
       .exposureScale = has_exposure ? 1.f : inverse_pre_exposure,
-      .resetHistory = uint32_t(params.reset),
+      .resetHistory = params.reset || !state.contexts.HasHistory(),
       .inputWidth = params.render_width,
       .inputHeight = params.render_height,
    };
    Hooks::Scope::Guard scope;
-   std::scoped_lock lock(xess_mutex);
+   std::unique_lock lock(xess_mutex);
    const xess_context_handle_t context = state.context->handle;
    state.library->set_velocity_scale(context, params.mvs_scale.x, params.mvs_scale.y);
    // XeSS takes the texture instead of "exposureScale", so the pre-exposure goes through the multiplier it applies to either
    state.library->set_exposure_multiplier(context, has_exposure ? inverse_pre_exposure : 1.f);
    const xess_result_t result = state.library->execute(context, command_buffer, &execution);
-   if (Failed(result))
-      state.refusal = {std::format("its execution failed ({})", int(result))};
+   lock.unlock(); // A context that goes takes it
+   if (!Failed(result))
+      state.contexts.Use(command_buffer);
+   else
+   {
+      state.refusal = {std::format("its execution failed ({})", int(result)), CanHeal(result)};
+      ReleaseResources(state); // It may take itself for set up
+   }
    return !Failed(result);
 #else
    return false;

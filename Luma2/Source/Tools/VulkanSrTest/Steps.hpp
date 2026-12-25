@@ -15,6 +15,7 @@ enum class Step : int
    Switch, // The provider changes every few frames, then the run's again
    Release, // Another provider until the run's is released, then the run's until the other one is
    Cut, // The scene jumps to the same place from two others, with a reset
+   Dropped, // The provider starts anew, in a command buffer that is recorded again without a submit
    Exposure, // With a model that reads the exposure
    OtherExposure, // The same frames with another one
    // The same frames again, each with one thing more

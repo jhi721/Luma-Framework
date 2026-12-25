@@ -17,13 +17,24 @@ def in_core(*sources):
 
 PROGRAMS = [Program("CompatibilityTest.exe", (os.path.join(SOURCE, "CompatibilityTest.cpp"), *in_core(
                 "Compatibility/Compatibility", "Compatibility/Ngx", "Compatibility/XeSS", "Compatibility/FidelityFX", "Compatibility/FidelityFXFrameGeneration", "Compatibility/Streamline",
-                "Compatibility/Vulkan/VulkanCompatibility", "Effects/SuperResolution/Vulkan/VulkanNgxSession", "Utils/Strings")), OPTIONS),
+                "Compatibility/Vulkan/VulkanCompatibility", "Effects/FrameGeneration/D3D12/D3D12Streamline", "Effects/SuperResolution/Vulkan/VulkanNgxSession", "Utils/Strings")),
+                (*OPTIONS, "/external:I", os.path.join(LUMA2, "External", "Streamline", "include"), "/external:I", os.path.join(EXTERNAL, "FidelityFX", "FG", "Kits", "FidelityFX"), "/DLUMA_USE_STREAMLINE=1")),
             Program("libxess.dll", (os.path.join(SOURCE, "FakeXess.cpp"),), (*OPTIONS, "/LD")),
             Program("ProvidersTest.exe", (os.path.join(SOURCE, "ProvidersTest.cpp"), *in_core(
-                "Effects/SuperResolution/XeSSCommon", "Effects/SuperResolution/Vulkan/VulkanRefusals", "Effects/SuperResolution/Vulkan/VulkanXeSS",
+                "Effects/SuperResolution/XeSSCommon", "Effects/SuperResolution/SuperResolutionFallback", "Effects/SuperResolution/Vulkan/VulkanXeSS",
                 "Hooks/HookScope", "Hooks/Vulkan/VulkanDispatch", "Hooks/Vulkan/VulkanQueues", "Utils/Strings")), (*OPTIONS, "/DLUMA_USE_XESS=1")),
+            Program("amd_fidelityfx_upscaler_vk.dll", (os.path.join(SOURCE, "FakeFsr.cpp"),), (*OPTIONS, "/LD")),
+            # Only the command buffers of the tracking are used: what needs the rest of Core isn't linked
+            Program("FirstUseTest.exe", (os.path.join(SOURCE, "FirstUseTest.cpp"), *in_core(
+                "Compatibility/DXGI/DXGIFidelityFXSpoofing", "Compatibility/Vulkan/VulkanFidelityFXSpoofing",
+                "Effects/SuperResolution/XeSSCommon", "Effects/SuperResolution/FfxCommon", "Effects/SuperResolution/Vulkan/VulkanDlss", "Effects/SuperResolution/Vulkan/VulkanFfxFsr",
+                "Effects/SuperResolution/Vulkan/VulkanNgxSession", "Effects/SuperResolution/Vulkan/VulkanXeSS", "Hooks/HookScope", "Hooks/Vulkan/VulkanDispatch", "Hooks/Vulkan/VulkanQueues",
+                "Tracking/Vulkan/VulkanCommands", "Tracking/Vulkan/VulkanObjects", "Utils/Strings", "Utils/Vulkan/VulkanFormat")),
+                (*OPTIONS, "/external:I", os.path.join(EXTERNAL, "NGX"), "/external:I", os.path.join(EXTERNAL, "FidelityFX"), "/DLUMA_USE_XESS=1", "/DLUMA_USE_NGX=1", "/DLUMA_USE_FSR4=1"),
+                ("/FORCE:UNRESOLVED", "/IGNORE:4006,4088")),
+            Program("SpoofingTest.exe", (os.path.join(SOURCE, "SpoofingTest.cpp"), *in_core("Compatibility/DXGI/DXGIFidelityFXSpoofing", "Compatibility/Vulkan/VulkanFidelityFXSpoofing")), OPTIONS),
             # The parts of the database that need the game's shaders and commands aren't linked: the test never gets there
             Program("ReleaseTest.exe", (os.path.join(SOURCE, "ReleaseTest.cpp"), *in_core(
                 "Resources/ResourceAllocator", "Resources/ResourceDatabase", "Resources/Vulkan/VulkanResourceAllocator", "Resources/Vulkan/VulkanResourceDatabase", "Resources/Vulkan/VulkanCommandArena",
                 "Resources/Vulkan/VulkanLumaCBuffers", "Hooks/Vulkan/VulkanQueues", "Utils/DXGI/DXGIFormat", "Utils/Vulkan/VulkanFormat")), OPTIONS, ("/FORCE:UNRESOLVED", "/IGNORE:4006,4088"))]
-main("LumaCompatibilityTest", PROGRAMS, [("the game's own upscalers", "CompatibilityTest.exe"), ("Luma's upscalers", "ProvidersTest.exe"), ("what isn't used any more", "ReleaseTest.exe")], X64)
+main("LumaCompatibilityTest", PROGRAMS, [("the game's own upscalers", "CompatibilityTest.exe"), ("Luma's upscalers", "ProvidersTest.exe"), ("a command buffer that is dropped", "FirstUseTest.exe"), ("the card of FSR 4", "SpoofingTest.exe"), ("what isn't used any more", "ReleaseTest.exe")], X64)

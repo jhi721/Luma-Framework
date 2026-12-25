@@ -76,6 +76,8 @@ bool HasLatencyMode(const DeviceDispatch& dispatch, const VkSwapchainCreateInfoK
 // After the real swapchain was created from a managed request. False when the game's images couldn't be.
 bool AddMirror(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain, const VkSwapchainCreateInfoKHR& game, const Request& request, HWND window,
    std::span<const VkImage> real_images);
+// Whether the GPU is done with composition's work for it, after at most that long
+bool WaitForMirror(VkSwapchainKHR swapchain, uint64_t timeout_ns);
 void RemoveMirror(VkSwapchainKHR swapchain);
 // The real swapchain goes before the game destroys its handle: only the game's images stay, for as long as they're held
 std::shared_ptr<const void> RetireMirror(VkSwapchainKHR swapchain);

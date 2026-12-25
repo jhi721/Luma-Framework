@@ -281,7 +281,7 @@ std::expected<std::shared_ptr<const Textures>, Refusal> GetTextures(Session& ses
    for (const TextureInfo& info : infos)
    {
       if (info.width && (!instance || !Imports::CanImport(*instance, dispatch.physical_device, get_desc(info))))
-         return std::unexpected(Refusal{std::format("the device can't share a texture of {}x{} with the 64 bit helper (DXGI_FORMAT {})", info.width, info.height, info.format), true});
+         return std::unexpected(Refusal{std::format("the device can't share a texture of {}x{} with the 64 bit helper (DXGI_FORMAT {})", info.width, info.height, info.format)});
    }
    if (!Settle(session))
       return nullptr;
@@ -323,7 +323,7 @@ std::expected<std::shared_ptr<const Textures>, Refusal> GetTextures(Session& ses
          .layout = VK_IMAGE_LAYOUT_GENERAL};
    }
    if (!error.empty())
-      return std::unexpected(Refusal{std::move(error)});
+      return std::unexpected(Refusal{std::move(error), true});
 #if DEVELOPMENT
    GlobalMemoryStatusEx(&after);
    uint64_t size = 0;
@@ -578,7 +578,7 @@ bool Evaluate(State& state, VkCommandBuffer command_buffer, const DrawInputs<Ima
       return false;
    if (const std::string error = Splits::GetSplitError(*dispatch, *recorded); !error.empty())
    {
-      state.refusal = {std::format("the command buffer can't be split for the 64 bit helper: {}", error), true};
+      state.refusal = {std::format("the command buffer can't be split for the 64 bit helper: {}", error)};
       return false;
    }
    if (std::ranges::any_of(SHADERS, [&](uint64_t shader) { return !DB::HasShader(dispatch->device, shader); }))
@@ -622,13 +622,13 @@ bool Evaluate(State& state, VkCommandBuffer command_buffer, const DrawInputs<Ima
    Imports::BeginImages(dispatch->functions, command_buffer, images);
    if (!RecordInputs(command_buffer, *textures, inputs, state.settings, params))
    {
-      state.refusal = {"its passes couldn't be recorded (see Luma.log)"};
+      state.refusal = {"its passes couldn't be recorded (see Luma.log)", true};
       return false;
    }
    Imports::GiveImages(dispatch->functions, command_buffer, recorded->queue_family, images);
    if (const std::expected<void, std::string> split = Splits::Split(*dispatch, *recorded); !split)
    {
-      state.refusal = {std::format("the command buffer couldn't be split for the 64 bit helper: {}", split.error())};
+      state.refusal = {std::format("the command buffer couldn't be split for the 64 bit helper: {}", split.error()), true};
       return false;
    }
    Imports::TakeImages(dispatch->functions, command_buffer, recorded->queue_family, {&textures->images[OUTPUT].image, 1});
@@ -639,7 +639,7 @@ bool Evaluate(State& state, VkCommandBuffer command_buffer, const DrawInputs<Ima
              .outputs = {*inputs.output_color},
              .groups = {(state.settings.output_width + 7) / 8, (state.settings.output_height + 7) / 8, 1}}))
    {
-      state.refusal = {"its passes couldn't be recorded (see Luma.log)"};
+      state.refusal = {"its passes couldn't be recorded (see Luma.log)", true};
       return false;
    }
    recorded->upscaled.push_back(std::make_shared<const RecordedDraw>(RecordedDraw{.session = state.session,

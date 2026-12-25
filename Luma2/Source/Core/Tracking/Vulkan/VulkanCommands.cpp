@@ -551,6 +551,21 @@ void OnWriteBuffer(const DeviceDispatch& dispatch, VkCommandBuffer command_buffe
    found->state.buffer_writes.push_back({std::move(target), offset, size});
 }
 
+std::shared_ptr<FirstUse> AddFirstUse(VkCommandBuffer command_buffer)
+{
+   auto added = std::make_shared<FirstUse>();
+   const DeviceDispatch* const dispatch = Hooks::Vulkan::FindDeviceCached(command_buffer);
+   if (CommandBuffer* const found = dispatch ? FindCommandBuffer(*dispatch, command_buffer) : nullptr)
+      found->first_uses.push_back(added);
+   return added;
+}
+
+void GetFirstUses(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, std::vector<std::shared_ptr<FirstUse>>& first_uses)
+{
+   if (const std::shared_ptr<const CommandBuffer> found = dispatch.objects->command_buffers.Find(command_buffer))
+      first_uses.append_range(found->first_uses);
+}
+
 void OnSubmitWrites(const DeviceDispatch& dispatch, std::span<const VkCommandBuffer> command_buffers)
 {
    for (size_t i = 0; dispatch.motion_vectors && i < command_buffers.size(); i++)
@@ -903,9 +918,11 @@ void OnExecuteCommands(const DeviceDispatch& dispatch, VkCommandBuffer command_b
    // But the images are where they left them
    for (const VkCommandBuffer secondary : secondaries)
    {
-      const std::shared_ptr<const CommandBuffer> executed = dispatch.objects->restores || dispatch.motion_vectors ? dispatch.objects->command_buffers.Find(secondary) : nullptr;
+      const std::shared_ptr<const CommandBuffer> executed =
+         dispatch.objects->restores || dispatch.motion_vectors || dispatch.upscalers ? dispatch.objects->command_buffers.Find(secondary) : nullptr;
       if (!executed)
          continue;
+      found->first_uses.append_range(executed->first_uses);
       if (dispatch.objects->restores)
          state.layouts.append_range(executed->state.layouts);
       state.buffer_writes.append_range(executed->state.buffer_writes);

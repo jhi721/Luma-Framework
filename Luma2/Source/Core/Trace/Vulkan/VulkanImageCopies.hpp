@@ -15,7 +15,7 @@ namespace DebugDraw {
 namespace Vulkan {
 using Hooks::Vulkan::DeviceDispatch;
 
-// Null when the device doesn't support it
+// For all of the device's queue families: a game's compute queue can write what composition reads. Null when the device doesn't support it.
 std::optional<Resources::Allocator::Vulkan::AllocatedImage> CreateImage(const DeviceDispatch& dispatch, const VkImageCreateInfo& info);
 // What RecordCopy copies the range of the image to, for views of `view_format`
 VkImageCreateInfo GetCopyInfo(const Tracking::Vulkan::Image& image, VkFormat view_format, const VkImageSubresourceRange& range);

@@ -43,6 +43,23 @@ struct Objects
    Hooks::Vulkan::DeviceFunctions functions;
    std::vector<std::array<Way, 2>> images; // To the graphics queue and back
 
+   bool WaitForWork(uint64_t timeout_ns)
+   {
+      for (std::array<Way, 2>& ways : images)
+      {
+         for (Way& way : ways)
+         {
+            for (Half& half : way)
+            {
+               if (half.in_flight && !Hooks::Vulkan::IsOver(functions, device, half.fence, timeout_ns))
+                  return false;
+               half.in_flight = false;
+            }
+         }
+      }
+      return true;
+   }
+
    ~Objects()
    {
       Hooks::Scope::Guard scope;
@@ -233,6 +250,17 @@ VkSemaphore QueueTransfer::End(std::span<const VkSemaphore> wait_semaphores)
    if (!Move(true, wait_semaphores, semaphore) && !failure_logged.exchange(true))
       Log::Error("Swapchain: the images couldn't go back to the queue the game presents on");
    return semaphore;
+}
+
+bool WaitForTransfer(VkSwapchainKHR swapchain, uint64_t timeout_ns)
+{
+   std::shared_ptr<Objects> found;
+   {
+      std::scoped_lock lock(objects_mutex);
+      if (const auto entry = objects.find(swapchain); entry != objects.end())
+         found = entry->second;
+   }
+   return !found || found->WaitForWork(timeout_ns);
 }
 
 void RemoveTransfer(VkSwapchainKHR swapchain)

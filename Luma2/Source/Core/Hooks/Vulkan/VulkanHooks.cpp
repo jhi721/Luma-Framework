@@ -38,6 +38,7 @@
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 #include "Hooks/Vulkan/VulkanExportHooks.hpp"
 #include "Hooks/Vulkan/VulkanFeatureHooks.hpp"
+#include "Hooks/Vulkan/VulkanLateSwapchains.hpp"
 #include "Hooks/Vulkan/VulkanQueues.hpp"
 #include "Hooks/Vulkan/VulkanRequirements.hpp"
 #include "Log/Log.hpp"
@@ -310,6 +311,8 @@ VkResult VKAPI_CALL DetourCreateWin32SurfaceKHR(VkInstance instance, const VkWin
    return result;
 }
 
+void DestroyLateSwapchains(VkDevice device, VkSurfaceKHR surface, uint64_t timeout_ns);
+
 void VKAPI_CALL DetourDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks* allocator)
 {
    const std::shared_ptr<InstanceDispatch> dispatch = Vulkan::FindInstance(instance);
@@ -317,6 +320,12 @@ void VKAPI_CALL DetourDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surfac
    if (IsFollowed())
       Vulkan::UnregisterSurface(surface);
    Scope::Guard scope;
+   DestroyLateSwapchains(VK_NULL_HANDLE, surface, 2'000'000'000);
+   if (Vulkan::LateSwapchains::Has(surface))
+   {
+      Log::Warning("Vulkan: a surface stays, the GPU still works on a swapchain of it that the game destroyed");
+      return;
+   }
    if (next)
       next(instance, surface, allocator);
 }
@@ -454,6 +463,7 @@ void VKAPI_CALL DetourDestroyDevice(VkDevice device, const VkAllocationCallbacks
    Scope::Guard scope;
    if (followed && dispatch)
    {
+      DestroyLateSwapchains(device, VK_NULL_HANDLE, UINT64_MAX); // The game's own work is over, and so is Luma's soon
       Shaders::Variants::Vulkan::ShaderObjects::OnDestroyDevice(device);
       Shaders::Variants::Vulkan::OnDestroyDevice(device);
       Handlers::Vulkan::OnDeviceDestroyed(device);
@@ -515,6 +525,23 @@ void ReleaseSwapchain(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain)
    Tracking::Vulkan::RemoveSwapchainImages(*dispatch.objects, swapchain);
 }
 
+void DestroySwapchain(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain, const VkAllocationCallbacks* allocator)
+{
+   ReleaseSwapchain(dispatch, swapchain);
+   Handlers::Vulkan::ReleaseOutput();
+   dispatch.destroy_swapchain(dispatch.device, swapchain, allocator);
+}
+
+// See TakeFinished
+void DestroyLateSwapchains(VkDevice device, VkSurfaceKHR surface, uint64_t timeout_ns)
+{
+   while (const std::optional<Vulkan::LateSwapchains::Entry> late = Vulkan::LateSwapchains::TakeFinished(device, surface, timeout_ns))
+   {
+      if (const std::shared_ptr<DeviceDispatch> dispatch = Vulkan::FindDevice(late->device))
+         DestroySwapchain(*dispatch, late->swapchain, late->allocator ? &*late->allocator : nullptr);
+   }
+}
+
 VkResult VKAPI_CALL DetourCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* create_info,
    const VkAllocationCallbacks* allocator, VkSwapchainKHR* swapchain)
 {
@@ -542,6 +569,12 @@ VkResult VKAPI_CALL DetourCreateSwapchainKHR(VkDevice device, const VkSwapchainC
    }
    if (Effects::FG::Vulkan::IsRetired(*dispatch, create_info->oldSwapchain))
       game_info.oldSwapchain = VK_NULL_HANDLE;
+   {
+      Scope::Guard scope;
+      DestroyLateSwapchains(device, VK_NULL_HANDLE, 0);
+   }
+   if (game_info.oldSwapchain == VK_NULL_HANDLE)
+      game_info.oldSwapchain = Vulkan::LateSwapchains::Replace(create_info->surface);
    Swapchains::Request request;
    Swapchains::MakeRequest(*dispatch, *create_info, window, windowed, request);
    VkSwapchainCreateInfoKHR used_info = request.info;
@@ -594,7 +627,10 @@ VkResult VKAPI_CALL DetourCreateSwapchainKHR(VkDevice device, const VkSwapchainC
          images = dispatch->GetSwapchainImages(*swapchain);
    }
    if (result != VK_SUCCESS)
+   {
+      Handlers::Vulkan::ReleaseOutput(); // Frame generation's old one is gone already
       return result;
+   }
 
    Scope::Guard scope;
    Resources::Upgrade::Vulkan::SetSwapchain(*dispatch, *create_info, request.managed ? Swapchains::GetGameImagesInfo(*dispatch, *create_info).imageFormat : used_info.imageFormat);
@@ -655,9 +691,21 @@ void VKAPI_CALL DetourDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapch
    Scope::Guard scope;
    if (Effects::FG::Vulkan::ForgetRetired(*dispatch, swapchain))
       return;
-   if (swapchain != VK_NULL_HANDLE)
-      ReleaseSwapchain(*dispatch, swapchain);
-   dispatch->destroy_swapchain(device, swapchain, allocator);
+   if (swapchain == VK_NULL_HANDLE)
+      return;
+   // Usually it's over: the game waited for its own. Frame generation has a swapchain of its own, which waits by itself.
+   const std::optional<Display::Swapchain::Vulkan::SwapchainInfo> info = Display::Swapchain::Vulkan::Find(swapchain);
+   if (info && !Effects::FG::Vulkan::OwnsSwapchain(*dispatch, swapchain) && !Handlers::Vulkan::WaitForSwapchain(swapchain, 100'000'000))
+   {
+      Log::Info("Vulkan: swapchain {} stays until the GPU is done with it", reinterpret_cast<const void*>(swapchain));
+      Vulkan::LateSwapchains::Add({.device = device,
+         .swapchain = swapchain,
+         .surface = info->surface,
+         .allocator = allocator ? std::optional(*allocator) : std::nullopt,
+         .replaced = Display::Swapchain::Vulkan::IsReplaced(swapchain)});
+      return;
+   }
+   DestroySwapchain(*dispatch, swapchain, allocator);
 }
 
 VkResult VKAPI_CALL DetourAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t* index)
@@ -753,6 +801,7 @@ VkResult VKAPI_CALL DetourQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR*
       return present(present_info);
 
    Scope::Guard scope;
+   DestroyLateSwapchains(dispatch->device, VK_NULL_HANDLE, 0);
    VkPresentInfoKHR modified = *present_info;
    const VkSemaphore semaphore = Handlers::Vulkan::PrePresent(*dispatch, queue, *present_info);
    if (semaphore != VK_NULL_HANDLE)

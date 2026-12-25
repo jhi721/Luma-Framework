@@ -27,6 +27,10 @@ bool PreCreateSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapcha
 // `game` is what the game asked for
 void PostCreateSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, const Display::Swapchain::Vulkan::SwapchainInfo& info, const VkSwapchainCreateInfoKHR& game);
 void OnDestroySwapchain(VkSwapchainKHR swapchain);
+// Whether the GPU is done with Luma's work for its presents, after about that long: before that nothing of it may be destroyed
+bool WaitForSwapchain(VkSwapchainKHR swapchain, uint64_t timeout_ns);
+// After one is gone that no other replaces: the last one's monitor gets its own output mode back
+void ReleaseOutput();
 
 // Runs per-frame Core work, Game::Events::on_present, and draws Luma's composition and overlay on every swapchain of the present.
 // Returns the semaphore the present has to wait for instead of its own if work was submitted, else VK_NULL_HANDLE.

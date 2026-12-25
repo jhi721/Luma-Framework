@@ -34,13 +34,17 @@ struct ContextChainState
 
 std::optional<Upgrade::TextureInfo> DescribeResource(ID3D11Resource* resource);
 using Upgrade::GetFrameState;
+// On the immediate context's thread. `at_draw`: right before the draw or dispatch it's for.
 bool MaterializeChainMirror(ID3D11Device* device, ID3D11Resource* resource, const Upgrade::TextureInfo& original_info, const Upgrade::TextureInfo& mirror_info,
-   Chains::Origin origin);
+   Chains::Origin origin, bool at_draw = true);
 void QueueDeferredChainMirror(ID3D11Device* device, ID3D11Resource* resource, const Upgrade::TextureInfo& original_info, const Upgrade::TextureInfo& mirror_info,
    Chains::Origin origin);
 void TryPropagateDirectChain(ID3D11DeviceContext* context, ID3D11Resource* destination, ID3D11Resource* source);
 bool HasSuspendedRuleMirrors();
-bool TryRestoreSuspendedRuleMirror(ID3D11Device* device, ID3D11Resource* resource);
+// Any thread. True: it has a mirror now.
+bool TryRestoreSuspendedRuleMirror(ID3D11DeviceContext* context, ID3D11Resource* resource);
+// Into a mirror that was just made, what its texture had until then: `source` is the mirror it replaces, or the game's texture
+void LoadMirror(ID3D11DeviceContext* context, ID3D11Resource* mirror, ID3D11Resource* source);
 } // namespace Internal
 } // namespace D3D11
 } // namespace Mirrors

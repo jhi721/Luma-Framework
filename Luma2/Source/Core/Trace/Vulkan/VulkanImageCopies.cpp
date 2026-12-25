@@ -27,7 +27,17 @@ std::optional<Resources::Allocator::Vulkan::AllocatedImage> CreateImage(const De
          VK_SUCCESS ||
       !(limits.sampleCounts & info.samples))
       return std::nullopt;
-   auto allocated = Resources::Allocator::Vulkan::Allocate(Resources::Database::Vulkan::GetOwner(dispatch), info);
+   std::vector<uint32_t> families = dispatch.creation.queue_families;
+   std::ranges::sort(families);
+   families.erase(std::ranges::unique(families).begin(), families.end());
+   VkImageCreateInfo shared = info;
+   if (families.size() > 1)
+   {
+      shared.sharingMode = VK_SHARING_MODE_CONCURRENT;
+      shared.queueFamilyIndexCount = uint32_t(families.size());
+      shared.pQueueFamilyIndices = families.data();
+   }
+   auto allocated = Resources::Allocator::Vulkan::Allocate(Resources::Database::Vulkan::GetOwner(dispatch), shared);
    return allocated ? std::optional(std::move(*allocated)) : std::nullopt;
 }
 

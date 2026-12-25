@@ -40,6 +40,7 @@ struct alignas(4) DisplayConfigSetSdrWhiteLevel
 // Luma's own factory, from the system's dxgi.dll: the game's may be a proxy's
 ComPtr<IDXGIFactory1> factory;
 std::atomic<uint32_t> change_count = 0; // Factories that went stale
+std::atomic<bool> wants_hdr10_plus = false;
 
 void CountChange()
 {
@@ -265,9 +266,11 @@ void EngageHdr10PlusGaming(NvapiDisplay& display)
 
 void UpdateHdr10PlusGaming(const Info* display, bool hdr)
 {
+   const bool enable = display && display->hdr_enabled && hdr;
+   if (wants_hdr10_plus.exchange(enable) != enable)
+      Log::Info("Display: HDR10+ Gaming is {} of the monitor", enable ? "asked" : "no longer asked");
 #if LUMA_USE_NVAPI
    std::scoped_lock lock(nvapi_mutex);
-   const bool enable = display && display->hdr_enabled && hdr;
    for (NvapiDisplay& previous : nvapi_displays)
    {
       const bool same_monitor = display && display->monitor == previous.monitor;
@@ -277,6 +280,11 @@ void UpdateHdr10PlusGaming(const Info* display, bool hdr)
    if (enable)
       EngageHdr10PlusGaming(FindNvapiDisplay(display->monitor));
 #endif
+}
+
+bool WantsHdr10PlusGaming()
+{
+   return wants_hdr10_plus;
 }
 
 Info Query(HWND window, IDXGIOutput* output)

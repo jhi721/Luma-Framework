@@ -327,12 +327,9 @@ Viewport RescaleViewport(const Viewport& viewport, Math::float2 scale)
 
 Rect RescaleRect(const Rect& rect, Math::float2 scale)
 {
-   return {
-      int32_t(std::lround(double(rect.left) * double(scale.x))),
-      int32_t(std::lround(double(rect.top) * double(scale.y))),
-      int32_t(std::lround(double(rect.right) * double(scale.x))),
-      int32_t(std::lround(double(rect.bottom) * double(scale.y))),
-   };
+   // Some games leave the scissor as large as it can be
+   const auto rescale = [](int32_t edge, float edge_scale) { return int32_t(std::clamp(std::round(double(edge) * double(edge_scale)), double(INT32_MIN), double(INT32_MAX))); };
+   return {rescale(rect.left, scale.x), rescale(rect.top, scale.y), rescale(rect.right, scale.x), rescale(rect.bottom, scale.y)};
 }
 
 Box RescaleBox(const Box& box, Math::float2 scale)

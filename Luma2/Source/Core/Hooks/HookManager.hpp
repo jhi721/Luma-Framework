@@ -143,6 +143,8 @@ void Declare(std::span<const Hook> hooks);
 // Never loads a dll: safe under the loader lock
 void InstallPending();
 void OnModuleLoaded(std::wstring_view name);
+// From the loader's notification, with the dll's size: its hooks are gone with it
+void OnModuleUnloaded(const void* base, size_t size);
 
 // Where a jump at `code` leads, through the relays hookers put before their detour (E9, EB, FF 25, mov rax/jmp rax). Null if it isn't one.
 const void* FollowJump(const void* code);

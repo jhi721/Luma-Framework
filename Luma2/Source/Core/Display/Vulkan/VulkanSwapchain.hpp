@@ -79,6 +79,10 @@ void TrackCreated(const SwapchainInfo& info);
 void TrackDestroyed(VkSwapchainKHR swapchain);
 void ForgetDevice(VkDevice device);
 std::optional<SwapchainInfo> Find(VkSwapchainKHR swapchain);
+// Any device's
+bool HasSwapchains();
+// Whether the surface has another one that was created after it, and so has its window
+bool IsReplaced(VkSwapchainKHR swapchain);
 } // namespace Vulkan
 } // namespace Swapchain
 } // namespace Display

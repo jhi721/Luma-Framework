@@ -649,7 +649,7 @@ std::expected<VkImageView, std::string> MakeView(CommandArena& arena, const Imag
    VkImageViewCreateInfo info = described.info;
    const VkImageViewUsageCreateInfo usage = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = described.usage};
    info.pNext = described.usage ? &usage : nullptr;
-   const VkImageView created = image.object ? image.object->GetView({.type = info.viewType, .format = info.format, .range = info.subresourceRange}) : arena.CreateView(info);
+   const VkImageView created = image.object ? image.object->GetView({.type = info.viewType, .format = info.format, .range = info.subresourceRange, .opaque = info.components.a == VK_COMPONENT_SWIZZLE_ONE}) : arena.CreateView(info);
    if (created == VK_NULL_HANDLE)
       return std::unexpected(std::format("it can't be \"{}\" of the shader: the driver refused the view", descriptor.name));
    return created;
@@ -847,7 +847,7 @@ std::expected<LumaCBuffers::Vulkan::TextureBinding, std::string> DescribeView(co
    const bool is_limited = !image.object && !storage && (image.usage & VK_IMAGE_USAGE_STORAGE_BIT) && Utils::Format::Vulkan::IsSrgb(image.format);
    return LumaCBuffers::Vulkan::TextureBinding{.binding = descriptor.slot,
       .layout = image.layout,
-      .info = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image.image, .viewType = view.type, .format = view.format, .subresourceRange = view.range},
+      .info = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image.image, .viewType = view.type, .format = view.format, .components = {.a = image.opaque && !storage ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_IDENTITY}, .subresourceRange = view.range},
       .usage = is_limited ? VkImageUsageFlags(VK_IMAGE_USAGE_SAMPLED_BIT) : 0};
 }
 

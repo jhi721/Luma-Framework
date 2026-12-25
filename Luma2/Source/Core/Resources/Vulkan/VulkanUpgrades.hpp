@@ -269,9 +269,11 @@ void EndPass(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer);
 Math::float2 GetPassScale(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer);
 // The rects of the game's vkCmdClearAttachments in the size of the pass's images. None to use them as they are.
 std::optional<std::vector<VkClearRect>> RescaleClears(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, std::span<const VkClearRect> rects);
-// The driver refused what one of its passes needs, which only the end of the command buffer can tell the game: the pass doesn't fit its
-// framebuffer, so it isn't submitted, whatever the game makes of the error
+// The driver refused what one of its passes needs, which only the end of the command buffer can tell the game: the pass or the pipeline doesn't
+// fit the images, so its draws are left out and it isn't submitted, whatever the game makes of the error
 bool IsRefused(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer);
+// The driver refused a pipeline for the formats of the pass being recorded
+void Refuse(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer);
 // One was, ever
 bool HasRefused(const DeviceDispatch& dispatch);
 // After the driver's end of the pass: the resolves it couldn't do

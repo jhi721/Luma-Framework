@@ -46,10 +46,8 @@ struct PipelineCopy
 // `is_patch`: with the game's entry point instead of an HLSL file's.
 bool SetModule(VkPipelineShaderStageCreateInfo& stage, VkShaderModule module, bool is_patch, std::span<const VkDescriptorSetAndBindingMappingEXT> added, Arena& arena);
 
-// Where the push data a stage reads ends, with descriptor heaps: its mappings' and its code's
+// Where the push data a stage reads ends, with descriptor heaps: its mappings' and its code's (Spirv::Module::push_constants_end)
 uint32_t GetPushDataEnd(const VkPipelineShaderStageCreateInfo& stage, uint32_t code_end);
-// The code's own: a push constant block, and what a mapping puts there of a constant buffer isn't in it
-uint32_t GetPushDataEnd(const Spirv::Module& code);
 
 using Tracking::Vulkan::IsLibrary;
 // Those it's linked from

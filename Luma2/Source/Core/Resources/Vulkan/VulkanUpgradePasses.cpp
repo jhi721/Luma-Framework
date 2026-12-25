@@ -1147,6 +1147,13 @@ bool IsRefused(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
    return recording && recording->refused;
 }
 
+void Refuse(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
+{
+   DeviceState* state = GetActive(dispatch);
+   if (Recording* recording = state ? FindRecording(*state, command_buffer) : nullptr)
+      Refuse(*state, *recording);
+}
+
 bool HasRefused(const DeviceDispatch& dispatch)
 {
    return dispatch.upgrades && dispatch.upgrades->has_refused.load(std::memory_order_relaxed);

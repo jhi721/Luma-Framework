@@ -4,7 +4,8 @@
 #include <optional>
 
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
-#include "Effects/SuperResolution/Vulkan/VulkanRefusals.hpp"
+#include "Effects/SuperResolution/Vulkan/VulkanFirstUses.hpp"
+#include "Effects/SuperResolution/Vulkan/VulkanRequest.hpp"
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 
 namespace Luma {
@@ -21,7 +22,8 @@ struct State
    SettingsData settings;
    VkDevice device = VK_NULL_HANDLE;
    std::shared_ptr<const Library> library; // Its contexts keep it loaded
-   std::shared_ptr<Context> context; // Also held by the command buffers that use it
+   std::shared_ptr<Context> context; // The draw's, also held by the command buffers that use it
+   FirstUses<Context> contexts;
    std::optional<Refusal> refusal; // Why the last draw failed
 };
 

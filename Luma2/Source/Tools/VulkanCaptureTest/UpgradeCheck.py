@@ -27,7 +27,7 @@ UPGRADE_FORMATS = "R8G8B8A8_UNORM, R8G8B8A8_UNORM_SRGB, R8_SNORM, R8G8_SNORM, R1
 SKIPPED = ["depth formats can't be converted", "a copy to a buffer with an upgraded image was skipped", "a blit with an upgraded image was skipped",
            "a copy of an image with an upgraded image was skipped, multisampled images can't be converted", "a secondary command buffer was recorded without its images",
            "goes on running a secondary command buffer without recording it again", "image keeps VkFormat 103, shaders write to it as a storage image, and Luma doesn't take its format out of them",
-           "its result is lost: Luma doesn't know one of the images", "the driver refused a render pass for upgraded images"]
+           "its result is lost: Luma doesn't know one of the images", "the driver refused a render pass for upgraded images", "nor could one that draws nothing: the game is told there's no memory left"]
 SHADERS = ("FillVS", "TopVS", "ColorPS", "TwoPS", "SamplePS", "StorePS", "ReadCS", "AddCS", "CopyCS", "R8CS", "RG8CS", "R16CS", "RG16CS")
 COMPUTE = "its queue isn't a graphics one"
 REASONS = {

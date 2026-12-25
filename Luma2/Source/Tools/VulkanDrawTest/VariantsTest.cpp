@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -790,6 +791,29 @@ void TestHeapRays(Test& test, const char* shader, const GameHeaps* heaps, uint32
    Expect("the replaced shader after it, without another bind", test.Read(SECOND_WORD), wanted);
 }
 
+// Luma's push data goes behind the game's, in the last 24 bytes: a block may end right where they begin
+void TestPushDataEnd(Test& test)
+{
+   const VkDeviceSize size = GetProperties<VkPhysicalDeviceDescriptorHeapPropertiesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_PROPERTIES_EXT).maxPushDataSize;
+   if (size != 256)
+      return Report(false, "the heaps' push data", std::to_string(size) + " bytes, the shaders are for 256");
+   for (const auto& [shader, bytes, wanted] : {std::tuple("HeapFullCS", 232, REPLACED), std::tuple("HeapOverCS", 240, 1u)})
+   {
+      const VkPipeline pipeline = CreateComputePipeline(VK_NULL_HANDLE, LoadShader(shader), shader, &HEAP_PIPELINE);
+      const uint32_t result = test.Run([&](VkCommandBuffer commands) {
+         std::array<uint32_t, 64> data;
+         data.fill(7);
+         const VkDeviceAddress target = GetAddress(test.result.buffer);
+         memcpy(data.data(), &target, sizeof(target));
+         const VkPushDataInfoEXT pushed = {.sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT, .data = {data.data(), size_t(bytes)}};
+         vkCmdPushDataEXT(commands, &pushed);
+         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+         vkCmdDispatch(commands, 1, 1, 1);
+      });
+      Expect("heaps: a push constant block of " + std::to_string(bytes) + " bytes", result, wanted);
+   }
+}
+
 void TestRays(Test& test, HMODULE luma)
 {
    TestHeapRays(test, "HeapCS", nullptr, REPLACED);
@@ -1021,7 +1045,10 @@ int main(int argc, char** argv)
       printf("  skipped: descriptor buffers, the device has none\n");
    const bool is_nvidia64 = sizeof(void*) == 8 && strcmp(argv[1], "nvidia") == 0;
    if (heaps)
+   {
+      TestPushDataEnd(test);
       TestHeapTextures(test, luma);
+   }
    else if (is_nvidia64)
       Report(false, "descriptor heaps", "NVIDIA's driver should have them");
    else

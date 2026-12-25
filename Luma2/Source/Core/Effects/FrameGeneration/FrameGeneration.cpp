@@ -2,6 +2,7 @@
 #include "Display/DisplayKeys.hpp"
 #include "Display/Swapchain.hpp"
 #include "Effects/FrameGeneration/FrameGenerationKeys.hpp"
+#include "Effects/FrameGeneration/FrameGenerationMigration.hpp"
 #include "Game/GameRegistry.hpp"
 
 #include <algorithm>
@@ -21,6 +22,7 @@
 #include "Resources/ResourceDatabase.hpp"
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
+#include "Settings/SettingsStorage.hpp"
 #include "Utils/Debug.hpp"
 
 namespace Luma {
@@ -31,7 +33,7 @@ constexpr uint32_t VENDOR_NVIDIA = 0x10DE;
 constexpr uint32_t VENDOR_AMD = 0x1002;
 constexpr uint32_t VENDOR_INTEL = 0x8086;
 
-constexpr std::array<std::string_view, size_t(Provider::Count)> PROVIDER_LABELS = {"Off", "Auto", "DLSS-G", "XeSS-FG", "FSR FG"};
+constexpr std::array<std::string_view, size_t(Provider::Count)> PROVIDER_LABELS = {"Auto", "DLSS-G", "XeSS-FG", "FSR FG"};
 constexpr std::array<std::string_view, 5> MULTIPLIER_LABELS = {"2x", "3x", "4x", "5x", "6x"};
 
 // Each backend's debug views: its setting's options, and what they are
@@ -67,12 +69,27 @@ constexpr std::optional<DebugViews> GetDebugViews(Type type)
 Options options;
 std::mutex runtime_info_mutex;
 RuntimeInfo runtime_info;
+std::atomic<Provider> swapchain_provider = Provider::Count; // The choice when the game made its last swapchain with DXGI. Count: none yet.
 
 // Only what the running backend can do; everything before it starts
 std::optional<Capabilities> GetActiveCapabilities()
 {
    const RuntimeInfo info = GetRuntimeInfo();
    return info.active_provider ? std::optional(info.capabilities) : std::nullopt;
+}
+
+// Also while the toggle is off
+Provider GetPickedProvider()
+{
+   const uint32_t value = Settings::Get(Effects::FG::Keys::FG_PROVIDER);
+   return value < uint32_t(Provider::Count) ? Provider(value) : Provider::Off;
+}
+
+// The game's DXGI swapchain only gets a provider as it's made
+bool IsPickedAfterSwapchain()
+{
+   const Provider made_with = swapchain_provider;
+   return IsSelected() && made_with != Provider::Count && made_with != GetProvider();
 }
 
 // The backends in this build
@@ -134,6 +151,13 @@ bool IsD3D11CompatibilityMode()
    return Game::Registry::HasSupportedApi({Api::D3D11}) && !Game::Registry::HasSupportedApi({Api::D3D12}) && Display::Swapchain::IsCompatibilityMode();
 }
 
+std::optional<std::string> GetCompatibilityModeReason()
+{
+   if (IsD3D11CompatibilityMode())
+      return "Off in D3D11 when Compatibility Mode is enabled (Swapchain > Compatibility Mode)";
+   return std::nullopt;
+}
+
 std::optional<std::string> GetOffReason()
 {
    if (IsNeeded() && Compatibility::HasNativeFg())
@@ -165,9 +189,9 @@ std::optional<std::string> GetScRgbOutputReason()
 }
 
 // A provider whose backends can't present the scRGB output picked (frame generation wins when both come from the file)
-std::optional<std::string> GetScRgbProviderReason(Provider provider)
+std::optional<std::string> GetScRgbReason(Provider provider)
 {
-   if (Settings::Get(Display::Keys::OUTPUT_MODE) != 2 || GetScRgbBlocker())
+   if (Settings::Get(Display::Keys::OUTPUT_MODE) != 2)
       return std::nullopt;
    for (const Type type : GetCandidates(provider, 0))
       if (CanRun(type))
@@ -175,16 +199,28 @@ std::optional<std::string> GetScRgbProviderReason(Provider provider)
    return std::nullopt;
 }
 
+// While it's off any provider can be picked, and the toggle waits for another output instead
+std::optional<std::string> GetScRgbProviderReason(Provider provider)
+{
+   if (GetProvider() == Provider::Off || GetScRgbBlocker())
+      return std::nullopt;
+   return GetScRgbReason(provider);
+}
+
+// Never what turns it off, or on again while a backend has the swapchain
+std::optional<std::string> GetScRgbToggleReason()
+{
+   if (GetProvider() != Provider::Off || GetRuntimeInfo().active_provider)
+      return std::nullopt;
+   return GetScRgbReason(GetPickedProvider());
+}
+
 constexpr std::array RULES = {
    Settings::Compatibility::Rule{
-      .id = "fg.provider-d3d11-compatibility-mode",
-      .setting = Effects::FG::Keys::FG_PROVIDER.key,
-      .check = []() -> std::optional<std::string> {
-         if (IsD3D11CompatibilityMode())
-            return "Off in D3D11 when Compatibility Mode is enabled (Swapchain > Compatibility Mode)";
-         return std::nullopt;
-      },
-      .fallback = int32_t(Provider::Off)},
+      .id = "fg.d3d11-compatibility-mode", .setting = Effects::FG::Keys::FG_ENABLED.key, .check = &GetCompatibilityModeReason},
+   Settings::Compatibility::Rule{
+      .id = "fg.provider-d3d11-compatibility-mode", .setting = Effects::FG::Keys::FG_PROVIDER.key, .check = &GetCompatibilityModeReason},
+   Settings::Compatibility::Rule{.id = "fg.scrgb", .setting = Effects::FG::Keys::FG_ENABLED.key, .check = &GetScRgbToggleReason},
    Settings::Compatibility::Rule{.id = "fg.multiplier-off", .setting = Effects::FG::Keys::FG_MULTIPLIER.key, .check = &GetOffReason},
    Settings::Compatibility::Rule{.id = "fg.fps-limiter-off", .setting = Effects::FG::Keys::FG_FPS_LIMITER.key, .check = &GetOffReason},
    Settings::Compatibility::Rule{
@@ -203,14 +239,12 @@ constexpr std::array RULES = {
          if (Game::Registry::HasSupportedApi({Api::Vulkan}))
             return "Not available in Vulkan games";
          return std::nullopt;
-      },
-      .fallback = int32_t(Provider::Off)},
+      }},
 #if defined(LUMA_USE_FG_BRIDGE) && LUMA_USE_FG_BRIDGE
    Settings::Compatibility::Rule{.id = "fg.xess-fg-32bit",
       .setting = Effects::FG::Keys::FG_PROVIDER.key,
       .option = int32_t(Provider::XeSSFG),
-      .check = []() -> std::optional<std::string> { return "Not available in 32-bit games"; },
-      .fallback = int32_t(Provider::Off)},
+      .check = []() -> std::optional<std::string> { return "Not available in 32-bit games"; }},
 #endif
    Settings::Compatibility::Rule{.id = "fg.xess-fg-scrgb",
       .setting = Effects::FG::Keys::FG_PROVIDER.key,
@@ -230,27 +264,43 @@ constexpr std::array RULES = {
       .check = [] { return GetScRgbProviderReason(Provider::Auto); }},
 };
 
-// The provider picked since launch isn't running (Setting::requires_restart)
-bool ProviderNeedsRestart(const Settings::Setting& setting)
+// Of the toggle and the provider, the one changed since launch (Setting::requires_restart) while what is picked isn't running. Of both only the
+// toggle: no provider runs until the restart, so none can be named.
+bool NeedsRestart(const Settings::Setting& setting)
 {
+   const bool is_provider = setting.key == Effects::FG::Keys::FG_PROVIDER.key;
    const RuntimeInfo info = GetRuntimeInfo();
-   // Off stops generation at once
+   // Off stops generation at once, and the provider picked meanwhile waits for the toggle
    if (info.deferred_to_native_fg || info.provider == Provider::Off)
       return false;
+   // The toggle reaches a running backend at once
    if (info.active_provider)
-      return !MatchesSelection(*info.active_provider, info.provider);
+      return is_provider && !MatchesSelection(*info.active_provider, info.provider);
+   if (is_provider && Settings::GetLaunchValue(Effects::FG::Keys::FG_ENABLED.key) == Settings::Value(false))
+      return false;
    return Settings::ChangedSinceLaunch(setting);
 }
 
 const std::array SETTINGS = {
    Settings::Setting{
+      .key = Effects::FG::Keys::FG_ENABLED.key,
+      .label = "Frame Generation",
+      .tooltip = "Adds generated frames between the game's own, for smoother motion.\n"
+                 "It turns off at once. It turns on at once too if the game was started with it on, else after restarting the game. "
+                 "On DX11, the DX12 presenter and its copy stay active after turning it off until restart.",
+      .section = Settings::Section::FrameGeneration,
+      .default_value = false,
+      .requires_restart = &NeedsRestart,
+      .is_visible = &IsNeeded,
+   },
+   Settings::Setting{
       .key = Effects::FG::Keys::FG_PROVIDER.key,
       .label = "Frame Generation Provider",
-      .tooltip = "Luma's frame generation. Off stops it at once; switching providers requires restarting the game. On DX11, the DX12 presenter and its copy stay active after switching Off until restart.",
+      .tooltip = "What generates the frames. Auto prefers the one made for your GPU. Switching providers requires restarting the game.",
       .section = Settings::Section::FrameGeneration,
-      .default_value = 0,
+      .default_value = int32_t(Provider::Auto),
       .enum_labels = PROVIDER_LABELS,
-      .requires_restart = &ProviderNeedsRestart,
+      .requires_restart = &NeedsRestart,
       .is_visible = &IsNeeded,
    },
    Settings::Setting{
@@ -359,6 +409,7 @@ void Register()
 {
    Settings::Register(SETTINGS, Settings::Kind::Luma);
    Settings::Compatibility::Register(RULES);
+   Settings::Storage::AddMigration(&MigrateSettings);
 }
 
 void RegisterResources()
@@ -404,8 +455,17 @@ bool ShouldGenerate()
 
 Provider GetProvider()
 {
-   const uint32_t value = Settings::Get(Effects::FG::Keys::FG_PROVIDER);
-   return value < uint32_t(Provider::Count) ? Provider(value) : Provider::Off;
+   return Settings::Get(Effects::FG::Keys::FG_ENABLED) ? GetPickedProvider() : Provider::Off;
+}
+
+bool IsRestartPending()
+{
+   return std::ranges::any_of(SETTINGS, &Settings::IsRestartPending) || (IsPickedAfterSwapchain() && !GetRuntimeInfo().active_provider);
+}
+
+void OnCreateSwapchain()
+{
+   swapchain_provider = GetProvider();
 }
 
 uint32_t GetRequestedGeneratedFrames()
@@ -528,6 +588,16 @@ RuntimeInfo GetBaseRuntimeInfo()
       .enabled = ShouldGenerate(),
       .requested_multiplier = GetRequestedGeneratedFrames() + 1,
    };
+}
+
+void PublishWithoutProvider(bool has_depth, bool has_motion_vectors)
+{
+   RuntimeInfo info = GetBaseRuntimeInfo();
+   info.has_depth = has_depth;
+   info.has_motion_vectors = has_motion_vectors;
+   if (IsPickedAfterSwapchain())
+      info.unavailable_reason = "It was picked after the game made its swapchain: it starts with the next one, or restart the game";
+   PublishRuntimeInfo(info);
 }
 
 void PublishRuntimeInfo(const RuntimeInfo& info)

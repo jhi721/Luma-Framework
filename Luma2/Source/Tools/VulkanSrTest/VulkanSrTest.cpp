@@ -4,6 +4,7 @@
 // state came back.
 // Usage: VulkanSrTest.exe nvidia|amd <the provider it must get, or None> <the module's vulkan-1.dll> [validate]. Presents the last step until
 // its stdin closes.
+// With LUMA_TEST_MEASURE it measures the upscalers against each other instead, at the size of that index.
 
 #include <algorithm>
 #include <array>
@@ -33,6 +34,8 @@ constexpr double SRGB_ERROR = 0.004; // What its 8 bits add
 constexpr double OWN_ERROR = 0.0589, OWN_ERROR_RANGE = 0.004; // Of the game's own upscaling from 640x360 to 1280x720, and where the other steps' scenes are. The upscalers' stay below.
 constexpr double MIN_OWN_ERROR = 0.03; // Of other sizes
 
+DECLARE(vkCmdWriteTimestamp)
+
 struct Push
 {
    float size[2];
@@ -48,6 +51,10 @@ VkBool32 VKAPI_CALL OnSrMessage(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugU
 {
    // NGX makes its images in the wrong layout, once
    if (data->pMessageIdName && strcmp(data->pMessageIdName, "VUID-VkImageMemoryBarrier-oldLayout-01197") == 0 && strstr(data->pMessage, "[nv.ngx.dlss."))
+      return VK_FALSE;
+   // FSR 4's shaders write three components to RGBA16F images: its color, its history and the output, whose alpha is then the driver's choice
+   if (data->pMessageIdName && strcmp(data->pMessageIdName, "VUID-vkCmdDispatch-OpImageWrite-08795") == 0 &&
+      std::ranges::any_of(std::array{"\"rw_reprojected_color\"", "\"rw_history_color\"", "\"rw_mlsr_output_color\""}, [&](const char* name) { return strstr(data->pMessage, name) != nullptr; }))
       return VK_FALSE;
    ReportValidationError(*data, data->pMessage);
    return VK_FALSE;
@@ -188,6 +195,21 @@ size_t CountOutside(const Buffer& image, Size size, Size whole)
    return count;
 }
 
+// For AMD's D3D12 library of FSR 4, the helper's. On NVIDIA one frame in several hundred gets other values in its last 28 columns, from the same inputs and
+// with nothing else on the GPU: a race in its own command list. Its history spreads them by some 50 columns a frame, so what the image depends on is seen
+// before they reach the left half. Its Vulkan library has always given the same image.
+constexpr int EARLY_FRAMES = 4;
+
+std::vector<float> GetLeftHalf(std::vector<float> values, Size size)
+{
+   for (size_t i = 0; i < values.size(); i++)
+   {
+      if (i / 4 % size.width >= size.width / 2)
+         values[i] = 0.f;
+   }
+   return values;
+}
+
 // The mean difference, of the first's mean
 double GetDifference(const std::vector<float>& first, const std::vector<float>& second)
 {
@@ -231,6 +253,7 @@ int main(int argc, char** argv)
    const std::string provider = argv[2];
    const bool upscales = provider != "None";
    const bool validate = argc > 4 && strcmp(argv[4], "validate") == 0;
+   const bool measures = HasVariable("LUMA_TEST_MEASURE");
    const HMODULE luma = LoadLibraryA(argv[3]);
    if (!luma)
       Fail("the module's vulkan-1.dll", GetLastError());
@@ -348,17 +371,23 @@ int main(int argc, char** argv)
       default: return upscaled;
       }
    };
-   constexpr VkDeviceSize READBACK_SIZE = VkDeviceSize(LARGE.width) * LARGE.height * 8;
-   const Buffer output_readback = CreateBuffer(READBACK_SIZE, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true), reference_readback = CreateBuffer(READBACK_SIZE, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+   const VkDeviceSize readback_size = (measures ? VkDeviceSize(3840) * 2160 : VkDeviceSize(LARGE.width) * LARGE.height) * 8;
+   const Buffer output_readback = CreateBuffer(readback_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true), reference_readback = CreateBuffer(readback_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+   constexpr VkQueryPoolCreateInfo TIMES_INFO = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
+   LOAD_DEVICE(vkCmdWriteTimestamp)
+   const VkQueryPool times = measures ? CREATE(QueryPool, TIMES_INFO) : VK_NULL_HANDLE;
 
    const VkFence submitted = CreateFence(VK_FENCE_CREATE_SIGNALED_BIT);
    int frame_index = 0;
    float cut = 0.f, brightness = 1.f;
+   bool drops = false; // The next frame is recorded and never submitted
    // `last`: with the reference, read back
    const auto draw_frame = [&](const Targets& targets, bool present, bool last, bool reset, bool query) {
       PumpMessages();
       const Frame& frame = frames[frame_index % FRAMES_IN_FLIGHT];
-      WaitAndReset(frame.fence);
+      Wait(frame.fence);
+      if (!drops)
+         Check(vkResetFences(device, 1, &frame.fence), "vkResetFences");
       const uint32_t index = present ? swapchain.Acquire(frame.acquired) : 0;
       const int phase = frame_index % 32 + 1;
       const float jitter_x = Halton(phase, 2) - 0.5f, jitter_y = Halton(phase, 3) - 0.5f;
@@ -428,6 +457,11 @@ int main(int argc, char** argv)
       }
       else
       {
+         if (times)
+         {
+            vkCmdResetQueryPool(commands, times, 0, 2);
+            vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, times, 0);
+         }
          begin_pass(targets.pass, targets.taa, targets.taa_pipeline, targets.whole, targets.output, false);
          vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &targets.set, 0, nullptr);
          if (query)
@@ -454,12 +488,16 @@ int main(int argc, char** argv)
          vkCmdSetScissor(commands, 0, 1, &MARKER_AREA);
          vkCmdDraw(commands, 3, 1, 0, 0);
          vkCmdEndRenderPass(commands);
+         if (times)
+            vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, times, 1);
       }
       if (last)
          ReadBack(commands, targets.resolved, targets.whole, output_readback);
       if (present)
          ClearForPresent(commands, swapchain.images[index]);
       End(commands);
+      if (drops)
+         return;
       const VkSemaphore rendered = present ? swapchain.rendered[index] : VK_NULL_HANDLE;
       Submit(queue, commands, acquired, rendered, frame.fence);
       if (last)
@@ -470,12 +508,13 @@ int main(int argc, char** argv)
 
    WatchStdin();
 
-   constexpr const char* NAMES[] = {"Luma off", "no provider", "640x360 to 1280x720", "into a storage image", "images given twice", "960x540 after a resize", "native resolution", "providers switched", "a provider released", "a cut", "an exposure", "another exposure",
+   constexpr const char* NAMES[] = {"Luma off", "no provider", "640x360 to 1280x720", "into a storage image", "images given twice", "960x540 after a resize", "native resolution", "providers switched", "a provider released", "a cut", "a dropped command buffer", "an exposure", "another exposure",
       "a reactive mask", "a transparency mask", "sharpening", "a pre-exposure", "auto exposure", "no exposure", "a dynamic resolution", "an output in a larger target", "an sRGB target", "a dispatch on the compute queue", "a mask with mips", "refused images", "an occlusion query", "1280x720 again"};
    static_assert(std::size(NAMES) == size_t(Step::Count));
-   // FSR refuses the outputs that are 1280 wide, and the run's provider takes over at the present after its first draw
-   const bool fsr_refuses = HasVariable("LUMA_TEST_REFUSING");
-   const bool chosen = HasVariable("LUMA_TEST_PROVIDER"); // Not by Auto
+   // FSR refuses the outputs that are 1280 wide, or all of its draws, and the run's provider takes over at the present after its first draw
+   char refusing[16] = {};
+   const bool fsr_refuses = GetEnvironmentVariableA("LUMA_TEST_REFUSING", refusing, DWORD(std::size(refusing))) != 0;
+   const bool fsr_never_draws = strcmp(refusing, "execution") == 0;
    const uint64_t start = GetTickCount64();
    char helper[32] = {};
    const bool tests_helper = GetEnvironmentVariableA("LUMA_TEST_HELPER", helper, DWORD(std::size(helper))) != 0;
@@ -485,6 +524,27 @@ int main(int argc, char** argv)
    while (!is_ready() && GetTickCount64() - start < 30000)
       draw_frame(upscaled, true, false, false, false);
    Report(is_ready(), "the module's shaders and providers");
+   const auto choose = reinterpret_cast<void (*)(const char*, int)>(GetProcAddress(luma, "LumaSrTestChoose"));
+   if (measures)
+   {
+      const auto draw = [&](const Targets& targets, bool presents, bool reads) {
+         draw_frame(targets, presents, reads, false, false);
+         Wait(frames[(frame_index - 1) % FRAMES_IN_FLIGHT].fence);
+         std::array<uint64_t, 2> ticks = {};
+         Check(vkGetQueryPoolResults(device, times, 0, 2, sizeof(ticks), ticks.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults");
+         return ticks[1] - ticks[0];
+      };
+      // One each: NGX keeps what it had for the sizes before
+      constexpr std::pair<Size, Size> SIZES[] = {{{960, 540}, {1920, 1080}}, {{1280, 720}, {2560, 1440}}, {{1920, 1080}, {3840, 2160}}, {{1280, 720}, {3840, 2160}}};
+      char size[4] = {};
+      GetEnvironmentVariableA("LUMA_TEST_MEASURE", size, DWORD(std::size(size)));
+      const auto& [render, output] = SIZES[size_t(std::atoi(size)) % std::size(SIZES)];
+      const Targets targets = create_targets(render, output, 0, output);
+      swapchain.Create(output.width, output.height);
+      MeasureUpscalers(render, output, choose, set_step, get_provider, output_readback, reference_readback, frame_index, [&](bool presents, bool reads) { return draw(targets, presents, reads); });
+      DestroyDevice(swapchain.handle);
+      EndApp();
+   }
    if (tests_helper)
    {
       if (strcmp(helper, "killed") != 0)
@@ -502,13 +562,35 @@ int main(int argc, char** argv)
       }
       TestHelper(helper, output_readback, reference_readback, upscaled.output, get_provider, get_status, 5000., [&](bool reads) { draw_frame(upscaled, true, reads, false, false); });
    }
-   std::vector<float> exposed;
+   if (provider == "FSR 4" && !HAS_HELPER && !HasVariable("LUMA_TEST_FSR4_MODEL"))
+   {
+      // The library calls all its models the same
+      std::vector<float> images[3];
+      for (int model = 0; model < 3; model++)
+      {
+         choose("FSR 4", 2 + model);
+         set_step(int(Step::Upscale), 0);
+         draw_frame(upscaled, true, false, false, false);
+         frame_index = 0;
+         for (int i = 0; i < 8; i++)
+            draw_frame(upscaled, false, i == 7, false, false);
+         images[model] = Compress(output_readback, upscaled.output);
+      }
+      for (const auto& [first, second] : {std::pair(0, 1), std::pair(0, 2), std::pair(1, 2)})
+      {
+         const double difference = GetDifference(images[first], images[second]);
+         Report(difference > 0.0001, std::format("the models {} and {} of FSR 4 give their own images", 2 + first, 2 + second), std::to_string(difference * 100.) + "%");
+      }
+      choose("FSR 4", 0);
+   }
+   std::vector<float> exposed, early_exposed, early;
    for (int i = tests_helper ? int(Step::Count) : 0; i < int(Step::Count); i++)
    {
       const Step step = Step(i);
       const std::string name = NAMES[i];
       const Targets& targets = get_targets(step);
-      const std::string expected = fsr_refuses && (step == Step::Off || targets.output.width != LARGE.width) ? "FSR 3" : provider;
+      // It's asked again once the swapchain has another size, not for a smaller output in the same one
+      const std::string expected = fsr_refuses && (step == Step::Off || (!fsr_never_draws && targets.whole.width != LARGE.width)) ? "FSR 3" : provider;
       if (targets.whole != swapchain_size)
       {
          swapchain_size = targets.whole;
@@ -518,8 +600,8 @@ int main(int argc, char** argv)
       frame_index = 0;
       // Luma takes its settings when it presents. A cut must be right at its first frames, and what isn't upscaled needs no history.
       const bool refuses = step == Step::Refusals || step == Step::Query || (step == Step::Mips && !HAS_HELPER && provider.starts_with("FSR"));
-      // Auto goes on to Luma TAA with the mask that FSR can't take
-      const bool moves_on = step == Step::Mips && refuses && !chosen;
+      // The next provider takes the mask that FSR can't. The module knows which one.
+      const bool moves_on = step == Step::Mips && refuses;
       const bool own = !upscales || step == Step::Off || step == Step::None || (refuses && !moves_on);
       const int present_every = refuses || fsr_refuses || step == Step::Release ? 1 : PRESENT_EVERY;
       const int count = step == Step::Switch ? 2 * STEP_FRAMES : (step == Step::Release ? RELEASE_FRAMES + STEP_FRAMES : (step == Step::Cut ? 1 : (own ? 4 : STEP_FRAMES)));
@@ -553,6 +635,29 @@ int main(int argc, char** argv)
          Report(difference < 0.001, name + ", the image doesn't depend on what was before", std::to_string(difference * 100.) + "%");
          frame_index = 0;
       }
+      // FSR's refusals have a time of their own
+      if (step == Step::Dropped && !fsr_refuses)
+      {
+         // Another render resolution first: the provider starts anew for the step's. What sets up its images there must not count before the GPU did it.
+         std::vector<float> images[2];
+         for (size_t dropped = 0; dropped < std::size(images); dropped++)
+         {
+            set_step(i, 0);
+            for (frame_index = 4; frame_index < 8;)
+               draw_frame(dynamic, frame_index == 4, false, false, false);
+            frame_index = 0;
+            drops = dropped != 0;
+            if (drops)
+               draw_frame(targets, false, false, false, false);
+            drops = false;
+            for (frame_index = 0; frame_index < 8;)
+               draw_frame(targets, false, frame_index == 7, false, false);
+            images[dropped] = Compress(output_readback, targets.output);
+         }
+         const double difference = GetDifference(images[0], images[1]);
+         Report(difference < 0.001, name + ", the image is the same without it", std::to_string(difference * 100.) + "%");
+         frame_index = 0;
+      }
       ULONGLONG longest = 0;
       for (int j = 0; j < count; j++)
       {
@@ -562,13 +667,19 @@ int main(int argc, char** argv)
             set_step(i, part + j / 4);
             draw_frame(targets, true, false, false, step == Step::Query);
          }
-         draw_frame(targets, j % present_every == present_every - 1, j == count - 1, false, step == Step::Query);
+         const bool is_early = HAS_HELPER && provider == "FSR 4" && j == EARLY_FRAMES - 1;
+         draw_frame(targets, j % present_every == present_every - 1, is_early || j == count - 1, false, step == Step::Query);
+         if (is_early)
+            early = GetLeftHalf(Compress(output_readback, targets.output), targets.output);
          longest = std::max(longest, GetTickCount64() - before);
       }
       if (step == Step::Switch)
          printf("       %s, the longest frame %llu ms\n", name.c_str(), longest); // The providers make their pipelines
       if (step == Step::Exposure)
+      {
          exposed = Compress(output_readback, targets.output);
+         early_exposed = early;
+      }
       if (step == Step::OtherExposure)
       {
          const double difference = GetDifference(exposed, Compress(output_readback, targets.output));
@@ -581,9 +692,10 @@ int main(int argc, char** argv)
       // Luma TAA's Low doesn't read the reactive mask.
       if (step >= Step::Reactive && step <= Step::PreExposure && !own)
       {
-         const double difference = GetDifference(exposed, Compress(output_readback, targets.output, brightness));
-         const bool depends = step == Step::Reactive ? provider != "DLSS" && !(provider == "Luma TAA" && IsLowQuality()) : (step == Step::Transparency ? provider == "FSR 3" : (step == Step::Sharpened && provider.starts_with("FSR")));
-         const double limit = step == Step::PreExposure ? 0.01 : 0.001;
+         const bool is_early = HAS_HELPER && provider == "FSR 4" && (step == Step::Reactive || step == Step::Transparency);
+         const double difference = is_early ? GetDifference(early_exposed, early) : GetDifference(exposed, Compress(output_readback, targets.output, brightness));
+         const bool depends = step == Step::Reactive ? provider != "DLSS" && provider != "FSR 4" && !(provider == "Luma TAA" && IsLowQuality()) : (step == Step::Transparency ? provider == "FSR 3" : (step == Step::Sharpened && provider.starts_with("FSR")));
+         const double limit = step == Step::PreExposure ? 0.01 : (is_early ? 1e-7 : 0.001);
          Report(depends ? difference > limit : difference < limit, name + (depends ? ", the image depends on it" : ", the image doesn't depend on it"), std::to_string(difference * 100.) + "%");
       }
       if (step == Step::Region)
@@ -601,8 +713,10 @@ int main(int argc, char** argv)
       Report(result.invalid == 0, name + ", every value is a color", std::to_string(result.invalid) + " aren't" + result.first_invalid);
       Report(result.marker == 0.f, name + ", what the game draws after it", std::to_string(result.marker));
       const std::string used = get_provider();
+      if (!own)
+         Report(result.min_alpha == 1.f && result.max_alpha == 1.f, name + ", its alpha", std::format("{} to {}", result.min_alpha, result.max_alpha));
       if (moves_on)
-         Report(used == "Luma TAA", name + ", the provider Auto goes on to", used);
+         Report(used != provider && used != "None", name + ", the provider that takes over", used);
       const bool is_worse = step == Step::Reactive || step == Step::Transparency || step == Step::Sharpened || step == Step::AutoExposure || step == Step::NoExposure;
       if (!own && (is_worse || (step == Step::OtherExposure && provider != "DLSS")))
          printf("       %s, %s\n", name.c_str(), text); // How much worse than without it depends on the provider

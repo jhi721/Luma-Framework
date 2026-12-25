@@ -25,6 +25,7 @@ namespace Windows {
 namespace {
 // ImGui's own colors, as they are
 constexpr VkSurfaceFormatKHR FORMAT = {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+// For a window that closes. Not for ever, the queue may be waiting for what this thread has yet to do.
 constexpr uint64_t WAIT_NS = 2'000'000'000;
 
 struct Draw
@@ -34,6 +35,9 @@ struct Draw
    VkFence fence = VK_NULL_HANDLE;
    VkSemaphore acquired = VK_NULL_HANDLE;
    bool in_flight = false;
+   // A present has no fence: this one comes after its own on the queue
+   VkFence presented = VK_NULL_HANDLE;
+   bool is_presenting = false;
 };
 
 struct Image
@@ -64,9 +68,8 @@ struct State
    uint32_t queue_family = 0;
    VkRenderPass render_pass = VK_NULL_HANDLE;
    VkPipeline pipeline = VK_NULL_HANDLE;
-   VkFence presented = VK_NULL_HANDLE; // See WaitForPresents
-   bool is_presenting = false; // It's still to be signaled
    std::map<ImGuiID, Window> windows; // By viewport. Not in its RendererUserData, which ImGui's backend takes for its own.
+   std::vector<Window> closed; // The GPU still works on them
    std::string error; // The first one
    bool is_lost = false; // The device, which is the game's to handle
 
@@ -87,28 +90,21 @@ bool Check(std::string_view call, VkResult result)
 bool IsDone(Draw& draw, uint64_t timeout)
 {
    const Hooks::Vulkan::DeviceDispatch& dispatch = *state->dispatch;
-   if (draw.in_flight && dispatch.functions.WaitForFences(dispatch.device, 1, &draw.fence, VK_TRUE, timeout) == VK_SUCCESS)
-      draw.in_flight = false;
-   return !draw.in_flight;
+   if (draw.in_flight && !Hooks::Vulkan::IsOver(dispatch.functions, dispatch.device, draw.fence, timeout))
+      return false;
+   draw.in_flight = false;
+   if (draw.is_presenting && !Hooks::Vulkan::IsOver(dispatch.functions, dispatch.device, draw.presented, timeout))
+      return false;
+   draw.is_presenting = false;
+   return true;
 }
 
-// A present has no fence: this one comes after it on the queue. Not for ever, the queue may be waiting for what this thread has yet to do.
-void WaitForPresents()
+bool IsDone(Window& window, uint64_t timeout)
 {
-   const Hooks::Vulkan::DeviceDispatch& dispatch = *state->dispatch;
-   if (!state->is_presenting)
-   {
-      const Hooks::Vulkan::QueueCall call(dispatch, state->queue);
-      state->is_presenting = dispatch.functions.QueueSubmit(state->queue, 0, nullptr, state->presented) == VK_SUCCESS;
-   }
-   if (state->is_presenting && dispatch.functions.WaitForFences(dispatch.device, 1, &state->presented, VK_TRUE, WAIT_NS) == VK_SUCCESS)
-   {
-      dispatch.functions.ResetFences(dispatch.device, 1, &state->presented);
-      state->is_presenting = false;
-   }
+   return std::ranges::all_of(window.draws, [&](Draw& draw) { return IsDone(draw, timeout); });
 }
 
-// After WaitForPresents. A swapchain that replaces it has to be made first.
+// Once IsDone says so, as DestroyWindow. A swapchain that replaces it has to be made first.
 void DestroySwapchain(VkSwapchainKHR swapchain, std::vector<Image>& images)
 {
    const Hooks::Vulkan::DeviceDispatch& dispatch = *state->dispatch;
@@ -127,13 +123,12 @@ void DestroySwapchain(VkSwapchainKHR swapchain, std::vector<Image>& images)
 void DestroyWindow(Window& window)
 {
    const Hooks::Vulkan::DeviceDispatch& dispatch = *state->dispatch;
-   for (Draw& draw : window.draws)
-      IsDone(draw, WAIT_NS);
    DestroySwapchain(window.swapchain, window.images);
    for (const Draw& draw : window.draws)
    {
       dispatch.functions.DestroySemaphore(dispatch.device, draw.acquired, nullptr);
       dispatch.functions.DestroyFence(dispatch.device, draw.fence, nullptr);
+      dispatch.functions.DestroyFence(dispatch.device, draw.presented, nullptr);
       dispatch.functions.DestroyCommandPool(dispatch.device, draw.command_pool, nullptr);
    }
    if (window.surface != VK_NULL_HANDLE)
@@ -197,6 +192,7 @@ bool CreateObjects(Window& window, HWND hwnd)
    return std::ranges::all_of(window.draws, [&](Draw& draw) {
       return Check("vkCreateCommandPool", Hooks::Vulkan::CreateCommandBuffer(dispatch, state->queue_family, draw.command_pool, draw.command_buffer)) &&
          Check("vkCreateFence", dispatch.functions.CreateFence(dispatch.device, &fence_info, nullptr, &draw.fence)) &&
+         Check("vkCreateFence", dispatch.functions.CreateFence(dispatch.device, &fence_info, nullptr, &draw.presented)) &&
          Check("vkCreateSemaphore", dispatch.functions.CreateSemaphore(dispatch.device, &semaphore_info, nullptr, &draw.acquired));
    });
 }
@@ -236,7 +232,8 @@ bool CreateImages(Window& window)
    return true;
 }
 
-// In the window's size now, in place of the last one. False when there is none to draw to: later if it's minimized, never after an error.
+// In the window's size now, in place of the last one. False when there is none to draw to: later if it's minimized or the GPU still works on the last
+// one, never after an error.
 bool CreateSwapchain(Window& window)
 {
    const Hooks::Vulkan::DeviceDispatch& dispatch = *state->dispatch;
@@ -246,12 +243,8 @@ bool CreateSwapchain(Window& window)
       return false;
    if (capabilities.currentExtent.width == 0 || capabilities.currentExtent.height == 0)
       return false;
-   if (window.swapchain != VK_NULL_HANDLE)
-   {
-      for (Draw& draw : window.draws)
-         IsDone(draw, WAIT_NS);
-      WaitForPresents();
-   }
+   if (!IsDone(window, 0))
+      return false;
    const uint32_t max_images = (capabilities.maxImageCount != 0 ? capabilities.maxImageCount : UINT32_MAX);
    const VkSwapchainCreateInfoKHR info = {
       .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -342,6 +335,16 @@ void CreatePlatformWindow(ImGuiViewport* viewport)
       CreateObjects(state->windows[viewport->ID], static_cast<HWND>(viewport->PlatformHandleRaw));
 }
 
+void DestroyClosed(uint64_t timeout)
+{
+   std::erase_if(state->closed, [&](Window& window) {
+      const bool is_done = IsDone(window, timeout);
+      if (is_done)
+         DestroyWindow(window);
+      return is_done;
+   });
+}
+
 // ImGui calls it for the game's window too, and after Release
 void DestroyPlatformWindow(ImGuiViewport* viewport)
 {
@@ -350,8 +353,10 @@ void DestroyPlatformWindow(ImGuiViewport* viewport)
    const auto found = state->windows.find(viewport->ID);
    if (found == state->windows.end())
       return;
-   WaitForPresents();
-   DestroyWindow(found->second);
+   if (IsDone(found->second, WAIT_NS))
+      DestroyWindow(found->second);
+   else
+      state->closed.push_back(std::move(found->second));
    state->windows.erase(found);
 }
 
@@ -365,6 +370,8 @@ void SetPlatformWindowSize(ImGuiViewport* viewport, ImVec2)
 void RenderPlatformWindow(ImGuiViewport* viewport, void*)
 {
    Window* const window = FindWindow(viewport);
+   if (window)
+      DestroyClosed(0);
    if (!window || !viewport->DrawData || (window->outdated && !CreateSwapchain(*window)))
       return;
    // The window has got smaller, which ImGui sees in its next frame
@@ -372,7 +379,7 @@ void RenderPlatformWindow(ImGuiViewport* viewport, void*)
    if (size.x > float(window->extent.width) || size.y > float(window->extent.height))
       return;
    Draw& draw = window->draws[window->draw];
-   if (CountDraws() >= MAX_DRAWS || draw.in_flight)
+   if (CountDraws() >= MAX_DRAWS || !IsDone(draw, 0))
       return;
    const Hooks::Vulkan::DeviceDispatch& dispatch = *state->dispatch;
    uint32_t image = 0;
@@ -409,6 +416,9 @@ void PresentPlatformWindow(ImGuiViewport* viewport, void*)
    };
    const Hooks::Vulkan::QueueCall call(dispatch, state->queue, Hooks::Vulkan::QueueCall::Kind::Present);
    const VkResult result = dispatch.queue_present(state->queue, &info);
+   Draw& draw = window->draws[(window->draw + window->draws.size() - 1) % window->draws.size()]; // Its own
+   dispatch.functions.ResetFences(dispatch.device, 1, &draw.presented);
+   draw.is_presenting = Check("vkQueueSubmit", dispatch.functions.QueueSubmit(state->queue, 0, nullptr, draw.presented));
    if (result == VK_ERROR_OUT_OF_DATE_KHR)
       window->outdated = true;
    else if (result < VK_SUCCESS)
@@ -471,11 +481,13 @@ void Create(std::shared_ptr<const Hooks::Vulkan::DeviceDispatch> dispatch, VkQue
       next.error = "the game's Vulkan instance or device can't have another window";
       return;
    }
-   const Hooks::Vulkan::DeviceFunctions& functions = next.dispatch->functions;
-   const VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-   if (!Check("vkCreateFence", functions.CreateFence(next.dispatch->device, &fence_info, nullptr, &next.presented)))
-      return;
    Check("vkCreateRenderPass", CreateRenderPass(*next.dispatch, FORMAT.format, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, next.render_pass));
+}
+
+void SetQueue(VkQueue queue)
+{
+   if (state)
+      state->queue = queue;
 }
 
 void CreatePipeline(const VkGraphicsPipelineCreateInfo& imgui_info)
@@ -505,18 +517,23 @@ const std::string& GetError()
    return state ? state->error : none;
 }
 
-void Release(bool presents)
+bool WaitForWork(uint64_t timeout_ns)
+{
+   if (!state)
+      return true;
+   DestroyClosed(timeout_ns);
+   return state->closed.empty() && std::ranges::all_of(state->windows, [&](auto& entry) { return IsDone(entry.second, timeout_ns); });
+}
+
+void Release()
 {
    if (!state)
       return;
    const Hooks::Vulkan::DeviceDispatch& dispatch = *state->dispatch;
-   if (presents && !state->windows.empty())
-      WaitForPresents();
    for (auto& [viewport, window] : state->windows)
       DestroyWindow(window);
    dispatch.functions.DestroyPipeline(dispatch.device, state->pipeline, nullptr);
    dispatch.functions.DestroyRenderPass(dispatch.device, state->render_pass, nullptr);
-   dispatch.functions.DestroyFence(dispatch.device, state->presented, nullptr);
    state.reset();
 }
 } // namespace Windows

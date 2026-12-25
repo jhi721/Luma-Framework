@@ -918,7 +918,7 @@ void OnSubmit(const DeviceDispatch& dispatch, VkQueue queue, std::span<const VkC
    Stats::Vulkan::Add(Stats::Vulkan::Counter::Submits);
    Stats::Vulkan::Add(Stats::Vulkan::Counter::CommandBuffers, command_buffers.size());
    if (DebugDraw::IsActive())
-      DebugDraw::Vulkan::OnSubmit(dispatch, command_buffers);
+      DebugDraw::Vulkan::OnSubmit(dispatch, queue, command_buffers);
    const bool capturing = Capture::IsCapturing();
    const std::optional<Track::Target> target = Track::HasTarget() ? Track::GetTarget() : std::nullopt;
    if (!capturing && !target && !Watches::IsArmed())

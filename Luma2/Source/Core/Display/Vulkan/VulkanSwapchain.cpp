@@ -98,6 +98,19 @@ std::optional<SwapchainInfo> Find(VkSwapchainKHR swapchain)
    const auto it = std::ranges::find(swapchains, swapchain, &SwapchainInfo::swapchain);
    return it != swapchains.end() ? std::optional(*it) : std::nullopt;
 }
+
+bool HasSwapchains()
+{
+   std::shared_lock lock(swapchains_mutex);
+   return !swapchains.empty();
+}
+
+bool IsReplaced(VkSwapchainKHR swapchain)
+{
+   std::shared_lock lock(swapchains_mutex);
+   const auto it = std::ranges::find(swapchains, swapchain, &SwapchainInfo::swapchain);
+   return it != swapchains.end() && std::any_of(it + 1, swapchains.end(), [&](const SwapchainInfo& later) { return later.surface == it->surface; });
+}
 } // namespace Vulkan
 } // namespace Swapchain
 } // namespace Display

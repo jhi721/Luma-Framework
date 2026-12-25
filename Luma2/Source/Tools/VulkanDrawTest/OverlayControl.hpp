@@ -21,6 +21,8 @@ struct OutputState
    uint32_t real_width = 0;
    bool borderless = false;
    bool game_fullscreen = false;
+   uint32_t display_mode = 0; // LumaSettings: 0 SDR, 1 HDR, 2 SDR on HDR
+   float paper_white_nits = 0.f;
 };
 
 // The overlay of the test's module (Main.cpp), for an app

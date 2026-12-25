@@ -27,12 +27,14 @@ enum class Status : uint8_t
    Installed,
    Failed,
    Missing, // Optional, and not there
+   Unloaded, // Its address was in a dll that's gone: whoever finds the function again declares it again
 };
 
 struct Entry
 {
    Hook hook;
    Status status = Status::Pending;
+   void* target = nullptr; // While installed
    safetyhook::InlineHook inline_hook; // Empty when shared with another entry's hook
    uint32_t install_order = 0;
    // The target right after Luma's patch, what Verify and UninstallAll compare it with
@@ -256,7 +258,7 @@ Result Install(Entry& entry, void* target)
    State& state = GetState();
    for (Entry& other : state.entries)
    {
-      if (&other == &entry || other.status != Status::Installed || other.inline_hook.target() != target)
+      if (&other == &entry || other.status != Status::Installed || other.target != target)
          continue;
       if (other.hook.detour != hook.detour && !(other.hook.interchangeable && hook.interchangeable))
       {
@@ -265,6 +267,7 @@ Result Install(Entry& entry, void* target)
       }
       *hook.original = *other.hook.original;
       entry.status = Status::Installed;
+      entry.target = target;
       entry.install_order = ++state.install_count;
       return {std::format("shared with {}", GetTargetName(other.hook)), false};
    }
@@ -287,6 +290,7 @@ Result Install(Entry& entry, void* target)
    const uint8_t* patched = entry.inline_hook.target();
    entry.patched_bytes.assign(patched, patched + entry.inline_hook.original_bytes().size());
    entry.status = Status::Installed;
+   entry.target = target;
    entry.install_order = ++state.install_count;
    return {"", false};
 }
@@ -641,6 +645,43 @@ void OnModuleLoaded(std::wstring_view name)
       InstallPending();
 }
 
+// The same dll can come back at the same address, or another one there: a hook that stayed Installed would have the new function pass for
+// hooked ("shared with" the old one), with the old function's trampoline. Only a real unload is reported, not each FreeLibrary.
+void OnModuleUnloaded(const void* base, size_t size)
+{
+   const auto begin = reinterpret_cast<uintptr_t>(base);
+   uint32_t dropped = 0;
+   {
+      State& state = GetState();
+      std::scoped_lock lock(state.mutex);
+      for (Entry& entry : state.entries)
+      {
+         const auto target = reinterpret_cast<uintptr_t>(entry.target);
+         if (entry.status != Status::Installed || target < begin || target >= begin + size)
+            continue;
+         // Written again by a hook of another dll meanwhile: that one's. All that share a hook have its trampoline.
+         const auto owner = std::ranges::find_if(state.entries, [&entry](const Entry& other) { return other.target == entry.target && other.inline_hook; });
+         if (owner != state.entries.end() && *entry.hook.original == owner->inline_hook.original<void*>())
+            *entry.hook.original = nullptr;
+      }
+      for (Entry& entry : state.entries)
+      {
+         const auto target = reinterpret_cast<uintptr_t>(entry.target);
+         if (entry.status != Status::Installed || target < begin || target >= begin + size)
+            continue;
+         // Never destroyed: that would write the original bytes there
+         if (entry.inline_hook)
+            GetLeftInChains().push_back(std::move(entry.inline_hook));
+         // An export is found again by its dll's name. Any next load tries it, as it may be forwarded into the one that's gone.
+         const bool is_export = std::holds_alternative<ExportTarget>(entry.hook.target);
+         entry = {.hook = entry.hook, .status = is_export ? Status::Pending : Status::Unloaded, .waits_for_dll = is_export};
+         dropped++;
+      }
+   }
+   if (dropped)
+      Log::Info("Hooks: {} dropped with the dll at {}, which was unloaded", dropped, base);
+}
+
 // Core and the game mod are one dll: a jump into it that isn't one of Core's detours is the game's own hook.
 // Called without state.mutex: GetModuleHandleEx takes the loader lock.
 bool IsGameHook(const void* address, std::span<const void* const> detours)
@@ -911,9 +952,9 @@ Counts GetCounts()
    Counts counts;
    State& state = GetState();
    std::scoped_lock lock(state.mutex);
-   counts.declared = uint32_t(state.entries.size());
    for (const Entry& entry : state.entries)
    {
+      counts.declared += entry.status != Status::Unloaded;
       counts.installed += entry.status == Status::Installed;
       counts.failed += entry.status == Status::Failed;
    }

@@ -79,6 +79,10 @@ bool LacksGraphics(const DeviceDispatch& dispatch, VkQueue queue);
 // The game's queue for Luma's graphics work, null when it has none. Its calls take turns from here on.
 VkQueue ShareGraphicsQueue(const DeviceDispatch& dispatch);
 
+// Whether the work the fence ends is over, after at most `timeout_ns`: it's done, or the device is lost and with it all of its work. What it uses may only
+// be destroyed then.
+bool IsOver(const DeviceFunctions& functions, VkDevice device, VkFence fence, uint64_t timeout_ns);
+
 // One command buffer in a pool of its own, which vkBeginCommandBuffer resets. Neither is made when one can't be.
 VkResult CreateCommandBuffer(const DeviceDispatch& dispatch, uint32_t family, VkCommandPool& pool, VkCommandBuffer& command_buffer);
 // One step of a present: the command buffer (null for none), whose `wait_stage` waits for the semaphores, then `signaled` and the fence (null for none)

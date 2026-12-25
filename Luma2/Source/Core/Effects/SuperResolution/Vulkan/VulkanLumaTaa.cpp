@@ -73,7 +73,7 @@ bool UpdateSettings(State& state, VkCommandBuffer, const SettingsData& settings)
       return false;
    if (!Supports(settings))
    {
-      state.refusal = {"the render resolution is above the output's", true};
+      state.refusal = {"the render resolution is above the output's"};
       return false;
    }
    if (state.has_settings && SharesResources(state.settings, settings))
@@ -90,7 +90,7 @@ bool UpdateSettings(State& state, VkCommandBuffer, const SettingsData& settings)
    if (!CreateResources(*dispatch, settings, state.resources))
    {
       state.resources = {};
-      state.refusal = {"the device has no memory for its textures"};
+      state.refusal = {"the device has no memory for its textures", true};
       return false;
    }
    state.settings = settings;
@@ -104,7 +104,7 @@ bool Evaluate(State& state, VkCommandBuffer command_buffer, const DrawInputs<Ima
    const Resources& resources = state.resources;
    if (!Supports(settings, params))
    {
-      state.refusal = {"the draw's render resolution isn't one that the game announced"};
+      state.refusal = {"the draw's render resolution isn't one that the game announced", true}; // It may announce it a frame later
       return false;
    }
    const uint64_t shader = GetShaderHash(settings);
@@ -115,6 +115,11 @@ bool Evaluate(State& state, VkCommandBuffer command_buffer, const DrawInputs<Ima
       return false;
    }
 
+   // Nothing was drawn into it: it's black
+   if (state.first_use && state.first_use->state == Tracking::Vulkan::FirstUse::State::Dropped)
+      state.history.valid = false;
+   if (!state.history.valid)
+      state.first_use = Tracking::Vulkan::AddFirstUse(command_buffer);
    const uint32_t write = state.history.GetWriteIndex();
    const auto sample = [&](uint32_t draws_ago) { return resources.samples[state.history.GetSampleIndex(draws_ago)]; };
    // Without a texture a register reads zero
@@ -131,7 +136,7 @@ bool Evaluate(State& state, VkCommandBuffer command_buffer, const DrawInputs<Ima
    else
    {
       state.history.valid = false;
-      state.refusal = {"its pass couldn't be recorded (see Luma.log)"};
+      state.refusal = {"its pass couldn't be recorded (see Luma.log)", true};
    }
    return drew;
 }

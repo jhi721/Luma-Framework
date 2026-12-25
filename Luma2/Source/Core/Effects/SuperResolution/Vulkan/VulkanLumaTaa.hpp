@@ -4,8 +4,9 @@
 #include <optional>
 
 #include "Effects/SuperResolution/LumaTaa.hpp"
-#include "Effects/SuperResolution/Vulkan/VulkanRefusals.hpp"
+#include "Effects/SuperResolution/Vulkan/VulkanRequest.hpp"
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
+#include "Tracking/Vulkan/VulkanCommands.hpp"
 
 namespace Luma::Effects::SR::Vulkan::LumaTaa {
 // At the output resolution, kept while SharesResources. Also held by the command buffers that use them.
@@ -27,6 +28,7 @@ struct State
    VkDevice device = VK_NULL_HANDLE;
    Resources resources;
    bool has_settings = false;
+   std::shared_ptr<Tracking::Vulkan::FirstUse> first_use; // Of the history
    std::optional<Refusal> refusal; // Why the last draw failed
 };
 

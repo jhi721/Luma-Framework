@@ -667,7 +667,7 @@ private:
       return true;
    }
 
-   // The next recording, once the GPU is done with it. Null when it can't be.
+   // The next recording, once the GPU is done with it. Null when it can't be: the GPU can be waiting for something the game does after its present.
    Recording* BeginRecording(uint64_t frame_id)
    {
       const Hooks::Vulkan::DeviceFunctions& vk = dispatch->functions;
@@ -681,7 +681,7 @@ private:
             return nullptr;
       }
       const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-      if (vk.WaitForFences(dispatch->device, 1, &recording.done, VK_TRUE, UINT64_MAX) != VK_SUCCESS ||
+      if (vk.WaitForFences(dispatch->device, 1, &recording.done, VK_TRUE, 2'000'000'000) != VK_SUCCESS ||
          vk.ResetCommandPool(dispatch->device, recording.pool, 0) != VK_SUCCESS || vk.BeginCommandBuffer(recording.commands, &begin) != VK_SUCCESS)
          return nullptr;
       return &recording;
