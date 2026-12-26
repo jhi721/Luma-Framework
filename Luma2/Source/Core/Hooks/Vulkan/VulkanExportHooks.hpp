@@ -55,7 +55,10 @@ struct ExportDetour<Detour, Return(VKAPI_PTR*)(Handle, Arguments...)>
          export_caller = _ReturnAddress();
          return Detour(handle, arguments...);
       }
-      return Detour(handle, arguments...);
+      else
+      {
+         return Detour(handle, arguments...);
+      }
    }
 };
 
