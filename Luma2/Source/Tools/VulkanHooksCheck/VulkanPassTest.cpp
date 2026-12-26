@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectorsModule.hpp"
+#include "Fakes.hpp"
 #include "Handlers/Vulkan/VulkanHandlersInternal.hpp"
 #include "Hooks/Vulkan/VulkanDetours.hpp"
 #include "Resources/Vulkan/VulkanBufferCopies.hpp"
@@ -24,12 +25,8 @@ using namespace Luma;
 using Hooks::Vulkan::DeviceDispatch;
 
 namespace {
-DeviceDispatch device;
-Game::Vulkan::Events events;
 std::string told;
-int depth = 0;
-int luma_depth = 0; // Of the calls that are checked: 1 for Luma's own
-int failures = 0;
+uint32_t luma_depth = 0; // Of the calls that are checked: 1 for Luma's own
 const VkCommandBuffer COMMAND_BUFFER = VkCommandBuffer(uintptr_t(1));
 alignas(16) char tracked[16]; // Stands for the objects and the command buffer, which only the fakes get
 
@@ -37,12 +34,6 @@ void Tell(std::string_view what)
 {
    told += what;
    told += ' ';
-}
-
-template <typename Handle>
-Handle Make(uintptr_t value)
-{
-   return Handle(value);
 }
 
 void TellPass(const VkRenderPassBeginInfo& info)
@@ -59,20 +50,12 @@ void Check(std::string_view name, std::string_view wanted)
 {
    if (!told.empty())
       told.pop_back();
-   if (told != wanted || depth != luma_depth)
+   if (told != wanted || GetScopeDepth() != luma_depth)
    {
       failures++;
       printf("  FAIL %.*s:\n    '%s', not\n    '%.*s'\n", int(name.size()), name.data(), told.c_str(), int(wanted.size()), wanted.data());
    }
    told.clear();
-}
-
-void Expect(std::string_view what, bool right)
-{
-   if (right)
-      return;
-   failures++;
-   printf("  FAIL %.*s\n", int(what.size()), what.data());
 }
 
 void SetEvents(bool set)
@@ -145,16 +128,6 @@ void CheckCalls(std::string_view what, std::string_view pass, std::string_view r
 // ---- The fakes ----
 
 namespace Luma {
-const Game::Vulkan::Events& Game::Registry::GetVulkanEvents() { return events; }
-
-const DeviceDispatch* Hooks::Vulkan::FindDeviceCached(const void*) { return &device; }
-
-Hooks::Scope::Guard::Guard() { depth++; }
-
-Hooks::Scope::Guard::~Guard() { depth--; }
-
-bool Hooks::Scope::IsActive() { return depth > 0; }
-
 void Handlers::Vulkan::RebindPipeline(const DeviceDispatch&, VkCommandBuffer) { Tell("rebind"); }
 
 namespace Tracking {
@@ -287,9 +260,10 @@ int main()
       else
          CheckCalls("not followed, with events", "event upgrades rebind driver(10 wide, clear 7, framebuffer 1, pass 11)",
             "event upgrades rebind driver(10 wide, clear 7, layers 11, mask 0)", end_with_event);
-      depth = luma_depth = 1;
+      const Hooks::Scope::Guard scope;
+      luma_depth = 1;
       CheckCalls("Luma's own", "driver(10 wide, clear 3, framebuffer 1, pass 1)", "driver(10 wide, clear 3, layers 1, mask 0)", "driver");
-      depth = luma_depth = 0;
+      luma_depth = 0;
    }
    printf("  %d failures\n", failures);
    return failures;

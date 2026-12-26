@@ -1,5 +1,6 @@
 // Whether the viewports and scissors a game's module changes in their events reach the driver, Luma's record and what is set again after its passes.
-// The detours and the handlers are Core's, what they call is the test's. No GPU or driver. Exit code: the failures.
+// The detours and the handlers are Core's, what they call is the test's. No GPU or driver.
+// Run by ..\VulkanHooksCheck\Run.cmd. Exit code: the failures.
 
 #include <array>
 #include <cstdio>
@@ -21,25 +22,15 @@
 #include "Trace/Vulkan/VulkanStats.hpp"
 #endif
 
+#include "../VulkanHooksCheck/Fakes.hpp"
+
 using namespace Luma;
 using namespace Luma::Hooks::Vulkan;
 
 namespace {
-Game::Vulkan::Events events;
-DeviceDispatch device;
 Tracking::Vulkan::CommandBuffer recorded;
 std::vector<std::string> calls; // The driver's
-int scope_depth = 0;
-int failures = 0;
-const VkCommandBuffer command_buffer = VkCommandBuffer(uintptr_t(1));
-
-void Expect(const std::string& what, bool right)
-{
-   if (right)
-      return;
-   failures++;
-   printf("  FAIL %s\n", what.c_str());
-}
+const VkCommandBuffer command_buffer = Make<VkCommandBuffer>(1);
 
 float GetWidth(const VkViewport& viewport) { return viewport.width; }
 
@@ -115,31 +106,6 @@ void Check(const std::string& name, const std::vector<Rect>& game, const std::ve
 } // namespace
 
 namespace Luma {
-const Game::Vulkan::Events& Game::Registry::GetVulkanEvents()
-{
-   return events;
-}
-
-Hooks::Scope::Guard::Guard()
-{
-   scope_depth++;
-}
-
-Hooks::Scope::Guard::~Guard()
-{
-   scope_depth--;
-}
-
-bool Hooks::Scope::IsActive()
-{
-   return scope_depth != 0;
-}
-
-const DeviceDispatch* Hooks::Vulkan::FindDeviceCached(const void*)
-{
-   return &device;
-}
-
 namespace Tracking {
 namespace Vulkan {
 CommandBuffer* FindCommandBuffer(const DeviceDispatch&, VkCommandBuffer)

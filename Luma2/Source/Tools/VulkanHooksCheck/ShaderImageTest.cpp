@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectorsModule.hpp"
+#include "Fakes.hpp"
 #include "Game/Vulkan/VulkanCommandEvents.hpp"
 #include "Hooks/Vulkan/VulkanDetours.hpp"
 #include "Log/Log.hpp"
@@ -62,28 +63,13 @@ struct Fake
 } fake;
 
 std::string told;
-Game::Vulkan::Events events;
-DeviceDispatch dispatch;
-int scopes = 0;
-int failures = 0;
+std::optional<Hooks::Scope::Guard> luma_scope; // Around a call of Luma's own
 const void* recorded_caller = nullptr;
 
 template <typename... Values>
 void Tell(std::format_string<Values...> format, Values&&... values)
 {
    told += (told.empty() ? "" : " ") + std::format(format, std::forward<Values>(values)...);
-}
-
-template <typename Handle>
-Handle Make(uintptr_t value)
-{
-   return Handle(value);
-}
-
-template <typename Handle>
-uint64_t Id(Handle handle)
-{
-   return uint64_t(handle);
 }
 
 Answer TakeAnswer(uint32_t count = 1)
@@ -142,7 +128,7 @@ std::string ShowMarks(const VkGraphicsPipelineCreateInfo& info)
 
 void SetDriver()
 {
-   Hooks::Vulkan::DeviceFunctions& functions = dispatch.functions;
+   Hooks::Vulkan::DeviceFunctions& functions = device.functions;
    functions.CreateShaderModule = [](VkDevice, const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks*, VkShaderModule* module) {
       return Create("CreateShaderModule", module, std::format("{} of {}", *info->pCode, info->codeSize));
    };
@@ -209,7 +195,7 @@ void SetDriver()
 template <typename... Values>
 void TellEvent(std::format_string<Values...> format, Values&&... values)
 {
-   Tell("{}event.{}", scopes == 1 ? "" : "unguarded.", std::format(format, std::forward<Values>(values)...));
+   Tell("{}event.{}", GetScopeDepth() == 1 ? "" : "unguarded.", std::format(format, std::forward<Values>(values)...));
 }
 
 void SetEvents()
@@ -246,41 +232,6 @@ void SetEvents()
 // ---- The features. The names are short, a `dev.` one is of Development builds. ----
 
 namespace Luma {
-namespace Hooks {
-namespace Scope {
-Guard::Guard()
-{
-   scopes++;
-}
-
-Guard::~Guard()
-{
-   scopes--;
-}
-
-bool IsActive()
-{
-   return fake.is_luma || scopes > 0;
-}
-} // namespace Scope
-
-namespace Vulkan {
-const DeviceDispatch* FindDeviceCached(const void*)
-{
-   return fake.is_known ? &dispatch : nullptr;
-}
-} // namespace Vulkan
-} // namespace Hooks
-
-namespace Game {
-namespace Registry {
-const Vulkan::Events& GetVulkanEvents()
-{
-   return events;
-}
-} // namespace Registry
-} // namespace Game
-
 namespace Log {
 void Write(Level level, std::string_view)
 {
@@ -817,22 +768,25 @@ const VkDevice DEVICE = Make<VkDevice>(1);
 void Set(Fake next, bool is_followed = true)
 {
    fake = std::move(next);
-   dispatch.device = DEVICE;
-   dispatch.objects = is_followed ? std::make_shared<Tracking::Vulkan::Objects>() : nullptr;
+   found_device = (fake.is_known ? &device : nullptr);
+   luma_scope.reset();
+   if (fake.is_luma)
+      luma_scope.emplace();
+   device.device = DEVICE;
+   device.objects = is_followed ? std::make_shared<Tracking::Vulkan::Objects>() : nullptr;
    // Only passed on
    static int state = 0;
-   dispatch.upgrades = is_followed ? std::shared_ptr<Resources::Upgrade::Vulkan::DeviceState>(std::shared_ptr<void>(), reinterpret_cast<Resources::Upgrade::Vulkan::DeviceState*>(&state)) : nullptr;
-   dispatch.motion_vectors = is_followed ? std::shared_ptr<Effects::MotionVectors::Vulkan::State>(std::shared_ptr<void>(), reinterpret_cast<Effects::MotionVectors::Vulkan::State*>(&state)) : nullptr;
+   device.upgrades = is_followed ? std::shared_ptr<Resources::Upgrade::Vulkan::DeviceState>(std::shared_ptr<void>(), reinterpret_cast<Resources::Upgrade::Vulkan::DeviceState*>(&state)) : nullptr;
+   device.motion_vectors = is_followed ? std::shared_ptr<Effects::MotionVectors::Vulkan::State>(std::shared_ptr<void>(), reinterpret_cast<Effects::MotionVectors::Vulkan::State*>(&state)) : nullptr;
    told.clear();
 }
 
 void Fail(std::string_view name, std::string_view what)
 {
-   failures++;
-   std::printf("FAILED %.*s: %.*s\n", int(name.size()), name.data(), int(what.size()), what.data());
+   Expect(std::format("{}: {}", name, what), false);
 }
 
-void Expect(std::string_view name, std::string expected)
+void ExpectCalls(std::string_view name, std::string expected)
 {
 #if !DEVELOPMENT
    for (size_t at; (at = expected.find("dev.")) != std::string::npos;)
@@ -849,7 +803,7 @@ void Expect(std::string_view name, std::string expected)
 
 void ExpectResult(std::string_view name, VkResult result, VkResult expected, std::string calls)
 {
-   Expect(name, std::move(calls));
+   ExpectCalls(name, std::move(calls));
    if (result != expected)
       Fail(name, std::format("returned {}, not {}", int(result), int(expected)));
 }
@@ -906,24 +860,24 @@ void TestModules()
    VkShaderModuleIdentifierEXT identifier = {};
    Set({.patches = true});
    DetourGetShaderModuleCreateInfoIdentifierEXT(DEVICE, &info, &identifier);
-   Expect("identifier", "upgrades.patch(1) motion.patch(1, 11) driver.GetIdentifier(111) track.identifier(id, 1) variants.identify(id, 1)");
+   ExpectCalls("identifier", "upgrades.patch(1) motion.patch(1, 11) driver.GetIdentifier(111) track.identifier(id, 1) variants.identify(id, 1)");
    Set({.is_luma = true, .patches = true});
    DetourGetShaderModuleCreateInfoIdentifierEXT(DEVICE, &info, &identifier);
-   Expect("identifier, Luma's", "driver.GetIdentifier(1)");
+   ExpectCalls("identifier, Luma's", "driver.GetIdentifier(1)");
 
    module = Make<VkShaderModule>(7);
    Set({});
    DetourDestroyShaderModule(DEVICE, module, nullptr);
-   Expect("destroyed module", "track.forget_module variants.keep_module(7) driver.DestroyShaderModule(7)");
+   ExpectCalls("destroyed module", "track.forget_module variants.keep_module(7) driver.DestroyShaderModule(7)");
    Set({.keeps = true});
    DetourDestroyShaderModule(DEVICE, module, nullptr);
-   Expect("kept module", "track.forget_module variants.keep_module(7)");
+   ExpectCalls("kept module", "track.forget_module variants.keep_module(7)");
    Set({});
    DetourDestroyShaderModule(DEVICE, VK_NULL_HANDLE, nullptr);
-   Expect("destroyed null module", "variants.keep_module(0) driver.DestroyShaderModule(0)");
+   ExpectCalls("destroyed null module", "variants.keep_module(0) driver.DestroyShaderModule(0)");
    Set({.is_luma = true, .keeps = true});
    DetourDestroyShaderModule(DEVICE, module, nullptr);
-   Expect("destroyed module, Luma's", "driver.DestroyShaderModule(7)");
+   ExpectCalls("destroyed module, Luma's", "driver.DestroyShaderModule(7)");
 }
 
 void TestGraphicsPipelines()
@@ -1002,16 +956,16 @@ void TestOtherPipelines()
    const VkPipeline pipeline = Make<VkPipeline>(10);
    Set({});
    DetourDestroyPipeline(DEVICE, pipeline, nullptr);
-   Expect("destroyed pipeline", "event.destroy_pipeline(10) track.forget_pipeline motion.forget_pipeline variants.forget_pipeline variants.keep_pipeline driver.DestroyPipeline(10)");
+   ExpectCalls("destroyed pipeline", "event.destroy_pipeline(10) track.forget_pipeline motion.forget_pipeline variants.forget_pipeline variants.keep_pipeline driver.DestroyPipeline(10)");
    Set({.keeps = true}, false);
    DetourDestroyPipeline(DEVICE, pipeline, nullptr);
-   Expect("kept pipeline, not followed", "event.destroy_pipeline(10) motion.forget_pipeline variants.forget_pipeline variants.keep_pipeline");
+   ExpectCalls("kept pipeline, not followed", "event.destroy_pipeline(10) motion.forget_pipeline variants.forget_pipeline variants.keep_pipeline");
    Set({.keeps = true});
    DetourDestroyPipeline(DEVICE, VK_NULL_HANDLE, nullptr);
-   Expect("destroyed null pipeline", "driver.DestroyPipeline(0)");
+   ExpectCalls("destroyed null pipeline", "driver.DestroyPipeline(0)");
    Set({.is_luma = true, .keeps = true});
    DetourDestroyPipeline(DEVICE, pipeline, nullptr);
-   Expect("destroyed pipeline, Luma's", "driver.DestroyPipeline(10)");
+   ExpectCalls("destroyed pipeline, Luma's", "driver.DestroyPipeline(10)");
 
    const VkRayTracingPipelineCreateInfoKHR rays = {.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
    const VkDeferredOperationKHR operation = Make<VkDeferredOperationKHR>(5);
@@ -1054,17 +1008,17 @@ void TestLayouts()
 
    set_layout = Make<VkDescriptorSetLayout>(7);
    Set({});
-   dispatch.objects->set_layouts.Add(set_layout, std::make_shared<Tracking::Vulkan::SetLayout>());
+   device.objects->set_layouts.Add(set_layout, std::make_shared<Tracking::Vulkan::SetLayout>());
    DetourDestroyDescriptorSetLayout(DEVICE, set_layout, nullptr);
-   Expect("destroyed set layout", "variants.forget_set_layout variants.keep_set_layout driver.DestroyDescriptorSetLayout(7)");
-   if (dispatch.objects->set_layouts.Find(set_layout))
+   ExpectCalls("destroyed set layout", "variants.forget_set_layout variants.keep_set_layout driver.DestroyDescriptorSetLayout(7)");
+   if (device.objects->set_layouts.Find(set_layout))
       Fail("destroyed set layout", "it is still known");
    Set({.keeps = true}, false);
    DetourDestroyDescriptorSetLayout(DEVICE, set_layout, nullptr);
-   Expect("kept set layout, not followed", "variants.forget_set_layout variants.keep_set_layout");
+   ExpectCalls("kept set layout, not followed", "variants.forget_set_layout variants.keep_set_layout");
    Set({.keeps = true});
    DetourDestroyDescriptorSetLayout(DEVICE, VK_NULL_HANDLE, nullptr);
-   Expect("destroyed null set layout", "driver.DestroyDescriptorSetLayout(0)");
+   ExpectCalls("destroyed null set layout", "driver.DestroyDescriptorSetLayout(0)");
 
    const VkPipelineLayoutCreateInfo layout_info = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
    VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -1074,10 +1028,10 @@ void TestLayouts()
    ExpectResult("failed layout", DetourCreatePipelineLayout(DEVICE, &layout_info, nullptr, &layout), VK_ERROR_OUT_OF_HOST_MEMORY, "driver.CreatePipelineLayout()");
    Set({.keeps = true});
    DetourDestroyPipelineLayout(DEVICE, Make<VkPipelineLayout>(7), nullptr);
-   Expect("kept layout", "variants.keep_layout(7)");
+   ExpectCalls("kept layout", "variants.keep_layout(7)");
    Set({});
    DetourDestroyPipelineLayout(DEVICE, VK_NULL_HANDLE, nullptr);
-   Expect("destroyed null layout", "variants.keep_layout(0) driver.DestroyPipelineLayout(0)");
+   ExpectCalls("destroyed null layout", "variants.keep_layout(0) driver.DestroyPipelineLayout(0)");
 }
 
 void TestShaderObjects()
@@ -1103,13 +1057,13 @@ void TestShaderObjects()
    ExpectResult("shader objects, Luma's", create(), VK_SUCCESS, "driver.CreateShadersEXT(1,2)");
    Set({});
    DetourDestroyShaderEXT(DEVICE, Make<VkShaderEXT>(7), nullptr);
-   Expect("destroyed shader object", "event.destroy_object(7) track.forget_object variants.forget_object driver.DestroyShaderEXT(7)");
+   ExpectCalls("destroyed shader object", "event.destroy_object(7) track.forget_object variants.forget_object driver.DestroyShaderEXT(7)");
    Set({});
    DetourDestroyShaderEXT(DEVICE, VK_NULL_HANDLE, nullptr);
-   Expect("destroyed null shader object", "driver.DestroyShaderEXT(0)");
+   ExpectCalls("destroyed null shader object", "driver.DestroyShaderEXT(0)");
    Set({.is_luma = true});
    DetourDestroyShaderEXT(DEVICE, Make<VkShaderEXT>(7), nullptr);
-   Expect("destroyed shader object, Luma's", "driver.DestroyShaderEXT(7)");
+   ExpectCalls("destroyed shader object, Luma's", "driver.DestroyShaderEXT(7)");
 }
 
 void TestImages()
@@ -1152,27 +1106,27 @@ void TestImages()
    VkMemoryRequirements2 requirements = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
    Set({.upgrades_image = true, .edits = true});
    DetourGetDeviceImageMemoryRequirements(DEVICE, &asked, &requirements);
-   Expect("image requirements", "event.create_image upgrades.request(game+edited) driver.GetRequirements(upgraded+readable+edited) upgrades.told(game, 64)");
+   ExpectCalls("image requirements", "event.create_image upgrades.request(game+edited) driver.GetRequirements(upgraded+readable+edited) upgrades.told(game, 64)");
    Set({.is_luma = true, .upgrades_image = true});
    DetourGetDeviceImageMemoryRequirements(DEVICE, &asked, &requirements);
-   Expect("image requirements, Luma's", "driver.GetRequirements(game)");
+   ExpectCalls("image requirements, Luma's", "driver.GetRequirements(game)");
 
    image = Make<VkImage>(7);
    Set({});
-   dispatch.objects->images.Add(image, std::make_shared<Tracking::Vulkan::Image>());
+   device.objects->images.Add(image, std::make_shared<Tracking::Vulkan::Image>());
    DetourDestroyImage(DEVICE, image, nullptr);
-   Expect("destroyed image", "event.destroy_image(7) live.forget_image(7) upgrades.forget_image(7) driver.DestroyImage(7) dev.destroy_image");
-   if (dispatch.objects->images.Find(image))
+   ExpectCalls("destroyed image", "event.destroy_image(7) live.forget_image(7) upgrades.forget_image(7) driver.DestroyImage(7) dev.destroy_image");
+   if (device.objects->images.Find(image))
       Fail("destroyed image", "it is still known");
    Set({.keeps = true});
    DetourDestroyImage(DEVICE, image, nullptr);
-   Expect("destroyed image in use", "event.destroy_image(7) live.forget_image(7) upgrades.forget_image(7)");
+   ExpectCalls("destroyed image in use", "event.destroy_image(7) live.forget_image(7) upgrades.forget_image(7)");
    Set({}, false);
    DetourDestroyImage(DEVICE, VK_NULL_HANDLE, nullptr);
-   Expect("destroyed null image, not followed", "live.forget_image(0) driver.DestroyImage(0) dev.destroy_image");
+   ExpectCalls("destroyed null image, not followed", "live.forget_image(0) driver.DestroyImage(0) dev.destroy_image");
    Set({.is_luma = true, .keeps = true});
    DetourDestroyImage(DEVICE, image, nullptr);
-   Expect("destroyed image, Luma's", "driver.DestroyImage(7)");
+   ExpectCalls("destroyed image, Luma's", "driver.DestroyImage(7)");
 }
 
 void TestViews()
@@ -1191,14 +1145,14 @@ void TestViews()
    ExpectResult("view, Luma's", create(), VK_SUCCESS, "driver.CreateImageView(game)");
    view = Make<VkImageView>(7);
    Set({});
-   dispatch.objects->image_views.Add(view, std::make_shared<Tracking::Vulkan::ImageView>());
+   device.objects->image_views.Add(view, std::make_shared<Tracking::Vulkan::ImageView>());
    DetourDestroyImageView(DEVICE, view, nullptr);
-   Expect("destroyed view", "event.destroy_view(7) live.forget_view upgrades.forget_view(7) driver.DestroyImageView(7)");
-   if (dispatch.objects->image_views.Find(view))
+   ExpectCalls("destroyed view", "event.destroy_view(7) live.forget_view upgrades.forget_view(7) driver.DestroyImageView(7)");
+   if (device.objects->image_views.Find(view))
       Fail("destroyed view", "it is still known");
    Set({}, false);
    DetourDestroyImageView(DEVICE, VK_NULL_HANDLE, nullptr);
-   Expect("destroyed null view, not followed", "live.forget_view upgrades.forget_view(0) driver.DestroyImageView(0)");
+   ExpectCalls("destroyed null view, not followed", "live.forget_view upgrades.forget_view(0) driver.DestroyImageView(0)");
 
    VkSamplerCreateInfo sampler_info = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .flags = GAME};
    VkSampler sampler = VK_NULL_HANDLE;
@@ -1208,7 +1162,7 @@ void TestViews()
    ExpectResult("sampler, Luma's", DetourCreateSampler(DEVICE, &sampler_info, nullptr, &sampler), VK_SUCCESS, "driver.CreateSampler(1)");
    Set({});
    DetourDestroySampler(DEVICE, VK_NULL_HANDLE, nullptr);
-   Expect("destroyed null sampler", "driver.DestroySampler(0)");
+   ExpectCalls("destroyed null sampler", "driver.DestroySampler(0)");
 }
 
 void TestPasses()
@@ -1227,13 +1181,13 @@ void TestPasses()
    ExpectResult("pass, Luma's", DetourCreateRenderPass(DEVICE, &info, nullptr, &pass), VK_SUCCESS, "driver.CreateRenderPass()");
    Set({});
    DetourDestroyRenderPass(DEVICE, Make<VkRenderPass>(7), nullptr);
-   Expect("destroyed pass", "track.forget_pass upgrades.forget_pass variants.keep_pass(7) driver.DestroyRenderPass(7)");
+   ExpectCalls("destroyed pass", "track.forget_pass upgrades.forget_pass variants.keep_pass(7) driver.DestroyRenderPass(7)");
    Set({.keeps = true}, false);
    DetourDestroyRenderPass(DEVICE, Make<VkRenderPass>(7), nullptr);
-   Expect("kept pass, not followed", "upgrades.forget_pass variants.keep_pass(7)");
+   ExpectCalls("kept pass, not followed", "upgrades.forget_pass variants.keep_pass(7)");
    Set({.is_luma = true, .keeps = true});
    DetourDestroyRenderPass(DEVICE, Make<VkRenderPass>(7), nullptr);
-   Expect("destroyed pass, Luma's", "driver.DestroyRenderPass(7)");
+   ExpectCalls("destroyed pass, Luma's", "driver.DestroyRenderPass(7)");
 
    const VkFramebufferCreateInfo framebuffer_info = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = Make<VkRenderPass>(7), .width = 4};
    VkFramebuffer framebuffer = VK_NULL_HANDLE;
@@ -1248,14 +1202,14 @@ void TestPasses()
    ExpectResult("framebuffer, Luma's", create(), VK_SUCCESS, "driver.CreateFramebuffer(pass 7, 4)");
    framebuffer = Make<VkFramebuffer>(7);
    Set({});
-   dispatch.objects->framebuffers.Add(framebuffer, std::make_shared<Tracking::Vulkan::Framebuffer>());
+   device.objects->framebuffers.Add(framebuffer, std::make_shared<Tracking::Vulkan::Framebuffer>());
    DetourDestroyFramebuffer(DEVICE, framebuffer, nullptr);
-   Expect("destroyed framebuffer", "live.forget_framebuffer upgrades.forget_framebuffer driver.DestroyFramebuffer(7)");
-   if (dispatch.objects->framebuffers.Find(framebuffer))
+   ExpectCalls("destroyed framebuffer", "live.forget_framebuffer upgrades.forget_framebuffer driver.DestroyFramebuffer(7)");
+   if (device.objects->framebuffers.Find(framebuffer))
       Fail("destroyed framebuffer", "it is still known");
    Set({.is_luma = true});
    DetourDestroyFramebuffer(DEVICE, framebuffer, nullptr);
-   Expect("destroyed framebuffer, Luma's", "driver.DestroyFramebuffer(7)");
+   ExpectCalls("destroyed framebuffer, Luma's", "driver.DestroyFramebuffer(7)");
 }
 } // namespace
 

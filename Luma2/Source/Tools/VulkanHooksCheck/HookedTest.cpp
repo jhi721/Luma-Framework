@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 
+#include "Fakes.hpp"
 #include "Handlers/Vulkan/VulkanFeatureHandlers.cpp"
 
 using namespace Luma;
@@ -15,18 +16,11 @@ using Hooks::Vulkan::Function;
 using Names = std::set<std::string_view>;
 
 namespace {
-Game::Vulkan::Events events;
 Resources::Bindings::Options bindings;
 bool draws = false, tracked = false, splits = false, upgrades = false, moves = false;
-int failures = 0;
 } // namespace
 
 void Log::Write(Level, std::string_view) {}
-
-const Game::Vulkan::Events& Game::Registry::GetVulkanEvents()
-{
-   return events;
-}
 
 bool Game::Registry::HasVulkanDrawCallbacks()
 {

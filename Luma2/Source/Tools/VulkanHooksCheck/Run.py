@@ -20,8 +20,8 @@ VARIANTS = {f"{platform} {build}": (platform, (define,)) for platform in ("x64",
 
 
 def in_core(*areas):
-    """The hooks and the handlers of the areas"""
-    return [os.path.join(CORE, folder, "Vulkan", f"Vulkan{area}{folder}.cpp") for folder in ("Hooks", "Handlers") for area in areas]
+    """The hooks and the handlers of the areas, and Luma's scope"""
+    return [os.path.join(CORE, "Hooks", "HookScope.cpp"), *(os.path.join(CORE, folder, "Vulkan", f"Vulkan{area}{folder}.cpp") for folder in ("Hooks", "Handlers") for area in areas)]
 
 
 TESTS = {name: Program(f"{name}.exe", (os.path.join(TOOLS, *source), *sources), OPTIONS) for name, source, sources in (

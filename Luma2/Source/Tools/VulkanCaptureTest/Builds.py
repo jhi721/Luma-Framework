@@ -207,7 +207,9 @@ def build_programs(programs, folders, variants):
     for folder in folders.values():
         os.makedirs(folder, exist_ok=True)
     with ThreadPoolExecutor(os.cpu_count()) as pool:
-        jobs = {(variant, program): [pool.submit(make_object, platform, source, (*program.options, *options)) for source in sources[program]]
+        # Once for the programs that share a source
+        make = functools.cache(lambda *arguments: pool.submit(make_object, *arguments))
+        jobs = {(variant, program): [make(platform, source, (*program.options, *options)) for source in sources[program]]
                 for variant, (platform, options) in variants.items() for program in programs}
         objects = {key: [job.result() for job in made] for key, made in jobs.items()}
         list(pool.map(link, variants))
