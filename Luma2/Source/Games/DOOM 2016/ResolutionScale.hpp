@@ -172,24 +172,31 @@ private:
    CVarValues written = {};
 };
 
-// Which of the game's images hold a full size one though the engine still tells their readers its fraction: the last tonemaps' targets
-class FullRangeImages
+// The last of the game's images that have something in common. The oldest one makes room for another.
+template <size_t COUNT>
+class ImageSet
 {
 public:
-   void Set(uint64_t image, bool full)
+   void Set(uint64_t image, bool is_in)
    {
       const auto found = std::ranges::find(images, image);
-      if (found != images.end())
-         *found = full ? image : 0;
-      else if (full && image != 0)
-         images[next++ % images.size()] = image;
+      if (!is_in)
+      {
+         if (found != images.end())
+            *found = 0;
+         return;
+      }
+      if (image == 0)
+         return;
+      const auto place = found != images.end() ? found : images.end() - 1;
+      *place = image;
+      std::rotate(images.begin(), place, place + 1);
    }
 
    bool Has(uint64_t image) const { return image != 0 && std::ranges::find(images, image) != images.end(); }
 
 private:
-   std::array<uint64_t, 4> images = {};
-   size_t next = 0;
+   std::array<uint64_t, COUNT> images = {}; // The last set first
 };
 
 constexpr bool IsScaled(const float4& resolution_scale)

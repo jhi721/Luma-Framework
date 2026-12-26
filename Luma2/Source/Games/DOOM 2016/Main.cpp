@@ -16,6 +16,7 @@
 #include "Trace/Trace.hpp"
 #include "Tracking/Vulkan/VulkanCommands.hpp"
 #include "UI/UI.hpp"
+#include "Videos.hpp"
 
 #include <array>
 #include <atomic>
@@ -28,6 +29,8 @@
 #include <string>
 #include <string_view>
 #include <utility>
+
+#include <safetyhook.hpp>
 
 using namespace Luma;
 using Doom::SceneFallback;
@@ -153,6 +156,7 @@ constexpr std::array<uint32_t, 4> LAST_IMAGE_UI_3 = {0xC2AD3387, 0x5FEE7703, 0x6
 constexpr std::array<uint32_t, 4> LAST_IMAGE_UI_4 = {0xAA02113A, 0x62382DDB, 0x1910C2FB, 0x351F8350};
 constexpr std::array<uint32_t, 2> LAST_IMAGE_WIPE = {0x5E903C09, 0x22E482F3}; // The loading screen's
 constexpr Hashes VIDEO = {0x337E3D53, 0xEA7F2585};
+constexpr std::array<uint32_t, 4> VIDEO_BLEND = {0x3F9B321E, 0x9B4668E9, 0xB8011355, 0x3C78F6E3}; // Added to the UI or the world, or in a color
 
 float RenderScale = 1.f;
 float RcasSharpness = 0.f;
@@ -188,11 +192,12 @@ struct
    std::atomic<Math::uint2> render_size;
 } scaling;
 
-// The UI reads them on another thread than the tonemap's
+// The last tonemaps' targets that hold a full size image, though the engine still tells their readers its fraction.
+// The UI reads them on another thread than the tonemap's.
 struct
 {
    std::mutex mutex;
-   Doom::FullRangeImages images;
+   Doom::ImageSet<4> images;
    std::atomic<bool> used = false; // Since the first upscaled frame
 } full_images;
 
@@ -1187,11 +1192,59 @@ DrawResult LastImageWipe(const Call& call)
    return DrawResult::None;
 }
 
-// Video AutoHDR is for the videos drawn onto the swapchain, the only 16 bit target they have. The UI's is 8 bit, and the tonemap maps the ones in the world.
+// ---- Videos ----
+
+// The luma planes of the ones in full range. The engine asks for a video's frame before it draws it, maybe on another thread.
+struct
+{
+   std::mutex mutex;
+   Doom::ImageSet<32> full_range; // Two of each video
+   safetyhook::InlineHook get_frame;
+} videos;
+
+void* OnVideoFrame(std::byte* video, std::byte* frame, uint32_t time)
+{
+   void* const result = videos.get_frame.call<void*>(video, frame, time);
+   if (const std::optional<Doom::VideoFrame> read = Doom::ReadVideoFrame(video, frame))
+   {
+      std::scoped_lock lock(videos.mutex);
+      videos.full_range.Set(read->luma_plane, read->full_range);
+   }
+   return result;
+}
+
+bool IsFullRangeVideo(const Call& call)
+{
+   constexpr uint32_t LUMA_PLANE = 2;
+   const uint64_t plane = GetHandle(FindImage(call, LUMA_PLANE));
+   std::scoped_lock lock(videos.mutex);
+   return videos.full_range.Has(plane);
+}
+
+// The game's shader for the videos in limited range, and for those of which it isn't known
+DrawResult VideoBlend(const Call& call)
+{
+   if (!IsFullRangeVideo(call))
+      Shaders::Variants::UseOriginal(call.command_buffer, ShaderStage::Pixel);
+   return DrawResult::None;
+}
+
+// The fullscreen ones are all in full range. Video AutoHDR is for them alone, onto the swapchain, the only 16 bit target: the UI's is 8 bit, and
+// the tonemap maps the ones in the world.
 DrawResult Video(const Call& call)
 {
-   if (DB::Vulkan::FindBoundTarget(call.command_buffer, 0).format != VK_FORMAT_R16G16B16A16_SFLOAT)
-      Shaders::Variants::UseOriginal(call.command_buffer, ShaderStage::Pixel);
+   if (DB::Vulkan::FindBoundTarget(call.command_buffer, 0).format == VK_FORMAT_R16G16B16A16_SFLOAT)
+      return DrawResult::None;
+   constexpr uint32_t CONSTANTS = 1;
+   std::array<Math::float4, 2> constants;
+   if (IsFullRangeVideo(call) && ReadConstants(call, CONSTANTS, &constants))
+   {
+      constants[0].y = -1.f; // For our shader: not fullscreen
+      const Draw::Vulkan::BindingOverride change = {.binding = CONSTANTS, .constants = std::as_bytes(std::span(constants))};
+      if (Draw::Vulkan::DrawOriginal(call, {&change, 1}))
+         return DrawResult::Replaced;
+   }
+   Shaders::Variants::UseOriginal(call.command_buffer, ShaderStage::Pixel);
    return DrawResult::None;
 }
 
@@ -1534,6 +1587,20 @@ void InstallEngine()
    scaling.engine.reset(); // Nothing tells which post process is asynchronous then
    RefuseScale(ScaleRefusal::Engine, "it can't be patched");
 }
+
+void InstallVideos()
+{
+   if (std::byte* const get_frame = Doom::FindGetVideoFrame())
+   {
+      if (auto hook = safetyhook::InlineHook::create(get_frame, &OnVideoFrame, safetyhook::InlineHook::StartDisabled))
+      {
+         videos.get_frame = std::move(*hook);
+         if (videos.get_frame.enable())
+            return;
+      }
+   }
+   Log::Warning("DOOM: the videos in the UI and in the world keep the game's decoding, their range isn't known");
+}
 } // namespace
 
 void Luma::Game::Init()
@@ -1550,6 +1617,7 @@ void Luma::Game::Init()
    InstallEngine();
    if (!Doom::LimitLockedPages())
       Log::Warning("DOOM: the engine's list of texture pages isn't limited, it can crash the game at high resolutions");
+   InstallVideos();
    Settings::Register(SETTINGS);
    Settings::Compatibility::Register(RULES);
    // Paper white is the user's, not the OS reference level
@@ -1633,6 +1701,7 @@ void Luma::Game::Init()
                                       {LAST_IMAGE_UI_4, LastImageUI<4>},
                                       {LAST_IMAGE_WIPE, LastImageWipe},
                                       {VIDEO, Video},
+                                      {VIDEO_BLEND, VideoBlend},
                                    }};
 #if DEVELOPMENT
    vulkan_events.on_draw_or_dispatch = TrapOther;
@@ -1652,6 +1721,7 @@ void Luma::Game::Init()
       {"Final", FINAL},
       {"Final CS", FINAL_CS},
       {"Video", VIDEO},
+      {"Video Blend", VIDEO_BLEND},
    };
 
    for (const auto& [name, hashes] : NAMES)

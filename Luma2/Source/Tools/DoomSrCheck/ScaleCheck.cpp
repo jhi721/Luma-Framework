@@ -1,5 +1,5 @@
 // DOOM (2016)'s scene below 100%: the sizes, what Luma writes to the engine's variables and gives back (ResolutionScale.hpp), the engine's code that
-// it changes (Engine.hpp), on made up memory and, given its path, in the game's executable, and the trap for the draws that a scale breaks
+// it changes (Engine.hpp) or takes the videos from (Videos.hpp), on made up memory and, given its path, in the game's executable, and the trap for the draws that a scale breaks
 // (ScaleTrap.hpp). Built and run by Check.py. Exit code: the failures.
 #include <array>
 #include <cmath>
@@ -14,6 +14,7 @@
 #include "ResolutionScale.hpp"
 #include "ScaleTrap.hpp"
 #include "TaaInputs.hpp"
+#include "Videos.hpp"
 
 namespace {
 int failures = 0;
@@ -177,7 +178,7 @@ void CheckConstants()
    Check("not those of the whole image, of a smaller target, or empty ones", !Doom::FindFullRangeTransform(full, size) && !Doom::FindFullRangeTransform(flipped, size) && !Doom::FindFullRangeTransform({0.f, 0.f, 1.f / 1920.f, 1.f / 1080.f}, size) && !Doom::FindFullRangeTransform({}, size));
    Check("scaled or not", Doom::IsScaled({0.5f, 1.f, 1.f, 1.f}) && Doom::IsScaled({1.f, 0.5f, 1.f, 1.f}) && !Doom::IsScaled({1.f, 1.f, 0.f, 0.f}));
 
-   Doom::FullRangeImages images;
+   Doom::ImageSet<4> images;
    images.Set(1, true);
    images.Set(2, true);
    images.Set(0, true);
@@ -188,6 +189,25 @@ void CheckConstants()
    for (uint64_t image = 10; image < 14; image++)
       images.Set(image, true);
    Check("the last 4 are known", !images.Has(2) && images.Has(10) && images.Has(13));
+   images.Set(10, true);
+   images.Set(14, true);
+   Check("one set again is the last", images.Has(10) && !images.Has(11) && images.Has(12) && images.Has(13) && images.Has(14));
+}
+
+void CheckVideos()
+{
+   std::array<std::byte, 0x100> video = {}, frame = {}, bink = {}, image = {};
+   const auto write = [](std::byte* to, auto value) { std::memcpy(to, &value, sizeof(value)); };
+   Check("a video that shows nothing", !Doom::ReadVideoFrame(video.data(), frame.data()));
+   write(video.data() + 0x38, bink.data());
+   Check("one without a frame yet", !Doom::ReadVideoFrame(video.data(), frame.data()));
+   write(frame.data() + 8, image.data());
+   write(image.data() + 0xE0, uint64_t(77));
+   write(bink.data() + 0x90, 1.f);
+   const auto full = Doom::ReadVideoFrame(video.data(), frame.data());
+   write(bink.data() + 0x90, 1.16412f);
+   const auto limited = Doom::ReadVideoFrame(video.data(), frame.data());
+   Check("a video's range, and its image", full && full->full_range && full->luma_plane == 77 && limited && !limited->full_range);
 }
 
 void CheckTrap()
@@ -377,6 +397,10 @@ void CheckExecutable(const wchar_t* path)
    const HMODULE module = LoadLibraryExW(path, nullptr, DONT_RESOLVE_DLL_REFERENCES);
    auto* base = reinterpret_cast<std::byte*>(module);
    CheckLockedPages(module);
+   // By the only pointer to it, in the class's table
+   const std::byte* get_video_frame;
+   std::memcpy(&get_video_frame, base + 0x2883278, sizeof(get_video_frame));
+   Check("what gives a video's frame", get_video_frame == base + 0x17EF220 && Doom::FindGetVideoFrame(module) == get_video_frame);
    const auto engine = Doom::FindEngine(module);
    Check("the engine's code in the game's executable", engine.has_value());
    if (!engine)
@@ -441,6 +465,7 @@ int wmain(int count, wchar_t** arguments)
    CheckTrap();
    CheckCalls();
    CheckVariables();
+   CheckVideos();
    Check("no engine in another executable", !Doom::FindEngine());
    if (count > 1)
       CheckExecutable(arguments[1]);

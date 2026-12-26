@@ -3,7 +3,7 @@
     python Check.py <captured frame's folder> [--step 4]
 
 The folder has the game's shaders as decompiled by spirv-cross (F600527E.hlsl, 49CBC37F.hlsl, and the compute ones, CB514BD3.hlsl and
-D57DFEB6.hlsl, with their .spv), the SPIR-V of the UI's that show the last image (LAST_IMAGE_UI's hashes) and of the videos (VIDEO), and "live": what the two passes read and wrote in
+D57DFEB6.hlsl, with their .spv), the SPIR-V of the UI's that show the last image (LAST_IMAGE_UI's hashes) and of the videos (VIDEOS), and "live": what the two passes read and wrote in
 the game, saved by the dev MCP. Each file is from another frame. VULKAN_SDK: for dxc.
 CanvasCheck.cpp has the C++ side of the 16 bit canvas. Needs Visual Studio."""
 import argparse
@@ -31,7 +31,8 @@ SDR, HDR, SDR_IN_HDR = 0, 1, 2
 CBUFFER, UAV = 48, 96  # Where Core moves its own shaders' b0 and u0 (Compiler::OWN_SPIRV_*_SHIFT)
 # The game's hash, and the bindings of the last image and of the textures it's multiplied or moved by
 LAST_IMAGE_UI = {"UIGaussianBlur": ("C2AD3387", 3, ()), "UIHorizontalBlur": ("65496A06", 3, ()), "UIFrostedGlass": ("1910C2FB", 4, (3,)), "UIMagnifier": ("AA02113A", 4, (3, 5))}
-VIDEO = "337E3D53"
+# Also VideoAdditive and VideoColorBlend: the videos added to the UI or the world, or in a color
+VIDEOS = {"Video": "337E3D53", "VideoAdditive": "3F9B321E", "VideoColorBlend": "B8011355"}
 failures = []
 
 
@@ -54,7 +55,7 @@ def compile_all(folder, output):
         "composition": os.path.join(CORE, "Core", "Luma_DisplayComposition.ps_5_0.hlsl"),
     }
     files = {file.split("_")[0]: os.path.join(GAME, file) for file in os.listdir(GAME)}
-    sources |= {name: files[name] for name in (*LAST_IMAGE_UI, "Video")}
+    sources |= {name: files[name] for name in (*LAST_IMAGE_UI, *VIDEOS)}
     # Luma's own passes, as Core compiles them
     own = {"luma_final": "Luma_DOOM_Final.hlsl", "luma_final_cs": "Luma_DOOM_Final.hlsl", "luma_tonemap": "Luma_DOOM_Tonemap.hlsl", "luma_tonemap_cs": "Luma_DOOM_Tonemap.hlsl", "luma_dither": "Luma_DOOM_Tonemap.hlsl"}
     sources |= {name: os.path.join(GAME, file) for name, file in own.items()}
@@ -85,7 +86,7 @@ def compile_all(folder, output):
         assert job.returncode == 0, name
     shaders = {name: Spirv.Shader(os.path.join(output, name)) for name in sources}
     # The game's own, without their functions and loops
-    for name, game in {**{name: game for name, (game, _, _) in LAST_IMAGE_UI.items()}, "Video": VIDEO}.items():
+    for name, game in {**{name: game for name, (game, _, _) in LAST_IMAGE_UI.items()}, **VIDEOS}.items():
         optimized = os.path.join(output, game)
         tools = os.path.join(os.environ["VULKAN_SDK"], "Bin")
         text = subprocess.run([os.path.join(tools, "spirv-dis.exe"), os.path.join(folder, game + ".spv")], check=True, capture_output=True, text=True).stdout
@@ -599,7 +600,7 @@ def check_last_image_ui(shaders, mod):
 
 
 def check_video(shaders, mod):
-    """A video on the swapchain: the decode of a full range BT.601 one, which is the game's of the same video in limited range, then with AutoHDR"""
+    """A video in full range: ours is the game's of the same video in limited range, on the swapchain then with AutoHDR"""
     game, ours = shaders["game_Video"], shaders["Video"]
     theirs, mine = game.bindings(), ours.bindings()
     settings = mine.pop(SETTINGS, None)
@@ -610,8 +611,8 @@ def check_video(shaders, mod):
     uv = [random.random(count, F32) * F32(1.5) - F32(0.25), random.random(count, F32) * F32(1.5) - F32(0.25)]
     planes = {slot: Spirv.Texture(np.repeat(np.round(random.random((36, 64, 1)) * 255).astype(F32) / F32(255), 4, -1), (slot == 5,) * 2) for slot in (2, 3, 4, 5)}
 
-    def draw(shader, planes, at, tint, has_alpha=0.0, scale=1.0, **values):
-        buffers = {1: np.array([[has_alpha] * 4, [scale] * 4], F32).tobytes()} | ({} if shader is game else {SETTINGS: mod.settings("Video", **values)})
+    def draw(shader, planes, at, tint, has_alpha=0.0, scale=1.0, fullscreen=True, **values):
+        buffers = {1: np.array([[has_alpha, has_alpha if fullscreen else -1, 0, 0], [scale] * 4], F32).tobytes()} | ({} if shader is game else {SETTINGS: mod.settings("Video", **values)})
         return shader.run(count, buffers, planes, pixel, {0: [F32(value) for value in tint], 2: [*at, F32(0), F32(0)]})[0]
 
     # The same picture in limited range, which the game's shader decodes right
@@ -622,6 +623,22 @@ def check_video(shaders, mod):
         for values in ({}, {"mode": SDR}, {"mode": SDR, "VideoAutoHDREnable": 1}, {"VideoAutoHDREnable": 1, "VideoAutoHDRBoost": 0}):
             largest = max(largest, np.abs(draw(ours, planes, uv, tint, has_alpha, scale, **values) - expected).max())
     check("Video: full range decodes as the game's shader does limited, without AutoHDR, in SDR and with no boost", largest < 7e-3, f"largest difference {largest:.1e}")
+    # In the UI and the world. The game doesn't clamp the decoded color, which only matters where the range is wrong.
+    largest = 0
+    for tint, has_alpha, scale in (((1, 1, 1, 1), 0, 1), ((0.8, 0.6, 0.9, 0.7), 1, 1), ((1, 1, 1, 0.5), 1, 0.7)):
+        expected = np.clip(draw(game, limited, uv, tint, has_alpha, scale), 0, (*(F32(value * scale) for value in tint[:3]), 1))
+        output = draw(ours, planes, uv, tint, has_alpha, scale, fullscreen=False, VideoAutoHDREnable=1, VideoAutoHDRBoost=1, game=80.0)
+        largest = max(largest, np.abs(output - expected).max())
+    check("Video: not fullscreen, the same with neither AutoHDR nor a paper white", largest < 7e-3, f"largest difference {largest:.1e}")
+    for name, constants, limit in (("VideoAdditive", (0.7, 0, 0, 0), (0.35,) * 3), ("VideoColorBlend", (0.4, 1.5, 0.8, 0.6), (0.24, 0.6, 0.48))):
+        game_blend, blend = shaders["game_" + name], shaders[name]
+        check(f"{name}: the game's bindings and inputs", blend.bindings() == game_blend.bindings() and blend.locations(1) == game_blend.locations(1))
+        inputs = {0: [F32(0.3), F32(0.6), F32(0.9), F32(0.5)], 2: [*uv, F32(0), F32(0)]}
+        inputs = {location: value for location, value in inputs.items() if location in game_blend.locations(1)}
+        run = lambda shader, source: shader.run(count, {1: np.array(constants, F32).tobytes()}, source, pixel, inputs)[0]
+        expected, output = np.clip(run(game_blend, limited)[:, :3], 0, np.array(limit, F32)), run(blend, planes)
+        largest = np.abs(output[:, :3] - expected).max()
+        check(f"{name}: full range decodes as the game's shader does limited", largest < 7e-3 and not output[:, 3].any() and output[:, :3].max() > 0.2, f"largest difference {largest:.1e}")
 
     # Grays, from black to white
     codes = np.linspace(0, 1, count, dtype=F32)
