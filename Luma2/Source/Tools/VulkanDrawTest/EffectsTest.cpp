@@ -427,7 +427,7 @@ void Compare(const std::string& name, EffectCase effect, const Scene& scene, con
    if (draws || dispatches)
    {
       snprintf(text, sizeof(text), "up to %.4g and %.4g from D3D11's, %zu channels over the tolerance, values from %.4g to %.4g", largest, largest_ao, wrong, least, most);
-      Report(wrong == 0 && least < most, name, text);
+      Report(wrong <= info.flips && least < most, name, text);
    }
    if (wrong_game || info.refused)
       Report(wrong_game == 0, name + ", the game's own calls", std::to_string(wrong_game) + " wrong channels");

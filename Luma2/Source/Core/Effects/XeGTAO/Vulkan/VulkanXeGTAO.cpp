@@ -8,12 +8,12 @@
 #include "Settings/SettingsRegistry.hpp"
 
 namespace Luma::Effects::XeGTAO::Vulkan {
-bool Draw(VkCommandBuffer command_buffer, const Image& depth, const Image& output, const Params& p, const Image& normals)
+bool Draw(VkCommandBuffer command_buffer, const Image& depth, const Image& output, const Params& p, const Image& normals, const Temporal* temporal, const Image& motion_vectors)
 {
    namespace DB = Resources::Database;
-   if (!IsEnabled() || !Settings::IsEnabled() || !depth || !output || !Valid(p))
+   if (!IsEnabled() || !Settings::IsEnabled() || !depth || !output || !Valid(p) || (temporal && !Valid(*temporal)))
       return false;
-   for (const Image* image : {&depth, &output, &normals})
+   for (const Image* image : {&depth, &output, &normals, &motion_vectors})
    {
       const VkExtent3D size = image->GetSize();
       if (*image && (image->type != VK_IMAGE_TYPE_2D || image->samples != VK_SAMPLE_COUNT_1_BIT || size.width != p.width || size.height != p.height || (image != &output && image->image == output.image)))
@@ -24,7 +24,7 @@ bool Draw(VkCommandBuffer command_buffer, const Image& depth, const Image& outpu
       return false;
    const VkDevice device = dispatch->device;
    const std::array<uint64_t, Count> shaders = ShadersFor(p, bool(normals));
-   if (!std::ranges::all_of(shaders, [&](uint64_t shader) { return shader == 0 || DB::HasShader(device, shader); }))
+   if (!std::ranges::all_of(shaders, [&](uint64_t shader) { return shader == 0 || DB::HasShader(device, shader); }) || (temporal && !DB::HasShader(device, "XeGTAO_Temporal"_h)))
       return false;
 
    static const std::array LUT = HilbertLut();
@@ -34,7 +34,7 @@ bool Draw(VkCommandBuffer command_buffer, const Image& depth, const Image& outpu
    if (!lut || !pyramid)
       return false;
    std::array<Image, 2> ao;
-   for (uint32_t i = 0; i < (p.denoise_passes > 1 ? 2u : 1u); ++i)
+   for (uint32_t i = 0; i < (p.denoise_passes > 1 || temporal ? 2u : 1u); ++i)
    {
       const auto texture = DB::GetTexture(device, i ? "xegtao_ping"_h : "xegtao_ao"_h, p.width, p.height, VK_FORMAT_R8G8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT);
       if (!texture)
@@ -42,7 +42,22 @@ bool Draw(VkCommandBuffer command_buffer, const Image& depth, const Image& outpu
       ao[i] = *texture;
    }
 
-   const Constants constants = Parameters(p);
+   // This frame's, then the last one's
+   std::array<Image, 2> history;
+   bool restarts = temporal && temporal->reset;
+   if (temporal)
+   {
+      for (uint32_t i = 0; i < 2; ++i)
+      {
+         const auto texture = DB::GetTexture(device, (p.noise_index + i) % 2 ? "xegtao_history_odd"_h : "xegtao_history_even"_h, p.width, p.height, VK_FORMAT_R16G16_UINT, VK_IMAGE_USAGE_STORAGE_BIT);
+         if (!texture)
+            return false;
+         history[i] = *texture;
+         restarts |= texture->created;
+      }
+   }
+
+   const Constants constants = Parameters(p, temporal != nullptr);
    const auto dispatch_pass = [&](Pass pass, std::initializer_list<Image> sources, const std::array<Image, Luma::Draw::Vulkan::MAX_OUTPUTS>& outputs) {
       return Luma::Draw::Vulkan::DispatchCompute(command_buffer,
          {.shader = shaders[pass], .inputs = {.sources = {sources.begin(), sources.size()}, .constants = std::as_bytes(std::span(&constants, 1))}, .outputs = outputs, .groups = Groups(p, pass)});
@@ -57,6 +72,14 @@ bool Draw(VkCommandBuffer command_buffer, const Image& depth, const Image& outpu
    if (!dispatch_pass(Prefilter, {depth}, mips) || !dispatch_pass(Main, {*pyramid, normals, *lut}, {ao[0]}))
       return false;
    uint32_t current = 0;
+   if (temporal)
+   {
+      const TemporalPassConstants temporal_constants = TemporalParameters(p, *temporal, bool(motion_vectors), restarts);
+      const std::array<Image, 4> sources = {ao[0], history[1], motion_vectors, depth};
+      if (!Luma::Draw::Vulkan::DispatchCompute(command_buffer, {.shader = "XeGTAO_Temporal"_h, .inputs = {.sources = sources, .constants = std::as_bytes(std::span(&temporal_constants, 1))}, .outputs = {ao[1], history[0]}, .groups = Groups(p, Main)}))
+         return false;
+      current = 1;
+   }
    for (uint32_t i = 1; i < p.denoise_passes; ++i)
    {
       if (!dispatch_pass(Denoise, {ao[current]}, {ao[current ^ 1]}))

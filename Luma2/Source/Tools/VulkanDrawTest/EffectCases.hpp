@@ -35,8 +35,11 @@ enum class EffectCase : int
    AoLinear,
    AoNormals, // Without denoising
    AoGtvbao, // Three denoise passes
-   AoGtvbaoNormals, // Ultra, one denoise pass
+   AoGtvbaoNormals, // Ultra, one denoise pass, thin, another radius near the camera
+   AoHistory, // Three frames of a camera that moves
+   AoHistoryMotion, // The left half comes from outside, the right half stays on the screen
    AoWrongSize,
+   AoWrongMotion, // Motion vectors of another size
    Last, // All the effects in one frame, for Check.py
    Count,
 };
@@ -47,6 +50,7 @@ struct EffectInfo
    bool refused = false; // The game's own call runs
    // The largest difference to D3D11's texels. Of up to 8 in the draws' target, of 1 in the dispatches'.
    float tolerance = 0.f;
+   size_t flips = 0; // Texels that may be farther off
 };
 
 inline constexpr float AO_TOLERANCE = 1.01f / 255.f; // One step of its format
@@ -75,12 +79,15 @@ inline constexpr std::array<EffectInfo, size_t(EffectCase::Count)> EFFECTS = {{
    {"XeGTAO, linear depth", false, AO_TOLERANCE},
    {"XeGTAO, normals", false, 2.f * AO_TOLERANCE}, // Without denoising a step of the working texture is 1.5 steps
    {"GTVBAO", false, 2.f * AO_TOLERANCE}, // Rounding moves an angle to the next of its 32 sectors: two steps in 13 channels on AMD
-   {"GTVBAO, normals", false, AO_TOLERANCE},
+   {"GTVBAO, normals", false, 2.f * AO_TOLERANCE}, // Two steps in one channel on AMD, as above
+   {"XeGTAO, three frames of a history", false, 2.f * AO_TOLERANCE, 20}, // A tap at the limit of the depth test goes either way: 9 on NVIDIA, 0 without the test
+   {"GTVBAO, a history with motion vectors", false, 2.f * AO_TOLERANCE, 20},
    {"XeGTAO of another size", true},
+   {"XeGTAO, motion vectors of another size", true},
    {"all the effects", false, 0.01f},
 }};
 
-constexpr bool IsDispatch(EffectCase effect) { return effect >= EffectCase::Ao && effect <= EffectCase::AoWrongSize; }
+constexpr bool IsDispatch(EffectCase effect) { return effect >= EffectCase::Ao && effect <= EffectCase::AoWrongMotion; }
 
 // The game's set on Vulkan
 enum EffectBinding : uint32_t

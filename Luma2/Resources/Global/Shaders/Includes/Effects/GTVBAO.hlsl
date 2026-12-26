@@ -264,6 +264,10 @@ void GTVBAO_MainPass(uint2 pixCoord, float3 localNoise, float3 viewspaceNormal, 
             const float mipLevel = clamp(log2(t) - DEPTH_MIP_SAMPLING_OFFSET, 0.0, XE_GTAO_DEPTH_MIP_LEVELS);
             t *= stepGrowth;
             const float sampleZ = sourceViewspaceDepth.SampleLevel(depthSampler, sampleScreenPos, mipLevel).x;
+#ifdef XE_GTAO_IGNORE_SAMPLE
+            if (XE_GTAO_IGNORE_SAMPLE(sampleZ, viewspaceZ))
+               continue;
+#endif
             const float3 samplePos = XeGTAO_ComputeViewspacePosition(sampleScreenPos, sampleZ);
 
             // The back face is "thickness" further along the sample's own view ray

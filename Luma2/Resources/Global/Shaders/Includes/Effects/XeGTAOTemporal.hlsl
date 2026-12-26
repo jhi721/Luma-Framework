@@ -14,9 +14,13 @@
 // A game that reprojects on its own defines "XE_GTAO_TEMPORAL_REPROJECT(pixel, size, view_z, motion, previous_pixel, expected_z)", which
 // sets the last two (float2 and float): the position in the previous frame, in pixels with texel centers on integers, and the view Z
 // there. "motion" is t2's texel as is, and the rest of the above goes unused.
+// With "XE_GTAO_TEMPORAL_HISTORY_WEIGHT" too, this has no constant buffer.
 // "XE_GTAO_TEMPORAL_CB_REGISTER" moves the constant buffer away from a game's own (C++: Effects::XeGTAO::TemporalConstants).
 // "XE_GTAO_TEMPORAL_MIN_COVERAGE" (e.g. 0.25) is the simpler resolve: the history as soon as its taps cover that much of the pixel,
 // otherwise this frame's AO as is, without the edge-aware average.
+// "XE_GTAO_TEMPORAL_COUNT" is the resolve for a main pass of 2 or 3 slices: each pixel counts the frames that its history has, up to what the
+// history weight stands for, so a new area converges as fast as its samples allow, and the history is held to the mean and deviation of the
+// neighbors instead of their range. The history textures then are RG16_UINT. A history weight of 0 restarts it whatever they hold.
 
 #ifndef LUMA_XE_GTAO_TEMPORAL_HLSL
 #define LUMA_XE_GTAO_TEMPORAL_HLSL
@@ -36,6 +40,9 @@
 #define XE_GTAO_TEMPORAL_CB_REGISTER b10
 #endif
 
+#ifdef XE_GTAO_TEMPORAL_HISTORY_WEIGHT
+#define HistoryWeightRT XE_GTAO_TEMPORAL_HISTORY_WEIGHT
+#else
 cbuffer LumaGTAOTemporal : register(XE_GTAO_TEMPORAL_CB_REGISTER)
 {
    row_major float4x4 ReprojectionRT; // Current clip space to the previous frame's (column vectors)
@@ -43,13 +50,49 @@ cbuffer LumaGTAOTemporal : register(XE_GTAO_TEMPORAL_CB_REGISTER)
    float HistoryWeightRT; // 0 restarts the history
    float TemporalPaddingRT;
 }
+#endif
 
 static const float kXeGTAO_HistoryDepthTolerance = 0.03; // Relative view Z mismatch rejecting a history tap
 
+#if XE_GTAO_TEMPORAL_COUNT
+Texture2D<uint2> history : register(t1); // The previous frame's (11 bits of AO and 5 of its count, view Z as float16)
+#else
 Texture2D<float2> history : register(t1); // The previous frame's (AO, view Z)
+#endif
 Texture2D<float2> motion_vectors : register(t2); // Previous minus current, UV of the scene viewport, unjittered
 Texture2D<float> scene_device_depth : register(t3); // tex0 of the prefilter
+#if XE_GTAO_TEMPORAL_COUNT
+RWTexture2D<uint2> history_output : register(u1);
+
+#ifndef XE_GTAO_TEMPORAL_WINDOW
+#define XE_GTAO_TEMPORAL_WINDOW 1 // Neighbors to each side for the mean and deviation
+#endif
+#ifndef XE_GTAO_TEMPORAL_DEVIATIONS
+#define XE_GTAO_TEMPORAL_DEVIATIONS 1.0
+#endif
+#ifndef XE_GTAO_TEMPORAL_DISTRUST
+#define XE_GTAO_TEMPORAL_DISTRUST 4.0 // How much of its count a history loses per deviation that it was out of bounds
+#endif
+
+// (AO, view Z, count)
+float3 LoadHistory(int2 pixel)
+{
+   const uint2 packed = history.Load(int3(pixel, 0));
+   return float3((packed.x >> 5) / 2047.0, f16tof32(packed.y), packed.x & 31u);
+}
+
+uint2 PackHistory(float ao, float view_z, float count)
+{
+   return uint2((uint(saturate(ao) * 2047.0 + 0.5) << 5) | uint(clamp(count, 0.0, 31.0) + 0.5), f32tof16(view_z));
+}
+#else
 RWTexture2D<float2> history_output : register(u1);
+
+float3 LoadHistory(int2 pixel)
+{
+   return float3(history.Load(int3(pixel, 0)), 0.0);
+}
+#endif
 
 [numthreads(XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y, 1)] void temporal_pass_cs(uint2 dtid : SV_DispatchThreadID) {
    // tex0 = the main pass's AO term (.x) and packed edges (.y); ao_term_and_edges = the same for the denoise
@@ -89,17 +132,43 @@ RWTexture2D<float2> history_output : register(u1);
    const float2 f = previous_pixel - base;
    float history_ao = 0.0;
    float weight_sum = 0.0;
+   float history_count = 0.0;
    [unroll] for (uint i = 0; i < 4; i++)
    {
       const int2 tap = base + int2(i & 1, i >> 1);
       const float2 bilinear = float2(((i & 1) ? f.x : (1.0 - f.x)), ((i >> 1) ? f.y : (1.0 - f.y)));
-      const float2 previous = history.Load(int3(tap, 0));
+      const float3 previous = LoadHistory(tap);
       const bool inside = all(tap >= 0) && all(tap < int2(size));
       const float weight = ((inside && abs(previous.y - expected_z) <= kXeGTAO_HistoryDepthTolerance * expected_z) ? (bilinear.x * bilinear.y) : 0.0);
       history_ao += previous.x * weight;
       weight_sum += weight;
+      history_count += previous.z * weight;
    }
 
+#if XE_GTAO_TEMPORAL_COUNT
+   float sum = 0.0, squares = 0.0, total = 0.0;
+   [unroll] for (int y = -XE_GTAO_TEMPORAL_WINDOW; y <= XE_GTAO_TEMPORAL_WINDOW; y++)
+   {
+      [unroll] for (int x = -XE_GTAO_TEMPORAL_WINDOW; x <= XE_GTAO_TEMPORAL_WINDOW; x++)
+      {
+         const float neighbor = tex0.Load(int3(clamp(int2(dtid) + int2(x, y), 0, int2(size) - 1), 0)).x;
+         sum += neighbor;
+         squares += neighbor * neighbor;
+         total += 1.0;
+      }
+   }
+   const float mean = sum / total;
+   const float bound = XE_GTAO_TEMPORAL_DEVIATIONS * sqrt(max(squares / total - mean * mean, 0.0)) + 1.0 / 255.0;
+   const float found = history_ao / max(weight_sum, 1e-6);
+   const float kept = clamp(found, mean - bound, mean + bound);
+   const float limit = HistoryWeightRT / (1.0 - HistoryWeightRT);
+   // Taps that hold another surface leave a sample of less
+   float count = weight_sum > 0.01 ? min(history_count / weight_sum, limit) * saturate(weight_sum * 2.0) : 0.0;
+   count /= 1.0 + XE_GTAO_TEMPORAL_DISTRUST * abs(found - kept) / bound;
+   const float ao = lerp(current.x, kept, count / (count + 1.0));
+   ao_term_and_edges[dtid] = float2(ao, current.y);
+   history_output[dtid] = PackHistory(ao, view_z, count + 1.0);
+#else
 #ifdef XE_GTAO_TEMPORAL_MIN_COVERAGE
    // A restart (weight 0) skips the history entirely: a never written one may hold anything
    float ao = current.x;
@@ -145,6 +214,7 @@ RWTexture2D<float2> history_output : register(u1);
 #endif
    ao_term_and_edges[dtid] = float2(ao, current.y);
    history_output[dtid] = float2(ao, view_z);
+#endif
 }
 
 #endif // LUMA_XE_GTAO_TEMPORAL_HLSL

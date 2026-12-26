@@ -31,7 +31,7 @@ struct DeviceState
 DeviceState* Create(ID3D11Device* device)
 {
    auto state = std::make_unique<DeviceState>();
-   D3D11_BUFFER_DESC buffer = {sizeof(Constants), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
+   D3D11_BUFFER_DESC buffer = {sizeof(TemporalPassConstants), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
    if (FAILED(device->CreateBuffer(&buffer, nullptr, &state->constants))) return nullptr;
    auto data = HilbertLut();
    D3D11_SUBRESOURCE_DATA init = {data.data(), 128};
@@ -84,15 +84,16 @@ void ReleaseDeviceObjects(ID3D11Device* device)
    if (IsEnabled()) Hooks::Lifetime::RemoveState<DeviceState>(device);
 }
 
-bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* depth, ID3D11UnorderedAccessView* output, const Params& p, ID3D11ShaderResourceView* normals)
+bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* depth, ID3D11UnorderedAccessView* output, const Params& p, ID3D11ShaderResourceView* normals, const Temporal* temporal,
+   ID3D11ShaderResourceView* motion_vectors)
 {
-   if (!IsEnabled() || !Settings::IsEnabled() || !context || !depth || !output || !Valid(p) || !Matches(output, p)) return false;
+   if (!IsEnabled() || !Settings::IsEnabled() || !context || !depth || !output || !Valid(p) || (temporal && !Valid(*temporal)) || !Matches(output, p)) return false;
    D3D11_UNORDERED_ACCESS_VIEW_DESC view;
    output->GetDesc(&view);
    if (view.ViewDimension != D3D11_UAV_DIMENSION_TEXTURE2D || view.Texture2D.MipSlice) return false;
    ComPtr<ID3D11Resource> target;
    output->GetResource(&target);
-   for (auto* input : {depth, normals})
+   for (auto* input : {depth, normals, motion_vectors})
    {
       if (!input) continue;
       D3D11_SHADER_RESOURCE_VIEW_DESC srv;
@@ -114,14 +115,30 @@ bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* depth, ID3D11U
       auto* live = DB::D3D11::GetShader(device.Get(), hashes[i]);
       if (!live || !live->object || FAILED(live->object.As(&shaders[i]))) return false;
    }
+   ComPtr<ID3D11ComputeShader> temporal_shader;
+   if (temporal)
+   {
+      auto* live = DB::D3D11::GetShader(device.Get(), "XeGTAO_Temporal"_h);
+      if (!live || !live->object || FAILED(live->object.As(&temporal_shader))) return false;
+   }
    auto& scratch = state->scratch;
    if (!Resize(device.Get(), scratch, p)) return false;
    DB::D3D11::Texture ao[2] = {};
-   for (unsigned i = 0; i < (p.denoise_passes > 1 ? 2u : 1u); ++i)
+   for (unsigned i = 0; i < (p.denoise_passes > 1 || temporal ? 2u : 1u); ++i)
    {
       auto texture = DB::GetTexture(device.Get(), i ? "xegtao_ping"_h : "xegtao_ao"_h, p.width, p.height, DXGI_FORMAT_R8G8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
       if (!texture || !texture->srv || !texture->uav) return false;
       ao[i] = *texture;
+   }
+   // This frame's, then the last one's
+   DB::D3D11::Texture history[2] = {};
+   bool restarts = temporal && temporal->reset;
+   for (unsigned i = 0; i < (temporal ? 2u : 0u); ++i)
+   {
+      auto texture = DB::GetTexture(device.Get(), (p.noise_index + i) % 2 ? "xegtao_history_odd"_h : "xegtao_history_even"_h, p.width, p.height, DXGI_FORMAT_R16G16_UINT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+      if (!texture || !texture->srv || !texture->uav) return false;
+      history[i] = *texture;
+      restarts |= texture->created;
    }
    Luma::Draw::D3D11::StateStack stack{.mask = Luma::Draw::COMPUTE};
    stack.mask.constant_buffer_slots = {0, 1};
@@ -133,7 +150,8 @@ bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* depth, ID3D11U
    UINT count = D3D11_SHADER_MAX_INTERFACES;
    context->CSGetShader(&previous, instances, &count);
    Luma::Draw::D3D11::Save(context, stack);
-   const auto data = Parameters(p);
+   TemporalPassConstants data = {.module = Parameters(p)};
+   if (temporal) data = TemporalParameters(p, *temporal, motion_vectors != nullptr, restarts);
    context->UpdateSubresource(state->constants.Get(), 0, nullptr, &data, 0, 0);
    context->CSSetConstantBuffers(0, 1, state->constants.GetAddressOf());
    ID3D11SamplerState* samplers[] = {state->point.Get(), state->linear.Get()};
@@ -155,6 +173,21 @@ bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* depth, ID3D11U
    dispatch(Prefilter, depth, nullptr);
    dispatch(Main, scratch.depth.Get(), ao[0].uav.Get());
    unsigned current = 0;
+   if (temporal)
+   {
+      ID3D11ShaderResourceView* inputs[] = {ao[0].srv.Get(), history[1].srv.Get(), motion_vectors, depth};
+      ID3D11UnorderedAccessView* outputs[] = {ao[1].uav.Get(), history[0].uav.Get()};
+      ID3D11ShaderResourceView* no_inputs[4] = {};
+      ID3D11UnorderedAccessView* no_outputs[2] = {};
+      context->CSSetShaderResources(0, 4, inputs);
+      context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
+      context->CSSetShader(temporal_shader.Get(), nullptr, 0);
+      const auto groups = Groups(p, Main);
+      context->Dispatch(groups[0], groups[1], groups[2]);
+      context->CSSetUnorderedAccessViews(0, 2, no_outputs, nullptr);
+      context->CSSetShaderResources(0, 4, no_inputs);
+      current = 1;
+   }
    for (unsigned i = 1; i < p.denoise_passes; ++i)
    {
       dispatch(Denoise, ao[current].srv.Get(), ao[current ^ 1].uav.Get());

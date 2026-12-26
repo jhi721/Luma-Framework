@@ -59,7 +59,10 @@ struct D3D11Effects
       return Bloom::D3D11::GeneratePyramid(frame.context, Get(SOURCE), &pyramid, params) && Draw::D3D11::Scale(frame.context, pyramid.Get(), frame.target);
    }
 
-   bool Ao(const XeGTAO::Params& params, Input normals) const { return XeGTAO::D3D11::Draw(frame.context, Get(DEPTH), frame.ao, params, normals); }
+   bool Ao(const XeGTAO::Params& params, Input normals, const XeGTAO::Temporal* temporal = nullptr, Input motion_vectors = {}) const
+   {
+      return XeGTAO::D3D11::Draw(frame.context, Get(DEPTH), frame.ao, params, normals, temporal, motion_vectors);
+   }
 
    const D3D11Frame& frame;
 };
@@ -97,7 +100,10 @@ struct VulkanEffects
       return Bloom::Vulkan::GeneratePyramid(commands, Get(SOURCE), pyramid, params) && Draw::Vulkan::Scale(commands, pyramid, GetTarget());
    }
 
-   bool Ao(const XeGTAO::Params& params, const Input& normals) const { return XeGTAO::Vulkan::Draw(commands, Get(DEPTH), Get(AO), params, normals); }
+   bool Ao(const XeGTAO::Params& params, const Input& normals, const XeGTAO::Temporal* temporal = nullptr, const Input& motion_vectors = {}) const
+   {
+      return XeGTAO::Vulkan::Draw(commands, Get(DEPTH), Get(AO), params, normals, temporal, motion_vectors);
+   }
 
    VkCommandBuffer commands;
    ShaderStage stage;
@@ -160,9 +166,27 @@ bool RunDispatch(const Api& api, EffectCase effect, uint32_t width, uint32_t hei
       params.mode = XeGTAO::Mode::GTVBAO;
       params.quality = XeGTAO::Quality::Ultra;
       params.denoise_passes = 1;
+      params.gtvbao_thickness = 0.2f;
+      params.near_radius_depth = 1.f;
+      params.near_radius = 0.1f;
       break;
    case EffectCase::AoWrongSize: params.width++; break;
    default: break;
+   }
+   if (effect == EffectCase::AoHistory || effect == EffectCase::AoHistoryMotion || effect == EffectCase::AoWrongMotion)
+   {
+      const Input motion_vectors = effect == EffectCase::AoHistory ? Input() : api.Get(effect == EffectCase::AoHistoryMotion ? VELOCITY : SMALL);
+      params.mode = effect == EffectCase::AoHistoryMotion ? XeGTAO::Mode::GTVBAO : XeGTAO::Mode::XeGTAO;
+      XeGTAO::Temporal temporal = {.previous_ndc_to_view_mul = params.ndc_to_view_mul, .reset = true};
+      temporal.view_to_previous[3] = 0.01f;
+      temporal.view_to_previous[11] = 0.05f;
+      for (; params.noise_index < 3; params.noise_index++)
+      {
+         if (!api.Ao(params, {}, &temporal, motion_vectors))
+            return false;
+         temporal.reset = false;
+      }
+      return true;
    }
    const bool normals = effect == EffectCase::AoNormals || effect == EffectCase::AoGtvbaoNormals;
    return api.Ao(params, normals ? api.Get(NORMALS) : Input());
@@ -201,7 +225,7 @@ uint32_t HashFile(const wchar_t* name)
 extern "C" __declspec(dllexport) bool LumaEffectsReady()
 {
    constexpr std::array NAMES = {"Copy_VS"_h, "Scale_VS"_h, "Scale_PS"_h, "RCAS_PS"_h, "SMAA_Blend_PS"_h, "SMAA_T2x_Resolve_PS"_h, "Bloom_VS"_h, "Bloom_Combine_PS"_h, "EffectsTest_Prefilter"_h,
-      "XeGTAO_Resolve"_h, "GTVBAO_Normals"_h};
+      "XeGTAO_Resolve"_h, "GTVBAO_Normals"_h, "XeGTAO_Temporal"_h};
    for (const uint64_t name : NAMES)
    {
       if (!d3d11_device || !vulkan_device || !Resources::Database::HasShader(d3d11_device, name) || !Resources::Database::HasShader(vulkan_device, name))

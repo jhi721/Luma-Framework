@@ -10,6 +10,7 @@
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "Trace/Trace.hpp"
+#include <algorithm>
 #include <mutex>
 #include <unordered_map>
 
@@ -34,6 +35,7 @@ struct DeviceState
    ComPtr<ID3D12RootSignature> root;
    std::unordered_map<uint64_t, Pipeline> pipelines;
    ComPtr<ID3D12Resource> upload, lut, depth, ao[2];
+   ComPtr<ID3D12Resource> history[2]; // Of an even and an odd noise index, once a Draw had one
    UINT width = 0, height = 0;
 };
 
@@ -48,10 +50,10 @@ bool CreateRoot(ID3D12Device* device, DeviceState& state)
 {
    const auto module = GetModuleHandleW(L"d3d12.dll");
    const auto serialize = module ? reinterpret_cast<PFN_D3D12_SERIALIZE_ROOT_SIGNATURE>(GetProcAddress(module, "D3D12SerializeRootSignature")) : nullptr;
-   D3D12_DESCRIPTOR_RANGE ranges[] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 5, 0, 0, 3}};
+   D3D12_DESCRIPTOR_RANGE ranges[] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 5, 0, 0, 4}};
    D3D12_ROOT_PARAMETER params[2] = {};
    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-   params[0].Constants = {0, 0, sizeof(Constants) / 4};
+   params[0].Constants = {0, 0, sizeof(TemporalPassConstants) / 4};
    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
    params[1].DescriptorTable = {2, ranges};
    D3D12_STATIC_SAMPLER_DESC sampler = {};
@@ -91,7 +93,7 @@ bool CreateLut(ID3D12Device* device, DeviceState& state)
    return true;
 }
 
-bool Prepare(ID3D12Device* device, ID3D12GraphicsCommandList* list, DeviceState& state, const Params& p, bool normals, ID3D12PipelineState** psos)
+bool Prepare(ID3D12Device* device, ID3D12GraphicsCommandList* list, DeviceState& state, const Params& p, const std::array<uint64_t, Count + 1>& hashes, ID3D12PipelineState** psos, bool& new_history)
 {
    if (!state.root && !CreateRoot(device, state)) return false;
    if (!state.upload && !CreateLut(device, state)) return false;
@@ -101,16 +103,23 @@ bool Prepare(ID3D12Device* device, ID3D12GraphicsCommandList* list, DeviceState&
       if (!CreateTexture(device, state.depth, p.width, p.height, DXGI_FORMAT_R32_FLOAT, 5)) return false;
       for (auto& ao : state.ao)
          if (!CreateTexture(device, ao, p.width, p.height, DXGI_FORMAT_R8G8_UNORM)) return false;
+      for (auto& history : state.history)
+         history.Reset();
       state.width = p.width;
       state.height = p.height;
    }
-   IUnknown* objects[] = {state.depth.Get(), state.ao[0].Get(), state.ao[1].Get(), state.lut.Get(), state.upload.Get(), state.root.Get()};
+   new_history = hashes[Count] && (!state.history[0] || !state.history[1]);
+   if (new_history)
+   {
+      for (auto& history : state.history)
+         if (!CreateTexture(device, history, p.width, p.height, DXGI_FORMAT_R16G16_UINT)) return false;
+   }
+   IUnknown* objects[] = {state.depth.Get(), state.ao[0].Get(), state.ao[1].Get(), state.lut.Get(), state.upload.Get(), state.root.Get(), state.history[0].Get(), state.history[1].Get()};
    for (auto* object : objects)
-      if (!Retain(list, object)) return false;
+      if (object && !Retain(list, object)) return false;
    const auto store = Shaders::GetStore(device);
    if (!store) return false;
-   auto hashes = ShadersFor(p, normals);
-   for (unsigned i = 0; i < Count; ++i)
+   for (unsigned i = 0; i < hashes.size(); ++i)
    {
       if (!hashes[i]) continue;
       auto index = DB::Find(hashes[i]);
@@ -148,11 +157,11 @@ void ReleaseDeviceObjects(ID3D12Device* device)
    if (IsEnabled()) Hooks::Lifetime::RemoveState<DeviceState>(device);
 }
 
-bool Draw(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, ID3D12Resource* output, const Params& p, ID3D12Resource* normals, DXGI_FORMAT depth_format)
+bool Draw(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, ID3D12Resource* output, const Params& p, ID3D12Resource* normals, DXGI_FORMAT depth_format, const Temporal* temporal, ID3D12Resource* motion_vectors)
 {
-   if (!IsEnabled() || !Settings::IsEnabled() || !list || !depth || !output || depth == output || normals == output || !Valid(p)) return false;
+   if (!IsEnabled() || !Settings::IsEnabled() || !list || !depth || !output || depth == output || normals == output || motion_vectors == output || !Valid(p) || (temporal && !Valid(*temporal))) return false;
    if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT && list->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE) return false;
-   for (auto* texture : {depth, output, normals})
+   for (auto* texture : {depth, output, normals, motion_vectors})
    {
       if (!texture) continue;
       auto desc = texture->GetDesc();
@@ -165,19 +174,33 @@ bool Draw(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, ID3D12Resource
    auto* state = Hooks::Lifetime::GetOrCreateStateCached<DeviceState>(device.Get());
    if (!state) return false;
    std::scoped_lock lock(state->mutex);
-   ID3D12PipelineState* psos[Count] = {};
-   if (!Prepare(device.Get(), list, *state, p, normals != nullptr, psos)) return false;
+   constexpr unsigned HISTORY = Count; // Its pass, after the module's
+   std::array<uint64_t, Count + 1> hashes = {};
+   std::ranges::copy(ShadersFor(p, normals != nullptr), hashes.begin());
+   if (temporal) hashes[HISTORY] = "XeGTAO_Temporal"_h;
+   ID3D12PipelineState* psos[Count + 1] = {};
+   bool restarts = false;
+   if (!Prepare(device.Get(), list, *state, p, hashes, psos, restarts)) return false;
 
    // Descriptor contents must not change until execution. Two intermediate tables cover any number of alternating passes.
-   constexpr UINT STRIDE = 8;
-   const D3D12_DESCRIPTOR_HEAP_DESC desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 5 * STRIDE, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+   enum Table : UINT
+   {
+      PrefilterTable,
+      MainTable,
+      HistoryTable,
+      DenoiseTables, // From either of the working textures into the other one
+      FinalTable = DenoiseTables + 2,
+      TableCount
+   };
+
+   constexpr UINT STRIDE = 9;
+   const D3D12_DESCRIPTOR_HEAP_DESC desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, TableCount * STRIDE, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
    ComPtr<ID3D12DescriptorHeap> heap;
    if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap))) || !Retain(list, heap.Get())) return false;
    const UINT increment = device->GetDescriptorHandleIncrementSize(desc.Type);
-   const auto table = [&](UINT slot, ID3D12Resource* source, ID3D12Resource* dest) {
+   const auto table = [&](UINT slot, std::array<ID3D12Resource*, 4> inputs, std::array<ID3D12Resource*, 2> outputs) {
       auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
       cpu.ptr += SIZE_T(slot) * STRIDE * increment;
-      ID3D12Resource* inputs[] = {source, slot == 1 ? normals : nullptr, slot == 1 ? state->lut.Get() : nullptr};
       for (auto* resource : inputs)
       {
          D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
@@ -191,21 +214,29 @@ bool Draw(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, ID3D12Resource
       }
       for (UINT mip = 0; mip < 5; ++mip)
       {
-         auto* resource = slot == 0 || mip == 0 ? dest : nullptr;
+         const bool is_pyramid = slot == PrefilterTable;
+         auto* resource = is_pyramid ? outputs[0] : (mip < outputs.size() ? outputs[mip] : nullptr);
          D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
          uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
          uav.Format = resource ? resource->GetDesc().Format : DXGI_FORMAT_R32_FLOAT;
-         uav.Texture2D.MipSlice = resource ? mip : 0;
+         uav.Texture2D.MipSlice = is_pyramid ? mip : 0;
          device->CreateUnorderedAccessView(resource, nullptr, &uav, cpu);
          cpu.ptr += increment;
       }
    };
    auto& ao = state->ao;
-   table(0, depth, state->depth.Get());
-   table(1, state->depth.Get(), ao[0].Get());
-   if (p.denoise_passes > 1) table(2, ao[0].Get(), ao[1].Get());
-   if (p.denoise_passes > 2) table(3, ao[1].Get(), ao[0].Get());
-   table(4, ao[p.denoise_passes ? ((p.denoise_passes - 1) & 1) : 0].Get(), output);
+   auto *history = state->history[p.noise_index % 2].Get(), *last_history = state->history[(p.noise_index + 1) % 2].Get();
+   const UINT first = temporal ? 1 : 0; // Of the working textures, that the denoiser reads
+   const UINT last = p.denoise_passes ? (first + p.denoise_passes - 1) & 1 : first;
+   table(PrefilterTable, {depth}, {state->depth.Get()});
+   table(MainTable, {state->depth.Get(), normals, state->lut.Get()}, {ao[0].Get()});
+   if (temporal) table(HistoryTable, {ao[0].Get(), last_history, motion_vectors, depth}, {ao[1].Get(), history});
+   if (p.denoise_passes > 1)
+   {
+      for (UINT i = 0; i < 2; ++i)
+         table(DenoiseTables + i, {ao[i].Get()}, {ao[i ^ 1].Get()});
+   }
+   table(FinalTable, {ao[last].Get()}, {output});
 
    // Repeat the small LUT copy so lists can execute in any order, including after a discarded first recording.
    D3D12_TEXTURE_COPY_LOCATION dst = {state->lut.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
@@ -213,32 +244,41 @@ bool Draw(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, ID3D12Resource
    src.PlacedFootprint = {0, {DXGI_FORMAT_R16_UINT, 64, 64, 1, 256}};
    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
    Transition(list, state->lut.Get(), COPY, READ);
-   const auto constants = Parameters(p);
+   TemporalPassConstants constants = {.module = Parameters(p)};
+   if (temporal) constants = TemporalParameters(p, *temporal, motion_vectors != nullptr, restarts || temporal->reset);
    list->SetDescriptorHeaps(1, heap.GetAddressOf());
    list->SetComputeRootSignature(state->root.Get());
-   list->SetComputeRoot32BitConstants(0, sizeof(Constants) / 4, &constants, 0);
-   const auto hashes = ShadersFor(p, normals != nullptr);
-   const auto dispatch = [&](Pass pass, UINT slot, ID3D12Resource* dest) {
+   list->SetComputeRoot32BitConstants(0, sizeof(constants) / 4, &constants, 0);
+   const auto dispatch = [&](unsigned pass, UINT slot, ID3D12Resource* dest) {
       if (dest != output) Transition(list, dest, READ, WRITE);
       auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
       gpu.ptr += UINT64(slot) * STRIDE * increment;
       list->SetComputeRootDescriptorTable(1, gpu);
       list->SetPipelineState(psos[pass]);
-      const auto groups = Groups(p, pass);
+      const auto groups = Groups(p, pass == HISTORY ? Main : Pass(pass));
       list->Dispatch(groups[0], groups[1], groups[2]);
       Trace::Capture::RecordLumaPass(list, DB::GetName(hashes[pass]), ShaderStage::Compute);
       if (dest != output) Transition(list, dest, WRITE, READ);
    };
-   dispatch(Prefilter, 0, state->depth.Get());
-   dispatch(Main, 1, ao[0].Get());
+   dispatch(Prefilter, PrefilterTable, state->depth.Get());
+   dispatch(Main, MainTable, ao[0].Get());
    Transition(list, state->lut.Get(), READ, COPY);
+   if (temporal)
+   {
+      Transition(list, history, READ, WRITE);
+      dispatch(HISTORY, HistoryTable, ao[1].Get());
+      Transition(list, history, WRITE, READ);
+   }
    for (UINT i = 1; i < p.denoise_passes; ++i)
-      dispatch(Denoise, 2 + ((i - 1) & 1), ao[i & 1].Get());
+   {
+      const UINT source = (first + i - 1) & 1;
+      dispatch(Denoise, DenoiseTables + source, ao[source ^ 1].Get());
+   }
    D3D12_RESOURCE_BARRIER barrier = {};
    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
    barrier.UAV.pResource = output;
    list->ResourceBarrier(1, &barrier);
-   dispatch(Final, 4, output);
+   dispatch(Final, FinalTable, output);
    list->ResourceBarrier(1, &barrier);
    // A graphics-only caller may have no compute root signature to replay.
    list->SetComputeRootSignature(nullptr);

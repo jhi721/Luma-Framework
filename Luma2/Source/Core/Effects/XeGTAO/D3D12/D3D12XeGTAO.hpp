@@ -7,6 +7,9 @@ namespace Luma::Effects::XeGTAO::D3D12 {
 // Caller keeps full-size textures alive and in NON_PIXEL_SHADER_RESOURCE (depth, optional signed
 // view-space unit normals) and UNORDERED_ACCESS (distinct scalar float/UNORM output) through Draw.
 // Specify a typed depth SRV format for typeless inputs. The resource states are preserved.
-bool Draw(ID3D12GraphicsCommandList* command_list, ID3D12Resource* depth, ID3D12Resource* output, const Params& params, ID3D12Resource* normals = nullptr, DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN);
+// `temporal` and `motion_vectors` (typed, in depth's state) are Vulkan::Draw's, for one view per device. The lists have to be executed in the order
+// of their noise indices then.
+bool Draw(ID3D12GraphicsCommandList* command_list, ID3D12Resource* depth, ID3D12Resource* output, const Params& params, ID3D12Resource* normals = nullptr, DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN,
+   const Temporal* temporal = nullptr, ID3D12Resource* motion_vectors = nullptr);
 void ReleaseDeviceObjects(ID3D12Device* device);
 } // namespace Luma::Effects::XeGTAO::D3D12
