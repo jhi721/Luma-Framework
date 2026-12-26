@@ -21,6 +21,8 @@ bool draws = false, tracked = false, splits = false, upgrades = false, moves = f
 int failures = 0;
 } // namespace
 
+void Log::Write(Level, std::string_view) {}
+
 const Game::Vulkan::Events& Game::Registry::GetVulkanEvents()
 {
    return events;
@@ -71,10 +73,11 @@ struct Hooked
 {
    Function function;
    std::string_view name;
+   bool (*has_events)();
 };
 
 constexpr Hooked FUNCTIONS[] = {
-#define LUMA_HOOKED(group, name) {Function::group, "vk" #name},
+#define LUMA_HOOKED(group, name) {Function::group, "vk" #name, &Handlers::Vulkan::HasEvents<&Hooks::Vulkan::DeviceFunctions::name>},
    LUMA_VULKAN_HOOKED_FUNCTIONS(LUMA_HOOKED)
 #undef LUMA_HOOKED
 };
@@ -92,7 +95,7 @@ Names Select(auto&& is_wanted)
 
 Names GetHooked(const Hooks::Vulkan::Functions& requested)
 {
-   return Select([&](const Hooked& hooked) { return Handlers::Vulkan::IsHooked(hooked.function, hooked.name, requested); });
+   return Select([&](const Hooked& hooked) { return Handlers::Vulkan::IsHooked(hooked.function, hooked.name, hooked.has_events(), requested); });
 }
 
 Names GetGroups(std::initializer_list<Function> groups)

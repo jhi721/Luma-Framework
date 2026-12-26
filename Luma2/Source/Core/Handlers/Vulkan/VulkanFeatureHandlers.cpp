@@ -2,11 +2,15 @@
 
 #include <algorithm>
 #include <array>
+#include <mutex>
+#include <string>
+#include <unordered_set>
 
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectorsModule.hpp"
 #include "Game/GameRegistry.hpp"
 #include "Handlers/Vulkan/VulkanHandlersInternal.hpp"
+#include "Log/Log.hpp"
 #include "Resources/ResourceBindings.hpp"
 #include "Resources/ResourceMirrors.hpp"
 #include "Tracking/Vulkan/VulkanObjects.hpp"
@@ -37,27 +41,11 @@ constexpr std::array UPGRADE_FUNCTIONS = std::to_array<std::string_view>({"vkWri
 
 // What the game's events need, and nothing else but for the first
 constexpr std::array EVENT_FUNCTIONS = std::to_array<std::string_view>({"vkCmdBindVertexBuffers", "vkCmdBindIndexBuffer", "vkCmdBindIndexBuffer2"});
-
-// Whether an event the game's module set runs in the function
-bool HasEvents(std::string_view name)
-{
-   struct Entry
-   {
-      std::string_view name;
-      bool (*is_needed)();
-   };
-
-#define LUMA_EVENT_ENTRY(group, name) Entry{"vk" #name, &CommandEvent<&DeviceFunctions::name>::IsNeeded},
-   static const std::array ENTRIES = {LUMA_VULKAN_HOOKED_FUNCTIONS(LUMA_EVENT_ENTRY)};
-#undef LUMA_EVENT_ENTRY
-   const auto entry = std::ranges::find(ENTRIES, name, &Entry::name);
-   return entry != ENTRIES.end() && entry->is_needed();
-}
 } // namespace
 
-bool IsHooked(Function function, std::string_view name, const Hooks::Vulkan::Functions& requested)
+bool IsHooked(Function function, std::string_view name, bool has_events, const Hooks::Vulkan::Functions& requested)
 {
-   if (HasEvents(name) || function == Function::Queue)
+   if (has_events || function == Function::Queue)
       return true;
    // Any command may be for a part of Luma's
    if (SplitsCommandBuffers() && (function == Function::CommandBuffer || name.starts_with("vkCmd")))
@@ -103,6 +91,20 @@ bool ReportsLostDevice()
 bool SplitsCommandBuffers()
 {
    return Vk::Splits::IsEnabled();
+}
+
+void ReportUntraced([[maybe_unused]] std::string_view name)
+{
+#if DEVELOPMENT
+   constexpr std::array UNTRACED = std::to_array<std::string_view>({"vkCmdTraceRaysNV", "vkCmdDispatchGraphAMDX", "vkCmdDispatchGraphIndirectAMDX", "vkCmdDispatchGraphIndirectCountAMDX", "vkCmdCopyMemoryKHR", "vkCmdCopyMemoryToImageKHR", "vkCmdCopyImageToMemoryKHR", "vkCmdCopyMemoryIndirectKHR", "vkCmdCopyMemoryToImageIndirectKHR"});
+   if (!std::ranges::contains(UNTRACED, name))
+      return;
+   static std::mutex mutex;
+   static std::unordered_set<std::string> reported;
+   std::scoped_lock lock(mutex);
+   if (reported.emplace(name).second)
+      Log::Info("Vulkan: the game loaded {}, which the trace doesn't follow yet: what it does with it isn't captured", name);
+#endif
 }
 } // namespace Vulkan
 } // namespace Handlers

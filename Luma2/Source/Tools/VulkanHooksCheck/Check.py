@@ -200,11 +200,11 @@ class Code:
             # The overloads of these that do nothing: for a device's functions, and for the other copies
             if name == ("ResumePass",) and tokens[end + 3:end + 4] == ["device"] or name == ("FollowBufferWrite",) and "ImageToBuffer" not in path[0]:
                 continue
-            if name[-1] in ("CommandEvent", "RunEvent") and after == "<":
+            if name[-1] in ("CommandEvent", "RunEvent", "HasEvents") and after == "<":
                 function = tokens[tokens.index(">", end) - 1]
                 found += [f"event {event}" for event in self.events.get(function, [])]
                 i = tokens.index(">", end)
-                if name[-1] == "CommandEvent":
+                if name[-1] != "RunEvent":
                     continue
             if len(name) > 1 and name[-2] in ("DeviceFunctions", "SplitFunctions"):
                 found.append(f"driver {name[-1]}")
