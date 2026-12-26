@@ -14,8 +14,11 @@
 // Swapchains the game destroyed while the GPU still had Luma's work for them, which can come after work of the game's that waits for the game itself (a
 // timeline semaphore the host signals): neither may the game wait for it in its call, nor what the work uses be destroyed. They go when it's over.
 namespace Luma {
-namespace Hooks {
+namespace Handlers {
 namespace Vulkan {
+// Of VulkanHandlers.cpp: whether the GPU is done with Luma's work for its presents, after about that long: before that nothing of it may be destroyed
+bool WaitForSwapchain(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout_ns);
+
 namespace LateSwapchains {
 struct Entry
 {
@@ -34,5 +37,5 @@ bool Has(VkSurfaceKHR surface);
 VkSwapchainKHR Replace(VkSurfaceKHR surface);
 } // namespace LateSwapchains
 } // namespace Vulkan
-} // namespace Hooks
+} // namespace Handlers
 } // namespace Luma

@@ -33,10 +33,10 @@
 #include "Game/GameRegistry.hpp"
 #include "Handlers/Handlers.hpp"
 #include "Handlers/Vulkan/VulkanFeatureHandlers.hpp"
+#include "Handlers/Vulkan/VulkanLateSwapchains.hpp"
 #include "Hooks/HookManager.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/User32/User32DisplayHooks.hpp"
-#include "Hooks/Vulkan/VulkanLateSwapchains.hpp"
 #include "Hooks/Vulkan/VulkanQueues.hpp"
 #include "Hooks/Vulkan/VulkanRequirements.hpp"
 #include "Log/Log.hpp"
@@ -473,7 +473,7 @@ void DestroySwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchain
 // See TakeFinished
 void DestroyLateSwapchains(VkDevice device, VkSurfaceKHR surface, uint64_t timeout_ns)
 {
-   while (const std::optional<Hooks::Vulkan::LateSwapchains::Entry> late = Hooks::Vulkan::LateSwapchains::TakeFinished(device, surface, timeout_ns))
+   while (const std::optional<LateSwapchains::Entry> late = LateSwapchains::TakeFinished(device, surface, timeout_ns))
    {
       if (const std::shared_ptr<Hooks::Vulkan::DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(late->device))
          DestroySwapchain(*dispatch, late->swapchain, late->allocator ? &*late->allocator : nullptr);
@@ -505,7 +505,7 @@ VkResult CreateSwapchainKHR(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDev
       DestroyLateSwapchains(device, VK_NULL_HANDLE, 0);
    }
    if (game_info.oldSwapchain == VK_NULL_HANDLE)
-      game_info.oldSwapchain = Hooks::Vulkan::LateSwapchains::Replace(game_info.surface);
+      game_info.oldSwapchain = LateSwapchains::Replace(game_info.surface);
    Swapchains::Request request;
    Swapchains::MakeRequest(dispatch, game_info, window, windowed, request);
    VkSwapchainCreateInfoKHR used_info = request.info;
@@ -622,7 +622,7 @@ void DestroySwapchainKHR(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice
    if (info && !Effects::FG::Vulkan::OwnsSwapchain(dispatch, swapchain) && !WaitForSwapchain(device, swapchain, 100'000'000))
    {
       Log::Info("Vulkan: swapchain {} stays until the GPU is done with it", reinterpret_cast<const void*>(swapchain));
-      Hooks::Vulkan::LateSwapchains::Add({.device = device,
+      LateSwapchains::Add({.device = device,
          .swapchain = swapchain,
          .surface = info->surface,
          .allocator = allocator ? std::optional(*allocator) : std::nullopt,
@@ -641,7 +641,7 @@ bool WaitForSwapchain(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeou
 bool PreDestroySurfaceKHR(VkSurfaceKHR surface)
 {
    DestroyLateSwapchains(VK_NULL_HANDLE, surface, 2'000'000'000);
-   if (!Hooks::Vulkan::LateSwapchains::Has(surface))
+   if (!LateSwapchains::Has(surface))
       return false;
    Log::Warning("Vulkan: a surface stays, the GPU still works on a swapchain of it that the game destroyed");
    return true;

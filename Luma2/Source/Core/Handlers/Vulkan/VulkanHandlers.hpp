@@ -68,8 +68,6 @@ VkResult CreateSwapchainKHR(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDev
 VkResult GetSwapchainImagesKHR(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, VkSwapchainKHR swapchain, uint32_t* count, VkImage* images);
 // Now, or once the GPU is done with Luma's work for it
 void DestroySwapchainKHR(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* allocator);
-// Whether the GPU is done with Luma's work for its presents, after about that long: before that nothing of it may be destroyed
-bool WaitForSwapchain(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout_ns);
 
 // True keeps the call from the driver. As on DXGI: a swapchain Luma presents to keeps Luma's own, which describes what it presents.
 bool PreSetHdrMetadataEXT(VkDevice device, VkSwapchainKHR swapchain);
