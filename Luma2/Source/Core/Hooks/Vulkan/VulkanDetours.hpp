@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <type_traits>
 
 #include "Game/Vulkan/VulkanCommandEvents.hpp"
@@ -16,8 +17,7 @@
 #include "Trace/Vulkan/VulkanStats.hpp"
 #endif
 
-// What VulkanFeatureHooks.cpp hooks, and what its detours share: VulkanObjectHooks.cpp has those of a device or a queue,
-// VulkanCommandHooks.cpp those of a command buffer.
+// What VulkanFeatureHooks.cpp hooks, and what its detours share: they are in the Vulkan*Hooks.cpp files, by area
 
 namespace Luma {
 namespace Hooks {
@@ -103,6 +103,73 @@ void ResumePass(const Context&, VkDevice, const Arguments&...)
 #define LUMA_TRACE(...)
 #define LUMA_COUNT(counter, count)
 #endif
+
+#define LUMA_UNWRAP(...) __VA_ARGS__
+
+// A command that is followed once it's passed on, by the function `follow`
+#define LUMA_AFTER_DETOUR(name, parameters, arguments, follow) \
+   void VKAPI_CALL Detour##name parameters                     \
+   {                                                           \
+      LUMA_CONTEXT(command_buffer)                             \
+      context->functions.name arguments;                       \
+      follow(context, command_buffer);                         \
+   }
+
+// A command that is followed, then passed on. The last argument is what follows it.
+#define LUMA_COMMAND_DETOUR(name, parameters, arguments, ...) \
+   void VKAPI_CALL Detour##name parameters                    \
+   {                                                          \
+      LUMA_CONTEXT(command_buffer)                            \
+      LUMA_EVENT(name, LUMA_UNWRAP arguments)                 \
+      LUMA_FOLLOW(__VA_ARGS__)                                \
+      context->functions.name arguments;                      \
+   }
+
+// The same with images: `change` gives the call the ones of `live`
+#define LUMA_IMAGE_DETOUR(name, parameters, arguments, change, ...)        \
+   void VKAPI_CALL Detour##name parameters                                 \
+   {                                                                       \
+      LUMA_CONTEXT(command_buffer)                                         \
+      Live::Call live(context.dispatch, context.followed, command_buffer); \
+      live.change;                                                         \
+      LUMA_EVENT(name, LUMA_UNWRAP arguments)                              \
+      LUMA_FOLLOW(__VA_ARGS__)                                             \
+      context->functions.name arguments;                                   \
+   }
+
+// A creation that only needs recording after it worked
+#define LUMA_CREATE_DETOUR(name, Info, Handle, record)                                                                          \
+   VkResult VKAPI_CALL Detour##name(VkDevice device, const Info* info, const VkAllocationCallbacks* allocator, Handle* created) \
+   {                                                                                                                            \
+      LUMA_CONTEXT(device, VK_ERROR_DEVICE_LOST)                                                                                \
+      const VkResult result = context->functions.name(device, info, allocator, created);                                        \
+      if (result == VK_SUCCESS && context.followed)                                                                             \
+         Vk::record(*context->objects, *created, *info);                                                                        \
+      return result;                                                                                                            \
+   }
+
+// A destruction that only needs forgetting before it
+#define LUMA_DESTROY_DETOUR(name, Handle, forget)                                                       \
+   void VKAPI_CALL Detour##name(VkDevice device, Handle handle, const VkAllocationCallbacks* allocator) \
+   {                                                                                                    \
+      LUMA_CONTEXT(device)                                                                              \
+      if (handle != VK_NULL_HANDLE)                                                                     \
+         LUMA_EVENT(name, device, handle, allocator)                                                    \
+      if (context.followed && handle != VK_NULL_HANDLE)                                                 \
+         forget;                                                                                        \
+      context->functions.name(device, handle, allocator);                                               \
+   }
+
+// Of VulkanBindHooks.cpp, for the draws and the passes too
+
+// Whether its module has put the game's shaders back (Variants::UseOriginal)
+bool UsesOriginal(const Context& context, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point);
+// The game's, as the pass being recorded needs it. `original`: without the replaced shaders.
+void BindPipeline(const Context& context, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipeline pipeline, bool original = false);
+// After the game's shader objects of the bind point were bound, or `variant` in their place
+void OnBindShaders(const Context& context, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, const std::shared_ptr<const Variants::Built>& variant);
+// The pipeline bound before the pass was for other formats than its
+void RebindPipeline(const Context& context, VkCommandBuffer command_buffer);
 } // namespace Vulkan
 } // namespace Hooks
 } // namespace Luma
