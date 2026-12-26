@@ -4,8 +4,8 @@
 #include <array>
 #include <mutex>
 
-#include "Handlers/Vulkan/VulkanSplitHandlers.hpp"
 #include "Hooks/Vulkan/VulkanExportHooks.hpp"
+#include "Tracking/Vulkan/VulkanSplitCommands.hpp"
 
 namespace Luma {
 namespace Hooks {
@@ -23,7 +23,7 @@ struct Redirected<Member, Return (VKAPI_PTR* Functions::*)(VkCommandBuffer, Argu
       const DeviceDispatch* dispatch = FindDeviceCached(command_buffer);
       if (!dispatch || !dispatch->splits)
          return Return();
-      return Handlers::Vulkan::RecordOnPart<Member>(*dispatch, command_buffer, arguments...);
+      return Tracking::Vulkan::Splits::RecordOnPart<Member>(*dispatch, command_buffer, arguments...);
    }
 };
 
@@ -43,7 +43,7 @@ struct UnknownCommands
    std::vector<std::string> names; // Only added to
 };
 
-UnknownCommands& GetUnknownCommands()
+UnknownCommands& GetUnknown()
 {
    static UnknownCommands unknown;
    return unknown;
@@ -119,17 +119,17 @@ void RememberUnknownCommand(std::string_view name)
 {
    if (!name.starts_with("vkCmd"))
       return;
-   UnknownCommands& unknown = GetUnknownCommands();
+   UnknownCommands& unknown = GetUnknown();
    std::scoped_lock lock(unknown.mutex);
    if (!std::ranges::contains(unknown.names, name))
       unknown.names.emplace_back(name);
 }
 
-std::string FindUnknownCommand(const DeviceDispatch& dispatch)
+std::vector<std::string> GetUnknownCommands(size_t first)
 {
-   UnknownCommands& unknown = GetUnknownCommands();
+   UnknownCommands& unknown = GetUnknown();
    std::scoped_lock lock(unknown.mutex);
-   return Handlers::Vulkan::FindUnknownCommand(dispatch, unknown.names);
+   return {unknown.names.begin() + first, unknown.names.end()};
 }
 } // namespace Vulkan
 } // namespace Hooks

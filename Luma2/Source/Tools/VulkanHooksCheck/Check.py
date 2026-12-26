@@ -27,8 +27,9 @@ GROUPS = {"A": ("VulkanBind", "VulkanDraw"), "B": ("VulkanPass", "VulkanCopy"), 
 # Core's folders with features, which are the roots of their namespaces too
 FEATURES = {"Compatibility", "DeviceData", "Display", "Draw", "Effects", "Engine", "Game", "Mcp", "Notifications", "Profile", "Resources", "Settings", "Shaders", "Trace", "Tracking", "UI", "Validation"}
 SIGNATURE_HEADERS = {"Display/Vulkan/VulkanSwapchain.hpp"}  # Of types that a handler takes
+LAYERS = {"VulkanSplitHooks.cpp": ("Tracking", "Tracking/Vulkan/VulkanSplitCommands.hpp")}  # The feature a hook file is the lower half of: its calls are Luma's too
 ENTRIES = ("LookupInstanceDetour", "LookupDeviceDetour", "LookupFrameGenerationDetour", "LookupFeatureDetour", "GetFeatureExportHooks", "ReportUnfollowed", "InstallVulkan", "LoadSplitFunctions", "RedirectCommands", "LookupSplitDetour", "GetSplitExportHooks",
-           "RememberUnknownCommand", "FindUnknownCommand")  # Besides the detours
+           "RememberUnknownCommand", "GetUnknownCommands")  # Besides the detours
 TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[A-Za-z_]\w*|\d[\w.\']*|::|->\*?|\.\*|&&|\|\||[^\s\w]')
 # Members of the standard's types: how a function keeps its values isn't what it does
 STANDARD = {"append_range", "assign", "at", "back", "begin", "clear", "contains", "data", "emplace", "emplace_back", "empty", "end", "erase", "find", "first", "front", "get", "has_value", "insert",
@@ -318,6 +319,10 @@ def find_known_features(core, codes):
                 i = end
             counts = {name: max(counts.get(name, 0), found.get(name, 0)) for name in counts | found}
         includes = [name for name in re.findall(r'^\s*#\s*include "([^"]+)"', read(path), re.MULTILINE) if name.split("/")[0] in FEATURES and name not in SIGNATURE_HEADERS]
+        if file in LAYERS:
+            feature, header = LAYERS[file]
+            counts.pop(feature, None)
+            includes = [name for name in includes if name != header]
         if (file != "VulkanDispatch.hpp" and counts) or includes:  # It has pointers to each feature's state
             known[file] = counts, includes
     return known

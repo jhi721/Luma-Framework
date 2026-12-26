@@ -356,6 +356,25 @@ std::vector<Submit> CutSplitBatches(const DeviceDispatch& dispatch, std::span<co
    });
    return has_split ? GetBatches(submits, [&](VkCommandBuffer command_buffer) { return FindParts(dispatch, command_buffer); }, arena, get_handoff) : std::vector<Submit>();
 }
+
+// One that the device has of the functions the game asked for without getting a detour, empty without any
+std::string FindUnknownCommand(const DeviceDispatch& dispatch)
+{
+   DeviceState& state = *dispatch.splits;
+   std::scoped_lock lock(state.mutex);
+   if (!state.unknown.empty())
+      return state.unknown;
+   for (const std::string& name : Hooks::Vulkan::GetUnknownCommands(state.checked))
+   {
+      state.checked++;
+      if (dispatch.get_device_proc_addr(dispatch.device, name.c_str()))
+      {
+         state.unknown = name;
+         break;
+      }
+   }
+   return state.unknown;
+}
 } // namespace
 
 void SetEnabled(bool enabled)
@@ -422,7 +441,7 @@ std::string GetSplitError(const DeviceDispatch& dispatch, const CommandBuffer& c
       if (std::string error = GetRestoreError(*dispatch.objects, command_buffer, bind_point); !error.empty())
          return error;
    }
-   if (const std::string unknown = Hooks::Vulkan::FindUnknownCommand(dispatch); !unknown.empty())
+   if (const std::string unknown = FindUnknownCommand(dispatch); !unknown.empty())
       return std::format("the game may call {}, which Luma doesn't know", unknown);
    return {};
 }

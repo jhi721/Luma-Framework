@@ -38,7 +38,7 @@ struct DeviceState
    std::vector<Parts> free;
    std::vector<VkCommandPool> pools; // All of them
    bool destroyed = false;
-   size_t checked = 0; // Of the names VulkanSplitHooks.cpp keeps
+   size_t checked = 0; // Of Hooks::Vulkan::GetUnknownCommands
    std::string unknown; // A command the game may record without Luma seeing it
 };
 

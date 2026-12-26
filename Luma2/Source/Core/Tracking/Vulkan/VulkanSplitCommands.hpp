@@ -2,8 +2,6 @@
 
 #include <cstdint>
 #include <optional>
-#include <span>
-#include <string>
 #include <string_view>
 #include <type_traits>
 #include <vector>
@@ -12,14 +10,12 @@
 #include "Tracking/Vulkan/VulkanCommands.hpp"
 #include "Tracking/Vulkan/VulkanSplits.hpp"
 
-// Of VulkanSplitHooks.cpp: the commands of a game's command buffer that is split (Tracking::Vulkan::Splits)
+// The commands of a game's command buffer that is split, which Hooks/Vulkan/VulkanSplitHooks.cpp has in the place of the device's
 
 namespace Luma {
-namespace Handlers {
+namespace Tracking {
 namespace Vulkan {
-namespace Splits = Tracking::Vulkan::Splits;
-namespace Vk = Tracking::Vulkan;
-using Hooks::Vulkan::DeviceDispatch;
+namespace Splits {
 using Hooks::Vulkan::DeviceFunctions;
 using Hooks::Vulkan::SplitFunctions;
 
@@ -36,14 +32,14 @@ LUMA_VULKAN_SPLIT_FUNCTIONS(LUMA_NAME_STATE)
 #undef LUMA_NAME_Other
 #undef LUMA_NAME_State
 
-// What a command binds that Vk::Restore doesn't bind again: nothing but for the ones below
+// What a command binds that Restore doesn't bind again: nothing but for the ones below
 template <auto Member>
 struct Followed
 {
-   static void Follow(Vk::SplitInputs&, const auto&...) {}
+   static void Follow(SplitInputs&, const auto&...) {}
 };
 
-inline void SetSlots(std::vector<std::optional<Vk::VertexBuffer>>& slots, uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets, const VkDeviceSize* sizes)
+inline void SetSlots(std::vector<std::optional<VertexBuffer>>& slots, uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets, const VkDeviceSize* sizes)
 {
    if (slots.size() < first + count)
       slots.resize(first + count);
@@ -54,19 +50,19 @@ inline void SetSlots(std::vector<std::optional<Vk::VertexBuffer>>& slots, uint32
 template <>
 struct Followed<&DeviceFunctions::CmdBindIndexBuffer>
 {
-   static void Follow(Vk::SplitInputs& inputs, VkBuffer buffer, VkDeviceSize offset, VkIndexType type) { inputs.index_buffer = {buffer, offset, std::nullopt, type}; }
+   static void Follow(SplitInputs& inputs, VkBuffer buffer, VkDeviceSize offset, VkIndexType type) { inputs.index_buffer = {buffer, offset, std::nullopt, type}; }
 };
 
 template <>
 struct Followed<&DeviceFunctions::CmdBindIndexBuffer2>
 {
-   static void Follow(Vk::SplitInputs& inputs, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, VkIndexType type) { inputs.index_buffer = {buffer, offset, size, type}; }
+   static void Follow(SplitInputs& inputs, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, VkIndexType type) { inputs.index_buffer = {buffer, offset, size, type}; }
 };
 
 template <>
 struct Followed<&DeviceFunctions::CmdBindVertexBuffers>
 {
-   static void Follow(Vk::SplitInputs& inputs, uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets)
+   static void Follow(SplitInputs& inputs, uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets)
    {
       SetSlots(inputs.vertex_buffers, first, count, buffers, offsets, nullptr);
    }
@@ -75,7 +71,7 @@ struct Followed<&DeviceFunctions::CmdBindVertexBuffers>
 template <>
 struct Followed<&DeviceFunctions::CmdBindVertexBuffers2>
 {
-   static void Follow(Vk::SplitInputs& inputs, uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets, const VkDeviceSize* sizes, const VkDeviceSize*)
+   static void Follow(SplitInputs& inputs, uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets, const VkDeviceSize* sizes, const VkDeviceSize*)
    {
       SetSlots(inputs.vertex_buffers, first, count, buffers, offsets, sizes);
    }
@@ -84,7 +80,7 @@ struct Followed<&DeviceFunctions::CmdBindVertexBuffers2>
 template <>
 struct Followed<&SplitFunctions::CmdBindTransformFeedbackBuffersEXT>
 {
-   static void Follow(Vk::SplitInputs& inputs, uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets, const VkDeviceSize* sizes)
+   static void Follow(SplitInputs& inputs, uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets, const VkDeviceSize* sizes)
    {
       SetSlots(inputs.feedback_buffers, first, count, buffers, offsets, sizes);
    }
@@ -94,7 +90,7 @@ struct Followed<&SplitFunctions::CmdBindTransformFeedbackBuffersEXT>
 template <>
 struct Followed<&DeviceFunctions::CmdExecuteCommands>
 {
-   static void Follow(Vk::SplitInputs& inputs, uint32_t, const VkCommandBuffer*)
+   static void Follow(SplitInputs& inputs, uint32_t, const VkCommandBuffer*)
    {
       inputs.index_buffer.reset();
       inputs.vertex_buffers.clear();
@@ -103,23 +99,23 @@ struct Followed<&DeviceFunctions::CmdExecuteCommands>
 };
 
 // Ray tracing's descriptors and pipelines aren't followed
-void FollowBindPoint(const DeviceDispatch& dispatch, Vk::SplitInputs& inputs, const auto& argument)
+void FollowBindPoint(const DeviceDispatch& dispatch, SplitInputs& inputs, const auto& argument)
 {
    using Argument = std::remove_cvref_t<decltype(argument)>;
    bool is_other = false;
    if constexpr (std::is_same_v<Argument, VkPipelineBindPoint>)
       is_other = argument > VK_PIPELINE_BIND_POINT_COMPUTE;
    else if constexpr (requires { argument->stageFlags; argument->layout; } && !std::is_same_v<Argument, const VkPushConstantsInfoKHR*>)
-      is_other = Vk::HasRayStages(dispatch, argument->stageFlags);
+      is_other = HasRayStages(dispatch, argument->stageFlags);
    if (is_other)
-      inputs.unfollowed = Vk::RAY_TRACING_COMMAND;
+      inputs.unfollowed = RAY_TRACING_COMMAND;
 }
 
 // The device's `Member` on the part that the command buffer goes on in. Only with DeviceDispatch::splits.
 template <auto Member, typename... Arguments>
 auto RecordOnPart(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, Arguments... arguments)
 {
-   const Splits::DeviceState& state = *dispatch.splits;
+   const DeviceState& state = *dispatch.splits;
    const auto function = [&] {
       if constexpr (requires(const SplitFunctions& functions) { functions.*Member; })
          return state.others.*Member;
@@ -130,21 +126,21 @@ auto RecordOnPart(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer
    const auto redirect = [&]<typename Argument>(const Argument& argument) {
       if constexpr (std::is_same_v<Argument, VkCommandBuffer>)
       {
-         const Vk::CommandBuffer* other = Vk::FindCommandBuffer(dispatch, argument);
-         return other ? Splits::GetRecorded(*other) : argument;
+         const CommandBuffer* other = FindCommandBuffer(dispatch, argument);
+         return other ? GetRecorded(*other) : argument;
       }
       else
          return argument;
    };
-   Vk::CommandBuffer* recorded = Vk::FindCommandBuffer(dispatch, command_buffer);
+   CommandBuffer* recorded = FindCommandBuffer(dispatch, command_buffer);
    if (!recorded)
       return function(command_buffer, redirect(arguments)...);
-   Vk::SplitInputs& inputs = recorded->state.split_inputs;
+   SplitInputs& inputs = recorded->state.split_inputs;
    (FollowBindPoint(dispatch, inputs, arguments), ...);
    Followed<Member>::Follow(inputs, arguments...);
    if constexpr (!UNFOLLOWED_STATE<Member>.empty())
       inputs.unfollowed = UNFOLLOWED_STATE<Member>;
-   const VkCommandBuffer target = Splits::GetRecorded(*recorded);
+   const VkCommandBuffer target = GetRecorded(*recorded);
    if constexpr (sizeof...(Arguments) == 0 && std::is_same_v<decltype(function(command_buffer, arguments...)), VkResult>) // vkEndCommandBuffer
    {
       const VkResult ended = recorded->parts ? recorded->parts->result : VK_SUCCESS;
@@ -154,9 +150,7 @@ auto RecordOnPart(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer
    else
       return function(target, redirect(arguments)...);
 }
-
-// The first of `names` that the device has, empty without any
-std::string FindUnknownCommand(const DeviceDispatch& dispatch, std::span<const std::string> names);
+} // namespace Splits
 } // namespace Vulkan
-} // namespace Handlers
+} // namespace Tracking
 } // namespace Luma
