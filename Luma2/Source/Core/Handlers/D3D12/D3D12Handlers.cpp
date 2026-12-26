@@ -208,6 +208,7 @@ void PostExecuteCommandLists(ID3D12CommandQueue* queue, UINT count, ID3D12Comman
    if (Resources::Pool::IsNeeded())
       Resources::Pool::D3D12::OnExecuteCommandLists(queue, count, command_lists);
    Hooks::Lifetime::D3D12::MoveReferencesToQueue(queue, count, command_lists);
+   Resources::Database::D3D12::ExecuteListTags(count, command_lists);
 #if DEVELOPMENT
    Trace::Capture::D3D12::RecordExecute(queue, count, command_lists);
    Trace::Readback::D3D12::CommitExecuted(queue, count, command_lists);
@@ -548,6 +549,7 @@ void PreReset(ID3D12GraphicsCommandList* command_list, ID3D12PipelineState*& pip
    Hooks::Lifetime::D3D12::ForgetReferences(command_list);
    Resources::HeapTail::D3D12::ForgetList(command_list);
    Resources::Database::D3D12::ForgetList(command_list);
+   Resources::Database::D3D12::ForgetListTags(command_list);
    Shaders::Variants::D3D12::SwapInVariant(command_list, pipeline);
 #if DEVELOPMENT
    Trace::Capture::D3D12::RecordReset(command_list);

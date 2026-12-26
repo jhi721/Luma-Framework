@@ -37,7 +37,7 @@ struct Slot
    ComPtr<ID3D11DepthStencilView> dsv;
    ComPtr<ID3D12Resource> shared;
    TextureDesc desc; // `name` points at `Slot::name`
-   uint64_t bytes = 0;
+   uint64_t last_used = 0; // DeviceState::frame
 };
 
 struct Retired
@@ -62,6 +62,7 @@ struct DeviceState
    std::mutex mutex;
    bool released = false;
    std::vector<std::unique_ptr<Slot>> slots;
+   uint64_t frame = 0; // Of ReleaseIdle
    std::vector<Retired> retired;
    std::vector<std::unique_ptr<TransientEntry>> transients;
 };
@@ -106,14 +107,12 @@ void Drop(Slot& slot)
 {
    if (!slot.resource)
       return;
-   counters.textures--;
-   counters.bytes -= int64_t(slot.bytes);
+   Internal::RemoveTexture(&slot);
    slot.resource.Reset();
    slot.srv.Reset();
    slot.rtv.Reset();
    slot.uav.Reset();
    slot.dsv.Reset();
-   slot.bytes = 0;
    slot.shared.Reset();
 }
 
@@ -149,10 +148,7 @@ void ReleaseDeviceObjects(ID3D11Device* device)
    // The interop that shared them has waited for its queue before this
    state->retired.clear();
    for (const std::unique_ptr<TransientEntry>& entry : state->transients)
-   {
-      counters.transient_textures--;
-      counters.transient_bytes -= int64_t(entry->bytes);
-   }
+      Internal::CountTransient(-1, entry->bytes);
    state->transients.clear();
 }
 
@@ -171,6 +167,7 @@ std::optional<Texture> Acquire(ID3D11Device* device, uint64_t key, const Texture
       slot = state->slots.emplace_back(std::make_unique<Slot>()).get();
       slot->key = key;
    }
+   slot->last_used = state->frame;
    if (slot->resource && Fits(slot->desc, desc))
       return ToTexture(*slot);
 
@@ -233,10 +230,7 @@ std::optional<Texture> Acquire(ID3D11Device* device, uint64_t key, const Texture
       device->CreateUnorderedAccessView(slot->resource.Get(), typeless ? &uav_desc : nullptr, &slot->uav);
    if (HasUsage(desc.usage, Usage::DepthStencil) && !typeless)
       device->CreateDepthStencilView(slot->resource.Get(), nullptr, &slot->dsv);
-   slot->bytes = GetBytes(desc.width, desc.height, desc.format);
-   counters.textures++;
-   counters.bytes += int64_t(slot->bytes);
-   counters.created++;
+   Internal::AddTexture(slot, {.name = slot->name, .api = Api::D3D11, .width = desc.width, .height = desc.height, .format = desc.format, .bytes = GetBytes(desc.width, desc.height, desc.format)});
    Texture texture = ToTexture(*slot);
    texture.created = true;
    return texture;
@@ -248,9 +242,10 @@ std::optional<Texture> Find(ID3D11Device* device, uint64_t key)
    if (!state)
       return std::nullopt;
    std::scoped_lock lock(state->mutex);
-   const Slot* slot = FindSlot(*state, key);
+   Slot* slot = FindSlot(*state, key);
    if (!slot || !slot->resource)
       return std::nullopt;
+   slot->last_used = state->frame;
    return ToTexture(*slot);
 }
 
@@ -283,10 +278,27 @@ void Invalidate(ID3D11Device* device, Database::Invalidation reason)
          entry->stale = true;
          return false;
       }
-      counters.transient_textures--;
-      counters.transient_bytes -= int64_t(entry->bytes);
+      Internal::CountTransient(-1, entry->bytes);
       return true;
    });
+}
+
+void ReleaseIdle(ID3D11Device* device, uint32_t frames)
+{
+   DeviceState* state = GetDeviceState(device);
+   if (!state)
+      return;
+   std::scoped_lock lock(state->mutex);
+   state->frame++;
+   ReleaseRetired(*state);
+   if (frames == 0)
+      return;
+   for (const std::unique_ptr<Slot>& slot : state->slots)
+   {
+      // As Invalidate. A command list the game hasn't run yet keeps what it uses itself.
+      if (slot->desc.sharing == Sharing::None && Database::HasInvalidation(slot->desc.invalidation, Database::Invalidation::Idle) && state->frame - slot->last_used >= frames)
+         Drop(*slot);
+   }
 }
 
 void ReleaseRetired(ID3D11Device* device)
@@ -328,8 +340,7 @@ Transient::~Transient()
       std::erase_if(device_state->transients, [transient](const std::unique_ptr<TransientEntry>& candidate) {
          if (candidate.get() != transient)
             return false;
-         counters.transient_textures--;
-         counters.transient_bytes -= int64_t(candidate->bytes);
+         Internal::CountTransient(-1, candidate->bytes);
          return true;
       });
    }
@@ -368,8 +379,7 @@ Transient AcquireTransient(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& des
       entry->resource = std::move(resource);
       entry->desc = desc;
       entry->bytes = GetBytes(desc.Width, desc.Height, desc.Format) * std::max<UINT>(desc.ArraySize, 1);
-      counters.transient_textures++;
-      counters.transient_bytes += int64_t(entry->bytes);
+      Internal::CountTransient(1, entry->bytes);
       counters.transient_misses++;
    }
    entry->in_use = true;

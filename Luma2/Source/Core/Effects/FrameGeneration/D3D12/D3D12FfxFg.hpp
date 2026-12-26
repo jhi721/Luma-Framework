@@ -3,6 +3,7 @@
 #include <array>
 
 #include "Effects/FrameGeneration/D3D12/D3D12FrameGenerationModule.hpp"
+#include "Effects/FrameGeneration/Ffx.hpp"
 
 namespace Luma {
 namespace Effects {
@@ -28,10 +29,10 @@ struct State
    Microsoft::WRL::ComPtr<ID3D12Fence> prepare_fence;
    std::array<PrepareFrame, 3> prepare_frames;
    Microsoft::WRL::ComPtr<ID3D12Resource> hudless;
-   Microsoft::WRL::ComPtr<ID3D12Resource> ui;
    uint64_t prepare_fence_value = 0;
-   uint64_t analytical_version = 0;
-   uint64_t ml_version = 0;
+#if defined(LUMA_USE_FSR_FG) && LUMA_USE_FSR_FG
+   Ffx::Versions versions;
+#endif
    uint64_t active_version = 0;
    Math::uint2 max_render_size = {};
    uint32_t context_flags = 0;
@@ -39,6 +40,7 @@ struct State
    uint32_t last_error = 0;
    bool prepare_failed = false;
    uint32_t traced_frames = 0;
+   bool told_ui = false;
    bool has_present_count = false;
    DebugView debug_view = DebugView::Off;
    bool reset = true;

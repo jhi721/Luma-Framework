@@ -7,6 +7,7 @@
 #include <cctype>
 #include <format>
 #include <mutex>
+#include <ranges>
 #include <utility>
 
 #include "Log/Log.hpp"
@@ -46,6 +47,13 @@ uint32_t GetInstance(const Frame& frame, size_t index, ShaderStage stage, uint32
          instance += shader.stage == stage && shader.hash == hash && shader.luma_shader.empty();
    }
    return instance;
+}
+
+uint32_t GetNamedPassInstance(const Frame& frame, size_t index, std::string_view name, uint32_t thread_id)
+{
+   return uint32_t(std::ranges::count_if(frame.events | std::views::take(index), [&](const Event& event) {
+      return event.type == EventType::LumaPass && event.name == name && (thread_id == 0 || event.thread == thread_id);
+   }));
 }
 
 uint32_t GetPassInstance(const Frame& frame, size_t index, ShaderStage stage, uint64_t pipeline_hash, uint32_t shader_hash, uintptr_t native_object,

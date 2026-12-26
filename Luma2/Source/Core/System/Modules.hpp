@@ -40,6 +40,9 @@ bool IsLoaderLockHeld();
 // Wine or Proton
 bool IsWine();
 
+// The overlays in the process, when they changed. At a swapchain: they're often injected after the first one, and explain most present and resize issues.
+void LogOverlays();
+
 // Keeps Luma's DLL loaded until process exit.
 void Pin();
 } // namespace Modules

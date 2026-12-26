@@ -66,6 +66,27 @@ enum class PixelPatch : uint8_t
    Count,
 };
 
+// For the log and the dev tools
+constexpr const char* GetName(PixelPatch patch)
+{
+   switch (patch)
+   {
+   case PixelPatch::MotionVectors: return "motion vectors";
+   case PixelPatch::MaskAlpha: return "mask (alpha blended)";
+   case PixelPatch::MaskAdditive: return "mask (additive)";
+   case PixelPatch::MaskAdditiveOne: return "mask (ONE / ONE)";
+   case PixelPatch::MaskPremultiplied: return "mask (premultiplied)";
+   case PixelPatch::Blended: return "blended motion vectors";
+   case PixelPatch::BlendedMask: return "blended motion vectors and mask";
+   case PixelPatch::Game0: return "game patch 0";
+   case PixelPatch::Game1: return "game patch 1";
+   case PixelPatch::Game2: return "game patch 2";
+   case PixelPatch::Game3: return "game patch 3";
+   case PixelPatch::Count: break;
+   }
+   return "?";
+}
+
 // Why a draw got no motion vectors
 enum class Reject : uint8_t
 {

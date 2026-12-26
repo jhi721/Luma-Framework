@@ -48,6 +48,9 @@ struct ContextScalingSnapshot
 {
    bool viewports_scaled = false;
    bool scissors_scaled = false;
+   // By how much, while they are: another target can have another scale
+   Math::float2 viewports_scale = {1.f, 1.f};
+   Math::float2 scissors_scale = {1.f, 1.f};
    UINT game_viewport_count = 0;
    std::array<D3D11_VIEWPORT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> game_viewports = {};
    UINT game_scissor_count = 0;
@@ -85,10 +88,11 @@ const D3D11_DEPTH_STENCIL_VIEW_DESC* UpgradeView(ID3D11Device* device, ID3D11Res
 // Binds, while swapping: each view of a mirrored texture in the detour's copy of the array replaced by its mirror's
 void SwapViews(ID3D11ShaderResourceView** views, UINT count);
 void SwapViews(ID3D11DeviceContext* context, ShaderStage stage, UINT start, ID3D11ShaderResourceView** views, UINT count);
-void SwapViews(ID3D11RenderTargetView** views, UINT count);
+void SwapViews(ID3D11DeviceContext* context, ID3D11RenderTargetView** views, UINT count);
 void SwapViews(ID3D11UnorderedAccessView** views, UINT count);
 void SwapViews(ID3D11DeviceContext* context, ShaderStage stage, UINT start, ID3D11UnorderedAccessView** views, UINT count);
-void SwapView(ID3D11DepthStencilView*& view);
+// `targets`: bound with it, already swapped
+void SwapView(ID3D11DeviceContext* context, ID3D11DepthStencilView*& view, std::span<ID3D11RenderTargetView* const> targets);
 ID3D11View* FindMirrorView(ID3D11View* view);
 ID3D11ShaderResourceView* FindMirrorView(ID3D11ShaderResourceView* view);
 ID3D11RenderTargetView* FindMirrorView(ID3D11RenderTargetView* view);

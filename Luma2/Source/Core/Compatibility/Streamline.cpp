@@ -25,37 +25,60 @@ namespace {
 using Result = sl::Result;
 using Viewport = sl::ViewportHandle;
 using SetTag = Result(const Viewport&, const sl::ResourceTag*, uint32_t, sl::CommandBuffer*);
-PFun_slInit* original_init = nullptr;
-PFun_slShutdown* original_shutdown = nullptr;
-PFun_slSetD3DDevice* original_set_device = nullptr;
-SetTag* original_set_tag = nullptr;
-PFun_slSetTagForFrame* original_set_tag_for_frame = nullptr;
-PFun_slGetFeatureFunction* original_get_feature_function = nullptr;
+
+// Luma's Streamline has the name of the game's: a game that loads it by name after Luma gets Luma's. Both can be in the process.
+enum class Interposer : uint8_t
+{
+   Game,
+   Luma,
+};
+
+struct Originals
+{
+   PFun_slInit* init = nullptr;
+   PFun_slShutdown* shutdown = nullptr;
+   PFun_slSetD3DDevice* set_device = nullptr;
+   SetTag* set_tag = nullptr;
+   PFun_slSetTagForFrame* set_tag_for_frame = nullptr;
+   PFun_slGetFeatureFunction* get_feature_function = nullptr;
+};
+
+template <Interposer INTERPOSER>
+Originals originals;
+
 std::atomic<PFun_slDLSSSetOptions*> real_dlss_set_options = nullptr;
 std::atomic<PFun_slDLSSGSetOptions*> real_dlssg_set_options = nullptr;
 
-std::atomic<bool> hooked = false;
 std::atomic<bool> logged_hdr_override = false;
 std::atomic<bool> game_session = false;
+std::atomic<bool> has_session = false; // The game's, or a plugin's
 std::atomic<sl::RenderAPI> device_api = sl::RenderAPI::eCount;
 
+template <Interposer INTERPOSER>
 Result DetourInit(const sl::Preferences& preferences, uint64_t version)
 {
-   const Result result = original_init(preferences, version);
+   if (Hooks::Scope::IsActive())
+      return originals<INTERPOSER>.init(preferences, version);
+   if (INTERPOSER == Interposer::Luma)
+      Log::Warning("Compatibility Streamline: the game starts Luma's sl.interposer.dll, which was loaded first");
+   const Result result = originals<INTERPOSER>.init(preferences, version);
    if (result == Result::eOk)
    {
       device_api = sl::RenderAPI::eCount;
-      game_session = !Hooks::Scope::IsActive() && IsGameCaller(_ReturnAddress());
+      game_session = IsGameCaller(_ReturnAddress());
+      has_session = true;
    }
    return result;
 }
 
+template <Interposer INTERPOSER>
 Result DetourShutdown()
 {
-   const Result result = original_shutdown();
-   if (result == Result::eOk)
+   const Result result = originals<INTERPOSER>.shutdown();
+   if (result == Result::eOk && !Hooks::Scope::IsActive())
    {
       game_session = false;
+      has_session = false;
       device_api = sl::RenderAPI::eCount;
       real_dlss_set_options = nullptr;
       real_dlssg_set_options = nullptr;
@@ -63,15 +86,16 @@ Result DetourShutdown()
    return result;
 }
 
+template <Interposer INTERPOSER>
 Result DetourSetDevice(void* device)
 {
-   const Result result = original_set_device(device);
-   if (result != Result::eOk)
+   const Result result = originals<INTERPOSER>.set_device(device);
+   if (result != Result::eOk || Hooks::Scope::IsActive())
       return result;
 
    // Only this export takes a D3D device. A resource tag alone can contain a Vulkan handle.
    sl::RenderAPI api = sl::RenderAPI::eCount;
-   if (device && game_session && !Hooks::Scope::IsActive())
+   if (device && game_session)
    {
       Hooks::Scope::Guard scope;
       auto* object = static_cast<IUnknown*>(device);
@@ -133,14 +157,16 @@ Result WithMirrors(const sl::ResourceTag* tags, uint32_t count, auto&& forward)
    return forward();
 }
 
+template <Interposer INTERPOSER>
 Result DetourSetTag(const Viewport& viewport, const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer* commands)
 {
-   return WithMirrors(tags, count, [&] { return original_set_tag(viewport, tags, count, commands); });
+   return WithMirrors(tags, count, [&] { return originals<INTERPOSER>.set_tag(viewport, tags, count, commands); });
 }
 
+template <Interposer INTERPOSER>
 Result DetourSetTagForFrame(const sl::FrameToken& frame, const Viewport& viewport, const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer* commands)
 {
-   return WithMirrors(tags, count, [&] { return original_set_tag_for_frame(frame, viewport, tags, count, commands); });
+   return WithMirrors(tags, count, [&] { return originals<INTERPOSER>.set_tag_for_frame(frame, viewport, tags, count, commands); });
 }
 
 Result DetourDlssSetOptions(const Viewport& viewport, const sl::DLSSOptions& options)
@@ -196,9 +222,10 @@ Result DetourDlssGSetOptions(const Viewport& viewport, const sl::DLSSGOptions& o
    return result;
 }
 
+template <Interposer INTERPOSER>
 Result DetourGetFeatureFunction(sl::Feature feature, const char* name, void*& function)
 {
-   const Result result = original_get_feature_function(feature, name, function);
+   const Result result = originals<INTERPOSER>.get_feature_function(feature, name, function);
    if (!game_session || Hooks::Scope::IsActive() || result != Result::eOk || !function || !name)
       return result;
 
@@ -214,23 +241,37 @@ Result DetourGetFeatureFunction(sl::Feature feature, const char* name, void*& fu
    }
    return result;
 }
+
+template <Interposer INTERPOSER>
+size_t Hook(void* base)
+{
+   static std::atomic<bool> hooked = false;
+   if (hooked.exchange(true, std::memory_order_acq_rel))
+      return 0;
+   Originals& original = originals<INTERPOSER>;
+   ModuleHooks hooks(base);
+   hooks.Add("slInit", &DetourInit<INTERPOSER>, original.init);
+   hooks.Add("slShutdown", &DetourShutdown<INTERPOSER>, original.shutdown);
+   hooks.Add("slSetD3DDevice", &DetourSetDevice<INTERPOSER>, original.set_device);
+   hooks.Add("slSetTag", &DetourSetTag<INTERPOSER>, original.set_tag);
+   hooks.Add("slSetTagForFrame", &DetourSetTagForFrame<INTERPOSER>, original.set_tag_for_frame);
+   hooks.Add("slGetFeatureFunction", &DetourGetFeatureFunction<INTERPOSER>, original.get_feature_function);
+   return hooks.Declare();
+}
 } // namespace
+
+bool HasGameSession()
+{
+   return has_session;
+}
 
 void OnModuleLoaded(std::wstring_view name, void* base)
 {
-   if (!base || Hooks::Scope::IsActive() || !Utils::Strings::EqualsIgnoreCase(name, L"sl.interposer.dll"))
+   if (!base || !Utils::Strings::EqualsIgnoreCase(name, L"sl.interposer.dll"))
       return;
-   if (hooked.exchange(true, std::memory_order_acq_rel))
-      return;
-
-   ModuleHooks hooks(base);
-   hooks.Add("slInit", &DetourInit, original_init);
-   hooks.Add("slShutdown", &DetourShutdown, original_shutdown);
-   hooks.Add("slSetD3DDevice", &DetourSetDevice, original_set_device);
-   hooks.Add("slSetTag", &DetourSetTag, original_set_tag);
-   hooks.Add("slSetTagForFrame", &DetourSetTagForFrame, original_set_tag_for_frame);
-   hooks.Add("slGetFeatureFunction", &DetourGetFeatureFunction, original_get_feature_function);
-   if (const size_t declared = hooks.Declare())
+   if (Hooks::Scope::IsActive())
+      Hook<Interposer::Luma>(base);
+   else if (const size_t declared = Hook<Interposer::Game>(base))
    {
       MarkStreamlineHooked();
       Log::Info("Compatibility: declared {} Streamline exports in sl.interposer.dll", declared);

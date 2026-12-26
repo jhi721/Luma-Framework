@@ -47,6 +47,7 @@ struct File
    Kind kind = Kind::Replacement;
    std::string name; // Without ".hlsl": "Luma_Copy_PS.ps_5_0", "Output_HDR_0x########.ps_5_0"
    std::string target; // Replacements: "ps_5_0", from the name
+   std::string label; // Replacements: the name before the first hash, "Output_HDR"
    std::vector<Hash> hashes; // Replacements
    std::vector<Declaration> declarations; // Custom: none for a file without programs (an include, a sample)
 };

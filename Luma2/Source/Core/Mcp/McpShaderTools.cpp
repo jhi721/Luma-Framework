@@ -9,16 +9,18 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "Shaders/ShaderCompiler.hpp"
 #include "Shaders/ShaderDatabase.hpp"
+#include "Shaders/ShaderDecompiler.hpp"
 #include "Shaders/ShaderVariants.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "System/JobQueue.hpp"
 #include "System/Paths.hpp"
-#include "Trace/D3D12/D3D12Stats.hpp"
+#include "Trace/Stats.hpp"
 #include "Utils/Json.hpp"
 #include "Utils/Strings.hpp"
 
@@ -103,6 +105,8 @@ struct ShaderState
    // Its variants that compiled, highest priority first, and the trace's choice ("auto" when none: the highest-priority one runs)
    std::vector<std::string> variants;
    std::string forced = "auto";
+   std::string action = "normal"; // Or "skip", "purple"
+   std::optional<bool> applied; // Whether the draws take the new choice or action: not yet when the game is paused
    std::optional<ReplacementFile> custom_shader;
    std::vector<std::string> ignored_args;
 };
@@ -111,6 +115,10 @@ struct DumpShader
 {
    bool ok = true;
    std::string file;
+   // With `decompile`
+   std::optional<std::string> decompiled;
+   std::optional<std::string> decompiler;
+   std::optional<std::string> decompile_error;
    std::vector<std::string> ignored_args;
 };
 
@@ -204,11 +212,39 @@ std::string ShaderList(const Request& request)
    return Utils::Json::Write(reply);
 }
 
+// Until the draws take what was published: a present sees the change, and jobs may make pipelines for it. False if it took too long, or without
+// a present for `paused_ms`.
+bool WaitForVariants(uint32_t timeout_ms, uint32_t paused_ms)
+{
+   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+   uint32_t idle = 0;
+   bool presents = true;
+   const auto step = [&]() -> std::optional<std::string> {
+      presents = true;
+      const System::Jobs::Status status = System::Jobs::GetStatus();
+      idle = status.running == 0 && status.queued == 0 ? idle + 1 : 0;
+      // Two presents in a row without jobs: the first one may only have been about to queue some
+      return idle > 1 ? std::optional(std::string()) : std::nullopt;
+   };
+   // The jobs have a low priority: a busy PC takes seconds for a few pipelines
+   while (std::exchange(presents, false) && !IsClientGone())
+   {
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+      if (left <= 0)
+         return false;
+      if (RunAtPresents(step, std::min(uint32_t(left), paused_ms)).empty())
+         return true;
+   }
+   return false;
+}
+
+// The answer is right without it: a paused game takes the choice when it goes on
+constexpr uint32_t PAUSED_MS = 1000;
+
 std::string ShaderState(const Request& request)
 {
    const std::shared_ptr<Shaders::Store> store = Shaders::GetShownStore();
-   const std::vector<Shaders::Variants::Variant> replacements = store ? Shaders::Variants::GetAll(*store) : std::vector<Shaders::Variants::Variant>();
-   const auto find_replacement = [&](uint32_t hash) { return std::ranges::find(replacements, hash, &Shaders::Variants::Variant::hash); };
+   const auto get_variants = [&](uint32_t hash) { return store ? Shaders::Variants::GetVariants(*store, hash) : std::vector<Shaders::Variants::Variant>(); };
    if (request.args.contains("hash"))
    {
       const std::optional<uint32_t> hash = GetHash(request);
@@ -217,37 +253,58 @@ std::string ShaderState(const Request& request)
       Replies::ShaderState reply;
       if (store)
          reply.api = std::string(GetName(store->api));
-      reply.ignored_args = GetIgnoredArgs(request, {"hash", "disasm", "variant"});
+      reply.ignored_args = GetIgnoredArgs(request, {"hash", "disasm", "variant", "action"});
       reply.hash = FormatHash(*hash);
       Shaders::Database::Shader* shader = Shaders::Database::Find(*hash);
-      // The trace's variant picker: what the hash's binds take from now on, "auto" to clear it
-      if (const auto variant = request.args.find("variant"); variant != request.args.end())
+      const auto wanted = request.args.find("variant"), action = request.args.find("action");
+      if (!shader && (wanted != request.args.end() || action != request.args.end()))
+         return Error(std::format("shader {} was never created by the game", FormatHash(*hash)));
+      // Ahead of the first change: a refused call changes nothing
+      if (action != request.args.end())
       {
-         if (!shader)
-            return Error(std::format("shader {} was never created by the game", FormatHash(*hash)));
+         if (action->second != "normal" && action->second != "skip" && action->second != "purple")
+            return Error("'action' is normal, skip or purple");
+         if (action->second == "purple" && !Shaders::Variants::CanDrawPurple(store.get(), shader->stage))
+            return Error("purple is for pixel and compute shaders, on D3D11");
+      }
+      // The trace's variant picker: what the hash's binds take from now on, "auto" to clear it
+      if (wanted != request.args.end())
+      {
          constexpr std::array CHOICES = {Shaders::Variants::Choice::Auto, Shaders::Variants::Choice::Original, Shaders::Variants::Choice::File,
             Shaders::Variants::Choice::Patch};
-         const auto choice = std::ranges::find(CHOICES, variant->second, [](Shaders::Variants::Choice choice) { return Shaders::Variants::GetName(choice); });
+         const auto choice = std::ranges::find(CHOICES, wanted->second, [](Shaders::Variants::Choice choice) { return Shaders::Variants::GetName(choice); });
          if (choice == CHOICES.end())
             return Error("'variant' is auto, original, file or patch");
          shader->forced_variant = *choice;
          Shaders::Variants::MarkChoiceChanged();
+         reply.applied = WaitForVariants(GetTimeout(request), PAUSED_MS);
+      }
+      // And its action
+      if (action != request.args.end())
+      {
+         shader->skip_draws = action->second == "skip";
+         Shaders::Variants::SetDrawPurple(*shader, action->second == "purple");
+         reply.applied = WaitForVariants(GetTimeout(request), PAUSED_MS);
       }
       if (shader)
       {
+         reply.action = shader->skip_draws ? "skip" : shader->draw_purple ? "purple"
+                                                                          : "normal";
          reply.name = GetName(*shader);
          reply.stage = std::string(GetStageName(shader->stage));
          reply.pipelines = shader->objects;
          reply.forced = Shaders::Variants::GetName(shader->forced_variant.load());
       }
-      for (const Shaders::Variants::Variant& variant : store ? Shaders::Variants::GetVariants(*store, *hash) : std::vector<Shaders::Variants::Variant>())
+      const std::vector<Shaders::Variants::Variant> variants = get_variants(*hash);
+      for (const Shaders::Variants::Variant& variant : variants)
       {
          if (variant.compiled)
             reply.variants.emplace_back(Shaders::Variants::GetName(variant.source));
       }
       reply.replaced = reply.pipelines && IsReplaced(*hash) ? "file" : "none";
-      if (const auto replacement = find_replacement(*hash); replacement != replacements.end())
+      if (!variants.empty())
       {
+         const Shaders::Variants::Variant* replacement = &variants.front();
          Replies::ReplacementFile& file = reply.custom_shader.emplace();
          file.file = replacement->file;
          file.compilation_failed = replacement->failed;
@@ -267,8 +324,8 @@ std::string ShaderState(const Request& request)
    {
       if (!shader->objects || !IsReplaced(shader->hash))
          continue;
-      const auto replacement = find_replacement(shader->hash);
-      reply.replaced.push_back({FormatHash(shader->hash), std::string(GetStageName(shader->stage)), replacement != replacements.end() ? std::string(Shaders::Variants::GetName(replacement->source)) : std::string("file"), replacement != replacements.end() ? replacement->file : std::string()});
+      const std::vector<Shaders::Variants::Variant> variants = get_variants(shader->hash);
+      reply.replaced.push_back({FormatHash(shader->hash), std::string(GetStageName(shader->stage)), std::string(variants.empty() ? "file" : Shaders::Variants::GetName(variants.front().source)), variants.empty() ? std::string() : variants.front().file});
    }
    return Utils::Json::Write(reply);
 }
@@ -286,17 +343,26 @@ std::string DumpShader(const Request& request)
       return Error(std::format("couldn't write {} to {}", FormatHash(*hash), Utils::Strings::ToUtf8(System::Paths::GetShaderDump())));
    Replies::DumpShader reply;
    reply.file = Utils::Strings::ToUtf8(file);
-   reply.ignored_args = GetIgnoredArgs(request, {"hash"});
+   if (GetBool(request, "decompile"))
+   {
+      Shaders::Decompiler::Result result = Shaders::Decompiler::Decompile(*hash, "original", shader->bytecode);
+      reply.decompiler = std::move(result.tool);
+      if (result.state == Shaders::Decompiler::State::Ready)
+         reply.decompiled = Utils::Strings::ToUtf8(Shaders::Decompiler::GetFile(*hash, "original"));
+      else
+         reply.decompile_error = std::move(result.error);
+   }
+   reply.ignored_args = GetIgnoredArgs(request, {"hash", "decompile"});
    return Utils::Json::Write(reply);
 }
 
 std::string DumpStats(const Request& request)
 {
-   if (!Trace::Stats::D3D12::HasData())
-      return Error("no D3D12 device yet: the stats are D3D12's");
+   if (!Trace::Stats::HasData())
+      return Error("no D3D12 device: D3D11 has no stats");
    return RunOnRenderThread(
       [] {
-         const std::filesystem::path path = Trace::Stats::D3D12::Write();
+         const std::filesystem::path path = Trace::Stats::Write();
          return Utils::Json::Write(Replies::Stats{.path = Utils::Strings::ToUtf8(path), .note = "written by a background job, ready within a frame or two"});
       },
       GetTimeout(request));
@@ -317,16 +383,16 @@ std::string ReloadShaders(const Request& request)
    if (!requested.empty())
       return requested;
    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
-   const auto is_busy = [] {
-      const System::Jobs::Status status = System::Jobs::GetStatus();
-      return status.running != 0 || status.queued != 0;
-   };
-   while (!unload && (Shaders::GetLastBuild().id == previous_build || is_busy()))
+   const auto get_error = [timeout] { return Error(std::format("the shaders didn't finish compiling in {} ms (see luma_status)", timeout)); };
+   while (!unload && Shaders::GetLastBuild().id == previous_build)
    {
       if (std::chrono::steady_clock::now() > deadline || IsClientGone())
-         return Error(std::format("the shaders didn't finish compiling in {} ms (see luma_status)", timeout));
+         return get_error();
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
    }
+   const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+   if (!WaitForVariants(uint32_t(std::max<int64_t>(left, 1)), timeout))
+      return get_error();
    Replies::ReloadShaders reply;
    reply.loaded = Shaders::Variants::IsLoaded();
    for (const Shaders::Database::Shader* shader : Shaders::Database::GetShaders())

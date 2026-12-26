@@ -58,6 +58,12 @@ ID3D12DescriptorHeap* GetBoundHeap(ID3D12GraphicsCommandList* command_list);
 
 // ---- Managed texture lifetime and state ----
 
+// The entry's tag of the frame being presented, in its state now: Luma's own texture or a copy, null without one. FindResource's can be the next
+// frame's already.
+EntryResource FindSubmitted(ID3D12Device* device, uint64_t name_hash);
+// When it's recorded again: ClearState leaves what it recorded
+void ForgetListTags(ID3D12GraphicsCommandList* command_list);
+void ExecuteListTags(UINT count, ID3D12CommandList* const* command_lists);
 // Resolve the batch under the database lock. The list retains managed textures and copies through execution.
 void ReferenceResources(ID3D12GraphicsCommandList* command_list, ID3D12Device* device, std::span<const uint64_t> names, std::span<EntryResource> resources);
 // Luma's own texture for the entry (FindTexture), kept alive for the list. Null without one.

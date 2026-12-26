@@ -149,11 +149,6 @@ Hooks::D3D11::Functions GetCoreFunctions()
    return functions;
 }
 
-Hooks::Vulkan::Functions GetCoreVulkanFunctions()
-{
-   return Game::Registry::GetRequestedVulkanFunctions();
-}
-
 // Install after Init and settings load, when feature declarations and defaults are known.
 void InstallHooks()
 {
@@ -165,8 +160,6 @@ void InstallHooks()
       Hooks::InstallD3D11(functions);
    if (apis.Has(Api::D3D12))
       Hooks::InstallD3D12(GetCoreD3D12Functions());
-   if (apis.Has(Api::Vulkan))
-      Hooks::InstallVulkan(GetCoreVulkanFunctions());
    Hooks::Input::Install();
 }
 
@@ -263,10 +256,14 @@ void InitializeOnce(bool from_loader)
    UI::Initialize();
    if (!Settings::Storage::Load(settings_path))
       Log::Warning("Core: {} couldn't be read, using default settings", Utils::Strings::ToUtf8(settings_path));
-   // Written on first boot, so every setting can be edited by hand
+   // Written on first boot, so the settings can be edited by hand
    else if (std::error_code error; !std::filesystem::exists(settings_path, error) && !Settings::Storage::Save(settings_path))
       Log::Warning("Core: {} couldn't be created", Utils::Strings::ToUtf8(settings_path));
    Settings::RecordLaunchValues();
+#if DEVELOPMENT
+   Resources::Mirrors::AddDevelopmentFormats();
+   Resources::Chains::AddDevelopmentSeeds();
+#endif
    UI::SaveSettingsTo(settings_path);
    // LumaSettings with what the settings bound to it loaded, for the draws before the first present
    Resources::LumaCBuffers::MarkSettingsDirty();

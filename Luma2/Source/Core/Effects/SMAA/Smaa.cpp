@@ -31,12 +31,12 @@ void RegisterResources()
    using namespace Resources::Database;
    for (const std::string name : {"smaa_area_tex", "smaa_area_tex_sharp_u", "smaa_search_tex"})
       Register({.name_hash = Utils::Hash::Name(name), .name = name, .kind = Kind::Texture, .file = name + ".dds"});
-   for (const std::string name : {"smaa_edges", "smaa_weights", "smaa_source", "smaa_edge_source", "smaa_predication"})
-      Register({.name_hash = Utils::Hash::Name(name), .name = name, .kind = Kind::RuntimeTexture, .invalidation = Invalidation::SwapchainResize | Invalidation::RenderResolutionChange});
+   for (const std::string name : {"smaa_edges", "smaa_weights", "smaa_source", "smaa_edge_source", "smaa_predication", "smaa_velocity"})
+      Register({.name_hash = Utils::Hash::Name(name), .name = name, .kind = Kind::RuntimeTexture, .invalidation = Invalidation::SwapchainResize | Invalidation::RenderResolutionChange | Invalidation::Idle});
    if (!features.t2x)
       return;
    for (const std::string name : {"smaa_t2x_a", "smaa_t2x_b"})
-      Register({.name_hash = Utils::Hash::Name(name), .name = name, .kind = Kind::RuntimeTexture, .invalidation = Invalidation::SwapchainResize | Invalidation::RenderResolutionChange});
+      Register({.name_hash = Utils::Hash::Name(name), .name = name, .kind = Kind::RuntimeTexture, .invalidation = Invalidation::SwapchainResize | Invalidation::RenderResolutionChange | Invalidation::Idle});
 }
 
 void RegisterShaders()

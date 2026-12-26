@@ -5,6 +5,9 @@
 namespace Luma::Effects::XeGTAO::D3D11 {
 // Enable Game::Options::xegtao. Full-size single-sample views, distinct scalar float/UNORM output.
 // Inputs must be readable, output unbound. Optional normals are signed unit XYZ in view space.
-bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* depth, ID3D11UnorderedAccessView* output, const Params& params, ID3D11ShaderResourceView* normals = nullptr);
+// With `temporal` the occlusion is accumulated over the frames before it's denoised, for one view per device. `motion_vectors`, optional then: of the
+// inputs' size, previous - current UV, and 65504 (MotionVectorFill.hlsl's MOTION_VECTOR_MARKER) where only the camera moves.
+bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* depth, ID3D11UnorderedAccessView* output, const Params& params, ID3D11ShaderResourceView* normals = nullptr,
+   const Temporal* temporal = nullptr, ID3D11ShaderResourceView* motion_vectors = nullptr);
 void ReleaseDeviceObjects(ID3D11Device* device);
 } // namespace Luma::Effects::XeGTAO::D3D11

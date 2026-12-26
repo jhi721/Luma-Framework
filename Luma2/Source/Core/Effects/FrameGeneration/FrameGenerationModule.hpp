@@ -13,15 +13,17 @@
 namespace Luma {
 namespace Effects {
 namespace FG {
+inline constexpr uint32_t VENDOR_NVIDIA = 0x10DE;
+
 // The user's choice (Luma.FrameGeneration.Provider), in the order of its labels
 enum class Provider : uint8_t
 {
-   Off,
    Auto,
    DlssG,
    XeSSFG,
    FsrFg,
    Count,
+   Off, // Not one of its options: Luma.FrameGeneration.Enabled is off
 };
 
 // A backend that can run
@@ -140,6 +142,7 @@ struct RuntimeInfo
 {
    Provider provider = Provider::Off;
    std::optional<Type> active_provider;
+   std::string unavailable_reason; // Without one, or why it doesn't generate, where the backend tells it
    std::optional<LowLatencyType> active_low_latency;
    bool deferred_to_native_fg = false;
    bool using_d3d12_proxy = false;
@@ -170,13 +173,18 @@ void SetOptions(const Options& options);
 const Options& GetOptions();
 void Register();
 bool IsNeeded();
-// The user chose a provider and the game doesn't run its own FG
+// The user turned it on and the game doesn't run its own FG
 bool IsSelected();
 
 // At a frame's capture: in Development, a warning, a notification and an assert the first time the game mod tagged no depth or motion
 // vectors (frames are generated without them)
 void ReportMissingInputs(bool has_depth, bool has_motion_vectors);
+// Off while the toggle is off, whatever provider is picked
 Provider GetProvider();
+// It's on, and waits for the next launch: for what the user changed since this one, or because the game made its swapchain before
+bool IsRestartPending();
+// The game makes a swapchain with DXGI, which only gets a provider now
+void OnCreateSwapchain();
 // The multiplier's generated frames, capped at what the running backend can do
 uint32_t GetRequestedGeneratedFrames();
 // The limit for a display of `refresh_rate` Hz (0 if unknown), 0 for none
@@ -198,6 +206,8 @@ FrameConstants BuildFrameConstants(const Resolutions& resolutions, const Camera&
 RuntimeInfo GetBaseRuntimeInfo();
 // Published at every present for the UI, luma_status and the frame counter
 void PublishRuntimeInfo(const RuntimeInfo& info);
+// The same of a D3D swapchain without a provider, with why if the user can do something about it
+void PublishWithoutProvider(bool has_depth, bool has_motion_vectors);
 RuntimeInfo GetRuntimeInfo();
 } // namespace FG
 } // namespace Effects

@@ -27,6 +27,7 @@ namespace Game {
 namespace D3D12 {
 struct Call;
 } // namespace D3D12
+
 } // namespace Game
 } // namespace Luma
 

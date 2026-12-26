@@ -14,6 +14,7 @@
 #define NGX_ENABLE_DEPRECATED_SHUTDOWN
 #include "../../../../Source/External/NGX/nvsdk_ngx.h"
 #undef NGX_ENABLE_DEPRECATED_SHUTDOWN
+#include "Effects/SuperResolution/NgxUsers.hpp"
 
 #include "Compatibility/ModuleHooks.hpp"
 #include "Hooks/HookScope.hpp"
@@ -114,23 +115,33 @@ Result CreateSuperSampling(Parameters& params, Handle** out, auto&& create)
    return result;
 }
 
-template <typename Resource>
-Result EvaluateSuperSampling(Parameters& params, auto find_mirror, auto&& evaluate)
+// Luma's mirrors in place of the game's resources, while it lives
+template <typename Resource, auto FindMirror>
+struct Mirrors
 {
-   Changes<Resource*, RESOURCES.size()> resources{params};
-   Changes<float, 1> exposure{params};
-   if (ShouldMirrorResources())
+   Changes<Resource*, RESOURCES.size()> changes;
+
+   explicit Mirrors(Parameters& params) : changes{params}
    {
+      if (!ShouldMirrorResources())
+         return;
       for (const char* key : RESOURCES)
       {
          Resource* value = nullptr;
          if (params.Get(key, &value) == SUCCESS && value)
-            if (auto* mirror = static_cast<Resource*>(find_mirror(value)))
-               resources.Set(key, value, mirror);
+            if (auto* mirror = static_cast<Resource*>(FindMirror(value)))
+               changes.Set(key, value, mirror);
       }
-      if (resources.count)
-         RecordMirroredResource(resources.count);
    }
+};
+
+template <typename Resources>
+Result EvaluateSuperSampling(Parameters& params, auto&& evaluate)
+{
+   const Resources resources(params);
+   if (resources.changes.count)
+      RecordMirroredResource(resources.changes.count);
+   Changes<float, 1> exposure{params};
    if (const auto override_value = GetForcePreExposure())
    {
       float value = 0;
@@ -141,18 +152,31 @@ Result EvaluateSuperSampling(Parameters& params, auto find_mirror, auto&& evalua
    return evaluate();
 }
 
-void GetDevice(ID3D11DeviceContext* context, Microsoft::WRL::ComPtr<ID3D11Device>& device)
+Microsoft::WRL::ComPtr<ID3D11Device> GetDevice(ID3D11DeviceContext* context)
 {
+   Microsoft::WRL::ComPtr<ID3D11Device> device;
    context->GetDevice(&device);
+   return device;
 }
 
-void GetDevice(ID3D12GraphicsCommandList* list, Microsoft::WRL::ComPtr<ID3D12Device>& device)
+Microsoft::WRL::ComPtr<ID3D12Device> GetDevice(ID3D12GraphicsCommandList* list)
 {
+   Microsoft::WRL::ComPtr<ID3D12Device> device;
    if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))))
       device.Reset();
+   return device;
 }
 
-template <typename Context, typename Device, typename Resource, auto FindMirror>
+// Luma's own users of the API's NGX, which ends for them too when the game shuts it down
+template <Effects::SR::NgxUsers::Users& USERS>
+struct LumaUsers
+{
+   static std::unique_lock<std::mutex> Lock() { return std::unique_lock(USERS.mutex); }
+
+   static bool HasAny() { return USERS.count != 0; }
+};
+
+template <typename Context, typename Device, typename Resources, typename OwnUsers>
 struct Adapter
 {
    using CreateFn = Result(NVSDK_CONV*)(Context*, Feature, Parameters*, Handle**);
@@ -161,7 +185,13 @@ struct Adapter
    inline static EvaluateFn evaluate = nullptr;
    inline static Result(NVSDK_CONV* release)(Handle*) = nullptr;
    inline static Result(NVSDK_CONV* shutdown)() = nullptr;
-   inline static Result(NVSDK_CONV* shutdown_device)(Device*) = nullptr;
+   // The driver's export also writes how many devices are left: the header doesn't tell, and NGX's SDK, linked into the game, unloads the library at 0
+   using ShutdownDeviceFn = Result(NVSDK_CONV*)(Device*, uint32_t* remaining);
+   inline static ShutdownDeviceFn shutdown_device = nullptr;
+   using GetParametersFn = Result(NVSDK_CONV*)(Parameters**);
+   inline static GetParametersFn allocate_parameters = nullptr;
+   inline static GetParametersFn get_capability_parameters = nullptr;
+   inline static GetParametersFn get_parameters = nullptr;
 
    struct Instance
    {
@@ -172,18 +202,24 @@ struct Adapter
    // Borrowed identities only. Never hold this lock across a driver or SDK call.
    inline static std::mutex mutex;
    inline static std::unordered_map<const Handle*, Instance> instances;
+   // The game or a plugin uses NGX
+   inline static std::atomic<bool> game_session = false;
 
    static Result NVSDK_CONV Create(Context* context, Feature feature, Parameters* params, Handle** out)
    {
-      const auto forward = [&] { return create(context, feature, params, out); };
+      return CreateFor(context, feature, params, out, _ReturnAddress(), [&] { return create(context, feature, params, out); });
+   }
+
+   static Result CreateFor(Context* context, Feature feature, Parameters* params, Handle** out, const void* caller, auto&& forward)
+   {
       const bool sr = feature == NVSDK_NGX_Feature_SuperSampling;
       const bool fg = feature == NVSDK_NGX_Feature_FrameGeneration;
-      const bool native = (sr || fg) && context && params && out && !Hooks::Scope::IsActive() && IsGameCaller(_ReturnAddress());
-      Microsoft::WRL::ComPtr<Device> device;
+      const bool native = (sr || fg) && context && params && out && !Hooks::Scope::IsActive() && IsGameCaller(caller);
+      decltype(GetDevice(context)) device;
       if (native)
       {
          Hooks::Scope::Guard scope;
-         GetDevice(context, device);
+         device = GetDevice(context);
       }
       const Result result = device && sr ? CreateSuperSampling(*params, out, forward) : forward();
       if (result != SUCCESS || !out || !*out)
@@ -217,16 +253,16 @@ struct Adapter
             instance = it->second;
       }
       // Evaluation accepts const parameters. Only the same mutable block seen at creation can be edited.
-      Microsoft::WRL::ComPtr<Device> device;
-      if (params != instance.params)
+      decltype(GetDevice(context)) device;
+      if (!instance.params || params != instance.params)
          return forward();
       {
          Hooks::Scope::Guard scope;
-         GetDevice(context, device);
+         device = GetDevice(context);
       }
       if (device.Get() != instance.device)
          return forward();
-      return EvaluateSuperSampling<Resource>(*instance.params, FindMirror, forward);
+      return EvaluateSuperSampling<Resources>(*instance.params, forward);
    }
 
    static Result NVSDK_CONV Release(Handle* handle)
@@ -242,30 +278,69 @@ struct Adapter
 
    static Result NVSDK_CONV Shutdown()
    {
-      const auto result = shutdown();
-      if (result == SUCCESS)
-      {
-         std::scoped_lock lock(mutex);
-         instances.clear();
-      }
+      return End(_ReturnAddress(), nullptr, [] { return shutdown(); });
+   }
+
+   static Result NVSDK_CONV ShutdownDevice(Device* device, uint32_t* remaining)
+   {
+      bool forwarded = false;
+      const Result result = End(_ReturnAddress(), device, [&] {
+         forwarded = true;
+         return shutdown_device(device, remaining);
+      });
+      if (!forwarded && remaining)
+         *remaining = 1; // Luma's
       return result;
    }
 
-   static Result NVSDK_CONV ShutdownDevice(Device* device)
+   // Without a device it's all of them. While Luma uses NGX too, the game's shutdown only ends the game's part: Luma's last user does the rest.
+   static Result End(const void* caller, Device* device, auto&& forward)
    {
-      const auto result = shutdown_device(device);
-      if (result == SUCCESS)
-      {
-         std::scoped_lock lock(mutex);
-         std::erase_if(instances, [&](const auto& item) { return item.second.device == device; });
-      }
+      const bool by_luma = Hooks::Scope::IsActive() || Hooks::Scope::IsIgnoredCaller(caller);
+      std::unique_lock<std::mutex> luma_lock;
+      if (!by_luma)
+         luma_lock = OwnUsers::Lock();
+      const bool kept = !by_luma && OwnUsers::HasAny();
+      if (kept)
+         Log::Info("Compatibility NGX: the game shuts it down, and it goes on for Luma");
+      const Result result = kept ? SUCCESS : forward();
+      if (result != SUCCESS)
+         return result;
+      if (!by_luma)
+         game_session = false;
+      std::scoped_lock lock(mutex);
+      std::erase_if(instances, [device](const auto& item) { return !device || item.second.device == device; });
       return result;
    }
+
+   // Nothing works without parameters from one of these, so a game or plugin that started NGX is known before its first feature
+   static Result RecordSession(Result result)
+   {
+      if (result == SUCCESS && !Hooks::Scope::IsActive())
+         game_session = true;
+      return result;
+   }
+
+   static Result NVSDK_CONV AllocateParameters(Parameters** out) { return RecordSession(allocate_parameters(out)); }
+
+   static Result NVSDK_CONV GetCapabilityParameters(Parameters** out) { return RecordSession(get_capability_parameters(out)); }
+
+   static Result NVSDK_CONV GetParameters(Parameters** out) { return RecordSession(get_parameters(out)); }
 };
 
-using D11 = Adapter<ID3D11DeviceContext, ID3D11Device, ID3D11Resource, D3D11::FindMirrorResource>;
-using D12 = Adapter<ID3D12GraphicsCommandList, ID3D12Device, ID3D12Resource, D3D12::FindMirrorResource>;
+using D11 = Adapter<ID3D11DeviceContext, ID3D11Device, Mirrors<ID3D11Resource, D3D11::FindMirrorResource>, LumaUsers<Effects::SR::NgxUsers::d3d11>>;
+using D12 = Adapter<ID3D12GraphicsCommandList, ID3D12Device, Mirrors<ID3D12Resource, D3D12::FindMirrorResource>, LumaUsers<Effects::SR::NgxUsers::d3d12>>;
 } // namespace
+
+bool HasGameD3D11Session()
+{
+   return D11::game_session;
+}
+
+bool HasGameD3D12Session()
+{
+   return D12::game_session;
+}
 
 void OnModuleLoaded(std::wstring_view name, void* base)
 {
@@ -279,12 +354,18 @@ void OnModuleLoaded(std::wstring_view name, void* base)
    hooks.Add<decltype(&NVSDK_NGX_D3D11_EvaluateFeature)>("NVSDK_NGX_D3D11_EvaluateFeature", &D11::Evaluate, D11::evaluate);
    hooks.Add<decltype(&NVSDK_NGX_D3D11_ReleaseFeature)>("NVSDK_NGX_D3D11_ReleaseFeature", &D11::Release, D11::release);
    hooks.Add<decltype(&NVSDK_NGX_D3D11_Shutdown)>("NVSDK_NGX_D3D11_Shutdown", &D11::Shutdown, D11::shutdown);
-   hooks.Add<decltype(&NVSDK_NGX_D3D11_Shutdown1)>("NVSDK_NGX_D3D11_Shutdown1", &D11::ShutdownDevice, D11::shutdown_device);
+   hooks.Add<decltype(D11::shutdown_device)>("NVSDK_NGX_D3D11_Shutdown1", &D11::ShutdownDevice, D11::shutdown_device);
+   hooks.Add("NVSDK_NGX_D3D11_AllocateParameters", &D11::AllocateParameters, D11::allocate_parameters);
+   hooks.Add("NVSDK_NGX_D3D11_GetCapabilityParameters", &D11::GetCapabilityParameters, D11::get_capability_parameters);
+   hooks.Add("NVSDK_NGX_D3D11_GetParameters", &D11::GetParameters, D11::get_parameters);
    hooks.Add<decltype(&NVSDK_NGX_D3D12_CreateFeature)>("NVSDK_NGX_D3D12_CreateFeature", &D12::Create, D12::create);
    hooks.Add<decltype(&NVSDK_NGX_D3D12_EvaluateFeature)>("NVSDK_NGX_D3D12_EvaluateFeature", &D12::Evaluate, D12::evaluate);
    hooks.Add<decltype(&NVSDK_NGX_D3D12_ReleaseFeature)>("NVSDK_NGX_D3D12_ReleaseFeature", &D12::Release, D12::release);
    hooks.Add<decltype(&NVSDK_NGX_D3D12_Shutdown)>("NVSDK_NGX_D3D12_Shutdown", &D12::Shutdown, D12::shutdown);
-   hooks.Add<decltype(&NVSDK_NGX_D3D12_Shutdown1)>("NVSDK_NGX_D3D12_Shutdown1", &D12::ShutdownDevice, D12::shutdown_device);
+   hooks.Add<decltype(D12::shutdown_device)>("NVSDK_NGX_D3D12_Shutdown1", &D12::ShutdownDevice, D12::shutdown_device);
+   hooks.Add("NVSDK_NGX_D3D12_AllocateParameters", &D12::AllocateParameters, D12::allocate_parameters);
+   hooks.Add("NVSDK_NGX_D3D12_GetCapabilityParameters", &D12::GetCapabilityParameters, D12::get_capability_parameters);
+   hooks.Add("NVSDK_NGX_D3D12_GetParameters", &D12::GetParameters, D12::get_parameters);
    if (const size_t declared = hooks.Declare())
    {
       MarkNgxHooked();

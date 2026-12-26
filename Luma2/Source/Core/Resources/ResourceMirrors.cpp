@@ -1,18 +1,24 @@
 #include "Resources/ResourceMirrors.hpp"
 #include "Resources/ResourceKeys.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 
 #include "Display/Swapchain.hpp"
 #include "Game/GameRegistry.hpp"
+#include "Resources/ResourceScaling.hpp"
 #include "Resources/SamplerMirrors.hpp"
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
 #include "Log/Log.hpp"
 #include "Utils/DXGI/DXGIFormat.hpp"
+#include "Utils/Format.hpp"
+#include "Utils/Strings.hpp"
 
 namespace Luma {
 namespace Resources {
@@ -39,6 +45,19 @@ const std::array SETTINGS = {
       .requires_restart = [](const Settings::Setting& setting) { return in_place.load(std::memory_order_relaxed) > 0 && Settings::ChangedSinceLaunch(setting); },
       .is_visible = [] { return IsSupported() && IsNeeded(); },
    },
+#if DEVELOPMENT
+   Settings::Setting{
+      .key = Resources::Keys::UPGRADE_FORMATS.key,
+      .label = "More Upgraded Formats",
+      .tooltip = "Formats upgraded besides the ones of the game's rules, to see which of its textures clip before writing any: DXGI names without the prefix, "
+                 "with commas (R8G8B8A8_UNORM, R11G11B10_FLOAT). The rules' size filters apply.",
+      .section = Settings::Section::Resources,
+      .visibility = Settings::Visibility::Development,
+      .default_value = std::string(),
+      .requires_restart = Settings::ChangedSinceLaunch,
+      .is_visible = IsSupported,
+   },
+#endif
 };
 
 #if DEVELOPMENT
@@ -67,6 +86,28 @@ void Register()
    });
 }
 
+#if DEVELOPMENT
+void AddDevelopmentFormats()
+{
+   Upgrade::Rules rules = Upgrade::GetRules();
+   const std::string names = Settings::Get(Resources::Keys::UPGRADE_FORMATS);
+   for (const std::string_view name : Utils::Strings::SplitList(names))
+   {
+      uint32_t format = DXGI_FORMAT_B4G4R4A4_UNORM;
+      while (format != DXGI_FORMAT_UNKNOWN && Utils::Format::GetName(format) != name)
+         format--;
+      if (format == DXGI_FORMAT_UNKNOWN)
+      {
+         Log::Warning("Upgrades: {} isn't a format ({})", name, Resources::Keys::UPGRADE_FORMATS.key);
+         continue;
+      }
+      (name.starts_with('D') ? rules.depth_formats : rules.formats).push_back(DXGI_FORMAT(format));
+      Log::Info("Upgrades: {} too, as {} asks", name, Resources::Keys::UPGRADE_FORMATS.key);
+   }
+   Upgrade::SetRules(rules);
+}
+#endif
+
 bool IsNeeded()
 {
    return Upgrade::IsNeeded() || Chains::IsNeeded() || Scaling::IsNeeded() || Display::Swapchain::UpgradesBuffer() ||
@@ -76,6 +117,11 @@ bool IsNeeded()
 bool IsSwapping()
 {
    return Settings::IsEnabled() && upgrades.load(std::memory_order_relaxed);
+}
+
+bool UsesInPlace()
+{
+   return Upgrade::GetRules().method == Upgrade::Method::InPlace;
 }
 
 bool HasAnyMirrors()

@@ -117,8 +117,6 @@ void InstallD3D11(const D3D11::Functions& functions);
 HRESULT CreateInteropDevice(IUnknown* adapter, D3D_FEATURE_LEVEL level, REFIID riid, void** device);
 void InstallD3D12(const D3D12::Functions& functions);
 void SetQueueCreationDevice(ID3D12Device* device);
-void InstallVulkan(const Vulkan::Functions& functions);
-uint32_t GetVulkanDeviceCount();
 void InstallD3D11Device(const D3D11::Functions& functions);
 void InstallD3D11Context(const D3D11::Functions& functions);
 
@@ -141,6 +139,8 @@ void Declare(std::span<const Hook> hooks);
 // Never loads a dll: safe under the loader lock
 void InstallPending();
 void OnModuleLoaded(std::wstring_view name);
+// From the loader's notification, with the dll's size: its hooks are gone with it
+void OnModuleUnloaded(const void* base, size_t size);
 
 // Where a jump at `code` leads, through the relays hookers put before their detour (E9, EB, FF 25, mov rax/jmp rax). Null if it isn't one.
 const void* FollowJump(const void* code);

@@ -6,6 +6,7 @@
 #include <cfloat>
 #include <cmath>
 
+#include "DeviceData/DeviceData.hpp"
 #include "Log/Log.hpp"
 #include "Notifications/NotificationsModule.hpp"
 #include "Utils/Debug.hpp"
@@ -315,6 +316,13 @@ std::optional<UpgradeInfo> GetUpgradeInfo(const TextureInfo& game, const FrameSt
    return info;
 }
 
+FrameState GetFrameState(Device device)
+{
+   const DeviceData* data = Devices::Find(device);
+   const Resolutions resolutions = data ? data->GetResolutions() : Devices::DefaultResolutions();
+   return {.render = resolutions.render, .output = resolutions.output, .display = resolutions.display};
+}
+
 uint32_t GetMipSize(uint32_t size, uint32_t level)
 {
    return std::max(size >> level, 1u);
@@ -338,6 +346,17 @@ DXGI_FORMAT GetBestViewFormat(DXGI_FORMAT view_format, ViewKind kind, [[maybe_un
       // The game's view read the depth or the stencil of a depth stencil texture: the same part of the mirror
       return view_format == DXGI_FORMAT_X24_TYPELESS_G8_UINT || view_format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT ? DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
                                                                                                                    : DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+   // The game's own, in another size
+   case DXGI_FORMAT_R24G8_TYPELESS:
+   case DXGI_FORMAT_D24_UNORM_S8_UINT:
+      if (kind == ViewKind::DepthStencil)
+         return DXGI_FORMAT_D24_UNORM_S8_UINT;
+      return view_format == DXGI_FORMAT_X24_TYPELESS_G8_UINT || view_format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT ? DXGI_FORMAT_X24_TYPELESS_G8_UINT : DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+   case DXGI_FORMAT_R16_TYPELESS:
+      // The encoding below would be R16_UNORM's, which no depth stencil view can have
+      if (kind == ViewKind::DepthStencil)
+         return DXGI_FORMAT_D16_UNORM;
+      [[fallthrough]];
    default:
    {
       // Another family: a typed mirror format replaces the view's; a typeless one takes the view's encoding in the mirror's family

@@ -1,0 +1,39 @@
+"""Luma's frame generation without a GPU (see Run.cmd)"""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VulkanCaptureTest"))
+from Builds import CORE, EXTERNAL, LUMA2, SHADERS, SHARED, Program
+from SourceTest import X64, main
+
+SOURCE = os.path.dirname(os.path.abspath(__file__))
+OPTIONS = ("/Zc:preprocessor", "/external:W0", "/external:I", os.path.join(LUMA2, "External"),
+           "/external:I", os.path.join(LUMA2, "External", "Streamline", "include"), "/external:I", EXTERNAL, "/external:I", os.path.join(EXTERNAL, "FidelityFX", "FG", "Kits", "FidelityFX"),
+           "/I", SHARED, "/I", CORE, "/I", SHADERS, "/FIPch.hpp")
+
+
+def in_source(*files):
+    return [os.path.join(SOURCE, file) for file in files]
+
+
+def in_core(*sources):
+    return [os.path.join(CORE, *source.split("/")) + ".cpp" for source in sources]
+
+
+# Of the database and the allocators, what needs the game's shaders and commands isn't linked: the test never gets there
+FRAMES_SOURCES = in_core("DeviceData/DeviceData", "Effects/FrameGeneration/D3D11/D3D11FrameGeneration", "Effects/FrameGeneration/D3D12/D3D12FrameGeneration", "Effects/FrameGeneration/FrameGeneration",
+                         "Hooks/D3D12/D3D12Lifetime", "Hooks/ObjectLifetime", "Resources/D3D11/D3D11ResourceAllocator",
+                         "Resources/D3D11/D3D11ResourceDatabase", "Resources/D3D12/D3D12ResourceAllocator", "Resources/D3D12/D3D12ResourceDatabase", "Resources/ResourceAllocator", "Resources/ResourceDatabase",
+                         "Utils/DXGI/DXGIFormat")
+FRAMES_OPTIONS = ("/bigobj", "/external:I", os.path.join(LUMA2, "External", "DirectXTex"), "/external:I", os.path.join(LUMA2, "External", "glaze", "include"),
+                  "/external:I", os.path.join(LUMA2, "External", "imgui"), "/external:I", os.path.join(EXTERNAL, "WDK", "includes"), "/external:I", os.path.join(EXTERNAL, "safetyhook", "include"),
+                  "/external:I", os.path.join(EXTERNAL, "zydis", "include"), "/external:I", os.path.join(EXTERNAL, "zydis", "dependencies", "zycore", "include"),
+                  "/external:I", os.path.join(EXTERNAL, "XeSS", "inc"), "/external:anglebrackets", "/DDEVELOPMENT=0", "/DTEST=0")
+SWAPCHAIN_SOURCES = (*in_source("SwapchainTest.cpp"), *in_core("Effects/FrameGeneration/FrameGeneration", "Effects/SMAA/Smaa"))
+PROGRAMS = [Program("SwapchainTest.exe", SWAPCHAIN_SOURCES, (*OPTIONS, "/DLUMA_USE_XESS_FG=1", "/DLUMA_USE_FSR_FG=1")),
+            Program("FramesTest.exe", (*in_source("FramesTest.cpp"), *FRAMES_SOURCES), (*OPTIONS, *FRAMES_OPTIONS),
+                    ("d3d11.lib", "d3d12.lib", "dxgi.lib", "dxguid.lib", "user32.lib", "/FORCE:UNRESOLVED", "/IGNORE:4006,4088"))]
+HELPER_END = tuple(in_source("HelperEndTest.cpp"))
+PROGRAMS += [Program("HelperEndTest.exe", HELPER_END, OPTIONS), Program("Luma-Upscaler.exe", HELPER_END, (*OPTIONS, "/DTEST_HELPER")),
+             Program("HelperEndLuma.dll", (*HELPER_END, *in_core("Effects/FrameGeneration/FGBridgeProcess", "System/UpscalerProcess")), (*OPTIONS, "/LD", "/DTEST_LUMA", "/DLUMA_USE_FG_BRIDGE=1"))]
+main("LumaFrameGenerationTest", PROGRAMS, [("the settings", "SwapchainTest.exe"), ("the presented frame", "FramesTest.exe"), ("the 64 bit helper's end", "HelperEndTest.exe")], X64)

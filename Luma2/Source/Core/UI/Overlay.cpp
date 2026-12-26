@@ -8,6 +8,7 @@
 #include <iterator>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -269,6 +270,9 @@ void BuildFrame(Extent extent, Api api, DeviceData* device_data)
       DrawWindow(api, device_data);
    Widgets::DrawToasts();
    ImGui::Render();
+   // The frame has followed what its windows asked for: what they ask for from now on is for the next one, see RenderPlatformWindows
+   for (ImGuiViewport* const viewport : ImGui::GetPlatformIO().Viewports)
+      viewport->PlatformRequestMove = viewport->PlatformRequestResize = viewport->PlatformRequestClose = false;
 }
 
 void RenderPlatformWindows()
@@ -278,7 +282,25 @@ void RenderPlatformWindows()
    if (!(ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable))
       return;
    const HWND previous_hwnd = last_detached_hwnd;
+
+   // Their messages come while the game presents too, after the frame was built. ImGui drops these requests here: a size that Windows changed
+   // or a click on the close button would be lost.
+   struct Requests
+   {
+      ImGuiViewport* viewport;
+      bool move, resize, close;
+   };
+
+   std::vector<Requests> requests;
+   for (ImGuiViewport* const viewport : ImGui::GetPlatformIO().Viewports)
+      requests.push_back({viewport, viewport->PlatformRequestMove, viewport->PlatformRequestResize, viewport->PlatformRequestClose});
    ImGui::UpdatePlatformWindows();
+   for (const Requests& request : requests)
+   {
+      request.viewport->PlatformRequestMove = request.move;
+      request.viewport->PlatformRequestResize = request.resize;
+      request.viewport->PlatformRequestClose = request.close;
+   }
    ImGui::RenderPlatformWindowsDefault();
    const HWND current_hwnd = SyncDetachedWindowHandle();
    if (current_hwnd != previous_hwnd)
@@ -363,6 +385,15 @@ bool IsOpen()
 bool IsDetached()
 {
    return detached_active.load(std::memory_order_relaxed);
+}
+
+bool WantsDetached()
+{
+#if DEVELOPMENT
+   return Settings::Get(UI::Keys::OVERLAY_DETACHED);
+#else
+   return false;
+#endif
 }
 
 void SetOpen(bool value)

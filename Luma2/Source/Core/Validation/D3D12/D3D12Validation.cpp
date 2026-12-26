@@ -32,23 +32,6 @@ constexpr uint8_t MAX_LIVE_ERRORS_PER_ID = 3;
 constexpr size_t TRACKED_IDS = 4096;
 std::array<std::atomic<uint8_t>, TRACKED_IDS> live_per_id = {};
 
-// "module+offset" of each frame above the debug layer's callback, the culprit's call among them
-std::string DescribeStack()
-{
-   void* frames[40] = {};
-   const USHORT count = CaptureStackBackTrace(2, USHORT(std::size(frames)), frames, nullptr);
-   std::string text;
-   for (USHORT i = 0; i < count; i++)
-   {
-      HMODULE module = nullptr;
-      GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(frames[i]),
-         &module);
-      const std::string name = module ? System::Modules::GetPath(module).filename().string() : std::string("?");
-      text += std::format("{}{}+0x{:X}", i ? " <- " : "", name, uintptr_t(frames[i]) - uintptr_t(module));
-   }
-   return text;
-}
-
 // Errors as they happen, on the thread that made the call: the queue's own read only comes at the next present, without who called
 void CALLBACK OnMessage(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY severity, D3D12_MESSAGE_ID id, LPCSTR description, void*)
 {

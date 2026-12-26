@@ -409,19 +409,15 @@ bool RefreshDisplay(IDXGISwapChain* swapchain, State& state, bool force)
 {
    // Asked again only when something changed: the queries take long enough to hitch a frame
    const HMONITOR monitor = MonitorFromWindow(state.window, MONITOR_DEFAULTTONEAREST);
-   const bool changed = System::Display::HasChanged();
+   const bool changed = System::Display::HasChanged(state.display);
    if (!force && !changed && monitor == state.display.monitor)
       return false;
    ComPtr<IDXGIOutput> output;
    swapchain->GetContainingOutput(&output);
    const System::Display::Info display = System::Display::Query(state.window, output.Get());
-   const bool display_changed = display.hdr_enabled != state.display.hdr_enabled || display.monitor != state.display.monitor ||
-      display.peak_nits != state.display.peak_nits || display.sdr_white_nits != state.display.sdr_white_nits;
+   const bool display_changed = HasDisplayChanged(state.display, display);
    if (display_changed || force)
-   {
-      Log::Info("Swapchain: display {} HDR {}{}, peak {:.0f} nits, SDR white {:.0f} nits", static_cast<void*>(display.monitor),
-         display.hdr_enabled ? "on" : "off", display.hdr_supported ? "" : " (unsupported)", display.peak_nits, display.sdr_white_nits);
-   }
+      LogDisplay(display);
    state.display = display;
    return display_changed;
 }
@@ -1107,10 +1103,8 @@ void Compose(IDXGISwapChain* swapchain)
                   state->composed = D3D11::Compose(swapchain, device, texture.Get(), state->d3d11, *pass);
                if (hudless && Display::D3D11::D3D12SwapchainProxy::GetFrameGenerationSwapchain(swapchain))
                {
-                  ID3D11Texture2D* composed = state->composed
-                     ? D3D11::ComposeHudless(swapchain, device, state->game.width, state->game.height, state->d3d11,
-                          Display::Composition::MakeHudlessPass(*pass))
-                     : nullptr;
+                  ID3D11Texture2D* composed =
+                     state->composed ? D3D11::ComposeHudless(swapchain, device, state->game.width, state->game.height, state->d3d11, *pass) : nullptr;
                   ComPtr<ID3D11DeviceContext> context;
                   device->GetImmediateContext(&context);
                   Effects::FG::SetComposedHudless(context.Get(), composed);
@@ -1122,10 +1116,8 @@ void Compose(IDXGISwapChain* swapchain)
                   state->composed = D3D12::Compose(swapchain, *state->d3d12, resource.Get(), *pass);
                if (hudless)
                {
-                  ID3D12Resource* composed = state->composed
-                     ? D3D12::ComposeHudless(swapchain, *state->d3d12, state->game.width, state->game.height,
-                          Display::Composition::MakeHudlessPass(*pass))
-                     : nullptr;
+                  ID3D12Resource* composed =
+                     state->composed ? D3D12::ComposeHudless(swapchain, *state->d3d12, state->game.width, state->game.height, *pass) : nullptr;
                   ComPtr<ID3D12Device> device;
                   if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))))
                      Effects::FG::SetComposedHudless(device.Get(), composed);

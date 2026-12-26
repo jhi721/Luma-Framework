@@ -13,11 +13,16 @@
 #include <unordered_map>
 #include <vector>
 
+#include "Common/ShaderStage.hpp"
 #include "Shaders/ShadersModule.hpp"
 
 namespace Luma {
 namespace Shaders {
 struct Store;
+
+namespace Database {
+struct Shader;
+} // namespace Database
 
 namespace Variants {
 enum class Source : uint8_t
@@ -106,6 +111,12 @@ uint64_t GetGeneration(const Store& store);
 uint64_t GetAnyGeneration();
 // Any thread, after a Database::Shader's forced_variant changed: every device builds the pipelines of the new choice
 void MarkChoiceChanged();
+#if DEVELOPMENT
+// Whether the trace can make a stage's draws purple: D3D12 would need a pipeline whose root signature and container fit Luma's shader
+bool CanDrawPurple(const Store* store, ShaderStage stage);
+// Any thread
+void SetDrawPurple(Database::Shader& shader, bool purple);
+#endif
 
 // The load and unload toggles: unloaded, binds keep the game's shaders and the variants stay for the next load. Any thread
 // reads it.

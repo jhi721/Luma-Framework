@@ -138,7 +138,7 @@ struct ShaderStates
    std::atomic<uint64_t> generation = 0;
 };
 
-// Presenting thread: a build's shaders, by entry. Equal bytes keep the compiled shader they had, so no object is recreated.
+// Any thread: a build's shaders, by entry. Equal bytes keep the compiled shader they had, so no object is recreated.
 void PublishShaders(Shaders::Store& store, std::vector<std::pair<uint32_t, ShaderState>> shaders);
 // Any thread.
 ShaderState GetShader(const Shaders::Store& store, uint32_t index);

@@ -227,6 +227,20 @@ void MarkChoiceChanged()
    any_generation.fetch_add(1, std::memory_order_release);
 }
 
+#if DEVELOPMENT
+bool CanDrawPurple(const Store* store, ShaderStage stage)
+{
+   return store && store->api == Api::D3D11 && (stage == ShaderStage::Pixel || stage == ShaderStage::Compute);
+}
+
+void SetDrawPurple(Database::Shader& shader, bool purple)
+{
+   if (shader.draw_purple.exchange(purple) == purple)
+      return;
+   MarkChoiceChanged();
+}
+#endif
+
 uint64_t GetGeneration(const Store& store)
 {
    return store.variants.generation.load(std::memory_order_acquire);

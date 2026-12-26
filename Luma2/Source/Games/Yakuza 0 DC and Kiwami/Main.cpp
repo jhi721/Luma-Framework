@@ -45,8 +45,6 @@ struct Luma::Game::GameDeviceData
    std::atomic<bool> fg_active = false;
    std::atomic<bool> hdr_tonemap = false; // The color correct takes its HDR branch
    std::atomic<Effects::SR::Type> sr_type = Effects::SR::Type::None;
-   // It failed to draw. SMAA takes over until another upscaler, or it again, is picked.
-   std::atomic<Effects::SR::Type> sr_failed = Effects::SR::Type::None;
 
    // The game's surfaces
    Passes::LatchedSurface scene_depth;
@@ -481,8 +479,6 @@ void DrawUpscaler(const Call& call, GameDeviceData& game, uint64_t frame, const 
          Hooks::Scope::Guard scope;
          Draw::D3D12::Restore(list);
       }
-      if (!drawn)
-         game.sr_failed.store(type, std::memory_order_relaxed);
       if (reactive)
       {
 #if DEVELOPMENT
@@ -1158,10 +1154,8 @@ void OnPresent(DeviceData& data, IDXGISwapChain*)
    GameDeviceData& game = *data.game;
    const uint64_t frame = game.frame.load(std::memory_order_relaxed);
    const SR::Type provider = SR::GetActiveType(*device);
-   if (provider != game.sr_failed.load(std::memory_order_relaxed))
-      game.sr_failed.store(SR::Type::None, std::memory_order_relaxed);
    const bool can_fill = Settings::IsEnabled() && OldEngine::HasProjectionHook();
-   const bool dlaa_active = can_fill && SR::IsActive() && provider != SR::Type::None && game.sr_failed.load(std::memory_order_relaxed) == SR::Type::None;
+   const bool dlaa_active = can_fill && SR::IsActive() && provider != SR::Type::None;
    // T2x needs the motion vectors and the jitter too
    const bool t2x_active = can_fill && !dlaa_active && SmaaEnable && SmaaT2x;
    const bool fg_active = can_fill && FG::ShouldGenerate();
@@ -1649,7 +1643,7 @@ void DrawInfo(DeviceData& data)
    const auto drew = [frame](const std::atomic<uint64_t>& stamp) { return Frames::IsThisOrLast(stamp.load(std::memory_order_relaxed), frame) ? "drawn" : "not drawn"; };
    const OldEngine::CameraFrame camera = OldEngine::GetCameraFrame();
    UI::Widgets::Property("Game build", OldEngine::IsKnownBuild() ? (OldEngine::HasProjectionHook() ? "Known, camera hooked" : "Known, camera hook failed") : "Unknown: no motion vectors, XeGTAO nor Hide Gameplay UI");
-   UI::Widgets::Property("Upscaler", std::format("{}, {}{}", game.dlaa_active.load(std::memory_order_relaxed) ? "on" : "off", drew(game.dlaa_drawn_frame), game.sr_failed.load(std::memory_order_relaxed) != SR::Type::None ? ", FAILED" : ""));
+   UI::Widgets::Property("Upscaler", std::format("{}, {}", game.dlaa_active.load(std::memory_order_relaxed) ? "on" : "off", drew(game.dlaa_drawn_frame)));
    UI::Widgets::Property("Motion vectors", drew(game.motion_vectors_frame));
    UI::Widgets::Property("Jitter", std::format("{:.3f} {:.3f} px", camera.jitter_pixels.x, camera.jitter_pixels.y));
    UI::Widgets::Property("SMAA", std::format("{}, T2x {}", drew(game.smaa_frame), drew(game.t2x_drawn_frame)));

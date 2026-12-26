@@ -633,8 +633,8 @@ bool PreOMSetRenderTargets(ID3D11DeviceContext* context, UINT count, ID3D11Rende
    if (Resources::Mirrors::IsNeeded() && Resources::Mirrors::IsSwapping())
    {
       if (views)
-         Resources::Mirrors::D3D11::SwapViews(views, count);
-      Resources::Mirrors::D3D11::SwapView(depth_stencil);
+         Resources::Mirrors::D3D11::SwapViews(context, views, count);
+      Resources::Mirrors::D3D11::SwapView(context, depth_stencil, {views, views ? count : 0});
    }
    return Game::Registry::Call(GameEvents().on_bind_render_targets, context, count, views, depth_stencil);
 }
@@ -659,8 +659,8 @@ bool PreOMSetRenderTargetsAndUnorderedAccessViews(ID3D11DeviceContext* context, 
       if (count != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
       {
          if (views)
-            Resources::Mirrors::D3D11::SwapViews(views, count);
-         Resources::Mirrors::D3D11::SwapView(depth_stencil);
+            Resources::Mirrors::D3D11::SwapViews(context, views, count);
+         Resources::Mirrors::D3D11::SwapView(context, depth_stencil, {views, views ? count : 0});
       }
       if (uavs && uav_count != D3D11_KEEP_UNORDERED_ACCESS_VIEWS)
          Resources::Mirrors::D3D11::SwapViews(context, ShaderStage::Pixel, uav_start, uavs, uav_count);
@@ -802,7 +802,7 @@ bool PreUpdateSubresource(ID3D11DeviceContext* context, ID3D11Resource* resource
          .depth_pitch = depth_pitch,
       };
       if (box)
-         access.destination_box = std::array<uint32_t, 6>{box->left, box->top, box->front, box->right, box->bottom, box->back};
+         access.destination_box = std::array<uint64_t, 6>{box->left, box->top, box->front, box->right, box->bottom, box->back};
       Trace::Capture::D3D11::AddWrite(context, "UpdateSubresource", resource, access, Trace::Capture::EventType::CpuWrite);
    }
 #endif
@@ -1051,6 +1051,7 @@ void PostFinishCommandList(ID3D11DeviceContext* context, BOOL restore, ID3D11Com
       ForgetContextState(context);
    if (Shaders::IsNeeded())
       Resources::Database::D3D11::ForgetUploads(context);
+   Resources::Database::D3D11::FinishListTags(context, command_list);
 #if DEVELOPMENT
    if (Trace::Track::IsActive())
       Trace::Capture::D3D11::FinishCommandList(context, command_list);
@@ -1079,6 +1080,7 @@ bool PreExecuteCommandList(ID3D11DeviceContext* context, ID3D11CommandList* comm
       ForgetContextState(context);
    if (Shaders::IsNeeded())
       Resources::Database::D3D11::ForgetUploads(context);
+   Resources::Database::D3D11::ExecuteListTags(context, command_list);
    return false;
 }
 

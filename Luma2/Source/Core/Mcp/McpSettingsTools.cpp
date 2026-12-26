@@ -162,7 +162,6 @@ std::string GetSettings(const Request& request)
          reply.compile_defines[std::move(define.name)] = std::move(define.value);
       reply.compile_defines["_D3D11"] = store->api == Api::D3D11 ? "1" : "0";
       reply.compile_defines["_D3D12"] = store->api == Api::D3D12 ? "1" : "0";
-      reply.compile_defines["_VULKAN"] = store->api == Api::Vulkan ? "1" : "0";
    }
    return Utils::Json::Write(reply);
 }

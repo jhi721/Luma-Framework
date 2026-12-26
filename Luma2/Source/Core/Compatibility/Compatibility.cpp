@@ -101,6 +101,21 @@ bool HasNativeFg()
    return native_fg_active.load(std::memory_order_relaxed);
 }
 
+bool HasGameStreamline()
+{
+   return Streamline::HasGameSession();
+}
+
+bool HasGameD3D11Ngx()
+{
+   return Ngx::HasGameD3D11Session() || HasGameStreamline();
+}
+
+bool HasGameD3D12Ngx()
+{
+   return Ngx::HasGameD3D12Session() || HasGameStreamline();
+}
+
 void RecordNativeFgActive(std::string_view provider)
 {
    const bool first = !native_fg_active.exchange(true, std::memory_order_acq_rel);

@@ -26,6 +26,9 @@
 namespace Luma {
 namespace Trace {
 namespace Capture {
+// What stands for all that ReShade does between Luma's present work and its overlay
+constexpr std::string_view PRESENT_WORK_NAME = "ReShade and add-on work at the last present (effects, overlay, present handlers)";
+
 enum class EventType : uint8_t
 {
    Draw,
@@ -65,7 +68,7 @@ struct CpuAccess
    std::string api_function; // "Map" or "UpdateSubresource"
    std::string map_type; // "Read", "Write", "ReadWrite", "WriteDiscard", "WriteNoOverwrite" (empty for UpdateSubresource)
    uint32_t subresource = 0;
-   std::optional<std::array<uint32_t, 6>> destination_box; // UpdateSubresource box (left, top, front, right, bottom, back)
+   std::optional<std::array<uint64_t, 6>> destination_box; // UpdateSubresource box (left, top, front, right, bottom, back)
    uint32_t row_pitch = 0;
    uint32_t depth_pitch = 0;
 };
@@ -102,6 +105,7 @@ struct Resource
    std::optional<MirrorInfo> mirror_info;
    // Upgraded in place (Upgrade::Method::InPlace): `format` is the upgraded one, this the DXGI_FORMAT the game asked for
    std::optional<uint32_t> in_place_from;
+   std::optional<Resources::Chains::Origin> in_place_origin; // Unless it is a rule
    // And resized: the width, height, depth or array size and mips the game asked for (`size` is the texture's)
    std::optional<std::array<uint32_t, 4>> in_place_game_size;
 };
@@ -347,6 +351,9 @@ uint32_t GetInstance(const Frame& frame, size_t index, ShaderStage stage, uint32
 // The instance of a game draw/dispatch pass at `index` using API-agnostic pipeline/shader identity and optional object/thread filtering
 uint32_t GetPassInstance(const Frame& frame, size_t index, ShaderStage stage, uint64_t pipeline_hash, uint32_t shader_hash, uintptr_t native_object,
    bool match_native_object, uint32_t thread_id = 0);
+
+// How many runs of the Luma pass `name` (of the thread, 0 for any) came before `index` in the frame
+uint32_t GetNamedPassInstance(const Frame& frame, size_t index, std::string_view name, uint32_t thread_id = 0);
 
 bool Matches(const Event& event, const Filter& filter);
 bool HasUpgradedResource(const Event& event);

@@ -110,7 +110,8 @@ enum class Mode : uint8_t
    Sync,
 };
 
-// Init only. Identities are copied and match [Recipes]: "SM5/PS/example.recipe.yml" for a game, "Global/..." for Core.
+// Init only. Identities are copied and match [Recipes]: "SM5/PS/example.recipe.yml" for a game, "Global/..." for Core. Without the model
+// ("PS/example.recipe.yml", "Global/PS/...") they mean the files of that name of every model.
 // Global recipes require explicit opt-in, independent of their default and mode. Saved settings override the default.
 void UseGlobalRecipe(std::string_view identity);
 void SetRecipeDefaultEnabled(std::string_view identity, bool enabled);

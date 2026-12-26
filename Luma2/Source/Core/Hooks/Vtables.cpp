@@ -33,7 +33,7 @@ std::array<Entry, size_t(Interface::Count)> entries;
 struct ApiModule
 {
    std::wstring_view name;
-   // A proxy takes these names in the game's folder (ReShade, DXVK, dgVoodoo, Luma): only the system's copy is the API
+   // A proxy takes these names in the game's folder (ReShade, dgVoodoo, Luma): only the system's copy is the API
    bool system_only;
 };
 

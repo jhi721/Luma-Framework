@@ -98,7 +98,7 @@ bool DrawDebugTexture(float3 pos, inout float4 outColor, float gamePaperWhite, f
 	
 		float3 debugPos = float3(pos.xy, 0.5);
 		int sliceWidth = debugWidth + 0.5;
-		debugPos.z = (uint(debugPos.x) / sliceWidth) + 0.5; // Basically: "depthOrArrayIndex"
+		debugPos.z = debugDepthOrArraySize != 1 ? ((uint(debugPos.x) / sliceWidth) + 0.5) : 0.0; // Basically: "depthOrArrayIndex"
 
 		float targetWidth;
 		float targetHeight;
@@ -141,7 +141,7 @@ bool DrawDebugTexture(float3 pos, inout float4 outColor, float gamePaperWhite, f
 
 		// TODO: should we also apply the "resolutionScale" around the center?
 		int3 debugPosInt;
-		debugPosInt.xy = round((debugPos.xy - 0.5) * resolutionScale) + 0.5;
+		debugPosInt.xy = floor(debugPos.xy * resolutionScale); // The texel the pixel's center is in
 		debugPosInt.z = debugPos.z * resolutionScale.x;
 
 		debugPos.xy *= resolutionScale;

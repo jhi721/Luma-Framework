@@ -27,6 +27,7 @@ namespace Decompiler {
 namespace {
 std::mutex mutex;
 std::unordered_map<std::string, Result> results;
+std::mutex tool_mutex; // One tool at a time: two of a shader would share their files
 
 std::string MakeKey(uint32_t hash, std::string_view tag)
 {
@@ -38,7 +39,7 @@ std::filesystem::path GetCachePath(std::string_view key)
    return System::Paths::GetShaderCache() / L"Decomp" / std::format("{}.hlsl", key);
 }
 
-std::filesystem::path FindDecompilerTool(std::wstring_view exe_name)
+std::filesystem::path FindDecompilerTool(std::string_view exe_name)
 {
    std::vector<std::filesystem::path> candidates = {
       System::Paths::GetRoot() / L"Decompilers" / exe_name,
@@ -102,17 +103,27 @@ bool RunProcessCapture(const std::wstring& command_line, const std::filesystem::
 
 Result DecompileSync(const std::string& key, const Bytecode& bytecode)
 {
+   std::scoped_lock tool_lock(tool_mutex);
    const std::filesystem::path cache_path = GetCachePath(key);
    if (const std::optional<std::string> cached = ReadTextFile(cache_path); cached && !cached->empty())
       return {.state = State::Ready, .cached = true, .tool = "cache", .hlsl = *cached};
 
+   std::error_code error;
+   const auto keep = [&](std::string_view text) {
+      std::filesystem::create_directories(cache_path.parent_path(), error);
+      if (std::ofstream cache_out(cache_path, std::ios::binary | std::ios::trunc); cache_out)
+         cache_out.write(text.data(), std::streamsize(text.size()));
+   };
+   // Where it was kept before: GetFile's callers look for it in the new place
    if (const auto cached = ReadTextFile(System::Paths::GetCache() / L"Decomp" / cache_path.filename()); cached && !cached->empty())
+   {
+      keep(*cached);
       return {.state = State::Ready, .cached = true, .tool = "cache", .hlsl = *cached};
+   }
 
    const bool is_dxil = Container::HasChunk(bytecode, "DXIL");
-   const std::wstring_view exe_name = is_dxil ? L"decomp.exe" : L"cmd_Decompiler.exe";
    const std::string tool_name = is_dxil ? "decomp.exe" : "cmd_Decompiler.exe";
-   const std::filesystem::path tool_path = FindDecompilerTool(exe_name);
+   const std::filesystem::path tool_path = FindDecompilerTool(tool_name);
    if (tool_path.empty())
    {
       return {
@@ -123,7 +134,6 @@ Result DecompileSync(const std::string& key, const Bytecode& bytecode)
       };
    }
 
-   std::error_code error;
    const std::filesystem::path work_dir = System::Paths::GetShaderCache() / L"Decomp" / L"Temp";
    std::filesystem::create_directories(work_dir, error);
    const std::filesystem::path cso_path = work_dir / std::format("{}.bin", key);
@@ -181,10 +191,7 @@ Result DecompileSync(const std::string& key, const Bytecode& bytecode)
       };
    }
 
-   std::filesystem::create_directories(cache_path.parent_path(), error);
-   if (std::ofstream cache_out(cache_path, std::ios::binary | std::ios::trunc); cache_out)
-      cache_out.write(hlsl.data(), std::streamsize(hlsl.size()));
-
+   keep(hlsl);
    return {.state = State::Ready, .cached = false, .tool = tool_name, .hlsl = std::move(hlsl)};
 }
 } // namespace
@@ -231,6 +238,24 @@ void Request(uint32_t hash, std::string_view tag, Bytecode bytecode)
          return System::Jobs::Outcome{};
       },
       System::Jobs::Priority::Low);
+}
+
+Result Decompile(uint32_t hash, std::string_view tag, const Bytecode& bytecode)
+{
+   if (Result known = GetResult(hash, tag); known.state == State::Ready)
+      return known;
+   const std::string key = MakeKey(hash, tag);
+   Result result = DecompileSync(key, bytecode);
+   std::scoped_lock lock(mutex);
+   Result& kept = results[key];
+   if (kept.state != State::Running) // Its job sets it
+      kept = result;
+   return result;
+}
+
+std::filesystem::path GetFile(uint32_t hash, std::string_view tag)
+{
+   return GetCachePath(MakeKey(hash, tag));
 }
 
 std::filesystem::path FindSourceFile(std::string_view file)

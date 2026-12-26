@@ -78,6 +78,8 @@ enum class ViewKind : uint8_t
 
 const Rules& GetRules();
 bool IsNeeded();
+// The device's resolutions now
+FrameState GetFrameState(Device device);
 // None: the rules leave the texture as the game asked
 std::optional<UpgradeInfo> GetUpgradeInfo(const TextureInfo& game, const FrameState& state, const UpgradeOptions& options = {});
 uint32_t GetMipSize(uint32_t size, uint32_t level);

@@ -2,8 +2,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 #include <Windows.h>
+
+#include "Hooks/InputHooks.hpp"
 
 namespace Luma {
 namespace Hooks {
@@ -36,6 +39,67 @@ template <typename Function>
 Function GetOriginal(Function detour)
 {
    return reinterpret_cast<Function>(GetOriginalMethod(reinterpret_cast<const void*>(detour)));
+}
+
+// How a device shares its input with Windows and the other programs. A mouse a game has in exclusive mode (DOOM 2016 in play) moves no
+// cursor and sends no mouse messages: the overlay gets them by making it non exclusive while it's open.
+struct CooperativeLevel
+{
+   HWND window = nullptr;
+   DWORD flags = 0;
+};
+
+// The game's level for a device, and what to give DirectInput instead of it now
+CooperativeLevel SetGameLevel(const void* device, CooperativeLevel level, bool overlay_has_input, uint32_t version);
+// The level to change a mouse to since the overlay opened or closed, once per change
+std::optional<CooperativeLevel> TakeLevelChange(const void* device, bool overlay_has_input);
+
+// The game had the device acquired before Luma changed its level. Acquire fails while its window isn't in the foreground.
+void SetPendingAcquire(const void* device, bool pending);
+// Whether to try it now: not at each read, a game can poll a device thousands of times per second
+bool TakeAcquireTry(const void* device);
+
+// In every version of the interface
+constexpr size_t UNACQUIRE_INDEX = 8;
+constexpr size_t SET_COOPERATIVE_LEVEL_INDEX = 13;
+
+// `VERSION`: DirectInput's. It also keeps the linker from folding two versions' detours into one, which is only hooked once.
+template <typename Device, uint32_t VERSION>
+HRESULT STDMETHODCALLTYPE SetCooperativeLevel(Device* device, HWND window, DWORD flags)
+{
+   const auto original = GetOriginal(&SetCooperativeLevel<Device, VERSION>);
+   if (!original)
+      return E_FAIL;
+   const CooperativeLevel level = SetGameLevel(device, {window, flags}, IsBlocking(), VERSION);
+   return original(device, level.window, level.flags);
+}
+
+// A device the game let go itself isn't acquired for it
+template <typename Device, uint32_t VERSION>
+HRESULT STDMETHODCALLTYPE Unacquire(Device* device)
+{
+   const auto original = GetOriginal(&Unacquire<Device, VERSION>);
+   if (!original)
+      return MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, VERSION); // Without a use of VERSION the linker folds the versions, see above
+   SetPendingAcquire(device, false);
+   return original(device);
+}
+
+// Called where the game reads the device, on the thread it uses it from
+template <uint32_t VERSION, typename Device>
+void UpdateLevel(Device* device)
+{
+   const std::optional<CooperativeLevel> level = TakeLevelChange(device, IsBlocking());
+   if (const auto original = level ? GetOriginal(&SetCooperativeLevel<Device, VERSION>) : nullptr)
+   {
+      // The level can't change while the device is acquired. DI_OK: it was.
+      const auto unacquire = GetOriginal(&Unacquire<Device, VERSION>);
+      if ((unacquire ? unacquire(device) : device->Unacquire()) == S_OK)
+         SetPendingAcquire(device, true);
+      original(device, level->window, level->flags); // Only fails without the game's window
+   }
+   if (TakeAcquireTry(device) && SUCCEEDED(device->Acquire()))
+      SetPendingAcquire(device, false);
 }
 } // namespace DInput
 } // namespace Input

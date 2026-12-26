@@ -37,6 +37,13 @@ void OnModuleLoaded(std::wstring_view name, void* base);
 // Streamline twice or wraps a swapchain twice
 bool HasNativeFg();
 
+// The game, or a plugin of its, started Streamline and didn't shut it down. Luma never calls slInit then.
+bool HasGameStreamline();
+// The same for NGX, which is one for the process in each API: Luma's shutdown would end the game's too. Only for a game that loaded NGX before Luma did, or
+// its Streamline.
+bool HasGameD3D11Ngx();
+bool HasGameD3D12Ngx();
+
 Status GetStatus();
 } // namespace Compatibility
 } // namespace Luma

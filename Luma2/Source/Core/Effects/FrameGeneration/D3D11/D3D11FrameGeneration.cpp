@@ -179,7 +179,7 @@ void UpdateAtPresent(ID3D11Device* device, ID3D11DeviceContext* context, bool at
       {
          // Written this frame: an untagged texture of Luma's is an older frame's
          const auto get = [device](uint64_t key) {
-            const Resources::Database::D3D11::EntryResource found = Resources::Database::FindResource(device, key);
+            const Resources::Database::D3D11::EntryResource found = Resources::Database::D3D11::FindSubmitted(device, key);
             return found.tagged ? found.resource : nullptr;
          };
          const auto depth = get(Resources::Database::Scene::DEPTH);
@@ -196,16 +196,13 @@ void UpdateAtPresent(ID3D11Device* device, ID3D11DeviceContext* context, bool at
    }
    if (const DeviceData* data = Devices::Find(device))
    {
-      const FrameInfo frame = data->GetFrameInfo();
+      const FrameInfo frame = data->GetPresentedFrameInfo();
       state->constants = BuildFrameConstants(frame.resolutions, frame.camera, frame.timing, GetMotionConventions());
    }
    // Without the D3D12 swapchain (frame generation off, or not moved to it yet) no Present of its runs: the status comes from here
    if (!attached)
    {
-      RuntimeInfo info = GetBaseRuntimeInfo();
-      info.has_depth = state->captured_depth;
-      info.has_motion_vectors = state->captured_mvs;
-      PublishRuntimeInfo(info);
+      PublishWithoutProvider(state->captured_depth, state->captured_mvs);
       state->captured_depth = false;
       state->captured_mvs = false;
       state->captured_hudless = false;

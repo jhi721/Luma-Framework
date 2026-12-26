@@ -104,6 +104,10 @@ ID3D12PipelineState* GetPipeline(State& state)
       else
          DB::D3D12::NamePipeline(state.pipeline.Get(), hash);
    }
+   if (!state.pipeline)
+   {
+      state.refusal = {"the device refused its pipeline (see Luma.log)"};
+   }
    return state.pipeline.Get();
 }
 
@@ -168,8 +172,7 @@ bool UpdateSettings(State& state, ID3D12GraphicsCommandList* command_list, const
       return false;
    if (!Supports(settings))
    {
-      if (!std::exchange(state.logged_unsupported_settings, true))
-         Log::Warning("SR: Luma TAA doesn't support a render resolution above the output's: the game's own anti-aliasing runs instead");
+      state.refusal = {"the render resolution is above the output's"};
       return false;
    }
    if (state.resources.history[0] && SharesResources(state.settings, settings))
@@ -183,6 +186,7 @@ bool UpdateSettings(State& state, ID3D12GraphicsCommandList* command_list, const
    if (!CreateResources(state.device.Get(), settings, state.resources))
    {
       ReleaseResources(state);
+      state.refusal = {"the device has no memory for its textures", true};
       return false;
    }
    state.settings = settings;
@@ -192,13 +196,18 @@ bool UpdateSettings(State& state, ID3D12GraphicsCommandList* command_list, const
 bool Evaluate(State& state, ID3D12GraphicsCommandList* command_list, const DrawInputs<ID3D12Resource>& inputs, const DrawParams& params)
 {
    const SettingsData& settings = state.settings;
-   if (!command_list || !state.resources.history[0] || !HasRequiredInputs(inputs) || !Supports(settings, params))
+   if (!command_list || !state.resources.history[0] || !HasRequiredInputs(inputs))
       return false;
+   if (!Supports(settings, params))
+   {
+      state.refusal = {"the draw's render resolution isn't one that the game announced", true}; // It may announce it a frame later
+      return false;
+   }
    Hooks::Scope::Guard scope;
    ID3D12PipelineState* const pipeline = GetPipeline(state);
    if (!pipeline)
    {
-      // Still compiling: the game's own draw runs meanwhile
+      // Still compiling, unless the device refused it: the game's own draw runs meanwhile
       state.history.valid = false;
       return false;
    }
@@ -218,7 +227,10 @@ bool Evaluate(State& state, ID3D12GraphicsCommandList* command_list, const DrawI
    const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SRV_COUNT + UAV_COUNT, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
    ComPtr<ID3D12DescriptorHeap> heap;
    if (FAILED(state.device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&heap))))
+   {
+      state.refusal = {"the device made no descriptor heap", true};
       return false;
+   }
    IUnknown* const objects[] = {heap.Get(), state.root_signature.Get(), pipeline, srvs[3], srvs[4], srvs[5], srvs[6], history, lock, output_sample, resurrection};
    for (IUnknown* const object : objects)
       if (object && !Retain(command_list, object))

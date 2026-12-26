@@ -86,19 +86,12 @@ std::string MakeCompiledCacheKey(Api build_api, std::string_view file, std::stri
    return key;
 }
 
-std::vector<FileStamp> SnapshotDependencies(std::span<const std::filesystem::path> paths)
+std::vector<FileStamp> GetStamps(std::span<const Compiler::SourceFile> sources)
 {
    std::vector<FileStamp> stamps;
-   stamps.reserve(paths.size());
-   for (const std::filesystem::path& path : paths)
-   {
-      std::error_code ec_time;
-      std::error_code ec_size;
-      const auto write_time = std::filesystem::last_write_time(path, ec_time);
-      const auto file_size = std::filesystem::file_size(path, ec_size);
-      if (!ec_time && !ec_size)
-         stamps.push_back({path, write_time, file_size});
-   }
+   stamps.reserve(sources.size());
+   for (const Compiler::SourceFile& source : sources)
+      stamps.push_back({source.path, source.write_time, source.text.size()});
    return stamps;
 }
 
@@ -202,7 +195,7 @@ Result Compile(std::span<const std::filesystem::path> roots, std::string_view fi
          return {it->second.compiled, it->second.messages, false};
       }
    }
-   const Compiler::Preprocessed preprocessed = Compiler::Preprocess(roots, file, defines, target);
+   Compiler::Preprocessed preprocessed = Compiler::Preprocess(roots, file, defines, target);
    if (preprocessed.failed)
    {
       info.failed++;
@@ -213,7 +206,7 @@ Result Compile(std::span<const std::filesystem::path> roots, std::string_view fi
    {
       info.cached++;
       auto compiled_shader = MakeCompiledShader(std::move(*cached));
-      std::vector<FileStamp> stamps = SnapshotDependencies(preprocessed.dependencies);
+      std::vector<FileStamp> stamps = GetStamps(preprocessed.sources);
       if (!stamps.empty())
       {
          std::scoped_lock lock(compiled_cache_mutex);
@@ -221,7 +214,7 @@ Result Compile(std::span<const std::filesystem::path> roots, std::string_view fi
       }
       return {std::move(compiled_shader)};
    }
-   Compiler::Compiled compiled = Compiler::Compile(roots, file, defines, target, entry);
+   Compiler::Compiled compiled = Compiler::Compile(roots, file, defines, target, entry, preprocessed.sources);
    if (compiled.failed)
    {
       info.failed++;
@@ -230,7 +223,7 @@ Result Compile(std::span<const std::filesystem::path> roots, std::string_view fi
    info.compiled++;
    Cache::WriteShader(key, compiled.bytecode);
    auto compiled_shader = MakeCompiledShader(std::move(compiled.bytecode));
-   std::vector<FileStamp> stamps = SnapshotDependencies(preprocessed.dependencies);
+   std::vector<FileStamp> stamps = GetStamps(preprocessed.sources);
    if (!stamps.empty())
    {
       std::scoped_lock lock(compiled_cache_mutex);
@@ -281,14 +274,11 @@ void AddReplaced(const std::vector<Files::File>& files)
       std::scoped_lock lock(replaced_mutex);
       for (const Files::File& file : files)
       {
-         std::string_view prefix = std::string_view(file.name).substr(0, file.name.find("0x"));
-         if (prefix.ends_with('_') || prefix.ends_with('.'))
-            prefix.remove_suffix(1);
          for (const Files::Hash& hash : file.hashes)
          {
             replaced.insert(hash.value);
-            if (!prefix.empty())
-               file_names.try_emplace(hash.value, prefix);
+            if (!file.label.empty())
+               file_names.try_emplace(hash.value, file.label);
          }
       }
    }
@@ -529,11 +519,6 @@ System::Jobs::Outcome Publish(const std::shared_ptr<Store>& alive, Build build, 
 void StartBuild(const std::shared_ptr<Store>& shared, BuildMode mode)
 {
    Store& store = *shared;
-   if (store.api == Api::Vulkan)
-   {
-      LUMA_UNIMPLEMENTED("Shaders::Vulkan");
-      return;
-   }
    if (store.building)
    {
       store.reload_pending = true;
@@ -554,7 +539,6 @@ void StartBuild(const std::shared_ptr<Store>& shared, BuildMode mode)
    // "#if _D3D12" in shaders of games that run on multiple APIs
    defines.push_back({"_D3D11", store.api == Api::D3D11 ? "1" : "0"});
    defines.push_back({"_D3D12", store.api == Api::D3D12 ? "1" : "0"});
-   defines.push_back({"_VULKAN", store.api == Api::Vulkan ? "1" : "0"});
    std::weak_ptr<Store> weak = shared;
    // Reuse a completed process-wide build for this (api, defines) on device creation (0 ms for subsequent devices)
    if (mode != BuildMode::Async)

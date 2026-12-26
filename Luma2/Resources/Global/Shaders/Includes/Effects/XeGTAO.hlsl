@@ -176,6 +176,9 @@ float XeGTAO_EffectRadius()
 #endif
 #endif
 
+// "XE_GTAO_IGNORE_SAMPLE(sampleZ, viewspaceZ)" is true for what can't occlude a pixel at "viewspaceZ", e.g. a first person model whose depths
+// were moved out of the world's
+
 #ifndef XE_GTAO_MAIN_PASS_EFFECT_RADIUS
 #define XE_GTAO_MAIN_PASS_EFFECT_RADIUS(viewspaceZ) XE_GTAO_EFFECT_RADIUS(viewspaceZ)
 #endif
@@ -201,6 +204,14 @@ float XeGTAO_DepthMIPFilter(float depth0, float depth1, float depth2, float dept
    float weight1 = saturate((maxDepth - depth1) * falloffMul + falloffAdd);
    float weight2 = saturate((maxDepth - depth2) * falloffMul + falloffAdd);
    float weight3 = saturate((maxDepth - depth3) * falloffMul + falloffAdd);
+
+#ifdef XE_GTAO_IGNORE_SAMPLE
+   // The farthest one always counts
+   weight0 = XE_GTAO_IGNORE_SAMPLE(depth0, maxDepth) ? 0.0 : weight0;
+   weight1 = XE_GTAO_IGNORE_SAMPLE(depth1, maxDepth) ? 0.0 : weight1;
+   weight2 = XE_GTAO_IGNORE_SAMPLE(depth2, maxDepth) ? 0.0 : weight2;
+   weight3 = XE_GTAO_IGNORE_SAMPLE(depth3, maxDepth) ? 0.0 : weight3;
+#endif
 
    float weightSum = weight0 + weight1 + weight2 + weight3;
    return (weight0 * depth0 + weight1 * depth1 + weight2 * depth2 + weight3 * depth3) * rcp(weightSum);
@@ -602,6 +613,10 @@ void XeGTAO_MainPass(uint2 pixCoord, float2 localNoise, float3 viewspaceNormal, 
             float falloffBase1 = length(float3(sampleDelta1.x, sampleDelta1.y, sampleDelta1.z * (1.0 + thinOccluderCompensation)));
             float weight0 = saturate(falloffBase0 * falloffMul + falloffAdd);
             float weight1 = saturate(falloffBase1 * falloffMul + falloffAdd);
+#ifdef XE_GTAO_IGNORE_SAMPLE
+            weight0 = XE_GTAO_IGNORE_SAMPLE(SZ0, viewspaceZ) ? 0.0 : weight0;
+            weight1 = XE_GTAO_IGNORE_SAMPLE(SZ1, viewspaceZ) ? 0.0 : weight1;
+#endif
 
             // sample horizon cos
             float shc0 = dot(sampleHorizonVec0, viewVec);

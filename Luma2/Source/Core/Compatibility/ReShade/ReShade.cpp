@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include <Windows.h>
@@ -41,8 +42,6 @@ constexpr const wchar_t* FILE_NAME = L"ReShade64.dll";
 #else
 constexpr const wchar_t* FILE_NAME = L"ReShade32.dll";
 #endif
-// Without it, an injected ReShade's DllMain fails unless a "ReShade.ini" is in the game's folder
-constexpr const wchar_t* LOADING_CHECK_VARIABLE = L"RESHADE_DISABLE_LOADING_CHECK";
 
 const std::array SETTINGS = {
    Settings::Setting{
@@ -53,7 +52,6 @@ const std::array SETTINGS = {
       .visibility = Settings::Visibility::Test,
       .default_value = true,
       .requires_restart = &Settings::ChangedSinceLaunch,
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12}); },
    },
    Settings::Setting{
       .key = Compatibility::ReShade::Keys::RESHADE_BRIDGE.key,
@@ -64,7 +62,6 @@ const std::array SETTINGS = {
       .visibility = Settings::Visibility::Test,
       .default_value = true,
       .requires_restart = &Settings::ChangedSinceLaunch,
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12}); },
    },
 };
 
@@ -95,7 +92,8 @@ constexpr std::array CREATION_EXPORTS = {
 std::string reshade_module_name;
 uintptr_t reshade_module_base = 0;
 std::atomic<LoadState> load_state = LoadState::NotLoaded;
-// Written once by Load, when ReShade isn't loaded
+// Written by Load when ReShade isn't loaded
+std::mutex not_loaded_mutex; // Never held with another lock
 std::string not_loaded_reason = "not loaded";
 std::atomic<HookOrder> hook_order = HookOrder::Unchecked;
 
@@ -119,6 +117,12 @@ std::atomic<bool> last_present_work_at_event = false;
 std::atomic<uint32_t> live_effect_runtimes = 0;
 std::atomic<uint32_t> effect_runtime_inits = 0;
 std::atomic<bool> reshade_overlay_open = false;
+
+void SetNotLoadedReason(std::string reason)
+{
+   std::scoped_lock lock(not_loaded_mutex);
+   not_loaded_reason = std::move(reason);
+}
 
 // Before Startup::Initialize registered them, a setting is at its default (on)
 bool IsSettingOnOrUnregistered(Settings::Id<bool> id)
@@ -156,6 +160,11 @@ void RecordReShadeModule(HMODULE module, LoadState loaded_as)
       Hooks::SwapchainProxy::SetReShadeModule(module, info.SizeOfImage);
    }
    load_state.store(loaded_as, std::memory_order_release);
+}
+
+std::filesystem::path GetOwnPath()
+{
+   return System::Modules::GetSelfDirectory() / FILE_NAME;
 }
 
 bool IsAddressInLuma(const void* address)
@@ -296,11 +305,11 @@ bool __cdecl OnOpenOverlay(void*, bool open, int32_t)
 }
 
 // Before ReShade loads its add-ons, so Luma's present handler runs before theirs
-void RegisterBridge()
+void RegisterBridge(bool before_addons)
 {
    if (!IsReShadeLoaded(load_state.load(std::memory_order_acquire)) || bridge_attempted.exchange(true))
       return;
-   AddonEvents::Install(reinterpret_cast<HMODULE>(reshade_module_base), load_state.load(std::memory_order_acquire) != LoadState::LoadedByLuma);
+   AddonEvents::Install(reinterpret_cast<HMODULE>(reshade_module_base), !before_addons);
    constexpr const char* FALLBACK = "Luma's present work runs at the proxy's Present: ReShade's effects and add-ons see the image before Luma's display composition";
    if (!IsSettingOnOrUnregistered(Compatibility::ReShade::Keys::RESHADE_BRIDGE))
    {
@@ -350,16 +359,16 @@ void Load()
       RecordReShadeModule(loaded, LoadState::LoadedByAnotherModule);
       Log::Info("ReShade: already loaded as {} ({}), Luma doesn't load another: it runs as a proxy or was injected by something else", reshade_module_name,
          Utils::Strings::ToUtf8(System::Modules::GetPath(loaded)));
-      RegisterBridge();
+      RegisterBridge(false);
       return;
    }
 
-   const std::filesystem::path path = System::Modules::GetSelfDirectory() / FILE_NAME;
+   const std::filesystem::path path = GetOwnPath();
    std::error_code error;
    const std::string file = Utils::Strings::ToUtf8(FILE_NAME);
    if (!std::filesystem::is_regular_file(path, error))
    {
-      not_loaded_reason = std::format("no {} next to Luma", file);
+      SetNotLoadedReason(std::format("no {} next to Luma", file));
       Log::Info("ReShade: absent (no {} next to Luma)", file);
       return;
    }
@@ -367,7 +376,7 @@ void Load()
    // loaded once that happened, from the loader notification or the game's first call, would put its hooks under Luma's.
    if (!Startup::IsInitialized())
    {
-      not_loaded_reason = std::format("{} next to Luma, not loaded: Luma loaded before the game's graphics dll, the swapchain mode wasn't known", file);
+      SetNotLoadedReason(std::format("{} next to Luma, not loaded: Luma loaded before the game's graphics dll, the swapchain mode wasn't known", file));
       Log::Warning("ReShade: {} not loaded, Luma's dll loaded before the game's graphics dll, so the swapchain mode and Luma's settings aren't "
                    "known yet, and ReShade can't be loaded in Mirror mode without them",
          Utils::Strings::ToUtf8(path));
@@ -375,14 +384,14 @@ void Load()
    }
    if (!Settings::Get(Compatibility::ReShade::Keys::LOAD_RESHADE))
    {
-      not_loaded_reason = std::format("{} next to Luma, not loaded: turned off in Luma.toml", file);
+      SetNotLoadedReason(std::format("{} next to Luma, not loaded: turned off in Luma.toml", file));
       Log::Info("ReShade: {} not loaded, turned off in Luma.toml ({} = false)", Utils::Strings::ToUtf8(path), Compatibility::ReShade::Keys::LOAD_RESHADE.key);
       return;
    }
    // Mirror tells ReShade's own reads from the game's in the proxy the game holds
    if (Display::Swapchain::GetMode() == Display::Swapchain::Mode::Mirror && !Display::Swapchain::Wraps())
    {
-      not_loaded_reason = std::format("{} next to Luma, not loaded: the swapchain is in Mirror mode without the swapchain wrapper", file);
+      SetNotLoadedReason(std::format("{} next to Luma, not loaded: the swapchain is in Mirror mode without the swapchain wrapper", file));
       Log::Info("ReShade: {} not loaded, the game's swapchain is in Mirror mode without the swapchain wrapper ({} = false), where ReShade would "
                 "hand the game Luma's real buffers",
          Utils::Strings::ToUtf8(path), Display::Keys::SWAPCHAIN_WRAP.key);
@@ -400,7 +409,7 @@ void Load()
       SetEnvironmentVariableW(LOADING_CHECK_VARIABLE, nullptr);
    if (!module)
    {
-      not_loaded_reason = std::format("{} next to Luma failed to load (error {}), see Luma.log", file, load_error);
+      SetNotLoadedReason(std::format("{} next to Luma failed to load (error {}), see Luma.log", file, load_error));
       Log::Error("ReShade: loading {} failed (error {})", Utils::Strings::ToUtf8(path), load_error);
       return;
    }
@@ -408,7 +417,7 @@ void Load()
    Log::Info("ReShade: injected by Luma, {} loaded at {}, after Luma's loader notification so its hooks go in on top of Luma's", Utils::Strings::ToUtf8(path),
       static_cast<void*>(module));
    // Still in DllMain, as the load: the registration reads ReShade's config and Luma's version resource, nothing waits
-   RegisterBridge();
+   RegisterBridge(true);
 }
 
 void FindReShadeLoadedAfterLuma()
@@ -426,7 +435,7 @@ void FindReShadeLoadedAfterLuma()
    RecordReShadeModule(loaded, LoadState::LoadedByAnotherModule);
    Log::Info("ReShade: loaded after Luma as {} ({}), not by Luma", reshade_module_name, Utils::Strings::ToUtf8(System::Modules::GetPath(loaded)));
    // Its add-ons may have registered before: their present handlers run before Luma's
-   RegisterBridge();
+   RegisterBridge(false);
 }
 
 void CheckHookOrderAtFirstPresent()
@@ -487,7 +496,10 @@ std::string DescribeLoadState()
 {
    const LoadState state = load_state.load(std::memory_order_acquire);
    if (state == LoadState::NotLoaded)
+   {
+      std::scoped_lock lock(not_loaded_mutex);
       return not_loaded_reason;
+   }
    std::string_view hook_order_text;
    switch (hook_order.load(std::memory_order_relaxed))
    {

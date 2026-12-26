@@ -4,6 +4,7 @@
 #include <string_view>
 
 #include "Display/Display.hpp"
+#include "System/MonitorDisplay.hpp"
 
 namespace Luma {
 namespace Display {
@@ -37,6 +38,10 @@ AutoSource GetAutoSource();
 OutputMode GetOutputMode(bool display_hdr, bool game_hdr);
 // HDR10 or scRGB picked, or Auto following a game that asked for HDR: Windows HDR is turned on for it
 bool RequestsHdr(bool game_hdr);
+
+// Of what the output mode, the metadata and the shaders follow
+bool HasDisplayChanged(const System::Display::Info& before, const System::Display::Info& now);
+void LogDisplay(const System::Display::Info& display);
 
 std::string_view GetName(Mode mode);
 std::string_view GetName(OutputMode mode);

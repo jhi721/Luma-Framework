@@ -1,9 +1,12 @@
 #include "System/WindowPolicy.hpp"
 
 #include <atomic>
+#include <deque>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace Luma {
 namespace System {
@@ -25,6 +28,11 @@ struct SubclassedWindow
 // Never held with focus_mutex
 std::mutex saved_mutex;
 std::unordered_map<HWND, SavedWindow> saved_windows;
+
+// Of other threads' windows, in order
+std::mutex changes_mutex;
+std::deque<std::pair<HWND, void (*)(HWND)>> changes;
+bool changes_run = false; // A thread is at them
 
 // Never held across CallWindowProc or with saved_mutex
 std::mutex focus_mutex;
@@ -108,9 +116,8 @@ void UnsubclassWindow(HWND window)
       subclassed_windows.erase(it);
    }
 }
-} // namespace
 
-void MakeBorderless(HWND window)
+void MakeBorderlessNow(HWND window)
 {
    MONITORINFO info = {.cbSize = sizeof(info)};
    if (!window || !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info))
@@ -144,12 +151,11 @@ void MakeBorderless(HWND window)
       width = monitor_width;
       height = monitor_height;
    }
-   // Asynchronous: the window's thread may be waiting for this one
    SetWindowPos(window, nullptr, monitor.left + (monitor_width - width) / 2, monitor.top + (monitor_height - height) / 2, resize ? width : 0, resize ? height : 0,
       (resize ? 0 : SWP_NOSIZE) | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
 }
 
-void RestoreBorderless(HWND window)
+void RestoreBorderlessNow(HWND window)
 {
    if (!window || !IsWindow(window))
       return;
@@ -166,6 +172,45 @@ void RestoreBorderless(HWND window)
    SetWindowLongPtrW(window, GWL_EXSTYLE, saved.ex_style);
    SetWindowPos(window, nullptr, saved.rect.left, saved.rect.top, saved.rect.right - saved.rect.left, saved.rect.bottom - saved.rect.top,
       SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+}
+
+// SetWindowLongPtr's messages wait for the window's thread, which can be waiting for the caller: another thread makes the change then
+void Change(HWND window, void (*change)(HWND))
+{
+   if (GetWindowThreadProcessId(window, nullptr) == GetCurrentThreadId())
+      return change(window);
+   std::scoped_lock lock(changes_mutex);
+   changes.emplace_back(window, change);
+   if (std::exchange(changes_run, true))
+      return;
+   std::thread([] {
+      while (true)
+      {
+         std::pair<HWND, void (*)(HWND)> next;
+         {
+            std::scoped_lock lock(changes_mutex);
+            if (changes.empty())
+            {
+               changes_run = false;
+               return;
+            }
+            next = changes.front();
+            changes.pop_front();
+         }
+         next.second(next.first);
+      }
+   }).detach();
+}
+} // namespace
+
+void MakeBorderless(HWND window)
+{
+   Change(window, &MakeBorderlessNow);
+}
+
+void RestoreBorderless(HWND window)
+{
+   Change(window, &RestoreBorderlessNow);
 }
 
 void SetFocusLossSuppression(HWND window, bool enabled)

@@ -14,7 +14,7 @@ namespace D3D12 {
 Microsoft::WRL::ComPtr<ID3D12Resource> CreateBuffer(ID3D12Device* device, const DXGI::BufferDesc& desc, UINT index);
 // Null game_buffer composes the real buffer in place; otherwise composes the game's mirror buffer.
 bool Compose(IDXGISwapChain* swapchain, Display::Composition::D3D12::Renderer& renderer, ID3D12Resource* game_buffer, const Display::Composition::Pass& pass);
-// Composes this frame's fg_hudless into renderer-owned output format/size, without UI/development views; leaves COMMON.
+// Composes this frame's fg_hudless like the game's image into renderer-owned output format/size; leaves COMMON.
 // Null if missing, wrong game-image size, or shaders are not ready.
 ID3D12Resource* ComposeHudless(IDXGISwapChain* swapchain, Display::Composition::D3D12::Renderer& renderer, UINT game_width, UINT game_height,
    const Display::Composition::Pass& pass);

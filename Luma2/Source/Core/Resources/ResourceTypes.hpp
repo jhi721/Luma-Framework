@@ -10,6 +10,9 @@ enum class Invalidation : uint8_t
    None = 0,
    SwapchainResize = 1 << 0,
    RenderResolutionChange = 1 << 1,
+   // Nothing got, found, tagged or bound it for Pool::Options::idle_evict_frames frames. Only for what's written before it's read, or whose
+   // user looks at `created`: menus and pauses count too.
+   Idle = 1 << 2,
 };
 
 constexpr Invalidation operator|(Invalidation a, Invalidation b)
@@ -49,6 +52,8 @@ struct Options
    uint32_t max_readback_pool_mb = 0;
    uint32_t max_default_pool_mb = 0;
    uint32_t max_texture_pool_mb = 0;
+   // Frames without use after which an idle resource is released. Not only the pool's: also Luma's textures with Invalidation::Idle and the
+   // upscalers that aren't selected any more, which don't need the pool enabled. 0 = never.
    uint32_t idle_evict_frames = 1800;
    float release_budget_ms = 1.5f;
 };

@@ -43,9 +43,11 @@ bool IsThirdPartyWorkOpen();
 // Optional callback identifying third-party add-on return addresses whose direct API calls Luma hooks pass through.
 using CallerFilter = bool (*)(const void* caller);
 void SetCallerFilter(CallerFilter filter);
-// Registers/unregisters a loaded DLL (e.g. NGX, FidelityFX, XeSS) whose internal threads bypass Luma hooks.
+// Registers/unregisters a loaded DLL (e.g. NGX, FidelityFX, XeSS) whose internal threads bypass Luma hooks. It stays registered until each of its
+// users has removed it, or it's unloaded.
 void AddIgnoredModule(void* module_handle);
 void RemoveIgnoredModule(void* module_handle);
+void OnModuleUnloaded(const void* module_handle);
 bool IsIgnoredCaller(const void* caller);
 
 // Development builds: published Luma scope depth of another thread (ReShade's third-party work excluded), so the hitch recorder

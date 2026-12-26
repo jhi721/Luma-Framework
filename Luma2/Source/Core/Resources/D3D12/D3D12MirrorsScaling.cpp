@@ -18,6 +18,7 @@
 #include "Resources/ResourceScaling.hpp"
 #include "Resources/ResourceUpgrades.hpp"
 #include "Shaders/D3D12/D3D12Variants.hpp"
+#include "Utils/DXGI/DXGIFormat.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -70,11 +71,6 @@ void BindInPlaceScissors(ID3D12GraphicsCommandList* command_list, ListState& sta
    Draw::D3D12::RecordScissorRects(command_list, count, rects.data());
 }
 
-bool CanScaleSameFormat(const Upgrade::TextureInfo& source, const Upgrade::TextureInfo& target)
-{
-   return target.format == source.format && target.gpu_only && target.depth_or_layers == 1 && !target.cube && target.samples == 1 && !target.depth_stencil;
-}
-
 ID3D12Resource* ResolveOriginalResource(uint64_t handle)
 {
    if (ID3D12Resource* res = Internal::FindUnmirroredViewResource(handle))
@@ -95,9 +91,11 @@ void SwapRenderTargets(ID3D12GraphicsCommandList* command_list, UINT count, cons
       list_state->target_scale = {1.f, 1.f};
       list_state->target_is_scaled = false;
       list_state->rtv0_size = {};
+      list_state->clashing_target_count = 0;
    }
+   const D3D12_CPU_DESCRIPTOR_HANDLE* const game_depth_stencil = depth_stencil;
    bool dsv_is_scaled = false;
-   Math::float2 dsv_scale = {1.f, 1.f};
+   Math::uint2 depth_size = {}; // The bound mip's, of a scaled one
    if (depth_stencil && Internal::entry_count.load(std::memory_order_relaxed) != 0)
    {
       if (const std::shared_ptr<Slot> slot = Internal::FindSlot(depth_stencil->ptr))
@@ -111,12 +109,10 @@ void SwapRenderTargets(ID3D12GraphicsCommandList* command_list, UINT count, cons
             if (const ResourceMirrorState* ms = FindMirrorState<OwnedResource>(slot->original_resource); ms && ms->is_scaled)
             {
                dsv_is_scaled = true;
-               dsv_scale = {
-                  float(ms->info.width) / float(std::max(ms->original_info.width, 1u)),
-                  float(ms->info.height) / float(std::max(ms->original_info.height, 1u)),
-               };
+               const uint32_t level = Internal::FindTargetLevel(game_depth_stencil->ptr);
+               depth_size = {Upgrade::GetMipSize(ms->info.width, level), Upgrade::GetMipSize(ms->info.height, level)};
                list_state->target_is_scaled = true;
-               list_state->target_scale = dsv_scale;
+               list_state->target_scale = GetMirrorScale(ms);
             }
          }
       }
@@ -131,6 +127,7 @@ void SwapRenderTargets(ID3D12GraphicsCommandList* command_list, UINT count, cons
    bool rtv_any_scaled = false;
    bool rtv_mixed = false;
    Math::uint2 ref_size = {};
+   Math::uint2 bound_size = {}; // The first target's bound mip
    count = std::min<UINT>(count, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
    const bool check_mrt_mix = count > 1 && Scaling::IsNeeded() && Scaling::GetOptions().mode == Scaling::Mode::ResourcesAndViewports;
    if (list_state)
@@ -162,16 +159,13 @@ void SwapRenderTargets(ID3D12GraphicsCommandList* command_list, UINT count, cons
                   if (list_state)
                   {
                      list_state->target_is_scaled = true;
-                     list_state->target_scale = {
-                        float(ms->info.width) / float(std::max(ms->original_info.width, 1u)),
-                        float(ms->info.height) / float(std::max(ms->original_info.height, 1u)),
-                     };
+                     list_state->target_scale = GetMirrorScale(ms);
                   }
                }
             }
          }
       }
-      else if (game_handle.ptr && (check_mrt_mix || (i == 0 && list_state && Scaling::GetOptions().mode == Scaling::Mode::ViewportsOnly)))
+      else if (game_handle.ptr && (check_mrt_mix || dsv_is_scaled || (i == 0 && list_state && Scaling::GetOptions().mode == Scaling::Mode::ViewportsOnly)))
       {
          if (ID3D12Resource* resource = Internal::FindUnmirroredViewResource(game_handle.ptr))
          {
@@ -180,6 +174,11 @@ void SwapRenderTargets(ID3D12GraphicsCommandList* command_list, UINT count, cons
             if (i == 0 && list_state && Scaling::GetOptions().mode == Scaling::Mode::ViewportsOnly)
                list_state->rtv0_size = sz;
          }
+      }
+      if (dsv_is_scaled && bound_size.x == 0 && sz.x != 0 && sz.y != 0)
+      {
+         const uint32_t level = Internal::FindTargetLevel(game_handle.ptr);
+         bound_size = {Upgrade::GetMipSize(sz.x, level), Upgrade::GetMipSize(sz.y, level)};
       }
       if (check_mrt_mix && sz.x != 0 && sz.y != 0)
       {
@@ -191,8 +190,14 @@ void SwapRenderTargets(ID3D12GraphicsCommandList* command_list, UINT count, cons
    }
    if (check_mrt_mix && rtv_any_scaled && rtv_mixed)
    {
-      // Don't swap scaled RTVs when doing so would produce mixed MRT dimensions.
+      // Don't swap scaled RTVs when doing so would produce mixed MRT dimensions. Nor their depth.
       any = false;
+      if (dsv_is_scaled)
+      {
+         depth_stencil = game_depth_stencil;
+         formats.depth = DXGI_FORMAT_UNKNOWN;
+         list_state->clashing_targets[list_state->clashing_target_count++] = ResolveOriginalResource(game_depth_stencil->ptr);
+      }
       for (UINT i = 0; i < count; i++)
       {
          if (is_scaled_slot[i])
@@ -201,6 +206,8 @@ void SwapRenderTargets(ID3D12GraphicsCommandList* command_list, UINT count, cons
             formats.render_targets[i] = DXGI_FORMAT_UNKNOWN;
             if (i == 0 && list_state)
                list_state->rtv0_size = {};
+            if (list_state)
+               list_state->clashing_targets[list_state->clashing_target_count++] = ResolveOriginalResource(game_handles[i].ptr);
          }
          else if (swapped[i].ptr != game_handles[i].ptr)
          {
@@ -209,9 +216,17 @@ void SwapRenderTargets(ID3D12GraphicsCommandList* command_list, UINT count, cons
       }
       if (list_state)
       {
-         list_state->target_is_scaled = dsv_is_scaled && !rtv_mixed;
-         list_state->target_scale = list_state->target_is_scaled ? dsv_scale : Math::float2{1.f, 1.f};
+         list_state->target_is_scaled = false;
+         list_state->target_scale = {1.f, 1.f};
       }
+   }
+   else if (dsv_is_scaled && !rtv_any_scaled && bound_size.x != 0 && bound_size != depth_size)
+   {
+      // Targets that aren't scaled need the game's depth, of their size. Known limit: it lacks what the frame cleared and drew to the scaled one.
+      depth_stencil = game_depth_stencil;
+      formats.depth = DXGI_FORMAT_UNKNOWN;
+      list_state->target_is_scaled = false;
+      list_state->target_scale = {1.f, 1.f};
    }
    if (!any)
       return;
@@ -269,6 +284,7 @@ void RecordViewports(ID3D12GraphicsCommandList* command_list, UINT& count, const
       }
       viewports = scaled.data();
       state->scaling.viewports_scaled = true;
+      state->scaling.viewports_scale = state->target_scale;
       Scaling::CountViewportRescale();
    }
 }
@@ -321,8 +337,17 @@ void RecordScissorRects(ID3D12GraphicsCommandList* command_list, UINT& count, co
       }
       rects = scaled.data();
       state->scaling.scissors_scaled = true;
+      state->scaling.scissors_scale = state->target_scale;
       Scaling::CountScissorRescale();
    }
+}
+
+// What reads the scaled mirrors misses the draws to the game's textures, but only until the next present
+void KeepClashing(ID3D12Device* device, ListState& state)
+{
+   for (UINT i = 0; i < state.clashing_target_count; i++)
+      Internal::KeepSize(device, state.clashing_targets[i], "a pass draws to it and to one that isn't resized alike");
+   state.clashing_target_count = 0;
 }
 
 void BindInPlaceTargets(ID3D12GraphicsCommandList* command_list, UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* render_targets, BOOL single_range,
@@ -449,7 +474,7 @@ void TryQueueDirectChain(ID3D12GraphicsCommandList* command_list, ID3D12Resource
    mirror_info.format = Chains::GetPropagatedFormat(source_mirror->info.format, existing_dst ? existing_dst->info.format : dst_info.format);
    const Upgrade::FrameState frame_state = GetFrameState(device.Get());
    const bool source_at_output = source_mirror->is_scaled || (source_mirror->info.width == frame_state.output.x && source_mirror->info.height == frame_state.output.y);
-   if (Scaling::IsEnabled() && Scaling::GetOptions().mode == Scaling::Mode::ResourcesAndViewports &&
+   if (Scaling::IsEnabled() && Scaling::GetOptions().mode == Scaling::Mode::ResourcesAndViewports && !KeepsSize(destination) &&
       Scaling::ShouldScaleTexture(mirror_info, frame_state,
          {.active = Scaling::IsActiveOnCurrentThread(device.Get()), .from_output_sized_source = source_at_output, .aspect_ratio_pixel_threshold = rules.aspect_ratio_pixel_threshold}))
    {
@@ -460,7 +485,7 @@ void TryQueueDirectChain(ID3D12GraphicsCommandList* command_list, ID3D12Resource
    const bool resized = mirror_info.width != dst_info.width || mirror_info.height != dst_info.height;
    if (existing_dst && !resized)
       return;
-   if (!(resized && CanScaleSameFormat(source_mirror->info, dst_info)) &&
+   if (!(resized && Scaling::CanScaleSameFormat(source_mirror->info, dst_info)) &&
       !Chains::CanPropagate(source_mirror->info, dst_info, rules.aspect_ratio_pixel_threshold))
       return;
    QueueChainMirror(device.Get(), destination, dst_info, mirror_info, {.kind = Chains::OriginKind::DirectChain});
@@ -622,9 +647,9 @@ void PrepareDrawOrDispatch(ID3D12GraphicsCommandList* command_list, bool is_disp
             bool is_seed = false;
             bool needs_queue = false;
             bool will_scale = false;
-            bool is_coscale = false;
             Math::uint2 final_size = {};
          };
+
          std::array<RtvPlan, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> plans = {};
          const UINT count = std::min<UINT>(state->game_render_target_count, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
          UINT bound_count = 0;
@@ -671,16 +696,18 @@ void PrepareDrawOrDispatch(ID3D12GraphicsCommandList* command_list, bool is_disp
             {
                const std::optional<Upgrade::UpgradeInfo> upgrade =
                   Upgrade::GetUpgradeInfo(p.info, frame_state, {.allow_writable_sr = true, .force_format = true, .mirror = true});
-               if (!upgrade)
-                  continue;
-               p.target = upgrade->upgraded;
-               p.needs_queue = true;
+               // One that has the format already can still be scaled
+               if (upgrade)
+               {
+                  p.target = upgrade->upgraded;
+                  p.needs_queue = true;
+               }
             }
             else
             {
                p.target = p.existing->info;
             }
-            if (can_scale &&
+            if (can_scale && !Internal::KeepsSize(resource) &&
                Scaling::ShouldScaleTexture(p.target, frame_state,
                   {.active = true, .from_output_sized_source = true, .aspect_ratio_pixel_threshold = rules.aspect_ratio_pixel_threshold}))
             {
@@ -704,9 +731,9 @@ void PrepareDrawOrDispatch(ID3D12GraphicsCommandList* command_list, bool is_disp
             for (UINT i = 0; i < count; i++)
             {
                RtvPlan& p = plans[i];
-               if (!p.valid || p.will_scale || !p.resource || FindInPlace(p.resource))
+               if (!p.valid || p.will_scale || !p.resource || FindInPlace(p.resource) || Internal::KeepsSize(p.resource))
                   continue;
-               if (!p.info.gpu_only || p.info.depth_or_layers != 1 || p.info.cube || p.info.samples != 1 || p.info.depth_stencil)
+               if (Utils::Format::DXGI::IsInteger(p.info.format) || !p.info.gpu_only || p.info.depth_or_layers != 1 || p.info.cube || p.info.samples != 1 || p.info.depth_stencil)
                   continue;
                if (!Scaling::ShouldScaleTexture(p.info, frame_state,
                       {.active = true, .from_output_sized_source = true, .aspect_ratio_pixel_threshold = rules.aspect_ratio_pixel_threshold}))
@@ -720,7 +747,6 @@ void PrepareDrawOrDispatch(ID3D12GraphicsCommandList* command_list, bool is_disp
                   p.final_size = scaled;
                   p.will_scale = true;
                   p.needs_queue = true;
-                  p.is_coscale = true;
                }
             }
          }
@@ -741,7 +767,12 @@ void PrepareDrawOrDispatch(ID3D12GraphicsCommandList* command_list, bool is_disp
                   break;
                }
             }
-            if (!uniform)
+            if (uniform)
+            {
+               // Those that aren't scaled yet are from the next present on
+               state->clashing_target_count = 0;
+            }
+            else
             {
                for (UINT i = 0; i < count; i++)
                {
@@ -752,7 +783,8 @@ void PrepareDrawOrDispatch(ID3D12GraphicsCommandList* command_list, bool is_disp
                   p.target.width = p.info.width;
                   p.target.height = p.info.height;
                   p.final_size = {p.info.width, p.info.height};
-                  if (p.is_coscale || p.existing)
+                  // Nothing is left to mirror in the game's own size and format
+                  if (p.existing || p.target.format == p.info.format)
                      p.needs_queue = false;
                }
             }
@@ -773,6 +805,9 @@ void PrepareDrawOrDispatch(ID3D12GraphicsCommandList* command_list, bool is_disp
          }
       }
    }
+
+   if (!is_dispatch && scaling_active)
+      KeepClashing(device.Get(), *state);
 
    // If viewports/scissors were bound BEFORE OMSetRenderTargets (or before Scaling::Begin), apply scaling right before draw
    if (is_dispatch || !scaling_active)
@@ -804,7 +839,8 @@ void PrepareDrawOrDispatch(ID3D12GraphicsCommandList* command_list, bool is_disp
    else if (state->target_is_scaled)
    {
       Hooks::Scope::Guard scope;
-      if (Scaling::GetOptions().scale_viewports && !state->scaling.viewports_scaled && state->scaling.game_viewport_count > 0)
+      if (Scaling::GetOptions().scale_viewports && (!state->scaling.viewports_scaled || state->scaling.viewports_scale != state->target_scale) &&
+         state->scaling.game_viewport_count > 0)
       {
          std::array<D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> scaled = {};
          for (UINT i = 0; i < state->scaling.game_viewport_count; i++)
@@ -817,9 +853,11 @@ void PrepareDrawOrDispatch(ID3D12GraphicsCommandList* command_list, bool is_disp
          command_list->RSSetViewports(state->scaling.game_viewport_count, scaled.data());
          Draw::D3D12::RecordViewports(command_list, state->scaling.game_viewport_count, scaled.data());
          state->scaling.viewports_scaled = true;
+         state->scaling.viewports_scale = state->target_scale;
          Scaling::CountViewportRescale();
       }
-      if (Scaling::GetOptions().scale_scissors && !state->scaling.scissors_scaled && state->scaling.game_scissor_count > 0)
+      if (Scaling::GetOptions().scale_scissors && (!state->scaling.scissors_scaled || state->scaling.scissors_scale != state->target_scale) &&
+         state->scaling.game_scissor_count > 0)
       {
          std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> scaled = {};
          for (UINT i = 0; i < state->scaling.game_scissor_count; i++)
@@ -831,7 +869,25 @@ void PrepareDrawOrDispatch(ID3D12GraphicsCommandList* command_list, bool is_disp
          command_list->RSSetScissorRects(state->scaling.game_scissor_count, scaled.data());
          Draw::D3D12::RecordScissorRects(command_list, state->scaling.game_scissor_count, scaled.data());
          state->scaling.scissors_scaled = true;
+         state->scaling.scissors_scale = state->target_scale;
          Scaling::CountScissorRescale();
+      }
+   }
+   else if (Scaling::GetOptions().mode == Scaling::Mode::ResourcesAndViewports)
+   {
+      // Scaled for the targets before: the game's again
+      Hooks::Scope::Guard scope;
+      if (state->scaling.viewports_scaled)
+      {
+         command_list->RSSetViewports(state->scaling.game_viewport_count, state->scaling.game_viewports.data());
+         Draw::D3D12::RecordViewports(command_list, state->scaling.game_viewport_count, state->scaling.game_viewports.data());
+         state->scaling.viewports_scaled = false;
+      }
+      if (state->scaling.scissors_scaled)
+      {
+         command_list->RSSetScissorRects(state->scaling.game_scissor_count, state->scaling.game_scissors.data());
+         Draw::D3D12::RecordScissorRects(command_list, state->scaling.game_scissor_count, state->scaling.game_scissors.data());
+         state->scaling.scissors_scaled = false;
       }
    }
 }

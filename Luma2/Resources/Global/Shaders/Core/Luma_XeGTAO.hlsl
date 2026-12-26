@@ -15,10 +15,20 @@ cbuffer LumaXeGTAO : register(b0)
    uint NoiseIndexRT;
    uint LinearDepth;
    uint ReversedDepth;
-   float QualityLevel;
-   float Padding;
+   float SliceCount;
+   float Thickness;
+   float NearRadiusDepth;
+   float NearRadius;
+   float2 Padding;
+#if XE_GTAO_TEMPORAL // Effects::XeGTAO::TemporalPassConstants
+   float4 ViewToPrevious[3]; // Rows
+   float2 PreviousViewMul;
+   float HistoryWeight;
+   uint HasMotion;
+#endif
 }
 
+// Not read by the history's pass, which has its own textures there
 Texture2D<float4> ViewNormals : register(t1);
 Texture2D<uint> Hilbert : register(t2);
 
@@ -42,10 +52,16 @@ float XeGTAO_ScreenSpaceToViewSpaceDepth(float z)
 #define DENOISE_BLUR_BETA BlurBeta
 #define SAMPLE_DISTRIBUTION_POWER Distribution
 #define THIN_OCCLUDER_COMPENSATION ThinCompensation
+#define GTVBAO_THICKNESS(effectRadius) (Thickness * (effectRadius))
+#define XE_GTAO_EFFECT_RADIUS(viewspaceZ) ((viewspaceZ) < NearRadiusDepth ? NearRadius * RadiusScale : XeGTAO_EffectRadius())
+#define XE_GTAO_IGNORE_SAMPLE(sampleZ, viewspaceZ) ((sampleZ) < NearRadiusDepth && (viewspaceZ) >= NearRadiusDepth)
 #define RadiusOverrideRT 0.0
 #define DebugViewRT 0.0
-#define SLICE_COUNT (4.0 + 3.0 * QualityLevel)
-#define GTVBAO_SLICE_COUNT (1.0 + QualityLevel)
+#define SLICE_COUNT SliceCount
+#define GTVBAO_SLICE_COUNT SliceCount
+#ifndef GTVBAO_STEP_COUNT
+#define GTVBAO_STEP_COUNT 8.0
+#endif
 #define XE_GTAO_GENERATE_NORMALS (!INPUT_NORMALS)
 #define XE_GTAO_HILBERT_LUT Hilbert
 #define XE_GTAO_FINAL_OUTPUT_TYPE float
@@ -54,10 +70,43 @@ float XeGTAO_ScreenSpaceToViewSpaceDepth(float z)
 #define XE_GTAO_DEPTH_LOAD_COORD(p) min((p), uint2(round(rcp(PixelSize))) - 1u)
 #include "Includes/Effects/GTVBAO.hlsl"
 
+#if XE_GTAO_TEMPORAL
+void ReprojectOcclusion(uint2 pixel, float2 size, float viewZ, float2 motion, out float2 previousPixel, out float expectedZ);
+#define XE_GTAO_TEMPORAL_REPROJECT ReprojectOcclusion
+#define XE_GTAO_TEMPORAL_HISTORY_WEIGHT HistoryWeight
+#ifndef XE_GTAO_TEMPORAL_COUNT
+#define XE_GTAO_TEMPORAL_COUNT 1
+#endif
+#include "Includes/Effects/MotionVectorFill.hlsl"
+#include "Includes/Effects/XeGTAOTemporal.hlsl"
+
+// What moves on its own is where its motion vector says, but nothing tells how near it was: what is found there, if it's close to what the camera
+// alone makes of it. A first person model stays where it is on the screen without a vector.
+void ReprojectOcclusion(uint2 pixel, float2 size, float viewZ, float2 motion, out float2 previousPixel, out float expectedZ)
+{
+   const float2 uv = (pixel + 0.5) * PixelSize;
+   const float4 position = float4((ViewMul * uv + ViewAdd) * viewZ, viewZ, 1.0);
+   const float3 previous = float3(dot(ViewToPrevious[0], position), dot(ViewToPrevious[1], position), dot(ViewToPrevious[2], position));
+   const bool isNear = viewZ < NearRadiusDepth;
+   const bool moves = HasMotion && IsObjectMotion(motion);
+   if (!moves)
+   {
+      // From where both views have their center, which leaves the jitter out as motion vectors do. Following it would interpolate the history anew
+      // in every frame, and blur it with a still camera. Behind the previous camera: outside, which has no history.
+      motion = isNear ? 0.0 : (previous.z > 0.0 ? previous.xy / previous.z / PreviousViewMul - (uv + ViewAdd / ViewMul) : 2.0);
+   }
+   previousPixel = pixel + motion * size;
+   expectedZ = isNear ? viewZ : previous.z;
+   if (moves || isNear)
+   {
+      const float foundZ = LoadHistory(clamp(round(previousPixel), 0.0, size - 1.0)).y;
+      expectedZ = clamp(foundZ, expectedZ * 0.9, expectedZ * 1.1);
+   }
+}
+#endif
+
 // Zero denoise passes still need to undo the working texture's visibility scale.
 RWTexture2D<float> Resolved : register(u0);
-[numthreads(8, 8, 1)]
-void resolve_cs(uint2 pixel : SV_DispatchThreadID)
-{
+[numthreads(8, 8, 1)] void resolve_cs(uint2 pixel : SV_DispatchThreadID) {
    Resolved[pixel] = saturate(tex0.Load(int3(pixel, 0)).x * XE_GTAO_OCCLUSION_TERM_SCALE);
 }

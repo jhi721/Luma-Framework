@@ -16,7 +16,15 @@
 #include "Shaders/ShaderStages.hpp"
 
 namespace Luma {
+namespace Shaders {
+struct Store;
+} // namespace Shaders
+
 namespace Trace {
+namespace Capture {
+struct Event;
+} // namespace Capture
+
 namespace DebugDraw {
 enum class ViewMode : uint32_t
 {
@@ -42,6 +50,7 @@ struct PassTarget
    uint32_t thread_id = 0; // Optional recording thread filter (0 = any thread)
    ViewMode mode = ViewMode::RenderTarget;
    uint32_t slot = 0;
+   uint32_t space = 0; // Only 0 is found (Internal::RefuseSpace)
    uint32_t mip = 0;
 
    bool operator==(const PassTarget&) const = default;
@@ -114,6 +123,7 @@ struct D3D11DrawGuard
 bool IsActive();
 // Direct resource-address targeting (ResourcesPanel, Copy/Clear/CPU events)
 void SetTarget(std::string resource_id);
+bool IsAddress(std::string_view resource_id);
 std::string GetTarget();
 void SetPassTarget(PassTarget target);
 // Matches any PSO/object with this 32-bit shader hash.
@@ -121,11 +131,15 @@ void SetShaderHashTarget(uint32_t shader_hash, ShaderStage stage = ShaderStage::
 std::optional<PassTarget> GetPassTarget();
 bool IsPassTarget(const PassTarget& target);
 bool IsSamePass(const PassTarget& target);
-// Last view mode/slot used by SetPassTarget (for magnifier quick-browse across passes)
-ViewMode GetLastViewMode();
-uint32_t GetLastViewSlot();
+// Points `target` at a texture of the captured call `event`: the last target's view if `keep_last` and the call has it (to browse passes), else its
+// first output, else its first input. False without any.
+bool PickView(const Capture::Event& event, bool keep_last, PassTarget& target);
 std::string DescribeTarget();
 SnapshotInfo GetSnapshotInfo();
+// Why the target isn't shown though its pass was drawn (a register space), empty otherwise
+std::string GetProblem();
+// Whether freeze_inputs, disable_blends and replaced_pass work with the device: not on D3D12
+bool HasCallOptions(const Shaders::Store* store);
 void Clear();
 // Resets per-frame submission instance counter on Present
 void ResetFrame();

@@ -68,6 +68,8 @@ void SetState(ID3D12Device* device, uint64_t key, D3D12_RESOURCE_STATES state, I
 void Release(ID3D12Device* device, uint64_t key);
 // Drops the textures whose description opted into `reason`
 void Invalidate(ID3D12Device* device, Database::Invalidation reason);
+// Once a frame: drops the textures whose description opted into Invalidation::Idle, after `frames` of these without use, a list that references them included. 0: none.
+void ReleaseIdle(ID3D12Device* device, uint32_t frames);
 
 Transient AcquireTransient(ID3D12GraphicsCommandList* command_list, const D3D12_RESOURCE_DESC& desc, D3D12_RESOURCE_STATES state);
 } // namespace D3D12

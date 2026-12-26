@@ -242,7 +242,13 @@ bool DrainPresentQueue(Context& context)
 
 bool WaitForIdle(Context& context)
 {
+   context.waits_for_shader = false;
    return !context.poisoned && (!context.fence_12 || WaitForFence(context, context.fence_value));
+}
+
+bool HasPassed(const Context& context, UINT64 fence_value)
+{
+   return !context.poisoned && context.fence_12 && context.fence_12->GetCompletedValue() >= fence_value;
 }
 
 void Deinit(Context& context)
@@ -265,6 +271,22 @@ bool UpdateSharedTexture(Context& context, SharedTexture& texture, UINT width, U
    if (texture.resource_11 && texture.width == width && texture.height == height && texture.format == format && (texture.uav_11 != nullptr) == unordered_access)
       return true;
    return CreateSharedTexture(context, texture, width, height, format, unordered_access);
+}
+
+void ReleaseTextures(Context& context, std::span<const TextureSlot> slots)
+{
+   if (!context.initialized || context.poisoned)
+      return;
+   for (const TextureSlot slot : slots)
+   {
+      context.textures[size_t(slot)] = {};
+      Resources::Allocator::D3D11::Release(context.device_11.Get(), GetKey(size_t(slot)), GetSharedWith(context));
+      if (slot == TextureSlot::Depth)
+      {
+         context.depth_source.Reset();
+         context.depth_source_srv.Reset();
+      }
+   }
 }
 
 bool UpdateSharedTextureFrom(Context& context, SharedTexture& texture, ID3D11Resource* source, bool is_depth, bool unordered_access)
@@ -291,7 +313,8 @@ namespace {
 bool CopyDepth(Context& context, SharedTexture& texture, ID3D11DeviceContext* device_context, ID3D11Resource* source)
 {
    const Shaders::D3D11::Live* live_cs = Resources::Database::D3D11::GetShader(context.device_11.Get(), COPY_DEPTH_CS_HASH);
-   if (!live_cs || !live_cs->object)
+   context.waits_for_shader = !live_cs || !live_cs->object;
+   if (context.waits_for_shader)
       return false;
    auto* depth_copy_cs = static_cast<ID3D11ComputeShader*>(live_cs->object.Get());
 
@@ -345,6 +368,7 @@ bool CopyInput(Context& context, TextureSlot slot, ID3D11DeviceContext* device_c
 {
    if (!source || !device_context || slot >= TextureSlot::Output)
       return false;
+   context.waits_for_shader = false;
    const size_t index = size_t(slot);
    // SRBridgeHelper receives R32_FLOAT from the host, with no game shader database.
    const bool is_depth = slot == TextureSlot::Depth && !context.depth_already_converted;

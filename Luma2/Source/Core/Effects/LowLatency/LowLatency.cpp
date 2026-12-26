@@ -1,8 +1,10 @@
 #include "Effects/LowLatency/LowLatencyModule.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -17,6 +19,7 @@
 #include "Effects/LowLatency/LowLatencyKeys.hpp"
 #include "Effects/LowLatency/LowLatencyPolicy.hpp"
 #include "Effects/LowLatency/NvapiReflex.hpp"
+#include "Effects/LowLatency/PresentPacer.hpp"
 #include "Game/GameRegistry.hpp"
 #include "Hooks/DeviceProxy.hpp"
 #include "Hooks/HookScope.hpp"
@@ -36,7 +39,6 @@ constexpr bool MARKS_WHEN_OFF = true;
 #else
 constexpr bool MARKS_WHEN_OFF = false;
 #endif
-constexpr uint32_t VENDOR_NVIDIA = 0x10DE;
 
 constexpr std::array<std::string_view, size_t(Mode::Count)> MODE_LABELS = {"Off", "On", "On + Boost"};
 
@@ -100,7 +102,7 @@ PresentConditions GetConditions(IDXGISwapChain* swapchain, const DeviceState& st
       .fg_owns_latency = FG::D3D12::OwnsLatency(swapchain),
       .native_fg = Compatibility::HasNativeFg(),
       .via_d3d12_proxy = Proxy::IsProxied(swapchain),
-      .xell_on_nvidia = visible && state.vendor_id == VENDOR_NVIDIA && FG::D3D12::GetSwapchainType(visible) == FG::Type::XeSSFG &&
+      .xell_on_nvidia = visible && state.vendor_id == FG::VENDOR_NVIDIA && FG::D3D12::GetSwapchainType(visible) == FG::Type::XeSSFG &&
          FG::GetRuntimeInfo().generating,
       .force_pacer = IsPacerForced(),
    };
@@ -162,6 +164,41 @@ void PublishInfo(DeviceState& state, const PresentConditions& conditions, Mode m
 #else
    current_latency_ms = 0.0;
 #endif
+}
+
+// Before the present: picks who lowers its latency
+void StartFrame(DeviceState& state, const PresentConditions& conditions)
+{
+   const Plan plan = GetPlan(conditions, state.session.GetState(), GetMode());
+   const bool reflex_was_running = std::exchange(state.plan, plan).runs_reflex;
+   if (plan.runs_reflex != reflex_was_running && state.presents != 0)
+   {
+      if (!plan.runs_reflex)
+         state.session.Pause();
+      else
+      {
+         if (state.dlss_g_owned)
+            state.reflex.ResetFrameGenerationMultiplier();
+         state.session.Restart();
+      }
+   }
+   state.presents++;
+   if (plan.runs_reflex)
+      state.session.BeginPresent();
+}
+
+// After it: sleeps
+void FinishFrame(DeviceState& state, const PresentConditions& conditions)
+{
+   const Mode mode = GetMode();
+   if (state.plan.runs_reflex)
+   {
+      const double presented_ms = GetTimeMs();
+      state.session.FinishPresent(IsPacerForced() ? Mode::Off : mode);
+      state.reflex_sleep_ms = std::lerp(state.reflex_sleep_ms, GetTimeMs() - presented_ms, 0.05);
+   }
+   state.pacer.FinishPresent();
+   PublishInfo(state, conditions, mode);
 }
 
 std::optional<std::string> GetDisabledReason()
@@ -242,7 +279,7 @@ void Register()
 
 bool IsNeeded()
 {
-   return options.enable && (Game::Registry::HasSupportedApi({Api::D3D11}) || Game::Registry::HasSupportedApi({Api::D3D12}));
+   return options.enable && Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12});
 }
 
 Mode GetMode()
@@ -289,7 +326,7 @@ void OnSwapchainDestroyed(const IDXGISwapChain* swapchain)
          entry.value->swapchain = nullptr;
 }
 
-void BeginPresent(IDXGISwapChain* swapchain, const PresentQueue& queue, Device device)
+void BeginPresent(IDXGISwapChain* swapchain, const std::variant<ID3D11Device*, ID3D12CommandQueue*>& queue, Device device)
 {
    if (!IsNeeded())
       return;
@@ -303,43 +340,19 @@ void BeginPresent(IDXGISwapChain* swapchain, const PresentQueue& queue, Device d
       swapchain->GetDesc(&desc);
       state->reflex.SetTarget(GetNativeDevice(device), desc.OutputWindow);
    }
-   const PresentConditions conditions = GetConditions(swapchain, *state);
-   const Plan plan = GetPlan(conditions, state->session.GetState(), GetMode());
-   const bool reflex_was_running = std::exchange(state->plan, plan).runs_reflex;
-   if (plan.runs_reflex != reflex_was_running && state->presents != 0)
-   {
-      if (!plan.runs_reflex)
-         state->session.Pause();
-      else
-      {
-         if (state->dlss_g_owned)
-            state->reflex.ResetFrameGenerationMultiplier();
-         state->session.Restart();
-      }
-   }
+   StartFrame(*state, GetConditions(swapchain, *state));
    state->dlss_g_owned = FG::D3D12::GetSwapchainType(swapchain) == FG::Type::DlssG;
-   state->presents++;
-   if (plan.runs_reflex)
-      state->session.BeginPresent();
-   if (plan.paces)
+   if (state->plan.paces)
       state->pacer.BeginPresent(queue);
 }
 
 void FinishPresent(IDXGISwapChain* swapchain, Device device)
 {
    DeviceState* const state = IsNeeded() ? FindState(device) : nullptr;
-   if (!state || state->swapchain != swapchain || state->presents == 0)
-      return;
-   const Mode mode = GetMode();
-   if (state->plan.runs_reflex)
-   {
-      const double presented_ms = GetTimeMs();
-      state->session.FinishPresent(IsPacerForced() ? Mode::Off : mode);
-      state->reflex_sleep_ms = std::lerp(state->reflex_sleep_ms, GetTimeMs() - presented_ms, 0.05);
-   }
-   state->pacer.FinishPresent();
-   PublishInfo(*state, GetConditions(swapchain, *state), mode);
+   if (state && state->swapchain == swapchain && state->presents != 0)
+      FinishFrame(*state, GetConditions(swapchain, *state));
 }
+
 } // namespace LowLatency
 } // namespace Effects
 } // namespace Luma

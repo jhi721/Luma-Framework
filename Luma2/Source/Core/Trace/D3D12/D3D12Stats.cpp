@@ -5,9 +5,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <filesystem>
 #include <format>
-#include <fstream>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -21,15 +19,12 @@
 
 #include "Hooks/ObjectLifetime.hpp"
 #include "Resources/D3D12/D3D12ResourceDatabase.hpp"
-#include "Shaders/ShaderContainer.hpp"
 #include "Shaders/D3D12/D3D12PipelineLibrary.hpp"
 #include "Shaders/D3D12/D3D12Variants.hpp"
 #include "Shaders/ShaderVariants.hpp"
 #include "Shaders/ShaderStore.hpp"
-#include "System/JobQueue.hpp"
-#include "System/Paths.hpp"
 #include "Utils/Hash.hpp"
-#include "Trace/FrameCapture.hpp"
+#include "Trace/Stats.hpp"
 #include "Log/Log.hpp"
 
 namespace Luma {
@@ -61,15 +56,13 @@ enum class Counter : uint8_t
    Count,
 };
 
-constexpr std::array<std::string_view, size_t(Counter::Count)> COUNTER_NAMES = {"view_writes_shader_visible", "view_writes_cpu", "copy_calls_shader_visible",
+FrameCounters<Counter> counters({"view_writes_shader_visible", "view_writes_cpu", "copy_calls_shader_visible",
    "copied_shader_visible", "copy_calls_cpu", "copied_cpu", "draws", "dispatches", "executed_lists", "execute_indirect", "bundles", "resets",
-   "recording_threads"};
-
-std::array<std::atomic<uint64_t>, size_t(Counter::Count)> frame_counters = {};
+   "recording_threads"});
 
 void Add(Counter counter, uint64_t value = 1)
 {
-   frame_counters[size_t(counter)].fetch_add(value, std::memory_order_relaxed);
+   counters.Add(counter, value);
 }
 
 // The binds since the previous draw on a list, in the order of their first occurrence: 2 bits per kind
@@ -124,11 +117,6 @@ std::vector<size_t> library_sizes;
 uint32_t library_hits = 0;
 uint32_t library_misses = 0;
 std::string device_info;
-std::set<DWORD> recording_threads; // This frame
-// Presenting thread
-std::array<uint64_t, size_t(Counter::Count)> totals = {};
-std::array<uint64_t, size_t(Counter::Count)> maxima = {};
-uint64_t frames = 0;
 // Presenting thread: the last frame capture written with the report
 uint64_t written_capture = 0;
 // Lock order: never held with another
@@ -253,63 +241,10 @@ std::string GetOrderName(uint8_t code)
    return name.empty() ? "-" : name;
 }
 
-std::string Quote(std::string_view text)
-{
-   std::string quoted = "\"";
-   for (const char c : text)
-   {
-      if (c == '"' || c == '\\')
-         quoted += '\\';
-      quoted += c;
-   }
-   return quoted + '"';
-}
-
-template <typename Map>
-std::string ToObject(const Map& map)
-{
-   std::string text = "{";
-   for (const auto& [key, value] : map)
-      text += std::format("{}{}: {}", text.size() > 1 ? ", " : "", Quote(key), value);
-   return text + "}";
-}
-
 // Without `mutex`: the database and variants have locks of their own
 std::string DescribeShaders()
 {
-   std::string text;
-   std::map<std::string, uint32_t> targets;
-   uint32_t dxil = 0;
-   std::vector<std::string> hashes;
-   for (const Shaders::Database::Shader* shader : Shaders::Database::GetShaders())
-   {
-      hashes.push_back(std::format("\"0x{:08X} {}\"", shader->hash, shader->target));
-      targets[shader->target.empty() ? "unknown" : shader->target]++;
-      const std::optional<Shaders::Container::Program> program = Shaders::Container::GetProgram(shader->bytecode);
-      dxil += program && program->dxil;
-   }
-   text += std::format("  \"shader_targets\": {},\n  \"dxil_shaders\": {},\n", ToObject(targets), dxil);
-   std::ranges::sort(hashes);
-   std::string hash_list;
-   for (const std::string& hash : hashes)
-      hash_list += std::format("{}{}", hash_list.empty() ? "" : ", ", hash);
-   text += std::format("  \"shader_hashes\": [{}],\n", hash_list);
-
-   std::string found;
-   std::string missing;
-   std::set<uint32_t> replaced;
-   for (const std::shared_ptr<Shaders::Store>& store : Shaders::GetStores())
-   {
-      for (const Shaders::Variants::Variant& variant : Shaders::Variants::GetAll(*store))
-         replaced.insert(variant.hash);
-   }
-   for (const uint32_t hash : replaced)
-   {
-      std::string& hash_text = Shaders::Database::Find(hash) ? found : missing;
-      hash_text += std::format("{}\"0x{:08X}\"", hash_text.empty() ? "" : ", ", hash);
-   }
-   text += std::format("  \"replaced_hashes_created\": [{}],\n  \"replaced_hashes_not_created\": [{}],\n", found, missing);
-
+   std::string text = Stats::DescribeShaders();
    const Shaders::Variants::D3D12::Stats variants = Shaders::Variants::D3D12::GetStats();
    const Shaders::PipelineLibrary::D3D12::Stats library = Shaders::PipelineLibrary::D3D12::GetStats();
    const Resources::Database::D3D12::Stats ring = Resources::Database::D3D12::GetStats();
@@ -321,22 +256,11 @@ std::string DescribeShaders()
    return text;
 }
 
-// Where the shader lists go in a report, filled on the job
-constexpr std::string_view SHADERS_MARKER = "\x01shaders\x01";
-
 // Under `mutex`. Shader descriptions are gathered separately without this lock.
 std::string BuildReport(const std::string& shaders)
 {
-   std::string text = std::format("{{\n  \"frames\": {},\n  \"device\": {},\n", frames, Quote(device_info));
-
-   std::map<std::string, std::string> averages;
-   std::map<std::string, uint64_t> peaks;
-   for (size_t i = 0; i < size_t(Counter::Count); i++)
-   {
-      averages[std::string(COUNTER_NAMES[i])] = std::format("{:.1f}", frames ? double(totals[i]) / double(frames) : 0.0);
-      peaks[std::string(COUNTER_NAMES[i])] = maxima[i];
-   }
-   text += std::format("  \"per_frame_average\": {},\n  \"per_frame_max\": {},\n", ToObject(averages), ToObject(peaks));
+   std::string text = std::format("{{\n  \"frames\": {},\n  \"device\": {},\n", counters.GetFrames(), Quote(device_info));
+   text += counters.Describe();
 
    for (size_t dispatch = 0; dispatch < 2; dispatch++)
    {
@@ -521,7 +445,7 @@ void RecordReset(ID3D12GraphicsCommandList* command_list)
    if (ListOrder* order = Hooks::Lifetime::GetOrCreateStateCached<ListOrder>(command_list))
       *order = {};
    std::scoped_lock lock(mutex);
-   recording_threads.insert(GetCurrentThreadId());
+   counters.AddRecordingThread(GetCurrentThreadId());
 }
 
 void RecordBind(ID3D12GraphicsCommandList* command_list, Bind bind)
@@ -561,23 +485,10 @@ void RecordExecute(UINT count)
 void CountFrame()
 {
    // Describe shaders on the job: walking every shader at a present stalls it.
-   bool write = false;
-   if (const std::shared_ptr<const Capture::Frame> capture = Capture::GetLast(); capture && capture->id != written_capture)
-   {
-      written_capture = capture->id;
-      write = true;
-   }
+   const bool write = HasNewCapture(written_capture);
    {
       std::scoped_lock lock(mutex);
-      frame_counters[size_t(Counter::RecordingThreads)].store(recording_threads.size(), std::memory_order_relaxed);
-      recording_threads.clear();
-      for (size_t i = 0; i < size_t(Counter::Count); i++)
-      {
-         const uint64_t value = frame_counters[i].exchange(0, std::memory_order_relaxed);
-         totals[i] += value;
-         maxima[i] = std::max(maxima[i], value);
-      }
-      frames++;
+      counters.CountFrame();
    }
    if (write)
       Write();
@@ -586,19 +497,7 @@ void CountFrame()
 std::filesystem::path Write()
 {
    std::scoped_lock lock(mutex);
-   System::Jobs::Queue(
-      "D3D12 stats",
-      [report = BuildReport(std::string(SHADERS_MARKER))]() mutable {
-         // The shader lists from here (the database and variants are read from any thread)
-         if (const size_t at = report.find(SHADERS_MARKER); at != std::string::npos)
-            report.replace(at, SHADERS_MARKER.size(), DescribeShaders());
-         std::error_code error;
-         std::filesystem::create_directories(System::Paths::GetDump(), error);
-         std::ofstream file(System::Paths::GetDump() / L"D3D12Stats.json", std::ios::binary | std::ios::trunc);
-         file << report;
-      },
-      [] { return System::Jobs::Outcome{}; }, System::Jobs::Priority::Low);
-   return System::Paths::GetDump() / L"D3D12Stats.json";
+   return WriteReport(L"D3D12Stats.json", BuildReport(std::string(SHADERS_MARKER)), &DescribeShaders);
 }
 
 bool HasData()

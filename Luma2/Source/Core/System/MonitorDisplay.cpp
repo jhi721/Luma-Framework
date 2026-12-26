@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <format>
 #include <mutex>
@@ -36,14 +37,34 @@ struct alignas(4) DisplayConfigSetSdrWhiteLevel
    BYTE final_value;
 };
 
-// Luma's own factory, from the system's dxgi.dll: the game's may be a proxy's
-ComPtr<IDXGIFactory1> factory;
-bool first_change_query = true;
+// Luma's own factory, from the system's dxgi.dll: the game's may be a proxy's. Never destroyed: DXGI raises an exception when the process's last
+// factory is released while its DLLs are unloaded.
+auto& factory = *new ComPtr<IDXGIFactory1>;
+std::atomic<uint32_t> change_count = 0; // Factories that went stale
+std::atomic<bool> wants_hdr10_plus = false;
+
+void CountChange()
+{
+   change_count++;
+   static uint64_t window_start = 0;
+   static uint32_t changes = 0;
+   static bool reported = false;
+   const uint64_t now = GetTickCount64();
+   if (now - window_start > 1000)
+   {
+      window_start = now;
+      changes = 0;
+   }
+   if (++changes == 10 && !std::exchange(reported, true))
+      Log::Warning("Display: the display configuration changed 10 times in a second (DXGI's factory keeps going stale), each change queries the display again");
+}
 
 IDXGIFactory1* EnsureFactory()
 {
    if (factory && factory->IsCurrent())
       return factory.Get();
+   if (factory)
+      CountChange();
    using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
    static const auto CREATE = reinterpret_cast<CreateFactory>(Modules::FindExport(Modules::FindSystemModule(L"dxgi.dll"), "CreateDXGIFactory1"));
    factory.Reset();
@@ -246,9 +267,11 @@ void EngageHdr10PlusGaming(NvapiDisplay& display)
 
 void UpdateHdr10PlusGaming(const Info* display, bool hdr)
 {
+   const bool enable = display && display->hdr_enabled && hdr;
+   if (wants_hdr10_plus.exchange(enable) != enable)
+      Log::Info("Display: HDR10+ Gaming is {} of the monitor", enable ? "asked" : "no longer asked");
 #if LUMA_USE_NVAPI
    std::scoped_lock lock(nvapi_mutex);
-   const bool enable = display && display->hdr_enabled && hdr;
    for (NvapiDisplay& previous : nvapi_displays)
    {
       const bool same_monitor = display && display->monitor == previous.monitor;
@@ -260,9 +283,16 @@ void UpdateHdr10PlusGaming(const Info* display, bool hdr)
 #endif
 }
 
+bool WantsHdr10PlusGaming()
+{
+   return wants_hdr10_plus;
+}
+
 Info Query(HWND window, IDXGIOutput* output)
 {
    Info info;
+   EnsureFactory();
+   info.change = change_count; // Before the queries: a change during them counts as a later one
    info.monitor = GetMonitor(window);
    const std::optional<DISPLAYCONFIG_PATH_INFO> path = FindPath(info.monitor);
    bool known = false;
@@ -323,25 +353,12 @@ Info Query(HWND window, IDXGIOutput* output)
    return info;
 }
 
-bool HasChanged()
+bool HasChanged(const Info& queried)
 {
-   const bool first = std::exchange(first_change_query, false);
    // Without a factory there is no change signal: avoid re-querying on every present
-   if (!first && (!factory || factory->IsCurrent()))
-      return false;
-   EnsureFactory();
-   static uint64_t window_start = 0;
-   static uint32_t changes = 0;
-   static bool reported = false;
-   const uint64_t now = GetTickCount64();
-   if (now - window_start > 1000)
-   {
-      window_start = now;
-      changes = 0;
-   }
-   if (++changes == 10 && !std::exchange(reported, true))
-      Log::Warning("Display: the display configuration changed 10 times in a second (DXGI's factory keeps going stale), each change queries the display again");
-   return true;
+   if (factory)
+      EnsureFactory();
+   return queried.change != change_count;
 }
 
 bool SetHdrEnabled(HWND window, bool enabled)

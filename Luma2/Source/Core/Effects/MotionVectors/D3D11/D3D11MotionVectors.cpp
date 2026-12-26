@@ -531,26 +531,6 @@ ShaderCode FindCode(State& state, uint32_t hash, bool vertex)
    return code;
 }
 
-const char* GetName(PixelPatch patch)
-{
-   switch (patch)
-   {
-   case PixelPatch::MotionVectors: return "motion vectors";
-   case PixelPatch::MaskAlpha: return "mask (alpha blended)";
-   case PixelPatch::MaskAdditive: return "mask (additive)";
-   case PixelPatch::MaskAdditiveOne: return "mask (ONE / ONE)";
-   case PixelPatch::MaskPremultiplied: return "mask (premultiplied)";
-   case PixelPatch::Blended: return "blended motion vectors";
-   case PixelPatch::BlendedMask: return "blended motion vectors and mask";
-   case PixelPatch::Game0: return "game patch 0";
-   case PixelPatch::Game1: return "game patch 1";
-   case PixelPatch::Game2: return "game patch 2";
-   case PixelPatch::Game3: return "game patch 3";
-   case PixelPatch::Count: break;
-   }
-   return "?";
-}
-
 // Every build logs the unexpected failures (bug reports). The expected refusals are a screen space vertex shader and a pixel shader
 // without a clip offered to the coverage patch. Development also logs every patched shader. A patched shader's note (the coverage's
 // "inward only") is in `error` too.
@@ -1867,65 +1847,6 @@ bool PrepareJitterDraw(State& state, const Game::D3D11::Call& call, ShaderHashes
    return true;
 }
 } // namespace
-
-// ---- Matrix44D ----
-
-Matrix44D Matrix44D::GetTransposed() const
-{
-   Matrix44D result;
-   for (size_t row = 0; row < 4; row++)
-   {
-      for (size_t column = 0; column < 4; column++)
-         result.m[row * 4 + column] = m[column * 4 + row];
-   }
-   return result;
-}
-
-Matrix44D Matrix44D::GetInverted() const
-{
-   // By the 2x2 minors of its upper and lower rows
-   const std::array<double, 6> upper = {m[0] * m[5] - m[4] * m[1], m[0] * m[6] - m[4] * m[2], m[0] * m[7] - m[4] * m[3], m[1] * m[6] - m[5] * m[2], m[1] * m[7] - m[5] * m[3], m[2] * m[7] - m[6] * m[3]};
-   const std::array<double, 6> lower = {m[8] * m[13] - m[12] * m[9], m[8] * m[14] - m[12] * m[10], m[8] * m[15] - m[12] * m[11], m[9] * m[14] - m[13] * m[10], m[9] * m[15] - m[13] * m[11], m[10] * m[15] - m[14] * m[11]};
-   const double scale = 1.0 / (upper[0] * lower[5] - upper[1] * lower[4] + upper[2] * lower[3] + upper[3] * lower[2] - upper[4] * lower[1] + upper[5] * lower[0]);
-   Matrix44D result;
-   result.m = {
-      m[5] * lower[5] - m[6] * lower[4] + m[7] * lower[3],
-      -m[1] * lower[5] + m[2] * lower[4] - m[3] * lower[3],
-      m[13] * upper[5] - m[14] * upper[4] + m[15] * upper[3],
-      -m[9] * upper[5] + m[10] * upper[4] - m[11] * upper[3],
-      -m[4] * lower[5] + m[6] * lower[2] - m[7] * lower[1],
-      m[0] * lower[5] - m[2] * lower[2] + m[3] * lower[1],
-      -m[12] * upper[5] + m[14] * upper[2] - m[15] * upper[1],
-      m[8] * upper[5] - m[10] * upper[2] + m[11] * upper[1],
-      m[4] * lower[4] - m[5] * lower[2] + m[7] * lower[0],
-      -m[0] * lower[4] + m[1] * lower[2] - m[3] * lower[0],
-      m[12] * upper[4] - m[13] * upper[2] + m[15] * upper[0],
-      -m[8] * upper[4] + m[9] * upper[2] - m[11] * upper[0],
-      -m[4] * lower[3] + m[5] * lower[1] - m[6] * lower[0],
-      m[0] * lower[3] - m[1] * lower[1] + m[2] * lower[0],
-      -m[12] * upper[3] + m[13] * upper[1] - m[14] * upper[0],
-      m[8] * upper[3] - m[9] * upper[1] + m[10] * upper[0],
-   };
-   for (double& value : result.m)
-      value *= scale;
-   return result;
-}
-
-Matrix44D operator*(const Matrix44D& a, const Matrix44D& b)
-{
-   Matrix44D result;
-   for (size_t row = 0; row < 4; row++)
-   {
-      for (size_t column = 0; column < 4; column++)
-      {
-         double sum = 0.0;
-         for (size_t k = 0; k < 4; k++)
-            sum += a.m[row * 4 + k] * b.m[k * 4 + column];
-         result.m[row * 4 + column] = sum;
-      }
-   }
-   return result;
-}
 
 // ---- Init ----
 

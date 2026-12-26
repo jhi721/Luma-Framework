@@ -293,11 +293,6 @@ Hooks::D3D11::Functions GetRequestedFunctions()
    return functions;
 }
 
-Hooks::Vulkan::Functions GetRequestedVulkanFunctions()
-{
-   return {};
-}
-
 void LogDeclarations()
 {
    const Info& info = declarations.info;

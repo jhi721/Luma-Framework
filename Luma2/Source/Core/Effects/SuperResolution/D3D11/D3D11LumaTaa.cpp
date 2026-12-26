@@ -135,8 +135,7 @@ bool UpdateSettings(State& state, ID3D11DeviceContext* context, const SettingsDa
       return false;
    if (!Supports(settings))
    {
-      if (!std::exchange(state.logged_unsupported_settings, true))
-         Log::Warning("SR: Luma TAA doesn't support a render resolution above the output's: the game's own anti-aliasing runs instead");
+      state.refusal = {"the render resolution is above the output's"};
       return false;
    }
    if (state.resources.cbuffer && SharesResources(state.settings, settings))
@@ -152,6 +151,7 @@ bool UpdateSettings(State& state, ID3D11DeviceContext* context, const SettingsDa
    if (!CreateResources(device.Get(), context, settings, state.resources))
    {
       ReleaseResources(state);
+      state.refusal = {"the device has no memory for its textures", true};
       return false;
    }
    state.settings = settings;
@@ -161,8 +161,13 @@ bool UpdateSettings(State& state, ID3D11DeviceContext* context, const SettingsDa
 bool Evaluate(State& state, ID3D11DeviceContext* context, const DrawInputs<ID3D11Resource>& inputs, const DrawParams& params)
 {
    const SettingsData& settings = state.settings;
-   if (!context || !state.resources.cbuffer || !HasRequiredInputs(inputs) || !Supports(settings, params))
+   if (!context || !state.resources.cbuffer || !HasRequiredInputs(inputs))
       return false;
+   if (!Supports(settings, params))
+   {
+      state.refusal = {"the draw's render resolution isn't one that the game announced", true}; // It may announce it a frame later
+      return false;
+   }
    Hooks::Scope::Guard scope;
    ComPtr<ID3D11Device> device;
    context->GetDevice(&device);
@@ -176,14 +181,20 @@ bool Evaluate(State& state, ID3D11DeviceContext* context, const DrawInputs<ID3D1
 
    if (!UpdateView(device.Get(), inputs.source_color, state.color) || !UpdateView(device.Get(), inputs.depth_buffer, state.depth) ||
       !UpdateView(device.Get(), inputs.motion_vectors, state.motion_vectors) || !UpdateView(device.Get(), inputs.output_color, state.output))
+   {
+      state.refusal = {"the device made no views of the game's images", true};
       return false;
+   }
    if (!inputs.bias_mask || !UpdateView(device.Get(), inputs.bias_mask, state.reactive_mask))
       state.reactive_mask.Reset();
 
    Resources& resources = state.resources;
    D3D11_MAPPED_SUBRESOURCE mapped = {};
    if (FAILED(context->Map(resources.cbuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+   {
+      state.refusal = {"its constants couldn't be written", true};
       return false;
+   }
    const Constants constants = BeginDraw(state.history, settings, params, state.reactive_mask != nullptr);
    std::memcpy(mapped.pData, &constants, sizeof(constants));
    context->Unmap(resources.cbuffer.Get(), 0);

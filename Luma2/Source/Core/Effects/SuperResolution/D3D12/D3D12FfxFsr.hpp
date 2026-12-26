@@ -1,11 +1,13 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 #include <Windows.h>
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include "Effects/SuperResolution/SuperResolutionFallback.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
 #include "Hooks/D3D12/D3D12Lifetime.hpp"
 
@@ -33,7 +35,7 @@ struct State
    int phase_count = 16;
    bool spoof_amd = false;
    ::FidelityFX::Fsr4ModelSupport model_support;
-   uint32_t logged_errors = 0;
+   std::optional<Refusal> refusal; // Why the last draw failed
 };
 
 bool Init(State& state, ID3D12Device* device, bool want_fsr4);

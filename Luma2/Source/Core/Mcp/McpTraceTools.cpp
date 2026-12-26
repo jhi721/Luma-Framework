@@ -247,7 +247,7 @@ struct TraceCpuAccess
    std::string api_function;
    std::optional<std::string> map_type;
    uint32_t subresource = 0;
-   std::optional<std::array<uint32_t, 6>> dest_box;
+   std::optional<std::array<uint64_t, 6>> dest_box;
    uint32_t row_pitch = 0;
    uint32_t depth_pitch = 0;
 };
@@ -599,6 +599,13 @@ void PopulateMirrorInfo(Reply& reply, const Trace::Capture::Resource& resource)
    if (resource.in_place_from)
       reply.in_place_from = std::string(Utils::Format::GetName(DXGI_FORMAT(*resource.in_place_from)));
    reply.in_place_game_size = resource.in_place_game_size;
+   const auto set_origin = [&](const Resources::Chains::Origin& origin) {
+      reply.mirror_origin = std::string(Resources::Chains::GetOriginName(origin.kind));
+      if (origin.shader_hash != 0)
+         reply.mirror_origin_shader = FormatHash(origin.shader_hash);
+   };
+   if (resource.in_place_origin)
+      set_origin(*resource.in_place_origin);
    reply.mirror = resource.mirror;
    if (!resource.mirror_info)
       return;
@@ -612,9 +619,7 @@ void PopulateMirrorInfo(Reply& reply, const Trace::Capture::Resource& resource)
    reply.mirror_size = info.size;
    if (info.is_scaled)
       reply.mirror_scale = info.scale;
-   reply.mirror_origin = std::string(Resources::Chains::GetOriginName(info.origin.kind));
-   if (info.origin.shader_hash != 0)
-      reply.mirror_origin_shader = FormatHash(info.origin.shader_hash);
+   set_origin(info.origin);
 }
 
 Replies::TraceView ToReply(const Trace::Capture::View& view)

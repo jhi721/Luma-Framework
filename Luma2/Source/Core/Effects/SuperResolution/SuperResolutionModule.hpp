@@ -56,6 +56,16 @@ constexpr std::string_view GetTypeName(Type type)
    }
 }
 
+// Where the provider's messages are: in a 32 bit game all but Luma TAA run in the helper
+constexpr std::string_view GetLogName([[maybe_unused]] Type type)
+{
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   if (type != Type::LumaTaa)
+      return "Luma-Upscaler.log";
+#endif
+   return "Luma.log";
+}
+
 constexpr bool MatchesProvider(Provider provider, Type type)
 {
    switch (provider)
@@ -89,7 +99,7 @@ struct SettingsData
    uint32_t max_render_height = 1;
    uint32_t luma_taa_quality = 1; // 0 Low, 1 Medium, 2 High
 
-   bool operator==(const SettingsData& other) const;
+   bool operator==(const SettingsData&) const = default;
 };
 
 struct Capabilities
@@ -101,6 +111,11 @@ struct Capabilities
    std::string provider_version;
    uint32_t fsr4_supported_models = 0;
    bool requires_dx12_interop = false;
+   std::string refusal; // Why it can't run what the game draws, empty when it can. Another one runs until it's asked again.
+   uint32_t retry_seconds = 0; // Until then it isn't asked again
+   bool can_try = true; // While another one runs. Otherwise it only comes back when the user picks it.
+   bool prepared = true; // The 64 bit helper can draw with it at once. Another one draws until then.
+   bool preparing = false; // It's making its pipelines now
 };
 
 struct DrawParams
@@ -185,6 +200,7 @@ constexpr float HaltonSequence(uint32_t index, uint32_t base)
 struct Record
 {
    std::array<Capabilities, TYPE_COUNT> capabilities = {};
+   std::optional<Provider> provider; // The user's choice, which only a present changes
    Type active_provider = Type::None;
    bool drew_this_frame = false;
    // A provider change or a failed draw: the next draw that succeeds starts the provider's history again
@@ -240,14 +256,24 @@ bool HasRequiredInputs(const DrawInputs<Resource>& inputs)
    return true;
 }
 
+// DLSS has no use for the masks. The game may tag them only for the others, such as the Luma TAA that stands in while the helper prepares DLSS.
+constexpr bool IsRead(Type type, uint64_t key)
+{
+   return type != Type::Dlss || (key != Resources::Database::Sr::REACTIVE && key != Resources::Database::Sr::TRANSPARENCY);
+}
+
 void PublishRecord(const Record& record);
 // Once the providers are initialized
 void ChooseActiveProvider(Record& record);
+// After the capabilities changed before a draw
+void UpdateActiveProvider(Record& record);
 // At the device's present: the user's choice applied, SRType and the sampler LOD bias set, the record published, the frame's draw
 // forgotten
 void UpdateAtPresent(Record& record, Device device);
-// Empty without an active provider, or below its minimum size
-std::optional<Prepared> PrepareDraw(const Record& record, Device device, const DrawOverrides& overrides);
+// Whether that present counts for Providers::ReleaseUnselected
+bool CanReleaseUnselected(const Record& record);
+// For the active provider, or one that may become it. Empty without one, or below its minimum size.
+std::optional<Prepared> PrepareDraw(const Record& record, Type type, Device device, const DrawOverrides& overrides);
 void FinishDraw(Record& record, Device device, const Prepared& prepared, bool succeeded);
 #if DEVELOPMENT
 Trace::Capture::SrInfo DescribeDraw(const Record& record, const Prepared& prepared, bool succeeded, bool copy_back);
@@ -255,7 +281,12 @@ Trace::Capture::SrInfo DescribeDraw(const Record& record, const Prepared& prepar
 
 float GetMipLODBias(float render_height, float output_height);
 
+// The supported ones in the order they're wanted: the user's choice, then Auto's. Type::None after the last.
+std::array<Type, TYPE_COUNT> GetProviderOrder(Provider provider, const std::array<Capabilities, TYPE_COUNT>& backends);
 Type GetAutoProvider(const std::array<Capabilities, TYPE_COUNT>& backends);
+// The first of the order that isn't refused. The saved choice stays what the user picked.
+Type GetWantedType(Provider provider, const std::array<Capabilities, TYPE_COUNT>& backends);
+// That one once the 64 bit helper can draw with it, Luma TAA until then
 Type ResolveActiveProvider(Provider provider, const std::array<Capabilities, TYPE_COUNT>& backends);
 SettingsData BuildSettingsData(const Options& options, const Resolutions& resolutions, const DrawOverrides& overrides);
 DrawParams BuildDrawParams(const Resolutions& resolutions, const Camera& camera, const Timing& timing, const DrawOverrides& overrides);
@@ -275,6 +306,26 @@ Hooks::D3D12::Functions GetD3D12Functions();
 // Runtime status snapshot (any thread) for UI, luma_status, and luma_sr_state
 void PublishRuntimeInfo(const RuntimeInfo& info);
 RuntimeInfo GetRuntimeInfo();
+// Why the user's choice, or Auto's first one, doesn't run. Empty when it does, or isn't known yet.
+std::string GetRefusal(const RuntimeInfo& info);
+// That the user's provider is being prepared, and what runs until then. Empty when it isn't.
+std::string GetPreparationStatus(const RuntimeInfo& info);
+// When that one is asked again, empty when it isn't
+std::string GetRetry(const RuntimeInfo& info);
+
+// What the user picked for the providers: after a change, what they refused is asked again
+struct Selection
+{
+   Provider provider = Provider::None;
+   uint32_t dlss_preset = 0;
+   int32_t fsr4_model = 0;
+   int32_t luma_taa_quality = 0;
+   int32_t auto_exposure = 0;
+
+   bool operator==(const Selection&) const = default;
+};
+
+Selection GetSelection();
 std::array<bool, size_t(Provider::Count)> GetD3D11InteropRequirements();
 } // namespace SR
 } // namespace Effects

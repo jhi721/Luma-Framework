@@ -32,12 +32,19 @@ struct Define
    friend bool operator==(const Define&, const Define&) = default;
 };
 
+struct SourceFile
+{
+   std::filesystem::path path;
+   std::string text;
+   std::filesystem::file_time_type write_time{};
+};
+
 struct Preprocessed
 {
    std::string text;
    std::string messages;
    bool failed = false;
-   std::vector<std::filesystem::path> dependencies;
+   std::vector<SourceFile> sources; // The files it read, for Compile
 };
 
 struct Compiled
@@ -82,6 +89,7 @@ struct ConstantBuffer
    std::string name;
    uint32_t slot = 0;
    uint32_t size = 0;
+   uint32_t space = 0; // D3D layouts are space 0's only
    std::vector<Variable> variables;
 };
 #endif
@@ -91,9 +99,13 @@ bool IsSignedDxil(std::span<const uint8_t> bytecode);
 std::expected<Bytecode, std::string> SignDxil(std::span<const uint8_t> bytecode);
 DxcStatus GetDxcStatus();
 
+// The file's text, from `sources` or read into them. Each file is read once.
+std::optional<std::string> ReadPath(std::vector<SourceFile>& sources, const std::filesystem::path& path);
+
 Preprocessed Preprocess(std::span<const std::filesystem::path> roots, std::string_view file, std::span<const Define> defines, std::string_view target = {});
+// `sources`: the preprocessor's, so that an edit between the two isn't cached as the older text's bytecode. Files it doesn't have are added.
 Compiled Compile(std::span<const std::filesystem::path> roots, std::string_view file, std::span<const Define> defines, std::string_view target,
-   std::string_view entry);
+   std::string_view entry, std::vector<SourceFile>& sources);
 
 // D3DReflect: `iid` is the API's reflection interface. False if FXC isn't there or the bytecode has no reflection data.
 bool Reflect(std::span<const uint8_t> bytecode, REFIID iid, void** reflector);

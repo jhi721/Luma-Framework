@@ -1,11 +1,13 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 #include <Windows.h>
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include "Effects/SuperResolution/SuperResolutionFallback.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
 
 namespace Luma {
@@ -33,10 +35,11 @@ struct State
    void* fn_query = nullptr;
    void* fn_dispatch = nullptr;
    void* context = nullptr;
+   uint64_t last_use = 0; // The interop's fence
    int phase_count = 16;
    bool spoof_amd = false;
    ::FidelityFX::Fsr4ModelSupport model_support;
-   uint32_t logged_errors = 0;
+   std::optional<Refusal> refusal; // Why the last draw failed
 };
 
 bool Init(State& state, ID3D11Device* device, Display::D3D11::D3D12Interop::Context* interop);

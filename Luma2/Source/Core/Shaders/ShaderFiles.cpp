@@ -89,7 +89,8 @@ std::optional<File> Parse(std::string_view path, std::span<const Redirect> decla
    const size_t slash = path.rfind('/');
    std::string_view name = path.substr(slash == std::string_view::npos ? 0 : slash + 1);
    name.remove_suffix(EXTENSION.size());
-   const bool has_hash = name.find("0x") != std::string_view::npos;
+   const size_t first_hash = name.find("0x");
+   const bool has_hash = first_hash != std::string_view::npos;
    const bool is_luma = name.starts_with(LUMA_PREFIX);
    ASSERT_ONCE_MSG(!is_luma || !has_hash, "Luma's own shaders start with \"Luma_\" and have no hash, a replacement doesn't start with it");
 
@@ -112,7 +113,10 @@ std::optional<File> Parse(std::string_view path, std::span<const Redirect> decla
       return std::nullopt;
    ASSERT_ONCE_MSG(dot > 2 + HASH_LENGTH, "A replacement has a name before its hash, to tell it from a dumped shader");
    file.target = std::string(target);
-   const size_t first_hash = name.find("0x");
+   std::string_view label = name.substr(0, first_hash);
+   if (label.ends_with('_') || label.ends_with('.'))
+      label.remove_suffix(1);
+   file.label = std::string(label);
    for (size_t position = first_hash; position != std::string_view::npos; position = name.find("0x", position + 1))
    {
       const std::string_view text = name.substr(position + 2, HASH_LENGTH);
@@ -123,12 +127,9 @@ std::optional<File> Parse(std::string_view path, std::span<const Redirect> decla
          continue;
       }
       // The hashes the game listed for the name before the first hash
-      std::string_view redirected_name = name.substr(0, first_hash);
-      if (redirected_name.ends_with('_'))
-         redirected_name.remove_suffix(1);
       for (const Redirect& redirect : declared)
       {
-         if (redirect.name != redirected_name)
+         if (redirect.name != label)
             continue;
          for (const uint32_t hash : redirect.hashes)
             file.hashes.push_back({hash, std::format("{:08X}", hash)});

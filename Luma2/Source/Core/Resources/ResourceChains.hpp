@@ -40,6 +40,10 @@ struct Stats
 
 void Register();
 void SetOptions(const Options& options);
+#if DEVELOPMENT
+// The setting's shaders become seeds. Once, before the hooks are installed.
+void AddDevelopmentSeeds();
+#endif
 const Options& GetOptions();
 Mode GetMode();
 bool IsNeeded();

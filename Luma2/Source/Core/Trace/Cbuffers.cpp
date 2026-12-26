@@ -76,9 +76,9 @@ std::string FormatVariable(std::span<const std::byte> data, const Variable& vari
    return text + (variable.elements > MAX_ELEMENTS ? "; ...]" : "]");
 }
 
-const Shaders::Compiler::ConstantBuffer* FindLayout(const std::vector<Shaders::Compiler::ConstantBuffer>& layouts, uint32_t slot, std::string_view luma_name = {})
+const Shaders::Compiler::ConstantBuffer* FindLayout(const std::vector<Shaders::Compiler::ConstantBuffer>& layouts, uint32_t slot, uint32_t space, std::string_view luma_name = {})
 {
-   const auto it = luma_name.empty() ? std::ranges::find(layouts, slot, &Shaders::Compiler::ConstantBuffer::slot)
+   const auto it = luma_name.empty() ? std::ranges::find_if(layouts, [&](const auto& layout) { return layout.slot == slot && layout.space == space; })
                                      : std::ranges::find(layouts, luma_name, &Shaders::Compiler::ConstantBuffer::name);
    return it != layouts.end() ? &*it : nullptr;
 }
@@ -94,11 +94,11 @@ Description FromLayout(std::string source, const Shaders::Compiler::ConstantBuff
 
 Description Describe(uint32_t hash, uint32_t slot, std::span<const std::byte> data, bool full_raw, std::string_view luma_name, uint32_t space)
 {
-   if (!full_raw && (space == 0 || !luma_name.empty()))
+   if (!full_raw)
    {
       if (const Shaders::Database::Shader* shader = luma_name.empty() ? Shaders::Database::Find(hash) : nullptr)
       {
-         if (const Shaders::Compiler::ConstantBuffer* layout = FindLayout(shader->reflection.constant_buffer_layouts, slot))
+         if (const Shaders::Compiler::ConstantBuffer* layout = FindLayout(shader->reflection.constant_buffer_layouts, slot, space))
             return FromLayout("reflection", *layout, data);
       }
       // Games strip their reflection data; Luma's variants of the shader declare the cbuffer they read
@@ -108,7 +108,7 @@ Description Describe(uint32_t hash, uint32_t slot, std::span<const std::byte> da
          if (!variant.compiled)
             continue;
          const std::vector<Shaders::Compiler::ConstantBuffer> layouts = Shaders::Compiler::ReflectConstantBuffers(variant.compiled->bytecode);
-         if (const Shaders::Compiler::ConstantBuffer* layout = FindLayout(layouts, slot, luma_name))
+         if (const Shaders::Compiler::ConstantBuffer* layout = FindLayout(layouts, slot, space, luma_name))
             return FromLayout("replacement", *layout, data);
       }
       // Luma's own cbuffers (LumaSettings, LumaData, LumaComposition): reflect any compiled Core shader that declares it
@@ -123,7 +123,7 @@ Description Describe(uint32_t hash, uint32_t slot, std::span<const std::byte> da
             if (!shader_state.compiled)
                continue;
             const std::vector<Shaders::Compiler::ConstantBuffer> layouts = Shaders::Compiler::ReflectConstantBuffers(shader_state.compiled->bytecode);
-            if (const Shaders::Compiler::ConstantBuffer* layout = FindLayout(layouts, slot, luma_name))
+            if (const Shaders::Compiler::ConstantBuffer* layout = FindLayout(layouts, slot, space, luma_name))
                return FromLayout("reflection", *layout, data);
          }
       }

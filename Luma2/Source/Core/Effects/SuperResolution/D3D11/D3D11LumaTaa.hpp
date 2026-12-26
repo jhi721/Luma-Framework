@@ -1,11 +1,13 @@
 #pragma once
 
 #include <array>
+#include <optional>
 
 #include <d3d11.h>
 #include <wrl/client.h>
 
 #include "Effects/SuperResolution/LumaTaa.hpp"
+#include "Effects/SuperResolution/SuperResolutionFallback.hpp"
 
 namespace Luma::Effects::SR::D3D11::LumaTaa {
 struct Texture
@@ -35,7 +37,7 @@ struct State
    // Kept while the same resources come back
    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> color, depth, motion_vectors, reactive_mask;
    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> output;
-   bool logged_unsupported_settings = false;
+   std::optional<Refusal> refusal; // Why the last draw failed
 };
 
 bool Init(State& state, ID3D11Device* device);

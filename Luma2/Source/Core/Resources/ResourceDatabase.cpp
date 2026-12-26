@@ -23,9 +23,9 @@ std::deque<Entry> entries;
 void RegisterRuntimeDefaults()
 {
    // Each texture is also made again when its size or format changes. What follows the output: a swapchain resize. What follows the
-   // render resolution: either.
-   constexpr Invalidation OUTPUT_SIZED = Invalidation::SwapchainResize;
-   constexpr Invalidation RENDER_SIZED = Invalidation::SwapchainResize | Invalidation::RenderResolutionChange;
+   // render resolution: either. They're written each frame they're used in, but for the exposure: a game can write it once.
+   constexpr Invalidation OUTPUT_SIZED = Invalidation::SwapchainResize | Invalidation::Idle;
+   constexpr Invalidation RENDER_SIZED = OUTPUT_SIZED | Invalidation::RenderResolutionChange;
 
    struct DefaultEntry
    {
@@ -200,7 +200,6 @@ void Invalidate(Device device, Invalidation reason)
                Invalidate(d3d12, reason);
          },
          [](std::monostate) {},
-         [](VkDevice_T*) {},
       },
       device);
 }

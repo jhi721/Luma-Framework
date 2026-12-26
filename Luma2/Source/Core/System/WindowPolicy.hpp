@@ -5,7 +5,7 @@
 namespace Luma {
 namespace System {
 namespace Window {
-// Borderless and centered on its monitor, shrunk to it if bigger: in place of exclusive fullscreen. Doesn't wait for the window's thread.
+// Borderless and centered on its monitor, shrunk to it if bigger: in place of exclusive fullscreen. Neither waits for the window's thread.
 void MakeBorderless(HWND window);
 void RestoreBorderless(HWND window);
 // Hides WM_KILLFOCUS, WM_ACTIVATE (WA_INACTIVE), and WM_ACTIVATEAPP (FALSE) from `window` (and any previously tracked

@@ -61,15 +61,15 @@ struct Events
    void (*on_init_device)(DeviceData& device_data) = nullptr;
    // The game released its last reference. First, while Core's objects are still valid; the GameDeviceData is destroyed after.
    void (*on_destroy_device)(DeviceData& device_data) = nullptr;
-   // At each creation and resize, before Core's own changes: may edit the desc. Not on Vulkan.
+   // At each creation and resize, before Core's own changes: may edit the desc
    void (*on_create_swapchain)(SwapchainDesc& desc) = nullptr;
-   // At the end of a creation and of each resize, the device's output resolution already set. The swapchain is null on Vulkan.
+   // At the end of a creation and of each resize, the device's output resolution already set
    void (*on_init_swapchain)(DeviceData& device_data, IDXGISwapChain* swapchain, bool resize) = nullptr;
-   // Before per-device present work, display update, composition, overlay and LumaSettings publication, so the callback can contribute to the frame being composed and reset per-frame state. The swapchain is null on Vulkan.
+   // Before per-device present work, display update, composition, overlay and LumaSettings publication, so the callback can contribute to the frame being composed and reset per-frame state.
    void (*on_present)(DeviceData& device_data, IDXGISwapChain* swapchain) = nullptr;
-   // After Core's own work on a present that succeeded, on the presenting thread. Not on Vulkan.
+   // After Core's own work on a present that succeeded, on the presenting thread
    void (*on_post_present)(DeviceData& device_data, IDXGISwapChain* swapchain) = nullptr;
-   // Before Core forgets the swapchain. Not on Vulkan.
+   // Before Core forgets the swapchain
    void (*on_destroy_swapchain)(IDXGISwapChain* swapchain) = nullptr;
 
    // The overlay, on the presenting thread while the part is shown: drawn with UI::Widgets. Plain settings go through the registry instead.

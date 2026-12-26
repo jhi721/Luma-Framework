@@ -68,8 +68,15 @@
   </PropertyGroup>
 
   <!-- DXP (DirectXShaderPatcher), for shader patching recipes: 1.0's vcpkg port (Source/External/vcpkg-ports/dxp), through the game
-       project's vcpkg.json and vcpkg-configuration.json -->
-  <PropertyGroup Condition="'$(UseLumaDXP)'=='true'">
+       project's vcpkg.json and vcpkg-configuration.json. Or, with LumaDxpDir, a DXP SDK built from its source: the folder with its
+       "x64" and "x86" -->
+  <PropertyGroup Condition="'$(UseLumaDXP)'=='true' and '$(LumaDxpDir)'!=''">
+    <VcpkgEnabled>false</VcpkgEnabled>
+    <_LumaDxpSdk>$([MSBuild]::EnsureTrailingSlash('$(LumaDxpDir)'))x64\</_LumaDxpSdk>
+    <_LumaDxpSdk Condition="'$(Platform)'=='Win32'">$([MSBuild]::EnsureTrailingSlash('$(LumaDxpDir)'))x86\</_LumaDxpSdk>
+    <ExternalIncludePath>$(_LumaDxpSdk)include;$(ExternalIncludePath)</ExternalIncludePath>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(UseLumaDXP)'=='true' and '$(LumaDxpDir)'==''">
     <VcpkgEnabled>true</VcpkgEnabled>
     <VcpkgEnableManifest>true</VcpkgEnableManifest>
     <VcpkgManifestRoot>$(MSBuildProjectDirectory)</VcpkgManifestRoot>
@@ -115,6 +122,10 @@
     <ClCompile Condition="'$(UseLumaD3D12Interop)'=='true'">
       <PreprocessorDefinitions>LUMA_USE_D3D12_INTEROP=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
+    <Link Condition="'$(_LumaDxpSdk)'!=''">
+      <AdditionalLibraryDirectories Condition="'$(UseDebugLibraries)'=='true'">$(_LumaDxpSdk)Debug\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories Condition="'$(UseDebugLibraries)'!='true'">$(_LumaDxpSdk)Release\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+    </Link>
     <Link Condition="'$(UseLumaDXP)'=='true'">
       <AdditionalDependencies>dxpatcher.lib;Ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
@@ -132,11 +143,13 @@
   </ItemDefinitionGroup>
 
   <ItemGroup>
-    <LumaXeSSRuntime Include="$(LumaXeSSRoot)bin\libxess.dll;$(LumaXeSSRoot)bin\libxess_dx11.dll" Condition="'$(_LumaShipXeSS)'=='true'" />
+    <LumaXeSSRuntime Include="$(LumaXeSSRoot)bin\libxess.dll" Condition="'$(_LumaShipXeSS)'=='true'" />
+    <LumaXeSSRuntime Include="$(LumaXeSSRoot)bin\libxess_dx11.dll" Condition="'$(_LumaShipXeSS)'=='true'" />
     <LumaXeSSRuntime Include="$(LumaXeSSRoot)bin\libxess_fg.dll;$(LumaXeSSRoot)bin\libxell.dll" Condition="'$(UseLumaXeSSFG)'=='true'" />
     <LumaXeSSNotices Include="$(LumaXeSSRoot)LICENSE.txt;$(LumaXeSSRoot)third-party-programs.txt" Condition="'@(LumaXeSSRuntime)'!=''" />
     <LumaStreamlineRuntime Include="$(LumaStreamlineRoot)bin\x64\sl.interposer.dll;$(LumaStreamlineRoot)bin\x64\sl.common.dll;$(LumaStreamlineRoot)bin\x64\sl.dlss_g.dll;$(LumaStreamlineRoot)bin\x64\sl.reflex.dll;$(LumaStreamlineRoot)bin\x64\sl.pcl.dll;$(LumaStreamlineRoot)bin\x64\nvngx_dlssg.dll;$(LumaStreamlineRoot)bin\x64\reflex.license.txt;$(LumaStreamlineRoot)license.txt;$(LumaStreamlineRoot)3rd-party-licenses.md" Condition="'$(UseLumaStreamline)'=='true'" />
-    <LumaFSRFGRuntime Include="$(LumaFSRFGRoot)Kits\FidelityFX\signedbin\amd_fidelityfx_loader_dx12.dll;$(LumaFSRFGRoot)Kits\FidelityFX\signedbin\amd_fidelityfx_framegeneration_dx12.dll;$(LumaFSRFGRoot)LICENSE.md;$(LumaFSRFGRoot)3rdpartynotice.md" Condition="'$(UseLumaFSRFG)'=='true' or '$(UseLumaFGBridge)'=='true'" />
+    <LumaFSRFGRuntime Include="$(LumaFSRFGRoot)LICENSE.md;$(LumaFSRFGRoot)3rdpartynotice.md" Condition="'$(UseLumaFSRFG)'=='true' or '$(UseLumaFGBridge)'=='true'" />
+    <LumaFSRFGRuntime Include="$(LumaFSRFGRoot)Kits\FidelityFX\signedbin\*_dx12.dll" Condition="'$(UseLumaFSRFG)'=='true' or '$(UseLumaFGBridge)'=='true'" />
     <!-- The helper runs DLSS-G without Streamline -->
     <LumaStreamlineRuntime Include="$(Luma2ExternalDir)Streamline\bin\x64\nvngx_dlssg.dll" Condition="'$(UseLumaFGBridge)'=='true'" />
   </ItemGroup>
@@ -190,7 +203,7 @@
     </PropertyGroup>
     <ItemGroup>
       <_LumaRuntime Include="$(LumaNGXRuntimePath)" Condition="'$(_LumaHasNgx)'=='true'"><DirectoryInInstall>Luma\Bin\DLSS\</DirectoryInInstall></_LumaRuntime>
-      <_LumaRuntime Include="$(LumaFSRRoot)bin\*.dll" Condition="'$(_LumaShipFSR4)'=='true'"><DirectoryInInstall>Luma\Bin\FidelityFXSR\</DirectoryInInstall></_LumaRuntime>
+      <_LumaRuntime Include="$(LumaFSRRoot)bin\*_dx12.dll" Condition="'$(_LumaShipFSR4)'=='true'"><DirectoryInInstall>Luma\Bin\FidelityFXSR\</DirectoryInInstall></_LumaRuntime>
       <_LumaRuntime Include="@(LumaXeSSRuntime)"><DirectoryInInstall>Luma\Bin\XeSS\</DirectoryInInstall></_LumaRuntime>
       <_LumaRuntime Include="@(LumaStreamlineRuntime)"><DirectoryInInstall>Luma\Bin\Streamline\</DirectoryInInstall></_LumaRuntime>
       <_LumaRuntime Include="@(LumaFSRFGRuntime)"><DirectoryInInstall>Luma\Bin\FidelityFXFG\</DirectoryInInstall></_LumaRuntime>
@@ -247,6 +260,7 @@
     </Exec>
     <Error Condition="'$(_LumaDgEnabled)'=='true' and '$(_LumaDgDll)'!='' and '$(_LumaDgProductVersion)'!='$(LumaDgVoodooVersion)'"
            Text="dgVoodoo2 ProductVersion mismatch for $(_LumaDgDll). Expected $(LumaDgVoodooVersion), found '$(_LumaDgProductVersion)'." />
+    <Error Condition="'$(_LumaDxpSdk)'!=''" Text="Package with the released DXP, without LumaDxpDir." />
     <Error Condition="!Exists('$(TargetPath)')" Text="Build $(ProjectName) before packaging it." />
     <Error Condition="'$(_LumaShipNGX)'=='true' and !Exists('$(LumaNGXRoot)bin\rel\nvngx_dlss.dll')" Text="The release DLSS runtime is missing." />
     <Error Condition="'$(_LumaHasDxc)'=='true' and '$(_LumaDxcDir)'!='$(_LumaSdkDxcDir)' and '$(LumaDxcNotices)'==''" Text="Use the Windows SDK DXC redistributables or supply the license and notices for your DXC distribution through LumaDxcNotices." />

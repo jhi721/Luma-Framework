@@ -1,7 +1,10 @@
 #pragma once
 
+#include <optional>
+
 #include <d3d11.h>
 
+#include "Effects/SuperResolution/SuperResolutionFallback.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
 
 namespace Luma {
@@ -17,7 +20,7 @@ struct State
    void* scratch_buffer = nullptr;
    bool has_context = false;
    int phase_count = 16;
-   uint32_t logged_errors = 0;
+   std::optional<Refusal> refusal; // Why the last draw failed
 };
 
 bool Init(State& state, ID3D11Device* device);

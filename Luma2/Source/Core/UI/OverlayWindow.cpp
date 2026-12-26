@@ -33,9 +33,7 @@
 #include "System/JobQueue.hpp"
 #include "Trace/Performance.hpp"
 #include "Trace/RuntimeStatus.hpp"
-#if DEVELOPMENT
-#include "Trace/D3D12/D3D12Stats.hpp"
-#endif
+#include "Trace/Stats.hpp"
 #include "UI/Icons.hpp"
 #include "UI/Overlay.hpp"
 #include "UI/OverlayInput.hpp"
@@ -204,6 +202,8 @@ std::string GetIdleFgReason(const Effects::FG::RuntimeInfo& fg)
       return std::format("{} can't present this output mode's format (scRGB): pick HDR10", Effects::FG::GetTypeName(*fg.active_provider));
    if (!fg.has_depth || !fg.has_motion_vectors)
       return "This frame had no depth or motion vectors (menus, loading screens)";
+   if (!fg.unavailable_reason.empty())
+      return fg.unavailable_reason;
    return "The provider skipped this frame";
 }
 
@@ -279,19 +279,19 @@ void DrawFgState(const Effects::FG::RuntimeInfo& fg)
    {
       if (fg.using_d3d12_proxy)
          Widgets::Tag(std::format("{} DX12 presenter active", Icons::INFO), Tone::Info,
-            "Frame generation is off. DX11 still copies each frame to the existing DX12 swapchain. Restart with Off to present directly.");
+            "Frame generation is off. DX11 still copies each frame to the existing DX12 swapchain. Restart the game with it off to present directly.");
       return;
    }
-   // The provider row's own Restart tag decides: only a change since launch that this swapchain can't apply live
-   const Settings::Setting* provider_setting = Settings::Find(Effects::FG::Keys::FG_PROVIDER.key);
-   const bool restart_pending = provider_setting && Settings::IsRestartPending(*provider_setting);
+   // As the rows' own Restart tags: only a change since launch that this swapchain can't apply live
+   const bool restart_pending = Effects::FG::IsRestartPending();
    if (!fg.active_provider)
    {
       if (restart_pending)
          Widgets::Tag(std::format("{} Restart to start it", Icons::WARNING), Tone::Warning,
             "This swapchain can't start frame generation during play. If it doesn't start after a restart, see Luma.log.");
       else
-         Widgets::Tag(std::format("{} Provider unavailable", Icons::WARNING), Tone::Warning, "See Luma.log for provider initialization results");
+         Widgets::Tag(std::format("{} Provider unavailable", Icons::WARNING), Tone::Warning,
+            fg.unavailable_reason.empty() ? "See Luma.log for provider initialization results" : fg.unavailable_reason);
       return;
    }
    const std::string name(Effects::FG::GetTypeName(*fg.active_provider));
@@ -342,7 +342,6 @@ void DrawD3D11SettingsRow(const Settings::Setting& setting)
       using Effects::FG::Provider;
       std::array<bool, size_t(Provider::Count)> required;
       required.fill(true);
-      required[size_t(Provider::Off)] = false;
       DrawInteropRow<Provider>(setting, required);
    }
    else
@@ -371,6 +370,9 @@ void DrawSection(const SettingsSection& section, std::optional<bool> force_open,
       const Effects::SR::RuntimeInfo sr = Effects::SR::GetRuntimeInfo();
       if (sr.provider != Effects::SR::Provider::None)
       {
+         if (const std::string status = Effects::SR::GetPreparationStatus(sr); !status.empty())
+            Widgets::Tag(std::format("{} {}", Icons::WARNING, status), Tone::Warning, "The graphics driver compiles its shaders. The first time it can take half a minute.");
+         const std::string refusal = Effects::SR::GetRefusal(sr), retry = Effects::SR::GetRetry(sr);
          if (sr.drew_this_frame && sr.active_provider != Effects::SR::Type::None)
          {
             const std::string res = (sr.last_draw.render_width == sr.settings.output_width && sr.last_draw.render_height == sr.settings.output_height)
@@ -381,14 +383,19 @@ void DrawSection(const SettingsSection& section, std::optional<bool> force_open,
          }
          else if (sr.active_provider == Effects::SR::Type::None)
          {
-            Widgets::Tag(std::format("{} No active super resolution provider", Icons::WARNING), Tone::Warning,
-               "Check provider availability and initialization in the Super Resolution settings and Luma log");
+            if (refusal.empty())
+               Widgets::Tag(std::format("{} No active super resolution provider", Icons::WARNING), Tone::Warning,
+                  "Check provider availability and initialization in the Super Resolution settings and Luma log");
          }
          else
          {
             Widgets::Tag(std::format("{} {} Ready (inactive in current scene)", Icons::WARNING, Effects::SR::GetTypeName(sr.active_provider)), Tone::Warning,
                "Super Resolution is initialized but did not draw on the last frame (e.g. menu or unsupported pass)");
          }
+         if (!refusal.empty())
+            Widgets::Tag(std::format("{} {}", Icons::WARNING, refusal), Tone::Warning,
+               std::format("{}{}", sr.active_provider == Effects::SR::Type::None ? "" : std::format("{} runs instead, your choice is kept. ", Effects::SR::GetTypeName(sr.active_provider)),
+                  retry.empty() ? "" : std::format("Asked again {}.", retry)));
       }
    }
    if (section.id == Settings::Section::FrameGeneration)
@@ -621,9 +628,9 @@ void DrawInfo(const Trace::Status& status, DeviceData* device_data)
 
    Widgets::BeginFlexItem();
 #if DEVELOPMENT
-   if (Trace::Stats::D3D12::HasData() &&
-      Widgets::Button("Write D3D12 Stats", Widgets::ButtonKind::Secondary, "Writes Luma/Dump/D3D12Stats.json (also written with each frame capture): what the game does on D3D12, for porting research"))
-      Trace::Stats::D3D12::Write();
+   if (Trace::Stats::HasData() &&
+      Widgets::Button("Write API Stats", Widgets::ButtonKind::Secondary, "Writes Luma/Dump/D3D12Stats.json (also written with each frame capture): what the game does with its API, for porting research"))
+      Trace::Stats::Write();
 #endif
    DrawAbout(true, device_data);
    Widgets::EndFlexItem();

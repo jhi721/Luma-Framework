@@ -14,6 +14,7 @@
 
 #include "System/Paths.hpp"
 #include "Log/Log.hpp"
+#include "Utils/Files.hpp"
 #include "Utils/Strings.hpp"
 
 namespace Luma {
@@ -21,7 +22,7 @@ namespace Shaders {
 namespace Cache {
 namespace {
 // Bump when the key or Compiler's flags change, so older entries miss
-constexpr uint64_t VERSION = 1;
+constexpr uint64_t VERSION = 2;
 
 constexpr uint64_t FNV_OFFSET = 0xCBF29CE484222325ull;
 constexpr uint64_t FNV_PRIME = 0x100000001B3ull;
@@ -49,25 +50,11 @@ std::optional<std::string> Read(const std::filesystem::path& path)
    return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
 }
 
-// Through a file of the writing thread's, renamed: a crash or another thread never leaves a partial file under the name
 void Write(const std::filesystem::path& path, std::string_view data)
 {
-   std::error_code error;
-   std::filesystem::create_directories(path.parent_path(), error);
-   std::filesystem::path temporary = path;
-   temporary += std::format(L".{}.tmp", GetCurrentThreadId());
-   {
-      std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
-      stream.write(data.data(), std::streamsize(data.size()));
-      if (!stream)
-      {
-         Log::Warning("Shaders: couldn't write {} to the cache", Utils::Strings::ToUtf8(path.filename()));
-         return;
-      }
-   }
-   std::filesystem::rename(temporary, path, error);
-   if (error)
-      std::filesystem::remove(temporary, error);
+   // One that couldn't be renamed is another thread's or process' too, with the same contents
+   if (Utils::Files::WriteAtomically(path, data) == std::errc::io_error)
+      Log::Warning("Shaders: couldn't write {} to the cache", Utils::Strings::ToUtf8(path.filename()));
 }
 
 std::filesystem::path GetShaderPath(uint64_t key)

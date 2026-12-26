@@ -28,7 +28,7 @@ void Replace(void** object);
 
 IUnknown* Unwrap(IUnknown* object);
 bool IsProxy(const void* object);
-// Normalized pointer identity (unwraps D3D11/D3D12 proxies, passes Vulkan through). Null for empty.
+// Normalized pointer identity (unwraps D3D11/D3D12 proxies). Null for empty.
 const void* GetDeviceKey(Luma::Device device);
 
 uint32_t GetCount();

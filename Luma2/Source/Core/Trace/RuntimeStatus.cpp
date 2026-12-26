@@ -45,10 +45,12 @@
 #include "Shaders/ShadersModule.hpp"
 #include "Compatibility/CompatibilityModule.hpp"
 #include "Display/DXGI/DXGISwapchain.hpp"
+#include "Display/Swapchain.hpp"
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
 #include "Shaders/ShaderVariants.hpp"
-#include "System/Paths.hpp"
+#include "Log/LogFile.hpp"
 #include "System/Modules.hpp"
+#include "Utils/Format.hpp"
 #include "Utils/Strings.hpp"
 #include "Validation/Validation.hpp"
 
@@ -88,10 +90,10 @@ void SetSwapchain(SwapchainInfo info)
       swapchains.push_back(std::move(info));
 }
 
-void RemoveSwapchain(const void* swapchain)
+void RemoveSwapchain(uint64_t id)
 {
    std::scoped_lock lock(mutex);
-   std::erase_if(swapchains, [swapchain](const SwapchainInfo& info) { return info.id == reinterpret_cast<uint64_t>(swapchain); });
+   std::erase_if(swapchains, [id](const SwapchainInfo& info) { return info.id == id; });
 }
 
 void RegisterPropertyProvider(std::string_view group_name, PropertyProvider provider)
@@ -147,6 +149,7 @@ FgInfo GetFrameGenerationInfo()
       .deferred_to_native_fg = info.deferred_to_native_fg,
       .using_d3d12_proxy = info.using_d3d12_proxy,
       .active_type = info.active_provider ? std::string(Effects::FG::GetTypeName(*info.active_provider)) : "None",
+      .unavailable_reason = info.unavailable_reason,
       .version = info.capabilities.version,
       .active_low_latency = info.active_low_latency ? std::string(Effects::FG::GetLowLatencyName(*info.active_low_latency)) : "None",
       .generating = info.generating,
@@ -175,7 +178,7 @@ Status GetStatus(bool overlay_open)
    status.bits = uint32_t(sizeof(void*) * 8);
    status.exe_path = Utils::Strings::ToUtf8(System::Modules::GetPath(nullptr));
    status.luma_path = Utils::Strings::ToUtf8(System::Modules::GetSelfDirectory());
-   status.log_path = Utils::Strings::ToUtf8(System::Paths::GetLog());
+   status.log_path = Utils::Strings::ToUtf8(Log::GetPath());
    if (const uint64_t last_present = last_present_ms.load(std::memory_order_relaxed))
    {
       status.ms_since_present = int64_t(GetTickCount64() - last_present);
@@ -191,7 +194,7 @@ Status GetStatus(bool overlay_open)
 
    status.overlay_open = overlay_open;
    const Hooks::Counts hooks = Hooks::GetCounts();
-   status.counts = {Hooks::DeviceProxy::GetCount() + Hooks::GetVulkanDeviceCount(), uint32_t(status.swapchains.size()), hooks.declared, hooks.installed,
+   status.counts = {Hooks::DeviceProxy::GetCount(), uint32_t(status.swapchains.size()), hooks.declared, hooks.installed,
       hooks.failed};
    const Hooks::Verification verification = Hooks::GetLastVerification();
    const Hooks::PresentChain present = Hooks::GetPresentChain();
@@ -246,7 +249,7 @@ Status GetStatus(bool overlay_open)
    status.resources = {
       .upgrades = Resources::Mirrors::IsNeeded(),
       .samplers = Resources::Samplers::IsNeeded(),
-      .method = Resources::Upgrade::GetRules().method == Resources::Upgrade::Method::InPlace ? "InPlace" : "Mirror",
+      .method = Resources::Mirrors::UsesInPlace() ? "InPlace" : "Mirror",
       .mirrors = mirrors.mirrors,
       .mirror_mb = mirrors.bytes >> 20,
       .views = mirrors.views,
@@ -280,6 +283,7 @@ Status GetStatus(bool overlay_open)
    status.sr = {
       .enabled = sr_info.enabled,
       .active_type = std::string(Effects::SR::GetTypeName(sr_info.active_provider)),
+      .refusal = Effects::SR::GetRefusal(sr_info),
       .drew_this_frame = sr_info.drew_this_frame,
       .render_width = sr_info.last_draw.render_width ? sr_info.last_draw.render_width : sr_info.settings.render_width,
       .render_height = sr_info.last_draw.render_height ? sr_info.last_draw.render_height : sr_info.settings.render_height,
@@ -320,7 +324,6 @@ Status GetStatus(bool overlay_open)
    };
    if (const Display::Swapchain::DXGI::Status output = Display::Swapchain::DXGI::GetStatus(); output.known)
    {
-      const CB::LumaGlobalSettings& settings = Resources::LumaCBuffers::cb_luma_global_settings;
       status.output = OutputInfo{
          .mode = output.mode,
          .output_mode = output.output_mode,
@@ -344,12 +347,17 @@ Status GetStatus(bool overlay_open)
          .hdr_enabled = output.hdr_enabled,
          .peak_nits = output.peak_nits,
          .sdr_white_nits = output.sdr_white_nits,
-         // Written on the presenting thread: a torn read only mixes two frames' values
-         .display_mode = settings.DisplayMode,
-         .peak_white_nits = settings.PeakWhiteNits,
-         .game_paper_white_nits = settings.GamePaperWhiteNits,
-         .ui_paper_white_nits = settings.UIPaperWhiteNits,
       };
+   }
+   if (status.output)
+   {
+      // Written on the presenting thread: a torn read only mixes two frames' values
+      const CB::LumaGlobalSettings& settings = Resources::LumaCBuffers::cb_luma_global_settings;
+      status.output->display_mode = settings.DisplayMode;
+      status.output->peak_white_nits = settings.PeakWhiteNits;
+      status.output->game_paper_white_nits = settings.GamePaperWhiteNits;
+      status.output->ui_paper_white_nits = settings.UIPaperWhiteNits;
+      status.output->wants_hdr10_plus = System::Display::WantsHdr10PlusGaming();
    }
    const System::Jobs::Status jobs = System::Jobs::GetStatus();
    status.shaders.job = jobs.name;
@@ -433,6 +441,9 @@ Status GetStatus(bool overlay_open)
       const Resources::Allocator::Stats allocator = Resources::Allocator::GetStats();
       status.resource_allocator = {allocator.textures, allocator.bytes >> 20, allocator.transient_textures, allocator.transient_bytes >> 20, allocator.created,
          allocator.transient_hits, allocator.transient_misses};
+      for (const Resources::Allocator::TextureInfo& texture : Resources::Allocator::GetTextures())
+         status.resource_allocator.list.push_back({texture.name, std::string(GetName(texture.api)), std::string(Utils::Format::GetName(texture.format)),
+            {texture.width, texture.height, texture.depth}, texture.bytes >> 10});
    }
 
    const Validation::Counts validation = Validation::GetCounts();

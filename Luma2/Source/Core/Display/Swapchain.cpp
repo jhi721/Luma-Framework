@@ -5,6 +5,7 @@
 #include <span>
 
 #include "Game/GameRegistry.hpp"
+#include "Log/Log.hpp"
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
 #include "System/WindowPolicy.hpp"
@@ -24,7 +25,7 @@ constexpr std::array<std::string_view, 2> AUTO_SOURCES = {"Display", "Game"};
 
 std::optional<std::string> GetNoFlipModelReason(std::string_view what)
 {
-   if (Settings::Get(Display::Keys::SWAPCHAIN_FLIP_MODEL))
+   if (UsesFlipModel())
       return std::nullopt;
    return std::format("{} needs the flip model (Swapchain > Flip Model)", what);
 }
@@ -230,7 +231,7 @@ void Register()
 
 Mode GetMode()
 {
-   switch (Settings::Get(Display::Keys::SWAPCHAIN_MODE))
+   switch (Settings::Compatibility::GetEffective(Display::Keys::SWAPCHAIN_MODE))
    {
    case 0: return Mode::Mirror;
    case 1: return Mode::InPlace;
@@ -329,6 +330,17 @@ bool RequestsHdr(bool game_hdr)
       return false;
    const int32_t picked = Settings::Get(Display::Keys::OUTPUT_MODE);
    return picked == 1 || picked == 2 || (picked == 0 && game_hdr && GetAutoSource() == AutoSource::Game);
+}
+
+bool HasDisplayChanged(const System::Display::Info& before, const System::Display::Info& now)
+{
+   return now.hdr_enabled != before.hdr_enabled || now.monitor != before.monitor || now.peak_nits != before.peak_nits || now.sdr_white_nits != before.sdr_white_nits;
+}
+
+void LogDisplay(const System::Display::Info& display)
+{
+   Log::Info("Swapchain: display {} HDR {}{}, peak {:.0f} nits, SDR white {:.0f} nits", static_cast<void*>(display.monitor), display.hdr_enabled ? "on" : "off",
+      display.hdr_supported ? "" : " (unsupported)", display.peak_nits, display.sdr_white_nits);
 }
 
 std::string_view GetName(Mode mode)

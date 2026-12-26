@@ -1,8 +1,6 @@
 #include "Effects/SuperResolution/D3D11/D3D11XeSS.hpp"
 
 #include <array>
-#include <climits>
-#include <cmath>
 #include <filesystem>
 #include <format>
 #include <span>
@@ -12,10 +10,13 @@
 #include <wrl/client.h>
 
 #include "Display/D3D11/D3D12Interop.hpp"
+#include "Effects/SuperResolution/D3D11/D3D11InteropRefusal.hpp"
+#include "Effects/SuperResolution/XeSSCommon.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Log/Log.hpp"
 #include "System/Modules.hpp"
 #include "System/Paths.hpp"
+#include "Utils/Strings.hpp"
 
 #if defined(LUMA_USE_XESS) && LUMA_USE_XESS && defined(LUMA_USE_D3D12_INTEROP) && LUMA_USE_D3D12_INTEROP
 #include <xess/xess_d3d11.h>
@@ -32,19 +33,31 @@ namespace XeSS {
 namespace D3D12Interop = Display::D3D11::D3D12Interop;
 #if defined(LUMA_USE_XESS) && LUMA_USE_XESS && defined(LUMA_USE_D3D12_INTEROP) && LUMA_USE_D3D12_INTEROP
 namespace {
+using XeSSCommon::Failed;
 constexpr UINT VENDOR_ID_INTEL = 0x8086;
 constexpr const wchar_t* XESS_DLL = L"libxess.dll";
 constexpr const wchar_t* XESS_DX11_DLL = L"libxess_dx11.dll";
 
-bool Failed(xess_result_t r)
+bool CreateContext(State& state, ID3D11Device* device)
 {
-   return r < XESS_RESULT_SUCCESS;
+   Hooks::Scope::Guard scope;
+   auto* const context = reinterpret_cast<xess_context_handle_t*>(&state.context);
+   const xess_result_t res = state.native_dx11 ? reinterpret_cast<decltype(&xessD3D11CreateContext)>(state.fn_create_context)(device, context)
+                                               : reinterpret_cast<decltype(&xessD3D12CreateContext)>(state.fn_create_context)(state.interop->device_12.Get(), context);
+   if (Failed(res) || !state.context)
+   {
+      state.context = nullptr;
+      state.refusal = {std::format("it made no context ({})", int(res)), XeSSCommon::CanHeal(res)};
+   }
+   return state.context != nullptr;
 }
 
-void LogError(State& state, const std::string& message)
+void DestroyContext(State& state)
 {
-   if (state.logged_errors++ < 10)
-      Log::Error("SR XeSS: {}", message);
+   Hooks::Scope::Guard scope;
+   reinterpret_cast<decltype(&xessDestroyContext)>(state.fn_destroy_context)(static_cast<xess_context_handle_t>(state.context));
+   state.context = nullptr;
+   state.context_initialized = false;
 }
 
 bool InitInstance(State& state, ID3D11Device* device, D3D12Interop::Context* interop)
@@ -59,30 +72,29 @@ bool InitInstance(State& state, ID3D11Device* device, D3D12Interop::Context* int
 
    xess_version_t ver = {};
    get_version(&ver);
-   xess_result_t res = XESS_RESULT_ERROR_UNKNOWN;
-   Hooks::Scope::Guard scope;
    if (state.native_dx11)
    {
-      const auto create_ctx = reinterpret_cast<decltype(&xessD3D11CreateContext)>(GetProcAddress(state.module, "xessD3D11CreateContext"));
+      state.fn_create_context = reinterpret_cast<void*>(GetProcAddress(state.module, "xessD3D11CreateContext"));
       state.fn_init_11 = reinterpret_cast<void*>(GetProcAddress(state.module, "xessD3D11Init"));
       state.fn_execute_11 = reinterpret_cast<void*>(GetProcAddress(state.module, "xessD3D11Execute"));
-      if (!create_ctx || !state.fn_init_11 || !state.fn_execute_11)
+      if (!state.fn_create_context || !state.fn_init_11 || !state.fn_execute_11)
          return false;
-      res = create_ctx(device, reinterpret_cast<xess_context_handle_t*>(&state.context));
    }
    else
    {
-      const auto create_ctx = reinterpret_cast<decltype(&xessD3D12CreateContext)>(GetProcAddress(state.module, "xessD3D12CreateContext"));
+      state.fn_create_context = reinterpret_cast<void*>(GetProcAddress(state.module, "xessD3D12CreateContext"));
       state.fn_init_12 = reinterpret_cast<void*>(GetProcAddress(state.module, "xessD3D12Init"));
       state.fn_execute_12 = reinterpret_cast<void*>(GetProcAddress(state.module, "xessD3D12Execute"));
-      if (!create_ctx || !state.fn_init_12 || !state.fn_execute_12 || !interop || !D3D12Interop::Init(*interop, device))
+      if (!state.fn_create_context || !state.fn_init_12 || !state.fn_execute_12 || !interop || !D3D12Interop::Init(*interop, device))
          return false;
       state.interop = interop;
-      res = create_ctx(interop->device_12.Get(), reinterpret_cast<xess_context_handle_t*>(&state.context));
    }
-   if (Failed(res))
+   if (!CreateContext(state, device))
    {
-      state.context = nullptr;
+      if (state.refusal)
+      {
+         Log::Error("SR: D3D11 XeSS isn't available, {}", state.refusal->reason);
+      }
       return false;
    }
    state.capabilities.provider_version = std::format("{}.{}.{} ({})", ver.major, ver.minor, ver.patch, state.native_dx11 ? "DX11" : "DX12 interop");
@@ -109,7 +121,10 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] ID3D11Device* device, 
    const auto try_load = [&](const wchar_t* dll_name, bool native_dx11) {
       HMODULE mod = LoadLibraryExW((folder / dll_name).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
       if (!mod)
+      {
+         Log::Info("SR: {} not found next to Luma, D3D11 XeSS can't use it", Utils::Strings::ToUtf8(dll_name));
          return false;
+      }
       Hooks::Scope::AddIgnoredModule(mod);
       state.module = mod;
       state.native_dx11 = native_dx11;
@@ -120,6 +135,7 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] ID3D11Device* device, 
          state.capabilities.supported = true;
          return true;
       }
+      Log::Info("SR: D3D11 XeSS didn't start with {}", Utils::Strings::ToUtf8(dll_name));
       Deinit(state);
       state.capabilities.initialized = true;
       return false;
@@ -134,22 +150,20 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] ID3D11Device* device, 
 #endif
 }
 
-void ReleaseResources([[maybe_unused]] State& state) {}
+void ReleaseResources([[maybe_unused]] State& state)
+{
+#if defined(LUMA_USE_XESS) && LUMA_USE_XESS && defined(LUMA_USE_D3D12_INTEROP) && LUMA_USE_D3D12_INTEROP
+   if (state.context && (state.native_dx11 || (state.interop && D3D12Interop::HasPassed(*state.interop, state.last_use))))
+      DestroyContext(state);
+#endif
+}
 
 void Deinit([[maybe_unused]] State& state)
 {
 #if defined(LUMA_USE_XESS) && LUMA_USE_XESS && defined(LUMA_USE_D3D12_INTEROP) && LUMA_USE_D3D12_INTEROP
-   if (state.context && state.fn_destroy_context)
-   {
-      const bool safe = state.native_dx11 || !state.interop || D3D12Interop::WaitForIdle(*state.interop);
-      if (safe)
-      {
-         Hooks::Scope::Guard scope;
-         auto destroy_fn = reinterpret_cast<decltype(&xessDestroyContext)>(state.fn_destroy_context);
-         destroy_fn(static_cast<xess_context_handle_t>(state.context));
-      }
-      state.context = nullptr;
-   }
+   if (state.context && (state.native_dx11 || !state.interop || D3D12Interop::WaitForIdle(*state.interop)))
+      DestroyContext(state);
+   state.context = nullptr;
    if (state.module)
    {
       Hooks::Scope::RemoveIgnoredModule(state.module);
@@ -171,45 +185,16 @@ bool InitContext(State& state, const SettingsData& settings, bool exposure_textu
 {
    Hooks::Scope::Guard scope;
    if (!state.native_dx11 && state.interop && !D3D12Interop::WaitForIdle(*state.interop))
+   {
+      state.refusal = GetInteropRefusal(*state.interop);
       return false;
+   }
    state.context_initialized = false;
 
    const xess_2d_t output_res = {.x = settings.output_width, .y = settings.output_height};
-   auto get_optimal = reinterpret_cast<decltype(&xessGetOptimalInputResolution)>(state.fn_get_optimal);
-   xess_quality_settings_t quality = XESS_QUALITY_SETTING_AA;
-   if (settings.dynamic_resolution)
-      quality = XESS_QUALITY_SETTING_ULTRA_PERFORMANCE;
-   else if (settings.render_width < settings.output_width || settings.render_height < settings.output_height)
-   {
-      uint32_t best_delta = UINT_MAX;
-      for (int i = XESS_QUALITY_SETTING_ULTRA_PERFORMANCE; i < XESS_QUALITY_SETTING_AA; i++)
-      {
-         xess_2d_t opt = {}, mn = {}, mx = {};
-         if (Failed(get_optimal(static_cast<xess_context_handle_t>(state.context), &output_res, xess_quality_settings_t(i), &opt, &mn, &mx)))
-            continue;
-         const uint32_t delta = uint32_t(std::abs(int(opt.x) - int(settings.render_width)) + std::abs(int(opt.y) - int(settings.render_height)));
-         if (delta < best_delta)
-         {
-            best_delta = delta;
-            quality = xess_quality_settings_t(i);
-         }
-      }
-   }
-
-   uint32_t init_flags = 0;
-   if (settings.inverted_depth)
-      init_flags |= XESS_INIT_FLAG_INVERTED_DEPTH;
-   if (settings.mvs_jittered)
-      init_flags |= XESS_INIT_FLAG_JITTERED_MV;
-   if (settings.auto_exposure)
-      init_flags |= XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE;
-   if (exposure_texture)
-      init_flags |= XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE;
-   if (responsive_mask)
-      init_flags |= XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK;
-   if (!settings.hdr)
-      init_flags |= XESS_INIT_FLAG_LDR_INPUT_COLOR;
-
+   const xess_quality_settings_t quality =
+      XeSSCommon::SelectQuality(reinterpret_cast<decltype(&xessGetOptimalInputResolution)>(state.fn_get_optimal), static_cast<xess_context_handle_t>(state.context), settings);
+   const uint32_t init_flags = XeSSCommon::GetInitFlags(settings, exposure_texture, responsive_mask);
    xess_result_t res = XESS_RESULT_ERROR_UNKNOWN;
    if (state.native_dx11)
    {
@@ -223,7 +208,7 @@ bool InitContext(State& state, const SettingsData& settings, bool exposure_textu
    }
    if (Failed(res))
    {
-      LogError(state, std::format("XeSS init failed ({})", int(res)));
+      state.refusal = {std::format("its init failed ({}), {}, flags 0x{:X}", int(res), FormatSizes(settings), init_flags), XeSSCommon::CanHeal(res)};
       return false;
    }
    state.velocity_scale.reset();
@@ -240,8 +225,15 @@ bool InitContext(State& state, const SettingsData& settings, bool exposure_textu
 bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContext* context, [[maybe_unused]] const SettingsData& settings)
 {
 #if defined(LUMA_USE_XESS) && LUMA_USE_XESS && defined(LUMA_USE_D3D12_INTEROP) && LUMA_USE_D3D12_INTEROP
-   if (!context || !state.capabilities.supported || !state.context)
+   if (!context || !state.capabilities.supported)
       return false;
+   if (!state.context)
+   {
+      ComPtr<ID3D11Device> device;
+      context->GetDevice(&device);
+      if (!CreateContext(state, device.Get()))
+         return false;
+   }
    if (state.context_initialized && state.settings == settings)
       return true;
    return InitContext(state, settings, state.exposure_texture && !settings.auto_exposure, state.responsive_mask);
@@ -292,7 +284,10 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContex
    if (state.native_dx11)
    {
       if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      {
+         state.refusal = {"the game draws on a deferred context"};
          return false;
+      }
       xess_d3d11_execute_params_t exec = {
          .pColorTexture = inputs.source_color,
          .pVelocityTexture = inputs.motion_vectors,
@@ -302,7 +297,12 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContex
          .pOutputTexture = inputs.output_color,
       };
       fill_common(exec);
-      return !Failed(reinterpret_cast<decltype(&xessD3D11Execute)>(state.fn_execute_11)(static_cast<xess_context_handle_t>(state.context), &exec));
+      const xess_result_t res = reinterpret_cast<decltype(&xessD3D11Execute)>(state.fn_execute_11)(static_cast<xess_context_handle_t>(state.context), &exec);
+      if (Failed(res))
+      {
+         state.refusal = {std::format("its execution failed ({})", int(res)), XeSSCommon::CanHeal(res)};
+      }
+      return !Failed(res);
    }
 
    if (!state.interop)
@@ -325,12 +325,18 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContex
          ? D3D12Interop::UpdateSharedTextureFrom(*state.interop, state.interop->textures[size_t(slot)], res, false, true)
          : D3D12Interop::CopyInput(*state.interop, slot, context, res);
       if (!ready)
+      {
+         state.refusal = GetInteropRefusal(*state.interop);
          return false;
+      }
    }
 
    ID3D12GraphicsCommandList* const list_12 = D3D12Interop::BeginCommandList(*state.interop, context);
    if (!list_12)
+   {
+      state.refusal = GetInteropRefusal(*state.interop);
       return false;
+   }
 
    D3D12_RESOURCE_BARRIER barriers[all_slots.size()] = {};
    for (size_t i = 0; i < slots.size(); i++)
@@ -351,8 +357,12 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContex
       .pOutputTexture = state.interop->textures[size_t(Slot::Output)].resource_12.Get(),
    };
    fill_common(exec);
-   const bool ok =
-      !Failed(reinterpret_cast<decltype(&xessD3D12Execute)>(state.fn_execute_12)(static_cast<xess_context_handle_t>(state.context), list_12, &exec));
+   const xess_result_t res =
+      reinterpret_cast<decltype(&xessD3D12Execute)>(state.fn_execute_12)(static_cast<xess_context_handle_t>(state.context), list_12, &exec);
+   if (Failed(res))
+   {
+      state.refusal = {std::format("its execution failed ({})", int(res)), XeSSCommon::CanHeal(res)};
+   }
 
    for (auto& b : barriers)
       std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
@@ -360,11 +370,11 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContex
 
    if (!D3D12Interop::ExecuteCommandList(*state.interop, context))
    {
-      if (state.interop->poisoned)
-         state.capabilities.supported = false;
+      state.refusal = GetInteropRefusal(*state.interop);
       return false;
    }
-   if (!ok)
+   state.last_use = state.interop->fence_value;
+   if (Failed(res))
       return false;
    context->CopyResource(inputs.output_color, state.interop->textures[size_t(Slot::Output)].resource_11.Get());
    return true;
@@ -375,10 +385,7 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContex
 
 int GetJitterPhases(const State& state)
 {
-   if (state.settings.render_width == 0)
-      return GetDefaultJitterPhases();
-   const float scale = float(state.settings.output_width) / float(state.settings.render_width);
-   return int(std::ceil(float(GetDefaultJitterPhases()) * scale * scale));
+   return XeSSCommon::ComputeJitterPhases(state.settings);
 }
 } // namespace XeSS
 } // namespace D3D11

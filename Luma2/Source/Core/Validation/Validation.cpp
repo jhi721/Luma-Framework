@@ -4,12 +4,14 @@
 #include <array>
 #include <atomic>
 #include <format>
+#include <iterator>
 #include <mutex>
 #include <unordered_map>
 
 #include "Game/GameRegistry.hpp"
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
+#include "System/Modules.hpp"
 #include "Log/Log.hpp"
 
 namespace Luma {
@@ -152,6 +154,22 @@ void Report(Api api, Severity severity, int32_t id, std::string_view text)
    if (reports > LOGGED_PER_ID)
       return;
    Log::Write(GetLogLevel(severity), std::format("{} validation [{} #{}]{}: {}", Luma::GetName(api), GetName(severity), id, reports == LOGGED_PER_ID ? " (last time logged, still counted)" : "", text));
+}
+
+std::string DescribeStack()
+{
+   void* frames[40] = {};
+   const USHORT count = CaptureStackBackTrace(2, USHORT(std::size(frames)), frames, nullptr);
+   std::string text;
+   for (USHORT i = 0; i < count; i++)
+   {
+      HMODULE module = nullptr;
+      GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(frames[i]),
+         &module);
+      const std::string name = module ? System::Modules::GetPath(module).filename().string() : std::string("?");
+      text += std::format("{}{}+0x{:X}", i ? " <- " : "", name, uintptr_t(frames[i]) - uintptr_t(module));
+   }
+   return text;
 }
 
 Counts GetCounts()

@@ -27,7 +27,6 @@ Hooks::D3D12::Functions GetRequestedD3D12Functions();
 
 Hooks::DXGI::Functions GetRequestedDXGIFunctions();
 Hooks::D3D11::Functions GetRequestedFunctions();
-Hooks::Vulkan::Functions GetRequestedVulkanFunctions();
 void LogDeclarations();
 // Forgets the info, events and options (tests)
 void Reset();
@@ -86,7 +85,7 @@ template <Api api, typename Call, typename RefreshVariantStagesFn>
 DrawResult DispatchDrawEvents(Call& call, Shaders::StageSet callback_stages, RefreshVariantStagesFn&& refresh_variant_stages)
 {
    constexpr auto GET_ORDER = [] {
-      if constexpr (api == Api::D3D12)
+      if constexpr (api != Api::D3D11)
          return std::array{ShaderStage::Pixel, ShaderStage::Vertex, ShaderStage::Mesh, ShaderStage::Amplification, ShaderStage::Geometry, ShaderStage::Hull,
             ShaderStage::Domain, ShaderStage::Compute};
       else

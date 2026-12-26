@@ -399,52 +399,6 @@ void BoundStates::ResetDepthTest()
    depth_write = true;
 }
 
-ObjectTransform ReadRowVectorTransform(const uint8_t* first_row)
-{
-   ObjectTransform transform;
-   for (size_t row = 0; row < 4; row++)
-   {
-      std::memcpy(transform.data() + row * 3, first_row + row * 16, 3 * sizeof(float));
-   }
-   return transform;
-}
-
-float TransformDistance(const ObjectTransform& a, const ObjectTransform& b)
-{
-   float distance = 0.f;
-   for (size_t i = 0; i < a.size(); i++)
-   {
-      distance += (a[i] - b[i]) * (a[i] - b[i]);
-   }
-   return distance;
-}
-
-uint64_t TransformHash(uint64_t key, const ObjectTransform& transform)
-{
-   constexpr uint32_t FNV_OFFSET = 2166136261u;
-   constexpr uint32_t FNV_PRIME = 16777619u;
-   static_assert(std::tuple_size_v<ObjectTransform> % 4 == 0);
-   const auto bits = [&transform](size_t i) {
-      uint32_t value;
-      std::memcpy(&value, &transform[i], sizeof(value));
-      return ((value << 1) == 0 ? 0u : value);
-   };
-   uint32_t lane_0 = FNV_OFFSET, lane_1 = FNV_OFFSET, lane_2 = FNV_OFFSET, lane_3 = FNV_OFFSET;
-   for (size_t i = 0; i < transform.size(); i += 4)
-   {
-      lane_0 = (lane_0 ^ bits(i)) * FNV_PRIME;
-      lane_1 = (lane_1 ^ bits(i + 1)) * FNV_PRIME;
-      lane_2 = (lane_2 ^ bits(i + 2)) * FNV_PRIME;
-      lane_3 = (lane_3 ^ bits(i + 3)) * FNV_PRIME;
-   }
-   uint32_t hash = FNV_OFFSET;
-   for (const uint32_t lane : {lane_0, lane_1, lane_2, lane_3})
-   {
-      hash = (hash ^ lane) * FNV_PRIME;
-   }
-   return key ^ ((uint64_t(hash) << 32) | hash);
-}
-
 bool AddTargetsToBlendState(D3D11_BLEND_DESC1& desc, const BlendStateOptions& options)
 {
    const D3D11_RENDER_TARGET_BLEND_DESC1 rt0 = desc.RenderTarget[0];

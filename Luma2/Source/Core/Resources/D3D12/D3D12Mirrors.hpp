@@ -41,6 +41,9 @@ struct ListScalingSnapshot
 {
    bool viewports_scaled = false;
    bool scissors_scaled = false;
+   // By how much, while they are: another target can have another scale
+   Math::float2 viewports_scale = {1.f, 1.f};
+   Math::float2 scissors_scale = {1.f, 1.f};
    UINT game_viewport_count = 0;
    std::array<D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> game_viewports = {};
    UINT game_scissor_count = 0;

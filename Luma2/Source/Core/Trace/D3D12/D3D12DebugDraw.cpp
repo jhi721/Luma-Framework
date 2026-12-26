@@ -57,7 +57,7 @@ struct ListDebugDrawState
 
 std::shared_ptr<D3D12Snapshot> active_snapshot;
 
-bool MatchesD3D12Target(ID3D12Resource* resource, uintptr_t address)
+bool MatchesD3D12Target(ID3D12Resource* resource, uint64_t address)
 {
    if (!resource || !address)
       return false;
@@ -253,7 +253,7 @@ void RecordPassCandidate(ID3D12GraphicsCommandList* command_list, const PassTarg
    }
 }
 
-void TryCaptureAddressOnCallD3D12(const Game::D3D12::Call& call, Shaders::StageSet stages, bool& handled, uintptr_t address)
+void TryCaptureAddressOnCallD3D12(const Game::D3D12::Call& call, Shaders::StageSet stages, bool& handled, uint64_t address)
 {
    const bool is_compute = call.dispatch != nullptr;
    // Check output views first (RTVs, DSV, UAVs): run the draw before copying so we snapshot what this call wrote
@@ -342,7 +342,7 @@ void ClearD3D12StateLocked()
 
 void CaptureD3D12(ID3D12GraphicsCommandList* command_list, ID3D12Resource* resource, D3D12_RESOURCE_STATES current_state)
 {
-   const uintptr_t address = Internal::target_address.load(std::memory_order_acquire);
+   const uint64_t address = Internal::target_address.load(std::memory_order_acquire);
    if (!command_list || !MatchesD3D12Target(resource, address))
       return;
    if (ID3D12Resource* mirror = Resources::Mirrors::FindMirror(resource))
@@ -356,7 +356,7 @@ bool CaptureCallD3D12(const Game::D3D12::Call& call, Shaders::StageSet stages, b
       return handled;
    if (!Internal::pass_active.load(std::memory_order_acquire))
    {
-      const uintptr_t address = Internal::target_address.load(std::memory_order_acquire);
+      const uint64_t address = Internal::target_address.load(std::memory_order_acquire);
       if (address)
          TryCaptureAddressOnCallD3D12(call, stages, handled, address);
       return handled;
@@ -416,6 +416,8 @@ bool CaptureCallD3D12(const Game::D3D12::Call& call, Shaders::StageSet stages, b
       handled = true;
    }
 
+   if (Internal::RefuseSpace(*target, "views outside space 0 aren't shown on D3D12 yet"))
+      return handled;
    const std::optional<Capture::D3D12::BoundView> view = Capture::D3D12::FindBoundView(call.command_list, kind, target->stage, target->slot);
    if (!view || !view->resource)
       return handled;
@@ -537,7 +539,7 @@ void CaptureSrPassD3D12(ID3D12GraphicsCommandList* command_list, std::string_vie
          RecordPassCandidate(command_list, *target, inputs[target->slot], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, DXGI_FORMAT_UNKNOWN, false);
       return;
    }
-   const uintptr_t address = Internal::target_address.load(std::memory_order_acquire);
+   const uint64_t address = Internal::target_address.load(std::memory_order_acquire);
    if (!address)
       return;
    if (MatchesD3D12Target(output, address))

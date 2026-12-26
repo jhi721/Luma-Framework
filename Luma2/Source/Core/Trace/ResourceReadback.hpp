@@ -32,6 +32,7 @@ struct View
    ViewKind kind = ViewKind::RenderTarget;
    uint32_t slot = 0;
    uint32_t mip = 0;
+   uint32_t space = 0; // D3D12's register space
 };
 
 struct Target
@@ -49,6 +50,7 @@ struct Target
    uint64_t max_bytes = UINT64_MAX;
    // A mirrored view: read the game's resource instead of Luma's mirror of it
    bool original = false;
+   uint64_t request = 0; // Which Read it is of, set by it
 };
 
 // One mip of a texture, every array or depth slice, as rows of `row_pitch` bytes ordered [slice][z][row] (the .bin layout)
@@ -102,8 +104,8 @@ uint64_t GetRequest();
 bool CountCall();
 // Any thread: the API part copied the views at the call, the results come with a later present
 void MarkCopied();
-// Any thread: the armed readback's results, a view each, or why there are none
-void Finish(std::expected<std::vector<Result>, std::string> results);
+// Any thread: the results of the Read `request`, a view each, or why there are none. Ignored once it's over: the armed one may be the next.
+void Finish(uint64_t request, std::expected<std::vector<Result>, std::string> results);
 // Presenting thread, after the API part read its copies: a pass not reached in a few frames is reported missing
 void CompletePending();
 

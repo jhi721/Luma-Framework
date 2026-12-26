@@ -2,23 +2,32 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <expected>
 #include <format>
 #include <mutex>
-
+#include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include <wrl/client.h>
 
+#include "Display/D3D11/D3D12Interop.hpp"
 #include "Draw/D3D11/D3D11Draw.hpp"
 #include "DeviceData/DeviceData.hpp"
+#include "Effects/FrameGeneration/FrameGenerationModule.hpp"
 #include "Effects/SuperResolution/D3D11/D3D11Providers.hpp"
+#include "Effects/SuperResolution/D3DRequest.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/ObjectLifetime.hpp"
 #include "Log/Log.hpp"
 #include "Resources/D3D11/D3D11ResourceAllocator.hpp"
 #include "Resources/D3D11/D3D11ResourceDatabase.hpp"
 #include "Resources/LumaCBuffers.hpp"
+#include "Resources/ResourcePool.hpp"
 #include "Settings/SettingsRegistry.hpp"
+#include "Utils/DXGI/DXGIFormat.hpp"
 #if DEVELOPMENT
 #include "Trace/D3D11/D3D11Capture.hpp"
 #include "Trace/DebugDraw.hpp"
@@ -30,6 +39,8 @@ namespace Luma {
 namespace Effects {
 namespace SR {
 namespace {
+template <typename ProviderT>
+constexpr bool IS_BRIDGED = requires(ProviderT& provider) { provider.state.session; };
 
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
 using Backends = Providers::BridgeBackends;
@@ -49,17 +60,27 @@ struct DeviceState
 #endif
    Backends backends;
    Record record;
+   Fallback<D3D::Request> fallback{"D3D11"};
 };
 
 void RefreshCapabilities(DeviceState& state)
 {
-   Providers::ForEach(state.backends, [&](const auto& provider) {
-      state.record.capabilities[size_t(provider.type)] = provider.state.capabilities;
+   Providers::ForEach(state.backends, [&]<typename ProviderT>(const ProviderT& provider) {
+      Capabilities& known = state.record.capabilities[size_t(provider.type)];
+      Capabilities capabilities = provider.state.capabilities;
+      // These are the fallback's, which updates them at the next present
+      capabilities.refusal = std::move(known.refusal);
+      capabilities.retry_seconds = known.retry_seconds;
+      known = std::move(capabilities);
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+      if constexpr (IS_BRIDGED<ProviderT>)
+      {
+         known.prepared = state.session && Bridge::IsPrepared(*state.session, provider.type);
+         known.preparing = state.session && Bridge::IsPreparing(*state.session, provider.type);
+      }
+#endif
    });
 }
-
-template <typename ProviderT>
-constexpr bool IS_BRIDGED = requires(ProviderT& provider) { provider.state.session; };
 
 void EnsureInitialized(DeviceState& state, ID3D11Device* device)
 {
@@ -115,6 +136,27 @@ void EnsureInitialized(DeviceState& state, ID3D11Device* device)
    ChooseActiveProvider(state.record);
 }
 
+void ReleaseUnselected(DeviceState& state, ID3D11Device* device)
+{
+   const Type selected = state.record.active_provider;
+   if (!CanReleaseUnselected(state.record))
+      return;
+   const bool released = Providers::ReleaseUnselected(state.backends, selected, Resources::Pool::GetOptions().idle_evict_frames, []<typename ProviderT>(ProviderT& provider) {
+      // Those of the x86 helper share its process, which releases its own
+      if constexpr (!IS_BRIDGED<ProviderT>)
+         ReleaseResources(provider.state);
+   });
+   if (!released || (selected != Type::None && state.record.capabilities[size_t(selected)].requires_dx12_interop))
+      return;
+   using enum Display::D3D11::D3D12Interop::TextureSlot;
+   if (auto* const interop = Display::D3D11::D3D12Interop::Find(device))
+   {
+      Display::D3D11::D3D12Interop::ReleaseTextures(*interop, std::array{Color, Exposure, Reactive, Transparency, Output});
+      if (!FG::IsSelected())
+         Display::D3D11::D3D12Interop::ReleaseTextures(*interop, std::array{Depth, MotionVectors});
+   }
+}
+
 ID3D11Resource* EnsureUavOutput(ID3D11Device* device, ID3D11Resource* output_resource, bool& needs_copy_back)
 {
    needs_copy_back = false;
@@ -132,9 +174,131 @@ ID3D11Resource* EnsureUavOutput(ID3D11Device* device, ID3D11Resource* output_res
       .width = desc.Width,
       .height = desc.Height,
       .format = desc.Format,
-      .usage = Usage::ShaderRead | Usage::UnorderedAccess | ((desc.BindFlags & D3D11_BIND_RENDER_TARGET) ? Usage::RenderTarget : Usage::None)};
+      .usage = Usage::ShaderRead | Usage::UnorderedAccess | ((desc.BindFlags & D3D11_BIND_RENDER_TARGET) ? Usage::RenderTarget : Usage::None),
+      .invalidation = Resources::Database::Invalidation::Idle};
    const std::optional<Resources::Allocator::D3D11::Texture> temp = Resources::Allocator::D3D11::Acquire(device, "sr_output_uav"_h, uav_desc);
    return temp ? temp->resource : nullptr;
+}
+
+D3D::Request GetRequest(ID3D11Device* device, ID3D11DeviceContext* context, const DrawInputs<ID3D11Resource>& inputs, const DrawOverrides& overrides)
+{
+   const DeviceData* const data = Devices::Find(device);
+   D3D::Request request = {.settings = BuildSettingsData(GetOptions(), data ? data->GetResolutions() : Devices::DefaultResolutions(), overrides), .context_type = uint32_t(context->GetType())};
+   for (size_t i = 0; i < request.inputs.size(); i++)
+   {
+      ComPtr<ID3D11Texture2D> texture;
+      ID3D11Resource* const resource = inputs.*INPUT_BINDINGS<ID3D11Resource>[i].field;
+      if (!resource || FAILED(resource->QueryInterface(IID_PPV_ARGS(&texture))))
+         continue;
+      D3D11_TEXTURE2D_DESC desc = {};
+      texture->GetDesc(&desc);
+      request.inputs[i] = {
+         .format = desc.Format, .size = {desc.Width, desc.Height}, .mips_and_layers = {desc.MipLevels, desc.ArraySize}, .samples = desc.SampleDesc.Count, .flags = desc.BindFlags};
+   }
+   return request;
+}
+
+// FSR 3 reads no depth stencil. The games that convert it do so for the provider they're told of, which isn't the one of a try.
+bool CanTry([[maybe_unused]] Type type, [[maybe_unused]] const D3D::Request& request)
+{
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   return true; // Luma's side converts it
+#else
+   constexpr auto& bindings = INPUT_BINDINGS<int>;
+   constexpr size_t DEPTH = std::ranges::find(bindings, &DrawInputs<int>::depth_buffer, &InputBinding<int>::field) - bindings.begin();
+   return type != Type::Fsr3 || !Utils::Format::DXGI::IsDepthStencil(request.inputs[DEPTH].format);
+#endif
+}
+
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+// Has the helper prepare the provider that is wanted now. Until it can draw, Luma TAA stands in: it's the active one after this.
+void UpdatePreparation(DeviceState& state, ID3D11Device* device, ID3D11DeviceContext* context, const DrawInputs<ID3D11Resource>& inputs, const D3D::Request& request, const DrawOverrides& overrides)
+{
+   Record& record = state.record;
+   const auto now = std::chrono::steady_clock::now();
+   const auto is_in_helper = [&](Type type) {
+      return Providers::Visit(state.backends, type, []<typename ProviderT>(ProviderT&) { return IS_BRIDGED<ProviderT>; });
+   };
+   const Type wanted = state.fallback.FindToPrepare(record, request, now, is_in_helper);
+   if (const std::optional<Prepared> draw = PrepareDraw(record, wanted, device, overrides))
+   {
+      std::expected<bool, Refusal> ready = Bridge::Prepare(*state.session, context, wanted, draw->settings, draw->params, inputs);
+      if (!ready && !D3D::GetRefusal(device, ready.error()))
+      {
+         ready = false; // The game's device is lost
+      }
+      state.fallback.OnPrepared(record, wanted, request, ready, now, is_in_helper);
+   }
+   UpdateActiveProvider(record);
+}
+#endif
+
+// With the provider that `record` has
+Attempt Run(DeviceState& state, Record& record, Purpose purpose, ID3D11Device* device, ID3D11DeviceContext* context, DrawInputs<ID3D11Resource> inputs, const D3D::Request& request,
+   const DrawOverrides& overrides)
+{
+   const std::optional<Prepared> prepared = PrepareDraw(record, record.active_provider, device, overrides);
+   if (!prepared)
+      return {.refusal = Refusal{"the draw is too small"}, .is_provider = false};
+   if (purpose != Purpose::Draw && !CanTry(record.active_provider, request))
+      return {.refusal = Refusal{"it can't read the depth that the game gives to another one"}};
+   ID3D11Resource* const final_output = inputs.output_color;
+   bool needs_copy_back = false;
+   inputs.output_color = EnsureUavOutput(device, final_output, needs_copy_back);
+   if (!inputs.output_color)
+      return {.refusal = D3D::GetRefusal(device, Refusal{"the output's stand-in couldn't be made", true}), .is_provider = false};
+
+   Luma::Draw::D3D11::StateStack gfx_stack{.mask = Luma::Draw::FULL_GRAPHICS};
+   Luma::Draw::D3D11::StateStack cs_stack{.mask = Luma::Draw::COMPUTE};
+   Hooks::Scope::Guard scope;
+   Luma::Draw::D3D11::Save(context, gfx_stack);
+   Luma::Draw::D3D11::Save(context, cs_stack);
+
+   Attempt attempt;
+   attempt.drew = Providers::Visit(state.backends, record.active_provider, [&]<typename ProviderT>(ProviderT& provider) {
+      provider.state.refusal.reset();
+      bool drew = UpdateSettings(provider.state, context, prepared->settings);
+      if (drew)
+      {
+         drew = Evaluate(provider.state, context, inputs, prepared->params);
+         record.last_jitter_phases = GetJitterPhases(provider.state); // Those of the helper come with its reply
+      }
+      attempt.refusal = D3D::GetRefusal(device, std::move(provider.state.refusal));
+      if constexpr (!IS_BRIDGED<ProviderT>)
+      {
+         if (purpose != Purpose::Draw && attempt.refusal)
+         {
+            // Providers::ReleaseUnselected already ran for it. It runs again, for what the GPU still uses.
+            ReleaseResources(provider.state);
+            provider.unselected_frames = 0;
+         }
+      }
+      return drew;
+   });
+
+   Luma::Draw::D3D11::Restore(context, gfx_stack);
+   Luma::Draw::D3D11::Restore(context, cs_stack);
+   if (purpose != Purpose::Draw && !attempt.drew)
+      return attempt;
+
+   if (attempt.drew && needs_copy_back)
+   {
+      context->CopyResource(final_output, inputs.output_color);
+   }
+   FinishDraw(record, device, *prepared, attempt.drew);
+#if DEVELOPMENT
+   if (Trace::DebugDraw::IsActive())
+   {
+      Trace::DebugDraw::CaptureSrPassD3D11(context, std::format("Super Resolution ({})", GetTypeName(record.active_provider)), inputs.source_color,
+         inputs.depth_buffer, inputs.motion_vectors, inputs.exposure, inputs.bias_mask, inputs.transparency_alpha, final_output);
+   }
+   if (Trace::Capture::IsCapturing())
+   {
+      Trace::Capture::D3D11::AddSrPass(context, DescribeDraw(record, *prepared, attempt.drew, needs_copy_back), inputs.source_color, inputs.depth_buffer,
+         inputs.motion_vectors, inputs.exposure, inputs.bias_mask, inputs.transparency_alpha, final_output);
+   }
+#endif
+   return attempt;
 }
 } // namespace
 
@@ -199,7 +363,25 @@ void UpdateAtPresent(ID3D11Device* device)
    if (state->released)
       return;
    EnsureInitialized(*state, device);
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   RefreshCapabilities(*state); // The user may have chosen another provider than the one the helper prepared
+#endif
+   const DeviceData* const data = Devices::Find(device);
+   state->fallback.Update(state->record, data ? data->GetResolutions().output : Math::uint2{}, GetSelection(), std::chrono::steady_clock::now());
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   // Not a refusal: it starts again by its own rules, and what runs on the game's device does meanwhile
+   if (const std::string status = Bridge::GetStatus(*state->session); !status.empty())
+   {
+      Providers::ForEach(state->backends, [&]<typename ProviderT>(const ProviderT& provider) {
+         if constexpr (IS_BRIDGED<ProviderT>)
+         {
+            state->record.capabilities[size_t(provider.type)].refusal = status;
+         }
+      });
+   }
+#endif
    UpdateAtPresent(state->record, device);
+   ReleaseUnselected(*state, device);
 }
 
 bool Draw(ID3D11DeviceContext* context, const DrawOverrides& overrides)
@@ -216,9 +398,7 @@ bool Draw(ID3D11DeviceContext* context, const DrawOverrides& overrides)
    if (state->released)
       return false;
    EnsureInitialized(*state, device.Get());
-   Record& record = state->record;
-
-   if (record.active_provider == Type::None)
+   if (std::ranges::none_of(state->record.capabilities, &Capabilities::supported))
       return false;
    DrawInputs<ID3D11Resource> inputs;
    constexpr auto& bindings = INPUT_BINDINGS<ID3D11Resource>;
@@ -230,57 +410,14 @@ bool Draw(ID3D11DeviceContext* context, const DrawOverrides& overrides)
    }
    if (!HasRequiredInputs(inputs))
       return false;
-   const std::optional<Prepared> prepared = PrepareDraw(record, device.Get(), overrides);
-   if (!prepared)
-      return false;
-
-   ID3D11Resource* const final_output = inputs.output_color;
-   bool needs_copy_back = false;
-   inputs.output_color = EnsureUavOutput(device.Get(), final_output, needs_copy_back);
-   if (!inputs.output_color)
-      return false;
-
-   Luma::Draw::D3D11::StateStack gfx_stack{.mask = Luma::Draw::FULL_GRAPHICS};
-   Luma::Draw::D3D11::StateStack cs_stack{.mask = Luma::Draw::COMPUTE};
-   Hooks::Scope::Guard scope;
-   Luma::Draw::D3D11::Save(context, gfx_stack);
-   Luma::Draw::D3D11::Save(context, cs_stack);
-
-   const bool ok = Providers::Visit(state->backends, record.active_provider, [&](auto& provider) {
-      if (!UpdateSettings(provider.state, context, prepared->settings))
-         return false;
+   const D3D::Request request = GetRequest(device.Get(), context, inputs, overrides);
+   state->record.capabilities[size_t(Type::Fsr3)].can_try = CanTry(Type::Fsr3, request);
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
-      const bool evaluated = Evaluate(provider.state, context, inputs, prepared->params);
-      record.last_jitter_phases = GetJitterPhases(provider.state);
-      return evaluated;
-#else
-      record.last_jitter_phases = GetJitterPhases(provider.state);
-      return Evaluate(provider.state, context, inputs, prepared->params);
+   UpdatePreparation(*state, device.Get(), context, inputs, request, overrides);
 #endif
-   });
-
-   Luma::Draw::D3D11::Restore(context, gfx_stack);
-   Luma::Draw::D3D11::Restore(context, cs_stack);
-
-   if (ok && needs_copy_back)
-      context->CopyResource(final_output, inputs.output_color);
-   // A backend that failed for good marked itself unsupported: the next present picks another
-   if (!ok)
-      RefreshCapabilities(*state);
-   FinishDraw(record, device.Get(), *prepared, ok);
-#if DEVELOPMENT
-   if (Trace::DebugDraw::IsActive())
-   {
-      Trace::DebugDraw::CaptureSrPassD3D11(context, std::format("Super Resolution ({})", GetTypeName(record.active_provider)), inputs.source_color,
-         inputs.depth_buffer, inputs.motion_vectors, inputs.exposure, inputs.bias_mask, inputs.transparency_alpha, final_output);
-   }
-   if (Trace::Capture::IsCapturing())
-   {
-      Trace::Capture::D3D11::AddSrPass(context, DescribeDraw(record, *prepared, ok, needs_copy_back), inputs.source_color, inputs.depth_buffer,
-         inputs.motion_vectors, inputs.exposure, inputs.bias_mask, inputs.transparency_alpha, final_output);
-   }
-#endif
-   return ok;
+   return state->fallback.Draw(
+      state->record, request, std::chrono::steady_clock::now(), [](Type) { return false; },
+      [&](Record& record, Purpose purpose) { return Run(*state, record, purpose, device.Get(), context, inputs, request, overrides); });
 }
 
 Type GetActiveType(ID3D11Device* device)

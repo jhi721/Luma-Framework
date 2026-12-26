@@ -38,6 +38,8 @@ struct CompiledShader;
 //   on_present: EndFrame(state, whether the upscaler reads the masks)
 //   on_draw_or_dispatch: OpenMaskScene before the scene's blended draws, DrawMasks for each draw, `scene_open` false and `scene_done`
 //   true at the upscaler, then PrepareMasks and the game's own conversion of `reactive_target` into `reactive` and `transparency`
+// Textures a vertex shader reads are this frame's in both of its runs, as on all APIs: what moves in them alone (bones in a texture)
+// has no motion.
 // The immediate context only: a deferred context's draws and uploads aren't followed.
 namespace Effects {
 namespace MotionVectors {
@@ -146,17 +148,6 @@ struct Config
    bool repair_per_target_blend = false;
 
    constexpr uint32_t GetReactiveSlot() const { return reactive_slot != UINT32_MAX ? reactive_slot : layout.target_slot + 1; }
-};
-
-// The rows of a matrix product, in double (absolute world translations)
-struct Matrix44D
-{
-   std::array<double, 16> m = {1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0};
-
-   Matrix44D GetTransposed() const;
-   // Not finite when singular
-   Matrix44D GetInverted() const;
-   friend Matrix44D operator*(const Matrix44D& a, const Matrix44D& b);
 };
 
 // The version of a shader's code a patched one was made from: a variant's (a recipe's or the game's bytecode patch, a replacement

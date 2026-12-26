@@ -61,6 +61,27 @@ FrameInfo DeviceData::GetFrameInfo() const
    return frame;
 }
 
+FrameInfo DeviceData::GetPresentedFrameInfo() const
+{
+   const std::shared_lock lock(frame_mutex);
+   FrameInfo info = frame;
+   if (!presented)
+      return info;
+   const FrameInfo& tagged = presented->info;
+   info.camera = tagged.camera;
+   info.timing.time_delta = tagged.timing.time_delta;
+   info.resolutions.render = tagged.resolutions.render;
+   info.resolutions.previous_render = tagged.resolutions.previous_render;
+   info.resolutions.render_range = tagged.resolutions.render_range;
+   return info;
+}
+
+void DeviceData::SetPresentedFrame(const FrameInfo& tagged, bool at_once)
+{
+   const std::unique_lock lock(frame_mutex);
+   presented = {.info = tagged, .thread = at_once ? GetCurrentThreadId() : 0};
+}
+
 DrawFrameInfo DeviceData::GetDrawFrameInfo() const
 {
    const std::shared_lock lock(frame_mutex);
@@ -70,7 +91,14 @@ DrawFrameInfo DeviceData::GetDrawFrameInfo() const
 void DeviceData::SetCamera(const Camera& camera)
 {
    const std::unique_lock lock(frame_mutex);
+   SetFrameCamera(camera);
+}
+
+void DeviceData::SetFrameCamera(const Camera& camera)
+{
    frame.camera = camera;
+   if (presented && presented->thread == GetCurrentThreadId())
+      presented->info.camera = camera;
 }
 
 void DeviceData::MarkPass(PassMarker marker)
@@ -133,7 +161,7 @@ void DeviceData::SetRenderResolution(uint2 size, const Camera* camera)
       const std::unique_lock lock(frame_mutex);
       Resolutions& resolutions = frame.resolutions;
       if (camera)
-         frame.camera = *camera;
+         SetFrameCamera(*camera);
       if (resolutions.render == size)
          return;
       if (!camera)
@@ -165,6 +193,7 @@ void DeviceData::AdvanceFrame()
    passes.fill(false);
    custom_passes.clear();
    frame.camera.camera_cut = false;
+   presented.reset();
 }
 
 namespace Devices {

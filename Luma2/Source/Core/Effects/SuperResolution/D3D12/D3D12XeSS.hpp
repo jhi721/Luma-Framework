@@ -7,6 +7,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include "Effects/SuperResolution/SuperResolutionFallback.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
 #include "Hooks/D3D12/D3D12Lifetime.hpp"
 
@@ -35,7 +36,7 @@ struct State
    bool responsive_mask = false; // Likewise its reactive mask, XeSS's responsive pixel mask
    std::optional<Math::float2> velocity_scale;
    std::optional<float> exposure_multiplier;
-   uint32_t logged_errors = 0;
+   std::optional<Refusal> refusal; // Why the last draw failed
 };
 
 bool Init(State& state, ID3D12Device* device);

@@ -145,7 +145,7 @@ void OnModuleLoaded(std::wstring_view name, const void* base, size_t size)
 
 void OnModuleUnloaded(const void* base)
 {
-   Scope::RemoveIgnoredModule(const_cast<void*>(base));
+   Scope::OnModuleUnloaded(base);
    std::unique_lock lock(mutex);
    const auto begin = reinterpret_cast<uintptr_t>(base);
    std::erase_if(modules, [begin](const Module& module) { return module.begin == begin; });

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -142,6 +143,7 @@ struct OutputInfo
    float peak_white_nits = 0.f;
    float game_paper_white_nits = 0.f;
    float ui_paper_white_nits = 0.f;
+   bool wants_hdr10_plus = false; // HDR10+ Gaming is asked of the monitor, which can lack it
 };
 
 // What the ReShade module reports
@@ -182,7 +184,7 @@ struct ValidationInfo
    uint64_t warnings = 0;
 };
 
-struct D3D12VariantsInfo
+struct PipelineVariantsInfo
 {
    uint32_t tracked = 0; // Game pipelines that can get a variant (their desc copied)
    uint32_t ready = 0;
@@ -238,6 +240,15 @@ struct ResourcePoolInfo
    float worst_drain_ms = 0.f;
 };
 
+struct AllocatedTextureInfo
+{
+   std::string name;
+   std::string api;
+   std::string format;
+   std::array<uint32_t, 3> size = {};
+   uint64_t kb = 0;
+};
+
 // Luma's own textures (Resources::Allocator): kept ones by key, and the pool of temporaries
 struct ResourceAllocatorInfo
 {
@@ -248,6 +259,7 @@ struct ResourceAllocatorInfo
    uint64_t created = 0;
    uint64_t transient_hits = 0;
    uint64_t transient_misses = 0;
+   std::vector<AllocatedTextureInfo> list; // The kept ones, the largest first: the database's and those of the upscalers and passes
 };
 
 struct D3D12Info
@@ -258,7 +270,7 @@ struct D3D12Info
    uint32_t dxil_shaders = 0;
    bool dxc_loaded = false;
    bool dxil_signer_loaded = false;
-   D3D12VariantsInfo variant_pipelines;
+   PipelineVariantsInfo variant_pipelines;
    D3D12LibraryInfo luma_pipeline_library;
    uint32_t extended_root_signatures = 0;
    uint32_t unextended_root_signatures = 0;
@@ -304,6 +316,7 @@ struct SrInfo
 {
    bool enabled = false;
    std::string active_type;
+   std::string refusal; // Why the user's choice doesn't run
    bool drew_this_frame = false;
    uint32_t render_width = 0;
    uint32_t render_height = 0;
@@ -318,6 +331,7 @@ struct FgInfo
    bool deferred_to_native_fg = false;
    bool using_d3d12_proxy = false;
    std::string active_type;
+   std::string unavailable_reason;
    std::string version;
    std::string active_low_latency;
    bool generating = false;
@@ -440,7 +454,7 @@ using PropertyProvider = std::vector<PropertyEntry> (*)();
 
 // A swapchain was created or resized
 void SetSwapchain(SwapchainInfo info);
-void RemoveSwapchain(const void* swapchain);
+void RemoveSwapchain(uint64_t id);
 void RecordPresent();
 
 void RegisterPropertyProvider(std::string_view group_name, PropertyProvider provider);

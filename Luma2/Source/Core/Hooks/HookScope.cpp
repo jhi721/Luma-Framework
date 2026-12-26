@@ -18,6 +18,7 @@ struct ModuleRange
 {
    std::atomic<uintptr_t> begin = 0;
    std::atomic<uintptr_t> end = 0;
+   uint32_t users = 0; // Under ignored_modules_mutex
 };
 
 thread_local uint32_t depth = 0;
@@ -79,6 +80,20 @@ bool GetModuleImageRange(void* module_handle, uintptr_t& begin, uintptr_t& end)
    begin = reinterpret_cast<uintptr_t>(module_handle);
    end = begin + nt->OptionalHeader.SizeOfImage;
    return end > begin;
+}
+
+// Under ignored_modules_mutex. Null for a module that isn't ignored.
+ModuleRange* FindIgnoredModule(uintptr_t begin)
+{
+   const auto end = ignored_modules.begin() + ignored_module_count.load(std::memory_order_relaxed);
+   const auto found = std::find_if(ignored_modules.begin(), end, [begin](const ModuleRange& range) { return range.begin.load(std::memory_order_relaxed) == begin; });
+   return found != end ? &*found : nullptr;
+}
+
+void StopIgnoring(ModuleRange& range)
+{
+   range.begin.store(0, std::memory_order_release);
+   range.end.store(0, std::memory_order_relaxed);
 }
 } // namespace
 
@@ -157,27 +172,22 @@ void AddIgnoredModule(void* module_handle)
    if (!GetModuleImageRange(module_handle, begin, end))
       return;
    std::scoped_lock lock(ignored_modules_mutex);
+   if (ModuleRange* const known = FindIgnoredModule(begin))
+   {
+      known->users++;
+      return;
+   }
    const uint32_t count = ignored_module_count.load(std::memory_order_relaxed);
-   for (uint32_t i = 0; i < count; i++)
-   {
-      if (ignored_modules[i].begin.load(std::memory_order_relaxed) == begin)
-         return;
-   }
-   for (uint32_t i = 0; i < count; i++)
-   {
-      if (ignored_modules[i].begin.load(std::memory_order_relaxed) == 0)
-      {
-         ignored_modules[i].end.store(end, std::memory_order_relaxed);
-         ignored_modules[i].begin.store(begin, std::memory_order_release);
-         return;
-      }
-   }
-   if (count < MAX_IGNORED_MODULES)
-   {
-      ignored_modules[count].end.store(end, std::memory_order_relaxed);
-      ignored_modules[count].begin.store(begin, std::memory_order_release);
+   ModuleRange* free = FindIgnoredModule(0);
+   if (!free && count < MAX_IGNORED_MODULES)
+      free = &ignored_modules[count];
+   if (!free)
+      return;
+   free->users = 1;
+   free->end.store(end, std::memory_order_relaxed);
+   free->begin.store(begin, std::memory_order_release);
+   if (free == &ignored_modules[count])
       ignored_module_count.store(count + 1, std::memory_order_release);
-   }
 }
 
 void RemoveIgnoredModule(void* module_handle)
@@ -186,16 +196,15 @@ void RemoveIgnoredModule(void* module_handle)
    if (begin == 0)
       return;
    std::scoped_lock lock(ignored_modules_mutex);
-   const uint32_t count = ignored_module_count.load(std::memory_order_relaxed);
-   for (uint32_t i = 0; i < count; i++)
-   {
-      if (ignored_modules[i].begin.load(std::memory_order_relaxed) == begin)
-      {
-         ignored_modules[i].begin.store(0, std::memory_order_release);
-         ignored_modules[i].end.store(0, std::memory_order_relaxed);
-         return;
-      }
-   }
+   if (ModuleRange* const known = FindIgnoredModule(begin); known && --known->users == 0)
+      StopIgnoring(*known);
+}
+
+void OnModuleUnloaded(const void* module_handle)
+{
+   std::scoped_lock lock(ignored_modules_mutex);
+   if (ModuleRange* const known = module_handle ? FindIgnoredModule(reinterpret_cast<uintptr_t>(module_handle)) : nullptr)
+      StopIgnoring(*known);
 }
 
 const std::atomic<uint32_t>* FindPublishedDepth([[maybe_unused]] uint32_t thread_id)

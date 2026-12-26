@@ -6,6 +6,7 @@
 #include <array>
 #include <cfloat>
 #include <cmath>
+#include <format>
 #include <mutex>
 #include <string_view>
 
@@ -35,33 +36,11 @@ constexpr std::array<std::string_view, 3> AUTO_EXPOSURE_LABELS = {"Default", "Fo
 constexpr std::array<std::string_view, LumaTaa::QUALITY_COUNT> LUMA_TAA_QUALITY_LABELS = {"Low", "Medium", "High"};
 } // namespace
 
-bool SettingsData::operator==(const SettingsData& other) const
-{
-   return output_width == other.output_width && output_height == other.output_height && render_width == other.render_width &&
-      render_height == other.render_height && max_render_width == other.max_render_width && max_render_height == other.max_render_height &&
-      dynamic_resolution == other.dynamic_resolution && hdr == other.hdr &&
-      inverted_depth == other.inverted_depth && mvs_jittered == other.mvs_jittered && auto_exposure == other.auto_exposure && render_preset == other.render_preset &&
-      firefly_swatter == other.firefly_swatter && fsr4_model == other.fsr4_model && luma_taa_quality == other.luma_taa_quality;
-}
-
 float GetMipLODBias(float render_height, float output_height)
 {
    if (render_height <= 0.f || output_height <= 0.f)
       return 0.f;
    return std::min(std::log2(render_height / output_height) - 1.f, 0.f);
-}
-
-Type GetAutoProvider(const std::array<Capabilities, TYPE_COUNT>& backends)
-{
-   // Auto prefers DLSS, then FSR 4 (AMD), XeSS (Intel), FSR 3, and Luma TAA when none of them works
-   constexpr std::array<Type, TYPE_COUNT> ORDER = {Type::Dlss, Type::Fsr4, Type::XeSS, Type::Fsr3, Type::LumaTaa};
-   for (const Type type : ORDER)
-   {
-      const Capabilities& cap = backends[size_t(type)];
-      if (cap.supported && cap.auto_selectable)
-         return type;
-   }
-   return Type::None;
 }
 
 std::array<bool, size_t(Provider::Count)> GetD3D11InteropRequirements()
@@ -76,18 +55,13 @@ std::array<bool, size_t(Provider::Count)> GetD3D11InteropRequirements()
    return required;
 }
 
-Type ResolveActiveProvider(Provider provider, const std::array<Capabilities, TYPE_COUNT>& backends)
+Selection GetSelection()
 {
-   if (provider == Provider::None)
-      return Type::None;
-   // A selection that isn't supported, or a backend that failed and was disabled, falls back to Auto
-   for (size_t i = 0; i < TYPE_COUNT; i++)
-   {
-      const Type type = Type(i);
-      if (MatchesProvider(provider, type) && backends[i].supported)
-         return type;
-   }
-   return GetAutoProvider(backends);
+   return {.provider = GetProvider(),
+      .dlss_preset = GetDlssRenderPreset(),
+      .fsr4_model = Settings::Get(Effects::SR::Keys::SR_FSR4_MODEL),
+      .luma_taa_quality = Settings::Get(Effects::SR::Keys::SR_LUMA_TAA_QUALITY),
+      .auto_exposure = Settings::Get(Effects::SR::Keys::SR_AUTO_EXPOSURE)};
 }
 
 SettingsData BuildSettingsData(const Options& opts, const Resolutions& resolutions, const DrawOverrides& overrides)
@@ -161,16 +135,18 @@ std::optional<std::string> GetUnavailableReason(Type type)
    const RuntimeInfo info = GetRuntimeInfo();
    if (info.backends[size_t(type)].supported)
       return std::nullopt;
+   if (const std::string& refusal = info.backends[size_t(type)].refusal; !refusal.empty())
+      return std::format("Not available: {}", refusal);
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
    if (type != Type::LumaTaa && System::Modules::IsWine())
       return "Needs Windows in a 32-bit game";
 #endif
    switch (type)
    {
-   case Type::Dlss: return "Needs an NVIDIA GPU, and NGX (see Luma.log)";
-   case Type::Fsr4: return "Didn't load on this GPU (see Luma.log)";
+   case Type::Dlss: return std::format("Needs an NVIDIA GPU, and NGX (see {})", GetLogName(type));
+   case Type::Fsr4: return std::format("Didn't load on this GPU (see {})", GetLogName(type));
    case Type::Fsr3:
-   case Type::XeSS: return "Didn't load (see Luma.log)";
+   case Type::XeSS: return std::format("Didn't load (see {})", GetLogName(type));
    case Type::LumaTaa: return options.luma_taa ? "Didn't load (see Luma.log)" : "Not available in this game";
    case Type::None:
    case Type::Count: break;
@@ -192,7 +168,8 @@ constexpr std::array RULES = {
       .check = []() -> std::optional<std::string> {
          if (GetAutoProvider(GetRuntimeInfo().backends) != Type::None)
             return std::nullopt;
-         return "No super resolution backend loaded here (see Luma.log)";
+         const std::string refusal = GetRefusal(GetRuntimeInfo());
+         return refusal.empty() ? "No super resolution backend loaded here (see Luma.log)" : refusal;
       }},
    Settings::Compatibility::Rule{
       .id = "sr.dlss-unavailable", .setting = Effects::SR::Keys::SR_PROVIDER.key, .option = int32_t(Provider::Dlss), .check = [] { return GetUnavailableReason(Type::Dlss); }, .fallback = int32_t(Provider::Auto)},
@@ -225,6 +202,13 @@ constexpr std::array RULES = {
       .check = &GetFsr4ModelUnavailableReason<::FidelityFX::Fsr4Model::Int8Lite>,
       .fallback = int32_t(::FidelityFX::Fsr4Model::Auto)},
 };
+
+// It runs, or would if it didn't refuse to: its settings may be why
+bool IsWanted(Type type)
+{
+   const RuntimeInfo info = GetRuntimeInfo();
+   return info.active_provider == type || (type != Type::None && GetProviderOrder(info.provider, info.backends)[0] == type);
+}
 } // namespace
 
 void Register()
@@ -246,7 +230,7 @@ void Register()
          .section = Settings::Section::SuperResolution,
          .default_value = 0,
          .enum_labels = DLSS_PRESET_LABELS,
-         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::Dlss; },
+         .is_visible = []() { return options.enable && IsWanted(Type::Dlss); },
       },
       Settings::Setting{
          .key = Effects::SR::Keys::SR_FSR4_MODEL.key,
@@ -255,7 +239,7 @@ void Register()
          .section = Settings::Section::SuperResolution,
          .default_value = 0,
          .enum_labels = ::FidelityFX::FSR4_MODEL_LABELS,
-         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::Fsr4; },
+         .is_visible = []() { return options.enable && IsWanted(Type::Fsr4); },
       },
       Settings::Setting{
          .key = Effects::SR::Keys::SR_LUMA_TAA_QUALITY.key,
@@ -264,7 +248,7 @@ void Register()
          .section = Settings::Section::SuperResolution,
          .default_value = int32_t(LumaTaa::MEDIUM_QUALITY),
          .enum_labels = LUMA_TAA_QUALITY_LABELS,
-         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::LumaTaa; },
+         .is_visible = []() { return options.enable && IsWanted(Type::LumaTaa); },
       },
       Settings::Setting{
          .key = Effects::SR::Keys::SR_VELOCITY_FACTOR.key,
@@ -275,7 +259,7 @@ void Register()
          .default_value = 1.f,
          .range = Settings::Range{0.f, 1.f},
          .format = "%.2f",
-         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::Fsr3; },
+         .is_visible = []() { return options.enable && IsWanted(Type::Fsr3); },
       },
       Settings::Setting{
          .key = Effects::SR::Keys::SR_DEBUG_VIEW.key,
@@ -285,8 +269,7 @@ void Register()
          .visibility = Settings::Visibility::Development,
          .default_value = false,
          .is_visible = []() {
-            const Type t = GetRuntimeInfo().active_provider;
-            return options.enable && (t == Type::Fsr3 || t == Type::Fsr4);
+            return options.enable && (IsWanted(Type::Fsr3) || IsWanted(Type::Fsr4));
          },
       },
       Settings::Setting{
@@ -317,7 +300,7 @@ void Register()
          .section = Settings::Section::SuperResolution,
          .visibility = Settings::Visibility::Development,
          .default_value = true,
-         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::LumaTaa; },
+         .is_visible = []() { return options.enable && IsWanted(Type::LumaTaa); },
       },
       Settings::Setting{
          .key = Effects::SR::Keys::SR_LUMA_TAA_MOVING_EDGE.key,
@@ -326,7 +309,7 @@ void Register()
          .section = Settings::Section::SuperResolution,
          .visibility = Settings::Visibility::Development,
          .default_value = true,
-         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::LumaTaa; },
+         .is_visible = []() { return options.enable && IsWanted(Type::LumaTaa); },
       },
       Settings::Setting{
          .key = Effects::SR::Keys::SR_LUMA_TAA_REPEAT_CHECK.key,
@@ -335,7 +318,7 @@ void Register()
          .section = Settings::Section::SuperResolution,
          .visibility = Settings::Visibility::Development,
          .default_value = true,
-         .is_visible = []() { return options.enable && GetRuntimeInfo().active_provider == Type::LumaTaa; },
+         .is_visible = []() { return options.enable && IsWanted(Type::LumaTaa); },
       },
    };
    Settings::Register(settings, Settings::Kind::Luma);
@@ -406,6 +389,14 @@ RuntimeInfo GetRuntimeInfo()
    return runtime_info;
 }
 
+std::string GetPreparationStatus(const RuntimeInfo& info)
+{
+   const Type wanted = GetWantedType(info.provider, info.backends);
+   if (wanted == Type::None || !info.backends[size_t(wanted)].preparing)
+      return {};
+   return std::format("{} is being prepared, {} until then", GetTypeName(wanted), info.active_provider == Type::LumaTaa ? "Luma TAA runs" : "the game's own image is shown");
+}
+
 bool IsActive()
 {
    return options.enable && GetProvider() != Provider::None && GetRuntimeInfo().active_provider != Type::None;
@@ -425,13 +416,24 @@ void PublishRecord(const Record& record)
 
 void ChooseActiveProvider(Record& record)
 {
-   record.active_provider = ResolveActiveProvider(GetProvider(), record.capabilities);
+   if (!record.provider)
+      record.provider = GetProvider();
+   record.active_provider = ResolveActiveProvider(*record.provider, record.capabilities);
    PublishRecord(record);
+}
+
+void UpdateActiveProvider(Record& record)
+{
+   if (ResolveActiveProvider(*record.provider, record.capabilities) == record.active_provider)
+      return;
+   ChooseActiveProvider(record);
+   record.force_reset = true;
 }
 
 void UpdateAtPresent(Record& record, Device device)
 {
-   const Type next_type = ResolveActiveProvider(GetProvider(), record.capabilities);
+   record.provider = GetProvider();
+   const Type next_type = ResolveActiveProvider(*record.provider, record.capabilities);
    if (next_type != record.active_provider)
    {
       record.active_provider = next_type;
@@ -451,19 +453,25 @@ void UpdateAtPresent(Record& record, Device device)
    record.drew_this_frame = false;
 }
 
-std::optional<Prepared> PrepareDraw(const Record& record, Device device, const DrawOverrides& overrides)
+bool CanReleaseUnselected(const Record& record)
 {
-   if (record.active_provider == Type::None || record.active_provider == Type::Count)
+   // Not while Luma is off, nor while the user's choice can't run now: either can end at any time
+   return Settings::IsEnabled() && (record.active_provider != Type::None || GetProvider() == Provider::None);
+}
+
+std::optional<Prepared> PrepareDraw(const Record& record, Type type, Device device, const DrawOverrides& overrides)
+{
+   if (type == Type::None || type == Type::Count)
       return std::nullopt;
    const DeviceData* data = Devices::Find(device);
    const FrameInfo frame = data ? data->GetFrameInfo() : FrameInfo{.resolutions = Devices::DefaultResolutions()};
    Prepared prepared = {BuildSettingsData(GetOptions(), frame.resolutions, overrides), BuildDrawParams(frame.resolutions, frame.camera, frame.timing, overrides)};
-   if (record.active_provider == Type::Fsr4)
+   if (type == Type::Fsr4)
       prepared.settings.fsr4_model = ::FidelityFX::GetFsr4Model(uint32_t(Settings::Get(Effects::SR::Keys::SR_FSR4_MODEL)));
-   else if (record.active_provider == Type::LumaTaa)
+   else if (type == Type::LumaTaa)
       prepared.settings.luma_taa_quality = uint32_t(std::clamp(Settings::Get(Effects::SR::Keys::SR_LUMA_TAA_QUALITY), 0, int32_t(LumaTaa::QUALITY_COUNT) - 1));
    prepared.params.reset |= record.force_reset;
-   const uint32_t min_res = record.capabilities[size_t(record.active_provider)].min_resolution;
+   const uint32_t min_res = record.capabilities[size_t(type)].min_resolution;
    if (prepared.settings.output_width < min_res || prepared.settings.output_height < min_res || prepared.params.render_width < min_res ||
       prepared.params.render_height < min_res)
       return std::nullopt;

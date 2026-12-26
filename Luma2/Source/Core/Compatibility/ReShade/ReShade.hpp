@@ -3,9 +3,14 @@
 #include <cstdint>
 #include <string>
 
+#include <Windows.h>
+
 namespace Luma {
 namespace Compatibility {
 namespace ReShade {
+// Without it, an injected ReShade's DllMain fails unless a "ReShade.ini" is in the game's folder
+constexpr const wchar_t* LOADING_CHECK_VARIABLE = L"RESHADE_DISABLE_LOADING_CHECK";
+
 enum class LoadState : uint8_t
 {
    NotLoaded, // Not next to Luma, turned off, or declined (the reason is in DescribeLoadState)

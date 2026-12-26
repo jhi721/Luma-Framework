@@ -42,7 +42,6 @@
 #include "Display/DXGI/DXGISwapchain.hpp"
 #include "Display/Swapchain.hpp"
 #include "System/MonitorDisplay.hpp"
-#include "Display/Vulkan/VulkanSwapchain.hpp"
 #include "Display/DisplayMode.hpp"
 #include "Display/DXGI/DXGISpoofing.hpp"
 #include "DeviceData/DeviceData.hpp"
@@ -51,6 +50,7 @@
 #include "Shaders/ShaderDatabase.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "System/JobQueue.hpp"
+#include "System/Modules.hpp"
 #if DEVELOPMENT
 #include "Trace/DebugDraw.hpp"
 #include "Trace/FrameCapture.hpp"
@@ -69,7 +69,6 @@
 #include "UI/DXGI/DXGIOverlay.hpp"
 #include "UI/Overlay.hpp"
 #include "Log/Log.hpp"
-#include "Utils/Strings.hpp"
 #include "Validation/D3D11/D3D11Validation.hpp"
 #include "Validation/D3D12/D3D12Validation.hpp"
 #include "Utils/Overloaded.hpp"
@@ -128,33 +127,6 @@ std::optional<Presenter> GetPresenter(IUnknown* creator)
    if (ComPtr<ID3D11Device> device; SUCCEEDED(creator->QueryInterface(IID_PPV_ARGS(&device))))
       return device.Get();
    return std::nullopt;
-}
-
-// Overlays hooking DXGI too explain most present and resize issues
-constexpr std::array<const wchar_t*, 4> OVERLAY_MODULES = {
-   L"RTSSHooks64.dll",
-   L"GameOverlayRenderer64.dll", // Steam
-   L"DiscordHook64.dll",
-   L"nvspcap64.dll", // NVIDIA overlay
-};
-
-// When the set changes: overlays are often injected after the first swapchain
-void LogOverlays()
-{
-   std::string loaded;
-   for (const wchar_t* name : OVERLAY_MODULES)
-   {
-      if (GetModuleHandleW(name))
-         loaded += (loaded.empty() ? "" : ", ") + Utils::Strings::ToUtf8(name);
-   }
-   static std::mutex mutex;
-   static std::string logged;
-   std::scoped_lock lock(mutex);
-   if (loaded != logged)
-   {
-      Log::Info("DXGI: overlays loaded: {}", loaded.empty() ? "none" : loaded);
-      logged = loaded;
-   }
 }
 
 DXGI_SWAP_CHAIN_DESC Describe(IDXGISwapChain* swapchain, const Presenter& presenter, const char* event)
@@ -216,8 +188,6 @@ bool StartsInterop(IUnknown* creator, HWND window, DXGI_FORMAT format, BOOL wind
 
 bool IsTrackedGamePresenter(IUnknown* creator)
 {
-   if (Display::Swapchain::Vulkan::IsCreatingSwapchain())
-      return true;
    const std::optional<Presenter> presenter = creator ? GetPresenter(creator) : std::nullopt;
    return presenter && Devices::Find(GetPresenterDevice(*presenter)) != nullptr;
 }
@@ -239,14 +209,13 @@ bool NeedsDeviceBeforeSwapchain()
 
 void PreCreateSwapChain(IUnknown* creator, DXGI_SWAP_CHAIN_DESC& desc, std::optional<Api> known_api)
 {
-   if (Display::Swapchain::Vulkan::IsCreatingSwapchain())
-      return;
    // D3D11CreateDeviceAndSwapChain creates the device and swapchain together so `creator` is null,
    // but the caller already knows it is D3D11 and passes `known_api`.
    const std::optional<Api> api =
       (known_api && Game::Registry::GetSupportedApis().Has(*known_api)) ? known_api : GetCreatorApi(creator);
    if (!api)
       return;
+   Effects::FG::OnCreateSwapchain();
    if (Game::Registry::GetEvents().on_create_swapchain)
    {
       Game::SwapchainDesc reported = {*api, desc.BufferDesc.Format, desc.BufferCount, desc.Flags, desc.SwapEffect, desc.SampleDesc.Count, desc.Windowed != FALSE};
@@ -271,11 +240,10 @@ void PreCreateSwapChain(IUnknown* creator, DXGI_SWAP_CHAIN_DESC& desc, std::opti
 
 void PreCreateSwapChainForHwnd(IUnknown* creator, DXGI_SWAP_CHAIN_DESC1& desc, DXGI_SWAP_CHAIN_FULLSCREEN_DESC& fullscreen_desc, HWND& hwnd)
 {
-   if (Display::Swapchain::Vulkan::IsCreatingSwapchain())
-      return;
    const std::optional<Api> api = GetCreatorApi(creator);
    if (!api)
       return;
+   Effects::FG::OnCreateSwapchain();
    if (Game::Registry::GetEvents().on_create_swapchain)
    {
       Game::SwapchainDesc reported = {*api, desc.Format, desc.BufferCount, desc.Flags, desc.SwapEffect, desc.SampleDesc.Count, fullscreen_desc.Windowed != FALSE};
@@ -359,11 +327,6 @@ bool SuspendFrameGeneration(IDXGISwapChain* swapchain)
 
 void PostCreateSwapChain(IDXGISwapChain* swapchain, IUnknown* creator)
 {
-   if (Display::Swapchain::Vulkan::NotifyDxgiSwapchainCreated(swapchain))
-   {
-      Log::Info("DXGI: swapchain {} created under Vulkan-on-DXGI (deferred to Vulkan handlers)", static_cast<void*>(swapchain));
-      return;
-   }
    Compatibility::ReShade::FindReShadeLoadedAfterLuma();
    const std::optional<Presenter> presenter = GetPresenter(creator);
    if (!presenter || !GetCreatorApi(creator))
@@ -389,7 +352,7 @@ void PostCreateSwapChain(IDXGISwapChain* swapchain, IUnknown* creator)
       RetirePhysicalSwapchain(swapchain);
       return;
    }
-   LogOverlays();
+   System::Modules::LogOverlays();
    ReportInitSwapchain(swapchain, *presenter, false);
 }
 
@@ -437,12 +400,6 @@ void RetirePhysicalSwapchain(IDXGISwapChain* swapchain)
 
 void OnSwapChainDestroyed(IDXGISwapChain* swapchain)
 {
-   if (Display::Swapchain::Vulkan::IsVulkanDxgiSwapchain(swapchain))
-   {
-      Display::Swapchain::Vulkan::NotifyDxgiSwapchainDestroyed(swapchain);
-      Log::Info("DXGI: Vulkan-on-DXGI swapchain {} destroyed", static_cast<const void*>(swapchain));
-      return;
-   }
    bool logical = false;
    bool last_output = false;
    {
@@ -461,7 +418,7 @@ void OnSwapChainDestroyed(IDXGISwapChain* swapchain)
       Game::Registry::Call(Game::Registry::GetEvents().on_destroy_swapchain, swapchain);
    Effects::LowLatency::OnSwapchainDestroyed(swapchain);
    UI::DXGI::DetachFromSwapchain(swapchain);
-   Trace::RemoveSwapchain(swapchain);
+   Trace::RemoveSwapchain(reinterpret_cast<uint64_t>(swapchain));
    Log::Info("DXGI: swapchain {} destroyed", static_cast<const void*>(swapchain));
 }
 
@@ -595,7 +552,7 @@ HRESULT PostResizeBuffers(IDXGISwapChain* swapchain, HRESULT result)
    }
    else
       Resources::Database::Invalidate(device, Resources::Database::Invalidation::SwapchainResize);
-   LogOverlays();
+   System::Modules::LogOverlays();
    ReportInitSwapchain(swapchain, *presenter, true);
    return result;
 }
@@ -736,7 +693,7 @@ void PrePresent(IDXGISwapChain* swapchain, UINT sync_interval, UINT& flags, bool
 #if DEVELOPMENT
    // What ran since the event passed through untraced: one entry stands for it
    if (present_work_done && Trace::Capture::IsCapturing())
-      Trace::Capture::Add({.type = Trace::Capture::EventType::ThirdPartyWork, .name = "ReShade and add-on work at the last present (effects, overlay, present handlers)"});
+      Trace::Capture::Add({.type = Trace::Capture::EventType::ThirdPartyWork, .name = std::string(Trace::Capture::PRESENT_WORK_NAME)});
    // Finish the captured frame after on_present, Display Composition, and ThirdPartyWork so they appear at the end of the trace
    if (Trace::Capture::IsCapturing())
    {

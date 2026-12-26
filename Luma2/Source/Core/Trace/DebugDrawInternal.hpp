@@ -6,6 +6,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "Trace/DebugDraw.hpp"
 
@@ -33,7 +34,7 @@ enum class Slot : uint32_t
 // Shared state protected by `mutex` (atomics allow lock-free early-out on hot draw paths)
 extern std::atomic<bool> active;
 extern std::atomic<bool> pass_active;
-extern std::atomic<uintptr_t> target_address;
+extern std::atomic<uint64_t> target_address;
 // Monotonically incremented whenever the target changes, so in-flight deferred/D3D12 candidate snapshots from an older target are ignored
 extern std::atomic<uint64_t> target_generation;
 // Submission-order instance counter reset on Present (for immediate D3D11 draws and ExecuteCommandList(s) resolution)
@@ -45,10 +46,12 @@ extern std::string target_id;
 extern std::optional<PassTarget> pass_target;
 extern ViewMode last_view_mode;
 extern uint32_t last_view_slot;
+extern uint32_t last_view_space;
 extern Options current_options;
 extern SnapshotInfo snapshot_info;
 extern bool captured_this_frame;
 extern bool captured_prev_frame;
+extern std::string problem; // Why the last matching call has no snapshot (a register space)
 
 inline bool IsTargetInstance(std::atomic<int32_t>& instance, int32_t target_instance)
 {
@@ -60,13 +63,17 @@ inline bool IsTargetInstance(std::atomic<int32_t>& instance, int32_t target_inst
 bool MatchesPassIdentity(const PassTarget& target, const Options& options, uint64_t pipeline_hash, uint32_t shader_hash, uintptr_t native_object,
    uint32_t current_thread_id);
 
+// D3D's targets are found by their register alone. Refuses one of another register space with the problem `reason`, so that the same register's in
+// space 0 isn't shown for it.
+bool RefuseSpace(const PassTarget& target, std::string_view reason);
+
 bool IsDisplayCompositionTargetLocked();
 bool HasFreshSnapshotLocked();
 bool IsFloatFormat(DXGI_FORMAT format);
 bool IsLinearFormat(DXGI_FORMAT format);
 // Converts depth/stencil/typeless formats into a readable SRV format (and optional forced typeless resource format for depth/stencil)
 DXGI_FORMAT GetReadableSrvFormat(DXGI_FORMAT format, bool stencil = false, DXGI_FORMAT* forced_resource_format = nullptr);
-uintptr_t ParseAddress(std::string_view text);
+uint64_t ParseAddress(std::string_view text);
 
 // Backend clear hooks called by DebugDraw.cpp on Clear / SetTarget / SetPassTarget / ResetFrame
 void ClearD3D11StateLocked(bool clear_frozen_inputs);

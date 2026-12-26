@@ -1,8 +1,11 @@
 #include "Effects/SuperResolution/D3D11/D3D11Dlss.hpp"
 
 #include <cstring>
+#include <format>
 
+#include "Compatibility/CompatibilityModule.hpp"
 #include "Effects/SuperResolution/DlssCommon.hpp"
+#include "Effects/SuperResolution/NgxUsers.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Log/Log.hpp"
 #include "System/Modules.hpp"
@@ -31,8 +34,14 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] ID3D11Device* device)
    const auto dlss = System::Paths::GetRuntimeDirectory(L"DLSS", L"nvngx_dlss.dll");
    const wchar_t* feature_paths[] = {dlss.c_str(), data_dir.c_str()};
    const NVSDK_NGX_FeatureCommonInfo info = {.PathListInfo = {feature_paths, uint32_t(std::size(feature_paths))}};
-   NVSDK_NGX_Result result = NVSDK_NGX_D3D11_Init_with_ProjectID(
-      DlssCommon::PROJECT_ID, NVSDK_NGX_ENGINE_TYPE_CUSTOM, DlssCommon::ENGINE_VERSION, data_dir.c_str(), device, &info);
+   NVSDK_NGX_Result result = NVSDK_NGX_Result_Fail;
+   {
+      std::scoped_lock lock(NgxUsers::d3d11.mutex);
+      result = NVSDK_NGX_D3D11_Init_with_ProjectID(
+         DlssCommon::PROJECT_ID, NVSDK_NGX_ENGINE_TYPE_CUSTOM, DlssCommon::ENGINE_VERSION, data_dir.c_str(), device, &info);
+      if (NVSDK_NGX_SUCCEED(result))
+         NgxUsers::d3d11.count++;
+   }
    if (NVSDK_NGX_FAILED(result))
    {
       Log::Info("SR: D3D11 DLSS not available (0x{:08X})", uint32_t(result));
@@ -54,6 +63,15 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] ID3D11Device* device)
    {
       state.capabilities.provider_version = "NGX D3D11";
       Log::Info("SR: D3D11 DLSS initialized");
+   }
+   else
+   {
+      int feature_result = 0;
+      if (state.capabilities_params)
+      {
+         state.capabilities_params->Get(NVSDK_NGX_Parameter_SuperSampling_FeatureInitResult, &feature_result);
+      }
+      Log::Info("SR: D3D11 DLSS not available (capability query 0x{:08X}, feature result 0x{:08X})", uint32_t(result), uint32_t(feature_result));
    }
    return state.capabilities.supported;
 #else
@@ -91,7 +109,9 @@ void Deinit([[maybe_unused]] State& state)
    }
    if (state.device)
    {
-      NVSDK_NGX_D3D11_Shutdown1(state.device.Get());
+      std::scoped_lock lock(NgxUsers::d3d11.mutex);
+      if (--NgxUsers::d3d11.count == 0 && !Compatibility::HasGameD3D11Ngx())
+         NVSDK_NGX_D3D11_Shutdown1(state.device.Get());
       state.device.Reset();
    }
 #endif
@@ -111,8 +131,12 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D11Device
    ReleaseResources(state);
 
    NVSDK_NGX_Parameter* runtime_params = nullptr;
-   if (NVSDK_NGX_FAILED(NVSDK_NGX_D3D11_AllocateParameters(&runtime_params)) || !runtime_params)
+   NVSDK_NGX_Result result = NVSDK_NGX_D3D11_AllocateParameters(&runtime_params);
+   if (NVSDK_NGX_FAILED(result) || !runtime_params)
+   {
+      state.refusal = {std::format("NGX made no parameters (0x{:08X})", uint32_t(result)), true};
       return false;
+   }
 
    const int quality_mode = DlssCommon::SelectPerfQualityMode(state.capabilities_params, settings);
    DlssCommon::ApplyRuntimeParams(runtime_params, settings);
@@ -126,7 +150,7 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D11Device
    create_params.InFeatureCreateFlags = DlssCommon::BuildCreateFlags(settings);
 
    NVSDK_NGX_Handle* feature = nullptr;
-   NVSDK_NGX_Result result = NGX_D3D11_CREATE_DLSS_EXT(context, &feature, runtime_params, &create_params);
+   result = NGX_D3D11_CREATE_DLSS_EXT(context, &feature, runtime_params, &create_params);
    if (NVSDK_NGX_FAILED(result))
    {
       NVSDK_NGX_Parameter_SetUI(runtime_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, NVSDK_NGX_DLSS_Hint_Render_Preset_Default);
@@ -136,8 +160,7 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D11Device
    if (NVSDK_NGX_FAILED(result) || !feature)
    {
       NVSDK_NGX_D3D11_DestroyParameters(runtime_params);
-      if (state.logged_errors++ < 10)
-         Log::Error("SR: D3D11 DLSS create feature failed (0x{:08X})", uint32_t(result));
+      state.refusal = {std::format("NGX made no feature (0x{:08X}), {}", uint32_t(result), FormatSizes(settings)), DlssCommon::CanHeal(result)};
       return false;
    }
    state.feature = feature;
@@ -172,7 +195,12 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContex
    eval.InMVScaleY = params.mvs_scale.y;
    eval.InJitterOffsetX = params.jitter_x;
    eval.InJitterOffsetY = params.jitter_y;
-   return NVSDK_NGX_SUCCEED(NGX_D3D11_EVALUATE_DLSS_EXT(context, state.feature, state.runtime_params, &eval));
+   const NVSDK_NGX_Result result = NGX_D3D11_EVALUATE_DLSS_EXT(context, state.feature, state.runtime_params, &eval);
+   if (NVSDK_NGX_FAILED(result))
+   {
+      state.refusal = {std::format("its evaluation failed (0x{:08X})", uint32_t(result)), DlssCommon::CanHeal(result)};
+   }
+   return NVSDK_NGX_SUCCEED(result);
 #else
    return false;
 #endif

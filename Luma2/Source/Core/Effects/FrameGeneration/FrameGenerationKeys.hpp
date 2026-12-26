@@ -6,6 +6,8 @@ namespace Luma {
 namespace Effects {
 namespace FG {
 namespace Keys {
+inline constexpr Settings::Id<bool> FG_ENABLED = {"Luma.FrameGeneration.Enabled"};
+
 inline constexpr Settings::Id<int32_t> FG_PROVIDER = {"Luma.FrameGeneration.Provider"};
 
 inline constexpr Settings::Id<int32_t> FG_MULTIPLIER = {"Luma.FrameGeneration.Multiplier"};

@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <format>
 
 #include <wrl/client.h>
 
@@ -36,6 +37,12 @@ FfxResource MakeResource(ID3D11Resource* resource, FfxResourceDescription desc, 
    (void)name;
 #endif
    return out;
+}
+
+// For Refusal::can_heal. The other errors are about what it's asked for.
+bool CanHeal(FfxErrorCode error)
+{
+   return error == FFX_ERROR_OUT_OF_MEMORY || error == FFX_ERROR_INSUFFICIENT_MEMORY || error == FFX_ERROR_BACKEND_API_ERROR;
 }
 } // namespace
 #endif
@@ -122,8 +129,7 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D11Device
    if (err != FFX_OK)
    {
       std::free(scratch);
-      if (state.logged_errors++ < 10)
-         Log::Error("SR: D3D11 FSR 3 ffxGetInterfaceDX11 failed ({})", int(err));
+      state.refusal = {std::format("its D3D11 backend failed (0x{:08X})", uint32_t(err)), CanHeal(err)};
       return false;
    }
 
@@ -148,8 +154,7 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D11Device
    if (err != FFX_OK)
    {
       std::free(scratch);
-      if (state.logged_errors++ < 10)
-         Log::Error("SR: D3D11 FSR 3 ffxFsr3ContextCreate failed ({})", int(err));
+      state.refusal = {std::format("it made no context (0x{:08X}), {}", uint32_t(err), FormatSizes(settings)), CanHeal(err)};
       return false;
    }
    state.scratch_buffer = scratch;
@@ -205,7 +210,12 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContex
    if (params.debug_view)
       dispatch.flags |= FFX_FSR3_UPSCALER_FLAG_DRAW_DEBUG_VIEW;
 #endif
-   return ffxFsr3ContextDispatchUpscale(ffx_ctx, &dispatch) == FFX_OK;
+   const FfxErrorCode err = ffxFsr3ContextDispatchUpscale(ffx_ctx, &dispatch);
+   if (err != FFX_OK)
+   {
+      state.refusal = {std::format("its execution failed (0x{:08X})", uint32_t(err)), CanHeal(err)};
+   }
+   return err == FFX_OK;
 #else
    return false;
 #endif
