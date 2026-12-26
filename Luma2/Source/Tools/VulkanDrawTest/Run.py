@@ -43,14 +43,15 @@ REPLACEMENTS = {"ReplacedPS": "Replaced.hlsl", "ReplacedCS": "Variants.cs_5_0.hl
                 "MotionLumaPS": "MotionLuma.ps_5_0.hlsl"}
 # The run's app
 APPS = dict.fromkeys(("classic", "modern", "upgraded", "upgradedmodern", "publishing"), "VulkanDrawTest") | {
-    "effects": "EffectsTest", "uploads": "UploadTest", "variants": "VariantsTest", "replaced": "ReplacedTest", "replacedpublishing": "ReplacedTest", "readback": "ReadbackTest", "readbackpublishing": "ReadbackTest", "tracking": "TrackingTest", "trackingdred": "TrackingTest", "drawcost": "TrackingTest", "ways": "TrackingTest", "motion": "MotionTest", "passes": "PassesTest", "passescopied": "PassesTest", "passesplain": "PassesTest", "latency": "LatencyTest", "latencygame": "LatencyTest", "latencyids": "LatencyTest", "display": "DisplayTest", "displaypublishing": "DisplayTest", "surface": "DisplayTest", "reshade": "DisplayTest", "reshadelayer": "DisplayTest", "reshadereal": "DisplayTest", "dlssg": "FrameGenerationTest", "fsrfg": "FrameGenerationTest", "xessfg": "FrameGenerationTest", "fgmeasure": "FrameGenerationTest", "split": "SplitTest",
+    "effects": "EffectsTest", "uploads": "UploadTest", "variants": "VariantsTest", "replaced": "ReplacedTest", "replacedpublishing": "ReplacedTest", "readback": "ReadbackTest", "readbackpublishing": "ReadbackTest", "tracking": "TrackingTest", "trackingdred": "TrackingTest", "drawcost": "TrackingTest", "cost": "CostTest", "ways": "TrackingTest", "motion": "MotionTest", "passes": "PassesTest", "passescopied": "PassesTest", "passesplain": "PassesTest", "latency": "LatencyTest", "latencygame": "LatencyTest", "latencyids": "LatencyTest", "display": "DisplayTest", "displaypublishing": "DisplayTest", "surface": "DisplayTest", "reshade": "DisplayTest", "reshadelayer": "DisplayTest", "reshadereal": "DisplayTest", "dlssg": "FrameGenerationTest", "fsrfg": "FrameGenerationTest", "xessfg": "FrameGenerationTest", "fgmeasure": "FrameGenerationTest", "split": "SplitTest",
     "splitclassic": "VulkanDrawTest", "splitmodern": "VulkanDrawTest", "splitpublishing": "VulkanDrawTest", "splittracking": "TrackingTest", "splitvariants": "VariantsTest",
     "recipes": "RecipesTest", "recipesobjects": "RecipesTest", "recipespublishing": "RecipesTest", "splitrecipes": "RecipesTest"}
 # A real lost device hangs the GPU until Windows resets its driver, which freezes the screen and can crash the PC: there is no such run unless this asks for it
 if os.environ.get("LUMA_TEST_LOSE_DEVICE") == "1":
     APPS["lostdevice"] = "TrackingTest"
-# To find whose error a failed passes run is, what a driver does without Luma, and what Development.Validation.Dred costs: only when they are asked for
-NAMED = ("passescopied", "passesplain", "ways", "drawcost", "lostdevice", "fgmeasure")
+# To find whose error a failed passes run is, what a driver does without Luma, and what Development.Validation.Dred and following the calls cost: only when they are asked for
+NAMED = ("passescopied", "passesplain", "ways", "drawcost", "cost", "lostdevice", "fgmeasure")
+COST_BASE = os.environ.get("LUMA_COST_BASE")  # The cost run compares with the builds in it: Development\vulkan-1.dll and Publishing\vulkan-1.dll
 RESHADE = os.environ.get("RESHADE")  # The real one's x64 dll with add-ons, for the runs with it. The runs with ReShade are x64 ones
 DXP = os.environ.get("LumaDxpDir")  # DXP's SDK, which the builds of Luma then have too (Luma2.Game.props)
 EFFECT = """#include "ReShade.fxh"
@@ -143,12 +144,12 @@ def add_recipes(folder):
                     recipe.write(f"# {os.getpid()} {time.time()}\n")
 
 
-def prepare(name, mode):
+def prepare(name, mode, decides=()):
     app = APPS[mode]
     reshade = [RESHADE if mode == "reshadereal" else os.path.join(OUT, "ReShadeLayer.dll")] if mode.startswith("reshade") else []
     bins = [os.path.join(BRIDGE_HELPER if mode in BRIDGED else BUILDS["Development"], "Luma", "Bin", sdk) for sdk in SDKS.get(mode, ())]
     folder = make_folder(name, [os.path.join(OUT, app + ".exe")], [os.path.join(OUT, shader + ".spv") for shader, *_ in SHADERS] + ([os.path.join(OUT, "TrackingTest.pdb")] if app == "TrackingTest" else []),
-                         [*reshade, *(entry.path for sdk in bins for entry in os.scandir(sdk) if entry.is_file())], bins)
+                         [*decides, *reshade, *(entry.path for sdk in bins for entry in os.scandir(sdk) if entry.is_file())], bins)
     if mode in BRIDGED:
         for file in (*([] if X86 else [BRIDGE]), os.path.join(BRIDGE_HELPER, "Luma-Upscaler.exe"), os.path.join(OUT, "helper", "Fake-Upscaler.exe")):
             shutil.copy2(file, folder)
@@ -203,12 +204,24 @@ def do_part(gpu, mode, part):
         return check(prepare(name, mode), gpu, *part)
 
 
+def do_cost(gpu):
+    """A folder for each build"""
+    folders = {"publishing": prepare(f"{gpu}-costpublishing", "cost")}
+    for build in ("Development", "Publishing") if COST_BASE else ():
+        library = os.path.join(COST_BASE, build, "vulkan-1.dll")
+        folder = folders["base" + build.lower()] = prepare(f"{gpu}-costbase{build.lower()}", "cost", [library])
+        shutil.copy2(library, folder)
+    return check(prepare(f"{gpu}-cost", "cost"), gpu, "cost", *(f"{build}={folder}" for build, folder in folders.items()))
+
+
 def get_parts(name):
     return [(kind, part) for kind, names in PARTS[name].items() for part in names]
 
 
 def do_run(name):
     gpu, mode = name.split("-")
+    if mode == "cost":
+        return do_cost(gpu)
     if mode in BRIDGED:
         done = []
         shared = prepare(name, mode) if gpu == "amd" else None  # Its starts are of one device (make_folder in Runner.py)
@@ -237,9 +250,12 @@ if any(run.endswith("-lostdevice") for run in sys.argv[1:]) and (os.environ.get(
 runs = sys.argv[1:] or [run for run in RUNS if not run.endswith(NAMED) and (has_bridge or not run.endswith(tuple(BRIDGED)))]
 if unknown := set(runs) - set(RUNS):
     sys.exit(f"{unknown} aren't among {RUNS}")
+has_cost = any(run.endswith("-cost") for run in runs)
+if has_cost and len(runs) != 1:
+    sys.exit("The cost run measures times: alone, one gpu at a time")
 if not has_bridge and any(run.endswith(tuple(BRIDGED)) for run in runs):
     sys.exit("Build Tools\\VulkanDrawBridgeTest x64 and Tools\\VulkanDrawTest Win32, Development-Release")
-check_builds(runs)
+check_builds([*runs, "publishing"] if has_cost else runs)
 # With symbols, for a crash's stack in a driver
 files = [(source, (*APP, "dbghelp.lib", "pdh.lib", "/Z7", "/DEBUG") if source.endswith(("TrackingTest.cpp", "FrameGenerationTest.cpp")) else APP) for source in in_source(*(app + ".cpp" for app in (*dict.fromkeys(APPS.values()), "ClampTest", "LostDeviceTest", "MotionVectorShaderTest")))] + [(source, LAYER) for source in in_source("PresentLayer.cpp", *([] if X86 else ["ReShadeLayer.cpp"]))]
 if any("recipes" in run for run in runs):

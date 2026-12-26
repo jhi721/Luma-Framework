@@ -7,6 +7,8 @@ rem The variants runs check the replaced shaders of pipelines that games make an
 rem The readback runs check what a game's mod and the dev MCP read of the app's buffers, and which ones they can't.
 rem The tracking runs check how Luma's passes fit between the game's commands.
 rem The ways runs, only when named, tell how a driver gets from a pipeline back to shader objects without Luma.
+rem The cost run, only when named and alone, measures what following a game's calls costs the CPU, against the driver without Luma, in Publishing and Development. It needs a quiet PC.
+rem With LUMA_COST_BASE, a folder with Development\vulkan-1.dll and Publishing\vulkan-1.dll of an older build, it compares with that one. LUMA_COST_ROUNDS: 5 without it. LUMA_COST_BUILDS=publishing: that build alone.
 rem The passescopied and passesplain runs are only made when named: they tell whether a failed passes run is Luma's error, the app's or the driver's.
 rem The split runs check what is left of a command buffer after it goes on in another one. splitclassic, splitmodern...: those runs with a split before each draw.
 rem The latency runs check who lowers the latency: Reflex, Luma's frame pacer, or an app's own Reflex.

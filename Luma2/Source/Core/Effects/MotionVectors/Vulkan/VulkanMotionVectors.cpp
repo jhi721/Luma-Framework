@@ -209,8 +209,9 @@ Bytes FindBuffer(const State& state, const Recording& recording, const Draw& dra
    Bytes found;
    {
       std::scoped_lock lock(use->set->mutex);
-      const auto descriptors = use->set->bindings.find(binding);
-      if (descriptors == use->set->bindings.end() || descriptors->second.empty())
+      const Vk::DescriptorSet::Bindings& bindings = use->set->GetBindings(*state.objects);
+      const auto descriptors = bindings.find(binding);
+      if (descriptors == bindings.end() || descriptors->second.empty())
          return {};
       const Vk::Descriptor& descriptor = descriptors->second.front();
       found = {descriptor.buffer, descriptor.offset, descriptor.range};
@@ -547,7 +548,7 @@ bool HasSets(const Recording& recording, const Draw& draw, const Pipeline& pipel
 }
 
 // Whether the draw reads a target of its own pass, whose layout is another one once the pass ended
-bool ReadsTarget(const Vk::CommandBuffer& command_buffer, const Recording& recording, const Draw& draw, std::span<const uint32_t> sets)
+bool ReadsTarget(const State& state, const Vk::CommandBuffer& command_buffer, const Recording& recording, const Draw& draw, std::span<const uint32_t> sets)
 {
    const Vk::CommandBuffer::State& pass = command_buffer.state;
    const auto is_target = [&](const Vk::Image* image) {
@@ -557,7 +558,7 @@ bool ReadsTarget(const Vk::CommandBuffer& command_buffer, const Recording& recor
    return std::ranges::any_of(sets, [&](uint32_t set) {
       Vk::DescriptorSet& bound = *recording.sets[draw.sets.first + set].set;
       std::scoped_lock lock(bound.mutex);
-      return std::ranges::any_of(bound.bindings, [&](const auto& binding) {
+      return std::ranges::any_of(bound.GetBindings(*state.objects), [&](const auto& binding) {
          return std::ranges::any_of(binding.second, [&](const Vk::Descriptor& descriptor) { return descriptor.image && descriptor.image->image && is_target(descriptor.image->image.get()); });
       });
    });
@@ -575,7 +576,7 @@ std::optional<SecondDraw> PrepareMask(State& state, const std::shared_ptr<State>
    stats.rejected[size_t(Reject::Create)] += has_vertices && !mask;
    if (!mask || mask->handle == VK_NULL_HANDLE || !HasSets(recording, draw, *pipeline, mask->reads))
       return std::nullopt;
-   if (ReadsTarget(command_buffer, recording, draw, mask->reads.sets))
+   if (ReadsTarget(state, command_buffer, recording, draw, mask->reads.sets))
    {
       Refuse(state, "reactive mask", "its draw reads a target of its own pass");
       return std::nullopt;
@@ -654,7 +655,7 @@ std::optional<SecondDraw> Prepare(State& state, const std::shared_ptr<State>& sh
    const Reads& reads = velocity->reads;
    if (!HasSets(recording, draw, *pipeline, reads))
       return reject(Reject::Shaders);
-   if ((draw.blended || draw.compare != VK_COMPARE_OP_EQUAL || pipeline->writes_depth) && ReadsTarget(command_buffer, recording, draw, reads.sets))
+   if ((draw.blended || draw.compare != VK_COMPARE_OP_EQUAL || pipeline->writes_depth) && ReadsTarget(state, command_buffer, recording, draw, reads.sets))
    {
       Refuse(state, "draw", "it reads a target of its own pass");
       return reject(Reject::Shaders);
@@ -934,8 +935,9 @@ void BindIndices(const DeviceFunctions& functions, VkCommandBuffer command_buffe
       functions.CmdBindIndexBuffer(command_buffer, indices.buffer, indices.offset, indices.type);
 }
 
-void BindDraw(const DeviceFunctions& functions, VkCommandBuffer command_buffer, const Recording& recording, const Pass& pass, const SecondDraw& second, const SecondDraw* last)
+void BindDraw(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const Recording& recording, const Pass& pass, const SecondDraw& second, const SecondDraw* last)
 {
+   const DeviceFunctions& functions = dispatch.functions;
    constexpr VkPipelineBindPoint GRAPHICS = VK_PIPELINE_BIND_POINT_GRAPHICS;
    const Draw& draw = *second.draw;
    const Pipeline& pipeline = *recording.pipelines[draw.pipeline];
@@ -962,7 +964,7 @@ void BindDraw(const DeviceFunctions& functions, VkCommandBuffer command_buffer, 
       {
          const SetUse& set = recording.sets[draw.sets.first + index];
          if (set.pushed)
-            Vk::PushAgain(functions, command_buffer, GRAPHICS, pipeline.layout->handle, index, *set.set);
+            Vk::PushAgain(dispatch, command_buffer, GRAPHICS, pipeline.layout->handle, index, *set.set);
          else
             functions.CmdBindDescriptorSets(command_buffer, GRAPHICS, pipeline.layout->handle, index, 1, &set.handle, set.offsets.count, recording.dynamic_offsets.data() + set.offsets.first);
       }
@@ -1779,7 +1781,7 @@ void DrawMotionVectors(const DeviceDispatch& dispatch, Vk::CommandBuffer& comman
       const SecondDraw* last = nullptr;
       for (const SecondDraw& second : draws)
       {
-         BindDraw(functions, handle, recording, pass, second, last);
+         BindDraw(dispatch, handle, recording, pass, second, last);
          RunDraw(functions, handle, second);
          last = &second;
       }

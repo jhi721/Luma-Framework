@@ -244,12 +244,13 @@ struct PushedWrites
    std::vector<VkWriteDescriptorSetAccelerationStructureKHR> structure_writes;
 };
 
-PushedWrites GetPushedWrites(DescriptorSet& set)
+PushedWrites GetPushedWrites(const Objects& objects, DescriptorSet& set)
 {
    PushedWrites pushed;
    std::scoped_lock lock(set.mutex);
+   const DescriptorSet::Bindings& bindings = set.GetBindings(objects);
    size_t count = 0;
-   for (const auto& [slot, descriptors] : set.bindings)
+   for (const auto& [slot, descriptors] : bindings)
       count += descriptors.size();
    pushed.writes.reserve(count);
    pushed.images.reserve(count);
@@ -257,7 +258,7 @@ PushedWrites GetPushedWrites(DescriptorSet& set)
    pushed.texels.reserve(count);
    pushed.structures.reserve(count);
    pushed.structure_writes.reserve(count);
-   for (const auto& [slot, descriptors] : set.bindings)
+   for (const auto& [slot, descriptors] : bindings)
    {
       const auto binding = set.layout->bindings.find(slot);
       if (binding == set.layout->bindings.end())
@@ -265,6 +266,8 @@ PushedWrites GetPushedWrites(DescriptorSet& set)
       for (uint32_t element = 0; element < descriptors.size(); element++)
       {
          const Descriptor& descriptor = descriptors[element];
+         if (descriptor.is_gone)
+            continue;
          VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstBinding = slot,
             .dstArrayElement = element,
@@ -347,6 +350,11 @@ bool IsDynamic(VkDescriptorType type)
    return type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
 }
 
+bool HasSampler(VkDescriptorType type)
+{
+   return type == VK_DESCRIPTOR_TYPE_SAMPLER || type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+}
+
 void VisitSet(const Objects& objects, const BoundSet& bound,
    const std::function<void(uint32_t slot, uint32_t element, VkDescriptorType type, const Descriptor& descriptor)>& visit)
 {
@@ -355,14 +363,15 @@ void VisitSet(const Objects& objects, const BoundSet& bound,
    if (!bound.set || !bound.set->layout)
       return;
    std::scoped_lock lock(bound.set->mutex);
+   const DescriptorSet::Bindings& bindings = bound.set->GetBindings(objects);
    size_t dynamic = 0;
    for (const auto& [slot, binding] : bound.set->layout->bindings)
    {
       // The offsets of the elements never written count too
       const size_t first_dynamic = dynamic;
       dynamic += IsDynamic(binding.type) ? binding.count : 0;
-      const auto descriptors = bound.set->bindings.find(slot);
-      if (descriptors == bound.set->bindings.end())
+      const auto descriptors = bindings.find(slot);
+      if (descriptors == bindings.end())
          continue;
       for (size_t element = 0; element < std::min<size_t>(descriptors->second.size(), MAX_ARRAY_ELEMENTS); element++)
       {
@@ -753,7 +762,7 @@ void OnSetDescriptorBufferOffsets(const DeviceDispatch& dispatch, VkCommandBuffe
    if (!found)
       return;
    // None for a layout that the game only described: the sets of before are still gone
-   const std::shared_ptr<const PipelineLayout> pipeline_layout = dispatch.objects->pipeline_layouts.Find(layout);
+   const PipelineLayout* const pipeline_layout = dispatch.objects->pipeline_layouts.Get(layout);
    const std::span<BoundSet> bound = GetSets(found->state, bind_point, first, buffers.size());
    const uint32_t order = ++found->state.set_order;
    for (size_t i = 0; i < buffers.size(); i++)
@@ -774,7 +783,7 @@ void OnBindEmbeddedSamplers(const DeviceDispatch& dispatch, VkCommandBuffer comm
       return;
    BoundSet& bound = GetSets(found->state, bind_point, set, 1).front();
    bound = {};
-   const std::shared_ptr<const PipelineLayout> pipeline_layout = dispatch.objects->pipeline_layouts.Find(layout);
+   const PipelineLayout* const pipeline_layout = dispatch.objects->pipeline_layouts.Get(layout);
    if (pipeline_layout && set < pipeline_layout->sets.size())
       bound = {.set = MakeSet(pipeline_layout->sets[set]), .pipeline_layout = layout, .embedded = true, .order = ++found->state.set_order};
 }
@@ -828,8 +837,10 @@ void OnBindHeap(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, 
    (samplers ? state.sampler_heap : state.resource_heap) = info;
 }
 
-void OnPushDescriptors(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t set,
-   std::span<const VkWriteDescriptorSet> writes, const SamplerSelection& selection)
+namespace {
+// Calls `write` for the pushed set, ready to be written
+template <typename Write>
+void Push(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t set, Write&& write)
 {
    CommandBuffer* found = FollowDescriptors(dispatch, command_buffer, bind_point, layout);
    if (!found)
@@ -840,18 +851,47 @@ void OnPushDescriptors(const DeviceDispatch& dispatch, VkCommandBuffer command_b
       return;
    }
    BoundSet& bound = GetSets(found->state, bind_point, set, 1).front();
-   const std::shared_ptr<const PipelineLayout> pipeline_layout = dispatch.objects->pipeline_layouts.Find(layout);
+   const PipelineLayout* const pipeline_layout = dispatch.objects->pipeline_layouts.Get(layout);
    if (!pipeline_layout || set >= pipeline_layout->sets.size() || !pipeline_layout->sets[set])
    {
       bound = {};
       return;
    }
-   // The calls recorded before keep the last one. What this push doesn't write stays, unless the last one was for another layout.
-   const std::shared_ptr<DescriptorSet> pushed = MakeSet(pipeline_layout->sets[set]);
-   if (bound.pushed && (bound.set->layout == pushed->layout || bound.set->layout->bindings == pushed->layout->bindings))
-      pushed->bindings = bound.set->bindings;
-   PushDescriptors(*dispatch.objects, *pushed, writes, selection);
-   bound = {.set = pushed, .pushed = true, .pipeline_layout = layout, .order = ++found->state.set_order};
+   // What this push doesn't write stays, unless the last one was for another layout
+   const std::shared_ptr<const SetLayout>& set_layout = pipeline_layout->sets[set];
+   const bool goes_on = bound.pushed && (bound.set->layout == set_layout || bound.set->layout->bindings == set_layout->bindings);
+   // Something recorded before may keep the last one, only this thread can hand it out
+   if (goes_on && IsOnlyOf(bound.set, 1))
+      bound.set->layout = set_layout;
+   else
+   {
+      std::shared_ptr<DescriptorSet> pushed = MakeSet(set_layout);
+      if (goes_on)
+      {
+         std::scoped_lock lock(bound.set->mutex);
+         pushed->CopyFrom(*bound.set);
+      }
+      bound = {.set = std::move(pushed), .dynamic_offsets = Recycle(bound.dynamic_offsets), .pushed = true};
+   }
+   write(*bound.set);
+   bound.pipeline_layout = layout;
+   bound.order = ++found->state.set_order;
+}
+} // namespace
+
+void OnPushDescriptors(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t set,
+   std::span<const VkWriteDescriptorSet> writes, const SamplerSelection& selection)
+{
+   Push(dispatch, command_buffer, bind_point, layout, set, [&](DescriptorSet& pushed) {
+      for (const VkWriteDescriptorSet& write : writes)
+         pushed.Write(*dispatch.objects, write, selection);
+   });
+}
+
+void OnPushDescriptors(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t set,
+   const UpdateTemplate& update_template, const void* data, const SamplerSelection& selection)
+{
+   Push(dispatch, command_buffer, bind_point, layout, set, [&](DescriptorSet& pushed) { pushed.Write(*dispatch.objects, update_template, data, selection); });
 }
 
 void OnBeginRenderPass(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkRenderPassBeginInfo& info, VkSubpassContents contents)
@@ -1049,9 +1089,19 @@ void SetDynamicState(CommandBuffer::State& state, VkDynamicState dynamic, uint64
       state.dynamic.push_back({dynamic, part, std::move(replay)});
       return;
    }
-   // Last again: another part of the state may overlap it
    same->replay = std::move(replay);
-   std::rotate(same, same + 1, state.dynamic.end());
+   // Last again if what was set since may overlap it: another part of the same state, or its variant with a count
+   const auto get_whole = [](VkDynamicState part_of) {
+      switch (part_of)
+      {
+      case VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT: return VK_DYNAMIC_STATE_VIEWPORT;
+      case VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT: return VK_DYNAMIC_STATE_SCISSOR;
+      default: return part_of;
+      }
+   };
+   const auto overlaps = [&](const DynamicState& later) { return get_whole(later.state) == get_whole(dynamic); };
+   if (std::any_of(same + 1, state.dynamic.end(), overlaps))
+      std::rotate(same, same + 1, state.dynamic.end());
 }
 
 void SetVertexBuffers(CommandBuffer::State& state, uint32_t first, std::span<const VkBuffer> buffers, const VkDeviceSize* offsets, const VkDeviceSize* sizes,
@@ -1137,12 +1187,12 @@ std::string GetRestoreError(const Objects& objects, const CommandBuffer& command
    return {};
 }
 
-void PushAgain(const Hooks::Vulkan::DeviceFunctions& functions, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t index,
+void PushAgain(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t index,
    DescriptorSet& set)
 {
-   const PushedWrites pushed = GetPushedWrites(set);
+   const PushedWrites pushed = GetPushedWrites(*dispatch.objects, set);
    if (!pushed.writes.empty())
-      functions.CmdPushDescriptorSet(command_buffer, bind_point, layout, index, uint32_t(pushed.writes.size()), pushed.writes.data());
+      dispatch.functions.CmdPushDescriptorSet(command_buffer, bind_point, layout, index, uint32_t(pushed.writes.size()), pushed.writes.data());
 }
 
 namespace {
@@ -1158,10 +1208,11 @@ const SetLayout* GetLayout(const BoundSet& set)
    return set.layout ? set.layout.get() : (set.set ? set.set->layout.get() : nullptr);
 }
 
-void BindSet(const Hooks::Vulkan::DeviceFunctions& functions, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t index, const BoundSet& set)
+void BindSet(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t index, const BoundSet& set)
 {
+   const Hooks::Vulkan::DeviceFunctions& functions = dispatch.functions;
    if (set.pushed)
-      PushAgain(functions, command_buffer, bind_point, layout, index, *set.set);
+      PushAgain(dispatch, command_buffer, bind_point, layout, index, *set.set);
    else if (set.embedded)
       functions.CmdBindDescriptorBufferEmbeddedSamplersEXT(command_buffer, bind_point, layout, index);
    else if (set.layout)
@@ -1171,7 +1222,7 @@ void BindSet(const Hooks::Vulkan::DeviceFunctions& functions, VkCommandBuffer co
 }
 
 // Each through its own layout, in the game's order
-void BindAgain(const Hooks::Vulkan::DeviceFunctions& functions, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, std::span<const BoundSet> sets, bool only_known = false)
+void BindAgain(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, std::span<const BoundSet> sets, bool only_known = false)
 {
    std::vector<uint32_t> order;
    for (uint32_t i = 0; i < sets.size(); i++)
@@ -1181,7 +1232,7 @@ void BindAgain(const Hooks::Vulkan::DeviceFunctions& functions, VkCommandBuffer 
    }
    std::ranges::stable_sort(order, {}, [&](uint32_t i) { return sets[i].order; });
    for (const uint32_t i : order)
-      BindSet(functions, command_buffer, bind_point, sets[i].pipeline_layout, i, sets[i]);
+      BindSet(dispatch, command_buffer, bind_point, sets[i].pipeline_layout, i, sets[i]);
 }
 } // namespace
 
@@ -1197,13 +1248,13 @@ void BindSets(const DeviceDispatch& dispatch, CommandBuffer& command_buffer, VkP
    if (!variant)
    {
       if (last != VK_NULL_HANDLE)
-         BindAgain(dispatch.functions, command_buffer.handle, bind_point, sets, true);
+         BindAgain(dispatch, command_buffer.handle, bind_point, sets, true);
       return;
    }
    for (uint32_t i = 0; i < std::min(sets.size(), variant->game_sets->size()); i++)
    {
       if (IsSame(GetLayout(sets[i]), (*variant->game_sets)[i].get()))
-         BindSet(dispatch.functions, command_buffer.handle, bind_point, variant->luma_layout, i, sets[i]);
+         BindSet(dispatch, command_buffer.handle, bind_point, variant->luma_layout, i, sets[i]);
    }
 }
 
@@ -1235,11 +1286,11 @@ void Restore(const DeviceDispatch& dispatch, CommandBuffer& command_buffer, VkPi
    if (!state.descriptor_buffers.empty())
    {
       const VkPipelineBindPoint other = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
-      BindAgain(functions, handle, other, state.sets[other]);
-      BindAgain(functions, handle, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, state.ray_offsets);
+      BindAgain(dispatch, handle, other, state.sets[other]);
+      BindAgain(dispatch, handle, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, state.ray_offsets);
       state.sets_layout[other] = VK_NULL_HANDLE;
    }
-   BindAgain(functions, handle, bind_point, state.sets[bind_point]);
+   BindAgain(dispatch, handle, bind_point, state.sets[bind_point]);
    state.sets_layout[bind_point] = VK_NULL_HANDLE;
    ForgetTextureSets(state);
    Shaders::Variants::Vulkan::OnBindSets(dispatch, handle);

@@ -863,10 +863,10 @@ std::set<const Image*> FindFixedImages(const DeviceDispatch& dispatch, DeviceSta
    std::set<const Image*> fixed;
    for (const std::shared_ptr<Vk::DescriptorSet>& set : dispatch.objects->sets.GetAll())
    {
+      std::scoped_lock lock(set->mutex);
       if (set->layout && set->layout->copy != VK_NULL_HANDLE)
          continue;
-      std::scoped_lock lock(set->mutex);
-      for (const auto& [slot, descriptors] : set->bindings)
+      for (const auto& [slot, descriptors] : set->GetBindings(*dispatch.objects))
       {
          for (const Vk::Descriptor& descriptor : descriptors)
          {
@@ -1167,7 +1167,7 @@ std::set<VkImageView> FindDescribedViews(const DeviceDispatch& dispatch, DeviceS
             continue;
       }
       std::scoped_lock lock(set->mutex);
-      for (const auto& [slot, descriptors] : set->bindings)
+      for (const auto& [slot, descriptors] : set->GetBindings(*dispatch.objects))
       {
          for (const Vk::Descriptor& descriptor : descriptors)
          {
@@ -1845,7 +1845,8 @@ VkDescriptorSet Call::GetSet(VkDescriptorSet game)
       };
       const bool known = switched.generation == generation;
       bool changed = false;
-      for (const auto& [slot, descriptors] : set->bindings)
+      const Vk::DescriptorSet::Bindings& bindings = set->GetBindings(*dispatch->objects);
+      for (const auto& [slot, descriptors] : bindings)
       {
          if (known && !recording)
             break;
@@ -1881,8 +1882,8 @@ VkDescriptorSet Call::GetSet(VkDescriptorSet game)
                auto tracked = std::make_shared<Vk::DescriptorSet>();
                switched.copy = std::make_shared<SetCopy>(handle, std::move(made), dispatch->live_upgrades, tracked.get());
                tracked->layout = set->layout;
-               tracked->bindings = set->bindings;
-               for (auto& [slot, descriptors] : tracked->bindings)
+               Vk::DescriptorSet::Bindings switched_bindings = bindings;
+               for (auto& [slot, descriptors] : switched_bindings)
                {
                   for (Vk::Descriptor& descriptor : descriptors)
                   {
@@ -1890,11 +1891,12 @@ VkDescriptorSet Call::GetSet(VkDescriptorSet game)
                         descriptor.image = dispatch->objects->image_views.Find(choose(*view, descriptor.image->handle));
                   }
                }
+               tracked->SetBindings(std::move(switched_bindings));
                {
                   std::scoped_lock sets_lock(state->sets_mutex);
                   state->copied_sets.insert(tracked.get());
                }
-               dispatch->objects->sets.Add(handle, std::move(tracked));
+               Vk::AddOwnSet(*dispatch->objects, handle, std::move(tracked));
             }
          }
       }
@@ -1954,7 +1956,7 @@ void Call::Writes(const VkPushDescriptorSetInfoKHR*& info)
 
 void Call::TemplateData(VkDescriptorUpdateTemplate update_template, const void*& data)
 {
-   const std::shared_ptr<const Vk::UpdateTemplate> found = state ? dispatch->objects->update_templates.Find(update_template) : nullptr;
+   const Vk::UpdateTemplate* const found = state ? dispatch->objects->update_templates.Get(update_template) : nullptr;
    if (!found || std::ranges::none_of(found->entries, [](const VkDescriptorUpdateTemplateEntry& entry) { return HasImage(entry.descriptorType) && entry.descriptorCount != 0; }))
       return;
    std::byte* const changed = arena.Copy(static_cast<const std::byte*>(data), Vk::GetTemplateSize(*found));

@@ -865,7 +865,7 @@ LUMA_CREATE_DETOUR(CreateDescriptorUpdateTemplate, VkDescriptorUpdateTemplateCre
 LUMA_DESTROY_DETOUR(DestroyBufferView, VkBufferView, context->objects->buffer_views.Remove(handle))
 LUMA_DESTROY_DETOUR(DestroySampler, VkSampler, context->objects->samplers.Remove(handle))
 LUMA_DESTROY_DETOUR(DestroyDescriptorUpdateTemplate, VkDescriptorUpdateTemplate, context->objects->update_templates.Remove(handle))
-LUMA_DESTROY_DETOUR(DestroyDescriptorPool, VkDescriptorPool, Vk::RemovePoolSets(*context->objects, handle))
+LUMA_DESTROY_DETOUR(DestroyDescriptorPool, VkDescriptorPool, Vk::RemoveDescriptorPool(*context->objects, handle))
 #undef LUMA_CREATE_DETOUR
 #undef LUMA_DESTROY_DETOUR
 
@@ -1110,8 +1110,8 @@ VkResult VKAPI_CALL DetourAllocateDescriptorSets(VkDevice device, const VkDescri
 VkResult VKAPI_CALL DetourFreeDescriptorSets(VkDevice device, VkDescriptorPool pool, uint32_t count, const VkDescriptorSet* sets)
 {
    LUMA_CONTEXT(device, VK_ERROR_DEVICE_LOST)
-   for (uint32_t i = 0; context.followed && i < count; i++)
-      context->objects->sets.Remove(sets[i]);
+   if (context.followed)
+      Vk::RemoveSets(*context->objects, pool, {sets, count});
    return context->functions.FreeDescriptorSets(device, pool, count, sets);
 }
 
@@ -1119,7 +1119,7 @@ VkResult VKAPI_CALL DetourResetDescriptorPool(VkDevice device, VkDescriptorPool 
 {
    LUMA_CONTEXT(device, VK_ERROR_DEVICE_LOST)
    if (context.followed)
-      Vk::RemovePoolSets(*context->objects, pool);
+      Vk::ResetDescriptorPool(*context->objects, pool);
    return context->functions.ResetDescriptorPool(device, pool, flags);
 }
 
@@ -1129,8 +1129,9 @@ void VKAPI_CALL DetourUpdateDescriptorSets(VkDevice device, uint32_t write_count
    Live::Call live(context.dispatch, context.followed, VK_NULL_HANDLE);
    live.Writes(write_count, writes);
    SamplerPatch patch(context.dispatch, context.followed);
+   const VkWriteDescriptorSet* const patched = patch.GetWrites({writes, write_count}).data(); // Before UpdateSets: it sets the selection's `is_exact`
    LUMA_FOLLOW(LUMA_COUNT(SetWrites, write_count + copy_count) Vk::UpdateSets(*context->objects, {writes, write_count}, {copies, copy_count}, patch.GetSelection()))
-   context->functions.UpdateDescriptorSets(device, write_count, patch.GetWrites({writes, write_count}).data(), copy_count, copies);
+   context->functions.UpdateDescriptorSets(device, write_count, patched, copy_count, copies);
 }
 
 void VKAPI_CALL DetourUpdateDescriptorSetWithTemplate(VkDevice device, VkDescriptorSet set, VkDescriptorUpdateTemplate update_template, const void* data)
@@ -1139,12 +1140,12 @@ void VKAPI_CALL DetourUpdateDescriptorSetWithTemplate(VkDevice device, VkDescrip
    Live::Call live(context.dispatch, context.followed, VK_NULL_HANDLE);
    live.TemplateData(update_template, data);
    SamplerPatch patch(context.dispatch, context.followed);
-   if (const std::shared_ptr<const Vk::UpdateTemplate> found = context.followed ? context->objects->update_templates.Find(update_template) : nullptr)
+   if (const Vk::UpdateTemplate* const found = context.followed ? context->objects->update_templates.Get(update_template) : nullptr)
    {
-      const std::vector<VkWriteDescriptorSet> writes = Vk::GetWrites(*found, set, data);
-      LUMA_COUNT(SetWrites, writes.size())
-      Vk::UpdateSets(*context->objects, writes, {}, patch.GetSelection());
-      data = patch.GetTemplateData(*found, data);
+      LUMA_COUNT(SetWrites, found->count)
+      const void* const patched = patch.GetTemplateData(*found, data);
+      Vk::UpdateSet(*context->objects, set, *found, data, patch.GetSelection());
+      data = patched;
    }
    context->functions.UpdateDescriptorSetWithTemplate(device, set, update_template, data);
 }

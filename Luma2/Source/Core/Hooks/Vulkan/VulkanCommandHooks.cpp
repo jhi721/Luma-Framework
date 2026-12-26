@@ -4,6 +4,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <variant>
 #include <vector>
 
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectorsModule.hpp"
@@ -184,18 +185,18 @@ std::optional<VkPipeline> GetPipeline(const VkGeneratedCommandsInfoEXT& info)
 const void* PushWithTemplate(const Context& context, SamplerPatch& patch, VkCommandBuffer command_buffer, VkDescriptorUpdateTemplate update_template,
    VkPipelineLayout layout, uint32_t set, const void* data)
 {
-   const std::shared_ptr<const Vk::UpdateTemplate> found = context->objects->update_templates.Find(update_template);
+   const Vk::UpdateTemplate* const found = context->objects->update_templates.Get(update_template);
    if (!found)
       return data;
-   const std::vector<VkWriteDescriptorSet> writes = Vk::GetWrites(*found, VK_NULL_HANDLE, data);
    if (Game::Registry::GetVulkanEvents().on_push_descriptors)
    {
-      Notify(&GameEvents::on_push_descriptors, command_buffer, found->bind_point, layout, set, writes);
+      Notify(&GameEvents::on_push_descriptors, command_buffer, found->bind_point, layout, set, Vk::GetWrites(*found, data));
       ResumePass(context, command_buffer);
    }
-   LUMA_COUNT(PushedDescriptors, writes.size())
-   Vk::OnPushDescriptors(*context.dispatch, command_buffer, found->bind_point, layout, set, writes, patch.GetSelection());
-   return patch.GetTemplateData(*found, data);
+   LUMA_COUNT(PushedDescriptors, found->count)
+   const void* const patched = patch.GetTemplateData(*found, data);
+   Vk::OnPushDescriptors(*context.dispatch, command_buffer, found->bind_point, layout, set, *found, data, patch.GetSelection());
+   return patched;
 }
 
 // The pipeline bound before the pass was for other formats than its
@@ -263,6 +264,27 @@ void SetBlend(Vk::CommandBuffer::State& state, uint32_t first, uint32_t count, S
    for (uint32_t i = 0; i < count; i++)
       set(targets[first + i], i);
 }
+
+// The rects of a call to run again. One, as most calls have, fits into the std::function that keeps it.
+template <typename Rect>
+class KeptRects
+{
+public:
+   KeptRects(const Rect* rects, uint32_t count)
+   {
+      if (count == 1)
+         kept = *rects;
+      else
+         kept = std::vector(rects, rects + count);
+   }
+
+   const Rect* data() const { return std::holds_alternative<Rect>(kept) ? std::get_if<Rect>(&kept) : std::get_if<std::vector<Rect>>(&kept)->data(); }
+
+   size_t size() const { return std::holds_alternative<Rect>(kept) ? 1 : std::get_if<std::vector<Rect>>(&kept)->size(); }
+
+private:
+   std::variant<Rect, std::vector<Rect>> kept;
+};
 
 // The range an array's command sets
 constexpr uint64_t GetPart(uint32_t first, uint32_t count)
@@ -540,8 +562,9 @@ LUMA_DESCRIPTOR_DETOUR(CmdPushDescriptorSet,
    (VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t set, uint32_t count, const VkWriteDescriptorSet* writes),
    (command_buffer, bind_point, layout, set, count, writes), Writes(count, writes),
    LUMA_COUNT(PushedDescriptors, count)
-      Vk::OnPushDescriptors(*context.dispatch, command_buffer, bind_point, layout, set, {writes, count}, patch.GetSelection());
-   writes = patch.GetWrites({writes, count}).data())
+      const VkWriteDescriptorSet* const patched = patch.GetWrites({writes, count}).data();
+   Vk::OnPushDescriptors(*context.dispatch, command_buffer, bind_point, layout, set, {writes, count}, patch.GetSelection());
+   writes = patched)
 LUMA_DESCRIPTOR_DETOUR(CmdBindDescriptorSets2, (VkCommandBuffer command_buffer, const VkBindDescriptorSetsInfoKHR* info), (command_buffer, info), Sets(info),
    const VkBindDescriptorSetsInfoKHR* bound = patch.GetSets(command_buffer, *info);
    ForEachBindPoint(info->stageFlags, [&](VkPipelineBindPoint bind_point) {
@@ -551,11 +574,12 @@ LUMA_DESCRIPTOR_DETOUR(CmdBindDescriptorSets2, (VkCommandBuffer command_buffer, 
    });
    info = bound)
 LUMA_DESCRIPTOR_DETOUR(CmdPushDescriptorSet2, (VkCommandBuffer command_buffer, const VkPushDescriptorSetInfoKHR* info), (command_buffer, info), Writes(info),
+   const VkPushDescriptorSetInfoKHR* const patched = patch.GetPush(*info);
    ForEachBindPoint(info->stageFlags, [&](VkPipelineBindPoint bind_point) {
       LUMA_COUNT(PushedDescriptors, info->descriptorWriteCount)
       Vk::OnPushDescriptors(*context.dispatch, command_buffer, bind_point, info->layout, info->set, {info->pDescriptorWrites, info->descriptorWriteCount}, patch.GetSelection());
    });
-   info = patch.GetPush(*info))
+   info = patched)
 LUMA_DESCRIPTOR_DETOUR(CmdPushDescriptorSetWithTemplate,
    (VkCommandBuffer command_buffer, VkDescriptorUpdateTemplate update_template, VkPipelineLayout layout, uint32_t set, const void* data),
    (command_buffer, update_template, layout, set, data), TemplateData(update_template, data), data = PushWithTemplate(context, patch, command_buffer, update_template, layout, set, data))
@@ -804,16 +828,16 @@ LUMA_COMMAND_DETOUR(CmdPushConstants2, (VkCommandBuffer command_buffer, const Vk
 #define LUMA_REPLAY_DETOUR(name, dynamic, type) \
    LUMA_STATE_DETOUR(name, dynamic, 0, (cb, value), ([=]), (VkCommandBuffer command_buffer, type value), (command_buffer, value), )
 
-LUMA_STATE_DETOUR(CmdSetViewport, VIEWPORT, GetPart(first, count), (cb, first, uint32_t(values.size()), values.data()), ([ first, values = std::vector(viewports, viewports + count) ]), (VkCommandBuffer command_buffer, uint32_t first, uint32_t count, const VkViewport* viewports), (command_buffer, first, count, viewports),
+LUMA_STATE_DETOUR(CmdSetViewport, VIEWPORT, GetPart(first, count), (cb, first, uint32_t(values.size()), values.data()), ([ first, values = KeptRects(viewports, count) ]), (VkCommandBuffer command_buffer, uint32_t first, uint32_t count, const VkViewport* viewports), (command_buffer, first, count, viewports),
    SetRange(state.viewports, first, count, viewports);
    state.replaced_viewports.bound = false)
-LUMA_STATE_DETOUR(CmdSetScissor, SCISSOR, GetPart(first, count), (cb, first, uint32_t(values.size()), values.data()), ([ first, values = std::vector(scissors, scissors + count) ]), (VkCommandBuffer command_buffer, uint32_t first, uint32_t count, const VkRect2D* scissors), (command_buffer, first, count, scissors),
+LUMA_STATE_DETOUR(CmdSetScissor, SCISSOR, GetPart(first, count), (cb, first, uint32_t(values.size()), values.data()), ([ first, values = KeptRects(scissors, count) ]), (VkCommandBuffer command_buffer, uint32_t first, uint32_t count, const VkRect2D* scissors), (command_buffer, first, count, scissors),
    SetRange(state.scissors, first, count, scissors);
    state.replaced_scissors.bound = false)
-LUMA_STATE_DETOUR(CmdSetViewportWithCount, VIEWPORT_WITH_COUNT, 0, (cb, uint32_t(values.size()), values.data()), ([values = std::vector(viewports, viewports + count)]), (VkCommandBuffer command_buffer, uint32_t count, const VkViewport* viewports), (command_buffer, count, viewports),
+LUMA_STATE_DETOUR(CmdSetViewportWithCount, VIEWPORT_WITH_COUNT, 0, (cb, uint32_t(values.size()), values.data()), ([values = KeptRects(viewports, count)]), (VkCommandBuffer command_buffer, uint32_t count, const VkViewport* viewports), (command_buffer, count, viewports),
    state.viewports.assign(viewports, viewports + count);
    state.replaced_viewports.bound = false)
-LUMA_STATE_DETOUR(CmdSetScissorWithCount, SCISSOR_WITH_COUNT, 0, (cb, uint32_t(values.size()), values.data()), ([values = std::vector(scissors, scissors + count)]), (VkCommandBuffer command_buffer, uint32_t count, const VkRect2D* scissors), (command_buffer, count, scissors),
+LUMA_STATE_DETOUR(CmdSetScissorWithCount, SCISSOR_WITH_COUNT, 0, (cb, uint32_t(values.size()), values.data()), ([values = KeptRects(scissors, count)]), (VkCommandBuffer command_buffer, uint32_t count, const VkRect2D* scissors), (command_buffer, count, scissors),
    state.scissors.assign(scissors, scissors + count);
    state.replaced_scissors.bound = false)
 LUMA_STATE_DETOUR(CmdSetBlendConstants, BLEND_CONSTANTS, 0, (cb, values.data()), ([values = std::array{constants[0], constants[1], constants[2], constants[3]}]), (VkCommandBuffer command_buffer, const float constants[4]), (command_buffer, constants),

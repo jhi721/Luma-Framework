@@ -24,7 +24,7 @@ using SetEdit = std::function<SetWrite(uint32_t slot, uint32_t element, VkDescri
 // A copy of `source`, which has the descriptors of `set`, in a pool of its own: a set the GPU may read can't be written. `set` is locked, and its
 // layout has a copy (Samplers::Vulkan::AddLayoutCopy). Null when it can't be made. `on_destroy` runs with the pool's destruction.
 std::shared_ptr<Tracking::Vulkan::DescriptorSet::Substitute> CopySet(const std::shared_ptr<Owner>& owner, const Hooks::Vulkan::DeviceDispatch& dispatch,
-   VkDescriptorSet source, const Tracking::Vulkan::DescriptorSet& set, const SetEdit& edit, std::move_only_function<void()> on_destroy = {});
+   VkDescriptorSet source, Tracking::Vulkan::DescriptorSet& set, const SetEdit& edit, std::move_only_function<void()> on_destroy = {});
 } // namespace Vulkan
 } // namespace Resources
 } // namespace Luma

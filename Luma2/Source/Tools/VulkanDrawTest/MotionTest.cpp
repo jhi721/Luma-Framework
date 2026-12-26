@@ -68,23 +68,6 @@ constexpr VkFormat COLOR = VK_FORMAT_R32_SFLOAT, DEPTH = VK_FORMAT_D32_SFLOAT, D
 constexpr VkRect2D AREA = {{0, 0}, {SIZE, SIZE}};
 constexpr VkImageLayout REST = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; // Of Luma's textures
 
-enum Reject
-{
-   NoScene = 1,
-   DepthTest,
-   Blend,
-   Size = 6,
-   Create,
-   Shaders,
-   OtherCamera = 10
-};
-
-struct Object
-{
-   float camera[16] = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f};
-   float world[12] = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
-};
-
 // In texels of the target from its center
 Object At(int x, int y, float z = 0.f, int camera_x = 0, int camera_y = 0)
 {

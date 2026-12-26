@@ -37,8 +37,14 @@ struct Selection
    bool swapping = false;
    float offset = 0.f;
 
-   // Null for the game's own. The same one each time.
+   mutable bool is_exact = true; // False once a sampler got one of another offset, as there are too many
+
+   // Null for the game's own. The same one each time while `is_exact`.
    std::shared_ptr<const Tracking::Vulkan::Sampler> Choose(const Tracking::Vulkan::Sampler* sampler) const;
+   // The handle for the device, the game's own if nothing replaces it. `game` may be destroyed already where the device ignores it.
+   VkSampler Choose(VkSampler game) const;
+
+   bool IsSame(const Selection& other) const { return swapping == other.swapping && offset == other.offset; }
 };
 
 Selection GetSelection(const DeviceDispatch& dispatch);
@@ -68,18 +74,31 @@ public:
    VkPushDescriptorSetWithTemplateInfoKHR template_push = {}; // For the caller's own
 
 private:
+   // What replaces the game's
+   struct Copies
+   {
+      std::vector<VkWriteDescriptorSet> writes;
+      std::vector<std::unique_ptr<VkDescriptorImageInfo[]>> images;
+      std::vector<std::byte> data;
+      std::vector<VkDescriptorSet> sets;
+      std::vector<VkDescriptorSetLayoutBinding> bindings;
+      std::vector<std::vector<VkSampler>> immutables;
+      std::vector<VkSamplerCreateInfo> samplers;
+      VkSampler sampler = VK_NULL_HANDLE;
+      VkDescriptorImageInfo image = {};
+      VkDescriptorSetLayoutCreateInfo set_layout = {};
+      VkDescriptorGetInfoEXT descriptor = {};
+   };
+
+   Copies& GetCopies()
+   {
+      if (!copies)
+         copies.emplace();
+      return *copies;
+   }
+
    Selection selection;
-   std::vector<VkWriteDescriptorSet> writes;
-   std::vector<std::unique_ptr<VkDescriptorImageInfo[]>> images;
-   std::vector<std::byte> data;
-   std::vector<VkDescriptorSet> sets;
-   std::vector<VkDescriptorSetLayoutBinding> bindings;
-   std::vector<std::vector<VkSampler>> immutables;
-   std::vector<VkSamplerCreateInfo> samplers;
-   VkSampler sampler = VK_NULL_HANDLE;
-   VkDescriptorImageInfo image = {};
-   VkDescriptorSetLayoutCreateInfo set_layout = {};
-   VkDescriptorGetInfoEXT descriptor = {};
+   std::optional<Copies> copies; // Most calls stay as they are
    VkBindDescriptorSetsInfoKHR bind = {};
    VkPushDescriptorSetInfoKHR push = {};
 };

@@ -34,10 +34,36 @@ struct DeviceBias
 };
 
 DeviceTable<DeviceBias> device_biases;
+std::atomic<uint32_t> bias_changes = 0; // Counts the changes of which devices have one
 
+// Every thread asks for it at each call with samplers, so each caches it instead of taking the lock. The pointer is safe to keep: it lives until its
+// device is destroyed, and no other call of the device may overlap that.
 DeviceBias* FindBias(Device device)
 {
-   return device_biases.Find(Hooks::DeviceProxy::GetDeviceKey(device));
+   struct Cached
+   {
+      const void* key = nullptr;
+      uint32_t changes = 0;
+      DeviceBias* bias = nullptr;
+   };
+
+   thread_local Cached cached;
+   const void* key = Hooks::DeviceProxy::GetDeviceKey(device);
+   const uint32_t changes = bias_changes.load(std::memory_order_acquire);
+   if (cached.key != key || cached.changes != changes)
+      cached = {key, changes, device_biases.Find(key)};
+   return cached.bias;
+}
+
+DeviceBias* FindOrCreateBias(const void* key)
+{
+   DeviceBias* bias = device_biases.Find(key);
+   if (!bias)
+   {
+      bias = device_biases.FindOrCreate(key);
+      bias_changes.fetch_add(1, std::memory_order_release);
+   }
+   return bias;
 }
 
 const std::array SETTINGS = {
@@ -152,7 +178,7 @@ void SetLodBiasOffset(Device device, float offset)
    const void* key = Hooks::DeviceProxy::GetDeviceKey(device);
    DeviceBias* bias = device_biases.Find(key);
    if (!bias && offset != 0.f && key)
-      bias = device_biases.FindOrCreate(key);
+      bias = FindOrCreateBias(key);
    if (bias && bias->automatic_offset.exchange(offset) != offset && !bias->mod_offset.load(std::memory_order_relaxed))
       bias->generation.fetch_add(1, std::memory_order_relaxed);
    shown_offset.store(bias ? bias->GetOffset() : offset, std::memory_order_relaxed);
@@ -160,7 +186,7 @@ void SetLodBiasOffset(Device device, float offset)
 
 void SetLodBias(Device device, std::optional<float> offset)
 {
-   DeviceBias* bias = device_biases.FindOrCreate(Hooks::DeviceProxy::GetDeviceKey(device));
+   DeviceBias* bias = FindOrCreateBias(Hooks::DeviceProxy::GetDeviceKey(device));
    if (bias && bias->mod_offset.exchange(offset) != offset)
       bias->generation.fetch_add(1, std::memory_order_relaxed);
 }
@@ -168,6 +194,7 @@ void SetLodBias(Device device, std::optional<float> offset)
 void DestroyDeviceState(Device device)
 {
    device_biases.Erase(Hooks::DeviceProxy::GetDeviceKey(device));
+   bias_changes.fetch_add(1, std::memory_order_release);
 }
 
 float GetShownLodBiasOffset()

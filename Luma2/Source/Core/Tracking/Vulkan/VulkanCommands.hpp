@@ -75,7 +75,7 @@ struct BoundSet
 {
    std::shared_ptr<DescriptorSet> set;
    std::vector<uint32_t> dynamic_offsets;
-   bool pushed = false; // By vkCmdPushDescriptorSet: a set of Luma's, never changed once bound
+   bool pushed = false; // By vkCmdPushDescriptorSet: a set of Luma's, never changed while anything else has it
    // In a descriptor buffer instead
    std::shared_ptr<const SetLayout> layout;
    VkDeviceAddress address = 0;
@@ -433,6 +433,8 @@ void OnSetDescriptorBufferOffsets(const DeviceDispatch& dispatch, VkCommandBuffe
 void OnBindEmbeddedSamplers(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t set);
 void OnPushDescriptors(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t set,
    std::span<const VkWriteDescriptorSet> writes, const SamplerSelection& selection);
+void OnPushDescriptors(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t set,
+   const UpdateTemplate& update_template, const void* data, const SamplerSelection& selection);
 void OnPushConstants(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineLayout layout, VkShaderStageFlags stages, uint32_t offset,
    std::span<const std::byte> values);
 void OnPushData(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, uint32_t offset, std::span<const std::byte> values);
@@ -468,6 +470,7 @@ std::optional<VkImageLayout> FindLayout(const Objects& objects, const CommandBuf
 bool IsStorage(VkDescriptorType type);
 bool IsUniform(VkDescriptorType type);
 bool IsDynamic(VkDescriptorType type);
+bool HasSampler(VkDescriptorType type);
 
 // Of what `stage` may read
 struct Visited
@@ -493,7 +496,7 @@ void VisitDescriptors(const Objects& objects, const CommandBuffer::State& state,
    const std::function<void(const Visited& visited)>& visit);
 
 // Pushes a set's descriptors again, with any layout that has it
-void PushAgain(const Hooks::Vulkan::DeviceFunctions& functions, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout,
+void PushAgain(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout,
    uint32_t index, DescriptorSet& set);
 
 // Ahead of a call: the game's sets as the pipeline needs them, through the layout of `variant` that has Luma's set too, or for one without through their

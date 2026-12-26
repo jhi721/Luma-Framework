@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstring>
 #include <format>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -762,8 +763,7 @@ void HandleCall(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, 
    if (Capture::IsAnyStageSkipped(pipeline->shaders, pipeline->stages))
       return record(Capture::Outcome::SkippedByTrace);
    const std::unique_ptr<DebugDraw::Vulkan::MatchedCall> matched = DebugDraw::IsActive() ? DebugDraw::Vulkan::BeginCall(*found, *pipeline, call.compute) : nullptr;
-   // Luma's passes before the call come before it in the capture too
-   const Game::DrawResult result = Game::DrawEvents::Vulkan::Run(dispatch, command_buffer, call, [&] {
+   const auto original = [&] {
       // With the window as the game's callback left it
       if (recorded && !call.compute)
          DescribeScaling(recorded->event, Resources::Scaling::Vulkan::GetScaledRects(dispatch, *found));
@@ -779,7 +779,9 @@ void HandleCall(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, 
          Readback::Vulkan::ReadAfterCall(dispatch, *found, *pipeline);
       if (DebugDraw::IsActive())
          DebugDraw::Vulkan::CaptureCall(dispatch, *found, call.compute);
-   });
+   };
+   // Luma's passes before the call come before it in the capture too. By reference: a std::function with what it captures would allocate.
+   const Game::DrawResult result = Game::DrawEvents::Vulkan::Run(dispatch, command_buffer, call, std::cref(original));
    if (matched)
       DebugDraw::Vulkan::EndCall(dispatch, *found, *matched);
    record(result == Game::DrawResult::Replaced ? Capture::Outcome::Replaced : Capture::Outcome::Skipped);
