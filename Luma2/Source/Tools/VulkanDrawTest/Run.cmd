@@ -14,6 +14,7 @@ rem The split runs check what is left of a command buffer after it goes on in an
 rem The latency runs check who lowers the latency: Reflex, Luma's frame pacer, or an app's own Reflex.
 rem With RESHADE set to a ReShade64.dll with add-on support, the reshadereal runs check what the reshade ones do with the test's own.
 rem The recipes runs check what DXP's recipes change. They need LumaDxpDir, the folder of DXP's SDK, set here and for the builds of Tools\VulkanDrawTest.
+rem nofocus: all the runs but those of frame generation that take the focus, which fail while someone uses the PC. When one loses it, the others end too.
 rem OUT: another folder than %TEMP%\LumaVulkanDrawTest_<the checkout's folder>. Arguments: the runs, all of them without any (nvidia-classic amd-modern...).
 rem Exit code: the failed runs.
 python "%~dp0Run.py" %*

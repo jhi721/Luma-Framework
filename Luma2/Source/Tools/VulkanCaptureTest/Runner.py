@@ -44,7 +44,8 @@ running, running_lock = set(), threading.Lock()  # The check scripts
 # More apps than that at once only wait for the CPU. In 32 bit each has a helper with D3D11 and D3D12 devices of its own: 4 at most, as a precaution
 # after NVIDIA's driver logged an error while 12 of them ran. What caused it isn't known.
 APPS_AT_ONCE = min(int(os.environ.get("LUMA_TEST_APPS", 12)), 4 if X86 else 12)
-SLOTS = threading.BoundedSemaphore(APPS_AT_ONCE)
+# One of them is AMD's, whose runs go one after another and would be the last to end: they never wait for NVIDIA's
+SLOTS, AMD_SLOT = threading.BoundedSemaphore(max(APPS_AT_ONCE - 1, 1)), threading.BoundedSemaphore(1)
 
 
 def compile_test_shader(shader):
@@ -107,10 +108,10 @@ def make_folder(name, app, files, decides=(), bins=()):
     return folder
 
 
-def check(folder, *arguments, slots=SLOTS):
+def check(folder, gpu, *arguments, slots=None):
     """Check.py's exit code and output"""
-    with slots:
-        return do_check(folder, *arguments)
+    with slots or (AMD_SLOT if gpu == "amd" else SLOTS):
+        return do_check(folder, gpu, *arguments)
 
 
 def do_check(folder, *arguments):
