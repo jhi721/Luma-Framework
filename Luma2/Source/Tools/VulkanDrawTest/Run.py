@@ -16,10 +16,6 @@ import Builds
 from Runner import APP, BUILDS, LAYER, LUMA2, OUT, SOURCE, X86, build, check, check_builds, do_runs, make_folder
 from RunTools import copy_resources
 
-import ClampCheck
-import IncludesCheck
-import MotionVectorShaderCheck
-
 SHADERS = [("QuadVS", "vs", "Scene.hlsl"), ("FillCS", "cs", "Scene.hlsl"), ("EmptyCS", "cs", "Scene.hlsl"),
            *((name, "ps", "Scene.hlsl") for name in ("FirstPS", "HookedPS", "LastPS", "ReplacedPS", "SubpassPS", "KeptPS", "SecondaryPS", "SamplePS", "SaturatePS", "Unorm8PS", "BlendInputPS", "FloorPS",
                                                      "AsyncPS", "BrokenPS")),
@@ -89,6 +85,9 @@ PARTS = {"nvidia-dlssg": {"dlssg": ("d3d11dlss", "SDR", "other", "stall", "HDR10
 # helper and the SDKs of the 32 bit one's. A run's apps start one after another: each part takes the focus, and has a helper with a device of its own.
 BRIDGE = os.path.join(LUMA2, "Binaries", "Development-Release", "VulkanDrawBridgeTest", "vulkan-1.dll")
 BRIDGE_HELPER = os.path.join(LUMA2, "Binaries", "Development-Release", "Win32", "VulkanDrawTest")
+# Their apps take the focus, which fails while someone uses the PC. NO_FOCUS: "nofocus" was asked for, all the runs but these, of whose parts only the idle ones are left.
+FOCUSED = ("dlssg", "fsrfg", "xessfg", "fgmeasure")  # And BRIDGED
+NO_FOCUS = sys.argv[1:] == ["nofocus"]
 has_bridge = X86 or os.path.exists(BRIDGE) and os.path.exists(BRIDGE_HELPER)
 BRIDGED = {"bridgedlssg": ("SDR", "HDR10", "auto"), "bridgefsrfg": ("SDR", "HDR10", "id", "wait", "compute", "transfer", "unshared", "version", "refuse", "old", "nodll")}
 APPS |= dict.fromkeys(BRIDGED, "FrameGenerationTest")
@@ -214,8 +213,12 @@ def do_cost(gpu):
     return check(prepare(f"{gpu}-cost", "cost"), gpu, "cost", *(f"{build}={folder}" for build, folder in folders.items()))
 
 
+def is_focused(run):
+    return run.endswith((*FOCUSED, *BRIDGED))
+
+
 def get_parts(name):
-    return [(kind, part) for kind, names in PARTS[name].items() for part in names]
+    return [(kind, part) for kind, names in PARTS[name].items() for part in names if not NO_FOCUS or kind.endswith("idle")]
 
 
 def do_run(name):
@@ -247,7 +250,11 @@ def do_run(name):
 
 if any(run.endswith("-lostdevice") for run in sys.argv[1:]) and (os.environ.get("LUMA_TEST_LOSE_DEVICE") != "1" or len(sys.argv) != 2):
     sys.exit("lostdevice hangs the GPU until Windows resets its driver, which freezes the screen and can crash the PC: alone, and only with LUMA_TEST_LOSE_DEVICE=1")
-runs = sys.argv[1:] or [run for run in RUNS if not run.endswith(NAMED) and (has_bridge or not run.endswith(tuple(BRIDGED)))]
+named = [] if NO_FOCUS else sys.argv[1:]
+runs = named or [run for run in RUNS if not run.endswith(NAMED) and (has_bridge or not run.endswith(tuple(BRIDGED)))]
+if NO_FOCUS:
+    runs = [run for run in runs if run in PARTS or not is_focused(run)]
+runs.sort(key=is_focused)  # AMD's go one after another, and none after one that failed: the focus can be lost without an error of Luma's
 if unknown := set(runs) - set(RUNS):
     sys.exit(f"{unknown} aren't among {RUNS}")
 has_cost = any(run.endswith("-cost") for run in runs)
@@ -264,21 +271,22 @@ shutil.copy2(*in_source("PresentLayer.json"), OUT)
 build(SHADERS, files)
 os.makedirs(os.path.join(OUT, "helper"), exist_ok=True)
 Builds.build_programs([Builds.Program("Fake-Upscaler.exe", tuple(in_source("FakeFrameGenerator.cpp")), ("/O2", "/I", Builds.CORE, "/I", Builds.SHARED, "/I", Builds.SHADERS), ())], {"x64": os.path.join(OUT, "helper")}, {"x64": ("x64", ())})
-print("the clamp of SPIR-V outputs:")
-if ClampCheck.main(os.path.join(OUT, "ClampTest.exe"), os.path.join(OUT, "clamps")):
-    sys.exit("1 failed")
-print("the report of a lost device:")
-if code := subprocess.run([os.path.join(OUT, "LostDeviceTest.exe")]).returncode:
-    sys.exit(f"{code} failed")
-print("the shared shader includes as SPIR-V:")
-if IncludesCheck.main(os.path.join(OUT, "includes")):
-    sys.exit("1 failed")
-print("the motion vectors of SPIR-V vertex shaders:")
-if MotionVectorShaderCheck.main(os.path.join(OUT, "MotionVectorShaderTest.exe"), os.path.join(OUT, "motionvectors")):
-    sys.exit("1 failed")
+# Without a device, at once
+CHECKS = {"the clamp of SPIR-V outputs": [sys.executable, *in_source("ClampCheck.py"), os.path.join(OUT, "ClampTest.exe"), os.path.join(OUT, "clamps")],
+          "the report of a lost device": [os.path.join(OUT, "LostDeviceTest.exe")],
+          "the shared shader includes as SPIR-V": [sys.executable, *in_source("IncludesCheck.py"), os.path.join(OUT, "includes")],
+          "the motion vectors of SPIR-V vertex shaders": [sys.executable, *in_source("MotionVectorShaderCheck.py"), os.path.join(OUT, "MotionVectorShaderTest.exe"), os.path.join(OUT, "motionvectors")]}
+with ThreadPoolExecutor(len(CHECKS)) as pool:
+    checked = list(pool.map(lambda command: subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"), CHECKS.values()))
+for what, result in zip(CHECKS, checked):
+    print(f"{what}:\n{result.stdout}", end="")
+if failed := sum(result.returncode != 0 for result in checked):
+    sys.exit(f"{failed} failed")
 others = sum(name.startswith("nvidia-") and not name.endswith((*BRIDGED, "fgmeasure")) for name in runs if name not in PARTS) + sum(kind.endswith("idle") for name in runs if name in PARTS for kind, _ in get_parts(name))
+# An app that loses the focus sets it, and those that wait for their turn end (FrameGenerationTest.cpp). It's there while this script is.
+ctypes.WinDLL("kernel32").CreateEventW(None, True, False, "LumaTestFocusLost")
 if others:
     kept = threading.Event()
     threading.Thread(target=keep_turn, daemon=True).start()  # It ends with this process, however that ends, and the turn with it
     kept.wait()
-do_runs(runs, do_run, skipped=[] if sys.argv[1:] else [*([] if has_bridge else ["the bridge runs, VulkanDrawBridgeTest and the Win32 VulkanDrawTest aren't built"]), *(f"the {what} runs, {what.upper()} isn't set" for what, found in (("ReShade", RESHADE), ("LumaDxpDir", DXP)) if not found)])
+do_runs(runs, do_run, skipped=[] if named else [*(["the runs that take the focus"] if NO_FOCUS else []), *([] if has_bridge else ["the bridge runs, VulkanDrawBridgeTest and the Win32 VulkanDrawTest aren't built"]), *(f"the {what} runs, {what.upper()} isn't set" for what, found in (("ReShade", RESHADE), ("LumaDxpDir", DXP)) if not found)])

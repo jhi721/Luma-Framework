@@ -921,6 +921,13 @@ std::string GetFocused()
 HANDLE focus_turn = nullptr;
 bool has_turn = false;
 
+// Of Run.py: set when an app lost the focus. The others would lose it too, and take it from the user again.
+HANDLE GetFocusLost()
+{
+   static const HANDLE lost = OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, L"LumaTestFocusLost");
+   return lost;
+}
+
 void EndFocusTurn()
 {
    if (!std::exchange(has_turn, false))
@@ -940,6 +947,8 @@ void TakeFocus(HWND window)
       const uint64_t start = GetTickCount64();
       do
       {
+         if (GetFocusLost() && WaitForSingleObject(GetFocusLost(), 0) == WAIT_OBJECT_0)
+            Fail("not run: another app lost the focus, run this again without using the PC", 0);
          PumpMessages(); // Windows puts a window of its own, with the focus, over one that takes none for 5 seconds
          result = MsgWaitForMultipleObjects(1, &focus_turn, FALSE, 100, QS_ALLINPUT);
       } while ((result == WAIT_TIMEOUT || result == WAIT_OBJECT_0 + 1) && GetTickCount64() - start < 120'000);
@@ -958,15 +967,14 @@ void TakeFocus(HWND window)
       Fail(("the window can't get the focus, " + GetFocused() + " has it").c_str(), 0);
 }
 
-// The user, or another program, can take it back: what fails after that says nothing about Luma. Told once.
+// The user, or another program, can take it back: what fails after that says nothing about Luma, so the app ends
 void CheckFocus(HWND window, const std::string& what)
 {
-   static bool lost = false;
-   if (!lost && GetForegroundWindow() != window)
-   {
-      lost = true;
-      Report(false, "the focus, " + what, GetFocused() + " took it, and nothing is generated without it: run this again without using the PC");
-   }
+   if (GetForegroundWindow() == window)
+      return;
+   if (GetFocusLost())
+      SetEvent(GetFocusLost());
+   Fail(("the focus, " + what + ": " + GetFocused() + " took it, and nothing is generated without it: run this again without using the PC").c_str(), 0);
 }
 
 // As in a game whose menus have no depth and motion vectors, with frames of any length and another window in front now and then. A wait that is never
