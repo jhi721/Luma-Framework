@@ -1,9 +1,11 @@
 #include "Luma.hpp"
+#include "AmbientOcclusion.hpp"
 #include "Draw/Draw.hpp"
 #include "Effects/FrameGeneration/FrameGeneration.hpp"
 #include "Effects/RCAS/Vulkan/VulkanRcas.hpp"
 #include "Effects/SuperResolution/SuperResolutionKeys.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanSuperResolution.hpp"
+#include "Effects/XeGTAO/Vulkan/VulkanXeGTAO.hpp"
 #include "Engine.hpp"
 #include "PauseState.hpp"
 #include "ResolutionScale.hpp"
@@ -33,6 +35,7 @@
 #include <safetyhook.hpp>
 
 using namespace Luma;
+using Doom::AoFallback;
 using Doom::SceneFallback;
 using Game::DrawResult;
 using Game::Vulkan::Call;
@@ -102,10 +105,14 @@ struct Luma::Game::GameDeviceData
    Doom::SceneTwin scene; // Of the upscaler, then of the last motion blur, until the tonemap
    std::optional<Doom::ImageTwin> canvas; // Of the last tonemap, until the next final pass
    CanvasFallback canvas_fallback = CanvasFallback::NoTonemap; // The same
+   bool has_visibility = false; // Luma's ambient occlusion, from the game's SSDO to the pass that reads it
+   Image velocity; // The game's, from its map of the largest ones to the SSDO
+   Doom::AoHistory occlusion_history;
 
    // This frame's, then the last finished one's, which the overlay reads
    bool has_scene = false;
    bool has_taa = false;
+   bool has_ssdo = false; // Its last one is in `ambient_occlusion`
    std::atomic<bool> last_scene = false;
    std::atomic<bool> last_taa = false;
    std::atomic<Fallback> fallback = Fallback::None;
@@ -120,15 +127,18 @@ struct Luma::Game::GameDeviceData
 namespace {
 constexpr std::string_view DESCRIPTION =
    "Luma for \"DOOM\" (2016), its Vulkan renderer (DOOMx64vk.exe).\n"
-   "It adds HDR and replaces the game's TAA with DLAA, FSR 3/4 or XeSS native anti-aliasing, or Luma TAA. Frame generation is DLSS's, XeSS's or FSR's.\n"
-   "Set Anti-Aliasing to TSSAA (8TX) and Resolution Scaling to 100% in the game's video settings for them. To render at a lower resolution use Luma's Render Scale.";
-constexpr std::array<std::string_view, 9> CREDITS = {
+   "It adds HDR, replaces the game's TAA with DLAA, FSR 3/4 or XeSS native anti-aliasing, or Luma TAA, and its Directional Occlusion with XeGTAO or GT-VBAO. Frame generation is DLSS's, XeSS's or FSR's.\n"
+   "Set Anti-Aliasing to TSSAA (8TX) and Resolution Scaling to 100% in the game's video settings for them. To render at a lower resolution use Luma's Render Scale.\n"
+   "Enable Directional Occlusion Quality there for XeGTAO and GT-VBAO.";
+constexpr std::array<std::string_view, 11> CREDITS = {
    "Main:",
    "Hlib Omelchenko",
    "Izueh",
    "Third Party:",
    "ImGui",
    "Luma Framework",
+   "XeGTAO (Intel)",
+   "GT-VBAO (Mirko Salm)",
    "AMD FidelityFX (RCAS + FSR)",
    "NVIDIA NGX (DLSS)",
    "Intel XeSS",
@@ -147,6 +157,12 @@ constexpr Hashes TONEMAP = {0xF600527E, 0x8E5C37DB};
 constexpr Hashes TONEMAP_CS = {0xCB514BD3, 0xA45A133F};
 constexpr Hashes FINAL = {0x49CBC37F, 0x7084C05A};
 constexpr Hashes FINAL_CS = {0xD57DFEB6, 0x0E532E71};
+// The SSDO at low, medium and high quality, with the same bindings
+constexpr std::array<uint32_t, 6> SSDO = {0x414BDA0B, 0x5CBEB4E9, 0x667260E3, 0x0A52275A, 0x5E89B276, 0xC370790E};
+constexpr std::array<uint32_t, 6> SSDO_CS = {0x03B41318, 0x18C3A165, 0xD14D1036, 0x0BD6BE05, 0xB934A3E4, 0xC2E6F146};
+constexpr Hashes VELOCITY_TILES = {0xF3DB36F3, 0xAE87AAF4}; // Before the SSDO, with the motion blur on
+constexpr Hashes SSDO_COMPOSITE = {0x5E85237B, 0x02F29781};
+constexpr Hashes SSDO_COMPOSITE_CS = {0xD4A69060, 0x7D3EBCF7};
 // All with the same bindings: high, medium and low quality, then the same as compute shaders
 constexpr std::array<uint32_t, 12> MOTION_BLUR = {0x2AB648CD, 0x00DF0BF0, 0x406669EA, 0x6CC9EC2E, 0xF00F3391, 0xD12529FD, 0xA69BDD18, 0xBC877D42, 0xB6C11DED, 0xC6F890B3, 0x5BA33F8D, 0x7C19AA3C};
 // A blur of the whole scene after the motion blur ("r_blurGaussian"), in place
@@ -160,7 +176,11 @@ constexpr std::array<uint32_t, 4> VIDEO_BLEND = {0x3F9B321E, 0x9B4668E9, 0xB8011
 
 float RenderScale = 1.f;
 float RcasSharpness = 0.f;
+int32_t AmbientOcclusion = int32_t(Doom::AmbientOcclusion::XeGTAO);
 #if DEVELOPMENT
+Doom::AoTuning AoScale; // Of the method's own
+int32_t AoQuality = int32_t(Doom::AO_QUALITY);
+int32_t AoDenoisePasses = int32_t(Doom::AO_DENOISE_PASSES);
 int32_t ReactiveMask = 1; // 0 or 1
 float ReactiveScale = 1.f; // AMD's defaults
 float ReactiveThreshold = 0.2f;
@@ -175,6 +195,7 @@ constexpr float ReactiveScale = 1.f;
 constexpr float ReactiveThreshold = 0.2f; // Marks 1 to 3% of the geometry in a scene with fog and smoke
 constexpr int32_t SceneColor16 = 1;
 constexpr int32_t TonemapCanvas16 = 1;
+constexpr Doom::AoTuning AoScale;
 #endif
 
 // ---- The scene below the output's size ----
@@ -191,6 +212,15 @@ struct
    std::atomic<Math::uint2> output_size; // 0: none yet
    std::atomic<Math::uint2> render_size;
 } scaling;
+
+// Of the last finished frame, for the overlay and the dev tools
+struct
+{
+   std::atomic<bool> has_ssdo = false;
+   std::atomic<bool> has_velocity = false;
+   std::atomic<uint32_t> restarts = 0; // Of the history
+   std::atomic<AoFallback> fallback = AoFallback::None;
+} ambient_occlusion;
 
 // The last tonemaps' targets that hold a full size image, though the engine still tells their readers its fraction.
 // The UI reads them on another thread than the tonemap's.
@@ -931,6 +961,127 @@ DrawResult GaussianBlur(const Call& call)
    return DrawResult::None;
 }
 
+// ---- Ambient occlusion, in place of the game's SSDO ----
+
+// The velocity of what moves on its own: it's drawn with the depth, in an earlier command buffer. Without the motion blur nothing tells where it is.
+DrawResult VelocityTiles(const Call& call)
+{
+   call.device_data->game->velocity = FindImage(call, 3);
+   return DrawResult::None;
+}
+
+// In the layout it has at the SSDO. Null without one that fits the depth.
+Image TakeVelocity(const Call& call, Math::uint2 size)
+{
+   Image velocity = std::exchange(call.device_data->game->velocity, {});
+   const auto* dispatch = Hooks::Vulkan::FindDeviceCached(call.command_buffer);
+   const auto* recorded = dispatch ? Tracking::Vulkan::FindCommandBuffer(*dispatch, call.command_buffer) : nullptr;
+   if (!velocity || !recorded || velocity.samples != VK_SAMPLE_COUNT_1_BIT || GetSize2D(velocity) != size)
+      return {};
+   velocity.layout = Tracking::Vulkan::FindLayout(*dispatch->objects, recorded->state, velocity.image, velocity.range).value_or(velocity.layout);
+   return velocity;
+}
+
+// At half the scene's size, accumulated over the frames, then in "doom_ao", as large as the scene's targets, and in the game's own target of half
+// their size
+AoFallback DrawAmbientOcclusion(const Call& call, Doom::AmbientOcclusion method)
+{
+   Doom::SsdoHighFrequency high;
+   Doom::SsdoLowFrequency low;
+   if (!ReadConstants(call, 0, &high) || !ReadConstants(call, 1, &low))
+      return AoFallback::Constants;
+   std::array<Image, 3> sources = {FindImage(call, 3), FindImage(call, 4), FindImage(call, 5)}; // Depth, normals, smoothness
+   const Image target = FindTarget(call, 0, 8);
+   const auto describe = [](const Image& image) { return Doom::AoImage{.size = image ? GetSize2D(image) : Math::uint2(), .is_single_sample = image.samples == VK_SAMPLE_COUNT_1_BIT}; };
+   const AoFallback images = Doom::CheckAoImages({describe(sources[0]), describe(sources[1]), describe(sources[2])}, describe(target), target.format == VK_FORMAT_R8_UNORM);
+   if (images != AoFallback::None)
+      return images;
+   sources[0].range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+   const Math::uint2 full_size = GetSize2D(sources[0]);
+
+   auto view = Doom::FindAoView(high, low, full_size, method, AoScale);
+   if (!view)
+      return view.error();
+#if DEVELOPMENT
+   view->params.quality = Doom::XeGTAO::Quality(AoQuality);
+   view->params.denoise_passes = uint32_t(AoDenoisePasses);
+#endif
+   auto& history = call.device_data->game->occlusion_history;
+   const Doom::XeGTAO::Temporal temporal = history.Advance({.inverse_view_matrix = low.inverse_view_matrix,
+      .ndc_to_view_mul = view->params.ndc_to_view_mul,
+      .scene_size = view->inputs.scene_size,
+      .method = method,
+      .is_paused = IsPaused(),
+      .index = call.device_data->GetFrameInfo().timing.frame_index});
+   view->params.noise_index = history.GetNoiseIndex();
+   ambient_occlusion.restarts += temporal.reset;
+   const Image velocity = TakeVelocity(call, full_size);
+   ambient_occlusion.has_velocity = bool(velocity);
+   if (velocity)
+      view->inputs.velocity_scale = {low.resolution_scale.z, low.resolution_scale.w};
+
+   const Math::uint2 size = {view->params.width, view->params.height};
+   const auto depth = GetTexture(call.device, "doom_ao_depth"_h, size, VK_FORMAT_R32_SFLOAT);
+   const auto normals = GetTexture(call.device, "doom_ao_normals"_h, size, VK_FORMAT_R8G8B8A8_SNORM);
+   const auto motion = GetTexture(call.device, "doom_ao_motion"_h, size, VK_FORMAT_R16G16_SFLOAT);
+   const auto occlusion = GetTexture(call.device, "doom_ao_occlusion"_h, size, VK_FORMAT_R16_SFLOAT);
+   const auto visibility = GetTexture(call.device, "doom_ao"_h, full_size, VK_FORMAT_R16_SFLOAT);
+   if (!depth || !normals || !motion || !occlusion || !visibility)
+      return AoFallback::Texture;
+   const std::span<const std::byte> constants = std::as_bytes(std::span(&view->inputs, 1));
+   const std::array<Image, 3> from_game = {sources[0], sources[1], velocity};
+   const std::array<Image, 5> results = {*occlusion, *depth, sources[0], sources[1], sources[2]};
+   const Image half_source = *visibility;
+   const bool drew = Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "DOOM_AOInputs_CS"_h, .inputs = {.sources = from_game, .constants = constants}, .outputs = {*depth, *normals, *motion}, .groups = GetGroups(size)}) &&
+      Doom::XeGTAO::Vulkan::Draw(call.command_buffer, *depth, *occlusion, view->params, *normals, &temporal, *motion) &&
+      Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "DOOM_AOApply_CS"_h, .inputs = {.sources = results, .constants = constants}, .outputs = {*visibility}, .groups = GetGroups(view->inputs.scene_size)}) &&
+      DrawPass(call, {.pixel_shader = "DOOM_AOHalf_PS"_h, .compute_shader = "DOOM_AOHalf_CS"_h, .inputs = {.sources = {&half_source, 1}, .constants = constants}, .targets = {target}, .size = size});
+   return drew ? AoFallback::None : AoFallback::Failed;
+}
+
+void SetAoFallback(AoFallback reason)
+{
+   static std::atomic<uint32_t> logged = 0;
+   ambient_occlusion.fallback = reason;
+   const uint32_t bit = 1u << uint32_t(reason);
+   if (reason != AoFallback::None && !(logged.fetch_or(bit) & bit))
+      Log::Warning("DOOM: Ambient Occlusion falls back because of: {}", Doom::AO_FALLBACK_NAMES[size_t(reason)]);
+}
+
+DrawResult Ssdo(const Call& call)
+{
+   TrapDraw(call);
+   auto& game = *call.device_data->game;
+   game.has_ssdo = true;
+   const auto method = Doom::AmbientOcclusion(AmbientOcclusion);
+   const bool replaces = method != Doom::AmbientOcclusion::Vanilla;
+   const AoFallback fallback = replaces ? DrawAmbientOcclusion(call, method) : AoFallback::None;
+   SetAoFallback(fallback);
+   game.has_visibility = replaces && fallback == AoFallback::None;
+   if (!game.has_visibility)
+      game.occlusion_history.Drop();
+   return game.has_visibility ? DrawResult::Replaced : DrawResult::None;
+}
+
+// The only reader of the SSDO, or of the game's temporal filter of it. It samples at the scene's coordinates, so the occlusion can have any size.
+DrawResult SsdoComposite(const Call& call)
+{
+   TrapDraw(call);
+   if (!std::exchange(call.device_data->game->has_visibility, false))
+      return DrawResult::None;
+   const uint32_t binding = call.dispatch ? 3 : 1;
+   const Image occlusion = FindImage(call, binding);
+   const Image visibility = FindLumaImage(call, "doom_ao"_h);
+   if (occlusion && visibility && occlusion.format == VK_FORMAT_R8_UNORM && Doom::IsHalfSize(GetSize2D(occlusion), GetSize2D(visibility)))
+   {
+      const Draw::Vulkan::BindingOverride change = {.binding = binding, .image = visibility};
+      if (Draw::Vulkan::DrawOriginal(call, {&change, 1}))
+         return DrawResult::Replaced;
+   }
+   SetAoFallback(AoFallback::Composite);
+   return DrawResult::None;
+}
+
 struct TonemapCall
 {
    Doom::TonemapInputs inputs;
@@ -1142,6 +1293,11 @@ DrawResult Final(const Call& call)
    game.upscaled_previous = std::exchange(game.upscaled, false);
    game.last_scene = std::exchange(game.has_scene, false);
    game.last_taa = std::exchange(game.has_taa, false);
+   const bool has_ssdo = std::exchange(game.has_ssdo, false);
+   ambient_occlusion.has_ssdo = has_ssdo;
+   if (!has_ssdo)
+      game.occlusion_history.Drop();
+   game.velocity = {};
    FollowEngineScale(call, game.upscaled_previous || generates);
    if (fallback == CanvasFallback::None)
       return DrawResult::Replaced;
@@ -1265,6 +1421,11 @@ std::string FormatPercent(const Settings::Value& value)
 {
    return std::format("{:.0f}%", std::get<float>(value) * 100.f);
 }
+
+constexpr std::array<std::string_view, size_t(Doom::AmbientOcclusion::Count)> AMBIENT_OCCLUSION_LABELS = {"Vanilla", "XeGTAO", "GT-VBAO"};
+#if DEVELOPMENT
+constexpr std::array<std::string_view, 5> AO_QUALITY_LABELS = {"Low", "Medium", "High", "Very High", "Ultra"};
+#endif
 
 // From the grade on, all read by the two replaced passes ("Includes/TonemapPass.hlsl", "Includes/FinalPass.hlsl")
 const Setting SETTINGS[] = {
@@ -1436,6 +1597,101 @@ const Setting SETTINGS[] = {
       .live = true,
    },
    {
+      .key = "AmbientOcclusion",
+      .label = "Ambient Occlusion",
+      .tooltip = "Replaces the game's Directional Occlusion with XeGTAO or GT-VBAO (cleaner; GT-VBAO has less dark halo around thin objects). Requires Directional Occlusion Quality enabled in the game's video settings.",
+      .category = "Ambient Occlusion",
+      .game_table = "AmbientOcclusion",
+      .default_value = int32_t(Doom::AmbientOcclusion::XeGTAO),
+      .enum_labels = AMBIENT_OCCLUSION_LABELS,
+      .source = Binding{&AmbientOcclusion},
+      .live = true,
+   },
+#if DEVELOPMENT
+   {
+      .key = "AORadius",
+      .label = "Radius",
+      .tooltip = "The chosen method's own radius, scaled. Not saved.",
+      .category = "Ambient Occlusion",
+      .game_table = "AmbientOcclusion",
+      .visibility = Settings::Visibility::Development,
+      .default_value = 1.f,
+      .range = Range{0.1f, 4.f},
+      .format = "%.2f",
+      .source = Binding{&AoScale.radius},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "AOArmsRadius",
+      .label = "Arms Radius",
+      .tooltip = "The same on the first person arms and weapon. Not saved.",
+      .category = "Ambient Occlusion",
+      .game_table = "AmbientOcclusion",
+      .visibility = Settings::Visibility::Development,
+      .default_value = 1.f,
+      .range = Range{0.1f, 4.f},
+      .format = "%.2f",
+      .source = Binding{&AoScale.arms_radius},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "AOPower",
+      .label = "Power",
+      .tooltip = "The chosen method's own power, scaled: higher is darker. Not saved.",
+      .category = "Ambient Occlusion",
+      .game_table = "AmbientOcclusion",
+      .visibility = Settings::Visibility::Development,
+      .default_value = 1.f,
+      .range = Range{0.1f, 4.f},
+      .format = "%.2f",
+      .source = Binding{&AoScale.power},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "GTVBAOThickness",
+      .label = "GT-VBAO Thickness",
+      .tooltip = "How far GT-VBAO takes what it sees to go on behind it, scaled. Not saved.",
+      .category = "Ambient Occlusion",
+      .game_table = "AmbientOcclusion",
+      .visibility = Settings::Visibility::Development,
+      .default_value = 1.f,
+      .range = Range{0.1f, 4.f},
+      .format = "%.2f",
+      .source = Binding{&AoScale.thickness},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "AOQuality",
+      .label = "Quality",
+      .tooltip = "How many directions each pixel samples. Not saved.",
+      .category = "Ambient Occlusion",
+      .game_table = "AmbientOcclusion",
+      .visibility = Settings::Visibility::Development,
+      .default_value = int32_t(Doom::AO_QUALITY),
+      .enum_labels = AO_QUALITY_LABELS,
+      .source = Binding{&AoQuality},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "AODenoisePasses",
+      .label = "Denoise Passes",
+      .tooltip = "Spatial filter passes. Not saved.",
+      .category = "Ambient Occlusion",
+      .game_table = "AmbientOcclusion",
+      .visibility = Settings::Visibility::Development,
+      .default_value = int32_t(Doom::AO_DENOISE_PASSES),
+      .range = Range{1.f, 4.f},
+      .source = Binding{&AoDenoisePasses},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+#endif
+   {
       .key = "VignetteIntensity",
       .label = "Vignette Intensity",
       .tooltip = "Scales the game's vignette darkening (1 = vanilla, 0 = none).",
@@ -1530,6 +1786,8 @@ void DrawSettings(DeviceData& data)
       UI::Widgets::Banner(UI::Widgets::Tone::Warning, "Frame Generation needs Anti-Aliasing set to TSSAA (8TX), or another mode with TAA, in the game's video settings.");
    else if (generates && fallback == Fallback::ResolutionScale)
       UI::Widgets::Banner(UI::Widgets::Tone::Warning, "Frame Generation needs Resolution Scaling at 100% in the game's video settings.");
+   if (AmbientOcclusion != int32_t(Doom::AmbientOcclusion::Vanilla) && !ambient_occlusion.has_ssdo)
+      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "XeGTAO and GT-VBAO need Directional Occlusion Quality enabled in the game's video settings.");
 }
 
 // Core's own would be the upscalers' at 100% too: -1
@@ -1558,6 +1816,7 @@ void DrawDevelopment(DeviceData& data)
    UI::Widgets::Property("Resets", std::format("{}", game.resets.load()));
    UI::Widgets::Property("16 bit scene", std::format("{} tonemaps, the game's in the last one because of: {}", game.scenes.load(), Doom::SCENE_FALLBACK_NAMES[size_t(game.last_scene_fallback.load())]));
    UI::Widgets::Property("16 bit canvas", std::format("{} final passes, the game's in the last one because of: {}", game.canvases.load(), CANVAS_FALLBACK_NAMES[size_t(game.last_canvas_fallback.load())]));
+   UI::Widgets::Property("Ambient occlusion", std::format("SSDO pass {}, velocity {}, {} restarts of its history, falls back because of: {}", ambient_occlusion.has_ssdo.load(), ambient_occlusion.has_velocity.load(), ambient_occlusion.restarts.load(), Doom::AO_FALLBACK_NAMES[size_t(ambient_occlusion.fallback.load())]));
    UI::Widgets::Property("Paused", IsPaused() ? "yes: no frames are generated" : "no");
 }
 
@@ -1572,6 +1831,10 @@ void RegisterDevValues()
    Trace::RegisterValue("scale.mip_bias", [] { return double(scaling.bias); });
    Trace::RegisterValue("scale.refusal", [] { return double(scaling.refusal.load()); }); // ScaleRefusal
    Trace::RegisterCounter("scale.trapped_draws", &trapped_draws);
+   Trace::RegisterValue("ao.has_ssdo", [] { return double(ambient_occlusion.has_ssdo); });
+   Trace::RegisterValue("ao.has_velocity", [] { return double(ambient_occlusion.has_velocity); });
+   Trace::RegisterCounter("ao.restarts", &ambient_occlusion.restarts);
+   Trace::RegisterValue("ao.fallback", [] { return double(ambient_occlusion.fallback.load()); }); // Doom::AoFallback
 }
 #endif
 
@@ -1653,16 +1916,21 @@ void Luma::Game::Init()
       {.name = "DOOM_MotionBlurHigh_CS", .file = "Luma_DOOM_MotionBlur.hlsl", .target = "cs_5_0", .entry = "blur_cs", .defines = HIGH},
       {.name = "DOOM_MotionBlurMedium_CS", .file = "Luma_DOOM_MotionBlur.hlsl", .target = "cs_5_0", .entry = "blur_cs", .defines = MEDIUM},
       {.name = "DOOM_MotionBlurLow_CS", .file = "Luma_DOOM_MotionBlur.hlsl", .target = "cs_5_0", .entry = "blur_cs", .defines = LOW},
+      {.name = "DOOM_AOInputs_CS", .file = "Luma_DOOM_AO.hlsl", .target = "cs_5_0", .entry = "inputs_cs"},
+      {.name = "DOOM_AOApply_CS", .file = "Luma_DOOM_AO.hlsl", .target = "cs_5_0", .entry = "apply_cs"},
+      {.name = "DOOM_AOHalf_PS", .file = "Luma_DOOM_AO.hlsl", .target = "ps_5_0", .entry = "half_ps"},
+      {.name = "DOOM_AOHalf_CS", .file = "Luma_DOOM_AO.hlsl", .target = "cs_5_0", .entry = "half_cs"},
    };
    for (const auto& shader : CUSTOM_SHADERS)
       Shaders::Files::AddCustom(shader);
    // Each is written again in every frame that reads it, or in the one before
-   for (const auto name : {"doom_motion_vectors", "doom_depth", "doom_reactive", "doom_scene_copy", "doom_output", "doom_canvas", "doom_upscaled", "doom_velocity_depth", "doom_velocity_tiles"})
+   for (const auto name : {"doom_motion_vectors", "doom_depth", "doom_reactive", "doom_scene_copy", "doom_output", "doom_canvas", "doom_upscaled", "doom_velocity_depth", "doom_velocity_tiles", "doom_ao_depth", "doom_ao_normals", "doom_ao_motion", "doom_ao_occlusion", "doom_ao"})
       DB::RegisterRuntimeTexture(name, DB::Invalidation::SwapchainResize | DB::Invalidation::RenderResolutionChange | DB::Invalidation::Idle);
    // The last frame's, whatever its size was
    DB::RegisterRuntimeTexture("doom_exposure", DB::Invalidation::SwapchainResize | DB::Invalidation::Idle);
 
    SetOptions(Options{
+      .xegtao = true,
       // For Render Scale alone: sharper mips, and copies of the game's descriptor sets (Draw::Vulkan::DrawOriginal)
       .samplers = {.upgrade = true, .bias_only = true},
       // Its image is 8 bit
@@ -1689,6 +1957,11 @@ void Luma::Game::Init()
    Vulkan::Events vulkan_events = {.on_shader_draw = {
                                       {TAA, Taa},
                                       {TAA_CS, Taa},
+                                      {VELOCITY_TILES, VelocityTiles},
+                                      {SSDO, Ssdo},
+                                      {SSDO_CS, Ssdo},
+                                      {SSDO_COMPOSITE, SsdoComposite},
+                                      {SSDO_COMPOSITE_CS, SsdoComposite},
                                       {DEPTH_OF_FIELD, DepthOfField},
                                       {DEPTH_OF_FIELD_CS, DepthOfField},
                                       {TONEMAP, Tonemap},
@@ -1712,6 +1985,11 @@ void Luma::Game::Init()
    static constexpr std::pair<std::string_view, std::span<const uint32_t>> NAMES[] = {
       {"TAA", TAA},
       {"TAA CS", TAA_CS},
+      {"Velocity Tiles", VELOCITY_TILES},
+      {"SSDO", SSDO},
+      {"SSDO CS", SSDO_CS},
+      {"SSDO Composite", SSDO_COMPOSITE},
+      {"SSDO Composite CS", SSDO_COMPOSITE_CS},
       {"Depth of Field Downsample", DEPTH_OF_FIELD},
       {"Depth of Field Downsample CS", DEPTH_OF_FIELD_CS},
       {"Motion Blur", MOTION_BLUR},

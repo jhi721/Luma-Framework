@@ -36,6 +36,7 @@
   </ImportGroup>
   <ItemGroup>
     <ClCompile Include="Main.cpp" />
+    <ClInclude Include="AmbientOcclusion.hpp" />
     <ClInclude Include="Engine.hpp" />
     <ClInclude Include="PauseState.hpp" />
     <ClInclude Include="ResolutionScale.hpp" />
