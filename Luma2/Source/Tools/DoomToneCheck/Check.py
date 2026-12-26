@@ -3,7 +3,7 @@
     python Check.py <captured frame's folder> [--step 4]
 
 The folder has the game's shaders as decompiled by spirv-cross (F600527E.hlsl, 49CBC37F.hlsl, and the compute ones, CB514BD3.hlsl and
-D57DFEB6.hlsl, with their .spv), the SPIR-V of the UI's that show the last image (LAST_IMAGE_UI's hashes) and "live": what the two passes read and wrote in
+D57DFEB6.hlsl, with their .spv), the SPIR-V of the UI's that show the last image (LAST_IMAGE_UI's hashes) and of the videos (VIDEO), and "live": what the two passes read and wrote in
 the game, saved by the dev MCP. Each file is from another frame. VULKAN_SDK: for dxc.
 CanvasCheck.cpp has the C++ side of the 16 bit canvas. Needs Visual Studio."""
 import argparse
@@ -31,6 +31,7 @@ SDR, HDR, SDR_IN_HDR = 0, 1, 2
 CBUFFER, UAV = 48, 96  # Where Core moves its own shaders' b0 and u0 (Compiler::OWN_SPIRV_*_SHIFT)
 # The game's hash, and the bindings of the last image and of the textures it's multiplied or moved by
 LAST_IMAGE_UI = {"UIGaussianBlur": ("C2AD3387", 3, ()), "UIHorizontalBlur": ("65496A06", 3, ()), "UIFrostedGlass": ("1910C2FB", 4, (3,)), "UIMagnifier": ("AA02113A", 4, (3, 5))}
+VIDEO = "337E3D53"
 failures = []
 
 
@@ -53,7 +54,7 @@ def compile_all(folder, output):
         "composition": os.path.join(CORE, "Core", "Luma_DisplayComposition.ps_5_0.hlsl"),
     }
     files = {file.split("_")[0]: os.path.join(GAME, file) for file in os.listdir(GAME)}
-    sources |= {name: files[name] for name in LAST_IMAGE_UI}
+    sources |= {name: files[name] for name in (*LAST_IMAGE_UI, "Video")}
     # Luma's own passes, as Core compiles them
     own = {"luma_final": "Luma_DOOM_Final.hlsl", "luma_final_cs": "Luma_DOOM_Final.hlsl", "luma_tonemap": "Luma_DOOM_Tonemap.hlsl", "luma_tonemap_cs": "Luma_DOOM_Tonemap.hlsl", "luma_dither": "Luma_DOOM_Tonemap.hlsl"}
     sources |= {name: os.path.join(GAME, file) for name, file in own.items()}
@@ -84,7 +85,7 @@ def compile_all(folder, output):
         assert job.returncode == 0, name
     shaders = {name: Spirv.Shader(os.path.join(output, name)) for name in sources}
     # The game's own, without their functions and loops
-    for name, (game, _, _) in LAST_IMAGE_UI.items():
+    for name, game in {**{name: game for name, (game, _, _) in LAST_IMAGE_UI.items()}, "Video": VIDEO}.items():
         optimized = os.path.join(output, game)
         tools = os.path.join(os.environ["VULKAN_SDK"], "Bin")
         text = subprocess.run([os.path.join(tools, "spirv-dis.exe"), os.path.join(folder, game + ".spv")], check=True, capture_output=True, text=True).stdout
@@ -172,7 +173,7 @@ class Mod:
             peak = game = ui = 80.0
         values = {"DisplayMode": mode, "PeakWhiteNits": peak, "GamePaperWhiteNits": game, "UIPaperWhiteNits": ui, "FrameIndex": 7}
         values |= {"PostProcessSpaceType": 0, "VanillaEncodingType": 1, "GammaCorrectionType": 1, "GamutMappingType": 0, "UIDrawType": 2, "Stages": 63}  # As in Main.cpp
-        values |= {"HDRTonemap": tonemap, "Exposure": 1, "Contrast": 1, "Saturation": 1, "ColorGradingIntensity": 1, "BloomIntensity": 1, "VignetteIntensity": 1, "Dithering": dithering, "HideGameplayUI": 0}
+        values |= {"HDRTonemap": tonemap, "Exposure": 1, "Contrast": 1, "Saturation": 1, "ColorGradingIntensity": 1, "BloomIntensity": 1, "VignetteIntensity": 1, "Dithering": dithering, "HideGameplayUI": 0, "VideoAutoHDREnable": 0, "VideoAutoHDRBoost": 0.5}
         values |= other
         if shader == "composition":
             values = {k: v for k, v in values.items() if k not in GAME_SETTINGS}
@@ -200,7 +201,7 @@ class Mod:
         return bt2020 @ np.array([[1.660491, -0.587641, -0.07285], [-0.12455, 1.1329, -0.008349], [-0.018151, -0.100579, 1.11873]]).T
 
 
-GAME_SETTINGS = ("HDRTonemap", "Exposure", "Contrast", "Saturation", "ColorGradingIntensity", "BloomIntensity", "VignetteIntensity", "Dithering", "HideGameplayUI")
+GAME_SETTINGS = ("HDRTonemap", "Exposure", "Contrast", "Saturation", "ColorGradingIntensity", "BloomIntensity", "VignetteIntensity", "Dithering", "HideGameplayUI", "VideoAutoHDREnable", "VideoAutoHDRBoost")
 
 
 def grid(width, height, step):
@@ -597,6 +598,45 @@ def check_last_image_ui(shaders, mod):
         check(f"{name}: the scene's brightness when the UI's white is another", max(scales) < 5e-3, f"largest error {max(scales):.2%}")
 
 
+def check_video(shaders, mod):
+    """A video on the swapchain: the decode of a full range BT.601 one, which is the game's of the same video in limited range, then with AutoHDR"""
+    game, ours = shaders["game_Video"], shaders["Video"]
+    theirs, mine = game.bindings(), ours.bindings()
+    settings = mine.pop(SETTINGS, None)
+    check("Video: the game's bindings and inputs, and Luma's settings in set 7", theirs == mine and settings is not None and ours.locations(1) == game.locations(1), f"{len(mine)} + 1")
+    random = np.random.default_rng(9)
+    count = 4096
+    pixel = [F32(0.5), F32(0.5), F32(0.5), F32(1)]
+    uv = [random.random(count, F32) * F32(1.5) - F32(0.25), random.random(count, F32) * F32(1.5) - F32(0.25)]
+    planes = {slot: Spirv.Texture(np.repeat(np.round(random.random((36, 64, 1)) * 255).astype(F32) / F32(255), 4, -1), (slot == 5,) * 2) for slot in (2, 3, 4, 5)}
+
+    def draw(shader, planes, at, tint, has_alpha=0.0, scale=1.0, **values):
+        buffers = {1: np.array([[has_alpha] * 4, [scale] * 4], F32).tobytes()} | ({} if shader is game else {SETTINGS: mod.settings("Video", **values)})
+        return shader.run(count, buffers, planes, pixel, {0: [F32(value) for value in tint], 2: [*at, F32(0), F32(0)]})[0]
+
+    # The same picture in limited range, which the game's shader decodes right
+    limited = {slot: Spirv.Texture(planes[slot].texels * F32(span / 255) + F32(low / 255), (False, False)) for slot, span, low in ((2, 219, 16), (3, 224, 128 - 128 * 224 / 255), (4, 224, 128 - 128 * 224 / 255))} | {5: planes[5]}
+    largest = 0
+    for tint, has_alpha, scale in (((1, 1, 1, 1), 0, 1), ((0.8, 0.6, 0.9, 0.7), 1, 1), ((1, 1, 1, 1), 1, 1.5)):
+        expected = np.clip(draw(game, limited, uv, tint, has_alpha, scale), 0, 1)
+        for values in ({}, {"mode": SDR}, {"mode": SDR, "VideoAutoHDREnable": 1}, {"VideoAutoHDREnable": 1, "VideoAutoHDRBoost": 0}):
+            largest = max(largest, np.abs(draw(ours, planes, uv, tint, has_alpha, scale, **values) - expected).max())
+    check("Video: full range decodes as the game's shader does limited, without AutoHDR, in SDR and with no boost", largest < 7e-3, f"largest difference {largest:.1e}")
+
+    # Grays, from black to white
+    codes = np.linspace(0, 1, count, dtype=F32)
+    ramp = {2: Spirv.Texture(np.repeat(codes[None, :, None], 4, -1)), **{slot: Spirv.Texture(np.full((1, 1, 4), F32(128 / 255))) for slot in (3, 4, 5)}}
+    at = [(np.arange(count, dtype=F32) + F32(0.5)) / F32(count), F32(0.5)]
+    for white, interface, peak in ((80.0, 80.0, 450.0), (120.0, 203.0, 450.0), (203.0, 203.0, 1000.0), (203.0, 203.0, 300.0)):
+        values = {"game": white, "ui": interface, "peak": peak}
+        off, on = (mod.nits(draw(ours, ramp, at, (1, 1, 1, 1), VideoAutoHDREnable=enable, **values)[:, :3], **values)[:, 1] for enable in (0, 1))
+        expected = min(white * (80 + (250 - 80) * 0.5) / 80, peak)
+        dark = (off > white * 0.01) & (off < white * 0.18)
+        check(f"Video, paper white {white:.0f}, UI {interface:.0f}, peak {peak:.0f}: AutoHDR's white, a rising ramp, and midtones and shadows nearly as they were",
+              abs(off[-1] / white - 1) < 0.02 and abs(on[-1] / expected - 1) < 0.03 and np.diff(on).min() > -1e-2 and np.abs(on[dark] / off[dark] - 1).max() < 0.07,
+              f"white {off[-1]:.0f} -> {on[-1]:.0f} nits, {expected:.0f} expected; up to 18% of white {np.abs(on[dark] / off[dark] - 1).max():.1%} brighter")
+
+
 def check_hudless(shaders, mod):
     """The image without the UI, for frame generation: the presented one to the bit wherever there is no UI"""
     random = np.random.default_rng(4)
@@ -794,6 +834,7 @@ def main():
     check_curve(shaders, mod, buffers)
     check_whites(shaders, mod)
     check_last_image_ui(shaders, mod)
+    check_video(shaders, mod)
     check_hudless(shaders, mod)
     check_canvas_passes(shaders, mod, buffers, live, arguments.step)
     check_banding(shaders, mod, buffers)

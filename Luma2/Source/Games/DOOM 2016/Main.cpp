@@ -151,8 +151,10 @@ constexpr std::array<uint32_t, 4> GAUSSIAN_BLUR = {0x46919716, 0x156FB5A6, 0xBD0
 // The UI that magnifies or blurs the last tonemapped image, by that image's binding
 constexpr std::array<uint32_t, 4> LAST_IMAGE_UI_3 = {0xC2AD3387, 0x5FEE7703, 0x65496A06, 0xC21288D5};
 constexpr std::array<uint32_t, 4> LAST_IMAGE_UI_4 = {0xAA02113A, 0x62382DDB, 0x1910C2FB, 0x351F8350};
+constexpr std::array<uint32_t, 2> LAST_IMAGE_WIPE = {0x5E903C09, 0x22E482F3}; // The loading screen's
+constexpr Hashes VIDEO = {0x337E3D53, 0xEA7F2585};
 
-int32_t RenderScale = int32_t(Doom::RenderScale::Native);
+float RenderScale = 1.f;
 float RcasSharpness = 0.f;
 #if DEVELOPMENT
 int32_t ReactiveMask = 1; // 0 or 1
@@ -232,18 +234,19 @@ void OnEngineFrame()
       return;
    }
    constexpr int32_t TSSAA = 6; // "r_antialiasing"
-   const Doom::ScaleMode mode = Doom::GetScaleMode(RenderScale);
+   const float ratio = RenderScale;
+   const uint32_t scaled_phases = Doom::GetScaledJitterPhases(ratio);
    const Math::uint2 size = scaling.output_size;
    std::optional<Doom::ScaleTarget> target;
    // Not before a TAA that Luma saw
-   if (mode.ratio < 1.f && size.x != 0 && scaling.refusal == ScaleRefusal::None && Settings::IsEnabled() && SR::IsActive() && cvars.GetAntiAliasing() == TSSAA)
-      target = Doom::ScaleTarget{.fraction = {Doom::FindFraction(size.x, mode.ratio), Doom::FindFraction(size.y, mode.ratio)}, .bias = std::log2(mode.ratio)};
+   if (ratio < 1.f && size.x != 0 && scaling.refusal == ScaleRefusal::None && Settings::IsEnabled() && SR::IsActive() && cvars.GetAntiAliasing() == TSSAA)
+      target = Doom::ScaleTarget{.fraction = {Doom::FindFraction(size.x, ratio), Doom::FindFraction(size.y, ratio)}, .bias = std::log2(ratio)};
    if (!control.Update(cvars, target))
    {
       RefuseScale(ScaleRefusal::Variables);
       target.reset();
    }
-   if (!Doom::SetJitterPhases(*scaling.engine, target ? mode.jitter_phases : Doom::JITTER_PHASES))
+   if (!Doom::SetJitterPhases(*scaling.engine, target ? scaled_phases : Doom::JITTER_PHASES))
    {
       RefuseScale(ScaleRefusal::JitterPhases);
       target.reset();
@@ -251,7 +254,7 @@ void OnEngineFrame()
    }
    scaling.fraction = target ? target->fraction : Math::float2{1.f, 1.f};
    scaling.bias = target ? target->bias : 0.f;
-   scaling.jitter_phases = target ? mode.jitter_phases : Doom::JITTER_PHASES;
+   scaling.jitter_phases = target ? scaled_phases : Doom::JITTER_PHASES;
 }
 
 bool IsLumaScale(const Math::float4& resolution_scale)
@@ -334,6 +337,7 @@ bool DrawPass(const Call& call, const ScreenPass& pass)
 
 Doom::ScaleTrap scale_trap;
 std::atomic<uint32_t> trapped_draws = 0;
+std::atomic<uint32_t> corrected_wipes = 0;
 
 void ReportScale(uint32_t hash, Doom::ScaleError error)
 {
@@ -365,8 +369,6 @@ void TrapSceneDraw(const Call& call)
          continue;
       if (std::ranges::contains(Doom::OTHER_MODES, hash))
          ReportScale(hash, Doom::ScaleError::WrongMode);
-      if (std::ranges::contains(Doom::LAST_IMAGE_WIPE, hash) && IsFullImage(DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Pixel, 0, 1)))
-         ReportScale(hash, Doom::ScaleError::FullImage);
       if (const Doom::HistoryReader* reader = Doom::FindHistoryReader(hash))
       {
          const VkImage image = FindImage(call, reader->binding).image;
@@ -1160,6 +1162,39 @@ DrawResult LastImageUI(const Call& call)
    return Draw::Vulkan::DrawOriginal(call, {&change, 1}) ? DrawResult::Replaced : DrawResult::None;
 }
 
+// As the UI, but the engine's scale is in its texture coordinates
+DrawResult LastImageWipe(const Call& call)
+{
+   constexpr uint32_t TRANSFORM = 0, IMAGE = 1;
+   const Image image = FindImage(call, IMAGE);
+   Math::float4 transform;
+   if (!full_images.used || !IsFullImage(image) || !ReadConstants(call, TRANSFORM, &transform))
+      return DrawResult::None;
+   const std::optional<Math::float4> full = Doom::FindFullRangeTransform(transform, GetSize2D(image));
+   if (!full)
+      return DrawResult::None;
+   const Draw::Vulkan::BindingOverride change = {.binding = TRANSFORM, .constants = std::as_bytes(std::span(&*full, 1))};
+   if (Draw::Vulkan::DrawOriginal(call, {&change, 1}))
+   {
+#if DEVELOPMENT
+      corrected_wipes++;
+#endif
+      return DrawResult::Replaced;
+   }
+#if DEVELOPMENT
+   ReportScale(call.hashes[size_t(ShaderStage::Pixel)], Doom::ScaleError::FullImage);
+#endif
+   return DrawResult::None;
+}
+
+// Video AutoHDR is for the videos drawn onto the swapchain, the only 16 bit target they have. The UI's is 8 bit, and the tonemap maps the ones in the world.
+DrawResult Video(const Call& call)
+{
+   if (DB::Vulkan::FindBoundTarget(call.command_buffer, 0).format != VK_FORMAT_R16G16B16A16_SFLOAT)
+      Shaders::Variants::UseOriginal(call.command_buffer, ShaderStage::Pixel);
+   return DrawResult::None;
+}
+
 // ---- Settings ----
 
 using Resources::LumaCBuffers::cb_luma_global_settings;
@@ -1173,20 +1208,23 @@ Settings::Value KeepDefault(const Setting& setting, const Settings::Value&)
    return setting.default_value;
 }
 
-constexpr std::array<std::string_view, size_t(Doom::RenderScale::Count)> RENDER_SCALE_LABELS = {"Native", "Quality", "Balanced", "Performance"};
+std::string FormatPercent(const Settings::Value& value)
+{
+   return std::format("{:.0f}%", std::get<float>(value) * 100.f);
+}
 
 // From the grade on, all read by the two replaced passes ("Includes/TonemapPass.hlsl", "Includes/FinalPass.hlsl")
 const Setting SETTINGS[] = {
    {
       .key = "RenderScale",
-      .label = "Render Scale",
+      .label = "Render Scale (%)",
       .tooltip = "The resolution the game renders at, upscaled by DLSS/FSR/XeSS. Replaces the game's Resolution Scaling while they run.",
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
-      .default_value = int32_t(Doom::RenderScale::Native),
-      .enum_labels = RENDER_SCALE_LABELS,
+      .default_value = 1.f,
+      .range = Range{Doom::MIN_RENDER_SCALE, 1.f},
+      .format = FormatPercent,
       .source = Binding{&RenderScale},
-      .live = true,
    },
    {
       .key = "RCASSharpness",
@@ -1356,6 +1394,27 @@ const Setting SETTINGS[] = {
       .live = true,
    },
    {
+      .key = "VideoAutoHDREnable",
+      .label = "Video AutoHDR",
+      .tooltip = "Adds HDR highlights to pre-rendered videos (HDR only).",
+      .category = "Effects",
+      .game_table = "Effects",
+      .default_value = true,
+      .source = Binding{&cb_luma_global_settings.GameSettings.VideoAutoHDREnable},
+      .live = true,
+   },
+   {
+      .key = "VideoAutoHDRBoost",
+      .label = "Video HDR Boost",
+      .tooltip = "Video highlight strength (0 = off).",
+      .category = "Effects",
+      .game_table = "Effects",
+      .default_value = 0.5f,
+      .range = Range{0.f, 1.f},
+      .source = Binding{&cb_luma_global_settings.GameSettings.VideoAutoHDRBoost},
+      .live = true,
+   },
+   {
       .key = "Dithering",
       .label = "Dithering",
       .tooltip = "Reduces gradient banding.",
@@ -1390,9 +1449,15 @@ std::optional<std::string> RenderScaleDisabled()
    return SharpnessDisabled();
 }
 
+std::optional<std::string> VideoBoostDisabled()
+{
+   return Settings::Get<bool>("VideoAutoHDREnable") ? std::optional<std::string>() : "Enable Video AutoHDR first.";
+}
+
 const Settings::Compatibility::Rule RULES[] = {
    {.id = "doom_render_scale", .setting = "RenderScale", .check = RenderScaleDisabled},
    {.id = "doom_sharpness", .setting = "RCASSharpness", .check = SharpnessDisabled},
+   {.id = "doom_video", .setting = "VideoAutoHDRBoost", .check = VideoBoostDisabled},
 };
 
 void DrawSettings(DeviceData& data)
@@ -1402,7 +1467,7 @@ void DrawSettings(DeviceData& data)
       return;
    const Fallback fallback = game.fallback;
    const bool upscales = SR::IsActive(), generates = FG::ShouldGenerate();
-   if (upscales && RenderScale != int32_t(Doom::RenderScale::Native) && scaling.refusal != ScaleRefusal::None)
+   if (upscales && RenderScale < 1.f && scaling.refusal != ScaleRefusal::None)
       UI::Widgets::Banner(UI::Widgets::Tone::Warning, "Render Scale stays at 100%, it doesn't work with this version of the game.");
    if (upscales && (!game.last_taa || fallback == Fallback::NoJitter))
       UI::Widgets::Banner(UI::Widgets::Tone::Warning, "DLAA, FSR, XeSS and Luma TAA need Anti-Aliasing set to TSSAA (8TX) in the game's video settings.");
@@ -1449,6 +1514,7 @@ void RegisterDevValues()
    Trace::RegisterValue("scale.render_height", [] { return double(scaling.render_size.load().y); });
    Trace::RegisterValue("scale.output_width", [] { return double(scaling.output_size.load().x); });
    Trace::RegisterValue("scale.output_height", [] { return double(scaling.output_size.load().y); });
+   Trace::RegisterValue("scale.corrected_wipes", [] { return double(corrected_wipes); });
    Trace::RegisterValue("scale.jitter_phases", [] { return double(scaling.jitter_phases); });
    Trace::RegisterValue("scale.mip_bias", [] { return double(scaling.bias); });
    Trace::RegisterValue("scale.refusal", [] { return double(scaling.refusal.load()); }); // ScaleRefusal
@@ -1482,6 +1548,8 @@ void Luma::Game::Init()
    });
 
    InstallEngine();
+   if (!Doom::LimitLockedPages())
+      Log::Warning("DOOM: the engine's list of texture pages isn't limited, it can crash the game at high resolutions");
    Settings::Register(SETTINGS);
    Settings::Compatibility::Register(RULES);
    // Paper white is the user's, not the OS reference level
@@ -1563,6 +1631,8 @@ void Luma::Game::Init()
                                       {GAUSSIAN_BLUR, GaussianBlur},
                                       {LAST_IMAGE_UI_3, LastImageUI<3>},
                                       {LAST_IMAGE_UI_4, LastImageUI<4>},
+                                      {LAST_IMAGE_WIPE, LastImageWipe},
+                                      {VIDEO, Video},
                                    }};
 #if DEVELOPMENT
    vulkan_events.on_draw_or_dispatch = TrapOther;
@@ -1581,6 +1651,7 @@ void Luma::Game::Init()
       {"Tonemap CS", TONEMAP_CS},
       {"Final", FINAL},
       {"Final CS", FINAL_CS},
+      {"Video", VIDEO},
    };
 
    for (const auto& [name, hashes] : NAMES)

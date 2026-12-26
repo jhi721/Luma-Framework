@@ -118,9 +118,6 @@ constexpr HistoryReader HISTORY_READERS[] = {
 // The TAA without its effect, FXAA, SMAA and the occlusion's own TAA
 constexpr uint32_t OTHER_MODES[] = {0x3F800D35, 0x93ABA3E9, 0xBC32487F, 0x1B1C3B4A, 0xA9EBDA59, 0xCE583B60, 0x80C25EDF, 0x579BCF20, 0xABD6644B, 0xA93BA713, 0xD27BE131, 0xE1138490};
 
-// The loading screen's wipe, which reads the last image at binding 1
-constexpr uint32_t LAST_IMAGE_WIPE[] = {0x5E903C09, 0x22E482F3};
-
 constexpr const PostProgram* FindPostProgram(uint32_t hash)
 {
    const auto found = std::ranges::find_if(POST_PROGRAMS, [hash](const PostProgram& program) { return std::ranges::contains(program.hashes, hash); });

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <vector>
 
 #include "Engine.hpp"
 #include "ResolutionScale.hpp"
@@ -26,29 +27,27 @@ void Check(const char* name, bool passed)
 void CheckSizes()
 {
    bool whole = true, near_ratio = true;
-   for (int32_t mode = 1; mode < int32_t(Doom::RenderScale::Count); mode++)
+   for (uint32_t step = 0; step < 200; step++) // From 50% on, a quarter of a percent each
    {
-      const float ratio = Doom::GetScaleMode(mode).ratio;
+      const float ratio = Doom::MIN_RENDER_SCALE + float(step) / 400.f;
       const auto get_scene = [ratio](uint32_t size) {
          const float fraction = Doom::FindFraction(size, ratio);
          return std::array{float(Doom::GetSceneSize({size, size}, {fraction, fraction}).x), std::ceil(float(size) * fraction)};
       };
       for (const uint32_t size : {1280u, 1366u, 1600u, 1680u, 1920u, 2560u, 3440u, 3840u, 5120u, 7680u, 720u, 768u, 800u, 900u, 1024u, 1050u, 1080u, 1200u, 1440u, 2160u, 2880u, 4320u})
-         whole &= get_scene(size)[0] == get_scene(size)[1];
+         whole &= get_scene(size)[0] == get_scene(size)[1] || (size == 1366 && ratio > 0.6f && ratio < 0.66f);
       for (uint32_t size = 480; size <= 8192; size++)
-         near_ratio &= std::abs(get_scene(size)[0] - float(size) * ratio) < 5.f;
+         near_ratio &= std::abs(get_scene(size)[0] - float(size) * ratio) < 12.f;
    }
-   Check("the scene, rounded down, and the post process, rounded up, are the same size at 67, 58 and 50% of the displays'", whole);
-   Check("of any size it is the ratio's to 5 pixels", near_ratio);
-   const auto get_size = [](Doom::RenderScale mode) {
-      const float ratio = Doom::GetScaleMode(int32_t(mode)).ratio;
+   Check("the scene, rounded down, and the post process, rounded up, are the same size from 50 to 100% of the displays', but for 1366 at 60 to 66%", whole);
+   Check("of any size it is the ratio's to 12 pixels", near_ratio);
+   const auto get_size = [](float ratio) {
       return Doom::GetSceneSize({3840, 2160}, {Doom::FindFraction(3840, ratio), Doom::FindFraction(2160, ratio)});
    };
-   using enum Doom::RenderScale;
    const auto is = [](Doom::uint2 size, uint32_t x, uint32_t y) { return size.x == x && size.y == y; };
-   Check("of 3840x2160: 3840x2160, 2560x1440, 2227x1251 and 1920x1080", is(get_size(Native), 3840, 2160) && is(get_size(Quality), 2560, 1440) && is(get_size(Balanced), 2227, 1251) && is(get_size(Performance), 1920, 1080));
+   Check("of 3840x2160: 3840x2160, 2560x1440, 2227x1251 and 1920x1080", is(get_size(1.f), 3840, 2160) && is(get_size(2.f / 3.f), 2560, 1440) && is(get_size(0.58f), 2227, 1251) && is(get_size(0.5f), 1920, 1080));
    Check("the motion blur's tiles: 60x33 for 3840x2160, 40x22 for 2560x1440, never none", is(Doom::GetTileMapSize({3840, 2160}), 60, 33) && is(Doom::GetTileMapSize({2560, 1440}), 40, 22) && is(Doom::GetTileMapSize({32, 32}), 1, 1));
-   Check("8, 16, 32 and 32 phases, and 100% for a mode that doesn't exist", Doom::GetScaleMode(0).jitter_phases == 8 && Doom::GetScaleMode(1).jitter_phases == 16 && Doom::GetScaleMode(2).jitter_phases == 32 && Doom::GetScaleMode(3).jitter_phases == 32 && Doom::GetScaleMode(-1).ratio == 1.f);
+   Check("8, 8, 16, 32 and 32 phases at 100, 90, 67, 58 and 50%, and no others below 50 or above 100%", Doom::GetScaledJitterPhases(1.f) == 8 && Doom::GetScaledJitterPhases(0.9f) == 8 && Doom::GetScaledJitterPhases(2.f / 3.f) == 16 && Doom::GetScaledJitterPhases(0.58f) == 32 && Doom::GetScaledJitterPhases(0.5f) == 32 && Doom::GetScaledJitterPhases(0.1f) == 32 && Doom::GetScaledJitterPhases(2.f) == 8);
    Check("a fraction is Luma's within a rounding, not another's", Doom::IsFraction({std::nextafter(0.5f, 1.f), 0.5f, 2.f, 2.f}, {0.5f, 0.5f}) && !Doom::IsFraction({0.5f, 0.501f, 2.f, 2.f}, {0.5f, 0.5f}));
 }
 
@@ -169,6 +168,13 @@ void CheckConstants()
    constants[1][0].x = constants[1][0].y = 0.5f;
    Doom::MakeFullRange(constants);
    Check("the final pass's constants of 50% become the ones of 100%, the rest of them kept", constants == FULL);
+   const Doom::uint2 size = {3840, 2160};
+   const auto is_full = [](const std::optional<Doom::float4>& found, Doom::float4 wanted) {
+      return found && std::abs(found->x - wanted.x) < 1e-6f && std::abs(found->y - wanted.y) < 1e-6f && std::abs(found->z - wanted.z) < 1e-9f && std::abs(found->w - wanted.w) < 1e-9f;
+   };
+   const Doom::float4 full = {0.f, 0.f, 1.f / 3840.f, 1.f / 2160.f}, flipped = {0.f, 1.f, 1.f / 3840.f, -1.f / 2160.f};
+   Check("the wipe's coordinates of 50% and of 67 and 58% become the whole image's, upside down too", is_full(Doom::FindFullRangeTransform({0.f, 0.f, 0.5f / 3840.f, 0.5f / 2160.f}, size), full) && is_full(Doom::FindFullRangeTransform({0.f, 0.f, 0.67f / 3840.f, 0.58f / 2160.f}, size), full) && is_full(Doom::FindFullRangeTransform({0.f, 0.5f, 0.5f / 3840.f, -0.5f / 2160.f}, size), flipped));
+   Check("not those of the whole image, of a smaller target, or empty ones", !Doom::FindFullRangeTransform(full, size) && !Doom::FindFullRangeTransform(flipped, size) && !Doom::FindFullRangeTransform({0.f, 0.f, 1.f / 1920.f, 1.f / 1080.f}, size) && !Doom::FindFullRangeTransform({}, size));
    Check("scaled or not", Doom::IsScaled({0.5f, 1.f, 1.f, 1.f}) && Doom::IsScaled({1.f, 0.5f, 1.f, 1.f}) && !Doom::IsScaled({1.f, 1.f, 0.f, 0.f}));
 
    Doom::FullRangeImages images;
@@ -307,12 +313,70 @@ void CheckVariables()
    Check("not found with one missing", !Doom::CVars().Find(engine));
 }
 
-// Only mapped: none of its code runs
+// The engine's loop for the locked pages, run from a copy on made up lists: 8192 pages fit
+void CheckLockedPages(HMODULE module)
+{
+   constexpr size_t ROOM = 8192, SIZE = Doom::Patterns::LOCKED_PAGES.size();
+   constexpr uint64_t UNTOUCHED = 0xABABABABABABABABull;
+   using List = std::vector<uint64_t>; // The count, 5 unknown, the pages
+   constexpr size_t HEADER = 6;
+   std::byte* const site = Doom::FindOnly(Doom::Patterns::LOCKED_PAGES, module);
+   Check("the locked pages' loop where it is", site == reinterpret_cast<std::byte*>(module) + 0x17E3567);
+   if (!site)
+      return;
+   auto* const code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+   constexpr uint8_t ENTER[] = {0x53, 0x57, 0x41, 0x56, 0x48, 0x8B, 0xD9, 0x33, 0xFF, 0x41, 0xBE, 0x30, 0x00, 0x00, 0x00}; // push rbx, rdi, r14; mov rbx, rcx; xor edi, edi; mov r14d, 0x30
+   constexpr uint8_t LEAVE[] = {0x41, 0x5E, 0x5F, 0x5B, 0xC3};
+   const auto add = [&](size_t asked, size_t locked, uint32_t target_index) {
+      std::memcpy(code, ENTER, sizeof(ENTER));
+      std::memcpy(code + sizeof(ENTER), site, SIZE);
+      std::memcpy(code + sizeof(ENTER) + SIZE, LEAVE, sizeof(LEAVE));
+      FlushInstructionCache(GetCurrentProcess(), code, 4096);
+      std::array<List, 4> lists; // Two targets, two sources
+      lists.fill(List(HEADER + ROOM * 2, UNTOUCHED));
+      List& target = lists[target_index];
+      List& source = lists[3 - target_index];
+      target[0] = asked;
+      source[0] = locked;
+      for (size_t i = 0; i < asked; i++)
+         target[HEADER + i] = i;
+      for (size_t i = 0; i < locked; i++)
+         source[HEADER + i] = 100000 + i;
+      std::vector<std::byte> textures(0x20A00);
+      const uint32_t source_index = 1 - target_index;
+      const std::array<uint64_t*, 2> targets = {lists[0].data(), lists[1].data()}, sources = {lists[2].data(), lists[3].data()};
+      std::memcpy(textures.data() + 0x209A0, &target_index, sizeof(target_index));
+      std::memcpy(textures.data() + 0x209A8, targets.data(), sizeof(targets));
+      std::memcpy(textures.data() + 0x209B8, &source_index, sizeof(source_index));
+      std::memcpy(textures.data() + 0x209C0, sources.data(), sizeof(sources));
+      reinterpret_cast<void (*)(void*)>(code)(textures.data());
+      return target;
+   };
+   const auto is = [](const List& list, size_t asked, size_t added) {
+      bool same = list[0] == asked + added;
+      for (size_t i = HEADER; i < list.size(); i++)
+      {
+         const size_t page = i - HEADER;
+         same &= list[i] == (page < asked ? page : page < asked + added ? 100000 + page - asked
+                                                                        : UNTOUCHED);
+      }
+      return same;
+   };
+   const List few = add(3375, 3058, 0), none = add(5, 0, 1), only = add(0, 7, 1);
+   Check("the vanilla loop writes over the end: 5692 + 3058 pages", is(add(5692, 3058, 1), 5692, 3058));
+   Check("limited, once", Doom::LimitLockedPages(module) && !Doom::LimitLockedPages(module));
+   Check("the same as the vanilla one where they fit", is(few, 3375, 3058) && add(3375, 3058, 0) == few && add(5, 0, 1) == none && add(0, 7, 1) == only);
+   Check("the rest is left out where they don't", is(add(5692, 3058, 1), 5692, 2500) && is(add(8176, 3058, 0), 8176, 16) && is(add(ROOM, 1, 0), ROOM, 0) && is(add(ROOM - 1, 1, 0), ROOM - 1, 1));
+   VirtualFree(code, 0, MEM_RELEASE);
+}
+
+// Only mapped: none of its code runs, but for CheckLockedPages' copy
 void CheckExecutable(const wchar_t* path)
 {
    using Luma::System::Memory::PatchMemory;
    const HMODULE module = LoadLibraryExW(path, nullptr, DONT_RESOLVE_DLL_REFERENCES);
    auto* base = reinterpret_cast<std::byte*>(module);
+   CheckLockedPages(module);
    const auto engine = Doom::FindEngine(module);
    Check("the engine's code in the game's executable", engine.has_value());
    if (!engine)

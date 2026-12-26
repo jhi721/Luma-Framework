@@ -15,6 +15,8 @@ struct LumaGameSettings
    float VignetteIntensity; // 1 = vanilla, 0 = none.
    float Dithering; // 0/1. Replaces the vanilla dither while HDRTonemap is on.
    float HideGameplayUI; // 0/1. Not saved.
+   float VideoAutoHDREnable; // 0/1
+   float VideoAutoHDRBoost; // 0 = none, 1 = the full VIDEO_AUTO_HDR_PEAK_NITS
 };
 
 struct LumaGameData

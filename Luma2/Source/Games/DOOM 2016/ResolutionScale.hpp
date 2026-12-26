@@ -16,36 +16,21 @@ using Luma::Math::float2;
 using Luma::Math::float4;
 using Luma::Math::uint2;
 
-enum class RenderScale : int32_t
-{
-   Native,
-   Quality,
-   Balanced,
-   Performance,
-   Count,
-};
+constexpr float MIN_RENDER_SCALE = 0.5f; // Of the output's width and height
 
-struct ScaleMode
+// About 8 / ratio^2, so that every output pixel gets as many samples as at 100%. The nearest power of two, 8 to 32: the engine masks its frame counter.
+inline uint32_t GetScaledJitterPhases(float ratio)
 {
-   float ratio = 1.f; // Of the output's width and height
-   uint32_t jitter_phases = 8; // A power of two: the engine masks its frame counter
-};
-
-// About 8 / ratio^2 phases, so that every output pixel gets as many samples as at 100%
-constexpr std::array<ScaleMode, size_t(RenderScale::Count)> SCALE_MODES = {{{1.f, 8}, {2.f / 3.f, 16}, {0.58f, 32}, {0.5f, 32}}};
-
-constexpr ScaleMode GetScaleMode(int32_t mode)
-{
-   return SCALE_MODES[size_t(std::clamp(mode, 0, int32_t(RenderScale::Count) - 1))];
+   return 8u << std::lround(-2.f * std::log2(std::clamp(ratio, MIN_RENDER_SCALE, 1.f)));
 }
 
 // The engine draws the scene to int(size * fraction) pixels and its post process to ceil(size * fraction): a fraction with which both are the
-// same whole number. Few sizes, none of a display, have none near the ratio: they are a pixel apart there.
+// same whole number. Few sizes have none near the ratio, of the displays' only 1366 at 60 to 66%: they are a pixel apart there.
 inline float FindFraction(uint32_t size, float ratio)
 {
    if (size == 0 || ratio >= 1.f)
       return ratio;
-   constexpr uint32_t TRIES = 4;
+   constexpr uint32_t TRIES = 11; // What the displays' sizes need
    const auto length = uint32_t(float(size) * ratio);
    for (uint32_t pixels = length; pixels > 0 && pixels + TRIES > length; pixels--)
    {
@@ -225,5 +210,15 @@ constexpr void MakeFullRange(std::array<std::array<float4, 3>, 2>& constants)
    position_to_view_texture.z = 1.f / position_to_view_texture.x;
    position_to_view_texture.w = 1.f / position_to_view_texture.y;
    constants[1][0].x = constants[1][0].y = 1.f;
+}
+
+// From a pixel's position (zw: scale, xy: offset) to the whole of an image, for a pass that has the engine's fraction only in there. None if it
+// reads the whole one already.
+inline std::optional<float4> FindFullRangeTransform(const float4& transform, uint2 size)
+{
+   const float2 fraction = {std::abs(transform.z) * float(size.x), std::abs(transform.w) * float(size.y)};
+   if (!(fraction.x > 0.f && fraction.y > 0.f && fraction.x < 1.00001f && fraction.y < 1.00001f) || IsFraction({fraction.x, fraction.y, 1.f, 1.f}, {1.f, 1.f}))
+      return std::nullopt;
+   return float4{transform.x / fraction.x, transform.y / fraction.y, transform.z / fraction.x, transform.w / fraction.y};
 }
 } // namespace Doom
