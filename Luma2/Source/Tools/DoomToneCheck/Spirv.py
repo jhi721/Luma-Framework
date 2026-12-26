@@ -240,10 +240,11 @@ class Shader:
         return np.frombuffer(data, F32 if op == 22 else (np.int32 if w[1] else np.uint32), 1, offset)[0]
 
     def run(self, count, buffers, textures, position, inputs=None):
-        """The outputs, {location: count x 4}, a storage image's by "image" (the last one) and by ("image", binding). position: the pixel's, or a compute shader's id. buffers and textures by (set, binding) or, in set 0, the binding."""
+        """The outputs, {location: count x 4}, a storage image's by "image" (the last one) and by ("image", binding). self.discarded: the pixels that were. position: the pixel's, or a compute shader's id. buffers and textures by (set, binding) or, in set 0, the binding."""
         key = lambda d: d[33] if d.get(34, 0) == 0 else (d[34], d[33])
         values = dict(self.constants)
         self.written = {}
+        self.discarded = np.zeros(count, bool)
         memory, pointers, outputs = {}, {}, {}
         if self.local_size:
             local = [np.broadcast_to(p % size, (count,)).astype(np.uint32) for p, size in zip(position, self.local_size)]
@@ -300,6 +301,9 @@ class Shader:
     def _execute(self, op, w, values, memory, pointers, incoming, mask, count):
         v = lambda i: values[w[i]]
         if op in (8, 56, 224, 225, 247, 253, 255):  # Lines, ends, barriers and merges
+            return None
+        if op == 252:
+            self.discarded |= mask
             return None
         if op == 249:
             return [(w[0], mask)]

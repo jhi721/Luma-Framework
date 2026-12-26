@@ -3,7 +3,7 @@
     python Check.py <captured frame's folder> [--step 4]
 
 The folder has the game's shaders as decompiled by spirv-cross (F600527E.hlsl, 49CBC37F.hlsl, and the compute ones, CB514BD3.hlsl and
-D57DFEB6.hlsl, with their .spv), the SPIR-V of the UI's that show the last image (LAST_IMAGE_UI's hashes) and of the videos (VIDEOS), and "live": what the two passes read and wrote in
+D57DFEB6.hlsl, with their .spv), the SPIR-V of the UI's that show the last image (LAST_IMAGE_UI's hashes), of the videos (VIDEOS) and of the outlines (OUTLINES), and "live": what the two passes read and wrote in
 the game, saved by the dev MCP. Each file is from another frame. VULKAN_SDK: for dxc.
 CanvasCheck.cpp has the C++ side of the 16 bit canvas. Needs Visual Studio."""
 import argparse
@@ -33,6 +33,9 @@ CBUFFER, UAV = 48, 96  # Where Core moves its own shaders' b0 and u0 (Compiler::
 LAST_IMAGE_UI = {"UIGaussianBlur": ("C2AD3387", 3, ()), "UIHorizontalBlur": ("65496A06", 3, ()), "UIFrostedGlass": ("1910C2FB", 4, (3,)), "UIMagnifier": ("AA02113A", 4, (3, 5))}
 # Also VideoAdditive and VideoColorBlend: the videos added to the UI or the world, or in a color
 VIDEOS = {"Video": "337E3D53", "VideoAdditive": "3F9B321E", "VideoColorBlend": "B8011355"}
+# The outlines and glows around objects: the binding of their mask, and of the scene's depth if they have it
+OUTLINES = {"OutlineSobel": ("225D79E2", 1, 2), "OutlineFill": ("33B1CC9D", 1, None), "OutlineVision": ("5C264147", 2, 3), "OutlineInteract": ("86AC7A5A", 2, 3),
+            "OutlineShimmer": ("8DFE7CDA", 2, None), "OutlineEcho": ("B017ACCB", 2, 3), "OutlineLockOn": ("D393F556", 1, 2), "OutlineElectric": ("ED29EB75", 2, None)}
 failures = []
 
 
@@ -55,7 +58,7 @@ def compile_all(folder, output):
         "composition": os.path.join(CORE, "Core", "Luma_DisplayComposition.ps_5_0.hlsl"),
     }
     files = {file.split("_")[0]: os.path.join(GAME, file) for file in os.listdir(GAME)}
-    sources |= {name: files[name] for name in (*LAST_IMAGE_UI, *VIDEOS)}
+    sources |= {name: files[name] for name in (*LAST_IMAGE_UI, *VIDEOS, *OUTLINES)}
     # Luma's own passes, as Core compiles them
     own = {"luma_final": "Luma_DOOM_Final.hlsl", "luma_final_cs": "Luma_DOOM_Final.hlsl", "luma_tonemap": "Luma_DOOM_Tonemap.hlsl", "luma_tonemap_cs": "Luma_DOOM_Tonemap.hlsl", "luma_dither": "Luma_DOOM_Tonemap.hlsl"}
     sources |= {name: os.path.join(GAME, file) for name, file in own.items()}
@@ -86,7 +89,7 @@ def compile_all(folder, output):
         assert job.returncode == 0, name
     shaders = {name: Spirv.Shader(os.path.join(output, name)) for name in sources}
     # The game's own, without their functions and loops
-    for name, game in {**{name: game for name, (game, _, _) in LAST_IMAGE_UI.items()}, **VIDEOS}.items():
+    for name, game in {**{name: game for name, (game, _, _) in (LAST_IMAGE_UI | OUTLINES).items()}, **VIDEOS}.items():
         optimized = os.path.join(output, game)
         tools = os.path.join(os.environ["VULKAN_SDK"], "Bin")
         text = subprocess.run([os.path.join(tools, "spirv-dis.exe"), os.path.join(folder, game + ".spv")], check=True, capture_output=True, text=True).stdout
@@ -599,6 +602,49 @@ def check_last_image_ui(shaders, mod):
         check(f"{name}: the scene's brightness when the UI's white is another", max(scales) < 5e-3, f"largest error {max(scales):.2%}")
 
 
+def check_outlines(shaders):
+    """The game's at 100%, and at 50% the same on screen as at 100%"""
+    random = np.random.default_rng(12)
+    width, height, count = 384, 216, 6000
+    pixel = [np.floor(random.random(count) * c / 2).astype(F32) + F32(0.5) for c in (width, height)] + [F32(0.1), F32(1)]
+    on_screen = [pixel[0] * 2, pixel[1] * 2, *pixel[2:]]
+    y, x = np.mgrid[0:64, 0:64]
+    for name, (_, mask, depth) in OUTLINES.items():
+        game, ours = shaders["game_" + name], shaders[name]
+        theirs, mine = game.bindings(), ours.bindings()
+        same = all(theirs.get(slot) == kind for slot, kind in mine.items()) and ours.locations(1) == game.locations(1)
+        at_full, at_half, vanilla, drawn = [], [], [], []
+        for run in range(12):
+            shape = np.hypot(x - 32, y - 32) < 12 + run
+            texels = np.where(shape[..., None], random.random(4) * [0.6, 1, 1, 1] + [0.2, 0, 0, 0], 0)
+            textures = {slot: Spirv.Texture(random.random((16, 16, 4)), (True, True)) for slot in (2, 3, 4, 5)}
+            textures[mask] = Spirv.Texture(texels)
+            if depth:
+                textures[depth] = Spirv.Texture(np.full((1, 1, 4), random.uniform(0.3, 1)))
+            rest = random.random((8, 4)) + 0.2
+            rest[0] = [random.uniform(0, 5000), 100, 0, 0]
+            rest[1] = random.uniform(1, 4)
+            if name == "OutlineSobel":
+                rest[0] = 0.05
+            low = np.array([[random.random() * (run % 2)] * 4], F32).tobytes()
+
+            def draw(shader, position, scale):
+                scene = [0, 0, 1 / (width * scale), 1 / (height * scale)]
+                buffers = {0: np.array([scene, [0, 0, 1 / width, 1 / height], *rest], F32).tobytes(), 1: low}
+                output = shader.run(count, buffers, textures, position)[0]
+                return np.where(shader.discarded[:, None], F32(0), output)
+
+            expected = draw(game, on_screen, 1)
+            differs = lambda output: (np.abs(output - expected) > 2e-3 * (1 + np.abs(expected))).any(1).mean()
+            drawn.append((expected != 0).any(1).mean())
+            at_full.append(differs(draw(ours, on_screen, 1)))
+            at_half.append(differs(draw(ours, pixel, 0.5)))
+            vanilla.append(differs(draw(game, pixel, 0.5)))
+        # A mask's edge is a step: the coordinates' last bits can take a pixel to its other side
+        check(f"{name}: the game's bindings, its output at 100%, and the same on screen at 50%", same and max(drawn) > 0.02 and max(at_full) < 2e-3 and max(at_half) < 5e-3 and max(vanilla) > 0.01,
+              f"pixels drawn {max(drawn):.1%}, that differ {max(at_full):.2%}, at 50% {max(at_half):.2%} (the game's own {max(vanilla):.1%})")
+
+
 def check_video(shaders, mod):
     """A video in full range: ours is the game's of the same video in limited range, on the swapchain then with AutoHDR"""
     game, ours = shaders["game_Video"], shaders["Video"]
@@ -851,6 +897,7 @@ def main():
     check_curve(shaders, mod, buffers)
     check_whites(shaders, mod)
     check_last_image_ui(shaders, mod)
+    check_outlines(shaders)
     check_video(shaders, mod)
     check_hudless(shaders, mod)
     check_canvas_passes(shaders, mod, buffers, live, arguments.step)
