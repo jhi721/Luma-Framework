@@ -1,5 +1,7 @@
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectorsModule.hpp"
+#include "Handlers/Vulkan/VulkanPassHandlers.hpp"
 #include "Hooks/Vulkan/VulkanDetours.hpp"
+#include "Hooks/Vulkan/VulkanUnmovedDetours.hpp"
 #include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
 #if DEVELOPMENT
 #include "Trace/Vulkan/VulkanDebugDraw.hpp"
@@ -19,7 +21,7 @@ VkRenderPassBeginInfo GetPassToBegin(const Context& context, VkCommandBuffer com
    if (context.followed)
       Scaling::GrowRenderArea(*context.dispatch, begin);
    Upgrades::BeginRenderPass(*context.dispatch, command_buffer, begin);
-   RebindPipeline(context, command_buffer);
+   Handlers::Vulkan::RebindPipeline(*context.dispatch, command_buffer);
    LUMA_FOLLOW(LUMA_COUNT(RenderPasses, 1) Vk::OnBeginRenderPass(*context.dispatch, command_buffer, begin, contents);
       MotionVectors::OnBeginPass(*context.dispatch, command_buffer);
       begin.renderPass = Vk::GetPassToBegin(*context.dispatch, command_buffer, begin.renderPass))
@@ -83,7 +85,7 @@ void VKAPI_CALL DetourCmdBeginRendering(VkCommandBuffer command_buffer, const Vk
    if (context.followed)
       Scaling::GrowRenderArea(*context.dispatch, scaled);
    const Upgrades::RenderingRequest request(*context.dispatch, command_buffer, scaled);
-   RebindPipeline(context, command_buffer);
+   Handlers::Vulkan::RebindPipeline(*context.dispatch, command_buffer);
    info = &request.Get();
    LUMA_FOLLOW(LUMA_COUNT(DynamicRenderings, 1) Vk::OnBeginRendering(*context.dispatch, command_buffer, *info);
       MotionVectors::OnBeginPass(*context.dispatch, command_buffer);
@@ -91,10 +93,15 @@ void VKAPI_CALL DetourCmdBeginRendering(VkCommandBuffer command_buffer, const Vk
    context->functions.CmdBeginRendering(command_buffer, info);
 }
 
-LUMA_COMMAND_DETOUR(CmdNextSubpass, (VkCommandBuffer command_buffer, VkSubpassContents contents), (command_buffer, contents),
-   Vk::OnNextSubpass(*context.dispatch, command_buffer, contents))
-LUMA_COMMAND_DETOUR(CmdNextSubpass2, (VkCommandBuffer command_buffer, const VkSubpassBeginInfo* begin, const VkSubpassEndInfo* end), (command_buffer, begin, end),
-   Vk::OnNextSubpass(*context.dispatch, command_buffer, begin->contents))
+void VKAPI_CALL DetourCmdNextSubpass(VkCommandBuffer command_buffer, VkSubpassContents contents)
+{
+   HandleBefore<&DeviceFunctions::CmdNextSubpass, &Handlers::Vulkan::PreCmdNextSubpass>(command_buffer, contents);
+}
+
+void VKAPI_CALL DetourCmdNextSubpass2(VkCommandBuffer command_buffer, const VkSubpassBeginInfo* begin, const VkSubpassEndInfo* end)
+{
+   HandleBefore<&DeviceFunctions::CmdNextSubpass2, &Handlers::Vulkan::PreCmdNextSubpass2>(command_buffer, begin, end);
+}
 } // namespace Vulkan
 } // namespace Hooks
 } // namespace Luma

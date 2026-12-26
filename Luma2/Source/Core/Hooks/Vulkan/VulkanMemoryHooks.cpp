@@ -1,8 +1,10 @@
 #include <intrin.h>
 
 #include "Hooks/ThirdPartyModules.hpp"
+#include "Handlers/Vulkan/VulkanMemoryHandlers.hpp"
 #include "Hooks/Vulkan/VulkanDetours.hpp"
 #include "Hooks/Vulkan/VulkanExportHooks.hpp"
+#include "Hooks/Vulkan/VulkanUnmovedDetours.hpp"
 #include "Resources/Vulkan/VulkanHeapTail.hpp"
 #include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
 #include "Tracking/Vulkan/VulkanUploads.hpp"
@@ -29,8 +31,15 @@ bool TellsMapping(const Context& context, const void* caller)
 }
 } // namespace
 
-LUMA_CREATE_DETOUR(CreateBufferView, VkBufferViewCreateInfo, VkBufferView, AddBufferView)
-LUMA_DESTROY_DETOUR(DestroyBufferView, VkBufferView, context->objects->buffer_views.Remove(handle))
+VkResult VKAPI_CALL DetourCreateBufferView(VkDevice device, const VkBufferViewCreateInfo* info, const VkAllocationCallbacks* allocator, VkBufferView* view)
+{
+   return HandleAfter<&DeviceFunctions::CreateBufferView, &Handlers::Vulkan::PostCreateBufferView>(device, info, allocator, view);
+}
+
+void VKAPI_CALL DetourDestroyBufferView(VkDevice device, VkBufferView view, const VkAllocationCallbacks* allocator)
+{
+   HandleBefore<&DeviceFunctions::DestroyBufferView, &Handlers::Vulkan::PreDestroyBufferView>(device, view, allocator);
+}
 
 void VKAPI_CALL DetourFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* allocator)
 {
@@ -173,15 +182,13 @@ VkResult VKAPI_CALL DetourMapMemory(VkDevice device, VkDeviceMemory memory, VkDe
 
 void VKAPI_CALL DetourUnmapMemory(VkDevice device, VkDeviceMemory memory)
 {
-   LUMA_CONTEXT(device)
-   if (TellsMapping(context, _ReturnAddress()))
-      Notify(&GameEvents::on_unmap, device, memory);
-   if (context.followed)
-   {
-      LUMA_TRACE(Trace::Vulkan::RecordUnmap(*context.dispatch, "vkUnmapMemory", memory);)
-      Vk::UnmapMemory(*context->objects, memory);
-   }
-   context->functions.UnmapMemory(device, memory);
+   const void* const caller = GetExportCaller(_ReturnAddress());
+   const DeviceDispatch* const dispatch = FindDeviceCached(device);
+   if (!dispatch)
+      return;
+   if (!Scope::IsActive())
+      Handlers::Vulkan::PreUnmapMemory(*dispatch, device, memory, caller);
+   dispatch->functions.UnmapMemory(device, memory);
 }
 
 VkResult VKAPI_CALL DetourMapMemory2(VkDevice device, const VkMemoryMapInfoKHR* info, void** data)

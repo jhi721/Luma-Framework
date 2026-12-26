@@ -6,7 +6,9 @@
 #include <vector>
 
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectorsModule.hpp"
+#include "Handlers/Vulkan/VulkanStateHandlers.hpp"
 #include "Hooks/Vulkan/VulkanDetours.hpp"
+#include "Hooks/Vulkan/VulkanUnmovedDetours.hpp"
 #include "Utils/Vulkan/VulkanChain.hpp"
 #if DEVELOPMENT
 #include "Trace/Vulkan/VulkanReadback.hpp"
@@ -148,6 +150,26 @@ void OnEndConditional(const Context& context, VkCommandBuffer command_buffer)
 }
 } // namespace
 
+void VKAPI_CALL DetourCmdSetBlendConstants(VkCommandBuffer command_buffer, const float constants[4])
+{
+   HandleBefore<&DeviceFunctions::CmdSetBlendConstants, &Handlers::Vulkan::PreCmdSetBlendConstants>(command_buffer, constants);
+}
+
+void VKAPI_CALL DetourCmdSetDepthTestEnable(VkCommandBuffer command_buffer, VkBool32 enable)
+{
+   HandleBefore<&DeviceFunctions::CmdSetDepthTestEnable, &Handlers::Vulkan::PreCmdSetDepthTestEnable>(command_buffer, enable);
+}
+
+void VKAPI_CALL DetourCmdSetCullMode(VkCommandBuffer command_buffer, VkCullModeFlags mode)
+{
+   HandleBefore<&DeviceFunctions::CmdSetCullMode, &Handlers::Vulkan::PreCmdSetCullMode>(command_buffer, mode);
+}
+
+void VKAPI_CALL DetourCmdSetLineWidth(VkCommandBuffer command_buffer, float width)
+{
+   HandleBefore<&DeviceFunctions::CmdSetLineWidth, &Handlers::Vulkan::PreCmdSetLineWidth>(command_buffer, width);
+}
+
 LUMA_COMMAND_DETOUR(CmdPushConstants,
    (VkCommandBuffer command_buffer, VkPipelineLayout layout, VkShaderStageFlags stages, uint32_t offset, uint32_t size, const void* values),
    (command_buffer, layout, stages, offset, size, values),
@@ -183,8 +205,6 @@ LUMA_STATE_DETOUR(CmdSetViewportWithCount, VIEWPORT_WITH_COUNT, 0, (cb, uint32_t
 LUMA_STATE_DETOUR(CmdSetScissorWithCount, SCISSOR_WITH_COUNT, 0, (cb, uint32_t(values.size()), values.data()), ([values = KeptRects(scissors, count)]), (VkCommandBuffer command_buffer, uint32_t count, const VkRect2D* scissors), (command_buffer, count, scissors),
    state.scissors.assign(scissors, scissors + count);
    state.replaced_scissors.bound = false)
-LUMA_STATE_DETOUR(CmdSetBlendConstants, BLEND_CONSTANTS, 0, (cb, values.data()), ([values = std::array{constants[0], constants[1], constants[2], constants[3]}]), (VkCommandBuffer command_buffer, const float constants[4]), (command_buffer, constants),
-   std::copy_n(constants, 4, state.blend_constants.begin()))
 LUMA_STATE_DETOUR(CmdSetStencilReference, STENCIL_REFERENCE, faces, (cb, faces, reference), ([=]), (VkCommandBuffer command_buffer, VkStencilFaceFlags faces, uint32_t reference), (command_buffer, faces, reference),
    SetFaces(state, faces, &VkStencilOpState::reference, reference))
 LUMA_STATE_DETOUR(CmdSetStencilCompareMask, STENCIL_COMPARE_MASK, faces, (cb, faces, mask), ([=]), (VkCommandBuffer command_buffer, VkStencilFaceFlags faces, uint32_t mask), (command_buffer, faces, mask),
@@ -197,14 +217,12 @@ LUMA_STATE_DETOUR(CmdSetStencilOp, STENCIL_OP, faces, (cb, faces, fail, pass, de
    SetFaces(state, faces, &VkStencilOpState::passOp, pass); SetFaces(state, faces, &VkStencilOpState::depthFailOp, depth_fail);
    SetFaces(state, faces, &VkStencilOpState::compareOp, compare))
 LUMA_STATE_DETOUR(CmdSetStencilTestEnable, STENCIL_TEST_ENABLE, 0, (cb, enable), ([=]), (VkCommandBuffer command_buffer, VkBool32 enable), (command_buffer, enable), state.fixed.depth_stencil.stencilTestEnable = enable)
-LUMA_STATE_DETOUR(CmdSetDepthTestEnable, DEPTH_TEST_ENABLE, 0, (cb, enable), ([=]), (VkCommandBuffer command_buffer, VkBool32 enable), (command_buffer, enable), state.fixed.depth_stencil.depthTestEnable = enable)
 LUMA_STATE_DETOUR(CmdSetDepthWriteEnable, DEPTH_WRITE_ENABLE, 0, (cb, enable), ([=]), (VkCommandBuffer command_buffer, VkBool32 enable), (command_buffer, enable), state.fixed.depth_stencil.depthWriteEnable = enable)
 LUMA_STATE_DETOUR(CmdSetDepthCompareOp, DEPTH_COMPARE_OP, 0, (cb, compare), ([=]), (VkCommandBuffer command_buffer, VkCompareOp compare), (command_buffer, compare), state.fixed.depth_stencil.depthCompareOp = compare)
 LUMA_STATE_DETOUR(CmdSetDepthBiasEnable, DEPTH_BIAS_ENABLE, 0, (cb, enable), ([=]), (VkCommandBuffer command_buffer, VkBool32 enable), (command_buffer, enable), state.fixed.rasterization.depthBiasEnable = enable)
 LUMA_STATE_DETOUR(CmdSetDepthBias, DEPTH_BIAS, 0, (cb, constant, clamp, slope), ([=]), (VkCommandBuffer command_buffer, float constant, float clamp, float slope), (command_buffer, constant, clamp, slope),
    state.fixed.rasterization.depthBiasConstantFactor = constant;
    state.fixed.rasterization.depthBiasSlopeFactor = slope)
-LUMA_STATE_DETOUR(CmdSetCullMode, CULL_MODE, 0, (cb, mode), ([=]), (VkCommandBuffer command_buffer, VkCullModeFlags mode), (command_buffer, mode), state.fixed.rasterization.cullMode = mode)
 LUMA_STATE_DETOUR(CmdSetFrontFace, FRONT_FACE, 0, (cb, face), ([=]), (VkCommandBuffer command_buffer, VkFrontFace face), (command_buffer, face), state.fixed.rasterization.frontFace = face)
 LUMA_STATE_DETOUR(CmdSetPrimitiveTopology, PRIMITIVE_TOPOLOGY, 0, (cb, topology), ([=]), (VkCommandBuffer command_buffer, VkPrimitiveTopology topology), (command_buffer, topology), state.fixed.topology = topology)
 LUMA_STATE_DETOUR(CmdSetPolygonModeEXT, POLYGON_MODE_EXT, 0, (cb, mode), ([=]), (VkCommandBuffer command_buffer, VkPolygonMode mode), (command_buffer, mode), state.fixed.rasterization.polygonMode = mode)
@@ -221,7 +239,6 @@ LUMA_STATE_DETOUR(CmdSetColorBlendEquationEXT, COLOR_BLEND_EQUATION_EXT, GetPart
       target.dstAlphaBlendFactor = equations[i].dstAlphaBlendFactor;
       target.alphaBlendOp = equations[i].alphaBlendOp;
    }))
-LUMA_REPLAY_DETOUR(CmdSetLineWidth, LINE_WIDTH, float)
 LUMA_REPLAY_DETOUR(CmdSetRasterizerDiscardEnable, RASTERIZER_DISCARD_ENABLE, VkBool32)
 LUMA_REPLAY_DETOUR(CmdSetPrimitiveRestartEnable, PRIMITIVE_RESTART_ENABLE, VkBool32)
 LUMA_REPLAY_DETOUR(CmdSetDepthBoundsTestEnable, DEPTH_BOUNDS_TEST_ENABLE, VkBool32)

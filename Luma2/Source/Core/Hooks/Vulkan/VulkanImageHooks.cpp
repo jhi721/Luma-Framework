@@ -1,7 +1,9 @@
 #include <optional>
 #include <span>
 
+#include "Handlers/Vulkan/VulkanImageHandlers.hpp"
 #include "Hooks/Vulkan/VulkanDetours.hpp"
+#include "Hooks/Vulkan/VulkanUnmovedDetours.hpp"
 #include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
 #if DEVELOPMENT
 #include "Trace/Vulkan/VulkanMemoryStats.hpp"
@@ -192,18 +194,14 @@ void VKAPI_CALL DetourDestroyFramebuffer(VkDevice device, VkFramebuffer framebuf
    context->functions.DestroyFramebuffer(device, framebuffer, allocator);
 }
 
-LUMA_DESTROY_DETOUR(DestroySampler, VkSampler, context->objects->samplers.Remove(handle))
+void VKAPI_CALL DetourDestroySampler(VkDevice device, VkSampler sampler, const VkAllocationCallbacks* allocator)
+{
+   HandleBefore<&DeviceFunctions::DestroySampler, &Handlers::Vulkan::PreDestroySampler>(device, sampler, allocator);
+}
 
 VkResult VKAPI_CALL DetourCreateSampler(VkDevice device, const VkSamplerCreateInfo* info, const VkAllocationCallbacks* allocator, VkSampler* sampler)
 {
-   LUMA_CONTEXT(device, VK_ERROR_DEVICE_LOST)
-   VkSamplerCreateInfo edited = *info;
-   if (context.from_game)
-      Notify(&GameEvents::on_create_sampler, device, edited);
-   const VkResult result = context->functions.CreateSampler(device, &edited, allocator, sampler);
-   if (result == VK_SUCCESS && context.followed)
-      Vk::AddSampler(*context->objects, *sampler, edited);
-   return result;
+   return PassToHandler<&DeviceFunctions::CreateSampler, &Handlers::Vulkan::CreateSampler>(device, info, allocator, sampler);
 }
 } // namespace Vulkan
 } // namespace Hooks

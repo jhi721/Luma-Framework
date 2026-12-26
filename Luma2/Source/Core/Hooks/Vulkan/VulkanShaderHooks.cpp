@@ -9,7 +9,9 @@
 #include <intrin.h>
 
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectorsModule.hpp"
+#include "Handlers/Vulkan/VulkanShaderHandlers.hpp"
 #include "Hooks/Vulkan/VulkanDetours.hpp"
+#include "Hooks/Vulkan/VulkanUnmovedDetours.hpp"
 #include "Log/Log.hpp"
 #include "Utils/Vulkan/VulkanArena.hpp"
 #if DEVELOPMENT
@@ -283,23 +285,12 @@ void VKAPI_CALL DetourDestroyDescriptorSetLayout(VkDevice device, VkDescriptorSe
 
 VkResult VKAPI_CALL DetourCreatePipelineLayout(VkDevice device, const VkPipelineLayoutCreateInfo* info, const VkAllocationCallbacks* allocator, VkPipelineLayout* layout)
 {
-   LUMA_CONTEXT(device, VK_ERROR_DEVICE_LOST)
-   const VkResult result = context->functions.CreatePipelineLayout(device, info, allocator, layout);
-   if (result != VK_SUCCESS || !context.from_game)
-      return result;
-   LUMA_FOLLOW(LUMA_TRACE(Trace::Stats::Vulkan::RecordPipelineLayout(*info);) Vk::AddPipelineLayout(*context->objects, *layout, *info))
-   Variants::OnCreatePipelineLayout(*context.dispatch, *layout, *info);
-   return result;
+   return HandleAfter<&DeviceFunctions::CreatePipelineLayout, &Handlers::Vulkan::PostCreatePipelineLayout>(device, info, allocator, layout);
 }
 
 void VKAPI_CALL DetourDestroyPipelineLayout(VkDevice device, VkPipelineLayout layout, const VkAllocationCallbacks* allocator)
 {
-   LUMA_CONTEXT(device)
-   if (context.followed && layout != VK_NULL_HANDLE)
-      context->objects->pipeline_layouts.Remove(layout);
-   if (context.from_game && Variants::KeepPipelineLayout(*context.dispatch, layout, allocator))
-      return;
-   context->functions.DestroyPipelineLayout(device, layout, allocator);
+   HandleBefore<&DeviceFunctions::DestroyPipelineLayout, &Handlers::Vulkan::PreDestroyPipelineLayout>(device, layout, allocator);
 }
 
 VkResult VKAPI_CALL DetourCreateShadersEXT(VkDevice device, uint32_t count, const VkShaderCreateInfoEXT* infos, const VkAllocationCallbacks* allocator, VkShaderEXT* shaders)

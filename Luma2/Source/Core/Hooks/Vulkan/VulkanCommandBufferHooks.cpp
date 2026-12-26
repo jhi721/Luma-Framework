@@ -1,225 +1,24 @@
-#include <algorithm>
-#include <functional>
-#include <memory>
-#include <optional>
 #include <span>
 #include <vector>
 
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectorsModule.hpp"
-#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
-#include "Effects/SuperResolution/Vulkan/VulkanSRBridge.hpp"
-#endif
+#include "Handlers/Vulkan/VulkanCommandBufferHandlers.hpp"
 #include "Hooks/Vulkan/VulkanDetours.hpp"
 #include "Hooks/Vulkan/VulkanQueues.hpp"
+#include "Hooks/Vulkan/VulkanUnmovedDetours.hpp"
 #include "Resources/Vulkan/VulkanHeapTail.hpp"
 #include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
 #include "Resources/Vulkan/VulkanResourceDatabase.hpp"
-#include "Tracking/Vulkan/VulkanSplits.hpp"
 #include "Tracking/Vulkan/VulkanUploads.hpp"
-#include "Validation/Vulkan/VulkanValidation.hpp"
 #if DEVELOPMENT
 #include "Trace/Vulkan/VulkanCapture.hpp"
-#include "Trace/Vulkan/VulkanDebugDraw.hpp"
 #include "Trace/Vulkan/VulkanReadback.hpp"
 #endif
 
 namespace Luma {
 namespace Hooks {
 namespace Vulkan {
-namespace {
 namespace MotionVectors = Effects::MotionVectors::Vulkan;
-
-VkCommandBuffer GetHandle(VkCommandBuffer command_buffer)
-{
-   return command_buffer;
-}
-
-VkCommandBuffer GetHandle(const VkCommandBufferSubmitInfo& info)
-{
-   return info.commandBuffer;
-}
-
-void SetHandle(VkCommandBuffer& item, VkCommandBuffer command_buffer)
-{
-   item = command_buffer;
-}
-
-void SetHandle(VkCommandBufferSubmitInfo& item, VkCommandBuffer command_buffer)
-{
-   item = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = command_buffer};
-}
-
-// How many of the command buffers a suspended dynamic rendering keeps together, from the first: all of them run or none, with nothing in between
-template <typename Item>
-size_t CountLinked(const Context& context, std::span<const Item> items)
-{
-   bool is_suspended = false;
-   for (size_t i = 0; i < items.size(); i++)
-   {
-      const Vk::CommandBuffer* const recorded = context.followed ? Vk::FindCommandBuffer(*context.dispatch, GetHandle(items[i])) : nullptr;
-      // One without a pass can be among them
-      if (recorded && recorded->state.pass_order != 0)
-         is_suspended = recorded->state.suspending;
-      if (!is_suspended)
-         return i + 1;
-   }
-   return items.size();
-}
-
-// Calls `edit` for each group of linked command buffers, with the list for those to run, and makes it the submit's
-template <typename Submit, typename Item, typename Edit>
-void EditCommandBuffers(const Context& context, Submit& submit, const Item* Submit::* list, uint32_t Submit::* size, Utils::Vulkan::Arena& arena, Edit&& edit)
-{
-   std::vector<Item> items;
-   std::vector<uint32_t> places; // Of the game's ones they go with
-   const std::span game(submit.*list, submit.*size);
-   for (size_t first = 0; first < game.size();)
-   {
-      const std::span<const Item> group = game.subspan(first, CountLinked<Item>(context, game.subspan(first)));
-      const size_t before = items.size();
-      const size_t added = edit(group, items);
-      places.insert(places.end(), added, uint32_t(first));
-      for (size_t i = before + added; i < items.size(); i++)
-         places.push_back(uint32_t(first + i - before - added));
-      first += group.size();
-   }
-   submit.pNext = Vk::Splits::FitChain(submit, places, arena);
-   submit.*list = arena.Copy(items.data(), items.size());
-   submit.*size = uint32_t(items.size());
-}
-
-// `list` and `size` are the members with the command buffers
-template <typename Submit, typename Item>
-VkResult HandleSubmit(const Context& context, VkResult(VKAPI_PTR* submit)(VkQueue, uint32_t, const Submit*, VkFence), VkQueue queue, uint32_t count, const Submit* submits,
-   VkFence fence, const Item* Submit::* list, uint32_t Submit::* size)
-{
-   // Without the command buffers that mustn't run. Their semaphores and the fence stay, the game waits for them.
-   Utils::Vulkan::Arena arena;
-   std::vector<Submit> copies;
-   if (context.from_game && Upgrades::HasRefused(*context.dispatch))
-   {
-      copies.assign(submits, submits + count);
-      for (Submit& copy : copies)
-      {
-         EditCommandBuffers(context, copy, list, size, arena, [&](std::span<const Item> group, std::vector<Item>& items) {
-            if (std::ranges::none_of(group, [&](const Item& item) { return Upgrades::IsRefused(*context.dispatch, GetHandle(item)); }))
-               items.append_range(group);
-            return size_t(0);
-         });
-      }
-      submits = copies.data();
-   }
-   std::vector<VkCommandBuffer> command_buffers;
-   if (context.followed || (context.from_game && CommandEvent<&DeviceFunctions::QueueSubmit>::IsNeeded()))
-   {
-      for (const Submit& info : std::span(submits, count))
-      {
-         for (const Item& item : std::span(info.*list, info.*size))
-            command_buffers.push_back(GetHandle(item));
-      }
-      Notify(&GameEvents::on_submit, queue, command_buffers);
-   }
-   if (context.followed)
-   {
-      if (Upgrades::FollowsCalls(*context.dispatch))
-         Upgrades::OnSubmit(*context.dispatch, command_buffers);
-      Vk::OnSubmitWrites(*context.dispatch, command_buffers);
-      Effects::MotionVectors::Vulkan::OnSubmit(*context.dispatch, command_buffers);
-      {
-         // What the game's commands read of Luma's exists before they run
-         Scope::Guard scope;
-         Resources::Database::Vulkan::OnSubmit(*context.dispatch, queue, command_buffers);
-      }
-#if DEVELOPMENT
-      // Before: once submitted, the game can write its buffers for the next frame
-      Trace::Vulkan::OnSubmit(*context.dispatch, queue, command_buffers);
-      Trace::Readback::Vulkan::OnSubmit(*context.dispatch, command_buffers);
-#endif
-   }
-   std::vector<std::shared_ptr<Resources::CBufferReadback::Vulkan::Copy>> readbacks;
-   LUMA_FOLLOW(readbacks = Readbacks::OnSubmit(*context.dispatch, command_buffers))
-   // Among them those that copy the contents of the images that were made again
-   Live::Submit live(*context.dispatch, context.from_game, queue);
-   std::vector<Submit> live_copies;
-   if (live.IsFollowing())
-   {
-      live_copies.assign(submits, submits + count);
-      for (Submit& copy : live_copies)
-      {
-         EditCommandBuffers(context, copy, list, size, arena, [&](std::span<const Item> group, std::vector<Item>& items) {
-            const size_t first = items.size();
-            bool all_run = true;
-            for (const Item& item : group)
-            {
-               const auto [runs, before] = live.Add(GetHandle(item));
-               if (before != VK_NULL_HANDLE)
-                  SetHandle(items.emplace_back(), before);
-               all_run &= runs;
-            }
-            const size_t added = items.size() - first;
-            if (all_run)
-               items.append_range(group);
-            return added;
-         });
-      }
-      submits = live_copies.data();
-   }
-   else if (context.from_game && context->live_upgrades)
-   {
-      for (const Submit& info : std::span(submits, count))
-      {
-         for (const Item& item : std::span(info.*list, info.*size))
-            live.Add(GetHandle(item));
-      }
-   }
-   // Only of those that are left to run
-   std::vector<std::shared_ptr<Vk::FirstUse>> first_uses;
-   if (context.followed && context->upscalers)
-   {
-      for (const Submit& info : std::span(submits, count))
-      {
-         for (const Item& item : std::span(info.*list, info.*size))
-            Vk::GetFirstUses(*context.dispatch, GetHandle(item), first_uses);
-      }
-   }
-   // After: they know the game's command buffers, whose parts all go with the images it began with
-   Vk::Splits::GetHandoff get_handoff;
-#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
-   Effects::SR::Vulkan::SRBridge::Submission upscaled(*context.dispatch, queue, context.followed ? std::span<const VkCommandBuffer>(command_buffers) : std::span<const VkCommandBuffer>());
-   get_handoff = std::bind_front(&Effects::SR::Vulkan::SRBridge::Submission::TakeHandoff, &upscaled);
-#endif
-   const std::vector<Submit> batches = context.followed && context->splits ? Vk::Splits::GetBatches(*context.dispatch, std::span(submits, count), arena, get_handoff) : std::vector<Submit>();
-   if (!batches.empty())
-   {
-      submits = batches.data();
-      count = uint32_t(batches.size());
-   }
-   std::optional<QueueCall> call(std::in_place, *context.dispatch, queue); // Not before: a wait for the GPU can need another thread's submit
-   const VkResult result = submit(queue, count, submits, fence);
-#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
-   upscaled.Finish(result);
-#endif
-   if (result == VK_ERROR_DEVICE_LOST)
-      Validation::Vulkan::ReportDeviceLost(*context.dispatch, "vkQueueSubmit");
-   for (const std::shared_ptr<Vk::FirstUse>& first_use : first_uses)
-   {
-      if (result == VK_SUCCESS)
-         first_use->state = Vk::FirstUse::State::Submitted;
-   }
-   if (result == VK_SUCCESS)
-      Readbacks::OnSubmitted(*context.dispatch, queue, readbacks);
-#if DEVELOPMENT
-   if (context.followed && result == VK_SUCCESS)
-   {
-      Trace::Readback::Vulkan::OnSubmitted(*context.dispatch, queue, command_buffers);
-      Trace::DebugDraw::Vulkan::OnSubmitted(*context.dispatch, queue);
-   }
-#endif
-   call.reset(); // It has a lock of its own, which comes before the queue's
-   live.Finish(result == VK_SUCCESS);
-   return result;
-}
-} // namespace
 
 VkResult VKAPI_CALL DetourBeginCommandBuffer(VkCommandBuffer command_buffer, const VkCommandBufferBeginInfo* info)
 {
@@ -359,14 +158,14 @@ VkResult VKAPI_CALL DetourResetCommandBuffer(VkCommandBuffer command_buffer, VkC
 
 VkResult VKAPI_CALL DetourQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence)
 {
-   LUMA_CONTEXT(queue, VK_ERROR_DEVICE_LOST)
-   return HandleSubmit(context, context->functions.QueueSubmit, queue, count, submits, fence, &VkSubmitInfo::pCommandBuffers, &VkSubmitInfo::commandBufferCount);
+   const DeviceDispatch* const dispatch = FindDeviceCached(queue);
+   return dispatch ? Handlers::Vulkan::QueueSubmit(*dispatch, !Scope::IsActive(), queue, count, submits, fence) : VK_ERROR_DEVICE_LOST;
 }
 
 VkResult VKAPI_CALL DetourQueueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2* submits, VkFence fence)
 {
-   LUMA_CONTEXT(queue, VK_ERROR_DEVICE_LOST)
-   return HandleSubmit(context, context->functions.QueueSubmit2, queue, count, submits, fence, &VkSubmitInfo2::pCommandBufferInfos, &VkSubmitInfo2::commandBufferInfoCount);
+   const DeviceDispatch* const dispatch = FindDeviceCached(queue);
+   return dispatch ? Handlers::Vulkan::QueueSubmit2(*dispatch, !Scope::IsActive(), queue, count, submits, fence) : VK_ERROR_DEVICE_LOST;
 }
 
 VkResult VKAPI_CALL DetourQueueBindSparse(VkQueue queue, uint32_t count, const VkBindSparseInfo* binds, VkFence fence)

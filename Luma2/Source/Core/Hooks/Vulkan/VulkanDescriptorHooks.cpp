@@ -2,7 +2,9 @@
 #include <span>
 #include <vector>
 
+#include "Handlers/Vulkan/VulkanDescriptorHandlers.hpp"
 #include "Hooks/Vulkan/VulkanDetours.hpp"
+#include "Hooks/Vulkan/VulkanUnmovedDetours.hpp"
 #include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
 
 namespace Luma {
@@ -27,19 +29,12 @@ LUMA_DESTROY_DETOUR(DestroyDescriptorPool, VkDescriptorPool, Vk::RemoveDescripto
 
 VkResult VKAPI_CALL DetourAllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo* info, VkDescriptorSet* sets)
 {
-   LUMA_CONTEXT(device, VK_ERROR_DEVICE_LOST)
-   const VkResult result = context->functions.AllocateDescriptorSets(device, info, sets);
-   if (result == VK_SUCCESS && context.followed)
-      Vk::AddSets(*context->objects, *info, sets);
-   return result;
+   return HandleAfter<&DeviceFunctions::AllocateDescriptorSets, &Handlers::Vulkan::PostAllocateDescriptorSets>(device, info, sets);
 }
 
 VkResult VKAPI_CALL DetourFreeDescriptorSets(VkDevice device, VkDescriptorPool pool, uint32_t count, const VkDescriptorSet* sets)
 {
-   LUMA_CONTEXT(device, VK_ERROR_DEVICE_LOST)
-   if (context.followed)
-      Vk::RemoveSets(*context->objects, pool, {sets, count});
-   return context->functions.FreeDescriptorSets(device, pool, count, sets);
+   return HandleBefore<&DeviceFunctions::FreeDescriptorSets, &Handlers::Vulkan::PreFreeDescriptorSets>(device, pool, count, sets);
 }
 
 VkResult VKAPI_CALL DetourResetDescriptorPool(VkDevice device, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags)

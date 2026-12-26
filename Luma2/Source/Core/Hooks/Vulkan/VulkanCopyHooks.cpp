@@ -4,7 +4,9 @@
 #include <span>
 #include <vector>
 
+#include "Handlers/Vulkan/VulkanCopyHandlers.hpp"
 #include "Hooks/Vulkan/VulkanDetours.hpp"
+#include "Hooks/Vulkan/VulkanUnmovedDetours.hpp"
 #include "Resources/Vulkan/VulkanHeapTail.hpp"
 #include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
 #if DEVELOPMENT
@@ -79,6 +81,16 @@ void RecordAttachmentClears(const Context& context, VkCommandBuffer command_buff
 #endif
 } // namespace
 
+void VKAPI_CALL DetourCmdCopyImage(VkCommandBuffer command_buffer, VkImage source, VkImageLayout source_layout, VkImage target, VkImageLayout target_layout, uint32_t count, const VkImageCopy* regions)
+{
+   PassToHandler<&DeviceFunctions::CmdCopyImage, &Handlers::Vulkan::CmdCopyImage>(command_buffer, source, source_layout, target, target_layout, count, regions);
+}
+
+void VKAPI_CALL DetourCmdCopyImage2(VkCommandBuffer command_buffer, const VkCopyImageInfo2* info)
+{
+   PassToHandler<&DeviceFunctions::CmdCopyImage2, &Handlers::Vulkan::CmdCopyImage2>(command_buffer, info);
+}
+
 // Only the copies of images to buffers write one
 template <typename... Arguments>
 void FollowBufferWrite(const Context&, const Arguments&...)
@@ -109,11 +121,6 @@ void FollowBufferWrite(const Context& context, VkCommandBuffer command_buffer, c
       context->functions.name arguments;                                                      \
    }
 
-LUMA_COPY_DETOUR(CmdCopyImage,
-   (VkCommandBuffer command_buffer, VkImage source, VkImageLayout source_layout, VkImage target, VkImageLayout target_layout, uint32_t count, const VkImageCopy* regions),
-   (command_buffer, source, source_layout, target, target_layout, count, regions), (source, source_layout, target, target_layout, count, regions),
-   CopyImage(*context.dispatch, command_buffer, source, source_layout, target, target_layout, {regions, count}),
-   RecordCopy(context, command_buffer, "vkCmdCopyImage", CopyKind::Region, ImageHandle{source}, ImageHandle{target}, regions, count))
 LUMA_COPY_DETOUR(CmdBlitImage,
    (VkCommandBuffer command_buffer, VkImage source, VkImageLayout source_layout, VkImage target, VkImageLayout target_layout, uint32_t count, const VkImageBlit* regions,
       VkFilter filter),
@@ -132,8 +139,6 @@ LUMA_COPY_DETOUR(CmdCopyImageToBuffer,
    (VkCommandBuffer command_buffer, VkImage source, VkImageLayout layout, VkBuffer target, uint32_t count, const VkBufferImageCopy* regions),
    (command_buffer, source, layout, target, count, regions), (source, layout, count, regions), CopyImageToBuffer(*context.dispatch, command_buffer, source, layout, target, {regions, count}),
    RecordCopy(context, command_buffer, "vkCmdCopyImageToBuffer", CopyKind::Region, ImageHandle{source}, BufferHandle{target}, regions, count))
-LUMA_COPY_DETOUR(CmdCopyImage2, (VkCommandBuffer command_buffer, const VkCopyImageInfo2* info), (command_buffer, info), (info), CopyImage(*context.dispatch, command_buffer, *info),
-   RecordCopy(context, command_buffer, "vkCmdCopyImage2", CopyKind::Region, ImageHandle{info->srcImage}, ImageHandle{info->dstImage}, info->pRegions, info->regionCount))
 LUMA_COPY_DETOUR(CmdBlitImage2, (VkCommandBuffer command_buffer, const VkBlitImageInfo2* info), (command_buffer, info), (info),
    BlitImage(*context.dispatch, command_buffer, *info),
    RecordCopy(context, command_buffer, "vkCmdBlitImage2", CopyKind::Region, ImageHandle{info->srcImage}, ImageHandle{info->dstImage}, info->pRegions, info->regionCount))

@@ -2,9 +2,10 @@
 #include <span>
 
 #include "Game/Vulkan/VulkanCommandEvents.hpp"
+#include "Handlers/Vulkan/VulkanBindHandlers.hpp"
 #include "Hooks/Vulkan/VulkanDetours.hpp"
+#include "Hooks/Vulkan/VulkanUnmovedDetours.hpp"
 #include "Resources/Vulkan/VulkanHeapTail.hpp"
-#include "Resources/Vulkan/VulkanLumaCBuffers.hpp"
 #include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
 
 namespace Luma {
@@ -32,70 +33,14 @@ const void* PushWithTemplate(const Context& context, SamplerPatch& patch, VkComm
 }
 } // namespace
 
-// Whether its module has put the game's shaders back (Variants::UseOriginal)
-bool UsesOriginal(const Context& context, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point)
-{
-   const Vk::CommandBuffer* recorded = context.followed ? Vk::FindCommandBuffer(*context.dispatch, command_buffer) : nullptr;
-   return recorded && recorded->state.uses_original[bind_point];
-}
-
-// The game's, as the pass being recorded needs it. `original`: without the replaced shaders.
-void BindPipeline(const Context& context, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipeline pipeline, bool original)
-{
-   const bool graphics = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS;
-   const std::shared_ptr<const Variants::Built> variant =
-      Variants::FindVariant(*context.dispatch, command_buffer, bind_point, pipeline, graphics ? Upgrades::GetTargetFormats(*context.dispatch, command_buffer) : nullptr, original);
-   context->functions.CmdBindPipeline(command_buffer, bind_point, variant ? variant->handle : pipeline);
-   Variants::ShaderObjects::OnBindPipeline(*context.dispatch, command_buffer, bind_point);
-   if (graphics)
-      Upgrades::OnBindPipeline(*context.dispatch, command_buffer, pipeline, variant ? variant->formats : nullptr);
-   const Variants::Rebound rebound = Variants::OnBindPipeline(*context.dispatch, command_buffer, bind_point, pipeline, variant);
-   LUMA_FOLLOW(LUMA_COUNT(PipelineBinds, 1) Vk::OnBindPipeline(*context.dispatch, command_buffer, bind_point, pipeline, variant, rebound.luma ? rebound.luma->set : Resources::LumaCBuffers::Vulkan::Set()))
-   if (Vk::CommandBuffer* recorded = original && context.followed ? Vk::FindCommandBuffer(*context.dispatch, command_buffer) : nullptr)
-      recorded->state.uses_original[bind_point] = true;
-   if (rebound.lost)
-      BindPipeline(context, command_buffer, rebound.lost->bind_point, rebound.lost->game);
-}
-
-// After the game's shader objects of the bind point were bound, or `variant` in their place
-void OnBindShaders(const Context& context, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, const std::shared_ptr<const Variants::Built>& variant)
-{
-   const Variants::Rebound rebound = Variants::OnBindPipeline(*context.dispatch, command_buffer, bind_point, VK_NULL_HANDLE, variant);
-   if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
-      Upgrades::OnBindPipeline(*context.dispatch, command_buffer, VK_NULL_HANDLE, nullptr);
-   if (Vk::CommandBuffer* recorded = context.followed ? Vk::FindCommandBuffer(*context.dispatch, command_buffer) : nullptr)
-      Vk::SetVariant(*recorded, bind_point, variant, rebound.luma ? rebound.luma->set : Resources::LumaCBuffers::Vulkan::Set());
-}
-
-// The pipeline bound before the pass was for other formats than its
-void RebindPipeline(const Context& context, VkCommandBuffer command_buffer)
-{
-   if (const VkPipeline pipeline = Upgrades::GetPipelineToRebind(*context.dispatch, command_buffer); pipeline != VK_NULL_HANDLE)
-      BindPipeline(context, command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline, UsesOriginal(context, command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS));
-}
-
 void VKAPI_CALL DetourCmdBindPipeline(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipeline pipeline)
 {
-   LUMA_CONTEXT(command_buffer)
-   if (context.from_game)
-      BindPipeline(context, command_buffer, bind_point, pipeline);
-   else
-      context->functions.CmdBindPipeline(command_buffer, bind_point, pipeline);
+   PassToHandler<&DeviceFunctions::CmdBindPipeline, &Handlers::Vulkan::CmdBindPipeline>(command_buffer, bind_point, pipeline);
 }
 
 void VKAPI_CALL DetourCmdBindShadersEXT(VkCommandBuffer command_buffer, uint32_t count, const VkShaderStageFlagBits* stages, const VkShaderEXT* shaders)
 {
-   LUMA_CONTEXT(command_buffer)
-   if (!context.from_game)
-      return context->functions.CmdBindShadersEXT(command_buffer, count, stages, shaders);
-   Variants::ShaderObjects::Bind(*context.dispatch, command_buffer, {stages, count}, shaders);
-   LUMA_FOLLOW(LUMA_COUNT(ShaderObjectBinds, count) Vk::OnBindShaders(*context.dispatch, command_buffer, {stages, count}, shaders))
-   // They take the place of the pipelines, replaced ones included
-   for (const VkPipelineBindPoint bind_point : {VK_PIPELINE_BIND_POINT_GRAPHICS, VK_PIPELINE_BIND_POINT_COMPUTE})
-   {
-      if (std::ranges::any_of(std::span(stages, count), [&](VkShaderStageFlagBits stage) { return (stage == VK_SHADER_STAGE_COMPUTE_BIT) == (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE); }))
-         OnBindShaders(context, command_buffer, bind_point, Variants::ShaderObjects::GetVariant(*context.dispatch, command_buffer, bind_point));
-   }
+   PassToHandler<&DeviceFunctions::CmdBindShadersEXT, &Handlers::Vulkan::CmdBindShadersEXT>(command_buffer, count, stages, shaders);
 }
 
 // One that binds the game's descriptors, which can unbind Luma's set: sets above the bound one only stay when the ones up to it were bound with

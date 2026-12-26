@@ -11,6 +11,7 @@
 #include "Hooks/Vulkan/VulkanDetours.hpp"
 #include "Hooks/Vulkan/VulkanExportHooks.hpp"
 #include "Hooks/Vulkan/VulkanSplitHooks.hpp"
+#include "Hooks/Vulkan/VulkanUnmovedDetours.hpp"
 #include "Log/Log.hpp"
 #include "Resources/ResourceBindings.hpp"
 #include "Resources/ResourceMirrors.hpp"
