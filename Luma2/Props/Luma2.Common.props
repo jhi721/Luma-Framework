@@ -26,6 +26,9 @@
 
     <LumaDebugConfiguration>false</LumaDebugConfiguration>
     <LumaDebugConfiguration Condition="'$(Configuration)'=='Development-Debug' or '$(Configuration)'=='Debug'">true</LumaDebugConfiguration>
+    <!-- Link time code generation: off in Development-Release, where it made each build after a change take 33 s instead of 5. A full build is faster with it (64 s, not 90). "/p:LumaLtcg=true" turns it on. -->
+    <LumaLtcg Condition="'$(LumaLtcg)'=='' and ('$(LumaDebugConfiguration)'=='true' or '$(Configuration)'=='Development-Release')">false</LumaLtcg>
+    <LumaLtcg Condition="'$(LumaLtcg)'==''">true</LumaLtcg>
   </PropertyGroup>
 
   <PropertyGroup Label="Configuration">
@@ -79,14 +82,14 @@
       <Optimization Condition="'$(LumaDebugConfiguration)'=='false'">MaxSpeed</Optimization>
       <FunctionLevelLinking Condition="'$(LumaDebugConfiguration)'=='false'">true</FunctionLevelLinking>
       <IntrinsicFunctions Condition="'$(LumaDebugConfiguration)'=='false'">true</IntrinsicFunctions>
-      <WholeProgramOptimization Condition="'$(LumaDebugConfiguration)'=='false'">true</WholeProgramOptimization>
+      <WholeProgramOptimization Condition="'$(LumaLtcg)'=='true'">true</WholeProgramOptimization>
       <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
     </ClCompile>
     <Link>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableCOMDATFolding Condition="'$(LumaDebugConfiguration)'=='false'">true</EnableCOMDATFolding>
       <OptimizeReferences Condition="'$(LumaDebugConfiguration)'=='false'">true</OptimizeReferences>
-      <LinkTimeCodeGeneration Condition="'$(LumaDebugConfiguration)'=='false'">UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
+      <LinkTimeCodeGeneration Condition="'$(LumaLtcg)'=='true'">UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <AdditionalLibraryDirectories Condition="'$(UseLumaNVAPI)'=='true' and '$(Platform)'=='Win32'">$(LumaExternalDir)NVAPI\x86;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalLibraryDirectories Condition="'$(UseLumaNVAPI)'=='true' and '$(Platform)'!='Win32'">$(LumaExternalDir)NVAPI\amd64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies Condition="'$(UseLumaNVAPI)'=='true' and '$(Platform)'=='Win32'">nvapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
