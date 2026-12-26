@@ -39,15 +39,7 @@ namespace Readbacks = Resources::CBufferReadback::Vulkan;
 namespace Upgrades = Resources::Upgrade::Vulkan;
 
 namespace {
-VkCommandBuffer GetHandle(VkCommandBuffer command_buffer)
-{
-   return command_buffer;
-}
-
-VkCommandBuffer GetHandle(const VkCommandBufferSubmitInfo& info)
-{
-   return info.commandBuffer;
-}
+using Vk::Splits::GetHandle;
 
 void SetHandle(VkCommandBuffer& item, VkCommandBuffer command_buffer)
 {
@@ -66,7 +58,7 @@ size_t CountLinked(const DeviceDispatch& dispatch, std::span<const Item> items)
    bool is_suspended = false;
    for (size_t i = 0; i < items.size(); i++)
    {
-      const Vk::CommandBuffer* const recorded = dispatch.objects ? Vk::FindCommandBuffer(dispatch, GetHandle(items[i])) : nullptr;
+      const Vk::CommandBuffer* const recorded = FindRecorded(dispatch, GetHandle(items[i]));
       // One without a pass can be among them
       if (recorded && recorded->state.pass_order != 0)
          is_suspended = recorded->state.suspending;
@@ -244,7 +236,7 @@ VkResult BeginCommandBuffer(const DeviceDispatch& dispatch, VkCommandBuffer comm
    }
 #endif
    Live::OnBegin(dispatch, command_buffer, info->flags);
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Begin(info);
    const Upgrades::BeginRequest request(dispatch, command_buffer, *info);
    if (request.IsRefused())

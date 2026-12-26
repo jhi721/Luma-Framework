@@ -4,7 +4,6 @@
 #include <array>
 #include <cstddef>
 #include <optional>
-#include <utility>
 #include <variant>
 #include <vector>
 
@@ -22,12 +21,6 @@ namespace Vulkan {
 namespace MotionVectors = Effects::MotionVectors::Vulkan;
 
 namespace {
-// Null when the command buffer isn't followed
-Vk::CommandBuffer* FindRecorded(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
-{
-   return dispatch.objects ? Vk::FindCommandBuffer(dispatch, command_buffer) : nullptr;
-}
-
 // The recorded state, null when the command buffer isn't followed. A dynamic state (`part` of it) is kept to be set again after a pass of Luma's:
 // `make_replay` gives the Vk::Replay that does it, with copies of what the arguments point to.
 template <typename MakeReplay>

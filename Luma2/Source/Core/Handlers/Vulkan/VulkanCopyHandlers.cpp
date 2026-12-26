@@ -88,7 +88,7 @@ void RecordAttachmentClears(const DeviceDispatch& dispatch, VkCommandBuffer comm
 
 void CmdCopyImage(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkImage source, VkImageLayout source_layout, VkImage target, VkImageLayout target_layout, uint32_t count, const VkImageCopy* regions)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Copy(source, source_layout, target, target_layout, count, regions);
    if (RunEvent<&DeviceFunctions::CmdCopyImage>(dispatch, command_buffer, source, source_layout, target, target_layout, count, regions))
       return;
@@ -101,7 +101,7 @@ void CmdCopyImage(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer
 
 void CmdCopyImage2(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkCopyImageInfo2* info)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Copy(info);
    if (RunEvent<&DeviceFunctions::CmdCopyImage2>(dispatch, command_buffer, info))
       return;
@@ -114,7 +114,7 @@ void CmdCopyImage2(const DeviceDispatch& dispatch, VkCommandBuffer command_buffe
 
 void CmdBlitImage(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkImage source, VkImageLayout source_layout, VkImage target, VkImageLayout target_layout, uint32_t count, const VkImageBlit* regions, VkFilter filter)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Copy(source, source_layout, target, target_layout, count, regions);
    if (RunEvent<&DeviceFunctions::CmdBlitImage>(dispatch, command_buffer, source, source_layout, target, target_layout, count, regions, filter))
       return;
@@ -127,7 +127,7 @@ void CmdBlitImage(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer
 
 void CmdBlitImage2(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkBlitImageInfo2* info)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Copy(info);
    if (RunEvent<&DeviceFunctions::CmdBlitImage2>(dispatch, command_buffer, info))
       return;
@@ -140,7 +140,7 @@ void CmdBlitImage2(const DeviceDispatch& dispatch, VkCommandBuffer command_buffe
 
 void CmdResolveImage(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkImage source, VkImageLayout source_layout, VkImage target, VkImageLayout target_layout, uint32_t count, const VkImageResolve* regions)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Copy(source, source_layout, target, target_layout, count, regions);
    if (RunEvent<&DeviceFunctions::CmdResolveImage>(dispatch, command_buffer, source, source_layout, target, target_layout, count, regions))
       return;
@@ -153,7 +153,7 @@ void CmdResolveImage(const DeviceDispatch& dispatch, VkCommandBuffer command_buf
 
 void CmdResolveImage2(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkResolveImageInfo2* info)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Copy(info);
    if (RunEvent<&DeviceFunctions::CmdResolveImage2>(dispatch, command_buffer, info))
       return;
@@ -166,7 +166,7 @@ void CmdResolveImage2(const DeviceDispatch& dispatch, VkCommandBuffer command_bu
 
 void CmdCopyBufferToImage(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkBuffer source, VkImage target, VkImageLayout layout, uint32_t count, const VkBufferImageCopy* regions)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Copy(target, layout, count, regions);
    if (RunEvent<&DeviceFunctions::CmdCopyBufferToImage>(dispatch, command_buffer, source, target, layout, count, regions))
       return;
@@ -179,7 +179,7 @@ void CmdCopyBufferToImage(const DeviceDispatch& dispatch, VkCommandBuffer comman
 
 void CmdCopyBufferToImage2(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkCopyBufferToImageInfo2* info)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Copy(info);
    if (RunEvent<&DeviceFunctions::CmdCopyBufferToImage2>(dispatch, command_buffer, info))
       return;
@@ -192,7 +192,7 @@ void CmdCopyBufferToImage2(const DeviceDispatch& dispatch, VkCommandBuffer comma
 
 void CmdCopyImageToBuffer(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkImage source, VkImageLayout layout, VkBuffer target, uint32_t count, const VkBufferImageCopy* regions)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Copy(source, layout, count, regions);
    if (RunEvent<&DeviceFunctions::CmdCopyImageToBuffer>(dispatch, command_buffer, source, layout, target, count, regions))
       return;
@@ -207,7 +207,7 @@ void CmdCopyImageToBuffer(const DeviceDispatch& dispatch, VkCommandBuffer comman
 
 void CmdCopyImageToBuffer2(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkCopyImageToBufferInfo2* info)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Copy(info);
    if (RunEvent<&DeviceFunctions::CmdCopyImageToBuffer2>(dispatch, command_buffer, info))
       return;
@@ -222,7 +222,7 @@ void CmdCopyImageToBuffer2(const DeviceDispatch& dispatch, VkCommandBuffer comma
 
 void CmdPipelineBarrier(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineStageFlags from, VkPipelineStageFlags to, VkDependencyFlags flags, uint32_t memory_count, const VkMemoryBarrier* memory, uint32_t buffer_count, const VkBufferMemoryBarrier* buffers, uint32_t image_count, const VkImageMemoryBarrier* images)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Barriers(image_count, images);
    RunEvent<&DeviceFunctions::CmdPipelineBarrier>(dispatch, command_buffer, from, to, flags, memory_count, memory, buffer_count, buffers, image_count, images);
    if (dispatch.objects)
@@ -235,7 +235,7 @@ void CmdPipelineBarrier(const DeviceDispatch& dispatch, VkCommandBuffer command_
 
 void CmdPipelineBarrier2(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkDependencyInfo* info)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Dependencies(1, info);
    RunEvent<&DeviceFunctions::CmdPipelineBarrier2>(dispatch, command_buffer, info);
    if (dispatch.objects)
@@ -249,14 +249,14 @@ void CmdPipelineBarrier2(const DeviceDispatch& dispatch, VkCommandBuffer command
 // What it says happens at the wait
 void CmdSetEvent2(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkEvent event, const VkDependencyInfo* info)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Dependencies(1, info, false);
    dispatch.functions.CmdSetEvent2(command_buffer, event, info);
 }
 
 void CmdWaitEvents(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, uint32_t count, const VkEvent* events, VkPipelineStageFlags from, VkPipelineStageFlags to, uint32_t memory_count, const VkMemoryBarrier* memory, uint32_t buffer_count, const VkBufferMemoryBarrier* buffers, uint32_t image_count, const VkImageMemoryBarrier* images)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Barriers(image_count, images);
    RunEvent<&DeviceFunctions::CmdWaitEvents>(dispatch, command_buffer, count, events, from, to, memory_count, memory, buffer_count, buffers, image_count, images);
    if (dispatch.objects)
@@ -269,7 +269,7 @@ void CmdWaitEvents(const DeviceDispatch& dispatch, VkCommandBuffer command_buffe
 
 void CmdWaitEvents2(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, uint32_t count, const VkEvent* events, const VkDependencyInfo* infos)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Dependencies(count, infos);
    RunEvent<&DeviceFunctions::CmdWaitEvents2>(dispatch, command_buffer, count, events, infos);
    if (dispatch.objects)
@@ -334,7 +334,7 @@ void PreCmdFillBuffer(const DeviceDispatch& dispatch, VkCommandBuffer command_bu
 
 void CmdClearColorImage(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkImage image, VkImageLayout layout, const VkClearColorValue* color, uint32_t count, const VkImageSubresourceRange* ranges)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Clear(image, layout, count, ranges);
    if (RunEvent<&DeviceFunctions::CmdClearColorImage>(dispatch, command_buffer, image, layout, color, count, ranges))
       return;
@@ -346,7 +346,7 @@ void CmdClearColorImage(const DeviceDispatch& dispatch, VkCommandBuffer command_
 
 void CmdClearDepthStencilImage(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkImage image, VkImageLayout layout, const VkClearDepthStencilValue* value, uint32_t count, const VkImageSubresourceRange* ranges)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Clear(image, layout, count, ranges);
    if (RunEvent<&DeviceFunctions::CmdClearDepthStencilImage>(dispatch, command_buffer, image, layout, value, count, ranges))
       return;

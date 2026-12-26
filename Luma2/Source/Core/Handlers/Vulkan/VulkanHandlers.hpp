@@ -17,7 +17,8 @@
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 #include "Hooks/Vulkan/VulkanRequirements.hpp"
 
-// Of VulkanHooks.cpp: instances, surfaces, devices, swapchains and presents
+// Of VulkanHooks.cpp: instances, surfaces, devices, swapchains and presents. CreateInstance, OnInstanceDestroyed, PreDestroySurfaceKHR, CreateDevice, OnDeviceDestroyed and
+// DestroySwapchainKHR are called inside a Hooks::Scope::Guard, the others not.
 
 namespace Luma {
 namespace Handlers {

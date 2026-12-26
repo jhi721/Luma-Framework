@@ -252,7 +252,7 @@ bool PreDestroyPipeline(const DeviceDispatch& dispatch, VkDevice device, VkPipel
 
 VkResult CreateDescriptorSetLayout(const DeviceDispatch& dispatch, VkDevice device, const VkDescriptorSetLayoutCreateInfo* info, const VkAllocationCallbacks* allocator, VkDescriptorSetLayout* layout)
 {
-   SamplerPatch patch(&dispatch, dispatch.objects != nullptr);
+   SamplerPatch patch(dispatch);
    const VkDescriptorSetLayoutCreateInfo* created = patch.GetSetLayout(*info);
    const VkResult result = dispatch.functions.CreateDescriptorSetLayout(device, created, allocator, layout);
    if (result != VK_SUCCESS)

@@ -96,16 +96,6 @@ void BindInputs(const DeviceState& state, VkCommandBuffer command_buffer, const 
    }
 }
 
-VkCommandBuffer GetHandle(VkCommandBuffer item)
-{
-   return item;
-}
-
-VkCommandBuffer GetHandle(const VkCommandBufferSubmitInfo& item)
-{
-   return item.commandBuffer;
-}
-
 void SetHandle(VkCommandBuffer& item, VkCommandBuffer handle)
 {
    item = handle;
@@ -319,6 +309,16 @@ std::vector<Submit> CutBatches(std::span<const Submit> submits, const GetParts& 
 }
 
 } // namespace
+
+VkCommandBuffer GetHandle(VkCommandBuffer item)
+{
+   return item;
+}
+
+VkCommandBuffer GetHandle(const VkCommandBufferSubmitInfo& item)
+{
+   return item.commandBuffer;
+}
 
 const void* FitChain(const VkSubmitInfo& submit, std::span<const uint32_t> places, Utils::Vulkan::Arena& arena)
 {

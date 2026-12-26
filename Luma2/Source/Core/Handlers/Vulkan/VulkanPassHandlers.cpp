@@ -64,7 +64,7 @@ void OnEndPass(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
 
 void CmdBeginRenderPass(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkRenderPassBeginInfo* info, VkSubpassContents contents)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.BeginPass(info);
    RunEvent<&DeviceFunctions::CmdBeginRenderPass>(dispatch, command_buffer, info, contents);
    const VkRenderPassBeginInfo begin = GetPassToBegin(dispatch, command_buffer, *info, contents);
@@ -73,7 +73,7 @@ void CmdBeginRenderPass(const DeviceDispatch& dispatch, VkCommandBuffer command_
 
 void CmdBeginRenderPass2(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkRenderPassBeginInfo* info, const VkSubpassBeginInfo* subpass)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.BeginPass(info);
    RunEvent<&DeviceFunctions::CmdBeginRenderPass2>(dispatch, command_buffer, info, subpass);
    const VkRenderPassBeginInfo begin = GetPassToBegin(dispatch, command_buffer, *info, subpass->contents);
@@ -103,7 +103,7 @@ void PostCmdEndRenderPass2(const DeviceDispatch& dispatch, VkCommandBuffer comma
 
 void CmdBeginRendering(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkRenderingInfo* info)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.BeginRendering(info);
    if (dispatch.objects && (info->flags & VK_RENDERING_RESUMING_BIT))
       Vk::OnResumeRendering(dispatch, command_buffer);

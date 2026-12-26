@@ -1685,17 +1685,17 @@ std::span<const VkCommandBuffer> ExecuteCommands(const DeviceDispatch& dispatch,
    return kept;
 }
 
-Call::Call(const DeviceDispatch* dispatch, bool active, VkCommandBuffer command_buffer)
+Call::Call(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
     : dispatch(dispatch), command_buffer(command_buffer)
 {
-   DeviceState* const following = active ? GetFollowing(*dispatch) : nullptr;
+   DeviceState* const following = dispatch.objects ? GetFollowing(dispatch) : nullptr;
    if (!following)
       return;
    if (command_buffer == VK_NULL_HANDLE)
       generation = following->generation.load(std::memory_order_acquire);
    else
    {
-      recording = FindLiveRecording(*dispatch, command_buffer);
+      recording = FindLiveRecording(dispatch, command_buffer);
       if (!recording)
          return;
       generation = recording->generation.load(std::memory_order_relaxed);
@@ -1829,7 +1829,7 @@ void Call::Clear(VkImage& image, VkImageLayout layout, uint32_t count, const VkI
 
 VkDescriptorSet Call::GetSet(VkDescriptorSet game)
 {
-   const std::shared_ptr<Vk::DescriptorSet> set = dispatch->objects->sets.Find(game);
+   const std::shared_ptr<Vk::DescriptorSet> set = dispatch.objects->sets.Find(game);
    if (!set || !set->layout)
       return game;
    const uint64_t last = state->generation.load(std::memory_order_acquire);
@@ -1837,7 +1837,7 @@ VkDescriptorSet Call::GetSet(VkDescriptorSet game)
    {
       std::scoped_lock lock(set->mutex);
       Vk::DescriptorSet::Switched& switched = set->switched[generation != last];
-      const auto find = [&](const Vk::Descriptor& descriptor) { return FindLiveView(*dispatch, *state, descriptor); };
+      const auto find = [&](const Vk::Descriptor& descriptor) { return FindLiveView(dispatch, *state, descriptor); };
       const auto choose = [&](const View& view, VkImageView now) {
          std::shared_lock lock(state->mutex);
          const VkImageView version = view.Find(view.image->GetVersion(generation));
@@ -1845,7 +1845,7 @@ VkDescriptorSet Call::GetSet(VkDescriptorSet game)
       };
       const bool known = switched.generation == generation;
       bool changed = false;
-      const Vk::DescriptorSet::Bindings& bindings = set->GetBindings(*dispatch->objects);
+      const Vk::DescriptorSet::Bindings& bindings = set->GetBindings(*dispatch.objects);
       for (const auto& [slot, descriptors] : bindings)
       {
          if (known && !recording)
@@ -1864,7 +1864,7 @@ VkDescriptorSet Call::GetSet(VkDescriptorSet game)
       {
          switched = {.generation = generation};
          if (changed && set->layout->copy == VK_NULL_HANDLE)
-            LogOnce(*dispatch->upgrades, "a descriptor set that can't be copied got the view of an image that was made again, its draws read the one before");
+            LogOnce(*dispatch.upgrades, "a descriptor set that can't be copied got the view of an image that was made again, its draws read the one before");
          else if (changed)
          {
             const auto edit = [&](uint32_t, uint32_t, VkDescriptorType, const Vk::Descriptor& descriptor) -> Resources::Vulkan::SetWrite {
@@ -1875,12 +1875,12 @@ VkDescriptorSet Call::GetSet(VkDescriptorSet game)
                const Vk::Sampler* const sampler = descriptor.GetSampler();
                return {.image = VkDescriptorImageInfo{sampler ? sampler->handle : VkSampler(VK_NULL_HANDLE), version, descriptor.layout}};
             };
-            if (std::shared_ptr<Vk::DescriptorSet::Substitute> made = Resources::Vulkan::CopySet(state->owner, *dispatch, game, *set, edit))
+            if (std::shared_ptr<Vk::DescriptorSet::Substitute> made = Resources::Vulkan::CopySet(state->owner, dispatch, game, *set, edit))
             {
                const VkDescriptorSet handle = made->handle;
                // What it has now, for whatever follows the bind
                auto tracked = std::make_shared<Vk::DescriptorSet>();
-               switched.copy = std::make_shared<SetCopy>(handle, std::move(made), dispatch->live_upgrades, tracked.get());
+               switched.copy = std::make_shared<SetCopy>(handle, std::move(made), dispatch.live_upgrades, tracked.get());
                tracked->layout = set->layout;
                Vk::DescriptorSet::Bindings switched_bindings = bindings;
                for (auto& [slot, descriptors] : switched_bindings)
@@ -1888,7 +1888,7 @@ VkDescriptorSet Call::GetSet(VkDescriptorSet game)
                   for (Vk::Descriptor& descriptor : descriptors)
                   {
                      if (const std::shared_ptr<View> view = find(descriptor))
-                        descriptor.image = dispatch->objects->image_views.Find(choose(*view, descriptor.image->handle));
+                        descriptor.image = dispatch.objects->image_views.Find(choose(*view, descriptor.image->handle));
                   }
                }
                tracked->SetBindings(std::move(switched_bindings));
@@ -1896,7 +1896,7 @@ VkDescriptorSet Call::GetSet(VkDescriptorSet game)
                   std::scoped_lock sets_lock(state->sets_mutex);
                   state->copied_sets.insert(tracked.get());
                }
-               Vk::AddOwnSet(*dispatch->objects, handle, std::move(tracked));
+               Vk::AddOwnSet(*dispatch.objects, handle, std::move(tracked));
             }
          }
       }
@@ -1904,7 +1904,7 @@ VkDescriptorSet Call::GetSet(VkDescriptorSet game)
          return game;
       copy = std::static_pointer_cast<const SetCopy>(switched.copy);
    }
-   if (Vk::CommandBuffer* const recorded = Vk::FindCommandBuffer(*dispatch, command_buffer); recorded && !std::ranges::contains(recorded->kept, std::shared_ptr<const void>(copy)))
+   if (Vk::CommandBuffer* const recorded = Vk::FindCommandBuffer(dispatch, command_buffer); recorded && !std::ranges::contains(recorded->kept, std::shared_ptr<const void>(copy)))
       recorded->kept.push_back(copy);
    return copy->handle;
 }
@@ -1956,7 +1956,7 @@ void Call::Writes(const VkPushDescriptorSetInfoKHR*& info)
 
 void Call::TemplateData(VkDescriptorUpdateTemplate update_template, const void*& data)
 {
-   const Vk::UpdateTemplate* const found = state ? dispatch->objects->update_templates.Get(update_template) : nullptr;
+   const Vk::UpdateTemplate* const found = state ? dispatch.objects->update_templates.Get(update_template) : nullptr;
    if (!found || std::ranges::none_of(found->entries, [](const VkDescriptorUpdateTemplateEntry& entry) { return HasImage(entry.descriptorType) && entry.descriptorCount != 0; }))
       return;
    std::byte* const changed = arena.Copy(static_cast<const std::byte*>(data), Vk::GetTemplateSize(*found));
@@ -1986,7 +1986,7 @@ void Call::BeginPass(const VkRenderPassBeginInfo*& info)
       return;
    VkRenderPassBeginInfo* const changed = arena.Copy(info, 1);
    std::vector<VkImageView> views;
-   changed->framebuffer = GetFramebuffer(*dispatch, *state, info->framebuffer, info->renderPass, generation, &views);
+   changed->framebuffer = GetFramebuffer(dispatch, *state, info->framebuffer, info->renderPass, generation, &views);
    const auto* const next = static_cast<const VkBaseInStructure*>(info->pNext);
    if (next && next->sType == VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO)
    {
@@ -1999,13 +1999,13 @@ void Call::BeginPass(const VkRenderPassBeginInfo*& info)
       changed->pNext = imageless;
    }
    else if (Utils::Vulkan::FindInChain<VkRenderPassAttachmentBeginInfo>(info->pNext, VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO))
-      LogOnce(*dispatch->upgrades, "a pass's images are behind another extension of it, they're the ones before the settings changed");
+      LogOnce(*dispatch.upgrades, "a pass's images are behind another extension of it, they're the ones before the settings changed");
    info = changed;
    if (!recording)
       return;
    KeepGroup(views);
    // Nothing of Luma's comes between its begin and its end: what it leaves is all there is to know
-   const std::shared_ptr<const Vk::RenderPass> pass = dispatch->objects->render_passes.Find(info->renderPass);
+   const std::shared_ptr<const Vk::RenderPass> pass = dispatch.objects->render_passes.Find(info->renderPass);
    for (size_t i = 0; i < views.size(); i++)
    {
       const std::shared_ptr<View> view = FindLiveView(*state, views[i]);
@@ -2057,7 +2057,7 @@ void Call::Begin(const VkCommandBufferBeginInfo*& info)
    VkCommandBufferBeginInfo* const changed = arena.Copy(info, 1);
    VkCommandBufferInheritanceInfo* const inheritance = arena.Copy(game, 1);
    std::vector<VkImageView> views;
-   inheritance->framebuffer = GetFramebuffer(*dispatch, *state, game->framebuffer, game->renderPass, generation, &views);
+   inheritance->framebuffer = GetFramebuffer(dispatch, *state, game->framebuffer, game->renderPass, generation, &views);
    for (const VkImageView view : views)
       Use(view, VK_IMAGE_LAYOUT_UNDEFINED);
    changed->pInheritanceInfo = inheritance;

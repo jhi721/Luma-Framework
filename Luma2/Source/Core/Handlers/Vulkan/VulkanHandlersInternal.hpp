@@ -22,10 +22,16 @@ using GameEvents = Game::Vulkan::Events;
 using Hooks::Vulkan::DeviceDispatch;
 using Hooks::Vulkan::DeviceFunctions;
 
+// Null when the command buffer isn't followed
+inline Vk::CommandBuffer* FindRecorded(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
+{
+   return dispatch.objects ? Vk::FindCommandBuffer(dispatch, command_buffer) : nullptr;
+}
+
 // After an event of a command: what follows is in the pass its callback may have left
 inline void ResumePass(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
 {
-   Vk::CommandBuffer* const recorded = dispatch.objects ? Vk::FindCommandBuffer(dispatch, command_buffer) : nullptr;
+   Vk::CommandBuffer* const recorded = FindRecorded(dispatch, command_buffer);
    if (!recorded)
       return;
    Hooks::Scope::Guard scope;

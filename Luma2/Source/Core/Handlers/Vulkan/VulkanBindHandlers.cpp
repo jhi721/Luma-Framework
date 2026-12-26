@@ -47,7 +47,7 @@ const void* PushWithTemplate(const DeviceDispatch& dispatch, SamplerPatch& patch
 
 bool UsesOriginal(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point)
 {
-   const Vk::CommandBuffer* const recorded = dispatch.objects ? Vk::FindCommandBuffer(dispatch, command_buffer) : nullptr;
+   const Vk::CommandBuffer* const recorded = FindRecorded(dispatch, command_buffer);
    return recorded && recorded->state.uses_original[bind_point];
 }
 
@@ -68,7 +68,7 @@ void BindPipeline(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer
 #endif
       Vk::OnBindPipeline(dispatch, command_buffer, bind_point, pipeline, variant, rebound.luma ? rebound.luma->set : Resources::LumaCBuffers::Vulkan::Set());
    }
-   if (Vk::CommandBuffer* const recorded = original && dispatch.objects ? Vk::FindCommandBuffer(dispatch, command_buffer) : nullptr)
+   if (Vk::CommandBuffer* const recorded = original ? FindRecorded(dispatch, command_buffer) : nullptr)
       recorded->state.uses_original[bind_point] = true;
    if (rebound.lost)
       BindPipeline(dispatch, command_buffer, rebound.lost->bind_point, rebound.lost->game);
@@ -79,7 +79,7 @@ void OnBindShaders(const DeviceDispatch& dispatch, VkCommandBuffer command_buffe
    const Variants::Rebound rebound = Variants::OnBindPipeline(dispatch, command_buffer, bind_point, VK_NULL_HANDLE, variant);
    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
       Upgrades::OnBindPipeline(dispatch, command_buffer, VK_NULL_HANDLE, nullptr);
-   if (Vk::CommandBuffer* const recorded = dispatch.objects ? Vk::FindCommandBuffer(dispatch, command_buffer) : nullptr)
+   if (Vk::CommandBuffer* const recorded = FindRecorded(dispatch, command_buffer))
       Vk::SetVariant(*recorded, bind_point, variant, rebound.luma ? rebound.luma->set : Resources::LumaCBuffers::Vulkan::Set());
 }
 
@@ -117,10 +117,10 @@ void CmdBindShadersEXT(const DeviceDispatch& dispatch, VkCommandBuffer command_b
 
 void CmdBindDescriptorSets(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t first, uint32_t count, const VkDescriptorSet* sets, uint32_t offset_count, const uint32_t* offsets)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Sets(count, sets);
    RunEvent<&DeviceFunctions::CmdBindDescriptorSets>(dispatch, command_buffer, bind_point, layout, first, count, sets, offset_count, offsets);
-   SamplerPatch patch(&dispatch, dispatch.objects != nullptr);
+   SamplerPatch patch(dispatch);
    if (dispatch.objects)
    {
 #if DEVELOPMENT
@@ -136,10 +136,10 @@ void CmdBindDescriptorSets(const DeviceDispatch& dispatch, VkCommandBuffer comma
 
 void CmdPushDescriptorSet(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t set, uint32_t count, const VkWriteDescriptorSet* writes)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Writes(count, writes);
    RunEvent<&DeviceFunctions::CmdPushDescriptorSet>(dispatch, command_buffer, bind_point, layout, set, count, writes);
-   SamplerPatch patch(&dispatch, dispatch.objects != nullptr);
+   SamplerPatch patch(dispatch);
    if (dispatch.objects)
    {
 #if DEVELOPMENT
@@ -155,10 +155,10 @@ void CmdPushDescriptorSet(const DeviceDispatch& dispatch, VkCommandBuffer comman
 
 void CmdBindDescriptorSets2(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkBindDescriptorSetsInfoKHR* info)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Sets(info);
    RunEvent<&DeviceFunctions::CmdBindDescriptorSets2>(dispatch, command_buffer, info);
-   SamplerPatch patch(&dispatch, dispatch.objects != nullptr);
+   SamplerPatch patch(dispatch);
    if (dispatch.objects)
    {
       const VkBindDescriptorSetsInfoKHR* const bound = patch.GetSets(command_buffer, *info);
@@ -177,10 +177,10 @@ void CmdBindDescriptorSets2(const DeviceDispatch& dispatch, VkCommandBuffer comm
 
 void CmdPushDescriptorSet2(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkPushDescriptorSetInfoKHR* info)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.Writes(info);
    RunEvent<&DeviceFunctions::CmdPushDescriptorSet2>(dispatch, command_buffer, info);
-   SamplerPatch patch(&dispatch, dispatch.objects != nullptr);
+   SamplerPatch patch(dispatch);
    if (dispatch.objects)
    {
       const VkPushDescriptorSetInfoKHR* const patched = patch.GetPush(*info);
@@ -198,10 +198,10 @@ void CmdPushDescriptorSet2(const DeviceDispatch& dispatch, VkCommandBuffer comma
 
 void CmdPushDescriptorSetWithTemplate(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkDescriptorUpdateTemplate update_template, VkPipelineLayout layout, uint32_t set, const void* data)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.TemplateData(update_template, data);
    RunEvent<&DeviceFunctions::CmdPushDescriptorSetWithTemplate>(dispatch, command_buffer, update_template, layout, set, data);
-   SamplerPatch patch(&dispatch, dispatch.objects != nullptr);
+   SamplerPatch patch(dispatch);
    if (dispatch.objects)
       data = PushWithTemplate(dispatch, patch, command_buffer, update_template, layout, set, data);
    dispatch.functions.CmdPushDescriptorSetWithTemplate(command_buffer, update_template, layout, set, data);
@@ -210,10 +210,10 @@ void CmdPushDescriptorSetWithTemplate(const DeviceDispatch& dispatch, VkCommandB
 
 void CmdPushDescriptorSetWithTemplate2(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkPushDescriptorSetWithTemplateInfoKHR* info)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, command_buffer);
+   Live::Call live(dispatch, command_buffer);
    live.TemplateData(info);
    RunEvent<&DeviceFunctions::CmdPushDescriptorSetWithTemplate2>(dispatch, command_buffer, info);
-   SamplerPatch patch(&dispatch, dispatch.objects != nullptr);
+   SamplerPatch patch(dispatch);
    if (dispatch.objects)
    {
       VkPushDescriptorSetWithTemplateInfoKHR& push = patch.template_push;

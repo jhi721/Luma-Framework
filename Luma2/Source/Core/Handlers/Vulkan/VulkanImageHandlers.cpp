@@ -5,15 +5,14 @@
 #include "Handlers/Vulkan/VulkanHandlersInternal.hpp"
 #include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
 #include "Resources/Vulkan/VulkanUpgrades.hpp"
-#if DEVELOPMENT
 #include "Trace/Vulkan/VulkanMemoryStats.hpp"
-#endif
 
 namespace Luma {
 namespace Handlers {
 namespace Vulkan {
 namespace {
 namespace Live = Resources::Upgrade::Vulkan::Live;
+namespace Stats = Trace::Stats::Vulkan;
 namespace Upgrades = Resources::Upgrade::Vulkan;
 
 // With the usages Luma's own copies of it need
@@ -58,11 +57,7 @@ VkResult CreateImage(const DeviceDispatch& dispatch, VkDevice device, const VkIm
       used = GetFollowedInfo(dispatch, request->Get());
    }
    const auto create = [&] {
-#if DEVELOPMENT
-      return Trace::Stats::Vulkan::TimeMemoryCall(true, Trace::Stats::Vulkan::MemoryCall::CreateImage, [&] { return dispatch.functions.CreateImage(device, &used, allocator, image); });
-#else
-      return dispatch.functions.CreateImage(device, &used, allocator, image);
-#endif
+      return Stats::TimeMemoryCall(Stats::MemoryCall::CreateImage, [&] { return dispatch.functions.CreateImage(device, &used, allocator, image); });
    };
    VkResult result = create();
    if (result != VK_SUCCESS && used.usage != request->Get().usage)
@@ -118,11 +113,7 @@ void DestroyImage(const DeviceDispatch& dispatch, VkDevice device, VkImage image
       Upgrades::RemoveImage(*dispatch.upgrades, image);
    if (in_use)
       return;
-#if DEVELOPMENT
-   Trace::Stats::Vulkan::TimeMemoryCall(true, Trace::Stats::Vulkan::MemoryCall::DestroyImage, [&] { return dispatch.functions.DestroyImage(device, image, allocator); });
-#else
-   dispatch.functions.DestroyImage(device, image, allocator);
-#endif
+   Stats::TimeMemoryCall(Stats::MemoryCall::DestroyImage, [&] { dispatch.functions.DestroyImage(device, image, allocator); });
 }
 
 VkResult CreateImageView(const DeviceDispatch& dispatch, VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* allocator, VkImageView* view)

@@ -5,9 +5,9 @@
 #include "Resources/Vulkan/VulkanBufferCopies.hpp"
 #include "Resources/Vulkan/VulkanHeapTail.hpp"
 #include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
+#include "Trace/Vulkan/VulkanMemoryStats.hpp"
 #include "Tracking/Vulkan/VulkanUploads.hpp"
 #if DEVELOPMENT
-#include "Trace/Vulkan/VulkanMemoryStats.hpp"
 #include "Trace/Vulkan/VulkanTransfers.hpp"
 #endif
 
@@ -17,15 +17,26 @@ namespace Vulkan {
 namespace HeapTail = Resources::HeapTail::Vulkan;
 namespace Live = Resources::Upgrade::Vulkan::Live;
 namespace Readbacks = Resources::CBufferReadback::Vulkan;
-#if DEVELOPMENT
 namespace Stats = Trace::Stats::Vulkan;
-#endif
 
 namespace {
 // Luma writes behind the game's descriptor heaps through its mappings, which may end with them. Not for one placed in reserved addresses.
 VkDeviceSize GetSizeToMap(const DeviceDispatch& dispatch, VkDeviceSize size, VkMemoryMapFlags flags)
 {
    return dispatch.objects && flags == 0 && HeapTail::HasTails(dispatch) ? VK_WHOLE_SIZE : size;
+}
+
+// Before the driver's call, which is named `function`
+void OnUnmap(const DeviceDispatch& dispatch, VkDevice device, VkDeviceMemory memory, [[maybe_unused]] const char* function, const void* caller)
+{
+   if (!Hooks::ThirdPartyModules::IsMiddleware(caller))
+      Notify(&GameEvents::on_unmap, device, memory);
+   if (!dispatch.objects)
+      return;
+#if DEVELOPMENT
+   Trace::Vulkan::RecordUnmap(dispatch, function, memory);
+#endif
+   Vk::UnmapMemory(*dispatch.objects, memory);
 }
 } // namespace
 
@@ -55,10 +66,8 @@ void FreeMemory(const DeviceDispatch& dispatch, VkDevice device, VkDeviceMemory 
       return;
 #if DEVELOPMENT
    Stats::RecordFree(device, memory);
-   Stats::TimeMemoryCall(true, Stats::MemoryCall::FreeMemory, [&] { dispatch.functions.FreeMemory(device, memory, allocator); });
-#else
-   dispatch.functions.FreeMemory(device, memory, allocator);
 #endif
+   Stats::TimeMemoryCall(Stats::MemoryCall::FreeMemory, [&] { dispatch.functions.FreeMemory(device, memory, allocator); });
 }
 
 VkResult AllocateMemory(const DeviceDispatch& dispatch, VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* allocator, VkDeviceMemory* memory)
@@ -80,11 +89,7 @@ void DestroyBuffer(const DeviceDispatch& dispatch, VkDevice device, VkBuffer buf
       Notify(&GameEvents::on_destroy_buffer, device, buffer);
    if (dispatch.objects && buffer != VK_NULL_HANDLE)
       Vk::RemoveBuffer(*dispatch.objects, buffer);
-#if DEVELOPMENT
-   Stats::TimeMemoryCall(true, Stats::MemoryCall::DestroyBuffer, [&] { dispatch.functions.DestroyBuffer(device, buffer, allocator); });
-#else
-   dispatch.functions.DestroyBuffer(device, buffer, allocator);
-#endif
+   Stats::TimeMemoryCall(Stats::MemoryCall::DestroyBuffer, [&] { dispatch.functions.DestroyBuffer(device, buffer, allocator); });
 }
 
 VkResult CreateBuffer(const DeviceDispatch& dispatch, VkDevice device, const VkBufferCreateInfo* info, const VkAllocationCallbacks* allocator, VkBuffer* buffer)
@@ -98,11 +103,7 @@ VkResult CreateBuffer(const DeviceDispatch& dispatch, VkDevice device, const VkB
       larger.size += dispatch.objects ? HeapTail::GetSize(dispatch, used) : 0;
       bool is_larger = larger.size != used.size;
       const auto call_driver = [&](const VkBufferCreateInfo& made) {
-#if DEVELOPMENT
-         return Stats::TimeMemoryCall(true, Stats::MemoryCall::CreateBuffer, [&] { return dispatch.functions.CreateBuffer(device, &made, allocator, buffer); });
-#else
-         return dispatch.functions.CreateBuffer(device, &made, allocator, buffer);
-#endif
+         return Stats::TimeMemoryCall(Stats::MemoryCall::CreateBuffer, [&] { return dispatch.functions.CreateBuffer(device, &made, allocator, buffer); });
       };
       VkResult result = call_driver(larger);
       if (result != VK_SUCCESS && is_larger)
@@ -182,14 +183,7 @@ VkResult MapMemory(const DeviceDispatch& dispatch, VkDevice device, VkDeviceMemo
 
 void PreUnmapMemory(const DeviceDispatch& dispatch, VkDevice device, VkDeviceMemory memory, const void* caller)
 {
-   if (!Hooks::ThirdPartyModules::IsMiddleware(caller))
-      Notify(&GameEvents::on_unmap, device, memory);
-   if (!dispatch.objects)
-      return;
-#if DEVELOPMENT
-   Trace::Vulkan::RecordUnmap(dispatch, "vkUnmapMemory", memory);
-#endif
-   Vk::UnmapMemory(*dispatch.objects, memory);
+   OnUnmap(dispatch, device, memory, "vkUnmapMemory", caller);
 }
 
 VkResult MapMemory2(const DeviceDispatch& dispatch, VkDevice device, const VkMemoryMapInfoKHR* info, void** data, const void* caller)
@@ -218,15 +212,8 @@ VkResult MapMemory2(const DeviceDispatch& dispatch, VkDevice device, const VkMem
 
 void PreUnmapMemory2(const DeviceDispatch& dispatch, VkDevice device, const VkMemoryUnmapInfoKHR* info, const void* caller)
 {
-   if (!Hooks::ThirdPartyModules::IsMiddleware(caller))
-      Notify(&GameEvents::on_unmap, device, info->memory);
    // Reserved memory (VK_EXT_map_memory_placed) isn't the game's to read either
-   if (!dispatch.objects)
-      return;
-#if DEVELOPMENT
-   Trace::Vulkan::RecordUnmap(dispatch, "vkUnmapMemory2", info->memory);
-#endif
-   Vk::UnmapMemory(*dispatch.objects, info->memory);
+   OnUnmap(dispatch, device, info->memory, "vkUnmapMemory2", caller);
 }
 
 void PreFlushMappedMemoryRanges([[maybe_unused]] const DeviceDispatch& dispatch, VkDevice, [[maybe_unused]] uint32_t count, [[maybe_unused]] const VkMappedMemoryRange* ranges)

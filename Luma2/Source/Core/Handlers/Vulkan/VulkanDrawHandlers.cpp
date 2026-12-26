@@ -103,7 +103,7 @@ void RunGenerated(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer
       dispatch.functions.CmdBindPipeline(command_buffer, bind_point, *pipeline);
       if (dispatch.objects)
          Vk::OnBindPipeline(dispatch, command_buffer, bind_point, *pipeline, nullptr, {});
-      if (Vk::CommandBuffer* const recorded = dispatch.objects ? Vk::FindCommandBuffer(dispatch, command_buffer) : nullptr)
+      if (Vk::CommandBuffer* const recorded = FindRecorded(dispatch, command_buffer))
          Vk::BindSets(dispatch, *recorded, bind_point, nullptr);
    }
    else
@@ -116,7 +116,7 @@ void RunGenerated(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer
 // What the passes of a callback undid, for a command that reads it without being a draw or a dispatch
 void RestoreClobbered(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
 {
-   if (Vk::CommandBuffer* const recorded = dispatch.objects ? Vk::FindCommandBuffer(dispatch, command_buffer) : nullptr)
+   if (Vk::CommandBuffer* const recorded = FindRecorded(dispatch, command_buffer))
    {
       Hooks::Scope::Guard scope;
       Vk::RestoreClobbered(dispatch, *recorded);

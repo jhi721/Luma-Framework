@@ -56,8 +56,8 @@ std::shared_ptr<const Tracking::Vulkan::Sampler> ChooseImmutable(const DeviceDis
 class Patch
 {
 public:
-   // `active`: the game's own call, on a device whose objects are followed
-   Patch(const DeviceDispatch* dispatch, bool active);
+   // Leaves the call as it is on a device whose objects aren't followed
+   explicit Patch(const DeviceDispatch& dispatch);
 
    const Selection& GetSelection() const { return selection; }
 

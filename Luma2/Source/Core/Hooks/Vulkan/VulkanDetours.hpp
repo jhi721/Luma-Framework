@@ -26,7 +26,8 @@ Return GetLostResult()
 }
 
 // The three below are a detour's body. FUNCTION is the member of DeviceFunctions and HANDLER gets the dispatch, then the arguments, which it can
-// take by reference to change them. Luma's own calls and the libraries' only go to the driver.
+// take by reference to change them. Luma's own calls and the libraries' only go to the driver. They don't enter a scope, unlike D3D's Detours::Report: a handler
+// opens a Scope::Guard itself around what isn't the game's.
 
 // The handler calls the driver
 template <auto FUNCTION, auto HANDLER, typename Handle, typename... Arguments>

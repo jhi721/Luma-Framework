@@ -1,7 +1,6 @@
 #include "Handlers/Vulkan/VulkanDescriptorHandlers.hpp"
 
 #include <cstddef>
-#include <span>
 #include <vector>
 
 #include "Handlers/Vulkan/VulkanHandlersInternal.hpp"
@@ -67,9 +66,9 @@ void PreResetDescriptorPool(const DeviceDispatch& dispatch, VkDevice, VkDescript
 
 void UpdateDescriptorSets(const DeviceDispatch& dispatch, VkDevice device, uint32_t write_count, const VkWriteDescriptorSet* writes, uint32_t copy_count, const VkCopyDescriptorSet* copies)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, VK_NULL_HANDLE);
+   Live::Call live(dispatch, VK_NULL_HANDLE);
    live.Writes(write_count, writes);
-   SamplerPatch patch(&dispatch, dispatch.objects != nullptr);
+   SamplerPatch patch(dispatch);
    const VkWriteDescriptorSet* const patched = patch.GetWrites({writes, write_count}).data(); // Before UpdateSets: it sets the selection's `is_exact`
    if (dispatch.objects)
    {
@@ -83,9 +82,9 @@ void UpdateDescriptorSets(const DeviceDispatch& dispatch, VkDevice device, uint3
 
 void UpdateDescriptorSetWithTemplate(const DeviceDispatch& dispatch, VkDevice device, VkDescriptorSet set, VkDescriptorUpdateTemplate update_template, const void* data)
 {
-   Live::Call live(&dispatch, dispatch.objects != nullptr, VK_NULL_HANDLE);
+   Live::Call live(dispatch, VK_NULL_HANDLE);
    live.TemplateData(update_template, data);
-   SamplerPatch patch(&dispatch, dispatch.objects != nullptr);
+   SamplerPatch patch(dispatch);
    if (const Vk::UpdateTemplate* const found = dispatch.objects ? dispatch.objects->update_templates.Get(update_template) : nullptr)
    {
 #if DEVELOPMENT
@@ -102,7 +101,7 @@ void GetDescriptorEXT(const DeviceDispatch& dispatch, VkDevice device, const VkD
 {
    if (info->type != VK_DESCRIPTOR_TYPE_SAMPLER)
       Live::OnDescriptorInMemory(dispatch);
-   SamplerPatch patch(&dispatch, dispatch.objects != nullptr);
+   SamplerPatch patch(dispatch);
    dispatch.functions.GetDescriptorEXT(device, patch.GetDescriptor(*info), size, descriptor);
    if (dispatch.objects)
       Vk::AddDescriptor(*dispatch.objects, *info, {static_cast<const std::byte*>(descriptor), size});
@@ -118,7 +117,7 @@ VkResult WriteSamplerDescriptorsEXT(const DeviceDispatch& dispatch, VkDevice dev
          Notify(&GameEvents::on_create_sampler, device, sampler);
       samplers = edited.data();
    }
-   SamplerPatch patch(&dispatch, dispatch.objects != nullptr);
+   SamplerPatch patch(dispatch);
    samplers = patch.GetSamplers({samplers, count});
    const VkResult result = dispatch.functions.WriteSamplerDescriptorsEXT(device, count, samplers, descriptors);
    for (uint32_t i = 0; result == VK_SUCCESS && dispatch.objects && i < count; i++)

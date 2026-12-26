@@ -220,8 +220,8 @@ void ResolveAfterPass(const DeviceDispatch&, VkCommandBuffer) { Tell("resolve");
 void EndPass(const DeviceDispatch&, VkCommandBuffer) { Tell("upgrades"); }
 
 // Without a state it leaves the calls as they are
-Live::Call::Call(const DeviceDispatch*, bool active, VkCommandBuffer)
-    : state(active ? reinterpret_cast<DeviceState*>(tracked) : nullptr)
+Live::Call::Call(const DeviceDispatch& dispatch, VkCommandBuffer)
+    : dispatch(dispatch), state(dispatch.objects ? reinterpret_cast<DeviceState*>(tracked) : nullptr)
 {
 }
 
