@@ -22,7 +22,6 @@
 
 #include "Handlers/Vulkan/VulkanFeatureHandlers.hpp"
 #include "Handlers/Vulkan/VulkanHandlers.hpp"
-#include "Handlers/Vulkan/VulkanRequirementsHandlers.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/User32/User32DisplayHooks.hpp"
 #include "Hooks/Vulkan/VulkanDispatch.hpp"

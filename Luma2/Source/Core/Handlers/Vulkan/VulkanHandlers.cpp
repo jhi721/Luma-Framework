@@ -32,6 +32,7 @@
 #include "Effects/SuperResolution/Vulkan/VulkanSuperResolution.hpp"
 #include "Game/GameRegistry.hpp"
 #include "Handlers/Handlers.hpp"
+#include "Handlers/Vulkan/VulkanFeatureHandlers.hpp"
 #include "Hooks/HookManager.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/User32/User32DisplayHooks.hpp"
@@ -44,7 +45,9 @@
 #include "Profile/HitchRecorder.hpp"
 #endif
 #include "Resources/LumaCBuffers.hpp"
+#include "Resources/ResourceMirrors.hpp"
 #include "Resources/ResourceScaling.hpp"
+#include "Resources/SamplerMirrors.hpp"
 #include "Resources/Vulkan/VulkanBufferCopies.hpp"
 #include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
 #include "Resources/Vulkan/VulkanResourceDatabase.hpp"
@@ -135,7 +138,7 @@ std::atomic<bool> reshade_ran = false; // Between Luma's work and the last prese
 VkResult CreateInstance(const VkInstanceCreateInfo& game, const VkInstance* instance, bool is_layer, PFN_vkGetInstanceProcAddr next_gipa, PFN_vkGetInstanceProcAddr loader_gipa,
    uint32_t& api_version, const std::function<VkResult(const VkInstanceCreateInfo& info)>& create)
 {
-   const Hooks::Vulkan::InstanceRequirements requirements(game, loader_gipa);
+   const Hooks::Vulkan::InstanceRequirements requirements(game, {.scales_swapchains = Display::Swapchain::StartsScaled(), .reports_lost_device = ReportsLostDevice()}, loader_gipa);
    if (is_layer)
       Validation::Vulkan::ReportNoLayer();
    const VkInstanceCreateInfo& required = (requirements.Get() ? *requirements.Get() : game);
@@ -195,6 +198,15 @@ VkResult GetSurfaceFormats(uint32_t* count, Format* formats, const std::function
       return query(count, formats);
    return Display::Swapchain::Vulkan::GetSdrFormats(query, count, formats);
 }
+
+Hooks::Vulkan::FeatureNeeds GetDeviceNeeds(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch* instance_dispatch)
+{
+   return {.scales_swapchains = Display::Swapchain::StartsScaled(),
+      .reports_lost_device = ReportsLostDevice(),
+      .keeps_buffer_addresses = instance_dispatch && Validation::Vulkan::BufferAddresses::IsNeeded(physical_device, *instance_dispatch),
+      .draws = Game::Registry::HasVulkanDrawCallbacks() || Resources::Samplers::IsNeeded(),
+      .upgrades_images = Resources::Mirrors::IsNeeded()};
+}
 } // namespace
 
 VkResult GetPhysicalDeviceSurfaceFormatsKHR(uint32_t* count, VkSurfaceFormatKHR* formats, const std::function<VkResult(uint32_t* count, VkSurfaceFormatKHR* formats)>& query)
@@ -220,7 +232,7 @@ CreatedDevice CreateDevice(VkPhysicalDevice physical_device, const Hooks::Vulkan
    {
       if (!Effects::FG::Vulkan::Prepare(plan, physical_device, *instance_dispatch))
          continue;
-      const Hooks::Vulkan::DeviceRequirements requirements(game, physical_device, instance_dispatch, &plan.additions);
+      const Hooks::Vulkan::DeviceRequirements requirements(game, GetDeviceNeeds(physical_device, instance_dispatch), physical_device, instance_dispatch, &plan.additions);
       if (!requirements.GetRefusal().empty())
       {
          Effects::FG::Vulkan::ReportUnavailable(*plan.provider, requirements.GetRefusal());
@@ -241,7 +253,7 @@ CreatedDevice CreateDevice(VkPhysicalDevice physical_device, const Hooks::Vulkan
       created.queues = requirements.GetAddedQueues();
       return created;
    }
-   const Hooks::Vulkan::DeviceRequirements requirements(game, physical_device, instance_dispatch);
+   const Hooks::Vulkan::DeviceRequirements requirements(game, GetDeviceNeeds(physical_device, instance_dispatch), physical_device, instance_dispatch);
    if (requirements.Get())
    {
       CreatedDevice created = try_create(*requirements.Get());

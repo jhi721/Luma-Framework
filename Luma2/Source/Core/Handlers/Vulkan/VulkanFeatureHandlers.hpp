@@ -13,6 +13,8 @@ namespace Vulkan {
 // only when what the game binds is followed (Tracking::Vulkan::IsNeeded), and copies and clears then only for the trace.
 bool IsHooked(Hooks::Vulkan::Function function, std::string_view name, const Hooks::Vulkan::Functions& requested);
 bool UsesFrameGeneration();
+// The report of a lost device: what it reads, and the calls that can tell of one
+bool ReportsLostDevice();
 // All the commands are hooked then
 bool SplitsCommandBuffers();
 } // namespace Vulkan

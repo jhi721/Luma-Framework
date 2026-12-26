@@ -56,6 +56,11 @@ bool Effects::MotionVectors::Vulkan::IsConfigured()
    return moves;
 }
 
+bool Validation::WantsDred()
+{
+   return false;
+}
+
 bool Effects::FG::IsNeeded()
 {
    return false;

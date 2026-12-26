@@ -11,6 +11,7 @@
 #include "Resources/ResourceMirrors.hpp"
 #include "Tracking/Vulkan/VulkanObjects.hpp"
 #include "Tracking/Vulkan/VulkanSplits.hpp"
+#include "Validation/Validation.hpp"
 
 namespace Luma {
 namespace Handlers {
@@ -92,6 +93,11 @@ bool IsHooked(Function function, std::string_view name, const Hooks::Vulkan::Fun
 bool UsesFrameGeneration()
 {
    return Effects::FG::IsNeeded();
+}
+
+bool ReportsLostDevice()
+{
+   return Validation::WantsDred();
 }
 
 bool SplitsCommandBuffers()

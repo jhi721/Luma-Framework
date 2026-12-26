@@ -28,12 +28,7 @@ uint32_t Hooks::Vulkan::FindQueueFamily(VkQueue queue)
 namespace {
 UpscalerFeature missing_feature = UpscalerFeature::Count; // The driver's extension comes without it
 std::string warnings;
-bool mirrors_needed = false;
-bool draws = false;
-bool samplers_needed = false;
-bool starts_scaled = false;
-bool wants_dred = false;
-bool needs_buffer_addresses = false;
+Hooks::Vulkan::FeatureNeeds needs;
 bool optional_supported = true; // Swapchain scaling and the fault report
 bool has_debug_utils = true; // The instance
 bool address_supported = true;
@@ -159,7 +154,7 @@ Result Create(const void* chain, std::vector<const char*> extensions = {}, uint3
       .enabledExtensionCount = uint32_t(extensions.size()),
       .ppEnabledExtensionNames = extensions.data(),
    };
-   const Hooks::Vulkan::DeviceRequirements requirements(game, VK_NULL_HANDLE, &dispatch);
+   const Hooks::Vulkan::DeviceRequirements requirements(game, needs, VK_NULL_HANDLE, &dispatch);
    const VkDeviceCreateInfo& info = requirements.Get() ? *requirements.Get() : game;
    const Hooks::Vulkan::DeviceCreation creation = Hooks::Vulkan::GetCreation(info, VK_NULL_HANDLE, &dispatch, game);
    Result result = {.changed = requirements.Get() != nullptr,
@@ -482,7 +477,7 @@ Planned Plan(const VkDeviceCreateInfo& game, const Hooks::Vulkan::DeviceAddition
       .enumerate_device_extension_properties = EnumerateExtensions,
       .get_physical_device_win32_presentation_support = CanPresent,
    };
-   const Hooks::Vulkan::DeviceRequirements requirements(game, VK_NULL_HANDLE, &dispatch, &additions);
+   const Hooks::Vulkan::DeviceRequirements requirements(game, needs, VK_NULL_HANDLE, &dispatch, &additions);
    const VkDeviceCreateInfo& info = requirements.Get() ? *requirements.Get() : game;
    Planned planned = {.refusal = requirements.GetRefusal(),
       .added = requirements.GetAddedQueues(),
@@ -560,36 +555,6 @@ void Log::Write(Level level, std::string_view message)
       warnings.append(message).append("\n");
 }
 
-bool Resources::Mirrors::IsNeeded()
-{
-   return mirrors_needed;
-}
-
-bool Resources::Samplers::IsNeeded()
-{
-   return samplers_needed;
-}
-
-bool Display::Swapchain::StartsScaled()
-{
-   return starts_scaled;
-}
-
-bool Validation::WantsDred()
-{
-   return wants_dred;
-}
-
-bool Validation::Vulkan::BufferAddresses::IsNeeded(VkPhysicalDevice, const Hooks::Vulkan::InstanceDispatch&)
-{
-   return needs_buffer_addresses;
-}
-
-bool Game::Registry::HasVulkanDrawCallbacks()
-{
-   return draws;
-}
-
 void CheckOptional()
 {
    const auto has = [](const Result& result, const char* extension, VkStructureType type) {
@@ -608,7 +573,7 @@ void CheckOptional()
    const auto has_markers = [](const Result& result) { return std::ranges::contains(result.extensions, VK_AMD_BUFFER_MARKER_EXTENSION_NAME); };
    const auto adds_messages = [] {
       const VkInstanceCreateInfo game = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-      const Hooks::Vulkan::InstanceRequirements requirements(game, GetInstanceProc);
+      const Hooks::Vulkan::InstanceRequirements requirements(game, needs, GetInstanceProc);
       const VkInstanceCreateInfo* const info = requirements.Get();
       return info && info->enabledExtensionCount == 1 && std::strcmp(info->ppEnabledExtensionNames[0], VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0;
    };
@@ -616,12 +581,12 @@ void CheckOptional()
       VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME, VK_EXT_DEVICE_FAULT_EXTENSION_NAME, VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME, VK_AMD_BUFFER_MARKER_EXTENSION_NAME};
    Check(!Create(nullptr, {VK_KHR_SWAPCHAIN_EXTENSION_NAME}).changed, "optional: neither scaling nor the report of a lost device unless asked for");
    Check(!adds_messages(), "optional: no VK_EXT_debug_utils for the instance unless asked for");
-   starts_scaled = true;
+   needs.scales_swapchains = true;
    Check(!Create(nullptr).changed, "optional: no scaling without a swapchain");
    Result result = Create(nullptr, {VK_KHR_SWAPCHAIN_EXTENSION_NAME});
    Check(scales(result) && !reports(result), "optional: scaling with a swapchain");
-   starts_scaled = false;
-   wants_dred = true;
+   needs.scales_swapchains = false;
+   needs.reports_lost_device = true;
    result = Create(nullptr);
    Check(reports(result) && !scales(result), "optional: the fault report");
    Check(reports_addresses(result), "optional: with the objects' addresses");
@@ -629,14 +594,14 @@ void CheckOptional()
    Check(adds_messages(), "optional: with VK_EXT_debug_utils for the instance, which the addresses come through");
    driver_extensions.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
    Check(!Create(nullptr).address_on, "optional: no buffer addresses where the driver tells of buffers");
-   needs_buffer_addresses = true;
+   needs.keeps_buffer_addresses = true;
    Check(Create(nullptr).address_on, "optional: with buffer addresses where it doesn't");
-   needs_buffer_addresses = false;
+   needs.keeps_buffer_addresses = false;
    has_debug_utils = false;
    result = Create(nullptr);
    Check(reports(result) && has_markers(result) && !reports_addresses(result), "optional: no addresses from an instance without VK_EXT_debug_utils");
    has_debug_utils = true;
-   starts_scaled = true;
+   needs.scales_swapchains = true;
    optional_supported = false;
    result = Create(nullptr, {VK_KHR_SWAPCHAIN_EXTENSION_NAME});
    Check(result.chain.empty() && !reports(result) && !reports_addresses(result) && !scales(result), "optional: the driver has the extensions without their features");
@@ -644,8 +609,8 @@ void CheckOptional()
    optional_supported = true;
    driver_extensions.clear();
    Check(!Create(nullptr, {VK_KHR_SWAPCHAIN_EXTENSION_NAME}).changed, "optional: the driver has no such extensions");
-   starts_scaled = false;
-   wants_dred = false;
+   needs.scales_swapchains = false;
+   needs.reports_lost_device = false;
 }
 
 int main()
@@ -710,7 +675,7 @@ int main()
    Check(Create(nullptr).chain.empty(), "the driver has no such extension: no feature");
    driver_extensions.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
 
-   mirrors_needed = true;
+   needs.upgrades_images = true;
    features12.bufferDeviceAddress = VK_FALSE;
    VkPhysicalDeviceFeatures2 features2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
    features2.features.samplerAnisotropy = VK_TRUE;
@@ -730,18 +695,16 @@ int main()
 
    // The same way for what Luma's own passes and samplers need
    storage_supported = true;
-   mirrors_needed = false;
-   samplers_needed = true;
+   needs.upgrades_images = false;
+   needs.draws = true;
    features2.features.samplerAnisotropy = VK_FALSE;
    VkPhysicalDeviceVulkan11Features features11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &features2};
    result = Create(&features11);
    Check(result.anisotropy_reported && result.storage_on && !features2.features.samplerAnisotropy && result.chain.size() == 2, "Luma's samplers: on in a copy, behind another structure");
    Check(!result.sample_shading_reported, "what the driver hasn't isn't asked for");
-   samplers_needed = false;
-   draws = true;
    Check(Create(nullptr).anisotropy_reported && Create(&features11).anisotropy_reported, "the same for a module's draw callbacks");
    Check(Create(nullptr).creation.pixel_shader_writes, "what its pixel shaders write needs a feature too");
-   draws = false;
+   needs.draws = false;
 
    VkPhysicalDeviceDescriptorBufferFeaturesEXT buffers = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT, .descriptorBuffer = VK_TRUE};
    features11.pNext = &buffers;
