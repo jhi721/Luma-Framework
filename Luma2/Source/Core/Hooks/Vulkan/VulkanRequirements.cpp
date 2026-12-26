@@ -10,17 +10,12 @@
 #include <string_view>
 #include <utility>
 
-#include "Display/Swapchain.hpp"
-#include "Game/GameRegistry.hpp"
+#include "Handlers/Vulkan/VulkanRequirementsHandlers.hpp"
 #include "Hooks/Vulkan/VulkanDeviceStructures.hpp"
 #include "Hooks/Vulkan/VulkanUpscalerFeatures.hpp"
 #include "Log/Log.hpp"
-#include "Resources/ResourceMirrors.hpp"
-#include "Resources/SamplerMirrors.hpp"
 #include "Utils/Vulkan/VulkanChain.hpp"
 #include "Utils/Vulkan/VulkanLayers.hpp"
-#include "Validation/Validation.hpp"
-#include "Validation/Vulkan/VulkanBufferAddresses.hpp"
 
 namespace Luma {
 namespace Hooks {
@@ -235,7 +230,7 @@ InstanceRequirements::InstanceRequirements(const VkInstanceCreateInfo& game_info
    if (Contains(extensions, VK_KHR_SURFACE_EXTENSION_NAME))
    {
       add(DISPLAY_INSTANCE_EXTENSION);
-      if (Display::Swapchain::StartsScaled())
+      if (Handlers::Vulkan::ScalesSwapchains())
       {
          for (const char* extension : SCALING_INSTANCE_EXTENSIONS)
             add(extension);
@@ -251,7 +246,7 @@ InstanceRequirements::InstanceRequirements(const VkInstanceCreateInfo& game_info
       for (const char* extension : FRAME_GENERATION_INSTANCE_EXTENSIONS)
          add(extension);
    }
-   if (Validation::WantsDred())
+   if (Handlers::Vulkan::ReportsLostDevice())
       add(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 
    changed = application.apiVersion != game_version || extensions.size() != game_info.enabledExtensionCount;
@@ -279,10 +274,10 @@ DeviceRequirements::DeviceRequirements(const VkDeviceCreateInfo& game_info, VkPh
    const bool presents = Contains(extensions, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
    if (presents)
       AddExtension(DISPLAY_DEVICE_EXTENSION, available);
-   if (presents && Display::Swapchain::StartsScaled())
+   if (presents && Handlers::Vulkan::ScalesSwapchains())
       AddOptional(physical_device, *instance_dispatch, available, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT, offsetof(VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT, swapchainMaintenance1));
-   if (Validation::WantsDred())
+   if (Handlers::Vulkan::ReportsLostDevice())
    {
       AddOptional(physical_device, *instance_dispatch, available, VK_EXT_DEVICE_FAULT_EXTENSION_NAME, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT,
          offsetof(VkPhysicalDeviceFaultFeaturesEXT, deviceFault));
@@ -292,7 +287,7 @@ DeviceRequirements::DeviceRequirements(const VkDeviceCreateInfo& game_info, VkPh
       {
          AddOptional(physical_device, *instance_dispatch, available, VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME,
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT, offsetof(VkPhysicalDeviceAddressBindingReportFeaturesEXT, reportAddressBinding));
-         if (CanReadFeatures(*instance_dispatch) && Validation::Vulkan::BufferAddresses::IsNeeded(physical_device, *instance_dispatch))
+         if (CanReadFeatures(*instance_dispatch) && Handlers::Vulkan::KeepsBufferAddresses(physical_device, *instance_dispatch))
             AddUpscalerFeatures(physical_device, *instance_dispatch, available, 0, UpscalerFeatures().set(size_t(UpscalerFeature::BufferDeviceAddress)));
       }
       AddExtension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME, available);
@@ -300,14 +295,14 @@ DeviceRequirements::DeviceRequirements(const VkDeviceCreateInfo& game_info, VkPh
    if (instance_dispatch->api_version < VK_API_VERSION_1_1)
       AddExtension(LAYOUT_DEVICE_EXTENSION, available);
    std::vector<VkBool32 VkPhysicalDeviceFeatures::*> wanted;
-   const bool draws = Game::Registry::HasVulkanDrawCallbacks() || Resources::Samplers::IsNeeded();
+   const bool draws = Handlers::Vulkan::DrawsWithGame();
    if (draws)
       wanted.append_range(DRAW_FEATURES);
    const bool upscalers = requirement_options.upscalers && CanReadFeatures(*instance_dispatch);
    const bool reflex = requirement_options.low_latency && CanReadFeatures(*instance_dispatch) && presents && HasLowLatency2(available);
    const bool adds = additions && CanReadFeatures(*instance_dispatch);
    const uint8_t sdks = uint8_t((upscalers ? BUILT_SDKS : 0) | (adds ? additions->sdks : 0));
-   if (draws || sdks || Resources::Mirrors::IsNeeded())
+   if (draws || sdks || Handlers::Vulkan::UpgradesImages())
       wanted.append_range(STORAGE_FEATURES);
    if (sdks & SDK_FSR)
       wanted.append_range(FSR_FEATURES);
