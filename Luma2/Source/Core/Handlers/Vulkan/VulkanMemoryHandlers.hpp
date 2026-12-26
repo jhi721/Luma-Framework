@@ -9,8 +9,21 @@ namespace Handlers {
 namespace Vulkan {
 void PostCreateBufferView(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, const VkBufferViewCreateInfo* info, const VkAllocationCallbacks* allocator, VkBufferView* view);
 void PreDestroyBufferView(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, VkBufferView view, const VkAllocationCallbacks* allocator);
-// `caller` is the call's return address
+void FreeMemory(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* allocator);
+VkResult AllocateMemory(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* allocator, VkDeviceMemory* memory);
+void DestroyBuffer(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* allocator);
+VkResult CreateBuffer(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, const VkBufferCreateInfo* info, const VkAllocationCallbacks* allocator, VkBuffer* buffer);
+void GetDeviceBufferMemoryRequirements(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, const VkDeviceBufferMemoryRequirements* info, VkMemoryRequirements2* requirements);
+VkResult BindBufferMemory(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset);
+VkResult BindBufferMemory2(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, uint32_t count, const VkBindBufferMemoryInfo* infos);
+// `caller` of the next four is the call's return address
+VkResult MapMemory(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void** data, const void* caller);
 void PreUnmapMemory(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, VkDeviceMemory memory, const void* caller);
+VkResult MapMemory2(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, const VkMemoryMapInfoKHR* info, void** data, const void* caller);
+void PreUnmapMemory2(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, const VkMemoryUnmapInfoKHR* info, const void* caller);
+void PreFlushMappedMemoryRanges(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, uint32_t count, const VkMappedMemoryRange* ranges);
+void PreInvalidateMappedMemoryRanges(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, uint32_t count, const VkMappedMemoryRange* ranges);
+VkDeviceAddress GetBufferDeviceAddress(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, const VkBufferDeviceAddressInfo* info);
 } // namespace Vulkan
 } // namespace Handlers
 } // namespace Luma
