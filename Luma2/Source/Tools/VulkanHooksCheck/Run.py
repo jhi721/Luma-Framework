@@ -9,12 +9,11 @@ sys.path.append(os.path.join(TOOLS, "VulkanCaptureTest"))  # After this folder: 
 import Check
 import CheckArguments
 import Sides
-from Builds import CORE, LUMA2, SHADERS, Program
-from SourceTest import run_tests
+from Builds import CORE, Program
+from SourceTest import CORE_OPTIONS, run_tests
 
 CHECKS = {"Check": Check, "CheckArguments": CheckArguments, "Sides": Sides}
 RECORDED = ("Check", "Sides")
-OPTIONS = ("/O2", "/Zc:preprocessor", "/FIPch.hpp", "/I", CORE, "/I", SHADERS, "/external:W0", "/external:I", os.path.join(LUMA2, "External", "Vulkan"))
 # Both of Luma's builds on both platforms
 VARIANTS = {f"{platform} {build}": (platform, (define,)) for platform in ("x64", "x86") for build, define in Check.BUILDS.items()}
 
@@ -24,7 +23,7 @@ def in_core(*areas):
     return [os.path.join(CORE, "Hooks", "HookScope.cpp"), *(os.path.join(CORE, folder, "Vulkan", f"Vulkan{area}{folder}.cpp") for folder in ("Hooks", "Handlers") for area in areas)]
 
 
-TESTS = {name: Program(f"{name}.exe", (os.path.join(TOOLS, *source), *sources), OPTIONS) for name, source, sources in (
+TESTS = {name: Program(f"{name}.exe", (os.path.join(TOOLS, *source), *sources), CORE_OPTIONS) for name, source, sources in (
     ("HookedTest", ("VulkanHooksCheck", "HookedTest.cpp"), ()),
     ("VulkanPassTest", ("VulkanHooksCheck", "VulkanPassTest.cpp"), in_core("Pass")),
     ("ShaderImageTest", ("VulkanHooksCheck", "ShaderImageTest.cpp"), in_core("Shader", "Image")),
