@@ -150,19 +150,8 @@ class Code:
                 shared |= find_aliases(tokens)
         for file, tokens in self.files.items():
             self.aliases[file] = shared | find_aliases(tokens)
-            for name, body in find_functions(self.drop_unset_events(tokens)):
+            for name, body in find_functions(tokens):
                 self.functions.setdefault(name, []).append((file, body))
-
-    def drop_unset_events(self, tokens):
-        """LUMA_EVENT also made the code of an event for the functions that have none, which never runs"""
-        kept, i, start = [], 0, ["if", "(", "context", ".", "from_game", "&&", "CommandEvent", "<", "&", "DeviceFunctions", "::"]
-        while i < len(tokens):
-            if tokens[i] == "if" and tokens[i:i + len(start)] == start and tokens[i + len(start)] not in self.events:
-                i = find_end(tokens, find_end(tokens, i + 1))
-                continue
-            kept.append(tokens[i])
-            i += 1
-        return kept
 
     def follow(self, name):
         """What the function gets to, each once in the text's order, and how often it looks a command buffer up"""
@@ -190,9 +179,6 @@ class Code:
                 self.follow_member(name[0], tokens, end, found)
                 continue
             if before in (".*", "->*"):
-                continue
-            # The overloads of these that do nothing: for a device's functions, and for the other copies
-            if name == ("ResumePass",) and tokens[end + 3:end + 4] == ["device"] or name == ("FollowBufferWrite",) and "ImageToBuffer" not in path[0]:
                 continue
             if name[-1] in ("CommandEvent", "RunEvent", "HasEvents") and after == "<":
                 function = tokens[tokens.index(">", end) - 1]
@@ -251,7 +237,7 @@ class Code:
             found.append(f"event {name}")
         elif name in LUMA_OBJECTS:
             found.append(f"objects {name}")
-        elif owner in ("functions", "driver", "others"):
+        elif owner in ("functions", "driver"):
             found.append(f"driver {name}")
         elif tokens[end] == "(" or tokens[end:end + 2] == ["<", "&"]:
             if name[0].isupper():

@@ -18,14 +18,14 @@ NO_CALLS = {"RunEvent", "CommandEvent"}  # They only name the function, for its 
 TIMER = ("Trace::Stats::Vulkan::TimeMemoryCall", "Trace::Stats::Vulkan::MemoryCall::")  # Around the driver's call
 IN_LAMBDA = {"Trace::Vulkan::HandleCall", "Game::DrawEvents::Vulkan::Run"}  # A draw's driver call is written ahead of all that runs it
 # The calls that aren't the game's go to the driver ahead of everything
-OTHERS_CALLS = (["if", "(", "!", "context", ".", "from_game", ")", "return"], ["if", "(", "Scope", "::", "IsActive", "(", ")", ")", "return"])
+OTHERS_CALLS = ["if", "(", "Scope", "::", "IsActive", "(", ")", ")", "return"]
 
 
 def place_driver(tokens):
     """The driver's call where a template makes it: its function is named ahead of what the template does"""
     placed, i = [], 0
     while i < len(tokens):
-        if any(tokens[i:i + len(start)] == start for start in OTHERS_CALLS):
+        if tokens[i:i + len(OTHERS_CALLS)] == OTHERS_CALLS:
             i = tokens.index(";", i) + 1
             continue
         if tokens[i:i + 2] == ["functions", "."] and tokens[i - 1] not in (".", "->"):
