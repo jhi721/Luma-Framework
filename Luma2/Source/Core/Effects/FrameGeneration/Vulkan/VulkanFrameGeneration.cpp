@@ -13,6 +13,7 @@
 
 #include "Compatibility/CompatibilityModule.hpp"
 #include "DeviceData/DeviceData.hpp"
+#include "Display/Swapchain.hpp"
 #include "Effects/FrameGeneration/Vulkan/VulkanFrameGenerationProviders.hpp"
 #include "Effects/LowLatency/LowLatencyModule.hpp"
 #include "Hooks/HookScope.hpp"
@@ -138,6 +139,12 @@ bool HangsWithDxvk([[maybe_unused]] Type type)
 #endif
 }
 
+// Or loses HDR there, as it presents through the driver's swapchain. Told of DXVK too, the provider can't run.
+bool NeedsUntold(Type type, bool presents)
+{
+   return HangsWithDxvk(type) || (presents && type == Type::FsrFg);
+}
+
 std::unique_ptr<Provider> CreateProvider(Type type)
 {
 #if defined(LUMA_USE_FG_BRIDGE) && LUMA_USE_FG_BRIDGE
@@ -152,6 +159,31 @@ std::unique_ptr<Provider> CreateProvider(Type type)
    }
    return nullptr;
 #endif
+}
+
+std::string_view GetName(const Provider& provider)
+{
+   return provider.Generates() ? GetTypeName(provider.GetType()) : "Luma's DXGI output";
+}
+
+uint32_t GetVendorId(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance)
+{
+   VkPhysicalDeviceProperties properties = {};
+   if (instance.get_physical_device_properties)
+      instance.get_physical_device_properties(physical_device, &properties);
+   return properties.vendorID;
+}
+
+bool LosesHdr(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance)
+{
+   return instance.is_dxvk && !instance.is_dxvk_untold && GetVendorId(physical_device, instance) == VENDOR_NVIDIA;
+}
+
+// Whether Luma presents through a swapchain of its own on the device
+bool NeedsDxgiOutput(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance)
+{
+   return !Hooks::Vulkan::IsLayer() && Display::Swapchain::ManagesOutput(Display::Swapchain::GetMode()) && LosesHdr(physical_device, instance) &&
+      CreateDxgiOutput()->FindStartObstacle(VENDOR_NVIDIA).empty();
 }
 
 // ---- Present ----
@@ -430,6 +462,8 @@ VkResult PresentOne(const DeviceDispatch& dispatch, DeviceState& state, VkQueue 
    }
    if (owner == Owner::Driver)
       return PresentToDriver(dispatch, state, queue, present);
+   if (!state.provider->Generates())
+      return state.provider->Present(queue, present);
    ReleaseHeld(dispatch, state, false);
    BeginPresent(state);
    const VkResult result = state.provider->Present(queue, present);
@@ -631,17 +665,18 @@ DevicePlan::DevicePlan(DevicePlan&&) noexcept = default;
 DevicePlan& DevicePlan::operator=(DevicePlan&&) noexcept = default;
 DevicePlan::~DevicePlan() = default;
 
-std::optional<AdaptedApplication> AdaptApplication(const VkApplicationInfo& application, bool generates, bool presents)
+std::optional<AdaptedApplication> AdaptApplication(const VkApplicationInfo& application, bool has_providers, bool presents)
 {
    if (!application.pEngineName || std::string_view(application.pEngineName) != "DXVK")
       return std::nullopt;
-   const std::vector<Type> candidates = generates && IsSelected() ? GetCandidates(GetProvider(), VENDOR_NVIDIA) : std::vector<Type>();
-   const auto would_hang = [](Type type) {
-      const std::unique_ptr<Provider> provider = HangsWithDxvk(type) ? CreateProvider(type) : nullptr;
+   const std::vector<Type> candidates = has_providers && IsSelected() ? GetCandidates(GetProvider(), VENDOR_NVIDIA) : std::vector<Type>();
+   const auto can_start = [](Type type) {
+      const std::unique_ptr<Provider> provider = CreateProvider(type);
       return provider && provider->FindStartObstacle(VENDOR_NVIDIA).empty();
    };
-   const bool hangs = std::ranges::any_of(candidates, would_hang);
-   if (!hangs && !presents)
+   const bool hangs = std::ranges::any_of(candidates, [&](Type type) { return HangsWithDxvk(type) && can_start(type); });
+   const bool loses_hdr = presents && (!has_providers || !CreateDxgiOutput()->FindStartObstacle(VENDOR_NVIDIA).empty() || std::ranges::any_of(candidates, [&](Type type) { return NeedsUntold(type, true) && can_start(type); }));
+   if (!hangs && !loses_hdr)
       return std::nullopt;
    const bool asks_for_nvidia = hangs && GetProvider() == FG::Provider::DlssG;
    const std::optional<VkApplicationInfo> info = AdaptDxvk(application, asks_for_nvidia);
@@ -656,13 +691,16 @@ void RestoreEnvironment()
 std::vector<std::string_view> GetHiddenExtensions(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance)
 {
    std::vector<std::string_view> extensions;
-   if (!IsSelected() || Hooks::Vulkan::IsLayer() || !instance.get_physical_device_properties)
+   if (Hooks::Vulkan::IsLayer() || !instance.get_physical_device_properties)
       return extensions;
-   VkPhysicalDeviceProperties properties = {};
-   instance.get_physical_device_properties(physical_device, &properties);
-   for (const Type type : GetCandidates(GetProvider(), properties.vendorID))
+   if (NeedsDxgiOutput(physical_device, instance))
+      extensions.append_range(CreateDxgiOutput()->GetRefusedExtensions());
+   if (!IsSelected())
+      return extensions;
+   const uint32_t vendor_id = GetVendorId(physical_device, instance);
+   for (const Type type : GetCandidates(GetProvider(), vendor_id))
    {
-      if (const std::unique_ptr<Provider> provider = CreateProvider(type); provider && provider->FindStartObstacle(properties.vendorID).empty())
+      if (const std::unique_ptr<Provider> provider = CreateProvider(type); provider && provider->FindStartObstacle(vendor_id).empty())
          extensions.append_range(provider->GetRefusedExtensions());
    }
    return extensions;
@@ -672,51 +710,45 @@ std::vector<DevicePlan> PlanDevice(VkPhysicalDevice physical_device, const Hooks
 {
    std::vector<DevicePlan> plans;
    const std::span<const char* const> extensions = {game.ppEnabledExtensionNames, game.enabledExtensionCount};
-   if (!IsSelected() || !instance || !instance->get_physical_device_properties ||
+   if (!instance || !instance->get_physical_device_properties ||
       std::ranges::none_of(extensions, [](std::string_view name) { return name == VK_KHR_SWAPCHAIN_EXTENSION_NAME; }))
       return plans;
-   if (Hooks::Vulkan::IsLayer())
-   {
-      SetUnavailable("It isn't available with Luma as a Vulkan layer");
-      return plans;
-   }
-   Hooks::Vulkan::WatchProviderCalls();
-   VkPhysicalDeviceProperties properties = {};
-   instance->get_physical_device_properties(physical_device, &properties);
-   for (const Type type : GetCandidates(GetProvider(), properties.vendorID))
-   {
-      DevicePlan plan;
-      plan.provider = CreateProvider(type);
-      if (!plan.provider)
-         continue;
-      if (const std::string obstacle = plan.provider->FindStartObstacle(properties.vendorID); !obstacle.empty())
-      {
-         ReportUnavailable(*plan.provider, obstacle);
-         continue;
-      }
-      if (const auto refused = std::ranges::find_first_of(extensions, plan.provider->GetRefusedExtensions(), std::ranges::equal_to{}, [](const char* name) { return std::string_view(name); });
+   const uint32_t vendor_id = GetVendorId(physical_device, *instance);
+   const auto add = [&](std::unique_ptr<Provider> provider) {
+      if (!provider)
+         return;
+      if (const std::string obstacle = provider->FindStartObstacle(vendor_id); !obstacle.empty())
+         return ReportUnavailable(*provider, obstacle);
+      if (const auto refused = std::ranges::find_first_of(extensions, provider->GetRefusedExtensions(), std::ranges::equal_to{}, [](const char* name) { return std::string_view(name); });
          refused != extensions.end())
-      {
-         ReportUnavailable(*plan.provider, std::format("the game uses {}", *refused));
-         continue;
-      }
-      plans.push_back(std::move(plan));
+         return ReportUnavailable(*provider, std::format("the game uses {}", *refused));
+      plans.emplace_back().provider = std::move(provider);
+   };
+   if (IsSelected() && Hooks::Vulkan::IsLayer())
+      SetUnavailable("It isn't available with Luma as a Vulkan layer");
+   else if (IsSelected())
+   {
+      Hooks::Vulkan::WatchProviderCalls();
+      for (const Type type : GetCandidates(GetProvider(), vendor_id))
+         add(CreateProvider(type));
    }
+   if (NeedsDxgiOutput(physical_device, *instance))
+      add(CreateDxgiOutput());
    return plans;
 }
 
 bool Prepare(DevicePlan& plan, VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance)
 {
    std::expected<Hooks::Vulkan::DeviceAdditions, std::string> additions = plan.provider->Prepare(physical_device, instance);
-   Compatibility::WatchVulkanNgx();
+   if (plan.provider->Generates())
+      Compatibility::WatchVulkanNgx();
    if (!additions)
    {
       ReportUnavailable(*plan.provider, additions.error());
       return false;
    }
-   VkPhysicalDeviceProperties properties = {};
-   instance.get_physical_device_properties(physical_device, &properties);
-   if (properties.vendorID == VENDOR_NVIDIA && instance.is_dxvk && !instance.is_dxvk_untold && HangsWithDxvk(plan.provider->GetType()))
+   if (plan.provider->Generates() && LosesHdr(physical_device, instance) &&
+      NeedsUntold(plan.provider->GetType(), Display::Swapchain::ManagesOutput(Display::Swapchain::GetMode())))
    {
       ReportUnavailable(*plan.provider, PICKED_LATER);
       return false;
@@ -732,7 +764,11 @@ std::string FindObstacle(Provider& provider, VkPhysicalDevice physical_device, c
 
 void ReportUnavailable(const Provider& provider, std::string_view reason)
 {
-   SetUnavailable(std::format("{} isn't available, {}", GetTypeName(provider.GetType()), reason));
+   std::string text = std::format("{} isn't available, {}", GetName(provider), reason);
+   if (provider.Generates())
+      SetUnavailable(std::move(text));
+   else
+      Log::Warning("Swapchain: {}", text); // Not why nothing is generated
 }
 
 void OnCreateDevice(VkDevice device, DevicePlan plan, std::span<const Hooks::Vulkan::AddedQueues> queues)
@@ -743,7 +779,8 @@ void OnCreateDevice(VkDevice device, DevicePlan plan, std::span<const Hooks::Vul
    if (!dispatch->graphics_queue_use)
       dispatch->graphics_queue_use = std::make_shared<Hooks::Vulkan::GraphicsQueueUse>(); // Before the game has its queues
    plan.provider->OnCreateDevice(*dispatch, queues);
-   Log::Info("FG: the device was made for {}", GetTypeName(plan.provider->GetType()));
+   Log::Info("FG: the device was made for {}", GetName(*plan.provider));
+   const bool generates = plan.provider->Generates();
    auto state = std::make_shared<DeviceState>();
    state->provider = std::move(plan.provider);
    state->driver = {
@@ -761,7 +798,8 @@ void OnCreateDevice(VkDevice device, DevicePlan plan, std::span<const Hooks::Vul
    if (dispatch->functions.SetHdrMetadataEXT)
       dispatch->functions.SetHdrMetadataEXT = &SetHdrMetadata;
    dispatch->frame_generation = std::move(state);
-   ClearUnavailable();
+   if (generates)
+      ClearUnavailable();
 }
 
 void OnDestroyDevice(const DeviceDispatch& dispatch)
@@ -787,7 +825,7 @@ void OnDestroyDevice(const DeviceDispatch& dispatch)
 
 VkSwapchainKHR CreateSwapchain(const DeviceDispatch& dispatch, const VkSwapchainCreateInfoKHR& info, HWND window)
 {
-   if (!dispatch.frame_generation || Compatibility::HasNativeFg())
+   if (!dispatch.frame_generation || (GetState(dispatch).provider->Generates() && Compatibility::HasNativeFg()))
       return VK_NULL_HANDLE;
    // With the setting off too, for when it's turned on again: only the game can replace a swapchain, and not every SDK can take the driver's place
    DeviceState& state = GetState(dispatch);
@@ -800,7 +838,7 @@ VkSwapchainKHR CreateSwapchain(const DeviceDispatch& dispatch, const VkSwapchain
    std::expected<VkSwapchainKHR, std::string> swapchain;
    if (state.is_queue_refused)
       swapchain = std::unexpected("the game presents from a queue without graphics");
-   else if (info.imageFormat == VK_FORMAT_R16G16B16A16_SFLOAT)
+   else if (info.imageFormat == VK_FORMAT_R16G16B16A16_SFLOAT && !state.provider->GetCapabilities().supports_scrgb)
       swapchain = std::unexpected("it can't present scRGB");
    else
       swapchain = state.provider->CreateSwapchain(info, window);
@@ -819,10 +857,21 @@ VkSwapchainKHR CreateSwapchain(const DeviceDispatch& dispatch, const VkSwapchain
    state.refresh_rate_age = 0;
    state.gave_up = false;
    lock.unlock();
+   if (!state.provider->Generates())
+   {
+      Log::Info("Swapchain: Luma presents {}x{} through DXGI, NVIDIA's driver breaks HDR in the swapchains of DXVK", info.imageExtent.width, info.imageExtent.height);
+      return *swapchain;
+   }
    ClearUnavailable();
    const Capabilities& capabilities = state.provider->GetCapabilities();
    Log::Info("FG: {} started ({}, up to {}x)", GetTypeName(state.provider->GetType()), capabilities.version, capabilities.max_generated_frames + 1);
    return *swapchain;
+}
+
+bool LosesHdr(const DeviceDispatch& dispatch)
+{
+   const std::shared_ptr<Hooks::Vulkan::InstanceDispatch> instance = Hooks::Vulkan::FindInstance(dispatch.physical_device);
+   return instance && LosesHdr(dispatch.physical_device, *instance);
 }
 
 bool OwnsSwapchain(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain)
@@ -844,7 +893,7 @@ void Suspend(const DeviceDispatch& dispatch)
    if (state->provider->TurnOff())
       SetUnknownRead(*state);
    else
-      Log::Warning("FG: {} couldn't be turned off", GetTypeName(state->provider->GetType()));
+      Log::Warning("FG: {} couldn't be turned off", GetName(*state->provider));
    // Not vkDeviceWaitIdle: the game's other threads can be using its queues. A swapchain that is replaced comes here twice.
    const VkResult result = WaitForHeld(dispatch, *state, state->is_held_late ? 0 : 2'000'000'000);
    state->is_held_late = result == VK_TIMEOUT;
@@ -897,8 +946,13 @@ bool EndsFrame(const DeviceDispatch& dispatch, std::span<const VkSwapchainKHR> s
 void UpdateAtPresent(const DeviceDispatch& dispatch, std::span<const VkSwapchainKHR> swapchains)
 {
    DeviceState* const running = FindRunning(dispatch);
-   if (!running)
+   if (!running || !running->provider->Generates())
    {
+      if (running)
+      {
+         std::scoped_lock lock(running->mutex);
+         running->other_presents = std::ranges::contains(swapchains, running->swapchain) ? 0 : running->other_presents + 1;
+      }
       RuntimeInfo info = GetBaseRuntimeInfo();
       std::unique_lock lock(unavailable_mutex);
       info.unavailable_reason = unavailable_reason;
@@ -963,7 +1017,7 @@ bool OwnsLatency(const DeviceDispatch& dispatch)
 bool PresentsInD3D12(const DeviceDispatch& dispatch)
 {
    const DeviceState* const state = FindRunning(dispatch);
-   return state && state->provider->GetType() == Type::XeSSFG;
+   return state && (state->provider->GetType() == Type::XeSSFG || !state->provider->Generates());
 }
 } // namespace Vulkan
 } // namespace FG

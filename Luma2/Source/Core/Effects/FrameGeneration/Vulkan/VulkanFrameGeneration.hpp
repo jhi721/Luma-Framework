@@ -39,17 +39,16 @@ struct AdaptedApplication
 };
 
 // In vkCreateInstance, before the driver's: what it's told of the game instead. Nothing when it can be told the truth.
-// `generates`: frame generation can run. `presents`: Luma picks the output. NVIDIA's driver ignores the color space where it knows of DXVK: HDR10 is black
-// in a window, and any HDR is shown as SDR.
-std::optional<AdaptedApplication> AdaptApplication(const VkApplicationInfo& application, bool generates, bool presents);
+// `has_providers`: frame generation or Luma's own swapchain can run. `presents`: Luma picks the output. See LosesHdr.
+std::optional<AdaptedApplication> AdaptApplication(const VkApplicationInfo& application, bool has_providers, bool presents);
 // In vkCreateDevice, after the plans, for which Streamline asks DXVK for the GPUs: takes back what AdaptApplication set, so that the game's child
 // processes don't inherit it. DXVK reads it for its first factory (3.x), or for each (2.x: a later one of the game's names an AMD GPU again).
 void RestoreEnvironment();
 // What DXVK must not find on the device: the extensions refused by the providers that can start on it. DXVK uses all it finds, and does without any of them:
 // it then waits for the GPU where it would wait for the display. Empty when frame generation is off.
 std::vector<std::string_view> GetHiddenExtensions(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance);
-// In vkCreateDevice, before the driver's: the providers that may run on the device, best first. Empty when frame generation is off, or with the
-// reasons logged. None of their SDKs is loaded yet.
+// In vkCreateDevice, before the driver's: the providers that may run on the device, best first. Those of frame generation only when it's on, or the reasons are
+// logged, and none of their SDKs is loaded yet. The last is Luma's own swapchain, where the driver loses HDR.
 std::vector<DevicePlan> PlanDevice(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch* instance, const VkDeviceCreateInfo& game);
 // Of a plan whose turn has come, as the next ones may not be needed: loads its provider's SDK and finds the additions. False, with the reason logged,
 // when it can't run.
@@ -65,7 +64,10 @@ void OnDestroyDevice(const Hooks::Vulkan::DeviceDispatch& dispatch);
 
 // ---- Swapchain ----
 
-// The provider's, from Luma's request for the real one. Null, with a log, when it can't: the driver's is created then.
+// Whether the driver shows HDR as SDR, or black, in its swapchains: NVIDIA's ignores the color space where it knows of DXVK. Luma then presents through a
+// swapchain of its own, or in SDR.
+bool LosesHdr(const Hooks::Vulkan::DeviceDispatch& dispatch);
+// The provider's, from Luma's request for the real one. Null, with a log, when it can't: the driver's is created then, see FallBackToSdr.
 VkSwapchainKHR CreateSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, const VkSwapchainCreateInfoKHR& info, HWND window);
 bool OwnsSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainKHR swapchain);
 // The layout in which the swapchain's images are presented

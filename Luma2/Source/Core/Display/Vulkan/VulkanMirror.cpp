@@ -443,6 +443,19 @@ void MakeRequest(const DeviceDispatch& dispatch, const VkSwapchainCreateInfoKHR&
       AddLatencyMode(request);
 }
 
+void FallBackToSdr(const DeviceDispatch& dispatch, const VkSwapchainCreateInfoKHR& game, Request& request, VkSwapchainCreateInfoKHR& used)
+{
+   if (!request.managed || request.output == OutputMode::Sdr || !Effects::FG::Vulkan::LosesHdr(dispatch))
+      return;
+   const std::optional<Output> output = FindOutput(dispatch, game.surface, OutputMode::Sdr, game.imageFormat);
+   if (!output)
+      return;
+   Log::Warning("Swapchain: presents SDR, NVIDIA's driver breaks HDR in the swapchains of DXVK");
+   request.output = output->mode;
+   used.imageFormat = request.info.imageFormat = output->format.format;
+   used.imageColorSpace = request.info.imageColorSpace = output->format.colorSpace;
+}
+
 bool HasLatencyMode(const DeviceDispatch& dispatch, const VkSwapchainCreateInfoKHR& info)
 {
    const VkSwapchainLatencyCreateInfoNV* const mode = FindLatencyMode(info);

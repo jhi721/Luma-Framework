@@ -98,7 +98,7 @@ if X86:  # There is no other
 # One app generates at a time, with the focus: they start beside the others, and take turns with it by themselves (FrameGenerationTest.cpp)
 others, others_lock, others_ended = 0, threading.Lock(), threading.Event()  # NVIDIA's other checks
 SDKS = {"dlssg": ("Streamline", "DLSS"), "fsrfg": ("FidelityFXFG", "DLSS"), "xessfg": ("XeSS", "DLSS"), "fgmeasure": ("Streamline", "FidelityFXFG", "XeSS", "DLSS"), "dxvkxessfg": ("XeSS", "DLSS"), "dxvkdlssg": ("Streamline", "DLSS"), **dict.fromkeys(("dxvkfsrfg", "dxvkvsync30", "dxvkvsync5"), ("FidelityFXFG", "DLSS")),
-        "dxvkvsync30fsr": ("FidelityFXFG", "FidelityFXSR"), "dxvkvsync30taa": ("FidelityFXFG",), "dxvkoffvsync30": ("FidelityFXFG", "DLSS"),  # What the cards without DLSS upscale with
+        "dxvkvsync30fsr": ("FidelityFXFG", "FidelityFXSR"), "dxvkvsync30taa": ("FidelityFXFG",), "dxvkoffvsync30": ("FidelityFXFG", "DLSS"), "dxvkoutput": ("DLSS",),  # What the cards without DLSS upscale with
         "bridgedlssg": ("Streamline", "FidelityFXFG", "DLSS"), "bridgefsrfg": ("FidelityFXFG", "DLSS")}
 if X86:
     SDKS["dxvkdlssg"] = SDKS["bridgedlssg"]
@@ -115,7 +115,7 @@ DXVK_RUNS = [f"{gpu}-{mode}" for gpu in ("nvidia", "amd") for mode in D3D9 if D3
 # With frame generation: one after another, on both cards, after all of NVIDIA's others, as each needs the focus to itself. One lost the GPU (nvlddmkm 153) while DXVK made its swapchains
 # again: it didn't come back in five full runs since VkQueue calls are serialized (VulkanQueues.hpp), its cause stays unproven.
 # In 32 bit the helper generates. The run "sets" is without its files.
-DXVK_FG_RUNS = ["nvidia-dxvkdlssg", "nvidia-dxvkfsrfg", "amd-dxvkfsrfg"] if X86 else ["nvidia-dxvkdlssg"] + [f"{gpu}-{mode}" for gpu in ("nvidia", "amd") for mode in ("dxvkfsrfg", "dxvkxessfg", "dxvkoffvsync30", "dxvkvsync30", "dxvkvsync30fsr", "dxvkvsync30taa", "dxvkvsync5")]
+DXVK_FG_RUNS = ["nvidia-dxvkoutput", "nvidia-dxvkdlssg", "nvidia-dxvkfsrfg", "amd-dxvkfsrfg"] if X86 else ["nvidia-dxvkoutput", "nvidia-dxvkdlssg"] + [f"{gpu}-{mode}" for gpu in ("nvidia", "amd") for mode in ("dxvkfsrfg", "dxvkxessfg", "dxvkoffvsync30", "dxvkvsync30", "dxvkvsync30fsr", "dxvkvsync30taa", "dxvkvsync5")]
 DXVK_RUNS += DXVK_FG_RUNS
 undone, undone_lock = set(), threading.Lock()  # What they wait for
 

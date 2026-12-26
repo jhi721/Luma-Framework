@@ -74,7 +74,11 @@ class Provider
 public:
    virtual ~Provider() = default;
 
-   virtual Type GetType() const = 0;
+   virtual Type GetType() const = 0; // Count when it doesn't generate
+
+   // False for the one that only presents: frame generation isn't available then, and it gets no inputs
+   virtual bool Generates() const { return true; }
+
    virtual std::optional<LowLatencyType> GetLowLatency() const = 0;
    virtual const Capabilities& GetCapabilities() const = 0;
    // Why it can't start here, whatever the device has: what is known without loading its SDK. Empty when nothing is.
@@ -119,8 +123,8 @@ public:
    virtual bool TurnOff() = 0;
 };
 
-// What NVIDIA's driver is told of a DXVK instance that Luma presents HDR from, or DLSS-G or the 64 bit helper may run on, before it's made. Nothing without such a GPU. In any app whose
-// engine is named "DXVK", the driver (610.88) at times doesn't return from a present of Streamline's pacer or of the bridge's presenter, though all it
+// What NVIDIA's driver is told of a DXVK instance that DLSS-G or the 64 bit helper may run on, or that Luma presents HDR from through the driver's swapchain, before
+// it's made. Nothing without such a GPU. In any app whose engine is named "DXVK", the driver (610.88) at times doesn't return from a present of Streamline's pacer or of the bridge's presenter, though all it
 // waits for is there. `wants_nvidia`: DXVK is also told not to pass the GPU off as AMD's, after which games can use NVIDIA's own functions too.
 std::optional<VkApplicationInfo> AdaptDxvk(const VkApplicationInfo& application, bool wants_nvidia);
 void RestoreDxvk();
@@ -140,6 +144,8 @@ std::unique_ptr<Provider> CreateFsrFg();
 std::unique_ptr<Provider> CreateXeSSFG();
 // In a 32 bit game: either of them, in the 64 bit helper
 std::unique_ptr<Provider> CreateBridge(Type type);
+// Luma's own swapchain, where the driver's can't show what Luma presents (LosesHdr)
+std::unique_ptr<Provider> CreateDxgiOutput();
 } // namespace Vulkan
 } // namespace FG
 } // namespace Effects

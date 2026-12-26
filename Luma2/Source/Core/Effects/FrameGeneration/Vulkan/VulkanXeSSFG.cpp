@@ -19,8 +19,8 @@
 
 #include "Display/D3D12/D3D12Fence.hpp"
 #include "Effects/FrameGeneration/D3D12/D3D12FrameGenerationProviders.hpp"
+#include "Effects/FrameGeneration/Vulkan/VulkanD3D12Output.hpp"
 #include "Effects/FrameGeneration/Vulkan/VulkanSharedImages.hpp"
-#include "Hooks/HookManager.hpp"
 #include "Hooks/Vulkan/VulkanQueues.hpp"
 #include "Log/Log.hpp"
 #include "Resources/Vulkan/VulkanImports.hpp"
@@ -76,13 +76,6 @@ struct Slot
    uint64_t presented = 0; // `Frames::presented`'s value once D3D12 is done with it
 };
 
-// One that both devices know
-struct SharedFence
-{
-   ComPtr<ID3D12Fence> fence;
-   Imports::Semaphore semaphore;
-};
-
 // What Vulkan's work on a swapchain's frames uses
 struct Frames
 {
@@ -95,32 +88,6 @@ struct Frames
 
 // The process has one XeSS-FG swapchain at a time. Only compared.
 std::atomic<VkDevice> active_device = VK_NULL_HANDLE;
-
-// By its full path: with DXVK's dxgi.dll in the process its name gives that one, LOAD_LIBRARY_SEARCH_SYSTEM32 too. XeSS-FG's and XeLL's own imports are
-// DXVK's then, but the swapchain comes from this factory.
-HRESULT CreateSystemFactory(ComPtr<IDXGIFactory5>& factory)
-{
-   const HMODULE module = LoadLibraryW(System::Modules::GetSystemPath(L"dxgi.dll").c_str());
-   const auto create = module ? reinterpret_cast<decltype(&CreateDXGIFactory1)>(GetProcAddress(module, "CreateDXGIFactory1")) : nullptr;
-   return create ? create(IID_PPV_ARGS(&factory)) : E_NOINTERFACE;
-}
-
-D3D12_RESOURCE_BARRIER MakeBarrier(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
-{
-   return {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, .Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after}};
-}
-
-VkExtent2D GetClientSize(HWND window)
-{
-   RECT rect = {};
-   GetClientRect(window, &rect);
-   return {uint32_t(rect.right), uint32_t(rect.bottom)};
-}
-
-bool AreEqual(VkExtent2D left, VkExtent2D right)
-{
-   return left.width == right.width && left.height == right.height;
-}
 
 class XeSSFGProvider final : public Provider
 {
@@ -229,18 +196,8 @@ public:
       if (free_images.empty())
          return timeout == 0 ? VK_NOT_READY : VK_TIMEOUT; // Only a present frees one, and the game can't make one meanwhile
       const uint32_t image = free_images.front();
-      const VkTimelineSemaphoreSubmitInfo timeline = {
-         .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &frames.copied[image]};
-      constexpr VkPipelineStageFlags STAGE = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-      const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-         .pNext = &timeline,
-         .waitSemaphoreCount = 1,
-         .pWaitSemaphores = &frames.rendered.semaphore.handle,
-         .pWaitDstStageMask = &STAGE,
-         .signalSemaphoreCount = semaphore ? 1u : 0u,
-         .pSignalSemaphores = &semaphore};
       const std::scoped_lock lock(acquire_mutex);
-      const VkResult result = dispatch->functions.QueueSubmit(acquire_queue, 1, &submit, fence);
+      const VkResult result = SubmitAcquire(*dispatch, acquire_queue, frames.rendered.semaphore.handle, frames.copied[image], semaphore, fence);
       if (result == VK_SUCCESS)
       {
          *index = image;
@@ -288,18 +245,7 @@ public:
       ComPtr<IDXGISwapChain4> swapchain_4;
       if (!is_hdr || FAILED(swapchain.As(&swapchain_4)))
          return;
-      const auto get_chromaticity = [](float value) { return UINT16(std::clamp(value, 0.f, 1.f) * 50000.f + 0.5f); };
-      const auto get_nits = [](float value, float scale, float max) { return std::clamp(value, 0.f, max) * scale + 0.5f; };
-      DXGI_HDR_METADATA_HDR10 hdr10 = {
-         .RedPrimary = {get_chromaticity(metadata.displayPrimaryRed.x), get_chromaticity(metadata.displayPrimaryRed.y)},
-         .GreenPrimary = {get_chromaticity(metadata.displayPrimaryGreen.x), get_chromaticity(metadata.displayPrimaryGreen.y)},
-         .BluePrimary = {get_chromaticity(metadata.displayPrimaryBlue.x), get_chromaticity(metadata.displayPrimaryBlue.y)},
-         .WhitePoint = {get_chromaticity(metadata.whitePoint.x), get_chromaticity(metadata.whitePoint.y)},
-         .MaxMasteringLuminance = UINT(get_nits(metadata.maxLuminance, 1.f, 10000.f)),
-         .MinMasteringLuminance = UINT(get_nits(metadata.minLuminance, 10000.f, 6.f)), // In 0.0001 nits
-         .MaxContentLightLevel = UINT16(get_nits(metadata.maxContentLightLevel, 1.f, 10000.f)),
-         .MaxFrameAverageLightLevel = UINT16(get_nits(metadata.maxFrameAverageLightLevel, 1.f, 10000.f)),
-      };
+      DXGI_HDR_METADATA_HDR10 hdr10 = GetHdr10Metadata(metadata);
       if (const HRESULT result = swapchain_4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(hdr10), &hdr10); FAILED(result))
          Log::Warning("FG XeSS-FG: the HDR metadata was refused (0x{:08X})", uint32_t(result));
    }
@@ -351,39 +297,18 @@ private:
    // With the SDK loaded, for the next swapchain. The error, empty when it's there.
    std::string CreateD3D12(const LUID& adapter)
    {
-      if (!device)
+      if (!objects.device)
       {
-         ComPtr<IDXGIAdapter1> found;
-         HRESULT result = CreateSystemFactory(factory);
-         if (SUCCEEDED(result))
-            result = factory->EnumAdapterByLuid(adapter, IID_PPV_ARGS(&found));
-         if (SUCCEEDED(result))
-            result = Hooks::CreateInteropDevice(found.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device));
-         constexpr D3D12_COMMAND_QUEUE_DESC QUEUE = {.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
-         if (SUCCEEDED(result))
-            result = device->CreateCommandQueue(&QUEUE, IID_PPV_ARGS(&queue_12));
-         if (FAILED(result))
-         {
-            device.Reset();
+         if (const HRESULT result = CreateD3D12Objects(adapter, L"Luma XeSS-FG", objects); FAILED(result))
             return std::format("the card has no D3D12 device for it (0x{:08X})", uint32_t(result));
-         }
-         queue_12->SetName(L"Luma XeSS-FG");
       }
       if (xess.state.handle && !xess.state.has_swapchain)
          return {};
-      const std::optional<Capabilities> loaded = Adapters::Load(xess, device.Get());
+      const std::optional<Capabilities> loaded = Adapters::Load(xess, objects.device.Get());
       if (!loaded)
          return "the card or its driver can't run it";
       capabilities = *loaded;
       return {};
-   }
-
-   template <typename Object>
-   Imports::Handle Share(Object* object)
-   {
-      HANDLE handle = nullptr;
-      device->CreateSharedHandle(object, nullptr, GENERIC_ALL, nullptr, &handle);
-      return Imports::Handle(handle);
    }
 
    std::string Create(const VkSwapchainCreateInfoKHR& info, HWND game_window)
@@ -434,15 +359,8 @@ private:
       presented_value = 0; // The fence is a new one
       for (SharedFence* const shared : {&frames.rendered, &frames.presented})
       {
-         if (result = device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&shared->fence)); FAILED(result))
+         if (result = CreateSharedFence(owner, objects.device.Get(), *shared); FAILED(result))
             return result;
-         auto semaphore = Imports::ImportFence(owner, Share(shared->fence.Get()));
-         if (!semaphore)
-         {
-            Log::Error("FG XeSS-FG: D3D12's fence couldn't be imported ({}, {})", semaphore.error().step, int32_t(semaphore.error().result));
-            return E_FAIL;
-         }
-         shared->semaphore = std::move(*semaphore);
       }
       for (Slot& slot : frames.slots)
       {
@@ -451,44 +369,31 @@ private:
             dispatch->functions.CreateFence(dispatch->device, &FENCE, nullptr, &slot.done) != VK_SUCCESS ||
             dispatch->functions.CreateFence(dispatch->device, &FENCE, nullptr, &slot.resumed) != VK_SUCCESS)
             return E_OUTOFMEMORY;
-         if (result = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)); FAILED(result))
+         if (result = objects.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)); FAILED(result))
             return result;
       }
-      result = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames.slots[0].allocator.Get(), nullptr, IID_PPV_ARGS(&list));
+      result = objects.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames.slots[0].allocator.Get(), nullptr, IID_PPV_ARGS(&list));
       return SUCCEEDED(result) ? list->Close() : result;
    }
 
    HRESULT CreateD3D12Swapchain(const VkSwapchainCreateInfoKHR& info, DXGI_FORMAT buffer_format)
    {
-      BOOL can_tear = FALSE;
-      factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &can_tear, sizeof(can_tear));
-      const VkPresentModeKHR mode = info.presentMode;
-      sync_interval = mode == VK_PRESENT_MODE_FIFO_KHR || mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR ? 1 : 0;
-      present_flags = mode == VK_PRESENT_MODE_IMMEDIATE_KHR && can_tear ? DXGI_PRESENT_ALLOW_TEARING : 0;
-      const DXGI_SWAP_CHAIN_DESC1 desc = {.Width = extent.width,
-         .Height = extent.height,
-         .Format = buffer_format,
-         .SampleDesc = {.Count = 1},
-         .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
-         .BufferCount = std::clamp(info.minImageCount, 2u, uint32_t(DXGI_MAX_SWAP_CHAIN_BUFFERS)),
-         .Scaling = DXGI_SCALING_STRETCH,
-         .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
-         .AlphaMode = DXGI_ALPHA_MODE_IGNORE,
-         .Flags = can_tear ? UINT(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) : 0u};
-      auto created = Adapters::CreateSwapchain(xess, {.factory = factory.Get(), .queue = queue_12.Get(), .window = window, .desc = &desc});
+      parameters = GetPresentParameters(objects.factory.Get(), info.presentMode);
+      const DXGI_SWAP_CHAIN_DESC1 desc = GetSwapchainDesc(info, buffer_format, parameters);
+      auto created = Adapters::CreateSwapchain(xess, {.factory = objects.factory.Get(), .queue = objects.queue.Get(), .window = window, .desc = &desc});
       if (!created)
          return created.error();
       if (const HRESULT result = created->As(&swapchain); FAILED(result))
          return result;
       // Alt+Enter is the game's
-      factory->MakeWindowAssociation(window, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+      objects.factory->MakeWindowAssociation(window, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
       return swapchain->SetColorSpace1(is_hdr ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
    }
 
    // The game's next swapchain is the driver's
    void Fail(const char* what, HRESULT result)
    {
-      const HRESULT removed = device->GetDeviceRemovedReason();
+      const HRESULT removed = objects.device->GetDeviceRemovedReason();
       Log::Error("FG XeSS-FG: {} (0x{:08X}, the device 0x{:08X})", what, uint32_t(result), uint32_t(removed));
       if (std::exchange(failed, true))
          return; // The first one is the cause
@@ -529,7 +434,7 @@ private:
       if (result == HRESULT_FROM_WIN32(WAIT_TIMEOUT))
          frames.rendered.fence->Signal(last_frame);
       const uint64_t tail = ++presented_value;
-      if (const HRESULT signaled = queue_12->Signal(frames.presented.fence.Get(), tail); FAILED(signaled))
+      if (const HRESULT signaled = objects.queue->Signal(frames.presented.fence.Get(), tail); FAILED(signaled))
          return false;
       const HRESULT drained = Display::D3D12::WaitForFence(frames.presented.fence.Get(), tail, fence_event.Get());
       return SUCCEEDED(result) && SUCCEEDED(drained);
@@ -563,13 +468,13 @@ private:
          .Format = wanted,
          .SampleDesc = {.Count = 1},
          .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-      const HRESULT result = wanted == DXGI_FORMAT_UNKNOWN ? E_INVALIDARG : device->CreateCommittedResource(&HEAP, D3D12_HEAP_FLAG_SHARED, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&texture.resource));
+      const HRESULT result = wanted == DXGI_FORMAT_UNKNOWN ? E_INVALIDARG : objects.device->CreateCommittedResource(&HEAP, D3D12_HEAP_FLAG_SHARED, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&texture.resource));
       if (FAILED(result))
       {
          Log::Error("FG XeSS-FG: D3D12 refused a shared {}x{} texture (format {}, 0x{:08X})", size.width, size.height, int(wanted), uint32_t(result));
          return false;
       }
-      auto image = Imports::ImportImage(owner, Share(texture.resource.Get()), GetSharedImageDesc(wanted, size));
+      auto image = Imports::ImportImage(owner, Share(objects.device.Get(), texture.resource.Get()), GetSharedImageDesc(wanted, size));
       if (!image)
       {
          Log::Error("FG XeSS-FG: a shared {}x{} texture couldn't be imported (format {}, {}, {})", size.width, size.height, int(wanted), image.error().step, int32_t(image.error().result));
@@ -637,19 +542,7 @@ private:
          if (const VkResult result = dispatch->functions.ResetFences(dispatch->device, 1, &slot->done); result != VK_SUCCESS)
             return result;
       }
-      const VkTimelineSemaphoreSubmitInfo timeline = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &frame};
-      const std::vector<VkPipelineStageFlags> stages(present.waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-      const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-         .pNext = &timeline,
-         .waitSemaphoreCount = present.waitSemaphoreCount,
-         .pWaitSemaphores = present.pWaitSemaphores,
-         .pWaitDstStageMask = stages.data(),
-         .commandBufferCount = copies ? 1u : 0u,
-         .pCommandBuffers = copies ? &slot->commands : nullptr,
-         .signalSemaphoreCount = 1,
-         .pSignalSemaphores = &frames.rendered.semaphore.handle};
-      const Hooks::Vulkan::QueueCall call(*dispatch, queue);
-      const VkResult result = dispatch->functions.QueueSubmit(queue, 1, &submit, slot ? slot->done : VK_NULL_HANDLE);
+      const VkResult result = SubmitPresent(*dispatch, queue, present, copies ? slot->commands : VK_NULL_HANDLE, frames.rendered.semaphore.handle, frame, slot ? slot->done : VK_NULL_HANDLE);
       if (slot)
          slot->is_submitted = result == VK_SUCCESS;
       return result;
@@ -679,7 +572,7 @@ private:
    HRESULT PresentInD3D12(Slot& slot, uint64_t frame)
    {
       ComPtr<ID3D12Resource> buffer;
-      HRESULT result = queue_12->Wait(frames.rendered.fence.Get(), frame);
+      HRESULT result = objects.queue->Wait(frames.rendered.fence.Get(), frame);
       if (SUCCEEDED(result))
          result = slot.allocator->Reset();
       if (SUCCEEDED(result))
@@ -703,14 +596,14 @@ private:
          .hudless = get(HUDLESS),
          .ui = get(UI),
          .hdr = is_hdr};
-      generates = Adapters::BeginFrame(xess, {.config = request->config, .inputs = inputs, .queue = queue_12.Get(), .frame_id = request->frame_id, .low_latency = request->low_latency, .idle_reason = request->idle_reason});
+      generates = Adapters::BeginFrame(xess, {.config = request->config, .inputs = inputs, .queue = objects.queue.Get(), .frame_id = request->frame_id, .low_latency = request->low_latency, .idle_reason = request->idle_reason});
       if (result = list->Close(); FAILED(result))
          return result;
       ID3D12CommandList* const lists[] = {list.Get()};
-      queue_12->ExecuteCommandLists(1, lists);
-      const HRESULT shown = swapchain->Present(sync_interval, present_flags); // Also a success when nobody can see the window
+      objects.queue->ExecuteCommandLists(1, lists);
+      const HRESULT shown = swapchain->Present(parameters.sync_interval, parameters.flags); // Also a success when nobody can see the window
       slot.presented = ++presented_value;
-      result = queue_12->Signal(frames.presented.fence.Get(), slot.presented);
+      result = objects.queue->Signal(frames.presented.fence.Get(), slot.presented);
       is_presented = SUCCEEDED(shown) && SUCCEEDED(result);
       return FAILED(shown) ? shown : result;
    }
@@ -726,9 +619,7 @@ private:
    bool has_swapchain = false;
 
    // For as long as the Vulkan device
-   ComPtr<IDXGIFactory5> factory;
-   ComPtr<ID3D12Device> device;
-   ComPtr<ID3D12CommandQueue> queue_12;
+   D3D12Objects objects;
    // Without one the waits poll, up to 16 ms late
    Microsoft::WRL::Wrappers::Event fence_event{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
    Adapters::XeSSProvider xess;
@@ -740,8 +631,7 @@ private:
    VkExtent2D extent = {};
    VkFormat format = VK_FORMAT_UNDEFINED;
    bool is_hdr = false;
-   UINT sync_interval = 0;
-   UINT present_flags = 0;
+   PresentParameters parameters;
    std::shared_ptr<Imports::Owner> owner;
    ComPtr<IDXGISwapChain3> swapchain;
    Frames frames;

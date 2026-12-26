@@ -69,6 +69,8 @@ struct Status
 // Fills `request`, not managed in Native mode or when Luma can't present in the game's place (logged). Either way it's made for Reflex where
 // Luma can run it, and without exclusive fullscreen when it's `windowed`, borderless (IsBorderless) or frame generation's.
 void MakeRequest(const DeviceDispatch& dispatch, const VkSwapchainCreateInfoKHR& game, HWND window, bool windowed, Request& request);
+// Before the driver's swapchain is made from a managed request: in SDR when the driver can't show its HDR (FG::Vulkan::LosesHdr). `used` is what goes to the driver.
+void FallBackToSdr(const DeviceDispatch& dispatch, const VkSwapchainCreateInfoKHR& game, Request& request, VkSwapchainCreateInfoKHR& used);
 // The game may take exclusive fullscreen with it (VK_EXT_full_screen_exclusive)
 bool AsksExclusive(const VkSwapchainCreateInfoKHR& info);
 // Reflex works with a swapchain made from it

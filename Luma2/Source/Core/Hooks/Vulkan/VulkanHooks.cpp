@@ -612,6 +612,8 @@ VkResult VKAPI_CALL DetourCreateSwapchainKHR(VkDevice device, const VkSwapchainC
       if (request.managed && dispatch->frame_generation)
          *swapchain = Effects::FG::Vulkan::CreateSwapchain(*dispatch, used_info, window);
       const bool has_provider = request.managed && dispatch->frame_generation && *swapchain != VK_NULL_HANDLE;
+      if (!has_provider)
+         Swapchains::FallBackToSdr(*dispatch, *create_info, request, used_info);
       const VkResult created = has_provider ? VK_SUCCESS : dispatch->create_swapchain(device, &used_info, allocator, swapchain);
       captured_dxgi = creation_scope.captured_dxgi_swapchain;
       return created;

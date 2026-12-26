@@ -1937,16 +1937,44 @@ def check_presents(name):
     check(f"{name}: nothing waited for what never came", not waits, waits)
 
 
+def check_dxgi_output(name, is_used):
+    """Whether Luma presents through DXGI, with the driver told of DXVK: that's what its HDR breaks with, and what it's fast with"""
+    log = read_log(FOLDER)
+    check(f"{name}: " + ("Luma presents through DXGI" if is_used else "the driver presents, or a provider"), ("through DXGI, NVIDIA's driver" in log) == is_used)
+    if is_used:
+        check(f"{name}: the driver is told that the engine is DXVK", "isn't told that the engine is DXVK" not in log)
+
+
+def check_dxvk_output():
+    """DxvkFrameGenerationTest.exe checks the colors, the order and what its window goes through"""
+    environment = get_dxvk_environment(GPU, FOLDER, VK_INSTANCE_LAYERS="VK_LAYER_LUMA_present")
+    for output in ("SDR", "HDR10", "scRGB"):
+        if output != "SDR" and not has_hdr():
+            continue
+        set_output(FOLDER, output, get_frame_generation("Off"))
+        app_log.clear()
+        with running([os.path.join(FOLDER, "DxvkFrameGenerationTest.exe"), MODULE, "output", output], cwd=FOLDER, env=environment, quit_time=60):
+            wait_ready(f"{output}: the app did all its steps", 90)
+        check_app()
+        used = get_used_extensions(check_dxvk_log(FOLDER))
+        check(f"{output}: DXVK uses none of what Luma's swapchain can't do", not used & set(REFUSED["FSR FG"]), used & set(REFUSED["FSR FG"]))
+        check_dxgi_output(output, True)
+        log = read_log(FOLDER)
+        errors = [line for line in log.splitlines() if "DXGI output: " in line]
+        lost = [line for line in errors if "a present failed (0x887A0005" in line]
+        check(f"{output}: only the four devices the app loses fail", len(lost) == 4 and errors == lost, errors)
+
+
 def check_dxvk_frame_generation():
     """DxvkFrameGenerationTest.exe checks what each of its steps presents by itself. DXVK uses every extension it finds: those a provider refuses are
     hidden, and only while frame generation is on"""
     environment = get_dxvk_environment(GPU, FOLDER, VK_INSTANCE_LAYERS="VK_LAYER_LUMA_present")
 
-    def run(name, provider, mode, hidden, config=""):
+    def run(name, provider, mode, hidden, config="", output=()):
         environment["DXVK_CONFIG"] = config
         set_output(FOLDER, "SDR", get_frame_generation(provider))
         app_log.clear()
-        with running([os.path.join(FOLDER, "DxvkFrameGenerationTest.exe"), MODULE, mode], cwd=FOLDER, env=environment):
+        with running([os.path.join(FOLDER, "DxvkFrameGenerationTest.exe"), MODULE, mode, *output], cwd=FOLDER, env=environment):
             wait_ready(f"{name}: the app did all its steps", 120 if X86 else 60)
             if mode not in ("off", "later", "laterdevice"):
                 check_frame_rate(time.time())
@@ -1955,31 +1983,33 @@ def check_dxvk_frame_generation():
         check_presents(name)
         print("  DXVK's log names: " + " ".join(sorted(extension for extension in REFUSED["FSR FG"] if extension in used)))
         check(f"{name}: DXVK uses none of what the providers refuse", not used & set(hidden), used & set(hidden))
+        check_dxgi_output(name, bool(output))
         return used
 
+    own = ("SDR",) if GPU == "nvidia" else ()  # Luma's swapchain of DXGI's, where the driver is told of DXVK
+    own_hidden = REFUSED["FSR FG"] if own else ()
     # Only Streamline can't have a second device: the helper is as FSR's
     run(PROVIDER, PROVIDER, "xess" if PROVIDER == "XeSS-FG" else "fsr" if PROVIDER == "FSR FG" or X86 else "dlssg", REFUSED[PROVIDER])
     check_logged(PROVIDER, f"FG: {PROVIDER} started")
     if X86:
         check_logged(PROVIDER, "FG bridge: the helper is ready")
         check_logged(PROVIDER, "isn't told that the engine is DXVK" if GPU == "nvidia" else "FG bridge: the helper is ready")
-        run("later", "Off", "laterdevice", ())
+        run("later", "Off", "later" if own else "laterdevice", own_hidden, output=own)
     elif GPU == "nvidia" and PROVIDER == "DLSS-G":
         check_logged(PROVIDER, "DXVK shows the game the NVIDIA GPU as such")
         # FSR's and XeSS's libraries aren't in the folder, so theirs stay (SwapchainTest has the rest)
         run("Auto", "Auto", "dlssg", REFUSED["DLSS-G"], "dxgi.hideNvidiaGpu = False")  # Else Streamline finds no NVIDIA GPU in DXVK's dxgi.dll
         check_logged("Auto", "FG: DLSS-G started")
         check("Auto: DXVK's option is left alone", "DXVK shows the game" not in read_log(FOLDER))
-        run("hidden", "DLSS-G", "off", (), "dxgi.hideNvidiaGpu = True")  # The user's own word
+        run("hidden", "DLSS-G", "off", (), "dxgi.hideNvidiaGpu = True")  # The user's own word. The instance is made before that's known, so the driver isn't told of DXVK.
         check_logged("hidden", "DXVK hides the NVIDIA GPU from Streamline (dxgi.hideNvidiaGpu)")
         run("later, from Auto", "Auto", "later", REFUSED["DLSS-G"])  # Its last device is made with DLSS-G picked
         check_logged("later, from Auto", "DLSS-G isn't available, it was picked after the game's start: restart the game")
-        run("later, from Off", "Off", "laterdevice", (), "dxgi.hideNvidiaGpu = False")  # The driver doesn't know of DXVK, so its next device can have DLSS-G
-    used = run("off", "Off", "off", ())
-    check("off: NVIDIA's driver isn't told that it's DXVK, for HDR", "isn't told that the engine is DXVK" in read_log(FOLDER))  # On a PC with its GPU, whichever draws
+        run("later, from Off", "Off", "later", own_hidden, "dxgi.hideNvidiaGpu = False", own)  # The driver knows of DXVK, which DLSS-G hangs with
+    used = run("off", "Off", "off", own_hidden, output=own)
     waits = {"VK_KHR_present_wait", "VK_KHR_present_wait2"}
     offered = {extension for extension in waits if any(line.strip() == f"the driver has {extension}" for line in app_log)}
-    check("off: DXVK waits for its presents where the driver lets it", bool(used & waits) == bool(offered), f"the driver has {offered}, DXVK uses {used & waits}")
+    check("off: DXVK waits for its presents where the driver lets it", bool(used & waits) == (bool(offered) and not own), f"the driver has {offered}, DXVK uses {used & waits}")
 
 
 def check_dxvk_vsync():
@@ -1988,7 +2018,7 @@ def check_dxvk_vsync():
     set_output(FOLDER, "SDR", get_frame_generation("FSR FG" if generates else "Off"))
     environment = get_dxvk_environment(GPU, FOLDER, VK_INSTANCE_LAYERS="VK_LAYER_LUMA_present", DXVK_DEBUG="validation", VK_KHRONOS_VALIDATION_VALIDATE_SYNC="1",
                                        VK_KHRONOS_VALIDATION_THREAD_SAFETY="1", VK_KHRONOS_VALIDATION_DUPLICATE_MESSAGE_LIMIT="1000")
-    with running([os.path.join(FOLDER, "DxvkFrameGenerationTest.exe"), MODULE, re.match(r"dxvk((off)?vsync\d+)", MODE)[1]], cwd=FOLDER, env=environment):
+    with running([os.path.join(FOLDER, "DxvkFrameGenerationTest.exe"), MODULE, re.match(r"dxvk((off)?vsync\d+)", MODE)[1], *([] if generates or GPU != "nvidia" else ["SDR"])], cwd=FOLDER, env=environment):
         wait_ready("the app did all its steps", 60)
     check_app()
     check_presents(MODE)
@@ -2012,7 +2042,7 @@ CHECKS = {"d3d9": check_d3d9, "d3d9amd": check_d3d9, "d3d9old": check_d3d9, "d3d
     "publishing": check_publishing, "effects": check_effects, "uploads": check_uploads, "variants": check_variants, "replaced": check_replaced, "replacedpublishing": check_replaced, "readback": check_readback, "readbackpublishing": check_readback, "tracking": check_tracking, "trackingdred": check_tracking_dred, "drawcost": check_draw_cost, "lostdevice": check_lost_device, "ways": check_ways, "motion": check_motion, "passes": check_passes, "passescopied": check_passes, "passesplain": check_passes_plain, "latency": check_latency, "latencygame": check_latency, "latencyids": check_latency, "display": check_display, "displaypublishing": check_display_publishing, "surface": check_surface, "reshade": check_reshade, "reshadelayer": check_reshade, "reshadereal": check_reshade,
     "dlssg": check_dlssg, "dlssgidle": check_dlssg_idle, "fsrfg": check_fsrfg, "fsrfgidle": check_fsrfg_idle, "xessfg": check_xessfg, "xessfgidle": check_xessfg_idle, "fgmeasure": check_fg_measure, "dxvkxessfg": check_dxvk_frame_generation, "split": check_split, "recipes": check_recipes, "recipesobjects": check_recipes, "recipespublishing": check_recipes_publishing,
     "bridgedlssg": check_bridge, "bridgefsrfg": check_bridge,
-    "dxvkdlssg": check_dxvk_frame_generation, "dxvkfsrfg": check_dxvk_frame_generation, "dxvkoffvsync30": check_dxvk_vsync, "dxvkvsync30": check_dxvk_vsync, "dxvkvsync30fsr": check_dxvk_vsync, "dxvkvsync30taa": check_dxvk_vsync, "dxvkvsync5": check_dxvk_vsync}
+    "dxvkoutput": check_dxvk_output, "dxvkdlssg": check_dxvk_frame_generation, "dxvkfsrfg": check_dxvk_frame_generation, "dxvkoffvsync30": check_dxvk_vsync, "dxvkvsync30": check_dxvk_vsync, "dxvkvsync30fsr": check_dxvk_vsync, "dxvkvsync30taa": check_dxvk_vsync, "dxvkvsync5": check_dxvk_vsync}
 CHECKS.get(MODE, check_dxvk)()
 check_splits()
 finish()
