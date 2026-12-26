@@ -217,22 +217,6 @@ ID3D12Resource* FindHudless(const State& state, const FrameInputs& inputs)
    return desc.Width == state.desc.Width && desc.Height == state.desc.Height && desc.Format == state.desc.Format ? inputs.hudless : nullptr;
 }
 
-bool RegisterUi(State& state, ID3D12Resource* ui, D3D12_RESOURCE_STATES ui_state = D3D12_RESOURCE_STATE_COMMON)
-{
-   if (!ui && !state.ui)
-      return true;
-   ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 config = {};
-   config.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_REGISTERUIRESOURCE_DX12;
-   config.uiResource = FindFfxResource(ui, ui_state);
-   config.flags = FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING;
-   if (GetOptions().ui_premultiplied_alpha)
-      config.flags |= FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA;
-   if (!Check(state, "registering UI", api.configure(&state.swapchain_context, &config.header)))
-      return false;
-   state.ui = ui;
-   return true;
-}
-
 bool UpdateGenerationContext(State& state, uint64_t provider, const FrameConstants& frame, bool hdr)
 {
    const uint32_t flags = Ffx::GetContextFlags(frame, hdr) | (state.swapchain ? 0u : uint32_t(FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT));
@@ -327,7 +311,6 @@ bool TagFrame([[maybe_unused]] State& state, [[maybe_unused]] const Config& conf
    if (state.prepare_failed || !config.generate || !provider || frame.render_size.x <= 1 || frame.render_size.y <= 1)
    {
       Configure(state, frame_id, false);
-      RegisterUi(state, nullptr);
       state.reset = true;
       return false;
    }
@@ -352,19 +335,15 @@ bool TagFrame([[maybe_unused]] State& state, [[maybe_unused]] const Config& conf
    }
 
    ID3D12Resource* const hudless = FindHudless(state, inputs);
-   ID3D12Resource* ui = inputs.ui;
-   if (ui)
-   {
-      const D3D12_RESOURCE_DESC ui_desc = ui->GetDesc();
-      if (ui_desc.Width != state.desc.Width || ui_desc.Height != state.desc.Height)
-         ui = nullptr;
-   }
+   // Not the UI's own image: AMD's swapchain would draw it on both frames, and the game's has it already
+   if (inputs.ui && !std::exchange(state.told_ui, true))
+      Log::Info("FG FSR: the UI's own image isn't used, AMD's swapchain would draw it over the game's image, which has the UI already");
    const ffxDispatchDescFrameGenerationPrepareV2 prepare = MakePrepare(state, inputs, command_list, frame_id);
    if (state.traced_frames++ < 4)
-      Log::Verbose("FG FSR: configure/prepare {} ({}x{} -> {}x{}, format {}, depth {}, motion {}, HUD-less {}, UI {})",
+      Log::Verbose("FG FSR: configure/prepare {} ({}x{} -> {}x{}, format {}, depth {}, motion {}, HUD-less {})",
          frame_id, frame.render_size.x, frame.render_size.y, state.desc.Width, state.desc.Height, int(state.desc.Format),
-         static_cast<void*>(inputs.depth), static_cast<void*>(inputs.motion_vectors), static_cast<void*>(hudless), static_cast<void*>(ui));
-   const bool prepared = RegisterUi(state, ui, inputs.states.ui) && Configure(state, frame_id, true, hudless, inputs.states.hudless) &&
+         static_cast<void*>(inputs.depth), static_cast<void*>(inputs.motion_vectors), static_cast<void*>(hudless));
+   const bool prepared = Configure(state, frame_id, true, hudless, inputs.states.hudless) &&
       Check(state, "preparing frame", api.dispatch(&state.generation_context, &prepare.header));
    bool submitted = true;
    if (native_frame)
@@ -434,8 +413,6 @@ bool Suspend([[maybe_unused]] State& state)
 {
 #if defined(LUMA_USE_FSR_FG) && LUMA_USE_FSR_FG
    if (state.generation_context ? !DestroyGenerationContext(state) : !WaitForWork(state))
-      return false;
-   if (state.swapchain_context && !RegisterUi(state, nullptr))
       return false;
    state.hudless.Reset();
    state.desc = {};

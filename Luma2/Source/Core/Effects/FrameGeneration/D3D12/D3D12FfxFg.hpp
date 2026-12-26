@@ -29,7 +29,6 @@ struct State
    Microsoft::WRL::ComPtr<ID3D12Fence> prepare_fence;
    std::array<PrepareFrame, 3> prepare_frames;
    Microsoft::WRL::ComPtr<ID3D12Resource> hudless;
-   Microsoft::WRL::ComPtr<ID3D12Resource> ui;
    uint64_t prepare_fence_value = 0;
 #if defined(LUMA_USE_FSR_FG) && LUMA_USE_FSR_FG
    Ffx::Versions versions;
@@ -41,6 +40,7 @@ struct State
    uint32_t last_error = 0;
    bool prepare_failed = false;
    uint32_t traced_frames = 0;
+   bool told_ui = false;
    bool has_present_count = false;
    DebugView debug_view = DebugView::Off;
    bool reset = true;
