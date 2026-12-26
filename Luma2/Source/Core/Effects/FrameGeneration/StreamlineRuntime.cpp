@@ -44,6 +44,17 @@ void OnLog(sl::LogType type, const char* message)
    }
 }
 
+// nvngx_dlss.dll keeps Streamline's log function past Shutdown and calls it when NGX starts on the next device: a crash. For a look at
+// Streamline's log in a game with one device.
+bool KeepsVulkanLog()
+{
+#if DEVELOPMENT
+   return GetEnvironmentVariableW(L"LUMA_STREAMLINE_VULKAN_LOG", nullptr, 0) != 0;
+#else
+   return false;
+#endif
+}
+
 bool LoadInterposer(const std::filesystem::path& folder)
 {
    if (HMODULE loaded = GetModuleHandleW(L"sl.interposer.dll"); loaded && loaded != interposer)
@@ -68,13 +79,15 @@ bool LoadInterposer(const std::filesystem::path& folder)
    find(api.init, "slInit");
    find(api.shutdown, "slShutdown");
    find(api.set_device, "slSetD3DDevice");
+   find(api.set_vulkan_info, "slSetVulkanInfo");
    find(api.is_supported, "slIsFeatureSupported");
+   find(api.get_requirements, "slGetFeatureRequirements");
    find(api.upgrade, "slUpgradeInterface");
    find(api.get_feature_function, "slGetFeatureFunction");
    find(api.get_frame_token, "slGetNewFrameToken");
    find(api.set_constants, "slSetConstants");
    find(api.set_tags, "slSetTagForFrame");
-   if (!api.init || !api.shutdown || !api.set_device || !api.is_supported || !api.upgrade || !api.get_feature_function || !api.get_frame_token ||
+   if (!api.init || !api.shutdown || !api.set_device || !api.set_vulkan_info || !api.is_supported || !api.get_requirements || !api.upgrade || !api.get_feature_function || !api.get_frame_token ||
       !api.set_constants || !api.set_tags)
    {
       Log::Warning("FG Streamline: sl.interposer.dll is missing required exports");
@@ -136,6 +149,11 @@ bool Initialize(sl::RenderAPI render_api)
    preferences.engineVersion = SR::DlssCommon::ENGINE_VERSION;
    preferences.projectId = SR::DlssCommon::PROJECT_ID;
    preferences.renderAPI = render_api;
+   if (render_api == sl::RenderAPI::eVulkan && !KeepsVulkanLog())
+   {
+      preferences.logLevel = sl::LogLevel::eOff;
+      Log::Info("FG Streamline: its own warnings aren't logged on Vulkan");
+   }
    preferences.logMessageCallback = &OnLog;
    // A failure after slInit leaves it initialized and unused: slShutdown would shut NGX down under DLSS SR
    const sl::Result result = api.init(preferences, sl::kSDKVersion);
@@ -145,6 +163,19 @@ bool Initialize(sl::RenderAPI render_api)
       Log::Warning("FG Streamline: slInit failed ({})", int(result));
    IgnoreModules();
    return *initialized;
+}
+
+void Shutdown()
+{
+   std::scoped_lock lock(mutex);
+   if (!initialized.value_or(false))
+      return;
+   initialized = false;
+   Hooks::Scope::Guard scope;
+   if (const sl::Result result = api.shutdown(); result != sl::Result::eOk)
+      Log::Warning("FG Streamline: slShutdown failed ({})", int(result));
+   else
+      Log::Info("FG Streamline: shut down with its device");
 }
 
 sl::Result GetAdapterSupport(const sl::AdapterInfo& adapter)
@@ -169,6 +200,11 @@ void IgnoreModules()
 const Api& GetApi()
 {
    return api;
+}
+
+HMODULE GetInterposer()
+{
+   return interposer;
 }
 
 sl::Constants BuildConstants(const FrameConstants& frame, bool reset)

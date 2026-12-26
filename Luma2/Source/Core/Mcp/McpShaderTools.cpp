@@ -16,6 +16,7 @@
 #include "Shaders/ShaderDatabase.hpp"
 #include "Shaders/ShaderDecompiler.hpp"
 #include "Shaders/ShaderVariants.hpp"
+#include "Shaders/Vulkan/VulkanPurple.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "System/JobQueue.hpp"
@@ -106,6 +107,7 @@ struct ShaderState
    std::vector<std::string> variants;
    std::string forced = "auto";
    std::string action = "normal"; // Or "skip", "purple"
+   std::optional<std::string> action_error; // Why it doesn't run purple
    std::optional<bool> applied; // Whether the draws take the new choice or action: not yet when the game is paused
    std::optional<ReplacementFile> custom_shader;
    std::vector<std::string> ignored_args;
@@ -265,7 +267,7 @@ std::string ShaderState(const Request& request)
          if (action->second != "normal" && action->second != "skip" && action->second != "purple")
             return Error("'action' is normal, skip or purple");
          if (action->second == "purple" && !Shaders::Variants::CanDrawPurple(store.get(), shader->stage))
-            return Error("purple is for pixel and compute shaders, on D3D11");
+            return Error("purple is for pixel and compute shaders, on D3D11 and Vulkan");
       }
       // The trace's variant picker: what the hash's binds take from now on, "auto" to clear it
       if (wanted != request.args.end())
@@ -290,6 +292,8 @@ std::string ShaderState(const Request& request)
       {
          reply.action = shader->skip_draws ? "skip" : shader->draw_purple ? "purple"
                                                                           : "normal";
+         if (std::string error = shader->draw_purple ? Shaders::Variants::Vulkan::GetPurpleError(*hash) : std::string(); !error.empty())
+            reply.action_error = std::move(error);
          reply.name = GetName(*shader);
          reply.stage = std::string(GetStageName(shader->stage));
          reply.pipelines = shader->objects;
@@ -359,7 +363,7 @@ std::string DumpShader(const Request& request)
 std::string DumpStats(const Request& request)
 {
    if (!Trace::Stats::HasData())
-      return Error("no D3D12 device: D3D11 has no stats");
+      return Error("no D3D12 or Vulkan device: D3D11 has no stats");
    return RunOnRenderThread(
       [] {
          const std::filesystem::path path = Trace::Stats::Write();

@@ -297,6 +297,7 @@ DWORD FindHelperOf(DWORD parent)
    return found;
 }
 
+// What a Vulkan game does: the fences and the textures come from the helper. This client only opens them, in D3D11 as WARP has no Vulkan.
 // One that didn't leave in time was terminated: Windows doesn't wait until it's gone, and the driver can take seconds to let one go
 bool IsHelperGone()
 {
@@ -306,6 +307,113 @@ bool IsHelperGone()
       Sleep(10);
    std::printf("       gone %llu ms later\n", GetTickCount64() - start);
    return GetTickCount64() - start < LONGEST;
+}
+
+void TestHelperCreates(ID3D11Device* device, ID3D11DeviceContext* context)
+{
+   ComPtr<ID3D11Device5> device5;
+   ComPtr<ID3D11DeviceContext4> context4;
+   ComPtr<IDXGIDevice> dxgi;
+   ComPtr<IDXGIAdapter> adapter;
+   DXGI_ADAPTER_DESC adapter_desc = {};
+   CHECK(SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device5))) && SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&context4))) &&
+      SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) && SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&adapter_desc)));
+   Bridge::Process helper;
+   CHECK(helper.Launch(adapter_desc.AdapterLuid, nullptr));
+   while (!helper.ready && helper.PollStart())
+      Sleep(16);
+   CHECK(helper.ready);
+   if (!helper.ready)
+      return;
+   Bridge::Message& message = *helper.message;
+   const auto is_supported = [&](Type type) { return message.providers[size_t(type)].supported != 0; };
+   CHECK(is_supported(Type::Dlss) == (adapter_desc.VendorId == 0x10DE));
+   ComPtr<ID3D11Fence> fence, output_fence;
+   const auto open = [](uint64_t& value) {
+      Bridge::Handle handle(reinterpret_cast<HANDLE>(uintptr_t(value)));
+      value = 0;
+      return handle;
+   };
+   CHECK(SUCCEEDED(device5->OpenSharedFence(open(message.fence).Get(), IID_PPV_ARGS(&fence))));
+   CHECK(SUCCEEDED(device5->OpenSharedFence(open(message.output_fence).Get(), IID_PPV_ARGS(&output_fence))));
+   if (!fence || !output_fence)
+      return;
+
+   uint64_t value = 1;
+   for (const auto& [width, height] : {std::pair(320u, 180u), std::pair(0u, 0u), std::pair(480u, 270u)})
+   {
+      constexpr UINT OUTPUT_WIDTH = 640, OUTPUT_HEIGHT = 360;
+      if (!width) // A texture D3D11 refuses, it can't be written: the helper says so and lives on
+      {
+         message.create[0].format = DXGI_FORMAT_BC7_UNORM;
+         CHECK(helper.Request(Bridge::Command::Create, 5000) && !message.success);
+         message.create[0].format = DXGI_FORMAT_UNKNOWN;
+         for (const Type type : {Type::Fsr3, Type::XeSS})
+         {
+            message.provider = uint32_t(type);
+            CHECK(helper.Request(Bridge::Command::Prepare, 5000) && !message.success);
+         }
+         continue;
+      }
+      Scene scene(device, context, width, height, OUTPUT_WIDTH, OUTPUT_HEIGHT, width, height);
+      const std::vector<float> depths(width * height, 0.5f);
+      const ComPtr<ID3D11Texture2D> depth = scene.Create(width, height, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE, depths.data(), 4);
+      const DrawInputs<ID3D11Resource> own = {scene.output.Get(), scene.color.Get(), scene.mvs.Get(), depth.Get(), scene.exposure.Get(), scene.reactive.Get(), scene.transparency.Get()};
+      const auto get_own = [&](size_t i) { return static_cast<ID3D11Texture2D*>(own.*Bridge::BINDINGS[i].field); };
+      for (size_t i = 0; i < Bridge::TEXTURES; ++i)
+      {
+         D3D11_TEXTURE2D_DESC desc;
+         get_own(i)->GetDesc(&desc);
+         message.create[i] = {desc.Width, desc.Height, uint32_t(desc.Format)};
+      }
+      CHECK(helper.Request(Bridge::Command::Create, 5000) && message.success);
+      ComPtr<ID3D11Texture2D> shared[Bridge::TEXTURES], output;
+      for (size_t i = 0; i < Bridge::TEXTURES; ++i)
+      {
+         device5->OpenSharedResource1(open(message.textures[i]).Get(), IID_PPV_ARGS(&shared[i]));
+         CHECK(shared[i]);
+         if (!shared[i])
+            return;
+         if (Bridge::BINDINGS[i].usage == InputUsage::Output)
+            output = shared[i];
+         else
+            context->CopyResource(shared[i].Get(), get_own(i));
+      }
+      message.settings = {.output_width = OUTPUT_WIDTH, .output_height = OUTPUT_HEIGHT, .render_width = width, .render_height = height, .hdr = 1};
+      message.frame = {.width = width, .height = height, .scale_x = float(width), .scale_y = float(height), .fov = 1.f, .near_plane = 0.1f, .far_plane = 1000.f, .exposure = 1.f, .delta = 16.f};
+      message.provider = uint32_t(Type::Fsr3);
+      message.frame.reset = 1;
+      CHECK(helper.Request(Bridge::Command::Prepare, 60000) && message.success); // Without the textures of its frames
+      const auto draw = [&](Type type, bool draws) {
+         message.provider = uint32_t(type);
+         context4->Signal(fence.Get(), value);
+         context->Flush();
+         message.input_value = value;
+         ++message.frame_index;
+         const bool replied = helper.Request(Bridge::Command::Draw, 30000);
+         CHECK(replied && (message.success != 0) == draws);
+         if (replied) // Otherwise nobody signals it
+            context4->Wait(output_fence.Get(), value + 1);
+         value += 2;
+         return replied;
+      };
+      for (int i = 0; i < 8; ++i)
+      {
+         if (!draw(Type::Fsr3, true))
+            return;
+      }
+      // One the card lacks is refused, which leaves FSR's image, and the helper goes on
+      for (const Type type : {Type::Dlss, Type::Fsr4, Type::XeSS})
+      {
+         if (is_supported(type))
+            continue;
+         std::printf("       without %s\n", std::string(GetTypeName(type)).c_str());
+         if (!draw(type, false))
+            return;
+      }
+      context->CopyResource(scene.output.Get(), output.Get());
+      CHECK(scene.GetError() < 0.05f);
+   }
 }
 
 // When a helper that failed may start again
@@ -637,6 +745,13 @@ int main(int argc, char**)
    while (Luma::System::UpscalerProcess::IsEnding(Bridge::CALLER))
       Sleep(1);
    CHECK(!HasLogged("took too long to end")); // It left when asked
+
+   std::printf("The helper creates\n");
+   TestHelperCreates(device.Get(), context.Get());
+   CHECK(IsHelperGone());
+   const std::string log = ReadHelperLog();
+   CHECK(log.contains("FSR 3 doesn't run, its inputs couldn't be made"));
+   CHECK(log.contains("XeSS doesn't run, its inputs couldn't be made")); // The same reason, of another provider
 
    std::printf("Dead game\n");
    TestDeadGame();

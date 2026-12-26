@@ -10,7 +10,7 @@ namespace Luma {
 namespace Effects {
 namespace FG {
 namespace Reflex {
-bool Load([[maybe_unused]] State& state)
+bool Load([[maybe_unused]] State& state, [[maybe_unused]] bool vulkan)
 {
 #if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
    state.set_options = Streamline::GetFeatureFunction<PFun_slReflexSetOptions>(sl::kFeatureReflex, "slReflexSetOptions");
@@ -18,7 +18,7 @@ bool Load([[maybe_unused]] State& state)
    state.set_marker = Streamline::GetFeatureFunction<PFun_slPCLSetMarker>(sl::kFeaturePCL, "slPCLSetMarker");
    const auto get_state = Streamline::GetFeatureFunction<PFun_slReflexGetState>(sl::kFeatureReflex, "slReflexGetState");
    sl::ReflexState info;
-   LowLatency::SleepWatch::Install();
+   vulkan ? LowLatency::SleepWatch::InstallVulkan() : LowLatency::SleepWatch::Install();
    state.other_sleeps_seen = LowLatency::SleepWatch::GetOtherSleeps();
    return state.set_options && state.sleep && state.set_marker && get_state && get_state(info) == sl::Result::eOk && info.lowLatencyAvailable;
 #else

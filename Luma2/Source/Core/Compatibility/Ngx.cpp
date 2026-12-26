@@ -15,8 +15,12 @@
 #include "../../../../Source/External/NGX/nvsdk_ngx.h"
 #undef NGX_ENABLE_DEPRECATED_SHUTDOWN
 #include "Effects/SuperResolution/NgxUsers.hpp"
+#include "Effects/SuperResolution/Vulkan/VulkanNgxApi.hpp"
+#include "Effects/SuperResolution/Vulkan/VulkanNgxSession.hpp"
 
 #include "Compatibility/ModuleHooks.hpp"
+#include "Compatibility/Vulkan/VulkanCompatibility.hpp"
+#include "Hooks/HookManager.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Log/Log.hpp"
 #include "Utils/Strings.hpp"
@@ -51,6 +55,7 @@ constexpr std::array RESOURCES = {
 };
 
 std::atomic<bool> hooked = false;
+std::atomic<bool> vulkan_hooked = false;
 std::atomic<bool> logged_hdr_override = false;
 
 // A parameter block can be reused across features. Only change fields we can restore.
@@ -119,9 +124,10 @@ Result CreateSuperSampling(Parameters& params, Handle** out, auto&& create)
 template <typename Resource, auto FindMirror>
 struct Mirrors
 {
+   static constexpr bool ANY_BLOCK = false;
    Changes<Resource*, RESOURCES.size()> changes;
 
-   explicit Mirrors(Parameters& params) : changes{params}
+   Mirrors(Parameters& params, const void*) : changes{params}
    {
       if (!ShouldMirrorResources())
          return;
@@ -135,10 +141,34 @@ struct Mirrors
    }
 };
 
-template <typename Resources>
-Result EvaluateSuperSampling(Parameters& params, auto&& evaluate)
+// The upgraded images with their real formats, while it lives
+struct RealFormats
 {
-   const Resources resources(params);
+   // A block Luma doesn't know would leave the wrong format in. They're all NGX's own allocations, none is really const.
+   static constexpr bool ANY_BLOCK = true;
+   Changes<void*, RESOURCES.size()> changes;
+   std::array<NVSDK_NGX_Resource_VK, RESOURCES.size()> copies;
+
+   RealFormats(Parameters& params, VkCommandBuffer command_buffer) : changes{params}
+   {
+      for (const char* key : RESOURCES)
+      {
+         void* value = nullptr;
+         if (params.Get(key, &value) != SUCCESS || !value)
+            continue;
+         NVSDK_NGX_Resource_VK& copy = copies[changes.count];
+         copy = *static_cast<const NVSDK_NGX_Resource_VK*>(value);
+         NVSDK_NGX_ImageViewInfo_VK& view = copy.Resource.ImageViewInfo;
+         if (copy.Type == NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW && Compatibility::Vulkan::CorrectFormat(command_buffer, view.Image, view.Format))
+            changes.Set(key, value, &copy);
+      }
+   }
+};
+
+template <typename Resources>
+Result EvaluateSuperSampling(Parameters& params, auto* context, auto&& evaluate)
+{
+   const Resources resources(params, context);
    if (resources.changes.count)
       RecordMirroredResource(resources.changes.count);
    Changes<float, 1> exposure{params};
@@ -167,6 +197,21 @@ Microsoft::WRL::ComPtr<ID3D12Device> GetDevice(ID3D12GraphicsCommandList* list)
    return device;
 }
 
+struct VulkanDevice
+{
+   VkDevice handle = VK_NULL_HANDLE;
+
+   VkDevice Get() const { return handle; }
+
+   explicit operator bool() const { return handle != VK_NULL_HANDLE; }
+};
+
+VulkanDevice GetDevice(VkCommandBuffer command_buffer)
+{
+   const auto dispatch = Hooks::Vulkan::FindDevice(command_buffer);
+   return {dispatch ? dispatch->device : VK_NULL_HANDLE};
+}
+
 // Luma's own users of the API's NGX, which ends for them too when the game shuts it down
 template <Effects::SR::NgxUsers::Users& USERS>
 struct LumaUsers
@@ -174,8 +219,20 @@ struct LumaUsers
    static std::unique_lock<std::mutex> Lock() { return std::unique_lock(USERS.mutex); }
 
    static bool HasAny() { return USERS.count != 0; }
+
+   static void OnKept(const void*) {} // NGX has references to the device
 };
 
+struct LumaVulkanUsers
+{
+   static std::unique_lock<std::mutex> Lock() { return Effects::SR::Vulkan::NgxSession::LockCalls(); }
+
+   static bool HasAny() { return Effects::SR::Vulkan::NgxSession::HasUsers(); }
+
+   static void OnKept(VkDevice device) { Effects::SR::Vulkan::NgxSession::SetStarted(device); }
+};
+
+// VkCommandBuffer and VkDevice are pointers too
 template <typename Context, typename Device, typename Resources, typename OwnUsers>
 struct Adapter
 {
@@ -254,7 +311,7 @@ struct Adapter
       }
       // Evaluation accepts const parameters. Only the same mutable block seen at creation can be edited.
       decltype(GetDevice(context)) device;
-      if (!instance.params || params != instance.params)
+      if (!instance.params || (params != instance.params && !Resources::ANY_BLOCK))
          return forward();
       {
          Hooks::Scope::Guard scope;
@@ -262,7 +319,7 @@ struct Adapter
       }
       if (device.Get() != instance.device)
          return forward();
-      return EvaluateSuperSampling<Resources>(*instance.params, forward);
+      return EvaluateSuperSampling<Resources>(const_cast<Parameters&>(*params), context, forward);
    }
 
    static Result NVSDK_CONV Release(Handle* handle)
@@ -308,8 +365,16 @@ struct Adapter
          return result;
       if (!by_luma)
          game_session = false;
+      if (kept && device)
+         OwnUsers::OnKept(device);
       std::scoped_lock lock(mutex);
-      std::erase_if(instances, [device](const auto& item) { return !device || item.second.device == device; });
+      std::erase_if(instances, [&](const auto& item) {
+         if (device && item.second.device != device)
+            return false;
+         if (kept)
+            OwnUsers::OnKept(item.second.device);
+         return true;
+      });
       return result;
    }
 
@@ -330,7 +395,45 @@ struct Adapter
 
 using D11 = Adapter<ID3D11DeviceContext, ID3D11Device, Mirrors<ID3D11Resource, D3D11::FindMirrorResource>, LumaUsers<Effects::SR::NgxUsers::d3d11>>;
 using D12 = Adapter<ID3D12GraphicsCommandList, ID3D12Device, Mirrors<ID3D12Resource, D3D12::FindMirrorResource>, LumaUsers<Effects::SR::NgxUsers::d3d12>>;
+using Vk = Adapter<VkCommandBuffer_T, VkDevice_T, RealFormats, LumaVulkanUsers>;
+
+decltype(&NVSDK_NGX_VULKAN_CreateFeature1) create_vulkan_feature1 = nullptr;
+
+Result NVSDK_CONV CreateVulkanFeature1(VkDevice device, VkCommandBuffer command_buffer, Feature feature, Parameters* params, Handle** out)
+{
+   return Vk::CreateFor(command_buffer, feature, params, out, _ReturnAddress(), [&] { return create_vulkan_feature1(device, command_buffer, feature, params, out); });
+}
+
+void HookVulkan(void* base)
+{
+   if (vulkan_hooked.exchange(true, std::memory_order_acq_rel))
+      return;
+   // The driver's one library, for the game and for Luma: the last to shut NGX down unloads it, and the hooks with it
+   HMODULE pinned = nullptr;
+   GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, static_cast<LPCWSTR>(base), &pinned);
+   ModuleHooks hooks(base);
+   hooks.Add<decltype(Vk::create)>("NVSDK_NGX_VULKAN_CreateFeature", &Vk::Create, Vk::create);
+   hooks.Add("NVSDK_NGX_VULKAN_CreateFeature1", &CreateVulkanFeature1, create_vulkan_feature1);
+   hooks.Add<decltype(Vk::evaluate)>("NVSDK_NGX_VULKAN_EvaluateFeature", &Vk::Evaluate, Vk::evaluate);
+   hooks.Add<decltype(Vk::release)>("NVSDK_NGX_VULKAN_ReleaseFeature", &Vk::Release, Vk::release);
+   hooks.Add<decltype(Vk::shutdown)>("NVSDK_NGX_VULKAN_Shutdown", &Vk::Shutdown, Vk::shutdown);
+   hooks.Add<decltype(Vk::shutdown_device)>("NVSDK_NGX_VULKAN_Shutdown1", &Vk::ShutdownDevice, Vk::shutdown_device);
+   hooks.Add("NVSDK_NGX_VULKAN_AllocateParameters", &Vk::AllocateParameters, Vk::allocate_parameters);
+   hooks.Add("NVSDK_NGX_VULKAN_GetCapabilityParameters", &Vk::GetCapabilityParameters, Vk::get_capability_parameters);
+   hooks.Add("NVSDK_NGX_VULKAN_GetParameters", &Vk::GetParameters, Vk::get_parameters);
+   if (const size_t declared = hooks.Declare())
+   {
+      MarkNgxHooked();
+      Log::Info("Compatibility: declared {} Vulkan NGX exports in _nvngx.dll", declared);
+   }
+}
 } // namespace
+
+void WatchVulkan()
+{
+   if (HMODULE ngx = GetModuleHandleW(L"_nvngx.dll"))
+      HookVulkan(ngx);
+}
 
 bool HasGameD3D11Session()
 {
@@ -342,9 +445,20 @@ bool HasGameD3D12Session()
    return D12::game_session;
 }
 
+bool HasGameVulkanSession()
+{
+   return Vk::game_session;
+}
+
 void OnModuleLoaded(std::wstring_view name, void* base)
 {
-   if (!base || Hooks::Scope::IsActive() || !Utils::Strings::EqualsIgnoreCase(name, L"_nvngx.dll"))
+   if (!base || !Utils::Strings::EqualsIgnoreCase(name, L"_nvngx.dll"))
+      return;
+   // Also when it's Luma that loads it: the game gets the same one later. A game can load it before it has a device.
+   const bool by_luma = Hooks::Scope::IsActive();
+   if (by_luma ? Hooks::GetVulkanDeviceCount() != 0 : GetModuleHandleW(L"vulkan-1.dll") != nullptr)
+      HookVulkan(base);
+   if (by_luma)
       return;
    if (hooked.exchange(true, std::memory_order_acq_rel))
       return;

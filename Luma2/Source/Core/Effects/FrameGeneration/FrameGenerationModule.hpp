@@ -172,6 +172,8 @@ struct RuntimeInfo
 void SetOptions(const Options& options);
 const Options& GetOptions();
 void Register();
+// After the entries every game has
+void RegisterResources();
 bool IsNeeded();
 // The user turned it on and the game doesn't run its own FG
 bool IsSelected();

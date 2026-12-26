@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The game module of the super resolution test: a Luma that gives the TAA of the app to an upscaler -->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <LumaSupportWin32>true</LumaSupportWin32>
+  </PropertyGroup>
+  <Import Project="..\..\..\Props\Luma2.Configurations.props" />
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>18.0</VCProjectVersion>
+    <ProjectGuid>{9d3b0f52-7c41-4b8e-a6f3-2e8c5d10b7a9}</ProjectGuid>
+    <RootNamespace>VulkanSrTest</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+    <LumaDllName>vulkan-1</LumaDllName>
+    <UseLumaDXP>false</UseLumaDXP>
+    <UseLumaSpirv>true</UseLumaSpirv>
+    <UseLumaNGX>true</UseLumaNGX>
+    <UseLumaFSR>false</UseLumaFSR>
+    <UseLumaFSR4>true</UseLumaFSR4>
+    <UseLumaXeSS>true</UseLumaXeSS>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+  </PropertyGroup>
+  <Import Project="..\..\..\Props\Luma2.Common.props" />
+  <Import Project="..\..\..\Props\Luma2.Game.props" />
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="Shared">
+    <Import Project="..\..\Core\Core.vcxitems" Label="Shared" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ItemGroup>
+    <ClCompile Include="Main.cpp" />
+    <ClInclude Include="Steps.hpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

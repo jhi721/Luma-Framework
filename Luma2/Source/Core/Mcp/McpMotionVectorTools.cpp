@@ -10,9 +10,12 @@
 #include <vector>
 
 #include "Effects/MotionVectors/D3D11/D3D11MotionVectors.hpp"
+#include "Effects/MotionVectors/Vulkan/VulkanMotionVectors.hpp"
+#include "Hooks/Vulkan/VulkanTable.hpp"
 #include "Trace/FrameCapture.hpp"
 #include "Utils/Format.hpp"
 #include "Utils/Json.hpp"
+#include "Utils/Vulkan/VulkanFormat.hpp"
 
 namespace Luma {
 namespace Mcp {
@@ -48,6 +51,9 @@ struct MvDevice
    uint32_t frame = 0;
    std::map<std::string, uint32_t> last_stats; // The last complete frame's
    std::vector<MvTexture> textures;
+   // Vulkan's: the passes and pipelines without motion vectors by the reason, and what was copied for the next frame
+   std::map<std::string, uint32_t> refusals;
+   std::optional<uint64_t> history_bytes;
 };
 
 struct MvTotals
@@ -121,8 +127,9 @@ namespace Tools {
 std::string MvPatches(const Request& request)
 {
    std::vector<MV::D3D11::Snapshot> snapshots = MV::D3D11::GetSnapshots();
-   if (snapshots.empty())
-      return Error("this game doesn't use Core's motion vector module (Effects/MotionVectors, D3D11), or has no device yet");
+   std::vector<MV::Vulkan::Snapshot> vulkan_snapshots = MV::Vulkan::GetSnapshots();
+   if (snapshots.empty() && vulkan_snapshots.empty())
+      return Error("this game doesn't use Core's motion vector module (Effects/MotionVectors, D3D11 or Vulkan), or has no device yet");
    const bool refused_only = GetBool(request, "refused_only");
    const auto stage = request.args.find("stage");
    const uint32_t limit = GetNumber(request, "limit", 200, 1, 100000);
@@ -163,6 +170,24 @@ std::string MvPatches(const Request& request)
             shader->variant = std::move(record.variant);
          if (record.patched && vertex)
             shader->camera_offset = record.camera_offset;
+      }
+   }
+   for (MV::Vulkan::Snapshot& snapshot : vulkan_snapshots)
+   {
+      Replies::MvDevice& device = reply.devices.emplace_back(Replies::MvDevice{
+         .api = "Vulkan", .masks_only = snapshot.masks_only, .active = snapshot.active, .frame = snapshot.frame, .last_stats = GetStats(snapshot.last_stats), .history_bytes = snapshot.history_bytes});
+      for (const auto& [name, texture] : snapshot.textures)
+         device.textures.push_back({name, Trace::Capture::GetObjectId(reinterpret_cast<const void*>(uintptr_t(Hooks::Vulkan::ToId(texture.image)))),
+            texture.extent.width, texture.extent.height, std::string(Utils::Format::GetName(Utils::Format::Vulkan::ToDXGI(texture.format)))});
+      for (const MV::Vulkan::RefusalRecord& refusal : snapshot.refusals)
+         device.refusals.emplace(refusal.reason, refusal.count);
+      for (MV::Vulkan::PatchRecord& record : snapshot.shaders)
+      {
+         if (record.stage == ShaderStage::Vertex)
+            (record.patched ? reply.totals.vs_patched : reply.totals.vs_refused)++;
+         else
+            (record.patched ? reply.totals.ps_patched : reply.totals.ps_refused)++;
+         add(record.hash, record.stage, record.patch, record.patched, record.refusal);
       }
    }
    reply.returned = reply.shaders.size();

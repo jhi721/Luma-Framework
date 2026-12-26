@@ -69,6 +69,7 @@ struct TraceEntry
    std::optional<std::string> stage; // The primary shader's (PS, else VS, else CS)
    std::optional<std::string> stages; // Every stage of the call with a shader, "VS PS"
    std::optional<std::string> hash;
+   std::optional<bool> linked; // Vulkan: its pipeline is linked from libraries. The game can go on to an optimized one, whose shaders have other hashes.
    std::optional<std::string> replaced; // none, file
    std::optional<std::string> variant; // original, file
    std::optional<bool> cancelled_or_replaced;
@@ -240,6 +241,9 @@ struct TraceCopy
    std::array<uint64_t, 3> dest_offset = {};
    std::optional<std::array<uint64_t, 6>> source_box;
    std::optional<std::string> resolve_format;
+   std::optional<uint32_t> regions; // More than the one described
+   std::optional<std::array<uint64_t, 6>> dest_box;
+   std::optional<uint64_t> buffer_offset;
 };
 
 struct TraceCpuAccess
@@ -303,6 +307,7 @@ struct TraceGet
    std::optional<std::string> stage;
    std::optional<std::string> stages;
    std::optional<std::string> hash;
+   std::optional<bool> linked;
    std::optional<std::string> replaced;
    std::optional<std::string> variant;
    std::optional<bool> cancelled_or_replaced;
@@ -464,6 +469,8 @@ void WriteSummary(Reply& reply, const Event& event, size_t index)
          reply.variant = GetVariantName(*shader);
       }
    }
+   if (event.linked_pipeline)
+      reply.linked = true;
    if (event.outcome != Trace::Capture::Outcome::Ran)
    {
       constexpr std::string_view OUTCOMES[] = {"", "skipped", "replaced", "skipped_by_trace"};
@@ -794,7 +801,8 @@ std::string TraceGet(const Request& request)
       {
          constexpr std::string_view KINDS[] = {"resource", "region", "resolve", "buffer_region"};
          reply.copy = Replies::TraceCopy{std::string(KINDS[size_t(copy->kind)]), copy->source_subresource, copy->destination_subresource, copy->destination_offset,
-            copy->source_box, copy->kind == Trace::Capture::CopyKind::Resolve ? std::optional(std::string(Utils::Format::GetName(copy->resolve_format))) : std::nullopt};
+            copy->source_box, copy->kind == Trace::Capture::CopyKind::Resolve ? std::optional(std::string(Utils::Format::GetName(copy->resolve_format))) : std::nullopt,
+            copy->regions != 1 ? std::optional(copy->regions) : std::nullopt, copy->destination_box, copy->buffer_offset};
       }
       if (event.copy_scaled)
          reply.copy_scaled = true;

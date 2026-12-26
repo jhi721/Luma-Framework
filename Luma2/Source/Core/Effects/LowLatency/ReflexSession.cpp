@@ -162,6 +162,21 @@ void ReflexSession::Restart()
    mode_presents = 0;
    overridden = false;
 }
+
+void ReflexSession::Retarget()
+{
+   if (state == ReflexState::Unsupported)
+   {
+      // Another owner hasn't been looked for yet
+      state = ReflexState::Inactive;
+      applied_mode = Mode::Off;
+      presents = 0;
+   }
+   else
+      Restart();
+   if (!IsFinal(state) && !backend.GetSleepStatus())
+      state = ReflexState::Unsupported;
+}
 } // namespace LowLatency
 } // namespace Effects
 } // namespace Luma

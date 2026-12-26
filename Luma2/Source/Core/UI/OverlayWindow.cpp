@@ -629,7 +629,7 @@ void DrawInfo(const Trace::Status& status, DeviceData* device_data)
    Widgets::BeginFlexItem();
 #if DEVELOPMENT
    if (Trace::Stats::HasData() &&
-      Widgets::Button("Write API Stats", Widgets::ButtonKind::Secondary, "Writes Luma/Dump/D3D12Stats.json (also written with each frame capture): what the game does with its API, for porting research"))
+      Widgets::Button("Write API Stats", Widgets::ButtonKind::Secondary, "Writes Luma/Dump/D3D12Stats.json or VulkanStats.json (also written with each frame capture): what the game does with its API, for porting research"))
       Trace::Stats::Write();
 #endif
    DrawAbout(true, device_data);
@@ -694,7 +694,7 @@ bool IsTabVisible(Tab tab)
    case Tab::Shaders: return Shaders::IsSupported();
    case Tab::Patches: return Shaders::Patching::IsSupported();
    case Tab::Resources: return Resources::Mirrors::IsSupported();
-   case Tab::Trace: return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12});
+   case Tab::Trace: return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan});
    case Tab::Profile: return true;
 #endif
 #if DEVELOPMENT || TEST

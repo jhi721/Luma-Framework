@@ -47,7 +47,7 @@ const std::array SETTINGS = {
       .tooltip = "Luma's 16x anisotropic copies of the game's anisotropic samplers, with a LOD bias for the render resolution, in place of the game's.",
       .section = Settings::Section::Resources,
       .default_value = true,
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12}) && IsNeeded(); },
+      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan}) && IsNeeded() && !options.bias_only; },
    },
 };
 
@@ -59,7 +59,7 @@ const std::array DEVELOPMENT_SETTINGS = {
       .section = Settings::Section::Resources,
       .visibility = Settings::Visibility::Development,
       .default_value = false,
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12}) && IsNeeded(); },
+      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan}) && IsNeeded(); },
    },
    Settings::Setting{
       .key = Resources::Keys::SAMPLERS_BIAS.key,
@@ -70,7 +70,7 @@ const std::array DEVELOPMENT_SETTINGS = {
       .default_value = 0.f,
       .range = Settings::Range{-4.f, 4.f},
       .format = "%.2f",
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12}) && IsNeeded(); },
+      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan}) && IsNeeded(); },
    },
 };
 

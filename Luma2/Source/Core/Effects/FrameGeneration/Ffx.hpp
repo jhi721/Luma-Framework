@@ -35,7 +35,7 @@ struct Versions
    uint64_t Select(const FrameConstants& frame) const { return frame.has_camera_matrices && ml ? ml : analytical; }
 };
 
-// Those the device can run. `device` is the ID3D12Device.
+// Those the device can run. `device` is the ID3D12Device or the VkDeviceContext.
 Versions FindVersions(const Api& api, void* device);
 
 // FfxApiCreateContextFramegenerationFlags

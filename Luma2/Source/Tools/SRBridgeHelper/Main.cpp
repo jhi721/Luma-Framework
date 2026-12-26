@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <expected>
@@ -21,6 +22,8 @@
 
 #include "Effects/FrameGeneration/FGBridgeProtocol.hpp"
 #include "FrameGeneration.hpp"
+#include "ShaderCompiler.hpp"
+#include "Shaders/ShaderCompilerProtocol.hpp"
 
 // Core's game registration entry point. The helper never starts the game hooks.
 namespace Luma::Game {
@@ -44,6 +47,14 @@ Handle Duplicate(HANDLE parent, uint64_t value)
    return Handle(result);
 }
 
+// Moves a new handle of this process to the game's
+uint64_t Give(HANDLE parent, HANDLE handle)
+{
+   HANDLE result = nullptr;
+   DuplicateHandle(GetCurrentProcess(), handle, parent, &result, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+   return uintptr_t(result);
+}
+
 // For Prepare. Its content doesn't matter, but for an exposure that isn't 0.
 ComPtr<ID3D11Texture2D> CreateInput(ID3D11Device* device, ID3D11DeviceContext* context, const TextureInfo& info)
 {
@@ -65,11 +76,12 @@ struct Renderer
 {
    ComPtr<ID3D11Device5> device;
    ComPtr<ID3D11DeviceContext4> context;
-   ComPtr<ID3D11Fence> fence;
+   ComPtr<ID3D11Fence> fence, output_fence; // What it waits for and what it signals: one, unless they're the helper's
    Native::Backends backends;
    ComPtr<ID3D11Texture2D> textures[TEXTURES];
    uint32_t generation = 0;
    bool starts_over = false; // The histories have a Prepare's frames
+   bool creates = false; // The textures and the fences are the helper's
 
    ~Renderer()
    {
@@ -93,9 +105,21 @@ struct Renderer
       ComPtr<ID3D11DeviceContext> immediate;
       if (FAILED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels, UINT(std::size(levels)), D3D11_SDK_VERSION, &base, nullptr, &immediate)) || FAILED(immediate.As(&context)) || FAILED(base.As(&device)))
          return false;
-      const Handle shared = Duplicate(parent, message.fence);
-      if (!shared.IsValid() || FAILED(device->OpenSharedFence(shared.Get(), IID_PPV_ARGS(&fence))))
-         return false;
+      creates = !message.fence;
+      if (creates)
+      {
+         message.fence = CreateFence(parent, fence);
+         message.output_fence = CreateFence(parent, output_fence);
+         if (!message.fence || !message.output_fence)
+            return false;
+      }
+      else
+      {
+         const Handle shared = Duplicate(parent, message.fence);
+         if (!shared.IsValid() || FAILED(device->OpenSharedFence(shared.Get(), IID_PPV_ARGS(&fence))))
+            return false;
+         output_fence = fence;
+      }
 
       Allocator::CreateDeviceObjects(device.Get());
       Providers::ForEach(backends, [&](auto& provider) {
@@ -107,6 +131,46 @@ struct Renderer
       });
       if (auto* interop = Interop::GetOrCreate(device.Get()))
          interop->depth_already_converted = true;
+      return true;
+   }
+
+   // Its handle in the game's process, 0 without one
+   uint64_t CreateFence(HANDLE parent, ComPtr<ID3D11Fence>& created) const
+   {
+      HANDLE shared = nullptr;
+      const bool ok = SUCCEEDED(device->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&created))) && SUCCEEDED(created->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &shared));
+      return ok ? Give(parent, shared) : 0;
+   }
+
+   // The textures of the frames after this one.
+   bool CreateTextures(HANDLE parent, Message& message)
+   {
+      ++message.generation; // The providers start over
+      std::ranges::fill(message.textures, 0);
+      for (size_t i = 0; i < TEXTURES; ++i)
+      {
+         textures[i].Reset();
+         const TextureInfo& info = message.create[i];
+         if (!info.width)
+            continue;
+         const D3D11_TEXTURE2D_DESC desc = {info.width, info.height, 1, 1, DXGI_FORMAT(info.format), {1, 0}, D3D11_USAGE_DEFAULT,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET, 0, D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED};
+         ComPtr<IDXGIResource1> resource;
+         HANDLE shared = nullptr;
+         HRESULT hr = device->CreateTexture2D(&desc, nullptr, &textures[i]);
+         if (SUCCEEDED(hr))
+            hr = textures[i].As(&resource);
+         if (SUCCEEDED(hr))
+            hr = resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &shared);
+         if (FAILED(hr))
+         {
+            Luma::Log::Warning("SR bridge: no texture {} for the game (hr=0x{:08X}, {}x{}, fmt={})", i, uint32_t(hr), info.width, info.height, info.format);
+            return false;
+         }
+         message.textures[i] = Give(parent, shared);
+         if (!message.textures[i])
+            return false;
+      }
       return true;
    }
 
@@ -130,7 +194,7 @@ struct Renderer
       DrawInputs<ID3D11Resource> inputs;
       for (size_t i = 0; i < TEXTURES; ++i)
       {
-         if (generation != message.generation)
+         if (!creates && generation != message.generation)
          {
             textures[i].Reset();
             if (message.textures[i])
@@ -151,7 +215,7 @@ struct Renderer
       generation = message.generation;
       Providers::ReleaseUnselected(backends, Type(message.provider), Luma::Resources::Pool::GetOptions().idle_evict_frames,
          [](auto& provider) { ReleaseResources(provider.state); });
-      if (const HRESULT signaled = context->Signal(fence.Get(), message.input_value + 1); FAILED(signaled))
+      if (const HRESULT signaled = context->Signal(output_fence.Get(), message.input_value + 1); FAILED(signaled))
          return std::unexpected(std::format("it couldn't signal the game (0x{:08X})", uint32_t(signaled)));
       context->Flush();
       return {};
@@ -238,7 +302,9 @@ int Run(HANDLE parent, HANDLE request, HANDLE reply, Message& message)
       if (result != WAIT_OBJECT_0 + 1)
          return 4;
       std::expected<void, std::string> drawn;
-      if (message.command == Command::Prepare)
+      if (message.command == Command::Create && renderer.creates)
+         message.success = renderer.CreateTextures(parent, message);
+      else if (message.command == Command::Prepare)
          message.success = renderer.Prepare(message);
       else if (message.command == Command::Draw)
          drawn = renderer.DrawFrame(parent, message);
@@ -270,6 +336,19 @@ int Run(HANDLE parent, HANDLE request, HANDLE reply, Message& message)
 int wmain(int argc, wchar_t** argv)
 {
    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+   if (argc >= 3 && std::wstring_view(argv[1]) == Luma::Shaders::Compiler::Bridge::HELPER_ARGUMENT)
+   {
+      namespace Bridge = Luma::Shaders::Compiler::Bridge;
+      if (argc != 6 || wcstoul(argv[2], nullptr, 10) != Bridge::VERSION)
+         return int(Bridge::EXIT_OTHER_VERSION);
+      const DWORD parent_id = wcstoul(argv[3], nullptr, 10);
+      const Handle parent(OpenProcess(PROCESS_DUP_HANDLE | SYNCHRONIZE, FALSE, parent_id));
+      const Handle ready = parent.IsValid() ? Duplicate(parent.Get(), wcstoull(argv[4], nullptr, 10)) : Handle();
+      if (!ready.IsValid())
+         return int(GetLastError());
+      Luma::System::Paths::Initialize(); // Where DXC is. No log of its own: the replies have the errors, and another helper may write that file.
+      return RunShaderCompiler(parent.Get(), parent_id, ready.Get(), argv[5]);
+   }
    const bool generates_frames = argc == 4 && std::wstring_view(argv[1]) == Luma::Effects::FG::Bridge::HELPER_ARGUMENT;
    if (argc != 5 && !generates_frames)
       return 1;

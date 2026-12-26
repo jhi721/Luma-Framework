@@ -277,6 +277,47 @@ void LoadReShade()
       Log::Warning("ReShade64.dll in DLSS-G's directory didn't load (error {})", GetLastError());
 }
 
+// For a game that has no D3D device: the textures and the fences, and their handles in its process
+bool CreateShared(const Gpu& gpu, HANDLE parent, Message& message, std::span<SlotTextures, SLOTS> textures, ComPtr<ID3D12Fence>& fence_in, ComPtr<ID3D12Fence>& fence_out)
+{
+   const auto give = [&](ID3D12DeviceChild* object, uint64_t& given) {
+      HANDLE shared = nullptr, result = nullptr;
+      if (FAILED(gpu.device->CreateSharedHandle(object, nullptr, GENERIC_ALL, nullptr, &shared)))
+         return false;
+      const bool moved = DuplicateHandle(GetCurrentProcess(), shared, parent, &result, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+      given = uintptr_t(result);
+      return moved;
+   };
+   const auto create_texture = [&](uint32_t index, ComPtr<ID3D12Resource>& texture) {
+      constexpr D3D12_HEAP_PROPERTIES HEAP = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+      D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = message.width, .Height = message.height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT(message.format), .SampleDesc = {.Count = 1}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+      if (index == DEPTH)
+      {
+         desc.Width = message.input_width;
+         desc.Height = message.input_height;
+         desc.Format = DXGI_FORMAT(message.depth_format);
+      }
+      else if (index == MOTION_VECTORS)
+      {
+         desc.Width = message.motion_vectors_width;
+         desc.Height = message.motion_vectors_height;
+         desc.Format = DXGI_FORMAT(message.motion_vectors_format);
+      }
+      else if (index == UI)
+         desc.Format = DXGI_FORMAT(message.ui_format);
+      const HRESULT result = gpu.device->CreateCommittedResource(&HEAP, D3D12_HEAP_FLAG_SHARED, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&texture));
+      if (FAILED(result))
+         Log::Error("D3D12 refused a shared {}x{} texture (format {}, 0x{:08X})", desc.Width, desc.Height, int(desc.Format), uint32_t(result));
+      return SUCCEEDED(result);
+   };
+   for (uint32_t slot = 0; slot < SLOTS; slot++)
+      for (uint32_t i = 0; i < TEXTURE_COUNT; i++)
+         if (IsUsed(message, i) && (!create_texture(i, textures[slot][i]) || !give(textures[slot][i].Get(), message.textures[slot][i])))
+            return false;
+   return SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence_in))) && give(fence_in.Get(), message.fence_in) &&
+      SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence_out))) && give(fence_out.Get(), message.fence_out);
+}
+
 // The oldest frame after `last`. One the game is still writing is newer than all that are ready.
 const FrameMessage* FindNextFrame(const Message& message, uint64_t last)
 {
@@ -315,8 +356,9 @@ int Generate(HANDLE parent, Message& message)
    SlotTextures textures[SLOTS];
    ComPtr<ID3D12Fence> fence_in, fence_out;
    const Handle frames = duplicate(message.frames);
-   bool opened = frames.IsValid() && open(message.fence_in, fence_in) && open(message.fence_out, fence_out);
-   for (uint32_t slot = 0; slot < SLOTS; slot++)
+   const bool creates = message.fence_in == 0;
+   bool opened = frames.IsValid() && (creates || (open(message.fence_in, fence_in) && open(message.fence_out, fence_out)));
+   for (uint32_t slot = 0; slot < SLOTS && !creates; slot++)
       for (uint32_t i = 0; i < TEXTURE_COUNT; i++)
          opened = opened && (!IsUsed(message, i) || open(message.textures[slot][i], textures[slot][i]));
    if (!opened)
@@ -326,6 +368,8 @@ int Generate(HANDLE parent, Message& message)
    Dlss dlss;
    if (!(is_dlss ? dlss.Create(gpu, message) : fsr.Create(gpu, message)))
       return fail("Frame generation didn't start");
+   if (creates && !CreateShared(gpu, parent, message, textures, fence_in, fence_out))
+      return fail("The shared textures weren't made");
    Log::Info("Ready: {}, {}x{}, format {}, {}, {} generated per rendered frame (up to {})", message.version_name, message.width, message.height, message.format, message.hdr ? "HDR" : "SDR", message.generated_frames, message.max_generated);
    message.state.store(HelperState::Ready, std::memory_order_release);
 

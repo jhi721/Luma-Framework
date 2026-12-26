@@ -26,6 +26,7 @@ enum class Status : uint8_t
    Pending,
    Installed,
    Failed,
+   Missing, // Optional, and not there
    Unloaded, // Its address was in a dll that's gone: whoever finds the function again declares it again
 };
 
@@ -250,8 +251,8 @@ Result Install(Entry& entry, void* target)
    const Hook& hook = entry.hook;
    if (!target)
    {
-      entry.status = Status::Failed;
-      return {"not available", true};
+      entry.status = hook.optional ? Status::Missing : Status::Failed;
+      return {"not available", !hook.optional};
    }
 
    State& state = GetState();

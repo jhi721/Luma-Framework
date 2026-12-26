@@ -9,6 +9,7 @@
 #include "Compatibility/CompatibilityModule.hpp"
 #include "Compatibility/ReShade/AddonEvents.hpp"
 #include "Compatibility/ReShade/ReShade.hpp"
+#include "Compatibility/ReShade/Vulkan/VulkanReShade.hpp"
 #include "Hooks/ThirdPartyModules.hpp"
 #include "Hooks/HookManager.hpp"
 #include "Log/Log.hpp"
@@ -34,7 +35,7 @@ using LdrDllNotificationFunction = VOID(CALLBACK*)(ULONG reason, const LdrDllNot
 using LdrRegisterDllNotificationFunction = NTSTATUS(NTAPI*)(ULONG flags, LdrDllNotificationFunction callback, PVOID context, PVOID* cookie);
 using LdrUnregisterDllNotificationFunction = NTSTATUS(NTAPI*)(PVOID cookie);
 
-constexpr std::array<std::wstring_view, 2> GRAPHICS_MODULES = {L"d3d11.dll", L"d3d12.dll"};
+constexpr std::array<std::wstring_view, 3> GRAPHICS_MODULES = {L"d3d11.dll", L"d3d12.dll", L"vulkan-1.dll"};
 
 void* notification_cookie = nullptr;
 
@@ -71,6 +72,7 @@ VOID CALLBACK OnDllNotification(ULONG reason, const LdrDllNotificationData* data
       Hooks::OnModuleUnloaded(data->dll_base, data->size_of_image);
       Hooks::ThirdPartyModules::OnModuleUnloaded(data->dll_base);
       Compatibility::ReShade::AddonEvents::OnModuleUnloaded(data->dll_base);
+      Compatibility::ReShade::Vulkan::OnModuleUnloaded(data->dll_base);
       return;
    }
    if (reason != LDR_DLL_NOTIFICATION_REASON_LOADED)
@@ -84,6 +86,7 @@ VOID CALLBACK OnDllNotification(ULONG reason, const LdrDllNotificationData* data
    {
       Hooks::OnModuleLoaded(name);
       Compatibility::OnModuleLoaded(name, data->dll_base);
+      Compatibility::ReShade::OnModuleLoaded(name, data->dll_base);
    }
 }
 

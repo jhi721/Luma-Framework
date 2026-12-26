@@ -24,8 +24,8 @@ struct Result
 {
    State state = State::Idle;
    bool cached = false;
-   std::string tool; // "cmd_Decompiler.exe" or "decomp.exe"
-   std::string hlsl;
+   std::string tool; // "cmd_Decompiler.exe", "decomp.exe" or "spirv-cross.exe"
+   std::string hlsl; // GLSL for SPIR-V that HLSL has no words for
    std::string error;
 };
 

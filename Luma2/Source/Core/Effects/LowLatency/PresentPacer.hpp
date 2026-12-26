@@ -16,8 +16,10 @@
 namespace Luma {
 namespace Effects {
 namespace LowLatency {
+struct VulkanPresent;
+
 // What a swapchain presents with
-using PresentQueue = std::variant<ID3D11Device*, ID3D12CommandQueue*>;
+using PresentQueue = std::variant<ID3D11Device*, ID3D12CommandQueue*, VulkanPresent*>;
 
 // The GPU's end of each frame, by the API's fences
 class FrameEnds
@@ -45,6 +47,8 @@ public:
    void BeginPresent(const PresentQueue& queue);
    // Right after it returned: sleeps until the game should start its next frame, if BeginPresent ran for this one
    void FinishPresent();
+   // The next present starts it again. On Vulkan it waits for the GPU's end of the last one.
+   void Stop();
 
    // Fences don't work here (Windows older than 10 1703, for D3D11). Known after the first present.
    bool IsUnsupported() const { return unsupported; }
@@ -56,7 +60,6 @@ public:
 
 private:
    bool Start(const PresentQueue& queue);
-   void Stop();
    void Watch();
    // Bounded, so a removed device can't hang the game
    bool WaitForEnd(uint64_t id);

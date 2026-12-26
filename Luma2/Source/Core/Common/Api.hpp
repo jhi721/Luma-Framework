@@ -12,10 +12,11 @@ enum class Api : uint8_t
 {
    D3D11 = 0,
    D3D12 = 1,
+   Vulkan = 2,
    Count,
 };
 
-inline constexpr auto ALL_APIS = std::array{Api::D3D11, Api::D3D12};
+inline constexpr auto ALL_APIS = std::array{Api::D3D11, Api::D3D12, Api::Vulkan};
 inline constexpr size_t API_COUNT = ALL_APIS.size();
 
 constexpr std::string_view GetName(Api api)
@@ -24,6 +25,7 @@ constexpr std::string_view GetName(Api api)
    {
    case Api::D3D11: return "D3D11";
    case Api::D3D12: return "D3D12";
+   case Api::Vulkan: return "Vulkan";
    case Api::Count: break;
    }
    return "unknown";

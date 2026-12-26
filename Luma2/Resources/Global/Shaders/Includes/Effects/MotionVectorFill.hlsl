@@ -19,12 +19,18 @@ bool IsObjectMotion(float2 motion)
 
 // The camera motion of a pixel: its device depth reprojected from the current to the previous frame's camera ("reprojection":
 // current clip space to the previous frame's, column vectors). "jitter_ndc": this frame's projection jitter, in the depth, not in
-// the motion vectors. Previous minus current, UV space, like the patched draws.
+// the motion vectors. Previous minus current, UV space, like the patched draws. Vulkan's clip space is y down
+// (MOTION_VECTOR_NDC_Y_DOWN), unless the game's viewports are upside down.
 float2 CameraMotion(uint2 pixel, uint2 size, float4x4 reprojection, float2 jitter_ndc, float depth)
 {
-   const float4 current = float4((pixel + 0.5) / size * float2(2.0, -2.0) + float2(-1.0, 1.0) - jitter_ndc, depth, 1.0);
+#ifdef MOTION_VECTOR_NDC_Y_DOWN
+   const float2 y_sign = 1.0;
+#else
+   const float2 y_sign = float2(1.0, -1.0);
+#endif
+   const float4 current = float4(((pixel + 0.5) / size * 2.0 - 1.0) * y_sign - jitter_ndc, depth, 1.0);
    const float4 previous = mul(reprojection, current);
-   return (previous.xy / previous.w - current.xy) * float2(0.5, -0.5);
+   return (previous.xy / previous.w - current.xy) * 0.5 * y_sign;
 }
 
 void WriteCameraMotion(RWTexture2D<float2> motion_vectors, uint2 pixel, uint2 size, float4x4 reprojection, float2 jitter_ndc, float depth)

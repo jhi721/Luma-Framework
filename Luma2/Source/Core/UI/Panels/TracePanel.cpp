@@ -27,6 +27,7 @@
 #include "Shaders/ShaderDatabase.hpp"
 #include "Shaders/ShaderDecompiler.hpp"
 #include "Shaders/ShaderVariants.hpp"
+#include "Shaders/Vulkan/VulkanPurple.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Trace/CbufferTracker.hpp"
 #include "Trace/Cbuffers.hpp"
@@ -638,7 +639,9 @@ void DrawShader(const Trace::Capture::Shader& shader)
          live->skip_draws = (action == 1);
          Shaders::Variants::SetDrawPurple(*live, action == 2);
       }
-      Widgets::Tooltip("Normal: run shader | Skip: skip its draws | Purple: draw magenta debug shader");
+      Widgets::Tooltip("Normal: run shader | Skip: skip its draws | Purple: draw magenta debug shader. On Vulkan the game's shader writes magenta to its float targets or images.");
+      if (const std::string error = live->draw_purple ? Shaders::Variants::Vulkan::GetPurpleError(live->hash) : std::string(); !error.empty())
+         Widgets::TextDim(std::format("Not purple: {}", error));
    }
    ImGui::PopID();
 }
@@ -1123,7 +1126,7 @@ void DrawDisassemblyTab(const Event& event)
       if (bytecode.empty())
          cached_disasm_text = std::format("No {} bytecode available for 0x{:08X}.", SOURCES[size_t(disasm_source)], shader->hash);
       else
-         cached_disasm_text = Shaders::Compiler::Disassemble(bytecode).value_or("Disassembly failed (DXBC requires D3DCompiler_47.dll; DXIL requires dxcompiler.dll).");
+         cached_disasm_text = Shaders::Compiler::Disassemble(bytecode).value_or("Disassembly failed (DXBC requires D3DCompiler_47.dll, DXIL dxcompiler.dll, SPIR-V the Vulkan SDK).");
    }
    ImGui::SameLine();
    if (Widgets::Button(std::format("{} Copy", Icons::COPY), Widgets::ButtonKind::Secondary, "Copies the disassembly text to the clipboard"))
@@ -1198,7 +1201,7 @@ void DrawHlslTab(const Event& event)
    ImGui::SameLine();
    if (result.state != Shaders::Decompiler::State::Running &&
       Widgets::Button(result.state == Shaders::Decompiler::State::Ready ? std::format("{} Re-decompile", Icons::RELOAD) : std::format("{} Decompile", Icons::CODE),
-         Widgets::ButtonKind::Primary, "Runs 3DMigoto cmd_Decompiler.exe (DXBC) or RenoDX decomp.exe --flatten --use-do-while (DXIL) asynchronously"))
+         Widgets::ButtonKind::Primary, "Runs 3DMigoto cmd_Decompiler.exe (DXBC), RenoDX decomp.exe --flatten --use-do-while (DXIL) or the Vulkan SDK's spirv-cross.exe (SPIR-V) asynchronously"))
    {
       Shaders::Bytecode bytes;
       if (hlsl_source == 0 && live)
@@ -1264,7 +1267,9 @@ void DrawResourceEvent(const Event& event, size_t index)
       std::vector<PropertyRow> rows = {
          {"Index", std::to_string(index)},
          {"Function", event.name},
-         {"Thread", event.command_list_id.empty() ? std::format("{}{}", event.thread, event.deferred ? " (deferred context)" : " (immediate context)") : std::format("{} (command list {}, queue {})", event.thread, event.command_list_id, event.queue)},
+         {"Thread", event.command_list_id.empty() ? std::format("{}{}", event.thread, event.cpu_access && event.cpu_access->api_function.starts_with("vk") ? "" : event.deferred ? " (deferred context)"
+                                                                                                                                                                                 : " (immediate context)")
+                                                  : std::format("{} (command list {}, queue {})", event.thread, event.command_list_id, event.queue)},
       };
       if (const std::optional<Trace::Capture::Copy>& copy = event.copy)
       {
@@ -1289,6 +1294,15 @@ void DrawResourceEvent(const Event& event, size_t index)
                rows.push_back({"Source box", std::format("{}, {}, {} to {}, {}, {}", box[0], box[1], box[2], box[3], box[4], box[5])});
             }
          }
+         if (copy->destination_box)
+         {
+            const std::array<uint64_t, 6>& box = *copy->destination_box;
+            rows.push_back({"Destination box", std::format("{}, {}, {} to {}, {}, {}", box[0], box[1], box[2], box[3], box[4], box[5])});
+         }
+         if (copy->buffer_offset)
+            rows.push_back({"Buffer offset", std::format("{} bytes", *copy->buffer_offset)});
+         if (copy->regions != 1)
+            rows.push_back({"Regions", std::format("{}, the first is shown", copy->regions)});
          if (copy->kind == Trace::Capture::CopyKind::Resolve)
             rows.push_back({"Resolve format", std::string(Utils::Format::GetName(copy->resolve_format))});
       }
@@ -1477,8 +1491,8 @@ void DrawFilters()
    chip("Unique", unique_only, "Only the first call of each shader");
    chip("Copies", filter.copies, "Lists CopyResource, CopySubresourceRegion, and ResolveSubresource");
    chip("Clears", filter.clears, "Lists ClearRenderTargetView, ClearDepthStencilView, and ClearUnorderedAccessView");
-   chip("CPU Writes", filter.cpu_writes, "Lists Map (write) and UpdateSubresource");
-   chip("CPU Reads", filter.cpu_reads, "Lists Map (read)");
+   chip("CPU Writes", filter.cpu_writes, "Lists Map (write) and UpdateSubresource. On Vulkan vkCmdUpdateBuffer, vkMapMemory, vkUnmapMemory and vkFlushMappedMemoryRanges: what a game writes to coherent memory it keeps mapped can't be seen.");
+   chip("CPU Reads", filter.cpu_reads, "Lists Map (read). On Vulkan vkInvalidateMappedMemoryRanges.");
    chip("Buffers", filter.buffer_writes, "Also lists CPU reads/writes to buffers (cbuffer uploads, many per frame).");
    chip("Third-party", filter.third_party, "Lists game draws intercepted by ReShade add-ons and third-party present work.");
    if (!last_tracked_resource.empty())
@@ -1595,6 +1609,8 @@ void DrawDebugDrawBar()
 
    if (const std::string problem = Trace::DebugDraw::GetProblem(); !problem.empty())
       Widgets::TextDim(std::format("Not shown: {}", problem));
+   if (const std::string problem = Trace::DebugDraw::GetOptionProblem(); !problem.empty())
+      Widgets::TextDim(std::format("Not applied: {}", problem));
 
    float line_used = 0.f;
    const auto flag_chip = [&](std::string_view label, bool& value, std::string_view tooltip) {
@@ -1635,7 +1651,7 @@ void DrawDebugDrawBar()
    {
       if (Trace::DebugDraw::HasCallOptions(Shaders::GetShownStore().get()))
       {
-         flag_chip("Freeze Inputs", opts.freeze_inputs, "Freezes the pass inputs/cbuffers so you can live-edit the shader");
+         flag_chip("Freeze Inputs", opts.freeze_inputs, "Freezes the pass inputs/cbuffers so you can live-edit the shader. On Vulkan: textures, uniform and read only storage buffers and push constants.");
          flag_chip("Disable Blends", opts.disable_blends, "Disables HW blending on the target draw to inspect raw PS output");
          flag_chip("Replaced Pass", opts.replaced_pass, "Inspect the replaced pass output instead of the original game pass");
       }

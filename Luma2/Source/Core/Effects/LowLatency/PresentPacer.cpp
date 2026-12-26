@@ -5,6 +5,8 @@
 
 #include <wrl/client.h>
 
+#include "Effects/LowLatency/Vulkan/VulkanFrameEnds.hpp"
+
 using Microsoft::WRL::ComPtr;
 
 namespace Luma {
@@ -64,6 +66,8 @@ private:
 // Null if fences don't work here
 std::unique_ptr<FrameEnds> CreateFrameEnds(const PresentQueue& queue)
 {
+   if (VulkanPresent* const* present = std::get_if<VulkanPresent*>(&queue))
+      return VulkanFrameEnds::Create((*present)->dispatch);
    auto ends = std::make_unique<D3DFrameEnds>();
    if (!ends->Start(queue))
       return nullptr;

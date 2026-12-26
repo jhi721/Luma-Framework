@@ -55,6 +55,8 @@ void BumpSettingsStamp();
 uint64_t GetSettingsStamp();
 
 std::vector<Shaders::Request> GetRequests();
+// Of LumaComposition (Display::Composition)
+uint32_t GetCompositionSlot();
 std::vector<Shaders::Compiler::Define> GetDefines(Api api = Api::D3D11);
 // LumaSettings 0, LumaData 1, other entries none: D3D12 binds them at Luma's root parameters, in this order
 std::optional<uint32_t> GetRootIndex(uint32_t entry);

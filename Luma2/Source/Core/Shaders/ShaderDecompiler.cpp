@@ -16,6 +16,7 @@
 #include "Shaders/ShaderCompiler.hpp"
 #include "Shaders/ShaderContainer.hpp"
 #include "Shaders/ShaderDefines.hpp"
+#include "Shaders/ShaderSpirv.hpp"
 #include "System/JobQueue.hpp"
 #include "System/Modules.hpp"
 #include "System/Paths.hpp"
@@ -101,6 +102,34 @@ bool RunProcessCapture(const std::wstring& command_line, const std::filesystem::
    return true;
 }
 
+// With the Vulkan SDK's SPIRV-Cross. HLSL has no ray tracing or mesh shaders there: GLSL then.
+Result DecompileSpirv(const std::filesystem::path& tool, const std::filesystem::path& code, const std::filesystem::path& output)
+{
+   Result result = {.state = State::Failed, .tool = "spirv-cross.exe"};
+   for (const std::wstring_view language : {L"--hlsl --shader-model 60", L"-V --version 460 --no-es"})
+   {
+      std::string messages;
+      DWORD exit_code = 1;
+      const std::wstring command = std::format(L"\"{}\" \"{}\" {} --output \"{}\"", tool.wstring(), code.wstring(), language, output.wstring());
+      if (!RunProcessCapture(command, code.parent_path(), messages, exit_code))
+      {
+         result.error = std::format("Failed to launch {}", Utils::Strings::ToUtf8(tool));
+         return result;
+      }
+      std::error_code error;
+      result.hlsl = exit_code == 0 ? ReadTextFile(output).value_or("") : "";
+      std::filesystem::remove(output, error);
+      if (!result.hlsl.empty())
+      {
+         result.state = State::Ready;
+         result.error.clear();
+         return result;
+      }
+      result.error += std::format("{}{} exited with code {}: {}", result.error.empty() ? "" : "\n", result.tool, exit_code, messages);
+   }
+   return result;
+}
+
 Result DecompileSync(const std::string& key, const Bytecode& bytecode)
 {
    std::scoped_lock tool_lock(tool_mutex);
@@ -121,16 +150,18 @@ Result DecompileSync(const std::string& key, const Bytecode& bytecode)
       return {.state = State::Ready, .cached = true, .tool = "cache", .hlsl = *cached};
    }
 
+   const bool is_spirv = Spirv::IsSpirv(bytecode);
    const bool is_dxil = Container::HasChunk(bytecode, "DXIL");
-   const std::string tool_name = is_dxil ? "decomp.exe" : "cmd_Decompiler.exe";
-   const std::filesystem::path tool_path = FindDecompilerTool(tool_name);
+   const std::string tool_name = is_spirv ? "spirv-cross.exe" : (is_dxil ? "decomp.exe" : "cmd_Decompiler.exe");
+   const std::filesystem::path tool_path = is_spirv ? Spirv::FindSdkFile(L"spirv-cross.exe") : FindDecompilerTool(tool_name);
    if (tool_path.empty())
    {
       return {
          .state = State::Failed,
          .tool = tool_name,
-         .error = is_dxil ? "RenoDX decomp.exe not found. Place decomp.exe in Luma2/External/Decompilers/ or Luma/Decompilers/ to decompile DXIL shaders."
-                          : "3DMigoto cmd_Decompiler.exe not found. Place cmd_Decompiler.exe in Luma2/External/Decompilers/ or Luma/Decompilers/.",
+         .error = is_spirv ? "spirv-cross.exe not found. Install the Vulkan SDK (VULKAN_SDK) to decompile SPIR-V shaders."
+            : is_dxil      ? "RenoDX decomp.exe not found. Place decomp.exe in Luma2/External/Decompilers/ or Luma/Decompilers/ to decompile DXIL shaders."
+                           : "3DMigoto cmd_Decompiler.exe not found. Place cmd_Decompiler.exe in Luma2/External/Decompilers/ or Luma/Decompilers/.",
       };
    }
 
@@ -143,6 +174,15 @@ Result DecompileSync(const std::string& key, const Bytecode& bytecode)
       if (!out)
          return {.state = State::Failed, .tool = tool_name, .error = "Failed to write temporary shader binary for decompilation."};
       out.write(reinterpret_cast<const char*>(bytecode.data()), std::streamsize(bytecode.size()));
+   }
+
+   if (is_spirv)
+   {
+      Result result = DecompileSpirv(tool_path, cso_path, out_hlsl_path);
+      std::filesystem::remove(cso_path, error);
+      if (result.state == State::Ready)
+         keep(result.hlsl);
+      return result;
    }
 
    // Invoke RenoDX decomp.exe as "{cso} {hlsl} --flatten --use-do-while" with working_dir set to dxcompiler.dll's directory so

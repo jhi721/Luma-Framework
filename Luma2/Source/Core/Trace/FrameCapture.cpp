@@ -18,6 +18,7 @@ namespace Capture {
 namespace {
 std::atomic<bool> capturing = false;
 std::atomic<bool> requested = false;
+uint32_t waited = 0; // Presents since the request
 // Never held with another lock
 std::mutex mutex;
 EventList events;
@@ -236,7 +237,7 @@ bool Matches(const Event& event, const Filter& filter)
          return false;
       if (event.type == EventType::CpuRead && !filter.cpu_reads)
          return false;
-      if ((event.type == EventType::CpuWrite || event.type == EventType::CpuRead) && event.target && event.target->type == "Buffer" && !filter.buffer_writes)
+      if ((event.type == EventType::CpuWrite || event.type == EventType::CpuRead) && event.target && (event.target->type == "Buffer" || event.target->type == "Memory") && !filter.buffer_writes)
          return false;
       if (filter.text.empty())
          return true;
@@ -306,6 +307,12 @@ bool IsCapturing()
    return capturing.load(std::memory_order_relaxed);
 }
 
+bool IsRecording()
+{
+   // In this order: StartRequestedFrame sets one before it resets the other, and a call between them must not be missed
+   return requested || capturing;
+}
+
 void Request()
 {
    requested = true;
@@ -325,15 +332,17 @@ void FinishFrame()
    }
 }
 
-void StartRequestedFrame()
+void StartRequestedFrame(uint32_t lead)
 {
    std::scoped_lock lock(mutex);
-   if (requested.exchange(false))
+   if (requested && waited++ >= lead)
    {
+      waited = 0;
       // Calls that saw the last capture running and were added after it ended
       events.clear();
       started++;
       capturing = true;
+      requested = false;
    }
 }
 

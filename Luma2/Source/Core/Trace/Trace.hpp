@@ -21,6 +21,7 @@ void RecordLumaPass(ID3D12GraphicsCommandList* command_list, std::string_view na
 inline void RecordLumaPass(ID3D11DeviceContext*, std::string_view, uint64_t, ShaderStage = ShaderStage::Pixel) {}
 
 inline void RecordLumaPass(ID3D12GraphicsCommandList*, std::string_view, ShaderStage = ShaderStage::Pixel) {}
+
 #endif
 } // namespace Capture
 

@@ -13,6 +13,7 @@
 
 struct ID3D11DeviceContext;
 struct ID3D12GraphicsCommandList;
+struct VkCommandBuffer_T;
 
 namespace Luma {
 namespace Shaders {
@@ -83,6 +84,8 @@ namespace Variants {
 void UseOriginal(ID3D11DeviceContext* context, ShaderStage stage);
 // D3D12 can't put one stage back: the game's whole pipeline is bound, until the game binds another
 void UseOriginal(ID3D12GraphicsCommandList* command_list);
+// Nor can Vulkan: the whole pipeline that has `stage`, graphics or compute. On the thread that records the command buffer.
+void UseOriginal(VkCommandBuffer_T* command_buffer, ShaderStage stage);
 } // namespace Variants
 } // namespace Shaders
 } // namespace Luma
@@ -92,7 +95,8 @@ namespace Shaders {
 namespace Patching {
 // A game's bytecode patch: `code` is the program's instructions
 // (Container::GetProgramCode), `container` the whole shader. The new instructions, or nothing to leave the shader as it is.
-// Luma puts them back in the container and signs it.
+// Luma puts them back in the container and signs it. For Vulkan both are the whole SPIR-V module, and so is the result. One with several
+// entry points comes once per stage, until it's patched.
 using BytecodePatcher = std::optional<std::vector<uint8_t>> (*)(ShaderStage stage, uint32_t hash, std::span<const uint8_t> code, std::span<const uint8_t> container);
 
 // Game::Options::patching: fixed for the process
@@ -111,7 +115,7 @@ enum class Mode : uint8_t
 };
 
 // Init only. Identities are copied and match [Recipes]: "SM5/PS/example.recipe.yml" for a game, "Global/..." for Core. Without the model
-// ("PS/example.recipe.yml", "Global/PS/...") they mean the files of that name of every model.
+// ("PS/example.recipe.yml", "Global/PS/...") they mean the files of that name of every model, of which the game's API picks its own.
 // Global recipes require explicit opt-in, independent of their default and mode. Saved settings override the default.
 void UseGlobalRecipe(std::string_view identity);
 void SetRecipeDefaultEnabled(std::string_view identity, bool enabled);

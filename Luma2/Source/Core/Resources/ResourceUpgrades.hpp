@@ -54,6 +54,8 @@ struct UpgradeOptions
    bool force_format = false;
    // A mirror whatever the rules' method: Luma's own mirrors, and textures that couldn't be upgraded in place
    bool mirror = false;
+   // Only the format, in the texture itself whatever the rules' method (Vulkan: the game's image can't be swapped or resized once it has it)
+   bool format_only = false;
 };
 
 // What a texture the rules upgrade becomes
@@ -76,7 +78,10 @@ enum class ViewKind : uint8_t
    DepthStencil,
 };
 
+// Valid for good, also once others are set
 const Rules& GetRules();
+// Another number with every change of them
+uint64_t GetRulesGeneration();
 bool IsNeeded();
 // The device's resolutions now
 FrameState GetFrameState(Device device);

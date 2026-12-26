@@ -19,12 +19,9 @@ namespace Compatibility {
 namespace FidelityFX {
 namespace Spoofing {
 namespace {
-constexpr UINT VENDOR_ID_AMD = 0x1002;
 constexpr UINT AMD_PRIVATE_DATA_SIZE = 608;
 constexpr size_t AMD_ASIC_FAMILY_INDEX = 12;
 constexpr size_t AMD_ASIC_REVISION_INDEX = 13;
-constexpr UINT AMD_ASIC_FAMILY_RDNA3 = 145;
-constexpr UINT AMD_ASIC_REVISION_RDNA3 = 1;
 constexpr const wchar_t* AMD_DRIVER_MODULE_NAME = L"amdxc64.dll";
 constexpr UINT KMTQAITYPE_UMDRIVERPRIVATE = 0;
 
@@ -50,6 +47,7 @@ std::mutex active_mutex;
 bool initialized = false;
 std::atomic<uintptr_t> target_begin = 0;
 std::atomic<uintptr_t> target_end = 0;
+Asic target_asic = RDNA3; // Written before target_begin
 
 GetDescFn orig_get_desc = nullptr;
 GetDesc1Fn orig_get_desc1 = nullptr;
@@ -59,15 +57,6 @@ QueryAdapterInfoFn orig_query_adapter_info = nullptr;
 GetModuleHandleAFn orig_get_module_handle_a = nullptr;
 GetModuleHandleWFn orig_get_module_handle_w = nullptr;
 GetModuleHandleExWFn orig_get_module_handle_ex_w = nullptr;
-
-bool IsTargetCaller(const void* caller)
-{
-   const uintptr_t begin = target_begin.load(std::memory_order_acquire);
-   if (begin == 0 || !caller)
-      return false;
-   const auto address = reinterpret_cast<uintptr_t>(caller);
-   return address >= begin && address < target_end.load(std::memory_order_relaxed);
-}
 
 bool MatchesHiddenModule(LPCWSTR name)
 {
@@ -119,8 +108,8 @@ LONG APIENTRY HookQueryAdapterInfo(const D3dkmtQueryAdapterInfo* info)
       IsTargetCaller(_ReturnAddress()))
    {
       auto* amd_gpu_info = static_cast<UINT*>(info->private_driver_data);
-      amd_gpu_info[AMD_ASIC_FAMILY_INDEX] = AMD_ASIC_FAMILY_RDNA3;
-      amd_gpu_info[AMD_ASIC_REVISION_INDEX] = AMD_ASIC_REVISION_RDNA3;
+      amd_gpu_info[AMD_ASIC_FAMILY_INDEX] = target_asic.family;
+      amd_gpu_info[AMD_ASIC_REVISION_INDEX] = target_asic.revision;
       return 1;
    }
    return status;
@@ -160,7 +149,47 @@ BOOL WINAPI HookGetModuleHandleExW(DWORD flags, LPCWSTR module_name, HMODULE* ou
    }
    return orig_get_module_handle_ex_w(flags, module_name, out_module);
 }
+
+void AddAsicQueryHook(std::vector<Hooks::Hook>& hooks)
+{
+   if (orig_query_adapter_info)
+      return;
+   // Resolve via GetProcAddress so forwarded exports (gdi32.dll -> win32u.dll) resolve to the real entry point
+   HMODULE gdi32 = GetModuleHandleW(L"gdi32.dll");
+   if (void* address = gdi32 ? reinterpret_cast<void*>(GetProcAddress(gdi32, "D3DKMTQueryAdapterInfo")) : nullptr)
+   {
+      hooks.push_back({Hooks::AddressTarget{address, "D3DKMTQueryAdapterInfo (FFX spoof)"}, reinterpret_cast<void*>(&HookQueryAdapterInfo),
+         reinterpret_cast<void**>(&orig_query_adapter_info)});
+   }
+}
 } // namespace
+
+bool IsTargetCaller(const void* caller)
+{
+   const uintptr_t begin = target_begin.load(std::memory_order_acquire);
+   if (begin == 0 || !caller)
+      return false;
+   const auto address = reinterpret_cast<uintptr_t>(caller);
+   return address >= begin && address < target_end.load(std::memory_order_relaxed);
+}
+
+Asic GetAsic()
+{
+   return target_asic;
+}
+
+bool InitAsicQuery()
+{
+   std::scoped_lock lock(init_mutex);
+   std::vector<Hooks::Hook> hooks;
+   AddAsicQueryHook(hooks);
+   if (!hooks.empty())
+   {
+      Hooks::Declare(hooks);
+      Hooks::InstallPending();
+   }
+   return orig_query_adapter_info != nullptr;
+}
 
 bool Init(IDXGIAdapter* adapter)
 {
@@ -192,15 +221,7 @@ bool Init(IDXGIAdapter* adapter)
       hooks.push_back({Hooks::AddressTarget{vt4[18], "IDXGIAdapter4::GetDesc3 (FFX spoof)"}, reinterpret_cast<void*>(&HookGetDesc3),
          reinterpret_cast<void**>(&orig_get_desc3)});
    }
-   // Resolve via GetProcAddress so forwarded exports (gdi32.dll -> win32u.dll) resolve to the real entry point
-   if (HMODULE gdi32 = GetModuleHandleW(L"gdi32.dll"))
-   {
-      if (void* kmt_addr = reinterpret_cast<void*>(GetProcAddress(gdi32, "D3DKMTQueryAdapterInfo")))
-      {
-         hooks.push_back({Hooks::AddressTarget{kmt_addr, "D3DKMTQueryAdapterInfo (FFX spoof)"}, reinterpret_cast<void*>(&HookQueryAdapterInfo),
-            reinterpret_cast<void**>(&orig_query_adapter_info)});
-      }
-   }
+   AddAsicQueryHook(hooks);
    if (HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll"))
    {
       if (void* gmh_a = reinterpret_cast<void*>(GetProcAddress(kernel32, "GetModuleHandleA")))
@@ -222,12 +243,12 @@ bool Init(IDXGIAdapter* adapter)
    return initialized;
 }
 
-Scope::Scope(HMODULE ffx_module)
+Scope::Scope(HMODULE ffx_module, const Asic& asic)
 {
    if (!ffx_module)
       return;
    active_mutex.lock();
-   if (!initialized)
+   if (!orig_query_adapter_info)
    {
       active_mutex.unlock();
       return;
@@ -235,6 +256,7 @@ Scope::Scope(HMODULE ffx_module)
    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(ffx_module);
    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const uint8_t*>(ffx_module) + dos->e_lfanew);
    const auto begin = reinterpret_cast<uintptr_t>(ffx_module);
+   target_asic = asic;
    target_end.store(begin + nt->OptionalHeader.SizeOfImage, std::memory_order_relaxed);
    target_begin.store(begin, std::memory_order_release);
    active = true;

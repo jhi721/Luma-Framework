@@ -7,7 +7,7 @@
 #include "Effects/FrameGeneration/FGBridgeProtocol.hpp"
 #include "System/UpscalerProcess.hpp"
 
-// What a client of the frame generation helper does whatever the game's graphics API: D3D12BridgeFG.cpp for the D3D11 proxy
+// What the clients of the frame generation helper do alike, whatever the game's graphics API: D3D12BridgeFG.cpp for the D3D11 proxy, VulkanBridgeFG.cpp
 namespace Luma::Effects::FG::Bridge {
 using System::UpscalerProcess::Handle;
 

@@ -1,0 +1,23 @@
+# Vulkan's version of SM5/PS/remove_output_saturate.recipe.yml, and it does more: D3D's removes the saturation of moves only, as `mad_sat`
+# and the like are instructions of their own. SPIR-V has no such flag, a clamp is an instruction after any calculation. So this removes every
+# clamp to 0..1 whose result is written to RGB of output 0, also one of a sum or a product, on each way to the output. Alpha keeps its clamp,
+# also where one instruction clamps all of the color.
+version: 1
+meta:
+  name: Remove RGB Output Clamp
+  description: Removes the clamp to 0..1 from the RGB of the first render target, whatever calculates it. May affect passes that require normalized colors.
+  default_enabled: false
+  visibility: release
+steps:
+  - kind: apply_rule
+    name: remove_rgb_output_saturate
+    match_mode: match_all
+    required: false
+    rule:
+      match:
+        op: saturate
+        capture: clamped
+        operands: [{ capture: color }]
+        feeds: { output: 0, components: xyz }
+      emit:
+        - { capture: color, replace_captured: clamped }

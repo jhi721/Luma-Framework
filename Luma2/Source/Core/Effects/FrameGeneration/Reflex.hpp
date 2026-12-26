@@ -26,7 +26,7 @@ struct State
    std::optional<LowLatencyMode> failed_mode; // Logged once per mode
 };
 
-bool Load(State& state);
+bool Load(State& state, bool vulkan = false);
 // Reflex off (Streamline stays initialized)
 void Unload(State& state);
 bool SetMode(State& state, LowLatencyMode mode);

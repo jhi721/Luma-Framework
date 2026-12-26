@@ -42,7 +42,7 @@ NV_LATENCY_MARKER_TYPE GetNvapiMarker(ReflexMarker marker)
 std::atomic<uint32_t> other_sleeps = 0;
 thread_local uint32_t own_sleeps = 0;
 
-// NvAPI_D3D_Sleep(IUnknown*)
+// NvAPI_D3D_Sleep(IUnknown*) and NvAPI_Vulkan_Sleep(HANDLE, NvU64)
 template <typename... Args>
 struct SleepHook
 {
@@ -87,10 +87,15 @@ SleepWatch::OwnSleep::~OwnSleep()
    own_sleeps--;
 }
 
-// Its ID is nvapi_interface.h's
+// Their IDs are nvapi_interface.h's
 bool SleepWatch::Install()
 {
    return SleepHook<IUnknown*>::Install(0x852CD1D2, "NvAPI_D3D_Sleep");
+}
+
+bool SleepWatch::InstallVulkan()
+{
+   return IsNvapiLoaded() && SleepHook<HANDLE, NvU64>::Install(0x36732B1E, "NvAPI_Vulkan_Sleep");
 }
 
 uint32_t SleepWatch::GetOtherSleeps()
@@ -169,6 +174,8 @@ SleepWatch::OwnSleep::OwnSleep() = default;
 SleepWatch::OwnSleep::~OwnSleep() = default;
 
 bool SleepWatch::Install() { return false; }
+
+bool SleepWatch::InstallVulkan() { return false; }
 
 uint32_t SleepWatch::GetOtherSleeps() { return 0; }
 

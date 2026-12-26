@@ -77,7 +77,8 @@ ANALYSIS = {
 }
 READ_TARGET = {
     "view": {"type": "string", "description": "rtv (default), srv, uav, depth, stencil, swapchain, ui, registered:<name>"},
-    "slot": {"type": "integer", "description": "View slot (default 0); on D3D12 srv/uav slots are the packed entries luma_trace_get lists (with register/space)"},
+    "slot": {"type": "integer", "description": "View slot (default 0); on D3D12 srv/uav slots are the packed entries luma_trace_get lists (with register/space); on Vulkan the binding, and with view=swapchain its place in a present with several swapchains"},
+    "space": {"type": "integer", "description": "Vulkan (Luma 2): the descriptor set (default 0)"},
     "mip": {"type": "integer", "description": "Mip level (default 0)"},
     "replaced": {"type": "boolean", "description": "Read the bindings of Luma's replaced pass (default true) or the original ones"},
     "original": {"type": "boolean", "description": "Luma 2: read the game's texture instead of Luma's upgraded or scaled mirror of it"},
@@ -149,6 +150,7 @@ TOOLS = [
         "luma_trace_list",
         "List entries of the last capture (compact). Hides VS entries, bindings and buffer writes by default (like the dev UI). "
         "Luma 2 lists each draw or dispatch once, by its primary shader (PS, else VS, else CS), with all its stages in 'stages'. "
+        "'linked': the pipeline is linked from libraries. The game can draw with an optimized one, whose shaders have other hashes, once that's compiled. "
         "Fields: index, type, stage, hash, tags (the game's shader lists containing it, e.g. uber / post / ui), replaced (none/file/patch_*), "
         "upgrade_flags (^ input upgraded, v output upgraded, \\ / scaled), rt0, blend (shader draws: RT0 blends), depth (depth/stencil state, with a depth buffer bound), "
         "copy_kind, note (the game's own per draw decision, e.g. mv / jitter / unpatched / mv_reject=N), variant (patched: the clone ran), "
@@ -173,7 +175,8 @@ TOOLS = [
          "overridden_only": {"type": "boolean", "description": "Luma 1.0: only entries that ran with something else than the recorded state (a patched variant or an 'override')"},
          "include_vs": {"type": "boolean", "description": "Also list vertex shader entries"},
          "include_bindings": {"type": "boolean", "description": "Also list resource binding entries"},
-         "include_buffer_writes": {"type": "boolean", "description": "Also list buffer map/update entries"},
+         "include_buffer_writes": {"type": "boolean", "description": "Also list buffer map/update entries. Vulkan: vkCmdUpdateBuffer, and maps, unmaps, flushes and invalidates of memory; "
+                                   "what the game writes to coherent memory it keeps mapped is no call, so it isn't listed"},
          "offset": {"type": "integer", "description": "First filtered entry returned, for paging"}, "limit": {"type": "integer", "description": "Default 300"}},
     ),
     tool(
@@ -197,7 +200,7 @@ TOOLS = [
         "D3D12: view=srv needs index and reads the resource right after the entry that last wrote it (draw, dispatch, copy, resolve or clear; "
         "producer_index). Copy, resolve and clear entries read by index what they wrote (rtv, or depth/stencil); uploads, UAV clears and buffer copies "
         "are refused, resolves re-run in the game's mode (resolve_mode). No ui view; registered: views are Luma's own textures (core.smaa_edges, core.smaa_weights, core.bloom with mip=, core.sr_output). "
-        "Luma 2: also its own fullscreen passes by index (D3D12: rtv and srv), but no ui, registered: or composed reads; D3D12 reads an SRV after the call, no depth, "
+        "Luma 2: also its own fullscreen passes by index (D3D12: rtv and srv; Vulkan: rtv, uav and the srv given to the pass), but no ui or composed reads, and registered: on Vulkan only (luma_status lists the textures); D3D12 reads an SRV after the call, no depth, "
         "stencil or MSAA; D3D11 no passes on a deferred context.",
         {**TARGET,
          **READ_TARGET,
@@ -212,7 +215,7 @@ TOOLS = [
         "the game never executed the passes of these reads in one frame, so they can be a frame apart.",
         {**TARGET,
          "reads": {"type": "array", "items": {"type": "string"}, "description": "rtv:<slot>, srv:<slot>, uav:<slot>, cb:<slot>, depth, stencil, "
-                   "e.g. [\"srv:0\", \"srv:3\", \"rtv:0\", \"depth\", \"cb:0\"]; slots as in luma_read_resource and luma_read_cbuffer"},
+                   "e.g. [\"srv:0\", \"srv:3\", \"rtv:0\", \"depth\", \"cb:0\"]; slots as in luma_read_resource and luma_read_cbuffer; Vulkan (Luma 2): \"srv:<binding>@<set>\""},
          "max_mb": {"type": "integer", "description": "Lowers what several reads can add up to: the ones that don't fit get an error"},
          "replaced": READ_TARGET["replaced"], "original": READ_TARGET["original"], **OUT_DIR, **ANALYSIS}, ["reads"],
     ),
@@ -223,12 +226,12 @@ TOOLS = [
         "and tells what is shown: size, format, or the 'problem' it isn't for. Without arguments: the state. off=true: the game's image again.",
         {**TARGET,
          "resource": {"type": "string", "description": "Instead of a call: the resource id luma_trace_get shows"},
-         "view": {"type": "string", "description": "rtv (default), srv, uav, depth or stencil (stencil and integer formats aren't decoded)"},
+         "view": {"type": "string", "description": "rtv (default), srv, uav, depth or stencil. Vulkan shows a stencil and integer formats divided by 255 (D3D: not decoded)"},
          "slot": {"type": "integer", "description": "Its slot, as in luma_read_resource (default 0)"},
-         "space": {"type": "integer", "description": "Register space (default 0)"},
+         "space": {"type": "integer", "description": "Register space, on Vulkan the descriptor set (default 0)"},
          "mip": {"type": "integer", "description": "Mip shown (default 0)"},
-         "options": {"type": "string", "description": "What the panel's checkboxes and sliders set, e.g. \"tonemap=0,show_alpha=1\"; the reply lists them. D3D11, of the shown call: "
-                     "freeze_inputs=1 (it keeps reading its first inputs), disable_blends=1, replaced_pass=1 (what the game mod drew in place of the call)"},
+         "options": {"type": "string", "description": "What the panel's checkboxes and sliders set, e.g. \"tonemap=0,show_alpha=1\"; the reply lists them. D3D11 and Vulkan, of the shown call: "
+                     "freeze_inputs=1 (it keeps reading its first inputs), disable_blends=1, replaced_pass=1 (what the game mod drew in place of the call); 'option_problem' says why one isn't applied"},
          "off": {"type": "boolean", "description": "Show the game's image again"}},
         annotations=LIVE_WRITE,
     ),
@@ -298,7 +301,7 @@ TOOLS = [
         "isn't known). Luma 2: also its own fullscreen passes by index (LumaData, LumaSettings), as the capture recorded them, one frame.",
         {**TARGET, "slot": {"type": "integer", "description": "Constant buffer register b<slot> (D3D12: the packed entry luma_trace_get lists, with register/space)"},
          "register": {"type": "integer", "description": "Instead of slot: the shader register b<register> (D3D12: the draw's entry with that register and space; the error lists the draw's registers. D3D11: same as slot)"},
-         "space": {"type": "integer", "description": "D3D12: the register space (default 0), with register; Luma 2: with slot."},
+         "space": {"type": "integer", "description": "D3D12: the register space (default 0), with register; Luma 2: with slot. Vulkan: the descriptor set, 1000 for the push constants (slot 0)"},
          "indirect": {"type": "boolean", "description": "Luma 1.0, D3D12, an ExecuteIndirect() entry: read its commands from the argument buffer instead (up to 32, each argument's "
                       "32 bit values in the signature's order; luma_trace_get lists the arguments)"},
          "frames": {"type": "integer", "description": "Consecutive frames to read (default 1)"},
@@ -383,15 +386,15 @@ TOOLS = [
           "offset": {"type": "integer", "description": "First matched shader returned, for paging"}, "limit": {"type": "integer", "description": "Default 200, 'matched' vs 'returned' says more remain"}}),
     tool("luma_dump_shader", "Write a loaded shader's original bytecode (.cso) to Luma's dump folder, for offline disassembly (Scripts/dxbc.py).",
          {"hash": {"type": "string", "description": "Shader hash (0x12345678)"},
-          "decompile": {"type": "boolean", "description": "Luma 2: also decompile it to HLSL ('decompiled' is the file, 'decompiler' the tool): DXBC with 3DMigoto's, DXIL with RenoDX's. "
-                                                          "'decompile_error' says why it couldn't"}}, ["hash"], annotations=LIVE_WRITE),
+          "decompile": {"type": "boolean", "description": "Luma 2: also decompile it to HLSL ('decompiled' is the file, 'decompiler' the tool): DXBC with 3DMigoto's, DXIL with RenoDX's, "
+                                                          "SPIR-V with the Vulkan SDK's SPIRV-Cross, which writes GLSL for what HLSL can't say. 'decompile_error' says why it couldn't"}}, ["hash"], annotations=LIVE_WRITE),
     tool(
         "luma_shader_state",
         "Without hash: every replaced pipeline (file or patch) and the compilation error log. With hash: its pipelines, replacement kind, custom shader file and errors.",
         {"hash": {"type": "string", "description": "Shader hash (0x12345678)"}, "disasm": {"type": "boolean", "description": "Include the replacement's disassembly"},
          "variant": {"type": "string", "description": "Luma 2, with hash: force what its binds take from now on (original, file, patch), auto to clear"},
-         "action": {"type": "string", "description": "Luma 2, with hash: what its calls do from now on: normal, skip, or purple (D3D11, pixel and compute shaders: they write purple, "
-                                                     "to find on screen what one draws)."}},
+         "action": {"type": "string", "description": "Luma 2, with hash: what its calls do from now on: normal, skip, or purple (D3D11 and Vulkan, pixel and compute shaders: they write purple, "
+                                                     "to find on screen what one draws). 'action_error' says why it can't run purple"}},
     ),
     tool("luma_reload_shaders", "Recompile and reload Luma's custom shaders (like the dev UI button) and return the compilation error log.",
          {"unload": {"type": "boolean", "description": "Unload them instead. Shader objects a game mod keeps itself (e.g. XeGTAO's compute shaders) keep running: "
@@ -408,13 +411,13 @@ TOOLS = [
         ["name", "value"], annotations=LIVE_WRITE,
     ),
     tool("luma_fg_state", "Luma 2: active frame generation backend, SDK version, low latency, captured inputs, and presented frames."),
-    tool("luma_dump_stats", "Luma 2, D3D12, Development: writes Luma/Dump/D3D12Stats.json now (also written with each frame capture): the game's "
-         "pipelines, root signatures, descriptor heaps, bind order before draws, per frame averages and maxima, and its shader lists, for porting research. "
+    tool("luma_dump_stats", "Luma 2, D3D12 and Vulkan, Development: writes Luma/Dump/D3D12Stats.json or VulkanStats.json now (also written with each frame capture): the game's "
+         "pipelines, root signatures or pipeline layouts, descriptors, per frame averages and maxima, and its shader lists, for porting research. D3D12: also the bind order before draws. "
          "luma_status.d3d12 has the live counters.", annotations=LIVE_WRITE),
     tool(
         "luma_patch_state",
         "Luma 2 shader patching: the enabled providers, allow_patches (also the core.allow_patches dev value), patched clone count, the loaded DXP recipes "
-        "(identity, shader model: SM5 or SM6, stage folder, enabled, the game's registration, env variables with their default/game/user/effective values) and the patched shaders "
+        "(identity, shader model: SM5, SM6 or SPIRV for Vulkan, stage folder, enabled, the game's registration, env variables with their default/game/user/effective values) and the patched shaders "
         "(method, size, recipes that modified them). With hash: that shader's per recipe reports (steps with rule matches, added resource bindings) and "
         "its pipelines (clone origin, whether the recipe resources resolve now, else draws fall back to the original).",
         {"hash": {"type": "string", "description": "Shader hash (0x12345678)"},
@@ -424,7 +427,7 @@ TOOLS = [
         "luma_set_recipe",
         "Luma 2: enable/disable a DXP recipe or set/reset one of its env variables, like the Patch Settings tab (saved to the config). Waits for the recipes "
         "to reload; pipelines re-patch on their next bind. Env variables the game sets are read only.",
-        {"identity": {"type": "string", "description": "Recipe identity from luma_patch_state, e.g. SM5/PS/dithering_fix.recipe.yml"},
+        {"identity": {"type": "string", "description": "Recipe identity from luma_patch_state, e.g. SM5/PS/dithering_fix.recipe.yml, or SPIRV/PS/... for Vulkan"},
          "enabled": {"type": "boolean", "description": "Enable or disable the recipe"},
          "env": {"type": "string", "description": "Env variable name"}, "value": {"type": "string", "description": "The env value (bool as 1/0, or a number)"},
          "reset": {"type": "boolean", "description": "Drop the user value of env, back to the recipe's default"}},
@@ -980,7 +983,7 @@ def replay_refusals(entry):
     depth = entry.get("depth_stencil", {})
     # Without a DSV bound nothing is tested, whatever the (default when unbound) state says
     depth_tested = "dsv" in entry and (depth.get("depth_enable") or depth.get("stencil_enable"))
-    # A scissor that covers the target cuts nothing
+    # Vulkan always has a scissor: one that covers the target cuts nothing
     size = (entry.get("rtvs") or [{}])[0].get("view_size") or [0, 0]
     rect = (entry.get("scissor_rects") or [[]])[0]
     covers = size[0] > 0 and len(rect) == 4 and rect[0] <= 0 and rect[1] <= 0 and rect[2] >= size[0] and rect[3] >= size[1]

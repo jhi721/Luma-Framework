@@ -30,7 +30,7 @@ struct Process
    ~Process() { Stop(); }
 
    // Launches the helper. Its providers take seconds to load, so the game doesn't wait: see PollStart.
-   // "fence" is the client's shared one.
+   // "fence" is the client's shared one. Without it the helper creates the fences and the textures.
    bool Launch(const LUID& adapter, HANDLE fence);
    // False once the start failed. `ready` tells when it's done.
    bool PollStart();

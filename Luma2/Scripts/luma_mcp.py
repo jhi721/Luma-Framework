@@ -174,12 +174,12 @@ TOOLS = [
     tool(
         "luma_golden",
         "Golden image check of a readback (.bin from luma_read_resource view=swapchain etc.) against the accepted baseline of a case on one backend "
-        "(native, dxvk...: each draws differently, so each has its own baseline). Passes when FLIP mean x100 <= the case's max_flip; "
+        "(each draws differently, so each has its own baseline). Passes when FLIP mean x100 <= the case's max_flip; "
         "error images are kept only on failure. accept=true makes the readback the baseline (only after looking at it: never to silence a failure). "
         "Baselines: %LUMA_BASELINES%, else %LOCALAPPDATA%\\luma-mcp\\baselines, as <case>/<backend>.bin/.json/.golden.json.",
         {"path": {"type": "string", "description": "The .bin to check"},
          "case": {"type": "string", "description": "<game>/<scene>, e.g. mele/me2_normandy_menu"},
-         "backend": {"type": "string", "description": "What drew the image: native, dxvk..."},
+         "backend": {"type": "string", "description": "What drew the image, native for example"},
          "accept": {"type": "boolean", "description": "Replace the case's baseline with this readback instead of checking it"},
          "max_flip": {"type": "number", "description": "On accept: the case's threshold, FLIP mean x100 (default: kept, else 1.0; calibrate on the scene's "
                                                        "luma_ab noise floor)"}},

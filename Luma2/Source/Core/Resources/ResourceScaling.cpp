@@ -26,6 +26,7 @@ namespace Scaling {
 namespace {
 Options options;
 std::atomic<bool> enabled = true;
+std::atomic<bool> fixed_at_creation = false;
 std::atomic<uint32_t> scaled_mirrors = 0;
 std::atomic<int32_t> pool_size = 0;
 std::atomic<uint32_t> invalidations = 0;
@@ -45,7 +46,8 @@ const std::array SETTINGS = {
       .section = Settings::Section::Resources,
       .visibility = Settings::Visibility::Development,
       .default_value = true,
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12}) && IsNeeded(); },
+      .requires_restart = [](const Settings::Setting& setting) { return fixed_at_creation.load(std::memory_order_relaxed) && Settings::ChangedSinceLaunch(setting); },
+      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan}) && IsNeeded(); },
    },
 };
 
@@ -101,6 +103,11 @@ bool IsNeeded()
 bool IsEnabled()
 {
    return Settings::IsEnabled() && enabled.load(std::memory_order_relaxed);
+}
+
+void SetFixedAtCreation()
+{
+   fixed_at_creation.store(true, std::memory_order_relaxed);
 }
 
 std::string_view GetModeName(Mode mode)
@@ -220,12 +227,12 @@ Math::uint2 GetTargetResolution(Device device)
 
 bool ShouldActivateAfter(uint32_t shader_hash)
 {
-   return std::ranges::find(options.activate_after_hashes, shader_hash) != options.activate_after_hashes.end();
+   return std::ranges::contains(options.activate_after_hashes, shader_hash);
 }
 
 bool ShouldDeactivateAt(uint32_t shader_hash)
 {
-   return std::ranges::find(options.deactivate_at_hashes, shader_hash) != options.deactivate_at_hashes.end();
+   return std::ranges::contains(options.deactivate_at_hashes, shader_hash);
 }
 
 bool ConsumeResolutionChange(Device device, Math::uint2 render, Math::uint2 output)

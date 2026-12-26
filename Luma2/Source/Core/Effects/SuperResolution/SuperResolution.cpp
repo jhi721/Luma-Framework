@@ -221,7 +221,7 @@ void Register()
          .section = Settings::Section::SuperResolution,
          .default_value = int32_t(Provider::Auto),
          .enum_labels = PROVIDER_LABELS,
-         .is_visible = []() { return options.enable && Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12}); },
+         .is_visible = []() { return options.enable && Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan}); },
       },
       Settings::Setting{
          .key = Effects::SR::Keys::SR_DLSS_PRESET.key,

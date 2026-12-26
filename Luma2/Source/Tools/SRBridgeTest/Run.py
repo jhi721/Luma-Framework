@@ -16,7 +16,7 @@ os.makedirs(folder, exist_ok=True)
 shutil.copy2(os.path.join(HELPER, "Luma-Upscaler.exe"), folder)
 shutil.copytree(os.path.join(HELPER, "Luma", "Bin"), os.path.join(folder, "Luma", "Bin"), dirs_exist_ok=True)
 OPTIONS = ("/O2", "/bigobj", "/Zc:preprocessor", "/DDEVELOPMENT=1", "/DTEST=0", "/DLUMA_USE_SR_BRIDGE=1", "/FIPch.hpp", "/I", CORE, "/I", SHARED, "/I", SHADERS,
-           "/external:anglebrackets", "/external:W0", "/I", os.path.join(EXTERNAL, "WDK", "includes"))
+           "/external:anglebrackets", "/external:W0", "/I", os.path.join(LUMA2, "External", "Vulkan"), "/I", os.path.join(EXTERNAL, "WDK", "includes"))
 TEST = Program("SRBridgeTest.exe", (os.path.join(os.path.dirname(os.path.abspath(__file__)), "SRBridgeTest.cpp"), os.path.join(CORE, "Effects", "SuperResolution", "SRBridgeProcess.cpp"),
                                      os.path.join(CORE, "Effects", "SuperResolution", "SRBridgeSession.cpp"),
                                      os.path.join(CORE, "System", "UpscalerProcess.cpp"), os.path.join(CORE, "Utils", "DXGI", "DXGIFormat.cpp")), OPTIONS,

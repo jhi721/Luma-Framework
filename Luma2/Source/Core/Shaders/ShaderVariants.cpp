@@ -2,17 +2,20 @@
 
 #include <algorithm>
 #include <atomic>
+#include <format>
 #include <functional>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
 #include <utility>
 
+#include "Log/Log.hpp"
 #include "Settings/Settings.hpp"
 #include "Shaders/ShaderDatabase.hpp"
 #include "Shaders/ShaderSignatures.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShadersModule.hpp"
+#include "Shaders/Vulkan/VulkanPurple.hpp"
 
 namespace Luma {
 namespace Shaders {
@@ -176,28 +179,35 @@ void Reject(Store& store, uint32_t hash, Source source, std::string_view reason)
    BumpGeneration(state);
 }
 
+namespace {
+// Under the lock. No shader has the hash 0.
+const std::vector<Variant>& GetList(const Store& store, uint32_t hash)
+{
+   static const std::vector<Variant> NONE;
+   const auto it = store.variants.by_hash.find(hash);
+   return it != store.variants.by_hash.end() ? it->second : NONE;
+}
+} // namespace
+
 std::vector<Variant> GetVariants(const Store& store, uint32_t hash)
 {
    std::shared_lock lock(store.variants.mutex);
-   const auto it = store.variants.by_hash.find(hash);
-   return it != store.variants.by_hash.end() ? it->second : std::vector<Variant>();
+   return GetList(store, hash);
 }
 
 std::shared_ptr<const CompiledShader> GetCompiledShader(const Store& store, uint32_t hash, Source source)
 {
    std::shared_lock lock(store.variants.mutex);
-   const auto it = store.variants.by_hash.find(hash);
-   if (it == store.variants.by_hash.end())
-      return nullptr;
-   const auto variant = std::ranges::find(it->second, source, &Variant::source);
-   return variant != it->second.end() ? variant->compiled : nullptr;
+   const std::vector<Variant>& list = GetList(store, hash);
+   const auto variant = std::ranges::find(list, source, &Variant::source);
+   return variant != list.end() ? variant->compiled : nullptr;
 }
 
 bool HasVariant(const Store& store, uint32_t hash)
 {
    std::shared_lock lock(store.variants.mutex);
-   const auto it = store.variants.by_hash.find(hash);
-   return it != store.variants.by_hash.end() && std::ranges::any_of(it->second, [](const Variant& variant) { return variant.compiled != nullptr; });
+   const auto is_compiled = [](const Variant& variant) { return variant.compiled != nullptr; };
+   return std::ranges::any_of(GetList(store, hash), is_compiled);
 }
 
 bool HasActiveGameVariants()
@@ -230,13 +240,14 @@ void MarkChoiceChanged()
 #if DEVELOPMENT
 bool CanDrawPurple(const Store* store, ShaderStage stage)
 {
-   return store && store->api == Api::D3D11 && (stage == ShaderStage::Pixel || stage == ShaderStage::Compute);
+   return store && (store->api == Api::D3D11 || store->api == Api::Vulkan) && (stage == ShaderStage::Pixel || stage == ShaderStage::Compute);
 }
 
 void SetDrawPurple(Database::Shader& shader, bool purple)
 {
    if (shader.draw_purple.exchange(purple) == purple)
       return;
+   Vulkan::SetPurpleError(shader.hash, {});
    MarkChoiceChanged();
 }
 #endif

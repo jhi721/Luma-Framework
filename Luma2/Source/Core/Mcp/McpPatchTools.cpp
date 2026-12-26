@@ -32,7 +32,7 @@ struct PatchRecipe
    std::string identity;
    std::string name;
    std::optional<std::string> description;
-   std::string shader_model; // "SM5" or "SM6"
+   std::string shader_model; // "SM5", "SM6" or "SPIRV"
    std::optional<std::string> stage; // Its stage folder, none for any stage
    std::string key;
    bool enabled = false;

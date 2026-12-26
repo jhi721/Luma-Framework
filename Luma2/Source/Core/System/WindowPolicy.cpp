@@ -174,7 +174,7 @@ void RestoreBorderlessNow(HWND window)
       SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
 }
 
-// SetWindowLongPtr's messages wait for the window's thread, which can be waiting for the caller: another thread makes the change then
+// SetWindowLongPtr's messages wait for the window's thread, which can be waiting for the caller (DXVK's does): another thread makes the change then
 void Change(HWND window, void (*change)(HWND))
 {
    if (GetWindowThreadProcessId(window, nullptr) == GetCurrentThreadId())

@@ -19,18 +19,22 @@
 #include "System/Paths.hpp"
 #include "Trace/D3D12/D3D12Stats.hpp"
 #include "Trace/FrameCapture.hpp"
+#include "Trace/Vulkan/VulkanStats.hpp"
 
 namespace Luma {
 namespace Trace {
 namespace Stats {
 bool HasData()
 {
-   return D3D12::HasData();
+   return D3D12::HasData() || Vulkan::HasData();
 }
 
 std::filesystem::path Write()
 {
-   return D3D12::Write();
+   // A process can have both: a Vulkan game's frame generation or video is on a D3D12 device
+   const std::shared_ptr<Shaders::Store> store = Shaders::GetShownStore();
+   const bool vulkan = Vulkan::HasData() && (!D3D12::HasData() || (store && store->api == Api::Vulkan));
+   return vulkan ? Vulkan::Write() : D3D12::Write();
 }
 
 std::string Quote(std::string_view text)

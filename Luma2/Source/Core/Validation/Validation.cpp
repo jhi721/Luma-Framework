@@ -22,33 +22,34 @@ const std::array SETTINGS = {
    Settings::Setting{
       .key = Validation::Keys::DEBUG_LAYER.key,
       .label = "Debug Layer",
-      .tooltip = "D3D11/D3D12: enables the API debug layer and logs validation messages to Luma.log (requires Windows Graphics Tools).",
+      .tooltip = "Enables the API debug layer and logs validation messages to Luma.log (D3D11/D3D12: requires Windows Graphics Tools, Vulkan: the Vulkan SDK).",
       .section = Settings::Section::Validation,
       .visibility = Settings::Visibility::Development,
       .default_value = DEBUG_LAYER,
       .requires_restart = &Settings::ChangedSinceLaunch,
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12}); },
+      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan}); },
    },
    Settings::Setting{
       .key = Validation::Keys::GPU_VALIDATION.key,
       .label = "GPU Validation",
-      .tooltip = "D3D12: enables the debug layer with GPU-based validation (slow; for finding GPU errors with Luma's changes).",
+      .tooltip = "D3D12/Vulkan: enables the debug layer with GPU-based validation (slow; for finding GPU errors with Luma's changes).",
       .section = Settings::Section::Validation,
       .visibility = Settings::Visibility::Development,
       .default_value = GPU_VALIDATION,
       .requires_restart = &Settings::ChangedSinceLaunch,
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D12}); },
+      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D12, Api::Vulkan}); },
    },
    Settings::Setting{
       .key = Validation::Keys::DRED.key,
       .label = "Device Removed Extended Data (DRED)",
       .tooltip = "D3D12: records what the GPU was running (DRED breadcrumbs and page faults) and logs it when the device is lost. Cheap, and "
-                 "without the debug layer, which can hide a hang that depends on timing.",
+                 "without the debug layer, which can hide a hang that depends on timing.\nVulkan: the same, from the device's extensions: the driver's report of the "
+                 "fault, the objects at its address, and how far the GPU got in each queue (VK_AMD_buffer_marker, which NVIDIA has too).",
       .section = Settings::Section::Validation,
       .visibility = Settings::Visibility::Development,
       .default_value = false,
       .requires_restart = &Settings::ChangedSinceLaunch,
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D12}); },
+      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D12, Api::Vulkan}); },
    },
 };
 #endif

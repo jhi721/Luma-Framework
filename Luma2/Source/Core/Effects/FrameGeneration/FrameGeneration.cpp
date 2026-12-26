@@ -247,7 +247,13 @@ constexpr std::array RULES = {
       .setting = Effects::FG::Keys::FG_PROVIDER.key,
       .option = int32_t(Provider::Auto),
       .check = [] { return GetScRgbProviderReason(Provider::Auto); }},
+   // The library draws them in its own composition, which Luma's replaces on Vulkan ("VulkanFfxFg.cpp")
+   Settings::Compatibility::Rule{.id = "fg.fsr-fg-pacing-lines-vulkan",
+      .setting = Effects::FG::Keys::FG_FSR_FG_DEBUG_VIEW.key,
+      .option = int32_t(FSR_FG_DEBUG_VIEW_LABELS.size()) - 1,
+      .check = []() -> std::optional<std::string> { return Game::Registry::HasSupportedApi({Api::Vulkan}) ? std::optional<std::string>("FSR FG doesn't draw them on Vulkan") : std::nullopt; }},
 };
+static_assert(FSR_FG_DEBUG_VIEWS.back() == DebugView::PacingLines); // fg.fsr-fg-pacing-lines-vulkan
 
 // Of the toggle and the provider, the one changed since launch (Setting::requires_restart) while what is picked isn't running. Of both only the
 // toggle: no provider runs until the restart, so none can be named.
@@ -395,6 +401,17 @@ void Register()
    Settings::Register(SETTINGS, Settings::Kind::Luma);
    Settings::Compatibility::Register(RULES);
    Settings::Storage::AddMigration(&MigrateSettings);
+}
+
+void RegisterResources()
+{
+   if (!options.enable || !Game::Registry::HasSupportedApi({Api::Vulkan}))
+      return;
+   Resources::Database::Register({.name_hash = Resources::Database::Fg::COMPOSED_HUDLESS,
+      .name = "fg_composed_hudless",
+      .kind = Resources::Database::Kind::RuntimeTexture,
+      .owner = Resources::Database::Owner::Core,
+      .invalidation = Resources::Database::Invalidation::SwapchainResize | Resources::Database::Invalidation::Idle});
 }
 
 bool IsNeeded()

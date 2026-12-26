@@ -48,6 +48,7 @@
 #if DEVELOPMENT
 #include "Trace/FrameCapture.hpp"
 #include "Trace/D3D12/D3D12Stats.hpp"
+#include "Trace/Vulkan/VulkanCapture.hpp"
 #endif
 #include "Profile/ThreadNames.hpp"
 #include "Trace/RuntimeStatus.hpp"
@@ -149,6 +150,18 @@ Hooks::D3D11::Functions GetCoreFunctions()
    return functions;
 }
 
+Hooks::Vulkan::Functions GetCoreVulkanFunctions()
+{
+   Hooks::Vulkan::Functions functions = Shaders::GetVulkanFunctions();
+   functions |= Resources::Mirrors::GetVulkanFunctions();
+   functions.set(size_t(Hooks::Vulkan::Function::Queue));
+   functions |= Game::Registry::GetRequestedVulkanFunctions();
+#if DEVELOPMENT
+   functions |= Trace::Vulkan::GetCaptureFunctions();
+#endif
+   return functions;
+}
+
 // Install after Init and settings load, when feature declarations and defaults are known.
 void InstallHooks()
 {
@@ -160,6 +173,8 @@ void InstallHooks()
       Hooks::InstallD3D11(functions);
    if (apis.Has(Api::D3D12))
       Hooks::InstallD3D12(GetCoreD3D12Functions());
+   if (apis.Has(Api::Vulkan))
+      Hooks::InstallVulkan(GetCoreVulkanFunctions());
    Hooks::Input::Install();
 }
 
@@ -243,6 +258,7 @@ void InitializeOnce(bool from_loader)
    Display::Composition::RegisterResources();
    // After Core's cbuffers, whose names a file can't take
    Effects::Bloom::RegisterResources();
+   Effects::FG::RegisterResources();
    Effects::SMAA::RegisterResources();
    Effects::XeGTAO::RegisterResources();
    Effects::Bloom::RegisterShaders();

@@ -19,16 +19,20 @@ namespace {
 HMODULE self = nullptr;
 std::atomic<bool> pinned = false;
 
-// Hooks of DXGI
+// Hooks of DXGI, and layers of Vulkan
 constexpr std::array OVERLAY_MODULES = {
 #ifdef _WIN64
    L"RTSSHooks64.dll",
+   L"RTSSVkLayer64.dll",
    L"GameOverlayRenderer64.dll", // Steam
+   L"SteamOverlayVulkanLayer64.dll",
    L"DiscordHook64.dll",
    L"nvspcap64.dll", // NVIDIA overlay
 #else
    L"RTSSHooks.dll",
+   L"RTSSVkLayer32.dll",
    L"GameOverlayRenderer.dll",
+   L"SteamOverlayVulkanLayer.dll",
    L"DiscordHook.dll",
    L"nvspcap.dll",
 #endif

@@ -42,6 +42,7 @@
 #include "Display/DXGI/DXGISwapchain.hpp"
 #include "Display/Swapchain.hpp"
 #include "System/MonitorDisplay.hpp"
+#include "Display/Vulkan/VulkanSwapchain.hpp"
 #include "Display/DisplayMode.hpp"
 #include "Display/DXGI/DXGISpoofing.hpp"
 #include "DeviceData/DeviceData.hpp"
@@ -188,6 +189,8 @@ bool StartsInterop(IUnknown* creator, HWND window, DXGI_FORMAT format, BOOL wind
 
 bool IsTrackedGamePresenter(IUnknown* creator)
 {
+   if (Display::Swapchain::Vulkan::IsCreatingSwapchain())
+      return true;
    const std::optional<Presenter> presenter = creator ? GetPresenter(creator) : std::nullopt;
    return presenter && Devices::Find(GetPresenterDevice(*presenter)) != nullptr;
 }
@@ -209,6 +212,8 @@ bool NeedsDeviceBeforeSwapchain()
 
 void PreCreateSwapChain(IUnknown* creator, DXGI_SWAP_CHAIN_DESC& desc, std::optional<Api> known_api)
 {
+   if (Display::Swapchain::Vulkan::IsCreatingSwapchain())
+      return;
    // D3D11CreateDeviceAndSwapChain creates the device and swapchain together so `creator` is null,
    // but the caller already knows it is D3D11 and passes `known_api`.
    const std::optional<Api> api =
@@ -240,6 +245,8 @@ void PreCreateSwapChain(IUnknown* creator, DXGI_SWAP_CHAIN_DESC& desc, std::opti
 
 void PreCreateSwapChainForHwnd(IUnknown* creator, DXGI_SWAP_CHAIN_DESC1& desc, DXGI_SWAP_CHAIN_FULLSCREEN_DESC& fullscreen_desc, HWND& hwnd)
 {
+   if (Display::Swapchain::Vulkan::IsCreatingSwapchain())
+      return;
    const std::optional<Api> api = GetCreatorApi(creator);
    if (!api)
       return;
@@ -298,7 +305,8 @@ bool CreateSwapChainFrameGen(IDXGIFactory* factory, IUnknown* creator, const DXG
 bool CreateSwapChainForHwndFrameGen(IDXGIFactory2* factory, IUnknown* creator, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1* desc,
    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen_desc, IDXGIOutput* output, IDXGISwapChain1** out_swapchain)
 {
-   if (!Effects::FG::IsSelected())
+   // A Vulkan driver's own swapchain is generated for above it (Effects::FG::Vulkan)
+   if (!Effects::FG::IsSelected() || Display::Swapchain::Vulkan::IsCreatingSwapchain())
       return false;
    Hooks::Scope::Guard scope;
    ComPtr<ID3D12CommandQueue> queue;
@@ -327,6 +335,11 @@ bool SuspendFrameGeneration(IDXGISwapChain* swapchain)
 
 void PostCreateSwapChain(IDXGISwapChain* swapchain, IUnknown* creator)
 {
+   if (Display::Swapchain::Vulkan::NotifyDxgiSwapchainCreated(swapchain))
+   {
+      Log::Info("DXGI: swapchain {} created under Vulkan-on-DXGI (deferred to Vulkan handlers)", static_cast<void*>(swapchain));
+      return;
+   }
    Compatibility::ReShade::FindReShadeLoadedAfterLuma();
    const std::optional<Presenter> presenter = GetPresenter(creator);
    if (!presenter || !GetCreatorApi(creator))
@@ -400,6 +413,12 @@ void RetirePhysicalSwapchain(IDXGISwapChain* swapchain)
 
 void OnSwapChainDestroyed(IDXGISwapChain* swapchain)
 {
+   if (Display::Swapchain::Vulkan::IsVulkanDxgiSwapchain(swapchain))
+   {
+      Display::Swapchain::Vulkan::NotifyDxgiSwapchainDestroyed(swapchain);
+      Log::Info("DXGI: Vulkan-on-DXGI swapchain {} destroyed", static_cast<const void*>(swapchain));
+      return;
+   }
    bool logical = false;
    bool last_output = false;
    {

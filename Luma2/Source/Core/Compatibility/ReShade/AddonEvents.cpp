@@ -21,7 +21,11 @@
 #include "Shaders/ShaderDatabase.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShaderStages.hpp"
+#include "Compatibility/ReShade/Vulkan/VulkanReShade.hpp"
+#include "Hooks/Vulkan/VulkanDispatch.hpp"
 #include "Trace/FrameCapture.hpp"
+#include "Trace/Vulkan/VulkanCapture.hpp"
+#include "Tracking/Vulkan/VulkanObjects.hpp"
 #endif
 #include "System/Modules.hpp"
 #include "Log/Log.hpp"
@@ -119,7 +123,37 @@ void CaptureBoundShadersForIntercept(uint32_t event, uint64_t cmd_list_arg, std:
    }
 }
 
-void RecordInterceptedCall(size_t slot, uint32_t event_id, std::vector<Trace::Capture::Shader> shaders, bool deferred)
+// Null for the other APIs
+VkCommandBuffer FindVulkanCommandBuffer(uint64_t cmd_list_arg)
+{
+   auto* cmd_list = reinterpret_cast<ABI::DeviceObject*>(static_cast<uintptr_t>(cmd_list_arg));
+   ABI::Device* device = cmd_list ? cmd_list->GetDevice() : nullptr;
+   return device && device->GetApi() == ABI::DeviceApi::Vulkan ? reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(cmd_list->GetNative())) : VK_NULL_HANDLE;
+}
+
+// Its calls are published when they're submitted. From ReShade's layer below Luma, the game's call was recorded already: it becomes the add-on's,
+// with its shaders. One of Luma's own isn't in there as a call.
+void RecordInterceptedCall(VkCommandBuffer command_buffer, Trace::Capture::Event entry, bool from_game)
+{
+   const Hooks::Vulkan::DeviceDispatch* const dispatch = Hooks::Vulkan::FindDeviceCached(command_buffer);
+   if (!dispatch || !dispatch->objects)
+      return;
+   const std::shared_ptr<Tracking::Vulkan::CommandBuffer> found = dispatch->objects->command_buffers.Find(command_buffer);
+   std::vector<Trace::Vulkan::RecordedCall>* const calls = found && found->recording ? &found->recording->calls : nullptr;
+   using Trace::Capture::EventType;
+   if (from_game && Vulkan::GetLayerOrder() == Vulkan::LayerOrder::LumaAbove && calls && !calls->empty() &&
+      (calls->back().event.type == EventType::Draw || calls->back().event.type == EventType::Dispatch))
+   {
+      Trace::Capture::Event& game = calls->back().event;
+      game.type = entry.type;
+      game.name = std::move(entry.name);
+      game.outcome = entry.outcome;
+      return;
+   }
+   Trace::Vulkan::RecordResourceEvent(*dispatch, command_buffer, [&](Trace::Capture::Event& event) { event = std::move(entry); });
+}
+
+void RecordInterceptedCall(size_t slot, uint32_t event_id, std::vector<Trace::Capture::Shader> shaders, bool deferred, VkCommandBuffer command_buffer, bool from_game)
 {
    Trace::Capture::Event entry;
    entry.type = Trace::Capture::EventType::ThirdPartyWork;
@@ -129,6 +163,8 @@ void RecordInterceptedCall(size_t slot, uint32_t event_id, std::vector<Trace::Ca
    entry.thread = GetCurrentThreadId();
    entry.deferred = deferred;
    entry.shaders = std::move(shaders);
+   if (command_buffer)
+      return RecordInterceptedCall(command_buffer, std::move(entry), from_game);
    Trace::Capture::Add(std::move(entry));
 }
 #endif
@@ -141,7 +177,11 @@ uint64_t __cdecl Wrapper(LUMA_HANDLER_ARGS_DECL)
       return 0;
 #if DEVELOPMENT
    const uint32_t event_id = slot_events[Index].load(std::memory_order_relaxed);
-   const bool trace_draw = Trace::Capture::IsCapturing() && IsDrawOrDispatchEvent(event_id);
+   // Vulkan's command buffers can be recorded before the capture they're submitted in
+   const bool records_draw = Trace::Capture::IsRecording() && IsDrawOrDispatchEvent(event_id);
+   const VkCommandBuffer command_buffer = records_draw ? FindVulkanCommandBuffer(a0) : VK_NULL_HANDLE;
+   const bool trace_draw = records_draw && (command_buffer || Trace::Capture::IsCapturing());
+   const bool from_game = !Hooks::Scope::IsActive();
    std::vector<Trace::Capture::Shader> bound_shaders;
    bool deferred = false;
    if (trace_draw)
@@ -153,7 +193,7 @@ uint64_t __cdecl Wrapper(LUMA_HANDLER_ARGS_DECL)
    }
    // Draw/dispatch callbacks return bool in the low byte (AL): true means the add-on consumed the game's call
    if (trace_draw && (result & 0xFFu) != 0)
-      RecordInterceptedCall(Index, event_id, std::move(bound_shaders), deferred);
+      RecordInterceptedCall(Index, event_id, std::move(bound_shaders), deferred, command_buffer, from_game);
    return result;
 #else
    Hooks::Scope::Guard scope;

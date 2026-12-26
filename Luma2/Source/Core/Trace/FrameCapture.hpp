@@ -60,15 +60,19 @@ struct Copy
    // left, top, front, right, bottom, back (bytes for buffers)
    std::optional<std::array<uint64_t, 6>> source_box;
    uint32_t resolve_format = 0;
+   // Vulkan's, whose commands take several regions: the ones above and below are the first's
+   uint32_t regions = 1;
+   std::optional<std::array<uint64_t, 6>> destination_box; // Of a blit, which can scale
+   std::optional<uint64_t> buffer_offset; // Of the image's texels in the buffer
 };
 
 // Details of a CPU read/write operation (Map vs UpdateSubresource)
 struct CpuAccess
 {
-   std::string api_function; // "Map" or "UpdateSubresource"
+   std::string api_function; // "Map" or "UpdateSubresource", or Vulkan's
    std::string map_type; // "Read", "Write", "ReadWrite", "WriteDiscard", "WriteNoOverwrite" (empty for UpdateSubresource)
    uint32_t subresource = 0;
-   std::optional<std::array<uint64_t, 6>> destination_box; // UpdateSubresource box (left, top, front, right, bottom, back)
+   std::optional<std::array<uint64_t, 6>> destination_box; // UpdateSubresource box (left, top, front, right, bottom, back), the bytes of a buffer or of Vulkan's memory
    uint32_t row_pitch = 0;
    uint32_t depth_pitch = 0;
 };
@@ -239,6 +243,7 @@ struct Event
    uint64_t pipeline_hash = 0;
    // Exact native COM object identity (ID3D11DeviceChild* in D3D11, ID3D12PipelineState* in D3D12) for Heavy Rain / exact-object matching
    uintptr_t native_object = 0;
+   bool linked_pipeline = false; // Vulkan: linked from libraries
    Outcome outcome = Outcome::Ran;
 
    // Draw arguments, dispatch group counts
@@ -372,12 +377,15 @@ Hooks::D3D11::Functions GetD3D11Functions();
 Hooks::D3D12::Functions GetD3D12Functions();
 // Any thread, on the draw path
 bool IsCapturing();
-// Any thread: captures the frame starting at the next present
+// Any thread: whether the calls have to be recorded, for this capture or one about to start (Vulkan)
+bool IsRecording();
+// Any thread: captures the frame starting at the next present, or `lead` ones later
 void Request();
 // Presenting thread: ends any active capture, appending Present and publishing `last`.
 void FinishFrame();
-// Presenting thread, after Present/overlay work so the requested frame starts cleanly.
-void StartRequestedFrame();
+// Presenting thread, after Present/overlay work so the requested frame starts cleanly. `lead`: the presents a request waits first, for command
+// buffers recorded ahead of the frame they run in.
+void StartRequestedFrame(uint32_t lead = 0);
 
 // Any thread, while capturing
 Added Add(Event event);

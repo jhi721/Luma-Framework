@@ -6,11 +6,12 @@
 
 // Single outstanding request. The host publishes with the request event, the helper
 // replies with the completion event. All handle values refer to the host process.
-// The host gives its fence to Initialize, and its textures with each Draw.
+// Who creates the fence and the textures is settled by Initialize. A D3D11 host gives its fence there, and its textures with each Draw.
+// A Vulkan one can't share its own with D3D11: it gives no fence, the helper replies with two, and Command::Create asks for the textures.
 // Command::Prepare makes the provider for "settings", and draws with it into textures of the helper's own, of the sizes and formats in "create"
 // (without a missing input's). It takes as long as the drivers take to compile, up to half a minute, so that no Draw of the same settings does.
 namespace Luma::Effects::SR::Bridge {
-inline constexpr uint32_t VERSION = 6;
+inline constexpr uint32_t VERSION = 7;
 // The exit codes of the helper's process. The next helper empties the log of the one before, so the game's log says why it ended.
 inline constexpr int EXIT_OTHER_VERSION = 2;
 inline constexpr int EXIT_DEVICE_LOST = 10;
@@ -22,6 +23,7 @@ enum class Command : uint32_t
    Initialize,
    Draw,
    Shutdown,
+   Create,
    Prepare
 };
 
@@ -67,13 +69,18 @@ struct alignas(8) Message
    Configuration settings;
    Frame frame;
    ProviderInfo providers[PROVIDERS];
-   TextureInfo create[TEXTURES]; // Prepare's
+   // Create's and Prepare's. For Create the handles of the new textures are in "textures", those of the previous ones aren't touched. The host closes all of them,
+   // also the ones it gets without "success".
+   TextureInfo create[TEXTURES];
+   // Of a helper that gives the fences: it signals this one, and the host only "fence". A helper that ends leaves its fence at the highest value,
+   // which a later signal of the host's would take back.
+   uint64_t output_fence;
 };
 
 #pragma pack(pop)
 
 static_assert(sizeof(ProviderInfo) == 64 && sizeof(Configuration) == 48 && sizeof(Frame) == 64 && sizeof(TextureInfo) == 16);
 static_assert(std::is_trivially_copyable_v<Message> && std::is_standard_layout_v<Message>);
-static_assert(sizeof(Message) == 656 && alignof(Message) == 8);
-static_assert(offsetof(Message, fence) == 32 && offsetof(Message, settings) == 112 && offsetof(Message, providers) == 224 && offsetof(Message, create) == 544);
+static_assert(sizeof(Message) == 664 && alignof(Message) == 8);
+static_assert(offsetof(Message, fence) == 32 && offsetof(Message, settings) == 112 && offsetof(Message, providers) == 224 && offsetof(Message, create) == 544 && offsetof(Message, output_fence) == 656);
 } // namespace Luma::Effects::SR::Bridge

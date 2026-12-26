@@ -14,7 +14,7 @@ os.makedirs(libraries, exist_ok=True)
 for library in ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"):
     shutil.copy2(os.path.join(KIT, "signedbin", library), libraries)
 OPTIONS = ("/O2", "/Zc:preprocessor", "/DDEVELOPMENT=0", "/DTEST=0", "/DLUMA_USE_FSR_FG=1", "/FIPch.hpp", "/I", CORE, "/I", SHARED, "/I", SHADERS, "/external:W0",
-           "/external:I", KIT, "/external:I", os.path.join(EXTERNAL, "WDK", "includes"))
+           "/external:I", KIT, "/external:I", os.path.join(LUMA2, "External", "Vulkan"), "/external:I", os.path.join(EXTERNAL, "WDK", "includes"))
 FG = os.path.join(CORE, "Effects", "FrameGeneration")
 TEST = Program("D3D12FsrFgTest.exe", (os.path.join(SOURCE, "D3D12FsrFgTest.cpp"), os.path.join(FG, "D3D12", "D3D12FfxFg.cpp"), os.path.join(FG, "Ffx.cpp")), OPTIONS,
                ("d3d12.lib", "dxgi.lib", "dxguid.lib", "user32.lib"))

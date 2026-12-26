@@ -22,8 +22,8 @@ enum class OutputClamp : uint8_t
    Floor,
 };
 
-// `code`: the program's instructions, as a BytecodePatcher gets them. `components`: the target's signature mask (x = 1). Nothing for a
-// program with another return, a relatively indexed output or nothing to clamp.
+// `code`: the program's instructions, or the whole SPIR-V module, as a BytecodePatcher gets them. `components`: the target's signature mask (x = 1). Nothing for a
+// program with nothing to clamp, or a D3D one with another return or a relatively indexed output.
 std::optional<std::vector<uint8_t>> ClampOutput0(std::span<const uint8_t> code, OutputClamp clamp = OutputClamp::Saturate, uint32_t components = 0xF);
 } // namespace Patching
 } // namespace Shaders

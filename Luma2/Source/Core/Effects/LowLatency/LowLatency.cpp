@@ -6,8 +6,10 @@
 #include <cmath>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <dxgi1_4.h>
 
@@ -16,10 +18,14 @@
 #include "Display/D3D11/D3D12SwapchainProxy.hpp"
 #include "Effects/FrameGeneration/D3D12/D3D12FrameGenerationModule.hpp"
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
+#include "Effects/FrameGeneration/Vulkan/VulkanFrameGeneration.hpp"
 #include "Effects/LowLatency/LowLatencyKeys.hpp"
 #include "Effects/LowLatency/LowLatencyPolicy.hpp"
 #include "Effects/LowLatency/NvapiReflex.hpp"
 #include "Effects/LowLatency/PresentPacer.hpp"
+#include "Effects/LowLatency/Vulkan/VulkanFrameEnds.hpp"
+#include "Effects/LowLatency/Vulkan/VulkanLowLatency.hpp"
+#include "Effects/LowLatency/Vulkan/VulkanReflex.hpp"
 #include "Game/GameRegistry.hpp"
 #include "Hooks/DeviceProxy.hpp"
 #include "Hooks/HookScope.hpp"
@@ -44,9 +50,17 @@ constexpr std::array<std::string_view, size_t(Mode::Count)> MODE_LABELS = {"Off"
 
 struct DeviceState
 {
-   const IDXGISwapChain* swapchain = nullptr; // Only compared
+   explicit DeviceState(Api api = Api::D3D11) : api(api) {}
+
+   const Api api; // D3D12 counts as D3D11: only Vulkan's Reflex is another one
+   std::mutex target_mutex; // Vulkan's, of the next three: a game can present another window on another thread
+   uint64_t swapchain = 0; // Its pointer or handle, only compared
+   HWND window = nullptr;
+   bool is_presenting = false; // Between Vulkan's BeginPresent and the end of its FinishPresent
    uint32_t vendor_id = 0;
-   NvapiReflex reflex;
+   NvapiReflex nvapi_reflex;
+   VulkanReflex vulkan_reflex;
+   ReflexBackend& reflex = api == Api::Vulkan ? static_cast<ReflexBackend&>(vulkan_reflex) : nvapi_reflex;
    ReflexSession session{reflex, MARKS_WHEN_OFF};
    PresentPacer pacer;
    Plan plan;
@@ -66,6 +80,11 @@ DeviceTable<DeviceState>& GetStates()
 {
    static auto* const STATES = new DeviceTable<DeviceState>();
    return *STATES;
+}
+
+uint64_t GetSwapchainKey(const IDXGISwapChain* swapchain)
+{
+   return reinterpret_cast<uintptr_t>(swapchain);
 }
 
 DeviceState* FindState(Device device)
@@ -178,7 +197,7 @@ void StartFrame(DeviceState& state, const PresentConditions& conditions)
       else
       {
          if (state.dlss_g_owned)
-            state.reflex.ResetFrameGenerationMultiplier();
+            state.nvapi_reflex.ResetFrameGenerationMultiplier();
          state.session.Restart();
       }
    }
@@ -279,7 +298,7 @@ void Register()
 
 bool IsNeeded()
 {
-   return options.enable && Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12});
+   return options.enable && Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan});
 }
 
 Mode GetMode()
@@ -322,8 +341,8 @@ void OnSwapchainDestroyed(const IDXGISwapChain* swapchain)
    DeviceTable<DeviceState>& states = GetStates();
    std::unique_lock lock(states.mutex);
    for (const auto& entry : states.entries)
-      if (entry.value->swapchain == swapchain)
-         entry.value->swapchain = nullptr;
+      if (entry.value->api != Api::Vulkan && entry.value->swapchain == GetSwapchainKey(swapchain))
+         entry.value->swapchain = 0;
 }
 
 void BeginPresent(IDXGISwapChain* swapchain, const std::variant<ID3D11Device*, ID3D12CommandQueue*>& queue, Device device)
@@ -331,28 +350,171 @@ void BeginPresent(IDXGISwapChain* swapchain, const std::variant<ID3D11Device*, I
    if (!IsNeeded())
       return;
    DeviceState* const state = GetStates().FindOrCreate(Hooks::DeviceProxy::GetDeviceKey(device));
-   if (!state || (state->swapchain && state->swapchain != swapchain))
+   const uint64_t key = GetSwapchainKey(swapchain);
+   if (!state || (state->swapchain && state->swapchain != key))
       return;
    if (!state->swapchain)
    {
-      state->swapchain = swapchain;
+      state->swapchain = key;
       DXGI_SWAP_CHAIN_DESC desc = {};
       swapchain->GetDesc(&desc);
-      state->reflex.SetTarget(GetNativeDevice(device), desc.OutputWindow);
+      state->nvapi_reflex.SetTarget(GetNativeDevice(device), desc.OutputWindow);
    }
    StartFrame(*state, GetConditions(swapchain, *state));
    state->dlss_g_owned = FG::D3D12::GetSwapchainType(swapchain) == FG::Type::DlssG;
    if (state->plan.paces)
-      state->pacer.BeginPresent(queue);
+      state->pacer.BeginPresent(std::visit([](auto* presenter) { return PresentQueue(presenter); }, queue));
 }
 
 void FinishPresent(IDXGISwapChain* swapchain, Device device)
 {
    DeviceState* const state = IsNeeded() ? FindState(device) : nullptr;
-   if (state && state->swapchain == swapchain && state->presents != 0)
+   if (state && state->swapchain == GetSwapchainKey(swapchain) && state->presents != 0)
       FinishFrame(*state, GetConditions(swapchain, *state));
 }
 
+namespace Vulkan {
+namespace {
+PresentConditions GetConditions(const Hooks::Vulkan::DeviceDispatch& dispatch, const DeviceState& state)
+{
+   const bool in_d3d12 = FG::Vulkan::PresentsInD3D12(dispatch);
+   return {
+      .fg_owns_latency = !in_d3d12 && FG::Vulkan::OwnsLatency(dispatch),
+      .native_fg = Compatibility::HasNativeFg(),
+      .via_d3d12_proxy = in_d3d12,
+      .xell_on_nvidia = in_d3d12 && state.vendor_id == FG::VENDOR_NVIDIA && FG::GetRuntimeInfo().generating,
+      .force_pacer = IsPacerForced(),
+   };
+}
+
+uint32_t GetVendorId(const Hooks::Vulkan::DeviceDispatch& dispatch)
+{
+   VkPhysicalDeviceProperties properties = {};
+   if (const std::shared_ptr<Hooks::Vulkan::InstanceDispatch> instance = Hooks::Vulkan::FindInstance(dispatch.physical_device); instance && instance->get_physical_device_properties)
+      instance->get_physical_device_properties(dispatch.physical_device, &properties);
+   return properties.vendorID;
+}
+
+uint64_t GetSwapchainKey(VkSwapchainKHR swapchain)
+{
+   return (uint64_t)swapchain; // A pointer or an integer, by platform
+}
+
+// The game's, also those of VK_KHR_present_id2, newer than the headers
+bool HasPresentIds(const VkPresentInfoKHR& present)
+{
+   constexpr auto PRESENT_ID_2 = VkStructureType(1000479001);
+   for (auto* structure = static_cast<const VkBaseInStructure*>(present.pNext); structure; structure = structure->pNext)
+      if (structure->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR || structure->sType == PRESENT_ID_2)
+         return true;
+   return false;
+}
+} // namespace
+
+VkSemaphore BeginPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue queue, const Display::Swapchain::Vulkan::SwapchainInfo& swapchain, uint32_t image_index,
+   std::span<const VkSemaphore> wait_semaphores)
+{
+   if (!IsNeeded())
+      return VK_NULL_HANDLE;
+   DeviceState* const state = GetStates().FindOrCreate(dispatch.device, Api::Vulkan);
+   const uint64_t key = GetSwapchainKey(swapchain.swapchain);
+   if (!state)
+      return VK_NULL_HANDLE;
+   bool changes = false;
+   {
+      std::scoped_lock lock(state->target_mutex);
+      changes = state->swapchain != key;
+      const bool is_other = changes && state->swapchain && state->window != swapchain.window && !FG::Vulkan::OwnsSwapchain(dispatch, swapchain.swapchain);
+      if (is_other || state->is_presenting)
+         return VK_NULL_HANDLE;
+      state->swapchain = key;
+      state->window = swapchain.window;
+      state->is_presenting = true;
+   }
+   if (changes)
+   {
+      state->vendor_id = GetVendorId(dispatch);
+      // Both are the swapchain's
+      state->pacer.Stop();
+      state->vulkan_reflex.SetTarget(swapchain.low_latency ? &dispatch : nullptr, swapchain.swapchain, swapchain.window);
+      if (state->presents != 0)
+         state->session.Retarget();
+   }
+   StartFrame(*state, GetConditions(dispatch, *state));
+   if (!state->plan.paces)
+      return VK_NULL_HANDLE;
+   VulkanPresent present = {.dispatch = dispatch, .queue = queue, .swapchain = swapchain.swapchain, .image_index = image_index, .wait_semaphores = wait_semaphores};
+   state->pacer.BeginPresent(&present);
+   return present.signaled;
+}
+
+void FinishPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, const VkPresentInfoKHR& present)
+{
+   DeviceState* const state = GetStates().Find(dispatch.device);
+   if (!state)
+      return;
+   std::unique_lock lock(state->target_mutex);
+   if (!state->is_presenting || !std::ranges::contains(std::span(present.pSwapchains, present.swapchainCount), state->swapchain, &GetSwapchainKey))
+      return;
+   lock.unlock(); // It sleeps
+   FinishFrame(*state, GetConditions(dispatch, *state));
+   lock.lock();
+   state->is_presenting = false;
+}
+
+void AddPresentId(const Hooks::Vulkan::DeviceDispatch& dispatch, VkPresentInfoKHR& present, VkPresentIdKHR& ids)
+{
+   DeviceState* const state = GetStates().Find(dispatch.device);
+   if (!state)
+      return;
+   std::unique_lock lock(state->target_mutex);
+   const uint64_t target = state->swapchain;
+   lock.unlock();
+   for (uint32_t i = 0; i < present.swapchainCount; i++)
+   {
+      if (GetSwapchainKey(present.pSwapchains[i]) != target)
+         continue;
+      const uint64_t id = state->vulkan_reflex.TakePresentId();
+      // A game that can have its own may start with them any time, and wait for the presents by them: they'd come after Luma's higher ones. Reflex does without.
+      if (id == 0 || dispatch.creation.game_present_ids || HasPresentIds(present))
+         return;
+      thread_local std::vector<uint64_t> values; // At every present: its memory stays
+      values.assign(present.swapchainCount, 0);
+      values[i] = id;
+      ids = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .pNext = present.pNext, .swapchainCount = present.swapchainCount, .pPresentIds = values.data()};
+      present.pNext = &ids;
+      return;
+   }
+}
+
+void OnSwapchainDestroyed(VkDevice device, VkSwapchainKHR swapchain)
+{
+   DeviceState* const state = GetStates().Find(device);
+   if (!state)
+      return;
+   std::unique_lock lock(state->target_mutex);
+   if (state->swapchain != GetSwapchainKey(swapchain))
+      return;
+   // Until all of it is gone no other swapchain's present takes the state over
+   state->swapchain = 0;
+   state->is_presenting = true;
+   lock.unlock();
+   state->pacer.Stop();
+   state->vulkan_reflex.SetTarget(nullptr, VK_NULL_HANDLE, nullptr);
+   lock.lock();
+   state->is_presenting = false;
+}
+
+void ReleaseDeviceObjects(VkDevice device)
+{
+   GetStates().Erase(device);
+}
+
+void CountGameCall()
+{
+   VulkanReflex::CountGameCall();
+}
+} // namespace Vulkan
 } // namespace LowLatency
 } // namespace Effects
 } // namespace Luma

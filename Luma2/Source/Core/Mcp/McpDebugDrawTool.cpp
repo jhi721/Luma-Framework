@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "Display/Swapchain.hpp"
+#include "Display/Vulkan/VulkanMirror.hpp"
 #include "Shaders/ShaderDatabase.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShadersModule.hpp"
@@ -33,6 +34,7 @@ struct DebugDraw
    std::optional<std::string> format;
    std::optional<std::array<uint32_t, 4>> size; // Width, height, depth or layers, mips
    std::optional<std::string> problem;
+   std::optional<std::string> option_problem; // Why freeze_inputs or disable_blends isn't applied
    std::map<std::string, int32_t> options;
    std::vector<std::string> ignored_args;
 };
@@ -143,13 +145,16 @@ Replies::DebugDraw Describe()
    reply.options.emplace("mip", options.mip_level);
    if (!reply.active)
       return reply;
-   const bool composes = Display::Swapchain::ManagesOutput(Display::Swapchain::GetMode());
+   const std::shared_ptr<Shaders::Store> store = Shaders::GetShownStore();
+   const bool composes = Display::Swapchain::ManagesOutput(Display::Swapchain::GetMode()) && (!store || store->api != Api::Vulkan || Display::Swapchain::Vulkan::HasMirrors());
    reply.shown = info.valid && composes;
    if (info.valid)
    {
       reply.format = std::string(Utils::Format::GetName(uint32_t(info.format)));
       reply.size = info.size;
    }
+   if (std::string problem = Trace::DebugDraw::GetOptionProblem(); !problem.empty())
+      reply.option_problem = std::move(problem);
    if (std::string problem = Trace::DebugDraw::GetProblem(); !problem.empty())
       reply.problem = std::move(problem);
    else if (!info.valid)
@@ -172,7 +177,7 @@ std::string DebugDraw(const Request& request)
       if (std::string error = ParseOptions(options_text->second, options); !error.empty())
          return Error(std::move(error));
       if ((options.freeze_inputs || options.disable_blends || options.replaced_pass) && !Trace::DebugDraw::HasCallOptions(Shaders::GetShownStore().get()))
-         return Error("freeze_inputs, disable_blends and replaced_pass are only for D3D11");
+         return Error("freeze_inputs, disable_blends and replaced_pass are only for D3D11 and Vulkan");
    }
    if (GetBool(request, "off"))
       Trace::DebugDraw::Clear();

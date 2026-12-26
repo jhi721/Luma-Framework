@@ -6,6 +6,7 @@
 #include <mutex>
 #include <shared_mutex>
 
+#include "Resources/Vulkan/VulkanResourceDatabase.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "Utils/Debug.hpp"
@@ -200,6 +201,10 @@ void Invalidate(Device device, Invalidation reason)
                Invalidate(d3d12, reason);
          },
          [](std::monostate) {},
+         [reason](VkDevice_T* vulkan) {
+            if (vulkan)
+               Invalidate(VkDevice(vulkan), reason);
+         },
       },
       device);
 }

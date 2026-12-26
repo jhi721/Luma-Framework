@@ -50,7 +50,7 @@ struct PassTarget
    uint32_t thread_id = 0; // Optional recording thread filter (0 = any thread)
    ViewMode mode = ViewMode::RenderTarget;
    uint32_t slot = 0;
-   uint32_t space = 0; // Only 0 is found (Internal::RefuseSpace)
+   uint32_t space = 0; // Vulkan: the descriptor set
    uint32_t mip = 0;
 
    bool operator==(const PassTarget&) const = default;
@@ -87,11 +87,11 @@ struct Options
    bool auto_gamma = true;
    // Is it persistent or not (in case the target texture stopped being found on newer frames)
    bool auto_clear_texture = false;
-   // Allows freezing the inputs/state of this pass, allowing you to edit the shader and see the results live (D3D11)
+   // Allows freezing the inputs/state of this pass, allowing you to edit the shader and see the results live (D3D11, Vulkan)
    bool freeze_inputs = false;
-   // Allows disabling HW blends so we can debug the raw pixel shader output (D3D11)
+   // Allows disabling HW blends so we can debug the raw pixel shader output (D3D11, Vulkan)
    bool disable_blends = false;
-   // Whether we print the debugging of the original or replaced pass (D3D11)
+   // Whether we print the debugging of the original or replaced pass (D3D11, Vulkan)
    bool replaced_pass = false;
    // Match exact native COM shader/PSO object in addition to hash (for games where multiple objects share one hash)
    bool match_native_object = false;
@@ -136,13 +136,27 @@ bool IsSamePass(const PassTarget& target);
 bool PickView(const Capture::Event& event, bool keep_last, PassTarget& target);
 std::string DescribeTarget();
 SnapshotInfo GetSnapshotInfo();
-// Why the target isn't shown though its pass was drawn (a register space), empty otherwise
+// Why the target isn't shown though its pass was drawn (Vulkan, and D3D for a register space), empty otherwise
 std::string GetProblem();
+// Why freeze_inputs or disable_blends couldn't be applied to the target's last call (Vulkan), empty otherwise
+std::string GetOptionProblem();
 // Whether freeze_inputs, disable_blends and replaced_pass work with the device: not on D3D12
 bool HasCallOptions(const Shaders::Store* store);
 void Clear();
 // Resets per-frame submission instance counter on Present
 void ResetFrame();
+
+// ---- A game's "MV Debug View" ----
+
+// The setting's values, then the game's other masks
+constexpr int32_t MV_VIEW_OFF = 0;
+constexpr int32_t MV_VIEW_MOTION_VECTORS = 1;
+constexpr int32_t MV_VIEW_FIRST_MASK = 2;
+
+// Shows `target`, the pass of Luma's that writes the mode's texture: motion vectors as absolute values, masks by their red channel. In a frame without the
+// pass, the game's image. Call before the pass, and at every present without a target, for the mode alone. It gives back what it set when the mode changes.
+// False once another target was picked or the debug draw was stopped: the game's setting goes back to off then.
+bool ShowMvView(int32_t mode, const std::optional<PassTarget>& target = std::nullopt);
 
 // ---- Display options ----
 

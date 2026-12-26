@@ -1,6 +1,6 @@
 // Core's XeGTAO and GT-VBAO on D3D12 against its own D3D11 path, both on WARP: every count of denoise passes, with and without a history and motion
 // vectors, the history's restarts and a new size. Core's services are the stubs below. D3D12Check.py builds and runs it. The exit code is the
-// failure count.
+// failure count. (VulkanDrawTest's effects runs compare D3D11 with Vulkan.)
 #include <array>
 #include <cmath>
 #include <cstdio>

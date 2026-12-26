@@ -33,6 +33,7 @@ SnapshotInfo snapshot_info;
 bool captured_this_frame = false;
 bool captured_prev_frame = false;
 std::string problem;
+std::string option_problem;
 
 bool MatchesPassIdentity(const PassTarget& target, const Options& options, uint64_t pipeline_hash, uint32_t shader_hash, uintptr_t native_object,
    uint32_t current_thread_id)
@@ -56,6 +57,13 @@ bool RefuseSpace(const PassTarget& target, std::string_view reason)
    if (pass_target == target)
       problem = reason;
    return true;
+}
+
+void SetOptionProblem(uint64_t generation, std::string text)
+{
+   std::scoped_lock lock(mutex);
+   if (generation == target_generation.load(std::memory_order_relaxed))
+      option_problem = std::move(text);
 }
 
 bool IsDisplayCompositionTargetLocked()
@@ -153,10 +161,42 @@ void ForgetSnapshotLocked()
 {
    Internal::ClearD3D11StateLocked(true);
    Internal::ClearD3D12StateLocked();
+   Internal::ClearVulkanStateLocked(true);
    Internal::problem.clear();
+   Internal::option_problem.clear();
    Internal::snapshot_info = {};
    Internal::captured_this_frame = false;
    Internal::captured_prev_frame = false;
+}
+
+// Under Internal::mutex
+struct MvView
+{
+   int32_t mode = MV_VIEW_OFF;
+   std::optional<PassTarget> target; // While it's the one shown
+   bool lost = false; // To another target, until the mode changes
+   Options previous; // From before it, for those it sets
+};
+
+MvView mv_view;
+
+void RestoreMvOptionsLocked()
+{
+   Options& options = Internal::current_options;
+   options.do_abs = mv_view.previous.do_abs;
+   options.red_only = mv_view.previous.red_only;
+   options.uv_to_pixel_space = mv_view.previous.uv_to_pixel_space;
+   options.auto_clear_texture = mv_view.previous.auto_clear_texture;
+}
+
+// For a target that isn't the view's
+void LoseMvViewLocked()
+{
+   if (!mv_view.target)
+      return;
+   RestoreMvOptionsLocked();
+   mv_view.target.reset();
+   mv_view.lost = true;
 }
 
 void SetPassTargetLocked(PassTarget target)
@@ -223,6 +263,7 @@ void SetTarget(std::string resource_id)
 {
    const uint64_t address = Internal::ParseAddress(resource_id);
    std::scoped_lock lock(Internal::mutex);
+   LoseMvViewLocked();
    if (Internal::pass_target && IsDepthOrStencilMode(Internal::pass_target->mode))
       Internal::current_options.red_only = false;
    Internal::current_options.freeze_inputs = false;
@@ -245,6 +286,7 @@ std::string GetTarget()
 void SetPassTarget(PassTarget target)
 {
    std::scoped_lock lock(Internal::mutex);
+   LoseMvViewLocked();
    SetPassTargetLocked(std::move(target));
 }
 
@@ -372,6 +414,12 @@ std::string GetProblem()
    return Internal::problem;
 }
 
+std::string GetOptionProblem()
+{
+   std::scoped_lock lock(Internal::mutex);
+   return Internal::option_problem;
+}
+
 bool HasCallOptions(const Shaders::Store* store)
 {
    return store && store->api != Api::D3D12;
@@ -386,6 +434,7 @@ SnapshotInfo GetSnapshotInfo()
 void Clear()
 {
    std::scoped_lock lock(Internal::mutex);
+   LoseMvViewLocked();
    ClearLocked();
 }
 
@@ -396,13 +445,46 @@ void ResetFrame()
       return;
    std::scoped_lock lock(Internal::mutex);
    Internal::captured_prev_frame = Internal::captured_this_frame;
+   Internal::EndVulkanFrameLocked();
    if (Internal::current_options.auto_clear_texture && !Internal::captured_this_frame)
    {
       Internal::ClearD3D11StateLocked(false);
       Internal::ClearD3D12StateLocked();
+      Internal::ClearVulkanStateLocked(false);
       Internal::snapshot_info.valid = false;
    }
    Internal::captured_this_frame = false;
+}
+
+bool ShowMvView(int32_t mode, const std::optional<PassTarget>& target)
+{
+   std::scoped_lock lock(Internal::mutex);
+   if (mode != mv_view.mode)
+   {
+      if (mv_view.target)
+      {
+         ClearLocked();
+         RestoreMvOptionsLocked();
+      }
+      mv_view = {.mode = mode};
+   }
+   if (mv_view.lost)
+      return false;
+   if (mode == MV_VIEW_OFF || !target || target == mv_view.target)
+      return true;
+   SetPassTargetLocked(*target);
+   // Once: the user can change them then
+   if (!mv_view.target)
+   {
+      Options& options = Internal::current_options;
+      mv_view.previous = options;
+      options.do_abs = mode == MV_VIEW_MOTION_VECTORS;
+      options.red_only = mode >= MV_VIEW_FIRST_MASK;
+      options.uv_to_pixel_space = false;
+      options.auto_clear_texture = true; // Never the texture of an older frame
+   }
+   mv_view.target = target;
+   return true;
 }
 
 // ---- Display options ----
@@ -418,8 +500,12 @@ void SetOptions(const Options& options)
    std::scoped_lock lock(Internal::mutex);
    const bool freeze_changed = Internal::current_options.freeze_inputs != options.freeze_inputs;
    Internal::current_options = options;
+   Internal::option_problem.clear();
    if (freeze_changed)
+   {
       Internal::ResetD3D11FrozenInputsLocked();
+      Internal::ResetVulkanFrozenInputsLocked();
+   }
 }
 
 uint32_t PackFlags(const Options& options, uint32_t dimension_bits)

@@ -7,7 +7,7 @@ namespace Luma {
 namespace Effects {
 namespace SR {
 // Luma's users of NGX on D3D11 and on D3D12. Each has one NGX for the process, which any shutdown ends for all its devices, the game's too: the last
-// user shuts it down, and only when the game doesn't use it.
+// user shuts it down, and only when the game doesn't use it. Vulkan's are in Vulkan::NgxSession.
 namespace NgxUsers {
 struct Users
 {

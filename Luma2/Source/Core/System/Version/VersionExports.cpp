@@ -1,5 +1,5 @@
 // Forwarders to System32\version.dll so Luma can be dropped in as version.dll for games and emulators
-// (including apps that load dxgi.dll with LOAD_LIBRARY_SEARCH_SYSTEM32).
+// (including Vulkan apps that load vulkan-1.dll/dxgi.dll with LOAD_LIBRARY_SEARCH_SYSTEM32).
 #ifdef _WIN64
 #define LUMA_VERSION_PATH "\\\\.\\GLOBALROOT\\SystemRoot\\System32\\version.dll."
 #else

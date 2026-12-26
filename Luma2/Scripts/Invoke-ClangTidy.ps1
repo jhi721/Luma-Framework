@@ -72,6 +72,7 @@ $includes = @(
     (Join-Path $externalDir 'DirectXTex')
     (Join-Path $externalDir 'DirectXTex\Shim')
     (Join-Path $externalDir 'Streamline\include')
+    (Join-Path $externalDir 'Vulkan')
     (Join-Path $sharedExternalDir 'NGX')
     (Join-Path $sharedExternalDir 'FidelityFX')
     (Join-Path $sharedExternalDir 'FidelityFX\FG\Kits\FidelityFX')

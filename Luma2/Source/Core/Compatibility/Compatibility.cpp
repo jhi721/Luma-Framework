@@ -10,6 +10,8 @@
 #include <Psapi.h>
 
 #include "Compatibility/CompatibilityInternal.hpp"
+#include "Hooks/DeviceProxy.hpp"
+#include "Hooks/HookManager.hpp"
 #include "Log/Log.hpp"
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
@@ -40,6 +42,17 @@ const std::array SETTINGS = {
    },
 };
 
+// Mirrors belong to D3D. On Vulkan the game's own image is the upgraded one, there is no other to pass.
+constexpr std::array RULES = {
+   Settings::Compatibility::Rule{.id = "compatibility.mirrors-vulkan",
+      .setting = Compatibility::Keys::COMPATIBILITY_MIRROR_RESOURCES.key,
+      .check = []() -> std::optional<std::string> {
+         if (Hooks::GetVulkanDeviceCount() == 0 || Hooks::DeviceProxy::GetCount() != 0)
+            return std::nullopt;
+         return "Always on in Vulkan, where the upgraded textures are the game's own";
+      }},
+};
+
 Options options;
 std::atomic<bool> started = false;
 std::atomic<bool> ngx_hooked = false;
@@ -65,6 +78,7 @@ void SetOptions(const Options& value)
 void Register()
 {
    Settings::Register(SETTINGS, Settings::Kind::Luma);
+   Settings::Compatibility::Register(RULES);
 }
 
 void OnModuleLoaded(std::wstring_view name, void* base)
@@ -106,6 +120,11 @@ bool HasGameStreamline()
    return Streamline::HasGameSession();
 }
 
+void WatchVulkanNgx()
+{
+   Ngx::WatchVulkan();
+}
+
 bool HasGameD3D11Ngx()
 {
    return Ngx::HasGameD3D11Session() || HasGameStreamline();
@@ -114,6 +133,11 @@ bool HasGameD3D11Ngx()
 bool HasGameD3D12Ngx()
 {
    return Ngx::HasGameD3D12Session() || HasGameStreamline();
+}
+
+bool HasGameVulkanNgx()
+{
+   return Ngx::HasGameVulkanSession();
 }
 
 void RecordNativeFgActive(std::string_view provider)

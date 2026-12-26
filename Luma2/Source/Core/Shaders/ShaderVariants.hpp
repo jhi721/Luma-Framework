@@ -95,7 +95,7 @@ void Publish(Store& store, Source source, std::vector<Variant> variants);
 void Update(Store& store, Source source, std::vector<Variant> changed, std::span<const uint32_t> removed);
 // Any thread.
 void Reject(Store& store, uint32_t hash, Source source, std::string_view reason);
-// Any thread: the hash's variants, highest priority first
+// Any thread: the hash's variants, highest priority first.
 std::vector<Variant> GetVariants(const Store& store, uint32_t hash);
 // Any thread: null if the hash has no variant of the source that compiled
 std::shared_ptr<const CompiledShader> GetCompiledShader(const Store& store, uint32_t hash, Source source);
@@ -114,7 +114,7 @@ void MarkChoiceChanged();
 #if DEVELOPMENT
 // Whether the trace can make a stage's draws purple: D3D12 would need a pipeline whose root signature and container fit Luma's shader
 bool CanDrawPurple(const Store* store, ShaderStage stage);
-// Any thread
+// Any thread: the action, which Vulkan's pipelines are built again for
 void SetDrawPurple(Database::Shader& shader, bool purple);
 #endif
 

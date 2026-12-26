@@ -94,6 +94,15 @@ void MarkCopied()
    copied = true;
 }
 
+void Retry(uint64_t copied_request)
+{
+   std::scoped_lock lock(mutex);
+   if (!target || results || request != copied_request)
+      return;
+   missed = 0;
+   copied = false;
+}
+
 void Finish(uint64_t finished_request, std::expected<std::vector<Result>, std::string> finished)
 {
    std::scoped_lock lock(mutex);
@@ -105,7 +114,7 @@ void CompletePending()
 {
    calls = 0;
    std::scoped_lock lock(mutex);
-   if (!target || results || target->views.front().kind == ViewKind::Swapchain || copied)
+   if (!target || results || target->IsPresent() || copied)
       return;
    if (!counting.exchange(true))
       return;
@@ -128,6 +137,7 @@ std::string_view GetName(ViewKind view)
    case ViewKind::Depth: return "depth";
    case ViewKind::Stencil: return "stencil";
    case ViewKind::ConstantBuffer: return "cb";
+   case ViewKind::Registered: return "registered";
    default: return "swapchain";
    }
 }

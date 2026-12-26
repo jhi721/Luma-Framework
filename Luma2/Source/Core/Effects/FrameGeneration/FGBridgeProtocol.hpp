@@ -8,13 +8,14 @@
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
 
 // Frame generation of 32-bit games: its SDKs are x64 only, so the x64 helper (Luma-Upscaler.exe) computes the generated frames into shared
-// textures, and the game's process shows and paces them (D3D12BridgeFG.hpp). A swapchain of the helper's on the game's window
+// textures, and the game's process shows and paces them (D3D12BridgeFG.hpp, VulkanBridgeFG.cpp). A swapchain of the helper's on the game's window
 // works too, but G-SYNC doesn't follow it.
 // The helper runs as "Luma-Upscaler.exe framegen <process id> <Message mapping>". All handle values refer to the game's process. A frame uses
 // the textures and the FrameMessage of the slot "n % SLOTS": the game releases `frames` once per frame to generate from, signals `fence_in`
 // with n once its inputs are drawn, and the helper signals `fence_out` with n once the frames are generated. The textures are in COMMON between
 // the processes. When it fails, the helper exits.
-// The client makes the textures and the fences.
+// A D3D11 game's client makes the textures and the fences. A Vulkan one can't share its own with D3D12: it gives none, and finds the helper's in
+// the message once that is ready.
 namespace Luma::Effects::FG::Bridge {
 inline constexpr uint32_t VERSION = 3; // Of everything after `state`
 inline constexpr const wchar_t* HELPER_ARGUMENT = L"framegen";

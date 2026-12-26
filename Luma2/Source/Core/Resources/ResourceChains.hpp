@@ -56,6 +56,8 @@ std::string_view GetModeName(Mode mode);
 std::string_view GetOriginName(OriginKind kind);
 Hooks::D3D11::Functions GetD3D11Functions();
 Hooks::D3D12::Functions GetD3D12Functions();
+// Vulkan: what the draws and dispatches read and write is needed (Tracking::Vulkan)
+bool NeedsVulkanCalls();
 void CountDirectPropagation();
 void CountIndirectPropagation();
 void CountDeferredQueued(int32_t delta);

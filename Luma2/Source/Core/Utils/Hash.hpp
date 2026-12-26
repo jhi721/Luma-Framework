@@ -11,6 +11,19 @@ namespace Hash {
 // Pass the previous result to hash data in parts.
 uint32_t CRC32(std::span<const uint8_t> data, uint32_t previous = 0);
 
+// The same of a short text, for constants too
+constexpr uint32_t CRC32(std::string_view text)
+{
+   uint32_t crc = UINT32_MAX;
+   for (const char character : text)
+   {
+      crc ^= uint8_t(character);
+      for (int bit = 0; bit < 8; bit++)
+         crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xEDB88320u : 0u);
+   }
+   return ~crc;
+}
+
 constexpr uint64_t Name(std::string_view name)
 {
    uint64_t hash = 0xCBF29CE484222325ull;

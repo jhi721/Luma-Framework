@@ -23,6 +23,8 @@ struct OwnSleep
 
 // False without the driver's NVAPI
 bool Install();
+// The same for NvAPI_Vulkan_Sleep, which NVIDIA's older Vulkan Reflex library (NvLowLatencyVk.dll) calls
+bool InstallVulkan();
 // Counts up for as long as the process lives: compare it with an earlier count
 uint32_t GetOtherSleeps();
 } // namespace SleepWatch
@@ -30,7 +32,7 @@ uint32_t GetOtherSleeps();
 // NVIDIA Smooth Motion's present layer, loaded with the device
 bool IsSmoothMotionLoaded();
 
-// What NVAPI doesn't do
+// What neither of NVIDIA's APIs, NVAPI and VK_NV_low_latency2, does
 class DriverReflex : public ReflexBackend
 {
 public:

@@ -13,7 +13,7 @@
 #include <string>
 #include <string_view>
 
-// What the game does with its API, for porting research: a report of the API's own (D3D12Stats) and what isn't of one API
+// What the game does with its API, for porting research: a report of the API's own (D3D12Stats, VulkanStats) and what they share
 namespace Luma {
 namespace Trace {
 namespace Stats {

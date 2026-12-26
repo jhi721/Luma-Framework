@@ -1,11 +1,12 @@
-// Which frame's images and camera a present gives frame generation, on D3D11 and D3D12, while the game records the next frame already: Luma's own database, device data and
-// frame generation, with D3D's software devices and a provider that only notes what it's given. No GPU is used.
+// Which frame's images and camera a present gives frame generation, on every API, while the game records the next frame already: Luma's own database, device data and
+// frame generation, with D3D's software devices, a Vulkan device made of nothing, and a provider that only notes what it's given. No GPU is used.
 
 #include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <string>
 #include <thread>
 
 #include <d3d11.h>
@@ -20,12 +21,15 @@
 #include "Effects/FrameGeneration/D3D11/D3D11FrameGenerationModule.hpp"
 #include "Effects/FrameGeneration/D3D12/D3D12FrameGenerationProviders.hpp"
 #include "Effects/FrameGeneration/FrameGenerationKeys.hpp"
+#include "Effects/FrameGeneration/Vulkan/VulkanFrameGeneration.hpp"
+#include "Effects/FrameGeneration/Vulkan/VulkanFrameGenerationProviders.hpp"
 #include "Effects/LowLatency/LowLatencyModule.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
 #include "Game/GameRegistry.hpp"
 #include "Hooks/DeviceProxy.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/ObjectLifetime.hpp"
+#include "Hooks/Vulkan/VulkanQueues.hpp"
 #include "Log/Log.hpp"
 #include "Resources/D3D11/D3D11ResourceAllocator.hpp"
 #include "Resources/D3D11/D3D11ResourceDatabase.hpp"
@@ -35,9 +39,11 @@
 #include "Resources/ResourceDatabase.hpp"
 #include "Resources/ResourceMirrors.hpp"
 #include "Resources/ResourcePool.hpp"
+#include "Resources/Vulkan/VulkanResourceDatabase.hpp"
 #include "Settings/SettingsRegistry.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "System/MonitorDisplay.hpp"
+#include "Tracking/Vulkan/VulkanObjects.hpp"
 
 using namespace Luma;
 using namespace Luma::Effects;
@@ -45,6 +51,7 @@ using Microsoft::WRL::ComPtr;
 namespace Database = Resources::Database;
 namespace Interop = Display::D3D11::D3D12Interop;
 namespace Proxy = Display::D3D11::D3D12SwapchainProxy;
+using Hooks::Vulkan::DeviceDispatch;
 
 namespace {
 constexpr uint64_t DEPTH = Database::Scene::DEPTH, MOTION_VECTORS = Database::Scene::MOTION_VECTORS, OTHER = "other"_h;
@@ -80,6 +87,8 @@ struct
    Proxy::PostPresentHook end = nullptr;
    Interop::Context context;
 } proxy;
+
+std::shared_ptr<DeviceDispatch> vulkan;
 
 template <typename Handle>
 Handle ToHandle(uint64_t value)
@@ -154,12 +163,25 @@ uint64_t Shaders::GetFrame() { return 0; }
 
 void Shaders::D3D11::Release(Published&) {}
 
+Tracking::Vulkan::CommandBuffer* Tracking::Vulkan::FindCommandBuffer(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
+{
+   return dispatch.objects->command_buffers.Find(command_buffer).get();
+}
+
 namespace Hooks {
 Scope::Guard::Guard() {}
 
 Scope::Guard::~Guard() {}
 
 const void* DeviceProxy::GetDeviceKey(Device device) { return GetRawDeviceKey(device); }
+
+std::shared_ptr<Vulkan::DeviceDispatch> Vulkan::FindDevice(const void*) { return vulkan; }
+
+const Vulkan::DeviceDispatch* Vulkan::FindDeviceCached(const void*) { return vulkan.get(); }
+
+uint32_t Vulkan::FindQueueFamily(VkQueue) { return 0; }
+
+std::shared_ptr<Vulkan::InstanceDispatch> Vulkan::FindInstance(const void*) { return nullptr; }
 } // namespace Hooks
 
 namespace Resources {
@@ -247,6 +269,49 @@ bool Interop::CopyInput(Context& context, TextureSlot slot, ID3D11DeviceContext*
 } // namespace Luma
 
 namespace {
+struct VulkanProvider final : FG::Vulkan::Provider
+{
+   FG::Capabilities capabilities;
+
+   FG::Type GetType() const override { return FG::Type::FsrFg; }
+
+   std::string FindStartObstacle(uint32_t) const override { return {}; }
+
+   std::span<const std::string_view> GetRefusedExtensions() const override { return {}; }
+
+   std::optional<FG::LowLatencyType> GetLowLatency() const override { return std::nullopt; }
+
+   const FG::Capabilities& GetCapabilities() const override { return capabilities; }
+
+   std::expected<Hooks::Vulkan::DeviceAdditions, std::string> Prepare(VkPhysicalDevice, const Hooks::Vulkan::InstanceDispatch&) override { return {}; }
+
+   void OnCreateDevice(const DeviceDispatch&, std::span<const Hooks::Vulkan::AddedQueues>) override {}
+
+   std::expected<VkSwapchainKHR, std::string> CreateSwapchain(const VkSwapchainCreateInfoKHR&, HWND) override { return ToHandle<VkSwapchainKHR>(1001); }
+
+   void DestroySwapchain() override {}
+
+   VkResult GetImages(uint32_t*, VkImage*) override { return VK_SUCCESS; }
+
+   VkResult Acquire(uint64_t, VkSemaphore, VkFence, uint32_t*) override { return VK_SUCCESS; }
+
+   VkResult Present(VkQueue, const VkPresentInfoKHR&) override { return VK_SUCCESS; }
+
+   void SetHdrMetadata(const VkHdrMetadataEXT&) override {}
+
+   VkResult WaitIdle() override { return VK_SUCCESS; }
+
+   bool BeginFrame(const FG::Vulkan::FrameRequest& frame) override
+   {
+      given = {frame.inputs.constants, frame.inputs.depth && frame.inputs.motion_vectors};
+      return frame.config.generate;
+   }
+
+   FG::Vulkan::PresentResult EndFrame(uint64_t) override { return {}; }
+
+   bool TurnOff() override { return true; }
+};
+
 // ---- The games ----
 
 struct D3D11Game
@@ -494,6 +559,89 @@ struct D3D12Game
    }
 };
 
+// The database's tags themselves are in VulkanSrTest's TestTags
+struct VulkanGame
+{
+   static constexpr const char* NAME = "Vulkan";
+   using List = VkCommandBuffer;
+
+   DeviceData* data = nullptr;
+   std::shared_ptr<int> object = std::make_shared<int>();
+   VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+   uint64_t last_handle = 100;
+
+   VulkanGame()
+   {
+      vulkan = std::make_shared<DeviceDispatch>();
+      vulkan->device = ToHandle<VkDevice>(11);
+      vulkan->graphics_queue_family = 0;
+      vulkan->objects = std::make_shared<Tracking::Vulkan::Objects>();
+      vulkan->create_swapchain = [](VkDevice, const VkSwapchainCreateInfoKHR*, const VkAllocationCallbacks*, VkSwapchainKHR*) { return VK_ERROR_UNKNOWN; };
+      vulkan->destroy_swapchain = [](VkDevice, VkSwapchainKHR, const VkAllocationCallbacks*) {};
+      Hooks::Vulkan::DeviceFunctions& functions = vulkan->functions;
+      functions.QueueWaitIdle = [](VkQueue) { return VK_SUCCESS; };
+      functions.CreateFence = [](VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence* fence) {
+         *fence = ToHandle<VkFence>(21);
+         return VK_SUCCESS;
+      };
+      functions.DestroyFence = [](VkDevice, VkFence, const VkAllocationCallbacks*) {};
+      functions.GetFenceStatus = [](VkDevice, VkFence) { return VK_SUCCESS; };
+      functions.ResetFences = [](VkDevice, uint32_t, const VkFence*) { return VK_SUCCESS; };
+      functions.WaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) { return VK_SUCCESS; };
+      functions.QueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) { return VK_SUCCESS; };
+      data = Devices::Create(vulkan->device);
+      Database::Vulkan::OnCreateDevice(vulkan->device);
+      FG::Vulkan::DevicePlan plan;
+      plan.provider = std::make_unique<VulkanProvider>();
+      FG::Vulkan::OnCreateDevice(vulkan->device, std::move(plan), {});
+      const VkSwapchainCreateInfoKHR info = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .imageFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32, .imageExtent = {FRAME_SIZE.x, FRAME_SIZE.y}};
+      swapchain = FG::Vulkan::CreateSwapchain(*vulkan, info, WINDOW);
+   }
+
+   ~VulkanGame()
+   {
+      FG::Vulkan::OnDestroyDevice(*vulkan);
+      Database::Vulkan::OnDestroyDevice(*vulkan);
+      Devices::Destroy(vulkan->device);
+      vulkan.reset();
+   }
+
+   void GetTexture(uint64_t) {}
+
+   VkImage FindSubmitted(uint64_t name) { return Database::Vulkan::FindSubmitted(vulkan->device, name).image; }
+
+   List AddList()
+   {
+      auto added = std::make_shared<Tracking::Vulkan::CommandBuffer>();
+      added->handle = ToHandle<VkCommandBuffer>(++last_handle);
+      const VkCommandBuffer handle = added->handle;
+      vulkan->objects->command_buffers.Add(handle, std::move(added));
+      return handle;
+   }
+
+   void Begin(List list) { Tracking::Vulkan::FindCommandBuffer(*vulkan, list)->ReleaseKept(); }
+
+   void Tag(List list, uint64_t name)
+   {
+      Database::Vulkan::Image image;
+      image.image = ToHandle<VkImage>(name);
+      image.object = {object, reinterpret_cast<const Resources::Allocator::Vulkan::Image*>(object.get())};
+      Database::TagResource(list, name, image);
+   }
+
+   void Execute(List list) { Database::Vulkan::OnSubmit(*vulkan, VK_NULL_HANDLE, {&list, 1}); }
+
+   void Present()
+   {
+      FG::Vulkan::UpdateAtPresent(*vulkan, {&swapchain, 1});
+      data->AdvanceFrame();
+      Database::ClearFrameTags(vulkan->device);
+      const uint32_t image = 0;
+      const VkPresentInfoKHR info = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
+      vulkan->queue_present(VK_NULL_HANDLE, &info);
+   }
+};
+
 // ---- Tests ----
 
 template <typename Game>
@@ -672,6 +820,7 @@ int main()
    TestTags<D3D12Game>();
    TestCamera<D3D11Game>();
    TestCamera<D3D12Game>();
+   TestCamera<VulkanGame>();
    TestImmediateCamera();
    std::printf("%d failed\n", failures);
    return failures;

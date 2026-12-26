@@ -1,0 +1,22 @@
+# A texture that Luma doesn't have, in RecipesUnknownPS: it isn't used, and the game's shader runs
+version: 1
+env:
+  LUMA_SPACE: 0
+meta:
+  name: Unknown
+  default_enabled: false
+steps:
+  - kind: apply_rule
+    name: find
+    rule:
+      match: { op: FMul, operands: [{}, { constant: 7 }] }
+  - kind: add_resource
+    name: add
+    textures:
+      - { handle: nothing_of_lumas, set: LUMA_SPACE, binding: 112 }
+  - kind: apply_rule
+    name: read
+    rule:
+      match: { op: FMul, capture: product, operands: [{ capture: color }, { constant: 7 }] }
+      emit:
+        - { op: ImageFetch, operands: [{ resource: nothing_of_lumas }, { constant: [0, 0], type: I32 }, { constant: 0, type: I32 }], replace_captured: product }

@@ -101,6 +101,16 @@ def run(command, **options):
     return result.stdout
 
 
+def compile_shader(command, source, output):
+    """`command` without its output's option: dxc's or glslang's"""
+    command = [*command, "-o" if "glslang" in command[0] else "-Fo", output, source]
+    stamp = get_stamp(command, source)
+    if not is_current(output, stamp):
+        forget(output)
+        run(command)
+        set_current(output, stamp)
+
+
 @functools.cache
 def get_studio():
     """Visual Studio's folder, and the versions of its compiler and of Windows' SDKs"""

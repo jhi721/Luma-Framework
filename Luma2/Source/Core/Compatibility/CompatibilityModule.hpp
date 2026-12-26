@@ -20,7 +20,7 @@ struct Status
    std::string native_fg_provider;
    uint64_t sr_calls = 0;
    uint64_t fg_calls = 0;
-   uint64_t mirrored_resources = 0;
+   uint64_t mirrored_resources = 0; // On Vulkan: upgraded images the game passed with their old format
    uint64_t hdr_overrides = 0;
 };
 
@@ -39,10 +39,13 @@ bool HasNativeFg();
 
 // The game, or a plugin of its, started Streamline and didn't shut it down. Luma never calls slInit then.
 bool HasGameStreamline();
-// The same for NGX, which is one for the process in each API: Luma's shutdown would end the game's too. Only for a game that loaded NGX before Luma did, or
-// its Streamline.
+// The same for NGX, which is one for the process in each API: Luma's shutdown would end the game's too. On D3D only for a game that loaded NGX before
+// Luma did, or its Streamline.
 bool HasGameD3D11Ngx();
 bool HasGameD3D12Ngx();
+bool HasGameVulkanNgx();
+// Luma loaded NGX for its first Vulkan device, before there was one
+void WatchVulkanNgx();
 
 Status GetStatus();
 } // namespace Compatibility

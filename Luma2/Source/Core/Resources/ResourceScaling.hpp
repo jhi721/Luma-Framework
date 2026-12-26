@@ -70,6 +70,8 @@ void SetOptions(const Options& options);
 const Options& GetOptions();
 bool IsNeeded();
 bool IsEnabled();
+// Textures get their size when they're made, on this device: the setting waits for a restart
+void SetFixedAtCreation();
 std::string_view GetModeName(Mode mode);
 Hooks::D3D11::Functions GetD3D11Functions();
 Hooks::D3D12::Functions GetD3D12Functions();

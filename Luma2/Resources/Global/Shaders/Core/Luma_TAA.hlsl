@@ -393,7 +393,11 @@ RWTexture2D<float4> OutputColor : register(u1);
 #if TAA_RESURRECT
 // One entry per pixel in rows, read and written in place (see "TAA_RESURRECT"): the color as 3 halves, then the 3x3's
 // closest linear depth as bits 16-30 of its float (0 without an entry).
+#ifdef __spirv__
+RWTexture2D<uint2> Resurrection : register(u2); // The passes of Luma's Vulkan part write no buffers
+#else
 RWStructuredBuffer<uint2> Resurrection : register(u2);
+#endif
 #endif
 RWTexture2D<uint> OutputLock : register(u3);
 #if TAA_REPEAT_CHECK
@@ -925,7 +929,11 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
    const float3 clip_target = clamp(box_average, box_min, box_max);
 
 #if TAA_RESURRECT
+#ifdef __spirv__
+   const uint2 resurrection_index = uint2(pixel);
+#else
    const uint resurrection_index = uint(pixel.y) * uint(RenderResolution.x) + uint(pixel.x);
+#endif
    [branch] if (depth_clip < 1.0 && has_previous_state && speed < TAA_RESURRECT_MAX_SPEED && (Flags & TAA_FLAG_RESURRECTION))
    {
       const uint2 entry = Resurrection[resurrection_index];

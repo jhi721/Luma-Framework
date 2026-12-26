@@ -15,6 +15,7 @@ const Info& GetInfo();
 const Events& GetEvents();
 const D3D11::Events& GetD3D11Events();
 const D3D12::Events& GetD3D12Events();
+const Vulkan::Events& GetVulkanEvents();
 ApiSet GetSupportedApis();
 // True if the active device's API (or any declared supported API before a device exists) is in `apis`
 bool HasSupportedApi(ApiSet apis);
@@ -23,10 +24,16 @@ D3D11::DrawCallback FindDrawCallback(uint32_t hash);
 bool HasDrawCallbacks();
 D3D12::DrawCallback FindD3D12DrawCallback(uint32_t hash);
 bool HasD3D12DrawCallbacks();
+Vulkan::DrawCallback FindVulkanDrawCallback(uint32_t hash);
+bool HasVulkanDrawCallbacks();
+// Not only for the draws of some shaders
+bool HasVulkanCallbacksForEveryDraw();
 Hooks::D3D12::Functions GetRequestedD3D12Functions();
 
 Hooks::DXGI::Functions GetRequestedDXGIFunctions();
 Hooks::D3D11::Functions GetRequestedFunctions();
+Hooks::Vulkan::Functions GetRequestedVulkanFunctions();
+Hooks::Vulkan::Functions GetVulkanEventFunctions();
 void LogDeclarations();
 // Forgets the info, events and options (tests)
 void Reset();
@@ -50,6 +57,8 @@ const auto& GetEvents()
 {
    if constexpr (api == Api::D3D11)
       return GetD3D11Events();
+   else if constexpr (api == Api::Vulkan)
+      return GetVulkanEvents();
    else
    {
       static_assert(api == Api::D3D12);
@@ -62,6 +71,8 @@ auto FindDrawCallback(uint32_t hash)
 {
    if constexpr (api == Api::D3D11)
       return FindDrawCallback(hash);
+   else if constexpr (api == Api::Vulkan)
+      return FindVulkanDrawCallback(hash);
    else
    {
       static_assert(api == Api::D3D12);
@@ -74,6 +85,8 @@ bool HasDrawCallbacks()
 {
    if constexpr (api == Api::D3D11)
       return HasDrawCallbacks();
+   else if constexpr (api == Api::Vulkan)
+      return HasVulkanDrawCallbacks();
    else
    {
       static_assert(api == Api::D3D12);

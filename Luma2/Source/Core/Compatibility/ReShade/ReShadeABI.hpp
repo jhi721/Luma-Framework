@@ -37,6 +37,7 @@ enum class DeviceApi : int32_t
 {
    D3D11 = 0xb000,
    D3D12 = 0xc000,
+   Vulkan = 0x20000,
 };
 
 // Matches api::resource_view's RESHADE_DEFINE_HANDLE layout.

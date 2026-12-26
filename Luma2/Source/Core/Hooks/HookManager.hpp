@@ -46,6 +46,8 @@ struct Hook
    void** original; // Written before the hook is enabled
    // For detours that only differ by the original they call: a function shared by two is hooked once
    bool interchangeable = false;
+   // An export older versions of the dll lack: not an error then
+   bool optional = false;
 };
 
 struct Counts
@@ -117,6 +119,8 @@ void InstallD3D11(const D3D11::Functions& functions);
 HRESULT CreateInteropDevice(IUnknown* adapter, D3D_FEATURE_LEVEL level, REFIID riid, void** device);
 void InstallD3D12(const D3D12::Functions& functions);
 void SetQueueCreationDevice(ID3D12Device* device);
+void InstallVulkan(const Vulkan::Functions& functions);
+uint32_t GetVulkanDeviceCount();
 void InstallD3D11Device(const D3D11::Functions& functions);
 void InstallD3D11Context(const D3D11::Functions& functions);
 

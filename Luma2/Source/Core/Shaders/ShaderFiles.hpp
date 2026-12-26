@@ -15,7 +15,7 @@ namespace Shaders {
 namespace Files {
 enum class Kind : uint8_t
 {
-   // "Name_0x12345678.ps_5_0.hlsl": replaces the game shaders of its hashes
+   // "Name_0x12345678.ps_5_0.hlsl": replaces the game shaders of its hashes.
    Replacement,
    // "Luma_Name.ps_5_0.hlsl" (or any file under Core/): Luma's own shaders, the programs found by name or registered with AddCustom
    Custom,

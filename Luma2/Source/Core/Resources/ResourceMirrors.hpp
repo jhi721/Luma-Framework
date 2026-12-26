@@ -118,21 +118,26 @@ struct CopyPlan
 void Register();
 bool IsSupported();
 #if DEVELOPMENT
-// The setting's formats go in the rules, before the hooks are installed.
+// The setting's formats go in the rules, before the hooks are installed. On Vulkan alone a change of it does too.
 void AddDevelopmentFormats();
 #endif
 bool IsNeeded();
 bool IsSwapping();
-// Whether the textures themselves are upgraded
+// The "Texture Upgrades" setting alone
+bool AreUpgradesOn();
+// Whether the textures themselves are upgraded, by the rules or because it's Vulkan's only way
 bool UsesInPlace();
 bool HasAnyMirrors();
 Hooks::D3D11::Functions GetD3D11Functions();
 Hooks::D3D12::Functions GetD3D12Functions();
+Hooks::Vulkan::Functions GetVulkanFunctions();
 
 Stats GetStats();
 void CountMirror(int32_t count, int64_t bytes);
 void CountInPlace(int32_t count, int64_t saved_bytes, bool resized);
 bool HasAnyInPlace();
+// Vulkan: the images that can't follow a change of the settings while the game runs
+void SetImagesBehind(uint32_t count);
 bool HasAnyResizedInPlace();
 void CountView(int32_t count);
 void LogCreationFailure(std::string_view what, HRESULT result);

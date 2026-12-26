@@ -1,5 +1,6 @@
 // Runs the scaled mirrors (Resources/D3D11, Resources/D3D12: Scaling::Mode::ResourcesAndViewports) on WARP: the game's textures, binds and
-// draws go through the calls Core's hooks make, then the targets a draw has are checked. Core's services are the stubs below, so no hook,
+// draws go through the calls Core's hooks make, then the targets a draw has are checked. The sizes Vulkan images are made in (Resources/Vulkan)
+// are compared with those of D3D12's mirrors, without a Vulkan device. Core's services are the stubs below, so no hook,
 // window or GPU is needed. "Run.cmd" builds it for x64 and Win32 and runs it. The exit code is the failure count.
 
 #include <array>
@@ -24,6 +25,7 @@
 #include "Display/Swapchain.hpp"
 #include "Draw/D3D11/D3D11Draw.hpp"
 #include "Draw/D3D12/D3D12Draw.hpp"
+#include "Effects/MotionVectors/Vulkan/VulkanMotionVectorsModule.hpp"
 #include "Game/GameRegistry.hpp"
 #include "Hooks/DeviceProxy.hpp"
 #include "Hooks/HookScope.hpp"
@@ -43,11 +45,19 @@
 #include "Resources/ResourceScaling.hpp"
 #include "Resources/ResourceUpgrades.hpp"
 #include "Resources/SamplerMirrors.hpp"
+#include "Resources/Vulkan/VulkanScaling.hpp"
+#include "Resources/Vulkan/VulkanUpgrades.hpp"
+#include "Resources/Vulkan/VulkanUpgradesState.hpp"
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
 #include "Shaders/D3D11/D3D11Variants.hpp"
 #include "Shaders/D3D12/D3D12Variants.hpp"
 #include "Shaders/ShadersModule.hpp"
+#include "Shaders/ShaderContainer.hpp"
+#include "System/JobQueue.hpp"
+#include "System/Paths.hpp"
+#include "Utils/Files.hpp"
+#include "Utils/Vulkan/VulkanFormat.hpp"
 
 using namespace Luma;
 using Math::uint2;
@@ -160,7 +170,59 @@ const Variants::D3D11::BoundShaders* Variants::D3D11::GetBoundShaders(ID3D11Devi
 Variants::D3D12::BoundPipeline Variants::D3D12::GetBoundPipeline(ID3D12GraphicsCommandList*) { return {.tracked = &pipeline}; }
 } // namespace Shaders
 
+// Vulkan's: no command is recorded
+std::filesystem::path System::Paths::GetCache() { return {}; }
+
+void System::Jobs::Queue(std::string, std::function<void()>, std::function<Outcome()>, Priority) {}
+
+std::error_code Utils::Files::WriteAtomically(const std::filesystem::path&, std::span<const char>) { return {}; }
+
+bool Shaders::Container::Declares(const Bindings&, BindingType, uint32_t, uint32_t) { return false; }
+
+std::shared_ptr<Hooks::Vulkan::DeviceDispatch> Hooks::Vulkan::FindDevice(const void*) { return nullptr; }
+
+namespace Effects {
+bool MotionVectors::Vulkan::IsConfigured() { return false; }
+
+Math::float2 MotionVectors::Vulkan::GetJitter(const Tracking::Vulkan::CommandBuffer&) { return {}; }
+} // namespace Effects
+
+namespace Tracking {
+namespace Vulkan {
+CommandBuffer* FindCommandBuffer(const DeviceDispatch&, VkCommandBuffer) { return nullptr; }
+
+bool AreInMemory(const BoundDescriptors&) { return false; }
+
+BoundDescriptors GetBound(const CommandBuffer::State&, bool) { return {}; }
+
+void VisitDescriptors(const Objects&, const BoundDescriptors&, ShaderStage, std::optional<uint32_t>, const std::function<void(const Visited&)>&) {}
+} // namespace Vulkan
+} // namespace Tracking
+
 namespace Resources {
+namespace Upgrade {
+namespace Vulkan {
+Image::~Image() {}
+
+Counters& GetCounters()
+{
+   static Counters counters;
+   return counters;
+}
+
+void LogOnce(DeviceState&, std::string) {}
+
+Recording* FindRecording(DeviceState&, VkCommandBuffer) { return nullptr; }
+
+Math::float2 GetPassScale(const DeviceDispatch&, VkCommandBuffer) { return UNSCALED; }
+
+TextureInfo Describe(const Image& image, VkFormat format)
+{
+   return {.dimension = Dimension::Texture2D, .width = image.extent.width, .height = image.extent.height, .depth_or_layers = image.layers, .format = Utils::Format::Vulkan::ToDXGI(format), .render_target = true, .gpu_only = true};
+}
+} // namespace Vulkan
+} // namespace Upgrade
+
 bool Samplers::IsNeeded() { return false; }
 
 const Samplers::Options& Samplers::GetOptions()
@@ -1403,6 +1465,128 @@ void Run(const char* api)
    TestResolutionChange<Game>();
 }
 
+// ---- Vulkan: what the images made like one a seed drew to get, with the rules D3D12's mirrors have ----
+
+namespace Upgrade = Resources::Upgrade::Vulkan;
+
+struct VulkanGame
+{
+   Hooks::Vulkan::DeviceDispatch dispatch;
+
+   VulkanGame()
+   {
+      dispatch.upgrades = std::make_shared<Upgrade::DeviceState>();
+      Upgrade::PrepareScaling(*dispatch.upgrades);
+   }
+
+   // `kind`: how else the images differ
+   static VkImageCreateInfo GetInfo(uint2 size, uint32_t kind)
+   {
+      return {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+         .extent = {size.x, size.y, 1},
+         .mipLevels = kind,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+   }
+
+   void Learn(uint2 size, uint32_t kind)
+   {
+      dispatch.upgrades->swapchain_size = VkExtent2D{output.x, output.y};
+      const VkImageCreateInfo info = GetInfo(size, kind);
+      auto image = std::make_shared<Upgrade::Image>();
+      image->type = info.imageType;
+      image->extent = image->game_extent = info.extent;
+      image->layers = info.arrayLayers;
+      image->mips = info.mipLevels;
+      image->samples = info.samples;
+      image->format = {info.format, info.format};
+      image->usage = image->game_usage = info.usage;
+      image->tiling = info.tiling;
+      Upgrade::LearnScale(dispatch, *dispatch.upgrades, *image, {Resources::Chains::OriginKind::Seed, SEED});
+   }
+
+   uint2 GetScaledSize(uint2 size, uint32_t kind)
+   {
+      dispatch.upgrades->swapchain_size = VkExtent2D{output.x, output.y};
+      const std::optional<Upgrade::ScaledSize> scaled = Upgrade::FindScaledSize(dispatch, GetInfo(size, kind));
+      return scaled ? scaled->size : size;
+   }
+};
+
+void TestVulkanSizes()
+{
+   std::printf("Vulkan\n");
+   VulkanGame vulkan;
+   uint32_t kind = 1;
+   const auto round = [](uint2 of, double scale, double (*rounded)(double)) { return uint2{uint32_t(rounded(of.x * scale)), uint32_t(rounded(of.y * scale))}; };
+   const auto half_up = [](double value) { return std::floor(value + 0.5); };
+   const auto compare = [&](uint2 size, uint32_t of_kind) {
+      D3D12Game d3d12;
+      const uint2 wanted = d3d12.GetScaledSize(size), got = vulkan.GetScaledSize(size, of_kind);
+      if (got == wanted)
+         return got != size;
+      std::printf("FAIL %ux%u, %ux%u to %ux%u: %ux%u, D3D12's is %ux%u\n", size.x, size.y, render.x, render.y, output.x, output.y, got.x, got.y, wanted.x, wanted.y);
+      failures++;
+      return false;
+   };
+   uint32_t scaled = 0, cases = 0;
+   for (const uint2 to : {uint2{256, 144}, uint2{344, 144}, uint2{150, 200}})
+   {
+      output = to;
+      // The render resolution, half and a quarter of it as games round them, and what no chain can have
+      for (const double part : {1.0, 0.5, 0.25})
+      {
+         for (double (*rounded)(double) : {static_cast<double (*)(double)>(std::floor), static_cast<double (*)(double)>(std::ceil)})
+         {
+            render = round(output, 0.5, half_up);
+            const uint32_t made = kind++;
+            vulkan.Learn(round(render, part, rounded), made);
+            // Then the game's scale changes
+            for (const double scale : {0.5, 1.0 / 1.5, 0.77, 1.0})
+            {
+               render = round(output, scale, half_up);
+               scaled += compare(round(render, part, rounded), made);
+               cases++;
+            }
+         }
+      }
+      render = round(output, 0.5, half_up);
+      for (const uint2 size : {uint2{64, 64}, output, uint2{1, 1}, uint2{render.x, render.y / 2}})
+      {
+         const uint32_t made = kind++;
+         vulkan.Learn(size, made);
+         CHECK(!compare(size, made));
+      }
+   }
+   CHECK(cases == 72 && scaled == 54);
+
+   // Another output with the same render resolution
+   output = {256, 144}, render = {128, 72};
+   vulkan.Learn(render, kind);
+   output = {192, 108};
+   CHECK(compare(render, kind));
+   render = RENDER, output = OUTPUT;
+
+   // Pixels: as Direct3D's, with what only Vulkan has
+   const Math::float2 scale = {1.5f, 2.f};
+   for (const Scaling::Rect& rect : {Scaling::Rect{0, 0, 33, 17}, Scaling::Rect{3, 5, 64, 32}})
+   {
+      const Scaling::Rect wanted = Scaling::RescaleRect(rect, scale);
+      const VkRect2D got = Scaling::Vulkan::Rescale(VkRect2D{{rect.left, rect.top}, {uint32_t(rect.right - rect.left), uint32_t(rect.bottom - rect.top)}}, scale);
+      CHECK(got.offset.x == wanted.left && got.offset.y == wanted.top && got.offset.x + int32_t(got.extent.width) == wanted.right && got.offset.y + int32_t(got.extent.height) == wanted.bottom);
+      const Scaling::Viewport viewport = Scaling::RescaleViewport({float(rect.left), float(rect.top), float(rect.right - rect.left), float(rect.bottom - rect.top), 0.25f, 0.75f}, scale);
+      const VkViewport up = Scaling::Vulkan::Rescale(VkViewport{float(rect.left), float(rect.top), float(rect.right - rect.left), float(rect.bottom - rect.top), 0.25f, 0.75f}, scale);
+      CHECK(up.x == viewport.x && up.y == viewport.y && up.width == viewport.width && up.height == viewport.height && up.minDepth == 0.25f && up.maxDepth == 0.75f);
+      const VkViewport down = Scaling::Vulkan::Rescale(VkViewport{float(rect.left), float(rect.bottom), float(rect.right - rect.left), -float(rect.bottom - rect.top), 0.f, 1.f}, scale);
+      CHECK(down.x == viewport.x && down.y == viewport.y + viewport.height && down.width == viewport.width && down.height == -viewport.height);
+   }
+   const VkRect2D largest = Scaling::Vulkan::Rescale(VkRect2D{{0, 0}, {INT32_MAX, INT32_MAX}}, scale);
+   CHECK(largest.extent.width >= 32768 && largest.extent.width <= INT32_MAX && largest.extent.height >= 32768 && largest.extent.height <= INT32_MAX);
+   CHECK(Scaling::Vulkan::Rescale(VkViewport{0.f, 0.f, 1.f, 1.f, 0.f, 1.f}, {0.25f, 0.25f}).width >= 1.f);
+}
 } // namespace
 
 int main()
@@ -1431,6 +1615,7 @@ int main()
    TestD3D12Depth();
    TestD3D12Copies();
    TestD3D12CopiedViews();
+   TestVulkanSizes();
    std::printf("%d failed\n", failures);
    return failures;
 }

@@ -31,24 +31,26 @@ const std::array SETTINGS = {
    Settings::Setting{
       .key = Resources::Keys::CHAINS.key,
       .label = "Upgrade Chains",
-      .tooltip = "Propagates texture mirrors across copies (Direct) or also across draws and dispatches reading a mirror (Direct & Indirect).",
+      .tooltip = "Propagates texture mirrors across copies (Direct) or also across draws and dispatches reading a mirror (Direct & Indirect). On Vulkan from the "
+                 "next time the game makes the texture, at the latest with its next start.",
       .section = Settings::Section::Resources,
       .visibility = Settings::Visibility::Development,
       .default_value = 0,
       .enum_labels = MODE_LABELS,
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12}) && IsNeeded(); },
+      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan}) && IsNeeded(); },
    },
 #if DEVELOPMENT
    Settings::Setting{
       .key = Resources::Keys::UPGRADE_SHADERS.key,
       .label = "Upgraded Shader Outputs",
       .tooltip = "Shaders whose outputs are upgraded whatever the rules say: hashes with commas, each with the render target's slot after a colon when it isn't "
-                 "the first (0x12345678, 0x9ABCDEF0:1), or with a u and what a compute shader writes (0x12345678:u0).",
+                 "the first (0x12345678, 0x9ABCDEF0:1), or with a u and what a compute shader writes (0x12345678:u0), which is a storage image's binding on "
+                 "Vulkan. On Vulkan from the next time the game makes the texture, at the latest with its next start.",
       .section = Settings::Section::Resources,
       .visibility = Settings::Visibility::Development,
       .default_value = std::string(),
       .requires_restart = Settings::ChangedSinceLaunch,
-      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12}); },
+      .is_visible = [] { return Game::Registry::HasSupportedApi({Api::D3D11, Api::D3D12, Api::Vulkan}); },
    },
 #endif
 };
@@ -217,6 +219,11 @@ Hooks::D3D12::Functions GetD3D12Functions()
          functions.set(size_t(function));
    }
    return functions;
+}
+
+bool NeedsVulkanCalls()
+{
+   return options.mode >= Mode::DirectAndIndirect || std::ranges::any_of(options.seeds, [](const auto& seed) { return !seed.second.uav_slots.empty(); });
 }
 
 void CountDirectPropagation()

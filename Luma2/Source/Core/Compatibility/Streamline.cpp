@@ -14,6 +14,7 @@
 #include "../../../External/Streamline/include/sl_dlss_g.h"
 
 #include "Compatibility/ModuleHooks.hpp"
+#include "Compatibility/Vulkan/VulkanCompatibility.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Log/Log.hpp"
 #include "Utils/Strings.hpp"
@@ -64,7 +65,8 @@ Result DetourInit(const sl::Preferences& preferences, uint64_t version)
    const Result result = originals<INTERPOSER>.init(preferences, version);
    if (result == Result::eOk)
    {
-      device_api = sl::RenderAPI::eCount;
+      // Nothing gives Streamline the device in a Vulkan game that uses its vkCreateDevice
+      device_api = preferences.renderAPI == sl::RenderAPI::eVulkan ? sl::RenderAPI::eVulkan : sl::RenderAPI::eCount;
       game_session = IsGameCaller(_ReturnAddress());
       has_session = true;
    }
@@ -118,20 +120,31 @@ bool KnownLayout(const T& value, size_t version)
 
 struct TagChanges
 {
-   std::vector<std::pair<sl::Resource*, void*>> saved;
+   struct Saved
+   {
+      sl::Resource* resource;
+      void* native;
+      uint32_t format;
+   };
+
+   std::vector<Saved> saved;
 
    ~TagChanges()
    {
       for (auto it = saved.rbegin(); it != saved.rend(); ++it)
-         it->first->native = it->second;
+      {
+         it->resource->native = it->native;
+         it->resource->nativeFormat = it->format;
+      }
    }
 };
 
-Result WithMirrors(const sl::ResourceTag* tags, uint32_t count, auto&& forward)
+Result WithMirrors(const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer* commands, auto&& forward)
 {
    const auto api = device_api.load();
+   const bool vulkan = api == sl::RenderAPI::eVulkan;
    if (!tags || !count || !game_session || Hooks::Scope::IsActive() ||
-      (api != sl::RenderAPI::eD3D11 && api != sl::RenderAPI::eD3D12) || !ShouldMirrorResources())
+      (!vulkan && ((api != sl::RenderAPI::eD3D11 && api != sl::RenderAPI::eD3D12) || !ShouldMirrorResources())))
       return forward();
 
    // Check stride before walking further. Never modify a partially recognized batch.
@@ -145,10 +158,17 @@ Result WithMirrors(const sl::ResourceTag* tags, uint32_t count, auto&& forward)
       sl::Resource* resource = tags[i].resource;
       if (!resource || resource->type != sl::ResourceType::eTex2d || !resource->native)
          continue;
+      const TagChanges::Saved saved = {resource, resource->native, resource->nativeFormat};
+      if (vulkan)
+      {
+         if (Vulkan::CorrectFormat(commands, Vulkan::ToImage(resource->native), resource->nativeFormat))
+            changes.saved.push_back(saved);
+         continue;
+      }
       void* mirror = api == sl::RenderAPI::eD3D11 ? D3D11::FindMirrorResource(resource->native) : D3D12::FindMirrorResource(resource->native);
       if (mirror && mirror != resource->native)
       {
-         changes.saved.emplace_back(resource, resource->native);
+         changes.saved.push_back(saved);
          resource->native = mirror;
       }
    }
@@ -160,13 +180,13 @@ Result WithMirrors(const sl::ResourceTag* tags, uint32_t count, auto&& forward)
 template <Interposer INTERPOSER>
 Result DetourSetTag(const Viewport& viewport, const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer* commands)
 {
-   return WithMirrors(tags, count, [&] { return originals<INTERPOSER>.set_tag(viewport, tags, count, commands); });
+   return WithMirrors(tags, count, commands, [&] { return originals<INTERPOSER>.set_tag(viewport, tags, count, commands); });
 }
 
 template <Interposer INTERPOSER>
 Result DetourSetTagForFrame(const sl::FrameToken& frame, const Viewport& viewport, const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer* commands)
 {
-   return WithMirrors(tags, count, [&] { return originals<INTERPOSER>.set_tag_for_frame(frame, viewport, tags, count, commands); });
+   return WithMirrors(tags, count, commands, [&] { return originals<INTERPOSER>.set_tag_for_frame(frame, viewport, tags, count, commands); });
 }
 
 Result DetourDlssSetOptions(const Viewport& viewport, const sl::DLSSOptions& options)
