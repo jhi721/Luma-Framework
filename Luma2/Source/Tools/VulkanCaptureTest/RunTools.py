@@ -24,7 +24,7 @@ def get_digest(file):
 
 def make_run_folder(name, files, options=""):
     """A folder for an app that creates one kind of device: `name` and a digest of what decides the device's extensions and features, `files` (the app, Luma's
-    dll), which are copied there, and `options`. The same builds run from the same folder again.
+    dll, DXVK's), which are copied there, and `options`. The same builds run from the same folder again.
 
     AMD's driver (32.0.21045.35002) has a shader cache per exe path, and gives a device the entries made with other extensions: the shaders then write nothing,
     without an error. So no path may ever create two kinds of devices."""

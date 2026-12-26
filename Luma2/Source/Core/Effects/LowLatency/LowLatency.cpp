@@ -411,10 +411,17 @@ bool HasPresentIds(const VkPresentInfoKHR& present)
 }
 } // namespace
 
+bool HasD3DPresents()
+{
+   DeviceTable<DeviceState>& states = GetStates();
+   std::shared_lock lock(states.mutex);
+   return std::ranges::any_of(states.entries, [](const auto& entry) { return entry.value->api != Api::Vulkan && entry.value->swapchain != 0; });
+}
+
 VkSemaphore BeginPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue queue, const Display::Swapchain::Vulkan::SwapchainInfo& swapchain, uint32_t image_index,
    std::span<const VkSemaphore> wait_semaphores)
 {
-   if (!IsNeeded())
+   if (!IsNeeded() || HasD3DPresents())
       return VK_NULL_HANDLE;
    DeviceState* const state = GetStates().FindOrCreate(dispatch.device, Api::Vulkan);
    const uint64_t key = GetSwapchainKey(swapchain.swapchain);

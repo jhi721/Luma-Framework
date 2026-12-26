@@ -46,6 +46,7 @@
     <ClCompile Include="Tracking.cpp" />
     <ClCompile Include="Variants.cpp" />
     <ClCompile Include="Trace.cpp" />
+    <ClInclude Include="Constants.hpp" />
     <ClInclude Include="EffectCases.hpp" />
     <ClInclude Include="Effects.hpp" />
     <ClInclude Include="FrameGenerationScene.hpp" />
@@ -53,6 +54,7 @@
     <ClInclude Include="Motion.hpp" />
     <ClInclude Include="Passes.hpp" />
     <ClInclude Include="PassesCases.hpp" />
+    <ClInclude Include="Readback.hpp" />
     <ClInclude Include="Splits.hpp" />
     <ClInclude Include="Steps.hpp" />
     <ClInclude Include="TracedFrame.hpp" />

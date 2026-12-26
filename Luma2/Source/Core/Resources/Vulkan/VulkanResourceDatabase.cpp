@@ -23,6 +23,7 @@
 #include "Resources/Vulkan/VulkanCBufferReadback.hpp"
 #include "Resources/Vulkan/VulkanHeapTail.hpp"
 #include "Resources/Vulkan/VulkanResourceAllocator.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "Shaders/Vulkan/VulkanShaderObjects.hpp"
@@ -1245,6 +1246,82 @@ bool ReadBoundCBuffer(VkCommandBuffer command_buffer, ShaderStage stage, uint32_
       return false;
    std::ranges::copy_n(bytes.begin(), std::ptrdiff_t(destination.size()), destination.begin());
    return true;
+}
+
+Image FindDxvkImage(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t shader, uint32_t slot)
+{
+   const Shaders::DxvkBindings::Shader* const found = Shaders::DxvkBindings::Find(shader);
+   if (!found)
+      return {};
+   const auto it = std::ranges::find_if(found->layout.resources, [&](const auto& resource) { return resource.type == 't' && resource.slot == slot; });
+   return it != found->layout.resources.end() ? FindBoundImage(command_buffer, stage, it->set, it->binding) : Image();
+}
+
+// `read` gets the bytes of all the registers at once, so that they are of one frame
+template <typename ReadPlace>
+static bool ReadDxvkRegisters(uint32_t shader, std::span<const uint32_t> registers, std::span<std::array<float, 4>> values, ReadPlace&& read)
+{
+   using Constants = Shaders::DxvkBindings::Layout::Constants;
+   const Shaders::DxvkBindings::Shader* const found = Shaders::DxvkBindings::Find(shader);
+   if (registers.empty() || registers.size() != values.size())
+      return false;
+   const auto fail = [&](std::string_view reason) {
+      Shaders::DxvkBindings::OnConstantsNotFound(shader, reason);
+      return false;
+   };
+   if (!found)
+      return fail("it isn't one that DXVK translated");
+   const Shaders::DxvkBindings::Layout& layout = found->layout;
+   if (!layout.constants_error.empty())
+      return fail(layout.constants_error);
+   // They have no register numbers, but it's all of D3D9's: the shader indexes them
+   const bool all = layout.unnamed_constants && layout.unnamed_constants->count == 256;
+   const bool unnamed = all || (layout.unnamed_constants && layout.unnamed_constants->count == registers.size());
+   std::optional<Shaders::DxvkBindings::Layout::Place> place;
+   std::vector<size_t> offsets;
+   offsets.reserve(registers.size());
+   for (size_t i = 0; i < registers.size(); i++)
+   {
+      const auto it = std::ranges::find_if(layout.constants, [&](const Constants& range) { return registers[i] >= range.first && registers[i] - range.first < range.count; });
+      const bool named = it != layout.constants.end();
+      if (!named && !unnamed)
+      {
+         return fail(layout.unnamed_constants ? std::format("DXVK only says that it reads {} of them, and {} were asked for", layout.unnamed_constants->count, registers.size())
+                                              : std::format("it doesn't read c{}", registers[i]));
+      }
+      if (!named && registers[i] >= 256)
+         return fail(std::format("D3D9 has no c{}", registers[i]));
+      const Constants& range = named ? *it : *layout.unnamed_constants;
+      if (place && *place != range.place)
+         return fail("they are in more than one buffer: read those of each by themselves");
+      place = range.place;
+      offsets.push_back(range.offset + (named ? registers[i] - range.first : all ? registers[i]
+                                                                                 : i) *
+            sizeof(values[i]));
+   }
+   const auto [first, last] = std::ranges::minmax(offsets);
+   std::vector<std::byte> bytes(last - first + sizeof(values[0]));
+   if (!read(*place, first, std::span(bytes)))
+      return false;
+   for (size_t i = 0; i < values.size(); i++)
+      std::memcpy(values[i].data(), bytes.data() + offsets[i] - first, sizeof(values[i]));
+   return true;
+}
+
+bool ReadDxvkConstants(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t shader, std::span<const uint32_t> registers, std::span<std::array<float, 4>> values)
+{
+   return ReadDxvkRegisters(shader, registers, values, [&](const Shaders::DxvkBindings::Layout::Place& place, size_t offset, std::span<std::byte> bytes) {
+      return place.in_memory ? CBufferReadback::Vulkan::ReadPushedBytes(command_buffer, stage, place.address_offset, offset, bytes)
+                             : CBufferReadback::Vulkan::ReadBytes(command_buffer, stage, place.set, place.binding, offset, bytes);
+   });
+}
+
+bool ReadDxvkConstantsNow(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t shader, std::span<const uint32_t> registers, std::span<std::array<float, 4>> values)
+{
+   return ReadDxvkRegisters(shader, registers, values, [&](const Shaders::DxvkBindings::Layout::Place& place, size_t offset, std::span<std::byte> bytes) {
+      return place.in_memory ? CBufferReadback::Vulkan::ReadPushedNow(command_buffer, place.address_offset, offset, bytes)
+                             : CBufferReadback::Vulkan::ReadNow(command_buffer, stage, place.set, place.binding, offset, bytes);
+   });
 }
 
 std::span<const std::byte> GetPushConstants(VkCommandBuffer command_buffer)

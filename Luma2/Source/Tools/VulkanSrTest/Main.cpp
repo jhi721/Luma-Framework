@@ -2,10 +2,12 @@
 #include <array>
 #include <atomic>
 #include <cstdlib>
+#include <deque>
 #include <format>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -22,7 +24,7 @@
 #include "Settings/SettingsRegistry.hpp"
 #include "System/Modules.hpp"
 
-// A Luma for the test's apps (VulkanSrTest.cpp): gives its TAA draw to super resolution, with the images and the camera of a game's module
+// A Luma for the test's apps (VulkanSrTest.cpp, Dxvk9SrTest.cpp): gives its TAA draw to super resolution, with the images and the camera of a game's module
 using namespace Luma;
 using Game::DrawResult;
 using Resources::Database::Vulkan::Image;
@@ -36,7 +38,7 @@ constexpr float SRGB_PRE_EXPOSURE = 1.f / 16.f; // Of Step::Srgb's
 constexpr RenderSizeRange DYNAMIC_RANGE = {{640, 360}, {960, 540}};
 
 // Static, as Game::Vulkan::ShaderDraw needs them
-std::array<uint32_t, 1> scene_hash, taa_hash, compute_taa_hash;
+std::array<uint32_t, 1> scene_hash, taa_hash, compute_taa_hash; // Zero: another app's (Dxvk9SrTest.cpp's)
 
 // As the app draws it
 struct Frame
@@ -47,6 +49,9 @@ struct Frame
 };
 
 Frame frame;
+// Of Dxvk9SrTest.cpp, which DXVK records later, on a thread of its own
+std::mutex frames_mutex;
+std::deque<Frame> frames;
 
 std::string errors;
 Step step = Step::Off;
@@ -123,6 +128,8 @@ DrawResult OnScene(const Game::Vulkan::Call& call)
       .camera_cut = frame.reset};
    call.device_data->SetRenderRange(step == Step::Dynamic ? std::optional(DYNAMIC_RANGE) : std::nullopt);
    call.device_data->SetRenderResolution(size, &camera);
+   if (scene_hash[0] == 0) // Its TAA doesn't tag it again
+      Database::TagBoundTarget(call.command_buffer, 0, Database::Sr::COLOR);
    Expect(bool(Database::TagBoundTarget(call.command_buffer, 1, Database::Scene::MOTION_VECTORS)), "the scene's motion vectors");
    Expect(bool(Database::TagBoundDepth(call.command_buffer, Database::Scene::DEPTH)), "the scene's depth");
    return DrawResult::None;
@@ -217,7 +224,8 @@ DrawResult OnTaa(const Game::Vulkan::Call& call)
 {
    const VkCommandBuffer commands = call.command_buffer;
    const bool dispatches = step == Step::Compute;
-   const Image color = Database::TagBoundImage(commands, dispatches ? ShaderStage::Compute : ShaderStage::Pixel, 0, 0, Database::Sr::COLOR);
+   const bool is_dxvk = scene_hash[0] == 0; // The scene's tag is still there
+   const Image color = is_dxvk ? Image(Database::FindResource(device, Database::Sr::COLOR)) : Database::TagBoundImage(commands, dispatches ? ShaderStage::Compute : ShaderStage::Pixel, 0, 0, Database::Sr::COLOR);
    const Image output = dispatches ? Database::TagBoundImage(commands, ShaderStage::Compute, 0, 2, Database::Sr::OUTPUT) : Database::TagBoundTarget(commands, 0, Database::Sr::OUTPUT);
    if (!Expect(color && output, "the TAA's images"))
       return DrawResult::None;
@@ -271,6 +279,25 @@ DrawResult OnTaa(const Game::Vulkan::Call& call)
    else
       Expect(drew == can_draw, drew ? "a draw that had to stay the game's" : "a draw that had to be upscaled");
    return drew ? DrawResult::Replaced : DrawResult::None;
+}
+
+// Dxvk9SrTest.cpp's draws: DXVK binds their textures where it wants, the module knows them by their targets
+DrawResult OnDxvkDraw(const Game::Vulkan::Call& call)
+{
+   static bool has_scene = false; // The next draw is the TAA
+   if (Database::Vulkan::FindBoundTarget(call.command_buffer, 1))
+   {
+      std::unique_lock lock(frames_mutex);
+      if (!frames.empty())
+      {
+         frame = frames.front();
+         frames.pop_front();
+      }
+      lock.unlock();
+      has_scene = true;
+      return OnScene(call);
+   }
+   return std::exchange(has_scene, false) ? OnTaa(call) : DrawResult::None;
 }
 } // namespace
 
@@ -363,6 +390,13 @@ extern "C" __declspec(dllexport) void LumaSrTestFrame(float jitter_x, float jitt
    frame = {.jitter = {-jitter_x, -jitter_y}, .reset = cut, .render_size = {width, height}};
 }
 
+// The same of a frame that is recorded later: its scene takes the first that is left
+extern "C" __declspec(dllexport) void LumaSrTestQueueFrame(float jitter_x, float jitter_y, bool cut, uint32_t width, uint32_t height)
+{
+   std::scoped_lock lock(frames_mutex);
+   frames.push_back({.jitter = {-jitter_x, -jitter_y}, .reset = cut, .render_size = {width, height}});
+}
+
 // The one that works now. Another than the user's choice where that refused.
 extern "C" __declspec(dllexport) const char* LumaSrTestProvider()
 {
@@ -436,6 +470,7 @@ void Luma::Game::Init()
       .resource_pool = {.idle_evict_frames = RELEASE_FRAMES},
       .sr = {.enable = true, .hdr = true, .inverted_depth = true, .luma_taa = !no_providers},
       .notifications = {.silent_asserts = true},
+      .vulkan = {.dxvk_sets = HasVariable("LUMA_TEST_DXVK_CHOICE") ? std::optional(false) : std::nullopt},
       .supported_apis = {Api::Vulkan},
    });
    if (no_providers || HasVariable("LUMA_TEST_GAME_DEVICE"))
@@ -453,6 +488,8 @@ void Luma::Game::Init()
    scene_hash = {HashFile(L"ScenePS.spv")};
    taa_hash = {HashFile(L"TaaPS.spv")};
    compute_taa_hash = {HashFile(L"TaaCS.spv")};
+   if (scene_hash[0] == 0)
+      return SetEvents(Vulkan::Events{.on_draw_or_dispatch = &OnDxvkDraw});
    SetEvents(Vulkan::Events{.on_shader_draw = {{scene_hash, &OnScene}, {taa_hash, &OnTaa}, {compute_taa_hash, &OnTaa}}});
 }
 

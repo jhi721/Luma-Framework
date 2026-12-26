@@ -1,6 +1,7 @@
 // Shaders for 32 bit Vulkan games between two real processes, without a GPU: this client (Win32, as the games) with Core's compiler, cache and
 // ShaderCompilerBridge.cpp, and the x64 Luma-Upscaler.exe next to it. The same source built for x64 compiles in process: both must write the
-// same cache. Also the names of replacement files. "Run.cmd" builds and runs it. The exit code is the failure count.
+// same cache. Also DXVK's shader keys and the names of replacement files. "Run.cmd" builds and runs it. The exit code is the failure count.
+//    ShaderHelperTest.exe [folder of DXVK .spv dumps ...]
 
 #include <algorithm>
 #include <atomic>
@@ -19,6 +20,7 @@
 #include "Log/Log.hpp"
 #include "Notifications/NotificationsModule.hpp"
 #include "Shaders/ShaderCache.hpp"
+#include "Shaders/ShaderDxvkKey.hpp"
 #include "Shaders/ShaderFiles.hpp"
 #include "Shaders/ShaderSpirv.hpp"
 #ifndef _WIN64
@@ -29,6 +31,7 @@
 namespace Compiler = Luma::Shaders::Compiler;
 namespace Cache = Luma::Shaders::Cache;
 namespace Files = Luma::Shaders::Files;
+namespace DxvkKey = Luma::Shaders::DxvkKey;
 using Defines = std::vector<Compiler::Define>;
 
 // ---- Core's services ----
@@ -511,21 +514,84 @@ void TestProtocol()
 } // namespace
 #endif
 
-// ---- The names of replacement files ----
+// ---- DXVK ----
 
 namespace {
-void TestFiles()
+using Words = std::vector<uint32_t>;
+
+void AddText(Words& words, uint32_t op, std::initializer_list<uint32_t> operands, std::string_view text)
 {
+   std::vector<uint32_t> characters(text.size() / 4 + 1);
+   std::memcpy(characters.data(), text.data(), text.size());
+   words.push_back(uint32_t(1 + operands.size() + characters.size()) << 16 | op);
+   words.insert(words.end(), operands);
+   words.insert(words.end(), characters.begin(), characters.end());
+}
+
+std::string_view FindKey(const Words& words)
+{
+   return DxvkKey::Find({reinterpret_cast<const uint8_t*>(words.data()), words.size() * sizeof(uint32_t)});
+}
+
+void TestDxvk(std::span<const std::filesystem::path> dumps)
+{
+   constexpr std::string_view NEW_KEY = "fs.c8460938b673e68bdc420afd1905ea8f", OLD_KEY = "FS_13b19511031ffb87bf475bcfe44e7d96ce34d3a9",
+                              FIXED_KEY = "FF_FS_2e8fc7bdc00f8d96d6a8adfb3aa880d4b6bc559e";
+   std::printf("DXVK's keys\n");
+   const auto make = [](std::string_view text, uint32_t source_file) {
+      Words words = {0x07230203, 0x00010600, 0, 10, 0};
+      AddText(words, 7, {2}, text);
+      words.insert(words.end(), {4u << 16 | 3, 0, 0, source_file});
+      return words;
+   };
+   const Words with_new = make(NEW_KEY, 2);
+   CHECK(FindKey(with_new) == NEW_KEY);
+   CHECK(FindKey(make(OLD_KEY, 2)) == OLD_KEY);
+   CHECK(FindKey(make(FIXED_KEY, 2)) == FIXED_KEY);
+   CHECK(FindKey(make(NEW_KEY, 3)).empty()); // Another string is the source
+   CHECK(FindKey(make("C:/game/tonemap.frag", 2)).empty());
+   CHECK(FindKey(make(std::string(NEW_KEY) + "0", 2)).empty());
+   CHECK(FindKey(make(NEW_KEY.substr(0, 34), 2)).empty());
+   int read = 0;
+   for (size_t size = 0; size < with_new.size(); size++)
+      read += !FindKey(Words(with_new.begin(), with_new.begin() + size)).empty();
+   CHECK(read == 0); // Cut short
+   CHECK(DxvkKey::Match("tcs.c8460938b673e68bdc420afd1905ea8f.hs_5_0") == 36);
+
    std::printf("Replacement files\n");
-   const auto one = Files::Parse("Tonemap_0x1234ABCD.ps_5_0.hlsl", {});
-   CHECK(one && one->kind == Files::Kind::Replacement && one->target == "ps_5_0" && one->label == "Tonemap" && one->hashes.size() == 1 && one->hashes[0].value == 0x1234ABCD);
-   const auto several = Files::Parse("Tone_map_0x1234ABCD_0x12ABCDEF.ps_5_0.hlsl", {});
-   CHECK(several && several->label == "Tone_map" && several->hashes.size() == 2 && several->hashes[1].value == 0x12ABCDEF);
+   const auto one = Files::Parse(std::format("Tonemap_{}.ps_5_0.hlsl", NEW_KEY), {});
+   CHECK(one && one->kind == Files::Kind::Replacement && one->target == "ps_5_0" && one->label == "Tonemap" && one->hashes.size() == 1 && one->hashes[0].value == DxvkKey::GetHash(NEW_KEY) &&
+      one->hashes[0].text == "fs_c8460938b673e68bdc420afd1905ea8f");
+   const auto several = Files::Parse(std::format("Tone_map_{}_{}_0x12ABCDEF.ps_5_0.hlsl", OLD_KEY, NEW_KEY), {});
+   CHECK(several && several->label == "Tone_map" && several->hashes.size() == 3 && several->hashes[0].text == OLD_KEY && several->hashes[1].value == DxvkKey::GetHash(NEW_KEY) &&
+      several->hashes[2].value == 0x12ABCDEF);
+   const auto fixed = Files::Parse(std::format("Sky_{}_{}.ps_5_0.hlsl", FIXED_KEY, NEW_KEY), {});
+   CHECK(fixed && fixed->hashes.size() == 2 && fixed->hashes[0].text == FIXED_KEY);
    const uint32_t redirected[] = {0x11111111, 0x22222222};
    const Files::Redirect redirect = {"Output_HDR", redirected};
    const auto plain = Files::Parse("Output_HDR_0x########.ps_5_0.hlsl", {&redirect, 1});
    CHECK(plain && plain->label == "Output_HDR" && plain->hashes.size() == 2);
-   CHECK(!Files::Parse("Tonemap.ps_5_0.hlsl", {}));
+   CHECK(!Files::Parse("Tonemap_fs.c8460938.ps_5_0.hlsl", {}));
+
+   for (const std::filesystem::path& folder : dumps)
+   {
+      std::set<std::string> keys;
+      int files = 0, found = 0;
+      for (const auto& entry : std::filesystem::directory_iterator(folder))
+      {
+         if (entry.path().extension() != ".spv")
+            continue;
+         std::ifstream stream(entry.path(), std::ios::binary);
+         const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+         const std::string_view key = DxvkKey::Find(bytes);
+         files++;
+         found += !key.empty();
+         if (!key.empty())
+            keys.emplace(key);
+      }
+      std::printf("       %s: %d of %d shaders have a key, %zu keys\n", folder.string().c_str(), found, files, keys.size());
+      CHECK(!keys.empty());
+   }
 }
 } // namespace
 
@@ -544,7 +610,7 @@ int main(int argc, char** argv)
    std::filesystem::remove_all(root / "Native");
    std::filesystem::rename(root / "Shaders" / "Cache", root / "Native");
    std::printf("%zu shaders from the 64 bit build\n", GetShaders().size());
-   (void)&TestFiles;
+   (void)&TestDxvk;
    return failures;
 #else
    if (mode == "game")
@@ -576,7 +642,8 @@ int main(int argc, char** argv)
    TestLostHelper();
    TestManyThreads();
    TestGames();
-   TestFiles();
+   std::vector<std::filesystem::path> dumps(argv + 1, argv + argc);
+   TestDxvk(dumps);
    std::printf(failures ? "%d failed\n" : "All passed\n", failures);
    return failures;
 #endif

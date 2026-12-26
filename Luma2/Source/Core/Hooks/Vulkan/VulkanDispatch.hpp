@@ -121,6 +121,10 @@ struct InstanceDispatch
 {
    VkInstance instance = VK_NULL_HANDLE;
    uint32_t api_version = VK_API_VERSION_1_0; // The one it was created with
+   bool is_dxvk = false; // As its application info says
+   uint32_t engine_version = 0; // And it: DXVK's own version, with is_dxvk
+   bool is_dxvk_untold = false; // The driver was told of another engine (AdaptApplication)
+   bool asked_for_nvidia = false; // DXVK, by Luma or the user, not to hide the NVIDIA GPU: DLSS-G was picked by name then
    PFN_vkGetInstanceProcAddr get_instance_proc_addr = nullptr;
    PFN_vkDestroyInstance destroy_instance = nullptr;
    PFN_vkCreateWin32SurfaceKHR create_win32_surface = nullptr;
@@ -293,7 +297,7 @@ struct DeviceDispatch
    }
 };
 
-void RegisterInstance(VkInstance instance, PFN_vkGetInstanceProcAddr next_gipa, uint32_t api_version);
+void RegisterInstance(VkInstance instance, PFN_vkGetInstanceProcAddr next_gipa, uint32_t api_version, const VkApplicationInfo* application);
 void UnregisterInstance(VkInstance instance);
 std::shared_ptr<InstanceDispatch> FindInstance(const void* dispatchable_handle);
 // AMD's own driver, also the open source one (AMDVLK), which shares much with it. Not Mesa's for its cards.
@@ -316,6 +320,8 @@ uint32_t FindQueueFamily(VkQueue queue);
 void RegisterSurface(VkSurfaceKHR surface, HWND hwnd);
 void UnregisterSurface(VkSurfaceKHR surface);
 HWND FindSurfaceWindow(VkSurfaceKHR surface);
+// Of the newest surface alive
+HWND GetLastSurfaceWindow();
 
 uint32_t GetDeviceCount();
 // The complete ones, for the dev tools

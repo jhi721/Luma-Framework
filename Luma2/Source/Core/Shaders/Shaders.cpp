@@ -25,6 +25,7 @@
 #include "Shaders/ShaderCompilerBridge.hpp"
 #include "Shaders/ShaderDatabase.hpp"
 #include "Shaders/ShaderDefines.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "Shaders/ShaderFiles.hpp"
 #include "Shaders/ShaderInvariants.hpp"
 #include "Shaders/ShaderPatching.hpp"
@@ -864,10 +865,16 @@ std::string GetTarget(std::string_view target, Api build_api)
    return std::string(target);
 }
 
+uint32_t GetKeyHash(uint32_t hash)
+{
+   return DxvkBindings::GetKeyHash(hash);
+}
+
 bool HasReplacementFile(uint32_t hash)
 {
+   const uint32_t key_hash = DxvkBindings::GetKeyHash(hash);
    std::scoped_lock lock(replaced_mutex);
-   return replaced.contains(hash);
+   return replaced.contains(hash) || (key_hash != 0 && replaced.contains(key_hash));
 }
 
 bool IsCompiling()

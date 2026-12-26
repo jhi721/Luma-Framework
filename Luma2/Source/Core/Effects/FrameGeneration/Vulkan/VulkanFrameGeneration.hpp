@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -31,6 +32,22 @@ struct DevicePlan
    Hooks::Vulkan::DeviceAdditions additions;
 };
 
+struct AdaptedApplication
+{
+   VkApplicationInfo info = {};
+   bool asked_for_nvidia = false; // InstanceDispatch's
+};
+
+// In vkCreateInstance, before the driver's: what it's told of the game instead. Nothing when it can be told the truth.
+// `generates`: frame generation can run. `presents`: Luma picks the output. NVIDIA's driver ignores the color space where it knows of DXVK: HDR10 is black
+// in a window, and any HDR is shown as SDR.
+std::optional<AdaptedApplication> AdaptApplication(const VkApplicationInfo& application, bool generates, bool presents);
+// In vkCreateDevice, after the plans, for which Streamline asks DXVK for the GPUs: takes back what AdaptApplication set, so that the game's child
+// processes don't inherit it. DXVK reads it for its first factory (3.x), or for each (2.x: a later one of the game's names an AMD GPU again).
+void RestoreEnvironment();
+// What DXVK must not find on the device: the extensions refused by the providers that can start on it. DXVK uses all it finds, and does without any of them:
+// it then waits for the GPU where it would wait for the display. Empty when frame generation is off.
+std::vector<std::string_view> GetHiddenExtensions(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance);
 // In vkCreateDevice, before the driver's: the providers that may run on the device, best first. Empty when frame generation is off, or with the
 // reasons logged. None of their SDKs is loaded yet.
 std::vector<DevicePlan> PlanDevice(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch* instance, const VkDeviceCreateInfo& game);

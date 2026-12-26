@@ -190,6 +190,7 @@ def expect(name, tool, /, **args):
     """The tool's result, or an empty one after reporting why it failed"""
     result = try_call(tool, **args)
     if "wasn't reached" in str(result.get("error")):
+        # The frames can have the draw with another hash: DXVK's shaders change (DxvkCheck.py)
         with contextlib.suppress(RuntimeError):
             call("trace_capture")
             result["error"] += f"; a capture after it: {[entry.get('hash') or entry['type'] for entry in call('trace_list', limit=100).get('entries', [])]}"
@@ -201,6 +202,50 @@ def list_calls(**args):
     """The calls of a new capture"""
     expect("capture", "trace_capture")
     return expect("trace list", "trace_list", **{"limit": 100, **args}).get("entries", [])
+
+
+def get_dxvk_environment(gpu, folder, **more):
+    return dict(os.environ, DXVK_FILTER_DEVICE_NAME={"nvidia": "NVIDIA", "amd": "AMD"}[gpu], DXVK_LOG_PATH=folder, LUMA_TEST_DXVK_CHOICE="1", **more)  # Its descriptor heaps, which modules with draw callbacks don't leave it
+
+
+def check_dxvk_log(folder):
+    name = next(name for name in ("DxvkCaptureTest_d3d11.log", "DxvkFrameGenerationTest_d3d11.log", "Dxvk9Test_d3d9.log", "Dxvk9SrTest_d3d9.log") if os.path.exists(os.path.join(folder, name)))
+    with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as file:
+        log = file.read()
+    errors = [line for line in log.splitlines() if line.startswith("err:")]
+    check("DXVK reports no errors", not errors, errors)
+    return log
+
+
+def get_binding_model(log):
+    """How the game's DXVK device binds descriptors: "Descriptor heap", "Descriptor buffer" or "Legacy". It's the log's first: on AMD the process makes another DXVK
+    device after it, which Luma hides nothing from. DXVK 2.x has no line for it, only the features it enables."""
+    model = re.search(r"Binding model: (.+)", log)
+    if model:
+        return model[1].strip()
+    buffer = re.search(r"descriptorBuffer *: (\d)", log)
+    return "Descriptor buffer" if buffer and buffer[1] == "1" else "Legacy"
+
+
+def wait_for_shaders(folder):
+    """An app without a full cache draws before Luma's shaders are there"""
+    deadline = time.time() + 60
+    while "Shaders: " not in read_log(folder).replace("Shaders: compiling", "") and time.time() < deadline:
+        time.sleep(0.1)
+
+
+def wait_for_pipelines():
+    """DXVK draws with pipelines linked from libraries until the optimized ones are compiled, whose pixel shaders are other code: the draws' hashes change once, each when
+    its own is there, seconds later on a busy PC. Waits until none of a frame's calls has a linked one."""
+    deadline = time.time() + LIMIT_SECONDS
+    linked = None
+    while linked != [] and time.time() < deadline:
+        call("trace_capture")
+        entries = [entry for entry in call("trace_list", limit=1000).get("entries", []) if entry.get("hash")]
+        linked = [entry["hash"] for entry in entries if entry.get("linked")] if entries else None
+    made = [shader["hash"] for shader in call("shader_list", include_unloaded=True).get("shaders", []) if shader["stage"] == "PS"]
+    print(f"  pixel shaders made so far: {' '.join(made)}; drawn with: {' '.join(entry['hash'] for entry in entries if entry.get('stage') == 'PS')}")
+    check("DXVK draws with its optimized pipelines", linked == [], linked)
 
 
 def texels(name, **args):

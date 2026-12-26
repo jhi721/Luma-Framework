@@ -36,6 +36,7 @@ PROGRAMS = [Program("SwapchainTest.exe", SWAPCHAIN_SOURCES, (*OPTIONS, "/DLUMA_U
             Program("SwapchainBridgeTest.exe", SWAPCHAIN_SOURCES, (*OPTIONS, "/DLUMA_USE_FG_BRIDGE=1")),
             Program("vulkan-1.dll", tuple(in_source("FakeVulkan.cpp")), (*OPTIONS, "/LD")),
             Program("amd_fidelityfx_framegeneration_vk.dll", tuple(in_source("FakeFfx.cpp", "FakeFfx.rc")), (*OPTIONS, "/LD"), ("vulkan-1.lib",)),
+            Program("FakeDxgi.dll", tuple(in_source("FakeDxgi.rc")), ("/LD",), ("/NOENTRY",)),
             Program("ProvidersTest.exe", (*in_source("ProvidersTest.cpp"), *in_core("Effects/FrameGeneration/Vulkan/VulkanDlssG", "Effects/FrameGeneration/Vulkan/VulkanFfxFg", "Effects/FrameGeneration/DlssG",
                                           "Effects/FrameGeneration/Ffx", "Hooks/Vulkan/VulkanQueues")),
                     (*OPTIONS, "/DLUMA_USE_STREAMLINE=1", "/DLUMA_USE_FSR_FG=1")),

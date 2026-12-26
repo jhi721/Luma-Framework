@@ -30,6 +30,7 @@ using Hooks::Vulkan::DeviceDispatch;
 
 namespace {
 int failures = 0;
+FG::Provider picked = FG::Provider::Auto;
 std::filesystem::path runtime_directory; // Empty: this program's
 
 void Check(bool passed, const char* what)
@@ -222,12 +223,51 @@ FG::Streamline::Api CreateApi()
 
 void VKAPI_CALL DoNothing() {}
 
-void TestUnsupportedGpu()
+// Streamline's answer for a GPU that DXVK's dxgi.dll hides. FakeDxgi.dll only has its version, and gets the name in a folder of its own: next to the
+// tests they would load it instead of Windows's.
+void TestHiddenGpu()
 {
-   streamline.support = sl::Result::eErrorNoSupportedAdapterFound;
-   const Device game(10, FG::Vulkan::CreateDlssG());
-   streamline.support = sl::Result::eOk;
-   Check(game.refusal == "the GPU or its settings don't support it", "DLSS-G: a GPU that isn't found is refused as such");
+   constexpr const char* OTHER = "the GPU or its settings don't support it";
+   Hooks::Vulkan::InstanceDispatch instance = CreateInstanceDispatch();
+   const auto refuse = [&](sl::Result support) {
+      streamline.support = support;
+      const Device game(10, FG::Vulkan::CreateDlssG(), instance);
+      streamline.support = sl::Result::eOk;
+      return game.refusal;
+   };
+   Check(refuse(sl::Result::eErrorNoSupportedAdapterFound) == OTHER, "DLSS-G: a GPU that isn't found is refused as such without DXVK");
+   std::filesystem::create_directories("dxvk");
+   std::filesystem::copy_file("FakeDxgi.dll", "dxvk/dxgi.dll", std::filesystem::copy_options::overwrite_existing);
+   const HMODULE dxgi = LoadLibraryW(std::filesystem::absolute("dxvk/dxgi.dll").c_str());
+   Check(dxgi && GetModuleHandleW(L"dxgi.dll") == dxgi, "DLSS-G: DXVK's dxgi.dll is the process's");
+   Check(refuse(sl::Result::eErrorNoSupportedAdapterFound).contains("dxgi.hideNvidiaGpu"), "DLSS-G: with it, the reason names DXVK's option");
+   Check(refuse(sl::Result::eErrorDriverOutOfDate) == OTHER, "DLSS-G: with it, another reason doesn't");
+   picked = FG::Provider::DlssG;
+   Check(refuse(sl::Result::eErrorNoSupportedAdapterFound).contains("restart the game"), "DLSS-G: picked by name after DXVK's instance, the game has to be restarted");
+   instance.asked_for_nvidia = true;
+   Check(refuse(sl::Result::eErrorNoSupportedAdapterFound).contains("dxgi.hideNvidiaGpu"), "DLSS-G: picked before it, the user hides the GPU");
+   picked = FG::Provider::Auto;
+
+   constexpr const wchar_t* VARIABLE = L"DXVK_ENABLE_NVAPI";
+   const auto has_variable = [&] { return GetEnvironmentVariableW(VARIABLE, nullptr, 0) != 0; };
+   const VkApplicationInfo application = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "Game", .pEngineName = "DXVK", .engineVersion = 7};
+   SetEnvironmentVariableW(VARIABLE, nullptr);
+   const std::optional<VkApplicationInfo> adapted = FG::Vulkan::AdaptDxvk(application, false);
+   Check(adapted && std::string_view(adapted->pEngineName) != "DXVK" && adapted->pApplicationName == application.pApplicationName && adapted->engineVersion == 7,
+      "DLSS-G: the driver is told of another engine, and the rest as it is");
+   Check(!has_variable(), "DLSS-G: with Auto, DXVK's variable is left alone");
+   FG::Vulkan::AdaptDxvk(application, true);
+   Check(has_variable(), "DLSS-G: picked by name, it's set");
+   FG::Vulkan::RestoreDxvk();
+   Check(!has_variable(), "DLSS-G: and taken back");
+   SetEnvironmentVariableW(VARIABLE, L"0");
+   FG::Vulkan::AdaptDxvk(application, true);
+   FG::Vulkan::RestoreDxvk();
+   wchar_t value[4] = {};
+   Check(GetEnvironmentVariableW(VARIABLE, value, 4) == 1 && value[0] == L'0', "DLSS-G: the user's own stays");
+   SetEnvironmentVariableW(VARIABLE, nullptr);
+   if (dxgi)
+      FreeLibrary(dxgi);
 }
 
 // Asked at every look at the device's extensions, so without the libraries
@@ -484,7 +524,7 @@ bool SR::Vulkan::NgxSession::RemoveUser(VkDevice)
 namespace FG {
 Provider GetProvider()
 {
-   return Provider::Auto;
+   return picked;
 }
 
 const Options& GetOptions()
@@ -563,7 +603,7 @@ int main()
 {
    setvbuf(stdout, nullptr, _IONBF, 0); // A crash comes after the last check
    TestObstacles();
-   TestUnsupportedGpu();
+   TestHiddenGpu();
    TestDlssG();
    TestFsr();
    TestFsrNotDrawn();

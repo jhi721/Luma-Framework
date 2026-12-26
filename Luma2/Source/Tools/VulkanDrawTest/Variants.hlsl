@@ -135,4 +135,22 @@ float4 WritingPS() : SV_Target1
 float4 ImagePS() : SV_Target1 { return image[uint2(0, 0)]; }
 
 float4 MissingPS() : SV_Target1 { return missing[0]; }
+
+// In place of shaders of DXVK's, which only the checks read
+struct Light
+{
+   float4 position;
+   float4 color;
+};
+
+cbuffer DxvkConstants : register(b0)
+{
+   Light light : packoffset(c3);
+}
+
+Texture2D<float4> dxvk_textures[2] : register(t0);
+
+float4 DxvkLightPS() : SV_Target0 { return light.position + light.color; }
+
+float4 DxvkArrayPS() : SV_Target0 { return dxvk_textures[1].Load(int3(0, 0, 0)); }
 #endif

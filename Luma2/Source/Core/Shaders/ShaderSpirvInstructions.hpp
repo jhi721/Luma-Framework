@@ -19,8 +19,10 @@ inline constexpr size_t BOUND_WORD = 3; // All ids are below it
 
 enum Op : uint32_t
 {
+   OP_SOURCE = 3,
    OP_NAME = 5,
    OP_MEMBER_NAME = 6,
+   OP_STRING = 7,
    OP_EXT_INST_IMPORT = 11,
    OP_EXT_INST = 12,
    OP_MEMORY_MODEL = 14,

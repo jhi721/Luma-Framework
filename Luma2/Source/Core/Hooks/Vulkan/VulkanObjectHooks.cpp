@@ -382,7 +382,7 @@ void VKAPI_CALL DetourDestroyShaderModule(VkDevice device, VkShaderModule module
    context->functions.DestroyShaderModule(device, module, allocator);
 }
 
-// A game can create pipelines again without their code: all they name is the identifier it asked for earlier
+// DXVK creates pipelines again without their code, in 32 bit to save memory: all they name is the identifier it asked for earlier
 void VKAPI_CALL DetourGetShaderModuleCreateInfoIdentifierEXT(VkDevice device, const VkShaderModuleCreateInfo* info, VkShaderModuleIdentifierEXT* identifier)
 {
    LUMA_CONTEXT(device)

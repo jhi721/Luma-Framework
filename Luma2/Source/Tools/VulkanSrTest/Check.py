@@ -1,12 +1,12 @@
 """Starts the super resolution test's app and checks its own report, Luma's log and what the dev MCP says of the upscaler.
 
-Usage: Check.py <luma_mcp.py> <the run's folder> nvidia|amd classic|publishing|nodll|olddll|noextensions|refusing|failing|fsr3|fsr3combined|fsr4|fsr4rdna2|fsr4lite|xess|lumataa|lumataalow|lumataahigh|bridge|<one of Run.py's HELPERS, after "bridge" for its app> <the provider it must get>
+Usage: Check.py <luma_mcp.py> <the run's folder> nvidia|amd classic|publishing|nodll|olddll|noextensions|refusing|failing|fsr3|fsr3combined|fsr4|fsr4rdna2|fsr4lite|xess|lumataa|lumataalow|lumataahigh|d3d9|d3d9old|d3d9fsr4|d3d9oldfsr4|bridge|<one of Run.py's HELPERS, after one of those three for its app> <the provider it must get>
 """
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VulkanCaptureTest"))
-from Harness import call, check, check_app, expect, finish, list_calls, read_log, run_app, running, set_output, texels, wait_ready
+from Harness import call, check, check_app, check_dxvk_log, expect, finish, get_dxvk_environment, list_calls, read_log, run_app, running, set_output, texels, wait_ready
 
 import numpy as np
 
@@ -15,7 +15,8 @@ IN_HELPER = os.environ.get("LUMA_TEST_ARCH") == "x86" or MODE.startswith("bridge
 IS_BRIDGE_APP = MODE.startswith("bridge")  # 64 bit, with the validation layer
 if IS_BRIDGE_APP:
     MODE = MODE.removeprefix("bridge") or "classic"
-HELPER = MODE  # How it fails, in the runs about that
+DXVK = next((version for version in ("d3d9old", "d3d9") if MODE.startswith(version)), "")
+HELPER = MODE.removeprefix(DXVK)  # How it fails, in the runs about that
 HELPER = HELPER if HELPER in ("killed", "version", "late", "refuse", "slow", "die", "hang", "hangpresent", "hangfences", "prepare", "preparerefused", "prepareends", "destroy", "noreply") else ""
 CHOSEN = "FSR 3" if MODE == "failing" else PROVIDER
 AUTO = MODE in ("classic", "publishing", "nodll", "olddll", "noextensions", "refusing")
@@ -135,7 +136,7 @@ def check_helper_log():
     check("the helper's end is logged once", all(sum(text in line for line in lines) == 1 for text in [*wanted, "ended, it's started again"]), lines)
     check("nothing else is", sum(("no reply" in line or "another Luma version" in line) for line in lines) == len(wanted), lines)
     starts = sum("is ready" in line for line in lines)
-    check("its starts", starts == {"version": 1, "killed": 2, "late": 2, "refuse": 2, "slow": 2, "prepare": 2, "preparerefused": 2, "prepareends": 5, "destroy": 2, "noreply": 2}.get(HELPER, 3), starts)
+    check("its starts", starts == {"version": 1, "killed": 2, "late": 2, "refuse": 2, "slow": 2, "prepare": 2, "preparerefused": 2, "prepareends": 5, **({} if DXVK else {"destroy": 2, "noreply": 2})}.get(HELPER, 3), starts)
     ends = sum("ended while it prepared DLSS (process status 0x8)" in line for line in lines)
     check("its ends while it prepares", ends == (3 if HELPER == "prepareends" else 0), ends)
     errors = [line for line in log.splitlines() if "[ERROR]" in line]
@@ -238,7 +239,17 @@ if MODE == "failing":
     ENVIRONMENT["LUMA_TEST_REFUSING"] = "execution"
 if HELPER:
     ENVIRONMENT["LUMA_TEST_HELPER"] = HELPER
+if HELPER or (DXVK and not MODE.endswith("fsr4")):
     del ENVIRONMENT["LUMA_TEST_PROVIDER"]
+if DXVK:
+    run_app([os.path.join(FOLDER, "Dxvk9SrTest.exe"), PROVIDER, os.path.join(FOLDER, "vulkan-1.dll")], cwd=FOLDER, env=get_dxvk_environment(GPU, FOLDER, **{name: value for name, value in ENVIRONMENT.items() if name not in os.environ}))
+    check_dxvk_log(FOLDER)
+    if HELPER:
+        check_helper_log()
+    else:
+        errors = [line for line in read_log(FOLDER).splitlines() if "[ERROR]" in line or ("[WARNING]" in line and "SR bridge" in line)]
+        check("nothing failed in the log", not errors, errors)
+    finish()
 if HELPER in ("destroy", "noreply"):
     run_app(COMMAND, cwd=FOLDER, env=ENVIRONMENT)
     check_helper_log()

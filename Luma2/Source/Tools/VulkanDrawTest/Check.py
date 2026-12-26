@@ -1,9 +1,10 @@
 """Starts an app with the draw test's module and checks its own report and what the dev MCP says of Luma's passes, textures and samplers.
 
-Usage: Check.py <luma_mcp.py> <the run's folder> nvidia|amd classic|modern|upgraded|upgradedmodern|publishing|effects|uploads|variants|replaced|replacedpublishing|readback|readbackpublishing|tracking|trackingdred|drawcost|lostdevice|ways|motion|passes|passescopied|passesplain|latency|latencygame|latencyids|display|displaypublishing|surface|recipes|recipesobjects|recipespublishing|reshade|reshadelayer|reshadereal|dlssg|fsrfg|dlssgidle|fsrfgidle|xessfg|xessfgidle|fgmeasure|bridgedlssg|bridgefsrfg|split
-"split" before classic, modern, publishing, tracking, variants or recipes: with a split before each draw and dispatch.
+Usage: Check.py <luma_mcp.py> <the run's folder> nvidia|amd classic|modern|upgraded|upgradedmodern|publishing|effects|uploads|variants|replaced|replacedpublishing|readback|readbackpublishing|tracking|trackingdred|drawcost|lostdevice|ways|motion|passes|passescopied|passesplain|latency|latencygame|latencyids|display|displaypublishing|surface|recipes|recipesobjects|recipespublishing|reshade|reshadelayer|reshadereal|dlssg|fsrfg|dlssgidle|fsrfgidle|dxvkdlssg|dxvkfsrfg|dxvkoffvsync30|dxvkvsync30|dxvkvsync30fsr|dxvkvsync30taa|dxvkvsync5|xessfg|xessfgidle|fgmeasure|dxvkxessfg|bridgedlssg|bridgefsrfg|split|sets|buffer|heap|d3d9|d3d9amd|d3d9old|d3d9publishing
+"split" before classic, modern, publishing, tracking, variants, recipes or a DXVK mode: with a split before each draw and dispatch.
 """
 import contextlib
+import hashlib
 import os
 import re
 import shutil
@@ -17,7 +18,7 @@ import zlib
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VulkanCaptureTest"))
 import DriverErrors
 import Harness
-from Harness import app_log, call, check, check_app, details_of, encoded, expect, fails, finish, is_hdr_on, read, read_log, run_app, running, set_output, shown, skip, tell, texels, wait_ready
+from Harness import app_log, call, check, check_app, check_dxvk_log, details_of, displayed, encoded, expect, fails, finish, get_binding_model, get_dxvk_environment, is_hdr_on, read, read_log, run_app, running, set_output, shown, skip, tell, texels, wait_for_pipelines, wait_for_shaders, wait_ready
 
 import numpy as np
 
@@ -292,6 +293,250 @@ def clear_shader_cache():
         shutil.rmtree(os.path.join(FOLDER, "Luma", "Shaders", "Cache"), ignore_errors=True)
 
 
+def get_file(value, stage):
+    return os.path.join(FOLDER, "Luma", "Shaders", f"Test_{value}.{stage}_5_0.hlsl")
+
+
+def remove_files():
+    for file in os.listdir(os.path.join(FOLDER, "Luma", "Shaders")):
+        if file.startswith("Test_"):
+            os.remove(os.path.join(FOLDER, "Luma", "Shaders", file))
+
+
+def reload_shaders(files):
+    """The game's shaders replaced by these, by (the hash or the keys in the file's name, the stage), and by no others"""
+    remove_files()
+    for (value, stage), code in files.items():
+        with open(get_file(value, stage), "w") as file:
+            file.write(code)
+    errors = expect("a reload", "reload_shaders").get("compilation_errors")
+    check("the replaced shaders compile", not errors, errors)
+    expect("frames with them", "wait_frames", frames=10)
+
+
+def get_state(entry, **args):
+    return expect(f"{entry['hash']}'s state", "shader_state", hash=entry["hash"], **args)
+
+
+def check_key(entry, key):
+    """Everything that shows a shader has its key"""
+    listed = next((shader for shader in expect("the shaders", "shader_list", limit=1000).get("shaders", []) if shader["hash"] == entry["hash"]), {})
+    traced = expect("a call's trace", "trace_get", index=entry["index"]).get("shaders", [])
+    dump = expect("a dump", "dump_shader", hash=entry["hash"])
+    check(f"{key} is in the list, the trace and the dump", entry.get("dxvk_key") == listed.get("dxvk_key") == dump.get("dxvk_key") == key and key in os.path.basename(dump.get("file", "")) and
+          key in [shader.get("dxvk_key") for shader in traced], (entry, listed, traced, dump))
+
+
+def check_refused(entry, key, code, reason):
+    """A replacement that asks for what the game's shader doesn't have: the game's runs"""
+    reload_shaders({(key, "ps"): code})
+    error = (get_state(entry).get("custom_shader") or {}).get("binding_error") or ""
+    check(f"why it isn't bound: {reason}", reason in error, error)
+
+
+def get_d3d9_environment(**more):
+    """d3d9amd: with the driver ID of AMD's, by which DXVK 3 pushes the addresses of the constants, and without VK_EXT_multi_draw, which AMD's doesn't have.
+    PresentLayer.cpp tells what that changes in DXVK. It tests the form of the shaders, not the card."""
+    layer = {"VK_INSTANCE_LAYERS": "VK_LAYER_LUMA_present", "LUMA_LAYER_AMD_DRIVER": "1", "LUMA_LAYER_NO_MULTI_DRAW": "1"} if MODE == "d3d9amd" else {}
+    return get_dxvk_environment(GPU, FOLDER, **layer, **more)
+
+
+def automatic(environment, **more):
+    """As a mod runs, whose events tell if DXVK gets its descriptor heaps. DXVK is asked for its buffer too: on AMD, which has no heaps, it takes neither by itself."""
+    return {name: value for name, value in environment.items() if name != "LUMA_TEST_DXVK_CHOICE"} | {"DXVK_CONFIG": "dxvk.enableDescriptorBuffer=True"} | more
+
+
+def check_callback(command, key, environment, wanted):
+    """A callback and a name that the module gives a shader by its key, from the first frame on"""
+    with running(command, cwd=FOLDER, env=automatic(environment, LUMA_TEST_KEY=key)):
+        call("wait_frames", frames=30)
+        check_dxvk_sets(True)
+        calls = [entry for entry in list_calls() if entry.get("dxvk_key") == key]
+        check("a draw callback by the key skips the draw, and a name by it names it", len(calls) == 1 and calls[0].get("outcome") == "skipped" and calls[0].get("name") == "ByKey", calls)
+        told = re.findall(r"ByKey: (.*)", read_log(FOLDER))
+        check("the callback reads D3D's registers", told == [wanted], told)
+        if "false" in wanted:
+            errors = (expect("the status", "status").get("vulkan") or {}).get("dxvk_constant_errors") or {}
+            check("the status tells why it can't", errors.get("failed_reads", 0) > 0 and "it doesn't read c5" in errors.get("last", ""), errors)
+            check("and the log, once", read_log(FOLDER).count("it doesn't read c5") == 1)
+    model = get_binding_model(check_dxvk_log(FOLDER))
+    check("DXVK has no descriptor heap or buffer", model == "Legacy", model)
+
+
+def check_dxvk_sets(wanted):
+    check("the status tells if DXVK binds through sets", (expect("the status", "status").get("vulkan") or {}).get("dxvk_sets") is wanted)
+    check("and the log, once", read_log(FOLDER).count("Vulkan: DXVK binds " + ("through" if wanted else "as")) == 1)
+
+
+def check_constants():
+    """What a draw's callback reads of its constants, against what the game set for it, for more frames than DXVK's memory for them lasts"""
+    print("  the constants of every draw:")
+    environment = automatic(get_d3d9_environment(), LUMA_TEST_CONSTANTS="1", LUMA_TEST_UNPATCHED="1")
+    run_app([os.path.join(FOLDER, "Dxvk9Test.exe"), MODULE, "constants", "5000"], cwd=FOLDER, env=environment)
+
+
+def find_vertex_shader(entry):
+    """What a draw's vertex shader has"""
+    shaders = expect("the draw's shaders", "trace_get", index=entry["index"]).get("shaders", [])
+    vertex = next((shader for shader in shaders if (shader.get("dxvk_key") or "").lower().startswith("vs")), None)
+    return vertex if check("the vertex shader's key", vertex, shaders) else {}
+
+
+def check_indexed():
+    """Vertex shaders that index their constants, or have bools too, and a replacement of one by its key"""
+    replacement = ("cbuffer Constants : register(b0) { float4 rows[235] : packoffset(c0); }\n"
+                   "void main(float4 position : POSITION, float2 uv : TEXCOORD0, out float4 out_position : SV_Position, out float4 tint : TEXCOORD1)\n"
+                   "{\n   out_position = position;\n   tint = float4(rows[232 + int(position.z * 4.0)].z, rows[7].z, rows[int(position.z * 4.0)].z, 1.0);\n}\n")
+    application = os.path.join(FOLDER, "Dxvk9Test.exe")
+    print("  indexed constants:")
+    with running([application, MODULE, "indexed"], cwd=FOLDER, env=get_d3d9_environment()):
+        wait_for_shaders(FOLDER)
+        wait_for_pipelines()
+        scene = next((entry for entry in list_calls() if entry.get("hash")), None)
+        if not check("the scene draw", scene):
+            return
+        read("the scene draw's color", [1, 0.5 * 0.5, 233 / 256 * 0.25], tolerance=0.002, hash=scene["hash"])
+        vertex = find_vertex_shader(scene)
+        if not vertex:
+            return
+        state = get_state(vertex)
+        check("its constants, all from c0 on", re.match(r"c0 to c(23[4-9]|2[45][0-9])$", state.get("dxvk_constants", "")) and not state.get("dxvk_constants_error"), state)
+        state = get_state(scene)
+        check("the pixel shader's, beside a bool", state.get("dxvk_constants", "").startswith("c0 to" if MODE == "d3d9old" else "c5") and not state.get("dxvk_constants_error"), state)
+        reload_shaders({(vertex["dxvk_key"], "vs"): replacement})
+        error = (get_state(vertex).get("custom_shader") or {}).get("binding_error")
+        check("the replacement is bound", not error, error)
+        read("the color of the shader replaced by its key", [234 / 256, 7 / 256 * 0.5, 2 / 256 * 0.25], tolerance=0.0005, hash=scene["hash"])
+        reload_shaders({})
+        check("nothing is told of constants that aren't found", not (expect("the status", "status").get("vulkan") or {}).get("dxvk_constant_errors"))
+    print("  the same with software vertex processing, and a bool in a vertex shader:")
+    with running([application, MODULE, "software"], cwd=FOLDER, env=get_d3d9_environment()):
+        wait_for_shaders(FOLDER)
+        wait_for_pipelines()
+        calls = [entry for entry in list_calls() if entry.get("hash")]
+        if not check("the game's draws", len(calls) >= 2, calls):
+            return
+        read("the scene draw's color", [1, 0.5 * 0.5, 5 / 256 * 0.25], tolerance=0.0005, hash=calls[0]["hash"])
+        flips, indexes = find_vertex_shader(calls[0]), find_vertex_shader(calls[1])
+        if not flips or not indexes:
+            return
+        state = get_state(indexes)
+        check("the indexed constants, all from c0 on", state.get("dxvk_constants", "").startswith("c0 to") and not state.get("dxvk_constants_error"), state)
+        reload_shaders({(indexes["dxvk_key"], "vs"): replacement})
+        error = (get_state(indexes).get("custom_shader") or {}).get("binding_error") or ""
+        # DXVK 3 gives them to AMD's driver in memory, 2 in a uniform buffer, which has no limit of 64 KB there
+        fits = GPU == "amd" or MODE == "d3d9amd"
+        check("a replacement can have them" if fits else "a replacement can't have them in a storage buffer: they are too many for a uniform one",
+              not error if fits else "in a storage buffer" in error, error)
+        reload_shaders({(flips["dxvk_key"], "vs"): replacement})
+        state, errors = get_state(flips), (expect("the status", "status").get("vulkan") or {}).get("dxvk_constant_errors") or {}
+        if MODE == "d3d9old":  # Its bools are in a buffer of their own
+            check("the constants beside a bool", state.get("dxvk_constants", "").startswith("c0 to") and not errors, (state, errors))
+            return
+        reason = "in one array with the integers and bools"
+        check("why the constants beside a bool aren't found: the shader's state", reason in (state.get("dxvk_constants_error") or ""), state)
+        check("the status", errors.get("shaders", 0) >= 1 and reason in errors.get("last", ""), errors)
+        check("the log, once", read_log(FOLDER).count("float constants of D3D9's can't be found") == 1)
+        check("a replacement isn't bound for the same reason", reason in ((state.get("custom_shader") or {}).get("binding_error") or ""), state)
+        reload_shaders({})
+
+
+def check_dxvk_choice(command, environment):
+    """A module that runs no code at the game's draws leaves DXVK its heaps"""
+    with running(command, cwd=FOLDER, env=automatic(environment, LUMA_TEST_READBACK="off", LUMA_TEST_UNPATCHED="1")):
+        call("wait_frames", frames=5)
+        check_dxvk_sets(False)
+    model = get_binding_model(check_dxvk_log(FOLDER))
+    check("DXVK has its descriptor heap or buffer", model == ("Descriptor heap" if GPU == "nvidia" and MODE not in ("d3d9old", "d3d9amd") else "Descriptor buffer"), model)
+
+
+def check_dxvk_keys(fill, scene, final):
+    """Replaced shaders named by DXVK's keys, with D3D11's registers"""
+    keys = [get_state(entry).get("dxvk_key") or "" for entry in (fill, scene, final)]
+    if not check("the shaders' keys", all(re.fullmatch(stage + r"\.[0-9a-f]{32}", key) for stage, key in zip(("cs", "fs", "fs"), keys)) and len(set(keys)) == 3, keys):
+        return
+    constants = "cbuffer Scene : register(b0) { float4 color; float4 scale; }\n"
+    reload_shaders({
+        (keys[0], "cs"): """[[vk::image_format("rgba16f")]] RWTexture2D<float4> target : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(id.yx, 3.0, 2.0); }
+""",
+        (keys[1], "ps"): constants + "float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0 { return color.bgra * scale.x * (uv.x < 0.5 ? 1.0 : 2.0); }\n",
+        # Mirrored, with a cbuffer of Luma's
+        (keys[2], "ps"): '#include "Includes/Core/Common.hlsl"\nTexture2D<float4> source : register(t1);\nSamplerState source_sampler : register(s2);\n' + constants +
+                         "float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0 { return source.Sample(source_sampler, float2(1.0 - uv.x, uv.y)) * scale.y * (LumaSettings.SwapchainSize.x / 640.0); }\n"})
+    calls = {entry.get("dxvk_key"): entry for entry in list_calls() if entry.get("hash")}
+    if not check("the calls by their keys", all(key in calls for key in keys), calls):
+        return
+    for key in keys:
+        check_key(calls[key], key)
+        check(f"{key}'s replacement runs", calls[key].get("variant") == "file", (calls[key], get_state(calls[key])))
+    uav = (expect("the compute call", "trace_get", index=calls[keys[0]]["index"]).get("uavs") or [{}])[0]
+    output = texels("the dispatch replaced by its key", hash=calls[keys[0]]["hash"], view="uav", slot=uav.get("slot"), space=uav.get("space", 0))
+    if output is not None:
+        is_texel("its texel", output[0, 7, 5], [7, 5, 3, 2])
+    scene, final = calls[keys[1]], calls[keys[2]]
+    read("the scene draw replaced by its key, left", [0.125, 0.25, 0.5], hash=scene["hash"], x=0)
+    read("the scene draw replaced by its key, right", [0.25, 0.5, 1], hash=scene["hash"], x=639)
+    read("the final draw replaced by its key, left", [0.125, 0.25, 0.5], tolerance=0.003, hash=final["hash"], x=0)
+    read("the final draw replaced by its key, right", [0.0625, 0.125, 0.25], tolerance=0.003, hash=final["hash"], x=639)
+    check_refused(final, keys[2], "Texture2D<float4> source : register(t5);\nfloat4 main() : SV_Target0 { return source.Load(int3(0, 0, 0)); }\n", "t5")
+    read("the final draw with the game's shader", [0.25, 0.125, 0.0625], tolerance=0.003, hash=final["hash"], x=0)
+
+
+def check_dxvk_textures(fill, scene, final, uav):
+    """Replaced shaders that read Luma's textures and static samplers: a dispatch, a draw without resources of the game's and one with a texture of its"""
+    srv = (expect("the final draw", "trace_get", index=final["index"]).get("srvs") or [{}])[0]
+    if not check("the game's resources", "slot" in uav and "slot" in srv, (uav, srv)):
+        return
+    declarations = """#include "Includes/Core/Common.hlsl"
+#include "Includes/Core/Samplers.hlsl"
+Texture2D<float4> test_file : register(t114, LUMA_TEXTURE_SPACE); // Its columns are 0 to 3 in red
+Texture2D<float4> test_never : register(t115, LUMA_TEXTURE_SPACE);
+#define READ(name, x) test_file.SampleLevel(name, float2(x, 0.5), 0).r
+"""
+    replacements = {
+        (fill["hash"], "cs"): f"""[[vk::binding({uav["slot"]}, {uav.get("space", 0)})]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> target : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {{ target[id.xy] = float4(id.xy, READ(LumaPointClampSampler, 1.2), test_never.Load(int3(0, 0, 0)).r + 2.0); }}
+""",
+        (scene["hash"], "ps"): "float4 main() : SV_Target0 { return float4(READ(LumaPointWrapSampler, 1.2) + 0.25, READ(LumaLinearWrapSampler, 1.2) + 0.2, READ(LumaLinearClampSampler, 0.45) - 0.55, 1.0); }\n",
+        # No texture of Luma's
+        (final["hash"], "ps"): f"""[[vk::binding({srv["slot"]}, {srv.get("space", 0)})]] Texture2D<float4> source : register(t0);
+float4 main(float4 position : SV_Position) : SV_Target0 {{ return source.SampleLevel(LumaPointClampSampler, position.xy / float2(640.0, 360.0), 0); }}
+"""}
+    for (value, stage), code in replacements.items():
+        with open(os.path.join(FOLDER, "Luma", "Shaders", f"Test_{value}.{stage}_5_0.hlsl"), "w") as file:
+            file.write(declarations + code)
+    errors = expect("a reload", "reload_shaders").get("compilation_errors")
+    check("the replaced shaders compile", not errors, errors)
+    expect("frames with them", "wait_frames", frames=10)
+    output = texels("the replaced dispatch", hash=fill["hash"], view="uav", slot=uav["slot"], space=uav.get("space", 0))
+    if output is not None:
+        is_texel("the replaced dispatch's texel", output[0, 7, 5], [5, 7, 3, 2])
+    wanted = [0.25, 0.5, 0.75]
+    read("the replaced scene draw", wanted, tolerance=0.02, hash=scene["hash"])
+    read("the replaced final draw", wanted, tolerance=0.02, hash=final["hash"])
+    file = texels("Luma's texture of the replaced draw", hash=scene["hash"], view="srv", slot=114, space=7)
+    if file is not None:
+        is_texel("its texels", file[0, 0, :, 0], [0, 1, 2, 3])
+
+    calls = {entry["hash"]: entry["index"] for entry in list_calls() if entry.get("hash")}
+    # (the register in Luma's set, the texture's name) and (the static sampler's register, its addressing)
+    for name, entry, textures, samplers in (("the dispatch", fill, [[114, "test_file"], [115, "test_never"]], [[32, "clamp"]]),
+                                            ("the scene draw", scene, [[114, "test_file"]], [[33, "clamp"], [34, "wrap"], [36, "wrap"]]), ("the final draw", final, [], [[32, "clamp"]])):
+        details = expect(f"{name}'s trace", "trace_get", index=calls.get(entry["hash"]))
+        found = [[view["slot"], view.get("debug_name")] for view in details.get("srvs", []) if view.get("space") == 7]
+        check(f"{name}'s trace has Luma's textures", len(found) == len(textures) and all(slot == wanted_slot and wanted_name in str(what) for (slot, what), (wanted_slot, wanted_name) in zip(sorted(found), textures)), details.get("srvs"))
+        found = [[sampler["slot"], str(sampler).lower()] for sampler in details.get("samplers", []) if sampler.get("space") == 7]
+        check(f"{name}'s trace has the static samplers", [slot for slot, _ in found] == [slot for slot, _ in samplers] and all(mode in text for (_, text), (_, mode) in zip(found, samplers)), details.get("samplers"))
+        check(f"{name}'s trace has the replaced shader", any(shader.get("variant") == "file" for shader in details.get("shaders", [])), details.get("shaders"))
+    vulkan = expect("the descriptors' status", "status").get("vulkan") or {}
+    tails = {key: value for key, value in vulkan.items() if "heap" in key}
+    if MODE == "heap":
+        check("both of DXVK's heaps have room for Luma's descriptors", vulkan.get("heap_tails", 0) >= 2 and not vulkan.get("heaps_without_tail") and not vulkan.get("heap_tail_refusals"), tails)
+    else:
+        check("no heap is made larger", not vulkan.get("heap_tails"), tails)
+
+
 DXP = os.path.join(os.environ.get("LumaDxpDir", ""), "x64", "Release", "bin", "dxp.exe")
 SHADERS_WITH_RECIPES = ("RecipesClampedPS", "RecipesCallbackPS", "RecipesResourcesPS", "RecipesUnknownPS", "RecipesCalls")
 SCALE, RESOURCES, UNKNOWN, BROKEN = (f"SPIRV/PS/{name}.recipe.yml" for name in ("scale", "resources", "unknown", "broken"))
@@ -360,6 +605,17 @@ def expect_texels(what, **changed):
     while get_wrong_texels(found := ask_texels(1), **changed) and time.time() < deadline:
         time.sleep(0.05)
     return are_texels(what, found, **changed)
+
+
+def read_soon(name, wanted, tolerance, x, **args):
+    """As expect_texels, of a draw's target: the last read is the one that counts"""
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        found = Harness.try_call("read_resource", preview=False, **args)
+        if found.get("ok") and np.abs(Harness.luma.load_readback(found["path"])[0][0, :, x, :len(wanted)] - np.array(wanted)).max() <= tolerance:
+            break
+        time.sleep(0.05)
+    read(name, wanted, tolerance=tolerance, x=x, **args)
 
 
 def set_recipe(identity, **args):
@@ -526,9 +782,366 @@ def check_recipes_publishing():
         RecipesClampedPS=(2.5, 1.25, 5, 1), RecipesCallbackPS=(2.5, 1.25, 5, 10), RecipesCalls=(2.5, 1.25, 5, 1), RecipesResourcesPS=(160, 3, 0.375, 10))
 
 
+def check_dxvk_recipe(final):
+    """A recipe with Luma's cbuffer on the shaders that DXVK made of FinalPS: the pipelines linked from libraries have other code than the optimized ones"""
+    if not os.path.exists(DXP):
+        return skip("a recipe on DXVK's shaders, LumaDxpDir isn't set")
+    remove_files()
+    expect("a reload without replaced shaders", "reload_shaders")
+    identity = "SPIRV/PS/dxvk.recipe.yml"
+    os.makedirs(os.path.dirname(get_recipe_file(identity)), exist_ok=True)
+    with open(get_recipe_file(identity), "w") as file:
+        file.write("""version: 1
+env:
+  LUMA_SPACE: 7
+meta:
+  name: DXVK
+  default_enabled: false
+steps:
+  - kind: apply_rule
+    name: find
+    rule:
+      match: { op: Select, operands: [{}, {}, { op: FMul, operands: [{ op: ImageSampleExplicitLod }, {}] }], feeds: { output: 0, components: xyz } }
+  - kind: add_resource
+    name: add
+    cbuffers:
+      - { handle: LumaSettings, set: LUMA_SPACE, binding: 13, type: Settings, fields: [{ name: size, type: F32, width: 2 }] }
+  - kind: apply_rule
+    name: scale
+    match_mode: match_all
+    rule:
+      match: { op: Select, capture: color, operands: [{}, {}, { op: FMul, operands: [{ op: ImageSampleExplicitLod }, {}] }], feeds: { output: 0, components: xyz } }
+      emit:
+        - { name: factor, op: FMul, operands: [{ resource: LumaSettings, field: size, components: x }, { constant: 0.00078125 }] }
+        - { op: FMul, operands: [{ capture: color }, { capture: factor }], replace_captured: color }
+""")
+    try:
+        changed = []
+        for shader in expect("the shaders", "shader_list", include_unloaded=True, limit=1000).get("shaders", []):
+            if shader["stage"] != "PS":
+                continue
+            dump = expect(f"{shader['hash']}'s dump", "dump_shader", hash=shader["hash"]).get("file")
+            valid, changing = patch_offline(dump, [identity])
+            if not valid:
+                return
+            changed += [shader["hash"]] if changing else []
+        check("it fits FinalPS", final["hash"] in changed, changed)
+        expect("a reload", "reload_patches")
+        read("the final draw before the recipe is on", [0.25, 0.125, 0.0625], tolerance=0.003, hash=final["hash"], x=0)
+        state = set_recipe(identity, enabled=True)
+        read_soon("the final draw with it", [0.125, 0.0625, 0.03125], tolerance=0.003, hash=final["hash"], x=0)
+        patched = {patch["hash"]: patch for patch in state.get("shaders", [])}
+        check("the patch is listed", patched.get(final["hash"], {}).get("patched"), patched)
+        set_recipe(identity, enabled=False)
+        read_soon("the final draw without it again", [0.25, 0.125, 0.0625], tolerance=0.003, hash=final["hash"], x=0)
+    finally:
+        os.remove(get_recipe_file(identity))
+
+
+def check_dxvk():
+    """The app of VulkanCaptureTest, with passes before each of its calls: they must draw as without"""
+    options = f"dxvk.enableDescriptorHeap={MODE == 'heap'};dxvk.enableDescriptorBuffer={MODE == 'buffer'}"
+    set_output(FOLDER, "SDR")
+    environment = get_dxvk_environment(GPU, FOLDER, DXVK_CONFIG=options)
+    # DXVK's optimized pipelines come one by one, seconds apart, as on a busy PC: what is read below has to wait for all that is drawn with
+    slow = {"VK_INSTANCE_LAYERS": "VK_LAYER_LUMA_present", "LUMA_TEST_SLOW_PIPELINES": "2000"} if MODE == "sets" else {}
+    with running([os.path.join(FOLDER, "DxvkCaptureTest.exe"), MODULE], cwd=FOLDER, env=environment | slow):
+        wait_for_shaders(FOLDER)
+        expect("frames with them", "wait_frames", frames=3)
+        entries = list_calls()
+        names = [entry["name"] for entry in entries if str(entry.get("name", "")).startswith("DrawTest")]
+        calls = [entry for entry in entries if entry.get("hash")]
+        check("both passes ran before each call", len(names) == 2 * len(calls) and len(calls) >= 3, [(entry.get("name"), entry.get("hash")) for entry in entries])
+        wait_for_pipelines()
+        calls = [entry for entry in list_calls() if entry.get("hash")]
+        if check("the app's calls", len(calls) >= 3, entries):
+            fill, scene, final = calls[:3]
+            read("the scene draw's left half", [0.5, 0.25, 0.125], hash=scene["hash"], x=0)
+            read("the scene draw's right half", [1, 0.5, 0.25], hash=scene["hash"], x=639)
+            read("the final draw's left half", [0.25, 0.125, 0.0625], tolerance=0.003, hash=final["hash"], x=0)
+            uav = (expect("the compute call", "trace_get", index=fill["index"]).get("uavs") or [{}])[0]
+            output = texels("the compute output", hash=fill["hash"], view="uav", slot=uav.get("slot"), space=uav.get("space", 0))
+            if output is not None:
+                is_texel("the compute output's texel", output[0, 7, 5], [5, 7, 0.5, 1])
+            check_dxvk_textures(fill, scene, final, uav)
+            check_dxvk_keys(fill, scene, final)
+            check_dxvk_recipe(final)
+    # Its first frames have pipelines linked from libraries, with more dynamic states than the ones it uses later
+    check("no pass was refused", "doesn't run" not in read_log(FOLDER))
+    check_dxvk_log(FOLDER)
+    if X86 and MODE == "sets" and not SPLITS:
+        check_no_provider(environment)
+
+
 def get_frame_generation(provider):
     """Its settings in the file, `provider` "Off" for the toggle"""
     return "[Luma.FrameGeneration]\nEnabled = false\n" if provider == "Off" else f'[Luma.FrameGeneration]\nEnabled = true\nProvider = "{provider}"\n' + os.environ.get("LUMA_TEST_FG_SETTINGS", "")
+
+
+def check_no_provider(environment):
+    """Frame generation is wanted without the 64 bit helper's files: it must be as without"""
+    set_output(FOLDER, "SDR", get_frame_generation("Auto"))
+    with running([os.path.join(FOLDER, "DxvkCaptureTest.exe"), MODULE], cwd=FOLDER, env=environment | {"LUMA_TEST_FRAME_GENERATION": "1"}):
+        wait_for_shaders(FOLDER)
+        expect("frames without a provider", "wait_frames", frames=3)
+        info = expect("no provider: the state for MCP", "fg_state").get("frame_generation", {})
+        check("no provider: its reason", "its files are missing" in info.get("unavailable_reason", ""), info)
+    used = set(re.findall(r"(?m)^info:\s+(VK_\w+)$", check_dxvk_log(FOLDER)))
+    if GPU == "nvidia":  # AMD's driver doesn't have them
+        check("no provider: nothing is hidden from DXVK", used & {"VK_KHR_present_wait", "VK_KHR_present_wait2"}, used)
+    check("no provider: NVIDIA's driver isn't told that it's DXVK, for HDR", "isn't told that the engine is DXVK" in read_log(FOLDER))  # On a PC with its GPU, whichever draws
+
+
+def check_d3d9():
+    """Dxvk9Test.exe: a 32 bit game, whose shaders the 64 bit helper compiles"""
+    set_output(FOLDER, "SDR")
+    clear_shader_cache()
+    command, environment = [os.path.join(FOLDER, "Dxvk9Test.exe"), MODULE], get_d3d9_environment()
+    with running(command, cwd=FOLDER, env=environment):
+        wait_for_shaders(FOLDER)
+        log = read_log(FOLDER)
+        check("the helper compiled Luma's shaders", re.search(r"[1-9][0-9]* compiled, [0-9]+ from the cache, 0 failed for Vulkan", log), [line for line in log.splitlines() if "Shaders" in line])
+        wait_for_pipelines()
+        calls = [entry for entry in list_calls() if entry.get("hash")]
+        if not check("the game's draws", len(calls) >= 2, calls):
+            return
+        scene, final = calls[:2]
+        read("the scene draw's left half", [1, 0.5, 0.25], hash=scene["hash"], x=0)
+        read("the scene draw's right half", [2, 1, 0.5], hash=scene["hash"], x=639)
+        read("the final draw's left half", [0.5, 0.25, 0.125], tolerance=0.003, hash=final["hash"], x=0)
+        keys = []
+        for name, entry in (("ScenePS", scene), ("FinalPS", final)):
+            key = expect(f"{name}'s state", "shader_state", hash=entry["hash"]).get("dxvk_key") or ""
+            keys.append(key)
+            if MODE == "d3d9old":
+                with open(os.path.join(FOLDER, name + ".dxso"), "rb") as file:
+                    wanted = "FS_" + hashlib.sha1(file.read()).hexdigest()
+                check(f"{name}'s key is its bytecode's SHA-1", key == wanted, f"{key} instead of {wanted}")
+            else:
+                check(f"{name} has DXVK's key", re.fullmatch(r"fs\.[0-9a-f]{32}", key), key)
+        check("each shader has its own key", keys[0] != keys[1], keys)
+
+        check_key(scene, keys[0])
+        # Compiled while the game runs, with D3D9's registers. The scene's file has the key of another GPU's too.
+        others = keys[0][:3] + "0" * (len(keys[0]) - 3)
+        by_key = {
+            (f"{others}_{keys[0]}", "ps"): f"#ifdef _{keys[0].replace('.', '_')}\n#define SCALE 3.0\n#elif defined(_{others.replace('.', '_')})\n#define SCALE 0.0\n#endif\n"
+                                           "cbuffer Constants : register(b0) { float4 color : packoffset(c5); }\n"
+                                           "float4 main(float2 uv : TEXCOORD0) : SV_Target0 { return color.bgra * (uv.x < 0.5 ? 1.0 : SCALE); }\n",
+            # Mirrored, with a cbuffer of Luma's
+            (keys[1], "ps"): '#include "Includes/Core/Common.hlsl"\nTexture2D<float4> source : register(t0);\nSamplerState source_sampler : register(s0);\n'
+                             "float4 main(float2 uv : TEXCOORD0) : SV_Target0 { return source.Sample(source_sampler, float2(1.0 - uv.x, uv.y)) * 0.25 * (LumaSettings.SwapchainSize.x / 640.0); }\n"}
+        reload_shaders(by_key)
+        read("the scene draw replaced by its key, left", [0.25, 0.5, 1], hash=scene["hash"], x=0)
+        read("the scene draw replaced by its key, right", [0.75, 1.5, 3], hash=scene["hash"], x=639)
+        final_left, final_right = [0.1875, 0.375, 0.75], [0.0625, 0.125, 0.25]
+        read("the final draw replaced by its key, left", final_left, tolerance=0.003, hash=final["hash"], x=1)  # D3D9's first pixel is at 0, which wraps
+        read("the final draw replaced by its key, right", final_right, tolerance=0.003, hash=final["hash"], x=639)
+        calls = {entry["hash"]: entry for entry in list_calls() if entry.get("hash")}
+        check("the trace has the replacements", all(calls.get(entry["hash"], {}).get("variant") == "file" for entry in (scene, final)), calls)
+        expect("the game's shaders again", "reload_shaders", unload=True)
+        read("the final draw without the replacements", [0.5, 0.25, 0.125], tolerance=0.003, hash=final["hash"], x=0)
+        # One of the SPIR-V's hash is the more exact name. Its constants aren't D3D9's.
+        reload_shaders(by_key | {(scene["hash"], "ps"): '#include "Includes/Core/Common.hlsl"\nfloat4 main() : SV_Target0 { return float4(0.75, 0.5, LumaSettings.SwapchainSize.x / 640.0, 1.0); }\n'})
+        read("the scene draw replaced by its hash", [0.75, 0.5, 1], hash=scene["hash"])
+        read("the final draw after it", [0.1875, 0.125, 0.25], tolerance=0.003, hash=final["hash"])
+        with open(get_file(scene["hash"], "ps"), "w") as file:
+            file.write("float4 main() : SV_Target0 { return nothing; }\n")
+        errors = expect("a reload with an error", "reload_shaders").get("compilation_errors") or ""
+        check("the error names the file's line", re.search(r"hlsl:1:\d+: error: use of undeclared identifier 'nothing'", errors), errors)
+        check_refused(final, keys[1], "Texture2D<float4> source : register(t3);\nfloat4 main() : SV_Target0 { return source.Load(int3(0, 0, 0)); }\n", "t3")
+        check_refused(final, keys[1], "float4 main(float2 uv : TEXCOORD1) : SV_Target0 { return uv.xyxy; }\n", "TEXCOORD1")
+        if MODE != "d3d9old":  # All the constants are there up to 2.x
+            check_refused(scene, keys[0], "cbuffer Constants : register(b0) { float4 color : packoffset(c5); float4 other : packoffset(c7); }\nfloat4 main() : SV_Target0 { return color + other; }\n", "the game's shader")
+        read("the scene draw with the game's shader", [1, 0.5, 0.25], hash=scene["hash"], x=0)
+        reload_shaders({})
+    check_dxvk_log(FOLDER)
+    check_indexed()
+    check_callback(command, keys[0], environment, "c5 true 1 0.5 0.25, t0 1x1")
+    # Whose shader doesn't read c5: all the constants are there up to 2.x
+    check_callback(command, keys[1], environment, ("c5 true 1 0.5 0.25" if MODE == "d3d9old" else "c5 false 0 0 0") + ", t0 640x360")
+    check_dxvk_choice(command, environment)
+    check_constants()
+    if MODE == "d3d9amd":  # What the rest checks has no constants
+        return
+    check_d3d9_live(keys[1])
+    check_splits()
+    if has_hdr():
+        check_splits()
+        # AMD's driver offers no HDR to a window on another GPU's display, the layer does on both
+        for layer in (False, True) if GPU == "nvidia" else (True,):
+            check_d3d9_hdr(layer)
+
+
+def check_d3d9_publishing():
+    """A replacement named by the key in a released mod, whose pipelines are only followed for the shaders that have a file. Without the dev MCP: the app tells its texel"""
+    def is_near(texel, wanted):
+        return texel and len(texel) == 6 and all(abs(a - b) <= 1 for a, b in zip(bytes.fromhex(texel), bytes.fromhex(wanted)))
+
+    def run(name, wanted):
+        with subprocess.Popen([os.path.join(FOLDER, "Dxvk9Test.exe"), MODULE], cwd=FOLDER, env=get_dxvk_environment(GPU, FOLDER, LUMA_TEST_UNPATCHED="1"), stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as app:
+            timer = threading.Timer(60, app.kill)
+            timer.start()
+            texel = None
+            with contextlib.suppress(OSError):  # It ended
+                while not is_near(texel, wanted):  # Until the shaders are compiled
+                    app.stdin.write(b"t")
+                    line = next((line for line in app.stdout if line.startswith((b"texel", b"FAILED"))), b"")
+                    texel = line.decode().strip().removeprefix("texel ") or texel
+            app.stdin.close()
+            app.stdout.read()
+            timer.cancel()
+        check(name, is_near(texel, wanted), f"{texel} instead of {wanted}")
+
+    set_output(FOLDER, "SDR")
+    remove_files()
+    clear_shader_cache()
+    run("the game's texel", "804020")
+    with open(os.path.join(FOLDER, "FinalPS.dxso"), "rb") as file:
+        key = "FS_" + hashlib.sha1(file.read()).hexdigest()
+    with open(get_file(key, "ps"), "w") as file:
+        file.write("Texture2D<float4> source : register(t0);\nSamplerState source_sampler : register(s0);\nfloat4 main(float2 uv : TEXCOORD0) : SV_Target0 { return source.Sample(source_sampler, uv).bgra * 0.5; }\n")
+    run("the texel of the shader replaced by its key", "204080")
+    os.remove(get_file(key, "ps"))
+    check_constants()
+    check_dxvk_log(FOLDER)
+
+
+DISPLAY_MAP = """#include "Includes/Core/Common.hlsl"
+#include "Includes/Tonemap/GammaCanvasDisplayMap.hlsl"
+float4 main(float4 position : SV_Position) : SV_Target0
+{
+   const float3 scene = position.x * 2.0 < LumaSettings.SwapchainSize.x ? 0.5 : 8.0;
+   return float4(linear_to_gamma(GammaCanvasDisplayMap(scene, 1.0, 1.0, 0.0)), 1.0);
+}
+"""
+
+
+def check_d3d9_live(key):
+    """The upgrades of the game's 8 bit targets off and on again while it runs, with the descriptor sets DXVK has without the newer extensions. Then with
+    the shader that reads and draws to them, FinalPS, replaced by its key."""
+    print("  the upgrades while it runs:")
+    set_output(FOLDER, "SDR")
+    environment = get_dxvk_environment(GPU, FOLDER, LUMA_TEST_D3D9_HDR="1", DXVK_CONFIG="dxvk.enableDescriptorHeap=False;dxvk.enableDescriptorBuffer=False")
+    with running([os.path.join(FOLDER, "Dxvk9Test.exe"), MODULE, "hdr"], cwd=FOLDER, env=environment):
+        wait_for_shaders(FOLDER)
+        wait_for_pipelines()
+        for on, mirrored in ((True, False), (False, False), (True, False), (False, True), (True, True)):
+            if mirrored and not on:
+                reload_shaders({(key, "ps"): "Texture2D<float4> source : register(t0);\nSamplerState source_sampler : register(s0);\n"
+                                             "float4 main(float2 uv : TEXCOORD0) : SV_Target0 { return source.Sample(source_sampler, float2(1.0 - uv.x, uv.y)) * 0.5; }\n"})
+            expect(f"the upgrades {on}", "set_setting", name="Luma.Resources.Upgrades", value=on)
+            call("wait_frames", frames=30)
+            # Those from before the switch stay as long as one of DXVK's sets names them, until it writes the set again
+            deadline = time.time() + 10
+            while True:
+                live = ((expect("status", "status").get("resources") or {}).get("vulkan") or {}).get("live") or {}
+                if live.get("switched") == (0 if on else 3) or time.time() > deadline:
+                    break
+                call("wait_frames", frames=10)
+            print(f"       {10 - (deadline - time.time()):.1f} s until the old ones are gone")
+            images = [{key: image.get(key) for key in ("game_format", "format", "size", "reason")} for image in live.get("images", [])]
+            print(f"       {live.get('switched')} made again, {live.get('behind')} behind: {images}")
+            # The game's two targets and its back buffer. StretchRect writes to the second target with a dispatch or a copy, as the device likes.
+            check(f"all three images follow, upgrades {on}", live.get("behind") == 0 and live.get("switched") == len(images) == (0 if on else 3), images)
+            wanted = "R16G16B16A16_FLOAT" if on else "B8G8R8A8_UNORM"
+            check(f"none has another format, upgrades {on}", all(image["format"] == wanted for image in images), images)
+            # By what the draws are: the scene's, then FinalPS to the first target and to the back buffer, which reads the second target. A StretchRect is between them,
+            # which may have a shader too.
+            entries = list_calls()
+            hashes = [entry.get("hash") for entry in entries]
+            final = [entry for entry in entries if entry.get("hash") and hashes.count(entry["hash"]) == 2]
+            if not check(f"the two draws of FinalPS, upgrades {on}", len(final) == 2 and final[0]["hash"] == final[1]["hash"], entries):
+                continue
+            print(f"       {[(entry['type'], entry.get('hash'), entry.get('rt0')) for entry in entries]}")
+            source = details_of(f"the back buffer's draw, upgrades {on}", final[1]["index"], srvs={"format": wanted}).get("srvs", [{}])[0]
+            place = {"slot": source.get("slot", 0), "space": source.get("space", 0)}
+            check(f"both of its targets have the format, upgrades {on}", all(entry.get("rt0", "").startswith(wanted) for entry in final), final)
+            replaced = ", the shader replaced by its key" if mirrored else ""
+            for name, index, view, scale, swapped in (("the first target", final[0]["index"], {"view": "rtv"}, 1, mirrored), ("the second target", final[1]["index"], {"view": "srv", **place}, 1, mirrored),
+                                                      ("the back buffer", final[1]["index"], {"view": "rtv"}, 0.5, False)):
+                for side, x, texel in (("dark", 1, [2, 1, 0.5]), ("bright", 478, [4, 2, 1])):
+                    values = [value * scale if on else min(value, 1) * scale for value in texel]
+                    read(f"{name}'s {side} half, upgrades {on}{replaced}", values, tolerance=0.003, index=index, **view, x=479 - x if swapped else x)
+        reload_shaders({})
+    check_dxvk_log(FOLDER)
+
+
+def check_d3d9_hdr(layer):
+    """The game's values above 1 through its 8 bit targets and back buffer to the display, or to the HDR surface of PresentLayer.cpp"""
+    print("  the test's own HDR surface:" if layer else "  the display's surface:")
+    environment = get_dxvk_environment(GPU, FOLDER, LUMA_TEST_D3D9_HDR="1", DXVK_HDR="1", DXVK_CONFIG="dxgi.enableHDR=True")  # D3D9 has none of these: nothing may change
+    if layer:
+        environment["VK_INSTANCE_LAYERS"] = "VK_LAYER_LUMA_present"
+
+    def check_image(name, output):
+        call("wait_frames", frames=30)
+        image = texels(name, view="swapchain")
+        if image is None:
+            return
+        for side, x, wanted in (("left", 8, [1, 0.5, 0.25]), ("right", -8, [2, 1, 0.5])):
+            found, wanted = image[0, image.shape[1] // 2, x, :3].astype(np.float64), np.array(wanted)
+            if output == "SDR":
+                check(f"{name}: the {side} half, clipped", np.abs(found - np.minimum(wanted, 1)).max() < 0.005, (found, wanted))
+                continue
+            nits = wanted**2.2 * 203
+            shown = displayed(output, found) * 80
+            check(f"{name}: the {side} half in nits", np.abs(shown / nits - 1).max() < 0.02, (found, shown, nits))
+        return image
+
+    def set_window(name, mode):
+        """The size of the client area after it, and the game's"""
+        before = app_log.count(f"window {mode}\n")
+        tell(mode)
+        deadline = time.time() + 20
+        while app_log.count(f"window {mode}\n") == before and time.time() < deadline:
+            time.sleep(0.02)
+        if check(f"{name} is set", app_log.count(f"window {mode}\n") > before, app_log[-5:]):
+            return re.match(r"client (\d+)x(\d+) of (\d+)x(\d+)", [line for line in app_log if line.startswith("client")][-1]).groups()
+
+    set_output(FOLDER, "HDR10")
+    with running([os.path.join(FOLDER, "Dxvk9Test.exe"), MODULE, "hdr"], cwd=FOLDER, env=environment):
+        check_image("the window in HDR10", "HDR10")
+        for output in ("scRGB", "SDR", "HDR10"):
+            expect(f"{output} while it runs", "set_setting", name="Luma.Display.OutputMode", value=output)
+            # AMD's surface has no float format for the layer to offer with it
+            stays = GPU == "amd" and output == "scRGB" and "the surface can't present scRGB" in read_log(FOLDER)
+            check_image(f"the window switched to {output}{', which stays HDR10' if stays else ''}", "HDR10" if stays else output)
+        for mode, name in (("b", "borderless"), ("f", "exclusive fullscreen"), ("w", "the window again")):
+            size = set_window(name, mode)
+            if mode == "w" and size and size[:2] != size[2:]:
+                # A window that isn't the game's size, by DXVK 1.x: its log and Luma's have to say so. The next reset is right again.
+                with open(os.path.join(FOLDER, "Dxvk9Test_d3d9.log"), encoding="utf-8", errors="replace") as file:
+                    version = re.search(r"DXVK: v?(\d+)\.(\S+)", file.read())
+                check(f"only DXVK before 2.0 changes the window's size: {'x'.join(size[:2])}", version and int(version[1]) < 2, version and version[0])
+                check("Luma's log tells it", f"DXVK {version[1]}.{version[2]} gives a D3D9 game's window its old size back" in read_log(FOLDER))
+                size = set_window("the window with its size", mode)
+                check("it has the game's size", size and size[:2] == size[2:], size)
+            image = check_image(name, "HDR10")
+            if image is not None and mode != "w":
+                check(f"{name} has the display's size", image.shape[2] > 640, image.shape)
+        log = read_log(FOLDER)
+        check("the surface has HDR10", "the surface can't present HDR10" not in log)
+        check("no upgrade was refused", "keeps VkFormat" not in log, [line for line in log.splitlines() if "keeps VkFormat" in line])
+        # What a game's mod does last: the scene, which goes far above the paper white, mapped to the display's peak and encoded as the game's
+        final = [entry for entry in list_calls() if entry.get("hash")][-1]
+        with open(os.path.join(FOLDER, "Luma", "Shaders", f"Test_{final['hash']}.ps_5_0.hlsl"), "w") as file:
+            file.write(DISPLAY_MAP)
+        errors = expect("a reload", "reload_shaders").get("compilation_errors")
+        check("the display map compiles", not errors, errors)
+        call("wait_frames", frames=30)
+        expect("a peak of 600 nits", "set_setting", name="Luma.Display.PeakWhite", value=600)
+        call("wait_frames", frames=3)
+        image = texels("the mapped image", view="swapchain")
+        if image is not None:
+            dark, bright = (displayed("HDR10", image[0, 100, x, :3].astype(np.float64)) * 80 for x in (8, -8))
+            check("half the paper white stays", np.abs(dark / 101.5 - 1).max() < 0.02, dark)
+            shoulder = 600 / 203 - 0.18
+            position = shoulder / (8 - 0.18)  # CInfinityRolloff.hlsl
+            wanted = (0.18 + shoulder / (position + 2**-position)) * 203
+            check("8 times the paper white comes below the peak as the display map calculates it", np.abs(bright / wanted - 1).max() < 0.02, (bright, wanted))
+    check_dxvk_log(FOLDER)
+    os.remove(os.path.join(FOLDER, "Luma", "Shaders", f"Test_{final['hash']}.ps_5_0.hlsl"))
 
 
 def check_effects():
@@ -1000,6 +1613,7 @@ def check_depths_and_samplers(passes):
     check("its samplers", samplers == [(0, "MIN_LINEAR_MAG_LINEAR_MIP_POINT", "WRAP"), (1, "MIN_POINT_MAG_POINT_MIP_POINT", "CLAMP"), (2, "MIN_POINT_MAG_POINT_MIP_POINT", "MIRROR")], samplers)
 
 
+X86 = os.environ.get("LUMA_TEST_ARCH") == "x86"
 PROVIDER = "DLSS-G" if "dlssg" in MODE else "XeSS-FG" if "xessfg" in MODE else "FSR FG"
 PARTS = sys.argv[5:]  # The starts of the frame generation apps to do, all of them without any
 
@@ -1293,16 +1907,112 @@ def check_bridge():
             pass
 
 
+# What each provider refuses, of what DXVK uses
+WAITS = ("VK_KHR_present_wait", "VK_KHR_present_wait2", "VK_EXT_present_timing", "VK_EXT_swapchain_maintenance1", "VK_KHR_swapchain_maintenance1")
+BRIDGE_REFUSED = (*WAITS, "VK_KHR_shared_presentable_image", "VK_GOOGLE_display_timing")
+REFUSED = dict.fromkeys(("DLSS-G", "FSR FG"), BRIDGE_REFUSED) if X86 else {"DLSS-G": WAITS, "FSR FG": (*WAITS, "VK_KHR_present_id", "VK_KHR_present_id2", "VK_EXT_full_screen_exclusive", "VK_NV_low_latency2")}
+REFUSED["XeSS-FG"] = REFUSED["FSR FG"]
+
+
+def get_used_extensions(log):
+    """Of the app's devices. AMD's driver makes one to present, with the system's DXGI, which DXVK logs in the same file: Luma hides nothing from it"""
+    used, extensions, is_drivers = set(), None, False
+    for line in log.splitlines():
+        if "Adapter is not a DXVK adapter" in line:
+            is_drivers = True
+        elif line.startswith("info:  Enabled instance extensions:"):
+            extensions = None
+        elif line.startswith("info:  Creating device:"):
+            extensions = set() if is_drivers else used
+            is_drivers = False
+        elif extensions is not None and (extension := re.match(r"info:\s+(VK_\w+)$", line)):  # Not the features it lists after them, which end with a colon
+            extensions.add(extension[1])
+    check("DXVK's log has the app's device", "VK_KHR_swapchain" in used, used)
+    return used
+
+
 def check_presents(name):
     """Luma's waits for FSR's library end by themselves, with a warning"""
     waits = [line for line in read_log(FOLDER).splitlines() if "a submission waits for one that never came" in line or "images were never presented" in line]
     check(f"{name}: nothing waited for what never came", not waits, waits)
 
 
-CHECKS = dict.fromkeys(("classic", "modern", "upgraded", "upgradedmodern"), check_native) | {
+def check_dxvk_frame_generation():
+    """DxvkFrameGenerationTest.exe checks what each of its steps presents by itself. DXVK uses every extension it finds: those a provider refuses are
+    hidden, and only while frame generation is on"""
+    environment = get_dxvk_environment(GPU, FOLDER, VK_INSTANCE_LAYERS="VK_LAYER_LUMA_present")
+
+    def run(name, provider, mode, hidden, config=""):
+        environment["DXVK_CONFIG"] = config
+        set_output(FOLDER, "SDR", get_frame_generation(provider))
+        app_log.clear()
+        with running([os.path.join(FOLDER, "DxvkFrameGenerationTest.exe"), MODULE, mode], cwd=FOLDER, env=environment):
+            wait_ready(f"{name}: the app did all its steps", 120 if X86 else 60)
+            if mode not in ("off", "later", "laterdevice"):
+                check_frame_rate(time.time())
+        check_app()
+        used = get_used_extensions(check_dxvk_log(FOLDER))
+        check_presents(name)
+        print("  DXVK's log names: " + " ".join(sorted(extension for extension in REFUSED["FSR FG"] if extension in used)))
+        check(f"{name}: DXVK uses none of what the providers refuse", not used & set(hidden), used & set(hidden))
+        return used
+
+    # Only Streamline can't have a second device: the helper is as FSR's
+    run(PROVIDER, PROVIDER, "xess" if PROVIDER == "XeSS-FG" else "fsr" if PROVIDER == "FSR FG" or X86 else "dlssg", REFUSED[PROVIDER])
+    check_logged(PROVIDER, f"FG: {PROVIDER} started")
+    if X86:
+        check_logged(PROVIDER, "FG bridge: the helper is ready")
+        check_logged(PROVIDER, "isn't told that the engine is DXVK" if GPU == "nvidia" else "FG bridge: the helper is ready")
+        run("later", "Off", "laterdevice", ())
+    elif GPU == "nvidia" and PROVIDER == "DLSS-G":
+        check_logged(PROVIDER, "DXVK shows the game the NVIDIA GPU as such")
+        # FSR's and XeSS's libraries aren't in the folder, so theirs stay (SwapchainTest has the rest)
+        run("Auto", "Auto", "dlssg", REFUSED["DLSS-G"], "dxgi.hideNvidiaGpu = False")  # Else Streamline finds no NVIDIA GPU in DXVK's dxgi.dll
+        check_logged("Auto", "FG: DLSS-G started")
+        check("Auto: DXVK's option is left alone", "DXVK shows the game" not in read_log(FOLDER))
+        run("hidden", "DLSS-G", "off", (), "dxgi.hideNvidiaGpu = True")  # The user's own word
+        check_logged("hidden", "DXVK hides the NVIDIA GPU from Streamline (dxgi.hideNvidiaGpu)")
+        run("later, from Auto", "Auto", "later", REFUSED["DLSS-G"])  # Its last device is made with DLSS-G picked
+        check_logged("later, from Auto", "DLSS-G isn't available, it was picked after the game's start: restart the game")
+        run("later, from Off", "Off", "laterdevice", (), "dxgi.hideNvidiaGpu = False")  # The driver doesn't know of DXVK, so its next device can have DLSS-G
+    used = run("off", "Off", "off", ())
+    check("off: NVIDIA's driver isn't told that it's DXVK, for HDR", "isn't told that the engine is DXVK" in read_log(FOLDER))  # On a PC with its GPU, whichever draws
+    waits = {"VK_KHR_present_wait", "VK_KHR_present_wait2"}
+    offered = {extension for extension in waits if any(line.strip() == f"the driver has {extension}" for line in app_log)}
+    check("off: DXVK waits for its presents where the driver lets it", bool(used & waits) == bool(offered), f"the driver has {offered}, DXVK uses {used & waits}")
+
+
+def check_dxvk_vsync():
+    """Only the steps in which DXVK makes its swapchains again, for VSync and new sizes, under the validation layer: the app ends before a call that uses what is gone or in use"""
+    generates = not MODE.startswith("dxvkoff")
+    set_output(FOLDER, "SDR", get_frame_generation("FSR FG" if generates else "Off"))
+    environment = get_dxvk_environment(GPU, FOLDER, VK_INSTANCE_LAYERS="VK_LAYER_LUMA_present", DXVK_DEBUG="validation", VK_KHRONOS_VALIDATION_VALIDATE_SYNC="1",
+                                       VK_KHRONOS_VALIDATION_THREAD_SAFETY="1", VK_KHRONOS_VALIDATION_DUPLICATE_MESSAGE_LIMIT="1000")
+    with running([os.path.join(FOLDER, "DxvkFrameGenerationTest.exe"), MODULE, re.match(r"dxvk((off)?vsync\d+)", MODE)[1]], cwd=FOLDER, env=environment):
+        wait_ready("the app did all its steps", 60)
+    check_app()
+    check_presents(MODE)
+    if text := {"fsr": "SR: Vulkan FSR 3 makes 640x360", "taa": "SR: Vulkan FSR 3 not available"}.get(re.sub(r"dxvk(off)?vsync\d+", "", MODE)):
+        check("the upscaler isn't DLSS", text in read_log(FOLDER), [line for line in read_log(FOLDER).splitlines() if "SR:" in line])
+    devices = re.findall(r"(?m)Vulkan: (?:instance|device) 0x.* (?:created|released) .*$", read_log(FOLDER))
+    check("Luma follows the app's two devices, not what is made in vkCreateSwapchainKHR", [sum(re.search(text, line) is not None for line in devices) for text in ("instance .* created", "device .* created", "device .* released")] == [2, 2, 2], devices)
+    check_dxvk_log(FOLDER)
+    # DXVK's messenger is the instance's, so what the device's end tells is in it too. FSR leaks a semaphore per image of each of its swapchains. The limit above is that of their names too.
+    with open(os.path.join(FOLDER, "DxvkFrameGenerationTest_dxgi.log"), encoding="utf-8", errors="replace") as file:
+        messages = re.findall(r"(?m)^err:\s+(\S+) \(0x[0-9a-f]+\)\n(.*(?:\n(?!err:\s+\S+ \(0x)err:.*)*)", file.read())
+    check("the validation layer ran", messages or not generates, "not even FSR's own errors are in DXVK's log")
+    leaked = "VUID-vkDestroyDevice-device-05137"
+    others = [(name, text) for name, text in messages if not (name == "VUID-vkCmdDispatch-OpImageWrite-08795" and 'variable "rw_output"' in text)
+              and not (name == leaked and int(re.search(r"has (\d+) leaked", text)[1]) == text.count("[AMD FSR FrameRenderedSemaphore "))]
+    print(f"  {len(messages)} validation errors, {len(messages) - len(others)} of them FSR's known ones")
+    check("no other validation errors", not others, others[:3])
+
+
+CHECKS = {"d3d9": check_d3d9, "d3d9amd": check_d3d9, "d3d9old": check_d3d9, "d3d9publishing": check_d3d9_publishing} | dict.fromkeys(("classic", "modern", "upgraded", "upgradedmodern"), check_native) | {
     "publishing": check_publishing, "effects": check_effects, "uploads": check_uploads, "variants": check_variants, "replaced": check_replaced, "replacedpublishing": check_replaced, "readback": check_readback, "readbackpublishing": check_readback, "tracking": check_tracking, "trackingdred": check_tracking_dred, "drawcost": check_draw_cost, "lostdevice": check_lost_device, "ways": check_ways, "motion": check_motion, "passes": check_passes, "passescopied": check_passes, "passesplain": check_passes_plain, "latency": check_latency, "latencygame": check_latency, "latencyids": check_latency, "display": check_display, "displaypublishing": check_display_publishing, "surface": check_surface, "reshade": check_reshade, "reshadelayer": check_reshade, "reshadereal": check_reshade,
-    "dlssg": check_dlssg, "dlssgidle": check_dlssg_idle, "fsrfg": check_fsrfg, "fsrfgidle": check_fsrfg_idle, "xessfg": check_xessfg, "xessfgidle": check_xessfg_idle, "fgmeasure": check_fg_measure, "split": check_split, "recipes": check_recipes, "recipesobjects": check_recipes, "recipespublishing": check_recipes_publishing,
-    "bridgedlssg": check_bridge, "bridgefsrfg": check_bridge}
-CHECKS[MODE]()
+    "dlssg": check_dlssg, "dlssgidle": check_dlssg_idle, "fsrfg": check_fsrfg, "fsrfgidle": check_fsrfg_idle, "xessfg": check_xessfg, "xessfgidle": check_xessfg_idle, "fgmeasure": check_fg_measure, "dxvkxessfg": check_dxvk_frame_generation, "split": check_split, "recipes": check_recipes, "recipesobjects": check_recipes, "recipespublishing": check_recipes_publishing,
+    "bridgedlssg": check_bridge, "bridgefsrfg": check_bridge,
+    "dxvkdlssg": check_dxvk_frame_generation, "dxvkfsrfg": check_dxvk_frame_generation, "dxvkoffvsync30": check_dxvk_vsync, "dxvkvsync30": check_dxvk_vsync, "dxvkvsync30fsr": check_dxvk_vsync, "dxvkvsync30taa": check_dxvk_vsync, "dxvkvsync5": check_dxvk_vsync}
+CHECKS.get(MODE, check_dxvk)()
 check_splits()
 finish()

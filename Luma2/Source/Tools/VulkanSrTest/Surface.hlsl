@@ -1,4 +1,4 @@
-// The scene of Scene.hlsl, whose motion is known for every pixel, in linear light up to 12
+// The scene of Scene.hlsl and Scene9.hlsl, whose motion is known for every pixel, in linear light up to 12
 
 static const float2 BACKGROUND_VELOCITY = float2(0.0021, 0.0012), BOX_VELOCITY = float2(-0.0026, 0.0009); // Of the image's size, per frame
 

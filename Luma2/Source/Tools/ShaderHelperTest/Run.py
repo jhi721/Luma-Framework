@@ -23,7 +23,7 @@ if not os.path.exists(os.path.join(DXC, "dxcompiler.dll")):
 OPTIONS = ("/O2", "/bigobj", "/utf-8", "/Zc:preprocessor", "/D_CRT_SECURE_NO_WARNINGS", "/DDEVELOPMENT=1", "/DTEST=0", '/DLUMA_GLOBAL_SHADERS="' + SHADERS.replace("\\", "/") + '"', "/FIPch.hpp",
            "/I", CORE, "/I", SHARED, "/I", SHADERS, "/external:anglebrackets", "/external:W0", "/I", os.path.join(LUMA2, "External", "glaze", "include"), "/I", os.path.join(LUMA2, "External", "Vulkan"),
            "/I", os.path.join(EXTERNAL, "WDK", "includes"))
-CORE_SOURCES = [os.path.join("Shaders", name) for name in ("ShaderCache", "ShaderCompiler", "ShaderContainer", "ShaderFiles", "ShaderSpirv")] + [os.path.join("Utils", name) for name in ("Files", "Hash", "Strings")]
+CORE_SOURCES = [os.path.join("Shaders", name) for name in ("ShaderCache", "ShaderCompiler", "ShaderContainer", "ShaderDxvkKey", "ShaderFiles", "ShaderSpirv")] + [os.path.join("Utils", name) for name in ("Files", "Hash", "Strings")]
 SOURCES = (os.path.join(SOURCE, "ShaderHelperTest.cpp"), *(os.path.join(CORE, name + ".cpp") for name in CORE_SOURCES))
 LIBRARIES = ("dxguid.lib", "version.lib")
 # In one folder: they share Luma's
@@ -37,6 +37,6 @@ shutil.copy2(HELPER, OUT)
 copy_changes(DXC, os.path.join(OUT, "Luma", "Bin", "DXC-SPIRV"))
 with ThreadPoolExecutor(len(PROGRAMS)) as pool:
     list(pool.map(lambda platform: build_programs(PROGRAMS[platform], {platform: OUT}, {platform: (platform, ())}), PROGRAMS))
-for program in ("ShaderHelperTest64.exe", "ShaderHelperTest.exe"):
-    if code := subprocess.run([os.path.join(OUT, program)], cwd=OUT, stdin=subprocess.DEVNULL).returncode:
+for program, *arguments in (("ShaderHelperTest64.exe",), ("ShaderHelperTest.exe", *map(os.path.abspath, sys.argv[1:]))):
+    if code := subprocess.run([os.path.join(OUT, program), *arguments], cwd=OUT, stdin=subprocess.DEVNULL).returncode:
         sys.exit(code)

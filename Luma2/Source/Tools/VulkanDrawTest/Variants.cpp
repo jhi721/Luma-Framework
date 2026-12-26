@@ -16,6 +16,7 @@
 #include "Resources/Vulkan/VulkanHeapTail.hpp"
 #include "Resources/Vulkan/VulkanResources.hpp"
 #include "Shaders/ShaderDatabase.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "Shaders/ShaderInvariants.hpp"
 #include "Shaders/ShaderSpirv.hpp"
 #include "Shaders/ShaderVariants.hpp"
@@ -206,6 +207,20 @@ extern "C" __declspec(dllexport) bool LumaVariantsReflect(const char* name, bool
       *targets = module->render_targets;
    }
    return module.has_value();
+}
+
+// Why the module can't replace a shader of DXVK's that has t0, t1 and D3D9's c3 and c4, those `distance` bytes apart. Without a distance they have no names.
+extern "C" __declspec(dllexport) void LumaVariantsDxvk(const char* name, uint32_t distance, char* error, size_t size)
+{
+   using Shaders::DxvkBindings::Layout;
+   const Layout::Place place = {.binding = 2};
+   Layout layout = {.resources = {{.slot = 0, .binding = 0}, {.slot = 1, .binding = 1}}};
+   if (distance)
+      layout.constants = {{.first = 3, .count = 1, .place = place}, {.first = 4, .count = 1, .place = place, .offset = distance}};
+   else
+      layout.unnamed_constants = {.count = 2, .place = place};
+   const auto moved = Shaders::DxvkBindings::Apply(Shaders::Spirv::GetWords(ReadCode(name)), layout);
+   strncpy_s(error, size, moved ? "" : moved.error().c_str(), _TRUNCATE);
 }
 
 #if DEVELOPMENT

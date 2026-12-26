@@ -429,7 +429,7 @@ int main()
    const PFN_vkGetInstanceProcAddr find = [](VkInstance, const char* name) -> PFN_vkVoidFunction {
       return std::string_view(name) == "vkGetPhysicalDeviceProperties" ? reinterpret_cast<PFN_vkVoidFunction>(&GetProperties) : nullptr;
    };
-   Hooks::Vulkan::RegisterInstance(instance, find, VK_API_VERSION_1_3);
+   Hooks::Vulkan::RegisterInstance(instance, find, VK_API_VERSION_1_3, nullptr);
    const Hooks::Vulkan::DeviceCreation creation = {.queue_families = {0}, .storage_read_without_format = true, .storage_write_without_format = true, .shader_int16 = true};
    Hooks::Vulkan::RegisterDevice(device, VK_NULL_HANDLE, instance, find, [](VkDevice, const char*) -> PFN_vkVoidFunction { return nullptr; }, 0, creation);
    const std::shared_ptr<Hooks::Vulkan::DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(device);
@@ -450,7 +450,7 @@ int main()
       void* old_device_object = &old_device_object;
       const VkInstance old_instance = reinterpret_cast<VkInstance>(&old_instance_objects);
       const VkDevice old_device = reinterpret_cast<VkDevice>(&old_device_object);
-      Hooks::Vulkan::RegisterInstance(old_instance, find, version);
+      Hooks::Vulkan::RegisterInstance(old_instance, find, version, nullptr);
       Hooks::Vulkan::RegisterDevice(old_device, VK_NULL_HANDLE, old_instance, find, [](VkDevice, const char*) -> PFN_vkVoidFunction { return nullptr; }, 0, creation);
       FfxFsr::State state;
       const bool starts = FfxFsr::Init(state, old_device, false);

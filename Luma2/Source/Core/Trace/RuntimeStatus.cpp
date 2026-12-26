@@ -39,6 +39,7 @@
 #include "Shaders/D3D12/D3D12PipelineLibrary.hpp"
 #include "Shaders/D3D12/D3D12RootSignatures.hpp"
 #include "Shaders/D3D12/D3D12Variants.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "Shaders/ShaderInvariants.hpp"
 #include "Hooks/HookManager.hpp"
 #include "Hooks/User32/User32DisplayHooks.hpp"
@@ -498,6 +499,8 @@ Status GetStatus(bool overlay_open)
          vulkan.luma_textures.push_back({std::string(texture.name), std::string(Utils::Format::GetName(Utils::Format::Vulkan::ToDXGI(texture.image.format))),
             {extent.width, extent.height, extent.depth}, texture.image.range.levelCount, texture.bytes >> 10, texture.tagged, texture.reference, texture.loaded});
       }
+      if (const std::shared_ptr<const Hooks::Vulkan::InstanceDispatch> instance = Hooks::Vulkan::FindInstance(device->physical_device); instance && instance->is_dxvk)
+         vulkan.dxvk_sets = Hooks::Vulkan::BindsDxvkThroughSets();
       if (device->objects->uploads)
       {
          using Uploads = Tracking::Vulkan::Uploads;
@@ -522,6 +525,8 @@ Status GetStatus(bool overlay_open)
    }
    if (status.vulkan)
    {
+      if (Shaders::DxvkBindings::ConstantErrors errors = Shaders::DxvkBindings::GetConstantErrors(); !errors.last.empty())
+         status.vulkan->dxvk_constant_errors = {errors.shaders, errors.failed_reads, std::move(errors.last)};
 #if DEVELOPMENT
       const Stats::Vulkan::MemoryStats memory = Stats::Vulkan::GetMemoryStats();
       GameMemoryInfo& game_memory = status.vulkan->game_memory.emplace();

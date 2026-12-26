@@ -157,3 +157,10 @@ using PresentLayerLoseFrames = void (*)();
 using PresentLayerHideCompute = void (*)();
 // From then on the compute pipelines made with the module are one with one handle, which goes with the last one's destruction
 using PresentLayerSharePipelines = void (*)(VkShaderModule module);
+// Whether the driver has it for the last device's GPU, whatever Luma hides
+using PresentLayerHasExtension = bool (*)(const char* name);
+// `work` is called once, in the next vkCreateSwapchainKHR, as if the driver did it
+using PresentLayerSetDriversWork = void (*)(void (*work)());
+// The errors of the validation layer, when the app's own instance has it and VK_EXT_debug_utils, go to `callback` too. None: no longer, before the
+// instance goes. False when there is no messenger to be had.
+using PresentLayerSetMessenger = bool (*)(PFN_vkDebugUtilsMessengerCallbackEXT callback);

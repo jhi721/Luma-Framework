@@ -15,6 +15,7 @@
 #include "Shaders/ShaderCompiler.hpp"
 #include "Shaders/ShaderDatabase.hpp"
 #include "Shaders/ShaderDecompiler.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "Shaders/ShaderVariants.hpp"
 #include "Shaders/Vulkan/VulkanPurple.hpp"
 #include "Shaders/ShaderStore.hpp"
@@ -40,6 +41,7 @@ struct Shader
 {
    std::string hash;
    std::optional<std::string> name;
+   std::optional<std::string> dxvk_key; // What a replacement file is named by, if DXVK translated it
    std::string stage;
    std::optional<bool> live; // False for a shader without objects now (include_unloaded)
    uint32_t pipelines = 0; // The game's objects with this bytecode (a D3D11 pipeline is one shader)
@@ -73,6 +75,7 @@ struct ReplacementFile
    bool is_luma_native = false;
    bool compilation_failed = false;
    std::string compilation_errors;
+   std::optional<std::string> binding_error; // Named by DXVK's key: why it can't run in place of this SPIR-V
    std::optional<std::string> disasm;
 };
 
@@ -101,6 +104,9 @@ struct ShaderState
    std::string hash;
    std::optional<std::string> name;
    std::optional<std::string> stage; // Unset if the game never created it
+   std::optional<std::string> dxvk_key; // Unset if DXVK didn't translate it
+   std::optional<std::string> dxvk_constants; // D3D9's float constants that a replacement and the module can read
+   std::optional<std::string> dxvk_constants_error; // Why it has some that they can't
    uint32_t pipelines = 0;
    std::string replaced;
    // Its variants that compiled, highest priority first, and the trace's choice ("auto" when none: the highest-priority one runs)
@@ -117,6 +123,7 @@ struct DumpShader
 {
    bool ok = true;
    std::string file;
+   std::optional<std::string> dxvk_key;
    // With `decompile`
    std::optional<std::string> decompiled;
    std::optional<std::string> decompiler;
@@ -193,6 +200,8 @@ std::string ShaderList(const Request& request)
       Replies::Shader& entry = reply.shaders.emplace_back();
       entry.hash = FormatHash(shader->hash);
       entry.name = GetName(*shader);
+      if (!shader->dxvk_key.empty())
+         entry.dxvk_key = shader->dxvk_key;
       entry.stage = GetStageName(shader->stage);
       if (!live)
          entry.live = false;
@@ -296,6 +305,15 @@ std::string ShaderState(const Request& request)
             reply.action_error = std::move(error);
          reply.name = GetName(*shader);
          reply.stage = std::string(GetStageName(shader->stage));
+         if (!shader->dxvk_key.empty())
+            reply.dxvk_key = shader->dxvk_key;
+         if (const Shaders::DxvkBindings::Shader* dxvk = Shaders::DxvkBindings::Find(*hash))
+         {
+            if (std::string constants = Shaders::DxvkBindings::DescribeConstants(dxvk->layout); !constants.empty())
+               reply.dxvk_constants = std::move(constants);
+            if (!dxvk->layout.constants_error.empty())
+               reply.dxvk_constants_error = dxvk->layout.constants_error;
+         }
          reply.pipelines = shader->objects;
          reply.forced = Shaders::Variants::GetName(shader->forced_variant.load());
       }
@@ -309,12 +327,16 @@ std::string ShaderState(const Request& request)
       if (!variants.empty())
       {
          const Shaders::Variants::Variant* replacement = &variants.front();
+         const auto bound = Shaders::Variants::GetBound(*store, *hash, *replacement);
          Replies::ReplacementFile& file = reply.custom_shader.emplace();
          file.file = replacement->file;
          file.compilation_failed = replacement->failed;
          file.compilation_errors = replacement->messages;
-         if (GetBool(request, "disasm") && replacement->compiled)
-            file.disasm = Shaders::Compiler::Disassemble(replacement->compiled->bytecode).value_or("disassembly failed");
+         if (!bound)
+            file.binding_error = bound.error();
+         const std::shared_ptr<const Shaders::CompiledShader>& compiled = bound && *bound ? *bound : replacement->compiled;
+         if (GetBool(request, "disasm") && compiled)
+            file.disasm = Shaders::Compiler::Disassemble(compiled->bytecode).value_or("disassembly failed");
       }
       return Utils::Json::Write(reply);
    }
@@ -347,6 +369,8 @@ std::string DumpShader(const Request& request)
       return Error(std::format("couldn't write {} to {}", FormatHash(*hash), Utils::Strings::ToUtf8(System::Paths::GetShaderDump())));
    Replies::DumpShader reply;
    reply.file = Utils::Strings::ToUtf8(file);
+   if (!shader->dxvk_key.empty())
+      reply.dxvk_key = shader->dxvk_key;
    if (GetBool(request, "decompile"))
    {
       Shaders::Decompiler::Result result = Shaders::Decompiler::Decompile(*hash, "original", shader->bytecode);

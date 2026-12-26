@@ -454,7 +454,7 @@ void PostPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, const VkPresentI
    if (result < VK_SUCCESS || std::ranges::none_of(swapchains, [&](VkSwapchainKHR swapchain) { return Display::Swapchain::Vulkan::Find(dispatch.device, swapchain).has_value(); }))
       return;
    // After FG's status: how many frames this present put on screen
-   if (Effects::FG::Vulkan::EndsFrame(dispatch, swapchains))
+   if (Effects::FG::Vulkan::EndsFrame(dispatch, swapchains) && !Effects::LowLatency::Vulkan::HasD3DPresents())
       Trace::Performance::RecordPresent(Effects::FG::GetRuntimeInfo().presented_frames);
    const auto callback = Game::Registry::GetEvents().on_post_present;
    if (DeviceData* const data = callback ? Devices::Find(dispatch.device) : nullptr)

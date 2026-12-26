@@ -43,7 +43,7 @@ VkResult VKAPI_CALL AllocateLayerCommandBuffers(VkDevice device, const VkCommand
 }
 } // namespace
 
-void RegisterInstance(VkInstance instance, PFN_vkGetInstanceProcAddr next_gipa, uint32_t api_version)
+void RegisterInstance(VkInstance instance, PFN_vkGetInstanceProcAddr next_gipa, uint32_t api_version, const VkApplicationInfo* application)
 {
    if (!instance || !next_gipa)
       return;
@@ -51,6 +51,8 @@ void RegisterInstance(VkInstance instance, PFN_vkGetInstanceProcAddr next_gipa, 
    const auto load = [&]<typename Fn>(Fn& function, const char* name) { function = reinterpret_cast<Fn>(next_gipa(instance, name)); };
    dispatch->instance = instance;
    dispatch->api_version = api_version;
+   dispatch->is_dxvk = application && application->pEngineName && std::string_view(application->pEngineName) == "DXVK";
+   dispatch->engine_version = application ? application->engineVersion : 0;
    dispatch->get_instance_proc_addr = next_gipa;
    load(dispatch->destroy_instance, "vkDestroyInstance");
    load(dispatch->create_win32_surface, "vkCreateWin32SurfaceKHR");
@@ -266,6 +268,12 @@ HWND FindSurfaceWindow(VkSurfaceKHR surface)
    std::shared_lock lock(surface_mutex);
    const auto it = std::ranges::find(surfaces, surface, &std::pair<VkSurfaceKHR, HWND>::first);
    return it != surfaces.end() ? it->second : nullptr;
+}
+
+HWND GetLastSurfaceWindow()
+{
+   std::shared_lock lock(surface_mutex);
+   return surfaces.empty() ? nullptr : surfaces.back().second;
 }
 
 uint32_t GetDeviceCount()

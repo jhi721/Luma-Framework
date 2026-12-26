@@ -12,8 +12,11 @@
 #include "Log/Log.hpp"
 #include "Settings/Settings.hpp"
 #include "Shaders/ShaderDatabase.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
+#include "Shaders/ShaderInvariants.hpp"
 #include "Shaders/ShaderSignatures.hpp"
 #include "Shaders/ShaderStore.hpp"
+#include "Shaders/ShaderSpirv.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "Shaders/Vulkan/VulkanPurple.hpp"
 
@@ -191,23 +194,71 @@ const std::vector<Variant>& GetList(const Store& store, uint32_t hash)
 
 std::vector<Variant> GetVariants(const Store& store, uint32_t hash)
 {
+   const uint32_t key_hash = DxvkBindings::GetKeyHash(hash);
    std::shared_lock lock(store.variants.mutex);
-   return GetList(store, hash);
+   std::vector<Variant> list = GetList(store, hash);
+   if (key_hash != 0)
+   {
+      list.append_range(GetList(store, key_hash));
+      std::ranges::stable_sort(list, std::ranges::greater(), &Variant::priority);
+   }
+   return list;
+}
+
+std::expected<std::shared_ptr<const CompiledShader>, std::string> GetBound(Store& store, uint32_t hash, const Variant& variant)
+{
+   if (variant.hash == hash || !variant.compiled)
+      return variant.compiled;
+   const DxvkBindings::Shader* original = DxvkBindings::Find(hash);
+   if (!original)
+      return nullptr;
+   State& state = store.variants;
+   std::scoped_lock lock(state.adapted_mutex);
+   Adapted& adapted = state.adapted[hash];
+   if (adapted.variant != variant.compiled)
+   {
+      adapted = {.variant = variant.compiled};
+      if (const auto code = DxvkBindings::Apply(Spirv::GetWords(variant.compiled->bytecode), original->layout))
+      {
+         const std::span bytes(reinterpret_cast<const uint8_t*>(code->data()), code->size() * sizeof(uint32_t));
+         CompiledShader compiled = *variant.compiled;
+         compiled.bytecode.assign(bytes.begin(), bytes.end());
+#if DEVELOPMENT || TEST
+         adapted.error = Invariants::CheckVariant(store.api, hash, variant.file, compiled);
+#endif
+         if (adapted.error.empty())
+            adapted.compiled = std::make_shared<const CompiledShader>(std::move(compiled));
+      }
+      else
+      {
+         adapted.error = code.error();
+         Log::Error("Shaders: 0x{:08X} ({}) can't run in place of DXVK's {}, the game's shader runs: {}", hash, variant.file, original->key, adapted.error);
+      }
+   }
+   if (!adapted.compiled)
+      return std::unexpected(adapted.error);
+   return adapted.compiled;
 }
 
 std::shared_ptr<const CompiledShader> GetCompiledShader(const Store& store, uint32_t hash, Source source)
 {
+   const uint32_t key_hash = DxvkBindings::GetKeyHash(hash);
    std::shared_lock lock(store.variants.mutex);
-   const std::vector<Variant>& list = GetList(store, hash);
-   const auto variant = std::ranges::find(list, source, &Variant::source);
-   return variant != list.end() ? variant->compiled : nullptr;
+   for (const uint32_t id : {hash, key_hash})
+   {
+      const std::vector<Variant>& list = GetList(store, id);
+      if (const auto variant = std::ranges::find(list, source, &Variant::source); variant != list.end())
+         return variant->compiled;
+   }
+   return nullptr;
 }
 
 bool HasVariant(const Store& store, uint32_t hash)
 {
+   const uint32_t key_hash = DxvkBindings::GetKeyHash(hash);
    std::shared_lock lock(store.variants.mutex);
    const auto is_compiled = [](const Variant& variant) { return variant.compiled != nullptr; };
-   return std::ranges::any_of(GetList(store, hash), is_compiled);
+   return std::ranges::any_of(GetList(store, hash), is_compiled) || (key_hash != 0 && std::ranges::any_of(GetList(store, key_hash), is_compiled));
 }
 
 bool HasActiveGameVariants()

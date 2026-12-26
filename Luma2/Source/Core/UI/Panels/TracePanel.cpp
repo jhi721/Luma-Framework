@@ -610,6 +610,14 @@ void DrawShader(const Trace::Capture::Shader& shader)
    Shaders::Database::Shader* live = Shaders::Database::Find(shader.hash);
    if (live)
    {
+      if (!live->dxvk_key.empty())
+      {
+         Widgets::RowLabel("DXVK key");
+         if (Widgets::Button("Copy key", Widgets::ButtonKind::Secondary, "DXVK's name for the game's shader, which a replacement file has in its name in place of the hash"))
+            ImGui::SetClipboardText(live->dxvk_key.c_str());
+         ImGui::SameLine();
+         Widgets::TextDim(live->dxvk_key);
+      }
       Widgets::RowLabel("Custom name");
       std::string custom_name = display_name;
       if (Widgets::TextInput("ShaderCustomName", custom_name))

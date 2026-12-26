@@ -2,7 +2,7 @@
 // ones as well. It can also refuse a render pass, a framebuffer, a command pool, memory or a submit, hide the compute of queue families, give
 // pipelines created alike one handle, and follow what fences and semaphores wait for: what would never end isn't passed on. It has surfaces with HDR
 // and without it, exclusive fullscreen and lost devices of its own, for which nothing changes on the PC. With LUMA_LAYER_AMD_DRIVER the GPU's driver has the
-// ID of AMD's. Its counts, and what it refuses, are of all the app's devices.
+// ID of AMD's, by which DXVK makes other shaders, and with LUMA_LAYER_NO_MULTI_DRAW it has no VK_EXT_multi_draw, as AMD's. Its counts, and what it refuses, are of all the app's devices.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -54,6 +54,7 @@ std::atomic<bool> hides_compute = false;
 std::atomic<bool> refuses_surfaces = false;
 std::atomic<SurfaceFormats> surface_formats = SurfaceFormats::Real;
 std::atomic<uint32_t> exclusives = 0;
+std::atomic<void (*)()> drivers_work = nullptr;
 std::atomic<bool> makes_suboptimal = false;
 std::atomic<bool> loses_at_present = false, loses_at_wait = false, loses_at_submit = false, loses_frames = false;
 std::atomic<DWORD> queue_user = 0; // SetQueueUser's thread
@@ -217,6 +218,8 @@ VkResult VKAPI_CALL CreateSwapchain(VkDevice device, const VkSwapchainCreateInfo
    VkResult result = VK_SUCCESS;
    {
       const DriversCall call;
+      if (void (*const work)() = drivers_work.exchange(nullptr))
+         work();
       result = NEXT(device, vkCreateSwapchainKHR)(device, &used, allocator, created);
    }
    if (exclusive)
@@ -778,9 +781,29 @@ VkResult VKAPI_CALL QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInf
    return result;
 }
 
+// LUMA_TEST_SLOW_PIPELINES: how many milliseconds more each of DXVK's optimized pipelines takes than the last one, as on a busy PC. Its workers make
+// them, and the libraries.
 VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator,
    VkPipeline* pipelines)
 {
+   static const DWORD milliseconds = [] {
+      char text[16] = "";
+      GetEnvironmentVariableA("LUMA_TEST_SLOW_PIPELINES", text, sizeof(text));
+      return DWORD(atoi(text));
+   }();
+   static thread_local const bool is_dxvk_worker = [] {
+      PWSTR name = nullptr;
+      const bool found = SUCCEEDED(GetThreadDescription(GetCurrentThread(), &name)) && std::wstring_view(name).starts_with(L"dxvk-shader");
+      LocalFree(name);
+      return found;
+   }();
+   const bool is_linked = FindStructure<VkPipelineLibraryCreateInfoKHR>(infos->pNext, VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) != nullptr;
+   const bool is_library = FindStructure<VkGraphicsPipelineLibraryCreateInfoEXT>(infos->pNext, VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) != nullptr;
+   if (milliseconds != 0 && is_dxvk_worker && !is_linked && !is_library)
+   {
+      static std::atomic<DWORD> made = 0;
+      Sleep(milliseconds * ++made);
+   }
    const VkResult result = NEXT(device, vkCreateGraphicsPipelines)(device, cache, count, infos, allocator, pipelines);
    std::scoped_lock lock(layouts_mutex);
    for (uint32_t i = 0; result == VK_SUCCESS && i < count; i++)
@@ -925,14 +948,25 @@ T* FindInChain(void* chain, VkStructureType type)
    return nullptr;
 }
 
-// By the ID Core binds the game's sets again for its replaced shaders (VulkanCommands.hpp's BindSets), follows the game for that in Publishing too, and handles
+// This is for the shaders that DXVK 3.2.1 makes with AMD's ID: it pushes the addresses of constant buffers (LowerInBoundsCbvToBda). By the ID it also:
+// - uses a descriptor buffer and no descriptor heaps by default
+// - copies depth stencil targets and makes mips by draws, not by dispatches
+// - leaves out its workarounds for NVIDIA's driver: resolves in render passes, integers to floats before 580, present_id2 before 595
+// Core binds the game's sets again for its replaced shaders by it (VulkanCommands.hpp's BindSets), follows the game for that in Publishing too, and handles
 // shader objects as on AMD's driver (VulkanShaderObjects.cpp).
+// The compiler, the memory and the vendor's ID, by which DXVK has D3D9's quirks, stay NVIDIA's.
 void SetDriver(VkPhysicalDeviceProperties2* properties)
 {
    if (auto* driver = FindInChain<VkPhysicalDeviceDriverProperties>(properties, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES))
       driver->driverID = VK_DRIVER_ID_AMD_PROPRIETARY;
    if (auto* all = FindInChain<VkPhysicalDeviceVulkan12Properties>(properties, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES))
       all->driverID = VK_DRIVER_ID_AMD_PROPRIETARY;
+}
+
+void HideMultiDraw(VkPhysicalDeviceFeatures2* features)
+{
+   if (auto* multi_draw = FindInChain<VkPhysicalDeviceMultiDrawFeaturesEXT>(features, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT))
+      multi_draw->multiDraw = VK_FALSE;
 }
 
 void VKAPI_CALL GetProperties2(VkPhysicalDevice physical_device, VkPhysicalDeviceProperties2* properties)
@@ -946,11 +980,23 @@ void VKAPI_CALL GetProperties2KHR(VkPhysicalDevice physical_device, VkPhysicalDe
    NEXT(physical_device, vkGetPhysicalDeviceProperties2KHR)(physical_device, properties);
    SetDriver(properties);
 }
+
+void VKAPI_CALL GetFeatures2(VkPhysicalDevice physical_device, VkPhysicalDeviceFeatures2* features)
+{
+   NEXT(physical_device, vkGetPhysicalDeviceFeatures2)(physical_device, features);
+   HideMultiDraw(features);
+}
+
+void VKAPI_CALL GetFeatures2KHR(VkPhysicalDevice physical_device, VkPhysicalDeviceFeatures2* features)
+{
+   NEXT(physical_device, vkGetPhysicalDeviceFeatures2KHR)(physical_device, features);
+   HideMultiDraw(features);
+}
 } // namespace
 
 PFN_vkVoidFunction FindOwn(const char* name)
 {
-   static const bool amd_driver = HasOption("LUMA_LAYER_AMD_DRIVER");
+   static const bool amd_driver = HasOption("LUMA_LAYER_AMD_DRIVER"), no_multi_draw = HasOption("LUMA_LAYER_NO_MULTI_DRAW");
 #define OWN(vulkan, function)      \
    if (strcmp(name, #vulkan) == 0) \
       return reinterpret_cast<PFN_vkVoidFunction>(&function);
@@ -1010,6 +1056,11 @@ PFN_vkVoidFunction FindOwn(const char* name)
    {
       OWN(vkGetPhysicalDeviceProperties2, GetProperties2)
       OWN(vkGetPhysicalDeviceProperties2KHR, GetProperties2KHR)
+   }
+   if (no_multi_draw)
+   {
+      OWN(vkGetPhysicalDeviceFeatures2, GetFeatures2)
+      OWN(vkGetPhysicalDeviceFeatures2KHR, GetFeatures2KHR)
    }
 #undef OWN
    return nullptr;
@@ -1221,6 +1272,38 @@ EXPORT void SharePipelines(VkShaderModule module)
 {
    std::scoped_lock lock(mutex);
    shared_module = module;
+}
+
+EXPORT bool HasExtension(const char* name)
+{
+   const VkPhysicalDevice physical_device = GetLastDevice().physical_device;
+   const auto enumerate = NEXT(physical_device, vkEnumerateDeviceExtensionProperties);
+   uint32_t count = 0;
+   enumerate(physical_device, nullptr, &count, nullptr);
+   std::vector<VkExtensionProperties> found(count);
+   enumerate(physical_device, nullptr, &count, found.data());
+   return std::ranges::any_of(found, [&](const VkExtensionProperties& extension) { return strcmp(extension.extensionName, name) == 0; });
+}
+
+EXPORT void SetDriversWork(void (*work)())
+{
+   drivers_work = work;
+}
+
+EXPORT bool SetMessenger(PFN_vkDebugUtilsMessengerCallbackEXT callback)
+{
+   static VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
+   static VkInstance instance = VK_NULL_HANDLE; // The messenger's: the app can have another one by the time it's destroyed
+   if (callback)
+      instance = GetLastDevice().instance;
+   const auto create = NEXT(instance, vkCreateDebugUtilsMessengerEXT);
+   const auto destroy = NEXT(instance, vkDestroyDebugUtilsMessengerEXT);
+   if (!create || !destroy)
+      return false;
+   destroy(instance, std::exchange(messenger, VK_NULL_HANDLE), nullptr);
+   const VkDebugUtilsMessengerCreateInfoEXT info = {
+      .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT, .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT, .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT, .pfnUserCallback = callback};
+   return !callback || create(instance, &info, nullptr, &messenger) == VK_SUCCESS;
 }
 
 EXPORT bool GetPresented(uint32_t index, PresentedImage* image)

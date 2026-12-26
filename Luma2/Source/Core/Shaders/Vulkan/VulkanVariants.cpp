@@ -22,6 +22,7 @@
 #include "Resources/Vulkan/VulkanUpgrades.hpp"
 #include "Settings/Settings.hpp"
 #include "Shaders/ShaderDatabase.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "Shaders/ShaderInvariants.hpp"
 #include "Shaders/ShaderPatching.hpp"
 #include "Shaders/Shaders.hpp"
@@ -452,16 +453,17 @@ std::shared_ptr<const CompiledShader> Choose(Store& store, uint32_t hash, Shader
       const bool is_of_stage = !variant.compiled->stage || *variant.compiled->stage == stage;
 #if DEVELOPMENT || TEST
       // Compiled before the game created the original: checked now that it's known
-      if (const std::string errors = Invariants::CheckVariant(Api::Vulkan, hash, variant.file, *variant.compiled); !errors.empty())
+      if (const std::string errors = variant.hash == hash ? Invariants::CheckVariant(Api::Vulkan, hash, variant.file, *variant.compiled) : std::string(); !errors.empty())
       {
          Reject(store, hash, variant.source, errors);
          continue;
       }
 #endif
-      if (!is_of_stage)
+      auto bound = is_of_stage ? GetBound(store, hash, variant) : nullptr;
+      if (!bound || !*bound)
          continue;
       source = variant.source;
-      return variant.compiled;
+      return *std::move(bound);
    }
    return nullptr;
 }
@@ -951,6 +953,7 @@ ModuleCode ReadCode(const DeviceState& state, const VkShaderModuleCreateInfo& in
    const bool has_push_data = GetLumaPushData(state) != UINT32_MAX;
    const std::optional<Spirv::Module> module = patches || has_push_data ? Spirv::Reflect(code) : std::nullopt;
    const uint32_t hash = Utils::Hash::CRC32(code);
+   DxvkBindings::Track(hash, code);
    if (patches && module && module->stage)
       Patching::TrackShader(*state.store, Database::Track(nullptr, *module->stage, code));
    return {.hash = hash, .push_data_end = has_push_data && module ? module->push_constants_end : 0};

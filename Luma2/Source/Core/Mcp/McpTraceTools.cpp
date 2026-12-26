@@ -16,6 +16,8 @@
 
 #include "Resources/ResourceChains.hpp"
 #include "Shaders/ShaderDatabase.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
+#include "Shaders/ShaderDxvkKey.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShaderVariants.hpp"
 #include "Shaders/ShadersModule.hpp"
@@ -69,7 +71,8 @@ struct TraceEntry
    std::optional<std::string> stage; // The primary shader's (PS, else VS, else CS)
    std::optional<std::string> stages; // Every stage of the call with a shader, "VS PS"
    std::optional<std::string> hash;
-   std::optional<bool> linked; // Vulkan: its pipeline is linked from libraries. The game can go on to an optimized one, whose shaders have other hashes.
+   std::optional<std::string> dxvk_key; // What a replacement file is named by, if DXVK translated it
+   std::optional<bool> linked; // Vulkan: its pipeline is linked from libraries. DXVK goes on to an optimized one, whose shaders have other hashes.
    std::optional<std::string> replaced; // none, file
    std::optional<std::string> variant; // original, file
    std::optional<bool> cancelled_or_replaced;
@@ -99,6 +102,7 @@ struct TraceShader
 {
    std::string stage;
    std::optional<std::string> hash;
+   std::optional<std::string> dxvk_key;
    std::optional<std::string> name;
    std::optional<std::string> luma_shader;
    std::optional<std::string> replaced;
@@ -307,6 +311,7 @@ struct TraceGet
    std::optional<std::string> stage;
    std::optional<std::string> stages;
    std::optional<std::string> hash;
+   std::optional<std::string> dxvk_key;
    std::optional<bool> linked;
    std::optional<std::string> replaced;
    std::optional<std::string> variant;
@@ -388,6 +393,12 @@ std::optional<std::string> GetVariantName(const Trace::Capture::Shader& shader)
    return shader.variants.empty() ? std::nullopt : std::optional<std::string>("original");
 }
 
+std::optional<std::string> GetDxvkKey(uint32_t hash)
+{
+   const Shaders::DxvkBindings::Shader* shader = Shaders::DxvkBindings::Find(hash);
+   return shader ? std::optional(shader->key) : std::nullopt;
+}
+
 std::optional<Replies::TraceCustomShader> FindCustomShader(uint32_t hash)
 {
    const std::shared_ptr<Shaders::Store> store = Shaders::GetShownStore();
@@ -396,7 +407,7 @@ std::optional<Replies::TraceCustomShader> FindCustomShader(uint32_t hash)
       if (variant.source != Shaders::Variants::Source::File)
          continue;
       const std::span<const std::filesystem::path> roots = System::Paths::GetShaderRoots();
-      Replies::TraceCustomShader custom_shader = {.file = Utils::Strings::ToUtf8(System::Paths::Find(roots, variant.file)), .compilation_failed = variant.failed, .defines = {{"_" + FormatHash(hash), "1"}}};
+      Replies::TraceCustomShader custom_shader = {.file = Utils::Strings::ToUtf8(System::Paths::Find(roots, variant.file)), .compilation_failed = variant.failed, .defines = {{variant.hash == hash ? "_" + FormatHash(hash) : Shaders::DxvkKey::GetDefine(GetDxvkKey(hash).value_or("")), "1"}}};
       for (const std::filesystem::path& root : roots)
          custom_shader.include_dirs.push_back(Utils::Strings::ToUtf8(root));
       return custom_shader;
@@ -461,6 +472,7 @@ void WriteSummary(Reply& reply, const Event& event, size_t index)
       if (event.type != EventType::LumaPass)
       {
          reply.hash = FormatHash(shader->hash);
+         reply.dxvk_key = GetDxvkKey(shader->hash);
          reply.replaced = GetReplacedName(*shader);
          if (std::string name = Shaders::Database::GetDisplayName(shader->hash); !name.empty())
             reply.name = std::move(name);
@@ -831,6 +843,7 @@ std::string TraceGet(const Request& request)
          continue;
       }
       entry.hash = FormatHash(shader.hash);
+      entry.dxvk_key = GetDxvkKey(shader.hash);
       if (!shader.name.empty())
          entry.name = shader.name;
       entry.replaced = GetReplacedName(shader);

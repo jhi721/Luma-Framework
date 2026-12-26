@@ -263,7 +263,7 @@ struct Rules
    // Depth textures of these get 32 bit depth (keeping a stencil)
    std::vector<DXGI_FORMAT> depth_formats;
    // Vulkan: textures that can have sRGB views beside the others are upgraded too. All their views then give what is stored: a draw the game makes
-   // with an sRGB view needs a shader of the mod's that converts.
+   // with an sRGB view needs a shader of the mod's that converts. DXVK gives every 8 bit render target of D3D9 both, whether the game uses them or not.
    bool srgb_views = false;
    // For 2D textures (LUTs and cubes apart)
    SizeFilters size_filters = SizeFilters::SwapchainResolution | SizeFilters::SwapchainAspectRatio;

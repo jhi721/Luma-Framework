@@ -12,6 +12,7 @@
 #include "Log/Log.hpp"
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "Utils/DXGI/DXGIFormat.hpp"
 #include "Utils/Strings.hpp"
 
@@ -124,7 +125,12 @@ const Seed* FindSeed(uint32_t shader_hash)
 {
    if (options.seeds.empty())
       return nullptr;
-   const auto it = options.seeds.find(shader_hash);
+   auto it = options.seeds.find(shader_hash);
+   if (it == options.seeds.end() && !options.seeds.empty())
+   {
+      if (const uint32_t key_hash = Shaders::DxvkBindings::GetKeyHash(shader_hash))
+         it = options.seeds.find(key_hash);
+   }
    return it != options.seeds.end() ? &it->second : nullptr;
 }
 

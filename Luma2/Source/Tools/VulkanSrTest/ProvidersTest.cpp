@@ -546,7 +546,7 @@ int main()
 {
    handle_object = &handle_object;
    const VkInstance instance = reinterpret_cast<VkInstance>(&instance_object);
-   Hooks::Vulkan::RegisterInstance(instance, [](VkInstance, const char*) -> PFN_vkVoidFunction { return nullptr; }, VK_API_VERSION_1_1);
+   Hooks::Vulkan::RegisterInstance(instance, [](VkInstance, const char*) -> PFN_vkVoidFunction { return nullptr; }, VK_API_VERSION_1_1, nullptr);
    Hooks::Vulkan::RegisterDevice(device, VK_NULL_HANDLE, instance, [](VkInstance, const char*) -> PFN_vkVoidFunction { return nullptr; }, &FindNoFunction, 0, {.queue_families = {0}});
    static int luma_queue_object;
    const VkQueue luma_queue = reinterpret_cast<VkQueue>(&luma_queue_object);

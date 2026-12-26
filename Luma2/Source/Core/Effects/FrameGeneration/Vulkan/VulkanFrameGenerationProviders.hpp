@@ -119,6 +119,12 @@ public:
    virtual bool TurnOff() = 0;
 };
 
+// What NVIDIA's driver is told of a DXVK instance that Luma presents HDR from, or DLSS-G or the 64 bit helper may run on, before it's made. Nothing without such a GPU. In any app whose
+// engine is named "DXVK", the driver (610.88) at times doesn't return from a present of Streamline's pacer or of the bridge's presenter, though all it
+// waits for is there. `wants_nvidia`: DXVK is also told not to pass the GPU off as AMD's, after which games can use NVIDIA's own functions too.
+std::optional<VkApplicationInfo> AdaptDxvk(const VkApplicationInfo& application, bool wants_nvidia);
+void RestoreDxvk();
+
 // For Provider::FindStartObstacle: the library that isn't in the component's folder (System::Paths::GetRuntimeDirectory). Empty when it is.
 inline std::string FindMissingLibrary(std::wstring_view component, const wchar_t* name, std::wstring_view legacy_directory = {})
 {

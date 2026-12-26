@@ -33,15 +33,18 @@ struct Instance
 struct Device
 {
    VkDevice handle = VK_NULL_HANDLE;
+   VkInstance instance = VK_NULL_HANDLE;
    VkPhysicalDevice physical_device = VK_NULL_HANDLE;
    PFN_vkGetDeviceProcAddr next_proc = nullptr;
    PFN_vkSetDeviceLoaderData set_loader_data = nullptr; // For the command buffers a layer allocates
    bool is_drivers = false;
+   uint64_t number = 0; // In the order they were made
 };
 
 inline std::shared_mutex handles_mutex; // Of these
 inline std::map<void*, Instance> instances; // By the loader's table, which an instance's physical devices have too
 inline std::map<void*, Device> devices; // The same, with a device's queues and command buffers
+inline uint64_t device_count = 0;
 
 inline void* GetTable(const void* handle)
 {
@@ -62,6 +65,19 @@ inline Device FindDevice(const void* handle)
    std::shared_lock lock(handles_mutex);
    const auto found = devices.find(GetTable(handle));
    return found != devices.end() ? found->second : Device();
+}
+
+// The last one of the app's that isn't destroyed
+inline Device GetLastDevice()
+{
+   std::shared_lock lock(handles_mutex);
+   Device last;
+   for (const auto& [table, device] : devices)
+   {
+      if (!device.is_drivers && device.number > last.number)
+         last = device;
+   }
+   return last;
 }
 
 inline PFN_vkVoidFunction FindNext(const Instance& instance, const char* name)
@@ -166,7 +182,8 @@ inline void VKAPI_CALL DestroyInstance(VkInstance instance, const VkAllocationCa
 inline VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical_device, const VkDeviceCreateInfo* info, const VkAllocationCallbacks* allocator, VkDevice* device)
 {
    auto* link = FindLink<VkLayerDeviceCreateInfo>(*info, VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO);
-   Device created = {.physical_device = physical_device,
+   Device created = {.instance = FindInstance(physical_device).handle,
+      .physical_device = physical_device,
       .next_proc = link->u.pLayerInfo->pfnNextGetDeviceProcAddr,
       .set_loader_data = FindLink<VkLayerDeviceCreateInfo>(*info, VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO, VK_LOADER_DATA_CALLBACK)->u.pfnSetDeviceLoaderData,
       .is_drivers = DriversCall::depth > 0};
@@ -178,6 +195,7 @@ inline VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical_device, const 
       PrintCallers();
    created.handle = *device;
    std::scoped_lock lock(handles_mutex);
+   created.number = ++device_count;
    devices[GetTable(*device)] = created;
    return result;
 }

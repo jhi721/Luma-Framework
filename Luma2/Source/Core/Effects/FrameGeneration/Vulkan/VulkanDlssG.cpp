@@ -1,5 +1,12 @@
 #include "Effects/FrameGeneration/Vulkan/VulkanFrameGenerationProviders.hpp"
 
+#if LUMA_USE_NVAPI
+// Before nvapi.h, which leaves out the functions of the APIs not included yet
+#include <d3d11.h>
+#include <d3d12.h>
+#include <nvapi.h>
+#endif
+
 #include "Log/Log.hpp"
 
 #if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
@@ -21,6 +28,18 @@ namespace Luma {
 namespace Effects {
 namespace FG {
 namespace Vulkan {
+namespace {
+bool HasNvidiaGpu()
+{
+#if LUMA_USE_NVAPI
+   static const bool LOADED = NvAPI_Initialize() == NVAPI_OK;
+   return LOADED;
+#else
+   return true;
+#endif
+}
+} // namespace
+
 #if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
 namespace {
 // Streamline takes one device for the process. Only compared.
@@ -28,6 +47,44 @@ std::atomic<VkDevice> bound_device = VK_NULL_HANDLE;
 
 constexpr const char* UNSUPPORTED = "the GPU or its settings don't support it";
 constexpr const char* RAN_BEFORE = "Streamline ran on another Vulkan device: restart the game";
+
+// Streamline looks for the GPU in the dxgi.dll of the process, and DXVK's tells games that an NVIDIA GPU is AMD's (dxgi.hideNvidiaGpu) unless it's told
+// not to. By its version's resource, which names it: a version.dll of another's can be in the process.
+bool HasDxvkDxgi()
+{
+   const HMODULE module = GetModuleHandleW(L"dxgi.dll");
+   const HRSRC resource = module ? FindResourceW(module, MAKEINTRESOURCEW(VS_VERSION_INFO), RT_VERSION) : nullptr;
+   const HGLOBAL loaded = resource ? LoadResource(module, resource) : nullptr;
+   return loaded && std::wstring_view(static_cast<const wchar_t*>(LockResource(loaded)), SizeofResource(module, resource) / sizeof(wchar_t)).contains(L"DXVK");
+}
+
+constexpr const wchar_t* SHOW_NVIDIA = L"DXVK_ENABLE_NVAPI";
+std::atomic<bool> shows_nvidia = false; // Set by Luma
+
+// DXVK reads it for the default of dxgi.hideNvidiaGpu when a factory is made. False when it's set already, or DXVK isn't there.
+bool ShowNvidia()
+{
+   if (!HasDxvkDxgi() || GetEnvironmentVariableW(SHOW_NVIDIA, nullptr, 0) != 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND || !SetEnvironmentVariableW(SHOW_NVIDIA, L"1"))
+      return false;
+   shows_nvidia = true;
+   return true;
+}
+
+struct NvidiaShown
+{
+   explicit NvidiaShown(bool wanted) : shown(wanted && ShowNvidia()) {}
+
+   ~NvidiaShown()
+   {
+      if (shown)
+         RestoreDxvk();
+   }
+
+   NvidiaShown(const NvidiaShown&) = delete;
+   NvidiaShown& operator=(const NvidiaShown&) = delete;
+
+   const bool shown;
+};
 
 class DlssGProvider final : public Provider
 {
@@ -73,8 +130,14 @@ public:
       sl::AdapterInfo adapter;
       adapter.vkPhysicalDevice = physical_device_;
       if (const sl::Result support = Streamline::GetAdapterSupport(adapter); support != sl::Result::eOk)
-         return std::unexpected(UNSUPPORTED);
+      {
+         const bool is_hidden = support == sl::Result::eErrorNoSupportedAdapterFound && HasDxvkDxgi() && HasNvidiaGpu();
+         if (is_hidden && GetProvider() == FG::Provider::DlssG && !instance_dispatch.asked_for_nvidia)
+            return std::unexpected(PICKED_LATER);
+         return std::unexpected(is_hidden ? "DXVK hides the NVIDIA GPU from Streamline (dxgi.hideNvidiaGpu)" : UNSUPPORTED);
+      }
       physical_device = physical_device_;
+      asked_for_nvidia = instance_dispatch.asked_for_nvidia;
       get_present_modes = instance_dispatch.get_physical_device_surface_present_modes;
 
       // Without its own optical flow queue: DLSS-G then runs it through its interop. The features are the ones it names.
@@ -118,6 +181,7 @@ public:
       used.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT; // It copies its frames to them
       used.presentMode = GetPresentMode(info);
       VkSwapchainKHR created = VK_NULL_HANDLE;
+      const NvidiaShown shown(asked_for_nvidia); // NVIDIA's driver presents through D3D12 and makes factories of DXVK's for it. DXVK 2.x reads for each.
       if (const VkResult result = functions.create_swapchain(device, &used, nullptr, &created); result != VK_SUCCESS)
       {
          functions.destroy_surface(instance, std::exchange(surface, VkSurfaceKHR(VK_NULL_HANDLE)), nullptr);
@@ -350,6 +414,7 @@ private:
    PFN_vkSetHdrMetadataEXT set_hdr_metadata = nullptr;
    std::vector<Hooks::Vulkan::AddedQueues> queues; // Graphics, compute
    Functions functions;
+   bool asked_for_nvidia = false; // InstanceDispatch's
    bool is_bound = false; // Streamline has this device
    std::string bind_error; // Then
 
@@ -360,6 +425,29 @@ private:
 };
 } // namespace
 #endif
+
+std::optional<VkApplicationInfo> AdaptDxvk(const VkApplicationInfo& application, [[maybe_unused]] bool wants_nvidia)
+{
+   if (!HasNvidiaGpu())
+      return std::nullopt;
+#if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
+   // Not after Streamline has its device: no other gets one
+   if (wants_nvidia && !bound_device.load() && ShowNvidia())
+      Log::Info("FG DLSS-G: DXVK shows the game the NVIDIA GPU as such (DXVK_ENABLE_NVAPI)");
+#endif
+   VkApplicationInfo adapted = application;
+   adapted.pEngineName = "Luma";
+   Log::Info("Vulkan: NVIDIA's driver isn't told that the engine is DXVK, for which it breaks HDR and frame generation's presents");
+   return adapted;
+}
+
+void RestoreDxvk()
+{
+#if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
+   if (shows_nvidia.exchange(false))
+      SetEnvironmentVariableW(SHOW_NVIDIA, nullptr);
+#endif
+}
 
 std::unique_ptr<Provider> CreateDlssG()
 {

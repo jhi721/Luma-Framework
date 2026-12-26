@@ -77,9 +77,12 @@ std::string DescribeShaders()
       for (const Shaders::Variants::Variant& variant : Shaders::Variants::GetAll(*store))
          replaced.insert(variant.hash);
    }
+   std::set<uint32_t> created_keys; // Of DXVK's shaders
+   for (const Shaders::Database::Shader* shader : Shaders::Database::GetShaders())
+      created_keys.insert(Shaders::GetKeyHash(shader->hash));
    for (const uint32_t hash : replaced)
    {
-      std::string& hash_text = Shaders::Database::Find(hash) ? found : missing;
+      std::string& hash_text = Shaders::Database::Find(hash) || created_keys.contains(hash) ? found : missing;
       hash_text += std::format("{}\"0x{:08X}\"", hash_text.empty() ? "" : ", ", hash);
    }
    text += std::format("  \"replaced_hashes_created\": [{}],\n  \"replaced_hashes_not_created\": [{}],\n", found, missing);

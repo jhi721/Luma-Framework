@@ -10,10 +10,28 @@
 
 #include "Settings/Settings.hpp"
 #include "Common/ShaderStage.hpp"
+#include "Shaders/ShaderDxvkKey.hpp"
 
 struct ID3D11DeviceContext;
 struct ID3D12GraphicsCommandList;
 struct VkCommandBuffer_T;
+
+namespace Luma {
+namespace Shaders {
+// A shader of a game that runs on DXVK, wherever a hash is given (draw callbacks, redirects, names, seeds): its key, as the trace and shader_list
+// show it. The hash of its SPIR-V changes with DXVK's version, the GPU and the game's state, the key doesn't: "fs.<32 digits>" from DXVK 3.0 on
+// (D3D9's differ per GPU vendor), "FS_<40 digits>" before it.
+consteval uint32_t HashKey(std::string_view key)
+{
+   if (key.empty() || DxvkKey::Match(key) != key.size())
+      throw "not a key of DXVK's";
+   return DxvkKey::GetHash(key);
+}
+
+// Any thread: the same of a shader whose hash a callback was given, to compare with HashKey. 0 for one that isn't DXVK's.
+uint32_t GetKeyHash(uint32_t hash);
+} // namespace Shaders
+} // namespace Luma
 
 namespace Luma {
 namespace Shaders {

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -59,6 +60,14 @@ enum class Choice : uint8_t
    Patch,
 };
 
+// A variant that a file names by DXVK's key, for one of the game's SPIR-V with that key
+struct Adapted
+{
+   std::shared_ptr<const CompiledShader> variant; // As the file compiled
+   std::shared_ptr<const CompiledShader> compiled; // With what it reads where the game's shader has it, null if it can't
+   std::string error;
+};
+
 // A device's variants (Shaders::Store). Lock order: `publish_mutex` before `mutex`.
 struct State
 {
@@ -68,6 +77,9 @@ struct State
    // Highest priority first
    std::unordered_map<uint32_t, std::vector<Variant>> by_hash;
    std::atomic<uint64_t> generation = 0;
+   // By the hash of the game's shader. Taken with neither of the others held.
+   std::mutex adapted_mutex;
+   std::unordered_map<uint32_t, Adapted> adapted;
 };
 
 std::string_view GetName(Source source);
@@ -95,8 +107,11 @@ void Publish(Store& store, Source source, std::vector<Variant> variants);
 void Update(Store& store, Source source, std::vector<Variant> changed, std::span<const uint32_t> removed);
 // Any thread.
 void Reject(Store& store, uint32_t hash, Source source, std::string_view reason);
-// Any thread: the hash's variants, highest priority first.
+// Any thread: the hash's variants, highest priority first. With the ones by the key of DXVK's shader, whose `hash` is DxvkKey::GetHash of it.
 std::vector<Variant> GetVariants(const Store& store, uint32_t hash);
+// Any thread: what runs of a variant of GetVariants(hash), which is another shader than `variant.compiled` for one named by DXVK's key. Null if it
+// didn't compile. The error, logged once, is why it can't run in place of this one.
+std::expected<std::shared_ptr<const CompiledShader>, std::string> GetBound(Store& store, uint32_t hash, const Variant& variant);
 // Any thread: null if the hash has no variant of the source that compiled
 std::shared_ptr<const CompiledShader> GetCompiledShader(const Store& store, uint32_t hash, Source source);
 // Any thread: the hash has a variant that compiled

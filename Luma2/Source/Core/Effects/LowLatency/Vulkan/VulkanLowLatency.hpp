@@ -17,6 +17,9 @@ VkSemaphore BeginPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue 
 // With the swapchains the game presented
 void FinishPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, const VkPresentInfoKHR& present);
 
+// DXVK: the frames are the game's D3D presents, which already have the sleep. Known where Luma's low latency is enabled.
+bool HasD3DPresents();
+
 // For the present itself, once: adds the ID of Reflex's markers of this frame, unless the game can present with its own. `ids` lives as
 // long as `present`, its values until the thread's next call.
 void AddPresentId(const Hooks::Vulkan::DeviceDispatch& dispatch, VkPresentInfoKHR& present, VkPresentIdKHR& ids);

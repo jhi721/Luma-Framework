@@ -614,7 +614,7 @@ void CheckDriver()
    void* object = &object; // The loader's data, by which Luma finds the instance
    const auto instance = reinterpret_cast<VkInstance>(&object);
    const auto is_amd = [&](uint32_t card, uint32_t version, int id) {
-      Hooks::Vulkan::RegisterInstance(instance, find, version);
+      Hooks::Vulkan::RegisterInstance(instance, find, version, nullptr);
       vendor = card;
       driver = VkDriverId(id);
       return Hooks::Vulkan::IsAmdDriver(reinterpret_cast<VkPhysicalDevice>(&object));
@@ -942,6 +942,18 @@ void CheckObjects()
    Expect("a pipeline destroyed as often as it was made", first.dispatch.objects->pipelines.Find(Fake<VkPipeline>(1)) != nullptr, false);
 }
 
+void CheckSurfaces()
+{
+   const auto first = Fake<VkSurfaceKHR>(1), second = Fake<VkSurfaceKHR>(2);
+   Hooks::Vulkan::RegisterSurface(first, Fake<HWND>(10));
+   Hooks::Vulkan::RegisterSurface(second, Fake<HWND>(20));
+   Expect("the window of the last surface", uint64_t(Hooks::Vulkan::GetLastSurfaceWindow()), 20u);
+   Hooks::Vulkan::UnregisterSurface(second);
+   Expect("the one once that surface is destroyed", uint64_t(Hooks::Vulkan::GetLastSurfaceWindow()), 10u);
+   Hooks::Vulkan::UnregisterSurface(first);
+   Expect("the one without surfaces", uint64_t(Hooks::Vulkan::GetLastSurfaceWindow()), 0u);
+}
+
 // The disk takes nothing: a lock on the file's bytes stands for a full one
 void CheckFiles()
 {
@@ -980,6 +992,7 @@ extern "C" __declspec(dllexport) const char* LumaTrackingCheck()
    CheckPipelines();
    CheckDescriptorMemory();
    CheckObjects();
+   CheckSurfaces();
    CheckFiles();
    return failed.c_str();
 }

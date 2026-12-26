@@ -96,8 +96,8 @@ struct Frames
 // The process has one XeSS-FG swapchain at a time. Only compared.
 std::atomic<VkDevice> active_device = VK_NULL_HANDLE;
 
-// By its full path: with another dxgi.dll in the process its name gives that one, LOAD_LIBRARY_SEARCH_SYSTEM32 too. XeSS-FG's and XeLL's own imports are
-// of that one then, but the swapchain comes from this factory.
+// By its full path: with DXVK's dxgi.dll in the process its name gives that one, LOAD_LIBRARY_SEARCH_SYSTEM32 too. XeSS-FG's and XeLL's own imports are
+// DXVK's then, but the swapchain comes from this factory.
 HRESULT CreateSystemFactory(ComPtr<IDXGIFactory5>& factory)
 {
    const HMODULE module = LoadLibraryW(System::Modules::GetSystemPath(L"dxgi.dll").c_str());

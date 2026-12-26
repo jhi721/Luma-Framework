@@ -128,6 +128,16 @@ void ClearUnavailable()
    unavailable_reason.clear();
 }
 
+// Whether NVIDIA's driver would hang in the provider's presents once it knows that the engine is DXVK (AdaptDxvk)
+bool HangsWithDxvk([[maybe_unused]] Type type)
+{
+#if defined(LUMA_USE_FG_BRIDGE) && LUMA_USE_FG_BRIDGE
+   return true;
+#else
+   return type == Type::DlssG;
+#endif
+}
+
 std::unique_ptr<Provider> CreateProvider(Type type)
 {
 #if defined(LUMA_USE_FG_BRIDGE) && LUMA_USE_FG_BRIDGE
@@ -621,6 +631,43 @@ DevicePlan::DevicePlan(DevicePlan&&) noexcept = default;
 DevicePlan& DevicePlan::operator=(DevicePlan&&) noexcept = default;
 DevicePlan::~DevicePlan() = default;
 
+std::optional<AdaptedApplication> AdaptApplication(const VkApplicationInfo& application, bool generates, bool presents)
+{
+   if (!application.pEngineName || std::string_view(application.pEngineName) != "DXVK")
+      return std::nullopt;
+   const std::vector<Type> candidates = generates && IsSelected() ? GetCandidates(GetProvider(), VENDOR_NVIDIA) : std::vector<Type>();
+   const auto would_hang = [](Type type) {
+      const std::unique_ptr<Provider> provider = HangsWithDxvk(type) ? CreateProvider(type) : nullptr;
+      return provider && provider->FindStartObstacle(VENDOR_NVIDIA).empty();
+   };
+   const bool hangs = std::ranges::any_of(candidates, would_hang);
+   if (!hangs && !presents)
+      return std::nullopt;
+   const bool asks_for_nvidia = hangs && GetProvider() == FG::Provider::DlssG;
+   const std::optional<VkApplicationInfo> info = AdaptDxvk(application, asks_for_nvidia);
+   return info ? std::optional(AdaptedApplication{.info = *info, .asked_for_nvidia = asks_for_nvidia}) : std::nullopt;
+}
+
+void RestoreEnvironment()
+{
+   RestoreDxvk();
+}
+
+std::vector<std::string_view> GetHiddenExtensions(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance)
+{
+   std::vector<std::string_view> extensions;
+   if (!IsSelected() || Hooks::Vulkan::IsLayer() || !instance.get_physical_device_properties)
+      return extensions;
+   VkPhysicalDeviceProperties properties = {};
+   instance.get_physical_device_properties(physical_device, &properties);
+   for (const Type type : GetCandidates(GetProvider(), properties.vendorID))
+   {
+      if (const std::unique_ptr<Provider> provider = CreateProvider(type); provider && provider->FindStartObstacle(properties.vendorID).empty())
+         extensions.append_range(provider->GetRefusedExtensions());
+   }
+   return extensions;
+}
+
 std::vector<DevicePlan> PlanDevice(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch* instance, const VkDeviceCreateInfo& game)
 {
    std::vector<DevicePlan> plans;
@@ -665,6 +712,13 @@ bool Prepare(DevicePlan& plan, VkPhysicalDevice physical_device, const Hooks::Vu
    if (!additions)
    {
       ReportUnavailable(*plan.provider, additions.error());
+      return false;
+   }
+   VkPhysicalDeviceProperties properties = {};
+   instance.get_physical_device_properties(physical_device, &properties);
+   if (properties.vendorID == VENDOR_NVIDIA && instance.is_dxvk && !instance.is_dxvk_untold && HangsWithDxvk(plan.provider->GetType()))
+   {
+      ReportUnavailable(*plan.provider, PICKED_LATER);
       return false;
    }
    plan.additions = std::move(*additions);

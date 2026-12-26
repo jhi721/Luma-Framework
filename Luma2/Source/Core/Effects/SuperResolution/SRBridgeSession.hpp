@@ -18,7 +18,8 @@
 
 // What the bridge's clients do alike, whatever the game's graphics API
 namespace Luma::Effects::SR::Bridge {
-// Of a draw, until the helper is ended. Everything slow is done by a Prepare before.
+// Of a draw, until the helper is ended. Everything slow is done by a Prepare before. DXVK 3.2 and later gives the device up when a queue takes
+// 5 seconds (DxvkSubmissionQueue's m_submissionTimeout), and the game ends.
 inline constexpr DWORD REPLY_TIMEOUT = 4000;
 inline constexpr ULONGLONG PREPARE_TIMEOUT = 120000;
 // Why a provider is refused after Attempts::HasGivenUp

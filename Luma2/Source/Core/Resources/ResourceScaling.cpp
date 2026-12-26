@@ -18,6 +18,7 @@
 #include "Resources/ResourceChains.hpp"
 #include "Settings/Settings.hpp"
 #include "Settings/SettingsRegistry.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "Utils/Debug.hpp"
 
 namespace Luma {
@@ -225,14 +226,26 @@ Math::uint2 GetTargetResolution(Device device)
    return data ? data->GetResolutions().output : Devices::DefaultResolutions().output;
 }
 
+namespace {
+bool Contains(const std::vector<uint32_t>& hashes, uint32_t shader_hash)
+{
+   if (hashes.empty())
+      return false;
+   if (std::ranges::contains(hashes, shader_hash))
+      return true;
+   const uint32_t key_hash = Shaders::DxvkBindings::GetKeyHash(shader_hash);
+   return key_hash != 0 && std::ranges::contains(hashes, key_hash);
+}
+} // namespace
+
 bool ShouldActivateAfter(uint32_t shader_hash)
 {
-   return std::ranges::contains(options.activate_after_hashes, shader_hash);
+   return Contains(options.activate_after_hashes, shader_hash);
 }
 
 bool ShouldDeactivateAt(uint32_t shader_hash)
 {
-   return std::ranges::contains(options.deactivate_at_hashes, shader_hash);
+   return Contains(options.deactivate_at_hashes, shader_hash);
 }
 
 bool ConsumeResolutionChange(Device device, Math::uint2 render, Math::uint2 output)

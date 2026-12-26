@@ -29,6 +29,7 @@
 #include "Motion.hpp"
 #include "OverlayControl.hpp"
 #include "Passes.hpp"
+#include "Readback.hpp"
 #include "Splits.hpp"
 #include "Steps.hpp"
 #include "TracedFrame.hpp"
@@ -93,7 +94,7 @@ constexpr std::array<std::string_view, 30> TEXTURES = {"test_rt", "test_rt_2", "
    "test_upload", "test_upload_graphics", "test_upload_compute", "test_upload_beside", "test_upload_large", "test_upload_shared", "test_upload_later", "test_original",
    "test_replacing", "test_replacing_uav", "test_steps"};
 
-// The hashes of the app's shaders, static as Game::Vulkan::ShaderDraw needs them.
+// The hashes of the app's shaders, static as Game::Vulkan::ShaderDraw needs them. Zero: another app's (DXVK's), whose every call gets passes.
 std::array<uint32_t, 1> hooked_hash, fill_hash, subpass_hash, kept_hash, secondary_hash, replaced_hash;
 bool follows_copies = false; // HasVulkanDrawCallbacks of a module that only has on_copy: passes can run in it
 std::array<uint32_t, std::size(PATCHED_SHADERS)> patched_hashes;
@@ -645,6 +646,13 @@ std::optional<std::vector<uint8_t>> PatchBeforeRecipes(ShaderStage, uint32_t has
 }
 
 // Another app's calls, none of which may change
+DrawResult OnAnyCall(const Game::Vulkan::Call& call)
+{
+   SplitBefore(call);
+   DrawPasses(call.command_buffer, {});
+   return DrawResult::None;
+}
+
 // One image more than the app asks for, but with SameCount
 void OnCreateSwapchain(Game::SwapchainDesc& desc)
 {
@@ -1016,7 +1024,7 @@ void TagSceneImage(const Game::Vulkan::Call& call, Math::uint2 output, Math::uin
    Database::TagResource(call.command_buffer, name);
 }
 
-// Of FrameGenerationTest.cpp, whose only dispatch is where the frame's images are tagged
+// Of FrameGenerationTest.cpp and DxvkFrameGenerationTest.cpp, whose only dispatch is where the frame's images are tagged
 DrawResult OnFrameGenerationCall(const Game::Vulkan::Call& call)
 {
    if (!tags_frame_generation || !call.dispatch)
@@ -1384,6 +1392,16 @@ namespace {
 std::atomic<bool> scaling_passes = false;
 std::atomic<uint32_t> scaling_passes_run = 0;
 
+// DxvkCaptureTest.cpp's calls, on DXVK's recording thread: its first dispatch opens the window, its small one closes it
+DrawResult OnScaledDxvkCall(const Game::Vulkan::Call& call)
+{
+   if (!call.dispatch)
+      return DrawResult::None;
+   Resources::Scaling::SetTargetResolution(call.device, {640, 360});
+   (call.dispatch->x > 1 ? Resources::Scaling::Begin : Resources::Scaling::End)(call.device);
+   return DrawResult::None;
+}
+
 DrawResult OnScaledDraw(const Game::Vulkan::Call& call)
 {
    if (scaling_passes && Draw::Copy(call.command_buffer, Database::Vulkan::FindBoundTarget(call.command_buffer, 0), Get("test_copied"_h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)))
@@ -1408,6 +1426,9 @@ DrawResult OnSeedingDraw(const Game::Vulkan::Call& call)
    return DrawResult::None;
 }
 } // namespace
+
+// A key of DXVK's own form is a constant
+static_assert(Shaders::HashKey("fs.580fa21bf42592dbea820262c36185f0") != Shaders::HashKey("FS_2e8fc7bdc00f8d96d6a8adfb3aa880d4b6bc559e"));
 
 extern "C" __declspec(dllexport) void LumaScalingRender(uint32_t width, uint32_t height)
 {
@@ -1572,7 +1593,7 @@ void Luma::Game::Init()
    const bool scaling = GetEnvironmentVariableA("LUMA_TEST_SCALING", nullptr, 0) != 0;
    if (scaling)
       options.scaling = {.mode = Resources::Scaling::Mode::ViewportsOnly, .activate_after_hashes = {HashFile(L"AddCS.spv")}, .deactivate_at_hashes = {HashFile(L"CopyCS.spv")}};
-   // Its sizes are those of UpgradeTest.cpp's TestDimensions
+   // Its sizes are those of UpgradeTest.cpp's TestDimensions, the last one is DxvkCaptureTest.cpp's
    const bool dimensions = GetEnvironmentVariableA("LUMA_TEST_DIMENSIONS", nullptr, 0) != 0;
    if (dimensions)
    {
@@ -1588,6 +1609,7 @@ void Luma::Game::Init()
             {.filter = {52, 28}, .size = {0, 0, 4}},
             {.filter = {60, 28}, .size = {4, 4}},
             {.filter = {62, 28}, .size = {100000, 100000}},
+            {.filter = {640, 360}, .size = {1280, 720}},
          }});
    }
    const bool live = GetEnvironmentVariableA("LUMA_TEST_LIVE", nullptr, 0) != 0;
@@ -1612,7 +1634,7 @@ void Luma::Game::Init()
       return;
    }
    // With a patcher every pipeline is followed, as if it had a replacement
-   if (!effects)
+   if (!effects && GetEnvironmentVariableA("LUMA_TEST_UNPATCHED", nullptr, 0) == 0)
    {
       for (size_t i = 0; i < patched_hashes.size(); i++)
          patched_hashes[i] = HashFile(std::filesystem::path(PATCHED_SHADERS[i]).replace_extension(L".spv").c_str());
@@ -1626,8 +1648,18 @@ void Luma::Game::Init()
       InitVariants(options);
    char readback[8] = {};
    GetEnvironmentVariableA("LUMA_TEST_READBACK", readback, sizeof(readback));
-   options.bindings.read_buffers = std::string_view(readback) == "on";
-   options.bindings.track_uploads = std::string_view(readback) == "now" || (std::string_view(readback) != "off" && GetEnvironmentVariableA("LUMA_TEST_MOTION", nullptr, 0) != 0); // For Motion.cpp's constants
+   if (GetEnvironmentVariableA("LUMA_TEST_DXVK_CHOICE", nullptr, 0) != 0)
+      options.vulkan.dxvk_sets = false;
+   options.bindings.read_buffers = std::string_view(readback) == "on" || GetEnvironmentVariableA("LUMA_TEST_KEY", nullptr, 0) != 0;
+   const bool constants = GetEnvironmentVariableA("LUMA_TEST_CONSTANTS", nullptr, 0) != 0;
+   options.bindings.track_uploads = constants || std::string_view(readback) == "now" || (std::string_view(readback) != "off" && GetEnvironmentVariableA("LUMA_TEST_MOTION", nullptr, 0) != 0); // For Motion.cpp's constants
+   const bool d3d9_hdr = GetEnvironmentVariableA("LUMA_TEST_D3D9_HDR", nullptr, 0) != 0;
+   if (d3d9_hdr)
+   {
+      options.swapchain.upgrade_buffer = true;
+      options.composition.vanilla_encoding = 1;
+      Resources::Upgrade::SetRules({.formats = {DXGI_FORMAT_B8G8R8A8_UNORM}, .srgb_views = true, .size_filters = Resources::Upgrade::SizeFilters::SwapchainAspectRatio | Resources::Upgrade::SizeFilters::DisplayAspectRatio});
+   }
    SetOptions(options);
    if (std::string_view(split) == "calls")
       return;
@@ -1641,15 +1673,19 @@ void Luma::Game::Init()
    }
    if (GetEnvironmentVariableA("LUMA_TEST_MOTION", nullptr, 0) != 0)
       return InitMotion();
-   if (SplitsCalls() && live)
+   if (constants)
+      return InitConstants();
+   if (SplitsCalls() && (d3d9_hdr || live))
       return SetEvents(Vulkan::Events{.on_draw_or_dispatch = &SplitCall});
-   if (readback[0] || seeds || variants || dimensions || resources || live)
+   if (readback[0] || seeds || variants || dimensions || resources || live || d3d9_hdr)
       return;
    if (scaling)
    {
       Database::RegisterRuntimeTexture("test_copied");
       SetEvents(Events{.on_init_device = [](DeviceData& data) { device = std::get<VkDevice>(data.device); }});
       hooked_hash = {HashFile(L"ColorPS.spv")};
+      if (hooked_hash[0] == 0)
+         return SetEvents(Vulkan::Events{.on_draw_or_dispatch = &OnScaledDxvkCall});
       return SetEvents(Vulkan::Events{.on_shader_draw = {{hooked_hash, &OnScaledDraw}}});
    }
    if (effects)
@@ -1690,6 +1726,28 @@ void Luma::Game::Init()
       return SetEvents(Vulkan::Events{.on_draw_or_dispatch = [](const Vulkan::Call&) { return DrawResult::None; },
          .on_map = [](VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, void*) { mapped_buffers++; },
          .on_unmap = [](VkDevice, VkDeviceMemory) { unmapped_buffers++; }});
+   // One of DXVK's shaders, that Check.py names by its key
+   char key[64] = {};
+   if (GetEnvironmentVariableA("LUMA_TEST_KEY", key, sizeof(key)) != 0)
+   {
+      hooked_hash = {Shaders::DxvkKey::GetHash(key)};
+      Shaders::Database::SetDebugName("ByKey", hooked_hash);
+      return SetEvents(Vulkan::Events{.on_shader_draw = {{hooked_hash, [](const Vulkan::Call& call) {
+                                                             SplitBefore(call);
+                                                             const uint32_t hash = call.hashes[size_t(ShaderStage::Pixel)];
+                                                             const bool found = Shaders::GetKeyHash(hash) == hooked_hash[0];
+                                                             if (static uint32_t calls = 0; found && ++calls <= 20)
+                                                             {
+                                                                constexpr uint32_t REGISTERS[] = {5};
+                                                                std::array<float, 4> color[1] = {};
+                                                                const bool has_color = Resources::Database::Vulkan::ReadDxvkConstants(call.command_buffer, ShaderStage::Pixel, hash, REGISTERS, color);
+                                                                const VkExtent3D size = Resources::Database::Vulkan::FindDxvkImage(call.command_buffer, ShaderStage::Pixel, hash, 0).GetSize();
+                                                                if (calls == 20) // The constants are some frames old
+                                                                   Log::Info("ByKey: c5 {} {} {} {}, t0 {}x{}", has_color, color[0][0], color[0][1], color[0][2], size.width, size.height);
+                                                             }
+                                                             return found ? DrawResult::Skip : DrawResult::None;
+                                                          }}}});
+   }
    hooked_hash = {HashFile(L"HookedPS.spv")};
    fill_hash = {HashFile(L"FillCS.spv")};
    subpass_hash = {HashFile(L"SubpassPS.spv")};
@@ -1698,15 +1756,20 @@ void Luma::Game::Init()
    secondary_hash = {HashFile(L"SecondaryPS.spv")};
    SetEvents(Vulkan::Events{.on_copy = [](VkCommandBuffer, const Vulkan::CopyCall&) { return false; }});
    follows_copies = Registry::HasVulkanDrawCallbacks();
-   Vulkan::Events events = {.on_init_swapchain = &OnInitSwapchain,
-      .on_destroy_swapchain = [](VkDevice, VkSwapchainKHR swapchain) { Expect(std::erase(swapchains, swapchain) == 1, "a swapchain is destroyed once"); },
-      .on_present = [](VkSwapchainKHR swapchain, VkQueue queue) { presents += swapchain && queue; },
-      .on_variant_draw = &OnVariantDraw,
-      .on_shader_draw = {{hooked_hash, &OnHookedDraw}, {fill_hash, &OnFill}, {subpass_hash, &OnRefusedDraw}, {kept_hash, &OnKeptDraw}, {secondary_hash, &OnRefusedDraw}, {replaced_hash, &OnReplacedDraw}}};
-   if (SplitsCalls()) // Those with an event of their own split in it
-      events.on_draw_or_dispatch = &SplitCall;
-   SetCommandEvents(events);
-   SetEvents(events);
+   if (hooked_hash[0] == 0)
+      SetEvents(Vulkan::Events{.on_draw_or_dispatch = &OnAnyCall});
+   else
+   {
+      Vulkan::Events events = {.on_init_swapchain = &OnInitSwapchain,
+         .on_destroy_swapchain = [](VkDevice, VkSwapchainKHR swapchain) { Expect(std::erase(swapchains, swapchain) == 1, "a swapchain is destroyed once"); },
+         .on_present = [](VkSwapchainKHR swapchain, VkQueue queue) { presents += swapchain && queue; },
+         .on_variant_draw = &OnVariantDraw,
+         .on_shader_draw = {{hooked_hash, &OnHookedDraw}, {fill_hash, &OnFill}, {subpass_hash, &OnRefusedDraw}, {kept_hash, &OnKeptDraw}, {secondary_hash, &OnRefusedDraw}, {replaced_hash, &OnReplacedDraw}}};
+      if (SplitsCalls()) // Those with an event of their own split in it
+         events.on_draw_or_dispatch = &SplitCall;
+      SetCommandEvents(events);
+      SetEvents(events);
+   }
 }
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)

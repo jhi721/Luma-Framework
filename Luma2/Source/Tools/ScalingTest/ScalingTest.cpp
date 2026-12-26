@@ -54,6 +54,7 @@
 #include "Shaders/D3D12/D3D12Variants.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "Shaders/ShaderContainer.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "System/JobQueue.hpp"
 #include "System/Paths.hpp"
 #include "Utils/Files.hpp"
@@ -168,6 +169,8 @@ uint64_t GetFrame() { return frame; }
 const Variants::D3D11::BoundShaders* Variants::D3D11::GetBoundShaders(ID3D11DeviceContext*) { return &bound_shaders; }
 
 Variants::D3D12::BoundPipeline Variants::D3D12::GetBoundPipeline(ID3D12GraphicsCommandList*) { return {.tracked = &pipeline}; }
+
+uint32_t DxvkBindings::GetKeyHash(uint32_t) { return 0; }
 } // namespace Shaders
 
 // Vulkan's: no command is recorded

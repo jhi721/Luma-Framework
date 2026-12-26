@@ -3,7 +3,7 @@
 Usage: Runs.py <luma_mcp.py> <run>=<check script>=<build folder>...
 The check scripts give each kind of device an app folder of its own (make_run_folder in RunTools.py).
 Each writes <run>.log. The first error a display driver logs ends all of them, and an AMD run that fails is the last AMD one.
-Prints the logs, the drivers' errors and the result, which names the skipped parts. Exit code: the failures.
+Prints the logs, the drivers' errors and the result, which names the skipped parts, with those of LUMA_TEST_SKIPPED. Exit code: the failures.
 """
 import os
 import subprocess
@@ -81,7 +81,8 @@ def main(bridge, *arguments):
     skip(waiting, "a display driver logged an error")
     if failed:
         print(f"The runs were ended at a display driver's error:\n{errors}")
-    failures = RunTools.report({run: read_result(run, codes.get(run, 1)) for run, *_ in runs}, since, [])
+    skipped = os.environ.get("LUMA_TEST_SKIPPED")
+    failures = RunTools.report({run: read_result(run, codes.get(run, 1)) for run, *_ in runs}, since, [skipped] if skipped else [])
     RunTools.remove_replacements()
     return failures
 

@@ -9,7 +9,7 @@ import Builds
 from Runner import APP, BUILDS, LAYER, OUT, SOURCE, X86, build, check, check_builds, do_runs, make_folder
 
 SHADERS = [("FullscreenVS", "vs", "Scene.hlsl"), *((name, "ps", "Scene.hlsl") for name in ("ScenePS", "ReferencePS", "TaaPS", "MarkerPS")), *((name, "cs", "Scene.hlsl") for name in ("TaaCS", "MarkerCS"))]
-APP_SOURCE, REFUSING_SOURCE = (os.path.join(SOURCE, file) for file in ("VulkanSrTest.cpp", "RefusingFsr.cpp"))
+APP_SOURCE, DXVK_SOURCE, REFUSING_SOURCE = (os.path.join(SOURCE, file) for file in ("VulkanSrTest.cpp", "Dxvk9SrTest.cpp", "RefusingFsr.cpp"))
 # And the provider each must get: a run named after one chooses it (Luma TAA at each quality), the others leave it to Auto.
 # nodll: without the upscalers' dlls. olddll: FSR's is one without its functions. noextensions: the device has only what the game asks for, and the module has no Luma TAA.
 # refusing: without DLSS's dll, and FSR's makes no context for an output 1280 wide. failing: FSR 3 is chosen, and none of its draws works. lumataa: Luma leaves the game's device alone.
@@ -53,10 +53,17 @@ RUNS = {
 # the queue's wait with the helper (hangfences). It needs 30 seconds to prepare DLSS, can't, or ends each time it tries. The app destroys its device while the helper
 # has a draw, or owes only the reply.
 HELPERS = ("killed", "version", "late", "refuse", "slow", "die", "hang", "hangpresent", "hangfences", "prepare", "preparerefused", "prepareends", "destroy", "noreply")
+# A D3D9 game on DXVK 3 and, with DXVK_OLD set to the folder of a 32 bit d3d9.dll, on 2.x
+DXVK = {"d3d9": os.path.join(os.environ["DXVK"], "x32") if "DXVK" in os.environ else None, "d3d9old": os.environ.get("DXVK_OLD")} if X86 else {}
+DXVK_HELPERS = ("slow", "die", "hang", "hangpresent", "hangfences", "prepare", "destroy", "noreply")
 MEASURE = [] if X86 else ["nvidia-measurepublishing"]
 if X86:  # The upscalers are the helper's, for D3D11, where FSR 3 needs no dll: the runs about the Vulkan ones are left out
     RUNS = {name: "FSR 3" if name.endswith("nodll") else provider for name, provider in RUNS.items() if not name.endswith(("olddll", "refusing", "failing", "combined", "rdna2", "lite"))}
     RUNS |= {f"{gpu}-{helper}": "DLSS" for gpu in ("nvidia", "amd") for helper in HELPERS if (gpu, helper) != ("amd", "killed")}
+    RUNS |= {f"{gpu}-{version}": {"nvidia": "DLSS", "amd": "FSR 3"}[gpu] for gpu in ("nvidia", "amd") for version, folder in DXVK.items() if folder}
+    # After a new build of the helper, the driver has to compile its shaders first, which takes up to half a minute
+    RUNS |= {f"nvidia-{version}fsr4": "FSR 4" for version, folder in DXVK.items() if folder}
+    RUNS |= {f"{gpu}-{version}{helper}": "DLSS" for gpu in ("nvidia", "amd") for version, folder in DXVK.items() if folder for helper in DXVK_HELPERS}
 
 
 # The same helper in a 64 bit app, for the validation layer: VulkanSrBridgeTest's Development build, with the helper and the SDKs of the 32 bit one's Publishing build
@@ -85,14 +92,15 @@ def do_run(name):
     built = os.path.join(BRIDGE_HELPERS[1] if bridge else BUILDS["Publishing"], "Luma", "Bin")
     # Development's DLSS writes its state over the image
     upscalers = () if name.endswith("nodll") else ("FidelityFXSR", "XeSS") if name.endswith("refusing") else ("DLSS", "FidelityFXSR", "XeSS")
-    app = [os.path.join(OUT, (BRIDGE_APP if bridge else "VulkanSrTest") + ".exe")]
-    files = [os.path.join(OUT, shader + ".spv") for shader, *_ in SHADERS]
+    dxvk = next((version for version in ("d3d9old", "d3d9") if mode.startswith(version)), None)
+    app = [os.path.join(OUT, "Dxvk9SrTest.exe"), os.path.join(DXVK[dxvk], "d3d9.dll")] if dxvk else [os.path.join(OUT, (BRIDGE_APP if bridge else "VulkanSrTest") + ".exe")]
+    files = [os.path.join(SOURCE, file) for file in ("Scene9.hlsl", "Surface.hlsl")] if dxvk else [os.path.join(OUT, shader + ".spv") for shader, *_ in SHADERS]
     folder = make_folder(name, app, files, [*libraries, *([] if X86 else [os.path.join(OUT, "RefusingFsr.dll")])],
                          [os.path.join(built, upscaler) for upscaler in upscalers])
     if bridge:
         for file in (BRIDGE, os.path.join(BRIDGE_HELPERS[0], "Luma-Upscaler.exe")):
             shutil.copy2(file, folder)
-    if mode.removeprefix("bridge") in HELPERS[1:]:
+    if mode.removeprefix(dxvk or "bridge") in HELPERS[1:]:
         shutil.copy2(os.path.join(OUT, "helper", "Fake-Upscaler.exe"), folder)
     dlls = os.path.join(folder, "Luma", "Bin")
     if name.endswith("olddll"):
@@ -111,11 +119,11 @@ if unknown := set(runs) - set(known + MEASURE):
 if not has_bridge and any("-bridge" in name for name in runs):
     sys.exit("Build Tools\\VulkanSrBridgeTest x64 Development-Release, and Tools\\VulkanSrTest Win32")
 check_builds(runs)
-build(SHADERS, [(APP_SOURCE, APP), *([] if X86 else [(REFUSING_SOURCE, LAYER)])])
+build(SHADERS, [(APP_SOURCE, APP), (DXVK_SOURCE, (*APP, "d3dcompiler.lib")) if X86 else (REFUSING_SOURCE, LAYER)])
 if X86 or any("-bridge" in name for name in runs):
     os.makedirs(os.path.join(OUT, "helper"), exist_ok=True)
     Builds.build_programs([Builds.Program("Fake-Upscaler.exe", (os.path.join(SOURCE, "FakeUpscaler.cpp"),), ("/O2", "/I", Builds.CORE), ("d3d11.lib", "dxgi.lib"))], {"x64": os.path.join(OUT, "helper")}, {"x64": ("x64", ())})
 if any("-bridge" in name for name in runs):
     options = ("/O2", "/external:W0", "/external:I", os.path.join(Builds.LUMA2, "External", "Vulkan"), "/I", Builds.CORE, "/DLUMA_USE_SR_BRIDGE=1")
     Builds.build_programs([Builds.Program(BRIDGE_APP + ".exe", (APP_SOURCE,), options, ("user32.lib",))], {"x64": OUT}, {"x64": ("x64", ())})
-do_runs(runs, do_run, skipped=[] if sys.argv[1:] else [*([] if X86 or has_bridge else ["the bridge runs, VulkanSrBridgeTest and the Win32 VulkanSrTest aren't built"])])
+do_runs(runs, do_run, dxvk=[run for run in runs if "-d3d9" in run], skipped=[] if sys.argv[1:] else [*([] if X86 or has_bridge else ["the bridge runs, VulkanSrBridgeTest and the Win32 VulkanSrTest aren't built"]), *(f"the {version} runs, {variable} isn't set" for version, variable in (("d3d9", "DXVK"), ("d3d9old", "DXVK_OLD")) if version in DXVK and not DXVK[version])])

@@ -257,14 +257,26 @@ VkResult VKAPI_CALL DetourCreateInstance(const VkInstanceCreateInfo* create_info
 
    VkResult result = VK_ERROR_INITIALIZATION_FAILED;
    uint32_t api_version = VK_API_VERSION_1_0;
+   std::optional<Effects::FG::Vulkan::AdaptedApplication> application;
    {
       Scope::Guard scope;
-      result = CreateInstanceWithRequirements(next_create, next_gipa, is_layer ? link_info : nullptr, create_info, allocator, instance, &api_version);
+      // As a layer there's no frame generation
+      if (create_info->pApplicationInfo)
+         application = Effects::FG::Vulkan::AdaptApplication(*create_info->pApplicationInfo, !is_layer, Display::Swapchain::ManagesOutput(Display::Swapchain::GetMode()));
+      VkInstanceCreateInfo used_info = *create_info;
+      if (application)
+         used_info.pApplicationInfo = &application->info;
+      result = CreateInstanceWithRequirements(next_create, next_gipa, is_layer ? link_info : nullptr, &used_info, allocator, instance, &api_version);
    }
    // In the hook, the loader can find Luma's layer during the call, which registers the instance
    if (result == VK_SUCCESS && instance && *instance && (is_layer || !Vulkan::IsLayer()))
    {
-      Vulkan::RegisterInstance(*instance, next_gipa, api_version);
+      Vulkan::RegisterInstance(*instance, next_gipa, api_version, create_info->pApplicationInfo);
+      if (const std::shared_ptr<InstanceDispatch> dispatch = application ? Vulkan::FindInstance(*instance) : nullptr)
+      {
+         dispatch->is_dxvk_untold = true;
+         dispatch->asked_for_nvidia = application->asked_for_nvidia;
+      }
       Validation::Vulkan::WatchAddresses(*instance, next_gipa);
       Log::Info("Vulkan: instance {} created ({})", static_cast<void*>(*instance), is_layer ? "layer" : "hook");
    }
@@ -360,6 +372,48 @@ VkResult VKAPI_CALL DetourGetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice p
    return Display::Swapchain::Vulkan::GetSdrFormats([&](uint32_t* all, VkSurfaceFormat2KHR* found) { return next(physical_device, surface, all, found); }, count, formats);
 }
 
+// With VK_KHR_swapchain_mutable_format, DXVK writes its swapchain through sRGB views: linear values in an upgraded image. Without, it passes on
+// what the game wrote. What frame generation can't run with is hidden too, and BindsDxvkThroughSets's.
+VkResult VKAPI_CALL DetourEnumerateDeviceExtensionProperties(VkPhysicalDevice physical_device, const char* layer, uint32_t* count, VkExtensionProperties* properties)
+{
+   const std::shared_ptr<InstanceDispatch> dispatch = Vulkan::FindInstance(physical_device);
+   if (!dispatch || !dispatch->enumerate_device_extension_properties)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   const PFN_vkEnumerateDeviceExtensionProperties next = dispatch->enumerate_device_extension_properties;
+   if (layer || !dispatch->is_dxvk || !IsFollowed() || Vulkan::IsProviderCall(_ReturnAddress()))
+      return next(physical_device, layer, count, properties);
+   std::vector<std::string_view> hidden = Effects::FG::Vulkan::GetHiddenExtensions(physical_device, *dispatch);
+   if (Display::Swapchain::UpgradesBuffer())
+      hidden.push_back(VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME);
+   const bool sets = Vulkan::BindsDxvkThroughSets();
+   if (sets)
+      hidden.insert(hidden.end(), {VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME});
+   if (static std::atomic<bool> told = false; !told.exchange(true))
+   {
+      const char* const reason = sets ? "the mod runs code at the game's draws" : "the mod runs no code at the game's draws";
+      Log::Info("Vulkan: DXVK binds {} ({})", sets ? "through descriptor sets, its descriptor heaps and buffers are off" : "as it chooses",
+         Vulkan::GetRequirementOptions().dxvk_sets ? "the mod's choice" : reason);
+   }
+   if (hidden.empty())
+      return next(physical_device, layer, count, properties);
+   uint32_t found_count = 0;
+   if (const VkResult result = next(physical_device, nullptr, &found_count, nullptr); result != VK_SUCCESS)
+      return result;
+   std::vector<VkExtensionProperties> found(found_count);
+   if (const VkResult result = next(physical_device, nullptr, &found_count, found.data()); result < VK_SUCCESS)
+      return result;
+   found.resize(found_count);
+   std::erase_if(found, [&](const VkExtensionProperties& extension) { return std::ranges::contains(hidden, std::string_view(extension.extensionName)); });
+   if (!properties)
+   {
+      *count = uint32_t(found.size());
+      return VK_SUCCESS;
+   }
+   *count = std::min(*count, uint32_t(found.size()));
+   std::copy_n(found.begin(), *count, properties);
+   return *count < found.size() ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
 VkResult VKAPI_CALL DetourCreateDevice(VkPhysicalDevice physical_device, const VkDeviceCreateInfo* create_info,
    const VkAllocationCallbacks* allocator, VkDevice* device)
 {
@@ -385,6 +439,7 @@ VkResult VKAPI_CALL DetourCreateDevice(VkPhysicalDevice physical_device, const V
    {
       Scope::Guard scope;
       created = CreateDeviceWithRequirements(next_create, instance_dispatch.get(), is_layer ? link_info : nullptr, physical_device, *create_info, allocator, device);
+      Effects::FG::Vulkan::RestoreEnvironment();
    }
    if (created.result != VK_SUCCESS || !device || !*device)
       return created.result;
@@ -868,6 +923,7 @@ PFN_vkVoidFunction LookupInstanceDetour(std::string_view name)
    LUMA_DETOUR(DestroySurfaceKHR)
    LUMA_DETOUR(GetPhysicalDeviceSurfaceFormatsKHR)
    LUMA_DETOUR(GetPhysicalDeviceSurfaceFormats2KHR)
+   LUMA_DETOUR(EnumerateDeviceExtensionProperties)
    LUMA_DETOUR(CreateDevice)
    // What it returns is for all the devices of the instance, with frame generation or without
    if (PFN_vkVoidFunction detour = Effects::FG::IsNeeded() ? LookupFrameGenerationDetour(name) : nullptr)

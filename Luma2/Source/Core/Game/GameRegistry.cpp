@@ -37,6 +37,7 @@
 #include "Resources/TextureLoader.hpp"
 #include "Resources/ResourceUpgrades.hpp"
 #include "Resources/Vulkan/VulkanResourceDatabase.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "Shaders/ShaderPatching.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShadersModule.hpp"
@@ -157,7 +158,8 @@ void SetOptions(const Options& options)
    declarations.device_data = options.device_data;
    Hooks::Vulkan::SetRequirementOptions({.upscalers = options.vulkan.upscalers || options.sr.enable || options.fg.enable,
       .low_latency = options.low_latency.enable,
-      .frame_generation = options.fg.enable});
+      .frame_generation = options.fg.enable,
+      .dxvk_sets = options.vulkan.dxvk_sets});
    declarations.supported_apis = options.supported_apis;
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
    if (options.sr.enable && options.supported_apis.Has(Api::Vulkan) && !System::Modules::IsWine())
@@ -232,7 +234,12 @@ bool HasD3D12DrawCallbacks()
 
 Vulkan::DrawCallback FindVulkanDrawCallback(uint32_t hash)
 {
-   const auto it = declarations.vulkan_draw_callbacks.find(hash);
+   auto it = declarations.vulkan_draw_callbacks.find(hash);
+   if (it == declarations.vulkan_draw_callbacks.end() && !declarations.vulkan_draw_callbacks.empty())
+   {
+      if (const uint32_t key_hash = Shaders::DxvkBindings::GetKeyHash(hash))
+         it = declarations.vulkan_draw_callbacks.find(key_hash);
+   }
    return it != declarations.vulkan_draw_callbacks.end() ? it->second : nullptr;
 }
 

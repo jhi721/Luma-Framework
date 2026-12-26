@@ -205,6 +205,15 @@ void SetRequirementOptions(const RequirementOptions& options)
    requirement_options = options;
 }
 
+const RequirementOptions& GetRequirementOptions() { return requirement_options; }
+
+bool BindsDxvkThroughSets()
+{
+   const Functions functions = Game::Registry::GetVulkanEventFunctions();
+   return requirement_options.dxvk_sets.value_or(
+      Game::Registry::HasVulkanDrawCallbacks() || functions[size_t(Function::Draw)] || functions[size_t(Function::Dispatch)]);
+}
+
 InstanceRequirements::InstanceRequirements(const VkInstanceCreateInfo& game_info, PFN_vkGetInstanceProcAddr next_gipa) : info(game_info)
 {
    application = game_info.pApplicationInfo ? *game_info.pApplicationInfo : VkApplicationInfo{.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO};

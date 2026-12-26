@@ -590,6 +590,34 @@ bool Game::Registry::HasVulkanDrawCallbacks()
    return draws;
 }
 
+Hooks::Vulkan::Functions draw_events;
+
+Hooks::Vulkan::Functions Game::Registry::GetVulkanEventFunctions()
+{
+   return draw_events;
+}
+
+void CheckDxvkSets()
+{
+   const bool had_draws = std::exchange(draws, false);
+   Hooks::Vulkan::SetRequirementOptions({});
+   Check(!Hooks::Vulkan::BindsDxvkThroughSets(), "DXVK's descriptors: its own choice for a module without code at the game's draws");
+   draw_events.set(size_t(Hooks::Vulkan::Function::Copy));
+   Check(!Hooks::Vulkan::BindsDxvkThroughSets(), "DXVK's descriptors: and for one with code at its copies");
+   draw_events.set(size_t(Hooks::Vulkan::Function::Draw));
+   Check(Hooks::Vulkan::BindsDxvkThroughSets(), "DXVK's descriptors: sets for an event of a draw command");
+   draw_events.reset();
+   draws = true;
+   Check(Hooks::Vulkan::BindsDxvkThroughSets(), "DXVK's descriptors: sets for draw callbacks");
+   Hooks::Vulkan::SetRequirementOptions({.dxvk_sets = false});
+   Check(!Hooks::Vulkan::BindsDxvkThroughSets(), "DXVK's descriptors: not when the module says no");
+   draws = false;
+   Hooks::Vulkan::SetRequirementOptions({.dxvk_sets = true});
+   Check(Hooks::Vulkan::BindsDxvkThroughSets(), "DXVK's descriptors: sets when the module says so");
+   Hooks::Vulkan::SetRequirementOptions({});
+   draws = had_draws;
+}
+
 void CheckOptional()
 {
    const auto has = [](const Result& result, const char* extension, VkStructureType type) {
@@ -748,7 +776,7 @@ int main()
    result = Create(&features11, {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME});
    Check(result.pushes_on && result.pushes_reported && !buffers.descriptorBufferPushDescriptors, "descriptor buffers: pushes next to them, in a copy");
 
-   // VkPhysicalDeviceDescriptorHeapFeaturesEXT
+   // VkPhysicalDeviceDescriptorHeapFeaturesEXT, as DXVK has them
    struct
    {
       VkStructureType sType = VkStructureType(1000135009);
@@ -939,6 +967,7 @@ int main()
    Hooks::Vulkan::SetRequirementOptions({});
    features11.pNext = features12.pNext = features13.pNext = nullptr;
    CheckAdditions(&features12);
+   CheckDxvkSets();
 
    std::printf("  %d failures\n", failures);
    return failures;

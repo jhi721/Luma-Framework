@@ -152,6 +152,22 @@ UpgradeInfo MakeUpgrade(const TextureInfo& game)
    return upgrade;
 }
 
+// DXVK makes its swapchain after a D3D9 game's targets, at the first present and at the one after a reset. It will have the size of its window.
+FrameState GetState(const DeviceDispatch& dispatch)
+{
+   FrameState frame = GetFrameState(dispatch.device);
+   const std::shared_ptr<Hooks::Vulkan::InstanceDispatch> instance = Hooks::Vulkan::FindInstance(dispatch.physical_device);
+   const HWND window = instance && instance->is_dxvk ? Hooks::Vulkan::GetLastSurfaceWindow() : nullptr;
+   RECT client = {};
+   if (!window || !GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0)
+      return frame;
+   frame.render = frame.output = {uint32_t(client.right), uint32_t(client.bottom)};
+   MONITORINFO monitor = {.cbSize = sizeof(monitor)};
+   if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor))
+      frame.display = {uint32_t(monitor.rcMonitor.right - monitor.rcMonitor.left), uint32_t(monitor.rcMonitor.bottom - monitor.rcMonitor.top)};
+   return frame;
+}
+
 // What the image becomes if nothing stands against it
 std::optional<UpgradeInfo> GetWanted(const DeviceDispatch& dispatch, const DeviceState& state, const VkImageCreateInfo& info)
 {
@@ -163,7 +179,7 @@ std::optional<UpgradeInfo> GetWanted(const DeviceDispatch& dispatch, const Devic
       return MakeUpgrade(game);
    if (game.format == DXGI_FORMAT_UNKNOWN)
       return std::nullopt;
-   return GetUpgradeInfo(game, GetFrameState(dispatch.device), {.format_only = true});
+   return GetUpgradeInfo(game, GetState(dispatch), {.format_only = true});
 }
 
 VkFormat GetRealFormat(const VkImageCreateInfo& info, const TextureInfo& upgraded)
@@ -343,6 +359,11 @@ void OnCreateDevice(VkDevice device)
    state->device = device;
    state->functions = dispatch->functions;
    state->upgrades = Mirrors::IsNeeded();
+   // Its Reset moves the window behind the game's back, and nothing in Vulkan tells the back buffer from other targets
+   if (const uint32_t version = instance->engine_version; state->upgrades && instance->is_dxvk && version < VK_MAKE_API_VERSION(0, 2, 0, 0) && GetModuleHandleW(L"d3d9.dll"))
+      Log::Warning("Upgrades: DXVK {}.{}.{} gives a D3D9 game's window its old size back when the game leaves exclusive fullscreen. If that has another aspect ratio than the "
+                   "game's resolution, its render targets aren't upgraded, and HDR is clipped, until the game sets its resolution again. DXVK 2.0 and later don't do it.",
+         VK_API_VERSION_MAJOR(version), VK_API_VERSION_MINOR(version), VK_API_VERSION_PATCH(version));
    state->storage_without_format = dispatch->creation.HasStorageWithoutFormat();
    instance->get_physical_device_memory_properties(dispatch->physical_device, &state->memory);
    for (const VkQueueFamilyProperties& family : instance->GetQueueFamilies(dispatch->physical_device))
@@ -486,7 +507,7 @@ void ImageRequest::Upgrade(const DeviceDispatch& dispatch)
    if (learned)
    {
       origin = *learned;
-      wanted = origin.kind == Chains::OriginKind::Seed ? GetUpgradeInfo(Describe(game), GetFrameState(dispatch.device), {.force_format = true, .format_only = true}) : MakeUpgrade(Describe(game));
+      wanted = origin.kind == Chains::OriginKind::Seed ? GetUpgradeInfo(Describe(game), GetState(dispatch), {.force_format = true, .format_only = true}) : MakeUpgrade(Describe(game));
    }
    std::optional<Math::uint2> size = GetNewSize(dispatch, game);
    if (!wanted && !size)

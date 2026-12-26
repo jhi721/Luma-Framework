@@ -15,7 +15,7 @@ SHADERS = {
 }
 DEFINES = {"SubSecondPS": ["-DSUBPASS_INPUT"]}
 OPTIONS = ("/O2", "/external:W0", "/external:I", os.path.join(LUMA2, "External", "Vulkan"))
-APPS = ["VulkanCaptureTest", "VulkanToolsTest", "UpgradeTest", "LateTest"]
+APPS = ["VulkanCaptureTest", "VulkanToolsTest", "UpgradeTest", "LateTest", *(["DxvkCaptureTest"] if "DXVK" in os.environ else [])]
 
 commands = [([DXC, "-nologo", "-spirv", *DEFINES.get(name, []), "-fspv-target-env=vulkan1.0", "-T", name[-2:].lower() + "_6_0", "-E", name], file, name) for file, names in SHADERS.items() for name in names.split()]
 commands.append(([DXC, "-nologo", "-spirv", "-Wno-misplaced-attributes", "-fspv-target-env=vulkan1.2", "-T", "lib_6_3"], "Tools", "RayGen"))

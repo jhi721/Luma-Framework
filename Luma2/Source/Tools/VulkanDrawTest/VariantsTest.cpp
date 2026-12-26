@@ -844,6 +844,15 @@ void TestChecks(HMODULE luma)
    char error[256] = {};
    Get<void (*)(const char*, char*, size_t)>(luma, "LumaVariantsPurple")("Both", error, sizeof(error));
    Report(std::string_view(error) == "it writes no color of 32 bit floats", "the trace's purple isn't written to another entry point's outputs", error);
+   const auto move = Get<void (*)(const char*, uint32_t, char*, size_t)>(luma, "LumaVariantsDxvk");
+   move("DxvkLightPS", 16, error, sizeof(error));
+   Report(!*error, "a struct of D3D9 constants that DXVK has in a row", error);
+   move("DxvkLightPS", 0, error, sizeof(error));
+   Report(!*error, "the same where DXVK only has their number", error);
+   move("DxvkLightPS", 32, error, sizeof(error));
+   Report(std::string_view(error).contains("which DXVK has apart"), "one that it has apart is refused", error);
+   move("DxvkArrayPS", 16, error, sizeof(error));
+   Report(std::string_view(error).contains("isn't a single resource"), "an array of textures is refused", error);
    for (const auto& [name, what] : {std::pair("OtherInputPS", "an input the game's doesn't have"), std::pair("WritingPS", "a write to a buffer the game's only reads"),
            std::pair("ImagePS", "a storage image where the game's has a texture"), std::pair("MissingPS", "a buffer the game's doesn't have"), std::pair("PlainCS", "a stage the game's module doesn't have")})
       Report(!fits("VariantsGame", name), std::string(what) + " is refused");

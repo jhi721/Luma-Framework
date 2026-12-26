@@ -74,6 +74,7 @@ struct
    std::function<void()> on_destroyed; // On another thread, as soon as the driver's swapchain is gone
    std::set<VkSemaphore> semaphores;
    bool has_providers = false; // They can be made
+   bool is_layer = false;
    uint32_t vendor = 0x10DE;
    std::vector<std::weak_ptr<const void>> depths; // Of each frame with inputs
    bool are_fences_done = false;
@@ -411,37 +412,74 @@ std::string GetPlanReason()
    return FG::GetRuntimeInfo().unavailable_reason;
 }
 
-// What a game that uses an extension the providers refuse is told
+// What DXVK doesn't find on the device, and what a game that uses it all the same is told
 void TestExtensions()
 {
    std::printf("the extensions\n");
    const Hooks::Vulkan::InstanceDispatch instance = CreateInstance();
-   Launch(FG::Provider::Auto);
+   const auto get_hidden = [&](FG::Provider provider, bool on = true) {
+      Launch(provider, on);
+      std::string hidden;
+      for (const std::string_view extension : {"VK_wait", "VK_id"})
+      {
+         if (std::ranges::contains(FG::Vulkan::GetHiddenExtensions(VK_NULL_HANDLE, instance), extension))
+            hidden += extension;
+      }
+      return hidden;
+   };
+   Check(get_hidden(FG::Provider::Auto).empty(), "none is hidden in a build without a provider");
    world.has_providers = true;
+   Check(get_hidden(FG::Provider::Auto) == "VK_waitVK_id", "those of each provider that Auto may take");
+   Check(get_hidden(FG::Provider::DlssG) == "VK_wait", "those of the picked provider alone");
+   Check(get_hidden(FG::Provider::DlssG, false).empty(), "none when frame generation is off");
+   world.native_fg = true;
+   Check(get_hidden(FG::Provider::Auto).empty(), "none with the game's own frame generation");
+   world.native_fg = false;
+   world.is_layer = true;
+   Check(get_hidden(FG::Provider::Auto).empty(), "none when Luma is a layer, which generates nothing");
+   world.is_layer = false;
+   get_hidden(FG::Provider::Auto);
    Check(Plan(instance) == "DLSS-GXeSS-FGFSR FG", "every provider for a game that uses none of them, in D3D's order for the card");
    Check(!world.prepared_early && world.prepared == "DLSS-GXeSS-FGFSR FG", "each SDK is loaded when its provider's turn comes: another vendor's may not be needed");
    Check(Plan(instance, {"VK_id"}) == "DLSS-G" && GetPlanReason() == "FSR FG isn't available, the game uses VK_id", "one that refuses a game's extension is left out, with the reason");
    Check(Plan(instance, {"VK_other", "VK_wait"}).empty() && GetPlanReason() == "FSR FG isn't available, the game uses VK_wait", "none for a game that waits for its presents, with the reason");
-   world.obstacles = {{FG::Type::XeSSFG, "no library"}, {FG::Type::FsrFg, "no library"}};
-   Check(Plan(instance, {"VK_id"}) == "DLSS-G" && GetPlanReason() == "FSR FG isn't available, no library" && world.prepared == "DLSS-G", "one that can't start here isn't tried, and the reason is why it can't start");
+   world.obstacles = {{FG::Type::XeSSFG, "no library"}};
+   Check(get_hidden(FG::Provider::Auto) == "VK_waitVK_id", "with FSR's library there, FSR's are hidden behind DLSS-G too");
+   world.obstacles[FG::Type::FsrFg] = "no library";
+   Check(get_hidden(FG::Provider::Auto) == "VK_wait", "one that can't start here hides nothing");
+   Check(Plan(instance, {"VK_id"}) == "DLSS-G" && GetPlanReason() == "FSR FG isn't available, no library" && world.prepared == "DLSS-G", "nor is it tried, and the reason is why it can't start");
+   world.obstacles[FG::Type::DlssG] = "no library";
+   Check(get_hidden(FG::Provider::Auto).empty(), "none is hidden when nothing can start");
    world.obstacles.clear();
    world.has_providers = false;
 }
 
-void TestVendors()
+// NVIDIA's presents would hang where the driver knows of DXVK
+void TestDxvk()
 {
 #if defined(LUMA_USE_FG_BRIDGE)
-   constexpr const char *ALL_ON_NVIDIA = "DLSS-GFSR FG", *ALL_ON_AMD = "FSR FGDLSS-G";
+   constexpr const char *ALL_ON_NVIDIA = "DLSS-GFSR FG", *TOLD_ON_NVIDIA = "", *ALL_ON_AMD = "FSR FGDLSS-G", *LAST = "FSR FG";
 #else
-   constexpr const char *ALL_ON_NVIDIA = "DLSS-GXeSS-FGFSR FG", *ALL_ON_AMD = "FSR FGXeSS-FGDLSS-G";
+   constexpr const char *ALL_ON_NVIDIA = "DLSS-GXeSS-FGFSR FG", *TOLD_ON_NVIDIA = "XeSS-FGFSR FG", *ALL_ON_AMD = "FSR FGXeSS-FGDLSS-G", *LAST = "DLSS-G";
 #endif
    Launch(FG::Provider::Auto);
    world.has_providers = true;
-   const Hooks::Vulkan::InstanceDispatch instance = CreateInstance();
-   Check(Plan(instance) == ALL_ON_NVIDIA, "the order of the providers on NVIDIA's GPU");
+   Hooks::Vulkan::InstanceDispatch instance = CreateInstance();
+   instance.is_dxvk = true;
+   const std::string reason = std::string(LAST) + " isn't available, it was picked after the game's start: restart the game";
+   Check(Plan(instance) == TOLD_ON_NVIDIA && GetPlanReason() == reason, "DXVK: none that would hang on NVIDIA's GPU where the driver knows of it, with the reason");
    world.vendor = 0x1002;
-   Check(Plan(instance) == ALL_ON_AMD, "and on AMD's");
+   Check(Plan(instance) == ALL_ON_AMD, "DXVK: on AMD's they can start");
    world.vendor = 0x10DE;
+   instance.is_dxvk_untold = true;
+   Check(Plan(instance) == ALL_ON_NVIDIA, "DXVK: and on NVIDIA's where the driver doesn't");
+   const VkApplicationInfo application = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pEngineName = "DXVK"};
+   Check(FG::Vulkan::AdaptApplication(application, true, false).has_value(), "DXVK: the driver isn't told of it when one that would hang may start");
+   Check(!FG::Vulkan::AdaptApplication(application, false, false), "DXVK: it is as a layer, without Luma's output");
+   world.obstacles = {{FG::Type::DlssG, "no library"}, {FG::Type::FsrFg, "no library"}};
+   Check(!FG::Vulkan::AdaptApplication(application, true, false), "DXVK: it is when none can");
+   Check(FG::Vulkan::AdaptApplication(application, true, true).has_value(), "DXVK: it isn't when Luma picks the output, whose HDR would be lost");
+   world.obstacles.clear();
    world.has_providers = false;
 }
 
@@ -1023,6 +1061,13 @@ bool FG::MigrateSettings() // SettingsStorageTest has it
    return false;
 }
 
+std::optional<VkApplicationInfo> FG::Vulkan::AdaptDxvk(const VkApplicationInfo& application, bool)
+{
+   return application;
+}
+
+void FG::Vulkan::RestoreDxvk() {}
+
 #if defined(LUMA_USE_FG_BRIDGE)
 std::unique_ptr<FG::Vulkan::Provider> FG::Vulkan::CreateBridge(Type type)
 {
@@ -1052,7 +1097,7 @@ Scope::Guard::~Guard() {}
 
 bool Vulkan::IsLayer()
 {
-   return false;
+   return world.is_layer;
 }
 
 void Vulkan::WatchProviderCalls() {}
@@ -1074,7 +1119,7 @@ int main()
    setvbuf(stdout, nullptr, _IONBF, 0); // A crash comes after the last check
    FG::SetOptions({.enable = true});
    FG::Register();
-   TestVendors();
+   TestDxvk();
 #if !defined(LUMA_USE_FG_BRIDGE) // The rest is the same in a build for 32 bit games
    TestExtensions();
    TestCreation();
