@@ -2,6 +2,7 @@
 
 #include "Handlers/Vulkan/VulkanMemoryHandlers.hpp"
 #include "Hooks/HookScope.hpp"
+#include "Hooks/ThirdPartyModules.hpp"
 #include "Hooks/Vulkan/VulkanDetours.hpp"
 #include "Hooks/Vulkan/VulkanExportHooks.hpp"
 
@@ -61,7 +62,7 @@ VkResult VKAPI_CALL DetourMapMemory(VkDevice device, VkDeviceMemory memory, VkDe
       return VK_ERROR_DEVICE_LOST;
    if (Scope::IsActive())
       return dispatch->functions.MapMemory(device, memory, offset, size, flags, data);
-   return Handlers::Vulkan::MapMemory(*dispatch, device, memory, offset, size, flags, data, caller);
+   return Handlers::Vulkan::MapMemory(*dispatch, device, memory, offset, size, flags, data, ThirdPartyModules::IsMiddleware(caller));
 }
 
 void VKAPI_CALL DetourUnmapMemory(VkDevice device, VkDeviceMemory memory)
@@ -71,7 +72,7 @@ void VKAPI_CALL DetourUnmapMemory(VkDevice device, VkDeviceMemory memory)
    if (!dispatch)
       return;
    if (!Scope::IsActive())
-      Handlers::Vulkan::PreUnmapMemory(*dispatch, device, memory, caller);
+      Handlers::Vulkan::PreUnmapMemory(*dispatch, device, memory, ThirdPartyModules::IsMiddleware(caller));
    dispatch->functions.UnmapMemory(device, memory);
 }
 
@@ -83,7 +84,7 @@ VkResult VKAPI_CALL DetourMapMemory2(VkDevice device, const VkMemoryMapInfoKHR* 
       return VK_ERROR_DEVICE_LOST;
    if (Scope::IsActive())
       return dispatch->functions.MapMemory2(device, info, data);
-   return Handlers::Vulkan::MapMemory2(*dispatch, device, info, data, caller);
+   return Handlers::Vulkan::MapMemory2(*dispatch, device, info, data, ThirdPartyModules::IsMiddleware(caller));
 }
 
 VkResult VKAPI_CALL DetourUnmapMemory2(VkDevice device, const VkMemoryUnmapInfoKHR* info)
@@ -93,7 +94,7 @@ VkResult VKAPI_CALL DetourUnmapMemory2(VkDevice device, const VkMemoryUnmapInfoK
    if (!dispatch)
       return VK_ERROR_DEVICE_LOST;
    if (!Scope::IsActive())
-      Handlers::Vulkan::PreUnmapMemory2(*dispatch, device, info, caller);
+      Handlers::Vulkan::PreUnmapMemory2(*dispatch, device, info, ThirdPartyModules::IsMiddleware(caller));
    return dispatch->functions.UnmapMemory2(device, info);
 }
 

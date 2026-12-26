@@ -16,11 +16,11 @@ VkResult CreateBuffer(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice de
 void GetDeviceBufferMemoryRequirements(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, const VkDeviceBufferMemoryRequirements* info, VkMemoryRequirements2* requirements);
 VkResult BindBufferMemory(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset);
 VkResult BindBufferMemory2(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, uint32_t count, const VkBindBufferMemoryInfo* infos);
-// `caller` of the next four is the call's return address
-VkResult MapMemory(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void** data, const void* caller);
-void PreUnmapMemory(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, VkDeviceMemory memory, const void* caller);
-VkResult MapMemory2(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, const VkMemoryMapInfoKHR* info, void** data, const void* caller);
-void PreUnmapMemory2(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, const VkMemoryUnmapInfoKHR* info, const void* caller);
+// `is_middleware` of the next four: a call of a super resolution or frame generation library, whose mappings aren't the game's
+VkResult MapMemory(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void** data, bool is_middleware);
+void PreUnmapMemory(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, VkDeviceMemory memory, bool is_middleware);
+VkResult MapMemory2(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, const VkMemoryMapInfoKHR* info, void** data, bool is_middleware);
+void PreUnmapMemory2(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, const VkMemoryUnmapInfoKHR* info, bool is_middleware);
 void PreFlushMappedMemoryRanges(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, uint32_t count, const VkMappedMemoryRange* ranges);
 void PreInvalidateMappedMemoryRanges(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, uint32_t count, const VkMappedMemoryRange* ranges);
 VkDeviceAddress GetBufferDeviceAddress(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, const VkBufferDeviceAddressInfo* info);

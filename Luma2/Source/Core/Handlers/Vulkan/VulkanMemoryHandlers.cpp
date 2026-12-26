@@ -1,7 +1,6 @@
 #include "Handlers/Vulkan/VulkanMemoryHandlers.hpp"
 
 #include "Handlers/Vulkan/VulkanHandlersInternal.hpp"
-#include "Hooks/ThirdPartyModules.hpp"
 #include "Resources/Vulkan/VulkanBufferCopies.hpp"
 #include "Resources/Vulkan/VulkanHeapTail.hpp"
 #include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
@@ -27,9 +26,9 @@ VkDeviceSize GetSizeToMap(const DeviceDispatch& dispatch, VkDeviceSize size, VkM
 }
 
 // Before the driver's call, which is named `function`
-void OnUnmap(const DeviceDispatch& dispatch, VkDevice device, VkDeviceMemory memory, [[maybe_unused]] const char* function, const void* caller)
+void OnUnmap(const DeviceDispatch& dispatch, VkDevice device, VkDeviceMemory memory, [[maybe_unused]] const char* function, bool is_middleware)
 {
-   if (!Hooks::ThirdPartyModules::IsMiddleware(caller))
+   if (!is_middleware)
       Notify(&GameEvents::on_unmap, device, memory);
    if (!dispatch.objects)
       return;
@@ -161,7 +160,7 @@ VkResult BindBufferMemory2(const DeviceDispatch& dispatch, VkDevice device, uint
    return result;
 }
 
-VkResult MapMemory(const DeviceDispatch& dispatch, VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void** data, const void* caller)
+VkResult MapMemory(const DeviceDispatch& dispatch, VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void** data, bool is_middleware)
 {
    VkDeviceSize mapped = GetSizeToMap(dispatch, size, flags);
    VkResult result = dispatch.functions.MapMemory(device, memory, offset, mapped, flags, data);
@@ -176,17 +175,17 @@ VkResult MapMemory(const DeviceDispatch& dispatch, VkDevice device, VkDeviceMemo
       Trace::Vulkan::RecordMemoryAccess(dispatch, "vkMapMemory", memory, offset, size);
 #endif
    }
-   if (!Hooks::ThirdPartyModules::IsMiddleware(caller)) // Its mappings aren't the game's, as on D3D12
+   if (!is_middleware) // Its mappings aren't the game's, as on D3D12
       Notify(&GameEvents::on_map, device, memory, offset, size, *data);
    return result;
 }
 
-void PreUnmapMemory(const DeviceDispatch& dispatch, VkDevice device, VkDeviceMemory memory, const void* caller)
+void PreUnmapMemory(const DeviceDispatch& dispatch, VkDevice device, VkDeviceMemory memory, bool is_middleware)
 {
-   OnUnmap(dispatch, device, memory, "vkUnmapMemory", caller);
+   OnUnmap(dispatch, device, memory, "vkUnmapMemory", is_middleware);
 }
 
-VkResult MapMemory2(const DeviceDispatch& dispatch, VkDevice device, const VkMemoryMapInfoKHR* info, void** data, const void* caller)
+VkResult MapMemory2(const DeviceDispatch& dispatch, VkDevice device, const VkMemoryMapInfoKHR* info, void** data, bool is_middleware)
 {
    VkMemoryMapInfoKHR mapped = *info;
    mapped.size = GetSizeToMap(dispatch, info->size, info->flags);
@@ -205,15 +204,15 @@ VkResult MapMemory2(const DeviceDispatch& dispatch, VkDevice device, const VkMem
       Trace::Vulkan::RecordMemoryAccess(dispatch, "vkMapMemory2", info->memory, info->offset, info->size);
 #endif
    }
-   if (!Hooks::ThirdPartyModules::IsMiddleware(caller))
+   if (!is_middleware)
       Notify(&GameEvents::on_map, device, info->memory, info->offset, info->size, *data);
    return result;
 }
 
-void PreUnmapMemory2(const DeviceDispatch& dispatch, VkDevice device, const VkMemoryUnmapInfoKHR* info, const void* caller)
+void PreUnmapMemory2(const DeviceDispatch& dispatch, VkDevice device, const VkMemoryUnmapInfoKHR* info, bool is_middleware)
 {
    // Reserved memory (VK_EXT_map_memory_placed) isn't the game's to read either
-   OnUnmap(dispatch, device, info->memory, "vkUnmapMemory2", caller);
+   OnUnmap(dispatch, device, info->memory, "vkUnmapMemory2", is_middleware);
 }
 
 void PreFlushMappedMemoryRanges([[maybe_unused]] const DeviceDispatch& dispatch, VkDevice, [[maybe_unused]] uint32_t count, [[maybe_unused]] const VkMappedMemoryRange* ranges)
