@@ -98,7 +98,8 @@ def find_functions(tokens):
                 declared = i + 1  # What is in it is looked at
             else:
                 end = find_end(tokens, i)
-                if brackets != len(head) and "=" not in before and re.match(r"[A-Za-z_]", before[-1] if before else ""):
+                # A function's type among a struct's template arguments looks like one
+                if brackets != len(head) and {"=", "struct"}.isdisjoint(before) and re.match(r"[A-Za-z_]", before[-1] if before else ""):
                     found.append((before[-1], head[brackets:] + tokens[i:end]))
                     declared = i = end
                     continue
@@ -222,10 +223,15 @@ class Code:
                 found.append(f"detour {full[-1]}")  # Looked at by itself
                 continue
             if full[-1] in self.functions and full[-1] not in path and (after in ("(", "<", ",", ")") or before == "&") and before not in ("struct", "class"):
-                bodies = self.functions[full[-1]]
-                own = [(other, body) for other, body in bodies if other == file]
-                for other, body in own or bodies:
+                for other, body in self.find_bodies(full, file):
                     self.follow_body(other, body, (*path, full[-1]), found)
+
+    def find_bodies(self, name, file):
+        """The file's own functions of the name, else those of its side: a hook and a handler can have the same"""
+        bodies = self.functions[name[-1]]
+        own = [(other, body) for other, body in bodies if other == file]
+        is_handler = "Handlers" in name or "Handlers" in file
+        return own or [(other, body) for other, body in bodies if ("Handlers" in other) == is_handler] or bodies
 
     @staticmethod
     def is_call(tokens, i):
