@@ -116,13 +116,6 @@ std::string FindMissing(const Library& library, const Hooks::Vulkan::DeviceDispa
    return Hooks::Vulkan::FindMissingFeature(dispatch.creation, features);
 }
 
-// The rest is about what it's asked for, the card or the driver
-bool CanHeal(xess_result_t result)
-{
-   return result == XESS_RESULT_ERROR_DEVICE_OUT_OF_MEMORY || result == XESS_RESULT_ERROR_DEVICE || result == XESS_RESULT_ERROR_OPERATION_IN_PROGRESS ||
-      result == XESS_RESULT_ERROR_UNKNOWN;
-}
-
 std::expected<std::shared_ptr<Context>, Refusal> CreateContext(const State& state)
 {
    const std::shared_ptr<Hooks::Vulkan::DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(state.device);
@@ -137,7 +130,7 @@ std::expected<std::shared_ptr<Context>, Refusal> CreateContext(const State& stat
    }
    if (!Failed(result) && context->handle)
       return context;
-   return std::unexpected(Refusal{std::format("it made no context ({})", int(result)), CanHeal(result)});
+   return std::unexpected(Refusal{std::format("it made no context ({})", int(result)), XeSSCommon::CanHeal(result)});
 }
 
 std::expected<void, Refusal> InitContext(State& state, uint32_t flags)
@@ -167,9 +160,7 @@ std::expected<void, Refusal> InitContext(State& state, uint32_t flags)
    }
    state.context->flags = flags;
    if (Failed(result))
-      return std::unexpected(Refusal{std::format("its init failed ({}), {}x{} to {}x{}, flags 0x{:X}", int(result), settings.render_width, settings.render_height,
-                                        settings.output_width, settings.output_height, flags),
-         CanHeal(result)});
+      return std::unexpected(Refusal{std::format("its init failed ({}), {}, flags 0x{:X}", int(result), FormatSizes(settings), flags), XeSSCommon::CanHeal(result)});
    Log::Info("SR: Vulkan XeSS makes {}x{} from {}x{}, quality {}, flags 0x{:X}", settings.output_width, settings.output_height, settings.render_width, settings.render_height,
       int(params.qualitySetting), flags);
    return {};
@@ -314,7 +305,7 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuffer co
       state.contexts.Use(command_buffer);
    else
    {
-      state.refusal = {std::format("its execution failed ({})", int(result)), CanHeal(result)};
+      state.refusal = {std::format("its execution failed ({})", int(result)), XeSSCommon::CanHeal(result)};
       ReleaseResources(state); // It may take itself for set up
    }
    return !Failed(result);

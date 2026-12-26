@@ -1,5 +1,8 @@
 #pragma once
 
+#include <string>
+#include <string_view>
+
 #include <Windows.h>
 
 #include "Effects/SuperResolution/SRBridgeProtocol.hpp"
@@ -7,6 +10,8 @@
 
 namespace Luma::Effects::SR::Bridge {
 using System::UpscalerProcess::Handle;
+
+inline constexpr std::string_view CALLER = "SR bridge"; // System::UpscalerProcess's
 
 // A game's Luma-Upscaler.exe and the message they share. It knows nothing of the game's graphics API: the clients add their textures and fence.
 struct Process
@@ -34,9 +39,14 @@ struct Process
    // Its two halves, for a client with something to do meanwhile
    bool Send(Command command);
    bool Receive(DWORD timeout);
+   // Doesn't wait for its end: System::UpscalerProcess::IsEnding(CALLER) tells when the next may start. One with a request is terminated, the others are
+   // asked to leave.
    void Stop();
 
 private:
    bool Wait(DWORD timeout);
 };
+
+// For the log, of a helper that didn't answer: GetExitCodeProcess' code in words
+std::string DescribeExitCode(DWORD code);
 } // namespace Luma::Effects::SR::Bridge

@@ -12,13 +12,17 @@ from concurrent.futures import ThreadPoolExecutor
 
 BIN = os.path.join(os.environ["VULKAN_SDK"], "Bin")
 G = "#version 460\nlayout(location = 0) in vec3 position;\n"
+REFERENCES = G.replace("\n", "\n#extension GL_EXT_buffer_reference : require\n#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n", 1)
 WORLD = "layout(set = 0, binding = 1) uniform World { mat4 world; } object;\n"
 MAIN = "void main() { gl_Position = "
 # The source, then what both ways print after "ok" but for the locations' shift, or why both are refused
 GLSL = {
     "uniform": (G + WORLD + MAIN + "object.world * vec4(position, 1.0); }", "locations=1 push=0 texel=0 index=0 buffers=0.1u>2,"),
     "push": (G + "layout(push_constant) uniform Push { layout(offset = 16) mat4 world; float bias[2]; } push;\n" + MAIN + "push.world * vec4(position * push.bias[1], 1.0); }",
-             "locations=1 push=1 texel=0 index=0 buffers="),
+             "locations=1 push=1 texel=0 index=0 buffers= floats=16:64 floats=84:4"),
+    "push_parts": (G + "layout(push_constant) uniform Push { vec2 place; mat4 world; layout(row_major) mat4 rows; mat4 list[2]; } push;\n" + MAIN +
+                   "vec4(push.world[3].xyz + push.rows[2].xyz, push.place.y + push.rows[3].z) + push.list[1] * vec4(position, 1.0); }",
+                   "locations=1 push=1 texel=0 index=0 buffers= floats=64:16 floats=88:52 floats=4:4 floats=124:4 floats=208:64"),
     "skinned": (G + "layout(location = 2) in uvec4 bones; layout(location = 3) in vec4 weights;\nlayout(set = 1, binding = 4) readonly buffer Bones { mat3x4 bones[]; } palette;\n" + WORLD +
                 """vec3 skin(mat3x4 bone, vec3 at) { return vec4(at, 1.0) * bone; }
 void main() { vec3 at = vec3(0.0); for (int i = 0; i < 4; i++) { if (weights[i] == 0.0) continue; at += skin(palette.bones[bones[i] + gl_InstanceIndex * 64], position) * weights[i]; }
@@ -28,12 +32,32 @@ gl_Position = object.world * vec4(at, 1.0); }""", "locations=d push=0 texel=0 in
                    "layout(constant_id = 7) const float SIZE = 2.0; vec4 kept = vec4(1.0);\nvoid main() { kept += world[0]; color = kept; result.normal = world[1].xyz; result.id = 1;\n"
                    "gl_ClipDistance[0] = 1.0; gl_ClipDistance[1] = first.x; gl_PointSize = 1.0; switch (int(first.x)) { case 0: kept.x = 2.0; case 5: kept.y = SIZE; break; default: return; }\n"
                    "gl_Position = world * vec4(first, last) + kept; }", "locations=1f push=0 texel=0 index=0 buffers="),
+    "outputs": (G + "layout(location = 0) out vec4 color; layout(location = 1) flat out uint id; layout(location = 2) out Block { vec3 normal; float fog; } result; out float gl_ClipDistance[2];\n" + WORLD +
+                "void main() { color = vec4(1.0); id = 3; result.normal = position; result.fog = 0.5; gl_ClipDistance[0] = 1.0; gl_ClipDistance[1] = position.x; gl_Position = object.world * vec4(position, 1.0); }",
+                "locations=1 push=0 texel=0 index=0 buffers=0.1u>2,"),
     "indices": ("#version 460\nlayout(binding = 0) uniform samplerBuffer texels;\n" + MAIN + "texelFetch(texels, gl_VertexIndex) + float(gl_InstanceIndex); }", "locations=0 push=0 texel=1 index=1 buffers="),
     "texture": (G + "layout(binding = 0) uniform sampler2D heights;\n" + MAIN + "vec4(position + textureLod(heights, position.xy, 0.0).xyz, 1.0); }", "locations=1 push=0 texel=0 index=0 buffers="),
     "writes": (G + "layout(binding = 0) buffer Out { vec4 values[]; } written;\nvoid main() { written.values[gl_VertexIndex] = vec4(1.0); gl_Position = vec4(position, 1.0); }", "it writes to memory"),
     "atomic": (G + "layout(binding = 0) buffer Out { uint value; } written;\nvoid main() { atomicAdd(written.value, 1); gl_Position = vec4(position, 1.0); }", "it writes to memory"),
-    "address": (G.replace("\n", "\n#extension GL_EXT_buffer_reference : require\n", 1) + "layout(buffer_reference, std430) readonly buffer Data { mat4 world; };\n"
-                "layout(push_constant) uniform Push { Data data; } push;\n" + MAIN + "push.data.world * vec4(position, 1.0); }", "it reads a buffer by its address"),
+    "address": (REFERENCES + "layout(buffer_reference, std430) readonly buffer Data { mat4 world; vec3 last; };\n"
+                "layout(push_constant) uniform Push { vec4 scale; Data data; } push;\n" + MAIN + "push.data.world * vec4(position + push.data.last, 1.0) * push.scale; }",
+                "locations=1 push=1 texel=0 index=0 buffers= address=16:76 floats=0:16"),
+    # As DXVK does it on AMD: from a number, in a function of its own, with a block next to it
+    "address_number": (REFERENCES + "layout(buffer_reference, std430) readonly buffer Data { vec4 rows[4]; }; layout(buffer_reference, std430) readonly buffer Bones { mat3x4 bones[]; };\n"
+                       "layout(location = 1) in uint bone; layout(push_constant) uniform Push { vec2 unused; uint64_t constants[2]; } push;\n"
+                       "float row(uint i, vec4 at) { return dot(Data(push.constants[1]).rows[i], at); }\n" + MAIN +
+                       "vec4(row(0, vec4(position, 1.0)), row(1, vec4(position, 1.0)), 0.5, 1.0) + vec4(vec4(position, 1.0) * Bones(push.constants[0]).bones[bone], 0.0); }",
+                       "locations=3 push=1 texel=0 index=0 buffers= address=8:0 address=16:64"),
+    # Without the address and the index
+    "address_whole": (REFERENCES + "struct Object { vec4 place; uint64_t data; uint index; mat4 world; }; layout(push_constant) uniform Push { layout(offset = 16) Object object; } push;\n"
+                      "void main() { Object object = push.object; gl_Position = object.world * vec4(position, 1.0) + object.place; }",
+                      "locations=1 push=1 texel=0 index=0 buffers= floats=16:16 floats=48:64"),
+    "address_elsewhere": (REFERENCES + "layout(buffer_reference, std430) readonly buffer Data { mat4 world; };\nlayout(binding = 0) uniform Where { Data data; } where;\n" + MAIN +
+                          "where.data.world * vec4(position, 1.0); }", "it reads a buffer by an address that isn't one of its push constants"),
+    "address_calculated": (REFERENCES + "layout(buffer_reference, std430) readonly buffer Data { mat4 world; };\nlayout(push_constant) uniform Push { uint64_t data; } push;\n" + MAIN +
+                           "Data(push.data + 64).world * vec4(position, 1.0); }", "it reads a buffer by an address that isn't one of its push constants"),
+    "address_written": (REFERENCES + "layout(buffer_reference, std430) buffer Data { vec4 value; };\nlayout(push_constant) uniform Push { Data data; } push;\n"
+                        "void main() { push.data.value = vec4(1.0); gl_Position = vec4(position, 1.0); }", "it writes to memory"),
     "layer": (G.replace("\n", "\n#extension GL_ARB_shader_viewport_layer_array : require\n", 1) + "void main() { gl_Layer = 1; gl_Position = vec4(position, 1.0); }", "it chooses the layer"),
     "views": (G.replace("\n", "\n#extension GL_EXT_multiview : require\n", 1) + MAIN + "vec4(position, 1.0 + gl_ViewIndex); }", "it draws several views"),
     "array": (G + "layout(binding = 0) uniform World { mat4 world; } objects[2];\n" + MAIN + "objects[1].world * vec4(position, 1.0); }", "an array of buffers"),
@@ -66,7 +90,7 @@ def compile_all(folder):
         with open(path, "w") as file:
             file.write(source)
         # An old module and a new one differ: storage buffers, what the entry point lists
-        for environment in ("vulkan1.0", "vulkan1.2") if name not in ("address", "views", "layer") else ("vulkan1.2",):
+        for environment in ("vulkan1.0", "vulkan1.2") if name not in ("views", "layer") and not name.startswith("address") else ("vulkan1.2",):
             output = f"{name}-{environment}.in.spv"
             commands.append([os.path.join(BIN, "glslang.exe"), "-V", "-g" if environment == "vulkan1.2" else "-g0", "--target-env", environment, "-o", os.path.join(folder, output), path])
             wanted[output] = environment, expected
@@ -97,6 +121,18 @@ def break_one(module, code, keep):
     return struct.pack(f"<{len(words)}I", *words)
 
 
+def break_base(module):
+    """Its first access chain into a pointer made from a number starts at the number instead"""
+    words = list(struct.unpack(f"<{len(module) // 4}I", module))
+    at, number, pointer = 5, None, None
+    while pointer is None or words[at] & 0xFFFF not in (65, 66) or words[at + 3] != pointer:
+        if pointer is None and words[at] & 0xFFFF in (120, 124):
+            pointer, number = words[at + 2:at + 4]
+        at += words[at] >> 16
+    words[at + 3] = number
+    return struct.pack(f"<{len(words)}I", *words)
+
+
 def main(exe, folder, *corpora):
     failures = 0
 
@@ -123,7 +159,10 @@ def main(exe, folder, *corpora):
             with open(os.path.join(folder, f"{name}.in.spv"), "wb") as broken:
                 broken.write(break_one(words, code, keep))
             wanted[f"{name}.in.spv"] = "vulkan1.0", reason
-        broken_names = ("cut.", "short_matrix.", "short_location.", "own_element.", "other_class.")
+        with open(os.path.join(folder, "address_number-vulkan1.2.in.spv"), "rb") as whole, open(os.path.join(folder, "number_base.in.spv"), "wb") as broken:
+            broken.write(break_base(whole.read()))
+        wanted["number_base.in.spv"] = "vulkan1.2", "it reads a buffer by an address that isn't one of its push constants"
+        broken_names = ("cut.", "short_matrix.", "short_location.", "own_element.", "other_class.", "number_base.")
         # 17 of the 32 attributes leave no place for another set of them
         full = os.path.join(folder, "full.vert")
         with open(full, "w") as file:
@@ -138,6 +177,13 @@ def main(exe, folder, *corpora):
             passed = all(line == "ok " + expected for line in told) if expected.startswith("locations") else all(line.startswith("refused " + expected) for line in told)
             check(f"{name[:-7]}: {expected}", passed, told)
         check("full: no place for the previous vertices", lines.get(("full.in.spv", "same"), "").startswith("ok") and "no free vertex attributes" in lines.get(("full.in.spv", "vertices"), ""), lines)
+        # The game's outputs keep their locations, and its clip distances are still written
+        for name, after in {"uniform-vulkan1.0": "0", "uniform-vulkan1.2": "0", "outputs-vulkan1.0": "4", "outputs-vulkan1.2": "4", "HlslVS-vulkan1.0": "1", "HlslVS-vulkan1.3": "1"}.items():
+            check(f"{name}: the positions come after its outputs", lines.get((name + ".in.spv", "kept")) == "ok " + after, lines.get((name + ".in.spv", "kept")))
+        check("attributes: no outputs left for the positions", "no free outputs" in lines.get(("attributes-vulkan1.0.in.spv", "kept"), ""), lines.get(("attributes-vulkan1.0.in.spv", "kept")))
+        for name in ("outputs-vulkan1.0", "HlslVS-vulkan1.0"):
+            text = run(os.path.join(BIN, "spirv-dis.exe"), "--no-color", os.path.join(folder, name + ".in.spv.kept.spv"))[1]
+            check(f"{name}: it writes its distances", "BuiltIn ClipDistance" in text, text[:1500])
         check("a declared invariant position stays as it is", "nothing to change" in lines.get(("attributes-vulkan1.0.in.spv", "invariant"), ""), lines)
         check("the mat4 of the previous vertices takes free locations", "+5 " in lines.get(("attributes-vulkan1.0.in.spv", "vertices"), ""), lines)
 

@@ -62,6 +62,7 @@ struct Outcome
    Type type = Type::None;
    std::shared_ptr<const Request> request;
    bool replied = false; // Otherwise the helper never got it, or was lost with it
+   bool gave_up = false; // The helper was lost with each of the last draws
    bool drew = false;
    bool supported = false;
    int phases = 0;

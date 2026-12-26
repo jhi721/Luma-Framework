@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include "Effects/SuperResolution/D3D11/D3D11InteropRefusal.hpp"
+#include "Effects/SuperResolution/D3DRequest.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanRequest.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanXeSS.hpp"
 #include "Hooks/HookScope.hpp"
@@ -91,17 +93,18 @@ std::shared_ptr<Tracking::Vulkan::FirstUse> Tracking::Vulkan::AddFirstUse(VkComm
 }
 } // namespace Luma
 
-using Refusals = SR::Refusals<Request>;
 using namespace std::chrono_literals;
 
+template <typename Request>
 void TestRefusals()
 {
+   using Refusals = SR::Refusals<Request>;
    constexpr auto DELAY = Refusals::FIRST_DELAY;
-   const Refusals::Time start = std::chrono::steady_clock::now();
+   const typename Refusals::Time start = std::chrono::steady_clock::now();
    Request first, second;
    first.settings.output_width = 1280;
    second = first;
-   second.inputs[5].format = VK_FORMAT_R8_UNORM;
+   second.inputs[5].size = {1280, 720};
    {
       Refusals refusals;
       Check(refusals.CanAsk(first, start, false) && refusals.GetReason().empty(), "a provider is asked first");
@@ -159,16 +162,17 @@ void TestRefusals()
 }
 
 // A game with one draw a frame, and what each provider answers to it
+template <typename Request>
 struct FakeGame
 {
    using Answer = std::function<SR::Attempt()>;
 
-   SR::Fallback<Request> fallback{"Vulkan"};
+   SR::Fallback<Request> fallback{"API"};
    SR::Record record;
    SR::Selection selection = {.provider = SR::Provider::Auto};
    Math::uint2 output = {1280, 720};
    Request request;
-   SR::Fallback<Request>::Time now = std::chrono::steady_clock::now();
+   typename SR::Fallback<Request>::Time now = std::chrono::steady_clock::now();
    std::array<Answer, SR::TYPE_COUNT> answers;
    std::array<int, SR::TYPE_COUNT> asked = {}, resets = {};
    bool in_helper = false;
@@ -235,8 +239,10 @@ SR::Attempt Fail(bool can_heal = false)
    return {.refusal = SR::Refusal{"it broke", can_heal}};
 }
 
+template <typename Request>
 void TestFallback()
 {
+   using FakeGame = ::FakeGame<Request>;
    using enum SR::Type;
    constexpr std::array ORDER = {Dlss, Fsr4, XeSS, Fsr3, LumaTaa};
    constexpr std::array CHOICES = {SR::Provider::Dlss, SR::Provider::Fsr4, SR::Provider::XeSS, SR::Provider::Fsr3, SR::Provider::LumaTaa};
@@ -297,7 +303,7 @@ void TestFallback()
 
    {
       FakeGame game;
-      for (FakeGame::Answer& answer : game.answers)
+      for (typename FakeGame::Answer& answer : game.answers)
          answer = [] { return Fail(); };
       errors.clear();
       Check(game.Frames(100) == None && game.record.active_provider == None, "all fail: it ends with none");
@@ -384,6 +390,32 @@ void TestFallback()
       game.Present();
       Check(game.Frame() == Dlss, "helper: a yes gives it the next frame");
    }
+}
+
+void TestUnavailable()
+{
+   FakeGame<SR::D3D::Request> game;
+   game.selection.provider = SR::Provider::Dlss;
+   SR::Capabilities& dlss = game.record.capabilities[size_t(SR::Type::Dlss)];
+   dlss.supported = false;
+   Check(game.Frames(2) == SR::Type::Fsr4 && SR::GetRefusal(game.GetInfo()).empty(), "a choice that isn't known yet: the next one runs");
+   dlss.initialized = true;
+   Check(game.Frame() == SR::Type::Fsr4 && SR::GetRefusal(game.GetInfo()) == "DLSS isn't available (see Luma.log)" && SR::GetRetry(game.GetInfo()).empty(), "one that isn't available: the user is told");
+   SR::RuntimeInfo info = game.GetInfo();
+   info.backends[size_t(SR::Type::Dlss)].refusal = "the helper starts";
+   Check(SR::GetRefusal(info) == "DLSS isn't available: the helper starts", "and why");
+}
+
+void TestInterop()
+{
+   Display::D3D11::D3D12Interop::Context interop;
+   std::optional<SR::Refusal> refusal = SR::D3D11::GetInteropRefusal(interop);
+   Check(refusal && refusal->can_heal, "D3D11 through D3D12: a step that fails can heal");
+   interop.waits_for_shader = true;
+   Check(!SR::D3D11::GetInteropRefusal(interop), "a shader that still compiles is no failure");
+   interop.poisoned = true;
+   refusal = SR::D3D11::GetInteropRefusal(interop);
+   Check(refusal && !refusal->can_heal, "a D3D12 device that is lost can't heal");
 }
 
 // It says that it isn't thread safe
@@ -490,6 +522,21 @@ void TestXess()
    Check(draw() && CallFake("TestGetInits") == 3, "XeSS: isn't made again for the same");
 }
 
+// It's no provider's fault, and nothing of it is logged
+void TestLostDevice()
+{
+   const std::shared_ptr<Hooks::Vulkan::DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(device);
+   FakeGame<Request> game;
+   game.selection.provider = SR::Provider::Dlss;
+   game.Present();
+   game.GetAnswer(SR::Type::Dlss) = [&] { return SR::Attempt{.refusal = GetRefusal(*dispatch, SR::Refusal{"it broke"})}; };
+   errors.clear();
+   dispatch->is_lost = true;
+   Check(game.Frames(10) == SR::Type::None && game.record.active_provider == SR::Type::Dlss && game.GetAsked(SR::Type::Fsr4) == 0 && errors.empty(), "a device that is lost is no provider's fault");
+   dispatch->is_lost = false;
+   Check(game.Frames(3) == SR::Type::Fsr4 && errors.size() == 1, "the same without that is");
+}
+
 PFN_vkVoidFunction VKAPI_CALL FindNoFunction(VkDevice, const char*)
 {
    return nullptr;
@@ -501,9 +548,21 @@ int main()
    const VkInstance instance = reinterpret_cast<VkInstance>(&instance_object);
    Hooks::Vulkan::RegisterInstance(instance, [](VkInstance, const char*) -> PFN_vkVoidFunction { return nullptr; }, VK_API_VERSION_1_1, nullptr);
    Hooks::Vulkan::RegisterDevice(device, VK_NULL_HANDLE, instance, [](VkInstance, const char*) -> PFN_vkVoidFunction { return nullptr; }, &FindNoFunction, 0, {.queue_families = {0}});
+   static int luma_queue_object;
+   const VkQueue luma_queue = reinterpret_cast<VkQueue>(&luma_queue_object);
+   Hooks::Vulkan::RecordQueueFamily(luma_queue, 0);
+   Check(Hooks::Vulkan::FindQueueFamily(luma_queue) == 0 && !Hooks::Vulkan::FindDevice(device)->graphics_queue, "queues: one of Luma's isn't taken for the game's");
    Hooks::Vulkan::RecordDeviceQueue(device, 0, queue);
-   TestRefusals();
-   TestFallback();
+   Check(Hooks::Vulkan::FindDevice(device)->graphics_queue == queue, "queues: the game's is");
+   std::printf("Vulkan\n");
+   TestRefusals<Request>();
+   TestFallback<Request>();
+   TestLostDevice();
+   std::printf("D3D11 and D3D12\n");
+   TestRefusals<SR::D3D::Request>();
+   TestFallback<SR::D3D::Request>();
+   TestUnavailable();
+   TestInterop();
    LoadLibraryW(L"libxess.dll"); // Its counts are for the whole test
    TestXessThreads();
    TestIgnoredModules();

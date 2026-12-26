@@ -181,8 +181,7 @@ bool CloseSession(DeviceState& state)
 
 // ---- Present inputs ----
 
-// What the database has for this present (FindResource), for a provider reading it at present: written this frame, and not a game
-// resource tagged by reference (its D3D12 state is known only on the list that tagged it). Held until the queue has passed the present.
+// What the presented frame tagged (FindSubmitted), for a provider reading it at present. Held until the queue has passed the present.
 void TakeInputs(DeviceState& state)
 {
    constexpr std::array KEYS = {Resources::Database::Scene::DEPTH, Resources::Database::Scene::MOTION_VECTORS, Resources::Database::Fg::HUDLESS,
@@ -198,8 +197,8 @@ void TakeInputs(DeviceState& state)
    HeldInputs held = {.fence_value = state.present_value + 1};
    for (size_t i = 0; i < KEYS.size(); i++)
    {
-      const Resources::Database::D3D12::EntryResource found = Resources::Database::FindResource(state.device, KEYS[i]);
-      if (!found.resource || !found.tagged || found.reference)
+      const Resources::Database::D3D12::EntryResource found = Resources::Database::D3D12::FindSubmitted(state.device, KEYS[i]);
+      if (!found.resource || !found.tagged)
          continue;
       *outputs[i].first = found.resource.Get();
       *outputs[i].second = found.state;
@@ -258,7 +257,7 @@ void BeginPresent(Session& session, ID3D12CommandQueue* queue, const FrameInputs
    session.frame_id = session.type == Type::FsrFg ? session.frame_id + 1 : std::max(session.frame_id + 1, inputs.constants.frame_index + 1);
    const Config config = {.generate = requested,
       .generated_frames = ClampGeneratedFrames(GetRequestedGeneratedFrames(), session.info.capabilities),
-      .fps_limit = GetFpsLimit(GetRefreshRate(session)),
+      .fps_limit = requested ? GetFpsLimit(GetRefreshRate(session)) : 0.f, // Asking Windows takes time
       .debug_view = GetDebugView(session.type)};
    const ProviderAdapters::FrameRequest frame = {
       .config = config,
@@ -528,7 +527,7 @@ void UpdateAtPresent(ID3D12CommandQueue* queue, IDXGISwapChain* swapchain)
    state->use_composed_hudless = false;
    if (const DeviceData* data = Devices::Find(state->device))
    {
-      const FrameInfo frame = data->GetFrameInfo();
+      const FrameInfo frame = data->GetPresentedFrameInfo();
       state->pending_inputs.constants = BuildFrameConstants(frame.resolutions, frame.camera, frame.timing, GetMotionConventions());
    }
    if (ShouldGenerate() && SUCCEEDED(state->completion) && (!state->session || MatchesSelection(state->session->type, GetProvider())))

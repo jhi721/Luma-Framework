@@ -32,7 +32,8 @@
     <PlatformToolset>v145</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
     <UseDebugLibraries>$(LumaDebugConfiguration)</UseDebugLibraries>
-    <WholeProgramOptimization Condition="'$(LumaDebugConfiguration)'=='false'">true</WholeProgramOptimization>
+    <!-- No WholeProgramOptimization here, only the items' below: with the property Microsoft.Cpp.props sets /LTCG:incremental after them, and that kept
+         code with the old layout of a class that had changed -->
   </PropertyGroup>
 
   <PropertyGroup>

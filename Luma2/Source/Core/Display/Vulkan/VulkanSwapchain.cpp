@@ -16,6 +16,12 @@ thread_local CreationScope* active_creation_scope = nullptr;
 std::shared_mutex swapchains_mutex;
 std::vector<SwapchainInfo> swapchains;
 std::unordered_set<const void*> vulkan_dxgi_swapchains;
+
+// With the lock
+std::vector<SwapchainInfo>::iterator FindEntry(VkDevice device, VkSwapchainKHR swapchain)
+{
+   return std::ranges::find_if(swapchains, [&](const SwapchainInfo& entry) { return entry.device == device && entry.swapchain == swapchain; });
+}
 } // namespace
 
 CreationScope::CreationScope(VkDevice device_, HWND window_) : device(device_), window(window_)
@@ -61,7 +67,7 @@ void TrackCreated(const SwapchainInfo& info)
    if (info.swapchain == VK_NULL_HANDLE)
       return;
    std::unique_lock lock(swapchains_mutex);
-   const auto it = std::ranges::find(swapchains, info.swapchain, &SwapchainInfo::swapchain);
+   const auto it = FindEntry(info.device, info.swapchain);
    if (it != swapchains.end())
       *it = info;
    else
@@ -70,10 +76,10 @@ void TrackCreated(const SwapchainInfo& info)
       vulkan_dxgi_swapchains.insert(info.dxgi_swapchain);
 }
 
-void TrackDestroyed(VkSwapchainKHR swapchain)
+void TrackDestroyed(VkDevice device, VkSwapchainKHR swapchain)
 {
    std::unique_lock lock(swapchains_mutex);
-   const auto it = std::ranges::find(swapchains, swapchain, &SwapchainInfo::swapchain);
+   const auto it = FindEntry(device, swapchain);
    if (it == swapchains.end())
       return;
    if (it->dxgi_swapchain)
@@ -92,10 +98,10 @@ void ForgetDevice(VkDevice device)
    std::erase_if(swapchains, [device](const SwapchainInfo& entry) { return entry.device == device; });
 }
 
-std::optional<SwapchainInfo> Find(VkSwapchainKHR swapchain)
+std::optional<SwapchainInfo> Find(VkDevice device, VkSwapchainKHR swapchain)
 {
    std::shared_lock lock(swapchains_mutex);
-   const auto it = std::ranges::find(swapchains, swapchain, &SwapchainInfo::swapchain);
+   const auto it = FindEntry(device, swapchain);
    return it != swapchains.end() ? std::optional(*it) : std::nullopt;
 }
 
@@ -105,10 +111,10 @@ bool HasSwapchains()
    return !swapchains.empty();
 }
 
-bool IsReplaced(VkSwapchainKHR swapchain)
+bool IsReplaced(VkDevice device, VkSwapchainKHR swapchain)
 {
    std::shared_lock lock(swapchains_mutex);
-   const auto it = std::ranges::find(swapchains, swapchain, &SwapchainInfo::swapchain);
+   const auto it = FindEntry(device, swapchain);
    return it != swapchains.end() && std::any_of(it + 1, swapchains.end(), [&](const SwapchainInfo& later) { return later.surface == it->surface; });
 }
 } // namespace Vulkan

@@ -494,6 +494,16 @@ int main(int argc, char** argv)
          check_order(presenter, "the images while it's off", false);
          set(true, true);
          expect(presenter, "turned on again", on, window);
+         // Where NVIDIA's driver knows of DXVK, a present soon after the helper's end doesn't return, in one of the first five rounds
+         for (int i = 0; HAS_HELPER && i < 10; i++)
+         {
+            set(false, true);
+            expect(presenter, "turned off, many times", off, window);
+            for (int j = 0; j < 60; j++)
+               presenter.Present();
+            set(true, true);
+            expect(presenter, "turned on, many times", on, window);
+         }
          presenter.Resize(800, 450);
          expect(presenter, "a new size", on, window);
          set(false, true);

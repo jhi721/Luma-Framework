@@ -71,7 +71,9 @@ struct DeviceRegistry
 {
    std::mutex mutex;
    uint64_t scale_generation = 0;
-   std::unordered_set<ID3D12Resource*> scaled_originals;
+   std::atomic<uint64_t> kept_generation = 1; // What was kept in the game's size for the last resolutions may not have to be with these
+   bool scaling_enabled = true; // At the last present
+   std::unordered_set<ID3D12Resource*> scaled_originals; // And those that would be, but keep the game's size
    std::unordered_set<ID3D12Resource*> suspended_rule_originals;
    std::unordered_set<const ID3D12Resource*> pending_set;
    std::vector<PendingChainMirror> pending_queue;
@@ -143,6 +145,12 @@ struct SuspendedRuleTracker
    }
 };
 
+struct KeptSize
+{
+   std::shared_ptr<DeviceRegistry> registry;
+   std::atomic<uint64_t> generation = 0;
+};
+
 void AddSuspendedRule(DeviceState* dev, ID3D12Resource* original)
 {
    if (!dev || !original)
@@ -195,9 +203,9 @@ bool MaterializeMirror(ID3D12Device* device, ID3D12Resource* resource, D3D12_RES
    bool popped_suspended = false;
    if (const ResourceMirrorState* existing = FindMirrorState<OwnedResource>(resource))
    {
-      if (existing->is_scaled)
+      if (existing->is_scaled && (scaled || !Internal::KeepsSize(resource)))
          return true;
-      if (!scaled)
+      if (!existing->is_scaled && !scaled)
          return true;
       // Copy out before replacing because GetState returns a raw pointer without holding a ref.
       old_mirror = existing->mirror;
@@ -266,12 +274,12 @@ bool MaterializeMirror(ID3D12Device* device, ID3D12Resource* resource, D3D12_RES
          std::scoped_lock lock(dev->registry->mutex);
          dev->registry->retired.push_back({std::move(old_mirror), old_desc, committed, Shaders::GetFrame(), true});
       }
-      if (scaled)
+      if (scaled || Internal::KeepsSize(resource))
       {
          std::scoped_lock lock(dev->registry->mutex);
          generation = dev->registry->scale_generation;
-         dev->registry->scaled_originals.insert(resource);
-         Hooks::Lifetime::SetState<ScaledTracker>(resource, dev->registry, resource);
+         if (dev->registry->scaled_originals.insert(resource).second)
+            Hooks::Lifetime::SetState<ScaledTracker>(resource, dev->registry, resource);
       }
    }
    AttachMirror(resource, std::move(mirror), described, mirrored, origin, generation, was_rule_mirror);
@@ -453,6 +461,34 @@ void QueueChainMirror(ID3D12Device* device, ID3D12Resource* resource, const Upgr
    dev->registry->pending_queue.push_back({resource, original_info, mirror_info, origin});
    Chains::CountDeferredQueued(1);
 }
+
+bool KeepsSize(ID3D12Resource* original)
+{
+   const KeptSize* kept = original ? Hooks::Lifetime::GetState<KeptSize>(original) : nullptr;
+   return kept && kept->generation.load(std::memory_order_relaxed) == kept->registry->kept_generation.load(std::memory_order_relaxed);
+}
+
+void KeepSize(ID3D12Device* device, ID3D12Resource* original, std::string_view reason)
+{
+   DeviceState* dev = GetOrCreateDeviceState(device);
+   const ResourceMirrorState* mirror = FindMirrorState<OwnedResource>(original);
+   if (!dev || !mirror || !mirror->is_scaled)
+      return;
+   KeptSize* kept = Hooks::Lifetime::GetOrCreateState<KeptSize>(original, [dev] { return new KeptSize{dev->registry}; });
+   if (!kept)
+      return;
+   const uint64_t generation = dev->registry->kept_generation.load(std::memory_order_relaxed);
+   const uint64_t last = kept->generation.exchange(generation, std::memory_order_relaxed);
+   if (last == generation)
+      return;
+   const Upgrade::TextureInfo& game = mirror->original_info;
+   if (last == 0)
+      Log::Info("Scaling: a {}x{} {} texture keeps its size from the next present on, {}", game.width, game.height, Utils::Format::GetName(game.format), reason);
+   Upgrade::TextureInfo info = mirror->info;
+   info.width = game.width;
+   info.height = game.height;
+   QueueChainMirror(device, original, game, info, mirror->origin);
+}
 } // namespace Internal
 } // namespace D3D12
 
@@ -552,9 +588,9 @@ void InvalidateScaledMirrors(ID3D12Device* device, bool restore_rules)
    for (ID3D12Resource* original : originals)
    {
       const ResourceMirrorState* state = Hooks::Lifetime::GetState<ResourceMirrorState>(original);
-      if (!state || !state->is_scaled)
+      if (!state)
          continue;
-      if (KeepsCustomDimensions(*state, frame_state))
+      if ((!state->is_scaled && Internal::KeepsSize(original)) || KeepsCustomDimensions(*state, frame_state))
       {
          kept.push_back(original);
          continue;
@@ -622,7 +658,15 @@ void FlushFrame(ID3D12Device* device)
    {
       res_changed = Scaling::ConsumeResolutionChange(device, res.render, res.output);
       const bool deactivated = Scaling::ConsumeScalingDeactivated(device);
-      if (res_changed || deactivated)
+      bool setting_changed = false;
+      if (DeviceState* state = Hooks::Lifetime::GetState<DeviceState>(device))
+      {
+         const bool enabled = Scaling::IsEnabled();
+         setting_changed = std::exchange(state->registry->scaling_enabled, enabled) != enabled;
+         if (res_changed || setting_changed)
+            state->registry->kept_generation++;
+      }
+      if (res_changed || deactivated || setting_changed)
          InvalidateScaledMirrors(device, true);
    }
    Scaling::ResetFrame(device);

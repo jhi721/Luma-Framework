@@ -4,6 +4,10 @@
 
 #include <cmath>
 #include <cstdio>
+#include <format>
+#include <fstream>
+#include <iterator>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -23,6 +27,8 @@ using Microsoft::WRL::ComPtr;
 namespace {
 int failures = 0;
 bool is_wine = false;
+std::mutex log_mutex; // A helper that ends is logged from a thread of its own
+std::string game_log;
 Luma::Shaders::D3D11::Live copy_depth;
 
 #define CHECK(condition) Check(bool(condition), #condition, __LINE__)
@@ -32,11 +38,25 @@ void Check(bool condition, const char* text, int line)
    std::printf("%s %s (line %d)\n", condition ? "  ok  " : "FAILED", text, line);
    failures += condition ? 0 : 1;
 }
+
+void ClearLog()
+{
+   const std::scoped_lock lock(log_mutex);
+   game_log.clear();
+}
+
+bool HasLogged(std::string_view text)
+{
+   const std::scoped_lock lock(log_mutex);
+   return game_log.contains(text);
+}
 } // namespace
 
 void Luma::Log::Write(Level level, std::string_view message)
 {
    std::printf("log %d: %.*s\n", int(level), int(message.size()), message.data());
+   const std::scoped_lock lock(log_mutex);
+   game_log.append(message).append("\n");
 }
 
 std::filesystem::path Luma::System::Modules::GetSelfDirectory()
@@ -44,6 +64,12 @@ std::filesystem::path Luma::System::Modules::GetSelfDirectory()
    wchar_t path[MAX_PATH];
    GetModuleFileNameW(nullptr, path, MAX_PATH);
    return std::filesystem::path(path).parent_path();
+}
+
+std::string ReadHelperLog()
+{
+   std::ifstream file(Luma::System::Modules::GetSelfDirectory() / L"Luma-Upscaler.log");
+   return std::string(std::istreambuf_iterator<char>(file), {});
 }
 
 namespace Luma::Notifications {
@@ -54,6 +80,8 @@ void Assert(std::string_view expression, std::string_view, const char*, int)
 } // namespace Luma::Notifications
 
 bool Luma::System::Modules::IsWine() { return is_wine; }
+
+std::string_view Luma::Resources::Database::GetName(uint64_t key) { return key == Sr::COLOR ? "Color" : "Input"; }
 
 const Luma::Shaders::D3D11::Live* Luma::Resources::Database::D3D11::GetShader(ID3D11Device*, uint64_t) { return &copy_depth; }
 
@@ -137,24 +165,21 @@ struct Scene
 };
 
 // As the module's calls of each frame do. The time is of the longest one.
-bool PrepareFrames(Bridge::State& state, const SettingsData& settings, const DrawInputs<ID3D11Resource>& inputs, const DrawParams& params)
+bool PrepareFrames(Bridge::State& state, ID3D11DeviceContext* context, const SettingsData& settings, const DrawInputs<ID3D11Resource>& inputs, const DrawParams& params)
 {
-   const std::optional<Bridge::Preparation> wanted = Bridge::GetPreparation(state.type, settings, inputs);
-   if (!wanted)
-      return false;
    const ULONGLONG start = GetTickCount64();
    ULONGLONG longest = 0;
-   std::expected<bool, std::string> ready = false;
+   std::expected<bool, Refusal> ready = false;
    while (true)
    {
       const ULONGLONG before = GetTickCount64();
-      ready = Bridge::Prepare(*state.session, *wanted, params);
+      ready = Bridge::Prepare(*state.session, context, state.type, settings, params, inputs);
       longest = std::max(longest, GetTickCount64() - before);
       if (!ready || *ready || !Bridge::Connected(*state.session) || GetTickCount64() - start > 60000)
          break;
       Sleep(16);
    }
-   std::printf("       prepared after %llu ms, the longest call %llu ms%s%s\n", GetTickCount64() - start, longest, ready ? "" : ", ", ready ? "" : ready.error().c_str());
+   std::printf("       prepared after %llu ms, the longest call %llu ms%s%s\n", GetTickCount64() - start, longest, ready ? "" : ", ", ready ? "" : ready.error().reason.c_str());
    CHECK(longest < 100);
    return ready.value_or(false);
 }
@@ -169,7 +194,7 @@ bool DrawFrames(Bridge::State& state, const Scene& scene, UINT area_width, UINT 
    settings.dynamic_resolution = dynamic;
    const DrawInputs<ID3D11Resource> inputs = {scene.output.Get(), scene.color.Get(), scene.mvs.Get(), scene.depth.Get(), scene.exposure.Get(), scene.reactive.Get(), scene.transparency.Get()};
    const DrawParams first = {.render_width = area_width, .render_height = area_height, .mvs_scale = {float(area_width), float(area_height)}, .vert_fov = 1.f, .pre_exposure = 1.f, .reset = true};
-   if (!PrepareFrames(state, settings, inputs, first) || !Bridge::UpdateSettings(state, scene.context, settings))
+   if (!PrepareFrames(state, scene.context, settings, inputs, first) || !Bridge::UpdateSettings(state, scene.context, settings))
       return false;
    static uint64_t frame_index = 0;
    for (int i = 0; i < frames; ++i)
@@ -199,6 +224,65 @@ bool WaitUntilReady(Bridge::Session& session, ID3D11Device* device)
    }
    std::printf("       ready after %llu ms\n", GetTickCount64() - start);
    return true;
+}
+
+// Textures that the helper can't take are refused without asking it, and a shader that still compiles isn't a refusal. Neither ends the helper, as a draw it can't do does.
+void TestRefusals(Bridge::State& state, Scene& scene)
+{
+   Bridge::Session& session = *state.session;
+   const SettingsData settings = {.output_width = scene.output_width, .output_height = scene.output_height, .render_width = 400, .render_height = 224, .dynamic_resolution = true};
+   const DrawParams params = {.render_width = 400, .render_height = 224, .mvs_scale = {400.f, 224.f}, .vert_fov = 1.f, .pre_exposure = 1.f};
+   DrawInputs<ID3D11Resource> inputs = {scene.output.Get(), scene.color.Get(), scene.mvs.Get(), scene.depth.Get(), scene.exposure.Get(), scene.reactive.Get(), scene.transparency.Get()};
+   const auto is_ready = [&] { return Bridge::GetStatus(session).empty() && Bridge::IsPrepared(session, state.type) && !session.connection->preparing; };
+   const auto prepare = [&](ID3D11DeviceContext* context) { return Bridge::Prepare(session, context, state.type, settings, params, inputs); };
+   const auto draw = [&](ID3D11DeviceContext* context) {
+      state.refusal.reset();
+      return Bridge::UpdateSettings(state, context, settings) && Bridge::Evaluate(state, context, inputs, params);
+   };
+   CHECK(is_ready() && prepare(scene.context) == true);
+
+   ComPtr<ID3D11DeviceContext> deferred;
+   CHECK(SUCCEEDED(scene.device->CreateDeferredContext(0, &deferred)));
+   const auto on_deferred = prepare(deferred.Get());
+   CHECK(!on_deferred && !on_deferred.error().can_heal && on_deferred.error().reason.contains("deferred context"));
+   CHECK(!draw(deferred.Get()) && state.refusal && state.refusal->reason == on_deferred.error().reason && is_ready());
+
+   D3D11_TEXTURE2D_DESC desc = {};
+   scene.color->GetDesc(&desc);
+   desc.ArraySize = 2;
+   ComPtr<ID3D11Texture2D> layers;
+   CHECK(SUCCEEDED(scene.device->CreateTexture2D(&desc, nullptr, &layers)));
+   inputs.source_color = layers.Get();
+   const auto of_layers = prepare(scene.context);
+   CHECK(!of_layers && !of_layers.error().can_heal && of_layers.error().reason == "\"Color\" has 2 layers and 1 samples" && is_ready());
+   inputs.source_color = scene.color.Get();
+
+   const ComPtr<ID3D11DeviceChild> shader = std::exchange(copy_depth.object, nullptr);
+   CHECK(!draw(scene.context) && !state.refusal && is_ready()); // It still compiles
+   copy_depth.object = shader;
+   CHECK(draw(scene.context) && !state.refusal);
+
+   // The helper leaves at a draw without textures. It's started again, unless all of its last draws failed.
+   for (const bool gives_up : {false, true})
+   {
+      session.attempts = {};
+      for (int i = 0; gives_up && i < 4; i++)
+         session.attempts.OnFrameFailed();
+      session.connection->message->generation = 0;
+      ClearLog();
+      CHECK(!draw(scene.context) && !Bridge::Connected(session) && state.refusal.has_value() == gives_up);
+      CHECK(HasLogged("no reply from helper for provider 1 (process status 0xb, it couldn't do the draw)"));
+      CHECK(ReadHelperLog().contains("a draw couldn't be done, it has no provider or no textures"));
+      CHECK(Bridge::GetStatus(session) == "Luma-Upscaler.exe isn't running (see Luma.log)");
+      if (gives_up)
+      {
+         CHECK(!state.refusal->can_heal && state.refusal->reason == Bridge::GAVE_UP);
+      }
+      session.attempts = {};
+      Bridge::Reconnect(session, scene.device);
+      CHECK(Bridge::GetStatus(session) == "Luma-Upscaler.exe is starting");
+      CHECK(WaitUntilReady(session, scene.device) && Bridge::Initialize(state, Type::Fsr3) && DrawFrames(state, scene, 400, 224, true, 1));
+   }
 }
 
 DWORD FindHelperOf(DWORD parent)
@@ -263,6 +347,12 @@ void TestHelperCreates(ID3D11Device* device, ID3D11DeviceContext* context)
       {
          message.create[0].format = DXGI_FORMAT_BC7_UNORM;
          CHECK(helper.Request(Bridge::Command::Create, 5000) && !message.success);
+         message.create[0].format = DXGI_FORMAT_UNKNOWN;
+         for (const Type type : {Type::Fsr3, Type::XeSS})
+         {
+            message.provider = uint32_t(type);
+            CHECK(helper.Request(Bridge::Command::Prepare, 5000) && !message.success);
+         }
          continue;
       }
       Scene scene(device, context, width, height, OUTPUT_WIDTH, OUTPUT_HEIGHT, width, height);
@@ -341,23 +431,92 @@ void TestAttempts()
    Bridge::Attempts after_frames;
    after_frames.OnFrameFailed();
    CHECK(!after_frames.CanStart());
+   for (int i = 0; i < 4; i++)
+   {
+      CHECK(!after_frames.HasGivenUp());
+      after_frames.OnFrameFailed();
+   }
+   CHECK(after_frames.HasGivenUp());
+   after_frames.OnFrame();
+   CHECK(!after_frames.HasGivenUp());
    Bridge::Attempts of_other;
    of_other.OnOtherVersion();
    CHECK(!of_other.CanStart() && of_other.IsOtherVersion());
 }
 
+// One whose end takes long doesn't hold up the game, and no other starts until it's gone
+void TestStop()
+{
+   // Suspended, it doesn't see that it's asked to leave
+   const auto stop = [](bool has_request, bool is_terminated) {
+      Bridge::Process helper;
+      helper.mapping = Bridge::Handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Bridge::Message), nullptr));
+      helper.message = static_cast<Bridge::Message*>(MapViewOfFile(helper.mapping.Get(), FILE_MAP_WRITE, 0, 0, sizeof(Bridge::Message)));
+      helper.request = Bridge::Handle(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+      wchar_t command[] = L"cmd.exe /c exit 8";
+      STARTUPINFOW startup = {.cb = sizeof(startup)};
+      PROCESS_INFORMATION info = {};
+      CHECK(CreateProcessW(nullptr, command, nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &startup, &info));
+      CloseHandle(info.hThread);
+      helper.process = Bridge::Handle(info.hProcess);
+      helper.pending = has_request;
+      HANDLE process = nullptr;
+      DuplicateHandle(GetCurrentProcess(), info.hProcess, GetCurrentProcess(), &process, 0, FALSE, DUPLICATE_SAME_ACCESS);
+      if (is_terminated)
+         TerminateProcess(info.hProcess, ERROR_BROKEN_PIPE);
+      const ULONGLONG start = GetTickCount64();
+      helper.Stop();
+      CHECK(GetTickCount64() - start < 500);
+      CHECK(!helper.message && !helper.process.IsValid());
+      return Bridge::Handle(process);
+   };
+   const auto is_ending = [] { return Luma::System::UpscalerProcess::IsEnding(Bridge::CALLER); };
+   const auto get_exit_code = [](const Bridge::Handle& process) {
+      DWORD code = 0;
+      CHECK(WaitForSingleObject(process.Get(), 20'000) == WAIT_OBJECT_0 && GetExitCodeProcess(process.Get(), &code));
+      return code;
+   };
+   {
+      const Bridge::Handle process = stop(false, false);
+      CHECK(WaitForSingleObject(process.Get(), 0) == WAIT_TIMEOUT && is_ending());
+      Bridge::HelperSession<Bridge::Helper> session;
+      int starts = 0;
+      const auto start = [&](Bridge::Helper&) {
+         ++starts;
+         return false;
+      };
+      CHECK(!session.Connect(start) && !starts && session.GetStatus() == "Luma-Upscaler.exe is starting");
+      CHECK(session.attempts.CanStart()); // It isn't a failure
+      CHECK(get_exit_code(process) == ERROR_TIMEOUT);
+      while (is_ending())
+         Sleep(1);
+      CHECK(!session.Connect(start) && starts == 1 && !session.attempts.CanStart());
+   }
+   for (const bool is_terminated : {false, true})
+   {
+      ClearLog();
+      const ULONGLONG start = GetTickCount64();
+      const Bridge::Handle process = stop(true, is_terminated);
+      CHECK(get_exit_code(process) == (is_terminated ? ERROR_BROKEN_PIPE : ERROR_TIMEOUT));
+      CHECK(GetTickCount64() - start < 900); // At once
+      while (is_ending())
+         Sleep(1);
+      CHECK(!HasLogged("can't be terminated"));
+   }
+}
+
 // Its replies are a helper's that isn't there: this process stands for it, or one that has ended
 void TestPreparations()
 {
-   const auto make = [](Bridge::Helper& helper, bool runs) {
+   const auto make = [](Bridge::Helper& helper, bool runs, int exit_code = 8) {
       helper.mapping = Bridge::Handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Bridge::Message), nullptr));
       helper.message = static_cast<Bridge::Message*>(MapViewOfFile(helper.mapping.Get(), FILE_MAP_WRITE, 0, 0, sizeof(Bridge::Message)));
       helper.request = Bridge::Handle(CreateEventW(nullptr, FALSE, FALSE, nullptr));
       helper.reply = Bridge::Handle(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-      wchar_t path[] = L"cmd.exe /c exit 8";
+      std::wstring command = std::format(L"cmd.exe /c exit {}", exit_code);
       STARTUPINFOW startup = {.cb = sizeof(startup)};
       PROCESS_INFORMATION info = {};
-      CHECK(CreateProcessW(nullptr, path, nullptr, nullptr, FALSE, CREATE_NO_WINDOW | (runs ? CREATE_SUSPENDED : 0), nullptr, nullptr, &startup, &info));
+      CHECK(CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | (runs ? CREATE_SUSPENDED : 0), nullptr, nullptr, &startup, &info));
       CloseHandle(info.hThread);
       helper.process = Bridge::Handle(info.hProcess);
       if (!runs)
@@ -415,6 +574,15 @@ void TestPreparations()
          CHECK(ready == false && preparations.Poll(helper, NOW) == Lost);
       else
          CHECK(!ready && ready.error().contains("ended 3 times while it prepared DLSS"));
+   }
+   // Why it ended is in the game's log
+   for (const auto& [code, status] : {std::pair(8, "(process status 0x8)"), std::pair(Bridge::EXIT_DEVICE_LOST, "(process status 0xa, its device was lost)"), std::pair(Bridge::EXIT_BAD_DRAW, "(process status 0xb, it couldn't do the draw)")})
+   {
+      Bridge::Preparations fresh;
+      Bridge::Helper helper;
+      make(helper, false, code);
+      ClearLog();
+      CHECK(fresh.Ask(helper, wanted, {}, NOW) == false && fresh.Poll(helper, NOW) == Lost && HasLogged(status));
    }
 }
 
@@ -499,6 +667,9 @@ int main(int argc, char**)
    std::printf("Attempts\n");
    TestAttempts();
 
+   std::printf("Stop\n");
+   TestStop();
+
    std::printf("Preparations\n");
    TestPreparations();
 
@@ -534,6 +705,9 @@ int main(int argc, char**)
    CHECK(DrawFrames(state, scene, 400, 224, true, 8));
    CHECK(scene.GetError() < 0.05f);
 
+   std::printf("Refusals\n");
+   TestRefusals(state, scene);
+
    std::printf("Lost helper\n");
    TerminateProcess(state.session->connection->process.Get(), 1);
    start = GetTickCount64();
@@ -549,15 +723,22 @@ int main(int argc, char**)
    CHECK(scene.GetError() < 0.05f);
 
    std::printf("Shutdown\n");
+   ClearLog();
    start = GetTickCount64();
    Bridge::ReleaseResources(state);
    std::printf("       %llu ms\n", GetTickCount64() - start);
-   CHECK(GetTickCount64() - start < 900); // It left when asked, before the time to end it
+   CHECK(GetTickCount64() - start < 500);
    CHECK(IsHelperGone());
+   while (Luma::System::UpscalerProcess::IsEnding(Bridge::CALLER))
+      Sleep(1);
+   CHECK(!HasLogged("took too long to end")); // It left when asked
 
    std::printf("The helper creates\n");
    TestHelperCreates(device.Get(), context.Get());
    CHECK(IsHelperGone());
+   const std::string log = ReadHelperLog();
+   CHECK(log.contains("FSR 3 doesn't run, its inputs couldn't be made"));
+   CHECK(log.contains("XeSS doesn't run, its inputs couldn't be made")); // The same reason, of another provider
 
    std::printf("Dead game\n");
    TestDeadGame();

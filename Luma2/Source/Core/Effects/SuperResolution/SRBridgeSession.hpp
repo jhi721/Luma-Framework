@@ -6,12 +6,15 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <Windows.h>
 
 #include "Effects/SuperResolution/SRBridgeProcess.hpp"
+#include "Effects/SuperResolution/SuperResolutionFallback.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
+#include "System/Modules.hpp"
 
 // What the bridge's clients do alike, whatever the game's graphics API
 namespace Luma::Effects::SR::Bridge {
@@ -19,6 +22,11 @@ namespace Luma::Effects::SR::Bridge {
 // 5 seconds (DxvkSubmissionQueue's m_submissionTimeout), and the game ends.
 inline constexpr DWORD REPLY_TIMEOUT = 4000;
 inline constexpr ULONGLONG PREPARE_TIMEOUT = 120000;
+// Why a provider is refused after Attempts::HasGivenUp
+inline constexpr std::string_view GAVE_UP = "the 64 bit helper ends each time it draws (see Luma.log)";
+
+// Why a provider is refused after a reply without success. It doesn't say whether that can heal.
+std::string GetFailure(const SettingsData& settings);
 
 // What a provider is made for. Another draw than that needs another Prepare.
 struct Preparation
@@ -83,7 +91,12 @@ public:
 
    bool IsOtherVersion() const { return other_version; }
 
+   // The waits don't get longer: it's not the helper, but what it's asked to draw
+   bool HasGivenUp() const { return failed_frames > LONGEST_WAIT; }
+
 private:
+   static constexpr uint32_t LONGEST_WAIT = 4; // It doubles up to this one
+
    ULONGLONG retry_after = 0;
    uint32_t failed_starts = 0;
    uint32_t failed_frames = 0;
@@ -97,6 +110,7 @@ struct HelperSession
    std::unique_ptr<Connection> connection;
    Attempts attempts;
    Preparations preparations;
+   bool waits_for_end = false; // Of the helper before, or another device's
 
    // False while the helper prepares a provider, which any other request has to wait for, and once it was lost with that
    bool IsIdle()
@@ -127,7 +141,11 @@ struct HelperSession
             attempts.OnStartFailed();
       }
       connection.reset();
+      waits_for_end = false;
       if (!attempts.CanStart())
+         return false;
+      waits_for_end = System::UpscalerProcess::IsEnding(CALLER);
+      if (waits_for_end)
          return false;
       auto next = std::make_unique<Connection>();
       if (start(*next))
@@ -139,6 +157,18 @@ struct HelperSession
 
    // It's ready and running
    bool IsConnected() const { return connection && connection->ready && WaitForSingleObject(connection->process.Get(), 0) == WAIT_TIMEOUT; }
+
+   // Why the providers in the helper aren't there, empty when they are
+   std::string GetStatus() const
+   {
+      if (IsConnected())
+         return {};
+      if (System::Modules::IsWine())
+         return "Luma-Upscaler.exe needs Windows";
+      if (attempts.IsOtherVersion())
+         return "Luma-Upscaler.exe is of another Luma version";
+      return waits_for_end || (connection && !connection->ready) ? "Luma-Upscaler.exe is starting" : "Luma-Upscaler.exe isn't running (see Luma.log)";
+   }
 
    // The helper didn't do a frame: it ends
    void DropFailed()

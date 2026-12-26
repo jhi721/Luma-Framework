@@ -128,7 +128,8 @@ struct GameModule
 struct CommandBindings
 {
    std::array<std::optional<LumaBinding>, 2> luma; // Of the current pipelines, by bind point
-   std::array<bool, 2> unbound = {}; // Those `luma` of sets and buffers that the next call needs bound. Changed by SetUnbound.
+   // The next call needs `luma` bound (sets and buffers), or if there is none the game's sets as they were before it. Changed by SetUnbound.
+   std::array<bool, 2> unbound = {};
    // Descriptor heaps. The push data is the same for both bind points.
    bool followed = false; // From its start on: what comes next is known
    std::array<bool, 2> uses_push_data = {}; // The bound game pipeline reads the bytes Luma takes
@@ -876,7 +877,10 @@ bool Apply(DeviceState& state, GamePipeline& pipeline)
          next.reads_samplers = ReadsSamplers(next.compiled);
          next.model = pipeline.model;
          if (next.reads_luma && pipeline.luma.layout)
+         {
             next.luma_layout = pipeline.luma.layout->handle;
+            next.game_sets = pipeline.luma.layout->game_sets;
+         }
          if (next.reads_luma && next.model == Model::Heaps)
             state.uses_push_data = true;
          next.textures = std::move(*textures);
@@ -1366,8 +1370,11 @@ VkDescriptorSetLayoutCreateFlags GetSetFlags(DeviceState& state, const VkPipelin
    return flags;
 }
 
-LumaLayoutResult CreateLumaLayout(DeviceState& state, const VkPipelineLayoutCreateInfo& info, Model model)
+} // namespace
+
+LumaLayoutResult CreateLumaLayout(const DeviceDispatch& dispatch, const VkPipelineLayoutCreateInfo& info, Model model)
 {
+   DeviceState& state = *dispatch.variants;
    if (!state.luma_sets)
       return {.error = state.luma_error};
    const std::span sets(info.pSetLayouts, info.setLayoutCount);
@@ -1380,13 +1387,14 @@ LumaLayoutResult CreateLumaLayout(DeviceState& state, const VkPipelineLayoutCrea
    const std::expected<VkPipelineLayout, std::string> created = state.luma_sets->CreateLayout(info, model);
    if (!created)
       return {.error = created.error()};
-   return {.layout = std::make_shared<const LumaLayout>(state.device, state.functions.DestroyPipelineLayout, *created)};
-}
-} // namespace
-
-LumaLayoutResult CreateLumaLayout(const DeviceDispatch& dispatch, const VkPipelineLayoutCreateInfo& info, Model model)
-{
-   return CreateLumaLayout(*dispatch.variants, info, model);
+   std::shared_ptr<GameSets> game_sets;
+   if (dispatch.objects)
+   {
+      game_sets = std::make_shared<GameSets>();
+      for (const VkDescriptorSetLayout set : sets)
+         game_sets->push_back(dispatch.objects->set_layouts.Find(set));
+   }
+   return {.layout = std::make_shared<const LumaLayout>(state.device, state.functions.DestroyPipelineLayout, *created, std::move(game_sets))};
 }
 
 void KeepSetLayouts(const DeviceDispatch& dispatch, std::span<const VkDescriptorSetLayout> layouts)
@@ -1423,7 +1431,7 @@ void OnCreatePipelineLayout(const DeviceDispatch& dispatch, VkPipelineLayout lay
       return;
    DeviceState& state = *dispatch.variants;
    // Now: the game can destroy its set layouts right after this
-   GameLayout added = {.luma = {CreateLumaLayout(state, info, Model::Sets), CreateLumaLayout(state, info, Model::Buffers)}};
+   GameLayout added = {.luma = {CreateLumaLayout(dispatch, info, Model::Sets), CreateLumaLayout(dispatch, info, Model::Buffers)}};
    if (state.motion_vectors)
       added.motion_vectors = MotionVectors::CreateLayout(state.motion_vectors.get(), info, GetSetFlags(state, info));
    GameLayout replaced; // Released after the lock
@@ -1696,8 +1704,8 @@ Rebound OnBindPipeline(const DeviceDispatch& dispatch, VkCommandBuffer command_b
       if (it == state.bindings.end())
          return {};
       CommandBindings& bindings = it->second;
-      bindings.luma[bind_point].reset();
-      SetUnbound(state, bindings, bind_point, false);
+      const std::optional<LumaBinding> last = std::exchange(bindings.luma[bind_point], std::nullopt);
+      SetUnbound(state, bindings, bind_point, bindings.unbound[bind_point] || (last && last->model != Model::Heaps));
       bindings.uses_push_data[bind_point] = uses_push_data;
       // The other bytes are never Luma's, and a pipeline that doesn't read these ones can leave them
       if (uses_push_data && bindings.has_luma_push_data)
@@ -1741,6 +1749,11 @@ void BindLuma(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, bo
          return;
       SetUnbound(*dispatch.variants, it->second, compute, false);
       luma = it->second.luma[compute];
+   }
+   if (Tracking::Vulkan::CommandBuffer* const recorded = dispatch.objects ? Tracking::Vulkan::FindCommandBuffer(dispatch, command_buffer) : nullptr)
+   {
+      const VkPipelineBindPoint bind_point = compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
+      Tracking::Vulkan::BindSets(dispatch, *recorded, bind_point, luma ? recorded->state.variants[bind_point].get() : nullptr);
    }
    if (luma)
       Bind(dispatch, command_buffer, *luma);

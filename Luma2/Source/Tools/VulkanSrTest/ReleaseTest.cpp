@@ -40,7 +40,11 @@ std::mutex mutex; // Of what's below
 std::set<uint64_t> images; // Alive
 uint64_t last_handle = 0;
 uint32_t buffers = 0;
+std::set<uint64_t> uploaded; // The images a buffer was copied to
 bool refuses_memory = false;
+bool refuses_staging = false; // That of the buffers alone
+bool has_no_type = false; // The resources can't be in the only memory type there is
+constexpr VkDeviceSize BUFFER_SIZE = 1 << 20;
 std::atomic<uint32_t> dead_clears = 0;
 
 void Check(bool passed, const char* name)
@@ -91,7 +95,7 @@ const std::shared_ptr<Hooks::Vulkan::DeviceDispatch>& GetDispatch()
          std::scoped_lock lock(mutex);
          images.erase(uint64_t(image));
       };
-      functions.GetImageMemoryRequirements = [](VkDevice, VkImage, VkMemoryRequirements* requirements) { *requirements = {1024, 256, 1}; };
+      functions.GetImageMemoryRequirements = [](VkDevice, VkImage, VkMemoryRequirements* requirements) { *requirements = {1024, 256, has_no_type ? 2u : 1u}; };
       functions.BindImageMemory = [](VkDevice, VkImage, VkDeviceMemory, VkDeviceSize) { return VK_SUCCESS; };
       functions.CreateImageView = &Create;
       functions.DestroyImageView = &Destroy;
@@ -101,10 +105,10 @@ const std::shared_ptr<Hooks::Vulkan::DeviceDispatch>& GetDispatch()
          return VK_SUCCESS;
       };
       functions.DestroyBuffer = [](VkDevice, VkBuffer buffer, const VkAllocationCallbacks*) { buffers -= buffer != VK_NULL_HANDLE; };
-      functions.GetBufferMemoryRequirements = [](VkDevice, VkBuffer, VkMemoryRequirements* requirements) { *requirements = {1 << 20, 256, 1}; };
+      functions.GetBufferMemoryRequirements = [](VkDevice, VkBuffer, VkMemoryRequirements* requirements) { *requirements = {BUFFER_SIZE, 256, has_no_type ? 2u : 1u}; };
       functions.BindBufferMemory = [](VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) { return VK_SUCCESS; };
       functions.AllocateMemory = [](VkDevice, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks*, VkDeviceMemory* memory) {
-         if (refuses_memory)
+         if (refuses_memory || (refuses_staging && info->allocationSize == BUFFER_SIZE))
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
          *memory = VkDeviceMemory(uint64_t(new std::byte[size_t(info->allocationSize)]));
          return VK_SUCCESS;
@@ -143,6 +147,7 @@ const std::shared_ptr<Hooks::Vulkan::DeviceDispatch>& GetDispatch()
       functions.CmdClearColorImage = [](VkCommandBuffer, VkImage image, VkImageLayout, const VkClearColorValue*, uint32_t, const VkImageSubresourceRange*) {
          dead_clears += !IsAlive(image);
       };
+      functions.CmdCopyBufferToImage = [](VkCommandBuffer, VkBuffer, VkImage image, VkImageLayout, uint32_t, const VkBufferImageCopy*) { uploaded.insert(uint64_t(image)); };
       functions.QueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) { return VK_SUCCESS; };
       functions.UpdateDescriptorSets = [](VkDevice, uint32_t, const VkWriteDescriptorSet*, uint32_t, const VkCopyDescriptorSet*) {};
       return made;
@@ -170,9 +175,9 @@ VkCommandBuffer AddCommandBuffer()
    return handle;
 }
 
-void Submit(VkCommandBuffer command_buffer)
+void Submit(VkCommandBuffer command_buffer, VkQueue queue = VK_NULL_HANDLE)
 {
-   Database::Vulkan::OnSubmit(*GetDispatch(), VK_NULL_HANDLE, {&command_buffer, 1});
+   Database::Vulkan::OnSubmit(*GetDispatch(), queue, {&command_buffer, 1});
 }
 
 auto GetTexture(uint64_t name, uint32_t size = 64)
@@ -233,7 +238,7 @@ const Pool::Options& Pool::GetOptions()
 }
 
 namespace Textures {
-uint64_t GetMipSize(DXGI_FORMAT, uint32_t, uint32_t, uint32_t, uint32_t) { return 0; }
+uint64_t GetMipSize(DXGI_FORMAT, uint32_t width, uint32_t height, uint32_t, uint32_t) { return uint64_t(width) * height * 4; }
 } // namespace Textures
 
 const LumaCBuffers::Options& LumaCBuffers::GetOptions()
@@ -409,6 +414,47 @@ void TestTags()
    begin(first); // As when the device goes
 }
 
+// Contents there was no memory for at first, so that the image was zero and used
+void TestLateUploads()
+{
+   const VkQueue first = MakeHandle<VkQueue>(), second = MakeHandle<VkQueue>();
+   const std::vector<std::byte> data(64 * 64 * 4);
+   const auto get = [&](uint64_t name) { return *Database::GetTexture(device, name, {.width = 64, .height = 64, .format = VK_FORMAT_R8G8B8A8_UNORM, .data = data}); };
+   const VkCommandBuffer empty = AddCommandBuffer();
+   const auto run = [&](uint64_t name, bool on_both, VkQueue retries) {
+      const VkCommandBuffer commands = AddCommandBuffer();
+      const Database::Vulkan::Texture before = get(name);
+      Database::Vulkan::Reference(commands, before.object);
+      refuses_staging = true;
+      Submit(commands, first);
+      if (on_both)
+      {
+         Submit(commands, second);
+      }
+      refuses_staging = false;
+      for (int i = 0; i < 2; i++)
+      {
+         frame++;
+         Submit(empty, retries);
+      }
+      const Database::Vulkan::Texture after = get(name);
+      Tracking::Vulkan::FindCommandBuffer(*GetDispatch(), commands)->ReleaseKept();
+      Check(uploaded.contains(uint64_t(after.image)) && !after.created, "uploads: they are there once there's memory");
+      return std::pair(before.image, after.image);
+   };
+   const auto alone = run("alone"_h, false, first);
+   Check(alone.first == alone.second, "uploads: in the image that only their queue used");
+   const auto shared = run("shared"_h, true, first);
+   Check(shared.first != shared.second && !uploaded.contains(uint64_t(shared.first)), "uploads: in another one when a second queue can still read the first");
+   const auto moved = run("moved"_h, false, second);
+   Check(moved.first != moved.second && !uploaded.contains(uint64_t(moved.first)), "uploads: and when another queue uploads them than the one that used it");
+
+   has_no_type = true;
+   const auto buffer = Resources::Allocator::Vulkan::CreateDeviceBuffer(Database::Vulkan::GetOwner(*GetDispatch()), 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   Check(!GetTexture("typeless"_h) && !buffer, "memory: none of a type the resource can't have");
+   has_no_type = false;
+}
+
 void TestCBuffers()
 {
    using namespace Resources::LumaCBuffers::Vulkan;
@@ -472,10 +518,13 @@ int main()
    Database::RegisterRuntimeTexture("threads", Invalidation::Idle);
    Database::RegisterRuntimeTexture("depth", Invalidation::None);
    Database::RegisterRuntimeTexture("other", Invalidation::None);
+   for (const char* name : {"alone", "shared", "moved", "typeless"})
+      Database::RegisterRuntimeTexture(name, Invalidation::None);
    Database::Vulkan::OnCreateDevice(device);
    TestDatabase();
    TestThreads();
    TestTags();
+   TestLateUploads();
    Database::Vulkan::OnDestroyDevice(*GetDispatch());
    Check(images.empty() && Resources::Allocator::GetStats().textures == 0, "database: nothing is left after the device");
    TestCBuffers();

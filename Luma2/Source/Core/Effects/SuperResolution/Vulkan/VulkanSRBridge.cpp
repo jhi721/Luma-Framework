@@ -86,9 +86,8 @@ struct Connection : SR::Bridge::Helper
       Disarm();
       if (watchdog)
          CloseThreadpoolTimer(watchdog);
-      if (was_late)
-         process.Close(); // It's ending already, however long that takes
-      Stop(); // Before what it uses goes
+      pending |= was_late; // It's ending already, also when `reply` was set for it
+      Stop();
       EndWaits();
    }
 
@@ -186,14 +185,11 @@ void Refuse(Session& session, std::string reason)
    session.refusal = std::move(reason);
 }
 
-// For the log, of a helper that didn't answer
 std::string GetProcessStatus(const Connection& connection)
 {
    DWORD code = 0;
    GetExitCodeProcess(connection.process.Get(), &code);
-   if (connection.was_late)
-      code = ERROR_TIMEOUT;
-   return code == STILL_ACTIVE ? "it's still running" : std::format("process status {:#x}{}", code, code == ERROR_TIMEOUT ? ", it took too long" : "");
+   return SR::Bridge::DescribeExitCode(connection.was_late ? ERROR_TIMEOUT : code);
 }
 
 void AddOutcome(Session& session, const RecordedDraw& draw)
@@ -214,8 +210,9 @@ bool Settle(Session& session)
    if (!replied)
    {
       Log::Warning("SR bridge: no reply from Luma-Upscaler.exe for {} ({})", GetTypeName(draw->type), GetProcessStatus(*connection));
-      AddOutcome(session, *draw);
       session.DropFailed();
+      AddOutcome(session, *draw);
+      session.outcomes.back().gave_up = session.attempts.HasGivenUp();
       return false;
    }
    const SR::Bridge::Message& message = *connection->message;
@@ -446,11 +443,7 @@ std::string GetStatus(Session& session)
    std::scoped_lock lock(session.mutex);
    if (!session.refusal.empty())
       return session.refusal;
-   if (session.IsConnected())
-      return {};
-   if (session.attempts.IsOtherVersion())
-      return "Luma-Upscaler.exe is of another Luma version";
-   return session.connection && !session.connection->ready ? "Luma-Upscaler.exe is starting" : "Luma-Upscaler.exe isn't running (see Luma.log)";
+   return session.HelperSession::GetStatus();
 }
 
 void Finish(Session& session)

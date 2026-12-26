@@ -153,6 +153,7 @@ void OnDeviceDestroyed(VkDevice device)
          Display::Swapchain::Vulkan::RemoveTransfers(device);
          Display::Swapchain::Vulkan::RemoveMirrors(device);
          Display::Swapchain::Vulkan::ForgetDevice(device);
+         Trace::RemoveSwapchains(uintptr_t(device));
          ReleaseOutput();
       },
       [] {});
@@ -238,7 +239,7 @@ void PostCreateSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, const Di
 
    System::Modules::LogOverlays();
    const std::string api_label = info.path == Display::Swapchain::Vulkan::PresentationPath::VulkanOnDxgi ? "Vulkan (DXGI)" : "Vulkan";
-   Trace::SetSwapchain({(uint64_t)info.swapchain, api_label, info.width, info.height, uint32_t(Utils::Format::Vulkan::ToDXGI(info.format)), info.image_count});
+   Trace::SetSwapchain({(uint64_t)info.swapchain, api_label, info.width, info.height, uint32_t(Utils::Format::Vulkan::ToDXGI(info.format)), info.image_count, uint64_t(uintptr_t(info.device))});
 
    DeviceData* const data = Devices::Find(info.device);
    if (data)
@@ -262,7 +263,7 @@ void PostCreateSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, const Di
    }
 
    // The game's image is shown as the game made it otherwise: shaders are told it's SDR
-   if (!Display::Swapchain::Vulkan::ApplyOutputMode(info.swapchain))
+   if (!Display::Swapchain::Vulkan::ApplyOutputMode(info.device, info.swapchain))
       Display::DisplayMode::SetUnmanaged();
 
    if (data)
@@ -270,27 +271,27 @@ void PostCreateSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, const Di
    Game::Registry::Call(Game::Registry::GetVulkanEvents().on_init_swapchain, dispatch.device, game, info.swapchain);
 }
 
-void OnDestroySwapchain(VkSwapchainKHR swapchain)
+void OnDestroySwapchain(VkDevice device, VkSwapchainKHR swapchain)
 {
-   if (const std::optional<Display::Swapchain::Vulkan::SwapchainInfo> info = Display::Swapchain::Vulkan::Find(swapchain))
+   if (Display::Swapchain::Vulkan::Find(device, swapchain))
    {
       Game::Registry::Call(Game::Registry::GetEvents().on_destroy_swapchain, nullptr);
-      Game::Registry::Call(Game::Registry::GetVulkanEvents().on_destroy_swapchain, info->device, swapchain);
+      Game::Registry::Call(Game::Registry::GetVulkanEvents().on_destroy_swapchain, device, swapchain);
    }
-   Effects::LowLatency::Vulkan::OnSwapchainDestroyed(swapchain);
-   UI::Vulkan::DetachFromSwapchain(swapchain);
-   Display::Swapchain::Vulkan::DestroyPresentSemaphores(swapchain);
-   Trace::RemoveSwapchain(reinterpret_cast<const void*>(swapchain));
-   Display::Swapchain::Vulkan::RemoveTransfer(swapchain);
-   Display::Swapchain::Vulkan::RemoveMirror(swapchain);
-   Display::Swapchain::Vulkan::TrackDestroyed(swapchain);
+   Effects::LowLatency::Vulkan::OnSwapchainDestroyed(device, swapchain);
+   UI::Vulkan::DetachFromSwapchain(device, swapchain);
+   Display::Swapchain::Vulkan::DestroyPresentSemaphores(device, swapchain);
+   Trace::RemoveSwapchain((uint64_t)swapchain, uintptr_t(device));
+   Display::Swapchain::Vulkan::RemoveTransfer(device, swapchain);
+   Display::Swapchain::Vulkan::RemoveMirror(device, swapchain);
+   Display::Swapchain::Vulkan::TrackDestroyed(device, swapchain);
    Log::Info("Vulkan: swapchain {} destroyed", reinterpret_cast<const void*>(swapchain));
 }
 
-bool WaitForSwapchain(VkSwapchainKHR swapchain, uint64_t timeout_ns)
+bool WaitForSwapchain(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout_ns)
 {
-   return UI::Vulkan::WaitForWork(swapchain, timeout_ns) && Display::Swapchain::Vulkan::WaitForMirror(swapchain, timeout_ns) &&
-      Display::Swapchain::Vulkan::WaitForTransfer(swapchain, timeout_ns);
+   return UI::Vulkan::WaitForWork(device, swapchain, timeout_ns) && Display::Swapchain::Vulkan::WaitForMirror(device, swapchain, timeout_ns) &&
+      Display::Swapchain::Vulkan::WaitForTransfer(device, swapchain, timeout_ns);
 }
 
 void ReleaseOutput()
@@ -321,7 +322,7 @@ VkSemaphore PrePresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue qu
    std::vector<Presented> swapchains;
    for (uint32_t i = 0; i < present.swapchainCount; i++)
    {
-      if (const std::optional<Display::Swapchain::Vulkan::SwapchainInfo> info = Display::Swapchain::Vulkan::Find(present.pSwapchains[i]))
+      if (const std::optional<Display::Swapchain::Vulkan::SwapchainInfo> info = Display::Swapchain::Vulkan::Find(dispatch.device, present.pSwapchains[i]))
          swapchains.push_back({*info, present.pImageIndices[i]});
    }
    if (swapchains.empty())
@@ -449,8 +450,8 @@ void PostPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, const VkPresentI
    // ReShade didn't pass the present on: the frame still ends
    if (const LeftWork work = std::exchange(left_work, {}); work.dispatch)
       EndPresentWork(*work.dispatch, work.queue, work.swapchains, work.ends_frame, nullptr);
-   UI::Vulkan::RenderDetachedOverlay(swapchains);
-   if (result < VK_SUCCESS || std::ranges::none_of(swapchains, [](VkSwapchainKHR swapchain) { return Display::Swapchain::Vulkan::Find(swapchain).has_value(); }))
+   UI::Vulkan::RenderDetachedOverlay(dispatch.device, swapchains);
+   if (result < VK_SUCCESS || std::ranges::none_of(swapchains, [&](VkSwapchainKHR swapchain) { return Display::Swapchain::Vulkan::Find(dispatch.device, swapchain).has_value(); }))
       return;
    // After FG's status: how many frames this present put on screen
    if (Effects::FG::Vulkan::EndsFrame(dispatch, swapchains) && !Effects::LowLatency::Vulkan::HasD3DPresents())

@@ -503,6 +503,7 @@ struct Module
    void (*set_game_hdr)(bool hdr) = nullptr;
    bool (*wants_hdr10_plus)() = nullptr;
    void (*reload_shaders)() = nullptr;
+   void (*use_queue)(VkQueue queue, PresentLayerSetQueueUser set_user) = nullptr;
    TraceFunction trace = nullptr;
 };
 
@@ -514,6 +515,7 @@ struct SurfaceLayer
    PresentLayerCountExclusive count_exclusive = nullptr;
    PresentLayerLoseDevice lose_device = nullptr;
    PresentLayerSetFaultAddress set_fault_address = nullptr;
+   PresentLayerSetQueueUser set_queue_user = nullptr;
 };
 
 Module module;
@@ -664,6 +666,23 @@ void CheckDisplayMode(Presenter& presenter, HWND window)
    // The newer way is Windows' alone: Luma keeps no mode that is set with it. Only a validation, of what Windows has already.
    const LONG validated = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_VALIDATE | SDC_USE_DATABASE_CURRENT);
    Report(validated == ERROR_SUCCESS && GetOutput().game_fullscreen, "SetDisplayConfig's validation", "Windows answers " + std::to_string(validated));
+   // The mode that is set already: it changes nothing on the PC, but goes through all of Windows' and the driver's part
+   UINT32 path_count = 0, mode_count = 0;
+   GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count);
+   std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+   std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+   LONG applied = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr);
+   if (applied == ERROR_SUCCESS)
+      applied = SetDisplayConfig(path_count, paths.data(), mode_count, modes.data(), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG);
+   uint32_t recreated = 0;
+   for (int i = 0; i < 20; i++)
+   {
+      if (presenter.TryPresent() == VK_SUCCESS)
+         continue;
+      presenter.Create(GetSwapchainInfo(presenter.surface, EXTENT.width, EXTENT.height));
+      recreated++;
+   }
+   Report(applied == ERROR_SUCCESS && GetOutput().game_fullscreen && recreated < 3 && presenter.TryPresent() == VK_SUCCESS, "SetDisplayConfig with what is set", "Windows answers " + std::to_string(applied) + ", " + std::to_string(recreated) + " new swapchains");
 }
 
 std::string ReadText(const std::filesystem::path& path)
@@ -948,6 +967,22 @@ void CheckDriversHandles(Presenter& main)
    CheckLostDevice(main, false);
 }
 
+// The overlay's window beside a library that takes turns with it on the queue
+void CheckQueueTurns(Presenter& presenter, const OverlayControl& overlay)
+{
+   overlay.detach(true);
+   const HWND window = PresentUntil(presenter, overlay, true);
+   module.use_queue(presenter.queue, surface_layer.set_queue_user);
+   const LayerCounts before = GetCounts();
+   presenter.Present(200);
+   const LayerCounts after = GetCounts();
+   module.use_queue(VK_NULL_HANDLE, nullptr);
+   const uint32_t drawn = after.presents - before.presents - 200, overlaps = after.overlaps - before.overlaps;
+   Report(window && drawn > 20 && overlaps == 0, "the detached overlay beside a library that uses the queue", std::to_string(overlaps) + " submits while the library had it, in " + std::to_string(drawn) + " presents of the overlay's");
+   overlay.detach(false);
+   PresentUntil(presenter, overlay, false);
+}
+
 // ---- The ReShade runs ----
 
 constexpr VkExtent2D OVERLAY = {200, 200}; // In the left half
@@ -1146,6 +1181,7 @@ int main(int argc, char** argv)
    load_module(module.set_game_hdr, "LumaGameHdrSet");
    load_module(module.wants_hdr10_plus, "LumaWantsHdr10Plus");
    load_module(module.reload_shaders, "LumaReloadShaders");
+   load_module(module.use_queue, "LumaQueueLibrary");
    load_module(module.trace, "LumaTrace");
    const std::string mode = argc > 3 ? argv[3] : "";
    const bool only_surface = mode == "surface", drivers_handles = mode == "handles";
@@ -1197,6 +1233,7 @@ int main(int argc, char** argv)
    load(surface_layer.count_exclusive, "CountExclusive");
    load(surface_layer.lose_device, "LoseDevice");
    load(surface_layer.set_fault_address, "SetFaultAddress");
+   load(surface_layer.set_queue_user, "SetQueueUser");
    layer.track();
    if (reshade)
       surface_layer.set_formats(SurfaceFormats::Hdr);
@@ -1339,6 +1376,7 @@ int main(int argc, char** argv)
    const uint32_t overlay_submit = GetCounts().submits - before.submits; // The last one
    CheckRefusedSubmit(main, overlay_submit, "the overlay's submit");
    CheckDetaching(main, overlay, color);
+   CheckQueueTurns(main, overlay);
    overlay.set(false, DARK);
    main.Present(2);
    CheckRefusedSubmit(main, 2, "composition's submit"); // After the app's own

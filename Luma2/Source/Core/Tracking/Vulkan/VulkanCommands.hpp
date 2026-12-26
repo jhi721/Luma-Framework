@@ -216,7 +216,8 @@ struct BufferCopy
    std::shared_ptr<Resources::CBufferReadback::Vulkan::Copy> target;
 };
 
-// What the game recorded on a command buffer. One thread records at a time, and it's submitted only once ended.
+struct UploadRecording;
+
 struct BufferWrite
 {
    std::shared_ptr<const Buffer> buffer;
@@ -243,6 +244,7 @@ struct FirstUse
    }
 };
 
+// What the game recorded on a command buffer. One thread records at a time, and it's submitted only once ended.
 struct CommandBuffer
 {
    VkCommandBuffer handle = VK_NULL_HANDLE;
@@ -263,6 +265,7 @@ struct CommandBuffer
       std::array<TextureSet, 2> texture_sets;
       std::array<bool, 2> clobbered = {}; // Luma's passes bound their own: it's restored before the game's next command
       std::array<std::vector<BoundSet>, 2> sets;
+      std::array<VkPipelineLayout, 2> sets_layout = {}; // Luma's, through which BindSets bound them again. Null for their own.
       std::vector<BoundSet> ray_offsets; // Of descriptor buffers for ray tracing, which binding the buffers again undoes
       bool inline_layouts = false; // The game bound or pushed something with a layout it only described (dynamicPipelineLayout)
       uint32_t set_order = 0;
@@ -316,6 +319,8 @@ struct CommandBuffer
       std::vector<BufferCopy> deferred_copies; // For after the pass
       std::vector<VkBuffer> released_buffers; // To another queue family
       std::vector<BufferWrite> buffer_writes; // By the game's commands, its secondary ones' included (OnWriteBuffer)
+      std::shared_ptr<UploadRecording> uploads; // Null until it writes to a buffer (Uploads)
+      bool wrote_buffers = false; // It was submitted or executed with some
       bool keeps_attachments = false; // The pass is begun as one that can be split: Luma reads its attachments after it
       std::shared_ptr<Effects::MotionVectors::Vulkan::Recording> motion_vectors; // Null when the game's module has none. Kept for the next recording.
       VkCommandBufferUsageFlags usage = 0;
@@ -338,6 +343,7 @@ struct CommandBuffer
 
    void ReleaseKept()
    {
+      state.uploads.reset();
       arena.reset();
       parts.reset();
       upscaled.clear();
@@ -371,6 +377,9 @@ struct Call
    VkDeviceSize count_offset = 0;
    uint32_t draws = 0; // At most, with a count buffer. Of a multi draw too.
    uint32_t stride = 0;
+   // Of a multi draw, the app's and only there during the call: VkMultiDrawInfoEXT, or the indexed one with the vertex offset for all of them if there is one
+   const void* multi_draws = nullptr;
+   const int32_t* vertex_offset = nullptr;
 };
 
 // ---- Command buffers, on the thread recording them ----
@@ -385,14 +394,20 @@ void RemovePoolCommandBuffers(Objects& objects, VkCommandPool pool);
 CommandBuffer* FindCommandBuffer(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer);
 
 void OnBegin(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkCommandBufferBeginInfo& info);
-// A copy, an update or a fill of a buffer: its vertices may be others in each frame. Only for the motion vectors.
-void OnWriteBuffer(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size);
+// A copy, an update or a fill of a buffer: its vertices may be others in each frame, and calls may read its constants (Uploads).
+// `source`: the buffer it copies from, if any
+void OnWriteBuffer(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, VkBuffer source = VK_NULL_HANDLE,
+   VkDeviceSize source_offset = 0);
+// By an image's rows, in a layout that isn't worth following
+void OnWriteWholeBuffer(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkBuffer buffer);
+// The storage buffers bound to a dispatch, which it can write to
+void OnDispatchWrites(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer);
 
 template <typename Region>
-void OnCopyToBuffer(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkBuffer buffer, std::span<const Region> regions)
+void OnCopyToBuffer(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkBuffer source, VkBuffer buffer, std::span<const Region> regions)
 {
    for (const Region& region : regions)
-      OnWriteBuffer(dispatch, command_buffer, buffer, region.dstOffset, region.size);
+      OnWriteBuffer(dispatch, command_buffer, buffer, region.dstOffset, region.size, source, region.srcOffset);
 }
 
 // Of the command buffer from here on. Never submitted for one that isn't followed.
@@ -407,9 +422,9 @@ void OnBindShaders(const DeviceDispatch& dispatch, VkCommandBuffer command_buffe
 // What is bound in the place of the game's pipeline or shader objects, null for them
 void SetVariant(CommandBuffer& command_buffer, VkPipelineBindPoint bind_point, std::shared_ptr<const Shaders::Variants::Vulkan::Built> variant,
    const Resources::LumaCBuffers::Vulkan::Set& luma_set);
-// `bound_sets`: what is bound in the place of `sets`
 // Whether what is bound for the stages is for ray tracing pipelines too
 bool HasRayStages(const DeviceDispatch& dispatch, VkShaderStageFlags stages);
+// `bound_sets`: what is bound in the place of `sets`
 void OnBindSets(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t first,
    std::span<const VkDescriptorSet> sets, std::span<const VkDescriptorSet> bound_sets, std::span<const uint32_t> dynamic_offsets);
 void OnBindDescriptorBuffers(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, std::span<const VkDescriptorBufferBindingInfoEXT> buffers);
@@ -444,6 +459,8 @@ void SetVertexBuffers(CommandBuffer::State& state, uint32_t first, std::span<con
 BoundDescriptors GetBound(const CommandBuffer::State& state, bool compute);
 // The game may write them after it recorded the call, until it's submitted (DXVK does)
 bool AreInMemory(const BoundDescriptors& bound);
+// Runs `call` between the end of a pass and OnEndPass, as if the pass were no longer known: it may record Luma's own ones
+void RunAfterPass(CommandBuffer& command_buffer, const std::function<void()>& call);
 // Where the image is now, as far as this command buffer tells: from its render pass, its descriptors, or its barriers. An attachment's is the
 // one it has once Luma leaves the pass.
 std::optional<VkImageLayout> FindLayout(const Objects& objects, const CommandBuffer::State& state, VkImage image, const VkImageSubresourceRange& range);
@@ -478,6 +495,13 @@ void VisitDescriptors(const Objects& objects, const CommandBuffer::State& state,
 // Pushes a set's descriptors again, with any layout that has it
 void PushAgain(const Hooks::Vulkan::DeviceFunctions& functions, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout,
    uint32_t index, DescriptorSet& set);
+
+// Ahead of a call: the game's sets as the pipeline needs them, through the layout of `variant` that has Luma's set too, or for one without through their
+// own again. A compatible layout keeps what is bound, but AMD's driver loses a set that was bound through a shorter one than the pipeline's, and the
+// GPU reads at address 0. Nothing on other drivers.
+void BindSets(const DeviceDispatch& dispatch, CommandBuffer& command_buffer, VkPipelineBindPoint bind_point, const Shaders::Variants::Vulkan::Built* variant);
+// The layout to bind another set through in place of `set`
+VkPipelineLayout GetSetLayout(const CommandBuffer::State& state, VkPipelineBindPoint bind_point, const BoundSet& set);
 
 // ---- After commands of Luma's own ----
 

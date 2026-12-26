@@ -18,12 +18,13 @@ inline constexpr bool ENABLED = false;
 
 struct SwapchainInfo
 {
-   uint64_t id = 0; // The swapchain's address
+   uint64_t id = 0; // The swapchain's address or handle
    std::string api;
    uint32_t width = 0;
    uint32_t height = 0;
    uint32_t format = 0; // DXGI_FORMAT
    uint32_t buffers = 0;
+   uint64_t device = 0; // Vulkan's: another one can have an equal handle
 };
 
 struct CountsInfo
@@ -384,6 +385,25 @@ struct GameMemoryInfo
    double reusable_ms = 0.0;
 };
 
+// How the calls' constants are read in their own frame (Tracking/Vulkan/VulkanUploads.hpp), since the start
+struct ConstantReadsInfo
+{
+   uint64_t from_copies = 0; // From the source of the copy that uploads them
+   uint64_t from_mapped = 0; // From their own buffer
+   uint64_t failed = 0;
+   uint64_t copies = 0; // Followed now
+   uint64_t most_copies = 0;
+   uint64_t overflows = 0;
+};
+
+// D3D9's float constants that aren't found in DXVK's shaders (Shaders/ShaderDxvkBindings.hpp), since the start
+struct DxvkConstantErrorsInfo
+{
+   uint32_t shaders = 0; // Whose constants DXVK has in a form that tells no registers
+   uint64_t failed_reads = 0; // The module's
+   std::string last;
+};
+
 struct VulkanInfo
 {
    std::optional<GameMemoryInfo> game_memory;
@@ -395,7 +415,9 @@ struct VulkanInfo
    uint32_t upgraded_samplers = 0;
    // The game's descriptor sets bound as copies, as their samplers changed since the game wrote them
    uint32_t replaced_sets = 0;
+   std::optional<ConstantReadsInfo> constant_reads; // Unset without Resources::Bindings::Options::track_uploads
    std::optional<bool> dxvk_sets; // RequirementOptions::dxvk_sets as it's used. Unset if the game isn't on DXVK.
+   std::optional<DxvkConstantErrorsInfo> dxvk_constant_errors; // Unset without any
    // Luma's descriptors in the game's descriptor heaps
    uint32_t heap_tails = 0;
    uint32_t heaps_without_tail = 0;
@@ -557,7 +579,8 @@ using PropertyProvider = std::vector<PropertyEntry> (*)();
 
 // A swapchain was created or resized
 void SetSwapchain(SwapchainInfo info);
-void RemoveSwapchain(const void* swapchain);
+void RemoveSwapchain(uint64_t id, uint64_t device = 0);
+void RemoveSwapchains(uint64_t device);
 void RecordPresent();
 
 void RegisterPropertyProvider(std::string_view group_name, PropertyProvider provider);

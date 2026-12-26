@@ -24,6 +24,9 @@ float4 Place(Object object, float3 position) { return mul(object.view_projection
 
 float4 MotionUniformVS([[vk::location(0)]] float3 position : POSITION) : SV_Position { return Place(uniforms, position); }
 
+// "DrawIndex" is 0 in a command with one draw
+float4 MotionNumberedVS([[vk::location(0)]] float3 position : POSITION, [[vk::builtin("DrawIndex")]] uint draw : DRAW) : SV_Position { return Place(uniforms, position + float3(0.0, 0.0, draw * 0.001)); }
+
 float4 MotionPushVS([[vk::location(0)]] float3 position : POSITION) : SV_Position { return Place(pushed, position); }
 
 float4 MotionInstancedVS([[vk::location(0)]] float3 position : POSITION, uint instance : SV_InstanceID) : SV_Position
@@ -83,6 +86,18 @@ struct Factors
       output.Append(corners[i]);
 }
 
+#if __SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 5
+   // MotionPlainVS' quad
+   [outputtopology("triangle")][numthreads(1, 1, 1)] void MotionMS(out vertices Corner corners[4], out indices uint3 triangles[2])
+{
+   SetMeshOutputCounts(4, 2);
+   for (uint i = 0; i < 4; i++)
+      corners[i].position = float4(float2(i % 2, i / 2) * 0.5 - 0.25, 0.5, 1.0);
+   triangles[0] = uint3(0, 1, 2);
+   triangles[1] = uint3(1, 3, 2);
+}
+#endif
+
 Factors GetFactors(InputPatch<Corner, 3> corners)
 {
    Factors factors;
@@ -106,6 +121,39 @@ Factors GetFactors(InputPatch<Corner, 3> corners)
 
 float4 MotionPS() : SV_Target0 { return 0.5; }
 
+// An alpha blended draw's, above 1 as an HDR scene's
+float4 MotionGlassPS() : SV_Target0 { return float4(3.0, 0.5, 1.0, 0.25); }
+
+float4 MotionHalfPS() : SV_Target0 { return float4(1.0, 1.0, 1.0, 0.5); }
+
+float4 MotionDensePS() : SV_Target0 { return float4(1.0, 1.0, 1.0, 0.75); }
+
+struct Varyings
+{
+   float4 position : SV_Position;
+   [[vk::location(0)]] float3 color : COLOR;
+   [[vk::location(1)]] float alpha : ALPHA;
+};
+
+Varyings MotionVaryingVS([[vk::location(0)]] float3 position : POSITION)
+{
+   Varyings output;
+   output.position = Place(uniforms, position);
+   output.color = 1.0;
+   output.alpha = 0.5;
+   return output;
+}
+
+// Its alpha, and what it discards, are from the vertex shader
+float4 MotionVaryingPS(Varyings input) : SV_Target0
+{
+   if (input.color.x < 0.5)
+      discard;
+   return float4(input.color, input.alpha);
+}
+
+float2 MotionNoAlphaPS() : SV_Target0 { return 0.5; }
+
 // Every other column of pixels
 float4 MotionCutPS(float4 position : SV_Position) : SV_Target0
 {
@@ -116,6 +164,11 @@ float4 MotionCutPS(float4 position : SV_Position) : SV_Target0
 
 float4 MotionDepthPS(float4 position : SV_Position, out float depth : SV_Depth) : SV_Target0
 {
-   depth = position.z;
+   depth = position.z * 0.5;
    return 0.5;
 }
+
+// Replaced by Shaders/Motion.ps_5_0.hlsl, and by Shaders/MotionLuma.ps_5_0.hlsl which reads Luma's cbuffers
+float4 MotionReplacedPS() : SV_Target0 { return float4(1.0, 1.0, 1.0, 0.25); }
+
+float4 MotionLumaPS() : SV_Target0 { return float4(0.5, 1.0, 1.0, 0.25); }

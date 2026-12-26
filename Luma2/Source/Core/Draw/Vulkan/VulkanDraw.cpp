@@ -1246,11 +1246,11 @@ Expected<void> TryOriginal(const Game::Vulkan::Call& call, std::span<const Bindi
       return std::unexpected("the game pushed no constants there");
 
    Vk::Resume(dispatch, command_buffer);
-   if (Vk::RestoreClobbered(dispatch, command_buffer))
-      Shaders::Variants::Vulkan::BindLuma(dispatch, command_buffer.handle, call.dispatch != nullptr);
+   Vk::RestoreClobbered(dispatch, command_buffer);
+   Shaders::Variants::Vulkan::BindLuma(dispatch, command_buffer.handle, call.dispatch != nullptr);
    for (const ReplacedSet& set : replaced)
    {
-      const VkPipelineLayout layout = sets[set.index].pipeline_layout;
+      const VkPipelineLayout layout = Vk::GetSetLayout(command_buffer.state, bind_point, sets[set.index]);
       if (set.handle == VK_NULL_HANDLE)
          functions.CmdPushDescriptorSet(command_buffer.handle, bind_point, layout, set.index, uint32_t(set.writes.size()), set.writes.data());
       else

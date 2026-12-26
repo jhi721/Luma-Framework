@@ -17,6 +17,13 @@ inline bool Failed(xess_result_t result)
    return result < XESS_RESULT_SUCCESS; // Those above it are warnings
 }
 
+// For Refusal::can_heal. The other errors are about what it's asked for, or the driver's version.
+inline bool CanHeal(xess_result_t result)
+{
+   return result == XESS_RESULT_ERROR_DEVICE_OUT_OF_MEMORY || result == XESS_RESULT_ERROR_DEVICE || result == XESS_RESULT_ERROR_OPERATION_IN_PROGRESS ||
+      result == XESS_RESULT_ERROR_UNKNOWN;
+}
+
 // The mode whose optimal input is the closest to the render resolution
 xess_quality_settings_t SelectQuality(decltype(&xessGetOptimalInputResolution) get_optimal_resolution, xess_context_handle_t context, const SettingsData& settings);
 // `exposure_texture`: not with auto exposure

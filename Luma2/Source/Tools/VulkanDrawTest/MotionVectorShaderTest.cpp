@@ -1,6 +1,7 @@
 // Patches SPIR-V vertex shaders to run twice, for MotionVectorShaderCheck.py. No Vulkan call.
 // Usage: MotionVectorShaderTest.exe <folder for the results> <in.spv>... Per file and way it prints "<name> <way> ok <what the patch tells>" or "refused <why>" and
-// writes <name>.<way>.spv, <way> being "same", "vertices" (the second run reads other vertex attributes) or "invariant".
+// writes <name>.<way>.spv, <way> being "same", "vertices" (the second run reads other vertex attributes), "kept" (the game's outputs stay, the positions come after them)
+// or "invariant".
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -58,9 +59,21 @@ int main(int argc, char** argv)
             patched->push_constants, patched->texel_buffers, patched->vertex_index);
          for (const auto& buffer : patched->buffers)
             printf("%u.%u%s>%u,", buffer.set, buffer.binding, buffer.storage ? "s" : "u", buffer.previous_binding);
+         for (const auto& address : patched->addresses)
+            printf(" address=%u:%u", address.push_offset, address.size);
+         for (const auto& floats : patched->pushed_floats)
+            printf(" floats=%u:%u", floats.offset, floats.size);
          printf("\n");
          Write(folder / (name + "." + way + ".spv"), patched->code);
       }
+      const auto kept = Patching::AddSpirvMotionVectors(words, {.entry_point = entry_point, .set = 3, .max_locations = 32, .keep_outputs = true, .max_output_locations = 6});
+      if (kept)
+      {
+         printf("%s kept ok %u\n", name.c_str(), kept->position_location);
+         Write(folder / (name + ".kept.spv"), kept->code);
+      }
+      else
+         printf("%s kept refused %s\n", name.c_str(), kept.error().c_str());
       const auto invariant = Patching::MakeSpirvPositionInvariant(words);
       printf("%s invariant %s\n", name.c_str(), invariant ? "ok" : "refused nothing to change");
       if (invariant)

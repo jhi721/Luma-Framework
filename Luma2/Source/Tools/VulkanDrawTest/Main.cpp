@@ -8,6 +8,7 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -28,6 +29,7 @@
 #include "Motion.hpp"
 #include "OverlayControl.hpp"
 #include "Passes.hpp"
+#include "Readback.hpp"
 #include "Splits.hpp"
 #include "Steps.hpp"
 #include "TracedFrame.hpp"
@@ -44,8 +46,10 @@
 #include "Game/GameRegistry.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/InputHooks.hpp"
+#include "Hooks/ThirdPartyModules.hpp"
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 #include "Hooks/Vulkan/VulkanFeatureHooks.hpp"
+#include "Hooks/Vulkan/VulkanQueues.hpp"
 #include "Notifications/NotificationsModule.hpp"
 #include "Resources/ResourceAllocator.hpp"
 #include "Resources/ResourceKeys.hpp"
@@ -85,9 +89,9 @@ constexpr uint32_t SOURCE_MIPS = 9; // Of the app's source image, cleared in its
 constexpr VkFormat FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr std::array<float, 4> PASS_COLOR = {0.5f, 0.25f, 0.125f, 1.f};
 constexpr std::array<float, 4> TEST_COMPOSITION = {0.5f, 0.25f, 0.75f, 1.f};
-constexpr std::array<std::string_view, 29> TEXTURES = {"test_rt", "test_rt_2", "test_uav", "test_never", "test_copy", "test_reference", "test_sized", "test_copied",
+constexpr std::array<std::string_view, 30> TEXTURES = {"test_rt", "test_rt_2", "test_uav", "test_never", "test_copy", "test_reference", "test_sized", "test_copied",
    "test_scaled", "test_rgba", "test_alpha", "test_mips", "test_karis_source", "test_karis", "test_lut_source", "test_lut", "test_async", "test_threads", "test_kept",
-   "test_upload", "test_upload_graphics", "test_upload_compute", "test_upload_beside", "test_upload_large", "test_upload_later", "test_original",
+   "test_upload", "test_upload_graphics", "test_upload_compute", "test_upload_beside", "test_upload_large", "test_upload_shared", "test_upload_later", "test_original",
    "test_replacing", "test_replacing_uav", "test_steps"};
 
 // The hashes of the app's shaders, static as Game::Vulkan::ShaderDraw needs them. Zero: another app's (DXVK's), whose every call gets passes.
@@ -133,7 +137,7 @@ enum class Told : uint8_t
 std::array<std::atomic<uint32_t>, size_t(Told::Count)> told;
 std::array<uint32_t, size_t(Told::Count)> idle_told = {}; // Step::Idle's
 std::set<std::pair<size_t, uint64_t>> alive; // By type: Images, views and buffers, as the events tell. With `mutex`.
-std::atomic<uint32_t> edited_images = 0, created_images = 0, created_buffers = 0, bound_buffers = 0, mapped_buffers = 0, samplers = 0;
+std::atomic<uint32_t> edited_images = 0, created_images = 0, created_buffers = 0, bound_buffers = 0, mapped_buffers = 0, unmapped_buffers = 0, samplers = 0;
 
 bool Expect(bool condition, std::string_view what)
 {
@@ -649,7 +653,7 @@ DrawResult OnAnyCall(const Game::Vulkan::Call& call)
    return DrawResult::None;
 }
 
-// One image more than the app asks for
+// One image more than the app asks for, but with SameCount
 void OnCreateSwapchain(Game::SwapchainDesc& desc)
 {
    Expect(desc.api == Api::Vulkan && desc.format != DXGI_FORMAT_UNKNOWN && desc.buffer_count != 0 && desc.resize == !swapchains.empty(), "what on_create_swapchain tells");
@@ -934,6 +938,44 @@ extern "C" __declspec(dllexport) VkImage LumaUploadDepth(VkCommandBuffer command
    return Database::FindResource(device, "test_copy"_h).image;
 }
 
+// From here on Luma takes the app's code there for an upscaler's
+extern "C" __declspec(dllexport) void LumaUploadMiddleware(const void* code, size_t size)
+{
+   Hooks::ThirdPartyModules::OnModuleLoaded(L"libxess_test.dll", code, size);
+}
+
+// How many mappings, and ends of them, the events were told
+extern "C" __declspec(dllexport) void LumaUploadMappings(uint32_t* mapped, uint32_t* unmapped)
+{
+   *mapped = mapped_buffers;
+   *unmapped = unmapped_buffers;
+}
+
+// ---- DisplayTest.cpp's ----
+
+// A library's thread that uses the queue now and then, as FSR's frame generation does, until it's called without one
+extern "C" __declspec(dllexport) void LumaQueueLibrary(VkQueue queue, void (*set_user)(bool uses))
+{
+   static std::jthread library;
+   library = {};
+   const std::shared_ptr<Hooks::Vulkan::DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(device);
+   if (queue == VK_NULL_HANDLE)
+      return Hooks::Vulkan::EndTurns(*dispatch);
+   Hooks::Vulkan::TakeTurns(*dispatch, queue);
+   library = std::jthread([=](const std::stop_token& stop) {
+      while (!stop.stop_requested())
+      {
+         {
+            const Hooks::Vulkan::QueueCall call(*dispatch, queue);
+            set_user(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            set_user(false);
+         }
+         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+   });
+}
+
 extern "C" __declspec(dllexport) const char* LumaLatencyActivity()
 {
    return Effects::LowLatency::GetActivityName(Effects::LowLatency::GetRuntimeInfo().activity).data(); // Literals
@@ -990,8 +1032,13 @@ DrawResult OnFrameGenerationCall(const Game::Vulkan::Call& call)
    const Math::uint2 size = call.device_data->GetResolutions().output;
    const Math::uint2 render = {size.x / Scene::GetRenderDivisor(), size.y / Scene::GetRenderDivisor()};
    const auto tag = [&](uint64_t name, Math::uint2 size, VkFormat format, uint32_t texel) {
-      const std::vector<uint32_t> data(size_t(size.x) * size.y, texel);
-      Database::GetTexture(call.device, name, TextureDesc{.width = size.x, .height = size.y, .format = format, .data = GetBytes(data)});
+      // Kept: filling them in each frame takes the CPU 15 ms in 4K
+      static std::map<uint32_t, std::vector<uint32_t>> filled;
+      std::vector<uint32_t>& data = filled[texel];
+      const size_t count = size_t(size.x) * size.y;
+      if (data.size() < count)
+         data.resize(count, texel);
+      Database::GetTexture(call.device, name, TextureDesc{.width = size.x, .height = size.y, .format = format, .data = GetBytes(std::span(data).first(count))});
       Database::TagResource(call.command_buffer, name);
    };
    if (scene)
@@ -1260,11 +1307,16 @@ extern "C" __declspec(dllexport) void LumaRecordPasses()
       Validation::Vulkan::RecordPass(VK_NULL_HANDLE, std::format("pass {}", i));
 }
 
-// As when a call on it had told so
-extern "C" __declspec(dllexport) void LumaReportLost(VkDevice game_device)
+// As when a call told that the device is lost, and then one on another device, which isn't logged. Returns whether both are known to be lost.
+extern "C" __declspec(dllexport) bool LumaReportLost(VkDevice game_device)
 {
-   if (const auto dispatch = Hooks::Vulkan::FindDevice(game_device))
-      Validation::Vulkan::ReportDeviceLost(*dispatch, "the test");
+   const auto dispatch = Hooks::Vulkan::FindDevice(game_device);
+   if (!dispatch)
+      return false;
+   const Hooks::Vulkan::DeviceDispatch other;
+   for (const Hooks::Vulkan::DeviceDispatch* lost : {static_cast<const Hooks::Vulkan::DeviceDispatch*>(dispatch.get()), &other})
+      Validation::Vulkan::ReportDeviceLost(*lost, "the test");
+   return dispatch->is_lost && other.is_lost;
 }
 
 // Opens or closes the overlay, with its HDR brightness. How many frames its window has had, 0 without one.
@@ -1495,6 +1547,9 @@ extern "C" __declspec(dllexport) void LumaLiveCount(LiveCounts* counts)
 void Luma::Game::Init()
 {
    SetInfo(Info{.name = "Vulkan draw test", .version = "1.0", .description = "The module of Luma's Vulkan draw test.", .state = DevelopmentState::NonFunctional});
+   // A mod that only replaces shaders: it asks for none of Core's Vulkan functions
+   if (GetEnvironmentVariableA("LUMA_TEST_REPLACED", nullptr, 0) != 0)
+      return SetOptions({.supported_apis = {Api::Vulkan}});
    char split[8] = {};
    if (GetEnvironmentVariableA("LUMA_TEST_SPLIT", split, sizeof(split)) != 0)
       InitSplits(split);
@@ -1596,6 +1651,8 @@ void Luma::Game::Init()
    if (GetEnvironmentVariableA("LUMA_TEST_DXVK_CHOICE", nullptr, 0) != 0)
       options.vulkan.dxvk_sets = false;
    options.bindings.read_buffers = std::string_view(readback) == "on" || GetEnvironmentVariableA("LUMA_TEST_KEY", nullptr, 0) != 0;
+   const bool constants = GetEnvironmentVariableA("LUMA_TEST_CONSTANTS", nullptr, 0) != 0;
+   options.bindings.track_uploads = constants || std::string_view(readback) == "now" || (std::string_view(readback) != "off" && GetEnvironmentVariableA("LUMA_TEST_MOTION", nullptr, 0) != 0); // For Motion.cpp's constants
    const bool d3d9_hdr = GetEnvironmentVariableA("LUMA_TEST_D3D9_HDR", nullptr, 0) != 0;
    if (d3d9_hdr)
    {
@@ -1616,6 +1673,8 @@ void Luma::Game::Init()
    }
    if (GetEnvironmentVariableA("LUMA_TEST_MOTION", nullptr, 0) != 0)
       return InitMotion();
+   if (constants)
+      return InitConstants();
    if (SplitsCalls() && (d3d9_hdr || live))
       return SetEvents(Vulkan::Events{.on_draw_or_dispatch = &SplitCall});
    if (readback[0] || seeds || variants || dimensions || resources || live || d3d9_hdr)
@@ -1664,7 +1723,9 @@ void Luma::Game::Init()
    if (GetEnvironmentVariableA("LUMA_TEST_TRACKING", nullptr, 0) != 0)
       return InitTracking();
    if (uploads) // Passes can be left where there are events
-      return SetEvents(Vulkan::Events{.on_draw_or_dispatch = [](const Vulkan::Call&) { return DrawResult::None; }});
+      return SetEvents(Vulkan::Events{.on_draw_or_dispatch = [](const Vulkan::Call&) { return DrawResult::None; },
+         .on_map = [](VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, void*) { mapped_buffers++; },
+         .on_unmap = [](VkDevice, VkDeviceMemory) { unmapped_buffers++; }});
    // One of DXVK's shaders, that Check.py names by its key
    char key[64] = {};
    if (GetEnvironmentVariableA("LUMA_TEST_KEY", key, sizeof(key)) != 0)

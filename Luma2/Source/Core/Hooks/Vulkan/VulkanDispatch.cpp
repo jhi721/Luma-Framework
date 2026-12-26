@@ -95,6 +95,28 @@ std::shared_ptr<InstanceDispatch> FindInstance(const void* dispatchable_handle)
    return it != instances.end() ? it->second : nullptr;
 }
 
+bool IsAmdDriver(VkPhysicalDevice physical_device)
+{
+   const std::shared_ptr<InstanceDispatch> instance = FindInstance(physical_device);
+   if (!instance || !instance->get_instance_proc_addr)
+      return false;
+   VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+   VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
+   // The loader has it for an instance of Vulkan 1.0 too, where it can't be called
+   const auto get_properties = instance->api_version >= VK_API_VERSION_1_1
+      ? reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(instance->get_instance_proc_addr(instance->instance, "vkGetPhysicalDeviceProperties2"))
+      : nullptr;
+   if (get_properties)
+      get_properties(physical_device, &properties);
+   if (driver.driverID != 0 || !instance->get_physical_device_properties)
+      return driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || driver.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE;
+   // When the driver doesn't tell, the card does: on Windows AMD's cards have AMD's own driver
+   constexpr uint32_t VENDOR_ID_AMD = 0x1002;
+   VkPhysicalDeviceProperties card = {};
+   instance->get_physical_device_properties(physical_device, &card);
+   return card.vendorID == VENDOR_ID_AMD;
+}
+
 void RegisterDevice(VkDevice device, VkPhysicalDevice physical_device, VkInstance instance, PFN_vkGetInstanceProcAddr next_gipa,
    PFN_vkGetDeviceProcAddr next_gdpa, uint32_t graphics_queue_family, DeviceCreation creation)
 {
@@ -113,6 +135,7 @@ void RegisterDevice(VkDevice device, VkPhysicalDevice physical_device, VkInstanc
    dispatch->device = device;
    dispatch->physical_device = physical_device;
    dispatch->instance = instance;
+   dispatch->is_amd_driver = IsAmdDriver(physical_device);
    dispatch->get_instance_proc_addr = next_gipa;
    dispatch->get_device_proc_addr = next_gdpa;
    load(dispatch->destroy_device, "vkDestroyDevice");
@@ -191,14 +214,19 @@ const DeviceDispatch* FindDeviceCached(const void* dispatchable_handle)
    return cached.dispatch.get();
 }
 
+void RecordQueueFamily(VkQueue queue, uint32_t family)
+{
+   if (!queue)
+      return;
+   std::unique_lock lock(queue_mutex);
+   queue_families[queue] = family;
+}
+
 void RecordDeviceQueue(VkDevice device, uint32_t queue_family_index, VkQueue queue)
 {
    if (!device || !queue)
       return;
-   {
-      std::unique_lock lock(queue_mutex);
-      queue_families[queue] = queue_family_index;
-   }
+   RecordQueueFamily(queue, queue_family_index);
    std::unique_lock lock(device_mutex);
    const auto it = devices.find(GetDispatchKey(device));
    if (it == devices.end())
@@ -259,7 +287,10 @@ std::vector<std::shared_ptr<DeviceDispatch>> GetDevices()
    std::shared_lock lock(device_mutex);
    std::vector<std::shared_ptr<DeviceDispatch>> found;
    for (const auto& [key, dispatch] : devices)
-      found.push_back(dispatch);
+   {
+      if (dispatch->is_complete.load(std::memory_order_acquire))
+         found.push_back(dispatch);
+   }
    return found;
 }
 } // namespace Vulkan

@@ -2,9 +2,7 @@
 
 #if DEVELOPMENT
 #include <format>
-#include <mutex>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 
 #include "Trace/Vulkan/VulkanCapture.hpp"
@@ -60,16 +58,6 @@ void Add(Objects& objects, const std::vector<std::vector<Capture::Shader>>& shad
          objects.ray_pipelines.Add(pipelines[i], std::make_shared<RayTracingPipeline>(pipelines[i], shaders[i]));
    }
 }
-
-struct Deferred
-{
-   std::vector<std::vector<Capture::Shader>> shaders;
-   const VkPipeline* pipelines = nullptr; // The game's, written once the operation is done
-};
-
-// Held alone
-std::mutex deferred_mutex;
-std::unordered_map<uint64_t, Deferred> deferred;
 } // namespace
 
 void AddRayTracingPipelines(Objects& objects, VkDeferredOperationKHR operation, std::span<const VkRayTracingPipelineCreateInfoKHR> infos, const VkPipeline* pipelines)
@@ -79,21 +67,14 @@ void AddRayTracingPipelines(Objects& objects, VkDeferredOperationKHR operation, 
       shaders.push_back(DescribeShaders(objects, info));
    if (operation == VK_NULL_HANDLE)
       return Add(objects, shaders, pipelines);
-   std::scoped_lock lock(deferred_mutex);
-   deferred[ToId(operation)] = {std::move(shaders), pipelines};
+   objects.deferred_pipelines.Remove(operation); // One the game destroyed without asking for its end, whose handle this has
+   objects.deferred_pipelines.Add(operation, std::make_shared<DeferredPipelines>(std::move(shaders), pipelines));
 }
 
 void FinishRayTracingPipelines(Objects& objects, VkDeferredOperationKHR operation)
 {
-   Deferred finished;
-   {
-      std::scoped_lock lock(deferred_mutex);
-      auto entry = deferred.extract(ToId(operation));
-      if (entry.empty())
-         return;
-      finished = std::move(entry.mapped());
-   }
-   Add(objects, finished.shaders, finished.pipelines);
+   if (const std::shared_ptr<const DeferredPipelines> finished = objects.deferred_pipelines.Remove(operation))
+      Add(objects, finished->shaders, finished->pipelines);
 }
 
 void RecordTraceRays(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const char* name, const std::array<uint32_t, 3>& size, bool indirect)

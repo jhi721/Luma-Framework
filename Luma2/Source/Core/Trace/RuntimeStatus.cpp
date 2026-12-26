@@ -39,6 +39,7 @@
 #include "Shaders/D3D12/D3D12PipelineLibrary.hpp"
 #include "Shaders/D3D12/D3D12RootSignatures.hpp"
 #include "Shaders/D3D12/D3D12Variants.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "Shaders/ShaderInvariants.hpp"
 #include "Hooks/HookManager.hpp"
 #include "Hooks/User32/User32DisplayHooks.hpp"
@@ -61,6 +62,7 @@
 #include "Log/LogFile.hpp"
 #include "System/Vulkan/VulkanAdapter.hpp"
 #include "System/Modules.hpp"
+#include "Tracking/Vulkan/VulkanUploads.hpp"
 #include "Utils/Format.hpp"
 #include "Utils/Strings.hpp"
 #include "Utils/Vulkan/VulkanFormat.hpp"
@@ -107,17 +109,23 @@ std::string GetColorSpaceName(VkColorSpaceKHR color_space)
 void SetSwapchain(SwapchainInfo info)
 {
    std::scoped_lock lock(mutex);
-   const auto it = std::ranges::find(swapchains, info.id, &SwapchainInfo::id);
+   const auto it = std::ranges::find_if(swapchains, [&](const SwapchainInfo& known) { return known.id == info.id && known.device == info.device; });
    if (it != swapchains.end())
       *it = std::move(info);
    else
       swapchains.push_back(std::move(info));
 }
 
-void RemoveSwapchain(const void* swapchain)
+void RemoveSwapchain(uint64_t id, uint64_t device)
 {
    std::scoped_lock lock(mutex);
-   std::erase_if(swapchains, [swapchain](const SwapchainInfo& info) { return info.id == reinterpret_cast<uint64_t>(swapchain); });
+   std::erase_if(swapchains, [&](const SwapchainInfo& info) { return info.id == id && info.device == device; });
+}
+
+void RemoveSwapchains(uint64_t device)
+{
+   std::scoped_lock lock(mutex);
+   std::erase_if(swapchains, [device](const SwapchainInfo& info) { return info.device == device; });
 }
 
 void RegisterPropertyProvider(std::string_view group_name, PropertyProvider provider)
@@ -493,6 +501,17 @@ Status GetStatus(bool overlay_open)
       }
       if (const std::shared_ptr<const Hooks::Vulkan::InstanceDispatch> instance = Hooks::Vulkan::FindInstance(device->physical_device); instance && instance->is_dxvk)
          vulkan.dxvk_sets = Hooks::Vulkan::BindsDxvkThroughSets();
+      if (device->objects->uploads)
+      {
+         using Uploads = Tracking::Vulkan::Uploads;
+         const Uploads::Counts counts = device->objects->uploads->GetCounts();
+         vulkan.constant_reads = {.from_copies = counts.reads[size_t(Uploads::Source::Copy)],
+            .from_mapped = counts.reads[size_t(Uploads::Source::Mapped)],
+            .failed = counts.reads[size_t(Uploads::Source::None)],
+            .copies = counts.writes,
+            .most_copies = counts.most_writes,
+            .overflows = counts.overflows};
+      }
       vulkan.luma_pipelines += Draw::Vulkan::GetPipelineCount(*device);
       const Shaders::Variants::Vulkan::Stats variants = Shaders::Variants::Vulkan::GetStats(*device);
       vulkan.variant_pipelines.tracked += variants.pipelines;
@@ -506,6 +525,8 @@ Status GetStatus(bool overlay_open)
    }
    if (status.vulkan)
    {
+      if (Shaders::DxvkBindings::ConstantErrors errors = Shaders::DxvkBindings::GetConstantErrors(); !errors.last.empty())
+         status.vulkan->dxvk_constant_errors = {errors.shaders, errors.failed_reads, std::move(errors.last)};
 #if DEVELOPMENT
       const Stats::Vulkan::MemoryStats memory = Stats::Vulkan::GetMemoryStats();
       GameMemoryInfo& game_memory = status.vulkan->game_memory.emplace();

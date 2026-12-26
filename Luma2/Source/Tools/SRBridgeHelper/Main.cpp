@@ -1,6 +1,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <expected>
+#include <format>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <d3d11_4.h>
@@ -171,10 +174,23 @@ struct Renderer
       return true;
    }
 
-   bool DrawFrame(HANDLE parent, Message& message)
+   std::string last_error; // Logged
+
+   // The game's side only knows that it failed
+   void LogError(Type type, std::string_view reason)
+   {
+      std::string error = std::format("SR bridge: {} doesn't run, {}", GetTypeName(type), reason);
+      if (error == last_error)
+         return;
+      Luma::Log::Error("{}", error);
+      last_error = std::move(error);
+   }
+
+   // Or why it couldn't be done, with nothing signaled: the helper has to end then
+   std::expected<void, std::string> DrawFrame(HANDLE parent, Message& message)
    {
       if (message.provider >= TYPE_COUNT || !message.generation)
-         return false;
+         return std::unexpected("it has no provider or no textures");
       DrawInputs<ID3D11Resource> inputs;
       for (size_t i = 0; i < TEXTURES; ++i)
       {
@@ -184,22 +200,25 @@ struct Renderer
             if (message.textures[i])
             {
                const Handle shared = Duplicate(parent, message.textures[i]);
-               if (!shared.IsValid() || FAILED(device->OpenSharedResource1(shared.Get(), IID_PPV_ARGS(&textures[i]))))
-                  return false;
+               const HRESULT opened = shared.IsValid() ? device->OpenSharedResource1(shared.Get(), IID_PPV_ARGS(&textures[i])) : E_HANDLE;
+               if (FAILED(opened))
+                  return std::unexpected(std::format("the game's texture {} couldn't be opened (0x{:08X})", i, uint32_t(opened)));
             }
          }
          inputs.*INPUT_BINDINGS<ID3D11Resource>[i].field = textures[i].Get();
       }
-      if (!HasRequiredInputs(inputs) || FAILED(context->Wait(fence.Get(), message.input_value)))
-         return false;
+      if (!HasRequiredInputs(inputs))
+         return std::unexpected("an input is missing");
+      if (const HRESULT waited = context->Wait(fence.Get(), message.input_value); FAILED(waited))
+         return std::unexpected(std::format("it couldn't wait for the game (0x{:08X})", uint32_t(waited)));
       message.success = DrawWith(message, inputs, message.frame.reset != 0 || generation != message.generation || std::exchange(starts_over, false));
       generation = message.generation;
       Providers::ReleaseUnselected(backends, Type(message.provider), Luma::Resources::Pool::GetOptions().idle_evict_frames,
          [](auto& provider) { ReleaseResources(provider.state); });
-      if (FAILED(context->Signal(output_fence.Get(), message.input_value + 1)))
-         return false;
+      if (const HRESULT signaled = context->Signal(output_fence.Get(), message.input_value + 1); FAILED(signaled))
+         return std::unexpected(std::format("it couldn't signal the game (0x{:08X})", uint32_t(signaled)));
       context->Flush();
-      return true;
+      return {};
    }
 
    // Its answer waits for the GPU: a driver may compile on threads of its own, which only its commands wait for
@@ -216,17 +235,27 @@ struct Renderer
          inputs.*INPUT_BINDINGS<ID3D11Resource>[i].field = own[i].Get();
       }
       starts_over = true;
+      if (!HasRequiredInputs(inputs))
+      {
+         LogError(Type(message.provider), "its inputs couldn't be made");
+         return false;
+      }
       // With and without a history: they can take other shaders
-      if (!HasRequiredInputs(inputs) || !DrawWith(message, inputs, true) || !DrawWith(message, inputs, false))
+      if (!DrawWith(message, inputs, true) || !DrawWith(message, inputs, false))
          return false;
       ComPtr<ID3D11Query> query;
       constexpr D3D11_QUERY_DESC EVENT = {D3D11_QUERY_EVENT, 0};
-      if (FAILED(device->CreateQuery(&EVENT, &query)))
-         return false;
-      context->End(query.Get());
-      HRESULT result = S_FALSE;
-      while ((result = context->GetData(query.Get(), nullptr, 0, 0)) == S_FALSE)
-         Sleep(1);
+      HRESULT result = device->CreateQuery(&EVENT, &query);
+      if (SUCCEEDED(result))
+      {
+         context->End(query.Get());
+         while ((result = context->GetData(query.Get(), nullptr, 0, 0)) == S_FALSE)
+            Sleep(1);
+      }
+      if (result != S_OK)
+      {
+         LogError(Type(message.provider), std::format("its first draws didn't end (0x{:08X})", uint32_t(result)));
+      }
       return result == S_OK;
    }
 
@@ -241,9 +270,14 @@ struct Renderer
          f.delta, message.frame_index, reset, f.sharpness, f.velocity, f.debug != 0};
       const bool drew = Providers::Visit(backends, Type(message.provider), [&](auto& provider) {
          auto& state = provider.state;
+         state.refusal.reset();
          const bool ok = UpdateSettings(state, context.Get(), settings) && Evaluate(state, context.Get(), inputs, params);
          message.phases = uint32_t(GetJitterPhases(state));
          message.providers[message.provider].supported = state.capabilities.supported;
+         if (!ok)
+         {
+            LogError(provider.type, state.refusal ? state.refusal->reason : "it isn't available, or didn't say why");
+         }
          return ok;
       });
       context->ClearState();
@@ -267,12 +301,33 @@ int Run(HANDLE parent, HANDLE request, HANDLE reply, Message& message)
          return 0;
       if (result != WAIT_OBJECT_0 + 1)
          return 4;
+      std::expected<void, std::string> drawn;
       if (message.command == Command::Create && renderer.creates)
          message.success = renderer.CreateTextures(parent, message);
       else if (message.command == Command::Prepare)
          message.success = renderer.Prepare(message);
-      else if (message.command != Command::Draw || !renderer.DrawFrame(parent, message))
+      else if (message.command == Command::Draw)
+         drawn = renderer.DrawFrame(parent, message);
+      else
          return 4;
+      // The game starts another helper, whose devices work
+      HRESULT device_state = renderer.device->GetDeviceRemovedReason();
+      if (SUCCEEDED(device_state) && (!message.success || !drawn))
+      {
+         // FSR 4 and XeSS run on a D3D12 device
+         Interop::Context* const interop = Interop::Find(renderer.device.Get());
+         device_state = interop ? Interop::CheckDevice(*interop) : S_OK;
+      }
+      if (FAILED(device_state))
+      {
+         Luma::Log::Error("SR bridge: the device is lost (0x{:08X})", uint32_t(device_state));
+         return EXIT_DEVICE_LOST;
+      }
+      if (!drawn)
+      {
+         Luma::Log::Error("SR bridge: a draw couldn't be done, {}", drawn.error());
+         return EXIT_BAD_DRAW;
+      }
    }
    return 5;
 }

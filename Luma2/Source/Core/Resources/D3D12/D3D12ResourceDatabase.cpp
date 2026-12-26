@@ -77,10 +77,22 @@ struct Chunk
 
 struct RuntimeSlot
 {
-   // A Reference tag and its state where tagged. Cleared at present.
+   // A Reference tag and its state where tagged. Cleared at present, unless it's the next frame's.
    ComPtr<ID3D12Resource> tagged;
    D3D12_RESOURCE_STATES tagged_state = D3D12_RESOURCE_STATE_COMMON;
    TagPolicy policy;
+   FrameTags<D3D12::EntryResource> frame;
+
+   // With the device resources locked
+   void SetTag(ID3D12Device* device, ID3D12GraphicsCommandList* command_list, uint32_t entry, D3D12::EntryResource resource)
+   {
+      auto* const list = Hooks::Lifetime::GetOrCreateState<ListTags<D3D12::EntryResource>>(command_list, [] { return new ListTags<D3D12::EntryResource>(); });
+      if (!list)
+         return;
+      const auto tag = std::make_shared<RecordedTag<D3D12::EntryResource>>(entry, std::move(resource), GetTaggedFrame(device, Get(entry).name_hash));
+      frame.recorded = tag;
+      list->Add(tag);
+   }
 
    // The allocator's selected texture, if available this frame (no Reference tag).
    std::optional<uint64_t> GetOwnKey(uint64_t name_hash) const
@@ -516,6 +528,18 @@ uint32_t D3D12::RegisterTable(const TextureEntriesBySlot& entries)
    return count;
 }
 
+namespace {
+// Gives the tag the state its texture has now, if it's one of the allocator's. With the device resources locked.
+void UpdateState(ID3D12Device* device, uint64_t name_hash, D3D12::EntryResource& tagged)
+{
+   for (const uint64_t key : {name_hash, CopyKey(name_hash)})
+   {
+      if (const auto own = Allocator::D3D12::Find(device, key); own && own->resource == tagged.resource.Get())
+         tagged.state = own->state;
+   }
+}
+} // namespace
+
 void CreateDeviceObjects(ID3D12Device* device)
 {
    DeviceResources* device_resources = Hooks::Lifetime::SetState<DeviceResources>(device);
@@ -544,7 +568,10 @@ void ReleaseDeviceObjects(ID3D12Device* device)
          texture.resource.Reset();
       }
       for (RuntimeSlot& slot : device_resources->runtime)
+      {
          slot.tagged.Reset();
+         slot.frame = {};
+      }
    }
 }
 
@@ -559,13 +586,24 @@ void Invalidate(ID3D12Device* device, Invalidation reason)
       return;
    }
    std::scoped_lock lock(device_resources->mutex);
-   // Luma's textures, every module's, the database's entries among them (their description carries the entry's invalidation)
-   Allocator::D3D12::Invalidate(device, reason);
    for (uint32_t index = 0; index < device_resources->runtime.size(); index++)
    {
-      if (Get(index).kind == Kind::RuntimeTexture && HasInvalidation(Get(index).invalidation, reason))
-         device_resources->runtime[index].tagged.Reset();
+      if (Get(index).kind != Kind::RuntimeTexture || !HasInvalidation(Get(index).invalidation, reason))
+         continue;
+      RuntimeSlot& slot = device_resources->runtime[index];
+      const uint64_t name_hash = Get(index).name_hash;
+      // The allocator forgets the states below. A list that isn't submitted yet still brings its tag.
+      if (const auto recorded = slot.frame.recorded.lock())
+         UpdateState(device, name_hash, recorded->resource);
+      // A render size is the next frame's: this one's present still reads its own
+      D3D12::EntryResource submitted = reason == Invalidation::RenderResolutionChange ? slot.frame.submitted : D3D12::EntryResource{};
+      UpdateState(device, name_hash, submitted);
+      slot.tagged.Reset();
+      slot.frame = {};
+      slot.frame.submitted = std::move(submitted);
    }
+   // Luma's textures, every module's, the database's entries among them (their description carries the entry's invalidation)
+   Allocator::D3D12::Invalidate(device, reason);
 }
 
 // ---- Command-list tracking and restore ----
@@ -964,15 +1002,15 @@ bool ReadBoundCBuffer(ID3D12GraphicsCommandList* command_list, ShaderStage stage
 }
 
 namespace {
-// The entry's own texture as `source` is now, in COMMON after (any reader promotes it to a read state, on any queue)
-bool CopyTag(ID3D12GraphicsCommandList* command_list, ID3D12Device* device, DeviceResources& device_resources, const Entry& entry, ID3D12Resource* source, D3D12_RESOURCE_STATES state)
+// The entry's own texture as `source` is now, in COMMON after (any reader promotes it to a read state, on any queue). Null if it couldn't be copied.
+ComPtr<ID3D12Resource> CopyTag(ID3D12GraphicsCommandList* command_list, ID3D12Device* device, DeviceResources& device_resources, const Entry& entry, ID3D12Resource* source, D3D12_RESOURCE_STATES state)
 {
    const uint64_t key = CopyKey(entry.name_hash);
    const D3D12_RESOURCE_DESC source_desc = source->GetDesc();
    if (source_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || source_desc.SampleDesc.Count != 1)
    {
       LUMA_UNIMPLEMENTED("a copy tag of a texture that isn't 2D or has samples");
-      return false;
+      return nullptr;
    }
    // A depth format can't be a texture without depth stencil use: its family's typeless one, which copies the same
    const DXGI_FORMAT format = Utils::Format::DXGI::IsDepthStencil(source_desc.Format) && !Utils::Format::DXGI::IsTypeless(source_desc.Format)
@@ -981,7 +1019,7 @@ bool CopyTag(ID3D12GraphicsCommandList* command_list, ID3D12Device* device, Devi
    // Serialize replacement with FindResource until the list retains this allocation.
    std::unique_lock lock(device_resources.mutex);
    if (device_resources.released)
-      return false;
+      return nullptr;
    const std::optional<Allocator::D3D12::Texture> copy = Allocator::D3D12::Acquire(device, key,
       {.name = entry.name,
          .width = uint32_t(source_desc.Width),
@@ -991,11 +1029,11 @@ bool CopyTag(ID3D12GraphicsCommandList* command_list, ID3D12Device* device, Devi
          .invalidation = entry.invalidation},
       D3D12_RESOURCE_STATE_COMMON);
    if (!copy)
-      return false;
+      return nullptr;
    const auto retained = Allocator::D3D12::ReferenceWithState(command_list, device, key, copy->resource);
    lock.unlock();
    if (!retained || !retained->resource)
-      return false;
+      return nullptr;
    ID3D12Resource* const destination = retained->resource;
    const D3D12_RESOURCE_STATES destination_state = retained->state;
    std::array<D3D12_RESOURCE_BARRIER, 2> barriers;
@@ -1022,7 +1060,7 @@ bool CopyTag(ID3D12GraphicsCommandList* command_list, ID3D12Device* device, Devi
    transition(destination, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
    command_list->ResourceBarrier(count, barriers.data());
    Allocator::D3D12::SetState(device, key, D3D12_RESOURCE_STATE_COMMON, destination);
-   return true;
+   return destination;
 }
 
 D3D12_RESOURCE_STATES GetShaderReadState(ShaderStage stage)
@@ -1051,13 +1089,14 @@ void TagResource(ID3D12GraphicsCommandList* command_list, uint64_t name_hash, ID
    const Entry& entry = Get(*index);
    if (tag == Tag::Copy)
    {
-      const bool copied = IsRead(entry) && CopyTag(command_list, device.Get(), *device_resources, entry, resource, state);
+      const ComPtr<ID3D12Resource> copy = IsRead(entry) ? CopyTag(command_list, device.Get(), *device_resources, entry, resource, state) : nullptr;
       std::scoped_lock lock(device_resources->mutex);
       if (device_resources->released)
          return;
       RuntimeSlot& slot = device_resources->runtime[*index];
       slot.tagged.Reset();
-      slot.policy.OnCopy(copied);
+      slot.policy.OnCopy(copy != nullptr);
+      slot.SetTag(device.Get(), command_list, *index, {.resource = copy, .tagged = copy != nullptr, .state = D3D12_RESOURCE_STATE_COMMON});
       return;
    }
    std::scoped_lock lock(device_resources->mutex);
@@ -1067,6 +1106,9 @@ void TagResource(ID3D12GraphicsCommandList* command_list, uint64_t name_hash, ID
    slot.tagged = resource;
    slot.tagged_state = state;
    slot.policy.OnReference();
+   // Not the game's: its state is unknown at present, and the list would keep it alive
+   const auto own = Allocator::D3D12::Find(device.Get(), name_hash);
+   slot.SetTag(device.Get(), command_list, *index, own && own->resource == resource ? D3D12::EntryResource{.resource = resource, .tagged = true, .state = state} : D3D12::EntryResource{});
 }
 
 void TagResource(ID3D12GraphicsCommandList* command_list, uint64_t name_hash, Tag tag)
@@ -1218,6 +1260,46 @@ ID3D12Resource* D3D12::ReferenceTexture(ID3D12GraphicsCommandList* command_list,
    return Allocator::D3D12::Reference(command_list, device.Get(), name_hash);
 }
 
+D3D12::EntryResource D3D12::FindSubmitted(ID3D12Device* device, uint64_t name_hash)
+{
+   DeviceResources* device_resources = Hooks::Lifetime::GetState<DeviceResources>(device);
+   const std::optional<uint32_t> index = Find(name_hash);
+   if (!device_resources || !index || *index >= device_resources->runtime.size())
+      return {};
+   std::scoped_lock lock(device_resources->mutex);
+   EntryResource found = device_resources->runtime[*index].frame.submitted;
+   UpdateState(device, name_hash, found);
+   return found;
+}
+
+void D3D12::ForgetListTags(ID3D12GraphicsCommandList* command_list)
+{
+   if (auto* const tags = Hooks::Lifetime::GetState<ListTags<EntryResource>>(command_list))
+      tags->tags.clear();
+}
+
+void D3D12::ExecuteListTags(UINT count, ID3D12CommandList* const* command_lists)
+{
+   for (UINT i = 0; i < count; i++)
+   {
+      const auto* const executed = command_lists[i] ? Hooks::Lifetime::GetState<ListTags<EntryResource>>(command_lists[i]) : nullptr;
+      ComPtr<ID3D12Device> device;
+      if (!executed || executed->tags.empty() || FAILED(command_lists[i]->GetDevice(IID_PPV_ARGS(&device))))
+         continue;
+      DeviceResources* device_resources = Hooks::Lifetime::GetState<DeviceResources>(device.Get());
+      if (!device_resources)
+         continue;
+      std::scoped_lock lock(device_resources->mutex);
+      if (device_resources->released)
+         continue;
+      for (const auto& tag : executed->tags)
+      {
+         device_resources->runtime[tag->entry].frame.Submit(*tag);
+         SubmitFrame(device.Get(), tag->frame);
+      }
+   }
+}
+
 void ClearFrameTags(ID3D12Device* device)
 {
    DeviceResources* device_resources = Hooks::Lifetime::GetState<DeviceResources>(device);
@@ -1226,6 +1308,9 @@ void ClearFrameTags(ID3D12Device* device)
    std::scoped_lock lock(device_resources->mutex);
    for (RuntimeSlot& slot : device_resources->runtime)
    {
+      slot.frame.submitted = {};
+      if (slot.frame.IsNextFrame())
+         continue;
       slot.tagged.Reset();
       slot.policy.ClearFrame();
    }

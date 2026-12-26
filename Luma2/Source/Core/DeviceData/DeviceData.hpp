@@ -86,6 +86,12 @@ struct DeviceData
 
    Resolutions GetResolutions() const;
    FrameInfo GetFrameInfo() const;
+   // The same for what Luma does at the present: the camera, the render size and the frame time are those of the motion vectors the game submitted
+   // for it. The game can already be recording the next frame, which GetFrameInfo follows.
+   FrameInfo GetPresentedFrameInfo() const;
+   // `tagged`: GetFrameInfo when the motion vectors were tagged. `at_once`: on D3D11's immediate context, where a camera that this thread sets
+   // after the tag is still the same frame's. Anywhere else the camera is set before it.
+   void SetPresentedFrame(const FrameInfo& tagged, bool at_once);
    DrawFrameInfo GetDrawFrameInfo() const;
    void SetCamera(const Camera& camera);
    void MarkPass(PassMarker marker);
@@ -105,9 +111,19 @@ struct DeviceData
    void AdvanceFrame();
 
 private:
+   struct PresentedFrame
+   {
+      FrameInfo info;
+      uint32_t thread = 0; // The cameras it sets are still this frame's. 0 for none.
+   };
+
+   // With the mutex locked
+   void SetFrameCamera(const Camera& camera);
+
    // May be acquired inside a feature's lock. Released before resource invalidation or callbacks.
    mutable std::shared_mutex frame_mutex;
    FrameInfo frame;
+   std::optional<PresentedFrame> presented; // Until AdvanceFrame
    std::array<bool, static_cast<uint32_t>(PassMarker::Count)> passes = {};
    std::vector<uint64_t> custom_passes;
    int64_t last_present_qpc = 0;

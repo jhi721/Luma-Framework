@@ -56,6 +56,16 @@ constexpr std::string_view GetTypeName(Type type)
    }
 }
 
+// Where the provider's messages are: in a 32 bit game all but Luma TAA run in the helper
+constexpr std::string_view GetLogName([[maybe_unused]] Type type)
+{
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   if (type != Type::LumaTaa)
+      return "Luma-Upscaler.log";
+#endif
+   return "Luma.log";
+}
+
 constexpr bool MatchesProvider(Provider provider, Type type)
 {
    switch (provider)
@@ -101,8 +111,9 @@ struct Capabilities
    std::string provider_version;
    uint32_t fsr4_supported_models = 0;
    bool requires_dx12_interop = false;
-   std::string refusal; // Vulkan, and the 64 bit helper of 32 bit games: why it can't run what the game draws, empty when it can. Another one runs until it's asked again.
+   std::string refusal; // Why it can't run what the game draws, empty when it can. Another one runs until it's asked again.
    uint32_t retry_seconds = 0; // Until then it isn't asked again
+   bool can_try = true; // While another one runs. Otherwise it only comes back when the user picks it.
    bool prepared = true; // The 64 bit helper can draw with it at once. Another one draws until then.
    bool preparing = false; // It's making its pipelines now
 };
@@ -248,6 +259,8 @@ bool HasRequiredInputs(const DrawInputs<Resource>& inputs)
 void PublishRecord(const Record& record);
 // Once the providers are initialized
 void ChooseActiveProvider(Record& record);
+// After the capabilities changed before a draw
+void UpdateActiveProvider(Record& record);
 // At the device's present: the user's choice applied, SRType and the sampler LOD bias set, the record published, the frame's draw
 // forgotten
 void UpdateAtPresent(Record& record, Device device);
@@ -287,11 +300,11 @@ Hooks::D3D12::Functions GetD3D12Functions();
 // Runtime status snapshot (any thread) for UI, luma_status, and luma_sr_state
 void PublishRuntimeInfo(const RuntimeInfo& info);
 RuntimeInfo GetRuntimeInfo();
-// Why the user's choice, or Auto's first one, doesn't run what the game draws. Empty when it runs, or when that's not why.
+// Why the user's choice, or Auto's first one, doesn't run. Empty when it does, or isn't known yet.
 std::string GetRefusal(const RuntimeInfo& info);
 // That the user's provider is being prepared, and what runs until then. Empty when it isn't.
 std::string GetPreparationStatus(const RuntimeInfo& info);
-// When that one is asked again, empty without a refusal
+// When that one is asked again, empty when it isn't
 std::string GetRetry(const RuntimeInfo& info);
 
 // What the user picked for the providers: after a change, what they refused is asked again

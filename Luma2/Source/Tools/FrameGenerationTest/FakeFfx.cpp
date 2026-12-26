@@ -76,7 +76,13 @@ ffxReturnCode_t ffxDestroyContext(ffxContext*, const ffxAllocationCallbacks*)
 ffxReturnCode_t ffxConfigure(ffxContext*, const ffxConfigureDescHeader* desc)
 {
    if (desc->type == FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION)
-      state.generates = reinterpret_cast<const ffxConfigureDescFrameGeneration*>(desc)->frameGenerationEnabled;
+   {
+      const auto& config = *reinterpret_cast<const ffxConfigureDescFrameGeneration*>(desc);
+      state.generates = config.frameGenerationEnabled;
+      state.flags = config.flags;
+   }
+   else if (desc->type == FFX_API_CONFIGURE_DESC_TYPE_FGSWAPCHAIN_REGISTERUIRESOURCE_VK)
+      state.ui_images++;
    return FFX_API_RETURN_OK;
 }
 

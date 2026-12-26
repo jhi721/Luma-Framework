@@ -38,6 +38,8 @@ struct CompiledShader;
 //   on_present: EndFrame(state, whether the upscaler reads the masks)
 //   on_draw_or_dispatch: OpenMaskScene before the scene's blended draws, DrawMasks for each draw, `scene_open` false and `scene_done`
 //   true at the upscaler, then PrepareMasks and the game's own conversion of `reactive_target` into `reactive` and `transparency`
+// Textures a vertex shader reads are this frame's in both of its runs, as on all APIs: what moves in them alone (bones in a texture)
+// has no motion.
 // The immediate context only: a deferred context's draws and uploads aren't followed.
 namespace Effects {
 namespace MotionVectors {

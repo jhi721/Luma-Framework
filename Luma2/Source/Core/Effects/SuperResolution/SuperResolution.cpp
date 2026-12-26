@@ -143,10 +143,10 @@ std::optional<std::string> GetUnavailableReason(Type type)
 #endif
    switch (type)
    {
-   case Type::Dlss: return "Needs an NVIDIA GPU, and NGX (see Luma.log)";
-   case Type::Fsr4: return "Didn't load on this GPU (see Luma.log)";
+   case Type::Dlss: return std::format("Needs an NVIDIA GPU, and NGX (see {})", GetLogName(type));
+   case Type::Fsr4: return std::format("Didn't load on this GPU (see {})", GetLogName(type));
    case Type::Fsr3:
-   case Type::XeSS: return "Didn't load (see Luma.log)";
+   case Type::XeSS: return std::format("Didn't load (see {})", GetLogName(type));
    case Type::LumaTaa: return options.luma_taa ? "Didn't load (see Luma.log)" : "Not available in this game";
    case Type::None:
    case Type::Count: break;
@@ -420,6 +420,14 @@ void ChooseActiveProvider(Record& record)
       record.provider = GetProvider();
    record.active_provider = ResolveActiveProvider(*record.provider, record.capabilities);
    PublishRecord(record);
+}
+
+void UpdateActiveProvider(Record& record)
+{
+   if (ResolveActiveProvider(*record.provider, record.capabilities) == record.active_provider)
+      return;
+   ChooseActiveProvider(record);
+   record.force_reset = true;
 }
 
 void UpdateAtPresent(Record& record, Device device)

@@ -77,11 +77,13 @@ struct MappedMemory
       VkDeviceSize offset = 0;
       VkDeviceSize size = 0; // Or VK_WHOLE_SIZE
       std::byte* data = nullptr;
+      uint64_t id = 0; // Of this one, never 0: the memory's handle can be another's later
    };
 
    // Held while copying from it, so it isn't unmapped meanwhile. Never held with another lock.
    std::shared_mutex mutex;
    std::unordered_map<uint64_t, Mapping> mappings;
+   uint64_t last_id = 0;
 };
 
 // What the game's commands wrote to a buffer lately. Recorded on several threads.
@@ -147,6 +149,7 @@ struct SetLayout
    {
       VkDescriptorType type = VK_DESCRIPTOR_TYPE_SAMPLER;
       uint32_t count = 0;
+      VkShaderStageFlags stages = 0;
       std::vector<std::shared_ptr<const Sampler>> immutable_samplers;
       std::vector<std::shared_ptr<const Sampler>> immutable_mirrors; // Luma's in their place, null for the game's
       VkDeviceSize offset = 0; // In a descriptor buffer
@@ -154,6 +157,7 @@ struct SetLayout
       bool operator==(const Binding&) const = default;
    };
 
+   VkDescriptorSetLayoutCreateFlags flags = 0;
    std::map<uint32_t, Binding> bindings; // Dynamic offsets come in the bindings' order
    size_t dynamic_count = 0; // Of the offsets a bind has for it
    bool has_samplers = false; // That aren't immutable
@@ -358,7 +362,9 @@ struct CommandPool
 };
 
 struct CommandBuffer;
+class Uploads;
 struct RayTracingPipeline; // Of the trace
+struct DeferredPipelines; // Of the trace too
 
 struct Objects
 {
@@ -383,12 +389,14 @@ struct Objects
    Table<Pipeline> shader_objects; // As pipelines of one stage
    Table<uint32_t> ray_modules; // The hashes of the ones with a ray tracing shader
    Table<RayTracingPipeline> ray_pipelines;
+   Table<DeferredPipelines> deferred_pipelines; // The ray tracing ones of the operations that aren't done
    Table<PipelineLayout> pipeline_layouts;
    Table<UpdateTemplate> update_templates;
    Table<CommandPool> command_pools;
    Table<CommandBuffer> command_buffers;
    DescriptorMemory descriptors;
    const std::shared_ptr<MappedMemory> mapped = std::make_shared<MappedMemory>();
+   std::shared_ptr<Uploads> uploads; // Set with the device, null without Resources::Bindings::Options::track_uploads
    std::atomic<bool> has_heap_tails = false; // A buffer had one
 
    // RenderPass::compatibility of the passes with draws the game's module has callbacks for
@@ -416,7 +424,8 @@ const VkShaderModuleCreateInfo* GetInlineCode(const VkPipelineShaderStageCreateI
 // What a stage without code names its shader by (VK_EXT_shader_module_identifier), empty for one with code
 std::string_view GetIdentifier(const VkPipelineShaderStageCreateInfo& stage);
 
-// Whether anything reads what is followed. Development builds always do (the trace).
+// Whether anything may read what is followed. Development builds always do (the trace). For the replaced shaders alone only AMD's devices are
+// followed (BindSets).
 bool IsNeeded();
 void OnCreateDevice(VkDevice device);
 // While the device lives
@@ -453,8 +462,10 @@ void MapMemory(Objects& objects, VkDeviceMemory memory, VkDeviceSize offset, VkD
 void UnmapMemory(Objects& objects, VkDeviceMemory memory);
 // Copies from the buffer's mapped memory. Empty if the CPU doesn't have it mapped.
 std::vector<std::byte> ReadMapped(const Buffer& buffer, VkDeviceSize offset, VkDeviceSize size);
-// The same into the caller's memory. False, with nothing written, if the CPU doesn't have it mapped.
-bool CopyMapped(const Buffer& buffer, VkDeviceSize offset, std::span<std::byte> out);
+// The same into the caller's memory. False, with nothing written, if the CPU doesn't have it mapped, or not by `mapping` (0: by any).
+bool CopyMapped(const Buffer& buffer, VkDeviceSize offset, std::span<std::byte> out, uint64_t mapping = 0);
+// How its memory is mapped now, 0 when it isn't
+uint64_t GetMappingId(const Buffer& buffer);
 // The other way, for bytes of Luma's with 256 more around them. False if the CPU doesn't have them mapped.
 bool WriteMapped(const DeviceDispatch& dispatch, const Buffer& buffer, VkDeviceSize offset, std::span<const std::byte> bytes);
 

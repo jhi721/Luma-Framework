@@ -12,6 +12,7 @@
 #include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -20,6 +21,8 @@
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectors.hpp"
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectorsModule.hpp"
 #include "Resources/Vulkan/VulkanResourceAllocator.hpp"
+#include "Shaders/ShaderMotionVectorsSpirv.hpp"
+#include "Shaders/ShaderTypes.hpp"
 #include "Shaders/Vulkan/VulkanPipelineCopy.hpp"
 #include "Tracking/Vulkan/VulkanCommands.hpp"
 
@@ -34,6 +37,7 @@ using Resources::Vulkan::Owner;
 using Shaders::Variants::Vulkan::PipelineCopy;
 
 inline constexpr VkFormat MOTION_VECTOR_FORMAT = VK_FORMAT_R16G16_SFLOAT;
+inline constexpr VkFormat MASK_FORMAT = VK_FORMAT_R8G8_UNORM;
 
 // ---- Pipelines (VulkanMotionVectorPipelines.cpp) ----
 
@@ -58,7 +62,15 @@ struct Reads
       VkDeviceSize size = 0; // Of a uniform block, 0 when it isn't known
    };
 
+   struct Address
+   {
+      uint32_t push_offset = 0;
+      VkDeviceSize size = 0; // 0 when it isn't known
+   };
+
    std::vector<Buffer> buffers;
+   std::vector<Address> addresses; // Of buffers, in the push constants
+   std::vector<Shaders::Patching::SpirvMotionVectors::PushedFloats> pushed_floats;
    std::vector<uint32_t> sets; // With anything it reads
    bool push_constants = false;
    bool vertex_index = false;
@@ -70,15 +82,29 @@ struct Velocity
 {
    VkPipeline handle = VK_NULL_HANDLE; // Null when it can't be made
    Reads reads;
+   std::vector<VkDynamicState> dynamic; // Of the game's
    Owned owned;
+};
+
+// Which second draw a pipeline is for
+struct VersionKey
+{
+   VkFormat depth = VK_FORMAT_UNDEFINED;
+   PixelPatch patch = PixelPatch::MotionVectors; // Or Blended, or one of the masks
+   bool previous_vertices = false;
+   // EQUAL to the depth that the draw left. If it left none, the game's own test, with the game's pixel shader for what that discards. None for a mask
+   // of a draw without a depth test.
+   std::optional<VkCompareOp> compare = VK_COMPARE_OP_EQUAL;
+   std::shared_ptr<const Shaders::CompiledShader> pixel; // Luma's version of the pixel shader to patch, null for the game's
+
+   bool operator==(const VersionKey&) const = default;
 };
 
 struct Pipeline
 {
    struct Version
    {
-      VkFormat depth = VK_FORMAT_UNDEFINED;
-      bool previous_vertices = false;
+      VersionKey key;
       std::shared_ptr<const Velocity> velocity; // Null while a job makes it
    };
 
@@ -87,6 +113,8 @@ struct Pipeline
    uint32_t vertex_shader_hash = 0;
    uint32_t pixel_shader_hash = 0;
    std::string refusal; // Why its draws get no motion vectors
+   bool writes_depth = false; // Its pixel shader does
+   bool reads_draw_index = false; // Its vertex shader reads the number of the draw in a multi draw
    std::vector<VkVertexInputBindingDescription> bindings;
    std::vector<VkDeviceSize> extents; // Of a vertex or an instance in each, at most: attributes may reach past the stride
    uint32_t previous_binding = 0; // What is added to a binding for the previous vertices', 0 when it can't have them
@@ -94,6 +122,7 @@ struct Pipeline
    bool dynamic_strides = false;
    std::mutex mutex;
    std::vector<Version> versions;
+   std::map<std::string_view, std::string> missing; // What Prepare told of its draws, by what isn't kept for the next frame
 };
 
 // ---- Frames ----
@@ -109,7 +138,7 @@ struct CopiedRange
 struct Object
 {
    ObjectTransform transform = {};
-   uint32_t buffers = 0; // Of `copies`: one per Reads::buffers
+   uint32_t buffers = 0; // Of `copies`: one per Reads::buffers, then one per Reads::addresses
    uint32_t buffer_count = 0;
    uint32_t vertices = 0; // Of `copies`: one per vertex binding, from the draw's first vertex or instance
    uint32_t vertex_count = 0;
@@ -140,6 +169,7 @@ struct Limits
    uint32_t sets = 0;
    uint32_t vertex_bindings = 0;
    uint32_t vertex_attributes = 0;
+   uint32_t varyings = 0; // Locations between a vertex and a pixel shader
 };
 
 struct State
@@ -149,6 +179,7 @@ struct State
    std::shared_ptr<Owner> owner;
    std::shared_ptr<Vk::Objects> objects;
    Limits limits;
+   bool has_addresses = false; // The device's shaders can read a buffer by its address
    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
    Owned owned_set_layout;
 
@@ -161,13 +192,15 @@ struct State
    bool destroyed = false;
 
    std::mutex shaders_mutex; // Never held with another lock
-   std::unordered_map<uint32_t, std::vector<uint32_t>> vertex_shaders; // The game's code by hash
+   std::unordered_map<uint32_t, std::vector<uint32_t>> shaders; // The game's code by hash: vertex and pixel shaders
    std::unordered_set<uint32_t> depth_writers; // Pixel shaders
+   std::unordered_set<uint32_t> draw_index_readers; // Vertex shaders
    std::map<std::pair<uint32_t, bool>, ShaderRecord> records; // By hash, and whether with previous vertices
+   std::map<std::pair<uint32_t, PixelPatch>, std::string> pixel_records; // Pixel shaders, with why they were refused (else empty)
    std::map<std::string, uint32_t, std::less<>> refusals; // Passes and pipelines
 
    std::mutex passes_mutex; // Before the owner's
-   std::map<std::pair<VkFormat, bool>, std::pair<VkRenderPass, Owned>> render_passes; // By depth format, and whether they clear the target
+   std::map<std::tuple<VkFormat, VkFormat, bool>, std::pair<VkRenderPass, Owned>> render_passes; // By color and depth format, and whether they clear the target
 
    Hooks::Vulkan::Table<Pipeline> pipelines;
 
@@ -180,9 +213,18 @@ struct State
    Math::uint2 size;
    Math::float2 jitter;
    bool has_marker = false;
+   bool has_masks = false;
+   bool masks_unmatched = false; // Config::mask_unmatched_blended
+   bool markers_filled = false; // Config::fill_markers_before_blend ran since the target was cleared
    Resources::Database::Vulkan::Texture texture;
+   Resources::Database::Vulkan::Texture device_depth;
+   Resources::Database::Vulkan::Texture mask_draws;
+#if DEVELOPMENT
+   std::vector<TextureRecord> textures; // Their identity only: the images may be gone
+#endif
    std::optional<std::array<float, 16>> camera, previous_camera;
    std::optional<std::array<float, 16>> next_camera; // Set before the frame opened
+   std::optional<std::array<float, 3>> pre_view_translation, previous_pre_view_translation; // DrawConstants::pre_view_translation
    Matrix44D reprojection;
    FrameObjects<Object, KeyHash> scene_objects;
    Frame current, previous;
@@ -197,10 +239,12 @@ extern const Config* module_config;
 
 // Counted for the dev tools, and logged the first time
 void Refuse(State& state, std::string_view what, std::string_view reason);
+// The same for a draw that gets motion vectors which lack something
+void Tell(State& state, std::string_view reason);
 // The version for a pass, made by a job when it's first asked for: null until then. One without a handle can't be made.
-std::shared_ptr<const Velocity> FindVelocity(const std::shared_ptr<State>& state, const std::shared_ptr<Pipeline>& pipeline, VkFormat depth, bool previous_vertices);
-// Luma's pass over the scene's depth. Null if the driver refuses it.
-VkRenderPass GetRenderPass(State& state, VkFormat depth, bool clear);
+std::shared_ptr<const Velocity> FindVelocity(const std::shared_ptr<State>& state, const std::shared_ptr<Pipeline>& pipeline, const VersionKey& key);
+// Luma's pass over the scene's depth, or without one (VK_FORMAT_UNDEFINED). Null if the driver refuses it.
+VkRenderPass GetRenderPass(State& state, VkFormat color, VkFormat depth, bool clear);
 } // namespace Vulkan
 } // namespace MotionVectors
 } // namespace Effects

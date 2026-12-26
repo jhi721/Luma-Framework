@@ -38,7 +38,7 @@ struct Luma::Game::GameDeviceData
    bool smaa = false;
    bool t2x = false;
    bool masks = false; // The blended scene draws write the reactive masks
-   Effects::SR::Type sr_failed = Effects::SR::Type::None; // It failed to draw. SMAA takes over until another upscaler, or it again, is picked.
+   Effects::SR::Type sr_failed = Effects::SR::Type::None; // Its textures couldn't be made. SMAA takes over until another upscaler, or it again, is picked.
    bool reset_sr = true;
 
    // This frame's
@@ -517,7 +517,7 @@ void PublishSceneInputs(const Call& call, const MV::D3D11::State& state)
 }
 
 // DLSS, FSR, XeSS or Luma TAA at native resolution, on the jittered scene canvas. When it draws, Final reads its output in place of the
-// scene. If it fails it stays off until it's picked again, and SMAA takes over.
+// scene. While it can't draw SMAA does, and Core gives the next frames to another one.
 void DrawUpscaler(const Call& call, const MV::D3D11::State& state)
 {
    auto& game = *call.device_data->game;
@@ -544,7 +544,7 @@ void DrawUpscaler(const Call& call, const MV::D3D11::State& state)
       }
       game.sr_drawn = SR::Draw(call.context, {.output_size = state.scene_size, .render_size = state.scene_size, .reset = game.reset_sr || output->created});
    }
-   if (!game.sr_drawn)
+   else
       game.sr_failed = SR::GetActiveType(call.device);
 #if DEVELOPMENT
    counters.sr_ran += game.sr_drawn;

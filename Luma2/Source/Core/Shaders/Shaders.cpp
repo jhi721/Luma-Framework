@@ -794,7 +794,8 @@ Hooks::Vulkan::Functions GetVulkanFunctions()
    Hooks::Vulkan::Functions functions;
    if (!needed)
       return functions;
-   for (const Hooks::Vulkan::Function function : {ShaderModule, Pipeline, Descriptor, RenderPass, CommandBuffer, State, Draw, Dispatch})
+   // Resources: what the game's sets have, to bind them again (Tracking::Vulkan::BindSets)
+   for (const Hooks::Vulkan::Function function : {ShaderModule, Pipeline, Resource, Memory, Descriptor, RenderPass, CommandBuffer, State, Draw, Dispatch})
       functions.set(size_t(function));
    return functions;
 }

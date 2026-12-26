@@ -409,8 +409,9 @@ int Generate(HANDLE parent, Message& message)
       }
       count++;
    }
+   Log::Info("Asked to end after {} frames", count);
    gpu.Wait(gpu.value);
-   Log::Info("Ended after {} frames", count);
+   Log::Info("The GPU has no work of it left");
    return 0;
 }
 } // namespace
@@ -418,7 +419,8 @@ int Generate(HANDLE parent, Message& message)
 int RunFrameGeneration(HANDLE parent, HANDLE mapping)
 {
    Paths::Initialize();
-   Log::Open(Luma::System::Modules::GetSelfDirectory() / LOG_NAME);
+   Log::Open(Luma::System::Modules::GetSelfDirectory() / LOG_NAME); // Beside one that's still ending: "Luma-FrameGeneration.2.log"
+   Log::Info("Process {}", GetCurrentProcessId());
    // Only what keeps its place in every version, until the versions are known to match
    auto* message = static_cast<Message*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, offsetof(Message, max_generated)));
    if (!message)

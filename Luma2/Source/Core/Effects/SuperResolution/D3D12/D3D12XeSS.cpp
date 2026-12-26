@@ -49,8 +49,13 @@ bool CreateContext(State& state)
 
    Hooks::Scope::Guard scope;
    void* context = nullptr;
-   if (Failed(reinterpret_cast<decltype(&xessD3D12CreateContext)>(state.fn_create_context)(state.device.Get(), reinterpret_cast<xess_context_handle_t*>(&context))))
+   const xess_result_t res =
+      reinterpret_cast<decltype(&xessD3D12CreateContext)>(state.fn_create_context)(state.device.Get(), reinterpret_cast<xess_context_handle_t*>(&context));
+   if (Failed(res))
+   {
+      state.refusal = {std::format("it made no context ({})", int(res)), XeSSCommon::CanHeal(res)};
       return false;
+   }
    ComPtr<IUnknown> holder;
    holder.Attach(Hooks::Lifetime::CreateStateHolder(new RetiredXeSS{context, state.fn_destroy_context}, [](void* p) {
       auto* r = static_cast<RetiredXeSS*>(p);
@@ -101,6 +106,7 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] ID3D12Device* device)
    }
    if (!CreateContext(state))
    {
+      Log::Error("SR: D3D12 XeSS isn't available, {}", state.refusal->reason);
       Deinit(state);
       return false;
    }
@@ -151,11 +157,7 @@ bool InitContext(State& state, const SettingsData& settings, bool exposure_textu
    Hooks::Scope::Guard scope;
    // Re-initializing XeSS in place while the GPU uses it is unsafe: a fresh context is created and the old one retired by fence
    if ((state.context_initialized || !state.context) && !CreateContext(state))
-   {
-      if (state.logged_errors++ < 10)
-         Log::Error("SR: D3D12 XeSS context creation failed");
       return false;
-   }
    state.context_initialized = false;
 
    const xess_2d_t output_res = {.x = settings.output_width, .y = settings.output_height};
@@ -167,8 +169,7 @@ bool InitContext(State& state, const SettingsData& settings, bool exposure_textu
       reinterpret_cast<decltype(&xessD3D12Init)>(state.fn_init_12)(static_cast<xess_context_handle_t>(state.context), &init_params);
    if (Failed(res))
    {
-      if (state.logged_errors++ < 10)
-         Log::Error("SR: D3D12 xessD3D12Init failed ({})", int(res));
+      state.refusal = {std::format("its init failed ({}), {}, flags 0x{:X}", int(res), FormatSizes(settings), init_flags), XeSSCommon::CanHeal(res)};
       return false;
    }
    state.velocity_scale.reset();
@@ -240,8 +241,10 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D12GraphicsComm
    };
    const xess_result_t res =
       reinterpret_cast<decltype(&xessD3D12Execute)>(state.fn_execute_12)(static_cast<xess_context_handle_t>(state.context), command_list, &exec);
-   if (Failed(res) && state.logged_errors++ < 10)
-      Log::Error("SR: D3D12 xessD3D12Execute failed ({})", int(res));
+   if (Failed(res))
+   {
+      state.refusal = {std::format("its execution failed ({})", int(res)), XeSSCommon::CanHeal(res)};
+   }
    return !Failed(res);
 #else
    return false;

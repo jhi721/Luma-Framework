@@ -372,7 +372,7 @@ void DrawSection(const SettingsSection& section, std::optional<bool> force_open,
       {
          if (const std::string status = Effects::SR::GetPreparationStatus(sr); !status.empty())
             Widgets::Tag(std::format("{} {}", Icons::WARNING, status), Tone::Warning, "The graphics driver compiles its shaders. The first time it can take half a minute.");
-         const std::string refusal = Effects::SR::GetRefusal(sr);
+         const std::string refusal = Effects::SR::GetRefusal(sr), retry = Effects::SR::GetRetry(sr);
          if (sr.drew_this_frame && sr.active_provider != Effects::SR::Type::None)
          {
             const std::string res = (sr.last_draw.render_width == sr.settings.output_width && sr.last_draw.render_height == sr.settings.output_height)
@@ -394,8 +394,8 @@ void DrawSection(const SettingsSection& section, std::optional<bool> force_open,
          }
          if (!refusal.empty())
             Widgets::Tag(std::format("{} {}", Icons::WARNING, refusal), Tone::Warning,
-               std::format("{}Asked again {}.", sr.active_provider == Effects::SR::Type::None ? "" : std::format("{} runs instead, your choice is kept. ", Effects::SR::GetTypeName(sr.active_provider)),
-                  Effects::SR::GetRetry(sr)));
+               std::format("{}{}", sr.active_provider == Effects::SR::Type::None ? "" : std::format("{} runs instead, your choice is kept. ", Effects::SR::GetTypeName(sr.active_provider)),
+                  retry.empty() ? "" : std::format("Asked again {}.", retry)));
       }
    }
    if (section.id == Settings::Section::FrameGeneration)

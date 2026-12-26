@@ -2,11 +2,13 @@
 // and the UI. Each step tells what frame generation must do in it; then the app presents until its stdin closes, and does it again on another device.
 // It also moves an object behind a UI, and checks the images that reach the driver (PresentLayer.cpp): between two of its own there must be one with
 // the object halfway, and nothing else may change. Then again with a jittered camera, and with another window's swapchain in each present.
-// Usage: FrameGenerationTest.exe nvidia|amd generates|idle <the module's vulkan-1.dll> [once|fsr|xess|xesslost|colors|measure|compute|transfer|d3d11|d3d11dlss|bridgefsr|bridgedlss|bridgestarts|bridgefails] [the app's own device extensions]
+// Usage: FrameGenerationTest.exe nvidia|amd generates|idle <the module's vulkan-1.dll> [once|fsr|xess|xesslost|colors|measure|stall|compute|transfer|d3d11|d3d11dlss|bridgefsr|bridgedlss|bridgestarts|bridgefails] [the app's own device extensions]
 // "once": only the first device. "fsr": the provider is FSR, which generates on each of the devices. "compute": it presents on a queue without graphics. "transfer": on one without compute either. "d3d11": the app also has a D3D11 device until its end. "d3d11dlss": and Luma's DLSS runs on it, before and after each Vulkan device ends.
 // "xess": the provider is XeSS-FG, as "fsr", whose images are DXGI's (DxgiCapture.hpp). "xesslost": and its D3D12 presents fail. "colors": only writes
 // what the display gets of the scene, for Check.py to compare a provider's swapchain with the driver's.
-// "measure": only prints the GPU's time per frame, its memory and the latency, in the size of LUMA_TEST_SIZE ("2560x1440").
+// "measure": only prints the GPU's time per frame, its memory and the latency, in the size of LUMA_TEST_SIZE ("2560x1440"), with frames that take the GPU
+// LUMA_TEST_LOAD_MS and the CPU LUMA_TEST_BUSY_MS, and tearing with LUMA_TEST_IMMEDIATE.
+// "stall": a game with uneven frames, for LUMA_TEST_SECONDS: no wait of the provider's may stay without its signal.
 // "bridgefsr", "bridgedlss": the provider runs in the 64 bit helper, which takes seconds to start, and which the app ends and suspends. "bridgestarts": only
 // that it generates, on the first device. "bridgefails": that it doesn't, and that the app's images are shown.
 // "idle": there is no provider for the device, which must present as without Luma's. Exit code: the failures.
@@ -18,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -126,7 +129,10 @@ VkBool32 VKAPI_CALL OnFrameGenerationMessage(VkDebugUtilsMessageSeverityFlagBits
       ++sdk_errors;
       return VK_FALSE;
    }
-   const std::string callers = GetCallers();
+   std::string callers = GetCallers();
+   // It passes some of the libraries' calls on
+   if (const size_t layer = callers.find("PresentLayer.dll < "); layer != std::string::npos)
+      callers.erase(layer, strlen("PresentLayer.dll < "));
    if (IsFsrLeak(*data) || IsAboutFsr(*data, callers))
    {
       ++sdk_errors;
@@ -244,8 +250,7 @@ public:
          Check(vkDeviceWaitIdle(device), "vkDeviceWaitIdle");
       else
       {
-         for (const Frame& frame : frames)
-            Wait(frame.done);
+         WaitForFrames();
          rendered.clear(); // Presents may still wait for them
       }
       const uint32_t families[] = {app.family, app.present_family};
@@ -259,6 +264,8 @@ public:
       }
       if (app.image_count != 0)
          info.minImageCount = app.image_count;
+      if (GetEnvironmentVariableW(L"LUMA_TEST_IMMEDIATE", nullptr, 0) != 0) // Not for the driver's swapchain, see GetSwapchainInfo
+         info.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
       info.oldSwapchain = swapchain;
       const VkSwapchainKHR old = std::exchange(swapchain, ::CreateSwapchain(info));
       vkDestroySwapchainKHR(device, old, nullptr);
@@ -300,6 +307,23 @@ public:
 
    uint32_t GetWidth() const { return extent.width; }
 
+   void WaitForFrames()
+   {
+      for (const Frame& frame : frames)
+         Wait(frame.done);
+   }
+
+   // Whether a call tells it within a few frames. Only the device's end can come after.
+   bool IsToldLost()
+   {
+      expects_loss = true;
+      for (int i = 0; i < 30 && expects_loss; i++)
+         Present();
+      return !expects_loss;
+   }
+
+   void WaitIdle() const { Check(vkDeviceWaitIdle(device), "vkDeviceWaitIdle"); }
+
    // As a user does: the app goes on until a present tells it, or else until it sees the window's size itself. A driver may scale the images and tell
    // nothing. How it was told.
    std::string Resize(uint32_t width, uint32_t height)
@@ -327,7 +351,10 @@ public:
       Frame& frame = frames[++frame_id % 2];
       WaitAndReset(frame.done);
       uint32_t image = 0;
-      Check(vkAcquireNextImageKHR(device, swapchain, 5'000'000'000, frame.acquired, VK_NULL_HANDLE, &image), "vkAcquireNextImageKHR");
+      const VkResult acquired = vkAcquireNextImageKHR(device, swapchain, 5'000'000'000, frame.acquired, VK_NULL_HANDLE, &image);
+      if (acquired == VK_ERROR_DEVICE_LOST && std::exchange(expects_loss, false))
+         return;
+      Check(acquired, "vkAcquireNextImageKHR");
       uint32_t other_image = 0;
       const bool with_other = other && !other_apart;
       if (with_other)
@@ -341,6 +368,14 @@ public:
          scene->set(frame.scene.buffer, scene->frame.jitter);
       }
       Begin(frame.commands);
+      if (load.fills != 0)
+      {
+         constexpr VkDeviceSize SIZE = 16 << 20;
+         if (!load_buffer)
+            load_buffer = CreateLoadBuffer(SIZE);
+         for (uint32_t i = 0; i < load.fills; i++)
+            vkCmdFillBuffer(frame.commands, load_buffer, 0, SIZE, i);
+      }
       // Where the module tags its images
       vkCmdBindPipeline(frame.commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
       vkCmdDispatch(frame.commands, 1, 1, 1);
@@ -369,7 +404,13 @@ public:
          .pCommandBuffers = &frame.commands,
          .signalSemaphoreCount = 1,
          .pSignalSemaphores = &rendered[image]};
+      if (load.before_submit_ms != 0)
+         Sleep(load.before_submit_ms);
+      for (const int64_t start = GetMicroseconds(); GetMicroseconds() - start < load.busy_ms * 1000;) // A Sleep takes up to 16 ms
+         YieldProcessor();
       Check(vkQueueSubmit(queue, 1, &submit, frame.done), "vkQueueSubmit");
+      if (load.before_present_ms != 0)
+         Sleep(load.before_present_ms);
       if (other && other_apart)
       {
          PresentOther();
@@ -387,6 +428,8 @@ public:
          .pImageIndices = image_indices};
       const VkResult presented = vkQueuePresentKHR(present_queue, &present_info);
       results.Add(presented);
+      if (presented == VK_ERROR_DEVICE_LOST && std::exchange(expects_loss, false))
+         return;
       // Asked of a game once, to leave the provider's swapchain
       if (presented == VK_ERROR_OUT_OF_DATE_KHR && app.present_family != app.family && ++refused_presents == 1)
          return CreateSwapchain(extent.width, extent.height);
@@ -401,6 +444,14 @@ public:
       Check(presented, "vkQueuePresentKHR");
    }
 
+   // What a frame costs beside its image
+   struct
+   {
+      uint32_t fills = 0; // Of 16 MB, on the GPU
+      uint32_t before_submit_ms = 0, before_present_ms = 0; // On the CPU
+      uint32_t busy_ms = 0; // The same, exactly
+   } load;
+
    uint32_t red = 64; // Of the flat color
    uint32_t replacements = 0; // Presents that may still ask for another swapchain
    ResultCounts results; // Of the app's presents
@@ -408,6 +459,19 @@ public:
    VkResult next_acquire = VK_SUCCESS;
 
 private:
+   // In the GPU's own memory: over PCIe the fills would leave the GPU to the provider's work, as no game's frame does
+   static VkBuffer CreateLoadBuffer(VkDeviceSize size)
+   {
+      const VkBufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+      const VkBuffer buffer = CREATE(Buffer, info);
+      VkMemoryRequirements requirements = {};
+      vkGetBufferMemoryRequirements(device, buffer, &requirements);
+      const VkDeviceMemory memory = Allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+      cleanup.push_back([memory] { vkFreeMemory(device, memory, nullptr); });
+      Check(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory");
+      return buffer;
+   }
+
    // As a game does that looks only at this result
    VkResult AcquireAgain()
    {
@@ -456,6 +520,7 @@ private:
    Frame frames[2];
    Frame other_frames[2]; // Of its own presents
    VkPipeline pipeline = VK_NULL_HANDLE;
+   VkBuffer load_buffer = VK_NULL_HANDLE;
    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
    VkExtent2D extent = {};
    VkExtent2D wanted = {}; // The next swapchain's
@@ -466,6 +531,7 @@ private:
    std::vector<VkSemaphore> other_rendered; // One per image, for its own presents
    bool other_apart = false;
    bool moves_overlay = false; // At the next present
+   bool expects_loss = false; // Of the device, by the next calls
    uint64_t frame_id = 0;
    uint32_t refused_presents = 0;
 };
@@ -535,6 +601,7 @@ struct Layer
    PresentLayerTakeResults take_results = nullptr;
    PresentLayerMakeSuboptimal make_suboptimal = nullptr;
    PresentLayerHoldShared hold_shared = nullptr;
+   PresentLayerLoseFrames lose_frames = nullptr;
 };
 
 Layer layer;
@@ -768,9 +835,29 @@ private:
    PDH_HCOUNTER time = nullptr, memory = nullptr;
 };
 
+// The GPU's time for one of `Presenter::load`'s
+double MeasureFill(Presenter& presenter)
+{
+   constexpr uint32_t FILLS = 3000; // Far more than the rest of the frame
+   presenter.WaitForFrames();
+   presenter.load = {.fills = FILLS};
+   double fill_ms = 0.0;
+   // The last one's: an idle GPU has low clocks at first, and is several times slower
+   for (const int64_t begin = GetMicroseconds(); GetMicroseconds() - begin < 1'000'000;)
+   {
+      const int64_t start = GetMicroseconds();
+      presenter.Present();
+      presenter.WaitForFrames();
+      fill_ms = double(GetMicroseconds() - start) / 1000.0 / FILLS;
+   }
+   presenter.load = {};
+   printf("  16 MB take the GPU %.4f ms\n", fill_ms);
+   return fill_ms;
+}
+
 void Measure(Presenter& presenter, const char* what)
 {
-   constexpr uint32_t FRAMES = 600, KEPT = 40;
+   constexpr uint32_t FRAMES = 400, KEPT = 40;
    GpuCounters counters;
    for (uint32_t i = 0; i < 120; i++)
       presenter.Present();
@@ -881,6 +968,61 @@ void CheckFocus(HWND window, const std::string& what)
       Report(false, "the focus, " + what, GetFocused() + " took it, and nothing is generated without it: run this again without using the PC");
    }
 }
+
+// As in a game whose menus have no depth and motion vectors, with frames of any length and another window in front now and then. A wait that is never
+// signaled ends the app: its fences and acquires have a limit.
+void CheckStalls(Presenter& presenter, HWND window, void (*set)(bool, bool), const char* (*get_state)())
+{
+   char text[16] = "";
+   const uint64_t seconds = GetEnvironmentVariableA("LUMA_TEST_SECONDS", text, sizeof(text)) != 0 ? strtoull(text, nullptr, 10) : 40;
+   std::mt19937 random(1); // The same frames in each run
+   const auto pick = [&](uint32_t first, uint32_t last) { return first + random() % (last - first + 1); };
+   // The GPU's time for a fill, for a frame that takes it longer than Streamline waits for one (0.5 s), and Windows not long enough to reset the driver
+   const double fill_ms = MeasureFill(presenter);
+   uint32_t cycles = 0, frames = 0, spikes = 0, long_frames = 0, generated = 0;
+   const auto play = [&](uint32_t count) {
+      for (uint32_t i = 0; i < count; i++, frames++)
+      {
+         presenter.load = {.fills = pick(0, 2) ? 0 : pick(1, 12)};
+         if (pick(1, 24) == 1)
+         {
+            spikes++;
+            (pick(0, 1) ? presenter.load.before_submit_ms : presenter.load.before_present_ms) = pick(1, 16) == 1 ? pick(300, 2000) : pick(20, 80);
+         }
+         else if (pick(1, 200) == 1)
+         {
+            long_frames++;
+            presenter.load.fills = uint32_t(pick(550, 900) / fill_ms);
+         }
+         presenter.Present();
+      }
+   };
+   const uint64_t start = GetTickCount64();
+   for (; GetTickCount64() - start < seconds * 1000; cycles++)
+   {
+      set(true, false);
+      play(pick(1, 6));
+      set(true, true);
+      play(pick(4, 40));
+      generated += std::string_view(get_state()).starts_with("generating");
+      if (cycles % 16 == 15)
+      {
+         const HWND front = CreateAppWindow(L"Luma Vulkan frame generation test, the window in front", 200, 100, SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW);
+         TakeFocus(front);
+         play(20);
+         DestroyWindow(front);
+         TakeFocus(window);
+      }
+      if (cycles % 32 == 31)
+      {
+         printf("  %u cycles, %u frames, %u of them late, %u long on the GPU, after %llu s\n", cycles + 1, frames, spikes, long_frames, (GetTickCount64() - start) / 1000);
+         fflush(stdout); // The app can end at any frame
+      }
+   }
+   presenter.load = {};
+   CheckFocus(window, "after the uneven frames");
+   Report(generated > cycles / 2, "uneven frames", std::to_string(frames) + ", " + std::to_string(spikes) + " of them late, " + std::to_string(long_frames) + " long on the GPU, in " + std::to_string(cycles) + " cycles, " + std::to_string(generated) + " of which generated");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -894,8 +1036,8 @@ int main(int argc, char** argv)
    SetEnvironmentVariableA("LUMA_TEST_FRAME_GENERATION", "1"); // The module's option
    const std::string_view mode = argc > 4 ? argv[4] : "";
    const bool bridge = mode.starts_with("bridge"), bridge_starts = mode == "bridgestarts", bridge_fails = mode == "bridgefails";
-   const bool xess = mode.starts_with("xess"), xess_lost = mode == "xesslost", colors = mode == "colors", measure = mode == "measure";
-   const bool once = mode == "once" || bridge_starts || bridge_fails || xess_lost || colors || measure, fsr = mode == "fsr" || mode == "bridgefsr", transfer = mode == "transfer", compute = transfer || mode == "compute", d3d11 = mode.starts_with("d3d11"), only_other = mode == "other";
+   const bool xess = mode.starts_with("xess"), xess_lost = mode == "xesslost", colors = mode == "colors", measure = mode == "measure", stall = mode == "stall";
+   const bool once = mode == "once" || bridge_starts || bridge_fails || xess_lost || colors || measure || stall, fsr = mode == "fsr" || mode == "bridgefsr", transfer = mode == "transfer", compute = transfer || mode == "compute", d3d11 = mode.starts_with("d3d11"), only_other = mode == "other";
    const bool hdr = GetEnvironmentVariableA("LUMA_TEST_HDR", nullptr, 0) != 0; // The module's output mode
    if (d3d11)
       SetEnvironmentVariableA("LUMA_TEST_D3D11", "1");
@@ -930,15 +1072,16 @@ int main(int argc, char** argv)
    app.extensions.insert(app.extensions.end(), argv + 4 + (once || fsr || xess || compute || d3d11 || only_other || bridge), argv + argc);
    constexpr const wchar_t* TITLE = L"Luma Vulkan frame generation test";
    app.window = generates ? CreateAppWindow(TITLE, 640, 360, SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW) : CreateAppWindow(TITLE, 640, 360);
-   CreateInstance("Luma frame generation test", VK_API_VERSION_1_2, measure ? nullptr : &OnFrameGenerationMessage, measure ? std::vector{"VK_LAYER_LUMA_present"} : std::vector{"VK_LAYER_LUMA_present", VALIDATION_LAYER}); // What the first does is validated too
+   CreateInstance("Luma frame generation test", VK_API_VERSION_1_2, measure || stall ? nullptr : &OnFrameGenerationMessage, measure || stall ? std::vector{"VK_LAYER_LUMA_present"} : std::vector{"VK_LAYER_LUMA_present", VALIDATION_LAYER}); // What the first does is validated too
    const HMODULE layer_module = GetModuleHandleW(L"PresentLayer.dll");
    layer = {reinterpret_cast<PresentLayerCapture>(GetProcAddress(layer_module, "Capture")), reinterpret_cast<PresentLayerGet>(GetProcAddress(layer_module, "GetPresented")),
       reinterpret_cast<PresentLayerCountIdles>(GetProcAddress(layer_module, "CountIdles")), reinterpret_cast<PresentLayerRefusePass>(GetProcAddress(layer_module, "RefusePass")),
       reinterpret_cast<PresentLayerRefuseFramebuffer>(GetProcAddress(layer_module, "RefuseFramebuffer")),
       reinterpret_cast<PresentLayerHideCompute>(GetProcAddress(layer_module, "HideCompute")),
       reinterpret_cast<PresentLayerTakeResults>(GetProcAddress(layer_module, "TakeResults")), reinterpret_cast<PresentLayerMakeSuboptimal>(GetProcAddress(layer_module, "MakeSuboptimal")),
-      reinterpret_cast<PresentLayerHoldShared>(GetProcAddress(layer_module, "HoldShared"))};
-   if (!layer.capture || !layer.get || !layer.count_idles || !layer.refuse_pass || !layer.refuse_framebuffer || !layer.hide_compute || !layer.take_results || !layer.make_suboptimal || !layer.hold_shared)
+      reinterpret_cast<PresentLayerHoldShared>(GetProcAddress(layer_module, "HoldShared")),
+      reinterpret_cast<PresentLayerLoseFrames>(GetProcAddress(layer_module, "LoseFrames"))};
+   if (!layer.capture || !layer.get || !layer.count_idles || !layer.refuse_pass || !layer.refuse_framebuffer || !layer.hide_compute || !layer.take_results || !layer.make_suboptimal || !layer.hold_shared || !layer.lose_frames)
       Fail("PresentLayer.dll", 0);
    FindGpu(argv[1]);
    app.family = FindGraphicsFamily();
@@ -948,7 +1091,7 @@ int main(int argc, char** argv)
    if (transfer)
       layer.hide_compute();
    app.surface = CreateSurface(app.window, app.present_family);
-   if (xess)
+   if (xess || stall || bridge)
    {
       app.image_count = 2;
       edit_swapchain(SwapchainEdit::SameCount);
@@ -983,7 +1126,7 @@ int main(int argc, char** argv)
    };
    // DLSS has nothing to do with whether frames are generated
    const auto expect_dlss = [&](Presenter& presenter, const std::string& what) {
-      bool done = amd || (bridge && !hdr); // Check.py turned it off then
+      bool done = amd || GetEnvironmentVariableA("LUMA_TEST_NO_UPSCALER", nullptr, 0) != 0; // Check.py turned it off then
       const uint64_t start = GetTickCount64();
       // In the runs with the 64 bit helper it starts that first, whatever the mode
       for (int i = 0; (i < 240 || GetTickCount64() - start < 20'000) && !done; i++)
@@ -1038,18 +1181,19 @@ int main(int argc, char** argv)
       Report(reason.contains(wanted) && state == idle, what, state + ", " + reason + ", the longest present " + std::to_string(int(longest_ms)) + " ms");
       expect_shown(presenter, (what + ", the app's image").c_str(), presenter.GetWidth());
    };
-   // The helper of frame generation: Luma has others for the upscalers and the shaders
+   // The helper of frame generation: Luma has others for the upscalers and the shaders. The newest one: those of earlier swapchains can still be ending
    const auto open_helper = [] {
       using Query = LONG(NTAPI*)(HANDLE, int, void*, ULONG, ULONG*);
       const auto query = reinterpret_cast<Query>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
       const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
       PROCESSENTRY32W entry = {.dwSize = sizeof(entry)};
       HANDLE found = nullptr;
-      for (BOOL more = Process32FirstW(snapshot, &entry); more && !found; more = Process32NextW(snapshot, &entry))
+      FILETIME newest = {};
+      for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry))
       {
          if (entry.th32ParentProcessID != GetCurrentProcessId())
             continue;
-         const HANDLE process = OpenProcess(PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, entry.th32ProcessID);
+         HANDLE process = OpenProcess(PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, entry.th32ProcessID);
          struct
          {
             USHORT length, size;
@@ -1057,9 +1201,14 @@ int main(int argc, char** argv)
             wchar_t buffer[1024];
          } line = {};
          constexpr int COMMAND_LINE = 60; // ProcessCommandLineInformation
-         if (process && query(process, COMMAND_LINE, &line, sizeof(line), nullptr) >= 0 && std::wstring_view(line.text, line.length / 2).contains(L"\" framegen "))
-            found = process;
-         else if (process)
+         FILETIME created = {}, exited, kernel, user;
+         if (process && query(process, COMMAND_LINE, &line, sizeof(line), nullptr) >= 0 && std::wstring_view(line.text, line.length / 2).contains(L"\" framegen ") &&
+            GetProcessTimes(process, &created, &exited, &kernel, &user) && CompareFileTime(&created, &newest) > 0)
+         {
+            newest = created;
+            std::swap(found, process);
+         }
+         if (process)
             CloseHandle(process);
       }
       CloseHandle(snapshot);
@@ -1175,6 +1324,14 @@ int main(int argc, char** argv)
          if (GetEnvironmentVariableA("LUMA_TEST_SIZE", size, sizeof(size)) != 0)
             sscanf_s(size, "%ux%u", &width, &height);
          presenter.CreateSwapchain(width, height);
+         // As a game that the GPU limits: its time for a frame
+         char load[16] = "";
+         if (GetEnvironmentVariableA("LUMA_TEST_LOAD_MS", load, sizeof(load)) != 0)
+         {
+            char busy[16] = "3";
+            GetEnvironmentVariableA("LUMA_TEST_BUSY_MS", busy, sizeof(busy));
+            presenter.load = {.fills = uint32_t(atof(load) / MeasureFill(presenter)), .busy_ms = uint32_t(atoi(busy))};
+         }
          if (generates)
          {
             expect(presenter, "generation", on);
@@ -1183,6 +1340,14 @@ int main(int argc, char** argv)
             expect(presenter, "turned off", off);
          }
          Measure(presenter, generates ? "the provider's swapchain, turned off" : "the driver's swapchain");
+      }
+      else if (stall)
+      {
+         presenter.CreateSwapchain(2560, 1440);
+         expect(presenter, "generation", on);
+         CheckStalls(presenter, app.window, set, get_state);
+         set(true, true);
+         expect(presenter, "after the uneven frames", on);
       }
       else if (xess_lost)
       {
@@ -1372,6 +1537,19 @@ int main(int argc, char** argv)
       else
          expect_none(presenter, what, generates ? "restart the game" : "");
       expect_dlss(presenter, what);
+      if (bridge && generates && what == "a third one")
+      {
+         DriverResults driver;
+         presenter.WaitIdle();
+         layer.take_results(&driver);
+         layer.lose_frames();
+         const bool told = presenter.IsToldLost();
+         presenter.WaitIdle(); // And for Luma's threads
+         layer.take_results(&driver);
+         Report(told, "a frame that is never drawn", told ? "the app is told that the device is lost" : "the app isn't told");
+         Report(driver.presents.succeeded + driver.presents.suboptimal + driver.presents.out_of_date == 0 && driver.acquires.succeeded + driver.acquires.suboptimal == 0, "a frame that is never drawn, the driver",
+            "gets " + std::to_string(driver.presents.succeeded) + " presents and " + std::to_string(driver.acquires.succeeded) + " acquires");
+      }
    }
    expect_d3d11_dlss("after the last device");
    vkDestroySurfaceKHR(instance, app.surface, nullptr);

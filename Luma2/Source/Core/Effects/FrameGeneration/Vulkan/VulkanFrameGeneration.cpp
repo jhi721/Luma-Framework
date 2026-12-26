@@ -26,26 +26,28 @@ namespace Luma {
 namespace Effects {
 namespace FG {
 namespace Vulkan {
-// The provider's own semaphore has the value once it has read a present's inputs (PresentResult). Null: the present's queue has.
+// The provider's own semaphore has the value once it has read a present's inputs (PresentResult). Null: the present's queue has read them.
 struct InputsRead
 {
    VkSemaphore semaphore = VK_NULL_HANDLE;
    uint64_t value = 0;
+   bool is_known = true; // PresentResult::knows_read
 };
 
 // What a present's provider may still read, until the fence of a submission after it and the provider's own semaphore
 struct HeldInputs
 {
    std::array<std::shared_ptr<const void>, 4> objects;
-   VkFence fence = VK_NULL_HANDLE;
+   VkFence fence = VK_NULL_HANDLE; // Null when the queue is known to be done with them
    InputsRead read;
 };
 
 struct DeviceState
 {
-   // The driver's, which the dispatch's go to for the other swapchains
+   // The driver's own, which the dispatch's call for the other swapchains
    struct Functions
    {
+      PFN_vkCreateSwapchainKHR create_swapchain = nullptr;
       PFN_vkDestroySwapchainKHR destroy_swapchain = nullptr;
       PFN_vkGetSwapchainImagesKHR get_swapchain_images = nullptr;
       PFN_vkQueuePresentKHR queue_present = nullptr;
@@ -59,6 +61,7 @@ struct DeviceState
    {
       VkSwapchainKHR swapchain = VK_NULL_HANDLE;
       std::shared_ptr<const void> game_images;
+      bool is_reused = false; // The driver has since given the handle to a new swapchain, which is the one that calls with it mean
    };
 
    enum class Owner : uint8_t
@@ -71,15 +74,15 @@ struct DeviceState
    Functions driver;
    std::unique_ptr<Provider> provider;
 
-   std::mutex mutex; // Of the five
+   std::mutex mutex; // Of the next ones, up to `split_waits`
    VkSwapchainKHR swapchain = VK_NULL_HANDLE; // The provider's
    bool is_creating = false; // It, on another thread
    uint32_t other_presents = 0; // In a row, without it
    std::vector<Retired> retired;
    std::map<VkSwapchainKHR, std::vector<VkSemaphore>> split_waits; // By image, of the swapchains presented with others (SplitWaits)
 
-   std::mutex read_mutex; // Of `last_read`, through the wait for it too: the semaphore lives that long
-   InputsRead last_read; // The last of `held`
+   std::mutex read_mutex; // Of `last_read`. Also held while waiting for it, so that its semaphore lives until then.
+   InputsRead last_read; // The last known one of `held`
 
    // ---- Of the thread that presents the provider's swapchain ----
    HWND window = nullptr;
@@ -88,6 +91,8 @@ struct DeviceState
    bool is_queue_refused = false; // The game presents from a queue without graphics
    std::vector<HeldInputs> held; // Oldest first
    std::vector<VkFence> fences; // Free ones
+   bool is_held_late = false; // Suspend's wait for `held` timed out, with no present since
+   bool gave_up = false; // The provider doesn't tell when it has read the inputs. Until a new swapchain, or the user turns it on again.
    uint64_t frame_id = 0;
    uint32_t refresh_rate = 0;
    uint32_t refresh_rate_age = 0; // Presents until it's asked again
@@ -99,7 +104,7 @@ struct DeviceState
       // A new swapchain can have a retired one's handle
       if (handle != VK_NULL_HANDLE && handle == swapchain)
          return Owner::Provider;
-      return std::ranges::contains(retired, handle, &Retired::swapchain) ? Owner::Retired : Owner::Driver;
+      return std::ranges::any_of(retired, [&](const Retired& entry) { return entry.swapchain == handle && !entry.is_reused; }) ? Owner::Retired : Owner::Driver;
    }
 };
 
@@ -123,6 +128,16 @@ void ClearUnavailable()
    unavailable_reason.clear();
 }
 
+// Whether NVIDIA's driver would hang in the provider's presents once it knows that the engine is DXVK (AdaptDxvk)
+bool HangsWithDxvk([[maybe_unused]] Type type)
+{
+#if defined(LUMA_USE_FG_BRIDGE) && LUMA_USE_FG_BRIDGE
+   return true;
+#else
+   return type == Type::DlssG;
+#endif
+}
+
 std::unique_ptr<Provider> CreateProvider(Type type)
 {
 #if defined(LUMA_USE_FG_BRIDGE) && LUMA_USE_FG_BRIDGE
@@ -141,7 +156,7 @@ std::unique_ptr<Provider> CreateProvider(Type type)
 
 // ---- Present ----
 
-// Tagged by the presented frame's commands, and Luma's: a game image tagged by reference has the layout of its own command buffer
+// What the presented frame's commands tagged. Only Luma's images: the layout of a game image tagged by reference is known in its command buffer only.
 Image FindWritten(VkDevice device, uint64_t name)
 {
    Image found = Resources::Database::Vulkan::FindSubmitted(device, name);
@@ -173,7 +188,7 @@ VkResult WaitForHeld(const DeviceDispatch& dispatch, const DeviceState& state, u
    const auto get_left = [&] { return timeout_ns - std::min(timeout_ns, uint64_t((std::chrono::steady_clock::now() - start) / std::chrono::nanoseconds(1))); };
    for (const HeldInputs& held : state.held)
    {
-      VkResult result = dispatch.functions.WaitForFences(dispatch.device, 1, &held.fence, VK_TRUE, get_left());
+      VkResult result = held.fence ? dispatch.functions.WaitForFences(dispatch.device, 1, &held.fence, VK_TRUE, get_left()) : VK_SUCCESS;
       if (result == VK_SUCCESS)
          result = WaitUntilRead(dispatch, held.read, get_left());
       if (result != VK_SUCCESS)
@@ -186,13 +201,16 @@ void ReleaseHeld(const DeviceDispatch& dispatch, DeviceState& state, bool all)
 {
    const auto is_done = [&](const HeldInputs& held) {
       uint64_t value = 0;
-      return dispatch.functions.GetFenceStatus(dispatch.device, held.fence) == VK_SUCCESS &&
+      return held.read.is_known && (!held.fence || dispatch.functions.GetFenceStatus(dispatch.device, held.fence) == VK_SUCCESS) &&
          (!held.read.semaphore || (dispatch.functions.GetSemaphoreCounterValue(dispatch.device, held.read.semaphore, &value) == VK_SUCCESS && value >= held.read.value));
    };
-   const auto end = all ? state.held.end() : std::ranges::find_if_not(state.held, is_done);
-   for (auto held = state.held.begin(); held != end; ++held)
-      state.fences.push_back(held->fence);
-   state.held.erase(state.held.begin(), end);
+   std::erase_if(state.held, [&](const HeldInputs& held) {
+      if (!all && !is_done(held))
+         return false;
+      if (held.fence)
+         state.fences.push_back(held.fence);
+      return true;
+   });
    if (state.held.empty())
    {
       std::scoped_lock lock(state.read_mutex);
@@ -200,63 +218,112 @@ void ReleaseHeld(const DeviceDispatch& dispatch, DeviceState& state, bool all)
    }
 }
 
-// Only their lifetime. The queue's later work can write them: FSR reads them on the queue before it, and DLSS-G blocks the queue until it has.
-void HoldInputs(const DeviceDispatch& dispatch, DeviceState& state, VkQueue queue, const PresentResult& result)
+// After the provider's TurnOff worked, which leaves nothing that reads them
+void SetUnknownRead(DeviceState& state)
 {
-   HeldInputs held = {.objects = {state.pending.depth.object, state.pending.motion_vectors.object, state.pending.hudless.object, state.pending.ui.object},
-      .read = {result.inputs_ready, result.inputs_value}};
-   if (std::ranges::none_of(held.objects, [](const auto& object) { return object != nullptr; }))
-      return;
+   for (HeldInputs& held : state.held)
+      held.read.is_known = true;
+}
+
+// Null, with a log, when it can't be made or submitted
+VkFence SubmitHeldFence(const DeviceDispatch& dispatch, DeviceState& state, VkQueue queue, const InputsRead& read)
+{
+   VkFence fence = VK_NULL_HANDLE;
+   VkResult result = VK_SUCCESS;
    if (!state.fences.empty())
    {
-      held.fence = state.fences.back();
+      fence = state.fences.back();
       state.fences.pop_back();
-      dispatch.functions.ResetFences(dispatch.device, 1, &held.fence);
+      dispatch.functions.ResetFences(dispatch.device, 1, &fence);
    }
    else
    {
       const VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-      if (dispatch.functions.CreateFence(dispatch.device, &fence_info, nullptr, &held.fence) != VK_SUCCESS)
-         return;
+      result = dispatch.functions.CreateFence(dispatch.device, &fence_info, nullptr, &fence);
    }
-   const auto submit = [&] {
-      const Hooks::Vulkan::QueueCall call(dispatch, queue);
-      return dispatch.functions.QueueSubmit(queue, 0, nullptr, held.fence);
-   };
-   if (const VkResult submitted = submit(); submitted != VK_SUCCESS)
+   if (result == VK_SUCCESS)
    {
-      Log::Error("FG: the submission after the present failed ({})", int32_t(submitted));
-      dispatch.functions.DestroyFence(dispatch.device, held.fence, nullptr);
-      return;
+      constexpr VkPipelineStageFlags STAGES = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+      const VkTimelineSemaphoreSubmitInfo values = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &read.value};
+      const VkSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &values, .waitSemaphoreCount = 1, .pWaitSemaphores = &read.semaphore, .pWaitDstStageMask = &STAGES};
+      const bool waits = read.semaphore != VK_NULL_HANDLE;
+      const Hooks::Vulkan::QueueCall call(dispatch, queue);
+      result = dispatch.functions.QueueSubmit(queue, waits ? 1 : 0, waits ? &wait : nullptr, fence);
    }
-   std::unique_lock lock(state.read_mutex);
-   state.last_read = held.read;
-   lock.unlock();
+   if (result == VK_SUCCESS)
+      return fence;
+   Log::Error("FG: the submission after the present failed ({})", int32_t(result));
+   if (fence)
+      dispatch.functions.DestroyFence(dispatch.device, fence, nullptr);
+   return VK_NULL_HANDLE;
+}
+
+constexpr const char* GAVE_UP_REASON = "it doesn't tell when it has read the frame's depth and motion vectors";
+
+// Keeps the inputs alive, and the queue's later work from writing them too early: FSR reads them on the queue before it, for DLSS-G the queue waits here
+void HoldInputs(const DeviceDispatch& dispatch, DeviceState& state, VkQueue queue, const PresentResult& result)
+{
+   HeldInputs held = {.objects = {state.pending.depth.object, state.pending.motion_vectors.object, state.pending.hudless.object, state.pending.ui.object},
+      .read = {result.inputs_ready, result.inputs_value, result.knows_read}};
+   // Its value comes after those of the earlier presents
+   for (HeldInputs& earlier : state.held)
+   {
+      if (!earlier.read.is_known && held.read.semaphore)
+         earlier.read = held.read;
+   }
+   // Once turned off, the provider gets no inputs
+   if (state.gave_up || std::ranges::none_of(held.objects, [](const auto& object) { return object != nullptr; }))
+      return;
+   held.fence = SubmitHeldFence(dispatch, state, queue, held.read);
+   if (!held.fence)
+   {
+      // Without a fence, only a wait tells when they can go
+      WaitUntilRead(dispatch, held.read, UINT64_MAX);
+      const Hooks::Vulkan::QueueCall call(dispatch, queue, Hooks::Vulkan::QueueCall::Kind::Present);
+      dispatch.functions.QueueWaitIdle(queue);
+   }
+   if (held.read.is_known)
+   {
+      std::scoped_lock lock(state.read_mutex);
+      state.last_read = held.read;
+   }
    state.held.push_back(std::move(held));
+   // Limits the memory for a provider that never tells
+   constexpr ptrdiff_t MAX_UNKNOWN = 8;
+   if (std::ranges::count_if(state.held, [](const HeldInputs& entry) { return !entry.read.is_known; }) >= MAX_UNKNOWN)
+   {
+      state.gave_up = true;
+      Log::Warning("FG: {} is off, {}", GetTypeName(state.provider->GetType()), GAVE_UP_REASON);
+      if (state.provider->TurnOff())
+         SetUnknownRead(state); // Else they stay until its swapchain goes
+   }
 }
 
 void BeginPresent(DeviceState& state)
 {
+   state.is_held_late = false;
    Provider& provider = *state.provider;
    const FrameInputs& inputs = state.pending;
    const bool has_inputs = inputs.depth && inputs.motion_vectors;
    const bool enabled = ShouldGenerate() && MatchesSelection(provider.GetType(), GetProvider());
-   const bool requested = enabled && has_inputs;
+   state.gave_up = state.gave_up && enabled;
+   const bool requested = enabled && has_inputs && !state.gave_up;
    // The provider owns the swapchain's latency, so its mode follows the setting with generation off too
    const LowLatencyMode mode = requested ? std::max(LowLatency::GetMode(), LowLatencyMode::On) : LowLatency::GetMode();
    // A menu's frame can have no captured inputs. Never recycle its present's ID. FSR starts over when it doesn't count up by one.
    state.frame_id = provider.GetType() == Type::FsrFg ? state.frame_id + 1 : std::max(state.frame_id + 1, inputs.constants.frame_index + 1);
    const Config config = {.generate = requested,
       .generated_frames = ClampGeneratedFrames(GetRequestedGeneratedFrames(), provider.GetCapabilities()),
-      .fps_limit = GetFpsLimit(GetRefreshRate(state)),
+      .fps_limit = requested ? GetFpsLimit(GetRefreshRate(state)) : 0.f, // Asking Windows takes time
       .debug_view = GetDebugView(provider.GetType())};
    const bool generate = provider.BeginFrame({
       .config = config,
       .inputs = inputs,
       .frame_id = state.frame_id,
       .low_latency = mode,
-      .idle_reason = !enabled ? "frame generation is off" : !has_inputs ? "no depth or motion vectors captured"
-                                                                        : nullptr,
+      .idle_reason = !enabled ? "frame generation is off" : state.gave_up ? GAVE_UP_REASON
+         : !has_inputs                                                    ? "no depth or motion vectors captured"
+                                                                          : nullptr,
    });
 
    RuntimeInfo& info = state.info;
@@ -324,12 +391,10 @@ VkResult SplitWaits(const DeviceDispatch& dispatch, DeviceState& state, VkQueue 
    return SubmitWaits(dispatch, queue, present, semaphores);
 }
 
-void DestroySplitWaits(const DeviceDispatch& dispatch, DeviceState& state, VkSwapchainKHR swapchain)
+void DestroySemaphores(const DeviceDispatch& dispatch, std::span<const VkSemaphore> semaphores)
 {
-   std::scoped_lock lock(state.mutex);
-   for (const VkSemaphore semaphore : state.split_waits[swapchain])
+   for (const VkSemaphore semaphore : semaphores)
       dispatch.functions.DestroySemaphore(dispatch.device, semaphore, nullptr);
-   state.split_waits.erase(swapchain);
 }
 
 bool IsGraphicsQueueShared(const DeviceDispatch& dispatch)
@@ -347,7 +412,7 @@ bool CanPresentFrom(const DeviceDispatch& dispatch, DeviceState& state, VkQueue 
    return false;
 }
 
-// Another window's: the provider's swapchain can be made or destroyed meanwhile
+// For another window's swapchain. The provider's can be made or destroyed meanwhile.
 VkResult PresentToDriver(const DeviceDispatch& dispatch, DeviceState& state, VkQueue queue, const VkPresentInfoKHR& present)
 {
    const Hooks::Vulkan::QueueCall call(dispatch, queue);
@@ -380,7 +445,7 @@ DeviceState& GetState(const DeviceDispatch& dispatch)
    return *dispatch.frame_generation;
 }
 
-// DLSS-G blocks the queue with a signal that it submits up to a frame later, and what a driver's present waits for can't come after that
+// The queue waits for a signal that DLSS-G submits up to a frame later, and what a driver's present waits for can't come after that
 // (VUID-vkQueuePresentKHR-pWaitSemaphores-03268), whichever thread and queue it's on. Not while Luma keeps a shared queue to this thread: DLSS-G
 // presents nothing then.
 void WaitBeforeDriverPresent(const DeviceDispatch& dispatch, DeviceState& state)
@@ -414,7 +479,7 @@ VkResult VKAPI_CALL QueuePresent(VkQueue queue, const VkPresentInfoKHR* present)
       one.swapchainCount = 1;
    }
    VkResult worst = VK_SUCCESS;
-   // The provider's last: DLSS-G blocks the queue after it until its frames are made
+   // The provider's last: after DLSS-G's the queue waits until the inputs were read
    for (const bool is_provider : {false, true})
    {
       for (size_t i = 0; i < swapchains.size(); i++)
@@ -434,6 +499,27 @@ VkResult VKAPI_CALL QueuePresent(VkQueue queue, const VkPresentInfoKHR* present)
       }
    }
    return worst;
+}
+
+void SetReused(DeviceState& state, VkSwapchainKHR swapchain, bool is_reused)
+{
+   for (DeviceState::Retired& entry : state.retired)
+   {
+      if (entry.swapchain == swapchain)
+         entry.is_reused = is_reused;
+   }
+}
+
+VkResult VKAPI_CALL CreateDriverSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR* info, const VkAllocationCallbacks* allocator, VkSwapchainKHR* swapchain)
+{
+   DeviceState& state = GetState(*Hooks::Vulkan::FindDevice(device));
+   const VkResult result = state.driver.create_swapchain(device, info, allocator, swapchain);
+   if (result == VK_SUCCESS)
+   {
+      std::scoped_lock lock(state.mutex);
+      SetReused(state, *swapchain, true);
+   }
+   return result;
 }
 
 VkResult VKAPI_CALL GetSwapchainImages(VkDevice device, VkSwapchainKHR swapchain, uint32_t* count, VkImage* images)
@@ -472,10 +558,14 @@ VkResult VKAPI_CALL AcquireNextImage2(VkDevice device, const VkAcquireNextImageI
    }
 }
 
-bool HasSwapchain(DeviceState& state)
+// Null without the provider's swapchain
+DeviceState* FindRunning(const DeviceDispatch& dispatch)
 {
-   std::scoped_lock lock(state.mutex);
-   return state.swapchain != VK_NULL_HANDLE;
+   DeviceState* const state = dispatch.frame_generation.get();
+   if (!state)
+      return nullptr;
+   std::scoped_lock lock(state->mutex);
+   return state->swapchain != VK_NULL_HANDLE ? state : nullptr;
 }
 
 VkResult VKAPI_CALL DeviceWaitIdle(VkDevice device)
@@ -483,7 +573,7 @@ VkResult VKAPI_CALL DeviceWaitIdle(VkDevice device)
    Hooks::Scope::Guard scope;
    const std::shared_ptr<DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(device);
    DeviceState& state = GetState(*dispatch);
-   return HasSwapchain(state) ? state.provider->WaitIdle() : Hooks::Vulkan::WaitIdle(*dispatch, state.driver.device_wait_idle);
+   return FindRunning(*dispatch) ? state.provider->WaitIdle() : Hooks::Vulkan::WaitIdle(*dispatch, state.driver.device_wait_idle);
 }
 
 void VKAPI_CALL SetHdrMetadata(VkDevice device, uint32_t count, const VkSwapchainKHR* swapchains, const VkHdrMetadataEXT* metadata)
@@ -503,8 +593,21 @@ void VKAPI_CALL DestroySwapchain(VkDevice device, VkSwapchainKHR swapchain, cons
 {
    const std::shared_ptr<DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(device);
    DeviceState& state = GetState(*dispatch);
-   if (state.GetOwner(swapchain) == Owner::Provider)
+   const bool is_provider = state.GetOwner(swapchain) == Owner::Provider;
+   // What the handle stands for goes first: once it's destroyed, another thread's new swapchain can have it
+   const auto split_waits = [&] {
+      std::scoped_lock lock(state.mutex);
+      SetReused(state, swapchain, false);
+      return state.split_waits.extract(swapchain);
+   }();
+   if (is_provider)
    {
+      // The provider's semaphore goes with its swapchain, and the queue can still wait for it when Suspend's wait was too short
+      if (std::ranges::any_of(state.held, [](const HeldInputs& held) { return held.read.semaphore != VK_NULL_HANDLE; }))
+      {
+         if (const VkResult result = WaitForHeld(*dispatch, state, 3'000'000'000); result != VK_SUCCESS)
+            Log::Warning("FG: the wait for the queue before the swapchain goes failed ({})", int32_t(result));
+      }
       state.provider->DestroySwapchain();
       // It waited for its own work, and its semaphores are gone
       for (HeldInputs& held : state.held)
@@ -518,7 +621,8 @@ void VKAPI_CALL DestroySwapchain(VkDevice device, VkSwapchainKHR swapchain, cons
    }
    else
       state.driver.destroy_swapchain(device, swapchain, allocator);
-   DestroySplitWaits(*dispatch, state, swapchain);
+   if (!split_waits.empty())
+      DestroySemaphores(*dispatch, split_waits.mapped());
 }
 } // namespace
 
@@ -529,9 +633,12 @@ DevicePlan::~DevicePlan() = default;
 
 std::optional<AdaptedApplication> AdaptApplication(const VkApplicationInfo& application)
 {
-   constexpr uint32_t VENDOR_NVIDIA = 0x10DE;
    const std::vector<Type> candidates = IsSelected() ? GetCandidates(GetProvider(), VENDOR_NVIDIA) : std::vector<Type>();
-   if (candidates.empty() || candidates.front() != Type::DlssG || !application.pEngineName || std::string_view(application.pEngineName) != "DXVK")
+   const auto would_hang = [](Type type) {
+      const std::unique_ptr<Provider> provider = HangsWithDxvk(type) ? CreateProvider(type) : nullptr;
+      return provider && provider->FindStartObstacle(VENDOR_NVIDIA).empty();
+   };
+   if (!std::ranges::any_of(candidates, would_hang) || !application.pEngineName || std::string_view(application.pEngineName) != "DXVK")
       return std::nullopt;
    const bool asks_for_nvidia = GetProvider() == FG::Provider::DlssG;
    const std::optional<VkApplicationInfo> info = AdaptDxvk(application, asks_for_nvidia);
@@ -552,8 +659,8 @@ std::vector<std::string_view> GetHiddenExtensions(VkPhysicalDevice physical_devi
    instance.get_physical_device_properties(physical_device, &properties);
    for (const Type type : GetCandidates(GetProvider(), properties.vendorID))
    {
-      if (const std::unique_ptr<Provider> provider = CreateProvider(type))
-         extensions.append_range(provider->GetRefusedExtensions(instance));
+      if (const std::unique_ptr<Provider> provider = CreateProvider(type); provider && provider->FindStartObstacle(properties.vendorID).empty())
+         extensions.append_range(provider->GetRefusedExtensions());
    }
    return extensions;
 }
@@ -579,23 +686,40 @@ std::vector<DevicePlan> PlanDevice(VkPhysicalDevice physical_device, const Hooks
       plan.provider = CreateProvider(type);
       if (!plan.provider)
          continue;
-      if (const auto refused = std::ranges::find_first_of(extensions, plan.provider->GetRefusedExtensions(*instance), std::ranges::equal_to{}, [](const char* name) { return std::string_view(name); });
+      if (const std::string obstacle = plan.provider->FindStartObstacle(properties.vendorID); !obstacle.empty())
+      {
+         ReportUnavailable(*plan.provider, obstacle);
+         continue;
+      }
+      if (const auto refused = std::ranges::find_first_of(extensions, plan.provider->GetRefusedExtensions(), std::ranges::equal_to{}, [](const char* name) { return std::string_view(name); });
          refused != extensions.end())
       {
          ReportUnavailable(*plan.provider, std::format("the game uses {}", *refused));
          continue;
       }
-      std::expected<Hooks::Vulkan::DeviceAdditions, std::string> additions = plan.provider->Prepare(physical_device, *instance);
-      if (!additions)
-      {
-         ReportUnavailable(*plan.provider, additions.error());
-         continue;
-      }
-      plan.additions = std::move(*additions);
       plans.push_back(std::move(plan));
    }
-   Compatibility::WatchVulkanNgx();
    return plans;
+}
+
+bool Prepare(DevicePlan& plan, VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance)
+{
+   std::expected<Hooks::Vulkan::DeviceAdditions, std::string> additions = plan.provider->Prepare(physical_device, instance);
+   Compatibility::WatchVulkanNgx();
+   if (!additions)
+   {
+      ReportUnavailable(*plan.provider, additions.error());
+      return false;
+   }
+   VkPhysicalDeviceProperties properties = {};
+   instance.get_physical_device_properties(physical_device, &properties);
+   if (properties.vendorID == VENDOR_NVIDIA && instance.is_dxvk && !instance.is_dxvk_untold && HangsWithDxvk(plan.provider->GetType()))
+   {
+      ReportUnavailable(*plan.provider, PICKED_LATER);
+      return false;
+   }
+   plan.additions = std::move(*additions);
+   return true;
 }
 
 std::string FindObstacle(Provider& provider, VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance)
@@ -620,6 +744,7 @@ void OnCreateDevice(VkDevice device, DevicePlan plan, std::span<const Hooks::Vul
    auto state = std::make_shared<DeviceState>();
    state->provider = std::move(plan.provider);
    state->driver = {
+      .create_swapchain = std::exchange(dispatch->create_swapchain, &CreateDriverSwapchain),
       .destroy_swapchain = std::exchange(dispatch->destroy_swapchain, &DestroySwapchain),
       .get_swapchain_images = std::exchange(dispatch->get_swapchain_images, &GetSwapchainImages),
       .queue_present = std::exchange(dispatch->queue_present, &QueuePresent),
@@ -645,8 +770,9 @@ void OnDestroyDevice(const DeviceDispatch& dispatch)
    if (state.swapchain != VK_NULL_HANDLE)
       DestroySwapchain(dispatch.device, state.swapchain, nullptr);
    state.retired.clear();
-   while (!state.split_waits.empty())
-      DestroySplitWaits(dispatch, state, state.split_waits.begin()->first);
+   for (const auto& [swapchain, semaphores] : state.split_waits)
+      DestroySemaphores(dispatch, semaphores);
+   state.split_waits.clear();
    WaitForHeld(dispatch, state, UINT64_MAX); // The game's own work is over
    ReleaseHeld(dispatch, state, true);
    for (const VkFence fence : state.fences)
@@ -688,6 +814,7 @@ VkSwapchainKHR CreateSwapchain(const DeviceDispatch& dispatch, const VkSwapchain
    state.window = window;
    state.extent = info.imageExtent;
    state.refresh_rate_age = 0;
+   state.gave_up = false;
    lock.unlock();
    ClearUnavailable();
    const Capabilities& capabilities = state.provider->GetCapabilities();
@@ -707,18 +834,21 @@ VkImageLayout GetPresentLayout(const DeviceDispatch& dispatch, VkSwapchainKHR sw
 
 void Suspend(const DeviceDispatch& dispatch)
 {
-   if (!dispatch.frame_generation || !HasSwapchain(GetState(dispatch)))
+   DeviceState* const state = FindRunning(dispatch);
+   if (!state)
       return;
-   DeviceState& state = GetState(dispatch);
    Hooks::Scope::Guard scope;
-   if (!state.provider->TurnOff())
-      Log::Warning("FG: {} couldn't be turned off", GetTypeName(state.provider->GetType()));
-   // Not vkDeviceWaitIdle: the game's other threads can be using its queues
-   const VkResult result = WaitForHeld(dispatch, state, 2'000'000'000);
+   if (state->provider->TurnOff())
+      SetUnknownRead(*state);
+   else
+      Log::Warning("FG: {} couldn't be turned off", GetTypeName(state->provider->GetType()));
+   // Not vkDeviceWaitIdle: the game's other threads can be using its queues. A swapchain that is replaced comes here twice.
+   const VkResult result = WaitForHeld(dispatch, *state, state->is_held_late ? 0 : 2'000'000'000);
+   state->is_held_late = result == VK_TIMEOUT;
    if (result != VK_SUCCESS)
-      Log::Warning("FG: the wait for {}'s work failed ({})", GetTypeName(state.provider->GetType()), int32_t(result));
-   ReleaseHeld(dispatch, state, result == VK_ERROR_DEVICE_LOST);
-   state.pending = {};
+      Log::Warning("FG: the wait for {}'s work failed ({})", GetTypeName(state->provider->GetType()), int32_t(result));
+   ReleaseHeld(dispatch, *state, result == VK_ERROR_DEVICE_LOST);
+   state->pending = {};
 }
 
 void Retire(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain, std::shared_ptr<const void> game_images)
@@ -763,7 +893,8 @@ bool EndsFrame(const DeviceDispatch& dispatch, std::span<const VkSwapchainKHR> s
 
 void UpdateAtPresent(const DeviceDispatch& dispatch, std::span<const VkSwapchainKHR> swapchains)
 {
-   if (!dispatch.frame_generation || !HasSwapchain(GetState(dispatch)))
+   DeviceState* const running = FindRunning(dispatch);
+   if (!running)
    {
       RuntimeInfo info = GetBaseRuntimeInfo();
       std::unique_lock lock(unavailable_mutex);
@@ -772,9 +903,16 @@ void UpdateAtPresent(const DeviceDispatch& dispatch, std::span<const VkSwapchain
       // Whatever the device lacks, it was made for another choice
       if (IsSelected() && IsRestartPending())
          info.unavailable_reason = PICKED_LATER;
+      if (ShouldGenerate())
+      {
+         info.has_depth = bool(FindWritten(dispatch.device, Resources::Database::Scene::DEPTH));
+         info.has_motion_vectors = bool(FindWritten(dispatch.device, Resources::Database::Scene::MOTION_VECTORS));
+         if (info.has_depth || info.has_motion_vectors)
+            ReportMissingInputs(info.has_depth, info.has_motion_vectors);
+      }
       return PublishRuntimeInfo(info);
    }
-   DeviceState& state = GetState(dispatch);
+   DeviceState& state = *running;
    {
       std::scoped_lock lock(state.mutex);
       const bool is_other = !std::ranges::contains(swapchains, state.swapchain);
@@ -785,7 +923,7 @@ void UpdateAtPresent(const DeviceDispatch& dispatch, std::span<const VkSwapchain
    state.pending = {};
    if (const DeviceData* data = Devices::Find(dispatch.device))
    {
-      const FrameInfo frame = data->GetFrameInfo();
+      const FrameInfo frame = data->GetPresentedFrameInfo();
       state.pending.constants = BuildFrameConstants(frame.resolutions, frame.camera, frame.timing, GetMotionConventions());
    }
    if (!ShouldGenerate() || !MatchesSelection(state.provider->GetType(), GetProvider()))
@@ -815,12 +953,14 @@ void SetComposedHudless(const DeviceDispatch& dispatch, const Image& hudless)
 
 bool OwnsLatency(const DeviceDispatch& dispatch)
 {
-   return dispatch.frame_generation && HasSwapchain(GetState(dispatch)) && GetState(dispatch).provider->GetLowLatency();
+   const DeviceState* const state = FindRunning(dispatch);
+   return state && state->provider->GetLowLatency();
 }
 
 bool PresentsInD3D12(const DeviceDispatch& dispatch)
 {
-   return dispatch.frame_generation && HasSwapchain(GetState(dispatch)) && GetState(dispatch).provider->GetType() == Type::XeSSFG;
+   const DeviceState* const state = FindRunning(dispatch);
+   return state && state->provider->GetType() == Type::XeSSFG;
 }
 } // namespace Vulkan
 } // namespace FG

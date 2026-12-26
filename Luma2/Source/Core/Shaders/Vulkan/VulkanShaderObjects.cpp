@@ -345,7 +345,10 @@ std::shared_ptr<const Combination> Make(const DeviceDispatch& dispatch, DeviceSt
    }
    Built built = {.compiled = key, .sources = sources, .reads_luma = reads_luma, .model = (*first)->model, .textures = std::move(*textures), .reads_samplers = ReadsSamplers(key)};
    if (reads_luma)
+   {
       built.luma_layout = (*first)->luma.layout->handle;
+      built.game_sets = (*first)->luma.layout->game_sets;
+   }
 #if DEVELOPMENT
    for (size_t i = 0; i < STAGE_COUNT; i++)
       built.purple |= key[i] && IsPurple(shaders[i]->hash);
@@ -464,24 +467,6 @@ void Copy(const DeviceDispatch& dispatch, GameShader& shader, const VkShaderCrea
       }
    }
 }
-
-bool IsAmdDriver(const DeviceDispatch& dispatch)
-{
-   const std::shared_ptr<Hooks::Vulkan::InstanceDispatch> instance = Hooks::Vulkan::FindInstance(dispatch.physical_device);
-   if (!instance || !instance->get_instance_proc_addr)
-      return false;
-   VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-   VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
-   for (const char* name : {"vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceProperties2KHR"})
-   {
-      if (const auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(instance->get_instance_proc_addr(instance->instance, name)))
-      {
-         get_properties(dispatch.physical_device, &properties);
-         break;
-      }
-   }
-   return driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
-}
 } // namespace
 
 void OnCreateDevice(VkDevice device)
@@ -492,7 +477,7 @@ void OnCreateDevice(VkDevice device)
    auto state = std::make_shared<DeviceState>();
    state->device = device;
    state->functions = dispatch->functions;
-   state->needs_others = IsAmdDriver(*dispatch);
+   state->needs_others = dispatch->is_amd_driver;
    if (dispatch->variants)
    {
       state->store = IsNeeded() ? GetStore(device) : nullptr;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
@@ -122,7 +123,7 @@ struct InstanceDispatch
    uint32_t api_version = VK_API_VERSION_1_0; // The one it was created with
    bool is_dxvk = false; // As its application info says
    uint32_t engine_version = 0; // And it: DXVK's own version, with is_dxvk
-   bool is_dxvk_untold = false; // The driver was told of another engine, for DLSS-G (AdaptApplication)
+   bool is_dxvk_untold = false; // The driver was told of another engine, for frame generation (AdaptApplication)
    bool asked_for_nvidia = false; // DXVK, by Luma or the user, not to hide the NVIDIA GPU: DLSS-G was picked by name then
    PFN_vkGetInstanceProcAddr get_instance_proc_addr = nullptr;
    PFN_vkDestroyInstance destroy_instance = nullptr;
@@ -235,8 +236,11 @@ struct DeviceCreation
 struct DeviceDispatch
 {
    VkDevice device = VK_NULL_HANDLE;
+   std::atomic<bool> is_complete = false; // For other threads: while it's made or destroyed, what is kept here may be missing
    VkPhysicalDevice physical_device = VK_NULL_HANDLE;
    VkInstance instance = VK_NULL_HANDLE;
+   bool is_amd_driver = false; // IsAmdDriver's
+   mutable std::atomic<bool> is_lost = false; // A call told so (Validation::Vulkan::ReportDeviceLost)
    PFN_vkGetInstanceProcAddr get_instance_proc_addr = nullptr;
    PFN_vkGetDeviceProcAddr get_device_proc_addr = nullptr;
    PFN_vkDestroyDevice destroy_device = nullptr;
@@ -296,6 +300,8 @@ struct DeviceDispatch
 void RegisterInstance(VkInstance instance, PFN_vkGetInstanceProcAddr next_gipa, uint32_t api_version, const VkApplicationInfo* application);
 void UnregisterInstance(VkInstance instance);
 std::shared_ptr<InstanceDispatch> FindInstance(const void* dispatchable_handle);
+// AMD's own driver, also the open source one (AMDVLK), which shares much with it. Not Mesa's for its cards.
+bool IsAmdDriver(VkPhysicalDevice physical_device);
 
 void RegisterDevice(VkDevice device, VkPhysicalDevice physical_device, VkInstance instance, PFN_vkGetInstanceProcAddr next_gipa,
    PFN_vkGetDeviceProcAddr next_gdpa, uint32_t graphics_queue_family, DeviceCreation creation = {});
@@ -306,6 +312,8 @@ std::shared_ptr<DeviceDispatch> FindDevice(const void* dispatchable_handle);
 // FindDevice for the command buffer functions, called thousands of times a frame: this thread's last device is found without a lock.
 // Valid until the thread's next call.
 const DeviceDispatch* FindDeviceCached(const void* dispatchable_handle);
+// Luma's own have a family too, but aren't the game's graphics queue
+void RecordQueueFamily(VkQueue queue, uint32_t family);
 void RecordDeviceQueue(VkDevice device, uint32_t queue_family_index, VkQueue queue);
 uint32_t FindQueueFamily(VkQueue queue);
 
@@ -316,7 +324,7 @@ HWND FindSurfaceWindow(VkSurfaceKHR surface);
 HWND GetLastSurfaceWindow();
 
 uint32_t GetDeviceCount();
-// For the dev tools
+// The complete ones, for the dev tools
 std::vector<std::shared_ptr<DeviceDispatch>> GetDevices();
 } // namespace Vulkan
 } // namespace Hooks

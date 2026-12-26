@@ -1,8 +1,11 @@
 #pragma once
 
 #include <array>
+#include <optional>
+#include <utility>
 
 #include "Effects/SuperResolution/SuperResolutionFallback.hpp"
+#include "Hooks/Vulkan/VulkanDispatch.hpp"
 
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
@@ -33,4 +36,10 @@ struct Request
 
    bool operator==(const Request&) const = default;
 };
+
+// None on a lost device: no provider can help, and the game makes another device
+inline std::optional<Refusal> GetRefusal(const Hooks::Vulkan::DeviceDispatch& dispatch, std::optional<Refusal> refusal)
+{
+   return dispatch.is_lost ? std::nullopt : std::move(refusal);
+}
 } // namespace Luma::Effects::SR::Vulkan

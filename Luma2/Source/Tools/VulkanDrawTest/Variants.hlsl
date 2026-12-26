@@ -99,6 +99,18 @@ uint LibraryPS() : SV_Target0 { return 4; }
 
 uint TexturesPS() : SV_Target0 { return 8; }
 
+uint PlainPS() : SV_Target0 { return 3; }
+
+// Triangles that are only there with what the game bound
+[[vk::binding(0, 0)]] cbuffer Placement : register(b1)
+{
+   float scale;
+}
+
+float4 PlacedVS(uint id : SV_VertexID) : SV_Position { return float4(TriangleVS(id).xy * scale, 0.5, 1.0); }
+
+float4 PushedVS(uint id : SV_VertexID) : SV_Position { return float4(TriangleVS(id).xy * asfloat(uint(push.target)), 0.5, 1.0); }
+
 float BlendedPS() : SV_Target0 { return 4.0; }
 
 // In place of VariantsGame.frag, which only the checks read

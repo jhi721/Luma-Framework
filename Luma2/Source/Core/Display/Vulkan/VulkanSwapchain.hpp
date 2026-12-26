@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <utility>
 
 #include <Windows.h>
 #ifndef VK_NO_PROTOTYPES
@@ -32,6 +33,9 @@ constexpr std::string_view GetName(PresentationPath path)
    }
    return "unknown";
 }
+
+// The handle is its device's own: two devices can have equal ones
+using SwapchainKey = std::pair<VkDevice, VkSwapchainKHR>;
 
 struct SwapchainInfo
 {
@@ -76,13 +80,13 @@ void NotifyDxgiSwapchainDestroyed(const void* dxgi_swapchain);
 // ---- Swapchain registry ----
 
 void TrackCreated(const SwapchainInfo& info);
-void TrackDestroyed(VkSwapchainKHR swapchain);
+void TrackDestroyed(VkDevice device, VkSwapchainKHR swapchain);
 void ForgetDevice(VkDevice device);
-std::optional<SwapchainInfo> Find(VkSwapchainKHR swapchain);
+std::optional<SwapchainInfo> Find(VkDevice device, VkSwapchainKHR swapchain);
 // Any device's
 bool HasSwapchains();
 // Whether the surface has another one that was created after it, and so has its window
-bool IsReplaced(VkSwapchainKHR swapchain);
+bool IsReplaced(VkDevice device, VkSwapchainKHR swapchain);
 } // namespace Vulkan
 } // namespace Swapchain
 } // namespace Display

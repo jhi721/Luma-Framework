@@ -187,16 +187,6 @@ void Deinit(State& state)
    state = {};
 }
 
-#if defined(LUMA_USE_NGX) && LUMA_USE_NGX
-namespace {
-// The rest is about what it's asked for, the driver's version or the game's right to it
-bool CanHeal(NVSDK_NGX_Result result)
-{
-   return result == NVSDK_NGX_Result_Fail || result == NVSDK_NGX_Result_FAIL_PlatformError || result == NVSDK_NGX_Result_FAIL_OutOfGPUMemory;
-}
-} // namespace
-#endif
-
 bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuffer command_buffer, [[maybe_unused]] const SettingsData& settings)
 {
 #if defined(LUMA_USE_NGX) && LUMA_USE_NGX
@@ -230,9 +220,7 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuf
    Resources::Database::Vulkan::Reference(command_buffer, feature);
    if (NVSDK_NGX_FAILED(result) || !feature->handle)
    {
-      state.refusal = {std::format("NGX made no feature (0x{:08X}), {}x{} to {}x{}", uint32_t(result), settings.render_width, settings.render_height, settings.output_width,
-                          settings.output_height),
-         CanHeal(result)};
+      state.refusal = {std::format("NGX made no feature (0x{:08X}), {}", uint32_t(result), FormatSizes(settings)), DlssCommon::CanHeal(result)};
       return false;
    }
    int quality_mode = 0, flags = 0;
@@ -280,7 +268,7 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuffer co
    NVSDK_NGX_Parameter_SetUI(values, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, params.render_height);
    const NVSDK_NGX_Result result = NVSDK_NGX_VULKAN_EvaluateFeature_C(command_buffer, state.feature->handle, values, nullptr);
    if (NVSDK_NGX_FAILED(result))
-      state.refusal = {std::format("its evaluation failed (0x{:08X})", uint32_t(result)), CanHeal(result)};
+      state.refusal = {std::format("its evaluation failed (0x{:08X})", uint32_t(result)), DlssCommon::CanHeal(result)};
    return NVSDK_NGX_SUCCEED(result);
 #else
    return false;

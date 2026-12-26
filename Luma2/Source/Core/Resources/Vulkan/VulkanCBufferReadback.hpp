@@ -34,6 +34,11 @@ bool ReadBytes(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t set, 
 // The same of the buffer whose address the game pushed at `push_offset`
 bool ReadPushedBytes(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t push_offset, VkDeviceSize byte_offset, std::span<std::byte> out);
 
+// What the call being recorded reads, not a frame that is over: from the source of the copy that uploads it, or the buffer itself where the CPU has it
+// mapped (Tracking::Vulkan::Uploads). Needs Bindings::Options::track_uploads. False, with nothing written, when that isn't certain.
+bool ReadNow(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t set, uint32_t binding, VkDeviceSize byte_offset, std::span<std::byte> out);
+bool ReadPushedNow(VkCommandBuffer command_buffer, uint32_t push_offset, VkDeviceSize byte_offset, std::span<std::byte> out);
+
 template <typename T, typename... Args>
 std::optional<T> Read(Args... args)
 {

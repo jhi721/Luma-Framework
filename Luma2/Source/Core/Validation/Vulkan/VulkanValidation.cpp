@@ -286,6 +286,7 @@ void RecordPass(VkCommandBuffer command_buffer, std::string_view name)
 
 void ReportDeviceLost(const Hooks::Vulkan::DeviceDispatch& dispatch, std::string_view function)
 {
+   dispatch.is_lost = true;
    static std::atomic<bool> reported = false;
    if (reported.exchange(true))
       return;

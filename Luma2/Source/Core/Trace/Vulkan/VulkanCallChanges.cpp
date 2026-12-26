@@ -318,7 +318,7 @@ std::string CallChanges::Freeze(const DeviceDispatch& dispatch, CommandBuffer& r
       }
       if (!copy)
          return std::format("the inputs can't be frozen: no copy of set {} could be made", space);
-      dispatch.functions.CmdBindDescriptorSets(recorded.handle, GetBindPoint(compute), set.pipeline_layout, space, 1, &copy->handle, uint32_t(offsets.size()), offsets.data());
+      dispatch.functions.CmdBindDescriptorSets(recorded.handle, GetBindPoint(compute), Tracking::Vulkan::GetSetLayout(state, GetBindPoint(compute), set), space, 1, &copy->handle, uint32_t(offsets.size()), offsets.data());
       recorded.kept.push_back(copy);
       spaces.push_back(space);
       frozen = used;
@@ -379,8 +379,8 @@ void CallChanges::Undo(const DeviceDispatch& dispatch, CommandBuffer& recorded)
    for (const uint32_t space : spaces)
    {
       const Tracking::Vulkan::BoundSet& set = state.sets[compute][space];
-      dispatch.functions.CmdBindDescriptorSets(recorded.handle, GetBindPoint(compute), set.pipeline_layout, space, 1, &set.handle, uint32_t(set.dynamic_offsets.size()),
-         set.dynamic_offsets.data());
+      dispatch.functions.CmdBindDescriptorSets(recorded.handle, GetBindPoint(compute), Tracking::Vulkan::GetSetLayout(state, GetBindPoint(compute), set), space, 1, &set.handle,
+         uint32_t(set.dynamic_offsets.size()), set.dynamic_offsets.data());
    }
    for (const Tracking::Vulkan::ConstantPush& push : pushed ? std::span(state.pushes) : std::span<const Tracking::Vulkan::ConstantPush>())
       dispatch.functions.CmdPushConstants(recorded.handle, push.layout, push.stages, push.offset, uint32_t(push.values.size()), push.values.data());

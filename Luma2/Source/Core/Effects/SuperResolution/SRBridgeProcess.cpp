@@ -3,6 +3,8 @@
 #include "Effects/SuperResolution/SRBridgeProcess.hpp"
 
 #include <format>
+#include <string_view>
+#include <utility>
 
 #include "Log/Log.hpp"
 
@@ -19,7 +21,7 @@ bool Process::Launch(const LUID& adapter, HANDLE fence)
       return false;
    *message = {.version = VERSION, .command = Command::Initialize, .luid_low = adapter.LowPart, .luid_high = adapter.HighPart, .fence = uintptr_t(fence)};
 
-   if (!System::UpscalerProcess::Start(std::format(L"{} {} {} {}", GetCurrentProcessId(), uintptr_t(mapping.Get()), uintptr_t(request.Get()), uintptr_t(reply.Get())), "SR bridge", process, job))
+   if (!System::UpscalerProcess::Start(std::format(L"{} {} {} {}", GetCurrentProcessId(), uintptr_t(mapping.Get()), uintptr_t(request.Get()), uintptr_t(reply.Get())), CALLER, process, job))
       return false;
    pending = true;
    start_deadline = GetTickCount64() + 30000;
@@ -73,28 +75,41 @@ bool Process::Receive(DWORD timeout)
 
 void Process::Stop()
 {
-   if (process.IsValid())
+   if (!message)
+      return;
+   DWORD timeout = 1000;
+   if (process.IsValid() && pending)
    {
-      // One that still has a request wouldn't look at another
-      const bool leaves = !pending;
-      if (leaves)
-      {
-         message->command = Command::Shutdown;
-         SetEvent(request.Get());
-      }
-      if (WaitForSingleObject(process.Get(), leaves ? 1000 : 0) == WAIT_TIMEOUT)
-         TerminateProcess(process.Get(), ERROR_TIMEOUT);
-      process.Close();
+      // It wouldn't look at another request. Here and not by the timeout: it may be terminated already, which can't be done twice.
+      TerminateProcess(process.Get(), ERROR_TIMEOUT);
+      timeout = 10'000; // The driver can take seconds to let it go
    }
-   if (message)
-      UnmapViewOfFile(message);
-   message = nullptr;
+   else if (process.IsValid())
+   {
+      message->command = Command::Shutdown;
+      SetEvent(request.Get());
+   }
+   System::UpscalerProcess::End(std::move(process), std::move(job), timeout, CALLER,
+      [shared = std::exchange(message, nullptr), mapping = std::move(mapping), request = std::move(request), reply = std::move(reply)] { UnmapViewOfFile(shared); });
 }
 
 bool Process::Wait(DWORD timeout)
 {
    const HANDLE events[] = {process.Get(), reply.Get()};
    return WaitForMultipleObjects(2, events, FALSE, timeout) == WAIT_OBJECT_0 + 1;
+}
+
+std::string DescribeExitCode(DWORD code)
+{
+   std::string_view reason;
+   switch (code)
+   {
+   case STILL_ACTIVE: return "it's still running";
+   case ERROR_TIMEOUT: reason = ", it took too long"; break;
+   case EXIT_DEVICE_LOST: reason = ", its device was lost"; break;
+   case EXIT_BAD_DRAW: reason = ", it couldn't do the draw"; break;
+   }
+   return std::format("process status {:#x}{}", code, reason);
 }
 } // namespace Luma::Effects::SR::Bridge
 #endif

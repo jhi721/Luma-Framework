@@ -77,30 +77,30 @@ bool HasLatencyMode(const DeviceDispatch& dispatch, const VkSwapchainCreateInfoK
 bool AddMirror(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain, const VkSwapchainCreateInfoKHR& game, const Request& request, HWND window,
    std::span<const VkImage> real_images);
 // Whether the GPU is done with composition's work for it, after at most that long
-bool WaitForMirror(VkSwapchainKHR swapchain, uint64_t timeout_ns);
-void RemoveMirror(VkSwapchainKHR swapchain);
+bool WaitForMirror(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout_ns);
+void RemoveMirror(VkDevice device, VkSwapchainKHR swapchain);
 // The real swapchain goes before the game destroys its handle: only the game's images stay, for as long as they're held
-std::shared_ptr<const void> RetireMirror(VkSwapchainKHR swapchain);
+std::shared_ptr<const void> RetireMirror(VkDevice device, VkSwapchainKHR swapchain);
 // While the device lives
 void RemoveMirrors(VkDevice device);
 // False when the game presents every swapchain by itself
 bool HasMirrors();
 // Any thread. Luma presents to it in the game's place.
-bool HasMirror(VkSwapchainKHR swapchain);
+bool HasMirror(VkDevice device, VkSwapchainKHR swapchain);
 // What the game draws to, empty when it's the swapchain's own images
-std::vector<VkImage> GetGameImages(VkSwapchainKHR swapchain);
+std::vector<VkImage> GetGameImages(VkDevice device, VkSwapchainKHR swapchain);
 // How they were created: the game's request with Luma's usages, and the upgraded format (Options::upgrade_buffer)
 VkSwapchainCreateInfoKHR GetGameImagesInfo(const DeviceDispatch& dispatch, const VkSwapchainCreateInfoKHR& game);
 
 // Presenting thread. The shaders' display settings follow the swapchain; false when it isn't a mirror's.
-bool ApplyOutputMode(VkSwapchainKHR swapchain);
+bool ApplyOutputMode(VkDevice device, VkSwapchainKHR swapchain);
 // Presenting thread: what the present waits for in place of `wait_semaphores`, null when they stay
 VkSemaphore Compose(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain, VkQueue queue, uint32_t image_index, std::span<const VkSemaphore> wait_semaphores);
 // In place of Compose when it has no queue to draw on: the swapchain's image can be presented. Returns as Compose does.
 VkSemaphore PrepareUncomposed(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain, VkQueue queue, uint32_t image_index, std::span<const VkSemaphore> wait_semaphores);
 // Presenting thread, last: what the game gets for its present. VK_ERROR_OUT_OF_DATE_KHR, once, for a present that worked to a swapchain another output
 // mode is wanted of: a game makes its next one then.
-VkResult AskForReplacement(const VkPresentInfoKHR& present, VkResult result);
+VkResult AskForReplacement(VkDevice device, const VkPresentInfoKHR& present, VkResult result);
 // Presenting thread, after Compose
 void RecordStatus(const SwapchainInfo& swapchain, bool composed);
 // Any thread. None before the first present and once that swapchain is gone.

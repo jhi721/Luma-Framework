@@ -54,6 +54,7 @@
 #if DEVELOPMENT
 #include "Trace/GpuTimer.hpp"
 #include "Trace/Vulkan/VulkanDebugDraw.hpp"
+#include "Trace/Vulkan/VulkanMemoryStats.hpp"
 #include "Trace/Vulkan/VulkanReadback.hpp"
 #include "Trace/Vulkan/VulkanStats.hpp"
 #endif
@@ -193,6 +194,8 @@ CreatedDevice CreateDeviceWithRequirements(PFN_vkCreateDevice next_create, const
    };
    for (Effects::FG::Vulkan::DevicePlan& plan : Effects::FG::Vulkan::PlanDevice(physical_device, instance_dispatch, create_info))
    {
+      if (!Effects::FG::Vulkan::Prepare(plan, physical_device, *instance_dispatch))
+         continue;
       const Vulkan::DeviceRequirements requirements(create_info, physical_device, instance_dispatch, &plan.additions);
       if (!requirements.GetRefusal().empty())
       {
@@ -462,6 +465,8 @@ VkResult VKAPI_CALL DetourCreateDevice(VkPhysicalDevice physical_device, const V
    Resources::Upgrade::Vulkan::OnCreateDevice(*device);
    Shaders::Variants::Vulkan::OnCreateDevice(*device);
    Shaders::Variants::Vulkan::ShaderObjects::OnCreateDevice(*device);
+   if (const std::shared_ptr<DeviceDispatch> dispatch = Vulkan::FindDevice(*device))
+      dispatch->is_complete.store(true, std::memory_order_release);
    return created.result;
 }
 
@@ -473,6 +478,7 @@ void VKAPI_CALL DetourDestroyDevice(VkDevice device, const VkAllocationCallbacks
    Scope::Guard scope;
    if (followed && dispatch)
    {
+      dispatch->is_complete = false;
       DestroyLateSwapchains(device, VK_NULL_HANDLE, UINT64_MAX); // The game's own work is over, and so is Luma's soon
       Shaders::Variants::Vulkan::ShaderObjects::OnDestroyDevice(device);
       Shaders::Variants::Vulkan::OnDestroyDevice(device);
@@ -482,6 +488,7 @@ void VKAPI_CALL DetourDestroyDevice(VkDevice device, const VkAllocationCallbacks
       Trace::GpuTimer::Release(*dispatch);
       Trace::DebugDraw::Vulkan::Release(device);
       Trace::Readback::Vulkan::OnDestroyDevice(*dispatch);
+      Trace::Stats::Vulkan::ForgetDevice(device);
 #endif
       Tracking::Vulkan::OnDestroyDevice(device);
       Tracking::Vulkan::Splits::OnDestroyDevice(*dispatch);
@@ -529,7 +536,7 @@ void ReleaseSwapchain(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain)
 {
    if (Effects::FG::Vulkan::OwnsSwapchain(dispatch, swapchain))
       Effects::FG::Vulkan::Suspend(dispatch);
-   Handlers::Vulkan::OnDestroySwapchain(swapchain);
+   Handlers::Vulkan::OnDestroySwapchain(dispatch.device, swapchain);
    if (!dispatch.objects)
       return;
    for (const VkImage image : dispatch.upgrades ? dispatch.GetSwapchainImages(swapchain) : std::vector<VkImage>())
@@ -579,7 +586,7 @@ VkResult VKAPI_CALL DetourCreateSwapchainKHR(VkDevice device, const VkSwapchainC
    {
       Scope::Guard scope;
       Effects::FG::Vulkan::Suspend(*dispatch);
-      std::shared_ptr<const void> game_images = Swapchains::RetireMirror(create_info->oldSwapchain);
+      std::shared_ptr<const void> game_images = Swapchains::RetireMirror(device, create_info->oldSwapchain);
       ReleaseSwapchain(*dispatch, create_info->oldSwapchain);
       Effects::FG::Vulkan::Retire(*dispatch, create_info->oldSwapchain, std::move(game_images));
    }
@@ -656,7 +663,7 @@ VkResult VKAPI_CALL DetourCreateSwapchainKHR(VkDevice device, const VkSwapchainC
          Resources::Upgrade::Vulkan::AddSwapchainImage(*dispatch, image, *create_info, used_info.imageFormat, used_info.imageUsage);
       Tracking::Vulkan::AddSwapchainImages(*dispatch->objects, *swapchain, used_info, images);
       if (request.managed)
-         Tracking::Vulkan::AddSwapchainImages(*dispatch->objects, *swapchain, Swapchains::GetGameImagesInfo(*dispatch, *create_info), Swapchains::GetGameImages(*swapchain),
+         Tracking::Vulkan::AddSwapchainImages(*dispatch->objects, *swapchain, Swapchains::GetGameImagesInfo(*dispatch, *create_info), Swapchains::GetGameImages(device, *swapchain),
             create_info->imageFormat);
    }
    const Swapchains::SwapchainInfo info = {
@@ -686,7 +693,7 @@ VkResult VKAPI_CALL DetourGetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR 
    const std::shared_ptr<DeviceDispatch> dispatch = Vulkan::FindDevice(device);
    if (!dispatch || !dispatch->get_swapchain_images)
       return VK_ERROR_DEVICE_LOST;
-   const std::vector<VkImage> game_images = (Scope::IsActive() ? std::vector<VkImage>() : Display::Swapchain::Vulkan::GetGameImages(swapchain));
+   const std::vector<VkImage> game_images = (Scope::IsActive() ? std::vector<VkImage>() : Display::Swapchain::Vulkan::GetGameImages(device, swapchain));
    if (game_images.empty())
       return dispatch->get_swapchain_images(device, swapchain, count, images);
    if (!images)
@@ -710,15 +717,15 @@ void VKAPI_CALL DetourDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapch
    if (swapchain == VK_NULL_HANDLE)
       return;
    // Usually it's over: the game waited for its own. Frame generation has a swapchain of its own, which waits by itself.
-   const std::optional<Display::Swapchain::Vulkan::SwapchainInfo> info = Display::Swapchain::Vulkan::Find(swapchain);
-   if (info && !Effects::FG::Vulkan::OwnsSwapchain(*dispatch, swapchain) && !Handlers::Vulkan::WaitForSwapchain(swapchain, 100'000'000))
+   const std::optional<Display::Swapchain::Vulkan::SwapchainInfo> info = Display::Swapchain::Vulkan::Find(device, swapchain);
+   if (info && !Effects::FG::Vulkan::OwnsSwapchain(*dispatch, swapchain) && !Handlers::Vulkan::WaitForSwapchain(device, swapchain, 100'000'000))
    {
       Log::Info("Vulkan: swapchain {} stays until the GPU is done with it", reinterpret_cast<const void*>(swapchain));
       Vulkan::LateSwapchains::Add({.device = device,
          .swapchain = swapchain,
          .surface = info->surface,
          .allocator = allocator ? std::optional(*allocator) : std::nullopt,
-         .replaced = Display::Swapchain::Vulkan::IsReplaced(swapchain)});
+         .replaced = Display::Swapchain::Vulkan::IsReplaced(device, swapchain)});
       return;
    }
    DestroySwapchain(*dispatch, swapchain, allocator);
@@ -751,7 +758,7 @@ void VKAPI_CALL DetourSetHdrMetadataEXT(VkDevice device, uint32_t count, const V
    const bool spoofs = !Scope::IsActive() && Settings::Get(Display::Keys::SPOOF_SDR_DISPLAY);
    for (uint32_t i = 0; i < count; i++)
    {
-      if (Scope::IsActive() || (!spoofs && !Display::Swapchain::Vulkan::HasMirror(swapchains[i])))
+      if (Scope::IsActive() || (!spoofs && !Display::Swapchain::Vulkan::HasMirror(device, swapchains[i])))
          dispatch->functions.SetHdrMetadataEXT(device, 1, &swapchains[i], &metadata[i]);
    }
 }
@@ -759,7 +766,7 @@ void VKAPI_CALL DetourSetHdrMetadataEXT(VkDevice device, uint32_t count, const V
 // Exclusive fullscreen that a borderless window replaced: the swapchain was made without it
 bool ReplacesExclusive(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain)
 {
-   const std::optional<Display::Swapchain::Vulkan::SwapchainInfo> info = Display::Swapchain::Vulkan::Find(swapchain);
+   const std::optional<Display::Swapchain::Vulkan::SwapchainInfo> info = Display::Swapchain::Vulkan::Find(dispatch.device, swapchain);
    return info ? info->exclusive_replaced : Effects::FG::Vulkan::IsRetired(dispatch, swapchain);
 }
 
@@ -770,7 +777,7 @@ VkResult VKAPI_CALL DetourAcquireFullScreenExclusiveModeEXT(VkDevice device, VkS
       return VK_ERROR_DEVICE_LOST;
    if (Scope::IsActive() || !ReplacesExclusive(*dispatch, swapchain))
       return dispatch->functions.AcquireFullScreenExclusiveModeEXT(device, swapchain);
-   if (const std::optional<Display::Swapchain::Vulkan::SwapchainInfo> info = Display::Swapchain::Vulkan::Find(swapchain))
+   if (const std::optional<Display::Swapchain::Vulkan::SwapchainInfo> info = Display::Swapchain::Vulkan::Find(device, swapchain))
       System::Window::MakeBorderless(info->window);
    return VK_SUCCESS;
 }
@@ -843,7 +850,7 @@ VkResult VKAPI_CALL DetourQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR*
    Handlers::Vulkan::PostPresent(*dispatch, *present_info, result);
    // Last, it can sleep: the game's next frame starts when it returns
    Effects::LowLatency::Vulkan::FinishPresent(*dispatch, *present_info);
-   return Display::Swapchain::Vulkan::AskForReplacement(*present_info, result);
+   return Display::Swapchain::Vulkan::AskForReplacement(dispatch->device, *present_info, result);
 }
 
 // VK_NV_low_latency2's calls of the game or a tool, passed on. Luma's own go straight to the driver.

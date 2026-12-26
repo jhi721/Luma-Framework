@@ -6,6 +6,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include <wrl/client.h>
@@ -41,9 +42,28 @@ namespace Database {
 namespace {
 struct RuntimeSlot
 {
-   ComPtr<ID3D11Resource> tagged; // Cleared at present.
+   ComPtr<ID3D11Resource> tagged; // Cleared at present, unless it's the next frame's
    ComPtr<ID3D11ShaderResourceView> tagged_srv;
    TagPolicy policy;
+   FrameTags<D3D11::EntryResource> frame;
+
+   // With the device resources locked
+   void SetTag(ID3D11Device* device, ID3D11DeviceContext* context, uint32_t entry, D3D11::EntryResource resource)
+   {
+      const auto tag = std::make_shared<RecordedTag<D3D11::EntryResource>>(entry, std::move(resource), GetTaggedFrame(device, Get(entry).name_hash));
+      frame.recorded.reset();
+      ListTags<D3D11::EntryResource>* const list = context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED
+         ? Hooks::Lifetime::GetOrCreateState<ListTags<D3D11::EntryResource>>(context, [] { return new ListTags<D3D11::EntryResource>(); })
+         : nullptr;
+      if (!list)
+      {
+         frame.Submit(*tag);
+         SubmitFrame(device, tag->frame, true);
+         return;
+      }
+      frame.recorded = tag;
+      list->Add(tag);
+   }
 
    uint64_t GetOwnKey(uint64_t name_hash) const { return policy.SelectedOwnKey(name_hash); }
 
@@ -317,14 +337,15 @@ static void TagActiveResource(ID3D11DeviceContext* context, uint64_t name_hash, 
       return;
    if (tag == Tag::Copy)
    {
-      const bool copied = IsRead(Get(*index)) && CopyResourceIntoSlot(context, resource, name_hash, DXGI_FORMAT_UNKNOWN, 0, true);
+      const ComPtr<ID3D11Texture2D> copy = IsRead(Get(*index)) ? CopyResourceIntoSlot(context, resource, name_hash, DXGI_FORMAT_UNKNOWN, 0, true) : nullptr;
       std::scoped_lock lock(device_resources->mutex);
       if (device_resources->released)
          return;
       RuntimeSlot& slot = device_resources->objects[*index].runtime;
       slot.tagged.Reset();
       slot.tagged_srv.Reset();
-      slot.policy.OnCopy(copied);
+      slot.policy.OnCopy(copy != nullptr);
+      slot.SetTag(device.Get(), context, *index, {.resource = copy, .tagged = copy != nullptr});
       return;
    }
    std::scoped_lock lock(device_resources->mutex);
@@ -334,6 +355,8 @@ static void TagActiveResource(ID3D11DeviceContext* context, uint64_t name_hash, 
       slot.tagged = resource;
       slot.tagged_srv = srv;
       slot.policy.OnReference();
+      const std::optional<Allocator::D3D11::Texture> own = Allocator::D3D11::Find(device.Get(), name_hash);
+      slot.SetTag(device.Get(), context, *index, {.resource = resource, .tagged = true, .reference = !own || own->resource != resource});
    }
 }
 
@@ -530,6 +553,49 @@ D3D11::EntryResource FindResource(ID3D11Device* device, uint64_t name_hash)
    return {};
 }
 
+D3D11::EntryResource D3D11::FindSubmitted(ID3D11Device* device, uint64_t name_hash)
+{
+   DeviceResources* device_resources = Hooks::Lifetime::GetState<DeviceResources>(device);
+   const std::optional<uint32_t> index = Find(name_hash);
+   if (!device_resources || !index || *index >= device_resources->count)
+      return {};
+   std::scoped_lock lock(device_resources->mutex);
+   return device_resources->objects[*index].runtime.frame.submitted;
+}
+
+void D3D11::FinishListTags(ID3D11DeviceContext* context, ID3D11CommandList* command_list)
+{
+   if (auto* const tags = Hooks::Lifetime::GetState<ListTags<EntryResource>>(context); tags && !tags->tags.empty())
+      Hooks::Lifetime::SetState<ListTags<EntryResource>>(command_list, std::exchange(tags->tags, {}));
+}
+
+void D3D11::ExecuteListTags(ID3D11DeviceContext* context, ID3D11CommandList* command_list)
+{
+   const auto* const executed = command_list ? Hooks::Lifetime::GetState<ListTags<EntryResource>>(command_list) : nullptr;
+   if (!executed)
+      return;
+   if (context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED)
+   {
+      if (auto* const tags = Hooks::Lifetime::GetOrCreateState<ListTags<EntryResource>>(context, [] { return new ListTags<EntryResource>(); }))
+         for (const auto& tag : executed->tags)
+            tags->Add(tag);
+      return;
+   }
+   ComPtr<ID3D11Device> device;
+   context->GetDevice(&device);
+   DeviceResources* device_resources = Hooks::Lifetime::GetState<DeviceResources>(device.Get());
+   if (!device_resources)
+      return;
+   std::scoped_lock lock(device_resources->mutex);
+   if (device_resources->released)
+      return;
+   for (const auto& tag : executed->tags)
+   {
+      device_resources->objects[tag->entry].runtime.frame.Submit(*tag);
+      SubmitFrame(device.Get(), tag->frame);
+   }
+}
+
 void ClearFrameTags(ID3D11Device* device)
 {
    DeviceResources* device_resources = Hooks::Lifetime::GetState<DeviceResources>(device);
@@ -538,9 +604,13 @@ void ClearFrameTags(ID3D11Device* device)
    std::scoped_lock lock(device_resources->mutex);
    for (uint32_t index = 0; index < device_resources->count; index++)
    {
-      device_resources->objects[index].runtime.tagged.Reset();
-      device_resources->objects[index].runtime.tagged_srv.Reset();
-      device_resources->objects[index].runtime.policy.ClearFrame();
+      RuntimeSlot& slot = device_resources->objects[index].runtime;
+      slot.frame.submitted = {};
+      if (slot.frame.IsNextFrame())
+         continue;
+      slot.tagged.Reset();
+      slot.tagged_srv.Reset();
+      slot.policy.ClearFrame();
    }
    Allocator::D3D11::ReleaseIdle(device, Pool::GetOptions().idle_evict_frames);
 }
@@ -561,8 +631,13 @@ void Invalidate(ID3D11Device* device, Invalidation reason)
    Allocator::D3D11::Invalidate(device, reason);
    for (uint32_t index = 0; index < device_resources->count; index++)
    {
-      if (Get(index).kind == Kind::RuntimeTexture && HasInvalidation(Get(index).invalidation, reason))
-         device_resources->objects[index].runtime = {};
+      if (Get(index).kind != Kind::RuntimeTexture || !HasInvalidation(Get(index).invalidation, reason))
+         continue;
+      RuntimeSlot& slot = device_resources->objects[index].runtime;
+      // A render size is the next frame's: this one's present still reads its own
+      D3D11::EntryResource submitted = reason == Invalidation::RenderResolutionChange ? slot.frame.submitted : D3D11::EntryResource{};
+      slot = {};
+      slot.frame.submitted = std::move(submitted);
    }
 }
 

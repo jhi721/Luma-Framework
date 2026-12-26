@@ -9,6 +9,8 @@ struct FakeFfxState
    bool has_versions = true;
    bool generates = false;
    uint64_t presents = 0; // Of the swapchain it has
+   uint32_t flags = 0; // Of its last configuration
+   uint32_t ui_images = 0; // Registered with it
 };
 
 using PfnTestGetState = FakeFfxState* (*)();

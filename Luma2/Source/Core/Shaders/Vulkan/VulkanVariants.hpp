@@ -22,12 +22,20 @@
 // One linked from pipeline libraries is made from the copies of theirs. What a copy names (modules, layout, render pass, libraries) outlives the
 // game's destruction of it.
 namespace Luma {
+namespace Tracking {
+namespace Vulkan {
+struct SetLayout;
+} // namespace Vulkan
+} // namespace Tracking
+
 namespace Shaders {
 namespace Variants {
 namespace Vulkan {
 using Hooks::Vulkan::DeviceDispatch;
 
 struct DeviceState;
+// By number
+using GameSets = std::vector<std::shared_ptr<const Tracking::Vulkan::SetLayout>>;
 
 struct Texture
 {
@@ -48,6 +56,7 @@ struct Built
    bool reads_luma = false; // One of the shaders reads Luma's set
    Resources::LumaCBuffers::Vulkan::Model model = Resources::LumaCBuffers::Vulkan::Model::Sets;
    VkPipelineLayout luma_layout = VK_NULL_HANDLE; // The game's with that set, none with descriptor heaps
+   std::shared_ptr<const GameSets> game_sets; // The game's in it, null when nothing follows them
    std::vector<Texture> textures; // Luma's, that the shaders request by their names (Resources::Database::Vulkan::BindForCall)
    bool reads_samplers = false; // Luma's static ones
    const Resources::Upgrade::Vulkan::TargetFormats* formats = nullptr; // What it draws to, null for the game's formats
@@ -126,7 +135,7 @@ Rebound OnBindPipeline(const DeviceDispatch& dispatch, VkCommandBuffer command_b
 // After the game bound sets, which may have unbound Luma's. They may be for its next pipeline, with a layout that isn't compatible: Luma's set would
 // unbind them, so it waits for the next call.
 void OnBindSets(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer);
-// Ahead of each of the game's draws or dispatches, whose sets are all bound: Luma's, unless it still is
+// Ahead of each of the game's draws or dispatches, whose sets are all bound: Luma's, unless it still is, and the game's as its pipeline needs them
 void BindLuma(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, bool compute);
 void Bind(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const LumaBinding& binding);
 // After the game wrote its push data, which may be where Luma's cbuffers are: they are put back
@@ -151,6 +160,7 @@ struct LumaLayout
    VkDevice device = VK_NULL_HANDLE;
    PFN_vkDestroyPipelineLayout destroy = nullptr;
    VkPipelineLayout handle = VK_NULL_HANDLE;
+   std::shared_ptr<const GameSets> game_sets; // As Built's
 
    ~LumaLayout();
 };

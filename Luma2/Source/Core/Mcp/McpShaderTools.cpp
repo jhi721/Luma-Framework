@@ -15,6 +15,7 @@
 #include "Shaders/ShaderCompiler.hpp"
 #include "Shaders/ShaderDatabase.hpp"
 #include "Shaders/ShaderDecompiler.hpp"
+#include "Shaders/ShaderDxvkBindings.hpp"
 #include "Shaders/ShaderVariants.hpp"
 #include "Shaders/Vulkan/VulkanPurple.hpp"
 #include "Shaders/ShaderStore.hpp"
@@ -104,6 +105,8 @@ struct ShaderState
    std::optional<std::string> name;
    std::optional<std::string> stage; // Unset if the game never created it
    std::optional<std::string> dxvk_key; // Unset if DXVK didn't translate it
+   std::optional<std::string> dxvk_constants; // D3D9's float constants that a replacement and the module can read
+   std::optional<std::string> dxvk_constants_error; // Why it has some that they can't
    uint32_t pipelines = 0;
    std::string replaced;
    // Its variants that compiled, highest priority first, and the trace's choice ("auto" when none: the highest-priority one runs)
@@ -304,6 +307,13 @@ std::string ShaderState(const Request& request)
          reply.stage = std::string(GetStageName(shader->stage));
          if (!shader->dxvk_key.empty())
             reply.dxvk_key = shader->dxvk_key;
+         if (const Shaders::DxvkBindings::Shader* dxvk = Shaders::DxvkBindings::Find(*hash))
+         {
+            if (std::string constants = Shaders::DxvkBindings::DescribeConstants(dxvk->layout); !constants.empty())
+               reply.dxvk_constants = std::move(constants);
+            if (!dxvk->layout.constants_error.empty())
+               reply.dxvk_constants_error = dxvk->layout.constants_error;
+         }
          reply.pipelines = shader->objects;
          reply.forced = Shaders::Variants::GetName(shader->forced_variant.load());
       }

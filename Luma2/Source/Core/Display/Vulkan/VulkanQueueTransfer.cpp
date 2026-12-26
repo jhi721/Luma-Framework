@@ -3,9 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <map>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 
 #include "Display/Vulkan/VulkanMirror.hpp"
 #include "Hooks/HookScope.hpp"
@@ -83,12 +83,12 @@ struct Objects
 
 std::mutex objects_mutex;
 // Never destroyed: a game can exit with its device alive
-auto& objects = *new std::unordered_map<VkSwapchainKHR, std::shared_ptr<Objects>>;
+auto& objects = *new std::map<SwapchainKey, std::shared_ptr<Objects>>;
 
 std::shared_ptr<Objects> GetObjects(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain)
 {
    std::scoped_lock lock(objects_mutex);
-   std::shared_ptr<Objects>& found = objects[swapchain];
+   std::shared_ptr<Objects>& found = objects[{dispatch.device, swapchain}];
    if (!found)
    {
       found = std::make_shared<Objects>();
@@ -163,7 +163,7 @@ void QueueTransfer::Add(const SwapchainInfo& swapchain, uint32_t image_index)
    if (draw_queue == present_queue)
       return;
    const std::vector<VkImage> own = dispatch.GetSwapchainImages(swapchain.swapchain);
-   const std::vector<VkImage> game = GetGameImages(swapchain.swapchain);
+   const std::vector<VkImage> game = GetGameImages(dispatch.device, swapchain.swapchain);
    if (image_index >= own.size())
       return;
    if (images.empty())
@@ -252,30 +252,30 @@ VkSemaphore QueueTransfer::End(std::span<const VkSemaphore> wait_semaphores)
    return semaphore;
 }
 
-bool WaitForTransfer(VkSwapchainKHR swapchain, uint64_t timeout_ns)
+bool WaitForTransfer(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout_ns)
 {
    std::shared_ptr<Objects> found;
    {
       std::scoped_lock lock(objects_mutex);
-      if (const auto entry = objects.find(swapchain); entry != objects.end())
+      if (const auto entry = objects.find({device, swapchain}); entry != objects.end())
          found = entry->second;
    }
    return !found || found->WaitForWork(timeout_ns);
 }
 
-void RemoveTransfer(VkSwapchainKHR swapchain)
+void RemoveTransfer(VkDevice device, VkSwapchainKHR swapchain)
 {
    // Destroyed after the lock
    const auto removed = [&] {
       std::scoped_lock lock(objects_mutex);
-      return objects.extract(swapchain);
+      return objects.extract({device, swapchain});
    }();
 }
 
 void RemoveTransfers(VkDevice device)
 {
    std::scoped_lock lock(objects_mutex);
-   std::erase_if(objects, [device](const auto& entry) { return entry.second->device == device; });
+   std::erase_if(objects, [device](const auto& entry) { return entry.first.first == device; });
 }
 } // namespace Vulkan
 } // namespace Swapchain

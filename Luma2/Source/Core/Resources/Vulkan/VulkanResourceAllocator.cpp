@@ -11,6 +11,22 @@ namespace Luma {
 namespace Resources {
 namespace Allocator {
 namespace Vulkan {
+namespace {
+// In the device's own memory if there is such a type
+VkResult AllocateMemory(const Owner& owner, const VkMemoryRequirements& requirements, VkDeviceMemory& memory, bool has_address = false)
+{
+   const std::optional<uint32_t> type = owner.FindMemoryType(requirements.memoryTypeBits, {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0});
+   if (!type)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   constexpr VkMemoryAllocateFlagsInfo FLAGS = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+   const VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = has_address ? &FLAGS : nullptr,
+      .allocationSize = requirements.size,
+      .memoryTypeIndex = *type};
+   return owner.functions.AllocateMemory(owner.device, &info, nullptr, &memory);
+}
+} // namespace
+
 bool Fits(const ImageDesc& existing, const ImageDesc& requested)
 {
    return existing.type == requested.type && existing.format == requested.format && existing.extent.width == requested.extent.width &&
@@ -78,11 +94,8 @@ std::expected<AllocatedImage, AllocationError> Allocate(const std::shared_ptr<Ow
       return std::unexpected(AllocationError{"vkCreateImage", result});
    VkMemoryRequirements requirements = {};
    functions.GetImageMemoryRequirements(owner->device, handle, &requirements);
-   const VkMemoryAllocateInfo memory_info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-      .allocationSize = requirements.size,
-      .memoryTypeIndex = owner->FindMemoryType(requirements.memoryTypeBits, {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0}).value_or(0)};
    VkDeviceMemory memory = VK_NULL_HANDLE;
-   VkResult result = functions.AllocateMemory(owner->device, &memory_info, nullptr, &memory);
+   VkResult result = AllocateMemory(*owner, requirements, memory);
    if (result == VK_SUCCESS)
       result = functions.BindImageMemory(owner->device, handle, memory, 0);
    Owned owned(owner, [handle, memory](const Owner& owner) {
@@ -187,11 +200,9 @@ std::expected<DeviceBuffer, VkResult> CreateDeviceBuffer(const std::shared_ptr<O
       return std::unexpected(result);
    VkMemoryRequirements requirements = {};
    functions.GetBufferMemoryRequirements(owner->device, buffer, &requirements);
-   const VkMemoryAllocateInfo memory_info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-      .allocationSize = requirements.size,
-      .memoryTypeIndex = owner->FindMemoryType(requirements.memoryTypeBits, {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0}).value_or(0)};
+   const bool has_address = usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
    VkDeviceMemory memory = VK_NULL_HANDLE;
-   result = functions.AllocateMemory(owner->device, &memory_info, nullptr, &memory);
+   result = AllocateMemory(*owner, requirements, memory, has_address);
    if (result == VK_SUCCESS)
       result = functions.BindBufferMemory(owner->device, buffer, memory, 0);
    Owned owned(owner, [buffer, memory](const Owner& owner) {
@@ -200,7 +211,8 @@ std::expected<DeviceBuffer, VkResult> CreateDeviceBuffer(const std::shared_ptr<O
    });
    if (result != VK_SUCCESS)
       return std::unexpected(result);
-   return DeviceBuffer{buffer, size, std::move(owned)};
+   const VkBufferDeviceAddressInfo address = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buffer};
+   return DeviceBuffer{buffer, size, std::move(owned), has_address ? functions.GetBufferDeviceAddress(owner->device, &address) : 0};
 }
 } // namespace Vulkan
 } // namespace Allocator

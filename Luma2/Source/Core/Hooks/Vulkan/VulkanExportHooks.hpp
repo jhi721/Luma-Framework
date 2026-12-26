@@ -24,6 +24,18 @@ bool IsProviderCall(const void* caller);
 template <auto Detour, typename Function = decltype(Detour)>
 struct ExportDetour;
 
+// Whether the detour asks who calls it (GetExportCaller)
+template <auto Detour>
+inline constexpr bool NEEDS_CALLER = false;
+// While such a detour runs for an export
+inline thread_local const void* export_caller = nullptr;
+
+// The caller of a detour with NEEDS_CALLER, whose return address is Luma's when the call came through the export
+inline const void* GetExportCaller(const void* return_address)
+{
+   return export_caller ? export_caller : return_address;
+}
+
 template <auto Detour, typename Return, typename Handle, typename... Arguments>
 struct ExportDetour<Detour, Return(VKAPI_PTR*)(Handle, Arguments...)>
 {
@@ -33,6 +45,16 @@ struct ExportDetour<Detour, Return(VKAPI_PTR*)(Handle, Arguments...)>
    {
       if (IsLayer() || Scope::IsActive() || IsProviderCall(_ReturnAddress()) || !FindDeviceCached(handle))
          return original(handle, arguments...);
+      if constexpr (NEEDS_CALLER<Detour>)
+      {
+         struct Reset
+         {
+            ~Reset() { export_caller = nullptr; }
+         } reset;
+
+         export_caller = _ReturnAddress();
+         return Detour(handle, arguments...);
+      }
       return Detour(handle, arguments...);
    }
 };

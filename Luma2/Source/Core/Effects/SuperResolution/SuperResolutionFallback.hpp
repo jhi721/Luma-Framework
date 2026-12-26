@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <expected>
 #include <format>
 #include <optional>
 #include <string>
@@ -15,8 +16,8 @@
 #include "Log/Log.hpp"
 
 // What becomes of a provider that can't run what the game draws: the next one in the order runs instead (ResolveActiveProvider), and the saved
-// choice stays. It isn't asked for the same again every frame, nor given up until the restart. Only Vulkan uses it: on D3D a provider that
-// fails is asked again at each draw, until it's marked unsupported.
+// choice stays. It isn't asked for the same again every frame, nor given up until the restart. All graphics APIs share this, and only say why
+// a draw failed. A device that is lost is no refusal, the game makes another one.
 namespace Luma::Effects::SR {
 // Why a draw couldn't run
 struct Refusal
@@ -26,6 +27,12 @@ struct Refusal
    // Otherwise the provider can't take the draw's settings or images, or isn't fit for them.
    bool can_heal = false;
 };
+
+// For the reasons
+inline std::string FormatSizes(const SettingsData& settings)
+{
+   return std::format("{}x{} to {}x{}", settings.render_width, settings.render_height, settings.output_width, settings.output_height);
+}
 
 // Of one provider on one device, or of the draw itself whoever runs it. `Request`: what a draw can be refused for.
 template <typename Request>
@@ -200,6 +207,28 @@ public:
             return is_in_helper(type) ? type : Type::None;
       }
       return Type::None;
+   }
+
+   // What the helper process said of that one: whether it can draw this now, or why it can't
+   template <typename IsInHelper>
+   void OnPrepared(Record& record, Type type, const Request& request, const std::expected<bool, Refusal>& ready, Time now, IsInHelper&& is_in_helper)
+   {
+      // The helper has one at a time, and its textures are for one draw's sizes
+      for (size_t i = 0; i < TYPE_COUNT; i++)
+         record.capabilities[i].prepared = !is_in_helper(Type(i));
+      Capabilities& capabilities = record.capabilities[size_t(type)];
+      capabilities.prepared = ready.value_or(false);
+      if (!ready)
+      {
+         Refuse(record, type, request, ready.error(), now);
+         capabilities.refusal = ready.error().reason;
+      }
+      else if (*ready && !capabilities.refusal.empty())
+      {
+         // It refused other draws. The helper has drawn this one with it, into its own textures.
+         Accept(type, request);
+         capabilities.refusal.clear();
+      }
    }
 
    void Accept(Type type, const Request& request) { providers[size_t(type)].Accept(request); }

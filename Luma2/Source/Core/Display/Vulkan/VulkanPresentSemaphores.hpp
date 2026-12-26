@@ -20,7 +20,7 @@ enum class PresentWork : uint32_t
 VkSemaphore GetPresentSemaphore(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainKHR swapchain, PresentWork work, uint32_t image_index);
 
 // After the work's end, while the device lives
-void DestroyPresentSemaphores(VkSwapchainKHR swapchain);
+void DestroyPresentSemaphores(VkDevice device, VkSwapchainKHR swapchain);
 void DestroyPresentSemaphores(VkDevice device);
 } // namespace Vulkan
 } // namespace Swapchain

@@ -10,6 +10,7 @@
 
 #include "Display/D3D11/D3D12Interop.hpp"
 #include "Compatibility/DXGI/DXGIFidelityFXSpoofing.hpp"
+#include "Effects/SuperResolution/D3D11/D3D11InteropRefusal.hpp"
 #include "Effects/SuperResolution/FfxCommon.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Resources/D3D11/D3D11ResourceAllocator.hpp"
@@ -61,12 +62,6 @@ void FfxMessageCallback(uint32_t type, const wchar_t* message)
       Log::Error("SR FSR4: {}", text);
    else
       Log::Warning("SR FSR4: {}", text);
-}
-
-void LogError(State& state, const std::string& message)
-{
-   if (state.logged_errors++ < 10)
-      Log::Error("SR FSR4: {}", message);
 }
 
 void DestroyContext(State& state)
@@ -205,7 +200,10 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D11Device
    if (state.context && state.settings == settings)
       return true;
    if (!D3D12Interop::WaitForIdle(*state.interop))
+   {
+      state.refusal = GetInteropRefusal(*state.interop);
       return false;
+   }
    DestroyContext(state);
 
    ffxCreateContextDescUpscale desc = {};
@@ -238,7 +236,7 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D11Device
    }();
    if (ret != FFX_API_RETURN_OK)
    {
-      LogError(state, std::format("ffxCreateContext failed ({}x{} -> {}x{}), err = {}", settings.render_width, settings.render_height, settings.output_width, settings.output_height, ret));
+      state.refusal = {std::format("it made no context ({}), {}", ret, FormatSizes(settings)), FfxCommon::CanHeal(ret)};
       state.context = nullptr;
       return false;
    }
@@ -292,12 +290,18 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContex
          ? D3D12Interop::UpdateSharedTextureFrom(*state.interop, state.interop->textures[i], sources[i], false, true)
          : D3D12Interop::CopyInput(*state.interop, slot, context, sources[i]);
       if (!ready)
+      {
+         state.refusal = GetInteropRefusal(*state.interop);
          return false;
+      }
    }
 
    ID3D12GraphicsCommandList* const list_12 = D3D12Interop::BeginCommandList(*state.interop, context);
    if (!list_12)
+   {
+      state.refusal = GetInteropRefusal(*state.interop);
       return false;
+   }
 
    ffxDispatchDescUpscale dispatch = {};
    FfxCommon::SetDispatchValues(dispatch, state.settings, params);
@@ -325,7 +329,7 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContex
    auto dispatch_fn = reinterpret_cast<PfnFfxDispatch>(state.fn_dispatch);
    const ffxReturnCode_t ret = dispatch_fn(&state.context, &dispatch.header);
    if (ret != FFX_API_RETURN_OK)
-      LogError(state, std::format("ffxDispatch failed, err = {}", ret));
+      state.refusal = {std::format("its execution failed ({})", ret), FfxCommon::CanHeal(ret)};
 
    for (UINT i = 0; i < barrier_count; i++)
       std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
@@ -333,8 +337,7 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D11DeviceContex
 
    if (!D3D12Interop::ExecuteCommandList(*state.interop, context))
    {
-      if (state.interop->poisoned)
-         state.capabilities.supported = false;
+      state.refusal = GetInteropRefusal(*state.interop);
       return false;
    }
    state.last_use = state.interop->fence_value;

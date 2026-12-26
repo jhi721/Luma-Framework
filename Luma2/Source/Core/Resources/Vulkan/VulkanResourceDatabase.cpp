@@ -49,6 +49,7 @@ struct RecordedTag
    uint32_t entry = 0;
    Image image; // Null when the copy couldn't be made
    std::shared_ptr<const Vk::Image> game; // The game's image it names without its object, to know that it still exists
+   std::optional<FrameInfo> frame; // GetTaggedFrame's
    bool submitted = false; // With DeviceState::mutex
 };
 
@@ -85,6 +86,8 @@ struct Upload
    OwnImage image;
    std::vector<std::byte> data; // Empty: zero
    bool cleared = false; // Zero on the GPU until its data gets there
+   VkQueue reader = VK_NULL_HANDLE; // The queue that cleared it
+   bool shared = false; // Another queue uses it too, and nothing orders that before the data, which goes to another image (ReplaceShared)
    uint32_t failures = 0;
    uint64_t retry_frame = 0; // Shaders::GetFrame()
 };
@@ -526,11 +529,17 @@ VkResult Submit(const DeviceDispatch& dispatch, Batch& batch, uint32_t family)
    return result;
 }
 
-// What `batch` couldn't upload, for a later one: right away the next frame, then more and more seldom
+// Right away the next frame, then more and more seldom
+uint64_t GetRetryFrame(uint64_t frame, uint32_t failures)
+{
+   constexpr uint32_t MAX_DOUBLINGS = 8;
+   return frame + (uint64_t(1) << std::min(failures, MAX_DOUBLINGS));
+}
+
+// What `batch` couldn't upload, for a later one
 std::vector<Upload> TakeFailed(Batch& batch, VkResult result, uint64_t frame)
 {
    constexpr VkImageUsageFlags WRITTEN = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-   constexpr uint32_t MAX_DOUBLINGS = 8;
    std::vector<Upload> failed;
    uint32_t first_failures = 0;
    for (size_t i = 0; i < batch.uploads.size(); i++)
@@ -547,6 +556,7 @@ std::vector<Upload> TakeFailed(Batch& batch, VkResult result, uint64_t frame)
       if (result == VK_SUCCESS)
       {
          upload.cleared = true;
+         upload.reader = batch.queue;
          if (desc.usage & WRITTEN)
          {
             Log::Error("Vulkan: there's no memory to upload the {} bytes of Luma's texture \"{}\": it starts at zero", size, desc.name);
@@ -561,8 +571,9 @@ std::vector<Upload> TakeFailed(Batch& batch, VkResult result, uint64_t frame)
       failed.push_back({.image = upload.image,
          .data = std::move(upload.data),
          .cleared = upload.cleared,
+         .reader = upload.reader,
          .failures = upload.failures + 1,
-         .retry_frame = frame + (uint64_t(1) << std::min(upload.failures, MAX_DOUBLINGS))});
+         .retry_frame = GetRetryFrame(frame, upload.failures)});
    }
    if (first_failures > 0)
       Log::Warning("Vulkan: the contents of {} textures of Luma's couldn't be uploaded ({}), trying again later", first_failures, int32_t(result));
@@ -581,6 +592,40 @@ bool HasUploads(const DeviceDispatch& dispatch)
    return dispatch.textures && dispatch.textures->has_uploads.load(std::memory_order_acquire);
 }
 
+// Gives another image to the entries whose zeroed one several queues use. What already has that one keeps it, at zero.
+void ReplaceShared(DeviceState& state, uint64_t frame)
+{
+   const auto is_due = [&](const Upload& upload) { return upload.shared && upload.retry_frame <= frame; };
+   {
+      std::scoped_lock lock(state.uploads_mutex);
+      if (std::ranges::none_of(state.uploads, is_due))
+         return;
+   }
+   std::scoped_lock lock(state.mutex, state.uploads_mutex);
+   std::erase_if(state.uploads, [&](Upload& upload) {
+      if (!is_due(upload))
+         return false;
+      const auto slot = std::ranges::find(state.slots, upload.image, &Slot::own);
+      if (slot == state.slots.end())
+      {
+         if (upload.image.use_count() > 1)
+            Log::Error("Vulkan: Luma's texture \"{}\" stays at zero: several queues use it, and it's no entry's", upload.image->GetDesc().name);
+         return true;
+      }
+      OwnImage image = Allocator::Vulkan::Create(state.owner, upload.image->GetDesc());
+      if (!image)
+      {
+         upload.retry_frame = GetRetryFrame(frame, upload.failures++);
+         return false;
+      }
+      slot->own = image;
+      upload.image = std::move(image);
+      upload.cleared = upload.shared = false;
+      state.generation.fetch_add(1, std::memory_order_release);
+      return false;
+   });
+}
+
 // What the next submission to `queue` uses of Luma's exists before it
 void PutContents(const DeviceDispatch& dispatch, VkQueue queue, std::span<const void* const> used)
 {
@@ -590,7 +635,7 @@ void PutContents(const DeviceDispatch& dispatch, VkQueue queue, std::span<const 
    const uint64_t frame = Shaders::GetFrame();
    const auto is_used = [&](const Upload& upload) { return std::ranges::contains(used, static_cast<const void*>(upload.image.get())); };
    const auto stays = [&](const Upload& upload) {
-      if (upload.retry_frame > frame)
+      if (upload.retry_frame > frame || upload.shared)
          return true;
       if (flags & VK_QUEUE_GRAPHICS_BIT)
          return false;
@@ -598,6 +643,7 @@ void PutContents(const DeviceDispatch& dispatch, VkQueue queue, std::span<const 
       return !(flags & VK_QUEUE_COMPUTE_BIT) || !(upload.image->GetRange().aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) || !is_used(upload);
    };
    Hooks::Scope::Guard scope;
+   ReplaceShared(state, frame);
    std::vector<std::shared_ptr<const Batch>> done, waits;
    {
       std::scoped_lock submit_lock(state.submit_mutex);
@@ -623,6 +669,8 @@ void PutContents(const DeviceDispatch& dispatch, VkQueue queue, std::span<const 
       {
          std::scoped_lock lock(state.uploads_mutex);
          std::erase_if(state.uploads, [](const Upload& upload) { return upload.image.use_count() == 1; }); // Nothing can use it any more
+         for (Upload& upload : state.uploads)
+            upload.shared |= upload.cleared && upload.reader != queue && (is_used(upload) || upload.retry_frame <= frame);
          const auto ready = std::ranges::stable_partition(state.uploads, stays);
          batch->uploads.assign(std::make_move_iterator(ready.begin()), std::make_move_iterator(ready.end()));
          state.uploads.erase(ready.begin(), ready.end());
@@ -1038,6 +1086,8 @@ bool BindForCall(const DeviceDispatch& dispatch, Tracking::Vulkan::CommandBuffer
          dispatch.functions.CmdBindPipeline(command_buffer.handle, bind_point, state.pipelines[compute]->handle);
       else
          Shaders::Variants::Vulkan::ShaderObjects::BindGame(dispatch, command_buffer.handle, bind_point);
+      Vk::BindSets(dispatch, command_buffer, bind_point, nullptr);
+      Shaders::Variants::Vulkan::OnBindSets(dispatch, command_buffer.handle);
       return false;
    }
    bound.bound = true;
@@ -1084,6 +1134,7 @@ void SubmitTags(const DeviceDispatch& dispatch, std::span<const VkCommandBuffer>
       for (const std::shared_ptr<RecordedTag>& tag : found->tags)
       {
          tag->submitted = true;
+         SubmitFrame(dispatch.device, tag->frame);
          state.slots[tag->entry].submitted = tag->image;
          state.slots[tag->entry].submitted_game = tag->game;
       }
@@ -1206,36 +1257,71 @@ Image FindDxvkImage(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t 
    return it != found->layout.resources.end() ? FindBoundImage(command_buffer, stage, it->set, it->binding) : Image();
 }
 
-bool ReadDxvkConstants(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t shader, std::span<const uint32_t> registers, std::span<std::array<float, 4>> values)
+// `read` gets the bytes of all the registers at once, so that they are of one frame
+template <typename ReadPlace>
+static bool ReadDxvkRegisters(uint32_t shader, std::span<const uint32_t> registers, std::span<std::array<float, 4>> values, ReadPlace&& read)
 {
    using Constants = Shaders::DxvkBindings::Layout::Constants;
    const Shaders::DxvkBindings::Shader* const found = Shaders::DxvkBindings::Find(shader);
-   if (!found || registers.empty() || registers.size() != values.size())
+   if (registers.empty() || registers.size() != values.size())
       return false;
+   const auto fail = [&](std::string_view reason) {
+      Shaders::DxvkBindings::OnConstantsNotFound(shader, reason);
+      return false;
+   };
+   if (!found)
+      return fail("it isn't one that DXVK translated");
    const Shaders::DxvkBindings::Layout& layout = found->layout;
-   const bool unnamed = layout.unnamed_constants && layout.unnamed_constants->count == registers.size();
+   if (!layout.constants_error.empty())
+      return fail(layout.constants_error);
+   // They have no register numbers, but it's all of D3D9's: the shader indexes them
+   const bool all = layout.unnamed_constants && layout.unnamed_constants->count == 256;
+   const bool unnamed = all || (layout.unnamed_constants && layout.unnamed_constants->count == registers.size());
    std::optional<Shaders::DxvkBindings::Layout::Place> place;
    std::vector<size_t> offsets;
+   offsets.reserve(registers.size());
    for (size_t i = 0; i < registers.size(); i++)
    {
       const auto it = std::ranges::find_if(layout.constants, [&](const Constants& range) { return registers[i] >= range.first && registers[i] - range.first < range.count; });
       const bool named = it != layout.constants.end();
       if (!named && !unnamed)
-         return false;
+      {
+         return fail(layout.unnamed_constants ? std::format("DXVK only says that it reads {} of them, and {} were asked for", layout.unnamed_constants->count, registers.size())
+                                              : std::format("it doesn't read c{}", registers[i]));
+      }
+      if (!named && registers[i] >= 256)
+         return fail(std::format("D3D9 has no c{}", registers[i]));
       const Constants& range = named ? *it : *layout.unnamed_constants;
       if (place && *place != range.place)
-         return false;
+         return fail("they are in more than one buffer: read those of each by themselves");
       place = range.place;
-      offsets.push_back(range.offset + (named ? registers[i] - range.first : i) * sizeof(values[i]));
+      offsets.push_back(range.offset + (named ? registers[i] - range.first : all ? registers[i]
+                                                                                 : i) *
+            sizeof(values[i]));
    }
-   // Once for them all, so that they are of one frame
    const auto [first, last] = std::ranges::minmax(offsets);
    std::vector<std::byte> bytes(last - first + sizeof(values[0]));
-   const bool read = place->in_memory ? CBufferReadback::Vulkan::ReadPushedBytes(command_buffer, stage, place->address_offset, first, bytes)
-                                      : CBufferReadback::Vulkan::ReadBytes(command_buffer, stage, place->set, place->binding, first, bytes);
-   for (size_t i = 0; read && i < values.size(); i++)
+   if (!read(*place, first, std::span(bytes)))
+      return false;
+   for (size_t i = 0; i < values.size(); i++)
       std::memcpy(values[i].data(), bytes.data() + offsets[i] - first, sizeof(values[i]));
-   return read;
+   return true;
+}
+
+bool ReadDxvkConstants(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t shader, std::span<const uint32_t> registers, std::span<std::array<float, 4>> values)
+{
+   return ReadDxvkRegisters(shader, registers, values, [&](const Shaders::DxvkBindings::Layout::Place& place, size_t offset, std::span<std::byte> bytes) {
+      return place.in_memory ? CBufferReadback::Vulkan::ReadPushedBytes(command_buffer, stage, place.address_offset, offset, bytes)
+                             : CBufferReadback::Vulkan::ReadBytes(command_buffer, stage, place.set, place.binding, offset, bytes);
+   });
+}
+
+bool ReadDxvkConstantsNow(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t shader, std::span<const uint32_t> registers, std::span<std::array<float, 4>> values)
+{
+   return ReadDxvkRegisters(shader, registers, values, [&](const Shaders::DxvkBindings::Layout::Place& place, size_t offset, std::span<std::byte> bytes) {
+      return place.in_memory ? CBufferReadback::Vulkan::ReadPushedNow(command_buffer, place.address_offset, offset, bytes)
+                             : CBufferReadback::Vulkan::ReadNow(command_buffer, stage, place.set, place.binding, offset, bytes);
+   });
 }
 
 std::span<const std::byte> GetPushConstants(VkCommandBuffer command_buffer)
@@ -1312,7 +1398,7 @@ void TagResource(VkCommandBuffer command_buffer, uint64_t name_hash, const Vulka
       entry->slot.policy.OnReference();
    }
    const auto recorded_tag = std::make_shared<Vulkan::RecordedTag>(
-      Vulkan::RecordedTag{.entry = *index, .image = tag == Tag::Reference ? image : (copied ? Vulkan::ToImage(entry->slot.copy) : Vulkan::Image()), .game = entry->slot.game});
+      Vulkan::RecordedTag{.entry = *index, .image = tag == Tag::Reference ? image : (copied ? Vulkan::ToImage(entry->slot.copy) : Vulkan::Image()), .game = entry->slot.game, .frame = GetTaggedFrame(recorded.dispatch->device, name_hash)});
    entry->slot.recorded = recorded_tag;
    std::vector<std::shared_ptr<Vulkan::RecordedTag>>& tags = recorded.command_buffer->tags;
    std::erase_if(tags, [&](const std::shared_ptr<Vulkan::RecordedTag>& older) { return older->entry == *index; });
@@ -1500,8 +1586,12 @@ void Invalidate(VkDevice device, Invalidation reason)
       slot.own.reset();
       slot.copy.reset();
       slot.refused.reset();
-      slot.submitted = {};
-      slot.submitted_game.reset();
+      // A render size is the next frame's: this one's present still reads its own
+      if (reason != Invalidation::RenderResolutionChange)
+      {
+         slot.submitted = {};
+         slot.submitted_game.reset();
+      }
       slot.tagged = {};
       slot.game.reset();
    }

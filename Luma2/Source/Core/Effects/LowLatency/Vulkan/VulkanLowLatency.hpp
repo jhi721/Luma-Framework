@@ -25,7 +25,7 @@ bool HasD3DPresents();
 void AddPresentId(const Hooks::Vulkan::DeviceDispatch& dispatch, VkPresentInfoKHR& present, VkPresentIdKHR& ids);
 
 // Before it's destroyed, and while the device lives
-void OnSwapchainDestroyed(VkSwapchainKHR swapchain);
+void OnSwapchainDestroyed(VkDevice device, VkSwapchainKHR swapchain);
 void ReleaseDeviceObjects(VkDevice device);
 
 // The game called one of VK_NV_low_latency2's functions: it has its own Reflex, which Luma leaves alone. Any thread.

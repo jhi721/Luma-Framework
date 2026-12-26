@@ -29,7 +29,7 @@ enum Function : uint32_t
 
 constexpr std::array<uint32_t, 4> GLSL_NAME = {0x4C534C47, 0x6474732E, 0x3035342E, 0}; // "GLSL.std.450"
 
-constexpr uint32_t FRAGMENT = 4, OUTPUT = 3;
+constexpr uint32_t FRAGMENT = 4, INPUT = 1, OUTPUT = 3;
 
 struct Type
 {
@@ -73,9 +73,15 @@ std::optional<std::vector<Instruction>> Split(std::span<const uint32_t> words)
    }
    return instructions;
 }
-} // namespace
 
-std::optional<std::vector<uint32_t>> ClampSpirvOutput0(std::span<const uint32_t> words, OutputClamp clamp, uint32_t components)
+// Written in place of the color
+struct Replacement
+{
+   ReactiveMask mask = ReactiveMask::Alpha;
+   std::optional<uint32_t> positions; // A motion vector: the location of this frame's, with last frame's after it
+};
+
+std::optional<std::vector<uint32_t>> RewriteOutput0(std::span<const uint32_t> words, OutputClamp clamp, uint32_t components, const std::optional<Replacement>& replacement)
 {
    if (words.size() <= HEADER_WORDS)
       return std::nullopt;
@@ -87,6 +93,7 @@ std::optional<std::vector<uint32_t>> ClampSpirvOutput0(std::span<const uint32_t>
    std::unordered_map<uint32_t, std::unordered_map<uint32_t, uint32_t>> decorations;
    std::vector<EntryPoint> entry_points;
    std::vector<std::pair<uint32_t, uint32_t>> variables; // Outputs, with the pointer's type
+   std::vector<uint32_t> inputs;
    uint32_t library = 0;
    size_t memory_model = 0, first_function = 0;
    for (const Instruction& instruction : *instructions)
@@ -128,6 +135,8 @@ std::optional<std::vector<uint32_t>> ClampSpirvOutput0(std::span<const uint32_t>
       case OP_VARIABLE:
          if (operands.size() >= 3 && operands[2] == OUTPUT)
             variables.push_back({operands[1], operands[0]});
+         else if (operands.size() >= 3 && operands[2] == INPUT)
+            inputs.push_back(operands[1]);
          break;
       default: break;
       }
@@ -157,6 +166,21 @@ std::optional<std::vector<uint32_t>> ClampSpirvOutput0(std::span<const uint32_t>
       added_types.push_back({std::move(operands), id});
       return id;
    };
+   std::array<uint32_t, 2> positions = {};
+   uint32_t scalar3 = 0;
+   if (replacement && replacement->positions)
+   {
+      // The pixel shader reads an input that the game's vertex shader doesn't write
+      if (std::ranges::any_of(inputs, [&](uint32_t input) { return decorations[input].contains(LOCATION) && decorations[input].at(LOCATION) >= *replacement->positions; }))
+         return std::nullopt;
+      scalar3 = add_type(OP_TYPE_VECTOR, {add_type(OP_TYPE_FLOAT, {32}), 3});
+      const uint32_t pointer = add_type(OP_TYPE_POINTER, {INPUT, scalar3});
+      for (uint32_t& position : positions)
+      {
+         position = bound++;
+         Append(declarations, OP_VARIABLE, {pointer, position, INPUT});
+      }
+   }
    std::vector<Output> outputs;
    for (const auto& [variable, pointer_type] : variables)
    {
@@ -209,6 +233,8 @@ std::optional<std::vector<uint32_t>> ClampSpirvOutput0(std::span<const uint32_t>
    // Reads the output back before a return of the entry point: its functions are done with it then
    const auto append_clamp = [&](std::vector<uint32_t>& code, const Output& output) {
       const uint32_t all = (1u << output.count) - 1;
+      if (replacement && all != 0xF)
+         return false; // It lacks the alpha to blend with
       const uint32_t color = (color_mask >> output.component) & all, alpha = (alpha_mask >> output.component) & all;
       if ((color | alpha) == 0)
          return false;
@@ -239,6 +265,71 @@ std::optional<std::vector<uint32_t>> ClampSpirvOutput0(std::span<const uint32_t>
       Append(code, OP_LOAD, {output.type, loaded, pointer});
       const uint32_t written = convert(output.wide, loaded);
       uint32_t result = written;
+      if (replacement && replacement->positions)
+      {
+         const uint32_t scalar = add_type(OP_TYPE_FLOAT, {32});
+         const auto extract = [&](uint32_t value, uint32_t component) {
+            const uint32_t extracted = bound++;
+            Append(code, OP_COMPOSITE_EXTRACT, {scalar, extracted, value, component});
+            return extracted;
+         };
+         const auto combine = [&](uint32_t x, uint32_t y, uint32_t w) {
+            const uint32_t combined = bound++;
+            Append(code, OP_COMPOSITE_CONSTRUCT, {output.wide, combined, x, y, x, w});
+            return combined;
+         };
+         std::array<uint32_t, 2> projected;
+         for (size_t i = 0; i < positions.size(); i++)
+         {
+            const uint32_t position = bound++;
+            Append(code, OP_LOAD, {scalar3, position, positions[i]});
+            const uint32_t w = extract(position, 2);
+            projected[i] = calculate(OP_F_DIV, combine(extract(position, 0), extract(position, 1), w), combine(w, w, w));
+         }
+         const uint32_t motion = calculate(OP_F_SUB, projected[1], projected[0]);
+         // saturate(alpha * 5 - 2)
+         const auto add_number = [&](float value) {
+            const uint32_t number = bound++;
+            Append(declarations, OP_CONSTANT, {scalar, number, std::bit_cast<uint32_t>(value)});
+            return number;
+         };
+         const uint32_t opacity = extract(written, 3), scaled = bound++, moved = bound++, weight = bound++;
+         Append(code, OP_F_MUL, {scalar, scaled, opacity, add_number(5.f)});
+         Append(code, OP_F_ADD, {scalar, moved, scaled, add_number(-2.f)});
+         Append(code, OP_EXT_INST, {scalar, weight, used_library, N_CLAMP, moved, add_number(0.f), add_number(1.f)});
+         Append(code, OP_STORE, {pointer, convert(output.type, combine(extract(motion, 0), extract(motion, 1), weight))});
+         return true;
+      }
+      if (replacement)
+      {
+         const auto repeat = [&](uint32_t component) {
+            const uint32_t repeated = bound++;
+            Append(code, OP_VECTOR_SHUFFLE, {output.wide, repeated, written, written, component, component, component, component});
+            return repeated;
+         };
+         const uint32_t opacity = repeat(3);
+         uint32_t reactivity = opacity;
+         if (replacement->mask != ReactiveMask::Alpha)
+         {
+            // The strongest channel, tonemapped so that HDR stays within 0-1
+            const uint32_t strongest = call(N_MAX, {call(N_MAX, {call(N_MAX, {repeat(0), repeat(1)}), repeat(2)}), output.constants.zero});
+            reactivity = calculate(OP_F_DIV, strongest, calculate(OP_F_ADD, strongest, output.constants.one));
+            if (replacement->mask == ReactiveMask::Additive)
+               reactivity = calculate(OP_F_MUL, reactivity, opacity);
+            else if (replacement->mask == ReactiveMask::Premultiplied)
+               reactivity = call(N_MAX, {reactivity, opacity});
+         }
+         result = call(N_CLAMP, {reactivity, output.constants.zero, output.constants.one});
+         if (replacement->mask != ReactiveMask::Alpha)
+         {
+            const uint32_t second = replacement->mask == ReactiveMask::Premultiplied ? call(N_CLAMP, {opacity, output.constants.zero, output.constants.one}) : output.constants.zero;
+            const uint32_t both = bound++;
+            Append(code, OP_VECTOR_SHUFFLE, {output.wide, both, result, second, 0, 4, 4, 4});
+            result = both;
+         }
+         Append(code, OP_STORE, {pointer, convert(output.type, result)});
+         return true;
+      }
       const auto take = [&](uint32_t mask, uint32_t clamped) {
          if (mask == all)
          {
@@ -270,14 +361,20 @@ std::optional<std::vector<uint32_t>> ClampSpirvOutput0(std::span<const uint32_t>
    };
 
    std::vector<uint32_t> patched(words.begin(), words.begin() + HEADER_WORDS);
-   bool changed = false;
+   // The declarations grow with the code, which comes after them
+   std::vector<uint32_t> functions;
+   bool changed = false, annotated = false;
    const EntryPoint* entry_point = nullptr;
    for (const Instruction& instruction : *instructions)
    {
       if (instruction.begin == memory_model && library == 0)
          Append(patched, OP_EXT_INST_IMPORT, {used_library}, GLSL_NAME);
-      if (instruction.begin == first_function)
-         patched.insert(patched.end(), declarations.begin(), declarations.end());
+      if (!annotated && instruction.op >= OP_TYPE_VOID && instruction.op <= OP_VARIABLE)
+      {
+         annotated = true;
+         for (uint32_t i = 0; positions[0] != 0 && i < positions.size(); i++)
+            Append(patched, OP_DECORATE, {positions[i], LOCATION, *replacement->positions + i});
+      }
       if (instruction.op == OP_FUNCTION && instruction.operands.size() >= 2)
       {
          const auto found = std::ranges::find(entry_points, instruction.operands[1], &EntryPoint::function);
@@ -290,15 +387,40 @@ std::optional<std::vector<uint32_t>> ClampSpirvOutput0(std::span<const uint32_t>
          for (const Output& output : outputs)
          {
             if (std::ranges::contains(entry_point->interface_ids, output.variable))
-               changed |= append_clamp(patched, output);
+               changed |= append_clamp(functions, output);
          }
       }
-      patched.insert(patched.end(), words.begin() + instruction.begin, words.begin() + instruction.GetEnd());
+      std::vector<uint32_t>& target = instruction.begin >= first_function ? functions : patched;
+      if (instruction.op == OP_ENTRY_POINT && positions[0] != 0 && instruction.operands[0] == FRAGMENT)
+         Append(target, OP_ENTRY_POINT, {}, [&] {
+            std::vector<uint32_t> operands(instruction.operands.begin(), instruction.operands.end());
+            operands.insert(operands.end(), positions.begin(), positions.end());
+            return operands; }());
+      else
+         target.insert(target.end(), words.begin() + instruction.begin, words.begin() + instruction.GetEnd());
    }
    if (!changed)
       return std::nullopt;
+   patched.insert(patched.end(), declarations.begin(), declarations.end());
+   patched.insert(patched.end(), functions.begin(), functions.end());
    patched[BOUND_WORD] = bound;
    return patched;
+}
+} // namespace
+
+std::optional<std::vector<uint32_t>> ClampSpirvOutput0(std::span<const uint32_t> words, OutputClamp clamp, uint32_t components)
+{
+   return RewriteOutput0(words, clamp, components, std::nullopt);
+}
+
+std::optional<std::vector<uint32_t>> WriteSpirvReactiveMask(std::span<const uint32_t> words, ReactiveMask mask)
+{
+   return RewriteOutput0(words, OutputClamp::Saturate, 0xF, Replacement{.mask = mask});
+}
+
+std::optional<std::vector<uint32_t>> WriteSpirvBlendedMotionVector(std::span<const uint32_t> words, uint32_t location)
+{
+   return RewriteOutput0(words, OutputClamp::Saturate, 0xF, Replacement{.positions = location});
 }
 } // namespace Patching
 } // namespace Shaders

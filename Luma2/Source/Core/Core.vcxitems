@@ -19,6 +19,10 @@
       <PrecompiledHeaderOutputFile>$(IntDir)Core\Pch.pch</PrecompiledHeaderOutputFile>
       <ForcedIncludeFiles>Pch.hpp;%(ForcedIncludeFiles)</ForcedIncludeFiles>
     </ClCompile>
+    <Link>
+      <!-- Else the linker writes a .iobj of 300 MB at each link, that only /LTCG:incremental reads. Microsoft.Cpp.props sets it, so not in Props -->
+      <LinkTimeCodeGenerationObjectFile />
+    </Link>
     <Link Condition="'$(LumaDllName)' != 'dxgi' and '$(ConfigurationType)' == 'DynamicLibrary'">
       <AdditionalDependencies>dxgi.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>

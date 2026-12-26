@@ -414,11 +414,16 @@ void PresentPlatformWindow(ImGuiViewport* viewport, void*)
       .pSwapchains = &window->swapchain,
       .pImageIndices = &image,
    };
-   const Hooks::Vulkan::QueueCall call(dispatch, state->queue, Hooks::Vulkan::QueueCall::Kind::Present);
-   const VkResult result = dispatch.queue_present(state->queue, &info);
+   const VkResult result = [&] {
+      const Hooks::Vulkan::QueueCall call(dispatch, state->queue, Hooks::Vulkan::QueueCall::Kind::Present);
+      return dispatch.queue_present(state->queue, &info);
+   }();
    Draw& draw = window->draws[(window->draw + window->draws.size() - 1) % window->draws.size()]; // Its own
    dispatch.functions.ResetFences(dispatch.device, 1, &draw.presented);
-   draw.is_presenting = Check("vkQueueSubmit", dispatch.functions.QueueSubmit(state->queue, 0, nullptr, draw.presented));
+   {
+      const Hooks::Vulkan::QueueCall call(dispatch, state->queue); // A present doesn't take turns with a library's threads, a submit has to
+      draw.is_presenting = Check("vkQueueSubmit", dispatch.functions.QueueSubmit(state->queue, 0, nullptr, draw.presented));
+   }
    if (result == VK_ERROR_OUT_OF_DATE_KHR)
       window->outdated = true;
    else if (result < VK_SUCCESS)

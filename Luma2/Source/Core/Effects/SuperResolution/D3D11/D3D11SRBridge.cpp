@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
+#include <format>
+#include <utility>
 #include <wrl/client.h>
 
 #include "Log/Log.hpp"
@@ -111,13 +113,39 @@ struct Surface
    }
 };
 
+std::expected<ComPtr<ID3D11DeviceContext4>, Refusal> GetImmediate(ID3D11DeviceContext* context)
+{
+   if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      return std::unexpected(Refusal{"the game draws on a deferred context"});
+   ComPtr<ID3D11DeviceContext4> immediate;
+   if (HRESULT hr = context->QueryInterface(IID_PPV_ARGS(&immediate)); FAILED(hr))
+      return std::unexpected(Refusal{std::format("the game's context has no fences (0x{:08X})", uint32_t(hr))});
+   return immediate;
+}
+
+std::expected<D3D11_TEXTURE2D_DESC, Refusal> GetInputDesc(size_t binding, ID3D11Resource* input)
+{
+   const std::string_view name = Resources::Database::GetName(BINDINGS[binding].key);
+   ComPtr<ID3D11Texture2D> texture;
+   if (FAILED(input->QueryInterface(IID_PPV_ARGS(&texture))))
+      return std::unexpected(Refusal{std::format("\"{}\" isn't a 2D texture", name)});
+   D3D11_TEXTURE2D_DESC desc = {};
+   texture->GetDesc(&desc);
+   if (desc.ArraySize != 1 || desc.SampleDesc.Count != 1)
+      return std::unexpected(Refusal{std::format("\"{}\" has {} layers and {} samples", name, desc.ArraySize, desc.SampleDesc.Count)});
+   return desc;
+}
+
 struct Connection : Helper
 {
    Handle shared_fence;
    ComPtr<ID3D11Fence> fence;
    Surface surfaces[TEXTURES];
+   // Why the last draw failed. Neither one when something isn't ready yet.
+   std::optional<Refusal> refusal; // The helper has no part in it
+   bool is_lost = false;
 
-   ~Connection() { Stop(); } // Before what it uses goes
+   ~Connection() { Stop(); } // Before its handles go
 
    bool Start(ID3D11Device* device)
    {
@@ -162,26 +190,20 @@ struct Connection : Helper
             }
             continue;
          }
-         ComPtr<ID3D11Texture2D> texture;
-         if (HRESULT hr = source->QueryInterface(IID_PPV_ARGS(&texture)); FAILED(hr))
+         const std::expected<D3D11_TEXTURE2D_DESC, Refusal> found = GetInputDesc(i, source);
+         if (!found)
          {
-            Log::Warning("SR bridge: slot {} QueryInterface(ID3D11Texture2D) failed (hr=0x{:08X})", i, uint32_t(hr));
+            refusal = found.error();
             return false;
          }
-         D3D11_TEXTURE2D_DESC desc;
-         texture->GetDesc(&desc);
-         if (desc.ArraySize != 1 || desc.SampleDesc.Count != 1)
-         {
-            Log::Warning("SR bridge: slot {} incompatible texture (array={}, samples={})", i, desc.ArraySize, desc.SampleDesc.Count);
-            return false;
-         }
+         const D3D11_TEXTURE2D_DESC& desc = *found;
          const bool output = binding.usage == InputUsage::Output;
          if (!surface.shared || surface.width != desc.Width || surface.height != desc.Height || surface.format != desc.Format)
          {
             Surface replacement;
             if (!replacement.Create(device, desc, HasDepth(i), output))
             {
-               Log::Warning("SR bridge: slot {} Surface::Create failed", i);
+               refusal = {std::format("\"{}\" couldn't be shared with the 64 bit helper (see Luma.log)", Resources::Database::GetName(binding.key)), true};
                return false;
             }
             surface = std::move(replacement);
@@ -193,10 +215,7 @@ struct Connection : Helper
          {
             const auto* live_cs = Resources::Database::D3D11::GetShader(device, COPY_DEPTH_CS_HASH);
             if (!live_cs || !live_cs->object)
-            {
-               Log::Warning("SR bridge: CopyDepth_CS is not ready (slot={})", i);
-               return false;
-            }
+               return false; // Still compiling
             depth_copy_cs = static_cast<ID3D11ComputeShader*>(live_cs->object.Get());
          }
          if (!output)
@@ -211,21 +230,19 @@ struct Connection : Helper
 
    bool Submit(ID3D11DeviceContext* context, const DrawInputs<ID3D11Resource>& inputs)
    {
-      ComPtr<ID3D11DeviceContext4> immediate;
-      if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      refusal.reset();
+      const std::expected<ComPtr<ID3D11DeviceContext4>, Refusal> found = GetImmediate(context);
+      if (!found)
       {
-         Log::Warning("SR bridge: non-immediate context ({})", int(context->GetType()));
+         refusal = found.error();
          return false;
       }
-      if (HRESULT hr = context->QueryInterface(IID_PPV_ARGS(&immediate)); FAILED(hr))
-      {
-         Log::Warning("SR bridge: QueryInterface(ID3D11DeviceContext4) failed (hr=0x{:08X})", uint32_t(hr));
-         return false;
-      }
+      ID3D11DeviceContext4* const immediate = found->Get();
       ComPtr<ID3D11Device> device;
       context->GetDevice(&device);
       if (!CopyInputs(device.Get(), context, inputs))
          return false;
+      is_lost = true;
       // Odd values publish the inputs, even values publish the output. The helper only
       // signals reply after queuing and flushing fence (value + 1) on its D3D11 device
       // (exiting without setting reply on failure), so a GPU-side wait afterwards is safe.
@@ -241,7 +258,7 @@ struct Connection : Helper
       {
          DWORD code = 0;
          GetExitCodeProcess(process.Get(), &code);
-         Log::Warning("SR bridge: no reply from helper for provider {} (process status {:#x})", message->provider, code);
+         Log::Warning("SR bridge: no reply from helper for provider {} ({})", message->provider, DescribeExitCode(code));
          return false;
       }
       if (HRESULT hr = immediate->Wait(fence.Get(), value + 1); FAILED(hr))
@@ -253,6 +270,7 @@ struct Connection : Helper
          for (size_t i = 0; i < TEXTURES; ++i)
             if (BINDINGS[i].usage == InputUsage::Output)
                context->CopySubresourceRegion(inputs.output_color, 0, 0, 0, 0, surfaces[i].shared.Get(), 0, nullptr);
+      is_lost = false;
       return true;
    }
 };
@@ -273,6 +291,11 @@ std::shared_ptr<Session> CreateSession(ID3D11Device* device)
 bool Connected(const Session& session)
 {
    return session.IsConnected();
+}
+
+std::string GetStatus(const Session& session)
+{
+   return session.GetStatus();
 }
 
 bool Reconnect(Session& session, ID3D11Device* device)
@@ -301,29 +324,25 @@ bool IsPreparing(const Session& session, Type type)
    return session.connection && session.connection->preparing && session.connection->preparing->type == type;
 }
 
-std::optional<Preparation> GetPreparation(Type type, const SettingsData& settings, const DrawInputs<ID3D11Resource>& inputs)
+std::expected<bool, Refusal> Prepare(Session& session, ID3D11DeviceContext* context, Type type, const SettingsData& settings, const DrawParams& params, const DrawInputs<ID3D11Resource>& inputs)
 {
+   // The helper isn't asked for what no draw could give it
+   if (const auto immediate = GetImmediate(context); !immediate)
+      return std::unexpected(immediate.error());
    Preparation wanted = {.type = type, .settings = settings};
    for (size_t i = 0; i < TEXTURES; i++)
    {
       ID3D11Resource* const input = inputs.*BINDINGS[i].field;
       if (!input)
          continue;
-      ComPtr<ID3D11Texture2D> texture;
-      D3D11_TEXTURE2D_DESC desc = {};
-      if (FAILED(input->QueryInterface(IID_PPV_ARGS(&texture))))
-         return std::nullopt;
-      texture->GetDesc(&desc);
-      wanted.textures[i] = {desc.Width, desc.Height, uint32_t(GetSharedFormat(desc.Format, HasDepth(i)))};
+      const std::expected<D3D11_TEXTURE2D_DESC, Refusal> desc = GetInputDesc(i, input);
+      if (!desc)
+         return std::unexpected(desc.error());
+      wanted.textures[i] = {desc->Width, desc->Height, uint32_t(GetSharedFormat(desc->Format, HasDepth(i)))};
    }
-   return wanted;
-}
-
-std::expected<bool, std::string> Prepare(Session& session, const Preparation& wanted, const DrawParams& params)
-{
    if (!session.IsIdle() || !Connected(session))
       return false;
-   return session.preparations.Ask(*session.connection, wanted, params, GetTickCount64());
+   return session.preparations.Ask(*session.connection, wanted, params, GetTickCount64()).transform_error([](std::string&& reason) { return Refusal{std::move(reason), true}; });
 }
 
 void Deinit(State& state)
@@ -354,7 +373,15 @@ bool Evaluate(State& state, ID3D11DeviceContext* context, const DrawInputs<ID3D1
    SetFrame(message, state.type, state.settings, params);
    if (!connection.Submit(context, inputs))
    {
-      state.session->DropFailed();
+      state.refusal = std::move(connection.refusal);
+      if (connection.is_lost)
+      {
+         state.session->DropFailed();
+         if (state.session->attempts.HasGivenUp())
+         {
+            state.refusal = {std::string(GAVE_UP)};
+         }
+      }
       return false;
    }
    state.phases = int(message.phases);
@@ -364,6 +391,7 @@ bool Evaluate(State& state, ID3D11DeviceContext* context, const DrawInputs<ID3D1
       state.session->attempts.OnFrame();
       return true;
    }
+   state.refusal = {GetFailure(state.settings), true};
    return false;
 }
 

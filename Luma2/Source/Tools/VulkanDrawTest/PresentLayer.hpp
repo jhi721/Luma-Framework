@@ -59,6 +59,7 @@ struct LayerCounts
    uint32_t held_waits = 0; // During Hold
    uint32_t endless_waits = 0; // Those of them without a timeout, which end at once
    uint32_t held_destroys = 0; // What was destroyed during Hold, by Luma or the app
+   uint32_t overlaps = 0; // Submits while another thread had the queue, by SetQueueUser
    uint32_t dead_semaphores = 0; // Presents that wait for a semaphore that nothing signals: they go on without it
 };
 
@@ -127,12 +128,31 @@ using PresentLayerSetFormats = void (*)(SurfaceFormats formats);
 using PresentLayerSetReused = void (*)(VkSwapchainKHR swapchain, const VkImage* images, uint32_t count);
 // How often exclusive fullscreen was asked for. It never gets to the driver.
 using PresentLayerCountExclusive = uint32_t (*)();
+
+// Of the draws and dispatches that FollowLayouts follows, and the sets that were bound for their pipelines
+struct LayoutCounts
+{
+   uint32_t calls = 0;
+   uint32_t sets = 0;
+   uint32_t others = 0; // Those of them that were bound through another layout than the pipeline's
+   uint32_t first_binds = 0; // How often set 0 was bound or pushed
+};
+
+// Follows vkCmdDraw, vkCmdDrawIndexed and vkCmdDispatch until `follow` is false, of command buffers that begin in between. `counts`, which can be null, gets those
+// since the last call.
+using PresentLayerFollowLayouts = void (*)(bool follow, LayoutCounts* counts);
 // From then on every fence wait, or every present, tells that the device is lost, and vkGetDeviceFaultInfoEXT has a report
 using PresentLayerLoseDevice = void (*)(bool at_present);
+// From then on every vkQueueSubmit tells that the device is lost. Only without Track.
+using PresentLayerLoseDeviceAtSubmit = void (*)();
 // Where that report has the fault
 using PresentLayerSetFaultAddress = void (*)(VkDeviceAddress address);
+// The calling thread has the queue, or no longer: Luma's lock is to keep the submits of the others out meanwhile
+using PresentLayerSetQueueUser = void (*)(bool uses);
 // While it holds, the fences of the submits that signal D3D's aren't signaled for a wait with an end
 using PresentLayerHoldShared = void (*)(bool hold);
+// From then on the frames that Luma's watcher of frame generation waits for never get drawn: the waits tell that the device is lost
+using PresentLayerLoseFrames = void (*)();
 // From then on the families without graphics have no compute either, as those of a GPU that presents from its transfer queues
 using PresentLayerHideCompute = void (*)();
 // From then on the compute pipelines made with the module are one with one handle, which goes with the last one's destruction

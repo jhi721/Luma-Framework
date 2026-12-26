@@ -531,26 +531,6 @@ ShaderCode FindCode(State& state, uint32_t hash, bool vertex)
    return code;
 }
 
-const char* GetName(PixelPatch patch)
-{
-   switch (patch)
-   {
-   case PixelPatch::MotionVectors: return "motion vectors";
-   case PixelPatch::MaskAlpha: return "mask (alpha blended)";
-   case PixelPatch::MaskAdditive: return "mask (additive)";
-   case PixelPatch::MaskAdditiveOne: return "mask (ONE / ONE)";
-   case PixelPatch::MaskPremultiplied: return "mask (premultiplied)";
-   case PixelPatch::Blended: return "blended motion vectors";
-   case PixelPatch::BlendedMask: return "blended motion vectors and mask";
-   case PixelPatch::Game0: return "game patch 0";
-   case PixelPatch::Game1: return "game patch 1";
-   case PixelPatch::Game2: return "game patch 2";
-   case PixelPatch::Game3: return "game patch 3";
-   case PixelPatch::Count: break;
-   }
-   return "?";
-}
-
 // Every build logs the unexpected failures (bug reports). The expected refusals are a screen space vertex shader and a pixel shader
 // without a clip offered to the coverage patch. Development also logs every patched shader. A patched shader's note (the coverage's
 // "inward only") is in `error` too.

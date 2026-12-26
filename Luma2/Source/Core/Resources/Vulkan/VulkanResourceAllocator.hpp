@@ -124,6 +124,7 @@ struct DeviceBuffer
    VkBuffer handle = VK_NULL_HANDLE;
    VkDeviceSize size = 0;
    Owned owned; // The buffer and its memory
+   VkDeviceAddress address = 0; // With VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
 };
 
 // The game's passes on any of its queues may use it

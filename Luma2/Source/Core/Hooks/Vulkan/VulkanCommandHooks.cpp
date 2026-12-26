@@ -81,16 +81,18 @@ void HandleCall(const Context& context, VkCommandBuffer command_buffer, const Vk
       Game::DrawEvents::Vulkan::Run(*context.dispatch, command_buffer, call, run);
 #endif
    };
-   if (!scales && (call.compute || !context->motion_vectors))
-      return handle(original);
-   handle([&] {
-      if (!call.compute)
-      {
+   if (call.compute || (!scales && !context->motion_vectors))
+      handle(original);
+   else
+   {
+      handle([&] {
          Scaling::BindRects(*context.dispatch, command_buffer);
          MotionVectors::OnDraw(*context.dispatch, command_buffer, call);
-      }
-      original();
-   });
+         original();
+      });
+   }
+   if (call.compute)
+      Vk::OnDispatchWrites(*context.dispatch, command_buffer);
    if (scales)
       Scaling::AfterCall(*context.dispatch, command_buffer, call.compute);
 }
@@ -110,6 +112,7 @@ void RunGenerated(const Context& context, VkCommandBuffer command_buffer, VkPipe
             OnBindShaders(context, command_buffer, bind_point, Variants::ShaderObjects::Rebind(*context.dispatch, command_buffer, bind_point, original));
       };
       bind(true);
+      Variants::BindLuma(*context.dispatch, command_buffer, bind_point == VK_PIPELINE_BIND_POINT_COMPUTE);
       run();
       bind(false);
       return;
@@ -127,6 +130,8 @@ void RunGenerated(const Context& context, VkCommandBuffer command_buffer, VkPipe
       std::call_once(reported, [] { Log::Warning("Vulkan: device generated commands run the game's shaders, not the replaced ones"); });
       context->functions.CmdBindPipeline(command_buffer, bind_point, *pipeline);
       LUMA_FOLLOW(Vk::OnBindPipeline(*context.dispatch, command_buffer, bind_point, *pipeline, nullptr, {}))
+      if (Vk::CommandBuffer* recorded = context.followed ? Vk::FindCommandBuffer(*context.dispatch, command_buffer) : nullptr)
+         Vk::BindSets(*context.dispatch, *recorded, bind_point, nullptr);
    }
    else
       Variants::BindLuma(*context.dispatch, command_buffer, bind_point == VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -679,18 +684,34 @@ void VKAPI_CALL DetourCmdExecuteCommands(VkCommandBuffer command_buffer, uint32_
 
 // ---- Copies of images ----
 
+// Only the copies of images to buffers write one
+template <typename... Arguments>
+void FollowBufferWrite(const Context&, const Arguments&...)
+{
+}
+
+void FollowBufferWrite(const Context& context, VkCommandBuffer command_buffer, VkImage, VkImageLayout, VkBuffer target, uint32_t, const VkBufferImageCopy*)
+{
+   Vk::OnWriteWholeBuffer(*context.dispatch, command_buffer, target);
+}
+
+void FollowBufferWrite(const Context& context, VkCommandBuffer command_buffer, const VkCopyImageToBufferInfo2* info)
+{
+   Vk::OnWriteWholeBuffer(*context.dispatch, command_buffer, info->dstBuffer);
+}
+
 // One Luma can do in the game's place: `convert` tells. `copy` are the arguments with the images. The last argument is what follows it.
-#define LUMA_COPY_DETOUR(name, parameters, arguments, copy, convert, ...)  \
-   void VKAPI_CALL Detour##name parameters                                 \
-   {                                                                       \
-      LUMA_CONTEXT(command_buffer)                                         \
-      Live::Call live(context.dispatch, context.followed, command_buffer); \
-      live.Copy copy;                                                      \
-      LUMA_EVENT(name, LUMA_UNWRAP arguments)                              \
-      LUMA_FOLLOW(LUMA_TRACE(__VA_ARGS__))                                 \
-      if (context.from_game && Upgrades::convert)                          \
-         return;                                                           \
-      context->functions.name arguments;                                   \
+#define LUMA_COPY_DETOUR(name, parameters, arguments, copy, convert, ...)                     \
+   void VKAPI_CALL Detour##name parameters                                                    \
+   {                                                                                          \
+      LUMA_CONTEXT(command_buffer)                                                            \
+      Live::Call live(context.dispatch, context.followed, command_buffer);                    \
+      live.Copy copy;                                                                         \
+      LUMA_EVENT(name, LUMA_UNWRAP arguments)                                                 \
+      LUMA_FOLLOW(FollowBufferWrite(context, LUMA_UNWRAP arguments); LUMA_TRACE(__VA_ARGS__)) \
+      if (context.from_game && Upgrades::convert)                                             \
+         return;                                                                              \
+      context->functions.name arguments;                                                      \
    }
 
 LUMA_COPY_DETOUR(CmdCopyImage,
@@ -981,7 +1002,7 @@ LUMA_CALL_DETOUR(CmdDrawIndexedIndirectCount,
 LUMA_CALL_DETOUR(CmdDrawMultiEXT,
    (VkCommandBuffer command_buffer, uint32_t draws, const VkMultiDrawInfoEXT* infos, uint32_t instances, uint32_t first_instance, uint32_t stride),
    (command_buffer, draws, infos, instances, first_instance, stride),
-   {.count = draws ? infos->vertexCount : 0, .instances = instances, .first = draws ? infos->firstVertex : 0, .first_instance = first_instance, .draws = draws})
+   {.count = draws ? infos->vertexCount : 0, .instances = instances, .first = draws ? infos->firstVertex : 0, .first_instance = first_instance, .draws = draws, .stride = stride, .multi_draws = infos})
 LUMA_CALL_DETOUR(CmdDrawMultiIndexedEXT,
    (VkCommandBuffer command_buffer, uint32_t draws, const VkMultiDrawIndexedInfoEXT* infos, uint32_t instances, uint32_t first_instance, uint32_t stride,
       const int32_t* vertex_offset),
@@ -992,7 +1013,10 @@ LUMA_CALL_DETOUR(CmdDrawMultiIndexedEXT,
       .first = draws ? infos->firstIndex : 0,
       .base_vertex = vertex_offset ? *vertex_offset : (draws ? infos->vertexOffset : 0),
       .first_instance = first_instance,
-      .draws = draws})
+      .draws = draws,
+      .stride = stride,
+      .multi_draws = infos,
+      .vertex_offset = vertex_offset})
 LUMA_CALL_DETOUR(CmdDrawIndirectByteCountEXT,
    (VkCommandBuffer command_buffer, uint32_t instances, uint32_t first_instance, VkBuffer buffer, VkDeviceSize offset, uint32_t counter_offset, uint32_t stride),
    (command_buffer, instances, first_instance, buffer, offset, counter_offset, stride), {.indirect = true, .instances = instances, .first_instance = first_instance})
@@ -1052,10 +1076,10 @@ LUMA_RAYS_DETOUR(CmdTraceRaysIndirect2KHR, (VkCommandBuffer command_buffer, VkDe
 // ---- Copies of buffers, and clears ----
 
 LUMA_COMMAND_DETOUR(CmdCopyBuffer, (VkCommandBuffer command_buffer, VkBuffer source, VkBuffer target, uint32_t count, const VkBufferCopy* regions),
-   (command_buffer, source, target, count, regions), Vk::OnCopyToBuffer(*context.dispatch, command_buffer, target, std::span(regions, count));
+   (command_buffer, source, target, count, regions), Vk::OnCopyToBuffer(*context.dispatch, command_buffer, source, target, std::span(regions, count));
    LUMA_TRACE(RecordCopy(context, command_buffer, "vkCmdCopyBuffer", CopyKind::BufferRegion, BufferHandle{source}, BufferHandle{target}, regions, count)))
 LUMA_COMMAND_DETOUR(CmdCopyBuffer2, (VkCommandBuffer command_buffer, const VkCopyBufferInfo2* info), (command_buffer, info),
-   Vk::OnCopyToBuffer(*context.dispatch, command_buffer, info->dstBuffer, std::span(info->pRegions, info->regionCount));
+   Vk::OnCopyToBuffer(*context.dispatch, command_buffer, info->srcBuffer, info->dstBuffer, std::span(info->pRegions, info->regionCount));
    LUMA_TRACE(RecordCopy(context, command_buffer, "vkCmdCopyBuffer2", CopyKind::BufferRegion, BufferHandle{info->srcBuffer}, BufferHandle{info->dstBuffer}, info->pRegions, info->regionCount)))
 LUMA_COMMAND_DETOUR(CmdUpdateBuffer, (VkCommandBuffer command_buffer, VkBuffer target, VkDeviceSize offset, VkDeviceSize size, const void* data),
    (command_buffer, target, offset, size, data), Vk::OnWriteBuffer(*context.dispatch, command_buffer, target, offset, size);

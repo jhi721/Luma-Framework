@@ -22,7 +22,7 @@
 namespace {
 // clang-format off
 #define VK_UPLOAD_FUNCTIONS(X) \
-   X(vkSignalSemaphore) X(vkWaitSemaphores) X(vkCmdBeginRendering) X(vkCmdEndRendering)
+   X(vkUnmapMemory) X(vkSignalSemaphore) X(vkWaitSemaphores) X(vkCmdBeginRendering) X(vkCmdEndRendering)
 // clang-format on
 VK_UPLOAD_FUNCTIONS(DECLARE)
 
@@ -97,6 +97,23 @@ void WaitForValue(VkSemaphore timeline, uint64_t value)
    Check(vkWaitSemaphores(device, &info, 10'000'000'000), "vkWaitSemaphores");
 }
 
+// In pages of their own, which Luma takes for an upscaler's. The checks after the calls prevent tail calls: the return addresses have to be in these pages.
+#pragma code_seg(push, ".upscaler")
+
+__declspec(noinline) bool MapAsUpscaler(PFN_vkMapMemory map, VkDeviceMemory memory)
+{
+   void* data = nullptr;
+   return map(device, memory, 0, VK_WHOLE_SIZE, 0, &data) == VK_SUCCESS && data;
+}
+
+__declspec(noinline) bool UnmapAsUpscaler(PFN_vkUnmapMemory unmap, VkDeviceMemory memory)
+{
+   unmap(device, memory);
+   return device != VK_NULL_HANDLE;
+}
+
+#pragma code_seg(pop)
+
 // Whether the submit comes back while the GPU's work waits for the timeline. If it doesn't, the value from here lets it.
 bool ReturnsAtOnce(const std::function<void()>& submit, VkSemaphore timeline, uint64_t value)
 {
@@ -131,12 +148,15 @@ int main(int argc, char** argv)
    const auto get_transients = Get<TransientStats (*)()>(luma, "LumaUploadTransientStats");
    const auto invalidate = Get<void (*)()>(luma, "LumaUploadInvalidate");
    const auto get_video_memory = Get<int64_t (*)()>(luma, "LumaUploadVideoMemory");
+   const auto set_middleware = Get<void (*)(const void*, size_t)>(luma, "LumaUploadMiddleware");
+   const auto get_mappings = Get<void (*)(uint32_t*, uint32_t*)>(luma, "LumaUploadMappings");
    const auto copy_depth = Get<VkImage (*)(VkCommandBuffer)>(luma, "LumaUploadDepth");
 
    CreateInstance("Luma upload test", VK_API_VERSION_1_3, &OnMessage, {"VK_LAYER_LUMA_present", VALIDATION_LAYER});
    const HMODULE layer = GetModuleHandleW(L"PresentLayer.dll");
    const auto refuse_memory = Get<PresentLayerRefuseMemory>(layer, "RefuseMemory");
    const auto count_refusals = Get<PresentLayerCountRefusals>(layer, "CountRefusals");
+   const auto lose_device = Get<PresentLayerLoseDeviceAtSubmit>(layer, "LoseDeviceAtSubmit");
    const auto refuse_pool = Get<PresentLayerRefusePool>(layer, "RefusePool");
    FindGpu(argv[1]);
    const uint32_t family = FindGraphicsFamily(), compute_family = FindComputeFamily();
@@ -251,6 +271,27 @@ int main(int argc, char** argv)
    present(3);
    run(read("test_upload_large", large, other_texels));
    ExpectValue("the large one once there is memory", other_texels, 0.375f);
+
+   // Another queue has the zero one, in work that hasn't run when there is memory: it stays as it is, and the texture is another image
+   refuse_memory(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VkDeviceSize(LARGE) * LARGE * sizeof(float));
+   const auto get_shared = [&] { return get_texture("test_upload_shared", LARGE, 0.4375f); };
+   const VkImage zero = get_shared();
+   run(read("test_upload_shared", zero, other_texels));
+   ExpectValue("one that two queues use, without memory", other_texels, 0.f);
+   memset(texels.data, 0xFF, sizeof(float));
+   SubmitTimeline(compute.handle, timeline, 4, record(compute, read("test_upload_shared", zero, texels)), 5);
+   refuse_memory(0, 0);
+   present(3);
+   const VkImage uploaded = get_shared();
+   run(read("test_upload_shared", uploaded, other_texels));
+   Report(uploaded != zero, "its contents once there is memory", uploaded != zero ? "are in another image" : "are in the one the other queue reads");
+   ExpectValue("the texture then", other_texels, 0.4375f);
+   SignalFromHost(timeline, 4);
+   WaitForValue(timeline, 5);
+   ExpectValue("what the other queue read", texels, 0.f);
+   Submit(compute.handle, record(compute, read("test_upload_shared", uploaded, texels)), VK_NULL_HANDLE, VK_NULL_HANDLE, fence);
+   WaitAndReset(fence);
+   ExpectValue("and reads next", texels, 0.4375f);
 
    // A submission of Luma's that fails, with nothing in it that the app uses yet
    const VkImage later = get_texture("test_upload_later", TARGET_SIZE, 0.625f);
@@ -468,6 +509,38 @@ int main(int argc, char** argv)
    present(IDLE_FRAMES + 1);
    Report(count("test_idle") == 0, "and it's released after them");
 
+   // The game's events of its mappings, not of an upscaler's. By the device's functions, and by the loader's exports.
+   {
+      VkMemoryRequirements requirements = {.size = 256, .memoryTypeBits = UINT32_MAX};
+      const VkDeviceMemory memory = Allocate(requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+      const auto count_told = [&](PFN_vkMapMemory map, PFN_vkUnmapMemory unmap) {
+         uint32_t mapped = 0, unmapped = 0, mapped_then = 0, unmapped_then = 0;
+         get_mappings(&mapped, &unmapped);
+         Report(MapAsUpscaler(map, memory) && UnmapAsUpscaler(unmap, memory), "a mapping");
+         get_mappings(&mapped_then, &unmapped_then);
+         return std::pair(mapped_then - mapped, unmapped_then - unmapped);
+      };
+      const auto export_map = Get<PFN_vkMapMemory>(vulkan, "vkMapMemory");
+      const auto export_unmap = Get<PFN_vkUnmapMemory>(vulkan, "vkUnmapMemory");
+      constexpr std::pair ONE = {1u, 1u}, NONE = {0u, 0u};
+      Report(count_told(vkMapMemory, vkUnmapMemory) == ONE && count_told(export_map, export_unmap) == ONE, "the game's mappings", "are told");
+      constexpr uintptr_t PAGE = 4096;
+      set_middleware(reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(&MapAsUpscaler) & ~(PAGE - 1)), PAGE);
+      Report(count_told(vkMapMemory, vkUnmapMemory) == NONE, "an upscaler's", "aren't");
+      Report(count_told(export_map, export_unmap) == NONE, "an upscaler's through the loader", "aren't");
+      vkFreeMemory(device, memory, nullptr);
+   }
+
+   // At the end, as the device stays lost. Luma logs it once.
+   lose_device();
+   const auto submit_lost = [&] {
+      const VkCommandBuffer commands = record(graphics, nothing);
+      const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands};
+      return vkQueueSubmit(graphics.handle, 1, &submit, VK_NULL_HANDLE);
+   };
+   const VkResult first = submit_lost(), second = submit_lost();
+   Report(first == VK_ERROR_DEVICE_LOST && second == VK_ERROR_DEVICE_LOST, "a submit to a lost device", "is the app's to handle");
+   Check(vkDeviceWaitIdle(device), "vkDeviceWaitIdle");
    DestroyDevice(swapchain.handle);
    EndApp();
 }

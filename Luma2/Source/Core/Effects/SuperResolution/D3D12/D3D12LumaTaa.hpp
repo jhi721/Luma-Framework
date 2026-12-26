@@ -2,11 +2,13 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 
 #include <d3d12.h>
 #include <wrl/client.h>
 
 #include "Effects/SuperResolution/LumaTaa.hpp"
+#include "Effects/SuperResolution/SuperResolutionFallback.hpp"
 
 namespace Luma::Shaders {
 struct CompiledShader;
@@ -33,7 +35,7 @@ struct State
    // Of `shader`, null if the device refused it
    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
    std::shared_ptr<const Shaders::CompiledShader> shader;
-   bool logged_unsupported_settings = false;
+   std::optional<Refusal> refusal; // Why the last draw failed
 };
 
 bool Init(State& state, ID3D12Device* device);

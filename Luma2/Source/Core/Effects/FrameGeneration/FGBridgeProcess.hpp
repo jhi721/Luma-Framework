@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <string>
 
 #include "Effects/FrameGeneration/FGBridgeProtocol.hpp"
@@ -14,6 +15,9 @@ inline constexpr DWORD MAX_HELPER_WAIT_MS = 1000; // For a generated frame
 
 // The helper and the provider's library are next to Luma's dll
 bool HasFiles(Type type);
+
+// One that was asked to end is still there: a window that is resized would start the next ones faster than they go
+bool IsHelperEnding();
 
 enum class HelperStatus
 {
@@ -38,7 +42,7 @@ struct Process
    Process(const Process&) = delete;
    Process& operator=(const Process&) = delete;
 
-   ~Process() { Stop(); }
+   ~Process() { End(); }
 
    bool IsRunning() const { return WaitForSingleObject(process.Get(), 0) == WAIT_TIMEOUT; }
 
@@ -48,9 +52,8 @@ struct Process
    bool Launch();
    // `capabilities` are the helper's once it's ready. `reason`: why it's refused or failed, for the user.
    HelperStatus Poll(Capabilities& capabilities, std::string& reason);
-   // Ends it, the message stays
-   void End();
-   // And without the message. A client's own destructor does it, before the objects go that it shares.
-   void Stop();
+   // Asks the helper to end, without waiting: the message and its handles go once it's gone. `release` gets the message then, on another thread. It also
+   // keeps the handles that the client gave the helper until then.
+   void End(std::move_only_function<void(Message&)> release = nullptr);
 };
 } // namespace Luma::Effects::FG::Bridge

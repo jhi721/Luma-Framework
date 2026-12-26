@@ -468,9 +468,9 @@ struct Events
    // An image made again as the upgrades' settings changed (Resources::Upgrade::Vulkan::Live) is told as the game's next one: on_create_image, on_init_image and its views',
    // then its handles in the commands, which a callback's own commands need too. The one the game has isn't the image any more.
 
-   // After the memory was mapped, with the pointer to `offset`. Many games keep it mapped: on_submit is then where what they wrote is complete.
+   // After the memory was mapped, with the pointer to `offset`. Not for middleware's calls. Many games keep it mapped: on_submit is then where what they wrote is complete.
    void (*on_map)(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, void* data) = nullptr;
-   void (*on_unmap)(VkDevice device, VkDeviceMemory memory) = nullptr; // Before
+   void (*on_unmap)(VkDevice device, VkDeviceMemory memory) = nullptr; // Before, as on_map
    void (*on_free_memory)(VkDevice device, VkDeviceMemory memory) = nullptr; // Before. It can still be mapped: there's no on_unmap then.
    // Before the submit, once per vkQueueSubmit
    void (*on_submit)(VkQueue queue, std::span<const VkCommandBuffer> command_buffers) = nullptr;

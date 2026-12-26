@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <utility>
 
 #include "Log/Log.hpp"
 #include "System/Modules.hpp"
@@ -14,6 +15,8 @@
 
 namespace Luma::Effects::FG::Bridge {
 namespace {
+constexpr std::string_view CALLER = "FG bridge";
+
 bool HasFile(const std::filesystem::path& path)
 {
    std::error_code error;
@@ -29,6 +32,11 @@ bool HasFiles(Type type)
       return HasFile(System::Paths::GetRuntimeDirectory(L"Streamline", L"nvngx_dlssg.dll", L"Streamline") / L"nvngx_dlssg.dll");
    constexpr std::wstring_view FSR_DLL = L"amd_fidelityfx_framegeneration_dx12.dll";
    return type == Type::FsrFg && HasFile(System::Paths::GetRuntimeDirectory(L"FidelityFXFG", FSR_DLL, L"FidelityFXFG") / FSR_DLL);
+}
+
+bool IsHelperEnding()
+{
+   return System::UpscalerProcess::IsEnding(CALLER);
 }
 
 bool Process::CreateMessage(const LUID& adapter)
@@ -49,7 +57,7 @@ bool Process::CreateMessage(const LUID& adapter)
 
 bool Process::Launch()
 {
-   return System::UpscalerProcess::Start(std::format(L"{} {} {}", HELPER_ARGUMENT, GetCurrentProcessId(), uintptr_t(mapping.Get())), "FG bridge", process, job);
+   return System::UpscalerProcess::Start(std::format(L"{} {} {}", HELPER_ARGUMENT, GetCurrentProcessId(), uintptr_t(mapping.Get())), CALLER, process, job);
 }
 
 HelperStatus Process::Poll(Capabilities& capabilities, std::string& reason)
@@ -89,23 +97,22 @@ HelperStatus Process::Poll(Capabilities& capabilities, std::string& reason)
    return HelperStatus::Refused;
 }
 
-void Process::End()
+void Process::End(std::move_only_function<void(Message&)> release)
 {
-   if (!process.IsValid())
+   if (!message)
       return;
-   message->stop = 1;
-   ReleaseSemaphore(frames.Get(), 1, nullptr);
-   if (WaitForSingleObject(process.Get(), 500) == WAIT_TIMEOUT)
-      TerminateProcess(process.Get(), ERROR_TIMEOUT);
-   process.Close();
-}
-
-void Process::Stop()
-{
-   End();
-   if (message)
-      UnmapViewOfFile(message);
-   message = nullptr;
+   if (process.IsValid())
+   {
+      Log::Info("FG bridge: asks its helper (process {}) to end{}", GetProcessId(process.Get()), stuck ? ", which doesn't answer" : "");
+      message->stop = 1;
+      ReleaseSemaphore(frames.Get(), 1, nullptr);
+   }
+   System::UpscalerProcess::End(std::move(process), std::move(job), 500, CALLER,
+      [shared = std::exchange(message, nullptr), mapping = std::move(mapping), frames = std::move(frames), release = std::move(release)]() mutable {
+         if (release)
+            release(*shared);
+         UnmapViewOfFile(shared);
+      });
 }
 } // namespace Luma::Effects::FG::Bridge
 #endif

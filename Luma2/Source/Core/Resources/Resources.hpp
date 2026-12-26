@@ -366,6 +366,8 @@ struct Options
    bool static_samplers = false; // Opt-in: alters every extended root signature
    bool track_cbuffers = false; // D3D12: track upload-heap cbuffers and descriptors for Resources::Database::ReadBoundCBuffer
    bool read_buffers = false; // Vulkan: the game's buffers can be copied for Resources::CBufferReadback, those in video memory included
+   // Vulkan: what a call reads can be read when it's recorded, though the game uploads it to video memory (CBufferReadback::Vulkan::ReadNow)
+   bool track_uploads = false;
    bool track_compute = false; // D3D12: replay root arguments after Draw compute passes
    // D3D12: in space `game_space`. The mod sets them on the list for its own draws, at Shaders::Database::D3D12::GetGameParameter's index.
    std::vector<GameRootParameter> game_root_parameters;

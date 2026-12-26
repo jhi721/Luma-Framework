@@ -275,12 +275,6 @@ std::expected<FfxApiResource, std::string> GetResource(const Image& image, std::
    return resource;
 }
 
-// The rest is about what it's asked for, or the dll
-bool CanHeal(ffxReturnCode_t result)
-{
-   return result == FFX_API_RETURN_ERROR || result == FFX_API_RETURN_ERROR_RUNTIME_ERROR || result == FFX_API_RETURN_ERROR_MEMORY;
-}
-
 std::expected<std::shared_ptr<Context>, Refusal> CreateContext(const State& state, const DeviceDispatch& dispatch, const SettingsData& settings)
 {
    ffxOverrideVersion version = {};
@@ -303,9 +297,7 @@ std::expected<std::shared_ptr<Context>, Refusal> CreateContext(const State& stat
    if (const ffxReturnCode_t result = state.library->create_context(&context->handle, &desc.header, nullptr); result != FFX_API_RETURN_OK)
    {
       context->handle = nullptr;
-      return std::unexpected(Refusal{std::format("it made no context ({}), {}x{} to {}x{}, flags 0x{:X}", result, settings.render_width, settings.render_height,
-                                        settings.output_width, settings.output_height, desc.flags),
-         CanHeal(result)});
+      return std::unexpected(Refusal{std::format("it made no context ({}), {}, flags 0x{:X}", result, FormatSizes(settings), desc.flags), FfxCommon::CanHeal(result)});
    }
    ffxQueryDescUpscaleGetJitterPhaseCount phases = {};
    phases.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT;
@@ -502,7 +494,7 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuffer co
       state.contexts.Use(command_buffer);
    else
    {
-      state.refusal = {std::format("its execution failed ({})", result), CanHeal(result)};
+      state.refusal = {std::format("its execution failed ({})", result), FfxCommon::CanHeal(result)};
       ReleaseResources(state); // It may take itself for set up
    }
    return result == FFX_API_RETURN_OK;

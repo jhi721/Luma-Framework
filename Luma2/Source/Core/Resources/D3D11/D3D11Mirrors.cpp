@@ -423,6 +423,18 @@ bool Prepare(ID3D11Device* device, Desc& desc, const D3D11_SUBRESOURCE_DATA*& in
    return true;
 }
 
+RetiredMirror Retire(ComPtr<ID3D11Resource> mirror)
+{
+   RetiredMirror entry = {.mirror = std::move(mirror), .retire_frame = Shaders::GetFrame()};
+   ComPtr<ID3D11Texture2D> texture;
+   if (SUCCEEDED(entry.mirror->QueryInterface(IID_PPV_ARGS(&texture))))
+   {
+      texture->GetDesc(&entry.desc);
+      entry.poolable = true;
+   }
+   return entry;
+}
+
 // An opaque draw over all of the target: what's in it isn't needed. A smaller primitive can't be told from one that covers it.
 bool IsOverwritten(ID3D11DeviceContext* context, ID3D11Resource* target, const Upgrade::TextureInfo& info)
 {
@@ -594,18 +606,37 @@ bool MaterializeChainMirror(ID3D11Device* device, ID3D11Resource* resource, cons
    {
       if (DeviceMirrorState* dev = GetOrCreateDeviceState(device))
       {
-         RetiredMirror entry = {.mirror = std::move(old_mirror), .retire_frame = Shaders::GetFrame()};
-         ComPtr<ID3D11Texture2D> tex;
-         if (SUCCEEDED(entry.mirror->QueryInterface(IID_PPV_ARGS(&tex))))
-         {
-            tex->GetDesc(&entry.desc);
-            entry.poolable = true;
-         }
+         RetiredMirror entry = Retire(std::move(old_mirror));
          std::scoped_lock lock(dev->registry->mutex);
          dev->registry->retired.push_back(std::move(entry));
       }
    }
    return true;
+}
+
+void UnscaleMirror(ID3D11DeviceContext* context, ID3D11Resource* original)
+{
+   ComPtr<ID3D11Device> device;
+   context->GetDevice(&device);
+   DeviceMirrorState* dev = Hooks::Lifetime::GetState<DeviceMirrorState>(device.Get());
+   const ResourceMirrorState* state = FindMirrorState<OwnedResource>(original);
+   ComPtr<ID3D11Texture2D> texture;
+   if (!dev || !state || !state->is_scaled || FAILED(original->QueryInterface(IID_PPV_ARGS(&texture))))
+      return;
+   D3D11_TEXTURE2D_DESC desc;
+   texture->GetDesc(&desc);
+   const Upgrade::TextureInfo original_info = state->original_info;
+   Upgrade::TextureInfo info = state->info;
+   info.width = original_info.width;
+   info.height = original_info.height;
+   const Chains::Origin origin = state->origin;
+   RetiredMirror entry = Retire(state->mirror);
+   if (!CreateMirror2D(device.Get(), texture.Get(), desc, original_info, info, nullptr, origin, IsRuleMirror(*state)))
+      return;
+   Hooks::Lifetime::RemoveState<ScaledTracker>(original);
+   LoadMirror(context, FindMirror(original), entry.mirror.Get());
+   std::scoped_lock lock(dev->registry->mutex);
+   dev->registry->retired.push_back(std::move(entry));
 }
 
 bool HasSuspendedRuleMirrors()
@@ -720,7 +751,6 @@ void InvalidateScaledMirrors(ID3D11Device* device, bool restore_rules)
       return;
    std::vector<ID3D11Resource*> originals;
    std::vector<ID3D11Resource*> drained_suspended;
-   const uint64_t frame = Shaders::GetFrame();
    {
       std::scoped_lock lock(dev->registry->mutex);
       dev->registry->scale_generation++;
@@ -746,16 +776,9 @@ void InvalidateScaledMirrors(ID3D11Device* device, bool restore_rules)
          continue;
       }
       const bool was_rule = IsRuleMirror(*state);
-      RetiredMirror entry = {.mirror = state->mirror, .retire_frame = frame};
       if (was_rule)
          rules_to_restore.emplace_back(original, state->mirror);
-      ComPtr<ID3D11Texture2D> tex;
-      if (SUCCEEDED(state->mirror->QueryInterface(IID_PPV_ARGS(&tex))))
-      {
-         tex->GetDesc(&entry.desc);
-         entry.poolable = true;
-      }
-      newly_retired.push_back(std::move(entry));
+      newly_retired.push_back(Retire(state->mirror));
       Hooks::Lifetime::RemoveState<ResourceMirrorState>(original);
       Hooks::Lifetime::RemoveState<ScaledTracker>(original);
    }

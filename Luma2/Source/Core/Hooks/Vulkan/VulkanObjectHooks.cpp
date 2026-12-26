@@ -14,13 +14,16 @@
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
 #include "Effects/SuperResolution/Vulkan/VulkanSRBridge.hpp"
 #endif
+#include "Hooks/ThirdPartyModules.hpp"
 #include "Hooks/Vulkan/VulkanDetours.hpp"
+#include "Hooks/Vulkan/VulkanExportHooks.hpp"
 #include "Hooks/Vulkan/VulkanQueues.hpp"
 #include "Log/Log.hpp"
 #include "Resources/Vulkan/VulkanHeapTail.hpp"
 #include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
 #include "Resources/Vulkan/VulkanResourceDatabase.hpp"
 #include "Tracking/Vulkan/VulkanSplits.hpp"
+#include "Tracking/Vulkan/VulkanUploads.hpp"
 #include "Validation/Vulkan/VulkanValidation.hpp"
 #if DEVELOPMENT
 #include "Profile/HitchRecorder.hpp"
@@ -820,6 +823,7 @@ VkResult VKAPI_CALL DetourResetCommandPool(VkDevice device, VkCommandPool pool, 
    LUMA_CONTEXT(device, VK_ERROR_DEVICE_LOST)
    if (context.from_game)
       Live::OnResetPool(*context.dispatch, pool);
+   LUMA_FOLLOW(Vk::OnResetCommandPool(*context->objects, pool))
    return context->functions.ResetCommandPool(device, pool, flags);
 }
 
@@ -828,6 +832,7 @@ VkResult VKAPI_CALL DetourResetCommandBuffer(VkCommandBuffer command_buffer, VkC
    LUMA_CONTEXT(command_buffer, VK_ERROR_DEVICE_LOST)
    if (context.from_game)
       Live::OnReset(*context.dispatch, command_buffer);
+   LUMA_FOLLOW(Vk::OnResetCommandBuffer(*context->objects, command_buffer))
    return context->functions.ResetCommandBuffer(command_buffer, flags);
 }
 
@@ -870,12 +875,16 @@ void VKAPI_CALL DetourFreeMemory(VkDevice device, VkDeviceMemory memory, const V
    if (memory != VK_NULL_HANDLE)
       LUMA_EVENT(FreeMemory, device, memory, allocator)
    if (context.followed && memory != VK_NULL_HANDLE)
+   {
       Vk::UnmapMemory(*context->objects, memory);
+      if (context->objects->uploads)
+         context->objects->uploads->RemoveMemory(memory);
+   }
    if (context.from_game && !Live::FinishCopies(*context.dispatch))
       return;
 #if DEVELOPMENT
    if (context.from_game)
-      Trace::Stats::Vulkan::RecordFree(memory);
+      Trace::Stats::Vulkan::RecordFree(device, memory);
 #endif
    LUMA_TIME(FreeMemory, context->functions.FreeMemory(device, memory, allocator));
 }
@@ -889,7 +898,7 @@ VkResult VKAPI_CALL DetourAllocateMemory(VkDevice device, const VkMemoryAllocate
       const int64_t start = Trace::Stats::Vulkan::GetTicks();
       const VkResult result = context->functions.AllocateMemory(device, info, allocator, memory);
       if (result == VK_SUCCESS)
-         Trace::Stats::Vulkan::RecordAllocation(*info, *memory, start);
+         Trace::Stats::Vulkan::RecordAllocation(device, *info, *memory, start);
       return result;
    }
 #endif
@@ -1000,6 +1009,12 @@ VkDeviceSize GetSizeToMap(const Context& context, VkDeviceSize size, VkMemoryMap
 {
    return context.from_game && context.followed && flags == 0 && HeapTail::HasTails(*context.dispatch) ? VK_WHOLE_SIZE : size;
 }
+
+// Whether the game's events are told of a mapping: middleware's aren't its, as on D3D12
+bool TellsMapping(const Context& context, const void* caller)
+{
+   return context.from_game && !ThirdPartyModules::IsMiddleware(GetExportCaller(caller));
+}
 } // namespace
 
 VkResult VKAPI_CALL DetourMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void** data)
@@ -1014,7 +1029,7 @@ VkResult VKAPI_CALL DetourMapMemory(VkDevice device, VkDeviceMemory memory, VkDe
       Vk::MapMemory(*context->objects, memory, offset, mapped, *data);
       LUMA_TRACE(Trace::Vulkan::RecordMemoryAccess(*context.dispatch, "vkMapMemory", memory, offset, size);)
    }
-   if (result == VK_SUCCESS && context.from_game)
+   if (result == VK_SUCCESS && TellsMapping(context, _ReturnAddress()))
       Notify(&GameEvents::on_map, device, memory, offset, size, *data);
    return result;
 }
@@ -1022,7 +1037,7 @@ VkResult VKAPI_CALL DetourMapMemory(VkDevice device, VkDeviceMemory memory, VkDe
 void VKAPI_CALL DetourUnmapMemory(VkDevice device, VkDeviceMemory memory)
 {
    LUMA_CONTEXT(device)
-   if (context.from_game)
+   if (TellsMapping(context, _ReturnAddress()))
       Notify(&GameEvents::on_unmap, device, memory);
    if (context.followed)
    {
@@ -1048,7 +1063,7 @@ VkResult VKAPI_CALL DetourMapMemory2(VkDevice device, const VkMemoryMapInfoKHR* 
       Vk::MapMemory(*context->objects, info->memory, info->offset, mapped.size, *data);
       LUMA_TRACE(Trace::Vulkan::RecordMemoryAccess(*context.dispatch, "vkMapMemory2", info->memory, info->offset, info->size);)
    }
-   if (result == VK_SUCCESS && context.from_game)
+   if (result == VK_SUCCESS && TellsMapping(context, _ReturnAddress()))
       Notify(&GameEvents::on_map, device, info->memory, info->offset, info->size, *data);
    return result;
 }
@@ -1056,7 +1071,7 @@ VkResult VKAPI_CALL DetourMapMemory2(VkDevice device, const VkMemoryMapInfoKHR* 
 VkResult VKAPI_CALL DetourUnmapMemory2(VkDevice device, const VkMemoryUnmapInfoKHR* info)
 {
    LUMA_CONTEXT(device, VK_ERROR_DEVICE_LOST)
-   if (context.from_game)
+   if (TellsMapping(context, _ReturnAddress()))
       Notify(&GameEvents::on_unmap, device, info->memory);
    // Reserved memory (VK_EXT_map_memory_placed) isn't the game's to read either
    if (context.followed)

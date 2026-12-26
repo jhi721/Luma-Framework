@@ -21,6 +21,7 @@
 #include "Resources/Vulkan/VulkanBufferCopies.hpp"
 #include "Resources/Vulkan/VulkanResourceDatabase.hpp"
 #include "Shaders/ShadersModule.hpp"
+#include "Tracking/Vulkan/VulkanUploads.hpp"
 #include "Utils/Vulkan/VulkanChain.hpp"
 
 namespace Luma {
@@ -136,8 +137,25 @@ void Refuse(uint64_t buffer, std::string_view reason)
       Log::Warning("{}", message);
 }
 
+std::string GetRangeError(VkDeviceSize size, VkDeviceSize offset, VkDeviceSize read)
+{
+   return read == 0 || offset > size || read > size - offset ? std::format("the {} bytes at {} aren't in its {}", read, offset, size) : std::string();
+}
+
 constexpr std::string_view UNKNOWN = "it was destroyed, or it's no buffer of the game's";
 constexpr std::string_view NOT_ASKED = "the CPU hasn't mapped it, and the game's module doesn't set Resources::Bindings::Options::read_buffers";
+
+// Reads from what the game pushed or bound. Without a known buffer there's nothing to read: an inline uniform block isn't tracked, so nothing tells it
+// from a buffer that is gone.
+bool ReadUploaded(const Vk::Objects& objects, const Vk::Descriptor& bound, VkDeviceSize offset, std::span<std::byte> out)
+{
+   if (const std::string error = bound.buffer ? GetRangeError(bound.range, offset, out.size()) : std::string("it was destroyed, it's no buffer of the game's, or it's an inline uniform block, which isn't read"); !error.empty())
+   {
+      Refuse(bound.buffer ? ToId(bound.buffer->handle) : 0, error);
+      return false;
+   }
+   return objects.uploads->Read(objects, *bound.buffer, bound.offset + offset, out) != Vk::Uploads::Source::None;
+}
 
 // The command buffer and its device, null without the tracking
 std::pair<const DeviceDispatch*, Vk::CommandBuffer*> Find(VkCommandBuffer command_buffer)
@@ -164,11 +182,6 @@ bool ReadMapped(const Vk::Buffer& buffer, VkDeviceSize offset, std::span<std::by
    const std::vector<std::byte> bytes = Vk::ReadMapped(buffer, offset, out.size());
    std::ranges::copy(bytes, out.begin());
    return !bytes.empty();
-}
-
-std::string GetRangeError(VkDeviceSize size, VkDeviceSize offset, VkDeviceSize read)
-{
-   return read == 0 || offset > size || read > size - offset ? std::format("the {} bytes at {} aren't in its {}", read, offset, size) : std::string();
 }
 
 std::expected<Staging, VkResult> GetStaging(DeviceState& state, VkDeviceSize size)
@@ -622,6 +635,25 @@ bool ReadPushedBytes(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t
    const Key key = {
       .object = recorded->state.pipelines[stage == ShaderStage::Compute], .stage = stage, .set = UINT32_MAX, .binding = push_offset, .offset = byte_offset, .size = out.size()};
    return ReadMapped(*bound.buffer, offset, out) || ReadCopies(*dispatch, *recorded, bound.buffer, offset, key, out);
+}
+
+bool ReadNow(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t set, uint32_t binding, VkDeviceSize byte_offset, std::span<std::byte> out)
+{
+   const auto [dispatch, recorded] = Find(command_buffer);
+   if (!recorded || !dispatch->objects->uploads)
+      return false;
+   const std::optional<Vk::Descriptor> bound = Database::Vulkan::FindBoundDescriptor(*dispatch, *recorded, stage, set, binding);
+   return ReadUploaded(*dispatch->objects, bound.value_or(Vk::Descriptor()), byte_offset, out);
+}
+
+bool ReadPushedNow(VkCommandBuffer command_buffer, uint32_t push_offset, VkDeviceSize byte_offset, std::span<std::byte> out)
+{
+   const auto [dispatch, recorded] = Find(command_buffer);
+   VkDeviceAddress address = 0;
+   if (!recorded || !dispatch->objects->uploads || recorded->state.push_constants.size() < push_offset + sizeof(address))
+      return false;
+   std::memcpy(&address, recorded->state.push_constants.data() + push_offset, sizeof(address));
+   return ReadUploaded(*dispatch->objects, dispatch->objects->descriptors.FindBuffer(address), byte_offset, out);
 }
 
 std::shared_ptr<Copy> RecordCopy(VkCommandBuffer command_buffer, VkBuffer source, VkDeviceSize byte_offset, VkDeviceSize size)

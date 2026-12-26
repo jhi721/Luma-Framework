@@ -40,6 +40,11 @@ const Shaders::D3D11::Live* GetShader(ID3D11Device* device, uint64_t name_hash);
 
 // ---- Runtime texture tags and copies ----
 
+// The entry's tag of the frame being presented, null without one. FindResource's can be the next frame's already, recorded on a deferred context.
+EntryResource FindSubmitted(ID3D11Device* device, uint64_t name_hash);
+// The context's tags go with its command list
+void FinishListTags(ID3D11DeviceContext* context, ID3D11CommandList* command_list);
+void ExecuteListTags(ID3D11DeviceContext* context, ID3D11CommandList* command_list);
 ID3D11Resource* TagBoundUAV(ID3D11DeviceContext* context, UINT slot, uint64_t name_hash, Tag tag = Tag::Reference);
 Microsoft::WRL::ComPtr<ID3D11Texture2D> CopyBoundSRV(ID3D11DeviceContext* context, ShaderStage stage, UINT slot, uint64_t name_hash, DXGI_FORMAT format_override = DXGI_FORMAT_UNKNOWN,
    UINT extra_bind_flags = 0);

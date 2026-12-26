@@ -40,16 +40,19 @@ struct AdaptedApplication
 
 // In vkCreateInstance, before the driver's: what it's told of the game instead. Nothing when it can be told the truth.
 std::optional<AdaptedApplication> AdaptApplication(const VkApplicationInfo& application);
-// In vkCreateDevice, after PlanDevice, for which Streamline asks DXVK for the GPUs: takes back what AdaptApplication set, so that the game's child
+// In vkCreateDevice, after the plans, for which Streamline asks DXVK for the GPUs: takes back what AdaptApplication set, so that the game's child
 // processes don't inherit it. DXVK reads it for its first factory (3.x), or for each (2.x: a later one of the game's names an AMD GPU again).
 void RestoreEnvironment();
-// What DXVK must not find on the device: the extensions the providers that may run on it refuse. DXVK uses all it finds, and does without any of them:
+// What DXVK must not find on the device: the extensions refused by the providers that can start on it. DXVK uses all it finds, and does without any of them:
 // it then waits for the GPU where it would wait for the display. Empty when frame generation is off.
 std::vector<std::string_view> GetHiddenExtensions(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance);
-// In vkCreateDevice, before the driver's: the providers that can run on the device, best first. Empty when frame generation is off, or with the
-// reasons logged.
+// In vkCreateDevice, before the driver's: the providers that may run on the device, best first. Empty when frame generation is off, or with the
+// reasons logged. None of their SDKs is loaded yet.
 std::vector<DevicePlan> PlanDevice(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch* instance, const VkDeviceCreateInfo& game);
-// Of a plan whose turn has come: why its provider can't run on the device after all, empty when it can
+// Of a plan whose turn has come, as the next ones may not be needed: loads its provider's SDK and finds the additions. False, with the reason logged,
+// when it can't run.
+bool Prepare(DevicePlan& plan, VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance);
+// Then: why its provider can't run on the device after all, empty when it can
 std::string FindObstacle(Provider& provider, VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch& instance);
 // Why the picked provider doesn't run: logged, and shown until a device is made for one
 void ReportUnavailable(const Provider& provider, std::string_view reason);
@@ -63,7 +66,7 @@ void OnDestroyDevice(const Hooks::Vulkan::DeviceDispatch& dispatch);
 // The provider's, from Luma's request for the real one. Null, with a log, when it can't: the driver's is created then.
 VkSwapchainKHR CreateSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, const VkSwapchainCreateInfoKHR& info, HWND window);
 bool OwnsSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainKHR swapchain);
-// In which the swapchain's images are presented
+// The layout in which the swapchain's images are presented
 VkImageLayout GetPresentLayout(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainKHR swapchain);
 // Generation off and the provider's work done, before Luma's things on its swapchain go. Nothing without one.
 void Suspend(const Hooks::Vulkan::DeviceDispatch& dispatch);

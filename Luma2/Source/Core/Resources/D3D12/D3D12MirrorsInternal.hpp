@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 #include <d3d12.h>
@@ -89,6 +90,9 @@ struct ListState
    Math::float2 target_scale = {1.f, 1.f};
    bool target_is_scaled = false;
    Math::uint2 rtv0_size = {};
+   // Bound as the game's though they have scaled mirrors, beside a target of another size. The depth buffer too.
+   std::array<ID3D12Resource*, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1> clashing_targets = {};
+   UINT clashing_target_count = 0;
    ListScalingSnapshot scaling = {};
    // Barrier transitions recorded on this list, committed in PostExecuteCommandLists order
    std::vector<BarrierTransition> recorded_barriers;
@@ -112,9 +116,14 @@ void ReleaseDescriptorPools(ID3D12Device* device);
 void EraseDescriptorHandlesForOriginal(ID3D12Resource* original);
 void BackfillMirrorViews(ID3D12Device* device, ID3D12Resource* resource, const ResourceMirrorState& state);
 ID3D12Resource* FindUnmirroredViewResource(uint64_t handle);
+// The mip that a render target or depth stencil view of the game's binds
+uint32_t FindTargetLevel(uint64_t handle);
 std::optional<InPlaceTarget> FindInPlaceTarget(SIZE_T handle);
 bool HasInPlaceTargets();
 
+// Something needs the texture in the game's size: its mirror gets it at the next present, and none is scaled until the resolutions or the setting change
+void KeepSize(ID3D12Device* device, ID3D12Resource* original, std::string_view reason);
+bool KeepsSize(ID3D12Resource* original);
 void TryQueueDirectChain(ID3D12GraphicsCommandList* command_list, ID3D12Resource* destination, ID3D12Resource* source);
 } // namespace Internal
 } // namespace D3D12

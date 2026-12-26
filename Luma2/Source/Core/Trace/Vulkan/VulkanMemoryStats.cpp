@@ -5,7 +5,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>
-#include <unordered_map>
+#include <utility>
 
 #include <Windows.h>
 
@@ -44,8 +44,8 @@ int64_t second_start = 0;
 std::array<uint64_t, COUNT> second_counts = {};
 
 std::mutex blocks_mutex; // Never held with another lock
-std::unordered_map<VkDeviceMemory, Block> blocks; // Alive
-std::map<uint32_t, std::multimap<VkDeviceSize, uint64_t>> freed; // By type and size: the frame
+std::map<std::pair<VkDevice, VkDeviceMemory>, Block> blocks; // Alive
+std::map<std::pair<VkDevice, uint32_t>, std::multimap<VkDeviceSize, uint64_t>> freed; // By type and size: the frame
 
 double GetFrequency()
 {
@@ -89,7 +89,7 @@ int64_t RecordCall(MemoryCall call, int64_t start)
    return ticks;
 }
 
-void RecordAllocation(const VkMemoryAllocateInfo& info, VkDeviceMemory memory, int64_t start)
+void RecordAllocation(VkDevice device, const VkMemoryAllocateInfo& info, VkDeviceMemory memory, int64_t start)
 {
    const auto* dedicated = Utils::Vulkan::FindInChain<VkMemoryDedicatedAllocateInfo>(info.pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
    const bool is_dedicated = dedicated && (dedicated->image != VK_NULL_HANDLE || dedicated->buffer != VK_NULL_HANDLE);
@@ -97,8 +97,8 @@ void RecordAllocation(const VkMemoryAllocateInfo& info, VkDeviceMemory memory, i
    allocated_bytes.fetch_add(info.allocationSize, std::memory_order_relaxed);
    Raise(largest_allocation, uint64_t(info.allocationSize));
    std::scoped_lock lock(blocks_mutex);
-   blocks[memory] = {info.memoryTypeIndex, info.allocationSize};
-   std::multimap<VkDeviceSize, uint64_t>& sizes = freed[info.memoryTypeIndex];
+   blocks[{device, memory}] = {info.memoryTypeIndex, info.allocationSize};
+   std::multimap<VkDeviceSize, uint64_t>& sizes = freed[{device, info.memoryTypeIndex}];
    const uint64_t frame = frames.load(std::memory_order_relaxed);
    for (auto it = sizes.lower_bound(info.allocationSize); it != sizes.end() && it->first <= info.allocationSize * 2;)
    {
@@ -112,18 +112,26 @@ void RecordAllocation(const VkMemoryAllocateInfo& info, VkDeviceMemory memory, i
    }
 }
 
-void RecordFree(VkDeviceMemory memory)
+void RecordFree(VkDevice device, VkDeviceMemory memory)
 {
    std::scoped_lock lock(blocks_mutex);
-   const auto block = blocks.find(memory);
+   const auto block = blocks.find({device, memory});
    if (block == blocks.end())
       return;
    constexpr size_t MAX_SIZES = 4096;
-   std::multimap<VkDeviceSize, uint64_t>& sizes = freed[block->second.type];
+   std::multimap<VkDeviceSize, uint64_t>& sizes = freed[{device, block->second.type}];
    if (sizes.size() >= MAX_SIZES)
       sizes.erase(sizes.begin());
    sizes.emplace(block->second.size, frames.load(std::memory_order_relaxed));
    blocks.erase(block);
+}
+
+void ForgetDevice(VkDevice device)
+{
+   std::scoped_lock lock(blocks_mutex);
+   const auto is_its = [device](const auto& entry) { return entry.first.first == device; };
+   std::erase_if(blocks, is_its);
+   std::erase_if(freed, is_its);
 }
 
 MemoryStats GetMemoryStats()

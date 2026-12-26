@@ -111,7 +111,10 @@ struct Helper : Bridge::Process
    // Shared, so Windows sets them to UINT64_MAX when the helper dies: what this process releases or reads never relies on them
    ComPtr<ID3D12Fence> fence_in, fence_out;
 
-   ~Helper() { Stop(); }
+   ~Helper()
+   {
+      End([shared = std::move(shared)](Bridge::Message&) {}); // A helper that is still starting opens these handles
+   }
 
    uint64_t Share(ID3D12Device* device, ID3D12DeviceChild* object)
    {
@@ -285,6 +288,8 @@ public:
       if (!helper || helper->inputs != wanted)
       {
          StopHelper();
+         if (Bridge::IsHelperEnding())
+            return false; // A later frame starts it
          auto started = std::make_shared<Helper>();
          started->inputs = wanted;
          started->type = state.type;

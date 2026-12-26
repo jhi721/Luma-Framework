@@ -19,6 +19,7 @@
 #include "Shaders/ShadersModule.hpp"
 #include "Tracking/Vulkan/VulkanCommands.hpp"
 #include "Tracking/Vulkan/VulkanPasses.hpp"
+#include "Tracking/Vulkan/VulkanUploads.hpp"
 #include "Hooks/Vulkan/VulkanFeatureHooks.hpp"
 #include "Utils/Files.hpp"
 #include "Utils/Hash.hpp"
@@ -531,6 +532,117 @@ void CheckUnknownLayout()
    Expect("constants can be restored", get_error(), true);
    Vk::OnPushConstants(test.dispatch, test.commands, VK_NULL_HANDLE, VK_SHADER_STAGE_ALL, 0, VALUES);
    Expect("constants without a layout can", get_error(), false);
+
+   // A set that is bound without a layout isn't known, and the one before it isn't bound any more
+   Device sets;
+   Vk::Objects& objects = *sets.dispatch.objects;
+   const auto layout = Fake<VkPipelineLayout>(1);
+   const auto set_layout = std::make_shared<Vk::SetLayout>();
+   set_layout->bindings = {{0, {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .count = 1}}};
+   objects.pipeline_layouts.Add(layout, std::make_shared<Vk::PipelineLayout>(Vk::PipelineLayout{.sets = {set_layout}}));
+   const auto buffer = Fake<VkBuffer>(1);
+   Vk::AddBuffer(objects, buffer, {.size = 64});
+   const auto push = [&](VkPipelineLayout with) {
+      const VkDescriptorBufferInfo info = {.buffer = buffer, .range = 16};
+      const VkWriteDescriptorSet write = {.descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &info};
+      Vk::OnPushDescriptors(sets.dispatch, sets.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, with, 0, {&write, 1}, {});
+   };
+   push(layout);
+   Expect("a pushed descriptor", sets.Restore(), std::string("push 0: 1; "));
+   push(VK_NULL_HANDLE);
+   Expect("one after it without a layout", sets.Restore(), std::string());
+   push(layout);
+   Vk::OnBindEmbeddedSamplers(sets.dispatch, sets.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_NULL_HANDLE, 0);
+   Expect("embedded samplers without a layout after a pushed descriptor", sets.Restore(), std::string());
+   const VkDescriptorBufferBindingInfoEXT descriptors = {.address = 4096};
+   Vk::OnBindDescriptorBuffers(sets.dispatch, sets.commands, {&descriptors, 1});
+   constexpr uint32_t INDEX = 0;
+   constexpr VkDeviceSize OFFSET = 64;
+   for (const VkPipelineLayout set : {layout, VkPipelineLayout(VK_NULL_HANDLE)})
+      Vk::OnSetDescriptorBufferOffsets(sets.dispatch, sets.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, set, 0, {&INDEX, 1}, &OFFSET);
+   Expect("an offset without a layout after one with it", sets.Restore(), std::string("buffers; "));
+}
+
+// The game's sets through the layout of a replaced shader, which only AMD's driver needs
+void CheckReplacedSets()
+{
+   constexpr VkPipelineBindPoint GRAPHICS = VK_PIPELINE_BIND_POINT_GRAPHICS;
+   const auto layout = Fake<VkPipelineLayout>(1), luma_layout = Fake<VkPipelineLayout>(2);
+   const auto set_layout = std::make_shared<Vk::SetLayout>();
+   set_layout->dynamic_count = 1;
+   const Shaders::Variants::Vulkan::Built variant = {
+      .luma_layout = luma_layout, .game_sets = std::make_shared<Shaders::Variants::Vulkan::GameSets>(Shaders::Variants::Vulkan::GameSets{set_layout, set_layout})};
+   for (const bool is_amd : {false, true})
+   {
+      Device test;
+      test.dispatch.is_amd_driver = is_amd;
+      test.dispatch.functions.CmdBindDescriptorSets = [](VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout bound, uint32_t first, uint32_t, const VkDescriptorSet*, uint32_t count, const uint32_t* offsets) {
+         Tell("set {} by {} at {}", first, Vk::ToId(bound), count == 1 ? int(*offsets) : -1);
+      };
+      // Luma doesn't know the second one, nor that it has an offset
+      const VkDescriptorSet sets[] = {Fake<VkDescriptorSet>(1), Fake<VkDescriptorSet>(2)};
+      test.dispatch.objects->sets.Add(sets[0], Vk::MakeSet(set_layout));
+      constexpr uint32_t OFFSETS[] = {256, 512};
+      Vk::OnBindSets(test.dispatch, test.commands, GRAPHICS, layout, 0, sets, sets, OFFSETS);
+      const auto bind = [&](const Shaders::Variants::Vulkan::Built* built) {
+         told.clear();
+         Vk::BindSets(test.dispatch, test.Recorded(), GRAPHICS, built);
+         return std::exchange(told, {});
+      };
+      const std::string driver = is_amd ? "AMD's driver: " : "another driver: ";
+      Expect(driver + "the sets of a replaced shader", bind(&variant), std::string(is_amd ? "set 0 by 2 at 256; " : ""));
+      Expect(driver + "the layout to bind another set with", Vk::ToId(Vk::GetSetLayout(test.State(), GRAPHICS, test.State().sets[GRAPHICS][0])), is_amd ? 2u : 1u);
+      Expect(driver + "the sets of the game's shader after it", bind(nullptr), std::string(is_amd ? "set 0 by 1 at 256; " : ""));
+      Expect(driver + "those of the next one", bind(nullptr), std::string());
+   }
+}
+
+// Which driver it is, on an instance that can't ask for its ID too
+void CheckDriver()
+{
+   static uint32_t vendor;
+   static VkDriverId driver; // 0: it doesn't tell
+   const PFN_vkGetInstanceProcAddr find = [](VkInstance, const char* name) -> PFN_vkVoidFunction {
+      const PFN_vkGetPhysicalDeviceProperties get = [](VkPhysicalDevice, VkPhysicalDeviceProperties* properties) { properties->vendorID = vendor; };
+      const PFN_vkGetPhysicalDeviceProperties2 get2 = [](VkPhysicalDevice, VkPhysicalDeviceProperties2* properties) {
+         static_cast<VkPhysicalDeviceDriverProperties*>(properties->pNext)->driverID = driver;
+      };
+      if (std::string_view(name) == "vkGetPhysicalDeviceProperties")
+         return reinterpret_cast<PFN_vkVoidFunction>(get);
+      return std::string_view(name) == "vkGetPhysicalDeviceProperties2" ? reinterpret_cast<PFN_vkVoidFunction>(get2) : nullptr;
+   };
+   void* object = &object; // The loader's data, by which Luma finds the instance
+   const auto instance = reinterpret_cast<VkInstance>(&object);
+   const auto is_amd = [&](uint32_t card, uint32_t version, int id) {
+      Hooks::Vulkan::RegisterInstance(instance, find, version, nullptr);
+      vendor = card;
+      driver = VkDriverId(id);
+      return Hooks::Vulkan::IsAmdDriver(reinterpret_cast<VkPhysicalDevice>(&object));
+   };
+   constexpr uint32_t AMD = 0x1002, NVIDIA = 0x10DE;
+   Expect("AMD's driver by its ID", is_amd(AMD, VK_API_VERSION_1_1, VK_DRIVER_ID_AMD_PROPRIETARY), true);
+   Expect("AMD's open source one by its ID", is_amd(AMD, VK_API_VERSION_1_1, VK_DRIVER_ID_AMD_OPEN_SOURCE), true);
+   Expect("Mesa's for AMD's card", is_amd(AMD, VK_API_VERSION_1_1, VK_DRIVER_ID_MESA_RADV), false);
+   Expect("AMD's card when its driver doesn't tell", is_amd(AMD, VK_API_VERSION_1_1, 0), true);
+   // Vulkan 1.0 can't ask, whatever the loader gives
+   Expect("AMD's card on an instance that can't ask", is_amd(AMD, VK_API_VERSION_1_0, 0), true);
+   Expect("NVIDIA's card on one", is_amd(NVIDIA, VK_API_VERSION_1_0, VK_DRIVER_ID_AMD_PROPRIETARY), false);
+   Hooks::Vulkan::UnregisterInstance(instance);
+}
+
+// A secondary command buffer that writes, which two primary ones execute
+void CheckExecutedAgain()
+{
+   Device test;
+   test.dispatch.objects->uploads = std::make_shared<Vk::Uploads>(test.dispatch.objects->mapped);
+   Vk::FindCommandBuffer(test.dispatch, test.secondary)->state.uploads = std::make_shared<Vk::UploadRecording>();
+   for (const char* const name : {"a command buffer that executes writes knows of them", "so does the next one"})
+   {
+      Vk::OnBegin(test.dispatch, test.commands, {});
+      Expect("a new one has none", test.State().wrote_buffers, false);
+      Vk::OnExecuteCommands(test.dispatch, test.commands, {&test.secondary, 1});
+      Expect(name, test.State().wrote_buffers, true);
+   }
 }
 
 void CheckSuspended()
@@ -870,6 +982,9 @@ extern "C" __declspec(dllexport) const char* LumaTrackingCheck()
    CheckDescriptorBuffers();
    CheckHeaps();
    CheckUnknownLayout();
+   CheckReplacedSets();
+   CheckDriver();
+   CheckExecutedAgain();
    CheckSuspended();
    CheckPushes();
    CheckLayouts();

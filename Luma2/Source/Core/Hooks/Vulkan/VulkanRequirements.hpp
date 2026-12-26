@@ -53,6 +53,15 @@ struct AddedQueues
    uint32_t first = 0;
 };
 
+// The first of them
+inline VkQueue GetQueue(const DeviceDispatch& dispatch, const AddedQueues& added)
+{
+   VkQueue queue = VK_NULL_HANDLE;
+   dispatch.get_device_queue(dispatch.device, added.family, added.first, &queue);
+   RecordQueueFamily(queue, added.family);
+   return queue;
+}
+
 void SetRequirementOptions(const RequirementOptions& options);
 const RequirementOptions& GetRequirementOptions();
 // RequirementOptions::dxvk_sets, or what the module's events and motion vectors need

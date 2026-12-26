@@ -17,16 +17,35 @@ def in_source(*files):
 
 
 def in_core(*sources):
-    return [os.path.join(CORE, "Effects", *source.split("/")) + ".cpp" for source in sources]
+    return [os.path.join(CORE, *source.split("/")) + ".cpp" for source in sources]
 
 
-QUEUES = os.path.join(CORE, "Hooks", "Vulkan", "VulkanQueues.cpp")
-PROGRAMS = [Program("SwapchainTest.exe", (*in_source("SwapchainTest.cpp"), *in_core("FrameGeneration/Vulkan/VulkanFrameGeneration", "FrameGeneration/FrameGeneration", "SMAA/Smaa"), QUEUES),
-                    (*OPTIONS, "/DLUMA_USE_XESS_FG=1", "/DLUMA_USE_FSR_FG=1")),
+DEVICE_SOURCES = in_core("Display/Vulkan/VulkanSwapchain", "Display/Vulkan/VulkanMirror", "Display/Vulkan/VulkanPresentSemaphores", "Display/Vulkan/VulkanQueueTransfer",
+                         "Hooks/Vulkan/VulkanLateSwapchains", "Hooks/Vulkan/VulkanQueues", "Trace/Vulkan/VulkanMemoryStats")
+# Of the database and the allocators, what needs the game's shaders and commands isn't linked: the test never gets there
+FRAMES_SOURCES = in_core("DeviceData/DeviceData", "Effects/FrameGeneration/D3D11/D3D11FrameGeneration", "Effects/FrameGeneration/D3D12/D3D12FrameGeneration", "Effects/FrameGeneration/FrameGeneration",
+                         "Effects/FrameGeneration/Vulkan/VulkanFrameGeneration", "Hooks/D3D12/D3D12Lifetime", "Hooks/ObjectLifetime", "Hooks/Vulkan/VulkanQueues", "Resources/D3D11/D3D11ResourceAllocator",
+                         "Resources/D3D11/D3D11ResourceDatabase", "Resources/D3D12/D3D12ResourceAllocator", "Resources/D3D12/D3D12ResourceDatabase", "Resources/ResourceAllocator", "Resources/ResourceDatabase",
+                         "Resources/Vulkan/VulkanResourceDatabase", "Utils/DXGI/DXGIFormat", "Utils/Vulkan/VulkanFormat")
+FRAMES_OPTIONS = ("/bigobj", "/external:I", os.path.join(LUMA2, "External", "DirectXTex"), "/external:I", os.path.join(LUMA2, "External", "glaze", "include"),
+                  "/external:I", os.path.join(LUMA2, "External", "imgui"), "/external:I", os.path.join(EXTERNAL, "WDK", "includes"), "/external:I", os.path.join(EXTERNAL, "safetyhook", "include"),
+                  "/external:I", os.path.join(EXTERNAL, "zydis", "include"), "/external:I", os.path.join(EXTERNAL, "zydis", "dependencies", "zycore", "include"),
+                  "/external:I", os.path.join(EXTERNAL, "XeSS", "inc"), "/external:anglebrackets", "/DDEVELOPMENT=0", "/DTEST=0")
+SWAPCHAIN_SOURCES = (*in_source("SwapchainTest.cpp"), *in_core("Effects/FrameGeneration/Vulkan/VulkanFrameGeneration", "Effects/FrameGeneration/FrameGeneration", "Effects/SMAA/Smaa", "Hooks/Vulkan/VulkanQueues"))
+PROGRAMS = [Program("SwapchainTest.exe", SWAPCHAIN_SOURCES, (*OPTIONS, "/DLUMA_USE_XESS_FG=1", "/DLUMA_USE_FSR_FG=1")),
+            Program("SwapchainBridgeTest.exe", SWAPCHAIN_SOURCES, (*OPTIONS, "/DLUMA_USE_FG_BRIDGE=1")),
             Program("vulkan-1.dll", tuple(in_source("FakeVulkan.cpp")), (*OPTIONS, "/LD")),
             Program("amd_fidelityfx_framegeneration_vk.dll", tuple(in_source("FakeFfx.cpp", "FakeFfx.rc")), (*OPTIONS, "/LD"), ("vulkan-1.lib",)),
             Program("FakeDxgi.dll", tuple(in_source("FakeDxgi.rc")), ("/LD",), ("/NOENTRY",)),
-            Program("ProvidersTest.exe", (*in_source("ProvidersTest.cpp"), *in_core("FrameGeneration/Vulkan/VulkanDlssG", "FrameGeneration/Vulkan/VulkanFfxFg", "FrameGeneration/DlssG", "FrameGeneration/Ffx"),
-                                          QUEUES),
-                    (*OPTIONS, "/DLUMA_USE_STREAMLINE=1", "/DLUMA_USE_FSR_FG=1"))]
-main("LumaFrameGenerationTest", PROGRAMS, [("the swapchain and the settings", "SwapchainTest.exe"), ("the providers", "ProvidersTest.exe")], X64)
+            Program("ProvidersTest.exe", (*in_source("ProvidersTest.cpp"), *in_core("Effects/FrameGeneration/Vulkan/VulkanDlssG", "Effects/FrameGeneration/Vulkan/VulkanFfxFg", "Effects/FrameGeneration/DlssG",
+                                          "Effects/FrameGeneration/Ffx", "Hooks/Vulkan/VulkanQueues")),
+                    (*OPTIONS, "/DLUMA_USE_STREAMLINE=1", "/DLUMA_USE_FSR_FG=1")),
+            Program("FramesTest.exe", (*in_source("FramesTest.cpp"), *FRAMES_SOURCES), (*OPTIONS, *FRAMES_OPTIONS),
+                    ("d3d11.lib", "d3d12.lib", "dxgi.lib", "dxguid.lib", "user32.lib", "/FORCE:UNRESOLVED", "/IGNORE:4006,4088")),
+            Program("DevicesTest.exe", (*in_source("DevicesTest.cpp"), *DEVICE_SOURCES), (*OPTIONS, "/DDEVELOPMENT=1"), ("user32.lib",)),
+            Program("BridgeTest.exe", (*in_source("BridgeTest.cpp"), *in_core("Effects/FrameGeneration/Vulkan/VulkanBridgeFG", "Effects/FrameGeneration/Vulkan/VulkanSharedImages", "Utils/DXGI/DXGIFormat",
+                                       "Utils/Vulkan/VulkanFormat")), (*OPTIONS, "/DLUMA_USE_FG_BRIDGE=1"))]
+HELPER_END = tuple(in_source("HelperEndTest.cpp"))
+PROGRAMS += [Program("HelperEndTest.exe", HELPER_END, OPTIONS), Program("Luma-Upscaler.exe", HELPER_END, (*OPTIONS, "/DTEST_HELPER")),
+             Program("HelperEndLuma.dll", (*HELPER_END, *in_core("Effects/FrameGeneration/FGBridgeProcess", "System/UpscalerProcess")), (*OPTIONS, "/LD", "/DTEST_LUMA", "/DLUMA_USE_FG_BRIDGE=1"))]
+main("LumaFrameGenerationTest", PROGRAMS, [("the swapchain and the settings", "SwapchainTest.exe"), ("the providers of a 32 bit game", "SwapchainBridgeTest.exe"), ("the providers", "ProvidersTest.exe"), ("two devices", "DevicesTest.exe"), ("the presented frame", "FramesTest.exe"), ("the 64 bit helper's swapchain", "BridgeTest.exe"), ("the 64 bit helper's end", "HelperEndTest.exe")], X64)

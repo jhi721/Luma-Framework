@@ -52,8 +52,9 @@ struct MemoryStats
 // Any thread
 int64_t GetTicks();
 int64_t RecordCall(MemoryCall call, int64_t start); // The ticks it took
-void RecordAllocation(const VkMemoryAllocateInfo& info, VkDeviceMemory memory, int64_t start);
-void RecordFree(VkDeviceMemory memory);
+void RecordAllocation(VkDevice device, const VkMemoryAllocateInfo& info, VkDeviceMemory memory, int64_t start);
+void RecordFree(VkDevice device, VkDeviceMemory memory);
+void ForgetDevice(VkDevice device);
 MemoryStats GetMemoryStats();
 // Presenting thread
 void CountMemoryFrame();

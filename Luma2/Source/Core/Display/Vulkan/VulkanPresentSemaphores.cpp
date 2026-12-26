@@ -11,22 +11,21 @@ namespace Vulkan {
 namespace {
 struct Semaphore
 {
-   VkDevice device = VK_NULL_HANDLE;
    PFN_vkDestroySemaphore destroy = nullptr;
    VkSemaphore handle = VK_NULL_HANDLE;
 };
 
 std::mutex semaphores_mutex;
-std::map<std::tuple<VkSwapchainKHR, PresentWork, uint32_t>, Semaphore> semaphores; // By image
+std::map<std::tuple<VkDevice, VkSwapchainKHR, PresentWork, uint32_t>, Semaphore> semaphores; // By image
 
 void Destroy(auto&& is_gone)
 {
    std::scoped_lock lock(semaphores_mutex);
    std::erase_if(semaphores, [&](const auto& entry) {
       const auto& [key, semaphore] = entry;
-      const bool gone = is_gone(std::get<VkSwapchainKHR>(key), semaphore.device);
+      const bool gone = is_gone(std::get<VkDevice>(key), std::get<VkSwapchainKHR>(key));
       if (gone)
-         semaphore.destroy(semaphore.device, semaphore.handle, nullptr);
+         semaphore.destroy(std::get<VkDevice>(key), semaphore.handle, nullptr);
       return gone;
    });
 }
@@ -35,7 +34,7 @@ void Destroy(auto&& is_gone)
 VkSemaphore GetPresentSemaphore(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainKHR swapchain, PresentWork work, uint32_t image_index)
 {
    std::scoped_lock lock(semaphores_mutex);
-   const auto [entry, added] = semaphores.try_emplace({swapchain, work, image_index}, dispatch.device, dispatch.functions.DestroySemaphore);
+   const auto [entry, added] = semaphores.try_emplace({dispatch.device, swapchain, work, image_index}, dispatch.functions.DestroySemaphore);
    const VkSemaphoreCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
    if (added && dispatch.functions.CreateSemaphore(dispatch.device, &info, nullptr, &entry->second.handle) != VK_SUCCESS)
    {
@@ -45,14 +44,14 @@ VkSemaphore GetPresentSemaphore(const Hooks::Vulkan::DeviceDispatch& dispatch, V
    return entry->second.handle;
 }
 
-void DestroyPresentSemaphores(VkSwapchainKHR swapchain)
+void DestroyPresentSemaphores(VkDevice device, VkSwapchainKHR swapchain)
 {
-   Destroy([&](VkSwapchainKHR of, VkDevice) { return of == swapchain; });
+   Destroy([&](VkDevice owner, VkSwapchainKHR of) { return owner == device && of == swapchain; });
 }
 
 void DestroyPresentSemaphores(VkDevice device)
 {
-   Destroy([&](VkSwapchainKHR, VkDevice of) { return of == device; });
+   Destroy([&](VkDevice owner, VkSwapchainKHR) { return owner == device; });
 }
 } // namespace Vulkan
 } // namespace Swapchain

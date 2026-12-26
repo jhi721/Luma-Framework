@@ -45,7 +45,6 @@ constexpr bool MARKS_WHEN_OFF = true;
 #else
 constexpr bool MARKS_WHEN_OFF = false;
 #endif
-constexpr uint32_t VENDOR_NVIDIA = 0x10DE;
 
 constexpr std::array<std::string_view, size_t(Mode::Count)> MODE_LABELS = {"Off", "On", "On + Boost"};
 
@@ -122,7 +121,7 @@ PresentConditions GetConditions(IDXGISwapChain* swapchain, const DeviceState& st
       .fg_owns_latency = FG::D3D12::OwnsLatency(swapchain),
       .native_fg = Compatibility::HasNativeFg(),
       .via_d3d12_proxy = Proxy::IsProxied(swapchain),
-      .xell_on_nvidia = visible && state.vendor_id == VENDOR_NVIDIA && FG::D3D12::GetSwapchainType(visible) == FG::Type::XeSSFG &&
+      .xell_on_nvidia = visible && state.vendor_id == FG::VENDOR_NVIDIA && FG::D3D12::GetSwapchainType(visible) == FG::Type::XeSSFG &&
          FG::GetRuntimeInfo().generating,
       .force_pacer = IsPacerForced(),
    };
@@ -383,7 +382,7 @@ PresentConditions GetConditions(const Hooks::Vulkan::DeviceDispatch& dispatch, c
       .fg_owns_latency = !in_d3d12 && FG::Vulkan::OwnsLatency(dispatch),
       .native_fg = Compatibility::HasNativeFg(),
       .via_d3d12_proxy = in_d3d12,
-      .xell_on_nvidia = in_d3d12 && state.vendor_id == VENDOR_NVIDIA && FG::GetRuntimeInfo().generating,
+      .xell_on_nvidia = in_d3d12 && state.vendor_id == FG::VENDOR_NVIDIA && FG::GetRuntimeInfo().generating,
       .force_pacer = IsPacerForced(),
    };
 }
@@ -495,30 +494,22 @@ void AddPresentId(const Hooks::Vulkan::DeviceDispatch& dispatch, VkPresentInfoKH
    }
 }
 
-void OnSwapchainDestroyed(VkSwapchainKHR swapchain)
+void OnSwapchainDestroyed(VkDevice device, VkSwapchainKHR swapchain)
 {
-   std::vector<DeviceState*> vulkan_states;
-   {
-      DeviceTable<DeviceState>& states = GetStates();
-      std::shared_lock lock(states.mutex);
-      for (const auto& entry : states.entries)
-         if (entry.value->api == Api::Vulkan)
-            vulkan_states.push_back(entry.value.get());
-   }
-   for (DeviceState* const state : vulkan_states)
-   {
-      std::unique_lock lock(state->target_mutex);
-      if (state->swapchain != GetSwapchainKey(swapchain))
-         continue;
-      // Until all of it is gone no other swapchain's present takes the state over
-      state->swapchain = 0;
-      state->is_presenting = true;
-      lock.unlock();
-      state->pacer.Stop();
-      state->vulkan_reflex.SetTarget(nullptr, VK_NULL_HANDLE, nullptr);
-      lock.lock();
-      state->is_presenting = false;
-   }
+   DeviceState* const state = GetStates().Find(device);
+   if (!state)
+      return;
+   std::unique_lock lock(state->target_mutex);
+   if (state->swapchain != GetSwapchainKey(swapchain))
+      return;
+   // Until all of it is gone no other swapchain's present takes the state over
+   state->swapchain = 0;
+   state->is_presenting = true;
+   lock.unlock();
+   state->pacer.Stop();
+   state->vulkan_reflex.SetTarget(nullptr, VK_NULL_HANDLE, nullptr);
+   lock.lock();
+   state->is_presenting = false;
 }
 
 void ReleaseDeviceObjects(VkDevice device)

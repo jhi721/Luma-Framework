@@ -8,15 +8,18 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <format>
 #include <functional>
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <Windows.h>
 
 #include "../VulkanCaptureTest/VulkanApp.hpp"
+#include "Hooks/Vulkan/VulkanNewExtensions.hpp"
 #include "Motion.hpp"
 #include "PresentLayer.hpp"
 
@@ -24,15 +27,32 @@ namespace {
 // clang-format off
 #define VK_MOTION_FUNCTIONS(X) X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdBindVertexBuffers2) X(vkCmdDrawIndirect) X(vkCmdDrawIndirectCount) X(vkCmdDrawIndexedIndirectCount) \
    X(vkCmdPushDescriptorSetKHR) X(vkCmdSetPrimitiveTopology) \
-   X(vkCmdSetPrimitiveRestartEnable) X(vkCmdSetRasterizerDiscardEnable) X(vkCmdSetViewportWithCount) X(vkCmdSetScissorWithCount) X(vkCmdSetCullMode) \
-   X(vkCmdWriteTimestamp)
+   X(vkCmdSetPrimitiveRestartEnable) X(vkCmdSetRasterizerDiscardEnable) X(vkCmdSetViewportWithCount) X(vkCmdSetScissorWithCount) X(vkCmdSetCullMode) X(vkCmdSetDepthCompareOp) \
+   X(vkCmdWriteTimestamp) X(vkGetBufferDeviceAddress)
 #define VK_SHADER_OBJECT_FUNCTIONS(X) X(vkCreateShadersEXT) X(vkDestroyShaderEXT) X(vkCmdBindShadersEXT)
+#define VK_GENERATED_FUNCTIONS(X) X(vkCreateIndirectCommandsLayoutEXT) X(vkDestroyIndirectCommandsLayoutEXT) X(vkGetGeneratedCommandsMemoryRequirementsEXT) \
+   X(vkCmdExecuteGeneratedCommandsEXT)
 #define LUMA_MOTION_FUNCTIONS(X) X(Set, void, const MotionOptions*) X(EndFrame, bool, bool) X(EndScene, bool, MotionScene*) X(SetCamera, void, const float*) X(RestartView, void) \
-   X(Release, void) X(Stats, void, MotionStats*) X(Refusals, uint32_t, const char*) X(HistoryBytes, uint64_t) X(RefusesConfigs, bool)
+   X(Release, void) X(Stats, void, MotionStats*) X(Refusals, uint32_t, const char*) X(HistoryBytes, uint64_t) X(Fills, uint32_t) X(RefusesConfigs, bool)
 // clang-format on
 VK_MOTION_FUNCTIONS(DECLARE)
 VK_SHADER_OBJECT_FUNCTIONS(DECLARE)
 DECLARE(vkCmdDrawMultiEXT)
+DECLARE(vkCmdDrawMultiIndexedEXT)
+DECLARE(vkCmdDrawMeshTasksEXT)
+
+constexpr VkStructureType HEAP_FEATURES = VkStructureType(1000135009);
+#ifndef VK_EXT_descriptor_heap
+struct VkPhysicalDeviceDescriptorHeapFeaturesEXT
+{
+   VkStructureType sType = HEAP_FEATURES;
+   void* pNext = nullptr;
+   VkBool32 descriptorHeap = VK_FALSE;
+   VkBool32 descriptorHeapCaptureReplay = VK_FALSE;
+};
+#endif
+
+VK_GENERATED_FUNCTIONS(DECLARE)
 DECLARE(vkCmdSetVertexInputEXT)
 
 struct
@@ -139,6 +159,8 @@ enum class Source
 struct PipelineOptions
 {
    const char* vertex = "MotionUniformVS";
+   const char* vertex_entry = nullptr; // The shader's name by default
+   VkShaderStageFlagBits vertex_stage = VK_SHADER_STAGE_VERTEX_BIT; // Or a mesh shader
    const char* pixel = "MotionPS";
    VkPipelineLayout layout = VK_NULL_HANDLE; // The test's by default
    VkRenderPass pass = VK_NULL_HANDLE; // Dynamic rendering without one
@@ -146,6 +168,13 @@ struct PipelineOptions
    bool vertices = true;
    std::optional<uint32_t> offset_stride = {}; // The vertices are in the second binding, after an offset per instance
    bool depth_test = true, depth_write = true;
+   VkCompareOp compare = VK_COMPARE_OP_LESS;
+   float depth_bias = 0.f;
+   VkColorComponentFlags color_mask = 0xF;
+   std::optional<VkBlendFactor> blend = {}; // Alpha blended, with this for what is behind it
+   VkBlendFactor blend_source = VK_BLEND_FACTOR_SRC_ALPHA;
+   bool stencil_test = false;
+   bool has_depth = true; // Its pass
    bool fixed_rects = false;
    int size = SIZE; // Of those
    uint32_t rects = 1;
@@ -155,6 +184,7 @@ struct PipelineOptions
    std::vector<VkDynamicState> dynamic = {};
    std::vector<std::pair<VkShaderStageFlagBits, const char*>> stages = {}; // Between the two
    VkPipelineCreateFlags flags = 0;
+   bool heaps = false; // Its descriptors are in heaps: it has no layout
 };
 
 struct PassOptions
@@ -176,6 +206,7 @@ struct Result
    MotionScene scene;
    std::vector<std::array<float, 2>> vectors;
    std::vector<float> color;
+   std::vector<std::array<uint8_t, 2>> masks;
 };
 
 // Pixels that have the vector, those of a later one over the ones before it
@@ -190,7 +221,9 @@ struct Test
 {
    VkPipeline CreatePipeline(const PipelineOptions& options) const
    {
-      GraphicsPipelineState state(options.layout ? options.layout : layout, options.pass, GetStage(VK_SHADER_STAGE_VERTEX_BIT, VK_NULL_HANDLE, options.vertex),
+      GraphicsPipelineState state(options.heaps ? VK_NULL_HANDLE : options.layout ? options.layout
+                                                                                  : layout,
+         options.pass, GetStage(options.vertex_stage, VK_NULL_HANDLE, options.vertex_entry ? options.vertex_entry : options.vertex),
          GetStage(VK_SHADER_STAGE_FRAGMENT_BIT, LoadShader(options.pixel), options.pixel));
       const std::vector<char> code = ReadShader(options.vertex);
       const VkShaderModuleCreateInfo inline_code = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = code.size(), .pCode = reinterpret_cast<const uint32_t*>(code.data())};
@@ -228,7 +261,14 @@ struct Test
       state.multisample.rasterizationSamples = options.samples;
       state.depth_stencil.depthTestEnable = options.depth_test;
       state.depth_stencil.depthWriteEnable = options.depth_write;
-      state.depth_stencil.depthCompareOp = VK_COMPARE_OP_LESS;
+      state.depth_stencil.depthCompareOp = options.compare;
+      state.rasterization.depthBiasEnable = options.depth_bias != 0.f;
+      state.rasterization.depthBiasConstantFactor = options.depth_bias;
+      state.depth_stencil.stencilTestEnable = options.stencil_test;
+      state.depth_stencil.front.compareOp = state.depth_stencil.back.compareOp = VK_COMPARE_OP_ALWAYS;
+      if (options.blend)
+         state.targets[0] = {.blendEnable = VK_TRUE, .srcColorBlendFactor = options.blend_source, .dstColorBlendFactor = *options.blend, .colorWriteMask = 0xF};
+      state.targets[0].colorWriteMask = options.color_mask;
       const VkViewport viewport = {.width = float(options.size), .height = float(options.size), .maxDepth = 1.f};
       const VkRect2D area = {{0, 0}, {uint32_t(options.size), uint32_t(options.size)}};
       std::vector<VkDynamicState> dynamic = options.dynamic;
@@ -243,7 +283,10 @@ struct Test
       state.dynamic.dynamicStateCount = uint32_t(dynamic.size());
       state.dynamic.pDynamicStates = dynamic.data();
       VkPipelineRenderingCreateInfo rendering = {
-         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .viewMask = options.view_mask, .colorAttachmentCount = 1, .pColorAttachmentFormats = &COLOR, .depthAttachmentFormat = DEPTH};
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .viewMask = options.view_mask, .colorAttachmentCount = 1, .pColorAttachmentFormats = &COLOR, .depthAttachmentFormat = options.has_depth ? DEPTH : VK_FORMAT_UNDEFINED};
+      constexpr VkPipelineCreateFlags2CreateInfoKHR HEAPS = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR, .flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT};
+      if (options.heaps)
+         rendering.pNext = &HEAPS;
       if (!options.pass)
          state.info.pNext = &rendering;
       state.info.flags = options.flags;
@@ -312,7 +355,8 @@ struct Test
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = pass.depth.image,
             .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS}};
-         vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &depth_barrier);
+         if (pass.depth.image)
+            vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &depth_barrier);
          const VkAttachmentLoadOp load = pass.load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
          const VkRenderingAttachmentInfo color = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView = pass.color.view,
@@ -333,7 +377,7 @@ struct Test
             .viewMask = pass.view_mask,
             .colorAttachmentCount = 1,
             .pColorAttachments = &color,
-            .pDepthAttachment = &depth};
+            .pDepthAttachment = pass.depth.image ? &depth : nullptr};
          vkCmdBeginRendering(commands, &rendering);
       }
       if (pass.contents == VK_SUBPASS_CONTENTS_INLINE)
@@ -383,11 +427,18 @@ struct Test
          CopyToBuffer(frame_commands, color, SIZE, SIZE, readback, 0);
          Transition(frame_commands, color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color_layout);
       }
-      if (result.has_scene)
+      if (result.has_scene && result.scene.image)
       {
          Transition(frame_commands, result.scene.image, REST, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
          CopyToBuffer(frame_commands, result.scene.image, SIZE, SIZE, readback, SIZE * SIZE * sizeof(float));
          Transition(frame_commands, result.scene.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, REST);
+      }
+      constexpr VkDeviceSize MASKS = SIZE * SIZE * sizeof(float) * 2;
+      if (result.has_scene && result.scene.masks)
+      {
+         Transition(frame_commands, result.scene.masks, REST, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+         CopyToBuffer(frame_commands, result.scene.masks, SIZE, SIZE, readback, MASKS);
+         Transition(frame_commands, result.scene.masks, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, REST);
       }
       End(frame_commands);
       Submit(frame_commands);
@@ -395,8 +446,10 @@ struct Test
       const auto* vectors = reinterpret_cast<const uint16_t*>(colors + SIZE * SIZE);
       if (color)
          result.color.assign(colors, colors + SIZE * SIZE);
-      for (int i = 0; result.has_scene && i < SIZE * SIZE; i++)
+      for (int i = 0; result.has_scene && result.scene.image && i < SIZE * SIZE; i++)
          result.vectors.push_back({ReadHalf(vectors[i * 2]), ReadHalf(vectors[i * 2 + 1])});
+      for (int i = 0; result.has_scene && result.scene.masks && i < SIZE * SIZE; i++)
+         result.masks.push_back({uint8_t(readback.data[MASKS + size_t(i) * 2]), uint8_t(readback.data[MASKS + size_t(i) * 2 + 1])});
       return result;
    }
 
@@ -414,12 +467,14 @@ struct Test
       const uint64_t start = GetTickCount64();
       for (int i = 0; i < 3 || GetStats().rejected[Create] != 0; i++)
       {
-         if (GetTickCount64() - start > 5'000)
+         if (GetTickCount64() - start > 30'000)
             Fail("the pipelines for the motion vectors aren't made", 0);
          Run(still, VK_NULL_HANDLE);
          if (i > 3)
             Sleep(1);
       }
+      if (const uint64_t took = GetTickCount64() - start; took > 1'000)
+         printf("  the next one's pipelines took %llu ms\n", took); // A driver's compiler beside the PC's other work
       const Recorder moved = scene(true);
       const Result result = Run(moved, color);
       // The next one's begin ends it
@@ -440,7 +495,7 @@ struct Test
 
    static void ExpectVectors(const std::string& what, const Result& result, std::span<const Quad> quads, float background = 0.f, uint32_t columns = 1)
    {
-      if (!result.has_scene)
+      if (result.vectors.empty())
          return Report(false, what, "the scene has no motion vectors");
       int wrong = 0;
       std::string first;
@@ -605,6 +660,7 @@ void TestConstants(Test& test)
    constexpr Quad STILL[] = {{}};
    Test::ExpectVectors("nor has it the marker of what no draw covers", marked, STILL, MARKER);
    Report(marked.scene.has_marker && !still.scene.has_marker, "the scene tells that it has the marker");
+   Report(marked.scene.has_device_depth && !still.scene.has_device_depth, "then it has a depth for the fill to write");
    constexpr Quad CENTER[] = {{}};
    Test::ExpectColor("the game's image is its own", marked.color, CENTER);
 
@@ -710,23 +766,145 @@ void TestBuffers(Test& test)
    SetOptions({.scene = test.plain.depth.image});
 }
 
-// Which only the GPU can write to, without another use
-VkBuffer CreateGpuVertices(VkDeviceSize size)
+// Which only the GPU can write to, without another use than the copies to it
+Buffer CreateGpuBuffer(VkDeviceSize size, VkBufferUsageFlags usage)
 {
-   const VkBufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+   const VkBufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
    const VkBuffer buffer = CREATE(Buffer, info);
    VkMemoryRequirements requirements = {};
    vkGetBufferMemoryRequirements(device, buffer, &requirements);
-   const VkDeviceMemory memory = Allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+   const bool has_address = usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+   constexpr VkMemoryAllocateFlagsInfo WITH_ADDRESS = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+   const VkDeviceMemory memory = Allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, has_address ? &WITH_ADDRESS : nullptr);
    cleanup.push_back([memory] { vkFreeMemory(device, memory, nullptr); });
    Check(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory");
-   return buffer;
+   const VkBufferDeviceAddressInfo info_of_address = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buffer};
+   return {.buffer = buffer, .address = has_address ? vkGetBufferDeviceAddress(device, &info_of_address) : 0};
 }
+
+VkBuffer CreateGpuVertices(VkDeviceSize size) { return CreateGpuBuffer(size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT).buffer; }
 
 void WaitForCopies(VkCommandBuffer commands)
 {
    const VkMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT};
    vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+}
+
+// MotionAddress.vert's constants
+struct Registers
+{
+   float c[64][4] = {};
+};
+
+// Its object at a place from the camera, both in texels. The camera only moves the world: Unreal Engine 3's own matrices don't have its position.
+Registers GetRegisters(int x, int y, int camera_x = 0, int camera_y = 0)
+{
+   Registers registers;
+   for (size_t i = 0; i < 4; i++)
+      registers.c[i][i] = 1.f;
+   const float translation[] = {-2 * camera_x * TEXEL, -2 * camera_y * TEXEL};
+   for (size_t i = 0; i < 3; i++)
+      registers.c[6 + i][i] = 1.f;
+   for (size_t i = 0; i < 2; i++)
+   {
+      registers.c[5][i] = translation[i];
+      registers.c[9][i] = 2 * (i == 0 ? x : y) * TEXEL + translation[i];
+   }
+   registers.c[9][3] = 1.f;
+   for (uint32_t bone = 0; bone < 8; bone++)
+   {
+      for (size_t i = 0; i < 3; i++)
+         registers.c[10 + bone * 3 + i][i] = 1.f;
+   }
+   return registers;
+}
+
+void SetBone(Registers& registers, uint32_t bone, int x, int y)
+{
+   registers.c[10 + bone * 3][3] = 2 * x * TEXEL;
+   registers.c[11 + bone * 3][3] = 2 * y * TEXEL;
+}
+
+// Constants that each draw has at an address of its own, uploaded from a ring before the pass, as DXVK does. Luma reads them as the draws are recorded.
+void TestAddresses(Test& test)
+{
+   constexpr VkPushConstantRange PUSHES = {VK_SHADER_STAGE_VERTEX_BIT, 0, 32};
+   constexpr uint32_t PLACES = 24, PER_FRAME = 4;
+   const VkPipelineLayout layout = CreatePipelineLayout({}, PUSHES);
+   const VkPipeline pipeline = test.CreatePipeline({.vertex = "MotionAddress", .vertex_entry = "main", .layout = layout});
+   const Buffer ring = CreateBuffer(PLACES * sizeof(Registers), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+   const Buffer constants = CreateGpuBuffer(PLACES * sizeof(Registers), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+   const auto copy_buffer = reinterpret_cast<PFN_vkCmdCopyBuffer>(GetDeviceFunction("vkCmdCopyBuffer"));
+   uint32_t place = 0;
+   // A frame's draws of the mesh, each with its constants. With `apart` each has a draw key of its own: objects with the same one can be taken for each other.
+   const auto draw = [&](VkBuffer vertices, uint32_t indices, std::vector<Registers> draws, bool apart = false) -> Recorder {
+      return [&, vertices, indices, draws, apart](VkCommandBuffer commands) {
+         const uint32_t first = place;
+         place = (place + PER_FRAME) % PLACES;
+         for (uint32_t i = 0; i < draws.size(); i++)
+         {
+            const VkBufferCopy region = {(first + i) * sizeof(Registers), (PLACES - 1 - first - i) * sizeof(Registers), sizeof(Registers)};
+            memcpy(ring.data + region.srcOffset, &draws[i], sizeof(Registers));
+            copy_buffer(commands, ring.buffer, constants.buffer, 1, &region);
+         }
+         WaitForCopies(commands);
+         test.BeginPass(commands, test.plain);
+         constexpr VkDeviceSize OFFSET = 0;
+         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+         vkCmdBindVertexBuffers(commands, 0, 1, &vertices, &OFFSET);
+         vkCmdBindIndexBuffer(commands, test.indices.buffer, 0, VK_INDEX_TYPE_UINT16);
+         for (uint32_t i = 0; i < draws.size(); i++)
+         {
+            const VkDeviceAddress address = constants.address + (PLACES - 1 - first - i) * sizeof(Registers);
+            vkCmdPushConstants(commands, layout, VK_SHADER_STAGE_VERTEX_BIT, 16, sizeof(address), &address);
+            vkCmdDrawIndexed(commands, indices, apart ? i + 1 : 1, 0, 0, 0);
+         }
+         vkCmdEndRendering(commands);
+      };
+   };
+   const auto expect = [&](const std::string& what, const Recorder& still, const Recorder& moved, std::span<const Quad> quads) {
+      MotionStats stats;
+      const Result result = test.Move([&](bool is_moved) { return is_moved ? moved : still; }, test.plain.color.image, &stats);
+      Test::ExpectVectors(what, result, quads);
+      return stats;
+   };
+   SetOptions({.scene = test.plain.depth.image, .constants = 3});
+   constexpr Quad MOVED[] = {{2, -4, {-2.f, 4.f}}};
+   MotionStats stats = expect("constants by an address in the push constants", draw(test.quad.buffer, 6, {GetRegisters(0, 0)}), draw(test.quad.buffer, 6, {GetRegisters(2, -4)}), MOVED);
+   Report(stats.matched == 1 && stats.untransformed == 0 && stats.uncopied == 0, "their transform is read from their upload");
+
+   Vertex mesh[8];
+   for (size_t i = 0; i < std::size(mesh); i++)
+   {
+      mesh[i] = QUAD[i % 4];
+      mesh[i].bone = uint32_t(i / 4) * 5;
+   }
+   memcpy(test.cpu_vertices.data, mesh, sizeof(mesh));
+   Registers bones = GetRegisters(0, 0), moved_bones = bones;
+   SetBone(bones, 0, -16, -16);
+   SetBone(bones, 5, 16, 0);
+   SetBone(moved_bones, 0, -12, -8);
+   SetBone(moved_bones, 5, 16, 0);
+   constexpr Quad BONES[] = {{-12, -8, {-4.f, -8.f}}, {16, 0, {}}};
+   expect("bones by an address", draw(test.cpu_vertices.buffer, 12, {bones}), draw(test.cpu_vertices.buffer, 12, {moved_bones}), BONES);
+
+   // The camera moves by the distance of two objects, that stand still: each is where the other one was, from the camera
+   constexpr Quad PASSED[] = {{-16, 0, {16.f, 0.f}}, {0, 0, {16.f, 0.f}}};
+   stats = expect("objects are told apart by their place in the world", draw(test.quad.buffer, 6, {GetRegisters(0, 0), GetRegisters(16, 0)}),
+      draw(test.quad.buffer, 6, {GetRegisters(16, 0, 16), GetRegisters(0, 0, 16)}), PASSED);
+   Report(stats.matched == 2 && stats.untransformed == 0, "both have their last frame");
+   constexpr Quad APPEARED[] = {{-16, 0, {16.f, 0.f}}, {8, 16, {16.f, 0.f}}};
+   stats = expect("one that appears moves with the camera", draw(test.quad.buffer, 6, {GetRegisters(0, 0)}, true),
+      draw(test.quad.buffer, 6, {GetRegisters(0, 0, 16), GetRegisters(24, 16, 16)}, true), APPEARED);
+   Report(stats.matched == 1 && stats.camera_only == 1, "without a last frame of its own");
+
+   // In the uniform buffer, which the CPU has mapped: nothing uploads them
+   SetOptions({.scene = test.plain.depth.image, .constants = 4});
+   stats = test.Expect("constants the CPU writes where the draw reads them", test.plain, [&](VkCommandBuffer commands, bool moved) {
+         test.SetObject(0, moved ? At(2, -4) : At(0, 0));
+         test.DrawQuad(commands, test.uniform); }, MOVED);
+   Report(stats.matched == 1 && stats.untransformed == 0, "their transform is read where it is");
+   SetOptions({.scene = test.plain.depth.image});
 }
 
 // Vertices in the GPU's memory, which the game's commands write
@@ -893,6 +1071,150 @@ void TestIndirect(Test& test)
    }
 }
 
+// One command with several draws has the vectors of each, whichever were one command in the last frame
+void TestMultiDraw(Test& test)
+{
+   if (!CanTest(VK_EXT_MULTI_DRAW_EXTENSION_NAME, "several draws in one"))
+      return;
+   constexpr Quad MOVED[] = {{2, -4, {-2.f, 4.f}}};
+   for (uint32_t i = 0; i < 6; i++)
+      memcpy(test.cpu_vertices.data + i * sizeof(Vertex), &QUAD[INDICES[i]], sizeof(Vertex));
+   for (const bool indexed : {false, true})
+   {
+      const auto draw = [&](VkCommandBuffer commands, bool together) {
+         constexpr VkMultiDrawInfoEXT PLAIN[] = {{0, 3}, {3, 3}};
+         constexpr VkMultiDrawIndexedInfoEXT INDEXED[] = {{0, 3, 0}, {3, 3, 0}};
+         if (!together)
+         {
+            for (const uint32_t first : {0u, 3u})
+            {
+               if (indexed)
+                  vkCmdDrawIndexed(commands, 3, 1, first, 0, 0);
+               else
+                  vkCmdDraw(commands, 3, 1, first, 0);
+            }
+         }
+         else if (indexed)
+            vkCmdDrawMultiIndexedEXT(commands, 2, INDEXED, 1, 0, sizeof(INDEXED[0]), nullptr);
+         else
+            vkCmdDrawMultiEXT(commands, 2, PLAIN, 1, 0, sizeof(PLAIN[0]));
+      };
+      for (const auto& [name, before, now] : {std::tuple("several draws in one", true, true), std::tuple("several draws that were one", true, false), std::tuple("several draws in one that were apart", false, true)})
+      {
+         test.Expect(std::string(name) + (indexed ? ", with indices" : ""), test.plain, [&](VkCommandBuffer commands, bool moved) {
+               test.SetObject(0, moved ? At(2, -4) : At(0, 0));
+               test.Bind(commands, test.uniform, indexed ? test.quad.buffer : test.cpu_vertices.buffer);
+               draw(commands, moved ? now : before); }, MOVED);
+      }
+   }
+   constexpr Quad AFTER[] = {{-14, 0, {}}, {16, 6, {0.f, -6.f}}};
+   test.Expect("a draw after several that are all empty", test.plain, [&](VkCommandBuffer commands, bool moved) {
+         constexpr VkMultiDrawInfoEXT EMPTY[] = {{0, 0}, {0, 0}};
+         test.SetObject(0, At(-14, 0));
+         test.SetObject(1, At(16, moved ? 6 : 0));
+         test.DrawQuad(commands, test.uniform);
+         test.BindSlot(commands, 1);
+         vkCmdDrawMultiEXT(commands, 2, EMPTY, 1, 0, sizeof(EMPTY[0]));
+         vkCmdDrawIndexed(commands, 6, 1, 0, 0, 0); }, AFTER);
+}
+
+// More than Luma keeps for the next frame: the camera's motion is all there is
+void TestLarge(Test& test)
+{
+   constexpr VkDeviceSize LARGE = 5 << 20;
+   const Buffer large = CreateBuffer(LARGE, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+   constexpr VkDescriptorSetLayoutBinding BINDINGS[] = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT}, {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT}};
+   const VkDescriptorSetLayout set_layout = CreateSetLayout(BINDINGS, VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR);
+   const VkPipelineLayout layout = CreatePipelineLayout({&set_layout, 1});
+   const VkPipeline instanced = test.CreatePipeline({.vertex = "MotionInstancedVS", .layout = layout});
+   // The object moves by 4 texels, the camera by 2
+   constexpr Quad CAMERA_ONLY[] = {{6, 0, {-2.f, 0.f}}};
+   MotionStats stats = test.Expect("the camera's motion for an object in a buffer above 4 MB", test.plain, [&](VkCommandBuffer commands, bool moved) {
+         test.SetObject(0, At(0, 0, 0.f, moved ? 2 : 0));
+         memcpy(large.data, At(moved ? 4 : 0, 0).world, sizeof(Object::world));
+         const VkDescriptorBufferInfo buffers[] = {{test.uniforms.buffer, 0, sizeof(Object)}, {large.buffer, 0, VK_WHOLE_SIZE}};
+         std::array<VkWriteDescriptorSet, 2> writes;
+         for (uint32_t i = 0; i < writes.size(); i++)
+            writes[i] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = i, .descriptorCount = 1, .descriptorType = BINDINGS[i].descriptorType, .pBufferInfo = &buffers[i]};
+         constexpr VkDeviceSize OFFSET = 0;
+         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, instanced);
+         vkCmdBindVertexBuffers(commands, 0, 1, &test.quad.buffer, &OFFSET);
+         vkCmdBindIndexBuffer(commands, test.indices.buffer, 0, VK_INDEX_TYPE_UINT16);
+         vkCmdPushDescriptorSetKHR(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, uint32_t(writes.size()), writes.data());
+         vkCmdDrawIndexed(commands, 6, 1, 0, 0, 0); }, CAMERA_ONLY);
+   Report(stats.matched == 1 && stats.uncopied == 1 && luma_motion.Refusals("more than 4 MB of a buffer") > 1, "it's counted, and told with the reason");
+
+   // What is pushed is kept, whatever the size of the buffer next to it
+   struct Pushes // MotionPlace.vert's
+   {
+      std::array<float, 16> camera = GetCamera(0);
+      float place[2] = {};
+      float time = 0.f, unused = 0.f;
+      VkDeviceAddress address = 0;
+
+      static std::array<float, 16> GetCamera(int x) { return std::to_array(At(0, 0, 0.f, x).camera); }
+   };
+
+   constexpr VkPushConstantRange PUSHES = {VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Pushes)};
+   const VkPipelineLayout place_layout = CreatePipelineLayout({}, PUSHES);
+   const VkPipeline place = test.CreatePipeline({.vertex = "MotionPlace", .vertex_entry = "main", .layout = place_layout});
+   const Buffer rows = CreateBuffer(LARGE, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+   const VkBufferDeviceAddressInfo rows_info = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = rows.buffer};
+   const VkDeviceAddress rows_address = vkGetBufferDeviceAddress(device, &rows_info);
+
+   // How far each moves, in texels
+   struct Case
+   {
+      const char* what;
+      int place, camera, pushed_camera;
+      bool other_address;
+      uint32_t constants; // MotionOptions::constants
+      bool is_matched;
+   };
+
+   constexpr Case CASES[] = {{"a pushed place next to the address of a buffer above 4 MB", 4, 0, 0, false, 1, true},
+      {"nothing but another address", 0, 0, 0, true, 1, false},
+      {"the camera's motion for a camera in that buffer, next to a pushed time", 0, 4, 0, false, 0, false},
+      {"a pushed place and a pushed camera next to that buffer", 2, 0, 4, false, 2, true}};
+   for (const Case& tried : CASES)
+   {
+      SetOptions({.scene = test.plain.depth.image, .constants = tried.constants});
+      const int distance = tried.place + tried.camera + tried.pushed_camera;
+      const Quad quads[] = {{distance, 0, {-float(distance), 0.f}}};
+      stats = test.Expect(tried.what, test.plain, [&](VkCommandBuffer commands, bool moved) {
+            const std::array<float, 16> camera = Pushes::GetCamera(moved ? tried.camera : 0);
+            for (size_t i = 0; i < 2; i++)
+               memcpy(rows.data + i * sizeof(camera), camera.data(), sizeof(camera));
+            if (tried.constants == 0)
+               luma_motion.SetCamera(camera.data());
+            Pushes pushes = {.camera = Pushes::GetCamera(moved ? tried.pushed_camera : 0),
+               .place = {moved ? 2 * tried.place * TEXEL : 0.f},
+               .time = moved && !tried.other_address ? 1.f : 0.f,
+               .address = rows_address + (moved && tried.other_address ? sizeof(camera) : 0)};
+            constexpr VkDeviceSize OFFSET = 0;
+            vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, place);
+            vkCmdBindVertexBuffers(commands, 0, 1, &test.quad.buffer, &OFFSET);
+            vkCmdBindIndexBuffer(commands, test.indices.buffer, 0, VK_INDEX_TYPE_UINT16);
+            vkCmdPushConstants(commands, place_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pushes), &pushes);
+            vkCmdDrawIndexed(commands, 6, 1, 0, 0, 0); }, quads);
+      Report(stats.uncopied == 1 && stats.matched == uint32_t(tried.is_matched), tried.is_matched ? "it has its last frame" : "it has no last frame");
+   }
+
+   SetOptions({.scene = test.plain.depth.image, .previous_vertices = true});
+   stats = test.Expect("the camera's motion for vertices above 4 MB", test.plain, [&](VkCommandBuffer commands, bool moved) {
+         test.SetObject(0, At(0, 0, 0.f, moved ? 2 : 0));
+         for (size_t i = 0; i < std::size(QUAD); i++)
+         {
+            Vertex vertex = QUAD[i];
+            vertex.position[0] += moved ? 8 * TEXEL : 0.f;
+            memcpy(large.data + i * sizeof(vertex), &vertex, sizeof(vertex));
+         }
+         test.Bind(commands, test.uniform, large.buffer);
+         vkCmdDrawIndexed(commands, 6, 1, 0, 0, 0); }, CAMERA_ONLY);
+   Report(stats.matched == 1 && stats.previous_vertices == 0 && luma_motion.Refusals("more than 4 MB of vertices") > 1, "they are counted, and told with the reason");
+   SetOptions({.scene = test.plain.depth.image});
+}
+
 // ---- Whose the vectors are ----
 
 void TestObjects(Test& test)
@@ -907,6 +1229,25 @@ void TestObjects(Test& test)
          test.BindSlot(commands, 1);
          vkCmdDrawIndexed(commands, 6, 1, 0, 0, 0); }, TWO);
    Report(stats.matched == 2 && stats.draws == 2, "each has its own last one");
+
+   // Without a transform the first one drawn would have the last one's
+   const VkPipeline push = test.CreatePipeline({.vertex = "MotionPushVS"});
+   for (const uint32_t constants : {5u, 6u})
+   {
+      SetOptions({.scene = test.plain.depth.image, .constants = constants});
+      stats = test.Expect(constants == 5 ? "the same with transforms that the module finds" : "and with the config's, where the module finds none", test.plain, [&](VkCommandBuffer commands, bool moved) {
+            Object objects[] = {At(moved ? -14 : -16, 0), At(16, moved ? 6 : 0)};
+            if (moved)
+               std::swap(objects[0], objects[1]);
+            test.Bind(commands, push, test.quad.buffer);
+            for (const Object& object : objects)
+            {
+               vkCmdPushConstants(commands, test.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(object), &object);
+               vkCmdDrawIndexed(commands, 6, 1, 0, 0, 0);
+            } }, TWO);
+      Report(stats.matched == 2 && stats.untransformed == 0, "each has its own last one and its transform");
+   }
+   SetOptions({.scene = test.plain.depth.image});
 
    constexpr Quad HIDDEN[] = {{4, 0, {-4.f, 0.f}}, {-2, 0, {2.f, 0.f}}};
    test.Expect("only what is seen writes", test.plain, [&](VkCommandBuffer commands, bool moved) {
@@ -973,6 +1314,10 @@ void TestCameras(Test& test)
    constexpr Quad FIRST[] = {{-12, 0, {-4.f, 0.f}}, {13, 0, {}}};
    Test::ExpectVectors("a new object of another camera has none", move(false, &stats), FIRST);
    Report(stats.other_camera == 1, "it's counted");
+   SetOptions({.scene = test.plain.depth.image, .rounded_cameras = true});
+   constexpr Quad CLOSE[] = {{-12, 0, {-4.f, 0.f}}, {13, 0, {-4.f, 0.f}}};
+   Test::ExpectVectors("unless the game takes it for the same", move(false, &stats), CLOSE);
+   Report(stats.camera_only == 1 && stats.other_camera == 0, "it's counted");
    SetOptions({.scene = test.plain.depth.image, .can_fill = true, .frame_camera_only = true});
    result = move(false, &stats);
    Test::ExpectVectors("nor does it write with frame_camera_only", result, std::span(FIRST).first(1), MARKER);
@@ -1089,6 +1434,314 @@ void TestScaled(Test& test)
 }
 
 // ---- Frames ----
+
+// Alpha blended draws have their own vectors, blended by their alpha: nothing at 0.4 of it, all at 0.6
+void TestBlended(Test& test)
+{
+   const VkImage scene = test.plain.depth.image;
+   constexpr VkBlendFactor OVER = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+   const VkPipeline dense = test.CreatePipeline({.pixel = "MotionDensePS", .depth_write = false, .blend = OVER});
+   const VkPipeline half = test.CreatePipeline({.pixel = "MotionHalfPS", .depth_write = false, .blend = OVER});
+
+   struct Drawn
+   {
+      VkPipeline pipeline;
+      std::array<int, 2> from, to;
+      float z = 0.f;
+   };
+
+   const auto draw = [&](std::span<const Drawn> draws) {
+      return [&test, draws](VkCommandBuffer commands, bool moved) {
+         for (uint32_t i = 0; i < draws.size(); i++)
+         {
+            const std::array<int, 2>& place = moved ? draws[i].to : draws[i].from;
+            test.SetObject(i, At(place[0], place[1], draws[i].z));
+            test.Bind(commands, draws[i].pipeline, test.quad.buffer);
+            test.BindSlot(commands, i);
+            vkCmdDrawIndexed(commands, 6, 1, 0, 0, 0);
+         }
+      };
+   };
+   SetOptions({.scene = scene});
+   constexpr Quad MOVED[] = {{2, -4, {-2.f, 4.f}}};
+   const Drawn alone[] = {{dense, {0, 0}, {2, -4}}};
+   test.Expect("blended: a dense one's own motion", test.plain, draw(alone), MOVED);
+   const Drawn over[] = {{test.uniform, {0, 0}, {2, -4}}, {half, {-2, 0}, {2, -4}, -0.25f}, {half, {-16, 0}, {-16, 2}}};
+   constexpr Quad OVER_ALL[] = {{2, -4, {-3.f, 4.f}}, {-16, 2, {0.f, -1.f}}};
+   test.Expect("blended: half of its motion and half of what's behind it", test.plain, draw(over), OVER_ALL);
+   const Drawn behind[] = {{dense, {-2, 0}, {2, -4}}, {test.uniform, {0, 0}, {2, -4}, -0.25f}};
+   test.Expect("blended: not where the scene is in front", test.plain, draw(behind), MOVED);
+   const VkPipeline written = test.CreatePipeline({.pixel = "MotionDensePS", .blend = OVER});
+   const Drawn writing[] = {{test.uniform, {-2, 0}, {2, -4}}, {written, {0, 0}, {2, -4}, -0.25f}};
+   test.Expect("blended: one that writes its depth", test.plain, draw(writing), MOVED);
+   const VkPipeline varying = test.CreatePipeline({.vertex = "MotionVaryingVS", .pixel = "MotionVaryingPS", .depth_write = false, .blend = OVER});
+   const Drawn varied[] = {{varying, {0, 0}, {2, -4}}};
+   constexpr Quad HALVED[] = {{2, -4, {-1.f, 2.f}}};
+   test.Expect("blended: an alpha from the vertex shader", test.plain, draw(varied), HALVED);
+   const VkPipeline thin = test.CreatePipeline({.pixel = "MotionGlassPS", .depth_write = false, .blend = OVER});
+   const Drawn faint[] = {{thin, {0, 0}, {2, -4}}};
+   test.Expect("blended: nothing of a faint one", test.plain, draw(faint), {});
+   const VkPipeline added = test.CreatePipeline({.pixel = "MotionDensePS", .depth_write = false, .blend = VK_BLEND_FACTOR_ONE});
+   const Drawn adding[] = {{added, {0, 0}, {2, -4}}};
+   Report(test.Expect("blended: nothing of one that adds", test.plain, draw(adding), {}).rejected[Blend] == 1, "it's counted as one");
+
+   // Opaque ones by the same rules
+   const VkPipeline decal = test.CreatePipeline({.pixel = "MotionCutPS", .depth_write = false});
+   const Drawn cut[] = {{decal, {0, 0}, {2, -4}}};
+   const Result decals = test.Move([&](bool moved) { return test.InPass(test.plain, [&, moved](VkCommandBuffer commands) { draw(cut)(commands, moved); }); }, VK_NULL_HANDLE);
+   Test::ExpectVectors("an opaque draw that leaves no depth, but where it discards", decals, MOVED, 0.f, 2);
+   const VkPipeline colorless = test.CreatePipeline({.color_mask = 0});
+   const Drawn unseen[] = {{colorless, {0, 0}, {2, -4}}};
+   Report(test.Expect("nothing of a draw that writes no color", test.plain, draw(unseen), {}).rejected[Blend] == 1, "it's counted as one too");
+
+   // Its depth is half of the vertex shader's: only its own code finds it again
+   const VkPipeline own_depth = test.CreatePipeline({.pixel = "MotionDepthPS"});
+   const Drawn deep[] = {{own_depth, {0, 0}, {2, -4}}};
+   test.Expect("an opaque draw whose pixel shader writes the depth", test.plain, draw(deep), MOVED);
+
+   SetOptions({.scene = scene, .excludes_blended = true});
+   const Drawn excluded[] = {{test.uniform, {-2, 0}, {2, -4}}, {dense, {0, 0}, {2, -4}, -0.25f}};
+   constexpr Quad FLOOR[] = {{2, -4, {-4.f, 4.f}}};
+   Report(test.Expect("blended: what's behind an excluded pixel shader", test.plain, draw(excluded), FLOOR).rejected[Blend] == 1, "it's counted as well");
+
+   // The texels no draw wrote have their marker until the fill, which has to come first
+   constexpr VkImageUsageFlags COLOR_USAGE = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, DEPTH_USAGE = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+   PassOptions plain = {.color = CreateTarget(COLOR, VK_IMAGE_ASPECT_COLOR_BIT, COLOR_USAGE), .depth = CreateTarget(DEPTH, VK_IMAGE_ASPECT_DEPTH_BIT, DEPTH_USAGE)};
+   PassOptions baked = {.pass = test.baked.pass, .color = CreateTarget(COLOR, VK_IMAGE_ASPECT_COLOR_BIT, COLOR_USAGE), .depth = CreateTarget(DEPTH_STENCIL, VK_IMAGE_ASPECT_DEPTH_BIT, DEPTH_USAGE)}; // As the fill reads it
+   const VkImageView views[] = {baked.color.view, baked.depth.view};
+   baked.framebuffer = CreateFramebuffer(baked.pass, SIZE, SIZE, views);
+   for (const PassOptions* pass : {&plain, &baked})
+   {
+      const VkPipeline floor = test.CreatePipeline({.pass = pass->pass});
+      const VkPipeline smoke = test.CreatePipeline({.pixel = "MotionHalfPS", .pass = pass->pass, .depth_write = false, .blend = OVER});
+      SetOptions({.scene = pass->depth.image, .can_fill = true, .fills_before_blend = true});
+      const Drawn filled[] = {{floor, {0, 0}, {2, -4}}, {smoke, {-2, 0}, {2, -4}, -0.25f}, {smoke, {-16, 0}, {-16, 2}}, {floor, {16, 0}, {16, 2}}};
+      constexpr Quad FILLED[] = {{2, -4, {-3.f, 4.f}}, {-16, 2, {1.5f, 0.5f}}, {16, 2, {0.f, -2.f}}};
+      const auto run = [&](bool moved) { return test.InPass(*pass, [&, moved](VkCommandBuffer commands) { draw(filled)(commands, moved); }); };
+      // The fill's shader is compiled in the background
+      for (const uint64_t start = GetTickCount64(); luma_motion.Fills() == 0 && GetTickCount64() - start < 10'000;)
+         test.Run(run(false), VK_NULL_HANDLE);
+      const Result result = test.Move(run, VK_NULL_HANDLE);
+      luma_motion.Fills();
+      test.Run(run(true), VK_NULL_HANDLE);
+      const uint32_t count = luma_motion.Fills();
+      const std::string where = pass->pass ? " in a render pass" : "";
+      Test::ExpectVectors("blended: over the camera's motion" + where, result, FILLED, 3.f * TEXEL);
+      Report(count == 1, "one fill for a frame" + where, std::to_string(count));
+   }
+   SetOptions({.scene = scene});
+}
+
+// The masks of the texels from column `left` to `right`, in the rows of the quads (8 texels around the center)
+struct MaskArea
+{
+   int left = 0, right = 0; // From the center
+   std::array<uint8_t, 2> value = {};
+};
+
+void TestMasks(Test& test)
+{
+   const VkImage scene = test.plain.depth.image;
+   const VkPipeline glass = test.CreatePipeline({.pixel = "MotionGlassPS", .depth_write = false, .blend = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA});
+   const VkPipeline glow = test.CreatePipeline({.pixel = "MotionGlassPS", .depth_write = false, .blend = VK_BLEND_FACTOR_ONE});
+   const VkPipeline untested = test.CreatePipeline({.pixel = "MotionGlassPS", .depth_test = false, .depth_write = false, .blend = VK_BLEND_FACTOR_ONE});
+   const VkPipeline solid = test.CreatePipeline({.pixel = "MotionGlassPS", .blend = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA});
+   const VkPipeline thin = test.CreatePipeline({.pixel = "MotionNoAlphaPS", .depth_write = false, .blend = VK_BLEND_FACTOR_ONE});
+   // 3 / (1 + 3) of the strongest channel, times the alpha
+   constexpr std::array<uint8_t, 2> ALPHA = {64, 64}, ADDITIVE = {48, 0};
+
+   struct Drawn
+   {
+      VkPipeline pipeline;
+      int x;
+      float z;
+   };
+
+   const PassOptions* pass = &test.plain;
+   const auto run = [&](std::span<const Drawn> draws, uint32_t masks, MotionStats* stats) {
+      const Recorder recorder = test.InPass(*pass, [&, draws](VkCommandBuffer commands) {
+         for (uint32_t i = 0; i < draws.size(); i++)
+         {
+            test.SetObject(i, At(draws[i].x, 0, draws[i].z));
+            vkCmdSetDepthCompareOp(commands, VK_COMPARE_OP_LESS); // For a pipeline that has it dynamic
+            test.Bind(commands, draws[i].pipeline, test.quad.buffer);
+            test.BindSlot(commands, i);
+            vkCmdDrawIndexed(commands, 6, 1, 0, 0, 0);
+         }
+      });
+      Result result;
+      const uint64_t start = GetTickCount64();
+      do
+      {
+         result = test.Run(recorder, pass->color.image);
+         test.Run(recorder, VK_NULL_HANDLE);
+         *stats = Test::GetStats();
+      } while ((stats->reactive < masks || stats->rejected[Create] != 0) && GetTickCount64() - start < 5'000);
+      return result;
+   };
+   const auto expect = [&](const std::string& what, std::span<const Drawn> draws, uint32_t masks, std::span<const MaskArea> areas) {
+      MotionStats stats;
+      const Result result = run(draws, masks, &stats);
+      int wrong = 0;
+      std::string first;
+      for (int i = 0; i < SIZE * SIZE && !result.masks.empty(); i++)
+      {
+         const int x = i % SIZE - SIZE / 2, y = i / SIZE - SIZE / 2;
+         std::array<uint8_t, 2> wanted = {};
+         for (const MaskArea& area : areas)
+         {
+            if (x >= area.left && x < area.right && y >= -SIZE / 8 && y < SIZE / 8)
+               wanted = area.value;
+         }
+         const std::array<uint8_t, 2>& found = result.masks[size_t(i)];
+         if (std::abs(found[0] - wanted[0]) > 1 || std::abs(found[1] - wanted[1]) > 1)
+         {
+            if (wrong++ == 0)
+               first = std::to_string(found[0]) + ", " + std::to_string(found[1]) + " instead of " + std::to_string(wanted[0]) + ", " + std::to_string(wanted[1]) + " at " + std::to_string(x) + ", " + std::to_string(y);
+         }
+      }
+      Report(result.scene.has_targets && !result.masks.empty() && wrong == 0 && stats.reactive == masks, what,
+         result.masks.empty() ? "no masks" : std::to_string(stats.reactive) + " draws, " + std::to_string(wrong) + " texels are wrong, the first one " + first);
+      return result;
+   };
+   SetOptions({.scene = scene, .masks = true, .excludes_blended = true});
+   constexpr int HALF_QUAD = SIZE / 8;
+   const Drawn covered[] = {{test.uniform, 0, 0.f}, {glass, 0, -0.25f}};
+   constexpr MaskArea WHOLE[] = {{-HALF_QUAD, HALF_QUAD, ALPHA}};
+   const Result over = expect("masks: an alpha blended draw writes its alpha to both", covered, 1, WHOLE);
+   constexpr Quad STILL[] = {{}};
+   Test::ExpectVectors("and no motion vectors", over, STILL);
+   Report(!over.color.empty() && over.color[SIZE * SIZE / 2 + SIZE / 2] == 3.f * 0.25f + 0.5f * 0.75f, "the game's image has it once");
+   const Drawn added[] = {{glow, 0, 0.f}};
+   constexpr MaskArea ADDED[] = {{-HALF_QUAD, HALF_QUAD, ADDITIVE}};
+   expect("masks: one that only adds writes how bright it is, tonemapped", added, 1, ADDED);
+   const Drawn both[] = {{glass, 0, 0.f}, {glow, 4, 0.f}, {glass, 0, 0.f}};
+   constexpr MaskArea BOTH[] = {{HALF_QUAD, HALF_QUAD + 4, ADDITIVE}, {-HALF_QUAD, HALF_QUAD, ALPHA}};
+   expect("masks: the strongest one of those over each other", both, 3, BOTH);
+   const Drawn behind[] = {{glass, 4, 0.f}, {test.uniform, 0, -0.25f}};
+   constexpr MaskArea BEHIND[] = {{HALF_QUAD, HALF_QUAD + 4, ALPHA}};
+   expect("masks: none where the scene is in front", behind, 1, BEHIND);
+   const Drawn opaque[] = {{test.uniform, 0, 0.f}, {untested, 8, 0.f}};
+   expect("masks: none of opaque draws and those without a depth test, and nothing left of the last frame", opaque, 0, {});
+   SetOptions({.scene = scene});
+   const VkPipeline near_scene = test.CreatePipeline({.depth_bias = -1000.f});
+   constexpr Quad MOVED[] = {{4, 2, {-4.f, -2.f}}};
+   test.Expect("motion vectors of a draw with a depth bias", test.plain, [&](VkCommandBuffer commands, bool moved) {
+         test.SetObject(0, moved ? At(4, 2) : At(0, 0));
+         test.DrawQuad(commands, near_scene); }, MOVED);
+   // The first frame has no last one of a draw: only its camera's motion
+   SetOptions({.scene = scene, .masks = true, .masks_unmatched = true});
+   const Drawn moving[] = {{solid, 0, 0.f}, {glass, 0, -0.25f}};
+   MotionStats stats;
+   run(moving, 0, &stats);
+   expect("masks: none of alpha blended draws with their own motion", moving, 0, {});
+   for (const uint32_t indices : {3u, 6u})
+   {
+      const Recorder jump = test.InPass(test.plain, [&, indices](VkCommandBuffer commands) {
+         // Another count of indices than the last frame's draw had: it isn't the same object
+         test.SetObject(0, At(0, 0));
+         test.Bind(commands, glass, test.quad.buffer);
+         vkCmdDrawIndexed(commands, indices, 1, 0, 0, 0);
+      });
+      const Result result = test.Run(jump, VK_NULL_HANDLE);
+      constexpr size_t INSIDE = (SIZE / 2 - 4) * SIZE + SIZE / 2 + 4; // Both triangles or the first one
+      Report(!result.masks.empty() && std::abs(result.masks[INSIDE][0] - ALPHA[0]) <= 1, "masks: one of an alpha blended draw without a last frame", result.masks.empty() ? "no masks" : std::to_string(result.masks[INSIDE][0]));
+   }
+   SetOptions({.scene = scene, .masks = true, .masks_unmatched = true, .unmasked_depth_writes = true});
+   const Recorder jump = test.InPass(test.plain, [&](VkCommandBuffer commands) {
+      test.SetObject(0, At(0, 0));
+      test.Bind(commands, solid, test.quad.buffer);
+      vkCmdDrawIndexed(commands, 9, 1, 0, 0, 0);
+   });
+   test.Run(jump, VK_NULL_HANDLE);
+   test.Run(test.InPass(test.plain, [](VkCommandBuffer) {}), VK_NULL_HANDLE);
+   stats = Test::GetStats();
+   Report(stats.draws == 1 && stats.matched == 0 && stats.reactive == 0, "masks: none of an unmatched one that writes its depth, with unmasked_depth_writes");
+
+   SetOptions({.scene = scene, .masks = true, .excludes_blended = true});
+   const Drawn without_alpha[] = {{thin, 0, 0.f}};
+   expect("masks: none of a shader that writes no alpha", without_alpha, 0, {});
+
+   // The options
+   constexpr VkBlendFactor ONE = VK_BLEND_FACTOR_ONE, OVER = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+   constexpr std::array<uint8_t, 2> BRIGHT = {191, 0}, COVERING = {191, 64};
+   constexpr MaskArea WHOLE_BRIGHT[] = {{-HALF_QUAD, HALF_QUAD, BRIGHT}}, WHOLE_COVERING[] = {{-HALF_QUAD, HALF_QUAD, COVERING}};
+   const VkPipeline light = test.CreatePipeline({.pixel = "MotionGlassPS", .depth_write = false, .blend = ONE, .blend_source = ONE});
+   const VkPipeline lit = test.CreatePipeline({.pixel = "MotionGlassPS", .depth_write = false, .blend = ONE, .blend_source = ONE, .stencil_test = true});
+   const Drawn lights[] = {{light, 0, 0.f}, {lit, 16, 0.f}};
+   SetOptions({.scene = scene, .masks = true});
+   expect("masks: none of draws blended ONE / ONE", lights, 0, {});
+   SetOptions({.scene = scene, .masks = true, .masks_added = true});
+   expect("masks: with additive_one_mask how bright they are, but of those that test the stencil", lights, 1, WHOLE_BRIGHT);
+   const VkPipeline written = test.CreatePipeline({.pixel = "MotionGlassPS", .blend = ONE});
+   const Drawn writes[] = {{glow, 0, 0.f}, {written, 16, 0.f}};
+   const VkPipeline dynamic = test.CreatePipeline({.pixel = "MotionGlassPS", .compare = VK_COMPARE_OP_NEVER, .blend = ONE, .dynamic = {VK_DYNAMIC_STATE_DEPTH_COMPARE_OP}});
+   // Towards the camera: without the bias its masks would be behind what it wrote
+   const VkPipeline biased = test.CreatePipeline({.pixel = "MotionGlassPS", .depth_bias = -1000.f, .blend = ONE});
+   const Drawn own_depth[] = {{written, -16, 0.f}, {dynamic, 0, 0.f}, {biased, 16, 0.f}};
+   constexpr MaskArea OWN_DEPTH[] = {{-16 - HALF_QUAD, 16 + HALF_QUAD, ADDITIVE}};
+   SetOptions({.scene = scene, .masks = true});
+   expect("masks: those of draws that write their depth: with a fixed test, a dynamic one and a depth bias", own_depth, 3, OWN_DEPTH);
+   SetOptions({.scene = scene, .masks = true, .unmasked_depth_writes = true});
+   expect("masks: with unmasked_depth_writes none of draws that write their depth", writes, 1, ADDED);
+   SetOptions({.scene = scene, .masks = true, .mask_patch = 4}); // MaskPremultiplied
+   expect("masks: the one the game chooses, by the blend and the depth", writes, 1, WHOLE_COVERING);
+   SetOptions({.scene = scene, .masks = true, .mask_patch = 5}); // Blended
+   expect("masks: not by a patch that writes none", added, 0, {});
+   SetOptions({.scene = scene, .masks = true, .mask_patch = 7}); // Game0
+   expect("masks: with the game's own patch", added, 1, WHOLE_BRIGHT);
+   const auto refuse = [&](const char* reason, std::span<const Drawn> draws) {
+      const uint64_t start = GetTickCount64();
+      while (luma_motion.Refusals(reason) == 0 && GetTickCount64() - start < 5'000)
+         run(draws, 0, &stats);
+      Report(luma_motion.Refusals(reason) == 1 && stats.reactive == 0, std::string("masks: refused, ") + reason);
+   };
+   SetOptions({.scene = scene, .masks = true, .mask_patch = 8}); // Game1
+   refuse("the test refuses its patch", added);
+   const auto create_deep = [&] { return test.CreatePipeline({.pixel = "MotionDepthPS", .depth_write = false, .blend = ONE}); };
+   const Drawn deep[] = {{create_deep(), 0, 0.f}}, deep_too[] = {{create_deep(), 0, 0.f}};
+   SetOptions({.scene = scene, .masks = true});
+   refuse("its pixel shader writes the depth", deep);
+   SetOptions({.scene = scene, .masks = true, .mask_targets_only = false});
+   constexpr MaskArea DEEP[] = {{-HALF_QUAD, HALF_QUAD, {43, 0}}}; // 0.5 / 1.5 * 0.5
+   expect("masks: one of a pixel shader that writes the depth, without mask_targets_only", deep_too, 1, DEEP);
+
+   // Luma's file in place of the pixel shader: 0.75 for an alpha of 0.25
+   const Drawn replaced[] = {{test.CreatePipeline({.pixel = "MotionReplacedPS", .depth_write = false, .blend = OVER}), 0, 0.f}};
+   constexpr MaskArea OF_FILE[] = {{-HALF_QUAD, HALF_QUAD, {191, 191}}};
+   SetOptions({.scene = scene, .masks = true, .excludes_blended = true});
+   expect("masks: from the game's code of a replaced pixel shader", replaced, 1, WHOLE);
+   SetOptions({.scene = scene, .masks = true, .patches_files = true, .excludes_blended = true});
+   expect("masks: from its file, for a shader the game says", replaced, 1, OF_FILE);
+   const Drawn reading[] = {{test.CreatePipeline({.pixel = "MotionLumaPS", .depth_write = false, .blend = OVER}), 0, 0.f}};
+   expect("masks: from the game's code for a file that reads Luma's cbuffers", reading, 1, WHOLE);
+   Report(luma_motion.Refusals("reads Luma's cbuffers or textures") > 0, "it's told");
+
+   SetOptions({.scene = scene, .pass = 3, .masks = true}); // Unmasked
+   const Drawn second[] = {{test.uniform, 0, 0.f}, {glow, 0, -0.25f}};
+   const Result unmasked = expect("masks: none in a pass for the motion vectors alone", second, 0, {});
+   Test::ExpectVectors("which it has", unmasked, STILL);
+
+   // The masks alone, of a game with its own motion vectors
+   luma_motion.Release();
+   SetOptions({.scene = scene, .masks_only = true, .masks = true});
+   const VkPipeline cover = test.CreatePipeline({.pixel = "MotionGlassPS", .depth_write = false, .blend = OVER, .blend_source = ONE});
+   const Drawn hidden[] = {{glass, 4, 0.f}, {cover, 20, 0.f}, {test.uniform, 0, -0.25f}, {untested, -4, 0.f}};
+   constexpr MaskArea HIDDEN[] = {{HALF_QUAD, HALF_QUAD + 4, ALPHA}, {20 - HALF_QUAD, 20 + HALF_QUAD, COVERING}, {-4 - HALF_QUAD, HALF_QUAD - 4, ADDITIVE}};
+   const Result alone = expect("the masks alone, behind the scene and without a depth test", hidden, 3, HIDDEN);
+   Report(alone.has_scene && !alone.scene.image && Test::GetStats().draws == 0, "it has no motion vectors");
+   const PassOptions flat = {.color = test.plain.color};
+   const PipelineOptions without_depth = {.pixel = "MotionGlassPS", .depth_test = false, .depth_write = false, .blend = OVER, .has_depth = false};
+   const Drawn drawn_flat[] = {{test.CreatePipeline(without_depth), 0, 0.f}};
+   pass = &flat;
+   SetOptions({.scene = flat.color.image, .masks_only = true, .masks = true});
+   expect("the masks alone, in a pass without a depth", drawn_flat, 1, WHOLE);
+   pass = &test.plain;
+
+   SetOptions({.scene = scene});
+   const Result off = run(covered, 0, &stats);
+   Report(off.has_scene && off.scene.masks == VK_NULL_HANDLE && !off.scene.has_targets && stats.reactive == 0, "without an upscaler that reads them there are no masks");
+}
 
 void TestFrames(Test& test)
 {
@@ -1253,14 +1906,16 @@ void TestRefusedPipelines(Test& test, uint32_t max_sets)
       const VkPipeline pipeline = test.CreatePipeline(pipeline_options);
       ExpectRefusal(test, reason, test.InPass(pass, [&](VkCommandBuffer commands) {
          vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-         if (!pipeline_options.layout)
+         if (!pipeline_options.layout && !pipeline_options.heaps)
             test.BindSlot(commands, 0);
          constexpr VkDeviceSize OFFSET = 0;
          vkCmdBindVertexBuffers(commands, 0, 1, &test.quad.buffer, &OFFSET);
          vkCmdBindIndexBuffer(commands, test.indices.buffer, 0, VK_INDEX_TYPE_UINT16);
          if (set)
             set(commands);
-         if (pipeline_options.vertices)
+         if (pipeline_options.vertex_stage == VK_SHADER_STAGE_MESH_BIT_EXT)
+            vkCmdDrawMeshTasksEXT(commands, 1, 1, 1);
+         else if (pipeline_options.vertices)
             vkCmdDrawIndexed(commands, 6, 1, 0, 0, 0);
          else
             vkCmdDraw(commands, 6, 1, 0, 0);
@@ -1270,7 +1925,9 @@ void TestRefusedPipelines(Test& test, uint32_t max_sets)
    expect("a geometry shader", {.stages = {{VK_SHADER_STAGE_GEOMETRY_BIT, "MotionGS"}}});
    expect("tessellation shaders",
       {.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, .stages = {{VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, "MotionHS"}, {VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, "MotionDS"}}});
+   SetOptions({.scene = test.plain.depth.image, .targets_only = true});
    expect("its pixel shader writes the depth", {.pixel = "MotionDepthPS"});
+   SetOptions({.scene = test.plain.depth.image});
    expect("it writes to memory", {.vertex = "MotionWritingVS", .vertices = false});
    expect("its vertex shader is replaced", {.vertex = "MotionReplacedVS", .vertices = false});
    expect("several viewports", {.rects = 2}, [](VkCommandBuffer commands) {
@@ -1294,6 +1951,10 @@ void TestRefusedPipelines(Test& test, uint32_t max_sets)
    const VkPipelineLayout empty = CreatePipelineLayout({});
    if (CanTest(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME, "refused: descriptor buffers"))
       expect("descriptor buffers", {.vertex = "MotionPlainVS", .layout = empty, .vertices = false, .flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT});
+   if (CanTest(VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME, "refused: descriptor heaps"))
+      expect("descriptor heaps", {.vertex = "MotionPlainVS", .vertices = false, .heaps = true});
+   if (CanTest(VK_EXT_MESH_SHADER_EXTENSION_NAME, "refused: a mesh shader"))
+      expect("a mesh shader", {.vertex = "MotionMS", .vertex_stage = VK_SHADER_STAGE_MESH_BIT_EXT, .vertices = false});
    const std::vector<VkDescriptorSetLayout> sets(max_sets, CreateSetLayout({}));
    expect("descriptor sets and the device has no more", {.vertex = "MotionPlainVS", .layout = CreatePipelineLayout(sets), .vertices = false});
 
@@ -1305,18 +1966,110 @@ void TestRefusedPipelines(Test& test, uint32_t max_sets)
       Report(stats.rejected[reason] == 1 && stats.draws == 0, std::string("no vectors for ") + what);
    };
    count("a draw without a depth test", DepthTest, {.depth_test = false});
-   count("a draw that leaves no depth", Blend, {.depth_write = false});
    count("lines", Shaders, {.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST});
+}
+
+void TestGeneratedDraw(Test& test)
+{
+   constexpr VkDrawIndirectCommand COMMAND = {6, 1, 0, 0};
+   constexpr VkIndirectCommandsLayoutTokenEXT TOKEN = {.sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT, .type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_EXT};
+   const VkIndirectCommandsLayoutCreateInfoEXT layout_info = {.sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT,
+      .shaderStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      .indirectStride = sizeof(COMMAND),
+      .pipelineLayout = test.layout,
+      .tokenCount = 1,
+      .pTokens = &TOKEN};
+   const VkIndirectCommandsLayoutEXT layout = CREATE(IndirectCommandsLayoutEXT, layout_info);
+   VkGeneratedCommandsPipelineInfoEXT pipeline = {.sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT, .pipeline = test.uniform};
+   const VkGeneratedCommandsMemoryRequirementsInfoEXT requirements_info = {
+      .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_MEMORY_REQUIREMENTS_INFO_EXT, .pNext = &pipeline, .indirectCommandsLayout = layout, .maxSequenceCount = 1, .maxDrawCount = 1};
+   VkMemoryRequirements2 requirements = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+   vkGetGeneratedCommandsMemoryRequirementsEXT(device, &requirements_info, &requirements);
+   const Buffer arguments = CreateBuffer(sizeof(COMMAND), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+   memcpy(arguments.data, &COMMAND, sizeof(COMMAND));
+   const auto get_address = [](VkBuffer buffer) {
+      const VkBufferDeviceAddressInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buffer};
+      return vkGetBufferDeviceAddress(device, &info);
+   };
+   VkDeviceAddress preprocess = 0;
+   if (const VkDeviceSize size = requirements.memoryRequirements.size)
+   {
+      // Its usage has no bit in the first flags
+      constexpr VkBufferUsageFlags2CreateInfoKHR USAGE = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR, .usage = VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT | VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT_KHR};
+      const VkBufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &USAGE, .size = size};
+      const VkBuffer buffer = CREATE(Buffer, info);
+      VkMemoryRequirements buffer_requirements = {};
+      vkGetBufferMemoryRequirements(device, buffer, &buffer_requirements);
+      constexpr VkMemoryAllocateFlagsInfo WITH_ADDRESS = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+      const VkDeviceMemory memory = Allocate(buffer_requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &WITH_ADDRESS);
+      cleanup.push_back([memory] { vkFreeMemory(device, memory, nullptr); });
+      Check(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory");
+      preprocess = get_address(buffer);
+   }
+   const VkGeneratedCommandsInfoEXT info = {.sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
+      .pNext = &pipeline,
+      .shaderStages = layout_info.shaderStages,
+      .indirectCommandsLayout = layout,
+      .indirectAddress = get_address(arguments.buffer),
+      .indirectAddressSize = sizeof(COMMAND),
+      .preprocessAddress = preprocess,
+      .preprocessSize = requirements.memoryRequirements.size,
+      .maxSequenceCount = 1,
+      .maxDrawCount = 1};
+   for (uint32_t i = 0; i < 6; i++)
+      memcpy(test.cpu_vertices.data + i * sizeof(Vertex), &QUAD[INDICES[i]], sizeof(Vertex));
+   ExpectRefusal(test, "generated commands", test.InPass(test.plain, [&](VkCommandBuffer commands) {
+      test.Bind(commands, test.uniform, test.cpu_vertices.buffer);
+      vkCmdExecuteGeneratedCommandsEXT(commands, VK_FALSE, &info);
+   }),
+      test.plain.color.image);
+}
+
+// As soft particles: the depth of their pass is among their descriptors, in another layout by the time they are drawn again
+void TestSoftDraws(Test& test)
+{
+   const PassOptions pass = {.color = CreateTarget(COLOR, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+      .depth = CreateTarget(DEPTH, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)};
+   constexpr VkDescriptorSetLayoutBinding BINDINGS[] = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT}, {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT}};
+   constexpr VkDescriptorPoolSize SIZES[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1}};
+   const VkDescriptorSetLayout set_layout = CreateSetLayout(BINDINGS);
+   const VkPipelineLayout layout = CreatePipelineLayout({&set_layout, 1});
+   const VkDescriptorSet set = AllocateSet(CreateSetPool(1, SIZES), set_layout);
+   const VkDescriptorBufferInfo buffer = {test.uniforms.buffer, 0, sizeof(Object)};
+   const VkDescriptorImageInfo image = {.imageView = pass.depth.view, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+   const VkWriteDescriptorSet writes[] = {
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &buffer},
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &image}};
+   vkUpdateDescriptorSets(device, uint32_t(std::size(writes)), writes, 0, nullptr);
+   SetOptions({.scene = pass.depth.image, .masks = true});
+   const std::pair<VkBlendFactor, const char*> cases[] = {{VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, "it reads a target of its own pass"}, {VK_BLEND_FACTOR_ONE, "its draw reads a target of its own pass"}};
+   for (const auto& [blend, reason] : cases)
+   {
+      const VkPipeline pipeline = test.CreatePipeline({.pixel = "MotionGlassPS", .layout = layout, .depth_write = false, .blend = blend});
+      ExpectRefusal(test, reason, test.InPass(pass, [&](VkCommandBuffer commands) {
+         constexpr uint32_t OFFSET = 0;
+         test.Bind(commands, pipeline, test.quad.buffer);
+         vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 1, &OFFSET);
+         vkCmdDrawIndexed(commands, 6, 1, 0, 0, 0);
+      }),
+         VK_NULL_HANDLE);
+   }
+   SetOptions({.scene = test.plain.depth.image});
 }
 
 void TestRefusedDraws(Test& test)
 {
    test.SetObject(0, At(0, 0));
-   if (CanTest(VK_EXT_MULTI_DRAW_EXTENSION_NAME, "refused: several draws in one"))
+   TestSoftDraws(test);
+   if (CanTest(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME, "refused: generated commands"))
+      TestGeneratedDraw(test);
+   if (CanTest(VK_EXT_MULTI_DRAW_EXTENSION_NAME, "refused: the number of the draw in a multi draw"))
    {
-      ExpectRefusal(test, "several draws in one", test.InPass(test.plain, [&](VkCommandBuffer commands) {
+      const VkPipeline numbered = test.CreatePipeline({.vertex = "MotionNumberedVS"});
+      ExpectRefusal(test, "the number of the draw in a multi draw", test.InPass(test.plain, [&](VkCommandBuffer commands) {
          constexpr VkMultiDrawInfoEXT DRAWS[] = {{0, 3}, {3, 3}};
-         test.Bind(commands, test.uniform, test.cpu_vertices.buffer);
+         test.Bind(commands, numbered, test.cpu_vertices.buffer);
          vkCmdDrawMultiEXT(commands, 2, DRAWS, 1, 0, sizeof(DRAWS[0]));
       }),
          test.plain.color.image);
@@ -1335,9 +2088,11 @@ void TestRefusedDraws(Test& test)
    Check(vkCreateShadersEXT(device, 1, &info, nullptr, &shader), "vkCreateShadersEXT");
    ExpectRefusal(test, "shader objects", test.InPass(test.plain, [&](VkCommandBuffer commands) {
       constexpr VkShaderStageFlagBits STAGES[] = {
-         VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
-      const VkShaderEXT shaders[] = {shader, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
-      vkCmdBindShadersEXT(commands, uint32_t(std::size(STAGES)), STAGES, shaders);
+         VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_MESH_BIT_EXT};
+      const VkShaderEXT shaders[std::size(STAGES)] = {shader};
+      // All stages of the device's features have to be bound
+      const bool has_meshes = std::ranges::contains(extensions_of_cases, VK_EXT_MESH_SHADER_EXTENSION_NAME);
+      vkCmdBindShadersEXT(commands, uint32_t(std::size(STAGES)) - (has_meshes ? 0 : 1), STAGES, shaders);
       constexpr VkViewport VIEWPORT = {.width = SIZE, .height = SIZE, .maxDepth = 1.f};
       vkCmdSetViewportWithCount(commands, 1, &VIEWPORT);
       vkCmdSetScissorWithCount(commands, 1, &AREA);
@@ -1536,7 +2291,7 @@ Test CreateTest()
    test.set_layout = CreateSetLayout(BINDINGS);
    test.layout = CreatePipelineLayout({&test.set_layout, 1}, {VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Object)});
    test.set = AllocateSet(CreateSetPool(1, SIZES), test.set_layout);
-   test.readback = CreateBuffer(SIZE * SIZE * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+   test.readback = CreateBuffer(SIZE * SIZE * 10, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
    test.uniforms = CreateBuffer(Test::SLOT * Test::SLOTS, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
    test.storage = CreateBuffer(4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
    test.indices = CreateBuffer(sizeof(INDICES), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
@@ -1630,14 +2385,29 @@ int main(int argc, char** argv)
    enable(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, vertex_input, &VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT::vertexInputDynamicState);
    enable(VK_EXT_MULTI_DRAW_EXTENSION_NAME, multi_draw, &VkPhysicalDeviceMultiDrawFeaturesEXT::multiDraw);
    enable(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME, libraries, &VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::graphicsPipelineLibrary);
+   VkPhysicalDeviceMeshShaderFeaturesEXT meshes = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+   VkPhysicalDeviceDescriptorHeapFeaturesEXT heaps = {.sType = HEAP_FEATURES};
+   VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT generated = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT};
+   VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR, .maintenance5 = VK_TRUE};
+   enable(VK_EXT_MESH_SHADER_EXTENSION_NAME, meshes, &VkPhysicalDeviceMeshShaderFeaturesEXT::meshShader);
+   enable(VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME, heaps, &VkPhysicalDeviceDescriptorHeapFeaturesEXT::descriptorHeap);
+   enable(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME, generated, &VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT::deviceGeneratedCommands);
+   if (heaps.descriptorHeap)
+      extensions.push_back("VK_KHR_shader_untyped_pointers");
+   if (heaps.descriptorHeap || generated.deviceGeneratedCommands)
+   {
+      extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+      maintenance5.pNext = chain;
+      chain = &maintenance5;
+   }
    if (libraries.graphicsPipelineLibrary)
       extensions.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
-   VkPhysicalDeviceVulkan11Features features11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = chain, .multiview = VK_TRUE};
+   VkPhysicalDeviceVulkan11Features features11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = chain, .multiview = VK_TRUE, .shaderDrawParameters = VK_TRUE};
    VkPhysicalDeviceVulkan12Features features12 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &features11, .drawIndirectCount = VK_TRUE, .bufferDeviceAddress = VK_TRUE};
    features12.separateDepthStencilLayouts = VK_TRUE;
    const VkPhysicalDeviceVulkan13Features features13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = &features12, .dynamicRendering = VK_TRUE};
-   constexpr VkPhysicalDeviceFeatures FEATURES = {.geometryShader = VK_TRUE, .tessellationShader = VK_TRUE, .multiViewport = VK_TRUE, .vertexPipelineStoresAndAtomics = VK_TRUE};
+   constexpr VkPhysicalDeviceFeatures FEATURES = {.geometryShader = VK_TRUE, .tessellationShader = VK_TRUE, .multiViewport = VK_TRUE, .vertexPipelineStoresAndAtomics = VK_TRUE, .shaderInt64 = VK_TRUE};
    const VkDeviceQueueCreateInfo queue_info = GetQueueInfo(family);
    CreateDevice({.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &features13,
@@ -1648,7 +2418,16 @@ int main(int argc, char** argv)
       .pEnabledFeatures = &FEATURES});
    VK_MOTION_FUNCTIONS(LOAD_DEVICE)
    if (multi_draw.multiDraw)
+   {
       LOAD_DEVICE(vkCmdDrawMultiEXT)
+      LOAD_DEVICE(vkCmdDrawMultiIndexedEXT)
+   }
+   if (meshes.meshShader)
+      LOAD_DEVICE(vkCmdDrawMeshTasksEXT)
+   if (generated.deviceGeneratedCommands)
+   {
+      VK_GENERATED_FUNCTIONS(LOAD_DEVICE)
+   }
    if (vertex_input.vertexInputDynamicState || shader_objects.shaderObject)
       LOAD_DEVICE(vkCmdSetVertexInputEXT)
    if (shader_objects.shaderObject)
@@ -1672,7 +2451,7 @@ int main(int argc, char** argv)
    swapchain.surface = CreateSurface(swapchain.window, family);
    swapchain.Create(160, 90);
    const VkSemaphore acquired = CreateSemaphoreObject();
-   for (const uint64_t start = GetTickCount64(); !is_ready(device, "MotionReplacedVS");)
+   for (const uint64_t start = GetTickCount64(); !is_ready(device, "MotionReplacedVS") || !is_ready(device, "MotionReplacedPS") || !is_ready(device, "MotionLumaPS");)
    {
       if (GetTickCount64() - start > 60'000)
          Fail("Luma's shaders aren't compiled", 0);
@@ -1687,11 +2466,16 @@ int main(int argc, char** argv)
    }
    TestConstants(test);
    TestBuffers(test);
+   TestAddresses(test);
    TestVertices(test);
    TestIndirect(test);
+   TestMultiDraw(test);
+   TestLarge(test);
    TestObjects(test);
    TestCameras(test);
    TestJitter(test);
+   TestBlended(test);
+   TestMasks(test);
    TestFrames(test);
    TestScaled(test);
    TestRefusedPipelines(test, properties.limits.maxBoundDescriptorSets);
@@ -1699,11 +2483,17 @@ int main(int argc, char** argv)
    TestRefusedPasses(test);
 
    // The dev MCP looks at the last frames
+   SetOptions({.scene = test.plain.depth.image, .can_fill = true, .masks = true, .excludes_blended = true});
+   const VkPipeline glass = test.CreatePipeline({.pixel = "MotionGlassPS", .depth_write = false, .blend = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA});
    WatchStdin();
+   bool is_told = false;
+   const uint64_t shown = GetTickCount64();
    for (int frame = 0; !quit; frame++)
    {
-      if (frame == 8)
+      // Its masks' pipeline takes longer than some frames
+      if (!is_told && frame >= 8 && (Test::GetStats().reactive != 0 || GetTickCount64() - shown > 5'000))
       {
+         is_told = true;
          printf("ready\n");
          fflush(stdout);
       }
@@ -1714,6 +2504,10 @@ int main(int argc, char** argv)
       test.BeginPass(test.frame_commands, test.plain);
       test.SetObject(0, At(frame % 2 * 2, 0));
       test.DrawQuad(test.frame_commands, test.uniform);
+      test.SetObject(1, At(20, 0));
+      test.Bind(test.frame_commands, glass, test.quad.buffer);
+      test.BindSlot(test.frame_commands, 1);
+      vkCmdDrawIndexed(test.frame_commands, 6, 1, 0, 0, 0);
       vkCmdEndRendering(test.frame_commands);
       MotionScene scene;
       luma_motion.EndScene(&scene);

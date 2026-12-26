@@ -7,12 +7,14 @@
 #include <string_view>
 
 #include "Game/GameRegistry.hpp"
+#include "Resources/ResourceBindings.hpp"
 #include "Resources/ResourceChains.hpp"
 #include "Shaders/ShaderSpirv.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "Tracking/Vulkan/VulkanCommands.hpp"
 #include "Tracking/Vulkan/VulkanDescriptorMemory.hpp"
 #include "Tracking/Vulkan/VulkanSplits.hpp"
+#include "Tracking/Vulkan/VulkanUploads.hpp"
 #include "Utils/Hash.hpp"
 #include "Utils/Vulkan/VulkanChain.hpp"
 #include "Utils/Vulkan/VulkanFormat.hpp"
@@ -203,7 +205,7 @@ bool IsNeeded()
 #if DEVELOPMENT
    return true;
 #else
-   return Game::Registry::GetRequestedVulkanFunctions().any();
+   return Game::Registry::GetRequestedVulkanFunctions().any() || Shaders::IsNeeded();
 #endif
 }
 
@@ -212,7 +214,13 @@ void OnCreateDevice(VkDevice device)
    const std::shared_ptr<DeviceDispatch> dispatch = IsNeeded() ? Hooks::Vulkan::FindDevice(device) : nullptr;
    if (!dispatch)
       return;
+#if !DEVELOPMENT
+   if (Game::Registry::GetRequestedVulkanFunctions().none() && !dispatch->is_amd_driver)
+      return;
+#endif
    dispatch->objects = std::make_shared<Objects>();
+   if (Resources::Bindings::GetOptions().track_uploads)
+      dispatch->objects->uploads = std::make_shared<Uploads>(dispatch->objects->mapped);
    dispatch->objects->restores = Game::Registry::HasVulkanDrawCallbacks() || Splits::IsEnabled();
    constexpr std::array UNFOLLOWED = std::to_array<std::string_view>({VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME, VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME,
       VK_EXT_DISCARD_RECTANGLES_EXTENSION_NAME, VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME, "VK_KHR_line_rasterization", VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME,
@@ -384,7 +392,11 @@ void BindBuffer(Objects& objects, VkBuffer buffer, VkDeviceMemory memory, VkDevi
 void RemoveBuffer(Objects& objects, VkBuffer buffer)
 {
    if (const std::shared_ptr<const Buffer> removed = objects.buffers.Remove(buffer))
+   {
       objects.descriptors.RemoveBuffer(*removed);
+      if (objects.uploads)
+         objects.uploads->RemoveBuffer(*removed);
+   }
 }
 
 void OnWritten(const Buffer& buffer, VkDeviceSize offset, VkDeviceSize size)
@@ -460,7 +472,7 @@ void AddSampler(Objects& objects, VkSampler sampler, const VkSamplerCreateInfo& 
 void MapMemory(Objects& objects, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, void* data)
 {
    std::unique_lock lock(objects.mapped->mutex);
-   objects.mapped->mappings[ToId(memory)] = {offset, size, static_cast<std::byte*>(data)};
+   objects.mapped->mappings[ToId(memory)] = {offset, size, static_cast<std::byte*>(data), ++objects.mapped->last_id};
 }
 
 void UnmapMemory(Objects& objects, VkDeviceMemory memory)
@@ -491,15 +503,25 @@ std::vector<std::byte> ReadMapped(const Buffer& buffer, VkDeviceSize offset, VkD
    return data ? std::vector<std::byte>(data, data + size) : std::vector<std::byte>();
 }
 
-bool CopyMapped(const Buffer& buffer, VkDeviceSize offset, std::span<std::byte> out)
+bool CopyMapped(const Buffer& buffer, VkDeviceSize offset, std::span<std::byte> out, uint64_t mapping)
 {
    if (buffer.memory == VK_NULL_HANDLE || !buffer.mapped)
       return false;
    std::shared_lock lock(buffer.mapped->mutex);
    const std::byte* data = FindMapped(buffer, offset, out.size());
-   if (data)
-      std::memcpy(out.data(), data, out.size());
-   return data != nullptr;
+   if (!data || (mapping != 0 && buffer.mapped->mappings.at(ToId(buffer.memory)).id != mapping))
+      return false;
+   std::memcpy(out.data(), data, out.size());
+   return true;
+}
+
+uint64_t GetMappingId(const Buffer& buffer)
+{
+   if (buffer.memory == VK_NULL_HANDLE || !buffer.mapped)
+      return 0;
+   std::shared_lock lock(buffer.mapped->mutex);
+   const auto it = buffer.mapped->mappings.find(ToId(buffer.memory));
+   return it != buffer.mapped->mappings.end() ? it->second.id : 0;
 }
 
 bool WriteMapped(const DeviceDispatch& dispatch, const Buffer& buffer, VkDeviceSize offset, std::span<const std::byte> bytes)
@@ -522,12 +544,14 @@ void AddSetLayout(const DeviceDispatch& dispatch, VkDescriptorSetLayout layout, 
 {
    Objects& objects = *dispatch.objects;
    auto added = std::make_shared<SetLayout>();
+   added->flags = info.flags;
    for (uint32_t i = 0; i < info.bindingCount; i++)
    {
       const VkDescriptorSetLayoutBinding& binding = info.pBindings[i];
       SetLayout::Binding& kept = added->bindings[binding.binding];
       kept.type = binding.descriptorType;
       kept.count = binding.descriptorCount;
+      kept.stages = binding.stageFlags;
       added->dynamic_count += IsDynamic(kept.type) ? kept.count : 0;
       if ((info.flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) && dispatch.functions.GetDescriptorSetLayoutBindingOffsetEXT)
          dispatch.functions.GetDescriptorSetLayoutBindingOffsetEXT(dispatch.device, layout, binding.binding, &kept.offset);

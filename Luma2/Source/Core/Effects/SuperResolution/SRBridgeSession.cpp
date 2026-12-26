@@ -7,10 +7,14 @@
 #include <utility>
 
 #include "Log/Log.hpp"
-#include "System/Modules.hpp"
 
 namespace Luma::Effects::SR::Bridge {
 static_assert(TYPE_COUNT == PROVIDERS);
+
+std::string GetFailure(const SettingsData& settings)
+{
+   return std::format("the 64 bit helper couldn't draw {} (see Luma-Upscaler.log)", FormatSizes(settings));
+}
 
 Preparations::Progress Preparations::Poll(Helper& helper, ULONGLONG now)
 {
@@ -38,7 +42,7 @@ Preparations::Progress Preparations::Poll(Helper& helper, ULONGLONG now)
    {
       DWORD code = 0;
       GetExitCodeProcess(helper.process.Get(), &code);
-      Log::Warning("SR bridge: Luma-Upscaler.exe ended while it prepared {} (process status {:#x})", name, code);
+      Log::Warning("SR bridge: Luma-Upscaler.exe ended while it prepared {} ({})", name, DescribeExitCode(code));
       if (++ends[type] >= MAX_ENDS)
          given_up[type] = std::format("Luma-Upscaler.exe ended {} times while it prepared {}, it's tried again at the game's next start", MAX_ENDS, name);
    }
@@ -60,14 +64,13 @@ std::expected<bool, std::string> Preparations::Ask(Helper& helper, const Prepara
       return true;
    if (const std::string& reason = given_up[size_t(wanted.type)]; !reason.empty())
       return std::unexpected(reason);
-   const SettingsData& settings = wanted.settings;
    if (const auto found = std::ranges::find(refused, wanted); found != refused.end())
    {
       refused.erase(found);
-      return std::unexpected(std::format("the 64 bit helper couldn't draw {}x{} to {}x{} (see Luma-Upscaler.log)", settings.render_width, settings.render_height, settings.output_width, settings.output_height));
+      return std::unexpected(GetFailure(wanted.settings));
    }
    helper.prepared.reset();
-   SetFrame(*helper.message, wanted.type, settings, params);
+   SetFrame(*helper.message, wanted.type, wanted.settings, params);
    std::ranges::copy(wanted.textures, helper.message->create);
    helper.preparing = wanted;
    helper.prepare_deadline = now + PREPARE_TIMEOUT;
@@ -91,7 +94,7 @@ bool Attempts::CanStart()
 
 void Attempts::OnStartFailed()
 {
-   retry_after = GetTickCount64() + (5000ULL << (std::min<uint32_t>)(failed_starts++, 4));
+   retry_after = GetTickCount64() + (5000ULL << (std::min<uint32_t>)(failed_starts++, LONGEST_WAIT));
 }
 
 void Attempts::OnOtherVersion()
@@ -102,7 +105,7 @@ void Attempts::OnOtherVersion()
 
 void Attempts::OnFrameFailed()
 {
-   const ULONGLONG backoff = (std::min<ULONGLONG>)(15000, 1000ULL << (std::min<uint32_t>)(failed_frames, 4));
+   const ULONGLONG backoff = (std::min<ULONGLONG>)(15000, 1000ULL << (std::min<uint32_t>)(failed_frames, LONGEST_WAIT));
    ++failed_frames;
    Log::Warning("SR bridge: frame failed, retrying helper in {} ms", backoff);
    retry_after = GetTickCount64() + backoff;

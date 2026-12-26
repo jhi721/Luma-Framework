@@ -1,7 +1,8 @@
 // A Vulkan layer between everything else, the frame generation SDKs too, and the driver: it reads back the images that are presented, generated
 // ones as well. It can also refuse a render pass, a framebuffer, a command pool, memory or a submit, hide the compute of queue families, give
 // pipelines created alike one handle, and follow what fences and semaphores wait for: what would never end isn't passed on. It has surfaces with HDR
-// and without it, exclusive fullscreen and lost devices of its own, for which nothing changes on the PC. Its counts, and what it refuses, are of all the app's devices.
+// and without it, exclusive fullscreen and lost devices of its own, for which nothing changes on the PC. With LUMA_LAYER_AMD_DRIVER the GPU's driver has the
+// ID of AMD's, by which DXVK makes other shaders, and with LUMA_LAYER_NO_MULTI_DRAW it has no VK_EXT_multi_draw, as AMD's. Its counts, and what it refuses, are of all the app's devices.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -55,7 +56,8 @@ std::atomic<SurfaceFormats> surface_formats = SurfaceFormats::Real;
 std::atomic<uint32_t> exclusives = 0;
 std::atomic<void (*)()> drivers_work = nullptr;
 std::atomic<bool> makes_suboptimal = false;
-std::atomic<bool> loses_at_present = false, loses_at_wait = false;
+std::atomic<bool> loses_at_present = false, loses_at_wait = false, loses_at_submit = false, loses_frames = false;
+std::atomic<DWORD> queue_user = 0; // SetQueueUser's thread
 std::atomic<VkDeviceAddress> fault_address = 0x12345000;
 
 // What the submits do, from Track on
@@ -87,6 +89,20 @@ uint64_t marked_present = 0; // The ID of the last present start marker
 std::mutex mutex; // Of the rest
 VkSwapchainCreateInfoKHR last_created = {};
 CreatedChain last_chain;
+
+// FollowLayouts'
+struct BoundLayouts
+{
+   VkPipeline pipeline = VK_NULL_HANDLE;
+   std::map<uint32_t, VkPipelineLayout> sets;
+};
+
+std::atomic<bool> follows_layouts = false;
+std::mutex layouts_mutex; // Of these
+LayoutCounts layout_counts;
+std::map<VkPipelineLayout, uint32_t> set_counts;
+std::map<VkPipeline, VkPipelineLayout> pipeline_layouts; // Of graphics and compute pipelines
+std::map<std::pair<VkCommandBuffer, VkPipelineBindPoint>, BoundLayouts> bound_layouts;
 
 struct Queue
 {
@@ -512,6 +528,87 @@ void VKAPI_CALL BeginRenderPass(VkCommandBuffer commands, const VkRenderPassBegi
    NEXT(commands, vkCmdBeginRenderPass)(commands, info, contents);
 }
 
+VkResult VKAPI_CALL CreatePipelineLayout(VkDevice device, const VkPipelineLayoutCreateInfo* info, const VkAllocationCallbacks* allocator, VkPipelineLayout* layout)
+{
+   const VkResult result = NEXT(device, vkCreatePipelineLayout)(device, info, allocator, layout);
+   std::scoped_lock lock(layouts_mutex);
+   if (result == VK_SUCCESS)
+      set_counts[*layout] = info->setLayoutCount;
+   return result;
+}
+
+void VKAPI_CALL BindPipeline(VkCommandBuffer commands, VkPipelineBindPoint bind_point, VkPipeline pipeline)
+{
+   if (follows_layouts)
+   {
+      std::scoped_lock lock(layouts_mutex);
+      bound_layouts[{commands, bind_point}].pipeline = pipeline;
+   }
+   NEXT(commands, vkCmdBindPipeline)(commands, bind_point, pipeline);
+}
+
+void FollowSets(VkCommandBuffer commands, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t first, uint32_t count)
+{
+   if (!follows_layouts)
+      return;
+   std::scoped_lock lock(layouts_mutex);
+   layout_counts.first_binds += first == 0;
+   for (uint32_t i = first; i < first + count; i++)
+      bound_layouts[{commands, bind_point}].sets[i] = layout;
+}
+
+void FollowCall(VkCommandBuffer commands, VkPipelineBindPoint bind_point)
+{
+   if (!follows_layouts)
+      return;
+   std::scoped_lock lock(layouts_mutex);
+   const BoundLayouts& bound = bound_layouts[{commands, bind_point}];
+   const VkPipelineLayout pipeline_layout = pipeline_layouts[bound.pipeline];
+   layout_counts.calls++;
+   for (const auto& [index, layout] : bound.sets)
+   {
+      layout_counts.sets += index < set_counts[pipeline_layout];
+      layout_counts.others += index < set_counts[pipeline_layout] && layout != pipeline_layout;
+   }
+}
+
+void VKAPI_CALL BindDescriptorSets(VkCommandBuffer commands, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t first, uint32_t count, const VkDescriptorSet* sets,
+   uint32_t offset_count, const uint32_t* offsets)
+{
+   FollowSets(commands, bind_point, layout, first, count);
+   NEXT(commands, vkCmdBindDescriptorSets)(commands, bind_point, layout, first, count, sets, offset_count, offsets);
+}
+
+void VKAPI_CALL PushDescriptorSet(VkCommandBuffer commands, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t set, uint32_t count, const VkWriteDescriptorSet* writes)
+{
+   FollowSets(commands, bind_point, layout, set, 1);
+   reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(FindNext(FindDevice(commands), "vkCmdPushDescriptorSet"))(commands, bind_point, layout, set, count, writes);
+}
+
+void VKAPI_CALL PushDescriptorSetKHR(VkCommandBuffer commands, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t set, uint32_t count, const VkWriteDescriptorSet* writes)
+{
+   FollowSets(commands, bind_point, layout, set, 1);
+   NEXT(commands, vkCmdPushDescriptorSetKHR)(commands, bind_point, layout, set, count, writes);
+}
+
+void VKAPI_CALL DrawIndexed(VkCommandBuffer commands, uint32_t count, uint32_t instance_count, uint32_t first, int32_t vertex_offset, uint32_t first_instance)
+{
+   FollowCall(commands, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   NEXT(commands, vkCmdDrawIndexed)(commands, count, instance_count, first, vertex_offset, first_instance);
+}
+
+void VKAPI_CALL Draw(VkCommandBuffer commands, uint32_t count, uint32_t instance_count, uint32_t first, uint32_t first_instance)
+{
+   FollowCall(commands, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   NEXT(commands, vkCmdDraw)(commands, count, instance_count, first, first_instance);
+}
+
+void VKAPI_CALL Dispatch(VkCommandBuffer commands, uint32_t x, uint32_t y, uint32_t z)
+{
+   FollowCall(commands, VK_PIPELINE_BIND_POINT_COMPUTE);
+   NEXT(commands, vkCmdDispatch)(commands, x, y, z);
+}
+
 void VKAPI_CALL SetHdrMetadata(VkDevice device, uint32_t count, const VkSwapchainKHR* handles, const VkHdrMetadataEXT* metadata)
 {
    {
@@ -549,6 +646,18 @@ VkResult VKAPI_CALL ResetFences(VkDevice device, uint32_t count, const VkFence* 
       tracked[device].idle_fences.insert(fences, fences + count);
    }
    return NEXT(device, vkResetFences)(device, count, fences);
+}
+
+VkResult VKAPI_CALL WaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo* info, uint64_t timeout)
+{
+   static thread_local const bool is_watcher = [] {
+      PWSTR name = nullptr;
+      const bool found = SUCCEEDED(GetThreadDescription(GetCurrentThread(), &name)) && std::wstring_view(name) == L"Luma FG watcher";
+      LocalFree(name);
+      return found;
+   }();
+   const VkResult result = NEXT(device, vkWaitSemaphores)(device, info, timeout); // The device isn't really lost: its work has to end before Luma destroys anything
+   return loses_frames && is_watcher && result == VK_SUCCESS ? VK_ERROR_DEVICE_LOST : result;
 }
 
 VkResult VKAPI_CALL WaitForFences(VkDevice device, uint32_t count, const VkFence* fences, VkBool32 all, uint64_t timeout)
@@ -629,12 +738,17 @@ VkResult VKAPI_CALL QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInf
          shared_fences.insert(fence);
    }
    if (!tracks)
-      return NEXT(queue, vkQueueSubmit)(queue, count, submits, fence);
+   {
+      const VkResult result = NEXT(queue, vkQueueSubmit)(queue, count, submits, fence);
+      return loses_at_submit ? VK_ERROR_DEVICE_LOST : result;
+   }
    std::unique_lock lock(mutex);
    const auto [device, family] = queues.at(queue);
    lock.unlock();
    std::scoped_lock tracking_lock(tracking_mutex);
    counts.submits++;
+   if (const DWORD user = queue_user)
+      counts.overlaps += user != GetCurrentThreadId();
    if (submits_left > 0 && --submits_left == 0)
    {
       counts.refused_submits++;
@@ -690,7 +804,11 @@ VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice device, VkPipelineCache cac
       static std::atomic<DWORD> made = 0;
       Sleep(milliseconds * ++made);
    }
-   return NEXT(device, vkCreateGraphicsPipelines)(device, cache, count, infos, allocator, pipelines);
+   const VkResult result = NEXT(device, vkCreateGraphicsPipelines)(device, cache, count, infos, allocator, pipelines);
+   std::scoped_lock lock(layouts_mutex);
+   for (uint32_t i = 0; result == VK_SUCCESS && i < count; i++)
+      pipeline_layouts[pipelines[i]] = infos[i].layout;
+   return result;
 }
 
 VkResult VKAPI_CALL CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count, const VkComputePipelineCreateInfo* infos, const VkAllocationCallbacks* allocator,
@@ -711,7 +829,11 @@ VkResult VKAPI_CALL CreateComputePipelines(VkDevice device, VkPipelineCache cach
          return result;
       }
    }
-   return NEXT(device, vkCreateComputePipelines)(device, cache, count, infos, allocator, pipelines);
+   const VkResult result = NEXT(device, vkCreateComputePipelines)(device, cache, count, infos, allocator, pipelines);
+   std::scoped_lock lock(layouts_mutex);
+   for (uint32_t i = 0; result == VK_SUCCESS && i < count; i++)
+      pipeline_layouts[pipelines[i]] = infos[i].layout;
+   return result;
 }
 
 void VKAPI_CALL DestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* allocator)
@@ -791,8 +913,14 @@ VkResult VKAPI_CALL ReleaseExclusive(VkDevice, VkSwapchainKHR)
    return VK_SUCCESS;
 }
 
-VkResult VKAPI_CALL GetFault(VkDevice, VkDeviceFaultCountsEXT* fault_counts, VkDeviceFaultInfoEXT* info)
+VkResult VKAPI_CALL GetFault(VkDevice device, VkDeviceFaultCountsEXT* fault_counts, VkDeviceFaultInfoEXT* info)
 {
+   // A device that is really lost has the driver's own report
+   if (!loses_at_present && !loses_at_wait && NEXT(device, vkDeviceWaitIdle)(device) == VK_ERROR_DEVICE_LOST)
+   {
+      const auto get_fault = NEXT(device, vkGetDeviceFaultInfoEXT);
+      return get_fault ? get_fault(device, fault_counts, info) : VK_ERROR_FEATURE_NOT_PRESENT;
+   }
    if (info)
    {
       strcpy_s(info->description, "the layer's fault");
@@ -803,10 +931,72 @@ VkResult VKAPI_CALL GetFault(VkDevice, VkDeviceFaultCountsEXT* fault_counts, VkD
    fault_counts->vendorInfoCount = 1;
    return VK_SUCCESS;
 }
+
+bool HasOption(const char* name)
+{
+   return GetEnvironmentVariableA(name, nullptr, 0) != 0;
+}
+
+template <typename T>
+T* FindInChain(void* chain, VkStructureType type)
+{
+   for (auto* entry = static_cast<VkBaseOutStructure*>(chain); entry; entry = entry->pNext)
+   {
+      if (entry->sType == type)
+         return reinterpret_cast<T*>(entry);
+   }
+   return nullptr;
+}
+
+// This is for the shaders that DXVK 3.2.1 makes with AMD's ID: it pushes the addresses of constant buffers (LowerInBoundsCbvToBda). By the ID it also:
+// - uses a descriptor buffer and no descriptor heaps by default
+// - copies depth stencil targets and makes mips by draws, not by dispatches
+// - leaves out its workarounds for NVIDIA's driver: resolves in render passes, integers to floats before 580, present_id2 before 595
+// Core binds the game's sets again for its replaced shaders by it (VulkanCommands.hpp's BindSets), follows the game for that in Publishing too, and handles
+// shader objects as on AMD's driver (VulkanShaderObjects.cpp).
+// The compiler, the memory and the vendor's ID, by which DXVK has D3D9's quirks, stay NVIDIA's.
+void SetDriver(VkPhysicalDeviceProperties2* properties)
+{
+   if (auto* driver = FindInChain<VkPhysicalDeviceDriverProperties>(properties, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES))
+      driver->driverID = VK_DRIVER_ID_AMD_PROPRIETARY;
+   if (auto* all = FindInChain<VkPhysicalDeviceVulkan12Properties>(properties, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES))
+      all->driverID = VK_DRIVER_ID_AMD_PROPRIETARY;
+}
+
+void HideMultiDraw(VkPhysicalDeviceFeatures2* features)
+{
+   if (auto* multi_draw = FindInChain<VkPhysicalDeviceMultiDrawFeaturesEXT>(features, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT))
+      multi_draw->multiDraw = VK_FALSE;
+}
+
+void VKAPI_CALL GetProperties2(VkPhysicalDevice physical_device, VkPhysicalDeviceProperties2* properties)
+{
+   NEXT(physical_device, vkGetPhysicalDeviceProperties2)(physical_device, properties);
+   SetDriver(properties);
+}
+
+void VKAPI_CALL GetProperties2KHR(VkPhysicalDevice physical_device, VkPhysicalDeviceProperties2* properties)
+{
+   NEXT(physical_device, vkGetPhysicalDeviceProperties2KHR)(physical_device, properties);
+   SetDriver(properties);
+}
+
+void VKAPI_CALL GetFeatures2(VkPhysicalDevice physical_device, VkPhysicalDeviceFeatures2* features)
+{
+   NEXT(physical_device, vkGetPhysicalDeviceFeatures2)(physical_device, features);
+   HideMultiDraw(features);
+}
+
+void VKAPI_CALL GetFeatures2KHR(VkPhysicalDevice physical_device, VkPhysicalDeviceFeatures2* features)
+{
+   NEXT(physical_device, vkGetPhysicalDeviceFeatures2KHR)(physical_device, features);
+   HideMultiDraw(features);
+}
 } // namespace
 
 PFN_vkVoidFunction FindOwn(const char* name)
 {
+   static const bool amd_driver = HasOption("LUMA_LAYER_AMD_DRIVER"), no_multi_draw = HasOption("LUMA_LAYER_NO_MULTI_DRAW");
 #define OWN(vulkan, function)      \
    if (strcmp(name, #vulkan) == 0) \
       return reinterpret_cast<PFN_vkVoidFunction>(&function);
@@ -825,6 +1015,14 @@ PFN_vkVoidFunction FindOwn(const char* name)
    OWN(vkGetDeviceBufferMemoryRequirements, GetDeviceBufferRequirements)
    OWN(vkCreateFramebuffer, CreateFramebuffer)
    OWN(vkCmdBeginRenderPass, BeginRenderPass)
+   OWN(vkCreatePipelineLayout, CreatePipelineLayout)
+   OWN(vkCmdBindPipeline, BindPipeline)
+   OWN(vkCmdBindDescriptorSets, BindDescriptorSets)
+   OWN(vkCmdPushDescriptorSet, PushDescriptorSet)
+   OWN(vkCmdPushDescriptorSetKHR, PushDescriptorSetKHR)
+   OWN(vkCmdDrawIndexed, DrawIndexed)
+   OWN(vkCmdDraw, Draw)
+   OWN(vkCmdDispatch, Dispatch)
    OWN(vkSetHdrMetadataEXT, SetHdrMetadata)
    OWN(vkSetLatencyMarkerNV, SetLatencyMarker)
    OWN(vkCreateFence, CreateFence)
@@ -839,6 +1037,7 @@ PFN_vkVoidFunction FindOwn(const char* name)
    OWN(vkFreeMemory, FreeMemory)
    OWN(vkResetFences, ResetFences)
    OWN(vkWaitForFences, WaitForFences)
+   OWN(vkWaitSemaphores, WaitSemaphores)
    OWN(vkBeginCommandBuffer, BeginCommandBuffer)
    OWN(vkCmdPipelineBarrier, PipelineBarrier)
    OWN(vkQueueSubmit, QueueSubmit)
@@ -853,6 +1052,16 @@ PFN_vkVoidFunction FindOwn(const char* name)
    OWN(vkAcquireFullScreenExclusiveModeEXT, AcquireExclusive)
    OWN(vkReleaseFullScreenExclusiveModeEXT, ReleaseExclusive)
    OWN(vkGetDeviceFaultInfoEXT, GetFault)
+   if (amd_driver)
+   {
+      OWN(vkGetPhysicalDeviceProperties2, GetProperties2)
+      OWN(vkGetPhysicalDeviceProperties2KHR, GetProperties2KHR)
+   }
+   if (no_multi_draw)
+   {
+      OWN(vkGetPhysicalDeviceFeatures2, GetFeatures2)
+      OWN(vkGetPhysicalDeviceFeatures2KHR, GetFeatures2KHR)
+   }
 #undef OWN
    return nullptr;
 }
@@ -1014,9 +1223,29 @@ EXPORT uint32_t CountExclusive()
    return exclusives;
 }
 
+EXPORT void FollowLayouts(bool follow, LayoutCounts* current)
+{
+   std::scoped_lock lock(layouts_mutex);
+   if (current)
+      *current = layout_counts;
+   layout_counts = {};
+   bound_layouts.clear();
+   follows_layouts = follow;
+}
+
 EXPORT void LoseDevice(bool at_present)
 {
    (at_present ? loses_at_present : loses_at_wait) = true;
+}
+
+EXPORT void LoseDeviceAtSubmit()
+{
+   loses_at_submit = true;
+}
+
+EXPORT void SetQueueUser(bool uses)
+{
+   queue_user = uses ? GetCurrentThreadId() : 0;
 }
 
 EXPORT void SetFaultAddress(VkDeviceAddress address)
@@ -1027,6 +1256,11 @@ EXPORT void SetFaultAddress(VkDeviceAddress address)
 EXPORT void HoldShared(bool hold)
 {
    holds_shared = hold;
+}
+
+EXPORT void LoseFrames()
+{
+   loses_frames = true;
 }
 
 EXPORT void HideCompute()

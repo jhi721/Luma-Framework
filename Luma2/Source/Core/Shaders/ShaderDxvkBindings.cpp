@@ -6,6 +6,7 @@
 #include <cctype>
 #include <charconv>
 #include <format>
+#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <map>
@@ -17,6 +18,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "Log/Log.hpp"
 #include "Resources/ResourceBindings.hpp"
 #include "Shaders/ShaderDxvkKey.hpp"
 #include "Shaders/ShaderSpirv.hpp"
@@ -37,6 +39,7 @@ enum Op : uint32_t
    EXTENSION = 10,
    FUNCTION_CALL = 57,
    IN_BOUNDS_ACCESS_CHAIN = 66,
+   CONVERT_U_TO_PTR = 120,
    BITCAST = 124,
    BIT_FIELD_U_EXTRACT = 203,
 };
@@ -216,6 +219,13 @@ struct Module
       return IsFloat4(type) ? 1 : 0;
    }
 
+   // Of a struct's members, in their order
+   std::span<const uint32_t> GetMembers(uint32_t type) const
+   {
+      const Instruction* found = Find(type);
+      return found && found->op == Spirv::OP_TYPE_STRUCT ? found->operands.subspan(1) : std::span<const uint32_t>();
+   }
+
    // The register and the kind of what's bound through a variable. Nothing for the inputs, the push constants...
    std::optional<std::pair<char, Kind>> GetKind(const Variable& variable) const
    {
@@ -303,8 +313,56 @@ std::array<std::optional<uint32_t>, 2> ParseSamplers(std::string_view name, cons
    return {low->first, high.size() == 1 ? std::optional(high.front().first) : std::nullopt};
 }
 
-void ReadPushConstants(const Module& module, uint32_t type, Layout& layout)
+// The buffers with D3D9's constants, by the names DXVK gives them. The float constants of one shader are all in one row's:
+//
+//   name    in                                          members, and what they are here
+//   "c"     up to 2.x: a uniform buffer                 "f", all the float constants from c0 on, and "i"
+//           3.x: a uniform buffer, or in memory         "c5", "i0"... of a struct with those the shader reads, floats first. In memory they have no names (unnamed_constants).
+//           3.x with software vertex processing and     an array of integers with all of them, and no names: an error. The bools are specialization constants otherwise.
+//           bools, or too many for a struct
+//   "c5"    3.x: a uniform buffer, or in memory         the only one that the shader reads
+//   "cF"    2.x with software vertex processing         "f", all of them from c0 on. A storage buffer if they are too many for a uniform one.
+//           3.x, vertex shaders that index them         an array of all of them from c0 on, "m" in a uniform buffer and without a name in memory, with one more at its end.
+//                                                       "c" has the others then.
+//
+// In memory: 3.x gives a shader the address of each of its constant buffers with room for it in the push constants (LowerInBoundsCbvToBda), on AMD's drivers and
+// not on others. Also "clipPlanes" and "textureStages", and on all drivers D3D11's counters, "u0_ctr". Not D3D11's cbuffers. None of these are looked for:
+// nor "cI" and "cB" (2.x's integers and bools), "clip_info", "consts", "D3D9SharedPS", "VertexBlendData" (its fixed function), "spec_state", "render_state",
+// "icb" (D3D11's immediate one).
+constexpr std::string_view IS_DWORDS = "DXVK has them in one array with the integers and bools, without their registers";
+constexpr std::string_view IS_UNKNOWN = "the buffer that DXVK has them in has another form than those of 1.x to 3.2";
+
+// By the members of the push constants that are addresses: the struct that the shader reads there
+std::map<uint32_t, uint32_t> FindPushedStructs(std::span<const uint32_t> words, const Module& module, uint32_t variable)
 {
+   std::map<uint32_t, uint32_t> members; // Of the pointers to them, and of their values
+   std::map<uint32_t, uint32_t> structs;
+   for (size_t at = Spirv::HEADER_WORDS; at < words.size();)
+   {
+      const std::optional<Instruction> instruction = Spirv::ReadInstruction(words, at);
+      if (!instruction)
+         break;
+      at = instruction->GetEnd();
+      const uint32_t result = Get(*instruction, 1), base = Get(*instruction, 2);
+      if ((instruction->op == Spirv::OP_ACCESS_CHAIN || instruction->op == IN_BOUNDS_ACCESS_CHAIN) && base == variable && instruction->operands.size() == 4)
+         members.emplace(result, module.GetConstant(Get(*instruction, 3)));
+      else if (const auto member = members.find(base); member == members.end())
+         continue;
+      else if (instruction->op == Spirv::OP_LOAD)
+         members.emplace(result, member->second);
+      else if (instruction->op == BITCAST || instruction->op == CONVERT_U_TO_PTR)
+      {
+         if (module.Is(Get(*instruction, 0), Spirv::OP_TYPE_POINTER))
+            structs.emplace(member->second, Get(*module.Find(Get(*instruction, 0)), 2));
+      }
+   }
+   return structs;
+}
+
+void ReadPushConstants(std::span<const uint32_t> words, const Module& module, const Module::Variable& variable, Layout& layout)
+{
+   const uint32_t type = variable.type;
+   std::optional<std::map<uint32_t, uint32_t>> structs;
    const Instruction* members = module.Find(type);
    for (uint32_t i = 0; members && i + 1 < members->operands.size(); i++)
    {
@@ -332,30 +390,36 @@ void ReadPushConstants(const Module& module, uint32_t type, Layout& layout)
       {
          const Layout::Place place = {.in_memory = true, .address_offset = offset};
          if (const auto constant = ParseRegister(name, "c"))
+         {
             layout.constants.push_back({.first = constant->first, .count = 1, .place = place});
-         else if (name == "c")
-            layout.unnamed_constants = {.place = place};
+            continue;
+         }
+         if (name != "c" && name != "cF")
+            continue;
+         if (!structs)
+            structs = FindPushedStructs(words, module, variable.id);
+         const auto pushed = structs->find(i);
+         const std::span<const uint32_t> types = pushed != structs->end() ? module.GetMembers(pushed->second) : std::span<const uint32_t>();
+         const uint32_t count = types.empty() ? 0 : module.CountFloat4(types[0]);
+         if (name == "cF" && count > 0)
+            layout.constants.push_back({.count = count, .place = place});
+         else if (name == "cF" || types.empty())
+            layout.constants_error = IS_UNKNOWN;
+         else if (module.Is(types[0], Spirv::OP_TYPE_ARRAY))
+            layout.constants_error = IS_DWORDS;
+         else if (count > 0) // The integers come after the floats
+            layout.unnamed_constants = {.count = uint32_t(std::ranges::find_if_not(types, [&](uint32_t member) { return module.IsFloat4(member); }) - types.begin()), .place = place};
       }
-   }
-   if (!layout.unnamed_constants || !layout.unnamed_constants->place.in_memory)
-      return;
-   // The struct the address is of: the floats are first
-   for (const auto& [id, pointer] : module.declared)
-   {
-      if (pointer.op != Spirv::OP_TYPE_POINTER || Get(pointer, 1) != PHYSICAL_STORAGE_BUFFER || !module.Is(Get(pointer, 2), Spirv::OP_TYPE_STRUCT) || !module.GetDecoration(Get(pointer, 2), BLOCK))
-         continue;
-      const std::span<const uint32_t> types = module.Find(Get(pointer, 2))->operands.subspan(1);
-      layout.unnamed_constants->count = uint32_t(std::ranges::find_if_not(types, [&](uint32_t member) { return module.IsFloat4(member); }) - types.begin());
    }
 }
 
-// The float constants of D3D9
-void ReadConstants(const Module& module, const Module::Variable& variable, Layout& layout)
+// The float constants of D3D9 in a buffer that's bound
+void ReadConstants(const Module& module, const Module::Variable& variable, bool is_storage, Layout& layout)
 {
    const std::string_view name = module.GetName(variable.id);
    const auto [set, binding] = module.GetBinding(variable.id);
-   const Layout::Place place = {.set = set, .binding = binding};
-   const std::span<const uint32_t> types = module.Find(variable.type)->operands.subspan(1);
+   const Layout::Place place = {.is_storage = is_storage, .set = set, .binding = binding};
+   const std::span<const uint32_t> types = module.GetMembers(variable.type);
    if (const auto constant = ParseRegister(name, "c"))
    {
       if (!types.empty())
@@ -369,13 +433,24 @@ void ReadConstants(const Module& module, const Module::Variable& variable, Layou
    {
       const std::string_view member = module.GetMemberName(variable.type, i);
       const auto constant = member == "f" || (member == "m" && name == "cF") ? std::optional(std::pair(0u, std::string_view())) : ParseRegister(member, "c");
+      named |= constant || member == "i" || ParseRegister(member, "i");
       if (!constant)
          continue;
-      named = true;
       layout.constants.push_back({.first = constant->first, .count = module.CountFloat4(types[i]), .place = place, .offset = module.GetOffset(variable.type, i)});
    }
-   if (!named && !types.empty())
-      layout.unnamed_constants = {.count = module.CountFloat4(types[0]), .place = place, .offset = module.GetOffset(variable.type, 0)};
+   if (named || types.empty())
+      return;
+   if (const uint32_t count = module.CountFloat4(types[0]))
+      layout.unnamed_constants = {.count = count, .place = place, .offset = module.GetOffset(variable.type, 0)};
+   else
+      layout.constants_error = name == "c" && module.Is(types[0], Spirv::OP_TYPE_ARRAY) ? IS_DWORDS : IS_UNKNOWN;
+}
+
+// "u0_ctr", the counter of "u0"
+bool IsCounter(const Module& module, std::string_view name)
+{
+   constexpr std::string_view SUFFIX = "_ctr";
+   return name.ends_with(SUFFIX) && std::ranges::any_of(module.variables, [&](const Module::Variable& other) { return module.GetName(other.id) == name.substr(0, name.size() - SUFFIX.size()); });
 }
 } // namespace
 
@@ -388,7 +463,7 @@ Layout Read(std::span<const uint32_t> words)
       const std::string_view name = module.GetName(variable.id);
       const auto [set, binding] = module.GetBinding(variable.id);
       if (variable.storage == PUSH_CONSTANT)
-         ReadPushConstants(module, variable.type, layout);
+         ReadPushConstants(words, module, variable, layout);
       else if (variable.storage == INPUT || variable.storage == OUTPUT)
       {
          const std::optional<uint32_t> location = module.GetDecoration(variable.id, Spirv::LOCATION);
@@ -415,9 +490,16 @@ Layout Read(std::span<const uint32_t> words)
             if (const auto slot = ParseRegister(name, "cb"))
                layout.resources.push_back({.type = 'b', .slot = slot->first, .kind = what, .set = set, .binding = binding});
             else
-               ReadConstants(module, variable, layout);
+               ReadConstants(module, variable, false, layout);
             continue;
          }
+         if (what == Kind::StorageBuffer && (name == "c" || name == "cF"))
+         {
+            ReadConstants(module, variable, true, layout);
+            continue;
+         }
+         if (what == Kind::StorageBuffer && IsCounter(module, name))
+            continue;
          // D3D9's textures have the names of their samplers, but for some versions
          auto slot = ParseRegister(name, what == Kind::StorageBuffer && name.starts_with('u') ? "u" : std::string_view(&type, 1));
          if (!slot && type == 't')
@@ -426,6 +508,9 @@ Layout Read(std::span<const uint32_t> words)
             layout.resources.push_back({.type = what == Kind::StorageBuffer ? name.front() : type, .slot = slot->first, .kind = what, .dimension = module.GetDimension(variable.type), .set = set, .binding = binding});
       }
    }
+   // The array beside "cF" has no floats
+   if (!layout.constants.empty())
+      layout.constants_error.clear();
    return layout;
 }
 
@@ -556,6 +641,8 @@ private:
       }
       if (type == 'b' && slot == 0 && (!layout.constants.empty() || layout.unnamed_constants))
          return MoveConstants(variable);
+      if (type == 'b' && slot == 0 && !layout.constants_error.empty())
+         return std::format("\"{}\" can't have the game's constants: {}", name, layout.constants_error);
       return std::format("\"{}\" is in {}{}, which the game's shader doesn't read", name, type, slot);
    }
 
@@ -646,6 +733,8 @@ private:
             const auto range = find(i);
             if (range == found.end())
                return std::format("\"{}\" is in c{}, which the game's shader doesn't read", module.GetMemberName(variable.type, member), i);
+            if (range->place.is_storage)
+               return std::format("\"{}\" can't have the game's constants: they are in a storage buffer", name);
             if (range->place != start->place || get_offset(*range, i) != get_offset(*start, i))
                return std::format("\"{}\" is in c{} to c{}, which DXVK has apart: declare each one by itself", module.GetMemberName(variable.type, member), first, last);
          }
@@ -966,6 +1055,20 @@ private:
 std::atomic<bool> any = false;
 std::shared_mutex shaders_mutex;
 std::unordered_map<uint32_t, std::unique_ptr<const Shader>> shaders;
+
+std::mutex errors_mutex; // Of the two below
+ConstantErrors constant_errors;
+std::set<std::string, std::less<>> logged_errors;
+
+void AddConstantsError(uint32_t hash, uint32_t key_hash, std::string_view reason)
+{
+   constexpr size_t MAX_LOGGED = 64; // A module can ask for any registers
+   constant_errors.last = std::format("0x{:08X}: {}", hash, reason);
+   if (logged_errors.contains(reason) || logged_errors.size() >= MAX_LOGGED)
+      return;
+   logged_errors.emplace(reason);
+   Log::Warning("Vulkan: float constants of D3D9's can't be found in shader 0x{:08X} (0x{:08X} by DXVK's key), and in others alike: {}", hash, key_hash, reason);
+}
 } // namespace
 
 std::expected<std::vector<uint32_t>, std::string> Apply(std::span<const uint32_t> words, const Layout& layout)
@@ -981,9 +1084,18 @@ void Track(uint32_t hash, std::span<const uint8_t> bytecode)
    if (key.empty())
       return;
    auto shader = std::make_unique<const Shader>(Shader{.key = std::string(key), .key_hash = DxvkKey::GetHash(key), .layout = Read(Spirv::GetWords(bytecode))});
-   std::scoped_lock lock(shaders_mutex);
-   shaders.try_emplace(hash, std::move(shader));
-   any.store(true, std::memory_order_release);
+   const Shader& added = *shader;
+   {
+      std::scoped_lock lock(shaders_mutex);
+      if (!shaders.try_emplace(hash, std::move(shader)).second)
+         return;
+      any.store(true, std::memory_order_release);
+   }
+   if (added.layout.constants_error.empty())
+      return;
+   std::scoped_lock lock(errors_mutex);
+   constant_errors.shaders++;
+   AddConstantsError(hash, added.key_hash, added.layout.constants_error);
 }
 
 const Shader* Find(uint32_t hash)
@@ -993,6 +1105,30 @@ const Shader* Find(uint32_t hash)
    std::shared_lock lock(shaders_mutex);
    const auto it = shaders.find(hash);
    return it != shaders.end() ? it->second.get() : nullptr;
+}
+
+std::string DescribeConstants(const Layout& layout)
+{
+   if (layout.unnamed_constants)
+      return std::format("{} without their registers", layout.unnamed_constants->count);
+   std::string text;
+   for (const Layout::Constants& range : layout.constants)
+      text += std::format("{}c{}{}", text.empty() ? "" : ", ", range.first, range.count > 1 ? std::format(" to c{}", range.first + range.count - 1) : std::string());
+   return text;
+}
+
+void OnConstantsNotFound(uint32_t hash, std::string_view reason)
+{
+   const uint32_t key_hash = GetKeyHash(hash);
+   std::scoped_lock lock(errors_mutex);
+   constant_errors.failed_reads++;
+   AddConstantsError(hash, key_hash, reason);
+}
+
+ConstantErrors GetConstantErrors()
+{
+   std::scoped_lock lock(errors_mutex);
+   return constant_errors;
 }
 
 uint32_t GetKeyHash(uint32_t hash)

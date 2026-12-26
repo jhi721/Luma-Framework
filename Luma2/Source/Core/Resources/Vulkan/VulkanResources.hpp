@@ -97,8 +97,10 @@ bool ReadBoundCBuffer(VkCommandBuffer command_buffer, ShaderStage stage, uint32_
 Image FindDxvkImage(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t shader, uint32_t slot);
 // D3D9's float constants at `registers`: all that the shader reads of them, in ascending order (on AMD DXVK 3 has them in that order, without their numbers).
 // DXVK 3 has them in video memory only: they are some frames old, and need Bindings::Options::read_buffers (CBufferReadback::Vulkan::ReadBytes).
-// False if the shader hasn't these or there's no copy yet.
+// False if there's no copy yet, or the shader doesn't have these: the log and the dev MCP's status tell why.
 bool ReadDxvkConstants(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t shader, std::span<const uint32_t> registers, std::span<std::array<float, 4>> values);
+// The same as the call reads them (CBufferReadback::Vulkan::ReadNow), which needs Bindings::Options::track_uploads
+bool ReadDxvkConstantsNow(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t shader, std::span<const uint32_t> registers, std::span<std::array<float, 4>> values);
 // What the game pushed, by offset. Valid until its next push.
 std::span<const std::byte> GetPushConstants(VkCommandBuffer command_buffer);
 

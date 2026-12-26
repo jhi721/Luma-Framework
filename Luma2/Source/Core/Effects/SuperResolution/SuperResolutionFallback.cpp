@@ -4,6 +4,13 @@ namespace Luma::Effects::SR {
 namespace {
 // Auto prefers DLSS, then FSR 4 (AMD), XeSS (Intel), FSR 3, and Luma TAA when none of them works
 constexpr std::array<Type, TYPE_COUNT> AUTO_ORDER = {Type::Dlss, Type::Fsr4, Type::XeSS, Type::Fsr3, Type::LumaTaa};
+
+// The provider the user would have, if it refused and so isn't the active one. None otherwise.
+Type GetRefused(const RuntimeInfo& info)
+{
+   const Type type = GetProviderOrder(info.provider, info.backends)[0];
+   return type == info.active_provider || info.backends[size_t(type)].refusal.empty() ? Type::None : type;
+}
 } // namespace
 
 std::array<Type, TYPE_COUNT> GetProviderOrder(Provider provider, const std::array<Capabilities, TYPE_COUNT>& backends)
@@ -54,19 +61,29 @@ Type GetAutoProvider(const std::array<Capabilities, TYPE_COUNT>& backends)
 
 std::string GetRefusal(const RuntimeInfo& info)
 {
-   const Type type = GetProviderOrder(info.provider, info.backends)[0];
-   if (type == Type::None || type == info.active_provider || info.backends[size_t(type)].refusal.empty())
+   for (const Type picked : AUTO_ORDER)
+   {
+      const Capabilities& cap = info.backends[size_t(picked)];
+      if (MatchesProvider(info.provider, picked) && !cap.supported && (cap.initialized || !cap.refusal.empty()))
+         return std::format("{} isn't available{}", GetTypeName(picked), cap.refusal.empty() ? std::format(" (see {})", GetLogName(picked)) : ": " + cap.refusal);
+   }
+   const Type type = GetRefused(info);
+   if (type == Type::None)
       return {};
    return std::format("{} doesn't run: {}", GetTypeName(type), info.backends[size_t(type)].refusal);
 }
 
 std::string GetRetry(const RuntimeInfo& info)
 {
-   if (GetRefusal(info).empty())
+   const Type type = GetRefused(info);
+   // Nor for one that isn't available at all
+   if (type == Type::None || (info.provider != Provider::Auto && !MatchesProvider(info.provider, type)))
       return {};
-   const uint32_t seconds = info.backends[size_t(GetProviderOrder(info.provider, info.backends)[0])].retry_seconds;
+   const uint32_t seconds = info.backends[size_t(type)].retry_seconds;
    if (info.active_provider == Type::None)
       return std::format("in {} s, or when the game draws something else", seconds);
+   if (!info.backends[size_t(type)].can_try)
+      return "when you pick it again after another one";
    return std::format("when a setting or the output resolution changes, or {}what the game draws", seconds ? std::format("after {} s ", seconds) : "");
 }
 } // namespace Luma::Effects::SR

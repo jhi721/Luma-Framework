@@ -12,6 +12,7 @@
 #include "Hooks/Vulkan/VulkanExportHooks.hpp"
 #include "Hooks/Vulkan/VulkanSplitHooks.hpp"
 #include "Log/Log.hpp"
+#include "Resources/ResourceBindings.hpp"
 #include "Resources/ResourceMirrors.hpp"
 #include "Tracking/Vulkan/VulkanSplits.hpp"
 
@@ -64,6 +65,9 @@ bool IsHooked(Function function, std::string_view name, bool event_needs)
    // A fill may reach Luma's descriptors behind the game's heaps
    if (name == "vkCmdFillBuffer")
       return Vk::IsNeeded();
+   if (Resources::Bindings::GetOptions().track_uploads &&
+      (name == "vkCmdCopyBuffer" || name == "vkCmdCopyBuffer2" || name == "vkCmdUpdateBuffer" || name == "vkCmdCopyImageToBuffer" || name == "vkCmdCopyImageToBuffer2"))
+      return true;
    // The vertices they write may be others in each frame
    if (name == "vkCmdCopyBuffer" || name == "vkCmdCopyBuffer2" || name == "vkCmdUpdateBuffer")
       return Effects::MotionVectors::Vulkan::IsConfigured();
@@ -102,6 +106,15 @@ PFN_vkVoidFunction LookupFeatureDetour(std::string_view name)
       return entry->detour;
    return Vk::Splits::IsEnabled() ? LookupSplitDetour(name) : nullptr;
 }
+
+template <>
+inline constexpr bool NEEDS_CALLER<&DetourMapMemory> = true;
+template <>
+inline constexpr bool NEEDS_CALLER<&DetourUnmapMemory> = true;
+template <>
+inline constexpr bool NEEDS_CALLER<&DetourMapMemory2> = true;
+template <>
+inline constexpr bool NEEDS_CALLER<&DetourUnmapMemory2> = true;
 
 std::vector<Hook> GetFeatureExportHooks()
 {

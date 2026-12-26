@@ -11,6 +11,12 @@ namespace Luma {
 namespace Effects {
 namespace SR {
 namespace FfxCommon {
+// For Refusal::can_heal. The other errors are about what it's asked for, or the dll.
+inline bool CanHeal(ffxReturnCode_t result)
+{
+   return result == FFX_API_RETURN_ERROR || result == FFX_API_RETURN_ERROR_RUNTIME_ERROR || result == FFX_API_RETURN_ERROR_MEMORY;
+}
+
 // Everything but the version, the backend and the message callback
 void SetCreateValues(ffxCreateContextDescUpscale& desc, const SettingsData& settings);
 // Everything but the command list and the resources

@@ -45,6 +45,8 @@ bool HasSuspendedRuleMirrors();
 bool TryRestoreSuspendedRuleMirror(ID3D11DeviceContext* context, ID3D11Resource* resource);
 // Into a mirror that was just made, what its texture had until then: `source` is the mirror it replaces, or the game's texture
 void LoadMirror(ID3D11DeviceContext* context, ID3D11Resource* mirror, ID3D11Resource* source);
+// Its scaled mirror is replaced by one in the game's size, with the format and the image it had. On the immediate context's thread.
+void UnscaleMirror(ID3D11DeviceContext* context, ID3D11Resource* original);
 } // namespace Internal
 } // namespace D3D11
 } // namespace Mirrors

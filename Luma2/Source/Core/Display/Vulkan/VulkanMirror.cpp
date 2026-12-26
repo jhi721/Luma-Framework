@@ -5,12 +5,12 @@
 #include <cstring>
 #include <expected>
 #include <format>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 
 #include "Display/DisplayComposition.hpp"
@@ -76,17 +76,17 @@ struct Mirror
 
 std::mutex mirrors_mutex;
 // Never destroyed: a game can exit with its device alive, and the driver and the layers are gone before the static destructors
-auto& mirrors = *new std::unordered_map<VkSwapchainKHR, std::shared_ptr<Mirror>>;
+auto& mirrors = *new std::map<SwapchainKey, std::shared_ptr<Mirror>>;
 
-std::shared_ptr<Mirror> FindMirror(VkSwapchainKHR swapchain)
+std::shared_ptr<Mirror> FindMirror(VkDevice device, VkSwapchainKHR swapchain)
 {
    std::scoped_lock lock(mirrors_mutex);
-   const auto it = mirrors.find(swapchain);
+   const auto it = mirrors.find({device, swapchain});
    return it != mirrors.end() ? it->second : nullptr;
 }
 
-// Whose display settings the shaders have, null for one that isn't a mirror's
-std::atomic<VkSwapchainKHR> applied_swapchain = VK_NULL_HANDLE;
+// Whose display settings the shaders have, null for a swapchain without one. Only compared: a new one's are applied when it's made.
+std::atomic<const Mirror*> applied_mirror = nullptr;
 
 std::mutex status_mutex;
 std::optional<Status> status;
@@ -389,7 +389,7 @@ void FollowOutputMode(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain, 
    }
    const bool shader_sdr = desired == OutputMode::Sdr && mirror.output != OutputMode::Sdr;
    changed |= std::exchange(mirror.shader_sdr, shader_sdr) != shader_sdr;
-   if (applied_swapchain.exchange(swapchain) != swapchain || changed)
+   if (applied_mirror.exchange(&mirror) != &mirror || changed)
       Display::DisplayMode::ApplyOutputMode(mirror.output != OutputMode::Sdr, mirror.display, mirror.window, shader_sdr, !changed);
 }
 
@@ -517,36 +517,36 @@ bool AddMirror(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain, const V
    Log::Info("Swapchain: Mirror, the game draws to format {}{} (color space {}), {} presents {} (format {})", uint32_t(game.imageFormat), info.imageFormat != game.imageFormat ? std::format(" upgraded to {}", uint32_t(info.imageFormat)) : std::string(), uint32_t(game.imageColorSpace),
       reinterpret_cast<const void*>(swapchain), GetName(request.output), uint32_t(request.info.imageFormat));
    std::scoped_lock lock(mirrors_mutex);
-   mirrors.insert_or_assign(swapchain, std::move(mirror));
+   mirrors.insert_or_assign({dispatch.device, swapchain}, std::move(mirror));
    return true;
 }
 
-bool WaitForMirror(VkSwapchainKHR swapchain, uint64_t timeout_ns)
+bool WaitForMirror(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout_ns)
 {
-   const std::shared_ptr<const Mirror> mirror = FindMirror(swapchain);
+   const std::shared_ptr<const Mirror> mirror = FindMirror(device, swapchain);
    return !mirror || !mirror->renderer || mirror->renderer->WaitForWork(timeout_ns);
 }
 
-void RemoveMirror(VkSwapchainKHR swapchain)
+void RemoveMirror(VkDevice device, VkSwapchainKHR swapchain)
 {
    {
       std::scoped_lock lock(status_mutex);
-      if (status && status->swapchain.swapchain == swapchain)
+      if (status && status->swapchain.device == device && status->swapchain.swapchain == swapchain)
          status.reset();
    }
    // Destroyed after the lock
    const auto removed = [&] {
       std::scoped_lock lock(mirrors_mutex);
-      return mirrors.extract(swapchain);
+      return mirrors.extract({device, swapchain});
    }();
 }
 
-std::shared_ptr<const void> RetireMirror(VkSwapchainKHR swapchain)
+std::shared_ptr<const void> RetireMirror(VkDevice device, VkSwapchainKHR swapchain)
 {
-   std::shared_ptr<Mirror> mirror = FindMirror(swapchain);
+   std::shared_ptr<Mirror> mirror = FindMirror(device, swapchain);
    if (mirror)
       mirror->renderer.reset();
-   RemoveMirror(swapchain);
+   RemoveMirror(device, swapchain);
    return mirror;
 }
 
@@ -558,7 +558,7 @@ void RemoveMirrors(VkDevice device)
          status.reset();
    }
    std::scoped_lock lock(mirrors_mutex);
-   std::erase_if(mirrors, [device](const auto& mirror) { return mirror.second->device == device; });
+   std::erase_if(mirrors, [device](const auto& mirror) { return mirror.first.first == device; });
 }
 
 bool HasMirrors()
@@ -567,21 +567,21 @@ bool HasMirrors()
    return !mirrors.empty();
 }
 
-bool HasMirror(VkSwapchainKHR swapchain)
+bool HasMirror(VkDevice device, VkSwapchainKHR swapchain)
 {
-   return FindMirror(swapchain) != nullptr;
+   return FindMirror(device, swapchain) != nullptr;
 }
 
-std::vector<VkImage> GetGameImages(VkSwapchainKHR swapchain)
+std::vector<VkImage> GetGameImages(VkDevice device, VkSwapchainKHR swapchain)
 {
-   const std::shared_ptr<const Mirror> mirror = FindMirror(swapchain);
+   const std::shared_ptr<const Mirror> mirror = FindMirror(device, swapchain);
    return mirror ? mirror->images : std::vector<VkImage>();
 }
 
-bool ApplyOutputMode(VkSwapchainKHR swapchain)
+bool ApplyOutputMode(VkDevice device, VkSwapchainKHR swapchain)
 {
-   const std::shared_ptr<const Mirror> mirror = FindMirror(swapchain);
-   applied_swapchain = mirror ? swapchain : VK_NULL_HANDLE;
+   const std::shared_ptr<const Mirror> mirror = FindMirror(device, swapchain);
+   applied_mirror = mirror.get();
    if (!mirror)
       return false;
    Display::DisplayMode::ApplyOutputMode(mirror->output != OutputMode::Sdr, mirror->display, mirror->window, mirror->shader_sdr);
@@ -590,7 +590,7 @@ bool ApplyOutputMode(VkSwapchainKHR swapchain)
 
 VkSemaphore Compose(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain, VkQueue queue, uint32_t image_index, std::span<const VkSemaphore> wait_semaphores)
 {
-   const std::shared_ptr<Mirror> mirror = FindMirror(swapchain);
+   const std::shared_ptr<Mirror> mirror = FindMirror(dispatch.device, swapchain);
    if (!mirror)
       return VK_NULL_HANDLE;
    FollowOutputMode(dispatch, swapchain, *mirror);
@@ -624,17 +624,17 @@ VkSemaphore Compose(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain, Vk
 
 VkSemaphore PrepareUncomposed(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain, VkQueue queue, uint32_t image_index, std::span<const VkSemaphore> wait_semaphores)
 {
-   const std::shared_ptr<const Mirror> mirror = FindMirror(swapchain);
+   const std::shared_ptr<const Mirror> mirror = FindMirror(dispatch.device, swapchain);
    return mirror ? mirror->renderer->Prepare(dispatch, queue, image_index, wait_semaphores) : VK_NULL_HANDLE;
 }
 
-VkResult AskForReplacement(const VkPresentInfoKHR& present, VkResult result)
+VkResult AskForReplacement(VkDevice device, const VkPresentInfoKHR& present, VkResult result)
 {
    if (result < VK_SUCCESS)
       return result;
    for (uint32_t i = 0; i < present.swapchainCount; i++)
    {
-      const std::shared_ptr<Mirror> mirror = FindMirror(present.pSwapchains[i]);
+      const std::shared_ptr<Mirror> mirror = FindMirror(device, present.pSwapchains[i]);
       if (!mirror || !std::exchange(mirror->asks_replacement, false))
          continue;
       if (present.pResults)
@@ -647,7 +647,7 @@ VkResult AskForReplacement(const VkPresentInfoKHR& present, VkResult result)
 void RecordStatus(const SwapchainInfo& swapchain, bool composed)
 {
    Status next = {.swapchain = swapchain, .game_size = {swapchain.width, swapchain.height}, .composed = composed, .game_format = swapchain.format, .game_color_space = swapchain.color_space};
-   if (const std::shared_ptr<const Mirror> mirror = FindMirror(swapchain.swapchain))
+   if (const std::shared_ptr<const Mirror> mirror = FindMirror(swapchain.device, swapchain.swapchain))
    {
       next.mirror = true;
       next.game_size = mirror->game_size;

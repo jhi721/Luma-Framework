@@ -2,21 +2,24 @@
 
 #include <array>
 #include <cstdint>
+#include <expected>
+#include <memory>
 #include <span>
-#include <string_view>
+#include <string>
+#include <vector>
 
 #include <dxgiformat.h>
 
 #include "Resources/Vulkan/VulkanImports.hpp"
 
-// For the providers that generate in D3D12: the frame and its inputs, copied into textures of D3D12's
+// For the providers that generate in D3D12: the game's images, which are Luma's, and the frame and its inputs, copied into textures of D3D12's
 namespace Luma::Effects::FG::Vulkan {
-// The device's extensions no provider can have whose swapchain isn't the driver's: the game gets a handle that nothing else can take, and can't wait
-// for or time presents whose ids and fences aren't passed on
-inline constexpr std::array<std::string_view, 13> OWN_SWAPCHAIN_REFUSED_EXTENSIONS = {VK_KHR_PRESENT_ID_EXTENSION_NAME, "VK_KHR_present_id2",
-   VK_KHR_PRESENT_WAIT_EXTENSION_NAME, "VK_KHR_present_wait2", VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME, "VK_KHR_swapchain_maintenance1",
-   VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME, VK_EXT_DISPLAY_CONTROL_EXTENSION_NAME, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, "VK_EXT_present_timing",
-   VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME, VK_AMD_DISPLAY_NATIVE_HDR_EXTENSION_NAME, VK_NV_LOW_LATENCY_2_EXTENSION_NAME};
+// The game's, for the queues of the two families, which can be one. As many as it asks for, but at least two, as a driver gives: DOOM (2016) asks for 2 and
+// ends with an error when it gets more. The error when they can't be made.
+std::expected<std::vector<Resources::Imports::Vulkan::AllocatedImage>, std::string> CreateGameImages(
+   const std::shared_ptr<Resources::Imports::Vulkan::Owner>& owner, const VkSwapchainCreateInfoKHR& info, std::array<uint32_t, 2> families);
+// As vkGetSwapchainImagesKHR
+VkResult ListImages(std::span<const Resources::Imports::Vulkan::AllocatedImage> images, uint32_t* count, VkImage* result);
 
 // The shared texture's of an image. Never sRGB: D3D12 can't write that, and a copy keeps the bits. UNKNOWN for a depth stencil format, and one DXGI
 // doesn't have.
@@ -31,6 +34,8 @@ struct SharedCopy
    VkExtent2D extent = {};
 };
 
-// Whole images, from the game's queue `family` to the other device. What the targets had is lost.
-void CopyToShared(const Hooks::Vulkan::DeviceFunctions& functions, VkCommandBuffer commands, uint32_t family, std::span<const SharedCopy> copies);
+// Whole images, from the game's queue `family` to the other device, which gets the imported `others` too, without a copy. What the targets and the others had
+// is lost.
+void CopyToShared(const Hooks::Vulkan::DeviceFunctions& functions, VkCommandBuffer commands, uint32_t family, std::span<const SharedCopy> copies,
+   std::span<const VkImage> others = {});
 } // namespace Luma::Effects::FG::Vulkan

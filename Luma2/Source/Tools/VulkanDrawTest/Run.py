@@ -24,7 +24,7 @@ SHADERS = [("QuadVS", "vs", "Scene.hlsl"), ("FillCS", "cs", "Scene.hlsl"), ("Emp
            *((name, "ps", "Scene.hlsl") for name in ("FirstPS", "HookedPS", "LastPS", "ReplacedPS", "SubpassPS", "KeptPS", "SecondaryPS", "SamplePS", "SaturatePS", "Unorm8PS", "BlendInputPS", "FloorPS",
                                                      "AsyncPS", "BrokenPS")),
            ("EffectVS", "vs", "Effects.hlsl"), ("EffectPS", "ps", "Effects.hlsl"), ("EffectCS", "cs", "Effects.hlsl"),
-           *((name, name[-2:].lower(), "Variants.hlsl") for name in ("ReplacedCS", "SharedCS", "PlainCS", "PatchCS", "UnknownCS", "HeapCS", "HeapPlainCS", "TexturesCS", "HeapTexturesCS", "TriangleVS", "LibraryPS", "TexturesPS", "BlendedPS",
+           *((name, name[-2:].lower(), "Variants.hlsl") for name in ("ReplacedCS", "SharedCS", "PlainCS", "PatchCS", "UnknownCS", "HeapCS", "HeapPlainCS", "TexturesCS", "HeapTexturesCS", "TriangleVS", "LibraryPS", "PlainPS", "PlacedVS", "PushedVS", "TexturesPS", "BlendedPS",
                                                                      "FittingPS", "OtherInputPS", "WritingPS", "ImagePS", "MissingPS", "DxvkLightPS", "DxvkArrayPS")),
            ("HeapFullCS", "cs", "Variants.hlsl", "-DLAST_PAIRS=1"), ("HeapOverCS", "cs", "Variants.hlsl", "-DLAST_PAIRS=2"),
            ("PatchedPatchCS", "cs", "Variants.hlsl", "-fspv-entrypoint-name=PatchCS"), ("PatchedUnknownCS", "cs", "Variants.hlsl", "-fspv-entrypoint-name=UnknownCS"),
@@ -32,18 +32,19 @@ SHADERS = [("QuadVS", "vs", "Scene.hlsl"), ("FillCS", "cs", "Scene.hlsl"), ("Emp
            ("PositionVS", "vs", "Tracking.hlsl"), ("TargetPS", "ps", "Tracking.hlsl"), ("TwoTargetsPS", "ps", "Tracking.hlsl"), ("CornerHS", "hs", "Tracking.hlsl"), ("CornerDS", "ds", "Tracking.hlsl"), ("CornerGS", "gs", "Tracking.hlsl"),
            ("TriangleAS", "as", "Tracking.hlsl"), ("TriangleMS", "ms", "Tracking.hlsl"), ("BrightPS", "ps", "Tracking.hlsl"), ("OverriddenCS", "cs", "Tracking.hlsl"), ("EndlessCS", "cs", "Tracking.hlsl"), ("TrackingFeedback", "vert", "TrackingFeedback.vert"),
            *((name, name[-2:].lower(), "Motion.hlsl") for name in ("MotionUniformVS", "MotionPushVS", "MotionInstancedVS", "MotionSkinnedVS", "MotionStreamVS", "MotionLastVS", "MotionOffsetVS", "MotionPlainVS",
-                                                                   "MotionReplacedVS", "MotionWritingVS", "MotionGS", "MotionHS", "MotionDS", "MotionPS", "MotionCutPS", "MotionDepthPS")),
+                                                                   "MotionReplacedVS", "MotionWritingVS", "MotionNumberedVS", "MotionMS", "MotionGS", "MotionHS", "MotionDS", "MotionPS", "MotionGlassPS", "MotionHalfPS", "MotionDensePS", "MotionVaryingVS", "MotionVaryingPS", "MotionNoAlphaPS", "MotionCutPS", "MotionDepthPS", "MotionReplacedPS", "MotionLumaPS")), ("MotionAddress", "vert", "MotionAddress.vert"), ("MotionPlace", "vert", "MotionPlace.vert"),
            ("PassesVS", "vs", "Passes.hlsl"), ("PassesPS", "ps", "Passes.hlsl"), ("SamplesPS", "ps", "Passes.hlsl"), ("PassesDepthPS", "ps", "Passes.hlsl"), ("SamplesCS", "cs", "Passes.hlsl"),
            ("Both", "lib", "Variants.hlsl"), ("HeapRays", "lib", "Variants.hlsl"), ("VariantsGame", "frag", "VariantsGame.frag"),
            ("RecipesVS", "vs", "Recipes.hlsl"), *((name, "ps", "Recipes.hlsl") for name in ("RecipesClampedPS", "RecipesCallbackPS", "RecipesResourcesPS", "RecipesUnknownPS")), ("RecipesCalls", "frag", "RecipesCalls.frag")]
 # Shaders/'s that replace a shader of the test's: the copies have its hash in their names
 REPLACEMENTS = {"ReplacedPS": "Replaced.hlsl", "ReplacedCS": "Variants.cs_5_0.hlsl", "SharedCS": "Variants.cs_5_0.hlsl", "HeapCS": "VariantsHeap.cs_5_0.hlsl", "HeapFullCS": "VariantsHeap.cs_5_0.hlsl", "HeapOverCS": "VariantsHeap.cs_5_0.hlsl",
                 "TexturesCS": "VariantsTextures.cs_5_0.hlsl", "HeapTexturesCS": "VariantsHeapTextures.cs_5_0.hlsl", "TexturesPS": "VariantsTextures.ps_5_0.hlsl", "Both": "Variants.ps_5_0.hlsl",
-                "LibraryPS": "Variants.ps_5_0.hlsl", "BrightPS": "Tracking.ps_5_0.hlsl", "MotionReplacedVS": "Motion.vs_5_0.hlsl"}
+                "LibraryPS": "Variants.ps_5_0.hlsl", "BrightPS": "Tracking.ps_5_0.hlsl", "MotionReplacedVS": "Motion.vs_5_0.hlsl", "MotionReplacedPS": "Motion.ps_5_0.hlsl",
+                "MotionLumaPS": "MotionLuma.ps_5_0.hlsl"}
 DXVK = os.environ.get("DXVK")
 # The run's app, else DXVK's
 APPS = dict.fromkeys(("classic", "modern", "upgraded", "upgradedmodern", "publishing"), "VulkanDrawTest") | {
-    "effects": "EffectsTest", "uploads": "UploadTest", "variants": "VariantsTest", "readback": "ReadbackTest", "readbackpublishing": "ReadbackTest", "tracking": "TrackingTest", "trackingdred": "TrackingTest", "drawcost": "TrackingTest", "ways": "TrackingTest", "motion": "MotionTest", "passes": "PassesTest", "passescopied": "PassesTest", "passesplain": "PassesTest", "latency": "LatencyTest", "latencygame": "LatencyTest", "latencyids": "LatencyTest", "display": "DisplayTest", "displaypublishing": "DisplayTest", "surface": "DisplayTest", "reshade": "DisplayTest", "reshadelayer": "DisplayTest", "reshadereal": "DisplayTest", "dlssg": "FrameGenerationTest", "fsrfg": "FrameGenerationTest", "xessfg": "FrameGenerationTest", "fgmeasure": "FrameGenerationTest", "split": "SplitTest",
+    "effects": "EffectsTest", "uploads": "UploadTest", "variants": "VariantsTest", "replaced": "ReplacedTest", "replacedpublishing": "ReplacedTest", "readback": "ReadbackTest", "readbackpublishing": "ReadbackTest", "tracking": "TrackingTest", "trackingdred": "TrackingTest", "drawcost": "TrackingTest", "ways": "TrackingTest", "motion": "MotionTest", "passes": "PassesTest", "passescopied": "PassesTest", "passesplain": "PassesTest", "latency": "LatencyTest", "latencygame": "LatencyTest", "latencyids": "LatencyTest", "display": "DisplayTest", "displaypublishing": "DisplayTest", "surface": "DisplayTest", "reshade": "DisplayTest", "reshadelayer": "DisplayTest", "reshadereal": "DisplayTest", "dlssg": "FrameGenerationTest", "fsrfg": "FrameGenerationTest", "xessfg": "FrameGenerationTest", "fgmeasure": "FrameGenerationTest", "split": "SplitTest",
     "splitclassic": "VulkanDrawTest", "splitmodern": "VulkanDrawTest", "splitpublishing": "VulkanDrawTest", "splittracking": "TrackingTest", "splitvariants": "VariantsTest",
     "recipes": "RecipesTest", "recipesobjects": "RecipesTest", "recipespublishing": "RecipesTest", "splitrecipes": "RecipesTest"}
 # A real lost device hangs the GPU until Windows resets its driver, which freezes the screen and can crash the PC: there is no such run unless this asks for it
@@ -81,7 +82,7 @@ void PostProcessVS(in uint id : SV_VertexID, out float4 position : SV_Position, 
 }
 """
 # The starts of these runs' apps, in Check.py: at once, each in a folder of its own. AMD's are one after another, in Check.py's order.
-PARTS = {"nvidia-dlssg": {"dlssg": ("d3d11dlss", "SDR", "other", "HDR10"), "dlssgidle": ("wait", "compute", "d3d11")},
+PARTS = {"nvidia-dlssg": {"dlssg": ("d3d11dlss", "SDR", "other", "stall", "HDR10"), "dlssgidle": ("wait", "compute", "d3d11")},
          "nvidia-fsrfg": {"fsrfg": ("SDR", "HDR10"), "fsrfgidle": ("id", "compute", "transfer", "version", "nodll")},
          "nvidia-xessfg": {"xessfg": ("SDR", "lost", "colors", "HDR10"), "xessfgidle": ("id", "compute", "transfer", "nodll")}}
 # Frame generation in the 64 bit helper: a 32 bit app's, and in 64 bit, for the validation layer, that of VulkanDrawBridgeTest's Development build with the
@@ -107,12 +108,14 @@ D3D9 = {"d3d9": os.path.join(DXVK, "x32") if DXVK else None, "d3d9old": os.envir
 D3D9 |= {"split" + mode: folder for mode, folder in D3D9.items()}
 if "d3d9old" in D3D9:  # The keys of up to 2.x are known without the dev MCP
     D3D9["d3d9publishing"] = D3D9["d3d9old"]
-DXVK_RUNS = [f"{gpu}-{mode}" for gpu in ("nvidia", "amd") for mode in D3D9 if D3D9[mode]] + [f"{gpu}-{split}{mode}" for split in ("", "split") for gpu, mode in (("nvidia", "sets"), ("nvidia", "buffer"), ("nvidia", "heap"), ("amd", "sets"), ("amd", "buffer"))]  # AMD's driver has no descriptor heaps yet
+if "d3d9" in D3D9:  # The shaders DXVK 3 makes for AMD's driver, on NVIDIA's (PresentLayer.cpp)
+    D3D9["d3d9amd"] = D3D9["d3d9"]
+DXVK_RUNS = [f"{gpu}-{mode}" for gpu in ("nvidia", "amd") for mode in D3D9 if D3D9[mode] and (gpu, mode) != ("amd", "d3d9amd")] + [f"{gpu}-{split}{mode}" for split in ("", "split") for gpu, mode in (("nvidia", "sets"), ("nvidia", "buffer"), ("nvidia", "heap"), ("amd", "sets"), ("amd", "buffer"))]  # AMD's driver has no descriptor heaps yet
 
 # With frame generation: one after another, on both cards, after all of NVIDIA's others, as each needs the focus to itself. One lost the GPU (nvlddmkm 153) while DXVK made its swapchains
 # again: it didn't come back in five full runs since VkQueue calls are serialized (VulkanQueues.hpp), its cause stays unproven.
-# None in 32 bit: the helper's is refused there (VulkanBridgeFG.cpp), which the run "sets" checks
-DXVK_FG_RUNS = [] if X86 else ["nvidia-dxvkdlssg"] + [f"{gpu}-{mode}" for gpu in ("nvidia", "amd") for mode in ("dxvkfsrfg", "dxvkxessfg", "dxvkoffvsync30", "dxvkvsync30", "dxvkvsync30fsr", "dxvkvsync30taa", "dxvkvsync5")]
+# In 32 bit the helper generates. The run "sets" is without its files.
+DXVK_FG_RUNS = ["nvidia-dxvkdlssg", "nvidia-dxvkfsrfg", "amd-dxvkfsrfg"] if X86 else ["nvidia-dxvkdlssg"] + [f"{gpu}-{mode}" for gpu in ("nvidia", "amd") for mode in ("dxvkfsrfg", "dxvkxessfg", "dxvkoffvsync30", "dxvkvsync30", "dxvkvsync30fsr", "dxvkvsync30taa", "dxvkvsync5")]
 DXVK_RUNS += DXVK_FG_RUNS
 undone, undone_lock = set(), threading.Lock()  # What they wait for
 
@@ -285,7 +288,7 @@ def do_other_run(name):
         with ThreadPoolExecutor(len(parts)) as pool:
             done = list(pool.map(lambda part: do_part(gpu, mode, part), parts))
         return max(code for code, _ in done), "\n".join(output for _, output in done)
-    with as_other() if gpu == "nvidia" else contextlib.nullcontext():
+    with as_other() if gpu == "nvidia" and mode != "fgmeasure" else contextlib.nullcontext():
         return check(prepare(name, mode), gpu, mode)
 
 
@@ -324,7 +327,7 @@ if IncludesCheck.main(os.path.join(OUT, "includes")):
 print("the motion vectors of SPIR-V vertex shaders:")
 if MotionVectorShaderCheck.main(os.path.join(OUT, "MotionVectorShaderTest.exe"), os.path.join(OUT, "motionvectors")):
     sys.exit("1 failed")
-others = sum(name.startswith("nvidia-") and not name.endswith(tuple(BRIDGED)) for name in runs if name not in PARTS and name not in DXVK_FG_RUNS) + sum(kind.endswith("idle") for name in runs if name in PARTS for kind, _ in get_parts(name))
+others = sum(name.startswith("nvidia-") and not name.endswith((*BRIDGED, "fgmeasure")) for name in runs if name not in PARTS and name not in DXVK_FG_RUNS) + sum(kind.endswith("idle") for name in runs if name in PARTS for kind, _ in get_parts(name))
 if others:
     kept = threading.Event()
     threading.Thread(target=keep_turn, daemon=True).start()  # It ends with this process, however that ends, and the turn with it

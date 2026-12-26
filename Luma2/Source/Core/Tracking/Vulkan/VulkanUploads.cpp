@@ -1,0 +1,211 @@
+#include "Tracking/Vulkan/VulkanUploads.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <iterator>
+#include <unordered_set>
+#include <utility>
+
+#include "Log/Log.hpp"
+#include "Shaders/ShadersModule.hpp"
+#include "Tracking/Vulkan/VulkanCommands.hpp"
+
+namespace Luma {
+namespace Tracking {
+namespace Vulkan {
+using Hooks::Vulkan::ToId;
+
+namespace {
+constexpr size_t MIN_PRUNE = 4096;
+constexpr size_t MAX_WRITES = 1 << 16; // Some 8 MB
+constexpr uint64_t PENDING_FRAMES = 8; // More than a game has in flight: a write submitted longer ago is done
+
+void Log(Uploads::Source source)
+{
+   static std::atomic<bool> logged[3] = {};
+   if (logged[size_t(source)].exchange(true))
+      return;
+   if (source == Uploads::Source::Copy)
+      Log::Info("Vulkan: the constants of the game's calls are read from the source of the copies that upload them");
+   else if (source == Uploads::Source::Mapped)
+      Log::Info("Vulkan: the constants of the game's calls are read from their own buffers, which the CPU has mapped");
+   else
+      Log::Info("Vulkan: the constants of a call of the game's can't be read in the same frame (no copy in a command buffer that is still recorded, and not mapped)");
+}
+} // namespace
+
+Uploads::Uploads(std::shared_ptr<MappedMemory> mapped) : mapped(std::move(mapped)), prune_at(MIN_PRUNE)
+{
+}
+
+void Uploads::Cut(Writes& writes, VkDeviceSize begin, VkDeviceSize end)
+{
+   auto it = writes.lower_bound(begin);
+   if (it != writes.begin() && std::prev(it)->second.end > begin)
+      --it;
+   while (it != writes.end() && it->first < end)
+   {
+      const VkDeviceSize start = it->first;
+      if (it->second.end > end)
+      {
+         Write rest = it->second;
+         rest.source_offset += end - start;
+         writes.emplace(end, std::move(rest));
+         count++;
+      }
+      if (start < begin)
+      {
+         it->second.end = begin;
+         ++it;
+         continue;
+      }
+      it = writes.erase(it);
+      count--;
+   }
+}
+
+void Uploads::Prune()
+{
+   std::unordered_set<uint64_t> in_use;
+   {
+      std::shared_lock lock(mapped->mutex);
+      for (const auto& [memory, mapping] : mapped->mappings)
+         in_use.insert(memory);
+   }
+   const uint64_t frame = Shaders::GetFrame();
+   std::scoped_lock lock(mutex);
+   const bool at_limit = count >= MAX_WRITES;
+   for (auto memory = memories.begin(); memory != memories.end();)
+   {
+      // An old one only tells that the CPU's view of the memory may be behind
+      const bool is_mapped = in_use.contains(memory->first);
+      count -= std::erase_if(memory->second, [&](const auto& write) { return write.second.recording.expired() && (!is_mapped || frame - write.second.frame >= PENDING_FRAMES); });
+      memory = memory->second.empty() ? memories.erase(memory) : std::next(memory);
+   }
+   if (at_limit && count > MAX_WRITES / 2) // Else the next one would be here again soon
+   {
+      memories.clear();
+      count = 0;
+      blind_until = frame + PENDING_FRAMES;
+      if (counts.overflows++ == 0)
+         Log::Warning("Vulkan: the game records more copies to buffers than Luma follows, its constants aren't read for some frames");
+   }
+   prune_at = std::clamp(count * 2, MIN_PRUNE, MAX_WRITES);
+}
+
+void Uploads::OnWrite(std::shared_ptr<UploadRecording>& recording, const Buffer& target, VkDeviceSize offset, VkDeviceSize size, std::shared_ptr<const Buffer> source, VkDeviceSize source_offset)
+{
+   if (target.memory == VK_NULL_HANDLE || offset >= target.size)
+      return;
+   size = std::min(size, target.size - offset);
+   if (size == 0)
+      return;
+   if (!recording || recording->thread != std::this_thread::get_id())
+      recording = std::make_shared<UploadRecording>();
+   const uint64_t mapping = source ? GetMappingId(*source) : 0;
+   if (mapping == 0)
+      source.reset();
+   const VkDeviceSize begin = target.memory_offset + offset;
+   bool prunes = false;
+   {
+      std::scoped_lock lock(mutex);
+      Writes& writes = memories[ToId(target.memory)];
+      Cut(writes, begin, begin + size);
+      writes.emplace(begin, Write{begin + size, std::move(source), source_offset, mapping, recording, Shaders::GetFrame()});
+      counts.most_writes = std::max(counts.most_writes, ++count);
+      prunes = count >= prune_at;
+   }
+   if (prunes)
+      Prune();
+}
+
+void Uploads::RemoveBuffer(const Buffer& buffer)
+{
+   std::scoped_lock lock(mutex);
+   if (const auto it = memories.find(ToId(buffer.memory)); it != memories.end())
+      Cut(it->second, buffer.memory_offset, buffer.memory_offset + buffer.size);
+}
+
+void Uploads::RemoveMemory(VkDeviceMemory memory)
+{
+   std::scoped_lock lock(mutex);
+   if (const auto it = memories.find(ToId(memory)); it != memories.end())
+   {
+      count -= it->second.size();
+      memories.erase(it);
+   }
+}
+
+void Uploads::OnSubmitAgain()
+{
+   std::scoped_lock lock(mutex);
+   blind_until = Shaders::GetFrame() + PENDING_FRAMES;
+}
+
+Uploads::Source Uploads::Read(const Objects& objects, const Buffer& buffer, VkDeviceSize offset, std::span<std::byte> out)
+{
+   const auto end_with = [&](Source source) {
+      Log(source);
+      std::scoped_lock lock(mutex);
+      counts.reads[size_t(source)]++;
+      return source;
+   };
+   if (buffer.memory == VK_NULL_HANDLE || offset > buffer.size || out.size() > buffer.size - offset || objects.buffers.Find(buffer.handle).get() != &buffer)
+      return end_with(Source::None);
+   const VkDeviceSize begin = buffer.memory_offset + offset, end = begin + out.size();
+   std::optional<Write> write;
+   VkDeviceSize start = 0;
+   bool is_written = false;
+   const uint64_t frame = Shaders::GetFrame();
+   {
+      std::scoped_lock lock(mutex);
+      is_written = frame < blind_until;
+      const auto memory = memories.find(ToId(buffer.memory));
+      if (memory != memories.end())
+      {
+         auto it = memory->second.lower_bound(begin);
+         if (it != memory->second.begin() && std::prev(it)->second.end > begin)
+            --it;
+         if (it != memory->second.end() && it->first <= begin && it->second.end >= end)
+         {
+            start = it->first;
+            write = it->second;
+         }
+         for (; it != memory->second.end() && it->first < end; ++it)
+            is_written = is_written || !it->second.recording.expired() || frame - it->second.frame < PENDING_FRAMES;
+      }
+   }
+   // Of another thread's command buffer nothing says that it runs before this call
+   const std::shared_ptr<const UploadRecording> recording = write ? write->recording.lock() : nullptr;
+   if (recording && write->source && recording->thread == std::this_thread::get_id() && objects.buffers.Find(write->source->handle) == write->source &&
+      CopyMapped(*write->source, write->source_offset + (begin - start), out, write->mapping))
+      return end_with(Source::Copy);
+   return end_with(!is_written && CopyMapped(buffer, offset, out) ? Source::Mapped : Source::None);
+}
+
+Uploads::Counts Uploads::GetCounts()
+{
+   std::scoped_lock lock(mutex);
+   counts.writes = count;
+   return counts;
+}
+
+void OnResetCommandBuffer(Objects& objects, VkCommandBuffer command_buffer)
+{
+   if (const std::shared_ptr<CommandBuffer> found = objects.uploads ? objects.command_buffers.Find(command_buffer) : nullptr)
+      found->state.uploads.reset();
+}
+
+void OnResetCommandPool(Objects& objects, VkCommandPool pool)
+{
+   if (!objects.uploads)
+      return;
+   objects.command_buffers.RemoveIf([&](CommandBuffer& command_buffer) {
+      if (command_buffer.pool == ToId(pool))
+         command_buffer.state.uploads.reset();
+      return false;
+   });
+}
+} // namespace Vulkan
+} // namespace Tracking
+} // namespace Luma

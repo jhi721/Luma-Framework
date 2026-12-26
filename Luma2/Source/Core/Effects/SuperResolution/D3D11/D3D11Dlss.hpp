@@ -1,8 +1,11 @@
 #pragma once
 
+#include <optional>
+
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include "Effects/SuperResolution/SuperResolutionFallback.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
 
 struct NVSDK_NGX_Handle;
@@ -22,7 +25,7 @@ struct State
    NVSDK_NGX_Parameter* capabilities_params = nullptr;
    NVSDK_NGX_Parameter* runtime_params = nullptr;
    NVSDK_NGX_Handle* feature = nullptr;
-   uint32_t logged_errors = 0;
+   std::optional<Refusal> refusal; // Why the last draw failed
 };
 
 bool Init(State& state, ID3D11Device* device);

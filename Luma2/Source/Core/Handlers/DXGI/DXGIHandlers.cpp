@@ -437,7 +437,7 @@ void OnSwapChainDestroyed(IDXGISwapChain* swapchain)
       Game::Registry::Call(Game::Registry::GetEvents().on_destroy_swapchain, swapchain);
    Effects::LowLatency::OnSwapchainDestroyed(swapchain);
    UI::DXGI::DetachFromSwapchain(swapchain);
-   Trace::RemoveSwapchain(swapchain);
+   Trace::RemoveSwapchain(reinterpret_cast<uint64_t>(swapchain));
    Log::Info("DXGI: swapchain {} destroyed", static_cast<const void*>(swapchain));
 }
 

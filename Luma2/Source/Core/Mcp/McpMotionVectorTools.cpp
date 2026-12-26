@@ -175,16 +175,19 @@ std::string MvPatches(const Request& request)
    for (MV::Vulkan::Snapshot& snapshot : vulkan_snapshots)
    {
       Replies::MvDevice& device = reply.devices.emplace_back(Replies::MvDevice{
-         .api = "Vulkan", .active = snapshot.active, .frame = snapshot.frame, .last_stats = GetStats(snapshot.last_stats), .history_bytes = snapshot.history_bytes});
-      if (const Resources::Database::Vulkan::Image& texture = snapshot.texture)
-         device.textures.push_back({"mv_motion_vectors", Trace::Capture::GetObjectId(reinterpret_cast<const void*>(uintptr_t(Hooks::Vulkan::ToId(texture.image)))),
+         .api = "Vulkan", .masks_only = snapshot.masks_only, .active = snapshot.active, .frame = snapshot.frame, .last_stats = GetStats(snapshot.last_stats), .history_bytes = snapshot.history_bytes});
+      for (const auto& [name, texture] : snapshot.textures)
+         device.textures.push_back({name, Trace::Capture::GetObjectId(reinterpret_cast<const void*>(uintptr_t(Hooks::Vulkan::ToId(texture.image)))),
             texture.extent.width, texture.extent.height, std::string(Utils::Format::GetName(Utils::Format::Vulkan::ToDXGI(texture.format)))});
       for (const MV::Vulkan::RefusalRecord& refusal : snapshot.refusals)
          device.refusals.emplace(refusal.reason, refusal.count);
       for (MV::Vulkan::PatchRecord& record : snapshot.shaders)
       {
-         (record.patched ? reply.totals.vs_patched : reply.totals.vs_refused)++;
-         add(record.hash, ShaderStage::Vertex, record.patch, record.patched, record.refusal);
+         if (record.stage == ShaderStage::Vertex)
+            (record.patched ? reply.totals.vs_patched : reply.totals.vs_refused)++;
+         else
+            (record.patched ? reply.totals.ps_patched : reply.totals.ps_refused)++;
+         add(record.hash, record.stage, record.patch, record.patched, record.refusal);
       }
    }
    reply.returned = reply.shaders.size();

@@ -30,6 +30,16 @@ void main() { target = color; if (color.x > 0.5) return; if (color.y > 0.5) disc
     "vertex": ("#version 460\nlayout(location = 0) out vec4 target; void main() { target = vec4(1.0); gl_Position = target; }", {(SATURATE, 15): NOTHING}),
 }
 
+VARYINGS = HEAD + "layout(location = 2) in float alpha; layout(location = 0) out vec4 target; void main() { target = vec4(color.rgb, alpha); }"
+# Shaders whose color is replaced: by the kind of the replacement and its number, whether it can be
+REPLACED = {
+    "returns": (CASES["returns"][0], {("mask", 0): True, ("mask", 1): True, ("mask", 2): True, ("mask", 3): True, ("motion", 1): True, ("motion", 0): False}),
+    "varyings": (VARYINGS, {("motion", 3): True, ("motion", 2): False}),
+    "dual": (CASES["dual"][0], {("mask", 0): True, ("motion", 4): True}),
+    "half": (CASES["half"][0], {("mask", 1): True, ("mask", 3): True, ("motion", 1): True}),
+    "two components": (HEAD + "layout(location = 0) out vec2 target; void main() { target = color.xy; }", {("mask", 0): False, ("motion", 1): False}),
+}
+
 
 def run(tool, *arguments):
     return subprocess.run([os.path.join(BIN, tool), *arguments], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
@@ -67,6 +77,23 @@ def main(exe, folder):
             found = tuple(len(re.findall(pattern, text)) for pattern in ("NClamp", "NMax", r" Floor ", "OpVectorShuffle"))
             before = len(re.findall("OpVectorShuffle", run("spirv-dis.exe", code).stdout))
             check(title, valid.returncode == 0 and found[:3] == counts[:3] and found[3] - before == counts[3], (valid.stdout, found, before))
+    file = os.path.join(folder, "replace.frag")
+    for name, (source, wanted) in REPLACED.items():
+        with open(file, "w") as out:
+            out.write(source)
+        # From SPIR-V 1.4 on, an entry point lists its inputs with all other variables
+        for environment in ("vulkan1.1", "vulkan1.3"):
+            made = run("glslang.exe", "-V", "-g0", "--target-env", environment, "-o", code, file)
+            for (what, number), can in wanted.items():
+                title = f"{what} {number} in place of the color: {name}, {environment}"
+                result = subprocess.run([exe, code, clamped, what, str(number)]).returncode
+                if made.returncode or not can or result:
+                    check(title if can else title + ": refused", made.returncode == 0 and result == (0 if can else 2), (result, made.stdout))
+                    continue
+                valid = run("spirv-val.exe", "--target-env", environment, clamped)
+                text = run("spirv-dis.exe", clamped).stdout
+                inputs = [int(at) for at in re.findall(r"OpDecorate %\w+ Location (\d+)", text)]
+                check(title, valid.returncode == 0 and (what == "mask" or (number in inputs and number + 1 in inputs and "OpFSub" in text)), (valid.stdout, inputs))
     with open(code, "rb") as whole:
         words = whole.read()
     with open(code, "wb") as cut:

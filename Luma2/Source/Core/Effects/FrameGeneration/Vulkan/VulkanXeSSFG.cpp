@@ -6,10 +6,10 @@
 #include <atomic>
 #include <cstddef>
 #include <deque>
-#include <filesystem>
 #include <format>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <utility>
 #include <vector>
 
@@ -26,7 +26,6 @@
 #include "Resources/Vulkan/VulkanImports.hpp"
 #include "Resources/Vulkan/VulkanResourceDatabase.hpp"
 #include "System/Modules.hpp"
-#include "System/Paths.hpp"
 #endif
 
 namespace Luma::Effects::FG::Vulkan {
@@ -40,7 +39,8 @@ using Microsoft::WRL::ComPtr;
 // textures shared with a D3D12 device on the same card, whose queue copies the frame to that swapchain and presents it.
 //
 // Nothing waits for work that isn't submitted yet: D3D12's queue is told to wait for the game's after the game's submission, and so is an acquire.
-// The CPU only waits for D3D12, before it uses the textures of a frame again.
+// The game's queue waits for D3D12's after each present with generated frames, as if they were one: the next frame's work would take the GPU from the
+// interpolation, and XeSS-FG's next present blocks until that ends. The CPU waits for both devices, before it uses the textures of a frame again.
 
 constexpr uint32_t SLOTS = 3; // Frames that Vulkan and D3D12 can be busy with
 constexpr uint64_t MAX_WAIT_NS = 2'000'000'000; // For the GPU, as WaitForFence
@@ -70,8 +70,10 @@ struct Slot
    VkCommandBuffer commands = VK_NULL_HANDLE;
    VkFence done = VK_NULL_HANDLE; // Vulkan's work: `rendered` is lost with the D3D12 device
    bool is_submitted = false; // With the fence
+   VkFence resumed = VK_NULL_HANDLE; // The game's queue has waited for `presented`
+   bool is_resuming = false; // With the fence
    ComPtr<ID3D12CommandAllocator> allocator;
-   uint64_t presented = 0; // The fence's value once D3D12 is done with it
+   uint64_t presented = 0; // `Frames::presented`'s value once D3D12 is done with it
 };
 
 // One that both devices know
@@ -81,18 +83,14 @@ struct SharedFence
    Imports::Semaphore semaphore;
 };
 
-struct GameImage
-{
-   Imports::AllocatedImage image;
-   uint64_t copied = 0; // `rendered`'s value once it can be drawn to again
-};
-
 // What Vulkan's work on a swapchain's frames uses
 struct Frames
 {
-   std::vector<GameImage> images;
+   std::vector<Imports::AllocatedImage> images; // The game's
+   std::vector<uint64_t> copied; // `rendered`'s value once each can be drawn to again
    std::array<Slot, SLOTS> slots;
    SharedFence rendered; // Vulkan's work on a frame is done: its number
+   SharedFence presented; // D3D12's is: `presented_value`
 };
 
 // The process has one XeSS-FG swapchain at a time. Only compared.
@@ -140,20 +138,20 @@ public:
 
    const Capabilities& GetCapabilities() const override { return capabilities; }
 
-   std::span<const std::string_view> GetRefusedExtensions(const Hooks::Vulkan::InstanceDispatch&) const override { return OWN_SWAPCHAIN_REFUSED_EXTENSIONS; }
+   std::string FindStartObstacle(uint32_t) const override
+   {
+      if (System::Modules::IsWine())
+         return "it needs Windows";
+      const std::string missing = FindMissingLibrary(L"XeSS", L"libxess_fg.dll");
+      return missing.empty() ? FindMissingLibrary(L"XeSS", L"libxell.dll") : missing;
+   }
+
+   std::span<const std::string_view> GetRefusedExtensions() const override { return OWN_SWAPCHAIN_REFUSED_EXTENSIONS; }
 
    std::string GetIdleReason() const override { return idle_reason; }
 
    std::expected<Hooks::Vulkan::DeviceAdditions, std::string> Prepare(VkPhysicalDevice, const Hooks::Vulkan::InstanceDispatch&) override
    {
-      if (System::Modules::IsWine())
-         return std::unexpected("it needs Windows");
-      for (const wchar_t* const library : {L"libxess_fg.dll", L"libxell.dll"})
-      {
-         std::error_code error;
-         if (const std::filesystem::path name = library; !std::filesystem::exists(System::Paths::GetRuntimeDirectory(L"XeSS", library) / name, error))
-            return std::unexpected(std::format("no {} next to Luma", name.string()));
-      }
       // The queue tells the game that an image is free, also while another thread uses the game's
       Hooks::Vulkan::DeviceAdditions additions = {.extensions = {std::begin(Imports::DEVICE_EXTENSIONS), std::end(Imports::DEVICE_EXTENSIONS)}, .queues = {{}}};
       additions.features[size_t(Hooks::Vulkan::UpscalerFeature::TimelineSemaphore)] = true;
@@ -177,8 +175,8 @@ public:
    std::expected<VkSwapchainKHR, std::string> CreateSwapchain(const VkSwapchainCreateInfoKHR& info, HWND game_window) override
    {
       if (failed)
-         return std::unexpected("its D3D12 device was lost: restart the game");
-      // The driver's, and a window can't have DXGI's and another one's
+         return std::unexpected(failure + ": restart the game");
+      // That one is the driver's, and a window can't have a swapchain of DXGI's beside it
       if (info.oldSwapchain != VK_NULL_HANDLE)
          return std::unexpected("it can't replace the game's swapchain: restart the game");
       VkDevice expected = VK_NULL_HANDLE;
@@ -214,7 +212,6 @@ public:
       }
       frames = {};
       free_images.clear();
-      presented.Reset();
       list.Reset();
       last_frame = 0;
       active_device = VK_NULL_HANDLE;
@@ -222,14 +219,7 @@ public:
 
    VkImageLayout GetPresentLayout() const override { return VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; }
 
-   VkResult GetImages(uint32_t* count, VkImage* result) override
-   {
-      const uint32_t given = result ? std::min(*count, uint32_t(frames.images.size())) : uint32_t(frames.images.size());
-      for (uint32_t i = 0; result && i < given; i++)
-         result[i] = frames.images[i].image.handle;
-      *count = given;
-      return given < frames.images.size() ? VK_INCOMPLETE : VK_SUCCESS;
-   }
+   VkResult GetImages(uint32_t* count, VkImage* result) override { return ListImages(frames.images, count, result); }
 
    VkResult Acquire(uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t* index) override
    {
@@ -240,7 +230,7 @@ public:
          return timeout == 0 ? VK_NOT_READY : VK_TIMEOUT; // Only a present frees one, and the game can't make one meanwhile
       const uint32_t image = free_images.front();
       const VkTimelineSemaphoreSubmitInfo timeline = {
-         .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &frames.images[image].copied};
+         .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &frames.copied[image]};
       constexpr VkPipelineStageFlags STAGE = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
       const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
          .pNext = &timeline,
@@ -264,11 +254,11 @@ public:
       is_presented = generates = false;
       const uint64_t frame = last_frame + 1;
       Slot& slot = frames.slots[frame % SLOTS];
-      GameImage& image = frames.images[present.pImageIndices[0]];
-      const bool is_free = !slot.is_submitted || Hooks::Vulkan::IsOver(dispatch->functions, dispatch->device, slot.done, MAX_WAIT_NS);
+      const uint32_t image = present.pImageIndices[0];
+      const bool is_free = IsFree(slot, MAX_WAIT_NS);
       std::vector<SharedCopy> copies;
       if (is_free && !failed && WaitForPresent(slot))
-         copies = PrepareCopies(slot, image.image.handle);
+         copies = PrepareCopies(slot, frames.images[image].handle);
       if (!copies.empty() && !Record(slot, copies))
       {
          Fail("its commands couldn't be recorded", E_OUTOFMEMORY);
@@ -277,12 +267,17 @@ public:
       const VkResult submitted = Submit(queue, present, is_free ? &slot : nullptr, !copies.empty(), frame);
       if (submitted != VK_SUCCESS)
          return submitted;
-      last_frame = image.copied = frame;
-      free_images.push_back(present.pImageIndices[0]);
+      last_frame = frames.copied[image] = frame;
+      free_images.push_back(image);
       if (!copies.empty())
       {
          if (const HRESULT result = PresentInD3D12(slot, frame); FAILED(result))
             Fail("a present failed", result);
+         else if (generates)
+         {
+            if (const VkResult resumed = ResumeAfterPresent(queue, slot); resumed != VK_SUCCESS)
+               return resumed;
+         }
       }
       told_out_of_date = failed || IsResized();
       return told_out_of_date ? VK_ERROR_OUT_OF_DATE_KHR : VK_SUCCESS;
@@ -414,8 +409,13 @@ private:
       if (!Imports::CanImport(*instance, dispatch->physical_device, GetSharedImageDesc(shared_format, extent)))
          return std::format("D3D12 can't share images of {}x{} (VkFormat {})", extent.width, extent.height, int32_t(format));
       owner = Resources::Database::Vulkan::GetOwner(*dispatch);
-      if (std::string error = CreateImages(info); !error.empty())
-         return error;
+      // Luma's composition and the present are both of the graphics queue. The slots have copies of their own.
+      auto images = CreateGameImages(owner, info, {dispatch->graphics_queue_family, dispatch->graphics_queue_family});
+      if (!images)
+         return std::move(images.error());
+      frames.images = std::move(*images);
+      frames.copied.resize(frames.images.size());
+      free_images.assign_range(std::views::iota(0u, uint32_t(frames.images.size())));
       if (const HRESULT result = CreateObjects(); FAILED(result))
          return std::format("its commands couldn't be made (0x{:08X})", uint32_t(result));
       if (const HRESULT result = CreateD3D12Swapchain(info, shared_format); FAILED(result))
@@ -424,57 +424,32 @@ private:
       return {};
    }
 
-   // The game's
-   std::string CreateImages(const VkSwapchainCreateInfoKHR& info)
-   {
-      // As many as a driver gives: DOOM (2016) asks for 2 and ends with an error when it gets more. The slots have copies of their own.
-      for (uint32_t i = 0; i < std::max(info.minImageCount, 2u); i++)
-      {
-         auto image = Resources::Allocator::Vulkan::Allocate(owner,
-            {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-               .imageType = VK_IMAGE_TYPE_2D,
-               .format = format,
-               .extent = {extent.width, extent.height, 1},
-               .mipLevels = 1,
-               .arrayLayers = 1,
-               .samples = VK_SAMPLE_COUNT_1_BIT,
-               .tiling = VK_IMAGE_TILING_OPTIMAL,
-               .usage = info.imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-               .sharingMode = VK_SHARING_MODE_EXCLUSIVE, // Luma's composition and the present are both of the graphics queue
-               .queueFamilyIndexCount = 1,
-               .pQueueFamilyIndices = &dispatch->graphics_queue_family});
-         if (!image)
-            return std::format("its images couldn't be made ({}, {})", image.error().step, int32_t(image.error().result));
-         frames.images.push_back({.image = std::move(*image)});
-         free_images.push_back(i);
-      }
-      return {};
-   }
-
    HRESULT CreateObjects()
    {
       if (!acquire_queue)
       {
-         dispatch->get_device_queue(dispatch->device, acquire_family.family, acquire_family.first, &acquire_queue);
-         Hooks::Vulkan::RecordDeviceQueue(dispatch->device, acquire_family.family, acquire_queue);
+         acquire_queue = Hooks::Vulkan::GetQueue(*dispatch, acquire_family);
       }
-      HRESULT result = device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&frames.rendered.fence));
-      if (SUCCEEDED(result))
-         result = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&presented));
-      if (FAILED(result))
-         return result;
-      auto semaphore = Imports::ImportFence(owner, Share(frames.rendered.fence.Get()));
-      if (!semaphore)
+      HRESULT result = S_OK;
+      presented_value = 0; // The fence is a new one
+      for (SharedFence* const shared : {&frames.rendered, &frames.presented})
       {
-         Log::Error("FG XeSS-FG: D3D12's fence couldn't be imported ({}, {})", semaphore.error().step, int32_t(semaphore.error().result));
-         return E_FAIL;
+         if (result = device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&shared->fence)); FAILED(result))
+            return result;
+         auto semaphore = Imports::ImportFence(owner, Share(shared->fence.Get()));
+         if (!semaphore)
+         {
+            Log::Error("FG XeSS-FG: D3D12's fence couldn't be imported ({}, {})", semaphore.error().step, int32_t(semaphore.error().result));
+            return E_FAIL;
+         }
+         shared->semaphore = std::move(*semaphore);
       }
-      frames.rendered.semaphore = std::move(*semaphore);
       for (Slot& slot : frames.slots)
       {
          constexpr VkFenceCreateInfo FENCE = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
          if (Hooks::Vulkan::CreateCommandBuffer(*dispatch, dispatch->graphics_queue_family, slot.pool, slot.commands) != VK_SUCCESS ||
-            dispatch->functions.CreateFence(dispatch->device, &FENCE, nullptr, &slot.done) != VK_SUCCESS)
+            dispatch->functions.CreateFence(dispatch->device, &FENCE, nullptr, &slot.done) != VK_SUCCESS ||
+            dispatch->functions.CreateFence(dispatch->device, &FENCE, nullptr, &slot.resumed) != VK_SUCCESS)
             return E_OUTOFMEMORY;
          if (result = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)); FAILED(result))
             return result;
@@ -513,21 +488,32 @@ private:
    // The game's next swapchain is the driver's
    void Fail(const char* what, HRESULT result)
    {
-      failed = true;
+      const HRESULT removed = device->GetDeviceRemovedReason();
+      Log::Error("FG XeSS-FG: {} (0x{:08X}, the device 0x{:08X})", what, uint32_t(result), uint32_t(removed));
+      if (std::exchange(failed, true))
+         return; // The first one is the cause
+      failure = FAILED(removed) ? std::format("{}, its D3D12 device was lost", what) : what;
       idle_reason = std::format("It's off: {}", what);
-      Log::Error("FG XeSS-FG: {} (0x{:08X}, the device 0x{:08X})", what, uint32_t(result), uint32_t(device->GetDeviceRemovedReason()));
+   }
+
+   // Whether Vulkan is done with it
+   bool IsFree(const Slot& slot, uint64_t timeout_ns) const
+   {
+      const auto is_over = [&](VkFence fence) { return Hooks::Vulkan::IsOver(dispatch->functions, dispatch->device, fence, timeout_ns); };
+      return (!slot.is_submitted || is_over(slot.done)) && (!slot.is_resuming || is_over(slot.resumed));
    }
 
    // Whether they're gone: not while the GPU works with them
    bool Release(Frames& old, uint64_t timeout_ns)
    {
       const Hooks::Vulkan::DeviceFunctions& functions = dispatch->functions;
-      if (!std::ranges::all_of(old.slots, [&](const Slot& slot) { return !slot.is_submitted || Hooks::Vulkan::IsOver(functions, dispatch->device, slot.done, timeout_ns); }))
+      if (!std::ranges::all_of(old.slots, [&](const Slot& slot) { return IsFree(slot, timeout_ns); }))
          return false;
       for (const Slot& slot : old.slots)
       {
          functions.DestroyCommandPool(dispatch->device, slot.pool, nullptr);
          functions.DestroyFence(dispatch->device, slot.done, nullptr);
+         functions.DestroyFence(dispatch->device, slot.resumed, nullptr);
       }
       old = {};
       return true;
@@ -543,9 +529,9 @@ private:
       if (result == HRESULT_FROM_WIN32(WAIT_TIMEOUT))
          frames.rendered.fence->Signal(last_frame);
       const uint64_t tail = ++presented_value;
-      if (const HRESULT signaled = queue_12->Signal(presented.Get(), tail); FAILED(signaled))
+      if (const HRESULT signaled = queue_12->Signal(frames.presented.fence.Get(), tail); FAILED(signaled))
          return false;
-      const HRESULT drained = Display::D3D12::WaitForFence(presented.Get(), tail, fence_event.Get());
+      const HRESULT drained = Display::D3D12::WaitForFence(frames.presented.fence.Get(), tail, fence_event.Get());
       return SUCCEEDED(result) && SUCCEEDED(drained);
    }
 
@@ -555,7 +541,7 @@ private:
 
    bool WaitForPresent(const Slot& slot)
    {
-      const HRESULT result = Display::D3D12::WaitForFence(presented.Get(), slot.presented, fence_event.Get());
+      const HRESULT result = Display::D3D12::WaitForFence(frames.presented.fence.Get(), slot.presented, fence_event.Get());
       if (FAILED(result))
          Fail("a frame didn't end", result);
       return SUCCEEDED(result);
@@ -607,7 +593,15 @@ private:
       }
       std::vector<SharedCopy> copies = {{frame, GetPresentLayout(), slot.textures[FRAME].image.handle, extent}};
       if (!request->config.generate)
+      {
+         // About 200 MB in 4K. They stay for a menu's frames.
+         if (!ShouldGenerate() || !MatchesSelection(GetType(), GetProvider()))
+         {
+            for (SharedTexture& input : std::span(slot.textures).subspan(DEPTH))
+               input = {};
+         }
          return copies;
+      }
       const auto add = [&](Texture texture, const Image& image) {
          const VkExtent2D size = {image.extent.width, image.extent.height};
          if (!image || !(image.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || GetSharedFormat(image.format) == DXGI_FORMAT_UNKNOWN || !UpdateTexture(slot.textures[texture], image.format, size))
@@ -618,8 +612,7 @@ private:
       const FrameInputs& inputs = request->inputs;
       add(DEPTH, inputs.depth);
       add(MOTION_VECTORS, inputs.motion_vectors);
-      if (inputs.hudless.format == format && AreEqual({inputs.hudless.extent.width, inputs.hudless.extent.height}, extent))
-         add(HUDLESS, inputs.hudless);
+      add(HUDLESS, inputs.hudless);
       if (AreEqual({inputs.ui.extent.width, inputs.ui.extent.height}, extent))
          add(UI, inputs.ui);
       return copies;
@@ -629,7 +622,7 @@ private:
    {
       const Hooks::Vulkan::DeviceFunctions& functions = dispatch->functions;
       constexpr VkCommandBufferBeginInfo BEGIN = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-      if (functions.ResetCommandPool(dispatch->device, slot.pool, 0) != VK_SUCCESS || functions.BeginCommandBuffer(slot.commands, &BEGIN) != VK_SUCCESS)
+      if (functions.BeginCommandBuffer(slot.commands, &BEGIN) != VK_SUCCESS)
          return false;
       CopyToShared(functions, slot.commands, dispatch->graphics_queue_family, copies);
       return functions.EndCommandBuffer(slot.commands) == VK_SUCCESS;
@@ -659,6 +652,26 @@ private:
       const VkResult result = dispatch->functions.QueueSubmit(queue, 1, &submit, slot ? slot->done : VK_NULL_HANDLE);
       if (slot)
          slot->is_submitted = result == VK_SUCCESS;
+      return result;
+   }
+
+   // The game's queue does no more work until D3D12 is done with the frame
+   VkResult ResumeAfterPresent(VkQueue queue, Slot& slot)
+   {
+      slot.is_resuming = false;
+      if (const VkResult result = dispatch->functions.ResetFences(dispatch->device, 1, &slot.resumed); result != VK_SUCCESS)
+         return result;
+      const VkTimelineSemaphoreSubmitInfo timeline = {
+         .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &slot.presented};
+      constexpr VkPipelineStageFlags STAGE = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+      const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .pNext = &timeline,
+         .waitSemaphoreCount = 1,
+         .pWaitSemaphores = &frames.presented.semaphore.handle,
+         .pWaitDstStageMask = &STAGE};
+      const Hooks::Vulkan::QueueCall call(*dispatch, queue);
+      const VkResult result = dispatch->functions.QueueSubmit(queue, 1, &submit, slot.resumed);
+      slot.is_resuming = result == VK_SUCCESS;
       return result;
    }
 
@@ -697,7 +710,7 @@ private:
       queue_12->ExecuteCommandLists(1, lists);
       const HRESULT shown = swapchain->Present(sync_interval, present_flags); // Also a success when nobody can see the window
       slot.presented = ++presented_value;
-      result = queue_12->Signal(presented.Get(), slot.presented);
+      result = queue_12->Signal(frames.presented.fence.Get(), slot.presented);
       is_presented = SUCCEEDED(shown) && SUCCEEDED(result);
       return FAILED(shown) ? shown : result;
    }
@@ -734,7 +747,6 @@ private:
    Frames frames;
    std::deque<uint32_t> free_images; // The one presented first is the first
    ComPtr<ID3D12GraphicsCommandList> list;
-   ComPtr<ID3D12Fence> presented; // D3D12's is: `presented_value`
    uint64_t presented_value = 0;
    uint64_t last_frame = 0;
    bool told_out_of_date = false; // By a present
@@ -745,6 +757,7 @@ private:
    bool generates = false;
    bool is_presented = false;
    std::string idle_reason;
+   std::string failure; // Why it `failed`, for the next swapchain
 };
 } // namespace
 #endif

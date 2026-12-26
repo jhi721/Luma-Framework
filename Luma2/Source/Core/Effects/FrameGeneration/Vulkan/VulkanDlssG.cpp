@@ -1,13 +1,5 @@
 #include "Effects/FrameGeneration/Vulkan/VulkanFrameGenerationProviders.hpp"
 
-#if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <format>
-#include <string_view>
-#include <vector>
-
 #if LUMA_USE_NVAPI
 // Before nvapi.h, which leaves out the functions of the APIs not included yet
 #include <d3d11.h>
@@ -15,30 +7,46 @@
 #include <nvapi.h>
 #endif
 
+#include "Log/Log.hpp"
+
+#if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
+#include <algorithm>
+#include <atomic>
+#include <format>
+#include <string_view>
+#include <vector>
+
 #include "Compatibility/CompatibilityModule.hpp"
 #include "Effects/FrameGeneration/DlssG.hpp"
 #include "Effects/FrameGeneration/Reflex.hpp"
 #include "Effects/FrameGeneration/StreamlineRuntime.hpp"
 #include "Effects/LowLatency/FramePacer.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanNgxSession.hpp"
-#include "Log/Log.hpp"
 #endif
 
 namespace Luma {
 namespace Effects {
 namespace FG {
 namespace Vulkan {
+namespace {
+bool HasNvidiaGpu()
+{
+#if LUMA_USE_NVAPI
+   static const bool LOADED = NvAPI_Initialize() == NVAPI_OK;
+   return LOADED;
+#else
+   return true;
+#endif
+}
+} // namespace
+
 #if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
 namespace {
 // Streamline takes one device for the process. Only compared.
 std::atomic<VkDevice> bound_device = VK_NULL_HANDLE;
 
+constexpr const char* UNSUPPORTED = "the GPU or its settings don't support it";
 constexpr const char* RAN_BEFORE = "Streamline ran on another Vulkan device: restart the game";
-
-// Streamline presents the game's frame later, on its own thread and at its own time, with the generated ones: what a game waits for, or times, would
-// be about presents it knows nothing of. A present's ID alone tells nothing.
-constexpr std::array<std::string_view, 7> REFUSED_EXTENSIONS = {VK_KHR_PRESENT_WAIT_EXTENSION_NAME, "VK_KHR_present_wait2", VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
-   "VK_KHR_swapchain_maintenance1", VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, "VK_EXT_present_timing"};
 
 // Streamline looks for the GPU in the dxgi.dll of the process, and DXVK's tells games that an NVIDIA GPU is AMD's (dxgi.hideNvidiaGpu) unless it's told
 // not to. By its version's resource, which names it: a version.dll of another's can be in the process.
@@ -78,16 +86,6 @@ struct NvidiaShown
    const bool shown;
 };
 
-bool HasNvidiaGpu()
-{
-#if LUMA_USE_NVAPI
-   static const bool LOADED = NvAPI_Initialize() == NVAPI_OK;
-   return LOADED;
-#else
-   return true;
-#endif
-}
-
 class DlssGProvider final : public Provider
 {
 public:
@@ -108,7 +106,15 @@ public:
 
    const Capabilities& GetCapabilities() const override { return state.capabilities; }
 
-   std::span<const std::string_view> GetRefusedExtensions(const Hooks::Vulkan::InstanceDispatch&) const override { return REFUSED_EXTENSIONS; }
+   std::string FindStartObstacle(uint32_t vendor_id) const override
+   {
+      if (vendor_id != VENDOR_NVIDIA)
+         return UNSUPPORTED;
+      const std::string missing = FindMissingLibrary(L"Streamline", L"sl.interposer.dll", L"Streamline");
+      return missing.empty() ? missing : "Streamline didn't start, " + missing;
+   }
+
+   std::span<const std::string_view> GetRefusedExtensions() const override { return LATER_PRESENTS_REFUSED_EXTENSIONS; }
 
    std::expected<Hooks::Vulkan::DeviceAdditions, std::string> Prepare(VkPhysicalDevice physical_device_, const Hooks::Vulkan::InstanceDispatch& instance_dispatch) override
    {
@@ -128,10 +134,8 @@ public:
          const bool is_hidden = support == sl::Result::eErrorNoSupportedAdapterFound && HasDxvkDxgi() && HasNvidiaGpu();
          if (is_hidden && GetProvider() == FG::Provider::DlssG && !instance_dispatch.asked_for_nvidia)
             return std::unexpected(PICKED_LATER);
-         return std::unexpected(is_hidden ? "DXVK hides the NVIDIA GPU from Streamline (dxgi.hideNvidiaGpu)" : "the GPU or its settings don't support it");
+         return std::unexpected(is_hidden ? "DXVK hides the NVIDIA GPU from Streamline (dxgi.hideNvidiaGpu)" : UNSUPPORTED);
       }
-      if (instance_dispatch.is_dxvk && !instance_dispatch.is_dxvk_untold)
-         return std::unexpected(PICKED_LATER); // It would hang, see AdaptDxvk
       physical_device = physical_device_;
       asked_for_nvidia = instance_dispatch.asked_for_nvidia;
       get_present_modes = instance_dispatch.get_physical_device_surface_present_modes;
@@ -187,7 +191,6 @@ public:
       swapchain = created;
       window = window_;
       extent = info.imageExtent;
-      format = info.imageFormat;
       state.reset = true;
       // Both are the swapchain's
       state.applied_enabled.reset();
@@ -224,7 +227,7 @@ public:
    {
       const bool reflex_failed = !Reflex::SetMode(reflex, frame.low_latency);
       Config config = frame.config;
-      config.generate = TagFrame(frame.config.generate && !reflex_failed ? frame.inputs : FrameInputs{}, frame.frame_id) && frame.config.generate && !reflex_failed;
+      config.generate = TagFrame(frame.config.generate && !reflex_failed ? frame.inputs : FrameInputs{}, frame.frame_id);
       // The coordinator's reason goes before a tagging error or a latency failure
       if (frame.idle_reason)
          state.idle_reason = frame.idle_reason;
@@ -242,7 +245,7 @@ public:
       const std::optional<DlssG::PresentStatus> status = DlssG::GetPresentStatus(state);
       DlssG::LogGenerating(state, status, window);
       // Streamline also pauses when the window loses focus
-      PresentResult result = {.generating = status && status->frames > 1 && status->status == 0};
+      PresentResult result = {.generating = status && status->frames > 1 && status->status == 0, .knows_read = status.has_value()};
       if (status)
       {
          result.frames = std::max(1u, status->frames);
@@ -332,6 +335,7 @@ private:
          return "Streamline misses a function of the swapchain's";
       if (!DlssG::Load(state))
          return "Streamline has no DLSS-G functions";
+      state.keeps_queue_free = true;
       if (!Reflex::Load(reflex, true))
          return "Reflex isn't available";
       functions = found;
@@ -368,9 +372,7 @@ private:
       }
       const FrameConstants& frame = inputs.constants;
       const bool valid = DlssG::SetConstants(state, *token, frame, inputs.depth && inputs.motion_vectors, {extent.width, extent.height});
-      const auto fills_output = [&](const Image& image) { return image.extent.width == extent.width && image.extent.height == extent.height; };
-      const bool use_hudless = inputs.hudless && fills_output(inputs.hudless) && inputs.hudless.format == format;
-      const bool use_ui = use_hudless && inputs.ui && fills_output(inputs.ui) && GetOptions().ui_premultiplied_alpha &&
+      const bool use_ui = inputs.hudless && inputs.ui && inputs.ui.extent.width == extent.width && inputs.ui.extent.height == extent.height && GetOptions().ui_premultiplied_alpha &&
          inputs.ui.format != VK_FORMAT_A2B10G10R10_UNORM_PACK32 && inputs.ui.format != VK_FORMAT_A2R10G10B10_UNORM_PACK32;
       constexpr auto MAKE_RESOURCE = [](const Image& image) {
          sl::Resource resource{sl::ResourceType::eTex2d, reinterpret_cast<void*>(image.image), nullptr, reinterpret_cast<void*>(image.view), uint32_t(image.layout)};
@@ -392,7 +394,7 @@ private:
       const sl::ResourceTag tags[] = {
          {valid ? &depth : nullptr, sl::kBufferTypeDepth, UNTIL_PRESENT, &depth_extent},
          {valid ? &motion : nullptr, sl::kBufferTypeMotionVectors, UNTIL_PRESENT, &motion_extent},
-         {valid && use_hudless ? &hudless : nullptr, sl::kBufferTypeHUDLessColor, UNTIL_PRESENT, &output_extent},
+         {valid && inputs.hudless ? &hudless : nullptr, sl::kBufferTypeHUDLessColor, UNTIL_PRESENT, &output_extent},
          {valid && use_ui ? &ui : nullptr, sl::kBufferTypeUIColorAndAlpha, UNTIL_PRESENT, &output_extent},
       };
       if (valid)
@@ -420,26 +422,23 @@ private:
    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
    HWND window = nullptr;
    VkExtent2D extent = {};
-   VkFormat format = VK_FORMAT_UNDEFINED;
 };
 } // namespace
 #endif
 
-std::optional<VkApplicationInfo> AdaptDxvk([[maybe_unused]] const VkApplicationInfo& application, [[maybe_unused]] bool wants_nvidia)
+std::optional<VkApplicationInfo> AdaptDxvk(const VkApplicationInfo& application, [[maybe_unused]] bool wants_nvidia)
 {
-#if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
    if (!HasNvidiaGpu())
       return std::nullopt;
+#if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
    // Not after Streamline has its device: no other gets one
    if (wants_nvidia && !bound_device.load() && ShowNvidia())
       Log::Info("FG DLSS-G: DXVK shows the game the NVIDIA GPU as such (DXVK_ENABLE_NVAPI)");
+#endif
    VkApplicationInfo adapted = application;
    adapted.pEngineName = "Luma";
-   Log::Info("FG DLSS-G: NVIDIA's driver isn't told that the engine is DXVK, whose presents would hang");
+   Log::Info("FG: NVIDIA's driver isn't told that the engine is DXVK, whose presents would hang");
    return adapted;
-#else
-   return std::nullopt;
-#endif
 }
 
 void RestoreDxvk()

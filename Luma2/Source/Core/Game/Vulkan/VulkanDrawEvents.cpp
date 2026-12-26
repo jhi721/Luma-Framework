@@ -45,8 +45,8 @@ DrawResult Run(const Hooks::Vulkan::DeviceDispatch& dispatch, VkCommandBuffer co
    // The pass and the state that a callback left
    const auto restore = [&] {
       Tracking::Vulkan::Resume(dispatch, *recorded);
-      if (Tracking::Vulkan::RestoreClobbered(dispatch, *recorded))
-         Shaders::Variants::Vulkan::BindLuma(dispatch, command_buffer, call.compute);
+      Tracking::Vulkan::RestoreClobbered(dispatch, *recorded);
+      Shaders::Variants::Vulkan::BindLuma(dispatch, command_buffer, call.compute); // Also after a callback put the game's shaders back
    };
    // Luma's textures may have been made again since the pipeline was bound
    const std::function<void()> run = [&] {

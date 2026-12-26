@@ -6,11 +6,13 @@
 #include <expected>
 #include <format>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "Draw/Draw.hpp"
+#include "Effects/SuperResolution/SRBridgeSession.hpp"
 #include "Effects/SuperResolution/SuperResolutionProviders.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanDlss.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanFfxFsr.hpp"
@@ -94,13 +96,21 @@ std::shared_ptr<DeviceState> FindState(VkDevice device)
 
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
 // What the helper said since the last call
-void TakeOutcomes(DeviceState& state)
+void TakeOutcomes(DeviceState& state, const DeviceDispatch& dispatch)
 {
+   const auto refuse = [&](const SRBridge::Outcome& outcome, Refusal refusal) {
+      if (const std::optional<Refusal> left = GetRefusal(dispatch, std::move(refusal)))
+         state.fallback.Refuse(state.record, outcome.type, *outcome.request, *left, std::chrono::steady_clock::now());
+   };
    for (SRBridge::Outcome& outcome : SRBridge::TakeOutcomes(*state.session))
    {
       if (!outcome.replied)
       {
          state.record.force_reset |= outcome.type == state.record.active_provider; // The history misses a frame
+         if (outcome.gave_up)
+         {
+            refuse(outcome, {std::string(SR::Bridge::GAVE_UP)});
+         }
          continue;
       }
       Providers::Visit(state.backends, outcome.type, [&]<typename ProviderT>(ProviderT& provider) {
@@ -115,13 +125,7 @@ void TakeOutcomes(DeviceState& state)
       if (outcome.drew)
          state.fallback.Accept(outcome.type, *outcome.request);
       else
-      {
-         const SettingsData& settings = outcome.request->settings;
-         // It doesn't say whether that can heal
-         state.fallback.Refuse(state.record, outcome.type, *outcome.request,
-            {std::format("the 64 bit helper couldn't draw {}x{} to {}x{} (see Luma-Upscaler.log)", settings.render_width, settings.render_height, settings.output_width, settings.output_height), true},
-            std::chrono::steady_clock::now());
-      }
+         refuse(outcome, {SR::Bridge::GetFailure(outcome.request->settings), true});
    }
 }
 #endif
@@ -147,7 +151,7 @@ void EnsureInitialized(DeviceState& state, const DeviceDispatch& dispatch)
    // The helper may never start, and end at any time: until it's back, the providers left are the ones on the game's device
    const bool is_first = !std::exchange(state.own_initialized, true);
    const bool is_known = SRBridge::Connect(*state.session, dispatch) || SRBridge::IsRefused(*state.session);
-   TakeOutcomes(state);
+   TakeOutcomes(state, dispatch);
    if (!is_first && is_known == state.initialized)
       return;
    state.initialized = is_known;
@@ -298,27 +302,9 @@ void UpdatePreparation(DeviceState& state, const DeviceDispatch& dispatch, Track
          return state.fallback.Refuse(record, Type::None, request, bound.error().refusal, now);
       const std::expected<bool, Refusal> ready =
          bound ? SRBridge::Prepare(*state.session, dispatch, wanted, draw->settings, draw->params, bound->images) : std::unexpected(bound.error().refusal);
-      // The helper has one at a time, and its textures are for one draw's sizes
-      for (size_t i = 0; i < TYPE_COUNT; i++)
-         record.capabilities[i].prepared = !is_in_helper(Type(i));
-      Capabilities& capabilities = record.capabilities[size_t(wanted)];
-      capabilities.prepared = ready.value_or(false);
-      if (!ready)
-      {
-         state.fallback.Refuse(record, wanted, request, ready.error(), now);
-         capabilities.refusal = ready.error().reason;
-      }
-      else if (*ready && !capabilities.refusal.empty())
-      {
-         // It refused other draws. The helper has drawn this one with it, into its own textures.
-         state.fallback.Accept(wanted, request);
-         capabilities.refusal.clear();
-      }
+      state.fallback.OnPrepared(record, wanted, request, ready, now, is_in_helper);
    }
-   if (ResolveActiveProvider(*record.provider, record.capabilities) == record.active_provider)
-      return;
-   ChooseActiveProvider(record);
-   record.force_reset = true;
+   UpdateActiveProvider(record);
 }
 #endif
 
@@ -473,7 +459,8 @@ void UpdateAtPresent(VkDevice device)
    if (!state)
       return;
    std::scoped_lock lock(state->mutex);
-   Vulkan::EnsureInitialized(*state, *dispatch);
+   if (!dispatch->is_lost)
+      Vulkan::EnsureInitialized(*state, *dispatch);
    const DeviceData* const data = Devices::Find(device);
    state->fallback.Update(state->record, data ? data->GetResolutions().output : Math::uint2{}, GetSelection(), std::chrono::steady_clock::now());
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
@@ -506,7 +493,8 @@ bool Draw(VkCommandBuffer command_buffer, const DrawOverrides& overrides)
    if (!IsNeeded() || !Settings::IsEnabled() || !command_buffer)
       return false;
    const DeviceDispatch* const dispatch = Hooks::Vulkan::FindDeviceCached(command_buffer);
-   if (!dispatch || !dispatch->upscalers)
+   // On a lost device no provider can draw, and the helper would start again for nothing
+   if (!dispatch || !dispatch->upscalers || dispatch->is_lost)
       return false;
    Tracking::Vulkan::CommandBuffer* const recorded = Tracking::Vulkan::FindCommandBuffer(*dispatch, command_buffer);
    if (!recorded)
@@ -534,7 +522,11 @@ bool Draw(VkCommandBuffer command_buffer, const DrawOverrides& overrides)
    UpdatePreparation(state, *dispatch, *recorded, images, request, overrides, is_in_helper);
 #endif
    return state.fallback.Draw(record, request, std::chrono::steady_clock::now(), is_in_helper,
-      [&](Record& drawn, Purpose purpose) { return Run(state, drawn, purpose, *dispatch, *recorded, images, request, overrides); });
+      [&](Record& drawn, Purpose purpose) {
+         Attempt attempt = Run(state, drawn, purpose, *dispatch, *recorded, images, request, overrides);
+         attempt.refusal = GetRefusal(*dispatch, std::move(attempt.refusal));
+         return attempt;
+      });
 }
 
 Type GetActiveType(VkDevice device)

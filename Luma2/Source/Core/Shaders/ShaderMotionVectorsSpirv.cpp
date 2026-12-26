@@ -64,6 +64,7 @@ enum Op : uint32_t
    COPY_MEMORY = 63,
    COPY_MEMORY_SIZED = 64,
    ACCESS_CHAIN = 65,
+   IN_BOUNDS_ACCESS_CHAIN = 66,
    DECORATE = 71,
    MEMBER_DECORATE = 72,
    DECORATION_GROUP = 73,
@@ -71,6 +72,9 @@ enum Op : uint32_t
    GROUP_MEMBER_DECORATE = 75,
    COMPOSITE_CONSTRUCT = 80,
    COMPOSITE_EXTRACT = 81,
+   COPY_OBJECT = 83,
+   CONVERT_TO_POINTER = 120,
+   BITCAST = 124,
    I_ADD = 128,
    F_SUB = 131,
    F_MUL = 133,
@@ -108,6 +112,8 @@ enum Class : uint32_t
 enum BuiltIn : uint32_t
 {
    POSITION = 0,
+   CLIP_DISTANCE = 3,
+   CULL_DISTANCE = 4,
    LAYER = 9,
    VIEWPORT_INDEX = 10,
    VERTEX_INDEX = 42,
@@ -197,7 +203,7 @@ Operands GetOperands(uint32_t op)
    default: break;
    }
    // Access chains, conversions, arithmetic, comparisons, bits, image queries, atomic loads, group votes
-   if (between(65, 67) || between(69, 70) || between(77, 78) || op == COMPOSITE_CONSTRUCT || between(83, 84) || op == 86 || between(100, 107) || between(109, 119) || op == 124 ||
+   if (between(65, 67) || between(69, 70) || between(77, 78) || op == COMPOSITE_CONSTRUCT || between(83, 84) || op == 86 || between(100, 107) || between(109, 120) || op == 124 ||
       between(126, 152) || between(154, 191) || between(194, 205) || op == 227 || between(333, 341) || between(343, 348) || between(365, 366) || between(400, 403))
       return {true, ALL, false, 1};
    if (between(349, 364)) // Group arithmetic
@@ -226,6 +232,19 @@ struct Type
 {
    uint32_t op = 0;
    std::span<const uint32_t> operands; // After the result id
+};
+
+// Of a structure's member that is a matrix or an array of them, and of the matrix' columns
+struct MatrixLayout
+{
+   uint32_t stride = 0;
+   bool row_major = false;
+};
+
+struct Place
+{
+   uint32_t offset = 0; // In bytes
+   MatrixLayout matrix;
 };
 
 struct Variable
@@ -262,6 +281,8 @@ struct Patcher
    std::vector<uint32_t> reachable; // Functions, the entry point first
    std::unordered_set<uint32_t> used; // Ids in them
    std::unordered_set<uint32_t> debug_sets; // Of extended instructions
+   std::unordered_set<uint32_t> capabilities;
+   std::unordered_set<uint32_t> kept; // Outputs of the original that the wrapper writes
 
    Words annotations, declarations, code; // Added
    std::vector<uint32_t> added_interface;
@@ -280,6 +301,19 @@ struct Patcher
       {
          if (instruction.op == DECORATE && instruction.operands[1] == decoration)
             return instruction.operands.size() > 2 ? instruction.operands[2] : 0;
+      }
+      return std::nullopt;
+   }
+
+   std::optional<uint32_t> GetMemberDecoration(uint32_t type, uint32_t member, uint32_t decoration) const
+   {
+      const auto it = decorations.find(type);
+      if (it == decorations.end())
+         return std::nullopt;
+      for (const Instruction& instruction : it->second)
+      {
+         if (instruction.op == MEMBER_DECORATE && instruction.operands[1] == member && instruction.operands[2] == decoration)
+            return instruction.operands.size() > 3 ? instruction.operands[3] : 0;
       }
       return std::nullopt;
    }
@@ -347,6 +381,13 @@ struct Patcher
 
    std::expected<void, std::string> Parse();
    std::expected<uint32_t, std::string> CountLocations(uint32_t type) const;
+   std::expected<uint32_t, std::string> GetLocationsEnd(const Variable& variable) const;
+   bool HasDistances(uint32_t built_in) const;
+   std::expected<void, std::string> KeepOutput(const Variable& variable, uint32_t copy);
+   MatrixLayout GetMatrixLayout(uint32_t structure, uint32_t index) const;
+   std::optional<uint32_t> GetSize(uint32_t type, const MatrixLayout& layout = {}) const;
+   std::optional<Place> FindMember(uint32_t type, std::span<const uint32_t> indices) const;
+   void AddPushedFloats(uint32_t type, const Place& place);
    std::expected<void, std::string> CheckFunction(const Function& function);
    std::expected<Words, std::string> CopyFunction(const Function& function, const Ids& shared, const Ids& pointers, uint32_t id);
    std::expected<void, std::string> Patch();
@@ -403,6 +444,10 @@ std::expected<void, std::string> Patcher::Parse()
             debug_sets.insert(operands[0]);
          break;
       case EXT_INST: continue; // Outside of functions they only describe
+      case CAPABILITY:
+         if (!operands.empty())
+            capabilities.insert(operands[0]);
+         break;
       case ENTRY_POINT:
          if (operands.size() >= 3 && operands[0] == VERTEX && !found && GetString(operands.subspan(2)) == options.entry_point)
          {
@@ -491,12 +536,230 @@ std::expected<uint32_t, std::string> Patcher::CountLocations(uint32_t type) cons
    return 1;
 }
 
+// After the last location of an output, 0 for a built-in one
+std::expected<uint32_t, std::string> Patcher::GetLocationsEnd(const Variable& variable) const
+{
+   const uint32_t content = GetType(variable.type, TYPE_POINTER)->operands[1];
+   const std::optional<uint32_t> location = GetDecoration(variable.id, Spirv::LOCATION);
+   const auto get_end = [&](uint32_t first, uint32_t type) { return CountLocations(type).transform([&](uint32_t count) { return first + count; }); };
+   const Type* structure = GetType(content, TYPE_STRUCT);
+   if (!structure)
+      return location ? get_end(*location, content) : 0;
+   uint32_t next = location.value_or(0), end = 0;
+   for (uint32_t i = 0; i < structure->operands.size(); i++)
+   {
+      const std::optional<uint32_t> own = GetMemberDecoration(content, i, Spirv::LOCATION);
+      if (!own && !location)
+         continue;
+      const std::expected<uint32_t, std::string> last = get_end(own.value_or(next), structure->operands[i]);
+      if (!last)
+         return last;
+      next = *last;
+      end = std::max(end, next);
+   }
+   return end;
+}
+
+// Compilers declare the built-in outputs without writing them, but not what these need
+bool Patcher::HasDistances(uint32_t built_in) const
+{
+   constexpr uint32_t CLIP_DISTANCES = 32, CULL_DISTANCES = 33;
+   return (built_in == CLIP_DISTANCE && capabilities.contains(CLIP_DISTANCES)) || (built_in == CULL_DISTANCE && capabilities.contains(CULL_DISTANCES));
+}
+
+// From the first run's `copy`, in the wrapper
+std::expected<void, std::string> Patcher::KeepOutput(const Variable& variable, uint32_t copy)
+{
+   const uint32_t content = GetType(variable.type, TYPE_POINTER)->operands[1];
+   const auto load = [&](uint32_t type, uint32_t pointer) {
+      const uint32_t value = bound++;
+      Append(code, LOAD, {type, value, pointer});
+      return value;
+   };
+   const Type* structure = GetType(content, TYPE_STRUCT);
+   if (!structure)
+   {
+      const std::optional<uint32_t> built_in = GetDecoration(variable.id, Spirv::BUILT_IN);
+      if (built_in ? !HasDistances(*built_in) : !GetDecoration(variable.id, Spirv::LOCATION))
+         return {};
+      if (GetType(content, TYPE_ARRAY) && GetType(GetType(content, TYPE_ARRAY)->operands[0], TYPE_STRUCT))
+         return Refuse("an array of output blocks");
+      kept.insert(variable.id);
+      Append(code, STORE, {variable.id, load(content, copy)});
+      return {};
+   }
+   const bool built_in = HasBuiltIns(content);
+   for (uint32_t i = 0; i < structure->operands.size(); i++)
+   {
+      const uint32_t type = structure->operands[i];
+      const std::optional<uint32_t> what = GetMemberDecoration(content, i, Spirv::BUILT_IN);
+      if (built_in && (!what || !HasDistances(*what)))
+         continue; // The wrapper has a position of its own
+      const uint32_t index = AddConstant(AddType(TYPE_INT, {32, 1}), i), from = bound++;
+      Append(code, ACCESS_CHAIN, {AddType(TYPE_POINTER, {PRIVATE, type}), from, copy, index});
+      const uint32_t pointer = AddType(TYPE_POINTER, {OUTPUT, type});
+      uint32_t to = 0;
+      if (built_in)
+      {
+         to = AddVariable(pointer, OUTPUT);
+         Append(annotations, DECORATE, {to, Spirv::BUILT_IN, *what});
+      }
+      else
+      {
+         kept.insert(variable.id);
+         to = bound++;
+         Append(code, ACCESS_CHAIN, {pointer, to, variable.id, index});
+      }
+      Append(code, STORE, {to, load(type, from)});
+   }
+   return {};
+}
+
+MatrixLayout Patcher::GetMatrixLayout(uint32_t structure, uint32_t index) const
+{
+   return {GetMemberDecoration(structure, index, Spirv::MATRIX_STRIDE).value_or(0), GetMemberDecoration(structure, index, Spirv::ROW_MAJOR).has_value()};
+}
+
+// In memory, by the layout it's decorated with. None for one without an end, or that is only known with the specialization.
+std::optional<uint32_t> Patcher::GetSize(uint32_t type, const MatrixLayout& layout) const
+{
+   constexpr uint32_t MAX_SIZE = 1 << 28;
+   const auto it = types.find(type);
+   if (it == types.end())
+      return std::nullopt;
+   const std::span<const uint32_t> operands = it->second.operands;
+   switch (it->second.op)
+   {
+   case TYPE_INT:
+   case TYPE_FLOAT: return operands[0] / 8;
+   case TYPE_POINTER: return uint32_t(sizeof(uint64_t));
+   case TYPE_VECTOR: return GetSize(operands[0]).transform([&](uint32_t size) { return layout.row_major ? layout.stride * (operands[1] - 1) + size : size * operands[1]; });
+   case TYPE_MATRIX:
+   {
+      const Type* column = GetType(operands[0], TYPE_VECTOR);
+      if (!column || layout.stride == 0)
+         return std::nullopt;
+      return layout.stride * (layout.row_major ? column->operands[1] : operands[1]);
+   }
+   case TYPE_ARRAY:
+   {
+      const auto length = constants.find(operands[1]);
+      const std::optional<uint32_t> stride = GetDecoration(type, Spirv::ARRAY_STRIDE);
+      if (length == constants.end() || !stride || uint64_t(length->second) * *stride > MAX_SIZE)
+         return std::nullopt;
+      return length->second * *stride;
+   }
+   case TYPE_STRUCT:
+   {
+      uint32_t size = 0;
+      for (uint32_t i = 0; i < operands.size(); i++)
+      {
+         const std::optional<uint32_t> offset = GetMemberDecoration(type, i, Spirv::OFFSET);
+         const std::optional<uint32_t> member = GetSize(operands[i], GetMatrixLayout(type, i));
+         if (!offset || !member || *offset > MAX_SIZE || *member > MAX_SIZE)
+            return std::nullopt;
+         size = std::max(size, *offset + *member);
+      }
+      return size;
+   }
+   default: return std::nullopt;
+   }
+}
+
+// None for a member that the shader calculates
+std::optional<Place> Patcher::FindMember(uint32_t type, std::span<const uint32_t> indices) const
+{
+   Place place;
+   for (const uint32_t id : indices)
+   {
+      const auto constant = constants.find(id);
+      const auto found = types.find(type);
+      if (constant == constants.end() || found == types.end())
+         return std::nullopt;
+      const uint32_t index = constant->second;
+      const std::span<const uint32_t> operands = found->second.operands;
+      std::optional<uint32_t> step;
+      switch (found->second.op)
+      {
+      case TYPE_STRUCT:
+         if (index >= operands.size())
+            return std::nullopt;
+         step = GetMemberDecoration(type, index, Spirv::OFFSET);
+         place.matrix = GetMatrixLayout(type, index);
+         break;
+      case TYPE_ARRAY: step = GetDecoration(type, Spirv::ARRAY_STRIDE); break;
+      case TYPE_MATRIX:
+      case TYPE_VECTOR:
+         if (index >= operands[1])
+            return std::nullopt;
+         // The columns of a row major matrix are next to each other, their components a stride apart
+         if ((found->second.op == TYPE_MATRIX) != place.matrix.row_major)
+         {
+            step = place.matrix.stride;
+         }
+         else
+         {
+            const Type* column = GetType(operands[0], TYPE_VECTOR);
+            step = GetSize(column ? column->operands[0] : operands[0]);
+         }
+         break;
+      default: break;
+      }
+      if (!step)
+         return std::nullopt;
+      const bool is_member = found->second.op == TYPE_STRUCT;
+      place.offset += is_member ? *step : *step * index;
+      type = operands[is_member ? index : 0];
+   }
+   return place;
+}
+
+// Those of what is loaded from a place in the push constants
+void Patcher::AddPushedFloats(uint32_t type, const Place& place)
+{
+   constexpr uint32_t MAX_ELEMENTS = 64;
+   if (const Type* structure = GetType(type, TYPE_STRUCT))
+   {
+      for (uint32_t i = 0; i < structure->operands.size(); i++)
+      {
+         if (const std::optional<uint32_t> offset = GetMemberDecoration(type, i, Spirv::OFFSET))
+            AddPushedFloats(structure->operands[i], {place.offset + *offset, GetMatrixLayout(type, i)});
+      }
+      return;
+   }
+   if (const Type* array = GetType(type, TYPE_ARRAY))
+   {
+      const auto length = constants.find(array->operands[1]);
+      const std::optional<uint32_t> stride = GetDecoration(type, Spirv::ARRAY_STRIDE);
+      for (uint32_t i = 0; stride && length != constants.end() && i < std::min(length->second, MAX_ELEMENTS); i++)
+         AddPushedFloats(array->operands[0], {place.offset + *stride * i, place.matrix});
+      return;
+   }
+   uint32_t component = type;
+   for (const uint32_t op : {TYPE_MATRIX, TYPE_VECTOR})
+   {
+      if (const Type* outer = GetType(component, op))
+         component = outer->operands[0];
+   }
+   const std::optional<uint32_t> size = GetSize(type, place.matrix);
+   if (!GetType(component, TYPE_FLOAT) || !size)
+      return;
+   const SpirvMotionVectors::PushedFloats floats = {place.offset, *size};
+   if (!std::ranges::contains(result.pushed_floats, floats))
+      result.pushed_floats.push_back(floats);
+}
+
 // That it can run twice with other variables
 std::expected<void, std::string> Patcher::CheckFunction(const Function& function)
 {
    std::unordered_map<uint32_t, uint32_t> result_types;
+   std::unordered_map<uint32_t, Place> pushed; // Of what the pointers to push constants point to, and of what was loaded from them
    for (const Variable& variable : variables)
+   {
       result_types[variable.id] = variable.type;
+      if (variable.storage == PUSH_CONSTANT)
+         pushed[variable.id] = {};
+   }
    const auto get_pointer = [&](uint32_t id) -> const Type* {
       const auto it = result_types.find(id);
       return it != result_types.end() ? GetType(it->second, TYPE_POINTER) : nullptr;
@@ -534,11 +797,38 @@ std::expected<void, std::string> Patcher::CheckFunction(const Function& function
       {
          result_types[operands[1]] = operands[0];
          const Type* pointer = GetType(operands[0], TYPE_POINTER);
+         const bool is_chain = instruction.op == ACCESS_CHAIN || instruction.op == IN_BOUNDS_ACCESS_CHAIN;
+         if (operands.size() > 2 && (is_chain || instruction.op == LOAD || instruction.op == BITCAST || instruction.op == CONVERT_TO_POINTER || instruction.op == COPY_OBJECT))
+         {
+            const Type* from = get_pointer(operands[2]);
+            const auto base = pushed.find(operands[2]);
+            const std::optional<Place> member = is_chain && from ? FindMember(from->operands[1], operands.subspan(3)) : Place();
+            if (base != pushed.end() && member && (!is_chain || (from && from->operands[0] == PUSH_CONSTANT)))
+            {
+               const Place place = {base->second.offset + member->offset, is_chain ? member->matrix : base->second.matrix};
+               pushed.emplace(operands[1], place);
+               if (instruction.op == LOAD && from && from->operands[0] == PUSH_CONSTANT)
+                  AddPushedFloats(operands[0], place);
+            }
+         }
          if (pointer && pointer->operands[0] == PHYSICAL_STORAGE_BUFFER)
-            return Refuse("it reads a buffer by its address");
+         {
+            const Type* base = is_chain && operands.size() > 2 ? get_pointer(operands[2]) : nullptr;
+            if (base && base->operands[0] == PHYSICAL_STORAGE_BUFFER)
+               continue; // Into what one that was found points to
+            const auto address = pushed.find(operands[1]);
+            if (is_chain || address == pushed.end())
+               return Refuse("it reads a buffer by an address that isn't one of its push constants");
+            const uint32_t size = GetSize(pointer->operands[1]).value_or(0);
+            const auto known_address = std::ranges::find(result.addresses, address->second.offset, &SpirvMotionVectors::Address::push_offset);
+            if (known_address == result.addresses.end())
+               result.addresses.push_back({address->second.offset, size});
+            else
+               known_address->size = size == 0 || known_address->size == 0 ? 0 : std::max(size, known_address->size);
+            continue;
+         }
          // Private copies of these exist in the copied function only as what an access chain or a variable is
-         if (pointer && pointer->operands[0] != FUNCTION_CLASS && pointer->operands[0] != UNIFORM_CONSTANT && instruction.op != ACCESS_CHAIN && instruction.op != 66 &&
-            instruction.op != FUNCTION_PARAMETER)
+         if (pointer && pointer->operands[0] != FUNCTION_CLASS && pointer->operands[0] != UNIFORM_CONSTANT && !is_chain && instruction.op != FUNCTION_PARAMETER)
             return Refuse("it calculates pointers");
       }
       if (instruction.op == STORE || instruction.op == COPY_MEMORY || instruction.op == COPY_MEMORY_SIZED)
@@ -854,11 +1144,22 @@ std::expected<void, std::string> Patcher::Patch()
    const uint32_t position = AddVariable(pointer_output4, OUTPUT);
    Append(annotations, DECORATE, {position, Spirv::BUILT_IN, POSITION});
    Append(annotations, DECORATE, {position, INVARIANT});
+   for (const Variable& variable : variables)
+   {
+      if (!options.keep_outputs || variable.storage != OUTPUT || !shared[0].contains(variable.id))
+         continue;
+      const std::expected<uint32_t, std::string> locations_end = GetLocationsEnd(variable);
+      if (!locations_end)
+         return Refuse(std::format("its outputs: {}", locations_end.error()));
+      result.position_location = std::max(result.position_location, *locations_end);
+   }
+   if (options.keep_outputs && result.position_location + 2 > options.max_output_locations)
+      return Refuse("no free outputs for the positions");
    std::array<uint32_t, 2> varyings;
    for (uint32_t i = 0; i < 2; i++)
    {
       varyings[i] = AddVariable(pointer_output3, OUTPUT);
-      Append(annotations, DECORATE, {varyings[i], Spirv::LOCATION, i});
+      Append(annotations, DECORATE, {varyings[i], Spirv::LOCATION, result.position_location + i});
    }
    std::array<uint32_t, 6> indices;
    for (uint32_t i = 0; i < uint32_t(indices.size()); i++)
@@ -889,6 +1190,13 @@ std::expected<void, std::string> Patcher::Patch()
    add(FUNCTION_CALL, void_type, {runs[0]});
    const uint32_t current = load_position(0);
    Append(code, STORE, {position, current});
+   for (const Variable& variable : variables)
+   {
+      if (!options.keep_outputs || variable.storage != OUTPUT || !shared[0].contains(variable.id))
+         continue;
+      if (const auto written = KeepOutput(variable, shared[0].at(variable.id)); !written)
+         return written;
+   }
    const uint32_t is_matched = add(I_NOT_EQUAL, boolean, {load_parameter(0), indices[0]});
    Append(code, SELECTION_MERGE, {end, 0});
    Append(code, BRANCH_CONDITIONAL, {is_matched, matched, unmatched});
@@ -953,7 +1261,7 @@ Words Patcher::Assemble(uint32_t wrapper) const
    std::unordered_set<uint32_t> dropped; // The outputs, whose decorations could collide with the wrapper's
    for (const Variable& variable : variables)
    {
-      if (variable.storage == OUTPUT)
+      if (variable.storage == OUTPUT && !kept.contains(variable.id))
          dropped.insert(variable.id);
    }
    bool annotated = false, entered = false;

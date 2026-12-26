@@ -129,6 +129,11 @@ std::span<const uint32_t> SelectFragmentShader(VkFormat format, VkColorSpaceKHR 
 // Under UI::Lock
 std::optional<RendererState> state;
 
+bool IsAttached(VkDevice device, VkSwapchainKHR swapchain)
+{
+   return state && state->device == device && state->swapchain == swapchain;
+}
+
 // Of the ones ImGui loads
 bool IsInstanceFunction(std::string_view name)
 {
@@ -442,7 +447,7 @@ VkSemaphore DrawOverlay(const Hooks::Vulkan::DeviceDispatch& dispatch, const Dis
    const auto lock = Lock();
    const ULONGLONG now = GetTickCount64();
 
-   const bool attached = state && state->swapchain == swapchain.swapchain;
+   const bool attached = IsAttached(swapchain.device, swapchain.swapchain);
    if (state && !attached && now - state->last_present < HANDOFF_MS)
       return VK_NULL_HANDLE;
    // Another family needs other command pools, and has no right to ImGui's textures
@@ -533,11 +538,11 @@ VkSemaphore DrawOverlay(const Hooks::Vulkan::DeviceDispatch& dispatch, const Dis
    return render_finished;
 }
 
-void RenderDetachedOverlay(std::span<const VkSwapchainKHR> swapchains)
+void RenderDetachedOverlay(VkDevice device, std::span<const VkSwapchainKHR> swapchains)
 {
    Hooks::Scope::Guard scope;
    const auto lock = Lock();
-   if (!state || !state->detached || !std::ranges::contains(swapchains, state->swapchain) || !std::exchange(state->frame_built, false))
+   if (!state || !state->detached || state->device != device || !std::ranges::contains(swapchains, state->swapchain) || !std::exchange(state->frame_built, false))
       return;
    if (Windows::GetError().empty())
       RenderPlatformWindows();
@@ -549,18 +554,18 @@ void RenderDetachedOverlay(std::span<const VkSwapchainKHR> swapchains)
    }
 }
 
-bool WaitForWork(VkSwapchainKHR swapchain, uint64_t timeout_ns)
+bool WaitForWork(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout_ns)
 {
    Hooks::Scope::Guard scope;
    const auto lock = Lock();
-   return !state || state->swapchain != swapchain || IsIdle(timeout_ns);
+   return !IsAttached(device, swapchain) || IsIdle(timeout_ns);
 }
 
-void DetachFromSwapchain(VkSwapchainKHR swapchain)
+void DetachFromSwapchain(VkDevice device, VkSwapchainKHR swapchain)
 {
    Hooks::Scope::Guard scope;
    const auto lock = Lock();
-   if (state && state->swapchain == swapchain)
+   if (IsAttached(device, swapchain))
       Detach();
 }
 

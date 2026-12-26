@@ -530,12 +530,35 @@ void SwapViews(ID3D11DeviceContext* context, ShaderStage stage, UINT start, ID3D
    }
 }
 
-void SwapView(ID3D11DeviceContext* context, ID3D11DepthStencilView*& view)
+void SwapView(ID3D11DeviceContext* context, ID3D11DepthStencilView*& view, std::span<ID3D11RenderTargetView* const> targets)
 {
    if (!HasAnyMirrors() && !Internal::HasSuspendedRuleMirrors())
       return;
-   if (ID3D11DepthStencilView* mirror = FindMirrorViewImpl(context, view))
-      view = mirror;
+   ID3D11DepthStencilView* mirror = FindMirrorViewImpl(context, view);
+   if (!mirror)
+      return;
+   // Targets that aren't scaled need the game's depth, of their size. Known limit: it lacks what the frame cleared and drew to the scaled one.
+   const ResourceMirrorState* state = FindMirrorState<OwnedResource>(GetViewResource(view));
+   const auto target = std::ranges::find_if(targets, [](ID3D11RenderTargetView* bound) { return bound != nullptr; });
+   if (state && state->is_scaled && target != targets.end())
+   {
+      const std::optional<Upgrade::TextureInfo> info = Internal::DescribeResource(GetViewResource(*target));
+      D3D11_RENDER_TARGET_VIEW_DESC target_desc;
+      D3D11_DEPTH_STENCIL_VIEW_DESC depth_desc;
+      (*target)->GetDesc(&target_desc);
+      view->GetDesc(&depth_desc);
+      const UINT target_level = target_desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D ? target_desc.Texture2D.MipSlice
+         : target_desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY                 ? target_desc.Texture2DArray.MipSlice
+                                                                                           : 0;
+      const UINT depth_level = depth_desc.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2D ? depth_desc.Texture2D.MipSlice
+         : depth_desc.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY                ? depth_desc.Texture2DArray.MipSlice
+                                                                                         : 0;
+      if (info &&
+         (Upgrade::GetMipSize(info->width, target_level) != Upgrade::GetMipSize(state->info.width, depth_level) ||
+            Upgrade::GetMipSize(info->height, target_level) != Upgrade::GetMipSize(state->info.height, depth_level)))
+         return;
+   }
+   view = mirror;
 }
 
 ID3D11ShaderResourceView* FindMirrorView(ID3D11ShaderResourceView* view)

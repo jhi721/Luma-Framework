@@ -18,6 +18,13 @@ struct RayTracingPipeline
    VkPipeline handle = VK_NULL_HANDLE;
    std::vector<Trace::Capture::Shader> shaders; // Named after their stage and entry point
 };
+
+// Of an operation that isn't done
+struct DeferredPipelines
+{
+   std::vector<std::vector<Trace::Capture::Shader>> shaders;
+   const VkPipeline* pipelines = nullptr; // The game's, written at its end
+};
 } // namespace Vulkan
 } // namespace Tracking
 

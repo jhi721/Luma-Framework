@@ -65,6 +65,8 @@ bool Configure([[maybe_unused]] State& state, [[maybe_unused]] const Config& con
    if (state.dynamic_resolution)
       options.flags |= sl::DLSSGFlags::eDynamicResolutionEnabled;
    options.enableUserInterfaceRecomposition = state.recompose_ui ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+   if (state.keeps_queue_free)
+      options.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockNoClientQueues;
    if (config.debug_view == DebugView::GeneratedOnly)
       options.flags |= sl::DLSSGFlags::eShowOnlyInterpolatedFrame;
    if (const sl::Result result = state.set_options(VIEWPORT, options); result != sl::Result::eOk)
@@ -101,6 +103,8 @@ bool TurnOff([[maybe_unused]] State& state)
       return true;
    sl::DLSSGOptions options;
    options.mode = sl::DLSSGMode::eOff;
+   if (state.keeps_queue_free)
+      options.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockNoClientQueues;
    if (const sl::Result result = state.set_options(VIEWPORT, options); result != sl::Result::eOk)
    {
       Log::Warning("FG DLSS-G: slDLSSGSetOptions off failed ({})", int(result));

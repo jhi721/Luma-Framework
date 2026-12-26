@@ -42,6 +42,9 @@ struct SpirvMotionVectorOptions
    uint32_t set = 0; // Luma's
    bool previous_vertices = false; // The second run reads other vertex attributes, else this frame's
    uint32_t max_locations = 16; // The device's limit of vertex attributes
+   // For a draw with the game's pixel shader too: the positions come after the original's outputs, which it writes as the original does
+   bool keep_outputs = false;
+   uint32_t max_output_locations = 16; // The device's limit then
 };
 
 struct SpirvMotionVectors
@@ -53,8 +56,28 @@ struct SpirvMotionVectors
       uint32_t previous_binding = 0; // In Luma's set
    };
 
-   std::vector<uint32_t> code; // The entry point keeps its name. It writes the position, and to locations 0 and 1 this and last frame's (xyw, scaled).
+   // A buffer it reads by an address among its push constants: the second run finds that one in last frame's, so its place there is for the address of last
+   // frame's contents
+   struct Address
+   {
+      uint32_t push_offset = 0;
+      uint32_t size = 0; // Of what it reads from there on, 0 when it isn't known
+   };
+
+   // Floats among its push constants, as an object's transform: where they change it moves, which an address or an index doesn't tell
+   struct PushedFloats
+   {
+      uint32_t offset = 0;
+      uint32_t size = 0;
+
+      bool operator==(const PushedFloats&) const = default;
+   };
+
+   std::vector<uint32_t> code; // The entry point keeps its name. It writes the position, and to two locations this and last frame's (xyw, scaled).
+   uint32_t position_location = 0; // The first one
    std::vector<Buffer> buffers;
+   std::vector<Address> addresses;
+   std::vector<PushedFloats> pushed_floats; // Without those whose place it calculates
    uint64_t locations = 0; // A bit per vertex attribute it reads
    uint32_t previous_location = 0; // What is added to a location for the previous vertices' attribute
    bool push_constants = false;

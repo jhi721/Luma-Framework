@@ -125,6 +125,7 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] ID3D12Device* device, 
    {
       if (upscaler)
          FreeLibrary(upscaler);
+      Log::Info("SR: FidelityFX DX12 DLLs not found next to Luma, D3D12 FSR {} unavailable", want_fsr4 ? 4 : 3);
       return false;
    }
    Hooks::Scope::AddIgnoredModule(upscaler);
@@ -139,6 +140,7 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] ID3D12Device* device, 
    state.fn_dispatch = reinterpret_cast<void*>(GetProcAddress(loader, "ffxDispatch"));
    if (!state.fn_create_context || !state.fn_destroy_context || !state.fn_query || !state.fn_dispatch)
    {
+      Log::Info("SR: the FidelityFX loader lacks functions, D3D12 FSR {} unavailable", want_fsr4 ? 4 : 3);
       Deinit(state);
       return false;
    }
@@ -159,7 +161,10 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] ID3D12Device* device, 
    std::string version_name;
    uint64_t version_id = 0;
    if (!SelectVersion(state, version_name, version_id))
+   {
+      Log::Info("SR: no FSR {} upscaler available on this GPU for D3D12", want_fsr4 ? 4 : 3);
       return false;
+   }
    if (want_fsr4)
       state.capabilities.fsr4_supported_models = Fsr4Provider::ProbeModels(state.model_support, upscaler, reinterpret_cast<PfnFfxQuery>(state.fn_query), device);
    state.version_id = version_id;
@@ -251,9 +256,7 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D12Graphi
    }();
    if (ret != FFX_API_RETURN_OK)
    {
-      if (state.logged_errors++ < 10)
-         Log::Error("SR: D3D12 FSR ffxCreateContext failed ({}x{} -> {}x{}), err = {}", settings.render_width, settings.render_height, settings.output_width,
-            settings.output_height, ret);
+      state.refusal = {std::format("it made no context ({}), {}", ret, FormatSizes(settings)), FfxCommon::CanHeal(ret)};
       state.context = nullptr;
       return false;
    }
@@ -341,8 +344,10 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D12GraphicsComm
    dispatch.output = ffxApiGetResourceDX12(inputs.output_color, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
 
    const ffxReturnCode_t ret = reinterpret_cast<PfnFfxDispatch>(state.fn_dispatch)(&state.context, &dispatch.header);
-   if (ret != FFX_API_RETURN_OK && state.logged_errors++ < 10)
-      Log::Error("SR: D3D12 FSR ffxDispatch failed, err = {}", ret);
+   if (ret != FFX_API_RETURN_OK)
+   {
+      state.refusal = {std::format("its execution failed ({})", ret), FfxCommon::CanHeal(ret)};
+   }
    return ret == FFX_API_RETURN_OK;
 #else
    return false;

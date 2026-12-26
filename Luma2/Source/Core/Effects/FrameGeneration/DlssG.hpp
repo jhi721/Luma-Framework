@@ -32,6 +32,8 @@ struct State
    bool recompose_ui = false;
    bool applied_recompose_ui = false;
    DebugView applied_debug_view = DebugView::Off;
+   // Vulkan only: DLSS-G doesn't block the queue that presents, so the next writes to the inputs have to wait for PresentStatus::inputs_ready
+   bool keeps_queue_free = false;
    uint32_t last_error = 0;
    bool reset = true;
    // Why this frame doesn't generate (null when it does), and the reason last logged

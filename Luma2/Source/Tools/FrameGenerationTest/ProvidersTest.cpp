@@ -3,7 +3,11 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <string>
 #include <vector>
+
+#include <framegeneration/include/ffx_framegeneration.h>
 
 #include "Compatibility/CompatibilityModule.hpp"
 #include "Effects/FrameGeneration/DlssG.hpp"
@@ -27,6 +31,7 @@ using Hooks::Vulkan::DeviceDispatch;
 namespace {
 int failures = 0;
 FG::Provider picked = FG::Provider::Auto;
+std::filesystem::path runtime_directory; // Empty: this program's
 
 void Check(bool passed, const char* what)
 {
@@ -47,6 +52,7 @@ constexpr VkSwapchainCreateInfoKHR SWAPCHAIN = {.sType = VK_STRUCTURE_TYPE_SWAPC
    .presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR};
 const HWND WINDOW = ToHandle<HWND>(1);
 
+std::vector<std::string> logged;
 double limited_ms = 0.0; // The last interval the frame limiter was given
 
 // ---- The driver ----
@@ -66,9 +72,8 @@ void UseQueue(VkQueue queue)
       use(queue);
 }
 
-DeviceDispatch CreateDispatch(uint64_t handle)
+void SetFakes(DeviceDispatch& dispatch, uint64_t handle)
 {
-   DeviceDispatch dispatch;
    dispatch.device = ToHandle<VkDevice>(handle);
    dispatch.graphics_queue = GAME_QUEUE;
    dispatch.graphics_queue_use = std::make_shared<Hooks::Vulkan::GraphicsQueueUse>();
@@ -91,7 +96,6 @@ DeviceDispatch CreateDispatch(uint64_t handle)
    dispatch.functions.DestroyCommandPool = [](VkDevice, VkCommandPool, const VkAllocationCallbacks*) {};
    dispatch.functions.WaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) { return VK_SUCCESS; };
    dispatch.functions.ResetFences = [](VkDevice, uint32_t, const VkFence*) { return VK_SUCCESS; };
-   dispatch.functions.ResetCommandPool = [](VkDevice, VkCommandPool, VkCommandPoolResetFlags) { return VK_SUCCESS; };
    dispatch.functions.BeginCommandBuffer = [](VkCommandBuffer, const VkCommandBufferBeginInfo*) { return VK_SUCCESS; };
    dispatch.functions.EndCommandBuffer = [](VkCommandBuffer) { return VK_SUCCESS; };
    dispatch.functions.CmdPipelineBarrier = [](VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, uint32_t, const VkMemoryBarrier*, uint32_t,
@@ -104,8 +108,12 @@ DeviceDispatch CreateDispatch(uint64_t handle)
       UseQueue(GAME_QUEUE);
       return VK_SUCCESS;
    };
-   return dispatch;
 }
+
+struct FakeDispatch : DeviceDispatch
+{
+   explicit FakeDispatch(uint64_t handle) { SetFakes(*this, handle); }
+};
 
 Hooks::Vulkan::InstanceDispatch CreateInstanceDispatch()
 {
@@ -123,13 +131,15 @@ Hooks::Vulkan::InstanceDispatch CreateInstanceDispatch()
 // A game's device with a provider, which outlives it as a dispatch does
 struct Device
 {
-   DeviceDispatch dispatch;
+   FakeDispatch dispatch;
    std::unique_ptr<FG::Vulkan::Provider> provider;
    std::string refusal; // Of the device
    uint64_t frame_id = 0;
+   bool has_ui = false; // An image of the UI alone
+   FG::DebugView debug_view = FG::DebugView::Off;
 
    Device(uint64_t handle, std::unique_ptr<FG::Vulkan::Provider> created, const Hooks::Vulkan::InstanceDispatch& instance = CreateInstanceDispatch())
-       : dispatch(CreateDispatch(handle)), provider(std::move(created))
+       : dispatch(handle), provider(std::move(created))
    {
       const auto additions = provider->Prepare(VK_NULL_HANDLE, instance);
       if (!additions)
@@ -162,9 +172,11 @@ struct Device
       inputs.constants.render_size = {1920, 1080};
       inputs.depth.image = inputs.motion_vectors.image = ToHandle<VkImage>(41);
       inputs.depth.extent = inputs.motion_vectors.extent = {1920, 1080, 1};
+      if (has_ui)
+         inputs.ui = {.image = ToHandle<VkImage>(42), .format = SWAPCHAIN.imageFormat, .extent = {1920, 1080, 1}};
       frame_id++;
       Frame frame;
-      frame.generates = provider->BeginFrame({.config = {.generate = true, .generated_frames = generated_frames, .fps_limit = 100.f}, .inputs = inputs, .frame_id = frame_id});
+      frame.generates = provider->BeginFrame({.config = {.generate = true, .generated_frames = generated_frames, .fps_limit = 100.f, .debug_view = debug_view}, .inputs = inputs, .frame_id = frame_id});
       provider->Present(dispatch.graphics_queue, {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR});
       frame.frames = provider->EndFrame(frame_id).frames;
       return frame;
@@ -178,6 +190,7 @@ struct
    bool ngx_is_free = true;
    sl::Result support = sl::Result::eOk, set_options = sl::Result::eOk;
    uint32_t generated_frames = 0; // By the last options it took
+   bool keeps_queue_free = true; // By all of them: Streamline wants one mode
 } streamline;
 
 FG::Streamline::Api CreateApi()
@@ -189,6 +202,7 @@ FG::Streamline::Api CreateApi()
    api.set_tags = [](const sl::FrameToken&, const sl::ViewportHandle&, const sl::ResourceTag*, uint32_t, sl::CommandBuffer*) { return sl::Result::eOk; };
    api.get_feature_function = [](sl::Feature, const char* name, void*& function) {
       static constexpr auto SET_OPTIONS = [](const sl::ViewportHandle&, const sl::DLSSGOptions& options) {
+         streamline.keeps_queue_free &= options.queueParallelismMode == sl::DLSSGQueueParallelismMode::eBlockNoClientQueues;
          if (streamline.set_options == sl::Result::eOk)
             streamline.generated_frames = options.mode == sl::DLSSGMode::eOff ? 0 : options.numFramesToGenerate;
          return streamline.set_options;
@@ -232,10 +246,6 @@ void TestHiddenGpu()
    Check(refuse(sl::Result::eErrorNoSupportedAdapterFound).contains("restart the game"), "DLSS-G: picked by name after DXVK's instance, the game has to be restarted");
    instance.asked_for_nvidia = true;
    Check(refuse(sl::Result::eErrorNoSupportedAdapterFound).contains("dxgi.hideNvidiaGpu"), "DLSS-G: picked before it, the user hides the GPU");
-   instance.is_dxvk = true;
-   Check(refuse(sl::Result::eOk).contains("restart the game"), "DLSS-G: never where the driver knows of DXVK, it would hang");
-   instance.is_dxvk_untold = true;
-   Check(refuse(sl::Result::eOk).empty(), "DLSS-G: where it doesn't, it can start");
    picked = FG::Provider::Auto;
 
    constexpr const wchar_t* VARIABLE = L"DXVK_ENABLE_NVAPI";
@@ -260,6 +270,22 @@ void TestHiddenGpu()
       FreeLibrary(dxgi);
 }
 
+// Asked at every look at the device's extensions, so without the libraries
+void TestObstacles()
+{
+   constexpr uint32_t VENDOR_AMD = 0x1002;
+   const std::unique_ptr<FG::Vulkan::Provider> dlss = FG::Vulkan::CreateDlssG(), fsr = FG::Vulkan::CreateFsrFg();
+   Check(dlss->FindStartObstacle(VENDOR_AMD).contains("the GPU"), "obstacles: DLSS-G can't start on another vendor's GPU");
+   Check(dlss->FindStartObstacle(FG::VENDOR_NVIDIA).contains("no sl.interposer.dll"), "obstacles: nor without its library");
+   std::filesystem::create_directories("streamline");
+   std::ofstream("streamline/sl.interposer.dll").put(' ');
+   runtime_directory = "streamline";
+   Check(dlss->FindStartObstacle(FG::VENDOR_NVIDIA).empty(), "obstacles: with it, it may");
+   Check(fsr->FindStartObstacle(VENDOR_AMD).contains("no amd_fidelityfx_framegeneration_vk.dll"), "obstacles: FSR can't without its own");
+   runtime_directory.clear();
+   Check(fsr->FindStartObstacle(VENDOR_AMD).empty() && !GetModuleHandleW(L"amd_fidelityfx_framegeneration_vk.dll"), "obstacles: with it, it may, and it isn't loaded for that");
+}
+
 void TestDlssG()
 {
    {
@@ -281,6 +307,7 @@ void TestDlssG()
    Check(refused.generates && refused.frames == 2 && limited_ms == 20.0, "DLSS-G: with 4x refused it goes on with 2x, and the limit with it");
    streamline.set_options = sl::Result::eOk;
    Check(game.Present(3).frames == 4 && limited_ms == 40.0, "DLSS-G: 4x once it's taken");
+   Check(game.provider->TurnOff() && streamline.generated_frames == 0 && streamline.keeps_queue_free, "DLSS-G: it never blocks the game's queue, turned off neither");
    game.provider->DestroySwapchain();
 }
 
@@ -315,6 +342,25 @@ void TestFsr()
    frames = first.Present().frames;
    Check(at_first == 1 && frames == 2, "FSR: its presents are counted from zero, as the library does");
    first.provider->DestroySwapchain();
+}
+
+// What the library could draw on Vulkan and Luma doesn't let it
+void TestFsrNotDrawn()
+{
+   Device game(14, FG::Vulkan::CreateFsrFg());
+   if (!game.refusal.empty() || !game.CreateSwapchain().empty())
+      return Check(false, "FSR: a swapchain for a UI image and the pacing lines");
+   const FakeFfxState& library = *reinterpret_cast<PfnTestGetState>(GetProcAddress(GetModuleHandleW(L"amd_fidelityfx_framegeneration_vk.dll"), "TestGetState"))();
+   const auto count = [](std::string_view text) { return std::ranges::count_if(logged, [&](const std::string& message) { return message.contains(text); }); };
+   game.Present();
+   Check(count("UI's own image") == 0 && count("pacing lines") == 0, "FSR: nothing is logged about a UI image or pacing lines nobody asked for");
+   game.has_ui = true;
+   game.debug_view = FG::DebugView::PacingLines;
+   const bool generates = game.Present().generates && game.Present().generates;
+   Check(generates && library.ui_images == 0, "FSR: a UI image isn't registered, the library would draw it over images that have the UI");
+   Check(!(library.flags & FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_PACING_LINES), "FSR: the pacing lines aren't asked for, Luma's composition doesn't draw them");
+   Check(count("UI's own image") == 1 && count("pacing lines") == 1, "FSR: the log has the reason of both, once");
+   game.provider->DestroySwapchain();
 }
 
 // DXVK's threads: one submits, one presents and makes its swapchains. It has a lock around its calls on the queue, vkDeviceWaitIdle's too, but not
@@ -402,7 +448,10 @@ extern "C" PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice, const cha
 
 // Of the rest of Core, as much as the providers need
 namespace Luma {
-void Log::Write(Level, std::string_view) {}
+void Log::Write(Level, std::string_view message)
+{
+   logged.emplace_back(message);
+}
 
 bool Compatibility::HasGameStreamline()
 {
@@ -423,7 +472,7 @@ std::filesystem::path System::Modules::GetPath(HMODULE module)
 
 std::filesystem::path System::Paths::GetRuntimeDirectory(std::wstring_view, std::wstring_view, std::wstring_view)
 {
-   return Modules::GetPath(nullptr).parent_path();
+   return runtime_directory.empty() ? Modules::GetPath(nullptr).parent_path() : runtime_directory;
 }
 
 namespace Hooks {
@@ -439,7 +488,7 @@ uint32_t FindQueueFamily(VkQueue)
    return 0;
 }
 
-void RecordDeviceQueue(VkDevice, uint32_t, VkQueue) {}
+void RecordQueueFamily(VkQueue, uint32_t) {}
 
 std::string FindMissingFeature(const DeviceCreation&, uint8_t, std::span<const UpscalerFeature>)
 {
@@ -553,9 +602,11 @@ const sl::FrameToken* GetFrameToken(State&, uint64_t)
 int main()
 {
    setvbuf(stdout, nullptr, _IONBF, 0); // A crash comes after the last check
+   TestObstacles();
    TestHiddenGpu();
    TestDlssG();
    TestFsr();
+   TestFsrNotDrawn();
    TestQueue();
    std::printf("%d failed\n", failures);
    return failures;

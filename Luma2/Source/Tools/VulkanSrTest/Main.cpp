@@ -6,6 +6,7 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -17,6 +18,7 @@
 #include "Steps.hpp"
 #include "Effects/SuperResolution/SuperResolutionKeys.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanSuperResolution.hpp"
+#include "Hooks/Vulkan/VulkanDispatch.hpp"
 #include "Hooks/Vulkan/VulkanRequirements.hpp"
 #include "Resources/ResourceAllocator.hpp"
 #include "Settings/SettingsRegistry.hpp"
@@ -261,6 +263,14 @@ DrawResult OnTaa(const Game::Vulkan::Call& call)
    const bool can_draw = step != Step::Refusals && step != Step::Query && SR::GetActiveType(device) != SR::Type::None;
    if (step == Step::Refusals)
       TryRefusals(*call.device_data, commands, color, output);
+   if (step == Step::Upscale && can_draw)
+   {
+      // It's only marked as lost: the next draw is upscaled again
+      const std::shared_ptr<Hooks::Vulkan::DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(device);
+      dispatch->is_lost = true;
+      Expect(!SR::Draw(commands), "a draw on a lost device");
+      dispatch->is_lost = false;
+   }
    const bool drew = step != Step::Refusals && SR::Draw(commands, GetOverrides(commands));
    (drew ? upscaled : refused)++;
    const bool can_refuse = HasVariable("LUMA_TEST_REFUSING") || (step == Step::Format && !HAS_HELPER && SR::GetTypeName(SR::GetActiveType(device)).starts_with("FSR"));

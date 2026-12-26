@@ -19,7 +19,6 @@
 #include <framegeneration/include/vk/ffx_api_framegeneration_vk.h>
 
 #include "Effects/FrameGeneration/Ffx.hpp"
-#include "Effects/FrameGeneration/Vulkan/VulkanSharedImages.hpp"
 #include "Effects/LowLatency/FramePacer.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/Vulkan/VulkanQueues.hpp"
@@ -75,7 +74,7 @@ PFN_vkQueuePresentKHR library_queue_present = nullptr;
 PFN_vkAcquireNextImageKHR library_acquire_next_image = nullptr;
 PFN_vkDeviceWaitIdle library_device_wait_idle = nullptr;
 
-// Not for the others: what the game's waits for can still be submitted here
+// Nothing for the other queues: what the game's queue waits for may still have to be submitted to this one
 std::unique_lock<std::mutex> LockQueue(VkQueue queue)
 {
    return queue == present_thread.queue ? std::unique_lock(present_thread.queue_mutex) : std::unique_lock<std::mutex>();
@@ -102,8 +101,8 @@ bool AreWaitsSubmitted(std::span<const VkSubmitInfo> submits)
    return true;
 }
 
-// Of a submission to the presenting queue without commands: the image's semaphore, the only binary one and the first. No present waits for it then,
-// and one of before may still do. The timeline semaphores stay, the game's queue waits for them.
+// For a submission to the presenting queue without commands: takes out the image's semaphore, which is the only binary one and the first. No present waits
+// for it then, and an earlier one still may. The timeline semaphores stay, as the game's queue waits for them.
 void DropImageSignal(VkSubmitInfo& submit, VkTimelineSemaphoreSubmitInfo& timeline)
 {
    if (submit.commandBufferCount != 0 || std::min(submit.signalSemaphoreCount, timeline.signalSemaphoreValueCount) == 0 || timeline.pSignalSemaphoreValues[0] != 0)
@@ -183,7 +182,7 @@ VkResult VKAPI_CALL LibraryQueuePresent(VkQueue queue, const VkPresentInfoKHR* p
    return result;
 }
 
-// Only the end of its wait for its presents, after its four queues. The game's others may be in use.
+// The library only calls it to end its wait for its presents, after those for its four queues. The game's other queues may be in use, so it isn't passed on.
 VkResult VKAPI_CALL LibraryDeviceWaitIdle(VkDevice)
 {
    std::unique_lock lock(present_thread.mutex);
@@ -302,7 +301,9 @@ public:
 
    const Capabilities& GetCapabilities() const override { return capabilities; }
 
-   std::span<const std::string_view> GetRefusedExtensions(const Hooks::Vulkan::InstanceDispatch&) const override { return OWN_SWAPCHAIN_REFUSED_EXTENSIONS; }
+   std::string FindStartObstacle(uint32_t) const override { return FindMissingLibrary(L"FidelityFXFG", FFX_DLL); }
+
+   std::span<const std::string_view> GetRefusedExtensions() const override { return OWN_SWAPCHAIN_REFUSED_EXTENSIONS; }
 
    std::expected<Hooks::Vulkan::DeviceAdditions, std::string> Prepare(VkPhysicalDevice, const Hooks::Vulkan::InstanceDispatch& instance) override
    {
@@ -520,14 +521,7 @@ private:
 
    VkDeviceContext GetDeviceContext() const { return {dispatch->device, dispatch->physical_device, dispatch->get_device_proc_addr}; }
 
-   VkQueueInfoFFXAPI GetQueue(size_t index) const
-   {
-      const Hooks::Vulkan::AddedQueues& added = queues[index];
-      VkQueue queue = VK_NULL_HANDLE;
-      dispatch->get_device_queue(dispatch->device, added.family, added.first, &queue);
-      Hooks::Vulkan::RecordDeviceQueue(dispatch->device, added.family, queue);
-      return {.queue = queue, .familyIndex = added.family};
-   }
+   VkQueueInfoFFXAPI GetQueue(size_t index) const { return {.queue = Hooks::Vulkan::GetQueue(*dispatch, queues[index]), .familyIndex = queues[index].family}; }
 
    // The library doesn't check, it chooses its shaders by what the card has. Empty when nothing is missing.
    std::string FindMissing(VkFormat image_format) const
@@ -557,8 +551,8 @@ private:
       return provider.api.dispatch(&provider.generation_context, &desc->header);
    }
 
-   // What the library's own does without a UI image. That one keeps its pipelines in globals: for a second device it destroys them with the first,
-   // which is gone, and never makes others.
+   // What the library's own composition does without a UI image. We don't use that one, as it keeps its pipelines in globals: for a second device it
+   // destroys them with the first, which is gone, and never makes others.
    static ffxReturnCode_t ComposeFrame(ffxCallbackDescFrameGenerationPresent* desc, void* user_context)
    {
       const Hooks::Vulkan::DeviceFunctions& vk = static_cast<FsrFgProvider*>(user_context)->dispatch->functions;
@@ -676,7 +670,7 @@ private:
       }
       const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
       if (vk.WaitForFences(dispatch->device, 1, &recording.done, VK_TRUE, 2'000'000'000) != VK_SUCCESS ||
-         vk.ResetCommandPool(dispatch->device, recording.pool, 0) != VK_SUCCESS || vk.BeginCommandBuffer(recording.commands, &begin) != VK_SUCCESS)
+         vk.BeginCommandBuffer(recording.commands, &begin) != VK_SUCCESS)
          return nullptr;
       return &recording;
    }
@@ -685,7 +679,6 @@ private:
    {
       const Hooks::Vulkan::DeviceFunctions& vk = dispatch->functions;
       const FrameInputs& inputs = frame.inputs;
-      const bool use_hudless = inputs.hudless && inputs.hudless.extent.width == extent.width && inputs.hudless.extent.height == extent.height && inputs.hudless.format == format;
       Recording* const recording = BeginRecording(frame.frame_id);
       if (!recording)
          return false;
@@ -698,7 +691,11 @@ private:
       prepare.depth = GetResource(inputs.depth);
       prepare.motionVectors = GetResource(inputs.motion_vectors);
       // Not the UI's own image: the library would draw it on both frames, and the game's has it already
-      const bool prepared = Configure(frame.frame_id, true, use_hudless ? inputs.hudless : Image()) &&
+      if (inputs.ui && !std::exchange(told_ui, true))
+         Log::Info("FG FSR: the UI's own image isn't used, the library would draw it over the game's image, which has the UI already");
+      if (debug_view == DebugView::PacingLines && !std::exchange(told_pacing_lines, true))
+         Log::Info("FG FSR: the pacing lines aren't drawn on Vulkan, the library's own drawing breaks with a second device");
+      const bool prepared = Configure(frame.frame_id, true, inputs.hudless) &&
          Check("preparing the frame", api.dispatch(&generation_context, &prepare.header));
       if (vk.EndCommandBuffer(recording->commands) != VK_SUCCESS || !prepared)
          return false;
@@ -744,6 +741,7 @@ private:
    uint32_t context_flags = 0;
    Math::uint2 max_render_size = {};
    DebugView debug_view = DebugView::Off;
+   bool told_ui = false, told_pacing_lines = false; // Why they aren't drawn, in the log
    bool reset = true;
    bool generated = false;
    std::array<Recording, 3> recordings;

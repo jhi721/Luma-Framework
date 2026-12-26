@@ -39,10 +39,10 @@ std::optional<Entry> TakeFinished(VkDevice device, VkSurfaceKHR surface, uint64_
    }
    for (const Entry& entry : found)
    {
-      if (!Handlers::Vulkan::WaitForSwapchain(entry.swapchain, timeout_ns))
+      if (!Handlers::Vulkan::WaitForSwapchain(entry.device, entry.swapchain, timeout_ns))
          continue;
       std::scoped_lock lock(mutex);
-      const bool is_ours = std::erase_if(entries, [&](const Entry& other) { return other.swapchain == entry.swapchain; }) != 0;
+      const bool is_ours = std::erase_if(entries, [&](const Entry& other) { return other.device == entry.device && other.swapchain == entry.swapchain; }) != 0;
       has_any = !entries.empty();
       if (is_ours)
          return entry;

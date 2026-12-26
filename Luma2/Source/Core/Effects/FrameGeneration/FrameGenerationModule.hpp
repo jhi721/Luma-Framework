@@ -13,6 +13,8 @@
 namespace Luma {
 namespace Effects {
 namespace FG {
+inline constexpr uint32_t VENDOR_NVIDIA = 0x10DE;
+
 // The user's choice (Luma.FrameGeneration.Provider), in the order of its labels
 enum class Provider : uint8_t
 {

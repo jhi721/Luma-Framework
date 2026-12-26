@@ -1864,7 +1864,7 @@ int main(int argc, char** argv)
    {
       test.Run([&](VkCommandBuffer) { test.set_step(TrackingStep::End); });
       Check(vkDeviceWaitIdle(device), "vkDeviceWaitIdle");
-      Get<void (*)(VkDevice)>(luma, "LumaReportLost")(device);
+      Report(Get<bool (*)(VkDevice)>(luma, "LumaReportLost")(device), "each device that is lost is known to be, and only the first is reported");
    }
 
    DestroyDevice(swapchain.handle);

@@ -1,6 +1,7 @@
 #include "Effects/SuperResolution/D3D12/D3D12Dlss.hpp"
 
 #include <filesystem>
+#include <format>
 
 #include "Compatibility/CompatibilityModule.hpp"
 #include "Effects/SuperResolution/DlssCommon.hpp"
@@ -127,8 +128,12 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D12Graphi
    ReleaseResources(state);
 
    NVSDK_NGX_Parameter* runtime_params = nullptr;
-   if (NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_AllocateParameters(&runtime_params)) || !runtime_params)
+   NVSDK_NGX_Result result = NVSDK_NGX_D3D12_AllocateParameters(&runtime_params);
+   if (NVSDK_NGX_FAILED(result) || !runtime_params)
+   {
+      state.refusal = {std::format("NGX made no parameters (0x{:08X})", uint32_t(result)), true};
       return false;
+   }
 
    const int quality_mode = DlssCommon::SelectPerfQualityMode(state.capabilities_params, settings);
    DlssCommon::ApplyRuntimeParams(runtime_params, settings);
@@ -142,7 +147,7 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D12Graphi
    create_params.InFeatureCreateFlags = DlssCommon::BuildCreateFlags(settings);
 
    NVSDK_NGX_Handle* feature = nullptr;
-   NVSDK_NGX_Result result = NGX_D3D12_CREATE_DLSS_EXT(command_list, 1, 1, &feature, runtime_params, &create_params);
+   result = NGX_D3D12_CREATE_DLSS_EXT(command_list, 1, 1, &feature, runtime_params, &create_params);
    if (NVSDK_NGX_FAILED(result))
    {
       NVSDK_NGX_Parameter_SetUI(runtime_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, NVSDK_NGX_DLSS_Hint_Render_Preset_Default);
@@ -152,8 +157,7 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D12Graphi
    if (NVSDK_NGX_FAILED(result) || !feature)
    {
       NVSDK_NGX_D3D12_DestroyParameters(runtime_params);
-      if (state.logged_errors++ < 10)
-         Log::Error("SR: D3D12 DLSS create feature failed (0x{:08X})", uint32_t(result));
+      state.refusal = {std::format("NGX made no feature (0x{:08X}), {}", uint32_t(result), FormatSizes(settings)), DlssCommon::CanHeal(result)};
       return false;
    }
 
@@ -207,7 +211,12 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] ID3D12GraphicsComm
    eval.InMVScaleY = params.mvs_scale.y;
    eval.InJitterOffsetX = params.jitter_x;
    eval.InJitterOffsetY = params.jitter_y;
-   return NVSDK_NGX_SUCCEED(NGX_D3D12_EVALUATE_DLSS_EXT(command_list, state.feature, state.runtime_params, &eval));
+   const NVSDK_NGX_Result result = NGX_D3D12_EVALUATE_DLSS_EXT(command_list, state.feature, state.runtime_params, &eval);
+   if (NVSDK_NGX_FAILED(result))
+   {
+      state.refusal = {std::format("its evaluation failed (0x{:08X})", uint32_t(result)), DlssCommon::CanHeal(result)};
+   }
+   return NVSDK_NGX_SUCCEED(result);
 #else
    return false;
 #endif

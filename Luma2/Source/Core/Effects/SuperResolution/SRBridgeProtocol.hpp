@@ -12,7 +12,10 @@
 // (without a missing input's). It takes as long as the drivers take to compile, up to half a minute, so that no Draw of the same settings does.
 namespace Luma::Effects::SR::Bridge {
 inline constexpr uint32_t VERSION = 7;
-inline constexpr int EXIT_OTHER_VERSION = 2; // Of the helper's process
+// The exit codes of the helper's process. The next helper empties the log of the one before, so the game's log says why it ended.
+inline constexpr int EXIT_OTHER_VERSION = 2;
+inline constexpr int EXIT_DEVICE_LOST = 10;
+inline constexpr int EXIT_BAD_DRAW = 11;
 inline constexpr size_t TEXTURES = 7; // INPUT_BINDINGS order
 inline constexpr size_t PROVIDERS = 5; // SR::Type order
 enum class Command : uint32_t

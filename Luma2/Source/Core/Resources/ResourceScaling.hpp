@@ -93,7 +93,7 @@ bool ConsumeScalingDeactivated(Device device);
 // ---- Pure scaling math helpers ----
 
 bool ShouldScaleTexture(const Upgrade::TextureInfo& desc, const Upgrade::FrameState& state, ScaleContext context);
-// A chain goes on to a texture of the source's format only to scale it. Vulkan's: the D3D mirrors' files have their own, as in Izueh's fork.
+// A chain goes on to a texture of the source's format only to scale it.
 bool CanScaleSameFormat(const Upgrade::TextureInfo& source, const Upgrade::TextureInfo& target);
 Math::uint2 ComputeScaledSize(Math::uint2 original, Math::uint2 render, Math::uint2 output);
 Viewport RescaleViewport(const Viewport& viewport, Math::float2 scale);

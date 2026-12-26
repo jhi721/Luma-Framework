@@ -360,10 +360,10 @@ Hooks::Vulkan::Functions GetRequestedVulkanFunctions()
    // The shaders of a pipeline and the entries of an update template are only known from their creation
    const bool needs_objects = events.on_create_graphics_pipeline || events.on_init_graphics_pipeline || events.on_init_compute_pipeline || events.on_push_descriptors;
    if (HasVulkanDrawCallbacks() || needs_objects || Resources::Database::Vulkan::IsNeeded() || Resources::Samplers::IsNeeded() || Resources::Chains::NeedsVulkanCalls() ||
-      Resources::Scaling::IsNeeded() || Resources::Bindings::GetOptions().read_buffers || Tracking::Vulkan::Splits::IsEnabled())
+      Resources::Scaling::IsNeeded() || Resources::Bindings::GetOptions().read_buffers || Resources::Bindings::GetOptions().track_uploads || Tracking::Vulkan::Splits::IsEnabled())
    {
-      // The calls, and all that tells what they run and read
-      for (const Hooks::Vulkan::Function function : {ShaderModule, Pipeline, Resource, Memory, Descriptor, RenderPass, CommandBuffer, State, Draw, Dispatch})
+      // The calls, and all that tells what they run and read. Few of the copies are hooked (Hooks::Vulkan::LookupFeatureDetour).
+      for (const Hooks::Vulkan::Function function : {ShaderModule, Pipeline, Resource, Memory, Descriptor, RenderPass, CommandBuffer, State, Draw, Dispatch, Copy})
          functions.set(size_t(function));
    }
    return functions;

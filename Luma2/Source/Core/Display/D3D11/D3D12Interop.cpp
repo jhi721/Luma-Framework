@@ -242,6 +242,7 @@ bool DrainPresentQueue(Context& context)
 
 bool WaitForIdle(Context& context)
 {
+   context.waits_for_shader = false;
    return !context.poisoned && (!context.fence_12 || WaitForFence(context, context.fence_value));
 }
 
@@ -312,7 +313,8 @@ namespace {
 bool CopyDepth(Context& context, SharedTexture& texture, ID3D11DeviceContext* device_context, ID3D11Resource* source)
 {
    const Shaders::D3D11::Live* live_cs = Resources::Database::D3D11::GetShader(context.device_11.Get(), COPY_DEPTH_CS_HASH);
-   if (!live_cs || !live_cs->object)
+   context.waits_for_shader = !live_cs || !live_cs->object;
+   if (context.waits_for_shader)
       return false;
    auto* depth_copy_cs = static_cast<ID3D11ComputeShader*>(live_cs->object.Get());
 
@@ -366,6 +368,7 @@ bool CopyInput(Context& context, TextureSlot slot, ID3D11DeviceContext* device_c
 {
    if (!source || !device_context || slot >= TextureSlot::Output)
       return false;
+   context.waits_for_shader = false;
    const size_t index = size_t(slot);
    // SRBridgeHelper receives R32_FLOAT from the host, with no game shader database.
    const bool is_depth = slot == TextureSlot::Depth && !context.depth_already_converted;

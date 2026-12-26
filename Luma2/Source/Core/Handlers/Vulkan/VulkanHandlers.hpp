@@ -26,9 +26,9 @@ void OnDeviceDestroyed(VkDevice device);
 bool PreCreateSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainCreateInfoKHR& info, std::vector<uint32_t>& families);
 // `game` is what the game asked for
 void PostCreateSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, const Display::Swapchain::Vulkan::SwapchainInfo& info, const VkSwapchainCreateInfoKHR& game);
-void OnDestroySwapchain(VkSwapchainKHR swapchain);
+void OnDestroySwapchain(VkDevice device, VkSwapchainKHR swapchain);
 // Whether the GPU is done with Luma's work for its presents, after about that long: before that nothing of it may be destroyed
-bool WaitForSwapchain(VkSwapchainKHR swapchain, uint64_t timeout_ns);
+bool WaitForSwapchain(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout_ns);
 // After one is gone that no other replaces: the last one's monitor gets its own output mode back
 void ReleaseOutput();
 

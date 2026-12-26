@@ -65,7 +65,7 @@ bool ReadBytes(ID3D12Resource* resource, UINT64 byte_offset, std::span<std::byte
       return false;
    const std::scoped_lock lock(upload->mutex);
    if (!upload->depth)
-      return upload->shadow.ReadBytes(byte_offset, out);
+      return byte_offset <= SIZE_MAX && upload->shadow.ReadBytes(size_t(byte_offset), out);
    if (byte_offset >= upload->mapped.size() || out.size() > upload->mapped.size() - byte_offset)
       return false;
    std::memcpy(out.data(), upload->mapped.data() + byte_offset, out.size());

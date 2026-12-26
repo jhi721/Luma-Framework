@@ -69,6 +69,7 @@ struct Context
    uint32_t logged_errors = 0;
    bool poisoned = false;
    bool depth_already_converted = false;
+   bool waits_for_shader = false; // The depth's copy still compiles: no failure
 };
 
 // Borrowed, per-device context shared by SR and FG; released with the device.

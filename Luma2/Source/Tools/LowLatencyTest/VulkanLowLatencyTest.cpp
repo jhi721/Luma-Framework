@@ -206,9 +206,8 @@ VkResult VKAPI_CALL QueueSubmit(VkQueue, uint32_t, const VkSubmitInfo* submit, V
    return VK_SUCCESS;
 }
 
-Hooks::Vulkan::DeviceDispatch CreateDispatch()
+void SetFakes(Hooks::Vulkan::DeviceDispatch& dispatch)
 {
-   Hooks::Vulkan::DeviceDispatch dispatch;
    dispatch.functions.QueueSubmit = QueueSubmit;
    dispatch.functions.CreateSemaphore = CreateSemaphoreFake;
    dispatch.functions.DestroySemaphore = DestroySemaphoreFake;
@@ -222,14 +221,18 @@ Hooks::Vulkan::DeviceDispatch CreateDispatch()
    dispatch.functions.DestroyFence = DestroyFenceFake;
    dispatch.functions.ResetFences = ResetFences;
    dispatch.functions.WaitForFences = WaitForFences;
-   return dispatch;
 }
+
+struct FakeDispatch : Hooks::Vulkan::DeviceDispatch
+{
+   FakeDispatch() { SetFakes(*this); }
+};
 
 // ---- Reflex ----
 
 struct Reflex
 {
-   Hooks::Vulkan::DeviceDispatch dispatch = CreateDispatch();
+   FakeDispatch dispatch;
    VulkanReflex backend;
    ReflexSession session{backend, false};
    uint64_t present_id = 0;
@@ -334,7 +337,7 @@ void TestReflex()
 void TestPacer()
 {
    constexpr uint32_t IMAGES = 3;
-   const Hooks::Vulkan::DeviceDispatch dispatch = CreateDispatch();
+   const FakeDispatch dispatch;
    PresentPacer pacer;
    VkSemaphore rendered = VK_NULL_HANDLE;
    const VkSemaphoreCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
@@ -378,7 +381,7 @@ void TestPacer()
    pacer.Stop();
    Check(driver.fence_ends.empty(), "pacer: stopped, its fences are destroyed after the GPU's end");
    Check(driver.semaphores.size() == 1 + IMAGES, "pacer: stopped, a present can still wait for its semaphores");
-   Display::Swapchain::Vulkan::DestroyPresentSemaphores(VkSwapchainKHR(VK_NULL_HANDLE));
+   Display::Swapchain::Vulkan::DestroyPresentSemaphores(dispatch.device, VK_NULL_HANDLE);
    Check(driver.semaphores.size() == 1, "pacer: they're gone with the swapchain");
    used.clear();
    for (uint32_t i = 0; i < 10; i++)
@@ -404,7 +407,7 @@ void TestPacer()
       present(i % IMAGES);
    pacer.Stop();
    Check(driver.fence_ends.empty(), "pacer: a lost device doesn't hang it");
-   Display::Swapchain::Vulkan::DestroyPresentSemaphores(VkSwapchainKHR(VK_NULL_HANDLE));
+   Display::Swapchain::Vulkan::DestroyPresentSemaphores(dispatch.device, VK_NULL_HANDLE);
    dispatch.functions.DestroySemaphore(VK_NULL_HANDLE, rendered, nullptr);
 }
 
@@ -419,7 +422,7 @@ struct
 // A device whose windows can be presented on several threads, each with its own vkQueuePresentKHR
 struct GameDevice
 {
-   Hooks::Vulkan::DeviceDispatch dispatch = CreateDispatch();
+   FakeDispatch dispatch;
 
    explicit GameDevice(uint64_t handle)
    {
@@ -525,11 +528,21 @@ void TestWindows()
          read = true;
          device.Begin(OTHER, OTHER_WINDOW); // As from its thread
       };
-      Effects::LowLatency::Vulkan::OnSwapchainDestroyed(ToHandle<VkSwapchainKHR>(MAIN));
+      Effects::LowLatency::Vulkan::OnSwapchainDestroyed(device.dispatch.device, ToHandle<VkSwapchainKHR>(MAIN));
       driver.on_counter_read = nullptr;
       Check(read && driver.next_handle == handles, "windows: no other one takes over what a destroyed swapchain still leaves");
       device.Play(OTHER, OTHER_WINDOW);
       Check(GetActivity() == Activity::Reflex && driver.slept_swapchain == OTHER, "windows: the next one does after it");
+   }
+   {
+      GameDevice first(46), second(47);
+      first.Play(MAIN, MAIN_WINDOW);
+      second.Play(MAIN, OTHER_WINDOW);
+      const uint32_t sleeps = driver.sleeps;
+      second.Begin(MAIN, OTHER_WINDOW);
+      Effects::LowLatency::Vulkan::OnSwapchainDestroyed(first.dispatch.device, ToHandle<VkSwapchainKHR>(MAIN));
+      second.Finish(MAIN);
+      Check(driver.sleeps == sleeps + 1, "windows: a destroyed swapchain leaves another device's with an equal handle alone");
    }
    Check(driver.semaphores.empty() && driver.fence_ends.empty(), "windows: nothing is left");
 }

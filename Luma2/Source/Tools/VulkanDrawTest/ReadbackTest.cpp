@@ -1,13 +1,14 @@
 // The contents of the app's buffers, as a game's mod reads them (Resources::CBufferReadback::Vulkan): what the GPU wrote in video memory, what is bound
 // with a dynamic offset, what the CPU has mapped, in and around passes, on queues of other families, and those that can't be read. Copies without a barrier of
 // the app's around them are the validation layer's to check.
-// Usage: ReadbackTest.exe nvidia|amd <the module's vulkan-1.dll> all|hold|off. all: every check. hold: then frames until stdin closes. off: the module
-// didn't ask for copies. Exit code: the failures.
+// Usage: ReadbackTest.exe nvidia|amd <the module's vulkan-1.dll> all|hold|off|now. all: every check. hold: then frames until stdin closes. off: the module
+// didn't ask for copies. now: it reads what a call reads as it's recorded (ReadNow), and everything that must end that. Exit code: the failures.
 
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <Windows.h>
@@ -18,7 +19,9 @@
 namespace {
 // clang-format off
 #define VK_READBACK_FUNCTIONS(X) \
-   X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdUpdateBuffer) X(vkGetDeviceBufferMemoryRequirements)
+   X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdUpdateBuffer) X(vkGetDeviceBufferMemoryRequirements) \
+   X(vkCmdCopyBuffer) X(vkCmdCopyBuffer2) X(vkCmdCopyImageToBuffer2) X(vkGetBufferDeviceAddress) \
+   X(vkResetCommandBuffer) X(vkResetCommandPool) X(vkUnmapMemory)
 // clang-format on
 VK_READBACK_FUNCTIONS(DECLARE)
 
@@ -95,15 +98,19 @@ void Expect(const std::string& what, bool found, uint32_t value, uint32_t wanted
 int main(int argc, char** argv)
 {
    if (argc < 4)
-      Fail("usage: nvidia|amd <the module's vulkan-1.dll> all|hold|off", argc);
+      Fail("usage: nvidia|amd <the module's vulkan-1.dll> all|hold|off|now", argc);
    const std::string mode = argv[3];
-   SetEnvironmentVariableA("LUMA_TEST_READBACK", mode == "off" ? "off" : "on");
+   SetEnvironmentVariableA("LUMA_TEST_READBACK", mode == "off" ? "off" : mode == "now" ? "now"
+                                                                                       : "on");
    const HMODULE luma = LoadLibraryA(argv[2]);
    if (!luma)
       Fail("the module's vulkan-1.dll", GetLastError());
    const auto read_mapped = Get<bool (*)(VkDevice, VkBuffer, VkDeviceSize, uint32_t*)>(luma, "LumaReadbackMapped");
    const auto read_buffer = Get<bool (*)(VkCommandBuffer, VkBuffer, VkDeviceSize, void*, size_t)>(luma, "LumaReadbackBuffer");
    const auto read_bound = Get<bool (*)(VkCommandBuffer, uint32_t, uint32_t, VkDeviceSize, void*, size_t)>(luma, "LumaReadbackBound");
+   const auto read_now = Get<bool (*)(VkCommandBuffer, uint32_t, uint32_t, VkDeviceSize, void*, size_t)>(luma, "LumaReadbackNow");
+   const auto read_pushed_now = Get<bool (*)(VkCommandBuffer, uint32_t, VkDeviceSize, void*, size_t)>(luma, "LumaReadbackPushedNow");
+   const auto get_uploads = Get<bool (*)(VkDevice, size_t*, size_t*, uint64_t*)>(luma, "LumaReadbackUploads");
    const auto record_copy = Get<int (*)(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize)>(luma, "LumaReadbackRecord");
    const auto try_copy = Get<bool (*)(int, void*, size_t)>(luma, "LumaReadbackTry");
    WatchStdin();
@@ -129,8 +136,10 @@ int main(int argc, char** argv)
    const bool has_usage2 = HasExtension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
    if (has_usage2)
       extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+   VkPhysicalDeviceVulkan12Features features12 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = has_usage2 ? &maintenance5 : nullptr, .bufferDeviceAddress = VK_TRUE};
    const VkPhysicalDeviceVulkan13Features features13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-      .pNext = has_usage2 ? &maintenance5 : nullptr,
+      .pNext = &features12,
       .dynamicRendering = VK_TRUE,
       .maintenance4 = VK_TRUE};
    WindowSwapchain swapchain = {.window = CreateAppWindow(L"Luma Vulkan readback test", 160, 90)};
@@ -208,8 +217,362 @@ int main(int argc, char** argv)
    const auto nothing = [](VkCommandBuffer) {};
    const auto get_output = [&](uint32_t index, uint32_t word) { return (index << 16) + (get_mapped(index) << 8) + word; };
 
+   if (mode == "now")
+   {
+      // Command buffers that are never submitted, but for the few that say so: what is wrong in them never reaches the GPU
+      constexpr VkBufferUsageFlags SOURCE = VK_BUFFER_USAGE_TRANSFER_SRC_BIT, ADDRESS = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+      static constexpr VkDeviceSize SIZE = 256;
+      constexpr uint32_t DRAWS = 2000;
+      const Buffer staging = CreateBuffer(DRAWS * SIZE, SOURCE);
+      const auto stage = [&](uint32_t slot, uint32_t value) {
+         uint32_t words[SIZE / 4];
+         for (uint32_t i = 0; i < SIZE / 4; i++)
+            words[i] = value + i;
+         memcpy(staging.data + slot * SIZE, words, sizeof(words));
+      };
+      const VkBuffer local = CreateLocalBuffer(DRAWS * SIZE, UNIFORM | STORAGE | WRITTEN);
+      const VkPushConstantRange pushes = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+      const VkPipelineLayout pushing_layout = CreatePipelineLayout({&set_layout, 1}, pushes);
+      constexpr uint32_t SETS = 16;
+      const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2 * SETS}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SETS}};
+      const VkDescriptorPool pool = CreateSetPool(SETS, sizes);
+      const auto make_set = [&](VkBuffer uniform, VkBuffer storage) {
+         const VkDescriptorSet made = AllocateSet(pool, set_layout);
+         const VkDescriptorBufferInfo buffers[] = {{uniform, 0, SIZE}, {storage, 0, SIZE}, {mapped.buffer, 0, 16}};
+         for (uint32_t i = 0; i < 3; i++)
+         {
+            writes[i].dstSet = made;
+            writes[i].pBufferInfo = &buffers[i];
+         }
+         vkUpdateDescriptorSets(device, 3, writes.data(), 0, nullptr);
+         return made;
+      };
+      const VkDescriptorSet local_set = make_set(local, output), writing_set = make_set(constants, local);
+      const auto bind = [&](VkCommandBuffer commands, VkDescriptorSet with, uint32_t slot = 0) {
+         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+         const uint32_t offsets[] = {uint32_t(slot * SIZE), 0};
+         vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &with, 2, offsets);
+      };
+      const auto copy = [&](VkCommandBuffer commands, VkBuffer target, uint32_t from, uint32_t to = 0, VkDeviceSize size = SIZE, VkDeviceSize offset = 0) {
+         const VkBufferCopy region = {from * SIZE, to * SIZE + offset, size};
+         Synchronize(commands);
+         vkCmdCopyBuffer(commands, staging.buffer, target, 1, &region);
+         Synchronize(commands);
+      };
+      const auto begin = [&](VkCommandPool from) {
+         const VkCommandBuffer made = AllocateCommands(from);
+         Begin(made);
+         return made;
+      };
+      // The word at `offset` of what is bound, 0 for none: no staged value is
+      const auto now = [&](VkCommandBuffer commands, VkDeviceSize offset = 0, uint32_t count = 1) {
+         uint32_t words[SIZE / 4] = {};
+         return read_now(commands, 0, 0, offset, words, count * 4) ? words[0] : 0;
+      };
+      const auto is = [&](const std::string& what, uint32_t found, uint32_t wanted) { Report(found == wanted, what, found == 0 ? "nothing" : Hex(found)); };
+      stage(0, 0x1000);
+      stage(1, 0x2000);
+
+      // Each of them on a command buffer of its own, after a copy that can be read
+      const auto after = [&](const std::string& what, uint32_t wanted, const std::function<void(VkCommandBuffer)>& commands) {
+         const VkCommandBuffer made = begin(graphics.pool);
+         copy(made, local, 0);
+         bind(made, local_set);
+         const uint32_t before = now(made);
+         commands(made);
+         is(what, before == 0x1000 ? now(made) : 0xBAD, wanted);
+         vkFreeCommandBuffers(device, graphics.pool, 1, &made);
+      };
+      after("what a copy uploads", 0x1000, [](VkCommandBuffer) {});
+      after("what the next one does", 0x2000, [&](VkCommandBuffer commands) { copy(commands, local, 1); });
+      after("by vkCmdCopyBuffer2", 0x2000, [&](VkCommandBuffer commands) {
+         const VkBufferCopy2 region = {.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2, .srcOffset = SIZE, .size = SIZE};
+         const VkCopyBufferInfo2 info = {.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2, .srcBuffer = staging.buffer, .dstBuffer = local, .regionCount = 1, .pRegions = &region};
+         vkCmdCopyBuffer2(commands, &info);
+      });
+      after("vkCmdUpdateBuffer ends it", 0, [&](VkCommandBuffer commands) {
+         const uint32_t word = 1;
+         vkCmdUpdateBuffer(commands, local, 0, 4, &word);
+      });
+      after("vkCmdFillBuffer ends it", 0, [&](VkCommandBuffer commands) { vkCmdFillBuffer(commands, local, 0, VK_WHOLE_SIZE, 1); });
+      const VkImage source = CreateBoundImage(GetImageInfo(4, 4, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_SRC_BIT));
+      const VkBufferImageCopy rows = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {4, 4, 1}};
+      after("vkCmdCopyImageToBuffer ends it", 0, [&](VkCommandBuffer commands) { vkCmdCopyImageToBuffer(commands, source, VK_IMAGE_LAYOUT_GENERAL, local, 1, &rows); });
+      after("vkCmdCopyImageToBuffer2 ends it", 0, [&](VkCommandBuffer commands) {
+         const VkBufferImageCopy2 region = {.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2, .imageSubresource = rows.imageSubresource, .imageExtent = rows.imageExtent};
+         const VkCopyImageToBufferInfo2 info = {
+            .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2, .srcImage = source, .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL, .dstBuffer = local, .regionCount = 1, .pRegions = &region};
+         vkCmdCopyImageToBuffer2(commands, &info);
+      });
+      after("a dispatch that can write to it ends it", 0, [&](VkCommandBuffer commands) {
+         bind(commands, writing_set);
+         vkCmdDispatch(commands, 1, 1, 1);
+         bind(commands, local_set);
+      });
+      after("one that can't doesn't", 0x1000, [&](VkCommandBuffer commands) { vkCmdDispatch(commands, 1, 1, 1); });
+      after("a copy over a part of it: nothing across its edge", 0, [&](VkCommandBuffer commands) {
+         copy(commands, local, 1, 0, 8, 64);
+         is("the part before it", now(commands, 60), 0x1000 + 15);
+         is("the part itself", now(commands, 64, 2), 0x2000);
+         is("the part after it", now(commands, 72, 46), 0x1000 + 18);
+         is("across its first edge", now(commands, 60, 2), 0);
+         is("across its last edge", now(commands, 68, 2), 0);
+         vkCmdFillBuffer(commands, local, 0, 4, 1);
+      });
+
+      // On a second command buffer, which was recorded at the same time
+      const auto across = [&](const std::string& what, uint32_t wanted, const std::function<void(VkCommandPool, VkCommandBuffer)>& end) {
+         const VkCommandPool own_pool = CreateCommandPool(graphics.family);
+         const VkCommandBuffer first = begin(own_pool), second = begin(graphics.pool);
+         copy(first, local, 0);
+         bind(second, local_set);
+         const uint32_t before = now(second);
+         end(own_pool, first);
+         is(what, before == 0x1000 ? now(second) : 0xBAD, wanted);
+         vkFreeCommandBuffers(device, graphics.pool, 1, &second);
+      };
+      across("a copy on another command buffer", 0x1000, [](VkCommandPool, VkCommandBuffer) {});
+      across("vkResetCommandBuffer ends it", 0, [](VkCommandPool, VkCommandBuffer commands) { Check(vkResetCommandBuffer(commands, 0), "vkResetCommandBuffer"); });
+      across("vkResetCommandPool ends it", 0, [](VkCommandPool from, VkCommandBuffer) { Check(vkResetCommandPool(device, from, 0), "vkResetCommandPool"); });
+      across("the next vkBeginCommandBuffer ends it", 0, [](VkCommandPool, VkCommandBuffer commands) {
+         End(commands);
+         Begin(commands);
+      });
+      across("vkFreeCommandBuffers ends it", 0, [](VkCommandPool from, VkCommandBuffer commands) { vkFreeCommandBuffers(device, from, 1, &commands); });
+      across("its submit ends it", 0, [&](VkCommandPool, VkCommandBuffer commands) {
+         End(commands);
+         const VkSubmitInfo info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands};
+         Check(vkQueueSubmit(graphics.handle, 1, &info, VK_NULL_HANDLE), "vkQueueSubmit");
+         Check(vkQueueWaitIdle(graphics.handle), "vkQueueWaitIdle");
+      });
+      {
+         const VkCommandPool own_pool = CreateCommandPool(graphics.family);
+         const VkCommandBuffer first = begin(own_pool), second = begin(graphics.pool);
+         std::thread([&] { copy(first, local, 0); }).join();
+         bind(second, local_set);
+         is("a copy recorded by another thread isn't certain", now(second), 0);
+         const VkCommandBuffer secondary = AllocateCommands(own_pool, VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+         const VkCommandBufferInheritanceInfo in_none = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+         Begin(secondary, &in_none, false);
+         copy(secondary, local, 0);
+         End(secondary);
+         vkCmdExecuteCommands(second, 1, &secondary);
+         bind(second, local_set);
+         is("nor is one on a secondary command buffer that is executed", now(second), 0);
+      }
+
+      // ---- The objects ----
+
+      struct Raw
+      {
+         VkBuffer buffer = VK_NULL_HANDLE;
+         VkDeviceMemory memory = VK_NULL_HANDLE;
+      };
+
+      std::vector<VkBuffer> made_buffers;
+      std::vector<VkDeviceMemory> made_memory;
+      const auto destroy_buffer = [&](VkBuffer buffer) {
+         std::erase(made_buffers, buffer);
+         vkDestroyBuffer(device, buffer, nullptr);
+      };
+      const auto free_memory = [&](VkDeviceMemory memory) {
+         std::erase(made_memory, memory);
+         vkFreeMemory(device, memory, nullptr);
+      };
+      const auto make_buffer = [&](VkBufferUsageFlags usage, VkDeviceMemory over = VK_NULL_HANDLE, VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+         const VkBufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = SIZE, .usage = usage};
+         Raw made = {.memory = over};
+         Check(vkCreateBuffer(device, &info, nullptr, &made.buffer), "vkCreateBuffer");
+         VkMemoryRequirements requirements = {};
+         vkGetBufferMemoryRequirements(device, made.buffer, &requirements);
+         constexpr VkMemoryAllocateFlagsInfo WITH_ADDRESS = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+         made_buffers.push_back(made.buffer);
+         if (over == VK_NULL_HANDLE)
+            made_memory.push_back(made.memory = Allocate(requirements, flags, usage & ADDRESS ? &WITH_ADDRESS : nullptr));
+         Check(vkBindBufferMemory(device, made.buffer, made.memory, 0), "vkBindBufferMemory");
+         return made;
+      };
+      const auto map = [&](const Raw& raw) {
+         void* data = nullptr;
+         Check(vkMapMemory(device, raw.memory, 0, VK_WHOLE_SIZE, 0, &data), "vkMapMemory");
+         return static_cast<uint32_t*>(data);
+      };
+      constexpr VkMemoryPropertyFlags SEEN = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+      const auto from_source = [&](const std::string& what, const std::function<void(const Raw&, uint32_t*)>& end) {
+         const Raw raw = make_buffer(SOURCE, VK_NULL_HANDLE, SEEN);
+         uint32_t* const data = map(raw);
+         data[0] = 0x3000;
+         const VkCommandBuffer commands = begin(graphics.pool);
+         const VkBufferCopy region = {0, 0, SIZE};
+         vkCmdCopyBuffer(commands, raw.buffer, local, 1, &region);
+         bind(commands, local_set);
+         const uint32_t before = now(commands);
+         end(raw, data);
+         is(what, before == 0x3000 ? now(commands) : 0xBAD, 0);
+         vkFreeCommandBuffers(device, graphics.pool, 1, &commands);
+      };
+      from_source("a destroyed source ends it", [&](const Raw& raw, uint32_t*) { destroy_buffer(raw.buffer); });
+      from_source("a source whose memory is freed ends it", [&](const Raw& raw, uint32_t*) { free_memory(raw.memory); });
+      from_source("one that is unmapped ends it", [](const Raw& raw, uint32_t*) { vkUnmapMemory(device, raw.memory); });
+      from_source("and stays so when it's mapped again", [&](const Raw& raw, uint32_t*) {
+         vkUnmapMemory(device, raw.memory);
+         map(raw)[0] = 0x4000;
+      });
+      {
+         const Raw first = make_buffer(UNIFORM | WRITTEN), alias = make_buffer(UNIFORM | WRITTEN, first.memory);
+         const VkDescriptorSet alias_set = make_set(alias.buffer, output);
+         const VkCommandBuffer commands = begin(graphics.pool);
+         copy(commands, first.buffer, 0);
+         bind(commands, alias_set);
+         is("a copy to another buffer over the same memory", now(commands), 0x1000);
+         destroy_buffer(first.buffer);
+         is("a destroyed target ends it", now(commands), 0);
+      }
+
+      // ---- Mapped itself: nothing is copied ----
+
+      const Raw direct = make_buffer(UNIFORM | WRITTEN | ADDRESS, VK_NULL_HANDLE, SEEN);
+      uint32_t* const direct_data = map(direct);
+      const VkDescriptorSet direct_set = make_set(direct.buffer, output);
+      const auto read_direct = [&] {
+         const VkCommandBuffer commands = begin(graphics.pool);
+         bind(commands, direct_set);
+         const uint32_t found = now(commands);
+         vkFreeCommandBuffers(device, graphics.pool, 1, &commands);
+         return found;
+      };
+      direct_data[0] = 0x5000;
+      is("a bound buffer the CPU has mapped", read_direct(), 0x5000);
+      direct_data[0] = 0x5001;
+      is("what the CPU wrote since", read_direct(), 0x5001);
+      const auto submit_fill = [&](VkCommandBuffer commands) {
+         const VkSubmitInfo info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands};
+         Check(vkQueueSubmit(graphics.handle, 1, &info, VK_NULL_HANDLE), "vkQueueSubmit");
+         Check(vkQueueWaitIdle(graphics.handle), "vkQueueWaitIdle");
+      };
+      const auto wait_frames = [&] {
+         for (int i = 0; i < 10; i++)
+            run_frame(nothing);
+      };
+      {
+         const VkCommandBuffer commands = begin(graphics.pool);
+         vkCmdFillBuffer(commands, direct.buffer, 0, VK_WHOLE_SIZE, 0x5002);
+         is("a command that writes to it ends that", read_direct(), 0);
+         End(commands);
+         submit_fill(commands);
+         is("also when it's submitted, it may not have run", read_direct(), 0);
+         wait_frames();
+         is("but not for good", read_direct(), 0x5002);
+      }
+      {
+         const VkCommandBuffer commands = AllocateCommands(graphics.pool);
+         const VkCommandBufferBeginInfo info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+         Check(vkBeginCommandBuffer(commands, &info), "vkBeginCommandBuffer");
+         vkCmdFillBuffer(commands, direct.buffer, 0, VK_WHOLE_SIZE, 0x5003);
+         End(commands);
+         submit_fill(commands);
+         wait_frames();
+         is("once a recording ran", read_direct(), 0x5003);
+         submit_fill(commands);
+         is("the same one submitted again ends it", read_direct(), 0);
+         wait_frames();
+         is("and not for good either", read_direct(), 0x5003);
+      }
+
+      // By an address in the push constants, as DXVK 3 has D3D9's constants on AMD
+      {
+         const Raw addressed = make_buffer(UNIFORM | WRITTEN | ADDRESS);
+         const VkBufferDeviceAddressInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = addressed.buffer};
+         const VkBufferDeviceAddressInfo direct_info = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = direct.buffer};
+         const VkDeviceAddress values[] = {vkGetBufferDeviceAddress(device, &info) + 16, vkGetBufferDeviceAddress(device, &direct_info)};
+         const VkCommandBuffer commands = begin(graphics.pool);
+         copy(commands, addressed.buffer, 0);
+         vkCmdPushConstants(commands, pushing_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(values), values);
+         uint32_t value = 0;
+         bool found = read_pushed_now(commands, 0, 8, &value, 4);
+         Expect("a buffer by its address", found, value, 0x1000 + 6);
+         found = read_pushed_now(commands, 8, 0, &value, 4);
+         Expect("a mapped one by its address", found, value, 0x5003);
+         Report(!read_pushed_now(commands, 0, SIZE - 16, &value, 4), "nothing past the end of it");
+         vkCmdFillBuffer(commands, addressed.buffer, 0, VK_WHOLE_SIZE, 1);
+         Report(!read_pushed_now(commands, 0, 8, &value, 4), "a fill ends it there too");
+      }
+
+      // ---- As a frame has them: each draw its own ----
+
+      size_t followed = 0, most = 0;
+      uint64_t overflows = 0;
+      {
+         LARGE_INTEGER frequency = {}, start = {}, middle = {}, end = {};
+         QueryPerformanceFrequency(&frequency);
+         uint32_t wrong = 0;
+         double copies_ms = 0., reads_ms = 0.;
+         constexpr uint32_t ROUNDS = 20;
+         for (uint32_t round = 0; round < ROUNDS; round++)
+         {
+            for (uint32_t i = 0; i < DRAWS; i++)
+               stage(i, (round * DRAWS + i + 1) << 8);
+            const VkCommandBuffer commands = begin(graphics.pool);
+            QueryPerformanceCounter(&start);
+            for (uint32_t i = 0; i < DRAWS; i++)
+               copy(commands, local, i, i);
+            QueryPerformanceCounter(&middle);
+            copies_ms += double(middle.QuadPart - start.QuadPart) * 1000. / double(frequency.QuadPart);
+            for (uint32_t i = 0; i < DRAWS; i++)
+            {
+               bind(commands, local_set, i);
+               uint32_t words[32] = {};
+               QueryPerformanceCounter(&start);
+               const bool found = read_now(commands, 0, 0, 0, words, 64) && read_now(commands, 0, 0, 64, words + 16, 64);
+               QueryPerformanceCounter(&end);
+               reads_ms += double(end.QuadPart - start.QuadPart) * 1000. / double(frequency.QuadPart);
+               wrong += !found || words[0] != (round * DRAWS + i + 1) << 8 || words[31] != words[0] + 31;
+            }
+            vkFreeCommandBuffers(device, graphics.pool, 1, &commands);
+         }
+         Report(wrong == 0, "2000 draws' own constants", std::to_string(wrong) + " wrong");
+         const bool counted = get_uploads(device, &followed, &most, &overflows);
+         Report(counted && most <= 3 * DRAWS && overflows == 0, "its writes are few", std::to_string(followed) + " now, " + std::to_string(most) + " at most");
+         printf("  time of %u copies: %.3f ms, of their reads (two matrices each): %.3f ms\n", DRAWS, copies_ms / ROUNDS, reads_ms / ROUNDS);
+      }
+      {
+         const VkCommandBuffer commands = begin(graphics.pool);
+         bind(commands, local_set);
+         // Each to a place of its own, without the barriers of `copy`
+         const auto copy_words = [&](VkBuffer target, uint32_t copies) {
+            for (uint32_t i = 0; i < copies; i++)
+            {
+               const VkBufferCopy region = {0, i * 8, 4};
+               vkCmdCopyBuffer(commands, staging.buffer, target, 1, &region);
+            }
+         };
+         copy_words(local, DRAWS * SIZE / 8);
+         is("before the limit", now(commands), ((20 - 1) * DRAWS + 1) << 8);
+         constexpr uint32_t LARGE = 60'000;
+         const Buffer large = CreateBuffer(LARGE * 8, WRITTEN);
+         copy_words(large.buffer, LARGE);
+         is("past the limit nothing is certain", now(commands), 0);
+         is("nor what is mapped", read_direct(), 0);
+         get_uploads(device, &followed, &most, &overflows);
+         Report(overflows == 1 && most <= 65'536, "the limit holds", std::to_string(most) + " at most, " + std::to_string(overflows) + " times");
+         wait_frames();
+         copy(commands, local, 0);
+         Report(now(commands) != 0 && read_direct() == 0x5003, "some frames later they are read again");
+      }
+      Check(vkDeviceWaitIdle(device), "vkDeviceWaitIdle");
+      while (!made_buffers.empty())
+         destroy_buffer(made_buffers.back());
+      while (!made_memory.empty())
+         free_memory(made_memory.back());
+      DestroyDevice(swapchain.handle);
+      EndApp();
+   }
+
    if (mode == "off")
    {
+      size_t followed = 0;
+      uint64_t overflows = 0;
+      Report(!get_uploads(device, &followed, &followed, &overflows), "nothing follows the copies without the module's option");
       uint32_t value = 0;
       bool found = false, mapped_found = false;
       for (int i = 0; i < 6; i++)

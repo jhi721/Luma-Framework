@@ -565,6 +565,28 @@ ID3D12Resource* FindUnmirroredViewResource(uint64_t handle)
    return nullptr;
 }
 
+uint32_t FindTargetLevel(uint64_t handle)
+{
+   std::scoped_lock lock(unmirrored_views_mutex);
+   const auto it = unmirrored_by_handle.find(handle);
+   if (it == unmirrored_by_handle.end() || !it->second.has_desc)
+      return 0;
+   const TrackedUnmirroredView& view = it->second;
+   if (view.kind == ViewKind::RenderTarget)
+   {
+      return view.desc.rtv.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D    ? view.desc.rtv.Texture2D.MipSlice
+         : view.desc.rtv.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY ? view.desc.rtv.Texture2DArray.MipSlice
+                                                                             : 0;
+   }
+   if (view.kind == ViewKind::DepthStencil)
+   {
+      return view.desc.dsv.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D    ? view.desc.dsv.Texture2D.MipSlice
+         : view.desc.dsv.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY ? view.desc.dsv.Texture2DArray.MipSlice
+                                                                             : 0;
+   }
+   return 0;
+}
+
 std::optional<InPlaceTarget> FindInPlaceTarget(SIZE_T handle)
 {
    if (in_place_target_count.load(std::memory_order_relaxed) == 0)
