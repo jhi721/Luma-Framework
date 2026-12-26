@@ -1,16 +1,14 @@
-"""Whether each step of a Vulkan detour is still on its side of the driver's call, and the caller is asked for in the detour itself
+"""Whether each step of a Vulkan detour is still on its side of the driver's call, and the caller is asked for in the detour itself (see Run.cmd)
 
-Usage: Sides.py [--core=<another checkout's Luma2/Source/Core>] [--record] [--unknown]
---record: writes Sides.json from the sources of --core, as Check.py's does with Baseline.json. Not while the logic moves.
+--record: writes Sides.json, as Check.py's does with Baseline.json.
 --unknown: names the detours that can't be compared.
 
 What Check.py leaves out: it compares the steps without the driver among them. A handle is another object's as soon as the driver has freed it, on any thread, so what
-forgets it has to come before. It's by the text: a call that is made again counts by its first time. A few seconds, no GPU.
+forgets it has to come before. It's by the text: a call that is made again counts by its first time.
 """
 import json
 import os
 import re
-import sys
 
 import Check
 
@@ -53,11 +51,12 @@ def place_driver(tokens):
     return placed
 
 
-class Code(Check.Code):
-    def __init__(self, core, define):
-        super().__init__(core, define)
-        for bodies in self.functions.values():
-            bodies[:] = [(file, place_driver(body)) for file, body in bodies]
+class PlacedCode(Check.Code):
+    """Of a read one, which stays as it is"""
+
+    def __init__(self, code):
+        self.__dict__.update(code.__dict__)
+        self.functions = {name: [(file, place_driver(body)) for file, body in bodies] for name, bodies in code.functions.items()}
 
     def split(self, name):
         """What comes before the driver's call, and from there on. None when the text doesn't tell: a function of several detours can make it."""
@@ -89,17 +88,24 @@ def check_callers(code):
     return errors + [f"{name} asks for the caller, but an export doesn't tell it" for name in sorted(asking - known)] + [f"{name} doesn't ask for its caller" for name in sorted(known - asking)]
 
 
-def main():
-    core = next((argument.split("=", 1)[1] for argument in sys.argv if argument.startswith("--core=")), Check.CORE)
-    codes = {build: Code(core, define) for build, define in Check.BUILDS.items()}
+def split_all(codes):
+    """The detours of the baseline, and of each build their sides"""
     detours = json.loads(Check.read(Check.BASELINE))["detours"]
-    now = {build: {name: code.split(name) for name in detours} for build, code in codes.items()}
-    if "--record" in sys.argv:
-        with open(RECORD, "w", encoding="utf-8", newline="\r\n") as file:
-            builds = [f'"{build}": {{\n' + ",\n".join(f'  "{name}": {json.dumps(sides)}' for name, sides in found.items()) + "\n}" for build, found in now.items()]
-            file.write("{\n" + ",\n".join(builds) + "\n}\n")
-        print(f"Recorded {len(detours)} detours")
-        return
+    placed = {build: PlacedCode(code) for build, code in codes.items()}
+    return detours, {build: {name: code.split(name) for name in detours} for build, code in placed.items()}
+
+
+def record(core, codes):
+    detours, now = split_all(codes)
+    with open(RECORD, "w", encoding="utf-8", newline="\r\n") as file:
+        builds = [f'"{build}": {{\n' + ",\n".join(f'  "{name}": {json.dumps(sides)}' for name, sides in found.items()) + "\n}" for build, found in now.items()]
+        file.write("{\n" + ",\n".join(builds) + "\n}\n")
+    print(f"Recorded {len(detours)} detours")
+
+
+def check(core, codes, options):
+    """The count of errors"""
+    detours, now = split_all(codes)
     before = json.loads(Check.read(RECORD))
     errors, unknown = [], set()
     for build, code in codes.items():
@@ -119,10 +125,6 @@ def main():
     for error in errors:
         print(f"ERROR: {error}")
     print(f"{len(errors) or 'No'} errors, {len(detours) - len(unknown)} detours compared, {len(unknown)} where the text doesn't tell")
-    if "--unknown" in sys.argv:
+    if "--unknown" in options:
         print(", ".join(sorted(unknown)))
-    sys.exit(min(len(errors), 100))
-
-
-if __name__ == "__main__":
-    main()
+    return len(errors)

@@ -15,6 +15,10 @@
 #include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
 #include "Resources/Vulkan/VulkanScaling.hpp"
 #include "Resources/Vulkan/VulkanUpgrades.hpp"
+#if DEVELOPMENT
+#include "Trace/Vulkan/VulkanDebugDraw.hpp"
+#include "Trace/Vulkan/VulkanStats.hpp"
+#endif
 
 using namespace Luma;
 using Hooks::Vulkan::DeviceDispatch;
@@ -247,6 +251,14 @@ void Live::Call::BeginRendering(const VkRenderingInfo*& info)
 } // namespace Vulkan
 } // namespace Upgrade
 } // namespace Resources
+
+#if DEVELOPMENT
+void Trace::Stats::Vulkan::Add(Counter, uint64_t) {}
+
+bool Trace::DebugDraw::IsActive() { return true; }
+
+void Trace::DebugDraw::Vulkan::CapturePassEnd(const DeviceDispatch&, VkCommandBuffer) { Tell("capture"); }
+#endif
 } // namespace Luma
 
 int main()
@@ -256,7 +268,11 @@ int main()
    {
       // Never owned: nothing looks into it
       device.objects = followed ? std::shared_ptr<Tracking::Vulkan::Objects>(std::shared_ptr<void>(), reinterpret_cast<Tracking::Vulkan::Objects*>(tracked)) : nullptr;
+#if DEVELOPMENT
+      const std::string_view end = followed ? "driver finish resolve capture motion track readbacks upgrades" : "driver resolve upgrades";
+#else
       const std::string_view end = followed ? "driver finish resolve motion track readbacks upgrades" : "driver resolve upgrades";
+#endif
       SetEvents(false);
       if (followed)
          CheckCalls("followed", "live upgrades rebind track motion driver(20 wide, clear 3, framebuffer 2, pass 111)",

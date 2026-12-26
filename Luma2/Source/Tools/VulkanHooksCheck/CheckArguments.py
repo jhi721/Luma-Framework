@@ -1,14 +1,11 @@
 """Whether the arguments of the Vulkan hooks keep their order on the way to the driver, which Check.py doesn't see and the compiler only does between types (see Run.cmd)
 
-Usage: CheckArguments.py [--core=<another checkout's Luma2/Source/Core>]
-
 Each detour gives its parameters to the handler of its own function. What a detour or a handler gives the driver, an event or the kept state in the place of
 a parameter is that one or something else it made, but not another parameter.
 """
 import re
-import sys
 
-from Check import BUILDS, CORE, Code, find_end
+from Check import find_end
 
 BODIES = ("PassToHandler", "HandleBefore", "HandleAfter")
 WRAPPERS = {"RunEvent": 0, "RunCall": 0, "KeepState": 1}  # Of the function's arguments: without the command buffer for the last
@@ -56,8 +53,9 @@ def check_order(where, function, names, body, errors):
                 errors.append(f"{where} gives {callee} {argument[0]} as {name}")
 
 
-def check(code):
-    errors, moved = [], 0
+def check_build(code):
+    """The errors, how many detours there are, and how many of them have a handler"""
+    errors, handled = [], 0
     detours = {name[len("Detour"):]: name for name in code.functions if name.startswith("Detour") and name != "Detour"}
     for function, detour in detours.items():
         for file, tokens in code.functions[detour]:
@@ -68,7 +66,7 @@ def check(code):
             start = next((i for i, token in enumerate(body) if token in BODIES), None)
             if start is None:
                 continue
-            moved += 1
+            handled += 1
             end = find_end(body, start + 1)
             used, handler = (part[-1] for part in split(body[start + 2:end - 1]))
             given = [" ".join(argument) for argument in split(body[end + 1:find_end(body, end) - 1])]
@@ -85,20 +83,16 @@ def check(code):
                     errors.append(f"{handler} takes {', '.join(map(str, taken[1:]))}, not {', '.join(map(str, names))}")
                     continue
                 check_order(handler, function, taken[1:], body, errors)
-    return errors, len(detours), moved
+    return errors, len(detours), handled
 
 
-def main():
-    core = next((argument.split("=", 1)[1] for argument in sys.argv if argument.startswith("--core=")), CORE)
+def check(core, codes, options):
+    """The count of errors"""
     failed = 0
-    for build, define in BUILDS.items():
-        errors, detours, moved = check(Code(core, define))
+    for build, code in codes.items():
+        errors, detours, handled = check_build(code)
         for error in errors:
             print(f"ERROR: {build}, {error}")
         failed += len(errors)
-        print(f"{build}: {detours} detours, {moved} of them with a handler, {len(errors)} errors")
-    sys.exit(min(failed, 100))
-
-
-if __name__ == "__main__":
-    main()
+        print(f"{build}: {detours} detours, {handled} of them with a handler, {len(errors)} errors")
+    return failed

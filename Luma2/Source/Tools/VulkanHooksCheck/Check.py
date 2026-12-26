@@ -1,29 +1,22 @@
-"""Whether the Vulkan hooks still do what they did before their logic moved to Handlers\\Vulkan (see Run.cmd)
+"""Whether the Vulkan hooks and their handlers do what Baseline.json has, and no hook file knows a feature (see Run.cmd)
 
-Usage: Check.py [groups that are done, or all] [--order] [--core=<another checkout's Luma2/Source/Core>] [--record]
---order: also tells where the calls come in another order than before. It's by the text, so an early return or a lambda can move one without a change: read them.
---record: writes Baseline.json from the sources of --core, for a change of what the hooks do. Not while the logic moves.
+--order: also tells where the calls come in another order than in the baseline. It's by the text, so an early return or a lambda can move one without a change: read them.
+--record: writes Baseline.json, for a change of what the hooks do.
 
-It reads the code as the compiler's preprocessor leaves it, so what a macro made and what a template or a function makes now compare. From each detour it follows
-the functions of Hooks\\Vulkan and Handlers\\Vulkan by their names.
+It reads the code as the compiler's preprocessor leaves it, so what a macro and what a template or a function makes compare. From each detour it follows the functions
+of Hooks\\Vulkan and Handlers\\Vulkan by their names.
 """
 import glob
 import json
 import os
 import re
-import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-TOOLS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(TOOLS, "VulkanCaptureTest"))
-from Builds import CORE, run_tool
+from Builds import run_tool
 
 BASELINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Baseline.json")
 BUILDS = {"Development": "/DDEVELOPMENT=1", "Publishing": "/DPUBLISHING=1"}
-# Whose files are whose while the logic moves. A new file of a group's goes here by its name's start.
-GROUPS = {"A": ("VulkanBind", "VulkanDraw"), "B": ("VulkanPass", "VulkanCopy"), "C": ("VulkanState",), "D": ("VulkanShader", "VulkanImage"),
-          "E": ("VulkanMemory", "VulkanDescriptor", "VulkanCommandBuffer"), "F": ("VulkanHooks", "VulkanFeatureHooks", "VulkanSplitHooks", "VulkanRequirements")}
 # Core's folders with features, which are the roots of their namespaces too
 FEATURES = {"Compatibility", "DeviceData", "Display", "Draw", "Effects", "Engine", "Game", "Mcp", "Notifications", "Profile", "Resources", "Settings", "Shaders", "Trace", "Tracking", "UI", "Validation"}
 SIGNATURE_HEADERS = {"Display/Vulkan/VulkanSwapchain.hpp"}  # Of types that a handler takes
@@ -273,10 +266,14 @@ def read_table(core, name):
     return ["/".join(re.split(r",\s*", entry)) for entry in re.findall(r"X\(([^)]*)\)", table)]
 
 
-def describe(core):
-    """What the baseline has"""
+def read_codes(core):
+    """Of both builds, by their names"""
     with ThreadPoolExecutor() as pool:
-        codes = dict(zip(BUILDS, pool.map(lambda define: Code(core, define), BUILDS.values())))
+        return dict(zip(BUILDS, pool.map(lambda define: Code(core, define), BUILDS.values())))
+
+
+def describe(core, codes):
+    """What the baseline has"""
     hooks = read(os.path.join(core, "Hooks", "Vulkan", "VulkanHooks.cpp"))
     code = codes["Development"]
     detours = sorted({name for name in code.functions if name.startswith("Detour") and name != "Detour"})
@@ -285,11 +282,7 @@ def describe(core):
                  "detours": detours}
     for build, code in codes.items():
         described[build] = {name: code.follow(name) for name in (*detours, *ENTRIES)}
-    return described, codes
-
-
-def get_group(file):
-    return next((group for group, starts in GROUPS.items() if any(file.startswith(start) for start in starts)), None)
+    return described
 
 
 def find_known_features(core, codes):
@@ -328,21 +321,19 @@ def find_known_features(core, codes):
     return known
 
 
-def main():
-    arguments = [argument for argument in sys.argv[1:] if not argument.startswith("--")]
-    done = set(GROUPS) if "all" in arguments else {argument.upper() for argument in arguments}
-    if done - set(GROUPS):
-        sys.exit(f"No such group: {', '.join(sorted(done - set(GROUPS)))}")
-    core = next((argument.split("=", 1)[1] for argument in sys.argv if argument.startswith("--core=")), CORE)
-    now, codes = describe(core)
-    if "--record" in sys.argv:
-        now["Publishing"] = {name: what for name, what in now["Publishing"].items() if what != now["Development"][name]}
-        with open(BASELINE, "w", encoding="utf-8", newline="\r\n") as file:
-            lines = [f'"{key}": {json.dumps(value)}' if isinstance(value, list) else f'"{key}": {{\n' + ",\n".join(f'  "{name}": {json.dumps(what)}' for name, what in value.items()) + "\n}"
-                     for key, value in now.items()]
-            file.write("{\n" + ",\n".join(lines) + "\n}\n")
-        print(f"Recorded {len(now['detours'])} detours")
-        return
+def record(core, codes):
+    now = describe(core, codes)
+    now["Publishing"] = {name: what for name, what in now["Publishing"].items() if what != now["Development"][name]}
+    with open(BASELINE, "w", encoding="utf-8", newline="\r\n") as file:
+        lines = [f'"{key}": {json.dumps(value)}' if isinstance(value, list) else f'"{key}": {{\n' + ",\n".join(f'  "{name}": {json.dumps(what)}' for name, what in value.items()) + "\n}"
+                 for key, value in now.items()]
+        file.write("{\n" + ",\n".join(lines) + "\n}\n")
+    print(f"Recorded {len(now['detours'])} detours")
+
+
+def check(core, codes, options):
+    """The count of errors"""
+    now = describe(core, codes)
     before = json.loads(read(BASELINE))
     before["Publishing"] = before["Development"] | before["Publishing"]
     errors = []
@@ -366,23 +357,13 @@ def main():
             old, new = ([what for what in calls if not what.startswith("driver")] for calls in (old, new))
             if old != new and not lost and not added:
                 others += 1
-                if "--order" in sys.argv:
+                if "--order" in options:
                     print(f"{build}, {name} in another order:\n  before: {', '.join(old)}\n  now:    {', '.join(new)}")
     if others:
-        print(f"{others} in another order, by the text{'' if '--order' in sys.argv else ' (--order shows them)'}")
-    known = find_known_features(core, codes)
-    for file, (counts, includes) in known.items():
-        group = get_group(file)
-        text = f"{file}{f' ({group})' if group else ''} knows the features: " + ", ".join(f"{name} {count}" for name, count in sorted(counts.items())) + f"; {len(includes)} of their headers"
-        if group in done or done == set(GROUPS):
-            errors.append(text)
-        else:
-            print(text)
+        print(f"{others} in another order, by the text{'' if '--order' in options else ' (--order shows them)'}")
+    for file, (counts, includes) in find_known_features(core, codes).items():
+        errors.append(f"{file} knows the features: " + ", ".join(f"{name} {count}" for name, count in sorted(counts.items())) + f"; {len(includes)} of their headers")
     for error in errors:
         print(f"ERROR: {error}")
-    print(f"{len(errors)} errors" if errors else f"All {len(now['detours'])} detours do what they did" + (f", {len(known)} hook files know the features" if known else ", no hook file knows a feature"))
-    sys.exit(min(len(errors), 100))
-
-
-if __name__ == "__main__":
-    main()
+    print(f"{len(errors)} errors" if errors else f"All {len(now['detours'])} detours do what they should, no hook file knows a feature")
+    return len(errors)
