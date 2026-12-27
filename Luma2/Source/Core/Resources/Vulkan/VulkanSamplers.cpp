@@ -268,10 +268,10 @@ Mirror ChooseImmutable(const DeviceDispatch& dispatch, const Vk::Sampler& sample
    return *sampler.immutable;
 }
 
-Patch::Patch(const DeviceDispatch* dispatch, bool active)
+Patch::Patch(const DeviceDispatch& dispatch)
 {
-   if (active && dispatch->samplers)
-      selection = Vulkan::GetSelection(*dispatch);
+   if (dispatch.objects && dispatch.samplers)
+      selection = Vulkan::GetSelection(dispatch);
 }
 
 std::span<const VkWriteDescriptorSet> Patch::GetWrites(std::span<const VkWriteDescriptorSet> game)

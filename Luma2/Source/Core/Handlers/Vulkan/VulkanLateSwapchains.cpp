@@ -1,4 +1,4 @@
-#include "Hooks/Vulkan/VulkanLateSwapchains.hpp"
+#include "Handlers/Vulkan/VulkanLateSwapchains.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -6,10 +6,8 @@
 #include <mutex>
 #include <vector>
 
-#include "Handlers/Vulkan/VulkanHandlers.hpp"
-
 namespace Luma {
-namespace Hooks {
+namespace Handlers {
 namespace Vulkan {
 namespace LateSwapchains {
 namespace {
@@ -39,7 +37,7 @@ std::optional<Entry> TakeFinished(VkDevice device, VkSurfaceKHR surface, uint64_
    }
    for (const Entry& entry : found)
    {
-      if (!Handlers::Vulkan::WaitForSwapchain(entry.device, entry.swapchain, timeout_ns))
+      if (!WaitForSwapchain(entry.device, entry.swapchain, timeout_ns))
          continue;
       std::scoped_lock lock(mutex);
       const bool is_ours = std::erase_if(entries, [&](const Entry& other) { return other.device == entry.device && other.swapchain == entry.swapchain; }) != 0;
@@ -69,5 +67,5 @@ VkSwapchainKHR Replace(VkSurfaceKHR surface)
 }
 } // namespace LateSwapchains
 } // namespace Vulkan
-} // namespace Hooks
+} // namespace Handlers
 } // namespace Luma

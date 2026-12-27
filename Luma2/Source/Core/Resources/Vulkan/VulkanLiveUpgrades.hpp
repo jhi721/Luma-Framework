@@ -114,7 +114,7 @@ class Call
 {
 public:
    // `command_buffer` null: one that isn't of a command buffer
-   Call(const DeviceDispatch* dispatch, bool active, VkCommandBuffer command_buffer);
+   Call(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer);
 
    void Barriers(uint32_t count, const VkImageMemoryBarrier*& barriers);
    // `waits`: the ones that do what they say, not vkCmdSetEvent2's
@@ -185,7 +185,7 @@ private:
    void KeepGroup(std::span<const VkImageView> views);
    VkDescriptorSet GetSet(VkDescriptorSet set);
 
-   const DeviceDispatch* dispatch = nullptr;
+   const DeviceDispatch& dispatch;
    DeviceState* state = nullptr; // Null: every call stays as it is
    VkCommandBuffer command_buffer = VK_NULL_HANDLE;
    Recording* recording = nullptr;

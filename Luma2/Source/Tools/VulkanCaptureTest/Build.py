@@ -20,6 +20,7 @@ APPS = ["VulkanCaptureTest", "VulkanToolsTest", "UpgradeTest", "LateTest"]
 commands = [([DXC, "-nologo", "-spirv", *DEFINES.get(name, []), "-fspv-target-env=vulkan1.0", "-T", name[-2:].lower() + "_6_0", "-E", name], file, name) for file, names in SHADERS.items() for name in names.split()]
 commands.append(([DXC, "-nologo", "-spirv", "-Wno-misplaced-attributes", "-fspv-target-env=vulkan1.2", "-T", "lib_6_3"], "Tools", "RayGen"))
 programs = [Program(app + ".exe", (os.path.join(SOURCE, app + ".cpp"),), OPTIONS, ("user32.lib", "d3dcompiler.lib")) for app in APPS]
+programs.append(Program("HangDump.exe", (os.path.join(SOURCE, "HangDump.cpp"),), ("/O2",), ("dbghelp.lib",)))
 programs.append(Program(os.path.join("layer", "RefuseLayer.dll"), (os.path.join(SOURCE, "RefuseLayer.cpp"),), (*OPTIONS, "/LD")))
 os.makedirs(os.path.join(OUT, "layer"), exist_ok=True)
 with ThreadPoolExecutor(8) as pool:

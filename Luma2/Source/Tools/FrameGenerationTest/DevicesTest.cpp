@@ -14,9 +14,8 @@
 #include "Display/Vulkan/VulkanQueueTransfer.hpp"
 #include "Effects/FrameGeneration/Vulkan/VulkanFrameGeneration.hpp"
 #include "Effects/LowLatency/LowLatencyModule.hpp"
-#include "Handlers/Vulkan/VulkanHandlers.hpp"
+#include "Handlers/Vulkan/VulkanLateSwapchains.hpp"
 #include "Hooks/HookScope.hpp"
-#include "Hooks/Vulkan/VulkanLateSwapchains.hpp"
 #include "Hooks/Vulkan/VulkanQueues.hpp"
 #include "Log/Log.hpp"
 #include "Resources/Vulkan/VulkanUpgrades.hpp"
@@ -220,7 +219,7 @@ void TestTransfers()
 
 void TestLate()
 {
-   namespace Late = Hooks::Vulkan::LateSwapchains;
+   namespace Late = Handlers::Vulkan::LateSwapchains;
    Game game;
    for (const DeviceDispatch* dispatch : {&game.first, &game.second})
       Late::Add({.device = dispatch->device, .swapchain = SWAPCHAIN, .surface = SURFACE});

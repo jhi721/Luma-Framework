@@ -194,16 +194,18 @@ public:
       return attempt.drew;
    }
 
-   // The first one the user would rather have that can be asked for the draw, if a helper process has to prepare it before: `is_in_helper`, bool(Type)
+   // The first one the user would rather have that can be asked for the draw, if a helper process has to prepare it before: `is_in_helper`, bool(Type).
+   // While none runs, a provider that refused other draws is asked for this one again. Otherwise the one the helper has ready would keep it until that provider's delay ends.
    template <typename IsInHelper>
    Type FindToPrepare(const Record& record, const Request& request, Time now, IsInHelper&& is_in_helper)
    {
       if (!draw.CanAsk(request, now, false))
          return Type::None;
       const Type next = GetWantedType(selection.provider, record.capabilities);
+      const bool another_runs = record.active_provider != Type::None;
       for (const Type type : GetProviderOrder(selection.provider, record.capabilities))
       {
-         if (type != Type::None && (type == next || is_in_helper(type)) && providers[size_t(type)].CanAsk(request, now, type != next))
+         if (type != Type::None && (type == next || !another_runs || is_in_helper(type)) && providers[size_t(type)].CanAsk(request, now, another_runs && type != next))
             return is_in_helper(type) ? type : Type::None;
       }
       return Type::None;

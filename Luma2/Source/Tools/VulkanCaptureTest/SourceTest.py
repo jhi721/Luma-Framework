@@ -4,10 +4,12 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-from Builds import build_programs, get_out
+from Builds import CORE, LUMA2, SHADERS, build_programs, get_out
 
 X64 = {"x64": ("x64", ())}
 PLATFORMS = X64 | {"x86": ("x86", ())}
+# Of a test with sources of Core that use Vulkan
+CORE_OPTIONS = ("/O2", "/Zc:preprocessor", "/FIPch.hpp", "/I", CORE, "/I", SHADERS, "/external:W0", "/external:I", os.path.join(LUMA2, "External", "Vulkan"))
 
 
 def run_tests(name, programs, runs, variants=PLATFORMS, at_once=True):

@@ -26,7 +26,7 @@
 
     <LumaDebugConfiguration>false</LumaDebugConfiguration>
     <LumaDebugConfiguration Condition="'$(Configuration)'=='Development-Debug' or '$(Configuration)'=='Debug'">true</LumaDebugConfiguration>
-    <!-- Link time code generation: off in Development-Release, where it made each build after a change take 33 s instead of 5. A full build is faster with it (64 s, not 90). "/p:LumaLtcg=true" turns it on. -->
+    <!-- Link time code generation: off in Development-Release, where a change of one file would have the linker generate the code of all of them again. "/p:LumaLtcg=true" turns it on. -->
     <LumaLtcg Condition="'$(LumaLtcg)'=='' and ('$(LumaDebugConfiguration)'=='true' or '$(Configuration)'=='Development-Release')">false</LumaLtcg>
     <LumaLtcg Condition="'$(LumaLtcg)'==''">true</LumaLtcg>
   </PropertyGroup>

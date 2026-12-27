@@ -25,6 +25,16 @@ struct RequirementOptions
    bool frame_generation = false;
 };
 
+// What the features need of the game's instance or device besides that, read when it's created. The instance only gets the first two.
+struct FeatureNeeds
+{
+   bool scales_swapchains = false; // Development.Swapchain.Scale
+   bool reports_lost_device = false; // What its report reads
+   bool keeps_buffer_addresses = false; // For that report, where the driver doesn't tell them
+   bool draws = false; // Passes among the game's, or samplers in place of its own
+   bool upgrades_images = false;
+};
+
 // What frame generation's provider needs of the device, all of it
 struct DeviceAdditions
 {
@@ -64,7 +74,7 @@ void SetRequirementOptions(const RequirementOptions& options);
 class InstanceRequirements
 {
 public:
-   InstanceRequirements(const VkInstanceCreateInfo& game_info, PFN_vkGetInstanceProcAddr next_gipa);
+   InstanceRequirements(const VkInstanceCreateInfo& game_info, const FeatureNeeds& needs, PFN_vkGetInstanceProcAddr next_gipa);
    InstanceRequirements(const InstanceRequirements&) = delete;
    InstanceRequirements& operator=(const InstanceRequirements&) = delete;
 
@@ -84,7 +94,7 @@ private:
 class DeviceRequirements
 {
 public:
-   DeviceRequirements(const VkDeviceCreateInfo& game_info, VkPhysicalDevice physical_device, const InstanceDispatch* instance_dispatch,
+   DeviceRequirements(const VkDeviceCreateInfo& game_info, const FeatureNeeds& needs, VkPhysicalDevice physical_device, const InstanceDispatch* instance_dispatch,
       const DeviceAdditions* additions = nullptr);
    DeviceRequirements(const DeviceRequirements&) = delete;
    DeviceRequirements& operator=(const DeviceRequirements&) = delete;
