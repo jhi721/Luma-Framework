@@ -2014,7 +2014,7 @@ void Luma::Game::Init()
       .description = DESCRIPTION,
       .credits = CREDITS,
       .links = LINKS,
-      .state = DevelopmentState::WorkInProgress,
+      .state = DevelopmentState::Playable,
    });
 
    InstallEngine();
