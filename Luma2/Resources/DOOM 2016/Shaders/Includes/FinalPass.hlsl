@@ -29,7 +29,7 @@ cbuffer freqHigh_ubo : register(b0)
 
 cbuffer freqLow_ubo : register(b1)
 {
-   float4 ResolutionScale : packoffset(c0); // w: 0 bicubic, 1 bilinear
+   float4 ResolutionScale : packoffset(c0); // w: the game's Sharpening, unused
    float4 RenderMode : packoffset(c1); // x: 0 normal, 2 with black bars, from 3 "classic", at 320x240
    float4 RandomInt : packoffset(c2);
 }
@@ -41,25 +41,6 @@ GAME_TEXTURE(GuiMap, 3) // Zero where there is no UI, and without a source in Lu
 float3 SampleCanvas(float2 uv)
 {
    return SAMPLE(ViewColorMap, ClampToScaled(uv, ResolutionScale.xy, 1.0 / PositionToViewTexture.xy)).rgb;
-}
-
-// A cubic B-spline in 4 bilinear taps: its weights are positive, so it doesn't overshoot
-float3 SampleCanvasBicubic(float2 uv)
-{
-   const float2 size = PositionToViewTexture.xy;
-   uv = uv * size + 0.5;
-   const float2 base = floor(uv);
-   const float2 a = frac(uv);
-   const float2 w0 = (1.0 / 6.0) * (a * (a * (-a + 3.0) - 3.0) + 1.0);
-   const float2 w1 = (1.0 / 6.0) * (a * a * (3.0 * a - 6.0) + 4.0);
-   const float2 w2 = (1.0 / 6.0) * (a * (a * (-3.0 * a + 3.0) + 3.0) + 1.0);
-   const float2 w3 = (1.0 / 6.0) * (a * a * a);
-   const float2 g0 = w0 + w1;
-   const float2 g1 = w2 + w3;
-   const float2 uv0 = (base - 1.0 + w1 / g0 - 0.5) / size;
-   const float2 uv1 = (base + 1.0 + w3 / g1 - 0.5) / size;
-   return (SampleCanvas(uv0) * g0.x + SampleCanvas(float2(uv1.x, uv0.y)) * g1.x) * g0.y +
-      (SampleCanvas(float2(uv0.x, uv1.y)) * g0.x + SampleCanvas(uv1) * g1.x) * g1.y;
 }
 
 // The color blind modes: a daltonization in an opponent space, then a simulation, both on the encoded values
@@ -94,7 +75,9 @@ float3 FinalPass(float2 pixel)
    float3 scene;
    if (RenderMode.x < 3.0)
    {
-      scene = lerp(SampleCanvasBicubic(uv), SampleCanvas(uv), ResolutionScale.w);
+      // Without the game's Sharpening, which goes from a blur (0) through the canvas itself (1) to 4 and is at 2 by default: it overshoots in HDR,
+      // and comes on top of an upscaler and RCAS
+      scene = SampleCanvas(uv);
       if (RenderMode.x == 2.0 && (uv.y < 0.05 * ResolutionScale.y || uv.y > 0.95 * ResolutionScale.y))
       {
          scene = 0.0;
