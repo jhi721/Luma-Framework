@@ -1,6 +1,6 @@
 // Whether the viewports and scissors a game's module changes in their events reach the driver, Luma's record and what is set again after its passes.
 // The detours and the handlers are Core's, what they call is the test's. No GPU or driver.
-// Run by ..\VulkanHooksCheck\Run.cmd. Exit code: the failures.
+// Exit code: the failures.
 
 #include <array>
 #include <cstdio>
@@ -22,7 +22,7 @@
 #include "Trace/Vulkan/VulkanStats.hpp"
 #endif
 
-#include "../VulkanHooksCheck/Fakes.hpp"
+#include "Fakes.hpp"
 
 using namespace Luma;
 using namespace Luma::Hooks::Vulkan;

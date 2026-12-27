@@ -27,7 +27,7 @@ TESTS = {name: Program(f"{name}.exe", (os.path.join(TOOLS, *source), *sources), 
     ("HookedTest", ("VulkanHooksCheck", "HookedTest.cpp"), ()),
     ("VulkanPassTest", ("VulkanHooksCheck", "VulkanPassTest.cpp"), in_core("Pass")),
     ("ShaderImageTest", ("VulkanHooksCheck", "ShaderImageTest.cpp"), in_core("Shader", "Image")),
-    ("VulkanStateHooksTest", ("VulkanStateHooksTest", "VulkanStateHooksTest.cpp"), in_core("State")))}
+    ("VulkanStateHooksTest", ("VulkanHooksCheck", "VulkanStateHooksTest.cpp"), in_core("State")))}
 
 
 def get_core(options):
