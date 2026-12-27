@@ -15,7 +15,7 @@ import RunTools
 
 SOURCE = os.path.dirname(os.path.abspath(__file__))
 CHECK_SECONDS = 1
-QUIT_SECONDS = 40  # A check can be in a call that has to time out first
+QUIT_SECONDS = 60  # A check can be in a call that has to time out first, and writes a dump of an app that hangs
 
 
 def start(bridge, run, script, folder):

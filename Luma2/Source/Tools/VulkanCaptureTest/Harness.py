@@ -26,7 +26,7 @@ written = set()
 failures = []
 app_log = []
 LIMIT_SECONDS = 60  # Of what ends much sooner, unless the PC is busy
-DUMP_SECONDS = 20
+DUMP_SECONDS = 10
 game = None
 
 
@@ -54,15 +54,21 @@ def own_shaders(source, folder, names, run=os.getpid()):
     return hashes
 
 
-def write_dump(process, folder):
-    """The stacks of all threads of an app that hangs, before it's ended"""
+def end_hung(process, folder):
+    """Ends an app that hangs, after the stacks of all its threads are in a dump"""
     path = os.path.abspath(os.path.join(folder, f"{DUMP_PREFIX}{time.strftime('%Y%m%d-%H%M%S')}-{process.pid}.dmp"))
-    writer = subprocess.Popen([os.environ["LUMA_TEST_HANG_DUMP"], str(process.pid), path], stdin=subprocess.DEVNULL)
     try:
-        error = writer.wait(DUMP_SECONDS)
-        print(f"  the app hangs, its threads: {path}" if error == 0 else f"  no dump of the app that hangs, error {error & 0xFFFFFFFF:#x}")
-    except subprocess.TimeoutExpired:  # It goes on when the app has ended: a thread of that is stuck in a driver
-        print(f"  no dump of the app that hangs in {DUMP_SECONDS} seconds")
+        # Without this script's stdout, which the runner reads until everyone has closed it: a thread of the app that is stuck in a driver can keep it from ending
+        writer = subprocess.Popen([os.environ["LUMA_TEST_HANG_DUMP"], str(process.pid), path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            error = writer.wait(DUMP_SECONDS)
+            print(f"  the app hangs, its threads: {path}" if error == 0 else f"  no dump of the app that hangs, error {error & 0xFFFFFFFF:#x}")
+        finally:
+            writer.kill()
+    except (KeyError, OSError, subprocess.TimeoutExpired) as error:
+        print(f"  no dump of the app that hangs: {error!r}")
+    finally:
+        process.kill()
 
 
 @contextlib.contextmanager
@@ -89,8 +95,7 @@ def running(command, quit_time=30, **options):
             try:
                 game.wait(quit_time)
             except subprocess.TimeoutExpired:
-                write_dump(game, options["cwd"])
-                game.kill()
+                end_hung(game, options["cwd"])
                 with contextlib.suppress(subprocess.TimeoutExpired):  # Its driver can keep it
                     game.wait(5)
                 check(f"the app quits in {quit_time} seconds", False, f"pid {game.pid}")
@@ -162,8 +167,7 @@ def run_app(command, timeout=90, **options):
         try:
             output, _ = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            write_dump(process, options["cwd"])
-            process.kill()
+            end_hung(process, options["cwd"])
             print(process.communicate()[0])  # Its last line tells where it hangs
             check(f"the app ends in {timeout} seconds", False, "it was ended")
             return ""
