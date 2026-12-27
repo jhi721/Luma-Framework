@@ -10,8 +10,8 @@ X64 = {"x64": ("x64", ())}
 PLATFORMS = X64 | {"x86": ("x86", ())}
 
 
-def main(name, programs, runs, variants=PLATFORMS, at_once=True):
-    """Ends the script with the count of failed runs. `runs`: (what its output is headed with, the program's name, its arguments), done for each variant (see build_programs).
+def run_tests(name, programs, runs, variants=PLATFORMS, at_once=True):
+    """The count of failed runs. `runs`: (what its output is headed with, the program's name, its arguments), done for each variant (see build_programs).
     `at_once`: not for what measures time. Everything is in %TEMP%\\<name>_<the checkout's folder>, or OUT, a folder per variant."""
     sys.stdout.reconfigure(errors="replace")
     out = get_out(name)
@@ -31,4 +31,9 @@ def main(name, programs, runs, variants=PLATFORMS, at_once=True):
                 print(f"exit code {result.returncode:#x}")  # A crash has one of Windows'
                 failed += 1
     print(f"{failed} failed" if failed else "All passed")
-    sys.exit(failed)
+    return failed
+
+
+def main(*arguments, **options):
+    """Ends the script with what run_tests returns"""
+    sys.exit(run_tests(*arguments, **options))
