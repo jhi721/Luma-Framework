@@ -1,6 +1,7 @@
 // The part of DOOM (2016)'s super resolution that reads the TAA's constant buffers (TaaInputs.hpp), on values captured in the game, and the
 // game's pause (PauseState.hpp), on made up memory and, given its path, in the game's executable. Built and run by Check.py. Exit code: the
 // failures.
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -74,6 +75,103 @@ bool IsNear(float a, float b, float tolerance)
    return std::abs(a - b) <= tolerance;
 }
 
+using Point = std::array<double, 4>;
+
+Point Transform(const Point& point, const float* matrix)
+{
+   Point result = {};
+   for (size_t row = 0; row < 4; row++)
+   {
+      for (size_t column = 0; column < 4; column++)
+         result[column] += point[row] * matrix[row * 4 + column];
+   }
+   return result;
+}
+
+// The previous frame's rows for a view, from its corners
+void SetPrevious(Doom::TaaInputs* inputs, const Doom::TaaLowFrequency& view, float length)
+{
+   const auto &tl = view.frustum_top_left, &tr = view.frustum_top_right, &bl = view.frustum_bottom_left, &br = view.frustum_bottom_right;
+   const auto get_row = [&](float a, float b, float c, float d, float center) {
+      const auto get = [&](float Doom::float4::* axis) { return (a * (tl.*axis) + b * (tr.*axis) + c * (bl.*axis) + d * (br.*axis)) / 4.f; };
+      const Doom::float4 step = {get(&Doom::float4::x), get(&Doom::float4::y), get(&Doom::float4::z)};
+      const float squared = step.x * step.x + step.y * step.y + step.z * step.z;
+      return Doom::float4{step.x / squared * center, step.y / squared * center, step.z / squared * center};
+   };
+   const Doom::float4 w = get_row(1.f, 1.f, 1.f, 1.f, 1.f), x = get_row(-1.f, 1.f, -1.f, 1.f, 0.5f), y = get_row(-1.f, -1.f, 1.f, 1.f, 0.5f);
+   std::array<Doom::float4, 3> rows = {w, {x.x + w.x / 2.f, x.y + w.y / 2.f, x.z + w.z / 2.f}, {y.x + w.x / 2.f, y.y + w.y / 2.f, y.z + w.z / 2.f}};
+   for (Doom::float4& row : rows)
+   {
+      row = {row.x * length, row.y * length, row.z * length};
+      row.w = -(row.x * view.view_origin.x + row.y * view.view_origin.y + row.z * view.view_origin.z);
+   }
+   inputs->high.previous_view_projection = rows;
+   inputs->previous_origin = Doom::GetPreviousOrigin(inputs->high, inputs->low);
+}
+
+void CheckCamera()
+{
+   constexpr double METERS = 0.0254;
+   constexpr float FOV = 1.35f;
+   Doom::TaaInputs inputs = {.low = GetView(FOV)};
+   inputs.low.view_origin = {1604.f, 104.f, 443.f, 1.f};
+   Doom::TaaLowFrequency last = GetView(FOV * 0.9f);
+   last.view_origin = {1601.f, 106.f, 442.f, 1.f};
+   for (const float length : {1.f, 2.f}) // The game only divides by W, so its scale can be any
+   {
+      SetPrevious(&inputs, last, length);
+      const auto camera = Doom::FindCamera(inputs, METERS);
+      Check("a camera with matrices", camera && camera->has_matrices);
+      if (!camera)
+         return;
+      double error = 0.0, back_error = 0.0, view_error = 0.0, largest = 0.0;
+      for (const double x : {-0.9, 0.1, 0.8})
+      {
+         for (const double y : {-0.7, 0.2, 0.9})
+         {
+            for (const double depth : {4.0, 50.0, 3000.0})
+            {
+               const auto& low = inputs.low;
+               const Point clip = {x * depth, y * depth, double(low.projection_matrix_z.w) - low.projection_matrix_z.z * depth, depth};
+               const Point previous = Transform(clip, camera->clip_to_prev_clip);
+               // As the shader's GetMotionVector
+               const auto get = [&](float Doom::float4::* axis) {
+                  const double right = (x + 1.0) / 2.0, down = (1.0 - y) / 2.0;
+                  const double top = (low.frustum_top_left.*axis) * (1.0 - right) + (low.frustum_top_right.*axis) * right;
+                  const double bottom = (low.frustum_bottom_left.*axis) * (1.0 - right) + (low.frustum_bottom_right.*axis) * right;
+                  return (top * (1.0 - down) + bottom * down) * depth;
+               };
+               const std::array<double, 3> offset = {get(&Doom::float4::x), get(&Doom::float4::y), get(&Doom::float4::z)};
+               const auto project = [&](size_t i, double origin) {
+                  const Doom::float4& row = inputs.high.previous_view_projection[i];
+                  return offset[0] * row.x + offset[1] * row.y + offset[2] * row.z + origin;
+               };
+               const double w = project(0, inputs.previous_origin.x), u = project(1, inputs.previous_origin.y) / w, v = project(2, inputs.previous_origin.z) / w;
+               error = std::max({error, std::abs(previous[0] / previous[3] - (2.0 * u - 1.0)), std::abs(previous[1] / previous[3] - (1.0 - 2.0 * v))});
+               // Its depth is the previous view's
+               error = std::max(error, std::abs(previous[2] / previous[3] - (low.projection_matrix_z.w / (w / length) - low.projection_matrix_z.z)));
+               largest = std::max(largest, std::abs(previous[0] / previous[3] - x));
+               const Point back = Transform(previous, camera->prev_clip_to_clip);
+               back_error = std::max({back_error, std::abs(back[0] / back[3] - x), std::abs(back[1] / back[3] - y)});
+               const Point world = {(low.view_origin.x + offset[0]) * METERS, (low.view_origin.y + offset[1]) * METERS, (low.view_origin.z + offset[2]) * METERS, 1.0};
+               const Point drawn = Transform(Transform(world, camera->world_to_view), camera->view_to_clip);
+               view_error = std::max({view_error, std::abs(drawn[0] / drawn[3] - x), std::abs(drawn[1] / drawn[3] - y), std::abs(drawn[2] / drawn[3] - clip[2] / depth)});
+            }
+         }
+      }
+      Check("clip space to the previous one's: where the game's rows put it", error < 2e-4 && largest > 0.05);
+      Check("and back", back_error < 2e-3);
+      Check("the world through the view and the projection", view_error < 2e-3);
+   }
+   SetPrevious(&inputs, inputs.low, 1.f);
+   const auto still = Doom::FindCamera(inputs, METERS);
+   bool identity = still.has_value();
+   for (size_t i = 0; still && i < 16; i++)
+      identity &= IsNear(still->clip_to_prev_clip[i], i % 5 == 0 ? 1.f : 0.f, 1e-3f);
+   Check("a still camera: the identity", identity);
+   Check("no matrices from empty constants, nor without the previous frame's", !Doom::FindCamera({}, METERS) && !Doom::FindCamera({.low = inputs.low}, METERS));
+}
+
 void CheckPause(const wchar_t* executable)
 {
    constexpr uint32_t OFFSET = 0x1234;
@@ -143,6 +241,7 @@ int wmain(int count, wchar_t** arguments)
    const Doom::float4 origin = Doom::GetPreviousOrigin(far_away, {.view_origin = {16385.f, -134234112.f, 3.f, 1.f}});
    Check("the previous origin, in doubles", origin == Doom::float4{0.5f, 5.f, 0.f, 0.f});
    Check("no projection from empty constants", !Doom::FindProjection({}));
+   CheckCamera();
    CheckPause(count > 1 ? arguments[1] : nullptr);
    return failures;
 }

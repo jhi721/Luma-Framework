@@ -9,31 +9,22 @@
 
 #include "Includes/Common.hlsl"
 
-#if LUMA_PASS
-cbuffer FinalInputs : register(b0) // The game's two buffers, one after the other
-{
-   float4 PositionToViewTexture : packoffset(c0);
-   float4 GammaParms : packoffset(c1);
-   float4 UpsampleParms : packoffset(c2);
-   float4 ResolutionScale : packoffset(c3);
-   float4 RenderMode : packoffset(c4);
-   float4 RandomInt : packoffset(c5);
-}
-#else
+// Luma's pass has the game's two buffers as one
 cbuffer freqHigh_ubo : register(b0)
 {
-   float4 PositionToViewTexture : packoffset(c0); // Size, 1 / size
-   float4 GammaParms : packoffset(c1); // x: the brightness slider, an exponent
-   float4 UpsampleParms : packoffset(c2); // x: color blind mode, w: grain
+   float4 PositionToViewTexture; // Size, 1 / size
+   float4 GammaParms; // x: the brightness slider, an exponent
+   float4 UpsampleParms; // x: color blind mode, w: grain
+#if !LUMA_PASS
 }
 
 cbuffer freqLow_ubo : register(b1)
 {
-   float4 ResolutionScale : packoffset(c0); // w: 0 bicubic, 1 bilinear
-   float4 RenderMode : packoffset(c1); // x: 0 normal, 2 with black bars, from 3 "classic", at 320x240
-   float4 RandomInt : packoffset(c2);
-}
 #endif
+   float4 ResolutionScale; // w: the game's Sharpening, unused
+   float4 RenderMode; // x: 0 normal, 2 with black bars, from 3 "classic", at 320x240
+   float4 RandomInt;
+}
 
 GAME_TEXTURE(ViewColorMap, 2) // The canvas
 GAME_TEXTURE(GuiMap, 3) // Zero where there is no UI, and without a source in Luma's pass
@@ -41,25 +32,6 @@ GAME_TEXTURE(GuiMap, 3) // Zero where there is no UI, and without a source in Lu
 float3 SampleCanvas(float2 uv)
 {
    return SAMPLE(ViewColorMap, ClampToScaled(uv, ResolutionScale.xy, 1.0 / PositionToViewTexture.xy)).rgb;
-}
-
-// A cubic B-spline in 4 bilinear taps: its weights are positive, so it doesn't overshoot
-float3 SampleCanvasBicubic(float2 uv)
-{
-   const float2 size = PositionToViewTexture.xy;
-   uv = uv * size + 0.5;
-   const float2 base = floor(uv);
-   const float2 a = frac(uv);
-   const float2 w0 = (1.0 / 6.0) * (a * (a * (-a + 3.0) - 3.0) + 1.0);
-   const float2 w1 = (1.0 / 6.0) * (a * a * (3.0 * a - 6.0) + 4.0);
-   const float2 w2 = (1.0 / 6.0) * (a * (a * (-3.0 * a + 3.0) + 3.0) + 1.0);
-   const float2 w3 = (1.0 / 6.0) * (a * a * a);
-   const float2 g0 = w0 + w1;
-   const float2 g1 = w2 + w3;
-   const float2 uv0 = (base - 1.0 + w1 / g0 - 0.5) / size;
-   const float2 uv1 = (base + 1.0 + w3 / g1 - 0.5) / size;
-   return (SampleCanvas(uv0) * g0.x + SampleCanvas(float2(uv1.x, uv0.y)) * g1.x) * g0.y +
-      (SampleCanvas(float2(uv0.x, uv1.y)) * g0.x + SampleCanvas(uv1) * g1.x) * g1.y;
 }
 
 // The color blind modes: a daltonization in an opponent space, then a simulation, both on the encoded values
@@ -94,7 +66,9 @@ float3 FinalPass(float2 pixel)
    float3 scene;
    if (RenderMode.x < 3.0)
    {
-      scene = lerp(SampleCanvasBicubic(uv), SampleCanvas(uv), ResolutionScale.w);
+      // Without the game's Sharpening, which goes from a blur (0) through the canvas itself (1) to 4 and is at 2 by default: it overshoots in HDR,
+      // and comes on top of an upscaler and RCAS
+      scene = SampleCanvas(uv);
       if (RenderMode.x == 2.0 && (uv.y < 0.05 * ResolutionScale.y || uv.y > 0.95 * ResolutionScale.y))
       {
          scene = 0.0;
@@ -115,7 +89,7 @@ float3 FinalPass(float2 pixel)
    gui.rgb = gamma_sRGB_to_linear(gui.rgb, GCT_NONE);
    if (RenderMode.x != 0.0)
    {
-      gui.rgb = lerp(dot(gui.rgb, GameLuminance), gui.rgb, 0.9) * 0.9;
+      gui.rgb = lerp(dot(gui.rgb, BT709Weights), gui.rgb, 0.9) * 0.9;
    }
    if (LumaSettings.GameSettings.HideGameplayUI > 0.5)
    {
@@ -135,7 +109,7 @@ float3 FinalPass(float2 pixel)
    {
       const float2 grainUV = uv + float2(int2(RandomInt.xy) & 1023) / 1023.0;
       const float grain = frac(sin(grainUV.x + grainUV.y * 521.0) * 493013.0) * 2.0 - 1.0;
-      color += grain * saturate(1.0 - dot(color, GameLuminance)) * UpsampleParms.w;
+      color += grain * saturate(1.0 - dot(color, BT709Weights)) * UpsampleParms.w;
       color = TONEMAP_TYPE >= 1 ? max(0.0, color) : saturate(color);
    }
    if (UpsampleParms.x == 1.0 || UpsampleParms.x == 2.0 || UpsampleParms.x == 3.0)

@@ -26,6 +26,12 @@ struct TonemapInputs
 
 static_assert(sizeof(TonemapInputs) == 41 * 16);
 
+// Whether the view starts at the target's corner
+constexpr bool StartsAtCorner(const TonemapInputs& inputs)
+{
+   return inputs.high[0].x == 0.f && inputs.high[0].y == 0.f;
+}
+
 // Not where an effect is on whose textures need samplers that Luma's passes don't have, nor for a view that doesn't start at the target's
 // corner. The shader leaves these effects out.
 constexpr bool CanDrawTonemap(const TonemapInputs& inputs)
@@ -35,8 +41,7 @@ constexpr bool CanDrawTonemap(const TonemapInputs& inputs)
    const bool overlays = rows[9].z > 0.f || rows[11].z > 0.f;
    const bool visions = rows[13].x > 0.f || rows[14].x == 1.f || rows[20].x > 0.f;
    const bool interference = rows[21].x > 0.f;
-   const bool moved = rows[0].x != 0.f || rows[0].y != 0.f;
-   return !power_up && !overlays && !visions && !interference && !moved;
+   return !power_up && !overlays && !visions && !interference && StartsAtCorner(inputs);
 }
 
 // The part of the targets the game draws, from its resolution scale. Whole for a scale that makes no sense.
@@ -91,9 +96,11 @@ enum class SceneFallback : uint8_t
    OtherImage,
    Inputs,
    Failed,
+   Count,
 };
 
-inline constexpr std::array<std::string_view, 8> SCENE_FALLBACK_NAMES = {"none", "the game's TAA, or none", "off", "asynchronous post process", "the game blurs it after the TAA", "a pass reads another image", "the motion blur's inputs", "a pass failed"};
+inline constexpr auto SCENE_FALLBACK_NAMES = std::to_array<std::string_view>({"none", "the game's TAA, or none", "off", "asynchronous post process", "the game blurs it after the TAA", "a pass reads another image", "the motion blur's inputs", "a pass failed"});
+static_assert(SCENE_FALLBACK_NAMES.size() == size_t(SceneFallback::Count));
 
 // Before the upscaler's image is kept. `synchronous`: what the engine says of its post process, if Luma knows. An asynchronous one is recorded for
 // a queue without an order to this one, or reads the last frame's scene, which Luma's textures don't keep.

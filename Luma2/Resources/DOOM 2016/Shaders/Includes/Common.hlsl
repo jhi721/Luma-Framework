@@ -22,6 +22,7 @@ SamplerState LinearSampler : register(s0); // Clamps
    [[vk::combinedImageSampler]] Texture2D<float4> name : register(t##slot); \
    [[vk::combinedImageSampler]] SamplerState name##_sampler : register(s##slot);
 #define SAMPLE_LEVEL(name, uv, level) name.SampleLevel(name##_sampler, uv, level)
+#define SAMPLE_IMPLICIT(name, uv) name.Sample(name##_sampler, uv)
 #endif
 // For a pass the game has as a pixel and as a compute shader, with other bindings
 #if COMPUTE && !LUMA_PASS
@@ -71,7 +72,7 @@ float GetSceneWhite()
    return linear_to_gamma1(GetUIPaperWhitePreScale(LumaSettings.GamePaperWhiteNits, LumaSettings.UIPaperWhiteNits, true), GCT_POSITIVE);
 }
 
-// The game's weights (it calls them luma), only used where it uses them
-static const float3 GameLuminance = float3(0.2126, 0.7152, 0.0722);
+// The game's weights, only used where it uses them: luminance of a linear color, luma of an encoded one
+static const float3 BT709Weights = float3(0.2126, 0.7152, 0.0722);
 
 #endif // DOOM_2016_COMMON_HLSL

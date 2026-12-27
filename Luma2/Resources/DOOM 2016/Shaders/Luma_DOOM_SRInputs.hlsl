@@ -128,19 +128,22 @@ void GetMask(uint2 pixel, out float mask, out float reactivity)
    {
       const float2 last = floor(TexSize.xy * ResolutionScale.xy + 0.01) - 1.0;
       const int2 previous = int2(clamp(floor(pixel + 0.5 + MotionVectorMap.Load(int3(pixel, 0))), 0.0, last));
-      float lowest = 1.0;
-      float highest = 0.0;
-      [unroll] for (int y = -1; y <= 1; y++)
-      {
-         [unroll] for (int x = -1; x <= 1; x++)
-         {
-            const float neighbor = PreviousReactivityMap.Load(int3(clamp(previous + int2(x, y), 0, int2(last)), 0));
-            lowest = min(lowest, neighbor);
-            highest = max(highest, neighbor);
-         }
-      }
       strongest = max(reactivity, PreviousReactivityMap.Load(int3(previous, 0)));
-      changed = max(max(lowest - reactivity, reactivity - highest), 0.0) >= ReactiveParams.z;
+      [branch] if (strongest > 0.0 && strongest >= ReactiveParams.y) // Else it isn't in the mask anyway
+      {
+         float lowest = 1.0;
+         float highest = 0.0;
+         [unroll] for (int y = -1; y <= 1; y++)
+         {
+            [unroll] for (int x = -1; x <= 1; x++)
+            {
+               const float neighbor = PreviousReactivityMap.Load(int3(clamp(previous + int2(x, y), 0, int2(last)), 0));
+               lowest = min(lowest, neighbor);
+               highest = max(highest, neighbor);
+            }
+         }
+         changed = max(max(lowest - reactivity, reactivity - highest), 0.0) >= ReactiveParams.z;
+      }
    }
    // Never above 0.9, so that FSR keeps a little history
    mask = ReactiveParams.y > 0.0 ? (strongest >= ReactiveParams.y ? 0.9 : 0.0) : min(strongest, 0.9);

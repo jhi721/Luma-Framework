@@ -55,7 +55,6 @@ def compile_all(folder, output):
     sources |= {entry: (inputs, entry[-2:], entry) for entry in ("inputs_ps", "inputs_cs", "mask_ps", "mask_cs", "scaled_ps", "scaled_cs", "blur_ps", "blur_cs", "tiles_cs")}
     sources |= {entry: (os.path.join(GAME, "Luma_DOOM_Upscaled.hlsl"), entry[-2:], entry) for entry in ("upscaled_ps", "upscaled_cs", "history_ps", "history_cs")}
     sources["exposure"] = (os.path.join(GAME, "Luma_DOOM_SRExposure.cs_5_0.hlsl"), "cs", "main")
-    sources["rcas"] = (os.path.join(GAME, "Luma_DOOM_RCAS.cs_5_0.hlsl"), "cs", "main")
     sources["core_rcas"] = (os.path.join(CORE, "Core", "Luma_RCAS_PS.hlsl"), "ps", "sharpen_ps")
     jobs = {}
     for name, (source, stage, entry) in sources.items():
@@ -78,8 +77,9 @@ def compile_all(folder, output):
 
 
 def check_code(output, game):
-    for source, headers in (("TaaInputsCheck.cpp", "TaaInputs.hpp and PauseState.hpp"), ("ScaleCheck.cpp", "ResolutionScale.hpp, Engine.hpp and ScaleTrap.hpp")):
-        sources = [os.path.join(HERE, source), os.path.join(LUMA2, "Source", "Core", "System", "MemoryScan.cpp")]
+    core = os.path.join(LUMA2, "Source", "Core")
+    for source, headers, more in (("TaaInputsCheck.cpp", "TaaInputs.hpp and PauseState.hpp", [os.path.join(core, "Effects", "MotionVectors", "MotionVectorObjects.cpp")]), ("ScaleCheck.cpp", "ResolutionScale.hpp, Engine.hpp and ScaleTrap.hpp", [])):
+        sources = [os.path.join(HERE, source), os.path.join(core, "System", "MemoryScan.cpp"), *more]
         failed, printed = Native.run(output, sources, *([game] if game else []))
         if failed is None:
             check(f"{source} builds without warnings", False, printed)
@@ -332,6 +332,8 @@ def check_upscaled(shaders):
         core = shaders["core_rcas"].run(COUNT, {CBUFFER: np.array(params, F32).tobytes()}, {0: clean}, POSITION)[0].reshape(HEIGHT, WIDTH, 4)
         same = np.array_equal(run("upscaled", clean, params, (WIDTH, HEIGHT))[..., :3], np.maximum(core[..., :3], 0))
         check(f"the upscaled image at sharpness {sharpness}: else as Core's sharpening", same)
+    unsharpened, sharpened = (run("upscaled", clean, [WIDTH, HEIGHT, sharpness, 128], (WIDTH, HEIGHT)) for sharpness in (0, 0.7))
+    check("sharpening does something", np.abs(sharpened - unsharpened).max() > 0.1)
     unsharpened = run("upscaled", broken, [WIDTH, HEIGHT, 0, 128], (WIDTH, HEIGHT))
     check("what each becomes", (unsharpened[4, 4, :3] == 0).all() and (unsharpened[8, 8, :3] == 0).all() and (unsharpened[12, 12, :3] == 64512).all() and (unsharpened[16, 16, :3] == 0).all() and (unsharpened[24, 24, :3] == [0, 5, 0]).all())
 
@@ -400,14 +402,17 @@ def check_exposure(shaders):
 
 
 def check_rcas(shaders):
-    texels = image(np.random.default_rng(5).random((HEIGHT, WIDTH, 3)) ** 4 * 60)
-    results = {}
-    for sharpness in (0.0, 0.7):
-        buffers = {CBUFFER: np.array([WIDTH, HEIGHT, sharpness, 128], F32).tobytes()}
-        compute = shaders["rcas"].run(COUNT, buffers, {0: texels}, ID)["image"]
-        results[sharpness] = compute
-        check(f"compute sharpening at {sharpness}: as Core's pass", np.array_equal(compute, shaders["core_rcas"].run(COUNT, buffers, {0: texels}, POSITION)[0]))
-    check("sharpening does something", np.abs(results[0.7] - results[0.0]).max() > 0.1 and np.isfinite(results[0.7]).all())
+    # After SMAA: the tonemapped canvas, gamma encoded, up to the display's peak (SDR, 450 and 1000 nits at a paper white of 120)
+    for peak in (1.0, (450 / 120) ** (1 / 2.2), (1000 / 120) ** (1 / 2.2)):
+        levels = np.random.default_rng(6).random((HEIGHT // 9, WIDTH // 8, 3))
+        levels[::2, ::3], levels[1::2, ::3] = 1, 0  # Highlights at the peak, and black
+        canvas = np.kron(levels * peak, np.ones((9, 8, 1)))
+        canvas[:, 1:] = (canvas[:, 1:] + canvas[:, :-1]) / 2  # The columns' edges, antialiased
+        run = lambda top: shaders["core_rcas"].run(COUNT, {CBUFFER: np.array([WIDTH, HEIGHT, 1, top], F32).tobytes()}, {0: image(canvas)}, POSITION)[0].reshape(HEIGHT, WIDTH, 4)[..., :3]
+        sharpened, unlimited = run(peak), run(128)
+        highlights = (canvas > peak * 0.9999).all(-1)
+        check(f"sharpening the canvas up to {peak:.2f}: edges don't go past its range, and need that limit", sharpened.min() > -1e-3 and sharpened.max() < peak * 1.001 and unlimited.max() > peak * 1.01 and np.abs(sharpened - canvas).max() > 0.02, f"{sharpened.min():.4f} to {sharpened.max():.4f}, {unlimited.max():.4f} without it")
+        check(f"sharpening the canvas up to {peak:.2f}: highlights at the peak stay", highlights.sum() > 100 and np.allclose(sharpened[highlights], peak, atol=1e-3))
 
 
 def main():

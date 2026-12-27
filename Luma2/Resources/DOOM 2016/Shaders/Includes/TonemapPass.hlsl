@@ -7,8 +7,7 @@
 #define DOOM_2016_TONEMAP_PASS_HLSL
 
 #include "Includes/Common.hlsl"
-#include "Includes/Tonemap/CInfinityRolloff.hlsl"
-#include "Includes/Tonemap/GammaCanvasDisplayMap.hlsl" // GammaCanvasDisplayMapSDR
+#include "Includes/Tonemap/GammaCanvasDisplayMap.hlsl"
 
 // Luma's pass has the game's two buffers as one, and then its own row
 #if LUMA_PASS
@@ -260,6 +259,10 @@ float3 EncodeGrade(float3 toneMapped, float gamma)
 float GetHighlightGain(float3 c, float gamma)
 {
    const float peak = max3(c);
+   [branch] if (LumaSettings.DisplayMode != 1 || peak <= MidGray) // The pivot isn't below it
+   {
+      return 1.0;
+   }
    const float pivot = GetToneCurvePivot();
    if (peak <= pivot)
    {
@@ -281,18 +284,8 @@ float3 DisplayMap(float3 code, float gain)
    float3 color = gamma_to_linear(max(0.0, code), GCT_NONE);
    [branch] if (LumaSettings.DisplayMode == 1)
    {
-      color *= gain;
-      [branch] if (LumaSettings.GameSettings.Contrast != 1.0)
-      {
-         color *= pow(max(GetLuminance(color, CS_BT709), FLT_MIN) / MidGray, LumaSettings.GameSettings.Contrast - 1.0);
-      }
-      [branch] if (LumaSettings.GameSettings.Saturation != 1.0)
-      {
-         color = Saturation(color, LumaSettings.GameSettings.Saturation, CS_BT709);
-      }
-      const float paperWhite = max(GamePaperWhiteNits, 1.0); // The peak can't go below paper white (the curve needs it above 0.18)
-      // By the largest channel, which keeps the hue: the game's curve already turned and whitened it
-      color = Tonemap::CInfinityRollOff::MaxChannel(max(0.0, color), max(PeakWhiteNits, paperWhite) / paperWhite, 0.18, 1.0);
+      // Without its hue emulation: the game's curve already turned and whitened the color
+      color = GammaCanvasDisplayMap(color * gain, LumaSettings.GameSettings.Contrast, LumaSettings.GameSettings.Saturation, 0.0, 0.0);
    }
    else
    {
@@ -400,7 +393,7 @@ void TonemapPass(float exposure, float2 uv, uint2 pixel, float2 worldPixel, out 
    }
    if (Desaturate.x > 0.0)
    {
-      color = dot(color, GameLuminance);
+      color = dot(color, BT709Weights);
    }
    if (FadeColor.w > 0.0)
    {
@@ -408,7 +401,7 @@ void TonemapPass(float exposure, float2 uv, uint2 pixel, float2 worldPixel, out 
    }
 
    // --- The grade ---
-   const float luminance = dot(color, GameLuminance);
+   const float luminance = dot(color, BT709Weights);
    const float midtones = saturate(luminance * ColorCorrectionRange.x + ColorCorrectionRange.y);
    const float highlights = saturate(luminance * ColorCorrectionRange.z + ColorCorrectionRange.w);
    const float grading = LumaSettings.GameSettings.ColorGradingIntensity;

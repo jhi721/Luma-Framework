@@ -348,8 +348,11 @@ def check_final_live(shaders, mod, live, step):
     error = np.abs(np.clip(game, 0, 1) - saved).max(-1)[still]
     check("the game's final pass gives its saved output", np.percentile(error, 50) <= 1 / 128 and np.percentile(error, 95) <= 1 / 32, f"code value error median {np.median(error):.5f}, p95 {np.percentile(error, 95):.5f}")
     ours = shaders["final"].run(len(x), {**buffers, SETTINGS: mod.settings("final", tonemap=0)}, textures, position)[0][:, :3]
+    low = np.frombuffer(buffers[1], F32).copy()
+    sharpening, low[3] = low[3], 1
+    game = shaders["game_final"].run(len(x), {**buffers, 1: low.tobytes()}, textures, position)[0][:, :3]
     difference = np.abs(ours - np.clip(game, 0, 1)).max()
-    check("HDR Tonemap off is the game's final output on that frame", difference < 2e-4, f"largest difference {difference:.1e}")
+    check("HDR Tonemap off is the game's final output on that frame without its Sharpening", difference < 2e-4, f"which was {sharpening:g}, largest difference {difference:.1e}")
 
 
 def check_branches(shaders, mod, buffers):
@@ -408,9 +411,9 @@ def check_branches(shaders, mod, buffers):
     textures = {2: Spirv.Texture(random.random((36, 64, 4), F32)), 3: Spirv.Texture(ui)}
     runs, dithers = 0, []
     for mode in (0, 1, 2, 3):
-        for gamma, blind, grain, bilinear in ((1, 0, 0, 1), (1.2, 0, 0, 0), (0.8, 1, 0.1, 1), (1, 2, 0, 1), (1, 3, 0, 1)):
-            constants = {0: np.array([[640, 360, 1 / 640, 1 / 360], [gamma] * 4, [blind, 0, 0, grain]], F32).tobytes(), 1: np.array([[1, 1, 1, bilinear], [mode] * 4, [77, 900, 0, 0]], F32).tobytes()}
-            game = np.clip(shaders["game_final"].run(count, constants, textures, position)[0][:, :3], 0, 1)
+        for gamma, blind, grain, sharpening in ((1, 0, 0, 1), (1.2, 0, 0, 0), (0.8, 1, 0.1, 2), (1, 2, 0, 2), (1, 3, 0, 4)):
+            constants, neutral = ({0: np.array([[640, 360, 1 / 640, 1 / 360], [gamma] * 4, [blind, 0, 0, grain]], F32).tobytes(), 1: np.array([[1, 1, 1, value], [mode] * 4, [77, 900, 0, 0]], F32).tobytes()} for value in (sharpening, 1))
+            game = np.clip(shaders["game_final"].run(count, neutral, textures, position)[0][:, :3], 0, 1)
             for whites in ({}, {"game": 120.0}):
                 ours = shaders["final"].run(count, {**constants, SETTINGS: mod.settings("final", tonemap=0, **whites)}, textures, position)[0][:, :3]
                 pixels = slice(None)
@@ -421,8 +424,8 @@ def check_branches(shaders, mod, buffers):
                 worst[1] = max(worst[1], difference)
                 runs += 1
                 if difference > 1e-3:
-                    check(f"final, mode {mode}, gamma {gamma}, color blind {blind}, grain {grain}, {whites}: as the game's", False, f"{difference:.1e}")
-            theirs = np.clip(shaders["game_final_cs"].run(count, constants, textures, compute_inputs(position))["image"][:, :3], 0, 1)
+                    check(f"final, mode {mode}, gamma {gamma}, color blind {blind}, grain {grain}, sharpening {sharpening}, {whites}: as the game's", False, f"{difference:.1e}")
+            theirs = np.clip(shaders["game_final_cs"].run(count, neutral, textures, compute_inputs(position))["image"][:, :3], 0, 1)
             ours = shaders["final_cs"].run(count, {**constants, SETTINGS: mod.settings("final_cs", tonemap=0)}, textures, compute_inputs(position))["image"][:, :3]
             compute[2] = max(compute[2], np.abs(ours - theirs).max())
             pixel = shaders["final"].run(count, {**constants, SETTINGS: mod.settings("final", game=120.0)}, textures, position)[0][:, :3]
@@ -430,11 +433,11 @@ def check_branches(shaders, mod, buffers):
             compute[3] = max(compute[3], np.abs(ours[0] - pixel).max())
             steps = np.exp2(np.floor(np.log2(np.maximum(pixel, 1e-4))) - np.array([6, 6, 5]))
             dithers.append(((ours[1] - ours[0]) / steps)[pixel.min(-1) > 0.01])
-    check("final_cs: each mode as the game's compute shader with HDR Tonemap off", compute[2] < 1e-3, f"largest difference {compute[2]:.1e}")
+    check("final_cs: each mode as the game's compute shader with HDR Tonemap off, without its Sharpening", compute[2] < 1e-3, f"largest difference {compute[2]:.1e}")
     check("final_cs: each mode as Luma's pixel shader in HDR", compute[3] < 1e-3, f"largest difference {compute[3]:.1e}")
     dithers = np.concatenate(dithers)
     check("final_cs: the dither is within half a step of the image's format, and even", np.abs(dithers).max() < 0.51 and abs(dithers.mean()) < 0.02 and dithers.std() > 0.2, f"up to {np.abs(dithers).max():.2f}, mean {dithers.mean():+.3f}")
-    check("final: each mode as the game's with HDR Tonemap off, whatever the paper whites", True, f"{runs} runs, largest difference {worst[1]:.1e}")
+    check("final: each mode as the game's with HDR Tonemap off, without its Sharpening, whatever the paper whites", True, f"{runs} runs, largest difference {worst[1]:.1e}")
 
 
 def check_curve(shaders, mod, buffers):
@@ -713,9 +716,9 @@ def check_hudless(shaders, mod):
     without_ui = (Spirv.Texture(ui).sample(position[0] / 640, position[1] / 360) == 0).all(-1)
     same, covers, equal = True, True, True
     for mode in (0, 1, 2, 3):
-        for gamma, blind, grain, bilinear in ((1, 0, 0.1, 1), (1.2, 0, 0, 0), (0.8, 1, 0.1, 1), (1, 3, 0.1, 1)):
+        for gamma, blind, grain, sharpening in ((1, 0, 0.1, 1), (1.2, 0, 0, 0), (0.8, 1, 0.1, 1), (1, 3, 0.1, 1)):
             high = np.array([[640, 360, 1 / 640, 1 / 360], [gamma] * 4, [blind, 0, 0, grain]], F32).tobytes()
-            low = np.array([[1, 1, 1, bilinear], [mode] * 4, [77, 900, 0, 0]], F32).tobytes()
+            low = np.array([[1, 1, 1, sharpening], [mode] * 4, [77, 900, 0, 0]], F32).tobytes()
             for settings in ({"mode": HDR, "game": 120.0, "dithering": 1}, {"mode": HDR, "game": 300.0, "ui": 100.0}, {"mode": SDR, "dithering": 1}, {"mode": SDR, "tonemap": 0}, {"mode": SDR_IN_HDR, "game": 120.0, "dithering": 1}):
                 for stage in ("", "_cs"):
                     inputs = compute_inputs(position) if stage else position
