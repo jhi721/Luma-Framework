@@ -188,7 +188,7 @@ VkResult HandleSubmit(const DeviceDispatch& dispatch, bool from_game, VkResult(V
    Effects::SR::Vulkan::SRBridge::Submission upscaled(dispatch, queue, followed ? std::span<const VkCommandBuffer>(command_buffers) : std::span<const VkCommandBuffer>());
    get_handoff = std::bind_front(&Effects::SR::Vulkan::SRBridge::Submission::TakeHandoff, &upscaled);
 #endif
-   const std::vector<Submit> batches = followed && dispatch.splits ? Vk::Splits::GetBatches(dispatch, std::span(submits, count), arena, get_handoff) : std::vector<Submit>();
+   const std::vector<Submit> batches = (followed && dispatch.splits ? Vk::Splits::GetBatches(dispatch, std::span(submits, count), arena, get_handoff) : std::vector<Submit>());
    if (!batches.empty())
    {
       submits = batches.data();

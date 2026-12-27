@@ -17,8 +17,9 @@ bool HasEvents()
    return Game::CommandEvents::Vulkan::CommandEvent<FUNCTION>::IsNeeded();
 }
 
-// Of LUMA_VULKAN_HOOKED_FUNCTIONS, by its group and its name there, and with its HasEvents. `requested` are the groups the features and the game's module ask for: some of their
-// functions are hooked only when what the game binds is followed (Tracking::Vulkan::IsNeeded), and copies and clears then only for the trace.
+// Of LUMA_VULKAN_HOOKED_FUNCTIONS, by its group and its name there, and with its HasEvents. Whatever is `requested`, the groups the features and the game's module ask for: one with
+// events, the queues' and, while command buffers are split, all commands. Of these groups: what a feature that is on needs, and the rest only when what the game binds is followed
+// (Tracking::Vulkan::IsNeeded), but for copies and clears, which only the trace of Development builds needs then.
 bool IsHooked(Hooks::Vulkan::Function function, std::string_view name, bool has_events, const Hooks::Vulkan::Functions& requested);
 bool UsesFrameGeneration();
 // The report of a lost device: what it reads, and the calls that can tell of one

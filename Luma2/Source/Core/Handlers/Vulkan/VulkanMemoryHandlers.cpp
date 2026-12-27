@@ -97,9 +97,9 @@ VkResult CreateBuffer(const DeviceDispatch& dispatch, VkDevice device, const VkB
    Notify(&GameEvents::on_create_buffer, device, edited);
    const auto create = [&] {
       const Readbacks::BufferRequest request(edited);
-      const VkBufferCreateInfo& used = dispatch.objects ? request.Get() : edited;
+      const VkBufferCreateInfo& used = (dispatch.objects ? request.Get() : edited);
       VkBufferCreateInfo larger = used;
-      larger.size += dispatch.objects ? HeapTail::GetSize(dispatch, used) : 0;
+      larger.size += (dispatch.objects ? HeapTail::GetSize(dispatch, used) : 0);
       bool is_larger = larger.size != used.size;
       const auto call_driver = [&](const VkBufferCreateInfo& made) {
          return Stats::TimeMemoryCall(Stats::MemoryCall::CreateBuffer, [&] { return dispatch.functions.CreateBuffer(device, &made, allocator, buffer); });
@@ -133,8 +133,8 @@ void GetDeviceBufferMemoryRequirements(const DeviceDispatch& dispatch, VkDevice 
    VkBufferCreateInfo edited = *info->pCreateInfo;
    Notify(&GameEvents::on_create_buffer, device, edited);
    const Readbacks::BufferRequest request(edited);
-   VkBufferCreateInfo larger = dispatch.objects ? request.Get() : edited;
-   larger.size += dispatch.objects ? HeapTail::GetSize(dispatch, larger) : 0;
+   VkBufferCreateInfo larger = (dispatch.objects ? request.Get() : edited);
+   larger.size += (dispatch.objects ? HeapTail::GetSize(dispatch, larger) : 0);
    VkDeviceBufferMemoryRequirements changed = *info;
    changed.pCreateInfo = &larger;
    dispatch.functions.GetDeviceBufferMemoryRequirements(device, &changed, requirements);

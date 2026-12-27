@@ -120,7 +120,7 @@ VkResult VKAPI_CALL DetourCreateInstance(const VkInstanceCreateInfo* create_info
          return next_create(&info, allocator, instance);
       };
       const PFN_vkGetInstanceProcAddr loader_gipa = (is_layer && original_get_instance_proc_addr ? original_get_instance_proc_addr : next_gipa);
-      result = Handlers::Vulkan::CreateInstance(*create_info, instance, is_layer, next_gipa, loader_gipa, api_version, create);
+      result = Handlers::Vulkan::CreateInstance(*create_info, instance, is_layer, next_gipa, loader_gipa, &api_version, create);
    }
    // In the hook, the loader can find Luma's layer during the call, which registers the instance
    if (result == VK_SUCCESS && instance && *instance && (is_layer || !Vulkan::IsLayer()))

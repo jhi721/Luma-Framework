@@ -143,7 +143,7 @@ void BeginQuery(Vk::CommandBuffer::State& state)
 
 void EndQuery([[maybe_unused]] const DeviceDispatch& dispatch, Vk::CommandBuffer& recorded)
 {
-   uint32_t& active = recorded.state.in_pass ? recorded.state.queries : recorded.state.outer_queries;
+   uint32_t& active = (recorded.state.in_pass ? recorded.state.queries : recorded.state.outer_queries);
    if (active == 0)
       return;
    active--;

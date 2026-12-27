@@ -29,7 +29,7 @@ namespace Vulkan {
 // one. The next layer answers for itself alone (the validation layer: no extensions, VK_ERROR_LAYER_NOT_PRESENT), only `loader_gipa` for the drivers. Returns the version the
 // instance has through `api_version`.
 VkResult CreateInstance(const VkInstanceCreateInfo& game, const VkInstance* instance, bool is_layer, PFN_vkGetInstanceProcAddr next_gipa, PFN_vkGetInstanceProcAddr loader_gipa,
-   uint32_t& api_version, const std::function<VkResult(const VkInstanceCreateInfo& info)>& create);
+   uint32_t* api_version, const std::function<VkResult(const VkInstanceCreateInfo& info)>& create);
 void PostCreateInstance(VkInstance instance, PFN_vkGetInstanceProcAddr next_gipa);
 void OnInstanceDestroyed(VkInstance instance);
 
@@ -55,7 +55,7 @@ CreatedDevice CreateDevice(VkPhysicalDevice physical_device, const Hooks::Vulkan
 // Once it's registered, without `created.creation`
 void PostCreateDevice(VkDevice device, VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch* instance_dispatch, const VkDeviceCreateInfo& game, CreatedDevice&& created);
 void OnDeviceDestroyed(const Hooks::Vulkan::DeviceDispatch& dispatch);
-// `function` told so
+// `function` returned VK_ERROR_DEVICE_LOST. Of the calls hooked for this alone (ReportsLostDevice): submits and presents report it by themselves.
 void OnDeviceLost(const Hooks::Vulkan::DeviceDispatch& dispatch, const char* function);
 void PreSetDebugUtilsObjectNameEXT(const VkDebugUtilsObjectNameInfoEXT& info);
 

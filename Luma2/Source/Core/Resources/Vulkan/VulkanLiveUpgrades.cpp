@@ -1688,7 +1688,7 @@ std::span<const VkCommandBuffer> ExecuteCommands(const DeviceDispatch& dispatch,
 Call::Call(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
     : dispatch(dispatch), command_buffer(command_buffer)
 {
-   DeviceState* const following = dispatch.objects ? GetFollowing(dispatch) : nullptr;
+   DeviceState* const following = (dispatch.objects ? GetFollowing(dispatch) : nullptr);
    if (!following)
       return;
    if (command_buffer == VK_NULL_HANDLE)

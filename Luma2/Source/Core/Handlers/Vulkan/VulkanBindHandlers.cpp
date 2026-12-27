@@ -303,7 +303,7 @@ void CmdPushDataEXT(const DeviceDispatch& dispatch, VkCommandBuffer command_buff
 void CmdBindResourceHeapEXT(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkBindHeapInfoEXT* info)
 {
    RunEvent<&DeviceFunctions::CmdBindResourceHeapEXT>(dispatch, command_buffer, info);
-   const VkBindHeapInfoEXT bound = dispatch.objects ? HeapTail::Extend(dispatch, HeapTail::Heap::Resources, *info) : *info;
+   const VkBindHeapInfoEXT bound = (dispatch.objects ? HeapTail::Extend(dispatch, HeapTail::Heap::Resources, *info) : *info);
    if (dispatch.objects)
       Vk::OnBindHeap(dispatch, command_buffer, false, bound);
    dispatch.functions.CmdBindResourceHeapEXT(command_buffer, &bound);
@@ -312,7 +312,7 @@ void CmdBindResourceHeapEXT(const DeviceDispatch& dispatch, VkCommandBuffer comm
 void CmdBindSamplerHeapEXT(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkBindHeapInfoEXT* info)
 {
    RunEvent<&DeviceFunctions::CmdBindSamplerHeapEXT>(dispatch, command_buffer, info);
-   const VkBindHeapInfoEXT bound = dispatch.objects ? HeapTail::Extend(dispatch, HeapTail::Heap::Samplers, *info) : *info;
+   const VkBindHeapInfoEXT bound = (dispatch.objects ? HeapTail::Extend(dispatch, HeapTail::Heap::Samplers, *info) : *info);
    if (dispatch.objects)
       Vk::OnBindHeap(dispatch, command_buffer, true, bound);
    dispatch.functions.CmdBindSamplerHeapEXT(command_buffer, &bound);

@@ -16,7 +16,8 @@
 namespace Luma {
 namespace Handlers {
 namespace Vulkan {
-// Of VulkanHandlers.cpp: whether the GPU is done with Luma's work for its presents, after about that long: before that nothing of it may be destroyed
+// Whether the GPU is done with Luma's work for its presents, after about that long: before that nothing of it may be destroyed. Defined in VulkanHandlers.cpp, with the features that
+// have such work, and declared here for TakeFinished: VulkanHandlers.hpp is what the hooks call.
 bool WaitForSwapchain(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout_ns);
 
 namespace LateSwapchains {

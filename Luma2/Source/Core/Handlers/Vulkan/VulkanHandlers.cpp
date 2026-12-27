@@ -136,7 +136,7 @@ std::atomic<bool> reshade_ran = false; // Between Luma's work and the last prese
 #endif
 
 VkResult CreateInstance(const VkInstanceCreateInfo& game, const VkInstance* instance, bool is_layer, PFN_vkGetInstanceProcAddr next_gipa, PFN_vkGetInstanceProcAddr loader_gipa,
-   uint32_t& api_version, const std::function<VkResult(const VkInstanceCreateInfo& info)>& create)
+   uint32_t* api_version, const std::function<VkResult(const VkInstanceCreateInfo& info)>& create)
 {
    const Hooks::Vulkan::InstanceRequirements requirements(game, {.scales_swapchains = Display::Swapchain::StartsScaled(), .reports_lost_device = ReportsLostDevice()}, loader_gipa);
    if (is_layer)
@@ -148,7 +148,7 @@ VkResult CreateInstance(const VkInstanceCreateInfo& game, const VkInstance* inst
       const VkResult result = create(*validated.Get());
       if (result == VK_SUCCESS)
       {
-         api_version = requirements.GetApiVersion();
+         *api_version = requirements.GetApiVersion();
          Validation::Vulkan::WatchInstance(*instance, next_gipa);
          return result;
       }
@@ -159,7 +159,7 @@ VkResult CreateInstance(const VkInstanceCreateInfo& game, const VkInstance* inst
       const VkResult result = create(*reshade.Get());
       if (result == VK_SUCCESS)
       {
-         api_version = requirements.GetApiVersion();
+         *api_version = requirements.GetApiVersion();
          return result;
       }
       Compatibility::ReShade::ReportNoLayer(std::format("the instance with its layer failed ({}): another ReShade is a layer already, or its ReShade.log says why", int(result)));
@@ -169,13 +169,13 @@ VkResult CreateInstance(const VkInstanceCreateInfo& game, const VkInstance* inst
       const VkResult result = create(*requirements.Get());
       if (result == VK_SUCCESS)
       {
-         api_version = requirements.GetApiVersion();
+         *api_version = requirements.GetApiVersion();
          return result;
       }
       Log::Warning("Vulkan: the instance with Luma's requirements failed ({}), creating the game's", int(result));
    }
    const VkApplicationInfo* application = game.pApplicationInfo;
-   api_version = (application && application->apiVersion != 0 ? application->apiVersion : VK_API_VERSION_1_0);
+   *api_version = (application && application->apiVersion != 0 ? application->apiVersion : VK_API_VERSION_1_0);
    return create(game);
 }
 
@@ -520,7 +520,7 @@ VkResult CreateSwapchainKHR(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDev
       if (request.managed && dispatch.frame_generation)
          *swapchain = Effects::FG::Vulkan::CreateSwapchain(dispatch, used_info, window);
       const bool has_provider = request.managed && dispatch.frame_generation && *swapchain != VK_NULL_HANDLE;
-      const VkResult created = has_provider ? VK_SUCCESS : dispatch.create_swapchain(device, &used_info, allocator, swapchain);
+      const VkResult created = (has_provider ? VK_SUCCESS : dispatch.create_swapchain(device, &used_info, allocator, swapchain));
       captured_dxgi = creation_scope.captured_dxgi_swapchain;
       return created;
    };
