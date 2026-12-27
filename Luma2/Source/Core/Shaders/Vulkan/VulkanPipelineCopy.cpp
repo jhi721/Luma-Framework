@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "Shaders/ShaderSpirv.hpp"
+#include "Utils/Hash.hpp"
 #include "Utils/Vulkan/VulkanChain.hpp"
 
 namespace Luma {
@@ -229,7 +230,7 @@ struct Copier
       case VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR: return nullptr;
       // Of the stages
       case VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: // Instead of a module (VK_KHR_maintenance5)
-         return CopyInfo<VkShaderModuleCreateInfo>(info, [&](auto& copy) { copy.pCode = arena.Copy(copy.pCode, copy.codeSize / sizeof(uint32_t)); });
+         return CopyInfo<VkShaderModuleCreateInfo>(info, [&](auto& copy) { copy.pCode = target.code_arena.Copy(copy.pCode, copy.codeSize / sizeof(uint32_t)); });
       case VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT:
          return CopyInfo<VkShaderDescriptorSetAndBindingMappingInfoEXT>(info, [&](auto& copy) { copy.pMappings = CopyMappings(copy.pMappings, copy.mappingCount); });
       case VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO: return CopyInfo<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo>(info);
@@ -537,7 +538,7 @@ std::expected<std::unique_ptr<PipelineCopy>, std::string> CopyPipeline(const VkC
    return copy;
 }
 
-void AddCode(PipelineCopy& copy, const std::function<std::span<const uint32_t>(std::string_view identifier)>& find)
+void AddCode(PipelineCopy& copy, const std::function<StoredCode(std::string_view identifier)>& find)
 {
    bool added = false, all = true;
    for (VkPipelineShaderStageCreateInfo& stage : copy.stages)
@@ -545,12 +546,13 @@ void AddCode(PipelineCopy& copy, const std::function<std::span<const uint32_t>(s
       const std::string_view identifier = Tracking::Vulkan::GetIdentifier(stage);
       if (identifier.empty())
          continue;
-      const std::span<const uint32_t> code = find(identifier);
+      const StoredCode::View view = find(identifier).Read();
+      const std::span<const uint32_t> code = Spirv::GetWords(view);
       all &= !code.empty();
       if (code.empty())
          continue;
       Extract<VkPipelineShaderStageModuleIdentifierCreateInfoEXT>(stage.pNext, VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT);
-      const VkShaderModuleCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .pNext = stage.pNext, .codeSize = code.size_bytes(), .pCode = code.data()};
+      const VkShaderModuleCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .pNext = stage.pNext, .codeSize = code.size_bytes(), .pCode = copy.code_arena.Copy(code.data(), code.size())};
       stage.pNext = copy.arena.Copy(&info, 1);
       added = true;
    }
@@ -561,6 +563,51 @@ void AddCode(PipelineCopy& copy, const std::function<std::span<const uint32_t>(s
    {
       if (info->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR)
          reinterpret_cast<VkPipelineCreateFlags2CreateInfoKHR*>(info)->flags &= ~VkPipelineCreateFlags2KHR(DROPPED_FLAGS);
+   }
+}
+
+void StoreCode(PipelineCopy& copy)
+{
+   std::vector<StoredCode> stored(copy.stages.size());
+   for (size_t i = 0; i < stored.size(); i++)
+   {
+      const VkShaderModuleCreateInfo* const info = Tracking::Vulkan::GetInlineCode(copy.stages[i]);
+      if (!info)
+         continue;
+      const std::span<const uint8_t> code(reinterpret_cast<const uint8_t*>(info->pCode), info->codeSize);
+      stored[i] = KeepCode(Utils::Hash::CRC32(code), code);
+      // The copy keeps its own then
+      if (stored[i].IsEmpty() || copy.stages[i].pNext != info)
+         return;
+   }
+   for (size_t i = 0; i < stored.size(); i++)
+   {
+      if (stored[i].IsEmpty())
+         continue;
+      VkShaderModuleCreateInfo info = *Tracking::Vulkan::GetInlineCode(copy.stages[i]);
+      info.pCode = nullptr;
+      copy.stages[i].pNext = copy.arena.Copy(&info, 1);
+   }
+   copy.stored_code = std::move(stored);
+   copy.code_arena = {};
+}
+
+LoadedStages::LoadedStages(const PipelineCopy& copy) : stages(copy.stages)
+{
+   infos.reserve(copy.stored_code.size());
+   for (size_t i = 0; i < copy.stored_code.size(); i++)
+   {
+      if (copy.stored_code[i].IsEmpty())
+         continue;
+      const std::span<const uint32_t> words = Spirv::GetWords(code.emplace_back(copy.stored_code[i].Read()));
+      if (words.empty())
+      {
+         error = "there's no memory to read its code";
+         return;
+      }
+      VkShaderModuleCreateInfo& info = infos.emplace_back(*Tracking::Vulkan::GetInlineCode(stages[i]));
+      info.pCode = words.data();
+      stages[i].pNext = &info;
    }
 }
 
@@ -597,6 +644,8 @@ std::unique_ptr<PipelineCopy> MergePipeline(std::vector<std::shared_ptr<const Pi
       if (part->rendering && (!merged->rendering || (part->subsets & FRAGMENT_OUTPUT)))
          merged->rendering = part->rendering;
       merged->stages.insert(merged->stages.end(), part->stages.begin(), part->stages.end());
+      merged->stored_code.insert(merged->stored_code.end(), part->stored_code.begin(), part->stored_code.end());
+      merged->stored_code.resize(merged->stages.size());
       merged->uses_descriptor_buffers |= part->uses_descriptor_buffers;
       merged->uses_descriptor_heaps |= part->uses_descriptor_heaps;
       if (!part->left_out.empty())

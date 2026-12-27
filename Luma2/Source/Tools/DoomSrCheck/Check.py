@@ -123,14 +123,14 @@ class View:
         return self.origin + (self.forward + self.right * self.x * (uv[:, :1] * 2 - 1) + self.down * self.y * (uv[:, 1:] * 2 - 1)) * depth[:, None]
 
 
-def get_constants(view, previous, reactive=(1.0, 0.2), scale=(1.0, 1.0), extent=(WIDTH, HEIGHT)):
+def get_constants(view, previous, reactive=(1.0, 0.2, 0.05, 0.0), scale=(1.0, 1.0), extent=(WIDTH, HEIGHT)):
     size = [*extent, 1 / extent[0], 1 / extent[1]]
     high = [size, *previous.rows(), [0, 0, *size[2:]], [0, 0, 1, 0]] + [[0.1] * 4] * 6 + [size, [2, 2, 0.6437894, 0.0074365]]
     low = [[0, 0, -FAR / (FAR - NEAR), -FAR * NEAR / (FAR - NEAR)], view.corner(-1, -1), view.corner(1, -1), [*scale, 1 / scale[0], 1 / scale[1]], view.corner(-1, 1), view.corner(1, 1), [*view.origin, 1]]
     high, low = np.array(high, F32), np.array(low, F32)
     origin = np.append(low[6, :3], 1).astype(np.float64)
     # As TaaInputs.hpp's GetPreviousOrigin
-    return [rows.tobytes() for rows in (high, low, np.array([[*(high[1:4].astype(np.float64) @ origin), 0], [*reactive, 0, 0]], F32))]
+    return [rows.tobytes() for rows in (high, low, np.array([[*(high[1:4].astype(np.float64) @ origin), 0], [*reactive]], F32))]
 
 
 def to_device(depth):
@@ -354,22 +354,40 @@ def check_mask(shaders):
     depth = np.full((1, count, 1), 0.99)
     depth[0, 48:] = 1.0
     view = View([0, 0, 0])
-    textures = lambda exposure: {0: image(depth), 2: image(scene), 3: image(opaque), 4: image(np.full((1, 1, 1), exposure))}
+    still = np.zeros(count)
 
-    def run(exposure=4.0, **options):
-        buffers = {CBUFFER: b"".join(get_constants(view, view, **options))}
-        pixel = shaders["mask_ps"].run(count, buffers, textures(exposure), position)[0][:, 0]
-        compute = shaders["mask_cs"].run(count, buffers, textures(exposure), [np.arange(count, dtype=np.uint32), np.uint32(0), np.uint32(0)])["image"][:, 0]
-        assert np.array_equal(pixel, compute), "the compute shader differs"
-        return pixel
+    def run_both(exposure=4.0, colors=scene, before=still, motion=0.0, **options):
+        """The mask and the reactivity. before: the previous frame's reactivity, motion: how many pixels to the right it is"""
+        buffers = {CBUFFER: b"".join(get_constants(view, view, extent=(count, 1), **options))}
+        textures = {0: image(depth), 2: image(colors), 3: image(opaque), 4: image(np.full((1, 1, 1), exposure)), 5: image(np.reshape(before, (1, count, 1))), 6: image(np.full((1, count, 2), [motion, 0.0]))}
+        pixel = shaders["mask_ps"].run(count, buffers, textures, position)
+        compute = shaders["mask_cs"].run(count, buffers, textures, [np.arange(count, dtype=np.uint32), np.uint32(0), np.uint32(0)])
+        results = [pixel[i][:, 0] for i in (0, 1)]
+        assert all(np.array_equal(result, compute["image", UAV + slot][:, 0]) for result, slot in zip(results, (2, 5))), "the compute shader differs"
+        return results
+
+    def run(*arguments, **options):
+        return run_both(*arguments, **options)[0]
 
     mask = run()
     check("mask: 0.9 for the fire, 0 without transparents, for thin smoke and in the sky", np.allclose(mask, np.repeat([0, 0.9, 0, 0], 16)))
     expected = 8 / 9 - 0.2 / 1.2
-    mask = run(reactive=(1.0, 0.0))
+    mask = run(reactive=(1.0, 0.0, 0.05, 0.0))
     check("mask without a threshold: the exposed and tonemapped difference", np.allclose(mask[16:32], expected, atol=1e-5) and np.allclose(mask[32:48], 0.24 / 1.24 - 0.2 / 1.2, atol=1e-5) and (mask[48:] == 0).all())
-    check("mask: never above 0.9", np.allclose(run(reactive=(4.0, 0.0))[16:32], 0.9))
+    check("mask: never above 0.9", np.allclose(run(reactive=(4.0, 0.0, 0.05, 0.0))[16:32], 0.9))
     check("mask: by the exposure", (run(0.02)[16:32] == 0).all())
+
+    # With the previous frame's
+    follow = (1.0, 0.2, 0.05, 1.0)
+    fire = run_both()[1]
+    check("reactivity: without the threshold, for the next frame", np.allclose(fire[16:32], expected, atol=1e-5) and (fire[48:] == 0).all())
+    check("mask: 0 for what stays, glass and lamps", (run(before=fire, reactive=follow) == 0).all())
+    check("mask: 0 for its edges, a pixel off by the jitter", (run(before=np.roll(fire, 1), reactive=follow) == 0).all())
+    check("mask: 0 for what stays on a surface that moves", (run(before=np.roll(fire, 9), motion=9.0, reactive=follow) == 0).all())
+    check("mask: 0.9 for what appears", np.allclose(run(reactive=follow)[16:32], 0.9))
+    check("mask: 0.9 for what went out, it is still in the history", np.allclose(run(colors=opaque, before=fire, reactive=follow)[17:31], 0.9))
+    check("mask: 0.9 where a surface moves under what doesn't follow it", np.allclose(run(before=fire, motion=20.0, reactive=follow)[16:32], 0.9))
+    check("mask: every transparent with a change of 0", np.allclose(run(before=fire, reactive=(1.0, 0.2, 0.0, 1.0)), run()))
 
 
 def check_exposure(shaders):

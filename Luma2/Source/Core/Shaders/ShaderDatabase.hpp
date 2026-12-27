@@ -13,6 +13,7 @@
 
 #include "Common/Api.hpp"
 #include "Common/ShaderStage.hpp"
+#include "Shaders/ShaderCode.hpp"
 #include "Shaders/ShaderContainer.hpp"
 #include "Shaders/ShaderCompiler.hpp"
 #include "Shaders/ShadersModule.hpp"
@@ -57,7 +58,7 @@ struct Shader
    bool draw_callback = false; // A game's on_shader_draw named it
    std::atomic<uint32_t> objects = 0;
    // Kept for dumping (Development and Test builds) and patching (Shaders::Patching, which patches again after a change)
-   Bytecode bytecode;
+   StoredCode bytecode;
 #if DEVELOPMENT
    Reflection reflection;
    // The trace's per shader actions: the variant (or the original) its binds take until cleared, its draws don't run, or draw purple

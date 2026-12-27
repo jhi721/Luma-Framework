@@ -83,7 +83,7 @@ std::string CheckVulkan([[maybe_unused]] uint32_t hash, const CompiledShader& co
    const Database::Shader* original = Database::Find(hash);
    if (!original || !original->bindings.found)
       return errors;
-   const std::optional<Spirv::Module> game = Spirv::Reflect(original->bytecode, compiled.stage);
+   const std::optional<Spirv::Module> game = Spirv::Reflect(original->bytecode.Read(), compiled.stage);
    if (!game)
       return compiled.stage ? std::format("it's a {} shader, and the game's module has no entry point of that stage\n", Spirv::GetTarget(*compiled.stage)) : "the game's SPIR-V can't be read\n";
    const auto is_storage_buffer = [](const Spirv::Module& shader, const Container::Binding& binding) {

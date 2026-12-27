@@ -315,13 +315,13 @@ bool DisassembleSlots(std::span<const uint8_t> bytecode, ShaderStage stage, std:
 
 // Reflection first: it answers in microseconds. The cache only keeps what the slow disassembly fallback found, so creating
 // shaders (thousands while a game loads) does no file I/O for the ones with reflection data.
-Reflection Reflect(const Shader& shader)
+Reflection Reflect(const Shader& shader, std::span<const uint8_t> bytecode)
 {
    Reflection reflection;
-   if (ReflectSlots(shader.bytecode, shader.stage, reflection))
+   if (ReflectSlots(bytecode, shader.stage, reflection))
    {
       reflection.found = true;
-      reflection.constant_buffer_layouts = Compiler::ReflectConstantBuffers(shader.bytecode);
+      reflection.constant_buffer_layouts = Compiler::ReflectConstantBuffers(bytecode);
       return reflection;
    }
    if (const std::optional<std::string> text = Cache::ReadReflection(shader.hash))
@@ -333,7 +333,7 @@ Reflection Reflect(const Shader& shader)
       }
    }
    reflection = {};
-   reflection.found = DisassembleSlots(shader.bytecode, shader.stage, shader.target, reflection);
+   reflection.found = DisassembleSlots(bytecode, shader.stage, shader.target, reflection);
    // Every slot then, so nothing is hidden
    if (!reflection.found)
    {
@@ -494,17 +494,17 @@ Shader& FindOrAdd(ShaderStage stage, std::span<const uint8_t> bytecode, uint32_t
    added->draw_callback = Game::Registry::FindDrawCallback(hash) != nullptr || Game::Registry::FindD3D12DrawCallback(hash) != nullptr ||
       Game::Registry::FindVulkanDrawCallback(hash) != nullptr;
 #if DEVELOPMENT || TEST
-   added->bytecode.assign(bytecode.begin(), bytecode.end());
+   added->bytecode = KeepCode(hash, bytecode);
 #else
    if (Patching::IsNeeded())
-      added->bytecode.assign(bytecode.begin(), bytecode.end());
+      added->bytecode = KeepCode(hash, bytecode);
 #endif
 #if DEVELOPMENT
    if (is_spirv)
       ReflectSpirv(*added, std::move(module));
    else
    {
-      added->reflection = Reflect(*added);
+      added->reflection = Reflect(*added, bytecode);
       added->signature = Container::GetSignature(bytecode);
       added->bindings = Container::GetBindings(bytecode);
       CheckLumaSpace(*added);
@@ -584,14 +584,18 @@ void QueueDumps()
 
 std::filesystem::path Dump(const Shader& shader)
 {
+   const StoredCode::View view = shader.bytecode.Read();
+   const std::span<const uint8_t> bytecode = view;
+   if (bytecode.empty())
+      return {};
    const std::filesystem::path directory = System::Paths::GetShaderDump();
    std::error_code error;
    std::filesystem::create_directories(directory, error);
    // With DXVK's key, which a replacement file has in its name the same way
    const std::wstring key = shader.dxvk_key.empty() ? std::wstring() : L"_" + std::wstring(shader.dxvk_key.begin(), shader.dxvk_key.end());
-   const std::filesystem::path path = directory / std::format(L"0x{:08X}{}{}{}.{}", shader.hash, key, shader.target.empty() ? L"" : L".", std::wstring(shader.target.begin(), shader.target.end()), Spirv::IsSpirv(shader.bytecode) ? L"spv" : L"cso");
+   const std::filesystem::path path = directory / std::format(L"0x{:08X}{}{}{}.{}", shader.hash, key, shader.target.empty() ? L"" : L".", std::wstring(shader.target.begin(), shader.target.end()), Spirv::IsSpirv(bytecode) ? L"spv" : L"cso");
    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
-   stream.write(reinterpret_cast<const char*>(shader.bytecode.data()), std::streamsize(shader.bytecode.size()));
+   stream.write(reinterpret_cast<const char*>(bytecode.data()), std::streamsize(bytecode.size()));
    if (!stream)
    {
       Log::Warning("Shaders: couldn't dump {}", Utils::Strings::ToUtf8(path));

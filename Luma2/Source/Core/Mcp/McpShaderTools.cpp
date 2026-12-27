@@ -373,7 +373,8 @@ std::string DumpShader(const Request& request)
       reply.dxvk_key = shader->dxvk_key;
    if (GetBool(request, "decompile"))
    {
-      Shaders::Decompiler::Result result = Shaders::Decompiler::Decompile(*hash, "original", shader->bytecode);
+      const Shaders::StoredCode::View original = shader->bytecode.Read();
+      Shaders::Decompiler::Result result = Shaders::Decompiler::Decompile(*hash, "original", {original.Get().begin(), original.Get().end()});
       reply.decompiler = std::move(result.tool);
       if (result.state == Shaders::Decompiler::State::Ready)
          reply.decompiled = Utils::Strings::ToUtf8(Shaders::Decompiler::GetFile(*hash, "original"));

@@ -1115,10 +1115,14 @@ void DrawDisassemblyTab(const Event& event)
    if (cached_disasm_key != key)
    {
       cached_disasm_key = key;
+      Shaders::StoredCode::View original;
       std::span<const uint8_t> bytecode;
       std::shared_ptr<const Shaders::CompiledShader> variant;
       if (disasm_source == 0 && live)
-         bytecode = live->bytecode;
+      {
+         original = live->bytecode.Read();
+         bytecode = original;
+      }
       else if (disasm_source == 1)
       {
          variant = GetShownCompiledShader(shader->hash, Shaders::Variants::Source::Patch);
@@ -1213,7 +1217,10 @@ void DrawHlslTab(const Event& event)
    {
       Shaders::Bytecode bytes;
       if (hlsl_source == 0 && live)
-         bytes = live->bytecode;
+      {
+         const Shaders::StoredCode::View original = live->bytecode.Read();
+         bytes.assign(original.Get().begin(), original.Get().end());
+      }
       else if (hlsl_source == 1)
       {
          if (const auto variant = GetShownCompiledShader(shader->hash, Shaders::Variants::Source::Patch))

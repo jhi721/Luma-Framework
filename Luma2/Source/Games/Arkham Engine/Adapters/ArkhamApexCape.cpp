@@ -118,9 +118,10 @@ void History::Capture(const D3D11::Call& call, ID3D11Resource* depth)
    {
       // UseLumaDXP retains the original shader bytecode in all configurations.
       const auto* shader = Shaders::Database::Find(call.hashes[size_t(ShaderStage::Vertex)]);
-      if (!shader || shader->bytecode.empty() || call.variant_stages.Has(ShaderStage::Vertex))
+      if (!shader || shader->bytecode.IsEmpty() || call.variant_stages.Has(ShaderStage::Vertex))
          return;
-      const auto& code = shader->bytecode;
+      const Shaders::StoredCode::View view = shader->bytecode.Read();
+      const std::span<const uint8_t> code = view;
       const D3D11_SO_DECLARATION_ENTRY position{0, "SV_Position", 0, 0, 4, 0};
       constexpr UINT stride = 16;
       if (FAILED(call.device->CreateGeometryShaderWithStreamOutput(code.data(), code.size(), &position, 1, &stride, 1,

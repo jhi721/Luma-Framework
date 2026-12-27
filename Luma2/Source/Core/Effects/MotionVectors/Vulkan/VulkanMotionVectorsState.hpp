@@ -21,6 +21,7 @@
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectors.hpp"
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectorsModule.hpp"
 #include "Resources/Vulkan/VulkanResourceAllocator.hpp"
+#include "Shaders/ShaderCode.hpp"
 #include "Shaders/ShaderMotionVectorsSpirv.hpp"
 #include "Shaders/ShaderTypes.hpp"
 #include "Shaders/Vulkan/VulkanPipelineCopy.hpp"
@@ -198,7 +199,7 @@ struct State
    bool destroyed = false;
 
    std::mutex shaders_mutex; // Never held with another lock
-   std::unordered_map<uint32_t, std::vector<uint32_t>> shaders; // The game's code by hash: vertex and pixel shaders
+   std::unordered_map<uint32_t, Shaders::StoredCode> shaders; // The game's code by hash: vertex and pixel shaders
    std::unordered_set<uint32_t> depth_writers; // Pixel shaders
    std::unordered_set<uint32_t> draw_index_readers; // Vertex shaders
    std::map<std::pair<uint32_t, bool>, ShaderRecord> records; // By hash, and whether with previous vertices

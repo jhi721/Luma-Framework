@@ -3,6 +3,7 @@
 #include "Draw/Draw.hpp"
 #include "Effects/FrameGeneration/FrameGeneration.hpp"
 #include "Effects/RCAS/Vulkan/VulkanRcas.hpp"
+#include "Effects/SMAA/Vulkan/VulkanSmaa.hpp"
 #include "Effects/SuperResolution/SuperResolutionKeys.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanSuperResolution.hpp"
 #include "Effects/XeGTAO/Vulkan/VulkanXeGTAO.hpp"
@@ -93,6 +94,8 @@ struct Luma::Game::GameDeviceData
    bool upscaled_previous = false; // The one before
    uint64_t upscaled_frame = 0;
    uint64_t exposure_frame = 0; // 0: never written
+   uint64_t reactivity_frame = 0; // The same
+   uint32_t reactivity_index = 0; // Of REACTIVITY_TEXTURES, the last one that was written
    VkImage depth_of_field_scene = VK_NULL_HANDLE; // What the depth of field drew into this frame, null without it
    bool has_scene_copy = false; // Of that image, from before it
    bool generates = false; // This frame has frame generation's inputs, until its final pass
@@ -105,6 +108,9 @@ struct Luma::Game::GameDeviceData
    Doom::SceneTwin scene; // Of the upscaler, then of the last motion blur, until the tonemap
    std::optional<Doom::ImageTwin> canvas; // Of the last tonemap, until the next final pass
    CanvasFallback canvas_fallback = CanvasFallback::NoTonemap; // The same
+   bool fills_canvas = false; // The last tonemap drew the whole of it
+   Image tonemap_depth; // Of the last tonemap, for SMAA
+   bool has_smaa = false; // "doom_smaa" has the canvas, from the game's SMAA edges to its blend
    bool has_visibility = false; // Luma's ambient occlusion, from the game's SSDO to the pass that reads it
    Image velocity; // The game's, from its map of the largest ones to the SSDO
    Doom::AoHistory occlusion_history;
@@ -120,6 +126,8 @@ struct Luma::Game::GameDeviceData
    std::atomic<uint32_t> resets = 0;
    std::atomic<CanvasFallback> last_canvas_fallback = CanvasFallback::NoTonemap;
    std::atomic<uint32_t> canvases = 0; // Final passes that read Luma's
+   std::atomic<uint32_t> smaa_frames = 0;
+   std::atomic<uint32_t> smaa_predicated = 0;
    std::atomic<SceneFallback> last_scene_fallback = SceneFallback::NoUpscaler;
    std::atomic<uint32_t> scenes = 0; // Tonemaps that read Luma's
 };
@@ -128,11 +136,12 @@ namespace {
 constexpr std::string_view DESCRIPTION =
    "Luma for \"DOOM\" (2016) is developed by DristoforColumb and is open source and free.\n"
    "It adds HDR, replaces the game's TAA with DLSS, FSR 3/4, XeSS or Luma TAA upscaling and its Directional Occlusion with XeGTAO or GT-VBAO, and adds DLSS, FSR and XeSS frame generation.\n"
+   "With the game's SMAA it uses Luma's own SMAA instead.\n"
    "It needs the game's Vulkan renderer (DOOMx64vk.exe).\n"
    "Set Anti-Aliasing to TSSAA (8TX) and Resolution Scale to 100% in the game's video settings for DLSS, FSR, XeSS and Luma TAA, and enable Directional Occlusion Quality for XeGTAO and GT-VBAO.\n"
    "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
    "Thanks to the Luma team and contributors.";
-constexpr std::string_view CREDITS[] = {"DristoforColumb", "XeGTAO (Intel)", "GT-VBAO (Mirko Salm)", "AMD FidelityFX (RCAS + FSR)", "NVIDIA NGX (DLSS)", "Intel XeSS"};
+constexpr std::string_view CREDITS[] = {"DristoforColumb", "SMAA (Iryoku)", "XeGTAO (Intel)", "GT-VBAO (Mirko Salm)", "AMD FidelityFX (RCAS + FSR)", "NVIDIA NGX (DLSS)", "Intel XeSS"};
 constexpr Game::Link LINKS[] = {{"Join our \"HDR Den\" Discord", "https://discord.gg/J9fM3EVuEZ"}, {"Contribute on Github", "https://github.com/Filoppi/Luma-Framework"}};
 
 // The game's archive has each shader twice, the second one built with AMD's extensions
@@ -143,6 +152,10 @@ constexpr Hashes DEPTH_OF_FIELD = {0x01A85E21, 0x601BFA0C}; // Its first pass, a
 constexpr Hashes DEPTH_OF_FIELD_CS = {0x35883B5C, 0xB9BA5B8D};
 constexpr Hashes TONEMAP = {0xF600527E, 0x8E5C37DB};
 constexpr Hashes TONEMAP_CS = {0xCB514BD3, 0xA45A133F};
+// The game's SMAA, after the tonemap: from its target 1 into its target 0, which the final pass reads then
+constexpr Hashes SMAA_EDGES = {0x80C25EDF, 0x579BCF20};
+constexpr Hashes SMAA_WEIGHTS = {0xA9EBDA59, 0xCE583B60};
+constexpr Hashes SMAA_BLEND = {0xABD6644B, 0xA93BA713};
 constexpr Hashes FINAL = {0x49CBC37F, 0x7084C05A};
 constexpr Hashes FINAL_CS = {0xD57DFEB6, 0x0E532E71};
 // The SSDO at low, medium and high quality, with the same bindings
@@ -163,6 +176,7 @@ constexpr Hashes VIDEO = {0x337E3D53, 0xEA7F2585};
 constexpr std::array<uint32_t, 4> VIDEO_BLEND = {0x3F9B321E, 0x9B4668E9, 0xB8011355, 0x3C78F6E3}; // Added to the UI or the world, or in a color
 
 float RenderScale = 1.f;
+int32_t SmaaEnable = 1; // 0 or 1
 float RcasSharpness = 0.f;
 int32_t AmbientOcclusion = int32_t(Doom::AmbientOcclusion::XeGTAO);
 #if DEVELOPMENT
@@ -172,6 +186,7 @@ int32_t AoDenoisePasses = int32_t(Doom::AO_DENOISE_PASSES);
 int32_t ReactiveMask = 1; // 0 or 1
 float ReactiveScale = 1.f; // AMD's defaults
 float ReactiveThreshold = 0.2f;
+float ReactiveChange = 0.05f;
 int32_t SceneColor16 = 1; // 0 or 1
 int32_t TonemapCanvas16 = 1; // 0 or 1
 int32_t MvDebugView = Trace::DebugDraw::MV_VIEW_OFF;
@@ -180,7 +195,8 @@ constexpr std::array<std::string_view, 3> MV_VIEW_LABELS = {"Off", "Motion Vecto
 #else
 constexpr int32_t ReactiveMask = 1;
 constexpr float ReactiveScale = 1.f;
-constexpr float ReactiveThreshold = 0.2f; // Marks 1 to 3% of the geometry in a scene with fog and smoke
+constexpr float ReactiveThreshold = 0.2f;
+constexpr float ReactiveChange = 0.05f; // Since the previous frame. Without it static glass and lamps lose their history.
 constexpr int32_t SceneColor16 = 1;
 constexpr int32_t TonemapCanvas16 = 1;
 constexpr Doom::AoTuning AoScale;
@@ -631,7 +647,7 @@ struct SceneInputs
 std::expected<SceneInputs, Fallback> DrawSceneInputs(const Call& call, bool upscales, bool generates)
 {
    const VkCommandBuffer commands = call.command_buffer;
-   Doom::TaaInputs constants = {.reactive_scale = ReactiveScale, .reactive_threshold = ReactiveThreshold};
+   Doom::TaaInputs constants = {.reactive_scale = ReactiveScale, .reactive_threshold = ReactiveThreshold, .reactive_change = ReactiveChange};
    if (!ReadConstants(call, 0, &constants.high) || !ReadConstants(call, 1, &constants.low))
       return std::unexpected(Fallback::Inputs);
    scaling.output_size = Math::uint2{uint32_t(constants.high.tex_size.x), uint32_t(constants.high.tex_size.y)};
@@ -737,6 +753,9 @@ bool DrawNative(const Call& call, const Image& output, const Image& target)
    return true;
 }
 
+// What the reactive mask compares with in the next frame
+constexpr std::array<uint64_t, 2> REACTIVITY_TEXTURES = {"doom_reactivity_even"_h, "doom_reactivity_odd"_h};
+
 Fallback DrawSuperResolution(const Call& call, const SceneInputs& scene, VkImage depth_of_field_scene)
 {
    auto& game = *call.device_data->game;
@@ -760,7 +779,14 @@ Fallback DrawSuperResolution(const Call& call, const SceneInputs& scene, VkImage
 
    if (mask)
    {
-      std::array<Image, 5> sources = {images.depth, images.velocity, images.scene, images.opaque, exposure};
+      const uint32_t index = game.reactivity_index ^ 1;
+      const auto reactivity = GetTexture(call.device, REACTIVITY_TEXTURES[index], scene.render_size, VK_FORMAT_R8_UNORM);
+      const auto previous = GetTexture(call.device, REACTIVITY_TEXTURES[index ^ 1], scene.render_size, VK_FORMAT_R8_UNORM);
+      if (!reactivity || !previous)
+         return Fallback::Failed;
+      Doom::TaaInputs constants = scene.constants;
+      constants.has_reactivity = game.reactivity_frame != 0 && frame - game.reactivity_frame <= MAX_FRAME_GAP && !previous->created ? 1.f : 0.f;
+      std::array<Image, 7> sources = {images.depth, images.velocity, images.scene, images.opaque, exposure, *previous, scene.motion_vectors};
       // Of another image it was after the last frame's TAA ("r_dofTAA 0"): not in this scene
       if (depth_of_field_scene == images.scene.image)
       {
@@ -768,8 +794,13 @@ Fallback DrawSuperResolution(const Call& call, const SceneInputs& scene, VkImage
          const Image copy = game.has_scene_copy ? FindLumaImage(call, "doom_scene_copy"_h) : Image();
          sources[2] = copy ? copy : images.opaque;
       }
-      const Draw::Vulkan::Inputs inputs = {.sources = sources, .constants = std::as_bytes(std::span(&scene.constants, 1)), .linear_first = true};
-      const bool drew = DrawPass(call, {.pixel_shader = "DOOM_SRMask_PS"_h, .compute_shader = "DOOM_SRMask_CS"_h, .inputs = inputs, .targets = {*mask}, .registers = {2}, .size = scene.render_size});
+      const Draw::Vulkan::Inputs inputs = {.sources = sources, .constants = std::as_bytes(std::span(&constants, 1)), .linear_first = true};
+      const bool drew = DrawPass(call, {.pixel_shader = "DOOM_SRMask_PS"_h, .compute_shader = "DOOM_SRMask_CS"_h, .inputs = inputs, .targets = {*mask, *reactivity}, .registers = {2, 5}, .size = scene.render_size});
+      if (drew)
+      {
+         game.reactivity_index = index;
+         game.reactivity_frame = frame;
+      }
       if (uses_mask && !drew)
          return Fallback::Failed;
    }
@@ -958,16 +989,15 @@ DrawResult VelocityTiles(const Call& call)
    return DrawResult::None;
 }
 
-// In the layout it has at the SSDO. Null without one that fits the depth.
-Image TakeVelocity(const Call& call, Math::uint2 size)
+// An image that an earlier pass had bound, in the layout it has now. Null if it doesn't have the size.
+Image FollowImage(const Call& call, Image image, Math::uint2 size)
 {
-   Image velocity = std::exchange(call.device_data->game->velocity, {});
    const auto* dispatch = Hooks::Vulkan::FindDeviceCached(call.command_buffer);
    const auto* recorded = dispatch ? Tracking::Vulkan::FindCommandBuffer(*dispatch, call.command_buffer) : nullptr;
-   if (!velocity || !recorded || velocity.samples != VK_SAMPLE_COUNT_1_BIT || GetSize2D(velocity) != size)
+   if (!image || !recorded || image.samples != VK_SAMPLE_COUNT_1_BIT || GetSize2D(image) != size)
       return {};
-   velocity.layout = Tracking::Vulkan::FindLayout(*dispatch->objects, recorded->state, velocity.image, velocity.range).value_or(velocity.layout);
-   return velocity;
+   image.layout = Tracking::Vulkan::FindLayout(*dispatch->objects, recorded->state, image.image, image.range).value_or(image.layout);
+   return image;
 }
 
 // At half the scene's size, accumulated over the frames, then in "doom_ao", as large as the scene's targets, and in the game's own target of half
@@ -1003,7 +1033,7 @@ AoFallback DrawAmbientOcclusion(const Call& call, Doom::AmbientOcclusion method)
       .index = call.device_data->GetFrameInfo().timing.frame_index});
    view->params.noise_index = history.GetNoiseIndex();
    ambient_occlusion.restarts += temporal.reset;
-   const Image velocity = TakeVelocity(call, full_size);
+   const Image velocity = FollowImage(call, std::exchange(call.device_data->game->velocity, {}), full_size);
    ambient_occlusion.has_velocity = bool(velocity);
    if (velocity)
       view->inputs.velocity_scale = {low.resolution_scale.z, low.resolution_scale.w};
@@ -1146,7 +1176,11 @@ CanvasFallback DrawTonemap(const Call& call, const TonemapCall& tonemap, const I
          Draw::Vulkan::DrawFullscreen(call.command_buffer, {.vertex_shader = "Copy_VS"_h, .pixel_shader = "DOOM_TonemapDither_PS"_h, .inputs = {.sources = {&canvas_source, 1}}, .target = target, .viewport_size = drawn});
    if (!drew)
       return CanvasFallback::Failed;
-   call.device_data->game->canvas = GetTwin(call, *canvas, target);
+   constexpr uint32_t DEPTH = 16;
+   auto& game = *call.device_data->game;
+   game.canvas = GetTwin(call, *canvas, target);
+   game.fills_canvas = drawn == GetSize2D(target);
+   game.tonemap_depth = FindImage(call, GetTonemapBinding(call, DEPTH));
    return CanvasFallback::None;
 }
 
@@ -1170,6 +1204,7 @@ DrawResult Tonemap(const Call& call)
    }
    game.has_scene = true;
    game.canvas.reset();
+   game.has_smaa = false;
    game.canvas_fallback = CanvasFallback::Off;
    std::optional<SceneTextures> scene;
    if (game.scene.drawn)
@@ -1194,6 +1229,77 @@ DrawResult Tonemap(const Call& call)
       DropScene(game, SceneFallback::Failed);
    game.scenes += scene && drew;
    return drew ? DrawResult::Replaced : DrawResult::None;
+}
+
+// ---- SMAA, in place of the game's ----
+
+// The canvas, if the game's image has the same color
+Image FindCanvas(const Call& call, const Image& game_image)
+{
+   const Image canvas = FindLumaImage(call, "doom_canvas"_h);
+   return canvas && game_image && Doom::IsTwinOf(call.device_data->game->canvas, GetTwin(call, canvas, game_image)) ? canvas : Image();
+}
+
+// Raises SMAA's threshold away from the depth's edges. Null without a depth that fits.
+Image DrawPredication(const Call& call, Math::uint2 size)
+{
+   Image depth = FollowImage(call, std::exchange(call.device_data->game->tonemap_depth, {}), size);
+   if (!depth)
+      return {};
+   depth.range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+   const auto edgeness = GetTexture(call.device, "doom_smaa_predication"_h, size, VK_FORMAT_R16_SFLOAT);
+   if (!edgeness || !Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "DOOM_SMAAPredication"_h, .inputs = {.sources = {&depth, 1}}, .outputs = {*edgeness}, .groups = GetGroups(size)}))
+      return {};
+   return *edgeness;
+}
+
+// All of SMAA, from the canvas to "doom_smaa". The game's own draws if it can't: without the canvas, or below the full resolution, where the rest
+// of the image is an old one's.
+DrawResult SmaaEdges(const Call& call)
+{
+   TrapDraw(call);
+   auto& game = *call.device_data->game;
+   game.has_smaa = false;
+   if (SmaaEnable == 0 || !game.fills_canvas)
+      return DrawResult::None;
+   const Image canvas = FindCanvas(call, FindImage(call, 1));
+   if (!canvas)
+      return DrawResult::None;
+   const Math::uint2 size = GetSize2D(canvas);
+   const auto output = GetTexture(call.device, "doom_smaa"_h, size, VK_FORMAT_R16G16B16A16_SFLOAT);
+   if (!output)
+      return DrawResult::None;
+   const Image predication = DrawPredication(call, size);
+   game.has_smaa = Effects::SMAA::Vulkan::Draw(call.command_buffer, canvas, *output, {.area_texture = Effects::SMAA::AreaTexture::SharpU, .gamma_encoded = true}, {}, predication);
+   game.smaa_frames += game.has_smaa;
+   game.smaa_predicated += game.has_smaa && predication;
+   return game.has_smaa ? DrawResult::Replaced : DrawResult::None;
+}
+
+DrawResult SmaaWeights(const Call& call)
+{
+   TrapDraw(call);
+   return call.device_data->game->has_smaa ? DrawResult::Replaced : DrawResult::None;
+}
+
+// Luma's result to the game's target, for what else reads it, and to the final pass
+DrawResult SmaaBlend(const Call& call)
+{
+   TrapDraw(call);
+   auto& game = *call.device_data->game;
+   if (!std::exchange(game.has_smaa, false))
+      return DrawResult::None;
+   const Image source = FindImage(call, 3);
+   const Image target = DB::Vulkan::FindBoundTarget(call.command_buffer, 0);
+   const Image output = FindLumaImage(call, "doom_smaa"_h);
+   if (output && target && FindCanvas(call, source) &&
+      Draw::Vulkan::DrawFullscreen(call.command_buffer, {.vertex_shader = "Copy_VS"_h, .pixel_shader = "DOOM_TonemapDither_PS"_h, .inputs = {.sources = {&output, 1}}, .target = target}))
+   {
+      game.canvas = GetTwin(call, output, target);
+      return DrawResult::Replaced;
+   }
+   // The game's edges and weights weren't drawn: its blend would read old ones
+   return source && target && CopyImage(call, source, target) ? DrawResult::Replaced : DrawResult::None;
 }
 
 struct FinalCall
@@ -1223,8 +1329,14 @@ bool DrawFinal(const Call& call, std::string_view name, const FinalCall& final_p
 // shows this frame's.
 CanvasFallback DrawFinalFromCanvas(const Call& call, const FinalCall& final_pass, const std::optional<Doom::ImageTwin>& drawn, Image& canvas)
 {
-   const Image texture = FindLumaImage(call, "doom_canvas"_h);
-   if (!texture || !Doom::IsTwinOf(drawn, GetTwin(call, texture, final_pass.canvas)))
+   Image texture;
+   for (const uint64_t name : {"doom_canvas"_h, "doom_smaa"_h})
+   {
+      const Image image = FindLumaImage(call, name);
+      if (image && Doom::IsTwinOf(drawn, GetTwin(call, image, final_pass.canvas)))
+         texture = image;
+   }
+   if (!texture)
       return CanvasFallback::OtherImage;
    // The pass covers its whole target
    const Math::uint2 target_size = GetSize2D(final_pass.target);
@@ -1429,6 +1541,16 @@ const Setting SETTINGS[] = {
       .source = Binding{&RenderScale},
    },
    {
+      .key = "SMAAEnable",
+      .label = "SMAA Enable",
+      .tooltip = "Replaces the game's SMAA with Luma's (sharper, more complete edges; requires Anti-Aliasing set to SMAA or SMAA (1TX) in the game's video settings; not used with DLSS/FSR/XeSS or Luma TAA).",
+      .category = "Anti-Aliasing",
+      .game_table = "AntiAliasing",
+      .default_value = true,
+      .source = Binding{&SmaaEnable},
+      .live = true,
+   },
+   {
       .key = "RCASSharpness",
       .label = "RCAS Sharpness",
       .tooltip = "Sharpening applied on top of anti-aliasing (0 = off).",
@@ -1477,6 +1599,20 @@ const Setting SETTINGS[] = {
       .range = Range{0.f, 1.f},
       .format = "%.2f",
       .source = Binding{&ReactiveThreshold},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "ReactiveChange",
+      .label = "Reactive Change",
+      .tooltip = "Only transparents whose reactivity changed by this much since the previous frame are in the mask.\n0: all of them, static glass and lamps too. Not saved.",
+      .category = "Anti-Aliasing",
+      .game_table = "AntiAliasing",
+      .visibility = Settings::Visibility::Development,
+      .default_value = 0.05f,
+      .range = Range{0.f, 1.f},
+      .format = "%.2f",
+      .source = Binding{&ReactiveChange},
       .live = true,
       .save_value = KeepDefault,
    },
@@ -1806,6 +1942,7 @@ void DrawDevelopment(DeviceData& data)
    UI::Widgets::Property("Resets", std::format("{}", game.resets.load()));
    UI::Widgets::Property("16 bit scene", std::format("{} tonemaps, the game's in the last one because of: {}", game.scenes.load(), Doom::SCENE_FALLBACK_NAMES[size_t(game.last_scene_fallback.load())]));
    UI::Widgets::Property("16 bit canvas", std::format("{} final passes, the game's in the last one because of: {}", game.canvases.load(), CANVAS_FALLBACK_NAMES[size_t(game.last_canvas_fallback.load())]));
+   UI::Widgets::Property("SMAA", std::format("{} frames, {} with predication", game.smaa_frames.load(), game.smaa_predicated.load()));
    UI::Widgets::Property("Ambient occlusion", std::format("SSDO pass {}, velocity {}, {} restarts of its history, falls back because of: {}", ambient_occlusion.has_ssdo.load(), ambient_occlusion.has_velocity.load(), ambient_occlusion.restarts.load(), Doom::AO_FALLBACK_NAMES[size_t(ambient_occlusion.fallback.load())]));
    UI::Widgets::Property("Paused", IsPaused() ? "yes: no frames are generated" : "no");
 }
@@ -1885,6 +2022,7 @@ void Luma::Game::Init()
       {.name = "DOOM_Tonemap_CS", .file = "Luma_DOOM_Tonemap.hlsl", .target = "cs_5_0", .defines = COMPUTE},
       {.name = "DOOM_Final_PS", .file = "Luma_DOOM_Final.hlsl", .target = "ps_5_0", .defines = PIXEL},
       {.name = "DOOM_Final_CS", .file = "Luma_DOOM_Final.hlsl", .target = "cs_5_0", .defines = COMPUTE},
+      {.name = "DOOM_SMAAPredication", .file = "Luma_DOOM_SMAAPredication.cs_5_0.hlsl", .target = "cs_5_0"},
       {.name = "DOOM_SRInputs_PS", .file = "Luma_DOOM_SRInputs.hlsl", .target = "ps_5_0", .entry = "inputs_ps"},
       {.name = "DOOM_SRInputs_CS", .file = "Luma_DOOM_SRInputs.hlsl", .target = "cs_5_0", .entry = "inputs_cs"},
       {.name = "DOOM_SRScaled_PS", .file = "Luma_DOOM_SRInputs.hlsl", .target = "ps_5_0", .entry = "scaled_ps"},
@@ -1914,12 +2052,14 @@ void Luma::Game::Init()
    for (const auto& shader : CUSTOM_SHADERS)
       Shaders::Files::AddCustom(shader);
    // Each is written again in every frame that reads it, or in the one before
-   for (const auto name : {"doom_motion_vectors", "doom_depth", "doom_reactive", "doom_scene_copy", "doom_output", "doom_canvas", "doom_upscaled", "doom_velocity_depth", "doom_velocity_tiles", "doom_ao_depth", "doom_ao_normals", "doom_ao_motion", "doom_ao_occlusion", "doom_ao"})
+   for (const auto name : {"doom_motion_vectors", "doom_depth", "doom_reactive", "doom_reactivity_even", "doom_reactivity_odd", "doom_scene_copy", "doom_output", "doom_canvas", "doom_smaa", "doom_smaa_predication", "doom_upscaled", "doom_velocity_depth", "doom_velocity_tiles", "doom_ao_depth", "doom_ao_normals", "doom_ao_motion", "doom_ao_occlusion", "doom_ao"})
       DB::RegisterRuntimeTexture(name, DB::Invalidation::SwapchainResize | DB::Invalidation::RenderResolutionChange | DB::Invalidation::Idle);
    // The last frame's, whatever its size was
    DB::RegisterRuntimeTexture("doom_exposure", DB::Invalidation::SwapchainResize | DB::Invalidation::Idle);
 
+   Effects::SMAA::SetFeatures({.morphological_edges = true, .edgeness_predication = true});
    SetOptions(Options{
+      .smaa = true,
       .xegtao = true,
       // For Render Scale alone: sharper mips, and copies of the game's descriptor sets (Draw::Vulkan::DrawOriginal)
       .samplers = {.upgrade = true, .bias_only = true},
@@ -1956,6 +2096,9 @@ void Luma::Game::Init()
                                       {DEPTH_OF_FIELD_CS, DepthOfField},
                                       {TONEMAP, Tonemap},
                                       {TONEMAP_CS, Tonemap},
+                                      {SMAA_EDGES, SmaaEdges},
+                                      {SMAA_WEIGHTS, SmaaWeights},
+                                      {SMAA_BLEND, SmaaBlend},
                                       {FINAL, Final},
                                       {FINAL_CS, Final},
                                       {MOTION_BLUR, MotionBlur},
@@ -1986,6 +2129,9 @@ void Luma::Game::Init()
       {"Gaussian Blur", GAUSSIAN_BLUR},
       {"Tonemap", TONEMAP},
       {"Tonemap CS", TONEMAP_CS},
+      {"SMAA Edges", SMAA_EDGES},
+      {"SMAA Weights", SMAA_WEIGHTS},
+      {"SMAA Blend", SMAA_BLEND},
       {"Final", FINAL},
       {"Final CS", FINAL_CS},
       {"Video", VIDEO},
