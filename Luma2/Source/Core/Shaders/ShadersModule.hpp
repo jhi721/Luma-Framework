@@ -66,7 +66,8 @@ void AddRequests(CompiledShader& compiled, const Spirv::Module& module, const Sp
 // Hashes with a replacement file, from the scans so far
 bool HasReplacementFile(uint32_t hash);
 
-// Presenting thread: every device's store compiles what changed (from the cache when it can) and publishes at a later present
+// Presenting thread: every device's store compiles what changed (from the cache when it can) and publishes at a later present. One that is compiling
+// starts again after it.
 void Reload();
 // Any thread.
 bool IsCompiling();

@@ -555,6 +555,7 @@ System::Jobs::Outcome Publish(const std::shared_ptr<Store>& alive, Build build, 
    if (store.reload_pending)
    {
       store.reload_pending = false;
+      ClearProcessBuilds(); // The one that ended stored what was read before the request
       StartBuild(alive);
    }
    return outcome;
@@ -877,7 +878,7 @@ bool IsCompiling()
 
 void Reload()
 {
-   if (!builds || IsCompiling())
+   if (!builds)
       return;
    ClearProcessBuilds();
    for (const std::shared_ptr<Store>& store : GetStores())
