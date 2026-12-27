@@ -41,7 +41,7 @@ namespace {
 constexpr uint32_t ALIGNMENT = 256;
 
 constexpr uint64_t PRESENT_WAIT_NS = 2'000'000'000;
-// Before something the GPU may use is destroyed: a wait that gave up would free it under a slow GPU. A lost device ends it.
+// Before destroying: a wait that gave up would free what a slow GPU still uses. A lost device ends it.
 constexpr uint64_t DESTROY_WAIT_NS = UINT64_MAX;
 
 // Two shaders take the helper about a second. An error of it ends the wait too.
@@ -57,7 +57,7 @@ std::unexpected<std::string> Failed(const char* function, VkResult result)
    return std::unexpected(std::format("{} failed ({})", function, int32_t(result)));
 }
 
-// Which of the database's constant buffers one in Luma's set is: Luma's own by their slots, as in every shader, the others by their names
+// Luma's own are found by their slots, as in every shader, the others by their names
 std::optional<uint32_t> FindCBuffer(const Shaders::Spirv::Descriptor& descriptor)
 {
    const std::vector<Shaders::Request> own = Resources::LumaCBuffers::GetRequests();
@@ -74,8 +74,7 @@ Resources::Database::ShaderState GetShader(VkDevice device, uint64_t name_hash)
    return index && store ? Resources::Database::GetShader(*store, *index) : Resources::Database::ShaderState();
 }
 
-// The first start of a 32 bit game compiles while the game runs (Shaders::StartBuild), these two first. Its images can't be passed on unchanged
-// instead: their values are only right in SDR.
+// A 32 bit game's first start compiles while it runs. Its images can't be shown meanwhile: they are only right in SDR.
 void WaitForShaders(VkDevice device)
 {
    const auto is_pending = [device](uint64_t name_hash) {
@@ -218,7 +217,6 @@ std::expected<std::vector<Renderer::CBuffer>, std::string> Renderer::FindCBuffer
          return std::unexpected("a shader can't be read");
       for (const Descriptor& descriptor : module->descriptors)
       {
-         // The others are its images and its sampler
          if (descriptor.space != Resources::Bindings::VULKAN_SET || std::ranges::contains(found, descriptor.slot, &CBuffer::slot))
             continue;
          const std::optional<uint32_t> entry = descriptor.kind == Descriptor::Kind::UniformBuffer ? FindCBuffer(descriptor) : std::nullopt;
@@ -395,7 +393,8 @@ bool Renderer::UpdateHudlessTarget(const DeviceDispatch& dispatch, Frame& frame,
    if (!texture || texture->view == VK_NULL_HANDLE)
       return false;
    if (texture->created)
-      Resources::Database::Vulkan::OnSubmit(dispatch, queue, *texture); // Its first contents, which would come over these
+      // Its first contents, which would come over these
+      Resources::Database::Vulkan::OnSubmit(dispatch, queue, *texture);
    if (frame.hudless_target.image == texture->image)
       return true;
    functions.DestroyFramebuffer(device, std::exchange(frame.hudless.framebuffer, VkFramebuffer(VK_NULL_HANDLE)), nullptr);
@@ -476,7 +475,7 @@ void Renderer::UpdatePipeline(const DeviceDispatch& dispatch)
    std::shared_ptr<const Shaders::CompiledShader> pixel = GetShader(device, PIXEL_SHADER).compiled;
    if (!vertex || !pixel || (vertex == vertex_shader && pixel == pixel_shader))
       return;
-   // Only after a reload: the frames in flight use the old one. At the next present when they take long.
+   // Only after a reload: the frames in flight use the old one. Retried at the next present if they take long.
    if (pipeline != VK_NULL_HANDLE && !WaitForWork(PRESENT_WAIT_NS))
       return;
    vertex_shader = std::move(vertex);
@@ -648,7 +647,6 @@ bool Renderer::Begin(const DeviceDispatch& dispatch, VkQueue queue, Frame& frame
       if (Hooks::Vulkan::CreateCommandBuffer(dispatch, queue_family, frame.command_pool, frame.command_buffer) != VK_SUCCESS)
          return false;
 #if DEVELOPMENT
-      // For the dev tools, as the game's are
       if (dispatch.objects)
       {
          Tracking::Vulkan::AddCommandPool(*dispatch.objects, frame.command_pool, {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = queue_family});

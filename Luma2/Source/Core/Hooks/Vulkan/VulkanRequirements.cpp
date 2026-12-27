@@ -25,8 +25,7 @@ using Utils::Vulkan::FindInChain;
 // Enough for every upscaler SDK. Newer than the driver's isn't asked for.
 constexpr uint32_t WANTED_API_VERSION = VK_API_VERSION_1_3;
 
-// What NVSDK_NGX_VULKAN_GetFeature*ExtensionRequirements returns for DLSS, without that of a feature (UPSCALER_FEATURES). Asking NGX here would
-// load it inside the game's create call.
+// NVSDK_NGX_VULKAN_GetFeature*ExtensionRequirements' for DLSS: asking here would load NGX in the game's create call
 constexpr const char* UPSCALER_INSTANCE_EXTENSIONS[] = {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME};
 constexpr const char* UPSCALER_DEVICE_EXTENSIONS[] = {
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
@@ -53,7 +52,6 @@ constexpr const char* SCALING_INSTANCE_EXTENSIONS[] = {VK_KHR_GET_SURFACE_CAPABI
 // DXC gives HLSL's cbuffers D3D's layout, which Vulkan 1.0 doesn't allow without it (1.1 has it)
 constexpr const char* LAYOUT_DEVICE_EXTENSION = VK_KHR_RELAXED_BLOCK_LAYOUT_EXTENSION_NAME;
 
-// For Luma's own samplers and passes
 constexpr VkBool32 VkPhysicalDeviceFeatures::* DRAW_FEATURES[] = {
    &VkPhysicalDeviceFeatures::samplerAnisotropy, &VkPhysicalDeviceFeatures::sampleRateShading, &VkPhysicalDeviceFeatures::fragmentStoresAndAtomics};
 // HLSL's storage images don't say their format, and the game's shaders don't know that of an upgraded one
@@ -103,7 +101,6 @@ bool HasLowLatency2(const std::vector<VkExtensionProperties>& extensions)
    });
 }
 
-// `enumerate` is the instance's or the device's call without what comes before the count
 std::vector<VkExtensionProperties> ReadExtensions(const auto& enumerate)
 {
    uint32_t count = 0;
@@ -280,8 +277,8 @@ DeviceRequirements::DeviceRequirements(const VkDeviceCreateInfo& game_info, cons
    {
       AddOptional(physical_device, *instance_dispatch, available, VK_EXT_DEVICE_FAULT_EXTENSION_NAME, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT,
          offsetof(VkPhysicalDeviceFaultFeaturesEXT, deviceFault));
-      // Its reports are messages of VK_EXT_debug_utils, which the instance must have. With it the validation layer passes the driver's handles on, and NVIDIA's
-      // driver gives new images those of a retired swapchain that still exists: the layer then takes images that live for destroyed ones.
+      // Needs the instance's VK_EXT_debug_utils. Not with the validation layer: it then passes the driver's handles on.
+      // NVIDIA's driver reuses those of a retired swapchain, and the layer takes the new images for destroyed ones.
       if (!Utils::Vulkan::IsValidationLayerLoaded() && instance_dispatch->get_instance_proc_addr && instance_dispatch->get_instance_proc_addr(instance_dispatch->instance, "vkCreateDebugUtilsMessengerEXT"))
       {
          AddOptional(physical_device, *instance_dispatch, available, VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME,
@@ -309,7 +306,6 @@ DeviceRequirements::DeviceRequirements(const VkDeviceCreateInfo& game_info, cons
    if (upscalers || reflex || adds)
       AddUpscalerFeatures(physical_device, *instance_dispatch, available, uint8_t(sdks | (reflex ? REFLEX : 0)),
          adds ? additions->features : UpscalerFeatures());
-   // Only with both of its dependencies
    if (reflex && Contains(extensions, VK_KHR_PRESENT_ID_EXTENSION_NAME) && Contains(extensions, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME))
       AddExtension(VK_NV_LOW_LATENCY_2_EXTENSION_NAME, available);
    if (upscalers)
@@ -448,7 +444,6 @@ void DeviceRequirements::AddFeatures(VkPhysicalDevice physical_device, const Ins
    const VkPhysicalDeviceFeatures2* const game_features2 = FindInChain<VkPhysicalDeviceFeatures2>(info.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
    VkPhysicalDeviceFeatures supported = {};
    instance_dispatch.get_physical_device_features(physical_device, &supported);
-   // The game's are in one of two places, or nowhere
    if (game_features2)
       features = game_features2->features;
    else if (info.pEnabledFeatures)
@@ -578,7 +573,7 @@ void DeviceRequirements::AddUpscalerFeatures(VkPhysicalDevice physical_device, c
    std::string refused;
    for (const UpscalerFeatureInfo* const feature : FindSupported(physical_device, instance_dispatch, available, users, wanted))
    {
-      // It can't be on without the other
+      // It can't be on without `cooperativeMatrix`
       if (feature->feature == UpscalerFeature::Float8CooperativeMatrix && refused.contains("cooperativeMatrix"))
          continue;
       // The EXT version excludes the KHR one
@@ -590,7 +585,7 @@ void DeviceRequirements::AddUpscalerFeatures(VkPhysicalDevice physical_device, c
          refused.append(refused.empty() ? "" : ", ").append(feature->name);
          continue;
       }
-      // In Vulkan 1.2 its extension also asks for the `descriptorIndexing` of the game's structure, which stands for more than a card may have
+      // In Vulkan 1.2 its extension also asks for the game's `descriptorIndexing`, for more than a card may have
       if (!is_core || std::string_view(feature->extension) != VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME)
          AddExtension(feature->extension, available);
    }

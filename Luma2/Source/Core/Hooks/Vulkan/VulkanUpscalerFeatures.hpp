@@ -8,7 +8,7 @@
 namespace Luma {
 namespace Hooks {
 namespace Vulkan {
-// What uses a feature: the upscaler SDKs, of which only those the module is built with count (LUMA_USE_*), and Reflex
+// What uses a feature: Reflex, and the upscaler SDKs the module is built with (LUMA_USE_*)
 enum UpscalerSdk : uint8_t
 {
    SDK_NGX = 1 << 0,
@@ -35,12 +35,11 @@ struct UpscalerFeatureInfo
 {
    UpscalerFeature feature;
    const char* name;
-   uint8_t sdks;
+   uint8_t sdks; // 0: only frame generation's (DeviceAdditions)
    const char* extension;
-   // The extension's structure
    VkStructureType type;
    size_t offset;
-   // Vulkan 1.1's, 1.2's or 1.3's one, for the features they took in: the two can't be in one chain
+   // That of Vulkan 1.1, 1.2 or 1.3 if it took the feature in: the two can't be in one chain
    VkStructureType core_type = VK_STRUCTURE_TYPE_MAX_ENUM;
    size_t core_offset = 0;
 };
@@ -51,12 +50,9 @@ struct UpscalerFeatureInfo
    {UpscalerFeature::feature, #member, sdks, extension, type, offsetof(structure, member), VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_##version##_FEATURES, \
       offsetof(VkPhysicalDeviceVulkan1##version##Features, member)}
 
-// NGX: what NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements returns.
-// XeSS: its developer guide, "Initialization Vulkan specific". What its library asks for is checked when it's loaded.
-// FSR: what AMD's backend (ffx_vk.cpp) and the device of its sample (device_vk.cpp) use, SDK 2.4.0. It has no query, and chooses its shaders by
-// what the card has, not by what the device was made with: see FindMissingFeature.
-// Reflex: what VK_NV_low_latency2 depends on
-// Without any: only for frame generation, whose provider says what it needs (DeviceAdditions)
+// NGX: NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements. XeSS: its guide, "Initialization Vulkan specific".
+// FSR: AMD's ffx_vk.cpp and device_vk.cpp, SDK 2.4.0. Chooses shaders by the card, not the device (FindMissingFeature).
+// Reflex: what VK_NV_low_latency2 depends on.
 constexpr UpscalerFeatureInfo UPSCALER_FEATURES[] = {
    LUMA_CORE_FEATURE(BufferDeviceAddress, SDK_NGX, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, VkPhysicalDeviceBufferDeviceAddressFeatures,
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, bufferDeviceAddress, 2),

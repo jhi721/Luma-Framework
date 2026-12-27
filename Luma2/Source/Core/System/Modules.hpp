@@ -30,11 +30,11 @@ HMODULE FindSystemModule(std::wstring_view name);
 // Loader-lock safe; name may be a MAKEINTRESOURCEA ordinal. Unloaded forwarders return null with waits_for_dll; no DLL is loaded.
 ExportLookup LookupExport(HMODULE module, const char* name);
 void* FindExport(HMODULE module, const char* name);
-// Only reads the export table, so a forwarder counts wherever it leads. The module can also be a file that is only mapped as an image.
+// Counts forwarders, wherever they lead. `module` can be a file mapped as an image.
 bool HasExport(HMODULE module, const char* name);
-// Clears their entries, so that GetProcAddress doesn't find them. Imports that are already resolved stay. False if the table can't be written.
+// Hides them from GetProcAddress. False if the table can't be written.
 bool RemoveExports(HMODULE module, std::span<const char* const> names);
-// The system's function behind Luma's export of that name, null if there is none. Loads the dll and what the export forwards to, and keeps a reference at each call. Takes the loader lock.
+// The system's function behind Luma's export, null if none. Loads the dll and keeps a reference. Takes the loader lock.
 void* LoadSystemExport(std::wstring_view dll, const char* name);
 
 // File name of the module containing an address, "?" if none. Takes the loader lock.

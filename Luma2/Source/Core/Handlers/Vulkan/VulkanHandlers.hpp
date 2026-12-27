@@ -17,23 +17,21 @@
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 #include "Hooks/Vulkan/VulkanRequirements.hpp"
 
-// Of VulkanHooks.cpp: instances, surfaces, devices, swapchains and presents. CreateInstance, OnInstanceDestroyed, PreDestroySurfaceKHR, CreateDevice, OnDeviceDestroyed and
-// DestroySwapchainKHR are called inside a Hooks::Scope::Guard, the others not.
+// Called inside a Hooks::Scope::Guard: CreateInstance, OnInstanceDestroyed, PreDestroySurfaceKHR, CreateDevice,
+// OnDeviceDestroyed and DestroySwapchainKHR. The others aren't.
 
 namespace Luma {
 namespace Handlers {
 namespace Vulkan {
 // ---- Instance and surface ----
 
-// With what Luma needs added, or as the game asked if the driver refuses that. `create` is the next vkCreateInstance, which makes `instance`. `is_layer`: the loader calls Luma as
-// one. The next layer answers for itself alone (the validation layer: no extensions, VK_ERROR_LAYER_NOT_PRESENT), only `loader_gipa` for the drivers. Returns the version the
-// instance has through `api_version`.
+// With what Luma needs added, or as the game asked if the driver refuses. `api_version` gets the instance's version.
+// `loader_gipa` answers for the drivers, `next_gipa` only for the next layer: the validation layer has no extensions.
 VkResult CreateInstance(const VkInstanceCreateInfo& game, const VkInstance* instance, bool is_layer, PFN_vkGetInstanceProcAddr next_gipa, PFN_vkGetInstanceProcAddr loader_gipa,
    uint32_t* api_version, const std::function<VkResult(const VkInstanceCreateInfo& info)>& create);
 void PostCreateInstance(VkInstance instance, PFN_vkGetInstanceProcAddr next_gipa);
 void OnInstanceDestroyed(VkInstance instance);
 
-// `query` is the next function, with the last two parameters
 VkResult GetPhysicalDeviceSurfaceFormatsKHR(uint32_t* count, VkSurfaceFormatKHR* formats, const std::function<VkResult(uint32_t* count, VkSurfaceFormatKHR* formats)>& query);
 VkResult GetPhysicalDeviceSurfaceFormats2KHR(uint32_t* count, VkSurfaceFormat2KHR* formats, const std::function<VkResult(uint32_t* count, VkSurfaceFormat2KHR* formats)>& query);
 // True when it can't be destroyed yet
@@ -49,13 +47,13 @@ struct CreatedDevice
    std::vector<Hooks::Vulkan::AddedQueues> queues;
 };
 
-// With what Luma and a provider of frame generation need, then without the provider, then as the game asked. `create` is the next vkCreateDevice.
+// With what Luma and frame generation need, then without frame generation, then as the game asked
 CreatedDevice CreateDevice(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch* instance_dispatch, const VkDeviceCreateInfo& game,
    const std::function<VkResult(const VkDeviceCreateInfo& info)>& create);
 // Called once the device is registered. `created.creation` isn't set.
 void PostCreateDevice(VkDevice device, VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch* instance_dispatch, const VkDeviceCreateInfo& game, CreatedDevice&& created);
 void OnDeviceDestroyed(const Hooks::Vulkan::DeviceDispatch& dispatch);
-// `function` returned VK_ERROR_DEVICE_LOST. Only the calls hooked for this alone (ReportsLostDevice) use it, submits and presents report it by themselves.
+// Only for the calls hooked for this alone (ReportsLostDevice): submits and presents report it by themselves
 void OnDeviceLost(const Hooks::Vulkan::DeviceDispatch& dispatch, const char* function);
 void PreSetDebugUtilsObjectNameEXT(const VkDebugUtilsObjectNameInfoEXT& info);
 
@@ -69,12 +67,11 @@ VkResult GetSwapchainImagesKHR(const Hooks::Vulkan::DeviceDispatch& dispatch, Vk
 // Now, or once the GPU is done with Luma's work for it
 void DestroySwapchainKHR(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* allocator);
 
-// True keeps the call from the driver. As on DXGI: a swapchain Luma presents to keeps Luma's own, which describes what it presents.
+// True keeps the call from the driver: as on DXGI, a swapchain Luma presents to keeps Luma's metadata
 bool PreSetHdrMetadataEXT(VkDevice device, VkSwapchainKHR swapchain);
 bool PreAcquireFullScreenExclusiveModeEXT(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, VkSwapchainKHR swapchain);
 bool PreReleaseFullScreenExclusiveModeEXT(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainKHR swapchain);
 
-// For the calls of VK_NV_low_latency2 that aren't Luma's
 void OnGameLatencyCall();
 
 // ---- Present ----
@@ -82,8 +79,7 @@ void OnGameLatencyCall();
 // Gets every call, like QueueSubmit
 VkResult QueuePresentKHR(const Hooks::Vulkan::DeviceDispatch& dispatch, bool from_game, VkQueue queue, const VkPresentInfoKHR* present_info);
 
-// Around the present that comes out below ReShade's layer, inside the one PrePresent was for: the overlay and the end of Luma's present work, which
-// PrePresent left for it. `present` is what the next layer gets. Nothing for another present.
+// Around the present below ReShade's layer: the overlay and the work PrePresent left for it. Nothing for another one.
 class PresentBelowReShade
 {
 public:

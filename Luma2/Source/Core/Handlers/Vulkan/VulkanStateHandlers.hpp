@@ -2,8 +2,6 @@
 
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 
-// Of VulkanStateHooks.cpp: push constants, dynamic states, vertex and index buffers, and queries
-
 namespace Luma {
 namespace Handlers {
 namespace Vulkan {

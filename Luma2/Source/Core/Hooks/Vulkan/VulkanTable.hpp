@@ -38,7 +38,7 @@ public:
       entry.object.swap(object); // The last one is released without the lock
    }
 
-   // For objects found with Get. The first one with the handle stays, as a thread may be using it: the others are alike.
+   // For objects found with Get. The first with the handle stays, as a thread may be using it: the others are alike.
    template <typename Handle>
    void AddAlike(Handle handle, std::shared_ptr<Object> object)
    {
@@ -99,8 +99,8 @@ public:
       return Find(handle, UINT64_MAX);
    }
 
-   // Without a lock or a reference, which all the threads would write to, once this thread has looked the handle up. Only for handles that the game
-   // passed to the current call and may not destroy meanwhile, of the few objects that all the threads share. They are added with AddAlike.
+   // Without a lock or a reference once this thread has looked the handle up. Only for objects added with AddAlike,
+   // by a handle the game passed to the current call and may not destroy meanwhile.
    template <typename Handle>
    const Object* Get(Handle handle) const
    {
@@ -121,7 +121,7 @@ public:
       return cached.object;
    }
 
-   // To find the handle's current object later, when the handle may already be another one's
+   // To find the handle's object later, when the handle may already be another one's
    template <typename Handle>
    uint64_t GetVersion(Handle handle) const
    {
@@ -200,13 +200,14 @@ private:
       size_t operator()(uint64_t id) const { return size_t(Mix(id)); }
    };
 
-   // Of the handles, so that threads with different ones don't wait for each other
+   // Of the handles: threads with different ones don't wait for each other
    struct Part
    {
       // No other lock is taken while it's held
       alignas(CACHE_LINE) mutable std::shared_mutex mutex;
       std::unordered_map<uint64_t, Entry, Hash> entries;
-      alignas(CACHE_LINE) std::atomic<uint64_t> version = 0; // Counts the changes. On a line of its own: it's read far more often.
+      // Counts the changes. On a line of its own: it's read far more often.
+      alignas(CACHE_LINE) std::atomic<uint64_t> version = 0;
    };
 
    const Part& GetPart(uint64_t id) const { return parts[(id * HASH_MULTIPLIER) >> (64 - PART_BITS)]; }

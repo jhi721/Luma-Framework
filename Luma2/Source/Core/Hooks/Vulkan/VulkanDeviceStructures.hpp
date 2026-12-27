@@ -10,8 +10,7 @@
 namespace Luma {
 namespace Hooks {
 namespace Vulkan {
-// The features structures newer than the headers, from the registry (1.4.372), without those of mobile GPUs. They only have booleans. DXVK
-// chains some of them ahead of what Luma has to change.
+// Features structures newer than the headers (registry 1.4.372), without mobile GPUs'. They only have booleans.
 struct NewFeatures
 {
    int32_t type;
@@ -92,7 +91,7 @@ constexpr NewFeatures NEW_FEATURES[] = {
 struct DeviceStructure
 {
    size_t size = 0;
-   size_t end = 0; // Of a features structure's booleans: an odd number of them has four bytes after it that nobody sets
+   size_t end = 0; // Of a features structure's booleans. After an odd number come four bytes nobody sets.
 };
 
 struct AnyMember
@@ -116,8 +115,7 @@ constexpr DeviceStructure STRUCTURE = {sizeof(T), sizeof(VkBaseInStructure) + (C
 template <>
 constexpr DeviceStructure STRUCTURE<VkPhysicalDeviceFeatures2> = {sizeof(VkPhysicalDeviceFeatures2), offsetof(VkPhysicalDeviceFeatures2, features) + sizeof(VkPhysicalDeviceFeatures)};
 
-// Of the structures that can be in a VkDeviceCreateInfo's chain, zeros for those Luma doesn't know: every features structure of vulkan_core.h and
-// the newer ones above, the others that extend it and the loader's
+// Zeros for a structure Luma doesn't know
 constexpr DeviceStructure GetDeviceStructure(VkStructureType type)
 {
    switch (type)

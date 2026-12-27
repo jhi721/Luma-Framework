@@ -61,7 +61,7 @@ const IMAGE_DATA_DIRECTORY* FindExportDirectory(HMODULE module)
    return directory.VirtualAddress && directory.Size ? &directory : nullptr;
 }
 
-// Where the export table has the function's address, null if it has none
+// The function's entry in the export table, null if none
 DWORD* FindExportEntry(HMODULE module, const char* name)
 {
    const IMAGE_DATA_DIRECTORY* directory = FindExportDirectory(module);
@@ -211,7 +211,7 @@ bool RemoveExports(HMODULE module, std::span<const char* const> names)
 
 void* LoadSystemExport(std::wstring_view dll, const char* name)
 {
-   // Called even when the dll is loaded, as this waits for another thread that is still loading it
+   // Even if loaded: waits for a thread still loading it
    const HMODULE module = LoadLibraryW(GetSystemPath(dll).c_str());
    if (!module)
    {
@@ -224,7 +224,7 @@ void* LoadSystemExport(std::wstring_view dll, const char* name)
       Log::Error("Core: the system's {} is Luma itself", Utils::Strings::ToUtf8(dll));
       return nullptr;
    }
-   // Wine's vulkan-1.dll only forwards to winevulkan.dll, which it doesn't import: this loads it. The result isn't used, a hook of GetProcAddress could answer with Luma's.
+   // Loads what the export forwards to (Wine's winevulkan.dll). The result isn't used, it can be a hook's.
    GetProcAddress(module, name);
    return FindExport(module, name);
 }

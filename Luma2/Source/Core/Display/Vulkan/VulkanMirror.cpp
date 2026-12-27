@@ -75,7 +75,7 @@ struct Mirror
 };
 
 std::mutex mirrors_mutex;
-// Never destroyed: a game can exit with its device alive, and the driver and the layers are gone before the static destructors
+// Never destroyed: a game can exit with its device alive, the driver and the layers go before the static destructors
 auto& mirrors = *new std::map<SwapchainKey, std::shared_ptr<Mirror>>;
 
 std::shared_ptr<Mirror> FindMirror(VkDevice device, VkSwapchainKHR swapchain)
@@ -85,7 +85,7 @@ std::shared_ptr<Mirror> FindMirror(VkDevice device, VkSwapchainKHR swapchain)
    return it != mirrors.end() ? it->second : nullptr;
 }
 
-// Whose display settings the shaders have, null for a swapchain without one. Only compared: a new one's are applied when it's made.
+// Whose settings the shaders have, null without a mirror. Only compared: a new one's are applied when it's made.
 std::atomic<const Mirror*> applied_mirror = nullptr;
 
 std::mutex status_mutex;
@@ -119,7 +119,7 @@ std::vector<VkSurfaceFormatKHR> GetSurfaceFormats(const DeviceDispatch& dispatch
    return formats;
 }
 
-// What the surface can present the output mode with. SDR keeps the game's format when it can, without sRGB: composition encodes.
+// What the surface can present the mode with. SDR keeps the game's format if it can, not sRGB: composition encodes.
 std::optional<VkSurfaceFormatKHR> FindFormat(std::span<const VkSurfaceFormatKHR> supported, OutputMode output, VkFormat game)
 {
    std::vector<VkFormat> formats;
@@ -459,7 +459,8 @@ VkSwapchainCreateInfoKHR GetGameImagesInfo(const DeviceDispatch& dispatch, const
       info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 #endif
    if (Resources::Upgrade::Vulkan::HasUpgrades(dispatch))
-      info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT; // A pass may resolve an upgraded image to it, in another format
+      // A pass may resolve an upgraded image to it, in another format
+      info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
    info.imageFormat = Resources::Upgrade::Vulkan::GetSwapchainFormat(dispatch, game);
    // Every view then gets the upgraded format
    if (info.imageFormat != game.imageFormat)

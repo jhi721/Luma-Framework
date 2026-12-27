@@ -6,14 +6,12 @@
 
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 
-// The windows of the detached overlay, a popup's too. Each has a surface and a swapchain of its own, in SDR, which Luma presents after the game's.
-// With the UI lock held, on the presenting thread but for WaitForWork and Release.
+// The detached overlay's windows, in SDR. Under the UI lock, on the presenting thread except WaitForWork and Release.
 namespace Luma {
 namespace UI {
 namespace Vulkan {
 namespace Windows {
-// Of all the windows, which the GPU can still be working on. ImGui's backend has one ring of vertex buffers for them and the game's window, which
-// needs as many more.
+// Of all the windows. ImGui's backend has one ring of vertex buffers, and the game's window needs as many more.
 constexpr uint32_t MAX_DRAWS = 16;
 
 // With one color attachment that is kept, for the game's window as well. Null after an error.
@@ -28,7 +26,7 @@ void SetQueue(VkQueue queue);
 void CreatePipeline(const VkGraphicsPipelineCreateInfo& imgui_info);
 // After ImGui's renderer: takes the place of its backend's callbacks. RenderPlatformWindows calls them, once a present.
 void SetCallbacks();
-// Why there can't be windows, empty when there can. For good, but for a lost device, which isn't one.
+// Why there can't be windows, empty when there can. For good. A lost device isn't one of the reasons.
 const std::string& GetError();
 // Whether the GPU is done with the windows, their presents and those that are gone, after at most that long
 bool WaitForWork(uint64_t timeout_ns);

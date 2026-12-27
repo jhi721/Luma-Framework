@@ -24,7 +24,7 @@ namespace Scaling = Resources::Scaling::Vulkan;
 namespace Upgrades = Resources::Upgrade::Vulkan;
 
 namespace {
-// Runs `original` with the game's events and what the features do around a draw or a dispatch, of a device with `objects`
+// Runs `original` with the game's events and what the features do around a call, of a device with `objects`
 void HandleCall(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const Vk::Call& call, const std::function<void()>& original)
 {
    const bool scales = Scaling::ScalesViewports();
@@ -55,7 +55,6 @@ void HandleCall(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, 
       Scaling::AfterCall(dispatch, command_buffer, call.compute);
 }
 
-// `call`: as the trace and the events show it
 template <auto FUNCTION, typename... Arguments>
 void RunCall(const DeviceDispatch& dispatch, const Vk::Call& call, VkCommandBuffer command_buffer, Arguments... arguments)
 {
@@ -64,13 +63,14 @@ void RunCall(const DeviceDispatch& dispatch, const Vk::Call& call, VkCommandBuff
    Variants::BindLuma(dispatch, command_buffer, call.compute);
    const auto original = [&] { (dispatch.functions.*FUNCTION)(command_buffer, arguments...); };
    if (dispatch.objects)
-      HandleCall(dispatch, command_buffer, call, std::cref(original)); // By reference: a std::function with what most of them capture would allocate
+      // By reference: a std::function with what most of them capture would allocate
+      HandleCall(dispatch, command_buffer, call, std::cref(original));
    else
       original();
 }
 
-// Device generated commands name the pipeline they run with, which must be the bound one: a replaced one steps aside for them. Nothing for
-// shader objects, whose replaced ones do too, null for the pipelines of an execution set, which aren't replaced.
+// Device generated commands name their pipeline, which must be the bound one: a replaced one steps aside for them.
+// `pipeline`: nothing for shader objects, whose replaced ones do too, null for an execution set's, never replaced.
 template <typename Run>
 void RunGenerated(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, std::optional<VkPipeline> pipeline, Run&& run)
 {
@@ -123,7 +123,7 @@ void RestoreClobbered(const DeviceDispatch& dispatch, VkCommandBuffer command_bu
    }
 }
 
-// Rays run none of the replaced shaders, and may read the push data that Luma's have. They also read heaps and offsets of descriptor buffers.
+// Rays run no replaced shader. They may read the push data Luma's have, heaps and offsets of descriptor buffers.
 template <typename Run>
 void RunRays(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, Run&& run)
 {
@@ -160,7 +160,7 @@ void CmdPreprocessGeneratedCommandsEXT(const DeviceDispatch& dispatch, VkCommand
    RunGenerated(dispatch, state, GetBindPoint(info->shaderStages), GetPipeline(*info), [&] { dispatch.functions.CmdPreprocessGeneratedCommandsEXT(command_buffer, info, state); });
 }
 
-// One call for the trace, of the bound pipeline: what the GPU made of it, and the pipelines it picks from an execution set, aren't known
+// One call for the trace, of the bound pipeline: what the GPU made of it isn't known
 void CmdExecuteGeneratedCommandsEXT(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkBool32 preprocessed, const VkGeneratedCommandsInfoEXT* info)
 {
    const auto run = [&] { dispatch.functions.CmdExecuteGeneratedCommandsEXT(command_buffer, preprocessed, info); };
@@ -231,7 +231,7 @@ void CmdDrawIndexedIndirectCount(const DeviceDispatch& dispatch, VkCommandBuffer
       command_buffer, buffer, offset, count_buffer, count_offset, max_draws, stride);
 }
 
-// One call for the trace, as its draws only differ by their ranges: the first one's
+// One call for the trace, the first draw's: the others only differ by their ranges
 void CmdDrawMultiEXT(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, uint32_t draws, const VkMultiDrawInfoEXT* infos, uint32_t instances, uint32_t first_instance, uint32_t stride)
 {
    RunCall<&DeviceFunctions::CmdDrawMultiEXT>(dispatch, {.count = draws ? infos->vertexCount : 0, .instances = instances, .first = draws ? infos->firstVertex : 0, .first_instance = first_instance, .draws = draws, .stride = stride, .multi_draws = infos},
@@ -302,7 +302,6 @@ void CmdDrawMeshTasksIndirectCountNV(const DeviceDispatch& dispatch, VkCommandBu
    RunCall<&DeviceFunctions::CmdDrawMeshTasksIndirectCountNV>(dispatch, {.indirect = true}, command_buffer, buffer, offset, count_buffer, count_offset, max_draws, stride);
 }
 
-// By device address (VK_KHR_device_address_commands)
 void CmdDrawIndirect2KHR(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkDrawIndirect2InfoKHR* info)
 {
    RunCall<&DeviceFunctions::CmdDrawIndirect2KHR>(dispatch, {.indirect = true}, command_buffer, info);

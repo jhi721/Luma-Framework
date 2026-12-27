@@ -190,7 +190,6 @@ void OnInstanceDestroyed(VkInstance instance)
 }
 
 namespace {
-// Luma.Display.SpoofSdrDisplay
 template <typename Format>
 VkResult GetSurfaceFormats(uint32_t* count, Format* formats, const std::function<VkResult(uint32_t* count, Format* formats)>& query)
 {
@@ -329,11 +328,10 @@ void ChangePresentMode(const Hooks::Vulkan::DeviceDispatch& dispatch, const Hook
    info.presentMode = mode;
 }
 
-// What Luma's graphics work needs of its images, and Game::Events::on_create_swapchain, which may change `info`. `families` lives as long as `info`.
-// Returns whether the mod wants the game's exclusive fullscreen replaced.
+// `families` lives as long as `info`. Returns whether the mod wants the game's exclusive fullscreen replaced.
 bool PreCreateSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainCreateInfoKHR& info, std::vector<uint32_t>& families)
 {
-   // Luma makes its views of the images right away, which one without memory until its first acquire can't have
+   // Luma makes its views right away, which an image without memory until its first acquire can't have
    info.flags &= ~VkSwapchainCreateFlagsKHR(VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_EXT);
    // One the game only shares between queues without graphics
    if (info.imageSharingMode == VK_SHARING_MODE_CONCURRENT && dispatch.creation.HasGraphics())
@@ -378,7 +376,6 @@ bool PreCreateSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapcha
    return replaces_exclusive;
 }
 
-// `game` is what the game asked for
 void PostCreateSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, const Display::Swapchain::Vulkan::SwapchainInfo& info, const VkSwapchainCreateInfoKHR& game)
 {
    const bool resize = game.oldSwapchain != VK_NULL_HANDLE;
@@ -446,7 +443,6 @@ void ReleaseOutput()
       System::Display::UpdateHdr10PlusGaming(nullptr, false);
 }
 
-// Everything Luma has on the swapchain
 void ReleaseSwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainKHR swapchain)
 {
    if (Effects::FG::Vulkan::OwnsSwapchain(dispatch, swapchain))
@@ -470,7 +466,6 @@ void DestroySwapchain(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchain
    dispatch.destroy_swapchain(dispatch.device, swapchain, allocator);
 }
 
-// See TakeFinished
 void DestroyLateSwapchains(VkDevice device, VkSurfaceKHR surface, uint64_t timeout_ns)
 {
    while (const std::optional<LateSwapchains::Entry> late = LateSwapchains::TakeFinished(device, surface, timeout_ns))
@@ -532,7 +527,8 @@ VkResult CreateSwapchainKHR(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDev
       images = dispatch.GetSwapchainImages(*swapchain);
       if (request.managed && !Swapchains::AddMirror(dispatch, *swapchain, game_info, request, window, images))
       {
-         dispatch.destroy_swapchain(device, *swapchain, allocator); // Also a provider's: its device has frame generation's function
+         // Also a provider's: its device has frame generation's function
+         dispatch.destroy_swapchain(device, *swapchain, allocator);
          *swapchain = VK_NULL_HANDLE;
          result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
       }
@@ -546,8 +542,8 @@ VkResult CreateSwapchainKHR(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDev
       // Vulkan retires the old swapchain even when its replacement fails, and a retired one can't be given again
       used_info.oldSwapchain = VK_NULL_HANDLE;
       result = create();
-      // It wasn't retired if the call didn't get to the driver, and still has the window: VK_ERROR_NATIVE_WINDOW_IN_USE_KHR from NVIDIA's,
-      // VK_ERROR_FORMAT_NOT_SUPPORTED from AMD's
+      // If the driver didn't get it, it wasn't retired and still has the window:
+      // VK_ERROR_NATIVE_WINDOW_IN_USE_KHR from NVIDIA's, VK_ERROR_FORMAT_NOT_SUPPORTED from AMD's
       constexpr std::array OTHER_CAUSES = {VK_SUCCESS, VK_ERROR_DEVICE_LOST, VK_ERROR_SURFACE_LOST_KHR, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY};
       if (game_info.oldSwapchain != VK_NULL_HANDLE && !std::ranges::contains(OTHER_CAUSES, result))
       {
@@ -617,7 +613,7 @@ void DestroySwapchainKHR(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice
       return;
    if (swapchain == VK_NULL_HANDLE)
       return;
-   // Usually it's over: the game waited for its own. Frame generation has a swapchain of its own, which waits by itself.
+   // Usually it's over: the game waited for its own. Frame generation's swapchain waits by itself.
    const std::optional<Display::Swapchain::Vulkan::SwapchainInfo> info = Display::Swapchain::Vulkan::Find(device, swapchain);
    if (info && !Effects::FG::Vulkan::OwnsSwapchain(dispatch, swapchain) && !WaitForSwapchain(device, swapchain, 100'000'000))
    {
@@ -734,7 +730,7 @@ void OnGameLatencyCall()
 }
 
 namespace {
-// After the overlay and the images' way back to the present's queue. `waits`: null when the present doesn't go on to the driver.
+// `waits` is null if the driver gets no present
 void EndPresentWork(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue queue, std::span<const Presented> swapchains, bool ends_frame, PresentWaits* waits)
 {
 #if DEVELOPMENT
@@ -745,13 +741,13 @@ void EndPresentWork(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue queue
    Resources::LumaCBuffers::MarkSettingsDirty();
    if (!waits)
       return;
-   // After Luma's last work of the frame: its GPU end is timed. Frame generation's swapchain is the main window's.
+   // After Luma's last work of the frame, to time its GPU end. Frame generation's swapchain is the main window's.
    const auto generated = std::ranges::find_if(swapchains, [&](const Presented& presented) { return Effects::FG::Vulkan::OwnsSwapchain(dispatch, presented.info.swapchain); });
    const Presented& main = (generated == swapchains.end() ? swapchains.front() : *generated);
    waits->Follow(Effects::LowLatency::Vulkan::BeginPresent(dispatch, queue, main.info, main.image_index, waits->semaphores));
 }
 
-// Runs per-frame Core work, Game::Events::on_present, and draws Luma's composition and overlay on every swapchain of the present.
+// Per-frame Core work and Game::Events::on_present, then Luma's composition and overlay on the present's swapchains.
 // Returns the semaphore the present has to wait for instead of its own if work was submitted, else VK_NULL_HANDLE.
 VkSemaphore PrePresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue queue, const VkPresentInfoKHR& present)
 {
@@ -810,7 +806,6 @@ VkSemaphore PrePresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue qu
    // As on DXGI: a switch of the game's own HDR option this frame, its on_present included
    Display::DisplayMode::Update();
    PresentWaits waits(present);
-   // Luma draws on the game's graphics queue if this one has no graphics
    Display::Swapchain::Vulkan::QueueTransfer transfer(dispatch, queue);
    for (const Presented& presented : swapchains)
       transfer.Add(presented.info, presented.image_index);
@@ -826,7 +821,7 @@ VkSemaphore PrePresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue qu
       waits.Follow(composed);
    }
 #if DEVELOPMENT
-   // As on DXGI, composition is a part of the frame it shows. One entry stands for what ReShade's layer did below Luma
+   // As on DXGI, composition is a part of the frame it shows
    if (reshade_ran.exchange(false) && Trace::Capture::IsCapturing())
       Trace::Capture::Add({.type = Trace::Capture::EventType::ThirdPartyWork, .name = std::string(Trace::Capture::PRESENT_WORK_NAME)});
    Trace::Capture::FinishFrame();
@@ -839,7 +834,7 @@ VkSemaphore PrePresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue qu
       waits.Follow(Trace::Readback::Vulkan::ReadBack(dispatch, draw_queue != VK_NULL_HANDLE ? draw_queue : queue, images, waits.semaphores));
    }
 #endif
-   // On top of what ReShade draws, unless the images have to go back to another queue before it or frame generation presents them on its own
+   // On top of ReShade, unless the images go back to another queue first or frame generation presents them
    if (draw_queue == queue && Compatibility::ReShade::Vulkan::RunsBelow(dispatch.device) &&
       std::ranges::none_of(swapchains, [&](const Presented& presented) { return Effects::FG::Vulkan::OwnsSwapchain(dispatch, presented.info.swapchain); }))
    {
@@ -857,7 +852,6 @@ VkSemaphore PrePresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue qu
    return waits.last;
 }
 
-// Game::Events::on_post_present, for a present that succeeded
 void PostPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, const VkPresentInfoKHR& present, VkResult result)
 {
    const std::span swapchains(present.pSwapchains, present.swapchainCount);

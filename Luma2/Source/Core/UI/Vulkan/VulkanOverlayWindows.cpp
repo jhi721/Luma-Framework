@@ -68,7 +68,7 @@ struct State
    uint32_t queue_family = 0;
    VkRenderPass render_pass = VK_NULL_HANDLE;
    VkPipeline pipeline = VK_NULL_HANDLE;
-   std::map<ImGuiID, Window> windows; // By viewport. Not in its RendererUserData, which ImGui's backend takes for its own.
+   std::map<ImGuiID, Window> windows; // By viewport. Not in its RendererUserData: ImGui's backend owns that.
    std::vector<Window> closed; // The GPU still works on them
    std::string error; // The first one
    bool is_lost = false; // The device, which is the game's to handle
@@ -232,8 +232,7 @@ bool CreateImages(Window& window)
    return true;
 }
 
-// In the window's size now, in place of the last one. False when there is none to draw to: later if it's minimized or the GPU still works on the last
-// one, never after an error.
+// False when there is none to draw to: for now if minimized or the GPU still uses the last one, for good after an error
 bool CreateSwapchain(Window& window)
 {
    const Hooks::Vulkan::DeviceDispatch& dispatch = *state->dispatch;
@@ -264,7 +263,7 @@ bool CreateSwapchain(Window& window)
    VkSwapchainKHR created = VK_NULL_HANDLE;
    VkResult result;
    {
-      // As the game's: a driver that presents with DXGI makes a swapchain there, which Luma's DXGI hooks have to know for Vulkan's
+      // As the game's: a driver may make a DXGI swapchain to present, which Luma's DXGI hooks must know for Vulkan's
       const Hooks::Scope::Suspension suspension;
       const Display::Swapchain::Vulkan::CreationScope creation(dispatch.device, nullptr);
       result = dispatch.create_swapchain(dispatch.device, &info, nullptr, &created);
@@ -277,7 +276,6 @@ bool CreateSwapchain(Window& window)
    return CreateImages(window);
 }
 
-// The ones that are still going on
 uint32_t CountDraws()
 {
    uint32_t count = 0;
@@ -421,7 +419,8 @@ void PresentPlatformWindow(ImGuiViewport* viewport, void*)
    Draw& draw = window->draws[(window->draw + window->draws.size() - 1) % window->draws.size()]; // Its own
    dispatch.functions.ResetFences(dispatch.device, 1, &draw.presented);
    {
-      const Hooks::Vulkan::QueueCall call(dispatch, state->queue); // A present doesn't take turns with a library's threads, a submit has to
+      // A present doesn't take turns with a library's threads, a submit has to
+      const Hooks::Vulkan::QueueCall call(dispatch, state->queue);
       draw.is_presenting = Check("vkQueueSubmit", dispatch.functions.QueueSubmit(state->queue, 0, nullptr, draw.presented));
    }
    if (result == VK_ERROR_OUT_OF_DATE_KHR)

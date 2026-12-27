@@ -32,7 +32,6 @@ namespace Upgrades = Resources::Upgrade::Vulkan;
 using Game::CommandEvents::Vulkan::NotifyShader;
 using SamplerPatch = Resources::Samplers::Vulkan::Patch;
 
-// The driver's part of the game's pipelines, which is where shaders compile
 template <typename Call>
 VkResult TimePipelines([[maybe_unused]] const void* caller, Call&& call)
 {
@@ -89,7 +88,6 @@ void FollowPipelines(const DeviceDispatch& dispatch, uint32_t count, const Info*
    }
 }
 
-// The code a pipeline has in place of modules
 void NotifyShaders(VkDevice device, std::span<const VkPipelineShaderStageCreateInfo> stages)
 {
    for (const VkPipelineShaderStageCreateInfo& stage : stages)
@@ -113,8 +111,7 @@ std::vector<VkGraphicsPipelineCreateInfo> EditPipelines(const DeviceDispatch& di
    return edited;
 }
 
-// The code of a game's module as it's made: the storage images' formats, then the motion vectors, which know the shader by the game's own code.
-// `code` holds what changed.
+// `code` holds what changed. The motion vectors know the shader by the game's own code.
 VkShaderModuleCreateInfo PatchModule(const DeviceDispatch& dispatch, const VkShaderModuleCreateInfo& info, std::vector<uint32_t>& code)
 {
    const std::span<const uint32_t> game_code(info.pCode, info.codeSize / sizeof(uint32_t));
@@ -299,7 +296,6 @@ bool PreDestroyPipelineLayout(const DeviceDispatch& dispatch, VkDevice, VkPipeli
 
 VkResult CreateShadersEXT(const DeviceDispatch& dispatch, VkDevice device, uint32_t count, const VkShaderCreateInfoEXT* infos, const VkAllocationCallbacks* allocator, VkShaderEXT* shaders)
 {
-   // As the modules
    std::vector<VkShaderCreateInfoEXT> patched(infos, infos + count);
    std::vector<std::vector<uint32_t>> codes(count);
    for (uint32_t i = 0; dispatch.upgrades && i < count; i++)
@@ -312,7 +308,6 @@ VkResult CreateShadersEXT(const DeviceDispatch& dispatch, VkDevice device, uint3
       patched[i].pCode = codes[i].data();
    }
    const VkResult result = dispatch.functions.CreateShadersEXT(device, count, patched.data(), allocator, shaders);
-   // Some of them may have worked when the call failed
    for (uint32_t i = 0; i < count; i++)
    {
       if (shaders[i] == VK_NULL_HANDLE)

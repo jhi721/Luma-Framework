@@ -11,8 +11,7 @@ namespace Luma {
 namespace Display {
 namespace Swapchain {
 namespace Vulkan {
-// For a present on a queue without graphics: its images go to the game's graphics queue for Luma's drawing, and back. On any other queue it does nothing.
-// Presenting thread, for one present.
+// Presenting thread, for one present. If its queue has no graphics, moves the images to the graphics queue and back.
 class QueueTransfer
 {
 public:
@@ -53,7 +52,6 @@ private:
    std::vector<Image> images;
 };
 
-// Whether the GPU is done with its work for the swapchain, after at most that long
 bool WaitForTransfer(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout_ns);
 // While the device lives. Wait for their work.
 void RemoveTransfer(VkDevice device, VkSwapchainKHR swapchain);

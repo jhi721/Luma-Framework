@@ -71,7 +71,7 @@ struct FrameResources
    std::shared_ptr<const Pipeline> pipeline; // In its last commands
 };
 
-// ImGui destroys the buffer of a texture's upload right after its wait, which can be over before the GPU is: it's kept until then
+// ImGui destroys a texture upload's buffer right after its wait, which can end before the GPU is done: kept until then
 struct Upload
 {
    VkFence fence = VK_NULL_HANDLE;
@@ -160,7 +160,6 @@ bool IsUploaded(uint64_t timeout_ns)
    return true;
 }
 
-// Whether nothing that the renderer has is in use, after at most that long for each part of it
 bool IsIdle(uint64_t timeout_ns)
 {
    return std::ranges::all_of(state->frames, [&](FrameResources& frame) { return Wait(frame, timeout_ns); }) && IsUploaded(timeout_ns) && Windows::WaitForWork(timeout_ns);
@@ -201,7 +200,7 @@ void VKAPI_CALL FreeMemoryForImGui(VkDevice device, VkDeviceMemory memory, const
       state->functions.FreeMemory(device, memory, nullptr);
 }
 
-// Before anything draws with them, which would upload them itself. False when the GPU takes long: ImGui has one command buffer for all of them.
+// Before a draw uploads them itself. False when the GPU takes long: ImGui has one command buffer for all of them.
 bool UploadTextures(const ImDrawData& draw_data)
 {
    for (ImTextureData* const texture : *draw_data.Textures)
@@ -275,8 +274,7 @@ PFN_vkVoidFunction LoadVulkanFunction(const char* name, void* user_data)
       return reinterpret_cast<PFN_vkVoidFunction>(&CreatePipelineForImGui);
    if (std::string_view(name) == "vkDestroyPipeline")
       return reinterpret_cast<PFN_vkVoidFunction>(&DestroyPipelineForImGui);
-   // NVIDIA's driver returns its own instance functions for the device in DOOM (2016), by the exe's name. They don't take the loader's
-   // handles: the memory types were garbage.
+   // NVIDIA's driver returns its own instance functions here in DOOM (2016). They don't take the loader's handles.
    if (ctx->device && ctx->get_device_proc_addr && !IsInstanceFunction(name))
    {
       if (PFN_vkVoidFunction fn = ctx->get_device_proc_addr(ctx->device, name))
@@ -432,7 +430,7 @@ bool InitializeRenderer(const Hooks::Vulkan::DeviceDispatch& dispatch, const Dis
    return true;
 }
 
-// The game is done with what it presented, and so with all that the overlay's work comes after on the queue: it ends. A lost device ends the wait.
+// This ends: the game is done with all that the overlay's work comes after on the queue. A lost device ends it too.
 void Detach()
 {
    IsIdle(UINT64_MAX);

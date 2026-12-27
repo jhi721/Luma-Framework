@@ -69,7 +69,8 @@ void UpdateDescriptorSets(const DeviceDispatch& dispatch, VkDevice device, uint3
    Live::Call live(dispatch, VK_NULL_HANDLE);
    live.Writes(write_count, writes);
    SamplerPatch patch(dispatch);
-   const VkWriteDescriptorSet* const patched = patch.GetWrites({writes, write_count}).data(); // Before UpdateSets: it sets the selection's `is_exact`
+   // Before UpdateSets: it sets the selection's `is_exact`
+   const VkWriteDescriptorSet* const patched = patch.GetWrites({writes, write_count}).data();
    if (dispatch.objects)
    {
 #if DEVELOPMENT

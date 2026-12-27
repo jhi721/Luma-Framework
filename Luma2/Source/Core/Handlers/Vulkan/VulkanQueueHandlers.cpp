@@ -47,7 +47,7 @@ void SetHandle(VkCommandBufferSubmitInfo& item, VkCommandBuffer command_buffer)
    item = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = command_buffer};
 }
 
-// How many of the command buffers a suspended dynamic rendering keeps together, from the first: all of them run or none, with nothing in between
+// How many command buffers, from the first, a suspended dynamic rendering links: all or none run, nothing in between
 template <typename Item>
 size_t CountLinked(const DeviceDispatch& dispatch, std::span<const Item> items)
 {
@@ -86,7 +86,6 @@ void EditCommandBuffers(const DeviceDispatch& dispatch, Submit& submit, const It
    submit.*size = uint32_t(items.size());
 }
 
-// `list` and `size` are the members with the command buffers
 template <typename Submit, typename Item>
 VkResult HandleSubmit(const DeviceDispatch& dispatch, bool from_game, VkResult(VKAPI_PTR* submit)(VkQueue, uint32_t, const Submit*, VkFence), VkQueue queue, uint32_t count, const Submit* submits,
    VkFence fence, const Item* Submit::* list, uint32_t Submit::* size)
@@ -194,7 +193,8 @@ VkResult HandleSubmit(const DeviceDispatch& dispatch, bool from_game, VkResult(V
       submits = batches.data();
       count = uint32_t(batches.size());
    }
-   std::optional<Hooks::Vulkan::QueueCall> call(std::in_place, dispatch, queue); // Not before: a wait for the GPU can need another thread's submit
+   // Not before: a wait for the GPU can need another thread's submit
+   std::optional<Hooks::Vulkan::QueueCall> call(std::in_place, dispatch, queue);
    const VkResult result = submit(queue, count, submits, fence);
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
    upscaled.Finish(result);
@@ -215,7 +215,7 @@ VkResult HandleSubmit(const DeviceDispatch& dispatch, bool from_game, VkResult(V
       Trace::DebugDraw::Vulkan::OnSubmitted(dispatch, queue);
    }
 #endif
-   call.reset(); // It has a lock of its own, which comes before the queue's
+   call.reset(); // `live` has its own lock, which comes before the queue's
    live.Finish(result == VK_SUCCESS);
    return result;
 }

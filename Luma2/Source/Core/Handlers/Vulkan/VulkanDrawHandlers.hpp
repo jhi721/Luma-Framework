@@ -2,8 +2,6 @@
 
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 
-// Of VulkanDrawHooks.cpp: draws, dispatches and rays
-
 namespace Luma {
 namespace Handlers {
 namespace Vulkan {

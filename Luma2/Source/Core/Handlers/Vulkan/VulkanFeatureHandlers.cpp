@@ -23,7 +23,6 @@ namespace Vulkan {
 namespace {
 using Hooks::Vulkan::Function;
 
-// The replaced shaders' functions
 constexpr std::array REPLACEMENT_FUNCTIONS = std::to_array<std::string_view>({"vkCreateShaderModule", "vkDestroyShaderModule", "vkGetShaderModuleCreateInfoIdentifierEXT", "vkCreateGraphicsPipelines", "vkCreateComputePipelines",
    "vkDestroyPipeline", "vkCreateDescriptorSetLayout", "vkDestroyDescriptorSetLayout", "vkCreatePipelineLayout", "vkDestroyPipelineLayout", "vkCreateRenderPass",
    "vkCreateRenderPass2", "vkDestroyRenderPass", "vkBeginCommandBuffer", "vkEndCommandBuffer", "vkCmdBindPipeline", "vkCmdBindDescriptorSets", "vkCmdBindDescriptorSets2", "vkCmdPushDescriptorSet",
@@ -39,7 +38,7 @@ constexpr std::array UPGRADE_FUNCTIONS = std::to_array<std::string_view>({"vkWri
    "vkCmdCopyBufferToImage", "vkCmdCopyImageToBuffer", "vkCmdCopyImage2", "vkCmdBlitImage2", "vkCmdResolveImage2", "vkCmdCopyBufferToImage2", "vkCmdCopyImageToBuffer2",
    "vkCmdClearAttachments", "vkCmdClearColorImage", "vkCmdClearDepthStencilImage"});
 
-// The motion vectors need these hooked, and Luma's passes need the first one too. The game's events can ask for them like for any function.
+// For the motion vectors, the first one for Luma's passes too. The game's events can ask for them as for others.
 constexpr std::array EVENT_FUNCTIONS = std::to_array<std::string_view>({"vkCmdBindVertexBuffers", "vkCmdBindIndexBuffer", "vkCmdBindIndexBuffer2"});
 } // namespace
 

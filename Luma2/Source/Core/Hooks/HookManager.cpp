@@ -27,7 +27,7 @@ enum class Status : uint8_t
    Installed,
    Failed,
    Missing, // Optional, and not there
-   Unloaded, // Its address was in a dll that's gone: whoever finds the function again declares it again
+   Unloaded, // Its dll is gone: whoever finds the function again declares it again
 };
 
 struct Entry
@@ -645,8 +645,8 @@ void OnModuleLoaded(std::wstring_view name)
       InstallPending();
 }
 
-// The same dll can come back at the same address, or another one there: a hook that stayed Installed would have the new function pass for
-// hooked ("shared with" the old one), with the old function's trampoline. Only a real unload is reported, not each FreeLibrary.
+// Another dll can take the address: a hook left Installed would pass for the new function's, with the old trampoline.
+// Only a real unload is reported, not each FreeLibrary.
 void OnModuleUnloaded(const void* base, size_t size)
 {
    const auto begin = reinterpret_cast<uintptr_t>(base);
@@ -659,7 +659,7 @@ void OnModuleUnloaded(const void* base, size_t size)
          const auto target = reinterpret_cast<uintptr_t>(entry.target);
          if (entry.status != Status::Installed || target < begin || target >= begin + size)
             continue;
-         // Written again by a hook of another dll meanwhile: that one's. All that share a hook have its trampoline.
+         // Left alone if a hook of another dll wrote it since. All that share a hook have its trampoline.
          const auto owner = std::ranges::find_if(state.entries, [&entry](const Entry& other) { return other.target == entry.target && other.inline_hook; });
          if (owner != state.entries.end() && *entry.hook.original == owner->inline_hook.original<void*>())
             *entry.hook.original = nullptr;
@@ -672,7 +672,7 @@ void OnModuleUnloaded(const void* base, size_t size)
          // Never destroyed: that would write the original bytes there
          if (entry.inline_hook)
             GetLeftInChains().push_back(std::move(entry.inline_hook));
-         // An export is found again by its dll's name. Any next load tries it, as it may be forwarded into the one that's gone.
+         // Found again by its dll's name, at any next load: it may be forwarded into the dll that's gone
          const bool is_export = std::holds_alternative<ExportTarget>(entry.hook.target);
          entry = {.hook = entry.hook, .status = is_export ? Status::Pending : Status::Unloaded, .waits_for_dll = is_export};
          dropped++;

@@ -57,7 +57,7 @@ inline constexpr bool NEEDS_CALLER<&DetourUnmapMemory2> = true;
 std::vector<Hook> GetFeatureExportHooks()
 {
    std::vector<Hook> hooks;
-   // The loader exports no function of an extension that isn't for presenting
+   // Of the extensions' functions, the loader only exports those for presenting
    constexpr auto IsExtension = [](std::string_view name) { return name.ends_with("EXT") || name.ends_with("KHR") || name.ends_with("NV"); };
 #define LUMA_EXPORT_HOOK(group, name)                                                                                                                            \
    if (!IsExtension(#name) && Handlers::Vulkan::IsHooked(Function::group, "vk" #name, Handlers::Vulkan::HasEvents<&DeviceFunctions::name>(), feature_functions)) \

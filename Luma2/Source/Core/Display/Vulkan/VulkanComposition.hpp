@@ -35,10 +35,9 @@ struct Images
 struct Hudless
 {
    Resources::Database::Vulkan::Image source; // Luma's copy of the game's image, in its size. Null: none is made.
-   Resources::Database::Vulkan::Image composed; // Like the swapchain's image, in the same format. Null when it wasn't made.
+   Resources::Database::Vulkan::Image composed; // Like the swapchain's image, in its format. Null when it wasn't made.
 };
 
-// One per swapchain
 class Renderer
 {
 public:
@@ -48,16 +47,14 @@ public:
    Renderer(const Renderer&) = delete;
    Renderer& operator=(const Renderer&) = delete;
 
-   // Presenting thread: the source is in the present layout before and after it, the target in Images::target_layout after it. The first one waits for the shaders
-   // of a 32 bit game's first start; the target is black without them. Returns what the present waits for in place of `wait_semaphores`, null when nothing was submitted.
+   // Presenting thread. The source is in the present layout before and after, the target in `target_layout` after.
+   // The first one waits for a 32 bit game's shaders. Returns what the present waits for, null if nothing's submitted.
    VkSemaphore Compose(const DeviceDispatch& dispatch, VkQueue queue, uint32_t image_index, const Pass& pass, std::span<const VkSemaphore> wait_semaphores, Hudless& hudless);
-   // In place of Compose, on any queue: a target that never got its layout can't be presented, so it gets it without contents. Returns as Compose does.
+   // In place of Compose, on any queue: the target gets its first layout without contents, else it can't be presented
    VkSemaphore Prepare(const DeviceDispatch& dispatch, VkQueue queue, uint32_t image_index, std::span<const VkSemaphore> wait_semaphores);
-   // Whether the GPU is done with all of its work, after at most that long
    bool WaitForWork(uint64_t timeout_ns);
 
 private:
-   // One composed image
    struct Output
    {
       VkFramebuffer framebuffer = VK_NULL_HANDLE;
@@ -87,7 +84,6 @@ private:
       Resources::Database::Vulkan::Image hudless_target;
    };
 
-   // A constant buffer the shaders read, and its place in an output's part of the buffer
    struct CBuffer
    {
       uint32_t entry = 0; // Of Resources::Database
@@ -97,7 +93,6 @@ private:
       friend bool operator==(const CBuffer&, const CBuffer&) = default;
    };
 
-   // What the shaders' constant buffers need: others after a reload that reads others
    struct Constants
    {
       std::vector<CBuffer> cbuffers;
@@ -132,12 +127,12 @@ private:
    bool Wait(Frame& frame, uint64_t timeout_ns) const;
    // The frame's command buffer for the queue, once its last submit is done
    bool Begin(const DeviceDispatch& dispatch, VkQueue queue, Frame& frame);
-   // Ends it too. Returns as Compose does.
+   // Ends the command buffer too
    VkSemaphore Submit(const DeviceDispatch& dispatch, VkQueue queue, Frame& frame, std::span<const VkSemaphore> wait_semaphores);
-   // In the frame's command buffer. False when it can't be drawn, nothing is recorded then.
+   // False when it can't be drawn, nothing is recorded then
    bool Draw(const DeviceDispatch& dispatch, VkQueue queue, VkCommandBuffer command_buffer, VkRenderPass target_pass, Output& output, const Pass& pass) const;
 #if DEVELOPMENT
-   // After a pass that was drawn, with the images in their layouts now: the dev tools list, read and show it by its shader's name
+   // After a drawn pass, with the images in their layouts
    void RecordTrace(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const Output& output, const Resources::Database::Vulkan::Image& source,
       const Resources::Database::Vulkan::Image& target) const;
 #endif
