@@ -167,7 +167,7 @@ void CheckConstants()
    constants[0][0].z *= 0.5f;
    constants[0][0].w *= 0.5f;
    constants[1][0].x = constants[1][0].y = 0.5f;
-   Doom::MakeFullRange(constants);
+   Doom::MakeFullRange(&constants);
    Check("the final pass's constants of 50% become the ones of 100%, the rest of them kept", constants == FULL);
    const Doom::uint2 size = {3840, 2160};
    const auto is_full = [](const std::optional<Doom::float4>& found, Doom::float4 wanted) {

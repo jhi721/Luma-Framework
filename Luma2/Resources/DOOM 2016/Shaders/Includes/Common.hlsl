@@ -72,7 +72,7 @@ float GetSceneWhite()
    return linear_to_gamma1(GetUIPaperWhitePreScale(LumaSettings.GamePaperWhiteNits, LumaSettings.UIPaperWhiteNits, true), GCT_POSITIVE);
 }
 
-// The game's weights (it calls them luma), only used where it uses them
-static const float3 GameLuminance = float3(0.2126, 0.7152, 0.0722);
+// The game's weights, only used where it uses them: luminance of a linear color, luma of an encoded one
+static const float3 BT709Weights = float3(0.2126, 0.7152, 0.0722);
 
 #endif // DOOM_2016_COMMON_HLSL

@@ -89,7 +89,7 @@ float3 FinalPass(float2 pixel)
    gui.rgb = gamma_sRGB_to_linear(gui.rgb, GCT_NONE);
    if (RenderMode.x != 0.0)
    {
-      gui.rgb = lerp(dot(gui.rgb, GameLuminance), gui.rgb, 0.9) * 0.9;
+      gui.rgb = lerp(dot(gui.rgb, BT709Weights), gui.rgb, 0.9) * 0.9;
    }
    if (LumaSettings.GameSettings.HideGameplayUI > 0.5)
    {
@@ -109,7 +109,7 @@ float3 FinalPass(float2 pixel)
    {
       const float2 grainUV = uv + float2(int2(RandomInt.xy) & 1023) / 1023.0;
       const float grain = frac(sin(grainUV.x + grainUV.y * 521.0) * 493013.0) * 2.0 - 1.0;
-      color += grain * saturate(1.0 - dot(color, GameLuminance)) * UpsampleParms.w;
+      color += grain * saturate(1.0 - dot(color, BT709Weights)) * UpsampleParms.w;
       color = TONEMAP_TYPE >= 1 ? max(0.0, color) : saturate(color);
    }
    if (UpsampleParms.x == 1.0 || UpsampleParms.x == 2.0 || UpsampleParms.x == 3.0)

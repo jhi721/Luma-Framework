@@ -1,11 +1,14 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <optional>
 
 #include "Common/Math.hpp"
+#include "DeviceData/ViewProjectionCamera.hpp"
+#include "Effects/MotionVectors/MotionVectorObjects.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
 
 // What the game's TAA draw tells about its frame, from its two constant buffers alone
@@ -112,5 +115,71 @@ inline std::optional<Projection> FindProjection(const TaaLowFrequency& constants
    if (!(projection.vertical_fov > 0.f && projection.near_plane > 0.f && projection.far_plane > projection.near_plane && std::isfinite(projection.far_plane)))
       return std::nullopt;
    return projection;
+}
+
+// This frame's view, projection and reprojection to the last one, for frame generation, all without the jitter. None from constants that make no
+// sense.
+inline std::optional<Luma::Camera> FindCamera(const TaaInputs& inputs, double meters_per_unit)
+{
+   using Luma::Effects::MotionVectors::Matrix44D;
+   using Vector = std::array<double, 3>;
+   const TaaLowFrequency& low = inputs.low;
+   const auto combine = [&](double top_left, double top_right, double bottom_left, double bottom_right) {
+      const auto get = [&](float float4::* axis) {
+         return (top_left * (low.frustum_top_left.*axis) + top_right * (low.frustum_top_right.*axis) + bottom_left * (low.frustum_bottom_left.*axis) + bottom_right * (low.frustum_bottom_right.*axis)) / 4.0;
+      };
+      return Vector{get(&float4::x), get(&float4::y), get(&float4::z)};
+   };
+   const auto dot = [](const Vector& a, const Vector& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+   // From the view's origin at a depth of 1: to the right edge, the top one and the center, a step of clip space's x, y and w
+   const std::array<Vector, 3> axes = {combine(-1.0, 1.0, -1.0, 1.0), combine(1.0, 1.0, -1.0, -1.0), combine(1.0, 1.0, 1.0, 1.0)};
+   const Vector origin = {low.view_origin.x, low.view_origin.y, low.view_origin.z};
+   const double depth_z = low.projection_matrix_z.z, depth_w = low.projection_matrix_z.w; // Device depth = depth_w / view depth - depth_z
+
+   // For row vectors, as Camera's
+   Matrix44D view_projection;
+   for (size_t axis = 0; axis < axes.size(); axis++)
+   {
+      const size_t column = axis == 2 ? 3 : axis;
+      const double length_squared = dot(axes[axis], axes[axis]);
+      for (size_t row = 0; row < 3; row++)
+         view_projection.m[row * 4 + column] = axes[axis][row] / length_squared;
+      view_projection.m[12 + column] = -dot(axes[axis], origin) / length_squared;
+   }
+   for (size_t row = 0; row < 4; row++)
+      view_projection.m[row * 4 + 2] = (row == 3 ? depth_w : 0.0) - depth_z * view_projection.m[row * 4 + 3];
+   std::optional<Luma::Camera> camera = Luma::MakeViewProjectionCamera(view_projection.m.data(), /*row_vectors*/ true, meters_per_unit);
+   if (!camera)
+      return std::nullopt;
+
+   // Clip space to the offset from the view's origin and its 1, z = depth_w * 1 - depth_z * w, and that through the previous rows
+   const auto& previous = inputs.high.previous_view_projection;
+   const std::array<double, 3> previous_origin = {inputs.previous_origin.x, inputs.previous_origin.y, inputs.previous_origin.z};
+   const Vector previous_forward = {previous[0].x, previous[0].y, previous[0].z};
+   const double scale = 1.0 / std::sqrt(dot(previous_forward, previous_forward)); // To the view's depth
+   Matrix44D clip_to_prev_clip;
+   for (size_t row = 0; row < 4; row++)
+   {
+      const size_t axis = row == 3 ? 2 : row;
+      const double one = row == 2 ? 1.0 / depth_w : (row == 3 ? depth_z / depth_w : 0.0);
+      const auto project = [&](size_t i) {
+         const double offset = row == 2 ? 0.0 : dot(axes[axis], {previous[i].x, previous[i].y, previous[i].z});
+         return (offset + previous_origin[i] * one) * scale;
+      };
+      const double w = project(0), u = project(1), v = project(2);
+      double* const to = &clip_to_prev_clip.m[row * 4];
+      to[0] = 2.0 * u - w;
+      to[1] = w - 2.0 * v;
+      to[2] = depth_w * one - depth_z * w;
+      to[3] = w;
+   }
+   const Matrix44D prev_clip_to_clip = clip_to_prev_clip.GetInverted();
+   const auto is_finite = [](double value) { return std::isfinite(value); };
+   if (!std::ranges::all_of(clip_to_prev_clip.m, is_finite) || !std::ranges::all_of(prev_clip_to_clip.m, is_finite))
+      return std::nullopt;
+   const auto to_float = [](double value) { return float(value); };
+   std::ranges::transform(clip_to_prev_clip.m, camera->clip_to_prev_clip, to_float);
+   std::ranges::transform(prev_clip_to_clip.m, camera->prev_clip_to_clip, to_float);
+   return camera;
 }
 } // namespace Doom

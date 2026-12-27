@@ -27,8 +27,9 @@ enum class ScaleError : uint8_t
    Count,
 };
 
-constexpr std::array<std::string_view, size_t(ScaleError::Count)> SCALE_ERROR_NAMES = {"an unknown program after the TAA", "it draws the scaled part of its target", "its constants are the scaled ones",
-   "its constants aren't the scaled ones", "it reads an image of the scene's size", "it doesn't read the accumulation buffer", "it reads the full size image of the last frame", "it isn't of this anti-aliasing mode, or a compute variant"};
+constexpr auto SCALE_ERROR_NAMES = std::to_array<std::string_view>({"an unknown program after the TAA", "it draws the scaled part of its target", "its constants are the scaled ones",
+   "its constants aren't the scaled ones", "it reads an image of the scene's size", "it doesn't read the accumulation buffer", "it reads the full size image of the last frame", "it isn't of this anti-aliasing mode, or a compute variant"});
+static_assert(SCALE_ERROR_NAMES.size() == size_t(ScaleError::Count));
 
 struct ScaleConstant
 {

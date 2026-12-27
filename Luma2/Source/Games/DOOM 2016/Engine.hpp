@@ -32,6 +32,7 @@ struct Engine
 };
 
 constexpr std::byte VANILLA_PHASE_MASK{7};
+constexpr int32_t TSSAA = 6; // "r_antialiasing"
 
 namespace Patterns {
 using Luma::System::Memory::ANY;
@@ -109,7 +110,7 @@ inline std::byte* FollowOffset(std::byte* offset)
    return offset + sizeof(distance) + distance;
 }
 
-// The offsets of the post process's data that FrameData reads, in the TAA's own code
+// Whether the TAA's own code has the offsets of the post process's data that "OnTaa" reads
 inline bool ReadsFrameData(const std::byte* post_process_taa_call, const std::byte* taa)
 {
    struct Instruction
@@ -207,7 +208,7 @@ inline void OnTaa(std::byte* frame_data, std::byte* view)
    post_process = {.can_upscale = frame_data[ASYNCHRONOUS] == std::byte(0)};
    int32_t mode;
    std::memcpy(&mode, view + ANTI_ALIASING, sizeof(mode));
-   if (mode >= 6 && mode <= 9) // As the engine's own code
+   if (mode >= TSSAA && mode <= 9) // As the engine's own code
    {
       const std::byte* frame_view;
       std::memcpy(&frame_view, frame_data + VIEW, sizeof(frame_view));

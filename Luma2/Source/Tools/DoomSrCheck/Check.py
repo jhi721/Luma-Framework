@@ -77,8 +77,9 @@ def compile_all(folder, output):
 
 
 def check_code(output, game):
-    for source, headers in (("TaaInputsCheck.cpp", "TaaInputs.hpp and PauseState.hpp"), ("ScaleCheck.cpp", "ResolutionScale.hpp, Engine.hpp and ScaleTrap.hpp")):
-        sources = [os.path.join(HERE, source), os.path.join(LUMA2, "Source", "Core", "System", "MemoryScan.cpp")]
+    core = os.path.join(LUMA2, "Source", "Core")
+    for source, headers, more in (("TaaInputsCheck.cpp", "TaaInputs.hpp and PauseState.hpp", [os.path.join(core, "Effects", "MotionVectors", "MotionVectorObjects.cpp")]), ("ScaleCheck.cpp", "ResolutionScale.hpp, Engine.hpp and ScaleTrap.hpp", [])):
+        sources = [os.path.join(HERE, source), os.path.join(core, "System", "MemoryScan.cpp"), *more]
         failed, printed = Native.run(output, sources, *([game] if game else []))
         if failed is None:
             check(f"{source} builds without warnings", False, printed)

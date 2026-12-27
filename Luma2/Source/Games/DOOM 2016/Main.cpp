@@ -55,9 +55,11 @@ enum class Fallback : uint8_t
    Inputs,
    Exposure,
    Failed,
+   Count,
 };
 
-constexpr std::array<std::string_view, 7> FALLBACK_NAMES = {"none", "no jitter", "the game's resolution scale", "asynchronous post process", "inputs", "exposure", "a pass or the upscaler failed"};
+constexpr auto FALLBACK_NAMES = std::to_array<std::string_view>({"none", "no jitter", "the game's resolution scale", "asynchronous post process", "inputs", "exposure", "a pass or the upscaler failed"});
+static_assert(FALLBACK_NAMES.size() == size_t(Fallback::Count));
 
 // Why a frame's final pass read the game's R11G11B10_FLOAT canvas
 enum class CanvasFallback : uint8_t
@@ -69,9 +71,11 @@ enum class CanvasFallback : uint8_t
    Inputs,
    Failed,
    OtherImage,
+   Count,
 };
 
-constexpr std::array<std::string_view, 7> CANVAS_FALLBACK_NAMES = {"none", "no tonemap in the frame", "off, or the vanilla tonemap", "an effect that the game draws", "inputs", "a pass failed", "the final pass reads another image"};
+constexpr auto CANVAS_FALLBACK_NAMES = std::to_array<std::string_view>({"none", "no tonemap in the frame", "off, or the vanilla tonemap", "an effect that the game draws", "inputs", "a pass failed", "the final pass reads another image"});
+static_assert(CANVAS_FALLBACK_NAMES.size() == size_t(CanvasFallback::Count));
 
 // Why the scene can't be scaled, until the game restarts
 enum class ScaleRefusal : uint8_t
@@ -81,9 +85,11 @@ enum class ScaleRefusal : uint8_t
    Variables,
    JitterPhases,
    Bindings,
+   Count,
 };
 
-constexpr std::array<std::string_view, 5> SCALE_REFUSAL_NAMES = {"none", "the engine's code isn't the known one", "the engine doesn't take a console variable", "the engine's jitter can't be changed", "a pass of the game's can't be given Luma's images"};
+constexpr auto SCALE_REFUSAL_NAMES = std::to_array<std::string_view>({"none", "the engine's code isn't the known one", "the engine doesn't take a console variable", "the engine's jitter can't be changed", "a pass of the game's can't be given Luma's images"});
+static_assert(SCALE_REFUSAL_NAMES.size() == size_t(ScaleRefusal::Count));
 } // namespace
 
 struct Luma::Game::GameDeviceData
@@ -107,7 +113,8 @@ struct Luma::Game::GameDeviceData
    Doom::SceneTwin scene; // Of the upscaler, then of the last motion blur, until the tonemap
    std::optional<Doom::ImageTwin> canvas; // Of the last tonemap, until the next final pass
    CanvasFallback canvas_fallback = CanvasFallback::NoTonemap; // The same
-   bool fills_canvas = false; // The last tonemap drew the whole of it
+   std::optional<Doom::ImageTwin> effects_image; // Of the last tonemap that Luma can't draw for its effects, the game's image alone: for SMAA
+   bool fills_canvas = false; // The last tonemap drew the whole of its target
    Image tonemap_depth; // Of the last tonemap, for SMAA
    bool has_smaa = false; // "doom_smaa" has the canvas, from the game's SMAA edges to its blend
    bool has_visibility = false; // Luma's ambient occlusion, from the game's SSDO to the pass that reads it
@@ -205,18 +212,30 @@ constexpr Doom::AoTuning AoScale;
 
 // ---- The scene below the output's size ----
 
+// What Luma asks the engine for
+struct EngineScale
+{
+   Math::float2 fraction = {1.f, 1.f};
+   float bias = 0.f;
+   uint32_t jitter_phases = Doom::JITTER_PHASES;
+};
+
 struct
 {
    std::optional<Doom::Engine> engine; // From Init on
    std::atomic<ScaleRefusal> refusal = ScaleRefusal::None;
-   // What Luma asks the engine for, written on its main thread
-   std::atomic<Math::float2> fraction = Math::float2{1.f, 1.f};
-   std::atomic<float> bias = 0.f;
-   std::atomic<uint32_t> jitter_phases = Doom::JITTER_PHASES;
+   std::mutex mutex;
+   EngineScale asked; // Written on the engine's main thread
    // Of the TAA's last draw
    std::atomic<Math::uint2> output_size; // 0: none yet
    std::atomic<Math::uint2> render_size;
 } scaling;
+
+EngineScale GetEngineScale()
+{
+   std::scoped_lock lock(scaling.mutex);
+   return scaling.asked;
+}
 
 // Of the last finished frame, for the overlay and the dev tools
 struct
@@ -273,13 +292,12 @@ void OnEngineFrame()
       RefuseScale(ScaleRefusal::Variables, "one is missing");
       return;
    }
-   constexpr int32_t TSSAA = 6; // "r_antialiasing"
    const float ratio = RenderScale;
    const uint32_t scaled_phases = Doom::GetScaledJitterPhases(ratio);
    const Math::uint2 size = scaling.output_size;
    std::optional<Doom::ScaleTarget> target;
    // Not before a TAA that Luma saw
-   if (ratio < 1.f && size.x != 0 && scaling.refusal == ScaleRefusal::None && Settings::IsEnabled() && SR::IsActive() && cvars.GetAntiAliasing() == TSSAA)
+   if (ratio < 1.f && size.x != 0 && scaling.refusal == ScaleRefusal::None && Settings::IsEnabled() && SR::IsActive() && cvars.GetAntiAliasing() == Doom::TSSAA)
       target = Doom::ScaleTarget{.fraction = {Doom::FindFraction(size.x, ratio), Doom::FindFraction(size.y, ratio)}, .bias = std::log2(ratio)};
    if (!control.Update(cvars, target))
    {
@@ -292,14 +310,13 @@ void OnEngineFrame()
       target.reset();
       control.Update(cvars, target);
    }
-   scaling.fraction = target ? target->fraction : Math::float2{1.f, 1.f};
-   scaling.bias = target ? target->bias : 0.f;
-   scaling.jitter_phases = target ? scaled_phases : Doom::JITTER_PHASES;
+   std::scoped_lock lock(scaling.mutex);
+   scaling.asked = (target ? EngineScale{.fraction = target->fraction, .bias = target->bias, .jitter_phases = scaled_phases} : EngineScale());
 }
 
 bool IsLumaScale(const Math::float4& resolution_scale)
 {
-   return Doom::IsScaled(resolution_scale) && Doom::IsFraction(resolution_scale, scaling.fraction);
+   return Doom::IsScaled(resolution_scale) && Doom::IsFraction(resolution_scale, GetEngineScale().fraction);
 }
 
 // ---- Super resolution, in place of the game's TAA ----
@@ -429,6 +446,8 @@ void TrapPostDraw(const Call& call)
    if (!program)
       ReportScale(hash, Doom::ScaleError::UnknownProgram);
 
+   const Doom::PostProgram* vertex_program = Doom::FindPostProgram(call.hashes[size_t(ShaderStage::Vertex)]);
+   const bool reads_scene = (program && program->reads_scene) || (vertex_program && vertex_program->reads_scene);
    Image target = DB::Vulkan::FindBoundTarget(call.command_buffer, 0);
    constexpr uint32_t BINDINGS = 19; // More than any has
    for (uint32_t binding = 0; binding < BINDINGS; binding++)
@@ -438,10 +457,10 @@ void TrapPostDraw(const Call& call)
       if (image && call.dispatch)
          target = image;
       // The motion blur has Luma's in their place
-      if (image && std::ranges::contains(game.scene_images, image.image) && !(program && program->reads_scene) && !std::ranges::contains(MOTION_BLUR, hash) && !(call.dispatch && image.usage & VK_IMAGE_USAGE_STORAGE_BIT))
+      if (image && std::ranges::contains(game.scene_images, image.image) && !reads_scene && !std::ranges::contains(MOTION_BLUR, hash) && !(call.dispatch && image.usage & VK_IMAGE_USAGE_STORAGE_BIT))
          ReportScale(hash, Doom::ScaleError::ScaledImage);
    }
-   const Math::float2 fraction = scaling.fraction;
+   const Math::float2 fraction = GetEngineScale().fraction;
    const auto drawn = call.dispatch ? std::optional(Math::uint2{call.dispatch->x, call.dispatch->y}) : GetDrawnSize(call);
    if (target)
    {
@@ -465,8 +484,10 @@ void TrapPostDraw(const Call& call)
 // Before a callback of the game's draws that Luma knows
 void TrapDraw(const Call& call)
 {
-   const Math::float2 fraction = scaling.fraction;
-   if (!full_images.used || !Doom::IsScaled({fraction.x, fraction.y, 1.f, 1.f}))
+   if (!full_images.used)
+      return;
+   const Math::float2 fraction = GetEngineScale().fraction;
+   if (!Doom::IsScaled({fraction.x, fraction.y, 1.f, 1.f}))
       return;
    if (Doom::post_process.upscaled)
       TrapPostDraw(call);
@@ -490,13 +511,15 @@ bool CopyImage(const Call& call, const Image& source, const Image& target)
    return Draw::Vulkan::DispatchCompute(call.command_buffer, {.name = "Luma Copy", .shader = "Copy_CS"_h, .inputs = {.sources = {&source, 1}}, .outputs = {target}, .groups = GetGroups(GetSize2D(target))});
 }
 
-// The upscaler's `output`, sharpened, to `target`, of the same size
-bool DrawSharpened(const Call& call, const Image& output, const Image& target)
+// The upscaler's `output`, sharpened, to `target`, of the same size, and to `game_target` in the game's format if there is one
+bool DrawSharpened(const Call& call, const Image& output, const Image& target, const Image& game_target = {})
 {
    const Math::uint2 size = GetSize2D(target);
    const Math::float4 params = {float(size.x), float(size.y), RcasSharpness, SCENE_PEAK};
    const Draw::Vulkan::Inputs inputs = {.sources = {&output, 1}, .constants = std::as_bytes(std::span(&params, 1)), .linear_first = true};
-   return DrawPass(call, {.pixel_shader = "DOOM_Upscaled_PS"_h, .compute_shader = "DOOM_Upscaled_CS"_h, .inputs = inputs, .targets = {target}, .size = size});
+   const uint64_t pixel_shader = (game_target ? "DOOM_Native_PS"_h : "DOOM_Upscaled_PS"_h);
+   const uint64_t compute_shader = (game_target ? "DOOM_Native_CS"_h : "DOOM_Upscaled_CS"_h);
+   return DrawPass(call, {.pixel_shader = pixel_shader, .compute_shader = compute_shader, .inputs = inputs, .targets = {target, game_target}, .size = size});
 }
 
 // DLSS gets none
@@ -641,9 +664,8 @@ struct SceneInputs
    bool for_generation = false; // The depth's copy that frame generation reads is there
 };
 
-// The motion vectors, with the TAA's second target, which the motion blur reads (DrawUpscaled has it below 100%, the game's TAA without an
-// upscaler), and the tags of the depth, the
-// motion vectors and the camera
+// The motion vectors, and the tags of them, the depth and the camera. At 100% before an upscaler also the TAA's second target, which the motion
+// blur reads: below 100% "DrawUpscaled" draws it, without an upscaler the game's TAA.
 std::expected<SceneInputs, Fallback> DrawSceneInputs(const Call& call, bool upscales, bool generates)
 {
    const VkCommandBuffer commands = call.command_buffer;
@@ -670,10 +692,9 @@ std::expected<SceneInputs, Fallback> DrawSceneInputs(const Call& call, bool upsc
    const Math::uint2 full_size = GetSize2D(images->target);
    const Math::uint2 size = scaled ? Doom::GetSceneSize(full_size, {constants.low.resolution_scale.x, constants.low.resolution_scale.y}) : full_size;
    // Before the textures: a new size gives up the old ones
-   const Camera camera = {.jitter_pixels = phase ? Doom::GetJitter(*phase) : Math::float2(),
-      .vert_fov = projection->vertical_fov,
-      .near_plane = projection->near_plane * METERS_PER_UNIT,
-      .far_plane = projection->far_plane * METERS_PER_UNIT};
+   const Camera without_matrices = {.vert_fov = projection->vertical_fov, .near_plane = projection->near_plane * METERS_PER_UNIT, .far_plane = projection->far_plane * METERS_PER_UNIT};
+   Camera camera = Doom::FindCamera(constants, METERS_PER_UNIT).value_or(without_matrices);
+   camera.jitter_pixels = (phase ? Doom::GetJitter(*phase) : Math::float2());
    call.device_data->SetRenderResolution(size, &camera);
    call.device_data->game->scaled = scaled;
    scaling.render_size = size;
@@ -681,7 +702,7 @@ std::expected<SceneInputs, Fallback> DrawSceneInputs(const Call& call, bool upsc
    // Frame generation reads the depth at the present, only from a texture of Luma's, and FSR's would take the game's D24S8 for integers. Below
    // 100% the upscalers read it too: of the game's they could reach what is next to the scene.
    const bool copies_depth = scaled || !upscales; // In the pass of the motion vectors
-   const auto depth_copy = copies_depth || generates ? GetTexture(call.device, "doom_depth"_h, size, VK_FORMAT_R32_SFLOAT) : std::nullopt;
+   const auto depth_copy = ((copies_depth || generates) ? GetTexture(call.device, "doom_depth"_h, size, VK_FORMAT_R32_SFLOAT) : std::nullopt);
    if (!motion_vectors || (copies_depth && !depth_copy))
       return std::unexpected(Fallback::Failed);
 #if DEVELOPMENT
@@ -689,9 +710,11 @@ std::expected<SceneInputs, Fallback> DrawSceneInputs(const Call& call, bool upsc
 #endif
    const std::array<Image, 2> sources = {images->depth, images->velocity};
    const Draw::Vulkan::Inputs inputs = {.sources = sources, .constants = std::as_bytes(std::span(&constants, 1)), .linear_first = true};
-   const bool drew = copies_depth
-      ? DrawPass(call, {.pixel_shader = "DOOM_SRScaled_PS"_h, .compute_shader = "DOOM_SRScaled_CS"_h, .inputs = inputs, .targets = {*motion_vectors, *depth_copy}, .registers = {1, 3}, .size = size})
-      : DrawPass(call, {.pixel_shader = "DOOM_SRInputs_PS"_h, .compute_shader = "DOOM_SRInputs_CS"_h, .inputs = inputs, .targets = {images->motion_blur, *motion_vectors}, .size = size});
+   bool drew = false;
+   if (copies_depth)
+      drew = DrawPass(call, {.pixel_shader = "DOOM_SRScaled_PS"_h, .compute_shader = "DOOM_SRScaled_CS"_h, .inputs = inputs, .targets = {*motion_vectors, *depth_copy}, .registers = {1, 3}, .size = size});
+   else
+      drew = DrawPass(call, {.pixel_shader = "DOOM_SRInputs_PS"_h, .compute_shader = "DOOM_SRInputs_CS"_h, .inputs = inputs, .targets = {images->motion_blur, *motion_vectors}, .size = size});
    if (!drew)
       return std::unexpected(Fallback::Failed);
 
@@ -739,13 +762,8 @@ bool DrawUpscaled(const Call& call, const SceneInputs& scene, const Image& outpu
 // At 100%: the upscaler's `output`, sharpened, in 16 bit and in the game's accumulation buffer
 bool DrawNative(const Call& call, const Image& output, const Image& target)
 {
-   const Math::uint2 size = GetSize2D(target);
-   const auto scene = GetTexture(call.device, "doom_upscaled"_h, size, VK_FORMAT_R16G16B16A16_SFLOAT);
-   if (!scene)
-      return false;
-   const Math::float4 params = {float(size.x), float(size.y), RcasSharpness, SCENE_PEAK};
-   const Draw::Vulkan::Inputs inputs = {.sources = {&output, 1}, .constants = std::as_bytes(std::span(&params, 1)), .linear_first = true};
-   if (!DrawPass(call, {.pixel_shader = "DOOM_Native_PS"_h, .compute_shader = "DOOM_Native_CS"_h, .inputs = inputs, .targets = {*scene, target}, .size = size}))
+   const auto scene = GetTexture(call.device, "doom_upscaled"_h, GetSize2D(target), VK_FORMAT_R16G16B16A16_SFLOAT);
+   if (!scene || !DrawSharpened(call, output, *scene, target))
       return false;
    KeepScene(call, *scene, target);
    return true;
@@ -946,14 +964,17 @@ DrawResult MotionBlur(const Call& call)
       const bool is_first = image && image.image == game.accumulation;
       if (Draw::Vulkan::DrawOriginal(call, std::span(overrides).first(is_first ? 3 : 2)))
          return DrawResult::Replaced;
+      // Turned off in the middle of the frame it can't draw either
+      if (Settings::IsEnabled())
+         RefuseScale(ScaleRefusal::Bindings, "the motion blur");
    }
-   RefuseScale(ScaleRefusal::Bindings, "the motion blur");
    return DrawResult::None;
 }
 
 // It blurs the scene color that the TAA reads next: keeps what the reactive mask compares from before it
 DrawResult DepthOfField(const Call& call)
 {
+   TrapDraw(call);
    auto& game = *call.device_data->game;
    if (!SR::IsActive())
       return DrawResult::None;
@@ -1139,8 +1160,18 @@ uint32_t GetTonemapBinding(const Call& call, uint32_t binding)
 // writes these again. `scene`: Luma's, or null for the game's.
 CanvasFallback DrawTonemap(const Call& call, const TonemapCall& tonemap, const Image& scene)
 {
+   constexpr uint32_t DEPTH = 16;
+   auto& game = *call.device_data->game;
+   const Image target = FindTarget(call, 1, 18);
+   const Math::uint2 drawn = (target ? Doom::GetScaledSize(GetSize2D(target), tonemap.inputs.low[0]) : Math::uint2());
+   game.fills_canvas = target && drawn == GetSize2D(target);
+   game.tonemap_depth = FindImage(call, GetTonemapBinding(call, DEPTH));
    if (!Doom::CanDrawTonemap(tonemap.inputs))
+   {
+      if (target && Doom::StartsAtCorner(tonemap.inputs))
+         game.effects_image = GetTwin(call, target, target);
       return CanvasFallback::Effects;
+   }
    constexpr uint32_t FIRST_SOURCE = 4, SOURCES = 10, EXPOSURE = 2;
    std::array<Image, SOURCES> sources;
    sources[EXPOSURE] = tonemap.exposure;
@@ -1152,7 +1183,6 @@ CanvasFallback DrawTonemap(const Call& call, const TonemapCall& tonemap, const I
    }
    if (scene)
       sources[TONEMAP_SCENE] = scene;
-   const Image target = FindTarget(call, 1, 18);
    const Image vanilla = call.dispatch ? Image() : DB::Vulkan::FindBoundTarget(call.command_buffer, 0);
    if (!target || (!call.dispatch && !vanilla))
       return CanvasFallback::Inputs;
@@ -1160,20 +1190,17 @@ CanvasFallback DrawTonemap(const Call& call, const TonemapCall& tonemap, const I
    if (!canvas)
       return CanvasFallback::Failed;
 
-   const Math::uint2 drawn = Doom::GetScaledSize(GetSize2D(target), tonemap.inputs.low[0]);
    const Draw::Vulkan::Inputs inputs = {.sources = sources, .constants = std::as_bytes(std::span(&tonemap.inputs, 1)), .linear_first = true};
    const Image canvas_source = *canvas;
-   const bool drew = call.dispatch
-      ? Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "DOOM_Tonemap_CS"_h, .inputs = inputs, .outputs = {*canvas, target}, .groups = GetGroups(drawn)})
-      : Draw::Vulkan::DrawFullscreen(call.command_buffer, {.vertex_shader = "Copy_VS"_h, .pixel_shader = "DOOM_Tonemap_PS"_h, .inputs = inputs, .target = *canvas, .second_target = vanilla, .viewport_size = drawn}) &&
+   bool drew = false;
+   if (call.dispatch)
+      drew = Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "DOOM_Tonemap_CS"_h, .inputs = inputs, .outputs = {*canvas, target}, .groups = GetGroups(drawn)});
+   else
+      drew = Draw::Vulkan::DrawFullscreen(call.command_buffer, {.vertex_shader = "Copy_VS"_h, .pixel_shader = "DOOM_Tonemap_PS"_h, .inputs = inputs, .target = *canvas, .second_target = vanilla, .viewport_size = drawn}) &&
          Draw::Vulkan::DrawFullscreen(call.command_buffer, {.vertex_shader = "Copy_VS"_h, .pixel_shader = "DOOM_TonemapDither_PS"_h, .inputs = {.sources = {&canvas_source, 1}}, .target = target, .viewport_size = drawn});
    if (!drew)
       return CanvasFallback::Failed;
-   constexpr uint32_t DEPTH = 16;
-   auto& game = *call.device_data->game;
    game.canvas = GetTwin(call, *canvas, target);
-   game.fills_canvas = drawn == GetSize2D(target);
-   game.tonemap_depth = FindImage(call, GetTonemapBinding(call, DEPTH));
    return CanvasFallback::None;
 }
 
@@ -1197,6 +1224,7 @@ DrawResult Tonemap(const Call& call)
    }
    game.has_scene = true;
    game.canvas.reset();
+   game.effects_image.reset();
    game.has_smaa = false;
    game.canvas_fallback = CanvasFallback::Off;
    std::optional<SceneTextures> scene;
@@ -1226,11 +1254,16 @@ DrawResult Tonemap(const Call& call)
 
 // ---- SMAA, in place of the game's ----
 
-// The canvas, if the game's image has the same color
-Image FindCanvas(const Call& call, const Image& game_image)
+// The canvas, if the game's image has the same color. With effects that Luma's tonemap can't draw the game's image itself.
+Image FindSmaaSource(const Call& call, const Image& game_image)
 {
    const Image canvas = FindLumaImage(call, "doom_canvas"_h);
-   return canvas && game_image && Doom::IsTwinOf(call.device_data->game->canvas, GetTwin(call, canvas, game_image)) ? canvas : Image();
+   if (!game_image)
+      return {};
+   const auto& game = *call.device_data->game;
+   if (canvas && Doom::IsTwinOf(game.canvas, GetTwin(call, canvas, game_image)))
+      return canvas;
+   return Doom::IsTwinOf(game.effects_image, GetTwin(call, game_image, game_image)) ? game_image : Image();
 }
 
 // Raises SMAA's threshold away from the depth's edges. Null without a depth that fits.
@@ -1246,7 +1279,7 @@ Image DrawPredication(const Call& call, Math::uint2 size)
    return *edgeness;
 }
 
-// All of SMAA, from the canvas to "doom_smaa". The game's own draws if it can't: without the canvas, or below the full resolution, where the rest
+// All of SMAA, from the canvas to "doom_smaa". The game's own draws if it can't: with the vanilla tonemap, or below the full resolution, where the rest
 // of the image is an old one's.
 DrawResult SmaaEdges(const Call& call)
 {
@@ -1255,15 +1288,15 @@ DrawResult SmaaEdges(const Call& call)
    game.has_smaa = false;
    if (SmaaEnable == 0 || !game.fills_canvas)
       return DrawResult::None;
-   const Image canvas = FindCanvas(call, FindImage(call, 1));
-   if (!canvas)
+   const Image tonemapped = FindSmaaSource(call, FindImage(call, 1));
+   if (!tonemapped)
       return DrawResult::None;
-   const Math::uint2 size = GetSize2D(canvas);
+   const Math::uint2 size = GetSize2D(tonemapped);
    const auto output = GetTexture(call.device, "doom_smaa"_h, size, VK_FORMAT_R16G16B16A16_SFLOAT);
    if (!output)
       return DrawResult::None;
    const Image predication = DrawPredication(call, size);
-   game.has_smaa = Effects::SMAA::Vulkan::Draw(call.command_buffer, canvas, *output, {.area_texture = Effects::SMAA::AreaTexture::SharpU, .gamma_encoded = true}, {}, predication);
+   game.has_smaa = Effects::SMAA::Vulkan::Draw(call.command_buffer, tonemapped, *output, {.area_texture = Effects::SMAA::AreaTexture::SharpU, .gamma_encoded = true}, {}, predication);
    game.smaa_frames += game.has_smaa;
    game.smaa_predicated += game.has_smaa && predication;
    return game.has_smaa ? DrawResult::Replaced : DrawResult::None;
@@ -1291,13 +1324,14 @@ DrawResult SmaaBlend(const Call& call)
       return DrawResult::None;
    const Image source = FindImage(call, 3);
    const Image target = DB::Vulkan::FindBoundTarget(call.command_buffer, 0);
-   const Image canvas = FindCanvas(call, source);
+   // For RCAS: SMAA is done reading it. After a tonemap with effects it's only made here.
+   const auto canvas = (FindSmaaSource(call, source) ? GetTexture(call.device, "doom_canvas"_h, GetSize2D(source), VK_FORMAT_R16G16B16A16_SFLOAT) : std::nullopt);
    Image output = FindLumaImage(call, "doom_smaa"_h);
    if (output && target && canvas)
    {
-      // Into the canvas, which SMAA is done with. An upscaler's scene has been sharpened already.
-      if (!game.upscaled && Effects::RCAS::Vulkan::Draw(call.command_buffer, output, canvas, RcasSharpness, GetCanvasPeak()))
-         output = canvas;
+      // An upscaler's scene has been sharpened already
+      if (!game.upscaled && Effects::RCAS::Vulkan::Draw(call.command_buffer, output, *canvas, RcasSharpness, GetCanvasPeak()))
+         output = *canvas;
       if (Draw::Vulkan::DrawFullscreen(call.command_buffer, {.vertex_shader = "Copy_VS"_h, .pixel_shader = "DOOM_TonemapDither_PS"_h, .inputs = {.sources = {&output, 1}}, .target = target}))
       {
          game.canvas = GetTwin(call, output, target);
@@ -1333,7 +1367,7 @@ bool DrawFinal(const Call& call, std::string_view name, const FinalCall& final_p
 
 // The final pass from Luma's canvas in the game's place. The game's own shader only ever reads the game's image, so whatever is missing it
 // shows this frame's.
-CanvasFallback DrawFinalFromCanvas(const Call& call, const FinalCall& final_pass, const std::optional<Doom::ImageTwin>& drawn, Image& canvas)
+CanvasFallback DrawFinalFromCanvas(const Call& call, const FinalCall& final_pass, const std::optional<Doom::ImageTwin>& drawn, Image* canvas)
 {
    Image texture;
    for (const uint64_t name : {"doom_canvas"_h, "doom_smaa"_h})
@@ -1351,7 +1385,7 @@ CanvasFallback DrawFinalFromCanvas(const Call& call, const FinalCall& final_pass
       return CanvasFallback::Inputs;
    if (!DrawFinal(call, "DOOM Final", final_pass, texture, final_pass.ui, final_pass.target))
       return CanvasFallback::Failed;
-   canvas = texture;
+   *canvas = texture;
    return CanvasFallback::None;
 }
 
@@ -1369,8 +1403,8 @@ void DrawHudless(const Call& call, const FinalCall& final_pass, const Image& can
 void FollowEngineScale(const Call& call, bool uses_scene)
 {
    auto& game = *call.device_data->game;
-   Resources::Samplers::SetLodBias(call.device, scaling.bias);
-   const Math::float2 fraction = scaling.fraction;
+   const auto [fraction, bias, jitter_phases] = GetEngineScale();
+   Resources::Samplers::SetLodBias(call.device, bias);
    // Not while this frame's present still needs the scene's size
    if (!uses_scene && !Doom::IsScaled({fraction.x, fraction.y, 1.f, 1.f}) && std::exchange(game.scaled, false))
       call.device_data->SetRenderResolution(call.device_data->GetResolutions().output);
@@ -1383,14 +1417,14 @@ DrawResult Final(const Call& call)
    const bool generates = std::exchange(game.generates, false);
    const std::optional<Doom::ImageTwin> drawn = std::exchange(game.canvas, std::nullopt);
    CanvasFallback fallback = std::exchange(game.canvas_fallback, CanvasFallback::NoTonemap);
-   std::optional<FinalCall> final_pass = drawn || generates || full_images.used ? FindFinalInputs(call) : std::nullopt;
+   std::optional<FinalCall> final_pass = ((drawn || generates || full_images.used) ? FindFinalInputs(call) : std::nullopt);
    // The engine's own scale, which it still has for the scene
    const bool corrects = final_pass && Doom::IsScaled(final_pass->constants[1][0]) && IsFullImage(final_pass->canvas);
    if (corrects)
-      Doom::MakeFullRange(final_pass->constants);
+      Doom::MakeFullRange(&final_pass->constants);
    Image canvas = final_pass ? final_pass->canvas : Image();
    if (drawn)
-      fallback = final_pass ? DrawFinalFromCanvas(call, *final_pass, drawn, canvas) : CanvasFallback::Inputs;
+      fallback = final_pass ? DrawFinalFromCanvas(call, *final_pass, drawn, &canvas) : CanvasFallback::Inputs;
    if (generates && final_pass)
       DrawHudless(call, *final_pass, canvas);
    game.last_canvas_fallback = fallback;
@@ -1412,7 +1446,8 @@ DrawResult Final(const Call& call)
    const std::array<Draw::Vulkan::BindingOverride, 2> overrides = {{{.binding = 0, .constants = std::as_bytes(std::span(final_pass->constants[0]))}, {.binding = 1, .constants = std::as_bytes(std::span(final_pass->constants[1]))}}};
    if (Draw::Vulkan::DrawOriginal(call, overrides))
       return DrawResult::Replaced;
-   RefuseScale(ScaleRefusal::Bindings, "the final pass");
+   if (Settings::IsEnabled()) // As the motion blur
+      RefuseScale(ScaleRefusal::Bindings, "the final pass");
    return DrawResult::None;
 }
 
@@ -1625,8 +1660,8 @@ const Setting SETTINGS[] = {
    {
       .key = "mv_debug_view",
       .label = "MV Debug View",
-      .tooltip = "Shows the motion vectors (absolute, in pixels) or a mask's red channel through Core's debug draw. Not saved.\n"
-                 "The game's image in frames without them. The Trace tab has the debug draw's options.",
+      .tooltip = "Shows the motion vectors (absolute, in pixels) or a mask's red channel through Core's debug draw.\n"
+                 "The game's image in frames without them. The Trace tab has the debug draw's options. Not saved.",
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .visibility = Settings::Visibility::Development,
@@ -1943,7 +1978,8 @@ void DrawDevelopment(DeviceData& data)
    UI::Widgets::Property("Last frame", std::format("scene {}, TAA pass {}, the game's TAA because of: {}", game.last_scene.load(), game.last_taa.load(), FALLBACK_NAMES[size_t(game.fallback.load())]));
    UI::Widgets::Property("Camera", std::format("phase {}, jitter {:.4f} {:.4f} px, vertical FOV {:.1f}, near {:.4f} m, far {:.0f} m", game.last_phase.load(), camera.jitter_pixels.x, camera.jitter_pixels.y, camera.vert_fov * DEGREES, camera.near_plane, camera.far_plane));
    const Math::uint2 render_size = scaling.render_size, output_size = scaling.output_size;
-   UI::Widgets::Property("Render scale", std::format("{}x{} to {}x{}, {} jitter phases, mip bias {:.2f}, refused because of: {}", render_size.x, render_size.y, output_size.x, output_size.y, scaling.jitter_phases.load(), scaling.bias.load(), SCALE_REFUSAL_NAMES[size_t(scaling.refusal.load())]));
+   const EngineScale scale = GetEngineScale();
+   UI::Widgets::Property("Render scale", std::format("{}x{} to {}x{}, {} jitter phases, mip bias {:.2f}, refused because of: {}", render_size.x, render_size.y, output_size.x, output_size.y, scale.jitter_phases, scale.bias, SCALE_REFUSAL_NAMES[size_t(scaling.refusal.load())]));
    UI::Widgets::Property("Render scale trap", std::format("{} draws that it breaks, by shader and reason (see the log)", trapped_draws.load()));
    UI::Widgets::Property("Resets", std::format("{}", game.resets.load()));
    UI::Widgets::Property("16 bit scene", std::format("{} tonemaps, the game's in the last one because of: {}", game.scenes.load(), Doom::SCENE_FALLBACK_NAMES[size_t(game.last_scene_fallback.load())]));
@@ -1960,8 +1996,8 @@ void RegisterDevValues()
    Trace::RegisterValue("scale.output_width", [] { return double(scaling.output_size.load().x); });
    Trace::RegisterValue("scale.output_height", [] { return double(scaling.output_size.load().y); });
    Trace::RegisterValue("scale.corrected_wipes", [] { return double(corrected_wipes); });
-   Trace::RegisterValue("scale.jitter_phases", [] { return double(scaling.jitter_phases); });
-   Trace::RegisterValue("scale.mip_bias", [] { return double(scaling.bias); });
+   Trace::RegisterValue("scale.jitter_phases", [] { return double(GetEngineScale().jitter_phases); });
+   Trace::RegisterValue("scale.mip_bias", [] { return double(GetEngineScale().bias); });
    Trace::RegisterValue("scale.refusal", [] { return double(scaling.refusal.load()); }); // ScaleRefusal
    Trace::RegisterCounter("scale.trapped_draws", &trapped_draws);
    Trace::RegisterValue("ao.has_ssdo", [] { return double(ambient_occlusion.has_ssdo); });

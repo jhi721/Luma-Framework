@@ -209,12 +209,12 @@ inline bool IsFraction(const float4& resolution_scale, float2 fraction)
 }
 
 // The final pass's two buffers as the game fills them at 100%
-constexpr void MakeFullRange(std::array<std::array<float4, 3>, 2>& constants)
+constexpr void MakeFullRange(std::array<std::array<float4, 3>, 2>* constants)
 {
-   float4& position_to_view_texture = constants[0][0];
+   float4& position_to_view_texture = (*constants)[0][0];
    position_to_view_texture.z = 1.f / position_to_view_texture.x;
    position_to_view_texture.w = 1.f / position_to_view_texture.y;
-   constants[1][0].x = constants[1][0].y = 1.f;
+   (*constants)[1][0].x = (*constants)[1][0].y = 1.f;
 }
 
 // From a pixel's position (zw: scale, xy: offset) to the whole of an image, for a pass that has the engine's fraction only in there. None if it

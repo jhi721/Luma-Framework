@@ -74,9 +74,11 @@ enum class AoFallback : uint8_t
    Texture,
    Failed,
    Composite,
+   Count,
 };
 
-inline constexpr std::array<std::string_view, 11> AO_FALLBACK_NAMES = {"none", "the constant buffers", "the depth, normals or smoothness", "the target", "the projection", "the resolution scale", "the radii", "a view that doesn't start at the target's corner", "a texture", "a pass failed", "the composite's binding, it reads the game's half size target"};
+inline constexpr auto AO_FALLBACK_NAMES = std::to_array<std::string_view>({"none", "the constant buffers", "the depth, normals or smoothness", "the target", "the projection", "the resolution scale", "the radii", "a view that doesn't start at the target's corner", "a texture", "a pass failed", "the composite's binding, it reads the game's half size target"});
+static_assert(AO_FALLBACK_NAMES.size() == size_t(AoFallback::Count));
 
 struct AoTuning
 {

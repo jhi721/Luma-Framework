@@ -393,7 +393,7 @@ void TonemapPass(float exposure, float2 uv, uint2 pixel, float2 worldPixel, out 
    }
    if (Desaturate.x > 0.0)
    {
-      color = dot(color, GameLuminance);
+      color = dot(color, BT709Weights);
    }
    if (FadeColor.w > 0.0)
    {
@@ -401,7 +401,7 @@ void TonemapPass(float exposure, float2 uv, uint2 pixel, float2 worldPixel, out 
    }
 
    // --- The grade ---
-   const float luminance = dot(color, GameLuminance);
+   const float luminance = dot(color, BT709Weights);
    const float midtones = saturate(luminance * ColorCorrectionRange.x + ColorCorrectionRange.y);
    const float highlights = saturate(luminance * ColorCorrectionRange.z + ColorCorrectionRange.w);
    const float grading = LumaSettings.GameSettings.ColorGradingIntensity;
