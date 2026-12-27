@@ -2,8 +2,6 @@
 
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 
-// Of VulkanCommandBufferHooks.cpp: command buffers and their pools
-
 namespace Luma {
 namespace Handlers {
 namespace Vulkan {

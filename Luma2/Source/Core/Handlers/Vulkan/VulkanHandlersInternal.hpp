@@ -22,7 +22,6 @@ using GameEvents = Game::Vulkan::Events;
 using Hooks::Vulkan::DeviceDispatch;
 using Hooks::Vulkan::DeviceFunctions;
 
-// Null when the command buffer isn't followed
 inline Vk::CommandBuffer* FindRecorded(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
 {
    return dispatch.objects ? Vk::FindCommandBuffer(dispatch, command_buffer) : nullptr;

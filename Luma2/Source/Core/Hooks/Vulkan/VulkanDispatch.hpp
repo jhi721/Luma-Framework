@@ -138,7 +138,8 @@ struct InstanceDispatch
    PFN_vkEnumerateDeviceExtensionProperties enumerate_device_extension_properties = nullptr;
    PFN_vkGetPhysicalDeviceImageFormatProperties get_physical_device_image_format_properties = nullptr;
    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR get_physical_device_surface_capabilities = nullptr;
-   PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR get_physical_device_surface_capabilities2 = nullptr; // These two of VK_KHR_get_surface_capabilities2
+   // These two of VK_KHR_get_surface_capabilities2
+   PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR get_physical_device_surface_capabilities2 = nullptr;
    PFN_vkGetPhysicalDeviceSurfaceFormats2KHR get_physical_device_surface_formats2 = nullptr;
    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR get_physical_device_surface_formats = nullptr;
    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR get_physical_device_surface_present_modes = nullptr;
@@ -158,7 +159,6 @@ struct InstanceDispatch
    }
 };
 
-// What the device can bind descriptors with, besides sets
 struct DescriptorModels
 {
    bool pushes_with_buffers = false; // Push descriptors where the game uses descriptor buffers
@@ -168,7 +168,7 @@ struct DescriptorModels
    VkPhysicalDeviceDescriptorHeapPropertiesEXT heap_properties = {}; // Zero without heaps
 };
 
-// What an upscaler's shaders, Reflex or frame generation need and a device has when its creation asked for it, see VulkanUpscalerFeatures.hpp
+// What the upscalers, Reflex and frame generation need, if the device was created with it (VulkanUpscalerFeatures.hpp)
 enum class UpscalerFeature : uint8_t
 {
    BufferDeviceAddress,
@@ -203,7 +203,6 @@ enum class UpscalerFeature : uint8_t
 
 using UpscalerFeatures = std::bitset<size_t(UpscalerFeature::Count)>;
 
-// What the device was created with, as far as Luma's own work needs to know
 struct DeviceCreation
 {
    std::vector<uint32_t> queue_families; // Those with graphics or compute the game has queues of
@@ -236,7 +235,7 @@ struct DeviceCreation
 struct DeviceDispatch
 {
    VkDevice device = VK_NULL_HANDLE;
-   std::atomic<bool> is_complete = false; // For other threads: while it's made or destroyed, what is kept here may be missing
+   std::atomic<bool> is_complete = false; // While it's made or destroyed, other threads may find members missing
    VkPhysicalDevice physical_device = VK_NULL_HANDLE;
    VkInstance instance = VK_NULL_HANDLE;
    bool is_amd_driver = false; // IsAmdDriver's
@@ -255,23 +254,29 @@ struct DeviceDispatch
    PFN_vkAcquireNextImage2KHR acquire_next_image2 = nullptr;
    uint32_t graphics_queue_family = UINT32_MAX;
    VkQueue graphics_queue = VK_NULL_HANDLE;
-   std::shared_ptr<GraphicsQueueUse> graphics_queue_use; // With a queue that has no graphics besides it, frame generation or XeSS, see VulkanQueues.hpp
+   // With a queue without graphics besides it, frame generation or XeSS, see VulkanQueues.hpp
+   std::shared_ptr<GraphicsQueueUse> graphics_queue_use;
    DeviceCreation creation;
    DeviceFunctions functions;
    PFN_vkSetDeviceLoaderData set_loader_data = nullptr; // Of a layer
-   PFN_vkAllocateCommandBuffers allocate_command_buffers = nullptr; // Of a layer: `functions` has a call that sets the loader's data too
-   // The game's objects and command buffers, null when nothing reads them (Tracking::Vulkan::IsNeeded). Set before the game gets the device.
+   // A layer's next one: the one in `functions` sets the loader's data too
+   PFN_vkAllocateCommandBuffers allocate_command_buffers = nullptr;
+
+   // ---- Set before the game gets the device ----
+
+   // The game's objects and command buffers, null when nothing reads them (Tracking::Vulkan::IsNeeded)
    std::shared_ptr<Tracking::Vulkan::Objects> objects;
-   // Of the split command buffers, null when the game's module doesn't ask for them: `functions` then record on their parts. Set before the game gets the device.
+   // Split command buffers, null when the game's module doesn't ask for them. `functions` then record on their parts.
    std::shared_ptr<Tracking::Vulkan::Splits::DeviceState> splits;
-   // Of the report of a lost device, null without Validation::WantsDred: `functions` then write how far the GPU got too. Set before the game gets the device.
+   // Of the report of a lost device, null without Validation::WantsDred. `functions` then write the GPU's progress too.
    std::shared_ptr<Validation::Vulkan::Progress::DeviceState> progress;
-   // The upgraded images and what follows them, null when nothing is upgraded. Set before the game gets the device.
+   // The upgraded images and what follows them, null when nothing is upgraded
    std::shared_ptr<Resources::Upgrade::Vulkan::DeviceState> upgrades;
-   // The images made again when the settings change, null when nothing is upgraded. Set before the game gets the device.
+   // The images made again when the settings change, null when nothing is upgraded
    std::shared_ptr<Resources::Upgrade::Vulkan::Live::DeviceState> live_upgrades;
-   // The pipelines in place of the game's (replaced shaders, upgraded targets), null when nothing can be replaced. Set before the game gets the device.
+   // The pipelines in place of the game's (replaced shaders, upgraded targets), null when nothing can be replaced
    std::shared_ptr<Shaders::Variants::Vulkan::DeviceState> variants;
+
    // Those of the shaders bound without a pipeline, null without VK_EXT_shader_object
    std::shared_ptr<Shaders::Variants::Vulkan::ShaderObjects::DeviceState> shader_objects;
    // Luma's textures, its passes' pipelines and its copies of the game's samplers, null when nothing uses them
@@ -284,7 +289,7 @@ struct DeviceDispatch
    std::shared_ptr<Effects::SR::Vulkan::DeviceState> upscalers;
    // Frame generation's provider, null unless the device was made for one
    std::shared_ptr<Effects::FG::Vulkan::DeviceState> frame_generation;
-   // Motion vectors from the game's draws, null when its module doesn't ask for them. Set before the game gets the device.
+   // Motion vectors from the game's draws, null unless its module asks for them. Set before the game gets the device.
    std::shared_ptr<Effects::MotionVectors::Vulkan::State> motion_vectors;
 
    std::vector<VkImage> GetSwapchainImages(VkSwapchainKHR swapchain) const
@@ -300,7 +305,7 @@ struct DeviceDispatch
 void RegisterInstance(VkInstance instance, PFN_vkGetInstanceProcAddr next_gipa, uint32_t api_version, const VkApplicationInfo* application);
 void UnregisterInstance(VkInstance instance);
 std::shared_ptr<InstanceDispatch> FindInstance(const void* dispatchable_handle);
-// AMD's own driver, also the open source one (AMDVLK), which shares much with it. Not Mesa's for its cards.
+// AMD's own driver or AMDVLK, which shares much with it. Not Mesa's.
 bool IsAmdDriver(VkPhysicalDevice physical_device);
 
 void RegisterDevice(VkDevice device, VkPhysicalDevice physical_device, VkInstance instance, PFN_vkGetInstanceProcAddr next_gipa,
@@ -309,9 +314,10 @@ void RegisterDevice(VkDevice device, VkPhysicalDevice physical_device, VkInstanc
 void SetLoaderDataSetter(VkDevice device, PFN_vkSetDeviceLoaderData setter);
 void UnregisterDevice(VkDevice device);
 std::shared_ptr<DeviceDispatch> FindDevice(const void* dispatchable_handle);
-// FindDevice for the command buffer functions, called thousands of times a frame: this thread's last device is found without a lock.
-// Valid until the thread's next call.
+// This thread's last device, found without a lock. Valid until the thread's next call.
 const DeviceDispatch* FindDeviceCached(const void* dispatchable_handle);
+// Changes when a device comes or goes
+uint64_t GetDeviceGeneration();
 // Luma's own have a family too, but aren't the game's graphics queue
 void RecordQueueFamily(VkQueue queue, uint32_t family);
 void RecordDeviceQueue(VkDevice device, uint32_t queue_family_index, VkQueue queue);

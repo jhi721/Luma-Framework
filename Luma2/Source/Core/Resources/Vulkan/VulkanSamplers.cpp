@@ -130,12 +130,9 @@ std::shared_ptr<const Vk::DescriptorSet::Substitute> CreateSubstitute(const std:
    return substitute;
 }
 
-// The set to bind in place of the game's, null for the game's own
-std::shared_ptr<const Vk::DescriptorSet::Substitute> FindSubstitute(const DeviceDispatch& dispatch, VkDescriptorSet game, const Selection& selection)
+// The set to bind in place of the game's `set`, null for the game's own
+std::shared_ptr<const Vk::DescriptorSet::Substitute> FindSubstitute(const DeviceDispatch& dispatch, VkDescriptorSet game, Vk::DescriptorSet* set, const Selection& selection)
 {
-   const std::shared_ptr<Vk::DescriptorSet> set = dispatch.objects->sets.Find(game);
-   if (!set || !set->layout || !set->layout->has_samplers)
-      return nullptr;
    const std::shared_ptr<DeviceState>& state = dispatch.samplers;
    std::scoped_lock lock(set->mutex);
    if (set->checked && set->checked->first == selection.swapping && (!selection.swapping || set->checked->second == selection.offset))
@@ -268,21 +265,23 @@ Mirror ChooseImmutable(const DeviceDispatch& dispatch, const Vk::Sampler& sample
    return *sampler.immutable;
 }
 
-Patch::Patch(const DeviceDispatch& dispatch)
+const Selection& Patch::Select()
 {
-   if (dispatch.objects && dispatch.samplers)
+   if (!std::exchange(selected, true) && dispatch.objects && dispatch.samplers)
       selection = Vulkan::GetSelection(dispatch);
+   return selection;
 }
 
 std::span<const VkWriteDescriptorSet> Patch::GetWrites(std::span<const VkWriteDescriptorSet> game)
 {
-   if (!selection.swapping)
+   const auto has_sampler = [](const VkWriteDescriptorSet& write) { return Vk::HasSampler(write.descriptorType); };
+   if (std::ranges::none_of(game, has_sampler) || !Select().swapping)
       return game;
    std::vector<VkWriteDescriptorSet>& writes = GetCopies().writes;
    for (size_t i = 0; i < game.size(); i++)
    {
       const VkWriteDescriptorSet& write = game[i];
-      if (!Vk::HasSampler(write.descriptorType))
+      if (!has_sampler(write))
          continue;
       VkDescriptorImageInfo* changed = nullptr;
       for (uint32_t j = 0; j < write.descriptorCount; j++)
@@ -306,7 +305,7 @@ std::span<const VkWriteDescriptorSet> Patch::GetWrites(std::span<const VkWriteDe
 
 const void* Patch::GetTemplateData(const Vk::UpdateTemplate& update_template, const void* game)
 {
-   if (!selection.swapping || std::ranges::none_of(update_template.entries, [](const VkDescriptorUpdateTemplateEntry& entry) { return Vk::HasSampler(entry.descriptorType); }))
+   if (std::ranges::none_of(update_template.entries, [](const VkDescriptorUpdateTemplateEntry& entry) { return Vk::HasSampler(entry.descriptorType); }) || !Select().swapping)
       return game;
    std::vector<std::byte>& data = GetCopies().data;
    data.resize(Vk::GetTemplateSize(update_template));
@@ -324,7 +323,7 @@ const void* Patch::GetTemplateData(const Vk::UpdateTemplate& update_template, co
 
 const VkDescriptorSetLayoutCreateInfo* Patch::GetSetLayout(const VkDescriptorSetLayoutCreateInfo& info)
 {
-   if (!selection.dispatch)
+   if (!Select().dispatch)
       return &info;
    Copies& changes = GetCopies();
    std::vector<VkDescriptorSetLayoutBinding>& bindings = changes.bindings;
@@ -357,12 +356,15 @@ const VkDescriptorSetLayoutCreateInfo* Patch::GetSetLayout(const VkDescriptorSet
 
 std::span<const VkDescriptorSet> Patch::GetSets(VkCommandBuffer command_buffer, std::span<const VkDescriptorSet> game)
 {
-   if (!selection.dispatch)
+   if (!dispatch.objects || !dispatch.samplers)
       return game;
    for (size_t i = 0; i < game.size(); i++)
    {
-      const std::shared_ptr<const Vk::DescriptorSet::Substitute> substitute = FindSubstitute(*selection.dispatch, game[i], selection);
-      Vk::CommandBuffer* recorded = substitute ? Vk::FindCommandBuffer(*selection.dispatch, command_buffer) : nullptr;
+      Vk::DescriptorSet* const set = dispatch.objects->sets.Get(game[i]);
+      if (!set || !set->layout || !set->layout->has_samplers)
+         continue;
+      const std::shared_ptr<const Vk::DescriptorSet::Substitute> substitute = FindSubstitute(dispatch, game[i], set, Select());
+      Vk::CommandBuffer* recorded = substitute ? Vk::FindCommandBuffer(dispatch, command_buffer) : nullptr;
       if (!recorded)
          continue;
       std::vector<VkDescriptorSet>& sets = GetCopies().sets;
@@ -385,7 +387,7 @@ const VkDescriptorGetInfoEXT* Patch::GetDescriptor(const VkDescriptorGetInfoEXT&
       game = info.data.pSampler;
    else if (info.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && info.data.pCombinedImageSampler)
       game = &info.data.pCombinedImageSampler->sampler;
-   const std::shared_ptr<const Vk::Sampler> found = selection.swapping && game ? selection.dispatch->objects->samplers.Find(*game) : nullptr;
+   const std::shared_ptr<const Vk::Sampler> found = game && Select().swapping ? dispatch.objects->samplers.Find(*game) : nullptr;
    const Mirror mirror = selection.Choose(found.get());
    if (!mirror)
       return &info;
@@ -406,7 +408,7 @@ const VkDescriptorGetInfoEXT* Patch::GetDescriptor(const VkDescriptorGetInfoEXT&
 
 const VkSamplerCreateInfo* Patch::GetSamplers(std::span<const VkSamplerCreateInfo> game)
 {
-   if (!selection.swapping)
+   if (!Select().swapping)
       return game.data();
    std::vector<VkSamplerCreateInfo>& samplers = GetCopies().samplers;
    for (size_t i = 0; i < game.size(); i++)

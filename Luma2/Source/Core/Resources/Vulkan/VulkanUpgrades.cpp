@@ -770,7 +770,10 @@ void AddImageView(const DeviceDispatch& dispatch, VkImageView view, const VkImag
       range.layerCount = image->layers - range.baseArrayLayer;
    const auto added = std::make_shared<ImageView>(image, game.format, range);
    if (!image->upgraded)
-      return state->plain_views.Add(view, added);
+   {
+      state->plain_views.Add(view, added);
+      return;
+   }
    // Once for a handle the driver gives out again
    if (image->HasOtherFormat() && !state->views.Find(view))
    {

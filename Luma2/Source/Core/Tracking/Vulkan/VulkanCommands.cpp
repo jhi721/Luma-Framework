@@ -364,28 +364,41 @@ void VisitSet(const Objects& objects, const BoundSet& bound,
       return;
    std::scoped_lock lock(bound.set->mutex);
    const DescriptorSet::Bindings& bindings = bound.set->GetBindings(objects);
-   size_t dynamic = 0;
    for (const auto& [slot, binding] : bound.set->layout->bindings)
    {
-      // The offsets of the elements never written count too
-      const size_t first_dynamic = dynamic;
-      dynamic += IsDynamic(binding.type) ? binding.count : 0;
       const auto descriptors = bindings.find(slot);
       if (descriptors == bindings.end())
          continue;
       for (size_t element = 0; element < std::min<size_t>(descriptors->second.size(), MAX_ARRAY_ELEMENTS); element++)
       {
          const Descriptor& descriptor = descriptors->second[element];
-         if (!IsDynamic(binding.type) || first_dynamic + element >= bound.dynamic_offsets.size())
+         if (!IsDynamic(binding.type) || binding.first_dynamic + element >= bound.dynamic_offsets.size())
          {
             visit(slot, uint32_t(element), binding.type, descriptor);
             continue;
          }
          Descriptor moved = descriptor;
-         moved.offset += bound.dynamic_offsets[first_dynamic + element];
+         moved.offset += bound.dynamic_offsets[binding.first_dynamic + element];
          visit(slot, uint32_t(element), binding.type, moved);
       }
    }
+}
+
+std::optional<Descriptor> FindDescriptor(const Objects& objects, DescriptorSet& set, std::span<const uint32_t> dynamic_offsets, uint32_t slot, uint32_t element)
+{
+   if (!set.layout || element >= MAX_ARRAY_ELEMENTS)
+      return std::nullopt;
+   std::optional<Descriptor> found;
+   {
+      std::scoped_lock lock(set.mutex);
+      found = set.Read(objects, slot, element);
+   }
+   if (!found || dynamic_offsets.empty())
+      return found;
+   const auto binding = set.layout->bindings.find(slot);
+   if (binding != set.layout->bindings.end() && IsDynamic(binding->second.type) && binding->second.first_dynamic + element < dynamic_offsets.size())
+      found->offset += dynamic_offsets[binding->second.first_dynamic + element];
+   return found;
 }
 
 void VisitDescriptors(const Objects& objects, const BoundDescriptors& bound, ShaderStage stage, std::optional<uint32_t> space,
@@ -400,6 +413,24 @@ void VisitDescriptors(const Objects& objects, const CommandBuffer::State& state,
    const bool compute = stage == ShaderStage::Compute;
    if (state.pipelines[compute])
       Visit(objects, *state.pipelines[compute], state.sets[compute], state.heaps, state.push_constants, stage, space, visit);
+}
+
+std::optional<Descriptor> FindDescriptor(const Objects& objects, const CommandBuffer::State& state, ShaderStage stage, uint32_t set, uint32_t slot, uint32_t element)
+{
+   const bool compute = stage == ShaderStage::Compute;
+   const Pipeline* const pipeline = state.pipelines[compute].get();
+   // The usual case, without a lookup of the set's other objects
+   if (pipeline && !pipeline->uses_heaps && set < state.sets[compute].size() && !state.sets[compute][set].layout)
+   {
+      const BoundSet& bound = state.sets[compute][set];
+      return bound.set ? FindDescriptor(objects, *bound.set, bound.dynamic_offsets, slot, element) : std::nullopt;
+   }
+   std::optional<Descriptor> found;
+   VisitDescriptors(objects, state, stage, set, [&](const Visited& visited) {
+      if (visited.slot == slot && visited.element == element)
+         found = visited.descriptor;
+   });
+   return found;
 }
 
 BoundDescriptors GetBound(const CommandBuffer::State& state, bool compute)
@@ -478,14 +509,46 @@ CommandBuffer* FindCommandBuffer(const DeviceDispatch& dispatch, VkCommandBuffer
    {
       VkCommandBuffer handle = VK_NULL_HANDLE;
       uint64_t generation = 0;
-      std::shared_ptr<CommandBuffer> command_buffer;
+      CommandBuffer* command_buffer = nullptr;
    };
 
-   thread_local Cached cached;
+   thread_local Cached cached; // As in FindDeviceCached
    const uint64_t generation = command_buffer_generation.load(std::memory_order_acquire);
    if (cached.handle != command_buffer || cached.generation != generation || !cached.command_buffer)
-      cached = {command_buffer, generation, dispatch.objects->command_buffers.Find(command_buffer)};
-   return cached.command_buffer.get();
+   {
+      thread_local std::shared_ptr<CommandBuffer> kept;
+      kept = dispatch.objects->command_buffers.Find(command_buffer);
+      cached = {command_buffer, generation, kept.get()};
+   }
+   return cached.command_buffer;
+}
+
+FoundCommandBuffer FindCommandBuffer(VkCommandBuffer command_buffer)
+{
+   struct Cached
+   {
+      VkCommandBuffer handle = VK_NULL_HANDLE;
+      uint64_t device_generation = 0;
+      uint64_t generation = 0;
+      FoundCommandBuffer found;
+   };
+
+   thread_local Cached cached; // As in FindDeviceCached
+   const uint64_t device_generation = Hooks::Vulkan::GetDeviceGeneration(), generation = command_buffer_generation.load(std::memory_order_acquire);
+   if (cached.handle == command_buffer && cached.device_generation == device_generation && cached.generation == generation)
+      return cached.found;
+   FoundCommandBuffer found = {.dispatch = Hooks::Vulkan::FindDeviceCached(command_buffer)};
+   if (found.dispatch && found.dispatch->objects)
+      found.command_buffer = FindCommandBuffer(*found.dispatch, command_buffer);
+   // One that is added later doesn't change the generation
+   if (found.command_buffer)
+   {
+      thread_local std::shared_ptr<const void> kept_device, kept_command_buffer;
+      kept_device = Hooks::Vulkan::FindDevice(command_buffer);
+      kept_command_buffer = found.dispatch->objects->command_buffers.Find(command_buffer);
+      cached = {command_buffer, device_generation, generation, found};
+   }
+   return found;
 }
 
 void OnBegin(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkCommandBufferBeginInfo& info)
@@ -658,10 +721,10 @@ void OnBindPipeline(const DeviceDispatch& dispatch, VkCommandBuffer command_buff
    // They would be set over the pipeline's own after a pass of Luma's. What the game sets from here on may be for its next pipeline.
    if (bound && bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
    {
-      std::erase_if(found->state.dynamic, [&](const DynamicState& set) { return !std::ranges::contains(bound->dynamic, set.state); });
+      std::erase_if(found->state.dynamic, [&](const DynamicState& set) { return !bound->dynamic.Has(set.state); });
       // With a dynamic vertex input the strides are dynamic too
-      if (!found->state.vertex_buffers.empty() && !std::ranges::contains(bound->dynamic, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE) &&
-         !std::ranges::contains(bound->dynamic, VK_DYNAMIC_STATE_VERTEX_INPUT_EXT))
+      if (!found->state.vertex_buffers.empty() && !bound->dynamic.Has(VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE) &&
+         !bound->dynamic.Has(VK_DYNAMIC_STATE_VERTEX_INPUT_EXT))
          found->state.vertex_buffers.clear();
    }
    SetVariant(*found, bind_point, std::move(variant), luma_set);
@@ -721,7 +784,8 @@ void OnBindSets(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, 
    for (size_t i = 0; i < sets.size(); i++)
    {
       BoundSet& set = bound[i];
-      set = {.set = dispatch.objects->sets.Find(sets[i]),
+      DescriptorSet* const game = dispatch.objects->sets.Get(sets[i]);
+      set = {.set = game ? game->shared_from_this() : nullptr,
          .dynamic_offsets = Recycle(set.dynamic_offsets),
          .handle = bound_sets[i],
          .pipeline_layout = layout,

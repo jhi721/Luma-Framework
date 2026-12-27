@@ -57,8 +57,12 @@ class Patch
 {
 public:
    // Leaves the call as it is on a device whose objects aren't followed
-   explicit Patch(const DeviceDispatch& dispatch);
+   explicit Patch(const DeviceDispatch& dispatch)
+       : dispatch(dispatch)
+   {
+   }
 
+   // What the calls below chose with. Not set while none of them needed it.
    const Selection& GetSelection() const { return selection; }
 
    std::span<const VkWriteDescriptorSet> GetWrites(std::span<const VkWriteDescriptorSet> writes);
@@ -97,6 +101,10 @@ private:
       return *copies;
    }
 
+   const Selection& Select();
+
+   const DeviceDispatch& dispatch;
+   bool selected = false;
    Selection selection;
    std::optional<Copies> copies; // Most calls stay as they are
    VkBindDescriptorSetsInfoKHR bind = {};

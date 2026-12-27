@@ -428,9 +428,9 @@ struct Device
 
    Vk::CommandBuffer::State& State() { return Recorded().state; }
 
-   void AddPipeline(uint64_t id, std::vector<VkDynamicState> dynamic = {})
+   void AddPipeline(uint64_t id, const std::vector<VkDynamicState>& dynamic = {})
    {
-      dispatch.objects->pipelines.Add(Fake<VkPipeline>(id), std::make_shared<Vk::Pipeline>(Vk::Pipeline{.handle = Fake<VkPipeline>(id), .dynamic = std::move(dynamic)}));
+      dispatch.objects->pipelines.Add(Fake<VkPipeline>(id), std::make_shared<Vk::Pipeline>(Vk::Pipeline{.handle = Fake<VkPipeline>(id), .dynamic = Vk::DynamicStates(dynamic)}));
    }
 
    void Bind(uint64_t id) { Vk::OnBindPipeline(dispatch, commands, VK_PIPELINE_BIND_POINT_GRAPHICS, Fake<VkPipeline>(id), nullptr, {}); }
@@ -1001,7 +1001,9 @@ void CheckSets()
    write(3, 0, 0, 1);
    Expect("and once it's written", describe(find(3)), std::string("0.0: 1 of 128; 0.1: 2 of 64; "));
    write(3, 0, 0, 2);
+   const std::shared_ptr<const Vk::Buffer> first = objects.buffers.Find(Fake<VkBuffer>(2));
    Vk::AddBuffer(objects, Fake<VkBuffer>(2), {.size = 64});
+   Expect("a buffer whose handle another one got is known to be gone", first->is_removed.load() && !objects.buffers.Find(Fake<VkBuffer>(2))->is_removed.load(), true);
    Vk::RemoveBuffer(objects, Fake<VkBuffer>(2));
    Expect("a handle that two alike had, after one is gone", describe(find(3)), std::string("0.0: 2 of 64; 0.1: 2 of 64; "));
 
@@ -1037,6 +1039,19 @@ void CheckSets()
    Vk::ResetDescriptorPool(objects, Fake<VkDescriptorPool>(1));
    add(1, {2, 5}, 2);
    Expect("one with another layout", find(5)->layout == hundred, true);
+   // Only 64 writes wait for a read
+   add(1, {6}, 2);
+   const auto read = [&](uint64_t id, uint32_t binding) {
+      const std::optional<Vk::Descriptor> descriptor = find(id)->Read(objects, binding, 0);
+      return descriptor && descriptor->buffer ? Vk::ToId(descriptor->buffer->handle) : 0;
+   };
+   for (uint32_t i = 0; i < 65; i++)
+      write(2, 0, i, i == 64 ? 1 : 3);
+   Expect("the first one of an array of 65", read(2, 0), uint64_t(3));
+   for (uint32_t i = 0; i < 64; i++)
+      write(6, 1, i, 3);
+   write(6, 0, 3, 1);
+   Expect("one never written, of an array written after 64 others", read(6, 0), uint64_t(0));
    for (uint32_t i = 0; i < 200; i++)
       write(5, 0, i, 3);
    size_t count = 0;

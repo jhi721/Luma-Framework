@@ -22,7 +22,6 @@ using Hooks::Vulkan::DeviceDispatch;
 
 constexpr uint64_t PRESENT_WAIT_NS = 2'000'000'000;
 
-// A command buffer on a queue, and the semaphore it signals
 struct Half
 {
    uint32_t family = UINT32_MAX;

@@ -338,7 +338,7 @@ std::string CallChanges::DisableBlends(const DeviceDispatch& dispatch, CommandBu
    const CommandBuffer::State& state = recorded.state;
    const Tracking::Vulkan::Pipeline& game = *state.pipelines[0];
    // Shader objects have it dynamic
-   if (game.handle == VK_NULL_HANDLE || std::ranges::contains(game.dynamic, VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT))
+   if (game.handle == VK_NULL_HANDLE || game.dynamic.Has(VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT))
    {
       const std::vector<VkBool32> off(state.blend.targets.size(), VK_FALSE);
       if (off.empty() || !dispatch.functions.CmdSetColorBlendEnableEXT)

@@ -61,7 +61,9 @@ DrawResult Run(const Hooks::Vulkan::DeviceDispatch& dispatch, VkCommandBuffer co
       Hooks::Scope::Guard scope;
       Registry::GetVulkanEvents().on_draw_while_off(command_buffer);
    }
-   const bool has_events = dispatch.objects->restores && (pipeline->has_callback || Registry::HasVulkanCallbacksForEveryDraw()) && Settings::IsEnabled();
+   const Game::Vulkan::Events& events = Registry::GetVulkanEvents();
+   const bool has_events = dispatch.objects->restores &&
+      (pipeline->has_callback || events.on_draw_or_dispatch || (events.on_variant_draw && GetVariantStages(recorded->state, call.compute).Any())) && Settings::IsEnabled();
    if (!has_events)
    {
       run();
@@ -90,7 +92,7 @@ DrawResult Run(const Hooks::Vulkan::DeviceDispatch& dispatch, VkCommandBuffer co
    DrawResult result = DrawResult::None;
    {
       Hooks::Scope::Guard scope;
-      result = Registry::DispatchDrawEvents<Api::Vulkan>(event, stages, [&] {
+      result = Registry::DispatchDrawEvents<Api::Vulkan>(event, pipeline->has_callback ? stages : Shaders::StageSet(), [&] {
          restore(); // The second callback is told the state the first one was
          return GetVariantStages(recorded->state, call.compute);
       });

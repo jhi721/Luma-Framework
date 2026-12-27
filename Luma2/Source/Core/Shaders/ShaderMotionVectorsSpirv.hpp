@@ -22,6 +22,12 @@ struct MotionVectorBindings
    static constexpr uint32_t UNIFORM_BUFFERS = 2;
    static constexpr uint32_t STORAGE_BUFFERS = 10;
    static constexpr uint32_t MAX_BUFFERS = 8; // Of each kind
+   static constexpr uint32_t COUNT = STORAGE_BUFFERS + MAX_BUFFERS;
+
+   // The first ones have an offset given at the bind, so that many draws can have one set: 0 to 1, and some of the game's uniform buffers.
+   // None of its storage buffers: with one, a shader that asks for the buffer's length lost the device on AMD's driver.
+   static constexpr uint32_t DYNAMIC_UNIFORM_BUFFERS = 3;
+   static constexpr uint32_t DYNAMIC_COUNT = 2 + DYNAMIC_UNIFORM_BUFFERS;
 };
 
 // Of one draw, in std140

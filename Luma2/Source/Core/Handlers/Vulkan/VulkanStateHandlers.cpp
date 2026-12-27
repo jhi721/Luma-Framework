@@ -21,8 +21,8 @@ namespace Vulkan {
 namespace MotionVectors = Effects::MotionVectors::Vulkan;
 
 namespace {
-// The recorded state, null when the command buffer isn't followed. A dynamic state (`part` of it) is kept to be set again after a pass of Luma's:
-// `make_replay` gives the Vk::Replay that does it, with copies of what the arguments point to.
+// Keeps a dynamic state (`part` of it) to set again after a pass of Luma's. Null if the command buffer isn't followed.
+// `make_replay` gives the Vk::Replay, with copies of what the arguments point to.
 template <typename MakeReplay>
 Vk::CommandBuffer::State* KeepReplay(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkDynamicState dynamic, uint64_t part, MakeReplay&& make_replay)
 {
@@ -89,7 +89,6 @@ private:
    std::variant<Rect, std::vector<Rect>> kept;
 };
 
-// The range an array's command sets
 constexpr uint64_t GetPart(uint32_t first, uint32_t count)
 {
    return uint64_t(first) << 32 | count;

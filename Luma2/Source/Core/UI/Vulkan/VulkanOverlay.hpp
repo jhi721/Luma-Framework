@@ -22,10 +22,9 @@ namespace Vulkan {
 VkSemaphore DrawOverlay(const Hooks::Vulkan::DeviceDispatch& dispatch, const Display::Swapchain::Vulkan::SwapchainInfo& swapchain, VkQueue queue,
    uint32_t image_index, std::span<const VkSemaphore> wait_semaphores);
 
-// After the present of the swapchains, whatever its result: the overlay's own windows when it's detached from the game's
+// After the present, whatever its result: the overlay's own windows when it's detached from the game's
 void RenderDetachedOverlay(VkDevice device, std::span<const VkSwapchainKHR> swapchains);
 
-// Whether the GPU is done with the overlay's work for it, after at most about that long
 bool WaitForWork(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout_ns);
 // Both wait for the overlay's work
 void DetachFromSwapchain(VkDevice device, VkSwapchainKHR swapchain);

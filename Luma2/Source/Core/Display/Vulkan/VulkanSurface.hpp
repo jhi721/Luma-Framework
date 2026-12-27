@@ -15,7 +15,7 @@
 #endif
 #include <vulkan/vulkan.h>
 
-// What Luma changes in the answers of a surface and in a request for its swapchain. Without state, so it's tested without a GPU (VulkanEventsTest).
+// What Luma changes in a surface's answers and a swapchain's request. Stateless: tested without GPU (VulkanEventsTest).
 namespace Luma {
 namespace Display {
 namespace Swapchain {
@@ -46,8 +46,7 @@ constexpr VkSurfaceFormatKHR& GetSurfaceFormat(VkSurfaceFormat2KHR& format)
    return format.surfaceFormat;
 }
 
-// Answers the game's query of a surface's formats without those of HDR color spaces. `query` is the driver's, with the last two parameters. A surface
-// that only has HDR ones keeps them. What the game chains to a VkSurfaceFormat2KHR isn't filled.
+// No HDR color spaces, unless there are only those. What the game chains to a VkSurfaceFormat2KHR isn't filled.
 template <typename Format>
 VkResult GetSdrFormats(const auto& query, uint32_t* count, Format* formats)
 {
@@ -81,7 +80,7 @@ constexpr bool IsTearing(VkPresentModeKHR mode)
    return mode == VK_PRESENT_MODE_IMMEDIATE_KHR || mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
 }
 
-// The game's mode with tearing or without it, the game's own when the surface has none for that. FIFO is always there.
+// The game's mode with or without tearing, its own when the surface has none for that. FIFO is always there.
 constexpr VkPresentModeKHR FindPresentMode(VkPresentModeKHR game, bool tearing, std::span<const VkPresentModeKHR> supported)
 {
    if (tearing == IsTearing(game))
@@ -97,13 +96,13 @@ constexpr VkPresentModeKHR FindPresentMode(VkPresentModeKHR game, bool tearing, 
 constexpr VkExtent2D ScaleExtent(VkExtent2D game, float scale, VkExtent2D smallest, VkExtent2D largest)
 {
    const auto apply = [scale](uint32_t size, uint32_t least, uint32_t most) {
-      least = (least == UINT32_MAX ? 1u : std::max(least, 1u)); // The largest number: the surface has no limit of its own
+      least = (least == UINT32_MAX ? 1u : std::max(least, 1u)); // UINT32_MAX: the surface has no limit of its own
       return std::clamp(uint32_t(float(size) * scale + 0.5f), least, std::max(most, least));
    };
    return {apply(game.width, smallest.width, largest.width), apply(game.height, smallest.height, largest.height)};
 }
 
-// ChangeDisplaySettings: a mode for as long as the game runs, other than the current one. Not a test, nor one that is kept in the registry.
+// ChangeDisplaySettings: a mode other than the current one, while the game runs. Not a test, nor kept in the registry.
 template <typename Mode>
 bool IsFullscreenMode(const Mode& asked, const Mode& current, DWORD flags)
 {

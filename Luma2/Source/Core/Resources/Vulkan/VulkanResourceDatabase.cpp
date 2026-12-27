@@ -1220,12 +1220,7 @@ Image FindBoundDepth(VkCommandBuffer command_buffer)
 std::optional<Vk::Descriptor> FindBoundDescriptor(const DeviceDispatch& dispatch, const Vk::CommandBuffer& command_buffer, ShaderStage stage, uint32_t set, uint32_t binding,
    uint32_t element)
 {
-   std::optional<Vk::Descriptor> found;
-   Vk::VisitDescriptors(*dispatch.objects, command_buffer.state, stage, set, [&](const Vk::Visited& visited) {
-      if (visited.slot == binding && visited.element == element)
-         found = visited.descriptor;
-   });
-   return found;
+   return Vk::FindDescriptor(*dispatch.objects, command_buffer.state, stage, set, binding, element);
 }
 
 Buffer FindBoundBuffer(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t set, uint32_t binding, uint32_t element)

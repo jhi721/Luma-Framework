@@ -2,13 +2,10 @@
 
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 
-// Of VulkanQueueHooks.cpp: the queues' submits
-
 namespace Luma {
 namespace Handlers {
 namespace Vulkan {
-// These two get every call: the driver's queue has a lock of Luma's, and a lost device is reported. `from_game` is false for Luma's own and the
-// libraries'.
+// Get every call, for the queue's lock and the report of a lost device. `from_game`: not Luma's own or a library's.
 VkResult QueueSubmit(const Hooks::Vulkan::DeviceDispatch& dispatch, bool from_game, VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence);
 VkResult QueueSubmit2(const Hooks::Vulkan::DeviceDispatch& dispatch, bool from_game, VkQueue queue, uint32_t count, const VkSubmitInfo2* submits, VkFence fence);
 } // namespace Vulkan

@@ -1,6 +1,7 @@
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectors.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -204,31 +205,15 @@ struct Bytes
 Bytes FindBuffer(const State& state, const Recording& recording, const Draw& draw, uint32_t set, uint32_t binding)
 {
    const SetUse* use = set < draw.sets.count ? &recording.sets[draw.sets.first + set] : nullptr;
-   if (!use || !use->set || !use->set->layout)
+   if (!use || !use->set)
       return {};
-   Bytes found;
-   {
-      std::scoped_lock lock(use->set->mutex);
-      const Vk::DescriptorSet::Bindings& bindings = use->set->GetBindings(*state.objects);
-      const auto descriptors = bindings.find(binding);
-      if (descriptors == bindings.end() || descriptors->second.empty())
-         return {};
-      const Vk::Descriptor& descriptor = descriptors->second.front();
-      found = {descriptor.buffer, descriptor.offset, descriptor.range};
-   }
-   uint32_t dynamic = 0;
-   for (const auto& [slot, layout] : use->set->layout->bindings)
-   {
-      if (slot == binding)
-      {
-         if (Vk::IsDynamic(layout.type) && dynamic < use->offsets.count)
-            found.offset += recording.dynamic_offsets[use->offsets.first + dynamic];
-         break;
-      }
-      dynamic += Vk::IsDynamic(layout.type) ? layout.count : 0;
-   }
+   std::optional<Vk::Descriptor> descriptor =
+      Vk::FindDescriptor(*state.objects, *use->set, std::span(recording.dynamic_offsets).subspan(use->offsets.first, use->offsets.count), binding, 0);
+   if (!descriptor)
+      return {};
+   Bytes found = {std::move(descriptor->buffer), descriptor->offset, descriptor->range};
    // A set may still name one the game destroyed
-   if (!found.buffer || state.objects->buffers.Find(found.buffer->handle) != found.buffer || found.offset >= found.buffer->size)
+   if (!found.buffer || found.buffer->is_removed.load(std::memory_order_acquire) || found.offset >= found.buffer->size)
       return {};
    found.size = std::min(found.size, found.buffer->size - found.offset);
    return found;
@@ -252,10 +237,8 @@ std::optional<std::array<float, Count>> ReadFloats(const State& state, const Rec
    const VkDeviceSize offset = source.offset + VkDeviceSize(source.instance_stride) * draw.call.first_instance;
    if (!bytes.buffer || offset + sizeof(values) > bytes.size)
       return std::nullopt;
-   const std::vector<std::byte> read = Vk::ReadMapped(*bytes.buffer, bytes.offset + offset, sizeof(values));
-   if (read.empty())
+   if (!Vk::CopyMapped(*bytes.buffer, bytes.offset + offset, std::as_writable_bytes(std::span(values))))
       return std::nullopt;
-   std::memcpy(values.data(), read.data(), sizeof(values));
    return values;
 }
 
@@ -307,18 +290,10 @@ std::optional<ObjectTransform> FindTransform(const State& state, VkCommandBuffer
    return matrix ? std::optional(ReadRowVectorTransform(reinterpret_cast<const uint8_t*>(matrix->data()))) : std::nullopt;
 }
 
-bool IsMapped(const Vk::Buffer& buffer)
-{
-   if (buffer.memory == VK_NULL_HANDLE || !buffer.mapped)
-      return false;
-   std::shared_lock lock(buffer.mapped->mutex);
-   return buffer.mapped->mappings.contains(Vk::ToId(buffer.memory));
-}
-
 // The CPU, a shader or the game's commands can write to the range from a frame to the next
 bool CanChange(const Vk::Buffer& buffer, VkDeviceSize offset, VkDeviceSize size)
 {
-   return Vk::IsWrittenLately(buffer, offset, size) || (buffer.usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT)) != 0 || IsMapped(buffer);
+   return Vk::IsWrittenLately(buffer, offset, size) || (buffer.usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT)) != 0 || Vk::IsMapped(buffer);
 }
 
 // ---- The frame ----
@@ -508,7 +483,7 @@ std::expected<PassDepth, std::string> FindDepth(const Vk::CommandBuffer& command
 struct SecondDraw
 {
    const Draw* draw = nullptr;
-   std::shared_ptr<const Velocity> velocity;
+   const Velocity* velocity = nullptr;
    MotionVectorParameters parameters;
    Range buffers; // Of the descriptors, one per Reads::buffers
    Range addresses; // Of the pass's, one per Reads::addresses
@@ -517,6 +492,25 @@ struct SecondDraw
    bool from_zero = false; // Its first vertex and instance go into the offsets of its vertex buffers
    Range vertices; // Of the previous vertex buffers, one per Pipeline::bindings
    VkDescriptorSet set = VK_NULL_HANDLE;
+   std::array<uint32_t, MotionVectorBindings::DYNAMIC_COUNT> set_offsets = {}; // With Layout::dynamic
+};
+
+// A buffer as a descriptor set has it
+struct SetBuffer
+{
+   uint32_t binding = 0;
+   VkBuffer buffer = VK_NULL_HANDLE;
+   VkDeviceSize offset = 0; // Without the bind's
+   VkDeviceSize range = 0;
+
+   bool operator==(const SetBuffer&) const = default;
+};
+
+// Only with Layout::dynamic
+struct MadeSet
+{
+   VkDescriptorSet set = VK_NULL_HANDLE;
+   Range buffers; // Of Pass::set_buffers
 };
 
 struct VertexBinding
@@ -524,6 +518,8 @@ struct VertexBinding
    VkBuffer buffer = VK_NULL_HANDLE;
    VkDeviceSize offset = 0;
 };
+
+} // namespace
 
 // What a pass's motion vectors are drawn with
 struct Pass
@@ -535,8 +531,39 @@ struct Pass
    std::vector<VertexBinding> vertices;
    std::vector<Copy> copies;
    std::vector<std::pair<VkBuffer, VkBufferCopy>> regions;
+   // AddSets's
+   std::vector<SetBuffer> set_buffers;
+   std::vector<MadeSet> sets;
+   std::vector<std::byte> constants;
+   // Of the draw that is prepared
+   std::vector<Bytes> game_buffers;
+   std::vector<VkDeviceAddress> game_addresses;
+   std::vector<Bytes> game_vertices;
+   std::vector<Vk::VertexBuffer> slots; // BindDraw's
+   // The game's vertex and index buffers: a few, bound again and again
+   std::array<std::pair<VkBuffer, std::shared_ptr<const Vk::Buffer>>, 64> found_buffers;
+
+   // Null for one Luma doesn't know. Until the next one is looked for.
+   const std::shared_ptr<const Vk::Buffer>& Find(const State& state, VkBuffer buffer)
+   {
+      auto& [handle, found] = found_buffers[Hooks::Vulkan::Table<Vk::Buffer>::Mix(Vk::ToId(buffer)) % found_buffers.size()];
+      if (handle != buffer)
+      {
+         found = state.objects->buffers.Find(buffer);
+         handle = buffer;
+      }
+      return found;
+   }
+
+   void Clear()
+   {
+      const auto clear = [](auto&... all) { (all.clear(), ...); };
+      found_buffers = {};
+      clear(draws, masks, buffers, addresses, vertices, copies, regions, set_buffers, sets, constants, game_buffers, game_addresses, game_vertices, slots);
+   }
 };
 
+namespace {
 // The draw has the sets its second one binds, with the layouts of the pipeline's
 bool HasSets(const Recording& recording, const Draw& draw, const Pipeline& pipeline, const Reads& reads)
 {
@@ -565,14 +592,14 @@ bool ReadsTarget(const State& state, const Vk::CommandBuffer& command_buffer, co
 }
 
 // The draw with its masks. None while its pipeline is made, or when it can't be drawn again after its pass.
-std::optional<SecondDraw> PrepareMask(State& state, const std::shared_ptr<State>& shared, const Vk::CommandBuffer& command_buffer, const Recording& recording, const Draw& draw, PixelPatch patch, VkFormat depth, Stats& stats)
+std::optional<SecondDraw> PrepareMask(State& state, const std::shared_ptr<State>& shared, const Vk::CommandBuffer& command_buffer, const Recording& recording, const Draw& draw, PixelPatch patch, VkFormat depth, Pass& pass, Stats& stats)
 {
    const std::shared_ptr<Pipeline>& pipeline = recording.pipelines[draw.pipeline];
    const std::span vertex_buffers = std::span(recording.vertex_buffers).subspan(draw.vertex_buffers.first, draw.vertex_buffers.count);
    const bool has_vertices = std::ranges::all_of(pipeline->bindings, [&](const VkVertexInputBindingDescription& binding) {
-      return binding.binding < vertex_buffers.size() && state.objects->buffers.Find(vertex_buffers[binding.binding].buffer);
+      return binding.binding < vertex_buffers.size() && pass.Find(state, vertex_buffers[binding.binding].buffer);
    });
-   const std::shared_ptr<const Velocity> mask = has_vertices ? FindVelocity(shared, pipeline, {.depth = depth, .patch = patch, .compare = draw.mask_compare, .pixel = draw.pixel}) : nullptr;
+   const Velocity* const mask = has_vertices ? FindVelocity(shared, pipeline, {.depth = depth, .patch = patch, .compare = draw.mask_compare, .pixel = draw.pixel}) : nullptr;
    stats.rejected[size_t(Reject::Create)] += has_vertices && !mask;
    if (!mask || mask->handle == VK_NULL_HANDLE || !HasSets(recording, draw, *pipeline, mask->reads))
       return std::nullopt;
@@ -604,9 +631,9 @@ int64_t GetFirst(const Vk::Call& call, bool instances)
 }
 
 // The bytes of a vertex binding that the draw reads, from its first vertex or instance
-Bytes FindVertices(const State& state, const Draw& draw, const Vk::VertexBuffer& bound, bool instances, VkDeviceSize stride, VkDeviceSize extent)
+Bytes FindVertices(const State& state, Pass& pass, const Draw& draw, const Vk::VertexBuffer& bound, bool instances, VkDeviceSize stride, VkDeviceSize extent)
 {
-   const std::shared_ptr<const Vk::Buffer> buffer = bound.buffer != VK_NULL_HANDLE ? state.objects->buffers.Find(bound.buffer) : nullptr;
+   const std::shared_ptr<const Vk::Buffer>& buffer = pass.Find(state, bound.buffer);
    const int64_t first = GetFirst(draw.call, instances);
    if (!buffer || first < 0)
       return {};
@@ -638,15 +665,15 @@ std::optional<SecondDraw> Prepare(State& state, const std::shared_ptr<State>& sh
    bool stable = !config.streamed_vertices, changing = false;
    for (const VkVertexInputBindingDescription& binding : pipeline->bindings)
    {
-      const std::shared_ptr<const Vk::Buffer> buffer = binding.binding < vertex_buffers.size() ? state.objects->buffers.Find(vertex_buffers[binding.binding].buffer) : nullptr;
+      const Vk::Buffer* const buffer = binding.binding < vertex_buffers.size() ? pass.Find(state, vertex_buffers[binding.binding].buffer).get() : nullptr;
       if (!buffer)
          return reject(Reject::Shaders); // The game bound none: the second draw would read nothing
-      stable = stable && (draw.blended || !IsMapped(*buffer)); // As in D3D11: particles are rewritten each frame, and have no last one
+      stable = stable && (draw.blended || !Vk::IsMapped(*buffer)); // As in D3D11: particles are rewritten each frame, and have no last one
       changing = changing || (config.previous_vertices && CanChange(*buffer, vertex_buffers[binding.binding].offset, VK_WHOLE_SIZE));
    }
    stats.cpu_vertex_draws += changing;
    const bool previous_vertices = changing && !draw.call.indirect && pipeline->previous_binding != 0 && (!draw.blended || config.streamed_vertices);
-   const std::shared_ptr<const Velocity> velocity = FindVelocity(shared, pipeline,
+   const Velocity* const velocity = FindVelocity(shared, pipeline,
       {.depth = depth, .patch = draw.blended ? PixelPatch::Blended : PixelPatch::MotionVectors, .previous_vertices = previous_vertices, .compare = draw.compare, .pixel = draw.pixel});
    if (!velocity)
       return reject(Reject::Create);
@@ -661,7 +688,8 @@ std::optional<SecondDraw> Prepare(State& state, const std::shared_ptr<State>& sh
       return reject(Reject::Shaders);
    }
    const uint32_t first_descriptor = uint32_t(pass.buffers.size()), first_address = uint32_t(pass.addresses.size());
-   std::vector<Bytes> game_buffers;
+   std::vector<Bytes>& game_buffers = pass.game_buffers;
+   game_buffers.clear();
    for (const Reads::Buffer& read : reads.buffers)
    {
       Bytes bytes = FindBuffer(state, recording, draw, read.set, read.binding);
@@ -672,7 +700,8 @@ std::optional<SecondDraw> Prepare(State& state, const std::shared_ptr<State>& sh
       game_buffers.push_back(std::move(bytes));
    }
    // A buffer Luma doesn't know stays this frame's in both runs
-   std::vector<VkDeviceAddress> game_addresses;
+   std::vector<VkDeviceAddress>& game_addresses = pass.game_addresses;
+   game_addresses.clear();
    for (const Reads::Address& read : reads.addresses)
    {
       std::optional<std::pair<Bytes, VkDeviceAddress>> found = FindAddress(state, recording, draw, read);
@@ -699,8 +728,8 @@ std::optional<SecondDraw> Prepare(State& state, const std::shared_ptr<State>& sh
       for (const VkVertexInputBindingDescription& binding : pipeline->bindings)
          key = Mix(Mix(key, Vk::ToId(vertex_buffers[binding.binding].buffer)), vertex_buffers[binding.binding].offset);
       // The game may stream its indices alone, to another place each frame
-      const std::shared_ptr<const Vk::Buffer> indices = draw.call.indexed ? state.objects->buffers.Find(recording.indices[draw.indices].buffer) : nullptr;
-      const bool streams_indices = indices && IsMapped(*indices);
+      const Vk::Buffer* const indices = draw.call.indexed ? pass.Find(state, recording.indices[draw.indices].buffer).get() : nullptr;
+      const bool streams_indices = indices && Vk::IsMapped(*indices);
       if (draw.call.indexed && !streams_indices)
          key = Mix(Mix(key, Vk::ToId(recording.indices[draw.indices].buffer)), recording.indices[draw.indices].offset);
       key = Mix(key, draw.call.indirect ? uint64_t(draw.call.offset) : uint64_t(streams_indices ? 0 : draw.call.first) << 32 | uint32_t(draw.call.base_vertex));
@@ -814,12 +843,13 @@ std::optional<SecondDraw> Prepare(State& state, const std::shared_ptr<State>& sh
       object.vertices = object.buffers + object.buffer_count;
       const bool has_last = match && match->vertex_count == object.vertex_count;
       second.vertices = {uint32_t(pass.vertices.size()), object.vertex_count};
-      std::vector<Bytes> vertices;
+      std::vector<Bytes>& vertices = pass.game_vertices;
+      vertices.clear();
       for (uint32_t i = 0; i < pipeline->bindings.size(); i++)
       {
          const VkVertexInputBindingDescription& binding = pipeline->bindings[i];
          const Vk::VertexBuffer& bound = vertex_buffers[binding.binding];
-         vertices.push_back(FindVertices(state, draw, bound, binding.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE, GetStride(*pipeline, binding, bound), pipeline->extents[i]));
+         vertices.push_back(FindVertices(state, pass, draw, bound, binding.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE, GetStride(*pipeline, binding, bound), pipeline->extents[i]));
       }
       // For all of its bindings or for none
       second.from_zero = !reads.vertex_index && !reads.instance_index && std::ranges::all_of(vertices, [](const Bytes& bytes) { return bytes.buffer != nullptr; });
@@ -860,68 +890,118 @@ std::optional<SecondDraw> Prepare(State& state, const std::shared_ptr<State>& sh
    return second;
 }
 
+VkDescriptorType GetDescriptorType(uint32_t binding, bool dynamic)
+{
+   const bool has_offset = dynamic && binding < MotionVectorBindings::DYNAMIC_COUNT;
+   if (binding == MotionVectorBindings::PUSH_CONSTANTS || binding >= MotionVectorBindings::STORAGE_BUFFERS)
+      return has_offset ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+   return has_offset ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+}
+
+static_assert(Resources::Vulkan::CommandArena::MAX_SET_DYNAMIC_UNIFORM_BUFFERS >= 1 + MotionVectorBindings::DYNAMIC_UNIFORM_BUFFERS && Resources::Vulkan::CommandArena::MAX_SET_DYNAMIC_STORAGE_BUFFERS >= 1);
+
+// The set of the buffers that `pass.set_buffers` has from `first` on: one of the last ones, or a new one. Null without the memory for it.
+VkDescriptorSet FindSet(const State& state, Resources::Vulkan::CommandArena& arena, Pass& pass, uint32_t first, bool dynamic)
+{
+   constexpr size_t MAX_COMPARED = 8;
+   const std::span wanted = std::span(pass.set_buffers).subspan(first);
+   for (const MadeSet& made : std::views::reverse(pass.sets) | std::views::take(MAX_COMPARED))
+   {
+      if (std::ranges::equal(std::span(pass.set_buffers).subspan(made.buffers.first, made.buffers.count), wanted))
+      {
+         pass.set_buffers.resize(first);
+         return made.set;
+      }
+   }
+   const VkDescriptorSet set = arena.AllocateSet(state.set_layouts[dynamic]);
+   if (set == VK_NULL_HANDLE)
+      return VK_NULL_HANDLE;
+   constexpr size_t MAX_WRITES = 2 + MotionVectorBindings::MAX_BUFFERS * 2;
+   std::array<VkDescriptorBufferInfo, MAX_WRITES> infos;
+   std::array<VkWriteDescriptorSet, MAX_WRITES> writes;
+   for (size_t i = 0; i < wanted.size(); i++)
+   {
+      const SetBuffer& buffer = wanted[i];
+      infos[i] = {buffer.buffer, buffer.offset, buffer.range};
+      writes[i] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = buffer.binding, .descriptorCount = 1, .descriptorType = GetDescriptorType(buffer.binding, dynamic), .pBufferInfo = &infos[i]};
+   }
+   state.owner->functions.UpdateDescriptorSets(state.device, uint32_t(wanted.size()), writes.data(), 0, nullptr);
+   if (dynamic)
+      pass.sets.push_back({set, {first, uint32_t(wanted.size())}});
+   else // Its constants are elsewhere in each draw: no other one can have the set
+      pass.set_buffers.resize(first);
+   return set;
+}
+
 // The sets and the constants of the draws. False without the memory for them.
 bool AddSets(const State& state, Resources::Vulkan::CommandArena& arena, const Recording& recording, Pass& pass)
 {
    constexpr size_t PUSHES = 256;
-   std::vector<VkDescriptorBufferInfo> own;
-   std::vector<VkWriteDescriptorSet> writes;
-   own.reserve(pass.draws.size() * 2);
-   writes.reserve(pass.draws.size() * 2 + pass.buffers.size());
    for (SecondDraw& second : pass.draws)
    {
       const Reads& reads = second.velocity->reads;
-      second.set = arena.AllocateSet(state.set_layout);
+      const bool dynamic = recording.pipelines[second.draw->pipeline]->layout->dynamic;
       const size_t push_size = reads.push_constants ? std::max<size_t>(second.draw->pushes.count, PUSHES) : 0;
       const Resources::Vulkan::Constants constants = arena.AllocateConstants(PUSHES + push_size);
-      if (second.set == VK_NULL_HANDLE || !constants.data)
+      if (!constants.data)
          return false;
-      const auto write = [&](uint32_t binding, VkDescriptorType type, const VkDescriptorBufferInfo* buffer) {
-         writes.push_back({.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = second.set, .dstBinding = binding, .descriptorCount = 1, .descriptorType = type, .pBufferInfo = buffer});
+      // Whole cache lines, once and in order: anything else is slow in the GPU's memory
+      constexpr size_t CACHE_LINE = 64;
+      std::vector<std::byte>& data = pass.constants;
+      data.assign(reads.push_constants ? PUSHES + push_size : (sizeof(second.parameters) + CACHE_LINE - 1) / CACHE_LINE * CACHE_LINE, std::byte());
+      const uint32_t first = uint32_t(pass.set_buffers.size());
+      const auto add = [&](uint32_t binding, VkDescriptorBufferInfo buffer) {
+         if (dynamic && binding < MotionVectorBindings::DYNAMIC_COUNT && buffer.offset <= UINT32_MAX)
+            second.set_offsets[binding] = uint32_t(std::exchange(buffer.offset, 0));
+         pass.set_buffers.push_back({binding, buffer.buffer, buffer.offset, buffer.range});
       };
-      std::memcpy(constants.data, &second.parameters, sizeof(second.parameters));
-      write(MotionVectorBindings::PARAMETERS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &own.emplace_back(constants.buffer, constants.offset, sizeof(second.parameters)));
+      std::memcpy(data.data(), &second.parameters, sizeof(second.parameters));
+      add(MotionVectorBindings::PARAMETERS, {constants.buffer, constants.offset, sizeof(second.parameters)});
       if (reads.push_constants)
       {
-         std::memset(constants.data + PUSHES, 0, push_size);
          // How many there are depends on the command buffer's earlier draws, not on the object: this frame's stay where last frame's end
-         std::ranges::copy(std::span(recording.pushes).subspan(second.draw->pushes.first, second.draw->pushes.count), constants.data + PUSHES);
-         std::ranges::copy(second.previous_pushes.first(std::min(second.previous_pushes.size(), push_size)), constants.data + PUSHES);
+         std::ranges::copy(std::span(recording.pushes).subspan(second.draw->pushes.first, second.draw->pushes.count), data.data() + PUSHES);
+         std::ranges::copy(second.previous_pushes.first(std::min(second.previous_pushes.size(), push_size)), data.data() + PUSHES);
          for (uint32_t i = 0; i < second.addresses.count; i++)
-            std::memcpy(constants.data + PUSHES + reads.addresses[i].push_offset, &pass.addresses[second.addresses.first + i], sizeof(VkDeviceAddress));
-         write(MotionVectorBindings::PUSH_CONSTANTS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &own.emplace_back(constants.buffer, constants.offset + PUSHES, push_size));
+            std::memcpy(data.data() + PUSHES + reads.addresses[i].push_offset, &pass.addresses[second.addresses.first + i], sizeof(VkDeviceAddress));
+         add(MotionVectorBindings::PUSH_CONSTANTS, {constants.buffer, constants.offset + PUSHES, push_size});
       }
+      std::memcpy(constants.data, data.data(), data.size());
       for (uint32_t i = 0; i < second.buffers.count; i++)
-         write(reads.buffers[i].previous_binding, reads.buffers[i].storage ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &pass.buffers[second.buffers.first + i]);
+         add(reads.buffers[i].previous_binding, pass.buffers[second.buffers.first + i]);
+      second.set = FindSet(state, arena, pass, first, dynamic);
+      if (second.set == VK_NULL_HANDLE)
+         return false;
    }
-   state.owner->functions.UpdateDescriptorSets(state.device, uint32_t(writes.size()), writes.data(), 0, nullptr);
    return true;
 }
 
 // Slots next to each other together, but for those with a size and those without. Those the game never bound stay so.
 void BindVertexBuffers(const DeviceFunctions& functions, VkCommandBuffer command_buffer, std::span<const Vk::VertexBuffer> slots, bool with_strides)
 {
-   std::vector<VkBuffer> buffers;
-   std::vector<VkDeviceSize> offsets, sizes, strides;
+   constexpr size_t MAX_BOUND = 32; // At once
+   std::array<VkBuffer, MAX_BOUND> buffers;
+   std::array<VkDeviceSize, MAX_BOUND> offsets, sizes, strides;
+   uint32_t count = 0;
    for (size_t i = 0; i < slots.size(); i++)
    {
-      if (slots[i].buffer == VK_NULL_HANDLE)
+      const Vk::VertexBuffer& slot = slots[i];
+      if (slot.buffer == VK_NULL_HANDLE)
          continue;
-      buffers.push_back(slots[i].buffer);
-      offsets.push_back(slots[i].offset);
-      sizes.push_back(slots[i].size.value_or(VK_WHOLE_SIZE));
-      strides.push_back(slots[i].stride.value_or(0));
-      if (i + 1 < slots.size() && slots[i + 1].buffer != VK_NULL_HANDLE && slots[i + 1].size.has_value() == slots[i].size.has_value())
+      buffers[count] = slot.buffer;
+      offsets[count] = slot.offset;
+      sizes[count] = slot.size.value_or(VK_WHOLE_SIZE);
+      strides[count] = slot.stride.value_or(0);
+      count++;
+      if (count < MAX_BOUND && i + 1 < slots.size() && slots[i + 1].buffer != VK_NULL_HANDLE && slots[i + 1].size.has_value() == slot.size.has_value())
          continue;
-      const uint32_t first = uint32_t(i + 1 - buffers.size());
-      const bool has_sizes = slots[i].size.has_value();
+      const uint32_t first = uint32_t(i + 1 - count);
+      const bool has_sizes = slot.size.has_value();
       if ((has_sizes || with_strides) && functions.CmdBindVertexBuffers2)
-         functions.CmdBindVertexBuffers2(command_buffer, first, uint32_t(buffers.size()), buffers.data(), offsets.data(), has_sizes ? sizes.data() : nullptr, with_strides ? strides.data() : nullptr);
+         functions.CmdBindVertexBuffers2(command_buffer, first, count, buffers.data(), offsets.data(), has_sizes ? sizes.data() : nullptr, with_strides ? strides.data() : nullptr);
       else
-         functions.CmdBindVertexBuffers(command_buffer, first, uint32_t(buffers.size()), buffers.data(), offsets.data());
-      buffers.clear();
-      for (auto* values : {&offsets, &sizes, &strides})
-         values->clear();
+         functions.CmdBindVertexBuffers(command_buffer, first, count, buffers.data(), offsets.data());
+      count = 0;
    }
 }
 
@@ -935,7 +1015,7 @@ void BindIndices(const DeviceFunctions& functions, VkCommandBuffer command_buffe
       functions.CmdBindIndexBuffer(command_buffer, indices.buffer, indices.offset, indices.type);
 }
 
-void BindDraw(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const Recording& recording, const Pass& pass, const SecondDraw& second, const SecondDraw* last)
+void BindDraw(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const Recording& recording, Pass& pass, const SecondDraw& second, const SecondDraw* last)
 {
    const DeviceFunctions& functions = dispatch.functions;
    constexpr VkPipelineBindPoint GRAPHICS = VK_PIPELINE_BIND_POINT_GRAPHICS;
@@ -945,9 +1025,10 @@ void BindDraw(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, co
    const bool new_pipeline = !last || last->velocity->handle != second.velocity->handle;
    const bool new_layout = !last || recording.pipelines[last_draw->pipeline]->layout != pipeline.layout;
    const auto changed = [&](Range Draw::* range) { return !last || (last_draw->*range).first != (draw.*range).first || (last_draw->*range).count != (draw.*range).count; };
+   if (new_pipeline)
+      functions.CmdBindPipeline(command_buffer, GRAPHICS, second.velocity->handle);
    if (new_pipeline || changed(&Draw::dynamic))
    {
-      functions.CmdBindPipeline(command_buffer, GRAPHICS, second.velocity->handle);
       for (const Vk::DynamicState& state : std::span(recording.dynamic).subspan(draw.dynamic.first, draw.dynamic.count))
       {
          if (std::ranges::contains(second.velocity->dynamic, state.state))
@@ -970,7 +1051,7 @@ void BindDraw(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, co
       }
    }
    if (second.set != VK_NULL_HANDLE)
-      functions.CmdBindDescriptorSets(command_buffer, GRAPHICS, pipeline.layout->handle, pipeline.layout->set, 1, &second.set, 0, nullptr);
+      functions.CmdBindDescriptorSets(command_buffer, GRAPHICS, pipeline.layout->handle, pipeline.layout->set, 1, &second.set, pipeline.layout->dynamic ? uint32_t(second.set_offsets.size()) : 0, second.set_offsets.data());
    if (new_layout || changed(&Draw::pushes))
    {
       for (const VkPushConstantRange& range : pipeline.layout->pushes)
@@ -987,7 +1068,8 @@ void BindDraw(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, co
    {
       // Its own slots alone, and the previous ones after them
       const std::span bound = std::span(recording.vertex_buffers).subspan(draw.vertex_buffers.first, draw.vertex_buffers.count);
-      std::vector<Vk::VertexBuffer> slots(size_t(pipeline.previous_binding) * 2);
+      std::vector<Vk::VertexBuffer>& slots = pass.slots;
+      slots.assign(size_t(pipeline.previous_binding) * 2, {});
       for (uint32_t i = 0; i < pipeline.bindings.size(); i++)
       {
          const VkVertexInputBindingDescription& binding = pipeline.bindings[i];
@@ -1061,7 +1143,7 @@ DepthUse GetDepthUse(const Vk::CommandBuffer::State& state)
    if (!pipeline)
       return {};
    const auto get = [&](VkDynamicState dynamic, auto member) {
-      return std::ranges::contains(pipeline->dynamic, dynamic) ? state.fixed.depth_stencil.*member : pipeline->state.depth_stencil.*member;
+      return pipeline->dynamic.Has(dynamic) ? state.fixed.depth_stencil.*member : pipeline->state.depth_stencil.*member;
    };
    DepthUse use = {.tested = get(VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, &VkPipelineDepthStencilStateCreateInfo::depthTestEnable) == VK_TRUE,
       .stencil_tested = get(VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, &VkPipelineDepthStencilStateCreateInfo::stencilTestEnable) == VK_TRUE,
@@ -1093,7 +1175,7 @@ BlendUse GetBlendUse(const Vk::CommandBuffer::State& state)
 {
    const Vk::Pipeline& pipeline = *state.pipelines[VK_PIPELINE_BIND_POINT_GRAPHICS];
    const auto get = [&](VkDynamicState dynamic) -> const VkPipelineColorBlendAttachmentState* {
-      const auto& targets = std::ranges::contains(pipeline.dynamic, dynamic) ? state.blend.targets : pipeline.blend.targets;
+      const auto& targets = pipeline.dynamic.Has(dynamic) ? state.blend.targets : pipeline.blend.targets;
       return targets.empty() ? nullptr : &targets[0];
    };
    const VkPipelineColorBlendAttachmentState* const enable = get(VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT);
@@ -1212,27 +1294,30 @@ void OnCreateDevice(VkDevice device)
    {
       VkPhysicalDeviceProperties properties = {};
       instance->get_physical_device_properties(dispatch->physical_device, &properties);
-      state->limits = {.sets = properties.limits.maxBoundDescriptorSets, .vertex_bindings = properties.limits.maxVertexInputBindings, .vertex_attributes = properties.limits.maxVertexInputAttributes, .varyings = std::min(properties.limits.maxVertexOutputComponents, properties.limits.maxFragmentInputComponents) / 4};
+      state->limits = {.sets = properties.limits.maxBoundDescriptorSets,
+         .dynamic_uniform_buffers = properties.limits.maxDescriptorSetUniformBuffersDynamic,
+         .dynamic_storage_buffers = properties.limits.maxDescriptorSetStorageBuffersDynamic,
+         .vertex_bindings = properties.limits.maxVertexInputBindings,
+         .vertex_attributes = properties.limits.maxVertexInputAttributes,
+         .varyings = std::min(properties.limits.maxVertexOutputComponents, properties.limits.maxFragmentInputComponents) / 4};
    }
    state->has_addresses = dispatch->creation.Has(Hooks::Vulkan::UpscalerFeature::BufferDeviceAddress);
-   std::vector<VkDescriptorSetLayoutBinding> bindings;
-   const auto add = [&](uint32_t first, uint32_t count, VkDescriptorType type) {
-      for (uint32_t i = 0; i < count; i++)
-         bindings.push_back({.binding = first + i, .descriptorType = type, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT});
-   };
-   add(MotionVectorBindings::PARAMETERS, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
-   add(MotionVectorBindings::PUSH_CONSTANTS, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-   add(MotionVectorBindings::UNIFORM_BUFFERS, MotionVectorBindings::MAX_BUFFERS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
-   add(MotionVectorBindings::STORAGE_BUFFERS, MotionVectorBindings::MAX_BUFFERS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-   const VkDescriptorSetLayoutCreateInfo info = {
-      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = uint32_t(bindings.size()), .pBindings = bindings.data()};
    Hooks::Scope::Guard scope;
-   if (const VkResult result = dispatch->functions.CreateDescriptorSetLayout(device, &info, nullptr, &state->set_layout); result != VK_SUCCESS)
+   for (const bool dynamic : {false, true})
    {
-      Log::Error("Motion vectors: the device can't have them, vkCreateDescriptorSetLayout failed ({})", int32_t(result));
-      return;
+      std::array<VkDescriptorSetLayoutBinding, MotionVectorBindings::COUNT> bindings;
+      for (uint32_t i = 0; i < bindings.size(); i++)
+         bindings[i] = {.binding = i, .descriptorType = GetDescriptorType(i, dynamic), .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT};
+      const VkDescriptorSetLayoutCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = uint32_t(bindings.size()), .pBindings = bindings.data()};
+      VkDescriptorSetLayout& layout = state->set_layouts[dynamic];
+      if (const VkResult result = dispatch->functions.CreateDescriptorSetLayout(device, &info, nullptr, &layout); result != VK_SUCCESS)
+      {
+         Log::Error("Motion vectors: the device can't have them, vkCreateDescriptorSetLayout failed ({})", int32_t(result));
+         return;
+      }
+      state->owned_set_layouts[dynamic] = Owned(state->owner, &DeviceFunctions::DestroyDescriptorSetLayout, layout);
    }
-   state->owned_set_layout = Owned(state->owner, &DeviceFunctions::DestroyDescriptorSetLayout, state->set_layout);
    dispatch->motion_vectors = std::move(state);
 }
 
@@ -1254,7 +1339,8 @@ void OnDestroyDevice(const DeviceDispatch& dispatch)
    state.scene_objects.Reset();
    state.current = {};
    state.previous = {};
-   state.owned_set_layout = {};
+   state.pass.reset();
+   state.owned_set_layouts = {};
    // The threads' cached dispatch can outlive the device
    state.objects.reset();
    state.owner.reset();
@@ -1371,6 +1457,7 @@ void ReleaseSceneResources(State& state)
    state.scene_objects.Reset();
    state.current = {};
    state.previous = {};
+   state.pass.reset();
    state.history_size = 0;
    state.scene_open = state.drawn = false;
 }
@@ -1544,7 +1631,7 @@ void OnDraw(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, cons
    const auto is_empty = [&](uint32_t index) { return GetMultiDraw(call, index).count == 0; };
    if (!call.indirect && (call.instances == 0 || (call.multi_draws ? std::ranges::all_of(std::views::iota(0u, call.draws), is_empty) : call.count == 0)))
       return;
-   const VkPrimitiveTopology topology = std::ranges::contains(game->dynamic, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY) ? bound.fixed.topology : game->state.topology;
+   const VkPrimitiveTopology topology = game->dynamic.Has(VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY) ? bound.fixed.topology : game->state.topology;
    if (topology < VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST || topology > VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN)
       return reject(Reject::Shaders);
    const auto [viewports, scissors] = Resources::Scaling::Vulkan::GetBoundRects(bound);
@@ -1661,7 +1748,9 @@ void DrawMotionVectors(const DeviceDispatch& dispatch, Vk::CommandBuffer& comman
          }
       }
    }
-   Pass pass;
+   if (!state.pass)
+      state.pass = std::make_shared<Pass>();
+   Pass& pass = *state.pass;
    for (const Draw& draw : recording.draws)
    {
       PixelPatch mask = draw.mask;
@@ -1671,7 +1760,7 @@ void DrawMotionVectors(const DeviceDispatch& dispatch, Vk::CommandBuffer& comman
          mask = second->parameters.matched != 0 ? PixelPatch::Count : draw.unmatched_mask;
          pass.draws.push_back(std::move(*second));
       }
-      if (std::optional<SecondDraw> second = mask != PixelPatch::Count ? PrepareMask(state, shared, command_buffer, recording, draw, mask, depth->format, recording.stats) : std::nullopt)
+      if (std::optional<SecondDraw> second = mask != PixelPatch::Count ? PrepareMask(state, shared, command_buffer, recording, draw, mask, depth->format, pass, recording.stats) : std::nullopt)
          pass.masks.push_back(std::move(*second));
    }
    if (pass.draws.empty() && pass.masks.empty() && pass.copies.empty() && state.drawn)
@@ -1744,18 +1833,7 @@ void DrawMotionVectors(const DeviceDispatch& dispatch, Vk::CommandBuffer& comman
       kept.push_back(state.mask_draws.object);
    kept.push_back(state.current.buffer);
    kept.push_back(state.previous.buffer);
-   const Velocity* last_kept = nullptr;
-   for (const std::vector<SecondDraw>* draws : {&pass.draws, &pass.masks})
-   {
-      for (const SecondDraw& second : *draws)
-      {
-         if (second.velocity.get() != last_kept)
-            kept.push_back(second.velocity);
-         last_kept = second.velocity.get();
-      }
-   }
-   for (const std::shared_ptr<Pipeline>& pipeline : recording.pipelines)
-      kept.push_back(pipeline->layout);
+   kept.append_range(recording.pipelines); // With their layouts and versions
 
    const DeviceFunctions& functions = dispatch.functions;
    Hooks::Scope::Guard scope;
@@ -1858,7 +1936,11 @@ void OnEndPass(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
    {
       std::scoped_lock lock(state.mutex);
       if (recording->pass == ScenePass::MotionVectors)
+      {
          DrawMotionVectors(dispatch, *found, *recording);
+         if (state.pass)
+            state.pass->Clear();
+      }
       Add(state.stats, recording->stats);
    }
    recording->BeginPass();

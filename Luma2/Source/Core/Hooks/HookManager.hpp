@@ -143,7 +143,7 @@ void Declare(std::span<const Hook> hooks);
 // Never loads a dll: safe under the loader lock
 void InstallPending();
 void OnModuleLoaded(std::wstring_view name);
-// From the loader's notification, with the dll's size: its hooks are gone with it
+// From the loader's notification. The dll's hooks are gone with it.
 void OnModuleUnloaded(const void* base, size_t size);
 
 // Where a jump at `code` leads, through the relays hookers put before their detour (E9, EB, FF 25, mov rax/jmp rax). Null if it isn't one.
@@ -155,6 +155,9 @@ Verification GetLastVerification();
 // At the first present, then once a minute in Development. The presenting thread.
 void VerifyOnPresent();
 std::optional<ChainState> GetChainState(const void* detour);
+
+// The original of a function Luma hooked, else `function` itself. A call of one found by name would come to the detour.
+void* GetOriginal(void* function);
 
 // When Luma is unloaded (never at process exit), after Scope::SetBypass(true). `can_wait` is false under the loader lock. Neutralised
 // and kept hooks and their trampolines stay until the process exits.

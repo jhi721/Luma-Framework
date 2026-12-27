@@ -2,8 +2,6 @@
 
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 
-// Of VulkanBindHooks.cpp: pipelines, shader objects and descriptors
-
 namespace Luma {
 namespace Handlers {
 namespace Vulkan {

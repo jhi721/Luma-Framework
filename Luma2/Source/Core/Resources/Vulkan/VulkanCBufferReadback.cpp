@@ -154,7 +154,7 @@ bool ReadUploaded(const Vk::Objects& objects, const Vk::Descriptor& bound, VkDev
       Refuse(bound.buffer ? ToId(bound.buffer->handle) : 0, error);
       return false;
    }
-   return objects.uploads->Read(objects, *bound.buffer, bound.offset + offset, out) != Vk::Uploads::Source::None;
+   return objects.uploads->Read(*bound.buffer, bound.offset + offset, out) != Vk::Uploads::Source::None;
 }
 
 // The command buffer and its device, null without the tracking
@@ -179,9 +179,7 @@ bool CanCopy(const Vk::CommandBuffer::State& state)
 
 bool ReadMapped(const Vk::Buffer& buffer, VkDeviceSize offset, std::span<std::byte> out)
 {
-   const std::vector<std::byte> bytes = Vk::ReadMapped(buffer, offset, out.size());
-   std::ranges::copy(bytes, out.begin());
-   return !bytes.empty();
+   return !out.empty() && Vk::CopyMapped(buffer, offset, out);
 }
 
 std::expected<Staging, VkResult> GetStaging(DeviceState& state, VkDeviceSize size)
@@ -643,7 +641,8 @@ bool ReadNow(VkCommandBuffer command_buffer, ShaderStage stage, uint32_t set, ui
    if (!recorded || !dispatch->objects->uploads)
       return false;
    const std::optional<Vk::Descriptor> bound = Database::Vulkan::FindBoundDescriptor(*dispatch, *recorded, stage, set, binding);
-   return ReadUploaded(*dispatch->objects, bound.value_or(Vk::Descriptor()), byte_offset, out);
+   static const Vk::Descriptor NONE;
+   return ReadUploaded(*dispatch->objects, bound ? *bound : NONE, byte_offset, out);
 }
 
 bool ReadPushedNow(VkCommandBuffer command_buffer, uint32_t push_offset, VkDeviceSize byte_offset, std::span<std::byte> out)

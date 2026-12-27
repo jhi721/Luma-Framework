@@ -40,7 +40,6 @@ VkRenderPassBeginInfo GetPassToBegin(const DeviceDispatch& dispatch, VkCommandBu
    return begin;
 }
 
-// After it ended
 void OnEndPass(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
 {
    if (dispatch.objects)

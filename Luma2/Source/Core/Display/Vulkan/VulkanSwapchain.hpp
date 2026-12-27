@@ -51,7 +51,8 @@ struct SwapchainInfo
    uint32_t image_count = 0;
    PresentationPath path = PresentationPath::NativeVulkan;
    const void* dxgi_swapchain = nullptr;
-   VkImageLayout present_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; // Of its images after Luma's work: a frame generation SDK can want another
+   // Of its images after Luma's work: a frame generation SDK can want another
+   VkImageLayout present_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
    bool low_latency = false; // Made for Reflex (VK_NV_low_latency2)
    bool concurrent = false; // Its images belong to several queue families at once
    bool exclusive_replaced = false; // The game's exclusive fullscreen is a borderless window

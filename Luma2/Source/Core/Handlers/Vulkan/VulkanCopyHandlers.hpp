@@ -2,12 +2,10 @@
 
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 
-// Of VulkanCopyHooks.cpp: copies, clears and barriers
-
 namespace Luma {
 namespace Handlers {
 namespace Vulkan {
-// The Pre functions that return a bool return true to keep the call from the driver, when an event of the game took its place
+// True from a Pre function that returns a bool keeps the call from the driver: an event of the game took its place
 void CmdCopyImage(const Hooks::Vulkan::DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkImage source, VkImageLayout source_layout, VkImage target, VkImageLayout target_layout, uint32_t count, const VkImageCopy* regions);
 void CmdCopyImage2(const Hooks::Vulkan::DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkCopyImageInfo2* info);
 void CmdBlitImage(const Hooks::Vulkan::DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkImage source, VkImageLayout source_layout, VkImage target, VkImageLayout target_layout, uint32_t count, const VkImageBlit* regions, VkFilter filter);

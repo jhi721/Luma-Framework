@@ -1,12 +1,14 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <thread>
 #include <unordered_map>
@@ -64,7 +66,7 @@ public:
    // A command buffer that was recorded once runs again: its writes aren't followed any more, so a mapped buffer isn't trusted for some frames
    void OnSubmitAgain();
    // What a call recorded now, on this thread, reads. Nothing is written for None.
-   Source Read(const Objects& objects, const Buffer& buffer, VkDeviceSize offset, std::span<std::byte> out);
+   Source Read(const Buffer& buffer, VkDeviceSize offset, std::span<std::byte> out);
    Counts GetCounts();
 
 private:
@@ -94,12 +96,14 @@ private:
    void Prune();
 
    const std::shared_ptr<MappedMemory> mapped;
-   std::mutex mutex; // Never held with another lock
+   std::shared_mutex mutex; // Never held with another lock
    std::unordered_map<uint64_t, Writes> memories; // By memory, not by buffer: several buffers can share it
    size_t count = 0;
    size_t prune_at;
    uint64_t blind_until = 0; // Until this frame there may be writes that aren't followed
-   Counts counts;
+   size_t most_writes = 0;
+   uint64_t overflows = 0;
+   std::array<std::atomic<uint32_t>, 3> reads = {}; // By Source
 };
 
 // Ends what its copies still tell (Uploads)

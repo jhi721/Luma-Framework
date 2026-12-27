@@ -2,8 +2,6 @@
 
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 
-// Of VulkanImageHooks.cpp: images, their views, samplers, render passes and framebuffers
-
 namespace Luma {
 namespace Handlers {
 namespace Vulkan {

@@ -5,8 +5,7 @@
 #include "Hooks/HookScope.hpp"
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 
-// What VulkanFeatureHooks.cpp hooks. The detours are in the Vulkan*Hooks.cpp files, by area: they find the device and pass on what isn't the
-// game's call, the functions of Handlers/Vulkan do the rest.
+// What VulkanFeatureHooks.cpp hooks. The detours are in the Vulkan*Hooks.cpp files, the rest is in Handlers/Vulkan.
 
 namespace Luma {
 namespace Hooks {
@@ -15,7 +14,7 @@ namespace Vulkan {
 LUMA_VULKAN_HOOKED_FUNCTIONS(LUMA_DECLARE_DETOUR)
 #undef LUMA_DECLARE_DETOUR
 
-// Of a call whose device Luma didn't see created, which can't be passed on
+// For a device Luma didn't see created: the call can't be passed on
 template <typename Return>
 Return GetLostResult()
 {
@@ -25,9 +24,8 @@ Return GetLostResult()
       return Return();
 }
 
-// The three below are a detour's body. FUNCTION is the member of DeviceFunctions and HANDLER gets the dispatch, then the arguments, which it can
-// take by reference to change them. Luma's own calls and the libraries' only go to the driver. They don't enter a scope, unlike D3D's Detours::Report: a handler
-// opens a Scope::Guard itself around what isn't the game's.
+// HANDLER gets the dispatch and the arguments, by reference to change them. Luma's and the libraries' calls skip it.
+// No scope is entered, unlike D3D's Detours::Report: a handler opens a Scope::Guard around what isn't the game's.
 
 // The handler calls the driver
 template <auto FUNCTION, auto HANDLER, typename Handle, typename... Arguments>
@@ -42,7 +40,7 @@ auto PassToHandler(Handle handle, Arguments... arguments)
    return HANDLER(*dispatch, handle, arguments...);
 }
 
-// The handler comes before the driver. One that returns a bool keeps the call from it with true.
+// The handler comes before the driver. If it returns true, the driver doesn't get the call.
 template <auto FUNCTION, auto HANDLER, typename Handle, typename... Arguments>
 auto HandleBefore(Handle handle, Arguments... arguments)
 {
@@ -64,7 +62,7 @@ auto HandleBefore(Handle handle, Arguments... arguments)
    return (dispatch->functions.*FUNCTION)(handle, arguments...);
 }
 
-// The handler comes after the driver, if that did what it was asked to
+// The handler comes after the driver, if the call succeeded
 template <auto FUNCTION, auto HANDLER, typename Handle, typename... Arguments>
 auto HandleAfter(Handle handle, Arguments... arguments)
 {

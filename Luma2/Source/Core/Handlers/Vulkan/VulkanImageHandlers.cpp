@@ -15,7 +15,6 @@ namespace Live = Resources::Upgrade::Vulkan::Live;
 namespace Stats = Trace::Stats::Vulkan;
 namespace Upgrades = Resources::Upgrade::Vulkan;
 
-// With the usages Luma's own copies of it need
 VkImageCreateInfo GetFollowedInfo(const DeviceDispatch& dispatch, const VkImageCreateInfo& info)
 {
    return dispatch.objects ? Live::GetCopyableInfo(dispatch, Vk::GetReadableInfo(dispatch, info)) : info;

@@ -2,8 +2,6 @@
 
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 
-// Of VulkanPassHooks.cpp: render passes and dynamic rendering
-
 namespace Luma {
 namespace Handlers {
 namespace Vulkan {

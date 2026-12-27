@@ -112,8 +112,7 @@ void CmdBindShadersEXT(const DeviceDispatch& dispatch, VkCommandBuffer command_b
    }
 }
 
-// Those that bind the game's descriptors can unbind Luma's set: sets above the bound one only stay when the ones up to it were bound with a
-// compatible layout. `live` gives the call its images, `patch` Luma's samplers.
+// Can unbind Luma's set: sets above the bound one only stay if those up to it were bound with a compatible layout
 
 void CmdBindDescriptorSets(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t first, uint32_t count, const VkDescriptorSet* sets, uint32_t offset_count, const uint32_t* offsets)
 {

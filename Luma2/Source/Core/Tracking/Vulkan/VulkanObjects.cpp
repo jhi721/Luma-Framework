@@ -7,6 +7,8 @@
 #include <format>
 #include <string_view>
 
+#include <intrin.h>
+
 #include "Game/GameRegistry.hpp"
 #include "Resources/ResourceBindings.hpp"
 #include "Resources/ResourceChains.hpp"
@@ -257,6 +259,7 @@ void OnDestroyDevice(VkDevice device)
    {
       std::unique_lock lock(dispatch->objects->mapped->mutex);
       dispatch->objects->mapped->mappings.clear();
+      dispatch->objects->mapped->changes.fetch_add(1, std::memory_order_release);
    }
    dispatch->objects->modules.RemoveIf([](Shaders::Database::Shader* shader) {
       shader->objects--;
@@ -378,7 +381,9 @@ void AddBuffer(Objects& objects, VkBuffer buffer, const VkBufferCreateInfo& info
    added->heap_tail = std::move(heap_tail);
    if (usage & VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT_KHR)
       added->writes = std::make_shared<BufferWrites>();
-   objects.buffers.Add(buffer, std::move(added));
+   // Two with one handle can't be told apart: the first one counts as gone, as a read of its freed memory could crash
+   if (const std::shared_ptr<Buffer> replaced = objects.buffers.Add(buffer, std::move(added)))
+      replaced->is_removed.store(true, std::memory_order_release);
 }
 
 void BindBuffer(Objects& objects, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset)
@@ -392,8 +397,9 @@ void BindBuffer(Objects& objects, VkBuffer buffer, VkDeviceMemory memory, VkDevi
 
 void RemoveBuffer(Objects& objects, VkBuffer buffer)
 {
-   if (const std::shared_ptr<const Buffer> removed = objects.buffers.Remove(buffer))
+   if (const std::shared_ptr<Buffer> removed = objects.buffers.Remove(buffer))
    {
+      removed->is_removed.store(true, std::memory_order_release);
       objects.descriptors.RemoveBuffer(*removed);
       if (objects.uploads)
          objects.uploads->RemoveBuffer(*removed);
@@ -471,24 +477,41 @@ void MapMemory(Objects& objects, VkDeviceMemory memory, VkDeviceSize offset, VkD
 {
    std::unique_lock lock(objects.mapped->mutex);
    objects.mapped->mappings[ToId(memory)] = {offset, size, static_cast<std::byte*>(data), ++objects.mapped->last_id};
+   objects.mapped->changes.fetch_add(1, std::memory_order_release);
 }
 
 void UnmapMemory(Objects& objects, VkDeviceMemory memory)
 {
    std::unique_lock lock(objects.mapped->mutex);
    objects.mapped->mappings.erase(ToId(memory));
+   objects.mapped->changes.fetch_add(1, std::memory_order_release);
 }
 
 namespace {
-// With the mappings' mutex held. Null for bytes the CPU doesn't have mapped.
-std::byte* FindMapped(const Buffer& buffer, VkDeviceSize offset, VkDeviceSize size)
+// With the mappings' mutex held. Null for bytes the CPU doesn't have mapped, or not by `mapping` (0: by any).
+std::byte* FindMapped(const Buffer& buffer, VkDeviceSize offset, VkDeviceSize size, uint64_t mapping = 0)
 {
    const auto it = buffer.mapped->mappings.find(ToId(buffer.memory));
    const VkDeviceSize start = buffer.memory_offset + offset;
-   if (it == buffer.mapped->mappings.end() || start < it->second.offset ||
+   if (it == buffer.mapped->mappings.end() || (mapping != 0 && it->second.id != mapping) || start < it->second.offset ||
       (it->second.size != VK_WHOLE_SIZE && start + size > it->second.offset + it->second.size))
       return nullptr;
    return it->second.data + (start - it->second.offset);
+}
+
+// Mapped memory is mostly write combined, where each plain load is a trip of its own to the memory: these get whole cache lines
+void CopyFromMapped(std::span<std::byte> out, const std::byte* source)
+{
+   constexpr size_t STEP = sizeof(__m128i);
+   static const bool has_streams = IsProcessorFeaturePresent(PF_SSE4_1_INSTRUCTIONS_AVAILABLE);
+   size_t done = 0;
+   if (has_streams && uintptr_t(source) % STEP == 0)
+   {
+      _mm_mfence(); // A line that an earlier read left in the CPU's buffers may be older than what was written since
+      for (; done + STEP <= out.size(); done += STEP)
+         _mm_storeu_si128(reinterpret_cast<__m128i*>(out.data() + done), _mm_stream_load_si128(reinterpret_cast<const __m128i*>(source + done)));
+   }
+   std::memcpy(out.data() + done, source + done, out.size() - done);
 }
 } // namespace
 
@@ -506,11 +529,24 @@ bool CopyMapped(const Buffer& buffer, VkDeviceSize offset, std::span<std::byte> 
    if (buffer.memory == VK_NULL_HANDLE || !buffer.mapped)
       return false;
    std::shared_lock lock(buffer.mapped->mutex);
-   const std::byte* data = FindMapped(buffer, offset, out.size());
-   if (!data || (mapping != 0 && buffer.mapped->mappings.at(ToId(buffer.memory)).id != mapping))
+   const std::byte* data = FindMapped(buffer, offset, out.size(), mapping);
+   if (!data)
       return false;
-   std::memcpy(out.data(), data, out.size());
+   CopyFromMapped(out, data);
    return true;
+}
+
+bool IsMapped(const Buffer& buffer)
+{
+   if (buffer.memory == VK_NULL_HANDLE || !buffer.mapped)
+      return false;
+   const uint32_t changes = buffer.mapped->changes.load(std::memory_order_acquire) << 1;
+   if (const uint32_t known = buffer.known_mapped.load(std::memory_order_relaxed); (known & ~1u) == changes)
+      return (known & 1u) != 0;
+   std::shared_lock lock(buffer.mapped->mutex);
+   const bool is_mapped = buffer.mapped->mappings.contains(ToId(buffer.memory));
+   buffer.known_mapped.store(changes | uint32_t(is_mapped), std::memory_order_relaxed);
+   return is_mapped;
 }
 
 uint64_t GetMappingId(const Buffer& buffer)
@@ -551,7 +587,6 @@ void AddSetLayout(const DeviceDispatch& dispatch, VkDescriptorSetLayout layout, 
       kept.count = binding.descriptorCount;
       added->count += kept.type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ? 0 : kept.count;
       kept.stages = binding.stageFlags;
-      added->dynamic_count += IsDynamic(kept.type) ? kept.count : 0;
       if ((info.flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) && dispatch.functions.GetDescriptorSetLayoutBindingOffsetEXT)
          dispatch.functions.GetDescriptorSetLayoutBindingOffsetEXT(dispatch.device, layout, binding.binding, &kept.offset);
       const bool has_samplers = binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER || binding.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -560,6 +595,12 @@ void AddSetLayout(const DeviceDispatch& dispatch, VkDescriptorSetLayout layout, 
          const std::shared_ptr<const Sampler>& sampler = kept.immutable_samplers.emplace_back(objects.samplers.Find(binding.pImmutableSamplers[j]));
          kept.immutable_mirrors.push_back(sampler ? Resources::Samplers::Vulkan::ChooseImmutable(dispatch, *sampler) : nullptr);
       }
+   }
+   for (auto& [index, binding] : added->bindings) // In their order, which the game's isn't always
+   {
+      binding.first_dynamic = added->dynamic_count;
+      added->dynamic_count += IsDynamic(binding.type) ? binding.count : 0;
+      added->dynamic_storage_count += binding.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ? binding.count : 0;
    }
    Resources::Samplers::Vulkan::AddLayoutCopy(dispatch, *added, created);
    objects.set_layouts.AddAlike(layout, std::move(added));
@@ -599,6 +640,7 @@ void AddSet(Objects& objects, DescriptorPool& pool, VkDescriptorSet handle, VkDe
          std::scoped_lock lock(place.set->mutex); // As in ClearSet
          place.set->SetLayout(std::move(other));
       }
+      objects.sets.Remember(handle, place.set.get());
       return;
    }
    if (place.handle != VK_NULL_HANDLE)
@@ -611,16 +653,17 @@ void AddSet(Objects& objects, DescriptorPool& pool, VkDescriptorSet handle, VkDe
    place.handle = handle;
    place.set->place = pool.used - 1;
    objects.sets.Replace(handle, place.set);
+   objects.sets.Remember(handle, place.set.get()); // It's written next
 }
 } // namespace
 
 void AddSets(Objects& objects, const VkDescriptorSetAllocateInfo& info, const VkDescriptorSet* sets)
 {
-   std::shared_ptr<DescriptorPool> pool = objects.descriptor_pools.Find(info.descriptorPool);
+   DescriptorPool* pool = objects.descriptor_pools.Get(info.descriptorPool);
    if (!pool)
    {
-      pool = std::make_shared<DescriptorPool>();
-      objects.descriptor_pools.Add(info.descriptorPool, pool);
+      objects.descriptor_pools.Replace(info.descriptorPool, std::make_shared<DescriptorPool>());
+      pool = objects.descriptor_pools.Get(info.descriptorPool);
    }
    for (uint32_t i = 0; i < info.descriptorSetCount; i++)
       AddSet(objects, *pool, sets[i], info.pSetLayouts[i]);
@@ -628,7 +671,7 @@ void AddSets(Objects& objects, const VkDescriptorSetAllocateInfo& info, const Vk
 
 void RemoveSets(Objects& objects, VkDescriptorPool pool, std::span<const VkDescriptorSet> sets)
 {
-   const std::shared_ptr<DescriptorPool> found = objects.descriptor_pools.Find(pool);
+   DescriptorPool* const found = objects.descriptor_pools.Get(pool);
    if (!found)
       return;
    for (const VkDescriptorSet set : sets)
@@ -654,7 +697,7 @@ void RemoveSets(Objects& objects, VkDescriptorPool pool, std::span<const VkDescr
 
 void ResetDescriptorPool(Objects& objects, VkDescriptorPool pool)
 {
-   const std::shared_ptr<DescriptorPool> found = objects.descriptor_pools.Find(pool);
+   DescriptorPool* const found = objects.descriptor_pools.Get(pool);
    if (!found)
       return;
    for (DescriptorPool::Set& place : std::span(found->sets).first(found->used))
@@ -852,6 +895,20 @@ const DescriptorSet::Bindings& DescriptorSet::GetBindings(const Objects& objects
    return found;
 }
 
+std::optional<Descriptor> DescriptorSet::Read(const Objects& objects, uint32_t binding, uint32_t element)
+{
+   // Without elements each one in `raw` is the first of its own binding
+   const auto written = has_elements || element > 0 ? raw.end() : std::ranges::find(raw, binding, &RawWrite::binding);
+   if (written != raw.end() && !HasSampler(written->type) && layout)
+   {
+      if (const auto known = layout->bindings.find(binding); known != layout->bindings.end() && known->second.count > 0)
+         return Find(objects, *written);
+   }
+   const Bindings& bindings = GetBindings(objects);
+   const auto descriptors = bindings.find(binding);
+   return descriptors != bindings.end() && element < descriptors->second.size() ? std::optional(descriptors->second[element]) : std::nullopt;
+}
+
 void DescriptorSet::SetBindings(Bindings bindings)
 {
    raw.clear();
@@ -880,9 +937,8 @@ void DescriptorSet::Write(const Objects& objects, const VkWriteDescriptorSet& wr
    for (uint32_t i = 0; i < write.descriptorCount; i++)
    {
       const RawWrite added = GetRaw(objects, write, structures, i);
-      has_elements |= added.element > 0;
       const auto last = std::ranges::find_if(raw, [&](const RawWrite& other) { return other.binding == added.binding && other.element == added.element; });
-      if (last != raw.end() && !has_elements)
+      if (last != raw.end() && !has_elements && added.element == 0)
       {
          *last = added;
          continue;
@@ -895,6 +951,7 @@ void DescriptorSet::Write(const Objects& objects, const VkWriteDescriptorSet& wr
       if (raw.capacity() == 0 && layout)
          raw.reserve(std::min<size_t>(layout->count, MAX_RAW));
       raw.push_back(added);
+      has_elements |= added.element > 0; // After GetBindings, which resets it
    }
    // Choosing later may give another one
    if (has_samplers && !selection.is_exact)
@@ -975,7 +1032,12 @@ void DescriptorSet::ForgetCopies()
 {
    checked.reset();
    substitute.reset();
-   switched = {};
+   // At each write, and mostly there is none
+   for (Switched& kept : switched)
+   {
+      if (kept.generation != 0 || kept.copy)
+         kept = {};
+   }
 }
 
 void UpdateSets(Objects& objects, std::span<const VkWriteDescriptorSet> writes, std::span<const VkCopyDescriptorSet> copies, const SamplerSelection& selection)
@@ -984,7 +1046,7 @@ void UpdateSets(Objects& objects, std::span<const VkWriteDescriptorSet> writes, 
    {
       // Mostly all of one
       const VkDescriptorSet handle = writes[i].dstSet;
-      const std::shared_ptr<DescriptorSet> set = objects.sets.Find(handle);
+      DescriptorSet* const set = objects.sets.Get(handle);
       const size_t first = i;
       while (i < writes.size() && writes[i].dstSet == handle)
          i++;
@@ -1017,7 +1079,7 @@ void UpdateSets(Objects& objects, std::span<const VkWriteDescriptorSet> writes, 
 
 void UpdateSet(Objects& objects, VkDescriptorSet set, const UpdateTemplate& update_template, const void* data, const SamplerSelection& selection)
 {
-   if (const std::shared_ptr<DescriptorSet> found = objects.sets.Find(set))
+   if (DescriptorSet* const found = objects.sets.Get(set))
    {
       std::scoped_lock lock(found->mutex);
       found->Write(objects, update_template, data, selection);
@@ -1083,7 +1145,10 @@ void AddRenderPass(Objects& objects, VkRenderPass render_pass, const VkRenderPas
 {
    // The same handle again: the one there may have Luma's passes already
    if (std::shared_ptr<RenderPass> existing = objects.render_passes.Find(render_pass))
-      return objects.render_passes.Add(render_pass, std::move(existing));
+   {
+      objects.render_passes.Add(render_pass, std::move(existing));
+      return;
+   }
    auto added = std::make_shared<RenderPass>();
    const auto* next = static_cast<const VkBaseInStructure*>(info.pNext);
    if (next && next->sType == VK_STRUCTURE_TYPE_RENDER_PASS_INPUT_ATTACHMENT_ASPECT_CREATE_INFO)
@@ -1237,7 +1302,10 @@ void AddModule(Objects& objects, VkShaderModule module, const VkShaderModuleCrea
 {
    Shaders::Database::Shader* shader = TrackCode(info);
    if (!shader)
-      return objects.ray_modules.Add(module, std::make_shared<uint32_t>(Utils::Hash::CRC32({reinterpret_cast<const uint8_t*>(info.pCode), info.codeSize})));
+   {
+      objects.ray_modules.Add(module, std::make_shared<uint32_t>(Utils::Hash::CRC32({reinterpret_cast<const uint8_t*>(info.pCode), info.codeSize})));
+      return;
+   }
    shader->objects++;
    objects.modules.Add(module, std::make_shared<Shaders::Database::Shader*>(shader));
 }
@@ -1288,7 +1356,7 @@ void AddPipeline(Objects& objects, VkPipeline pipeline, const VkGraphicsPipeline
             library->shaders[stage]->objects++;
          }
       }
-      added->dynamic.append_range(library->dynamic);
+      added->dynamic.Add(library->dynamic);
       if (library->stages.Has(ShaderStage::Vertex) || library->stages.Has(ShaderStage::Mesh))
       {
          added->state.rasterization = library->state.rasterization;
@@ -1319,8 +1387,8 @@ void AddPipeline(Objects& objects, VkPipeline pipeline, const VkGraphicsPipeline
    for (const VkPipelineShaderStageCreateInfo& stage : GetStages(info))
       AddStage(objects, *added, stage, hasher);
    if (const VkPipelineDynamicStateCreateInfo* dynamic = parts ? info.pDynamicState : nullptr)
-      added->dynamic.insert(added->dynamic.end(), dynamic->pDynamicStates, dynamic->pDynamicStates + dynamic->dynamicStateCount);
-   const auto is_dynamic = [&](VkDynamicState state) { return std::ranges::contains(added->dynamic, state); };
+      added->dynamic.Add({dynamic->pDynamicStates, dynamic->dynamicStateCount});
+   const auto is_dynamic = [&](VkDynamicState state) { return added->dynamic.Has(state); };
    if (has(VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT) && info.pInputAssemblyState && !added->stages.Has(ShaderStage::Mesh))
    {
       added->has_vertex_input = true;
@@ -1467,10 +1535,10 @@ std::shared_ptr<const Pipeline> MakePipeline(std::span<const std::shared_ptr<con
    made->state.rasterization.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
    made->state.depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
    // Those the command buffer follows
-   made->dynamic = {VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_POLYGON_MODE_EXT, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
+   made->dynamic.Add(std::array{VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_POLYGON_MODE_EXT, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
       VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
       VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-      VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT, VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT, VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT};
+      VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT, VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT, VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT});
    return made;
 }
 } // namespace Vulkan

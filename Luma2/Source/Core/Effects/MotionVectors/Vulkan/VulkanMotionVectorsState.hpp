@@ -46,6 +46,7 @@ struct Layout
    VkPipelineLayout handle = VK_NULL_HANDLE; // Null for `error`
    std::string error;
    uint32_t set = 0; // Luma's, the game's come before
+   bool dynamic = false; // Luma's set has dynamic offsets, as the device has room for more beside the game's
    std::vector<std::shared_ptr<const Vk::SetLayout>> sets; // The game's
    std::vector<VkPushConstantRange> pushes; // Its ranges without overlaps: what one push can set
    Owned owned;
@@ -122,6 +123,7 @@ struct Pipeline
    bool dynamic_strides = false;
    std::mutex mutex;
    std::vector<Version> versions;
+   std::array<Version, 2> last; // Of the last draw and the last mask prepared with it, under State::mutex. Only made ones.
    std::map<std::string_view, std::string> missing; // What Prepare told of its draws, by what isn't kept for the next frame
 };
 
@@ -167,10 +169,14 @@ struct ShaderRecord
 struct Limits
 {
    uint32_t sets = 0;
+   uint32_t dynamic_uniform_buffers = 0;
+   uint32_t dynamic_storage_buffers = 0;
    uint32_t vertex_bindings = 0;
    uint32_t vertex_attributes = 0;
    uint32_t varyings = 0; // Locations between a vertex and a pixel shader
 };
+
+struct Pass; // Of VulkanMotionVectors.cpp
 
 struct State
 {
@@ -180,8 +186,8 @@ struct State
    std::shared_ptr<Vk::Objects> objects;
    Limits limits;
    bool has_addresses = false; // The device's shaders can read a buffer by its address
-   VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
-   Owned owned_set_layout;
+   std::array<VkDescriptorSetLayout, 2> set_layouts = {}; // By Layout::dynamic
+   std::array<Owned, 2> owned_set_layouts;
 
    std::atomic<bool> active = false;
    std::atomic<uint32_t> presents = 0;
@@ -229,6 +235,7 @@ struct State
    FrameObjects<Object, KeyHash> scene_objects;
    Frame current, previous;
    VkDeviceSize history_size = 0; // The most a frame wanted
+   std::shared_ptr<Pass> pass; // Empty between two passes: kept for its memory, which would be allocated again for thousands of draws
    uint32_t frame = 0;
    Stats stats, last_stats;
    uint64_t sequence = 0; // Of the passes, as recorded
@@ -241,8 +248,8 @@ extern const Config* module_config;
 void Refuse(State& state, std::string_view what, std::string_view reason);
 // The same for a draw that gets motion vectors which lack something
 void Tell(State& state, std::string_view reason);
-// The version for a pass, made by a job when it's first asked for: null until then. One without a handle can't be made.
-std::shared_ptr<const Velocity> FindVelocity(const std::shared_ptr<State>& state, const std::shared_ptr<Pipeline>& pipeline, const VersionKey& key);
+// The version for a pass, made by a job when it's first asked for: null until then. One without a handle can't be made. It lasts as long as the pipeline.
+const Velocity* FindVelocity(const std::shared_ptr<State>& state, const std::shared_ptr<Pipeline>& pipeline, const VersionKey& key);
 // Luma's pass over the scene's depth, or without one (VK_FORMAT_UNDEFINED). Null if the driver refuses it.
 VkRenderPass GetRenderPass(State& state, VkFormat color, VkFormat depth, bool clear);
 } // namespace Vulkan

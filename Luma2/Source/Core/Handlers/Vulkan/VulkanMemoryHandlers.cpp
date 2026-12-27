@@ -19,13 +19,12 @@ namespace Readbacks = Resources::CBufferReadback::Vulkan;
 namespace Stats = Trace::Stats::Vulkan;
 
 namespace {
-// Luma writes behind the game's descriptor heaps through its mappings, which may end with them. Not for one placed in reserved addresses.
+// Luma writes behind the game's descriptor heaps, where its mappings may end. Not for one placed in reserved addresses.
 VkDeviceSize GetSizeToMap(const DeviceDispatch& dispatch, VkDeviceSize size, VkMemoryMapFlags flags)
 {
    return dispatch.objects && flags == 0 && HeapTail::HasTails(dispatch) ? VK_WHOLE_SIZE : size;
 }
 
-// Before the driver's call, which is named `function`
 void OnUnmap(const DeviceDispatch& dispatch, VkDevice device, VkDeviceMemory memory, [[maybe_unused]] const char* function, bool is_middleware)
 {
    if (!is_middleware)

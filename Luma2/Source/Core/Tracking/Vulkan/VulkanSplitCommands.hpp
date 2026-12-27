@@ -111,9 +111,9 @@ void FollowBindPoint(const DeviceDispatch& dispatch, SplitInputs& inputs, const 
       inputs.unfollowed = RAY_TRACING_COMMAND;
 }
 
-// The device's `Member` on the part that the command buffer goes on in. Only with DeviceDispatch::splits.
+// The device's `Member` on the part that the command buffer goes on in, `recorded` as FindCommandBuffer has it. Only with DeviceDispatch::splits.
 template <auto Member, typename... Arguments>
-auto RecordOnPart(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, Arguments... arguments)
+auto RecordOnPart(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, CommandBuffer* recorded, Arguments... arguments)
 {
    const DeviceState& state = *dispatch.splits;
    const auto function = [&] {
@@ -132,7 +132,6 @@ auto RecordOnPart(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer
       else
          return argument;
    };
-   CommandBuffer* recorded = FindCommandBuffer(dispatch, command_buffer);
    if (!recorded)
       return function(command_buffer, redirect(arguments)...);
    SplitInputs& inputs = recorded->state.split_inputs;

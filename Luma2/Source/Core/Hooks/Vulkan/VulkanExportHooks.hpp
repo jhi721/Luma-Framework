@@ -14,23 +14,20 @@ constexpr const wchar_t* MODULE = L"vulkan-1.dll";
 // Luma is in the loader's chain: it gets the exports' calls from there
 bool IsLayer();
 
-// From here on calls of the exports are asked whether an SDK makes them (Scope::AddIgnoredModule): frame generation's, whose swapchain is below
-// Luma's and calls the driver's from its own threads
+// From here on an SDK's calls of the exports are told apart: frame generation's swapchain is below Luma's
 void WatchProviderCalls();
 bool IsProviderCall(const void* caller);
 
-// A detour of a function the game imports from the loader (DOOM), instead of asking vk*ProcAddr for it. Every process call passes there: Luma's
-// own, the loader's (its vkGetDeviceProcAddr returns some of the exports) and those of devices Luma doesn't know go on to the export.
+// For a game that imports the function (DOOM). Passes on calls of Luma, the loader and devices Luma doesn't know.
 template <auto Detour, typename Function = decltype(Detour)>
 struct ExportDetour;
 
-// Whether the detour asks who calls it (GetExportCaller)
 template <auto Detour>
 inline constexpr bool NEEDS_CALLER = false;
-// While such a detour runs for an export
+// While a detour with NEEDS_CALLER runs for an export
 inline thread_local const void* export_caller = nullptr;
 
-// The caller of a detour with NEEDS_CALLER, whose return address is Luma's when the call came through the export
+// The caller of a detour with NEEDS_CALLER. `return_address` is Luma's when the call came through the export.
 inline const void* GetExportCaller(const void* return_address)
 {
    return export_caller ? export_caller : return_address;

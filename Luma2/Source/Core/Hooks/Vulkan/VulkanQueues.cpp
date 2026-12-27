@@ -24,7 +24,7 @@ QueueCall::QueueCall(const DeviceDispatch& dispatch, VkQueue queue, Kind kind)
    const bool is_graphics = queue == dispatch.graphics_queue;
    while (true)
    {
-      // Counted before the others are read: who sets them does so before it reads the count, so one of the two sees the other
+      // Counted before the others are read. They are set before the count is read: one of the two sides sees the other.
       counted = is_graphics ? &use->calls : &use->other_calls;
       counted->fetch_add(1);
       const bool exclusive = use->exclusive.load();
@@ -33,7 +33,7 @@ QueueCall::QueueCall(const DeviceDispatch& dispatch, VkQueue queue, Kind kind)
       std::exchange(counted, nullptr)->fetch_sub(1);
       if (!exclusive || kind == Kind::Call)
          break;
-      // Without the lock: a library's threads that the present waits for need it for their own calls
+      // Not under the lock: a library's threads that the present waits for need it for their own calls
       use->exclusive.wait(true);
    }
    lock = std::unique_lock(use->mutex);
@@ -94,7 +94,7 @@ ExclusiveQueues::ExclusiveQueues(const DeviceDispatch& dispatch) : use(dispatch.
    if (!use)
       return;
    use->exclusive = true;
-   // Without the lock, which the calls that are already waited for can need
+   // Not under the lock: the calls it waits for can need it
    WaitForCalls(use->calls);
    WaitForCalls(use->other_calls);
    lock = std::unique_lock(use->mutex);

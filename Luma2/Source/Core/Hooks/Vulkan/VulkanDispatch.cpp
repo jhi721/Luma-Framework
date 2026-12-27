@@ -20,7 +20,7 @@ std::shared_mutex instance_mutex;
 std::unordered_map<const void*, std::shared_ptr<InstanceDispatch>> instances;
 
 std::shared_mutex device_mutex;
-// Never destroyed: a game can exit with its device alive, and what Luma made on it would call a driver that's gone
+// Never destroyed: a game can exit with its device alive, and the driver is gone by then
 auto& devices = *new std::unordered_map<const void*, std::shared_ptr<DeviceDispatch>>;
 // Changes with `devices`: the threads' cached one is found again
 std::atomic<uint64_t> device_generation = 1;
@@ -124,7 +124,6 @@ void RegisterDevice(VkDevice device, VkPhysicalDevice physical_device, VkInstanc
       return;
    auto dispatch = std::make_shared<DeviceDispatch>();
    const auto load = [&]<typename Fn>(Fn& function, const std::string& name) { function = reinterpret_cast<Fn>(next_gdpa(device, name.c_str())); };
-   // By its own name or, on a device of an older version, its extension's
    const auto load_promoted = [&](auto& function, const std::string& name) {
       for (const char* suffix : {"", "KHR", "EXT", "AMD"})
       {
@@ -197,21 +196,30 @@ std::shared_ptr<DeviceDispatch> FindDevice(const void* dispatchable_handle)
    return it != devices.end() ? it->second : nullptr;
 }
 
+uint64_t GetDeviceGeneration()
+{
+   return device_generation.load(std::memory_order_acquire);
+}
+
 const DeviceDispatch* FindDeviceCached(const void* dispatchable_handle)
 {
    struct Cached
    {
       const void* key = nullptr;
       uint64_t generation = 0;
-      std::shared_ptr<DeviceDispatch> dispatch;
+      const DeviceDispatch* dispatch = nullptr;
    };
 
-   thread_local Cached cached;
+   thread_local Cached cached; // Every call comes here: without a destructor it's read without a check that it was made
    const void* key = GetDispatchKey(dispatchable_handle);
    const uint64_t generation = device_generation.load(std::memory_order_acquire);
    if (cached.key != key || cached.generation != generation)
-      cached = {key, generation, FindDevice(dispatchable_handle)};
-   return cached.dispatch.get();
+   {
+      thread_local std::shared_ptr<DeviceDispatch> kept;
+      kept = FindDevice(dispatchable_handle);
+      cached = {key, generation, kept.get()};
+   }
+   return cached.dispatch;
 }
 
 void RecordQueueFamily(VkQueue queue, uint32_t family)

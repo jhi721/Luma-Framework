@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -84,6 +86,7 @@ struct MappedMemory
    std::shared_mutex mutex;
    std::unordered_map<uint64_t, Mapping> mappings;
    uint64_t last_id = 0;
+   std::atomic<uint32_t> changes = 1; // Of `mappings`, for Buffer::known_mapped
 };
 
 // What the game's commands wrote to a buffer lately. Recorded on several threads.
@@ -111,6 +114,8 @@ struct Buffer
    VkBufferUsageFlags2KHR usage = 0; // With what Luma added
    std::shared_ptr<Resources::HeapTail::Vulkan::Tail> heap_tail; // Behind `size`, null without
    std::shared_ptr<BufferWrites> writes; // Null for one without vertices
+   std::atomic<bool> is_removed = false; // The game destroyed it
+   mutable std::atomic<uint32_t> known_mapped = 0; // IsMapped's: MappedMemory::changes * 2 then, and whether it was
 };
 
 struct BufferView
@@ -153,6 +158,7 @@ struct SetLayout
       std::vector<std::shared_ptr<const Sampler>> immutable_samplers;
       std::vector<std::shared_ptr<const Sampler>> immutable_mirrors; // Luma's in their place, null for the game's
       VkDeviceSize offset = 0; // In a descriptor buffer
+      size_t first_dynamic = 0; // Of the offsets a bind has for the set, if it's dynamic. Those of elements never written count too.
 
       bool operator==(const Binding&) const = default;
    };
@@ -161,6 +167,7 @@ struct SetLayout
    std::map<uint32_t, Binding> bindings; // Dynamic offsets come in the bindings' order
    size_t count = 0; // Of its descriptors
    size_t dynamic_count = 0; // Of the offsets a bind has for it
+   size_t dynamic_storage_count = 0; // Those of storage buffers
    bool has_samplers = false; // That aren't immutable
    // An identical one of Luma's, for the sets that replace the game's (Resources::Samplers::Vulkan). Null when they can't.
    VkDescriptorSetLayout copy = VK_NULL_HANDLE;
@@ -229,7 +236,7 @@ private:
    std::array<std::atomic<uint32_t>, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT + 1> sizes = {};
 };
 
-struct DescriptorSet
+struct DescriptorSet : std::enable_shared_from_this<DescriptorSet>
 {
    using Bindings = std::map<uint32_t, std::vector<Descriptor>>; // As long as the last one written: bindless arrays are huge
 
@@ -257,6 +264,8 @@ struct DescriptorSet
 
    // An object the game destroyed before the first read since its write isn't found
    const Bindings& GetBindings(const Objects& objects);
+   // One of them, as GetBindings has it. Mostly the objects of the others aren't looked up for it.
+   std::optional<Descriptor> Read(const Objects& objects, uint32_t binding, uint32_t element);
    void SetBindings(Bindings bindings);
    void Write(const Objects& objects, const VkWriteDescriptorSet& write, const SamplerSelection& selection);
    void Write(const Objects& objects, const UpdateTemplate& update_template, const void* data, const SamplerSelection& selection);
@@ -403,6 +412,58 @@ struct HeapMapping
    std::shared_ptr<const Sampler> embedded;
 };
 
+// The ones a pipeline leaves to the command buffer, in the order the game gave them. They are asked for at each draw.
+class DynamicStates
+{
+public:
+   DynamicStates() = default;
+
+   explicit DynamicStates(std::span<const VkDynamicState> added) { Add(added); }
+
+   void Add(std::span<const VkDynamicState> added)
+   {
+      states.append_range(added);
+      for (const VkDynamicState state : added)
+      {
+         if (const size_t index = GetIndex(state); index < known.size())
+            known.set(index);
+      }
+   }
+
+   bool Has(VkDynamicState state) const
+   {
+      const size_t index = GetIndex(state);
+      return index < known.size() ? known.test(index) : std::ranges::contains(states, state);
+   }
+
+   auto begin() const { return states.begin(); }
+
+   auto end() const { return states.end(); }
+
+private:
+   static constexpr size_t GROUP = 64;
+
+   // Vulkan 1.0's, then those of the three VK_EXT_extended_dynamic_state. Past the end for another one.
+   static size_t GetIndex(VkDynamicState state)
+   {
+      constexpr uint32_t EXTENSION = 1000; // The values an extension has for itself
+      const uint32_t index = uint32_t(state) % EXTENSION;
+      if (index >= GROUP)
+         return GROUP * 4;
+      switch (uint32_t(state) / EXTENSION)
+      {
+      case VK_DYNAMIC_STATE_VIEWPORT / EXTENSION: return index;
+      case VK_DYNAMIC_STATE_CULL_MODE / EXTENSION: return GROUP + index;
+      case VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT / EXTENSION: return GROUP * 2 + index;
+      case VK_DYNAMIC_STATE_TESSELLATION_DOMAIN_ORIGIN_EXT / EXTENSION: return GROUP * 3 + index;
+      default: return GROUP * 4;
+      }
+   }
+
+   std::vector<VkDynamicState> states;
+   std::bitset<GROUP * 4> known;
+};
+
 struct Pipeline
 {
    VkPipeline handle = VK_NULL_HANDLE;
@@ -410,7 +471,7 @@ struct Pipeline
    Shaders::StageSet stages;
    uint64_t hash = 0; // Of its shaders and fixed state: the same across runs
    // What the trace shows of its fixed state. The chains aren't kept.
-   std::vector<VkDynamicState> dynamic;
+   DynamicStates dynamic;
    FixedState state;
    BlendState blend;
    std::array<float, 4> blend_factor = {1.f, 1.f, 1.f, 1.f};
@@ -537,6 +598,8 @@ void UnmapMemory(Objects& objects, VkDeviceMemory memory);
 std::vector<std::byte> ReadMapped(const Buffer& buffer, VkDeviceSize offset, VkDeviceSize size);
 // The same into the caller's memory. False, with nothing written, if the CPU doesn't have it mapped, or not by `mapping` (0: by any).
 bool CopyMapped(const Buffer& buffer, VkDeviceSize offset, std::span<std::byte> out, uint64_t mapping = 0);
+// Whether the CPU has its memory mapped. Without a lock while no memory is mapped or unmapped.
+bool IsMapped(const Buffer& buffer);
 // How its memory is mapped now, 0 when it isn't
 uint64_t GetMappingId(const Buffer& buffer);
 // The other way, for bytes of Luma's with 256 more around them. False if the CPU doesn't have them mapped.

@@ -28,8 +28,7 @@ using PFN_vkCmdSetRenderingInputAttachmentIndices = PFN_vkCmdSetRenderingInputAt
 
 using PFN_vkCmdEndRendering2 = PFN_vkCmdEndRendering2KHR;
 
-// The device functions hooked on request: X(Function, name without "vk"), those of Vulkan 1.0 first, then the ones 1.1 to 1.4 added. An
-// extension's name of one (vkCmdBeginRenderingKHR) is the same function.
+// Hooked on request: X(Function, name without "vk"). An extension's name of one (vkCmdBeginRenderingKHR) is the same.
 // clang-format off
 #define LUMA_VULKAN_HOOKED_FUNCTIONS(X) \
    X(ShaderModule, CreateShaderModule) \
@@ -274,8 +273,8 @@ using PFN_vkCmdEndRendering2 = PFN_vkCmdEndRendering2KHR;
    X(SetLatencyMarkerNV) \
    X(GetLatencyTimingsNV)
 
-// The other commands of a command buffer but video's, for one that is split (Tracking::Vulkan::Splits): X(kind, name). A State one sets what
-// can't be set again after a split. They are hooked only where the game's module asks for splits.
+// X(kind, name): the other commands but video's, only hooked where the game's module asks for split command buffers.
+// A State one sets what can't be set again after a split (Tracking::Vulkan::Splits).
 #define LUMA_VULKAN_SPLIT_FUNCTIONS(X) \
    X(Other, CmdBuildAccelerationStructureNV) \
    X(Other, CmdBuildAccelerationStructuresIndirectKHR) \
@@ -361,7 +360,7 @@ using PFN_vkCmdEndRendering2 = PFN_vkCmdEndRendering2KHR;
 namespace Luma {
 namespace Hooks {
 namespace Vulkan {
-// The next functions of the chain, by their extension's name where the device only has that one. Null for those it doesn't have.
+// The chain's next functions, by their extension's name if the device only has that one. Null for those it lacks.
 struct DeviceFunctions
 {
 #define LUMA_DECLARE_HOOKED(group, name) PFN_vk##name name = nullptr;

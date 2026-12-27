@@ -1,5 +1,4 @@
-; The exports of vulkan-1.dll that Luma passes on, for link.exe and for the import library whose delay-load stubs they are (Core.vcxitems, VulkanExports.cpp).
-; No LIBRARY: one file for both.
+; The exports Luma passes on to the system's vulkan-1.dll (see VulkanExports.cpp). No LIBRARY: also used for the import library.
 EXPORTS
    vkAcquireNextImage2KHR
    vkAcquireNextImageKHR

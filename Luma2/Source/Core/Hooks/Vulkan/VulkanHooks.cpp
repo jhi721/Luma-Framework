@@ -84,9 +84,29 @@ uint32_t FindGraphicsQueueFamily(const InstanceDispatch* instance_dispatch, VkPh
 PFN_vkVoidFunction VKAPI_CALL DetourGetInstanceProcAddr(VkInstance instance, const char* name);
 PFN_vkVoidFunction VKAPI_CALL DetourGetDeviceProcAddr(VkDevice device, const char* name);
 
-// Not in the hooks what Luma's work or a driver's makes for itself: AMD's makes a D3D11 device in vkCreateSwapchainKHR, through the system's
-// dxgi.dll, which loads the game's d3d11.dll. With DXVK's that is another Vulkan instance and device, and vkCreateSwapchainKHR is called without a
-// scope. Ask before a scope of its own.
+// Wine's exports, and some of the Khronos loader's, are these functions: Luma's calls would come back to the detours
+PFN_vkVoidFunction VKAPI_CALL GetUnhookedDeviceProcAddr(VkDevice device, const char* name)
+{
+   return reinterpret_cast<PFN_vkVoidFunction>(GetOriginal(reinterpret_cast<void*>(original_get_device_proc_addr(device, name))));
+}
+
+PFN_vkVoidFunction VKAPI_CALL GetUnhookedInstanceProcAddr(VkInstance instance, const char* name)
+{
+   return reinterpret_cast<PFN_vkVoidFunction>(GetOriginal(reinterpret_cast<void*>(original_get_instance_proc_addr(instance, name))));
+}
+
+PFN_vkGetDeviceProcAddr GetLoaderDeviceProcAddr()
+{
+   return original_get_device_proc_addr ? &GetUnhookedDeviceProcAddr : nullptr;
+}
+
+PFN_vkGetInstanceProcAddr GetLoaderInstanceProcAddr()
+{
+   return original_get_instance_proc_addr ? &GetUnhookedInstanceProcAddr : nullptr;
+}
+
+// False for what Luma or a driver makes for itself: AMD's makes a D3D11 device in vkCreateSwapchainKHR, Vulkan on DXVK.
+// Ask before entering a scope.
 bool IsFollowed()
 {
    return Vulkan::IsLayer() || (!Scope::IsActive() && !Handlers::Vulkan::IsCreatingSwapchain());
@@ -95,7 +115,7 @@ bool IsFollowed()
 VkResult VKAPI_CALL DetourCreateInstance(const VkInstanceCreateInfo* create_info, const VkAllocationCallbacks* allocator, VkInstance* instance)
 {
    auto* const link_info = FindLoaderInfo<VkLayerInstanceCreateInfo>(create_info ? create_info->pNext : nullptr, VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO, VK_LAYER_LINK_INFO);
-   PFN_vkGetInstanceProcAddr next_gipa = original_get_instance_proc_addr;
+   PFN_vkGetInstanceProcAddr next_gipa = GetLoaderInstanceProcAddr();
    PFN_vkCreateInstance next_create = original_create_instance;
    const bool is_layer = link_info && link_info->u.pLayerInfo;
    if (is_layer)
@@ -111,7 +131,7 @@ VkResult VKAPI_CALL DetourCreateInstance(const VkInstanceCreateInfo* create_info
    Handlers::Vulkan::CreatedInstance created;
    {
       Scope::Guard scope;
-      // Every try sets it again, as the layers below moved it
+      // Set again for every try: the layers below moved it
       VkLayerInstanceLink* const next_layer = (is_layer ? link_info->u.pLayerInfo->pNext : nullptr);
       const auto create = [&](const VkInstanceCreateInfo& info) {
          if (is_layer)
@@ -121,7 +141,7 @@ VkResult VKAPI_CALL DetourCreateInstance(const VkInstanceCreateInfo* create_info
       const PFN_vkGetInstanceProcAddr loader_gipa = (is_layer && original_get_instance_proc_addr ? original_get_instance_proc_addr : next_gipa);
       created = Handlers::Vulkan::CreateInstance(*create_info, instance, is_layer, next_gipa, loader_gipa, create);
    }
-   // In the hook, the loader can find Luma's layer during the call, which registers the instance
+   // The loader can find Luma's layer during the hook's call, and the layer registers the instance
    if (created.result == VK_SUCCESS && instance && *instance && (is_layer || !Vulkan::IsLayer()))
    {
       Vulkan::RegisterInstance(*instance, next_gipa, created.api_version, create_info->pApplicationInfo);
@@ -131,7 +151,7 @@ VkResult VKAPI_CALL DetourCreateInstance(const VkInstanceCreateInfo* create_info
    return created.result;
 }
 
-// Of a layer the next one's function, null for a handle it doesn't know, else the loader's
+// A layer's next function, null for a handle it doesn't know. Else the loader's.
 template <typename Dispatch, typename Fn>
 Fn GetNext(const Dispatch* dispatch, Fn Dispatch::* function, Fn original)
 {
@@ -204,7 +224,6 @@ VkResult VKAPI_CALL DetourGetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice p
       next = dispatch->get_physical_device_surface_formats2; // Not every loader exports it
    if (!next)
       return VK_ERROR_SURFACE_LOST_KHR;
-   // The game's alone: not Luma, nor what presents below it
    if (!IsFollowed() || Vulkan::IsProviderCall(_ReturnAddress()))
       return next(physical_device, surface, count, formats);
    return Handlers::Vulkan::GetPhysicalDeviceSurfaceFormats2KHR(count, formats, [&](uint32_t* all, VkSurfaceFormat2KHR* found) { return next(physical_device, surface, all, found); });
@@ -227,8 +246,8 @@ VkResult VKAPI_CALL DetourCreateDevice(VkPhysicalDevice physical_device, const V
    const std::shared_ptr<InstanceDispatch> instance_dispatch = Vulkan::FindInstance(physical_device);
    const VkInstance instance = instance_dispatch ? instance_dispatch->instance : VK_NULL_HANDLE;
    VkLayerDeviceCreateInfo* const link_info = FindLoaderInfo(create_info, VK_LAYER_LINK_INFO);
-   PFN_vkGetInstanceProcAddr next_gipa = instance_dispatch ? instance_dispatch->get_instance_proc_addr : original_get_instance_proc_addr;
-   PFN_vkGetDeviceProcAddr next_gdpa = original_get_device_proc_addr;
+   PFN_vkGetInstanceProcAddr next_gipa = instance_dispatch ? instance_dispatch->get_instance_proc_addr : GetLoaderInstanceProcAddr();
+   PFN_vkGetDeviceProcAddr next_gdpa = GetLoaderDeviceProcAddr();
    PFN_vkCreateDevice next_create = original_create_device;
    const bool is_layer = link_info && link_info->u.pLayerInfo;
    if (is_layer)
@@ -259,7 +278,7 @@ VkResult VKAPI_CALL DetourCreateDevice(VkPhysicalDevice physical_device, const V
       next_gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(next_gipa(instance, "vkGetDeviceProcAddr"));
    Vulkan::RegisterDevice(*device, physical_device, instance, next_gipa, next_gdpa, FindGraphicsQueueFamily(instance_dispatch.get(), physical_device, *create_info),
       std::move(created.creation));
-   // The loader's callback is what makes a dispatchable handle that a layer asked for itself usable by the layers below
+   // Makes a dispatchable handle that the layer asked for itself usable by the layers below
    if (const auto* const callback = FindLoaderInfo(create_info, VK_LOADER_DATA_CALLBACK); callback && is_layer)
       Vulkan::SetLoaderDataSetter(*device, callback->u.pfnSetDeviceLoaderData);
    Handlers::Vulkan::PostCreateDevice(*device, physical_device, instance_dispatch.get(), *create_info, std::move(created));
@@ -387,7 +406,7 @@ VkResult VKAPI_CALL DetourReleaseFullScreenExclusiveModeEXT(VkDevice device, VkS
    return dispatch->functions.ReleaseFullScreenExclusiveModeEXT(device, swapchain);
 }
 
-// Hooked for the report alone (Handlers::Vulkan::ReportsLostDevice): a game often waits for the frame that lost the device before it presents or submits again
+// For the report alone (Handlers::Vulkan::ReportsLostDevice): a game often waits for the lost frame before it submits
 VkResult VKAPI_CALL DetourWaitForFences(VkDevice device, uint32_t count, const VkFence* fences, VkBool32 all, uint64_t timeout)
 {
    const DeviceDispatch* dispatch = Vulkan::FindDeviceCached(device);
@@ -507,11 +526,10 @@ PFN_vkVoidFunction LookupInstanceDetour(std::string_view name)
 PFN_vkVoidFunction VKAPI_CALL DetourGetDeviceProcAddr(VkDevice device, const char* name)
 {
    const std::shared_ptr<DeviceDispatch> dispatch = Vulkan::FindDevice(device);
-   PFN_vkGetDeviceProcAddr next = dispatch && dispatch->get_device_proc_addr ? dispatch->get_device_proc_addr : original_get_device_proc_addr;
+   PFN_vkGetDeviceProcAddr next = dispatch && dispatch->get_device_proc_addr ? dispatch->get_device_proc_addr : GetLoaderDeviceProcAddr();
    if (!name)
       return nullptr;
-   // A device made inside Luma's work or a driver's (AMD's makes a D3D11 one to present, which DXVK can run) isn't followed: the detours
-   // couldn't pass its calls on
+   // Null for a device made inside Luma's work or a driver's (IsFollowed): the detours couldn't pass its calls on
    PFN_vkVoidFunction detour = dispatch ? LookupDeviceDetour(name) : nullptr;
    if (dispatch && dispatch->frame_generation && !detour)
       detour = LookupFrameGenerationDetour(name);
@@ -525,7 +543,7 @@ PFN_vkVoidFunction VKAPI_CALL DetourGetDeviceProcAddr(VkDevice device, const cha
 PFN_vkVoidFunction VKAPI_CALL DetourGetInstanceProcAddr(VkInstance instance, const char* name)
 {
    const std::shared_ptr<InstanceDispatch> dispatch = Vulkan::FindInstance(instance);
-   PFN_vkGetInstanceProcAddr next = dispatch && dispatch->get_instance_proc_addr ? dispatch->get_instance_proc_addr : original_get_instance_proc_addr;
+   PFN_vkGetInstanceProcAddr next = dispatch && dispatch->get_instance_proc_addr ? dispatch->get_instance_proc_addr : GetLoaderInstanceProcAddr();
    if (!name)
       return nullptr;
    // A layer is asked by the loader alone, for its table of the instance's functions
@@ -536,7 +554,7 @@ PFN_vkVoidFunction VKAPI_CALL DetourGetInstanceProcAddr(VkInstance instance, con
    return next ? next(instance, name) : nullptr;
 }
 
-// The exports of the loader. With Luma in its chain, the game has to get the loader's own functions: they make the handles it uses.
+// The loader's exports. With Luma in its chain the game must get the loader's own functions: they make its handles.
 PFN_vkVoidFunction VKAPI_CALL DetourExportedGetDeviceProcAddr(VkDevice device, const char* name)
 {
    return Vulkan::IsLayer() || Vulkan::IsProviderCall(_ReturnAddress()) ? original_get_device_proc_addr(device, name) : DetourGetDeviceProcAddr(device, name);

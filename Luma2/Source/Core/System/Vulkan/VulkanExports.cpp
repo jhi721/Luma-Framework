@@ -18,9 +18,9 @@
 #include "Log/Log.hpp"
 #include "System/Modules.hpp"
 
-// VulkanExports.def has the exports that only pass the call on. They are the linker's stubs of delay-loaded imports: the first call goes to ResolveStub, later ones are a
-// jump to the system's vulkan-1.dll. The arguments and the return address stay the game's, which a C++ function or Wine, that can't open a forwarder's full path, wouldn't allow.
-// The functions below return an error when there is no Vulkan. On 32 bit they are decorated ("_Name@ArgumentsSize"), and GetProcAddress of the plain name (DXVK's) would find nothing.
+// Most exports (VulkanExports.def) are delay-load stubs: ResolveStub finds the system's function at the first call.
+// Not forwarders: Wine can't open one with a full path.
+// Undecorated names: DXVK looks them up with GetProcAddress
 #ifdef _WIN64
 #define LUMA_VULKAN_FUNCTION(name, arguments_size) __pragma(comment(linker, "/EXPORT:" #name))
 #else
@@ -36,7 +36,7 @@ namespace {
 constexpr std::string_view STUBS_DLL = "vulkan-1.dll"; // As the import library names it
 constexpr const wchar_t* VULKAN_DLL = L"vulkan-1.dll";
 
-// The functions below look theirs up until it's found. Several threads can do it for the same function, and store the same address.
+// Retried until found. Threads may race, they store the same address.
 template <typename Function>
 Function FindFunction(std::atomic<Function>* found, const char* name)
 {
@@ -50,7 +50,7 @@ Function FindFunction(std::atomic<Function>* found, const char* name)
    return function;
 }
 
-// The names of VulkanExports.def, from the table that the linker made for its helper
+// The names in VulkanExports.def, from the delay-load import table
 std::vector<const char*> GetStubs()
 {
    const auto* base = reinterpret_cast<const uint8_t*>(Luma::System::Modules::GetSelf());
@@ -64,12 +64,12 @@ std::vector<const char*> GetStubs()
    return stubs;
 }
 
-// A game can ask GetProcAddress which functions there are, so it must not find the stub of one that the system's dll doesn't have. Runs under the loader lock.
+// GetProcAddress must not find what the system's dll lacks. Runs under the loader lock.
 void RemoveMissingStubs()
 {
    namespace Modules = Luma::System::Modules;
    std::vector<const char*> missing = GetStubs();
-   // This only maps the file and runs none of its code. If the dll is already loaded we get that one, which can be Luma itself with a "<game>.exe.local".
+   // Mapped only, none of its code runs. Can be Luma itself with a "<game>.exe.local".
    const HMODULE system = LoadLibraryExW(Modules::GetSystemPath(VULKAN_DLL).c_str(), nullptr, LOAD_LIBRARY_AS_IMAGE_RESOURCE);
    if (system)
    {
@@ -97,7 +97,7 @@ void RemoveMissingStubs()
 
 [[maybe_unused]] const bool IS_PREPARE_SET = (Luma::Loader::SetPrepareExports(&RemoveMissingStubs), true);
 
-// The hook of the linker's helper, which loads another delay-loaded dll itself
+// The delay-load helper's hook. Other dlls are left to the helper.
 FARPROC WINAPI ResolveStub(unsigned int notification, DelayLoadInfo* info)
 {
    if (notification != dliStartProcessing || info->szDll != STUBS_DLL)
@@ -105,8 +105,7 @@ FARPROC WINAPI ResolveStub(unsigned int notification, DelayLoadInfo* info)
    const auto function = reinterpret_cast<FARPROC>(Luma::System::Modules::LoadSystemExport(VULKAN_DLL, info->dlp.szProcName));
    if (!function)
    {
-      // GetProcAddress doesn't find it (RemoveMissingStubs), but a game that imports it got the stub before that. We can't return an error: the stub knows neither the function's
-      // result nor, on 32 bit, the size of its arguments. Without the exception the helper would go on with Luma's own dll.
+      // Reached only by a game that imports the function. The stub can't return an error.
       Luma::Log::Error("Core: {} isn't in the system's vulkan-1.dll, and the game called it", info->dlp.szProcName);
       RaiseException(VcppException(ERROR_SEVERITY_ERROR, ERROR_PROC_NOT_FOUND), EXCEPTION_NONCONTINUABLE, 0, nullptr);
    }

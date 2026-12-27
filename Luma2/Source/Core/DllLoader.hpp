@@ -4,8 +4,7 @@
 
 namespace Luma {
 namespace Loader {
-// Attach calls `prepare` once the log can be used, before the game can ask for Luma's exports. A build in place of a system dll can change them there.
-// Call this from a static initializer, as they run before DllMain.
+// Called by Attach before the game can look up Luma's exports. Set it from a static initializer.
 void SetPrepareExports(void (*prepare)());
 // From DllMain, under the loader lock. Last, loads ReShade if it's next to Luma (ReShade::Load).
 void Attach(HMODULE module);

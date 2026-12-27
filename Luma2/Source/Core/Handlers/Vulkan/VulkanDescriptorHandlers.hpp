@@ -4,8 +4,6 @@
 
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 
-// Of VulkanDescriptorHooks.cpp: descriptor sets, their pools and templates, and descriptors in memory
-
 namespace Luma {
 namespace Handlers {
 namespace Vulkan {
