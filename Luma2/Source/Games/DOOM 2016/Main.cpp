@@ -2022,7 +2022,6 @@ void Luma::Game::Init()
       {.name = "DOOM_Tonemap_CS", .file = "Luma_DOOM_Tonemap.hlsl", .target = "cs_5_0", .defines = COMPUTE},
       {.name = "DOOM_Final_PS", .file = "Luma_DOOM_Final.hlsl", .target = "ps_5_0", .defines = PIXEL},
       {.name = "DOOM_Final_CS", .file = "Luma_DOOM_Final.hlsl", .target = "cs_5_0", .defines = COMPUTE},
-      {.name = "DOOM_SMAAPredication", .file = "Luma_DOOM_SMAAPredication.cs_5_0.hlsl", .target = "cs_5_0"},
       {.name = "DOOM_SRInputs_PS", .file = "Luma_DOOM_SRInputs.hlsl", .target = "ps_5_0", .entry = "inputs_ps"},
       {.name = "DOOM_SRInputs_CS", .file = "Luma_DOOM_SRInputs.hlsl", .target = "cs_5_0", .entry = "inputs_cs"},
       {.name = "DOOM_SRScaled_PS", .file = "Luma_DOOM_SRInputs.hlsl", .target = "ps_5_0", .entry = "scaled_ps"},
