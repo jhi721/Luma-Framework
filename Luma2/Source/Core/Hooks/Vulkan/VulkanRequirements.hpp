@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "Hooks/HookFunctions.hpp"
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 
 namespace Luma {
@@ -27,6 +28,16 @@ struct RequirementOptions
    // heaps after the draw is recorded: until then what a callback finds bound is an older draw's (Resources::Database::Vulkan::FindBoundImage and the like).
    // Unset: for a module that runs code at the game's draws.
    std::optional<bool> dxvk_sets;
+};
+
+// What the features need of the game's instance or device besides that, read when it's created. The instance only gets the first two.
+struct FeatureNeeds
+{
+   bool scales_swapchains = false; // Development.Swapchain.Scale
+   bool reports_lost_device = false; // What its report reads
+   bool keeps_buffer_addresses = false; // For that report, where the driver doesn't tell them
+   bool draws = false; // Passes among the game's, or samplers in place of its own
+   bool upgrades_images = false;
 };
 
 // What frame generation's provider needs of the device, all of it
@@ -64,14 +75,14 @@ inline VkQueue GetQueue(const DeviceDispatch& dispatch, const AddedQueues& added
 
 void SetRequirementOptions(const RequirementOptions& options);
 const RequirementOptions& GetRequirementOptions();
-// RequirementOptions::dxvk_sets, or what the module's events and motion vectors need
-bool BindsDxvkThroughSets();
+// RequirementOptions::dxvk_sets, or what the module needs: with callbacks at draws (motion vectors too), or among `events`, those of its commands
+bool BindsDxvkThroughSets(bool has_draw_callbacks, const Functions& events);
 
 // The game's create info with what Luma needs added. Points into the game's and into itself: use it only during the create call.
 class InstanceRequirements
 {
 public:
-   InstanceRequirements(const VkInstanceCreateInfo& game_info, PFN_vkGetInstanceProcAddr next_gipa);
+   InstanceRequirements(const VkInstanceCreateInfo& game_info, const FeatureNeeds& needs, PFN_vkGetInstanceProcAddr next_gipa);
    InstanceRequirements(const InstanceRequirements&) = delete;
    InstanceRequirements& operator=(const InstanceRequirements&) = delete;
 
@@ -91,7 +102,7 @@ private:
 class DeviceRequirements
 {
 public:
-   DeviceRequirements(const VkDeviceCreateInfo& game_info, VkPhysicalDevice physical_device, const InstanceDispatch* instance_dispatch,
+   DeviceRequirements(const VkDeviceCreateInfo& game_info, const FeatureNeeds& needs, VkPhysicalDevice physical_device, const InstanceDispatch* instance_dispatch,
       const DeviceAdditions* additions = nullptr);
    DeviceRequirements(const DeviceRequirements&) = delete;
    DeviceRequirements& operator=(const DeviceRequirements&) = delete;

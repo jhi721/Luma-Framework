@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "Hooks/HookScope.hpp"
+#include "Tracking/Vulkan/VulkanCommands.hpp"
 
 namespace Luma {
 namespace Resources {
@@ -12,7 +13,7 @@ namespace Vulkan {
 namespace Vk = Tracking::Vulkan;
 
 std::shared_ptr<Vk::DescriptorSet::Substitute> CopySet(const std::shared_ptr<Owner>& owner, const Hooks::Vulkan::DeviceDispatch& dispatch, VkDescriptorSet source,
-   const Vk::DescriptorSet& set, const SetEdit& edit, std::move_only_function<void()> on_destroy)
+   Vk::DescriptorSet& set, const SetEdit& edit, std::move_only_function<void()> on_destroy)
 {
    const Vk::SetLayout& layout = *set.layout;
    const Hooks::Vulkan::DeviceFunctions& functions = dispatch.functions;
@@ -39,7 +40,7 @@ std::shared_ptr<Vk::DescriptorSet::Substitute> CopySet(const std::shared_ptr<Own
    std::vector<VkCopyDescriptorSet> copies;
    std::vector<VkWriteDescriptorSet> writes;
    std::deque<SetWrite> edits; // `writes` point to them
-   for (const auto& [slot, descriptors] : set.bindings)
+   for (const auto& [slot, descriptors] : set.GetBindings(*dispatch.objects))
    {
       const auto binding = layout.bindings.find(slot);
       if (binding == layout.bindings.end() || (binding->second.type == VK_DESCRIPTOR_TYPE_SAMPLER && !binding->second.immutable_samplers.empty()))
@@ -50,9 +51,12 @@ std::shared_ptr<Vk::DescriptorSet::Substitute> CopySet(const std::shared_ptr<Own
          if (!descriptor.image && !descriptor.sampler && !descriptor.buffer && !descriptor.buffer_view)
             continue;
          // One whose view is gone: the draws can't read it, but for an edited one
-         const bool gone = descriptor.image && dispatch.objects->image_views.Find(descriptor.image->handle) != descriptor.image;
+         const bool gone = descriptor.is_gone || (descriptor.image && dispatch.objects->image_views.Find(descriptor.image->handle) != descriptor.image);
          const SetWrite& write = edits.emplace_back(edit(slot, element, binding->second.type, descriptor));
-         if (write.skip || (gone && !write.buffer && (!write.image || write.image->imageView == descriptor.image->handle)))
+         if (write.skip || (gone && !write.buffer && (!write.image || write.image->imageView == (descriptor.image ? descriptor.image->handle : VkImageView(VK_NULL_HANDLE)))))
+            continue;
+         // The game's sampler is gone, and a null one isn't allowed
+         if (write.image && write.image->sampler == VK_NULL_HANDLE && Vk::HasSampler(binding->second.type) && binding->second.immutable_samplers.empty())
             continue;
          if (write.image || write.buffer)
          {

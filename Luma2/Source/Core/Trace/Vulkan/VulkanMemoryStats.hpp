@@ -1,6 +1,5 @@
 #pragma once
 
-#if DEVELOPMENT
 #include <array>
 #include <cstdint>
 #include <string_view>
@@ -25,6 +24,7 @@ enum class MemoryCall : uint8_t
    Count,
 };
 
+#if DEVELOPMENT
 inline constexpr std::array<std::string_view, size_t(MemoryCall::Count)> MEMORY_CALL_NAMES = {
    "allocate_memory", "allocate_dedicated", "free_memory", "create_image", "destroy_image", "create_buffer", "destroy_buffer"};
 
@@ -58,28 +58,24 @@ void ForgetDevice(VkDevice device);
 MemoryStats GetMemoryStats();
 // Presenting thread
 void CountMemoryFrame();
+#endif
 
 // The game's call in the driver
 template <typename Call>
-auto TimeMemoryCall(bool from_game, MemoryCall kind, Call&& call)
+auto TimeMemoryCall([[maybe_unused]] MemoryCall kind, Call&& call)
 {
+#if DEVELOPMENT
    struct Timer
    {
-      ~Timer()
-      {
-         if (from_game)
-            RecordCall(kind, start);
-      }
+      ~Timer() { RecordCall(kind, start); }
 
-      bool from_game;
       MemoryCall kind;
       int64_t start = GetTicks();
-   } timer{from_game, kind};
-
+   } timer{kind};
+#endif
    return std::forward<Call>(call)();
 }
 } // namespace Vulkan
 } // namespace Stats
 } // namespace Trace
 } // namespace Luma
-#endif

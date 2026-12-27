@@ -16,10 +16,6 @@ import Builds
 from Runner import APP, BUILDS, CAPTURE_TEST, LAYER, LUMA2, OUT, SOURCE, X86, build, check, check_builds, do_runs, make_folder, stopped
 from RunTools import copy_resources
 
-import ClampCheck
-import IncludesCheck
-import MotionVectorShaderCheck
-
 SHADERS = [("QuadVS", "vs", "Scene.hlsl"), ("FillCS", "cs", "Scene.hlsl"), ("EmptyCS", "cs", "Scene.hlsl"),
            *((name, "ps", "Scene.hlsl") for name in ("FirstPS", "HookedPS", "LastPS", "ReplacedPS", "SubpassPS", "KeptPS", "SecondaryPS", "SamplePS", "SaturatePS", "Unorm8PS", "BlendInputPS", "FloorPS",
                                                      "AsyncPS", "BrokenPS")),
@@ -44,14 +40,15 @@ REPLACEMENTS = {"ReplacedPS": "Replaced.hlsl", "ReplacedCS": "Variants.cs_5_0.hl
 DXVK = os.environ.get("DXVK")
 # The run's app, else DXVK's
 APPS = dict.fromkeys(("classic", "modern", "upgraded", "upgradedmodern", "publishing"), "VulkanDrawTest") | {
-    "effects": "EffectsTest", "uploads": "UploadTest", "variants": "VariantsTest", "replaced": "ReplacedTest", "replacedpublishing": "ReplacedTest", "readback": "ReadbackTest", "readbackpublishing": "ReadbackTest", "tracking": "TrackingTest", "trackingdred": "TrackingTest", "drawcost": "TrackingTest", "ways": "TrackingTest", "motion": "MotionTest", "passes": "PassesTest", "passescopied": "PassesTest", "passesplain": "PassesTest", "latency": "LatencyTest", "latencygame": "LatencyTest", "latencyids": "LatencyTest", "display": "DisplayTest", "displaypublishing": "DisplayTest", "surface": "DisplayTest", "reshade": "DisplayTest", "reshadelayer": "DisplayTest", "reshadereal": "DisplayTest", "dlssg": "FrameGenerationTest", "fsrfg": "FrameGenerationTest", "xessfg": "FrameGenerationTest", "fgmeasure": "FrameGenerationTest", "split": "SplitTest",
+    "effects": "EffectsTest", "uploads": "UploadTest", "variants": "VariantsTest", "replaced": "ReplacedTest", "replacedpublishing": "ReplacedTest", "readback": "ReadbackTest", "readbackpublishing": "ReadbackTest", "tracking": "TrackingTest", "trackingdred": "TrackingTest", "drawcost": "TrackingTest", "cost": "CostTest", "ways": "TrackingTest", "motion": "MotionTest", "passes": "PassesTest", "passescopied": "PassesTest", "passesplain": "PassesTest", "latency": "LatencyTest", "latencygame": "LatencyTest", "latencyids": "LatencyTest", "display": "DisplayTest", "displaypublishing": "DisplayTest", "surface": "DisplayTest", "reshade": "DisplayTest", "reshadelayer": "DisplayTest", "reshadereal": "DisplayTest", "dlssg": "FrameGenerationTest", "fsrfg": "FrameGenerationTest", "xessfg": "FrameGenerationTest", "fgmeasure": "FrameGenerationTest", "split": "SplitTest",
     "splitclassic": "VulkanDrawTest", "splitmodern": "VulkanDrawTest", "splitpublishing": "VulkanDrawTest", "splittracking": "TrackingTest", "splitvariants": "VariantsTest",
     "recipes": "RecipesTest", "recipesobjects": "RecipesTest", "recipespublishing": "RecipesTest", "splitrecipes": "RecipesTest"}
 # A real lost device hangs the GPU until Windows resets its driver, which freezes the screen and can crash the PC: there is no such run unless this asks for it
 if os.environ.get("LUMA_TEST_LOSE_DEVICE") == "1":
     APPS["lostdevice"] = "TrackingTest"
-# To find whose error a failed passes run is, what a driver does without Luma, and what Development.Validation.Dred costs: only when they are asked for
-NAMED = ("passescopied", "passesplain", "ways", "drawcost", "lostdevice", "fgmeasure")
+# To find whose error a failed passes run is, what a driver does without Luma, and what Development.Validation.Dred and following the calls cost: only when they are asked for
+NAMED = ("passescopied", "passesplain", "ways", "drawcost", "cost", "lostdevice", "fgmeasure")
+COST_BASE = os.environ.get("LUMA_COST_BASE")  # The cost run compares with the builds in it: Development\vulkan-1.dll and Publishing\vulkan-1.dll
 RESHADE = os.environ.get("RESHADE")  # The real one's x64 dll with add-ons, for the runs with it. The runs with ReShade are x64 ones
 DXP = os.environ.get("LumaDxpDir")  # DXP's SDK, which the builds of Luma then have too (Luma2.Game.props)
 EFFECT = """#include "ReShade.fxh"
@@ -89,6 +86,9 @@ PARTS = {"nvidia-dlssg": {"dlssg": ("d3d11dlss", "SDR", "other", "stall", "HDR10
 # helper and the SDKs of the 32 bit one's. A run's apps start one after another: each part takes the focus, and has a helper with a device of its own.
 BRIDGE = os.path.join(LUMA2, "Binaries", "Development-Release", "VulkanDrawBridgeTest", "vulkan-1.dll")
 BRIDGE_HELPER = os.path.join(LUMA2, "Binaries", "Development-Release", "Win32", "VulkanDrawTest")
+# Their apps take the focus, which fails while someone uses the PC. NO_FOCUS: "nofocus" was asked for, all the runs but these, of whose parts only the idle ones are left.
+FOCUSED = ("dlssg", "fsrfg", "xessfg", "fgmeasure")  # And BRIDGED and DXVK_FG_RUNS
+NO_FOCUS = sys.argv[1:] == ["nofocus"]
 has_bridge = X86 or os.path.exists(BRIDGE) and os.path.exists(BRIDGE_HELPER)
 BRIDGED = {"bridgedlssg": ("SDR", "HDR10", "auto"), "bridgefsrfg": ("SDR", "HDR10", "id", "wait", "compute", "transfer", "unshared", "version", "refuse", "old", "nodll")}
 APPS |= dict.fromkeys(BRIDGED, "FrameGenerationTest")
@@ -166,13 +166,13 @@ def add_recipes(folder):
                     recipe.write(f"# {os.getpid()} {time.time()}\n")
 
 
-def prepare(name, mode):
+def prepare(name, mode, decides=()):
     app = APPS.get(mode)
     reshade = [RESHADE if mode == "reshadereal" else os.path.join(OUT, "ReShadeLayer.dll")] if "reshade" in mode else []
     bins = [os.path.join(BRIDGE_HELPER if mode in BRIDGED else BUILDS["Development"], "Luma", "Bin", sdk) for sdk in SDKS.get(mode, ())]
     if app:
         folder = make_folder(name, [os.path.join(OUT, app + ".exe")], [os.path.join(OUT, shader + ".spv") for shader, *_ in SHADERS] + ([os.path.join(OUT, "TrackingTest.pdb")] if app == "TrackingTest" else []),
-                             [*reshade, *(entry.path for sdk in bins for entry in os.scandir(sdk) if entry.is_file())], bins)
+                             [*decides, *reshade, *(entry.path for sdk in bins for entry in os.scandir(sdk) if entry.is_file())], bins)
     elif mode in D3D9:
         folder = make_folder(name, [os.path.join(OUT, "Dxvk9Test.exe"), os.path.join(D3D9[mode], "d3d9.dll")], [])
     else:
@@ -250,8 +250,22 @@ def do_part(gpu, mode, part):
         return check(prepare(name, mode), gpu, *part)
 
 
+def do_cost(gpu):
+    """A folder for each build"""
+    folders = {"publishing": prepare(f"{gpu}-costpublishing", "cost")}
+    for build in ("Development", "Publishing") if COST_BASE else ():
+        library = os.path.join(COST_BASE, build, "vulkan-1.dll")
+        folder = folders["base" + build.lower()] = prepare(f"{gpu}-costbase{build.lower()}", "cost", [library])
+        shutil.copy2(library, folder)
+    return check(prepare(f"{gpu}-cost", "cost"), gpu, "cost", *(f"{build}={folder}" for build, folder in folders.items()))
+
+
+def is_focused(run):
+    return run in DXVK_FG_RUNS or run.endswith((*FOCUSED, *BRIDGED))
+
+
 def get_parts(name):
-    return [(kind, part) for kind, names in PARTS[name].items() for part in names]
+    return [(kind, part) for kind, names in PARTS[name].items() for part in names if not NO_FOCUS or kind.endswith("idle")]
 
 
 def do_run(name):
@@ -269,6 +283,8 @@ def do_run(name):
 
 def do_other_run(name):
     gpu, mode = name.split("-")
+    if mode == "cost":
+        return do_cost(gpu)
     if mode in BRIDGED:
         done = []
         shared = prepare(name, mode) if gpu == "amd" else None  # Its starts are of one device (make_folder in Runner.py)
@@ -295,13 +311,20 @@ def do_other_run(name):
 known = RUNS + (DXVK_RUNS if DXVK else [])
 if any(run.endswith("-lostdevice") for run in sys.argv[1:]) and (os.environ.get("LUMA_TEST_LOSE_DEVICE") != "1" or len(sys.argv) != 2):
     sys.exit("lostdevice hangs the GPU until Windows resets its driver, which freezes the screen and can crash the PC: alone, and only with LUMA_TEST_LOSE_DEVICE=1")
-runs = sys.argv[1:] or [run for run in known if not run.endswith(NAMED) and (has_bridge or not run.endswith(tuple(BRIDGED)))]
+named = [] if NO_FOCUS else sys.argv[1:]
+runs = named or [run for run in known if not run.endswith(NAMED) and (has_bridge or not run.endswith(tuple(BRIDGED)))]
+if NO_FOCUS:
+    runs = [run for run in runs if run in PARTS or not is_focused(run)]
+runs.sort(key=is_focused)  # AMD's go one after another, and none after one that failed: the focus can be lost without an error of Luma's
 if unknown := set(runs) - set(known):
     sys.exit(f"{unknown} aren't among {known}" + ("" if DXVK else f", and {DXVK_RUNS} need DXVK"))
+has_cost = any(run.endswith("-cost") for run in runs)
+if has_cost and len(runs) != 1:
+    sys.exit("The cost run measures times: alone, one gpu at a time")
 if not has_bridge and any(run.endswith(tuple(BRIDGED)) for run in runs):
     sys.exit("Build Tools\\VulkanDrawBridgeTest x64 and Tools\\VulkanDrawTest Win32, Development-Release")
 undone.update(run for run in runs if run.startswith("nvidia-") and run not in DXVK_FG_RUNS)
-check_builds(runs)
+check_builds([*runs, "publishing"] if has_cost else runs)
 # With symbols, for a crash's stack in a driver
 files = [(source, (*APP, "dbghelp.lib", "pdh.lib", "/Z7", "/DEBUG") if source.endswith(("TrackingTest.cpp", "FrameGenerationTest.cpp")) else APP) for source in in_source(*(app + ".cpp" for app in (*dict.fromkeys(APPS.values()), "ClampTest", "LostDeviceTest", "MotionVectorShaderTest")))] + [(source, LAYER) for source in in_source("PresentLayer.cpp", *([] if X86 else ["ReShadeLayer.cpp"]))]
 if any("recipes" in run for run in runs):
@@ -315,21 +338,22 @@ shutil.copy2(*in_source("PresentLayer.json"), OUT)
 build(SHADERS, files)
 os.makedirs(os.path.join(OUT, "helper"), exist_ok=True)
 Builds.build_programs([Builds.Program("Fake-Upscaler.exe", tuple(in_source("FakeFrameGenerator.cpp")), ("/O2", "/I", Builds.CORE, "/I", Builds.SHARED, "/I", Builds.SHADERS), ())], {"x64": os.path.join(OUT, "helper")}, {"x64": ("x64", ())})
-print("the clamp of SPIR-V outputs:")
-if ClampCheck.main(os.path.join(OUT, "ClampTest.exe"), os.path.join(OUT, "clamps")):
-    sys.exit("1 failed")
-print("the report of a lost device:")
-if code := subprocess.run([os.path.join(OUT, "LostDeviceTest.exe")]).returncode:
-    sys.exit(f"{code} failed")
-print("the shared shader includes as SPIR-V:")
-if IncludesCheck.main(os.path.join(OUT, "includes")):
-    sys.exit("1 failed")
-print("the motion vectors of SPIR-V vertex shaders:")
-if MotionVectorShaderCheck.main(os.path.join(OUT, "MotionVectorShaderTest.exe"), os.path.join(OUT, "motionvectors")):
-    sys.exit("1 failed")
+# Without a device, at once
+CHECKS = {"the clamp of SPIR-V outputs": [sys.executable, *in_source("ClampCheck.py"), os.path.join(OUT, "ClampTest.exe"), os.path.join(OUT, "clamps")],
+          "the report of a lost device": [os.path.join(OUT, "LostDeviceTest.exe")],
+          "the shared shader includes as SPIR-V": [sys.executable, *in_source("IncludesCheck.py"), os.path.join(OUT, "includes")],
+          "the motion vectors of SPIR-V vertex shaders": [sys.executable, *in_source("MotionVectorShaderCheck.py"), os.path.join(OUT, "MotionVectorShaderTest.exe"), os.path.join(OUT, "motionvectors")]}
+with ThreadPoolExecutor(len(CHECKS)) as pool:
+    checked = list(pool.map(lambda command: subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"), CHECKS.values()))
+for what, result in zip(CHECKS, checked):
+    print(f"{what}:\n{result.stdout}", end="")
+if failed := sum(result.returncode != 0 for result in checked):
+    sys.exit(f"{failed} failed")
 others = sum(name.startswith("nvidia-") and not name.endswith((*BRIDGED, "fgmeasure")) for name in runs if name not in PARTS and name not in DXVK_FG_RUNS) + sum(kind.endswith("idle") for name in runs if name in PARTS for kind, _ in get_parts(name))
+# An app that loses the focus sets it, and those that wait for their turn end (FrameGenerationTest.cpp). It's there while this script is.
+ctypes.WinDLL("kernel32").CreateEventW(None, True, False, "LumaTestFocusLost")
 if others:
     kept = threading.Event()
     threading.Thread(target=keep_turn, daemon=True).start()  # It ends with this process, however that ends, and the turn with it
     kept.wait()
-do_runs(runs, do_run, alone=[run for run in DXVK_FG_RUNS if run.startswith("nvidia-")], dxvk=DXVK_RUNS if DXVK else [], skipped=[] if sys.argv[1:] else [*([] if has_bridge else ["the bridge runs, VulkanDrawBridgeTest and the Win32 VulkanDrawTest aren't built"]), *(f"the {what} runs, {what.upper()} isn't set" for what, found in (("DXVK", DXVK), ("ReShade", RESHADE), ("LumaDxpDir", DXP)) if not found)])
+do_runs(runs, do_run, alone=[run for run in DXVK_FG_RUNS if run.startswith("nvidia-")], dxvk=DXVK_RUNS if DXVK else [], skipped=[] if named else [*(["the runs that take the focus"] if NO_FOCUS else []), *([] if has_bridge else ["the bridge runs, VulkanDrawBridgeTest and the Win32 VulkanDrawTest aren't built"]), *(f"the {what} runs, {what.upper()} isn't set" for what, found in (("DXVK", DXVK), ("ReShade", RESHADE), ("LumaDxpDir", DXP)) if not found)])

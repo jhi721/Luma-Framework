@@ -2,19 +2,24 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "Luma.hpp"
 #include "Splits.hpp"
+#include "Resources/Vulkan/VulkanSetCopies.hpp"
 #include "Settings/Settings.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "Tracking/Vulkan/VulkanCommands.hpp"
@@ -450,6 +455,13 @@ void CheckDynamicState()
    test.Bind(1);
    set(VK_DYNAMIC_STATE_LINE_WIDTH, "width");
    Expect("dynamic state from before a pipeline without it, and from after it", test.Restore(), std::string("pipeline 1; scissor; width; "));
+   set(VK_DYNAMIC_STATE_VIEWPORT, "viewport");
+   set(VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, "viewports");
+   set(VK_DYNAMIC_STATE_SCISSOR, "scissor");
+   set(VK_DYNAMIC_STATE_VIEWPORT, "viewport again");
+   set(VK_DYNAMIC_STATE_LINE_WIDTH, "width again");
+   Expect("one that others may overlap is last again", test.Restore().ends_with("viewports; viewport again; "), true);
+   Expect("one that none does is there once", test.Restore().contains("width again; ") && !test.Restore().contains("width; "), true);
 }
 
 void CheckVertexBuffers()
@@ -675,7 +687,7 @@ void CheckPushes()
       const VkDescriptorBufferInfo info = {.buffer = buffer, .range = 16};
       const VkWriteDescriptorSet write = {.dstBinding = binding, .descriptorCount = 1, .descriptorType = type, .pBufferInfo = &info};
       Vk::OnPushDescriptors(test.dispatch, test.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, Fake<VkPipelineLayout>(layout), 0, {&write, 1}, {});
-      return test.State().sets[VK_PIPELINE_BIND_POINT_GRAPHICS][0].set->bindings.size();
+      return test.State().sets[VK_PIPELINE_BIND_POINT_GRAPHICS][0].set->GetBindings(objects).size();
    };
    push(1, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
    Expect("descriptors pushed with an identical layout", push(2, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER), 2u);
@@ -708,6 +720,357 @@ void CheckPushes()
    Expect("the size of the push data", constants.State().push_constants.size(), 8u);
    Vk::OnPushConstants(constants.dispatch, constants.commands, Fake<VkPipelineLayout>(1), VK_SHADER_STAGE_ALL, 0, VALUES);
    Expect("push constants after push data", constants.Restore(), std::string("constants; "));
+}
+
+// What a set still has after the game destroyed it, before Luma looked it up
+void CheckGone(Device& test)
+{
+   Vk::Objects& objects = *test.dispatch.objects;
+   constexpr VkDescriptorType TYPE = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+   const auto layout = std::make_shared<Vk::SetLayout>();
+   layout->bindings = {{0, {.type = TYPE, .count = 3}}, {1, {.type = TYPE, .count = 1}}};
+   layout->bindings[1].immutable_samplers = {Vk::MakeSampler({.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO})};
+   layout->bindings[1].immutable_mirrors = {nullptr};
+   const auto pipeline_layout = Fake<VkPipelineLayout>(2);
+   objects.pipeline_layouts.AddAlike(pipeline_layout, std::make_shared<Vk::PipelineLayout>(Vk::PipelineLayout{.sets = {layout}}));
+   for (uint64_t id = 1; id <= 2; id++)
+   {
+      Vk::AddSampler(objects, Fake<VkSampler>(id), {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO});
+      objects.image_views.Add(Fake<VkImageView>(id), std::make_shared<Vk::ImageView>(Vk::ImageView{.handle = Fake<VkImageView>(id)}));
+   }
+   const VkDescriptorImageInfo images[] = {{Fake<VkSampler>(1), Fake<VkImageView>(1)}, {Fake<VkSampler>(1), Fake<VkImageView>(2)}, {Fake<VkSampler>(2), Fake<VkImageView>(1)}};
+   const VkDescriptorImageInfo ignored = {Fake<VkSampler>(77), Fake<VkImageView>(1)};
+   const VkWriteDescriptorSet writes[] = {{.dstBinding = 0, .descriptorCount = 3, .descriptorType = TYPE, .pImageInfo = images},
+      {.dstBinding = 1, .descriptorCount = 1, .descriptorType = TYPE, .pImageInfo = &ignored}};
+   Vk::OnPushDescriptors(test.dispatch, test.commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, writes, {});
+   objects.image_views.Remove(Fake<VkImageView>(2));
+   objects.samplers.Remove(Fake<VkSampler>(2));
+   std::string gone;
+   for (const auto& [slot, descriptors] : test.State().sets[VK_PIPELINE_BIND_POINT_COMPUTE][0].set->GetBindings(objects))
+   {
+      for (const Vk::Descriptor& descriptor : descriptors)
+         gone += descriptor.is_gone ? '1' : '0';
+   }
+   Expect("the descriptors whose view or sampler is gone", gone, std::string("0110"));
+   test.AddPipeline(9);
+   Vk::OnBindPipeline(test.dispatch, test.commands, VK_PIPELINE_BIND_POINT_COMPUTE, Fake<VkPipeline>(9), nullptr, {});
+   Expect("they aren't pushed again", test.Restore(VK_PIPELINE_BIND_POINT_COMPUTE).contains("push 0: 1; push 1: 1; "), true);
+}
+
+// A handle that a driver gives to two alike
+void CheckAlike(Vk::Objects& objects)
+{
+   const auto layout = Fake<VkPipelineLayout>(3);
+   Vk::AddPipelineLayout(objects, layout, {});
+   const std::weak_ptr<Vk::PipelineLayout> first = objects.pipeline_layouts.Find(layout);
+   Vk::AddPipelineLayout(objects, layout, {});
+   Expect("the first one stays, a thread may be using it", objects.pipeline_layouts.Get(layout) == first.lock().get() && !first.expired(), true);
+   objects.pipeline_layouts.Remove(layout);
+   Expect("until both are gone", !first.expired() && objects.pipeline_layouts.Get(layout) != nullptr, true);
+   objects.pipeline_layouts.Remove(layout);
+   Expect("and no longer", first.expired() && objects.pipeline_layouts.Get(layout) == nullptr, true);
+}
+
+// The set must know which samplers of Luma's the device got, though they are looked up later
+void CheckSamplers(Device& test)
+{
+   Vk::Objects& objects = *test.dispatch.objects;
+   constexpr VkDescriptorType TYPE = VK_DESCRIPTOR_TYPE_SAMPLER;
+   constexpr VkSamplerCreateInfo INFO = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+   const auto game = Fake<VkSampler>(5);
+   Vk::AddSampler(objects, game, INFO);
+   const std::shared_ptr<Vk::Sampler> sampler = objects.samplers.Find(game);
+   const std::shared_ptr<const Vk::Sampler> near_one = Vk::MakeSampler(INFO), far_one = Vk::MakeSampler(INFO);
+   sampler->mirrors = {{-1.f, near_one}, {-2.f, far_one}};
+   Vk::AddSampler(objects, game, INFO);
+   Expect("a sampler's upgrades after one alike", objects.samplers.Find(game) == sampler, true);
+
+   const Vk::SamplerSelection first = {&test.dispatch, true, -1.f}, second = {&test.dispatch, true, -2.f};
+   const auto layout = std::make_shared<Vk::SetLayout>();
+   layout->bindings = {{0, {.type = TYPE, .count = 1}}, {1, {.type = TYPE, .count = 1}}};
+   const std::shared_ptr<Vk::DescriptorSet> set = Vk::MakeSet(layout);
+   const auto write = [&](uint32_t binding, const Vk::SamplerSelection& selection) {
+      const VkDescriptorImageInfo info = {.sampler = game};
+      set->Write(objects, VkWriteDescriptorSet{.dstBinding = binding, .descriptorCount = 1, .descriptorType = TYPE, .pImageInfo = &info}, selection);
+   };
+   Expect("a set without samplers has those of any selection", set->HasSamplersOf(first) && set->HasSamplersOf(second), true);
+   write(0, first);
+   Expect("one with samplers has those of its own", set->HasSamplersOf(first) && !set->HasSamplersOf(second) && !set->HasSamplersOf({}), true);
+   write(1, second);
+   Expect("one with two selections isn't known", set->HasSamplersOf(first) || set->HasSamplersOf(second), false);
+   const Vk::DescriptorSet::Bindings& bindings = set->GetBindings(objects);
+   Expect("each sampler is the one of its write", bindings.at(0)[0].mirror == near_one && bindings.at(1)[0].mirror == far_one, true);
+   set->Clear();
+   write(0, second);
+   Expect("a cleared one is known again", set->HasSamplersOf(second), true);
+   const Vk::SamplerSelection inexact = {&test.dispatch, true, -2.f, false};
+   write(1, inexact);
+   Expect("one that got a sampler of another offset isn't", set->HasSamplersOf(second), false);
+   set->Clear();
+   write(0, second);
+   set->SetDescriptor(objects, 1, 0, {.sampler = sampler, .mirror = near_one});
+   Expect("one with a copied descriptor isn't", set->HasSamplersOf(second), false);
+
+   // Something can read a cleared set, before the game allocates it with another layout
+   const auto immutable = std::make_shared<Vk::SetLayout>();
+   immutable->bindings = {{0, {.type = TYPE, .count = 1, .immutable_samplers = {sampler}, .immutable_mirrors = {nullptr}}}};
+   set->Clear();
+   set->GetBindings(objects);
+   set->SetLayout(immutable);
+   const auto& found = set->GetBindings(objects);
+   Expect("a set has its new layout's samplers", found.contains(0) && !found.at(0).empty() && found.at(0)[0].sampler == sampler, true);
+}
+
+// A copy of a set with another view in each descriptor, as after an image was made again
+void CheckCopiedGone()
+{
+   Device test;
+   Vk::Objects& objects = *test.dispatch.objects;
+   Hooks::Vulkan::DeviceFunctions& functions = test.dispatch.functions;
+   functions.CreateDescriptorPool = [](VkDevice, const VkDescriptorPoolCreateInfo*, const VkAllocationCallbacks*, VkDescriptorPool* pool) {
+      *pool = Fake<VkDescriptorPool>(1);
+      return VK_SUCCESS;
+   };
+   functions.DestroyDescriptorPool = [](VkDevice, VkDescriptorPool, const VkAllocationCallbacks*) {};
+   functions.AllocateDescriptorSets = [](VkDevice, const VkDescriptorSetAllocateInfo*, VkDescriptorSet* sets) {
+      *sets = Fake<VkDescriptorSet>(2);
+      return VK_SUCCESS;
+   };
+   functions.UpdateDescriptorSets = [](VkDevice, uint32_t count, const VkWriteDescriptorSet* writes, uint32_t copy_count, const VkCopyDescriptorSet*) {
+      for (const VkWriteDescriptorSet& write : std::span(writes, count))
+         Tell("write {}: sampler {}, view {}", write.dstArrayElement, Vk::ToId(write.pImageInfo->sampler), Vk::ToId(write.pImageInfo->imageView));
+      Tell("{} copies", copy_count);
+   };
+   constexpr VkDescriptorType TYPE = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+   const auto layout = std::make_shared<Vk::SetLayout>();
+   layout->bindings = {{0, {.type = TYPE, .count = 2}}};
+   layout->pool_sizes = {{TYPE, 2}};
+   layout->copy = Fake<VkDescriptorSetLayout>(1);
+   const auto view = Fake<VkImageView>(1);
+   objects.image_views.Add(view, std::make_shared<Vk::ImageView>(Vk::ImageView{.handle = view}));
+   for (uint64_t id = 1; id <= 2; id++)
+      Vk::AddSampler(objects, Fake<VkSampler>(id), {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO});
+   const std::shared_ptr<Vk::DescriptorSet> set = Vk::MakeSet(layout);
+   const VkDescriptorImageInfo images[] = {{Fake<VkSampler>(1), view}, {Fake<VkSampler>(2), view}};
+   set->Write(objects, VkWriteDescriptorSet{.descriptorCount = 2, .descriptorType = TYPE, .pImageInfo = images}, {});
+   objects.samplers.Remove(Fake<VkSampler>(1));
+
+   const auto edit = [](uint32_t, uint32_t, VkDescriptorType, const Vk::Descriptor& descriptor) -> Resources::Vulkan::SetWrite {
+      return {.image = VkDescriptorImageInfo{descriptor.sampler ? descriptor.sampler->handle : VkSampler(VK_NULL_HANDLE), Fake<VkImageView>(9), descriptor.layout}};
+   };
+   told.clear();
+   const auto copy = Resources::Vulkan::CopySet(std::make_shared<Resources::Vulkan::Owner>(test.dispatch), test.dispatch, Fake<VkDescriptorSet>(1), *set, edit);
+   Expect("a copy leaves out the descriptor whose sampler is gone", std::exchange(told, {}), std::string("write 1: sampler 2, view 9; 0 copies; "));
+}
+
+// A set gets its new layout in place, while another thread may be reading the last one (Objects::sets.GetAll)
+void CheckLayoutLock()
+{
+   Device test;
+   Vk::Objects& objects = *test.dispatch.objects;
+   const VkDescriptorSetLayout layouts[] = {Fake<VkDescriptorSetLayout>(1), Fake<VkDescriptorSetLayout>(2)};
+   for (const VkDescriptorSetLayout layout : layouts)
+      objects.set_layouts.AddAlike(layout, std::make_shared<Vk::SetLayout>());
+   const auto pool = Fake<VkDescriptorPool>(1);
+   const auto handle = Fake<VkDescriptorSet>(1);
+   const auto add = [&](const VkDescriptorSetLayout& layout) { Vk::AddSets(objects, {.descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &layout}, &handle); };
+   add(layouts[0]);
+   // Without a reference, which would keep the set from being used again
+   Vk::DescriptorSet* const set = objects.sets.Find(handle).get();
+   const Vk::SetLayout* const first = set->layout.get();
+   Vk::ResetDescriptorPool(objects, pool);
+   std::unique_lock reading(set->mutex);
+   std::jthread allocating([&] { add(layouts[1]); });
+   constexpr std::chrono::milliseconds LONG_ENOUGH(50); // For the thread to get to the lock
+   std::this_thread::sleep_for(LONG_ENOUGH);
+   Expect("a set's layout stays while it's read", set->layout.get() == first, true);
+   reading.unlock();
+   allocating.join();
+   Expect("then the same set has the new one", objects.sets.Find(handle).get() == set && set->layout.get() == objects.set_layouts.Get(layouts[1]), true);
+}
+
+// The device ignores the sampler of a write in place of an immutable one, so another thread may be destroying it
+void CheckDestroyedSampler()
+{
+   Device test;
+   Vk::Objects& objects = *test.dispatch.objects;
+   constexpr VkSamplerCreateInfo INFO = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+   constexpr float OFFSET = -1.f;
+   const auto game = Fake<VkSampler>(1);
+   const Vk::SamplerSelection selection = {&test.dispatch, true, OFFSET};
+   const auto add = [&](uint64_t mirror_id) {
+      const std::shared_ptr<Vk::Sampler> mirror = Vk::MakeSampler(INFO), sampler = Vk::MakeSampler(INFO);
+      mirror->handle = Fake<VkSampler>(mirror_id);
+      sampler->handle = game;
+      sampler->mirrors = {{OFFSET, mirror}};
+      objects.samplers.AddAlike(game, sampler);
+   };
+   const auto choose = [&] { return Vk::ToId(selection.Choose(game)); };
+   add(2);
+   choose();
+   Expect("the upgrade of a sampler looked up before", choose(), uint64_t(2));
+   objects.samplers.Remove(game);
+   Expect("a destroyed one has none", choose(), uint64_t(1));
+   add(3);
+   Expect("one with its handle has its own", choose(), uint64_t(3));
+   objects.samplers.Remove(game);
+
+   std::jthread destroying([&](const std::stop_token& stop) {
+      while (!stop.stop_requested())
+      {
+         add(2);
+         objects.samplers.Remove(game);
+      }
+   });
+   constexpr uint32_t LOOKUPS = 200'000; // Tens of ms
+   uint32_t wrong = 0;
+   for (uint32_t i = 0; i < LOOKUPS; i++)
+   {
+      const uint64_t chosen = choose();
+      wrong += chosen != 1 && chosen != 2;
+   }
+   destroying.request_stop();
+   destroying.join();
+   Expect("wrong samplers while another thread destroys them", wrong, 0u);
+}
+
+// What is known of the game's sets, which are read long after they were written, and whose memory is used again
+void CheckSets()
+{
+   Device test;
+   Vk::Objects& objects = *test.dispatch.objects;
+   constexpr VkDescriptorType TYPE = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+   const auto add_layout = [&](uint64_t id, uint32_t count) {
+      const auto layout = std::make_shared<Vk::SetLayout>();
+      layout->bindings = {{0, {.type = TYPE, .count = count}}, {1, {.type = TYPE, .count = count}}};
+      objects.set_layouts.Add(Fake<VkDescriptorSetLayout>(id), layout);
+      return layout;
+   };
+   const std::shared_ptr<const Vk::SetLayout> two = add_layout(1, 2);
+   const std::shared_ptr<const Vk::SetLayout> hundred = add_layout(2, 100);
+   for (uint64_t id = 1; id <= 3; id++)
+      Vk::AddBuffer(objects, Fake<VkBuffer>(id), {.size = 64});
+   const auto add = [&](uint64_t pool, std::initializer_list<uint64_t> ids, uint64_t layout = 1) {
+      std::vector<VkDescriptorSet> sets;
+      for (const uint64_t id : ids)
+         sets.push_back(Fake<VkDescriptorSet>(id));
+      const std::vector layouts(sets.size(), Fake<VkDescriptorSetLayout>(layout));
+      Vk::AddSets(objects, {.descriptorPool = Fake<VkDescriptorPool>(pool), .descriptorSetCount = uint32_t(sets.size()), .pSetLayouts = layouts.data()}, sets.data());
+   };
+   const auto find = [&](uint64_t id) { return objects.sets.Find(Fake<VkDescriptorSet>(id)); };
+   const auto write = [&](uint64_t id, uint32_t binding, uint32_t element, uint64_t buffer) {
+      const VkDescriptorBufferInfo info = {.buffer = Fake<VkBuffer>(buffer), .range = VK_WHOLE_SIZE};
+      const VkWriteDescriptorSet written = {.dstSet = Fake<VkDescriptorSet>(id), .dstBinding = binding, .dstArrayElement = element, .descriptorCount = 1, .descriptorType = TYPE, .pBufferInfo = &info};
+      Vk::UpdateSets(objects, {&written, 1}, {}, {});
+   };
+   const auto describe = [&](const std::shared_ptr<Vk::DescriptorSet>& set) {
+      std::string text;
+      if (!set)
+         return std::string("none");
+      for (const auto& [slot, descriptors] : set->GetBindings(objects))
+      {
+         for (size_t i = 0; i < descriptors.size(); i++)
+         {
+            if (descriptors[i].buffer)
+               text += std::format("{}.{}: {} of {}; ", slot, i, Vk::ToId(descriptors[i].buffer->handle), descriptors[i].range);
+         }
+      }
+      return text;
+   };
+
+   add(1, {1, 2, 3});
+   write(1, 0, 0, 1);
+   write(1, 1, 1, 2);
+   Expect("a set's descriptors", describe(find(1)), std::string("0.0: 1 of 64; 1.1: 2 of 64; "));
+   write(1, 0, 0, 2);
+   write(1, 0, 0, 3);
+   Expect("one written twice after a read", describe(find(1)), std::string("0.0: 3 of 64; 1.1: 2 of 64; "));
+   write(2, 1, 0, 1);
+   write(2, 0, 2, 2);
+   Expect("one written by its place from an earlier binding", describe(find(2)), std::string("1.0: 2 of 64; "));
+   write(2, 0, 2, 3);
+   write(2, 1, 0, 1);
+   write(2, 0, 2, 2);
+   Expect("and by both in turns", describe(find(2)), std::string("1.0: 2 of 64; "));
+
+   write(3, 0, 0, 1);
+   write(3, 0, 1, 2);
+   Vk::RemoveBuffer(objects, Fake<VkBuffer>(1));
+   Vk::AddBuffer(objects, Fake<VkBuffer>(1), {.size = 128});
+   Expect("a buffer with the handle of one destroyed since the write", describe(find(3)), std::string("0.1: 2 of 64; "));
+   write(3, 0, 0, 1);
+   Expect("and once it's written", describe(find(3)), std::string("0.0: 1 of 128; 0.1: 2 of 64; "));
+   write(3, 0, 0, 2);
+   Vk::AddBuffer(objects, Fake<VkBuffer>(2), {.size = 64});
+   Vk::RemoveBuffer(objects, Fake<VkBuffer>(2));
+   Expect("a handle that two alike had, after one is gone", describe(find(3)), std::string("0.0: 2 of 64; 0.1: 2 of 64; "));
+
+   const VkCopyDescriptorSet copy = {.srcSet = Fake<VkDescriptorSet>(3), .srcBinding = 0, .srcArrayElement = 1, .dstSet = Fake<VkDescriptorSet>(1), .dstBinding = 0, .dstArrayElement = 1, .descriptorCount = 1};
+   Vk::UpdateSets(objects, {}, {&copy, 1}, {});
+   Expect("a copied descriptor", describe(find(1)), std::string("0.0: 3 of 64; 0.1: 2 of 64; 1.1: 2 of 64; "));
+
+   const VkDescriptorSet removed = Fake<VkDescriptorSet>(1);
+   Vk::RemoveSets(objects, Fake<VkDescriptorPool>(1), {&removed, 1});
+   Expect("a set the game freed", describe(find(1)), std::string("none"));
+   Expect("the others of its pool", describe(find(2)) + describe(find(3)), std::string("1.0: 2 of 64; 0.0: 2 of 64; 0.1: 2 of 64; "));
+   add(1, {4});
+   Expect("one in its place", describe(find(4)), std::string());
+   const VkDescriptorSet both[] = {Fake<VkDescriptorSet>(4), Fake<VkDescriptorSet>(3)};
+   Vk::RemoveSets(objects, Fake<VkDescriptorPool>(1), both);
+   Expect("the last ones freed", describe(find(4)) + describe(find(3)) + describe(find(2)), std::string("nonenone1.0: 2 of 64; "));
+
+   const std::shared_ptr<Vk::DescriptorSet> kept = find(2);
+   add(1, {5});
+   write(5, 0, 0, 2);
+   Vk::ResetDescriptorPool(objects, Fake<VkDescriptorPool>(1));
+   Expect("a set of a reset pool that something still has", describe(kept), std::string("1.0: 2 of 64; "));
+   add(1, {2, 5});
+   Expect("those with the handles after the reset", describe(find(2)) + describe(find(5)), std::string());
+   Expect("the one that something has isn't used again", find(2) != kept, true);
+   write(5, 0, 0, 2);
+   const Vk::DescriptorSet* const last = find(5).get();
+   Vk::ResetDescriptorPool(objects, Fake<VkDescriptorPool>(1));
+   add(1, {2, 5});
+   Expect("one that nothing has is", find(5).get() == last, true);
+   Expect("empty", describe(find(5)), std::string());
+
+   Vk::ResetDescriptorPool(objects, Fake<VkDescriptorPool>(1));
+   add(1, {2, 5}, 2);
+   Expect("one with another layout", find(5)->layout == hundred, true);
+   for (uint32_t i = 0; i < 200; i++)
+      write(5, 0, i, 3);
+   size_t count = 0;
+   for (const auto& [slot, descriptors] : find(5)->GetBindings(objects))
+      count += std::ranges::count_if(descriptors, [](const Vk::Descriptor& descriptor) { return descriptor.buffer != nullptr; });
+   Expect("many writes without a read", count, size_t(200));
+   Vk::ResetDescriptorPool(objects, Fake<VkDescriptorPool>(1));
+   Vk::AddOwnSet(objects, Fake<VkDescriptorSet>(5), Vk::MakeSet(two));
+   objects.sets.Remove(Fake<VkDescriptorSet>(5));
+   Expect("a copy of Luma's with the handle of a reset one, once it's gone", describe(find(5)), std::string("none"));
+   add(1, {2, 5});
+   Expect("the game's with it again", describe(find(5)), std::string());
+   Vk::RemoveDescriptorPool(objects, Fake<VkDescriptorPool>(1));
+   Expect("the sets of a destroyed pool", describe(find(2)) + describe(find(5)), std::string("nonenone"));
+
+   // A push goes on with the last one's descriptors, but what a call was recorded with stays
+   const auto layout = Fake<VkPipelineLayout>(1);
+   objects.pipeline_layouts.Add(layout, std::make_shared<Vk::PipelineLayout>(Vk::PipelineLayout{.sets = {two}}));
+   const auto push = [&](uint32_t binding, uint64_t buffer) -> const std::shared_ptr<Vk::DescriptorSet>& {
+      const VkDescriptorBufferInfo info = {.buffer = Fake<VkBuffer>(buffer), .range = VK_WHOLE_SIZE};
+      const VkWriteDescriptorSet written = {.dstBinding = binding, .descriptorCount = 1, .descriptorType = TYPE, .pBufferInfo = &info};
+      Vk::OnPushDescriptors(test.dispatch, test.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, {&written, 1}, {});
+      return test.State().sets[VK_PIPELINE_BIND_POINT_GRAPHICS][0].set;
+   };
+   push(0, 1);
+   const std::shared_ptr<Vk::DescriptorSet> recorded = push(1, 2);
+   Expect("the second push", describe(push(0, 3)), std::string("0.0: 3 of 64; 1.0: 2 of 64; "));
+   Expect("the one a call was recorded with", describe(recorded), std::string("0.0: 1 of 128; 1.0: 2 of 64; "));
+   CheckGone(test);
+   CheckAlike(objects);
+   CheckSamplers(test);
+   CheckCopiedGone();
+   CheckLayoutLock();
+   CheckDestroyedSampler();
 }
 
 void CheckLayouts()
@@ -987,6 +1350,7 @@ extern "C" __declspec(dllexport) const char* LumaTrackingCheck()
    CheckExecutedAgain();
    CheckSuspended();
    CheckPushes();
+   CheckSets();
    CheckLayouts();
    CheckRenderPasses();
    CheckPipelines();

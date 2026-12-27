@@ -1,13 +1,19 @@
 """Starts an app with the draw test's module and checks its own report and what the dev MCP says of Luma's passes, textures and samplers.
 
-Usage: Check.py <luma_mcp.py> <the run's folder> nvidia|amd classic|modern|upgraded|upgradedmodern|publishing|effects|uploads|variants|replaced|replacedpublishing|readback|readbackpublishing|tracking|trackingdred|drawcost|lostdevice|ways|motion|passes|passescopied|passesplain|latency|latencygame|latencyids|display|displaypublishing|surface|recipes|recipesobjects|recipespublishing|reshade|reshadelayer|reshadereal|dlssg|fsrfg|dlssgidle|fsrfgidle|dxvkdlssg|dxvkfsrfg|dxvkoffvsync30|dxvkvsync30|dxvkvsync30fsr|dxvkvsync30taa|dxvkvsync5|xessfg|xessfgidle|fgmeasure|dxvkxessfg|bridgedlssg|bridgefsrfg|split|sets|buffer|heap|d3d9|d3d9amd|d3d9old|d3d9publishing
+Usage: Check.py <luma_mcp.py> <the run's folder> nvidia|amd classic|modern|upgraded|upgradedmodern|publishing|effects|uploads|variants|replaced|replacedpublishing|readback|readbackpublishing|tracking|trackingdred|drawcost|cost|lostdevice|ways|motion|passes|passescopied|passesplain|latency|latencygame|latencyids|display|displaypublishing|surface|recipes|recipesobjects|recipespublishing|reshade|reshadelayer|reshadereal|dlssg|fsrfg|dlssgidle|fsrfgidle|dxvkdlssg|dxvkfsrfg|dxvkoffvsync30|dxvkvsync30|dxvkvsync30fsr|dxvkvsync30taa|dxvkvsync5|xessfg|xessfgidle|fgmeasure|dxvkxessfg|bridgedlssg|bridgefsrfg|split|sets|buffer|heap|d3d9|d3d9amd|d3d9old|d3d9publishing
+cost: the folders of its other builds follow, as <build>=<folder> (Run.py's do_cost).
 "split" before classic, modern, publishing, tracking, variants, recipes or a DXVK mode: with a split before each draw and dispatch.
 """
 import contextlib
+import ctypes
 import hashlib
+import io
+import json
 import os
+import random
 import re
 import shutil
+import statistics
 import struct
 import subprocess
 import sys
@@ -1414,6 +1420,102 @@ def check_draw_cost():
         print(f"  with the option {name}: {found[1] if found else '?'} ns")
 
 
+def get_load():
+    """The part of the CPU's time that the PC uses, for a second"""
+    def read_times():
+        times = [ctypes.c_uint64() for _ in range(3)]
+        ctypes.windll.kernel32.GetSystemTimes(*map(ctypes.byref, times))
+        return [value.value for value in times]
+    before = read_times()
+    time.sleep(1)
+    idle, kernel, user = (end - start for start, end in zip(before, read_times()))
+    return 1 - idle / (kernel + user)  # The kernel's has the idle one
+
+
+def read_cost(output):
+    """{(motion vectors, threads, phase): [ns, allocations, bytes, locks, waits, ns waited]}, and the other values by name"""
+    results, values = {}, {}
+    for line in output.splitlines():
+        kind, *words = line.split() or [""]
+        if kind == "result":
+            results[words[0], words[1], words[2]] = [float(word) for word in words[3:]]
+        elif kind == "value":
+            values[words[0]] = float(words[1])
+    return results, values
+
+
+def print_cost(build, runs, plain):
+    """Medians of the rounds. A difference counts when it's in every round outside of what two runs of the same build differ by."""
+    has_base = "current" in runs
+    other = runs["current" if has_base else "again"]
+    print(f"  {build}, per operation" + (", before -> after" if has_base else ""))
+    print(f"  {'mv':>2} {'thr':>3} {'phase':<11}{'driver ns':>10}{'ns':>10}" + (f"{'after':>10}{'change':>9}" if has_base else "") + f"{'noise':>17}{'allocs':>9}{'bytes':>9}{'locks':>8}{'waits':>8}{'ns waited':>10}")
+    for key in runs["base"][0][0]:
+        base, again = ([results[key][0] for results, _ in runs[name]] for name in ("base", "again"))
+        noise = [second / first - 1 for first, second in zip(base, again)]
+        driver = [results["0", *key[1:]][0] for results, _ in plain]
+        line = f"  {key[0]:>2} {key[1]:>3} {key[2]:<11}{statistics.median(driver):10.1f}{statistics.median(base):10.1f}"
+        if has_base:
+            changes = [results[key][0] / first - 1 for (results, _), first in zip(other, base)]
+            is_clear = min(changes) > max(noise) or max(changes) < min(noise)
+            line += f"{statistics.median(results[key][0] for results, _ in other):10.1f}{statistics.median(changes):+8.1%}{'*' if is_clear else ' '}"
+        line += f"{min(noise):+8.1%}..{max(noise):+7.1%}"
+        counts = [statistics.median(results[key][i] for results, _ in other) for i in range(1, 6)]
+        print(line + "{:9.2f}{:9.0f}{:8.2f}{:8.3f}{:10.1f}".format(*counts))
+    for name in runs["base"][0][1]:
+        before, after = (statistics.median(values[name] for _, values in runs[which]) for which in ("base", "current" if has_base else "again"))
+        driver = [values[name] for _, values in plain if name in values]
+        print(f"  {name}: {before:.1f}" + (f" -> {after:.1f}" if has_base else "") + (f", without Luma {statistics.median(driver):.1f}" if driver else ""))
+
+
+def check_cost():
+    """CostTest.exe in each build, in turns of a random order and each time in a new process: what changes with the time, or with where a process has its memory, is in all of them"""
+    folders = {"development": FOLDER} | dict(argument.split("=", 1) for argument in sys.argv[5:])
+    alone = os.path.join(FOLDER, "alone")
+    os.makedirs(alone, exist_ok=True)
+    for file in ("CostTest.exe", "MotionUniformVS.spv", "MotionPS.spv"):
+        shutil.copy2(os.path.join(FOLDER, file), alone)
+    for folder in folders.values():
+        set_output(folder, "SDR")
+    # The overlays' layers would be measured too
+    environment = {name: value for name, value in os.environ.items() if name != "VK_INSTANCE_LAYERS"} | {"VK_LOADER_LAYERS_DISABLE": "~implicit~"}
+
+    def run(folder, *options, env=environment):
+        report = io.StringIO()  # Of dozens of starts: only a failed one's is of use
+        with contextlib.redirect_stdout(report):
+            output = run_app([os.path.join(folder, "CostTest.exe"), GPU, "none" if folder == alone else os.path.join(folder, "vulkan-1.dll"), *options], timeout=180, cwd=folder, env=env)
+        if Harness.failures:
+            print(report.getvalue())
+            finish()
+        return read_cost(output)
+
+    for folder in (alone, FOLDER):  # The app's calls, then with Luma's
+        run(folder, "validate", env=VALIDATED | {"VK_LOADER_LAYERS_DISABLE": "~implicit~"})
+    # A build's first start compiles its shaders, and "again" is the base's second one in each round
+    builds = os.environ.get("LUMA_COST_BUILDS", "publishing development").split()
+    turns = [("none", "none", alone)]
+    for build in builds:
+        base = folders.get("base" + build, folders[build])
+        turns += [(build, "base", base), (build, "again", base)]
+        if base != folders[build]:
+            turns.append((build, "current", folders[build]))
+    for folder in dict.fromkeys(folder for *_, folder in turns):
+        run(folder)
+    load = get_load()
+    is_quiet = load < 0.1
+    print(f"  the PC uses {load:.0%} of its CPU" + ("" if is_quiet else ": THE TIMES AREN'T RELIABLE, only the allocations, bytes and locks are"))
+    done = {}
+    for turn in range(int(os.environ.get("LUMA_COST_ROUNDS", 5))):
+        for build, name, folder in random.sample(turns, len(turns)):
+            done.setdefault(build, {}).setdefault(name, []).append(run(folder))
+    for build in builds:
+        print_cost(build, done[build], done["none"]["none"])
+    path = os.path.join(os.path.dirname(FOLDER), f"{GPU}-cost.json")
+    with open(path, "w") as file:
+        json.dump({"load": load, "runs": {build: {name: [{"results": {" ".join(key): value for key, value in results.items()}, "values": values} for results, values in rounds] for name, rounds in names.items()} for build, names in done.items()}}, file, indent=1)
+    print(f"  all of the rounds: {path}")
+
+
 def check_lost_device():
     """A real one, by a dispatch without an end. Windows logs a driver error, which fails the run by itself: read the report"""
     set_output(FOLDER, "SDR", DRED)
@@ -2057,7 +2159,7 @@ def check_dxvk_vsync():
 
 
 CHECKS = {"d3d9": check_d3d9, "d3d9amd": check_d3d9, "d3d9old": check_d3d9, "d3d9publishing": check_d3d9_publishing} | dict.fromkeys(("classic", "modern", "upgraded", "upgradedmodern"), check_native) | {
-    "publishing": check_publishing, "effects": check_effects, "uploads": check_uploads, "variants": check_variants, "replaced": check_replaced, "replacedpublishing": check_replaced, "readback": check_readback, "readbackpublishing": check_readback, "tracking": check_tracking, "trackingdred": check_tracking_dred, "drawcost": check_draw_cost, "lostdevice": check_lost_device, "ways": check_ways, "motion": check_motion, "passes": check_passes, "passescopied": check_passes, "passesplain": check_passes_plain, "latency": check_latency, "latencygame": check_latency, "latencyids": check_latency, "display": check_display, "displaypublishing": check_display_publishing, "surface": check_surface, "reshade": check_reshade, "reshadelayer": check_reshade, "reshadereal": check_reshade,
+    "publishing": check_publishing, "effects": check_effects, "uploads": check_uploads, "variants": check_variants, "replaced": check_replaced, "replacedpublishing": check_replaced, "readback": check_readback, "readbackpublishing": check_readback, "tracking": check_tracking, "trackingdred": check_tracking_dred, "drawcost": check_draw_cost, "cost": check_cost, "lostdevice": check_lost_device, "ways": check_ways, "motion": check_motion, "passes": check_passes, "passescopied": check_passes, "passesplain": check_passes_plain, "latency": check_latency, "latencygame": check_latency, "latencyids": check_latency, "display": check_display, "displaypublishing": check_display_publishing, "surface": check_surface, "reshade": check_reshade, "reshadelayer": check_reshade, "reshadereal": check_reshade,
     "dlssg": check_dlssg, "dlssgidle": check_dlssg_idle, "fsrfg": check_fsrfg, "fsrfgidle": check_fsrfg_idle, "xessfg": check_xessfg, "xessfgidle": check_xessfg_idle, "fgmeasure": check_fg_measure, "dxvkxessfg": check_dxvk_frame_generation, "split": check_split, "recipes": check_recipes, "recipesobjects": check_recipes, "recipespublishing": check_recipes_publishing,
     "bridgedlssg": check_bridge, "bridgefsrfg": check_bridge,
     "dxvkoutput": check_dxvk_output, "dxvkreshade": check_dxvk_reshade, "dxvkdlssg": check_dxvk_frame_generation, "dxvkfsrfg": check_dxvk_frame_generation, "dxvkoffvsync30": check_dxvk_vsync, "dxvkvsync30": check_dxvk_vsync, "dxvkvsync30fsr": check_dxvk_vsync, "dxvkvsync30taa": check_dxvk_vsync, "dxvkvsync5": check_dxvk_vsync}

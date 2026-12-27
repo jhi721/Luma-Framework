@@ -15,13 +15,13 @@ import RunTools
 
 SOURCE = os.path.dirname(os.path.abspath(__file__))
 CHECK_SECONDS = 1
-QUIT_SECONDS = 40  # A check can be in a call that has to time out first
+QUIT_SECONDS = 60  # A check can be in a call that has to time out first, and writes a dump of an app that hangs
 
 
 def start(bridge, run, script, folder):
     with open(run + ".log", "w") as log:
         return subprocess.Popen([sys.executable, os.path.join(SOURCE, script), bridge, folder, *run.split("-")], stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
-                                env=dict(os.environ, LUMA_TEST_RUNNER="1"))
+                                env=dict(os.environ, LUMA_TEST_RUNNER="1", LUMA_TEST_HANG_DUMP=os.path.abspath("HangDump.exe")))
 
 
 def stop(processes):

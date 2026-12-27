@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "Compatibility/CompatibilityModule.hpp"
+#include "Compatibility/ReShade/Vulkan/VulkanReShade.hpp"
 #include "DeviceData/DeviceData.hpp"
 #include "Display/DisplayKeys.hpp"
 #include "Display/Swapchain.hpp"
@@ -30,6 +31,7 @@
 #include "Settings/SettingsRegistry.hpp"
 #include "Settings/SettingsStorage.hpp"
 #include "Shaders/Shaders.hpp"
+#include "System/Modules.hpp"
 #include "System/MonitorDisplay.hpp"
 
 using namespace Luma;
@@ -63,6 +65,7 @@ struct
    Settings::Storage::Migration migration = nullptr;
    Api api = Api::Vulkan; // The game's
    bool compatibility_mode = false;
+   bool adds_reshade = false; // Its layer
    std::set<std::string> resources;
    bool native_fg = false; // The game's own
    bool has_inputs = false; // The game tagged them this frame
@@ -478,7 +481,12 @@ void TestDxvk()
    Check(!FG::Vulkan::AdaptApplication(application, false, false), "DXVK: it is as a layer, without Luma's output");
    world.obstacles = {{FG::Type::DlssG, "no library"}, {FG::Type::FsrFg, "no library"}};
    Check(!FG::Vulkan::AdaptApplication(application, true, false), "DXVK: it is when none can");
-   Check(FG::Vulkan::AdaptApplication(application, true, true).has_value(), "DXVK: it isn't when Luma picks the output, whose HDR would be lost");
+   world.obstacles[FG::Type::XeSSFG] = "no library"; // Else the driver has to present when it can't start
+   Check(!FG::Vulkan::AdaptApplication(application, true, true), "DXVK: nor when Luma picks the output and presents through DXGI, which keeps its HDR");
+   Check(FG::Vulkan::AdaptApplication(application, false, true).has_value(), "DXVK: it isn't as a layer, where the driver presents and the HDR would be lost");
+   world.adds_reshade = true;
+   Check(FG::Vulkan::AdaptApplication(application, true, true).has_value(), "DXVK: nor with ReShade's layer, which gets nothing of DXGI's");
+   world.adds_reshade = false;
    world.obstacles.clear();
    world.has_providers = false;
 }
@@ -561,10 +569,14 @@ void TestWindows()
    {
       ends_frame |= FG::Vulkan::EndsFrame(*world.dispatch, {&OTHER, 1});
       game.Update(OTHER);
+      game.Present(OTHER);
    }
    Check(!ends_frame && FG::Vulkan::EndsFrame(*world.dispatch, {&MAIN, 1}), "windows: only the main one's present ends a frame");
    for (uint32_t i = 0; i < 100; i++)
+   {
       game.Update(OTHER);
+      game.Present(OTHER);
+   }
    Check(FG::Vulkan::EndsFrame(*world.dispatch, {&OTHER, 1}), "windows: unless the game has stopped presenting it");
    play(21);
    Check(!FG::Vulkan::EndsFrame(*world.dispatch, {&OTHER, 1}), "windows: until it does again");
@@ -997,6 +1009,32 @@ bool Compatibility::HasNativeFg()
 
 void Compatibility::WatchVulkanNgx() {}
 
+bool Compatibility::ReShade::Vulkan::AddsLayer()
+{
+   return world.adds_reshade;
+}
+
+bool Compatibility::ReShade::Vulkan::RunsBelow(VkDevice)
+{
+   return false;
+}
+
+bool System::Modules::IsWine()
+{
+   return false;
+}
+
+// The game picks the output, so Luma has no swapchain of its own
+Display::Swapchain::Mode Display::Swapchain::GetMode()
+{
+   return {};
+}
+
+bool Display::Swapchain::ManagesOutput(Mode)
+{
+   return false;
+}
+
 bool Display::Swapchain::IsCompatibilityMode()
 {
    return world.compatibility_mode;
@@ -1075,6 +1113,11 @@ std::unique_ptr<FG::Vulkan::Provider> FG::Vulkan::CreateBridge(Type type)
 }
 #endif
 
+std::unique_ptr<FG::Vulkan::Provider> FG::Vulkan::CreateDxgiOutput()
+{
+   return nullptr;
+}
+
 std::unique_ptr<FG::Vulkan::Provider> FG::Vulkan::CreateDlssG()
 {
    return CreateFake(Type::DlssG, {"VK_wait"});
@@ -1101,6 +1144,11 @@ bool Vulkan::IsLayer()
 }
 
 void Vulkan::WatchProviderCalls() {}
+
+std::shared_ptr<Vulkan::InstanceDispatch> Vulkan::FindInstance(const void*)
+{
+   return nullptr;
+}
 
 std::shared_ptr<Vulkan::DeviceDispatch> Vulkan::FindDevice(const void*)
 {

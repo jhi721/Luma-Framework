@@ -159,6 +159,7 @@ struct SetLayout
 
    VkDescriptorSetLayoutCreateFlags flags = 0;
    std::map<uint32_t, Binding> bindings; // Dynamic offsets come in the bindings' order
+   size_t count = 0; // Of its descriptors
    size_t dynamic_count = 0; // Of the offsets a bind has for it
    bool has_samplers = false; // That aren't immutable
    // An identical one of Luma's, for the sets that replace the game's (Resources::Samplers::Vulkan). Null when they can't.
@@ -180,11 +181,19 @@ struct Descriptor
    std::vector<std::byte> contents; // A constant buffer's that is in push data
    VkAccelerationStructureKHR acceleration_structure = VK_NULL_HANDLE;
    bool is_null = false; // The game wrote VK_NULL_HANDLE (nullDescriptor), not something Luma doesn't know
+   bool is_gone = false; // The game destroyed its view, buffer or sampler before Luma looked it up: nothing may read it
 
    const Sampler* GetSampler() const { return mirror ? mirror.get() : sampler.get(); }
 };
 
 struct Objects;
+
+struct UpdateTemplate
+{
+   std::vector<VkDescriptorUpdateTemplateEntry> entries;
+   size_t count = 0; // Of its descriptors
+   VkPipelineBindPoint bind_point = VK_PIPELINE_BIND_POINT_GRAPHICS; // Of a push descriptor one
+};
 
 // The descriptors the game puts in memory itself (descriptor buffers and heaps): bytes only the driver understands, known again by what
 // they were made for
@@ -222,10 +231,50 @@ private:
 
 struct DescriptorSet
 {
-   uint64_t pool = 0;
+   using Bindings = std::map<uint32_t, std::vector<Descriptor>>; // As long as the last one written: bindless arrays are huge
+
+   // A descriptor as the game wrote it: finding its objects costs more than the driver's whole write, and most are never read
+   struct RawWrite
+   {
+      uint32_t binding = 0;
+      uint32_t element = 0; // Past the binding's end it goes on in the next one
+      VkDescriptorType type = VK_DESCRIPTOR_TYPE_SAMPLER;
+      VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+      uint64_t handle = 0; // The view, buffer or acceleration structure
+      uint64_t sampler = 0;
+      VkDeviceSize offset = 0;
+      VkDeviceSize range = 0;
+      // Of the objects' tables then
+      uint64_t version = 0;
+      uint64_t sampler_version = 0;
+   };
+
+   size_t place = 0; // In its pool's `sets`
    std::shared_ptr<const SetLayout> layout;
-   std::mutex mutex; // Before a sampler's
-   std::map<uint32_t, std::vector<Descriptor>> bindings; // As long as the last one written: bindless arrays are huge
+   std::mutex mutex; // Before a sampler's and the objects' tables'
+
+   // The functions below need the set locked, or seen by nothing else
+
+   // An object the game destroyed before the first read since its write isn't found
+   const Bindings& GetBindings(const Objects& objects);
+   void SetBindings(Bindings bindings);
+   void Write(const Objects& objects, const VkWriteDescriptorSet& write, const SamplerSelection& selection);
+   void Write(const Objects& objects, const UpdateTemplate& update_template, const void* data, const SamplerSelection& selection);
+   // One of them for a copy, `element` places from the binding's start. None past the last binding.
+   std::optional<Descriptor> GetDescriptor(const Objects& objects, uint32_t binding, uint32_t element);
+   void SetDescriptor(const Objects& objects, uint32_t binding, uint32_t element, Descriptor descriptor);
+   // The descriptors of `other`, which has the same bindings and is locked too
+   void CopyFrom(const DescriptorSet& other);
+   // Back to how it was made. It keeps its memory.
+   void Clear();
+   // Empty when the layout is another one
+   void SetLayout(std::shared_ptr<const Vulkan::SetLayout> other);
+   // Whether all of its samplers are those of `selection`. False when it isn't known.
+   bool HasSamplersOf(const SamplerSelection& selection) const;
+   // Call it when they were found to be, before the next write
+   void KnowSamplers(const SamplerSelection& selection);
+   // What was made for its last descriptors
+   void ForgetCopies();
 
    // The same descriptors with other samplers of Luma's
    struct Substitute
@@ -248,17 +297,40 @@ struct DescriptorSet
    };
 
    std::array<Switched, 2> switched;
+
+private:
+   Bindings found; // Without what `raw` has
+   std::vector<RawWrite> raw; // The writes since the last read
+   bool has_elements = false; // `raw` has one that isn't its binding's first: it may be past the end
+   bool has_immutable = false; // `found` has the layout's samplers
+
+   enum class Samplers : uint8_t
+   {
+      None, // Written
+      Selected, // All with `selected`
+      Unknown,
+   };
+
+   Samplers samplers = Samplers::None;
+   SamplerSelection selected; // What the device got in place of the samplers of `raw`
+};
+
+// Its sets, which it uses again. The game may not use a pool on two threads at once.
+struct DescriptorPool
+{
+   struct Set
+   {
+      VkDescriptorSet handle = VK_NULL_HANDLE; // The one it's in the table by, null for none
+      std::shared_ptr<DescriptorSet> set;
+   };
+
+   std::vector<Set> sets; // In the order they were allocated since the last reset, then the ones before it
+   size_t used = 0;
 };
 
 struct PipelineLayout
 {
    std::vector<std::shared_ptr<const SetLayout>> sets;
-};
-
-struct UpdateTemplate
-{
-   std::vector<VkDescriptorUpdateTemplateEntry> entries;
-   VkPipelineBindPoint bind_point = VK_PIPELINE_BIND_POINT_GRAPHICS; // Of a push descriptor one
 };
 
 struct RenderPass
@@ -379,7 +451,8 @@ struct Objects
    Table<BufferView> buffer_views;
    Table<Sampler> samplers;
    Table<SetLayout> set_layouts;
-   Table<DescriptorSet> sets;
+   Table<DescriptorSet> sets; // Those of a reset pool stay, empty, until it gives their handles again
+   Table<DescriptorPool> descriptor_pools; // The ones with sets
    Table<RenderPass> render_passes;
    Table<Framebuffer> framebuffers;
    Table<Shaders::Database::Shader*> modules;
@@ -471,23 +544,35 @@ bool WriteMapped(const DeviceDispatch& dispatch, const Buffer& buffer, VkDeviceS
 
 // `created` is the info with Luma's samplers
 void AddSetLayout(const DeviceDispatch& dispatch, VkDescriptorSetLayout layout, const VkDescriptorSetLayoutCreateInfo& info, const VkDescriptorSetLayoutCreateInfo& created);
-// With its immutable samplers
 std::shared_ptr<DescriptorSet> MakeSet(std::shared_ptr<const SetLayout> layout);
+// One of Luma's own pools, to be removed by its handle. A pool the game reset may still have the handle in the table.
+void AddOwnSet(Objects& objects, VkDescriptorSet handle, std::shared_ptr<DescriptorSet> set);
+
+// Whether only the `owners` the caller knows of have the object
+template <typename Object>
+bool IsOnlyOf(const std::shared_ptr<Object>& object, long owners)
+{
+   if (object.use_count() != owners)
+      return false;
+   std::atomic_thread_fence(std::memory_order_acquire); // After the last use of the one that let it go
+   return true;
+}
+
 void AddSets(Objects& objects, const VkDescriptorSetAllocateInfo& info, const VkDescriptorSet* sets);
-void RemovePoolSets(Objects& objects, VkDescriptorPool pool);
+void RemoveSets(Objects& objects, VkDescriptorPool pool, std::span<const VkDescriptorSet> sets);
+void ResetDescriptorPool(Objects& objects, VkDescriptorPool pool);
+void RemoveDescriptorPool(Objects& objects, VkDescriptorPool pool);
 // `selection`: what the samplers were replaced with in the device's call
 void UpdateSets(Objects& objects, std::span<const VkWriteDescriptorSet> writes, std::span<const VkCopyDescriptorSet> copies, const SamplerSelection& selection);
-
-// The writes' set is ignored: they are to `set`, which the caller made and nothing else sees yet
-void PushDescriptors(Objects& objects, DescriptorSet& set, std::span<const VkWriteDescriptorSet> writes, const SamplerSelection& selection);
+void UpdateSet(Objects& objects, VkDescriptorSet set, const UpdateTemplate& update_template, const void* data, const SamplerSelection& selection);
 void AddPipelineLayout(Objects& objects, VkPipelineLayout layout, const VkPipelineLayoutCreateInfo& info);
 void AddUpdateTemplate(Objects& objects, VkDescriptorUpdateTemplate update_template, const VkDescriptorUpdateTemplateCreateInfo& info);
 // Of one descriptor in a template's data
 size_t GetTemplateElementSize(VkDescriptorType type);
 // Of a template's whole data
 size_t GetTemplateSize(const UpdateTemplate& update_template);
-// A template's update of `set` as writes, which point into `data`
-std::vector<VkWriteDescriptorSet> GetWrites(const UpdateTemplate& update_template, VkDescriptorSet set, const void* data);
+// A template's update as writes to no set, which point into `data`
+std::vector<VkWriteDescriptorSet> GetWrites(const UpdateTemplate& update_template, const void* data);
 
 // `game_formats`: its attachments' in the game's pass, when it stands in for that one with upgraded images. The pipelines' passes have them.
 void AddRenderPass(Objects& objects, VkRenderPass render_pass, const VkRenderPassCreateInfo& info, std::span<const VkFormat> game_formats = {});

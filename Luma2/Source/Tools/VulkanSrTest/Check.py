@@ -31,6 +31,8 @@ if MODE not in ("nodll", "noextensions", "lumataa"):
         SUPPORTED += ["FSR 4"]
     if MODE == "refusing" and "DLSS" in SUPPORTED:
         SUPPORTED.remove("DLSS")
+# Of an output below the render resolution
+DLSS_REFUSAL = "the 64 bit helper couldn't draw 640x360 to 320x180 (see Luma-Upscaler.log)" if IN_HELPER else "NGX made no feature (0xBAD00005), 640x360 to 320x180"
 NO_SEPARATE_LAYOUTS = MODE in ("fsr3combined", "fsr4lite") and not IN_HELPER
 COMMAND = [os.path.join(FOLDER, "VulkanSrBridgeTest.exe" if IS_BRIDGE_APP else "VulkanSrTest.exe"), GPU, PROVIDER, os.path.join(FOLDER, "vulkan-1.dll"), "validate"]
 ENVIRONMENT = dict(os.environ, VK_KHRONOS_VALIDATION_VALIDATE_SYNC="1")
@@ -90,8 +92,8 @@ def check_mcp():
     check("why the choice doesn't run, and when it's asked again", refusal in state.get("refusal", "") and "when a setting" in state.get("next_try", "") if refusal else not state.get("refusal") and not state.get("next_try"), state)
     # What refused an earlier step isn't asked again so soon while another one runs
     refused = {}
-    if not IN_HELPER and PROVIDER in ("FSR 3", "FSR 4", "Luma TAA") and "DLSS" in SUPPORTED:
-        refused["DLSS"] = "NGX made no feature (0xBAD00005), 640x360 to 320x180"
+    if "DLSS" in SUPPORTED and (PROVIDER == "Luma TAA" or PROVIDER in ("FSR 3", "FSR 4") and not IN_HELPER):
+        refused["DLSS"] = DLSS_REFUSAL
     if not IN_HELPER and (PROVIDER == "FSR 3" or MODE == "failing" and "Luma TAA" in reasons and PROVIDER != "Luma TAA"):
         refused["Luma TAA"] = "the render resolution is above the output's"
     check("the providers that can't run it, and why", refusal in reasons.pop("FSR 3", "") and (reasons == refused if MODE == "failing" else not reasons) if refusal else
@@ -197,8 +199,7 @@ def check_log():
                 "super resolution doesn't run, \"sr_output\" can only be written by a draw, which its queue doesn't have",
                 "super resolution doesn't run, an image can't be used: it can't be \"sr_color\" of the shader: they have other dimensions"] if PROVIDER != "None" else []
     too_large = ["super resolution doesn't run with Luma TAA, the render resolution is above the output's"]
-    refused = "the 64 bit helper couldn't draw 640x360 to 320x180 (see Luma-Upscaler.log)" if IN_HELPER else "NGX made no feature (0xBAD00005), 640x360 to 320x180"
-    dlss = [f"super resolution doesn't run with DLSS, {refused}"]
+    dlss = [f"super resolution doesn't run with DLSS, {DLSS_REFUSAL}"]
     provoked += {"DLSS": dlss,
                  **{fsr: [] if IN_HELPER else [f"super resolution doesn't run with {fsr}, FSR doesn't have the format of the transparency mask (VkFormat 77)"] for fsr in ("FSR 3", "FSR 4")},
                  "Luma TAA": too_large}.get(PROVIDER, [])

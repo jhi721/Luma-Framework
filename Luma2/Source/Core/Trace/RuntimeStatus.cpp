@@ -500,7 +500,7 @@ Status GetStatus(bool overlay_open)
             {extent.width, extent.height, extent.depth}, texture.image.range.levelCount, texture.bytes >> 10, texture.tagged, texture.reference, texture.loaded});
       }
       if (const std::shared_ptr<const Hooks::Vulkan::InstanceDispatch> instance = Hooks::Vulkan::FindInstance(device->physical_device); instance && instance->is_dxvk)
-         vulkan.dxvk_sets = Hooks::Vulkan::BindsDxvkThroughSets();
+         vulkan.dxvk_sets = Hooks::Vulkan::BindsDxvkThroughSets(Game::Registry::HasVulkanDrawCallbacks(), Game::Registry::GetVulkanEventFunctions());
       if (device->objects->uploads)
       {
          using Uploads = Tracking::Vulkan::Uploads;

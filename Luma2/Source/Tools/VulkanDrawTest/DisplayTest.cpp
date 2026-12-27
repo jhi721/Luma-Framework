@@ -506,6 +506,7 @@ struct Module
    void (*set_game_hdr)(bool hdr) = nullptr;
    bool (*wants_hdr10_plus)() = nullptr;
    void (*reload_shaders)() = nullptr;
+   bool (*has_jobs)() = nullptr;
    void (*use_queue)(VkQueue queue, PresentLayerSetQueueUser set_user) = nullptr;
    TraceFunction trace = nullptr;
 };
@@ -750,6 +751,15 @@ void CheckCompositionShader(Presenter& presenter)
    const Color before = presenter.GetColor();
    const int scale = GetCreated().imageFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? 1023 : 255;
    const Color wanted = {int(std::lround(0.5 * scale)), int(std::lround(0.25 * scale)), int(std::lround(0.75 * scale))}; // TEST_COMPOSITION
+   // The first one's build has read its file, and lasts until the next present: the second request comes during it
+   load("float4 main() : SV_Target0 { return float4(1, 0, 0, 1); }\n");
+   const ULONGLONG start = GetTickCount64();
+   while (module.has_jobs() && GetTickCount64() - start < 60'000)
+      Sleep(1);
+   const Color second = {0, 0, scale};
+   load("float4 main() : SV_Target0 { return float4(0, 0, 1, 1); }\n");
+   const bool is_second = wait_for([&] { return IsNear(presenter.GetColor(), second, 1); });
+   Report(is_second, "composition's shader changed again while it compiles", ToString(presenter.GetColor()) + ", the second is " + ToString(second));
    load("cbuffer TestComposition : register(b20, space7) { float4 color; }\nfloat4 main() : SV_Target0 { return color; }\n");
    const bool shows = wait_for([&] { return IsNear(presenter.GetColor(), wanted, 1); });
    Report(shows, "composition with a constant buffer of the mod's", ToString(presenter.GetColor()) + ", the mod wrote " + ToString(wanted));
@@ -982,7 +992,7 @@ void CheckSurface(Presenter& main, HWND window)
    CheckDisplayMode(main, window);
    CheckWindowThread(FindGraphicsFamily());
 
-   CheckLostDevice(main, true);
+   CheckLostDevice(main, sizeof(void*) == 8); // The SDK has no 32 bit validation layer
 }
 
 // Without validation, which gives the app and Luma handles of its own and keeps the objects' addresses from the report
@@ -1215,6 +1225,7 @@ int main(int argc, char** argv)
    load_module(module.set_game_hdr, "LumaGameHdrSet");
    load_module(module.wants_hdr10_plus, "LumaWantsHdr10Plus");
    load_module(module.reload_shaders, "LumaReloadShaders");
+   load_module(module.has_jobs, "LumaHasJobs");
    load_module(module.use_queue, "LumaQueueLibrary");
    load_module(module.trace, "LumaTrace");
    const std::string mode = argc > 3 ? argv[3] : "";

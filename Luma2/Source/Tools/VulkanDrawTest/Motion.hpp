@@ -46,6 +46,25 @@ struct MotionScene
    bool has_targets = false; // The two masks that the fill writes
 };
 
+// Why a draw has none, in MotionStats::rejected: the values of Effects::MotionVectors' that the apps look at
+enum Reject
+{
+   NoScene = 1,
+   DepthTest,
+   Blend,
+   Size = 6,
+   Create,
+   Shaders,
+   OtherCamera = 10
+};
+
+// The constants of a draw
+struct Object
+{
+   float camera[16] = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f};
+   float world[12] = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+};
+
 // Of the last frame that ended
 struct MotionStats
 {

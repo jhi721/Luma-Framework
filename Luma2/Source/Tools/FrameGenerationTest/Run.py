@@ -21,7 +21,7 @@ def in_core(*sources):
 
 
 DEVICE_SOURCES = in_core("Display/Vulkan/VulkanSwapchain", "Display/Vulkan/VulkanMirror", "Display/Vulkan/VulkanPresentSemaphores", "Display/Vulkan/VulkanQueueTransfer",
-                         "Hooks/Vulkan/VulkanLateSwapchains", "Hooks/Vulkan/VulkanQueues", "Trace/Vulkan/VulkanMemoryStats")
+                         "Handlers/Vulkan/VulkanLateSwapchains", "Hooks/Vulkan/VulkanQueues", "Trace/Vulkan/VulkanMemoryStats")
 # Of the database and the allocators, what needs the game's shaders and commands isn't linked: the test never gets there
 FRAMES_SOURCES = in_core("DeviceData/DeviceData", "Effects/FrameGeneration/D3D11/D3D11FrameGeneration", "Effects/FrameGeneration/D3D12/D3D12FrameGeneration", "Effects/FrameGeneration/FrameGeneration",
                          "Effects/FrameGeneration/Vulkan/VulkanFrameGeneration", "Hooks/D3D12/D3D12Lifetime", "Hooks/ObjectLifetime", "Hooks/Vulkan/VulkanQueues", "Resources/D3D11/D3D11ResourceAllocator",

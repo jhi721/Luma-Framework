@@ -38,7 +38,7 @@ struct DeviceState
    std::vector<Parts> free;
    std::vector<VkCommandPool> pools; // All of them
    bool destroyed = false;
-   size_t checked = 0; // Of the names VulkanSplitHooks.cpp keeps
+   size_t checked = 0; // Of Hooks::Vulkan::GetUnknownCommands
    std::string unknown; // A command the game may record without Luma seeing it
 };
 
@@ -83,6 +83,9 @@ std::vector<VkSubmitInfo2> GetBatches(std::span<const VkSubmitInfo2> submits, co
 // runs on. vkQueueSubmit2's tell it themselves.
 const void* FitChain(const VkSubmitInfo& submit, std::span<const uint32_t> places, Utils::Vulkan::Arena& arena);
 const void* FitChain(const VkSubmitInfo2& submit, std::span<const uint32_t> places, Utils::Vulkan::Arena& arena);
+// Of an item of a submit's list
+VkCommandBuffer GetHandle(VkCommandBuffer item);
+VkCommandBuffer GetHandle(const VkCommandBufferSubmitInfo& item);
 // Of the device's command buffers. Empty when none is split.
 std::vector<VkSubmitInfo> GetBatches(const DeviceDispatch& dispatch, std::span<const VkSubmitInfo> submits, Utils::Vulkan::Arena& arena, const GetHandoff& get_handoff = {});
 std::vector<VkSubmitInfo2> GetBatches(const DeviceDispatch& dispatch, std::span<const VkSubmitInfo2> submits, Utils::Vulkan::Arena& arena, const GetHandoff& get_handoff = {});

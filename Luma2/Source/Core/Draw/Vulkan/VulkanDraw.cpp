@@ -1075,6 +1075,8 @@ struct ReplacedSet
 // Whether the call could read it: never written, or its view is gone
 bool IsReadable(const DeviceDispatch& dispatch, const Vk::Descriptor& descriptor)
 {
+   if (descriptor.is_gone)
+      return false;
    if (descriptor.image)
       return dispatch.objects->image_views.Find(descriptor.image->handle) == descriptor.image;
    return descriptor.sampler || descriptor.buffer || descriptor.buffer_view;
@@ -1153,26 +1155,27 @@ Expected<ReplacedSet> ReplaceSet(const Recorded& recorded, const Vk::BoundSet& b
    replaced.buffers.reserve(overrides.size());
    std::vector<VkCopyDescriptorSet> copies;
    std::scoped_lock lock(bound.set->mutex);
+   const Vk::DescriptorSet::Bindings& bindings = bound.set->GetBindings(*dispatch.objects);
    for (const BindingOverride& change : overrides | std::views::filter(is_here))
    {
       const auto binding = layout.bindings.find(change.binding);
       if (binding == layout.bindings.end() || change.element >= binding->second.count)
          return std::unexpected("the game's descriptor set hasn't a binding");
-      const auto written = bound.set->bindings.find(change.binding);
-      const bool has_last = written != bound.set->bindings.end() && change.element < written->second.size();
+      const auto written = bindings.find(change.binding);
+      const bool has_last = written != bindings.end() && change.element < written->second.size();
       if (Expected<void> added = AddWrite(recorded, replaced, binding->second, change, has_last ? &written->second[change.element] : nullptr); !added)
          return std::unexpected(std::move(added.error()));
    }
    size_t dynamic = 0; // Of the binding's first one
    for (const auto& [slot, binding] : layout.bindings)
    {
-      const auto written = bound.set->bindings.find(slot);
+      const auto written = bindings.find(slot);
       for (uint32_t element = 0; element < binding.count; element++)
       {
          const bool is_replaced = std::ranges::any_of(overrides, [&](const BindingOverride& change) { return is_here(change) && change.binding == slot && change.element == element; });
          if (is_replaced && Vk::IsDynamic(binding.type) && dynamic + element < replaced.dynamic_offsets.size())
             replaced.dynamic_offsets[dynamic + element] = 0;
-         if (is_replaced || bound.pushed || written == bound.set->bindings.end() || element >= written->second.size() || !IsReadable(dispatch, written->second[element]))
+         if (is_replaced || bound.pushed || written == bindings.end() || element >= written->second.size() || !IsReadable(dispatch, written->second[element]))
             continue;
          copies.push_back({.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
             .srcSet = bound.handle,

@@ -289,7 +289,7 @@ struct DeviceState
    bool advanced_blending = false; // VK_EXT_blend_operation_advanced
    bool takes_inline_code = false; // Pipelines can be made with code in place of modules
    std::unordered_map<uint64_t, uint32_t> push_data_users; // Pipelines that read the push data Luma takes, counted by handle. With `pipelines_mutex`.
-   std::shared_mutex bindings_mutex; // Never held with another lock
+   std::shared_mutex bindings_mutex; // Of the map alone, an entry is its recording thread's. Never held with another lock.
    std::unordered_map<VkCommandBuffer, CommandBindings> bindings; // Those with something of Luma's
    std::atomic<size_t> binding_count = 0; // Of `bindings`: most calls look nothing up
    std::atomic<uint32_t> unbound_count = 0; // Of their `unbound`: nor do most draws
@@ -1071,20 +1071,48 @@ void Track(DeviceState& state, VkPipeline handle, std::shared_ptr<GamePipeline> 
    }
 }
 
+std::atomic<uint64_t> binding_changes = 0; // Of which command buffers the devices' `bindings` have
+
+// With `bindings_mutex` held, after a command buffer was added or removed
+void OnBindingsChange(DeviceState& state)
+{
+   state.binding_count = state.bindings.size();
+   binding_changes.fetch_add(1, std::memory_order_release);
+}
+
+// Null for one without. Only the thread that records a command buffer touches its bindings: most calls need no lock.
+CommandBindings* FindBindings(DeviceState& state, VkCommandBuffer command_buffer)
+{
+   struct Cached
+   {
+      const DeviceState* state = nullptr;
+      VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+      uint64_t changes = 0;
+      CommandBindings* bindings = nullptr;
+   };
+
+   thread_local Cached cached;
+   const uint64_t changes = binding_changes.load(std::memory_order_acquire);
+   if (cached.state != &state || cached.command_buffer != command_buffer || cached.changes != changes)
+   {
+      std::shared_lock lock(state.bindings_mutex);
+      const auto it = state.bindings.find(command_buffer);
+      cached = {&state, command_buffer, changes, it != state.bindings.end() ? &it->second : nullptr};
+   }
+   return cached.bindings;
+}
+
 // Whether the push data `built` needs for Luma's cbuffers can be set, if it needs it
 bool CanPushLuma(DeviceState& state, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, const Built& built)
 {
    if (!built.reads_luma || built.model != Model::Heaps)
       return true;
-   {
-      std::shared_lock lock(state.bindings_mutex);
-      const auto it = state.bindings.find(command_buffer);
-      // One begun before the pipeline was made: the next one has it
-      if (it == state.bindings.end() || !it->second.followed)
-         return false;
-      if (!it->second.uses_push_data[bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS])
-         return true;
-   }
+   const CommandBindings* const bindings = FindBindings(state, command_buffer);
+   // One begun before the pipeline was made: the next one has it
+   if (!bindings || !bindings->followed)
+      return false;
+   if (!bindings->uses_push_data[bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS])
+      return true;
    if (static std::atomic<bool> logged = false; !logged.exchange(true))
       Log::Warning("Shaders: graphics and compute pipelines bound at once use the push data both for the game and for Luma's cbuffers: the game's shaders run");
    return false;
@@ -1312,6 +1340,13 @@ void OnDestroyDevice(VkDevice device)
    {
       std::scoped_lock objects_lock(state.objects_mutex);
       state.layouts.clear();
+   }
+   {
+      // The threads' cached ones go with them: another device can have this one's address
+      std::scoped_lock bindings_lock(state.bindings_mutex);
+      state.bindings.clear();
+      state.unbound_count = 0;
+      OnBindingsChange(state);
    }
    state.luma_sets.reset();
 }
@@ -1619,7 +1654,7 @@ void ForgetBindings(DeviceState& state, VkCommandBuffer command_buffer)
    for (size_t bind_point = 0; bind_point < it->second.unbound.size(); bind_point++)
       SetUnbound(state, it->second, bind_point, false);
    state.bindings.erase(it);
-   state.binding_count = state.bindings.size();
+   OnBindingsChange(state);
 }
 
 // The game's in place of Luma's
@@ -1675,20 +1710,23 @@ Rebound OnBindPipeline(const DeviceDispatch& dispatch, VkCommandBuffer command_b
    {
       const LumaBinding binding = {
          .bind_point = bind_point, .layout = variant->luma_layout, .model = variant->model, .game = pipeline, .set = state.luma_sets->Get()};
+      CommandBindings* bindings = FindBindings(state, command_buffer);
+      if (!bindings)
       {
          std::scoped_lock lock(state.bindings_mutex);
-         CommandBindings& bindings = state.bindings[command_buffer];
-         bindings.luma[bind_point] = binding;
-         bindings.uses_push_data[bind_point] = false;
-         bindings.has_luma_push_data |= binding.model == Model::Heaps;
-         SetUnbound(state, bindings, bind_point, binding.model != Model::Heaps);
-         state.binding_count = state.bindings.size();
+         bindings = &state.bindings[command_buffer];
+         OnBindingsChange(state);
       }
+      bindings->luma[bind_point] = binding;
+      bindings->uses_push_data[bind_point] = false;
+      bindings->has_luma_push_data |= binding.model == Model::Heaps;
+      SetUnbound(state, *bindings, bind_point, binding.model != Model::Heaps);
       if (binding.model == Model::Heaps)
          Bind(dispatch, command_buffer, binding);
       return {.luma = binding};
    }
-   if (state.binding_count.load(std::memory_order_acquire) == 0)
+   CommandBindings* const bindings = state.binding_count.load(std::memory_order_acquire) != 0 ? FindBindings(state, command_buffer) : nullptr;
+   if (!bindings)
       return {};
    bool uses_push_data = false;
    if (state.uses_push_data.load(std::memory_order_relaxed))
@@ -1697,27 +1735,18 @@ Rebound OnBindPipeline(const DeviceDispatch& dispatch, VkCommandBuffer command_b
       uses_push_data = state.push_data_users.contains(ToId(pipeline));
    }
    Rebound rebound;
-   std::optional<std::array<std::byte, DeviceSets::PUSH_DATA_SIZE>> push_data;
+   const std::optional<LumaBinding> last = std::exchange(bindings->luma[bind_point], std::nullopt);
+   SetUnbound(state, *bindings, bind_point, bindings->unbound[bind_point] || (last && last->model != Model::Heaps));
+   bindings->uses_push_data[bind_point] = uses_push_data;
+   // The other bytes are never Luma's, and a pipeline that doesn't read these ones can leave them
+   if (uses_push_data && bindings->has_luma_push_data)
    {
-      std::scoped_lock lock(state.bindings_mutex);
-      const auto it = state.bindings.find(command_buffer);
-      if (it == state.bindings.end())
-         return {};
-      CommandBindings& bindings = it->second;
-      const std::optional<LumaBinding> last = std::exchange(bindings.luma[bind_point], std::nullopt);
-      SetUnbound(state, bindings, bind_point, bindings.unbound[bind_point] || (last && last->model != Model::Heaps));
-      bindings.uses_push_data[bind_point] = uses_push_data;
-      // The other bytes are never Luma's, and a pipeline that doesn't read these ones can leave them
-      if (uses_push_data && bindings.has_luma_push_data)
-      {
-         push_data = bindings.push_data;
-         bindings.has_luma_push_data = false;
-         if (std::optional<LumaBinding>& other = bindings.luma[bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS]; other && other->model == Model::Heaps)
-            rebound.lost = std::exchange(other, std::nullopt);
-      }
+      bindings->has_luma_push_data = false;
+      if (std::optional<LumaBinding>& other = bindings->luma[bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS]; other && other->model == Model::Heaps)
+         rebound.lost = std::exchange(other, std::nullopt);
+      if (bindings->push_data)
+         PushData(state, command_buffer, *bindings->push_data);
    }
-   if (push_data)
-      PushData(state, command_buffer, *push_data);
    return rebound;
 }
 
@@ -1725,15 +1754,14 @@ void OnBindSets(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)
 {
    if (!dispatch.variants || dispatch.variants->binding_count.load(std::memory_order_acquire) == 0)
       return;
-   std::shared_lock lock(dispatch.variants->bindings_mutex); // Only the thread that records it touches a command buffer's
-   const auto it = dispatch.variants->bindings.find(command_buffer);
-   if (it == dispatch.variants->bindings.end())
+   CommandBindings* const bindings = FindBindings(*dispatch.variants, command_buffer);
+   if (!bindings)
       return;
-   for (size_t bind_point = 0; bind_point < it->second.luma.size(); bind_point++)
+   for (size_t bind_point = 0; bind_point < bindings->luma.size(); bind_point++)
    {
       // The game left the heaps for sets: pushing data for them would unbind those
-      if (const std::optional<LumaBinding>& luma = it->second.luma[bind_point]; luma && luma->model != Model::Heaps)
-         SetUnbound(*dispatch.variants, it->second, bind_point, true);
+      if (const std::optional<LumaBinding>& luma = bindings->luma[bind_point]; luma && luma->model != Model::Heaps)
+         SetUnbound(*dispatch.variants, *bindings, bind_point, true);
    }
 }
 
@@ -1741,15 +1769,11 @@ void BindLuma(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, bo
 {
    if (!dispatch.variants || dispatch.variants->unbound_count.load(std::memory_order_relaxed) == 0)
       return;
-   std::optional<LumaBinding> luma;
-   {
-      std::shared_lock lock(dispatch.variants->bindings_mutex); // As OnBindSets
-      const auto it = dispatch.variants->bindings.find(command_buffer);
-      if (it == dispatch.variants->bindings.end() || !it->second.unbound[compute])
-         return;
-      SetUnbound(*dispatch.variants, it->second, compute, false);
-      luma = it->second.luma[compute];
-   }
+   CommandBindings* const bindings = FindBindings(*dispatch.variants, command_buffer);
+   if (!bindings || !bindings->unbound[compute])
+      return;
+   SetUnbound(*dispatch.variants, *bindings, compute, false);
+   const std::optional<LumaBinding>& luma = bindings->luma[compute];
    if (Tracking::Vulkan::CommandBuffer* const recorded = dispatch.objects ? Tracking::Vulkan::FindCommandBuffer(dispatch, command_buffer) : nullptr)
    {
       const VkPipelineBindPoint bind_point = compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
@@ -1764,18 +1788,12 @@ std::optional<LumaBinding> RestorePushData(const DeviceDispatch& dispatch, VkCom
    if (!dispatch.variants || !dispatch.variants->uses_push_data.load(std::memory_order_relaxed))
       return {};
    DeviceState& state = *dispatch.variants;
-   std::array<std::byte, DeviceSets::PUSH_DATA_SIZE> push_data;
-   std::optional<LumaBinding> bound;
-   {
-      std::scoped_lock lock(state.bindings_mutex);
-      const auto it = state.bindings.find(command_buffer);
-      if (it == state.bindings.end() || !it->second.has_luma_push_data || !it->second.push_data)
-         return {};
-      push_data = *it->second.push_data;
-      bound = it->second.GetHeapBinding();
-      it->second.has_luma_push_data = bound.has_value();
-   }
-   PushData(state, command_buffer, push_data);
+   CommandBindings* const bindings = FindBindings(state, command_buffer);
+   if (!bindings || !bindings->has_luma_push_data || !bindings->push_data)
+      return {};
+   const std::optional<LumaBinding> bound = bindings->GetHeapBinding();
+   bindings->has_luma_push_data = bound.has_value();
+   PushData(state, command_buffer, *bindings->push_data);
    return bound;
 }
 
@@ -1794,20 +1812,15 @@ void OnPushData(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, 
    const uint32_t end = std::min(offset + uint32_t(data.size()), luma_offset + DeviceSets::PUSH_DATA_SIZE);
    if (first >= end)
       return;
-   std::optional<LumaBinding> bound;
-   {
-      std::scoped_lock lock(state.bindings_mutex);
-      const auto it = state.bindings.find(command_buffer);
-      if (it == state.bindings.end())
-         return;
-      CommandBindings& bindings = it->second;
-      if (!bindings.push_data)
-         bindings.push_data.emplace();
-      std::ranges::copy(data.subspan(first - offset, end - first), bindings.push_data->begin() + (first - luma_offset));
-      bound = bindings.GetHeapBinding();
-      // The game's next pipeline may read those it didn't write, which are still Luma's
-      bindings.has_luma_push_data = bound || (bindings.has_luma_push_data && end - first < DeviceSets::PUSH_DATA_SIZE);
-   }
+   CommandBindings* const bindings = FindBindings(state, command_buffer);
+   if (!bindings)
+      return;
+   if (!bindings->push_data)
+      bindings->push_data.emplace();
+   std::ranges::copy(data.subspan(first - offset, end - first), bindings->push_data->begin() + (first - luma_offset));
+   const std::optional<LumaBinding> bound = bindings->GetHeapBinding();
+   // The game's next pipeline may read those it didn't write, which are still Luma's
+   bindings->has_luma_push_data = bound || (bindings->has_luma_push_data && end - first < DeviceSets::PUSH_DATA_SIZE);
    // Its pipeline doesn't read what the game wrote there
    if (bound)
       Bind(dispatch, command_buffer, *bound);
@@ -1821,7 +1834,7 @@ void OnBeginCommandBuffer(const DeviceDispatch& dispatch, VkCommandBuffer comman
    std::scoped_lock lock(dispatch.variants->bindings_mutex);
    ForgetBindings(*dispatch.variants, command_buffer);
    dispatch.variants->bindings[command_buffer] = {.followed = true};
-   dispatch.variants->binding_count = dispatch.variants->bindings.size();
+   OnBindingsChange(*dispatch.variants);
 }
 
 void OnEndCommandBuffer(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer)

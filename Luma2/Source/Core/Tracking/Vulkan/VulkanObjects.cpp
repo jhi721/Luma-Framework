@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <format>
 #include <string_view>
@@ -461,12 +462,9 @@ std::shared_ptr<Sampler> MakeSampler(const VkSamplerCreateInfo& info)
 
 void AddSampler(Objects& objects, VkSampler sampler, const VkSamplerCreateInfo& info)
 {
-   // The same handle again: the one there may have Luma's copies already
-   if (std::shared_ptr<Sampler> existing = objects.samplers.Find(sampler))
-      return objects.samplers.Add(sampler, std::move(existing));
    std::shared_ptr<Sampler> added = MakeSampler(info);
    added->handle = sampler;
-   objects.samplers.Add(sampler, std::move(added));
+   objects.samplers.AddAlike(sampler, std::move(added)); // The one there may have Luma's copies already
 }
 
 void MapMemory(Objects& objects, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, void* data)
@@ -551,6 +549,7 @@ void AddSetLayout(const DeviceDispatch& dispatch, VkDescriptorSetLayout layout, 
       SetLayout::Binding& kept = added->bindings[binding.binding];
       kept.type = binding.descriptorType;
       kept.count = binding.descriptorCount;
+      added->count += kept.type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ? 0 : kept.count;
       kept.stages = binding.stageFlags;
       added->dynamic_count += IsDynamic(kept.type) ? kept.count : 0;
       if ((info.flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) && dispatch.functions.GetDescriptorSetLayoutBindingOffsetEXT)
@@ -563,56 +562,140 @@ void AddSetLayout(const DeviceDispatch& dispatch, VkDescriptorSetLayout layout, 
       }
    }
    Resources::Samplers::Vulkan::AddLayoutCopy(dispatch, *added, created);
-   objects.set_layouts.Add(layout, std::move(added));
+   objects.set_layouts.AddAlike(layout, std::move(added));
 }
 
 std::shared_ptr<DescriptorSet> MakeSet(std::shared_ptr<const SetLayout> layout)
 {
    auto set = std::make_shared<DescriptorSet>();
    set->layout = std::move(layout);
-   if (!set->layout)
-      return set;
-   for (const auto& [index, binding] : set->layout->bindings)
-   {
-      if (binding.immutable_samplers.empty())
-         continue;
-      std::vector<Descriptor>& descriptors = set->bindings[index];
-      descriptors.resize(binding.immutable_samplers.size());
-      for (size_t i = 0; i < descriptors.size(); i++)
-      {
-         descriptors[i].sampler = binding.immutable_samplers[i];
-         descriptors[i].mirror = binding.immutable_mirrors[i];
-      }
-   }
    return set;
 }
 
-void AddSets(Objects& objects, const VkDescriptorSetAllocateInfo& info, const VkDescriptorSet* sets)
+void AddOwnSet(Objects& objects, VkDescriptorSet handle, std::shared_ptr<DescriptorSet> set)
 {
-   for (uint32_t i = 0; i < info.descriptorSetCount; i++)
-   {
-      std::shared_ptr<DescriptorSet> set = MakeSet(objects.set_layouts.Find(info.pSetLayouts[i]));
-      set->pool = ToId(info.descriptorPool);
-      objects.sets.Add(sets[i], std::move(set));
-   }
-}
-
-void RemovePoolSets(Objects& objects, VkDescriptorPool pool)
-{
-   objects.sets.RemoveIf([&](const DescriptorSet& set) { return set.pool == ToId(pool); });
+   objects.sets.Replace(handle, std::move(set));
 }
 
 namespace {
-// The one `element` places from the start of `binding`: a write past a binding's end goes on in the next one. The set is locked.
-Descriptor* FindDescriptor(DescriptorSet& set, uint32_t binding, uint32_t element)
+void ClearSet(DescriptorSet& set)
 {
-   if (!set.layout)
+   std::scoped_lock lock(set.mutex); // GetAll's callers may still have it
+   set.Clear();
+}
+
+// Puts a set in the pool's next place
+void AddSet(Objects& objects, DescriptorPool& pool, VkDescriptorSet handle, VkDescriptorSetLayout layout_handle)
+{
+   if (pool.used == pool.sets.size())
+      pool.sets.emplace_back();
+   DescriptorPool::Set& place = pool.sets[pool.used++];
+   // Drivers give a reset pool's handles again in the same order: the table has it already
+   if (place.handle == handle && IsOnlyOf(place.set, 2))
+   {
+      if (place.set->layout.get() != objects.set_layouts.Get(layout_handle))
+      {
+         std::shared_ptr<const SetLayout> other = objects.set_layouts.Find(layout_handle);
+         std::scoped_lock lock(place.set->mutex); // As in ClearSet
+         place.set->SetLayout(std::move(other));
+      }
+      return;
+   }
+   if (place.handle != VK_NULL_HANDLE)
+      objects.sets.Remove(place.handle, place.set.get());
+   std::shared_ptr<const SetLayout> layout = objects.set_layouts.Find(layout_handle);
+   if (place.set && IsOnlyOf(place.set, 1))
+      place.set->SetLayout(std::move(layout));
+   else
+      place.set = MakeSet(std::move(layout));
+   place.handle = handle;
+   place.set->place = pool.used - 1;
+   objects.sets.Replace(handle, place.set);
+}
+} // namespace
+
+void AddSets(Objects& objects, const VkDescriptorSetAllocateInfo& info, const VkDescriptorSet* sets)
+{
+   std::shared_ptr<DescriptorPool> pool = objects.descriptor_pools.Find(info.descriptorPool);
+   if (!pool)
+   {
+      pool = std::make_shared<DescriptorPool>();
+      objects.descriptor_pools.Add(info.descriptorPool, pool);
+   }
+   for (uint32_t i = 0; i < info.descriptorSetCount; i++)
+      AddSet(objects, *pool, sets[i], info.pSetLayouts[i]);
+}
+
+void RemoveSets(Objects& objects, VkDescriptorPool pool, std::span<const VkDescriptorSet> sets)
+{
+   const std::shared_ptr<DescriptorPool> found = objects.descriptor_pools.Find(pool);
+   if (!found)
+      return;
+   for (const VkDescriptorSet set : sets)
+   {
+      const std::shared_ptr<DescriptorSet> removed = objects.sets.Remove(set);
+      if (!removed)
+         continue;
+      const size_t index = removed->place;
+      if (index >= found->used || found->sets[index].set != removed)
+         continue;
+      DescriptorPool::Set& place = found->sets[index];
+      place.handle = VK_NULL_HANDLE;
+      if (IsOnlyOf(removed, 2))
+         ClearSet(*removed);
+      else
+         place.set.reset();
+      DescriptorPool::Set& last = found->sets[--found->used];
+      if (last.set)
+         last.set->place = index;
+      std::swap(place, last);
+   }
+}
+
+void ResetDescriptorPool(Objects& objects, VkDescriptorPool pool)
+{
+   const std::shared_ptr<DescriptorPool> found = objects.descriptor_pools.Find(pool);
+   if (!found)
+      return;
+   for (DescriptorPool::Set& place : std::span(found->sets).first(found->used))
+   {
+      if (IsOnlyOf(place.set, 2))
+      {
+         ClearSet(*place.set);
+         continue;
+      }
+      // What was recorded with it may still read it
+      objects.sets.Remove(place.handle, place.set.get());
+      place = {};
+   }
+   found->used = 0;
+}
+
+void RemoveDescriptorPool(Objects& objects, VkDescriptorPool pool)
+{
+   const std::shared_ptr<DescriptorPool> found = objects.descriptor_pools.Remove(pool);
+   if (!found)
+      return;
+   for (const DescriptorPool::Set& place : found->sets)
+   {
+      if (place.handle != VK_NULL_HANDLE)
+         objects.sets.Remove(place.handle, place.set.get());
+   }
+}
+
+namespace {
+using RawWrite = DescriptorSet::RawWrite;
+
+// The one `element` places from the start of `binding`: a write past a binding's end goes on in the next one
+Descriptor* FindDescriptor(const SetLayout* layout, DescriptorSet::Bindings& bindings, uint32_t binding, uint32_t element)
+{
+   if (!layout)
       return nullptr;
-   for (auto it = set.layout->bindings.find(binding); it != set.layout->bindings.end(); ++it)
+   for (auto it = layout->bindings.find(binding); it != layout->bindings.end(); ++it)
    {
       if (element < it->second.count)
       {
-         std::vector<Descriptor>& descriptors = set.bindings[it->first];
+         std::vector<Descriptor>& descriptors = bindings[it->first];
          if (descriptors.size() <= element)
             descriptors.resize(size_t(element) + 1);
          return &descriptors[element];
@@ -622,75 +705,294 @@ Descriptor* FindDescriptor(DescriptorSet& set, uint32_t binding, uint32_t elemen
    return nullptr;
 }
 
-void Write(Objects& objects, DescriptorSet& set, const VkWriteDescriptorSet& write, const SamplerSelection& selection)
+RawWrite GetRaw(const Objects& objects, const VkWriteDescriptorSet& write, const VkWriteDescriptorSetAccelerationStructureKHR* structures, uint32_t index)
 {
-   if (write.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
-      return;
-   const auto* structures =
-      Utils::Vulkan::FindInChain<VkWriteDescriptorSetAccelerationStructureKHR>(write.pNext, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
-   for (uint32_t i = 0; i < write.descriptorCount; i++)
+   RawWrite raw = {.binding = write.dstBinding, .element = write.dstArrayElement + index, .type = write.descriptorType};
+   if (HasSampler(write.descriptorType))
    {
-      // Found before the set is locked
-      Descriptor value;
-      switch (write.descriptorType)
+      raw.sampler = ToId(write.pImageInfo[index].sampler);
+      raw.sampler_version = objects.samplers.GetVersion(raw.sampler);
+   }
+   switch (write.descriptorType)
+   {
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      raw.handle = ToId(write.pImageInfo[index].imageView);
+      raw.layout = write.pImageInfo[index].imageLayout;
+      raw.version = objects.image_views.GetVersion(raw.handle);
+      break;
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+      raw.handle = ToId(write.pBufferInfo[index].buffer);
+      raw.offset = write.pBufferInfo[index].offset;
+      raw.range = write.pBufferInfo[index].range;
+      raw.version = objects.buffers.GetVersion(raw.handle);
+      break;
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+      raw.handle = ToId(write.pTexelBufferView[index]);
+      raw.version = objects.buffer_views.GetVersion(raw.handle);
+      break;
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+      // In the chain, but for the writes of a template
+      raw.handle = ToId(structures ? structures->pAccelerationStructures[index] : *reinterpret_cast<const VkAccelerationStructureKHR*>(write.pTexelBufferView));
+      break;
+   default: break;
+   }
+   return raw;
+}
+
+Descriptor Find(const Objects& objects, const RawWrite& raw)
+{
+   Descriptor value;
+   value.layout = raw.layout;
+   value.is_null = raw.handle == 0 && raw.type != VK_DESCRIPTOR_TYPE_SAMPLER;
+   if (HasSampler(raw.type))
+      value.sampler = objects.samplers.Find(raw.sampler, raw.sampler_version);
+   switch (raw.type)
+   {
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: value.image = objects.image_views.Find(raw.handle, raw.version); break;
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+      value.buffer = objects.buffers.Find(raw.handle, raw.version);
+      value.offset = raw.offset;
+      value.range = raw.range;
+      if (value.range == VK_WHOLE_SIZE)
+         value.range = value.buffer ? value.buffer->size - value.offset : 0;
+      break;
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: value.buffer_view = objects.buffer_views.Find(raw.handle, raw.version); break;
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: value.acceleration_structure = (VkAccelerationStructureKHR)raw.handle; break;
+   default: value.is_null = false;
+   }
+   value.is_gone = raw.handle != 0 && !value.image && !value.buffer && !value.buffer_view && value.acceleration_structure == VK_NULL_HANDLE;
+   return value;
+}
+
+void Store(const SetLayout* layout, DescriptorSet::Bindings& bindings, const RawWrite& raw, Descriptor value)
+{
+   Descriptor* const descriptor = FindDescriptor(layout, bindings, raw.binding, raw.element);
+   if (!descriptor)
+      return;
+   if (raw.sampler != 0 && !value.sampler)
+   {
+      // The game's is ignored, so maybe garbage, in place of an immutable one
+      const auto binding = layout->bindings.find(raw.binding);
+      value.is_gone |= binding != layout->bindings.end() && binding->second.immutable_samplers.empty();
+   }
+   // An immutable sampler stays
+   if (!value.sampler)
+   {
+      value.sampler = std::move(descriptor->sampler);
+      value.mirror = std::move(descriptor->mirror);
+   }
+   *descriptor = std::move(value);
+}
+
+// Calls `visit` for a template's update as writes to no set
+template <typename Visit>
+void ForEachWrite(const UpdateTemplate& update_template, const void* data, Visit&& visit)
+{
+   for (const VkDescriptorUpdateTemplateEntry& entry : update_template.entries)
+   {
+      // Its count is in bytes
+      if (entry.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+         continue;
+      for (uint32_t i = 0; i < entry.descriptorCount; i++)
       {
-      case VK_DESCRIPTOR_TYPE_SAMPLER: value.sampler = objects.samplers.Find(write.pImageInfo[i].sampler); break;
-      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: value.sampler = objects.samplers.Find(write.pImageInfo[i].sampler); [[fallthrough]];
-      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-         value.image = objects.image_views.Find(write.pImageInfo[i].imageView);
-         value.layout = write.pImageInfo[i].imageLayout;
-         value.is_null = write.pImageInfo[i].imageView == VK_NULL_HANDLE;
-         break;
-      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
-      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
-         value.buffer = objects.buffers.Find(write.pBufferInfo[i].buffer);
-         value.is_null = write.pBufferInfo[i].buffer == VK_NULL_HANDLE;
-         value.offset = write.pBufferInfo[i].offset;
-         value.range = write.pBufferInfo[i].range;
-         if (value.range == VK_WHOLE_SIZE)
-            value.range = value.buffer ? value.buffer->size - value.offset : 0;
-         break;
-      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-         value.buffer_view = objects.buffer_views.Find(write.pTexelBufferView[i]);
-         value.is_null = write.pTexelBufferView[i] == VK_NULL_HANDLE;
-         break;
-      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
-         // In the chain, but for the writes of a template
-         value.acceleration_structure = structures ? structures->pAccelerationStructures[i] : *reinterpret_cast<const VkAccelerationStructureKHR*>(write.pTexelBufferView);
-         value.is_null = value.acceleration_structure == VK_NULL_HANDLE;
-         break;
-      default: break;
+         // The three are told apart by the type
+         const std::byte* value = static_cast<const std::byte*>(data) + entry.offset + i * entry.stride;
+         visit(VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstBinding = entry.dstBinding,
+            .dstArrayElement = entry.dstArrayElement + i,
+            .descriptorCount = 1,
+            .descriptorType = entry.descriptorType,
+            .pImageInfo = reinterpret_cast<const VkDescriptorImageInfo*>(value),
+            .pBufferInfo = reinterpret_cast<const VkDescriptorBufferInfo*>(value),
+            .pTexelBufferView = reinterpret_cast<const VkBufferView*>(value)});
       }
-      value.mirror = selection.Choose(value.sampler.get());
-      std::scoped_lock lock(set.mutex);
-      if (Descriptor* descriptor = FindDescriptor(set, write.dstBinding, write.dstArrayElement + i))
-      {
-         // An immutable sampler stays
-         if (!value.sampler)
-         {
-            value.sampler = descriptor->sampler;
-            value.mirror = descriptor->mirror;
-         }
-         *descriptor = std::move(value);
-      }
-      set.checked.reset();
-      set.substitute.reset();
-      set.switched = {};
    }
 }
 } // namespace
 
+const DescriptorSet::Bindings& DescriptorSet::GetBindings(const Objects& objects)
+{
+   if (!std::exchange(has_immutable, true) && layout)
+   {
+      for (const auto& [index, binding] : layout->bindings)
+      {
+         if (binding.immutable_samplers.empty())
+            continue;
+         std::vector<Descriptor>& descriptors = found[index];
+         descriptors.resize(binding.immutable_samplers.size());
+         for (size_t i = 0; i < descriptors.size(); i++)
+         {
+            descriptors[i].sampler = binding.immutable_samplers[i];
+            descriptors[i].mirror = binding.immutable_mirrors[i];
+         }
+      }
+   }
+   for (const RawWrite& write : raw)
+   {
+      Descriptor value = Find(objects, write);
+      value.mirror = selected.Choose(value.sampler.get());
+      Store(layout.get(), found, write, std::move(value));
+   }
+   raw.clear();
+   has_elements = false;
+   return found;
+}
+
+void DescriptorSet::SetBindings(Bindings bindings)
+{
+   raw.clear();
+   has_elements = false;
+   samplers = bindings.empty() ? Samplers::None : Samplers::Unknown;
+   has_immutable = !bindings.empty();
+   found = std::move(bindings);
+}
+
+void DescriptorSet::Write(const Objects& objects, const VkWriteDescriptorSet& write, const SamplerSelection& selection)
+{
+   if (write.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+      return;
+   constexpr size_t MAX_RAW = 64; // They are searched one by one
+   const auto* structures =
+      Utils::Vulkan::FindInChain<VkWriteDescriptorSetAccelerationStructureKHR>(write.pNext, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
+   const bool has_samplers = HasSampler(write.descriptorType);
+   if (has_samplers && !selected.IsSame(selection))
+   {
+      GetBindings(objects);
+      selected = selection;
+      samplers = samplers == Samplers::None ? Samplers::Selected : Samplers::Unknown;
+   }
+   else if (has_samplers && samplers == Samplers::None)
+      samplers = Samplers::Selected;
+   for (uint32_t i = 0; i < write.descriptorCount; i++)
+   {
+      const RawWrite added = GetRaw(objects, write, structures, i);
+      has_elements |= added.element > 0;
+      const auto last = std::ranges::find_if(raw, [&](const RawWrite& other) { return other.binding == added.binding && other.element == added.element; });
+      if (last != raw.end() && !has_elements)
+      {
+         *last = added;
+         continue;
+      }
+      // At the end: another one can be of the same descriptor by its place from an earlier binding
+      if (last != raw.end())
+         raw.erase(last);
+      else if (raw.size() == MAX_RAW)
+         GetBindings(objects);
+      if (raw.capacity() == 0 && layout)
+         raw.reserve(std::min<size_t>(layout->count, MAX_RAW));
+      raw.push_back(added);
+   }
+   // Choosing later may give another one
+   if (has_samplers && !selection.is_exact)
+   {
+      GetBindings(objects);
+      samplers = Samplers::Unknown;
+   }
+   ForgetCopies();
+}
+
+void DescriptorSet::Write(const Objects& objects, const UpdateTemplate& update_template, const void* data, const SamplerSelection& selection)
+{
+   ForEachWrite(update_template, data, [&](const VkWriteDescriptorSet& write) { Write(objects, write, selection); });
+}
+
+std::optional<Descriptor> DescriptorSet::GetDescriptor(const Objects& objects, uint32_t binding, uint32_t element)
+{
+   GetBindings(objects);
+   const Descriptor* const descriptor = FindDescriptor(layout.get(), found, binding, element);
+   return descriptor ? std::optional(*descriptor) : std::nullopt;
+}
+
+void DescriptorSet::SetDescriptor(const Objects& objects, uint32_t binding, uint32_t element, Descriptor descriptor)
+{
+   GetBindings(objects);
+   if (Descriptor* const changed = FindDescriptor(layout.get(), found, binding, element))
+      *changed = std::move(descriptor);
+   samplers = Samplers::Unknown;
+   ForgetCopies();
+}
+
+void DescriptorSet::CopyFrom(const DescriptorSet& other)
+{
+   found = other.found;
+   raw = other.raw;
+   has_elements = other.has_elements;
+   has_immutable = other.has_immutable;
+   samplers = other.samplers;
+   selected = other.selected;
+   ForgetCopies();
+}
+
+void DescriptorSet::Clear()
+{
+   for (auto& [slot, descriptors] : found)
+      descriptors.clear();
+   raw.clear();
+   has_elements = false;
+   has_immutable = false;
+   samplers = Samplers::None;
+   ForgetCopies();
+}
+
+void DescriptorSet::SetLayout(std::shared_ptr<const Vulkan::SetLayout> other)
+{
+   if (layout != other)
+   {
+      Clear(); // GetAll's callers may have read it since the pool's reset
+      found.clear();
+   }
+   layout = std::move(other);
+}
+
+bool DescriptorSet::HasSamplersOf(const SamplerSelection& selection) const
+{
+   return samplers == Samplers::None || (samplers == Samplers::Selected && selected.IsSame(selection));
+}
+
+void DescriptorSet::KnowSamplers(const SamplerSelection& selection)
+{
+   if (!selection.is_exact)
+      return;
+   samplers = Samplers::Selected;
+   selected = selection;
+}
+
+void DescriptorSet::ForgetCopies()
+{
+   checked.reset();
+   substitute.reset();
+   switched = {};
+}
+
 void UpdateSets(Objects& objects, std::span<const VkWriteDescriptorSet> writes, std::span<const VkCopyDescriptorSet> copies, const SamplerSelection& selection)
 {
-   for (const VkWriteDescriptorSet& write : writes)
+   for (size_t i = 0; i < writes.size();)
    {
-      if (const std::shared_ptr<DescriptorSet> set = objects.sets.Find(write.dstSet))
-         Write(objects, *set, write, selection);
+      // Mostly all of one
+      const VkDescriptorSet handle = writes[i].dstSet;
+      const std::shared_ptr<DescriptorSet> set = objects.sets.Find(handle);
+      const size_t first = i;
+      while (i < writes.size() && writes[i].dstSet == handle)
+         i++;
+      if (!set)
+         continue;
+      std::scoped_lock lock(set->mutex);
+      for (const VkWriteDescriptorSet& write : writes.subspan(first, i - first))
+         set->Write(objects, write, selection);
    }
    for (const VkCopyDescriptorSet& copy : copies)
    {
@@ -703,23 +1005,23 @@ void UpdateSets(Objects& objects, std::span<const VkWriteDescriptorSet> writes, 
          std::optional<Descriptor> value;
          {
             std::scoped_lock lock(source->mutex);
-            if (const Descriptor* descriptor = FindDescriptor(*source, copy.srcBinding, copy.srcArrayElement + i))
-               value = *descriptor;
+            value = source->GetDescriptor(objects, copy.srcBinding, copy.srcArrayElement + i);
          }
+         if (!value)
+            continue;
          std::scoped_lock lock(destination->mutex);
-         if (Descriptor* descriptor = value ? FindDescriptor(*destination, copy.dstBinding, copy.dstArrayElement + i) : nullptr)
-            *descriptor = std::move(*value);
-         destination->checked.reset();
-         destination->substitute.reset();
-         destination->switched = {};
+         destination->SetDescriptor(objects, copy.dstBinding, copy.dstArrayElement + i, std::move(*value));
       }
    }
 }
 
-void PushDescriptors(Objects& objects, DescriptorSet& set, std::span<const VkWriteDescriptorSet> writes, const SamplerSelection& selection)
+void UpdateSet(Objects& objects, VkDescriptorSet set, const UpdateTemplate& update_template, const void* data, const SamplerSelection& selection)
 {
-   for (const VkWriteDescriptorSet& write : writes)
-      Write(objects, set, write, selection);
+   if (const std::shared_ptr<DescriptorSet> found = objects.sets.Find(set))
+   {
+      std::scoped_lock lock(found->mutex);
+      found->Write(objects, update_template, data, selection);
+   }
 }
 
 void AddPipelineLayout(Objects& objects, VkPipelineLayout layout, const VkPipelineLayoutCreateInfo& info)
@@ -727,17 +1029,19 @@ void AddPipelineLayout(Objects& objects, VkPipelineLayout layout, const VkPipeli
    auto added = std::make_shared<PipelineLayout>();
    for (uint32_t i = 0; i < info.setLayoutCount; i++)
       added->sets.push_back(objects.set_layouts.Find(info.pSetLayouts[i]));
-   objects.pipeline_layouts.Add(layout, std::move(added));
+   objects.pipeline_layouts.AddAlike(layout, std::move(added));
 }
 
 void AddUpdateTemplate(Objects& objects, VkDescriptorUpdateTemplate update_template, const VkDescriptorUpdateTemplateCreateInfo& info)
 {
    auto added = std::make_shared<UpdateTemplate>();
    added->entries.assign(info.pDescriptorUpdateEntries, info.pDescriptorUpdateEntries + info.descriptorUpdateEntryCount);
+   for (const VkDescriptorUpdateTemplateEntry& entry : added->entries)
+      added->count += entry.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ? 0 : entry.descriptorCount; // In bytes
    // Ignored, so maybe garbage, for a template of sets
    if (info.templateType == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR)
       added->bind_point = info.pipelineBindPoint;
-   objects.update_templates.Add(update_template, std::move(added));
+   objects.update_templates.AddAlike(update_template, std::move(added));
 }
 
 size_t GetTemplateElementSize(VkDescriptorType type)
@@ -767,30 +1071,11 @@ size_t GetTemplateSize(const UpdateTemplate& update_template)
    return size;
 }
 
-std::vector<VkWriteDescriptorSet> GetWrites(const UpdateTemplate& update_template, VkDescriptorSet set, const void* data)
+std::vector<VkWriteDescriptorSet> GetWrites(const UpdateTemplate& update_template, const void* data)
 {
    std::vector<VkWriteDescriptorSet> writes;
    writes.reserve(update_template.entries.size());
-   for (const VkDescriptorUpdateTemplateEntry& entry : update_template.entries)
-   {
-      // Its count is in bytes
-      if (entry.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
-         continue;
-      for (uint32_t i = 0; i < entry.descriptorCount; i++)
-      {
-         // The three are told apart by the type
-         const std::byte* value = static_cast<const std::byte*>(data) + entry.offset + i * entry.stride;
-         writes.push_back({.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = set,
-            .dstBinding = entry.dstBinding,
-            .dstArrayElement = entry.dstArrayElement + i,
-            .descriptorCount = 1,
-            .descriptorType = entry.descriptorType,
-            .pImageInfo = reinterpret_cast<const VkDescriptorImageInfo*>(value),
-            .pBufferInfo = reinterpret_cast<const VkDescriptorBufferInfo*>(value),
-            .pTexelBufferView = reinterpret_cast<const VkBufferView*>(value)});
-      }
-   }
+   ForEachWrite(update_template, data, [&](const VkWriteDescriptorSet& write) { writes.push_back(write); });
    return writes;
 }
 

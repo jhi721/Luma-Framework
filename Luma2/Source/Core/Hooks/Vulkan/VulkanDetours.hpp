@@ -2,22 +2,11 @@
 
 #include <type_traits>
 
-#include "Game/Vulkan/VulkanCommandEvents.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
-#include "Resources/Vulkan/VulkanBufferCopies.hpp"
-#include "Resources/Vulkan/VulkanSamplers.hpp"
-#include "Resources/Vulkan/VulkanScaling.hpp"
-#include "Resources/Vulkan/VulkanUpgrades.hpp"
-#include "Shaders/Vulkan/VulkanShaderObjects.hpp"
-#include "Shaders/Vulkan/VulkanVariants.hpp"
-#include "Tracking/Vulkan/VulkanPasses.hpp"
-#if DEVELOPMENT
-#include "Trace/Vulkan/VulkanStats.hpp"
-#endif
 
-// What VulkanFeatureHooks.cpp hooks, and what its detours share: VulkanObjectHooks.cpp has those of a device or a queue,
-// VulkanCommandHooks.cpp those of a command buffer.
+// What VulkanFeatureHooks.cpp hooks. The detours are in the Vulkan*Hooks.cpp files, by area: they find the device and pass on what isn't the
+// game's call, the functions of Handlers/Vulkan do the rest.
 
 namespace Luma {
 namespace Hooks {
@@ -26,83 +15,79 @@ namespace Vulkan {
 LUMA_VULKAN_HOOKED_FUNCTIONS(LUMA_DECLARE_DETOUR)
 #undef LUMA_DECLARE_DETOUR
 
-namespace HeapTail = Resources::HeapTail::Vulkan;
-namespace Readbacks = Resources::CBufferReadback::Vulkan;
-namespace Live = Resources::Upgrade::Vulkan::Live;
-namespace Scaling = Resources::Scaling::Vulkan;
-namespace Upgrades = Resources::Upgrade::Vulkan;
-namespace Variants = Shaders::Variants::Vulkan;
-namespace Vk = Tracking::Vulkan;
-using SamplerPatch = Resources::Samplers::Vulkan::Patch;
-using Game::CommandEvents::Vulkan::CommandEvent;
-using Game::CommandEvents::Vulkan::Notify;
-using Game::CommandEvents::Vulkan::NotifyShader;
-using GameEvents = Game::Vulkan::Events;
-
-// The device's, null for one Luma didn't see created (the call can't be passed on then)
-struct Context
+// Of a call whose device Luma didn't see created, which can't be passed on
+template <typename Return>
+Return GetLostResult()
 {
-   const DeviceDispatch* dispatch = nullptr;
-   bool from_game = false; // Not Luma's own call or a library's
-   bool followed = false; // And its objects and command buffers are (Tracking::Vulkan)
+   if constexpr (std::is_same_v<Return, VkResult>)
+      return VK_ERROR_DEVICE_LOST;
+   else
+      return Return();
+}
 
-   explicit Context(const void* handle)
-       : dispatch(FindDeviceCached(handle)), from_game(dispatch && !Scope::IsActive()), followed(from_game && dispatch->objects)
+// The three below are a detour's body. FUNCTION is the member of DeviceFunctions and HANDLER gets the dispatch, then the arguments, which it can
+// take by reference to change them. Luma's own calls and the libraries' only go to the driver. They don't enter a scope, unlike D3D's Detours::Report: a handler
+// opens a Scope::Guard itself around what isn't the game's.
+
+// The handler calls the driver
+template <auto FUNCTION, auto HANDLER, typename Handle, typename... Arguments>
+auto PassToHandler(Handle handle, Arguments... arguments)
+{
+   using Return = decltype((DeviceFunctions().*FUNCTION)(handle, arguments...));
+   const DeviceDispatch* const dispatch = FindDeviceCached(handle);
+   if (!dispatch)
+      return GetLostResult<Return>();
+   if (Scope::IsActive())
+      return (dispatch->functions.*FUNCTION)(handle, arguments...);
+   return HANDLER(*dispatch, handle, arguments...);
+}
+
+// The handler comes before the driver. One that returns a bool keeps the call from it with true.
+template <auto FUNCTION, auto HANDLER, typename Handle, typename... Arguments>
+auto HandleBefore(Handle handle, Arguments... arguments)
+{
+   using Return = decltype((DeviceFunctions().*FUNCTION)(handle, arguments...));
+   const DeviceDispatch* const dispatch = FindDeviceCached(handle);
+   if (!dispatch)
+      return GetLostResult<Return>();
+   if (!Scope::IsActive())
    {
+      if constexpr (std::is_same_v<decltype(HANDLER(*dispatch, handle, arguments...)), bool>)
+      {
+         static_assert(std::is_void_v<Return>, "A handler that keeps a call with a result from the driver returns the result itself: PassToHandler");
+         if (HANDLER(*dispatch, handle, arguments...))
+            return;
+      }
+      else
+         HANDLER(*dispatch, handle, arguments...);
    }
-
-   const DeviceDispatch* operator->() const { return dispatch; }
-};
-
-// Of a detour by its handle, which returns the rest when the call can't be passed on
-#define LUMA_CONTEXT(handle, ...) \
-   const Context context(handle); \
-   if (!context.dispatch)         \
-      return __VA_ARGS__;
-
-#define LUMA_FOLLOW(...) \
-   if (context.followed) \
-   {                     \
-      __VA_ARGS__;       \
-   }
-
-// After an event of a command: what follows is in the pass its callback may have left
-template <typename... Arguments>
-void ResumePass(const Context& context, VkCommandBuffer command_buffer, const Arguments&...)
-{
-   Vk::CommandBuffer* recorded = context.followed ? Vk::FindCommandBuffer(*context.dispatch, command_buffer) : nullptr;
-   if (!recorded)
-      return;
-   Scope::Guard scope;
-   Vk::Resume(*context.dispatch, *recorded);
+   return (dispatch->functions.*FUNCTION)(handle, arguments...);
 }
 
-template <typename... Arguments>
-void ResumePass(const Context&, VkDevice, const Arguments&...)
+// The handler comes after the driver, if that did what it was asked to
+template <auto FUNCTION, auto HANDLER, typename Handle, typename... Arguments>
+auto HandleAfter(Handle handle, Arguments... arguments)
 {
-}
-
-// The game's events of a command (Game::CommandEvents), which can take its place
-#define LUMA_EVENT(name, ...)                                                          \
-   if (context.from_game && CommandEvent<&DeviceFunctions::name>::IsNeeded())          \
-   {                                                                                   \
-      const bool is_replaced = CommandEvent<&DeviceFunctions::name>::Run(__VA_ARGS__); \
-      ResumePass(context, __VA_ARGS__);                                                \
-      if (is_replaced)                                                                 \
-         return;                                                                       \
+   using Return = decltype((DeviceFunctions().*FUNCTION)(handle, arguments...));
+   const DeviceDispatch* const dispatch = FindDeviceCached(handle);
+   if (!dispatch)
+      return GetLostResult<Return>();
+   const bool from_game = !Scope::IsActive();
+   if constexpr (std::is_void_v<Return>)
+   {
+      (dispatch->functions.*FUNCTION)(handle, arguments...);
+      if (from_game)
+         HANDLER(*dispatch, handle, arguments...);
    }
-
-// The trace is Development builds' only
-#if DEVELOPMENT
-#define LUMA_TRACE(...) __VA_ARGS__
-#define LUMA_COUNT(counter, count) Trace::Stats::Vulkan::Add(Trace::Stats::Vulkan::Counter::counter, count);
-// The game's call in the driver, timed for the status
-#define LUMA_TIME(kind, ...) Trace::Stats::Vulkan::TimeMemoryCall(context.from_game, Trace::Stats::Vulkan::MemoryCall::kind, [&] { return __VA_ARGS__; })
-#else
-#define LUMA_TIME(kind, ...) __VA_ARGS__
-#define LUMA_TRACE(...)
-#define LUMA_COUNT(counter, count)
-#endif
+   else
+   {
+      static_assert(std::is_same_v<Return, VkResult>);
+      const VkResult result = (dispatch->functions.*FUNCTION)(handle, arguments...);
+      if (result == VK_SUCCESS && from_game)
+         HANDLER(*dispatch, handle, arguments...);
+      return result;
+   }
+}
 } // namespace Vulkan
 } // namespace Hooks
 } // namespace Luma

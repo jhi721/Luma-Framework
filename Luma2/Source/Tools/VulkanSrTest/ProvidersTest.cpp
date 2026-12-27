@@ -176,6 +176,8 @@ struct FakeGame
    std::array<Answer, SR::TYPE_COUNT> answers;
    std::array<int, SR::TYPE_COUNT> asked = {}, resets = {};
    bool in_helper = false;
+   bool prepares = false; // The helper has one at a time prepared, at the first draw that asks for it
+   SR::Type prepared = SR::Type::None;
 
    FakeGame()
    {
@@ -190,17 +192,35 @@ struct FakeGame
    {
       now += 16ms;
       fallback.Update(record, output, selection, now);
+      for (size_t i = 0; prepares && i < SR::TYPE_COUNT; i++)
+         record.capabilities[i].prepared = !IsInHelper(SR::Type(i)) || SR::Type(i) == prepared;
       // As SR::UpdateAtPresent
       if (const SR::Type next = SR::ResolveActiveProvider(selection.provider, record.capabilities); std::exchange(record.active_provider, next) != next)
          record.force_reset = true;
    }
 
+   bool IsInHelper(SR::Type type) const { return in_helper && type != SR::Type::LumaTaa; }
+
+   // As UpdatePreparation of the APIs
+   void Prepare()
+   {
+      const auto is_in_helper = [&](SR::Type type) { return IsInHelper(type); };
+      if (const SR::Type wanted = fallback.FindToPrepare(record, request, now, is_in_helper); wanted != SR::Type::None)
+      {
+         prepared = wanted;
+         fallback.OnPrepared(record, wanted, request, true, now, is_in_helper);
+      }
+      record.active_provider = SR::ResolveActiveProvider(selection.provider, record.capabilities);
+   }
+
    // The provider whose image is shown, None when the game's own is
    SR::Type Frame()
    {
+      if (prepares)
+         Prepare();
       SR::Type shown = SR::Type::None;
       const bool drew = fallback.Draw(
-         record, request, now, [&](SR::Type) { return in_helper; },
+         record, request, now, [&](SR::Type type) { return IsInHelper(type); },
          [&](SR::Record& drawn, SR::Purpose) {
             const size_t type = size_t(drawn.active_provider);
             asked[type]++;
@@ -389,6 +409,30 @@ void TestFallback()
       answer(Dlss, true);
       game.Present();
       Check(game.Frame() == Dlss, "helper: a yes gives it the next frame");
+   }
+
+   for (const SR::Provider choice : {SR::Provider::LumaTaa, SR::Provider::Fsr3})
+   {
+      // The choice refuses one draw, then comes one that no provider can do, for which the helper prepares the next one
+      const SR::Type chosen = choice == SR::Provider::LumaTaa ? LumaTaa : Fsr3;
+      FakeGame game;
+      game.in_helper = game.prepares = true;
+      game.selection.provider = choice;
+      game.Present();
+      const Request usual = game.request;
+      Check(game.Frames(2) == chosen, "helper: the choice runs");
+      game.GetAnswer(chosen) = [] { return Fail(); };
+      game.request.settings.output_width = 320;
+      game.Frame();
+      for (typename FakeGame::Answer& answer : game.answers)
+         answer = [] { return SR::Attempt{.refusal = SR::Refusal{"the draw"}, .is_provider = false}; };
+      game.request.settings.output_width = 321;
+      game.Frames(4);
+      Check(game.record.active_provider == None, "helper: none runs what no provider can do");
+      for (typename FakeGame::Answer& answer : game.answers)
+         answer = [] { return SR::Attempt{.drew = true}; };
+      game.request = usual;
+      Check(game.Frames(3) == chosen && SR::GetRefusal(game.GetInfo()).empty(), std::format("helper: {} runs again after it, not the one that was prepared", SR::GetTypeName(chosen)).c_str());
    }
 }
 

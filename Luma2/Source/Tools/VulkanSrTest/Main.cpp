@@ -199,10 +199,12 @@ void TryRefusals(DeviceData& data, VkCommandBuffer commands, const Image& color,
    Database::TagResource(commands, Database::Sr::OUTPUT, Database::FindResource(device, Database::Scene::DEPTH));
    Expect(!SR::Draw(commands, {.output_size = Math::uint2{640, 360}}), "an output that can't be written");
    Database::TagResource(commands, Database::Sr::OUTPUT, output);
-   // Only the two that say so themselves. Also with none active: once Luma TAA has refused in the picked DLSS's place, the helper's own answer can still come,
-   // and only another draw like it passes that on.
+   // Only the two that say so themselves. Also with none active: once Luma TAA has refused, as the choice or in the picked DLSS's place, the helper's own answer
+   // can still come, and only another draw like it passes that on.
    const SR::Type active = SR::GetActiveType(device);
-   if (active == SR::Type::Dlss || active == SR::Type::LumaTaa || (active == SR::Type::None && SR::GetProvider() == SR::Provider::Dlss))
+   const SR::Provider picked = SR::GetProvider();
+   const bool is_answer_due = active == SR::Type::None && (picked == SR::Provider::Dlss || (HAS_HELPER && picked == SR::Provider::LumaTaa));
+   if (active == SR::Type::Dlss || active == SR::Type::LumaTaa || is_answer_due)
    {
       // Once the helper has said no, another provider that it prepared for that size may draw it
       const bool drew = SR::Draw(commands, {.output_size = Math::uint2{320, 180}});

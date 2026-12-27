@@ -63,6 +63,7 @@
 #include "Shaders/ShaderOutputClamp.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "Shaders/Vulkan/VulkanVariants.hpp"
+#include "System/JobQueue.hpp"
 #include "System/Modules.hpp"
 #include "System/MonitorDisplay.hpp"
 #include "System/Vulkan/VulkanAdapter.hpp"
@@ -1276,6 +1277,12 @@ extern "C" __declspec(dllexport) bool LumaSettingSet(const char* key, const char
 extern "C" __declspec(dllexport) void LumaReloadShaders()
 {
    Shaders::Load();
+}
+
+// Whether a job's work isn't over yet. The first call sees that all have started, the second that they have ended.
+extern "C" __declspec(dllexport) bool LumaHasJobs()
+{
+   return System::Jobs::GetStatus().queued != 0 || System::Jobs::GetStatus().running != 0;
 }
 
 extern "C" __declspec(dllexport) void LumaSwapchainEdit(SwapchainEdit edit)

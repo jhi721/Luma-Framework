@@ -14,6 +14,7 @@ import DriverErrors
 LUMA2 = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 REPLACEMENTS = os.path.join(LUMA2, "Resources", "DOOM 2016", "Shaders")
 SKIPPED = "skipped: "
+DUMP_PREFIX = "Hang-"  # Of an app that had to be ended (Harness.py)
 
 
 @functools.cache  # Several runs have the same libraries, which no run changes
@@ -33,7 +34,7 @@ def make_run_folder(name, files, options=""):
         digest.update(get_digest(file).digest())
     folder = f"{name}-{digest.hexdigest()[:8]}"
     os.makedirs(os.path.join(folder, "Luma"), exist_ok=True)
-    # Of other builds: Luma's compiled shaders are still good, their keys have everything they depend on
+    # Of other builds: Luma's compiled shaders are still good, their keys have everything they depend on. The dumps are for who looks into a hang.
     for old in glob.glob(glob.escape(name) + "-" + "[0-9a-f]" * 8):
         # Only what this function made
         if old == folder or os.path.islink(old) or os.path.isjunction(old) or not os.path.isdir(os.path.join(old, "Luma")):
@@ -41,6 +42,8 @@ def make_run_folder(name, files, options=""):
         cache = os.path.join("Luma", "Shaders", "Cache")
         if os.path.isdir(os.path.join(old, cache)) and not os.path.isdir(os.path.join(folder, cache)):
             shutil.copytree(os.path.join(old, cache), os.path.join(folder, cache))
+        for dump in glob.glob(os.path.join(glob.escape(old), DUMP_PREFIX + "*.dmp")):
+            shutil.copy2(dump, folder)
         shutil.rmtree(old, ignore_errors=True)
     for file in files:
         shutil.copyfile(file, os.path.join(folder, os.path.basename(file)))

@@ -126,26 +126,14 @@ struct Luma::Game::GameDeviceData
 
 namespace {
 constexpr std::string_view DESCRIPTION =
-   "Luma for \"DOOM\" (2016), its Vulkan renderer (DOOMx64vk.exe).\n"
-   "It adds HDR, replaces the game's TAA with DLAA, FSR 3/4 or XeSS native anti-aliasing, or Luma TAA, and its Directional Occlusion with XeGTAO or GT-VBAO. Frame generation is DLSS's, XeSS's or FSR's.\n"
-   "Set Anti-Aliasing to TSSAA (8TX) and Resolution Scaling to 100% in the game's video settings for them. To render at a lower resolution use Luma's Render Scale.\n"
-   "Enable Directional Occlusion Quality there for XeGTAO and GT-VBAO.";
-constexpr std::array<std::string_view, 11> CREDITS = {
-   "Main:",
-   "Hlib Omelchenko",
-   "Izueh",
-   "Third Party:",
-   "ImGui",
-   "Luma Framework",
-   "XeGTAO (Intel)",
-   "GT-VBAO (Mirko Salm)",
-   "AMD FidelityFX (RCAS + FSR)",
-   "NVIDIA NGX (DLSS)",
-   "Intel XeSS",
-};
-constexpr std::array<Game::Link, 1> LINKS = {{
-   {"Contribute on Github", "https://github.com/Filoppi/Luma-Framework"},
-}};
+   "Luma for \"DOOM\" (2016) is developed by DristoforColumb and is open source and free.\n"
+   "It adds HDR, replaces the game's TAA with DLSS, FSR 3/4, XeSS or Luma TAA upscaling and its Directional Occlusion with XeGTAO or GT-VBAO, and adds DLSS, FSR and XeSS frame generation.\n"
+   "It needs the game's Vulkan renderer (DOOMx64vk.exe).\n"
+   "Set Anti-Aliasing to TSSAA (8TX) and Resolution Scale to 100% in the game's video settings for DLSS, FSR, XeSS and Luma TAA, and enable Directional Occlusion Quality for XeGTAO and GT-VBAO.\n"
+   "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
+   "Thanks to the Luma team and contributors.";
+constexpr std::string_view CREDITS[] = {"DristoforColumb", "XeGTAO (Intel)", "GT-VBAO (Mirko Salm)", "AMD FidelityFX (RCAS + FSR)", "NVIDIA NGX (DLSS)", "Intel XeSS"};
+constexpr Game::Link LINKS[] = {{"Join our \"HDR Den\" Discord", "https://discord.gg/J9fM3EVuEZ"}, {"Contribute on Github", "https://github.com/Filoppi/Luma-Framework"}};
 
 // The game's archive has each shader twice, the second one built with AMD's extensions
 using Hashes = std::array<uint32_t, 2>;
@@ -1432,7 +1420,7 @@ const Setting SETTINGS[] = {
    {
       .key = "RenderScale",
       .label = "Render Scale (%)",
-      .tooltip = "The resolution the game renders at, upscaled by DLSS/FSR/XeSS. Replaces the game's Resolution Scaling while they run.",
+      .tooltip = "The resolution the game renders at, upscaled by DLSS/FSR/XeSS or Luma TAA. Replaces the game's Resolution Scale while they run.",
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .default_value = 1.f,
@@ -1503,30 +1491,6 @@ const Setting SETTINGS[] = {
       .default_value = Trace::DebugDraw::MV_VIEW_OFF,
       .enum_labels = MV_VIEW_LABELS,
       .source = Binding{&MvDebugView},
-      .live = true,
-      .save_value = KeepDefault,
-   },
-   {
-      .key = "SceneColor16",
-      .label = "16 Bit Scene",
-      .tooltip = "The upscaler's image goes through the motion blur to the tonemap in 16 bit float. Off: in the game's R11G11B10_FLOAT. Not saved.",
-      .category = "Effects",
-      .game_table = "Effects",
-      .visibility = Settings::Visibility::Development,
-      .default_value = true,
-      .source = Binding{&SceneColor16},
-      .live = true,
-      .save_value = KeepDefault,
-   },
-   {
-      .key = "TonemapCanvas16",
-      .label = "16 Bit Canvas",
-      .tooltip = "The tonemapped image goes to the final pass in 16 bit float. Off: in the game's R11G11B10_FLOAT, dithered. Not saved.",
-      .category = "Effects",
-      .game_table = "Effects",
-      .visibility = Settings::Visibility::Development,
-      .default_value = true,
-      .source = Binding{&TonemapCanvas16},
       .live = true,
       .save_value = KeepDefault,
    },
@@ -1685,7 +1649,7 @@ const Setting SETTINGS[] = {
       .game_table = "AmbientOcclusion",
       .visibility = Settings::Visibility::Development,
       .default_value = int32_t(Doom::AO_DENOISE_PASSES),
-      .range = Range{1.f, 4.f},
+      .range = Range{1, 4},
       .source = Binding{&AoDenoisePasses},
       .live = true,
       .save_value = KeepDefault,
@@ -1733,6 +1697,32 @@ const Setting SETTINGS[] = {
       .source = Binding{&cb_luma_global_settings.GameSettings.Dithering},
       .live = true,
    },
+#if DEVELOPMENT
+   {
+      .key = "SceneColor16",
+      .label = "16 Bit Scene",
+      .tooltip = "The upscaler's image goes through the motion blur to the tonemap in 16 bit float. Off: in the game's R11G11B10_FLOAT. Not saved.",
+      .category = "Effects",
+      .game_table = "Effects",
+      .visibility = Settings::Visibility::Development,
+      .default_value = true,
+      .source = Binding{&SceneColor16},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "TonemapCanvas16",
+      .label = "16 Bit Canvas",
+      .tooltip = "The tonemapped image goes to the final pass in 16 bit float. Off: in the game's R11G11B10_FLOAT, dithered. Not saved.",
+      .category = "Effects",
+      .game_table = "Effects",
+      .visibility = Settings::Visibility::Development,
+      .default_value = true,
+      .source = Binding{&TonemapCanvas16},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+#endif
    {
       .key = "HideGameplayUI",
       .label = "Hide Gameplay UI",
@@ -1779,13 +1769,13 @@ void DrawSettings(DeviceData& data)
    if (upscales && RenderScale < 1.f && scaling.refusal != ScaleRefusal::None)
       UI::Widgets::Banner(UI::Widgets::Tone::Warning, "Render Scale stays at 100%, it doesn't work with this version of the game.");
    if (upscales && (!game.last_taa || fallback == Fallback::NoJitter))
-      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "DLAA, FSR, XeSS and Luma TAA need Anti-Aliasing set to TSSAA (8TX) in the game's video settings.");
+      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "DLSS, FSR, XeSS and Luma TAA need Anti-Aliasing set to TSSAA (8TX) in the game's video settings.");
    else if (upscales && fallback == Fallback::ResolutionScale)
-      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "DLAA, FSR, XeSS and Luma TAA need Resolution Scaling at 100% in the game's video settings. Use Luma's Render Scale instead.");
+      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "DLSS, FSR, XeSS and Luma TAA need Resolution Scale at 100% in the game's video settings. Use Luma's Render Scale instead.");
    if (generates && !game.last_taa)
       UI::Widgets::Banner(UI::Widgets::Tone::Warning, "Frame Generation needs Anti-Aliasing set to TSSAA (8TX), or another mode with TAA, in the game's video settings.");
    else if (generates && fallback == Fallback::ResolutionScale)
-      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "Frame Generation needs Resolution Scaling at 100% in the game's video settings.");
+      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "Frame Generation needs Resolution Scale at 100% in the game's video settings.");
    if (AmbientOcclusion != int32_t(Doom::AmbientOcclusion::Vanilla) && !ambient_occlusion.has_ssdo)
       UI::Widgets::Banner(UI::Widgets::Tone::Warning, "XeGTAO and GT-VBAO need Directional Occlusion Quality enabled in the game's video settings.");
 }
@@ -1870,7 +1860,7 @@ void Luma::Game::Init()
 {
    SetInfo(Info{
       .name = "DOOM 2016",
-      .version = "1.0",
+      .version = "2.0.0",
       .description = DESCRIPTION,
       .credits = CREDITS,
       .links = LINKS,

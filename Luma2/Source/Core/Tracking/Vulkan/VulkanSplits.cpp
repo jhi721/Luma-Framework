@@ -96,16 +96,6 @@ void BindInputs(const DeviceState& state, VkCommandBuffer command_buffer, const 
    }
 }
 
-VkCommandBuffer GetHandle(VkCommandBuffer item)
-{
-   return item;
-}
-
-VkCommandBuffer GetHandle(const VkCommandBufferSubmitInfo& item)
-{
-   return item.commandBuffer;
-}
-
 void SetHandle(VkCommandBuffer& item, VkCommandBuffer handle)
 {
    item = handle;
@@ -320,6 +310,16 @@ std::vector<Submit> CutBatches(std::span<const Submit> submits, const GetParts& 
 
 } // namespace
 
+VkCommandBuffer GetHandle(VkCommandBuffer item)
+{
+   return item;
+}
+
+VkCommandBuffer GetHandle(const VkCommandBufferSubmitInfo& item)
+{
+   return item.commandBuffer;
+}
+
 const void* FitChain(const VkSubmitInfo& submit, std::span<const uint32_t> places, Utils::Vulkan::Arena& arena)
 {
    const auto* const group = Utils::Vulkan::FindInChain<VkDeviceGroupSubmitInfo>(submit.pNext, VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO);
@@ -355,6 +355,25 @@ std::vector<Submit> CutSplitBatches(const DeviceDispatch& dispatch, std::span<co
       return std::ranges::any_of(std::span(submit.*list, submit.*size), [&](const Item& item) { return !FindParts(dispatch, GetHandle(item)).empty(); });
    });
    return has_split ? GetBatches(submits, [&](VkCommandBuffer command_buffer) { return FindParts(dispatch, command_buffer); }, arena, get_handoff) : std::vector<Submit>();
+}
+
+// A function that the device has and the game asked for, but that Luma has no detour of. Empty if there is none.
+std::string FindUnknownCommand(const DeviceDispatch& dispatch)
+{
+   DeviceState& state = *dispatch.splits;
+   std::scoped_lock lock(state.mutex);
+   if (!state.unknown.empty())
+      return state.unknown;
+   for (const std::string& name : Hooks::Vulkan::GetUnknownCommands(state.checked))
+   {
+      state.checked++;
+      if (dispatch.get_device_proc_addr(dispatch.device, name.c_str()))
+      {
+         state.unknown = name;
+         break;
+      }
+   }
+   return state.unknown;
 }
 } // namespace
 
@@ -422,7 +441,7 @@ std::string GetSplitError(const DeviceDispatch& dispatch, const CommandBuffer& c
       if (std::string error = GetRestoreError(*dispatch.objects, command_buffer, bind_point); !error.empty())
          return error;
    }
-   if (const std::string unknown = Hooks::Vulkan::FindUnknownCommand(dispatch); !unknown.empty())
+   if (const std::string unknown = FindUnknownCommand(dispatch); !unknown.empty())
       return std::format("the game may call {}, which Luma doesn't know", unknown);
    return {};
 }

@@ -26,6 +26,12 @@
     <Link Condition="'$(LumaDllName)' != 'dxgi' and '$(ConfigurationType)' == 'DynamicLibrary'">
       <AdditionalDependencies>dxgi.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+    <!-- The exports are the stubs of these delay-loaded imports: see VulkanExports.cpp -->
+    <Link Condition="'$(LumaDllName)' == 'vulkan-1' and '$(ConfigurationType)' == 'DynamicLibrary'">
+      <ModuleDefinitionFile>$(MSBuildThisFileDirectory)System\Vulkan\VulkanExports.def</ModuleDefinitionFile>
+      <AdditionalDependencies>delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <DelayLoadDLLs>vulkan-1.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
+    </Link>
   </ItemDefinitionGroup>
 
   <ItemGroup>
@@ -50,6 +56,13 @@
     <ClCompile Condition="'$(ConfigurationType)'=='DynamicLibrary'" Include="$(MSBuildThisFileDirectory)System\$(LumaDllFolder)\$(LumaDllFolder)Exports.cpp">
       <ObjectFileName>$(IntDir)Core\</ObjectFileName>
     </ClCompile>
+    <!-- The import library of the system's vulkan-1.dll. Named otherwise, as the linker writes a vulkan-1.lib for Luma's -->
+    <CustomBuild Condition="'$(LumaDllName)'=='vulkan-1' and '$(ConfigurationType)'=='DynamicLibrary'" Include="$(MSBuildThisFileDirectory)System\Vulkan\VulkanExports.def">
+      <Command>lib /nologo /def:"%(FullPath)" /name:vulkan-1.dll /machine:$(PlatformShortName) /out:"$(IntDir)SystemVulkan.lib"</Command>
+      <Message>%(Filename)%(Extension)</Message>
+      <Outputs>$(IntDir)SystemVulkan.lib</Outputs>
+      <LinkObjects>true</LinkObjects>
+    </CustomBuild>
     <!-- The overlay's fonts -->
     <ResourceCompile Include="$(MSBuildThisFileDirectory)UI\Fonts.rc" />
   </ItemGroup>

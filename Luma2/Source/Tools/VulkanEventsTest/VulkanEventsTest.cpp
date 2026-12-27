@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "../VulkanHooksCheck/Fakes.hpp"
 #include "Display/Vulkan/VulkanSurface.hpp"
 #include "Game/Vulkan/VulkanCommandEvents.hpp"
 #include "Game/Vulkan/VulkanDrawEvents.hpp"
@@ -20,12 +21,10 @@ using Game::CommandEvents::Vulkan::CommandEvent;
 using Hooks::Vulkan::DeviceFunctions;
 
 namespace {
-Game::Vulkan::Events events;
 thread_local std::string told; // What the events were given, a part each
 thread_local int depth = 0;
 Shaders::StageSet entry_points; // What a shader is read as
 int read_shaders = 0;
-int failures = 0;
 bool skips = false;
 
 template <typename... Values>
@@ -34,18 +33,6 @@ void Tell(std::format_string<Values...> format, Values&&... values)
    if (depth != 1)
       told += "outside Luma's scope ";
    told += std::format(format, std::forward<Values>(values)...) + ";";
-}
-
-template <typename Handle>
-Handle Make(uintptr_t value)
-{
-   return Handle(value);
-}
-
-template <typename Handle>
-uint64_t Id(Handle handle)
-{
-   return uint64_t(handle);
 }
 
 std::string List(const auto& values, auto&& get)
@@ -86,14 +73,6 @@ void Check(std::string_view name, bool skipped, std::string_view wanted)
       skips = skip && can_skip;                                                    \
       Check(#name, skipped, wanted);                                               \
    }
-
-void Expect(std::string_view what, bool right)
-{
-   if (right)
-      return;
-   failures++;
-   printf("  FAIL %.*s\n", int(what.size()), what.data());
-}
 
 // What a detour's parameter is: an event that edits points it to a copy
 template <typename Value>
@@ -582,11 +561,6 @@ void CheckSurface()
 } // namespace
 
 namespace Luma {
-const Game::Vulkan::Events& Game::Registry::GetVulkanEvents()
-{
-   return events;
-}
-
 std::optional<Shaders::Spirv::Module> Shaders::Spirv::Reflect(std::span<const uint8_t>, std::optional<ShaderStage>)
 {
    read_shaders++;
