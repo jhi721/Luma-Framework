@@ -992,7 +992,7 @@ void CheckSurface(Presenter& main, HWND window)
    CheckDisplayMode(main, window);
    CheckWindowThread(FindGraphicsFamily());
 
-   CheckLostDevice(main, true);
+   CheckLostDevice(main, sizeof(void*) == 8); // The SDK has no 32 bit validation layer
 }
 
 // Without validation, which gives the app and Luma handles of its own and keeps the objects' addresses from the report
