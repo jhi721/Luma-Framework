@@ -275,7 +275,7 @@ void OnCreateShader(ID3D11Device* device, ShaderStage stage, uint32_t hash, std:
    if (State* const state = GetState(device); state && (stage == ShaderStage::Pixel || (stage == ShaderStage::Vertex && !state->config->masks_only)))
    {
       const Shaders::Database::Shader* const record = Shaders::Database::Find(hash);
-      if (!record || record->bytecode.empty())
+      if (!record || record->bytecode.IsEmpty())
       {
          const std::unique_lock lock(state->mutex);
          state->bytecode.try_emplace(hash, bytecode.begin(), bytecode.end());
@@ -497,6 +497,7 @@ struct ShaderCode
 {
    PatchSource source;
    bool from_file = false;
+   Shaders::StoredCode::View original; // What `bytecode` is in, for the game's
    std::span<const uint8_t> bytecode;
 };
 
@@ -520,9 +521,10 @@ ShaderCode FindCode(State& state, uint32_t hash, bool vertex)
       code.bytecode = code.source->bytecode;
       return code;
    }
-   if (const Shaders::Database::Shader* const record = Shaders::Database::Find(hash); record && !record->bytecode.empty())
+   if (const Shaders::Database::Shader* const record = Shaders::Database::Find(hash); record && !record->bytecode.IsEmpty())
    {
-      code.bytecode = record->bytecode;
+      code.original = record->bytecode.Read();
+      code.bytecode = code.original;
       return code;
    }
    const std::shared_lock lock(state.mutex);

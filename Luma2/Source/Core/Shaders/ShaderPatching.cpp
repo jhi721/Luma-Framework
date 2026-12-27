@@ -94,9 +94,9 @@ bool has_spirv_recipes = false; // Or, in Development builds, may get some while
 std::atomic<bool> loaded = true;
 
 #if DEVELOPMENT || TEST
-std::string GetDumpName(const Database::Shader& shader)
+std::string GetDumpName(const Database::Shader& shader, std::span<const uint8_t> bytecode)
 {
-   return std::format("0x{:08X}.patched{}{}.{}", shader.hash, shader.target.empty() ? "" : ".", shader.target, Spirv::IsSpirv(shader.bytecode) ? "spv" : "cso");
+   return std::format("0x{:08X}.patched{}{}.{}", shader.hash, shader.target.empty() ? "" : ".", shader.target, Spirv::IsSpirv(bytecode) ? "spv" : "cso");
 }
 
 // The patched shader next to the game's dumps
@@ -107,35 +107,35 @@ void Dump(const Database::Shader& shader, std::span<const uint8_t> bytecode)
    const std::filesystem::path directory = System::Paths::GetShaderDump();
    std::error_code error;
    std::filesystem::create_directories(directory, error);
-   std::ofstream stream(directory / GetDumpName(shader), std::ios::binary | std::ios::trunc);
+   std::ofstream stream(directory / GetDumpName(shader, bytecode), std::ios::binary | std::ios::trunc);
    stream.write(reinterpret_cast<const char*>(bytecode.data()), std::streamsize(bytecode.size()));
 }
 #endif
 
-// The game's bytecode patch on `shader`: its container with the new instructions, empty if the game left it as it is
-std::vector<uint8_t> RunCallback(BytecodePatcher patcher, const Database::Shader& shader)
+// The game's bytecode patch on `shader`, whose code is `bytecode`: its container with the new instructions, empty if the game left it as it is
+std::vector<uint8_t> RunCallback(BytecodePatcher patcher, const Database::Shader& shader, std::span<const uint8_t> bytecode)
 {
-   if (Spirv::IsSpirv(shader.bytecode))
+   if (Spirv::IsSpirv(bytecode))
    {
-      std::optional<std::vector<uint8_t>> patched = patcher(shader.stage, shader.hash, shader.bytecode, shader.bytecode);
+      std::optional<std::vector<uint8_t>> patched = patcher(shader.stage, shader.hash, bytecode, bytecode);
       // A module with several entry points is offered as each of its stages, until the game patches it
       for (size_t i = 0; !patched && i < STAGE_COUNT; i++)
       {
          if (const ShaderStage stage = ShaderStage(i); stage != shader.stage && shader.stages.Has(stage))
-            patched = patcher(stage, shader.hash, shader.bytecode, shader.bytecode);
+            patched = patcher(stage, shader.hash, bytecode, bytecode);
       }
       if (!patched || Spirv::IsSpirv(*patched))
          return std::move(patched).value_or(std::vector<uint8_t>());
       Log::Error("Shaders: the game's patch of 0x{:08X} isn't a SPIR-V module, it's ignored", shader.hash);
       return {};
    }
-   const std::span<const uint8_t> code = Container::GetProgramCode(shader.bytecode);
+   const std::span<const uint8_t> code = Container::GetProgramCode(bytecode);
    if (code.empty())
       return {};
-   const std::optional<std::vector<uint8_t>> patched = patcher(shader.stage, shader.hash, code, shader.bytecode);
+   const std::optional<std::vector<uint8_t>> patched = patcher(shader.stage, shader.hash, code, bytecode);
    if (!patched)
       return {};
-   std::vector<uint8_t> container = Container::ReplaceProgramCode(shader.bytecode, *patched);
+   std::vector<uint8_t> container = Container::ReplaceProgramCode(bytecode, *patched);
    if (container.empty())
       Log::Error("Shaders: the game's patch of 0x{:08X} isn't a whole number of tokens, it's ignored", shader.hash);
    return container;
@@ -645,7 +645,7 @@ struct ChainResult
    std::string report;
 };
 
-ChainResult RunChain(const Database::Shader& shader, const Chain& chain, ShaderModel model, bool sync)
+ChainResult RunChain(const Database::Shader& shader, std::span<const uint8_t> game_code, const Chain& chain, ShaderModel model, bool sync)
 {
    ChainResult result;
    std::string chain_key = std::format("dxp {}", DXP_VERSION_STRING);
@@ -702,7 +702,7 @@ ChainResult RunChain(const Database::Shader& shader, const Chain& chain, ShaderM
          else if (level == dxp::LogLevel::Warning)
             Log::Warning("Shaders: recipe {} on 0x{:08X}: {}", identity, hash, message);
       };
-      const std::span<const uint8_t> input = code.empty() ? std::span<const uint8_t>(shader.bytecode) : std::span<const uint8_t>(code);
+      const std::span<const uint8_t> input = code.empty() ? game_code : std::span<const uint8_t>(code);
       std::expected<dxp::RecipeReport, std::string> report;
       try
       {
@@ -870,26 +870,28 @@ Outcome Patch(const Database::Shader& shader, const Job& job)
    PatchInfo& info = outcome.info;
    info.hash = shader.hash;
    info.stage = shader.stage;
-   if (shader.bytecode.empty())
+   const StoredCode::View view = shader.bytecode.Read();
+   const std::span<const uint8_t> game_code = view;
+   if (game_code.empty())
       return outcome;
    // The game's patches win over recipes. The sync one runs here too when everything is patched again (a load).
    std::vector<uint8_t> bytecode;
    if (options.patch_sync)
-      bytecode = RunCallback(options.patch_sync, shader);
+      bytecode = RunCallback(options.patch_sync, shader, game_code);
    if (bytecode.empty() && !job.sync && options.patch_async)
-      bytecode = RunCallback(options.patch_async, shader);
+      bytecode = RunCallback(options.patch_async, shader, game_code);
    info.callback = !bytecode.empty();
    outcome.considered = info.callback;
 #if LUMA_USE_DXP
    if (bytecode.empty() && job.chain && !job.chain->empty())
    {
       ShaderModel model = ShaderModel::Spirv;
-      if (!Spirv::IsSpirv(shader.bytecode))
+      if (!Spirv::IsSpirv(game_code))
       {
-         const std::optional<Container::Program> program = Container::GetProgram(shader.bytecode);
+         const std::optional<Container::Program> program = Container::GetProgram(game_code);
          model = program && program->dxil ? ShaderModel::Sm6 : ShaderModel::Sm5;
       }
-      ChainResult result = RunChain(shader, *job.chain, model, job.sync);
+      ChainResult result = RunChain(shader, game_code, *job.chain, model, job.sync);
       outcome.has_async = result.has_async;
       outcome.considered = result.ran;
       info.cached = result.cached;
@@ -914,7 +916,7 @@ Outcome Patch(const Database::Shader& shader, const Job& job)
    if (job.api == Api::Vulkan)
    {
       const std::optional<Spirv::Module> module = Spirv::Reflect(bytecode);
-      const std::optional<Spirv::Module> original = Spirv::Reflect(shader.bytecode);
+      const std::optional<Spirv::Module> original = Spirv::Reflect(game_code);
       if (!module || !original)
       {
          info.error = "The patch isn't SPIR-V";
@@ -1152,7 +1154,7 @@ bool IsNeeded()
 
 void TrackShader(Store& store, const Database::Shader& shader)
 {
-   if (!needed || shader.bytecode.empty())
+   if (!needed || shader.bytecode.IsEmpty())
       return;
    State& state = store.patching;
    std::unique_lock lock(state.shaders_mutex);

@@ -224,7 +224,7 @@ std::shared_ptr<const CompiledShader> GetPurple(const Database::Shader& shader, 
    const auto [it, added] = made_shaders.try_emplace({shader.hash, stage});
    if (added)
    {
-      if (const std::expected<std::vector<uint32_t>, std::string> words = MakePurple(GetWords(shader.bytecode), stage))
+      if (const std::expected<std::vector<uint32_t>, std::string> words = MakePurple(GetWords(shader.bytecode.Read()), stage))
       {
          const auto bytes = std::span(reinterpret_cast<const uint8_t*>(words->data()), words->size() * sizeof(uint32_t));
          it->second.compiled = std::make_shared<const CompiledShader>(CompiledShader{.bytecode = {bytes.begin(), bytes.end()}, .is_patch = true});

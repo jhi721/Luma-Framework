@@ -62,10 +62,12 @@ std::vector<uint32_t> Patch(State& state, std::span<const uint32_t> game_code, s
    const Stages stages = FindStages(game_code);
    if (!stages.vertex && !stages.pixel)
       return {};
-   const uint32_t hash = Utils::Hash::CRC32({reinterpret_cast<const uint8_t*>(game_code.data()), game_code.size_bytes()});
+   const std::span<const uint8_t> bytecode(reinterpret_cast<const uint8_t*>(game_code.data()), game_code.size_bytes());
+   const uint32_t hash = Utils::Hash::CRC32(bytecode);
+   const Shaders::StoredCode kept = Shaders::KeepCode(hash, bytecode);
    {
       std::scoped_lock lock(state.shaders_mutex);
-      state.shaders.try_emplace(hash, game_code.begin(), game_code.end());
+      state.shaders.try_emplace(hash, kept);
       if (stages.vertex && stages.reads_draw_index)
          state.draw_index_readers.insert(hash);
       if (stages.writes_depth)
@@ -263,9 +265,15 @@ Reads GetReads(const Shaders::Patching::SpirvMotionVectors& patched, std::span<c
 // Empty when it isn't known
 std::vector<uint32_t> FindCode(State& state, uint32_t hash)
 {
-   std::scoped_lock lock(state.shaders_mutex);
-   const auto it = state.shaders.find(hash);
-   return it != state.shaders.end() ? it->second : std::vector<uint32_t>();
+   Shaders::StoredCode code;
+   {
+      std::scoped_lock lock(state.shaders_mutex);
+      if (const auto it = state.shaders.find(hash); it != state.shaders.end())
+         code = it->second;
+   }
+   const Shaders::StoredCode::View view = code.Read();
+   const std::span<const uint32_t> words = Spirv::GetWords(view);
+   return {words.begin(), words.end()};
 }
 
 // Of the pixel shader that is patched, empty when it isn't known
@@ -593,7 +601,7 @@ void PatchCopy(State* state, PipelineCopy& copy)
    if (!state)
       return;
    for (VkPipelineShaderStageCreateInfo& stage : copy.stages)
-      PatchStage(*state, stage, copy.arena);
+      PatchStage(*state, stage, copy.code_arena);
 }
 
 std::shared_ptr<const Layout> CreateLayout(State* state, const VkPipelineLayoutCreateInfo& info, VkDescriptorSetLayoutCreateFlags flags)

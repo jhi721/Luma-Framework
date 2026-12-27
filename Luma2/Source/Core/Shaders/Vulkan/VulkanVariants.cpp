@@ -114,7 +114,7 @@ struct ModuleCode
 struct IdentifiedCode
 {
    ModuleCode code;
-   std::vector<uint32_t> words; // Empty when Shaders::Database has them
+   StoredCode words;
 };
 
 struct GameModule
@@ -670,7 +670,10 @@ std::expected<Created, std::string> Create(const DeviceState& state, const GameP
    if (!IsEmpty(key) && !copy.left_out.empty())
       return std::unexpected(copy.left_out);
    Hooks::Scope::Guard scope;
-   std::vector<VkPipelineShaderStageCreateInfo> stages = copy.stages;
+   LoadedStages loaded(copy);
+   if (!loaded.error.empty())
+      return std::unexpected(std::move(loaded.error));
+   std::vector<VkPipelineShaderStageCreateInfo>& stages = loaded.stages;
    std::vector<VkShaderModule> modules;
    VkResult result = VK_SUCCESS;
    for (VkPipelineShaderStageCreateInfo& stage : stages)
@@ -735,13 +738,22 @@ std::expected<Created, std::string> CreateLinked(const DeviceState& state, const
    VkPipeline output_library = VK_NULL_HANDLE;
    if (link.output_index < libraries.size())
    {
-      GraphicsInfo library(*link.output, link.output->stages, output);
+      const LoadedStages loaded(*link.output);
+      if (!loaded.error.empty())
+         return std::unexpected(loaded.error);
+      GraphicsInfo library(*link.output, loaded.stages, output);
       add_subsets(library.info, link.output->subsets);
       if (const VkResult result = state.functions.CreateGraphicsPipelines(state.device, VK_NULL_HANDLE, 1, &library.info, nullptr, &output_library); result != VK_SUCCESS)
          return std::unexpected(std::format("the driver refused its library ({})", int32_t(result)));
       libraries[link.output_index] = output_library;
    }
-   GraphicsInfo own(*link.own, link.own->stages, output_library != VK_NULL_HANDLE ? Output() : output);
+   const LoadedStages loaded_own(*link.own);
+   if (!loaded_own.error.empty())
+   {
+      state.functions.DestroyPipeline(state.device, output_library, nullptr);
+      return std::unexpected(loaded_own.error);
+   }
+   GraphicsInfo own(*link.own, loaded_own.stages, output_library != VK_NULL_HANDLE ? Output() : output);
    add_subsets(own.info, link.own->subsets);
    const VkPipelineLibraryCreateInfoKHR linked = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR, .pNext = own.info.pNext, .libraryCount = uint32_t(libraries.size()), .pLibraries = libraries.data()};
@@ -1115,21 +1127,12 @@ bool CanPushLuma(DeviceState& state, VkCommandBuffer command_buffer, VkPipelineB
    return false;
 }
 
-// Empty when the game never showed it. Valid while the device lives.
-std::span<const uint32_t> FindIdentified(DeviceState& state, std::string_view identifier)
+// Empty when the game never showed it
+StoredCode FindIdentified(DeviceState& state, std::string_view identifier)
 {
-   uint32_t hash = 0;
-   {
-      std::scoped_lock lock(state.objects_mutex);
-      const auto it = state.identified.find(std::string(identifier));
-      if (it == state.identified.end())
-         return {};
-      if (!it->second.words.empty())
-         return it->second.words;
-      hash = it->second.code.hash;
-   }
-   const Database::Shader* shader = Database::Find(hash);
-   return shader ? Spirv::GetWords(shader->bytecode) : std::span<const uint32_t>();
+   std::scoped_lock lock(state.objects_mutex);
+   const auto it = state.identified.find(std::string(identifier));
+   return it != state.identified.end() ? it->second.words : StoredCode();
 }
 
 // The code it has in place of modules, or of their identifiers, is patched as the game's pipeline's was. The modules already are.
@@ -1141,7 +1144,8 @@ void SetCopy(DeviceState& state, auto& target, std::expected<std::unique_ptr<Pip
          AddCode(**copy, [&state](std::string_view identifier) { return FindIdentified(state, identifier); });
       MotionVectors::PatchCopy(state.motion_vectors.get(), **copy);
       if (state.upgrades)
-         Resources::Upgrade::Vulkan::PatchInlineCode(*state.upgrades, (*copy)->stages, (*copy)->arena);
+         Resources::Upgrade::Vulkan::PatchInlineCode(*state.upgrades, (*copy)->stages, (*copy)->code_arena);
+      StoreCode(**copy);
       target.copy = std::move(*copy);
    }
    else
@@ -1364,11 +1368,9 @@ void OnIdentifyModule(const DeviceDispatch& dispatch, std::string_view identifie
    if (!dispatch.variants)
       return;
    IdentifiedCode added = {.code = ReadCode(*dispatch.variants, info)};
-   const Database::Shader* tracked = Database::Find(added.code.hash);
-   if (dispatch.variants->takes_inline_code && (!tracked || tracked->bytecode.empty()))
-      added.words.assign(info.pCode, info.pCode + info.codeSize / sizeof(uint32_t));
+   if (dispatch.variants->takes_inline_code)
+      added.words = KeepCode(added.code.hash, {reinterpret_cast<const uint8_t*>(info.pCode), info.codeSize});
    std::scoped_lock lock(dispatch.variants->objects_mutex);
-   // The first stays: copies point to its words
    dispatch.variants->identified.try_emplace(std::string(identifier), std::move(added));
 }
 

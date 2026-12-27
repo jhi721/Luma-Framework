@@ -59,7 +59,7 @@ std::string DescribeShaders()
    {
       hashes.push_back(std::format("\"0x{:08X} {}\"", shader->hash, shader->target));
       targets[shader->target.empty() ? "unknown" : shader->target]++;
-      const std::optional<Shaders::Container::Program> program = Shaders::Container::GetProgram(shader->bytecode);
+      const std::optional<Shaders::Container::Program> program = Shaders::Container::GetProgram(shader->bytecode.Read());
       dxil += program && program->dxil;
    }
    text += std::format("  \"shader_targets\": {},\n  \"dxil_shaders\": {},\n", ToObject(targets), dxil);

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
+#include "Shaders/ShaderCode.hpp"
 #include "Shaders/ShaderSpirv.hpp"
 #include "Tracking/Vulkan/VulkanObjects.hpp"
 #include "Utils/Vulkan/VulkanArena.hpp"
@@ -27,6 +28,7 @@ constexpr VkGraphicsPipelineLibraryFlagsEXT ALL_SUBSETS = VK_GRAPHICS_PIPELINE_L
 struct PipelineCopy
 {
    Arena arena;
+   Arena code_arena; // The code of `stages`, until StoreCode
    bool compute = false;
    // The one that isn't `compute` is unused
    VkGraphicsPipelineCreateInfo graphics = {}; // Without the pointers and handles of the subsets it hasn't
@@ -35,7 +37,8 @@ struct PipelineCopy
    // The dynamic rendering formats, out of `graphics`' chain: some pipelines are made with others
    std::optional<VkPipelineRenderingCreateInfo> rendering;
    VkComputePipelineCreateInfo compute_info = {};
-   std::vector<VkPipelineShaderStageCreateInfo> stages;
+   std::vector<VkPipelineShaderStageCreateInfo> stages; // Without the code that `stored_code` has: see LoadedStages
+   std::vector<StoredCode> stored_code; // By stage
    // How it reads its descriptors, sets without either
    bool uses_descriptor_buffers = false;
    bool uses_descriptor_heaps = false;
@@ -63,9 +66,28 @@ struct UsedState
 // The error says why it can't be made again
 std::expected<std::unique_ptr<PipelineCopy>, std::string> CopyPipeline(const VkGraphicsPipelineCreateInfo& info, UsedState used);
 std::expected<std::unique_ptr<PipelineCopy>, std::string> CopyPipeline(const VkComputePipelineCreateInfo& info);
-// Puts the code that `find` knows in place of the identifiers of its shaders: a driver only has to know those of pipelines it has cached. The code
-// isn't copied. Empty for one that isn't known.
-void AddCode(PipelineCopy& copy, const std::function<std::span<const uint32_t>(std::string_view identifier)>& find);
+// Puts the code that `find` knows in place of the identifiers of its shaders: a driver only has to know those of pipelines it has cached.
+// Empty for one that isn't known.
+void AddCode(PipelineCopy& copy, const std::function<StoredCode(std::string_view identifier)>& find);
+// Moves the code in the copy's stages to where all the copies share it, once it's patched
+void StoreCode(PipelineCopy& copy);
+
+// A copy's stages with their code, for the driver's call
+struct LoadedStages
+{
+   explicit LoadedStages(const PipelineCopy& copy);
+   // `stages` points into it
+   LoadedStages(const LoadedStages&) = delete;
+   LoadedStages& operator=(const LoadedStages&) = delete;
+
+   std::vector<VkPipelineShaderStageCreateInfo> stages;
+   std::string error; // Empty if all of the code is there
+
+private:
+   std::vector<StoredCode::View> code;
+   std::vector<VkShaderModuleCreateInfo> infos;
+};
+
 // The whole pipeline that a linked one stands for: `parts` are its own copy, then its libraries'
 std::unique_ptr<PipelineCopy> MergePipeline(std::vector<std::shared_ptr<const PipelineCopy>> parts);
 } // namespace Vulkan
