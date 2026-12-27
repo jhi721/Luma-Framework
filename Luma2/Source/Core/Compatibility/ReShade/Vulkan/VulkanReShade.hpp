@@ -30,6 +30,8 @@ enum class LayerOrder : uint8_t
 
 // ReShade is a layer in this game, not hooks of DXGI
 bool IsLayerGame();
+// Whether Luma adds the ReShade next to it to the game's instances (LayerRequest)
+bool AddsLayer();
 // Hooks the entry points of its layer. Once per module, also from the loader notification (before its DllMain).
 void HookModule(HMODULE module);
 void OnModuleUnloaded(const void* base);

@@ -1067,6 +1067,12 @@ DrawResult OnFrameGenerationCall(const Game::Vulkan::Call& call)
    return DrawResult::None;
 }
 
+extern "C" __declspec(dllexport) uint64_t LumaFrameCount()
+{
+   const DeviceData* const data = Devices::Find(device);
+   return data ? data->GetFrameInfo().timing.frame_index : 0;
+}
+
 extern "C" __declspec(dllexport) const char* LumaFrameGenerationState()
 {
    static std::string result;

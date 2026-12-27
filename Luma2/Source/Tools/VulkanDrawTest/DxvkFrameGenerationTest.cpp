@@ -1,12 +1,15 @@
 // Luma's frame generation in a D3D11 app on DXVK's d3d11.dll and dxgi.dll, which waits for its presents where the device lets it. Each frame has a color
 // of its own, so the images that reach the driver (PresentLayer.cpp) tell which frame each is of. A present, or a wait for the swapchain, that doesn't
 // come back in ten seconds ends the app.
-// Usage: DxvkFrameGenerationTest.exe <the module's vulkan-1.dll> fsr|xess|dlssg|off|later|laterdevice|vsync30|vsync5|offvsync30|output [SDR|HDR10|scRGB]. The last one
-// is given where Luma presents through a DXGI swapchain of its own, as NVIDIA's driver breaks HDR in DXVK's: the run's output, which that must have.
-// "output": what a game does with its window, and what can go wrong with that swapchain. "off": frame generation is off at the start. "later":
-// DLSS-G is picked while the app runs, and DXVK's instance outlives the device. "laterdevice": the same with FSR FG, and the next device generates. "vsync": only VSync on
-// and off with FSR's, every so many frames, and new sizes, under the validation layer (DXVK_DEBUG=validation), whose errors end the app. After its steps it
-// presents until its stdin closes, and does some of it again on another device. Exit code: the failures.
+// Usage: DxvkFrameGenerationTest.exe <the module's vulkan-1.dll> <mode> [SDR|HDR10|scRGB]. The output is given where Luma has to present it through a DXGI
+// swapchain of its own, as NVIDIA's driver breaks HDR in DXVK's. The modes:
+// - "fsr", "xess", "dlssg": the provider that generates. "off": frame generation is off at the start.
+// - "later": DLSS-G is picked while the app runs, and DXVK's instance outlives the device. "laterdevice": the same with FSR FG, and the next device generates.
+// - "vsync30", "vsync5", "offvsync30": only VSync on and off with FSR's, every so many frames, and new sizes, under the validation layer
+//   (DXVK_DEBUG=validation), whose errors end the app.
+// - "output": what a game does with its window, and what can go wrong with Luma's own swapchain.
+// - "windows": the game leaves one window's swapchain and presents from another, in a mod without frame generation.
+// After its steps it presents until its stdin closes, and does some of it again on another device. Exit code: the failures.
 
 #include <algorithm>
 #include <array>
@@ -36,6 +39,7 @@
 #include "CrashReport.hpp"
 #include "DxgiCapture.hpp"
 #include "PresentLayer.hpp"
+#include "ReShadeLayer.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -158,6 +162,9 @@ public:
       Check(device->CreateUnorderedAccessView(texture.Get(), nullptr, &view), "CreateUnorderedAccessView");
    }
 
+   // Another window's, on the same device
+   Presenter(HWND window, const Presenter& other) : window(window), device(other.device), context(other.context), shader(other.shader), view(other.view) {}
+
    ~Presenter() { DestroySwapchain(); }
 
    Presenter(const Presenter&) = delete;
@@ -254,30 +261,30 @@ int FindFrame(const std::array<int, 3>& color)
 int FindHdrFrame(const PresentedImage& image)
 {
    constexpr double PAPER_WHITE_NITS = 203.0;
-   std::array<double, 3> nits = {}; // Of BT.709
+   std::array<double, 3> bt709_nits = {};
    if (image.color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT && image.format == VK_FORMAT_R16G16B16A16_SFLOAT)
    {
       const uint32_t* const texel = image.pixels + size_t(image.extent.width * 10 + 10) * 2;
       for (uint32_t i = 0; i < 3; i++)
-         nits[i] = DirectX::PackedVector::XMConvertHalfToFloat(uint16_t(texel[i / 2] >> i % 2 * 16)) * 80.0;
+         bt709_nits[i] = DirectX::PackedVector::XMConvertHalfToFloat(uint16_t(texel[i / 2] >> i % 2 * 16)) * 80.0;
    }
    else if (image.color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT && image.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
    {
       constexpr double TO_BT709[3][3] = {{1.660491, -0.587641, -0.072850}, {-0.124550, 1.132900, -0.008349}, {-0.018151, -0.100579, 1.118730}};
-      std::array<double, 3> wide = {};
+      std::array<double, 3> bt2020_nits = {};
       for (uint32_t i = 0; i < 3; i++)
       {
          const double power = std::pow((image.pixels[image.extent.width * 10 + 10] >> i * 10 & 0x3FF) / 1023.0, 1.0 / 78.84375);
-         wide[i] = 10000.0 * std::pow(std::max(power - 0.8359375, 0.0) / (18.8515625 - 18.6875 * power), 1.0 / 0.1593017578125);
+         bt2020_nits[i] = 10000.0 * std::pow(std::max(power - 0.8359375, 0.0) / (18.8515625 - 18.6875 * power), 1.0 / 0.1593017578125);
       }
       for (uint32_t i = 0; i < 9; i++)
-         nits[i / 3] += TO_BT709[i / 3][i % 3] * wide[i % 3];
+         bt709_nits[i / 3] += TO_BT709[i / 3][i % 3] * bt2020_nits[i % 3];
    }
    else
       return -1;
    std::array<int, 3> color = {};
    for (uint32_t i = 0; i < 3; i++)
-      color[i] = int(std::lround(std::pow(std::max(nits[i], 0.0) / PAPER_WHITE_NITS, 1.0 / 2.2) * 255.0));
+      color[i] = int(std::lround(std::pow(std::max(bt709_nits[i], 0.0) / PAPER_WHITE_NITS, 1.0 / 2.2) * 255.0));
    return FindFrame(color);
 }
 
@@ -305,10 +312,11 @@ int main(int argc, char** argv)
    const uint32_t switch_frames = mode == "vsync30" ? 30 : mode == "vsync5" ? 5
                                                                             : 0;
    const bool later = mode == "later" || mode == "laterdevice";
-   if (mode != "fsr" && mode != "xess" && mode != "dlssg" && mode != "off" && mode != "output" && !later && switch_frames == 0)
-      Fail("usage: <the module's vulkan-1.dll> fsr|xess|dlssg|off|later|laterdevice|vsync30|vsync5|offvsync30|output [the output]", 0);
+   if (mode != "fsr" && mode != "xess" && mode != "dlssg" && mode != "off" && mode != "output" && mode != "windows" && !later && switch_frames == 0)
+      Fail("usage: <the module's vulkan-1.dll> fsr|xess|dlssg|off|later|laterdevice|vsync30|vsync5|offvsync30|output|windows [the output]", 0);
    const bool any_device = mode == "fsr" || mode == "xess"; // Streamline has one per process
-   SetEnvironmentVariableA("LUMA_TEST_FRAME_GENERATION", "1"); // The module's option
+   if (mode != "windows")
+      SetEnvironmentVariableA("LUMA_TEST_FRAME_GENERATION", "1"); // The module's option
    const HMODULE luma = LoadLibraryA(argv[1]); // Before Vulkan is loaded, as a proxy dll of a game is
    if (mode == "xess" || !output.empty())
    {
@@ -365,7 +373,7 @@ int main(int argc, char** argv)
    const auto check_order = [&](this const auto& self, Presenter& presenter, const char* what, bool generates, uint32_t KEPT = 40, int tries = 3) {
       step = what;
       capture(KEPT, presenter.width);
-      DxgiCapture::Capture(KEPT, presenter.width);
+      DxgiCapture::Capture(KEPT, presenter.width, 16); // FindFrame reads the 11th: whole ones of a 4K display don't fit into a 32 bit app
       const size_t first = presenter.starts.size();
       for (uint32_t i = 0; i < 2 * KEPT; i++)
          presenter.Present();
@@ -447,6 +455,24 @@ int main(int argc, char** argv)
       present(presenter, 60);
       Report(presenter.longest_ms < limit_ms, what, "the longest of 60 presents took " + std::to_string(presenter.longest_ms) + " ms");
    };
+   constexpr std::pair<uint32_t, uint32_t> SIZES[] = {{800, 450}, {560, 320}, {721, 403}, {640, 360}};
+   const auto check_sizes = [&](Presenter& presenter, bool is_generating) {
+      static std::list<std::string> names; // `step` keeps them
+      for (const uint32_t interval : {1, 0})
+      {
+         presenter.interval = interval;
+         for (const auto& [width, height] : SIZES)
+         {
+            presenter.Resize(width, height);
+            const std::string& what = names.emplace_back("resized to " + std::to_string(width) + (interval ? "" : " without VSync"));
+            if (is_generating)
+               expect(presenter, what.c_str(), on, window);
+            else
+               present(presenter, 12);
+            check_order(presenter, names.emplace_back(what + ", the images").c_str(), is_generating, 12);
+         }
+      }
+   };
    const auto check_environment = [](const char* what) { Report(GetEnvironmentVariableW(L"DXVK_ENABLE_NVAPI", nullptr, 0) == 0, what, "DXVK_ENABLE_NVAPI"); };
    ComPtr<IDXGIFactory1> kept_factory; // And with it DXVK's instance
    if (later)
@@ -478,23 +504,7 @@ int main(int argc, char** argv)
                presenter.Present();
          }
          // With frames DXVK and FSR's threads have yet to present, whose swapchain is out of date
-         static std::list<std::string> names; // `step` keeps them
-         constexpr std::pair<uint32_t, uint32_t> SIZES[] = {{800, 450}, {560, 320}, {720, 400}, {640, 360}};
-         for (const uint32_t interval : {1, 0})
-         {
-            presenter.interval = interval;
-            for (const auto& [width, height] : SIZES)
-            {
-               presenter.Resize(width, height);
-               const std::string& what = names.emplace_back("resized to " + std::to_string(width) + (interval ? "" : " without VSync"));
-               if (generates)
-                  expect(presenter, what.c_str(), on, window);
-               else
-                  for (uint32_t i = 0; i < 12; i++)
-                     presenter.Present();
-               check_order(presenter, names.emplace_back(what + ", the images").c_str(), generates, 12);
-            }
-         }
+         check_sizes(presenter, generates);
          step = "many sizes";
          for (uint32_t i = 0; i < 12; i++)
          {
@@ -543,48 +553,47 @@ int main(int argc, char** argv)
          present(presenter, 60);
          const double unsynced = get_rate();
          Report(unsynced > synced * 1.5, "the rate without VSync", std::to_string(unsynced) + " fps");
-         static std::list<std::string> names; // `step` keeps them
-         constexpr std::pair<uint32_t, uint32_t> SIZES[] = {{800, 450}, {560, 320}, {721, 403}, {640, 360}};
-         for (const uint32_t interval : {1, 0})
+         check_sizes(presenter, false);
+         if (output == "SDR") // The same for each output
          {
-            presenter.interval = interval;
-            for (const auto& [width, height] : SIZES)
+            step = "many sizes";
+            for (uint32_t i = 0; i < 24; i++)
             {
-               presenter.Resize(width, height);
-               check_order(presenter, names.emplace_back("resized to " + std::to_string(width) + (interval ? "" : " without VSync")).c_str(), false, 12);
+               presenter.interval = i / 2 % 2;
+               presenter.Resize(SIZES[i % 4].first, SIZES[i % 4].second);
+               present(presenter, i % 4);
             }
+            presenter.interval = 1;
+            check_order(presenter, "the images after many sizes", false);
+            const auto set_extent = reinterpret_cast<PresentLayerSetSurfaceExtent>(GetProcAddress(GetModuleHandleW(L"PresentLayer.dll"), "SetSurfaceExtent"));
+            if (!set_extent)
+               Fail("SetSurfaceExtent", 0);
+            set_extent({560, 320});
+            presenter.Resize(720, 400);
+            check_order(presenter, "a window that got another size before its swapchain was there", false);
+            ShowWindow(window, SW_MINIMIZE);
+            check_longest(presenter, "minimized", 1500);
+            ShowWindow(window, SW_RESTORE);
+            TakeFocus(window);
+            check_order(presenter, "restored", false);
+            TakeFocus(other_window);
+            check_order(presenter, "the focus on another window of the app", false);
+            const HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+            TakeFocus(taskbar);
+            check_longest(presenter, "without the focus", 150);
+            check_order(presenter, "the images without the focus", false);
+            TakeFocus(window);
+            DxgiCapture::outcome = DxgiCapture::Outcome::Occluded;
+            check_longest(presenter, "a window nobody sees", 150);
+            DxgiCapture::outcome = DxgiCapture::Outcome::Real;
+            check_order(presenter, "seen again", false);
+            DxgiCapture::hold_ms = 20; // The game must not draw to an image that has yet to be copied
+            presenter.interval = 0;
+            check_order(presenter, "a D3D12 queue that lags behind", false);
+            presenter.interval = 1;
+            check_order(presenter, "the same with VSync", false);
+            DxgiCapture::hold_ms = 0;
          }
-         step = "many sizes";
-         for (uint32_t i = 0; i < 24; i++)
-         {
-            presenter.interval = i / 2 % 2;
-            presenter.Resize(SIZES[i % 4].first, SIZES[i % 4].second);
-            present(presenter, i % 4);
-         }
-         presenter.interval = 1;
-         check_order(presenter, "the images after many sizes", false);
-         ShowWindow(window, SW_MINIMIZE);
-         check_longest(presenter, "minimized", 1500);
-         ShowWindow(window, SW_RESTORE);
-         TakeFocus(window);
-         check_order(presenter, "restored", false);
-         TakeFocus(other_window);
-         check_order(presenter, "the focus on another window of the app", false);
-         const HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
-         TakeFocus(taskbar);
-         check_longest(presenter, "without the focus", 150);
-         check_order(presenter, "the images without the focus", false);
-         TakeFocus(window);
-         DxgiCapture::outcome = DxgiCapture::Outcome::Occluded;
-         check_longest(presenter, "a window nobody sees", 150);
-         DxgiCapture::outcome = DxgiCapture::Outcome::Real;
-         check_order(presenter, "seen again", false);
-         DxgiCapture::hold_ms = 20; // The game must not draw to an image that has yet to be copied
-         presenter.interval = 0;
-         check_order(presenter, "a D3D12 queue that lags behind", false);
-         presenter.interval = 1;
-         check_order(presenter, "the same with VSync", false);
-         DxgiCapture::hold_ms = 0;
          step = "fullscreen";
          presenter.Resize(monitor.dmPelsWidth, monitor.dmPelsHeight);
          check_order(presenter, "a window as large as the display", false, 6);
@@ -610,6 +619,19 @@ int main(int argc, char** argv)
          check_order(presenter, "after another device of the app", false);
          check_longest(presenter, "the end of its steps", 150);
       }
+      else if (mode == "windows")
+      {
+         const auto count_frames = reinterpret_cast<uint64_t (*)()>(GetProcAddress(luma, "LumaFrameCount"));
+         if (!count_frames)
+            Fail("LumaFrameCount", 0);
+         present(presenter, 60);
+         Presenter other(other_window, presenter);
+         other.CreateSwapchain(640, 360, false);
+         const uint64_t before = count_frames();
+         present(other, 240);
+         const uint64_t frames = count_frames() - before;
+         Report(frames >= 100, "the frames of another window go on", std::to_string(frames) + " of 240");
+      }
       else if (mode == "off")
       {
          for (int i = 0; i < 60; i++)
@@ -621,6 +643,12 @@ int main(int argc, char** argv)
             presenter.Present();
          check_order(presenter, "turned on without a restart", false);
          check_restart("its status");
+         if (const HMODULE reshade = GetModuleHandleW(L"ReShade64.dll"))
+         {
+            ReShadeSeen seen;
+            reinterpret_cast<ReShadeLayerGetSeen>(GetProcAddress(reshade, "GetSeen"))(&seen);
+            Report(seen.texel != 0, "ReShade's layer gets the presents", "a texel is " + std::to_string(seen.texel));
+         }
       }
       else if (later)
       {
@@ -717,30 +745,61 @@ int main(int argc, char** argv)
    if (mode == "output")
    {
       // The driver's swapchain is in SDR. DXVK's next one tries DXGI again, but not after three failures.
-      for (const bool refuses : {true, false})
       {
          Presenter presenter(window);
          load_layer(); // It goes with the last instance
          presenter.CreateSwapchain(640, 360, true);
-         check_order(presenter, refuses ? "another device" : "a third device", false);
-         if (refuses)
-         {
-            DxgiCapture::refuses_creation = true;
-            presenter.Resize(800, 450);
-         }
-         for (int i = 0; i < 3 && !refuses; i++)
+         check_order(presenter, "another device", false);
+         DxgiCapture::refuses_creation = true;
+         presenter.Resize(800, 450);
+         is_through_dxgi = false;
+         check_order(presenter, "where DXGI refuses a swapchain", false);
+         DxgiCapture::refuses_creation = false;
+         presenter.Resize(720, 400);
+         is_through_dxgi = true;
+         check_order(presenter, "where DXGI makes one again", false);
+      }
+      if (output == "SDR")
+      {
+         Presenter presenter(window);
+         load_layer();
+         const auto remove_device = [&](uint32_t next_width, uint32_t next_height) {
+            Sleep(200); // DXVK presents the last frame on a thread of its own
+            if (!DxgiCapture::RemoveDevice())
+               Fail("RemoveDevice", 0);
+            presenter.DestroySwapchain(); // It would present once more before it makes a resized one
+            presenter.CreateSwapchain(next_width, next_height, false);
+         };
+         presenter.CreateSwapchain(640, 360, false);
+         check_order(presenter, "before its D3D12 device is removed", false);
+         remove_device(800, 450);
+         check_order(presenter, "another swapchain after its D3D12 device was removed", false);
+         DxgiCapture::stalls_next = true;
+         check_longest(presenter, "a D3D12 queue that stands still", 5000);
+         check_order(presenter, "after the queue that stands still", false);
+         if (DxgiCapture::stalls_next)
+            Fail("no queue stood still", 0);
+         remove_device(640, 360);
+         is_through_dxgi = false;
+         check_order(presenter, "after its D3D12 device was removed as the third failure", false);
+         is_through_dxgi = true;
+      }
+      if (output == "SDR")
+      {
+         Presenter presenter(window);
+         load_layer();
+         presenter.CreateSwapchain(640, 360, true);
+         check_order(presenter, "a third device", false);
+         for (int i = 0; i < 3; i++)
          {
             DxgiCapture::LoseDevice();
             check_longest(presenter, "a lost D3D12 device, many times", 2500);
             DxgiCapture::outcome = DxgiCapture::Outcome::Real;
          }
          is_through_dxgi = false;
-         check_order(presenter, refuses ? "where DXGI refuses a swapchain" : "after three lost D3D12 devices", false);
-         DxgiCapture::refuses_creation = false;
+         check_order(presenter, "after three lost D3D12 devices", false);
          presenter.Resize(720, 400);
-         is_through_dxgi = refuses;
-         check_order(presenter, refuses ? "where DXGI makes one again" : "the driver's swapchain stays", false);
-         is_through_dxgi = true;
+         check_order(presenter, "the driver's swapchain stays", false);
       }
    }
    else if (any_device || mode == "dlssg" || later)

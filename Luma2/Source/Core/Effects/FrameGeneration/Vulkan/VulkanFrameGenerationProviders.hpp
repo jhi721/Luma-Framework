@@ -77,7 +77,7 @@ public:
    virtual Type GetType() const = 0; // Count when it doesn't generate
 
    // False for the one that only presents: frame generation isn't available then, and it gets no inputs
-   virtual bool Generates() const { return true; }
+   bool Generates() const { return GetType() != Type::Count; }
 
    virtual std::optional<LowLatencyType> GetLowLatency() const = 0;
    virtual const Capabilities& GetCapabilities() const = 0;
@@ -101,6 +101,9 @@ public:
    virtual std::expected<VkSwapchainKHR, std::string> CreateSwapchain(const VkSwapchainCreateInfoKHR& info, HWND window) = 0;
    virtual void DestroySwapchain() = 0;
 
+   // Through a swapchain of DXGI's own, not the driver's
+   virtual bool PresentsInD3D12() const { return false; }
+
    // The layout in which Present takes the images
    virtual VkImageLayout GetPresentLayout() const { return VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; }
 
@@ -123,9 +126,10 @@ public:
    virtual bool TurnOff() = 0;
 };
 
-// What NVIDIA's driver is told of a DXVK instance that DLSS-G or the 64 bit helper may run on, or that Luma presents HDR from through the driver's swapchain, before
-// it's made. Nothing without such a GPU. In any app whose engine is named "DXVK", the driver (610.88) at times doesn't return from a present of Streamline's pacer or of the bridge's presenter, though all it
-// waits for is there. `wants_nvidia`: DXVK is also told not to pass the GPU off as AMD's, after which games can use NVIDIA's own functions too.
+// What NVIDIA's driver is told of a DXVK instance that DLSS-G or the 64 bit helper may run on, or that Luma presents HDR from through the driver's
+// swapchain, before it's made. Nothing without such a GPU. In any app whose engine is named "DXVK", the driver (610.88) at times doesn't return from a present of
+// Streamline's pacer or of the bridge's presenter, though all it waits for is there. `wants_nvidia`: DXVK is also told not to pass the GPU off as AMD's, after
+// which games can use NVIDIA's own functions too.
 std::optional<VkApplicationInfo> AdaptDxvk(const VkApplicationInfo& application, bool wants_nvidia);
 void RestoreDxvk();
 

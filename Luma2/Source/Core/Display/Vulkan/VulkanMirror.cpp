@@ -252,7 +252,7 @@ void ScaleRequest(const DeviceDispatch& dispatch, const VkSwapchainCreateInfoKHR
    if (!dispatch.creation.present_scaling)
       return refuse(StartsScaled() ? "the device has no VK_EXT_swapchain_maintenance1" : "the scale was 1 when the game started");
    if (dispatch.frame_generation)
-      return refuse("frame generation takes its swapchain in the window's");
+      return refuse("Luma's own swapchain, or frame generation's, has the window's");
    if (Utils::Vulkan::FindInChain<VkSwapchainPresentScalingCreateInfoEXT>(request.info.pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_EXT))
       return refuse("the game scales it");
    VkSurfacePresentScalingCapabilitiesEXT scaling = {.sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_EXT};

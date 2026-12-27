@@ -55,17 +55,15 @@ enum Texture : uint32_t
    TEXTURE_COUNT
 };
 
-struct SharedTexture
+struct SlotTexture : SharedTexture
 {
-   ComPtr<ID3D12Resource> resource;
-   Imports::AllocatedImage image; // The same, in Vulkan
    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
    VkExtent2D extent = {};
 };
 
 struct Slot
 {
-   std::array<SharedTexture, TEXTURE_COUNT> textures;
+   std::array<SlotTexture, TEXTURE_COUNT> textures;
    VkCommandPool pool = VK_NULL_HANDLE;
    VkCommandBuffer commands = VK_NULL_HANDLE;
    VkFence done = VK_NULL_HANDLE; // Vulkan's work: `rendered` is lost with the D3D12 device
@@ -184,6 +182,8 @@ public:
       active_device = VK_NULL_HANDLE;
    }
 
+   bool PresentsInD3D12() const override { return true; }
+
    VkImageLayout GetPresentLayout() const override { return VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; }
 
    VkResult GetImages(uint32_t* count, VkImage* result) override { return ListImages(frames.images, count, result); }
@@ -191,13 +191,13 @@ public:
    VkResult Acquire(uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t* index) override
    {
       // A present is the first to tell: some games only take it from there, and others only from here
-      if (told_out_of_date && (failed || IsResized()))
+      if (told_out_of_date && (failed || window_size.IsOther()))
          return VK_ERROR_OUT_OF_DATE_KHR;
       if (free_images.empty())
          return timeout == 0 ? VK_NOT_READY : VK_TIMEOUT; // Only a present frees one, and the game can't make one meanwhile
       const uint32_t image = free_images.front();
       const std::scoped_lock lock(acquire_mutex);
-      const VkResult result = SubmitAcquire(*dispatch, acquire_queue, frames.rendered.semaphore.handle, frames.copied[image], semaphore, fence);
+      const VkResult result = SubmitWait(*dispatch, acquire_queue, frames.rendered.semaphore.handle, frames.copied[image], semaphore, fence);
       if (result == VK_SUCCESS)
       {
          *index = image;
@@ -236,7 +236,7 @@ public:
                return resumed;
          }
       }
-      told_out_of_date = failed || IsResized();
+      told_out_of_date = failed || window_size.IsOther();
       return told_out_of_date ? VK_ERROR_OUT_OF_DATE_KHR : VK_SUCCESS;
    }
 
@@ -321,15 +321,12 @@ private:
          return adapter.error();
       if (std::string error = CreateD3D12(*adapter); !error.empty())
          return error;
-      window = game_window;
-      client_size = GetClientSize(window);
+      window_size.Follow(game_window, info.imageExtent);
       extent = info.imageExtent;
       format = info.imageFormat;
       is_hdr = info.imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
       const DXGI_FORMAT shared_format = GetSharedFormat(format);
-      // DXGI's flip model has these
-      constexpr std::array SDR_FORMATS = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM};
-      if (is_hdr ? shared_format != DXGI_FORMAT_R10G10B10A2_UNORM : info.imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR || !std::ranges::contains(SDR_FORMATS, shared_format))
+      if (info.imageColorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT || !FindColorSpace(info.imageColorSpace, shared_format)) // XeSS-FG has no scRGB
          return std::format("it can't present VkFormat {} in color space {}", int32_t(format), int32_t(info.imageColorSpace));
       if (!Imports::CanImport(*instance, dispatch->physical_device, GetSharedImageDesc(shared_format, extent)))
          return std::format("D3D12 can't share images of {}x{} (VkFormat {})", extent.width, extent.height, int32_t(format));
@@ -380,13 +377,13 @@ private:
    {
       parameters = GetPresentParameters(objects.factory.Get(), info.presentMode);
       const DXGI_SWAP_CHAIN_DESC1 desc = GetSwapchainDesc(info, buffer_format, parameters);
-      auto created = Adapters::CreateSwapchain(xess, {.factory = objects.factory.Get(), .queue = objects.queue.Get(), .window = window, .desc = &desc});
+      auto created = Adapters::CreateSwapchain(xess, {.factory = objects.factory.Get(), .queue = objects.queue.Get(), .window = window_size.window, .desc = &desc});
       if (!created)
          return created.error();
       if (const HRESULT result = created->As(&swapchain); FAILED(result))
          return result;
       // Alt+Enter is the game's
-      objects.factory->MakeWindowAssociation(window, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+      objects.factory->MakeWindowAssociation(window_size.window, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
       return swapchain->SetColorSpace1(is_hdr ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
    }
 
@@ -442,8 +439,6 @@ private:
 
    // ---- Present ----
 
-   bool IsResized() const { return !AreEqual(GetClientSize(window), client_size); } // DXGI stretches the images and tells nothing
-
    bool WaitForPresent(const Slot& slot)
    {
       const HRESULT result = Display::D3D12::WaitForFence(frames.presented.fence.Get(), slot.presented, fence_event.Get());
@@ -453,35 +448,24 @@ private:
    }
 
    // The slot's, made again when the source is another one. Both devices are done with it.
-   bool UpdateTexture(SharedTexture& texture, VkFormat source_format, VkExtent2D size)
+   bool UpdateTexture(SlotTexture& texture, VkFormat source_format, VkExtent2D size)
    {
       const DXGI_FORMAT wanted = GetSharedFormat(source_format);
       if (texture.resource && texture.format == wanted && AreEqual(texture.extent, size))
          return true;
       texture = {};
-      constexpr D3D12_HEAP_PROPERTIES HEAP = {.Type = D3D12_HEAP_TYPE_DEFAULT};
-      const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-         .Width = size.width,
-         .Height = size.height,
-         .DepthOrArraySize = 1,
-         .MipLevels = 1,
-         .Format = wanted,
-         .SampleDesc = {.Count = 1},
-         .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-      const HRESULT result = wanted == DXGI_FORMAT_UNKNOWN ? E_INVALIDARG : objects.device->CreateCommittedResource(&HEAP, D3D12_HEAP_FLAG_SHARED, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&texture.resource));
-      if (FAILED(result))
+      if (wanted == DXGI_FORMAT_UNKNOWN)
       {
-         Log::Error("FG XeSS-FG: D3D12 refused a shared {}x{} texture (format {}, 0x{:08X})", size.width, size.height, int(wanted), uint32_t(result));
+         Log::Error("FG XeSS-FG: D3D12 has no format for a shared texture (VkFormat {})", int32_t(source_format));
          return false;
       }
-      auto image = Imports::ImportImage(owner, Share(objects.device.Get(), texture.resource.Get()), GetSharedImageDesc(wanted, size));
-      if (!image)
+      auto made = CreateSharedTexture(owner, objects.device.Get(), wanted, GetSharedImageDesc(wanted, size), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+      if (!made)
       {
-         Log::Error("FG XeSS-FG: a shared {}x{} texture couldn't be imported (format {}, {}, {})", size.width, size.height, int(wanted), image.error().step, int32_t(image.error().result));
-         texture = {};
+         Log::Error("FG XeSS-FG: {}", made.error());
          return false;
       }
-      texture.image = std::move(*image);
+      static_cast<SharedTexture&>(texture) = std::move(*made);
       texture.format = wanted;
       texture.extent = size;
       return true;
@@ -502,7 +486,7 @@ private:
          // About 200 MB in 4K. They stay for a menu's frames.
          if (!ShouldGenerate() || !MatchesSelection(GetType(), GetProvider()))
          {
-            for (SharedTexture& input : std::span(slot.textures).subspan(DEPTH))
+            for (SlotTexture& input : std::span(slot.textures).subspan(DEPTH))
                input = {};
          }
          return copies;
@@ -554,16 +538,8 @@ private:
       slot.is_resuming = false;
       if (const VkResult result = dispatch->functions.ResetFences(dispatch->device, 1, &slot.resumed); result != VK_SUCCESS)
          return result;
-      const VkTimelineSemaphoreSubmitInfo timeline = {
-         .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &slot.presented};
-      constexpr VkPipelineStageFlags STAGE = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-      const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-         .pNext = &timeline,
-         .waitSemaphoreCount = 1,
-         .pWaitSemaphores = &frames.presented.semaphore.handle,
-         .pWaitDstStageMask = &STAGE};
       const Hooks::Vulkan::QueueCall call(*dispatch, queue);
-      const VkResult result = dispatch->functions.QueueSubmit(queue, 1, &submit, slot.resumed);
+      const VkResult result = SubmitWait(*dispatch, queue, frames.presented.semaphore.handle, slot.presented, VK_NULL_HANDLE, slot.resumed);
       slot.is_resuming = result == VK_SUCCESS;
       return result;
    }
@@ -571,23 +547,15 @@ private:
    // After the submission that signals `frame`
    HRESULT PresentInD3D12(Slot& slot, uint64_t frame)
    {
-      ComPtr<ID3D12Resource> buffer;
       HRESULT result = objects.queue->Wait(frames.rendered.fence.Get(), frame);
       if (SUCCEEDED(result))
          result = slot.allocator->Reset();
       if (SUCCEEDED(result))
          result = list->Reset(slot.allocator.Get(), nullptr);
       if (SUCCEEDED(result))
-         result = swapchain->GetBuffer(swapchain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&buffer));
+         result = CopyToBackBuffer(list.Get(), swapchain.Get(), slot.textures[FRAME].resource.Get());
       if (FAILED(result))
          return result;
-      ID3D12Resource* const source = slot.textures[FRAME].resource.Get();
-      std::array barriers = {MakeBarrier(source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE), MakeBarrier(buffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)};
-      list->ResourceBarrier(UINT(barriers.size()), barriers.data());
-      list->CopyResource(buffer.Get(), source);
-      for (D3D12_RESOURCE_BARRIER& barrier : barriers)
-         std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-      list->ResourceBarrier(UINT(barriers.size()), barriers.data());
       const auto get = [&](Texture texture) { return has_texture[texture] ? slot.textures[texture].resource.Get() : nullptr; };
       const D3D12::FrameInputs inputs = {.command_list = list.Get(),
          .constants = request->inputs.constants,
@@ -626,8 +594,7 @@ private:
    std::vector<Frames> unfinished; // Of old swapchains, with Vulkan's work that didn't end in time
 
    // ---- The swapchain's ----
-   HWND window = nullptr;
-   VkExtent2D client_size = {}; // The window's then
+   WindowSize window_size;
    VkExtent2D extent = {};
    VkFormat format = VK_FORMAT_UNDEFINED;
    bool is_hdr = false;

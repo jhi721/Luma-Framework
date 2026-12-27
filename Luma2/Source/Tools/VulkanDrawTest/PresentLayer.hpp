@@ -123,6 +123,8 @@ enum class SurfaceFormats : uint8_t
    Sdr,
 };
 
+// What the next question for the surface's size is told, as if its window had it then
+using PresentLayerSetSurfaceExtent = void (*)(VkExtent2D extent);
 using PresentLayerSetFormats = void (*)(SurfaceFormats formats);
 // The handles that the images of a replaced swapchain have from then on: NVIDIA's driver gives them to new images while it still exists
 using PresentLayerSetReused = void (*)(VkSwapchainKHR swapchain, const VkImage* images, uint32_t count);

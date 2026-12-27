@@ -1,6 +1,10 @@
 #include "Effects/FrameGeneration/Vulkan/VulkanD3D12Output.hpp"
 
 #include <algorithm>
+#include <array>
+#include <format>
+#include <iterator>
+#include <utility>
 #include <vector>
 
 #include "Hooks/HookManager.hpp"
@@ -20,6 +24,20 @@ HRESULT CreateSystemFactory(ComPtr<IDXGIFactory5>& factory)
    const HMODULE module = LoadLibraryW(System::Modules::GetSystemPath(L"dxgi.dll").c_str());
    const auto create = module ? reinterpret_cast<decltype(&CreateDXGIFactory1)>(GetProcAddress(module, "CreateDXGIFactory1")) : nullptr;
    return create ? create(IID_PPV_ARGS(&factory)) : E_NOINTERFACE;
+}
+
+VkExtent2D GetClientSize(HWND window)
+{
+   RECT rect = {};
+   GetClientRect(window, &rect);
+   return {uint32_t(rect.right), uint32_t(rect.bottom)};
+}
+
+Imports::Handle Share(ID3D12Device* device, ID3D12DeviceChild* object)
+{
+   HANDLE handle = nullptr;
+   device->CreateSharedHandle(object, nullptr, GENERIC_ALL, nullptr, &handle);
+   return Imports::Handle(handle);
 }
 } // namespace
 
@@ -42,13 +60,6 @@ HRESULT CreateD3D12Objects(const LUID& adapter, const wchar_t* queue_name, D3D12
    return S_OK;
 }
 
-Imports::Handle Share(ID3D12Device* device, ID3D12DeviceChild* object)
-{
-   HANDLE handle = nullptr;
-   device->CreateSharedHandle(object, nullptr, GENERIC_ALL, nullptr, &handle);
-   return Imports::Handle(handle);
-}
-
 HRESULT CreateSharedFence(const std::shared_ptr<Imports::Owner>& owner, ID3D12Device* device, SharedFence& result)
 {
    if (const HRESULT created = device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&result.fence)); FAILED(created))
@@ -63,9 +74,59 @@ HRESULT CreateSharedFence(const std::shared_ptr<Imports::Owner>& owner, ID3D12De
    return S_OK;
 }
 
-D3D12_RESOURCE_BARRIER MakeBarrier(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+std::expected<SharedTexture, std::string> CreateSharedTexture(
+   const std::shared_ptr<Imports::Owner>& owner, ID3D12Device* device, DXGI_FORMAT format, const Imports::ImageDesc& desc, D3D12_RESOURCE_FLAGS flags)
 {
-   return {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, .Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after}};
+   constexpr D3D12_HEAP_PROPERTIES HEAP = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+   const D3D12_RESOURCE_DESC texture = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+      .Width = desc.extent.width,
+      .Height = desc.extent.height,
+      .DepthOrArraySize = 1,
+      .MipLevels = 1,
+      .Format = format,
+      .SampleDesc = {.Count = 1},
+      .Flags = flags};
+   SharedTexture result;
+   if (const HRESULT created = device->CreateCommittedResource(&HEAP, D3D12_HEAP_FLAG_SHARED, &texture, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&result.resource));
+      FAILED(created))
+      return std::unexpected(std::format("D3D12 refused a shared {}x{} texture (format {}, 0x{:08X})", desc.extent.width, desc.extent.height, int(format), uint32_t(created)));
+   auto image = Imports::ImportImage(owner, Share(device, result.resource.Get()), desc);
+   if (!image)
+   {
+      return std::unexpected(std::format("a shared {}x{} texture couldn't be imported (format {}, {}, {})", desc.extent.width, desc.extent.height, int(format), image.error().step,
+         int32_t(image.error().result)));
+   }
+   result.image = std::move(*image);
+   return result;
+}
+
+HRESULT CopyToBackBuffer(ID3D12GraphicsCommandList* list, IDXGISwapChain3* swapchain, ID3D12Resource* source)
+{
+   ComPtr<ID3D12Resource> buffer;
+   if (const HRESULT result = swapchain->GetBuffer(swapchain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&buffer)); FAILED(result))
+      return result;
+   D3D12_RESOURCE_BARRIER barriers[] = {
+      {.Transition = {source, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE}},
+      {.Transition = {buffer.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST}},
+   };
+   list->ResourceBarrier(UINT(std::size(barriers)), barriers);
+   list->CopyResource(buffer.Get(), source);
+   for (D3D12_RESOURCE_BARRIER& barrier : barriers)
+      std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+   list->ResourceBarrier(UINT(std::size(barriers)), barriers);
+   return S_OK;
+}
+
+std::optional<DXGI_COLOR_SPACE_TYPE> FindColorSpace(VkColorSpaceKHR wanted, DXGI_FORMAT format)
+{
+   constexpr std::array SDR_FORMATS = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM};
+   if (wanted == VK_COLOR_SPACE_HDR10_ST2084_EXT && format == DXGI_FORMAT_R10G10B10A2_UNORM)
+      return DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+   if (wanted == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT && format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+      return DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+   if (wanted == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR && std::ranges::contains(SDR_FORMATS, format))
+      return DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+   return std::nullopt;
 }
 
 PresentParameters GetPresentParameters(IDXGIFactory5* factory, VkPresentModeKHR mode)
@@ -109,11 +170,19 @@ DXGI_HDR_METADATA_HDR10 GetHdr10Metadata(const VkHdrMetadataEXT& metadata)
    };
 }
 
-VkExtent2D GetClientSize(HWND window)
+void WindowSize::Follow(HWND followed, VkExtent2D images)
 {
-   RECT rect = {};
-   GetClientRect(window, &rect);
-   return {uint32_t(rect.right), uint32_t(rect.bottom)};
+   window = followed;
+   const VkExtent2D now = GetClientSize(window);
+   const bool is_told = AreEqual(now, told_window) && AreEqual(images, told_images);
+   wanted = is_told ? now : images;
+   told_window = now;
+   told_images = images;
+}
+
+bool WindowSize::IsOther() const
+{
+   return !AreEqual(GetClientSize(window), wanted);
 }
 
 bool AreEqual(VkExtent2D left, VkExtent2D right)
@@ -121,7 +190,7 @@ bool AreEqual(VkExtent2D left, VkExtent2D right)
    return left.width == right.width && left.height == right.height;
 }
 
-VkResult SubmitAcquire(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue queue, VkSemaphore timeline, uint64_t value, VkSemaphore semaphore, VkFence fence)
+VkResult SubmitWait(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue queue, VkSemaphore timeline, uint64_t value, VkSemaphore semaphore, VkFence fence)
 {
    const VkTimelineSemaphoreSubmitInfo values = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &value};
    constexpr VkPipelineStageFlags STAGE = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;

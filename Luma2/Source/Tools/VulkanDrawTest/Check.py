@@ -887,9 +887,9 @@ def check_no_provider(environment):
         info = expect("no provider: the state for MCP", "fg_state").get("frame_generation", {})
         check("no provider: its reason", "its files are missing" in info.get("unavailable_reason", ""), info)
     used = set(re.findall(r"(?m)^info:\s+(VK_\w+)$", check_dxvk_log(FOLDER)))
-    if GPU == "nvidia":  # AMD's driver doesn't have them
-        check("no provider: nothing is hidden from DXVK", used & {"VK_KHR_present_wait", "VK_KHR_present_wait2"}, used)
-    check("no provider: NVIDIA's driver isn't told that it's DXVK, for HDR", "isn't told that the engine is DXVK" in read_log(FOLDER))  # On a PC with its GPU, whichever draws
+    if GPU == "nvidia":
+        check("no provider: DXVK uses none of what Luma's swapchain can't do", not used & set(REFUSED["FSR FG"]), used)
+    check_dxgi_output("no provider", GPU == "nvidia")
 
 
 def check_d3d9():
@@ -1958,11 +1958,27 @@ def check_dxvk_output():
         check_app()
         used = get_used_extensions(check_dxvk_log(FOLDER))
         check(f"{output}: DXVK uses none of what Luma's swapchain can't do", not used & set(REFUSED["FSR FG"]), used & set(REFUSED["FSR FG"]))
+        check_presents(output)
         check_dxgi_output(output, True)
-        log = read_log(FOLDER)
-        errors = [line for line in log.splitlines() if "DXGI output: " in line]
-        lost = [line for line in errors if "a present failed (0x887A0005" in line]
-        check(f"{output}: only the four devices the app loses fail", len(lost) == 4 and errors == lost, errors)
+        errors = [line for line in read_log(FOLDER).splitlines() if "DXGI output: " in line and "the display didn't take a frame" not in line]  # Which a queue that stands still can cause
+        lost = {"a present failed (0x887A0005": 4 if output == "SDR" else 1} | ({"its D3D12 device was lost between two frames": 2, "a frame didn't end": 1} if output == "SDR" else {})
+        found = {text: sum(text in line for line in errors) for text in lost}
+        check(f"{output}: only the devices the app loses fail", found == lost and len(errors) == sum(lost.values()), errors)
+    set_output(FOLDER, "SDR")
+    with running([os.path.join(FOLDER, "DxvkFrameGenerationTest.exe"), MODULE, "windows", "SDR"], cwd=FOLDER, env=environment):
+        wait_ready("two windows: the app did all its steps", 60)
+    check_app()
+
+
+def check_dxvk_reshade():
+    """ReShade is a layer of Vulkan's there, which only gets what the driver's swapchain presents"""
+    set_output(FOLDER, "SDR", get_frame_generation("Off"))
+    with running([os.path.join(FOLDER, "DxvkFrameGenerationTest.exe"), MODULE, "off"], cwd=FOLDER, env=get_dxvk_environment(GPU, FOLDER, VK_INSTANCE_LAYERS="VK_LAYER_LUMA_present")):
+        wait_ready("the app did all its steps", 60)
+    check_app()
+    check_dxgi_output("with ReShade", False)
+    check_logged("with ReShade", "isn't told that the engine is DXVK")
+    check_logged("with ReShade", "its Vulkan layer is below Luma")
 
 
 def check_dxvk_frame_generation():
@@ -1991,6 +2007,8 @@ def check_dxvk_frame_generation():
     # Only Streamline can't have a second device: the helper is as FSR's
     run(PROVIDER, PROVIDER, "xess" if PROVIDER == "XeSS-FG" else "fsr" if PROVIDER == "FSR FG" or X86 else "dlssg", REFUSED[PROVIDER])
     check_logged(PROVIDER, f"FG: {PROVIDER} started")
+    if GPU == "nvidia":  # So that the driver's swapchain has HDR where the provider's can't be made
+        check_logged(PROVIDER, "isn't told that the engine is DXVK")
     if X86:
         check_logged(PROVIDER, "FG bridge: the helper is ready")
         check_logged(PROVIDER, "isn't told that the engine is DXVK" if GPU == "nvidia" else "FG bridge: the helper is ready")
@@ -2042,7 +2060,7 @@ CHECKS = {"d3d9": check_d3d9, "d3d9amd": check_d3d9, "d3d9old": check_d3d9, "d3d
     "publishing": check_publishing, "effects": check_effects, "uploads": check_uploads, "variants": check_variants, "replaced": check_replaced, "replacedpublishing": check_replaced, "readback": check_readback, "readbackpublishing": check_readback, "tracking": check_tracking, "trackingdred": check_tracking_dred, "drawcost": check_draw_cost, "lostdevice": check_lost_device, "ways": check_ways, "motion": check_motion, "passes": check_passes, "passescopied": check_passes, "passesplain": check_passes_plain, "latency": check_latency, "latencygame": check_latency, "latencyids": check_latency, "display": check_display, "displaypublishing": check_display_publishing, "surface": check_surface, "reshade": check_reshade, "reshadelayer": check_reshade, "reshadereal": check_reshade,
     "dlssg": check_dlssg, "dlssgidle": check_dlssg_idle, "fsrfg": check_fsrfg, "fsrfgidle": check_fsrfg_idle, "xessfg": check_xessfg, "xessfgidle": check_xessfg_idle, "fgmeasure": check_fg_measure, "dxvkxessfg": check_dxvk_frame_generation, "split": check_split, "recipes": check_recipes, "recipesobjects": check_recipes, "recipespublishing": check_recipes_publishing,
     "bridgedlssg": check_bridge, "bridgefsrfg": check_bridge,
-    "dxvkoutput": check_dxvk_output, "dxvkdlssg": check_dxvk_frame_generation, "dxvkfsrfg": check_dxvk_frame_generation, "dxvkoffvsync30": check_dxvk_vsync, "dxvkvsync30": check_dxvk_vsync, "dxvkvsync30fsr": check_dxvk_vsync, "dxvkvsync30taa": check_dxvk_vsync, "dxvkvsync5": check_dxvk_vsync}
+    "dxvkoutput": check_dxvk_output, "dxvkreshade": check_dxvk_reshade, "dxvkdlssg": check_dxvk_frame_generation, "dxvkfsrfg": check_dxvk_frame_generation, "dxvkoffvsync30": check_dxvk_vsync, "dxvkvsync30": check_dxvk_vsync, "dxvkvsync30fsr": check_dxvk_vsync, "dxvkvsync30taa": check_dxvk_vsync, "dxvkvsync5": check_dxvk_vsync}
 CHECKS.get(MODE, check_dxvk)()
 check_splits()
 finish()

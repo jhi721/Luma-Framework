@@ -53,6 +53,7 @@ std::atomic<bool> refuses_framebuffer = false;
 std::atomic<bool> hides_compute = false;
 std::atomic<bool> refuses_surfaces = false;
 std::atomic<SurfaceFormats> surface_formats = SurfaceFormats::Real;
+std::atomic<uint64_t> surface_extent = 0; // SetSurfaceExtent's: the width, then the height
 std::atomic<uint32_t> exclusives = 0;
 std::atomic<void (*)()> drivers_work = nullptr;
 std::atomic<bool> makes_suboptimal = false;
@@ -866,6 +867,26 @@ VkResult VKAPI_CALL GetSurfaceSupport(VkPhysicalDevice physical_device, uint32_t
    return result;
 }
 
+void TellExtent(VkSurfaceCapabilitiesKHR& capabilities)
+{
+   if (const uint64_t told = surface_extent.exchange(0); told != 0)
+      capabilities.currentExtent = capabilities.minImageExtent = capabilities.maxImageExtent = {uint32_t(told >> 32), uint32_t(told)};
+}
+
+VkResult VKAPI_CALL GetSurfaceCapabilities(VkPhysicalDevice physical_device, VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR* capabilities)
+{
+   const VkResult result = NEXT(physical_device, vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(physical_device, surface, capabilities);
+   TellExtent(*capabilities);
+   return result;
+}
+
+VkResult VKAPI_CALL GetSurfaceCapabilities2(VkPhysicalDevice physical_device, const VkPhysicalDeviceSurfaceInfo2KHR* surface, VkSurfaceCapabilities2KHR* capabilities)
+{
+   const VkResult result = NEXT(physical_device, vkGetPhysicalDeviceSurfaceCapabilities2KHR)(physical_device, surface, capabilities);
+   TellExtent(capabilities->surfaceCapabilities);
+   return result;
+}
+
 VkResult VKAPI_CALL GetSurfaceFormats(VkPhysicalDevice physical_device, VkSurfaceKHR surface, uint32_t* count, VkSurfaceFormatKHR* formats)
 {
    const auto next = NEXT(physical_device, vkGetPhysicalDeviceSurfaceFormatsKHR);
@@ -1047,6 +1068,8 @@ PFN_vkVoidFunction FindOwn(const char* name)
    OWN(vkDestroyPipeline, DestroyPipeline)
    OWN(vkGetPhysicalDeviceQueueFamilyProperties, GetQueueFamilies)
    OWN(vkGetPhysicalDeviceSurfaceSupportKHR, GetSurfaceSupport)
+   OWN(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, GetSurfaceCapabilities)
+   OWN(vkGetPhysicalDeviceSurfaceCapabilities2KHR, GetSurfaceCapabilities2)
    OWN(vkGetPhysicalDeviceSurfaceFormatsKHR, GetSurfaceFormats)
    OWN(vkGetPhysicalDeviceSurfaceFormats2KHR, GetSurfaceFormats2)
    OWN(vkAcquireFullScreenExclusiveModeEXT, AcquireExclusive)
@@ -1205,6 +1228,11 @@ EXPORT void GetCreatedChain(CreatedChain* chain)
 {
    std::scoped_lock lock(mutex);
    *chain = last_chain;
+}
+
+EXPORT void SetSurfaceExtent(VkExtent2D extent)
+{
+   surface_extent = uint64_t(extent.width) << 32 | extent.height;
 }
 
 EXPORT void SetFormats(SurfaceFormats formats)

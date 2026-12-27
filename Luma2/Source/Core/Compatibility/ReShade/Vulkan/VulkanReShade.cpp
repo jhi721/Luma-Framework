@@ -177,6 +177,12 @@ std::filesystem::path WriteManifest(const std::filesystem::path& library)
    return Utils::Files::WriteAtomically(file, text) ? std::filesystem::path() : folder;
 }
 
+// Of the ReShade next to Luma, empty when it isn't loaded as a layer
+std::filesystem::path FindLayerLibrary()
+{
+   return IsLayerGame() ? FindOwnLibrary() : std::filesystem::path();
+}
+
 bool IsVariableSet(const wchar_t* name)
 {
    return GetEnvironmentVariableW(name, nullptr, 0) != 0;
@@ -187,6 +193,11 @@ bool IsLayerGame()
 {
    const ApiSet apis = Game::Registry::GetSupportedApis();
    return apis.Has(Api::Vulkan) && !apis.Intersects({Api::D3D11, Api::D3D12});
+}
+
+bool AddsLayer()
+{
+   return !FindLayerLibrary().empty();
 }
 
 void HookModule(HMODULE module)
@@ -226,7 +237,7 @@ bool RunsBelow(VkDevice device)
 
 LayerRequest::LayerRequest(const VkInstanceCreateInfo& game_info, PFN_vkGetInstanceProcAddr next_gipa) : info(game_info)
 {
-   const std::filesystem::path library = IsLayerGame() ? FindOwnLibrary() : std::filesystem::path();
+   const std::filesystem::path library = FindLayerLibrary();
    if (library.empty())
       return;
    if (!next_gipa)
