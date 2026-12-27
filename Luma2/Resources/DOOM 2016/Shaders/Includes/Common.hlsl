@@ -22,6 +22,7 @@ SamplerState LinearSampler : register(s0); // Clamps
    [[vk::combinedImageSampler]] Texture2D<float4> name : register(t##slot); \
    [[vk::combinedImageSampler]] SamplerState name##_sampler : register(s##slot);
 #define SAMPLE_LEVEL(name, uv, level) name.SampleLevel(name##_sampler, uv, level)
+#define SAMPLE_IMPLICIT(name, uv) name.Sample(name##_sampler, uv)
 #endif
 // For a pass the game has as a pixel and as a compute shader, with other bindings
 #if COMPUTE && !LUMA_PASS

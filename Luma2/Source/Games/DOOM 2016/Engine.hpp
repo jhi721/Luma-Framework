@@ -307,12 +307,12 @@ public:
    // By their names. False if one is missing.
    bool Find(const Engine& engine)
    {
-      constexpr std::array<std::string_view, CVAR_COUNT> NAMES = {
-         "rs_enable", "rs_forceFractionX", "rs_forceFractionY", "r_taaNegativeLodBiasVT", "vt_lodBias", "vt_feedbackLodBias", "r_asyncPostProcess"};
+      constexpr std::array<std::string_view, CVAR_COUNT + 1> NAMES = {
+         "rs_enable", "rs_forceFractionX", "rs_forceFractionY", "r_taaNegativeLodBiasVT", "vt_lodBias", "vt_feedbackLodBias", "r_asyncPostProcess", "r_antialiasing"};
       constexpr size_t NAME = 0x50, NEXT = 0x90;
       set = engine.set_cvar;
       found = {};
-      size_t left = found.size() + 1;
+      size_t left = found.size();
       const auto read = [](const std::byte* from) {
          const std::byte* pointer;
          std::memcpy(&pointer, from, sizeof(pointer));
@@ -323,11 +323,6 @@ public:
          const auto* name = reinterpret_cast<const char*>(read(cvar + NAME));
          if (!name)
             continue;
-         if (std::string_view(name) == "r_antialiasing")
-         {
-            anti_aliasing = cvar;
-            left--;
-         }
          for (size_t i = 0; i < NAMES.size(); i++)
          {
             if (name != NAMES[i] || found[i])
@@ -347,7 +342,7 @@ public:
 
    void Set(CVar cvar, float value) const { set(found[size_t(cvar)], std::format("{:.9g}", value).c_str(), true); }
 
-   int32_t GetAntiAliasing() const { return Read<int32_t>(anti_aliasing, INTEGER); }
+   int32_t GetAntiAliasing() const { return Read<int32_t>(found[CVAR_COUNT], INTEGER); }
 
 private:
    static constexpr size_t INTEGER = 0x30, FLOAT = 0x34;
@@ -362,8 +357,7 @@ private:
       return value;
    }
 
-   std::array<std::byte*, CVAR_COUNT> found = {};
-   const std::byte* anti_aliasing = nullptr;
+   std::array<std::byte*, CVAR_COUNT + 1> found = {}; // By CVar, then the anti-aliasing mode, which Luma only reads
    Engine::SetCVar set = nullptr;
 };
 } // namespace Doom

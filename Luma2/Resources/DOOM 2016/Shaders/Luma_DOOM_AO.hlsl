@@ -86,6 +86,11 @@ RWTexture2D<float> VisibilityOutput : register(u0);
       return;
    const float viewDepth = GetViewDepth(Source2.Load(int3(id.xy, 0)).x);
    const float strength = saturate((MaxDistance - viewDepth) / 256.0) * (Source4.Load(int3(id.xy, 0)).w > 0.5 ? 1.0 : 0.0);
+   [branch] if (strength <= 0.0)
+   {
+      VisibilityOutput[id.xy] = 1.0;
+      return;
+   }
    const float3 normal = GetViewNormal(Source3.Load(int3(id.xy, 0)).xy);
    const HalfSizeTaps taps = GetHalfSizeTaps(id.xy);
    float visibility = 0.0;

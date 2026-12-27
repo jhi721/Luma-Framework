@@ -77,8 +77,6 @@ struct ScaleTarget
 {
    float2 fraction = {1.f, 1.f};
    float bias = 0.f; // log2 of the ratio, for the textures' mips
-
-   bool operator==(const ScaleTarget&) const = default;
 };
 
 // - The forced fractions replace the engine's own dynamic resolution, whatever the enabled mode is

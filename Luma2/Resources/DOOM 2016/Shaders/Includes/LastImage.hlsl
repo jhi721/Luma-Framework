@@ -5,26 +5,17 @@
 
 #include "Includes/Common.hlsl"
 
-#ifndef MAGNIFIER
-#define MAGNIFIER 0
-#endif
-
-#if !MAGNIFIER
 cbuffer freqHigh_ubo : register(b1)
 {
    float4 PositionToViewTexture : packoffset(c0); // Offset, 1 / size
    float4 AlphaBlendingMode : packoffset(c1);
 }
-#endif
 
 cbuffer freqLow_ubo : register(b2)
 {
    float4 ResolutionScale : packoffset(c0);
 }
 
-#define SAMPLE_IMPLICIT(name, uv) name.Sample(name##_sampler, uv)
-
-#if !MAGNIFIER
 float2 GetUV(float2 pixel)
 {
    return (pixel * PositionToViewTexture.zw + PositionToViewTexture.xy) * ResolutionScale.xy;
@@ -36,6 +27,5 @@ float4 GetOutput(float3 canvas)
    const bool isAdded = AlphaBlendingMode.x == 1.0 || AlphaBlendingMode.x == 4.0;
    return float4(canvas * GetSceneWhite(), isAdded ? 1e-4 : 1.0);
 }
-#endif
 
 #endif // DOOM_2016_LAST_IMAGE_HLSL

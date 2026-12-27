@@ -4,7 +4,6 @@
 #include "Effects/FrameGeneration/FrameGeneration.hpp"
 #include "Effects/RCAS/Vulkan/VulkanRcas.hpp"
 #include "Effects/SMAA/Vulkan/VulkanSmaa.hpp"
-#include "Effects/SuperResolution/SuperResolutionKeys.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanSuperResolution.hpp"
 #include "Effects/XeGTAO/Vulkan/VulkanXeGTAO.hpp"
 #include "Engine.hpp"
@@ -179,14 +178,16 @@ float RenderScale = 1.f;
 int32_t SmaaEnable = 1; // 0 or 1
 float RcasSharpness = 0.f;
 int32_t AmbientOcclusion = int32_t(Doom::AmbientOcclusion::XeGTAO);
+constexpr float REACTIVE_SCALE = 1.f, REACTIVE_THRESHOLD = 0.2f; // AMD's defaults
+constexpr float REACTIVE_CHANGE = 0.05f; // Since the previous frame. Without it static glass and lamps lose their history.
 #if DEVELOPMENT
 Doom::AoTuning AoScale; // Of the method's own
 int32_t AoQuality = int32_t(Doom::AO_QUALITY);
 int32_t AoDenoisePasses = int32_t(Doom::AO_DENOISE_PASSES);
 int32_t ReactiveMask = 1; // 0 or 1
-float ReactiveScale = 1.f; // AMD's defaults
-float ReactiveThreshold = 0.2f;
-float ReactiveChange = 0.05f;
+float ReactiveScale = REACTIVE_SCALE;
+float ReactiveThreshold = REACTIVE_THRESHOLD;
+float ReactiveChange = REACTIVE_CHANGE;
 int32_t SceneColor16 = 1; // 0 or 1
 int32_t TonemapCanvas16 = 1; // 0 or 1
 int32_t MvDebugView = Trace::DebugDraw::MV_VIEW_OFF;
@@ -194,9 +195,9 @@ constexpr int32_t MV_VIEW_REACTIVE = Trace::DebugDraw::MV_VIEW_FIRST_MASK;
 constexpr std::array<std::string_view, 3> MV_VIEW_LABELS = {"Off", "Motion Vectors", "Reactive Mask"};
 #else
 constexpr int32_t ReactiveMask = 1;
-constexpr float ReactiveScale = 1.f;
-constexpr float ReactiveThreshold = 0.2f;
-constexpr float ReactiveChange = 0.05f; // Since the previous frame. Without it static glass and lamps lose their history.
+constexpr float ReactiveScale = REACTIVE_SCALE;
+constexpr float ReactiveThreshold = REACTIVE_THRESHOLD;
+constexpr float ReactiveChange = REACTIVE_CHANGE;
 constexpr int32_t SceneColor16 = 1;
 constexpr int32_t TonemapCanvas16 = 1;
 constexpr Doom::AoTuning AoScale;
@@ -389,8 +390,7 @@ void ReportScale(uint32_t hash, Doom::ScaleError error)
 // Of the draw's target: the viewport, cut by the scissor
 std::optional<Math::uint2> GetDrawnSize(const Call& call)
 {
-   const auto* dispatch = Hooks::Vulkan::FindDeviceCached(call.command_buffer);
-   const auto* recorded = dispatch ? Tracking::Vulkan::FindCommandBuffer(*dispatch, call.command_buffer) : nullptr;
+   const auto [dispatch, recorded] = Tracking::Vulkan::FindCommandBuffer(call.command_buffer);
    if (!recorded || recorded->state.viewports.empty() || recorded->state.scissors.empty())
       return std::nullopt;
    const VkViewport& viewport = recorded->state.viewports[0];
@@ -490,13 +490,13 @@ bool CopyImage(const Call& call, const Image& source, const Image& target)
    return Draw::Vulkan::DispatchCompute(call.command_buffer, {.name = "Luma Copy", .shader = "Copy_CS"_h, .inputs = {.sources = {&source, 1}}, .outputs = {target}, .groups = GetGroups(GetSize2D(target))});
 }
 
-bool Sharpen(const Call& call, const Image& source, const Image& target)
+// The upscaler's `output`, sharpened, to `target`, of the same size
+bool DrawSharpened(const Call& call, const Image& output, const Image& target)
 {
-   if (!call.dispatch)
-      return Effects::RCAS::Vulkan::Draw(call.command_buffer, source, target, RcasSharpness, SCENE_PEAK);
    const Math::uint2 size = GetSize2D(target);
-   const std::array params = {float(size.x), float(size.y), RcasSharpness, SCENE_PEAK};
-   return Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "DOOM_RCAS"_h, .inputs = {.sources = {&source, 1}, .constants = std::as_bytes(std::span(params))}, .outputs = {target}, .groups = GetGroups(size)});
+   const Math::float4 params = {float(size.x), float(size.y), RcasSharpness, SCENE_PEAK};
+   const Draw::Vulkan::Inputs inputs = {.sources = {&output, 1}, .constants = std::as_bytes(std::span(&params, 1)), .linear_first = true};
+   return DrawPass(call, {.pixel_shader = "DOOM_Upscaled_PS"_h, .compute_shader = "DOOM_Upscaled_CS"_h, .inputs = inputs, .targets = {target}, .size = size});
 }
 
 // DLSS gets none
@@ -518,7 +518,7 @@ bool DrawsMask(VkDevice device)
 
 #if DEVELOPMENT
 // Before the passes that write the textures
-void ShowDebugView(const Call& call, bool scaled, bool draws_mask)
+void ShowDebugView(const Call& call, bool copies_depth, bool draws_mask)
 {
    using Trace::DebugDraw::ViewMode;
    const int32_t mode = MvDebugView;
@@ -529,7 +529,7 @@ void ShowDebugView(const Call& call, bool scaled, bool draws_mask)
    };
    std::optional<Trace::DebugDraw::PassTarget> target;
    if (mode == Trace::DebugDraw::MV_VIEW_MOTION_VECTORS)
-      target = scaled ? get_target("DOOM_SRScaled", 0, 1) : get_target("DOOM_SRInputs", 1, 1);
+      target = copies_depth ? get_target("DOOM_SRScaled", 0, 1) : get_target("DOOM_SRInputs", 1, 1);
    else if (mode == MV_VIEW_REACTIVE && draws_mask)
       target = get_target("DOOM_SRMask", 0, 2);
    Trace::DebugDraw::ShowMvView(mode, target);
@@ -635,14 +635,14 @@ struct SceneInputs
    TaaImages images;
    Doom::TaaInputs constants;
    DB::Vulkan::Texture motion_vectors;
-   Image depth; // For the upscaler
    Math::uint2 render_size; // The part of the images that the scene fills, and the motion vectors' size
    bool scaled = false;
    bool has_jitter = false;
    bool for_generation = false; // The depth's copy that frame generation reads is there
 };
 
-// The motion vectors, with the TAA's second target, which the motion blur reads (DrawUpscaled has it below 100%), and the tags of the depth, the
+// The motion vectors, with the TAA's second target, which the motion blur reads (DrawUpscaled has it below 100%, the game's TAA without an
+// upscaler), and the tags of the depth, the
 // motion vectors and the camera
 std::expected<SceneInputs, Fallback> DrawSceneInputs(const Call& call, bool upscales, bool generates)
 {
@@ -680,28 +680,28 @@ std::expected<SceneInputs, Fallback> DrawSceneInputs(const Call& call, bool upsc
    const auto motion_vectors = GetTexture(call.device, "doom_motion_vectors"_h, size, VK_FORMAT_R16G16_SFLOAT);
    // Frame generation reads the depth at the present, only from a texture of Luma's, and FSR's would take the game's D24S8 for integers. Below
    // 100% the upscalers read it too: of the game's they could reach what is next to the scene.
-   const auto depth_copy = scaled || generates ? GetTexture(call.device, "doom_depth"_h, size, VK_FORMAT_R32_SFLOAT) : std::nullopt;
-   if (!motion_vectors || (scaled && !depth_copy))
+   const bool copies_depth = scaled || !upscales; // In the pass of the motion vectors
+   const auto depth_copy = copies_depth || generates ? GetTexture(call.device, "doom_depth"_h, size, VK_FORMAT_R32_SFLOAT) : std::nullopt;
+   if (!motion_vectors || (copies_depth && !depth_copy))
       return std::unexpected(Fallback::Failed);
 #if DEVELOPMENT
-   ShowDebugView(call, scaled, upscales && DrawsMask(call.device));
+   ShowDebugView(call, copies_depth, upscales && DrawsMask(call.device));
 #endif
    const std::array<Image, 2> sources = {images->depth, images->velocity};
    const Draw::Vulkan::Inputs inputs = {.sources = sources, .constants = std::as_bytes(std::span(&constants, 1)), .linear_first = true};
-   const bool drew = scaled
+   const bool drew = copies_depth
       ? DrawPass(call, {.pixel_shader = "DOOM_SRScaled_PS"_h, .compute_shader = "DOOM_SRScaled_CS"_h, .inputs = inputs, .targets = {*motion_vectors, *depth_copy}, .registers = {1, 3}, .size = size})
       : DrawPass(call, {.pixel_shader = "DOOM_SRInputs_PS"_h, .compute_shader = "DOOM_SRInputs_CS"_h, .inputs = inputs, .targets = {images->motion_blur, *motion_vectors}, .size = size});
    if (!drew)
       return std::unexpected(Fallback::Failed);
 
-   const bool has_copy = depth_copy && (scaled || CopyImage(call, images->depth, *depth_copy));
+   const bool has_copy = depth_copy && (copies_depth || CopyImage(call, images->depth, *depth_copy));
    const Image depth = has_copy ? Image(*depth_copy) : images->depth;
    DB::TagResource(commands, DB::Scene::DEPTH, depth);
    DB::TagResource(commands, DB::Scene::MOTION_VECTORS, *motion_vectors);
    return SceneInputs{.images = *images,
       .constants = constants,
       .motion_vectors = *motion_vectors,
-      .depth = depth,
       .render_size = size,
       .scaled = scaled,
       .has_jitter = phase.has_value(),
@@ -724,13 +724,11 @@ bool DrawUpscaled(const Call& call, const SceneInputs& scene, const Image& outpu
    const std::array<Image, 2> sources = {images.depth, images.velocity};
    const Draw::Vulkan::Inputs vectors = {.sources = sources, .constants = std::as_bytes(std::span(&scene.constants, 1)), .linear_first = true};
    const Image upscaled_source = *upscaled;
-   const Math::float4 upscaled_params = {float(size.x), float(size.y), RcasSharpness, SCENE_PEAK};
    const Math::float4 history_params = {float(scene.render_size.x), float(scene.render_size.y), 0.f, SCENE_PEAK};
-   const Draw::Vulkan::Inputs from_output = {.sources = {&output, 1}, .constants = std::as_bytes(std::span(&upscaled_params, 1)), .linear_first = true};
    const Draw::Vulkan::Inputs from_upscaled = {.sources = {&upscaled_source, 1}, .constants = std::as_bytes(std::span(&history_params, 1)), .linear_first = true};
    if (!Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "DOOM_SRTiles_CS"_h, .inputs = vectors, .outputs = {Image(), Image(), Image(), Image(), *velocity_tiles}, .groups = {tiles.x, tiles.y, 1}}) ||
       !DrawPass(call, {.pixel_shader = "DOOM_SRBlur_PS"_h, .compute_shader = "DOOM_SRBlur_CS"_h, .inputs = vectors, .targets = {*velocity_depth}, .size = size}) ||
-      !DrawPass(call, {.pixel_shader = "DOOM_Upscaled_PS"_h, .compute_shader = "DOOM_Upscaled_CS"_h, .inputs = from_output, .targets = {*upscaled}, .size = size}) ||
+      !DrawSharpened(call, output, *upscaled) ||
       !DrawPass(call, {.pixel_shader = "DOOM_UpscaledHistory_PS"_h, .compute_shader = "DOOM_UpscaledHistory_CS"_h, .inputs = from_upscaled, .targets = {images.target}, .size = scene.render_size}))
       return false;
    if (in_16_bit)
@@ -832,7 +830,7 @@ Fallback DrawSuperResolution(const Call& call, const SceneInputs& scene, VkImage
       }
 #endif
    }
-   else if (!(in_16_bit && DrawNative(call, *output, images.target)) && (RcasSharpness <= 0.f || !Sharpen(call, *output, images.target)) && !CopyImage(call, *output, images.target))
+   else if (!(in_16_bit && DrawNative(call, *output, images.target)) && !DrawSharpened(call, *output, images.target))
       return Fallback::Failed;
    if (!game.scene.drawn)
       DropScene(game, in_16_bit ? SceneFallback::Failed : scene_fallback);
@@ -842,16 +840,12 @@ Fallback DrawSuperResolution(const Call& call, const SceneInputs& scene, VkImage
    return Fallback::None;
 }
 
+Doom::PauseLocation pause_location; // From Init on
+
 // The pause menu is one opaque layer of the UI over a scene that stands still
 bool IsPaused()
 {
-   static const Doom::PauseLocation location = [] {
-      const Doom::PauseLocation found = Doom::FindPause();
-      if (!found.game)
-         Log::Warning("DOOM: the game's pause wasn't found in this build, frames are generated in the pause menu too");
-      return found;
-   }();
-   return Doom::IsPaused(location);
+   return Doom::IsPaused(pause_location);
 }
 
 // Whatever is missing, the game's TAA draws, and writes its second target again
@@ -992,8 +986,7 @@ DrawResult VelocityTiles(const Call& call)
 // An image that an earlier pass had bound, in the layout it has now. Null if it doesn't have the size.
 Image FollowImage(const Call& call, Image image, Math::uint2 size)
 {
-   const auto* dispatch = Hooks::Vulkan::FindDeviceCached(call.command_buffer);
-   const auto* recorded = dispatch ? Tracking::Vulkan::FindCommandBuffer(*dispatch, call.command_buffer) : nullptr;
+   const auto [dispatch, recorded] = Tracking::Vulkan::FindCommandBuffer(call.command_buffer);
    if (!image || !recorded || image.samples != VK_SAMPLE_COUNT_1_BIT || GetSize2D(image) != size)
       return {};
    image.layout = Tracking::Vulkan::FindLayout(*dispatch->objects, recorded->state, image.image, image.range).value_or(image.layout);
@@ -1594,7 +1587,7 @@ const Setting SETTINGS[] = {
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .visibility = Settings::Visibility::Development,
-      .default_value = 1.f,
+      .default_value = REACTIVE_SCALE,
       .range = Range{0.f, 4.f},
       .format = "%.2f",
       .source = Binding{&ReactiveScale},
@@ -1608,7 +1601,7 @@ const Setting SETTINGS[] = {
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .visibility = Settings::Visibility::Development,
-      .default_value = 0.2f,
+      .default_value = REACTIVE_THRESHOLD,
       .range = Range{0.f, 1.f},
       .format = "%.2f",
       .source = Binding{&ReactiveThreshold},
@@ -1622,7 +1615,7 @@ const Setting SETTINGS[] = {
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .visibility = Settings::Visibility::Development,
-      .default_value = 0.05f,
+      .default_value = REACTIVE_CHANGE,
       .range = Range{0.f, 1.f},
       .format = "%.2f",
       .source = Binding{&ReactiveChange},
@@ -2020,6 +2013,9 @@ void Luma::Game::Init()
    InstallEngine();
    if (!Doom::LimitLockedPages())
       Log::Warning("DOOM: the engine's list of texture pages isn't limited, it can crash the game at high resolutions");
+   pause_location = Doom::FindPause();
+   if (!pause_location.game)
+      Log::Warning("DOOM: the game's pause wasn't found in this build, frames are generated in the pause menu too");
    InstallVideos();
    Settings::Register(SETTINGS);
    Settings::Compatibility::Register(RULES);

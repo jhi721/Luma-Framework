@@ -13,8 +13,6 @@ cbuffer freqHigh_ubo : register(b0)
    OUTLINE_CONSTANTS
 }
 
-#define SAMPLE_IMPLICIT(name, uv) name.Sample(name##_sampler, uv)
-
 // In the scene, and in the mask
 float2 GetSceneUV(float2 pixel)
 {

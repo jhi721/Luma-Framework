@@ -1,5 +1,4 @@
 // DOOM (2016), the UI's magnifier, a lens over the last image. The second hash is the same shader of the game's AMD set.
-#define MAGNIFIER 1
 #include "Includes/LastImage.hlsl"
 
 GAME_TEXTURE(MagnificationMask, 3)

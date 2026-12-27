@@ -9,31 +9,22 @@
 
 #include "Includes/Common.hlsl"
 
-#if LUMA_PASS
-cbuffer FinalInputs : register(b0) // The game's two buffers, one after the other
-{
-   float4 PositionToViewTexture : packoffset(c0);
-   float4 GammaParms : packoffset(c1);
-   float4 UpsampleParms : packoffset(c2);
-   float4 ResolutionScale : packoffset(c3);
-   float4 RenderMode : packoffset(c4);
-   float4 RandomInt : packoffset(c5);
-}
-#else
+// Luma's pass has the game's two buffers as one
 cbuffer freqHigh_ubo : register(b0)
 {
-   float4 PositionToViewTexture : packoffset(c0); // Size, 1 / size
-   float4 GammaParms : packoffset(c1); // x: the brightness slider, an exponent
-   float4 UpsampleParms : packoffset(c2); // x: color blind mode, w: grain
+   float4 PositionToViewTexture; // Size, 1 / size
+   float4 GammaParms; // x: the brightness slider, an exponent
+   float4 UpsampleParms; // x: color blind mode, w: grain
+#if !LUMA_PASS
 }
 
 cbuffer freqLow_ubo : register(b1)
 {
-   float4 ResolutionScale : packoffset(c0); // w: the game's Sharpening, unused
-   float4 RenderMode : packoffset(c1); // x: 0 normal, 2 with black bars, from 3 "classic", at 320x240
-   float4 RandomInt : packoffset(c2);
-}
 #endif
+   float4 ResolutionScale; // w: the game's Sharpening, unused
+   float4 RenderMode; // x: 0 normal, 2 with black bars, from 3 "classic", at 320x240
+   float4 RandomInt;
+}
 
 GAME_TEXTURE(ViewColorMap, 2) // The canvas
 GAME_TEXTURE(GuiMap, 3) // Zero where there is no UI, and without a source in Luma's pass
