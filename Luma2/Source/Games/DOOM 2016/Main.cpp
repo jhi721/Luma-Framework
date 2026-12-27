@@ -1276,13 +1276,20 @@ DrawResult SmaaEdges(const Call& call)
    return game.has_smaa ? DrawResult::Replaced : DrawResult::None;
 }
 
+// The top of the tonemapped canvas ("GetGammaCanvasPeak()" at the game's paper white)
+float GetCanvasPeak()
+{
+   const auto& settings = Resources::LumaCBuffers::cb_luma_global_settings;
+   return settings.DisplayMode == 1 ? std::pow(settings.PeakWhiteNits / std::max(settings.GamePaperWhiteNits, 1.f), 1.f / 2.2f) : 1.f;
+}
+
 DrawResult SmaaWeights(const Call& call)
 {
    TrapDraw(call);
    return call.device_data->game->has_smaa ? DrawResult::Replaced : DrawResult::None;
 }
 
-// Luma's result to the game's target, for what else reads it, and to the final pass
+// Luma's result, sharpened, to the game's target, for what else reads it, and to the final pass
 DrawResult SmaaBlend(const Call& call)
 {
    TrapDraw(call);
@@ -1291,12 +1298,18 @@ DrawResult SmaaBlend(const Call& call)
       return DrawResult::None;
    const Image source = FindImage(call, 3);
    const Image target = DB::Vulkan::FindBoundTarget(call.command_buffer, 0);
-   const Image output = FindLumaImage(call, "doom_smaa"_h);
-   if (output && target && FindCanvas(call, source) &&
-      Draw::Vulkan::DrawFullscreen(call.command_buffer, {.vertex_shader = "Copy_VS"_h, .pixel_shader = "DOOM_TonemapDither_PS"_h, .inputs = {.sources = {&output, 1}}, .target = target}))
+   const Image canvas = FindCanvas(call, source);
+   Image output = FindLumaImage(call, "doom_smaa"_h);
+   if (output && target && canvas)
    {
-      game.canvas = GetTwin(call, output, target);
-      return DrawResult::Replaced;
+      // Into the canvas, which SMAA is done with. An upscaler's scene has been sharpened already.
+      if (!game.upscaled && Effects::RCAS::Vulkan::Draw(call.command_buffer, output, canvas, RcasSharpness, GetCanvasPeak()))
+         output = canvas;
+      if (Draw::Vulkan::DrawFullscreen(call.command_buffer, {.vertex_shader = "Copy_VS"_h, .pixel_shader = "DOOM_TonemapDither_PS"_h, .inputs = {.sources = {&output, 1}}, .target = target}))
+      {
+         game.canvas = GetTwin(call, output, target);
+         return DrawResult::Replaced;
+      }
    }
    // The game's edges and weights weren't drawn: its blend would read old ones
    return source && target && CopyImage(call, source, target) ? DrawResult::Replaced : DrawResult::None;
@@ -1553,7 +1566,7 @@ const Setting SETTINGS[] = {
    {
       .key = "RCASSharpness",
       .label = "RCAS Sharpness",
-      .tooltip = "Sharpening applied on top of anti-aliasing (0 = off).",
+      .tooltip = "Sharpening applied on top of DLSS/FSR/XeSS, Luma TAA or Luma's SMAA (0 = off). Replaces the game's Sharpening, which has no effect.",
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .default_value = 0.f,
@@ -1874,14 +1887,14 @@ const Setting SETTINGS[] = {
 
 std::optional<std::string> SharpnessDisabled()
 {
-   return SR::IsActive() ? std::optional<std::string>() : "Enable Super Resolution first.";
+   return SR::IsActive() || SmaaEnable != 0 ? std::optional<std::string>() : "Enable Super Resolution or SMAA first.";
 }
 
 std::optional<std::string> RenderScaleDisabled()
 {
    if (scaling.refusal != ScaleRefusal::None)
       return "Not available with this version of the game.";
-   return SharpnessDisabled();
+   return SR::IsActive() ? std::optional<std::string>() : "Enable Super Resolution first.";
 }
 
 std::optional<std::string> VideoBoostDisabled()

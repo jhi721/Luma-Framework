@@ -408,6 +408,17 @@ def check_rcas(shaders):
         results[sharpness] = compute
         check(f"compute sharpening at {sharpness}: as Core's pass", np.array_equal(compute, shaders["core_rcas"].run(COUNT, buffers, {0: texels}, POSITION)[0]))
     check("sharpening does something", np.abs(results[0.7] - results[0.0]).max() > 0.1 and np.isfinite(results[0.7]).all())
+    # After SMAA: the tonemapped canvas, gamma encoded, up to the display's peak (SDR, 450 and 1000 nits at a paper white of 120)
+    for peak in (1.0, (450 / 120) ** (1 / 2.2), (1000 / 120) ** (1 / 2.2)):
+        levels = np.random.default_rng(6).random((HEIGHT // 9, WIDTH // 8, 3))
+        levels[::2, ::3], levels[1::2, ::3] = 1, 0  # Highlights at the peak, and black
+        canvas = np.kron(levels * peak, np.ones((9, 8, 1)))
+        canvas[:, 1:] = (canvas[:, 1:] + canvas[:, :-1]) / 2  # The columns' edges, antialiased
+        run = lambda top: shaders["core_rcas"].run(COUNT, {CBUFFER: np.array([WIDTH, HEIGHT, 1, top], F32).tobytes()}, {0: image(canvas)}, POSITION)[0].reshape(HEIGHT, WIDTH, 4)[..., :3]
+        sharpened, unlimited = run(peak), run(128)
+        highlights = (canvas > peak * 0.9999).all(-1)
+        check(f"sharpening the canvas up to {peak:.2f}: edges don't go past its range, and need that limit", sharpened.min() > -1e-3 and sharpened.max() < peak * 1.001 and unlimited.max() > peak * 1.01 and np.abs(sharpened - canvas).max() > 0.02, f"{sharpened.min():.4f} to {sharpened.max():.4f}, {unlimited.max():.4f} without it")
+        check(f"sharpening the canvas up to {peak:.2f}: highlights at the peak stay", highlights.sum() > 100 and np.allclose(sharpened[highlights], peak, atol=1e-3))
 
 
 def main():
