@@ -23,7 +23,7 @@ constexpr uint64_t PENDING_FRAMES = 8; // More than a game has in flight: a writ
 
 void Log(Uploads::Source source)
 {
-   static std::atomic<bool> logged[3] = {};
+   static std::atomic<bool> logged[3] = {}; // For all devices
    if (logged[size_t(source)].exchange(true))
       return;
    if (source == Uploads::Source::Copy)
@@ -88,7 +88,7 @@ void Uploads::Prune()
       memories.clear();
       count = 0;
       blind_until = frame + PENDING_FRAMES;
-      if (counts.overflows++ == 0)
+      if (overflows++ == 0)
          Log::Warning("Vulkan: the game records more copies to buffers than Luma follows, its constants aren't read for some frames");
    }
    prune_at = std::clamp(count * 2, MIN_PRUNE, MAX_WRITES);
@@ -115,7 +115,7 @@ void Uploads::OnWrite(std::shared_ptr<UploadRecording>& recording, const Buffer&
       if (source)
          recording->last[recording->copies++ % recording->last.size()] = {ToId(target.memory), begin};
       writes.emplace(begin, Write{begin + size, std::move(source), source_offset, mapping, recording, Shaders::GetFrame()});
-      counts.most_writes = std::max(counts.most_writes, ++count);
+      most_writes = std::max(most_writes, ++count);
       prunes = count >= prune_at;
    }
    if (prunes)
@@ -175,24 +175,26 @@ void Uploads::OnSubmitAgain()
    blind_until = Shaders::GetFrame() + PENDING_FRAMES;
 }
 
-Uploads::Source Uploads::Read(const Objects& objects, const Buffer& buffer, VkDeviceSize offset, std::span<std::byte> out)
+Uploads::Source Uploads::Read(const Buffer& buffer, VkDeviceSize offset, std::span<std::byte> out)
 {
    const auto end_with = [&](Source source) {
-      Log(source);
-      std::scoped_lock lock(mutex);
-      counts.reads[size_t(source)]++;
+      if (reads[size_t(source)].fetch_add(1, std::memory_order_relaxed) == 0)
+         Log(source);
       return source;
    };
-   if (buffer.memory == VK_NULL_HANDLE || offset > buffer.size || out.size() > buffer.size - offset || objects.buffers.Find(buffer.handle).get() != &buffer)
+   if (buffer.memory == VK_NULL_HANDLE || offset > buffer.size || out.size() > buffer.size - offset || buffer.is_removed.load(std::memory_order_acquire))
       return end_with(Source::None);
    const VkDeviceSize begin = buffer.memory_offset + offset, end = begin + out.size();
-   std::optional<Write> write;
-   std::shared_ptr<const UploadRecording> recording; // With `write`: its bytes are kept before it goes
-   VkDeviceSize start = 0;
+   // Of the write that covers the range
+   std::shared_ptr<const Buffer> source;
+   std::shared_ptr<const Kept> kept;
+   std::shared_ptr<const UploadRecording> recording; // Its bytes are kept before it goes
+   VkDeviceSize source_offset = 0; // Of the range's first byte
+   uint64_t mapping = 0;
    bool is_written = false, is_blind = false;
    const uint64_t frame = Shaders::GetFrame();
    {
-      std::scoped_lock lock(mutex);
+      std::shared_lock lock(mutex);
       is_written = is_blind = frame < blind_until;
       const auto memory = memories.find(ToId(buffer.memory));
       if (memory != memories.end())
@@ -202,23 +204,31 @@ Uploads::Source Uploads::Read(const Objects& objects, const Buffer& buffer, VkDe
             --it;
          if (it != memory->second.end() && it->first <= begin && it->second.end >= end)
          {
-            start = it->first;
-            write = it->second;
-            recording = write->recording.lock();
+            const Write& write = it->second;
+            source_offset = write.source_offset + (begin - it->first);
+            recording = write.recording.lock();
+            if (recording)
+            {
+               source = write.source;
+               mapping = write.mapping;
+            }
+            else
+               kept = write.kept;
          }
-         for (; it != memory->second.end() && it->first < end; ++it)
+         for (; !recording && it != memory->second.end() && it->first < end; ++it)
             is_written = is_written || !it->second.recording.expired() || frame - it->second.frame < PENDING_FRAMES;
       }
    }
-   // Of another thread's command buffer nothing says that it runs before this call
-   if (recording && write->source && recording->thread == std::this_thread::get_id() && objects.buffers.Find(write->source->handle) == write->source &&
-      CopyMapped(*write->source, write->source_offset + (begin - start), out, write->mapping))
-      return end_with(Source::Copy);
-   // The CPU may have written to a mapped one since
-   if (!recording && write && write->kept && write->kept->thread == std::this_thread::get_id() && !is_blind && GetMappingId(buffer) == 0)
+   if (recording)
    {
-      const VkDeviceSize first = write->source_offset + (begin - start) - write->kept->source_offset;
-      std::ranges::copy(std::span(write->kept->bytes).subspan(size_t(first), out.size()), out.begin());
+      // Of another thread's command buffer nothing says that it runs before this call
+      const bool is_read = source && recording->thread == std::this_thread::get_id() && !source->is_removed.load(std::memory_order_acquire) && CopyMapped(*source, source_offset, out, mapping);
+      return end_with(is_read ? Source::Copy : Source::None);
+   }
+   // The CPU may have written to a mapped one since
+   if (kept && kept->thread == std::this_thread::get_id() && !is_blind && !IsMapped(buffer))
+   {
+      std::ranges::copy(std::span(kept->bytes).subspan(size_t(source_offset - kept->source_offset), out.size()), out.begin());
       return end_with(Source::Copy);
    }
    return end_with(!is_written && CopyMapped(buffer, offset, out) ? Source::Mapped : Source::None);
@@ -226,9 +236,8 @@ Uploads::Source Uploads::Read(const Objects& objects, const Buffer& buffer, VkDe
 
 Uploads::Counts Uploads::GetCounts()
 {
-   std::scoped_lock lock(mutex);
-   counts.writes = count;
-   return counts;
+   std::shared_lock lock(mutex);
+   return {.reads = {reads[0], reads[1], reads[2]}, .writes = count, .most_writes = most_writes, .overflows = overflows};
 }
 
 void OnResetCommandBuffer(Objects& objects, VkCommandBuffer command_buffer)

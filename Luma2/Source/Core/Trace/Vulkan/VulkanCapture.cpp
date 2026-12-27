@@ -415,7 +415,7 @@ RecordedCall DescribeCall(const Shaders::Store* store, const CommandBuffer& comm
    const FixedState fixed = GetFixedState(pipeline, state.fixed);
    event.topology = GetTopology(fixed);
    event.alpha_to_coverage = pipeline.alpha_to_coverage;
-   event.blend_factor = std::ranges::contains(pipeline.dynamic, VK_DYNAMIC_STATE_BLEND_CONSTANTS) ? state.blend_constants : pipeline.blend_factor;
+   event.blend_factor = pipeline.dynamic.Has(VK_DYNAMIC_STATE_BLEND_CONSTANTS) ? state.blend_constants : pipeline.blend_factor;
    event.depth_stencil = DescribeDepthStencil(fixed);
    event.rasterizer = DescribeRasterizer(fixed);
    event.rasterizer.multisample = pipeline.multisample;

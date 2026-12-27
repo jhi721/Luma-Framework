@@ -364,9 +364,9 @@ struct Device
       return vkBeginCommandBuffer(commands, &info);
    }
 
-   void AddPipeline(uint64_t id, std::vector<VkDynamicState> dynamic = {}) const
+   void AddPipeline(uint64_t id, const std::vector<VkDynamicState>& dynamic = {}) const
    {
-      dispatch->objects->pipelines.Add(Fake<VkPipeline>(id), std::make_shared<Vk::Pipeline>(Vk::Pipeline{.handle = Fake<VkPipeline>(id), .dynamic = std::move(dynamic)}));
+      dispatch->objects->pipelines.Add(Fake<VkPipeline>(id), std::make_shared<Vk::Pipeline>(Vk::Pipeline{.handle = Fake<VkPipeline>(id), .dynamic = Vk::DynamicStates(dynamic)}));
    }
 };
 

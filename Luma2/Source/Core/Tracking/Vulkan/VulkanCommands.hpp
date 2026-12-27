@@ -393,6 +393,15 @@ void RemovePoolCommandBuffers(Objects& objects, VkCommandPool pool);
 // Null for one allocated before Luma's hooks. Valid while the game records it.
 CommandBuffer* FindCommandBuffer(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer);
 
+struct FoundCommandBuffer
+{
+   const DeviceDispatch* dispatch = nullptr; // Null for a device Luma doesn't know
+   CommandBuffer* command_buffer = nullptr; // As FindCommandBuffer has it
+};
+
+// Both by the handle alone, for every redirected command. With Table::Get in place of the last one's cache, the render thread was 2% slower on AMD.
+FoundCommandBuffer FindCommandBuffer(VkCommandBuffer command_buffer);
+
 void OnBegin(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const VkCommandBufferBeginInfo& info);
 // A copy, an update or a fill of a buffer: its vertices may be others in each frame, and calls may read its constants (Uploads).
 // `source`: the buffer it copies from, if any
@@ -488,12 +497,16 @@ inline constexpr uint32_t MAX_ARRAY_ELEMENTS = 16;
 // Calls `visit(slot, element, type, descriptor)` for the set's descriptors, dynamic offsets applied, a few of an array
 void VisitSet(const Objects& objects, const BoundSet& bound,
    const std::function<void(uint32_t slot, uint32_t element, VkDescriptorType type, const Descriptor& descriptor)>& visit);
+// What VisitSet has for one descriptor of a set bound with the offsets, mostly without a lookup of the others' objects
+std::optional<Descriptor> FindDescriptor(const Objects& objects, DescriptorSet& set, std::span<const uint32_t> dynamic_offsets, uint32_t slot, uint32_t element);
 // For the descriptors in `space` alone if there is one
 void VisitDescriptors(const Objects& objects, const BoundDescriptors& bound, ShaderStage stage, std::optional<uint32_t> space,
    const std::function<void(const Visited& visited)>& visit);
 // Of what is bound now, without the copy GetBound makes. None without a pipeline.
 void VisitDescriptors(const Objects& objects, const CommandBuffer::State& state, ShaderStage stage, std::optional<uint32_t> space,
    const std::function<void(const Visited& visited)>& visit);
+// One of them, of the set or space `set`
+std::optional<Descriptor> FindDescriptor(const Objects& objects, const CommandBuffer::State& state, ShaderStage stage, uint32_t set, uint32_t slot, uint32_t element);
 
 // Pushes a set's descriptors again, with any layout that has it
 void PushAgain(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipelineLayout layout,

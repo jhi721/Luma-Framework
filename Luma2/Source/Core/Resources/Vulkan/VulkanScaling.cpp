@@ -53,7 +53,7 @@ void WarnOnce(std::atomic<bool>& warned, std::string_view why)
 
 bool IsDynamic(const Pipeline& pipeline, VkDynamicState state)
 {
-   return std::ranges::contains(pipeline.dynamic, state);
+   return pipeline.dynamic.Has(state);
 }
 
 enum class SetBy : uint8_t

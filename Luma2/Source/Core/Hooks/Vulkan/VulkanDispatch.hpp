@@ -312,6 +312,8 @@ void UnregisterDevice(VkDevice device);
 std::shared_ptr<DeviceDispatch> FindDevice(const void* dispatchable_handle);
 // This thread's last device, found without a lock. Valid until the thread's next call.
 const DeviceDispatch* FindDeviceCached(const void* dispatchable_handle);
+// Changes when a device comes or goes
+uint64_t GetDeviceGeneration();
 // Luma's own have a family too, but aren't the game's graphics queue
 void RecordQueueFamily(VkQueue queue, uint32_t family);
 void RecordDeviceQueue(VkDevice device, uint32_t queue_family_index, VkQueue queue);

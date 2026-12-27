@@ -194,21 +194,30 @@ std::shared_ptr<DeviceDispatch> FindDevice(const void* dispatchable_handle)
    return it != devices.end() ? it->second : nullptr;
 }
 
+uint64_t GetDeviceGeneration()
+{
+   return device_generation.load(std::memory_order_acquire);
+}
+
 const DeviceDispatch* FindDeviceCached(const void* dispatchable_handle)
 {
    struct Cached
    {
       const void* key = nullptr;
       uint64_t generation = 0;
-      std::shared_ptr<DeviceDispatch> dispatch;
+      const DeviceDispatch* dispatch = nullptr;
    };
 
-   thread_local Cached cached;
+   thread_local Cached cached; // Every call comes here: without a destructor it's read without a check that it was made
    const void* key = GetDispatchKey(dispatchable_handle);
    const uint64_t generation = device_generation.load(std::memory_order_acquire);
    if (cached.key != key || cached.generation != generation)
-      cached = {key, generation, FindDevice(dispatchable_handle)};
-   return cached.dispatch.get();
+   {
+      thread_local std::shared_ptr<DeviceDispatch> kept;
+      kept = FindDevice(dispatchable_handle);
+      cached = {key, generation, kept.get()};
+   }
+   return cached.dispatch;
 }
 
 void RecordQueueFamily(VkQueue queue, uint32_t family)

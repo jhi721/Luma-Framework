@@ -26,8 +26,9 @@ template <typename Object>
 class Table
 {
 public:
+   // The one that had the handle until now, null if there was none
    template <typename Handle>
-   void Add(Handle handle, std::shared_ptr<Object> object)
+   std::shared_ptr<Object> Add(Handle handle, std::shared_ptr<Object> object)
    {
       Part& part = GetPart(ToId(handle));
       std::unique_lock lock(part.mutex);
@@ -36,6 +37,7 @@ public:
       if (entry.count++ == 0)
          entry.version = version;
       entry.object.swap(object); // The last one is released without the lock
+      return object;
    }
 
    // For objects found with Get. The first with the handle stays, as a thread may be using it: the others are alike.
@@ -99,26 +101,25 @@ public:
       return Find(handle, UINT64_MAX);
    }
 
-   // Without a lock or a reference once this thread has looked the handle up. Only for objects added with AddAlike,
-   // by a handle the game passed to the current call and may not destroy meanwhile.
+   // Without a lock or a reference, which all the threads would write to, once this thread has looked the handle up. Only for objects added
+   // with AddAlike or Replace, by a handle the game passed to the current call and may not destroy meanwhile.
    template <typename Handle>
-   const Object* Get(Handle handle) const
+   Object* Get(Handle handle) const
    {
-      struct Cached
-      {
-         uint64_t table = 0;
-         uint64_t id = 0;
-         uint64_t version = 0;
-         const Object* object = nullptr;
-      };
-
-      thread_local std::array<Cached, 64> cache;
       const uint64_t id = ToId(handle);
-      Cached& cached = cache[Mix(id) % cache.size()];
+      Cached& cached = GetCached(id);
       const uint64_t version = GetPart(id).version.load(std::memory_order_acquire);
       if (cached.table != table_id || cached.id != id || cached.version != version)
          cached = {table_id, id, version, Find(handle).get()};
       return cached.object;
+   }
+
+   // For this thread's next Get, by a caller that knows that the table has `object` with the handle
+   template <typename Handle>
+   void Remember(Handle handle, Object* object) const
+   {
+      const uint64_t id = ToId(handle);
+      GetCached(id) = {table_id, id, GetPart(id).version.load(std::memory_order_acquire), object};
    }
 
    // To find the handle's object later, when the handle may already be another one's
@@ -176,14 +177,15 @@ public:
    // Unique, also among the destroyed tables
    uint64_t GetId() const { return table_id; }
 
-   static uint64_t Mix(uint64_t id)
+   // In 32 bits, as x86 has no multiplication of 64
+   static uint32_t Mix(uint64_t id)
    {
-      id *= HASH_MULTIPLIER;
-      return id ^ (id >> 32);
+      uint32_t mixed = uint32_t(id) ^ (uint32_t(id >> 32) * 0x85EBCA6Bu);
+      mixed = (mixed ^ (mixed >> 15)) * 0x9E3779B1u;
+      return mixed ^ (mixed >> 16);
    }
 
 private:
-   static constexpr uint64_t HASH_MULTIPLIER = 0x9E3779B97F4A7C15ull;
    static constexpr size_t PART_BITS = 4;
    static constexpr size_t CACHE_LINE = 64;
 
@@ -210,9 +212,24 @@ private:
       alignas(CACHE_LINE) std::atomic<uint64_t> version = 0;
    };
 
-   const Part& GetPart(uint64_t id) const { return parts[(id * HASH_MULTIPLIER) >> (64 - PART_BITS)]; }
+   // What this thread looked up last with Get
+   struct Cached
+   {
+      uint64_t table = 0;
+      uint64_t id = 0;
+      uint64_t version = 0;
+      Object* object = nullptr;
+   };
 
-   Part& GetPart(uint64_t id) { return parts[(id * HASH_MULTIPLIER) >> (64 - PART_BITS)]; }
+   static Cached& GetCached(uint64_t id)
+   {
+      thread_local std::array<Cached, 64> cache;
+      return cache[Mix(id) % cache.size()];
+   }
+
+   const Part& GetPart(uint64_t id) const { return parts[Mix(id) >> (32 - PART_BITS)]; }
+
+   Part& GetPart(uint64_t id) { return parts[Mix(id) >> (32 - PART_BITS)]; }
 
    static inline std::atomic<uint64_t> last_table_id = 0;
 

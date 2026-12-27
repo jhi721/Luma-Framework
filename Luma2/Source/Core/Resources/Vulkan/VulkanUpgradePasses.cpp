@@ -416,7 +416,10 @@ void AddPass(const DeviceDispatch& dispatch, VkRenderPass handle, const Info& in
    DeviceState& state = *dispatch.upgrades;
    // The same handle again: the one there may have twins already
    if (std::shared_ptr<RenderPass> existing = state.passes.Find(handle))
-      return state.passes.Add(handle, std::move(existing));
+   {
+      state.passes.Add(handle, std::move(existing));
+      return;
+   }
    auto pass = std::make_shared<RenderPass>();
    Copier copier = {pass->arena, state};
    pass->extended = IS_V2<Info>;

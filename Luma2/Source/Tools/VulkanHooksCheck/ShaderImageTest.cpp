@@ -384,14 +384,9 @@ void OnDestroyPipeline(const DeviceDispatch&, VkPipeline)
 namespace Resources {
 namespace Samplers {
 namespace Vulkan {
-Patch::Patch(const DeviceDispatch& device)
-{
-   selection.dispatch = device.objects ? &device : nullptr;
-}
-
 const VkDescriptorSetLayoutCreateInfo* Patch::GetSetLayout(const VkDescriptorSetLayoutCreateInfo& info)
 {
-   if (!selection.dispatch || !fake.patches)
+   if (!dispatch.objects || !fake.patches)
       return &info;
    VkDescriptorSetLayoutCreateInfo& patched = GetCopies().set_layout;
    patched = info;

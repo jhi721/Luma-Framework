@@ -27,6 +27,9 @@ class CommandArena
 public:
    // Of each kind of storage and texel buffers in a set, for AllocateSet
    static constexpr uint32_t MAX_SET_BUFFERS = 16;
+   // Those with dynamic offsets
+   static constexpr uint32_t MAX_SET_DYNAMIC_UNIFORM_BUFFERS = 4;
+   static constexpr uint32_t MAX_SET_DYNAMIC_STORAGE_BUFFERS = 1;
 
    explicit CommandArena(std::shared_ptr<Owner> owner)
        : owner(std::move(owner))

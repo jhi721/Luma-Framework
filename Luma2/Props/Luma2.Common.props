@@ -61,6 +61,8 @@
       <ObjectFileName>$(IntDir)%(RelativeDir)</ObjectFileName>
       <!-- /Zc:preprocessor is required by glaze -->
       <AdditionalOptions>/utf-8 /Zc:preprocessor %(AdditionalOptions)</AdditionalOptions>
+      <!-- The hooks' small functions run thousands of times a frame: 3% of the render thread's time in a D3D9 game on DXVK -->
+      <AdditionalOptions Condition="'$(LumaLtcg)'=='true'">/Ob3 %(AdditionalOptions)</AdditionalOptions>
       <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;UNICODE;_UNICODE;ZYDIS_STATIC_BUILD;ZYCORE_STATIC_BUILD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <!-- Luma's glaze in a namespace of its own. DXP's prebuilt dxpatcher.lib carries another glaze version (7.9.1 for DXP 0.10.0,
            this one is 9.1.0) under the same names: with both called "glz", the linker keeps one copy of each shared inline function

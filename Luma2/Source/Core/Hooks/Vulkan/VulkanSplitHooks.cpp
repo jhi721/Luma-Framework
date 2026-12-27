@@ -20,10 +20,10 @@ struct Redirected<Member, Return (VKAPI_PTR* Functions::*)(VkCommandBuffer, Argu
 {
    static Return VKAPI_CALL Call(VkCommandBuffer command_buffer, Arguments... arguments)
    {
-      const DeviceDispatch* dispatch = FindDeviceCached(command_buffer);
+      const auto [dispatch, recorded] = Tracking::Vulkan::FindCommandBuffer(command_buffer);
       if (!dispatch || !dispatch->splits)
          return Return();
-      return Tracking::Vulkan::Splits::RecordOnPart<Member>(*dispatch, command_buffer, arguments...);
+      return Tracking::Vulkan::Splits::RecordOnPart<Member>(*dispatch, command_buffer, recorded, arguments...);
    }
 };
 

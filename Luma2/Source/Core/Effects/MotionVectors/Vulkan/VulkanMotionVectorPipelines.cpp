@@ -611,7 +611,19 @@ std::shared_ptr<const Layout> CreateLayout(State* state, const VkPipelineLayoutC
       layout->error = std::format("it uses {} descriptor sets and the device has no more", info.setLayoutCount);
    if (!layout->error.empty())
       return layout;
-   sets.push_back(state->set_layout);
+   // With dynamic offsets, the game's and Luma's
+   size_t uniform_buffers = 1 + Shaders::Patching::MotionVectorBindings::DYNAMIC_UNIFORM_BUFFERS, storage_buffers = 1;
+   layout->dynamic = !std::ranges::contains(layout->sets, nullptr);
+   if (layout->dynamic)
+   {
+      for (const std::shared_ptr<const Vk::SetLayout>& set : layout->sets)
+      {
+         uniform_buffers += set->dynamic_count - set->dynamic_storage_count;
+         storage_buffers += set->dynamic_storage_count;
+      }
+      layout->dynamic = uniform_buffers <= state->limits.dynamic_uniform_buffers && storage_buffers <= state->limits.dynamic_storage_buffers;
+   }
+   sets.push_back(state->set_layouts[layout->dynamic]);
    VkPipelineLayoutCreateInfo extended = info;
    extended.setLayoutCount = uint32_t(sets.size());
    extended.pSetLayouts = sets.data();
@@ -680,25 +692,32 @@ void OnDestroyPipeline(const DeviceDispatch& dispatch, VkPipeline pipeline)
       dispatch.motion_vectors->pipelines.Remove(pipeline);
 }
 
-std::shared_ptr<const Velocity> FindVelocity(const std::shared_ptr<State>& state, const std::shared_ptr<Pipeline>& pipeline, const VersionKey& key)
+const Velocity* FindVelocity(const std::shared_ptr<State>& state, const std::shared_ptr<Pipeline>& pipeline, const VersionKey& key)
 {
+   const bool mask = key.patch != PixelPatch::MotionVectors && key.patch != PixelPatch::Blended;
+   Pipeline::Version& last = pipeline->last[mask];
+   if (last.velocity && last.key == key)
+      return last.velocity.get();
    size_t index = 0; // They are only added to
    {
       std::scoped_lock lock(pipeline->mutex);
       const auto it = std::ranges::find(pipeline->versions, key, &Pipeline::Version::key);
       if (it != pipeline->versions.end())
-         return it->velocity;
+      {
+         if (it->velocity)
+            last = *it;
+         return it->velocity.get();
+      }
       index = pipeline->versions.size();
       pipeline->versions.push_back({key});
    }
-   System::Jobs::Queue("Motion vectors", [state = std::weak_ptr(state), pipeline, key, index] {
+   System::Jobs::Queue("Motion vectors", [state = std::weak_ptr(state), pipeline, key, index, mask] {
       const std::shared_ptr<State> found = state.lock();
       if (!found)
          return;
       std::shared_lock lifetime(found->lifetime_mutex);
       if (found->destroyed)
          return;
-      const bool mask = key.patch != PixelPatch::MotionVectors && key.patch != PixelPatch::Blended;
       std::expected<Velocity, std::string> made = mask ? MakeMask(*found, *pipeline, key) : MakeVelocity(*found, *pipeline, key);
       if (mask || NeedsPixelShader(*pipeline, key))
       {

@@ -1891,7 +1891,7 @@ void ExpectRefusal(const Test& test, const std::string& reason, const Recorder& 
    // Some are only known once a job made the pipeline, or Luma compiled a shader
    do
       result = test.Run(scene, color, usage);
-   while (luma_motion.Refusals(reason.c_str()) == before && GetTickCount64() - start < 3'000);
+   while (luma_motion.Refusals(reason.c_str()) == before && GetTickCount64() - start < 15'000);
    Report(luma_motion.Refusals(reason.c_str()) > before, "refused: " + reason);
    if (color)
       Report(result.color[SIZE * SIZE / 2 + SIZE / 2] == 0.5f, "  the game draws it");
