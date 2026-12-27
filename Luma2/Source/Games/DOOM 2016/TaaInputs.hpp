@@ -47,7 +47,8 @@ struct TaaInputs
    float4 previous_origin; // GetPreviousOrigin
    float reactive_scale = 1.f;
    float reactive_threshold = 0.f;
-   std::array<float, 2> padding = {};
+   float reactive_change = 0.f;
+   float has_reactivity = 0.f; // 1 with the previous frame's
 };
 
 static_assert(sizeof(TaaHighFrequency) == 14 * 16 && sizeof(TaaLowFrequency) == 7 * 16 && sizeof(TaaInputs) == 23 * 16);

@@ -94,6 +94,8 @@ struct Luma::Game::GameDeviceData
    bool upscaled_previous = false; // The one before
    uint64_t upscaled_frame = 0;
    uint64_t exposure_frame = 0; // 0: never written
+   uint64_t reactivity_frame = 0; // The same
+   uint32_t reactivity_index = 0; // Of REACTIVITY_TEXTURES, the last one that was written
    VkImage depth_of_field_scene = VK_NULL_HANDLE; // What the depth of field drew into this frame, null without it
    bool has_scene_copy = false; // Of that image, from before it
    bool generates = false; // This frame has frame generation's inputs, until its final pass
@@ -184,6 +186,7 @@ int32_t AoDenoisePasses = int32_t(Doom::AO_DENOISE_PASSES);
 int32_t ReactiveMask = 1; // 0 or 1
 float ReactiveScale = 1.f; // AMD's defaults
 float ReactiveThreshold = 0.2f;
+float ReactiveChange = 0.05f;
 int32_t SceneColor16 = 1; // 0 or 1
 int32_t TonemapCanvas16 = 1; // 0 or 1
 int32_t MvDebugView = Trace::DebugDraw::MV_VIEW_OFF;
@@ -192,7 +195,8 @@ constexpr std::array<std::string_view, 3> MV_VIEW_LABELS = {"Off", "Motion Vecto
 #else
 constexpr int32_t ReactiveMask = 1;
 constexpr float ReactiveScale = 1.f;
-constexpr float ReactiveThreshold = 0.2f; // Marks 1 to 3% of the geometry in a scene with fog and smoke
+constexpr float ReactiveThreshold = 0.2f;
+constexpr float ReactiveChange = 0.05f; // Since the previous frame. Without it static glass and lamps lose their history.
 constexpr int32_t SceneColor16 = 1;
 constexpr int32_t TonemapCanvas16 = 1;
 constexpr Doom::AoTuning AoScale;
@@ -643,7 +647,7 @@ struct SceneInputs
 std::expected<SceneInputs, Fallback> DrawSceneInputs(const Call& call, bool upscales, bool generates)
 {
    const VkCommandBuffer commands = call.command_buffer;
-   Doom::TaaInputs constants = {.reactive_scale = ReactiveScale, .reactive_threshold = ReactiveThreshold};
+   Doom::TaaInputs constants = {.reactive_scale = ReactiveScale, .reactive_threshold = ReactiveThreshold, .reactive_change = ReactiveChange};
    if (!ReadConstants(call, 0, &constants.high) || !ReadConstants(call, 1, &constants.low))
       return std::unexpected(Fallback::Inputs);
    scaling.output_size = Math::uint2{uint32_t(constants.high.tex_size.x), uint32_t(constants.high.tex_size.y)};
@@ -749,6 +753,9 @@ bool DrawNative(const Call& call, const Image& output, const Image& target)
    return true;
 }
 
+// What the reactive mask compares with in the next frame
+constexpr std::array<uint64_t, 2> REACTIVITY_TEXTURES = {"doom_reactivity_even"_h, "doom_reactivity_odd"_h};
+
 Fallback DrawSuperResolution(const Call& call, const SceneInputs& scene, VkImage depth_of_field_scene)
 {
    auto& game = *call.device_data->game;
@@ -772,7 +779,14 @@ Fallback DrawSuperResolution(const Call& call, const SceneInputs& scene, VkImage
 
    if (mask)
    {
-      std::array<Image, 5> sources = {images.depth, images.velocity, images.scene, images.opaque, exposure};
+      const uint32_t index = game.reactivity_index ^ 1;
+      const auto reactivity = GetTexture(call.device, REACTIVITY_TEXTURES[index], scene.render_size, VK_FORMAT_R8_UNORM);
+      const auto previous = GetTexture(call.device, REACTIVITY_TEXTURES[index ^ 1], scene.render_size, VK_FORMAT_R8_UNORM);
+      if (!reactivity || !previous)
+         return Fallback::Failed;
+      Doom::TaaInputs constants = scene.constants;
+      constants.has_reactivity = game.reactivity_frame != 0 && frame - game.reactivity_frame <= MAX_FRAME_GAP && !previous->created ? 1.f : 0.f;
+      std::array<Image, 7> sources = {images.depth, images.velocity, images.scene, images.opaque, exposure, *previous, scene.motion_vectors};
       // Of another image it was after the last frame's TAA ("r_dofTAA 0"): not in this scene
       if (depth_of_field_scene == images.scene.image)
       {
@@ -780,8 +794,13 @@ Fallback DrawSuperResolution(const Call& call, const SceneInputs& scene, VkImage
          const Image copy = game.has_scene_copy ? FindLumaImage(call, "doom_scene_copy"_h) : Image();
          sources[2] = copy ? copy : images.opaque;
       }
-      const Draw::Vulkan::Inputs inputs = {.sources = sources, .constants = std::as_bytes(std::span(&scene.constants, 1)), .linear_first = true};
-      const bool drew = DrawPass(call, {.pixel_shader = "DOOM_SRMask_PS"_h, .compute_shader = "DOOM_SRMask_CS"_h, .inputs = inputs, .targets = {*mask}, .registers = {2}, .size = scene.render_size});
+      const Draw::Vulkan::Inputs inputs = {.sources = sources, .constants = std::as_bytes(std::span(&constants, 1)), .linear_first = true};
+      const bool drew = DrawPass(call, {.pixel_shader = "DOOM_SRMask_PS"_h, .compute_shader = "DOOM_SRMask_CS"_h, .inputs = inputs, .targets = {*mask, *reactivity}, .registers = {2, 5}, .size = scene.render_size});
+      if (drew)
+      {
+         game.reactivity_index = index;
+         game.reactivity_frame = frame;
+      }
       if (uses_mask && !drew)
          return Fallback::Failed;
    }
@@ -1584,6 +1603,20 @@ const Setting SETTINGS[] = {
       .save_value = KeepDefault,
    },
    {
+      .key = "ReactiveChange",
+      .label = "Reactive Change",
+      .tooltip = "Only transparents whose reactivity changed by this much since the previous frame are in the mask.\n0: all of them, static glass and lamps too. Not saved.",
+      .category = "Anti-Aliasing",
+      .game_table = "AntiAliasing",
+      .visibility = Settings::Visibility::Development,
+      .default_value = 0.05f,
+      .range = Range{0.f, 1.f},
+      .format = "%.2f",
+      .source = Binding{&ReactiveChange},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
       .key = "mv_debug_view",
       .label = "MV Debug View",
       .tooltip = "Shows the motion vectors (absolute, in pixels) or a mask's red channel through Core's debug draw. Not saved.\n"
@@ -2019,7 +2052,7 @@ void Luma::Game::Init()
    for (const auto& shader : CUSTOM_SHADERS)
       Shaders::Files::AddCustom(shader);
    // Each is written again in every frame that reads it, or in the one before
-   for (const auto name : {"doom_motion_vectors", "doom_depth", "doom_reactive", "doom_scene_copy", "doom_output", "doom_canvas", "doom_smaa", "doom_smaa_predication", "doom_upscaled", "doom_velocity_depth", "doom_velocity_tiles", "doom_ao_depth", "doom_ao_normals", "doom_ao_motion", "doom_ao_occlusion", "doom_ao"})
+   for (const auto name : {"doom_motion_vectors", "doom_depth", "doom_reactive", "doom_reactivity_even", "doom_reactivity_odd", "doom_scene_copy", "doom_output", "doom_canvas", "doom_smaa", "doom_smaa_predication", "doom_upscaled", "doom_velocity_depth", "doom_velocity_tiles", "doom_ao_depth", "doom_ao_normals", "doom_ao_motion", "doom_ao_occlusion", "doom_ao"})
       DB::RegisterRuntimeTexture(name, DB::Invalidation::SwapchainResize | DB::Invalidation::RenderResolutionChange | DB::Invalidation::Idle);
    // The last frame's, whatever its size was
    DB::RegisterRuntimeTexture("doom_exposure", DB::Invalidation::SwapchainResize | DB::Invalidation::Idle);

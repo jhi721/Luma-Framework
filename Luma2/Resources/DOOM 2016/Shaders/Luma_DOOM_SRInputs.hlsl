@@ -22,7 +22,7 @@ cbuffer TaaInputs : register(b0)
    float4 FrustumBottomRight : packoffset(c19);
    float4 ViewOrigin : packoffset(c20);
    float4 PreviousOrigin : packoffset(c21); // The view's origin through the three rows: W, X and Y
-   float4 ReactiveParams : packoffset(c22); // Scale, threshold
+   float4 ReactiveParams : packoffset(c22); // Scale, threshold, smallest change, whether there's a previous frame's reactivity
 }
 
 Texture2D<float> DepthMap : register(t0); // Near 0, far 1
@@ -30,6 +30,8 @@ Texture2D<float2> VelocityMap : register(t1); // Current - previous UV of what m
 Texture2D<float3> SceneMap : register(t2);
 Texture2D<float3> OpaqueMap : register(t3); // The scene before the sky, fog and transparents
 Texture2D<float> ExposureMap : register(t4); // The upscaler's
+Texture2D<float> PreviousReactivityMap : register(t5);
+Texture2D<float2> MotionVectorMap : register(t6); // Previous - current, in pixels
 SamplerState PointSampler : register(s1);
 
 float GetViewDepth(float depth)
@@ -111,13 +113,38 @@ float GetReactivity(uint2 pixel)
    const float exposure = ExposureMap.Load(int3(0, 0, 0));
    const float3 scene = SceneMap.Load(int3(pixel, 0)) * exposure;
    const float3 opaque = OpaqueMap.Load(int3(pixel, 0)) * exposure;
-   const float reactivity = max3(abs(scene / (1.0 + scene) - opaque / (1.0 + opaque))) * ReactiveParams.x;
-   if (DepthMap.Load(int3(pixel, 0)) >= 1.0)
+   const float reactivity = saturate(max3(abs(scene / (1.0 + scene) - opaque / (1.0 + opaque))) * ReactiveParams.x);
+   return DepthMap.Load(int3(pixel, 0)) >= 1.0 ? 0.0 : reactivity;
+}
+
+// The mask, and the reactivity for the next frame. Only of the transparents that changed where the motion vector comes from: what stays on its
+// surface (glass, lamps, holograms) keeps its history, and what left is still in it. Against the 3x3 there, as the jitter moves the edges.
+void GetMask(uint2 pixel, out float mask, out float reactivity)
+{
+   reactivity = GetReactivity(pixel);
+   float strongest = reactivity;
+   bool changed = true;
+   if (ReactiveParams.w > 0.0)
    {
-      return 0.0;
+      const float2 last = floor(TexSize.xy * ResolutionScale.xy + 0.01) - 1.0;
+      const int2 previous = int2(clamp(floor(pixel + 0.5 + MotionVectorMap.Load(int3(pixel, 0))), 0.0, last));
+      float lowest = 1.0;
+      float highest = 0.0;
+      [unroll] for (int y = -1; y <= 1; y++)
+      {
+         [unroll] for (int x = -1; x <= 1; x++)
+         {
+            const float neighbor = PreviousReactivityMap.Load(int3(clamp(previous + int2(x, y), 0, int2(last)), 0));
+            lowest = min(lowest, neighbor);
+            highest = max(highest, neighbor);
+         }
+      }
+      strongest = max(reactivity, PreviousReactivityMap.Load(int3(previous, 0)));
+      changed = max(max(lowest - reactivity, reactivity - highest), 0.0) >= ReactiveParams.z;
    }
    // Never above 0.9, so that FSR keeps a little history
-   return ReactiveParams.y > 0.0 ? (reactivity >= ReactiveParams.y ? 0.9 : 0.0) : min(reactivity, 0.9);
+   mask = ReactiveParams.y > 0.0 ? (strongest >= ReactiveParams.y ? 0.9 : 0.0) : min(strongest, 0.9);
+   mask = changed ? mask : 0.0;
 }
 
 float2 GetUV(float2 position)
@@ -132,14 +159,15 @@ void inputs_ps(float4 position : SV_Position, out float2 motionBlurInput : SV_Ta
    motionVector = GetMotionVector(uint2(position.xy), uv);
 }
 
-float mask_ps(float4 position : SV_Position) : SV_Target0
+void mask_ps(float4 position : SV_Position, out float mask : SV_Target0, out float reactivity : SV_Target1)
 {
-   return GetReactivity(uint2(position.xy));
+   GetMask(uint2(position.xy), mask, reactivity);
 }
 
 RWTexture2D<float2> MotionBlurOutput : register(u0);
 RWTexture2D<float2> MotionVectorOutput : register(u1);
 RWTexture2D<float> ReactiveOutput : register(u2);
+RWTexture2D<float> ReactivityOutput : register(u5);
 
 [numthreads(8, 8, 1)] void inputs_cs(uint3 id : SV_DispatchThreadID) {
    const float2 uv = GetUV(id.xy + 0.5);
@@ -149,7 +177,10 @@ RWTexture2D<float> ReactiveOutput : register(u2);
 
    [numthreads(8, 8, 1)] void mask_cs(uint3 id : SV_DispatchThreadID)
 {
-   ReactiveOutput[id.xy] = GetReactivity(id.xy);
+   float mask, reactivity;
+   GetMask(id.xy, mask, reactivity);
+   ReactiveOutput[id.xy] = mask;
+   ReactivityOutput[id.xy] = reactivity;
 }
 
 // ---- Below 100% ----
