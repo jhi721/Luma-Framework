@@ -92,14 +92,14 @@ def in_source(file):
 OPTIONS = ("/O2", "/Zc:preprocessor", "/external:W0", "/external:I", os.path.join(LUMA2, "External", "Vulkan"), "/I", CORE, "/I", out, "/DDEVELOPMENT=0", "/DTEST=0")
 LUMA = (in_source("LumaDll.cpp"), *(os.path.join(CORE, *source.split("/")) + ".cpp" for source in ("System/Vulkan/VulkanExports", "System/Modules", "Utils/Strings")))
 FAKE = (in_source("FakeVulkan.cpp"),)
-PROGRAMS = [Program("vulkan-1.dll", LUMA, (*OPTIONS, "/LD", "/DGetSystemDirectoryW=GetTestDirectoryW"), (stub_library, "delayimp.lib", "version.lib", "/DEF:" + DEFINITION, "/DELAYLOAD:vulkan-1.dll", "/DELAYLOAD:version.dll")),
+PROGRAMS = [Program("vulkan-1.dll", LUMA, (*OPTIONS, "/LD", "/DGetSystemDirectoryW=GetTestDirectoryW", "/DLoadLibraryW=LoadTestLibraryW"), (stub_library, "delayimp.lib", "version.lib", "/DEF:" + DEFINITION, "/DELAYLOAD:vulkan-1.dll", "/DELAYLOAD:version.dll")),
             Program(os.path.join("System", "vulkan-1.dll"), FAKE, (*OPTIONS, "/LD")),
             Program(os.path.join("Forwarding", "vulkan-1.dll"), (os.path.join(out, "ForwardingVulkan.cpp"),), (*OPTIONS, "/LD")),
             Program("FakeWineVulkan.dll", FAKE, (*OPTIONS, "/LD", "/DWINE")),  # The define only gives it an object of its own: two of one name would be written at once
             Program("ImportingGame.exe", (in_source("ImportingGame.cpp"),), OPTIONS, (stub_library,)),
             Program("VulkanExportsTest.exe", (in_source("VulkanExportsTest.cpp"),), OPTIONS)]
 RUNS = [(what, "VulkanExportsTest.exe", folder, mode) for what, folder, mode in (
-    ("the calls", "System", "calls"), ("first calls of many threads", "System", "threads"), ("the calls, with Wine's forwarders", "Forwarding", "calls"), ("first calls of many threads, with Wine's forwarders", "Forwarding", "threads"), ("no Vulkan", "Nowhere", "nothing"),
+    ("the calls", "System", "calls"), ("first calls of many threads", "System", "threads"), ("the calls, with OptiScaler's hook of LoadLibrary", "System", "hooked"), ("the calls, with Wine's forwarders", "Forwarding", "calls"), ("first calls of many threads, with Wine's forwarders", "Forwarding", "threads"), ("no Vulkan", "Nowhere", "nothing"),
     ("a system's dll that can't be read", "Damaged", "damaged"), ("Luma in the place of the system's dll", ".", "itself"))]
 
 failed = SourceTest.run_tests(NAME, PROGRAMS, RUNS)

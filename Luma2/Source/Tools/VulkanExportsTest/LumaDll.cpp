@@ -1,6 +1,8 @@
 // What VulkanExports.cpp needs of Luma. Run.py compiles the dll with GetTestDirectoryW as its GetSystemDirectoryW: the system's vulkan-1.dll is a fake.
+// LoadTestLibraryW is its LoadLibraryW.
 
 #undef GetSystemDirectoryW
+#undef LoadLibraryW
 #include <Windows.h>
 
 #include "DllLoader.hpp"
@@ -10,6 +12,15 @@
 extern "C" UINT WINAPI GetTestDirectoryW(LPWSTR path, UINT size)
 {
    return GetEnvironmentVariableW(L"LUMA_TEST_SYSTEM", path, size);
+}
+
+// With LUMA_TEST_HOOK as OptiScaler's hook: it loads the right dll, then pins it by its name and returns the first one of that name, Luma's
+extern "C" HMODULE WINAPI LoadTestLibraryW(LPCWSTR path)
+{
+   HMODULE module = LoadLibraryW(path);
+   if (module && GetEnvironmentVariableW(L"LUMA_TEST_HOOK", nullptr, 0))
+      GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"vulkan-1", &module);
+   return module;
 }
 
 void Luma::Log::Write(Level, std::string_view message)

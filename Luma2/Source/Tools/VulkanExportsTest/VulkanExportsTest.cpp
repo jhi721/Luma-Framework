@@ -163,7 +163,12 @@ int main(int argc, char** argv)
       return 1;
    const std::filesystem::path folder = std::filesystem::current_path();
    const std::filesystem::path system = folder / argv[1];
-   const std::string_view mode = argv[2];
+   std::string_view mode = argv[2];
+   if (mode == "hooked")
+   {
+      SetEnvironmentVariableW(L"LUMA_TEST_HOOK", L"1"); // ImportingGame.exe gets it too
+      mode = "calls";
+   }
    SetSystem(system);
    EndIfStuck();
    luma = LoadLibraryW((folder / "vulkan-1.dll").c_str());
