@@ -156,6 +156,9 @@ Verification GetLastVerification();
 void VerifyOnPresent();
 std::optional<ChainState> GetChainState(const void* detour);
 
+// What calls the original of a function that Luma hooked, any other `function` itself: for one that was asked for by its name, whose call would come back to the detour
+void* GetOriginal(void* function);
+
 // When Luma is unloaded (never at process exit), after Scope::SetBypass(true). `can_wait` is false under the loader lock. Neutralised
 // and kept hooks and their trampolines stay until the process exits.
 UninstallReport UninstallAll(bool can_wait);

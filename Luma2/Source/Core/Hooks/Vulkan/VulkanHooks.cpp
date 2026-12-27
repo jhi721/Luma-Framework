@@ -84,6 +84,29 @@ uint32_t FindGraphicsQueueFamily(const InstanceDispatch* instance_dispatch, VkPh
 PFN_vkVoidFunction VKAPI_CALL DetourGetInstanceProcAddr(VkInstance instance, const char* name);
 PFN_vkVoidFunction VKAPI_CALL DetourGetDeviceProcAddr(VkDevice device, const char* name);
 
+// The loader's, without Luma's hooks. Wine's vulkan-1.dll exports the very functions that these return, and the Khronos loader some of them: Luma's own calls would
+// come back to the detours, without end.
+PFN_vkVoidFunction VKAPI_CALL GetUnhookedDeviceProcAddr(VkDevice device, const char* name)
+{
+   return reinterpret_cast<PFN_vkVoidFunction>(GetOriginal(reinterpret_cast<void*>(original_get_device_proc_addr(device, name))));
+}
+
+PFN_vkVoidFunction VKAPI_CALL GetUnhookedInstanceProcAddr(VkInstance instance, const char* name)
+{
+   return reinterpret_cast<PFN_vkVoidFunction>(GetOriginal(reinterpret_cast<void*>(original_get_instance_proc_addr(instance, name))));
+}
+
+// Null without the hook
+PFN_vkGetDeviceProcAddr GetLoaderDeviceProcAddr()
+{
+   return original_get_device_proc_addr ? &GetUnhookedDeviceProcAddr : nullptr;
+}
+
+PFN_vkGetInstanceProcAddr GetLoaderInstanceProcAddr()
+{
+   return original_get_instance_proc_addr ? &GetUnhookedInstanceProcAddr : nullptr;
+}
+
 // Not in the hooks what Luma's work or a driver's makes for itself: AMD's makes a D3D11 device in vkCreateSwapchainKHR, through the system's
 // dxgi.dll, which loads the game's d3d11.dll. With DXVK's that is another Vulkan instance and device, and vkCreateSwapchainKHR is called without a
 // scope. Ask before a scope of its own.
@@ -95,7 +118,7 @@ bool IsFollowed()
 VkResult VKAPI_CALL DetourCreateInstance(const VkInstanceCreateInfo* create_info, const VkAllocationCallbacks* allocator, VkInstance* instance)
 {
    auto* const link_info = FindLoaderInfo<VkLayerInstanceCreateInfo>(create_info ? create_info->pNext : nullptr, VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO, VK_LAYER_LINK_INFO);
-   PFN_vkGetInstanceProcAddr next_gipa = original_get_instance_proc_addr;
+   PFN_vkGetInstanceProcAddr next_gipa = GetLoaderInstanceProcAddr();
    PFN_vkCreateInstance next_create = original_create_instance;
    const bool is_layer = link_info && link_info->u.pLayerInfo;
    if (is_layer)
@@ -217,8 +240,8 @@ VkResult VKAPI_CALL DetourCreateDevice(VkPhysicalDevice physical_device, const V
    const std::shared_ptr<InstanceDispatch> instance_dispatch = Vulkan::FindInstance(physical_device);
    const VkInstance instance = instance_dispatch ? instance_dispatch->instance : VK_NULL_HANDLE;
    VkLayerDeviceCreateInfo* const link_info = FindLoaderInfo(create_info, VK_LAYER_LINK_INFO);
-   PFN_vkGetInstanceProcAddr next_gipa = instance_dispatch ? instance_dispatch->get_instance_proc_addr : original_get_instance_proc_addr;
-   PFN_vkGetDeviceProcAddr next_gdpa = original_get_device_proc_addr;
+   PFN_vkGetInstanceProcAddr next_gipa = instance_dispatch ? instance_dispatch->get_instance_proc_addr : GetLoaderInstanceProcAddr();
+   PFN_vkGetDeviceProcAddr next_gdpa = GetLoaderDeviceProcAddr();
    PFN_vkCreateDevice next_create = original_create_device;
    const bool is_layer = link_info && link_info->u.pLayerInfo;
    if (is_layer)
@@ -496,7 +519,7 @@ PFN_vkVoidFunction LookupInstanceDetour(std::string_view name)
 PFN_vkVoidFunction VKAPI_CALL DetourGetDeviceProcAddr(VkDevice device, const char* name)
 {
    const std::shared_ptr<DeviceDispatch> dispatch = Vulkan::FindDevice(device);
-   PFN_vkGetDeviceProcAddr next = dispatch && dispatch->get_device_proc_addr ? dispatch->get_device_proc_addr : original_get_device_proc_addr;
+   PFN_vkGetDeviceProcAddr next = dispatch && dispatch->get_device_proc_addr ? dispatch->get_device_proc_addr : GetLoaderDeviceProcAddr();
    if (!name)
       return nullptr;
    // A device made inside Luma's work or a driver's (AMD's makes a D3D11 one to present, which DXVK can run) isn't followed: the detours
@@ -514,7 +537,7 @@ PFN_vkVoidFunction VKAPI_CALL DetourGetDeviceProcAddr(VkDevice device, const cha
 PFN_vkVoidFunction VKAPI_CALL DetourGetInstanceProcAddr(VkInstance instance, const char* name)
 {
    const std::shared_ptr<InstanceDispatch> dispatch = Vulkan::FindInstance(instance);
-   PFN_vkGetInstanceProcAddr next = dispatch && dispatch->get_instance_proc_addr ? dispatch->get_instance_proc_addr : original_get_instance_proc_addr;
+   PFN_vkGetInstanceProcAddr next = dispatch && dispatch->get_instance_proc_addr ? dispatch->get_instance_proc_addr : GetLoaderInstanceProcAddr();
    if (!name)
       return nullptr;
    // A layer is asked by the loader alone, for its table of the instance's functions

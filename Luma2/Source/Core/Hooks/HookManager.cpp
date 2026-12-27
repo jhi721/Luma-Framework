@@ -804,6 +804,18 @@ void VerifyOnPresent()
          verification.intact, verification.chained, verification.restored, verification.detoured_before);
 }
 
+void* GetOriginal(void* function)
+{
+   State& state = GetState();
+   std::lock_guard lock(state.mutex);
+   for (const Entry& entry : state.entries)
+   {
+      if (function && entry.status == Status::Installed && entry.target == function)
+         return *entry.hook.original;
+   }
+   return function;
+}
+
 std::optional<ChainState> GetChainState(const void* detour)
 {
    const void* detoured_to = nullptr;
