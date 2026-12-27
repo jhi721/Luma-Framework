@@ -12,7 +12,7 @@ import threading
 import time
 import zlib
 
-from Harness import check, displayed, expect, failures, finish, is_hdr_on, luma, make_run_folder, own_shaders, read_log, replace, skip, texels
+from Harness import check, displayed, expect, failures, finish, is_hdr_on, luma, make_run_folder, own_shaders, read_log, replace, skip, texels, write_dump
 from RunTools import copy_resources, lacks_changes
 import Harness
 
@@ -101,6 +101,7 @@ class App:
         try:
             self.process.wait(20)
         except subprocess.TimeoutExpired:
+            write_dump(self.process, self.folder)
             self.process.kill()
             self.process.wait()
             check(f"{self.mode} {self.name}: the app quits in 20 seconds", False, f"pid {self.process.pid}")

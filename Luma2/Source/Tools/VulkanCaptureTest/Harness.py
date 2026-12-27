@@ -13,7 +13,7 @@ import zlib
 
 import numpy as np
 
-from RunTools import REPLACEMENTS, SKIPPED, is_hdr_on, make_run_folder  # The checks take the last two from here
+from RunTools import DUMP_PREFIX, REPLACEMENTS, SKIPPED, is_hdr_on, make_run_folder  # The checks take the last two from here
 
 if "LUMA_GPU_LOCK" not in os.environ:
     sys.exit("Start it through GpuLock.py")
@@ -26,6 +26,7 @@ written = set()
 failures = []
 app_log = []
 LIMIT_SECONDS = 60  # Of what ends much sooner, unless the PC is busy
+DUMP_SECONDS = 20
 game = None
 
 
@@ -53,6 +54,17 @@ def own_shaders(source, folder, names, run=os.getpid()):
     return hashes
 
 
+def write_dump(process, folder):
+    """The stacks of all threads of an app that hangs, before it's ended"""
+    path = os.path.abspath(os.path.join(folder, f"{DUMP_PREFIX}{time.strftime('%Y%m%d-%H%M%S')}-{process.pid}.dmp"))
+    writer = subprocess.Popen([os.environ["LUMA_TEST_HANG_DUMP"], str(process.pid), path], stdin=subprocess.DEVNULL)
+    try:
+        error = writer.wait(DUMP_SECONDS)
+        print(f"  the app hangs, its threads: {path}" if error == 0 else f"  no dump of the app that hangs, error {error & 0xFFFFFFFF:#x}")
+    except subprocess.TimeoutExpired:  # It goes on when the app has ended: a thread of that is stuck in a driver
+        print(f"  no dump of the app that hangs in {DUMP_SECONDS} seconds")
+
+
 @contextlib.contextmanager
 def running(command, quit_time=30, **options):
     """The app until the end of the block: it quits when its stdin closes, within `quit_time` seconds, and must do it without errors"""
@@ -77,6 +89,7 @@ def running(command, quit_time=30, **options):
             try:
                 game.wait(quit_time)
             except subprocess.TimeoutExpired:
+                write_dump(game, options["cwd"])
                 game.kill()
                 with contextlib.suppress(subprocess.TimeoutExpired):  # Its driver can keep it
                     game.wait(5)
@@ -145,16 +158,21 @@ def check_app():
 
 def run_app(command, timeout=90, **options):
     """An app that ends by itself, with a report of its own checks, which is returned"""
-    try:
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=timeout, **options)
-    except subprocess.TimeoutExpired as error:  # Its last line tells where it hangs
-        output = error.output or ""
-        print(output if isinstance(output, str) else output.decode(errors="replace"))
-        check(f"the app ends in {timeout} seconds", False, "it was ended")
-        return ""
-    print(result.stdout)
-    check("the app's own checks", result.returncode == 0 and "\n0 failures" in result.stdout, result.returncode)
-    return result.stdout
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", **options) as process:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            write_dump(process, options["cwd"])
+            process.kill()
+            print(process.communicate()[0])  # Its last line tells where it hangs
+            check(f"the app ends in {timeout} seconds", False, "it was ended")
+            return ""
+        except:  # follow_runner's too
+            process.kill()
+            raise
+    print(output)
+    check("the app's own checks", process.returncode == 0 and "\n0 failures" in output, process.returncode)
+    return output
 
 
 def replace(name, value, stage, code):

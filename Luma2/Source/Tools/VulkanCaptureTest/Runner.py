@@ -71,7 +71,7 @@ def compile_cpp(files):
 
 def build(shaders, files):
     with ThreadPoolExecutor(len(shaders) + 1) as pool:
-        apps = pool.submit(compile_cpp, files)
+        apps = pool.submit(compile_cpp, [*files, (os.path.join(CAPTURE_TEST, "HangDump.cpp"), ("dbghelp.lib",))])
         list(pool.map(compile_test_shader, shaders))
         apps.result()
 
@@ -115,7 +115,7 @@ def check(folder, gpu, *arguments, slots=None):
 
 
 def do_check(folder, *arguments):
-    environment = dict(os.environ, VK_LAYER_PATH=BIN + ";" + OUT, PYTHONDONTWRITEBYTECODE="1", LUMA_TEST_RUNNER="1")
+    environment = dict(os.environ, VK_LAYER_PATH=BIN + ";" + OUT, PYTHONDONTWRITEBYTECODE="1", LUMA_TEST_RUNNER="1", LUMA_TEST_HANG_DUMP=os.path.join(OUT, "HangDump.exe"))
     with running_lock:
         if stopped.is_set():
             return NOT_RUN
