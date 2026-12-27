@@ -112,7 +112,7 @@ VkResult VKAPI_CALL DetourCreateInstance(const VkInstanceCreateInfo* create_info
    uint32_t api_version = VK_API_VERSION_1_0;
    {
       Scope::Guard scope;
-      // Every try takes it again, the layers below moved it
+      // Every try sets it again, as the layers below moved it
       VkLayerInstanceLink* const next_layer = (is_layer ? link_info->u.pLayerInfo->pNext : nullptr);
       const auto create = [&](const VkInstanceCreateInfo& info) {
          if (is_layer)

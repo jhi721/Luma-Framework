@@ -175,7 +175,7 @@ VkResult MapMemory(const DeviceDispatch& dispatch, VkDevice device, VkDeviceMemo
       Trace::Vulkan::RecordMemoryAccess(dispatch, "vkMapMemory", memory, offset, size);
 #endif
    }
-   if (!is_middleware) // Its mappings aren't the game's, as on D3D12
+   if (!is_middleware) // The middleware's mappings aren't the game's, like on D3D12
       Notify(&GameEvents::on_map, device, memory, offset, size, *data);
    return result;
 }

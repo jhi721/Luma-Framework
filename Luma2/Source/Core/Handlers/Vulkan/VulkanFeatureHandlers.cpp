@@ -39,7 +39,7 @@ constexpr std::array UPGRADE_FUNCTIONS = std::to_array<std::string_view>({"vkWri
    "vkCmdCopyBufferToImage", "vkCmdCopyImageToBuffer", "vkCmdCopyImage2", "vkCmdBlitImage2", "vkCmdResolveImage2", "vkCmdCopyBufferToImage2", "vkCmdCopyImageToBuffer2",
    "vkCmdClearAttachments", "vkCmdClearColorImage", "vkCmdClearDepthStencilImage"});
 
-// Hooked for the motion vectors, the first for Luma's passes too, and for the game's events as any function
+// The motion vectors need these hooked, and Luma's passes need the first one too. The game's events can ask for them like for any function.
 constexpr std::array EVENT_FUNCTIONS = std::to_array<std::string_view>({"vkCmdBindVertexBuffers", "vkCmdBindIndexBuffer", "vkCmdBindIndexBuffer2"});
 } // namespace
 

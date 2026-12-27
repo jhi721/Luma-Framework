@@ -2,7 +2,7 @@
 
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 
-// Of VulkanQueueHooks.cpp: what is submitted
+// Of VulkanQueueHooks.cpp: the queues' submits
 
 namespace Luma {
 namespace Handlers {

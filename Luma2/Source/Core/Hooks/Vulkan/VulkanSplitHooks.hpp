@@ -21,7 +21,7 @@ PFN_vkVoidFunction LookupSplitDetour(std::string_view name);
 std::vector<Hook> GetSplitExportHooks();
 // The game asked for a function that has no detour
 void RememberUnknownCommand(std::string_view name);
-// Those from the `first` on, in the order they came in
+// The ones from `first` on, in the order they came in
 std::vector<std::string> GetUnknownCommands(size_t first);
 } // namespace Vulkan
 } // namespace Hooks

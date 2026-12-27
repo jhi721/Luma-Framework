@@ -357,7 +357,7 @@ std::vector<Submit> CutSplitBatches(const DeviceDispatch& dispatch, std::span<co
    return has_split ? GetBatches(submits, [&](VkCommandBuffer command_buffer) { return FindParts(dispatch, command_buffer); }, arena, get_handoff) : std::vector<Submit>();
 }
 
-// One that the device has of the functions the game asked for without getting a detour, empty without any
+// A function that the device has and the game asked for, but that Luma has no detour of. Empty if there is none.
 std::string FindUnknownCommand(const DeviceDispatch& dispatch)
 {
    DeviceState& state = *dispatch.splits;

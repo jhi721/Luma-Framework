@@ -52,16 +52,16 @@ struct CreatedDevice
 // With what Luma and a provider of frame generation need, then without the provider, then as the game asked. `create` is the next vkCreateDevice.
 CreatedDevice CreateDevice(VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch* instance_dispatch, const VkDeviceCreateInfo& game,
    const std::function<VkResult(const VkDeviceCreateInfo& info)>& create);
-// Once it's registered, without `created.creation`
+// Called once the device is registered. `created.creation` isn't set.
 void PostCreateDevice(VkDevice device, VkPhysicalDevice physical_device, const Hooks::Vulkan::InstanceDispatch* instance_dispatch, const VkDeviceCreateInfo& game, CreatedDevice&& created);
 void OnDeviceDestroyed(const Hooks::Vulkan::DeviceDispatch& dispatch);
-// `function` returned VK_ERROR_DEVICE_LOST. Of the calls hooked for this alone (ReportsLostDevice): submits and presents report it by themselves.
+// `function` returned VK_ERROR_DEVICE_LOST. Only the calls hooked for this alone (ReportsLostDevice) use it, submits and presents report it by themselves.
 void OnDeviceLost(const Hooks::Vulkan::DeviceDispatch& dispatch, const char* function);
 void PreSetDebugUtilsObjectNameEXT(const VkDebugUtilsObjectNameInfoEXT& info);
 
 // ---- Swapchain ----
 
-// On this thread: what is made meanwhile is a driver's or frame generation's
+// While it's true on this thread, what is made is a driver's or frame generation's
 bool IsCreatingSwapchain();
 VkResult CreateSwapchainKHR(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, const VkSwapchainCreateInfoKHR& create_info, const VkAllocationCallbacks* allocator,
    VkSwapchainKHR* swapchain);
@@ -74,12 +74,12 @@ bool PreSetHdrMetadataEXT(VkDevice device, VkSwapchainKHR swapchain);
 bool PreAcquireFullScreenExclusiveModeEXT(const Hooks::Vulkan::DeviceDispatch& dispatch, VkDevice device, VkSwapchainKHR swapchain);
 bool PreReleaseFullScreenExclusiveModeEXT(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainKHR swapchain);
 
-// A call of VK_NV_low_latency2 that isn't Luma's
+// For the calls of VK_NV_low_latency2 that aren't Luma's
 void OnGameLatencyCall();
 
 // ---- Present ----
 
-// Gets every call, as QueueSubmit
+// Gets every call, like QueueSubmit
 VkResult QueuePresentKHR(const Hooks::Vulkan::DeviceDispatch& dispatch, bool from_game, VkQueue queue, const VkPresentInfoKHR* present_info);
 
 // Around the present that comes out below ReShade's layer, inside the one PrePresent was for: the overlay and the end of Luma's present work, which

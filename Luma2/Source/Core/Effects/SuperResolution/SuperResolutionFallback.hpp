@@ -195,7 +195,7 @@ public:
    }
 
    // The first one the user would rather have that can be asked for the draw, if a helper process has to prepare it before: `is_in_helper`, bool(Type).
-   // While none runs, what they refused before doesn't count for another draw: one the helper has ready would take it for as long as their delay.
+   // While none runs, a provider that refused other draws is asked for this one again. Otherwise the one the helper has ready would keep it until that provider's delay ends.
    template <typename IsInHelper>
    Type FindToPrepare(const Record& record, const Request& request, Time now, IsInHelper&& is_in_helper)
    {
