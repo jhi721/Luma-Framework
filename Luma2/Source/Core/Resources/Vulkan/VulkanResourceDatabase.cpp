@@ -1269,12 +1269,15 @@ static bool ReadDxvkRegisters(uint32_t shader, std::span<const uint32_t> registe
    const Shaders::DxvkBindings::Layout& layout = found->layout;
    if (!layout.constants_error.empty())
       return fail(layout.constants_error);
+   constexpr size_t MAX_REGISTERS = 256; // D3D9's
    // They have no register numbers, but it's all of D3D9's: the shader indexes them
-   const bool all = layout.unnamed_constants && layout.unnamed_constants->count == 256;
+   const bool all = layout.unnamed_constants && layout.unnamed_constants->count == MAX_REGISTERS;
    const bool unnamed = all || (layout.unnamed_constants && layout.unnamed_constants->count == registers.size());
    std::optional<Shaders::DxvkBindings::Layout::Place> place;
-   std::vector<size_t> offsets;
-   offsets.reserve(registers.size());
+   std::array<size_t, MAX_REGISTERS> all_offsets;
+   if (registers.size() > all_offsets.size())
+      return fail("more were asked for than D3D9 has");
+   const std::span offsets = std::span(all_offsets).first(registers.size());
    for (size_t i = 0; i < registers.size(); i++)
    {
       const auto it = std::ranges::find_if(layout.constants, [&](const Constants& range) { return registers[i] >= range.first && registers[i] - range.first < range.count; });
@@ -1284,19 +1287,24 @@ static bool ReadDxvkRegisters(uint32_t shader, std::span<const uint32_t> registe
          return fail(layout.unnamed_constants ? std::format("DXVK only says that it reads {} of them, and {} were asked for", layout.unnamed_constants->count, registers.size())
                                               : std::format("it doesn't read c{}", registers[i]));
       }
-      if (!named && registers[i] >= 256)
+      if (!named && registers[i] >= MAX_REGISTERS)
          return fail(std::format("D3D9 has no c{}", registers[i]));
       const Constants& range = named ? *it : *layout.unnamed_constants;
       if (place && *place != range.place)
          return fail("they are in more than one buffer: read those of each by themselves");
       place = range.place;
-      offsets.push_back(range.offset + (named ? registers[i] - range.first : all ? registers[i]
-                                                                                 : i) *
-            sizeof(values[i]));
+      const size_t place_in_range = named ? registers[i] - range.first : (all ? registers[i] : i);
+      offsets[i] = range.offset + place_in_range * sizeof(values[i]);
    }
    const auto [first, last] = std::ranges::minmax(offsets);
-   std::vector<std::byte> bytes(last - first + sizeof(values[0]));
-   if (!read(*place, first, std::span(bytes)))
+   // All of the registers fit without an allocation for each draw
+   std::array<std::byte, MAX_REGISTERS * sizeof(values[0])> stack_bytes;
+   std::vector<std::byte> heap_bytes;
+   const size_t size = last - first + sizeof(values[0]);
+   if (size > stack_bytes.size())
+      heap_bytes.resize(size);
+   const std::span<std::byte> bytes = heap_bytes.empty() ? std::span(stack_bytes).first(size) : std::span(heap_bytes);
+   if (!read(*place, first, bytes))
       return false;
    for (size_t i = 0; i < values.size(); i++)
       std::memcpy(values[i].data(), bytes.data() + offsets[i] - first, sizeof(values[i]));

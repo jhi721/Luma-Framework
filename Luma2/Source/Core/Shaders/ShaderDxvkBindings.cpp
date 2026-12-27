@@ -1102,9 +1102,18 @@ const Shader* Find(uint32_t hash)
 {
    if (!any.load(std::memory_order_acquire))
       return nullptr;
+   // Asked several times for each draw. The found ones can be kept: they are never freed.
+   thread_local std::array<std::pair<uint32_t, const Shader*>, 256> cache = {};
+   auto& [cached_hash, cached] = cache[hash % cache.size()];
+   if (cached && cached_hash == hash)
+      return cached;
    std::shared_lock lock(shaders_mutex);
    const auto it = shaders.find(hash);
-   return it != shaders.end() ? it->second.get() : nullptr;
+   if (it == shaders.end())
+      return nullptr;
+   cached_hash = hash;
+   cached = it->second.get();
+   return cached;
 }
 
 std::string DescribeConstants(const Layout& layout)
