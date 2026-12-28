@@ -135,7 +135,7 @@ bool ConvertInto(ID3D12GraphicsCommandList* command_list, ID3D12Resource* destin
 
 bool SwapHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle, UINT rect_count = 0, const D3D12_RECT** rects = nullptr)
 {
-   const std::shared_ptr<Slot> slot = Internal::FindSlot(handle.ptr);
+   const Slot* slot = Internal::FindSlot(handle.ptr);
    if (!slot || slot->sampler)
       return false;
    handle.ptr = SIZE_T(slot->handle);
@@ -292,7 +292,7 @@ void SwapClearUnorderedAccess(ID3D12GraphicsCommandList* command_list, D3D12_GPU
    ID3D12Resource* mirror = FindMirror(resource);
    if (!mirror)
       return;
-   const std::shared_ptr<Slot> slot = Internal::FindSlot(cpu.ptr);
+   const Slot* slot = Internal::FindSlot(cpu.ptr);
    ID3D12DescriptorHeap* heap = Database::D3D12::GetBoundHeap(command_list);
    const std::optional<HeapTail::D3D12::RingRange> range = slot && heap ? HeapTail::D3D12::AllocateRing(command_list, heap, 1) : std::nullopt;
    if (!range)

@@ -76,6 +76,9 @@ struct OriginalLinkOwner
 template <typename Object>
 struct OriginalState
 {
+   static constexpr bool RARE_STATE = true; // Of the objects a game binds
+   static constexpr size_t CACHE_SIZE = 64;
+
    std::shared_ptr<OriginalLink<Object>> link;
 };
 
@@ -94,7 +97,7 @@ void LinkOriginal(Object* mirror, Object* original)
 template <typename Object>
 Object* FindLinkedOriginal(Object* mirror)
 {
-   const auto* state = Hooks::Lifetime::GetState<OriginalState<Object>>(mirror);
+   const auto* state = Hooks::Lifetime::GetStateCached<OriginalState<Object>>(mirror);
    return state ? state->link->original.load() : nullptr;
 }
 
@@ -148,6 +151,9 @@ std::vector<Info> GetInfos();
 template <typename Resource, typename OwnedResource>
 struct MirrorState
 {
+   static constexpr bool RARE_STATE = true; // Of the objects a game binds
+   static constexpr size_t CACHE_SIZE = 64;
+
    OwnedResource mirror;
    Upgrade::TextureInfo original_info;
    Upgrade::TextureInfo info;
@@ -173,6 +179,9 @@ struct MirrorState
 // another width, height and mip count)
 struct InPlaceState
 {
+   static constexpr bool RARE_STATE = true; // Of the objects a game binds
+   static constexpr size_t CACHE_SIZE = 64;
+
    Upgrade::TextureInfo original_info;
    Upgrade::TextureInfo info;
    int64_t saved_bytes = 0;
@@ -196,7 +205,7 @@ const InPlaceState* FindInPlace(Resource* resource)
 {
    if (!resource || !HasAnyInPlace())
       return nullptr;
-   return Hooks::Lifetime::GetState<InPlaceState>(resource);
+   return Hooks::Lifetime::GetStateCached<InPlaceState>(resource);
 }
 
 inline Math::float2 GetInPlaceScale(const InPlaceState* state)
@@ -240,7 +249,7 @@ const MirrorState<Resource, OwnedResource>* FindMirrorState(Resource* resource)
 {
    if (!resource || !HasAnyMirrors())
       return nullptr;
-   return Hooks::Lifetime::GetState<MirrorState<Resource, OwnedResource>>(resource);
+   return Hooks::Lifetime::GetStateCached<MirrorState<Resource, OwnedResource>>(resource);
 }
 
 template <typename OwnedResource, typename Resource>

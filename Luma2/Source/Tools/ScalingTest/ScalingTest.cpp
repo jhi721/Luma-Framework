@@ -3,6 +3,7 @@
 // window or GPU is needed. "Run.cmd" builds it for x64 and Win32 and runs it. The exit code is the failure count.
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <chrono>
@@ -32,6 +33,7 @@
 #include "Resources/D3D11/D3D11Mirrors.hpp"
 #include "Resources/D3D11/D3D11MirrorsInternal.hpp"
 #include "Resources/D3D11/D3D11ResourceAllocator.hpp"
+#include "Resources/D3D11/D3D11Samplers.hpp"
 #include "Resources/D3D12/D3D12Descriptors.hpp"
 #include "Resources/D3D12/D3D12HeapTail.hpp"
 #include "Resources/D3D12/D3D12Mirrors.hpp"
@@ -71,6 +73,8 @@ Shaders::Database::Shader shader; // The bound pixel shader
 Shaders::Variants::D3D11::BoundShaders bound_shaders;
 Shaders::Database::D3D12::Pipeline pipeline;
 int failures = 0;
+float lod_bias_offset = 0.f;
+uint32_t sampler_generation = 0;
 std::function<void()> on_blit; // In the next D3D11 one
 size_t d3d11_blits = 0;
 std::vector<std::array<ID3D12Resource*, 2>> d3d12_blits; // Destination and source of each
@@ -169,9 +173,9 @@ const Samplers::Options& Samplers::GetOptions()
    return options;
 }
 
-float Samplers::GetLodBiasOffset(Device) { return 0.f; }
+float Samplers::GetLodBiasOffset(Device) { return lod_bias_offset; }
 
-uint32_t Samplers::GetGeneration(Device) { return 0; }
+uint32_t Samplers::GetGeneration(Device) { return sampler_generation; }
 
 ID3D12DescriptorHeap* Database::D3D12::GetBoundHeap(ID3D12GraphicsCommandList*) { return nullptr; }
 
@@ -1389,6 +1393,98 @@ void TestResolutionChange()
    output = OUTPUT;
 }
 
+// A mirror's descriptor leads to one of the game's as long as it stands for any
+void TestD3D12OriginalHandles()
+{
+   namespace Descriptors = Mirrors::D3D12;
+   D3D12Game game;
+   const D3D12Game::Texture seed = game.Create(RULE), other = game.Create(NARROW);
+   const D3D12_CPU_DESCRIPTOR_HANDLE mirror = Descriptors::FindMirrorHandle(seed.view);
+   CHECK(mirror.ptr && Descriptors::FindOriginalHandle(mirror).ptr == seed.view.ptr);
+   const D3D12Game::Texture copy = game.CopyView(seed);
+   CHECK(Descriptors::FindMirrorHandle(copy.view).ptr == mirror.ptr);
+   game.CopyView(seed.view, other.view);
+   CHECK(!Descriptors::FindMirrorHandle(seed.view).ptr);
+   CHECK(Descriptors::FindOriginalHandle(mirror).ptr == copy.view.ptr);
+   game.CopyView(copy.view, other.view);
+   CHECK(!Descriptors::FindOriginalHandle(mirror).ptr);
+}
+
+// The game copies descriptors that no shader uses anymore while another thread releases their texture
+void TestD3D12CopyDuringRelease()
+{
+   constexpr UINT COUNT = 16;
+   constexpr uint32_t ROUNDS = 6'000;
+   constexpr D3D12_HEAP_PROPERTIES HEAP = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+   constexpr D3D12_RESOURCE_DESC DESC = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1, .Format = PLAIN, .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+   D3D12Game game;
+   const SIZE_T increment = game.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+   const D3D12_CPU_DESCRIPTOR_HANDLE source = game.heap->GetCPUDescriptorHandleForHeapStart(), destination = {source.ptr + COUNT * increment};
+   std::atomic<uint32_t> asked = 0, copied = 0;
+   std::jthread copies([&] {
+      for (uint32_t round = 1; round <= ROUNDS; round++)
+      {
+         while (asked != round)
+            YieldProcessor();
+         Mirrors::D3D12::TrackCopiedDescriptors(game.device.Get(), destination, source, COUNT, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, true, true);
+         copied = round;
+      }
+   });
+   uint32_t left = 0;
+   for (uint32_t round = 1; round <= ROUNDS; round++)
+   {
+      ComPtr<ID3D12Resource> texture;
+      CheckResult(game.device->CreateCommittedResource(&HEAP, D3D12_HEAP_FLAG_NONE, &DESC, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&texture)), "CreateCommittedResource");
+      for (UINT i = 0; i < COUNT; i++)
+         Mirrors::D3D12::TrackView(game.device.Get(), {source.ptr + i * increment}, Mirrors::D3D12::ViewKind::RenderTarget, texture.Get(), nullptr, true);
+      asked = round;
+      for (uint32_t i = 0; i < round % 64 * 4; i++)
+         YieldProcessor();
+      texture.Reset();
+      while (copied != round)
+         YieldProcessor();
+      for (UINT i = 0; i < COUNT; i++)
+         left += Mirrors::D3D12::Internal::FindUnmirroredViewResource(destination.ptr + i * increment) != nullptr;
+   }
+   CHECK(left == 0);
+}
+
+void TestD3D11Samplers()
+{
+   namespace Samplers = Resources::Samplers::D3D11;
+   D3D11Game game;
+   constexpr D3D11_SAMPLER_DESC DESC = {.Filter = D3D11_FILTER_ANISOTROPIC, .AddressU = D3D11_TEXTURE_ADDRESS_WRAP, .AddressV = D3D11_TEXTURE_ADDRESS_WRAP, .AddressW = D3D11_TEXTURE_ADDRESS_WRAP, .MaxAnisotropy = 16, .ComparisonFunc = D3D11_COMPARISON_NEVER, .MaxLOD = D3D11_FLOAT32_MAX};
+   ComPtr<ID3D11SamplerState> sampler;
+   CheckResult(game.device->CreateSamplerState(&DESC, &sampler), "CreateSamplerState");
+   ID3D11SamplerState* const address = sampler.Get();
+   const auto bind = [&] {
+      ID3D11SamplerState* bound = address;
+      Samplers::SwapSamplers(game.context.Get(), ShaderStage::Pixel, 0, 1, &bound);
+      return bound;
+   };
+   const auto get_bias = [&] {
+      D3D11_SAMPLER_DESC desc = {};
+      bind()->GetDesc(&desc);
+      return desc.MipLODBias;
+   };
+   CHECK(bind() == address);
+   Samplers::TrackSampler(game.device.Get(), DESC, address);
+   CHECK(bind() == address);
+   for (const float offset : {-1.f, -2.f, 0.f, -1.f})
+   {
+      lod_bias_offset = offset;
+      sampler_generation++;
+      Samplers::RefreshMirrors(game.device.Get());
+      CHECK(get_bias() == offset);
+      CHECK((bind() == address) == (offset == 0.f));
+   }
+   Samplers::ForgetContextState(game.context.Get());
+   // A wrapper may bind one that is gone
+   sampler.Reset();
+   CHECK(bind() == address);
+   lod_bias_offset = 0.f;
+}
+
 template <typename Game>
 void Run(const char* api)
 {
@@ -1426,11 +1522,14 @@ int main()
    TestReleasedTargets();
    TestD3D11Contents();
    TestD3D11NewTextures();
+   TestD3D11Samplers();
    Run<D3D12Game>("D3D12");
    TestD3D12KeptSizes();
    TestD3D12Depth();
    TestD3D12Copies();
    TestD3D12CopiedViews();
+   TestD3D12OriginalHandles();
+   TestD3D12CopyDuringRelease();
    std::printf("%d failed\n", failures);
    return failures;
 }

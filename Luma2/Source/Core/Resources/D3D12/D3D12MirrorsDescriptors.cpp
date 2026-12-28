@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <iterator>
+#include <bit>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -16,9 +16,12 @@
 
 #include <wrl/client.h>
 
+#include "Common/LookupCache.hpp"
+#include "Common/Seqlock.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/ObjectLifetime.hpp"
 #include "Resources/D3D12/D3D12Descriptors.hpp"
+#include "Resources/D3D12/D3D12HeapTable.hpp"
 #include "Resources/ResourceChains.hpp"
 #include "Resources/ResourceMirrors.hpp"
 #include "Resources/ResourceScaling.hpp"
@@ -87,14 +90,14 @@ DescriptorPoolState* GetOrCreatePoolState(ID3D12Device* device)
 std::array<std::atomic<uint32_t>, D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES> increments = {};
 
 // Game CPU handles (not shader-visible) to the mirror's descriptor they stand for
-std::shared_mutex handles_mutex; // Before pools->mutex
+std::shared_mutex handles_mutex; // Before pools->mutex and the heap table's
 std::map<uint64_t, std::shared_ptr<Slot>> handles;
-std::unordered_map<uint64_t, uint64_t> mirror_to_original_handle;
+std::atomic<uint64_t> handles_version = 1; // Changes with `handles`, under the lock
+std::unordered_map<uint64_t, std::vector<uint64_t>> game_handles; // By the mirror's descriptor: a copy shares the slot of its source
 
 // Tracked CPU views of unmirrored 2D textures (only populated when Chains::IsNeeded()), for backfill on lazy mirror creation
 struct TrackedUnmirroredView
 {
-   uint64_t handle = 0;
    ViewKind kind = ViewKind::ShaderResource;
    ID3D12Resource* resource = nullptr;
    bool has_desc = false;
@@ -108,31 +111,134 @@ struct TrackedUnmirroredView
    } desc = {};
 };
 
-std::mutex unmirrored_views_mutex; // Never held with handles_mutex
-std::map<uint64_t, TrackedUnmirroredView> unmirrored_by_handle;
-std::unordered_map<ID3D12Resource*, std::vector<uint64_t>> unmirrored_by_resource;
+// The handles whose view is of a resource. Only the heap table's lock is taken while it's held.
+struct ResourceViewShard
+{
+   std::mutex mutex;
+   std::unordered_map<ID3D12Resource*, std::vector<uint64_t>> handles;
+};
+
+std::array<ResourceViewShard, 64> view_shards; // By the resource's address: threads creating views rarely meet
+
+ResourceViewShard& GetViewShard(const ID3D12Resource* resource)
+{
+   return view_shards[(reinterpret_cast<uintptr_t>(resource) >> 8) % view_shards.size()];
+}
+
+struct TrackedHeap
+{
+   uint64_t start = 0;
+   uint32_t count = 0;
+   uint32_t increment = 0;
+   bool shader_visible = false; // Then it has neither of these
+   std::vector<std::atomic<uint64_t>> slot_bits; // The descriptors in `handles`: most copies are of none
+   DescriptorArray<TrackedUnmirroredView> views; // A null resource for none
+
+   TrackedHeap(uint64_t start, uint32_t count, uint32_t increment, bool shader_visible)
+       : start(start), count(count), increment(increment), shader_visible(shader_visible), slot_bits(shader_visible ? 0 : (size_t(count) + 63) / 64),
+         views(shader_visible ? 0 : count)
+   {
+   }
+
+   uint64_t GetEnd() const { return start + uint64_t(count) * increment; }
+
+   uint64_t GetHandle(uint32_t index) const { return start + uint64_t(index) * increment; }
+
+   uint32_t GetIndex(uint64_t handle) const { return uint32_t((handle - start) / increment); }
+
+   void SetSlot(uint64_t handle, bool has_slot)
+   {
+      if (shader_visible)
+         return;
+      const uint32_t index = GetIndex(handle);
+      const uint64_t bit = 1ull << (index % 64);
+      if (has_slot)
+         slot_bits[index / 64].fetch_or(bit, std::memory_order_relaxed);
+      else
+         slot_bits[index / 64].fetch_and(~bit, std::memory_order_relaxed);
+   }
+
+   // The next of [index, end) with a slot, `end` for none
+   uint32_t FindNextSlot(uint32_t index, uint32_t end) const
+   {
+      while (!shader_visible && index < end)
+      {
+         const uint64_t bits = slot_bits[index / 64].load(std::memory_order_relaxed) >> (index % 64);
+         if (bits)
+            return std::min(end, index + uint32_t(std::countr_zero(bits)));
+         index = (index / 64 + 1) * 64;
+      }
+      return end;
+   }
+
+   bool HasSlots(uint64_t handle, uint32_t size) const
+   {
+      const uint32_t index = GetIndex(handle);
+      const uint32_t end = std::min(count, index + size);
+      return FindNextSlot(index, end) != end;
+   }
+};
+
+HeapTable<TrackedHeap> heaps;
+
+// The heap when it has `views`: Luma saw it created, and it isn't shader-visible
+TrackedHeap* FindViewHeap(uint64_t handle)
+{
+   TrackedHeap* heap = heaps.Find(handle);
+   return heap && !heap->shader_visible ? heap : nullptr;
+}
+
+void RemoveResourceView(ID3D12Resource* resource, uint64_t handle)
+{
+   ResourceViewShard& shard = GetViewShard(resource);
+   std::scoped_lock lock(shard.mutex);
+   if (const auto it = shard.handles.find(resource); it != shard.handles.end())
+      std::erase(it->second, handle);
+}
 
 struct UnmirroredViewCleanup
 {
+   static constexpr size_t CACHE_SIZE = 256;
+
    ID3D12Resource* resource = nullptr;
 
    ~UnmirroredViewCleanup()
    {
       if (!resource)
          return;
-      std::scoped_lock lock(unmirrored_views_mutex);
-      const auto it = unmirrored_by_resource.find(resource);
-      if (it == unmirrored_by_resource.end())
+      // Until the end: a copy checks its source under the lock
+      ResourceViewShard& shard = GetViewShard(resource);
+      std::scoped_lock lock(shard.mutex);
+      const auto it = shard.handles.find(resource);
+      if (it == shard.handles.end())
          return;
-      for (uint64_t handle : it->second)
-         unmirrored_by_handle.erase(handle);
-      unmirrored_by_resource.erase(it);
+      for (const uint64_t handle : it->second)
+      {
+         TrackedHeap* heap = FindViewHeap(handle);
+         // Another resource's by now, when another thread overwrote the descriptor meanwhile
+         if (Seqlock<TrackedUnmirroredView>* view = heap ? heap->views.Find(heap->GetIndex(handle)) : nullptr)
+         {
+            view->Update([this](TrackedUnmirroredView& stored) {
+               if (stored.resource == resource)
+                  stored = {};
+            });
+         }
+      }
+      shard.handles.erase(it);
    }
 };
 
 std::shared_mutex in_place_targets_mutex; // Never held with another
 std::map<SIZE_T, InPlaceTarget> in_place_targets;
 std::atomic<size_t> in_place_target_count = 0;
+std::atomic<uint64_t> in_place_targets_version = 1;
+
+// With in_place_targets_mutex, after a change
+void PublishInPlaceTargets()
+{
+   in_place_target_count = in_place_targets.size();
+   in_place_targets_version.fetch_add(1, std::memory_order_release);
+}
 
 void EraseInPlaceTargets(SIZE_T start, SIZE_T end)
 {
@@ -140,61 +246,76 @@ void EraseInPlaceTargets(SIZE_T start, SIZE_T end)
       return;
    std::unique_lock lock(in_place_targets_mutex);
    in_place_targets.erase(in_place_targets.lower_bound(start), in_place_targets.lower_bound(end));
-   in_place_target_count = in_place_targets.size();
+   PublishInPlaceTargets();
 }
 
-struct HeapRange
+// With handles_mutex: `handles` changes through these alone. PublishHandles after the last one.
+std::map<uint64_t, std::shared_ptr<Slot>>::iterator EraseEntry(std::map<uint64_t, std::shared_ptr<Slot>>::iterator entry)
 {
-   uint64_t start = 0;
-   uint64_t end = 0;
-   bool shader_visible = false;
-};
+   const auto same_slot = game_handles.find(entry->second->handle);
+   std::erase(same_slot->second, entry->first);
+   if (same_slot->second.empty())
+      game_handles.erase(same_slot);
+   if (TrackedHeap* heap = heaps.Find(entry->first))
+      heap->SetSlot(entry->first, false);
+   Internal::entry_count--;
+   return handles.erase(entry);
+}
 
-std::shared_mutex heaps_mutex; // Never held with another
-std::vector<HeapRange> heaps; // By start
+void EraseEntries(uint64_t start, uint64_t end)
+{
+   for (auto it = handles.lower_bound(start); it != handles.end() && it->first < end;)
+      it = EraseEntry(it);
+}
+
+void SetEntry(uint64_t handle, std::shared_ptr<Slot> slot)
+{
+   if (const auto it = handles.find(handle); it != handles.end())
+      EraseEntry(it);
+   game_handles[slot->handle].push_back(handle);
+   handles.emplace(handle, std::move(slot));
+   if (TrackedHeap* heap = heaps.Find(handle))
+      heap->SetSlot(handle, true);
+   Internal::entry_count++;
+}
+
+void PublishHandles()
+{
+   handles_version.fetch_add(1, std::memory_order_release);
+}
 
 struct HeapState
 {
-   HeapRange range;
+   std::shared_ptr<TrackedHeap> heap;
 
    ~HeapState()
    {
+      heaps.Remove(heap.get());
+      if (heap->shader_visible)
+         return;
       {
-         std::scoped_lock lock(heaps_mutex);
-         std::erase_if(heaps, [this](const HeapRange& item) { return item.start == range.start && item.end == range.end; });
+         std::unique_lock lock(handles_mutex);
+         EraseEntries(heap->start, heap->GetEnd());
+         PublishHandles();
       }
-      if (!range.shader_visible)
-      {
-         {
-            std::unique_lock lock(handles_mutex);
-            const auto first = handles.lower_bound(range.start);
-            const auto last = handles.lower_bound(range.end);
-            Internal::entry_count -= uint32_t(std::distance(first, last));
-            handles.erase(first, last);
-         }
-         EraseInPlaceTargets(SIZE_T(range.start), SIZE_T(range.end));
-         if (Chains::IsNeeded() || Scaling::IsNeeded())
-         {
-            std::scoped_lock lock(unmirrored_views_mutex);
-            for (auto it = unmirrored_by_handle.lower_bound(range.start); it != unmirrored_by_handle.end() && it->first < range.end;)
-            {
-               if (auto res_it = unmirrored_by_resource.find(it->second.resource); res_it != unmirrored_by_resource.end())
-                  std::erase(res_it->second, it->first);
-               it = unmirrored_by_handle.erase(it);
-            }
-         }
-      }
+      EraseInPlaceTargets(SIZE_T(heap->start), SIZE_T(heap->GetEnd()));
+      heap->views.ForEach([this](uint32_t index, const TrackedUnmirroredView& view) {
+         if (view.resource)
+            RemoveResourceView(view.resource, heap->GetHandle(index));
+      });
    }
 };
 
 bool IsShaderVisible(uint64_t handle)
 {
-   std::shared_lock lock(heaps_mutex);
-   const auto it = std::ranges::upper_bound(heaps, handle, {}, &HeapRange::start);
-   if (it == heaps.begin())
-      return false;
-   const HeapRange& range = *std::prev(it);
-   return handle < range.end && range.shader_visible;
+   const TrackedHeap* heap = heaps.Find(handle);
+   return heap && heap->shader_visible;
+}
+
+// Without the lock. True for a heap Luma didn't see created.
+bool MayHaveSlots(const TrackedHeap* heap, uint64_t handle, uint32_t count)
+{
+   return !heap || heap->HasSlots(handle, count);
 }
 
 std::shared_ptr<Slot> Allocate(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type)
@@ -312,54 +433,75 @@ void RefreshSampler(Slot& slot)
 
 void Forget(uint64_t handle)
 {
-   if (Internal::entry_count.load(std::memory_order_relaxed) == 0)
+   if (Internal::entry_count.load(std::memory_order_relaxed) == 0 || !MayHaveSlots(heaps.Find(handle), handle, 1))
       return;
    std::unique_lock lock(handles_mutex);
    if (const auto it = handles.find(handle); it != handles.end())
    {
-      if (it->second)
-         mirror_to_original_handle.erase(it->second->handle);
-      handles.erase(it);
-      Internal::entry_count--;
+      EraseEntry(it);
+      PublishHandles();
    }
 }
 
 void Remember(uint64_t handle, std::shared_ptr<Slot> slot)
 {
    std::unique_lock lock(handles_mutex);
-   const uint64_t mirror_handle = slot ? slot->handle : 0;
-   if (const auto it = handles.find(handle); it != handles.end() && it->second)
-      mirror_to_original_handle.erase(it->second->handle);
-   auto [it, added] = handles.insert_or_assign(handle, std::move(slot));
-   if (mirror_handle)
-      mirror_to_original_handle[mirror_handle] = handle;
-   Internal::entry_count += added;
+   SetEntry(handle, std::move(slot));
+   PublishHandles();
 }
 
-void EraseUnmirroredViewLocked(std::map<uint64_t, TrackedUnmirroredView>::iterator it)
+// `view`'s resource is null to forget the descriptor's
+void SetUnmirroredView(TrackedHeap& heap, uint32_t index, const TrackedUnmirroredView& view)
 {
-   if (auto res_it = unmirrored_by_resource.find(it->second.resource); res_it != unmirrored_by_resource.end())
-      std::erase(res_it->second, it->first);
-   unmirrored_by_handle.erase(it);
+   Seqlock<TrackedUnmirroredView>* stored = view.resource ? &heap.views.FindOrCreate(index) : heap.views.Find(index);
+   if (!stored || (!view.resource && !stored->Load().resource))
+      return;
+   ID3D12Resource* previous = nullptr;
+   stored->Update([&](TrackedUnmirroredView& value) {
+      previous = value.resource;
+      value = view;
+   });
+   if (previous == view.resource)
+      return;
+   const uint64_t handle = heap.GetHandle(index);
+   if (previous)
+      RemoveResourceView(previous, handle);
+   if (!view.resource)
+      return;
+   ResourceViewShard& shard = GetViewShard(view.resource);
+   std::scoped_lock lock(shard.mutex);
+   shard.handles[view.resource].push_back(handle);
 }
 
 void ForgetUnmirroredView(uint64_t handle)
 {
    if (!(Chains::IsNeeded() || Scaling::IsNeeded()))
       return;
-   std::scoped_lock lock(unmirrored_views_mutex);
-   if (const auto it = unmirrored_by_handle.find(handle); it != unmirrored_by_handle.end())
-      EraseUnmirroredViewLocked(it);
+   if (TrackedHeap* heap = FindViewHeap(handle))
+      SetUnmirroredView(*heap, heap->GetIndex(handle), {});
+}
+
+TrackedUnmirroredView FindUnmirroredView(uint64_t handle)
+{
+   const TrackedHeap* heap = FindViewHeap(handle);
+   return heap ? heap->views.Load(heap->GetIndex(handle)) : TrackedUnmirroredView();
 }
 
 void RememberUnmirroredView(uint64_t handle, ViewKind kind, ID3D12Resource* resource, const void* desc)
 {
    if (!(Chains::IsNeeded() || Scaling::IsNeeded()))
       return;
+   TrackedHeap* heap = FindViewHeap(handle);
+   if (!heap)
+      return;
    // What the handle had is overwritten either way
-   if (!resource || kind == ViewKind::ConstantBuffer || IsShaderVisible(handle) || resource->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+   if (!resource || kind == ViewKind::ConstantBuffer)
       return ForgetUnmirroredView(handle);
-   TrackedUnmirroredView entry = {.handle = handle, .kind = kind, .resource = resource, .has_desc = desc != nullptr};
+   // Only a 2D texture gets one
+   const bool has_cleanup = Hooks::Lifetime::GetStateCached<UnmirroredViewCleanup>(resource) != nullptr;
+   if (!has_cleanup && resource->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+      return ForgetUnmirroredView(handle);
+   TrackedUnmirroredView entry = {.kind = kind, .resource = resource, .has_desc = desc != nullptr};
    if (desc)
    {
       switch (kind)
@@ -371,39 +513,57 @@ void RememberUnmirroredView(uint64_t handle, ViewKind kind, ID3D12Resource* reso
       default: break;
       }
    }
-   std::scoped_lock lock(unmirrored_views_mutex);
-   if (const auto old = unmirrored_by_handle.find(handle); old != unmirrored_by_handle.end() && old->second.resource != resource)
+   if (!has_cleanup)
+      Hooks::Lifetime::GetOrCreateState<UnmirroredViewCleanup>(resource, [resource] { return new UnmirroredViewCleanup{resource}; });
+   SetUnmirroredView(*heap, heap->GetIndex(handle), entry);
+}
+
+// `source` is null for a descriptor without a view. When another thread releases its texture meanwhile, the copy is without one too.
+void CopyUnmirroredView(TrackedHeap& heap, uint32_t index, const Seqlock<TrackedUnmirroredView>* source)
+{
+   ID3D12Resource* const resource = source ? source->Load().resource : nullptr;
+   if (!resource)
+      return SetUnmirroredView(heap, index, {});
+   const uint64_t handle = heap.GetHandle(index);
+   ID3D12Resource* previous = nullptr;
+   bool is_alive = false;
    {
-      if (auto res_it = unmirrored_by_resource.find(old->second.resource); res_it != unmirrored_by_resource.end())
-         std::erase(res_it->second, handle);
+      ResourceViewShard& shard = GetViewShard(resource);
+      std::scoped_lock lock(shard.mutex);
+      if (const TrackedUnmirroredView view = source->Load(); view.resource == resource)
+      {
+         is_alive = true;
+         heap.views.FindOrCreate(index).Update([&](TrackedUnmirroredView& value) {
+            previous = value.resource;
+            value = view;
+         });
+         if (previous != resource)
+            shard.handles[resource].push_back(handle);
+      }
    }
-   unmirrored_by_handle[handle] = entry;
-   auto& list = unmirrored_by_resource[resource];
-   if (std::ranges::find(list, handle) == list.end())
-      list.push_back(handle);
-   Hooks::Lifetime::GetOrCreateState<UnmirroredViewCleanup>(resource, [resource] { return new UnmirroredViewCleanup{resource}; });
+   if (!is_alive)
+      SetUnmirroredView(heap, index, {});
+   else if (previous && previous != resource)
+      RemoveResourceView(previous, handle);
 }
 
 // The copies stand for the same textures: they follow their mirrors too
-void CopyUnmirroredViews(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination, D3D12_CPU_DESCRIPTOR_HANDLE source, UINT count, D3D12_DESCRIPTOR_HEAP_TYPE type)
+void CopyUnmirroredViews(D3D12_CPU_DESCRIPTOR_HANDLE destination, D3D12_CPU_DESCRIPTOR_HANDLE source, UINT count, D3D12_DESCRIPTOR_HEAP_TYPE type)
 {
-   if (!(Chains::IsNeeded() || Scaling::IsNeeded()) || type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER || !device || !count || IsShaderVisible(destination.ptr))
+   if (!(Chains::IsNeeded() || Scaling::IsNeeded()) || type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER || !count)
       return;
-   const uint64_t size = uint64_t(count) * Internal::GetIncrement(device, type);
-   thread_local std::vector<TrackedUnmirroredView> copied;
-   copied.clear();
-   std::scoped_lock lock(unmirrored_views_mutex);
-   for (auto it = unmirrored_by_handle.lower_bound(source.ptr); it != unmirrored_by_handle.end() && it->first < source.ptr + size; ++it)
+   TrackedHeap* to = FindViewHeap(destination.ptr);
+   if (!to)
+      return;
+   const TrackedHeap* from = FindViewHeap(source.ptr);
+   const uint32_t first_to = to->GetIndex(destination.ptr);
+   const uint32_t first_from = from ? from->GetIndex(source.ptr) : 0;
+   const uint32_t size = std::min({count, to->count - first_to, from ? from->count - first_from : count});
+   for (uint32_t i = 0; i < size; i++)
    {
-      copied.push_back(it->second);
-      copied.back().handle = destination.ptr + (it->first - source.ptr);
-   }
-   for (auto it = unmirrored_by_handle.lower_bound(destination.ptr); it != unmirrored_by_handle.end() && it->first < destination.ptr + size;)
-      EraseUnmirroredViewLocked(it++);
-   for (const TrackedUnmirroredView& view : copied)
-   {
-      unmirrored_by_handle[view.handle] = view;
-      unmirrored_by_resource[view.resource].push_back(view.handle);
+      // Backwards into the later descriptors, for ranges that overlap
+      const uint32_t offset = destination.ptr > source.ptr ? size - 1 - i : i;
+      CopyUnmirroredView(*to, first_to + offset, from ? from->views.Find(first_from + offset) : nullptr);
    }
 }
 
@@ -415,43 +575,47 @@ void SwapCopiedDescriptors(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE des
    const uint64_t increment = Internal::GetIncrement(device, type);
    const uint64_t source_end = source.ptr + count * increment;
    const uint64_t destination_end = destination.ptr + count * increment;
-   const bool shader_visible = IsShaderVisible(destination.ptr);
+   const TrackedHeap* from = heaps.Find(source.ptr);
+   const TrackedHeap* to = heaps.Find(destination.ptr);
+   const bool shader_visible = to && to->shader_visible;
+   if (!MayHaveSlots(from, source.ptr, count) && (shader_visible || !MayHaveSlots(to, destination.ptr, count)))
+      return;
+   if (shader_visible)
+   {
+      Hooks::Scope::Guard scope;
+      const uint32_t first = from ? from->GetIndex(source.ptr) : 0;
+      const uint32_t size = from ? std::min(count, from->count - first) : count;
+      const auto find_next = [&](uint32_t i) { return from ? from->FindNextSlot(first + i, first + size) - first : i; };
+      for (uint32_t i = find_next(0); i < size; i = find_next(i + 1))
+      {
+         Slot* slot = Internal::FindSlot(source.ptr + i * increment);
+         if (!slot || !(slot->sampler ? swap_samplers : swap_views))
+            continue;
+         if (slot->sampler)
+            RefreshSampler(*slot);
+         device->CopyDescriptorsSimple(1, {SIZE_T(destination.ptr + i * increment)}, {SIZE_T(slot->handle)}, type);
+         Internal::swapped_copies.Add();
+      }
+      return;
+   }
    thread_local std::vector<std::pair<uint64_t, std::shared_ptr<Slot>>> copied;
    copied.clear();
    {
       std::shared_lock lock(handles_mutex);
       for (auto it = handles.lower_bound(source.ptr); it != handles.end() && it->first < source_end; ++it)
          copied.emplace_back(destination.ptr + (it->first - source.ptr), it->second);
-      if (!shader_visible && copied.empty())
+      if (copied.empty())
       {
          const auto first = handles.lower_bound(destination.ptr);
          if (first == handles.end() || first->first >= destination_end)
             return;
       }
    }
-   if (shader_visible)
-   {
-      Hooks::Scope::Guard scope;
-      for (auto& [handle, slot] : copied)
-      {
-         if (!(slot->sampler ? swap_samplers : swap_views))
-            continue;
-         if (slot->sampler)
-            RefreshSampler(*slot);
-         device->CopyDescriptorsSimple(1, {SIZE_T(handle)}, {SIZE_T(slot->handle)}, type);
-         Internal::swapped_copies++;
-      }
-      copied.clear();
-      return;
-   }
    std::unique_lock lock(handles_mutex);
-   const auto first = handles.lower_bound(destination.ptr);
-   const auto last = handles.lower_bound(destination_end);
-   Internal::entry_count -= uint32_t(std::distance(first, last));
-   handles.erase(first, last);
+   EraseEntries(destination.ptr, destination_end);
    for (auto& [handle, slot] : copied)
-      handles.emplace(handle, std::move(slot));
-   Internal::entry_count += uint32_t(copied.size());
+      SetEntry(handle, std::move(slot));
+   PublishHandles();
    copied.clear();
 }
 
@@ -469,7 +633,7 @@ void CopyInPlaceTargets(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destin
       else
          in_place_targets.erase(to);
    }
-   in_place_target_count = in_place_targets.size();
+   PublishInPlaceTargets();
 }
 } // namespace
 
@@ -488,13 +652,19 @@ uint32_t GetCachedIncrement(D3D12_DESCRIPTOR_HEAP_TYPE type)
    return increments[type].load(std::memory_order_relaxed);
 }
 
-std::shared_ptr<Slot> FindSlot(uint64_t handle)
+Slot* FindSlot(uint64_t handle)
 {
    if (entry_count.load(std::memory_order_relaxed) == 0)
       return nullptr;
+   // It holds the slots, so that finding one again counts no references
+   thread_local LookupCache<std::shared_ptr<Slot>, 64> cache;
+   if (const std::shared_ptr<Slot>* known = cache.Find(handle, handles_version))
+      return known->get();
+   if (!MayHaveSlots(heaps.Find(handle), handle, 1))
+      return nullptr;
    std::shared_lock lock(handles_mutex);
    const auto it = handles.find(handle);
-   return it != handles.end() ? it->second : nullptr;
+   return cache.Keep(handle, handles_version, it != handles.end() ? it->second : nullptr).get();
 }
 
 void ReleaseDescriptorPools(ID3D12Device* device)
@@ -517,34 +687,28 @@ void EraseDescriptorHandlesForOriginal(ID3D12Resource* original)
    for (auto it = handles.begin(); it != handles.end();)
    {
       if (it->second && it->second->original_resource == original)
-      {
-         mirror_to_original_handle.erase(it->second->handle);
-         it = handles.erase(it);
-         entry_count--;
-      }
+         it = EraseEntry(it);
       else
-      {
          ++it;
-      }
    }
+   PublishHandles();
 }
 
 void BackfillMirrorViews(ID3D12Device* device, ID3D12Resource* resource, const ResourceMirrorState& state)
 {
-   std::vector<TrackedUnmirroredView> views;
+   std::vector<uint64_t> view_handles;
    {
-      std::scoped_lock lock(unmirrored_views_mutex);
-      const auto res_it = unmirrored_by_resource.find(resource);
-      if (res_it == unmirrored_by_resource.end())
-         return;
-      for (uint64_t handle : res_it->second)
-      {
-         if (const auto it = unmirrored_by_handle.find(handle); it != unmirrored_by_handle.end())
-            views.push_back(it->second);
-      }
+      ResourceViewShard& shard = GetViewShard(resource);
+      std::scoped_lock lock(shard.mutex);
+      if (const auto it = shard.handles.find(resource); it != shard.handles.end())
+         view_handles = it->second;
    }
-   for (const TrackedUnmirroredView& view : views)
+   for (const uint64_t handle : view_handles)
    {
+      const TrackedUnmirroredView view = FindUnmirroredView(handle);
+      // Overwritten meanwhile
+      if (view.resource != resource)
+         continue;
       std::shared_ptr<Slot> slot = Allocate(device, GetHeapType(view.kind));
       if (!slot)
          continue;
@@ -553,25 +717,20 @@ void BackfillMirrorViews(ID3D12Device* device, ID3D12Resource* resource, const R
       slot->counted = true;
       slot->original_resource = resource;
       CountView(1);
-      Remember(view.handle, std::move(slot));
+      Remember(handle, std::move(slot));
    }
 }
 
 ID3D12Resource* FindUnmirroredViewResource(uint64_t handle)
 {
-   std::scoped_lock lock(unmirrored_views_mutex);
-   if (const auto it = unmirrored_by_handle.find(handle); it != unmirrored_by_handle.end())
-      return it->second.resource;
-   return nullptr;
+   return FindUnmirroredView(handle).resource;
 }
 
 uint32_t FindTargetLevel(uint64_t handle)
 {
-   std::scoped_lock lock(unmirrored_views_mutex);
-   const auto it = unmirrored_by_handle.find(handle);
-   if (it == unmirrored_by_handle.end() || !it->second.has_desc)
+   const TrackedUnmirroredView view = FindUnmirroredView(handle);
+   if (!view.resource || !view.has_desc)
       return 0;
-   const TrackedUnmirroredView& view = it->second;
    if (view.kind == ViewKind::RenderTarget)
    {
       return view.desc.rtv.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D    ? view.desc.rtv.Texture2D.MipSlice
@@ -591,9 +750,12 @@ std::optional<InPlaceTarget> FindInPlaceTarget(SIZE_T handle)
 {
    if (in_place_target_count.load(std::memory_order_relaxed) == 0)
       return std::nullopt;
+   thread_local LookupCache<std::optional<InPlaceTarget>, 16> cache;
+   if (const std::optional<InPlaceTarget>* known = cache.Find(handle, in_place_targets_version))
+      return *known;
    std::shared_lock lock(in_place_targets_mutex);
    const auto it = in_place_targets.find(handle);
-   return it != in_place_targets.end() ? std::optional(it->second) : std::nullopt;
+   return cache.Keep(handle, in_place_targets_version, it != in_place_targets.end() ? std::optional(it->second) : std::nullopt);
 }
 
 bool HasInPlaceTargets()
@@ -606,7 +768,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE FindMirrorHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle)
 {
    if (!handle.ptr)
       return {0};
-   if (const std::shared_ptr<Slot> slot = Internal::FindSlot(handle.ptr); slot && !slot->sampler)
+   if (const Slot* slot = Internal::FindSlot(handle.ptr); slot && !slot->sampler)
       return {SIZE_T(slot->handle)};
    return {0};
 }
@@ -616,8 +778,8 @@ D3D12_CPU_DESCRIPTOR_HANDLE FindOriginalHandle(D3D12_CPU_DESCRIPTOR_HANDLE mirro
    if (!mirror_handle.ptr || Internal::entry_count.load(std::memory_order_relaxed) == 0)
       return {0};
    std::shared_lock lock(handles_mutex);
-   const auto it = mirror_to_original_handle.find(mirror_handle.ptr);
-   return it != mirror_to_original_handle.end() ? D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(it->second)} : D3D12_CPU_DESCRIPTOR_HANDLE{0};
+   const auto it = game_handles.find(mirror_handle.ptr);
+   return it != game_handles.end() ? D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(it->second.front())} : D3D12_CPU_DESCRIPTOR_HANDLE{0};
 }
 
 ID3D12Resource* GetDescriptorResource(D3D12_CPU_DESCRIPTOR_HANDLE handle)
@@ -629,9 +791,9 @@ ID3D12Resource* GetDescriptorResource(D3D12_CPU_DESCRIPTOR_HANDLE handle)
       std::shared_lock lock(handles_mutex);
       if (const auto it = handles.find(handle.ptr); it != handles.end() && it->second && !it->second->sampler)
          return it->second->original_resource;
-      if (const auto rev = mirror_to_original_handle.find(handle.ptr); rev != mirror_to_original_handle.end())
+      if (const auto same_slot = game_handles.find(handle.ptr); same_slot != game_handles.end())
       {
-         if (const auto it = handles.find(rev->second); it != handles.end() && it->second && !it->second->sampler)
+         if (const auto it = handles.find(same_slot->second.front()); it != handles.end() && it->second && !it->second->sampler)
             return FindMirror(it->second->original_resource);
       }
    }
@@ -662,8 +824,9 @@ std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> GetResourceDescriptors(ID3D12Resource* 
    }
    if (!query_mirror)
    {
-      std::scoped_lock lock(unmirrored_views_mutex);
-      if (const auto it = unmirrored_by_resource.find(resource); it != unmirrored_by_resource.end())
+      ResourceViewShard& shard = GetViewShard(resource);
+      std::scoped_lock lock(shard.mutex);
+      if (const auto it = shard.handles.find(resource); it != shard.handles.end())
       {
          for (uint64_t h : it->second)
          {
@@ -678,13 +841,10 @@ std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> GetResourceDescriptors(ID3D12Resource* 
 
 void TrackHeap(ID3D12Device* device, ID3D12DescriptorHeap* heap, const D3D12_DESCRIPTOR_HEAP_DESC& desc)
 {
-   const uint64_t start = heap->GetCPUDescriptorHandleForHeapStart().ptr;
-   const HeapRange range = {start, start + uint64_t(desc.NumDescriptors) * Internal::GetIncrement(device, desc.Type),
-      (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0};
-   if (!Hooks::Lifetime::SetState<HeapState>(heap, range))
-      return;
-   std::scoped_lock lock(heaps_mutex);
-   heaps.insert(std::ranges::upper_bound(heaps, range.start, {}, &HeapRange::start), range);
+   auto tracked = std::make_shared<TrackedHeap>(heap->GetCPUDescriptorHandleForHeapStart().ptr, desc.NumDescriptors, Internal::GetIncrement(device, desc.Type),
+      (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0);
+   if (Hooks::Lifetime::SetState<HeapState>(heap, tracked))
+      heaps.Add(tracked->start, tracked->GetEnd(), tracked);
 }
 
 void TrackView(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination, ViewKind kind, ID3D12Resource* resource, const void* desc, bool swapping)
@@ -770,13 +930,13 @@ DXGI_FORMAT PrepareView(ID3D12Device*, D3D12_CPU_DESCRIPTOR_HANDLE destination, 
                                                                                                                              : state->info.format;
          std::unique_lock lock(in_place_targets_mutex);
          in_place_targets[destination.ptr] = {bound, GetInPlaceScale(state)};
-         in_place_target_count = in_place_targets.size();
+         PublishInPlaceTargets();
       }
-      else if (in_place_target_count.load(std::memory_order_relaxed) != 0)
+      else if (Internal::FindInPlaceTarget(destination.ptr))
       {
          std::unique_lock lock(in_place_targets_mutex);
          in_place_targets.erase(destination.ptr);
-         in_place_target_count = in_place_targets.size();
+         PublishInPlaceTargets();
       }
    }
    return format;
@@ -785,7 +945,7 @@ DXGI_FORMAT PrepareView(ID3D12Device*, D3D12_CPU_DESCRIPTOR_HANDLE destination, 
 void TrackCopiedDescriptors(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination, D3D12_CPU_DESCRIPTOR_HANDLE source, UINT count, D3D12_DESCRIPTOR_HEAP_TYPE type,
    bool swap_views, bool swap_samplers)
 {
-   CopyUnmirroredViews(device, destination, source, count, type);
+   CopyUnmirroredViews(destination, source, count, type);
    SwapCopiedDescriptors(device, destination, source, count, type, swap_views, swap_samplers);
    CopyInPlaceTargets(device, destination, source, count, type);
 }

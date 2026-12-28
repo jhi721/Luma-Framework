@@ -44,7 +44,6 @@ namespace Draw {
 namespace D3D12 {
 namespace {
 std::atomic<uint32_t> cached_rtv_increment = 0;
-std::atomic<uint64_t> next_target_serial = 1;
 
 struct RecordedGraphicsBindings
 {
@@ -60,6 +59,17 @@ struct RecordedGraphicsBindings
    UINT scissor_count = 0;
    D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 };
+
+// Never the same twice in the process. A thread takes a range at a time: the counter would be every recording thread's.
+uint64_t GetNextTargetSerial()
+{
+   constexpr uint64_t RANGE = 1 << 16;
+   static std::atomic<uint64_t> next_range = 0;
+   thread_local uint64_t serial = 0;
+   if (serial % RANGE == 0)
+      serial = next_range.fetch_add(RANGE, std::memory_order_relaxed);
+   return ++serial;
+}
 
 struct CopyPipelineEntry
 {
@@ -266,7 +276,7 @@ void RecordRenderTargets(ID3D12GraphicsCommandList* command_list, UINT count, co
       state->render_targets[i] = single_range ? D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(render_targets->ptr + i * increment)} : render_targets[i];
    state->render_target_count = count;
    state->has_depth = depth_stencil != nullptr;
-   state->target_serial = next_target_serial.fetch_add(1, std::memory_order_relaxed);
+   state->target_serial = GetNextTargetSerial();
    state->depth = depth_stencil ? *depth_stencil : D3D12_CPU_DESCRIPTOR_HANDLE{};
 }
 

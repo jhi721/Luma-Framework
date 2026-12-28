@@ -32,6 +32,8 @@ struct RootParameter
 
 struct RootLayout
 {
+   static constexpr size_t CACHE_SIZE = 64;
+
    D3D_ROOT_SIGNATURE_VERSION version = D3D_ROOT_SIGNATURE_VERSION_1_0; // As the game serialized it
    D3D12_ROOT_SIGNATURE_FLAGS flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
    std::vector<RootParameter> parameters;

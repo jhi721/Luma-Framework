@@ -546,6 +546,7 @@ void PreReset(ID3D12GraphicsCommandList* command_list, ID3D12PipelineState*& pip
    if (Resources::Pool::IsNeeded())
       Resources::Pool::D3D12::ForgetCommandList(command_list);
    // What the list recorded before is the queues' to release now, and it starts with nothing of Luma's
+   Shaders::Variants::D3D12::ForgetList(command_list);
    Hooks::Lifetime::D3D12::ForgetReferences(command_list);
    Resources::HeapTail::D3D12::ForgetList(command_list);
    Resources::Database::D3D12::ForgetList(command_list);

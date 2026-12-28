@@ -35,6 +35,11 @@ size_t GetSlot(const IUnknown* object)
    return (reinterpret_cast<uintptr_t>(object) >> 4) % 64;
 }
 
+struct ListDevice
+{
+   ID3D12Device* device = nullptr;
+};
+
 struct Submission
 {
    uint64_t fence_value;
@@ -74,7 +79,7 @@ IUnknown* Reference(ID3D12GraphicsCommandList* command_list, RetainedObject& ret
    IUnknown* current = retained.current.load(std::memory_order_acquire);
    if (!current)
       return nullptr;
-   ListReferences* references = GetOrCreateState<ListReferences>(command_list, [] { return new ListReferences(); });
+   ListReferences* references = GetOrCreateStateCached<ListReferences>(command_list);
    if (!references)
       return nullptr;
    // The list holds a reference to it, so it's alive and it's this object, even if it was replaced since
@@ -94,9 +99,22 @@ IUnknown* Reference(ID3D12GraphicsCommandList* command_list, RetainedObject& ret
    return current;
 }
 
+ID3D12Device* GetDevice(ID3D12GraphicsCommandList* command_list)
+{
+   ListDevice* cached = GetOrCreateStateCached<ListDevice>(command_list);
+   if (cached && cached->device)
+      return cached->device;
+   ComPtr<ID3D12Device> device;
+   if (FAILED(command_list->GetDevice(IID_PPV_ARGS(&device))))
+      return nullptr;
+   if (cached)
+      cached->device = device.Get();
+   return device.Get();
+}
+
 void ForgetReferences(ID3D12GraphicsCommandList* command_list)
 {
-   if (ListReferences* references = GetState<ListReferences>(command_list))
+   if (ListReferences* references = GetStateCached<ListReferences>(command_list))
    {
       references->objects.clear();
       references->held.fill(nullptr);

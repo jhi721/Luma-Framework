@@ -12,6 +12,7 @@
 #include <Windows.h>
 
 #include "Common/DeviceTable.hpp"
+#include "Common/StripedCounter.hpp"
 #include "DeviceData/DeviceData.hpp"
 #include "Game/GameRegistry.hpp"
 #include "Hooks/DeviceProxy.hpp"
@@ -29,12 +30,12 @@ std::atomic<bool> enabled = true;
 std::atomic<uint32_t> scaled_mirrors = 0;
 std::atomic<int32_t> pool_size = 0;
 std::atomic<uint32_t> invalidations = 0;
-std::atomic<uint32_t> viewport_rescales = 0;
-std::atomic<uint32_t> scissor_rescales = 0;
-std::atomic<uint32_t> copy_box_rescales = 0;
-std::atomic<uint32_t> clear_rect_rescales = 0;
+StripedCounter viewport_rescales;
+StripedCounter scissor_rescales;
+StripedCounter copy_box_rescales;
+StripedCounter clear_rect_rescales;
 std::atomic<uint32_t> scaled_blits = 0;
-std::atomic<uint32_t> cross_thread_overlaps = 0;
+StripedCounter cross_thread_overlaps;
 std::atomic<uint32_t> last_active_thread = 0;
 
 const std::array SETTINGS = {
@@ -53,8 +54,8 @@ const std::array SETTINGS = {
 struct DeviceState
 {
    std::atomic<uint32_t> active_thread_id = 0;
+   std::atomic<Math::uint2> target_resolution = Math::uint2{}; // Read at every viewport bind
    std::mutex mutex;
-   Math::uint2 target_resolution = {};
    Math::uint2 last_render = {};
    Math::uint2 last_output = {};
    bool used_this_frame = false;
@@ -191,7 +192,7 @@ bool CheckCrossThreadOverlap(Device device)
    const uint32_t active = state->active_thread_id.load(std::memory_order_acquire);
    if (active != 0 && active != GetCurrentThreadId())
    {
-      cross_thread_overlaps.fetch_add(1, std::memory_order_relaxed);
+      cross_thread_overlaps.Add();
       return true;
    }
    return false;
@@ -200,19 +201,16 @@ bool CheckCrossThreadOverlap(Device device)
 void SetTargetResolution(Device device, Math::uint2 size)
 {
    if (DeviceState* state = GetOrCreateDeviceState(device))
-   {
-      std::scoped_lock lock(state->mutex);
-      state->target_resolution = size;
-   }
+      state->target_resolution.store(size, std::memory_order_relaxed);
 }
 
 Math::uint2 GetTargetResolution(Device device)
 {
    if (DeviceState* state = FindDeviceState(device))
    {
-      std::scoped_lock lock(state->mutex);
-      if (state->target_resolution.x > 0 && state->target_resolution.y > 0)
-         return state->target_resolution;
+      const Math::uint2 target = state->target_resolution.load(std::memory_order_relaxed);
+      if (target.x > 0 && target.y > 0)
+         return target;
    }
    const DeviceData* data = Devices::Find(device);
    return data ? data->GetResolutions().output : Devices::DefaultResolutions().output;
@@ -338,22 +336,22 @@ void CountInvalidation()
 
 void CountViewportRescale()
 {
-   viewport_rescales.fetch_add(1, std::memory_order_relaxed);
+   viewport_rescales.Add();
 }
 
 void CountScissorRescale()
 {
-   scissor_rescales.fetch_add(1, std::memory_order_relaxed);
+   scissor_rescales.Add();
 }
 
 void CountCopyBoxRescale()
 {
-   copy_box_rescales.fetch_add(1, std::memory_order_relaxed);
+   copy_box_rescales.Add();
 }
 
 void CountClearRectRescale()
 {
-   clear_rect_rescales.fetch_add(1, std::memory_order_relaxed);
+   clear_rect_rescales.Add();
 }
 
 void CountScaledBlit()
@@ -372,12 +370,12 @@ Stats GetStats(Device device)
       .scaled_mirrors = scaled_mirrors.load(std::memory_order_relaxed),
       .pool_size = uint32_t(std::max<int32_t>(pool_size.load(std::memory_order_relaxed), 0)),
       .invalidations = invalidations.load(std::memory_order_relaxed),
-      .viewport_rescales = viewport_rescales.load(std::memory_order_relaxed),
-      .scissor_rescales = scissor_rescales.load(std::memory_order_relaxed),
-      .copy_box_rescales = copy_box_rescales.load(std::memory_order_relaxed),
-      .clear_rect_rescales = clear_rect_rescales.load(std::memory_order_relaxed),
+      .viewport_rescales = viewport_rescales.Get(),
+      .scissor_rescales = scissor_rescales.Get(),
+      .copy_box_rescales = copy_box_rescales.Get(),
+      .clear_rect_rescales = clear_rect_rescales.Get(),
       .scaled_blits = scaled_blits.load(std::memory_order_relaxed),
-      .cross_thread_overlaps = cross_thread_overlaps.load(std::memory_order_relaxed),
+      .cross_thread_overlaps = cross_thread_overlaps.Get(),
    };
 }
 } // namespace Scaling

@@ -1,11 +1,13 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
 
 #include <d3d12.h>
+#include <wrl/client.h>
 
 #include "Shaders/D3D12/D3D12Database.hpp"
 #include "Shaders/ShadersModule.hpp"
@@ -16,7 +18,9 @@ namespace Luma {
 namespace Shaders {
 namespace Variants {
 namespace D3D12 {
-struct Built
+// A variant pipeline and what it was made from. The lists that bind it hold the whole (Lifetime::D3D12::Reference), so a bind
+// doesn't count references.
+struct Built final : IUnknown
 {
    std::array<std::shared_ptr<const CompiledShader>, STAGE_COUNT> compiled; // Null for the game's stage
    std::array<Source, STAGE_COUNT> sources = {};
@@ -26,7 +30,16 @@ struct Built
    // Its layout of Luma's texture table (Resources::Database::D3D12::RegisterTable), UINT32_MAX when it reads no texture
    uint32_t table = UINT32_MAX;
    bool textures = false; // Reads Luma's textures: it can't run without its table
-   IUnknown* object = nullptr; // The variant pipeline, to compare only
+   Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+
+   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** result) override;
+
+   ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+
+   ULONG STDMETHODCALLTYPE Release() override;
+
+private:
+   std::atomic<ULONG> references = 1;
 };
 
 // What the list runs: the game's pipeline it bound (null for none, or a state object) and its record, and the variant in its place
@@ -61,8 +74,10 @@ void AttachVariants(ID3D12PipelineState* pipeline, const Database::D3D12::Pipeli
 // The game binds `pipeline` (null unbinds): its variant goes in its place while Luma is enabled and the variants are loaded, and
 // the list's record follows
 void SwapInVariant(ID3D12GraphicsCommandList* command_list, ID3D12PipelineState*& pipeline);
-// The list was reset, or bound a state object: no variant is bound
+// The list bound a state object: no variant is bound
 void ForgetBound(ID3D12GraphicsCommandList* command_list);
+// The list was reset: it doesn't hold what it bound any more
+void ForgetList(ID3D12GraphicsCommandList* command_list);
 // The variant bound on the list, null for none. Valid until the list's next bind.
 const Built* GetBound(ID3D12GraphicsCommandList* command_list);
 

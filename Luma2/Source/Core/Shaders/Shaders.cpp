@@ -648,7 +648,7 @@ void Start()
 #if DEVELOPMENT || TEST
    needed = true;
 #else
-   needed = Game::Registry::HasDrawCallbacks() || Patching::IsNeeded() ||
+   needed = Game::Registry::HasDrawCallbacks() || Game::Registry::HasD3D12DrawCallbacks() || Patching::IsNeeded() ||
       std::ranges::any_of(files, [](const Files::File& file) { return file.kind == Files::Kind::Replacement; });
 #endif
    started = true;

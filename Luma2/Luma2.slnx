@@ -8,6 +8,9 @@
     <Platform Name="Win32" />
   </Configurations>
   <Folder Name="/Tools/">
+    <Project Path="Source/Tools/D3DCostTest/D3DCostTest.vcxproj" Id="8a3e6c57-91d4-4f2b-a7c0-5e1b9d248f36">
+      <Build Solution="*|Win32" Project="false" />
+    </Project>
     <Project Path="Source/Tools/SRBridgeHelper/SRBridgeHelper.vcxproj" Id="af0b83dc-af01-46bc-9042-2c45d07c61fd">
       <Platform Solution="*|Win32" Project="x64" />
       <Build Solution="*|Win32" Project="false" />

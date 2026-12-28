@@ -410,6 +410,26 @@ void TryPropagateDirectChain(ID3D11DeviceContext* context, ID3D11Resource* desti
 } // namespace Internal
 } // namespace D3D11
 
+namespace {
+struct ContextDevice
+{
+   ID3D11Device* device = nullptr; // The context holds it
+};
+
+// Without a reference: the contexts of every recording thread would count on the same device at each draw
+ID3D11Device* GetDevice(ID3D11DeviceContext* context)
+{
+   ContextDevice* cached = Hooks::Lifetime::GetOrCreateStateCached<ContextDevice>(context);
+   if (cached && cached->device)
+      return cached->device;
+   ComPtr<ID3D11Device> device;
+   context->GetDevice(&device);
+   if (cached)
+      cached->device = device.Get();
+   return device.Get();
+}
+} // namespace
+
 void BindViewports(ID3D11DeviceContext* context, UINT count, const D3D11_VIEWPORT* viewports)
 {
    if (!Scaling::IsNeeded())
@@ -425,14 +445,13 @@ void BindViewports(ID3D11DeviceContext* context, UINT count, const D3D11_VIEWPOR
       std::copy_n(viewports, state->scaling.game_viewport_count, state->scaling.game_viewports.begin());
    if (count == 0 || Scaling::GetOptions().mode != Scaling::Mode::ViewportsOnly)
       return;
-   ComPtr<ID3D11Device> device;
-   context->GetDevice(&device);
-   if (Scaling::CheckCrossThreadOverlap(device.Get()))
+   ID3D11Device* device = GetDevice(context);
+   if (Scaling::CheckCrossThreadOverlap(device))
    {
       state->scaling.cross_thread_overlap = true;
       return;
    }
-   ApplyViewportsOnlyExpansion(context, *state, device.Get());
+   ApplyViewportsOnlyExpansion(context, *state, device);
 }
 
 void BindScissorRects(ID3D11DeviceContext* context, UINT count, const D3D11_RECT* rects)
@@ -450,14 +469,13 @@ void BindScissorRects(ID3D11DeviceContext* context, UINT count, const D3D11_RECT
       std::copy_n(rects, state->scaling.game_scissor_count, state->scaling.game_scissors.begin());
    if (count == 0 || Scaling::GetOptions().mode != Scaling::Mode::ViewportsOnly)
       return;
-   ComPtr<ID3D11Device> device;
-   context->GetDevice(&device);
-   if (Scaling::CheckCrossThreadOverlap(device.Get()))
+   ID3D11Device* device = GetDevice(context);
+   if (Scaling::CheckCrossThreadOverlap(device))
    {
       state->scaling.cross_thread_overlap = true;
       return;
    }
-   ApplyViewportsOnlyExpansion(context, *state, device.Get());
+   ApplyViewportsOnlyExpansion(context, *state, device);
 }
 
 void PrepareDrawOrDispatch(ID3D11DeviceContext* context, bool is_dispatch)
@@ -479,8 +497,7 @@ void PrepareDrawOrDispatch(ID3D11DeviceContext* context, bool is_dispatch)
    state->scaling.chain_propagated = false;
    state->scaling.cross_thread_overlap = false;
 
-   ComPtr<ID3D11Device> device;
-   context->GetDevice(&device);
+   ID3D11Device* device = GetDevice(context);
    if (!device)
       return;
 
@@ -493,9 +510,9 @@ void PrepareDrawOrDispatch(ID3D11DeviceContext* context, bool is_dispatch)
    }
 
    if (scaling_active && shader_hash != 0 && Scaling::ShouldDeactivateAt(shader_hash))
-      Scaling::End(device.Get());
+      Scaling::End(device);
 
-   if (scaling_active && Scaling::CheckCrossThreadOverlap(device.Get()))
+   if (scaling_active && Scaling::CheckCrossThreadOverlap(device))
       state->scaling.cross_thread_overlap = true;
 
    const Chains::Seed* seed = chains_active && shader_hash != 0 ? Chains::FindSeed(shader_hash) : nullptr;
@@ -503,7 +520,7 @@ void PrepareDrawOrDispatch(ID3D11DeviceContext* context, bool is_dispatch)
       (is_dispatch ? (state->any_cs_srvs_upgraded || state->any_cs_uavs_upgraded) : (state->any_ps_srvs_upgraded || state->any_ps_uavs_upgraded));
 
    const bool is_immediate = context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
-   const Upgrade::FrameState frame_state = Internal::GetFrameState(device.Get());
+   const Upgrade::FrameState frame_state = Internal::GetFrameState(device);
    const Upgrade::Rules& rules = Upgrade::GetRules();
 
    if (seed || indirect)
@@ -555,7 +572,7 @@ void PrepareDrawOrDispatch(ID3D11DeviceContext* context, bool is_dispatch)
 
       if (seed || source_mirror)
       {
-         const bool can_scale_here = scaling_active && Scaling::GetOptions().mode == Scaling::Mode::ResourcesAndViewports && Scaling::IsActiveOnCurrentThread(device.Get()) &&
+         const bool can_scale_here = scaling_active && Scaling::GetOptions().mode == Scaling::Mode::ResourcesAndViewports && Scaling::IsActiveOnCurrentThread(device) &&
             (seed ? seed->scale : any_source_at_output);
 
          if (!is_dispatch)
@@ -778,7 +795,7 @@ void PrepareDrawOrDispatch(ID3D11DeviceContext* context, bool is_dispatch)
                                                        : Chains::Origin{Chains::OriginKind::IndirectChain, shader_hash};
                if (is_immediate)
                {
-                  if (Internal::MaterializeChainMirror(device.Get(), p.orig_res.Get(), p.orig_info, p.target_info, origin))
+                  if (Internal::MaterializeChainMirror(device, p.orig_res.Get(), p.orig_info, p.target_info, origin))
                   {
                      if (p.is_seed)
                         state->scaling.chain_seed = true;
@@ -791,7 +808,7 @@ void PrepareDrawOrDispatch(ID3D11DeviceContext* context, bool is_dispatch)
                }
                else
                {
-                  Internal::QueueDeferredChainMirror(device.Get(), p.orig_res.Get(), p.orig_info, p.target_info, origin);
+                  Internal::QueueDeferredChainMirror(device, p.orig_res.Get(), p.orig_info, p.target_info, origin);
                   if (p.is_seed)
                      state->scaling.chain_seed = true;
                   else
@@ -868,7 +885,7 @@ void PrepareDrawOrDispatch(ID3D11DeviceContext* context, bool is_dispatch)
                      {
                         if (const auto* mirror = FindMirrorState<OwnedResource>(orig); mirror && mirror->is_scaled)
                         {
-                           dsv = ScalePostStencil(device.Get(), context, dsv.Get(), mirror->info);
+                           dsv = ScalePostStencil(device, context, dsv.Get(), mirror->info);
                            break;
                         }
                      }
@@ -931,7 +948,7 @@ void PrepareDrawOrDispatch(ID3D11DeviceContext* context, bool is_dispatch)
                const Chains::Origin origin = seed ? Chains::Origin{Chains::OriginKind::Seed, shader_hash} : Chains::Origin{Chains::OriginKind::IndirectChain, shader_hash};
                if (is_immediate)
                {
-                  if (Internal::MaterializeChainMirror(device.Get(), resource, *info, target, origin))
+                  if (Internal::MaterializeChainMirror(device, resource, *info, target, origin))
                   {
                      if (seed)
                         state->scaling.chain_seed = true;
@@ -945,7 +962,7 @@ void PrepareDrawOrDispatch(ID3D11DeviceContext* context, bool is_dispatch)
                }
                else
                {
-                  Internal::QueueDeferredChainMirror(device.Get(), resource, *info, target, origin);
+                  Internal::QueueDeferredChainMirror(device, resource, *info, target, origin);
                   if (seed)
                      state->scaling.chain_seed = true;
                   else
@@ -992,7 +1009,7 @@ void PrepareDrawOrDispatch(ID3D11DeviceContext* context, bool is_dispatch)
 
    if (Scaling::GetOptions().mode == Scaling::Mode::ViewportsOnly)
    {
-      ApplyViewportsOnlyExpansion(context, *state, device.Get());
+      ApplyViewportsOnlyExpansion(context, *state, device);
       return;
    }
 

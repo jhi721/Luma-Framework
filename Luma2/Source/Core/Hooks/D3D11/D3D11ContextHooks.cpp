@@ -498,9 +498,6 @@ HRESULT STDMETHODCALLTYPE FinishCommandList(ID3D11DeviceContext* context, BOOL r
    if (Detours::IsGameCall(guard, _ReturnAddress()) && SUCCEEDED(result) && command_list && *command_list)
    {
       Scope::Guard scope;
-      Microsoft::WRL::ComPtr<ID3D11Device> device;
-      context->GetDevice(&device);
-      Lifetime::Track(*command_list, device.Get(), &Detours::OnDestroyed<Handlers::OnCommandListDestroyed>);
       Handlers::PostFinishCommandList(context, restore, *command_list);
    }
    return result;
