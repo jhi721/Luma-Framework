@@ -12,6 +12,6 @@ float4 main(float4 position : SV_Position) : SV_Target
    float4 color = source.Load(int3(position.xy, 0));
    uint2 size;
    source.GetDimensions(size.x, size.y);
-   color.rgb = DisplayMapCanvas(color.rgb, position.xy / size);
+   color.rgb = DisplayMapCanvas(color.rgb, position.xy / size, true);
    return color;
 }

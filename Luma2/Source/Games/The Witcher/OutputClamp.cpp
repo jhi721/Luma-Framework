@@ -1,10 +1,10 @@
 #include "OutputClamp.hpp"
 
 #include "Effects/MotionVectors/MotionVectorDxbc.hpp"
+#include "Shaders/ShaderOutputClamp.hpp"
 
 #include <algorithm>
 #include <cstring>
-#include <utility>
 
 namespace OutputClamp {
 namespace {
@@ -151,5 +151,39 @@ std::optional<std::vector<uint8_t>> Patch(std::span<const uint8_t> code, std::sp
    std::vector<uint8_t> result(bytes.size());
    std::memcpy(result.data(), bytes.data(), bytes.size());
    return result;
+}
+
+std::vector<uint8_t> PatchSaturate(std::span<const uint8_t> container, std::string* error)
+{
+   constexpr size_t HEADER_SIZE = 2 * sizeof(uint32_t); // The version and the length in tokens
+   *error = "no o0 to clamp";
+   std::vector<Dxbc::Chunk> chunks;
+   if (!Dxbc::ReadChunks(container.data(), container.size(), &chunks))
+      return {};
+   Dxbc::Chunk* const program = Dxbc::FindChunk(&chunks, Dxbc::FourCC("SHEX"), Dxbc::FourCC("SHDR"));
+   const Dxbc::Chunk* const signature = Dxbc::FindChunk(&chunks, Dxbc::FourCC("OSGN"));
+   std::vector<Dxbc::SignatureElement> outputs;
+   if (!program || program->data.size() < HEADER_SIZE || !signature || !Dxbc::ReadSignature(signature->data, &outputs))
+      return {};
+   std::vector<uint32_t> tokens;
+   std::vector<Dxbc::Instruction> instructions;
+   size_t first_body = 0;
+   if (!Dxbc::ReadProgram(*program, &tokens, &instructions, &first_body) || !IsGameTranslation(tokens[0], tokens, std::span(instructions).first(first_body)))
+   {
+      *error = "not the game's";
+      return {};
+   }
+   const auto color = std::ranges::find(outputs, 0u, &Dxbc::SignatureElement::reg);
+   if (color == outputs.end())
+      return {};
+   const auto clamped = Luma::Shaders::Patching::ClampOutput0(std::span(program->data).subspan(HEADER_SIZE), Luma::Shaders::Patching::OutputClamp::Saturate, color->mask);
+   if (!clamped)
+      return {};
+   program->data.resize(HEADER_SIZE);
+   program->data.insert(program->data.end(), clamped->begin(), clamped->end());
+   const uint32_t length = uint32_t(program->data.size() / sizeof(uint32_t));
+   std::memcpy(program->data.data() + sizeof(uint32_t), &length, sizeof(length));
+   error->clear();
+   return Dxbc::WriteChunks(chunks);
 }
 } // namespace OutputClamp

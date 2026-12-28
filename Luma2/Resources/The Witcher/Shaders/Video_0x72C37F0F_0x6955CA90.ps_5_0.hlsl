@@ -8,12 +8,6 @@
 // (the 8-bit canvas gave it, the fp16 mirror doesn't) and a light PumboAutoHDR (Mass Effect 2007's). The canvas stays gamma encoded,
 // 1 = paper white, and the end of the frame maps it ("FinishCanvas").
 
-// Light AutoHDR on movies. We keep the peak low: Bink is low bitrate, and a higher peak amplifies its block artifacts.
-// PumboAutoHDR does nothing in SDR (display peak == paper white), so no display branch is needed.
-#ifndef ENABLE_VIDEO_AUTO_HDR
-#define ENABLE_VIDEO_AUTO_HDR 1
-#endif
-
 cbuffer cb3 : register(b3)
 {
    float4 cb3[77]; // dgVoodoo's own constants: the texture format emulation masks, one (and, or) pair per sampler, s0 at 44/45
@@ -43,11 +37,11 @@ void main(DGV_MAIN_SIGNATURE)
    float3 rgb = float3(dot(cb4[8], yuv1), dot(cb4[9], yuv1), dot(cb4[10], yuv1));
 
    rgb = saturate(rgb);
-#if ENABLE_VIDEO_AUTO_HDR
+   // Light AutoHDR on movies. We keep the peak low: Bink is low bitrate, and a higher peak amplifies its block artifacts.
+   // PumboAutoHDR does nothing in SDR (display peak == paper white), so no display branch is needed.
    if (LumaSettings.GameSettings.VideoAutoHDREnable > 0.5)
    {
       rgb = linear_to_gamma(VideoAutoHDR(gamma_to_linear(rgb), true, LumaSettings.GameSettings.VideoAutoHDRBoost, LumaSettings.GamePaperWhiteNits));
    }
-#endif
    o0 = float4(rgb, 1.0);
 }

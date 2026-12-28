@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace OutputClamp {
@@ -15,4 +16,8 @@ namespace OutputClamp {
 // `code`: the program's instructions, `container`: the whole shader, as a bytecode patcher gets them. Nothing for a shader that isn't one
 // of dgVoodoo's translations of the game's, or can't be patched.
 std::optional<std::vector<uint8_t>> Patch(std::span<const uint8_t> code, std::span<const uint8_t> container, uint32_t hash);
+
+// The whole vanilla clamp, for the GUI over the display mapped scene: o0 saturated. `container` is the whole shader. Empty, with the
+// reason, for one of dgVoodoo's own (its copies can carry the scene) or one that can't be patched.
+std::vector<uint8_t> PatchSaturate(std::span<const uint8_t> container, std::string* error);
 } // namespace OutputClamp
