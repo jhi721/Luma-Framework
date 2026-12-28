@@ -5,6 +5,7 @@
 #include "VertexShaderRegisters.hpp"
 
 #include "DeviceData/ViewProjectionCamera.hpp"
+#include "Display/D3D11/D3D12SwapchainProxy.hpp"
 #include "Display/DXGI/DXGISwapchain.hpp"
 #include "Draw/Draw.hpp"
 #include "Effects/Bloom/D3D11/D3D11Bloom.hpp"
@@ -17,12 +18,12 @@
 #include "Log/Log.hpp"
 #include "Resources/D3D11/D3D11Mirrors.hpp"
 #include "Resources/D3D11/D3D11ResourceAllocator.hpp"
-#include "Resources/ResourceMirrors.hpp"
 #include "Shaders/D3D11/D3D11Variants.hpp"
 #include "Shaders/ShaderDatabase.hpp"
 #include "System/WindowPolicy.hpp"
 #include "Trace/Trace.hpp"
 #include "UI/UI.hpp"
+#include "Utils/DXGI/DXGIFormat.hpp"
 #include "Utils/Hash.hpp"
 
 #include <algorithm>
@@ -67,17 +68,17 @@ struct Luma::Game::GameDeviceData
    bool fg_active = false; // Frame generation wants the scene's depth and motion vectors. Not with the game's MSAA, as `sr_active`.
    bool jitter = false; // The upscaler drew the last frame: a frame it skips would reach the screen jittered
    bool reset_sr = true;
-   bool track_scene = false; // Something runs at the scene's end, or needs to know of MSAA
+   bool track_scene = false; // Something runs at the scene's end
 
    Scene scene;
-   bool msaa = false; // The last opened scene's depth is multisampled (kept through frames without a scene)
+   bool msaa = false; // The last output sized depth drawn with is multisampled (kept through frames without one)
    bool sr_drawn = false;
-   bool filled = false; // The fill wrote this frame's motion vectors
    int t2x_phase = -1; // Chosen when the scene opens, -1 without jitter
    bool t2x_resolved = false;
    bool t2x_history = false; // The previous frame resolved
 
-   // A game draw with the output sized depth bound: the world. The main menu, loading screens and videos draw none before the GUI.
+   // A game draw with the output sized depth bound: the world, if the GUI's depth clear comes after it (the main menu's GUI draws with that
+   // depth too, after the clear)
    bool world_drawn = false;
    // CGuiMan::Render's depth clear came after the world: the display map runs at the next draw into the canvas
    bool display_map_pending = false;
@@ -85,6 +86,8 @@ struct Luma::Game::GameDeviceData
    bool display_mapped = false;
    bool fg_inputs = false; // This frame has the generator's depth, motion vectors and camera
    bool ui_started = false; // The GUI's first draw came
+   bool glow_drawn = false; // ColorGlow ran, which the main menu doesn't have
+   ComPtr<ID3D11Resource> gui_canvas; // What the display map ran on: the GUI's target
    bool blit_drawn = false; // dgVoodoo presented with its blit, whose replacement finished the frame
 
    ComPtr<ID3D11ShaderResourceView> bloom; // Luma Bloom's output, drawn at the brightpass and bound at the glow composite
@@ -123,8 +126,8 @@ struct Pass
 
 // The scene's first full screen post passes (Lua "fullscreenfx.luc" effects; no material draws with them): the upscaler runs right before
 // the first one. Hashes shared with materials (pass_fx 0x0BCB25C1, colorfill/zdepth 0xA1D2337D) and the mid-scene ones (shadow_blur_fx,
-// shadows_fx) aren't here. A frame without post passes ends at the scene depth's clear before the UI (see OnClearDepthStencilView), else
-// at the present (the UI is then in the scene).
+// shadows_fx) aren't here. A frame without post passes ends at the scene depth's clear before the UI (see OnClearDepthStencilView). One
+// still open at the present is only GUI (see DropScene).
 constexpr Pass SCENE_POST[] = {
    {"Brightpass (ColorGlow)", {0x61CDDC46, 0xE8A076ED}},
    {"Glow (ColorGlow)", {0x54F4B86D, 0xCFC5BB0A}},
@@ -216,6 +219,7 @@ struct Counters
    uint32_t display_maps = 0;
    uint32_t finished_frames = 0; // Copied by dgVoodoo, finished at present
    uint32_t hidden_ui_draws = 0;
+   uint32_t gui_clamps = 0; // GUI draws with their output clamped to [0, 1]
    uint32_t ui_starts = 0; // Frames whose image without the GUI was drawn for the generator
    uint32_t replayed_blits = 0; // The same of frames without a GUI, from the finished one
    uint32_t camera = 0; // The scene had a camera of its own
@@ -318,50 +322,24 @@ bool CanFill(const DeviceData& data)
    return DB::HasShader(std::get<ID3D11Device*>(data.device), "Witcher_MotionVectorFill"_h);
 }
 
-void FillMarkers(ID3D11DeviceContext* context, DeviceData& data);
-
 // MSAA alpha to coverage on dgVoodoo's fixed function alpha test (Aurora's alpha tested materials, ALPHATESTENABLE): the game's own patch
 constexpr MV::PixelPatch COVERAGE_PATCH = MV::PixelPatch::Game0;
+// The vanilla canvas' [0, 1] clamp for the GUI's draws after the HDR display map (the inventory's hero is drawn with world materials, whose
+// highlights would land above UI Paper White), alone and with the coverage
+constexpr MV::PixelPatch GUI_PATCH = MV::PixelPatch::Game1;
+constexpr MV::PixelPatch GUI_COVERAGE_PATCH = MV::PixelPatch::Game2;
 
 std::vector<uint8_t> PatchPixelShader(MV::PixelPatch patch, const uint8_t* code, size_t size, std::string* error)
 {
-   return patch == COVERAGE_PATCH ? MV::Coverage::PatchPixelShader(code, size, error, 0.f, /*alpha_ref*/ true) : std::vector<uint8_t>();
+   if (patch == GUI_PATCH)
+      return OutputClamp::PatchSaturate({code, size}, error);
+   if (patch != COVERAGE_PATCH && patch != GUI_COVERAGE_PATCH)
+      return {};
+   std::vector<uint8_t> coverage = MV::Coverage::PatchPixelShader(code, size, error, 0.f, /*alpha_ref*/ true);
+   return patch == COVERAGE_PATCH || coverage.empty() ? coverage : OutputClamp::PatchSaturate(coverage, error);
 }
-
-constexpr MV::D3D11::Config MOTION_VECTORS = {
-   .layout = MV::Patch::DgVoodoo::MakeLayout(),
-   // With depth of field on, the "RenderWithDepth" techniques add the CoC at o1 to every material of the scene (measured)
-   .game_target_count = 4,
-   .frame_camera = FRAME_CAMERA,
-   .accept_scene_color = AcceptSceneColor,
-   .reactive_mask_used = ReactiveMaskUsed,
-   .can_fill = CanFill,
-   .targets_only = true,
-   .mask_targets_only = false,
-   .patch_pixel_shader = PatchPixelShader,
-   .patches_replacement = [](uint32_t hash) { return hash == UI_MODEL; },
-   // Nearly every material draw blends (see `unmasked_depth_writes`): the texels no draw wrote get their camera motion before the first
-   // one blends over the fill's marker
-   .fill_markers_before_blend = FillMarkers,
-   // The unmatched alpha blended draws without depth writes (particles, smoke: their vertices are rewritten every frame) have the camera
-   // motion only, not their own
-   .mask_unmatched_blended = ReactiveMaskUsed,
-   // Aurora draws its opaque materials alpha blended (SRC_ALPHA / INV_SRC_ALPHA, alpha 1) with depth writes, and its lights' additive
-   // second wave (SRC_ALPHA / ONE, 338 draws a frame) too: not reactive. Its translucents (glass, water, smoke) write no depth. The fog
-   // is in the materials, and "volfog" blends ONE / INV_SRC_ALPHA: no fog writes the masks.
-   .unmasked_depth_writes = true,
-   .find_shader_matrices = FindShaderMatrices,
-   .drawn_with_frame_camera = DrawnWithFrameCamera,
-};
 
 // ---- Helpers ----
-
-ComPtr<ID3D11ShaderResourceView> Input(const Call& call, UINT slot)
-{
-   ComPtr<ID3D11ShaderResourceView> view;
-   call.context->PSGetShaderResources(slot, 1, &view);
-   return view;
-}
 
 ComPtr<ID3D11RenderTargetView> Target(const Call& call)
 {
@@ -483,12 +461,6 @@ void OpenScene(const Call& call, MV::D3D11::State& state, ID3D11DepthStencilView
       game.refused_dsv = dsv;
       return;
    }
-   D3D11_DEPTH_STENCIL_VIEW_DESC view;
-   dsv->GetDesc(&view);
-   // Also this frame: `sr_active` and `t2x` follow it from the next present
-   const bool msaa = view.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DMS || view.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY;
-   if (!std::exchange(game.msaa, msaa) && msaa)
-      Log::Warning("The Witcher: the game's MSAA is on: DLAA, FSR, XeSS, Luma TAA and SMAA T2x stay off until Anti-aliasing is off in the game's options");
    if (state.active)
    {
       // A vertex shader already found not to draw meshes (screen space, no constants)
@@ -502,14 +474,14 @@ void OpenScene(const Call& call, MV::D3D11::State& state, ID3D11DepthStencilView
       return;
    // Halton (2, 3) over the upscaler's phase count, in pixels
    Math::float2 jitter;
-   if (((game.sr_active && game.jitter) || ForceJitter) && !msaa)
+   if (((game.sr_active && game.jitter) || ForceJitter) && !game.msaa)
    {
       const unsigned int phase = game.frame % unsigned(std::max(SR::GetJitterPhases(call.device), 1));
       jitter = {SR::HaltonSequence(phase, 2), SR::HaltonSequence(phase, 3)};
    }
    // SMAA T2x: two phases a quarter pixel off diagonally, only after a resolved frame. The projection moves opposite to the sample offsets
    // (0.25, 0.25) then (-0.25, -0.25) of SMAA.hlsl's subsample indices 1 and 2.
-   if (game.t2x && game.t2x_history && !msaa)
+   if (game.t2x_history && !game.msaa)
    {
       game.t2x_phase = int(game.frame & 1);
       const float shift = game.t2x_phase == 0 ? -0.25f : 0.25f;
@@ -552,8 +524,8 @@ void TakeFrameCamera(const Call& call, MV::D3D11::State& state, ID3D11DepthStenc
    MV::D3D11::SetFrameCamera(state, std::move(camera));
 }
 
-// The shader readable view of the scene depth: of the depth itself, or of a copy of it, taken now. False without one (MSAA).
-bool UpdateDepthView(ID3D11DeviceContext* context, DeviceData& data)
+// The shader readable view of the scene depth (`depth_srv`): of the depth itself, or of a copy of it, taken now. Null without one (MSAA).
+void UpdateDepthView(ID3D11DeviceContext* context, DeviceData& data)
 {
    auto& game = *data.game;
    auto* const device = std::get<ID3D11Device*>(data.device);
@@ -564,14 +536,7 @@ bool UpdateDepthView(ID3D11DeviceContext* context, DeviceData& data)
       game.depth_copy.Reset();
       game.depth_srv_source = depth;
       D3D11_TEXTURE2D_DESC desc = Describe(depth);
-      DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-      switch (desc.Format)
-      {
-      case DXGI_FORMAT_R24G8_TYPELESS: format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; break;
-      case DXGI_FORMAT_R32G8X24_TYPELESS: format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS; break;
-      case DXGI_FORMAT_R32_TYPELESS: format = DXGI_FORMAT_R32_FLOAT; break;
-      }
-      if (format != DXGI_FORMAT_UNKNOWN && desc.SampleDesc.Count == 1)
+      if (Utils::Format::DXGI::IsTypeless(desc.Format) && desc.SampleDesc.Count == 1)
       {
          ID3D11Resource* readable = depth;
          if ((desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0)
@@ -583,7 +548,7 @@ bool UpdateDepthView(ID3D11DeviceContext* context, DeviceData& data)
             device->CreateTexture2D(&desc, nullptr, &game.depth_copy);
             readable = game.depth_copy.Get();
          }
-         const CD3D11_SHADER_RESOURCE_VIEW_DESC view(D3D11_SRV_DIMENSION_TEXTURE2D, format, 0, 1);
+         const CD3D11_SHADER_RESOURCE_VIEW_DESC view(D3D11_SRV_DIMENSION_TEXTURE2D, Utils::Format::DXGI::GetDepthReadFormat(desc.Format, /*stencil*/ false), 0, 1);
          if (readable)
             device->CreateShaderResourceView(readable, &view, &game.depth_srv);
       }
@@ -593,7 +558,6 @@ bool UpdateDepthView(ID3D11DeviceContext* context, DeviceData& data)
       context->CopyResource(game.depth_copy.Get(), depth);
       counters.depth_copied++;
    }
-   return game.depth_srv != nullptr;
 }
 
 // The upscalers' depth and the camera motion of the texels no draw wrote, from the scene depth's view (UpdateDepthView), with the reactive
@@ -628,9 +592,38 @@ bool FillMotionVectors(ID3D11DeviceContext* context, DeviceData& data, MV::D3D11
 
 void FillMarkers(ID3D11DeviceContext* context, DeviceData& data)
 {
-   if (auto* const state = MV::D3D11::GetState(context); state && UpdateDepthView(context, data))
+   if (auto* const state = MV::D3D11::GetState(context))
+   {
+      UpdateDepthView(context, data);
       FillMotionVectors(context, data, *state, /*write_masks*/ false);
+   }
 }
+
+constexpr MV::D3D11::Config MOTION_VECTORS = {
+   .layout = MV::Patch::DgVoodoo::MakeLayout(),
+   // With depth of field on, the "RenderWithDepth" techniques add the CoC at o1 to every material of the scene
+   .game_target_count = 4,
+   .frame_camera = FRAME_CAMERA,
+   .accept_scene_color = AcceptSceneColor,
+   .reactive_mask_used = ReactiveMaskUsed,
+   .can_fill = CanFill,
+   .targets_only = true,
+   .mask_targets_only = false,
+   .patch_pixel_shader = PatchPixelShader,
+   .patches_replacement = [](uint32_t hash) { return hash == UI_MODEL; },
+   // Nearly every material draw blends (see `unmasked_depth_writes`): the texels no draw wrote get their camera motion before the first
+   // one blends over the fill's marker
+   .fill_markers_before_blend = FillMarkers,
+   // The unmatched alpha blended draws without depth writes (particles, smoke: their vertices are rewritten every frame) have the camera
+   // motion only, not their own
+   .mask_unmatched_blended = ReactiveMaskUsed,
+   // Aurora draws its opaque materials alpha blended (SRC_ALPHA / INV_SRC_ALPHA, alpha 1) with depth writes, and its lights' additive
+   // second wave (SRC_ALPHA / ONE) too: not reactive. Its translucents (glass, water, smoke) write no depth. The fog
+   // is in the materials, and "volfog" blends ONE / INV_SRC_ALPHA: no fog writes the masks.
+   .unmasked_depth_writes = true,
+   .find_shader_matrices = FindShaderMatrices,
+   .drawn_with_frame_camera = DrawnWithFrameCamera,
+};
 
 // The upscaler's and the frame generation's depth (the fill's copy), motion vectors and camera. False without a camera yet.
 bool TagMotionInputs(ID3D11DeviceContext* context, DeviceData& data, const MV::D3D11::State& state)
@@ -680,9 +673,9 @@ bool DrawUpscaler(ID3D11DeviceContext* context, DeviceData& data, const MV::D3D1
       return false;
    // The real exposure, never the upscalers' auto exposure. The game has no eye adaptation and the canvas is already exposed (1 = paper
    // white), so it's the grade's Exposure, which the display map applies in linear after the upscaler, here in the canvas' gamma 2.2
-   // encoding the upscaler sees.
+   // encoding the upscaler sees. Not 0, which FSR divides by.
    const auto& settings = Resources::LumaCBuffers::cb_luma_global_settings.GameSettings;
-   const float exposure = settings.HDRTonemap >= 1.f ? std::pow(settings.Exposure, 1.f / 2.2f) : 1.f;
+   const float exposure = settings.HDRTonemap >= 1.f ? std::pow(std::max(settings.Exposure, 0.01f), 1.f / 2.2f) : 1.f;
    context->UpdateSubresource(exposure_texture->resource.Get(), 0, nullptr, &exposure, sizeof(exposure), 0);
 
    DB::TagResource(context, DB::Sr::COLOR, Resource(game.scene.target.Get()).Get());
@@ -698,13 +691,14 @@ bool DrawUpscaler(ID3D11DeviceContext* context, DeviceData& data, const MV::D3D1
    return SR::Draw(context, {.output_size = size, .render_size = size, .reset = game.reset_sr || output->created}) && CopyToScene(context, data, output->srv.Get(), /*alpha*/ false);
 }
 
-// SharpU keeps the triangular areas for patterns 3 and 12 (1.0's SMAA_SMOOTH_U_SHAPES 0). Edge detection works on the gamma code, the
+// SharpU keeps the triangular areas for patterns 3 and 12. Edge detection works on the gamma code, the
 // neighborhood blending filters in linear light.
 constexpr Effects::SMAA::Options SMAA_OPTIONS = {.area_texture = Effects::SMAA::AreaTexture::SharpU, .gamma_encoded = true};
 
 // SMAA ULTRA on the scene (the post passes then see it antialiased, the UI draws after), predicated by the scene depth's edges. With T2x
-// and this frame's motion vectors, it resolves with the previous frame; without them this frame is 1x and the next one doesn't jitter.
-bool DrawSMAA(ID3D11DeviceContext* context, DeviceData& data)
+// and this frame's motion vectors (`filled`: the fill wrote them), it resolves with the previous frame; without them this frame is 1x and the
+// next one doesn't jitter.
+bool DrawSMAA(ID3D11DeviceContext* context, DeviceData& data, bool filled)
 {
    auto& game = *data.game;
    auto* const device = std::get<ID3D11Device*>(data.device);
@@ -727,7 +721,7 @@ bool DrawSMAA(ID3D11DeviceContext* context, DeviceData& data)
       return CopyToScene(context, data, predication.Get(), /*alpha*/ true);
 
    const auto* const state = MV::D3D11::GetState(context);
-   const bool t2x = game.t2x && game.filled && state && state->srv && Size(state->srv.Get()) == size;
+   const bool t2x = game.t2x && filled && state && state->srv && Size(state->srv.Get()) == size;
    // T2x's resolve writes no alpha of the scene's, and SMAA draws only into single sampled targets
    const bool multisampled = Describe(Resource(target).Get()).SampleDesc.Count > 1;
    const auto output = t2x || multisampled ? Texture(device, "witcher_smaa"_h, size, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_RENDER_TARGET) : std::nullopt;
@@ -746,6 +740,22 @@ bool DrawSMAA(ID3D11DeviceContext* context, DeviceData& data)
    counters.smaa_predicated += drawn && predication;
    counters.smaa_t2x += game.t2x_resolved;
    return drawn;
+}
+
+// A scene still open at the present is the main menu's GUI (a world has the GUI's depth clear after it): no upscaler, SMAA or RCAS on it.
+// Before a state save: the scene draws left the motion vector module's bindings.
+void DropScene(DeviceData& data, MV::D3D11::State& state)
+{
+   auto& game = *data.game;
+   if (!game.scene.open)
+      return;
+   counters.ended_by = PRESENT_BLIT;
+   game.scene.open = false;
+   game.scene.done = true;
+   state.scene_open = false;
+   state.scene_done = true;
+   state.fill_pending = false;
+   MV::D3D11::RestoreGameBindings(state);
 }
 
 // Ends the scene at its first post pass (or the depth clear before the UI), before that pass reads the scene: the fill (the last camera
@@ -773,13 +783,13 @@ void EndScene(ID3D11DeviceContext* context, DeviceData& data, MV::D3D11::State& 
    context->OMSetRenderTargets(0, nullptr, nullptr);
    UpdateDepthView(context, data);
    const bool masks = ReactiveMaskUsed(data) && state.reactive_target_srv && MV::D3D11::EnsureReactiveMasks(state, state.scene_size, /*previous*/ false);
-   game.filled = fill && FillMotionVectors(context, data, state, masks);
+   const bool filled = fill && FillMotionVectors(context, data, state, masks);
    // The depth comes from the fill
-   const bool tagged = (game.sr_active || game.fg_active) && game.filled && TagMotionInputs(context, data, state);
+   const bool tagged = (game.sr_active || game.fg_active) && filled && TagMotionInputs(context, data, state);
    game.fg_inputs = game.fg_active && tagged;
    game.sr_drawn = game.sr_active && tagged && DrawUpscaler(context, data, state, masks);
    counters.sr_draws += game.sr_drawn;
-   if (game.sr_drawn || (game.smaa && DrawSMAA(context, data)))
+   if (game.sr_drawn || (game.smaa && DrawSMAA(context, data, filled)))
    {
       ID3D11RenderTargetView* const target = game.scene.target.Get();
       // From a snapshot, as RCAS writes the target
@@ -889,34 +899,44 @@ bool TrackUI(const Call& call)
    game.blit_drawn |= pixel_shader == PRESENT_BLIT;
    if (pixel_shader == PRESENT_BLIT || !call.draw)
       return false;
-   const uint2 output_size = call.device_data->GetResolutions().output;
    if (!game.world_drawn)
    {
       ComPtr<ID3D11DepthStencilView> dsv;
       call.context->OMGetRenderTargets(0, nullptr, &dsv);
-      game.world_drawn = dsv && Size(dsv.Get()) == output_size;
+      game.world_drawn = dsv && Size(dsv.Get()) == call.device_data->GetResolutions().output;
+      if (game.world_drawn)
+      {
+         // Here rather than in OpenScene, which only runs with something to do at the scene's end: the settings show it in any case. This
+         // frame's OpenScene comes after it, `sr_active` and `t2x` follow it from the next present.
+         D3D11_DEPTH_STENCIL_VIEW_DESC view;
+         dsv->GetDesc(&view);
+         const bool msaa = view.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DMS || view.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY;
+         if (!std::exchange(game.msaa, msaa) && msaa)
+            Log::Warning("The Witcher: the game's MSAA is on: DLAA, FSR, XeSS, Luma TAA and SMAA T2x stay off until Anti-aliasing is off in the game's options");
+      }
       return false;
    }
    const bool hide = game.hide_ui && !IsPass(VIDEO, pixel_shader);
    if (!game.display_map_pending && !(hide && game.display_mapped))
       return false;
    const auto target = Target(call);
-   if (!target || Size(target.Get()) != output_size)
+   if (!target || Size(target.Get()) != call.device_data->GetResolutions().output)
       return false;
    if (std::exchange(game.display_map_pending, false))
    {
       game.ui_started = true;
       game.display_mapped = DrawDisplayMap(call, target.Get());
+      game.gui_canvas = Resource(target.Get());
       if (game.display_mapped && game.fg_inputs)
          DrawHudless(call, target.Get());
    }
-   counters.hidden_ui_draws += hide && game.display_mapped;
-   return hide && game.display_mapped;
+   const bool skip = hide && game.display_mapped;
+   counters.hidden_ui_draws += skip;
+   return skip;
 }
 
-// dgVoodoo only blits (PRESENT_BLIT) into a back buffer of another format than its canvas, as 1.0's upgraded one was. The game's own keeps
-// its format here (the upgrade is a mirror), so dgVoodoo copies or resolves the canvas into it and what the blit's replacement does runs
-// here, in place: the end of a scene nothing else ended, and "FinishCanvas".
+// dgVoodoo only blits (PRESENT_BLIT) into a back buffer of another format than its canvas. The game's own keeps its format (the upgrade is
+// a mirror), so dgVoodoo copies or resolves the canvas into it, and what the blit's replacement does runs here, in place: "FinishCanvas".
 void FinishFrame(DeviceData& data, IDXGISwapChain* swapchain)
 {
    auto& game = *data.game;
@@ -924,21 +944,16 @@ void FinishFrame(DeviceData& data, IDXGISwapChain* swapchain)
    ComPtr<ID3D11Texture2D> buffer;
    if (const auto game_buffer = Display::Swapchain::DXGI::GetGameBuffer(swapchain); !game_buffer || FAILED(game_buffer.As(&buffer)))
       return;
-   ID3D11Resource* const mirror = Resources::Mirrors::IsSwapping() ? Resources::Mirrors::FindMirror(buffer.Get()) : nullptr;
-   ID3D11Resource* const frame = mirror ? mirror : buffer.Get();
+   ID3D11Resource* const frame = Resources::Mirrors::GetEffectiveResource(buffer.Get());
    ComPtr<ID3D11RenderTargetView> target;
    if (FAILED(device->CreateRenderTargetView(frame, nullptr, &target)))
       return;
    ComPtr<ID3D11DeviceContext> context;
    device->GetImmediateContext(&context);
+   if (auto* const state = MV::D3D11::GetState(device))
+      DropScene(data, *state);
    Draw::D3D11::StateStack graphics{.mask = Draw::FULL_GRAPHICS};
    Draw::D3D11::Save(context.Get(), graphics);
-   if (auto* const state = MV::D3D11::GetState(device); state && game.scene.open)
-   {
-      counters.ended_by = PRESENT_BLIT;
-      game.scene.copies.emplace_back(frame);
-      EndScene(context.Get(), data, *state);
-   }
    const bool finished = DrawFinish(context.Get(), data, target.Get(), target.Get());
    counters.finished_frames += finished;
    Draw::D3D11::Restore(context.Get(), graphics);
@@ -1006,6 +1021,23 @@ bool OnResolveSubresource(ID3D11DeviceContext* context, ID3D11Resource* destinat
    return true;
 }
 
+// The draw with `pixel_shader` in place of the game's
+void DrawPatched(const Call& call, ID3D11PixelShader* pixel_shader)
+{
+   ComPtr<ID3D11PixelShader> game_shader;
+   call.context->PSGetShader(&game_shader, nullptr, nullptr);
+   call.context->PSSetShader(pixel_shader, nullptr, 0);
+   Draw::RunOriginal(call);
+   call.context->PSSetShader(game_shader.Get(), nullptr, 0);
+}
+
+// A GUI draw onto the canvas after the HDR display map needs the clamp. Not one into another target, and SDR clips the finished frame.
+bool ClampsGui(const Call& call)
+{
+   const auto& game = *call.device_data->game;
+   return game.display_mapped && Resources::LumaCBuffers::cb_luma_global_settings.DisplayMode == 1 && Resource(Target(call).Get()) == game.gui_canvas;
+}
+
 // At 4x and up (2x gives a coarser edge than the alpha test): the alpha tested materials (foliage, hair, fences) into the multisampled
 // scene with their alpha to coverage version. Only with depth writes: the translucents may alpha test to skip invisible texels. False if
 // it isn't one.
@@ -1023,14 +1055,10 @@ bool DrawWithCoverage(const Call& call, MV::D3D11::State& state)
       return false;
    if (Describe(Resource(target.Get()).Get()).SampleDesc.Count < 4)
       return false;
-   ID3D11PixelShader* const coverage_shader = MV::D3D11::GetPatchedPixelShader(state, pixel_shader, COVERAGE_PATCH);
+   ID3D11PixelShader* const coverage_shader = MV::D3D11::GetPatchedPixelShader(state, pixel_shader, ClampsGui(call) ? GUI_COVERAGE_PATCH : COVERAGE_PATCH);
    if (!coverage_shader)
       return false;
-   ComPtr<ID3D11PixelShader> game_shader;
-   call.context->PSGetShader(&game_shader, nullptr, nullptr);
-   call.context->PSSetShader(coverage_shader, nullptr, 0);
-   Draw::RunOriginal(call);
-   call.context->PSSetShader(game_shader.Get(), nullptr, 0);
+   DrawPatched(call, coverage_shader);
    counters.msaa_coverage++;
    return true;
 }
@@ -1043,8 +1071,10 @@ void DrawLumaBloom(const Call& call)
 {
    auto& game = *call.device_data->game;
    game.bloom.Reset();
+   ComPtr<ID3D11ShaderResourceView> view;
+   call.context->PSGetShaderResources(0, 1, &view);
    ComPtr<ID3D11Texture2D> scene;
-   if (const auto input = Resource(Input(call, 0).Get()); !input || FAILED(input.As(&scene)))
+   if (const auto input = Resource(view.Get()); !input || FAILED(input.As(&scene)))
       return;
    const auto desc = Describe(scene.Get());
    const auto source = Texture(call.device, "witcher_bloom_source"_h, {desc.Width, desc.Height}, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_UNORDERED_ACCESS);
@@ -1059,8 +1089,8 @@ void DrawLumaBloom(const Call& call)
 
 // ---- Events ----
 
-// Every draw of the frame, in the order the 1.0 mod handled them: one callback rather than on_shader_draw's, which would take the pass
-// hashes away from the scene's and Hide Gameplay UI's
+// Every draw of the frame. One callback rather than on_shader_draw's, which would take the pass hashes away from the scene's and Hide
+// Gameplay UI's
 DrawResult OnDraw(const Call& call)
 {
    auto* const state = MV::D3D11::GetState(call.context); // Null for a deferred context
@@ -1073,7 +1103,11 @@ DrawResult OnDraw(const Call& call)
    const uint32_t pixel_shader = call.hashes[size_t(ShaderStage::Pixel)];
    if (game.track_scene && !game.scene.done)
    {
-      if (pixel_shader == PRESENT_BLIT || std::ranges::any_of(SCENE_POST, [&](const Pass& pass) { return IsPass(pass.hashes, pixel_shader); }))
+      if (pixel_shader == PRESENT_BLIT)
+      {
+         DropScene(*call.device_data, *state);
+      }
+      else if (std::ranges::any_of(SCENE_POST, [&](const Pass& pass) { return IsPass(pass.hashes, pixel_shader); }))
       {
          if (game.scene.open)
          {
@@ -1087,8 +1121,11 @@ DrawResult OnDraw(const Call& call)
       {
          ComPtr<ID3D11RenderTargetView> target;
          ComPtr<ID3D11DepthStencilView> dsv;
-         call.context->OMGetRenderTargets(1, &target, &dsv);
-         if (!game.scene.open && dsv && dsv.Get() != game.refused_dsv)
+         // Only while something below reads them: most draws come after
+         if (!game.scene.open || (state->active ? !state->camera : !game.scene.target))
+            call.context->OMGetRenderTargets(1, &target, &dsv);
+         // Not from the GUI's draws, after its depth clear
+         if (!game.scene.open && !game.display_map_pending && !game.ui_started && dsv && dsv.Get() != game.refused_dsv)
             OpenScene(call, *state, dsv.Get());
          if (game.scene.open && state->active)
          {
@@ -1105,17 +1142,33 @@ DrawResult OnDraw(const Call& call)
    if (game.msaa_resolve && MsaaCoverage && game.msaa && DrawWithCoverage(call, *state))
       return DrawResult::Replaced;
 
+   // The medallion's replacement clamps itself, and a video's highlights stay
+   if (call.draw && pixel_shader != PRESENT_BLIT && pixel_shader != UI_MODEL && !IsPass(VIDEO, pixel_shader) && ClampsGui(call))
+   {
+      if (ID3D11PixelShader* const clamped_shader = MV::D3D11::GetPatchedPixelShader(*state, pixel_shader, GUI_PATCH))
+      {
+         DrawPatched(call, clamped_shader);
+         counters.gui_clamps++;
+         return DrawResult::Replaced;
+      }
+   }
+
    if (game.luma_bloom && IsPass(GLOW_BRIGHTPASS, pixel_shader))
       DrawLumaBloom(call);
    // Bound every time, null included (the composite gates on LumaBloomEnable): a stale slot samples garbage
    else if (IsPass(GLOW_COMPOSITE, pixel_shader))
+   {
+      game.glow_drawn = true;
       call.context->PSSetShaderResources(LUMA_BLOOM_SLOT, 1, game.bloom.GetAddressOf());
+   }
    return DrawResult::None;
 }
 
 void UpdateInstanceData(CB::LumaInstanceData& data, const GameDeviceData* game, const Resolutions&)
 {
    data.GameData.DisplayMapped = game && game->display_mapped ? 1.f : 0.f;
+   // Not `world_drawn`: the main menu's GUI draws with the canvas depth too, but no depth clear follows them, and it has no glow
+   data.GameData.HasWorld = game && (game->display_map_pending || game->ui_started || game->glow_drawn) ? 1.f : 0.f;
 }
 
 void ReleaseDepthView(GameDeviceData& game)
@@ -1162,6 +1215,7 @@ void OnInitSwapchain(DeviceData& data, IDXGISwapChain* swapchain, bool)
    auto& game = *data.game;
    game.scene = {};
    game.bloom.Reset();
+   game.gui_canvas.Reset();
    ReleaseDepthView(game);
    game.t2x_resolved = false;
    game.t2x_history = false;
@@ -1169,10 +1223,11 @@ void OnInitSwapchain(DeviceData& data, IDXGISwapChain* swapchain, bool)
    if (auto* const state = MV::D3D11::GetState(std::get<ID3D11Device*>(data.device)))
       MV::D3D11::ReleaseSceneResources(*state);
    // Core makes the window borderless only when the game asks for exclusive fullscreen; the game's windowed mode (registry "FullScreen" 0)
-   // keeps its title bar
+   // keeps its title bar. With frame generation the swapchain is on Luma's hidden window, which would cover the game's and take its focus:
+   // the game then sleeps for a second per frame.
    DXGI_SWAP_CHAIN_DESC desc;
    if (swapchain && Settings::IsEnabled() && Settings::Get(Display::Keys::SWAPCHAIN_FULLSCREEN) == 0 && SUCCEEDED(swapchain->GetDesc(&desc)))
-      System::Window::MakeBorderless(desc.OutputWindow);
+      System::Window::MakeBorderless(Display::D3D11::D3D12SwapchainProxy::GetGameWindow(desc.OutputWindow));
 }
 
 void OnPresent(DeviceData& data, IDXGISwapChain* swapchain)
@@ -1183,7 +1238,7 @@ void OnPresent(DeviceData& data, IDXGISwapChain* swapchain)
    static bool first_present = true;
    if (std::exchange(first_present, false))
    {
-      GammaRamp::ResetDesktop();
+      GammaRamp::ResetLeftover();
       if (!D3D9StateFilter::Install())
          Log::Warning("The Witcher: the D3D9 state filter is off: the game's D3D9 device wasn't found (another witcher.exe build?) or hooking it failed");
    }
@@ -1213,10 +1268,8 @@ void OnPresent(DeviceData& data, IDXGISwapChain* swapchain)
    game.t2x = game.smaa && !game.sr_active && !game.msaa && Settings::Get<bool>("SMAAT2x");
    game.t2x_history = std::exchange(game.t2x_resolved, false) && game.t2x;
    game.t2x_phase = -1;
-   game.filled = false;
    const bool motion_vectors = game.sr_active || game.fg_active || game.t2x || (enabled && MotionVectorsWithoutUpscaler && !game.msaa);
-   // MSAA is only known from the scene, and an upscaler waits for it to go
-   game.track_scene = motion_vectors || game.smaa || game.msaa_resolve || (enabled && (SR::IsActive() || FG::ShouldGenerate()));
+   game.track_scene = motion_vectors || game.smaa || game.msaa_resolve;
    if (auto* const state = MV::D3D11::GetState(device))
    {
       const bool was_active = state->active;
@@ -1236,6 +1289,8 @@ void OnPresent(DeviceData& data, IDXGISwapChain* swapchain)
    game.display_mapped = false;
    game.fg_inputs = false;
    game.ui_started = false;
+   game.glow_drawn = false;
+   game.gui_canvas.Reset();
 
    msaa_shown = game.msaa;
    sr_active_shown = game.sr_active;
@@ -1459,17 +1514,6 @@ const Setting SETTINGS[] = {
       .live = true,
    },
    {
-      .key = "HighlightsDesaturation",
-      .label = "Highlights Desaturation",
-      .tooltip = "How far the brightest sources fade to neutral white, HDR only (0 = keep color at any brightness).",
-      .category = "Grade",
-      .game_table = "Grade",
-      .default_value = 0.f,
-      .range = Range{0.f, 1.f},
-      .source = Binding{&cb_luma_global_settings.GameSettings.HighlightsDesaturation},
-      .live = true,
-   },
-   {
       .key = "LumaBloomEnable",
       .label = "Luma Bloom Enable",
       .tooltip = "Replaces the game's bloom with a higher resolution one (the same look, without its blocky, flickering glow).",
@@ -1626,7 +1670,7 @@ constexpr std::string_view DESCRIPTION =
    "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
    "Thanks to the Luma team and contributors.\n"
    "If you enjoy it, consider donating.";
-constexpr std::string_view CREDITS[] = {"DristoforColumb", "RenoDX (HDR tonemap method)", "MacLeod-Boynton hue emulation (RenoDX)", "SMAA (Iryoku)", "AMD FidelityFX (RCAS + FSR)", "NVIDIA NGX (DLSS)", "Intel XeSS", "dgVoodoo2 by Dege (DirectX 9 -> 11 wrapper, required)"};
+constexpr std::string_view CREDITS[] = {"DristoforColumb", "RenoDX (HDR tonemap method)", "SMAA (Iryoku)", "AMD FidelityFX (RCAS + FSR)", "NVIDIA NGX (DLSS)", "Intel XeSS", "dgVoodoo2 by Dege (DirectX 9 -> 11 wrapper, required)"};
 constexpr Game::Link LINKS[] = {{"Buy DristoforColumb a Coffee on ko-fi", "https://ko-fi.com/dristoforcolumb"}, {"Join our \"HDR Den\" Discord", "https://discord.gg/J9fM3EVuEZ"}, {"Contribute on Github", "https://github.com/Filoppi/Luma-Framework"}};
 } // namespace
 
@@ -1699,6 +1743,7 @@ void Luma::Game::Init()
    Trace::RegisterCounter("ui.display_maps", &last_counters.display_maps);
    Trace::RegisterCounter("ui.finished_frames", &last_counters.finished_frames);
    Trace::RegisterCounter("ui.hidden_draws", &last_counters.hidden_ui_draws);
+   Trace::RegisterCounter("ui.clamped_draws", &last_counters.gui_clamps);
    Trace::RegisterCounter("fg.ui_starts", &last_counters.ui_starts);
    Trace::RegisterCounter("fg.replayed_blits", &last_counters.replayed_blits);
    Trace::RegisterCounter("scene.camera", &last_counters.camera);

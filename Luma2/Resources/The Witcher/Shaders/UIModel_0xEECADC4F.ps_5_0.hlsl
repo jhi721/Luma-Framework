@@ -1,7 +1,7 @@
 // The Witcher EE lit material (normal map, specular lookup, cube reflection; dgVoodoo 2.87.3 ps_5_0 0xEECADC4F), seen drawing the
 // HUD's 3D wolf medallion after the post chain, straight into the canvas. Transcribed from the translated disassembly.
-// The 8-bit canvas clamped its output to [0, 1]. On the upgraded fp16 canvas its lighting reached -0.96 and 1.86 around the medallion
-// (Luma MCP readback). It draws after the UI boundary, so it keeps the 8-bit [0, 1] range like the rest of the HUD: highlights
+// The 8-bit canvas clamped its output to [0, 1]. On the upgraded fp16 canvas its lighting reached -0.96 and 1.86 around the medallion.
+// It draws after the UI boundary, so it keeps the 8-bit [0, 1] range like the rest of the HUD: highlights
 // above 1 would land above UI Paper White.
 
 #include "Includes/Compat/DgVoodoo.hlsl" // DGV_MAIN_SIGNATURE_CENTROID, ApplyDgvMask, DgvAlphaTest

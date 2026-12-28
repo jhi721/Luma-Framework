@@ -117,7 +117,10 @@ bool Count([[maybe_unused]] Method method, bool same)
    const bool drop = same && Enabled;
 #if DEVELOPMENT
    Totals& totals = counts[size_t(method)];
-   ++(drop ? totals.dropped : totals.forwarded);
+   if (drop)
+      totals.dropped++;
+   else
+      totals.forwarded++;
 #endif
    return drop;
 }
@@ -137,14 +140,14 @@ bool DropConstants(Method method, float (&stored)[Registers][4], std::bitset<Reg
 {
    if (!data || start >= Registers || count > Registers - start)
       return false;
-   bool same = true;
-   for (UINT i = 0; i < count && same; i++)
-      same = valid[start + i];
-   same = same && std::memcmp(stored[start], data, count * sizeof(stored[0])) == 0;
+   bool known = true;
+   for (UINT i = 0; i < count && known; i++)
+      known = valid[start + i];
+   const bool same = known && std::memcmp(stored[start], data, count * sizeof(stored[0])) == 0;
    if (!same)
    {
       std::memcpy(stored[start], data, count * sizeof(stored[0]));
-      for (UINT i = 0; i < count; i++)
+      for (UINT i = 0; i < count && !known; i++)
          valid[start + i] = true;
    }
    return Count(method, same);

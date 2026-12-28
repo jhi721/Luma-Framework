@@ -3,7 +3,7 @@
 #include <cstdint>
 
 // Drops the game's redundant D3D9 state calls before dgVoodoo translates them: D3DX effect passes re-apply their whole state, mostly with
-// the values already bound (about 70% of a frame's state calls, 2026-12-21). Hooks the device's methods (dgVoodoo's D3D9.dll).
+// the values already bound (about 70% of a frame's state calls). Hooks the device's methods (dgVoodoo's D3D9.dll).
 // A shadow of what the device holds skips a set that changes nothing. It's dropped whenever the device state changes outside the
 // filtered calls: Reset, a state block's Apply, another device, and every present (a device recreated at the same address keeps at most
 // one frame of stale filtering). Calls between BeginStateBlock and EndStateBlock are recorded, so they pass.

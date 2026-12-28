@@ -1,7 +1,7 @@
 // Writes the upscaler's device depth, a sharable R32_FLOAT copy of the scene's D24S8 for the SR bridge. Then the camera motion of the
 // texels no patched mesh draw wrote (Core's "Effects::MotionVectors": the sky, the unpatched draws), from the frame camera's reprojection
-// (column vectors, see "Includes/Effects/MotionVectorFill.hlsl"). Depth isn't reversed. With "reactive_enabled", it also writes FSR's and
-// Luma TAA's masks from what the alpha blended draws wrote.
+// (column vectors, see "Includes/Effects/MotionVectorFill.hlsl"). Depth isn't reversed. With "reactive_enabled", it also writes the
+// masks of FSR, XeSS and Luma TAA from what the alpha blended draws wrote.
 
 #include "Includes/Effects/MotionVectorFill.hlsl"
 #include "Includes/GameCBuffers.hlsl"
