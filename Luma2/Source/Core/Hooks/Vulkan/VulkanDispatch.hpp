@@ -19,6 +19,7 @@
 #include <vulkan/vulkan.h>
 
 #include "Hooks/Vulkan/VulkanFunctions.hpp"
+#include "Hooks/Vulkan/VulkanShaderSupport.hpp"
 
 namespace Luma {
 namespace Tracking {
@@ -220,6 +221,7 @@ struct DeviceCreation
    UpscalerFeatures supported_features; // Those the card has, on or not: FSR chooses its shaders by them
    bool shader_int16 = false;
    DescriptorModels descriptors;
+   ShaderSupport shaders;
 
    bool HasGraphics() const { return queue_families.size() > compute_families.size(); }
 

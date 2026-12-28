@@ -502,6 +502,15 @@ DeviceCreation GetCreation(const VkDeviceCreateInfo& info, VkPhysicalDevice phys
    creation.low_latency = std::ranges::contains(creation.extensions, VK_NV_LOW_LATENCY_2_EXTENSION_NAME) && creation.Has(UpscalerFeature::TimelineSemaphore) &&
       creation.Has(UpscalerFeature::PresentId) && instance_dispatch && instance_dispatch->enumerate_device_extension_properties &&
       HasLowLatency2(GetAvailableExtensions(physical_device, *instance_dispatch));
+   VkPhysicalDeviceProperties properties = {.apiVersion = VK_API_VERSION_1_0};
+   if (instance_dispatch && instance_dispatch->get_physical_device_properties)
+      instance_dispatch->get_physical_device_properties(physical_device, &properties);
+   // A device has no more than the version its instance asked for
+   const uint32_t api_version = instance_dispatch ? std::min(instance_dispatch->api_version, properties.apiVersion) : VK_API_VERSION_1_0;
+   VkPhysicalDeviceSubgroupProperties subgroups = {};
+   if (api_version >= VK_API_VERSION_1_1)
+      subgroups = GetProperties<VkPhysicalDeviceSubgroupProperties>(physical_device, *instance_dispatch, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES);
+   creation.shaders = GetShaderSupport(info, api_version, subgroups, properties.limits.maxFragmentOutputAttachments);
    if (!instance_dispatch)
       return creation;
    creation.descriptors = GetDescriptorModels(info, physical_device, *instance_dispatch);

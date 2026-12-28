@@ -16,6 +16,7 @@
 
 #include "Hooks/Vulkan/VulkanQueues.cpp"
 #include "Hooks/Vulkan/VulkanRequirements.cpp"
+#include "Hooks/Vulkan/VulkanShaderSupport.cpp"
 
 using namespace Luma;
 using Hooks::Vulkan::UpscalerFeature;
@@ -35,6 +36,7 @@ bool address_supported = true;
 bool storage_supported = true;
 std::vector<const char*> driver_extensions;
 uint32_t driver_revision = 2; // Of all of them
+uint32_t card_version = VK_API_VERSION_1_3;
 int failures = 0;
 
 const VkQueue GRAPHICS_QUEUE = reinterpret_cast<VkQueue>(uintptr_t(1)), COMPUTE_QUEUE = reinterpret_cast<VkQueue>(uintptr_t(2));
@@ -92,12 +94,19 @@ void VKAPI_CALL GetFeatures2(VkPhysicalDevice physical_device, VkPhysicalDeviceF
    }
 }
 
+void VKAPI_CALL GetProperties(VkPhysicalDevice, VkPhysicalDeviceProperties* properties)
+{
+   *properties = {.apiVersion = card_version, .limits = {.maxFragmentOutputAttachments = 5}};
+}
+
 void VKAPI_CALL GetProperties2(VkPhysicalDevice, VkPhysicalDeviceProperties2* properties)
 {
    for (auto* structure = static_cast<VkBaseOutStructure*>(properties->pNext); structure; structure = structure->pNext)
    {
       if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT)
          reinterpret_cast<VkPhysicalDeviceDescriptorBufferPropertiesEXT*>(structure)->bufferlessPushDescriptors = VK_TRUE;
+      if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES)
+         reinterpret_cast<VkPhysicalDeviceSubgroupProperties*>(structure)->supportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
    }
 }
 
@@ -144,6 +153,7 @@ Result Create(const void* chain, std::vector<const char*> extensions = {}, uint3
    const Hooks::Vulkan::InstanceDispatch dispatch = {
       .api_version = api_version,
       .get_instance_proc_addr = GetInstanceProc,
+      .get_physical_device_properties = GetProperties,
       .get_physical_device_features = GetFeatures,
       .get_physical_device_features2 = GetFeatures2,
       .enumerate_device_extension_properties = EnumerateExtensions,
@@ -704,6 +714,17 @@ int main()
    Check(!result.sample_shading_reported, "what the driver hasn't isn't asked for");
    Check(Create(nullptr).anisotropy_reported && Create(&features11).anisotropy_reported, "the same for a module's draw callbacks");
    Check(Create(nullptr).creation.pixel_shader_writes, "what its pixel shaders write needs a feature too");
+   Check(Create(nullptr).creation.shaders.pixel_shader_writes && Create(nullptr).creation.shaders.max_render_targets == 5, "patched shaders: what Luma turned on, and the card's limit");
+   {
+      // By an extension that both versions take in
+      const std::string wanted[] = {"SPV_EXT_shader_viewport_index_layer"};
+      const auto is_missing = [&] { return !Hooks::Vulkan::FindMissing(Create(nullptr, {}, VK_API_VERSION_1_2).creation.shaders, {}, wanted, {}).empty(); };
+      Check(!is_missing() && Create(nullptr, {}, VK_API_VERSION_1_1).creation.shaders.subgroup_stages == VK_SHADER_STAGE_COMPUTE_BIT, "patched shaders: the instance's version, with the card's subgroups");
+      card_version = VK_API_VERSION_1_1;
+      Check(is_missing(), "patched shaders: an older card's version");
+      card_version = VK_API_VERSION_1_3;
+      Check(Create(nullptr, {}, VK_API_VERSION_1_0).creation.shaders.subgroup_stages == 0, "patched shaders: no subgroups below Vulkan 1.1");
+   }
    needs.draws = false;
 
    VkPhysicalDeviceDescriptorBufferFeaturesEXT buffers = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT, .descriptorBuffer = VK_TRUE};

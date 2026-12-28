@@ -33,7 +33,8 @@ constexpr VkDeviceSize IMAGE_SIZE = VkDeviceSize(TARGET_SIZE) * TARGET_SIZE * 4 
 constexpr VkRect2D AREA = {{0, 0}, {TARGET_SIZE, TARGET_SIZE}};
 constexpr VkViewport VIEWPORT = {.width = TARGET_SIZE, .height = TARGET_SIZE, .maxDepth = 1.f};
 constexpr VkShaderStageFlagBits STAGES[] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
-constexpr const char* SHADERS[] = {"RecipesClampedPS", "RecipesCallbackPS", "RecipesResourcesPS", "RecipesUnknownPS", "RecipesCalls"};
+constexpr const char* SHADERS[] = {
+   "RecipesClampedPS", "RecipesCallbackPS", "RecipesResourcesPS", "RecipesUnknownPS", "RecipesOutputPS", "RecipesStoredPS", "RecipesGatherPS", "RecipesRefusedPS", "RecipesCalls"};
 
 struct Draw
 {

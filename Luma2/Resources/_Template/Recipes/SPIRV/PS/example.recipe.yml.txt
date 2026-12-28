@@ -25,9 +25,9 @@ steps:
     rule:
       # The color that gets into output 0 through a clamp to 0..1
       match:
-        op: saturate
+        opcode: saturate
         capture: clamped
         operands: [{ capture: color }]
         feeds: { output: 0, components: xyz }
       emit:
-        - { op: FMul, operands: [{ capture: color }, { constant: strength }], replace_captured: clamped }
+        - { opcode: FMul, operands: [{ capture: color }, { constant: strength }], replace_captured: clamped }

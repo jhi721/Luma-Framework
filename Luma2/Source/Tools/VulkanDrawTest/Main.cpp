@@ -1604,14 +1604,17 @@ void Luma::Game::Init()
       LumaLiveRules(LiveRules::None);
    }
    Effects::SMAA::SetFeatures({.t2x = true});
-   // RecipesTest.cpp's: "async", "sync" for the recipe that scales, or "callback"
+   // RecipesTest.cpp's: "async", "sync" for the recipes that scale and that write an output, or "callback"
    char recipes[16] = {};
    if (GetEnvironmentVariableA("LUMA_TEST_RECIPES", recipes, sizeof(recipes)) != 0)
    {
       if (std::string_view(recipes) == "callback")
          options.patching.patch_sync = &PatchBeforeRecipes;
       if (std::string_view(recipes) == "sync")
+      {
          Shaders::Patching::SetRecipeMode("PS/scale.recipe.yml", Shaders::Patching::Mode::Sync);
+         Shaders::Patching::SetRecipeMode("PS/output.recipe.yml", Shaders::Patching::Mode::Sync);
+      }
       Shaders::Patching::UseGlobalRecipe(Shaders::Patching::GlobalRecipes::REMOVE_OUTPUT_SATURATE);
       SetOptions(options);
       if (SplitsCalls())

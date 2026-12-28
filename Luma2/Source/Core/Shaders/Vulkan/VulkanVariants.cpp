@@ -1302,6 +1302,7 @@ void OnCreateDevice(VkDevice device)
       return;
    }
    state->applied_generation = GetGeneration(*store);
+   store->patching.support = dispatch->creation.shaders;
    state->store = std::move(store);
    state->has_textures = dispatch->textures != nullptr;
    state->follows_objects = dispatch->objects != nullptr;

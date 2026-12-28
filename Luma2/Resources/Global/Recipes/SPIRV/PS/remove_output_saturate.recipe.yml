@@ -15,7 +15,7 @@ steps:
     required: false
     rule:
       match:
-        op: saturate
+        opcode: saturate
         capture: clamped
         operands: [{ capture: color }]
         feeds: { output: 0, components: xyz }

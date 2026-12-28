@@ -1,0 +1,16 @@
+# The alpha of RecipesStoredPS, written after the shader's own write, which has no result
+version: 1
+meta:
+  name: Stored
+  default_enabled: false
+steps:
+  - kind: apply_rule
+    name: after_the_write
+    rewrite_mode: after
+    required: false
+    rule:
+      match:
+        opcode: Store
+        operands: [{ output: { location: 0 }, capture: color }, { opcode: FMul, operands: [{}, { constant: 11 }] }]
+      emit:
+        - { opcode: StoreOutput, operands: [{ capture: color, components: w }, { constant: 0.25 }] }

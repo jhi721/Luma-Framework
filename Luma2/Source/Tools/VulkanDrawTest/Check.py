@@ -299,11 +299,14 @@ def clear_shader_cache():
 
 
 DXP = os.path.join(os.environ.get("LumaDxpDir", ""), "x64", "Release", "bin", "dxp.exe")
-SHADERS_WITH_RECIPES = ("RecipesClampedPS", "RecipesCallbackPS", "RecipesResourcesPS", "RecipesUnknownPS", "RecipesCalls")
-SCALE, RESOURCES, UNKNOWN, BROKEN = (f"SPIRV/PS/{name}.recipe.yml" for name in ("scale", "resources", "unknown", "broken"))
+SHADERS_WITH_RECIPES = ("RecipesClampedPS", "RecipesCallbackPS", "RecipesResourcesPS", "RecipesUnknownPS", "RecipesOutputPS", "RecipesStoredPS", "RecipesGatherPS", "RecipesRefusedPS", "RecipesCalls")
+SCALE, RESOURCES, UNKNOWN, BROKEN, OUTPUT, STORED, GATHER, REFUSED = (f"SPIRV/PS/{name}.recipe.yml" for name in ("scale", "resources", "unknown", "broken", "output", "stored", "gather", "refused"))
 UNCLAMP = "Global/SPIRV/PS/remove_output_saturate.recipe.yml"
 # At the first texel, whose color is (0.5, 0.25, 1, 2)
-GAMES_TEXELS = {"RecipesClampedPS": (1, 0.75, 1, 1), "RecipesCallbackPS": (1.5, 0.75, 3, 6), "RecipesResourcesPS": (2.5, 1.25, 5, 10), "RecipesUnknownPS": (3.5, 1.75, 7, 14), "RecipesCalls": (1, 0.75, 1, 1)}
+GAMES_TEXELS = {"RecipesClampedPS": (1, 0.75, 1, 1), "RecipesCallbackPS": (1.5, 0.75, 3, 6), "RecipesResourcesPS": (2.5, 1.25, 5, 10), "RecipesUnknownPS": (3.5, 1.75, 7, 14),
+                "RecipesOutputPS": (4.5, 2.25, 9, 18), "RecipesStoredPS": (5.5, 2.75, 11, 22), "RecipesGatherPS": (6.5, 3.25, 13, 26), "RecipesRefusedPS": (7.5, 3.75, 15, 30), "RecipesCalls": (1, 0.75, 1, 1)}
+# With OUTPUT, STORED, GATHER and REFUSED
+NEWER_TEXELS = {"RecipesOutputPS": (2.25, 1.125, 4.5, 18), "RecipesStoredPS": (5.5, 2.75, 11, 0.25), "RecipesGatherPS": (1, 2, 2, 1)}
 
 
 def get_recipe_file(identity):
@@ -386,13 +389,14 @@ def start_recipes(settings, mode="async"):
 
 def check_recipes():
     """RecipesTest.exe's shaders with recipes that change while it runs, from the cache, before the first draw, and beside a callback"""
-    for shader in SHADERS_WITH_RECIPES:  # Unknown last: it's the only one Luma refuses
-        valid, changing = patch_offline(os.path.join(FOLDER, shader + ".spv"), [UNCLAMP, RESOURCES, SCALE, UNKNOWN])
-        wanted = {"RecipesClampedPS": [UNCLAMP, SCALE], "RecipesCallbackPS": [SCALE], "RecipesResourcesPS": [RESOURCES], "RecipesUnknownPS": [UNKNOWN], "RecipesCalls": [UNCLAMP, SCALE]}[shader]
+    for shader in SHADERS_WITH_RECIPES:
+        valid, changing = patch_offline(os.path.join(FOLDER, shader + ".spv"), [UNCLAMP, RESOURCES, SCALE, OUTPUT, STORED, GATHER, REFUSED, UNKNOWN])
+        wanted = {"RecipesClampedPS": [UNCLAMP, SCALE], "RecipesCallbackPS": [SCALE], "RecipesResourcesPS": [RESOURCES], "RecipesUnknownPS": [UNKNOWN],
+                  "RecipesOutputPS": [OUTPUT], "RecipesStoredPS": [STORED], "RecipesGatherPS": [GATHER], "RecipesRefusedPS": [REFUSED], "RecipesCalls": [UNCLAMP, SCALE]}[shader]
         if not check(f"{shader} is changed by its recipes", valid and changing == wanted, changing):
             return
     with open(get_recipe_file(BROKEN), "w") as file:
-        file.write("version: 1\nsteps:\n  - kind: apply_rule\n    name: broken\n    rule: { match: { op: NoSuchInstruction } }\n")
+        file.write("version: 1\nsteps:\n  - kind: apply_rule\n    name: broken\n    rule: { match: { opcode: NoSuchInstruction } }\n")
     dumps = os.path.join(FOLDER, "Luma", "Shaders", "Dump")
     shutil.rmtree(dumps, ignore_errors=True)
 
@@ -401,7 +405,7 @@ def check_recipes():
         are_texels("the first frame without recipes", ask_texels())
         state = expect("the patches", "patch_state")
         recipes = {recipe["identity"]: recipe for recipe in state.get("recipes", [])}
-        check("Vulkan's recipes are listed, with the global one", set(recipes) == {SCALE, RESOURCES, UNKNOWN, BROKEN, UNCLAMP} and all(recipe["shader_model"] == "SPIRV" and recipe.get("stage") == "PS" for recipe in recipes.values()), recipes)
+        check("Vulkan's recipes are listed, with the global one", set(recipes) == {SCALE, RESOURCES, UNKNOWN, BROKEN, OUTPUT, STORED, GATHER, REFUSED, UNCLAMP} and all(recipe["shader_model"] == "SPIRV" and recipe.get("stage") == "PS" for recipe in recipes.values()), recipes)
         check("the broken one says why", "NoSuchInstruction" in recipes.get(BROKEN, {}).get("error", "") and state.get("broken_recipes") == 1, recipes.get(BROKEN))
         # What's refused changes nothing: a wrong name, value, or none, beside a right switch
         for problem, args in (("has no env 'nothing'", {"env": "nothing", "value": "1"}), ("'text' isn't a", {"env": "strength", "value": "text"}), ("'env' takes a 'value'", {"env": "strength"})):
@@ -431,6 +435,12 @@ def check_recipes():
         expect_texels("a texture that isn't Luma's: the game's shader", **resources)
         check("why", 'No texture named "nothing_of_lumas"' in get_patch(state, "RecipesUnknownPS").get("error", ""), get_patch(state, "RecipesUnknownPS"))
         set_recipe(UNKNOWN, enabled=False)
+        for recipe in (OUTPUT, STORED, GATHER, REFUSED):
+            state = set_recipe(recipe, enabled=True)
+        expect_texels("an output written at the end, one after the shader's write, and a gather. The game's shader for what the device can't", **resources, **NEWER_TEXELS)
+        check("why", "capability MinLod, which the game's device doesn't have (shaderResourceMinLod)" in get_patch(state, "RecipesRefusedPS").get("error", ""), get_patch(state, "RecipesRefusedPS"))
+        for recipe in (OUTPUT, STORED, GATHER, REFUSED):
+            set_recipe(recipe, enabled=False)
 
         expect("an unload", "reload_patches", unload=True)
         expect_texels("the game's shaders after it")
@@ -438,7 +448,7 @@ def check_recipes():
         set_recipe(UNKNOWN, enabled=True)
         set_recipe(UNKNOWN, enabled=False)
         with open(get_recipe_file(BROKEN), "w") as file:
-            file.write("version: 1\nsteps:\n  - kind: apply_rule\n    name: seventh\n    rule:\n      match: { op: FMul, capture: product, operands: [{ capture: color }, { constant: 7 }] }\n"
+            file.write("version: 1\nsteps:\n  - kind: apply_rule\n    name: seventh\n    rule:\n      match: { opcode: FMul, capture: product, operands: [{ capture: color }, { constant: 7 }] }\n"
                        "      emit: [{ capture: color, replace_captured: product }]\n    required: false\n")
         with open(get_recipe_file(SCALE)) as file:
             scale = file.read()
@@ -456,17 +466,20 @@ def check_recipes():
         check("the last job took it from the cache", reports[0].get("cached"), reports)
     check_app_log()
     patched = [file for file in os.listdir(dumps) if ".patched." in file] if os.path.isdir(dumps) else []
-    check("the patched shaders were dumped", len(patched) == 5 and all(file.endswith(".ps_spirv.spv") for file in patched), patched)
+    check("the patched shaders were dumped", len(patched) == 8 and all(file.endswith(".ps_spirv.spv") for file in patched), patched)
     for file in patched:
         is_valid(os.path.join(dumps, file))
 
-    print("  a second start, the recipe that scales before the first draw:")
-    enabled = "".join(f'[Recipes."{identity}"]\nEnabled = true\n{more}' for identity, more in ((SCALE, "strength = 3.5\n"), (UNCLAMP, ""), (RESOURCES, "")))
+    print("  a second start, the recipes that scale and that write an output before the first draw:")
+    enabled = "".join(f'[Recipes."{identity}"]\nEnabled = true\n{more}' for identity, more in ((SCALE, "strength = 3.5\n"), *((recipe, "") for recipe in (UNCLAMP, RESOURCES, OUTPUT, STORED, GATHER, REFUSED))))
+    resources |= NEWER_TEXELS
     with start_recipes(enabled, "sync"):
-        are_texels("its first frame", ask_texels(), RecipesClampedPS=(1, 0.875, 1, 1), RecipesCallbackPS=(1.75, 0.875, 3.5, 7), RecipesCalls=(1, 0.875, 1, 1))
+        are_texels("its first frame", ask_texels(), RecipesClampedPS=(1, 0.875, 1, 1), RecipesCallbackPS=(1.75, 0.875, 3.5, 7), RecipesCalls=(1, 0.875, 1, 1), RecipesOutputPS=NEWER_TEXELS["RecipesOutputPS"])
         expect_texels("the whole chain after it", **resources)
         state = expect("the patches", "patch_state")
         check("the chain came from the cache", all(get_patch(state, shader).get("cached") for shader in SHADERS_WITH_RECIPES[:3]), state.get("shaders"))
+        refused = get_patch(state, "RecipesRefusedPS")
+        check("what the device can't is refused from the cache too", refused.get("cached") and "MinLod" in refused.get("error", "") and not refused.get("patched"), refused)
     check_app_log()
 
     print("  beside a callback:")
@@ -525,11 +538,11 @@ def check_recipes_publishing():
         are_texels(name, found, **changed)
         check("the app's own checks", app.returncode == 0 and "\n0 failures" in "\n" + rest, rest)
 
-    if not all(patch_offline(os.path.join(FOLDER, shader + ".spv"), [UNCLAMP, RESOURCES, SCALE])[0] for shader in SHADERS_WITH_RECIPES):
+    if not all(patch_offline(os.path.join(FOLDER, shader + ".spv"), [UNCLAMP, RESOURCES, SCALE, OUTPUT, STORED, GATHER, REFUSED])[0] for shader in SHADERS_WITH_RECIPES):
         return
     run("no recipe is on", "")
-    run("the recipes that the settings have on", "".join(f'[Recipes."{identity}"]\nEnabled = true\n' for identity in (SCALE, UNCLAMP, RESOURCES)),
-        RecipesClampedPS=(2.5, 1.25, 5, 1), RecipesCallbackPS=(2.5, 1.25, 5, 10), RecipesCalls=(2.5, 1.25, 5, 1), RecipesResourcesPS=(160, 3, 0.375, 10))
+    run("the recipes that the settings have on", "".join(f'[Recipes."{identity}"]\nEnabled = true\n' for identity in (SCALE, UNCLAMP, RESOURCES, OUTPUT, STORED, GATHER, REFUSED)),
+        RecipesClampedPS=(2.5, 1.25, 5, 1), RecipesCallbackPS=(2.5, 1.25, 5, 10), RecipesCalls=(2.5, 1.25, 5, 1), RecipesResourcesPS=(160, 3, 0.375, 10), **NEWER_TEXELS)
 
 
 def get_frame_generation(provider):
