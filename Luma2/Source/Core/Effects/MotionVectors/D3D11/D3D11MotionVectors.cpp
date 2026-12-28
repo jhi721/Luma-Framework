@@ -1546,8 +1546,7 @@ void FindPreviousDraw(State& state, ShaderHashes hashes, const DrawArguments& ar
    const std::optional<ObjectTransform> transform = ReadTransform(state, vertex_shader, constants);
    state.stats.untransformed += !transform;
    SceneObject object = {.transform = transform.value_or(ObjectTransform{})};
-   const bool frame_camera = IsDrawnWithFrameCamera(state, vertex_shader, *constants);
-   if (frame_camera && config.pre_view_translation_row != Patch::Layout::NO_ROW)
+   if (config.pre_view_translation_row != Patch::Layout::NO_ROW && IsDrawnWithFrameCamera(state, vertex_shader, *constants))
       ApplyPreViewTranslation(state, vertex_shader, *constants, object.transform);
 
    // Last frame's list outlives the draw (the previous objects only change at the next frame start)
@@ -1574,7 +1573,7 @@ void FindPreviousDraw(State& state, ShaderHashes hashes, const DrawArguments& ar
       previous.object_matched = true;
       state.stats.matched++;
    }
-   else if (state.previous_camera && frame_camera)
+   else if (state.previous_camera && IsDrawnWithFrameCamera(state, vertex_shader, *constants))
    {
       previous.upload = &MakeCameraOnlyConstants(state, vertex_shader, *constants);
       state.stats.camera_only++;
@@ -1702,7 +1701,7 @@ bool DrawWithMotionVectors(State& state, const Game::D3D11::Call& call, ShaderHa
    // An unmatched alpha blended draw (particles: their vertices are rewritten every frame, so no draw key repeats) has the camera motion
    // only, not its own: it also writes the reactive mask, as its motion vectors are wrong (AMD's FSR manual). Matched ones (hair) move
    // right and stay unmasked.
-   bool masked = blended && !previous.object_matched && state.reactive_target_rtv && config.mask_unmatched_blended && config.mask_unmatched_blended(*call.device_data) && !IsDepthWritingBlendUnmasked(state);
+   bool masked = blended && !previous.object_matched && state.reactive_target_rtv && config.mask_unmatched_blended && !IsDepthWritingBlendUnmasked(state) && config.mask_unmatched_blended(*call.device_data);
    if (masked)
    {
       const PatchedPixelShader& mask_shader = GetPatchedPixelRecord(state, hashes.pixel, PixelPatch::BlendedMask);
@@ -1774,16 +1773,20 @@ PixelPatch GetMaskPatch(State& state, const DeviceData& device_data, const Targe
       return PixelPatch::Count;
    if (targets.rtvs[0] != state.scene_rtv && (!config.second_scene_reactive || targets.rtvs[0] != state.second_scene_rtv))
       return PixelPatch::Count;
-   if (!config.reactive_mask_used || !config.reactive_mask_used(device_data))
+   if (!config.reactive_mask_used)
       return PixelPatch::Count;
+   // The game's callback last: it can take the upscaler's lock, and most draws write no mask
    ClassifyBoundBlend(state);
    if (config.get_mask_patch)
-      return config.get_mask_patch(state.blend_desc, pixel_shader_hash, state.bound_states.DepthWritten());
+      return config.reactive_mask_used(device_data) ? config.get_mask_patch(state.blend_desc, pixel_shader_hash, state.bound_states.DepthWritten()) : PixelPatch::Count;
    // Without a stencil test: UE3's additive light passes test it (its light channels), its translucents don't
-   if (config.additive_one_mask && state.additive_one && !state.bound_states.StencilTested())
-      return PixelPatch::MaskAdditiveOne;
-   if (state.reactive_blend == ReactiveBlend::None || IsDepthWritingBlendUnmasked(state))
+   const bool additive_one = config.additive_one_mask && state.additive_one && !state.bound_states.StencilTested();
+   if (!additive_one && (state.reactive_blend == ReactiveBlend::None || IsDepthWritingBlendUnmasked(state)))
       return PixelPatch::Count;
+   if (!config.reactive_mask_used(device_data))
+      return PixelPatch::Count;
+   if (additive_one)
+      return PixelPatch::MaskAdditiveOne;
    return state.reactive_blend == ReactiveBlend::Additive ? PixelPatch::MaskAdditive : PixelPatch::MaskAlpha;
 }
 
