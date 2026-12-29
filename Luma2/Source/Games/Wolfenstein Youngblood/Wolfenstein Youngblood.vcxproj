@@ -14,6 +14,7 @@
     <UseLumaDXP>false</UseLumaDXP>
     <UseLumaSpirv>true</UseLumaSpirv>
     <UseLumaNGX>true</UseLumaNGX>
+    <UseLumaRayReconstruction>true</UseLumaRayReconstruction>
     <UseLumaFSR>false</UseLumaFSR>
     <UseLumaFSR4>true</UseLumaFSR4>
     <UseLumaXeSS>true</UseLumaXeSS>
@@ -37,6 +38,8 @@
   <ItemGroup>
     <ClCompile Include="Main.cpp" />
     <ClInclude Include="AdaptiveScale.hpp" />
+    <ClInclude Include="AlbedoPatch.hpp" />
+    <ClInclude Include="RayJitterPatch.hpp" />
     <ClInclude Include="AmbientOcclusion.hpp" />
     <ClInclude Include="Engine.hpp" />
     <ClInclude Include="PauseState.hpp" />

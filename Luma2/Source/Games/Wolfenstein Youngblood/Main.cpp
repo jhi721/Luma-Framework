@@ -1,5 +1,6 @@
 #include "Luma.hpp"
 #include "AdaptiveScale.hpp"
+#include "AlbedoPatch.hpp"
 #include "AmbientOcclusion.hpp"
 #include "Draw/Draw.hpp"
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
@@ -11,6 +12,7 @@
 #include "Engine.hpp"
 #include "NativeDlss.hpp"
 #include "PauseState.hpp"
+#include "RayJitterPatch.hpp"
 #include "ResolutionScale.hpp"
 #include "Resources/ResourceUpgrades.hpp"
 #include "ScaledShaders.hpp"
@@ -86,6 +88,10 @@ struct Luma::Game::GameDeviceData
    std::optional<AoRequest> occlusion;
    Youngblood::AoHistory occlusion_history;
    uint64_t occlusion_retry_frame = 0; // The game's SSDO draws until then, after a pass that failed
+   Image albedo; // The scene's, from the environment's light to the composite
+   uint64_t albedo_frame = 0;
+   Math::uint2 guides_size; // Of the scene in Ray Reconstruction's guides, from the composite to the TAA. An x of 0: this frame has none.
+   bool has_blur_guide = false; // This frame has the one of the depth of field
    bool replaces_smaa = false; // From the game's SMAA edges to its blend
    uint64_t upscaled_frame = 0; // 0: never
    uint64_t generation_frame = 0; // The last one with frame generation's inputs, 0: never
@@ -96,6 +102,7 @@ struct Luma::Game::GameDeviceData
    Math::uint2 reactivity_size; // Of the scene in it
    VkImage depth_of_field_scene = VK_NULL_HANDLE; // What the depth of field drew into this frame, null without it
    uint64_t scene_copy = 0; // The name of that image's copy from before it, 0 without one
+   std::atomic<uint32_t> fallbacks = 0; // The TAAs in a row that the game drew in place of an upscaler
    VkImage accumulation = VK_NULL_HANDLE; // The TAA's target in the last upscaled frame below 100%
    Math::float2 upscaled_fraction; // Of the output, the scene of that frame
 
@@ -113,6 +120,7 @@ constexpr std::string_view DESCRIPTION =
    "Set Anti Aliasing in the game's video settings to TSSAA (8TX) for DLSS, FSR, XeSS and Luma TAA, or to SMAA for Luma's SMAA, and enable Directional Occlusion for XeGTAO.\n"
    "Luma's DLSS takes the place of the game's own, which stays off while Luma is installed.\n"
    "Leave Deferred Rendering off in the game's video settings: Luma doesn't support it. Ray Tracing works, and turns it off by itself.\n"
+   "With Ray Tracing, DLSS Ray Reconstruction can replace the game's blur of the reflections.\n"
    "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
    "Thanks to the Luma team and contributors.";
 constexpr std::string_view CREDITS[] = {"DristoforColumb", "SMAA (Iryoku)", "XeGTAO (Intel)", "AMD FidelityFX (RCAS + FSR)", "NVIDIA NGX (DLSS)", "Intel XeSS"};
@@ -137,7 +145,9 @@ constexpr std::array<uint32_t, 2> NATIVE_DLSS_CS = {0xA9C7A932, 0x7879F5D3}; // 
 // At low, medium and high quality
 constexpr std::array<uint32_t, 6> SSDO_CS = {0xAF2AFFB4, 0xB4BA8F3A, 0x1501BAE4, 0x0C28DFD3, 0xB7078CCA, 0xC207B222};
 constexpr std::array<uint32_t, 3> SSDO_TAA = {0x124039C2, 0x221FDD15, 0x2773CCA0};
-constexpr std::array<uint32_t, 4> DEFERRED_COMPOSITE_CS = {0xAF4F670A, 0xCA9B6979, 0x2C297483, 0x926CEA19}; // With ray traced reflections the last one. The only reader of the SSDO, in forward rendering too
+constexpr uint32_t TRACED_COMPOSITE_CS = 0x926CEA19;
+constexpr std::array<uint32_t, 4> DEFERRED_COMPOSITE_CS = {0xAF4F670A, 0xCA9B6979, 0x2C297483, TRACED_COMPOSITE_CS}; // With ray traced reflections the last one. The only reader of the SSDO, in forward rendering too
+constexpr std::array<uint32_t, 3> ENVIRONMENT_PROBES_CS = {0xF14CB11B, 0x22C8E20E, 0x95CB39C8}; // Between the opaque scene and the composite
 // The game's SMAA, after the tonemap: from its image into another one, which the final pass reads then
 constexpr std::array<uint32_t, 2> SMAA_EDGES = {0x822E99BC, 0xF815700F};
 constexpr std::array<uint32_t, 1> SMAA_WEIGHTS = {0x2BEC8514};
@@ -172,12 +182,22 @@ std::optional<std::vector<uint8_t>> PatchScene(ShaderStage stage, uint32_t hash,
 {
    if (stage != ShaderStage::Pixel || !Youngblood::MayCountPixels(hash))
       return std::nullopt;
-   const std::optional<std::vector<uint32_t>> words = Youngblood::PatchScaledShader(Shaders::Spirv::GetWords(code), hash);
+   std::optional<std::vector<uint32_t>> words = Youngblood::PatchScaledShader(Shaders::Spirv::GetWords(code), hash);
+   if (std::optional<std::vector<uint32_t>> with_albedo = Youngblood::PatchAlbedo(words ? std::span<const uint32_t>(*words) : Shaders::Spirv::GetWords(code), hash))
+      words = std::move(with_albedo);
    if (!words)
       return ClampScene(hash, code);
-   const std::span<const uint8_t> scaled(reinterpret_cast<const uint8_t*>(words->data()), words->size() * sizeof(uint32_t));
-   std::optional<std::vector<uint8_t>> clamped = ClampScene(hash, scaled);
-   return clamped ? std::move(clamped) : std::optional(std::vector(scaled.begin(), scaled.end()));
+   const std::span<const uint8_t> patched(reinterpret_cast<const uint8_t*>(words->data()), words->size() * sizeof(uint32_t));
+   std::optional<std::vector<uint8_t>> clamped = ClampScene(hash, patched);
+   return clamped ? std::move(clamped) : std::optional(std::vector(patched.begin(), patched.end()));
+}
+
+std::optional<std::vector<uint32_t>> PatchRays(uint32_t hash, std::span<const uint32_t> code)
+{
+   std::optional<std::vector<uint32_t>> patched = Youngblood::PatchRayJitter(code, hash);
+   if (!patched && std::ranges::contains(Youngblood::RAY_SHADERS, hash))
+      Log::Warning("Youngblood: the rays of {:08X} don't follow the jitter for Ray Reconstruction, the shader isn't as expected", hash);
+   return patched;
 }
 
 // Not the atlases of the light on particles, 4096x2048 or 8192x4096: twice the memory for nothing anyone can see
@@ -195,6 +215,8 @@ struct LastDraws
    std::atomic<uint32_t> shading_rate = UINT32_MAX / 2;
    std::atomic<uint32_t> occlusion = 0; // The SSDO, off in the game's settings if only the composite draws
    std::atomic<uint32_t> composite = UINT32_MAX / 2;
+   std::atomic<uint32_t> traced_composite = UINT32_MAX / 2; // With ray traced reflections
+   std::atomic<bool> is_composite_traced = false; // In the last frames that had one, however long ago: a loading screen, a video or the menu has none
    std::atomic<uint32_t> native_dlss = UINT32_MAX / 2;
 } last_draws;
 
@@ -279,6 +301,21 @@ struct
    std::atomic<float> async_post_process = -1.f; // The engine's variable in the last frame, -1: not known
 } frame_generation;
 
+std::atomic<uint32_t> guided_frames = 0; // With Ray Reconstruction's guides
+
+// DLSS Ray Reconstruction, only for what it can denoise
+bool DenoisesReflections()
+{
+   return last_draws.is_composite_traced && SR::IsRayReconstructionActive();
+}
+
+#if DEVELOPMENT
+int32_t RRRayJitter = 1, RROpaqueColor = 1, RRBlurGuide = 1; // 0 or 1
+int32_t RRMatrices = 0; // MatrixOrder
+#else
+constexpr int32_t RRRayJitter = 1, RROpaqueColor = 1, RRBlurGuide = 1;
+#endif
+
 // Turned on during a session, it only starts with the next one: until then nothing would read its images
 bool CanGenerate()
 {
@@ -314,6 +351,8 @@ struct
    std::optional<Youngblood::Engine> engine; // From the first device on
    std::atomic<ScaleRefusal> refusal = ScaleRefusal::None;
    std::atomic<bool> adaptive = false; // The game's setting
+   std::atomic<bool> has_variables = false; // The one below is known
+   std::atomic<bool> can_upscale = false; // By the game's settings
    std::atomic<SR::Type> upscaler = SR::Type::None; // At the last present
    std::mutex mutex;
    EngineScale asked; // From the engine's main thread. Guarded by "mutex".
@@ -430,6 +469,8 @@ void OnEngineFrame()
    }
    const bool adaptive = cvars.IsAdaptive();
    scaling.adaptive = adaptive;
+   scaling.can_upscale = cvars.CanUpscale();
+   scaling.has_variables = true;
    const Math::uint2 size = scaling.output_size;
    const SR::Type upscaler = scaling.upscaler;
    // Not before a TAA that Luma saw. At 100% too: the engine's own scale would leave nothing to upscale to.
@@ -445,6 +486,13 @@ void OnEngineFrame()
       if (adaptive)
          asked.min_fraction = Youngblood::FindFractions(size, AdaptiveMinScale);
       wanted = Youngblood::GetWanted({.fraction = asked.fraction, .ratio_bias = std::log2(held_ratio), .mip_bias = asked.mip_bias, .adaptive = adaptive, .query_threshold = control.GetOwn(cvars, Youngblood::CVar::QueryThreshold)});
+   }
+   if (DenoisesReflections())
+   {
+      asked.jitter_phases = Youngblood::RAY_JITTER_PHASES; // NVIDIA's least at any scale, and the engine's most
+      wanted[size_t(Youngblood::CVar::ShadingRate)] = 0.f; // It needs each pixel's own guides
+      if (RRRayJitter != 0)
+         wanted[size_t(Youngblood::CVar::ReflectionsBlurRadius)] = Youngblood::MarkRayJitter(control.GetOwn(cvars, Youngblood::CVar::ReflectionsBlurRadius));
    }
    if (!upscales || !adaptive)
    {
@@ -670,28 +718,126 @@ Image DrawAmbientOcclusion(const Call& call, AoRequest request, Image depth)
    return *visibility;
 }
 
-// "DeferredComposite_*.hlsl" tells Luma's occlusion from the game's by its size
+// The forward shaders' own is black, "AlbedoPatch.hpp" has them write it
+DrawResult KeepAlbedo(const Call& call)
+{
+   auto& game = *call.device_data->game;
+   game.albedo = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, 3);
+   game.albedo_frame = call.device_data->GetFrameInfo().timing.frame_index;
+   return DrawResult::None;
+}
+
+struct CompositeConstants
+{
+   std::array<Math::float4, 24> view;
+   Math::float4 instance;
+};
+
+constexpr size_t COMPOSITE_REFLECTIONS = 3; // Of the view's. x: on
+constexpr size_t COMPOSITE_SCALE = 7;
+
+constexpr std::array<std::pair<uint64_t, VkFormat>, 4> GUIDES = {{
+   {"youngblood_diffuse_albedo"_h, VK_FORMAT_R16G16B16A16_SFLOAT},
+   {"youngblood_specular_albedo"_h, VK_FORMAT_R16G16B16A16_SFLOAT},
+   {"youngblood_normals_roughness"_h, VK_FORMAT_R16G16B16A16_SFLOAT},
+   {"youngblood_hit_distance"_h, VK_FORMAT_R32_SFLOAT},
+}};
+constexpr std::array<uint64_t, GUIDES.size()> GUIDE_TAGS = {DB::Sr::DIFFUSE_ALBEDO, DB::Sr::SPECULAR_ALBEDO, DB::Sr::NORMALS_ROUGHNESS, DB::Sr::SPECULAR_HIT_DISTANCE};
+
+// Whether an upscaler will draw the frame whose composite reads `scale`: the game's TAA needs the game's blur of the reflections. A single frame of it, as
+// at another scale's first one, doesn't end Ray Reconstruction: plain DLSS would have to be made for the next one.
+bool ExpectsUpscaler(const Game::GameDeviceData& game, const Math::float4& scale)
+{
+   constexpr uint32_t MAX_FALLBACKS = 2;
+   if (game.fallbacks >= MAX_FALLBACKS || (Youngblood::IsScaled({scale.x, scale.y}) && !Youngblood::IsLumaScale(scale)))
+      return false;
+   return scaling.has_variables ? scaling.can_upscale.load() : last_draws.taa < RECENT_PRESENTS;
+}
+
+// Ray Reconstruction's guides, from what the composite reads. The scene's size in them, an x of 0 without them.
+Math::uint2 DrawGuides(const Call& call, CompositeConstants* constants)
+{
+   auto& game = *call.device_data->game;
+   const Image last_albedo = std::exchange(game.albedo, {});
+   // The game may record a frame before the last one's present
+   if (call.device_data->GetFrameInfo().timing.frame_index - game.albedo_frame > 1 || !ReadConstants(call, 0, &constants->view) || !ReadConstants(call, 1, &constants->instance))
+      return {};
+   const Math::float4& scale = constants->view[COMPOSITE_SCALE];
+   if (!ExpectsUpscaler(game, scale))
+      return {};
+   const auto find = [&call](uint32_t set, uint32_t binding) { return DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, set, binding); };
+   Image depth = find(0, 3);
+   const Math::uint2 full_size = GetSize2D(depth);
+   depth.range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+   const std::array<Image, 5> sources = {depth, find(1, 3), find(1, 4), find(1, 5), FollowImage(call, last_albedo, full_size)};
+   if (!std::ranges::all_of(sources, [&](const Image& image) { return image && image.samples == VK_SAMPLE_COUNT_1_BIT && GetSize2D(image) == full_size; }))
+      return {};
+   const Math::uint2 size = Youngblood::GetSceneSize(full_size, {scale.x, scale.y});
+   Draw::Vulkan::ComputePass pass = {.shader = "Youngblood_RRGuides"_h, .inputs = {.sources = sources, .constants = std::as_bytes(std::span(constants, 1))}, .groups = GetGroups(size)};
+   for (size_t i = 0; i < GUIDES.size(); i++)
+   {
+      const auto texture = GetTexture(call.device, GUIDES[i].first, size, GUIDES[i].second);
+      if (!texture)
+         return {};
+      pass.outputs[i] = *texture;
+   }
+   return Draw::Vulkan::DispatchCompute(call.command_buffer, pass) ? size : Math::uint2();
+}
+
+// "DeferredComposite_*.hlsl" tells Luma's occlusion from the game's by its size, and leaves out the game's blur of the reflections for Ray Reconstruction
 DrawResult DeferredComposite(const Call& call)
 {
    last_draws.composite = 0;
    auto& game = *call.device_data->game;
    const auto request = std::exchange(game.occlusion, std::nullopt);
-   if (!request)
-      return DrawResult::None;
-   if (const Image visibility = DrawAmbientOcclusion(call, *request, DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 0, 3)))
+   game.guides_size = {};
+   std::array<Draw::Vulkan::BindingOverride, 2> changes;
+   size_t count = 0;
+
+   CompositeConstants constants;
+   Math::uint2 guides_size;
+   game.has_blur_guide = false;
+   if (call.hashes[size_t(ShaderStage::Compute)] != TRACED_COMPOSITE_CS)
    {
-      const Draw::Vulkan::BindingOverride change = {.binding = 1, .image = visibility, .set = 1};
-      if (Draw::Vulkan::DrawOriginal(call, {&change, 1}))
-      {
-         ambient_occlusion.frames++;
-         SetAoFallback(AoFallback::None);
-         return DrawResult::Replaced;
-      }
+      // Another view of a frame with rays can be without them
+      if (last_draws.traced_composite >= RECENT_PRESENTS)
+         last_draws.is_composite_traced = false;
    }
-   game.occlusion_history.Drop();
-   game.occlusion_retry_frame = call.device_data->GetFrameInfo().timing.frame_index + Youngblood::AO_RETRY_FRAMES;
-   SetAoFallback(AoFallback::Failed);
-   return DrawResult::None;
+   else
+   {
+      last_draws.traced_composite = 0;
+      last_draws.is_composite_traced = true;
+      if (DenoisesReflections())
+         guides_size = DrawGuides(call, &constants);
+   }
+   if (guides_size.x != 0)
+   {
+      constexpr float WITHOUT_BLUR = 2.f;
+      constants.view[COMPOSITE_REFLECTIONS].x = WITHOUT_BLUR;
+      changes[count++] = {.binding = 0, .constants = std::as_bytes(std::span(constants.view))};
+   }
+   const Image visibility = request ? DrawAmbientOcclusion(call, *request, DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 0, 3)) : Image();
+   if (visibility)
+      changes[count++] = {.binding = 1, .image = visibility, .set = 1};
+
+   const bool drew = count > 0 && Draw::Vulkan::DrawOriginal(call, std::span(changes).first(count));
+   if (drew && guides_size.x != 0)
+   {
+      game.guides_size = guides_size;
+      guided_frames++;
+   }
+   if (drew && visibility)
+   {
+      ambient_occlusion.frames++;
+      SetAoFallback(AoFallback::None);
+   }
+   else if (request)
+   {
+      game.occlusion_history.Drop();
+      game.occlusion_retry_frame = call.device_data->GetFrameInfo().timing.frame_index + Youngblood::AO_RETRY_FRAMES;
+      SetAoFallback(AoFallback::Failed);
+   }
+   return drew ? DrawResult::Replaced : DrawResult::None;
 }
 
 // ---- SMAA, in place of the game's ----
@@ -927,6 +1073,33 @@ struct SceneInputs
    bool for_generation = false; // With the depth's copy that frame generation reads
 };
 
+#if DEVELOPMENT
+enum class MatrixOrder : int32_t
+{
+   Default,
+   FlippedY, // Of the clip space
+   Transposed,
+   Count,
+};
+
+constexpr std::array<std::string_view, size_t(MatrixOrder::Count)> MATRIX_LABELS = {"Default", "Clip Y flipped", "Transposed"};
+
+void ChangeMatrices(Camera* camera)
+{
+   constexpr size_t SIZE = 4;
+   for (size_t row = 0; row < SIZE; row++)
+   {
+      if (MatrixOrder(RRMatrices) == MatrixOrder::FlippedY)
+         camera->view_to_clip[row * SIZE + 1] *= -1.f;
+      for (size_t column = row + 1; column < SIZE && MatrixOrder(RRMatrices) == MatrixOrder::Transposed; column++)
+      {
+         for (float* const matrix : {camera->world_to_view, camera->view_to_clip})
+            std::swap(matrix[row * SIZE + column], matrix[column * SIZE + row]);
+      }
+   }
+}
+#endif
+
 // The motion vectors, and the tags of them, the depth and the camera. At 100% before an upscaler also the TAA's second target, which the motion
 // blur reads: below 100% "DrawUpscaled" draws it, without an upscaler the game's TAA.
 std::expected<SceneInputs, SrFallback> DrawSceneInputs(const Call& call, bool upscales, bool generates)
@@ -977,6 +1150,9 @@ std::expected<SceneInputs, SrFallback> DrawSceneInputs(const Call& call, bool up
    const Camera without_matrices = {.vert_fov = projection->vertical_fov, .near_plane = projection->near_plane, .far_plane = projection->far_plane};
    Camera camera = Youngblood::FindCamera(constants).value_or(without_matrices);
    camera.jitter_pixels = phase ? Youngblood::GetJitter(*phase) : Math::float2();
+#if DEVELOPMENT
+   ChangeMatrices(&camera);
+#endif
    // For frame generation alone, after a pause too: the upscaler has its own reset
    camera.camera_cut = generates && IsHistoryLost(game.generation_frame, frame);
    call.device_data->SetRenderRange(adaptive ? std::optional(RenderSizeRange{min_size, output_size}) : std::nullopt);
@@ -998,6 +1174,30 @@ std::expected<SceneInputs, SrFallback> DrawSceneInputs(const Call& call, bool up
       .for_generation = generates && has_copy};
 }
 
+// Ray Reconstruction's guide of the depth of field, from `scene` before anything else is drawn into it. Once per frame.
+void DrawBlurGuide(const Call& call, const Image& scene)
+{
+   auto& game = *call.device_data->game;
+   const Image sharp = FindLumaImage(call.device, "youngblood_scene_copy"_h);
+   if (game.has_blur_guide || RRBlurGuide == 0 || !sharp || GetSize2D(sharp) != GetSize2D(scene))
+      return;
+   const Math::uint2 size = GetSize2D(scene);
+   const auto guide = GetTexture(call.device, "youngblood_blur_guide"_h, size, VK_FORMAT_R16_SFLOAT);
+   const std::array<Image, 2> sources = {scene, sharp};
+   game.has_blur_guide = guide && Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "Youngblood_RRBlur"_h, .inputs = {.sources = sources}, .outputs = {*guide}, .groups = GetGroups(size)});
+}
+
+// Ray Reconstruction's color before the transparents, in the scene's format. Null if it couldn't be drawn.
+Image DrawOpaqueColor(const Call& call, const TaaImages& images, Math::uint2 size)
+{
+   if (images.opaque.format != images.scene.format)
+      return {};
+   const auto color = GetTexture(call.device, "youngblood_opaque_color"_h, size, images.scene.format);
+   const std::array<Image, 3> sources = {images.depth, images.opaque, images.scene};
+   const bool drew = color && Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "Youngblood_RROpaque"_h, .inputs = {.sources = sources}, .outputs = {*color}, .groups = GetGroups(size)});
+   return drew ? Image(*color) : Image();
+}
+
 SrFallback DrawSuperResolution(const Call& call, const SceneInputs& scene, VkImage depth_of_field_scene)
 {
    auto& game = *call.device_data->game;
@@ -1006,9 +1206,10 @@ SrFallback DrawSuperResolution(const Call& call, const SceneInputs& scene, VkIma
    const TaaImages& images = scene.images;
    if (game.jitter_phase < 0)
       return SrFallback::NoJitter;
-   // Never an upscaler with its own auto exposure
+   // Never an upscaler with its own auto exposure. Ray Reconstruction reads none: it draws the first frame after a loading screen too.
    const Image exposure = FindLumaImage(call.device, "youngblood_exposure"_h);
-   if (!exposure || IsHistoryLost(game.exposure_frame, frame))
+   const bool is_guided = std::exchange(game.guides_size, {}) == scene.render_size && DenoisesReflections();
+   if (!is_guided && (!exposure || IsHistoryLost(game.exposure_frame, frame)))
       return SrFallback::Exposure;
    const Math::uint2 output_size = GetSize2D(images.target);
    // The same one in every frame: the game alternates its TAA targets (DLSS Best Practices OUT-4)
@@ -1016,7 +1217,7 @@ SrFallback DrawSuperResolution(const Call& call, const SceneInputs& scene, VkIma
    if (!output)
       return SrFallback::Failed;
 
-   const Image mask = DrawsMask(call.device) ? DrawReactiveMask(call, images, scene.constants, exposure, scene.motion_vectors, scene.render_size, depth_of_field_scene) : Image();
+   const Image mask = exposure && DrawsMask(call.device) ? DrawReactiveMask(call, images, scene.constants, exposure, scene.motion_vectors, scene.render_size, depth_of_field_scene) : Image();
    if (UsesMask(call.device))
    {
       if (!mask)
@@ -1026,6 +1227,16 @@ SrFallback DrawSuperResolution(const Call& call, const SceneInputs& scene, VkIma
    DB::TagResource(commands, DB::Sr::COLOR, images.scene);
    DB::TagResource(commands, DB::Sr::EXPOSURE, exposure);
    DB::TagResource(commands, DB::Sr::OUTPUT, *output);
+   if (is_guided)
+   {
+      for (size_t i = 0; i < GUIDES.size(); i++)
+         DB::TagResource(commands, GUIDE_TAGS[i], FindLumaImage(call.device, GUIDES[i].first));
+      if (depth_of_field_scene == images.scene.image && game.scene_copy != 0)
+         DrawBlurGuide(call, images.scene);
+      // Null without one: the game may record two frames between two presents, and the first one's wouldn't be this one's
+      DB::TagResource(commands, DB::Sr::DEPTH_OF_FIELD, game.has_blur_guide ? FindLumaImage(call.device, "youngblood_blur_guide"_h) : Image());
+      DB::TagResource(commands, DB::Sr::COLOR_BEFORE_TRANSPARENCY, RROpaqueColor != 0 ? DrawOpaqueColor(call, images, scene.render_size) : Image());
+   }
    const bool reset = IsHistoryLost(game.upscaled_frame, frame);
    if (!SR::Draw(commands, {.output_size = output_size, .render_size = scene.render_size, .reset = reset}))
       return SrFallback::Failed;
@@ -1071,6 +1282,7 @@ DrawResult Taa(const Call& call)
    else if (upscales)
       fallback = DrawSuperResolution(call, *scene, depth_of_field_scene);
    game.sr_fallback = fallback;
+   game.fallbacks = fallback == SrFallback::None ? 0 : game.fallbacks + 1;
    if (scene && scene->for_generation)
    {
       game.generates = frame_generation.has_inputs = true;
@@ -1110,10 +1322,10 @@ DrawResult WaterVertices(const Call& call)
    return Draw::Vulkan::DrawOriginal(call, {&change, 1}) ? DrawResult::Replaced : DrawResult::None;
 }
 
-// It blurs the scene that the TAA reads next: keeps what the reactive mask compares from before it
+// It blurs the scene that the TAA reads next: keeps what the reactive mask and Ray Reconstruction's guide compare from before it
 DrawResult DepthOfField(const Call& call)
 {
-   if (!SR::IsActive() || !DrawsMask(call.device))
+   if (!SR::IsActive() || (!DrawsMask(call.device) && call.device_data->game->guides_size.x == 0))
       return DrawResult::None;
    auto& game = *call.device_data->game;
    const Image scene = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Pixel, 1, 1);
@@ -1123,12 +1335,16 @@ DrawResult DepthOfField(const Call& call)
    return DrawResult::None;
 }
 
-// The outlines go into that copy too, or the mask wouldn't have them in frames with depth of field
+// The guide has to be drawn before the outlines. They go into that copy too, or the mask wouldn't have them in frames with depth of field
 void AddOutlines(const Call& call)
 {
    auto& game = *call.device_data->game;
    const Image scene = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, 3);
-   if (!scene || scene.image != game.depth_of_field_scene || game.scene_copy != "youngblood_scene_copy"_h || !DrawsMask(call.device))
+   if (!scene || scene.image != game.depth_of_field_scene || game.scene_copy != "youngblood_scene_copy"_h)
+      return;
+   if (game.guides_size.x != 0)
+      DrawBlurGuide(call, scene);
+   if (!DrawsMask(call.device))
       return;
    const Image copy = FindLumaImage(call.device, game.scene_copy);
    const Image outlines = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, 2), exposure = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, 1);
@@ -1269,7 +1485,7 @@ void OnPresent(DeviceData& device_data, IDXGISwapChain*)
       device_data.SetRenderResolution(device_data.GetResolutions().output);
    const bool is_video = last_draws.video < RECENT_PRESENTS && last_draws.tonemap >= RECENT_PRESENTS;
    Resources::LumaCBuffers::cb_luma_global_settings.GameSettings.IsVideo = is_video ? 1.f : 0.f;
-   for (std::atomic<uint32_t>* const last : {&last_draws.tonemap, &last_draws.taa, &last_draws.video, &last_draws.shading_rate, &last_draws.occlusion, &last_draws.composite, &last_draws.native_dlss})
+   for (std::atomic<uint32_t>* const last : {&last_draws.tonemap, &last_draws.taa, &last_draws.video, &last_draws.shading_rate, &last_draws.occlusion, &last_draws.composite, &last_draws.traced_composite, &last_draws.native_dlss})
    {
       if (*last < UINT32_MAX / 2)
          ++*last;
@@ -1361,6 +1577,8 @@ void DrawSettings(DeviceData& device_data)
    }
    if (AmbientOcclusion != int32_t(Youngblood::AmbientOcclusion::Vanilla) && last_draws.composite < RECENT_PRESENTS && last_draws.occlusion >= RECENT_PRESENTS)
       warn("XeGTAO needs Directional Occlusion enabled in the game's video settings.");
+   if (SR::IsRayReconstructionActive() && last_draws.composite < RECENT_PRESENTS && last_draws.traced_composite >= RECENT_PRESENTS)
+      warn("DLSS Ray Reconstruction needs Ray Tracing enabled in the game's video settings.");
    if (last_draws.shading_rate < RECENT_PRESENTS)
       warn("NVIDIA Adaptive Shading is on and lowers the image's detail. Turn it off in the game's video settings.");
 }
@@ -1372,6 +1590,7 @@ void DrawDevelopment(DeviceData& device_data)
    const Camera camera = device_data.GetFrameInfo().camera;
    constexpr float DEGREES = 57.29578f;
    UI::Widgets::Property("Super Resolution", std::format("{} frames, {} resets, {} of the game's TAA, now because of: {}", sr_frames.upscaled.load(), sr_frames.resets.load(), sr_frames.fallback.load(), Youngblood::SR_FALLBACK_NAMES[size_t(game.sr_fallback.load())]));
+   UI::Widgets::Property("Ray Reconstruction", std::format("{}, {} frames with guides", SR::IsRayReconstructionActive() ? "on" : "off", guided_frames.load()));
    UI::Widgets::Property("Camera", std::format("phase {}, jitter {:.4f} {:.4f} px, vertical FOV {:.1f}, near {:.4f} m, far {:.0f} m", game.jitter_phase.load(), camera.jitter_pixels.x, camera.jitter_pixels.y, camera.vert_fov * DEGREES, camera.near_plane, camera.far_plane));
    const EngineScale asked = GetEngineScale();
    const Math::uint2 render_size = scaling.render_size, output_size = scaling.output_size;
@@ -1401,6 +1620,7 @@ void RegisterDevValues()
    Trace::RegisterCounter("scale.upscaled_frames", &sr_frames.upscaled);
    Trace::RegisterCounter("scale.fallback_frames", &sr_frames.fallback);
    Trace::RegisterCounter("scale.resets", &sr_frames.resets);
+   Trace::RegisterCounter("sr.guided_frames", &guided_frames); // With Ray Reconstruction's guides
    Trace::RegisterCounter("scale.occlusion_restarts", &ambient_occlusion.restarts);
    Trace::RegisterValue("scale.refusal", [] { return double(scaling.refusal.load()); }); // ScaleRefusal
 }
@@ -1560,6 +1780,55 @@ const Setting SETTINGS[] = {
       .range = Range{0.f, 1.f},
       .format = "%.2f",
       .source = Binding{&ReactiveChange},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RRRayJitter",
+      .label = "RR Ray Jitter",
+      .tooltip = "With Ray Reconstruction the reflections' rays follow the jitter. Off: the game's own offsets. Not saved.",
+      .category = "Anti-Aliasing",
+      .game_table = "AntiAliasing",
+      .visibility = Settings::Visibility::Development,
+      .default_value = true,
+      .source = Binding{&RRRayJitter},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RROpaqueColor",
+      .label = "RR Color Before Transparency",
+      .tooltip = "Ray Reconstruction's guide of the transparents, for the presets E and F. Not saved.",
+      .category = "Anti-Aliasing",
+      .game_table = "AntiAliasing",
+      .visibility = Settings::Visibility::Development,
+      .default_value = true,
+      .source = Binding{&RROpaqueColor},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RRBlurGuide",
+      .label = "RR Depth of Field Guide",
+      .tooltip = "Ray Reconstruction's guide of the depth of field, for the presets E and F. Not saved.",
+      .category = "Anti-Aliasing",
+      .game_table = "AntiAliasing",
+      .visibility = Settings::Visibility::Development,
+      .default_value = true,
+      .source = Binding{&RRBlurGuide},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RRMatrices",
+      .label = "RR Matrices",
+      .tooltip = "Other forms of the camera's matrices, to see which one Ray Reconstruction wants. Frame Generation gets them too. Not saved.",
+      .category = "Anti-Aliasing",
+      .game_table = "AntiAliasing",
+      .visibility = Settings::Visibility::Development,
+      .default_value = 0,
+      .enum_labels = MATRIX_LABELS,
+      .source = Binding{&RRMatrices},
       .live = true,
       .save_value = KeepDefault,
    },
@@ -1785,12 +2054,13 @@ void Luma::Game::Init()
    using File = std::pair<std::string_view, std::vector<std::pair<std::string_view, std::string_view>>>; // Its passes: name, entry
    for (const auto& [file, passes] : {File{"Luma_Youngblood_AO.hlsl", {{"Youngblood_AOInputs", "inputs_cs"}, {"Youngblood_AOApply", "apply_cs"}}},
            File{"Luma_Youngblood_SRInputs.hlsl", {{"Youngblood_SRInputs", "inputs_cs"}, {"Youngblood_SRMask", "mask_cs"}, {"Youngblood_SROutlines", "outlines_cs"}, {"Youngblood_SRExposure", "exposure_cs"}, {"Youngblood_SROutput", "output_cs"}, {"Youngblood_SRScaled", "scaled_cs"}, {"Youngblood_SRBlur", "blur_cs"}, {"Youngblood_SRTiles", "tiles_cs"}, {"Youngblood_SRHistory", "history_cs"}}},
+           File{"Luma_Youngblood_RayReconstruction.hlsl", {{"Youngblood_RRGuides", "guides_cs"}, {"Youngblood_RROpaque", "opaque_cs"}, {"Youngblood_RRBlur", "blur_cs"}}},
            File{"Luma_Youngblood_Hudless.hlsl", {{"Youngblood_Hudless", "hudless_cs"}}}})
    {
       for (const auto& [name, entry] : passes)
          Shaders::Files::AddCustom({.name = name, .file = file, .target = "cs_5_0", .entry = entry});
    }
-   for (const auto name : {"youngblood_motion_vectors", "youngblood_depth", "youngblood_output", "youngblood_upscaled", "youngblood_velocity_depth", "youngblood_velocity_tiles", "youngblood_reactive", "youngblood_reactivity_even", "youngblood_reactivity_odd", "youngblood_scene_copy", "youngblood_scene_outlined", "youngblood_smaa_predication", "youngblood_ao_depth", "youngblood_ao_normals", "youngblood_ao_motion", "youngblood_ao_occlusion", "youngblood_ao", "youngblood_exposure"})
+   for (const auto name : {"youngblood_motion_vectors", "youngblood_depth", "youngblood_output", "youngblood_upscaled", "youngblood_velocity_depth", "youngblood_velocity_tiles", "youngblood_reactive", "youngblood_reactivity_even", "youngblood_reactivity_odd", "youngblood_scene_copy", "youngblood_scene_outlined", "youngblood_smaa_predication", "youngblood_ao_depth", "youngblood_ao_normals", "youngblood_ao_motion", "youngblood_ao_occlusion", "youngblood_ao", "youngblood_exposure", "youngblood_diffuse_albedo", "youngblood_specular_albedo", "youngblood_normals_roughness", "youngblood_hit_distance", "youngblood_opaque_color", "youngblood_blur_guide"})
       DB::RegisterRuntimeTexture(name, DB::Invalidation::SwapchainResize | DB::Invalidation::Idle); // Not with the render size, which an adaptive scale changes all the time
    Effects::SMAA::SetFeatures({.morphological_edges = true, .edgeness_predication = true});
 
@@ -1799,11 +2069,11 @@ void Luma::Game::Init()
       .xegtao = true,
       // Sharper mips with an upscaler.
       .samplers = {.upgrade = true, .bias_only = true},
-      .patching = {.patch_sync = PatchScene},
+      .patching = {.patch_sync = PatchScene, .patch_ray_tracing = PatchRays},
       .swapchain = {.upgrade_buffer = true},
       // The final pass writes the game's code values, for a 2.2 display. It has scaled the scene by game / UI paper white (UI draw type 2).
       .composition = {.post_process_space = 0, .early_display_encoding = false, .vanilla_encoding = 1, .gamma_correction = 1, .ui_draw_type = 2},
-      .sr = {.enable = true, .hdr = true, .inverted_depth = false, .mvs_jittered = false, .auto_exposure = false},
+      .sr = {.enable = true, .hdr = true, .inverted_depth = false, .mvs_jittered = false, .auto_exposure = false, .ray_reconstruction = true},
       .fg = {.enable = true},
       .device_data = GameDeviceDataType::Of<GameDeviceData>(),
       // A message box would take the game's mouse, and Core's Vulkan backend still asserts where it has no implementation
@@ -1833,6 +2103,7 @@ void Luma::Game::Init()
                                {PARTICLE_DISTORTION, SkipParticleDistortion},
                                {SSDO_CS, Ssdo},
                                {SSDO_TAA, SsdoTaa},
+                               {ENVIRONMENT_PROBES_CS, KeepAlbedo},
                                {DEFERRED_COMPOSITE_CS, DeferredComposite},
                                {WATER_VERTICES_CS, WaterVertices},
                                {DEPTH_OF_FIELD, DepthOfField},
@@ -1868,6 +2139,7 @@ void Luma::Game::Init()
       {"Final CS", FINAL_CS},
       {"Video", VIDEO},
       {"Particle Distortion", PARTICLE_DISTORTION},
+      {"Environment Probes CS", ENVIRONMENT_PROBES_CS},
       {"Deferred Composite CS", DEFERRED_COMPOSITE_CS},
       {"SSDO CS", SSDO_CS},
       {"SSDO TAA", SSDO_TAA},

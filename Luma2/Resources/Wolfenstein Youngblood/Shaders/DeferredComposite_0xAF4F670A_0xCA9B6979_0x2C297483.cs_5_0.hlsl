@@ -9,13 +9,20 @@
 #define RAY_TRACING 0
 #endif
 
+// The denoiser that comes later wants the reflections as they were traced, and no pattern of the screen's pixels on the rest
+#if RAY_TRACING
+#define RAY_RECONSTRUCTION (SsrParms2.x > 1.5) // The game's is 0 or 1. Luma draws with 2 when the denoiser will run on this frame.
+#else
+#define RAY_RECONSTRUCTION false
+#endif
+
 cbuffer _viewUniforms_ubo : register(b0, space0)
 {
    float4 SsdoParms; // x: on, zw: powers of the diffuse and the specular occlusion
    float4 NumMultiSamples; // zw: not 0 with a TAA
    float4 FrameNumber;
 #if RAY_TRACING
-   float4 SsrParms2; // y: the blur's radius in pixels, z: the color compression, w: the longest hit distance
+   float4 SsrParms2; // x: on, y: the blur's radius in pixels, z: the color compression, w: the longest hit distance
    float4 SsrParms; // y: the smoothness where the reflections begin, w: the offset of the blur's rotation
    float4 FrustumVecTL;
    float4 FrustumVecTR;
@@ -52,6 +59,8 @@ cbuffer _instanceUniforms_ubo : register(b0, space1)
 {
    float4 InstancePositionToViewTexture; // 1 / the size of the scene, 1 / size
 }
+
+#include "Includes/Reflections.hlsl"
 
 GAME_TEXTURE(HalfDepthMap, 0, 1) // 1 - the farthest device depth of each 2x2
 SamplerState PointSampler : register(s2, space0);
@@ -114,12 +123,6 @@ float FastAtan2(float y, float x)
    return FastAtan(y / x) + (x < 0.0 ? (y >= 0.0 ? PI : -PI) : 0.0);
 }
 
-float3 GetFrustumVector(float2 uv)
-{
-   const float2 position = uv * ResolutionScale.zw;
-   return lerp(lerp(FrustumVecBL.xyz, FrustumVecBR.xyz, position.x), lerp(FrustumVecTL.xyz, FrustumVecTR.xyz, position.x), 1.0 - position.y);
-}
-
 // The game's occlusion from the 4x4 around the pixel, by how near their device depths are
 float GetGameOcclusion(uint3 localId, float depth)
 {
@@ -161,35 +164,43 @@ float3 GetReflections(int3 pixel, float2 uv, float2 texelSize, float occlusion)
    const float3 normal = DecodeNormal(NormalMap.Load(pixel).xy);
    const float signedSmoothness = encodedSpecular.a * 2.0 - 1.0;
    const float smoothness = signedSmoothness > 0.0 ? sqr(signedSmoothness) : 0.0;
-   const float roughness = sqr(saturate(1.0 - smoothness));
+   const float roughness = GetRoughness(smoothness);
 
-   const float maxHitDistance = min(300.0 * pow(saturate(smoothness) * 0.9 + 0.1, 4.0), SsrParms2.w);
+   const float maxHitDistance = GetMaxHitDistance(smoothness, SsrParms2.w);
    const float hitDistance = sqr(HitDistanceMap.Load(pixel).x) * maxHitDistance;
    const float distanceFade = 1.0 - saturate((hitDistance / maxHitDistance - 0.75) / 0.25);
-   const float fade = min(distanceFade, saturate((smoothness - SsrParms.y) / 0.2));
+   const float fade = min(distanceFade, GetTracedPart(smoothness, SsrParms.y));
 
    const float viewDepth = center.w / 0.01;
    const float3 position = GetFrustumVector(uv) * viewDepth;
-   const float cosine = abs(dot(normalize(-position), normal));
-   const float3 reflectance = specular + (1.0 - specular) * pow(saturate(1.0 - cosine), 5.0 * exp(-2.69 * roughness)) / (1.0 + 22.7 * pow(saturate(roughness), 1.5));
+   const float3 reflectance = GetReflectance(specular, roughness, abs(dot(normalize(-position), normal)));
 
-   const float2 radius = texelSize * abs(SsrParms2.y) * roughness * fade * (saturate(hitDistance / 0.5) * 0.9 + 0.1);
-   const float angle = GetBayer4x4(pixel.xy, uint(SsrParms.w)) * (PI * 2.0);
-   const float2 rotation = float2(cos(angle), sin(angle));
-   float3 sum = center.rgb;
-   float weights = 1.0;
-   [unroll] for (uint i = 0; i < 16; i++)
+   float3 reflections = center.rgb;
+   [branch] if (!RAY_RECONSTRUCTION)
    {
-      const float2 offset = Poisson[i] * radius;
-      const float2 tapUV = uv + offset.x * float2(rotation.x, -rotation.y) + offset.y * float2(rotation.y, rotation.x);
-      const float4 tap = SAMPLE(ReflectionMap, tapUV);
-      const float planeDistance = dot(normal, GetFrustumVector(tapUV) * (tap.w / 0.01) - position);
-      const float weight = saturate(1.0 - abs(planeDistance) * (100.0 / viewDepth));
-      sum += tap.rgb * weight;
-      weights += weight;
+      const float2 radius = texelSize * abs(SsrParms2.y) * roughness * fade * (saturate(hitDistance / 0.5) * 0.9 + 0.1);
+      const float angle = GetBayer4x4(pixel.xy, uint(SsrParms.w)) * (PI * 2.0);
+      const float2 rotation = float2(cos(angle), sin(angle));
+      float3 sum = center.rgb;
+      float weights = 1.0;
+      [unroll] for (uint i = 0; i < 16; i++)
+      {
+         const float2 offset = Poisson[i] * radius;
+         const float2 tapUV = uv + offset.x * float2(rotation.x, -rotation.y) + offset.y * float2(rotation.y, rotation.x);
+         const float4 tap = SAMPLE(ReflectionMap, tapUV);
+         const float planeDistance = dot(normal, GetFrustumVector(tapUV) * (tap.w / 0.01) - position);
+         const float weight = saturate(1.0 - abs(planeDistance) * (100.0 / viewDepth));
+         sum += tap.rgb * weight;
+         weights += weight;
+      }
+      reflections = sum / weights;
    }
-   float3 reflections = sum / weights;
-   reflections /= 1.0 - dot(reflections, float3(0.299, 0.587, 0.114)) * SsrParms2.z; // As the rays compressed them
+   float compression = 1.0 - dot(reflections, float3(0.299, 0.587, 0.114)) * SsrParms2.z; // As the rays compressed them
+   if (RAY_RECONSTRUCTION)
+   {
+      compression = max(compression, 0.001); // Below it is only the format's rounding, down to 0, which the filter evens out
+   }
+   reflections /= compression;
    return lerp(SpecularLightMap.Load(pixel).rgb * occlusion, reflections * reflectance, fade);
 }
 #else
@@ -246,7 +257,7 @@ float3 GetSkyScattering(float2 uv, float depth, float viewDepth)
 
    const float depth = DepthMap.Load(pixel).x;
    const float viewDepth = ProjectionMatrixZ.w / (depth + ProjectionMatrixZ.z);
-   const bool hasTAA = dot(NumMultiSamples.zw, 1.0) > 0.0;
+   const bool hasDither = dot(NumMultiSamples.zw, 1.0) > 0.0 && !RAY_RECONSTRUCTION; // For the TAA
    float3 color = 0.0;
    if (depth < 1.0)
    {
@@ -254,7 +265,7 @@ float3 GetSkyScattering(float2 uv, float depth, float viewDepth)
       if (SsdoParms.x > 0.0)
       {
          occlusion = saturate(pow(max(isLumaOcclusion ? OcclusionMap.Load(pixel).x : GetGameOcclusion(localId, depth), 0.0), SsdoParms.zw));
-         if (hasTAA && !isLumaOcclusion)
+         if (hasDither && !isLumaOcclusion)
          {
             const float dither = (GetBayer3x3(id.xy, GetReversedBits4(uint(int(FrameNumber.x)) % 9)) - 0.5) * (50.0 / 255.0);
             occlusion = saturate(occlusion + saturate(occlusion * 2.0) * dither);
@@ -270,7 +281,7 @@ float3 GetSkyScattering(float2 uv, float depth, float viewDepth)
    if ((scatteringTypes & 6) != 0)
    {
       const uint2 cell = id.xy & 3;
-      const float2 jitter = hasTAA ? GetHammersley(16, (cell.x + cell.y * 4 + uint(int(FrameNumber.x))) & 7) * 2.0 - 1.0 : 0.0;
+      const float2 jitter = hasDither ? GetHammersley(16, (cell.x + cell.y * 4 + uint(int(FrameNumber.x))) & 7) * 2.0 - 1.0 : 0.0;
       const float zNear = 0.1;
       const float slice = pow(max((viewDepth - zNear) / (LightScatteringParms.y - zNear), 0.0), 0.5) * (LightScatteringRes.z - 1.0) / LightScatteringRes.z;
       const float3 position = float3(cornerUV + jitter * 0.5 / LightScatteringRes.xy, slice);

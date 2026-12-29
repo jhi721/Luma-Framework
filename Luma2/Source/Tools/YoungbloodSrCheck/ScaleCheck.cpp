@@ -19,6 +19,7 @@
 #include "Engine.hpp"
 #include "NativeDlss.hpp"
 #include "PauseState.hpp"
+#include "RayJitterPatch.hpp"
 #include "ResolutionScale.hpp"
 #include "TaaInputs.hpp"
 
@@ -89,7 +90,7 @@ void CheckPhases()
 
 struct Access
 {
-   std::array<float, Youngblood::CVAR_COUNT> values = {1.f, 1.f, 0.f, 0.f, 2560.f, 4.f}; // The game's defaults, with the shading rate on
+   std::array<float, Youngblood::CVAR_COUNT> values = {1.f, 1.f, 0.f, 0.f, 2560.f, 4.f, 1.f}; // The game's defaults, with the shading rate on
    Youngblood::CVar refused = Youngblood::CVar::Count;
    int writes = 0;
    bool modified = false; // r_antialiasing or r_taaNegativeLodBiasVT, since the engine looked
@@ -124,7 +125,7 @@ void CheckControl()
    Youngblood::ScaleControl control;
    Check("nothing is written without an upscaler", control.Update(engine, {}) && engine.writes == 0);
    const bool updated = control.Update(engine, half);
-   Check("at 50%: no asynchronous post process and shading rates, the biases, the small light cells, a quarter of the queries' pixels", updated && engine.values == Values{0.f, 0.f, -2.f + Youngblood::OWN_BIAS, -1.f, Youngblood::ANY_WIDTH, 1.f});
+   Check("at 50%: no asynchronous post process and shading rates, the biases, the small light cells, a quarter of the queries' pixels", updated && engine.values == Values{0.f, 0.f, -2.f + Youngblood::OWN_BIAS, -1.f, Youngblood::ANY_WIDTH, 1.f, 1.f});
    Check("the queries' own pixels while Luma's stand in for them", control.GetOwn(engine, QueryThreshold) == 4.f && Youngblood::ScaleControl().GetOwn(vanilla, QueryThreshold) == 4.f);
    engine.writes = 0;
    Check("nothing is written while nothing changes", control.Update(engine, half) && engine.writes == 0);
@@ -132,7 +133,7 @@ void CheckControl()
    adaptive[size_t(AsyncPostProcess)] = adaptive[size_t(ShadingRate)] = 0.f;
    adaptive[size_t(LightVolumeWidth)] = Youngblood::ANY_WIDTH;
    Check("an adaptive 100% is as a scaled frame", Youngblood::GetWanted({.mip_bias = -1.f, .adaptive = true}) == adaptive);
-   Check("at 100%: the engine's own again, the upscaler's bias stays", control.Update(engine, native) && engine.values == Values{1.f, 1.f, -1.f + Youngblood::OWN_BIAS, 0.f, 2560.f, 4.f});
+   Check("at 100%: the engine's own again, the upscaler's bias stays", control.Update(engine, native) && engine.values == Values{1.f, 1.f, -1.f + Youngblood::OWN_BIAS, 0.f, 2560.f, 4.f, 1.f});
    const auto get_pixels = [](float own, float ratio) { return *Youngblood::GetWanted({.fraction = {ratio, ratio}, .query_threshold = own})[size_t(QueryThreshold)]; };
    Check("the queries' pixels: whole, one at least, never above the engine's own", get_pixels(4.f, 0.67f) == 2.f && get_pixels(4.f, 0.95f) == 4.f && get_pixels(16.f, 0.5f) == 4.f && get_pixels(1.f, 0.5f) == 1.f && get_pixels(0.f, 0.5f) == 0.f);
    const bool ended = control.Update(engine, {});
@@ -165,17 +166,32 @@ void CheckControl()
       Access stubborn;
       stubborn.refused = Youngblood::CVar(i);
       Youngblood::ScaleControl other;
-      const bool first = other.Update(stubborn, half), second = other.Update(stubborn, half);
+      auto all = half;
+      all[size_t(ReflectionsBlurRadius)] = Youngblood::MarkRayJitter(1.f);
+      const bool first = other.Update(stubborn, all), second = other.Update(stubborn, all);
       restored &= (!first || !second) && stubborn.values == vanilla.values;
    }
    Check("a variable that the engine doesn't take: refused, all as before", restored);
+
+   // The rays' switch, over the player's radius
+   Access marked;
+   marked[ReflectionsBlurRadius] = 2.5f;
+   Youngblood::ScaleControl rays;
+   bool stays_marked = true;
+   for (int frame = 0; frame < 3; frame++)
+   {
+      Youngblood::WantedCVars jittered;
+      jittered[size_t(ReflectionsBlurRadius)] = Youngblood::MarkRayJitter(rays.GetOwn(marked, ReflectionsBlurRadius));
+      stays_marked &= rays.Update(marked, jittered) && marked[ReflectionsBlurRadius] == 2.f + Youngblood::RAY_JITTER_MARK;
+   }
+   Check("the rays' mark stays by the player's blur radius, which comes back", stays_marked && marked.writes == 1 && rays.Update(marked, {}) && marked[ReflectionsBlurRadius] == 2.5f);
 
    // Frame generation's, which needs no scale
    Youngblood::WantedCVars synchronous;
    synchronous[size_t(AsyncPostProcess)] = 0.f;
    Access generating;
    Youngblood::ScaleControl third;
-   const Values without_async = {0.f, 1.f, 0.f, 0.f, 2560.f, 4.f};
+   const Values without_async = {0.f, 1.f, 0.f, 0.f, 2560.f, 4.f, 1.f};
    bool stays = third.Update(generating, synchronous) && generating.values == without_async;
    generating.refused = VtFeedbackBias;
    stays &= !third.Update(generating, half) && third.Update(generating, synchronous) && generating.values == without_async;
@@ -859,7 +875,7 @@ void CheckProjection()
 
 void CheckVariables()
 {
-   constexpr std::array<const char*, 13> NAMES = {"r_asyncPostProcess", "other", "vt_feedbackLodBias", "r_antialiasing", "vt_lodBias", "r_shadingRate", "r_clusteredDeferredRendering", "r_TAASafeMode", "rs_enable", "rs_forceFractionX", "r_lightScatteringQualityResClamp", "r_waterHalfRes", "r_queryThreshold"};
+   constexpr std::array<const char*, 14> NAMES = {"r_asyncPostProcess", "other", "vt_feedbackLodBias", "r_antialiasing", "vt_lodBias", "r_shadingRate", "r_clusteredDeferredRendering", "r_TAASafeMode", "rs_enable", "rs_forceFractionX", "r_lightScatteringQualityResClamp", "r_waterHalfRes", "r_queryThreshold", "rt_glossyReflectionsBlurRadius"};
    constexpr size_t ANTI_ALIASING = 3, DEFERRED = 6, SAFE_MODE = 7, SCALING = 8, FRACTION = 9, WATER = 11;
    static std::array<std::array<std::byte, 0xA0>, NAMES.size()> objects = {};
    for (size_t i = 0; i < NAMES.size(); i++)

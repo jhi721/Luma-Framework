@@ -93,6 +93,7 @@ enum class CVar : uint8_t
    VtFeedbackBias,
    LightVolumeWidth,
    QueryThreshold,
+   ReflectionsBlurRadius, // Only with Ray Reconstruction, see RayJitterPatch.hpp
    Count,
 };
 
