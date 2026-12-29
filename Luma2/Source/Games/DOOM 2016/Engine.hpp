@@ -93,6 +93,25 @@ constexpr std::array<BytePattern, 112> LOCKED_PAGES = {{
    0x8B, 0x84, 0xC3, 0xC0, 0x09, 0x02, 0x00, 0x49, 0x8B, 0x44, 0x00, 0xF8, 0x48, 0x89, 0x44, 0xCA, 0x30, 0x8B, 0x83, 0xA0, 0x09, 0x02, 0x00, 0x48, 0x8B, 0x8C, 0xC3, 0xA8,
    0x09, 0x02, 0x00, 0x48, 0xFF, 0x01, 0x8B, 0x83, 0xB8, 0x09, 0x02, 0x00, 0x48, 0x8B, 0x8C, 0xC3, 0xC0, 0x09, 0x02, 0x00, 0x49, 0x63, 0xC1, 0x48, 0x3B, 0x01, 0x72, 0xA9
 }};
+// The main thread's loop: cmp [com_syncToTime], r15d; setne dl; movss xmm2, [rdi + 0x1234]; movss xmm0, [?]; call; mov [?], rax; mov edx, [?]
+constexpr std::array<BytePattern, 44> FRAME_START = {{
+   0x44, 0x39, 0x3D, ANY, ANY, ANY, ANY, 0x0F, 0x95, 0xC2, 0xF3, 0x0F, 0x10, 0x97, 0x34, 0x12, 0x00, 0x00, 0xF3, 0x0F, 0x10, 0x05, ANY, ANY, ANY, ANY, 0xE8, ANY,
+   ANY, ANY, ANY, 0x48, 0x89, 0x05, ANY, ANY, ANY, ANY, 0x8B, 0x15, ANY, ANY, ANY, ANY
+}};
+constexpr size_t FRAME_START_CALL = 26;
+// What it calls, the engine's frame rate limit
+constexpr std::array<BytePattern, 39> FRAME_START_TARGET = {{
+   0x40, 0x57, 0x48, 0x83, 0xEC, 0x60, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48, 0x89, 0x5C, 0x24, 0x70, 0x0F, 0x29, 0x74, 0x24, 0x50, 0x0F, 0x29, 0x7C,
+   0x24, 0x40, 0x0F, 0x28, 0xF2, 0x0F, 0x28, 0xF8, 0x0F, 0x2F, 0x3D
+}};
+// Where a view gets the scale: movss xmm6, [1.0]; ...; movss [rsi + 0x15E0], xmm7; lea r8, [rsp + 0x20]; movss [rsi + 0x15E4], xmm8; movaps xmm0, xmm6
+constexpr std::array<BytePattern, 85> VIEW_SCALE = {{
+   0xF3, 0x0F, 0x10, 0x35, ANY, ANY, ANY, ANY, 0x48, 0x8B, 0x15, ANY, ANY, ANY, ANY, 0x0F, 0x28, 0xC6, 0x0F, 0x28, 0xCE, 0xF3, 0x0F, 0x11, 0x7C, 0x24, 0x20, 0xF3,
+   0x0F, 0x5E, 0xC7, 0xF3, 0x41, 0x0F, 0x5E, 0xC8, 0xF3, 0x0F, 0x11, 0x44, 0x24, 0x28, 0xF3, 0x0F, 0x11, 0x4C, 0x24, 0x2C, 0xF3, 0x44, 0x0F, 0x11, 0x44, 0x24, 0x24, 0xE8,
+   ANY, ANY, ANY, ANY, 0xF3, 0x0F, 0x11, 0xBE, 0xE0, 0x15, 0x00, 0x00, 0x4C, 0x8D, 0x44, 0x24, 0x20, 0xF3, 0x44, 0x0F, 0x11, 0x86, 0xE4, 0x15, 0x00, 0x00, 0x0F, 0x28,
+   0xC6
+}};
+constexpr size_t VIEW_SCALE_STORES = 60;
 // clang-format on
 } // namespace Patterns
 
@@ -167,6 +186,14 @@ inline std::expected<Engine, std::string_view> FindEngine(HMODULE module = nullp
    return engine;
 }
 
+// The call of the engine's own frame rate limit in the main thread's loop, the last thing before it reads the input. Null in a build with other code.
+inline std::byte* FindFrameStart(HMODULE module = nullptr)
+{
+   std::byte* const start = FindOnly(Patterns::FRAME_START, module);
+   std::byte* const target = FindOnly(Patterns::FRAME_START_TARGET, module);
+   return start && target && FollowOffset(start + Patterns::FRAME_START_CALL + 1) == target ? start + Patterns::FRAME_START_CALL : nullptr;
+}
+
 // ---- What runs in the place of the replaced calls ----
 
 struct Hooks
@@ -226,6 +253,27 @@ inline void OnDownsample(void* commands, void* unknown, void* source, void* targ
 {
    const bool full = post_process.upscaled;
    hooks.downsample(commands, unknown, source, target, source_scaled && !full, target_scaled && !full, a, b, c, d);
+}
+
+// Apart from the others: it works without Render Scale, and that without it
+inline struct
+{
+   uint64_t (*engine)(float time_scale, bool sync, float ms) = nullptr; // Returns the microseconds that it waited
+   void (*luma)() = nullptr;
+} frame_start;
+
+inline uint64_t OnFrameStart(float time_scale, bool sync, float ms)
+{
+   const uint64_t waited = frame_start.engine(time_scale, sync, ms);
+   frame_start.luma();
+   return waited;
+}
+
+// While no other thread runs the call
+inline bool InstallFrameStart(std::byte* call, void (*on_frame_start)())
+{
+   frame_start = {.engine = reinterpret_cast<uint64_t (*)(float, bool, float)>(FollowOffset(call + 1)), .luma = on_frame_start};
+   return Luma::System::Memory::RedirectCall(call, reinterpret_cast<void*>(&OnFrameStart)) != nullptr;
 }
 
 // While no other thread runs the calls. All or none.
@@ -293,6 +341,26 @@ inline bool LimitLockedPages(HMODULE module = nullptr)
    return site && Luma::System::Memory::PatchMemory(site, LIMITED, sizeof(LIMITED));
 }
 
+// A lens flare's visibility is its query's samples over its area in pixels. For that the engine multiplies the view's size by the scale, but the size is
+// already scaled: at 50% the area is a quarter of the drawn one, and a flare that is a quarter visible is at its full strength. Nothing else reads the
+// view's scale, so it becomes 1. A fault of the game's own Resolution Scale too. Before the engine's own code runs.
+inline bool FixFlareVisibility(HMODULE module = nullptr)
+{
+   // clang-format off
+   constexpr uint8_t STORES[] = {
+      0xF3, 0x0F, 0x11, 0xB6, 0xE0, 0x15, 0x00, 0x00, // movss [rsi + 0x15E0], xmm6
+      0x4C, 0x8D, 0x44, 0x24, 0x20, // lea r8, [rsp + 0x20]
+      0xF3, 0x40, 0x0F, 0x11, 0xB6, 0xE4, 0x15, 0x00, 0x00, // movss [rsi + 0x15E4], xmm6, with a prefix for the vanilla length
+   };
+   // clang-format on
+   std::byte* const site = FindOnly(Patterns::VIEW_SCALE, module);
+   if (!site)
+      return false;
+   float one;
+   std::memcpy(&one, FollowOffset(site + 4), sizeof(one));
+   return one == 1.f && Luma::System::Memory::PatchMemory(site + Patterns::VIEW_SCALE_STORES, STORES, sizeof(STORES));
+}
+
 // On the main thread, which is the one that runs it
 inline bool SetJitterPhases(const Engine& engine, uint32_t phases)
 {
@@ -309,7 +377,7 @@ public:
    bool Find(const Engine& engine)
    {
       constexpr std::array<std::string_view, CVAR_COUNT + 1> NAMES = {
-         "rs_enable", "rs_forceFractionX", "rs_forceFractionY", "r_taaNegativeLodBiasVT", "vt_lodBias", "vt_feedbackLodBias", "r_asyncPostProcess", "r_antialiasing"};
+         "rs_enable", "rs_forceFractionX", "rs_forceFractionY", "r_taaNegativeLodBiasVT", "vt_lodBias", "vt_feedbackLodBias", "r_asyncPostProcess", "r_queryThreshold", "r_antialiasing"};
       constexpr size_t NAME = 0x50, NEXT = 0x90;
       set = engine.set_cvar;
       found = {};
@@ -348,7 +416,7 @@ public:
 private:
    static constexpr size_t INTEGER = 0x30, FLOAT = 0x34;
 
-   static constexpr bool IsInteger(CVar cvar) { return cvar == CVar::ScaleEnable || cvar == CVar::NegativeVtBias || cvar == CVar::AsyncPostProcess; }
+   static constexpr bool IsInteger(CVar cvar) { return cvar == CVar::ScaleEnable || cvar == CVar::NegativeVtBias || cvar == CVar::AsyncPostProcess || cvar == CVar::QueryThreshold; }
 
    template <typename Value>
    static Value Read(const std::byte* object, size_t offset)

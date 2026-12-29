@@ -2,6 +2,8 @@
 #include "AmbientOcclusion.hpp"
 #include "Draw/Draw.hpp"
 #include "Effects/FrameGeneration/FrameGeneration.hpp"
+#include "Effects/LowLatency/FramePacer.hpp"
+#include "Effects/LowLatency/LowLatency.hpp"
 #include "Effects/RCAS/Vulkan/VulkanRcas.hpp"
 #include "Effects/SMAA/Vulkan/VulkanSmaa.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanSuperResolution.hpp"
@@ -198,6 +200,7 @@ float ReactiveChange = REACTIVE_CHANGE;
 int32_t SceneColor16 = 1; // 0 or 1
 int32_t TonemapCanvas16 = 1; // 0 or 1
 int32_t MvDebugView = Trace::DebugDraw::MV_VIEW_OFF;
+int32_t WaitAtFrameStart = 1; // 0: Core waits after the present, as in a game that doesn't tell where its frames start
 constexpr int32_t MV_VIEW_REACTIVE = Trace::DebugDraw::MV_VIEW_FIRST_MASK;
 constexpr std::array<std::string_view, 3> MV_VIEW_LABELS = {"Off", "Motion Vectors", "Reactive Mask"};
 #else
@@ -664,6 +667,32 @@ struct SceneInputs
    bool for_generation = false; // The depth's copy that frame generation reads is there
 };
 
+#if DEVELOPMENT
+// The first frame that turns the camera after it stood still, to measure from a mouse event that a script sends
+struct
+{
+   std::atomic<bool> is_next = false; // It's presented next
+   std::atomic<double> present_ms = 0.0; // The clock's time at its present call
+} first_turn;
+
+// At each frame's TAA, one after the other
+void FindTurn(const Doom::TaaLowFrequency& constants)
+{
+   static std::array<Math::float4, 3> last = {};
+   static uint32_t still_frames = 0;
+   const std::array<Math::float4, 3> corners = {constants.frustum_top_left, constants.frustum_top_right, constants.frustum_bottom_left};
+   float change = 0.f;
+   for (size_t i = 0; i < corners.size(); i++)
+      change = std::max({change, std::abs(corners[i].x - last[i].x), std::abs(corners[i].y - last[i].y), std::abs(corners[i].z - last[i].z)});
+   last = corners;
+   constexpr float TURNED = 0.0005f; // In radians, about
+   constexpr uint32_t STILL_FRAMES = 6;
+   if (change > TURNED && still_frames >= STILL_FRAMES)
+      first_turn.is_next = true;
+   still_frames = change > TURNED ? 0 : still_frames + 1;
+}
+#endif
+
 // The motion vectors, and the tags of them, the depth and the camera. At 100% before an upscaler also the TAA's second target, which the motion
 // blur reads: below 100% "DrawUpscaled" draws it, without an upscaler the game's TAA.
 std::expected<SceneInputs, Fallback> DrawSceneInputs(const Call& call, bool upscales, bool generates)
@@ -672,6 +701,9 @@ std::expected<SceneInputs, Fallback> DrawSceneInputs(const Call& call, bool upsc
    Doom::TaaInputs constants = {.reactive_scale = ReactiveScale, .reactive_threshold = ReactiveThreshold, .reactive_change = ReactiveChange};
    if (!ReadConstants(call, 0, &constants.high) || !ReadConstants(call, 1, &constants.low))
       return std::unexpected(Fallback::Inputs);
+#if DEVELOPMENT
+   FindTurn(constants.low);
+#endif
    scaling.output_size = Math::uint2{uint32_t(constants.high.tex_size.x), uint32_t(constants.high.tex_size.y)};
    const bool scaled = Doom::IsScaled(constants.low.resolution_scale);
    if (scaled && (!upscales || !IsLumaScale(constants.low.resolution_scale)))
@@ -1658,6 +1690,18 @@ const Setting SETTINGS[] = {
       .save_value = KeepDefault,
    },
    {
+      .key = "WaitAtFrameStart",
+      .label = "Wait at the Frame's Start",
+      .tooltip = "Low Latency and the frame rate limits wait before the game reads its input. Off: after the present, to compare. Not saved.",
+      .category = "Anti-Aliasing",
+      .game_table = "AntiAliasing",
+      .visibility = Settings::Visibility::Development,
+      .default_value = true,
+      .source = Binding{&WaitAtFrameStart},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
       .key = "mv_debug_view",
       .label = "MV Debug View",
       .tooltip = "Shows the motion vectors (absolute, in pixels) or a mask's red channel through Core's debug draw.\n"
@@ -1966,6 +2010,8 @@ void OnInitDevice(DeviceData& data)
 #if DEVELOPMENT
 void OnPresent(DeviceData&, IDXGISwapChain*)
 {
+   if (first_turn.is_next.exchange(false))
+      first_turn.present_ms = Effects::LowLatency::GetTimeMs();
    if (!Trace::DebugDraw::ShowMvView(MvDebugView))
       Settings::Set("mv_debug_view", Trace::DebugDraw::MV_VIEW_OFF);
 }
@@ -1991,6 +2037,7 @@ void DrawDevelopment(DeviceData& data)
 
 void RegisterDevValues()
 {
+   Trace::RegisterValue("latency.turn_present_ms", [] { return first_turn.present_ms.load(); });
    Trace::RegisterValue("scale.render_width", [] { return double(scaling.render_size.load().x); });
    Trace::RegisterValue("scale.render_height", [] { return double(scaling.render_size.load().y); });
    Trace::RegisterValue("scale.output_width", [] { return double(scaling.output_size.load().x); });
@@ -2006,6 +2053,16 @@ void RegisterDevValues()
    Trace::RegisterValue("ao.fallback", [] { return double(ambient_occlusion.fallback.load()); }); // Doom::AoFallback
 }
 #endif
+
+// On the engine's main thread, right before it reads the input
+void OnFrameStart()
+{
+#if DEVELOPMENT
+   if (WaitAtFrameStart == 0)
+      return;
+#endif
+   Effects::LowLatency::StartGameFrame();
+}
 
 // Before the engine's own code runs. Without it everything but Render Scale works.
 void InstallEngine()
@@ -2047,8 +2104,13 @@ void Luma::Game::Init()
    });
 
    InstallEngine();
+   std::byte* const frame_start = Doom::FindFrameStart();
+   if (!frame_start || !Doom::InstallFrameStart(frame_start, OnFrameStart))
+      Log::Warning("DOOM: the start of the game's frame wasn't found in this build, Low Latency and the frame rate limits wait after the input is read");
    if (!Doom::LimitLockedPages())
       Log::Warning("DOOM: the engine's list of texture pages isn't limited, it can crash the game at high resolutions");
+   if (!Doom::FixFlareVisibility())
+      Log::Warning("DOOM: the lens flares' visibility isn't corrected, half hidden ones are too bright below 100% scale");
    pause_location = Doom::FindPause();
    if (!pause_location.game)
       Log::Warning("DOOM: the game's pause wasn't found in this build, frames are generated in the pause menu too");
