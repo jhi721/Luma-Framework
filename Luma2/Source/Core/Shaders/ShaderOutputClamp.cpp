@@ -11,19 +11,21 @@
 namespace Luma {
 namespace Shaders {
 namespace Patching {
-std::optional<std::vector<uint8_t>> ClampOutput0(std::span<const uint8_t> code, OutputClamp clamp, uint32_t components)
+std::optional<std::vector<uint8_t>> ClampOutput0(std::span<const uint8_t> code, OutputClamp clamp, uint32_t components, uint32_t locations)
 {
    namespace Dxbc = Effects::MotionVectors::Dxbc;
    if (code.size() % sizeof(uint32_t) != 0)
       return std::nullopt;
    if (const std::span<const uint32_t> words = Spirv::GetWords(code); !words.empty())
    {
-      const std::optional<std::vector<uint32_t>> clamped = ClampSpirvOutput0(words, clamp, components);
+      const std::optional<std::vector<uint32_t>> clamped = ClampSpirvOutput0(words, clamp, components, locations);
       if (!clamped)
          return std::nullopt;
       const auto* bytes = reinterpret_cast<const uint8_t*>(clamped->data());
       return std::vector<uint8_t>(bytes, bytes + clamped->size() * sizeof(uint32_t));
    }
+   if (locations != 1)
+      return std::nullopt;
    // The version isn't read
    constexpr size_t HEADER_TOKENS = 2;
    Dxbc::Chunk program = {.fourcc = Dxbc::FourCC("SHEX"), .data = std::vector<uint8_t>(HEADER_TOKENS * sizeof(uint32_t) + code.size())};

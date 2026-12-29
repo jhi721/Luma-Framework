@@ -265,6 +265,9 @@ struct Rules
    // Vulkan: textures that can have sRGB views beside the others are upgraded too. All their views then give what is stored: a draw the game makes
    // with an sRGB view needs a shader of the mod's that converts.
    bool srgb_views = false;
+   // Vulkan: shaders (by hash) whose storage images are declared with a format that isn't the bound image's. What they write isn't kept in the
+   // declared format's range.
+   std::vector<uint32_t> misdeclared_storage_shaders;
    // For 2D textures (LUTs and cubes apart)
    SizeFilters size_filters = SizeFilters::SwapchainResolution | SizeFilters::SwapchainAspectRatio;
    std::vector<float> custom_aspect_ratios = {16.f / 9.f};

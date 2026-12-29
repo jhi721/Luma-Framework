@@ -10,8 +10,8 @@
 namespace Luma {
 namespace Shaders {
 namespace Patching {
-// ClampOutput0 for a SPIR-V module: what its pixel shaders write to location 0
-std::optional<std::vector<uint32_t>> ClampSpirvOutput0(std::span<const uint32_t> words, OutputClamp clamp, uint32_t components);
+// ClampOutput0 for a SPIR-V module: what its pixel shaders write to `locations`, a bit for each
+std::optional<std::vector<uint32_t>> ClampSpirvOutput0(std::span<const uint32_t> words, OutputClamp clamp, uint32_t components, uint32_t locations = 1);
 // How a draw's color covers what's behind it, and so its masks: x the reactivity, y the transparency & composition. T is max(r, g, b) tonemapped.
 enum class ReactiveMask : uint8_t
 {

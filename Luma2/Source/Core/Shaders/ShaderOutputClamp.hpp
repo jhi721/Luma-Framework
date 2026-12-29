@@ -25,9 +25,9 @@ enum class OutputClamp : uint8_t
 
 inline constexpr float LARGEST_FLOAT11 = 65024.f; // The largest finite value of 11 bits
 
-// `code`: the program's instructions, or the whole SPIR-V module, as a BytecodePatcher gets them. `components`: the target's signature mask (x = 1). Nothing for a
-// program with nothing to clamp, or a D3D one with another return or a relatively indexed output.
-std::optional<std::vector<uint8_t>> ClampOutput0(std::span<const uint8_t> code, OutputClamp clamp = OutputClamp::Saturate, uint32_t components = 0xF);
+// `code`: the program's instructions, or the whole SPIR-V module, as a BytecodePatcher gets them. `components`: the target's signature mask (x = 1). `locations`: a bit for each
+// target to clamp, of SPIR-V alone. Nothing for a program with nothing to clamp, or a D3D one with another return, a relatively indexed output or other `locations`.
+std::optional<std::vector<uint8_t>> ClampOutput0(std::span<const uint8_t> code, OutputClamp clamp = OutputClamp::Saturate, uint32_t components = 0xF, uint32_t locations = 1);
 } // namespace Patching
 } // namespace Shaders
 } // namespace Luma

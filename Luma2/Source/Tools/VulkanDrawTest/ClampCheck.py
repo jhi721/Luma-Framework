@@ -23,6 +23,8 @@ void main() { target = color; if (color.x > 0.5) return; if (color.y > 0.5) disc
                    {(SATURATE, 15): (2, 0, 0, 0), (BLEND_INPUT, 15): (1, 1, 0, 0), (FLOOR, 2): (1, 0, 0, 1), (SATURATE, 4): NOTHING}),
     "dual": (HEAD + "layout(location = 0, index = 0) out vec4 target; layout(location = 0, index = 1) out vec4 factor; void main() { target = color; factor = color; }", {(SATURATE, 15): (1, 0, 0, 0)}),
     "second": (HEAD + "layout(location = 1) out vec4 target; void main() { target = color; }", {(SATURATE, 15): NOTHING}),
+    "two targets": (HEAD + "layout(location = 0) out vec4 first; layout(location = 1) out vec4 second; layout(location = 3) out vec4 normal; void main() { first = color; second = color * 2.0; normal = -color; }",
+                    {(FLOOR, 15): (1, 0, 0, 0), (FLOOR, 15, 2): (1, 0, 0, 0), (FLOOR, 15, 3): (2, 0, 0, 0), (FLOOR, 15, 11): (3, 0, 0, 0), (FLOOR, 15, 4): NOTHING}),
     "integer": (HEAD + "layout(location = 0) out uvec4 target; void main() { target = uvec4(color); }", {(SATURATE, 15): NOTHING}),
     "half": (HEAD.replace("\n", "\n#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require\n#extension GL_EXT_shader_16bit_storage : require\n", 1) +
              "layout(location = 0) out f16vec4 target; void main() { target = f16vec4(color); }", {(UNORM8, 15): (1, 0, 1, 0)}),
@@ -79,9 +81,9 @@ def main(exe, folder):
         if made.returncode:
             check(name, False, made.stdout)
             continue
-        for (clamp, components), counts in wanted.items():
-            result = subprocess.run([exe, code, clamped, str(clamp), str(components)]).returncode
-            title = f"clamp {clamp} of {name}, components {components}"
+        for (clamp, components, *locations), counts in wanted.items():
+            result = subprocess.run([exe, code, clamped, str(clamp), str(components), *map(str, locations)]).returncode
+            title = f"clamp {clamp} of {name}, components {components}" + "".join(f", locations {mask}" for mask in locations)
             if counts is NOTHING:
                 check(f"{title}: nothing to do", result == 2, result)
                 continue
@@ -126,6 +128,12 @@ def main(exe, folder):
             written = re.findall(r"= OpExtInst %v4float %\w+ NClamp %\w+ (%\w+) (%\w+)\n\s+OpImageWrite", text)
             limits = {re.sub(r"\s+", " ", re.search(rf"{limit} = OpConstantComposite %v4float (.+)", text).group(1)) for pair in written for limit in pair}
             check(title, valid.returncode == 0 and len(written) == count and len(limits) == (2 if count else 0) and all(re.fullmatch(r"(%float_(0|65024)(_\d+)? ){3}%float_1(_\d+)?", limit) for limit in limits), (valid.stdout, written, limits))
+    with open(file, "w") as out:
+        out.write(STORED["two formats"][0])
+    run("glslang.exe", "-V", "--target-env", "vulkan1.1", "-o", code, file)
+    result = subprocess.run([exe, code, clamped, "storage", str(R11F), "0"]).returncode
+    valid, text = run("spirv-val.exe", "--target-env", "vulkan1.1", clamped), run("spirv-dis.exe", clamped).stdout
+    check("storage images without a format or its range", result == 0 and valid.returncode == 0 and "R11f" not in text and "NClamp" not in text, (result, valid.stdout))
     with open(code, "rb") as whole:
         words = whole.read()
     with open(code, "wb") as cut:

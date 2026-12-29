@@ -719,7 +719,7 @@ std::optional<std::string> Disassemble(std::span<const uint8_t> bytecode)
    return result;
 }
 
-std::expected<std::vector<uint32_t>, std::string> RemoveStorageFormats(std::span<const uint32_t> words, std::span<const uint32_t> formats)
+std::expected<std::vector<uint32_t>, std::string> RemoveStorageFormats(std::span<const uint32_t> words, std::span<const uint32_t> formats, bool keeps_range)
 {
    constexpr size_t DIM = 2, SAMPLED = 6, FORMAT = 7; // OpTypeImage's operands
    constexpr uint32_t SUBPASS_DATA = 6; // Of DIM
@@ -764,7 +764,7 @@ std::expected<std::vector<uint32_t>, std::string> RemoveStorageFormats(std::span
    for (const uint32_t capability : missing)
       capabilities.insert(capabilities.end(), {(2u << 16) | OP_CAPABILITY, capability});
    patched.insert(patched.begin() + HEADER_WORDS, capabilities.begin(), capabilities.end());
-   return unsigned_images.empty() ? patched : ClampUnsignedWrites(patched, unsigned_images);
+   return unsigned_images.empty() || !keeps_range ? patched : ClampUnsignedWrites(patched, unsigned_images);
 }
 } // namespace Spirv
 } // namespace Shaders

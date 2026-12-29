@@ -84,8 +84,9 @@ bool IsSpirv(std::span<const uint8_t> bytecode);
 // With the first entry point of `stage`, or of any. Empty for bytecode that isn't SPIR-V or is cut short, and without that entry point.
 std::optional<Module> Reflect(std::span<const uint8_t> bytecode, std::optional<ShaderStage> stage = {});
 // The code with its storage images of `formats` (SpvImageFormat) declared without a format, so they fit views of any other. Empty when it has
-// none, an error when the result wouldn't be valid. What they write to an r11f_g11f_b10f one stays in its range: at least 0, finite and with an alpha of 1.
-std::expected<std::vector<uint32_t>, std::string> RemoveStorageFormats(std::span<const uint32_t> words, std::span<const uint32_t> formats);
+// none, an error when the result wouldn't be valid. What they write to an r11f_g11f_b10f one stays in its range, at least 0, finite and with an alpha of 1,
+// unless `keeps_range` is off.
+std::expected<std::vector<uint32_t>, std::string> RemoveStorageFormats(std::span<const uint32_t> words, std::span<const uint32_t> formats, bool keeps_range = true);
 // "ps_spirv", as "ps_5_0" for D3D
 std::string GetTarget(ShaderStage stage);
 // A file of the Vulkan SDK's "Bin" folder, empty without the SDK (VULKAN_SDK) or the file

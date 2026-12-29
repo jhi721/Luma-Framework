@@ -18,6 +18,7 @@
 #include "Resources/Vulkan/VulkanUpgradesState.hpp"
 #include "Shaders/ShaderSpirv.hpp"
 #include "Tracking/Vulkan/VulkanObjects.hpp"
+#include "Utils/Hash.hpp"
 #include "Utils/Vulkan/VulkanChain.hpp"
 #include "Utils/Vulkan/VulkanFormat.hpp"
 
@@ -424,7 +425,7 @@ void ImageRequest::PrepareResolves(const DeviceDispatch& dispatch)
    for (auto* chain = static_cast<const VkBaseInStructure*>(info.pNext); chain; chain = chain->pNext)
    {
       // The others can limit the usages
-      if (chain->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO && chain->sType != VK_STRUCTURE_TYPE_DEDICATED_ALLOCATION_IMAGE_CREATE_INFO_NV)
+      if (chain->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO && chain->sType != VK_STRUCTURE_TYPE_DEDICATED_ALLOCATION_IMAGE_CREATE_INFO_NV && !Utils::Vulkan::IsSkippedForImages(chain->sType))
          return;
    }
    if (!IsImageSupported(dispatch, resolvable))
@@ -543,7 +544,10 @@ void ImageRequest::Upgrade(const DeviceDispatch& dispatch)
          dedicated.pNext = next;
          next = &dedicated;
          break;
-      default: return refuse(std::format("it has an extension Luma can't upgrade it with (VkStructureType {})", uint32_t(chain->sType)));
+      default:
+         if (Utils::Vulkan::IsSkippedForImages(chain->sType))
+            break;
+         return refuse(std::format("it has an extension Luma can't upgrade it with (VkStructureType {})", uint32_t(chain->sType)));
       }
    }
    if (const std::string_view reason = wanted ? CheckViews(game.format, list) : std::string_view(); !reason.empty() && !refuse_format(reason))
@@ -802,7 +806,9 @@ std::vector<uint32_t> PatchShader(DeviceState& state, std::span<const uint32_t> 
 {
    if (state.storage_formats.empty())
       return {};
-   std::expected<std::vector<uint32_t>, std::string> patched = Shaders::Spirv::RemoveStorageFormats(code, state.storage_formats);
+   const std::vector<uint32_t>& misdeclared = GetRules().misdeclared_storage_shaders;
+   const bool keeps_range = misdeclared.empty() || !std::ranges::contains(misdeclared, Utils::Hash::CRC32({reinterpret_cast<const uint8_t*>(code.data()), code.size_bytes()}));
+   std::expected<std::vector<uint32_t>, std::string> patched = Shaders::Spirv::RemoveStorageFormats(code, state.storage_formats, keeps_range);
    if (patched)
    {
       GetCounters().patched_shaders += patched->empty() ? 0 : 1;

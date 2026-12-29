@@ -1277,6 +1277,11 @@ void TestRequests()
    test("an image with views of formats alike", COLOR, {.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, .chain = &lists[0]}, upgraded);
    test("an image with sRGB views too", COLOR, {.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, .chain = &lists[1]}, false);
    test("an image with integer views too", COLOR, {.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, .chain = &lists[2]}, false);
+   // Not one of an image's: as Wolfenstein: Youngblood makes its render targets
+   const VkMemoryDedicatedRequirements meaningless = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+   expected_errors = {"VUID-VkImageCreateInfo-pNext-pNext"};
+   test("an image with a structure that isn't for images", COLOR, {.chain = &meaningless}, upgraded);
+   expected_errors.clear();
    const VkExternalMemoryImageCreateInfo external = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT};
    const VkExportMemoryAllocateInfo exported = {.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT};
    test("a shared image", COLOR, {.chain = &external, .memory_chain = &exported}, false);

@@ -275,7 +275,7 @@ VkImageCreateInfo GetReadableInfo(const DeviceDispatch& dispatch, const VkImageC
    // targets) don't.
    bool limited = false;
    for (const auto* chain = static_cast<const VkBaseInStructure*>(info.pNext); chain; chain = chain->pNext)
-      limited |= chain->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO && chain->sType != VK_STRUCTURE_TYPE_DEDICATED_ALLOCATION_IMAGE_CREATE_INFO_NV;
+      limited |= chain->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO && chain->sType != VK_STRUCTURE_TYPE_DEDICATED_ALLOCATION_IMAGE_CREATE_INFO_NV && !Utils::Vulkan::IsSkippedForImages(chain->sType);
    if (limited || (info.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) || !instance || !instance->get_physical_device_image_format_properties)
       return readable;
    const VkImageUsageFlags usage = info.usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
