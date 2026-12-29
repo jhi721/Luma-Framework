@@ -636,8 +636,14 @@ void UpdateAtPresent(VkDevice device)
    UpdateAtPresent(state->record, device);
    // A command buffer that uses what goes here keeps it
    const Type selected = state->record.active_provider;
-   if (!CanReleaseUnselected(state->record) ||
-      !Providers::ReleaseUnselected(state->backends, selected, Resources::Pool::GetOptions().idle_evict_frames, [](auto& provider) { ReleaseResources(provider.state); }))
+   if (!CanReleaseUnselected(state->record))
+      return;
+   const uint32_t idle_frames = Resources::Pool::GetOptions().idle_evict_frames;
+   Providers::ForEach(state->backends, [&](auto& provider) {
+      if constexpr (requires { ReleaseUnused(provider.state, idle_frames); })
+         ReleaseUnused(provider.state, idle_frames);
+   });
+   if (!Providers::ReleaseUnselected(state->backends, selected, idle_frames, [](auto& provider) { ReleaseResources(provider.state); }))
       return;
    if (selected == Type::None)
       state->stand_in.reset();

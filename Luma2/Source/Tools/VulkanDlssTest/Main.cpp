@@ -1,4 +1,5 @@
 #include <array>
+#include <fstream>
 #include <optional>
 #include <string>
 
@@ -6,6 +7,7 @@
 #include "RayReconstructionTest.hpp"
 #include "Effects/SuperResolution/SuperResolutionKeys.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanSuperResolution.hpp"
+#include "Log/LogFile.hpp"
 #include "Settings/SettingsRegistry.hpp"
 
 // A Luma for RayReconstructionTest.cpp: gives its frames to super resolution, with what a game's module gives for Ray Reconstruction
@@ -85,12 +87,23 @@ extern "C" __declspec(dllexport) void LumaRrTestGetState(Test::State& state)
       .preset = info.settings.ray_reconstruction_preset,
       .phases = device ? SR::GetJitterPhases(device) : 0,
       .obstacle = obstacle.c_str()};
+   std::ifstream log(Log::GetPath());
+   for (std::string line; std::getline(log, line);)
+   {
+      for (const bool ray_reconstruction : {false, true})
+      {
+         const std::string name = ray_reconstruction ? "SR: Vulkan DLSS Ray Reconstruction " : "SR: Vulkan DLSS ";
+         state.made[ray_reconstruction] += line.contains(name + "makes ");
+         state.released[ray_reconstruction] += line.contains(name + "released");
+      }
+   }
 }
 
 void Luma::Game::Init()
 {
    SetInfo(Info{.name = "Vulkan DLSS test", .version = "1.0", .description = "The module of Luma's Ray Reconstruction test.", .state = DevelopmentState::Finished});
    SetOptions(Options{
+      .resource_pool = {.idle_evict_frames = Test::IDLE_FRAMES},
       .sr = {.enable = true, .hdr = true, .luma_taa = false, .ray_reconstruction = true},
       .notifications = {.silent_asserts = true},
       .supported_apis = {Api::Vulkan},

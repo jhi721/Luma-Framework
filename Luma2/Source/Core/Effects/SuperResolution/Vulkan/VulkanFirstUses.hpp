@@ -54,6 +54,8 @@ public:
    // Whether the draw before was with the same one: otherwise it has to start over
    bool HasHistory() const { return has_history; }
 
+   bool IsEmpty() const { return items.empty(); }
+
    void Clear() { items.clear(); }
 
 private:

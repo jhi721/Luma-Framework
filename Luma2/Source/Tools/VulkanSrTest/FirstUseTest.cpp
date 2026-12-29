@@ -58,6 +58,7 @@ struct Gpu
    std::set<const void*> known; // By the libraries, which recorded their setup
    std::set<const void*> set_up; // By a command buffer that ran
    int made = 0;
+   int released = 0; // By NGX
    int faults = 0; // Reads of what nothing wrote
    bool reset = false; // The last draw's
    bool fails = false; // The next execution
@@ -165,12 +166,15 @@ extern "C"
    // Never freed: a new one is never at the address of an old one
    NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_ReleaseFeature(NVSDK_NGX_Handle*)
    {
+      gpu.released++;
       return NVSDK_NGX_Result_Success;
    }
 
    NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_EvaluateFeature_C(VkCommandBuffer command_buffer, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter*, PFN_NVSDK_NGX_ProgressCallback_C)
    {
       std::scoped_lock lock(gpu.mutex);
+      if (std::exchange(gpu.fails, false))
+         return NVSDK_NGX_Result_Fail;
       RecordCommand(handle, command_buffer, false);
       return NVSDK_NGX_Result_Success;
    }
@@ -246,6 +250,11 @@ int DlssCommon::BuildCreateFlags(const SettingsData&)
 }
 
 void DlssCommon::ApplyRuntimeParams(NVSDK_NGX_Parameter*, const SettingsData&) {}
+
+int DlssCommon::ComputeJitterPhases(const SettingsData& settings)
+{
+   return settings.ray_reconstruction ? 32 : 8;
+}
 } // namespace Luma
 
 namespace {
@@ -400,6 +409,92 @@ Dlss::State StartDlss()
    return state;
 }
 
+// The frames of a game that lacks Ray Reconstruction's guides in some of them
+void TestRayReconstruction()
+{
+   static constexpr uint32_t IDLE_FRAMES = 8;
+   constexpr SettingsData PLAIN = {.output_width = 1280, .output_height = 720, .render_width = 640, .render_height = 360};
+   constexpr SettingsData GUIDED = [] {
+      SettingsData settings = PLAIN;
+      settings.ray_reconstruction = true;
+      return settings;
+   }();
+   Image image = {.image = VkImage(uintptr_t(1)), .format = VK_FORMAT_R16G16B16A16_SFLOAT, .extent = {1, 1, 1}, .range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+   const DrawInputs<Image> inputs = {.output_color = &image,
+      .source_color = &image,
+      .motion_vectors = &image,
+      .depth_buffer = &image,
+      .diffuse_albedo = &image,
+      .specular_albedo = &image,
+      .normals_roughness = &image,
+      .specular_hit_distance = &image};
+   const VkCommandBuffer command_buffer = GetCommandBuffer(0);
+   Allocate(0);
+   Dlss::State state = StartDlss();
+   // What the libraries made and released since the last call
+   const auto count = [] { return std::pair(std::exchange(gpu.made, 0), std::exchange(gpu.released, 0)); };
+   using Counts = std::pair<int, int>;
+   count();
+   gpu.faults = 0;
+   const auto draw = [&](const SettingsData& settings, uint32_t idle_frames = IDLE_FRAMES) {
+      Begin(command_buffer);
+      const bool drew = UpdateSettings(state, command_buffer, settings) && Evaluate(state, command_buffer, inputs, {});
+      Submit(command_buffer);
+      Dlss::ReleaseUnused(state, idle_frames);
+      return drew;
+   };
+
+   bool drew = true, reset = true, has_phases = true;
+   for (int i = 0; i < 20; i++)
+   {
+      const bool guided = i % 2 == 0;
+      drew &= draw(guided ? GUIDED : PLAIN);
+      reset &= gpu.reset;
+      has_phases &= GetJitterPhases(state) == (guided ? 32 : 8);
+   }
+   Check(drew && count() == Counts(2, 0), "Ray Reconstruction: one feature for it and one for DLSS, though each frame has the other one");
+   Check(reset, "Ray Reconstruction: neither goes on with a history that misses frames");
+   Check(has_phases, "Ray Reconstruction: the jitter's phases are the draw's");
+   draw(PLAIN);
+   Check(!gpu.reset, "Ray Reconstruction: DLSS goes on with the last frame's");
+   gpu.fails = true;
+   Check(!draw(GUIDED) && draw(PLAIN) && !gpu.reset, "Ray Reconstruction: also after an evaluation of it that failed");
+   draw(GUIDED);
+   Check(gpu.reset, "Ray Reconstruction: it has no history then");
+   draw(GUIDED);
+   Check(!gpu.reset && count() == Counts(0, 0), "Ray Reconstruction: and has one in the next frame");
+
+   SettingsData other_preset = GUIDED;
+   other_preset.ray_reconstruction_preset = 5;
+   draw(other_preset);
+   Check(gpu.reset, "Ray Reconstruction: a new feature has no history");
+   draw(PLAIN);
+   Check(count() == Counts(1, 1), "Ray Reconstruction: its preset makes only its feature again");
+   SettingsData other_size = PLAIN;
+   other_size.render_width = 960;
+   draw(other_size);
+   draw(other_preset);
+   Check(count() == Counts(1, 1), "Ray Reconstruction: a size makes the feature of the draw again");
+
+   for (uint32_t i = 0; i < IDLE_FRAMES - 2; i++)
+      draw(other_preset);
+   Check(count() == Counts(0, 0), "Ray Reconstruction: the other feature stays for a while");
+   draw(other_preset);
+   Check(count() == Counts(0, 1), "Ray Reconstruction: then it's released");
+   for (uint32_t i = 0; i < 3 * IDLE_FRAMES; i++)
+      draw(other_preset);
+   Check(count() == Counts(0, 0), "Ray Reconstruction: the one that draws never is");
+   draw(PLAIN);
+   Check(gpu.reset && count() == Counts(1, 0), "Ray Reconstruction: the other one is made again when it's drawn with");
+   for (uint32_t i = 0; i < 3 * IDLE_FRAMES; i++)
+      draw(PLAIN, 0);
+   Check(count() == Counts(0, 0), "Ray Reconstruction: never released with 0 frames");
+   ReleaseResources(state);
+   Begin(command_buffer);
+   Check(count() == Counts(0, 2) && gpu.faults == 0, "Ray Reconstruction: both go with the provider's resources");
+   Vk::RemovePoolCommandBuffers(*GetDispatch().objects, POOL);
+}
+
 FfxFsr::State StartFsr3()
 {
    FfxFsr::State state;
@@ -446,6 +541,7 @@ int main()
 
    TestTracking();
    TestProvider("DLSS", &StartDlss, false);
+   TestRayReconstruction();
    TestProvider("FSR 3", &StartFsr3, true);
    TestProvider("XeSS", &StartXess, true);
    for (const uint32_t version : {VK_API_VERSION_1_0, VK_API_VERSION_1_1})

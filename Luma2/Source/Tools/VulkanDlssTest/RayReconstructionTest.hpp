@@ -10,6 +10,7 @@ constexpr uint32_t RENDER_WIDTH = 960, RENDER_HEIGHT = 540, OUTPUT_WIDTH = 1920,
 // Of the guides' images, which the game renders to a part of
 constexpr uint32_t GUIDE_WIDTH = 1024, GUIDE_HEIGHT = 576;
 constexpr uint32_t GUIDES = 6;
+constexpr uint32_t IDLE_FRAMES = 64; // Until a feature that nothing draws with is released
 
 // What the frame lacks for Ray Reconstruction. The first ones are the guides, in the order of Frame's.
 enum class Lack : int
@@ -51,6 +52,8 @@ struct State
    bool ran = false; // In the last draw
    uint32_t preset = 0; // NGX's value
    int phases = 0;
+   // The features so far, by Luma.log: plain DLSS's, then Ray Reconstruction's
+   int made[2] = {}, released[2] = {};
    const char* obstacle = ""; // Until the next call
 };
 } // namespace Test

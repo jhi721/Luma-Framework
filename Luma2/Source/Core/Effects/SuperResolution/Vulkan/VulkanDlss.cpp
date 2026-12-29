@@ -209,7 +209,18 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] VkDevice device)
 void ReleaseResources(State& state)
 {
    state.feature.reset();
-   state.features.Clear();
+   for (FeatureSet& set : state.feature_sets)
+      set.features.Clear();
+}
+
+void ReleaseUnused(State& state, uint32_t frames)
+{
+   const bool ray_reconstruction = !state.settings.ray_reconstruction;
+   FeatureSet& set = state.feature_sets[ray_reconstruction];
+   if (set.features.IsEmpty() || set.unused_frames >= frames || ++set.unused_frames < frames)
+      return;
+   set.features.Clear();
+   Log::Info("SR: Vulkan DLSS{} released, no draw used it for {} frames", ray_reconstruction ? " Ray Reconstruction" : "", frames);
 }
 
 void Deinit(State& state)
@@ -233,12 +244,14 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuf
 #if defined(LUMA_USE_NGX) && LUMA_USE_NGX
    if (!state.capabilities.supported)
       return false;
-   if (state.settings != settings)
-      ReleaseResources(state);
-   state.feature = state.features.Find(command_buffer);
+   FeatureSet& set = state.feature_sets[settings.ray_reconstruction];
+   if (set.settings != settings)
+      set.features.Clear();
+   set.settings = state.settings = settings;
+   set.unused_frames = 0;
+   state.feature = set.features.Find(command_buffer);
    if (state.feature)
       return true;
-   state.settings = settings;
 
    auto feature = std::make_shared<Feature>();
    NVSDK_NGX_Result result = NVSDK_NGX_Result_Fail;
@@ -270,8 +283,8 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuf
    Log::Info("SR: Vulkan DLSS{} makes {}x{} from {}x{}, mode {}, flags 0x{:X}, preset {}", settings.ray_reconstruction ? " Ray Reconstruction" : "", settings.output_width,
       settings.output_height, settings.render_width, settings.render_height, quality_mode, flags,
       settings.ray_reconstruction ? settings.ray_reconstruction_preset : settings.render_preset);
-   state.features.Add(feature);
-   state.features.Use(command_buffer);
+   set.features.Add(feature);
+   set.features.Use(command_buffer);
    state.feature = std::move(feature);
    return true;
 #else
@@ -289,6 +302,7 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuffer co
    NVSDK_NGX_Resource_VK color = GetResource(*inputs.source_color, false), depth = GetResource(*inputs.depth_buffer, false),
                          motion_vectors = GetResource(*inputs.motion_vectors, false), output = GetResource(*inputs.output_color, true);
    const bool ray_reconstruction = state.settings.ray_reconstruction;
+   const bool has_history = state.feature_sets[ray_reconstruction].features.HasHistory() && state.evaluated_ray_reconstruction == ray_reconstruction;
    const bool has_exposure = inputs.exposure && !ray_reconstruction; // It has no use for one, nor for the pre-exposure
    NVSDK_NGX_Resource_VK exposure = has_exposure ? GetResource(*inputs.exposure, false) : NVSDK_NGX_Resource_VK{};
    NVSDK_NGX_Resource_VK diffuse_albedo = {}, specular_albedo = {}, normals_roughness = {}, specular_hit_distance = {}, color_before_transparency = {}, depth_of_field = {};
@@ -308,7 +322,7 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuffer co
    NVSDK_NGX_Parameter_SetF(values, NVSDK_NGX_Parameter_DLSS_Pre_Exposure, ray_reconstruction || params.pre_exposure == 0.f ? 1.f : params.pre_exposure);
    NVSDK_NGX_Parameter_SetF(values, NVSDK_NGX_Parameter_DLSS_Exposure_Scale, 1.f);
    NVSDK_NGX_Parameter_SetF(values, NVSDK_NGX_Parameter_Sharpness, 0.f);
-   NVSDK_NGX_Parameter_SetI(values, NVSDK_NGX_Parameter_Reset, params.reset || !state.features.HasHistory() ? 1 : 0);
+   NVSDK_NGX_Parameter_SetI(values, NVSDK_NGX_Parameter_Reset, params.reset || !has_history ? 1 : 0);
    NVSDK_NGX_Parameter_SetUI(values, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, params.render_width);
    NVSDK_NGX_Parameter_SetUI(values, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, params.render_height);
    if (ray_reconstruction)
@@ -336,8 +350,12 @@ bool Evaluate([[maybe_unused]] State& state, [[maybe_unused]] VkCommandBuffer co
    }
    const NVSDK_NGX_Result result = NVSDK_NGX_VULKAN_EvaluateFeature_C(command_buffer, state.feature->handle, values, nullptr);
    if (NVSDK_NGX_FAILED(result))
+   {
       state.refusal = {std::format("its evaluation failed (0x{:08X})", uint32_t(result)), DlssCommon::CanHeal(result)};
-   return NVSDK_NGX_SUCCEED(result);
+      return false;
+   }
+   state.evaluated_ray_reconstruction = ray_reconstruction;
+   return true;
 #else
    return false;
 #endif

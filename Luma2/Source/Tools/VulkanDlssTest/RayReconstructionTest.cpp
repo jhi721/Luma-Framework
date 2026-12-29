@@ -146,6 +146,7 @@ int main(int argc, char** argv)
       OtherFormat,
    };
    Told told = Told::Nothing;
+   bool resets = false;
    double noise = 0.0; // The input's error
    // False when super resolution drew nothing
    const auto render = [&](Test::Lack lack, bool reads) {
@@ -212,7 +213,7 @@ int main(int argc, char** argv)
       }
       drawn.jitter[0] = jitter_x;
       drawn.jitter[1] = jitter_y;
-      drawn.reset = index <= 2; // The second one is the first with new settings
+      drawn.reset = resets || index <= 2; // The second one is the first with new settings
       drawn.lack = lack;
       const bool drew = draw(commands, drawn);
       if (reads)
@@ -343,7 +344,43 @@ int main(int argc, char** argv)
       Report(is_plain && get().ran, std::format("DLSS draws without {}, then Ray Reconstruction again", name), obstacle);
    }
 
-   bool drew = run(Test::Lack::Usage, SHORT_FRAMES);
+   // Frames that lack something among those that don't
+   set(true, 2);
+   run(Test::Lack::Nothing, Test::IDLE_FRAMES + 2); // DLSS's own feature goes
+   const Test::State alone = get();
+   bool drew = true, alternated = true;
+   for (int i = 0; i < int(2 * Test::IDLE_FRAMES); i++)
+   {
+      const bool lacks = i % 2 == 1;
+      drew &= render(lacks ? Test::Lack::Matrices : Test::Lack::Nothing, false);
+      alternated &= get().ran == !lacks;
+   }
+   const Test::State both = get();
+   Report(drew && alternated && both.made[0] == alone.made[0] + 1 && both.made[1] == alone.made[1] && both.released[0] == alone.released[0] && both.released[1] == alone.released[1],
+      "a feature of each draws every other frame", std::format("{} and {} made, {} and {} released", both.made[0] - alone.made[0], both.made[1] - alone.made[1], both.released[0] - alone.released[0], both.released[1] - alone.released[1]));
+   run(Test::Lack::Matrices, Test::IDLE_FRAMES + 2);
+   state = get();
+   Report(state.released[1] == both.released[1] + 1 && state.released[0] == both.released[0], "Ray Reconstruction's is released once only DLSS draws",
+      std::format("{} and {} released", state.released[0] - both.released[0], state.released[1] - both.released[1]));
+
+   // The same last frame, after one of Ray Reconstruction, one that lacks something, or as a camera cut
+   const auto finish = [&](Test::Lack before, bool cuts) {
+      run(Test::Lack::Nothing, 14);
+      render(before, false);
+      resets = cuts;
+      render(Test::Lack::Nothing, true);
+      resets = false;
+      const auto* texels = reinterpret_cast<const HALF*>(readback.data);
+      return Captured(std::vector<HALF>(texels, texels + size_t(Test::OUTPUT_WIDTH) * Test::OUTPUT_HEIGHT * 4), get().ran);
+   };
+   set(true, 1); // D: a reset leaves nothing of it
+   finish(Test::Lack::Nothing, false);
+   const Captured continued = finish(Test::Lack::Nothing, false), cut = finish(Test::Lack::Nothing, true), after_gap = finish(Test::Lack::Matrices, false);
+   const double from_cut = compare(after_gap, cut), from_continued = compare(continued, cut);
+   Report(continued.second && cut.second && after_gap.second && from_cut < from_continued / 4.0, "Ray Reconstruction starts over after a frame without it",
+      std::format("apart from a camera cut by {:.6f}, the history makes {:.6f}", from_cut, from_continued));
+
+   drew = run(Test::Lack::Usage, SHORT_FRAMES);
    state = get();
    Report(drew && measure() < 2.0 && state.dlss && !state.active && !state.ran && std::string_view(state.obstacle).contains("sr_specular_hit_distance"),
       "DLSS draws what Ray Reconstruction refuses", state.obstacle);
