@@ -891,6 +891,7 @@ PresentBelowReShade::PresentBelowReShade(VkQueue queue, VkPresentInfoKHR& presen
       present.waitSemaphoreCount = 1;
       present.pWaitSemaphores = &semaphore;
    }
+   Effects::LowLatency::Vulkan::AddPresentId(*work.dispatch, present, ids);
 }
 
 VkResult QueuePresentKHR(const Hooks::Vulkan::DeviceDispatch& dispatch, bool from_game, VkQueue queue, const VkPresentInfoKHR* present_info)
@@ -913,7 +914,9 @@ VkResult QueuePresentKHR(const Hooks::Vulkan::DeviceDispatch& dispatch, bool fro
       modified.pWaitSemaphores = &semaphore;
    }
    VkPresentIdKHR ids;
-   Effects::LowLatency::Vulkan::AddPresentId(dispatch, modified, ids);
+   // The frame's markers are a part of the work left for the present below ReShade
+   if (!left_work.dispatch)
+      Effects::LowLatency::Vulkan::AddPresentId(dispatch, modified, ids);
    const VkResult result = present(&modified);
    if (result == VK_ERROR_DEVICE_LOST)
       Validation::Vulkan::ReportDeviceLost(dispatch, "vkQueuePresentKHR");

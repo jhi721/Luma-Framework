@@ -17,8 +17,8 @@ VkSemaphore BeginPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue 
 // With the swapchains the game presented
 void FinishPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, const VkPresentInfoKHR& present);
 
-// For the present itself, once: adds the ID of Reflex's markers of this frame, unless the game can present with its own. `ids` lives as
-// long as `present`, its values until the thread's next call.
+// For the present itself, once and after its BeginPresent: adds the ID of Reflex's markers of this frame, unless the game can present with its own.
+// `ids` lives as long as `present`, its values until the thread's next call.
 void AddPresentId(const Hooks::Vulkan::DeviceDispatch& dispatch, VkPresentInfoKHR& present, VkPresentIdKHR& ids);
 
 // Before it's destroyed, and while the device lives
