@@ -36,7 +36,7 @@ GAME = os.path.join(LUMA2, "Resources", "Wolfenstein Youngblood", "Shaders")
 CORE = os.path.join(LUMA2, "Resources", "Global", "Shaders")
 TOOLS = os.path.join(os.environ["VULKAN_SDK"], "Bin")
 COMPOSITE = "926CEA19"
-GAME_ON, LUMA_ON = 1, 2  # The first of ssrparms2: the game's, and Main.cpp's with Ray Reconstruction
+GAME_ON, LUMA_ON, GAME_BLUR = 1, 100, -100  # The first of ssrparms2: the game's, and Main.cpp's with Ray Reconstruction and without RTFilterFix
 CBUFFER, SAMPLER, UAV = 48, 64, 96  # Where Core moves its own shaders' b0, s0 and u0 (Compiler::OWN_SPIRV_*_SHIFT)
 BUILDS = [{"DEVELOPMENT": 0, "TEST": 0}, {"DEVELOPMENT": 0, "TEST": 1}, {"DEVELOPMENT": 1, "TEST": 1, "CPU_DEVELOPMENT": 1}]
 WIDTH, HEIGHT = 96, 64
@@ -97,6 +97,8 @@ class Shader(Spirv.Shader):
             texels = values[w[2]].sample3(*values[w[3]][:3])
             values[w[1]] = [texels[..., i] for i in range(4)]
             return None
+        if op == 96 and w[5:] == (0,):  # A gather with the operands "None"
+            return run(op, w[:5], values, memory, pointers, incoming, mask, count)
         shared = lambda pointer: pointer in pointers and isinstance(memory.get(pointers[pointer][0]), Spirv.Shared)
         if op == 62 and shared(w[0]):
             return run(op, w, {**values, w[1]: [values[w[1]]]}, memory, pointers, incoming, mask, count)
@@ -236,8 +238,8 @@ def check_composite(shader, game):
     images = get_images()
     on = {"ssrparms2": [LUMA_ON, 50, 5, 94.067]}
     vanilla = run_composite(game, images)
-    error = max(get_error(run_composite(shader, images, ssrparms2=[value, 50, 5, 94.067]), vanilla) for value in (0, GAME_ON))
-    check("off: the game's composite", error < 2e-3, f"off by {error:.1e}")
+    error = get_error(run_composite(shader, images, ssrparms2=[GAME_BLUR, 50, 5, 94.067]), vanilla)
+    check("off and with the game's blur: the game's composite", error < 2e-3, f"off by {error:.1e}")
     # What the game makes without its filter, and without a TAA to hide the dithers from
     expected = run_composite(game, images, ssrparms2=[GAME_ON, 0, 5, 94.067], nummultisamples=[0, 0, 0, 0])
     result = run_composite(shader, images, **on)
@@ -251,6 +253,50 @@ def check_composite(shader, game):
     for name, texels in (("gray", [gray, gray, gray, rest]), ("blue", [rest * 0, rest * 0, blue, rest])):
         result = run_composite(shader, images | {(1, 2): Spirv.Texture(np.stack(texels, -1).reshape(HEIGHT, WIDTH, 4))}, **on)
         check(f"on: nothing negative or over a half float from a compressed {name} at its limit", (result >= 0).all() and (result < NO_HIT).all(), f"up to {result.max():.0f}")
+
+
+def check_filter(shader, game):
+    """The blur without Ray Reconstruction, by which rays hit"""
+    images = get_images()
+    names = {"game's": (game, GAME_ON), "Luma's": (shader, GAME_ON)}
+    run = lambda name, images, **changes: run_composite(names[name][0], images, ssrparms2=[names[name][1], 50, 5, 94.067], **changes)
+    stored = images[1, 5].texels[..., 0]
+    near = images | {(1, 5): texture(np.minimum(stored, F32(220 / 255)))}  # Under 3/4 of the longest distance
+    error = get_error(run("Luma's", near), run("game's", near))
+    check("the blur where all rays hit: the game's", error < 2e-3, f"off by {error:.1e}")
+    compressed = images[1, 2].texels.copy()
+    compressed[..., :3] = 0
+    missed = images | {(1, 2): texture(compressed), (1, 5): texture(np.ones_like(stored))}
+    error = get_error(run("Luma's", missed), run("game's", missed))
+    check("the blur where no ray hits: the image based light", error < 2e-3, f"off by {error:.1e}")
+
+    # A flat white mirror-like surface that faces the camera, half as smooth, without anything but its reflections. Every other ray hits, at random.
+    corners = np.asarray([VIEW[name][:3] for name in ("frustumvectl", "frustumvectr", "frustumvecbl", "frustumvecbr")])
+    forward = np.linalg.lstsq(corners, np.ones(4), rcond=None)[0]
+    octahedral = forward / np.abs(forward).sum()
+    assert octahedral[2] >= 0 or abs(octahedral[2]) < 1e-3
+    fill = lambda *values: np.broadcast_to(np.asarray(values, F32), (HEIGHT, WIDTH, 4)).copy()
+    view_depth, light = 5, 0.02  # Dark enough that the compression doesn't matter
+    hits = np.random.default_rng(1).random((HEIGHT, WIDTH)) < 0.5
+    rays = fill(light, light, light, 0) / F32(1 + 5 * light) * hits[..., None]
+    rays[..., 3] = view_depth * 0.01
+    flat = images | {3: texture(np.full((HEIGHT, WIDTH), 1.00002 - 0.0600009 / view_depth, F32)), (1, 2): texture(rays), (1, 3): texture(fill(1, 1, 1, (1 + 0.5**0.5) / 2)), (1, 4): texture(fill(*octahedral[:2], 0, 0)),
+                     (1, 5): texture(np.where(hits, F32(0.5), F32(1))), (1, 7): texture(fill(0, 0, 0, 0))}
+    only = {"ssdoparms": [0, 0, 0, 0], "fogparms": [0, 0, 0, 0]}
+    inside = (X > 14) & (X < WIDTH * SCENE - 14) & (Y > 10) & (Y < HEIGHT * SCENE - 10)
+    is_hit = hits.ravel()
+    both = flat | {(1, 6): texture(fill(light, light, light, 0))}  # The probes have the same light: the hits don't matter
+    means = {name: run(name, both, **only)[inside, 0] / light for name in names}
+    check("the blur where half the rays hit: the full brightness, 0.76 of it in the game", np.abs(means["Luma's"] - 1).max() < 5e-3 and 0.7 < means["game's"].mean() < 0.82, f"{means["Luma's"].mean():.3f} against {means["game's"].mean():.3f}")
+    alone = flat | {(1, 6): texture(fill(0, 0, 0, 0))}  # And without theirs it's the part that hits
+    parts = {name: run(name, alone, **only)[:, 0] / light for name in names}
+    ours, theirs = (parts[name][inside & ~is_hit] for name in ("Luma's", "game's"))
+    check("a pixel whose own ray missed gets its neighbours' light, none in the game", abs(ours.mean() - 0.5) < 0.05 and ours.min() > 0.1 and not theirs.any(), f"{ours.min():.2f} to {ours.max():.2f}")
+    difference = abs(parts["Luma's"][inside & is_hit].mean() - ours.mean())
+    check("as much as one whose ray hit", difference < 0.08, f"{difference:.3f} apart")
+    # The rays stop where the surface is too rough for them
+    rough = alone | {(1, 3): texture(fill(1, 1, 1, 0.55))}
+    check("no light from the rays on a surface that has none", not run("Luma's", rough, **only)[inside].any())
 
 
 def check_guides(shader, game):
@@ -330,6 +376,7 @@ def main():
         game = flatten(original, os.path.join(output, COMPOSITE))
         composite = flatten(os.path.join(output, "DeferredCompositeRT0"), os.path.join(output, "ours"))
         check_composite(composite, game)
+        check_filter(composite, game)
         check_guides(ours["Guides"], game)
         check_transparents(ours["Opaque"], ours["Blur"])
     return len(failures)

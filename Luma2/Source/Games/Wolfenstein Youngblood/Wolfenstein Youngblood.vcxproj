@@ -39,6 +39,7 @@
     <ClCompile Include="Main.cpp" />
     <ClInclude Include="AdaptiveScale.hpp" />
     <ClInclude Include="AlbedoPatch.hpp" />
+    <ClInclude Include="RayGuides.hpp" />
     <ClInclude Include="RayJitterPatch.hpp" />
     <ClInclude Include="AmbientOcclusion.hpp" />
     <ClInclude Include="Engine.hpp" />

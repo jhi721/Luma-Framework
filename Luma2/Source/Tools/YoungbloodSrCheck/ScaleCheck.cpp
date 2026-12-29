@@ -19,6 +19,7 @@
 #include "Engine.hpp"
 #include "NativeDlss.hpp"
 #include "PauseState.hpp"
+#include "RayGuides.hpp"
 #include "RayJitterPatch.hpp"
 #include "ResolutionScale.hpp"
 #include "TaaInputs.hpp"
@@ -167,24 +168,25 @@ void CheckControl()
       stubborn.refused = Youngblood::CVar(i);
       Youngblood::ScaleControl other;
       auto all = half;
-      all[size_t(ReflectionsBlurRadius)] = Youngblood::MarkRayJitter(1.f);
+      all[size_t(ReflectionsBlurRadius)] = Youngblood::MarkRays(1.f, Youngblood::RAY_CHANGE_JITTER);
       const bool first = other.Update(stubborn, all), second = other.Update(stubborn, all);
       restored &= (!first || !second) && stubborn.values == vanilla.values;
    }
    Check("a variable that the engine doesn't take: refused, all as before", restored);
 
-   // The rays' switch, over the player's radius
+   // The rays' switches, over the player's radius
    Access marked;
-   marked[ReflectionsBlurRadius] = 2.5f;
+   marked[ReflectionsBlurRadius] = 2.25f;
    Youngblood::ScaleControl rays;
    bool stays_marked = true;
-   for (int frame = 0; frame < 3; frame++)
+   for (const uint32_t changes : {1u, 1u, 3u, 2u, 2u})
    {
-      Youngblood::WantedCVars jittered;
-      jittered[size_t(ReflectionsBlurRadius)] = Youngblood::MarkRayJitter(rays.GetOwn(marked, ReflectionsBlurRadius));
-      stays_marked &= rays.Update(marked, jittered) && marked[ReflectionsBlurRadius] == 2.f + Youngblood::RAY_JITTER_MARK;
+      Youngblood::WantedCVars wanted;
+      wanted[size_t(ReflectionsBlurRadius)] = Youngblood::MarkRays(rays.GetOwn(marked, ReflectionsBlurRadius), changes);
+      stays_marked &= rays.Update(marked, wanted) && marked[ReflectionsBlurRadius] == 2.f + float(changes) * Youngblood::RAY_MARK_STEP;
    }
-   Check("the rays' mark stays by the player's blur radius, which comes back", stays_marked && marked.writes == 1 && rays.Update(marked, {}) && marked[ReflectionsBlurRadius] == 2.5f);
+   Check("the rays' marks by the player's blur radius, which comes back", stays_marked && marked.writes == 3 && rays.Update(marked, {}) && marked[ReflectionsBlurRadius] == 2.25f);
+   Check("which they change by 3/128 of a pixel at most from a whole one, and by nothing without a change", Youngblood::MarkRays(50.f, 3) == 50.f + 3.f / 128.f && Youngblood::MarkRays(2.25f, 0) == 2.25f);
 
    // Frame generation's, which needs no scale
    Youngblood::WantedCVars synchronous;
@@ -197,6 +199,34 @@ void CheckControl()
    stays &= !third.Update(generating, half) && third.Update(generating, synchronous) && generating.values == without_async;
    Check("without a scale, or after a refused one: only no asynchronous post process", stays);
    Check("and the player's after it", third.Update(generating, {}) && generating.values == vanilla.values);
+}
+
+// The TAA against the composite that draws its guides: the engine records them in either order, another one in each frame
+void CheckGuides()
+{
+   using Youngblood::GuideRefusal;
+   constexpr uint2 SIZE = {1280, 720}, OTHER = {1920, 1080};
+   Youngblood::GuideSlot slot;
+   Check("no guides before the first composite", Youngblood::FindGuideRefusal(slot.Get(), 0, SIZE) == GuideRefusal::NotDrawn);
+   uint32_t random = 1;
+   bool all = true;
+   slot.Set({.size = SIZE, .frame = 0});
+   for (uint64_t frame = 1; frame < 200; frame++)
+   {
+      random = random * 1664525u + 1013904223u;
+      const bool taa_first = frame < 20 ? frame % 2 : random >> 31;
+      if (!taa_first)
+         slot.Set({.size = SIZE, .frame = frame});
+      for (int reader = 0; reader < 3; reader++) // The depth of field, the outlines and the TAA
+         all &= Youngblood::FindGuideRefusal(slot.Get(), frame, SIZE) == GuideRefusal::None;
+      if (taa_first)
+         slot.Set({.size = SIZE, .frame = frame});
+   }
+   Check("guides in each frame, whichever of the composite and the TAA is recorded first", all);
+   slot.Set({.size = SIZE, .frame = 200});
+   Check("none of a frame before the last, nor of another size", Youngblood::FindGuideRefusal(slot.Get(), 202, SIZE) == GuideRefusal::Old && Youngblood::FindGuideRefusal(slot.Get(), 200, OTHER) == GuideRefusal::Size && Youngblood::FindGuideRefusal(slot.Get(), 201, SIZE) == GuideRefusal::None);
+   slot.Set({.frame = 201});
+   Check("nor after a composite that drew none", Youngblood::FindGuideRefusal(slot.Get(), 201, SIZE) == GuideRefusal::NotDrawn);
 }
 
 // ---- The adaptive scale, against a made up GPU ----
@@ -1153,6 +1183,7 @@ int wmain(int count, wchar_t** arguments)
    CheckSizes();
    CheckPhases();
    CheckControl();
+   CheckGuides();
    CheckAdaptive();
    CheckScenarios();
    CheckPatterns();

@@ -11,7 +11,8 @@
 
 // The denoiser that comes later wants the reflections as they were traced, and no pattern of the screen's pixels on the rest
 #if RAY_TRACING
-#define RAY_RECONSTRUCTION (SsrParms2.x > 1.5) // The game's is 0 or 1. Luma draws with 2 when the denoiser will run on this frame.
+#define RAY_RECONSTRUCTION (SsrParms2.x > 50.0) // Luma's 100, when the denoiser will run on this frame. The game's is "rt_textureLodBias".
+#define GAME_BLUR (SsrParms2.x < -50.0) // Luma's -100, to compare with: rays without a hit count as black
 #else
 #define RAY_RECONSTRUCTION false
 #endif
@@ -22,7 +23,7 @@ cbuffer _viewUniforms_ubo : register(b0, space0)
    float4 NumMultiSamples; // zw: not 0 with a TAA
    float4 FrameNumber;
 #if RAY_TRACING
-   float4 SsrParms2; // x: on, y: the blur's radius in pixels, z: the color compression, w: the longest hit distance
+   float4 SsrParms2; // x: how it filters, see above, y: the blur's radius in pixels, z: the color compression, w: the longest hit distance
    float4 SsrParms; // y: the smoothness where the reflections begin, w: the offset of the blur's rotation
    float4 FrustumVecTL;
    float4 FrustumVecTR;
@@ -155,6 +156,42 @@ float GetBayer4x4(uint2 pixel, uint offset)
    return (((values >> ((cell.y + ((cell.x & 1) << 2)) << 2)) + offset) & 0xF) / 16.0;
 }
 
+// How much of a ray's light counts, by its hit distance as it is stored: all of it up to 3/4 of the longest one, none without a hit
+float4 GetHitFade(float4 encodedDistance)
+{
+   return 1.0 - saturate((sqr(encodedDistance) - 0.75) / 0.25);
+}
+
+// The same of what a bilinear read of the reflections at "uv" gets, by the texels that it blends. x: of all of them, y: of those with a hit, which are the only
+// ones with light.
+float2 GetTapFade(float2 uv, float2 texelSize)
+{
+   const float2 position = uv / texelSize - 0.5;
+   const float2 blend = frac(position);
+   const float4 weights = float4((1.0 - blend.x) * blend.y, blend.x * blend.y, blend.x * (1.0 - blend.y), (1.0 - blend.x) * (1.0 - blend.y));
+   const float4 distances = HitDistanceMap.GatherRed(HitDistanceMap_sampler, (floor(position) + 1.0) * texelSize);
+   const float hits = dot(weights, distances < 1.0 ? 1.0 : 0.0);
+   const float fade = dot(weights, GetHitFade(distances));
+   return float2(fade, hits > 0.0 ? fade / hits : 0.0);
+}
+
+// For the blur's radius where the pixel's own ray missed: the largest fade of the 4x4 rays around it, and the mean distance of their hits as a part of the longest
+float2 GetNearHits(uint2 pixel, float2 texelSize)
+{
+   const float2 size = round(1.0 / InstancePositionToViewTexture.xy); // Nothing next to a scaled scene
+   const float2 corner = min(float2(pixel), size - 3.0);
+   float2 sum = 0.0;
+   float fade = 0.0;
+   [unroll] for (uint i = 0; i < 4; i++)
+   {
+      const float4 distances = HitDistanceMap.GatherRed(HitDistanceMap_sampler, (corner + float2(i & 1, i >> 1) * 2.0) * texelSize);
+      const float4 fades = GetHitFade(distances);
+      sum += float2(dot(fades, sqr(distances)), dot(fades, 1.0));
+      fade = max(fade, max(max(fades.x, fades.y), max(fades.z, fades.w)));
+   }
+   return float2(fade, sum.y > 0.0 ? sum.x / sum.y : 0.0);
+}
+
 // The traced reflections, blurred by how rough the surface and how far the hit is, over the image based ones. The occlusion is only the latter's.
 float3 GetReflections(int3 pixel, float2 uv, float2 texelSize, float occlusion)
 {
@@ -169,7 +206,8 @@ float3 GetReflections(int3 pixel, float2 uv, float2 texelSize, float occlusion)
    const float maxHitDistance = GetMaxHitDistance(smoothness, SsrParms2.w);
    const float hitDistance = sqr(HitDistanceMap.Load(pixel).x) * maxHitDistance;
    const float distanceFade = 1.0 - saturate((hitDistance / maxHitDistance - 0.75) / 0.25);
-   const float fade = min(distanceFade, GetTracedPart(smoothness, SsrParms.y));
+   const float tracedPart = GetTracedPart(smoothness, SsrParms.y);
+   float fade = min(distanceFade, tracedPart);
 
    const float viewDepth = center.w / 0.01;
    const float3 position = GetFrustumVector(uv) * viewDepth;
@@ -178,10 +216,20 @@ float3 GetReflections(int3 pixel, float2 uv, float2 texelSize, float occlusion)
    float3 reflections = center.rgb;
    [branch] if (!RAY_RECONSTRUCTION)
    {
-      const float2 radius = texelSize * abs(SsrParms2.y) * roughness * fade * (saturate(hitDistance / 0.5) * 0.9 + 0.1);
+      float radiusFade = fade;
+      float radiusDistance = hitDistance;
+      [branch] if (distanceFade < 1.0 && tracedPart > 0.0 && !GAME_BLUR)
+      {
+         const float2 nearHits = GetNearHits(pixel.xy, texelSize);
+         radiusFade = min(nearHits.x, tracedPart);
+         radiusDistance = nearHits.y * maxHitDistance;
+      }
+      const float2 radius = texelSize * abs(SsrParms2.y) * roughness * radiusFade * (saturate(radiusDistance / 0.5) * 0.9 + 0.1);
       const float angle = GetBayer4x4(pixel.xy, uint(SsrParms.w)) * (PI * 2.0);
       const float2 rotation = float2(cos(angle), sin(angle));
-      float3 sum = center.rgb;
+      // Each ray's light by its own fade. The surface's part is the pixel's for all of them, so the taps need no smoothness.
+      float3 sum = center.rgb * (GAME_BLUR ? 1.0 : distanceFade);
+      float fades = distanceFade;
       float weights = 1.0;
       [unroll] for (uint i = 0; i < 16; i++)
       {
@@ -190,10 +238,13 @@ float3 GetReflections(int3 pixel, float2 uv, float2 texelSize, float occlusion)
          const float4 tap = SAMPLE(ReflectionMap, tapUV);
          const float planeDistance = dot(normal, GetFrustumVector(tapUV) * (tap.w / 0.01) - position);
          const float weight = saturate(1.0 - abs(planeDistance) * (100.0 / viewDepth));
-         sum += tap.rgb * weight;
+         const float2 tapFade = GetTapFade(tapUV, texelSize);
+         sum += tap.rgb * weight * (GAME_BLUR ? 1.0 : tapFade.y);
+         fades += tapFade.x * weight;
          weights += weight;
       }
-      reflections = sum / weights;
+      reflections = sum / (GAME_BLUR ? weights : max(fades, 0.0001)); // Black without a hit
+      fade = GAME_BLUR ? fade : min(fades / weights, tracedPart);
    }
    float compression = 1.0 - dot(reflections, float3(0.299, 0.587, 0.114)) * SsrParms2.z; // As the rays compressed them
    if (RAY_RECONSTRUCTION)

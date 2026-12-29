@@ -50,20 +50,53 @@ def check_rays(shaders, patched):
             index //= base
         return value
 
+    # What a pixel shows was at its middle minus the image's jitter: (-x, y) of the sequence in pixels, y down
+    expected = [(halton(i + 1, 3) - 0.5, 0.5 - halton(i + 1, 2)) for i in range(32)]
+    near = lambda a, b: all(abs(x - y) < 1e-6 for x, y in zip(a, b, strict=True))
+    f32 = lambda value: struct.unpack("<f", struct.pack("<f", value))[0]
+    number = r"(-?[\d.e-]+)"
+    test = rf"float (\w+) = fract\(\w+\._m19\.y\);\nbool %s = \(abs\(\1 - {number}\) < {number}\) \|\| \(abs\(\1 - {number}\) < {number}\);"
     wrong = []
     for name in ("A36503BF", "AFCFDDD3"):
-        before, after = decompile(os.path.join(shaders, name + ".5313.spv")), decompile(os.path.join(patched, name + ".rays.spv"))
-        added, removed = [line for line in after if line not in before], [line for line in before if line not in after]
-        text = "\n".join(added)
-        table = [(float(x), float(y)) for x, y in re.findall(r"vec2\((-?[\d.e-]+), (-?[\d.e-]+)\)", next((line for line in added if "[32] = " in line), ""))]
-        # The image moves by (-x, y) of the sequence in pixels, y down: what a pixel shows was at its middle minus that
-        expected = [(halton(i + 1, 3) - 0.5, 0.5 - halton(i + 1, 2)) for i in range(32)]
-        if len(table) != 32 or any(abs(a - b) > 1e-6 for got, wanted in zip(table, expected) for a, b in zip(got, wanted)):
-            wrong.append(f"{name}: the table isn't the jitter's")
-        shape = re.search(r"int (\w+) = int\((\w+)\._m6\.x\);\n.*?\(\(\1 & 1\) == 0\) \? 0\.25 : \(-0\.25\);\nfloat (\w+) = .*\nbool (\w+) = abs\(fract\(\2\._m19\.y\) - 0\.7578125\) < 0\.0009765625;\n"
-                          r"int (\w+) = \1 & 31;\nvec2 \w+ = \(vec2\(gl_LaunchIDNV\.xy\) \+ vec2\(0\.5\)\) \+ vec2\(\4 \? (\w+)\[\5\]\.x : \3, \4 \? \6\[\5\]\.y : \3\);", text)
-        if not shape or len(added) != 7 or len(removed) != 2:
-            wrong.append(f"{name}: {len(added)} lines for {len(removed)} of the game's")
+        before = decompile(os.path.join(shaders, name + ".5313.spv"))
+        for kind in ("jitter", "offset", "rays", "reverse"):  # The last two are both, in either order
+            after = decompile(os.path.join(patched, f"{name}.{kind}.spv"))
+            added, removed = [line for line in after if line not in before], [line for line in before if line not in after]
+            text, title = "\n".join(added), f"{name}.{kind}"
+            has_jitter, has_offset = kind != "offset", kind != "jitter"
+            if (len(added), len(removed)) != (8 * has_jitter + 3 * has_offset, 2 * has_jitter + has_offset):
+                wrong.append(f"{title}: {len(added)} lines for {len(removed)} of the game's")
+                continue
+
+            def get_test(change):  # Of the blur's radius
+                found = re.search(test % change, text)
+                values = [float(value) for value in found.groups()[1:]] if found else [0] * 4
+                return lambda radius: any(abs(f32(radius) % 1 - values[i]) < values[i + 1] for i in (0, 2))
+
+            jitter = re.search(r"int (\w+) = int\(\w+\._m6\.x\);\nfloat (\w+) = \(\(\1 & 1\) == 0\) \? 0\.25 : \(-0\.25\);\nfloat (\w+) = \2 \* .*;\n(?:.*\n)*?"
+                               r"int (\w+) = \1 & 31;\nvec2 \w+ = \(vec2\(gl_LaunchIDNV\.xy\) \+ vec2\(0\.5\)\) \+ vec2\((\w+) \? (\w+)\[\4\]\.x : \3, \5 \? \6\[\4\]\.y : \3\);", text)
+            offset = re.search(rf"\(\((\w+) \? {number} : {number}\) \+ \(\(\1 \? {number} : {number}\) \* ", text)
+            if bool(jitter) != has_jitter or bool(offset) != has_offset:
+                wrong.append(f"{title}: another change than the patch's")
+                continue
+            if jitter:
+                table = next(line for line in added if f" {jitter[6]}[32] = " in line)
+                if any(not near(map(float, got), wanted) for got, wanted in zip(re.findall(rf"vec2\({number}, {number}\)", table), expected, strict=True)):
+                    wrong.append(f"{title}: the table isn't the jitter's")
+            if offset:
+                line = next(line for line in added if offset[0] in line)
+                if line.replace(offset[0], f"({offset[3]} + ({offset[5]} * ") not in removed:
+                    wrong.append(f"{title}: more than the offset's numbers changed")
+            for player in (0, 2, 50, 300):
+                for change in range(4):
+                    radius = player + change / 128
+                    if jitter and get_test(jitter[5])(radius) != bool(change & 1):
+                        wrong.append(f"{title}: the jitter at a radius of {radius}")
+                    if offset:
+                        is_on = get_test(offset[1])(radius)
+                        got = [float(offset[2 if is_on else 3]), float(offset[4 if is_on else 5])]
+                        if not near(got, (0.001, 0.0015) if change & 2 else (0.005, 0.007)):
+                            wrong.append(f"{title}: the offset at a radius of {radius}: {got}")
     return wrong
 
 
@@ -103,7 +136,7 @@ if __name__ == "__main__":
             print(f"{'FAIL' if broken or not files else 'ok  '} the {len(files)} changed shaders are valid", *broken[:3], sep="\n     " if broken else "")
             total += bool(broken) or not files
             rays = check_rays(arguments.shaders, patched)
-            print(f"{'FAIL' if rays else 'ok  '} the rays: the game's own without the mark, else against the jitter of the frame's phase", *rays, sep="\n     " if rays else "")
+            print(f"{'FAIL' if rays else 'ok  '} the rays: the game's own without a mark, else against the jitter of the frame's phase, from nearer to the surface, or both", *rays, sep="\n     " if rays else "")
             total += bool(rays)
             guides = guides.result()
             print(guides.stdout + guides.stderr, end="")
