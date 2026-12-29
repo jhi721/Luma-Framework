@@ -106,12 +106,12 @@ struct Luma::Game::GameDeviceData
 namespace {
 constexpr std::string_view DESCRIPTION =
    "Luma for \"Wolfenstein II: The New Colossus\" is developed by DristoforColumb and is open source and free.\n"
-   "It adds HDR, replaces the game's TAA with DLSS, FSR 3/4, XeSS or Luma TAA upscaling, its SMAA with Luma's own and its Directional Occlusion with XeGTAO or GT-VBAO, and adds DLSS, FSR and XeSS frame generation.\n"
-   "Set Anti Aliasing in the game's video settings to TSSAA (8TX) for DLSS, FSR, XeSS and Luma TAA, or to SMAA for Luma's SMAA, and enable Directional Occlusion for XeGTAO and GT-VBAO.\n"
+   "It adds HDR, replaces the game's TAA with DLSS, FSR 3/4, XeSS or Luma TAA upscaling, its SMAA with Luma's own and its Directional Occlusion with XeGTAO, and adds DLSS, FSR and XeSS frame generation.\n"
+   "Set Anti Aliasing in the game's video settings to TSSAA (8TX) for DLSS, FSR, XeSS and Luma TAA, or to SMAA for Luma's SMAA, and enable Directional Occlusion for XeGTAO.\n"
    "Leave Deferred Rendering off in the game's video settings: Luma doesn't support it.\n"
    "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
    "Thanks to the Luma team and contributors.";
-constexpr std::string_view CREDITS[] = {"DristoforColumb", "SMAA (Iryoku)", "XeGTAO (Intel)", "GT-VBAO (Mirko Salm)", "AMD FidelityFX (RCAS + FSR)", "NVIDIA NGX (DLSS)", "Intel XeSS"};
+constexpr std::string_view CREDITS[] = {"DristoforColumb", "SMAA (Iryoku)", "XeGTAO (Intel)", "AMD FidelityFX (RCAS + FSR)", "NVIDIA NGX (DLSS)", "Intel XeSS"};
 constexpr Game::Link LINKS[] = {{"Join our \"HDR Den\" Discord", "https://discord.gg/J9fM3EVuEZ"}, {"Contribute on Github", "https://github.com/Filoppi/Luma-Framework"}};
 
 // The exe picks one of the shader sets in the game's archive by the GPU: NVIDIA without shading rate images and other vendors, AMD,
@@ -527,7 +527,7 @@ DrawResult DrawAtFullScale(const Call& call, std::string_view pass)
 
 int32_t AmbientOcclusion = int32_t(Wolfenstein2::AmbientOcclusion::XeGTAO);
 #if DEVELOPMENT
-Wolfenstein2::AoTuning AoScale; // Of the method's own
+Wolfenstein2::AoTuning AoScale; // Of AO_TUNING
 #else
 constexpr Wolfenstein2::AoTuning AoScale;
 #endif
@@ -549,7 +549,7 @@ void SetAoFallback(AoFallback reason)
       Log::Warning("Wolfenstein II: Ambient Occlusion falls back because of: {}", Wolfenstein2::AO_FALLBACK_NAMES[size_t(reason)]);
 }
 
-std::expected<AoRequest, AoFallback> FindAoRequest(const Call& call, Wolfenstein2::AmbientOcclusion method)
+std::expected<AoRequest, AoFallback> FindAoRequest(const Call& call)
 {
    const uint64_t frame_index = call.device_data->GetFrameInfo().timing.frame_index;
    if (frame_index < call.device_data->game->occlusion_retry_frame)
@@ -562,14 +562,13 @@ std::expected<AoRequest, AoFallback> FindAoRequest(const Call& call, Wolfenstein
    const Image normals = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, 1), specular = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, 2);
    if (!normals || !specular || normals.samples != VK_SAMPLE_COUNT_1_BIT || specular.samples != VK_SAMPLE_COUNT_1_BIT || GetSize2D(normals) != GetSize2D(specular))
       return std::unexpected(AoFallback::Sources);
-   const auto view = Wolfenstein2::FindAoView(constants, GetSize2D(normals), method, AoScale);
+   const auto view = Wolfenstein2::FindAoView(constants, GetSize2D(normals), AoScale);
    if (!view)
       return std::unexpected(view.error());
    return AoRequest{.view = *view,
       .frame = {.inverse_view_matrix = constants.inverse_view_matrix,
          .ndc_to_view_mul = view->params.ndc_to_view_mul,
          .size = {view->params.width, view->params.height},
-         .method = method,
          .index = frame_index},
       .velocity_scale = {constants.resolution_scale.z, constants.resolution_scale.w},
       .normals = normals,
@@ -581,10 +580,9 @@ DrawResult Ssdo(const Call& call)
 {
    last_draws.occlusion = 0;
    auto& game = *call.device_data->game;
-   const auto method = Wolfenstein2::AmbientOcclusion(AmbientOcclusion);
    std::expected<AoRequest, AoFallback> request = std::unexpected(AoFallback::None);
-   if (method != Wolfenstein2::AmbientOcclusion::Vanilla)
-      request = FindAoRequest(call, method);
+   if (AmbientOcclusion != int32_t(Wolfenstein2::AmbientOcclusion::Vanilla))
+      request = FindAoRequest(call);
    if (!request)
    {
       game.occlusion.reset();
@@ -1275,7 +1273,7 @@ void DrawSettings(DeviceData& device_data)
       }
    }
    if (AmbientOcclusion != int32_t(Wolfenstein2::AmbientOcclusion::Vanilla) && last_draws.composite < RECENT_PRESENTS && last_draws.occlusion >= RECENT_PRESENTS)
-      warn("XeGTAO and GT-VBAO need Directional Occlusion enabled in the game's video settings.");
+      warn("XeGTAO needs Directional Occlusion enabled in the game's video settings.");
    if (last_draws.shading_rate < RECENT_PRESENTS)
       warn("NVIDIA Adaptive Shading is on and lowers the image's detail. Turn it off in the game's video settings.");
 }
@@ -1339,7 +1337,7 @@ std::string FormatPercent(const Settings::Value& value)
    return std::format("{:.0f}%", std::get<float>(value) * 100.f);
 }
 
-constexpr std::array<std::string_view, size_t(Wolfenstein2::AmbientOcclusion::Count)> AMBIENT_OCCLUSION_LABELS = {"Vanilla", "XeGTAO", "GT-VBAO"};
+constexpr std::array<std::string_view, size_t(Wolfenstein2::AmbientOcclusion::Count)> AMBIENT_OCCLUSION_LABELS = {"Vanilla", "XeGTAO"};
 
 const Setting SETTINGS[] = {
    {
@@ -1561,7 +1559,7 @@ const Setting SETTINGS[] = {
    {
       .key = "AmbientOcclusion",
       .label = "Ambient Occlusion",
-      .tooltip = "Replaces the game's Directional Occlusion with XeGTAO or GT-VBAO (cleaner; GT-VBAO has less dark halo around thin objects). Requires Directional Occlusion enabled in the game's video settings.",
+      .tooltip = "Replaces the game's Directional Occlusion with XeGTAO (cleaner). Requires Directional Occlusion enabled in the game's video settings.",
       .category = "Ambient Occlusion",
       .game_table = "AmbientOcclusion",
       .default_value = int32_t(Wolfenstein2::AmbientOcclusion::XeGTAO),
@@ -1573,7 +1571,7 @@ const Setting SETTINGS[] = {
    {
       .key = "AORadius",
       .label = "Radius",
-      .tooltip = "The chosen method's own radius, scaled. Not saved.",
+      .tooltip = "XeGTAO's radius, scaled. Not saved.",
       .category = "Ambient Occlusion",
       .game_table = "AmbientOcclusion",
       .visibility = Settings::Visibility::Development,
@@ -1587,7 +1585,7 @@ const Setting SETTINGS[] = {
    {
       .key = "AOPower",
       .label = "Power",
-      .tooltip = "The chosen method's own power, scaled: higher is darker. Not saved.",
+      .tooltip = "XeGTAO's power, scaled: higher is darker. Not saved.",
       .category = "Ambient Occlusion",
       .game_table = "AmbientOcclusion",
       .visibility = Settings::Visibility::Development,
@@ -1595,20 +1593,6 @@ const Setting SETTINGS[] = {
       .range = Range{0.1f, 4.f},
       .format = "%.2f",
       .source = Binding{&AoScale.power},
-      .live = true,
-      .save_value = KeepDefault,
-   },
-   {
-      .key = "AOThickness",
-      .label = "Thickness",
-      .tooltip = "GT-VBAO's own thickness, scaled. Not saved.",
-      .category = "Ambient Occlusion",
-      .game_table = "AmbientOcclusion",
-      .visibility = Settings::Visibility::Development,
-      .default_value = 1.f,
-      .range = Range{0.1f, 4.f},
-      .format = "%.2f",
-      .source = Binding{&AoScale.thickness},
       .live = true,
       .save_value = KeepDefault,
    },

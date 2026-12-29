@@ -11,8 +11,8 @@
 #include "Effects/XeGTAO/XeGTAO.hpp"
 #include "ResolutionScale.hpp"
 
-// XeGTAO and GT-VBAO in place of the game's SSDO ("computedirectionalocclusion2d"), at half the scene's size: what its constant buffer tells, how
-// strong they are, and what their history is of. The game's units are meters.
+// XeGTAO in place of the game's SSDO ("computedirectionalocclusion2d"), at half the scene's size: what its constant buffer tells, how strong it is,
+// and what its history is of. The game's units are meters.
 namespace Wolfenstein2 {
 using Luma::Math::float2;
 using Luma::Math::float4;
@@ -48,7 +48,6 @@ enum class AmbientOcclusion : int32_t
 {
    Vanilla,
    XeGTAO,
-   GTVBAO,
    Count,
 };
 
@@ -73,12 +72,10 @@ struct AoTuning
 {
    float radius = 1.f; // Meters
    float power = 1.f;
-   float thickness = 1.f; // GT-VBAO's, of its radius
 };
 
 // Fitted to the game's high quality on a captured frame, to the powers of 2 and 4 that the composite takes it to
-constexpr AoTuning XEGTAO_TUNING = {.radius = 1.2f, .power = 1.15f, .thickness = 0.5f};
-constexpr AoTuning GTVBAO_TUNING = {.radius = 1.2f, .power = 0.8f, .thickness = 0.35f};
+constexpr AoTuning AO_TUNING = {.radius = 1.2f, .power = 1.15f};
 constexpr XeGTAO::Quality AO_QUALITY = XeGTAO::Quality::Medium;
 constexpr uint32_t AO_DENOISE_PASSES = 1;
 constexpr uint64_t AO_RETRY_FRAMES = 60;
@@ -92,11 +89,9 @@ struct AoView
    XeGTAO::Params params; // Of half the scene's size, without the noise
 };
 
-// `size`: of the game's full size targets. `scale`: of the method's own tuning. An error says what makes no sense, the game's SSDO draws then.
-inline std::expected<AoView, AoFallback> FindAoView(const SsdoConstants& constants, uint2 size, AmbientOcclusion method, const AoTuning& scale = {})
+// `size`: of the game's full size targets. `scale`: of AO_TUNING. An error says what makes no sense, the game's SSDO draws then.
+inline std::expected<AoView, AoFallback> FindAoView(const SsdoConstants& constants, uint2 size, const AoTuning& scale = {})
 {
-   const bool is_gtvbao = method == AmbientOcclusion::GTVBAO;
-   const AoTuning& tuning = is_gtvbao ? GTVBAO_TUNING : XEGTAO_TUNING;
    const auto& [first, second] = constants.packed_inverse_projection;
    const float4 &z_row = constants.projection_matrix_z, &resolution = constants.resolution_scale;
    if (!(z_row.w < 0.f && z_row.z < -1.f && second.z < 0.f && first.x > 0.f && first.y < 0.f))
@@ -123,12 +118,10 @@ inline std::expected<AoView, AoFallback> FindAoView(const SsdoConstants& constan
          .ndc_to_view_mul = {uv_to_view.x * float(half_size.x * 2) / float(scene_size.x), uv_to_view.y * float(half_size.y * 2) / float(scene_size.y)},
          .ndc_to_view_add = {uv_to_view.z, uv_to_view.w},
          .depth_unpack = XeGTAO::DepthUnpack::Linear,
-         .effect_radius = tuning.radius * scale.radius,
+         .effect_radius = AO_TUNING.radius * scale.radius,
          .radius_multiplier = 1.f,
-         .final_value_power = tuning.power * scale.power,
-         .gtvbao_thickness = tuning.thickness * scale.thickness,
+         .final_value_power = AO_TUNING.power * scale.power,
          .quality = AO_QUALITY,
-         .mode = is_gtvbao ? XeGTAO::Mode::GTVBAO : XeGTAO::Mode::XeGTAO,
          .denoise_passes = AO_DENOISE_PASSES}};
 }
 
@@ -138,7 +131,6 @@ struct AoFrame
    std::array<float4, 3> inverse_view_matrix;
    std::array<float, 2> ndc_to_view_mul; // Params'
    uint2 size; // Params', which an adaptive scale changes
-   AmbientOcclusion method = AmbientOcclusion::Vanilla;
    uint64_t index = 0; // Of the present
 };
 
@@ -184,7 +176,7 @@ public:
    XeGTAO::Temporal Advance(const AoFrame& frame)
    {
       XeGTAO::Temporal temporal = {.reset = true};
-      if (last && last->method == frame.method && frame.index - last->index <= MAX_FRAME_GAP && !IsCut(*last, frame))
+      if (last && frame.index - last->index <= MAX_FRAME_GAP && !IsCut(*last, frame))
          temporal = {.view_to_previous = GetViewToPrevious(*last, frame), .previous_ndc_to_view_mul = last->ndc_to_view_mul, .previous_size = {last->size.x, last->size.y}};
       temporal.history_deviations = AO_HISTORY_DEVIATIONS;
       last = frame;

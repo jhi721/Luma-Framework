@@ -1,4 +1,4 @@
-// Wolfenstein II, what goes around Core's XeGTAO and GT-VBAO in place of the game's SSDO: their depth, normals and motion from the game's, at half the
+// Wolfenstein II, what goes around Core's XeGTAO in place of the game's SSDO: its depth, normals and motion from the game's, at half the
 // size of the scene, and their result at the scene's size again, with the game's own rules on it.
 #include "Includes/Common.hlsl"
 #include "Includes/Effects/HalfSizeOcclusion.hlsl"
