@@ -70,6 +70,10 @@ bool EndsFrame(const Hooks::Vulkan::DeviceDispatch& dispatch, std::span<const Vk
 // Presenting thread, at every present, before the frame advances: the frame's camera and tagged inputs, when the provider's swapchain is among them.
 // The rest is around the dispatch's present.
 void UpdateAtPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, std::span<const VkSwapchainKHR> swapchains);
+// The game's thread, before its submission and what Luma adds to it: until the provider has read the inputs of the last present on the queue, which the
+// submission can write. The queue itself can't wait: DLSS-G submits its signal later, and NVIDIA's driver holds up DLSS-G's recording for up to 50 ms
+// while the GPU is stopped by a wait for it.
+void WaitBeforeSubmit(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue queue);
 // The UI-free image ("fg_hudless") the game's module drew this frame, in the size of the game's: composed like it, for SetComposedHudless. Null
 // without one, or when the swapchain isn't the provider's.
 Resources::Database::Vulkan::Image FindHudless(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainKHR swapchain);

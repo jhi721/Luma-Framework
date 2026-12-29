@@ -7,6 +7,7 @@
 #include <span>
 #include <vector>
 
+#include "Effects/FrameGeneration/Vulkan/VulkanFrameGeneration.hpp"
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectorsModule.hpp"
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
 #include "Effects/SuperResolution/Vulkan/VulkanSRBridge.hpp"
@@ -90,6 +91,8 @@ template <typename Submit, typename Item>
 VkResult HandleSubmit(const DeviceDispatch& dispatch, bool from_game, VkResult(VKAPI_PTR* submit)(VkQueue, uint32_t, const Submit*, VkFence), VkQueue queue, uint32_t count, const Submit* submits,
    VkFence fence, const Item* Submit::* list, uint32_t Submit::* size)
 {
+   if (from_game)
+      Effects::FG::Vulkan::WaitBeforeSubmit(dispatch, queue);
    const bool followed = from_game && dispatch.objects;
    // Without the command buffers that mustn't run. Their semaphores and the fence stay, the game waits for them.
    Utils::Vulkan::Arena arena;
