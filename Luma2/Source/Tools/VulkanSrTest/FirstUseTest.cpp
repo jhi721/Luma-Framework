@@ -235,6 +235,11 @@ int DlssCommon::SelectPerfQualityMode(NVSDK_NGX_Parameter*, const SettingsData&)
    return 0;
 }
 
+Math::uint2 DlssCommon::GetCreateSize(const SettingsData& settings)
+{
+   return {settings.render_width, settings.render_height};
+}
+
 int DlssCommon::BuildCreateFlags(const SettingsData&)
 {
    return 0;
