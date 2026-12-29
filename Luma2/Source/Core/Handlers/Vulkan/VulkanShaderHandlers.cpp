@@ -16,7 +16,10 @@
 #include "Resources/Vulkan/VulkanSamplers.hpp"
 #include "Resources/Vulkan/VulkanScaling.hpp"
 #include "Resources/Vulkan/VulkanUpgrades.hpp"
+#include "Shaders/ShaderPatching.hpp"
+#include "Shaders/ShaderSpirvInstructions.hpp"
 #include "Shaders/Vulkan/VulkanShaderObjects.hpp"
+#include "Utils/Hash.hpp"
 #include "Utils/Vulkan/VulkanArena.hpp"
 #if DEVELOPMENT
 #include "Profile/HitchRecorder.hpp"
@@ -122,6 +125,12 @@ VkShaderModuleCreateInfo PatchModule(const DeviceDispatch& dispatch, const VkSha
    {
       if (std::vector<uint32_t> invariant = Effects::MotionVectors::Vulkan::PatchShader(dispatch, game_code, code.empty() ? game_code : code); !invariant.empty())
          code = std::move(invariant);
+   }
+   if (const Shaders::Patching::RayTracingPatcher patch = Shaders::Patching::GetOptions().patch_ray_tracing; patch && Shaders::Spirv::IsRayTracing(game_code))
+   {
+      const uint32_t hash = Utils::Hash::CRC32({reinterpret_cast<const uint8_t*>(game_code.data()), game_code.size_bytes()});
+      if (std::optional<std::vector<uint32_t>> changed = patch(hash, code.empty() ? game_code : code))
+         code = std::move(*changed);
    }
    VkShaderModuleCreateInfo patched = info;
    if (!code.empty())

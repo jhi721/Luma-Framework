@@ -252,6 +252,8 @@ void InitializeOnce(bool from_loader)
          Resources::Database::SetReader(name_hash, BOTH);
       for (const uint64_t name_hash : {Resources::Database::Sr::COLOR, Resources::Database::Sr::OUTPUT, Resources::Database::Sr::EXPOSURE, Resources::Database::Sr::REACTIVE, Resources::Database::Sr::TRANSPARENCY})
          Resources::Database::SetReader(name_hash, SR);
+      for (const uint64_t name_hash : {Resources::Database::Sr::DIFFUSE_ALBEDO, Resources::Database::Sr::SPECULAR_ALBEDO, Resources::Database::Sr::NORMALS_ROUGHNESS, Resources::Database::Sr::SPECULAR_HIT_DISTANCE, Resources::Database::Sr::COLOR_BEFORE_TRANSPARENCY, Resources::Database::Sr::DEPTH_OF_FIELD})
+         Resources::Database::SetReader(name_hash, &Effects::SR::IsRayReconstructionActive);
       for (const uint64_t name_hash : {Resources::Database::Fg::HUDLESS, Resources::Database::Fg::UI})
          Resources::Database::SetReader(name_hash, FG);
    }

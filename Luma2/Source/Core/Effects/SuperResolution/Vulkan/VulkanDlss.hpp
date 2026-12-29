@@ -20,6 +20,7 @@ struct Feature;
 struct State
 {
    Capabilities capabilities;
+   RayReconstruction ray_reconstruction; // Whether the device has it
    SettingsData settings; // The feature's
    VkDevice device = VK_NULL_HANDLE;
    NVSDK_NGX_Parameter* capabilities_params = nullptr;

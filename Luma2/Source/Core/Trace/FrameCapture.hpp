@@ -227,6 +227,8 @@ struct SrInfo
    float mvs_y_scale = 1.f;
    float sharpness = -1.f;
    float velocity_factor = 1.f;
+   bool ray_reconstruction = false; // DLSS's
+   uint32_t ray_reconstruction_preset = 0;
 };
 
 struct Event

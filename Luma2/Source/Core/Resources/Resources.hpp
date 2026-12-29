@@ -48,6 +48,15 @@ inline constexpr uint64_t OUTPUT = "sr_output"_h;
 inline constexpr uint64_t EXPOSURE = "sr_exposure"_h;
 inline constexpr uint64_t REACTIVE = "sr_reactive"_h;
 inline constexpr uint64_t TRANSPARENCY = "sr_transparency"_h;
+// The guides of DLSS Ray Reconstruction, tagged while Effects::SR::IsRayReconstructionActive. At the render size, from the top left corner of images that
+// can be larger.
+inline constexpr uint64_t DIFFUSE_ALBEDO = "sr_diffuse_albedo"_h; // Linear, 0.5 in the sky
+inline constexpr uint64_t SPECULAR_ALBEDO = "sr_specular_albedo"_h; // Linear reflectance, 0 in the sky
+inline constexpr uint64_t NORMALS_ROUGHNESS = "sr_normals_roughness"_h; // Float: the unit normal in world space, and the linear roughness in w. 0 in the sky.
+inline constexpr uint64_t SPECULAR_HIT_DISTANCE = "sr_specular_hit_distance"_h; // Float, in the world units of the camera's matrices. 65504 without a hit.
+// Optional, and only read by the presets E and F
+inline constexpr uint64_t COLOR_BEFORE_TRANSPARENCY = "sr_color_before_transparency"_h; // The color as it was before the transparents, in the color's own format: a difference in precision would pass for one
+inline constexpr uint64_t DEPTH_OF_FIELD = "sr_depth_of_field"_h; // Float: (r + 2g + b) / 4 of the color after the depth of field minus before it. Exactly 0 where it did nothing.
 } // namespace Sr
 
 // Optional: FG interpolates the back buffer without them

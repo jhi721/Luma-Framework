@@ -54,6 +54,10 @@ struct SrStateReply
    float far_plane = 0.f;
    bool reset = false;
    int jitter_phases = 0;
+   bool ray_reconstruction = false; // The last draw was DLSS Ray Reconstruction's
+   uint32_t ray_reconstruction_preset = 0; // NGX's value: 4 is D
+   std::string ray_reconstruction_reason; // Why it doesn't run
+   uint32_t ray_reconstruction_retry_seconds = 0;
    std::vector<BackendReply> backends;
    std::vector<std::string> ignored_args;
 };
@@ -113,6 +117,12 @@ std::string SrState(const Request& request)
    reply.far_plane = info.last_draw.far_plane;
    reply.reset = info.last_draw.reset;
    reply.jitter_phases = info.jitter_phases;
+   reply.ray_reconstruction = Effects::SR::RunsRayReconstruction(info);
+   if (reply.ray_reconstruction)
+      reply.ray_reconstruction_preset = info.settings.ray_reconstruction_preset;
+   else
+      reply.ray_reconstruction_reason = Effects::SR::GetRayReconstructionObstacle(info);
+   reply.ray_reconstruction_retry_seconds = info.ray_reconstruction.retry_seconds;
    for (size_t i = 0; i < Effects::SR::TYPE_COUNT; i++)
    {
       const Effects::SR::Capabilities& cap = info.backends[i];

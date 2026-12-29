@@ -12,6 +12,9 @@
       <Platform Solution="*|Win32" Project="x64" />
       <Build Solution="*|Win32" Project="false" />
     </Project>
+    <Project Path="Source/Tools/VulkanDlssTest/VulkanDlssTest.vcxproj" Id="5b1e7a46-93d0-4c2f-8e17-c4a90d6f32b8">
+      <Build Solution="*|Win32" Project="false" />
+    </Project>
     <Project Path="Source/Tools/VulkanDrawTest/VulkanDrawBridgeTest.vcxproj" Id="d27f4b19-6c0e-4a53-8f1d-93b5e8a0c642">
       <Build Solution="*|Win32" Project="false" />
     </Project>

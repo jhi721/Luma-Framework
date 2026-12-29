@@ -7,6 +7,7 @@
 #include <format>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -62,13 +63,39 @@ using Backends = Providers::Set<DlssProvider, Fsr4Provider, Fsr3Provider, XeSSPr
 template <typename ProviderT>
 constexpr bool IS_IN_HELPER = requires(ProviderT& provider) { provider.state.session; };
 
-constexpr auto& BINDINGS = INPUT_BINDINGS<Image>;
+constexpr size_t INPUT_COUNT = INPUT_BINDINGS<Image>.size(), GUIDE_COUNT = GUIDE_BINDINGS<Image>.size();
+// The draw's inputs, then Ray Reconstruction's guides, which only its draws have
+constexpr auto BINDINGS = [] {
+   std::array<InputBinding<Image>, INPUT_COUNT + GUIDE_COUNT> bindings = {};
+   std::ranges::copy(GUIDE_BINDINGS<Image>, std::ranges::copy(INPUT_BINDINGS<Image>, bindings.begin()).out);
+   return bindings;
+}();
 constexpr size_t OUTPUT = std::ranges::find(BINDINGS, InputUsage::Output, &InputBinding<Image>::usage) - BINDINGS.begin();
+constexpr size_t COLOR = std::ranges::find(BINDINGS, Database::Sr::COLOR, &InputBinding<Image>::key) - BINDINGS.begin();
 using Images = std::array<Image, BINDINGS.size()>;
 using ImageLayouts = std::array<VkImageLayout, BINDINGS.size()>;
 
 // Of the output's stand-in: whatever the game's is, a pass converts to it
 constexpr VkFormat STAND_IN_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
+
+// What Ray Reconstruction can refuse a draw for
+struct GuidedRequest
+{
+   Request draw;
+   std::array<Request::Input, GUIDE_COUNT> guides;
+
+   bool operator==(const GuidedRequest&) const = default;
+};
+
+// What it can't draw is plain DLSS's: `Fallback` doesn't hear of it
+struct GuidedDraws
+{
+   Refusals<GuidedRequest> refusals;
+   // At the last present
+   Selection selection;
+   Math::uint2 output, render;
+   std::vector<std::string> reported; // Already logged
+};
 } // namespace
 
 struct DeviceState
@@ -85,6 +112,7 @@ struct DeviceState
    // Written in place of an output that the providers can't write, or that is also an input
    std::shared_ptr<const Allocator::Image> stand_in;
    Fallback<Request> fallback{"Vulkan"};
+   GuidedDraws guided;
 };
 
 namespace {
@@ -178,6 +206,8 @@ void EnsureInitialized(DeviceState& state, const DeviceDispatch& dispatch)
    Providers::ForEach(state.backends, [&](auto& provider) {
       Providers::Init(provider, dispatch.device);
       state.record.capabilities[size_t(provider.type)] = provider.state.capabilities;
+      if constexpr (requires { provider.state.ray_reconstruction; })
+         state.record.ray_reconstruction = provider.state.ray_reconstruction;
    });
    ChooseActiveProvider(state.record);
 #endif
@@ -265,27 +295,122 @@ std::expected<Bound, BindError> Bind(DeviceState& state, Type type, const Device
    return bound;
 }
 
+Request::Input DescribeInput(const DeviceDispatch& dispatch, const Image& image)
+{
+   const VkExtent3D size = image.GetSize();
+   return {.format = image.format,
+      .type = image.type,
+      .samples = image.samples,
+      .usage = image.usage,
+      .size = {size.width, size.height},
+      .mips_and_layers = GetMipsAndLayers(dispatch, image),
+      .has_layout = image.layout != VK_IMAGE_LAYOUT_UNDEFINED};
+}
+
 Request GetRequest(const DeviceDispatch& dispatch, const Tracking::Vulkan::CommandBuffer& recorded, const Images& images, const DrawOverrides& overrides)
 {
    const DeviceData* const data = Devices::Find(dispatch.device);
    Request request = {.settings = BuildSettingsData(GetOptions(), data ? data->GetResolutions() : Devices::DefaultResolutions(), overrides),
       .has_graphics = !std::ranges::contains(dispatch.creation.compute_families, recorded.queue_family),
       .can_leave_pass = Tracking::Vulkan::GetPassError(recorded, VK_PIPELINE_BIND_POINT_COMPUTE).empty()};
-   for (size_t i = 0; i < BINDINGS.size(); i++)
+   for (size_t i = 0; i < INPUT_COUNT; i++)
    {
-      const Image& image = images[i];
-      if (!image)
-         continue;
-      const VkExtent3D size = image.GetSize();
-      request.inputs[i] = {.format = image.format,
-         .type = image.type,
-         .samples = image.samples,
-         .usage = image.usage,
-         .size = {size.width, size.height},
-         .mips_and_layers = GetMipsAndLayers(dispatch, image),
-         .has_layout = image.layout != VK_IMAGE_LAYOUT_UNDEFINED};
+      if (images[i])
+         request.inputs[i] = DescribeInput(dispatch, images[i]);
    }
    return request;
+}
+
+// Once each
+void ReportGuided(DeviceState& state, std::string message)
+{
+   if (std::ranges::contains(state.guided.reported, message))
+      return;
+   Log::Warning("Vulkan: {}", message);
+   state.guided.reported.push_back(std::move(message));
+}
+
+void ReportPlainDraw(DeviceState& state, Record& record, std::string reason)
+{
+   ReportGuided(state, std::format("DLSS draws without Ray Reconstruction, {}", reason));
+   record.ray_reconstruction.missing = std::move(reason);
+}
+
+void RefuseGuided(DeviceState& state, Record& record, const DeviceDispatch& dispatch, const GuidedRequest& request, std::optional<Refusal> refusal)
+{
+   refusal = GetRefusal(dispatch, std::move(refusal));
+   if (!refusal)
+      return;
+   state.guided.refusals.Refuse(request, *refusal, std::chrono::steady_clock::now(), false);
+   ReportPlainDraw(state, record, std::move(refusal->reason));
+}
+
+struct Guided
+{
+   Images images; // The draw's, with the guides
+   GuidedRequest request;
+};
+
+// For a draw that Ray Reconstruction makes: this frame's guides. None for plain DLSS.
+std::optional<Guided> FindGuides(DeviceState& state, Record& record, const DeviceDispatch& dispatch, const Tracking::Vulkan::CommandBuffer& recorded, const Images& images, const Request& request,
+   const Prepared& prepared)
+{
+   // As the game saw it when it chose its passes
+   if (record.active_provider != Type::Dlss || !record.ray_reconstruction.active || prepared.settings.dynamic_resolution)
+      return std::nullopt;
+   const auto miss = [&](std::string reason) {
+      ReportPlainDraw(state, record, std::move(reason));
+      return std::nullopt;
+   };
+   if (!prepared.params.has_matrices)
+      return miss("the game gave no matrices of its camera");
+   Guided guided = {.images = images, .request = {.draw = request}};
+   for (size_t i = 0; i < GUIDE_COUNT; i++)
+   {
+      const auto& [key, field, usage] = GUIDE_BINDINGS<Image>[i];
+      const bool is_optional = usage == InputUsage::Optional;
+      // Not Luma's texture of an earlier frame
+      const bool is_tagged = Database::FindResource(dispatch.device, key).tagged;
+      if (!is_tagged && is_optional)
+         continue;
+      Image image = is_tagged ? Database::Vulkan::FindResource(dispatch, recorded, key) : Image();
+      const VkExtent3D size = image.GetSize();
+      std::string reason;
+      if (!image)
+         reason = std::format("the game gave no \"{}\" for the frame", Database::GetName(key));
+      else if (image.layout == VK_IMAGE_LAYOUT_UNDEFINED)
+         reason = std::format("the layout of the game's image for \"{}\" isn't known", Database::GetName(key));
+      else if (size.width < prepared.params.render_width || size.height < prepared.params.render_height)
+         reason = std::format("\"{}\" is {}x{}, smaller than the render size's {}x{}", Database::GetName(key), size.width, size.height, prepared.params.render_width, prepared.params.render_height);
+      else if (key == Database::Sr::COLOR_BEFORE_TRANSPARENCY && image.format != images[COLOR].format)
+         reason = std::format("\"{}\" hasn't the color's format", Database::GetName(key));
+      if (!reason.empty() && !is_optional)
+         return miss(std::move(reason));
+      if (!reason.empty())
+      {
+         ReportGuided(state, std::format("DLSS Ray Reconstruction draws without a guide, {}", reason));
+         continue;
+      }
+      guided.request.guides[i] = DescribeInput(dispatch, image);
+      guided.images[INPUT_COUNT + i] = std::move(image);
+   }
+   if (!state.guided.refusals.CanAsk(guided.request, std::chrono::steady_clock::now(), false))
+      return std::nullopt;
+   return guided;
+}
+
+// Before the record's update: whether the game's next frame is for Ray Reconstruction again after a refusal
+void UpdateGuided(GuidedDraws& guided, RayReconstruction& ray_reconstruction, const Resolutions& resolutions, const Selection& selection)
+{
+   if (!ray_reconstruction.supported)
+      return;
+   const auto now = std::chrono::steady_clock::now();
+   if (std::exchange(guided.selection, selection) != selection | std::exchange(guided.output, resolutions.output) != resolutions.output |
+      std::exchange(guided.render, resolutions.render) != resolutions.render)
+      guided.refusals.Forget();
+   guided.refusals.EndFrame(now, false);
+   ray_reconstruction.refusal = guided.refusals.GetReason();
+   ray_reconstruction.retry_seconds = guided.refusals.GetRetrySeconds(now);
 }
 
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
@@ -303,7 +428,7 @@ void UpdatePreparation(DeviceState& state, const DeviceDispatch& dispatch, Track
       if (!bound && !bound.error().is_provider)
          return state.fallback.Refuse(record, Type::None, request, bound.error().refusal, now);
       const std::expected<bool, Refusal> ready =
-         bound ? SRBridge::Prepare(*state.session, dispatch, wanted, draw->settings, draw->params, bound->images) : std::unexpected(bound.error().refusal);
+         bound ? SRBridge::Prepare(*state.session, dispatch, wanted, draw->settings, draw->params, std::span(bound->images).first<INPUT_COUNT>()) : std::unexpected(bound.error().refusal);
       state.fallback.OnPrepared(record, wanted, request, ready, now, is_in_helper);
    }
    UpdateActiveProvider(record);
@@ -334,10 +459,19 @@ Attempt Run(DeviceState& state, Record& record, Purpose purpose, const DeviceDis
 {
    const VkCommandBuffer command_buffer = recorded.handle;
    const Type type = record.active_provider;
-   const std::optional<Prepared> prepared = PrepareDraw(record, type, dispatch.device, overrides);
+   std::optional<Prepared> prepared = PrepareDraw(record, type, dispatch.device, overrides);
    if (!prepared)
       return {.refusal = Refusal{"the draw is too small"}, .is_provider = false};
-   std::expected<Bound, BindError> bound = Bind(state, type, dispatch, recorded, images, request);
+   std::optional<Guided> guided = purpose == Purpose::Draw ? FindGuides(state, record, dispatch, recorded, images, request, *prepared) : std::nullopt;
+   std::expected<Bound, BindError> bound = Bind(state, type, dispatch, recorded, guided ? guided->images : images, request);
+   if (!bound && guided)
+   {
+      Refusal refusal = std::move(bound.error().refusal);
+      bound = Bind(state, type, dispatch, recorded, images, request);
+      if (bound) // Then it was a guide's
+         RefuseGuided(state, record, dispatch, guided->request, std::move(refusal));
+      guided.reset();
+   }
    if (!bound)
       return {.refusal = std::move(bound.error().refusal), .is_provider = bound.error().is_provider};
    // The copy of a stand-in may be a draw
@@ -360,16 +494,36 @@ Attempt Run(DeviceState& state, Record& record, Purpose purpose, const DeviceDis
       found[OUTPUT] = wanted[OUTPUT];
    Move(command_buffer, *bound, wanted);
    Attempt attempt;
+   const auto draw = [&](auto& provider) {
+      if (!UpdateSettings(provider.state, command_buffer, prepared->settings))
+         return false;
+      record.last_jitter_phases = GetJitterPhases(provider.state);
+      return Evaluate(provider.state, command_buffer, inputs, prepared->params);
+   };
    attempt.drew = Providers::Visit(state.backends, type, [&]<typename ProviderT>(ProviderT& provider) {
       provider.state.refusal.reset();
       if constexpr (IS_IN_HELPER<ProviderT>)
          provider.state.request = std::make_shared<const Request>(request);
-      bool drew = UpdateSettings(provider.state, command_buffer, prepared->settings);
-      if (drew)
+      bool drew = false;
+      if (guided)
       {
-         record.last_jitter_phases = GetJitterPhases(provider.state);
-         drew = Evaluate(provider.state, command_buffer, inputs, prepared->params);
+         const SettingsData plain = std::exchange(prepared->settings, BuildRayReconstructionSettings(prepared->settings));
+         drew = draw(provider);
+         if (drew)
+         {
+            state.guided.refusals.Accept(guided->request);
+            record.ray_reconstruction.missing.clear();
+         }
+         else
+         {
+            RefuseGuided(state, record, dispatch, guided->request, std::exchange(provider.state.refusal, std::nullopt));
+            prepared->settings = plain;
+            for (const auto& binding : GUIDE_BINDINGS<Image>)
+               inputs.*binding.field = nullptr;
+         }
       }
+      if (!drew)
+         drew = draw(provider);
       attempt.refusal = std::move(provider.state.refusal);
       if (purpose != Purpose::Draw && attempt.refusal)
          ReleaseResources(provider.state); // Providers::ReleaseUnselected was there before
@@ -400,7 +554,8 @@ Attempt Run(DeviceState& state, Record& record, Purpose purpose, const DeviceDis
    FinishDraw(record, dispatch.device, *prepared, attempt.drew);
 #if DEVELOPMENT
    const Image& written = bound->output ? bound->output : *inputs.output_color;
-   const std::array<const Image*, 6> sources = {inputs.source_color, inputs.depth_buffer, inputs.motion_vectors, inputs.exposure, inputs.bias_mask, inputs.transparency_alpha};
+   const std::array<const Image*, 12> sources = {inputs.source_color, inputs.depth_buffer, inputs.motion_vectors, inputs.exposure, inputs.bias_mask, inputs.transparency_alpha,
+      inputs.diffuse_albedo, inputs.specular_albedo, inputs.normals_roughness, inputs.specular_hit_distance, inputs.color_before_transparency, inputs.depth_of_field};
    if (Trace::Capture::IsRecording())
       Trace::Vulkan::AddSrPass(dispatch, command_buffer, DescribeDraw(record, *prepared, attempt.drew, bool(bound->output)), sources, written);
    if (Trace::Readback::IsArmed() || Trace::DebugDraw::IsActive())
@@ -464,7 +619,10 @@ void UpdateAtPresent(VkDevice device)
    if (!dispatch->is_lost)
       Vulkan::EnsureInitialized(*state, *dispatch);
    const DeviceData* const data = Devices::Find(device);
-   state->fallback.Update(state->record, data ? data->GetResolutions().output : Math::uint2{}, GetSelection(), std::chrono::steady_clock::now());
+   const Resolutions resolutions = data ? data->GetResolutions() : Resolutions{};
+   const Selection selection = GetSelection();
+   state->fallback.Update(state->record, resolutions.output, selection, std::chrono::steady_clock::now());
+   Vulkan::UpdateGuided(state->guided, state->record.ray_reconstruction, resolutions, selection);
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
    if (const std::string status = Vulkan::SRBridge::GetStatus(*state->session); !status.empty())
    {
@@ -510,7 +668,7 @@ bool Draw(VkCommandBuffer command_buffer, const DrawOverrides& overrides)
    if (std::ranges::none_of(record.capabilities, &Capabilities::supported))
       return false;
    Images images;
-   for (size_t i = 0; i < BINDINGS.size(); i++)
+   for (size_t i = 0; i < INPUT_COUNT; i++)
    {
       images[i] = Database::Vulkan::FindResource(*dispatch, *recorded, BINDINGS[i].key);
       if (!images[i] && BINDINGS[i].usage != InputUsage::Optional)

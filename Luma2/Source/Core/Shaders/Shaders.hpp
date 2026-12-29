@@ -99,6 +99,10 @@ namespace Patching {
 // entry points comes once per stage, until it's patched.
 using BytecodePatcher = std::optional<std::vector<uint8_t>> (*)(ShaderStage stage, uint32_t hash, std::span<const uint8_t> code, std::span<const uint8_t> container);
 
+// The same for the shaders of Vulkan's ray tracing pipelines, which have no variants: `code` is the module as Luma creates it, with its own changes
+// already in it, `hash` that of the game's.
+using RayTracingPatcher = std::optional<std::vector<uint32_t>> (*)(uint32_t hash, std::span<const uint32_t> code);
+
 // Game::Options::patching: fixed for the process
 struct Options
 {
@@ -106,6 +110,8 @@ struct Options
    BytecodePatcher patch_sync = nullptr;
    // On a job, after the creation
    BytecodePatcher patch_async = nullptr;
+   // In the creation call of the module. For good: there's no going back to the game's own while the game runs.
+   RayTracingPatcher patch_ray_tracing = nullptr;
 };
 
 enum class Mode : uint8_t

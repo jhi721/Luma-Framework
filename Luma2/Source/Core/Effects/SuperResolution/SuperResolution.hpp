@@ -34,6 +34,8 @@ struct Options
    bool firefly_swatter = false;
    // Whether players can pick Luma TAA. Auto only does when no other provider works.
    bool luma_taa = true;
+   // The game can tag the guides of DLSS Ray Reconstruction (Resources::Database::Sr) and give the camera's matrices. Vulkan only.
+   bool ray_reconstruction = false;
 };
 
 struct DrawOverrides
@@ -48,6 +50,10 @@ struct DrawOverrides
 
 // Whether SR replaces the game's TAA now (a game's settings hide what it makes useless, such as its own sharpening)
 bool IsActive();
+
+// Whether the next SR draw denoises with DLSS Ray Reconstruction: the game tags its guides then, and leaves out its own denoisers. The same from one
+// present to the next, so for all the passes of a frame. A draw without all of the guides, or that fails, is plain DLSS's.
+bool IsRayReconstructionActive();
 
 // At the game's TAA draw, once it tagged the Scene and Sr inputs: FG copies the scene's depth and motion vectors (when it runs), then SR
 // replaces the draw (true) when it's active, with the device's camera and resolutions. The state it changes is restored.

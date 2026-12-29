@@ -98,6 +98,8 @@ struct SettingsData
    uint32_t max_render_width = 1;
    uint32_t max_render_height = 1;
    uint32_t luma_taa_quality = 1; // 0 Low, 1 Medium, 2 High
+   bool ray_reconstruction = false; // Of DLSS. Its preset is NGX's value.
+   uint32_t ray_reconstruction_preset = 0;
 
    bool operator==(const SettingsData&) const = default;
 };
@@ -118,6 +120,17 @@ struct Capabilities
    bool preparing = false; // It's making its pipelines now
 };
 
+// DLSS Ray Reconstruction, a mode of DLSS
+struct RayReconstruction
+{
+   bool supported = false;
+   std::string refusal; // Why it isn't supported, or can't run what the game draws
+   uint32_t retry_seconds = 0;
+   bool dynamic_resolution = false; // The game's, which it can't have
+   bool active = false; // Since the last present (IsRayReconstructionActive)
+   std::string missing; // Why the last draw was plain DLSS's all the same
+};
+
 struct DrawParams
 {
    uint32_t render_width = 0;
@@ -135,6 +148,10 @@ struct DrawParams
    float user_sharpness = -1.f;
    float fsr_velocity_factor = 1.f;
    bool debug_view = false;
+   // The camera's
+   bool has_matrices = false;
+   std::array<float, 16> world_to_view = {};
+   std::array<float, 16> view_to_clip = {};
 };
 
 template <typename ResourceT>
@@ -147,6 +164,13 @@ struct DrawInputs
    ResourceT* exposure = nullptr;
    ResourceT* bias_mask = nullptr;
    ResourceT* transparency_alpha = nullptr;
+   // Ray Reconstruction's guides
+   ResourceT* diffuse_albedo = nullptr;
+   ResourceT* specular_albedo = nullptr;
+   ResourceT* normals_roughness = nullptr;
+   ResourceT* specular_hit_distance = nullptr;
+   ResourceT* color_before_transparency = nullptr;
+   ResourceT* depth_of_field = nullptr;
 };
 
 // Compile-time contract satisfied by every per-API SR backend State struct (no virtual inheritance)
@@ -171,6 +195,7 @@ struct RuntimeInfo
    SettingsData settings = {};
    DrawParams last_draw = {};
    int jitter_phases = 8;
+   RayReconstruction ray_reconstruction;
 };
 
 // ---- Pure helpers ----
@@ -208,6 +233,7 @@ struct Record
    SettingsData last_settings;
    DrawParams last_draw;
    int last_jitter_phases = GetDefaultJitterPhases();
+   RayReconstruction ray_reconstruction;
 };
 
 struct Prepared
@@ -244,6 +270,22 @@ inline constexpr auto INPUT_BINDINGS = [] {
       Binding{DB::Sr::EXPOSURE, &Inputs::exposure, InputUsage::Optional},
       Binding{DB::Sr::REACTIVE, &Inputs::bias_mask, InputUsage::Optional},
       Binding{DB::Sr::TRANSPARENCY, &Inputs::transparency_alpha, InputUsage::Optional},
+   };
+}();
+
+// Apart from the others: only a draw of Ray Reconstruction reads them. Without a required one the draw is plain DLSS's.
+template <typename Resource>
+inline constexpr auto GUIDE_BINDINGS = [] {
+   using Inputs = DrawInputs<Resource>;
+   using Binding = InputBinding<Resource>;
+   namespace Sr = Resources::Database::Sr;
+   return std::array{
+      Binding{Sr::DIFFUSE_ALBEDO, &Inputs::diffuse_albedo, InputUsage::Required},
+      Binding{Sr::SPECULAR_ALBEDO, &Inputs::specular_albedo, InputUsage::Required},
+      Binding{Sr::NORMALS_ROUGHNESS, &Inputs::normals_roughness, InputUsage::Required},
+      Binding{Sr::SPECULAR_HIT_DISTANCE, &Inputs::specular_hit_distance, InputUsage::Required},
+      Binding{Sr::COLOR_BEFORE_TRANSPARENCY, &Inputs::color_before_transparency, InputUsage::Optional},
+      Binding{Sr::DEPTH_OF_FIELD, &Inputs::depth_of_field, InputUsage::Optional},
    };
 }();
 
@@ -289,6 +331,8 @@ Type GetWantedType(Provider provider, const std::array<Capabilities, TYPE_COUNT>
 // That one once the 64 bit helper can draw with it, Luma TAA until then
 Type ResolveActiveProvider(Provider provider, const std::array<Capabilities, TYPE_COUNT>& backends);
 SettingsData BuildSettingsData(const Options& options, const Resolutions& resolutions, const DrawOverrides& overrides);
+// Of a Ray Reconstruction draw, from those of the DLSS draw it replaces: without what only DLSS has
+SettingsData BuildRayReconstructionSettings(SettingsData settings);
 DrawParams BuildDrawParams(const Resolutions& resolutions, const Camera& camera, const Timing& timing, const DrawOverrides& overrides);
 
 void SetOptions(const Options& options);
@@ -306,6 +350,10 @@ Hooks::D3D12::Functions GetD3D12Functions();
 // Runtime status snapshot (any thread) for UI, luma_status, and luma_sr_state
 void PublishRuntimeInfo(const RuntimeInfo& info);
 RuntimeInfo GetRuntimeInfo();
+// Whether the last draw was Ray Reconstruction's, as the next one will be if nothing changes
+bool RunsRayReconstruction(const RuntimeInfo& info);
+// Why it doesn't run. Empty when it does, or isn't known yet.
+std::string GetRayReconstructionObstacle(const RuntimeInfo& info);
 // Why the user's choice, or Auto's first one, doesn't run. Empty when it does, or isn't known yet.
 std::string GetRefusal(const RuntimeInfo& info);
 // That the user's provider is being prepared, and what runs until then. Empty when it isn't.
@@ -321,6 +369,8 @@ struct Selection
    int32_t fsr4_model = 0;
    int32_t luma_taa_quality = 0;
    int32_t auto_exposure = 0;
+   bool ray_reconstruction = false;
+   int32_t ray_reconstruction_preset = 0;
 
    bool operator==(const Selection&) const = default;
 };

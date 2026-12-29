@@ -10,6 +10,10 @@ inline constexpr Settings::Id<int32_t> SR_PROVIDER = {"Luma.SuperResolution.Prov
 
 inline constexpr Settings::Id<int32_t> SR_DLSS_PRESET = {"Luma.SuperResolution.DlssPreset"};
 
+inline constexpr Settings::Id<bool> SR_RAY_RECONSTRUCTION = {"Luma.SuperResolution.RayReconstruction"};
+
+inline constexpr Settings::Id<int32_t> SR_RAY_RECONSTRUCTION_PRESET = {"Luma.SuperResolution.RayReconstructionPreset"};
+
 inline constexpr Settings::Id<int32_t> SR_FSR4_MODEL = {"Luma.SuperResolution.Fsr4Model"};
 
 inline constexpr Settings::Id<int32_t> SR_LUMA_TAA_QUALITY = {"Luma.SuperResolution.LumaTaaQuality"};
