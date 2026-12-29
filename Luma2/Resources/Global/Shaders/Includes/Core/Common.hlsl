@@ -335,6 +335,15 @@ bool ShouldSkipPostProcess(float2 PixelPosition, uint PassType = 0)
   return false;
 }
 
+// Of two uniform values, so from -1 to 1 and mostly around 0: what added to a color in steps of its quantizer hides the steps, and as
+// strongly on all of them. All six values come from one sine, the expensive part.
+float3 GetDitherNoise(float2 uv, float time = 0, bool useTime = false)
+{
+  const float tr = useTime ? (frac(time / 1337.7331) + 0.5) : 1.0; // LUMA FT: added "time" randomization to avoid dithering being fixed per pixel over time
+  const float wave = sin(dot(uv, float2(34.483, 89.637) * tr));
+  return frac(wave * float3(29156.4765, 38273.5639, 47843.7546)) + frac(wave * float3(33391.2371, 42767.9133, 24634.6345)) - 1.0;
+}
+
 // "gammaSpace" is whether gamma was pre-applied
 // "paperWhite" is the paper white that was pre-applied
 void ApplyDithering(inout float3 color, float2 uv, bool gammaSpace = true, float paperWhite = 1.0, uint bitDepth = DITHERING_BIT_DEPTH, float time = 0, bool useTime = false)
@@ -355,18 +364,8 @@ void ApplyDithering(inout float3 color, float2 uv, bool gammaSpace = true, float
   else if (bitDepth == 10) { ditherRatio = 1023; }
   else { ditherRatio = uint(round(pow(2, bitDepth) - 1.0)); }
 
-  float3 rndValue;
 	// Apply dithering in sRGB space to minimize quantization artifacts
-	// Use a triangular distribution which gives a more uniform noise by avoiding low-noise areas
-  if (useTime)
-  {
-    const float tr = frac(time / 1337.7331) + 0.5; // LUMA FT: added "time" randomization to avoid dithering being fixed per pixel over time
-    rndValue = NRand3(uv, tr) + NRand3(uv + 0.5789, tr) - 1.0;
-  }
-  else
-  {
-    rndValue = NRand3(uv) + NRand3(uv + 0.5789) - 1.0; // LUMA FT: fixed this from subtracting 0.5 to 1 so it's mirrored and doesn't just raise colors
-  }
+  const float3 rndValue = GetDitherNoise(uv, time, useTime);
 #if TEST_DITHERING
   color += rndValue;
 #else // TEST_DITHERING

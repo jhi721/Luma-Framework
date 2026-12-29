@@ -151,7 +151,7 @@ float3 FinalPass(float2 pixel)
    }
    color *= white;
 
-   if (TONEMAP_TYPE >= 1 && LumaSettings.GameSettings.Dithering > 0.5)
+   [branch] if (TONEMAP_TYPE >= 1 && LumaSettings.GameSettings.Dithering > 0.5)
    {
       ApplyOutputDithering(color, uv, true, LumaSettings.DisplayMode != 0, LumaSettings.UIPaperWhiteNits);
    }

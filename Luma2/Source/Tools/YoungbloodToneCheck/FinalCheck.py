@@ -248,6 +248,36 @@ def check_final_whites(ours):
             check(f"{name}, HDR tonemap {tonemap}: the aberration in the middle pixel", np.isfinite(output).all() and np.abs(middle - 0.5).max() < 1e-3, str(np.round(middle, 3)))
 
 
+def encode_pq(nits):
+    x = (np.maximum(nits, 0) / 1e4) ** (2610 / 16384)
+    return ((3424 / 4096 + 2413 / 128 * x) / (1 + 2392 / 128 * x)) ** (2523 / 32)
+
+
+BT709_TO_BT2020 = np.array([[0.627404, 0.329283, 0.043313], [0.069097, 0.919540, 0.011362], [0.016391, 0.088013, 0.895595]])
+DITHERED_COLORS = {"gray": (1, 1, 1), "skin": (1, 0.6, 0.4), "sky": (0.3, 0.5, 1), "red": (1, 0.1, 0.1), "green": (0.1, 1, 0.1), "blue": (0.1, 0.1, 1)}
+
+
+def check_dither(ours):
+    """GammaCanvas.hlsl's, which every game on a gamma canvas has: one step of the display's 10 bit PQ or 8 bit code"""
+    deviation = 6 ** -0.5  # Of the sum of two uniform values, 1 step wide each
+    empty = Texture(np.zeros((1, 1, 4), F32))
+    for mode in (HDR, SDR):
+        white = 203 if mode == HDR else 80
+        for name, color in DITHERED_COLORS.items():
+            sizes, errors, farthest = [], [], 0
+            for nits in (0.05, 0.5, 5, 50, 500) if mode == HDR else (0.5, 5, 50):
+                flat = np.append((np.array(color) * nits / white) ** (1 / 2.2), 1).astype(F32).reshape(1, 1, 4)
+                plain, dithered = (run_final(ours["Final"], final_rows(), Texture(flat), empty, make_settings(ours["Final"], mode=mode, Dithering=dithering)).astype(np.float64) for dithering in (0, 1))
+                to_code = (lambda x: encode_pq(x ** 2.2 @ BT709_TO_BT2020.T * white) * 1023) if mode == HDR else (lambda x: x * 255)
+                truth, codes = to_code(plain), to_code(dithered)
+                sizes.append((codes - truth).std(0) / deviation)
+                errors.append(np.abs((np.round(codes) - truth).mean(0)).max())
+                farthest = max(farthest, np.abs(codes - truth).max())
+            sizes = np.array(sizes)
+            check(f"Dither, {'HDR' if mode == HDR else 'SDR'}, {name}: one step of the display's code, and right on average", 0.82 < sizes.min() and sizes.max() < 1.12 and max(errors) < 0.05 and farthest < 1.2,
+                  f"{sizes.min():.2f} to {sizes.max():.2f} of it, {farthest:.2f} at most, {max(errors):.3f} off on average after the rounding")
+
+
 def check_final_video(ours, games):
     """A video is in the UI's layer, opaque"""
     video, black = noise(), Texture(np.zeros((1, 1, 4), F32))
@@ -376,6 +406,7 @@ def main():
     canvas, gui = noise(), make_gui()
     check_final_vanilla(ours, games, canvas, gui)
     check_final_whites(ours)
+    check_dither(ours)
     check_final_video(ours, games)
     check_hudless(ours, canvas, gui)
     check_last_image_ui(ours, games, canvas)

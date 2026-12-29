@@ -122,7 +122,7 @@ float3 FinalPass(float2 pixel)
    }
    color *= white;
 
-   if (TONEMAP_TYPE >= 1 && LumaSettings.GameSettings.Dithering > 0.5)
+   [branch] if (TONEMAP_TYPE >= 1 && LumaSettings.GameSettings.Dithering > 0.5)
    {
 #if COMPUTE
       // It writes an R11G11B10_FLOAT image, that a copy brings to the swapchain. Not the tonemap's pattern: the game's canvas has that one already.
