@@ -59,6 +59,9 @@
     <Project Path="Source/Games/Wolfenstein II The New Colossus/Wolfenstein II The New Colossus.vcxproj" Id="af5693ec-52d5-46a2-9b14-4b3b3cae27fc">
       <Build Solution="*|Win32" Project="false" />
     </Project>
+    <Project Path="Source/Games/Wolfenstein Youngblood/Wolfenstein Youngblood.vcxproj" Id="0cfdb1f9-efa5-477b-a6c3-386c615b63bc">
+      <Build Solution="*|Win32" Project="false" />
+    </Project>
     <Project Path="Source/Games/Yakuza 0 DC and Kiwami/Yakuza 0 DC and Kiwami.vcxproj" Id="2f4b9d5e-533c-5898-9f9b-6624d6a632d2">
       <Build Solution="*|Win32" Project="false" />
     </Project>
