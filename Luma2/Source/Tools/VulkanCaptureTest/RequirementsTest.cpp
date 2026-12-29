@@ -33,10 +33,12 @@ Hooks::Vulkan::FeatureNeeds needs;
 bool optional_supported = true; // Swapchain scaling and the fault report
 bool has_debug_utils = true; // The instance
 bool address_supported = true;
+bool several_devices_supported = true; // bufferDeviceAddressMultiDevice, of the KHR version
 bool storage_supported = true;
 std::vector<const char*> driver_extensions;
 uint32_t driver_revision = 2; // Of all of them
 uint32_t card_version = VK_API_VERSION_1_3;
+uint32_t card_vendor = 0x10DE; // DLSS' only one
 int failures = 0;
 
 const VkQueue GRAPHICS_QUEUE = reinterpret_cast<VkQueue>(uintptr_t(1)), COMPUTE_QUEUE = reinterpret_cast<VkQueue>(uintptr_t(2));
@@ -77,7 +79,10 @@ void VKAPI_CALL GetFeatures2(VkPhysicalDevice physical_device, VkPhysicalDeviceF
    for (auto* structure = static_cast<VkBaseOutStructure*>(features->pNext); structure; structure = structure->pNext)
    {
       if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES)
+      {
          reinterpret_cast<VkPhysicalDeviceBufferDeviceAddressFeatures*>(structure)->bufferDeviceAddress = address_supported;
+         reinterpret_cast<VkPhysicalDeviceBufferDeviceAddressFeatures*>(structure)->bufferDeviceAddressMultiDevice = several_devices_supported;
+      }
       if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT)
          reinterpret_cast<VkPhysicalDeviceDescriptorBufferFeaturesEXT*>(structure)->descriptorBufferPushDescriptors = VK_TRUE;
       if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT)
@@ -96,7 +101,7 @@ void VKAPI_CALL GetFeatures2(VkPhysicalDevice physical_device, VkPhysicalDeviceF
 
 void VKAPI_CALL GetProperties(VkPhysicalDevice, VkPhysicalDeviceProperties* properties)
 {
-   *properties = {.apiVersion = card_version, .limits = {.maxFragmentOutputAttachments = 5}};
+   *properties = {.apiVersion = card_version, .vendorID = card_vendor, .limits = {.maxFragmentOutputAttachments = 5}};
 }
 
 void VKAPI_CALL GetProperties2(VkPhysicalDevice, VkPhysicalDeviceProperties2* properties)
@@ -132,6 +137,8 @@ struct Result
    bool changed = false;
    bool has_extension = false;
    bool address_on = false;
+   bool ext_address_on = false; // Of the EXT version
+   bool several_devices_on = false; // bufferDeviceAddressMultiDevice, next to it
    bool storage_on = false;
    bool storage_reported = false;
    bool anisotropy_reported = false;
@@ -184,9 +191,17 @@ Result Create(const void* chain, std::vector<const char*> extensions = {}, uint3
       result.chain.push_back(structure->sType);
       result.structures.push_back(structure);
       if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+      {
          result.address_on |= reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(structure)->bufferDeviceAddress == VK_TRUE;
+         result.several_devices_on |= reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(structure)->bufferDeviceAddressMultiDevice == VK_TRUE;
+      }
+      if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT)
+         result.ext_address_on = reinterpret_cast<const VkPhysicalDeviceBufferDeviceAddressFeaturesEXT*>(structure)->bufferDeviceAddress == VK_TRUE;
       if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES)
+      {
          result.address_on |= reinterpret_cast<const VkPhysicalDeviceBufferDeviceAddressFeatures*>(structure)->bufferDeviceAddress == VK_TRUE;
+         result.several_devices_on |= reinterpret_cast<const VkPhysicalDeviceBufferDeviceAddressFeatures*>(structure)->bufferDeviceAddressMultiDevice == VK_TRUE;
+      }
       if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT)
          result.pushes_on |= reinterpret_cast<const VkPhysicalDeviceDescriptorBufferFeaturesEXT*>(structure)->descriptorBufferPushDescriptors == VK_TRUE;
       if (structure->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
@@ -551,6 +566,23 @@ void CheckAdditions(VkPhysicalDeviceVulkan12Features* features12)
       "queues: a family without graphics and compute is known as one, and shares no image");
 
    Check(Plan(game, additions, VK_API_VERSION_1_0).refusal.contains("1.1"), "frame generation: refused on a 1.0 instance");
+   // As DLSS-G asks for it
+   VkPhysicalDeviceBufferDeviceAddressFeaturesEXT ext = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT, .bufferDeviceAddress = VK_TRUE};
+   constexpr const char* EXT_EXTENSION = VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME;
+   VkDeviceCreateInfo ext_game = game;
+   ext_game.pNext = &ext;
+   ext_game.enabledExtensionCount = 1;
+   ext_game.ppEnabledExtensionNames = &EXT_EXTENSION;
+   const std::vector<const char*> other_extensions = driver_extensions;
+   driver_extensions.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+   additions.features[size_t(UpscalerFeature::BufferDeviceAddress)] = true;
+   planned = Plan(ext_game, additions);
+   Check(planned.refusal.empty() && planned.creation.replaces_address_extension && planned.creation.Has(UpscalerFeature::BufferDeviceAddress),
+      "frame generation: not refused for a game with VK_EXT_buffer_device_address, which is replaced");
+   ext.bufferDeviceAddressCaptureReplay = VK_TRUE;
+   Check(Plan(ext_game, additions).refusal.contains("bufferDeviceAddress"), "frame generation: refused when that one stays");
+   additions.features[size_t(UpscalerFeature::BufferDeviceAddress)] = false;
+   driver_extensions = other_extensions;
    missing_feature = UpscalerFeature::Synchronization2;
    Check(Plan(game, additions).refusal.contains("synchronization2"), "frame generation: refused without a feature, which is named");
    missing_feature = UpscalerFeature::Count;
@@ -623,6 +655,121 @@ void CheckOptional()
    needs.reports_lost_device = false;
 }
 
+// A game with VK_EXT_buffer_device_address, which excludes the KHR version that DLSS needs
+void CheckReplacedAddresses()
+{
+   constexpr VkStructureType EXT_TYPE = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT, KHR_TYPE = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+   const std::vector<const char*> game_extensions = {VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME};
+   const auto is_replaced = [&](const Result& result) {
+      return result.changed && result.has_extension && result.address_on && result.creation.replaces_address_extension && result.creation.Has(UpscalerFeature::BufferDeviceAddress) &&
+         !std::ranges::contains(result.extensions, VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) && !std::ranges::contains(result.chain, EXT_TYPE) &&
+         std::ranges::count(result.extensions, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) == 1 && warnings.empty();
+   };
+   const auto is_kept = [](const Result& result) {
+      return !result.has_extension && !result.address_on && !result.creation.replaces_address_extension && !result.creation.Has(UpscalerFeature::BufferDeviceAddress) &&
+         std::ranges::contains(result.extensions, VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+   };
+   VkPhysicalDeviceBufferDeviceAddressFeaturesEXT ext = {.sType = EXT_TYPE, .bufferDeviceAddress = VK_TRUE};
+   Hooks::Vulkan::SetRequirementOptions({});
+   Result result = Create(&ext, game_extensions);
+   Check(!result.changed && is_kept(result), "EXT addresses: the game's stay for a module without upscalers");
+   Hooks::Vulkan::SetRequirementOptions({.upscalers = true});
+
+   Check(is_replaced(Create(nullptr, game_extensions)), "EXT addresses: replaced without a structure of the game");
+   auto game = ext;
+   result = Create(&ext, game_extensions);
+   Check(is_replaced(result) && result.chain == std::vector{KHR_TYPE} && !result.several_devices_on, "EXT addresses: replaced, the KHR version's structure in the place of the game's");
+   Check(IsSame(ext, game), "EXT addresses: the game's structure isn't written to");
+   ext.bufferDeviceAddress = VK_FALSE;
+   Check(is_replaced(Create(&ext, game_extensions)) && !ext.bufferDeviceAddress, "EXT addresses: replaced where the game has the feature off");
+   ext.bufferDeviceAddress = VK_TRUE;
+
+   // Ahead of it, behind it, and both
+   VkPhysicalDevice16BitStorageFeatures first = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, .pNext = &ext};
+   VkBaseInStructure unknown = {.sType = VkStructureType(1999999000)};
+   ext.pNext = &unknown;
+   game = ext;
+   const auto game_first = first;
+   result = Create(&first, game_extensions);
+   Check(is_replaced(result) && result.chain == std::vector{first.sType, KHR_TYPE, unknown.sType} && result.structures[2] == &unknown, "EXT addresses: replaced in the middle of the chain");
+   Check(IsSame(ext, game) && IsSame(first, game_first), "EXT addresses: neither the structure nor the one ahead of it is written to");
+
+   VkPhysicalDeviceVulkan12Features features12;
+   std::memset(&features12, 0, sizeof(features12));
+   features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+   ext.pNext = nullptr;
+   ext.bufferDeviceAddressMultiDevice = VK_TRUE;
+   features12.pNext = &ext;
+   game = ext;
+   VkPhysicalDeviceVulkan12Features game12 = features12;
+   result = Create(&features12, game_extensions);
+   Check(is_replaced(result) && result.chain == std::vector{features12.sType} && result.several_devices_on, "EXT addresses: in the game's Vulkan 1.2 features ahead of them, with bufferDeviceAddressMultiDevice");
+   Check(IsSame(features12, game12) && IsSame(ext, game), "EXT addresses: the Vulkan 1.2 features aren't written to");
+   features12.pNext = &unknown;
+   ext.pNext = &features12;
+   first.pNext = &ext;
+   game = ext;
+   game12 = features12;
+   result = Create(&first, game_extensions);
+   Check(is_replaced(result) && result.chain == std::vector{first.sType, features12.sType, unknown.sType} && result.several_devices_on, "EXT addresses: in the Vulkan 1.2 features behind them");
+   Check(IsSame(features12, game12) && IsSame(ext, game) && first.pNext == &ext, "EXT addresses: nor when they come later");
+   VkPhysicalDeviceBufferDeviceAddressFeatures khr = {.sType = KHR_TYPE, .pNext = &ext};
+   ext.pNext = nullptr;
+   result = Create(&khr, game_extensions);
+   Check(is_replaced(result) && result.chain == std::vector{KHR_TYPE} && result.several_devices_on && !khr.bufferDeviceAddress, "EXT addresses: next to the KHR version's structure, one is left");
+   result = Create(&ext, game_extensions);
+   Check(is_replaced(result) && result.several_devices_on, "EXT addresses: replaced with bufferDeviceAddressMultiDevice");
+
+   // Where they stay, with the game's chain as it is
+   const auto stays = [&](const void* chain, const char* name, bool warns = true) {
+      const Result kept = Create(chain, game_extensions);
+      Check(is_kept(kept) && (!chain || kept.structures[0] == chain) && warnings.contains(VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) == warns, name);
+   };
+   several_devices_supported = false;
+   stays(&ext, "EXT addresses: stay when the KHR version doesn't have bufferDeviceAddressMultiDevice");
+   several_devices_supported = true;
+   ext.bufferDeviceAddressMultiDevice = VK_FALSE;
+   ext.bufferDeviceAddressCaptureReplay = VK_TRUE;
+   stays(&ext, "EXT addresses: stay for a game that captures them");
+   ext.bufferDeviceAddressCaptureReplay = VK_FALSE;
+   unknown.pNext = reinterpret_cast<const VkBaseInStructure*>(&ext);
+   stays(&unknown, "EXT addresses: stay behind an unknown structure");
+   ext.pNext = &unknown;
+   unknown.pNext = reinterpret_cast<const VkBaseInStructure*>(&features12);
+   features12.pNext = nullptr;
+   stays(&ext, "EXT addresses: stay when the Vulkan 1.2 features are behind an unknown structure");
+   ext.pNext = nullptr;
+   // The chain has a structure of Luma ahead by then
+   ext.pNext = &unknown;
+   needs.scales_swapchains = true;
+   driver_extensions = {VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME};
+   result = Create(&ext, {VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, VK_KHR_SWAPCHAIN_EXTENSION_NAME});
+   Check(is_kept(result) && result.ext_address_on && !features12.bufferDeviceAddress &&
+         result.chain == std::vector{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT, EXT_TYPE, unknown.sType, features12.sType},
+      "EXT addresses: stay with their feature when Luma's own structures are ahead of the chain");
+   needs.scales_swapchains = false;
+   driver_extensions = {VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+   ext.pNext = nullptr;
+   address_supported = false;
+   stays(&ext, "EXT addresses: stay when the device doesn't have the KHR version's feature");
+   address_supported = true;
+   driver_extensions = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+   stays(&ext, "EXT addresses: stay when the device doesn't have the KHR version");
+   driver_extensions = {VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+   card_vendor = 0x1002;
+   stays(&ext, "EXT addresses: stay on a card without DLSS", false);
+   needs.reports_lost_device = needs.keeps_buffer_addresses = true;
+   driver_extensions.push_back(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
+   result = Create(&ext, game_extensions);
+   Check(result.has_extension && result.address_on && result.creation.replaces_address_extension, "EXT addresses: replaced there for the report of a lost device");
+   needs.reports_lost_device = needs.keeps_buffer_addresses = false;
+   card_vendor = 0x10DE;
+   driver_extensions = {VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+   Check(!Create(&ext, game_extensions, VK_API_VERSION_1_0).creation.replaces_address_extension, "EXT addresses: stay with a 1.0 instance");
+   Check(!Create(nullptr).creation.replaces_address_extension && !Create(nullptr, {VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME}).creation.replaces_address_extension,
+      "a game without the EXT version has nothing replaced");
+}
+
 int main()
 {
    CheckOptional();
@@ -674,8 +821,7 @@ int main()
    result = Create(&khr, {VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME});
    Check(result.address_on && result.chain.size() == 2 && !khr.bufferDeviceAddress, "off in the extension's own structure: turned on in a copy");
 
-   result = Create(nullptr, {VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME});
-   Check(!result.has_extension && result.chain.empty(), "the EXT version is on: left alone");
+   CheckReplacedAddresses();
    Check(!Create(nullptr, {}, VK_API_VERSION_1_0).changed, "a 1.0 instance: nothing");
    address_supported = false;
    result = Create(nullptr);

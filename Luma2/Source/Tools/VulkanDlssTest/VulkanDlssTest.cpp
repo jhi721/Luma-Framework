@@ -1,14 +1,19 @@
 // Proves DLSS on a Vulkan device made the way DOOM (2016) makes it: Vulkan 1.0, only the swapchain and dedicated allocation extensions.
 // "game" leaves the game's create infos as they are, "augmented" raises the version and adds what NGX asks for, as Luma's hooks would.
 // "hooked" is "game" with Luma's vulkan-1.dll loaded: its hooks must do the rest.
-// "hooked-amd" stops after creating the device on the AMD gpu, which has no DLSS but gets the same hooks.
-// No window. Usage: VulkanDlssTest.exe game|augmented|hooked|hooked-amd <folder of nvngx_dlss.dll> <Luma's vulkan-1.dll or -> [validate]
+// "hooked-ext" is "hooked" with a game that uses VK_EXT_buffer_device_address, which excludes the KHR version DLSS needs: its addresses must work too.
+// "hooked-ext-kept" stops before DLSS: the game captures addresses too, which only its own extension can go on with.
+// "hooked-amd" stops before DLSS, on the AMD gpu, which has none but gets the same hooks. Its driver doesn't have VK_EXT_buffer_device_address.
+// No window. Usage: VulkanDlssTest.exe game|augmented|hooked|hooked-ext|hooked-ext-kept|hooked-amd <folder of nvngx_dlss.dll> <Luma's vulkan-1.dll or ->
+//    [validate] [Address.spv, for the hooked-ext ones]
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -59,6 +64,18 @@ int validation_errors = 0;
    X(vkCmdClearColorImage) \
    X(vkCmdCopyBufferToImage) \
    X(vkCmdCopyImageToBuffer) \
+   X(vkCreateShaderModule) \
+   X(vkCreatePipelineLayout) \
+   X(vkCreateComputePipelines) \
+   X(vkCmdBindPipeline) \
+   X(vkCmdPushConstants) \
+   X(vkCmdDispatch) \
+   X(vkDestroyPipeline) \
+   X(vkDestroyPipelineLayout) \
+   X(vkDestroyShaderModule) \
+   X(vkDestroyBuffer) \
+   X(vkFreeMemory) \
+   X(vkDestroyCommandPool) \
    X(vkQueueSubmit) \
    X(vkQueueWaitIdle) \
    X(vkDeviceWaitIdle) \
@@ -140,7 +157,7 @@ struct Gpu
    VkQueue queue = VK_NULL_HANDLE;
    VkCommandBuffer commands = VK_NULL_HANDLE;
 
-   VkDeviceMemory Allocate(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags flags) const
+   VkDeviceMemory Allocate(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags flags, PFN_vkAllocateMemory allocate = vkAllocateMemory, const void* next = nullptr) const
    {
       VkPhysicalDeviceMemoryProperties memory = {};
       vkGetPhysicalDeviceMemoryProperties(physical_device, &memory);
@@ -148,9 +165,9 @@ struct Gpu
       {
          if ((requirements.memoryTypeBits & (1u << i)) == 0 || (memory.memoryTypes[i].propertyFlags & flags) != flags)
             continue;
-         const VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = requirements.size, .memoryTypeIndex = i};
+         const VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = next, .allocationSize = requirements.size, .memoryTypeIndex = i};
          VkDeviceMemory result = VK_NULL_HANDLE;
-         Check(vkAllocateMemory(device, &info, nullptr, &result), "vkAllocateMemory");
+         Check(allocate(device, &info, nullptr, &result), "vkAllocateMemory");
          return result;
       }
       Fail("no memory type", flags);
@@ -250,14 +267,106 @@ float Halton(int index, int base)
    }
    return result;
 }
+
+// What a game does with VK_EXT_buffer_device_address, by each way to the functions
+void CheckAddresses(const Gpu& gpu, VkInstance instance, HMODULE vulkan, const char* shader_path)
+{
+   constexpr uint32_t WRITTEN = 42; // Address.spvasm
+   std::ifstream file(shader_path, std::ios::binary);
+   const std::vector<char> code((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+   if (code.empty())
+      Fail("Address.spv", 0);
+   const VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VkDeviceAddress)};
+   const VkPipelineLayoutCreateInfo layout_info = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1, .pPushConstantRanges = &range};
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   Check(vkCreatePipelineLayout(gpu.device, &layout_info, nullptr, &layout), "vkCreatePipelineLayout");
+
+   struct Way
+   {
+      const char* name;
+      PFN_vkVoidFunction (*find)(const Gpu&, VkInstance, HMODULE, const char*);
+   };
+
+   constexpr Way WAYS[] = {
+      {"vkGetDeviceProcAddr", [](const Gpu& own, VkInstance, HMODULE, const char* name) { return vkGetDeviceProcAddr(own.device, name); }},
+      {"vkGetInstanceProcAddr", [](const Gpu&, VkInstance own, HMODULE, const char* name) { return vkGetInstanceProcAddr(own, name); }},
+      {"the exports", [](const Gpu&, VkInstance, HMODULE own, const char* name) { return reinterpret_cast<PFN_vkVoidFunction>(GetProcAddress(own, name)); }},
+   };
+   const auto get_device_address = reinterpret_cast<PFN_vkGetBufferDeviceAddressEXT>(vkGetDeviceProcAddr(gpu.device, "vkGetBufferDeviceAddressEXT"));
+   const auto get_instance_address = reinterpret_cast<PFN_vkGetBufferDeviceAddressEXT>(vkGetInstanceProcAddr(instance, "vkGetBufferDeviceAddressEXT"));
+   if (!get_device_address || !get_instance_address)
+      Fail("no vkGetBufferDeviceAddressEXT", get_device_address != nullptr);
+   // Luma gives what its features hook without an instance too (in Development that is both names), but the replaced extension must add nothing to it
+   if (vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkGetBufferDeviceAddressEXT") != vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkGetBufferDeviceAddressKHR"))
+      Fail("vkGetBufferDeviceAddressEXT without an instance", 0);
+   for (const Way& way : WAYS)
+   {
+      const auto allocate = reinterpret_cast<PFN_vkAllocateMemory>(way.find(gpu, instance, vulkan, "vkAllocateMemory"));
+      const auto create_shader_module = reinterpret_cast<PFN_vkCreateShaderModule>(way.find(gpu, instance, vulkan, "vkCreateShaderModule"));
+      if (!allocate || !create_shader_module)
+         Fail(way.name, 0);
+      const VkShaderModuleCreateInfo shader_info = {
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = code.size(), .pCode = reinterpret_cast<const uint32_t*>(code.data())};
+      VkShaderModule shader = VK_NULL_HANDLE;
+      Check(create_shader_module(gpu.device, &shader_info, nullptr, &shader), "vkCreateShaderModule");
+      const VkComputePipelineCreateInfo pipeline_info = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main"},
+         .layout = layout};
+      VkPipeline pipeline = VK_NULL_HANDLE;
+      Check(vkCreateComputePipelines(gpu.device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &pipeline), "vkCreateComputePipelines");
+
+      // The EXT version asks for no flag of the memory, so a game has none, or others of its own
+      for (const bool has_flags : {false, true})
+      {
+         const VkBufferCreateInfo buffer_info = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 256, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_EXT};
+         VkBuffer buffer = VK_NULL_HANDLE;
+         Check(vkCreateBuffer(gpu.device, &buffer_info, nullptr, &buffer), "vkCreateBuffer");
+         VkMemoryRequirements requirements = {};
+         vkGetBufferMemoryRequirements(gpu.device, buffer, &requirements);
+         const VkMemoryAllocateFlagsInfo flags = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT, .deviceMask = 1};
+         const VkMemoryDedicatedAllocateInfo dedicated = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .pNext = &flags, .buffer = buffer};
+         const VkDeviceMemory memory =
+            gpu.Allocate(requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, allocate, has_flags ? &dedicated : nullptr);
+         Check(vkBindBufferMemory(gpu.device, buffer, memory, 0), "vkBindBufferMemory");
+         void* data = nullptr;
+         Check(vkMapMemory(gpu.device, memory, 0, VK_WHOLE_SIZE, 0, &data), "vkMapMemory");
+         memset(data, 0, sizeof(WRITTEN));
+
+         const VkBufferDeviceAddressInfoEXT address_info = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_EXT, .buffer = buffer};
+         const VkDeviceAddress address = get_device_address(gpu.device, &address_info);
+         if (address == 0 || get_instance_address(gpu.device, &address_info) != address)
+            Fail("vkGetBufferDeviceAddressEXT", (long long)address);
+         gpu.Begin();
+         vkCmdBindPipeline(gpu.commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+         vkCmdPushConstants(gpu.commands, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(address), &address);
+         vkCmdDispatch(gpu.commands, 1, 1, 1);
+         const VkMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+         vkCmdPipelineBarrier(gpu.commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+         gpu.Submit();
+         if (*static_cast<const uint32_t*>(data) != WRITTEN)
+            Fail("the shader didn't write through the address", *static_cast<const uint32_t*>(data));
+         vkDestroyBuffer(gpu.device, buffer, nullptr);
+         vkFreeMemory(gpu.device, memory, nullptr);
+      }
+      vkDestroyPipeline(gpu.device, pipeline, nullptr);
+      vkDestroyShaderModule(gpu.device, shader, nullptr);
+      printf("  buffer addresses work, functions from %s\n", way.name);
+   }
+   vkDestroyPipelineLayout(gpu.device, layout, nullptr);
+}
 } // namespace
 
 int main(int argc, char** argv)
 {
    if (argc < 4)
-      Fail("usage: game|augmented|hooked <DLSS folder> <Luma's vulkan-1.dll or -> [validate]", argc);
+      Fail("usage: game|augmented|hooked|hooked-ext|hooked-ext-kept|hooked-amd <DLSS folder> <Luma's vulkan-1.dll or -> [validate] [Address.spv]", argc);
    const bool augmented = strcmp(argv[1], "augmented") == 0;
    const bool amd = strcmp(argv[1], "hooked-amd") == 0;
+   const bool uses_addresses = strncmp(argv[1], "hooked-ext", 10) == 0;
+   const bool keeps_extension = strcmp(argv[1], "hooked-ext-kept") == 0;
+   if (uses_addresses && argc < 6)
+      Fail("this mode needs validate and Address.spv", argc);
    const bool validate = argc > 4 && strcmp(argv[4], "validate") == 0;
    const std::string dlss_folder_utf8 = argv[2];
    const std::wstring dlss_folder(dlss_folder_utf8.begin(), dlss_folder_utf8.end());
@@ -284,6 +393,8 @@ int main(int argc, char** argv)
    // The game's instance
    uint32_t api_version = VK_API_VERSION_1_0;
    std::vector<const char*> instance_extensions = {VK_KHR_SURFACE_EXTENSION_NAME, "VK_KHR_win32_surface"};
+   if (uses_addresses)
+      api_version = VK_API_VERSION_1_1; // The extension needs it
    if (augmented)
    {
       api_version = VK_API_VERSION_1_3;
@@ -345,6 +456,12 @@ int main(int argc, char** argv)
    VkPhysicalDeviceBufferDeviceAddressFeatures address = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, .bufferDeviceAddress = VK_TRUE};
    VkPhysicalDeviceBufferDeviceAddressFeaturesEXT address_ext = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT, .bufferDeviceAddress = VK_TRUE};
    const void* device_next = nullptr;
+   if (uses_addresses)
+   {
+      device_extensions.push_back(VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+      device_next = &address_ext;
+      address_ext.bufferDeviceAddressCaptureReplay = keeps_extension;
+   }
    if (augmented)
    {
       NVSDK_NGX_FeatureRequirement requirement = {};
@@ -378,8 +495,18 @@ int main(int argc, char** argv)
 #define LOAD_DEVICE(name) name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(gpu.device, #name));
    VK_DEVICE_FUNCTIONS(LOAD_DEVICE)
    vkGetDeviceQueue(gpu.device, family, 0, &gpu.queue);
-   if (amd)
+   const VkCommandPoolCreateInfo pool_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = family};
+   VkCommandPool pool = VK_NULL_HANDLE;
+   Check(vkCreateCommandPool(gpu.device, &pool_info, nullptr, &pool), "vkCreateCommandPool");
+   const VkCommandBufferAllocateInfo commands_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+   Check(vkAllocateCommandBuffers(gpu.device, &commands_info, &gpu.commands), "vkAllocateCommandBuffers");
+   if (uses_addresses)
+      CheckAddresses(gpu, instance, vulkan, argv[5]);
+   if (amd || keeps_extension)
    {
+      vkDestroyCommandPool(gpu.device, pool, nullptr);
       vkDestroyDevice(gpu.device, nullptr);
       if (validate)
          printf("  %d validation errors\n", validation_errors);
@@ -389,13 +516,6 @@ int main(int argc, char** argv)
       fflush(stdout);
       ExitProcess(0);
    }
-   const VkCommandPoolCreateInfo pool_info = {
-      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = family};
-   VkCommandPool pool = VK_NULL_HANDLE;
-   Check(vkCreateCommandPool(gpu.device, &pool_info, nullptr, &pool), "vkCreateCommandPool");
-   const VkCommandBufferAllocateInfo commands_info = {
-      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-   Check(vkAllocateCommandBuffers(gpu.device, &commands_info, &gpu.commands), "vkAllocateCommandBuffers");
 
    CheckNgx(NVSDK_NGX_VULKAN_Init_with_ProjectID(PROJECT_ID, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", temp, instance, gpu.physical_device, gpu.device, vkGetInstanceProcAddr,
                vkGetDeviceProcAddr, &common),

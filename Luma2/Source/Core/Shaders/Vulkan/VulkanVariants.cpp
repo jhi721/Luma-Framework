@@ -18,6 +18,7 @@
 
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectorsModule.hpp"
 #include "Hooks/HookScope.hpp"
+#include "Hooks/Vulkan/VulkanAddressExtension.hpp"
 #include "Log/Log.hpp"
 #include "Resources/Vulkan/VulkanUpgrades.hpp"
 #include "Settings/Settings.hpp"
@@ -262,6 +263,7 @@ struct DeviceState
    std::shared_ptr<Store> store; // Null when no shader can be replaced
    std::shared_ptr<Resources::Upgrade::Vulkan::DeviceState> upgrades; // Null when nothing is upgraded
    std::shared_ptr<MotionVectors::State> motion_vectors; // Null when the game's module has none
+   bool replaces_address_extension = false; // DeviceCreation's
    std::atomic<bool> unknown_logged = false; // Pipelines without shaders to name: there can be thousands
    std::atomic<bool> left_out_logged = false;
 
@@ -1145,6 +1147,8 @@ void SetCopy(DeviceState& state, auto& target, std::expected<std::unique_ptr<Pip
       MotionVectors::PatchCopy(state.motion_vectors.get(), **copy);
       if (state.upgrades)
          Resources::Upgrade::Vulkan::PatchInlineCode(*state.upgrades, (*copy)->stages, (*copy)->code_arena);
+      if (state.replaces_address_extension)
+         Hooks::Vulkan::RenameInlineCode((*copy)->stages, (*copy)->code_arena);
       StoreCode(**copy);
       target.copy = std::move(*copy);
    }
@@ -1290,6 +1294,7 @@ void OnCreateDevice(VkDevice device)
    auto state = std::make_shared<DeviceState>();
    state->device = device;
    state->functions = dispatch->functions;
+   state->replaces_address_extension = dispatch->creation.replaces_address_extension;
    const auto has_extension = [&](const char* name) { return std::ranges::contains(dispatch->creation.extensions, name); };
    state->advanced_blending = has_extension(VK_EXT_BLEND_OPERATION_ADVANCED_EXTENSION_NAME);
    state->takes_inline_code = has_extension(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) || has_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);

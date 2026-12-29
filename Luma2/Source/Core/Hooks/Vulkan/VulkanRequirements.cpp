@@ -52,6 +52,8 @@ constexpr const char* SCALING_INSTANCE_EXTENSIONS[] = {VK_KHR_GET_SURFACE_CAPABI
 // DXC gives HLSL's cbuffers D3D's layout, which Vulkan 1.0 doesn't allow without it (1.1 has it)
 constexpr const char* LAYOUT_DEVICE_EXTENSION = VK_KHR_RELAXED_BLOCK_LAYOUT_EXTENSION_NAME;
 
+constexpr uint32_t VENDOR_ID_NVIDIA = 0x10DE;
+
 constexpr VkBool32 VkPhysicalDeviceFeatures::* DRAW_FEATURES[] = {
    &VkPhysicalDeviceFeatures::samplerAnisotropy, &VkPhysicalDeviceFeatures::sampleRateShading, &VkPhysicalDeviceFeatures::fragmentStoresAndAtomics};
 // HLSL's storage images don't say their format, and the game's shaders don't know that of an upgraded one
@@ -183,6 +185,12 @@ DescriptorModels GetDescriptorModels(const VkDeviceCreateInfo& info, VkPhysicalD
    return models;
 }
 
+void ReportKeptAddresses(std::string_view reason)
+{
+   Log::Warning("Vulkan: the game's device extension {} stays, DLSS and frame generation may not work without {}: {}", VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
+      VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, reason);
+}
+
 bool HasFeature(const VkDeviceCreateInfo& info, const UpscalerFeatureInfo& feature)
 {
    const VkBaseInStructure* const core = FindInChain<VkBaseInStructure>(info.pNext, feature.core_type);
@@ -194,6 +202,11 @@ bool HasFeature(const VkDeviceCreateInfo& info, const UpscalerFeatureInfo& featu
 void SetRequirementOptions(const RequirementOptions& options)
 {
    requirement_options = options;
+}
+
+bool WantsUpscalerFeatures()
+{
+   return requirement_options.upscalers || requirement_options.frame_generation;
 }
 
 InstanceRequirements::InstanceRequirements(const VkInstanceCreateInfo& game_info, const FeatureNeeds& needs, PFN_vkGetInstanceProcAddr next_gipa) : info(game_info)
@@ -329,7 +342,8 @@ DeviceRequirements::DeviceRequirements(const VkDeviceCreateInfo& game_info, cons
    }
 
    AddDescriptorPushes(physical_device, *instance_dispatch, available);
-   changed = info.pNext != game_info.pNext || info.pEnabledFeatures != game_info.pEnabledFeatures || extensions.size() != game_info.enabledExtensionCount ||
+   changed = info.pNext != game_info.pNext || info.pEnabledFeatures != game_info.pEnabledFeatures ||
+      !std::ranges::equal(extensions, std::span(game_info.ppEnabledExtensionNames, game_info.enabledExtensionCount)) ||
       info.pQueueCreateInfos != game_info.pQueueCreateInfos;
    info.enabledExtensionCount = uint32_t(extensions.size());
    info.ppEnabledExtensionNames = extensions.data();
@@ -480,6 +494,8 @@ DeviceCreation GetCreation(const VkDeviceCreateInfo& info, VkPhysicalDevice phys
       creation.shader_int16 = features.shaderInt16;
    }
    creation.extensions.assign(info.ppEnabledExtensionNames, info.ppEnabledExtensionNames + info.enabledExtensionCount);
+   creation.replaces_address_extension = !Contains(std::span(info.ppEnabledExtensionNames, info.enabledExtensionCount), VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) &&
+      Contains(std::span(game_info.ppEnabledExtensionNames, game_info.enabledExtensionCount), VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
    for (const UpscalerFeatureInfo& feature : UPSCALER_FEATURES)
    {
       creation.upscaler_features[size_t(feature.feature)] = HasFeature(info, feature);
@@ -580,13 +596,28 @@ void DeviceRequirements::AddUpscalerFeatures(VkPhysicalDevice physical_device, c
    const std::vector<VkExtensionProperties>& available, uint8_t users, const UpscalerFeatures& wanted)
 {
    std::string refused;
-   for (const UpscalerFeatureInfo* const feature : FindSupported(physical_device, instance_dispatch, available, users, wanted))
+   const std::vector<const UpscalerFeatureInfo*> supported = FindSupported(physical_device, instance_dispatch, available, users, wanted);
+   // The EXT version excludes the KHR one, which DLSS needs
+   const bool has_ext_addresses = Contains(extensions, VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+   bool replaces_addresses = false;
+   if (has_ext_addresses)
+   {
+      VkPhysicalDeviceProperties card = {};
+      if (instance_dispatch.get_physical_device_properties)
+         instance_dispatch.get_physical_device_properties(physical_device, &card);
+      const bool is_used = wanted[size_t(UpscalerFeature::BufferDeviceAddress)] || ((users & SDK_NGX) && card.vendorID == VENDOR_ID_NVIDIA);
+      const bool is_supported = std::ranges::contains(supported, UpscalerFeature::BufferDeviceAddress, &UpscalerFeatureInfo::feature);
+      if (is_used && is_supported)
+         replaces_addresses = ReplaceAddressExtension(physical_device, instance_dispatch);
+      else if (is_used)
+         ReportKeptAddresses("the device doesn't have it");
+   }
+   for (const UpscalerFeatureInfo* const feature : supported)
    {
       // It can't be on without `cooperativeMatrix`
       if (feature->feature == UpscalerFeature::Float8CooperativeMatrix && refused.contains("cooperativeMatrix"))
          continue;
-      // The EXT version excludes the KHR one
-      if (feature->feature == UpscalerFeature::BufferDeviceAddress && Contains(extensions, VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME))
+      if (feature->feature == UpscalerFeature::BufferDeviceAddress && has_ext_addresses && !replaces_addresses)
          continue;
       const bool is_core = FindInChain<VkBaseInStructure>(info.pNext, feature->core_type) != nullptr;
       if (!TurnOn(is_core ? feature->core_type : feature->type, is_core ? feature->core_offset : feature->offset))
@@ -600,6 +631,72 @@ void DeviceRequirements::AddUpscalerFeatures(VkPhysicalDevice physical_device, c
    }
    if (!refused.empty())
       Log::Warning("Vulkan: features upscalers, Reflex or frame generation use couldn't be turned on, the game's are behind a structure Luma doesn't know: {}", refused);
+}
+
+bool DeviceRequirements::ReplaceAddressExtension(VkPhysicalDevice physical_device, const InstanceDispatch& instance_dispatch)
+{
+   using Features = VkPhysicalDeviceBufferDeviceAddressFeatures;
+   using ExtFeatures = VkPhysicalDeviceBufferDeviceAddressFeaturesEXT;
+   constexpr VkStructureType EXT_TYPE = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT, KHR_TYPE = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+   constexpr VkStructureType CORE_TYPE = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+   const auto keep = [](std::string_view reason) {
+      ReportKeptAddresses(reason);
+      return false;
+   };
+   if (Contains(extensions, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME))
+      return keep("the game turns on both");
+   const ExtFeatures* const game = FindInChain<ExtFeatures>(info.pNext, EXT_TYPE);
+   if (game && game->bufferDeviceAddressCaptureReplay)
+      return keep("the game captures addresses, in another way with each of them");
+   const bool several_devices = game && game->bufferDeviceAddressMultiDevice;
+   if (several_devices)
+   {
+      Features supported = {.sType = KHR_TYPE};
+      VkPhysicalDeviceFeatures2 query = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &supported};
+      instance_dispatch.get_physical_device_features2(physical_device, &query);
+      if (!supported.bufferDeviceAddressMultiDevice)
+         return keep("the device only has bufferDeviceAddressMultiDevice with the game's");
+   }
+
+   const bool is_core = FindInChain<VkBaseInStructure>(info.pNext, CORE_TYPE) != nullptr;
+   const VkStructureType type = is_core ? CORE_TYPE : KHR_TYPE;
+   const bool has_type = is_core || FindInChain<VkBaseInStructure>(info.pNext, KHR_TYPE);
+   // All that can fail comes ahead of the first change: a game that keeps its extension must have its feature too
+   const void* const before = info.pNext;
+   if ((game && !MakeWritable(EXT_TYPE)) || (has_type && !MakeWritable(type)))
+   {
+      info.pNext = before;
+      return keep("the game's features are behind a structure Luma doesn't know");
+   }
+   if (game)
+   {
+      auto* const copy = const_cast<VkBaseOutStructure*>(FindInChain<VkBaseOutStructure>(info.pNext, EXT_TYPE));
+      if (has_type)
+      {
+         // Those ahead of it are Luma's copies
+         if (info.pNext == copy)
+            info.pNext = copy->pNext;
+         else
+         {
+            auto* previous = static_cast<VkBaseOutStructure*>(const_cast<void*>(info.pNext));
+            while (previous->pNext != copy)
+               previous = previous->pNext;
+            previous->pNext = copy->pNext;
+         }
+      }
+      else
+      {
+         static_assert(sizeof(Features) == sizeof(ExtFeatures) && offsetof(Features, bufferDeviceAddress) == offsetof(ExtFeatures, bufferDeviceAddress) &&
+            offsetof(Features, bufferDeviceAddressMultiDevice) == offsetof(ExtFeatures, bufferDeviceAddressMultiDevice));
+         copy->sType = KHR_TYPE;
+      }
+   }
+   TurnOn(type, is_core ? offsetof(VkPhysicalDeviceVulkan12Features, bufferDeviceAddress) : offsetof(Features, bufferDeviceAddress));
+   if (several_devices)
+      TurnOn(type, is_core ? offsetof(VkPhysicalDeviceVulkan12Features, bufferDeviceAddressMultiDevice) : offsetof(Features, bufferDeviceAddressMultiDevice));
+   std::erase_if(extensions, [](const char* extension) { return std::string_view(extension) == VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME; });
+   Log::Info("Vulkan: the game's device extension {} replaced by {}", VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+   return true;
 }
 
 bool DeviceRequirements::TurnOn(VkStructureType type, size_t offset)

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "Handlers/Vulkan/VulkanFeatureHandlers.hpp"
+#include "Hooks/Vulkan/VulkanAddressExtension.hpp"
 #include "Hooks/Vulkan/VulkanDetours.hpp"
 #include "Hooks/Vulkan/VulkanExportHooks.hpp"
 #include "Hooks/Vulkan/VulkanSplitHooks.hpp"
@@ -59,8 +60,11 @@ std::vector<Hook> GetFeatureExportHooks()
    std::vector<Hook> hooks;
    // Of the extensions' functions, the loader only exports those for presenting
    constexpr auto IsExtension = [](std::string_view name) { return name.ends_with("EXT") || name.ends_with("KHR") || name.ends_with("NV"); };
-#define LUMA_EXPORT_HOOK(group, name)                                                                                                                            \
-   if (!IsExtension(#name) && Handlers::Vulkan::IsHooked(Function::group, "vk" #name, Handlers::Vulkan::HasEvents<&DeviceFunctions::name>(), feature_functions)) \
+   const auto is_hooked = [replaces_addresses = CanReplaceAddressExtension()](Function function, std::string_view name, bool has_events) {
+      return Handlers::Vulkan::IsHooked(function, name, has_events, feature_functions) || (replaces_addresses && LookupAddressDetour(name));
+   };
+#define LUMA_EXPORT_HOOK(group, name)                                                                                        \
+   if (!IsExtension(#name) && is_hooked(Function::group, "vk" #name, Handlers::Vulkan::HasEvents<&DeviceFunctions::name>())) \
       hooks.push_back(DeviceExportHook<&Detour##name>("vk" #name));
    LUMA_VULKAN_HOOKED_FUNCTIONS(LUMA_EXPORT_HOOK)
 #undef LUMA_EXPORT_HOOK

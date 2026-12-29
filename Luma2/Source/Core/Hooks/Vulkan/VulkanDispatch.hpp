@@ -220,6 +220,7 @@ struct DeviceCreation
    bool present_scaling = false; // VK_EXT_swapchain_maintenance1 with its feature
    UpscalerFeatures supported_features; // Those the card has, on or not: FSR chooses its shaders by them
    bool shader_int16 = false;
+   bool replaces_address_extension = false; // VK_KHR_buffer_device_address is on in place of the game's VK_EXT_buffer_device_address
    DescriptorModels descriptors;
    ShaderSupport shaders;
 
@@ -259,6 +260,10 @@ struct DeviceDispatch
    PFN_vkSetDeviceLoaderData set_loader_data = nullptr; // Of a layer
    // A layer's next one: the one in `functions` sets the loader's data too
    PFN_vkAllocateCommandBuffers allocate_command_buffers = nullptr;
+   // The next ones with `replaces_address_extension`: those in `functions` rename the shaders' extension
+   PFN_vkCreateShaderModule create_shader_module = nullptr;
+   PFN_vkGetShaderModuleCreateInfoIdentifierEXT get_shader_module_identifier = nullptr;
+   PFN_vkCreateShadersEXT create_shaders = nullptr;
 
    // ---- Set before the game gets the device ----
 

@@ -66,6 +66,8 @@ inline VkQueue GetQueue(const DeviceDispatch& dispatch, const AddedQueues& added
 }
 
 void SetRequirementOptions(const RequirementOptions& options);
+// Whether a device may get features for them, frame generation's included
+bool WantsUpscalerFeatures();
 
 // The game's create info with what Luma adds. Points into the game's and itself: use it only during the create call.
 class InstanceRequirements
@@ -108,6 +110,8 @@ private:
    // Those of the users (UpscalerSdk) and the ones `wanted` that the device has, each with its extension
    void AddUpscalerFeatures(VkPhysicalDevice physical_device, const InstanceDispatch& instance_dispatch, const std::vector<VkExtensionProperties>& available, uint8_t users,
       const UpscalerFeatures& wanted);
+   // The KHR version in place of the game's EXT one, with the features the game asked for: a device can't have both. False when the EXT one stays (logged).
+   bool ReplaceAddressExtension(VkPhysicalDevice physical_device, const InstanceDispatch& instance_dispatch);
    // The reason they can't be, empty when they are
    std::string AddQueues(VkPhysicalDevice physical_device, const InstanceDispatch& instance_dispatch, std::span<const DeviceAdditions::Queues> requests);
    void AddExtension(const char* extension, const std::vector<VkExtensionProperties>& available);

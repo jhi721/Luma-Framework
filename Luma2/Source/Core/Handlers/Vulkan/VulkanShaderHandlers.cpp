@@ -11,6 +11,7 @@
 
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectorsModule.hpp"
 #include "Handlers/Vulkan/VulkanHandlersInternal.hpp"
+#include "Hooks/Vulkan/VulkanAddressExtension.hpp"
 #include "Log/Log.hpp"
 #include "Resources/Vulkan/VulkanSamplers.hpp"
 #include "Resources/Vulkan/VulkanScaling.hpp"
@@ -130,6 +131,13 @@ VkShaderModuleCreateInfo PatchModule(const DeviceDispatch& dispatch, const VkSha
    }
    return patched;
 }
+
+// The same for the code that stages have in place of a module. False when they stay.
+bool PatchInlineCode(const DeviceDispatch& dispatch, std::span<VkPipelineShaderStageCreateInfo> stages, Utils::Vulkan::Arena& arena)
+{
+   const bool upgraded = dispatch.upgrades && Upgrades::PatchInlineCode(*dispatch.upgrades, stages, arena);
+   return (dispatch.creation.replaces_address_extension && Hooks::Vulkan::RenameInlineCode(stages, arena)) || upgraded;
+}
 } // namespace
 
 VkResult CreateShaderModule(const DeviceDispatch& dispatch, VkDevice device, const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks* allocator, VkShaderModule* module)
@@ -177,11 +185,11 @@ VkResult CreateGraphicsPipelines(const DeviceDispatch& dispatch, VkDevice device
    const auto create = [&] {
       std::vector<VkGraphicsPipelineCreateInfo> patched =
          Effects::MotionVectors::Vulkan::PatchPipelines(dispatch.motion_vectors.get(), {scaling->Get(), count}, arena);
-      for (uint32_t i = 0; dispatch.upgrades && i < count; i++)
+      for (uint32_t i = 0; (dispatch.upgrades || dispatch.creation.replaces_address_extension) && i < count; i++)
       {
          const std::span<const VkPipelineShaderStageCreateInfo> game = Vk::GetStages(patched.empty() ? scaling->Get()[i] : patched[i]);
          std::vector<VkPipelineShaderStageCreateInfo> stages(game.begin(), game.end());
-         if (!Upgrades::PatchInlineCode(*dispatch.upgrades, stages, arena))
+         if (!PatchInlineCode(dispatch, stages, arena))
             continue;
          if (patched.empty())
             patched.assign(scaling->Get(), scaling->Get() + count);
@@ -220,10 +228,10 @@ VkResult CreateComputePipelines(const DeviceDispatch& dispatch, VkDevice device,
       NotifyShaders(device, {&infos[i].stage, 1});
    Utils::Vulkan::Arena arena;
    std::vector<VkComputePipelineCreateInfo> patched;
-   for (uint32_t i = 0; dispatch.upgrades && i < count; i++)
+   for (uint32_t i = 0; (dispatch.upgrades || dispatch.creation.replaces_address_extension) && i < count; i++)
    {
       VkPipelineShaderStageCreateInfo stage = infos[i].stage;
-      if (!Upgrades::PatchInlineCode(*dispatch.upgrades, {&stage, 1}, arena))
+      if (!PatchInlineCode(dispatch, {&stage, 1}, arena))
          continue;
       if (patched.empty())
          patched.assign(infos, infos + count);
@@ -339,6 +347,9 @@ void PreDestroyShaderEXT(const DeviceDispatch& dispatch, VkDevice device, VkShad
 VkResult CreateRayTracingPipelinesKHR(const DeviceDispatch& dispatch, VkDevice device, VkDeferredOperationKHR operation, VkPipelineCache cache, uint32_t count,
    const VkRayTracingPipelineCreateInfoKHR* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines)
 {
+   // Changed infos would have to live as long as a deferred operation
+   for (uint32_t i = 0; dispatch.creation.replaces_address_extension && i < count; i++)
+      Hooks::Vulkan::ReportInlineCode({infos[i].pStages, infos[i].stageCount});
    const VkResult result = dispatch.functions.CreateRayTracingPipelinesKHR(device, operation, cache, count, infos, allocator, pipelines);
 #if DEVELOPMENT
    if (dispatch.objects && result >= 0)
