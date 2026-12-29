@@ -18,7 +18,10 @@ void RegisterResources()
    if (!enabled) return;
    using namespace Resources::Database;
    Register({.name_hash = "xegtao_lut"_h, .name = "xegtao_lut", .kind = Kind::RuntimeTexture});
-   for (const std::string name : {"xegtao_depth", "xegtao_ao", "xegtao_ping", "xegtao_history_even", "xegtao_history_odd"})
+   // The last frame's, which another size can still be drawn from
+   for (const std::string name : {"xegtao_history_even", "xegtao_history_odd"})
+      Register({.name_hash = Utils::Hash::Name(name), .name = name, .kind = Kind::RuntimeTexture, .invalidation = Invalidation::SwapchainResize | Invalidation::Idle});
+   for (const std::string name : {"xegtao_depth", "xegtao_ao", "xegtao_ping"})
       Register({.name_hash = Utils::Hash::Name(name), .name = name, .kind = Kind::RuntimeTexture, .invalidation = Invalidation::SwapchainResize | Invalidation::RenderResolutionChange | Invalidation::Idle});
 }
 

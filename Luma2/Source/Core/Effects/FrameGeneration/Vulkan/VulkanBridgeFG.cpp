@@ -1059,9 +1059,10 @@ public:
    {
       PresentResult result = {.frames = output->GetPresentedFrames()};
       result.generating = result.frames > 1;
-      limiter.Wait(rendered_interval_ms);
       return result;
    }
+
+   void StartFrame(uint64_t) override { limiter.Wait(rendered_interval_ms); }
 
    bool TurnOff() override
    {
@@ -1079,7 +1080,7 @@ private:
    std::unique_ptr<Output> output;
    std::vector<std::unique_ptr<Output>> closed; // Those the GPU still uses. At the end of the device it's done with them.
    LowLatency::FrameLimiter limiter;
-   double rendered_interval_ms = 0.0; // The limiter's, from BeginFrame to EndFrame
+   std::atomic<double> rendered_interval_ms = 0.0; // The limiter's, which can wait on another thread than the presents
 };
 } // namespace
 

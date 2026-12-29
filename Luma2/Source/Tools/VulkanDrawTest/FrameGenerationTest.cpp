@@ -349,9 +349,13 @@ public:
    {
       PumpMessages();
       Frame& frame = frames[++frame_id % 2];
+      const int64_t start = GetMicroseconds();
       WaitAndReset(frame.done);
+      const int64_t waited = GetMicroseconds();
       uint32_t image = 0;
       const VkResult acquired = vkAcquireNextImageKHR(device, swapchain, 5'000'000'000, frame.acquired, VK_NULL_HANDLE, &image);
+      blocked.fence_us += waited - start;
+      blocked.acquire_us += GetMicroseconds() - waited;
       if (acquired == VK_ERROR_DEVICE_LOST && std::exchange(expects_loss, false))
          return;
       Check(acquired, "vkAcquireNextImageKHR");
@@ -426,7 +430,9 @@ public:
          .swapchainCount = count,
          .pSwapchains = swapchains,
          .pImageIndices = image_indices};
+      const int64_t presents = GetMicroseconds();
       const VkResult presented = vkQueuePresentKHR(present_queue, &present_info);
+      blocked.present_us += GetMicroseconds() - presents;
       results.Add(presented);
       if (presented == VK_ERROR_DEVICE_LOST && std::exchange(expects_loss, false))
          return;
@@ -451,6 +457,12 @@ public:
       uint32_t before_submit_ms = 0, before_present_ms = 0; // On the CPU
       uint32_t busy_ms = 0; // The same, exactly
    } load;
+
+   // How long Present has been in each of its calls
+   struct
+   {
+      int64_t fence_us = 0, acquire_us = 0, present_us = 0;
+   } blocked;
 
    uint32_t red = 64; // Of the flat color
    uint32_t replacements = 0; // Presents that may still ask for another swapchain
@@ -857,15 +869,19 @@ double MeasureFill(Presenter& presenter)
 
 void Measure(Presenter& presenter, const char* what)
 {
-   constexpr uint32_t FRAMES = 400, KEPT = 40;
+   constexpr uint32_t FRAMES = 400, KEPT = 70;
+   SetEnvironmentVariableA("LUMA_TEST_PROBE", "1");
    GpuCounters counters;
    for (uint32_t i = 0; i < 120; i++)
       presenter.Present();
    counters.Update();
+   presenter.blocked = {};
    const int64_t gpu_time = counters.GetTime(), start = GetMicroseconds();
    for (uint32_t i = 0; i < FRAMES; i++)
       presenter.Present();
    const int64_t took = GetMicroseconds() - start;
+   const auto get_ms = [](int64_t us) { return double(us) / 1000.0 / FRAMES; };
+   printf("  %s: the app waits %.2f ms for its frame of 2 before, %.2f in the acquire and %.2f in the present\n", what, get_ms(presenter.blocked.fence_us), get_ms(presenter.blocked.acquire_us), get_ms(presenter.blocked.present_us));
    counters.Update();
    printf("  %s: %.3f ms of the GPU per frame, %.1f frames per second, %lld MB of its memory\n", what, double(counters.GetTime() - gpu_time) / 10'000.0 / FRAMES, 1e6 * FRAMES / double(took), counters.GetMemory() >> 20);
 
@@ -880,6 +896,8 @@ void Measure(Presenter& presenter, const char* what)
    }
    presenter.red = 64;
    double latency = 0.0, in_flight = 0.0;
+   std::vector<double> sorted;
+   const double interval = double(starts.back() - starts.front()) / 1000.0 / double(starts.size() - 1);
    uint32_t found = 0;
    std::vector<char> known(starts.size());
    for (uint32_t i = 0; i < KEPT; i++)
@@ -892,10 +910,14 @@ void Measure(Presenter& presenter, const char* what)
       if (frame < 0 || frame >= long(starts.size()) || std::abs(color[1] - 0.5f) > 0.01f || std::exchange(known[size_t(frame)], char(1)) != 0)
          continue;
       latency += double(image.returned - starts[size_t(frame)]);
+      sorted.push_back(double(image.returned - starts[size_t(frame)]) / 1000.0);
       in_flight += double(std::ranges::count_if(starts, [&](int64_t other) { return other > starts[size_t(frame)] && other < image.returned; }));
       found++;
    }
    printf("  %s: a frame is shown %.2f ms after the app starts it, which has started %.2f others by then (%u frames)\n", what, latency / std::max(found, 1u) / 1000.0, in_flight / std::max(found, 1u), found);
+   std::ranges::sort(sorted);
+   if (!sorted.empty())
+      printf("  %s: latency median %.2f, 10%% %.2f, 90%% %.2f ms, a frame every %.2f ms meanwhile\n", what, sorted[sorted.size() / 2], sorted[sorted.size() / 10], sorted[sorted.size() * 9 / 10], interval);
    Report(found > KEPT / 4, what, std::to_string(found) + " frames were found");
 }
 

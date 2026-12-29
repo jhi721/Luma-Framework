@@ -73,7 +73,7 @@ void Start(int32_t developer_default)
 // ---- Frame generation, whose provider had Off as its first option before it had a toggle ----
 
 using Effects::FG::Keys::FG_ENABLED, Effects::FG::Keys::FG_PROVIDER;
-constexpr std::string_view PROVIDERS[] = {"Auto", "DLSS-G", "XeSS-FG", "FSR FG"};
+constexpr std::string_view PROVIDERS[] = {"Auto", "DLSS-G", "FSR FG", "XeSS-FG"};
 
 void StartFrameGeneration(const std::filesystem::path& path)
 {
@@ -134,7 +134,7 @@ void TestFrameGeneration(const std::filesystem::path& path)
    StartFrameGeneration(path);
    Check(Has(false, "DLSS-G"), "it's migrated once: turned off, it stays so, and the provider is kept");
    start_with("Enabled = true\nProvider = 2");
-   Check(Has(true, "XeSS-FG"), "an index next to the toggle is one of today's options");
+   Check(Has(true, "FSR FG"), "an index next to the toggle is one of today's options");
    start_with("Enabled = true\nProvider = \"Off\"");
    Check(Has(false, "Auto"), "an older version, run again, turned it off");
    std::filesystem::remove(path);

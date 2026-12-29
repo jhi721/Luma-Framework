@@ -19,6 +19,7 @@
 #include "Effects/FrameGeneration/D3D12/D3D12FrameGenerationModule.hpp"
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
 #include "Effects/FrameGeneration/Vulkan/VulkanFrameGeneration.hpp"
+#include "Effects/LowLatency/GameFrames.hpp"
 #include "Effects/LowLatency/LowLatencyKeys.hpp"
 #include "Effects/LowLatency/LowLatencyPolicy.hpp"
 #include "Effects/LowLatency/NvapiReflex.hpp"
@@ -68,12 +69,18 @@ struct DeviceState
    uint64_t presents = 0;
    Activity logged_activity = Activity::Detecting;
    double reflex_sleep_ms = 0.0;
+
+   // ---- For StartGameFrame, Vulkan's ----
+   const Hooks::Vulkan::DeviceDispatch* dispatch = nullptr; // Lives longer than this
+   std::atomic<Plan> game_plan = {};
+   std::atomic<double> game_sleep_ms = 0.0;
 };
 
 Options options;
 std::atomic<Activity> current_activity = Activity::Detecting;
 std::atomic<double> current_latency_ms = 0.0;
 std::atomic<double> current_sleep_ms = 0.0;
+std::atomic<bool> waits_at_game_start = false;
 
 // Never destroyed: at process exit the threads of its states are gone
 DeviceTable<DeviceState>& GetStates()
@@ -151,7 +158,8 @@ Activity GetActivity(const DeviceState& state, const PresentConditions& conditio
    return Activity::Detecting;
 }
 
-void PublishInfo(DeviceState& state, const PresentConditions& conditions, Mode mode)
+// `at_game_start`: the wait after this present was left to the game's call
+void PublishInfo(DeviceState& state, const PresentConditions& conditions, Mode mode, bool at_game_start)
 {
    const Activity activity = GetActivity(state, conditions, mode);
    if (std::exchange(state.logged_activity, activity) != activity)
@@ -160,33 +168,37 @@ void PublishInfo(DeviceState& state, const PresentConditions& conditions, Mode m
       Log::Info("LowLatency: {}{}{}", GetActivityName(activity), reason ? ", " : "", reason ? reason : "");
    }
    current_activity = activity;
+   waits_at_game_start = at_game_start;
+   if (state.plan.paces)
+      current_sleep_ms = state.pacer.GetSleepMs();
+   else
+      current_sleep_ms = state.plan.runs_reflex ? state.reflex_sleep_ms : 0.0;
+   if (at_game_start)
+      current_sleep_ms = state.game_sleep_ms.load();
    if (state.plan.paces)
    {
       current_latency_ms = state.pacer.GetLatencyMs();
-      current_sleep_ms = state.pacer.GetSleepMs();
       return;
    }
-   current_sleep_ms = state.plan.runs_reflex ? state.reflex_sleep_ms : 0.0;
 #if DEVELOPMENT
    // The driver's reports, also with Reflex off (Luma then sets markers without the sleep), to compare
    constexpr uint64_t REPORT_INTERVAL = 30;
-   if (state.presents % REPORT_INTERVAL != 0 || state.session.GetState() == ReflexState::Unsupported)
+   if (conditions.fg_owns_latency || state.presents % REPORT_INTERVAL != 0 || state.session.GetState() == ReflexState::Unsupported)
       return;
-   double latency_ms = 0.0;
-   uint32_t frames = 0;
+   std::vector<double> latencies_ms;
    for (const ReflexFrameReport& report : state.reflex.GetReports())
    {
-      latency_ms += report.latency_ms;
-      frames += report.latency_ms > 0.0 ? 1 : 0;
+      if (report.latency_ms > 0.0)
+         latencies_ms.push_back(report.latency_ms);
    }
-   current_latency_ms = frames ? latency_ms / frames : 0.0;
+   current_latency_ms = GetMedian(latencies_ms);
 #else
    current_latency_ms = 0.0;
 #endif
 }
 
 // Before the present: picks who lowers its latency
-void StartFrame(DeviceState& state, const PresentConditions& conditions)
+void PickPlan(DeviceState& state, const PresentConditions& conditions)
 {
    const Plan plan = GetPlan(conditions, state.session.GetState(), GetMode());
    const bool reflex_was_running = std::exchange(state.plan, plan).runs_reflex;
@@ -202,22 +214,30 @@ void StartFrame(DeviceState& state, const PresentConditions& conditions)
       }
    }
    state.presents++;
-   if (plan.runs_reflex)
-      state.session.BeginPresent();
 }
 
-// After it: sleeps
-void FinishFrame(DeviceState& state, const PresentConditions& conditions)
+// After it: sleeps, unless the game's call does (`game_present`, none in a game without it)
+void FinishFrame(DeviceState& state, const PresentConditions& conditions, const std::optional<GameFrames::Present>& game_present = std::nullopt)
 {
    const Mode mode = GetMode();
+   const bool waits = !game_present || game_present->waits;
    if (state.plan.runs_reflex)
    {
       const double presented_ms = GetTimeMs();
-      state.session.FinishPresent(IsPacerForced() ? Mode::Off : mode);
+      const Mode reflex_mode = (IsPacerForced() ? Mode::Off : mode);
+      if (waits)
+         state.session.FinishPresent(reflex_mode);
+      else
+         state.session.EndFrame(reflex_mode);
       state.reflex_sleep_ms = std::lerp(state.reflex_sleep_ms, GetTimeMs() - presented_ms, 0.05);
    }
-   state.pacer.FinishPresent();
-   PublishInfo(state, conditions, mode);
+   if (game_present)
+      state.pacer.EndPresent();
+   if (!game_present)
+      state.pacer.FinishPresent();
+   else if (waits && state.plan.paces)
+      state.pacer.WaitForStart(0);
+   PublishInfo(state, conditions, mode, !waits);
 }
 
 std::optional<std::string> GetDisabledReason()
@@ -293,6 +313,7 @@ void Register()
    Trace::RegisterValue("LowLatency.Activity", []() { return double(size_t(current_activity.load())); });
    Trace::RegisterValue("LowLatency.LatencyMs", []() { return current_latency_ms.load(); });
    Trace::RegisterValue("LowLatency.SleepMs", []() { return current_sleep_ms.load(); });
+   Trace::RegisterValue("LowLatency.WaitsAtGameStart", []() { return waits_at_game_start ? 1.0 : 0.0; });
 #endif
 }
 
@@ -309,7 +330,31 @@ Mode GetMode()
 
 RuntimeInfo GetRuntimeInfo()
 {
-   return {.activity = current_activity, .latency_ms = current_latency_ms, .sleep_ms = current_sleep_ms};
+   return {.activity = current_activity, .latency_ms = current_latency_ms, .sleep_ms = current_sleep_ms, .waits_at_game_start = waits_at_game_start};
+}
+
+void StartGameFrame()
+{
+   if (!IsNeeded())
+      return;
+   const double called_ms = GetTimeMs();
+   const std::optional<GameFrames::Start> start = GetGameFrames().BeginStart(called_ms);
+   if (!start)
+      return;
+   DeviceState& state = *GetStates().Find(start->device); // Until EndStart
+   Hooks::Scope::Guard scope;
+   GameFrame frame = {.number = start->number};
+   const Plan plan = state.game_plan;
+   const double earliest_ms = (plan.paces ? state.pacer.GetEarliestStartMs(called_ms) : 0.0);
+   // The order after a present: the limiter, frame generation's own sleep, then Luma's
+   frame.fg_id = FG::Vulkan::StartGameFrame(*state.dispatch);
+   if (plan.paces)
+      state.pacer.WaitForStart(start->frames_ahead, earliest_ms);
+   if (plan.runs_reflex)
+      frame.reflex_id = state.session.StartGameFrame();
+   frame.start_ms = GetTimeMs();
+   state.game_sleep_ms = std::lerp(state.game_sleep_ms.load(), frame.start_ms - called_ms, 0.05);
+   GetGameFrames().EndStart(frame);
 }
 
 void CreateDeviceObjects(ID3D11Device* device)
@@ -360,7 +405,9 @@ void BeginPresent(IDXGISwapChain* swapchain, const std::variant<ID3D11Device*, I
       swapchain->GetDesc(&desc);
       state->nvapi_reflex.SetTarget(GetNativeDevice(device), desc.OutputWindow);
    }
-   StartFrame(*state, GetConditions(swapchain, *state));
+   PickPlan(*state, GetConditions(swapchain, *state));
+   if (state->plan.runs_reflex)
+      state->session.BeginPresent();
    state->dlss_g_owned = FG::D3D12::GetSwapchainType(swapchain) == FG::Type::DlssG;
    if (state->plan.paces)
       state->pacer.BeginPresent(std::visit([](auto* presenter) { return PresentQueue(presenter); }, queue));
@@ -382,7 +429,7 @@ PresentConditions GetConditions(const Hooks::Vulkan::DeviceDispatch& dispatch, c
       .fg_owns_latency = !in_d3d12 && FG::Vulkan::OwnsLatency(dispatch),
       .native_fg = Compatibility::HasNativeFg(),
       .via_d3d12_proxy = in_d3d12,
-      .xell_on_nvidia = in_d3d12 && state.vendor_id == FG::VENDOR_NVIDIA && FG::GetRuntimeInfo().generating,
+      .xell_on_nvidia = in_d3d12 && !GetGameFrames().IsUsed() && state.vendor_id == FG::VENDOR_NVIDIA && FG::GetRuntimeInfo().generating,
       .force_pacer = IsPacerForced(),
    };
 }
@@ -409,6 +456,17 @@ bool HasPresentIds(const VkPresentInfoKHR& present)
          return true;
    return false;
 }
+
+#if DEVELOPMENT
+// Frame generation's own Reflex, which the state's session doesn't see
+void PublishProviderInfo(const Hooks::Vulkan::DeviceDispatch& dispatch, bool waited)
+{
+   const FG::Vulkan::LatencyInfo info = FG::Vulkan::GetLatencyInfo(dispatch);
+   if (waited)
+      current_sleep_ms = info.wait_ms;
+   current_latency_ms = info.latency_ms;
+}
+#endif
 } // namespace
 
 VkSemaphore BeginPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue queue, const Display::Swapchain::Vulkan::SwapchainInfo& swapchain, uint32_t image_index,
@@ -433,6 +491,8 @@ VkSemaphore BeginPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue 
    }
    if (changes)
    {
+      GetGameFrames().Forget(dispatch.device);
+      state->dispatch = &dispatch;
       state->vendor_id = GetVendorId(dispatch);
       // Both are the swapchain's
       state->pacer.Stop();
@@ -440,11 +500,22 @@ VkSemaphore BeginPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue 
       if (state->presents != 0)
          state->session.Retarget();
    }
-   StartFrame(*state, GetConditions(dispatch, *state));
+   PickPlan(*state, GetConditions(dispatch, *state));
+   if (state->plan.paces && !state->pacer.IsRunning() && !state->pacer.IsUnsupported())
+      GetGameFrames().Forget(dispatch.device); // It starts below
+   std::optional<GameFrames::Present> game_present;
+   if (GetGameFrames().BeginPresent(dispatch.device, GetTimeMs()))
+   {
+      game_present = GetGameFrames().FindPresent(dispatch.device);
+      state->game_plan = state->plan;
+   }
+   const std::optional<GameFrame> frame = game_present ? game_present->frame : std::nullopt;
+   if (state->plan.runs_reflex)
+      state->session.BeginPresent(frame && !frame->started_by_present ? std::optional(frame->reflex_id) : std::nullopt);
    if (!state->plan.paces)
       return VK_NULL_HANDLE;
    VulkanPresent present = {.dispatch = dispatch, .queue = queue, .swapchain = swapchain.swapchain, .image_index = image_index, .wait_semaphores = wait_semaphores};
-   state->pacer.BeginPresent(&present);
+   state->pacer.BeginPresent(&present, game_present ? std::optional(frame ? frame->start_ms : 0.0) : std::nullopt);
    return present.signaled;
 }
 
@@ -457,7 +528,15 @@ void FinishPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, const VkPresen
    if (!state->is_presenting || !std::ranges::contains(std::span(present.pSwapchains, present.swapchainCount), state->swapchain, &GetSwapchainKey))
       return;
    lock.unlock(); // It sleeps
-   FinishFrame(*state, GetConditions(dispatch, *state));
+   const PresentConditions conditions = GetConditions(dispatch, *state);
+   const std::optional<GameFrames::Present> game_present = GetGameFrames().FindPresent(dispatch.device);
+   FinishFrame(*state, conditions, game_present);
+   if (game_present)
+      GetGameFrames().EndPresent(dispatch.device, GetTimeMs());
+#if DEVELOPMENT
+   if (conditions.fg_owns_latency)
+      PublishProviderInfo(dispatch, !game_present || game_present->waits);
+#endif
    lock.lock();
    state->is_presenting = false;
 }
@@ -499,6 +578,7 @@ void OnSwapchainDestroyed(VkDevice device, VkSwapchainKHR swapchain)
    state->swapchain = 0;
    state->is_presenting = true;
    lock.unlock();
+   GetGameFrames().Forget(device);
    state->pacer.Stop();
    state->vulkan_reflex.SetTarget(nullptr, VK_NULL_HANDLE, nullptr);
    lock.lock();
@@ -507,6 +587,7 @@ void OnSwapchainDestroyed(VkDevice device, VkSwapchainKHR swapchain)
 
 void ReleaseDeviceObjects(VkDevice device)
 {
+   GetGameFrames().Forget(device);
    GetStates().Erase(device);
 }
 

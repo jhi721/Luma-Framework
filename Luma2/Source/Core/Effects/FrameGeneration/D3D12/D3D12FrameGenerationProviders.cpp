@@ -133,12 +133,18 @@ bool BeginFrame(XeSSProvider& provider, const FrameRequest& frame)
    return tagged;
 }
 
-PresentResult EndFrame(XeSSProvider& provider, uint64_t frame_id)
+PresentResult FinishFrame(XeSSProvider& provider, uint64_t frame_id)
 {
    XeLL::MarkPresentEnd(provider.xell, frame_id);
    PresentResult result;
    result.frames = XeSSFG::GetPresentedFrames(provider.state);
    result.generating = result.frames > 1;
+   return result;
+}
+
+PresentResult EndFrame(XeSSProvider& provider, uint64_t frame_id)
+{
+   const PresentResult result = FinishFrame(provider, frame_id);
    XeLL::Sleep(provider.xell, frame_id + 1);
    return result;
 }

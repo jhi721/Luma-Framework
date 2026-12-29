@@ -61,6 +61,15 @@ int SelectPerfQualityMode([[maybe_unused]] NVSDK_NGX_Parameter* capabilities, [[
 #endif
 }
 
+Math::uint2 GetCreateSize([[maybe_unused]] const SettingsData& settings)
+{
+#if defined(LUMA_USE_NGX) && LUMA_USE_NGX
+   if (settings.dynamic_resolution && (settings.render_preset == NVSDK_NGX_DLSS_Hint_Render_Preset_L || settings.render_preset == NVSDK_NGX_DLSS_Hint_Render_Preset_M))
+      return {settings.max_render_width, settings.max_render_height};
+#endif
+   return {settings.render_width, settings.render_height};
+}
+
 int BuildCreateFlags([[maybe_unused]] const SettingsData& settings)
 {
 #if defined(LUMA_USE_NGX) && LUMA_USE_NGX

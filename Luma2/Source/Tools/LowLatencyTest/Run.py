@@ -15,9 +15,9 @@ def in_core(*sources):
     return (os.path.join(CORE, *source.split("/")) + ".cpp" for source in sources)
 
 
-PROGRAMS = [Program("LowLatencyTest.exe", (os.path.join(SOURCE, "LowLatencyTest.cpp"), *in_core("Effects/LowLatency/FramePacer", "Effects/LowLatency/ReflexSession")), OPTIONS),
+PROGRAMS = [Program("LowLatencyTest.exe", (os.path.join(SOURCE, "LowLatencyTest.cpp"), *in_core("Effects/LowLatency/FramePacer", "Effects/LowLatency/GameFrames", "Effects/LowLatency/ReflexSession")), OPTIONS),
             Program("VulkanLowLatencyTest.exe", (os.path.join(SOURCE, "VulkanLowLatencyTest.cpp"), *in_core(
-                "Effects/LowLatency/LowLatency", "Effects/LowLatency/FramePacer", "Effects/LowLatency/ReflexSession", "Effects/LowLatency/PresentPacer", "Effects/LowLatency/PclStats",
+                "Effects/LowLatency/LowLatency", "Effects/LowLatency/FramePacer", "Effects/LowLatency/GameFrames", "Effects/LowLatency/ReflexSession", "Effects/LowLatency/PresentPacer", "Effects/LowLatency/PclStats",
                 "Effects/LowLatency/Vulkan/VulkanReflex", "Effects/LowLatency/Vulkan/VulkanFrameEnds", "Hooks/Vulkan/VulkanQueues", "Display/Vulkan/VulkanPresentSemaphores")),
                     OPTIONS + VULKAN, ("user32.lib",))]
 # They measure time: one after another

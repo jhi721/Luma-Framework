@@ -66,7 +66,11 @@ float4 Unorm8PS(Interpolated input) : SV_Target0 { return GetUnclamped(input); }
 
 float4 BlendInputPS(Interpolated input) : SV_Target0 { return GetUnclamped(input); }
 
-float4 FloorPS(Interpolated input) : SV_Target0 { return GetUnclamped(input); }
+// In its first columns what the format can't hold: infinity, NaN, -infinity and more than its largest value
+float4 FloorPS(Interpolated input) : SV_Target0
+{
+   return input.position.x < 4.0 ? float4(asfloat(0x7F800000), asfloat(0x7FC00000), asfloat(0xFF800000), 70000.0) : GetUnclamped(input);
+}
 
 float4 AsyncPS(Interpolated input) : SV_Target0 { return GetUnclamped(input); }
 

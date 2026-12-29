@@ -19,7 +19,8 @@ struct Constants
    uint32_t noise_index, linear_depth, reversed;
    float slices, gtvbao_thickness;
    float near_radius_depth, near_radius;
-   std::array<float, 2> padding = {};
+   float history_deviations = 1.f; // Only the history's pass reads it
+   float padding = 0.f;
 };
 
 static_assert(sizeof(Constants) == 96);
@@ -32,9 +33,11 @@ struct TemporalPassConstants
    std::array<float, 2> previous_mul;
    float history_weight; // 0 restarts the history, whatever its texture holds
    uint32_t has_motion;
+   std::array<float, 2> previous_scale; // The last frame's size / this one's
+   std::array<float, 2> padding;
 };
 
-static_assert(sizeof(TemporalPassConstants) == 160);
+static_assert(sizeof(TemporalPassConstants) == 176);
 
 // Only the slices differ: the steps change how strong the occlusion is, and a game's radius and power are fitted to its own one
 constexpr float GetSlices(Mode mode, Quality quality, bool has_history)
@@ -55,7 +58,7 @@ inline bool Valid(const Params& p)
 
 inline bool Valid(const Temporal& t)
 {
-   return t.history_weight >= 0 && t.history_weight < 1 && (t.reset || (t.previous_ndc_to_view_mul[0] != 0 && t.previous_ndc_to_view_mul[1] != 0));
+   return t.history_weight >= 0 && t.history_weight < 1 && t.history_deviations > 0 && (t.reset || (t.previous_ndc_to_view_mul[0] != 0 && t.previous_ndc_to_view_mul[1] != 0));
 }
 
 inline Constants Parameters(const Params& p, bool has_history = false)
@@ -89,10 +92,18 @@ inline std::array<uint16_t, 4096> HilbertLut()
    return result;
 }
 
+inline bool HasOtherSize(const Params& p, const Temporal& t)
+{
+   return t.previous_size[0] != 0 && t.previous_size[1] != 0 && (t.previous_size[0] != p.width || t.previous_size[1] != p.height);
+}
+
 // `restarts`: also if the history's textures are new
 inline TemporalPassConstants TemporalParameters(const Params& p, const Temporal& t, bool has_motion, bool restarts)
 {
-   return {Parameters(p, true), t.view_to_previous, t.previous_ndc_to_view_mul, restarts ? 0 : t.history_weight, has_motion};
+   Constants module = Parameters(p, true);
+   module.history_deviations = t.history_deviations;
+   const std::array<float, 2> previous_scale = HasOtherSize(p, t) ? std::array{float(t.previous_size[0]) / float(p.width), float(t.previous_size[1]) / float(p.height)} : std::array{1.f, 1.f};
+   return {module, t.view_to_previous, t.previous_ndc_to_view_mul, restarts ? 0 : t.history_weight, has_motion, previous_scale, {}};
 }
 
 enum Pass : unsigned

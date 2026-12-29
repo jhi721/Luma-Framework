@@ -24,21 +24,21 @@ DEVICE_SOURCES = in_core("Display/Vulkan/VulkanSwapchain", "Display/Vulkan/Vulka
                          "Handlers/Vulkan/VulkanLateSwapchains", "Hooks/Vulkan/VulkanQueues", "Trace/Vulkan/VulkanMemoryStats")
 # Of the database and the allocators, what needs the game's shaders and commands isn't linked: the test never gets there
 FRAMES_SOURCES = in_core("DeviceData/DeviceData", "Effects/FrameGeneration/D3D11/D3D11FrameGeneration", "Effects/FrameGeneration/D3D12/D3D12FrameGeneration", "Effects/FrameGeneration/FrameGeneration",
-                         "Effects/FrameGeneration/Vulkan/VulkanFrameGeneration", "Hooks/D3D12/D3D12Lifetime", "Hooks/ObjectLifetime", "Hooks/Vulkan/VulkanQueues", "Resources/D3D11/D3D11ResourceAllocator",
+                         "Effects/FrameGeneration/Vulkan/VulkanFrameGeneration", "Effects/LowLatency/GameFrames", "Hooks/D3D12/D3D12Lifetime", "Hooks/ObjectLifetime", "Hooks/Vulkan/VulkanQueues", "Resources/D3D11/D3D11ResourceAllocator",
                          "Resources/D3D11/D3D11ResourceDatabase", "Resources/D3D12/D3D12ResourceAllocator", "Resources/D3D12/D3D12ResourceDatabase", "Resources/ResourceAllocator", "Resources/ResourceDatabase",
                          "Resources/Vulkan/VulkanResourceDatabase", "Utils/DXGI/DXGIFormat", "Utils/Vulkan/VulkanFormat")
 FRAMES_OPTIONS = ("/bigobj", "/external:I", os.path.join(LUMA2, "External", "DirectXTex"), "/external:I", os.path.join(LUMA2, "External", "glaze", "include"),
                   "/external:I", os.path.join(LUMA2, "External", "imgui"), "/external:I", os.path.join(EXTERNAL, "WDK", "includes"), "/external:I", os.path.join(EXTERNAL, "safetyhook", "include"),
                   "/external:I", os.path.join(EXTERNAL, "zydis", "include"), "/external:I", os.path.join(EXTERNAL, "zydis", "dependencies", "zycore", "include"),
                   "/external:I", os.path.join(EXTERNAL, "XeSS", "inc"), "/external:anglebrackets", "/DDEVELOPMENT=0", "/DTEST=0")
-SWAPCHAIN_SOURCES = (*in_source("SwapchainTest.cpp"), *in_core("Effects/FrameGeneration/Vulkan/VulkanFrameGeneration", "Effects/FrameGeneration/FrameGeneration", "Effects/SMAA/Smaa", "Hooks/Vulkan/VulkanQueues"))
+SWAPCHAIN_SOURCES = (*in_source("SwapchainTest.cpp"), *in_core("Effects/LowLatency/GameFrames", "Effects/FrameGeneration/Vulkan/VulkanFrameGeneration", "Effects/FrameGeneration/FrameGeneration", "Effects/SMAA/Smaa", "Hooks/Vulkan/VulkanQueues"))
 PROGRAMS = [Program("SwapchainTest.exe", SWAPCHAIN_SOURCES, (*OPTIONS, "/DLUMA_USE_XESS_FG=1", "/DLUMA_USE_FSR_FG=1")),
             Program("SwapchainBridgeTest.exe", SWAPCHAIN_SOURCES, (*OPTIONS, "/DLUMA_USE_FG_BRIDGE=1")),
             Program("vulkan-1.dll", tuple(in_source("FakeVulkan.cpp")), (*OPTIONS, "/LD")),
             Program("amd_fidelityfx_framegeneration_vk.dll", tuple(in_source("FakeFfx.cpp", "FakeFfx.rc")), (*OPTIONS, "/LD"), ("vulkan-1.lib",)),
             Program("ProvidersTest.exe", (*in_source("ProvidersTest.cpp"), *in_core("Effects/FrameGeneration/Vulkan/VulkanDlssG", "Effects/FrameGeneration/Vulkan/VulkanFfxFg", "Effects/FrameGeneration/DlssG",
                                           "Effects/FrameGeneration/Ffx", "Hooks/Vulkan/VulkanQueues")),
-                    (*OPTIONS, "/DLUMA_USE_STREAMLINE=1", "/DLUMA_USE_FSR_FG=1")),
+                    (*OPTIONS, "/DLUMA_USE_STREAMLINE=1", "/DLUMA_USE_FSR_FG=1", "/DDEVELOPMENT=1"), ("user32.lib",)),
             Program("FramesTest.exe", (*in_source("FramesTest.cpp"), *FRAMES_SOURCES), (*OPTIONS, *FRAMES_OPTIONS),
                     ("d3d11.lib", "d3d12.lib", "dxgi.lib", "dxguid.lib", "user32.lib", "/FORCE:UNRESOLVED", "/IGNORE:4006,4088")),
             Program("DevicesTest.exe", (*in_source("DevicesTest.cpp"), *DEVICE_SOURCES), (*OPTIONS, "/DDEVELOPMENT=1"), ("user32.lib",)),

@@ -402,7 +402,7 @@ def make_inputs(check, folder, frames, method, quality=-1, full=False):
     assert ran.returncode == 0, ran.stdout
     with open(target, "rb") as file:
         data = file.read()
-    lut, stride = np.frombuffer(data[-8192:], np.uint16).reshape(64, 64), 112 + 160
+    lut, stride = np.frombuffer(data[-8192:], np.uint16).reshape(64, 64), 112 + 176
     inputs = []
     for i, line in enumerate(ran.stdout.splitlines()):
         width, height, passes, noise, reset = map(int, line.split())

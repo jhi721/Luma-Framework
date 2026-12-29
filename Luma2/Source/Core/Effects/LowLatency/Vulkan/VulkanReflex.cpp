@@ -97,7 +97,7 @@ void VulkanReflex::Sleep()
 
 void VulkanReflex::Mark(ReflexMarker marker, uint64_t frame_id)
 {
-   if (marker == ReflexMarker::SimulationStart)
+   if (marker == ReflexMarker::PresentStart)
    {
       marked_frame_id = frame_id;
       last_frame_id = frame_id;

@@ -178,7 +178,7 @@ class Run:
         camera, previous = frame.camera, frame.previous
         floats = [1 / size[0], 1 / size[1], *camera.mul, *camera.add, 0.1, 1000, 0.5, 1.457, 0.615, POWER, setting.beta, 2, 0]
         tail = [setting.slices, setting.thickness, 0, 0, 0, 0, *camera.to_previous(previous if setting.camera else camera).ravel(), *previous.mul, setting.weight]
-        return self.job.buffer(np.array(floats, F32).tobytes() + np.array([noise, 1, 0], np.uint32).tobytes() + np.array(tail, F32).tobytes() + np.array([setting.motion], np.uint32).tobytes())
+        return self.job.buffer(np.array(floats, F32).tobytes() + np.array([noise, 1, 0], np.uint32).tobytes() + np.array(tail, F32).tobytes() + np.array([setting.motion], np.uint32).tobytes() + np.array([1, 1, 0, 0], F32).tobytes())
 
     def occlusion(self, setting, frames, marked=None, noise=0):
         """The visibility of each frame, at the full size. marked: the frame with a mark after each pass, one before. noise: its index without a history."""

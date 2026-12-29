@@ -17,6 +17,7 @@
 #include "Effects/FrameGeneration/FrameGenerationMigration.hpp"
 #include "Effects/FrameGeneration/Vulkan/VulkanFrameGeneration.hpp"
 #include "Effects/FrameGeneration/Vulkan/VulkanFrameGenerationProviders.hpp"
+#include "Effects/LowLatency/GameFrames.hpp"
 #include "Effects/LowLatency/LowLatencyModule.hpp"
 #include "Effects/SMAA/SmaaModule.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
@@ -197,6 +198,16 @@ struct FakeProvider final : FG::Vulkan::Provider
       if (!knows_read)
          return {.knows_read = false};
       return {.frames = 2, .inputs_ready = READ, .inputs_value = frame_ids.size()};
+   }
+
+   std::vector<uint64_t> started_ids;
+   std::function<void()> on_start; // Once
+
+   void StartFrame(uint64_t frame_id) override
+   {
+      started_ids.push_back(frame_id);
+      if (const std::function<void()> run = std::exchange(on_start, nullptr))
+         run();
    }
 
    bool TurnOff() override
@@ -533,6 +544,108 @@ void TestWindows()
    Check(FG::Vulkan::OwnsLatency(*world.dispatch), "windows: the provider's Reflex is the device's");
    game.Destroy();
    Check(FG::Vulkan::EndsFrame(*world.dispatch, {&OTHER, 1}) && !FG::Vulkan::OwnsLatency(*world.dispatch), "windows: without the provider's swapchain every present ends one");
+}
+
+// The provider's waits, for a game that starts its frames itself (LowLatency::StartGameFrame) and one that doesn't
+void TestGameStart()
+{
+   using Ids = std::vector<uint64_t>;
+   Game game;
+   game.provider->type = FG::Type::DlssG;
+   Pick(FG::Provider::DlssG);
+   game.Create();
+   LowLatency::GameFrames& frames = LowLatency::GetGameFrames();
+   const void* const device = world.dispatch->device;
+   // As LowLatency.cpp does
+   const auto present = [&] {
+      std::thread([&] {
+         const bool is_game_frame = frames.BeginPresent(device, 1.0);
+         game.Update(MAIN);
+         game.Present(MAIN);
+         if (is_game_frame)
+            frames.EndPresent(device, 1.0);
+      }).join();
+   };
+   const auto call = [&] {
+      if (const std::optional<LowLatency::GameFrames::Start> start = frames.BeginStart(1.0))
+         frames.EndStart({.number = start->number, .fg_id = FG::Vulkan::StartGameFrame(*world.dispatch), .start_ms = 1.0});
+   };
+   FakeProvider& provider = *game.provider;
+   present();
+   present();
+   Check(provider.frame_ids == Ids{1, 2} && provider.started_ids == Ids{2, 3}, "game start: without calls the provider waits after each present, for the next frame");
+   call();
+   present();
+   call();
+   present();
+   Check(provider.frame_ids == Ids{1, 2, 3, 4} && provider.started_ids == Ids{2, 3, 4}, "game start: the first present after the first call still does");
+   call();
+   present();
+   Check(provider.started_ids == Ids{2, 3, 4, 5} && provider.frame_ids.back() == 5, "game start: then the call does, and the present has its frame's ID");
+   call();
+   call();
+   present();
+   const uint64_t first = provider.frame_ids.back();
+   present();
+   Check(first == 6 && provider.frame_ids.back() == 7 && provider.started_ids == Ids{2, 3, 4, 5, 6, 7}, "game start: and with the next frame started before it");
+   present();
+   present();
+   Check(provider.frame_ids.back() == 9 && provider.started_ids.back() == 10 && std::ranges::is_sorted(provider.started_ids), "game start: presents without a call wait again, with the IDs they started");
+   call();
+   present();
+   call();
+
+   // A loading screen's present in the middle of the game's wait isn't one of its frames. XeLL and Reflex need the later ones to have their starts' IDs.
+   for (const size_t begun : {1, 2}) // Frames, at each present
+   {
+      present();
+      call();
+      present();
+      provider.on_start = present;
+      for (size_t i = 0; i < begun; i++)
+         call();
+      const auto run = [&](int count) {
+         for (int i = 0; i < count; i++)
+         {
+            present();
+            call();
+         }
+      };
+      run(3); // The first ones move on
+      constexpr int COUNT = 6;
+      const size_t started = provider.started_ids.size() - begun, presented = provider.frame_ids.size();
+      run(COUNT);
+      const std::span starts = std::span(provider.started_ids).subspan(started, COUNT), presents = std::span(provider.frame_ids).subspan(presented);
+      Check(std::ranges::equal(starts, presents) && starts.back() - starts.front() == COUNT - 1, begun == 1 ? "game start: after a present in the game's wait the IDs are the starts' again, one after the other" : "game start: and in a game that is always a frame ahead");
+      for (size_t i = 0; i < begun; i++)
+         present();
+   }
+   Check(std::ranges::adjacent_find(provider.frame_ids, std::greater_equal{}) == provider.frame_ids.end(), "game start: no present has an ID twice");
+   present();
+   call();
+   present();
+   call();
+
+   // On the presenting thread, in the middle of the game's wait
+   std::atomic<bool> gone = false;
+   bool lived = false;
+   std::jthread other;
+   present();
+   provider.on_start = [&] {
+      other = std::jthread([&] {
+         game.Destroy();
+         gone = true;
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      lived = !gone;
+   };
+   call();
+   other.join();
+   const size_t started = provider.started_ids.size();
+   call();
+   Check(lived && gone && provider.started_ids.size() == started, "game start: the provider's swapchain goes after its wait, and then nothing waits");
+   frames.Forget(device);
+   Pick(FG::Provider::Auto);
 }
 
 // The images are written again by the game's next frame
@@ -1080,6 +1193,7 @@ int main()
    TestCreation();
    TestWindows();
    TestInputs();
+   TestGameStart(); // Last of those that count the presents' waits: the frames are used from here on
    TestHeldInputs();
    TestTurns();
    TestReuse();

@@ -30,19 +30,28 @@ void ReflexSession::SetOther(const char* reason)
 bool ReflexSession::HasOtherFrames()
 {
    return std::ranges::any_of(backend.GetReports(), [this](const ReflexFrameReport& report) {
-      return report.frame_id > frame_id || (report.frame_id > known_frame_id && report.frame_id < FIRST_FRAME_ID);
+      return report.frame_id > started_frame_id || (report.frame_id > known_frame_id && report.frame_id < FIRST_FRAME_ID);
    });
 }
 
-void ReflexSession::BeginPresent()
+void ReflexSession::BeginPresent(std::optional<uint64_t> game_frame)
 {
+   if (game_frame)
+   {
+      has_markers = *game_frame != 0;
+      frame_id = (has_markers ? *game_frame : frame_id);
+   }
+   marks_submit = game_frame.has_value();
    if (!has_markers)
       return;
    // The ping arrived during this frame's simulation (the game's message loop)
    if (backend.TakePing())
       backend.Mark(ReflexMarker::LatencyPing, frame_id);
-   for (const ReflexMarker marker : {ReflexMarker::SimulationEnd, ReflexMarker::RenderSubmitEnd, ReflexMarker::PresentStart})
-      backend.Mark(marker, frame_id);
+   backend.Mark(ReflexMarker::SimulationEnd, frame_id);
+   if (marks_submit)
+      backend.Mark(ReflexMarker::RenderSubmitStart, frame_id);
+   backend.Mark(ReflexMarker::RenderSubmitEnd, frame_id);
+   backend.Mark(ReflexMarker::PresentStart, frame_id);
 }
 
 void ReflexSession::Detect()
@@ -104,7 +113,8 @@ bool ReflexSession::ApplyMode(Mode mode)
    return true;
 }
 
-void ReflexSession::FinishPresent(Mode mode)
+// Whether the next frame sleeps or has markers
+bool ReflexSession::CheckFrame(Mode mode)
 {
    // Every return but the last leaves the next frame unmarked. The stats run while Luma marks the frames, so they stop a present after the
    // state became final, off or detecting.
@@ -112,35 +122,68 @@ void ReflexSession::FinishPresent(Mode mode)
    if (!had_markers)
       StopStats();
    if (IsFinal(state))
-      return;
+      return false;
    if (watches_sleeps && backend.GetOtherSleeps() != other_sleeps_seen)
-      return SetOther("another sleep call");
+   {
+      SetOther("another sleep call");
+      return false;
+   }
    if (presents < DETECTION_PRESENTS)
-      return Detect();
+   {
+      Detect();
+      return false;
+   }
    // Another Reflex (the game's or a tool's) started later: leave it to that, and its sleep mode
    const bool turning_on = applied_mode == Mode::Off && mode != Mode::Off;
    if (((had_markers && frame_id % CHECK_INTERVAL == 0) || turning_on) && HasOtherFrames())
-      return SetOther("another owner's markers");
+   {
+      SetOther("another owner's markers");
+      return false;
+   }
    if (!ApplyMode(mode))
-      return;
+      return false;
    if (had_markers)
       backend.Mark(ReflexMarker::PresentEnd, frame_id);
    state = mode == Mode::Off ? ReflexState::Inactive : ReflexState::Running;
    if (mode == Mode::Off && !marks_when_off)
-      return;
-   if (mode != Mode::Off)
-      backend.Sleep();
+      return false;
    // Before the frame's first markers, so a trace has all of them
    if (!std::exchange(has_stats, true))
       backend.StartStats();
-   frame_id++;
+   return true;
+}
+
+bool ReflexSession::EndFrame(Mode mode)
+{
+   const bool starts_next = CheckFrame(mode);
+   next_mode = starts_next ? std::optional(mode) : std::nullopt;
+   return starts_next;
+}
+
+uint64_t ReflexSession::StartGameFrame()
+{
+   const std::optional<Mode> mode = next_mode;
+   if (!mode)
+      return 0;
+   if (*mode != Mode::Off)
+      backend.Sleep();
+   const uint64_t started = ++started_frame_id;
+   backend.Mark(ReflexMarker::SimulationStart, started);
+   return started;
+}
+
+void ReflexSession::FinishPresent(Mode mode)
+{
+   if (!EndFrame(mode))
+      return;
+   frame_id = StartGameFrame();
    has_markers = true;
-   backend.Mark(ReflexMarker::SimulationStart, frame_id);
    backend.Mark(ReflexMarker::RenderSubmitStart, frame_id);
 }
 
 void ReflexSession::Pause()
 {
+   next_mode = std::nullopt;
    has_markers = false;
    StopStats();
 }

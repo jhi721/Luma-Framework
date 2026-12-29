@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -96,10 +97,14 @@ public:
    ReflexSession(const ReflexSession&) = delete;
    ReflexSession& operator=(const ReflexSession&) = delete;
 
-   // Right before the game's present
-   void BeginPresent();
+   // Right before the game's present. `game_frame` is the one StartGameFrame returned for the frame it shows, none for one that FinishPresent started.
+   void BeginPresent(std::optional<uint64_t> game_frame = std::nullopt);
    // After it returned: the frame ends, and the next one starts after the sleep
    void FinishPresent(Mode mode);
+   // The first half of it, when the game's call starts the next frame. Returns whether that one sleeps or has markers.
+   bool EndFrame(Mode mode);
+   // The other half, on the game's thread meanwhile: the sleep and the simulation start. Returns the frame's ID, 0 without markers.
+   uint64_t StartGameFrame();
    // Luma's frame generation or its D3D12 proxy handled the presents until now: it slept and marked the frames itself, which isn't
    // another owner, and set the driver's mode over Luma's
    void Restart();
@@ -123,6 +128,7 @@ private:
    // False when the sleep mode belongs to someone else, or doesn't work
    bool ApplyMode(Mode mode);
    bool CheckOwner();
+   bool CheckFrame(Mode mode);
    void SetOther(const char* reason);
    void StopStats();
 
@@ -130,13 +136,16 @@ private:
    const bool marks_when_off;
    ReflexState state = ReflexState::Inactive;
    Mode applied_mode = Mode::Off;
-   uint64_t frame_id = FIRST_FRAME_ID;
+   uint64_t frame_id = FIRST_FRAME_ID; // The presented one
+   std::atomic<uint64_t> started_frame_id = FIRST_FRAME_ID; // The last one, whoever started it
+   std::atomic<std::optional<Mode>> next_mode = {}; // For StartGameFrame. Empty: it does nothing.
    uint64_t known_frame_id = 0; // The last one frame generation marked, see Restart
    uint32_t presents = 0; // Watched for another owner, up to DETECTION_PRESENTS
    uint32_t mode_presents = 0; // Since Luma last set the mode, or since the driver last agreed with it
    uint32_t other_sleeps_seen = 0; // When this device started watching
    bool watches_sleeps = false;
    bool has_markers = false; // The frame `frame_id` has Luma's
+   bool marks_submit = false; // At its present: the game's thread only marks its simulation's start
    bool has_stats = false;
    bool overridden = false;
    const char* other_reason = nullptr;

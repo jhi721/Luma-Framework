@@ -1,11 +1,13 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -28,6 +30,7 @@ struct Kept
    VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
    std::vector<uint32_t> pixels;
    int64_t returned = 0;
+   int64_t done = 0; // The GPU, when probing
 };
 
 struct Swapchain
@@ -53,6 +56,7 @@ inline std::mutex mutex; // Of these
 inline std::map<IDXGISwapChain1*, Swapchain> swapchains;
 inline uint32_t wanted = 0, wanted_width = 0;
 inline std::vector<Kept> kept;
+inline std::atomic<uint32_t> probes = 0; // Not done yet
 
 inline std::atomic<Outcome> outcome = Outcome::Real;
 inline std::atomic<uint32_t> presents = 0;
@@ -76,8 +80,9 @@ void Replace(IUnknown* object, size_t slot, Function replacement, Function& orig
 }
 
 // The back buffer that is presented next, read before that
-inline bool Read(IDXGISwapChain1* swapchain, const Swapchain& state, Kept& result)
+inline bool Read(IDXGISwapChain1* swapchain, const Swapchain& state, Kept& result, size_t slot)
 {
+   const bool probing = IsProbing();
    ComPtr<IDXGISwapChain3> swapchain3;
    ComPtr<ID3D12Resource> buffer, readback;
    ComPtr<ID3D12Device> device_12;
@@ -98,6 +103,12 @@ inline bool Read(IDXGISwapChain1* swapchain, const Swapchain& state, Kept& resul
    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
    UINT64 size = 0;
    device_12->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &size);
+   if (probing)
+   {
+      footprint.Footprint.Width = footprint.Footprint.Height = 1;
+      footprint.Footprint.RowPitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+      size = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+   }
    constexpr D3D12_HEAP_PROPERTIES HEAP = {.Type = D3D12_HEAP_TYPE_READBACK};
    const D3D12_RESOURCE_DESC readback_desc = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = size, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
    const D3D12_COMMAND_LIST_TYPE type = state.queue->GetDesc().Type;
@@ -112,7 +123,8 @@ inline bool Read(IDXGISwapChain1* swapchain, const Swapchain& state, Kept& resul
    list->ResourceBarrier(1, &barrier);
    const D3D12_TEXTURE_COPY_LOCATION target = {.pResource = readback.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = footprint};
    const D3D12_TEXTURE_COPY_LOCATION source = {.pResource = buffer.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0};
-   list->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);
+   constexpr D3D12_BOX TEXEL = {PROBE_TEXEL, PROBE_TEXEL, 0, PROBE_TEXEL + 1, PROBE_TEXEL + 1, 1};
+   list->CopyTextureRegion(&target, 0, 0, 0, &source, probing ? &TEXEL : nullptr);
    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
    list->ResourceBarrier(1, &barrier);
    if (FAILED(list->Close()))
@@ -120,6 +132,39 @@ inline bool Read(IDXGISwapChain1* swapchain, const Swapchain& state, Kept& resul
    ID3D12CommandList* const lists[] = {list.Get()};
    state.queue->ExecuteCommandLists(1, lists);
    state.queue->Signal(fence.Get(), 1);
+   if (probing)
+   {
+      result.pixels.resize(size_t(result.extent.width) * (PROBE_TEXEL + 1));
+      probes++;
+      std::thread([=] { // With references to what the GPU uses
+         const HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+         fence->SetEventOnCompletion(1, event);
+         const bool done = WaitForSingleObject(event, 5000) == WAIT_OBJECT_0;
+         const int64_t time = GetMicroseconds();
+         CloseHandle(event);
+         void* data = nullptr;
+         while (done) // Until its present has returned
+         {
+            {
+               const std::scoped_lock lock(mutex);
+               if (slot < kept.size())
+               {
+                  if (SUCCEEDED(readback->Map(0, nullptr, &data)))
+                     kept[slot].pixels[size_t(kept[slot].extent.width) * PROBE_TEXEL + PROBE_TEXEL] = *static_cast<const uint32_t*>(data);
+                  kept[slot].done = time;
+                  break;
+               }
+            }
+            if (GetMicroseconds() - time > 1'000'000)
+               break;
+            Sleep(1);
+         }
+         (void)allocator, (void)list;
+         probes--;
+      })
+         .detach();
+      return true;
+   }
    const HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
    fence->SetEventOnCompletion(1, event);
    const bool done = WaitForSingleObject(event, 5000) == WAIT_OBJECT_0;
@@ -149,6 +194,7 @@ HRESULT OnPresent(IDXGISwapChain1* swapchain, UINT flags, const Call& call)
       return call();
    Swapchain state;
    bool is_wanted = false;
+   size_t slot = 0;
    {
       const std::scoped_lock lock(mutex);
       const auto found = swapchains.find(swapchain);
@@ -157,14 +203,15 @@ HRESULT OnPresent(IDXGISwapChain1* swapchain, UINT flags, const Call& call)
       state = found->second;
       DXGI_SWAP_CHAIN_DESC1 desc = {};
       swapchain->GetDesc1(&desc);
-      is_wanted = kept.size() < wanted && desc.Width == wanted_width;
+      slot = kept.size();
+      is_wanted = slot < wanted && desc.Width == wanted_width;
    }
    const Outcome wanted_outcome = outcome;
    if (wanted_outcome == Outcome::Lost && state.can_be_lost) // The driver may present the one after it through DXGI too
       return DXGI_ERROR_DEVICE_REMOVED;
    is_inside = true;
    Kept image;
-   const bool has_image = is_wanted && Read(swapchain, state, image);
+   const bool has_image = is_wanted && Read(swapchain, state, image, slot);
    HRESULT result = call();
    is_inside = false;
    ++presents;
@@ -238,6 +285,8 @@ inline void LoseDevice()
 // As the layer's
 inline void Capture(uint32_t count, uint32_t width)
 {
+   while (probes != 0)
+      Sleep(1);
    const std::scoped_lock lock(mutex);
    kept.clear();
    wanted = count;
@@ -246,11 +295,13 @@ inline void Capture(uint32_t count, uint32_t width)
 
 inline bool GetPresented(uint32_t index, PresentedImage* image)
 {
+   while (probes != 0)
+      Sleep(1);
    const std::scoped_lock lock(mutex);
    if (index >= kept.size())
       return false;
    const Kept& found = kept[index];
-   *image = {.extent = found.extent, .format = found.format, .color_space = found.color_space, .pixels = found.pixels.data(), .returned = found.returned};
+   *image = {.extent = found.extent, .format = found.format, .color_space = found.color_space, .pixels = found.pixels.data(), .returned = std::max(found.returned, found.done)};
    return true;
 }
 } // namespace DxgiCapture

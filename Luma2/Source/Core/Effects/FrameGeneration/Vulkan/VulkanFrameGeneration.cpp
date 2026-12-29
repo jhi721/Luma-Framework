@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <format>
 #include <map>
 #include <mutex>
@@ -14,6 +15,8 @@
 #include "Compatibility/CompatibilityModule.hpp"
 #include "DeviceData/DeviceData.hpp"
 #include "Effects/FrameGeneration/Vulkan/VulkanFrameGenerationProviders.hpp"
+#include "Effects/LowLatency/FramePacer.hpp"
+#include "Effects/LowLatency/GameFrames.hpp"
 #include "Effects/LowLatency/LowLatencyModule.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/Vulkan/VulkanExportHooks.hpp"
@@ -74,12 +77,13 @@ struct DeviceState
    Functions driver;
    std::unique_ptr<Provider> provider;
 
-   std::mutex mutex; // Of the next ones, up to `split_waits`
+   std::mutex mutex; // Of the next ones, up to `started_frame_id`
    VkSwapchainKHR swapchain = VK_NULL_HANDLE; // The provider's
    bool is_creating = false; // It, on another thread
    uint32_t other_presents = 0; // In a row, without it
    std::vector<Retired> retired;
    std::map<VkSwapchainKHR, std::vector<VkSemaphore>> split_waits; // By image, of the swapchains presented with others (SplitWaits)
+   uint64_t started_frame_id = 0; // The last one, for a game that starts its frames itself (LowLatency::GameFrames)
 
    std::mutex read_mutex; // Of `last_read`. Also held while waiting for it, so that its semaphore lives until then.
    InputsRead last_read; // The last known one of `held`
@@ -94,6 +98,8 @@ struct DeviceState
    bool is_held_late = false; // Suspend's wait for `held` timed out, with no present since
    bool gave_up = false; // The provider doesn't tell when it has read the inputs. Until a new swapchain, or the user turns it on again.
    uint64_t frame_id = 0;
+   uint64_t next_frame_id = 0; // The one started after a present, with GameFrames
+   double wait_ms = 0.0;
    uint32_t refresh_rate = 0;
    uint32_t refresh_rate_age = 0; // Presents until it's asked again
    RuntimeInfo info;
@@ -289,7 +295,27 @@ void HoldInputs(const DeviceDispatch& dispatch, DeviceState& state, VkQueue queu
    }
 }
 
-void BeginPresent(DeviceState& state)
+// The one the presented frame was started with, whoever did, or a new one
+uint64_t GetGameFrameId(DeviceState& state, const LowLatency::GameFrames::Present& present)
+{
+   const uint64_t after_present = std::exchange(state.next_frame_id, 0);
+   uint64_t id = 0;
+   if (present.frame)
+      id = present.frame->started_by_present ? after_present : present.frame->fg_id;
+   std::scoped_lock lock(state.mutex);
+   if (id <= state.frame_id)
+   {
+      // Not past the frames that the game has started: their own IDs would be too low then, for good. The next one of them moves on by one.
+      const bool has_started = state.started_frame_id > state.frame_id;
+      id = state.frame_id + 1;
+      if (has_started)
+         state.started_frame_id = std::max(state.started_frame_id, id + 1);
+   }
+   state.started_frame_id = std::max(state.started_frame_id, id);
+   return id;
+}
+
+void BeginPresent(const DeviceDispatch& dispatch, DeviceState& state)
 {
    state.is_held_late = false;
    Provider& provider = *state.provider;
@@ -301,7 +327,12 @@ void BeginPresent(DeviceState& state)
    // The provider owns the swapchain's latency, so its mode follows the setting with generation off too
    const LowLatencyMode mode = requested ? std::max(LowLatency::GetMode(), LowLatencyMode::On) : LowLatency::GetMode();
    // A menu's frame can have no captured inputs. Never recycle its present's ID. FSR starts over when it doesn't count up by one.
-   state.frame_id = provider.GetType() == Type::FsrFg ? state.frame_id + 1 : std::max(state.frame_id + 1, inputs.constants.frame_index + 1);
+   if (provider.GetType() == Type::FsrFg)
+      state.frame_id++;
+   else if (const std::optional<LowLatency::GameFrames::Present> game_present = LowLatency::GetGameFrames().FindPresent(dispatch.device))
+      state.frame_id = GetGameFrameId(state, *game_present);
+   else
+      state.frame_id = std::max(state.frame_id + 1, inputs.constants.frame_index + 1);
    const Config config = {.generate = requested,
       .generated_frames = ClampGeneratedFrames(GetRequestedGeneratedFrames(), provider.GetCapabilities()),
       .fps_limit = requested ? GetFpsLimit(GetRefreshRate(state)) : 0.f, // Asking Windows takes time
@@ -337,6 +368,23 @@ void BeginPresent(DeviceState& state)
 void EndPresent(const DeviceDispatch& dispatch, DeviceState& state, VkQueue queue)
 {
    const PresentResult result = state.provider->EndFrame(state.frame_id);
+   if (const std::optional<LowLatency::GameFrames::Present> game_present = LowLatency::GetGameFrames().FindPresent(dispatch.device); !game_present || game_present->waits)
+   {
+      uint64_t next = state.frame_id + 1;
+      if (game_present)
+      {
+         std::scoped_lock lock(state.mutex);
+         next = std::max(state.frame_id, state.started_frame_id) + 1;
+         state.next_frame_id = state.started_frame_id = next;
+      }
+#if DEVELOPMENT
+      const double presented_ms = LowLatency::GetTimeMs();
+#endif
+      state.provider->StartFrame(next);
+#if DEVELOPMENT
+      state.wait_ms = std::lerp(state.wait_ms, LowLatency::GetTimeMs() - presented_ms, 0.05);
+#endif
+   }
    state.info.presented_frames = result.frames;
    state.info.generating = state.info.generating && result.generating;
    state.info.sdk_presented_frames = result.sdk_frames;
@@ -421,7 +469,7 @@ VkResult PresentOne(const DeviceDispatch& dispatch, DeviceState& state, VkQueue 
    if (owner == Owner::Driver)
       return PresentToDriver(dispatch, state, queue, present);
    ReleaseHeld(dispatch, state, false);
-   BeginPresent(state);
+   BeginPresent(dispatch, state);
    const VkResult result = state.provider->Present(queue, present);
    if (result != VK_ERROR_DEVICE_LOST)
       EndPresent(dispatch, state, queue);
@@ -592,6 +640,7 @@ void VKAPI_CALL DestroySwapchain(VkDevice device, VkSwapchainKHR swapchain, cons
    }();
    if (is_provider)
    {
+      const LowLatency::GameFrames::Hold hold(LowLatency::GetGameFrames(), device); // The game's thread can be in the provider's sleep
       // The provider's semaphore goes with its swapchain, and the queue can still wait for it when Suspend's wait was too short
       if (std::ranges::any_of(state.held, [](const HeldInputs& held) { return held.read.semaphore != VK_NULL_HANDLE; }))
       {
@@ -904,6 +953,29 @@ bool OwnsLatency(const DeviceDispatch& dispatch)
 {
    const DeviceState* const state = FindRunning(dispatch);
    return state && state->provider->GetLowLatency();
+}
+
+uint64_t StartGameFrame(const DeviceDispatch& dispatch)
+{
+   DeviceState* const state = FindRunning(dispatch);
+   if (!state)
+      return 0;
+   uint64_t id = 0;
+   if (state->provider->GetType() != Type::FsrFg) // Its IDs count the presents
+   {
+      std::scoped_lock lock(state->mutex);
+      id = ++state->started_frame_id;
+   }
+   state->provider->StartFrame(id);
+   return id;
+}
+
+LatencyInfo GetLatencyInfo(const DeviceDispatch& dispatch)
+{
+   DeviceState* const state = FindRunning(dispatch);
+   if (!state)
+      return {};
+   return {.latency_ms = state->provider->GetLatencyMs(), .wait_ms = state->wait_ms};
 }
 
 bool PresentsInD3D12(const DeviceDispatch& dispatch)

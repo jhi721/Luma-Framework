@@ -90,8 +90,9 @@ NVSDK_NGX_Result CreateFeature(const State& state, VkCommandBuffer command_buffe
 {
    NVSDK_NGX_Parameter_SetUI(feature.params, NVSDK_NGX_Parameter_CreationNodeMask, 1);
    NVSDK_NGX_Parameter_SetUI(feature.params, NVSDK_NGX_Parameter_VisibilityNodeMask, 1);
-   NVSDK_NGX_Parameter_SetUI(feature.params, NVSDK_NGX_Parameter_Width, settings.render_width);
-   NVSDK_NGX_Parameter_SetUI(feature.params, NVSDK_NGX_Parameter_Height, settings.render_height);
+   const Math::uint2 size = DlssCommon::GetCreateSize(settings);
+   NVSDK_NGX_Parameter_SetUI(feature.params, NVSDK_NGX_Parameter_Width, size.x);
+   NVSDK_NGX_Parameter_SetUI(feature.params, NVSDK_NGX_Parameter_Height, size.y);
    NVSDK_NGX_Parameter_SetUI(feature.params, NVSDK_NGX_Parameter_OutWidth, settings.output_width);
    NVSDK_NGX_Parameter_SetUI(feature.params, NVSDK_NGX_Parameter_OutHeight, settings.output_height);
    NVSDK_NGX_Parameter_SetI(feature.params, NVSDK_NGX_Parameter_PerfQualityValue, quality_mode);

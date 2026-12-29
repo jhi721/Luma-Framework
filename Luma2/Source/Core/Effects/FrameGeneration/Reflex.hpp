@@ -17,6 +17,7 @@ struct State
 #if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
    PFun_slReflexSetOptions* set_options = nullptr;
    PFun_slReflexSleep* sleep = nullptr;
+   PFun_slReflexGetState* get_state = nullptr;
    PFun_slPCLSetMarker* set_marker = nullptr;
    sl::FrameToken* token = nullptr;
    uint32_t frame_index = 0;
@@ -35,6 +36,8 @@ void MarkPresentStart(State& state, uint64_t frame_id);
 void MarkPresentEnd(State& state, uint64_t frame_id);
 // Before the next frame (`frame_id`): Reflex's sleep when it's on, then its simulation start
 void Sleep(State& state, uint64_t frame_id);
+// The average of the last frames from their simulation start to the GPU's end, 0 when it isn't known. Not while another thread changes the mode or sleeps.
+double GetLatencyMs(const State& state);
 #if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
 const sl::FrameToken* GetFrameToken(State& state, uint64_t frame_id);
 #endif

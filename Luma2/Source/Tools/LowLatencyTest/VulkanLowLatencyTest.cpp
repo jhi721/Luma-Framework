@@ -73,6 +73,8 @@ struct Driver
    std::vector<VkSetLatencyMarkerInfoNV> markers;
    std::vector<VkLatencyTimingsFrameReportNV> timings;
    std::function<void()> on_counter_read; // Once, after the next one
+   std::function<void()> on_wait; // Once, in the next sleep
+   std::string calls; // Of the sleeps, the presents' and simulations' starts, and frame generation's waits
 } driver;
 
 template <typename Handle>
@@ -106,6 +108,8 @@ VkResult VKAPI_CALL GetSemaphoreCounterValue(VkDevice, VkSemaphore semaphore, ui
 VkResult VKAPI_CALL WaitSemaphores(VkDevice, const VkSemaphoreWaitInfo* info, uint64_t)
 {
    driver.waits++;
+   if (const std::function<void()> run = std::exchange(driver.on_wait, nullptr))
+      run();
    return driver.semaphores.at((uint64_t)info->pSemaphores[0]) >= info->pValues[0] ? VK_SUCCESS : VK_TIMEOUT;
 }
 
@@ -123,6 +127,7 @@ VkResult VKAPI_CALL LatencySleep(VkDevice, VkSwapchainKHR swapchain, const VkLat
    if (!driver.hangs)
       value = info->value;
    driver.sleeps++;
+   driver.calls += "sleep ";
    driver.slept_swapchain = (uint64_t)swapchain;
    return VK_SUCCESS;
 }
@@ -130,6 +135,11 @@ VkResult VKAPI_CALL LatencySleep(VkDevice, VkSwapchainKHR swapchain, const VkLat
 void VKAPI_CALL SetLatencyMarker(VkDevice, VkSwapchainKHR, const VkSetLatencyMarkerInfoNV* info)
 {
    driver.markers.push_back(*info);
+   const auto id = std::to_string(info->presentID - ReflexSession::FIRST_FRAME_ID);
+   if (info->marker == VK_LATENCY_MARKER_SIMULATION_START_NV)
+      driver.calls += "sim" + id + " ";
+   if (info->marker == VK_LATENCY_MARKER_PRESENT_START_NV)
+      driver.calls += "present" + id + " ";
 }
 
 void VKAPI_CALL GetLatencyTimings(VkDevice, VkSwapchainKHR, VkGetLatencyMarkerInfoNV* info)
@@ -417,6 +427,8 @@ struct
 {
    Mode mode = Mode::On;
    uint64_t provider_swapchain = 0; // Frame generation's, which has its own Reflex
+   uint64_t provider_starts = 0; // Of frames, by the game's call
+   bool provider_limits = false; // It has no Reflex, but the frame rate limit
 } game;
 
 // A device whose windows can be presented on several threads, each with its own vkQueuePresentKHR
@@ -545,6 +557,132 @@ void TestWindows()
       Check(driver.sleeps == sleeps + 1, "windows: a destroyed swapchain leaves another device's with an equal handle alone");
    }
    Check(driver.semaphores.empty() && driver.fence_ends.empty(), "windows: nothing is left");
+}
+
+// The waits in the game's call (StartGameFrame), which is on this thread as its presents are on another
+void TestGameStart()
+{
+   constexpr uint64_t MAIN = 601, WINDOW = 1;
+   const auto present = [](GameDevice& device, uint64_t swapchain, bool low_latency = true) {
+      std::thread([&] {
+         device.Begin(swapchain, WINDOW, low_latency);
+         device.Finish(swapchain);
+      }).join();
+   };
+   const auto play = [&](GameDevice& device, uint64_t swapchain, bool low_latency = true) {
+      for (uint32_t i = 0; i < ReflexSession::DETECTION_PRESENTS + 5; i++)
+      {
+         StartGameFrame();
+         present(device, swapchain, low_latency);
+      }
+      driver.calls.clear();
+   };
+   {
+      GameDevice device(61);
+      device.Play(MAIN, WINDOW);
+      driver.calls.clear();
+      present(device, MAIN);
+      Check(driver.calls.starts_with("present") && driver.calls.contains("sleep sim"), "game start: a game that doesn't call sleeps after its presents");
+      play(device, MAIN);
+      const uint32_t sleeps = driver.sleeps;
+      StartGameFrame();
+      const uint64_t id = driver.markers.back().presentID;
+      const std::string called = std::exchange(driver.calls, "");
+      Check(called == "sleep sim" + std::to_string(id - ReflexSession::FIRST_FRAME_ID) + " " && driver.sleeps == sleeps + 1, "game start: the call sleeps, then starts the simulation");
+      StartGameFrame();
+      driver.calls.clear();
+      device.Begin(MAIN, WINDOW); // As a job of the backend's that the game's thread takes over
+      const VkSwapchainKHR handle = ToHandle<VkSwapchainKHR>(MAIN);
+      VkPresentInfoKHR info = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1, .pSwapchains = &handle};
+      VkPresentIdKHR ids = {};
+      Effects::LowLatency::Vulkan::AddPresentId(device.dispatch, info, ids);
+      Check(info.pNext == &ids && ids.pPresentIds[0] == id, "game start: the present has its own frame's ID, with the next one started already");
+      device.Finish(MAIN);
+      Check(driver.calls == "present" + std::to_string(id - ReflexSession::FIRST_FRAME_ID) + " " && Effects::LowLatency::GetRuntimeInfo().waits_at_game_start, "game start: and doesn't sleep");
+      present(device, MAIN);
+      driver.calls.clear();
+      present(device, MAIN);
+      Check(driver.calls.contains("sleep sim") && !Effects::LowLatency::GetRuntimeInfo().waits_at_game_start, "game start: a present without a call sleeps again");
+      play(device, MAIN);
+
+      // The swapchain is destroyed on the presenting thread while the game's sleeps
+      std::atomic<bool> gone = false;
+      bool lived = false;
+      std::jthread other;
+      driver.on_wait = [&] {
+         other = std::jthread([&] {
+            Effects::LowLatency::Vulkan::OnSwapchainDestroyed(device.dispatch.device, handle);
+            gone = true;
+         });
+         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+         lived = !gone;
+      };
+      StartGameFrame();
+      other.join();
+      Check(lived && gone && driver.semaphores.empty(), "game start: a swapchain goes after the sleep on it");
+      driver.calls.clear();
+      StartGameFrame();
+      Check(driver.calls.empty(), "game start: without a swapchain the call does nothing");
+      play(device, MAIN + 1);
+      StartGameFrame();
+      Check(driver.calls.starts_with("sleep") && driver.slept_swapchain == MAIN + 1, "game start: the next one has the sleep in the call again");
+      present(device, MAIN + 1);
+
+      lived = false;
+      gone = false;
+      driver.on_wait = [&] {
+         other = std::jthread([&] {
+            Effects::LowLatency::Vulkan::ReleaseDeviceObjects(device.dispatch.device);
+            gone = true;
+         });
+         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+         lived = !gone;
+      };
+      StartGameFrame();
+      other.join();
+      Check(lived && gone, "game start: nor does the device before it");
+      StartGameFrame();
+   }
+   {
+      GameDevice device(62);
+      play(device, MAIN);
+      game.provider_swapchain = MAIN;
+      play(device, MAIN);
+      const uint64_t starts = game.provider_starts;
+      StartGameFrame();
+      const std::string called = driver.calls;
+      present(device, MAIN);
+      Check(called == "provider " && game.provider_starts == starts + 1, "game start: frame generation with its own Reflex waits in the call, alone");
+      game.provider_swapchain = 0;
+      game.provider_limits = true;
+      play(device, MAIN);
+      StartGameFrame();
+      Check(driver.calls.starts_with("provider sleep sim"), "game start: its limit comes before Luma's sleep");
+      present(device, MAIN);
+   }
+   {
+      GameDevice device(63);
+      play(device, MAIN, false);
+      uint32_t submits = 0;
+      double called_ms = 0.0, presented_ms = 0.0;
+      for (int i = -30; i < 30; i++)
+      {
+         if (i == 0)
+         {
+            submits = driver.submits;
+            called_ms = presented_ms = 0.0;
+         }
+         SleepUntil(driver.gpu_end_ms - GPU_MS * 2.0); // The game's own limit of the frames in flight
+         const double start_ms = GetTimeMs();
+         StartGameFrame();
+         const double middle_ms = GetTimeMs();
+         present(device, MAIN, false);
+         called_ms += middle_ms - start_ms;
+         presented_ms += GetTimeMs() - middle_ms;
+      }
+      std::printf("       paced in the call: %.2f ms in the calls, %.2f in the presents\n", called_ms / 30.0, presented_ms / 30.0);
+      Check(GetActivity() == Activity::Pacer && driver.submits == submits + 30 && called_ms > GPU_MS * 30.0 * 0.4 && presented_ms < called_ms, "game start: Luma's pacer waits in the call");
+   }
 }
 } // namespace
 
@@ -691,6 +829,19 @@ bool FG::Vulkan::PresentsInD3D12(const Hooks::Vulkan::DeviceDispatch&)
    return false;
 }
 
+uint64_t FG::Vulkan::StartGameFrame(const Hooks::Vulkan::DeviceDispatch&)
+{
+   if (!game.provider_swapchain && !game.provider_limits)
+      return 0;
+   driver.calls += "provider ";
+   return ++game.provider_starts;
+}
+
+FG::Vulkan::LatencyInfo FG::Vulkan::GetLatencyInfo(const Hooks::Vulkan::DeviceDispatch&)
+{
+   return {};
+}
+
 bool FG::Vulkan::OwnsLatency(const Hooks::Vulkan::DeviceDispatch&)
 {
    return game.provider_swapchain != 0;
@@ -706,6 +857,7 @@ int main()
    TestReflex();
    TestPacer();
    TestWindows();
+   TestGameStart();
    Check(driver.errors.empty(), driver.errors.empty() ? "no invalid use of the driver" : driver.errors.c_str());
    std::printf("%d failed\n", failures);
    return failures;

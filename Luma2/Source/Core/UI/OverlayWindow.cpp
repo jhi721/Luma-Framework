@@ -333,15 +333,16 @@ void DrawInteropRow(const Settings::Setting& setting, const std::array<bool, siz
    Widgets::SettingRow(display);
 }
 
-void DrawD3D11SettingsRow(const Settings::Setting& setting)
+void DrawApiSettingsRow(const Settings::Setting& setting, Api api)
 {
-   if (setting.key == Effects::SR::Keys::SR_PROVIDER.key)
+   if (api == Api::D3D11 && setting.key == Effects::SR::Keys::SR_PROVIDER.key)
       DrawInteropRow<Effects::SR::Provider>(setting, Effects::SR::GetD3D11InteropRequirements());
-   else if (setting.key == Effects::FG::Keys::FG_PROVIDER.key)
+   else if ((api == Api::D3D11 || api == Api::Vulkan) && setting.key == Effects::FG::Keys::FG_PROVIDER.key)
    {
       using Effects::FG::Provider;
       std::array<bool, size_t(Provider::Count)> required;
-      required.fill(true);
+      required.fill(api == Api::D3D11);
+      required[size_t(Provider::XeSSFG)] = true; // Intel has no Vulkan API for it
       DrawInteropRow<Provider>(setting, required);
    }
    else
@@ -402,10 +403,7 @@ void DrawSection(const SettingsSection& section, std::optional<bool> force_open,
       DrawFgState(Effects::FG::GetRuntimeInfo());
    for (const Settings::Setting* setting : section.settings)
    {
-      if (api == Api::D3D11)
-         DrawD3D11SettingsRow(*setting);
-      else
-         Widgets::SettingRow(*setting);
+      DrawApiSettingsRow(*setting, api);
    }
    Widgets::EndSection();
 }

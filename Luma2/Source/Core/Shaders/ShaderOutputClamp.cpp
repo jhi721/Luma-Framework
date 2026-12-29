@@ -77,6 +77,7 @@ std::optional<std::vector<uint8_t>> ClampOutput0(std::span<const uint8_t> code, 
    constexpr uint32_t COLOR = Dxbc::Source(D3D10_SB_OPERAND_TYPE_TEMP, 0, 1, 2, 3);
    constexpr uint32_t IMMEDIATE = ENCODE_D3D10_SB_OPERAND_NUM_COMPONENTS(D3D10_SB_OPERAND_4_COMPONENT) | ENCODE_D3D10_SB_OPERAND_TYPE(D3D10_SB_OPERAND_TYPE_IMMEDIATE32);
    const auto append = [&](std::initializer_list<uint32_t> added) { patched.insert(patched.end(), added); };
+   constexpr uint32_t ALL = Dxbc::Destination(D3D10_SB_OPERAND_TYPE_TEMP, D3D10_SB_OPERAND_4_COMPONENT_MASK_ALL);
    switch (clamp)
    {
    case OutputClamp::Saturate:
@@ -85,7 +86,6 @@ std::optional<std::vector<uint8_t>> ClampOutput0(std::span<const uint8_t> code, 
    case OutputClamp::Unorm8:
    {
       // mov_sat | mad 255, 0.5 | round_ni | mul 1 / 255: UNORM's round to nearest
-      constexpr uint32_t ALL = Dxbc::Destination(D3D10_SB_OPERAND_TYPE_TEMP, D3D10_SB_OPERAND_4_COMPONENT_MASK_ALL);
       constexpr uint32_t SCALE = std::bit_cast<uint32_t>(255.f);
       constexpr uint32_t HALF = std::bit_cast<uint32_t>(0.5f);
       constexpr uint32_t INVERSE_SCALE = std::bit_cast<uint32_t>(1.f / 255.f);
@@ -96,6 +96,12 @@ std::optional<std::vector<uint8_t>> ClampOutput0(std::span<const uint8_t> code, 
       break;
    }
    case OutputClamp::Floor:
+   {
+      constexpr uint32_t LARGEST = std::bit_cast<uint32_t>(LARGEST_FLOAT11);
+      append({Dxbc::Opcode(D3D10_SB_OPCODE_MAX, 10), ALL, color, COLOR, color, IMMEDIATE, 0, 0, 0, 0});
+      append({Dxbc::Opcode(D3D10_SB_OPCODE_MIN, 10), output(mask), 0, COLOR, color, IMMEDIATE, LARGEST, LARGEST, LARGEST, LARGEST});
+      break;
+   }
    case OutputClamp::BlendInput:
       if (mask != 0)
          append({Dxbc::Opcode(D3D10_SB_OPCODE_MAX, 10), output(mask), 0, COLOR, color, IMMEDIATE, 0, 0, 0, 0});

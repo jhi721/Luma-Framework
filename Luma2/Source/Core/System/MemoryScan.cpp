@@ -13,8 +13,16 @@ std::vector<const std::byte*> ScanForPattern(std::span<const std::byte> memory, 
    if (step_size == 0 || pattern.empty() || pattern.size() > memory.size())
       return matches;
    const size_t last = memory.size() - pattern.size();
+   const size_t fixed = std::ranges::find(pattern, false, &BytePattern::wildcard) - pattern.begin();
    for (size_t i = 0;; i += step_size)
    {
+      if (step_size == 1 && fixed < pattern.size())
+      {
+         const void* next = std::memchr(memory.data() + i + fixed, int(pattern[fixed].value), last - i + 1);
+         if (!next)
+            break;
+         i = static_cast<const std::byte*>(next) - memory.data() - fixed;
+      }
       bool found = true;
       for (size_t j = 0; j < pattern.size() && found; j++)
          found = pattern[j].wildcard || memory[i + j] == pattern[j].value;

@@ -1,6 +1,6 @@
 """Starts the super resolution test's app and checks its own report, Luma's log and what the dev MCP says of the upscaler.
 
-Usage: Check.py <luma_mcp.py> <the run's folder> nvidia|amd classic|publishing|nodll|olddll|noextensions|refusing|failing|fsr3|fsr3combined|fsr4|fsr4rdna2|fsr4lite|xess|lumataa|lumataalow|lumataahigh|bridge|<one of Run.py's HELPERS, after "bridge" for its app> <the provider it must get>
+Usage: Check.py <luma_mcp.py> <the run's folder> nvidia|amd classic|publishing|nodll|olddll|noextensions|refusing|failing|fsr3|fsr3combined|fsr4|fsr4rdna2|fsr4lite|xess|lumataa|lumataalow|lumataahigh|dynamic|bridge|<one of Run.py's HELPERS, after "bridge" for its app> <the provider it must get>
 """
 import os
 import sys
@@ -230,6 +230,18 @@ if model := {"fsr4rdna2": "3", "fsr4lite": "4"}.get(MODE):
 if MODE == "measurepublishing":
     for size in range(4):
         run_app(COMMAND[:-1], timeout=200, cwd=FOLDER, env=dict(ENVIRONMENT, LUMA_TEST_MEASURE=str(size)))
+    finish()
+if MODE == "dynamic":
+    run_app(COMMAND, timeout=300, cwd=FOLDER, env=dict(ENVIRONMENT, LUMA_TEST_DYNAMIC="1"))
+    log = read_log(FOLDER)
+    for name, presets in {"DLSS": 3, "FSR 3": 1, "FSR 4": 1, "XeSS": 1}.items():
+        if name not in SUPPORTED:
+            continue
+        made = [line.split(" makes ")[1] for line in log.splitlines() if f"SR: Vulkan {name} makes" in line]
+        # Twice with and twice without a dynamic resolution. DLSS also has one before the first of them, with the start's settings.
+        check(f"{name} isn't made again for another size", 0 < len(made) <= presets * 4 + 1, made)
+    errors = [line for line in log.splitlines() if "[ERROR]" in line]
+    check("the log has no errors", not errors, errors)
     finish()
 if variable := {"refusing": "LUMA_TEST_REFUSING", "lumataa": "LUMA_TEST_GAME_DEVICE"}.get(MODE):
     ENVIRONMENT[variable] = "1"

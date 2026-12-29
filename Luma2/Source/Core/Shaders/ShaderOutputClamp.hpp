@@ -18,9 +18,12 @@ enum class OutputClamp : uint8_t
    Unorm8,
    // Only what blending needs: rgb >= 0 and alpha in [0, 1] (an alpha above 1 makes INV_SRC_ALPHA negative). Color above 1 stays.
    BlendInput,
-   // Only negatives, alpha included, for passes over an HDR scene whose upper clamp would clip it
+   // What an R11G11B10_FLOAT target can't hold, alpha included, for passes over an HDR scene whose upper clamp would clip it: negatives and NaN give 0,
+   // infinity LARGEST_FLOAT11. An upscaler never gets rid of an infinity in its history.
    Floor,
 };
+
+inline constexpr float LARGEST_FLOAT11 = 65024.f; // The largest finite value of 11 bits
 
 // `code`: the program's instructions, or the whole SPIR-V module, as a BytecodePatcher gets them. `components`: the target's signature mask (x = 1). Nothing for a
 // program with nothing to clamp, or a D3D one with another return or a relatively indexed output.

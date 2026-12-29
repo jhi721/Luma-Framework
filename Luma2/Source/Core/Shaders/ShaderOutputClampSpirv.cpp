@@ -46,7 +46,7 @@ struct EntryPoint
 // 32 bit, for all of an output's components
 struct Constants
 {
-   uint32_t zero = 0, one = 0, scale = 0, half = 0, inverse_scale = 0;
+   uint32_t zero = 0, one = 0, scale = 0, half = 0, inverse_scale = 0, largest = 0;
 };
 
 struct Output
@@ -223,7 +223,7 @@ std::optional<std::vector<uint32_t>> RewriteOutput0(std::span<const uint32_t> wo
          Append(declarations, OP_CONSTANT_COMPOSITE, {output.wide, all}, std::vector<uint32_t>(output.count, single));
          return all;
       };
-      output.constants = {add_constant(0.f), add_constant(1.f), add_constant(255.f), add_constant(0.5f), add_constant(1.f / 255.f)};
+      output.constants = {add_constant(0.f), add_constant(1.f), add_constant(255.f), add_constant(0.5f), add_constant(1.f / 255.f), add_constant(LARGEST_FLOAT11)};
       outputs.push_back(output);
    }
 
@@ -346,8 +346,8 @@ std::optional<std::vector<uint32_t>> RewriteOutput0(std::span<const uint32_t> wo
       const Constants& constants = output.constants;
       if (color != 0)
       {
-         uint32_t clamped = clamp == OutputClamp::Floor || clamp == OutputClamp::BlendInput ? call(N_MAX, {written, constants.zero})
-                                                                                            : call(N_CLAMP, {written, constants.zero, constants.one});
+         uint32_t clamped = clamp == OutputClamp::BlendInput ? call(N_MAX, {written, constants.zero})
+                                                             : call(N_CLAMP, {written, constants.zero, clamp == OutputClamp::Floor ? constants.largest : constants.one});
          // UNORM's round to nearest
          if (clamp == OutputClamp::Unorm8)
             clamped = calculate(OP_F_MUL, call(FLOOR, {calculate(OP_F_ADD, calculate(OP_F_MUL, clamped, constants.scale), constants.half)}), constants.inverse_scale);

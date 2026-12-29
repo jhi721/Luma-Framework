@@ -2,6 +2,7 @@
 
 #include <cstdint>
 
+#include "Common/Math.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
 
 #if defined(LUMA_USE_NGX) && LUMA_USE_NGX
@@ -26,6 +27,8 @@ inline bool CanHeal(NVSDK_NGX_Result result)
 #endif
 
 int SelectPerfQualityMode(NVSDK_NGX_Parameter* capabilities, const SettingsData& settings);
+// What a feature is made for. With a dynamic resolution the presets L and M would grow at a larger frame, which stalls it (guide 3.2.2.1).
+Math::uint2 GetCreateSize(const SettingsData& settings);
 int BuildCreateFlags(const SettingsData& settings);
 void ApplyRuntimeParams(NVSDK_NGX_Parameter* runtime_params, const SettingsData& settings);
 int ComputeJitterPhases(const SettingsData& settings);

@@ -14,6 +14,7 @@
 // A game that reprojects on its own defines "XE_GTAO_TEMPORAL_REPROJECT(pixel, size, view_z, motion, previous_pixel, expected_z)", which
 // sets the last two (float2 and float): the position in the previous frame, in pixels with texel centers on integers, and the view Z
 // there. "motion" is t2's texel as is, and the rest of the above goes unused.
+// "XE_GTAO_TEMPORAL_PREVIOUS_SIZE(size)" is the previous frame's, where it can be another one.
 // With "XE_GTAO_TEMPORAL_HISTORY_WEIGHT" too, this has no constant buffer.
 // "XE_GTAO_TEMPORAL_CB_REGISTER" moves the constant buffer away from a game's own (C++: Effects::XeGTAO::TemporalConstants).
 // "XE_GTAO_TEMPORAL_MIN_COVERAGE" (e.g. 0.25) is the simpler resolve: the history as soon as its taps cover that much of the pixel,
@@ -34,6 +35,10 @@
 #endif
 #ifndef XE_GTAO_TEMPORAL_MOTION_TO_PIXELS
 #define XE_GTAO_TEMPORAL_MOTION_TO_PIXELS(motion, size) ((motion) * (size))
+#endif
+
+#ifndef XE_GTAO_TEMPORAL_PREVIOUS_SIZE
+#define XE_GTAO_TEMPORAL_PREVIOUS_SIZE(size) (size)
 #endif
 
 #ifndef XE_GTAO_TEMPORAL_CB_REGISTER
@@ -138,7 +143,7 @@ float3 LoadHistory(int2 pixel)
       const int2 tap = base + int2(i & 1, i >> 1);
       const float2 bilinear = float2(((i & 1) ? f.x : (1.0 - f.x)), ((i >> 1) ? f.y : (1.0 - f.y)));
       const float3 previous = LoadHistory(tap);
-      const bool inside = all(tap >= 0) && all(tap < int2(size));
+      const bool inside = all(tap >= 0) && all(tap < int2(XE_GTAO_TEMPORAL_PREVIOUS_SIZE(size)));
       const float weight = ((inside && abs(previous.y - expected_z) <= kXeGTAO_HistoryDepthTolerance * expected_z) ? (bilinear.x * bilinear.y) : 0.0);
       history_ao += previous.x * weight;
       weight_sum += weight;

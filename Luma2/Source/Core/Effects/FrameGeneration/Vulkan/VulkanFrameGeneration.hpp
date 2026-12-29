@@ -77,6 +77,18 @@ void SetComposedHudless(const Hooks::Vulkan::DeviceDispatch& dispatch, const Res
 
 // The provider runs, with its own Reflex: Effects::LowLatency leaves all of the device's swapchains alone, as two sleeps in a frame add up
 bool OwnsLatency(const Hooks::Vulkan::DeviceDispatch& dispatch);
+// On the game's thread, for LowLatency::StartGameFrame: the provider's waits before a frame. Returns the ID it was started with, 0 without the
+// provider's swapchain or where the frames have none.
+uint64_t StartGameFrame(const Hooks::Vulkan::DeviceDispatch& dispatch);
+
+struct LatencyInfo
+{
+   double latency_ms = 0.0; // Provider::GetLatencyMs
+   double wait_ms = 0.0; // The average of the last frames, after their presents
+};
+
+// Development. Presenting thread.
+LatencyInfo GetLatencyInfo(const Hooks::Vulkan::DeviceDispatch& dispatch);
 // Its swapchain is D3D12's: what lowers the latency there doesn't see the game's own work (LowLatencyPolicy.hpp)
 bool PresentsInD3D12(const Hooks::Vulkan::DeviceDispatch& dispatch);
 } // namespace Vulkan

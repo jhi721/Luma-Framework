@@ -141,8 +141,9 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D12Graphi
    NVSDK_NGX_DLSS_Create_Params create_params = {};
    create_params.Feature.InTargetWidth = settings.output_width;
    create_params.Feature.InTargetHeight = settings.output_height;
-   create_params.Feature.InWidth = settings.render_width;
-   create_params.Feature.InHeight = settings.render_height;
+   const Math::uint2 create_size = DlssCommon::GetCreateSize(settings);
+   create_params.Feature.InWidth = create_size.x;
+   create_params.Feature.InHeight = create_size.y;
    create_params.Feature.InPerfQualityValue = static_cast<NVSDK_NGX_PerfQuality_Value>(quality_mode);
    create_params.InFeatureCreateFlags = DlssCommon::BuildCreateFlags(settings);
 

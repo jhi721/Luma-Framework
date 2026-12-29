@@ -43,9 +43,11 @@ struct Kept
    VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
    std::vector<uint32_t> pixels;
    int64_t returned = 0;
+   int64_t done = 0; // The GPU, when probing
 };
 
 std::atomic<uint32_t> idles = 0;
+std::atomic<uint32_t> probes = 0; // Not done yet
 std::atomic<uint32_t> present_milliseconds = 0;
 std::atomic<bool> refuses_pass = false;
 std::atomic<bool> refuses_pool = false;
@@ -293,7 +295,8 @@ const char* Keep(VkQueue queue, uint32_t family, const Swapchain& swapchain, con
    const Device found = FindDevice(queue);
    const VkDevice device = found.handle;
    const uint32_t index = present.pImageIndices[0];
-   const VkDeviceSize size = VkDeviceSize(swapchain.extent.width) * swapchain.extent.height * sizeof(uint32_t);
+   const bool probing = IsProbing();
+   const VkDeviceSize size = probing ? sizeof(uint32_t) : VkDeviceSize(swapchain.extent.width) * swapchain.extent.height * sizeof(uint32_t);
    const VkBufferCreateInfo buffer_info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
    VkBuffer buffer = VK_NULL_HANDLE;
    if (NEXT(device, vkCreateBuffer)(device, &buffer_info, nullptr, &buffer) != VK_SUCCESS)
@@ -338,7 +341,12 @@ const char* Keep(VkQueue queue, uint32_t family, const Swapchain& swapchain, con
    const auto barrier = NEXT(commands, vkCmdPipelineBarrier);
    const VkImageMemoryBarrier to_copy = MakeBarrier(image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT);
    barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_copy);
-   const VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {swapchain.extent.width, swapchain.extent.height, 1}};
+   VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {swapchain.extent.width, swapchain.extent.height, 1}};
+   if (probing)
+   {
+      region.imageOffset = {PROBE_TEXEL, PROBE_TEXEL, 0};
+      region.imageExtent = {1, 1, 1};
+   }
    NEXT(commands, vkCmdCopyImageToBuffer)(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
    const VkImageMemoryBarrier to_present = MakeBarrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_READ_BIT, 0);
    const VkMemoryBarrier to_host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
@@ -354,7 +362,35 @@ const char* Keep(VkQueue queue, uint32_t family, const Swapchain& swapchain, con
       .pCommandBuffers = &commands,
       .signalSemaphoreCount = 1,
       .pSignalSemaphores = &swapchain.copied[index]};
-   if (NEXT(queue, vkQueueSubmit)(queue, 1, &submit, fence) != VK_SUCCESS || NEXT(device, vkWaitForFences)(device, 1, &fence, VK_TRUE, 5'000'000'000) != VK_SUCCESS)
+   if (NEXT(queue, vkQueueSubmit)(queue, 1, &submit, fence) != VK_SUCCESS)
+      return "the copy";
+   if (probing)
+   {
+      const size_t slot = kept.size();
+      kept.push_back({.extent = swapchain.extent, .format = swapchain.format, .color_space = swapchain.color_space, .pixels = std::vector<uint32_t>(size_t(swapchain.extent.width) * (PROBE_TEXEL + 1))});
+      probes++;
+      std::thread([=] {
+         const bool done = NEXT(device, vkWaitForFences)(device, 1, &fence, VK_TRUE, 5'000'000'000) == VK_SUCCESS;
+         const int64_t time = GetMicroseconds();
+         void* mapped = nullptr;
+         if (done && NEXT(device, vkMapMemory)(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS)
+         {
+            std::scoped_lock lock(mutex);
+            kept[slot].pixels[size_t(kept[slot].extent.width) * PROBE_TEXEL + PROBE_TEXEL] = *static_cast<const uint32_t*>(mapped);
+            kept[slot].done = time;
+         }
+         if (done)
+         {
+            NEXT(device, vkDestroyFence)(device, fence, nullptr);
+            NEXT(device, vkDestroyCommandPool)(device, pool, nullptr);
+            NEXT(device, vkDestroyBuffer)(device, buffer, nullptr);
+            NEXT(device, vkFreeMemory)(device, memory, nullptr);
+         }
+         probes--;
+      }).detach();
+      return nullptr;
+   }
+   if (NEXT(device, vkWaitForFences)(device, 1, &fence, VK_TRUE, 5'000'000'000) != VK_SUCCESS)
       return "the copy";
    void* mapped = nullptr;
    if (NEXT(device, vkMapMemory)(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
@@ -1039,6 +1075,8 @@ void OnDestroyDevice(const Device& device)
 
 EXPORT void Capture(uint32_t count, uint32_t width)
 {
+   while (probes != 0)
+      Sleep(1);
    std::scoped_lock lock(mutex);
    kept.clear();
    wanted = count;
@@ -1225,9 +1263,11 @@ EXPORT void SharePipelines(VkShaderModule module)
 
 EXPORT bool GetPresented(uint32_t index, PresentedImage* image)
 {
+   while (probes != 0)
+      Sleep(1);
    std::scoped_lock lock(mutex);
    if (index >= kept.size())
       return false;
-   *image = {.extent = kept[index].extent, .format = kept[index].format, .color_space = kept[index].color_space, .pixels = kept[index].pixels.data(), .returned = kept[index].returned};
+   *image = {.extent = kept[index].extent, .format = kept[index].format, .color_space = kept[index].color_space, .pixels = kept[index].pixels.data(), .returned = (std::max)(kept[index].returned, kept[index].done)};
    return true;
 }
