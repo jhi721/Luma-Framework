@@ -15,8 +15,8 @@ bool IsHdr()
    return TONEMAP_TYPE >= 1 && LumaSettings.DisplayMode == 1;
 }
 
-// The present (ps_render_fb) decodes the canvas with a 2.2 power and encodes it as sRGB, for displays that decode 2.2: what they showed is
-// this curve of the decoded canvas, darker near black. It's the identity from 1 up.
+// The present (ps_render_fb) decodes the canvas with a 2.2 power and encodes it as sRGB, so a display that decodes 2.2 showed this curve of
+// the decoded canvas, darker near black. It's the identity from 1 up.
 float3 CanvasToDisplay(float3 canvasLinear)
 {
    return select(canvasLinear < 1.0, gamma_to_linear(linear_to_sRGB_gamma(canvasLinear, GCT_POSITIVE)), canvasLinear);
@@ -37,6 +37,12 @@ float3 EncodeCanvas(float3 displayLinear)
 {
    const float3 canvas = linear_to_gamma(DisplayToCanvas(max(0.0, displayLinear * GetCanvasPreScale())));
    return select(IsNaN_Strict(canvas), 0.0, canvas); // A NaN in the canvas reads back black
+}
+
+// A movie frame's display light to the canvas, with Video AutoHDR's highlights on HDR displays
+float3 EncodeMovie(float3 displayLinear)
+{
+   return EncodeCanvas(VideoAutoHDR(displayLinear, IsHdr() && LumaSettings.GameSettings.VideoAutoHDREnable > 0.5, LumaSettings.GameSettings.VideoAutoHDRBoost, LumaSettings.GamePaperWhiteNits));
 }
 
 // The game's HSL lightness power on linear BT.709 in [0,1] ("exponent" 1 = identity): hue and the HSL saturation coordinate stay, so the

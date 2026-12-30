@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <optional>
 #include <span>
-#include <vector>
 
 #include <d3d11_4.h>
 
@@ -116,9 +115,8 @@ View* GetEffectiveView(View* view)
    return view;
 }
 
-void TrackView(ID3D11Resource* resource, ID3D11View* view);
+// Valid while the view is
 ID3D11Resource* GetViewResource(ID3D11View* view);
-std::vector<ID3D11View*> GetResourceViews(ID3D11Resource* resource);
 
 // Propagates direct chains when swapping and resolves copy/resolve targets to their effective resources
 void PrepareCopyTargets(ID3D11DeviceContext* context, ID3D11Resource*& destination, ID3D11Resource*& source);

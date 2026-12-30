@@ -53,10 +53,11 @@ void PreCreateUnorderedAccessView(ID3D11Device* device, ID3D11Resource* resource
 void PostCreateUnorderedAccessView(ID3D11Device* device, ID3D11Resource* resource, const D3D11_UNORDERED_ACCESS_VIEW_DESC1* desc, ID3D11UnorderedAccessView* view);
 void PreCreateDepthStencilView(ID3D11Device* device, ID3D11Resource* resource, std::optional<D3D11_DEPTH_STENCIL_VIEW_DESC>& desc);
 void PostCreateDepthStencilView(ID3D11Device* device, ID3D11Resource* resource, const D3D11_DEPTH_STENCIL_VIEW_DESC* desc, ID3D11DepthStencilView* view);
+// Whether OnViewDestroyed has anyone to report to: a view costs less to create without it
+bool IsViewDestructionNeeded();
 void OnViewDestroyed(ID3D11Device* device, const ID3D11View* view);
 void PreCreateSamplerState(ID3D11Device* device, D3D11_SAMPLER_DESC& desc);
 void PostCreateSamplerState(ID3D11Device* device, const D3D11_SAMPLER_DESC& desc, ID3D11SamplerState* sampler);
-void OnSamplerDestroyed(ID3D11Device* device, const ID3D11SamplerState* sampler);
 // CreateBlendState is reported as a DESC1 with logic ops disabled
 void PreCreateBlendState(ID3D11Device* device, D3D11_BLEND_DESC1& desc);
 void PostCreateBlendState(ID3D11Device* device, const D3D11_BLEND_DESC1& desc, ID3D11BlendState* blend_state);
@@ -66,7 +67,6 @@ void PostCreateBlendState(ID3D11Device* device, const D3D11_BLEND_DESC1& desc, I
 // Geometry shaders with stream output are included, `stream_output` set for those.
 void PreCreateShader(ID3D11Device* device, ShaderStage stage, const void* bytecode, SIZE_T length, bool stream_output, ID3D11ClassLinkage* linkage);
 void PostCreateShader(ID3D11Device* device, ShaderStage stage, const void* bytecode, SIZE_T length, bool stream_output, ID3D11DeviceChild* shader);
-void OnShaderDestroyed(ID3D11Device* device, const ID3D11DeviceChild* shader);
 void PostCreateInputLayout(ID3D11Device* device, const D3D11_INPUT_ELEMENT_DESC* elements, UINT count, const void* bytecode, SIZE_T length,
    ID3D11InputLayout* layout);
 void OnInputLayoutDestroyed(ID3D11Device* device, const ID3D11InputLayout* layout);
@@ -144,7 +144,6 @@ void PostDispatch(ID3D11DeviceContext* context);
 void PostCreateDeferredContext(ID3D11Device* device, ID3D11DeviceContext* context);
 void OnDeferredContextDestroyed(ID3D11Device* device, const ID3D11DeviceContext* context);
 void PostFinishCommandList(ID3D11DeviceContext* context, BOOL restore, ID3D11CommandList* command_list);
-void OnCommandListDestroyed(ID3D11Device* device, const ID3D11CommandList* command_list);
 bool PreExecuteCommandList(ID3D11DeviceContext* context, ID3D11CommandList* command_list, BOOL restore);
 bool PreFlush(ID3D11DeviceContext* context);
 

@@ -1182,8 +1182,8 @@ void ReleaseDepthView(GameDeviceData& game)
 constexpr uint32_t IDLE_RELEASE_FRAMES = 300;
 
 // SMAA, its T2x, frame generation
-constexpr std::array<std::array<uint64_t, 4>, 3> IDLE_TEXTURES = {{
-   {"smaa_edges"_h, "smaa_weights"_h, "witcher_smaa"_h, "witcher_predication"_h},
+constexpr std::array<std::array<uint64_t, 5>, 3> IDLE_TEXTURES = {{
+   {"smaa_edges"_h, "smaa_weights"_h, "smaa_mask"_h, "witcher_smaa"_h, "witcher_predication"_h},
    {"smaa_t2x_a"_h, "smaa_t2x_b"_h},
    {DB::Fg::HUDLESS},
 }};

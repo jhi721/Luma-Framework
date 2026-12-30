@@ -9,7 +9,7 @@
 cbuffer SmaaMetricsCB : register(b1)
 {
    float4 SmaaRtMetrics;
-   // x = off-edge threshold scale: 2 with the predication texture, 1 for plain Ultra without it. yzw unused.
+   // x = off-edge threshold scale: 2 with the predication depth, 1 for plain Ultra without it. yzw unused.
    float4 SmaaPredication;
 }
 
@@ -23,15 +23,18 @@ cbuffer SmaaMetricsCB : register(b1)
 #define SMAAGather(tex, coord)     tex.Gather(LinearSampler, coord, 0)
 
 // SMAAEdgeDetection
-// tex0 = gamma post color; tex1 = predication edge-ness in [0,1] (Luma_MELE_SMAAPredication.hlsl).
+// tex0 = gamma post color; tex1 = the game's R24 scene depth for the predication (non-reversed, sky = 1), or null.
 
 // SMAANeighborhoodBlending
 // tex0 = the same gamma post color, filtered in linear light; tex1 = blend weights. Re-encode to the buffer's gamma.
-#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR         1
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.rgb = linear_to_gamma(color.rgb, GCT_MIRROR);
+#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR 1
+#define SMAA_NEIGHBORHOOD_ENCODE(rgb)     linear_to_gamma(rgb, GCT_MIRROR)
 // The predication signal is a one-sided edge-ness, and morphological edge suppression replaces the local contrast
 // adaptation (see "SMAA.hlsl"). main.cpp also sets "SMAA_SMOOTH_U_SHAPES" 0.
 #define SMAA_PREDICATION_EDGENESS           1
 #define SMAA_MORPHOLOGICAL_EDGE_SUPPRESSION 1
 
+// The predication reads the scene depth itself: only pixels with a color difference ask for it
+#define SMAA_PREDICATION_EDGENESS_SAMPLE(tex, texcoord) DepthPredicationEdgenessGather(tex, PointSampler, texcoord, SMAA_RT_METRICS.xy, false)
+#include "../Includes/DepthEdges.hlsl"
 #include "../Includes/SMAA_Passes.hlsl"

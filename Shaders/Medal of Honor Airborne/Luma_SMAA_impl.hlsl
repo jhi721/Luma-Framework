@@ -9,8 +9,8 @@
 // It runs after the final grade, on the gamma canvas: main.cpp drives it from the post-draw callback of whichever final
 // pass ran this frame (UberPostProcessBlend 0xB9548800 with DoF on, FGammaCorrectionPixelShader 0x52B868E0 with DoF off),
 // so before the HUD draws onto the same canvas. The canvas is gamma (POST_PROCESS_SPACE_TYPE 0) and holds display mapped
-// HDR values (above 1 too). The edge detection works in gamma, the neighborhood blend in linear light
-// ("Luma_MOHA_SMAALinearize.hlsl") and re-encodes. There is no HDR tail here, Core's display composition runs later.
+// HDR values (above 1 too). The edge detection works in gamma, the neighborhood blend decodes the same canvas, filters it in
+// linear light and re-encodes. There is no HDR tail here, Core's display composition runs later.
 
 // "SMAA_T2X" 1 is Mirror's Edge's SMAA T2x (the "MOHA SMAA T2x ..." passes in main.cpp), on the upscalers' motion vectors. The
 // scene jitters by a quarter pixel diagonally in two phases. The blending weights take the phase's area texture
@@ -57,12 +57,12 @@ cbuffer SmaaMetricsCB : register(b1)
 
 // SMAAEdgeDetection: tex0 is the gamma encoded graded canvas, tex1 the predication edge-ness (a null texture reads 0,
 // with a scale of 1 for the plain ULTRA threshold).
-// SMAANeighborhoodBlending: tex0 is the linear copy and tex1 the blend weights, re-encoded to the canvas' gamma. T2x's
-// resolve writes alpha 1 like the final passes, never its velocity length (1x keeps the snapshot's alpha, bit identical).
+// SMAANeighborhoodBlending: tex0 is the same canvas (gamma 2.2 decode) and tex1 the blend weights, re-encoded to the canvas'
+// gamma. T2x's resolve writes alpha 1 like the final passes, never its velocity length (1x keeps the snapshot's alpha).
+#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR 1
+#define SMAA_NEIGHBORHOOD_ENCODE(rgb)     linear_to_gamma(rgb, GCT_MIRROR)
 #if SMAA_T2X
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color = float4(linear_to_gamma(color.rgb, GCT_MIRROR), 1.0);
-#else
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.rgb = linear_to_gamma(color.rgb, GCT_MIRROR);
+#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.a = 1.0;
 #endif
 
 #include "../Includes/SMAA_Passes.hlsl"

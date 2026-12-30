@@ -47,7 +47,7 @@ cbuffer SmaaMetricsCB : register(b1)
 // SMAANeighborhoodBlending: tex0 = the same frame, decoded from gamma 2.2 ("SMAA_Passes.hlsl"'s default decode) and filtered in
 // linear light, tex1 = blendTex; encoded back to gamma 2.2. The alpha is blended as the color (with T2x the velocity length at the
 // resolve).
-#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR         1
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.rgb = linear_to_gamma(color.rgb, GCT_MIRROR);
+#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR 1
+#define SMAA_NEIGHBORHOOD_ENCODE(rgb)     linear_to_gamma(rgb, GCT_MIRROR)
 
 #include "../Includes/SMAA_Passes.hlsl"

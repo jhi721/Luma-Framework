@@ -31,7 +31,7 @@ void RegisterResources()
    using namespace Resources::Database;
    for (const std::string name : {"smaa_area_tex", "smaa_area_tex_sharp_u", "smaa_search_tex"})
       Register({.name_hash = Utils::Hash::Name(name), .name = name, .kind = Kind::Texture, .file = name + ".dds"});
-   for (const std::string name : {"smaa_edges", "smaa_weights", "smaa_source", "smaa_edge_source", "smaa_predication", "smaa_velocity"})
+   for (const std::string name : {"smaa_edges", "smaa_weights", "smaa_mask", "smaa_source", "smaa_edge_source", "smaa_predication", "smaa_velocity"})
       Register({.name_hash = Utils::Hash::Name(name), .name = name, .kind = Kind::RuntimeTexture, .invalidation = Invalidation::SwapchainResize | Invalidation::RenderResolutionChange | Invalidation::Idle});
    if (!features.t2x)
       return;

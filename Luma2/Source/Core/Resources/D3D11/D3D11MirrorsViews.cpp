@@ -9,7 +9,6 @@
 #include <optional>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 #include <wrl/client.h>
 
@@ -33,66 +32,15 @@ using Internal::ResourceMirrorState;
 
 struct ViewState
 {
+   static constexpr bool RARE_STATE = true; // Of the objects a game binds
+   static constexpr size_t CACHE_SIZE = 64;
+
    ComPtr<ID3D11View> mirror;
    ID3D11Resource* mirror_resource = nullptr;
    uint64_t generation = 0;
 
    ~ViewState() { CountView(-1); }
 };
-
-struct ResourceViewList
-{
-   std::mutex mutex; // Never held with another
-   ID3D11Resource* resource = nullptr;
-   std::vector<ID3D11View*> views;
-};
-
-struct ResourceViewListOwner
-{
-   std::shared_ptr<ResourceViewList> list;
-
-   ~ResourceViewListOwner()
-   {
-      if (!list)
-         return;
-      std::scoped_lock lock(list->mutex);
-      list->resource = nullptr;
-      list->views.clear();
-   }
-};
-
-struct ViewRegistration
-{
-   std::shared_ptr<ResourceViewList> list;
-   ID3D11View* view = nullptr;
-
-   ~ViewRegistration()
-   {
-      if (!list || !view)
-         return;
-      std::scoped_lock lock(list->mutex);
-      std::erase(list->views, view);
-   }
-};
-
-void RegisterViewResource(ID3D11Resource* resource, ID3D11View* view)
-{
-   if (!resource || !view)
-      return;
-   ResourceViewListOwner* owner = Hooks::Lifetime::GetOrCreateState<ResourceViewListOwner>(resource, [resource] {
-      auto list = std::make_shared<ResourceViewList>();
-      list->resource = resource;
-      return new ResourceViewListOwner(std::move(list));
-   });
-   if (!owner || !owner->list)
-      return;
-   {
-      std::scoped_lock lock(owner->list->mutex);
-      if (std::ranges::find(owner->list->views, view) == owner->list->views.end())
-         owner->list->views.push_back(view);
-   }
-   Hooks::Lifetime::SetState<ViewRegistration>(view, owner->list, view);
-}
 
 template <typename Desc>
 Desc ToBaseDesc(const auto& desc1)
@@ -193,7 +141,6 @@ View* CreateMirroredView(ID3D11Device* device, ID3D11Resource* resource, const D
    }
    View* raw = static_cast<View*>(mirror_view.Get());
    LinkOriginal<ID3D11View>(mirror_view.Get(), view);
-   RegisterViewResource(state->mirror.Get(), mirror_view.Get());
    CountView(1);
    Hooks::Lifetime::SetState<ViewState>(view, std::move(mirror_view), state->mirror.Get(), state->generation);
    return raw;
@@ -211,7 +158,7 @@ View* CreateMirrorViewLazily(View* view)
    // Another thread's would destroy the one just returned
    static std::mutex creating;
    std::scoped_lock lock(creating);
-   if (const ViewState* existing = Hooks::Lifetime::GetState<ViewState>(view); existing && existing->mirror_resource == state->mirror.Get() && existing->generation == state->generation)
+   if (const ViewState* existing = Hooks::Lifetime::GetStateCached<ViewState>(view); existing && existing->mirror_resource == state->mirror.Get() && existing->generation == state->generation)
       return static_cast<View*>(existing->mirror.Get());
    ComPtr<ID3D11Device> device;
    view->GetDevice(&device);
@@ -264,7 +211,7 @@ View* FindMirrorViewImpl(ID3D11DeviceContext* context, View* view)
    if (!view)
       return nullptr;
    const bool scaled_mirrors_needed = Scaling::IsNeeded() && Scaling::GetOptions().mode == Scaling::Mode::ResourcesAndViewports;
-   const ViewState* state = Hooks::Lifetime::GetState<ViewState>(view);
+   const ViewState* state = Hooks::Lifetime::GetStateCached<ViewState>(view);
    if (state)
    {
       // Verify the underlying mirror wasn't invalidated/recreated (only possible when scaling is active)
@@ -314,7 +261,6 @@ bool Swap(ID3D11DeviceContext* context, View** views, UINT count)
 template <typename Desc, typename View>
 const Desc* UpgradeCreatedView(ID3D11Device* device, ID3D11Resource* resource, const Desc* desc, View* view, Desc& game_desc)
 {
-   RegisterViewResource(resource, view);
    CreateMirroredView(device, resource, desc, view);
    const DXGI_FORMAT format = std::exchange(game_view_format, DXGI_FORMAT_UNKNOWN);
    if (!desc || format == DXGI_FORMAT_UNKNOWN)
@@ -614,35 +560,15 @@ ID3D11View* FindOriginalView(ID3D11View* mirror_view)
    return FindLinkedOriginal(mirror_view);
 }
 
-void TrackView(ID3D11Resource* resource, ID3D11View* view)
-{
-   RegisterViewResource(resource, view);
-}
-
 ID3D11Resource* GetViewResource(ID3D11View* view)
 {
    if (!view)
       return nullptr;
-   if (const ViewRegistration* registration = Hooks::Lifetime::GetState<ViewRegistration>(view); registration && registration->list)
-   {
-      std::scoped_lock lock(registration->list->mutex);
-      if (registration->list->resource)
-         return registration->list->resource;
-   }
-   ComPtr<ID3D11Resource> resource;
+   ID3D11Resource* resource = nullptr;
    view->GetResource(&resource);
-   return resource.Get();
-}
-
-std::vector<ID3D11View*> GetResourceViews(ID3D11Resource* resource)
-{
-   if (!resource)
-      return {};
-   const ResourceViewListOwner* owner = Hooks::Lifetime::GetState<ResourceViewListOwner>(resource);
-   if (!owner || !owner->list)
-      return {};
-   std::scoped_lock lock(owner->list->mutex);
-   return owner->list->views;
+   if (resource)
+      resource->Release(); // The view holds it
+   return resource;
 }
 } // namespace D3D11
 } // namespace Mirrors

@@ -1,7 +1,9 @@
 #include "DeviceData/DeviceData.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
+#include <utility>
 
 #include <Windows.h>
 
@@ -43,16 +45,16 @@ void RescaleJitter(Camera& camera, uint2 previous, uint2 current)
 }
 
 DeviceTable<DeviceData> device_table;
+std::atomic<uint64_t> last_draw_info_version = 0;
 } // namespace
 
-DeviceData::DeviceData(Device device, const Resolutions& resolutions) : device(device), frame{.resolutions = resolutions}
+DeviceData::DeviceData(Device device, const Resolutions& resolutions) : device(device), frame{.resolutions = resolutions}, draw_info_version(++last_draw_info_version)
 {
 }
 
 Resolutions DeviceData::GetResolutions() const
 {
-   const std::shared_lock lock(frame_mutex);
-   return frame.resolutions;
+   return GetDrawFrameInfo().resolutions;
 }
 
 FrameInfo DeviceData::GetFrameInfo() const
@@ -84,8 +86,25 @@ void DeviceData::SetPresentedFrame(const FrameInfo& tagged, bool at_once)
 
 DrawFrameInfo DeviceData::GetDrawFrameInfo() const
 {
-   const std::shared_lock lock(frame_mutex);
-   return {frame.resolutions, passes[static_cast<uint32_t>(PassMarker::Sr)]};
+   struct Last
+   {
+      uint64_t version = 0;
+      DrawFrameInfo info;
+   };
+
+   // Every draw asks, on every recording thread: each keeps a copy until something changes
+   thread_local Last last;
+   if (last.version != draw_info_version.load(std::memory_order_acquire))
+   {
+      const std::shared_lock lock(frame_mutex);
+      last = {draw_info_version.load(std::memory_order_relaxed), {frame.resolutions, passes[static_cast<uint32_t>(PassMarker::Sr)]}};
+   }
+   return last.info;
+}
+
+void DeviceData::BumpDrawInfo()
+{
+   draw_info_version.store(++last_draw_info_version, std::memory_order_release);
 }
 
 void DeviceData::SetCamera(const Camera& camera)
@@ -104,7 +123,8 @@ void DeviceData::SetFrameCamera(const Camera& camera)
 void DeviceData::MarkPass(PassMarker marker)
 {
    const std::unique_lock lock(frame_mutex);
-   passes[static_cast<uint32_t>(marker)] = true;
+   if (!std::exchange(passes[static_cast<uint32_t>(marker)], true))
+      BumpDrawInfo();
 }
 
 void DeviceData::MarkPass(uint64_t hash)
@@ -138,6 +158,7 @@ void DeviceData::SetOutputResolution(uint2 size)
       if (resolutions.render != size)
          RescaleJitter(frame.camera, resolutions.render, size);
       resolutions = {size, size, size, size, resolutions.display};
+      BumpDrawInfo();
       Resources::LumaCBuffers::BumpSettingsStamp();
    }
    if (output_changed)
@@ -152,6 +173,7 @@ void DeviceData::SetSwapchainResolution(uint2 swapchain, uint2 display)
       return;
    resolutions.swapchain = swapchain;
    resolutions.display = display;
+   BumpDrawInfo();
    Resources::LumaCBuffers::BumpSettingsStamp();
 }
 
@@ -168,6 +190,7 @@ void DeviceData::SetRenderResolution(uint2 size, const Camera* camera)
          RescaleJitter(frame.camera, resolutions.render, size);
       resolutions.previous_render = resolutions.render;
       resolutions.render = size;
+      BumpDrawInfo();
       Resources::LumaCBuffers::BumpSettingsStamp();
    }
    Resources::Database::Invalidate(device, Resources::Database::Invalidation::RenderResolutionChange);
@@ -177,6 +200,7 @@ void DeviceData::SetRenderRange(const std::optional<RenderSizeRange>& range)
 {
    const std::unique_lock lock(frame_mutex);
    frame.resolutions.render_range = range;
+   BumpDrawInfo();
 }
 
 void DeviceData::AdvanceFrame()
@@ -191,6 +215,7 @@ void DeviceData::AdvanceFrame()
    }
    last_present_qpc = now;
    passes.fill(false);
+   BumpDrawInfo();
    custom_passes.clear();
    frame.camera.camera_cut = false;
    presented.reset();

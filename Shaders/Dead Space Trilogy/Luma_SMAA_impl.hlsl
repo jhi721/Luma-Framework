@@ -47,8 +47,8 @@ cbuffer SmaaMetricsCB : register(b1)
 // SMAAEdgeDetection: tex0 = the encoded frame, tex1 = the predication edge-ness in [0,1] (null: reads 0, scale 1)
 // SMAANeighborhoodBlending: tex0 = the same frame, filtered in linear light, tex1 = blendTex; encoded back as it came (a uniform
 // branch). The alpha is blended as the color (with T2x the velocity length at the resolve).
-#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR         1
-#define SMAA_NEIGHBORHOOD_DECODE(rgb)             (smaa_metrics.predication.y != 0.0 ? gamma_sRGB_to_linear(rgb, GCT_MIRROR) : gamma_to_linear(rgb, GCT_MIRROR))
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.rgb = (smaa_metrics.predication.y != 0.0 ? linear_to_sRGB_gamma(color.rgb, GCT_MIRROR) : linear_to_gamma(color.rgb, GCT_MIRROR));
+#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR 1
+#define SMAA_NEIGHBORHOOD_DECODE(rgb)     (smaa_metrics.predication.y != 0.0 ? gamma_sRGB_to_linear(rgb, GCT_MIRROR) : gamma_to_linear(rgb, GCT_MIRROR))
+#define SMAA_NEIGHBORHOOD_ENCODE(rgb)     (smaa_metrics.predication.y != 0.0 ? linear_to_sRGB_gamma(rgb, GCT_MIRROR) : linear_to_gamma(rgb, GCT_MIRROR))
 
 #include "../Includes/SMAA_Passes.hlsl"

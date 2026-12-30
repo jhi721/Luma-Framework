@@ -85,6 +85,8 @@ struct RingBlock final : IUnknown
 // In the heap's private data
 struct Tail
 {
+   static constexpr size_t CACHE_SIZE = 64;
+
    uint32_t game_size = 0;
    D3D12_CPU_DESCRIPTOR_HANDLE cpu = {}; // The tail's first descriptor
    D3D12_GPU_DESCRIPTOR_HANDLE gpu = {};
@@ -204,7 +206,7 @@ void Track(ID3D12Device* device, ID3D12DescriptorHeap* heap, const D3D12_DESCRIP
 
 std::optional<uint32_t> GetGameSize(ID3D12DescriptorHeap* heap)
 {
-   const Tail* tail = heap ? Hooks::Lifetime::GetState<Tail>(heap) : nullptr;
+   const Tail* tail = heap ? Hooks::Lifetime::GetStateCached<Tail>(heap) : nullptr;
    if (!tail)
       return std::nullopt;
    return tail->game_size;
@@ -213,7 +215,7 @@ std::optional<uint32_t> GetGameSize(ID3D12DescriptorHeap* heap)
 D3D12_GPU_DESCRIPTOR_HANDLE GetRange(ID3D12DescriptorHeap* heap, uint32_t offset, uint32_t count, uint32_t key,
    const std::function<void(D3D12_CPU_DESCRIPTOR_HANDLE start, uint32_t increment)>& write)
 {
-   Tail* tail = heap ? Hooks::Lifetime::GetState<Tail>(heap) : nullptr;
+   Tail* tail = heap ? Hooks::Lifetime::GetStateCached<Tail>(heap) : nullptr;
    if (!tail || uint64_t(offset) + count > FIXED_SIZE)
       return {};
    {
@@ -229,7 +231,7 @@ D3D12_GPU_DESCRIPTOR_HANDLE GetRange(ID3D12DescriptorHeap* heap, uint32_t offset
 
 std::optional<RingRange> AllocateRing(ID3D12GraphicsCommandList* command_list, ID3D12DescriptorHeap* heap, uint32_t count)
 {
-   Tail* tail = heap ? Hooks::Lifetime::GetState<Tail>(heap) : nullptr;
+   Tail* tail = heap ? Hooks::Lifetime::GetStateCached<Tail>(heap) : nullptr;
    ListRing* state = Hooks::Lifetime::GetOrCreateStateCached<ListRing>(command_list);
    if (!tail || !tail->ring || !state || count == 0 || count > RING_BLOCK_SIZE)
       return std::nullopt;
@@ -247,7 +249,7 @@ std::optional<RingRange> AllocateRing(ID3D12GraphicsCommandList* command_list, I
 
 void ForgetList(ID3D12GraphicsCommandList* command_list)
 {
-   if (ListRing* state = Hooks::Lifetime::GetState<ListRing>(command_list))
+   if (ListRing* state = Hooks::Lifetime::GetStateCached<ListRing>(command_list))
       *state = {};
 }
 

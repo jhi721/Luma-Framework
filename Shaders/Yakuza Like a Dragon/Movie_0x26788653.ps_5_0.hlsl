@@ -16,7 +16,5 @@ SamplerState s0_s : register(s0);
 [earlydepthstencil] void main(float2 v0 : TEXCOORD0, out float4 o0 : SV_Target0) {
    const float3 color = t0.Sample(s0_s, v0).rgb;
    // sRGB code values, which the present decodes with a 2.2 power, as for ps_ui_movie
-   float3 displayLinear = CanvasToDisplay(gamma_to_linear(saturate(color)));
-   displayLinear = VideoAutoHDR(displayLinear, IsHdr() && LumaSettings.GameSettings.VideoAutoHDREnable > 0.5, LumaSettings.GameSettings.VideoAutoHDRBoost, LumaSettings.GamePaperWhiteNits);
-   o0 = float4(EncodeCanvas(displayLinear), saturate(dot(float4(color, 1.0), cb9[0])));
+   o0 = float4(EncodeMovie(CanvasToDisplay(gamma_to_linear(saturate(color)))), saturate(dot(float4(color, 1.0), cb9[0])));
 }

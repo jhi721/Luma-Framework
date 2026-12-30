@@ -10,7 +10,7 @@
 
 // Draws the game's motion vector draws with last frame's object constants where the engine only has last frame's camera (see
 // "MotionVectorPatches.h"). The game records them on several deferred contexts, one thread each. Constants are copied as the game uploads
-// them, an object is found in last frame by its mesh and its nearest transform, and its copy is bound for the patched vertex shader.
+// them, an object is matched to last frame's by its mesh and nearest transform, and that copy is bound for the patched vertex shader.
 class PreviousPositions
 {
    using Copy = PatchedDraws::ObjectConstants::Copy;
@@ -29,16 +29,16 @@ class PreviousPositions
       Copy wind;
    };
 
-   // The persistent palettes (not dynamic: no upload to copy) come in pairs that swap every frame, by the one bound as the current
+   // The persistent palettes (not dynamic, so there is no upload to copy) come in pairs that swap every frame, keyed by the one bound as current
    using PalettePairs = std::unordered_map<ID3D11Buffer*, std::pair<com_ptr<ID3D11Buffer>, com_ptr<ID3D11Buffer>>>;
 
-   // The map events don't tell the context, but a thread only records one command list at a time
+   // The map events don't name the context, but a thread only records one command list at a time
    static inline thread_local PatchedDraws::ObjectConstants uploads;
 
    std::shared_mutex shaders_mutex;
-   std::unordered_map<uint32_t, VertexShader> shaders; // Their addresses stay
+   std::unordered_map<uint32_t, VertexShader> shaders; // Element addresses are stable, "OnDraw" keeps one after unlocking
 
-   std::mutex frame_mutex;
+   std::shared_mutex frame_mutex;
    PatchedDraws::FrameObjects<Object> objects;
    PalettePairs palette_pairs;
    PalettePairs previous_palette_pairs;
@@ -54,7 +54,7 @@ public:
       PATCHED,
    };
 
-   // Draws of a frame by outcome (development counters)
+   // Draws of a frame by outcome, counted in development builds
    enum Outcome
    {
       OUTCOME_REPLACED,  // Drawn with last frame's object
@@ -68,7 +68,7 @@ public:
 #if DEVELOPMENT
    std::array<std::atomic<uint32_t>, OUTCOME_COUNT> outcomes = {};
    std::array<uint32_t, OUTCOME_COUNT> last_frame_outcomes = {};
-   // Draws recorded in a command list started before the last present: they'd be matched with their own frame
+   // Draws recorded in a command list started before the last present, which get matched with their own frame
    std::atomic<uint32_t> misplaced = 0;
    uint32_t last_frame_misplaced = 0;
    std::atomic<uint32_t> frame = 1;
@@ -76,37 +76,44 @@ public:
 #endif
 
 private:
-   // An object moving more than this in a frame (meters) is another one, or it was teleported
-   static constexpr float max_motion = 2.f;
+   // An object moving more than this in a frame (meters) is another one, or was teleported
+   static constexpr float MAX_MOTION = 2.f;
 
    static com_ptr<ID3D11Buffer> GetPalettePair(const PalettePairs& pairs, const PalettePairs& previous_pairs, ID3D11Buffer* palette)
    {
-      if (const auto pair = pairs.find(palette); pair != pairs.end())
-         return pair->second.second;
+      if (const auto it = pairs.find(palette); it != pairs.end())
+      {
+         const auto& [bound, other] = it->second;
+         return other;
+      }
       // Not drawn yet this frame: last frame the two were the other way around
-      const auto pair = std::ranges::find_if(previous_pairs, [&](const auto& entry)
-         { return entry.second.second.get() == palette; });
-      return (pair != previous_pairs.end() ? pair->second.first : com_ptr<ID3D11Buffer>());
+      for (const auto& [key, pair] : previous_pairs)
+      {
+         const auto& [bound, other] = pair;
+         if (other.get() == palette)
+            return bound;
+      }
+      return {};
    }
 
    static bool IsTooFar(const PatchedDraws::ObjectTransform& a, const PatchedDraws::ObjectTransform& b)
    {
-      // Rows of a column vector matrix: the translation is each one's last value
+      // Rows of a column vector matrix, the translation is the last value of each
       float distance = 0.f;
       for (const size_t i : {3, 7, 11})
       {
          distance += (a[i] - b[i]) * (a[i] - b[i]);
       }
-      return !(distance <= max_motion * max_motion);
+      return !(distance <= MAX_MOTION * MAX_MOTION);
    }
 
    // Binds last frame's constants if the draw needs them
    Outcome BindPrevious(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, const MotionVectorPatches::PreviousPositionPatch& patch, uint64_t key)
    {
       using namespace MotionVectorPatches;
-      static_assert(object_slot == wind_slot + 1 && engine_previous_slot == wind_slot + 2 && flags_slot == wind_slot + 4);
+      static_assert(OBJECT_SLOT == WIND_SLOT + 1 && ENGINE_PREVIOUS_SLOT == WIND_SLOT + 2 && FLAGS_SLOT == WIND_SLOT + 4);
       com_ptr<ID3D11Buffer> buffers[5];
-      native_device_context->VSGetConstantBuffers(wind_slot, 5, &buffers[0]);
+      native_device_context->VSGetConstantBuffers(WIND_SLOT, 5, &buffers[0]);
       ID3D11Buffer* const object_buffer = buffers[1].get();
 
       bool engine_palette = false;
@@ -117,7 +124,7 @@ private:
             return OUTCOME_NO_UPLOAD;
          uint32_t value;
          std::memcpy(&value, flags->data(), sizeof(value));
-         engine_palette = (value & engine_previous_flag) != 0;
+         engine_palette = (value & ENGINE_PREVIOUS_FLAG) != 0;
       }
 
       Object object;
@@ -150,7 +157,7 @@ private:
       Copy previous_wind;
       PatchedDraws::PreviousConstants* constants;
       {
-         const std::lock_guard lock(frame_mutex);
+         const std::unique_lock lock(frame_mutex);
          if (engine_palette && object_buffer)
          {
             palette_pairs.try_emplace(object_buffer, object_buffer, palette.get());
@@ -185,9 +192,9 @@ private:
          constants = &previous_constants[std::this_thread::get_id()];
       }
 
-      constexpr std::pair<uint32_t, uint32_t> slots[] = {{object_slot, previous_object_slot}, {wind_slot, previous_wind_slot}};
+      constexpr std::pair<uint32_t, uint32_t> slots[] = {{OBJECT_SLOT, PREVIOUS_OBJECT_SLOT}, {WIND_SLOT, PREVIOUS_WIND_SLOT}};
       const std::vector<uint8_t>* const data[] = {previous_object.get(), previous_wind.get()};
-      ID3D11Buffer* const fallbacks[] = {palette ? palette.get() : object_buffer, buffers[0].get()};
+      ID3D11Buffer* const fallbacks[] = {(palette ? palette.get() : object_buffer), buffers[0].get()};
       constants->Bind(native_device, native_device_context, slots, data, fallbacks, "YLAD");
       return palette ? OUTCOME_PALETTE : OUTCOME_REPLACED;
    }
@@ -210,7 +217,7 @@ public:
    }
 #endif
 
-   // The bytes last uploaded to the buffer by this thread's command list, null if not seen (the first draw with a buffer registers it)
+   // The bytes last uploaded to the buffer by this thread's command list, null if not seen yet (the first draw with a buffer registers it)
    static Copy GetUpload(ID3D11Buffer* buffer, size_t size = 0)
    {
       if (!buffer)
@@ -261,11 +268,11 @@ public:
 #endif
    }
 
-   // Binds the patched vertex shader or the game's one back, for every draw of a patchable one: the last draw of the context may have left
-   // either bound. "get_code" returns the bytecode of a shader seen for the first time (empty if unknown). "added_position": the patch for
-   // a shader without a previous clip position, whose patched pixel or geometry shaders need its outputs: it's always bound while active,
-   // with the current constants as last frame's where none were found (no object motion). The grass draws with last frame's instances
-   // only if they're bound ("previous_grass_instances_slot").
+   // Binds the patched vertex shader or the game's one back for every draw of a patchable one, as the last draw of the context may have
+   // left either bound. "get_code" returns the bytecode of a shader seen for the first time (empty if unknown). "added_position" is the patch
+   // for a shader without a previous clip position, whose patched pixel or geometry shaders need its outputs. That one is always bound while
+   // active, with the current constants as last frame's where none were found (no object motion). The grass only draws with last frame's
+   // instances when they are bound in "PREVIOUS_GRASS_INSTANCES_SLOT".
    template <typename GetCode>
    Bound OnDraw(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, uint32_t shader_hash, ID3D11VertexShader* game_shader, MotionVectorPatches::AddedPreviousPosition added_position, const DrawDispatchData& draw, GetCode&& get_code)
    {
@@ -306,7 +313,7 @@ public:
       if (vertex_shader->patch.previous_instances)
       {
          com_ptr<ID3D11ShaderResourceView> previous_instances;
-         native_device_context->VSGetShaderResources(MotionVectorPatches::previous_grass_instances_slot, 1, &previous_instances);
+         native_device_context->VSGetShaderResources(MotionVectorPatches::PREVIOUS_GRASS_INSTANCES_SLOT, 1, &previous_instances);
          has_previous_instances = previous_instances != nullptr;
       }
       if (active && has_previous_instances)
@@ -333,11 +340,11 @@ public:
             using namespace MotionVectorPatches;
             com_ptr<ID3D11Buffer> object;
             com_ptr<ID3D11Buffer> wind;
-            native_device_context->VSGetConstantBuffers(object_slot, 1, &object);
-            native_device_context->VSGetConstantBuffers(wind_slot, 1, &wind);
+            native_device_context->VSGetConstantBuffers(OBJECT_SLOT, 1, &object);
+            native_device_context->VSGetConstantBuffers(WIND_SLOT, 1, &wind);
             ID3D11Buffer* const current[] = {object.get(), wind.get()};
-            native_device_context->VSSetConstantBuffers(previous_object_slot, 1, &current[0]);
-            native_device_context->VSSetConstantBuffers(previous_wind_slot, 1, &current[1]);
+            native_device_context->VSSetConstantBuffers(PREVIOUS_OBJECT_SLOT, 1, &current[0]);
+            native_device_context->VSSetConstantBuffers(PREVIOUS_WIND_SLOT, 1, &current[1]);
             patched = true;
          }
 #if DEVELOPMENT
@@ -357,10 +364,10 @@ public:
       return (patched ? Bound::PATCHED : Bound::GAME);
    }
 
-   // "enabled": the frame had a scene whose motion vectors are read
+   // "enabled" means the frame had a scene whose motion vectors are read
    void OnPresent(bool enabled)
    {
-      const std::lock_guard lock(frame_mutex);
+      const std::unique_lock lock(frame_mutex);
       objects.EndFrame(enabled);
       previous_palette_pairs = std::exchange(palette_pairs, {});
       active = enabled;

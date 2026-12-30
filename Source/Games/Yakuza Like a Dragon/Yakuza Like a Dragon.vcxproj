@@ -323,6 +323,7 @@
   <ItemGroup>
     <ClCompile Include="..\..\Core\unity_build.cpp" />
     <ClCompile Include="main.cpp" />
+    <ClInclude Include="Canvas.h" />
     <ClInclude Include="MotionVectorPatches.h" />
     <ClInclude Include="PreviousPositions.h" />
   </ItemGroup>

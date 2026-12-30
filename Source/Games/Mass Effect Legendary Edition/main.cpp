@@ -141,7 +141,7 @@ static float g_rcas_sharpness = 0.f; // RCAS on the SMAA or DLSS / FSR output (0
 // SMAA's, RCAS's and XeGTAO's resources go after this many presents without them (menus still run SMAA under an upscaler)
 static constexpr uint32_t smaa_idle_release_frames = 600;
 
-// SMAA's depth predication ("Luma_MELE_SMAAPredication.hlsl"), off for A/Bs only.
+// SMAA's depth predication, off for A/Bs only.
 #if DEVELOPMENT
 static bool g_smaa_predication = true;
 #else
@@ -890,14 +890,6 @@ struct MassEffectGameDeviceData final : public GameDeviceData
    // R24 scene depth captured from motion-blur tonemap permutations for SMAA predication.
    ComPtr<ID3D11ShaderResourceView> srv_depth;
 
-   // SMAA's predication: the edge-ness of "srv_depth" at the post buffer's size (no views if its creation failed)
-   struct SMAAPredicationTarget
-   {
-      com_ptr<ID3D11UnorderedAccessView> uav;
-      com_ptr<ID3D11ShaderResourceView> srv;
-      uint32_t w = 0, h = 0;
-   } smaa_predication;
-
    // SMAA b1: target metrics followed by the predication scale.
    com_ptr<ID3D11Buffer> cb_smaa_metrics;
 
@@ -1254,7 +1246,6 @@ class MassEffectLE final : public Game
    static constexpr uint32_t kNameBloomPrefilterPS = CompileTimeStringHash("Bloom Prefilter PS");
    static constexpr uint32_t kNameBloomDownsamplePS = CompileTimeStringHash("Bloom Downsample PS");
    static constexpr uint32_t kNameBloomUpsamplePS = CompileTimeStringHash("Bloom Upsample PS");
-   static constexpr uint32_t kNameSMAAPredicationCS = CompileTimeStringHash("MELE SMAA Predication CS");
    static constexpr uint32_t kNameGTAOPrefilterCS = CompileTimeStringHash("MELE XeGTAO Prefilter Depths CS");
    static constexpr uint32_t kNameGTAOMainPassCS = CompileTimeStringHash("MELE XeGTAO Main Pass CS");
    static constexpr uint32_t kNameGTVBAOMainPassCS = CompileTimeStringHash("MELE GT-VBAO Main Pass CS");
@@ -2945,7 +2936,6 @@ public:
             } }});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.input", smaa_input.tex),
          MCP_GAME_TEXTURE("smaa.output", smaa_out.tex),
-         MCP_GAME_TEXTURE("smaa.predication", smaa_predication.srv),
          MCP_GAME_TEXTURE("rcas.output", rcas_out.tex),
          MCP_GAME_TEXTURE("gtao.depth_mips", tex_gtao_depth_mips),
          MCP_GAME_TEXTURE("gtao.working0", tex_gtao_working[0]),
@@ -2988,9 +2978,6 @@ public:
 
       // Core registers SMAA through ENABLE_SMAA; its neighborhood blend filters the gamma post buffer in linear light.
       // Core registers RCAS through ENABLE_RCAS, and DrawRCAS draws it afterwards.
-      // SMAA's depth predication is this game's own pass ("RunSMAAResolve").
-      native_shaders_definitions.emplace(kNameSMAAPredicationCS,
-         ShaderDefinition{"Luma_MELE_SMAAPredication", reshade::api::pipeline_subobject_type::compute_shader});
 
       // Four XeGTAO compute entries share one source; XE_GTAO_FINAL_APPLY selects the game's R8_UNORM target.
       native_shaders_definitions.emplace(kNameGTAOPrefilterCS,
@@ -3782,25 +3769,13 @@ public:
 
       // Predication requires current, same-sized depth; otherwise a null texture and scale 1 select plain ULTRA.
       bool depth_ok = false;
-      if (smaa && g_smaa_predication && gd->srv_depth && HasShaders(device_data.native_compute_shaders, kNameSMAAPredicationCS))
+      if (smaa && g_smaa_predication && gd->srv_depth)
       {
          uint4 depth_size{};
          DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
          GetResourceInfo(gd->srv_depth.get(), depth_size, depth_format);
          depth_ok = (depth_size.x == w && depth_size.y == h);
       }
-      if (depth_ok && (gd->smaa_predication.w != w || gd->smaa_predication.h != h))
-      {
-         gd->smaa_predication = {.w = w, .h = h};
-         const D3D11_TEXTURE2D_DESC desc = {.Width = w, .Height = h, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_R16_FLOAT, .SampleDesc = {.Count = 1}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS};
-         com_ptr<ID3D11Texture2D> texture;
-         if (SUCCEEDED(native_device->CreateTexture2D(&desc, nullptr, &texture)))
-         {
-            native_device->CreateUnorderedAccessView(texture.get(), nullptr, &gd->smaa_predication.uav);
-            native_device->CreateShaderResourceView(texture.get(), nullptr, &gd->smaa_predication.srv);
-         }
-      }
-      depth_ok &= gd->smaa_predication.uav && gd->smaa_predication.srv;
 
       // The SMAA shaders can be missing during async loading or a live reload.
       if (smaa && !HasSMAAShaders(device_data))
@@ -3842,30 +3817,10 @@ public:
       if (smaa)
       {
          gd->smaa_frame = cb_luma_global_settings.FrameIndex;
-         if (depth_ok)
-         {
-            // Without the render targets: were the depth still bound as the DSV, D3D11 would silently null its SRV here
-            com_ptr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-            com_ptr<ID3D11DepthStencilView> dsv;
-            native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &rtvs[0], &dsv);
-            native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
-
-            ID3D11UnorderedAccessView* const predication_uav = gd->smaa_predication.uav.get();
-            ID3D11ShaderResourceView* const depth_srv = gd->srv_depth.get();
-            native_device_context->CSSetUnorderedAccessViews(0, 1, &predication_uav, nullptr);
-            native_device_context->CSSetShaderResources(0, 1, &depth_srv);
-            native_device_context->CSSetShader(device_data.native_compute_shaders.at(kNameSMAAPredicationCS).get(), nullptr, 0);
-            native_device_context->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
-            // SMAA reads it next ("resolve_compute_state" restores the rest)
-            ID3D11UnorderedAccessView* const null_uav = nullptr;
-            native_device_context->CSSetUnorderedAccessViews(0, 1, &null_uav, nullptr);
-
-            native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, reinterpret_cast<ID3D11RenderTargetView* const*>(&rtvs[0]), dsv.get());
-         }
          // The snapshot for both the edge detection (gamma) and the blend (filtered in linear light, Luma_SMAA_impl.hlsl)
          DrawSMAA(native_device, native_device_context, device_data,
             smaa_into_temp ? gd->smaa_out.rtv.get() : color_rtv.get(), gd->smaa_input.srv.get(), gd->smaa_input.srv.get(),
-            depth_ok ? gd->smaa_predication.srv.get() : nullptr /*predication*/, gd->cb_smaa_metrics.get());
+            depth_ok ? gd->srv_depth.get() : nullptr /*predication*/, gd->cb_smaa_metrics.get());
       }
 
       // Optional RCAS on the SMAA (or upscaled) output, into the post buffer (or a temp copied into it)
@@ -4214,7 +4169,6 @@ public:
       if (cb_luma_global_settings.FrameIndex - gd.smaa_frame > smaa_idle_release_frames)
       {
          ReleaseSMAAIntermediates(device_data);
-         gd.smaa_predication = {};
       }
       if (gd.smaa_out.tex && cb_luma_global_settings.FrameIndex - gd.smaa_out_frame > smaa_idle_release_frames)
       {

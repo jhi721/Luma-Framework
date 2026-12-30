@@ -3,8 +3,8 @@
 // swapchain), before DoF, distortion and the UI. It adds to the game's MSAA rather than replacing an AA pass; an upscaler replaces it.
 // The canvas holds gamma-encoded, display-mapped HDR, so values above 1 occur; edge detection runs on it, neighborhood blending
 // filters it in linear light, then re-encodes.
-// Predication uses plane-deviation edge-ness in [0,1] of the game's R24 scene depth (Luma_SR3_SMAAPredication); main.cpp
-// passes a null texture and scale 1 (plain ULTRA) without it. No SMAAGather: SMAA point-samples the three neighbours.
+// Predication uses plane-deviation edge-ness in [0,1] of the game's R24 scene depth (non-reversed, sky = 1), which the edge detection
+// reads itself (Includes/DepthEdges.hlsl); main.cpp passes a null texture and scale 1 (plain ULTRA) without it.
 
 #include "Includes/Common.hlsl"
 
@@ -31,20 +31,22 @@
 #define SMAA_PREDICATION_THRESHOLD 0.5                  // Midpoint of the [0,1] edge-ness signal
 #define SMAA_PREDICATION_STRENGTH  0.5
 
-// Edge detection: tex0 = colorTexGamma (gamma canvas snapshot), tex1 = predication edge-ness (may be null)
+// Edge detection: tex0 = colorTexGamma (gamma canvas snapshot), tex1 = the scene depth (may be null)
 // Neighborhood blending: tex0 = colorTex (the same snapshot, filtered in linear light), tex1 = blendTex. Re-encode to the canvas'
 // gamma.
 #define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR 1
+#define SMAA_NEIGHBORHOOD_ENCODE(rgb)     linear_to_gamma(rgb, GCT_MIRROR)
 #if SMAA_T2X
 // At the resolve: tex3 = the composite snapshot (the colorTex above). The composite writes the scene's alpha; it is kept from there,
 // never the velocity length the T2x frames hold in alpha.
 Texture2D tex3 : register(t3);
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color = float4(linear_to_gamma(color.rgb, GCT_MIRROR), tex3.Load(int3(position.xy, 0)).a);
-#else
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.rgb = linear_to_gamma(color.rgb, GCT_MIRROR);
+#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.a = tex3.Load(int3(position.xy, 0)).a;
 #endif
 // The predication signal above is a one-sided edge-ness; morphological edge suppression in place of the local contrast
 // adaptation (both in SMAA_Passes.hlsl / SMAA.hlsl). main.cpp also sets SMAA_SMOOTH_U_SHAPES 0.
 #define SMAA_PREDICATION_EDGENESS           1
 #define SMAA_MORPHOLOGICAL_EDGE_SUPPRESSION 1
+// Predication: the edge detection computes the edge-ness from the depth itself, for the pixels with a color difference only
+#define SMAA_PREDICATION_EDGENESS_SAMPLE(tex, texcoord) DepthPredicationEdgenessGather(tex, PointSampler, texcoord, SMAA_RT_METRICS.xy, false)
+#include "../Includes/DepthEdges.hlsl"
 #include "../Includes/SMAA_Passes.hlsl"

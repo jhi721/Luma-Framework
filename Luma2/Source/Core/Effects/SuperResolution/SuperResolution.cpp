@@ -301,6 +301,14 @@ void Register()
          .is_visible = []() { return options.enable && IsWanted(Type::LumaTaa); },
       },
       Settings::Setting{
+         .key = Effects::SR::Keys::SR_LUMA_TAA_REDUCE_HIGHLIGHT_FLICKER.key,
+         .label = "Luma TAA Reduce Highlight Flicker",
+         .tooltip = "Steadies bright highlights on thin details like wires, poles and edges, but makes them dimmer.\nOnly works at native resolution (100% render scale).",
+         .section = Settings::Section::SuperResolution,
+         .default_value = false,
+         .is_visible = []() { return options.enable && IsWanted(Type::LumaTaa); },
+      },
+      Settings::Setting{
          .key = Effects::SR::Keys::SR_VELOCITY_FACTOR.key,
          .label = "FSR Motion Vector Scale",
          .tooltip = "FSR 3 temporal stability factor for bright pixels (0 = more stable, 1 = default).",

@@ -8,9 +8,8 @@
 #include <span>
 #include <vector>
 
-#include <wrl/client.h>
-
 #include "Draw/D3D12/D3D12Draw.hpp"
+#include "Hooks/D3D12/D3D12Lifetime.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/ObjectLifetime.hpp"
 #include "Resources/ResourceChains.hpp"
@@ -19,8 +18,6 @@
 #include "Resources/ResourceUpgrades.hpp"
 #include "Shaders/D3D12/D3D12Variants.hpp"
 #include "Utils/DXGI/DXGIFormat.hpp"
-
-using Microsoft::WRL::ComPtr;
 
 namespace Luma {
 namespace Resources {
@@ -75,7 +72,7 @@ ID3D12Resource* ResolveOriginalResource(uint64_t handle)
 {
    if (ID3D12Resource* res = Internal::FindUnmirroredViewResource(handle))
       return res;
-   if (const std::shared_ptr<Slot> slot = Internal::FindSlot(handle); slot && !slot->sampler)
+   if (const Slot* slot = Internal::FindSlot(handle); slot && !slot->sampler)
       return slot->original_resource;
    return nullptr;
 }
@@ -98,7 +95,7 @@ void SwapRenderTargets(ID3D12GraphicsCommandList* command_list, UINT count, cons
    Math::uint2 depth_size = {}; // The bound mip's, of a scaled one
    if (depth_stencil && Internal::entry_count.load(std::memory_order_relaxed) != 0)
    {
-      if (const std::shared_ptr<Slot> slot = Internal::FindSlot(depth_stencil->ptr))
+      if (const Slot* slot = Internal::FindSlot(depth_stencil->ptr))
       {
          thread_local D3D12_CPU_DESCRIPTOR_HANDLE depth;
          depth.ptr = SIZE_T(slot->handle);
@@ -140,7 +137,7 @@ void SwapRenderTargets(ID3D12GraphicsCommandList* command_list, UINT count, cons
          list_state->game_render_targets[i] = game_handle;
       swapped[i] = game_handle;
       Math::uint2 sz = {};
-      if (const std::shared_ptr<Slot> slot = Internal::FindSlot(swapped[i].ptr))
+      if (const Slot* slot = Internal::FindSlot(swapped[i].ptr))
       {
          swapped[i].ptr = SIZE_T(slot->handle);
          formats.render_targets[i] = slot->format;
@@ -249,17 +246,17 @@ void RecordViewports(ID3D12GraphicsCommandList* command_list, UINT& count, const
    thread_local std::array<D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> scaled;
    if (Scaling::GetOptions().mode == Scaling::Mode::ViewportsOnly)
    {
-      ComPtr<ID3D12Device> device;
-      if (FAILED(command_list->GetDevice(IID_PPV_ARGS(&device))))
+      ID3D12Device* device = Hooks::Lifetime::D3D12::GetDevice(command_list);
+      if (!device)
          return;
-      if (Scaling::CheckCrossThreadOverlap(device.Get()))
+      if (Scaling::CheckCrossThreadOverlap(device))
       {
          state->scaling.cross_thread_overlap = true;
          return;
       }
-      if (!Scaling::IsActiveOnCurrentThread(device.Get()))
+      if (!Scaling::IsActiveOnCurrentThread(device))
          return;
-      const Math::uint2 target = Scaling::GetTargetResolution(device.Get());
+      const Math::uint2 target = Scaling::GetTargetResolution(device);
       if (target.x == 0 || target.y == 0 || (state->rtv0_size.x != 0 && (state->rtv0_size.x != target.x || state->rtv0_size.y != target.y)))
          return;
       const D3D12_VIEWPORT full = {0.f, 0.f, float(target.x), float(target.y), 0.f, 1.f};
@@ -304,17 +301,17 @@ void RecordScissorRects(ID3D12GraphicsCommandList* command_list, UINT& count, co
    thread_local std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> scaled;
    if (Scaling::GetOptions().mode == Scaling::Mode::ViewportsOnly)
    {
-      ComPtr<ID3D12Device> device;
-      if (FAILED(command_list->GetDevice(IID_PPV_ARGS(&device))))
+      ID3D12Device* device = Hooks::Lifetime::D3D12::GetDevice(command_list);
+      if (!device)
          return;
-      if (Scaling::CheckCrossThreadOverlap(device.Get()))
+      if (Scaling::CheckCrossThreadOverlap(device))
       {
          state->scaling.cross_thread_overlap = true;
          return;
       }
-      if (!Scaling::IsActiveOnCurrentThread(device.Get()))
+      if (!Scaling::IsActiveOnCurrentThread(device))
          return;
-      const Math::uint2 target = Scaling::GetTargetResolution(device.Get());
+      const Math::uint2 target = Scaling::GetTargetResolution(device);
       if (target.x == 0 || target.y == 0 || (state->rtv0_size.x != 0 && (state->rtv0_size.x != target.x || state->rtv0_size.y != target.y)))
          return;
       const D3D12_RECT full = {0, 0, LONG(target.x), LONG(target.y)};
@@ -361,9 +358,8 @@ void BindInPlaceTargets(ID3D12GraphicsCommandList* command_list, UINT count, con
       uint64_t increment = 0;
       if (render_targets && single_range && count > 1)
       {
-         ComPtr<ID3D12Device> device;
-         if (SUCCEEDED(command_list->GetDevice(IID_PPV_ARGS(&device))))
-            increment = Internal::GetIncrement(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+         if (ID3D12Device* device = Hooks::Lifetime::D3D12::GetDevice(command_list))
+            increment = Internal::GetIncrement(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
       }
       count = render_targets ? std::min<UINT>(count, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) : 0;
       for (UINT i = 0; i < count; i++)
@@ -467,16 +463,16 @@ void TryQueueDirectChain(ID3D12GraphicsCommandList* command_list, ID3D12Resource
    destination->GetHeapProperties(&props, nullptr);
    const Upgrade::TextureInfo dst_info = Describe(dst_desc, props.Type == D3D12_HEAP_TYPE_DEFAULT);
    const Upgrade::Rules& rules = Upgrade::GetRules();
-   ComPtr<ID3D12Device> device;
-   if (FAILED(command_list->GetDevice(IID_PPV_ARGS(&device))))
+   ID3D12Device* device = Hooks::Lifetime::D3D12::GetDevice(command_list);
+   if (!device)
       return;
    Upgrade::TextureInfo mirror_info = dst_info;
    mirror_info.format = Chains::GetPropagatedFormat(source_mirror->info.format, existing_dst ? existing_dst->info.format : dst_info.format);
-   const Upgrade::FrameState frame_state = GetFrameState(device.Get());
+   const Upgrade::FrameState frame_state = GetFrameState(device);
    const bool source_at_output = source_mirror->is_scaled || (source_mirror->info.width == frame_state.output.x && source_mirror->info.height == frame_state.output.y);
    if (Scaling::IsEnabled() && Scaling::GetOptions().mode == Scaling::Mode::ResourcesAndViewports && !KeepsSize(destination) &&
       Scaling::ShouldScaleTexture(mirror_info, frame_state,
-         {.active = Scaling::IsActiveOnCurrentThread(device.Get()), .from_output_sized_source = source_at_output, .aspect_ratio_pixel_threshold = rules.aspect_ratio_pixel_threshold}))
+         {.active = Scaling::IsActiveOnCurrentThread(device), .from_output_sized_source = source_at_output, .aspect_ratio_pixel_threshold = rules.aspect_ratio_pixel_threshold}))
    {
       const Math::uint2 scaled = Scaling::ComputeScaledSize({mirror_info.width, mirror_info.height}, frame_state.render, frame_state.output);
       mirror_info.width = scaled.x;
@@ -488,7 +484,7 @@ void TryQueueDirectChain(ID3D12GraphicsCommandList* command_list, ID3D12Resource
    if (!(resized && Scaling::CanScaleSameFormat(source_mirror->info, dst_info)) &&
       !Chains::CanPropagate(source_mirror->info, dst_info, rules.aspect_ratio_pixel_threshold))
       return;
-   QueueChainMirror(device.Get(), destination, dst_info, mirror_info, {.kind = Chains::OriginKind::DirectChain});
+   QueueChainMirror(device, destination, dst_info, mirror_info, {.kind = Chains::OriginKind::DirectChain});
 }
 } // namespace Internal
 } // namespace D3D12
@@ -609,8 +605,8 @@ void PrepareDrawOrDispatch(ID3D12GraphicsCommandList* command_list, bool is_disp
    state->scaling.chain_propagated = false;
    state->scaling.cross_thread_overlap = false;
 
-   ComPtr<ID3D12Device> device;
-   if (FAILED(command_list->GetDevice(IID_PPV_ARGS(&device))))
+   ID3D12Device* device = Hooks::Lifetime::D3D12::GetDevice(command_list);
+   if (!device)
       return;
 
    uint32_t shader_hash = 0;
@@ -623,9 +619,9 @@ void PrepareDrawOrDispatch(ID3D12GraphicsCommandList* command_list, bool is_disp
    }
 
    if (scaling_active && shader_hash != 0 && Scaling::ShouldDeactivateAt(shader_hash))
-      Scaling::End(device.Get());
+      Scaling::End(device);
 
-   if (scaling_active && Scaling::CheckCrossThreadOverlap(device.Get()))
+   if (scaling_active && Scaling::CheckCrossThreadOverlap(device))
       state->scaling.cross_thread_overlap = true;
 
    // Seed discovery on bound RTVs: queues PendingChainMirror for next Present (safe across parallel command lists)
@@ -633,9 +629,9 @@ void PrepareDrawOrDispatch(ID3D12GraphicsCommandList* command_list, bool is_disp
    {
       if (const Chains::Seed* seed = Chains::FindSeed(shader_hash))
       {
-         const Upgrade::FrameState frame_state = Internal::GetFrameState(device.Get());
+         const Upgrade::FrameState frame_state = Internal::GetFrameState(device);
          const Upgrade::Rules& rules = Upgrade::GetRules();
-         const bool can_scale = scaling_active && seed->scale && Scaling::GetOptions().mode == Scaling::Mode::ResourcesAndViewports && Scaling::IsActiveOnCurrentThread(device.Get());
+         const bool can_scale = scaling_active && seed->scale && Scaling::GetOptions().mode == Scaling::Mode::ResourcesAndViewports && Scaling::IsActiveOnCurrentThread(device);
 
          struct RtvPlan
          {
@@ -797,7 +793,7 @@ void PrepareDrawOrDispatch(ID3D12GraphicsCommandList* command_list, bool is_disp
                continue;
             const Chains::Origin origin = p.is_seed ? Chains::Origin{Chains::OriginKind::Seed, shader_hash}
                                                     : Chains::Origin{Chains::OriginKind::IndirectChain, shader_hash};
-            Internal::QueueChainMirror(device.Get(), p.resource, p.info, p.target, origin);
+            Internal::QueueChainMirror(device, p.resource, p.info, p.target, origin);
             if (p.is_seed)
                state->scaling.chain_seed = true;
             else
@@ -807,14 +803,14 @@ void PrepareDrawOrDispatch(ID3D12GraphicsCommandList* command_list, bool is_disp
    }
 
    if (!is_dispatch && scaling_active)
-      KeepClashing(device.Get(), *state);
+      KeepClashing(device, *state);
 
    // If viewports/scissors were bound BEFORE OMSetRenderTargets (or before Scaling::Begin), apply scaling right before draw
    if (is_dispatch || !scaling_active)
       return;
-   if (Scaling::GetOptions().mode == Scaling::Mode::ViewportsOnly && Scaling::IsActiveOnCurrentThread(device.Get()))
+   if (Scaling::GetOptions().mode == Scaling::Mode::ViewportsOnly && Scaling::IsActiveOnCurrentThread(device))
    {
-      const Math::uint2 target = Scaling::GetTargetResolution(device.Get());
+      const Math::uint2 target = Scaling::GetTargetResolution(device);
       if (target.x > 0 && target.y > 0 && (state->rtv0_size.x == 0 || (state->rtv0_size.x == target.x && state->rtv0_size.y == target.y)))
       {
          Hooks::Scope::Guard scope;
@@ -904,9 +900,8 @@ void FinishDrawOrDispatch(ID3D12GraphicsCommandList* command_list, bool is_dispa
       return;
    if (Scaling::ShouldActivateAfter(bound.tracked->shaders[size_t(stage)]->hash))
    {
-      ComPtr<ID3D12Device> device;
-      if (SUCCEEDED(command_list->GetDevice(IID_PPV_ARGS(&device))))
-         Scaling::Begin(device.Get());
+      if (ID3D12Device* device = Hooks::Lifetime::D3D12::GetDevice(command_list))
+         Scaling::Begin(device);
    }
 }
 } // namespace Mirrors

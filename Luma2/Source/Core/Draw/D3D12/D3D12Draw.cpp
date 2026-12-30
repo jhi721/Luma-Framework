@@ -44,7 +44,6 @@ namespace Draw {
 namespace D3D12 {
 namespace {
 std::atomic<uint32_t> cached_rtv_increment = 0;
-std::atomic<uint64_t> next_target_serial = 1;
 
 struct RecordedGraphicsBindings
 {
@@ -60,6 +59,17 @@ struct RecordedGraphicsBindings
    UINT scissor_count = 0;
    D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 };
+
+// Never the same twice in the process. A thread takes a range at a time: the counter would be every recording thread's.
+uint64_t GetNextTargetSerial()
+{
+   constexpr uint64_t RANGE = 1 << 16;
+   static std::atomic<uint64_t> next_range = 0;
+   thread_local uint64_t serial = 0;
+   if (serial % RANGE == 0)
+      serial = next_range.fetch_add(RANGE, std::memory_order_relaxed);
+   return ++serial;
+}
 
 struct CopyPipelineEntry
 {
@@ -266,7 +276,7 @@ void RecordRenderTargets(ID3D12GraphicsCommandList* command_list, UINT count, co
       state->render_targets[i] = single_range ? D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(render_targets->ptr + i * increment)} : render_targets[i];
    state->render_target_count = count;
    state->has_depth = depth_stencil != nullptr;
-   state->target_serial = next_target_serial.fetch_add(1, std::memory_order_relaxed);
+   state->target_serial = GetNextTargetSerial();
    state->depth = depth_stencil ? *depth_stencil : D3D12_CPU_DESCRIPTOR_HANDLE{};
 }
 
@@ -346,6 +356,9 @@ struct FullscreenPsoKey
    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
    DXGI_FORMAT second_format = DXGI_FORMAT_UNKNOWN;
    uint64_t generation = 0;
+   DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
+   bool depth_write = false;
+   D3D12_COMPARISON_FUNC depth_compare = D3D12_COMPARISON_FUNC_ALWAYS;
 
    bool operator==(const FullscreenPsoKey&) const = default;
 };
@@ -360,6 +373,7 @@ struct FullscreenPsoKeyHash
       h ^= size_t(k.format) * 0x517cc1b727220a95ULL;
       h ^= size_t(k.second_format) * 0x94d049bb133111ebULL;
       h ^= k.generation;
+      h ^= (size_t(k.depth_format) << 8 | size_t(k.depth_compare) << 1 | size_t(k.depth_write)) * 0xbf58476d1ce4e5b9ULL;
       return h;
    }
 };
@@ -503,13 +517,21 @@ bool DrawFullscreen(ID3D12GraphicsCommandList* command_list, const FullscreenPas
    }
    if (resources[0] == resources[1])
       return false;
+   D3D12_CPU_DESCRIPTOR_HANDLE dsv = {};
+   if (pass.depth.entry)
+   {
+      const std::optional<Luma::Resources::Database::D3D12::Texture> texture = Luma::Resources::Database::FindTexture(device.Get(), pass.depth.entry);
+      if (!texture || !texture->dsv.ptr || pass.depth.format == DXGI_FORMAT_UNKNOWN ||
+         Luma::Resources::Database::D3D12::ReferenceTexture(command_list, pass.depth.entry) != texture->resource.Get()) return false;
+      dsv = texture->dsv;
+   }
 
    FullscreenPsoCache* cache = Hooks::Lifetime::GetOrCreateStateCached<FullscreenPsoCache>(device.Get());
    if (!cache)
       return false;
 
    const FullscreenPsoKey key = {root_sig, pass.shaders.vertex_shader, pass.shaders.pixel_shader, pass.target.format,
-      target_count == 2 ? pass.second_target.format : DXGI_FORMAT_UNKNOWN, generation};
+      target_count == 2 ? pass.second_target.format : DXGI_FORMAT_UNKNOWN, generation, pass.depth.format, pass.depth.write, pass.depth.compare};
    std::shared_ptr<FullscreenCachedPso> cached;
    {
       std::scoped_lock lock(cache->mutex);
@@ -549,6 +571,10 @@ bool DrawFullscreen(ID3D12GraphicsCommandList* command_list, const FullscreenPas
       desc.NumRenderTargets = target_count;
       for (UINT slot = 0; slot < target_count; ++slot)
          desc.RTVFormats[slot] = targets[slot].format;
+      desc.DSVFormat = pass.depth.format;
+      desc.DepthStencilState = {.DepthEnable = pass.depth.entry != 0,
+         .DepthWriteMask = pass.depth.write ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO,
+         .DepthFunc = pass.depth.compare};
       desc.SampleDesc.Count = 1;
       Hooks::Scope::Guard scope;
       if (const HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline)); FAILED(hr))
@@ -614,7 +640,15 @@ bool DrawFullscreen(ID3D12GraphicsCommandList* command_list, const FullscreenPas
 
    const D3D12_VIEWPORT vp = {0.f, 0.f, float(pass.viewport_size.x), float(pass.viewport_size.y), 0.f, 1.f};
    const D3D12_RECT scissor = {0, 0, LONG(pass.viewport_size.x), LONG(pass.viewport_size.y)};
-   command_list->OMSetRenderTargets(target_count, rtvs.data(), FALSE, nullptr);
+   command_list->OMSetRenderTargets(target_count, rtvs.data(), FALSE, dsv.ptr ? &dsv : nullptr);
+   if (pass.clear)
+   {
+      constexpr float ZERO[4] = {};
+      for (UINT slot = 0; slot < target_count; ++slot)
+         command_list->ClearRenderTargetView(rtvs[slot], ZERO, 0, nullptr);
+      if (dsv.ptr && pass.depth.write)
+         command_list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.f, 0, 0, nullptr);
+   }
    command_list->RSSetViewports(1, &vp);
    command_list->RSSetScissorRects(1, &scissor);
    command_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);

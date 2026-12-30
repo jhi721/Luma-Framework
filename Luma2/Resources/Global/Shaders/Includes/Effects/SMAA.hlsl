@@ -733,6 +733,11 @@ float2 SMAALumaEdgeDetectionPS(float2 texcoord,
 #if !SMAA_WRITE_EMPTY_EDGES
     if (dot(edges, float2(1.0, 1.0)) == 0.0)
         discard;
+#else
+    // Luma: as in the color edge detection
+    SMAA_BRANCH
+    if (dot(edges, float2(1.0, 1.0)) == 0.0)
+        return edges;
 #endif
 
     // Calculate right and bottom deltas:
@@ -801,6 +806,11 @@ float2 SMAAColorEdgeDetectionPS(float2 texcoord,
 #if !SMAA_WRITE_EMPTY_EDGES
     if (dot(edges, float2(1.0, 1.0)) == 0.0)
         discard;
+#else
+    // Luma: the rest only takes edges away, and most pixels have none
+    SMAA_BRANCH
+    if (dot(edges, float2(1.0, 1.0)) == 0.0)
+        return edges;
 #endif
 
     // Calculate right and bottom deltas:

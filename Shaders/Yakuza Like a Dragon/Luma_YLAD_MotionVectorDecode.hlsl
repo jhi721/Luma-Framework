@@ -9,12 +9,11 @@
 // otherwise (reads 0, writes dropped).
 
 #include "../Includes/MotionVectorFill.hlsl"
+#include "Includes/GameCBuffers.hlsl"
 
-// main.cpp "g_sr_reactive_scale" and "g_sr_reactive_threshold"
 cbuffer Reactive : register(b0)
 {
-   float reactive_scale;
-   float reactive_threshold;
+   CB::ReactiveConstants reactive_constants;
 }
 
 #ifndef DEPTH_MULTISAMPLED
@@ -92,7 +91,7 @@ float2 GetCameraMotion(float2 ndc, float depth)
    const float depth = scene_depth.Load(int3(id.xy, 0));
 #endif
    device_depth[id.xy] = depth;
-   WriteFsrMasks(reactive, transparency, id.xy, draws_mask.Load(int3(id.xy, 0)), reactive_scale, reactive_threshold);
+   WriteFsrMasks(reactive, transparency, id.xy, draws_mask.Load(int3(id.xy, 0)), reactive_constants.scale, reactive_constants.threshold);
 
    const uint2 bits = GetMotionBits(packed_motion_vectors.Load(int3(id.xy, 0)).xy);
    const float2 magnitude = (bits & 511) * MOTION_STEP;

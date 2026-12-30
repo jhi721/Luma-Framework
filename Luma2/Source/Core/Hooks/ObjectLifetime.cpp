@@ -1,6 +1,7 @@
 #include "Hooks/ObjectLifetime.hpp"
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 
 #include <d3d11.h>
@@ -16,8 +17,6 @@ namespace Lifetime {
 namespace {
 constexpr GUID TRACKER_GUID = {0x19be01c2, 0xfb6f, 0x421a, {0xbf, 0x5b, 0x38, 0x15, 0xaf, 0xb2, 0x46, 0x5d}};
 
-std::atomic<uint64_t> destroyed_count = 0;
-
 std::mutex attach_mutex;
 
 // Released by the object when it's destroyed, or when its private data is replaced
@@ -25,9 +24,10 @@ struct Holder final : IUnknown
 {
    std::atomic<ULONG> references = 1;
    void* state;
+   const void* object; // Compared only: this may be its final release
    StateDestroy destroy;
 
-   Holder(void* state, StateDestroy destroy) : state(state), destroy(destroy) {}
+   Holder(void* state, const void* object, StateDestroy destroy) : state(state), object(object), destroy(destroy) {}
 
    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** result) override
    {
@@ -53,9 +53,8 @@ struct Holder final : IUnknown
       const ULONG remaining = --references;
       if (remaining == 0)
       {
-         destroy(state);
+         destroy(state, object);
          delete this;
-         destroyed_count.fetch_add(1, std::memory_order_release);
       }
       return remaining;
    }
@@ -64,10 +63,7 @@ struct Holder final : IUnknown
 struct Tracker
 {
    IUnknown* device;
-   const IUnknown* object;
    DestroyCallback on_destroy;
-
-   ~Tracker() { on_destroy(device, object); }
 };
 
 template <typename T>
@@ -76,7 +72,10 @@ bool Attach(T* object, const IUnknown* key, IUnknown* device, DestroyCallback on
    UINT size = 0;
    if (SUCCEEDED(object->GetPrivateData(TRACKER_GUID, &size, nullptr)))
       return false;
-   IUnknown* holder = CreateStateHolder(new Tracker{device, key, on_destroy}, [](void* tracker) { delete static_cast<Tracker*>(tracker); });
+   IUnknown* holder = CreateStateHolder(new Tracker{device, on_destroy}, key, [](void* state, const void* destroyed) {
+      const std::unique_ptr<Tracker> tracker(static_cast<Tracker*>(state));
+      tracker->on_destroy(tracker->device, static_cast<const IUnknown*>(destroyed));
+   });
    const bool attached = SUCCEEDED(object->SetPrivateDataInterface(TRACKER_GUID, holder));
    holder->Release();
    return attached;
@@ -102,19 +101,14 @@ std::mutex& GetAttachMutex()
    return attach_mutex;
 }
 
-IUnknown* CreateStateHolder(void* state, StateDestroy destroy)
+IUnknown* CreateStateHolder(void* state, const void* object, StateDestroy destroy)
 {
-   return new Holder(state, destroy);
+   return new Holder(state, object, destroy);
 }
 
 void* GetStateFromHolder(IUnknown* holder)
 {
    return static_cast<Holder*>(holder)->state;
-}
-
-uint64_t GetDestroyedCount()
-{
-   return destroyed_count.load(std::memory_order_acquire);
 }
 
 bool Track(IUnknown* object, IUnknown* device, DestroyCallback on_destroy)

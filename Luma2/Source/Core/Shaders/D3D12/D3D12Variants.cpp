@@ -52,7 +52,7 @@ std::atomic<uint32_t> without_desc_count = 0;
 
 struct FormatVariant
 {
-   std::shared_ptr<const Built> built; // Null for the game's shaders
+   ComPtr<Built> built; // Null for the game's shaders
    TargetFormats formats;
    Hooks::Lifetime::D3D12::RetainedObject object;
 
@@ -76,9 +76,8 @@ struct Core
    bool extended = false; // Its signature has Luma's parameters: shader variants can run with it
    bool luma_table = false; // Its signature has Luma's texture table
    uint64_t key = 0; // The game's desc and bytecode, for the format sets recorded across boots
-   // What binds take: the variant pipeline (lists hold it until they've executed) and what it was made from
-   Hooks::Lifetime::D3D12::RetainedObject object;
-   std::atomic<std::shared_ptr<const Built>> built;
+   // What binds take, a Built: lists hold it until they've executed
+   Hooks::Lifetime::D3D12::RetainedObject built;
 
    std::mutex mutex; // Never held with another
    Key current; // What the published pipeline (or none) was made from
@@ -93,12 +92,14 @@ struct Core
 
 struct Holder
 {
+   static constexpr size_t CACHE_SIZE = 256;
+
    std::shared_ptr<Core> core;
 };
 
 struct ListRecord
 {
-   std::shared_ptr<const Built> bound;
+   Built* bound = nullptr; // Held by the list
    // The game's pipeline, which the game holds while the list may use it
    ID3D12PipelineState* game = nullptr;
    const Database::D3D12::Pipeline* tracked = nullptr;
@@ -107,6 +108,22 @@ struct ListRecord
    bool targets_mirrored = false;
    bool formats_dirty = false;
    bool format_variant_bound = false;
+};
+
+// The format variants the list found, which it holds: looked for once per recording, under the lock every list drawing with the
+// pipeline takes
+struct ListFormatVariants
+{
+   struct Entry
+   {
+      const ID3D12PipelineState* game = nullptr;
+      const Built* bound = nullptr;
+      TargetFormats target_formats;
+      ID3D12PipelineState* pipeline = nullptr; // Null when the pipeline already has the targets' formats, or for a refused one
+   };
+
+   std::array<Entry, 32> entries;
+   bool used = false;
 };
 
 // Never held with another lock
@@ -356,7 +373,7 @@ ComPtr<ID3D12PipelineState> Create(ID3D12Device* device, Database::D3D12::Pipeli
 std::wstring GetLibraryName(const Database::D3D12::DescCopy& desc, const std::vector<std::byte>& bytes);
 std::vector<std::byte> MakeDesc(const Database::D3D12::DescCopy& desc, const Key& key);
 
-std::optional<NativeDesc> MakeFormatDesc(const Core& core, const std::shared_ptr<const Built>& built, const TargetFormats& formats, std::wstring& name)
+std::optional<NativeDesc> MakeFormatDesc(const Core& core, const Built* built, const TargetFormats& formats, std::wstring& name)
 {
    std::vector<std::byte> bytes = built ? MakeDesc(*core.desc, built->compiled) : core.desc->bytes;
    const std::optional<FormatsAt> at = FindFormats(core.desc->kind, bytes);
@@ -370,17 +387,17 @@ std::optional<NativeDesc> MakeFormatDesc(const Core& core, const std::shared_ptr
    return NativeDesc{std::move(bytes)};
 }
 
-FormatVariant* FindFormatVariant(Core& core, const std::shared_ptr<const Built>& built, const TargetFormats& formats)
+FormatVariant* FindFormatVariant(Core& core, const Built* built, const TargetFormats& formats)
 {
    for (const std::unique_ptr<FormatVariant>& variant : core.format_variants)
    {
-      if (variant->built == built && variant->formats == formats)
+      if (variant->built.Get() == built && variant->formats == formats)
          return variant.get();
    }
    return nullptr;
 }
 
-FormatVariant* AddFormatVariant(Core& core, const std::shared_ptr<const Built>& built, const TargetFormats& formats, ComPtr<ID3D12PipelineState> pipeline)
+FormatVariant* AddFormatVariant(Core& core, Built* built, const TargetFormats& formats, ComPtr<ID3D12PipelineState> pipeline)
 {
    auto variant = std::make_unique<FormatVariant>();
    variant->built = built;
@@ -390,13 +407,13 @@ FormatVariant* AddFormatVariant(Core& core, const std::shared_ptr<const Built>& 
    return core.format_variants.back().get();
 }
 
-FormatVariant* GetFormatVariant(Core& core, const std::shared_ptr<const Built>& built, const TargetFormats& formats)
+FormatVariant* GetFormatVariant(Core& core, Built* built, const TargetFormats& formats)
 {
    std::scoped_lock lock(core.format_mutex);
    if (FormatVariant* found = FindFormatVariant(core, built, formats))
       return found->object.current.load(std::memory_order_relaxed) ? found : nullptr;
-   const std::shared_ptr<const Built> current = core.built.load(std::memory_order_acquire);
-   std::erase_if(core.format_variants, [&](const std::unique_ptr<FormatVariant>& variant) { return variant->built && variant->built != current; });
+   const IUnknown* current = core.built.current.load(std::memory_order_acquire);
+   std::erase_if(core.format_variants, [&](const std::unique_ptr<FormatVariant>& variant) { return variant->built && variant->built.Get() != current; });
    std::wstring name;
    std::optional<NativeDesc> native = MakeFormatDesc(core, built, formats, name);
    if (!native)
@@ -419,28 +436,34 @@ FormatVariant* GetFormatVariant(Core& core, const std::shared_ptr<const Built>& 
    return variant->object.current.load(std::memory_order_relaxed) ? variant : nullptr;
 }
 
+ComPtr<Built> GetBuilt(Core& core)
+{
+   std::scoped_lock lock(core.built.mutex);
+   return static_cast<Built*>(core.built.object.Get());
+}
+
 void WarmFormatVariants(const std::shared_ptr<Core>& core)
 {
    if (core->compute || !Resources::Mirrors::IsNeeded())
       return;
-   const std::shared_ptr<const Built> built = core->built.load(std::memory_order_acquire);
+   const ComPtr<Built> built = GetBuilt(*core);
    for (const TargetFormats& formats : PipelineLibrary::D3D12::GetFormats(core->device.Get(), core->key))
    {
       {
          std::scoped_lock lock(core->format_mutex);
-         if (FindFormatVariant(*core, built, formats))
+         if (FindFormatVariant(*core, built.Get(), formats))
             continue;
       }
       std::wstring name;
-      std::optional<NativeDesc> native = MakeFormatDesc(*core, built, formats, name);
+      std::optional<NativeDesc> native = MakeFormatDesc(*core, built.Get(), formats, name);
       if (!native)
          continue;
       if (ComPtr<ID3D12PipelineState> loaded = PipelineLibrary::D3D12::Load(core->device.Get(), name, core->desc->kind, GetNativeDesc(*native, core->desc->kind)))
       {
          std::scoped_lock lock(core->format_mutex);
-         if (!FindFormatVariant(*core, built, formats))
+         if (!FindFormatVariant(*core, built.Get(), formats))
          {
-            AddFormatVariant(*core, built, formats, std::move(loaded));
+            AddFormatVariant(*core, built.Get(), formats, std::move(loaded));
             warmed_count++;
          }
          continue;
@@ -455,9 +478,9 @@ void WarmFormatVariants(const std::shared_ptr<Core>& core)
          },
          [core, made, built, formats] {
             std::scoped_lock lock(core->format_mutex);
-            if (*made && !FindFormatVariant(*core, built, formats))
+            if (*made && !FindFormatVariant(*core, built.Get(), formats))
             {
-               AddFormatVariant(*core, built, formats, std::move(*made));
+               AddFormatVariant(*core, built.Get(), formats, std::move(*made));
                warmed_count++;
             }
             return System::Jobs::Outcome{};
@@ -478,12 +501,12 @@ void Publish(const std::shared_ptr<Core>& core, Key key, const std::array<Source
       core->queued = false;
       update_again = std::exchange(core->update_again, false);
       core->current = key;
-      std::shared_ptr<const Built> built;
+      ComPtr<Built> made;
       if (pipeline)
       {
-         auto made = std::make_shared<Built>();
+         made.Attach(new Built());
          made->compute = core->compute;
-         made->object = pipeline.Get();
+         made->pipeline = std::move(pipeline);
          for (size_t i = 0; i < key.size(); i++)
          {
             if (!key[i])
@@ -524,7 +547,6 @@ void Publish(const std::shared_ptr<Core>& core, Key key, const std::array<Source
          if (textures)
             made->table = Resources::Database::D3D12::RegisterTable(texture_entries);
          made->compiled = std::move(key);
-         built = std::move(made);
          if (core->failed)
             failed_count--;
          core->failed = false;
@@ -534,9 +556,7 @@ void Publish(const std::shared_ptr<Core>& core, Key key, const std::array<Source
          core->failed = true;
          failed_count++;
       }
-      // The pipeline first: a bind that reads the new record finds it, one that reads the old one finds a mismatch and retries
-      Hooks::Lifetime::D3D12::Replace(core->object, std::move(pipeline));
-      core->built.store(std::move(built), std::memory_order_release);
+      Hooks::Lifetime::D3D12::Replace(core->built, std::move(made));
    }
    // On a worker: Publish runs on the presenting thread (a job's done), and the format variants' library loads are driver calls
    if (!core->compute && Resources::Mirrors::IsNeeded())
@@ -596,7 +616,57 @@ ListRecord* GetRecord(ID3D12GraphicsCommandList* command_list)
 {
    return Hooks::Lifetime::GetOrCreateStateCached<ListRecord>(command_list);
 }
+
+const Holder* FindHolder(ID3D12PipelineState* pipeline)
+{
+   return pipeline ? Hooks::Lifetime::GetStateCached<Holder>(pipeline) : nullptr;
+}
+
+// The game's bind, or the variant in its place
+ID3D12PipelineState* GetPipeline(const ListRecord& record)
+{
+   return record.bound ? record.bound->pipeline.Get() : record.game;
+}
+
+ID3D12PipelineState* FindFormatPipeline(ID3D12GraphicsCommandList* command_list, Core& core, const ListRecord& record)
+{
+   ListFormatVariants* found = Hooks::Lifetime::GetOrCreateStateCached<ListFormatVariants>(command_list);
+   ListFormatVariants::Entry* entry = found ? &found->entries[(reinterpret_cast<uintptr_t>(record.game) >> 4) % found->entries.size()] : nullptr;
+   if (entry && entry->game == record.game && entry->bound == record.bound && entry->target_formats == record.target_formats)
+      return entry->pipeline;
+   ID3D12PipelineState* pipeline = nullptr;
+   if (const std::optional<TargetFormats> formats = GetNeededFormats(core, record.target_formats))
+   {
+      if (FormatVariant* variant = GetFormatVariant(core, record.bound, *formats))
+         pipeline = static_cast<ID3D12PipelineState*>(Hooks::Lifetime::D3D12::Reference(command_list, variant->object));
+   }
+   if (entry)
+   {
+      *entry = {.game = record.game, .bound = record.bound, .target_formats = record.target_formats, .pipeline = pipeline};
+      found->used = true;
+   }
+   return pipeline;
+}
 } // namespace
+
+HRESULT Built::QueryInterface(REFIID riid, void** result)
+{
+   if (!result)
+      return E_POINTER;
+   *result = riid == __uuidof(IUnknown) ? static_cast<IUnknown*>(this) : nullptr;
+   if (!*result)
+      return E_NOINTERFACE;
+   AddRef();
+   return S_OK;
+}
+
+ULONG Built::Release()
+{
+   const ULONG remaining = --references;
+   if (remaining == 0)
+      delete this;
+   return remaining;
+}
 
 // ---- Pipeline creation and variant attachment ----
 
@@ -642,7 +712,7 @@ void AttachVariants(ID3D12PipelineState* pipeline, const Database::D3D12::Pipeli
    }
    Update(core);
    // Update publishes, and warms, only for a pipeline with a variant
-   if (!core->built.load(std::memory_order_acquire))
+   if (!core->built.current.load(std::memory_order_acquire))
       WarmFormatVariants(core);
 }
 
@@ -653,28 +723,16 @@ void SwapInVariant(ID3D12GraphicsCommandList* command_list, ID3D12PipelineState*
    ListRecord* record = GetRecord(command_list);
    if (!record)
       return;
-   record->bound.reset();
+   record->bound = nullptr;
    record->game = pipeline;
    record->tracked = pipeline ? Database::D3D12::FindPipeline(pipeline) : nullptr;
    record->formats_dirty = record->targets_mirrored;
    record->format_variant_bound = false;
-   const Holder* holder = pipeline ? Hooks::Lifetime::GetState<Holder>(pipeline) : nullptr;
+   const Holder* holder = FindHolder(pipeline);
    if (!holder || !Settings::IsEnabled() || !IsLoaded())
       return;
-   Core& core = *holder->core;
-   std::shared_ptr<const Built> built = core.built.load(std::memory_order_acquire);
-   if (!built)
-      return;
-   IUnknown* held = Hooks::Lifetime::D3D12::Reference(command_list, core.object);
-   // Replaced between the two reads: the record that goes with the pipeline the list now holds
-   if (held != built->object)
-   {
-      built = core.built.load(std::memory_order_acquire);
-      if (!built || held != built->object)
-         return;
-   }
-   pipeline = static_cast<ID3D12PipelineState*>(held);
-   record->bound = std::move(built);
+   record->bound = static_cast<Built*>(Hooks::Lifetime::D3D12::Reference(command_list, holder->core->built));
+   pipeline = GetPipeline(*record);
 }
 
 void ForgetBound(ID3D12GraphicsCommandList* command_list)
@@ -683,10 +741,17 @@ void ForgetBound(ID3D12GraphicsCommandList* command_list)
       *record = {};
 }
 
+void ForgetList(ID3D12GraphicsCommandList* command_list)
+{
+   ForgetBound(command_list);
+   if (ListFormatVariants* found = Hooks::Lifetime::GetStateCached<ListFormatVariants>(command_list); found && found->used)
+      *found = {};
+}
+
 const Built* GetBound(ID3D12GraphicsCommandList* command_list)
 {
    const ListRecord* record = GetRecord(command_list);
-   return record ? record->bound.get() : nullptr;
+   return record ? record->bound : nullptr;
 }
 
 BoundPipeline GetBoundPipeline(ID3D12GraphicsCommandList* command_list)
@@ -694,7 +759,7 @@ BoundPipeline GetBoundPipeline(ID3D12GraphicsCommandList* command_list)
    const ListRecord* record = GetRecord(command_list);
    if (!record)
       return {};
-   return {record->game, record->tracked, record->bound.get()};
+   return {record->game, record->tracked, record->bound};
 }
 
 void RestorePipeline(ID3D12GraphicsCommandList* command_list)
@@ -704,7 +769,7 @@ void RestorePipeline(ID3D12GraphicsCommandList* command_list)
       return;
    {
       Hooks::Scope::Guard scope;
-      command_list->SetPipelineState(record->bound ? static_cast<ID3D12PipelineState*>(record->bound->object) : record->game);
+      command_list->SetPipelineState(GetPipeline(*record));
    }
    record->format_variant_bound = false;
    record->formats_dirty = record->targets_mirrored;
@@ -729,15 +794,11 @@ void BindFormatVariant(ID3D12GraphicsCommandList* command_list)
    if (!record || !record->formats_dirty)
       return;
    record->formats_dirty = false;
-   const Holder* holder = record->game ? Hooks::Lifetime::GetState<Holder>(record->game) : nullptr;
+   const Holder* holder = FindHolder(record->game);
    Core* core = holder && !holder->core->compute ? holder->core.get() : nullptr;
-   const std::optional<TargetFormats> formats = core && record->targets_mirrored ? GetNeededFormats(*core, record->target_formats) : std::nullopt;
    ID3D12PipelineState* pipeline = nullptr;
-   if (formats)
-   {
-      if (FormatVariant* variant = GetFormatVariant(*core, record->bound, *formats))
-         pipeline = static_cast<ID3D12PipelineState*>(Hooks::Lifetime::D3D12::Reference(command_list, variant->object));
-   }
+   if (core && record->targets_mirrored)
+      pipeline = FindFormatPipeline(command_list, *core, *record);
    else if (record->targets_mirrored && !holder && record->game)
    {
       without_desc_count++;
@@ -754,7 +815,7 @@ void BindFormatVariant(ID3D12GraphicsCommandList* command_list)
    if (std::exchange(record->format_variant_bound, false))
    {
       Hooks::Scope::Guard scope;
-      command_list->SetPipelineState(record->bound ? static_cast<ID3D12PipelineState*>(record->bound->object) : record->game);
+      command_list->SetPipelineState(GetPipeline(*record));
    }
 }
 
@@ -801,7 +862,7 @@ Stats GetStats()
    }
    stats.pipelines = uint32_t(cores.size());
    for (const std::shared_ptr<Core>& core : cores)
-      stats.ready += core->built.load(std::memory_order_acquire) != nullptr;
+      stats.ready += core->built.current.load(std::memory_order_acquire) != nullptr;
    stats.pending = pending_count.load();
    stats.failed = failed_count.load();
    stats.format_variants = format_variant_count.load();
@@ -820,7 +881,7 @@ void UseOriginal(ID3D12GraphicsCommandList* command_list)
       Hooks::Scope::Guard scope;
       command_list->SetPipelineState(record->game);
    }
-   record->bound.reset();
+   record->bound = nullptr;
    record->formats_dirty = record->targets_mirrored;
    record->format_variant_bound = false;
 }

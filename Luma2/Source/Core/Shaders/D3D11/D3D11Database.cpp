@@ -10,6 +10,8 @@ namespace {
 // In the private data of each of the game's shader objects
 struct Object
 {
+   static constexpr size_t CACHE_SIZE = 64;
+
    Shader* shader;
 
    explicit Object(Shader* shader_) : shader(shader_) { shader->objects++; }
@@ -30,7 +32,7 @@ uint32_t TrackShader(ID3D11Device* device, ShaderStage stage, std::span<const ui
 
 const Shader* FindShader(ID3D11DeviceChild* object)
 {
-   const Object* state = Hooks::Lifetime::GetState<Object>(object);
+   const Object* state = Hooks::Lifetime::GetStateCached<Object>(object);
    return state ? state->shader : nullptr;
 }
 } // namespace D3D11
