@@ -183,7 +183,6 @@ namespace
    // Luma_CE_Curves.hlsl
    constexpr uint32_t SHADER_HASH_CURVES_DEQUANTIZE = CompileTimeStringHash("CE Curves Dequantize CS");
    // Luma_CE_SMAA.hlsl, and SMAA T2x's own passes ("SMAA_T2X" in Luma_SMAA_impl.hlsl; the edge detection and the VS are 1x's)
-   constexpr uint32_t SHADER_HASH_SMAA_PREDICATION = CompileTimeStringHash("CE SMAA Predication CS");
    constexpr uint32_t SHADER_HASH_SMAA_GAMMA_SNAPSHOT = CompileTimeStringHash("CE SMAA Gamma Snapshot PS");
    constexpr uint32_t SHADER_HASH_SMAA_T2X_WEIGHT = CompileTimeStringHash("CE SMAA T2x Blending Weight Calculation PS");
    constexpr uint32_t SHADER_HASH_SMAA_T2X_BLEND = CompileTimeStringHash("CE SMAA T2x Neighborhood Blending PS");
@@ -240,7 +239,7 @@ namespace
    constexpr float MIN_RENDER_SCALE = 0.5f;
 #if DEVELOPMENT
    bool g_smaa_predication = true;
-   int g_smaa_debug_view = 0; // 0 off, 1 edges, 2 predication
+   int g_smaa_debug_view = 0; // 0 off, 1 edges
 #else
    constexpr bool g_smaa_predication = true;
 #endif
@@ -418,11 +417,10 @@ namespace
       com_ptr<ID3D11ShaderResourceView> motion_vectors_srv;
       // A view of the tonemap's target to snapshot it, recreated when the target changes
       com_ptr<ID3D11ShaderResourceView> tonemap_target_srv;
-      // The gamma 2.2 snapshot SMAA reads, the linear one RCAS alone reads, SMAA's output before RCAS, the predication edge-ness
+      // The gamma 2.2 snapshot SMAA reads, the linear one RCAS alone reads, SMAA's output before RCAS
       TextureViews smaa_gamma_input;
       TextureViews rcas_input;
       TextureViews smaa_output;
-      TextureViews smaa_predication;
       SMAAT2xFrames t2x_frames;
       // The frame of the last run, for "IDLE_RELEASE_FRAMES"
       uint32_t smaa_frame = 0;
@@ -2498,7 +2496,7 @@ namespace
 class ChromeEngineGame final : public Game
 {
    // SMAA on the tonemap's output (linear, before the motion blur, postprocess and UI, so the UI is never antialiased) in place of the
-   // game's SMAA T2x: gamma 2.2 snapshot -> predication CS on the camera pass's depth -> "DrawSMAA" -> optional RCAS, the last pass
+   // game's SMAA T2x: gamma 2.2 snapshot -> "DrawSMAA" (predicated by the camera pass's depth) -> optional RCAS, the last pass
    // writing the tonemap's target. SMAA T2x draws SMAA into the linear frame of the frame index's parity, then resolves it with the
    // previous one. Without "smaa", RCAS alone sharpens a linear copy of the target back into it. Nothing is drawn unless the bound
    // target is a single R16G16B16A16_FLOAT texture (the upgraded 1_RGBA8_SRGB_B) at the output resolution, as SMAA's metrics are the
@@ -2559,11 +2557,9 @@ class ChromeEngineGame final : public Game
       if (!EnsureTextureViews(native_device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, bind_flags, &game_device_data.smaa_gamma_input))
          return false;
       const bool sharpen_smaa = sharpen && EnsureTextureViews(native_device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, bind_flags, &game_device_data.smaa_output);
-      // Predication from the scene depth (jittered with T2x, like the color), 1:1 only at the same size. Plain ULTRA when any input is
+      // Predication from the scene depth (jittered with T2x, like the color), 1:1 only at the same size. Plain ULTRA when it is
       // missing (never scale 2 with a null texture).
-      auto* const predication_cs = FindShader(device_data.native_compute_shaders, SHADER_HASH_SMAA_PREDICATION);
-      const bool predicated = g_smaa_predication && predication_cs && game_device_data.depth_srv && GetViewTextureSize(game_device_data.depth_srv.get()) == size &&
-                              EnsureTextureViews(native_device, size, DXGI_FORMAT_R16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, &game_device_data.smaa_predication);
+      const bool predicated = g_smaa_predication && game_device_data.depth_srv && GetViewTextureSize(game_device_data.depth_srv.get()) == size;
       // T2x with this frame's motion vectors at the target's size, else this frame is 1x
       auto* const t2x_weight_ps = FindShader(device_data.native_pixel_shaders, SHADER_HASH_SMAA_T2X_WEIGHT);
       auto* const t2x_blend_ps = FindShader(device_data.native_pixel_shaders, SHADER_HASH_SMAA_T2X_BLEND);
@@ -2577,18 +2573,6 @@ class ChromeEngineGame final : public Game
 
       DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs, gamma_snapshot_ps, game_device_data.tonemap_target_srv.get(), game_device_data.smaa_gamma_input.rtv.get(), size.x, size.y, false);
       native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
-      if (predicated)
-      {
-         ID3D11UnorderedAccessView* const predication_uav = game_device_data.smaa_predication.uav.get();
-         ID3D11ShaderResourceView* const depth_srv = game_device_data.depth_srv.get();
-         native_device_context->CSSetUnorderedAccessViews(0, 1, &predication_uav, nullptr);
-         native_device_context->CSSetShaderResources(0, 1, &depth_srv);
-         native_device_context->CSSetShader(predication_cs, nullptr, 0);
-         native_device_context->Dispatch((size.x + 7) / 8, (size.y + 7) / 8, 1);
-         // Unbinding the mask's UAV before DrawSMAA is what makes it readable: an SRV of a resource still bound as a UAV reads as null
-         ID3D11UnorderedAccessView* const null_uav = nullptr;
-         native_device_context->CSSetUnorderedAccessViews(0, 1, &null_uav, nullptr);
-      }
 
       // The SMAA shaders read the target size from the Luma settings and, from the Luma data, T2x's subsample indices (the phase's, 0 for
       // 1x or an unjittered frame) and the predication scale, in both stages (the resolve too)
@@ -2597,7 +2581,7 @@ class ChromeEngineGame final : public Game
       SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaSettings);
       SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, stages, LumaConstantBufferType::LumaData, subsample_indices, 0, (predicated ? 2.f : 1.f));
       // The neighborhood blend reads the gamma snapshot too and filters it in linear light itself ("SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR")
-      ID3D11ShaderResourceView* const predication_srv = (predicated ? game_device_data.smaa_predication.srv.get() : nullptr);
+      ID3D11ShaderResourceView* const predication_srv = (predicated ? game_device_data.depth_srv.get() : nullptr);
       ID3D11RenderTargetView* const smaa_target = (sharpen_smaa ? game_device_data.smaa_output.rtv.get() : rtv.get());
       ID3D11ShaderResourceView* const smaa_input_srv = game_device_data.smaa_gamma_input.srv.get();
       if (t2x)
@@ -2616,9 +2600,8 @@ class ChromeEngineGame final : public Game
       }
 
 #if DEVELOPMENT
-      // Calibration aid: SMAA's edges (red = horizontal, green = vertical) or the predication edge-ness (red) replace the frame
-      ID3D11ShaderResourceView* const edges_srv = device_data.managed_resources.shader_resource_views["smaa_edge_detection"_h].get();
-      ID3D11ShaderResourceView* const debug_srv = (g_smaa_debug_view == 1 ? edges_srv : (g_smaa_debug_view == 2 ? predication_srv : nullptr));
+      // Calibration aid: SMAA's edges (red = horizontal, green = vertical) replace the frame
+      ID3D11ShaderResourceView* const debug_srv = (g_smaa_debug_view == 1 ? device_data.managed_resources.shader_resource_views["smaa_edge_detection"_h].get() : nullptr);
       if (debug_srv && copy_ps)
       {
          DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs, copy_ps, debug_srv, rtv.get(), size.x, size.y, false);
@@ -2951,11 +2934,11 @@ public:
          {"gtao_history_weight", &g_gtao_history_weight, 0.f, 0.98f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f}});
       // mv_debug_view 2: the reactive mask, 3: the transparency & composition mask (red)
       Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}, {"bone_history_max_gap", &g_bone_history_max_gap, 1, 64},
-         {"smaa_debug_view", &g_smaa_debug_view, 0, 2}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}});
+         {"smaa_debug_view", &g_smaa_debug_view, 0, 1}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}});
       // "gtao.output" is the game's AO target (blur Y's u0), which XeGTAO's last denoiser writes
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("sr.exposure", sr_exposure.texture), MCP_GAME_TEXTURE("sr.reactive", reactive_mask.texture), MCP_GAME_TEXTURE("sr.transparency", transparency_mask.texture),
          MCP_GAME_TEXTURE("sr.draws_mask", draws_mask.texture), MCP_GAME_TEXTURE("ce.scene_twin", scene_twin), MCP_GAME_TEXTURE("ce.dequantized_curves", dequantized_curves.texture),
-         MCP_GAME_TEXTURE("smaa.gamma_input", smaa_gamma_input.texture), MCP_GAME_TEXTURE("smaa.pred_mask", smaa_predication.texture), MCP_GAME_TEXTURE("smaa.output", smaa_output.texture),
+         MCP_GAME_TEXTURE("smaa.gamma_input", smaa_gamma_input.texture), MCP_GAME_TEXTURE("smaa.output", smaa_output.texture),
          MCP_GAME_TEXTURE("smaa.rcas_input", rcas_input.texture), MCP_GAME_TEXTURE("smaa.t2x_frame0", t2x_frames.textures[0]), MCP_GAME_TEXTURE("smaa.t2x_frame1", t2x_frames.textures[1]),
          MCP_GAME_TEXTURE("ce.depth_pass_target", depth_pass.target.texture), MCP_GAME_TEXTURE("gtao.depth_mips", gtao_scratch.depth_mips), MCP_GAME_TEXTURE("gtao.half_working", gtao_scratch.half_working.texture),
          MCP_GAME_TEXTURE("gtao.working_0", gtao_scratch.working[0].texture), MCP_GAME_TEXTURE("gtao.working_1", gtao_scratch.working[1].texture), MCP_GAME_TEXTURE("gtao.history_0", gtao_scratch.history[0].texture),
@@ -2963,7 +2946,6 @@ public:
 #endif
       native_shaders_definitions.emplace(SHADER_HASH_SR_EXPOSURE, ShaderDefinition{.file_name = "Luma_CE_SRInputs", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "exposure_cs"});
       native_shaders_definitions.emplace(SHADER_HASH_REACTIVE_MASKS, ShaderDefinition{.file_name = "Luma_CE_SRInputs", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "masks_cs"});
-      native_shaders_definitions.emplace(SHADER_HASH_SMAA_PREDICATION, ShaderDefinition{.file_name = "Luma_CE_SMAA", .type = reshade::api::pipeline_subobject_type::compute_shader, .function_name = "predication_cs"});
       native_shaders_definitions.emplace(SHADER_HASH_SMAA_GAMMA_SNAPSHOT, ShaderDefinition{.file_name = "Luma_CE_SMAA", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "gamma_snapshot_ps"});
       native_shaders_definitions.emplace(SHADER_HASH_SMAA_T2X_WEIGHT,
          ShaderDefinition{.file_name = "Luma_SMAA_impl", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "smaa_blending_weight_calculation_ps", .defines_data = {{"SMAA_T2X", "1"}}});
@@ -3083,7 +3065,7 @@ public:
       ImGui::EndDisabled();
 #if DEVELOPMENT
       DrawSettingCheckbox("SMAA Predication", "SMAAPredication", &g_smaa_predication, true, nullptr);
-      ImGui::Combo("SMAA Debug View", &g_smaa_debug_view, "Off\0Edges\0Predication\0");
+      ImGui::Combo("SMAA Debug View", &g_smaa_debug_view, "Off\0Edges\0");
 #endif
 
       ImGui::SeparatorText("Grade");
@@ -5122,7 +5104,6 @@ public:
          game_device_data.smaa_gamma_input = {};
          game_device_data.rcas_input = {};
          game_device_data.smaa_output = {};
-         game_device_data.smaa_predication = {};
          game_device_data.tonemap_target_srv.reset();
       }
       float mip_lod_bias = 0.f;

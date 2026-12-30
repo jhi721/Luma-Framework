@@ -509,8 +509,6 @@ struct SaintsRowTheThirdGameDeviceData final : public GameDeviceData
    // snapshot in linear light itself). Recreated when the canvas size or format changes. With RCAS on after SMAA, the snapshot is
    // retaken from SMAA's output and RCAS sharpens it back into the canvas.
    TextureViews smaa_gamma;
-   com_ptr<ID3D11UnorderedAccessView> smaa_predication_uav;
-   com_ptr<ID3D11ShaderResourceView> smaa_predication_srv;
    // The frames SMAA and the snapshot's users (SMAA or RCAS) last ran, for "idle_release_frames"
    uint32_t smaa_frame = 0;
    uint32_t snapshot_frame = 0;
@@ -2078,8 +2076,6 @@ public:
       if (snapshot_desc.Width != canvas_desc.Width || snapshot_desc.Height != canvas_desc.Height || snapshot_desc.Format != canvas_desc.Format)
       {
          game_device_data.smaa_gamma = {};
-         game_device_data.smaa_predication_uav.reset();
-         game_device_data.smaa_predication_srv.reset();
          desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
          if (FAILED(native_device->CreateTexture2D(&desc, nullptr, &game_device_data.smaa_gamma.texture)) || FAILED(native_device->CreateShaderResourceView(game_device_data.smaa_gamma.texture.get(), nullptr, &game_device_data.smaa_gamma.srv)))
          {
@@ -2087,23 +2083,11 @@ public:
             return DrawOrDispatchOverrideType::None;
          }
       }
-      // Without it SMAA simply runs unpredicated
-      if (smaa && !game_device_data.smaa_predication_srv)
-      {
-         desc.Format = DXGI_FORMAT_R16_FLOAT;
-         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-         com_ptr<ID3D11Texture2D> predication_texture;
-         if (FAILED(native_device->CreateTexture2D(&desc, nullptr, &predication_texture)) || FAILED(native_device->CreateUnorderedAccessView(predication_texture.get(), nullptr, &game_device_data.smaa_predication_uav)) || FAILED(native_device->CreateShaderResourceView(predication_texture.get(), nullptr, &game_device_data.smaa_predication_srv)))
-         {
-            game_device_data.smaa_predication_uav.reset();
-            game_device_data.smaa_predication_srv.reset();
-         }
-      }
 
       // Predication depth: the final's scene depth at "depth_slot" (R24). Anything else (another format or size, or nothing bound)
       // falls back to plain ULTRA.
       com_ptr<ID3D11ShaderResourceView> depth_srv;
-      bool predication_available = smaa && game_device_data.smaa_predication_uav;
+      bool predication_available = smaa;
 #if DEVELOPMENT
       predication_available = predication_available && g_smaa_predication;
 #endif
@@ -2127,33 +2111,17 @@ public:
       original_draw_dispatch_func();
       // The shaders are looked up after the game's draw, which runs outside Luma's locks, and held through SMAA so a reload cannot
       // release them mid-use ("DrawSMAA" looks its shaders up with "at"). Without SMAA's (still compiling, a reload) the composite stays
-      // as drawn; without RCAS's SMAA runs alone, and without the predication's unpredicated.
+      // as drawn; without RCAS's SMAA runs alone.
       const std::shared_lock lock_shader_objects(s_mutex_shader_objects);
       sharpen = sharpen && PrepareRCAS(native_device, device_data);
       if ((smaa && !HasSMAAShaders(device_data)) || (!smaa && !sharpen))
          return DrawOrDispatchOverrideType::Replaced;
-      if (depth_srv && !HasShaders(device_data.native_compute_shaders, "SR3 SMAA Predication CS"_h))
-      {
-         depth_srv.reset();
-      }
       native_device_context->CopyResource(game_device_data.smaa_gamma.texture.get(), canvas_resource.get());
       game_device_data.snapshot_frame = cb_luma_global_settings.FrameIndex;
 
       if (smaa)
       {
          game_device_data.smaa_frame = cb_luma_global_settings.FrameIndex;
-         if (depth_srv)
-         {
-            DrawStateStack<DrawStateStackType::Compute> predication_state;
-            predication_state.Cache(native_device_context, device_data.uav_max_count);
-            ID3D11UnorderedAccessView* const predication_uav = game_device_data.smaa_predication_uav.get();
-            ID3D11ShaderResourceView* const raw_depth_srv = depth_srv.get();
-            native_device_context->CSSetUnorderedAccessViews(0, 1, &predication_uav, nullptr);
-            native_device_context->CSSetShaderResources(0, 1, &raw_depth_srv);
-            native_device_context->CSSetShader(device_data.native_compute_shaders.at("SR3 SMAA Predication CS"_h).get(), nullptr, 0);
-            native_device_context->Dispatch((canvas_desc.Width + 7) / 8, (canvas_desc.Height + 7) / 8, 1);
-            predication_state.Restore(native_device_context);
-         }
 
          // SMAA T2x: SMAA into this frame's linear target with the velocity, then the resolve with the previous frame into the canvas. It
          // needs this frame's motion vectors from the fill, at the canvas size, once per frame (a second composite stays 1x). Without
@@ -2206,7 +2174,7 @@ public:
          SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::vertex | reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaData, 0, 0, depth_srv ? 2.f : 1.f, subsample_indices);
          updated_cbuffers = true;
          const SMAAT2xPasses t2x_passes = {.blending_weight_calculation_ps = t2x_weight_ps, .neighborhood_blending_ps = t2x_blend_ps, .velocity = mv_srv.get()};
-         DrawSMAA(native_device, native_device_context, device_data, (t2x ? game_device_data.t2x_frames[t2x_current].rtv.get() : canvas_rtv.get()), game_device_data.smaa_gamma.srv.get(), game_device_data.smaa_gamma.srv.get(), depth_srv ? game_device_data.smaa_predication_srv.get() : nullptr, nullptr, (t2x ? &t2x_passes : nullptr));
+         DrawSMAA(native_device, native_device_context, device_data, (t2x ? game_device_data.t2x_frames[t2x_current].rtv.get() : canvas_rtv.get()), game_device_data.smaa_gamma.srv.get(), game_device_data.smaa_gamma.srv.get(), depth_srv.get(), nullptr, (t2x ? &t2x_passes : nullptr));
          if (t2x)
          {
             // The resolve: t0 this frame, t1 the previous one or this one again without a history, t2 the motion vectors, t3 the snapshot
@@ -2823,7 +2791,6 @@ public:
       Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"gtao_noise_per_frame", &g_gtao_noise_per_frame, 0, 2},
          {"gtao_single_denoise", &g_gtao_single_denoise, 0, 2}, {"gtao_full_res", &g_gtao_full_res, 0, 2}});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.input", smaa_gamma.texture),
-         MCP_GAME_TEXTURE("smaa.pred_mask", smaa_predication_srv),
          MCP_GAME_TEXTURE("gtao.depth_mips", gtao_depth_mips_texture),
          MCP_GAME_TEXTURE("gtao.output", gtao_final_texture),
          MCP_GAME_TEXTURE("mv.velocity", mv.texture),
@@ -2918,7 +2885,6 @@ public:
       // Tint_color at c1)
       native_shaders_definitions.emplace(CompileTimeStringHash("MSAA Resolve PS"), ShaderDefinition{"Luma_MSAAResolve_PS", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {{"MSAA_RESOLVE_EXPOSURE", "2"}}});
       native_shaders_definitions.emplace(CompileTimeStringHash("SR3 Motion Vector Fill CS"), ShaderDefinition{"Luma_SR3_MotionVectorFill", reshade::api::pipeline_subobject_type::compute_shader});
-      native_shaders_definitions.emplace(CompileTimeStringHash("SR3 SMAA Predication CS"), ShaderDefinition{"Luma_SR3_SMAAPredication", reshade::api::pipeline_subobject_type::compute_shader});
       native_shaders_definitions.emplace(CompileTimeStringHash("SR3 Additive Limit PS"), ShaderDefinition{"Luma_SR3_BlendLimit", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "additive_limit_ps"});
       native_shaders_definitions.emplace(CompileTimeStringHash("SR3 Subtractive Limit PS"), ShaderDefinition{"Luma_SR3_BlendLimit", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "subtractive_limit_ps"});
       // SMAA T2x's passes in place of Core's blending weight and neighborhood blend PS, and its resolve (see "DrawTonemapWithSMAA")
@@ -3171,8 +3137,6 @@ public:
       // SMAA's resources go once it stopped running (the upscaler antialiases, or it's off), the snapshot too once RCAS stopped as well
       if (cb_luma_global_settings.FrameIndex - game_device_data.smaa_frame > idle_release_frames)
       {
-         game_device_data.smaa_predication_uav.reset();
-         game_device_data.smaa_predication_srv.reset();
          ReleaseSMAAIntermediates(device_data);
       }
       if (cb_luma_global_settings.FrameIndex - game_device_data.snapshot_frame > idle_release_frames)

@@ -41,8 +41,8 @@ cbuffer SmaaMetricsCB : register(b1)
 // SMAANeighborhoodBlending: tex0 is the same snapshot, filtered in linear light, tex1 the blend weights. The output is
 // encoded back to the canvas' gamma. Its alpha stays the snapshot's: 1x writes it back as read and T2x's resolve writes
 // RGB only (main.cpp), so T2x's velocity length never reaches the canvas.
-#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR         1
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.rgb = linear_to_gamma(color.rgb, GCT_MIRROR);
+#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR 1
+#define SMAA_NEIGHBORHOOD_ENCODE(rgb)     linear_to_gamma(rgb, GCT_MIRROR)
 // The predication signal is a one-sided edge-ness, and morphological edge suppression replaces the local contrast
 // adaptation (see "SMAA.hlsl"). main.cpp also sets "SMAA_SMOOTH_U_SHAPES" 0.
 #define SMAA_PREDICATION_EDGENESS           1

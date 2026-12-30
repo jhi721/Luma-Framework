@@ -4,7 +4,9 @@
 // e.g. to go back to gamma space. With "SMAA_REPROJECTION" (T2x) it runs on the resolve's output instead.
 // Define "SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR" 1 to let the neighborhood blend read the gamma encoded canvas (the edge
 // detection's input) and filter it in linear light, without a linear copy ("gamma_to_linear" must be included first).
-// "SMAA_NEIGHBORHOOD_DECODE(rgb)" replaces its decode (gamma 2.2 by default).
+// "SMAA_NEIGHBORHOOD_DECODE(rgb)" replaces its decode (gamma 2.2 by default). "SMAA_NEIGHBORHOOD_ENCODE(rgb)", its exact inverse,
+// writes the canvas' encoding again: the pixels that don't blend (most of them) are then copied, without a decode and encode.
+// Without it the output is linear. With "SMAA_REPROJECTION" the resolve encodes.
 
 #ifndef SMAA_CUSTOM_SL
 #define SMAA_CUSTOM_SL
@@ -15,50 +17,35 @@ SamplerState PointSampler : register(s1);
 #define SMAASampleLevelZero(tex, coord)               tex.SampleLevel(LinearSampler, coord, 0)
 #define SMAASampleLevelZeroPoint(tex, coord)          tex.SampleLevel(PointSampler, coord, 0)
 #define SMAASampleLevelZeroOffset(tex, coord, offset) tex.SampleLevel(LinearSampler, coord, 0, offset)
-#define SMAASample(tex, coord)                        tex.Sample(LinearSampler, coord)
-#define SMAASamplePoint(tex, coord)                   tex.Sample(PointSampler, coord)
-#define SMAASampleOffset(tex, coord, offset)          tex.Sample(LinearSampler, coord, offset)
-#define SMAA_FLATTEN                                  [flatten]
-#define SMAA_BRANCH                                   [branch]
-#define SMAATexture2DMS2(tex)                         Texture2DMS<float4, 2> tex
-#define SMAALoad(tex, pos, sample)                    tex.Load(pos, sample)
+// Explicit mip 0: every texture here has one mip, and without derivatives the helper pixels of a quad don't run the searches
+#define SMAASample(tex, coord)               tex.SampleLevel(LinearSampler, coord, 0)
+#define SMAASamplePoint(tex, coord)          tex.SampleLevel(PointSampler, coord, 0)
+#define SMAASampleOffset(tex, coord, offset) tex.SampleLevel(LinearSampler, coord, 0, offset)
+#define SMAA_FLATTEN                         [flatten]
+#define SMAA_BRANCH                          [branch]
+#define SMAATexture2DMS2(tex)                Texture2DMS<float4, 2> tex
+#define SMAALoad(tex, pos, sample)           tex.Load(pos, sample)
 #endif
 
 #if SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR
 #ifndef SMAA_NEIGHBORHOOD_DECODE
 #define SMAA_NEIGHBORHOOD_DECODE(rgb) gamma_to_linear(rgb, GCT_MIRROR)
 #endif
-// The blend averages the pixel with a neighbor through a bilinear fetch, which must happen in linear light: the fetch is done by
-// hand, the footprint's texels decoded before weighting (clamped as the linear sampler). The same as the hardware bilinear of a
-// linear copy, without the copy. An axis within the hardware's 8 bit filter weights of a texel center is on it: the interpolated
-// coordinate's float error would otherwise weight in the neighbor a little, visibly so for an HDR one next to a dark pixel. On a
-// texel center on both (every pixel that doesn't blend) the fetch is that texel.
-float4 SampleGammaInLinear(Texture2D tex, float2 coord)
-{
-   const float2 nearest = round(coord * SMAA_RT_METRICS.zw - 0.5);
-   const float2 texel = select(abs(coord * SMAA_RT_METRICS.zw - 0.5 - nearest) < 1.0 / 512.0, nearest, coord * SMAA_RT_METRICS.zw - 0.5);
-   const int2 last = int2(SMAA_RT_METRICS.zw) - 1;
-   float4 color;
-   [branch] if (all(texel == nearest))
-   {
-      color = tex.Load(int3(clamp(int2(nearest), 0, last), 0));
-      color.rgb = SMAA_NEIGHBORHOOD_DECODE(color.rgb);
-   }
-   else
-   {
-      const float2 base = floor(texel);
-      const float2 f = texel - base;
-      float4 c[4];
-      [unroll] for (uint i = 0; i < 4; i++)
-      {
-         c[i] = tex.Load(int3(clamp(int2(base) + int2(i & 1, i >> 1), 0, last), 0));
-         c[i].rgb = SMAA_NEIGHBORHOOD_DECODE(c[i].rgb);
-      }
-      color = lerp(lerp(c[0], c[1], f.x), lerp(c[2], c[3], f.x), f.y);
-   }
-   return color;
-}
-#define SMAA_NEIGHBORHOOD_SAMPLE(tex, coord) SampleGammaInLinear(tex, coord)
+// SMAA.hlsl's blend by hand: the pixel and its two neighbors along the blended axis, decoded before weighting. The same as the
+// hardware bilinear of a linear copy, without the copy.
+#define SMAA_BLENDING_DECODE(color)          SMAA_NEIGHBORHOOD_DECODE(color)
+#define SMAA_NEIGHBORHOOD_SAMPLE(tex, coord) SMAASampleLevelZeroPoint(tex, coord)
+#if defined(SMAA_NEIGHBORHOOD_ENCODE) && !SMAA_REPROJECTION
+#define SMAA_CUSTOM_BLENDING_DECODE_ENCODE 2
+#define SMAA_BLENDING_ENCODE(color)        SMAA_NEIGHBORHOOD_ENCODE(color)
+#else
+#define SMAA_CUSTOM_BLENDING_DECODE_ENCODE 1
+#define SMAA_BLENDING_ENCODE(color)        (color)
+#endif
+#endif
+
+#ifndef SMAA_COLOR_EDGE_SAMPLE
+#define SMAA_COLOR_EDGE_SAMPLE(tex, uv) SMAASamplePoint(tex, uv).rgb
 #endif
 
 #if SMAA_MORPHOLOGICAL_EDGE_SUPPRESSION
@@ -94,14 +81,18 @@ bool SMAAMorphologicalEdgeSurvives(float3 v, float4 h, float outer, float inner,
    return 2.0 * threshold < through && bypass - through < v.y;
 }
 
-// Which of the left (x) and top (y) edges survive, from the colors the color edge detection fetched, its left and top deltas, and
-// three more diagonal neighbors. The left edge's outer side is the left pixel, the top edge's the top one.
-float2 SMAAMorphologicalEdgeSuppression(float2 texcoord, SMAATexture2D(colorTex), float3 c, float3 left, float3 top, float3 right, float3 bottom,
-                                        float3 left_left, float3 top_top, float2 delta, float2 threshold)
+// Which of the left (x) and top (y) edges survive, from the colors the color edge detection fetched and its left and top deltas.
+// The left edge's outer side is the left pixel, the top edge's the top one. Both are always evaluated: a branch per axis is slower
+// on AMD (docs/SMAA-Lab.md).
+float2 SMAAMorphologicalEdgeSuppression(float2 texcoord, float4 offset[3], SMAATexture2D(colorTex), float3 c, float3 left, float3 top, float2 delta, float2 threshold)
 {
-   const float3 top_left = SMAASamplePoint(colorTex, texcoord - SMAA_RT_METRICS.xy).rgb;
-   const float3 bottom_left = SMAASamplePoint(colorTex, texcoord + SMAA_RT_METRICS.xy * float2(-1.0, 1.0)).rgb;
-   const float3 top_right = SMAASamplePoint(colorTex, texcoord + SMAA_RT_METRICS.xy * float2(1.0, -1.0)).rgb;
+   const float3 right = SMAA_COLOR_EDGE_SAMPLE(colorTex, offset[1].xy);
+   const float3 bottom = SMAA_COLOR_EDGE_SAMPLE(colorTex, offset[1].zw);
+   const float3 left_left = SMAA_COLOR_EDGE_SAMPLE(colorTex, offset[2].xy);
+   const float3 top_top = SMAA_COLOR_EDGE_SAMPLE(colorTex, offset[2].zw);
+   const float3 top_left = SMAA_COLOR_EDGE_SAMPLE(colorTex, texcoord - SMAA_RT_METRICS.xy);
+   const float3 bottom_left = SMAA_COLOR_EDGE_SAMPLE(colorTex, texcoord + SMAA_RT_METRICS.xy * float2(-1.0, 1.0));
+   const float3 top_right = SMAA_COLOR_EDGE_SAMPLE(colorTex, texcoord + SMAA_RT_METRICS.xy * float2(1.0, -1.0));
    const float d_bottom = SMAAColorDelta(c, bottom);
    const float d_right = SMAAColorDelta(c, right);
    // Left edge: along it the edges above and below; crossing it the top and bottom edges of the left pixel (outer) and of this one
@@ -197,6 +188,9 @@ float4 smaa_neighborhood_blending_ps(float4 position : SV_Position, float2 texco
 float4 smaa_resolve_ps(float4 position : SV_Position) : SV_Target
 {
    float4 color = SMAAResolvePS(position.xy * SMAA_RT_METRICS.xy, tex0, tex1, tex2);
+#if SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR && defined(SMAA_NEIGHBORHOOD_ENCODE)
+   color.rgb = SMAA_NEIGHBORHOOD_ENCODE(color.rgb);
+#endif
    SMAA_NEIGHBORHOOD_OUTPUT(color, position)
    return color;
 }

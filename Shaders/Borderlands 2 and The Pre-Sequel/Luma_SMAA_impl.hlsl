@@ -66,6 +66,7 @@ cbuffer SmaaMetricsCB : register(b1)
 // GCT_MIRROR brings the dither's negative half at black back out unclamped. One encode only: the RTV is never an SRGB view. Alpha
 // is 0, as the tonemap writes it, never T2x's velocity length. No HDR tail.
 #define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR         1
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color = float4(linear_to_gamma(color.rgb, GCT_MIRROR), 0.0);
+#define SMAA_NEIGHBORHOOD_ENCODE(rgb)             linear_to_gamma(rgb, GCT_MIRROR)
+#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.a = 0.0;
 
 #include "../Includes/SMAA_Passes.hlsl"

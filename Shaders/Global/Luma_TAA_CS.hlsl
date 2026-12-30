@@ -207,6 +207,28 @@
 #ifndef TAA_REPEAT_MAX_HISTORY_WEIGHT
 #define TAA_REPEAT_MAX_HISTORY_WEIGHT 0.985
 #endif
+// Highlight limit, an option ("TAA_FLAG_HIGHLIGHT_LIMIT"): a highlight thinner than a pixel is hit by the jitter on some
+// frames only, and the brighter it is, the more its pixel flickers. A sample over "TAA_HIGHLIGHT_LIMIT_RATIO" times its
+// surround is dimmed before the blend, which trades some of the highlight's energy for a smaller swing.
+// The surround is the brightest of the four 2x2 blocks that hold the pixel, each taken at its darkest neighbor: a surface
+// or its edge fills one of them and isn't dimmed, a line or a dot fills none. It's in max channel and scales the whole color,
+// which keeps the hue, and it only compares ratios, so it doesn't depend on the exposure.
+// The excess over the ratio is raised to 1 - "TAA_HIGHLIGHT_LIMIT_POWER" (1 is a hard limit), and a sample never goes below
+// "TAA_HIGHLIGHT_LIMIT_MIN_SCALE" of itself, which bounds the loss over a black surround.
+// The neighborhood box, the lock's test and the repeated sample check still take the game's own sample. This is for native
+// resolution only: when upscaling, the sample of an output pixel can be a neighbor's.
+#ifndef TAA_HIGHLIGHT_LIMIT
+#define TAA_HIGHLIGHT_LIMIT (!TAA_UPSCALE)
+#endif
+#ifndef TAA_HIGHLIGHT_LIMIT_RATIO
+#define TAA_HIGHLIGHT_LIMIT_RATIO 2.0
+#endif
+#ifndef TAA_HIGHLIGHT_LIMIT_POWER
+#define TAA_HIGHLIGHT_LIMIT_POWER 0.5
+#endif
+#ifndef TAA_HIGHLIGHT_LIMIT_MIN_SCALE
+#define TAA_HIGHLIGHT_LIMIT_MIN_SCALE 0.4
+#endif
 // Temporal upscaling (TAAU): the inputs are at "RenderResolution", while the history, the per pixel states and the
 // output are at "OutputResolution", with one thread per output pixel. Each output pixel takes this frame's sample only
 // when it fell inside it (the box splat of the 2x history, at the output pixel's size), otherwise a jitter-aware
@@ -334,12 +356,13 @@
 #define TAA_REACTIVE_MAX 0.9
 #endif
 
-#define TAA_FLAG_RESET          (1u << 0)
-#define TAA_FLAG_INVERTED_DEPTH (1u << 1)
-#define TAA_FLAG_REACTIVE_MASK  (1u << 2)
-#define TAA_FLAG_RESURRECTION   (1u << 3)
-#define TAA_FLAG_MOVING_EDGE    (1u << 4)
-#define TAA_FLAG_REPEAT_CHECK   (1u << 5)
+#define TAA_FLAG_RESET           (1u << 0)
+#define TAA_FLAG_INVERTED_DEPTH  (1u << 1)
+#define TAA_FLAG_REACTIVE_MASK   (1u << 2)
+#define TAA_FLAG_RESURRECTION    (1u << 3)
+#define TAA_FLAG_MOVING_EDGE     (1u << 4)
+#define TAA_FLAG_REPEAT_CHECK    (1u << 5)
+#define TAA_FLAG_HIGHLIGHT_LIMIT (1u << 6)
 
 cbuffer LumaTAAData : register(b0)
 {
@@ -560,6 +583,27 @@ float4 LoadHistory2x(bool from_tile, int2 texel, int2 tile_origin, int2 max_texe
 groupshared float depth_tile[COLOR_TILE * COLOR_TILE];
 #endif
 groupshared float4 color_tile[COLOR_TILE * COLOR_TILE];
+
+#if TAA_HIGHLIGHT_LIMIT
+// What to scale the sample at "tile_center" of the color tile by (see "TAA_HIGHLIGHT_LIMIT")
+float GetHighlightScale(int tile_center)
+{
+   float surround = 0.0;
+   [unroll] for (int y = -1; y <= 1; y += 2)
+   {
+      [unroll] for (int x = -1; x <= 1; x += 2)
+      {
+         const float3 horizontal = color_tile[tile_center + x].rgb;
+         const float3 vertical = color_tile[tile_center + y * COLOR_TILE].rgb;
+         const float3 diagonal = color_tile[tile_center + y * COLOR_TILE + x].rgb;
+         surround = max(surround, min3(max3(horizontal), max3(vertical), max3(diagonal)));
+      }
+   }
+   const float limit = TAA_HIGHLIGHT_LIMIT_RATIO * surround;
+   const float peak = max3(color_tile[tile_center].rgb);
+   return ((peak > limit) ? max(pow(saturate(limit / peak), TAA_HIGHLIGHT_LIMIT_POWER), TAA_HIGHLIGHT_LIMIT_MIN_SCALE) : 1.0);
+}
+#endif
 
 // The pixel of the 3x3 neighborhood (only its cross with "cross_only") with the closest device depth, that depth, and the
 // farthest device depth: from the group's "depth_tile" around "tile_center", or gathered when upscaling
@@ -941,6 +985,15 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
    }
 #endif
 
+   float highlight_scale = 1.0;
+#if TAA_HIGHLIGHT_LIMIT
+   [branch] if (Flags & TAA_FLAG_HIGHLIGHT_LIMIT)
+   {
+      // Not under the reactive mask: sparks and lasers are thin highlights that hold little history
+      highlight_scale = lerp(GetHighlightScale(color_tile_center), 1.0, saturate(reactive));
+   }
+#endif
+
    // The history's own box: a lock opens one side of it, a repeated sample both
    float3 history_box_min = box_min;
    float3 history_box_max = box_max;
@@ -1113,6 +1166,8 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
    {
       neighborhood[neighbor] = color_tile[color_tile_center + (neighbor / 3 - 1) * COLOR_TILE + (neighbor % 3 - 1)].rgb;
    }
+   // Only the pixel's own sample can land in its texels. Their Gaussian still takes the neighbors undimmed
+   neighborhood[4] *= highlight_scale;
    // The masked pixel's Gaussian around its center (see "TAA_HISTORY_2X")
    float3 pixel_gauss = 0.0;
    [branch] if (reactive_center > 0.0)
@@ -1188,7 +1243,7 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
    const float history_weight = (has_previous_state ? (min(history_sample.a, history_weight_cap) * depth_clip) : 0.0);
    const float accumulated_weight = rcp(2.0 - history_weight);
 
-   const float3 resolved = ToHalfRange(lerp(current, history, history_weight));
+   const float3 resolved = ToHalfRange(lerp(current * highlight_scale, history, history_weight));
 
    OutputHistory[pixel] = float4(resolved, accumulated_weight);
    // Written separately so the output can be the game's own texture (any format), while the history stays RGBA16F.

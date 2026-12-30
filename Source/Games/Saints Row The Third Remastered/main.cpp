@@ -248,7 +248,6 @@ namespace
    constexpr uint32_t ambient_hash = 0xFD45DCA7;
    // rl_prim_2d_bink_s_01, the Bink video. Which of its targets get AutoHDR: see "Video_0xE85564EB.ps_4_1.hlsl".
    constexpr uint32_t video_hash = 0xE85564EB;
-   constexpr uint32_t smaa_predication_shader_hash = CompileTimeStringHash("SRTTR SMAA Predication CS");
    // SMAA T2x's passes in place of Core's blending weight and neighborhood blend PS, its resolve, and the scene's encode and decode around
    // them (see "DrawSMAAT2xOnScene")
    constexpr uint32_t smaa_t2x_weight_shader_hash = CompileTimeStringHash("SRTTR SMAA T2x Blending Weight Calculation PS");
@@ -262,7 +261,7 @@ namespace
    bool g_smaa_t2x = false;
 #if DEVELOPMENT
    bool g_smaa_predication = true;
-   int g_smaa_debug_view = 0; // 0 off, 1 edges, 2 predication
+   int g_smaa_debug_view = 0; // 0 off, 1 edges
    // Swaps T2x's jitter phases (see "DrawSRInPlaceOfTAA"): if swapped looks worse, the phase sign is right
    bool g_smaa_t2x_flip_phase = false;
    uint32_t g_smaa_t2x_resolves_this_frame = 0;
@@ -475,15 +474,7 @@ namespace
 
 struct SaintsRowTheThirdRemasteredGameDeviceData final : public GameDeviceData
 {
-   // SMAA scratch at the swapchain size: the predication edge-ness (null if its creation failed)
-   struct SMAAScratch
-   {
-      com_ptr<ID3D11UnorderedAccessView> predication_uav;
-      com_ptr<ID3D11ShaderResourceView> predication_srv;
-      UINT width = 0;
-      UINT height = 0;
-      uint32_t last_frame = 0; // FrameIndex of SMAA's last run, for "idle_release_frames"
-   } smaa_scratch;
+   uint32_t smaa_frame = 0; // FrameIndex of SMAA's last run, for "idle_release_frames", 0 once released
    // This frame's scene depth, from the ambient pass (reset every present)
    com_ptr<ID3D11ShaderResourceView> smaa_depth_srv;
 
@@ -576,7 +567,7 @@ public:
       Mcp::RegisterValues({{"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtvbao_final_value_power", &g_gtvbao_final_value_power, 0.3f, 4.5f},
          {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f}, {"gtao_history_weight", &g_gtao_history_weight, 0.f, 0.98f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f},
          {"rcas_sharpness", &cb_luma_global_settings.GameSettings.RCASSharpness, 0.f, 1.f}, {"hide_ui", &cb_luma_global_settings.GameSettings.HideGameplayUI, 0.f, 1.f}});
-      Mcp::RegisterInts({{"smaa_debug_view", &g_smaa_debug_view, 0, 2}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"sr_mv_mode", &g_sr_mv_mode, 0, 3},
+      Mcp::RegisterInts({{"smaa_debug_view", &g_smaa_debug_view, 0, 1}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"sr_mv_mode", &g_sr_mv_mode, 0, 3},
          {"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
       // The last complete frame's, but the T2x phase mismatches (since load)
       Mcp::RegisterCounters({{"ssao.chain_ran", &g_ssao_chain_last_frame}, {"gtao.ran", &g_gtao_ran_last_frame}, {"gtao.history_ran", &g_gtao_history_ran_last_frame}, {"gtao.history_restart", &g_gtao_history_restart_last_frame},
@@ -586,8 +577,7 @@ public:
          { "reactive.unpatched",
             &g_reactive_unpatched_last_frame }});
       // "gtao.output" is the game's SSAO texture, which XeGTAO's last denoiser writes
-      Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.pred_mask", smaa_scratch.predication_srv),
-         MCP_GAME_TEXTURE("smaa.t2x_input", t2x_input.srv),
+      Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.t2x_input", t2x_input.srv),
          MCP_GAME_TEXTURE("smaa.t2x_output", t2x_output.srv),
          MCP_GAME_TEXTURE("gtao.depth_mips", gtao_scratch.depth_mips_srv),
          MCP_GAME_TEXTURE("gtao.working_0", gtao_scratch.working_srvs[0]),
@@ -638,7 +628,6 @@ public:
       default_luma_global_game_settings.HideGameplayUI = 0.f;
       cb_luma_global_settings.GameSettings = default_luma_global_game_settings;
 
-      native_shaders_definitions.emplace(smaa_predication_shader_hash, ShaderDefinition{"Luma_SRTTR_SMAAPredication", reshade::api::pipeline_subobject_type::compute_shader});
       native_shaders_definitions.emplace(gtao_prefilter_shader_hash, ShaderDefinition{"Luma_SRTTR_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "prefilter_depths16x16_cs"});
       native_shaders_definitions.emplace(gtao_main_shader_hash, ShaderDefinition{"Luma_SRTTR_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "main_pass_cs"});
       native_shaders_definitions.emplace(gtvbao_main_shader_hash, ShaderDefinition{"Luma_SRTTR_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "gtvbao_main_pass_cs"});
@@ -669,20 +658,9 @@ public:
          return false;
 
       auto& game_device_data = GetGameDeviceData(device_data);
-      auto& scratch = game_device_data.smaa_scratch;
-      if (scratch.width != size.x || scratch.height != size.y)
-      {
-         scratch = {};
-         const D3D11_TEXTURE2D_DESC desc = {.Width = size.x, .Height = size.y, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_R16_FLOAT, .SampleDesc = {.Count = 1}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS};
-         // Without it SMAA simply runs unpredicated
-         CreateTextureWithViews(native_device, desc, std::addressof(scratch.predication_uav), std::addressof(scratch.predication_srv));
-         scratch.width = size.x;
-         scratch.height = size.y;
-      }
 
       // Predication depth: the ambient pass' R24 scene depth at SMAA's size. Anything else falls back to plain ULTRA.
-      const bool predication_available = g_smaa_predication && scratch.predication_uav && HasShaders(device_data.native_compute_shaders, smaa_predication_shader_hash);
-      com_ptr<ID3D11ShaderResourceView> depth_srv = (predication_available ? game_device_data.smaa_depth_srv : nullptr);
+      com_ptr<ID3D11ShaderResourceView> depth_srv = (g_smaa_predication ? game_device_data.smaa_depth_srv : nullptr);
       if (depth_srv)
       {
          D3D11_SHADER_RESOURCE_VIEW_DESC depth_srv_desc;
@@ -692,41 +670,19 @@ public:
             depth_srv = nullptr;
          }
       }
-      ID3D11ShaderResourceView* const predication_srv = (depth_srv ? scratch.predication_srv.get() : nullptr);
-
-      if (depth_srv)
-      {
-         DrawStateStack<DrawStateStackType::Compute> compute_state;
-         compute_state.Cache(native_device_context, device_data.uav_max_count);
-         // Unbind the render targets: were the depth still bound as the DSV, D3D11 would silently null its SRV in the predication pass
-         com_ptr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-         com_ptr<ID3D11DepthStencilView> dsv;
-         native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &rtvs[0], &dsv);
-         native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
-
-         ID3D11UnorderedAccessView* const predication_uav = scratch.predication_uav.get();
-         ID3D11ShaderResourceView* const raw_depth_srv = depth_srv.get();
-         native_device_context->CSSetUnorderedAccessViews(0, 1, &predication_uav, nullptr);
-         native_device_context->CSSetShaderResources(0, 1, &raw_depth_srv);
-         native_device_context->CSSetShader(device_data.native_compute_shaders.at(smaa_predication_shader_hash).get(), nullptr, 0);
-         native_device_context->Dispatch((size.x + 7) / 8, (size.y + 7) / 8, 1);
-
-         native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, reinterpret_cast<ID3D11RenderTargetView* const*>(&rtvs[0]), dsv.get());
-         compute_state.Restore(native_device_context);
-      }
 
       // The SMAA shaders read the target size from the Luma settings and the predication scale and T2x's subsample indices from the Luma
       // data, in both stages
       SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::vertex | reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaSettings);
       SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::vertex | reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaData, 0, 0, (depth_srv ? 2.f : 1.f), subsample_indices);
       // The neighborhood blend reads the gamma input too and filters it in linear light itself ("SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR")
-      DrawSMAA(native_device, native_device_context, device_data, rtv, color_srv, color_srv, predication_srv, nullptr, t2x);
-      scratch.last_frame = cb_luma_global_settings.FrameIndex;
+      DrawSMAA(native_device, native_device_context, device_data, rtv, color_srv, color_srv, depth_srv.get(), nullptr, t2x);
+      game_device_data.smaa_frame = cb_luma_global_settings.FrameIndex;
 
 #if DEVELOPMENT
       ID3D11ShaderResourceView* const edges_srv = device_data.managed_resources.shader_resource_views["smaa_edge_detection"_h].get();
-      // Calibration aid: SMAA's edges (red = horizontal, green = vertical) or the predication edge-ness (red) replace the frame
-      ID3D11ShaderResourceView* const debug_srv = (g_smaa_debug_view == 1 ? edges_srv : (g_smaa_debug_view == 2 ? predication_srv : nullptr));
+      // Calibration aid: SMAA's edges (red = horizontal, green = vertical) replace the frame
+      ID3D11ShaderResourceView* const debug_srv = (g_smaa_debug_view == 1 ? edges_srv : nullptr);
       if (debug_srv && HasShaders(device_data.native_vertex_shaders, "Copy VS"_h) && HasShaders(device_data.native_pixel_shaders, "Copy PS"_h))
       {
          DrawStateStack<DrawStateStackType::FullGraphics> debug_state;
@@ -738,8 +694,8 @@ public:
       return true;
    }
 
-   // SMAA in place of the FXAA draw: it reads FXAA's input (t0) and writes FXAA's render target. Returns false, and FXAA draws, when an input,
-   // a shader or the scratch is missing.
+   // SMAA in place of the FXAA draw: it reads FXAA's input (t0) and writes FXAA's render target. Returns false, and FXAA draws, when an input
+   // or a shader is missing.
    bool DrawSMAAInPlaceOfFXAA(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, bool* updated_cbuffers)
    {
       com_ptr<ID3D11RenderTargetView> rtv;
@@ -1531,9 +1487,9 @@ public:
       auto& game_device_data = GetGameDeviceData(device_data);
       game_device_data.smaa_depth_srv = nullptr;
       // Scratch of a feature turned off or idle goes back, on the render thread between frames, Core's SMAA intermediates included
-      if (game_device_data.smaa_scratch.width != 0 && cb_luma_global_settings.FrameIndex - game_device_data.smaa_scratch.last_frame > idle_release_frames)
+      if (game_device_data.smaa_frame != 0 && cb_luma_global_settings.FrameIndex - game_device_data.smaa_frame > idle_release_frames)
       {
-         game_device_data.smaa_scratch = {};
+         game_device_data.smaa_frame = 0;
          ReleaseSMAAIntermediates(device_data);
       }
       if (game_device_data.gtao_scratch.width != 0 && (!g_gtao_enable || cb_luma_global_settings.FrameIndex - game_device_data.gtao_scratch.last_frame > idle_release_frames))
@@ -1787,10 +1743,10 @@ public:
       {
          ImGui::SetTooltip("Finds edges by geometry (plane deviation of the scene depth) as well as by colour, so texture detail stays sharp while silhouettes are antialiased. Not saved.");
       }
-      ImGui::Combo("SMAA Predication Debug View", &g_smaa_debug_view, "Off\0Edges\0Predication\0");
+      ImGui::Combo("SMAA Debug View", &g_smaa_debug_view, "Off\0Edges\0");
       if (ImGui::IsItemHovered())
       {
-         ImGui::SetTooltip("Replaces the frame with SMAA's edges (red = horizontal, green = vertical) or the predication edge-ness (red).\nToggle SMAA Predication to compare: texture detail should lose edges, silhouettes keep them.");
+         ImGui::SetTooltip("Replaces the frame with SMAA's edges (red = horizontal, green = vertical).\nToggle SMAA Predication to compare: texture detail should lose edges, silhouettes keep them.");
       }
 
       ImGui::SeparatorText("Diagnostics");

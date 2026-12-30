@@ -1,6 +1,7 @@
-// Yakuza: Like a Dragon - ps_render_fb (0x814A9A6B) and ps_render_fb_2x2 (0xB6329509, a 2x2 average): the canvas, with the UI on it, through the game's
-// color matrix into the swapchain: sRGB encoded in SDR, code values for a 2.2 decode ("CanvasToDisplay") in HDR. The game's "Screen Brightness" is ignored: its gamma pivots on 1, so "brighter" would dim the HDR
-// highlights, and the paper whites do its job.
+// Yakuza: Like a Dragon - ps_render_fb (0x814A9A6B) and ps_render_fb_2x2 (0xB6329509, a 2x2 average): the canvas, with the UI on it,
+// through the game's color matrix into the swapchain: sRGB encoded in SDR, code values for a 2.2 decode ("CanvasToDisplay") in HDR.
+// With "TONEMAP_TYPE" >= 1 the game's "Screen Brightness" is ignored: its gamma pivots on 1, so "brighter" would dim the HDR highlights, and
+// the paper whites do its job.
 // clang-format off
 // "Common.hlsl" first: it defines the game's settings struct
 #include "Includes/Common.hlsl"
