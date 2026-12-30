@@ -52,20 +52,24 @@ bool Draw(VkCommandBuffer command_buffer, const Image& source, const Image& targ
    const auto search = DB::FindTexture(device, "smaa_search_tex"_h);
    const auto edges = DB::GetTexture(device, "smaa_edges"_h, size.width, size.height, VK_FORMAT_R8G8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
    const auto weights = DB::GetTexture(device, "smaa_weights"_h, size.width, size.height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
-   if (!area || !search || !edges || !weights)
+   // The pixels with an edge, at the passes' depth of zero
+   const auto mask = DB::GetTexture(device, "smaa_mask"_h, size.width, size.height, VK_FORMAT_D16_UNORM, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+   if (!area || !search || !edges || !weights || !mask)
       return false;
    const DB::CustomData parameters = Parameters(size.width, size.height, options, bool(predication));
    DB::CustomData weights_parameters = parameters;
    if (is_temporal)
       weights_parameters.custom_data_4 = temporal.subsample;
    // Named, not tagged: command buffers recorded at once each read their own
-   const auto pass = [&](uint64_t vertex_shader, uint64_t pixel_shader, const DB::CustomData& custom, const Image& output, std::initializer_list<Luma::Draw::Vulkan::NamedImage> named) {
+   const auto pass = [&](uint64_t vertex_shader, uint64_t pixel_shader, const DB::CustomData& custom, const Image& output, std::initializer_list<Luma::Draw::Vulkan::NamedImage> named,
+                        const Luma::Draw::Vulkan::DepthTarget& depth = {}) {
       return Luma::Draw::Vulkan::DrawFullscreen(command_buffer,
-         {.vertex_shader = vertex_shader, .pixel_shader = pixel_shader, .custom = custom, .inputs = {.named = {named.begin(), named.size()}}, .target = output});
+         {.vertex_shader = vertex_shader, .pixel_shader = pixel_shader, .custom = custom, .inputs = {.named = {named.begin(), named.size()}}, .target = output, .depth = depth, .clear = bool(depth.image)});
    };
    return pass("SMAA_Edge_VS"_h, "SMAA_Edge_PS"_h, parameters, *edges,
-             {{"smaa_edge_source"_h, edge_source ? edge_source : source}, {"smaa_predication"_h, predication ? predication : source}}) &&
-      pass("SMAA_Weights_VS"_h, weights_shader, weights_parameters, *weights, {{"smaa_edges"_h, *edges}, {"smaa_area_tex"_h, *area}, {"smaa_search_tex"_h, *search}}) &&
+             {{"smaa_edge_source"_h, edge_source ? edge_source : source}, {"smaa_predication"_h, predication ? predication : source}}, {.image = *mask, .write = true}) &&
+      pass("SMAA_Weights_VS"_h, weights_shader, weights_parameters, *weights, {{"smaa_edges"_h, *edges}, {"smaa_area_tex"_h, *area}, {"smaa_search_tex"_h, *search}},
+         {.image = *mask, .compare = VK_COMPARE_OP_EQUAL}) &&
       pass("SMAA_Blend_VS"_h, blend_shader, parameters, target, {{"smaa_source"_h, source}, {"smaa_weights"_h, *weights}, {"smaa_velocity"_h, temporal.velocity}});
 }
 
