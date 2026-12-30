@@ -7,7 +7,8 @@
 // "xess": the provider is XeSS-FG, as "fsr", whose images are DXGI's (DxgiCapture.hpp). "xesslost": and its D3D12 presents fail. "colors": only writes
 // what the display gets of the scene, for Check.py to compare a provider's swapchain with the driver's.
 // "measure": only prints the GPU's time per frame, its memory and the latency, in the size of LUMA_TEST_SIZE ("2560x1440"), with frames that take the GPU
-// LUMA_TEST_LOAD_MS and the CPU LUMA_TEST_BUSY_MS, and tearing with LUMA_TEST_IMMEDIATE.
+// LUMA_TEST_LOAD_MS and the CPU LUMA_TEST_BUSY_MS, and tearing with LUMA_TEST_IMMEDIATE. LUMA_TEST_FILL_MS: what 16 MB take the GPU, for the same
+// load in several builds.
 // "stall": a game with uneven frames, for LUMA_TEST_SECONDS: no wait of the provider's may stay without its signal.
 // "bridgefsr", "bridgedlss": the provider runs in the 64 bit helper, which takes seconds to start, and which the app ends and suspends. "bridgestarts": only
 // that it generates, on the first device. "bridgefails": that it doesn't, and that the app's images are shown.
@@ -1360,7 +1361,10 @@ int main(int argc, char** argv)
          {
             char busy[16] = "3";
             GetEnvironmentVariableA("LUMA_TEST_BUSY_MS", busy, sizeof(busy));
-            presenter.load = {.fills = uint32_t(atof(load) / MeasureFill(presenter)), .busy_ms = uint32_t(atoi(busy))};
+            // To compare two builds of Luma: what one adds to a present would be measured as a part of the fills
+            char fill[16] = "";
+            const double fill_ms = GetEnvironmentVariableA("LUMA_TEST_FILL_MS", fill, sizeof(fill)) != 0 ? atof(fill) : MeasureFill(presenter);
+            presenter.load = {.fills = uint32_t(atof(load) / fill_ms), .busy_ms = uint32_t(atoi(busy))};
          }
          if (generates)
          {

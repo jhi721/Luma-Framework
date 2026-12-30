@@ -48,6 +48,7 @@ if os.environ.get("LUMA_TEST_LOSE_DEVICE") == "1":
 # To find whose error a failed passes run is, what a driver does without Luma, and what Development.Validation.Dred and following the calls cost: only when they are asked for
 NAMED = ("passescopied", "passesplain", "ways", "drawcost", "cost", "lostdevice", "fgmeasure")
 COST_BASE = os.environ.get("LUMA_COST_BASE")  # The cost run compares with the builds in it: Development\vulkan-1.dll and Publishing\vulkan-1.dll
+COST_BUILDS = os.environ.get("LUMA_COST_BUILDS", "publishing development").split()  # As in Check.py
 RESHADE = os.environ.get("RESHADE")  # The real one's x64 dll with add-ons, for the runs with it. The runs with ReShade are x64 ones
 DXP = os.environ.get("LumaDxpDir")  # DXP's SDK, which the builds of Luma then have too (Luma2.Game.props)
 EFFECT = """#include "ReShade.fxh"
@@ -149,6 +150,9 @@ def prepare(name, mode, decides=()):
     bins = [os.path.join(BRIDGE_HELPER if mode in BRIDGED else BUILDS["Development"], "Luma", "Bin", sdk) for sdk in SDKS.get(mode, ())]
     folder = make_folder(name, [os.path.join(OUT, app + ".exe")], [os.path.join(OUT, shader + ".spv") for shader, *_ in SHADERS] + ([os.path.join(OUT, "TrackingTest.pdb")] if app == "TrackingTest" else []),
                          [*decides, *reshade, *(entry.path for sdk in bins for entry in os.scandir(sdk) if entry.is_file())], bins)
+    if mode in ("dlssg", "fgmeasure"):  # The images are checked, and the development build of DLSS-G writes over them
+        for target in (folder, os.path.join(folder, "Luma", "Bin", "Streamline")):
+            shutil.copy2(os.path.join(LUMA2, "External", "Streamline", "bin", "x64", "nvngx_dlssg.dll"), target)
     if mode in BRIDGED:
         for file in (*([] if X86 else [BRIDGE]), os.path.join(BRIDGE_HELPER, "Luma-Upscaler.exe"), os.path.join(OUT, "helper", "Fake-Upscaler.exe")):
             shutil.copy2(file, folder)
@@ -205,8 +209,8 @@ def do_part(gpu, mode, part):
 
 def do_cost(gpu):
     """A folder for each build"""
-    folders = {"publishing": prepare(f"{gpu}-costpublishing", "cost")}
-    for build in ("Development", "Publishing") if COST_BASE else ():
+    folders = {"publishing": prepare(f"{gpu}-costpublishing", "cost")} if "publishing" in COST_BUILDS else {}
+    for build in (build for build in ("Development", "Publishing") if COST_BASE and build.lower() in COST_BUILDS):
         library = os.path.join(COST_BASE, build, "vulkan-1.dll")
         folder = folders["base" + build.lower()] = prepare(f"{gpu}-costbase{build.lower()}", "cost", [library])
         shutil.copy2(library, folder)
@@ -262,7 +266,7 @@ if has_cost and len(runs) != 1:
     sys.exit("The cost run measures times: alone, one gpu at a time")
 if not has_bridge and any(run.endswith(tuple(BRIDGED)) for run in runs):
     sys.exit("Build Tools\\VulkanDrawBridgeTest x64 and Tools\\VulkanDrawTest Win32, Development-Release")
-check_builds([*runs, "publishing"] if has_cost else runs)
+check_builds([*runs, *COST_BUILDS] if has_cost else runs)
 # With symbols, for a crash's stack in a driver
 files = [(source, (*APP, "dbghelp.lib", "pdh.lib", "/Z7", "/DEBUG") if source.endswith(("TrackingTest.cpp", "FrameGenerationTest.cpp")) else APP) for source in in_source(*(app + ".cpp" for app in (*dict.fromkeys(APPS.values()), "ClampTest", "LostDeviceTest", "MotionVectorShaderTest")))] + [(source, LAYER) for source in in_source("PresentLayer.cpp", *([] if X86 else ["ReShadeLayer.cpp"]))]
 if any("recipes" in run for run in runs):
