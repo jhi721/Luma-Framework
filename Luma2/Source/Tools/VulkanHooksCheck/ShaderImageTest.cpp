@@ -25,6 +25,7 @@
 #include "Resources/Vulkan/VulkanSamplers.hpp"
 #include "Resources/Vulkan/VulkanScaling.hpp"
 #include "Resources/Vulkan/VulkanUpgrades.hpp"
+#include "Shaders/ShaderPatching.hpp"
 #include "Shaders/Vulkan/VulkanShaderObjects.hpp"
 #include "Shaders/Vulkan/VulkanVariants.hpp"
 #include "Tracking/Vulkan/VulkanCommands.hpp"
@@ -318,6 +319,14 @@ std::optional<Module> Reflect(std::span<const uint8_t>, std::optional<ShaderStag
    return module;
 }
 } // namespace Spirv
+
+namespace Patching {
+const Options& GetOptions()
+{
+   static const Options options;
+   return options;
+}
+} // namespace Patching
 
 namespace Variants {
 namespace Vulkan {
