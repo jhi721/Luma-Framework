@@ -472,7 +472,7 @@ bool Dispatch(const Call& call, uint64_t shader, const DB::D3D11::Texture& outpu
    if (!DB::HasShader(call.device, shader))
       return false;
    Draw::D3D11::StateStack stack{.mask = Draw::COMPUTE};
-   // An attached DSV would silently null the depth SRV during predication.
+   // A target of the game still attached would silently null its SRV here.
    stack.mask.targets = true;
    Draw::D3D11::Save(call.context, stack);
    call.context->OMSetRenderTargets(0, nullptr, nullptr);
@@ -719,16 +719,10 @@ DrawResult Smaa(const Call& call)
       return DrawResult::None;
    if (!resolve)
    {
-      ComPtr<ID3D11ShaderResourceView> predication;
-      if (Size(game.depth.Get()) == size)
-      {
-         const auto edges = Texture(call, "so_predication"_h, size, DXGI_FORMAT_R16_FLOAT, D3D11_BIND_UNORDERED_ACCESS);
-         if (edges && Dispatch(call, "SO_SMAAPredication"_h, *edges, size, {game.depth.Get()}))
-            predication = edges->srv;
-      }
+      auto* const predication = Size(game.depth.Get()) == size ? game.depth.Get() : nullptr;
       // SharpU keeps the triangular areas for patterns 3 and 12. Sharper text and grills, slightly softer subpixel moire.
-      if (DrawTemporal(call, source.Get(), target.Get(), predication.Get()) ||
-         Effects::SMAA::D3D11::Draw(call.context, source.Get(), target.Get(), {.area_texture = Effects::SMAA::AreaTexture::SharpU, .gamma_encoded = true}, nullptr, predication.Get()))
+      if (DrawTemporal(call, source.Get(), target.Get(), predication) ||
+         Effects::SMAA::D3D11::Draw(call.context, source.Get(), target.Get(), {.area_texture = Effects::SMAA::AreaTexture::SharpU, .gamma_encoded = true}, nullptr, predication))
       {
          game.sharpen = true;
          return DrawResult::Replaced;
@@ -1021,6 +1015,8 @@ void Luma::Game::Init()
    Shaders::Files::AddCustom({.name = "SO_Weights", .file = "Luma_SO_T2x.hlsl", .target = "ps_5_0", .entry = "smaa_blending_weight_calculation_ps"});
    Shaders::Files::AddCustom({.name = "SO_Blend", .file = "Luma_SO_T2x.hlsl", .target = "ps_5_0", .entry = "smaa_neighborhood_blending_ps"});
    Shaders::Files::AddCustom({.name = "SO_Resolve", .file = "Luma_SO_T2x.hlsl", .target = "ps_5_0", .entry = "resolve"});
+   // The game's reversed depth, for SMAA's predication
+   Effects::SMAA::SetFeatures({.depth_predication = true, .reversed_depth = true});
    SetOptions({
       .cbuffers = {.settings_slot = 13, .data_slot = 12, .update_luma_instance_data = UpdateInstanceData},
       .smaa = true,
@@ -1036,7 +1032,7 @@ void Luma::Game::Init()
    using Resources::Upgrade::SizeFilters;
    Resources::Upgrade::SetRules({.formats = {DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_TYPELESS},
       .size_filters = SizeFilters::SwapchainResolution | SizeFilters::CustomAspectRatio});
-   for (const auto name : {"so_velocity", "so_opaque", "so_reactive", "so_exposure", "so_output", "so_bloom", "so_predication", "so_rcas", "so_history_a", "so_history_b"})
+   for (const auto name : {"so_velocity", "so_opaque", "so_reactive", "so_exposure", "so_output", "so_bloom", "so_rcas", "so_history_a", "so_history_b"})
       Resources::Database::RegisterRuntimeTexture(name);
    SetEvents(Events{.on_init_device = OnInitDevice, .on_init_swapchain = OnInitSwapchain, .on_present = OnPresent});
    SetEvents(D3D11::Events{

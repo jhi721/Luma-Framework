@@ -51,10 +51,15 @@ void RegisterShaders()
    std::vector<Define> edge;
    if (features.morphological_edges)
       edge.push_back({"SMAA_MORPHOLOGICAL_EDGE_SUPPRESSION", "1"});
-   if (features.edgeness_predication)
+   if (features.edgeness_predication || features.depth_predication)
    {
       edge.push_back({"SMAA_PREDICATION_EDGENESS", "1"});
       edge.push_back({"SMAA_PREDICATION_THRESHOLD", "0.5"});
+   }
+   if (features.depth_predication)
+   {
+      edge.push_back({"DEPTH_PREDICATION", "1"});
+      edge.push_back({"REVERSED_DEPTH", features.reversed_depth ? "true" : "false"});
    }
    const Shaders::Files::CustomShader shaders[] = {
       {.name = "SMAA_Edge_VS", .file = FILE, .target = "vs_5_0", .entry = "smaa_edge_detection_vs"},
@@ -85,7 +90,7 @@ void RegisterShaders()
 
 Resources::Database::CustomData Parameters(UINT width, UINT height, const Options& options, bool predication)
 {
-   return {width, height, predication ? 2.f : 1.f, float((options.edge_detection == EdgeDetection::Luma ? 1 : 0) | (options.gamma_encoded ? 2 : 0))};
+   return {width, height, predication ? options.predication_tolerance : 0.f, float((options.edge_detection == EdgeDetection::Luma ? 1 : 0) | (options.gamma_encoded ? 2 : 0))};
 }
 } // namespace SMAA
 } // namespace Effects

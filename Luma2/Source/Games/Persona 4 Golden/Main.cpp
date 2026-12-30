@@ -130,7 +130,7 @@ constexpr uint32_t SHADOW_PS = 0xC1E8867A;
 
 #if DEVELOPMENT
 int32_t SmaaPredication = 1; // From the scene depth
-float SmaaPredicationTolerance = 0.02f; // Plane deviation (see "Luma_P4G_DepthEdges.cs_5_0.hlsl")
+float SmaaPredicationTolerance = 0.02f; // Plane deviation (see "Includes/Effects/DepthEdges.hlsl")
 int32_t MotionVectorsEnable = 0; // Without an upscaler
 int32_t DisableJitter = 0; // No projection jitter with the upscaler (to compare jitter dependent artifacts)
 int32_t ForceJitter = 0; // Projection jitter without an upscaler
@@ -582,31 +582,16 @@ void CloseScene(const Call& call, MV::D3D11::State& state)
 
 // SharpU keeps the triangular areas for patterns 3 and 12 (1.0's SMAA_SMOOTH_U_SHAPES 0). Edges are detected on the encoded canvas, the
 // neighborhood blend filters in linear light.
-constexpr SMAA::Options SMAA_OPTIONS = {.area_texture = SMAA::AreaTexture::SharpU, .gamma_encoded = true};
-
-// SMAA's predication mask from this frame's scene depth. Null, for a plain ULTRA, if an input is missing.
-ComPtr<ID3D11ShaderResourceView> DrawPredication(const Call& call, uint2 size)
+SMAA::Options SmaaOptions()
 {
-   if (!SmaaPredication || !DB::HasShader(call.device, "P4G_DepthEdges"_h))
-      return {};
-   Draw::D3D11::StateStack stack{.mask = Draw::COMPUTE};
-   stack.mask.targets = true;
-   Draw::D3D11::Save(call.context, stack);
-   call.context->OMSetRenderTargets(0, nullptr, nullptr);
-   ID3D11ShaderResourceView* const depth = CopySceneDepth(call.device, call.context, *call.device_data->game, true);
-   // The mask is in the 0-1 range and is only tested against 0.5, so 8 bits are enough
-   const auto edges = depth && Size(depth) == size ? Texture(call.device, "p4g_predication"_h, size, DXGI_FORMAT_R8_UNORM, D3D11_BIND_UNORDERED_ACCESS) : std::nullopt;
-   if (edges)
-   {
-      DB::BindShader(call.context, "P4G_DepthEdges"_h, {.custom_data_3 = SmaaPredicationTolerance});
-      call.context->CSSetUnorderedAccessViews(0, 1, edges->uav.GetAddressOf(), nullptr);
-      call.context->CSSetShaderResources(0, 1, &depth);
-      DispatchOver(call.context, size);
-      ID3D11UnorderedAccessView* const no_output = nullptr;
-      call.context->CSSetUnorderedAccessViews(0, 1, &no_output, nullptr);
-   }
-   Draw::D3D11::Restore(call.context, stack);
-   return edges ? edges->srv : nullptr;
+   return {.area_texture = SMAA::AreaTexture::SharpU, .gamma_encoded = true, .predication_tolerance = SmaaPredicationTolerance};
+}
+
+// This frame's scene depth, for SMAA's predication. Null, for a plain ULTRA, if it's missing or of another size.
+ID3D11ShaderResourceView* GetPredication(const Call& call, uint2 size)
+{
+   ID3D11ShaderResourceView* const depth = SmaaPredication ? CopySceneDepth(call.device, call.context, *call.device_data->game, true) : nullptr;
+   return depth && Size(depth) == size ? depth : nullptr;
 }
 
 // SMAA ULTRA, 1x or T2x, on the gamma encoded scene canvas. Null if it didn't draw.
@@ -618,12 +603,12 @@ ComPtr<ID3D11ShaderResourceView> DrawSmaa(const Call& call, ID3D11ShaderResource
    if (!output)
       return {};
    game.smaa_frame = game.frame;
-   const auto predication = DrawPredication(call, size);
+   auto* const predication = GetPredication(call, size);
    // T2x needs the complete motion vectors of this frame at the same size, and runs once per frame. Without them this frame is 1x, and the
    // next one doesn't jitter.
    const auto* const state = MV::D3D11::GetState(call.context);
    if (state && game.t2x && game.motion_ready && game.t2x_frame != game.frame && Size(state->srv.Get()) == size &&
-      SMAA::D3D11::DrawT2x(call.context, scene, output->rtv.Get(), {.velocity = state->srv.Get(), .subsample = float(game.t2x_phase + 1), .history_valid = game.t2x_frame == game.frame - 1}, SMAA_OPTIONS, nullptr, predication.Get()))
+      SMAA::D3D11::DrawT2x(call.context, scene, output->rtv.Get(), {.velocity = state->srv.Get(), .subsample = float(game.t2x_phase + 1), .history_valid = game.t2x_frame == game.frame - 1}, SmaaOptions(), nullptr, predication))
    {
       game.t2x_frame = game.frame;
 #if DEVELOPMENT
@@ -631,7 +616,7 @@ ComPtr<ID3D11ShaderResourceView> DrawSmaa(const Call& call, ID3D11ShaderResource
 #endif
       return output->srv;
    }
-   return SMAA::D3D11::Draw(call.context, scene, output->rtv.Get(), SMAA_OPTIONS, nullptr, predication.Get()) ? output->srv : nullptr;
+   return SMAA::D3D11::Draw(call.context, scene, output->rtv.Get(), SmaaOptions(), nullptr, predication) ? output->srv : nullptr;
 }
 
 // The closed scene antialiased (the upscaler's output if it drew this frame, or SMAA of "scene") and sharpened. Null with neither, and Final
@@ -1546,7 +1531,7 @@ void Luma::Game::Init()
    Settings::Compatibility::Register(RULES);
    // Paper white is the user's, not the OS reference level
    Settings::SetDefault(Display::Keys::LINK_OS_WHITE_LEVEL, false);
-   SMAA::SetFeatures({.morphological_edges = true, .edgeness_predication = true, .t2x = true, .t2x_uv_velocity = true});
+   SMAA::SetFeatures({.morphological_edges = true, .depth_predication = true, .t2x = true, .t2x_uv_velocity = true});
 
    // The scene stays gamma encoded (1 = paper white) up to Final's display map, which pre-scales it by the game and UI paper white (UI draw
    // type 2). The UI then blends on it as in vanilla, and the composition encodes to scRGB.
@@ -1566,7 +1551,7 @@ void Luma::Game::Init()
    // so we also need the aspect ratio filter. The 2048x2048 shadow map stays 8 bit.
    using Resources::Upgrade::SizeFilters;
    Resources::Upgrade::SetRules({.formats = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_TYPELESS}, .size_filters = SizeFilters::SwapchainResolution | SizeFilters::SwapchainAspectRatio});
-   for (const auto name : {"p4g_sr_output", "p4g_exposure", "p4g_predication", "p4g_smaa", "p4g_rcas", "p4g_feedback_delta", "p4g_vanilla_canvas", "p4g_feedback_scene", "p4g_ui_feedback", "p4g_ui_echo", "p4g_canvas", "p4g_hudless"})
+   for (const auto name : {"p4g_sr_output", "p4g_exposure", "p4g_smaa", "p4g_rcas", "p4g_feedback_delta", "p4g_vanilla_canvas", "p4g_feedback_scene", "p4g_ui_feedback", "p4g_ui_echo", "p4g_canvas", "p4g_hudless"})
       DB::RegisterRuntimeTexture(name);
 
    Events events = {.on_init_swapchain = OnInitSwapchain, .on_present = OnPresent};
