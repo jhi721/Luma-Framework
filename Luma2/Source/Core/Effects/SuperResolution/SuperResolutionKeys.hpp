@@ -14,6 +14,8 @@ inline constexpr Settings::Id<int32_t> SR_FSR4_MODEL = {"Luma.SuperResolution.Fs
 
 inline constexpr Settings::Id<int32_t> SR_LUMA_TAA_QUALITY = {"Luma.SuperResolution.LumaTaaQuality"};
 
+inline constexpr Settings::Id<bool> SR_LUMA_TAA_REDUCE_HIGHLIGHT_FLICKER = {"Luma.SuperResolution.LumaTaaReduceHighlightFlicker"};
+
 inline constexpr Settings::Id<float> SR_VELOCITY_FACTOR = {"Luma.SuperResolution.FsrVelocityFactor"};
 
 inline constexpr Settings::Id<int32_t> SR_AUTO_EXPOSURE = {"Luma.SuperResolution.AutoExposure"};

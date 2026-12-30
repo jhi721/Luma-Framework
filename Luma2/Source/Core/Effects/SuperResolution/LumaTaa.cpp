@@ -18,6 +18,7 @@ constexpr uint32_t FLAG_REACTIVE_MASK = 1u << 2;
 constexpr uint32_t FLAG_RESURRECTION = 1u << 3;
 constexpr uint32_t FLAG_MOVING_EDGE = 1u << 4;
 constexpr uint32_t FLAG_REPEAT_CHECK = 1u << 5;
+constexpr uint32_t FLAG_HIGHLIGHT_LIMIT = 1u << 6;
 
 constexpr std::array<uint64_t, QUALITY_COUNT> NATIVE_SHADERS = {"LumaTAA_Low"_h, "LumaTAA_Medium"_h, "LumaTAA_High"_h};
 constexpr std::array<uint64_t, QUALITY_COUNT> UPSCALE_SHADERS = {"LumaTAA_LowUpscale"_h, "LumaTAA_MediumUpscale"_h, "LumaTAA_HighUpscale"_h};
@@ -149,6 +150,7 @@ Constants BeginDraw(History& history, const SettingsData& settings, const DrawPa
    flags |= resurrection ? FLAG_RESURRECTION : 0u;
    flags |= moving_edge ? FLAG_MOVING_EDGE : 0u;
    flags |= repeat_check ? FLAG_REPEAT_CHECK : 0u;
+   flags |= Settings::Get(Keys::SR_LUMA_TAA_REDUCE_HIGHLIGHT_FLICKER) ? FLAG_HIGHLIGHT_LIMIT : 0u;
    const Math::float2 render = {float(params.render_width), float(params.render_height)};
    const Math::float2 output = {float(settings.output_width), float(settings.output_height)};
    // Games pass an infinite projection's far plane as they like (FLT_MAX), the shader multiplies both planes
