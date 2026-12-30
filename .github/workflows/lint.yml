@@ -25,7 +25,7 @@ jobs:
           tidy-checks: '-*' # clang-tidy has no compile database here, so it only reports noise
           files-changed-only: true # should be set to true initially, but false for testing
           thread-comments: false
-          ignore: 'Source/External/** | **/safetyhook* | **/Zydis*'
+          ignore: 'Source/External/** | Luma2/External/** | **/safetyhook* | **/Zydis*'
       - name: Fail fast?!
         if: steps.linter.outputs.checks-failed > 0
         run: exit 1
