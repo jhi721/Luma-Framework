@@ -1997,6 +1997,17 @@ const Setting SETTINGS[] = {
       .live = true,
    },
    {
+      .key = "Blowout",
+      .label = "Blowout",
+      .tooltip = "How much bright colors fade to white, HDR only (1 = vanilla, 0 = keep their color).",
+      .category = "Grade",
+      .game_table = "Grade",
+      .default_value = 1.f,
+      .range = Range{0.f, 1.f},
+      .source = Binding{&cb_luma_global_settings.GameSettings.Blowout},
+      .live = true,
+   },
+   {
       .key = "ColorGradingIntensity",
       .label = "Color Grading Intensity",
       .tooltip = "Strength of the game's own color grading (1 = vanilla, 0 = neutral).",

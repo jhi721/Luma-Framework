@@ -175,7 +175,7 @@ CASES = {
 def get_settings(shader, mode=HDR, peak=1000, white=GAME_WHITE, **changes):
     if mode == SDR:
         peak = white = 80
-    values = dict(DisplayMode=mode, PeakWhiteNits=peak, GamePaperWhiteNits=white, UIPaperWhiteNits=white, HDRTonemap=1, Exposure=1, Contrast=1, Saturation=1, ColorGradingIntensity=1, BloomIntensity=1, VignetteIntensity=1) | changes
+    values = dict(DisplayMode=mode, PeakWhiteNits=peak, GamePaperWhiteNits=white, UIPaperWhiteNits=white, HDRTonemap=1, Exposure=1, Contrast=1, Saturation=1, Blowout=1, ColorGradingIntensity=1, BloomIntensity=1, VignetteIntensity=1) | changes
     return {SETTINGS: shader.pack(SETTINGS, values)}
 
 
@@ -287,6 +287,22 @@ def check_display(name, ours):
                         check(f"{text}, HDR {peak} nits: the game's hue", seen.any() and error < 0.03, f"ratios off by {error:.4f}, with the game's dither")
     gray = shade((1, 0.5, 0.2), {}, TEXTBOOK, Saturation=0)
     check(f"{name}: Saturation 0 is gray", np.ptp(gray, axis=1).max() < 1e-3)
+    for curve_name, curve in (("textbook curve", TEXTBOOK), ("captured curve", CAPTURED), ("long toe", LONG_TOE)):
+        for color in ((1, 0.5, 0.2), (0.2, 0.3, 1)):
+            for effect, changes in (("", {}), (", saturation 1.5 on the encoded color", {19: [1.5, 0, 0, 0], 24: [2, 0, 0, 0]})):
+                text = f"{name}, {curve_name}, {color}{effect}"
+                game, half, none = (shade(color, changes, curve, Blowout=blowout) for blowout in (1, 0.5, 0))
+                below, bright = ramp <= get_pivot(curve), ramp > 4
+                lowest = [get_light_ratios(result).min(1) for result in (game, half, none)]
+                check(f"{text}: Blowout leaves what is below the pivot", np.abs(none - game)[below].max() < 1e-4)
+                # On a display so bright that the display map does nothing there
+                light = [(shade(color, changes, curve, peak=10000, white=10, Blowout=blowout) ** 2.2 @ [0.2126, 0.7152, 0.0722])[(ramp > 0.01) & (ramp < 4)] for blowout in (1, 0.5, 0)]
+                error = max(np.abs(other / light[0] - 1).max() for other in light[1:])
+                check(f"{text}: Blowout keeps the luminance", error < 0.01, f"off by {error:.2%}")
+                check(f"{text}: Blowout 0 is monotonic", (np.diff(none.max(1)) > -1e-5).all())
+                check(f"{text}: less Blowout, more color", (lowest[2] <= lowest[1] + 1e-5).all() and (lowest[1] <= lowest[0] + 1e-5).all() and (lowest[2][bright] < lowest[0][bright] - 0.02).all(), "lowest channel at the end " + ", ".join(f"{value[-1]:.3f}" for value in lowest))
+                check(f"{text}: Blowout 0 doesn't whiten further up", np.ptp(lowest[2][ramp > 20]) < 0.05, f"{np.ptp(lowest[2][ramp > 20]):.4f}")
+                check(f"{text}: Blowout 0 has no step, within the peak", np.isfinite(none).all() and none.min() >= 0 and np.abs(np.diff(none, axis=0)).max() < 1.5 * np.abs(np.diff(game, axis=0)).max() + 1e-3 and none.max() <= (1000 / GAME_WHITE) ** (1 / 2.2) * PEAK_ERROR)
     check(f"{name}: Contrast 1.2 darkens the shadows, brightens the highlights", (lambda a, b: (a[(ramp > 0.01) & (ramp < 0.05)] < b[(ramp > 0.01) & (ramp < 0.05)]).all() and a[np.searchsorted(ramp, 3), 0] > b[np.searchsorted(ramp, 3), 0])(shade((1, 1, 1), {}, TEXTBOOK, Contrast=1.2), shade((1, 1, 1), {}, TEXTBOOK)))
 
 
@@ -317,10 +333,13 @@ MUTATIONS = {
     "encoded saturation lost": ("ColorCorrectionMasterSaturation.x > 1.0 ?", "false ?"),
     "circle and square swapped": ("lerp(GetSquareVignette(position), 1.0 - length(position), VignetteParms.x)", "lerp(1.0 - length(position), GetSquareVignette(position), VignetteParms.x)"),
     "cell edges twice as wide": ("edgeDistance < 0.02", "edgeDistance < 0.04"),
-    "gain from the pivot's own light": ("(peak - pivot) * slope", "0.0"),
+    "gain from the pivot's own light": ("max(0.0, c - pivot) * slope", "0.0"),
     "pivot always at mid gray": ("return min(max(root, MidGray), 1.0);", "return MidGray;"),
     "gain 2% too high": ("max(1.0, light.x / max(light.y, FLT_MIN))", "1.02 * max(1.0, light.x / max(light.y, FLT_MIN))"),
-    "display map left out": ("GammaCanvasDisplayMap(color * gain, LumaSettings.GameSettings.Contrast, LumaSettings.GameSettings.Saturation, 0.0, 0.0)", "color * gain"),
+    "display map left out": ("GammaCanvasDisplayMap(color, LumaSettings.GameSettings.Contrast, LumaSettings.GameSettings.Saturation, 0.0, 0.0)", "color"),
+    "Blowout the other way around": ("color, blowout);", "color, 1.0 - blowout);"),
+    "Blowout that dims colorful lights": ("color *= luminance / max(GetLuminance(color, CS_BT709), FLT_MIN);", ""),
+    "Blowout without the encoded saturation": ("ApplyEncodedSaturation(EncodeToneMapped(ToneCurveWithoutShoulder(c), gamma), saturation)", "EncodeToneMapped(ToneCurveWithoutShoulder(c), gamma)"),
     "cameras before the grade's scale": ("   color = color * scale.rgb + scale.a;\n#if TONEMAP_CCTV\n   color = ApplyCameraColors(color, undistortedUV, lensUV);\n#endif\n", "#if TONEMAP_CCTV\n   color = ApplyCameraColors(color, undistortedUV, lensUV);\n#endif\n   color = color * scale.rgb + scale.a;\n"),
     "grain's channels swapped": ("float3(0.95, 1.0, 0.98)", "float3(1.0, 0.95, 0.98)"),
 }
