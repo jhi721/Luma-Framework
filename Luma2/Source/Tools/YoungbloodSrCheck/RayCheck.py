@@ -5,6 +5,7 @@ noise also as rays through the composite's blur, against the game's. No game and
 
 VULKAN_SDK: for dxc and the SPIR-V tools."""
 import argparse
+import concurrent.futures
 import os
 import sys
 import tempfile
@@ -29,6 +30,7 @@ class Added(Spirv.Shader):
         super().__init__(patched)
         with open(original, "rb") as file:
             self.first = int.from_bytes(file.read(16)[12:], "little")  # The game's ids are below it
+        self.definitions = {w[1]: (op, w) for _, block in self.blocks for op, w in block if len(w) > 1 and w[0] in self.types}  # By id
         self.code = [(op, w) for _, block in self.blocks for op, w in block if len(w) > 1 and w[0] in self.types and w[1] >= self.first]
 
     def used(self):
@@ -90,7 +92,7 @@ def check_noise(shaders, patched):
     noise = Added(os.path.join(shaders, RAYS + ".5313.spv"), os.path.join(patched, RAYS + ".noise.spv"))
     _, _, frame_id, _, random_id = noise.used()
     # "y * 512 + x" of the game's, each from its component of the pixel
-    code = {w[1]: (op, w) for _, block in noise.blocks for op, w in block if len(w) > 1 and w[0] in noise.types}
+    code = noise.definitions
     y_id, row = next((w[2], w[1]) for op, w in code.values() if op == 132 and noise.constants.get(w[3]) == 512)
     x_id = next(w[3] for op, w in code.values() if op == 128 and w[2] == row)
     assert [int(noise.constants[code[code[i][1][2]][1][3]]) for i in (x_id, y_id)] == [0, 1]
@@ -135,19 +137,17 @@ def check_blur(shaders, run):
     y, x = (axis.ravel() for axis in np.meshgrid(np.arange(size), np.arange(size), indexing="ij"))
     G.COUNT, G.POSITION, G.INSTANCE = size * size, [x.astype(U32), y.astype(U32), U32(0)], [1 / size] * 4
     with tempfile.TemporaryDirectory() as output:
-        G.compile_all(G.GAME, output, ["DeferredCompositeRT"])
+        G.compile_all(G.GAME, output, ["DeferredCompositeRT"], G.BUILDS[:1])
         shader = G.flatten(os.path.join(output, "DeferredCompositeRT0"), os.path.join(output, "ours"))
-    corners = np.asarray([G.VIEW[name][:3] for name in ("frustumvectl", "frustumvectr", "frustumvecbl", "frustumvecbr")])
-    forward = np.linalg.lstsq(corners, np.ones(4), rcond=None)[0]
-    octahedral = forward / np.abs(forward).sum()
+    _, octahedral = G.get_forward()
     view_depth, inside = 5, (x > 26) & (x < size - 26) & (y > 26) & (y < size - 26)
     fill = lambda *values: G.texture(np.broadcast_to(np.asarray(values, F32), (size, size, 4)).copy())
 
     def blur(color, smoothness, frame):
         compressed = np.repeat((color / (1 + 5 * color)).astype(F32).reshape(size, size, 1), 4, -1)
         compressed[..., 3] = view_depth * 0.01
-        images = G.get_images() | {3: G.texture(np.full((size, size), 1.00002 - 0.0600009 / view_depth, F32)), (1, 2): G.texture(compressed), (1, 3): fill(1, 1, 1, (1 + smoothness**0.5) / 2),
-                                   (1, 4): fill(*octahedral[:2], 0, 0), (1, 5): fill(0.5, 0.5, 0.5, 0.5), (1, 6): fill(0, 0, 0, 0), (1, 7): fill(0, 0, 0, 0)}
+        images = G.get_images() | {3: G.texture(np.full((size, size), G.get_device_depth(view_depth))), (1, 2): G.texture(compressed), (1, 3): fill(1, 1, 1, (1 + smoothness**0.5) / 2),
+                                   (1, 4): fill(*octahedral, 0, 0), (1, 5): fill(0.5, 0.5, 0.5, 0.5), (1, 6): fill(0, 0, 0, 0), (1, 7): fill(0, 0, 0, 0)}
         return G.run_composite(shader, images, ssdoparms=[0, 0, 0, 0], fogparms=[0, 0, 0, 0], resolutionscale=[1, 1, 1, 1], ssrparms=[1, 0.03, 0, int(f"{frame % 16:04b}"[::-1], 2)])[:, 0].astype(np.float64)
 
     def trace(numbers, smoothness):
@@ -160,12 +160,19 @@ def check_blur(shaders, run):
         color = 0.03 + 0.2 * (np.floor(wall_x * 6) % 2)
         return np.where((np.abs(wall_x - 0.55) < 0.12) & (np.abs(wall_y - 0.45) < 0.1), 1.0, color)
 
-    random = np.random.default_rng(4)
+    def get_mean(index, smoothness):
+        """Of the compressed color over many rays. Each smoothness has its own part of one sequence."""
+        random, count = np.random.default_rng(4), 3000
+        random.bit_generator.advance(index * count * 2 * size * size)
+        return np.mean([(c := trace(random.random((2, size * size)), smoothness)) / (1 + 5 * c) for _ in range(count)], 0)
+
     frames = range(40, 72)
     ratios = []
-    for smoothness in (0.4, 0.55, 0.7):
+    kinds = 0.4, 0.55, 0.7
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        means = list(pool.map(get_mean, range(3), kinds))
+    for smoothness, mean in zip(kinds, means):
         rays = lambda numbers: trace(numbers, smoothness)
-        mean = np.mean([(c := rays(random.random((2, size * size)))) / (1 + 5 * c) for _ in range(3000)], 0)
         truth = np.stack([blur(mean / (1 - 5 * mean), smoothness, frame) for frame in range(16)])
         errors = []
         for numbers in (lambda frame: white(x, y, frame), lambda frame: run(x, y, frame)):
@@ -213,7 +220,7 @@ def check_glass(shaders, patched):
     for name in ("EC4CC827", "BC6BF50C"):
         pane = Added(os.path.join(shaders, name + ".ps.spv"), os.path.join(patched, name + ".panes.spv"))
         pixel, first, second, distance_id, game = pane.used()
-        code = {w[1]: (op, w) for _, block in pane.blocks for op, w in block if len(w) > 1 and w[0] in pane.types}
+        code = pane.definitions
         position = code[code[pixel][1][2]][1][2]
         assert code[pixel][0] == 79 and code[pixel][1][4:] == (0, 1) and pane.decorations[position][11] == 15, "not the pixel"
 

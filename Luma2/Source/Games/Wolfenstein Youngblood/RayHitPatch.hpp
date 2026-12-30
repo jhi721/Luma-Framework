@@ -2,16 +2,14 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstdint>
-#include <initializer_list>
 #include <optional>
 #include <span>
 #include <vector>
 
-#include "RayJitterPatch.hpp"
+#include "RayPatch.hpp"
 
-// What Luma changes in the light of what the reflections' rays hit, each on its own and with the switch of RayJitterPatch.hpp:
+// What Luma changes in the light of what the reflections' rays hit, each on its own and with the switch of RayPatch.hpp:
 // - Lights: a hit off the screen gets all of the frame's lights. The game looks them up in the camera's grid, whose cell at the screen's edge has others.
 //   The lights behind the camera are only there with "rt_keepLightsOutsideFrustum".
 // - View: the lights' highlights and reflectance as seen from where the ray came from. The game takes the direction to the camera.
@@ -20,11 +18,6 @@ namespace Youngblood {
 constexpr std::array<uint32_t, 8> LIT_HIT_SHADERS = {0x2FF1586E, 0x54D9F761, 0x5E2C1568, 0x6614C4E8, 0x73085A05, 0x7E0B569C, 0x86B9A3AF, 0xD7BA0AB7};
 
 constexpr uint32_t MAX_HIT_LIGHTS = 1024; // As many as the game's buffers have room for
-
-namespace Rays {
-constexpr uint32_t OP_F_NEGATE = 127, OP_LOGICAL_NOT = 168, OP_LOOP_MERGE = 246, OP_SELECTION_MERGE = 247, OP_BRANCH = 249, OP_BRANCH_CONDITIONAL = 250;
-constexpr uint32_t INVERSE_SQRT = 32, UMIN = 38, FMAX = 40, FMIX = 46, NORMALIZE = 69; // Of GLSL.std.450
-} // namespace Rays
 
 // None for another shader, or one that isn't as expected. "for (i = first; i < last; i++) { light = lights[items[i] & 4095]; ..." becomes, for a hit off
 // the screen, "for (i = 0; i < count; i++) { light = lights[i]; if (is a probe) continue; ...". The shader has a flag for such hits, but
@@ -57,7 +50,7 @@ inline std::optional<std::vector<uint32_t>> PatchHitLights(std::span<const uint3
       if (on_screen.empty() || no_lights.empty() || !module->IsConstant(on_screen[1], 0) || !module->IsConstant(no_lights[1], 0))
          continue;
       const std::span<const uint32_t> is_off_screen = module->Find(on_screen[0], OP_LOAD, 1);
-      position = !is_off_screen.empty() ? module->Find(is_off_screen[0], OP_ACCESS_CHAIN, 3) : std::span<const uint32_t>();
+      position = module->Find(is_off_screen, 0, OP_ACCESS_CHAIN, 3);
       if (flag != 0 || position.empty() || !module->IsConstant(position[2], 3))
          return std::nullopt;
       position_pointer = module->definitions.at(is_off_screen[0]).operands[0];
@@ -85,48 +78,33 @@ inline std::optional<std::vector<uint32_t>> PatchHitLights(std::span<const uint3
    if (skip.operands[0] != code[test - 1].operands[1] || skip.operands[1] != code[test + 2].operands[0])
       return std::nullopt;
 
-   Patch patch = {.words = std::vector<uint32_t>(words.begin(), words.begin() + module->first_function), .bound = words[BOUND_WORD]};
-   std::vector<uint32_t>& patched = patch.words;
-   patched.reserve(words.size() + 256);
+   Patch patch(words, *module);
    const Mark mark = AddMark(&patch, *module, RAY_CHANGE_LIGHTS);
-   const uint32_t most = patch.AddConstant(module->uint_type, MAX_HIT_LIGHTS), kinds = patch.AddConstant(module->uint_type, KIND), probe = patch.AddConstant(module->uint_type, PROBE);
-   const uint32_t z = patch.AddConstant(module->uint_type, 2), no_depth = patch.AddConstant(module->float_type, 0);
-   patched.insert(patched.end(), words.begin() + module->first_function, words.begin() + first.begin);
+   const uint32_t most = patch.AddUint(MAX_HIT_LIGHTS), kinds = patch.AddUint(KIND), probe = patch.AddUint(PROBE);
+   const uint32_t z = patch.AddUint(2), no_depth = patch.AddFloat(0.f);
+   patch.CopyToAndSkip(first);
 
-   const uint32_t is_marked = TestMark(&patch, *module, mark, view->operands[0], view->operands[2]);
-   const uint32_t address = patch.bound++, depth = patch.bound++, is_ahead = patch.bound++, is_seen = patch.bound++, uses_cell = patch.bound++;
-   Append(patched, OP_ACCESS_CHAIN, {position_pointer, address, position[0], position[1], z});
-   Append(patched, OP_LOAD, {module->float_type, depth, address});
-   Append(patched, OP_F_ORD_LESS_THAN, {module->bool_type, is_ahead, no_depth, depth});
-   Append(patched, OP_LOGICAL_AND, {module->bool_type, is_seen, code[flag].operands[2], is_ahead});
-   Append(patched, OP_LOGICAL_OR, {module->bool_type, uses_cell, is_seen, code[flag].operands[3]});
-   const uint32_t is_off = patch.bound++, takes_all = patch.bound++, count = patch.bound++, begin = patch.bound++, cell_end = patch.bound++, end = patch.bound++;
-   Append(patched, OP_LOGICAL_NOT, {module->bool_type, is_off, uses_cell});
-   Append(patched, OP_LOGICAL_AND, {module->bool_type, takes_all, is_marked, is_off});
-   Append(patched, OP_EXT_INST, {module->uint_type, count, module->extended, UMIN, light_count, most});
-   Append(patched, OP_SELECT, {module->uint_type, begin, takes_all, mark.zero, first.operands[1]});
-   Append(patched, OP_LOAD, {module->uint_type, cell_end, last});
-   Append(patched, OP_SELECT, {module->uint_type, end, takes_all, count, cell_end});
-   Append(patched, OP_STORE, {last, end});
-   Append(patched, OP_STORE, {index, begin});
-   patched.insert(patched.end(), words.begin() + first.GetEnd(), words.begin() + number.begin);
+   const uint32_t is_marked = TestMark(&patch, *module, mark, *view);
+   const uint32_t depth = patch.Add(OP_LOAD, module->float_type, {patch.Add(OP_ACCESS_CHAIN, position_pointer, {position[0], position[1], z})});
+   const uint32_t is_seen = patch.Bool(OP_LOGICAL_AND, code[flag].operands[2], patch.Bool(OP_F_ORD_LESS_THAN, no_depth, depth));
+   const uint32_t uses_cell = patch.Bool(OP_LOGICAL_OR, is_seen, code[flag].operands[3]);
+   const uint32_t takes_all = patch.Bool(OP_LOGICAL_AND, is_marked, patch.Add(OP_LOGICAL_NOT, module->bool_type, {uses_cell}));
+   const uint32_t count = patch.Extended(module->uint_type, UMIN, {light_count, most});
+   const uint32_t begin = patch.Add(OP_SELECT, module->uint_type, {takes_all, mark.zero, first.operands[1]});
+   const uint32_t cell_end = patch.Add(OP_LOAD, module->uint_type, {last});
+   patch.Append(OP_STORE, {last, patch.Add(OP_SELECT, module->uint_type, {takes_all, count, cell_end})});
+   patch.Append(OP_STORE, {index, begin});
+   patch.CopyToAndSkip(number);
 
-   const uint32_t own = patch.bound++, light = patch.bound++;
-   Append(patched, OP_LOAD, {module->uint_type, own, index});
-   Append(patched, OP_SELECT, {module->uint_type, light, takes_all, own, number.operands[1]});
-   Append(patched, OP_STORE, {number.operands[0], light});
-   patched.insert(patched.end(), words.begin() + number.GetEnd(), words.begin() + code[test].begin);
+   const uint32_t own = patch.Add(OP_LOAD, module->uint_type, {index});
+   patch.Append(OP_STORE, {number.operands[0], patch.Add(OP_SELECT, module->uint_type, {takes_all, own, number.operands[1]})});
+   patch.CopyTo(code[test].begin);
 
-   const uint32_t kind = patch.bound++, is_probe = patch.bound++, is_no_light = patch.bound++, skips = patch.bound++;
-   Append(patched, OP_BITWISE_AND, {module->uint_type, kind, code[call].operands[1], kinds});
-   Append(patched, OP_I_EQUAL, {module->bool_type, is_probe, kind, probe});
-   Append(patched, OP_LOGICAL_AND, {module->bool_type, is_no_light, takes_all, is_probe});
-   Append(patched, OP_LOGICAL_OR, {module->bool_type, skips, skip.operands[0], is_no_light});
-   patched.insert(patched.end(), words.begin() + code[test].begin, words.begin() + skip.begin);
-   Append(patched, OP_BRANCH_CONDITIONAL, {skips, skip.operands[1], skip.operands[2]});
-   patched.insert(patched.end(), words.begin() + skip.GetEnd(), words.end());
-   patched[BOUND_WORD] = patch.bound;
-   return patched;
+   const uint32_t is_probe = patch.Bool(OP_I_EQUAL, patch.Uint(OP_BITWISE_AND, code[call].operands[1], kinds), probe);
+   const uint32_t skips = patch.Bool(OP_LOGICAL_OR, skip.operands[0], patch.Bool(OP_LOGICAL_AND, takes_all, is_probe));
+   patch.CopyToAndSkip(skip);
+   patch.Append(OP_BRANCH_CONDITIONAL, {skips, skip.operands[1], skip.operands[2]});
+   return patch.Finish();
 }
 
 // None as above. "view = normalize(camera - position)" becomes "view = mix(normalize(camera - position), -ray, marked ? 1 : 0)".
@@ -144,9 +122,9 @@ inline std::optional<std::vector<uint32_t>> PatchHitView(std::span<const uint32_
    {
       const std::span<const uint32_t> normalized = module->Find(store.operands[1], OP_EXT_INST, 3);
       const std::span<const uint32_t> difference = !normalized.empty() && normalized[1] == NORMALIZE ? module->Find(normalized[2], OP_F_SUB, 2) : std::span<const uint32_t>();
-      const std::span<const uint32_t> camera = !difference.empty() ? module->Find(difference[0], OP_VECTOR_SHUFFLE, 5) : std::span<const uint32_t>();
-      const std::span<const uint32_t> row = !camera.empty() ? module->Find(camera[0], OP_LOAD, 1) : std::span<const uint32_t>();
-      const std::span<const uint32_t> address = !row.empty() ? module->Find(row[0], OP_ACCESS_CHAIN, 2) : std::span<const uint32_t>();
+      const std::span<const uint32_t> camera = module->Find(difference, 0, OP_VECTOR_SHUFFLE, 5);
+      const std::span<const uint32_t> row = module->Find(camera, 0, OP_LOAD, 1);
+      const std::span<const uint32_t> address = module->Find(row, 0, OP_ACCESS_CHAIN, 2);
       if (address.empty() || address[0] != view->operands[2] || !module->IsConstant(address[1], CAMERA_ROW))
          continue;
       if (found)
@@ -156,23 +134,16 @@ inline std::optional<std::vector<uint32_t>> PatchHitView(std::span<const uint32_
    if (!found)
       return std::nullopt;
 
-   Patch patch = {.words = std::vector<uint32_t>(words.begin(), words.begin() + module->first_function), .bound = words[BOUND_WORD]};
-   std::vector<uint32_t>& patched = patch.words;
-   patched.reserve(words.size() + 128);
+   Patch patch(words, *module);
    const Mark mark = AddMark(&patch, *module, RAY_CHANGE_VIEW);
-   const uint32_t zero = patch.AddConstant(module->float_type, 0), one = patch.AddConstant(module->float_type, std::bit_cast<uint32_t>(1.f));
-   patched.insert(patched.end(), words.begin() + module->first_function, words.begin() + found->begin);
-   const uint32_t is_marked = TestMark(&patch, *module, mark, view->operands[0], view->operands[2]);
-   const uint32_t weight = patch.bound++, weights = patch.bound++, ray = patch.bound++, back = patch.bound++, selected = patch.bound++;
-   Append(patched, OP_SELECT, {module->float_type, weight, is_marked, one, zero}); // A vector's selection would need a vector of conditions
-   Append(patched, OP_COMPOSITE_CONSTRUCT, {module->float3_type, weights, weight, weight, weight});
-   Append(patched, OP_LOAD, {module->float3_type, ray, module->ray_direction});
-   Append(patched, OP_F_NEGATE, {module->float3_type, back, ray});
-   Append(patched, OP_EXT_INST, {module->float3_type, selected, module->extended, FMIX, found->operands[1], back, weights});
-   Append(patched, OP_STORE, {found->operands[0], selected});
-   patched.insert(patched.end(), words.begin() + found->GetEnd(), words.end());
-   patched[BOUND_WORD] = patch.bound;
-   return patched;
+   const uint32_t zero = patch.AddFloat(0.f), one = patch.AddFloat(1.f);
+   patch.CopyToAndSkip(*found);
+   const uint32_t is_marked = TestMark(&patch, *module, mark, *view);
+   const uint32_t weight = patch.Select(is_marked, one, zero); // A vector's selection would need a vector of conditions
+   const uint32_t weights = patch.Add(OP_COMPOSITE_CONSTRUCT, module->float3_type, {weight, weight, weight});
+   const uint32_t back = patch.Add(OP_F_NEGATE, module->float3_type, {patch.Add(OP_LOAD, module->float3_type, {module->ray_direction})});
+   patch.Append(OP_STORE, {found->operands[0], patch.Extended(module->float3_type, FMIX, {found->operands[1], back, weights})});
+   return patch.Finish();
 }
 
 // None as above. The ambient light is a constant and three slopes: "light(n) = max((base - slope_y * n.y + slope_z * n.z - slope_x * n.x) * scale, 0)".
@@ -221,7 +192,7 @@ inline std::optional<std::vector<uint32_t>> PatchHitAmbient(std::span<const uint
    if (!lit || std::ranges::count_if(module->stores, [light](const Instruction& store) { return store.operands[0] == light; }) != 2)
       return std::nullopt;
    const std::span<const uint32_t> sum = module->Find(lit->operands[1], OP_F_ADD, 2);
-   const std::span<const uint32_t> clamped = !sum.empty() ? module->Find(sum[1], OP_EXT_INST, 4) : std::span<const uint32_t>();
+   const std::span<const uint32_t> clamped = module->Find(sum, 1, OP_EXT_INST, 4);
    const std::span<const uint32_t> scaled = !clamped.empty() && clamped[1] == FMAX ? module->Find(clamped[2], OP_VECTOR_TIMES_SCALAR, 2) : std::span<const uint32_t>();
    const Instruction* evaluated = !scaled.empty() ? find_store(get_variable(scaled[0]), lit->begin) : nullptr;
    if (!evaluated)
@@ -234,7 +205,7 @@ inline std::optional<std::vector<uint32_t>> PatchHitAmbient(std::span<const uint
    for (size_t i = 0; i < slopes.size(); i++)
    {
       const std::span<const uint32_t> term = module->Find(rest, OPERATIONS[i], 2);
-      const std::span<const uint32_t> slope = !term.empty() ? module->Find(term[1], OP_VECTOR_TIMES_SCALAR, 2) : std::span<const uint32_t>();
+      const std::span<const uint32_t> slope = module->Find(term, 1, OP_VECTOR_TIMES_SCALAR, 2);
       const std::span<const uint32_t> address = !slope.empty() ? module->Find(get_variable(slope[1]), OP_ACCESS_CHAIN, 3) : std::span<const uint32_t>();
       if (address.empty() || !module->IsConstant(address[2], COMPONENTS[i]) || (i > 0 && (address[0] != surface || address[1] != normal_member)))
          return std::nullopt;
@@ -264,49 +235,40 @@ inline std::optional<std::vector<uint32_t>> PatchHitAmbient(std::span<const uint
    if (smoothness == 0)
       return std::nullopt;
 
-   Patch patch = {.words = std::vector<uint32_t>(words.begin(), words.begin() + module->first_function), .bound = words[BOUND_WORD]};
-   std::vector<uint32_t>& patched = patch.words;
-   patched.reserve(words.size() + 256);
+   Patch patch(words, *module);
    const Mark mark = AddMark(&patch, *module, RAY_CHANGE_AMBIENT);
-   const uint32_t zero = patch.AddConstant(module->float_type, 0), one = patch.AddConstant(module->float_type, std::bit_cast<uint32_t>(1.f));
-   const uint32_t gloss = patch.AddConstant(module->float_type, std::bit_cast<uint32_t>(0.8f)), minus_two = patch.AddConstant(module->float_type, std::bit_cast<uint32_t>(-2.f));
-   patched.insert(patched.end(), words.begin() + module->first_function, words.begin() + product->begin);
-   const uint32_t is_marked = TestMark(&patch, *module, mark, view->operands[0], view->operands[2]);
-   const auto add = [&](uint32_t op, uint32_t type, std::initializer_list<uint32_t> operands) {
-      const uint32_t result = patch.bound++;
-      Append(patched, op, {type, result}, std::vector(operands));
-      return result;
-   };
-   const uint32_t float_type = module->float_type, float3_type = module->float3_type, extended = module->extended;
+   const uint32_t zero = patch.AddFloat(0.f), one = patch.AddFloat(1.f);
+   const uint32_t gloss = patch.AddFloat(0.8f), minus_two = patch.AddFloat(-2.f);
+   patch.CopyToAndSkip(*product);
+   const uint32_t is_marked = TestMark(&patch, *module, mark, *view);
+   const uint32_t float_type = module->float_type, float3_type = module->float3_type;
 
    // "alpha = (1 - 0.8 * smoothness)^4, s = 1 - alpha, weight = s * (sqrt(s) + alpha)", 0 without the mark
-   const uint32_t size = add(OP_EXT_INST, float_type, {extended, FABS, smoothness}); // As the game's lights take it
-   const uint32_t smooth = add(OP_EXT_INST, float_type, {extended, FCLAMP, size, zero, one});
-   const uint32_t rough = add(OP_F_SUB, float_type, {one, add(OP_F_MUL, float_type, {smooth, gloss})}), square = add(OP_F_MUL, float_type, {rough, rough});
-   const uint32_t alpha = add(OP_F_MUL, float_type, {square, square}), rest_of_alpha = add(OP_F_SUB, float_type, {one, alpha});
-   const uint32_t root = add(OP_EXT_INST, float_type, {extended, SQRT, rest_of_alpha});
-   const uint32_t share = add(OP_F_MUL, float_type, {rest_of_alpha, add(OP_F_ADD, float_type, {root, alpha})});
-   const uint32_t weight = add(OP_SELECT, float_type, {is_marked, share, zero}), weights = add(OP_COMPOSITE_CONSTRUCT, float3_type, {weight, weight, weight});
+   const uint32_t size = patch.Extended(float_type, FABS, {smoothness}); // As the game's lights take it
+   const uint32_t smooth = patch.Extended(float_type, FCLAMP, {size, zero, one});
+   const uint32_t rough = patch.Float(OP_F_SUB, one, patch.Float(OP_F_MUL, smooth, gloss)), square = patch.Float(OP_F_MUL, rough, rough);
+   const uint32_t alpha = patch.Float(OP_F_MUL, square, square), rest_of_alpha = patch.Float(OP_F_SUB, one, alpha);
+   const uint32_t root = patch.Extended(float_type, SQRT, {rest_of_alpha});
+   const uint32_t share = patch.Float(OP_F_MUL, rest_of_alpha, patch.Float(OP_F_ADD, root, alpha));
+   const uint32_t weight = patch.Select(is_marked, share, zero), weights = patch.Add(OP_COMPOSITE_CONSTRUCT, float3_type, {weight, weight, weight});
 
    // "ray - 2 * min(dot(ray, normal), 0) * normal": a normal that faces away from the ray, which a normal map can give, mirrors nothing below the surface
-   const uint32_t ray = add(OP_LOAD, float3_type, {module->ray_direction});
-   const uint32_t facing = add(OP_EXT_INST, float_type, {extended, FMIN, add(OP_DOT, float_type, {ray, normal}), zero});
-   const uint32_t mirrored = add(OP_F_ADD, float3_type, {ray, add(OP_VECTOR_TIMES_SCALAR, float3_type, {normal, add(OP_F_MUL, float_type, {facing, minus_two})})});
+   const uint32_t ray = patch.Add(OP_LOAD, float3_type, {module->ray_direction});
+   const uint32_t facing = patch.Extended(float_type, FMIN, {patch.Float(OP_DOT, ray, normal), zero});
+   const uint32_t mirrored = patch.Add(OP_F_ADD, float3_type, {ray, patch.Add(OP_VECTOR_TIMES_SCALAR, float3_type, {normal, patch.Float(OP_F_MUL, facing, minus_two)})});
 
    // Its length counts here, and without the mark it's the normal as it is
-   const uint32_t mixed = add(OP_EXT_INST, float3_type, {extended, FMIX, normal, mirrored, weights});
-   const uint32_t inverse_length = add(OP_EXT_INST, float_type, {extended, INVERSE_SQRT, add(OP_DOT, float_type, {mixed, mixed})});
-   const uint32_t direction = add(OP_VECTOR_TIMES_SCALAR, float3_type, {mixed, add(OP_SELECT, float_type, {is_marked, inverse_length, one})});
+   const uint32_t mixed = patch.Extended(float3_type, FMIX, {normal, mirrored, weights});
+   const uint32_t inverse_length = patch.Extended(float_type, INVERSE_SQRT, {patch.Float(OP_DOT, mixed, mixed)});
+   const uint32_t direction = patch.Add(OP_VECTOR_TIMES_SCALAR, float3_type, {mixed, patch.Select(is_marked, inverse_length, one)});
    uint32_t value = rest; // The constant
    for (size_t i = slopes.size(); i-- > 0;)
    {
-      const uint32_t component = add(OP_COMPOSITE_EXTRACT, float_type, {direction, COMPONENTS[i]});
-      value = add(OPERATIONS[i], float3_type, {value, add(OP_VECTOR_TIMES_SCALAR, float3_type, {slopes[i], component})});
+      const uint32_t component = patch.Extract(direction, COMPONENTS[i]);
+      value = patch.Add(OPERATIONS[i], float3_type, {value, patch.Add(OP_VECTOR_TIMES_SCALAR, float3_type, {slopes[i], component})});
    }
-   const uint32_t specular = add(OP_EXT_INST, float3_type, {extended, FMAX, add(OP_VECTOR_TIMES_SCALAR, float3_type, {value, scaled[1]}), clamped[3]});
-   Append(patched, OP_F_MUL, {product->operands[0], product->operands[1], specular, product->operands[3]});
-   patched.insert(patched.end(), words.begin() + product->GetEnd(), words.end());
-   patched[BOUND_WORD] = patch.bound;
-   return patched;
+   const uint32_t specular = patch.Extended(float3_type, FMAX, {patch.Add(OP_VECTOR_TIMES_SCALAR, float3_type, {value, scaled[1]}), clamped[3]});
+   patch.Append(OP_F_MUL, {product->operands[0], product->operands[1], specular, product->operands[3]});
+   return patch.Finish();
 }
 } // namespace Youngblood

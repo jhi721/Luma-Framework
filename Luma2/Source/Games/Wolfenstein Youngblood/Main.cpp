@@ -106,7 +106,7 @@ struct Luma::Game::GameDeviceData
    uint32_t reactivity_index = 0; // Of REACTIVITY_TEXTURES, the last one that was written
    Math::uint2 reactivity_size; // Of the scene in it
    VkImage depth_of_field_scene = VK_NULL_HANDLE; // What the depth of field drew into this frame, null without it
-   Math::uint2 scene_copy_size; // Of that image's copy from before it, an x of 0 without one
+   Math::uint2 scene_copy_size; // Of the copy of that image from before the depth of field, an x of 0 without a copy
    bool has_outlines = false; // The copy has the outlines too
    std::atomic<uint32_t> fallbacks = 0; // The TAAs in a row that the game drew in place of an upscaler
    VkImage accumulation = VK_NULL_HANDLE; // The TAA's target in the last upscaled frame below 100%
@@ -122,11 +122,11 @@ struct Luma::Game::GameDeviceData
 namespace {
 constexpr std::string_view DESCRIPTION =
    "Luma for \"Wolfenstein: Youngblood\" is developed by DristoforColumb and is open source and free.\n"
-   "It adds HDR, replaces the game's TAA with DLSS, FSR 3/4, XeSS or Luma TAA upscaling, its SMAA with Luma's own and its Directional Occlusion with XeGTAO, and adds DLSS, FSR and XeSS frame generation.\n"
-   "Set Anti Aliasing in the game's video settings to TSSAA (8TX) for DLSS, FSR, XeSS and Luma TAA, or to SMAA for Luma's SMAA, and enable Directional Occlusion for XeGTAO.\n"
-   "Luma's DLSS takes the place of the game's own, which stays off while Luma is installed.\n"
-   "Leave Deferred Rendering off in the game's video settings: Luma doesn't support it. Ray Tracing works, and turns it off by itself.\n"
-   "With Ray Tracing, DLSS Ray Reconstruction can replace the game's blur of the reflections.\n"
+   "It adds HDR, replaces TAA with DLSS, FSR 3/4, XeSS or Luma TAA upscaling, SMAA with Luma's own and Directional Occlusion with XeGTAO, and adds DLSS, FSR and XeSS frame generation.\n"
+   "It also improves ray traced reflections and supports DLSS Ray Reconstruction.\n"
+   "Set Anti Aliasing in the video settings to TSSAA (8TX) for DLSS, FSR, XeSS and Luma TAA, or to SMAA for Luma's SMAA, and enable Directional Occlusion for XeGTAO.\n"
+   "Luma's DLSS replaces the built-in one, which stays off.\n"
+   "Leave Deferred Rendering off in the video settings: Luma doesn't support it.\n"
    "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
    "Thanks to the Luma team and contributors.";
 constexpr std::string_view CREDITS[] = {"DristoforColumb", "SMAA (Iryoku)", "XeGTAO (Intel)", "AMD FidelityFX (RCAS + FSR)", "NVIDIA NGX (DLSS)", "Intel XeSS"};
@@ -229,26 +229,26 @@ std::optional<std::vector<uint32_t>> PatchRays(uint32_t hash, std::span<const ui
    }
    if (!std::ranges::contains(Youngblood::RAY_SHADERS, hash))
       return std::nullopt;
-   std::optional<std::vector<uint32_t>> patched = Youngblood::PatchRayJitter(code, hash);
-   if (!patched)
-      Log::Warning("Youngblood: the rays of {:08X} don't follow the jitter for Ray Reconstruction, the shader isn't as expected", hash);
-   if (std::optional<std::vector<uint32_t>> with_offset = Youngblood::PatchRayOffset(patched ? std::span<const uint32_t>(*patched) : code, hash))
-      patched = std::move(with_offset);
-   else
-      Log::Warning("Youngblood: the rays of {:08X} start as far from the surface as the game's, the shader isn't as expected", hash);
+   std::optional<std::vector<uint32_t>> patched;
+   // On top of the ones before it. `what`: how the shader stays without it, for the log.
+   const auto apply = [&](auto&& patch, const char* what) {
+      if (std::optional<std::vector<uint32_t>> changed = patch(patched ? std::span<const uint32_t>(*patched) : code, hash))
+         patched = std::move(changed);
+      else
+         Log::Warning("Youngblood: the rays of {:08X} {}, the shader isn't as expected", hash, what);
+   };
+   apply(Youngblood::PatchRayJitter, "don't follow the jitter for Ray Reconstruction");
+   apply(Youngblood::PatchRayOffset, "start as far from the surface as the game's");
 #if DEVELOPMENT
-   if (std::optional<std::vector<uint32_t>> with_lobe = Youngblood::PatchRayLobe(patched ? std::span<const uint32_t>(*patched) : code, hash))
-      patched = std::move(with_lobe);
-   else if (hash == Youngblood::RAY_SHADERS[0])
-      Log::Warning("Youngblood: the rays of {:08X} take the game's part of their directions, the shader isn't as expected", hash);
-   if (std::optional<std::vector<uint32_t>> with_noise = Youngblood::PatchRayNoise(patched ? std::span<const uint32_t>(*patched) : code, hash))
-      patched = std::move(with_noise);
-   else if (hash == Youngblood::RAY_SHADERS[0])
-      Log::Warning("Youngblood: the rays of {:08X} take the game's random numbers, the shader isn't as expected", hash);
-   if (std::optional<std::vector<uint32_t>> with_distance = Youngblood::PatchGlassRays(patched ? std::span<const uint32_t>(*patched) : code, hash))
-      patched = std::move(with_distance);
-   else if (hash == Youngblood::GLASS_RAY_SHADER)
-      Log::Warning("Youngblood: the rays of {:08X} don't tell the glass whose they are, the shader isn't as expected", hash);
+   if (hash == Youngblood::GLASS_RAY_SHADER)
+   {
+      apply(Youngblood::PatchGlassRays, "don't tell the glass whose they are");
+   }
+   else
+   {
+      apply(Youngblood::PatchRayLobe, "take the game's part of their directions");
+      apply(Youngblood::PatchRayNoise, "take the game's random numbers");
+   }
 #endif
    return patched;
 }
@@ -381,15 +381,26 @@ bool DenoisesReflections()
    return last_draws.is_composite_traced && SR::IsRayReconstructionActive();
 }
 
+// Which pixels the blur of the traced reflections takes
+enum class RayFilter : int32_t
+{
+   Vanilla, // Rays without a hit count as black
+   AllPixels,
+   TracedPixels, // Not the sky's
+   SameSurface, // Nor those of another normal or smoothness
+   Count,
+};
+
+int32_t ImproveRayTracing = 1; // 0 or 1. Off, all of the "RT" ones below are as in the game. The "RR" ones don't depend on it.
 #if DEVELOPMENT
-int32_t RRRayJitter = 1, RROpaqueColor = 1, RRBlurGuide = 1, RTRayOffset = 1, RTFilterFix = 1; // 0 or 1
-int32_t RTHitView = 1, RTHitAmbient = 1, RTFilterSurface = 1; // 0 or 1
-int32_t RTAllLights = 0, RRWideLobe = 0, RTFilterSky = 0, RTEvenNoise = 0, RTGlassLayers = 0; // 0 or 1. Only Development builds have them.
+int32_t RRRayJitter = 1, RROpaqueColor = 1, RRBlurGuide = 1, RTRayOffset = 1, RTHitView = 1, RTHitAmbient = 1; // 0 or 1
+int32_t RTFilter = int32_t(RayFilter::SameSurface);
+int32_t RTAllLights = 0, RRWideLobe = 0, RTEvenNoise = 0, RTGlassLayers = 0; // 0 or 1. Only Development builds have them.
 int32_t RRMatrices = 0; // MatrixOrder
 #else
-constexpr int32_t RRRayJitter = 1, RROpaqueColor = 1, RRBlurGuide = 1, RTRayOffset = 1, RTFilterFix = 1;
-constexpr int32_t RTHitView = 1, RTHitAmbient = 1, RTFilterSurface = 1;
-constexpr int32_t RTAllLights = 0, RRWideLobe = 0, RTFilterSky = 0, RTEvenNoise = 0, RTGlassLayers = 0;
+constexpr int32_t RRRayJitter = 1, RROpaqueColor = 1, RRBlurGuide = 1, RTRayOffset = 1, RTHitView = 1, RTHitAmbient = 1;
+constexpr int32_t RTFilter = int32_t(RayFilter::SameSurface);
+constexpr int32_t RTAllLights = 0, RRWideLobe = 0, RTEvenNoise = 0, RTGlassLayers = 0;
 #endif
 
 // Turned on during a session, it only starts with the next one: until then nothing would read its images
@@ -563,29 +574,21 @@ void OnEngineFrame()
          asked.min_fraction = Youngblood::FindFractions(size, AdaptiveMinScale);
       wanted = Youngblood::GetWanted({.fraction = asked.fraction, .ratio_bias = std::log2(held_ratio), .mip_bias = asked.mip_bias, .adaptive = adaptive, .query_threshold = control.GetOwn(cvars, Youngblood::CVar::QueryThreshold)});
    }
+   const bool improves_rays = ImproveRayTracing != 0 && last_draws.is_composite_traced && Settings::IsEnabled();
    uint32_t ray_changes = 0;
-   if (last_draws.is_composite_traced && Settings::IsEnabled())
+   if (improves_rays)
    {
       ray_changes = (RTRayOffset != 0 ? Youngblood::RAY_CHANGE_OFFSET : 0) | (RTAllLights != 0 ? Youngblood::RAY_CHANGE_LIGHTS : 0) | (RTHitView != 0 ? Youngblood::RAY_CHANGE_VIEW : 0) | (RTHitAmbient != 0 ? Youngblood::RAY_CHANGE_AMBIENT : 0) | (RTGlassLayers != 0 ? Youngblood::RAY_CHANGE_GLASS : 0);
       if (RTAllLights != 0)
-      {
          wanted[size_t(Youngblood::CVar::KeepLights)] = 1.f;
-      }
    }
    if (can_upscale && DenoisesReflections())
    {
       asked.jitter_phases = Youngblood::RAY_JITTER_PHASES; // NVIDIA's least at any scale, and the engine's most
       wanted[size_t(Youngblood::CVar::ShadingRate)] = 0.f; // It needs each pixel's own guides
-      if (RRRayJitter != 0)
-      {
-         ray_changes |= Youngblood::RAY_CHANGE_JITTER;
-      }
-      if (RRWideLobe != 0)
-      {
-         ray_changes |= Youngblood::RAY_CHANGE_LOBE;
-      }
+      ray_changes |= (RRRayJitter != 0 ? Youngblood::RAY_CHANGE_JITTER : 0) | (RRWideLobe != 0 ? Youngblood::RAY_CHANGE_LOBE : 0);
    }
-   else if (RTEvenNoise != 0 && last_draws.is_composite_traced && Settings::IsEnabled())
+   else if (RTEvenNoise != 0 && improves_rays)
    {
       ray_changes |= Youngblood::RAY_CHANGE_NOISE; // Ray Reconstruction wants white noise
    }
@@ -911,7 +914,7 @@ Math::uint2 DrawGuides(const Call& call, CompositeConstants* constants)
    return size;
 }
 
-// "DeferredComposite_*.hlsl" tells Luma's occlusion from the game's by its size, and leaves out the game's blur of the reflections for Ray Reconstruction
+// "DeferredComposite_*.hlsl" tells Luma's occlusion from the game's by its size, and blurs the traced reflections as its constant says, not at all for Ray Reconstruction
 DrawResult DeferredComposite(const Call& call)
 {
    last_draws.composite = 0;
@@ -923,8 +926,7 @@ DrawResult DeferredComposite(const Call& call)
    CompositeConstants constants;
    Math::uint2 guides_size;
    bool denoises = false;
-   // How the blur isn't Luma's default one, 0: it is
-   float blur = 0.f;
+   float blur_mode = 0.f; // The composite's constant, 0 for Luma's default blur
    if (call.hashes[size_t(ShaderStage::Compute)] == TRACED_COMPOSITE_CS)
    {
       last_draws.traced_composite = 0;
@@ -932,17 +934,18 @@ DrawResult DeferredComposite(const Call& call)
       denoises = DenoisesReflections();
       if (denoises)
          guides_size = DrawGuides(call, &constants);
-      const uint32_t blur_changes = (RTFilterSky != 0 ? CB::COMPOSITE_SKIP_SKY : 0) | (RTFilterSurface != 0 ? CB::COMPOSITE_SAME_SURFACE : 0);
-      if (guides_size.x == 0 && (RTFilterFix == 0 || blur_changes != 0) && ReadConstants(call, 0, &constants.view))
-         blur = RTFilterFix == 0 ? CB::COMPOSITE_GAME_BLUR : CB::COMPOSITE_CHANGES + float(blur_changes);
+      const std::array<float, size_t(RayFilter::Count)> BLUR_MODES = {CB::COMPOSITE_GAME_BLUR, CB::COMPOSITE_ALL_PIXELS, CB::COMPOSITE_TRACED_PIXELS, 0.f};
+      const float filter = BLUR_MODES[ImproveRayTracing != 0 ? size_t(RTFilter) : size_t(RayFilter::Vanilla)];
+      if (guides_size.x == 0 && filter != 0.f && ReadConstants(call, 0, &constants.view))
+         blur_mode = filter;
    }
    else if (last_draws.traced_composite >= RECENT_PRESENTS) // Another view of a frame with rays can be without them
    {
       last_draws.is_composite_traced = false;
    }
-   if (guides_size.x != 0 || blur != 0.f)
+   if (guides_size.x != 0 || blur_mode != 0.f)
    {
-      constants.view[COMPOSITE_REFLECTIONS].x = guides_size.x != 0 ? CB::COMPOSITE_WITHOUT_BLUR : blur;
+      constants.view[COMPOSITE_REFLECTIONS].x = guides_size.x != 0 ? CB::COMPOSITE_WITHOUT_BLUR : blur_mode;
       changes[count++] = {.binding = 0, .constants = std::as_bytes(std::span(constants.view))};
    }
    const Image visibility = request ? DrawAmbientOcclusion(call, *request, DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 0, 3)) : Image();
@@ -1494,7 +1497,14 @@ DrawResult DepthOfField(const Call& call)
    const bool is_part = GetEngineScale().min_fraction.x <= 0.f && last_size.x != 0 && last_size.x < full_size.x && last_size.y < full_size.y;
    const Math::uint2 size = is_part ? last_size : full_size;
    const auto copy = GetTexture(call.device, "youngblood_scene_copy"_h, size, scene.format);
-   if (copy && (is_part ? Draw::Vulkan::DispatchCompute(call.command_buffer, {.name = "Luma Copy", .shader = "Copy_CS"_h, .inputs = {.sources = {&scene, 1}}, .outputs = {*copy}, .groups = GetGroups(size)}) : Draw::Vulkan::Copy(call.command_buffer, scene, *copy)))
+   if (!copy)
+      return DrawResult::None;
+   bool copied = false;
+   if (is_part)
+      copied = Draw::Vulkan::DispatchCompute(call.command_buffer, {.name = "Luma Copy", .shader = "Copy_CS"_h, .inputs = {.sources = {&scene, 1}}, .outputs = {*copy}, .groups = GetGroups(size)});
+   else
+      copied = Draw::Vulkan::Copy(call.command_buffer, scene, *copy);
+   if (copied)
       game.scene_copy_size = size;
    return DrawResult::None;
 }
@@ -1716,43 +1726,43 @@ void DrawSettings(DeviceData& device_data)
    const auto warn = [](std::string_view text) { UI::Widgets::Banner(UI::Widgets::Tone::Warning, text); };
    const bool native_dlss = last_draws.native_dlss < RECENT_PRESENTS;
    if (native_dlss)
-      warn("The game's own DLSS is on, which cuts HDR and leaves no place for Luma's upscalers and Frame Generation. Turn it off in the game's video settings.");
+      warn("Turn off NVIDIA DLSS in the video settings: it limits HDR and blocks Luma's upscalers and Frame Generation.");
    if (last_draws.tonemap < RECENT_PRESENTS && !native_dlss)
    {
       const SrFallback fallback = device_data.game->sr_fallback;
       if (FG::ShouldGenerate())
       {
          if (last_draws.taa >= RECENT_PRESENTS)
-            warn("Frame Generation needs Anti Aliasing set to TSSAA (8TX), or another mode with TAA, in the game's video settings.");
+            warn("Frame Generation needs Anti Aliasing set to TSSAA (8TX) in the video settings.");
          else if (fallback == SrFallback::DeferredRendering)
-            warn("Frame Generation needs Deferred Rendering off in the game's video settings.");
+            warn("Frame Generation needs Deferred Rendering off in the video settings.");
          else if (fallback == SrFallback::ResolutionScale && !SR::IsActive())
-            warn("Frame Generation without DLSS, FSR, XeSS or Luma TAA needs Resolution Scale set to Off in the game's video settings.");
+            warn("Frame Generation without DLSS, FSR, XeSS or Luma TAA needs Resolution Scale set to Off in the video settings.");
          if (frame_generation.can_run && scaling.refusal != ScaleRefusal::None && frame_generation.async_post_process != 0.f)
-            warn("Frame Generation may not run: Luma can't turn off the asynchronous post process in this version of the game.");
+            warn("Frame Generation may not work with this version of the game.");
       }
       if (SR::IsActive())
       {
          const bool refused = scaling.refusal != ScaleRefusal::None;
          const bool lowers_scale = scaling.adaptive || RenderScale < 1.f;
          if (refused && lowers_scale)
-            warn("Render Scale stays at 100%, it doesn't work with this version of the game.");
+            warn("Render Scale doesn't work with this version of the game and stays at 100%.");
          if (last_draws.taa >= RECENT_PRESENTS || fallback == SrFallback::NoJitter)
-            warn("DLSS, FSR, XeSS and Luma TAA need Anti Aliasing set to TSSAA (8TX) in the game's video settings.");
+            warn("DLSS, FSR, XeSS and Luma TAA need Anti Aliasing set to TSSAA (8TX) in the video settings.");
          else if (refused && fallback == SrFallback::ResolutionScale)
-            warn("DLSS, FSR, XeSS and Luma TAA need Resolution Scale set to Off in the game's video settings.");
+            warn("DLSS, FSR, XeSS and Luma TAA need Resolution Scale set to Off in the video settings.");
          else if (fallback == SrFallback::DeferredRendering)
-            warn("DLSS, FSR, XeSS and Luma TAA need Deferred Rendering off in the game's video settings.");
+            warn("DLSS, FSR, XeSS and Luma TAA need Deferred Rendering off in the video settings.");
          else if (fallback == SrFallback::Failed && lowers_scale)
-            warn("The upscaler isn't running, so the game's anti-aliasing shows the scene at Render Scale. Luma.log has the reason.");
+            warn("The upscaler isn't working, so the image stays at the lower Render Scale resolution. See Luma.log for the reason.");
       }
    }
    if (AmbientOcclusion != int32_t(Youngblood::AmbientOcclusion::Vanilla) && last_draws.composite < RECENT_PRESENTS && last_draws.occlusion >= RECENT_PRESENTS)
-      warn("XeGTAO needs Directional Occlusion enabled in the game's video settings.");
+      warn("XeGTAO needs Directional Occlusion enabled in the video settings.");
    if (SR::IsRayReconstructionActive() && last_draws.composite < RECENT_PRESENTS && last_draws.traced_composite >= RECENT_PRESENTS)
-      warn("DLSS Ray Reconstruction needs Ray Tracing enabled in the game's video settings.");
+      warn("DLSS Ray Reconstruction needs Ray Traced Reflections enabled in the video settings.");
    if (last_draws.shading_rate < RECENT_PRESENTS)
-      warn("NVIDIA Adaptive Shading is on and lowers the image's detail. Turn it off in the game's video settings.");
+      warn("Turn off NVIDIA Adaptive Shading in the video settings: it lowers the image's detail.");
 }
 
 #if DEVELOPMENT
@@ -1820,12 +1830,15 @@ std::string FormatPercent(const Settings::Value& value)
 }
 
 constexpr std::array<std::string_view, size_t(Youngblood::AmbientOcclusion::Count)> AMBIENT_OCCLUSION_LABELS = {"Vanilla", "XeGTAO"};
+#if DEVELOPMENT
+constexpr std::array<std::string_view, size_t(RayFilter::Count)> RAY_FILTER_LABELS = {"Vanilla", "All Pixels", "Traced Pixels", "Same Surface"};
+#endif
 
 const Setting SETTINGS[] = {
    {
       .key = "RenderScale",
       .label = "Render Scale (%)",
-      .tooltip = "The resolution the game renders at, upscaled by DLSS/FSR/XeSS or Luma TAA. Replaces the game's Resolution Scale while they run.\nFor a scale that follows the frame rate, set Resolution Scale to Adaptive in the game's video settings.",
+      .tooltip = "The resolution the game renders at, upscaled by DLSS/FSR/XeSS or Luma TAA. Replaces Resolution Scale while they run.\nFor a scale that follows the frame rate, set Resolution Scale to Adaptive in the video settings.",
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .default_value = 1.f,
@@ -1836,7 +1849,7 @@ const Setting SETTINGS[] = {
    {
       .key = "AdaptiveTargetFPS",
       .label = "Adaptive Target FPS",
-      .tooltip = "The frame rate the game's Adaptive Resolution Scale tries to hold by lowering the resolution, with DLSS/FSR/XeSS or Luma TAA.\nOnly counts rendered frames, not the ones Frame Generation adds.",
+      .tooltip = "The frame rate the Adaptive Resolution Scale tries to hold by lowering the resolution, with DLSS/FSR/XeSS or Luma TAA.\nOnly counts rendered frames, not the ones Frame Generation adds.",
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .default_value = 60,
@@ -1847,7 +1860,7 @@ const Setting SETTINGS[] = {
    {
       .key = "AdaptiveMinScale",
       .label = "Adaptive Minimum Scale (%)",
-      .tooltip = "The lowest scale the game's Adaptive Resolution Scale can drop to, with DLSS/FSR/XeSS or Luma TAA.",
+      .tooltip = "The lowest scale the Adaptive Resolution Scale can drop to, with DLSS/FSR/XeSS or Luma TAA.",
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .default_value = Youngblood::MIN_RENDER_SCALE,
@@ -1885,7 +1898,7 @@ const Setting SETTINGS[] = {
    {
       .key = "SMAAEnable",
       .label = "SMAA Enable",
-      .tooltip = "Replaces the game's SMAA with Luma's (sharper, more complete edges; requires Anti Aliasing set to SMAA in the game's video settings; not used with DLSS/FSR/XeSS or Luma TAA).",
+      .tooltip = "Replaces SMAA with Luma's own (sharper, more complete edges; requires Anti Aliasing set to SMAA in the video settings; not used with DLSS/FSR/XeSS or Luma TAA).",
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .default_value = true,
@@ -1895,7 +1908,7 @@ const Setting SETTINGS[] = {
    {
       .key = "RCASSharpness",
       .label = "RCAS Sharpness",
-      .tooltip = "Sharpening applied on top of DLSS/FSR/XeSS, Luma TAA or the game's anti-aliasing (0 = off). Replaces the game's Sharpening, which has no effect.",
+      .tooltip = "Sharpening applied on top of DLSS/FSR/XeSS, Luma TAA or any other anti-aliasing (0 = off). Replaces the Sharpening video setting, which has no effect.",
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .default_value = 0.f,
@@ -1971,54 +1984,6 @@ const Setting SETTINGS[] = {
       .save_value = KeepDefault,
    },
    {
-      .key = "RTRayOffset",
-      .label = "RT Ray Offset",
-      .tooltip = "The reflections' rays start closer to the surface, with and without Ray Reconstruction. Off: the game's own distance. Not saved.",
-      .category = "Anti-Aliasing",
-      .game_table = "AntiAliasing",
-      .visibility = Settings::Visibility::Development,
-      .default_value = true,
-      .source = Binding{&RTRayOffset},
-      .live = true,
-      .save_value = KeepDefault,
-   },
-   {
-      .key = "RTAllLights",
-      .label = "RT All Lights",
-      .tooltip = "What the reflections see off the screen gets all of the frame's lights, those behind the camera too. Off: the lights at the edge of the screen, as in the game. Not saved.",
-      .category = "Anti-Aliasing",
-      .game_table = "AntiAliasing",
-      .visibility = Settings::Visibility::Development,
-      .default_value = false,
-      .source = Binding{&RTAllLights},
-      .live = true,
-      .save_value = KeepDefault,
-   },
-   {
-      .key = "RTHitView",
-      .label = "RT Hit View",
-      .tooltip = "The highlights in the reflections as seen from the surface that mirrors them. Off: as seen from the camera, as in the game. Not saved.",
-      .category = "Anti-Aliasing",
-      .game_table = "AntiAliasing",
-      .visibility = Settings::Visibility::Development,
-      .default_value = true,
-      .source = Binding{&RTHitView},
-      .live = true,
-      .save_value = KeepDefault,
-   },
-   {
-      .key = "RTHitAmbient",
-      .label = "RT Hit Ambient",
-      .tooltip = "The ambient light that a surface in a reflection mirrors comes from where it mirrors to. Off: from its normal, as in the game. Not saved.",
-      .category = "Anti-Aliasing",
-      .game_table = "AntiAliasing",
-      .visibility = Settings::Visibility::Development,
-      .default_value = true,
-      .source = Binding{&RTHitAmbient},
-      .live = true,
-      .save_value = KeepDefault,
-   },
-   {
       .key = "RRWideLobe",
       .label = "RR Wide Lobe",
       .tooltip = "With Ray Reconstruction the reflections' rays take nearly all of the directions of a rough surface. Off: three quarters, as in the game. Not saved.",
@@ -2027,66 +1992,6 @@ const Setting SETTINGS[] = {
       .visibility = Settings::Visibility::Development,
       .default_value = false,
       .source = Binding{&RRWideLobe},
-      .live = true,
-      .save_value = KeepDefault,
-   },
-   {
-      .key = "RTFilterFix",
-      .label = "RT Filter Fix",
-      .tooltip = "Without Ray Reconstruction the reflections' blur leaves out the rays that missed. Off: they count as black, as in the game. Not saved.",
-      .category = "Anti-Aliasing",
-      .game_table = "AntiAliasing",
-      .visibility = Settings::Visibility::Development,
-      .default_value = true,
-      .source = Binding{&RTFilterFix},
-      .live = true,
-      .save_value = KeepDefault,
-   },
-   {
-      .key = "RTFilterSky",
-      .label = "RT Filter Sky",
-      .tooltip = "The reflections' blur leaves out the sky's pixels, which hold whatever was in memory. With RT Filter Fix, without Ray Reconstruction. Off: they count, as in the game. Not saved.",
-      .category = "Anti-Aliasing",
-      .game_table = "AntiAliasing",
-      .visibility = Settings::Visibility::Development,
-      .default_value = false,
-      .source = Binding{&RTFilterSky},
-      .live = true,
-      .save_value = KeepDefault,
-   },
-   {
-      .key = "RTFilterSurface",
-      .label = "RT Filter Surface",
-      .tooltip = "The reflections' blur leaves out pixels of another normal or smoothness, and the sky's. With RT Filter Fix, without Ray Reconstruction. Off: only the distance counts, as in the game. Not saved.",
-      .category = "Anti-Aliasing",
-      .game_table = "AntiAliasing",
-      .visibility = Settings::Visibility::Development,
-      .default_value = true,
-      .source = Binding{&RTFilterSurface},
-      .live = true,
-      .save_value = KeepDefault,
-   },
-   {
-      .key = "RTEvenNoise",
-      .label = "RT Even Noise",
-      .tooltip = "Without Ray Reconstruction the reflections' rays spread evenly over neighboring pixels. Off: at random, as in the game. Not saved.",
-      .category = "Anti-Aliasing",
-      .game_table = "AntiAliasing",
-      .visibility = Settings::Visibility::Development,
-      .default_value = false,
-      .source = Binding{&RTEvenNoise},
-      .live = true,
-      .save_value = KeepDefault,
-   },
-   {
-      .key = "RTGlassLayers",
-      .label = "RT Glass Layers",
-      .tooltip = "Each pane of glass shows its own reflections, and a third one behind two others only its image based light. Off: panes behind each other all show the sum, as in the game. Not saved.",
-      .category = "Anti-Aliasing",
-      .game_table = "AntiAliasing",
-      .visibility = Settings::Visibility::Development,
-      .default_value = false,
-      .source = Binding{&RTGlassLayers},
       .live = true,
       .save_value = KeepDefault,
    },
@@ -2199,7 +2104,7 @@ const Setting SETTINGS[] = {
    {
       .key = "ColorGradingIntensity",
       .label = "Color Grading Intensity",
-      .tooltip = "Strength of the game's own color grading (1 = vanilla, 0 = neutral).",
+      .tooltip = "Strength of the color grading (1 = vanilla, 0 = neutral).",
       .category = "Grade",
       .game_table = "Grade",
       .default_value = 1.f,
@@ -2221,7 +2126,7 @@ const Setting SETTINGS[] = {
    {
       .key = "AmbientOcclusion",
       .label = "Ambient Occlusion",
-      .tooltip = "Replaces the game's Directional Occlusion with XeGTAO (cleaner). Requires Directional Occlusion enabled in the game's video settings.",
+      .tooltip = "Replaces Directional Occlusion with XeGTAO (cleaner). Requires Directional Occlusion enabled in the video settings.",
       .category = "Ambient Occlusion",
       .game_table = "AmbientOcclusion",
       .default_value = int32_t(Youngblood::AmbientOcclusion::XeGTAO),
@@ -2260,9 +2165,106 @@ const Setting SETTINGS[] = {
    },
 #endif
    {
+      .key = "ImproveRayTracing",
+      .label = "Improve Ray Tracing",
+      .tooltip = "Makes ray traced reflections more accurate: better highlights and edges, and no false dark areas (requires Ray Traced Reflections enabled in the video settings).",
+      .category = "Effects",
+      .game_table = "Effects",
+      .default_value = true,
+      .source = Binding{&ImproveRayTracing},
+      .live = true,
+   },
+#if DEVELOPMENT
+   {
+      .key = "RTRayOffset",
+      .label = "RT Ray Offset",
+      .tooltip = "The reflections' rays start closer to the surface, with and without Ray Reconstruction. Off: the game's own distance. Not saved.",
+      .category = "Effects",
+      .game_table = "Effects",
+      .visibility = Settings::Visibility::Development,
+      .default_value = true,
+      .source = Binding{&RTRayOffset},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RTAllLights",
+      .label = "RT All Lights",
+      .tooltip = "What the reflections see off the screen gets all of the frame's lights, those behind the camera too. Off: the lights at the edge of the screen, as in the game. Not saved.",
+      .category = "Effects",
+      .game_table = "Effects",
+      .visibility = Settings::Visibility::Development,
+      .default_value = false,
+      .source = Binding{&RTAllLights},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RTHitView",
+      .label = "RT Hit View",
+      .tooltip = "The highlights in the reflections as seen from the surface that mirrors them. Off: as seen from the camera, as in the game. Not saved.",
+      .category = "Effects",
+      .game_table = "Effects",
+      .visibility = Settings::Visibility::Development,
+      .default_value = true,
+      .source = Binding{&RTHitView},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RTHitAmbient",
+      .label = "RT Hit Ambient",
+      .tooltip = "The ambient light that a surface in a reflection mirrors comes from where it mirrors to. Off: from its normal, as in the game. Not saved.",
+      .category = "Effects",
+      .game_table = "Effects",
+      .visibility = Settings::Visibility::Development,
+      .default_value = true,
+      .source = Binding{&RTHitAmbient},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RTFilter",
+      .label = "RT Filter",
+      .tooltip = "The reflections' blur without Ray Reconstruction. Vanilla: rays without a hit count as black. The others are Luma's: of all pixels, without the sky's, or also without those of another normal or smoothness. Not saved.",
+      .category = "Effects",
+      .game_table = "Effects",
+      .visibility = Settings::Visibility::Development,
+      .default_value = int32_t(RayFilter::SameSurface),
+      .enum_labels = RAY_FILTER_LABELS,
+      .source = Binding{&RTFilter},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RTEvenNoise",
+      .label = "RT Even Noise",
+      .tooltip = "Without Ray Reconstruction the reflections' rays spread evenly over neighboring pixels. Off: at random, as in the game. Not saved.",
+      .category = "Effects",
+      .game_table = "Effects",
+      .visibility = Settings::Visibility::Development,
+      .default_value = false,
+      .source = Binding{&RTEvenNoise},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RTGlassLayers",
+      .label = "RT Glass Layers",
+      .tooltip = "Each pane of glass shows its own reflections, and a third one behind two others only its image based light. Off: panes behind each other all show the sum, as in the game. Not saved.",
+      .category = "Effects",
+      .game_table = "Effects",
+      .visibility = Settings::Visibility::Development,
+      .default_value = false,
+      .source = Binding{&RTGlassLayers},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+#endif
+   {
       .key = "VignetteIntensity",
       .label = "Vignette Intensity",
-      .tooltip = "Scales the game's vignette darkening (1 = vanilla, 0 = none).",
+      .tooltip = "Scales the vignette darkening (1 = vanilla, 0 = none).",
       .category = "Effects",
       .game_table = "Effects",
       .default_value = 1.f,
@@ -2323,7 +2325,7 @@ std::optional<std::string> ScaleDisabled()
       return "Enable Super Resolution first.";
    if (scaling.adaptive == ADAPTIVE)
       return std::nullopt;
-   return ADAPTIVE ? "Set Resolution Scale to Adaptive in the game's video settings first." : "The game's Resolution Scale is set to Adaptive.";
+   return ADAPTIVE ? "Set Resolution Scale to Adaptive in the video settings first." : "Resolution Scale is set to Adaptive.";
 }
 
 std::optional<std::string> VideoBoostDisabled()

@@ -24,10 +24,10 @@ struct LumaGameSettings
 
 // Main.cpp's, in the x of the traced composite's "ssrparms2": the game's is "rt_textureLodBias", which the shader has no use for
 static const float COMPOSITE_WITHOUT_BLUR = 100.0f; // Ray Reconstruction will run on this frame
-static const float COMPOSITE_GAME_BLUR = -100.0f; // To compare with, only in development: rays without a hit count as black
-static const float COMPOSITE_CHANGES = 200.0f; // Plus the bits of what the blur does on top
-static const uint COMPOSITE_SKIP_SKY = 1; // Leaves out the pixels that no ray was traced for
-static const uint COMPOSITE_SAME_SURFACE = 2; // And those of another normal or smoothness
+static const float COMPOSITE_GAME_BLUR = -100.0f; // Without "Improve Ray Tracing": rays without a hit count as black
+// To compare the blur with, only in development
+static const float COMPOSITE_ALL_PIXELS = 200.0f; // Luma's, but with the pixels of any surface, and those that no ray was traced for
+static const float COMPOSITE_TRACED_PIXELS = 201.0f; // With the pixels of any surface
 
 struct LumaGameData
 {

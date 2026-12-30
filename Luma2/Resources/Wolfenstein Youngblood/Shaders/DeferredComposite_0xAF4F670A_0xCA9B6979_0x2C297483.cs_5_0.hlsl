@@ -13,11 +13,14 @@
 // Ray Reconstruction wants the reflections as they were traced, and no pattern of the screen's pixels on the rest
 #if RAY_TRACING
 #define RAY_RECONSTRUCTION (SsrParms2.x == CB::COMPOSITE_WITHOUT_BLUR)
-#define BLUR_CHANGES (SsrParms2.x >= CB::COMPOSITE_CHANGES ? uint(SsrParms2.x - CB::COMPOSITE_CHANGES) : 0)
-#if DEVELOPMENT
 #define GAME_BLUR (SsrParms2.x == CB::COMPOSITE_GAME_BLUR)
+// Luma's blur leaves out the pixels that no ray was traced for, and those of another normal or smoothness
+#if DEVELOPMENT
+#define SKIPS_UNTRACED (!GAME_BLUR && SsrParms2.x != CB::COMPOSITE_ALL_PIXELS)
+#define SAME_SURFACE (SKIPS_UNTRACED && SsrParms2.x != CB::COMPOSITE_TRACED_PIXELS)
 #else
-#define GAME_BLUR false
+#define SKIPS_UNTRACED (!GAME_BLUR)
+#define SAME_SURFACE true
 #endif
 #else
 #define RAY_RECONSTRUCTION false
@@ -168,13 +171,18 @@ float4 GetHitFade(float4 encodedDistance)
    return 1.0 - saturate((sqr(encodedDistance) - 0.75) / 0.25);
 }
 
+// Of a bilinear read's texels, in a gather's order. "blend": where between their centers it is.
+float4 GetGatherWeights(float2 blend)
+{
+   return float4((1.0 - blend.x) * blend.y, blend.x * blend.y, blend.x * (1.0 - blend.y), (1.0 - blend.x) * (1.0 - blend.y));
+}
+
 // The same of what a bilinear read of the reflections at "uv" gets, by the texels that it blends. x: of all of them, y: of those with a hit, which are the only
 // ones with light.
 float2 GetTapFade(float2 uv, float2 texelSize)
 {
    const float2 position = uv / texelSize - 0.5;
-   const float2 blend = frac(position);
-   const float4 weights = float4((1.0 - blend.x) * blend.y, blend.x * blend.y, blend.x * (1.0 - blend.y), (1.0 - blend.x) * (1.0 - blend.y));
+   const float4 weights = GetGatherWeights(frac(position));
    const float4 distances = HitDistanceMap.GatherRed(HitDistanceMap_sampler, (floor(position) + 1.0) * texelSize);
    const float hits = dot(weights, distances < 1.0 ? 1.0 : 0.0);
    const float fade = dot(weights, GetHitFade(distances));
@@ -209,15 +217,15 @@ struct BlurTap
    float viewDepth; // The mean
 };
 
-// A bilinear read of the reflections at "uv" that leaves out texels by "BLUR_CHANGES"
+// A bilinear read of the reflections at "uv" without the texels that the blur leaves out
 BlurTap ReadTap(float2 uv, float2 texelSize, float3 normal, float roughness)
 {
    const float2 position = uv / texelSize - 0.5;
    const float2 blend = frac(position);
    const float2 gatherUV = (floor(position) + 1.0) * texelSize;
-   float4 weights = float4((1.0 - blend.x) * blend.y, blend.x * blend.y, blend.x * (1.0 - blend.y), (1.0 - blend.x) * (1.0 - blend.y));
+   float4 weights = GetGatherWeights(blend);
    const bool4 isTraced = GetTraced(gatherUV, texelSize);
-   [branch] if ((BLUR_CHANGES & CB::COMPOSITE_SAME_SURFACE) != 0)
+   [branch] if (SAME_SURFACE)
    {
       const float4 x = NormalMap.GatherRed(NormalMap_sampler, gatherUV);
       const float4 y = NormalMap.GatherGreen(NormalMap_sampler, gatherUV);
@@ -269,9 +277,9 @@ float2 GetNearHits(uint2 pixel, float2 texelSize)
    {
       const float2 gatherUV = (corner + float2(i & 1, i >> 1) * 2.0) * texelSize;
       float4 distances = HitDistanceMap.GatherRed(HitDistanceMap_sampler, gatherUV);
-      [branch] if (BLUR_CHANGES != 0)
+      [branch] if (SKIPS_UNTRACED)
       {
-         distances = GetTraced(gatherUV, texelSize) ? distances : 1.0;
+         distances = DepthMap.GatherRed(DepthMap_sampler, gatherUV) < 1.0 ? distances : 1.0;
       }
       const float4 fades = GetHitFade(distances);
       sum += float2(dot(fades, sqr(distances)), dot(fades, 1.0));
@@ -280,10 +288,17 @@ float2 GetNearHits(uint2 pixel, float2 texelSize)
    return float2(fade, sum.y > 0.0 ? sum.x / sum.y : 0.0);
 }
 
+// How much what is seen at "uv" and that depth counts, by how far it is from the surface at "position"
+float GetPlaneWeight(float2 uv, float tapDepth, float3 normal, float3 position, float viewDepth)
+{
+   const float distance = dot(normal, GetFrustumVector(uv) * tapDepth - position);
+   return saturate(1.0 - abs(distance) * (100.0 / viewDepth));
+}
+
 // The traced reflections, blurred by how rough the surface and how far the hit is, over the image based ones. The occlusion is only the latter's.
 float3 GetReflections(int3 pixel, float2 uv, float2 texelSize, float occlusion)
 {
-   const float4 center = BLUR_CHANGES != 0 ? ReflectionMap.Load(pixel) : SAMPLE(ReflectionMap, uv);
+   const float4 center = ReflectionMap.Load(pixel);
    const float4 encodedSpecular = SpecularMap.Load(pixel);
    const float3 specular = sqr(encodedSpecular.rgb);
    const float3 normal = DecodeNormal(NormalMap.Load(pixel).xy);
@@ -328,11 +343,10 @@ float3 GetReflections(int3 pixel, float2 uv, float2 texelSize, float occlusion)
       {
          const float2 offset = Poisson[i] * radius;
          const float2 tapUV = uv + offset.x * float2(rotation.x, -rotation.y) + offset.y * float2(rotation.y, rotation.x);
-         [branch] if (BLUR_CHANGES != 0)
+         [branch] if (SKIPS_UNTRACED)
          {
             const BlurTap read = ReadTap(tapUV, texelSize, normal, roughness);
-            const float distance = dot(normal, GetFrustumVector(tapUV) * read.viewDepth - position);
-            const float part = saturate(1.0 - abs(distance) * (100.0 / viewDepth));
+            const float part = GetPlaneWeight(tapUV, read.viewDepth, normal, position, viewDepth);
             sum += read.color * part;
             fades += read.fade * part;
             weights += read.weight * part;
@@ -340,10 +354,13 @@ float3 GetReflections(int3 pixel, float2 uv, float2 texelSize, float occlusion)
          else
          {
             const float4 tap = SAMPLE(ReflectionMap, tapUV);
-            const float planeDistance = dot(normal, GetFrustumVector(tapUV) * (tap.w / 0.01) - position);
-            const float weight = saturate(1.0 - abs(planeDistance) * (100.0 / viewDepth));
-            const float2 tapFade = GetTapFade(tapUV, texelSize);
-            sum += tap.rgb * weight * (GAME_BLUR ? 1.0 : tapFade.y);
+            const float weight = GetPlaneWeight(tapUV, tap.w / 0.01, normal, position, viewDepth);
+            float2 tapFade = 1.0;
+            [branch] if (!GAME_BLUR)
+            {
+               tapFade = GetTapFade(tapUV, texelSize);
+            }
+            sum += tap.rgb * weight * tapFade.y;
             fades += tapFade.x * weight;
             weights += weight;
          }

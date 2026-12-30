@@ -149,19 +149,50 @@ std::vector<uint32_t> ReadWords(const std::filesystem::path& path)
    return words;
 }
 
+void WriteWords(const std::filesystem::path& path, const std::vector<uint32_t>& words)
+{
+   std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(words.data()), std::streamsize(words.size() * sizeof(uint32_t)));
+}
+
+// Whether a patch refuses each module with one wrong word: the import of the math functions, or the last word of an instruction that it looks for, of which
+// there are `count` in all. Also one that is cut short.
+template <typename Patch, typename IsWanted>
+bool RefusesWrong(const std::vector<uint32_t>& words, uint32_t hash, Patch&& patch, size_t count, IsWanted&& is_wanted)
+{
+   using namespace Luma::Shaders::Spirv;
+   size_t refused = 0, tried = 0;
+   for (size_t at = HEADER_WORDS; at < words.size();)
+   {
+      const auto instruction = ReadInstruction(words, at);
+      if (!instruction)
+         return false;
+      at = instruction->GetEnd();
+      const bool is_import = instruction->op == OP_EXT_INST_IMPORT;
+      if (!is_import && (instruction->operands.size() != 3 || !is_wanted(*instruction)))
+         continue;
+      std::vector<uint32_t> changed = words;
+      changed[instruction->begin + (is_import ? 2 : 3)] ^= 1;
+      refused += !patch(changed, hash);
+      tried++;
+   }
+   std::vector<uint32_t> cut = words;
+   cut.back() += 1 << 16;
+   return tried == count + 1 && refused == tried && !patch(cut, hash);
+}
+
 // The shaders of what the rays hit: each patch, the two of release builds and all in both orders, for Check.py, and refused when a constant that one looks for is another
 bool PatchesHits(const std::filesystem::path& folder, const std::filesystem::path& output)
 {
    using namespace Luma::Shaders::Spirv;
    using Words = std::vector<uint32_t>;
-   constexpr uint32_t RAY_DIRECTION = 5322;
+   using Youngblood::Rays::WORLD_RAY_DIRECTION;
    size_t passed = 0;
    for (const uint32_t hash : Youngblood::LIT_HIT_SHADERS)
    {
       const Words words = ReadWords(folder / std::format("{:08X}.5316.spv", hash));
       const auto write = [&](const char* kind, const std::optional<Words>& patched) {
          if (patched)
-            std::ofstream(output / std::format("{:08X}.{}.spv", hash, kind), std::ios::binary).write(reinterpret_cast<const char*>(patched->data()), std::streamsize(patched->size() * sizeof(uint32_t)));
+            WriteWords(output / std::format("{:08X}.{}.spv", hash, kind), *patched);
          return patched.has_value();
       };
       const auto lights = Youngblood::PatchHitLights(words, hash), view = Youngblood::PatchHitView(words, hash), ambient = Youngblood::PatchHitAmbient(words, hash);
@@ -171,27 +202,11 @@ bool PatchesHits(const std::filesystem::path& folder, const std::filesystem::pat
       if (!lit || !write("release", release) || !write("hits", Youngblood::PatchHitLights(*release, hash)) || !write("hits-reverse", Youngblood::PatchHitView(*lit, hash)))
          return false;
       const auto refuses = [&](auto&& patch, const Words& patched, uint32_t constant) {
-         size_t refused = 0;
-         for (size_t at = HEADER_WORDS; at < words.size();)
-         {
-            const auto instruction = ReadInstruction(words, at);
-            if (!instruction)
-               return false;
-            at = instruction->GetEnd();
-            // Of the view, what tells it is the ray's direction
-            const bool is_constant = constant == RAY_DIRECTION ? instruction->op == OP_DECORATE && instruction->operands.size() == 3 && instruction->operands[2] == constant
-                                                               : instruction->op == OP_CONSTANT && instruction->operands.size() == 3 && instruction->operands[2] == constant;
-            if (!is_constant && instruction->op != OP_EXT_INST_IMPORT)
-               continue;
-            Words changed = words;
-            changed[instruction->begin + (is_constant ? 3 : 2)] ^= 1;
-            refused += !patch(changed, hash);
-         }
-         Words cut = words;
-         cut.back() += 1 << 16;
-         return refused == 2 && !patch(cut, hash) && !patch(words, hash ^ 1) && !patch(patched, hash);
+         // Of the view, what tells it is the ray's direction
+         const auto is_wanted = [constant](const Instruction& instruction) { return instruction.op == (constant == WORLD_RAY_DIRECTION ? OP_DECORATE : OP_CONSTANT) && instruction.operands[2] == constant; };
+         return RefusesWrong(words, hash, patch, 1, is_wanted) && !patch(words, hash ^ 1) && !patch(patched, hash);
       };
-      passed += refuses(Youngblood::PatchHitLights, *lights, 4095) && refuses(Youngblood::PatchHitView, *view, RAY_DIRECTION) && refuses(Youngblood::PatchHitAmbient, *ambient, std::bit_cast<uint32_t>(3.14f));
+      passed += refuses(Youngblood::PatchHitLights, *lights, 4095) && refuses(Youngblood::PatchHitView, *view, WORLD_RAY_DIRECTION) && refuses(Youngblood::PatchHitAmbient, *ambient, std::bit_cast<uint32_t>(3.14f));
    }
    return passed == Youngblood::LIT_HIT_SHADERS.size();
 }
@@ -202,20 +217,13 @@ bool PatchesRays(const std::filesystem::path& folder, const std::filesystem::pat
 {
    using namespace Luma::Shaders::Spirv;
    using Words = std::vector<uint32_t>;
-   const auto by_value = [](const Instruction& instruction, std::initializer_list<float> values) {
-      return instruction.op == OP_CONSTANT && instruction.operands.size() == 3 && std::ranges::contains(values, std::abs(std::bit_cast<float>(instruction.operands[2])));
-   };
    size_t passed = 0;
    for (const uint32_t hash : Youngblood::RAY_SHADERS)
    {
-      const std::string name = std::format("{:08X}.5313.spv", hash);
-      std::ifstream file(folder / name, std::ios::binary);
-      const std::vector<char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-      Words words(bytes.size() / sizeof(uint32_t));
-      std::copy_n(bytes.data(), words.size() * sizeof(uint32_t), reinterpret_cast<char*>(words.data()));
+      const Words words = ReadWords(folder / std::format("{:08X}.5313.spv", hash));
       const auto write = [&](const char* kind, const std::optional<Words>& patched) {
          if (patched)
-            std::ofstream(output / std::format("{:08X}.{}.spv", hash, kind), std::ios::binary).write(reinterpret_cast<const char*>(patched->data()), std::streamsize(patched->size() * sizeof(uint32_t)));
+            WriteWords(output / std::format("{:08X}.{}.spv", hash, kind), *patched);
          return patched.has_value();
       };
       const auto jitter = Youngblood::PatchRayJitter(words, hash), offset = Youngblood::PatchRayOffset(words, hash);
@@ -234,28 +242,13 @@ bool PatchesRays(const std::filesystem::path& folder, const std::filesystem::pat
       const auto first = Youngblood::PatchRayOffset(*changed, hash), last = own(is_opaque ? *Youngblood::PatchRayLobe(*Youngblood::PatchRayOffset(*jitter, hash), hash) : *Youngblood::PatchRayOffset(*jitter, hash));
       if (!first || !write("every", last) || !write("every-reverse", Youngblood::PatchRayJitter(*first, hash)))
          return false;
-      const auto refuses = [&](auto&& patch, const Words& patched, std::initializer_list<float> constants) {
-         size_t refused = 0, tried = 0;
-         for (size_t at = HEADER_WORDS; at < words.size();)
-         {
-            const auto instruction = ReadInstruction(words, at);
-            if (!instruction)
-               return false;
-            at = instruction->GetEnd();
-            const bool is_constant = by_value(*instruction, constants);
-            if (!is_constant && instruction->op != OP_EXT_INST_IMPORT)
-               continue;
-            Words changed = words;
-            changed[instruction->begin + (is_constant ? 3 : 2)] ^= 1;
-            refused += !patch(changed, hash);
-            tried++;
-         }
-         Words cut = words;
-         cut.back() += 1 << 16;
-         return tried > constants.size() && refused == tried && !patch(cut, hash) && !patch(words, hash ^ 1) && !patch(patched, hash);
+      // `count`: of the constants with these values, of either sign
+      const auto refuses = [&](auto&& patch, const Words& patched, size_t count, std::initializer_list<float> constants) {
+         const auto is_wanted = [constants](const Instruction& instruction) { return instruction.op == OP_CONSTANT && std::ranges::contains(constants, std::abs(std::bit_cast<float>(instruction.operands[2]))); };
+         return RefusesWrong(words, hash, patch, count, is_wanted) && !patch(words, hash ^ 1) && !patch(patched, hash);
       };
-      passed += refuses(Youngblood::PatchRayJitter, *jitter, {0.25f}) && refuses(Youngblood::PatchRayOffset, *offset, {Youngblood::GAME_RAY_OFFSET.x, Youngblood::GAME_RAY_OFFSET.y}) && (!is_opaque || refuses(Youngblood::PatchRayLobe, *lobe, {Youngblood::GAME_RAY_LOBE})) &&
-         (is_opaque ? refuses(Youngblood::PatchRayNoise, *changed, {16777216.f}) : refuses(Youngblood::PatchGlassRays, *changed, {Youngblood::GLASS_END}));
+      passed += refuses(Youngblood::PatchRayJitter, *jitter, 2, {0.25f}) && refuses(Youngblood::PatchRayOffset, *offset, 2, {Youngblood::GAME_RAY_OFFSET.x, Youngblood::GAME_RAY_OFFSET.y}) && (!is_opaque || refuses(Youngblood::PatchRayLobe, *lobe, 1, {Youngblood::GAME_RAY_LOBE})) &&
+         (is_opaque ? refuses(Youngblood::PatchRayNoise, *changed, 1, {16777216.f}) : refuses(Youngblood::PatchGlassRays, *changed, 1, {Youngblood::GLASS_END}));
    }
    return passed == Youngblood::RAY_SHADERS.size();
 }
@@ -275,27 +268,12 @@ bool PatchesGlass(const std::filesystem::path& folder, const std::filesystem::pa
       if (!alone || !scene || !Youngblood::MayCountPixels(hash) || Youngblood::PatchGlass(*alone, hash) || Youngblood::PatchGlass(words, hash ^ 1))
          return false;
       for (const auto& [kind, module] : {std::pair("panes", &*alone), std::pair("panes-scene", &*scene)})
-         std::ofstream(output / std::format("{:08X}.{}.spv", hash, kind), std::ios::binary).write(reinterpret_cast<const char*>(module->data()), std::streamsize(module->size() * sizeof(uint32_t)));
-      size_t refused = 0, tried = 0;
-      for (size_t at = HEADER_WORDS; at < words.size();)
-      {
-         const auto instruction = ReadInstruction(words, at);
-         if (!instruction)
-            return false;
-         at = instruction->GetEnd();
-         const auto operands = instruction->operands;
-         const bool is_scale = instruction->op == OP_CONSTANT && operands.size() == 3 && operands[2] == std::bit_cast<uint32_t>(0.01f);
-         const bool is_position = instruction->op == OP_DECORATE && operands.size() == 3 && operands[1] == BUILT_IN && operands[2] == 15;
-         if (!is_scale && !is_position && instruction->op != OP_EXT_INST_IMPORT)
-            continue;
-         std::vector<uint32_t> changed = words;
-         changed[instruction->begin + (instruction->op == OP_EXT_INST_IMPORT ? 2 : 3)] ^= 1;
-         refused += !Youngblood::PatchGlass(changed, hash);
-         tried++;
-      }
-      std::vector<uint32_t> cut = words;
-      cut.back() += 1 << 16;
-      passed += tried == 3 && refused == tried && !Youngblood::PatchGlass(cut, hash);
+         WriteWords(output / std::format("{:08X}.{}.spv", hash, kind), *module);
+      // The scale of the pane's distance, and what tells it is the pixel's position
+      passed += RefusesWrong(words, hash, Youngblood::PatchGlass, 2, [](const Instruction& instruction) {
+         return (instruction.op == OP_CONSTANT && instruction.operands[2] == std::bit_cast<uint32_t>(0.01f)) ||
+            (instruction.op == OP_DECORATE && instruction.operands[1] == BUILT_IN && instruction.operands[2] == Youngblood::Rays::FRAGMENT_POSITION);
+      });
    }
    return passed == Youngblood::GLASS_SHADERS.size();
 }
@@ -318,10 +296,7 @@ int wmain(int count, wchar_t** arguments)
       const std::string name = entry.path().filename().string();
       if (!name.ends_with(".ps.spv"))
          continue;
-      std::ifstream file(entry.path(), std::ios::binary);
-      const std::vector<char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-      std::vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
-      std::copy_n(bytes.data(), words.size() * sizeof(uint32_t), reinterpret_cast<char*>(words.data()));
+      std::vector<uint32_t> words = ReadWords(entry.path());
       const auto hash = uint32_t(std::strtoul(name.c_str(), nullptr, 16));
       shaders++;
       if (const uint32_t mask = Youngblood::GetSceneOutputs(hash))
@@ -335,7 +310,7 @@ int wmain(int count, wchar_t** arguments)
          }
       }
       const auto write = [&](const std::vector<uint32_t>& module, const char* kind) {
-         std::ofstream(std::filesystem::path(arguments[2]) / (name.substr(0, 8) + kind), std::ios::binary).write(reinterpret_cast<const char*>(module.data()), std::streamsize(module.size() * sizeof(uint32_t)));
+         WriteWords(std::filesystem::path(arguments[2]) / (name.substr(0, 8) + kind), module);
       };
       const auto albedo = Youngblood::PatchAlbedo(words, hash);
       if (albedo.has_value() != std::ranges::contains(Youngblood::ALBEDO_SHADERS, hash) || (albedo && !OnlyAddsAlbedo(words, *albedo)))
@@ -397,7 +372,7 @@ int wmain(int count, wchar_t** arguments)
          grids++;
       else
          highlights++;
-      std::ofstream(std::filesystem::path(arguments[2]) / entry.path().filename(), std::ios::binary).write(reinterpret_cast<const char*>(patched->data()), std::streamsize(patched->size() * sizeof(uint32_t)));
+      WriteWords(std::filesystem::path(arguments[2]) / entry.path().filename(), *patched);
       words.back() += 1 << 16; // An instruction longer than what is left
       missed += Youngblood::PatchScaledShader(words, hash).has_value(); // Cut short
    }

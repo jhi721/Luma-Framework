@@ -37,8 +37,9 @@ CORE = os.path.join(LUMA2, "Resources", "Global", "Shaders")
 TOOLS = os.path.join(os.environ["VULKAN_SDK"], "Bin")
 OUTLINES = "3A8EB794"  # The game's pre-TAA composite
 COMPOSITE = "926CEA19"
-GAME_ON, LUMA_ON, GAME_BLUR = 1, 100, -100  # The first of ssrparms2: the game's, and Main.cpp's with Ray Reconstruction and without RTFilterFix
-SKIP_SKY, SAME_SURFACE = 201, 202  # With RTFilterSky and with RTFilterSurface, 203 with both
+GAME_ON, LUMA_ON = 1, 100  # The first of ssrparms2: the game's, which Luma's own blur leaves as it is, and Main.cpp's with Ray Reconstruction
+GAME_BLUR = -100  # Without Improve Ray Tracing
+ALL_PIXELS, TRACED_PIXELS = 200, 201  # RT Filter's, only in the development build
 CBUFFER, SAMPLER, UAV = 48, 64, 96  # Where Core moves its own shaders' b0, s0 and u0 (Compiler::OWN_SPIRV_*_SHIFT)
 BUILDS = [{"DEVELOPMENT": 0, "TEST": 0}, {"DEVELOPMENT": 0, "TEST": 1}, {"DEVELOPMENT": 1, "TEST": 1, "CPU_DEVELOPMENT": 1}]
 WIDTH, HEIGHT = 96, 64
@@ -134,8 +135,8 @@ def flatten(source, output):
     return Shader(output)
 
 
-def compile_all(shaders, output, names=None):
-    """Luma's composites and guides in every build, or only some. The first one's by name."""
+def compile_all(shaders, output, names=None, builds=BUILDS):
+    """Luma's composites and guides in every build, or only some of them. The first one's by name."""
     files = {file.split("_0x")[0]: file for file in os.listdir(shaders) if file.startswith("DeferredComposite")}
     entries = {"DeferredCompositeRT": (files["DeferredCompositeRT"], "main"), "DeferredComposite": (files["DeferredComposite"], "main"), "Guides": ("Luma_Youngblood_RayReconstruction.hlsl", "guides_cs"),
                "Opaque": ("Luma_Youngblood_RayReconstruction.hlsl", "opaque_cs"), "Blur": ("Luma_Youngblood_RayReconstruction.hlsl", "blur_cs"),
@@ -144,7 +145,7 @@ def compile_all(shaders, output, names=None):
     jobs = {}
     for name, (file, entry) in entries.items():
         shifts = ["-fvk-b-shift", str(CBUFFER), "0", "-fvk-s-shift", str(SAMPLER), "all", "-fvk-u-shift", str(UAV), "all", "-fspv-use-unknown-image-format"] if file.startswith("Luma_") else []
-        for i, build in enumerate(BUILDS):
+        for i, build in enumerate(builds):
             defines = {"_VULKAN": 1, "_D3D11": 0, "_D3D12": 0, **{f"LUMA_{buffer}_CB_INDEX": f"b{slot}, space7" for buffer, slot in (("SETTINGS", 13), ("DATA", 12), ("UI_DATA", 11), ("COMPOSITION", 10))}, **build}
             path = os.path.join(output, name + str(i))
             command = [os.path.join(TOOLS, "dxc.exe"), "-T", "cs_6_0", "-E", entry, "-HV", "2018", "-O3", "-spirv", "-fspv-target-env=vulkan1.0", "-WX", *shifts, "-I", shaders, "-I", GAME, "-I", CORE]
@@ -156,7 +157,7 @@ def compile_all(shaders, output, names=None):
         if job.returncode == 0:
             messages = tool("spirv-val", "--target-env", "vulkan1.0", path).stderr
         if job.returncode != 0 or messages:
-            broken.append(f"{name} {BUILDS[i]}: {messages[:600]}")
+            broken.append(f"{name} {builds[i]}: {messages[:600]}")
     check(f"{len(jobs)} shaders compile without warnings and are valid", not broken, "\n".join(broken))
     if broken:
         sys.exit(1)
@@ -170,6 +171,7 @@ Y, X = (axis.ravel() for axis in np.meshgrid(np.arange(HEIGHT), np.arange(WIDTH)
 COUNT = len(X)
 POSITION = [X.astype(np.uint32), Y.astype(np.uint32), np.uint32(0)]
 FOG = np.frombuffer(np.uint32(6).tobytes(), F32)[0]  # Both kinds of scattering
+CORNERS = "frustumvectl", "frustumvectr", "frustumvecbl", "frustumvecbr"
 VIEW = {"ssdoparms": [1, 0, 2, 4], "nummultisamples": [0, 0, 1, 0], "framenumber": [5, 0, 0, 0], "ssrparms2": [GAME_ON, 50, 5, 94.067], "ssrparms": [1, 0.03, 0, 3], "frustumvectl": [-1.08621, 0.905845, 0.562132, 0],
         "frustumvectr": [0.905572, 1.08693, 0.56119, 0], "resolutionscale": [SCENE, SCENE, 1 / SCENE, 1 / SCENE], "frustumvecbl": [-1.0866, 0.9056, -0.5601, 0], "frustumvecbr": [0.9052, 1.0867, -0.561, 0],
         "ssdoparms2": [0, 0, 0, 0], "lightscatteringres": [160, 90, 4, 0], "fogparms": [0, 0, 0, FOG], "lightscatteringparms": [0, 200, 0, 0], "projectionmatrixz": [0, 0, -1.00002, -0.0600009],
@@ -187,10 +189,23 @@ def texture(texels):
     return Spirv.Texture(np.repeat(texels[..., None], 4, -1) if texels.ndim == 2 else texels)
 
 
+def get_device_depth(view_depth):
+    return F32(1.00002 - 0.0600009 / view_depth)
+
+
+def get_forward():
+    """The view's direction, at a depth of 1, and as the normals are encoded"""
+    corners = np.asarray([VIEW[name][:3] for name in CORNERS])
+    forward = np.linalg.lstsq(corners, np.ones(4), rcond=None)[0]
+    octahedral = forward / np.abs(forward).sum()
+    assert octahedral[2] >= 0 or abs(octahedral[2]) < 1e-3
+    return forward, octahedral[:2]
+
+
 def get_images():
     """By their place in the game's shader"""
     view_depth = 2 + 0.02 * np.arange(WIDTH) + random.random((HEIGHT, WIDTH)) * 0.02
-    depth = (1.00002 - 0.0600009 / view_depth).astype(F32)
+    depth = get_device_depth(view_depth)
     depth[::13, ::5] = 1
     traced = noise(3, 3, 3, 0) ** 3
     compressed = traced / (1 + 5 * (traced @ np.asarray([0.299, 0.587, 0.114, 0], F32)))[..., None]
@@ -273,8 +288,8 @@ def check_composite(shader, development, game):
     images = get_images()
     on = {"ssrparms2": [LUMA_ON, 50, 5, 94.067]}
     vanilla = run_composite(game, images)
-    error = get_error(run_composite(development, images, ssrparms2=[GAME_BLUR, 50, 5, 94.067]), vanilla)
-    check("off and with the game's blur: the game's composite", error < 2e-3, f"off by {error:.1e}")
+    error = max(get_error(run_composite(build, images, ssrparms2=[GAME_BLUR, 50, 5, 94.067]), vanilla) for build in (shader, development))
+    check("off and with the game's blur, in both builds: the game's composite", error < 2e-3, f"off by {error:.1e}")
     # What the game makes without its filter, and without a TAA to hide the dithers from
     expected = run_composite(game, images, ssrparms2=[GAME_ON, 0, 5, 94.067], nummultisamples=[0, 0, 0, 0])
     result = run_composite(shader, images, **on)
@@ -290,10 +305,10 @@ def check_composite(shader, development, game):
         check(f"on: nothing negative or over a half float from a compressed {name} at its limit", (result >= 0).all() and (result < NO_HIT).all(), f"up to {result.max():.0f}")
 
 
-def check_filter(shader, game):
+def check_filter(shader, development, game):
     """The blur without Ray Reconstruction, by which rays hit"""
     images = get_images()
-    names = {"game's": (game, GAME_ON), "Luma's": (shader, GAME_ON)}
+    names = {"game's": (game, GAME_ON), "Luma's": (development, ALL_PIXELS)}  # Each pixel here is a surface of its own
     run = lambda name, images, **changes: run_composite(names[name][0], images, ssrparms2=[names[name][1], 50, 5, 94.067], **changes)
     stored = images[1, 5].texels[..., 0]
     near = images | {(1, 5): texture(np.minimum(stored, F32(220 / 255)))}  # Under 3/4 of the longest distance
@@ -306,16 +321,14 @@ def check_filter(shader, game):
     check("the blur where no ray hits: the image based light", error < 2e-3, f"off by {error:.1e}")
 
     # A flat white mirror-like surface that faces the camera, half as smooth, without anything but its reflections. Every other ray hits, at random.
-    corners = np.asarray([VIEW[name][:3] for name in ("frustumvectl", "frustumvectr", "frustumvecbl", "frustumvecbr")])
-    forward = np.linalg.lstsq(corners, np.ones(4), rcond=None)[0]
-    octahedral = forward / np.abs(forward).sum()
-    assert octahedral[2] >= 0 or abs(octahedral[2]) < 1e-3
+    names["Luma's"] = shader, GAME_ON
+    _, octahedral = get_forward()
     fill = lambda *values: np.broadcast_to(np.asarray(values, F32), (HEIGHT, WIDTH, 4)).copy()
     view_depth, light = 5, 0.02  # Dark enough that the compression doesn't matter
     hits = np.random.default_rng(1).random((HEIGHT, WIDTH)) < 0.5
     rays = fill(light, light, light, 0) / F32(1 + 5 * light) * hits[..., None]
     rays[..., 3] = view_depth * 0.01
-    flat = images | {3: texture(np.full((HEIGHT, WIDTH), 1.00002 - 0.0600009 / view_depth, F32)), (1, 2): texture(rays), (1, 3): texture(fill(1, 1, 1, (1 + 0.5**0.5) / 2)), (1, 4): texture(fill(*octahedral[:2], 0, 0)),
+    flat = images | {3: texture(np.full((HEIGHT, WIDTH), get_device_depth(view_depth))), (1, 2): texture(rays), (1, 3): texture(fill(1, 1, 1, (1 + 0.5**0.5) / 2)), (1, 4): texture(fill(*octahedral, 0, 0)),
                      (1, 5): texture(np.where(hits, F32(0.5), F32(1))), (1, 7): texture(fill(0, 0, 0, 0))}
     only = {"ssdoparms": [0, 0, 0, 0], "fogparms": [0, 0, 0, 0]}
     inside = (X > 14) & (X < WIDTH * SCENE - 14) & (Y > 10) & (Y < HEIGHT * SCENE - 10)
@@ -335,21 +348,19 @@ def check_filter(shader, game):
 
 
 def check_filter_changes(development, composite):
-    """RTFilterSky and RTFilterSurface, against the blur without them"""
+    """The pixels that the blur leaves out, against the development build's blur without that"""
     images = get_images()
     run = lambda mode, images, **changes: run_composite(development, images, **{"ssrparms2": [mode, 30, 5, 94.067], **changes})
-    for mode, name in ((GAME_ON, "without a change"), (SAME_SURFACE, "with RTFilterSurface")):  # The rest here checks the development build's
-        check(f"the development build's blur {name}: the release's", np.array_equal(run(mode, images), run_composite(composite, images, ssrparms2=[mode, 30, 5, 94.067])))
-    check("RTFilterSurface changes the release's blur", not np.array_equal(run_composite(composite, images, ssrparms2=[SAME_SURFACE, 30, 5, 94.067]), run_composite(composite, images, ssrparms2=[GAME_ON, 30, 5, 94.067])))
+    release = run_composite(composite, images, ssrparms2=[GAME_ON, 30, 5, 94.067])
+    check("the development build's blur: the release's", np.array_equal(run(GAME_ON, images), release))  # The rest here checks the development build's
+    check("another one with All Pixels", not np.array_equal(run(ALL_PIXELS, images), release))
     fill = lambda *values: np.broadcast_to(np.asarray(values, F32), (HEIGHT, WIDTH, 4)).copy()
-    corners = np.asarray([VIEW[name][:3] for name in ("frustumvectl", "frustumvectr", "frustumvecbl", "frustumvecbr")])
-    forward = np.linalg.lstsq(corners, np.ones(4), rcond=None)[0]
-    octahedral = (forward / np.abs(forward).sum())[:2]
+    forward, octahedral = get_forward()
     # A pixel as wide as on a real screen, or the blur's own test of the depth rejects every tilted normal's neighbours
-    narrow = {name: [*(forward + (corner - forward) * 0.04), 0] for name, corner in zip(("frustumvectl", "frustumvectr", "frustumvecbl", "frustumvecbr"), corners)}
+    narrow = {name: [*(forward + (np.asarray(VIEW[name][:3]) - forward) * 0.04), 0] for name in CORNERS}
     only = {"ssdoparms": [0, 0, 0, 0], "fogparms": [0, 0, 0, 0], **narrow}
     view_depth, encode = 5, lambda smoothness: (1 + smoothness**0.5) / 2
-    device_depth = F32(1.00002 - 0.0600009 / view_depth)
+    device_depth = get_device_depth(view_depth)
     noisy = np.random.default_rng(2)
     rays = np.repeat(noisy.random((HEIGHT, WIDTH, 1)) * 0.1, 4, -1).astype(F32)
     rays[..., 3] = view_depth * 0.01
@@ -360,8 +371,8 @@ def check_filter_changes(development, composite):
     size = int(WIDTH * SCENE), int(HEIGHT * SCENE)
     drawn = (X < size[0]) & (Y < size[1])
     inside = (X > 14) & (X < size[0] - 14) & (Y > 10) & (Y < size[1] - 10)
-    before = run(GAME_ON, flat, **only)
-    errors = [get_error(run(mode, flat, **only)[inside], before[inside]) for mode in (SKIP_SKY, SAME_SURFACE, SKIP_SKY + SAME_SURFACE - 200)]
+    before = run(ALL_PIXELS, flat, **only)
+    errors = [get_error(run(mode, flat, **only)[inside], before[inside]) for mode in (TRACED_PIXELS, GAME_ON)]
     check("the blur of one even surface: the same with both changes", max(errors) < 0.02, f"off by {max(errors):.1e}")
 
     # The sky: a strip and single pixels, with anything in what the rays never wrote. So has the image next to the scene.
@@ -376,7 +387,7 @@ def check_filter_changes(development, composite):
         return flat | {3: texture(depth)} | dict(zip(((1, 2), (1, 4), (1, 3), (1, 5)), map(texture, dirty)))
     ground = drawn & ~sky.ravel()
     kinds = [(np.nan, np.nan), (np.inf, 0), (1000, 0.3), (0, 1)]
-    for mode, name in ((SKIP_SKY, "RTFilterSky"), (SAME_SURFACE, "RTFilterSurface"), (SKIP_SKY + SAME_SURFACE - 200, "both")):
+    for mode, name in ((TRACED_PIXELS, "Traced Pixels"), (GAME_ON, "Same Surface")):
         results = [run(mode, with_garbage(*kind), **only)[ground] for kind in kinds]
         check(f"{name}: whatever is in the sky's pixels and next to the scene doesn't change the ground", np.isfinite(results[0]).all() and all(np.array_equal(result, results[0]) for result in results))
         # Beside the sky: a mean, and of the ground's rays alone
@@ -386,16 +397,16 @@ def check_filter_changes(development, composite):
         beside = ground & inside & sum(np.roll(sky, shift, axis) for shift in (-1, 1) for axis in (0, 1)).astype(bool).ravel()
         even, noise_left = run(mode, with_light(lit), **only)[beside, 0], run(mode, with_light(rays), **only)[beside, 0].std()
         noise_before = run(mode, with_light(rays), **{**only, "ssrparms2": [mode, 0, 5, 94.067]})[beside, 0].std()
-        expected = run(GAME_ON, flat | {(1, 2): texture(lit), (1, 5): texture(np.full_like(hits, 0.5))}, **only)[beside, 0]
+        expected = run(ALL_PIXELS, flat | {(1, 2): texture(lit), (1, 5): texture(np.full_like(hits, 0.5))}, **only)[beside, 0]
         check(f"{name}: beside the sky the blur has the ground's light, and blurs", get_error(even, expected) < 2e-3 and noise_left < 0.6 * noise_before, f"off by {get_error(even, expected):.1e}, {noise_left / noise_before:.2f} of the noise is left")
     # Sky in every second column, so that each read has some of it: what is left of the read still counts
     striped = X.reshape(HEIGHT, WIDTH) % 2 == 1
     stripes = flat | {3: texture(np.where(striped, F32(1), device_depth)), (1, 2): texture(np.where(striped[..., None], F32(0), rays)), (1, 5): texture(np.where(striped, F32(0.3), F32(0.5)))}
     between = inside & ~striped.ravel()
-    for mode, name in ((SKIP_SKY, "RTFilterSky"), (SAME_SURFACE, "RTFilterSurface")):
+    for mode, name in ((TRACED_PIXELS, "Traced Pixels"), (GAME_ON, "Same Surface")):
         blurred, alone = (run(mode, stripes, **{**only, "ssrparms2": [mode, radius, 5, 94.067]})[between, 0].std() for radius in (30, 0))
         check(f"{name}: a read that is partly the sky's still blurs", blurred < 0.6 * alone, f"{blurred / alone:.2f} of the noise is left")
-    theirs = [run(GAME_ON, with_garbage(*kind), **only)[ground] for kind in kinds[2:]]
+    theirs = [run(ALL_PIXELS, with_garbage(*kind), **only)[ground] for kind in kinds[2:]]
     check("without it some of that gets in", not np.array_equal(*theirs), f"{(theirs[0] != theirs[1]).any(-1).mean() * 100:.0f} % of the pixels")
 
     # Tiles of two smoothnesses, then of two normals 90 degrees apart, each with its own light. Then of normals that differ by less than the lobe's width.
@@ -416,31 +427,31 @@ def check_filter_changes(development, composite):
         return tiles | {(1, 4): texture(np.where(odd[..., None], fill(*turn(angle), 0, 0), fill(*turn(-angle), 0, 0)))}
     cases = {"smoothness": tiles | {(1, 3): texture(np.where(odd[..., None], fill(1, 1, 1, encode(0.5)), fill(1, 1, 1, encode(0.35))))}, "normals": with_normals(np.pi / 4)}
     for name, case in cases.items():
-        alone = [run(SAME_SURFACE, case | {(1, 2): texture(np.where((odd == kind)[..., None], light, light * F32([0, 0, 0, 1])))}, **only)[inside, 0] for kind in (True, False)]
+        alone = [run(GAME_ON, case | {(1, 2): texture(np.where((odd == kind)[..., None], light, light * F32([0, 0, 0, 1])))}, **only)[inside, 0] for kind in (True, False)]
         own = np.where(odd.ravel()[inside], *alone)
         other = np.where(odd.ravel()[inside], *alone[::-1])
-        mixed = [run(GAME_ON, case | {(1, 2): texture(np.where((odd == kind)[..., None], light, light * F32([0, 0, 0, 1])))}, **only)[inside, 0] for kind in (True, False)]
+        mixed = [run(ALL_PIXELS, case | {(1, 2): texture(np.where((odd == kind)[..., None], light, light * F32([0, 0, 0, 1])))}, **only)[inside, 0] for kind in (True, False)]
         leaked = np.where(odd.ravel()[inside], *mixed[::-1])
-        check(f"RTFilterSurface: no light from tiles of other {name}", not other.any() and (own > 0).all() and (leaked > 0).any(), f"without it in {(leaked > 0).mean() * 100:.0f} % of the pixels")
+        check(f"Same Surface: no light from tiles of other {name}", not other.any() and (own > 0).all() and (leaked > 0).any(), f"without it in {(leaked > 0).mean() * 100:.0f} % of the pixels")
     rough = {(1, 3): texture(fill(1, 1, 1, encode(0.35)))}
     for name, angle, more in (("6 degrees", 0.055, {}), ("15 degrees and it is rougher", 0.13, rough)):
         close = with_normals(angle) | more
-        check(f"and all of it where the normals differ by {name}", get_error(*(run(mode, close, **{**only, "ssrparms2": [mode, 15, 5, 94.067]})[inside] for mode in (SAME_SURFACE, GAME_ON))) < 0.02)
+        check(f"and all of it where the normals differ by {name}", get_error(*(run(mode, close, **{**only, "ssrparms2": [mode, 15, 5, 94.067]})[inside] for mode in (GAME_ON, ALL_PIXELS))) < 0.02)
     # A step in the depth. A read between both depths that is nearly all of the pixel's own passes, as in the game.
     step = (X >= WIDTH // 4).reshape(HEIGHT, WIDTH)
     split = np.where(step[..., None], F32(0.1), F32(0)) * F32([1, 1, 1, 0])
     split[..., 3] = np.where(step, 0.06, 0.05)
-    behind = tiles | {(1, 2): texture(split), 3: texture(np.where(step, F32(1.00002 - 0.0600009 / 6), device_depth))}
+    behind = tiles | {(1, 2): texture(split), 3: texture(np.where(step, get_device_depth(6), device_depth))}
     left = inside & (X < WIDTH // 4 - 1)
-    leaks = [run(mode, behind, **only)[left].max() for mode in (SKIP_SKY, SAME_SURFACE, GAME_ON)]
+    leaks = [run(mode, behind, **only)[left].max() for mode in (TRACED_PIXELS, GAME_ON, ALL_PIXELS)]
     check("no light from another depth, but for 0.1 % of it", max(leaks) < 1e-4, f"{max(leaks[:2]):.1e}, without them {leaks[2]:.1e}")
     # Normal maps
     turned = [turn(angle) for angle in np.linspace(-0.3, 0.3, 601)]
     for degrees in (2, 4, 8):
         steps = np.clip(np.round(noisy.normal(0, np.radians(degrees), (HEIGHT, WIDTH)) * 1000).astype(int) + 300, 0, 600)
         bumpy = flat | {(1, 4): texture(np.concatenate([F32(turned)[steps], np.zeros((HEIGHT, WIDTH, 2), F32)], -1)), (1, 5): texture(np.full((HEIGHT, WIDTH), F32(0.5)))}
-        kept = [run(mode, bumpy, **only)[inside, 0].std() for mode in (GAME_ON, SAME_SURFACE)]
-        print(f"     normals of {degrees} degrees: {kept[1] / kept[0]:.2f} of the noise without RTFilterSurface")
+        kept = [run(mode, bumpy, **only)[inside, 0].std() for mode in (ALL_PIXELS, GAME_ON)]
+        print(f"     normals of {degrees} degrees: {kept[1] / kept[0]:.2f} of the noise with All Pixels")
 
 
 def check_guides(shader, game):
@@ -519,9 +530,9 @@ def main():
         check_interfaces(ours, Shader(original))
         game = flatten(original, os.path.join(output, COMPOSITE))
         composite = flatten(os.path.join(output, "DeferredCompositeRT0"), os.path.join(output, "ours"))
-        development = flatten(os.path.join(output, "DeferredCompositeRT2"), os.path.join(output, "development"))  # The only build with the game's blur
+        development = flatten(os.path.join(output, "DeferredCompositeRT2"), os.path.join(output, "development"))  # The only build with all of RT Filter
         check_composite(composite, development, game)
-        check_filter(composite, game)
+        check_filter(composite, development, game)
         check_guides(ours["Guides"], game)
         check_transparents(ours["Opaque"], ours["Blur"])
         check_in_place(ours["Output"], ours["Sanitize"], ours["Outlines"], flatten(os.path.join(arguments.spirv, OUTLINES + ".cs.spv"), os.path.join(output, OUTLINES + ".spv")))

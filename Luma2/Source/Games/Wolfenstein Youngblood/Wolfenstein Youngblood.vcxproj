@@ -47,6 +47,7 @@
     <ClInclude Include="RayGuides.hpp" />
     <ClInclude Include="RayHitPatch.hpp" />
     <ClInclude Include="RayJitterPatch.hpp" />
+    <ClInclude Include="RayPatch.hpp" />
     <ClInclude Include="ResolutionScale.hpp" />
     <ClInclude Include="ScaledShaders.hpp" />
     <ClInclude Include="SceneShaders.hpp" />

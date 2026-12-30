@@ -244,10 +244,10 @@ Texture2D<float> OutlinesExposure : register(t1); // The game's, 2x2, all the sa
 
 // As the game adds them to the scene after its depth of field: the mask's copy of the scene has them too then
 [numthreads(8, 8, 1)] void outlines_cs(uint3 id : SV_DispatchThreadID) {
-   const float exposure = ManualExposure.x > 0.0 ? ManualExposure.y : OutlinesExposure.Load(int3(0, 0, 0));
    const float3 outlines = Outlines.SampleLevel(LinearSampler, (id.xy + 0.5) * ScenePixel.zw, 0.0);
    [branch] if (max3(outlines) > 0.0)
    {
+      const float exposure = ManualExposure.x > 0.0 ? ManualExposure.y : OutlinesExposure.Load(int3(0, 0, 0));
       SceneCopy[id.xy] = float4(SceneCopy[id.xy].rgb + outlines / exposure, 1.0);
    }
 }

@@ -8,6 +8,7 @@ the game's pixel shaders that Render Scale and Ray Reconstruction change, throug
 Reconstruction's shaders and the blur of the reflections. RayCheck.py, with --shaders: the rays' random numbers and the glass. Needs Visual Studio."""
 import argparse
 import concurrent.futures
+import functools
 import os
 import re
 import struct
@@ -37,6 +38,7 @@ def drop_known_fault(file):
 
 def check_rays(shaders, patched):
     """The ray tracing shaders decompiled before and after RayJitterPatch.hpp and RayHitPatch.hpp: what isn't as it should be"""
+    @functools.cache
     def decompile(file):
         tool = os.path.join(os.environ["VULKAN_SDK"], "Bin", "spirv-cross.exe")
         text = subprocess.run([tool, "-V", "--version", "460", "--no-es", file], capture_output=True, text=True, check=True).stdout
@@ -109,8 +111,13 @@ h._m20 += ((max((((n - (o * m.y)) + (p * m.z)) - (q * m.x)) * a, vec3(0.0)) * r)
         before, after = decompile(os.path.join(shaders, f"{name}.{stage}.spv")), decompile(os.path.join(patched, f"{name}.{kind}.spv"))
         return [line for line in before if line not in after], "\n".join(line for line in after if line not in before)
 
+    hit_shaders, ray_shaders = ("2FF1586E", "54D9F761", "5E2C1568", "6614C4E8", "73085A05", "7E0B569C", "86B9A3AF", "D7BA0AB7"), ("A36503BF", "AFCFDDD3")
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:  # All of them next to each other first
+        files = [os.path.join(shaders, f"{name}.{stage}.spv") for names, stage in ((hit_shaders, 5316), (ray_shaders, 5313)) for name in names]
+        files += [os.path.join(patched, f"{name}.{kind}.spv") for names, kinds in ((hit_shaders, (*hits, "release", "hits", "hits-reverse")), (ray_shaders, ("jitter", "offset", "rays", "reverse"))) for name in names for kind in kinds]
+        list(pool.map(decompile, files))
     wrong = []
-    for name in ("2FF1586E", "54D9F761", "5E2C1568", "6614C4E8", "73085A05", "7E0B569C", "86B9A3AF", "D7BA0AB7"):
+    for name in hit_shaders:
         parts = {}
         for kind, (game, ours) in hits.items():
             removed, added = compare(name, 5316, kind)
@@ -124,7 +131,7 @@ h._m20 += ((max((((n - (o * m.y)) + (p * m.z)) - (q * m.x)) * a, vec3(0.0)) * r)
         for kind, changes in (("release", ("view", "ambient")), ("hits", tuple(hits)), ("hits-reverse", tuple(hits))):
             if sorted(rename(line) for line in read_marks(compare(name, 5316, kind)[1])[0].splitlines()) != sorted(sum((parts[change] for change in changes), [])):
                 wrong.append(f"{name}.{kind}: more than its {len(changes)} changes")
-    for name in ("A36503BF", "AFCFDDD3"):
+    for name in ray_shaders:
         for kind in ("jitter", "offset", "rays", "reverse") + (("lobe", "all") if name == "A36503BF" else ()):  # The third and the fourth are both, in either order
             removed, added = compare(name, 5313, kind)
             title = f"{name}.{kind}"
@@ -187,15 +194,16 @@ if __name__ == "__main__":
             files = [os.path.join(patched, name) for name in os.listdir(patched)]
             for file in files:
                 drop_known_fault(file)
-            with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            with concurrent.futures.ThreadPoolExecutor(5) as pool:
+                traced = pool.submit(subprocess.run, [sys.executable, os.path.join(HERE, "RayCheck.py"), os.path.abspath(arguments.shaders), patched], capture_output=True, text=True)
                 results = list(pool.map(lambda file: subprocess.run([validator, "--target-env", "vulkan1.1", file], capture_output=True, text=True), files))
+                rays = check_rays(arguments.shaders, patched)
             broken = [f"{os.path.basename(file)}: {result.stderr.strip()[:200]}" for file, result in zip(files, results) if result.returncode]
             print(f"{'FAIL' if broken or not files else 'ok  '} the {len(files)} changed shaders are valid", *broken[:3], sep="\n     " if broken else "")
             total += bool(broken) or not files
-            rays = check_rays(arguments.shaders, patched)
             print(f"{'FAIL' if rays else 'ok  '} the rays: the game's own without a mark, else against the jitter of the frame's phase, from nearer to the surface, in a wider lobe, and what they hit in other light", *rays, sep="\n     " if rays else "")
             total += bool(rays)
-            traced = subprocess.run([sys.executable, os.path.join(HERE, "RayCheck.py"), os.path.abspath(arguments.shaders), patched], capture_output=True, text=True)
+            traced = traced.result()
             print(traced.stdout + traced.stderr, end="")
             total += traced.returncode
             guides = guides.result()
