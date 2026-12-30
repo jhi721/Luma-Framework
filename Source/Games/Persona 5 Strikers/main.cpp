@@ -108,7 +108,7 @@ namespace
    std::shared_mutex g_jitter_skipped_mutex;
    std::unordered_set<uint64_t> g_jitter_skipped_logged;
    bool g_smaa_predication = true;
-   int g_smaa_debug_view = 0; // 0 off, 1 edges, 2 predication
+   int g_smaa_debug_view = 0; // 0 off, 1 edges
    // Upscaling A/B: the post process at the output resolution (see "RedirectPostDraw"), else the previous way (see
    // "scene_post_writer_shader_hashes")
    bool g_post_output_resolution = true;
@@ -175,17 +175,15 @@ namespace
 struct Persona5StrikersGameDeviceData final : public GameDeviceData
 {
    // SMAA scratch, recreated on canvas resize: the canvas's gamma encode (SMAA's input, and RCAS's alone), a scratch only when needed
-   // (the canvas copy for the encode when the canvas has no shader resource view; SMAA's output for finalize with RCAS) and the
-   // predication edge-ness. Guarded (with Core's SMAA intermediates): the main menu records its two composites on two deferred contexts,
-   // one of them may release it idle while the other draws.
+   // (the canvas copy for the encode when the canvas has no shader resource view; SMAA's output for finalize with RCAS).
+   // Guarded (with Core's SMAA intermediates): the main menu records its two composites on two deferred contexts, one of them may release
+   // it idle while the other draws.
    std::shared_mutex smaa_mutex;
    com_ptr<ID3D11Texture2D> smaa_scratch_texture;
    com_ptr<ID3D11ShaderResourceView> smaa_scratch_srv;
    com_ptr<ID3D11RenderTargetView> smaa_scratch_rtv;
    com_ptr<ID3D11ShaderResourceView> smaa_gamma_srv;
    com_ptr<ID3D11UnorderedAccessView> smaa_gamma_uav;
-   com_ptr<ID3D11ShaderResourceView> smaa_predication_srv;
-   com_ptr<ID3D11UnorderedAccessView> smaa_predication_uav;
    // Composite only: the frame SMAA last ran, and SMAA or RCAS (both use the copies), for "smaa_idle_release_frames"
    uint32_t smaa_frame = 0;
    uint32_t smaa_copies_frame = 0;
@@ -208,12 +206,6 @@ struct Persona5StrikersGameDeviceData final : public GameDeviceData
       ReleaseSMAAScratch();
       smaa_gamma_srv.reset();
       smaa_gamma_uav.reset();
-   }
-
-   void ReleaseSMAAPredication()
-   {
-      smaa_predication_srv.reset();
-      smaa_predication_uav.reset();
    }
 
    void ReleaseT2xFrames()
@@ -1468,7 +1460,7 @@ public:
       Mcp::RegisterCounters({{"jitter.draws", &g_jitter_draws_last_frame}, {"jitter.skipped_no_vb", &g_jitter_skipped_no_vb_last_frame}, { "jitter.skipped_unpatched",
                                 &g_jitter_skipped_unpatched_last_frame }});
       Mcp::RegisterValues({{"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 200.f}});
-      Mcp::RegisterInts({{"render_scale", &g_render_scale, 5, 10}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"smaa_debug_view", &g_smaa_debug_view, 0, 2},
+      Mcp::RegisterInts({{"render_scale", &g_render_scale, 5, 10}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"smaa_debug_view", &g_smaa_debug_view, 0, 1},
          { "perf_test",
             &Perf::g_test,
             0,
@@ -1483,7 +1475,6 @@ public:
             } }});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.scratch", smaa_scratch_texture),
          MCP_GAME_TEXTURE("smaa.input", smaa_gamma_srv),
-         MCP_GAME_TEXTURE("smaa.pred_mask", smaa_predication_srv),
          MCP_GAME_TEXTURE("gtao.depth_mips", gtao_depth_mips_srv),
          MCP_GAME_TEXTURE("gtao.output", gtao_final_texture),
          MCP_GAME_TEXTURE("mv.velocity", mv_texture),
@@ -1520,7 +1511,6 @@ public:
 
       native_shaders_definitions.emplace(CompileTimeStringHash("P5S SMAA Encode CS"), ShaderDefinition{"Luma_P5S_SMAAEncode", reshade::api::pipeline_subobject_type::compute_shader});
       native_shaders_definitions.emplace(CompileTimeStringHash("P5S Motion Vector Fill CS"), ShaderDefinition{"Luma_P5S_MotionVectorFill", reshade::api::pipeline_subobject_type::compute_shader});
-      native_shaders_definitions.emplace(CompileTimeStringHash("P5S SMAA Predication CS"), ShaderDefinition{"Luma_P5S_SMAAPredication", reshade::api::pipeline_subobject_type::compute_shader});
       native_shaders_definitions.emplace(CompileTimeStringHash("P5S SMAA Finalize PS"), ShaderDefinition{"Luma_P5S_SMAAFinalize", reshade::api::pipeline_subobject_type::pixel_shader});
       native_shaders_definitions.emplace(CompileTimeStringHash("P5S SMAA T2x Blending Weight Calculation PS"),
          ShaderDefinition{"Luma_SMAA_impl", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "smaa_blending_weight_calculation_ps", {{"SMAA_T2X", "1"}}});
@@ -1557,7 +1547,7 @@ public:
    }
 
    // Draws the composite, then SMAA on its canvas (swapchain, upscaled canvas, or without the upscaler below render scale 1 its own target,
-   // which the game stretches onto the swapchain) before the UI: gamma encode of the canvas, predication, SMAA (blending the gamma copy
+   // which the game stretches onto the swapchain) before the UI: gamma encode of the canvas, SMAA (blending the gamma copy
    // in linear light) into the canvas; with RCAS, SMAA into the scratch and finalize (RCAS, decode, dither) into the canvas. SMAA T2x
    // instead draws SMAA into the jitter phase's linear frame, then resolves it with the previous phase's into the canvas (the scratch with
    // RCAS). With "smaa" false (the upscaler antialiased) only RCAS: gamma encode, finalize. If anything is missing (shaders compiling,
@@ -1618,7 +1608,6 @@ public:
       if (GetViewTextureSize(game_device_data.smaa_gamma_srv.get()) != uint2{canvas_desc.Width, canvas_desc.Height})
       {
          game_device_data.ReleaseSMAACopies();
-         game_device_data.ReleaseSMAAPredication();
          scratch_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
          com_ptr<ID3D11Texture2D> gamma_texture;
          if (FAILED(native_device->CreateTexture2D(&scratch_desc, nullptr, &gamma_texture)) || FAILED(native_device->CreateShaderResourceView(gamma_texture.get(), nullptr, &game_device_data.smaa_gamma_srv)) || FAILED(native_device->CreateUnorderedAccessView(gamma_texture.get(), nullptr, &game_device_data.smaa_gamma_uav)))
@@ -1642,22 +1631,10 @@ public:
             return DrawOrDispatchOverrideType::None;
          }
       }
-      // Created on SMAA's first use after a resize or an idle release; without it SMAA simply runs unpredicated.
-      if (smaa && g_smaa_predication && !game_device_data.smaa_predication_uav)
-      {
-         D3D11_TEXTURE2D_DESC desc = scratch_desc;
-         desc.Format = DXGI_FORMAT_R16_FLOAT;
-         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-         com_ptr<ID3D11Texture2D> predication_texture;
-         if (FAILED(native_device->CreateTexture2D(&desc, nullptr, &predication_texture)) || FAILED(native_device->CreateUnorderedAccessView(predication_texture.get(), nullptr, &game_device_data.smaa_predication_uav)) || FAILED(native_device->CreateShaderResourceView(predication_texture.get(), nullptr, &game_device_data.smaa_predication_srv)))
-         {
-            game_device_data.ReleaseSMAAPredication();
-         }
-      }
 
       // Predication depth, if captured and canvas sized; else plain ULTRA.
       com_ptr<ID3D11ShaderResourceView> depth_srv;
-      if (smaa && g_smaa_predication && game_device_data.smaa_predication_uav && HasShaders(device_data.native_compute_shaders, "P5S SMAA Predication CS"_h))
+      if (smaa && g_smaa_predication)
       {
          const std::lock_guard lock(game_device_data.smaa_depth_mutex);
          depth_srv = game_device_data.smaa_depth_srv;
@@ -1734,15 +1711,6 @@ public:
          native_device_context->CSSetShaderResources(0, 1, &linear_srv);
          native_device_context->CSSetShader(device_data.native_compute_shaders.at("P5S SMAA Encode CS"_h).get(), nullptr, 0);
          native_device_context->Dispatch((canvas_desc.Width + 7) / 8, (canvas_desc.Height + 7) / 8, 1);
-         if (depth_srv)
-         {
-            ID3D11UnorderedAccessView* const predication_uav = game_device_data.smaa_predication_uav.get();
-            ID3D11ShaderResourceView* const raw_depth_srv = depth_srv.get();
-            native_device_context->CSSetUnorderedAccessViews(0, 1, &predication_uav, nullptr);
-            native_device_context->CSSetShaderResources(0, 1, &raw_depth_srv);
-            native_device_context->CSSetShader(device_data.native_compute_shaders.at("P5S SMAA Predication CS"_h).get(), nullptr, 0);
-            native_device_context->Dispatch((canvas_desc.Width + 7) / 8, (canvas_desc.Height + 7) / 8, 1);
-         }
          compute_state.Restore(native_device_context);
       }
       if (canvas_srv)
@@ -1763,7 +1731,7 @@ public:
       {
          ID3D11RenderTargetView* const smaa_output_rtv = (sharpen ? game_device_data.smaa_scratch_rtv.get() : canvas_rtv.get());
          const SMAAT2xPasses t2x_passes = {.blending_weight_calculation_ps = t2x_weight_ps, .neighborhood_blending_ps = t2x_blend_ps, .velocity = mv_srv.get()};
-         DrawSMAA(native_device, native_device_context, device_data, (t2x ? game_device_data.t2x_frame_rtvs[t2x_current].get() : smaa_output_rtv), game_device_data.smaa_gamma_srv.get(), game_device_data.smaa_gamma_srv.get(), depth_srv ? game_device_data.smaa_predication_srv.get() : nullptr, nullptr, (t2x ? &t2x_passes : nullptr));
+         DrawSMAA(native_device, native_device_context, device_data, (t2x ? game_device_data.t2x_frame_rtvs[t2x_current].get() : smaa_output_rtv), game_device_data.smaa_gamma_srv.get(), game_device_data.smaa_gamma_srv.get(), depth_srv.get(), nullptr, (t2x ? &t2x_passes : nullptr));
          if (t2x)
          {
             // The resolve: t0 this frame, t1 the previous one or this one again without a history, t2 the motion vectors, s0 linear and
@@ -1792,9 +1760,8 @@ public:
             DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, device_data.native_vertex_shaders.at("Copy VS"_h).get(), device_data.native_pixel_shaders.at("P5S SMAA Finalize PS"_h).get(), (smaa ? game_device_data.smaa_scratch_srv.get() : game_device_data.smaa_gamma_srv.get()), canvas_rtv.get(), canvas_desc.Width, canvas_desc.Height, false);
          }
 #if DEVELOPMENT
-         // Calibration aid: SMAA's edges (red = horizontal, green = vertical) or the predication edge-ness (red) replace the frame
-         ID3D11ShaderResourceView* const edges_srv = device_data.managed_resources.shader_resource_views["smaa_edge_detection"_h].get();
-         ID3D11ShaderResourceView* const debug_srv = (g_smaa_debug_view == 1 && smaa ? edges_srv : (g_smaa_debug_view == 2 && depth_srv ? game_device_data.smaa_predication_srv.get() : nullptr));
+         // Calibration aid: SMAA's edges (red = horizontal, green = vertical) replace the frame
+         ID3D11ShaderResourceView* const debug_srv = (g_smaa_debug_view == 1 && smaa ? device_data.managed_resources.shader_resource_views["smaa_edge_detection"_h].get() : nullptr);
          if (debug_srv && HasShaders(device_data.native_pixel_shaders, "Copy PS"_h))
          {
             DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, device_data.native_vertex_shaders.at("Copy VS"_h).get(), device_data.native_pixel_shaders.at("Copy PS"_h).get(), debug_srv, canvas_rtv.get(), canvas_desc.Width, canvas_desc.Height, false);
@@ -2950,7 +2917,6 @@ public:
             const std::unique_lock lock_smaa(game_device_data.smaa_mutex);
             if (cb_luma_global_settings.FrameIndex - game_device_data.smaa_frame > smaa_idle_release_frames)
             {
-               game_device_data.ReleaseSMAAPredication();
                ReleaseSMAAIntermediates(device_data);
             }
             if (cb_luma_global_settings.FrameIndex - game_device_data.smaa_copies_frame > smaa_idle_release_frames)
@@ -3624,10 +3590,10 @@ public:
       {
          ImGui::SetTooltip("Finds edges by geometry (plane deviation of the scene depth) as well as by color, so texture detail stays sharp while silhouettes are antialiased. Not saved.");
       }
-      ImGui::Combo("SMAA Predication Debug View", &g_smaa_debug_view, "Off\0Edges\0Predication\0");
+      ImGui::Combo("SMAA Debug View", &g_smaa_debug_view, "Off\0Edges\0");
       if (ImGui::IsItemHovered())
       {
-         ImGui::SetTooltip("Replaces the frame with SMAA's edges (red = horizontal, green = vertical) or the predication edge-ness (red).\nToggle SMAA Predication to compare: texture detail should lose edges, silhouettes keep them.");
+         ImGui::SetTooltip("Replaces the frame with SMAA's edges (red = horizontal, green = vertical).\nToggle SMAA Predication to compare: texture detail should lose edges, silhouettes keep them.");
       }
 
       ImGui::SeparatorText("Upscaling");

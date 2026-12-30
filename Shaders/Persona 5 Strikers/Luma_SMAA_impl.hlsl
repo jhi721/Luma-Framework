@@ -5,7 +5,8 @@
 // The canvas is linear (1 = UI paper white, HDR above), so edge detection reads a gamma copy (Luma_P5S_SMAAEncode); neighborhood
 // blending filters that copy in linear light (no linear copy of the canvas) and re-encodes to gamma for Luma_P5S_SMAAFinalize (RCAS),
 // or writes the canvas.
-// Predication reads the depth edge-ness of Luma_P5S_SMAAPredication; without it main.cpp passes null and scale 1 (plain ULTRA).
+// Predication reads the game's full resolution D32 scene depth (the copy the SSAO downsample reads; reversed Z, sky = 0); without it
+// main.cpp passes null and scale 1 (plain ULTRA).
 // No SMAAGather: SMAA point-samples the center and its left and top neighbours.
 
 #include "Includes/Common.hlsl"
@@ -34,7 +35,7 @@
 #define SMAA_PREDICATION_THRESHOLD 0.5                  // Midpoint of the [0,1] edge-ness signal
 #define SMAA_PREDICATION_STRENGTH  0.5
 
-// Edge detection: tex0 = colorTexGamma (gamma copy of the canvas), tex1 = predication edge-ness (may be null)
+// Edge detection: tex0 = colorTexGamma (gamma copy of the canvas), tex1 = the scene depth (may be null)
 // Neighborhood blending: tex0 = colorTex (the same gamma copy, decoded per texel), tex1 = blendTex. With RCAS, gamma encoded for the
 // finalize pass; without, this writes the canvas, so it applies the finalize pass's dither. Under T2x the neighborhood blend writes the
 // jitter phase's linear frame and this hook runs at the resolve instead, with alpha 1 as the composite wrote it, never the velocity length.
@@ -48,4 +49,7 @@
 // adaptation (both in SMAA_Passes.hlsl / SMAA.hlsl). main.cpp also sets SMAA_SMOOTH_U_SHAPES 0.
 #define SMAA_PREDICATION_EDGENESS           1
 #define SMAA_MORPHOLOGICAL_EDGE_SUPPRESSION 1
+// The predication reads the scene depth itself: only pixels with a color difference ask for it
+#define SMAA_PREDICATION_EDGENESS_SAMPLE(tex, texcoord) DepthPredicationEdgenessGather(tex, PointSampler, texcoord, SMAA_RT_METRICS.xy, true)
+#include "../Includes/DepthEdges.hlsl"
 #include "../Includes/SMAA_Passes.hlsl"

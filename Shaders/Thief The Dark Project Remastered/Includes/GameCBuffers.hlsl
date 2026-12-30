@@ -31,14 +31,7 @@ struct LumaGameData
 struct SmaaMetrics
 {
    float4 rt_metrics;  // (1/W, 1/H, W, H) of the antialiased frame
-   float4 predication; // x = predication threshold scale (2 with predication, 1 without); y = SMAA T2x subsample indices (0 for 1x); zw unused
-};
-
-// The SMAA predication signal's constants ("Luma_ThiefRemastered_DepthEdges.hlsl", b0)
-struct DepthEdgesConstants
-{
-   float tolerance; // Plane deviation counted as a full edge, as a fraction of view depth
-   float3 padding;
+   float4 predication; // x = predication threshold scale (2 with predication, 1 without); y = SMAA T2x subsample indices (0 for 1x); z = plane deviation counted as a full depth edge, as a fraction of view depth; w unused
 };
 
 // The camera motion fill's constants ("Luma_ThiefRemastered_MotionVectorFill.hlsl", b0), written before the scene's first alpha blended motion
@@ -68,7 +61,6 @@ struct XeGTAOConstants
 
 #ifdef __cplusplus
 static_assert(sizeof(CB::SmaaMetrics) == 32);
-static_assert(sizeof(CB::DepthEdgesConstants) == 16);
 static_assert(sizeof(CB::MotionVectorFillConstants) == 96);
 static_assert(sizeof(CB::XeGTAOConstants) == 32);
 #endif

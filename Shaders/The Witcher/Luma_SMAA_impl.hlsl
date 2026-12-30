@@ -46,7 +46,7 @@ cbuffer SmaaMetricsCB : register(b1)
 #define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR 1
 // The output is encoded back to the canvas' gamma. With T2x that happens at the resolve, which main.cpp draws without writing
 // alpha, so the scene keeps its own.
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.rgb = linear_to_gamma(color.rgb, GCT_MIRROR);
+#define SMAA_NEIGHBORHOOD_ENCODE(rgb) linear_to_gamma(rgb, GCT_MIRROR)
 // The predication signal is a one-sided edge-ness, and morphological edge suppression replaces the local contrast adaptation
 // (see "SMAA.hlsl"). main.cpp also sets "SMAA_SMOOTH_U_SHAPES" 0.
 #define SMAA_PREDICATION_EDGENESS           1

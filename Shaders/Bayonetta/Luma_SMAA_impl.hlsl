@@ -51,7 +51,7 @@ cbuffer SmaaMetricsCB : register(b1)
 // SMAANeighborhoodBlending
 // tex0 = colorTex (the same snapshot, filtered in linear light), tex1 = blendTex. Re-encode to the canvas' gamma; the alpha is
 // not the canvas' (T2x's velocity length at the resolve): main.cpp writes RGB only.
-#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR         1
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.rgb = linear_to_gamma(color.rgb, GCT_MIRROR);
+#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR 1
+#define SMAA_NEIGHBORHOOD_ENCODE(rgb)     linear_to_gamma(rgb, GCT_MIRROR)
 
 #include "../Includes/SMAA_Passes.hlsl"

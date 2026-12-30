@@ -44,7 +44,7 @@ cbuffer SmaaMetricsCB : register(b1)
 // SMAAEdgeDetection: tex0 = the gamma snapshot, tex1 = the predication edge-ness in [0,1] (null: reads 0, scale 1)
 // SMAANeighborhoodBlending: tex0 = the same snapshot, filtered in linear light, tex1 = blendTex; re-encoded to the target's gamma
 // (with T2x the alpha is the velocity length at the resolve, which main.cpp doesn't write)
-#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR         1
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.rgb = linear_to_gamma(color.rgb, GCT_MIRROR);
+#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR 1
+#define SMAA_NEIGHBORHOOD_ENCODE(rgb)     linear_to_gamma(rgb, GCT_MIRROR)
 
 #include "../Includes/SMAA_Passes.hlsl"

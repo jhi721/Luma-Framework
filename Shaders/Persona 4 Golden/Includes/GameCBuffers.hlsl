@@ -35,14 +35,7 @@ struct LumaGameData
 struct SmaaMetrics
 {
    float4 rt_metrics;  // (1/W, 1/H, W, H) of the antialiased frame
-   float4 predication; // x = predication threshold scale (2 with predication, 1 without); y = SMAA T2x subsample indices (0 for 1x); zw unused
-};
-
-// The constants of the SMAA predication mask ("Luma_P4G_DepthEdges.hlsl", b0)
-struct DepthEdgesConstants
-{
-   float tolerance; // Plane deviation counted as a full edge, as a fraction of view depth
-   float3 padding;
+   float4 predication; // x = predication threshold scale (2 with predication, 1 without); y = SMAA T2x subsample indices (0 for 1x); z = plane deviation counted as a full depth edge, as a fraction of view depth; w unused
 };
 
 // The constants of the camera motion fill ("Luma_P4G_MotionVectorFill.hlsl", b0). It runs before the scene's first alpha blended motion
@@ -61,7 +54,6 @@ struct MotionVectorFillConstants
 
 #ifdef __cplusplus
 static_assert(sizeof(CB::SmaaMetrics) == 32);
-static_assert(sizeof(CB::DepthEdgesConstants) == 16);
 static_assert(sizeof(CB::MotionVectorFillConstants) == 96);
 #endif
 

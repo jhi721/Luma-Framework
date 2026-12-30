@@ -69,10 +69,8 @@ namespace
    bool g_hide_ui = false;               // Session-only, so a restart never comes back without a HUD
 #if DEVELOPMENT
    bool g_smaa_predication = true;
-   bool g_smaa_pred_debug = false;   // Show the predication mask (red) instead of the frame
-   bool g_smaa_pred_measure = false; // One-shot: read the mask back and log its distribution (UI button)
-   int g_gtao_debug_view = 0;        // 0=off 1=depth gradient 2=normals 3=AO x8 4=edges
-   bool g_gtao_skip_apply = false;   // Calibration: frame without any AO (native or XeGTAO)
+   int g_gtao_debug_view = 0;      // 0=off 1=depth gradient 2=normals 3=AO x8 4=edges
+   bool g_gtao_skip_apply = false; // Calibration: frame without any AO (native or XeGTAO)
 #endif
 
    // Intel ASSAO (stock): prepare, depth mips, generate (High / Medium), smart blur / wide, all skipped under XeGTAO; the
@@ -269,7 +267,6 @@ namespace
    {
       SMAARanUnpredicated,
       SMAARanPredicated,
-      SMAADepthRejected,
       NativeFXAARan,
       ASSAORanNatively,
       ASSAOReplaced,
@@ -293,18 +290,15 @@ namespace
 
 struct YakuzaRCDeviceData final : public GameDeviceData
 {
-   // SMAA inputs: a snapshot of the gamma canvas (the target may be the canvas itself, so SMAA cannot also sample it) and
-   // its linear-light decode. SMAA writes its output into the snapshot (only edge detection reads it, before that); RCAS
-   // then sharpens it into the linear texture, free by then. Recreated when the canvas size or format changes.
+   // SMAA's input, a snapshot of the gamma canvas (the target may be the canvas itself, so SMAA cannot also sample it), and
+   // its output. RCAS then sharpens the output into the snapshot, free by then. Recreated when the canvas size or format
+   // changes.
    com_ptr<ID3D11Texture2D> smaa_gamma_texture;
    com_ptr<ID3D11ShaderResourceView> smaa_gamma_srv;
    com_ptr<ID3D11RenderTargetView> smaa_gamma_rtv;
-   com_ptr<ID3D11Texture2D> smaa_linear_texture;
-   com_ptr<ID3D11UnorderedAccessView> smaa_linear_uav;
-   com_ptr<ID3D11ShaderResourceView> smaa_linear_srv;
-   com_ptr<ID3D11RenderTargetView> smaa_linear_rtv;
-   com_ptr<ID3D11UnorderedAccessView> smaa_predication_uav;
-   com_ptr<ID3D11ShaderResourceView> smaa_predication_srv;
+   com_ptr<ID3D11Texture2D> smaa_output_texture;
+   com_ptr<ID3D11ShaderResourceView> smaa_output_srv;
+   com_ptr<ID3D11RenderTargetView> smaa_output_rtv;
 
    // Per frame
    com_ptr<ID3D11ShaderResourceView> depth_srv; // Scene depth for predication, null if no reader ran
@@ -384,9 +378,6 @@ struct YakuzaRCDeviceData final : public GameDeviceData
    std::unordered_set<uint32_t> logged_watched_hashes;
    uint32_t logged_events = 0; // LoggedEvent bits
    std::unordered_set<uint32_t> checked_custom_size_hashes;
-   // Staging copy for the one-shot predication mask readback (see LogPredicationStats), allocated on first use.
-   com_ptr<ID3D11Texture2D> pred_measure_staging;
-   bool pred_measure_pending = false;
 
    // True the first time only.
    bool FirstLog(LoggedEvent event)
@@ -410,94 +401,8 @@ class GameYakuzaRC final : public Game
    // targets) keeps the game's own AA. The caller holds s_mutex_shader_objects.
    static bool CanRunSMAA(const DeviceData& device_data, const D3D11_TEXTURE2D_DESC& color_desc)
    {
-      return g_smaa_enable && color_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && color_desc.SampleDesc.Count == 1 && color_desc.ArraySize == 1 && IsSceneSized(device_data, color_desc.Width, color_desc.Height) && HasShaders(device_data.native_vertex_shaders, "SMAA Edge Detection VS"_h, "SMAA Blending Weight Calculation VS"_h, "SMAA Neighborhood Blending VS"_h, "Copy VS"_h) && HasShaders(device_data.native_pixel_shaders, "SMAA Edge Detection PS"_h, "SMAA Blending Weight Calculation PS"_h, "SMAA Neighborhood Blending PS"_h, "YRC Sharpen PS"_h) && HasShaders(device_data.native_compute_shaders, "YRC SMAA Linearize CS"_h);
+      return g_smaa_enable && color_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && color_desc.SampleDesc.Count == 1 && color_desc.ArraySize == 1 && IsSceneSized(device_data, color_desc.Width, color_desc.Height) && HasShaders(device_data.native_vertex_shaders, "SMAA Edge Detection VS"_h, "SMAA Blending Weight Calculation VS"_h, "SMAA Neighborhood Blending VS"_h, "Copy VS"_h) && HasShaders(device_data.native_pixel_shaders, "SMAA Edge Detection PS"_h, "SMAA Blending Weight Calculation PS"_h, "SMAA Neighborhood Blending PS"_h, "YRC Sharpen PS"_h);
    }
-
-#if DEVELOPMENT
-   // One-shot readback of the predication mask (port of the BL GOTY calibration aid), so the tolerance is calibrated from
-   // numbers rather than screenshots. On a well-tuned frame the mask is 0 nearly everywhere, so this reports COVERAGE at
-   // the level SMAA compares against (0.5) plus the shape either side of it, over every texel. Copies on the frame the
-   // button is pressed and maps on a later one (non-blocking). Immediate context only.
-   static void LogPredicationStats(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, YakuzaRCDeviceData* game_device_data, ID3D11Texture2D* mask)
-   {
-      if (!g_smaa_pred_measure && !game_device_data->pred_measure_pending)
-         return;
-
-      D3D11_TEXTURE2D_DESC mask_desc;
-      mask->GetDesc(&mask_desc);
-      D3D11_TEXTURE2D_DESC staging_desc = {};
-      if (game_device_data->pred_measure_staging)
-         game_device_data->pred_measure_staging->GetDesc(&staging_desc);
-      if (staging_desc.Width != mask_desc.Width || staging_desc.Height != mask_desc.Height)
-      {
-         staging_desc = mask_desc;
-         staging_desc.Usage = D3D11_USAGE_STAGING;
-         staging_desc.BindFlags = 0;
-         staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-         staging_desc.MiscFlags = 0;
-         game_device_data->pred_measure_staging.reset();
-         game_device_data->pred_measure_pending = false;
-         if (FAILED(native_device->CreateTexture2D(&staging_desc, nullptr, &game_device_data->pred_measure_staging)))
-            return;
-      }
-
-      if (!game_device_data->pred_measure_pending)
-      {
-         g_smaa_pred_measure = false;
-         native_device_context->CopyResource(game_device_data->pred_measure_staging.get(), mask);
-         game_device_data->pred_measure_pending = true;
-         return;
-      }
-
-      D3D11_MAPPED_SUBRESOURCE mapped = {};
-      if (FAILED(native_device_context->Map(game_device_data->pred_measure_staging.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped)) || mapped.pData == nullptr)
-         return; // Still in flight, retry next frame
-
-      constexpr uint32_t bins = 256;
-      uint64_t histogram[bins] = {};
-      uint64_t total = 0;
-      uint64_t non_finite = 0;
-      for (UINT y = 0; y < mask_desc.Height; y++)
-      {
-         const uint16_t* row = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch);
-         for (UINT x = 0; x < mask_desc.Width; x++)
-         {
-            const float v = DirectX::PackedVector::XMConvertHalfToFloat(row[x]);
-            total++;
-            // A range test, not a clamp: NaN fails both comparisons and would index outside the array once cast.
-            if (!(v >= 0.f && v <= 1.f))
-               non_finite++;
-            else
-               histogram[uint32_t(v * float(bins - 1))]++;
-         }
-      }
-      native_device_context->Unmap(game_device_data->pred_measure_staging.get(), 0);
-      game_device_data->pred_measure_pending = false;
-
-      const auto fraction_above = [&](float level)
-      {
-         uint64_t hits = 0;
-         for (uint32_t b = uint32_t(level * float(bins - 1)) + 1u; b < bins; b++)
-            hits += histogram[b];
-         return 100.0 * double(hits) / double(total);
-      };
-      const auto percentile = [&](double p)
-      {
-         const uint64_t target = uint64_t(p * double(total));
-         uint64_t running = 0;
-         for (uint32_t b = 0; b < bins; b++)
-         {
-            running += histogram[b];
-            if (running >= target)
-               return float(b) / float(bins - 1);
-         }
-         return 1.f;
-      };
-      LogFormatted(reshade::log::level::info, "[YRC-Pred] tol=%.4f | FIRES(>0.5)=%.3f%% | >0.1=%.3f%% >0.25=%.3f%% >0.75=%.3f%% >0.9=%.3f%% | flat(bin0)=%.2f%% | p50=%.3f p90=%.3f p99=%.3f p999=%.3f | nonfinite=%llu | %ux%u",
-         g_smaa_pred_tolerance, fraction_above(0.5f), fraction_above(0.1f), fraction_above(0.25f), fraction_above(0.75f), fraction_above(0.9f), 100.0 * double(histogram[0]) / double(total),
-         percentile(0.5), percentile(0.9), percentile(0.99), percentile(0.999), (unsigned long long)non_finite, mask_desc.Width, mask_desc.Height);
-   }
-#endif
 
    // SMAA from "color" into "target" (the same resource for CMAA2, separate for FXAA), then RCAS when sharpness > 0.
    // Returns false, leaving everything untouched, if SMAA can't run.
@@ -521,12 +426,9 @@ class GameYakuzaRC final : public Game
          game_device_data.smaa_gamma_texture.reset();
          game_device_data.smaa_gamma_srv.reset();
          game_device_data.smaa_gamma_rtv.reset();
-         game_device_data.smaa_linear_texture.reset();
-         game_device_data.smaa_linear_uav.reset();
-         game_device_data.smaa_linear_srv.reset();
-         game_device_data.smaa_linear_rtv.reset();
-         game_device_data.smaa_predication_uav.reset();
-         game_device_data.smaa_predication_srv.reset();
+         game_device_data.smaa_output_texture.reset();
+         game_device_data.smaa_output_srv.reset();
+         game_device_data.smaa_output_rtv.reset();
          D3D11_TEXTURE2D_DESC desc = color_desc;
          desc.MipLevels = 1;
          desc.Usage = D3D11_USAGE_DEFAULT;
@@ -538,116 +440,40 @@ class GameYakuzaRC final : public Game
             game_device_data.smaa_gamma_texture.reset();
             return false;
          }
-         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET;
-         if (FAILED(native_device->CreateTexture2D(&desc, nullptr, &game_device_data.smaa_linear_texture)) || FAILED(native_device->CreateUnorderedAccessView(game_device_data.smaa_linear_texture.get(), nullptr, &game_device_data.smaa_linear_uav)) || FAILED(native_device->CreateShaderResourceView(game_device_data.smaa_linear_texture.get(), nullptr, &game_device_data.smaa_linear_srv)) || FAILED(native_device->CreateRenderTargetView(game_device_data.smaa_linear_texture.get(), nullptr, &game_device_data.smaa_linear_rtv)))
+         if (FAILED(native_device->CreateTexture2D(&desc, nullptr, &game_device_data.smaa_output_texture)) || FAILED(native_device->CreateShaderResourceView(game_device_data.smaa_output_texture.get(), nullptr, &game_device_data.smaa_output_srv)) || FAILED(native_device->CreateRenderTargetView(game_device_data.smaa_output_texture.get(), nullptr, &game_device_data.smaa_output_rtv)))
          {
             game_device_data.smaa_gamma_texture.reset();
             return false;
          }
-         // Without it SMAA simply runs unpredicated.
-         desc.Format = DXGI_FORMAT_R16_FLOAT;
-         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-         com_ptr<ID3D11Texture2D> predication_texture;
-         if (FAILED(native_device->CreateTexture2D(&desc, nullptr, &predication_texture)) || FAILED(native_device->CreateUnorderedAccessView(predication_texture.get(), nullptr, &game_device_data.smaa_predication_uav)) || FAILED(native_device->CreateShaderResourceView(predication_texture.get(), nullptr, &game_device_data.smaa_predication_srv)))
-         {
-            game_device_data.smaa_predication_uav.reset();
-            game_device_data.smaa_predication_srv.reset();
-         }
       }
 
+      // Texels map 1:1, hence the size check. Without the depth SMAA simply runs unpredicated.
       uint4 depth_size;
       DXGI_FORMAT depth_format;
       GetResourceInfo(game_device_data.depth_srv.get(), depth_size, depth_format);
-      bool predicate = game_device_data.smaa_predication_uav && HasShaders(device_data.native_compute_shaders, "YRC SMAA Predication CS"_h) && depth_size.x == color_desc.Width && depth_size.y == color_desc.Height;
+      bool predicate = game_device_data.depth_srv && depth_size.x == color_desc.Width && depth_size.y == color_desc.Height;
 #if DEVELOPMENT
       predicate = predicate && g_smaa_predication;
 #endif
 
       native_device_context->CopyResource(game_device_data.smaa_gamma_texture.get(), color);
-      {
-         DrawStateStack<DrawStateStackType::Compute> compute_state;
-         compute_state.Cache(native_device_context, device_data.uav_max_count);
-         ID3D11UnorderedAccessView* const linear_uav = game_device_data.smaa_linear_uav.get();
-         ID3D11ShaderResourceView* const gamma_srv = game_device_data.smaa_gamma_srv.get();
-         native_device_context->CSSetUnorderedAccessViews(0, 1, &linear_uav, nullptr);
-         native_device_context->CSSetShaderResources(0, 1, &gamma_srv);
-         native_device_context->CSSetShader(device_data.native_compute_shaders.at("YRC SMAA Linearize CS"_h).get(), nullptr, 0);
-         native_device_context->Dispatch((color_desc.Width + 7) / 8, (color_desc.Height + 7) / 8, 1);
-         if (predicate)
-         {
-            // The game can still have the depth bound as a writable DSV here, and D3D11 then silently nulls the depth SRV
-            // (the mask came out all zero): unbind the output merger for the dispatch.
-            com_ptr<ID3D11RenderTargetView> om_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-            com_ptr<ID3D11DepthStencilView> om_dsv;
-            native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &om_rtvs[0], &om_dsv);
-            if (om_dsv)
-               native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
 
-            ID3D11UnorderedAccessView* const predication_uav = game_device_data.smaa_predication_uav.get();
-            ID3D11ShaderResourceView* const depth_srv = game_device_data.depth_srv.get();
-            native_device_context->CSSetUnorderedAccessViews(0, 1, &predication_uav, nullptr);
-            native_device_context->CSSetShaderResources(0, 1, &depth_srv);
-#if DEVELOPMENT
-            // The runtime can still reject the depth SRV (another conflicting binding).
-            com_ptr<ID3D11ShaderResourceView> bound_depth_srv;
-            native_device_context->CSGetShaderResources(0, 1, &bound_depth_srv);
-            if (!bound_depth_srv && game_device_data.FirstLog(SMAADepthRejected))
-               LogFormatted(reshade::log::level::warning, "[YRC] frame %u SMAA predication: depth SRV rejected by the runtime", cb_luma_global_settings.FrameIndex);
-#endif
-            SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::compute, LumaConstantBufferType::LumaData, g_game_profile.reversed_depth ? 1u : 0u, 0, g_smaa_pred_tolerance);
-            native_device_context->CSSetShader(device_data.native_compute_shaders.at("YRC SMAA Predication CS"_h).get(), nullptr, 0);
-            native_device_context->Dispatch((color_desc.Width + 7) / 8, (color_desc.Height + 7) / 8, 1);
-
-            if (om_dsv)
-            {
-               ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-               for (size_t i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
-                  rtvs[i] = om_rtvs[i].get();
-               native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, om_dsv.get());
-            }
-         }
-         compute_state.Restore(native_device_context);
-      }
-
-#if DEVELOPMENT
-      if (predicate)
-      {
-         com_ptr<ID3D11Resource> mask_resource;
-         game_device_data.smaa_predication_srv->GetResource(&mask_resource);
-         com_ptr<ID3D11Texture2D> mask;
-         if (SUCCEEDED(mask_resource->QueryInterface(&mask)))
-            LogPredicationStats(native_device, native_device_context, &game_device_data, mask.get());
-
-         // Calibration view: the single-channel mask lands in red, replacing the frame (black on flat surfaces, red across
-         // silhouettes; all red = tolerance too low, all black = too high).
-         if (g_smaa_pred_debug && HasShaders(device_data.native_pixel_shaders, "Copy PS"_h))
-         {
-            DrawStateStack<DrawStateStackType::FullGraphics> debug_state;
-            debug_state.Cache(native_device_context, device_data.uav_max_count);
-            DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, device_data.native_vertex_shaders.at("Copy VS"_h).get(), device_data.native_pixel_shaders.at("Copy PS"_h).get(), game_device_data.smaa_predication_srv.get(), game_device_data.smaa_gamma_rtv.get(), color_desc.Width, color_desc.Height, false);
-            debug_state.Restore(native_device_context);
-            native_device_context->CopyResource(target, game_device_data.smaa_gamma_texture.get());
-            game_device_data.smaa_ran = true;
-            return true;
-         }
-      }
-#endif
-
-      // The SMAA shaders read the canvas size from the Luma settings and the predication scale from the Luma data, in both stages.
+      // The SMAA shaders read the canvas size from the Luma settings and the predication's depth direction, scale and tolerance
+      // from the Luma data, in both stages.
       SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::vertex | reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaSettings);
-      SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::vertex | reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaData, 0, 0, predicate ? 2.f : 1.f);
+      SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::vertex | reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaData, g_game_profile.reversed_depth ? 1u : 0u, 0, predicate ? 2.f : 1.f, g_smaa_pred_tolerance);
       *updated_cbuffers = true;
-      DrawSMAA(native_device, native_device_context, device_data, game_device_data.smaa_gamma_rtv.get(), game_device_data.smaa_linear_srv.get(), game_device_data.smaa_gamma_srv.get(), predicate ? game_device_data.smaa_predication_srv.get() : nullptr);
+      DrawSMAA(native_device, native_device_context, device_data, game_device_data.smaa_output_rtv.get(), game_device_data.smaa_gamma_srv.get(), game_device_data.smaa_gamma_srv.get(), predicate ? game_device_data.depth_srv.get() : nullptr);
 
-      ID3D11Texture2D* result = game_device_data.smaa_gamma_texture.get();
+      ID3D11Texture2D* result = game_device_data.smaa_output_texture.get();
       if (g_rcas_sharpness > 0.f)
       {
          DrawStateStack<DrawStateStackType::FullGraphics> sharpen_state;
          sharpen_state.Cache(native_device_context, device_data.uav_max_count);
          SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaData, 0, 0, g_rcas_sharpness);
-         DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, device_data.native_vertex_shaders.at("Copy VS"_h).get(), device_data.native_pixel_shaders.at("YRC Sharpen PS"_h).get(), game_device_data.smaa_gamma_srv.get(), game_device_data.smaa_linear_rtv.get(), color_desc.Width, color_desc.Height, false);
+         DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, device_data.native_vertex_shaders.at("Copy VS"_h).get(), device_data.native_pixel_shaders.at("YRC Sharpen PS"_h).get(), game_device_data.smaa_output_srv.get(), game_device_data.smaa_gamma_rtv.get(), color_desc.Width, color_desc.Height, false);
          sharpen_state.Restore(native_device_context);
-         result = game_device_data.smaa_linear_texture.get();
+         result = game_device_data.smaa_gamma_texture.get();
       }
       native_device_context->CopyResource(target, result);
       game_device_data.smaa_ran = true;
@@ -933,15 +759,14 @@ public:
    {
 #if DEVELOPMENT
       // For the MCP "luma_dev_values" tool
-      Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_predication", &g_smaa_predication}, {"smaa_pred_debug", &g_smaa_pred_debug}, {"smaa_pred_measure", &g_smaa_pred_measure},
+      Mcp::RegisterToggles({{"smaa_enable", &g_smaa_enable}, {"smaa_predication", &g_smaa_predication},
          {"luma_bloom_enable", &g_luma_bloom_enable}, {"gtao_enable", &g_gtao_enable}, {"gtao_skip_apply", &g_gtao_skip_apply}, { "hide_ui",
             &g_hide_ui }});
       Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"smaa_pred_tolerance", &g_smaa_pred_tolerance, 0.002f, 0.2f}, {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f},
          {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f}});
       Mcp::RegisterInts({{"gtao_debug_view", &g_gtao_debug_view, 0, 4}});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.input", smaa_gamma_texture),
-         MCP_GAME_TEXTURE("smaa.input_linear", smaa_linear_texture),
-         MCP_GAME_TEXTURE("smaa.pred_mask", smaa_predication_srv),
+         MCP_GAME_TEXTURE("smaa.output", smaa_output_texture),
          MCP_GAME_TEXTURE("bloom", bloom_all_mips_srv),
          MCP_GAME_TEXTURE("gtao.depth_mips", gtao_depth_mips_srv),
          MCP_GAME_TEXTURE("gtao.output", gtao_final_srv)});
@@ -977,8 +802,6 @@ public:
       default_luma_global_game_settings.Saturation = cb_luma_global_settings.GameSettings.Saturation = 1.f;
       default_luma_global_game_settings.HighlightDechroma = cb_luma_global_settings.GameSettings.HighlightDechroma = 0.f;
 
-      native_shaders_definitions.emplace(CompileTimeStringHash("YRC SMAA Linearize CS"), ShaderDefinition{"Luma_YRC_SMAALinearize", reshade::api::pipeline_subobject_type::compute_shader});
-      native_shaders_definitions.emplace(CompileTimeStringHash("YRC SMAA Predication CS"), ShaderDefinition{"Luma_YRC_SMAAPredication", reshade::api::pipeline_subobject_type::compute_shader});
       native_shaders_definitions.emplace(CompileTimeStringHash("YRC Sharpen PS"), ShaderDefinition{"Luma_YRC_Sharpen", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "sharpen_ps"});
       // XeGTAO passes (Luma_YRC_XeGTAO.hlsl); the two denoisers differ only by XE_GTAO_FINAL_APPLY.
       native_shaders_definitions.emplace(CompileTimeStringHash("YRC XeGTAO Prefilter Depths CS"), ShaderDefinition{"Luma_YRC_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "prefilter_depths16x16_cs"});
@@ -1020,20 +843,13 @@ public:
       DrawSettingSlider("RCAS Sharpness", "RCASSharpness", &g_rcas_sharpness, 0.f, 0.f, 1.f, "Sharpening applied on top of SMAA (0 = off).");
 #if DEVELOPMENT
       // Predication only relaxes the edge threshold back to base ULTRA on geometry, never below, so off is strictly worse:
-      // a bisect switch and calibration tools for devs (session-only), shipped on at 0.02.
+      // a bisect switch and a calibration slider for devs (session-only), shipped on at 0.02.
       ImGui::Checkbox("SMAA Predication", &g_smaa_predication);
       if (ImGui::IsItemHovered())
          ImGui::SetTooltip("Finds edges by geometry (scene depth) instead of by brightness alone.\nKeeps textures sharp while still antialiasing real silhouettes.");
       ImGui::SliderFloat("SMAA Predication Tolerance", &g_smaa_pred_tolerance, 0.002f, 0.2f, "%.3f", ImGuiSliderFlags_Logarithmic);
       if (ImGui::IsItemHovered())
          ImGui::SetTooltip("How far a surface may deviate from its local plane before it counts as an edge,\nas a fraction of view depth. Lower = more edges. This is the calibration lever,\nnot the SMAA threshold. Logarithmic: the parameter is relative.");
-      ImGui::Checkbox("SMAA Predication Debug View", &g_smaa_pred_debug);
-      if (ImGui::IsItemHovered())
-         ImGui::SetTooltip("Show the predication mask (red) instead of the frame.\nWant: black on flat surfaces, red across silhouettes.\nAll red = tolerance too low (predication is doing nothing).\nAll black = too high (silhouettes never regain sensitivity).");
-      if (ImGui::Button("Measure Predication"))
-         g_smaa_pred_measure = true;
-      if (ImGui::IsItemHovered())
-         ImGui::SetTooltip("Read the mask back and log its distribution to ReShade.log.\nStand still, set a tolerance, press; repeat per value and compare the lines.\nFIRES(>0.5) is the share of the frame that regains base sensitivity.");
 #endif
       ImGui::EndDisabled();
 

@@ -146,17 +146,6 @@ struct MedalOfHonorAirborneGameDeviceData final : public GameDeviceData
    // SRV-readable snapshot of the canvas; the chain writes the canvas, so it must sample this copy instead.
    ComPtr<ID3D11Texture2D> tex_input;
    ComPtr<ID3D11ShaderResourceView> srv_input;
-   // Its linear-light decode, for the neighborhood blend.
-   ComPtr<ID3D11Texture2D> tex_input_linear;
-   ComPtr<ID3D11UnorderedAccessView> uav_input_linear;
-   ComPtr<ID3D11ShaderResourceView> srv_input_linear;
-
-   void ReleaseLinearInputScratch()
-   {
-      uav_input_linear.reset();
-      srv_input_linear.reset();
-      tex_input_linear.reset();
-   }
 
    // SMAA predication: srv_scene's alpha turned into an edge-ness mask by the depth-extract CS.
    com_ptr<ID3D11Buffer> cb_pred;
@@ -184,13 +173,12 @@ struct MedalOfHonorAirborneGameDeviceData final : public GameDeviceData
       tex_smaa_out.reset();
    }
 
-   // Turning the feature off must give the address space back: MOHA.exe is not large-address-aware (2 GB) and these
-   // two copies alone are ~132 MB at 4K, with Core's own SMAA intermediates on top.
+   // Turning the feature off must give the address space back: MOHA.exe is not large-address-aware (2 GB) and the
+   // canvas copy alone is ~66 MB at 4K, with Core's own SMAA intermediates on top.
    void ReleaseSMAAScratch()
    {
       srv_input.reset();
       tex_input.reset();
-      ReleaseLinearInputScratch();
       ReleasePredicationScratch();
       ReleaseSharpenScratch();
    }
@@ -1097,7 +1085,6 @@ public:
                                &g_smaa_pred_debug }});
       Mcp::RegisterValues({{"smaa_pred_tolerance", &g_smaa_pred_tolerance, 0.002f, 0.2f}, {"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}});
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.input", tex_input),
-         MCP_GAME_TEXTURE("smaa.input_linear", tex_input_linear),
          MCP_GAME_TEXTURE("smaa.pred_mask", tex_pred),
          MCP_GAME_TEXTURE("smaa.output", tex_smaa_out),
          MCP_GAME_TEXTURE("smaa.t2x_frame0", t2x_frames.textures[0]),
@@ -1112,10 +1099,8 @@ public:
       assert(shader_defines_data.size() < MAX_SHADER_DEFINES);
 
 #if ENABLE_SMAA
-      // The 6 SMAA passes are auto-registered by Core from "Luma_SMAA_impl". Ours: the linear decode its blend reads,
-      // and the predication CS that turns the scene buffer's alpha (linear depth) into R16F edge-ness in [0,1].
-      native_shaders_definitions.emplace(CompileTimeStringHash("MOHA SMAA Linearize CS"),
-         ShaderDefinition("Luma_MOHA_SMAALinearize", reshade::api::pipeline_subobject_type::compute_shader));
+      // The 6 SMAA passes are auto-registered by Core from "Luma_SMAA_impl". Ours: the predication CS that turns
+      // the scene buffer's alpha (linear depth) into R16F edge-ness in [0,1].
       native_shaders_definitions.emplace(CompileTimeStringHash("MOHA Depth Extract CS"),
          ShaderDefinition("Luma_MOHA_DepthExtract", reshade::api::pipeline_subobject_type::compute_shader));
       // SMAA T2x's own passes ("SMAA_T2X" in Luma_SMAA_impl.hlsl). The edge detection and the vertex shaders are 1x's.
@@ -1199,7 +1184,7 @@ public:
 
 #if ENABLE_SMAA
    // SMAA on the graded gamma canvas from the post-draw callback, so it lands after the grade and before the HUD. TW2/BL2 chain:
-   // snapshot -> linear decode -> DrawSMAA (-> T2x resolve) into the canvas RTV, or into the RCAS intermediate. No-op if incomplete.
+   // snapshot -> DrawSMAA (-> T2x resolve) into the canvas RTV, or into the RCAS intermediate. No-op if incomplete.
    // Without "smaa" (the upscaler antialiased the frame, ME1's shape) only RCAS runs: snapshot -> RCAS -> canvas.
    void RunPostFinalGradeSMAA(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, MedalOfHonorAirborneGameDeviceData& gd, ID3D11Resource* canvas_res, ID3D11RenderTargetView* canvas_rtv, bool smaa)
    {
@@ -1245,8 +1230,7 @@ public:
       gd.smaa_idle_frames = 0;
 
       // Shader-readiness gate (async loader / dev live-reload): skip SMAA this frame if anything is missing.
-      auto* linearize_cs = FindShader(device_data.native_compute_shaders, CompileTimeStringHash("MOHA SMAA Linearize CS"));
-      if (!linearize_cs || !HasSMAAShaders(device_data))
+      if (!HasSMAAShaders(device_data))
          return;
 
       // Edge-ness from the scene alpha (linear depth). Scale and mask fall back together: 2.0 with a null mask would
@@ -1291,50 +1275,33 @@ public:
          }
       }
 
-      if (!gd.srv_input || !gd.uav_input_linear || !gd.srv_input_linear)
+      if (!gd.srv_input)
       {
-         gd.srv_input.reset();
          gd.tex_input.reset();
-         gd.ReleaseLinearInputScratch();
-         if (CreateDefaultTex(native_device, w, h, D3D11_BIND_SHADER_RESOURCE, gd.tex_input, cfmt) &&
-             CreateDefaultTex(native_device, w, h, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, gd.tex_input_linear, DXGI_FORMAT_R16G16B16A16_FLOAT))
+         if (CreateDefaultTex(native_device, w, h, D3D11_BIND_SHADER_RESOURCE, gd.tex_input, cfmt))
          {
             native_device->CreateShaderResourceView(gd.tex_input.get(), nullptr, gd.srv_input.put());
-            native_device->CreateUnorderedAccessView(gd.tex_input_linear.get(), nullptr, gd.uav_input_linear.put());
-            native_device->CreateShaderResourceView(gd.tex_input_linear.get(), nullptr, gd.srv_input_linear.put());
          }
       }
-      if (!gd.srv_input || !gd.uav_input_linear || !gd.srv_input_linear)
+      if (!gd.srv_input)
          return;
 
       native_device_context->CopyResource(gd.tex_input.get(), canvas_res);
 
+      // Scene alpha (linear depth) -> plane-deviation edge-ness in R16F; see Luma_MOHA_DepthExtract.hlsl for why
+      // this is an edge test rather than a depth rescale.
+      if (pred_ok)
       {
          DrawStateStack<DrawStateStackType::Compute> compute_state;
          compute_state.Cache(native_device_context, device_data.uav_max_count);
-
-         // Linear-light decode of the snapshot for the neighborhood blend (Luma_MOHA_SMAALinearize.hlsl).
-         ID3D11ShaderResourceView* lin_srv = gd.srv_input.get();
-         ID3D11UnorderedAccessView* lin_uav = gd.uav_input_linear.get();
-         native_device_context->CSSetUnorderedAccessViews(0, 1, &lin_uav, nullptr);
-         native_device_context->CSSetShaderResources(0, 1, &lin_srv);
-         native_device_context->CSSetShader(linearize_cs, nullptr, 0);
+         ID3D11ShaderResourceView* pred_srv = gd.srv_scene.get();
+         ID3D11UnorderedAccessView* pred_uav = gd.uav_pred.get();
+         ID3D11Buffer* pred_cb = gd.cb_pred.get();
+         native_device_context->CSSetUnorderedAccessViews(0, 1, &pred_uav, nullptr);
+         native_device_context->CSSetShaderResources(0, 1, &pred_srv);
+         native_device_context->CSSetConstantBuffers(0, 1, &pred_cb);
+         native_device_context->CSSetShader(pred_cs, nullptr, 0);
          native_device_context->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
-
-         // Scene alpha (linear depth) -> plane-deviation edge-ness in R16F; see Luma_MOHA_DepthExtract.hlsl for why
-         // this is an edge test rather than a depth rescale.
-         if (pred_ok)
-         {
-            ID3D11ShaderResourceView* pred_srv = gd.srv_scene.get();
-            ID3D11UnorderedAccessView* pred_uav = gd.uav_pred.get();
-            ID3D11Buffer* pred_cb = gd.cb_pred.get();
-            native_device_context->CSSetUnorderedAccessViews(0, 1, &pred_uav, nullptr);
-            native_device_context->CSSetShaderResources(0, 1, &pred_srv);
-            native_device_context->CSSetConstantBuffers(0, 1, &pred_cb);
-            native_device_context->CSSetShader(pred_cs, nullptr, 0);
-            native_device_context->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
-         }
-
          compute_state.Restore(native_device_context);
       }
 
@@ -1386,7 +1353,7 @@ public:
       // Reading the canvas as the target is safe: the chain samples the snapshot, never the canvas itself.
       ID3D11RenderTargetView* const output_rtv = (do_sharpen ? gd.tex_smaa_out_rtv.get() : canvas_rtv);
       const SMAAT2xPasses t2x_passes = {.blending_weight_calculation_ps = t2x_weight_ps, .neighborhood_blending_ps = t2x_blend_ps, .velocity = gd.mv.srv.get()};
-      DrawSMAA(native_device, native_device_context, device_data, (t2x ? gd.t2x_frames.rtvs[frame_index & 1].get() : output_rtv), gd.srv_input_linear.get(), gd.srv_input.get(),
+      DrawSMAA(native_device, native_device_context, device_data, (t2x ? gd.t2x_frames.rtvs[frame_index & 1].get() : output_rtv), gd.srv_input.get(), gd.srv_input.get(),
          (pred_ok ? gd.srv_pred.get() : nullptr) /*predication signal*/, nullptr /*metrics, bound above*/, (t2x ? &t2x_passes : nullptr));
 
       if (t2x)
@@ -1725,7 +1692,6 @@ public:
          // Unconditional while idle, as the bloom's above
          if (IsSRActive(device_data) && g_rcas_sharpness > 0.f)
          {
-            gd.ReleaseLinearInputScratch();
             gd.ReleasePredicationScratch();
             gd.ReleaseSharpenScratch();
          }

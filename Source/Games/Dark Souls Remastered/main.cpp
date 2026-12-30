@@ -104,7 +104,7 @@ static bool g_hide_ui = false;
 #if DEVELOPMENT
 static bool g_unbiased_explicit_lod = true; // See "explicit_lod_sampler_slots"
 static bool g_smaa_predication = true;
-static int g_smaa_debug_view = 0; // 0 off, 1 edges, 2 predication
+static int g_smaa_debug_view = 0; // 0 off, 1 edges
 static int g_mv_source = 0;       // The fill's output: 0 full, 1 camera only, 2 object only, 3 zero
 static int g_mv_debug_view = MV_DEBUG_VIEW_OFF;
 // FSR's and Luma TAA's masks (see "particle_pixel_shaders"), not saved, like the siblings'
@@ -441,8 +441,6 @@ struct DarkSoulsRemasteredGameDeviceData final : public GameDeviceData
    com_ptr<ID3D11ShaderResourceView> smaa_input_srv;
    // SMAA output, only with RCAS (its input). Without RCAS SMAA renders into the tonemap's target directly
    TextureViews smaa_output;
-   // Predication: R16F edge-ness of the scene depth
-   TextureViews smaa_predication;
    // The frames the chain last ran, and last ran RCAS after SMAA (through "smaa_output"), for "IDLE_RELEASE_FRAMES"
    uint32_t smaa_frame = 0;
    uint32_t rcas_frame = 0;
@@ -670,7 +668,7 @@ static DarkSoulsRemasteredGameDeviceData& GetGameDeviceData(DeviceData& device_d
 class DarkSoulsRemastered final : public Game
 {
    // SMAA on the tonemap's output (gamma 2.2, before the UI, so the UI is never antialiased), with Mirror's Edge's chain: snapshot ->
-   // predication CS -> "DrawSMAA" -> optional RCAS, the last pass writing the tonemap's target. SMAA T2x instead draws SMAA into the
+   // "DrawSMAA" -> optional RCAS, the last pass writing the tonemap's target. SMAA T2x instead draws SMAA into the
    // linear frame of the frame index' parity, then resolves it with the previous one into that target, or into RCAS' input with RCAS.
    // Without "smaa", RCAS alone goes from a snapshot of "rtv" (the tonemap's target or FXAA's canvas) back into it (RCAS-4). "t2x_phase"
    // is T2x's phase of this frame's jitter, -1 for 1x. Returns true if SMAA ran. Nothing is drawn unless the target is a single texture
@@ -704,12 +702,11 @@ class DarkSoulsRemastered final : public Game
 
       // Predication from the R24 scene depth (jittered with T2x, like the color), which maps 1:1 only at the same size. Plain ULTRA
       // when any input is missing (never scale 2.0 with a null texture)
-      auto* const predication_cs = FindShader(device_data.native_compute_shaders, CompileTimeStringHash("DSR SMAA Predication CS"));
       com_ptr<ID3D11ShaderResourceView> depth_srv;
       com_ptr<ID3D11ShaderResourceView> motion_vectors_srv;
       {
          const std::shared_lock lock_scene(gd.scene_mutex);
-         if (smaa && g_smaa_predication && predication_cs)
+         if (smaa && g_smaa_predication)
          {
             depth_srv = gd.scene_depth_srv;
          }
@@ -720,10 +717,6 @@ class DarkSoulsRemastered final : public Game
          }
       }
       if (depth_srv && GetViewTextureSize(depth_srv.get()) != size)
-      {
-         depth_srv = nullptr;
-      }
-      if (depth_srv && !EnsureTextureViews(native_device, size, DXGI_FORMAT_R16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, &gd.smaa_predication))
       {
          depth_srv = nullptr;
       }
@@ -775,33 +768,17 @@ class DarkSoulsRemastered final : public Game
          t2x = gd.t2x_frames.Ensure(native_device, size, &t2x_history);
       }
 
-      if (depth_srv)
-      {
-         // Unbind the render targets: were the depth still bound as the DSV, D3D11 would silently null its SRV in the predication pass
-         native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
-         ID3D11UnorderedAccessView* const predication_uav = gd.smaa_predication.uav.get();
-         ID3D11ShaderResourceView* const raw_depth_srv = depth_srv.get();
-         native_device_context->CSSetUnorderedAccessViews(0, 1, &predication_uav, nullptr);
-         native_device_context->CSSetShaderResources(0, 1, &raw_depth_srv);
-         native_device_context->CSSetShader(predication_cs, nullptr, 0);
-         native_device_context->Dispatch((size.x + 7) / 8, (size.y + 7) / 8, 1);
-         // Unbinding the mask's UAV before DrawSMAA is what makes it readable: an SRV of a resource still bound as a UAV reads as null
-         ID3D11UnorderedAccessView* const null_uav = nullptr;
-         native_device_context->CSSetUnorderedAccessViews(0, 1, &null_uav, nullptr);
-      }
-
       // The SMAA shaders read the target size from the Luma settings and, from the Luma data, T2x's subsample indices (the phase's, 0
       // for 1x or an unjittered scene) and the predication scale, in both stages (the resolve too)
       const uint32_t subsample_indices = (t2x ? uint32_t(SMAAT2xFrames::SubsampleIndices(t2x_phase)) : 0);
       SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::vertex | reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaSettings);
       SetLumaConstantBuffers(native_device_context, cmd_list_data, device_data, reshade::api::shader_stage::vertex | reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaData, subsample_indices, 0, (depth_srv ? 2.f : 1.f));
       // Rendering into the tonemap's target is safe: SMAA and RCAS sample the snapshot, never the target itself
-      ID3D11ShaderResourceView* const predication_srv = (depth_srv ? gd.smaa_predication.srv.get() : nullptr);
       ID3D11RenderTargetView* const smaa_target = (sharpen ? gd.smaa_output.rtv.get() : rtv);
       if (t2x)
       {
          const SMAAT2xPasses t2x_passes = {.blending_weight_calculation_ps = t2x_weight_ps, .neighborhood_blending_ps = t2x_blend_ps, .velocity = motion_vectors_srv.get()};
-         DrawSMAA(native_device, native_device_context, device_data, gd.t2x_frames.rtvs[frame_index & 1].get(), gd.smaa_input_srv.get(), gd.smaa_input_srv.get(), predication_srv, nullptr, &t2x_passes);
+         DrawSMAA(native_device, native_device_context, device_data, gd.t2x_frames.rtvs[frame_index & 1].get(), gd.smaa_input_srv.get(), gd.smaa_input_srv.get(), depth_srv.get(), nullptr, &t2x_passes);
          gd.t2x_frames.Resolve(native_device_context, device_data, copy_vs, t2x_resolve_ps, motion_vectors_srv.get(), smaa_target, size, device_data.default_blend_state.get(), t2x_history, frame_index);
          gd.t2x_resolved_frame = frame_index;
 #if DEVELOPMENT
@@ -810,7 +787,7 @@ class DarkSoulsRemastered final : public Game
       }
       else
       {
-         DrawSMAA(native_device, native_device_context, device_data, smaa_target, gd.smaa_input_srv.get(), gd.smaa_input_srv.get(), predication_srv);
+         DrawSMAA(native_device, native_device_context, device_data, smaa_target, gd.smaa_input_srv.get(), gd.smaa_input_srv.get(), depth_srv.get());
       }
       if (sharpen)
       {
@@ -820,9 +797,9 @@ class DarkSoulsRemastered final : public Game
 #if DEVELOPMENT
       gd.smaa_runs++;
       gd.smaa_predicated_runs += (depth_srv ? 1 : 0);
-      // Calibration aid: SMAA's edges (red = horizontal, green = vertical) or the predication edge-ness (red) replace the frame
+      // Calibration aid: SMAA's edges (red = horizontal, green = vertical) replace the frame
       ID3D11ShaderResourceView* const edges_srv = device_data.managed_resources.shader_resource_views["smaa_edge_detection"_h].get();
-      ID3D11ShaderResourceView* const debug_srv = (g_smaa_debug_view == 1 ? edges_srv : (g_smaa_debug_view == 2 ? predication_srv : nullptr));
+      ID3D11ShaderResourceView* const debug_srv = (g_smaa_debug_view == 1 ? edges_srv : nullptr);
       if (auto* const copy_ps = FindShader(device_data.native_pixel_shaders, "Copy PS"_h); debug_srv && copy_vs && copy_ps)
       {
          DrawCustomPixelShader(native_device_context, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr, copy_vs, copy_ps, debug_srv, rtv, size.x, size.y, false);
@@ -2138,9 +2115,7 @@ public:
       shader_defines_data.append_range(game_shader_defines_data);
       assert(shader_defines_data.size() < MAX_SHADER_DEFINES);
 
-      // Core registers the 6 SMAA passes and RCAS (ENABLE_RCAS). SMAA predication: the R24 scene depth -> R16F plane-deviation edge-ness
-      native_shaders_definitions.emplace(CompileTimeStringHash("DSR SMAA Predication CS"),
-         ShaderDefinition{.file_name = "Luma_DSR_SMAAPredication", .type = reshade::api::pipeline_subobject_type::compute_shader});
+      // Core registers the 6 SMAA passes and RCAS (ENABLE_RCAS)
       // SMAA T2x's own passes ("SMAA_T2X" in Luma_SMAA_impl.hlsl; the edge detection and the vertex shaders are 1x's) and its motion
       // vectors
       native_shaders_definitions.emplace(CompileTimeStringHash("DSR SMAA T2x Blending Weight Calculation PS"),
@@ -2173,8 +2148,8 @@ public:
       Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"render_scale", &g_render_scale, MIN_RENDER_SCALE, 1.f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f},
          {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtvbao_final_value_power", &g_gtvbao_final_value_power, 0.3f, 4.5f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 5.f},
          {"dof_strength", &cb_luma_global_settings.GameSettings.DoFStrength, 0.f, 2.f}, {"film_grain_intensity", &cb_luma_global_settings.GameSettings.FilmGrainIntensity, 0.f, 1.f}});
-      Mcp::RegisterInts({{"smaa_debug_view", &g_smaa_debug_view, 0, 2}, {"mv_debug", &g_mv_source, 0, 3}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
-      Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.input", smaa_input_texture), MCP_GAME_TEXTURE("smaa.pred_mask", smaa_predication.texture), MCP_GAME_TEXTURE("smaa.output", smaa_output.texture),
+      Mcp::RegisterInts({{"smaa_debug_view", &g_smaa_debug_view, 0, 1}, {"mv_debug", &g_mv_source, 0, 3}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}, {"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
+      Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.input", smaa_input_texture), MCP_GAME_TEXTURE("smaa.output", smaa_output.texture),
          MCP_GAME_TEXTURE("mv.full", motion_vectors.texture), MCP_GAME_TEXTURE("scene.depth", scene_depth), MCP_GAME_TEXTURE("scene.color", scene_color), MCP_GAME_TEXTURE("mv.device_depth", device_depth.texture), MCP_GAME_TEXTURE("sr.exposure", sr_exposure.texture),
          MCP_GAME_TEXTURE("sr.reactive", reactive_mask.texture), MCP_GAME_TEXTURE("sr.transparency", transparency_mask.texture), MCP_GAME_TEXTURE("sr.draws_mask", draws_mask.texture),
          MCP_GAME_TEXTURE("mv.object", object_motion_vectors), MCP_GAME_TEXTURE("smaa.t2x_frame0", t2x_frames.textures[0]),
@@ -2554,7 +2529,6 @@ public:
             {
                gd.smaa_input_texture.reset();
                gd.smaa_input_srv.reset();
-               gd.smaa_predication = {};
                ReleaseSMAAIntermediates(device_data);
             }
             gd.t2x_frames.ReleaseIfIdle(frame_index, IDLE_RELEASE_FRAMES);
@@ -2597,13 +2571,10 @@ public:
          bool antialiased = false;
          if (rtv)
          {
-            // One state save and restore around the whole chain (its passes bind their own); the compute state for the predication
+            // One state save and restore around the whole chain (its passes bind their own)
             DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
-            DrawStateStack<DrawStateStackType::Compute> compute_state;
             graphics_state.Cache(native_device_context, device_data.uav_max_count);
-            compute_state.Cache(native_device_context, device_data.uav_max_count);
             antialiased = RunPostTonemapAA(native_device, native_device_context, cmd_list_data, device_data, rtv.get(), smaa, t2x_phase);
-            compute_state.Restore(native_device_context);
             graphics_state.Restore(native_device_context);
          }
          gd.scene_antialiased = antialiased;
@@ -2759,10 +2730,10 @@ public:
       DrawSettingSlider("RCAS Sharpness", "RCASSharpness", &g_rcas_sharpness, 0.f, 0.f, 1.f, "Sharpening applied on top of anti-aliasing (0 = off).");
 #if DEVELOPMENT
       DrawSettingCheckbox("SMAA Predication", "SMAAPredication", &g_smaa_predication, true, "Finds edges by geometry (plane deviation of the R24 scene depth) as well as by color.");
-      ImGui::Combo("SMAA Debug View", &g_smaa_debug_view, "Off\0Edges\0Predication\0");
+      ImGui::Combo("SMAA Debug View", &g_smaa_debug_view, "Off\0Edges\0");
       if (ImGui::IsItemHovered())
       {
-         ImGui::SetTooltip("Replaces the frame with SMAA's edges (red = horizontal, green = vertical) or the predication edge-ness (red). Not saved.");
+         ImGui::SetTooltip("Replaces the frame with SMAA's edges (red = horizontal, green = vertical). Not saved.");
       }
 #endif
 

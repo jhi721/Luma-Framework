@@ -45,7 +45,6 @@ constexpr uint32_t SSAO_APPLY_PS = 0x9D448C4F;
 // HUD_MODEL_PS instead
 constexpr uint32_t DARK_MODEL_PS = 0xEE699988;
 // Luma's shaders ("native_shaders_definitions")
-constexpr uint32_t DEPTH_EDGES_CS = CompileTimeStringHash("Thief Remastered Depth Edges CS");
 constexpr uint32_t MOTION_VECTOR_FILL_CS = CompileTimeStringHash("Thief Remastered Motion Vector Fill CS");
 constexpr uint32_t XEGTAO_PREFILTER_DEPTHS_CS = CompileTimeStringHash("Thief Remastered XeGTAO Prefilter Depths CS");
 constexpr uint32_t XEGTAO_MAIN_PASS_CS = CompileTimeStringHash("Thief Remastered XeGTAO Main Pass CS");
@@ -62,7 +61,7 @@ constexpr uint32_t SMAA_T2X_RESOLVE_PS = CompileTimeStringHash("Thief Remastered
 constexpr UINT GTAO_DEPTH_MIP_COUNT = 5;
 
 #if DEVELOPMENT
-// Predication from the scene depth, and its plane-deviation tolerance ("Luma_ThiefRemastered_DepthEdges.hlsl")
+// Predication from the scene depth, and its plane-deviation tolerance ("Luma_SMAA_impl.hlsl")
 static bool g_smaa_predication = true;
 static float g_smaa_pred_tolerance = 0.02f;
 #else
@@ -152,12 +151,8 @@ struct ThiefRemasteredGameDeviceData final : public GameDeviceData
    com_ptr<ID3D11Resource> scene_depth;
    com_ptr<ID3D11ShaderResourceView> scene_depth_srv;
    uint32_t scene_depth_frame = UINT32_MAX;
-   // SMAA metrics CB (b1), predication edge-ness and its CB
+   // SMAA metrics CB (b1)
    com_ptr<ID3D11Buffer> cb_smaa_metrics;
-   com_ptr<ID3D11Buffer> cb_pred;
-   com_ptr<ID3D11Texture2D> tex_pred;
-   com_ptr<ID3D11UnorderedAccessView> uav_pred;
-   com_ptr<ID3D11ShaderResourceView> srv_pred;
    // SMAA's output while RCAS sharpens it into the game's target
    com_ptr<ID3D11Texture2D> tex_rcas_in;
    com_ptr<ID3D11RenderTargetView> tex_rcas_in_rtv;
@@ -379,12 +374,6 @@ struct ThiefRemasteredGameDeviceData final : public GameDeviceData
       tex_smaa_out_rtv.reset();
       tex_smaa_out_srv.reset();
    }
-   void ReleasePredication()
-   {
-      tex_pred.reset();
-      uav_pred.reset();
-      srv_pred.reset();
-   }
    void ReleaseGTAOScratch()
    {
       gtao_depth_mips.reset();
@@ -528,7 +517,7 @@ namespace TextureReadback
 class ThiefTheDarkProjectRemastered final : public Game
 {
    // SMAA 1x ULTRA of "scene_srv" (the gamma encoded scene canvas) into "target_rtv" (the game's blend target, or DarkCC's input with the
-   // game's antialiasing off): the predication CS, "DrawSMAA", then RCAS, with the game's state restored. False if it didn't draw.
+   // game's antialiasing off): "DrawSMAA", then RCAS, with the game's state restored. False if it didn't draw.
    static bool RunSMAA(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, ID3D11ShaderResourceView* scene_srv, ID3D11RenderTargetView* target_rtv)
    {
       auto& gd = GetGameDeviceData(device_data);
@@ -552,29 +541,11 @@ class ThiefTheDarkProjectRemastered final : public Game
 
       // Predication from this frame's scene depth, which maps 1:1 only at the same size. Plain ULTRA when any input is missing (never
       // scale 2.0 with a null texture)
-      auto* const pred_cs = FindShader(device_data.native_compute_shaders, DEPTH_EDGES_CS);
       const bool depth_ready = gd.scene_depth_srv && gd.scene_depth_frame == cb_luma_global_settings.FrameIndex && GetViewTextureSize(gd.scene_depth_srv.get()) == size;
 #if DEVELOPMENT
       gd.aa_stats.smaa_depth_missing += g_smaa_predication && !depth_ready;
 #endif
-      bool predication_ready = g_smaa_predication && pred_cs && depth_ready;
-      if (predication_ready)
-      {
-         const CB::DepthEdgesConstants constants = {.tolerance = g_smaa_pred_tolerance};
-         predication_ready = PatchedDraws::WriteDynamicConstants(native_device, native_device_context, std::addressof(gd.cb_pred), &constants, sizeof(constants));
-         if (GetViewTextureSize(gd.srv_pred.get()) != size)
-         {
-            gd.ReleasePredication();
-            // Edge-ness in [0,1] (saturated), only tested against SMAA_PREDICATION_THRESHOLD 0.5: 8 bits keep that test
-            const CD3D11_TEXTURE2D_DESC desc(DXGI_FORMAT_R8_UNORM, size.x, size.y, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
-            if (SUCCEEDED(native_device->CreateTexture2D(&desc, nullptr, &gd.tex_pred)))
-            {
-               native_device->CreateUnorderedAccessView(gd.tex_pred.get(), nullptr, &gd.uav_pred);
-               native_device->CreateShaderResourceView(gd.tex_pred.get(), nullptr, &gd.srv_pred);
-            }
-         }
-         predication_ready = predication_ready && gd.uav_pred && gd.srv_pred;
-      }
+      const bool predication_ready = g_smaa_predication && depth_ready;
 
       // SMAA T2x: SMAA into this frame's linear target with the velocity, then the resolve with the previous frame into the target. It
       // needs this frame's whole motion vectors (the fill ran) at the same size, once per frame (a second SMAA in a frame stays 1x).
@@ -612,37 +583,19 @@ class ThiefTheDarkProjectRemastered final : public Game
       const CB::SmaaMetrics metrics = {
          .rt_metrics = {1.f / float(size.x), 1.f / float(size.y), float(size.x), float(size.y)},
          // y: T2x's subsample indices for this frame's jitter phase ("OpenScene"), 0 for 1x
-         .predication = {(predication_ready ? 2.f : 1.f), ((t2x && gd.t2x_phase >= 0) ? float(gd.t2x_phase + 1) : 0.f), 0.f, 0.f},
+         .predication = {(predication_ready ? 2.f : 1.f), ((t2x && gd.t2x_phase >= 0) ? float(gd.t2x_phase + 1) : 0.f), g_smaa_pred_tolerance, 0.f},
       };
       if (!PatchedDraws::WriteDynamicConstants(native_device, native_device_context, std::addressof(gd.cb_smaa_metrics), &metrics, sizeof(metrics)))
          return false;
 
       DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
-      DrawStateStack<DrawStateStackType::Compute> compute_state;
       graphics_state.Cache(native_device_context, device_data.uav_max_count);
-      compute_state.Cache(native_device_context, device_data.uav_max_count);
       // The depth may still be bound (an SRV of a bound target reads as null)
       native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
-      // Unbinding the mask's UAV before "DrawSMAA" is what makes it readable: an SRV of a resource still bound as a UAV reads as null
-      if (predication_ready)
-      {
-         ID3D11ShaderResourceView* const cs_srv = gd.scene_depth_srv.get();
-         ID3D11UnorderedAccessView* const cs_uav = gd.uav_pred.get();
-         ID3D11Buffer* const cs_cb = gd.cb_pred.get();
-         native_device_context->CSSetUnorderedAccessViews(0, 1, &cs_uav, nullptr);
-         native_device_context->CSSetShaderResources(0, 1, &cs_srv);
-         native_device_context->CSSetConstantBuffers(0, 1, &cs_cb);
-         native_device_context->CSSetShader(pred_cs, nullptr, 0);
-         native_device_context->Dispatch((size.x + 7) / 8, (size.y + 7) / 8, 1);
-         ID3D11UnorderedAccessView* const null_uav = nullptr;
-         ID3D11ShaderResourceView* const null_srv = nullptr;
-         native_device_context->CSSetUnorderedAccessViews(0, 1, &null_uav, nullptr);
-         native_device_context->CSSetShaderResources(0, 1, &null_srv);
-      }
 
       ID3D11RenderTargetView* const smaa_rtv = (sharpen ? gd.tex_rcas_in_rtv.get() : target_rtv);
       DrawSMAA(native_device, native_device_context, device_data, (t2x ? gd.t2x_frames[t2x_current].rtv.get() : smaa_rtv), scene_srv /* neighborhood blend (decodes it) */,
-         scene_srv /* edge detection (encoded) */, (predication_ready ? gd.srv_pred.get() : nullptr), gd.cb_smaa_metrics.get(), (t2x ? &t2x_passes : nullptr));
+         scene_srv /* edge detection (encoded) */, (predication_ready ? gd.scene_depth_srv.get() : nullptr), gd.cb_smaa_metrics.get(), (t2x ? &t2x_passes : nullptr));
       if (t2x)
       {
          // The resolve: t0 this frame, t1 the previous one or this one again without a history, t2 the motion vectors, t3 the scene (its
@@ -664,7 +617,6 @@ class ThiefTheDarkProjectRemastered final : public Game
       {
          DrawRCAS(native_device_context, device_data, gd.tex_rcas_in_srv.get(), target_rtv, g_rcas_sharpness);
       }
-      compute_state.Restore(native_device_context);
       graphics_state.Restore(native_device_context);
       gd.smaa_frame = cb_luma_global_settings.FrameIndex;
       return true;
@@ -1868,9 +1820,7 @@ public:
       luma_data_cbuffer_index = 12;
       luma_ui_cbuffer_index = -1;
 
-      // Core registers the 6 SMAA passes and RCAS. SMAA predication: the scene depth -> R8 plane-deviation edge-ness
-      native_shaders_definitions.emplace(DEPTH_EDGES_CS,
-         ShaderDefinition{.file_name = "Luma_ThiefRemastered_DepthEdges", .type = reshade::api::pipeline_subobject_type::compute_shader});
+      // Core registers the 6 SMAA passes and RCAS
       // The camera motion of the motion vector pixels no patched draw wrote, and the reactive masks
       native_shaders_definitions.emplace(MOTION_VECTOR_FILL_CS,
          ShaderDefinition{.file_name = "Luma_ThiefRemastered_MotionVectorFill", .type = reshade::api::pipeline_subobject_type::compute_shader});
@@ -1914,7 +1864,7 @@ public:
          {"gtao_final_value_power", &g_gtao_final_value_power, 0.3f, 4.5f}, {"gtvbao_final_value_power", &g_gtvbao_final_value_power, 0.3f, 4.5f}, {"gtao_radius_override", &g_gtao_radius_override, 0.f, 10.f},
          {"gtao_thin_occluder_override", &g_gtao_thin_occluder_override, 0.f, 1.f}});
       Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}, {"gtao_debug_view", &g_gtao_debug_view, 0, 4}});
-      Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.pred_mask", tex_pred), MCP_GAME_TEXTURE("smaa.rcas_input", tex_rcas_in), MCP_GAME_TEXTURE("smaa.output", tex_smaa_out), MCP_GAME_TEXTURE("smaa.t2x_frame0", t2x_frames[0].texture), MCP_GAME_TEXTURE("smaa.t2x_frame1", t2x_frames[1].texture), MCP_GAME_TEXTURE("scene.depth", scene_depth),
+      Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.rcas_input", tex_rcas_in), MCP_GAME_TEXTURE("smaa.output", tex_smaa_out), MCP_GAME_TEXTURE("smaa.t2x_frame0", t2x_frames[0].texture), MCP_GAME_TEXTURE("smaa.t2x_frame1", t2x_frames[1].texture), MCP_GAME_TEXTURE("scene.depth", scene_depth),
          MCP_GAME_TEXTURE("mv.velocity", mv_texture), MCP_GAME_TEXTURE("mv.reactive_target", mask_target), MCP_GAME_TEXTURE("mv.reactive", reactive_mask), MCP_GAME_TEXTURE("mv.transparency", transparency_mask),
          MCP_GAME_TEXTURE("sr.output", sr_output_srv), MCP_GAME_TEXTURE("gtao.depth_mips", gtao_depth_mips), MCP_GAME_TEXTURE("gtao.output", gtao_output), MCP_GAME_TEXTURE("gtao.normals", scene_normals)});
 #endif
@@ -2380,8 +2330,6 @@ public:
       if (gd.cb_smaa_metrics && smaa_idle)
       {
          gd.cb_smaa_metrics.reset();
-         gd.cb_pred.reset();
-         gd.ReleasePredication();
          gd.t2x_frames = {};
          ReleaseSMAAIntermediates(device_data);
       }
