@@ -273,6 +273,15 @@ struct FullscreenTarget
    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 };
 
+// The depth a pass is tested against, with what is left of it written. A managed texture made in, and staying in, DEPTH_WRITE.
+struct DepthTarget
+{
+   uint64_t entry = 0;
+   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+   bool write = false;
+   D3D12_COMPARISON_FUNC compare = D3D12_COMPARISON_FUNC_ALWAYS;
+};
+
 // A pass drawing over Luma's managed render targets with the game's extended root signature and bindings, from a draw event
 // after the game bound its pipeline. The list's recorded state is restored after it.
 struct FullscreenPass
@@ -280,6 +289,8 @@ struct FullscreenPass
    FullscreenShaders shaders; // Unnamed: the pixel shader's name in trace
    FullscreenTarget target;
    FullscreenTarget second_target; // Optional
+   DepthTarget depth; // Optional
+   bool clear = false; // First: the targets to zero, a depth that is written to 1
    Math::uint2 viewport_size;
    // Draws nothing unless both shaders are of this generation (Resources::Database::GetGeneration), for temporal history
    std::optional<uint64_t> expected_generation;

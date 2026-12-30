@@ -14,9 +14,10 @@ namespace Effects {
 namespace SMAA {
 namespace D3D11 {
 namespace {
-struct Samplers
+struct States
 {
    Microsoft::WRL::ComPtr<ID3D11SamplerState> linear, point;
+   Microsoft::WRL::ComPtr<ID3D11DepthStencilState> write_mask, test_mask;
 };
 
 // Which of the two T2x targets this frame writes, flipped by every resolve
@@ -25,10 +26,10 @@ struct T2xState
    uint32_t current = 0;
 };
 
-Samplers* GetSamplers(ID3D11Device* device)
+States* GetStates(ID3D11Device* device)
 {
-   return Hooks::Lifetime::GetOrCreateState<Samplers>(device, [&]() -> Samplers* {
-      auto result = std::make_unique<Samplers>();
+   return Hooks::Lifetime::GetOrCreateState<States>(device, [&]() -> States* {
+      auto result = std::make_unique<States>();
       D3D11_SAMPLER_DESC desc = {};
       desc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
       desc.AddressU = desc.AddressV = desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -38,6 +39,13 @@ Samplers* GetSamplers(ID3D11Device* device)
          return nullptr;
       desc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
       if (FAILED(device->CreateSamplerState(&desc, &result->point)))
+         return nullptr;
+      D3D11_DEPTH_STENCIL_DESC depth = {.DepthEnable = TRUE, .DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL, .DepthFunc = D3D11_COMPARISON_ALWAYS};
+      if (FAILED(device->CreateDepthStencilState(&depth, &result->write_mask)))
+         return nullptr;
+      depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+      depth.DepthFunc = D3D11_COMPARISON_EQUAL;
+      if (FAILED(device->CreateDepthStencilState(&depth, &result->test_mask)))
          return nullptr;
       return result.release();
    });
@@ -61,7 +69,7 @@ bool Matches(ID3D11ShaderResourceView* view, ID3D11Resource* target, const D3D11
 
 void ReleaseDeviceObjects(ID3D11Device* device)
 {
-   Hooks::Lifetime::RemoveState<Samplers>(device);
+   Hooks::Lifetime::RemoveState<States>(device);
    Hooks::Lifetime::RemoveState<T2xState>(device);
 }
 
@@ -107,10 +115,12 @@ bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11
    constexpr UINT FLAGS = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
    const auto edges = DB::GetTexture(device.Get(), "smaa_edges"_h, size.Width, size.Height, DXGI_FORMAT_R8G8_UNORM, FLAGS);
    const auto weights = DB::GetTexture(device.Get(), "smaa_weights"_h, size.Width, size.Height, DXGI_FORMAT_R8G8B8A8_UNORM, FLAGS);
-   if (!area || !search || !edges || !weights)
+   // The pixels with an edge, at the passes' depth of zero
+   const auto mask = DB::GetTexture(device.Get(), "smaa_mask"_h, size.Width, size.Height, DXGI_FORMAT_D16_UNORM, D3D11_BIND_DEPTH_STENCIL);
+   if (!area || !search || !edges || !weights || !mask || !mask->dsv)
       return false;
-   const Samplers* samplers = GetSamplers(device.Get());
-   if (!samplers)
+   const States* states = GetStates(device.Get());
+   if (!states)
       return false;
 
    Luma::Draw::D3D11::StateStack stack{.mask = Luma::Draw::FULL_GRAPHICS};
@@ -127,12 +137,12 @@ bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11
    context->DSSetShader(nullptr, nullptr, 0);
    context->GSSetShader(nullptr, nullptr, 0);
    context->OMSetBlendState(nullptr, nullptr, UINT_MAX);
-   context->OMSetDepthStencilState(nullptr, 0);
-   ID3D11SamplerState* states[] = {samplers->linear.Get(), samplers->point.Get()};
-   context->PSSetSamplers(0, 2, states);
+   ID3D11SamplerState* const samplers[] = {states->linear.Get(), states->point.Get()};
+   context->PSSetSamplers(0, 2, samplers);
    const auto parameters = Parameters(size.Width, size.Height, options, predication != nullptr);
-   const auto pass = [&](size_t i, ID3D11RenderTargetView* rtv, ID3D11ShaderResourceView* first, ID3D11ShaderResourceView* second, ID3D11ShaderResourceView* third = nullptr) {
-      context->OMSetRenderTargets(1, &rtv, nullptr);
+   const auto pass = [&](size_t i, ID3D11RenderTargetView* rtv, ID3D11ShaderResourceView* first, ID3D11ShaderResourceView* second, ID3D11ShaderResourceView* third = nullptr, ID3D11DepthStencilState* mask_state = nullptr) {
+      context->OMSetRenderTargets(1, &rtv, mask_state ? mask->dsv.Get() : nullptr);
+      context->OMSetDepthStencilState(mask_state, 0);
       ID3D11ShaderResourceView* inputs[] = {first, second, third};
       context->PSSetShaderResources(0, 3, inputs);
       context->VSSetShader(static_cast<ID3D11VertexShader*>(shaders[i]->object.Get()), nullptr, 0);
@@ -145,8 +155,12 @@ bool Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11
       context->Draw(4, 0);
       Trace::Capture::RecordLumaPass(context, DB::GetName(hashes[i + 1]), hashes[i + 1]);
    };
-   pass(0, edges->rtv.Get(), edge_source ? edge_source : source, predication);
-   pass(2, weights->rtv.Get(), edges->srv.Get(), area->srv.Get(), search->srv.Get());
+   constexpr float NO_EDGES[4] = {};
+   context->ClearRenderTargetView(edges->rtv.Get(), NO_EDGES);
+   context->ClearRenderTargetView(weights->rtv.Get(), NO_EDGES);
+   context->ClearDepthStencilView(mask->dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+   pass(0, edges->rtv.Get(), edge_source ? edge_source : source, predication, nullptr, states->write_mask.Get());
+   pass(2, weights->rtv.Get(), edges->srv.Get(), area->srv.Get(), search->srv.Get(), states->test_mask.Get());
    pass(4, target, source, weights->srv.Get(), temporal.velocity);
    Luma::Draw::D3D11::Restore(context, stack);
    return true;
@@ -172,9 +186,9 @@ bool DrawT2x(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3
    context->GetDevice(&device);
    namespace DB = Resources::Database;
    Hooks::Scope::Guard scope;
-   const Samplers* samplers = GetSamplers(device.Get());
+   const States* states = GetStates(device.Get());
    T2xState* state = Hooks::Lifetime::GetOrCreateState<T2xState>(device.Get(), [] { return new T2xState(); });
-   if (!samplers || !state || !DB::HasShader(device.Get(), "SMAA_T2x_Resolve_PS"_h))
+   if (!states || !state || !DB::HasShader(device.Get(), "SMAA_T2x_Resolve_PS"_h))
       return false;
    constexpr uint64_t HISTORY[] = {"smaa_t2x_a"_h, "smaa_t2x_b"_h};
    constexpr UINT FLAGS = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -190,12 +204,12 @@ bool DrawT2x(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3
    const bool valid = inputs.history_valid && !previous->created && !current->created;
    ID3D11ShaderResourceView* const resources[] = {valid ? previous->srv.Get() : current->srv.Get(), inputs.velocity};
    context->PSSetShaderResources(1, 2, resources);
-   context->PSSetSamplers(1, 1, samplers->point.GetAddressOf());
+   context->PSSetSamplers(1, 1, states->point.GetAddressOf());
    const bool drawn = Luma::Draw::D3D11::DrawFullscreen(context, {
                                                                     .shaders = {.name = "SMAA T2x Resolve", .vertex_shader = "Copy_VS"_h, .pixel_shader = "SMAA_T2x_Resolve_PS"_h, .custom = Parameters(size.Width, size.Height, options, false)},
                                                                     .source = current->srv.Get(),
                                                                     .target = target,
-                                                                    .sampler = samplers->linear.Get(),
+                                                                    .sampler = states->linear.Get(),
                                                                  });
    Luma::Draw::D3D11::Restore(context, stack);
    if (drawn)

@@ -5,8 +5,9 @@
 #define SMAA_RT_METRICS float4(rcp(SMAA_SIZE), SMAA_SIZE)
 #define SMAA_PRESET_ULTRA
 #define SMAA_FULLSCREEN_STRIP 1
-// No stencil or clear required when the edge pass overwrites the whole target.
-#define SMAA_WRITE_EMPTY_EDGES 1
+// The edge pass discards the pixels without an edge, which leaves the cleared edges and depth there: the weights pass is depth tested
+// against it and only runs on the edges.
+#define SMAA_WRITE_EMPTY_EDGES 0
 #define SMAA_PREDICATION 1
 #define SMAA_PREDICATION_SCALE LumaData.CustomData3
 #define SMAA_PREDICATION_STRENGTH (LumaData.CustomData3 == 1.0 ? 0.0 : 0.5)
