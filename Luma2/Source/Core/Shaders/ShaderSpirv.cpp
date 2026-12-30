@@ -555,17 +555,33 @@ void AddVariable(const Parsed& parsed, const Variable& variable, Module& module)
 }
 
 // What a write to an image of one of the types `images`, once R11F_G11F_B10F, lost with the format: no negative values, and an alpha of 1. NaN gives
-// 0 and infinity the largest value, which the format itself would keep.
-std::vector<uint32_t> ClampUnsignedWrites(std::span<const uint32_t> words, const std::unordered_set<uint32_t>& images)
+// 0 and infinity the largest value, which the format itself would keep. Without `keeps_range`, only the alpha of what has none: a write needs as many
+// components as the view's format has, and that format's 3 are too few for the new one's. Vulkan allows no write of fewer.
+std::vector<uint32_t> PatchUnsignedWrites(std::span<const uint32_t> words, const std::unordered_set<uint32_t>& images, bool keeps_range)
 {
    constexpr uint32_t N_CLAMP = 81; // Of GLSL.std.450
    constexpr std::string_view LIBRARY = "GLSL.std.450";
    constexpr float LARGEST = 65024.f; // Of 11 bits
+
+   struct Vector
+   {
+      uint32_t component = 0; // Its type
+      uint32_t count = 0;
+   };
+
+   struct Constants
+   {
+      uint32_t one = 0;
+      std::array<uint32_t, 2> limits = {}; // The lowest and the largest color
+   };
+
    std::unordered_set<uint32_t> floats;
-   std::unordered_map<uint32_t, uint32_t> colors; // Types of 4 floats, to the float's
-   std::unordered_set<uint32_t> loaded; // Images
-   std::unordered_map<uint32_t, uint32_t> texels; // To their types, of `colors`
-   std::unordered_map<uint32_t, std::array<uint32_t, 2>> limits; // Of a type of `colors`, the lowest and the largest
+   std::unordered_map<uint32_t, Vector> vectors; // Types of 3 and 4 floats
+   std::unordered_map<uint32_t, uint32_t> colors; // Of a float's type, that of 4
+   std::unordered_set<uint32_t> values; // Images, however a function got them
+   std::unordered_map<uint32_t, uint32_t> texels; // To their types, of `vectors`
+   std::unordered_map<uint32_t, Constants> constants; // Of a float's type
+   bool in_functions = false;
    uint32_t library = 0;
    uint32_t bound = words[BOUND_WORD];
    for (size_t at = HEADER_WORDS; at < words.size();)
@@ -574,25 +590,31 @@ std::vector<uint32_t> ClampUnsignedWrites(std::span<const uint32_t> words, const
       if (!instruction)
          break;
       const std::span<const uint32_t> operands = instruction->operands;
+      in_functions |= instruction->op == OP_FUNCTION;
       if (instruction->op == OP_EXT_INST_IMPORT && operands.size() > 1 && GetString(operands.subspan(1)) == LIBRARY)
          library = operands[0];
       else if (instruction->op == OP_TYPE_FLOAT && operands.size() >= 2 && operands[1] == 32)
          floats.insert(operands[0]);
-      else if (instruction->op == OP_TYPE_VECTOR && operands.size() == 3 && operands[2] == 4 && floats.contains(operands[1]))
-         colors.emplace(operands[0], operands[1]);
-      else if (instruction->op == OP_LOAD && operands.size() >= 2 && images.contains(operands[0]))
-         loaded.insert(operands[1]);
-      // Only an instruction with a result starts with a type, but for the types' own, which come with a new id first
-      else if (operands.size() >= 2 && colors.contains(operands[0]))
+      else if (instruction->op == OP_TYPE_VECTOR && operands.size() == 3 && (operands[2] == 3 || operands[2] == 4) && floats.contains(operands[1]))
+      {
+         vectors.emplace(operands[0], Vector{.component = operands[1], .count = operands[2]});
+         if (operands[2] == 4)
+            colors.emplace(operands[1], operands[0]);
+      }
+      // Only an instruction with a result starts with a type, but for the types' own, which come with a new id first. Ahead of the functions, others start with
+      // a literal, or go on with one after a type.
+      else if (in_functions && operands.size() >= 2 && images.contains(operands[0]))
+         values.insert(operands[1]);
+      else if (operands.size() >= 2 && vectors.contains(operands[0]))
          texels.emplace(operands[1], operands[0]);
       at = instruction->GetEnd();
    }
-   const bool imports = library == 0;
+   const bool imports = keeps_range && library == 0;
    if (imports)
       library = bound++;
    std::vector<uint32_t> declarations, functions;
    std::vector<uint32_t> patched(words.begin(), words.begin() + HEADER_WORDS);
-   bool in_functions = false;
+   in_functions = false;
    for (size_t at = HEADER_WORDS; at < words.size();)
    {
       const std::optional<Instruction> instruction = ReadInstruction(words, at);
@@ -607,34 +629,112 @@ std::vector<uint32_t> ClampUnsignedWrites(std::span<const uint32_t> words, const
       target.insert(target.end(), words.begin() + at, words.begin() + instruction->GetEnd());
       at = instruction->GetEnd();
       constexpr size_t IMAGE = 0, TEXEL = 2;
-      if (instruction->op != OP_IMAGE_WRITE || operands.size() <= TEXEL || !loaded.contains(operands[IMAGE]))
+      if (instruction->op != OP_IMAGE_WRITE || operands.size() <= TEXEL || !values.contains(operands[IMAGE]))
          continue;
       const auto texel = texels.find(operands[TEXEL]);
       if (texel == texels.end())
          continue;
-      const uint32_t color = texel->second;
-      auto [limit, added] = limits.try_emplace(color);
+      const auto [component, count] = vectors[texel->second];
+      const bool has_alpha = count == 4;
+      if (has_alpha && !keeps_range)
+         continue;
+      const auto [color, is_new] = colors.try_emplace(component, bound);
+      if (is_new)
+         Append(declarations, OP_TYPE_VECTOR, {bound++, component, 4});
+      const auto [constant, added] = constants.try_emplace(component);
       if (added)
       {
          const uint32_t zero = bound++, one = bound++, largest = bound++;
-         Append(declarations, OP_CONSTANT, {colors[color], zero, 0});
-         Append(declarations, OP_CONSTANT, {colors[color], one, std::bit_cast<uint32_t>(1.f)});
-         Append(declarations, OP_CONSTANT, {colors[color], largest, std::bit_cast<uint32_t>(LARGEST)});
-         limit->second = {bound, bound + 1};
+         Append(declarations, OP_CONSTANT, {component, zero, 0});
+         Append(declarations, OP_CONSTANT, {component, one, std::bit_cast<uint32_t>(1.f)});
+         Append(declarations, OP_CONSTANT, {component, largest, std::bit_cast<uint32_t>(LARGEST)});
+         constant->second = {.one = one, .limits = {bound, bound + 1}};
          bound += 2;
-         Append(declarations, OP_CONSTANT_COMPOSITE, {color, limit->second[0], zero, zero, zero, one});
-         Append(declarations, OP_CONSTANT_COMPOSITE, {color, limit->second[1], largest, largest, largest, one});
+         Append(declarations, OP_CONSTANT_COMPOSITE, {color->second, constant->second.limits[0], zero, zero, zero, one});
+         Append(declarations, OP_CONSTANT_COMPOSITE, {color->second, constant->second.limits[1], largest, largest, largest, one});
       }
-      const uint32_t clamped = bound++;
-      target[begin + 1 + TEXEL] = clamped;
-      std::vector<uint32_t> clamp;
-      Append(clamp, OP_EXT_INST, {color, clamped, library, N_CLAMP, operands[TEXEL], limit->second[0], limit->second[1]});
-      target.insert(target.begin() + begin, clamp.begin(), clamp.end());
+      uint32_t value = operands[TEXEL];
+      std::vector<uint32_t> before;
+      if (!has_alpha)
+      {
+         Append(before, OP_COMPOSITE_CONSTRUCT, {color->second, bound, value, constant->second.one});
+         value = bound++;
+      }
+      if (keeps_range)
+      {
+         Append(before, OP_EXT_INST, {color->second, bound, library, N_CLAMP, value, constant->second.limits[0], constant->second.limits[1]});
+         value = bound++;
+      }
+      target[begin + 1 + TEXEL] = value;
+      target.insert(target.begin() + begin, before.begin(), before.end());
    }
    patched.insert(patched.end(), declarations.begin(), declarations.end());
    patched.insert(patched.end(), functions.begin(), functions.end());
    patched[BOUND_WORD] = bound;
    return patched;
+}
+
+constexpr uint32_t OP_TYPE_FUNCTION = 33;
+
+// The module without the types that are keys of `same`, and with the earlier ones they map to in their place
+std::vector<uint32_t> MergeTypes(std::span<const uint32_t> words, const std::unordered_map<uint32_t, uint32_t>& same)
+{
+   constexpr uint32_t OP_GROUP_DECORATE = 74, OP_DECORATE_ID = 332, OP_CONSTANT_SIZE_OF = 5129, OP_DECORATE_STRING = 5632;
+   std::vector<uint32_t> merged(words.begin(), words.begin() + HEADER_WORDS);
+   bool removed = false; // One of the types: what uses it comes later
+   for (size_t at = HEADER_WORDS; at < words.size();)
+   {
+      const std::optional<Instruction> instruction = ReadInstruction(words, at);
+      if (!instruction)
+         break;
+      at = instruction->GetEnd();
+      std::vector<uint32_t> operands(instruction->operands.begin(), instruction->operands.end());
+      const auto replace = [&](size_t first, size_t count = 1) {
+         for (size_t i = first; i < std::min(first + count, operands.size()); i++)
+         {
+            if (const auto it = same.find(operands[i]); it != same.end())
+               operands[i] = it->second;
+         }
+      };
+      switch (instruction->op)
+      {
+      case OP_NAME:
+      case OP_DECORATE:
+      case OP_DECORATE_ID:
+      case OP_DECORATE_STRING:
+         if (!operands.empty() && same.contains(operands[0]))
+            continue;
+         break;
+      case OP_GROUP_DECORATE: std::erase_if(operands, [&](uint32_t target) { return same.contains(target); }); break;
+      case OP_TYPE_IMAGE:
+      case OP_TYPE_SAMPLED_IMAGE:
+      case OP_TYPE_FUNCTION:
+         if (!operands.empty() && same.contains(operands[0]))
+         {
+            removed = true;
+            continue;
+         }
+         if (instruction->op != OP_TYPE_IMAGE)
+            replace(1, operands.size());
+         break;
+      case OP_TYPE_STRUCT: replace(1, operands.size()); break;
+      case OP_TYPE_ARRAY:
+      case OP_TYPE_RUNTIME_ARRAY: replace(1); break;
+      case OP_TYPE_POINTER: replace(2); break; // After the storage class
+      case OP_CONSTANT_SIZE_OF: replace(2); break;
+      case OP_FUNCTION:
+         replace(0);
+         replace(3); // After the id and the function control
+         break;
+      default:
+         // The type of a result. Without one it's an id too, but for what comes ahead of the types.
+         if (removed)
+            replace(0);
+         break;
+      }
+      Append(merged, instruction->op, {}, operands);
+   }
+   return merged;
 }
 } // namespace
 
@@ -727,10 +827,13 @@ std::expected<std::vector<uint32_t>, std::string> RemoveStorageFormats(std::span
    constexpr uint32_t R11F_G11F_B10F = 8; // Of FORMAT
    if (words.size() <= HEADER_WORDS || words[0] != MAGIC)
       return {};
-   std::vector<uint32_t> patched; // A copy once something changes: most shaders have nothing to
-   std::vector<std::vector<uint32_t>> types; // The declarations of images without their ids: no two can be the same
+   constexpr uint32_t OP_TYPE_UNTYPED_POINTER = 4417;
+   std::map<std::vector<uint32_t>, uint32_t> types; // Of the kinds no two can be the same of, with their instruction in place of their id, to that id
+   std::unordered_map<uint32_t, uint32_t> same; // The later ones of those that are without the formats, to the first
    std::vector<uint32_t> missing = {55, 56}; // StorageImageReadWithoutFormat, StorageImageWriteWithoutFormat
-   std::unordered_set<uint32_t> unsigned_images; // Types of R11F_G11F_B10F
+   std::unordered_set<uint32_t> changed_images; // Types that lose their format
+   std::unordered_set<uint32_t> unsigned_images; // Those of R11F_G11F_B10F
+   bool has_untyped_pointers = false;
    for (size_t at = HEADER_WORDS; at < words.size();)
    {
       const std::optional<Instruction> instruction = ReadInstruction(words, at);
@@ -739,32 +842,53 @@ std::expected<std::vector<uint32_t>, std::string> RemoveStorageFormats(std::span
       if (instruction->op == OP_FUNCTION)
          break;
       const std::span<const uint32_t> operands = instruction->operands;
+      at = instruction->GetEnd();
       if (instruction->op == OP_CAPABILITY && !operands.empty())
          std::erase(missing, operands[0]);
-      if (instruction->op == OP_TYPE_IMAGE && operands.size() > FORMAT)
+      has_untyped_pointers |= instruction->op == OP_TYPE_UNTYPED_POINTER;
+      const bool is_image = instruction->op == OP_TYPE_IMAGE && operands.size() > FORMAT;
+      if (!is_image && ((instruction->op != OP_TYPE_SAMPLED_IMAGE && instruction->op != OP_TYPE_FUNCTION) || operands.empty()))
+         continue;
+      std::vector<uint32_t> type(operands.begin(), operands.end());
+      type[0] = instruction->op;
+      if (is_image && operands[SAMPLED] == STORAGE && operands[DIM] != SUBPASS_DATA && std::ranges::contains(formats, operands[FORMAT]))
       {
-         std::vector<uint32_t>& type = types.emplace_back(operands.begin() + 1, operands.end());
-         if (operands[SAMPLED] == STORAGE && operands[DIM] != SUBPASS_DATA && std::ranges::contains(formats, operands[FORMAT]))
-         {
-            if (operands[FORMAT] == R11F_G11F_B10F)
-               unsigned_images.insert(operands[0]);
-            if (patched.empty())
-               patched.assign(words.begin(), words.end());
-            patched[at + 1 + FORMAT] = type[FORMAT - 1] = 0;
-         }
+         changed_images.insert(operands[0]);
+         if (operands[FORMAT] == R11F_G11F_B10F)
+            unsigned_images.insert(operands[0]);
+         type[FORMAT] = 0;
       }
+      for (size_t i = 1; !is_image && i < type.size(); i++)
+      {
+         if (const auto it = same.find(type[i]); it != same.end())
+            type[i] = it->second;
+      }
+      const auto [first, added] = types.try_emplace(std::move(type), operands[0]);
+      if (!added && (is_image || !same.empty()))
+         same.emplace(operands[0], first->second);
+   }
+   if (changed_images.empty())
+      return {};
+   if (!same.empty() && has_untyped_pointers)
+      return std::unexpected("it declares the same image with and without a format, and has untyped pointers");
+   // While the types still tell the images apart
+   std::vector<uint32_t> patched = unsigned_images.empty() ? std::vector<uint32_t>(words.begin(), words.end()) : PatchUnsignedWrites(words, unsigned_images, keeps_range);
+   for (size_t at = HEADER_WORDS; at < patched.size();)
+   {
+      const std::optional<Instruction> instruction = ReadInstruction(patched, at);
+      if (!instruction || instruction->op == OP_FUNCTION)
+         break;
+      if (instruction->op == OP_TYPE_IMAGE && instruction->operands.size() > FORMAT && changed_images.contains(instruction->operands[0]))
+         patched[at + 1 + FORMAT] = 0;
       at = instruction->GetEnd();
    }
-   if (patched.empty())
-      return {};
-   std::ranges::sort(types);
-   if (std::ranges::adjacent_find(types) != types.end())
-      return std::unexpected("it declares the same image with and without a format");
+   if (!same.empty())
+      patched = MergeTypes(patched, same);
    std::vector<uint32_t> capabilities;
    for (const uint32_t capability : missing)
       capabilities.insert(capabilities.end(), {(2u << 16) | OP_CAPABILITY, capability});
    patched.insert(patched.begin() + HEADER_WORDS, capabilities.begin(), capabilities.end());
-   return unsigned_images.empty() || !keeps_range ? patched : ClampUnsignedWrites(patched, unsigned_images);
+   return patched;
 }
 } // namespace Spirv
 } // namespace Shaders

@@ -1,8 +1,10 @@
 // Clamps what a SPIR-V module's pixel shader writes to its first target, or replaces it, for ClampCheck.py. No Vulkan call.
-// Usage: ClampTest.exe <in.spv> <out.spv> <OutputClamp's number> <components> [<locations>], or "mask" <ReactiveMask's number>, "motion" <the positions' location>, or "storage" <the SpvImageFormat to remove> [0: without the format's range]. Exit code: 0 done, 2 nothing to clamp or replace, 1 a file's error.
+// Usage: ClampTest.exe <in.spv> <out.spv> <OutputClamp's number> <components> [<locations>], or "mask" <ReactiveMask's number>, "motion" <the positions' location>, or "storage" <the SpvImageFormats to remove, with commas> [0: without the format's range]. Exit code: 0 done, 2 nothing to clamp or replace, 1 a file's error.
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <sstream>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -21,7 +23,11 @@ int main(int argc, char** argv)
    const uint32_t number = uint32_t(atoi(argv[4])), last = argc == 6 ? uint32_t(atoi(argv[5])) : 1;
    if (what == "storage")
    {
-      const auto patched = Luma::Shaders::Spirv::RemoveStorageFormats(words, {&number, 1}, last != 0);
+      std::vector<uint32_t> formats;
+      std::istringstream list(argv[4]);
+      for (std::string format; std::getline(list, format, ',');)
+         formats.push_back(uint32_t(atoi(format.c_str())));
+      const auto patched = Luma::Shaders::Spirv::RemoveStorageFormats(words, formats, last != 0);
       if (!patched)
          return 1;
       if (patched->empty())
