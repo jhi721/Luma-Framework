@@ -59,4 +59,16 @@ float DepthPredicationEdgeness(Texture2D<float> depth, uint2 pixel, bool reverse
    return PlaneDeviationEdgenessMirrored(pixel, centerZ, leftZ, rightZ, topZ, bottomZ, centerZ * relativeTolerance);
 }
 
+// The same from a pixel shader, for SMAA's edge detection to read the depth itself instead of a mask of it (its
+// "SMAA_PREDICATION_EDGENESS_SAMPLE"): two gathers for the five texels. "depth" must be as large as the target, "pointClamp" a
+// clamping sampler (on the borders the outside neighbor is then the center: no edge).
+float DepthPredicationEdgenessGather(Texture2D depth, SamplerState pointClamp, float2 uv, float2 texelSize, bool reversedZ, float relativeTolerance = 0.02)
+{
+   const float4 topLeft = depth.GatherRed(pointClamp, uv - texelSize * 0.5); // xyzw = left, center, top, top left
+   const float4 bottomRight = depth.GatherRed(pointClamp, uv + texelSize * 0.5); // xyzw = bottom, bottom right, right, center
+   const float centerZ = RelativeViewDepth(topLeft.y, reversedZ);
+   return PlaneDeviationEdgeness(centerZ, RelativeViewDepth(topLeft.x, reversedZ), RelativeViewDepth(bottomRight.z, reversedZ), RelativeViewDepth(topLeft.z, reversedZ),
+      RelativeViewDepth(bottomRight.x, reversedZ), centerZ * relativeTolerance);
+}
+
 #endif // SRC_DEPTH_EDGES_HLSL

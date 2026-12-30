@@ -681,23 +681,11 @@ DrawResult Ssao(const Call& call)
 // neighborhood blending filters in linear light.
 constexpr Effects::SMAA::Options SMAA_OPTIONS = {.area_texture = Effects::SMAA::AreaTexture::SharpU, .gamma_encoded = true};
 
-// SMAA's predication from this frame's scene depth. Null, for a plain ULTRA, when the depth or the pass is missing.
-ComPtr<ID3D11ShaderResourceView> DrawPredication(const Call& call, uint2 size)
+// This frame's scene depth, for SMAA's predication. Null, for a plain ULTRA, when it's missing or of another size.
+ID3D11ShaderResourceView* GetPredication(const Call& call, uint2 size)
 {
    const auto& depth = call.device_data->game->depth;
-   if (!IsSceneDepth(depth.Get()) || Size(depth.Get()) != size || !DB::HasShader(call.device, "SRTTR_SMAAPredication"_h))
-      return {};
-   const auto edges = Texture(call, "srttr_predication"_h, size, DXGI_FORMAT_R16_FLOAT);
-   if (!edges)
-      return {};
-   Draw::D3D11::StateStack stack{.mask = Draw::COMPUTE};
-   // An attached DSV would silently null the depth SRV
-   stack.mask.targets = true;
-   Draw::D3D11::Save(call.context, stack);
-   call.context->OMSetRenderTargets(0, nullptr, nullptr);
-   Dispatch(call, "SRTTR_SMAAPredication"_h, {edges->uav.Get()}, {depth.Get()}, Groups(size));
-   Draw::D3D11::Restore(call.context, stack);
-   return edges->srv;
+   return IsSceneDepth(depth.Get()) && Size(depth.Get()) == size ? depth.Get() : nullptr;
 }
 
 DrawResult Fxaa(const Call& call)
@@ -709,7 +697,7 @@ DrawResult Fxaa(const Call& call)
    const auto size = Size(source.Get());
    if (!size.x || !size.y || size != Size(target.Get()))
       return DrawResult::None;
-   return Effects::SMAA::D3D11::Draw(call.context, source.Get(), target.Get(), SMAA_OPTIONS, nullptr, DrawPredication(call, size).Get()) ? DrawResult::Replaced : DrawResult::None;
+   return Effects::SMAA::D3D11::Draw(call.context, source.Get(), target.Get(), SMAA_OPTIONS, nullptr, GetPredication(call, size)) ? DrawResult::Replaced : DrawResult::None;
 }
 
 // SMAA T2x in place of the game's TAA, on the scene right before the first of the bloom prefilter and the tonemap reads it (both have
@@ -743,11 +731,11 @@ void DrawT2xOnScene(const Call& call, UINT scene_slot, UINT luminance_slot)
    call.context->CSSetUnorderedAccessViews(0, UINT(std::size(no_outputs)), no_outputs, nullptr);
    call.context->CSSetShaderResources(0, UINT(std::size(no_inputs)), no_inputs);
    Dispatch(call, "SRTTR_SceneEncode"_h, {encoded->uav.Get()}, {luminance.Get(), scene.Get()}, Groups(size));
-   const auto predication = DrawPredication(call, size);
+   auto* const predication = GetPredication(call, size);
    game.t2x_resolved = Effects::SMAA::D3D11::DrawT2x(call.context, encoded->srv.Get(), resolved->rtv.Get(),
-      {.velocity = velocity->srv.Get(), .subsample = game.t2x_subsample, .history_valid = game.t2x_history}, SMAA_OPTIONS, nullptr, predication.Get());
+      {.velocity = velocity->srv.Get(), .subsample = game.t2x_subsample, .history_valid = game.t2x_history}, SMAA_OPTIONS, nullptr, predication);
    // SMAA 1x when T2x's frames can't be created: the game's TAA is already replaced
-   if (game.t2x_resolved || Effects::SMAA::D3D11::Draw(call.context, encoded->srv.Get(), resolved->rtv.Get(), SMAA_OPTIONS, nullptr, predication.Get()))
+   if (game.t2x_resolved || Effects::SMAA::D3D11::Draw(call.context, encoded->srv.Get(), resolved->rtv.Get(), SMAA_OPTIONS, nullptr, predication))
       Dispatch(call, "SRTTR_SceneDecode"_h, {game.t2x_scene_uav.Get()}, {luminance.Get(), resolved->srv.Get(), encoded->srv.Get()}, Groups(size));
    Draw::D3D11::Restore(call.context, stack);
 }
@@ -1409,7 +1397,7 @@ void Luma::Game::Init()
    };
    for (const auto& shader : custom_shaders)
       Shaders::Files::AddCustom(shader);
-   Effects::SMAA::SetFeatures({.morphological_edges = true, .edgeness_predication = true, .t2x = true});
+   Effects::SMAA::SetFeatures({.morphological_edges = true, .depth_predication = true, .t2x = true});
 
    // The tonemap writes gamma 2.2 code, and compose blends the GUI over it in gamma space onto the swapchain through a UNORM view. The
    // tonemap scales the scene by game / UI paper white, so the whole canvas is at UI paper white (UI draw type 2).
@@ -1427,7 +1415,7 @@ void Luma::Game::Init()
    // The scene, TAA and tonemap outputs: fp16 removes banding in HDR highlights. The GUI layer stays RGBA8: its UNORM clamp is what
    // bounds the Bink YCbCr conversion.
    Resources::Upgrade::SetRules({.formats = {DXGI_FORMAT_R11G11B10_FLOAT}, .size_filters = Resources::Upgrade::SizeFilters::SwapchainResolution});
-   for (const auto name : {"srttr_ao_a", "srttr_ao_b", "srttr_ao_history_a", "srttr_ao_history_b", "srttr_predication", "srttr_velocity", "srttr_depth", "srttr_exposure", "srttr_output", "srttr_encoded", "srttr_resolved"})
+   for (const auto name : {"srttr_ao_a", "srttr_ao_b", "srttr_ao_history_a", "srttr_ao_history_b", "srttr_velocity", "srttr_depth", "srttr_exposure", "srttr_output", "srttr_encoded", "srttr_resolved"})
       Resources::Database::RegisterRuntimeTexture(name);
 
    Events events = {.on_init_device = OnInitDevice, .on_destroy_device = OnDestroyDevice, .on_init_swapchain = OnInitSwapchain, .on_present = OnPresent, .on_draw_settings = DrawSettings};
