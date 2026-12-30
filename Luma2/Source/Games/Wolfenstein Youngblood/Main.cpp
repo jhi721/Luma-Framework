@@ -379,8 +379,7 @@ struct
    std::optional<Youngblood::Engine> engine; // From the first device on
    std::atomic<ScaleRefusal> refusal = ScaleRefusal::None;
    std::atomic<bool> adaptive = false; // The game's setting
-   std::atomic<bool> has_variables = false; // The one below is known
-   std::atomic<bool> can_upscale = false; // By the game's settings
+   std::atomic<std::optional<bool>> can_upscale; // By the game's settings. None until they are read.
    std::atomic<SR::Type> upscaler = SR::Type::None; // At the last present
    std::mutex mutex;
    EngineScale asked; // From the engine's main thread. Guarded by "mutex".
@@ -497,12 +496,13 @@ void OnEngineFrame()
    }
    const bool adaptive = cvars.IsAdaptive();
    scaling.adaptive = adaptive;
-   scaling.can_upscale = cvars.CanUpscale();
-   scaling.has_variables = true;
+   // The game's own DLSS draws in the TAA's place
+   const bool can_upscale = cvars.CanUpscale() && last_draws.native_dlss >= RECENT_PRESENTS;
+   scaling.can_upscale = can_upscale;
    const Math::uint2 size = scaling.output_size;
    const SR::Type upscaler = scaling.upscaler;
    // Not before a TAA that Luma saw. At 100% too: the engine's own scale would leave nothing to upscale to.
-   const bool upscales = size.x != 0 && upscaler != SR::Type::None && scaling.refusal == ScaleRefusal::None && Settings::IsEnabled() && SR::IsActive() && cvars.CanUpscale();
+   const bool upscales = size.x != 0 && upscaler != SR::Type::None && scaling.refusal == ScaleRefusal::None && Settings::IsEnabled() && SR::IsActive() && can_upscale;
    EngineScale asked;
    Youngblood::WantedCVars wanted;
    if (upscales)
@@ -516,7 +516,7 @@ void OnEngineFrame()
       wanted = Youngblood::GetWanted({.fraction = asked.fraction, .ratio_bias = std::log2(held_ratio), .mip_bias = asked.mip_bias, .adaptive = adaptive, .query_threshold = control.GetOwn(cvars, Youngblood::CVar::QueryThreshold)});
    }
    uint32_t ray_changes = RTRayOffset != 0 && last_draws.is_composite_traced && Settings::IsEnabled() ? Youngblood::RAY_CHANGE_OFFSET : 0;
-   if (DenoisesReflections())
+   if (can_upscale && DenoisesReflections())
    {
       asked.jitter_phases = Youngblood::RAY_JITTER_PHASES; // NVIDIA's least at any scale, and the engine's most
       wanted[size_t(Youngblood::CVar::ShadingRate)] = 0.f; // It needs each pixel's own guides
@@ -772,13 +772,20 @@ struct CompositeConstants
 constexpr size_t COMPOSITE_REFLECTIONS = 3; // Of the view's. The shader has no use for the x, "rt_textureLodBias": Luma's values say how it filters.
 constexpr size_t COMPOSITE_SCALE = 7;
 
-constexpr std::array<std::pair<uint64_t, VkFormat>, 4> GUIDES = {{
-   {"youngblood_diffuse_albedo"_h, VK_FORMAT_R16G16B16A16_SFLOAT},
-   {"youngblood_specular_albedo"_h, VK_FORMAT_R16G16B16A16_SFLOAT},
-   {"youngblood_normals_roughness"_h, VK_FORMAT_R16G16B16A16_SFLOAT},
-   {"youngblood_hit_distance"_h, VK_FORMAT_R32_SFLOAT},
+struct Guide
+{
+   uint64_t texture = 0;
+   VkFormat format = VK_FORMAT_UNDEFINED;
+   uint64_t tag = 0;
+};
+
+// In the order of the shader's outputs
+constexpr std::array<Guide, 4> GUIDES = {{
+   {.texture = "youngblood_diffuse_albedo"_h, .format = VK_FORMAT_R16G16B16A16_SFLOAT, .tag = DB::Sr::DIFFUSE_ALBEDO},
+   {.texture = "youngblood_specular_albedo"_h, .format = VK_FORMAT_R16G16B16A16_SFLOAT, .tag = DB::Sr::SPECULAR_ALBEDO},
+   {.texture = "youngblood_normals_roughness"_h, .format = VK_FORMAT_R16G16B16A16_SFLOAT, .tag = DB::Sr::NORMALS_ROUGHNESS},
+   {.texture = "youngblood_hit_distance"_h, .format = VK_FORMAT_R32_SFLOAT, .tag = DB::Sr::SPECULAR_HIT_DISTANCE},
 }};
-constexpr std::array<uint64_t, GUIDES.size()> GUIDE_TAGS = {DB::Sr::DIFFUSE_ALBEDO, DB::Sr::SPECULAR_ALBEDO, DB::Sr::NORMALS_ROUGHNESS, DB::Sr::SPECULAR_HIT_DISTANCE};
 
 // Whether an upscaler will draw the frame whose composite reads `scale`: the game's TAA needs the game's blur of the reflections. A single frame of it, as
 // at another scale's first one, doesn't end Ray Reconstruction: plain DLSS would have to be made for the next one.
@@ -787,7 +794,7 @@ bool ExpectsUpscaler(const Game::GameDeviceData& game, const Math::float4& scale
    constexpr uint32_t MAX_FALLBACKS = 2;
    if (game.fallbacks >= MAX_FALLBACKS || (Youngblood::IsScaled({scale.x, scale.y}) && !Youngblood::IsLumaScale(scale)))
       return false;
-   return scaling.has_variables ? scaling.can_upscale.load() : last_draws.taa < RECENT_PRESENTS;
+   return scaling.can_upscale.load().value_or(last_draws.taa < RECENT_PRESENTS);
 }
 
 // Ray Reconstruction's guides, from what the composite reads. The scene's size in them, an x of 0 without them.
@@ -811,7 +818,7 @@ Math::uint2 DrawGuides(const Call& call, CompositeConstants* constants)
       return refuse(GuideRefusal::Constants, [&] { return std::format("the view's: {}, the instance's: {}", has_view, has_instance); });
    const Math::float4& scale = constants->view[COMPOSITE_SCALE];
    if (!ExpectsUpscaler(game, scale))
-      return refuse(GuideRefusal::NoUpscaler, [&] { return std::format("scale {} {}, {} fallbacks in a row, the last TAA {} presents ago, by the settings: {}", scale.x, scale.y, game.fallbacks.load(), last_draws.taa.load(), scaling.can_upscale.load()); });
+      return refuse(GuideRefusal::NoUpscaler, [&] { return std::format("scale {} {}, {} fallbacks in a row, the last TAA {} presents ago, expected: {}", scale.x, scale.y, game.fallbacks.load(), last_draws.taa.load(), scaling.can_upscale.load().value_or(last_draws.taa < RECENT_PRESENTS)); });
    const auto find = [&call](uint32_t set, uint32_t binding) { return DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, set, binding); };
    Image depth = find(0, 3);
    const Math::uint2 full_size = GetSize2D(depth);
@@ -830,7 +837,7 @@ Math::uint2 DrawGuides(const Call& call, CompositeConstants* constants)
    Draw::Vulkan::ComputePass pass = {.shader = "Youngblood_RRGuides"_h, .inputs = {.sources = sources, .constants = std::as_bytes(std::span(constants, 1))}, .groups = GetGroups(size)};
    for (size_t i = 0; i < GUIDES.size(); i++)
    {
-      const auto texture = GetTexture(call.device, GUIDES[i].first, size, GUIDES[i].second);
+      const auto texture = GetTexture(call.device, GUIDES[i].texture, size, GUIDES[i].format);
       if (!texture)
          return refuse(GuideRefusal::Textures, [&] { return std::format("number {} of {}x{}", i, size.x, size.y); });
       pass.outputs[i] = *texture;
@@ -854,13 +861,7 @@ DrawResult DeferredComposite(const Call& call)
    bool denoises = false;
    // The game's own blur, to compare with
    bool blurs_as_game = false;
-   if (call.hashes[size_t(ShaderStage::Compute)] != TRACED_COMPOSITE_CS)
-   {
-      // Another view of a frame with rays can be without them
-      if (last_draws.traced_composite >= RECENT_PRESENTS)
-         last_draws.is_composite_traced = false;
-   }
-   else
+   if (call.hashes[size_t(ShaderStage::Compute)] == TRACED_COMPOSITE_CS)
    {
       last_draws.traced_composite = 0;
       last_draws.is_composite_traced = true;
@@ -869,10 +870,13 @@ DrawResult DeferredComposite(const Call& call)
          guides_size = DrawGuides(call, &constants);
       blurs_as_game = RTFilterFix == 0 && guides_size.x == 0 && ReadConstants(call, 0, &constants.view);
    }
+   else if (last_draws.traced_composite >= RECENT_PRESENTS) // Another view of a frame with rays can be without them
+   {
+      last_draws.is_composite_traced = false;
+   }
    if (guides_size.x != 0 || blurs_as_game)
    {
-      constexpr float WITHOUT_BLUR = 100.f, GAME_BLUR = -100.f;
-      constants.view[COMPOSITE_REFLECTIONS].x = blurs_as_game ? GAME_BLUR : WITHOUT_BLUR;
+      constants.view[COMPOSITE_REFLECTIONS].x = blurs_as_game ? CB::COMPOSITE_GAME_BLUR : CB::COMPOSITE_WITHOUT_BLUR;
       changes[count++] = {.binding = 0, .constants = std::as_bytes(std::span(constants.view))};
    }
    const Image visibility = request ? DrawAmbientOcclusion(call, *request, DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 0, 3)) : Image();
@@ -883,10 +887,13 @@ DrawResult DeferredComposite(const Call& call)
    if (denoises)
    {
       const uint64_t frame = call.device_data->GetFrameInfo().timing.frame_index;
-      if (drew && guides_size.x != 0)
-         guided_frames++;
-      else if (guides_size.x != 0)
-         RefuseGuides(GuideRefusal::Composite, [&] { return std::format("Composite of frame {} on thread {}", frame, GetCurrentThreadId()); });
+      if (guides_size.x != 0)
+      {
+         if (drew)
+            guided_frames++;
+         else
+            RefuseGuides(GuideRefusal::Composite, [&] { return std::format("Composite of frame {} on thread {}", frame, GetCurrentThreadId()); });
+      }
       game.guides.Set({.size = drew ? guides_size : Math::uint2(), .frame = frame, .thread = GetCurrentThreadId()});
    }
    if (drew && visibility)
@@ -1237,15 +1244,15 @@ std::expected<SceneInputs, SrFallback> DrawSceneInputs(const Call& call, bool up
       .for_generation = generates && has_copy};
 }
 
-// Ray Reconstruction's guide of the depth of field, from `scene` before anything else is drawn into it. Once per frame.
-void DrawBlurGuide(const Call& call, const Image& scene)
+// Ray Reconstruction's guide of the depth of field, from `scene` before anything else is drawn into it. Once per frame. `size`: of the part that
+// the scene fills.
+void DrawBlurGuide(const Call& call, const Image& scene, Math::uint2 size)
 {
    auto& game = *call.device_data->game;
    const Image sharp = FindLumaImage(call.device, "youngblood_scene_copy"_h);
    if (game.has_blur_guide || RRBlurGuide == 0 || !sharp || GetSize2D(sharp) != GetSize2D(scene))
       return;
-   const Math::uint2 size = GetSize2D(scene);
-   const auto guide = GetTexture(call.device, "youngblood_blur_guide"_h, size, VK_FORMAT_R16_SFLOAT);
+   const auto guide = GetTexture(call.device, "youngblood_blur_guide"_h, GetSize2D(scene), VK_FORMAT_R16_SFLOAT);
    const std::array<Image, 2> sources = {scene, sharp};
    game.has_blur_guide = guide && Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "Youngblood_RRBlur"_h, .inputs = {.sources = sources}, .outputs = {*guide}, .groups = GetGroups(size)});
 }
@@ -1301,10 +1308,10 @@ SrFallback DrawSuperResolution(const Call& call, const SceneInputs& scene, VkIma
    DB::TagResource(commands, DB::Sr::OUTPUT, *output);
    if (is_guided)
    {
-      for (size_t i = 0; i < GUIDES.size(); i++)
-         DB::TagResource(commands, GUIDE_TAGS[i], FindLumaImage(call.device, GUIDES[i].first));
+      for (const Guide& guide : GUIDES)
+         DB::TagResource(commands, guide.tag, FindLumaImage(call.device, guide.texture));
       if (depth_of_field_scene == images.scene.image && game.scene_copy != 0)
-         DrawBlurGuide(call, images.scene);
+         DrawBlurGuide(call, images.scene, scene.render_size);
       // Null without one. The last frame with a depth of field may have had one.
       DB::TagResource(commands, DB::Sr::DEPTH_OF_FIELD, game.has_blur_guide && depth_of_field_scene != VK_NULL_HANDLE ? FindLumaImage(call.device, "youngblood_blur_guide"_h) : Image());
       DB::TagResource(commands, DB::Sr::COLOR_BEFORE_TRANSPARENCY, RROpaqueColor != 0 ? DrawOpaqueColor(call, images, scene.render_size) : Image());
@@ -1414,25 +1421,28 @@ DrawResult DepthOfField(const Call& call)
    return DrawResult::None;
 }
 
-// The guide has to be drawn before the outlines. They go into that copy too, or the mask wouldn't have them in frames with depth of field
+// Before the game draws them: Ray Reconstruction's blur guide first, which has to be without them. Then they go into the copy from before the depth
+// of field too, or the mask would take them for something new.
 void AddOutlines(const Call& call)
 {
    auto& game = *call.device_data->game;
    const Image scene = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, 3);
    if (!scene || scene.image != game.depth_of_field_scene || game.scene_copy != "youngblood_scene_copy"_h)
       return;
+   constexpr size_t RESOLUTION_SCALE = 1, MANUAL_EXPOSURE = 2;
+   std::array<Math::float4, MANUAL_EXPOSURE + 1> constants;
+   const bool has_constants = ReadConstants(call, 0, &constants);
+   const Math::uint2 full_size = GetSize2D(scene);
+   const Math::uint2 size = has_constants ? Youngblood::GetSceneSize(full_size, {constants[RESOLUTION_SCALE].x, constants[RESOLUTION_SCALE].y}) : full_size;
    if (HasGuides(call))
-      DrawBlurGuide(call, scene);
-   if (!DrawsMask(call.device))
+      DrawBlurGuide(call, scene, size);
+   if (!has_constants || !DrawsMask(call.device))
       return;
    const Image copy = FindLumaImage(call.device, game.scene_copy);
    const Image outlines = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, 2), exposure = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, 1);
-   constexpr size_t MANUAL_EXPOSURE = 2;
-   std::array<Math::float4, MANUAL_EXPOSURE + 1> constants;
-   if (!copy || !outlines || !exposure || !ReadConstants(call, 0, &constants))
+   if (!copy || !outlines || !exposure)
       return;
-   const Math::uint2 size = GetSize2D(copy);
-   const auto outlined = GetTexture(call.device, "youngblood_scene_outlined"_h, size, copy.format);
+   const auto outlined = GetTexture(call.device, "youngblood_scene_outlined"_h, GetSize2D(copy), copy.format);
    const std::array<Image, 3> sources = {copy, outlines, exposure};
    if (outlined && Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "Youngblood_SROutlines"_h, .inputs = {.sources = sources, .constants = std::as_bytes(std::span(&constants[MANUAL_EXPOSURE], 1))}, .outputs = {*outlined}, .groups = GetGroups(size)}))
       game.scene_copy = "youngblood_scene_outlined"_h;
@@ -1601,9 +1611,9 @@ void OnInitDevice(DeviceData& device_data)
    if (FG::IsSelected())
       frame_generation.can_run = true;
    // The game sets its flag again for each device
-   static const std::optional<Youngblood::NativeDlss> native_dlss = Youngblood::FindNativeDlss();
+   static std::byte* const native_dlss = Youngblood::FindNativeDlss();
    if (native_dlss)
-      Youngblood::TurnOffNativeDlss(*native_dlss);
+      Youngblood::TurnOffNativeDlss(native_dlss);
    static std::once_flag installed;
    std::call_once(installed, [] {
       if (!native_dlss)

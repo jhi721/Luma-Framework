@@ -1130,18 +1130,15 @@ void CheckExecutable(const wchar_t* path)
    constexpr uint32_t PAUSE[] = {0xAE1048, 0xAE1055, 0x11A23F7, 0x11A23FD, 0x11A24C9};
    Check("refused with any of its 5 bytes changed", refuses(PAUSE, [&] { return Youngblood::FindPause(module).game != nullptr; }));
 
-   const auto dlss = Youngblood::FindNativeDlss(module);
-   Check("the game's own DLSS", dlss && is_at(dlss->is_ready, 0x3073852) && is_at(dlss->is_active, 0x3073868));
-   constexpr uint32_t DLSS[] = {0x7D2B42, 0x7D2B4B, 0x7D2B58, 0x7D4850, 0x7D4864, 0x7D4D70, 0x7D4E7B, 0x7D4E7D, 0x7D4E81, 0x7D50D9, 0x7D50DB, 0x7D50DF};
-   Check("refused with any of its 12 bytes changed", refuses(DLSS, [&] { return Youngblood::FindNativeDlss(module).has_value(); }));
+   std::byte* const dlss = Youngblood::FindNativeDlss(module);
+   Check("the game's own DLSS", is_at(dlss, 0x3073852));
+   constexpr uint32_t DLSS[] = {0x7D2B42, 0x7D2B4B, 0x7D2B58, 0x7D4850, 0x7D4864};
+   Check("refused with any of its 5 bytes changed", refuses(DLSS, [&] { return Youngblood::FindNativeDlss(module) != nullptr; }));
    if (dlss)
    {
-      *dlss->is_ready = std::byte{1};
-      Youngblood::TurnOffNativeDlss(*dlss);
-      const bool before = Youngblood::IsNativeDlssActive(*dlss);
-      const std::byte active{1};
-      PatchMemory(base + 0x3073868, &active, 1);
-      Check("it's turned off by the byte that its start checks", base[0x3073852] == std::byte(0) && !before && Youngblood::IsNativeDlssActive(*dlss));
+      *dlss = std::byte{1};
+      Youngblood::TurnOffNativeDlss(dlss);
+      Check("it's turned off by the byte that its start checks", base[0x3073852] == std::byte(0));
    }
 
    // The player's setting, which the engine's constructors would have written

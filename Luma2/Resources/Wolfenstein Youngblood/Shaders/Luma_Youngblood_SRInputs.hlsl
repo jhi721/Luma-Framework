@@ -1,6 +1,6 @@
 // Wolfenstein: Youngblood, what Luma draws around an upscaler in place of the game's TAA: "inputs_cs", the motion vectors of the whole screen and the TAA's
-// second target, that the motion blur reads; "mask_cs", the reactive mask, and "outlines_cs" before it; "exposure_cs", the exposure; "output_cs", the upscaler's image into the
-// game's own target.
+// second target, that the motion blur reads; "mask_cs", the reactive mask, and "outlines_cs" before it; "exposure_cs", the exposure; "output_cs", the
+// upscaler's image into the game's own target.
 // Below 100% the scene fills only "ResolutionScale" of its targets and of their UV. The motion vectors ("scaled_cs", with the depth) and the mask are
 // of the scene's size then, and what the motion blur reads is made for the whole output, as at 100%: "blur_cs" is the TAA's second target, "tiles_cs"
 // the map of the largest vectors, which the game makes before its TAA. "history_cs" is the upscaler's image at the scene's size, in the game's

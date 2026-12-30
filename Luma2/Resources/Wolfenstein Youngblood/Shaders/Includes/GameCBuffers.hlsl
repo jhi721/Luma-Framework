@@ -22,6 +22,10 @@ struct LumaGameSettings
    float RCASSharpness; // 0 = off. Replaces the game's sharpening, in the final pass.
 };
 
+// Main.cpp's, in the x of the traced composite's "ssrparms2": the game's is "rt_textureLodBias", which the shader has no use for
+static const float COMPOSITE_WITHOUT_BLUR = 100.0f; // Ray Reconstruction will run on this frame
+static const float COMPOSITE_GAME_BLUR = -100.0f; // To compare with, only in development: rays without a hit count as black
+
 struct LumaGameData
 {
    float Dummy; // hlsl doesn't support empty structs

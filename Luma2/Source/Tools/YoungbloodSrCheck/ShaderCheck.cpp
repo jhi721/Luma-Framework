@@ -294,7 +294,7 @@ int wmain(int count, wchar_t** arguments)
    check("the spectre's pattern and both sums of its last frame's position", spectres == Youngblood::SPECTRES.size());
    check("none missed, none that Luma doesn't patch, and none cut short", missed == 0);
    check("the scene's shaders are all there, and output 1 is a color where the list says so", scene == Youngblood::SCENE_SHADERS.size() && wrong_outputs == 0);
-   check("the albedo of 27 shaders and of no other, alone and with the scene's patches in both orders, never twice", albedos == Youngblood::ALBEDO_SHADERS.size() && wrong_albedos == 0);
+   check("the albedo of 20 shaders and of no other, alone and with the scene's patches in both orders, never twice", albedos == Youngblood::ALBEDO_SHADERS.size() && wrong_albedos == 0);
    check("no albedo from a module that isn't as expected", strict_albedos == Youngblood::ALBEDO_SHADERS.size());
    return failures;
 }

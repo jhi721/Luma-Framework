@@ -1,6 +1,7 @@
 // Youngblood, "computedeferredcomposite": occlusion and reflections on the opaque scene, then the sky's and the lights' scattering. The math is the
-// game's, but for Luma's occlusion, which Main.cpp binds in place of the game's: it has the size of the scene, so it needs none of the blur that brings
-// the game's up from half of it, and none of the dither that hides the game's noise from the TAA.
+// game's, but for two things. Luma's occlusion, which Main.cpp binds in place of the game's, has the size of the scene: it needs none of the blur that
+// brings the game's up from half of it, and none of the dither that hides the game's noise from the TAA. The blur of the traced reflections counts
+// each ray by its own fade, so that rays without a hit don't darken it.
 // The hashes are the same shader of the game's sets: NVIDIA, AMD, and NVIDIA with shading rate images. With ray traced reflections in place of the
 // screen space ones it's "DeferredCompositeRT_*.hlsl", which includes this file with RAY_TRACING.
 #include "Includes/Common.hlsl"
@@ -9,10 +10,14 @@
 #define RAY_TRACING 0
 #endif
 
-// The denoiser that comes later wants the reflections as they were traced, and no pattern of the screen's pixels on the rest
+// Ray Reconstruction wants the reflections as they were traced, and no pattern of the screen's pixels on the rest
 #if RAY_TRACING
-#define RAY_RECONSTRUCTION (SsrParms2.x > 50.0) // Luma's 100, when the denoiser will run on this frame. The game's is "rt_textureLodBias".
-#define GAME_BLUR (SsrParms2.x < -50.0) // Luma's -100, to compare with: rays without a hit count as black
+#define RAY_RECONSTRUCTION (SsrParms2.x == CB::COMPOSITE_WITHOUT_BLUR)
+#if DEVELOPMENT
+#define GAME_BLUR (SsrParms2.x == CB::COMPOSITE_GAME_BLUR)
+#else
+#define GAME_BLUR false
+#endif
 #else
 #define RAY_RECONSTRUCTION false
 #endif
@@ -23,7 +28,7 @@ cbuffer _viewUniforms_ubo : register(b0, space0)
    float4 NumMultiSamples; // zw: not 0 with a TAA
    float4 FrameNumber;
 #if RAY_TRACING
-   float4 SsrParms2; // x: how it filters, see above, y: the blur's radius in pixels, z: the color compression, w: the longest hit distance
+   float4 SsrParms2; // x: how it filters, see "COMPOSITE_WITHOUT_BLUR", y: the blur's radius in pixels, z: the color compression, w: the longest hit distance
    float4 SsrParms; // y: the smoothness where the reflections begin, w: the offset of the blur's rotation
    float4 FrustumVecTL;
    float4 FrustumVecTR;
@@ -204,8 +209,9 @@ float3 GetReflections(int3 pixel, float2 uv, float2 texelSize, float occlusion)
    const float roughness = GetRoughness(smoothness);
 
    const float maxHitDistance = GetMaxHitDistance(smoothness, SsrParms2.w);
-   const float hitDistance = sqr(HitDistanceMap.Load(pixel).x) * maxHitDistance;
-   const float distanceFade = 1.0 - saturate((hitDistance / maxHitDistance - 0.75) / 0.25);
+   const float encodedDistance = HitDistanceMap.Load(pixel).x;
+   const float hitDistance = sqr(encodedDistance) * maxHitDistance;
+   const float distanceFade = GetHitFade(encodedDistance).x;
    const float tracedPart = GetTracedPart(smoothness, SsrParms.y);
    float fade = min(distanceFade, tracedPart);
 
@@ -223,6 +229,10 @@ float3 GetReflections(int3 pixel, float2 uv, float2 texelSize, float occlusion)
          const float2 nearHits = GetNearHits(pixel.xy, texelSize);
          radiusFade = min(nearHits.x, tracedPart);
          radiusDistance = nearHits.y * maxHitDistance;
+      }
+      [branch] if (radiusFade <= 0.0) // Nothing traced here nor around it
+      {
+         return SpecularLightMap.Load(pixel).rgb * occlusion;
       }
       const float2 radius = texelSize * abs(SsrParms2.y) * roughness * radiusFade * (saturate(radiusDistance / 0.5) * 0.9 + 0.1);
       const float angle = GetBayer4x4(pixel.xy, uint(SsrParms.w)) * (PI * 2.0);

@@ -234,11 +234,11 @@ def check_interfaces(ours, game):
     check("the guides: their constants are the composite's two buffers, 5 images in, 4 out", set(buffer[1:]) == offsets and set(guides) == {(0, i) for i in range(5)} | {(0, UAV + i) for i in range(4)}, f"offsets {buffer[1:]}")
 
 
-def check_composite(shader, game):
+def check_composite(shader, development, game):
     images = get_images()
     on = {"ssrparms2": [LUMA_ON, 50, 5, 94.067]}
     vanilla = run_composite(game, images)
-    error = get_error(run_composite(shader, images, ssrparms2=[GAME_BLUR, 50, 5, 94.067]), vanilla)
+    error = get_error(run_composite(development, images, ssrparms2=[GAME_BLUR, 50, 5, 94.067]), vanilla)
     check("off and with the game's blur: the game's composite", error < 2e-3, f"off by {error:.1e}")
     # What the game makes without its filter, and without a TAA to hide the dithers from
     expected = run_composite(game, images, ssrparms2=[GAME_ON, 0, 5, 94.067], nummultisamples=[0, 0, 0, 0])
@@ -375,7 +375,8 @@ def main():
         check_interfaces(ours, Shader(original))
         game = flatten(original, os.path.join(output, COMPOSITE))
         composite = flatten(os.path.join(output, "DeferredCompositeRT0"), os.path.join(output, "ours"))
-        check_composite(composite, game)
+        development = flatten(os.path.join(output, "DeferredCompositeRT2"), os.path.join(output, "development"))  # The only build with the game's blur
+        check_composite(composite, development, game)
         check_filter(composite, game)
         check_guides(ours["Guides"], game)
         check_transparents(ours["Opaque"], ours["Blur"])

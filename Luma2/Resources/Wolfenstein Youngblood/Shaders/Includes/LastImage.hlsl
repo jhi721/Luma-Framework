@@ -1,5 +1,6 @@
-// Wolfenstein: Youngblood, the UI that shows the tonemapped image: blurred panels, and with DEPTH_CULLED 1 "guipostprocesseddepthculled". As the game's, but the image comes to the UI's white. The final pass
-// scales the scene by game / UI paper white and takes the UI as it is, so a plain copy would have the wrong brightness. The UI's target clips it at 1.
+// Wolfenstein: Youngblood, the UI that shows the tonemapped image: blurred panels, and with DEPTH_CULLED 1 "guipostprocesseddepthculled". As the
+// game's, but the image comes to the UI's white. The final pass scales the scene by game / UI paper white and takes the UI as it is, so a plain copy
+// would have the wrong brightness. The UI's target clips it at 1.
 #ifndef YOUNGBLOOD_LAST_IMAGE_HLSL
 #define YOUNGBLOOD_LAST_IMAGE_HLSL
 

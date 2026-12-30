@@ -8,20 +8,21 @@
 #include <unordered_map>
 #include <vector>
 
+#include "SceneShaders.hpp"
 #include "Shaders/ShaderSpirvInstructions.hpp"
 
 // The albedo for DLSS Ray Reconstruction's guides ("Luma_Youngblood_RayReconstruction.hlsl"). The forward shaders have it in a local struct, but leave
 // black in the fourth target's color, which nothing reads in forward rendering.
 namespace Youngblood {
 // clang-format off
-// All that write that target with an albedo, in the only set with ray traced reflections (0x31). Seven are the engine's debug views. Sorted.
+// The scene's that write that target with an albedo, in the only set with ray traced reflections (0x31). Sorted.
 constexpr auto ALBEDO_SHADERS = std::to_array<uint32_t>({
-   0x0458F987, 0x0949343C, 0x107948BB, 0x17877AA5, 0x187488A6, 0x18C62E44, 0x25E0ADA7, 0x27CF6B5B, 0x2EFC1779,
-   0x35497451, 0x3A9594A3, 0x6CC849B0, 0x75CC5842, 0x83A518FE, 0x8827EC19, 0x88F0CF84, 0x93C244C2, 0x99161F2C,
-   0x9B3FB05B, 0xA4CEEBB3, 0xB2C89C4E, 0xB9EFBA63, 0xC0A79176, 0xDFEEAAD6, 0xF205F71E, 0xF2C07DFB, 0xFAA2F04A,
+   0x0458F987, 0x107948BB, 0x17877AA5, 0x187488A6, 0x25E0ADA7, 0x27CF6B5B, 0x2EFC1779, 0x35497451, 0x3A9594A3, 0x75CC5842,
+   0x83A518FE, 0x8827EC19, 0x93C244C2, 0x99161F2C, 0x9B3FB05B, 0xA4CEEBB3, 0xB9EFBA63, 0xC0A79176, 0xF205F71E, 0xF2C07DFB,
 });
 // clang-format on
 static_assert(std::ranges::is_sorted(ALBEDO_SHADERS));
+static_assert(std::ranges::includes(SCENE_SHADERS, ALBEDO_SHADERS)); // PatchScene patches no other
 
 // Output 3 gets sqrt(albedo) in rgb, as the game's deferred shaders write it, and keeps its alpha. None for another shader, or one that isn't as expected.
 // The struct is found through output 2, whose first component comes from the struct's third member, the specular color: the albedo is the first one.
