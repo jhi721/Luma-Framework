@@ -1211,8 +1211,13 @@ void TrackShader(Store& store, const Database::Shader& shader)
       job.chain = MakeChain(store.api);
 #endif
    Outcome outcome = Patch(shader, job);
-   // Only the game's callback permanently wins. A mixed chain starts again from the original on the worker.
-   const bool pending = !outcome.info.callback && (!has_sync_recipes || options.patch_async || outcome.has_async);
+   // Only the game's callback permanently wins. A mixed chain starts again from the original on the worker, which has nothing to do for the
+   // others: recipes added or switched on later patch everything again.
+   bool has_async = options.patch_async || outcome.has_async;
+#if LUMA_USE_DXP
+   has_async |= !has_sync_recipes && !MakeChain(store.api)->empty();
+#endif
+   const bool pending = !outcome.info.callback && has_async;
    if (outcome.considered)
    {
       job.outcomes.push_back(std::move(outcome));

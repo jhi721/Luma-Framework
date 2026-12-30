@@ -57,14 +57,13 @@ Stages FindStages(std::span<const uint32_t> code)
    return stages;
 }
 
-std::vector<uint32_t> Patch(State& state, std::span<const uint32_t> game_code, std::span<const uint32_t> code)
+std::vector<uint32_t> Patch(State& state, Shaders::Spirv::Code& game_code, std::span<const uint32_t> code)
 {
-   const Stages stages = FindStages(game_code);
+   const Stages stages = FindStages(Shaders::Spirv::GetWords(game_code.GetBytecode()));
    if (!stages.vertex && !stages.pixel)
       return {};
-   const std::span<const uint8_t> bytecode(reinterpret_cast<const uint8_t*>(game_code.data()), game_code.size_bytes());
-   const uint32_t hash = Utils::Hash::CRC32(bytecode);
-   const Shaders::StoredCode kept = Shaders::KeepCode(hash, bytecode);
+   const uint32_t hash = game_code.GetHash();
+   const Shaders::StoredCode kept = Shaders::KeepCode(hash, game_code.GetBytecode());
    {
       std::scoped_lock lock(state.shaders_mutex);
       state.shaders.try_emplace(hash, kept);
@@ -84,8 +83,8 @@ bool PatchStage(State& state, VkPipelineShaderStageCreateInfo& stage, Utils::Vul
    const VkShaderModuleCreateInfo* inline_code = Vk::GetInlineCode(stage);
    if (!inline_code)
       return false;
-   const std::span<const uint32_t> game_code(inline_code->pCode, inline_code->codeSize / sizeof(uint32_t));
-   const std::vector<uint32_t> code = Patch(state, game_code, game_code);
+   Shaders::Spirv::Code game_code = Vk::GetCode(*inline_code);
+   const std::vector<uint32_t> code = Patch(state, game_code, {inline_code->pCode, inline_code->codeSize / sizeof(uint32_t)});
    if (code.empty())
       return false;
    // The structures ahead of it would have to be copied, whatever they are
@@ -572,7 +571,7 @@ void Tell(State& state, std::string_view reason)
       Log::Warning("Motion vectors: {}", reason);
 }
 
-std::vector<uint32_t> PatchShader(const DeviceDispatch& dispatch, std::span<const uint32_t> game_code, std::span<const uint32_t> code)
+std::vector<uint32_t> PatchShader(const DeviceDispatch& dispatch, Shaders::Spirv::Code& game_code, std::span<const uint32_t> code)
 {
    return dispatch.motion_vectors ? Patch(*dispatch.motion_vectors, game_code, code) : std::vector<uint32_t>();
 }

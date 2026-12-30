@@ -873,7 +873,7 @@ def check_cost():
     folders = {"development": FOLDER} | dict(argument.split("=", 1) for argument in sys.argv[5:])
     alone = os.path.join(FOLDER, "alone")
     os.makedirs(alone, exist_ok=True)
-    for file in ("CostTest.exe", "MotionUniformVS.spv", "MotionPS.spv"):
+    for file in ("CostTest.exe", *(name + ".spv" for name in ("MotionUniformVS", "MotionPS", "QuadVS", "SaturatePS", "AsyncPS"))):
         shutil.copy2(os.path.join(FOLDER, file), alone)
     for folder in folders.values():
         set_output(folder, "SDR")

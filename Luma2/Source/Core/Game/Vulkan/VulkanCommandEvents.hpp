@@ -102,24 +102,28 @@ std::span<Value> MakeEditable(const Value*& values, uint32_t count)
 }
 
 // `stage`: the one it's used for, all it has an entry point for without it
-inline void NotifyShader(VkDevice device, const VkShaderModuleCreateInfo& info, std::optional<ShaderStage> stage = {})
+inline void NotifyShader(VkDevice device, Shaders::Spirv::Code& code, std::optional<ShaderStage> stage = {})
 {
    if (!Registry::GetVulkanEvents().on_create_shader)
       return;
-   const std::span code(reinterpret_cast<const uint8_t*>(info.pCode), info.codeSize);
    Shaders::StageSet stages;
    if (stage)
       stages.Set(*stage);
-   else if (const std::optional<Shaders::Spirv::Module> module = Shaders::Spirv::Reflect(code))
+   else if (const std::optional<Shaders::Spirv::Module>& module = code.GetModule())
       stages = module->stages;
    if (!stages.Any())
       return;
-   const uint32_t hash = Utils::Hash::CRC32(code);
    for (size_t i = 0; i < Shaders::STAGE_COUNT; i++)
    {
       if (stages.Has(ShaderStage(i)))
-         Notify(&Events::on_create_shader, device, ShaderStage(i), hash, code);
+         Notify(&Events::on_create_shader, device, ShaderStage(i), code.GetHash(), code.GetBytecode());
    }
+}
+
+inline void NotifyShader(VkDevice device, const VkShaderModuleCreateInfo& info, std::optional<ShaderStage> stage = {})
+{
+   Shaders::Spirv::Code code({reinterpret_cast<const uint8_t*>(info.pCode), info.codeSize});
+   NotifyShader(device, code, stage);
 }
 
 inline std::vector<VkBufferImageCopy2> Convert(const VkBufferImageCopy* regions, uint32_t count)

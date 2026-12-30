@@ -115,21 +115,20 @@ std::vector<VkGraphicsPipelineCreateInfo> EditPipelines(const DeviceDispatch& di
    return edited;
 }
 
-// `code` holds what changed. The motion vectors know the shader by the game's own code.
-VkShaderModuleCreateInfo PatchModule(const DeviceDispatch& dispatch, const VkShaderModuleCreateInfo& info, std::vector<uint32_t>& code)
+// `code` holds what changed. The motion vectors know the shader by the game's own code, `game`.
+VkShaderModuleCreateInfo PatchModule(const DeviceDispatch& dispatch, const VkShaderModuleCreateInfo& info, Shaders::Spirv::Code& game, std::vector<uint32_t>& code)
 {
    const std::span<const uint32_t> game_code(info.pCode, info.codeSize / sizeof(uint32_t));
    if (dispatch.upgrades)
-      code = Upgrades::PatchShader(*dispatch.upgrades, game_code);
+      code = Upgrades::PatchShader(*dispatch.upgrades, game);
    if (dispatch.motion_vectors)
    {
-      if (std::vector<uint32_t> invariant = Effects::MotionVectors::Vulkan::PatchShader(dispatch, game_code, code.empty() ? game_code : code); !invariant.empty())
+      if (std::vector<uint32_t> invariant = Effects::MotionVectors::Vulkan::PatchShader(dispatch, game, code.empty() ? game_code : code); !invariant.empty())
          code = std::move(invariant);
    }
    if (const Shaders::Patching::RayTracingPatcher patch = Shaders::Patching::GetOptions().patch_ray_tracing; patch && Shaders::Spirv::IsRayTracing(game_code))
    {
-      const uint32_t hash = Utils::Hash::CRC32({reinterpret_cast<const uint8_t*>(game_code.data()), game_code.size_bytes()});
-      if (std::optional<std::vector<uint32_t>> changed = patch(hash, code.empty() ? game_code : code))
+      if (std::optional<std::vector<uint32_t>> changed = patch(game.GetHash(), code.empty() ? game_code : code))
          code = std::move(*changed);
    }
    VkShaderModuleCreateInfo patched = info;
@@ -152,14 +151,15 @@ bool PatchInlineCode(const DeviceDispatch& dispatch, std::span<VkPipelineShaderS
 VkResult CreateShaderModule(const DeviceDispatch& dispatch, VkDevice device, const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks* allocator, VkShaderModule* module)
 {
    std::vector<uint32_t> code;
-   const VkShaderModuleCreateInfo patched = PatchModule(dispatch, *info, code);
+   Shaders::Spirv::Code game = Vk::GetCode(*info);
+   const VkShaderModuleCreateInfo patched = PatchModule(dispatch, *info, game, code);
    const VkResult result = dispatch.functions.CreateShaderModule(device, &patched, allocator, module);
    if (result != VK_SUCCESS)
       return result;
    if (dispatch.objects)
-      Vk::AddModule(*dispatch.objects, *module, *info);
-   Variants::OnCreateModule(dispatch, *module, *info);
-   NotifyShader(device, *info);
+      Vk::AddModule(*dispatch.objects, *module, game);
+   Variants::OnCreateModule(dispatch, *module, game);
+   NotifyShader(device, game);
    return result;
 }
 
@@ -175,12 +175,13 @@ void GetShaderModuleCreateInfoIdentifierEXT(const DeviceDispatch& dispatch, VkDe
 {
    // That of the module Luma makes of it: the driver only has pipelines in its cache with the patched code
    std::vector<uint32_t> code;
-   const VkShaderModuleCreateInfo patched = PatchModule(dispatch, *info, code);
+   Shaders::Spirv::Code game = Vk::GetCode(*info);
+   const VkShaderModuleCreateInfo patched = PatchModule(dispatch, *info, game, code);
    dispatch.functions.GetShaderModuleCreateInfoIdentifierEXT(device, &patched, identifier);
    const std::string_view name(reinterpret_cast<const char*>(identifier->identifier), identifier->identifierSize);
    if (dispatch.objects)
-      Vk::AddIdentifier(*dispatch.objects, name, *info);
-   Variants::OnIdentifyModule(dispatch, name, *info);
+      Vk::AddIdentifier(*dispatch.objects, name, game);
+   Variants::OnIdentifyModule(dispatch, name, game);
 }
 
 VkResult CreateGraphicsPipelines(const DeviceDispatch& dispatch, VkDevice device, VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo* infos,

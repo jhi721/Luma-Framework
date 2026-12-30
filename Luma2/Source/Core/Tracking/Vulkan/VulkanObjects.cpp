@@ -46,11 +46,10 @@ private:
 };
 
 // Null for code Luma can't read
-Shaders::Database::Shader* TrackCode(const VkShaderModuleCreateInfo& info)
+Shaders::Database::Shader* TrackCode(Shaders::Spirv::Code& code)
 {
-   const std::span bytecode(reinterpret_cast<const uint8_t*>(info.pCode), info.codeSize);
-   const std::optional<Shaders::Spirv::Module> reflected = Shaders::Spirv::Reflect(bytecode);
-   return reflected && reflected->stage ? &Shaders::Database::Track(nullptr, *reflected->stage, bytecode) : nullptr;
+   const std::optional<Shaders::Spirv::Module>& reflected = code.GetModule();
+   return reflected && reflected->stage ? &Shaders::Database::Track(nullptr, *reflected->stage, code) : nullptr;
 }
 
 Shaders::Database::Shader* FindIdentified(const Objects& objects, const VkPipelineShaderStageCreateInfo& stage)
@@ -75,8 +74,11 @@ void AddStage(Objects& objects, Pipeline& pipeline, const VkPipelineShaderStageC
       if (const std::shared_ptr<Shaders::Database::Shader*> module = objects.modules.Find(info.module))
          shader = *module;
    }
-   else if (const VkShaderModuleCreateInfo* code = GetInlineCode(info))
-      shader = TrackCode(*code);
+   else if (const VkShaderModuleCreateInfo* inline_code = GetInlineCode(info))
+   {
+      Shaders::Spirv::Code code = GetCode(*inline_code);
+      shader = TrackCode(code);
+   }
    else
       shader = FindIdentified(objects, info);
    if (const auto* heap_mappings = FindInChain<VkShaderDescriptorSetAndBindingMappingInfoEXT>(info.pNext, VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT))
@@ -248,13 +250,12 @@ void OnDestroyDevice(VkDevice device)
       Release(*dispatch, dispatch->functions.DestroyRenderPass, render_pass.resumed);
       return true;
    });
-   for (Table<Pipeline>* pipelines : {&dispatch->objects->pipelines, &dispatch->objects->shader_objects})
-   {
-      pipelines->RemoveIf([](const Pipeline& pipeline) {
-         ReleaseShaders(pipeline);
-         return true;
-      });
-   }
+   const auto release = [](const Pipeline& pipeline) {
+      ReleaseShaders(pipeline);
+      return true;
+   };
+   dispatch->objects->pipelines.RemoveIf(release);
+   dispatch->objects->shader_objects.RemoveIf(release);
    // Views of the trace may keep its buffers
    {
       std::unique_lock lock(dispatch->objects->mapped->mutex);
@@ -1298,12 +1299,17 @@ std::array<uint32_t, Shaders::STAGE_COUNT> GetShaderHashes(const Objects& object
    return hashes;
 }
 
-void AddModule(Objects& objects, VkShaderModule module, const VkShaderModuleCreateInfo& info)
+Shaders::Spirv::Code GetCode(const VkShaderModuleCreateInfo& info)
 {
-   Shaders::Database::Shader* shader = TrackCode(info);
+   return Shaders::Spirv::Code({reinterpret_cast<const uint8_t*>(info.pCode), info.codeSize});
+}
+
+void AddModule(Objects& objects, VkShaderModule module, Shaders::Spirv::Code& code)
+{
+   Shaders::Database::Shader* shader = TrackCode(code);
    if (!shader)
    {
-      objects.ray_modules.Add(module, std::make_shared<uint32_t>(Utils::Hash::CRC32({reinterpret_cast<const uint8_t*>(info.pCode), info.codeSize})));
+      objects.ray_modules.Add(module, std::make_shared<uint32_t>(code.GetHash()));
       return;
    }
    shader->objects++;
@@ -1318,9 +1324,9 @@ void RemoveModule(Objects& objects, VkShaderModule module)
    objects.ray_modules.Remove(module);
 }
 
-void AddIdentifier(Objects& objects, std::string_view identifier, const VkShaderModuleCreateInfo& info)
+void AddIdentifier(Objects& objects, std::string_view identifier, Shaders::Spirv::Code& code)
 {
-   Shaders::Database::Shader* shader = TrackCode(info);
+   Shaders::Database::Shader* shader = TrackCode(code);
    if (!shader)
       return;
    std::unique_lock lock(objects.identified_mutex);

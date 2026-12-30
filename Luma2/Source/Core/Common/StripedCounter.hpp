@@ -10,6 +10,16 @@ namespace Luma {
 class StripedCounter
 {
 public:
+   static constexpr size_t STRIPES = 16;
+
+   // The calling thread's, for other counters too
+   static size_t GetStripe()
+   {
+      static std::atomic<uint32_t> next = 0;
+      thread_local const size_t stripe = next.fetch_add(1, std::memory_order_relaxed) % STRIPES;
+      return stripe;
+   }
+
    // Not a locked instruction, which is slow after a write to write-combined memory: when more threads than stripes count at once, some
    // of it is lost
    void Add()
@@ -32,15 +42,6 @@ private:
       std::atomic<uint32_t> count = 0;
       std::array<uint8_t, 64 - sizeof(count)> padding = {};
    };
-
-   static constexpr size_t STRIPES = 16;
-
-   static size_t GetStripe()
-   {
-      static std::atomic<uint32_t> next = 0;
-      thread_local const size_t stripe = next.fetch_add(1, std::memory_order_relaxed) % STRIPES;
-      return stripe;
-   }
 
    std::array<Stripe, STRIPES> stripes;
 };

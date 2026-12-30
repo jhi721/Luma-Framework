@@ -13,6 +13,8 @@
 #include <string>
 #include <string_view>
 
+#include "Common/StripedCounter.hpp"
+
 // What the game does with its API, for porting research: a report of the API's own (D3D12Stats, VulkanStats) and what they share
 namespace Luma {
 namespace Trace {
@@ -47,8 +49,8 @@ public:
    {
    }
 
-   // Any thread
-   void Add(Counter counter, uint64_t value) { current[size_t(counter)].fetch_add(value, std::memory_order_relaxed); }
+   // Any thread. Nothing is lost when several threads have one stripe.
+   void Add(Counter counter, uint64_t value) { stripes[StripedCounter::GetStripe()].current[size_t(counter)].fetch_add(value, std::memory_order_relaxed); }
 
    // The rest is under the report's mutex
 
@@ -60,7 +62,9 @@ public:
       recording_threads.clear();
       for (size_t i = 0; i < COUNT; i++)
       {
-         const uint64_t value = current[i].exchange(0, std::memory_order_relaxed);
+         uint64_t value = 0;
+         for (Stripe& stripe : stripes)
+            value += stripe.current[i].exchange(0, std::memory_order_relaxed);
          totals[i] += value;
          maxima[i] = std::max(maxima[i], value);
       }
@@ -83,8 +87,14 @@ public:
    }
 
 private:
+   // This frame's, on cache lines that few threads write to: every draw and bind counts here
+   struct alignas(64) Stripe
+   {
+      std::array<std::atomic<uint64_t>, COUNT> current = {};
+   };
+
    std::array<std::string_view, COUNT> names;
-   std::array<std::atomic<uint64_t>, COUNT> current = {};
+   std::array<Stripe, StripedCounter::STRIPES> stripes;
    std::set<uint32_t> recording_threads; // This frame
    std::array<uint64_t, COUNT> totals = {};
    std::array<uint64_t, COUNT> maxima = {};

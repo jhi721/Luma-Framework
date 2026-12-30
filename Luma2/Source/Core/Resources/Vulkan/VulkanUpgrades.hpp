@@ -12,6 +12,7 @@
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 #include "Resources/ResourceChains.hpp"
 #include "Resources/ResourceUpgrades.hpp"
+#include "Shaders/ShaderSpirv.hpp"
 #include "Utils/Vulkan/VulkanArena.hpp"
 
 // Texture upgrades on Vulkan. An image the rules pick is created in the upgraded format itself: its memory requirements are asked for after
@@ -174,6 +175,7 @@ private:
 
 // The code with the storage images of upgraded formats declared without one. Empty to use it as it is.
 std::vector<uint32_t> PatchShader(DeviceState& state, std::span<const uint32_t> code);
+std::vector<uint32_t> PatchShader(DeviceState& state, Shaders::Spirv::Code& code);
 // The same for the code that stages have in place of a module. False when they stay.
 bool PatchInlineCode(DeviceState& state, std::span<VkPipelineShaderStageCreateInfo> stages, Utils::Vulkan::Arena& arena);
 

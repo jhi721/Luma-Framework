@@ -470,18 +470,18 @@ void CheckLumaSpace(const Shader& shader)
 #endif
 
 namespace {
-Shader& FindOrAdd(ShaderStage stage, std::span<const uint8_t> bytecode, uint32_t hash)
+// `spirv`: null for D3D's
+Shader& FindOrAdd(ShaderStage stage, std::span<const uint8_t> bytecode, uint32_t hash, Spirv::Code* spirv)
 {
    if (Shader* shader = Find(hash))
       return *shader;
    auto added = std::make_unique<Shader>();
    added->hash = hash;
    added->stage = stage;
-   const bool is_spirv = Spirv::IsSpirv(bytecode);
-   std::optional<Spirv::Module> module = is_spirv ? Spirv::Reflect(bytecode) : std::nullopt;
+   std::optional<Spirv::Module> module = spirv ? spirv->GetModule() : std::nullopt;
    added->stages = module ? module->stages : StageSet();
    added->stages.Set(stage);
-   added->target = is_spirv ? Spirv::GetTarget(stage) : Container::GetTarget(bytecode);
+   added->target = spirv ? Spirv::GetTarget(stage) : Container::GetTarget(bytecode);
    added->size = uint32_t(bytecode.size());
    added->name = GetName(hash);
    added->draw_callback = Game::Registry::FindDrawCallback(hash) != nullptr || Game::Registry::FindD3D12DrawCallback(hash) != nullptr ||
@@ -493,7 +493,7 @@ Shader& FindOrAdd(ShaderStage stage, std::span<const uint8_t> bytecode, uint32_t
       added->bytecode = KeepCode(hash, bytecode);
 #endif
 #if DEVELOPMENT
-   if (is_spirv)
+   if (spirv)
       ReflectSpirv(*added, std::move(module));
    else
    {
@@ -508,28 +508,41 @@ Shader& FindOrAdd(ShaderStage stage, std::span<const uint8_t> bytecode, uint32_t
 #endif
    return Add(std::move(added));
 }
-} // namespace
 
-Shader& Track(Store* store, ShaderStage stage, std::span<const uint8_t> bytecode)
+Shader& TrackFor(Store* store, Shader& kept)
 {
-   const uint32_t hash = Utils::Hash::CRC32(bytecode);
-   Shader& kept = FindOrAdd(stage, bytecode, hash);
    if (!store)
       return kept;
    // The game's sync patch runs in this creation call
    Patching::TrackShader(*store, kept);
 #if DEVELOPMENT
    // Replacements compiled before the game created their original are checked now
-   for (const Variants::Variant& variant : Variants::GetVariants(*store, hash))
+   for (const Variants::Variant& variant : Variants::GetVariants(*store, kept.hash))
    {
       if (!variant.compiled)
          continue;
-      Signatures::Check(hash, kept.stage, store->api, kept.signature, variant.compiled->bytecode, variant.file);
-      if (const std::string errors = Invariants::CheckVariant(store->api, hash, variant.file, *variant.compiled); !errors.empty())
-         Variants::Reject(*store, hash, variant.source, errors);
+      Signatures::Check(kept.hash, kept.stage, store->api, kept.signature, variant.compiled->bytecode, variant.file);
+      if (const std::string errors = Invariants::CheckVariant(store->api, kept.hash, variant.file, *variant.compiled); !errors.empty())
+         Variants::Reject(*store, kept.hash, variant.source, errors);
    }
 #endif
    return kept;
+}
+} // namespace
+
+Shader& Track(Store* store, ShaderStage stage, std::span<const uint8_t> bytecode)
+{
+   if (Spirv::IsSpirv(bytecode))
+   {
+      Spirv::Code code(bytecode);
+      return Track(store, stage, code);
+   }
+   return TrackFor(store, FindOrAdd(stage, bytecode, Utils::Hash::CRC32(bytecode), nullptr));
+}
+
+Shader& Track(Store* store, ShaderStage stage, Spirv::Code& code)
+{
+   return TrackFor(store, FindOrAdd(stage, code.GetBytecode(), code.GetHash(), &code));
 }
 
 std::vector<const Shader*> GetShaders()

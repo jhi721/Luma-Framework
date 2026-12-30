@@ -90,9 +90,9 @@ void OnDestroyDevice(VkDevice device);
 
 // ---- The game's calls, any thread ----
 
-void OnCreateModule(const DeviceDispatch& dispatch, VkShaderModule module, const VkShaderModuleCreateInfo& info);
+void OnCreateModule(const DeviceDispatch& dispatch, VkShaderModule module, Spirv::Code& code);
 // Pipelines can name the shader by it in place of the code
-void OnIdentifyModule(const DeviceDispatch& dispatch, std::string_view identifier, const VkShaderModuleCreateInfo& info);
+void OnIdentifyModule(const DeviceDispatch& dispatch, std::string_view identifier, Spirv::Code& code);
 void OnCreateSetLayout(const DeviceDispatch& dispatch, VkDescriptorSetLayout layout, const VkDescriptorSetLayoutCreateInfo& info);
 void OnDestroySetLayout(const DeviceDispatch& dispatch, VkDescriptorSetLayout layout);
 void OnCreatePipelineLayout(const DeviceDispatch& dispatch, VkPipelineLayout layout, const VkPipelineLayoutCreateInfo& info);

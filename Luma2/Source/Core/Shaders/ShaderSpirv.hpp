@@ -13,6 +13,7 @@
 #include "Shaders/ShaderCompiler.hpp"
 #include "Shaders/ShaderContainer.hpp"
 #include "Shaders/ShaderStages.hpp"
+#include "Utils/Hash.hpp"
 
 namespace Luma {
 namespace Shaders {
@@ -83,6 +84,40 @@ std::span<const uint32_t> GetWords(std::span<const uint8_t> bytecode);
 bool IsSpirv(std::span<const uint8_t> bytecode);
 // With the first entry point of `stage`, or of any. Empty for bytecode that isn't SPIR-V or is cut short, and without that entry point.
 std::optional<Module> Reflect(std::span<const uint8_t> bytecode, std::optional<ShaderStage> stage = {});
+
+// A module's code on its way through the features that look at a new one: its hash and what it declares are found out once, when the first asks.
+// For one thread, while the game's code lives.
+class Code
+{
+public:
+   explicit Code(std::span<const uint8_t> bytecode)
+       : bytecode(bytecode)
+   {
+   }
+
+   std::span<const uint8_t> GetBytecode() const { return bytecode; }
+
+   uint32_t GetHash()
+   {
+      if (!hash)
+         hash = Utils::Hash::CRC32(bytecode);
+      return *hash;
+   }
+
+   // As Reflect without a stage
+   const std::optional<Module>& GetModule()
+   {
+      if (!module)
+         module.emplace(Reflect(bytecode));
+      return *module;
+   }
+
+private:
+   std::span<const uint8_t> bytecode;
+   std::optional<uint32_t> hash;
+   std::optional<std::optional<Module>> module;
+};
+
 // The code with its storage images of `formats` (SpvImageFormat) declared without a format, so they fit views of any other. Empty when it has
 // none, an error when the result wouldn't be valid. What they write to an r11f_g11f_b10f one stays in its range, at least 0, finite and with an alpha of 1,
 // unless `keeps_range` is off.

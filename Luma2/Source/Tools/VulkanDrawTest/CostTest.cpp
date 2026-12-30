@@ -39,6 +39,7 @@ constexpr uint32_t SIZE = 64, IMAGES = 4, MAX_THREADS = 8;
 constexpr uint32_t DESCRIPTORS = 2 + IMAGES; // Of a set
 constexpr uint32_t KEPT_SETS = 4096; // No frame changes them, like a game's materials. They make the tables as large as in a game.
 constexpr uint32_t LAYOUTS = 32; // Of the mixed sets, one for each combination of the other stages with the fragment one
+constexpr uint32_t PIPELINES = 256; // That the threads bind in turns, as many as a game's frame has
 constexpr VkDeviceSize SLOT = 256; // The constants of a draw
 constexpr VkFormat COLOR = VK_FORMAT_R32_SFLOAT, DEPTH = VK_FORMAT_D32_SFLOAT;
 
@@ -196,6 +197,8 @@ enum Phase : uint32_t
    MixedWrite, // With samplers, which Luma upgrades
    MixedBind, // The first one since the write
    States, // Five of Vulkan 1.3's dynamic states, set in turns
+   BindPipeline, // Of PIPELINES, half of which have a shader that the module patched
+   BindFewPipelines, // The same few of them again and again
    Draw, // Again and again with the same state
    BoundDraw, // With a set and a dynamic offset of its own
    StateDraw, // With a viewport and a scissor of its own
@@ -203,7 +206,7 @@ enum Phase : uint32_t
    PHASES
 };
 
-constexpr const char* PHASE_NAMES[PHASES] = {"reset", "allocate", "write", "write_one", "template", "mixed_alloc", "mixed_write", "mixed_bind", "states", "draw", "bound_draw", "state_draw", "push_draw"};
+constexpr const char* PHASE_NAMES[PHASES] = {"reset", "allocate", "write", "write_one", "template", "mixed_alloc", "mixed_write", "mixed_bind", "states", "bind_pipe", "bind_few", "draw", "bound_draw", "state_draw", "push_draw"};
 constexpr uint32_t DRAWING_PHASES = PHASES - Draw;
 
 // Starts each phase on all the threads at once. It spins, as waking a thread takes as long as some phases.
@@ -263,6 +266,7 @@ struct Test
    std::array<VkPipelineLayout, LAYOUTS> mixed_layouts = {};
    VkSampler sampler = VK_NULL_HANDLE;
    VkPipeline pipeline = VK_NULL_HANDLE, push_pipeline = VK_NULL_HANDLE;
+   std::array<VkPipeline, PIPELINES> pipelines = {};
    VkDescriptorUpdateTemplate update_template = VK_NULL_HANDLE;
    VkBuffer vertices = VK_NULL_HANDLE;
    Buffer indices, uniforms, storage;
@@ -330,6 +334,33 @@ VkPipeline CreateScenePipeline(VkPipelineLayout layout)
    state.depth_stencil.depthCompareOp = VK_COMPARE_OP_LESS;
    state.info.pNext = &rendering;
    return state.Create();
+}
+
+// Each with a depth bias of its own, so that no two are alike
+void CreatePipelines(Test& test)
+{
+   constexpr VkVertexInputBindingDescription BINDING = {0, sizeof(float) * 2, VK_VERTEX_INPUT_RATE_VERTEX};
+   constexpr VkVertexInputAttributeDescription ATTRIBUTE = {0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
+   const VkPipelineRenderingCreateInfo rendering = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &COLOR, .depthAttachmentFormat = DEPTH};
+   const VkPipelineLayout layout = CreatePipelineLayout({}, {VK_SHADER_STAGE_VERTEX_BIT, 0, 32});
+   const VkShaderModule vertex = LoadShader("QuadVS"), patched = LoadShader("SaturatePS"), other = LoadShader("AsyncPS");
+   for (uint32_t i = 0; i < PIPELINES; i++)
+   {
+      const bool is_patched = i & 1;
+      GraphicsPipelineState state(layout, VK_NULL_HANDLE, GetStage(VK_SHADER_STAGE_VERTEX_BIT, vertex, "QuadVS"),
+         GetStage(VK_SHADER_STAGE_FRAGMENT_BIT, is_patched ? patched : other, is_patched ? "SaturatePS" : "AsyncPS"));
+      state.vertex_input.vertexBindingDescriptionCount = state.vertex_input.vertexAttributeDescriptionCount = 1;
+      state.vertex_input.pVertexBindingDescriptions = &BINDING;
+      state.vertex_input.pVertexAttributeDescriptions = &ATTRIBUTE;
+      state.rasterization.depthBiasEnable = VK_TRUE;
+      state.rasterization.depthBiasConstantFactor = float(i + 1);
+      state.info.pNext = &rendering;
+      test.pipelines[i] = state.Create();
+   }
+   std::array<VkPipeline, PIPELINES> sorted = test.pipelines;
+   std::ranges::sort(sorted);
+   Report(std::ranges::adjacent_find(sorted) == sorted.end(), "the pipelines have handles of their own");
 }
 
 // In the GPU's memory: the motion vectors do more work for what the CPU could write each frame
@@ -424,6 +455,7 @@ void CreateTest(Test& test, uint32_t family)
    CreateLayouts(test);
    test.pipeline = CreateScenePipeline(test.layout);
    test.push_pipeline = CreateScenePipeline(test.push_layout);
+   CreatePipelines(test);
    test.color = CreateBoundImage(GetImageInfo(SIZE, SIZE, COLOR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
    test.color_view = CreateView(test.color, COLOR);
    test.depth = CreateBoundImage(GetImageInfo(SIZE, SIZE, DEPTH, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
@@ -653,6 +685,16 @@ void RecordFrame(const Test& test, Worker& worker, Kind kind, Barrier& barrier)
          default: vkCmdSetDepthCompareOp(commands, enable ? VK_COMPARE_OP_LESS : VK_COMPARE_OP_ALWAYS);
          }
       }
+   });
+   // Not in the order they were made in, and the threads don't bind the same one at once
+   run(BindPipeline, [&] {
+      for (uint32_t i = 0; i < operations; i++)
+         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, test.pipelines[(worker.first_slot + i * 37) % PIPELINES]);
+   });
+   run(BindFewPipelines, [&] {
+      constexpr uint32_t FEW = 8;
+      for (uint32_t i = 0; i < operations; i++)
+         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, test.pipelines[i % FEW * 37 % PIPELINES]);
    });
    vkCmdEndRendering(commands);
    End(commands);

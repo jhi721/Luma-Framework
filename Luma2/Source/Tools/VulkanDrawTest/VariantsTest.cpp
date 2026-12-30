@@ -259,6 +259,18 @@ void TestSharedHandle(Test& test, PresentLayerSharePipelines share)
    Expect("the pipeline after one of them is destroyed", test.Run([&](VkCommandBuffer commands) { test.Dispatch(commands, first); }), REPLACED);
 }
 
+void TestCaches(Test& test, HMODULE luma)
+{
+   std::array<VkComputePipelineCreateInfo, 3> infos = {};
+   for (size_t i = 0; const char* name : {"ReplacedCS", "PlainCS", "SharedCS"})
+      infos[i++] = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = GetStage(VK_SHADER_STAGE_COMPUTE_BIT, LoadShader(name), name), .layout = i == 1 ? test.other_layout : test.layout};
+   char error[256] = {};
+   Get<void (*)(VkDevice, const VkComputePipelineCreateInfo*, const char*, const char*, char*, size_t)>(luma, "LumaVariantsThreads")(device, infos.data(), "ReplacedCS", "SharedCS", error, sizeof(error));
+   Report(!error[0], "what threads find while others make and destroy pipelines, and variants come and go", error);
+   const char* const changed = Get<const char* (*)(VkDevice, const char*, const char*)>(luma, "LumaVariantsUnchanged")(device, "SharedCS", "EmptyCS");
+   Report(!changed, "publications that change nothing, and a shader that isn't patched", changed ? changed : "");
+}
+
 void TestEntryPoints(Test& test, HMODULE luma, VkPipelineLayout layout)
 {
    const VkShaderModule module = LoadShader("Both");
@@ -1020,6 +1032,7 @@ int main(int argc, char** argv)
    TestThreads(test);
    TestPatch(test);
    TestSharedHandle(test, share);
+   TestCaches(test, luma);
    TestEntryPoints(test, luma, empty_layout);
    if (identifiers)
       TestIdentifiers(luma, empty_layout);

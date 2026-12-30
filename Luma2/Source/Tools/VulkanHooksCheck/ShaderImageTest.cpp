@@ -139,6 +139,11 @@ std::string ShowCode(const uint32_t* code)
    return code[0] == SPIRV_MAGIC ? std::string(reinterpret_cast<const char*>(code) + EXTENSION_VENDOR, 3) : std::to_string(code[0]);
 }
 
+std::string ShowCode(const Shaders::Spirv::Code& code)
+{
+   return ShowCode(reinterpret_cast<const uint32_t*>(code.GetBytecode().data()));
+}
+
 std::string ShowStage(const VkPipelineShaderStageCreateInfo& stage)
 {
    const auto* const code = Utils::Vulkan::FindInChain<VkShaderModuleCreateInfo>(stage.pNext, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
@@ -330,9 +335,9 @@ const Options& GetOptions()
 
 namespace Variants {
 namespace Vulkan {
-void OnCreateModule(const DeviceDispatch&, VkShaderModule, const VkShaderModuleCreateInfo& info)
+void OnCreateModule(const DeviceDispatch&, VkShaderModule, Spirv::Code& code)
 {
-   Tell("variants.module({})", ShowCode(info.pCode));
+   Tell("variants.module({})", ShowCode(code));
 }
 
 bool KeepModule(const DeviceDispatch&, VkShaderModule module, const VkAllocationCallbacks*)
@@ -341,9 +346,9 @@ bool KeepModule(const DeviceDispatch&, VkShaderModule module, const VkAllocation
    return fake.keeps;
 }
 
-void OnIdentifyModule(const DeviceDispatch&, std::string_view name, const VkShaderModuleCreateInfo& info)
+void OnIdentifyModule(const DeviceDispatch&, std::string_view name, Spirv::Code& code)
 {
-   Tell("variants.identify({}, {})", name, ShowCode(info.pCode));
+   Tell("variants.identify({}, {})", name, ShowCode(code));
 }
 
 void OnCreatePipeline(const DeviceDispatch&, VkPipeline pipeline, const VkGraphicsPipelineCreateInfo& info)
@@ -427,9 +432,9 @@ void OnDestroy(const DeviceDispatch&, VkShaderEXT)
 namespace Effects {
 namespace MotionVectors {
 namespace Vulkan {
-std::vector<uint32_t> PatchShader(const DeviceDispatch&, std::span<const uint32_t> game_code, std::span<const uint32_t> code)
+std::vector<uint32_t> PatchShader(const DeviceDispatch&, Shaders::Spirv::Code& game_code, std::span<const uint32_t> code)
 {
-   Tell("motion.patch({}, {})", ShowCode(game_code.data()), ShowCode(code.data()));
+   Tell("motion.patch({}, {})", ShowCode(game_code), ShowCode(code.data()));
    return fake.patches ? std::vector<uint32_t>{code[0] + 100, 0, 0} : std::vector<uint32_t>();
 }
 
@@ -541,6 +546,12 @@ std::vector<uint32_t> PatchShader(DeviceState&, std::span<const uint32_t> code)
 {
    Tell("upgrades.patch({})", ShowCode(code.data()));
    return fake.patches ? std::vector<uint32_t>{code[0] + 10, 0} : std::vector<uint32_t>();
+}
+
+std::vector<uint32_t> PatchShader(DeviceState& state, Shaders::Spirv::Code& code)
+{
+   const std::span<const uint8_t> bytecode = code.GetBytecode();
+   return PatchShader(state, {reinterpret_cast<const uint32_t*>(bytecode.data()), bytecode.size() / sizeof(uint32_t)});
 }
 
 bool PatchInlineCode(DeviceState&, std::span<VkPipelineShaderStageCreateInfo> stages, Utils::Vulkan::Arena&)
@@ -667,9 +678,14 @@ const VkShaderModuleCreateInfo* GetInlineCode(const VkPipelineShaderStageCreateI
    return static_cast<const VkShaderModuleCreateInfo*>(stage.pNext);
 }
 
-void AddModule(Objects&, VkShaderModule, const VkShaderModuleCreateInfo& info)
+Shaders::Spirv::Code GetCode(const VkShaderModuleCreateInfo& info)
 {
-   Tell("track.module({})", ShowCode(info.pCode));
+   return Shaders::Spirv::Code({reinterpret_cast<const uint8_t*>(info.pCode), info.codeSize});
+}
+
+void AddModule(Objects&, VkShaderModule, Shaders::Spirv::Code& code)
+{
+   Tell("track.module({})", ShowCode(code));
 }
 
 void RemoveModule(Objects&, VkShaderModule)
@@ -677,9 +693,9 @@ void RemoveModule(Objects&, VkShaderModule)
    Tell("track.forget_module");
 }
 
-void AddIdentifier(Objects&, std::string_view name, const VkShaderModuleCreateInfo& info)
+void AddIdentifier(Objects&, std::string_view name, Shaders::Spirv::Code& code)
 {
-   Tell("track.identifier({}, {})", name, ShowCode(info.pCode));
+   Tell("track.identifier({}, {})", name, ShowCode(code));
 }
 
 void AddPipeline(Objects& objects, VkPipeline pipeline, const VkGraphicsPipelineCreateInfo& info, bool dynamic_rects)

@@ -5,6 +5,7 @@
 #include <format>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <unordered_map>
 #include <utility>
@@ -124,17 +125,18 @@ void Update(Store& store, Source source, std::vector<Variant> changed, std::span
       return;
    State& state = store.variants;
    std::scoped_lock publishing(state.publish_mutex);
+   bool differs = false; // Most of a patcher's shaders aren't patched, and had no variant
    {
       std::scoped_lock lock(state.mutex);
-      const auto drop = [&](uint32_t hash) -> std::shared_ptr<const CompiledShader> {
+      const auto drop = [&](uint32_t hash) -> std::optional<Variant> {
          const auto it = state.by_hash.find(hash);
          if (it == state.by_hash.end())
-            return nullptr;
-         std::shared_ptr<const CompiledShader> previous;
+            return std::nullopt;
+         std::optional<Variant> previous;
          for (const Variant& variant : it->second)
          {
             if (variant.source == source)
-               previous = variant.compiled;
+               previous = variant;
          }
          std::erase_if(it->second, [source](const Variant& variant) { return variant.source == source; });
          if (it->second.empty())
@@ -142,20 +144,24 @@ void Update(Store& store, Source source, std::vector<Variant> changed, std::span
          return previous;
       };
       for (const uint32_t hash : removed)
-         drop(hash);
+         differs |= drop(hash).has_value();
       for (Variant& variant : changed)
       {
          variant.source = source;
          // The same bytes as before are the same compiled shader: nothing is recreated from it
-         if (const std::shared_ptr<const CompiledShader> previous = drop(variant.hash);
-            previous && (variant.failed || (variant.compiled && variant.compiled->bytecode == previous->bytecode && variant.compiled->requests == previous->requests)))
-            variant.compiled = previous;
+         const std::optional<Variant> previous = drop(variant.hash);
+         if (previous && previous->compiled &&
+            (variant.failed || (variant.compiled && variant.compiled->bytecode == previous->compiled->bytecode && variant.compiled->requests == previous->compiled->requests)))
+            variant.compiled = previous->compiled;
+         differs |= !previous || variant.compiled != previous->compiled || variant.priority != previous->priority || variant.file != previous->file ||
+            variant.messages != previous->messages || variant.failed != previous->failed || variant.rejected != previous->rejected;
          std::vector<Variant>& list = state.by_hash[variant.hash];
          list.push_back(std::move(variant));
          std::ranges::stable_sort(list, std::ranges::greater(), &Variant::priority);
       }
    }
-   BumpGeneration(state);
+   if (differs)
+      BumpGeneration(state);
 }
 
 void Reject(Store& store, uint32_t hash, Source source, std::string_view reason)

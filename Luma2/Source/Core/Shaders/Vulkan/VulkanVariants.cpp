@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <deque>
 #include <expected>
 #include <format>
 #include <map>
@@ -16,9 +17,11 @@
 #include <utility>
 #include <vector>
 
+#include "Common/LookupCache.hpp"
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectorsModule.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/Vulkan/VulkanAddressExtension.hpp"
+#include "Hooks/Vulkan/VulkanTable.hpp"
 #include "Log/Log.hpp"
 #include "Resources/Vulkan/VulkanUpgrades.hpp"
 #include "Settings/Settings.hpp"
@@ -163,6 +166,7 @@ struct Formatted
 {
    const Built* base = nullptr;
    std::shared_ptr<const Built> built;
+   const Formatted* last = nullptr; // The one made before
 };
 
 // What a pipeline is made with besides the game's own state
@@ -211,14 +215,14 @@ struct GamePipeline
    std::vector<ObjectId> kept;
    Model model = Model::Sets;
    LumaLayoutResult luma; // Without a layout for Heaps
-   std::atomic<std::shared_ptr<const Built>> built; // What binds take, null for the game's
+   std::atomic<const std::shared_ptr<const Built>*> built = nullptr; // What binds take, of `made`. Null for the game's.
    std::atomic<bool> failed = false; // Its replaced shaders couldn't be built
    bool lost_logged = false; // MakeFormatted: tried again at each bind. With `mutex`.
 
    // Of a graphics one, to know the passes it draws in. Null and empty for one that couldn't be copied: it's taken to fit.
    const std::string* game_pass = nullptr;
    uint32_t subpass = 0;
-   std::atomic<std::shared_ptr<const std::vector<Formatted>>> formatted; // Null until a pass needs one
+   std::atomic<const Formatted*> formatted = nullptr; // The last one of `made_formatted`. Null until a pass needs one.
 
    std::mutex mutex; // Held while a variant is made
    Key current; // What `built` (or none) was chosen for
@@ -226,8 +230,10 @@ struct GamePipeline
    // By what they are bound in place of (null for the game's). The errors too: it isn't tried again.
    std::vector<std::pair<const Built*, std::expected<std::shared_ptr<const Built>, std::string>>> unblended;
 #endif
-   // Every one made, until the game destroys its own: command buffers recorded with them may be submitted again
-   std::vector<std::shared_ptr<const Built>> made;
+   // Every one made, until the game destroys its own: command buffers recorded with them may be submitted again. Binds read them without a lock, so
+   // they stay where they are.
+   std::deque<std::shared_ptr<const Built>> made;
+   std::deque<Formatted> made_formatted; // Until this dies: GetStats reads them too
    bool destroyed = false;
 
    // With its targets and blending. Null when it couldn't be copied.
@@ -280,8 +286,8 @@ struct DeviceState
    std::unordered_map<uint64_t, GameLayout> layouts;
    SharedTable<const VkDescriptorSetLayoutCreateFlags> set_layouts; // Those with flags
    std::shared_mutex pipelines_mutex;
-   SharedTable<GamePipeline> pipelines;
-   SharedTable<Library> libraries;
+   SharedTable<Library> libraries; // With `pipelines_mutex`
+   Hooks::Vulkan::Table<GamePipeline, 1024> pipelines;
 
    std::unique_ptr<DeviceSets> luma_sets; // Null when the device can't have them
    std::string luma_error; // Why
@@ -793,13 +799,12 @@ std::expected<Created, std::string> CreateOutput(DeviceState& state, const GameP
 }
 
 // `base` (null for the game's) for other formats, null if it wasn't made yet
-std::shared_ptr<const Built> FindFormatted(const GamePipeline& pipeline, const Built* base, const TargetFormats& formats)
+const std::shared_ptr<const Built>* FindFormatted(const GamePipeline& pipeline, const Built* base, const TargetFormats& formats)
 {
-   const std::shared_ptr<const std::vector<Formatted>> made = pipeline.formatted.load();
-   for (const Formatted& entry : made ? std::span(*made) : std::span<const Formatted>())
+   for (const Formatted* entry = pipeline.formatted.load(std::memory_order_acquire); entry; entry = entry->last)
    {
-      if (entry.base == base && entry.built->formats == &formats)
-         return entry.built;
+      if (entry->base == base && entry->built->formats == &formats)
+         return &entry->built;
    }
    return nullptr;
 }
@@ -807,8 +812,8 @@ std::shared_ptr<const Built> FindFormatted(const GamePipeline& pipeline, const B
 // The same, made if it wasn't yet. Null when the driver refuses even one that draws nothing. With the pipeline's mutex held.
 std::shared_ptr<const Built> MakeFormatted(DeviceState& state, GamePipeline& pipeline, const std::shared_ptr<const Built>& base, const TargetFormats& formats)
 {
-   if (std::shared_ptr<const Built> made = FindFormatted(pipeline, base.get(), formats))
-      return made;
+   if (const std::shared_ptr<const Built>* const made = FindFormatted(pipeline, base.get(), formats))
+      return *made;
    if (pipeline.destroyed)
       return base;
    Built next = base ? *base : Built();
@@ -836,11 +841,8 @@ std::shared_ptr<const Built> MakeFormatted(DeviceState& state, GamePipeline& pip
    }
    next.handle = created->handle;
    next.library = created->library;
-   const std::shared_ptr<const std::vector<Formatted>> made = pipeline.formatted.load();
-   auto list = made ? std::make_shared<std::vector<Formatted>>(*made) : std::make_shared<std::vector<Formatted>>();
-   const std::shared_ptr<const Built> built = pipeline.made.emplace_back(std::make_shared<const Built>(std::move(next)));
-   list->push_back({base.get(), built});
-   pipeline.formatted = std::move(list);
+   const std::shared_ptr<const Built>& built = pipeline.made.emplace_back(std::make_shared<const Built>(std::move(next)));
+   pipeline.formatted = &pipeline.made_formatted.emplace_back(base.get(), built, pipeline.formatted);
    return built;
 }
 
@@ -868,11 +870,11 @@ bool Apply(DeviceState& state, GamePipeline& pipeline)
    if (Same(next.compiled, pipeline.current))
       return true;
    pipeline.current = next.compiled;
-   std::shared_ptr<const Built> built; // Null for the game's
+   const std::shared_ptr<const Built>* built = nullptr; // Null for the game's
    bool worked = true;
    const auto fits = [&](const std::shared_ptr<const Built>& made) { return !made->formats && !made->unblended && Same(made->compiled, next.compiled); };
    if (const auto made = std::ranges::find_if(pipeline.made, fits); made != pipeline.made.end())
-      built = *made;
+      built = &*made;
    else if (!IsEmpty(next.compiled))
    {
       std::expected<std::vector<Texture>, std::string> textures = GetTextures(next.compiled);
@@ -896,7 +898,7 @@ bool Apply(DeviceState& state, GamePipeline& pipeline)
          if (next.reads_luma && next.model == Model::Heaps)
             state.uses_push_data = true;
          next.textures = std::move(*textures);
-         built = pipeline.made.emplace_back(std::make_shared<const Built>(std::move(next)));
+         built = &pipeline.made.emplace_back(std::make_shared<const Built>(std::move(next)));
       }
       else
       {
@@ -911,7 +913,7 @@ bool Apply(DeviceState& state, GamePipeline& pipeline)
          worked = false;
       }
    }
-   MakeKnownFormats(state, pipeline, built);
+   MakeKnownFormats(state, pipeline, built ? *built : nullptr);
    pipeline.built = built;
    pipeline.failed = !worked;
    // Never back to false: other threads set it too
@@ -942,15 +944,6 @@ void DestroyVariants(DeviceState& state, GamePipeline& pipeline)
    ReleaseObjects(state, pipeline.kept);
 }
 
-std::vector<std::shared_ptr<GamePipeline>> GetPipelines(DeviceState& state)
-{
-   std::vector<std::shared_ptr<GamePipeline>> pipelines;
-   std::shared_lock lock(state.pipelines_mutex);
-   for (const auto& [handle, pipeline] : state.pipelines)
-      pipelines.push_back(pipeline.object);
-   return pipelines;
-}
-
 // Where the push data Luma takes begins, UINT32_MAX when it takes none
 uint32_t GetLumaPushData(const DeviceState& state)
 {
@@ -958,16 +951,20 @@ uint32_t GetLumaPushData(const DeviceState& state)
 }
 
 // The sync patches run here, before a pipeline is made with the shader
-ModuleCode ReadCode(const DeviceState& state, const VkShaderModuleCreateInfo& info)
+ModuleCode ReadCode(const DeviceState& state, Spirv::Code& code)
 {
-   const std::span code(reinterpret_cast<const uint8_t*>(info.pCode), info.codeSize);
    const bool patches = state.store && Patching::PatchesSpirv();
    const bool has_push_data = GetLumaPushData(state) != UINT32_MAX;
-   const std::optional<Spirv::Module> module = patches || has_push_data ? Spirv::Reflect(code) : std::nullopt;
-   const uint32_t hash = Utils::Hash::CRC32(code);
+   const Spirv::Module* const module = (patches || has_push_data) && code.GetModule() ? &*code.GetModule() : nullptr;
    if (patches && module && module->stage)
       Patching::TrackShader(*state.store, Database::Track(nullptr, *module->stage, code));
-   return {.hash = hash, .push_data_end = has_push_data && module ? module->push_constants_end : 0};
+   return {.hash = code.GetHash(), .push_data_end = has_push_data && module ? module->push_constants_end : 0};
+}
+
+ModuleCode ReadCode(const DeviceState& state, const VkShaderModuleCreateInfo& info)
+{
+   Spirv::Code code = Tracking::Vulkan::GetCode(info);
+   return ReadCode(state, code);
 }
 
 GameShaders FindShaders(DeviceState& state, std::span<const VkPipelineShaderStageCreateInfo> stages)
@@ -1060,11 +1057,8 @@ void Track(DeviceState& state, VkPipeline handle, std::shared_ptr<GamePipeline> 
       else
          pipeline->luma.error = "the pipeline has no layout Luma knows";
    }
-   std::shared_ptr<GamePipeline> tracked;
-   {
-      std::scoped_lock lock(state.pipelines_mutex);
-      tracked = AddShared(state.pipelines, ToId(handle), pipeline);
-   }
+   state.pipelines.AddAlike(handle, pipeline);
+   std::shared_ptr<GamePipeline> tracked = state.pipelines.Find(handle);
    // One created alike has the handle: its variants may be in use
    if (tracked != pipeline)
    {
@@ -1078,7 +1072,8 @@ void Track(DeviceState& state, VkPipeline handle, std::shared_ptr<GamePipeline> 
    if (state.upgrades)
    {
       std::scoped_lock lock(pipeline->mutex);
-      MakeKnownFormats(state, *pipeline, pipeline->built);
+      const std::shared_ptr<const Built>* const built = pipeline->built;
+      MakeKnownFormats(state, *pipeline, built ? *built : nullptr);
    }
 }
 
@@ -1329,8 +1324,10 @@ void OnDestroyDevice(VkDevice device)
    DeviceState& state = *dispatch->variants;
    std::scoped_lock lock(state.lifetime_mutex);
    state.destroyed = true;
-   for (const std::shared_ptr<GamePipeline>& pipeline : GetPipelines(state))
+   const std::vector<std::shared_ptr<GamePipeline>> pipelines = state.pipelines.GetAll(); // They die after the table's locks
+   for (const std::shared_ptr<GamePipeline>& pipeline : pipelines)
       DestroyVariants(state, *pipeline);
+   state.pipelines.RemoveIf([](const GamePipeline&) { return true; });
    // The threads' cached dispatch can outlive the device, and would keep the store alive
    state.store.reset();
    state.upgrades.reset();
@@ -1340,7 +1337,6 @@ void OnDestroyDevice(VkDevice device)
       std::scoped_lock pipelines_lock(state.pipelines_mutex);
       libraries = std::move(state.libraries);
       state.libraries.clear();
-      state.pipelines.clear();
    }
    for (const auto& [handle, library] : libraries)
       ReleaseObjects(state, library.object->kept);
@@ -1358,24 +1354,24 @@ void OnDestroyDevice(VkDevice device)
    state.luma_sets.reset();
 }
 
-void OnCreateModule(const DeviceDispatch& dispatch, VkShaderModule module, const VkShaderModuleCreateInfo& info)
+void OnCreateModule(const DeviceDispatch& dispatch, VkShaderModule module, Spirv::Code& code)
 {
    if (!dispatch.variants)
       return;
-   const ModuleCode code = ReadCode(*dispatch.variants, info);
+   const ModuleCode read = ReadCode(*dispatch.variants, code);
    std::scoped_lock lock(dispatch.variants->objects_mutex);
    GameModule& added = dispatch.variants->modules[ToId(module)];
-   added.code = code;
+   added.code = read;
    added.count++;
 }
 
-void OnIdentifyModule(const DeviceDispatch& dispatch, std::string_view identifier, const VkShaderModuleCreateInfo& info)
+void OnIdentifyModule(const DeviceDispatch& dispatch, std::string_view identifier, Spirv::Code& code)
 {
    if (!dispatch.variants)
       return;
-   IdentifiedCode added = {.code = ReadCode(*dispatch.variants, info)};
+   IdentifiedCode added = {.code = ReadCode(*dispatch.variants, code)};
    if (dispatch.variants->takes_inline_code)
-      added.words = KeepCode(added.code.hash, {reinterpret_cast<const uint8_t*>(info.pCode), info.codeSize});
+      added.words = KeepCode(added.code.hash, code.GetBytecode());
    std::scoped_lock lock(dispatch.variants->objects_mutex);
    dispatch.variants->identified.try_emplace(std::string(identifier), std::move(added));
 }
@@ -1540,13 +1536,11 @@ void OnDestroyPipeline(const DeviceDispatch& dispatch, VkPipeline pipeline)
    if (!dispatch.variants)
       return;
    DeviceState& state = *dispatch.variants;
-   std::shared_ptr<GamePipeline> removed;
    std::shared_ptr<Library> library;
    {
       std::scoped_lock lock(state.pipelines_mutex);
       if (const auto it = state.push_data_users.find(ToId(pipeline)); it != state.push_data_users.end() && --it->second == 0)
          state.push_data_users.erase(it);
-      removed = RemoveShared(state.pipelines, ToId(pipeline));
       library = RemoveShared(state.libraries, ToId(pipeline));
    }
    if (library)
@@ -1554,7 +1548,7 @@ void OnDestroyPipeline(const DeviceDispatch& dispatch, VkPipeline pipeline)
    // Once for each that had the handle, as they were added
    if (state.upgrades)
       Resources::Upgrade::Vulkan::RemoveSeedPipeline(*state.upgrades, pipeline);
-   if (removed)
+   if (const std::shared_ptr<GamePipeline> removed = state.pipelines.Remove(pipeline))
       DestroyVariants(state, *removed);
 }
 
@@ -1598,6 +1592,16 @@ const DeviceSets* GetLumaSets(const DeviceDispatch& dispatch)
    return dispatch.variants ? dispatch.variants->luma_sets.get() : nullptr;
 }
 
+namespace {
+// What a command buffer keeps: threads that bind the same variant don't write to one count
+const std::shared_ptr<const Built>& ShareInThread(const std::shared_ptr<const Built>& built)
+{
+   thread_local OwnReferences<const Built, 1024> references;
+   const std::shared_ptr<const Built>* const held = references.Find(built.get());
+   return held ? *held : references.Keep(built);
+}
+} // namespace
+
 std::shared_ptr<const Built> FindVariant(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point, VkPipeline pipeline,
    const TargetFormats* formats, bool original)
 {
@@ -1612,35 +1616,26 @@ std::shared_ptr<const Built> FindVariant(const DeviceDispatch& dispatch, VkComma
 #endif
    if (!replaces && !formats)
       return nullptr;
-   std::shared_ptr<GamePipeline> found;
-   std::shared_ptr<const Built> base;
-   {
-      std::shared_lock lock(state.pipelines_mutex);
-      const auto it = state.pipelines.find(ToId(pipeline));
-      if (it == state.pipelines.end())
-         return nullptr;
-      if (replaces)
-         base = it->second.object->built.load();
-      if (base && !runs_all && !base->purple)
-         base = nullptr;
-      if (formats)
-         found = it->second.object;
-   }
-   if (base && !CanPushLuma(state, command_buffer, bind_point, *base))
+   // The game may not destroy the pipeline meanwhile: what it has lives as long
+   GamePipeline* const found = state.pipelines.Get(pipeline);
+   if (!found)
+      return nullptr;
+   const std::shared_ptr<const Built>* base = replaces ? found->built.load(std::memory_order_acquire) : nullptr;
+   if (base && ((!runs_all && !(*base)->purple) || !CanPushLuma(state, command_buffer, bind_point, **base)))
       base = nullptr;
    // Bound ahead of its own pass
    if (!formats || !Fits(*found, *formats))
-      return base;
-   if (std::shared_ptr<const Built> made = FindFormatted(*found, base.get(), *formats))
-      return made;
+      return base ? ShareInThread(*base) : nullptr;
+   if (const std::shared_ptr<const Built>* const made = FindFormatted(*found, base ? base->get() : nullptr, *formats))
+      return ShareInThread(*made);
    if (!Resources::Upgrade::Vulkan::IsRefused(dispatch, command_buffer))
    {
       std::scoped_lock lock(found->mutex);
-      if (std::shared_ptr<const Built> made = MakeFormatted(state, *found, base, *formats))
+      if (std::shared_ptr<const Built> made = MakeFormatted(state, *found, base ? *base : nullptr, *formats))
          return made;
       Resources::Upgrade::Vulkan::Refuse(dispatch, command_buffer);
    }
-   return base; // For other images than the pass's, but its draws are left out and its commands never run
+   return base ? *base : nullptr; // For other images than the pass's, but its draws are left out and its commands never run
 }
 
 namespace {
@@ -1673,13 +1668,7 @@ void PushData(const DeviceState& state, VkCommandBuffer command_buffer, std::spa
 #if DEVELOPMENT
 std::expected<std::shared_ptr<const Built>, std::string> GetUnblended(const DeviceDispatch& dispatch, VkPipeline pipeline, const std::shared_ptr<const Built>& bound)
 {
-   std::shared_ptr<GamePipeline> found;
-   if (dispatch.variants)
-   {
-      std::shared_lock lock(dispatch.variants->pipelines_mutex);
-      if (const auto it = dispatch.variants->pipelines.find(ToId(pipeline)); it != dispatch.variants->pipelines.end())
-         found = it->second.object;
-   }
+   const std::shared_ptr<GamePipeline> found = dispatch.variants ? dispatch.variants->pipelines.Find(pipeline) : nullptr;
    if (!found)
       return std::unexpected("Luma doesn't know what its pipeline was made with");
    DeviceState& state = *dispatch.variants;
@@ -1856,13 +1845,13 @@ Stats GetStats(const DeviceDispatch& dispatch)
    Stats stats;
    if (!dispatch.variants)
       return stats;
-   for (const std::shared_ptr<GamePipeline>& pipeline : GetPipelines(*dispatch.variants))
+   for (const std::shared_ptr<GamePipeline>& pipeline : dispatch.variants->pipelines.GetAll())
    {
       stats.pipelines += pipeline->copy != nullptr;
       stats.ready += pipeline->built.load() != nullptr;
       stats.failed += pipeline->failed;
-      if (const std::shared_ptr<const std::vector<Formatted>> formatted = pipeline->formatted.load())
-         stats.format_variants += uint32_t(formatted->size());
+      for (const Formatted* entry = pipeline->formatted.load(std::memory_order_acquire); entry; entry = entry->last)
+         stats.format_variants++;
    }
    stats.pending = dispatch.variants->pending;
    ShaderObjects::AddStats(dispatch, stats);
@@ -1883,7 +1872,7 @@ void UpdateVariants(const DeviceDispatch& dispatch)
    System::Jobs::Queue(
       "Building pipelines",
       [state, failed, objects = dispatch.shader_objects] {
-         const std::vector<std::shared_ptr<GamePipeline>> pipelines = GetPipelines(*state);
+         const std::vector<std::shared_ptr<GamePipeline>> pipelines = state->pipelines.GetAll();
          state->pending = uint32_t(pipelines.size());
          for (const std::shared_ptr<GamePipeline>& pipeline : pipelines)
          {

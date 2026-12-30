@@ -519,7 +519,7 @@ struct Objects
    Table<Shaders::Database::Shader*> modules;
    mutable std::shared_mutex identified_mutex;
    std::unordered_map<std::string, Shaders::Database::Shader*> identified; // By the identifiers that pipelines have in place of the code
-   Table<Pipeline> pipelines;
+   Table<Pipeline, 1024> pipelines;
    Table<Pipeline> shader_objects; // As pipelines of one stage
    Table<uint32_t> ray_modules; // The hashes of the ones with a ray tracing shader
    Table<RayTracingPipeline> ray_pipelines;
@@ -648,9 +648,11 @@ void AddFramebuffer(Objects& objects, VkFramebuffer framebuffer, const VkFramebu
 uint32_t GetShaderHash(const Objects& objects, const VkPipelineShaderStageCreateInfo& stage);
 // By ShaderStage, with those of the libraries it's linked from
 std::array<uint32_t, Shaders::STAGE_COUNT> GetShaderHashes(const Objects& objects, const VkGraphicsPipelineCreateInfo& info);
-void AddModule(Objects& objects, VkShaderModule module, const VkShaderModuleCreateInfo& info);
+// The code of a module that's being made
+Shaders::Spirv::Code GetCode(const VkShaderModuleCreateInfo& info);
+void AddModule(Objects& objects, VkShaderModule module, Shaders::Spirv::Code& code);
 void RemoveModule(Objects& objects, VkShaderModule module);
-void AddIdentifier(Objects& objects, std::string_view identifier, const VkShaderModuleCreateInfo& info);
+void AddIdentifier(Objects& objects, std::string_view identifier, Shaders::Spirv::Code& code);
 void AddPipeline(Objects& objects, VkPipeline pipeline, const VkGraphicsPipelineCreateInfo& info, bool has_dynamic_rects);
 void AddPipeline(Objects& objects, VkPipeline pipeline, const VkComputePipelineCreateInfo& info);
 void RemovePipeline(Objects& objects, VkPipeline pipeline);

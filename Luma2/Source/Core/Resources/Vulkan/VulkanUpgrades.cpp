@@ -804,11 +804,17 @@ DescriptorRequest::DescriptorRequest(const DeviceDispatch& dispatch, std::span<c
 
 std::vector<uint32_t> PatchShader(DeviceState& state, std::span<const uint32_t> code)
 {
+   Shaders::Spirv::Code read({reinterpret_cast<const uint8_t*>(code.data()), code.size_bytes()});
+   return PatchShader(state, read);
+}
+
+std::vector<uint32_t> PatchShader(DeviceState& state, Shaders::Spirv::Code& code)
+{
    if (state.storage_formats.empty())
       return {};
    const std::vector<uint32_t>& misdeclared = GetRules().misdeclared_storage_shaders;
-   const bool keeps_range = misdeclared.empty() || !std::ranges::contains(misdeclared, Utils::Hash::CRC32({reinterpret_cast<const uint8_t*>(code.data()), code.size_bytes()}));
-   std::expected<std::vector<uint32_t>, std::string> patched = Shaders::Spirv::RemoveStorageFormats(code, state.storage_formats, keeps_range);
+   const bool keeps_range = misdeclared.empty() || !std::ranges::contains(misdeclared, code.GetHash());
+   std::expected<std::vector<uint32_t>, std::string> patched = Shaders::Spirv::RemoveStorageFormats(Shaders::Spirv::GetWords(code.GetBytecode()), state.storage_formats, keeps_range);
    if (patched)
    {
       GetCounters().patched_shaders += patched->empty() ? 0 : 1;

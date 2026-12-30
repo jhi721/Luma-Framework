@@ -714,7 +714,7 @@ void OnBindPipeline(const DeviceDispatch& dispatch, VkCommandBuffer command_buff
       found->state.ray_pipeline = dispatch.objects->ray_pipelines.Find(pipeline);
    if (!found || bind_point > VK_PIPELINE_BIND_POINT_COMPUTE)
       return;
-   const std::shared_ptr<const Pipeline>& bound = found->state.pipelines[bind_point] = dispatch.objects->pipelines.Find(pipeline);
+   const std::shared_ptr<const Pipeline>& bound = found->state.pipelines[bind_point] = dispatch.objects->pipelines.Share(pipeline);
    // Fixed ones undo the dynamic ones
    if (bound && !bound->has_dynamic_rects && !(bound->viewports.empty() && bound->scissors.empty()))
       found->state.replaced_viewports.bound = found->state.replaced_scissors.bound = false;

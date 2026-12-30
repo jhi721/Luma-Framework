@@ -727,14 +727,13 @@ std::expected<std::vector<uint32_t>, std::string> RemoveStorageFormats(std::span
    constexpr uint32_t R11F_G11F_B10F = 8; // Of FORMAT
    if (words.size() <= HEADER_WORDS || words[0] != MAGIC)
       return {};
-   std::vector<uint32_t> patched(words.begin(), words.end());
+   std::vector<uint32_t> patched; // A copy once something changes: most shaders have nothing to
    std::vector<std::vector<uint32_t>> types; // The declarations of images without their ids: no two can be the same
    std::vector<uint32_t> missing = {55, 56}; // StorageImageReadWithoutFormat, StorageImageWriteWithoutFormat
    std::unordered_set<uint32_t> unsigned_images; // Types of R11F_G11F_B10F
-   bool changed = false;
-   for (size_t at = HEADER_WORDS; at < patched.size();)
+   for (size_t at = HEADER_WORDS; at < words.size();)
    {
-      const std::optional<Instruction> instruction = ReadInstruction(patched, at);
+      const std::optional<Instruction> instruction = ReadInstruction(words, at);
       if (!instruction)
          return std::unexpected("it's cut short");
       if (instruction->op == OP_FUNCTION)
@@ -744,18 +743,19 @@ std::expected<std::vector<uint32_t>, std::string> RemoveStorageFormats(std::span
          std::erase(missing, operands[0]);
       if (instruction->op == OP_TYPE_IMAGE && operands.size() > FORMAT)
       {
+         std::vector<uint32_t>& type = types.emplace_back(operands.begin() + 1, operands.end());
          if (operands[SAMPLED] == STORAGE && operands[DIM] != SUBPASS_DATA && std::ranges::contains(formats, operands[FORMAT]))
          {
             if (operands[FORMAT] == R11F_G11F_B10F)
                unsigned_images.insert(operands[0]);
-            patched[at + 1 + FORMAT] = 0;
-            changed = true;
+            if (patched.empty())
+               patched.assign(words.begin(), words.end());
+            patched[at + 1 + FORMAT] = type[FORMAT - 1] = 0;
          }
-         types.emplace_back(operands.begin() + 1, operands.end());
       }
       at = instruction->GetEnd();
    }
-   if (!changed)
+   if (patched.empty())
       return {};
    std::ranges::sort(types);
    if (std::ranges::adjacent_find(types) != types.end())

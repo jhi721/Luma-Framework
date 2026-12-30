@@ -1,12 +1,17 @@
 #include "Variants.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <barrier>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "Splits.hpp"
@@ -15,14 +20,18 @@
 #include "Resources/Vulkan/VulkanCommandArena.hpp"
 #include "Resources/Vulkan/VulkanHeapTail.hpp"
 #include "Resources/Vulkan/VulkanResources.hpp"
+#include "Settings/Settings.hpp"
 #include "Shaders/ShaderDatabase.hpp"
 #include "Shaders/ShaderInvariants.hpp"
 #include "Shaders/ShaderSpirv.hpp"
+#include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShaderVariants.hpp"
 #include "Shaders/Vulkan/VulkanPurple.hpp"
 #include "Shaders/Vulkan/VulkanVariants.hpp"
+#include "System/JobQueue.hpp"
 #include "System/Modules.hpp"
 #include "Tracking/Vulkan/VulkanCommands.hpp"
+#include "Tracking/Vulkan/VulkanObjects.hpp"
 
 using namespace Luma;
 
@@ -260,8 +269,8 @@ extern "C" __declspec(dllexport) bool LumaVariantsIdentified(VkDevice device, co
    const std::shared_ptr<Hooks::Vulkan::DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(device);
    constexpr std::string_view IDENTIFIER = "Luma's test";
    const std::vector<uint8_t> code = ReadCode(name);
-   const VkShaderModuleCreateInfo module = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = code.size(), .pCode = reinterpret_cast<const uint32_t*>(code.data())};
-   Shaders::Variants::Vulkan::OnIdentifyModule(*dispatch, IDENTIFIER, module);
+   Shaders::Spirv::Code identified_code(code);
+   Shaders::Variants::Vulkan::OnIdentifyModule(*dispatch, IDENTIFIER, identified_code);
    const VkPipelineShaderStageModuleIdentifierCreateInfoEXT identifier = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT,
       .identifierSize = uint32_t(IDENTIFIER.size()),
       .pIdentifier = reinterpret_cast<const uint8_t*>(IDENTIFIER.data())};
@@ -276,6 +285,177 @@ extern "C" __declspec(dllexport) bool LumaVariantsIdentified(VkDevice device, co
    const bool replaced = Shaders::Variants::Vulkan::FindVariant(*dispatch, VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_GRAPHICS, handle, nullptr) != nullptr;
    Shaders::Variants::Vulkan::OnDestroyPipeline(*dispatch, handle);
    return replaced;
+}
+
+// What threads find for the pipelines they bind, which they remember, while others make pipelines and destroy them, their handles come back for others, and
+// variants are published, dropped and switched off. Of compute pipelines whose shaders are replaced (0), never are (1), and are until this drops it (2),
+// by the names `replaced` and `dropped` of the first and the last one. The threads own no driver's pipeline: the handles are made up. The first thing that's wrong, empty when nothing is.
+extern "C" __declspec(dllexport) void LumaVariantsThreads(VkDevice device, const VkComputePipelineCreateInfo* infos, const char* replaced, const char* dropped, char* error, size_t size)
+{
+   namespace Vk = Shaders::Variants::Vulkan;
+   const std::shared_ptr<Hooks::Vulkan::DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(device);
+   const std::shared_ptr<Shaders::Store> store = Shaders::GetStore(device);
+   using Shaders::Variants::Source;
+   const uint32_t hash = Utils::Hash::CRC32(ReadCode(dropped));
+   const std::shared_ptr<const Shaders::CompiledShader> compiled = Shaders::Variants::GetCompiledShader(*store, Utils::Hash::CRC32(ReadCode(replaced)), Source::File);
+   const std::vector<Shaders::Variants::Variant> variants = Shaders::Variants::GetVariants(*store, hash);
+   std::atomic<const char*> failure = nullptr;
+   const auto expect = [&](bool passed, const char* what) {
+      const char* none = nullptr;
+      if (!passed)
+         failure.compare_exchange_strong(none, what);
+   };
+   const auto get_handle = [](uint32_t index) { return (VkPipeline)(uintptr_t(-1) - 64 * (index + 1)); }; // No other's
+   const auto create = [&](VkPipeline handle, size_t kind) {
+      Tracking::Vulkan::AddPipeline(*dispatch->objects, handle, infos[kind]);
+      Vk::OnCreatePipeline(*dispatch, handle, infos[kind]);
+   };
+   const auto destroy = [&](VkPipeline handle) {
+      Tracking::Vulkan::RemovePipeline(*dispatch->objects, handle);
+      Vk::OnDestroyPipeline(*dispatch, handle);
+   };
+   const auto find = [&](VkPipeline handle) {
+      const std::shared_ptr<const Vk::Built> variant = Vk::FindVariant(*dispatch, VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_COMPUTE, handle, nullptr);
+      expect(!variant || (variant->handle != VK_NULL_HANDLE && (variant->compiled[size_t(ShaderStage::Compute)] == compiled || variant->compiled[size_t(ShaderStage::Compute)] == variants[0].compiled)), "a variant is another shader's");
+      return variant != nullptr;
+   };
+   const auto is_tracked = [&](VkPipeline handle) { return dispatch->objects->pipelines.Share(handle) == dispatch->objects->pipelines.Find(handle); };
+
+   // A thread finds what another one makes with the handle it looked up before
+   {
+      constexpr uint32_t ROUNDS = 64;
+      const VkPipeline handle = get_handle(0);
+      std::barrier turn(2);
+      std::jthread other([&] {
+         for (uint32_t round = 0; round < ROUNDS; round++)
+         {
+            turn.arrive_and_wait();
+            expect(find(handle) == (round % 2 == 0), "a handle has the variant of the pipeline that had it before");
+            expect(is_tracked(handle) && dispatch->objects->pipelines.Share(handle), "a handle is the destroyed pipeline's");
+            turn.arrive_and_wait();
+            turn.arrive_and_wait();
+            expect(!find(handle) && !dispatch->objects->pipelines.Share(handle), "a destroyed pipeline is found");
+            turn.arrive_and_wait();
+         }
+      });
+      for (uint32_t round = 0; round < ROUNDS; round++)
+      {
+         create(handle, round % 2);
+         turn.arrive_and_wait();
+         turn.arrive_and_wait();
+         destroy(handle);
+         turn.arrive_and_wait();
+         turn.arrive_and_wait();
+      }
+   }
+
+   constexpr uint32_t THREADS = 4, KEPT = 48, REUSED = 8, ROUNDS = 12;
+   for (uint32_t i = 0; i < KEPT; i++)
+      create(get_handle(i), i % 3);
+   std::array<std::atomic<bool>, REUSED> taken = {};
+   std::atomic<bool> ended = false, switched_on = true, has_published = false;
+   std::atomic<uint32_t> round_asked = 0;
+   std::barrier checked(THREADS + 1);
+   std::vector<std::jthread> threads;
+   for (uint32_t thread = 0; thread < THREADS; thread++)
+   {
+      // Binds what stays
+      threads.emplace_back([&] {
+         for (uint32_t round = 0; !ended;)
+         {
+            const bool exact = round_asked != round;
+            for (uint32_t i = 0; i < KEPT; i++)
+            {
+               const bool found = find(get_handle(i));
+               expect(!found || i % 3 != 1, "a pipeline that nothing replaces has a variant");
+               expect(!exact || found == (switched_on && (i % 3 == 0 || (i % 3 == 2 && has_published))), "a bind missed a publication or the switch");
+               expect(is_tracked(get_handle(i)), "a pipeline isn't the handle's");
+            }
+            if (exact)
+            {
+               round++;
+               checked.arrive_and_wait();
+            }
+         }
+      });
+      // Makes pipelines with handles that other threads had, and destroys them
+      threads.emplace_back([&, thread] {
+         for (uint32_t i = thread; !ended; i++)
+         {
+            const uint32_t slot = i * 5 % REUSED;
+            if (taken[slot].exchange(true))
+               continue;
+            const VkPipeline handle = get_handle(KEPT + slot);
+            const size_t kind = i / REUSED % 2;
+            create(handle, kind);
+            expect(!find(handle) || kind == 0, "a reused handle has the variant of the pipeline that had it before");
+            expect(is_tracked(handle), "a reused handle is the destroyed pipeline's");
+            destroy(handle);
+            expect(!find(handle), "a destroyed pipeline has a variant");
+            taken[slot] = false;
+         }
+      });
+   }
+   for (uint32_t round = 0; round < ROUNDS; round++)
+   {
+      has_published = round % 2 == 0;
+      if (has_published)
+         Shaders::Variants::Update(*store, Source::File, variants, {});
+      else
+         Shaders::Variants::Update(*store, Source::File, {}, {&hash, 1});
+      Settings::Set(Settings::Core::ENABLED, true);
+      const auto is_applied = [&] {
+         for (uint32_t i = 2; i < KEPT; i += 3)
+         {
+            if (find(get_handle(i)) != has_published)
+               return false;
+         }
+         return true;
+      };
+      const auto start = std::chrono::steady_clock::now();
+      do
+      {
+         Vk::UpdateVariants(*dispatch);
+         std::this_thread::yield();
+         System::Jobs::RunFinished();
+      } while (!is_applied() && std::chrono::steady_clock::now() - start < std::chrono::seconds(10));
+      expect(is_applied(), "the pipelines don't follow a publication");
+      switched_on = round % 4 < 2;
+      Settings::Set(Settings::Core::ENABLED, switched_on.load());
+      round_asked++;
+      checked.arrive_and_wait();
+   }
+   ended = true;
+   threads.clear();
+   Settings::Set(Settings::Core::ENABLED, true);
+   Shaders::Variants::Update(*store, Source::File, variants, {});
+   for (uint32_t i = 0; i < KEPT; i++)
+      destroy(get_handle(i));
+   strncpy_s(error, size, failure ? failure.load() : "", _TRUNCATE);
+}
+
+// Whether the pipelines are only looked at again after a publication that changes something, and a shader that the sync patch leaves alone, `untouched`,
+// waits for no job. The first thing that's wrong, null when nothing is.
+extern "C" __declspec(dllexport) const char* LumaVariantsUnchanged(VkDevice device, const char* replaced, const char* untouched)
+{
+   using Shaders::Variants::Source;
+   const std::shared_ptr<Shaders::Store> store = Shaders::GetStore(device);
+   const uint32_t hash = Utils::Hash::CRC32(ReadCode(replaced)), none = Utils::Hash::CRC32(ReadCode(untouched));
+   const std::vector<Shaders::Variants::Variant> variants = Shaders::Variants::GetVariants(*store, hash);
+   const auto bumps = [&](const std::vector<Shaders::Variants::Variant>& changed, uint32_t removed) {
+      const uint64_t generation = Shaders::Variants::GetGeneration(*store);
+      Shaders::Variants::Update(*store, Source::File, changed, {&removed, 1});
+      return Shaders::Variants::GetGeneration(*store) != generation;
+   };
+   if (variants.empty() || bumps({}, none))
+      return "a shader without a variant loses none, and that is a change";
+   if (bumps(variants, none))
+      return "the same variant again is a change";
+   if (!bumps({}, hash) || !bumps(variants, none))
+      return "a variant that goes or comes isn't a change";
+   const uint32_t pending = Shaders::Patching::GetStatus(store.get()).pending;
+   Shaders::Database::Track(store.get(), ShaderStage::Compute, ReadCode(untouched));
+   return Shaders::Patching::GetStatus(store.get()).pending != pending ? "an unpatched shader waits for a job" : nullptr;
 }
 
 // Luma's part of the creation of the pipeline, without the driver's. False when it reads what it can't.

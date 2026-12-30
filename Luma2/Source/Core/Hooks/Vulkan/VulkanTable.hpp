@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -10,6 +11,8 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "Common/LookupCache.hpp"
 
 namespace Luma {
 namespace Hooks {
@@ -22,9 +25,12 @@ uint64_t ToId(Handle handle)
 }
 
 // Objects by handle. A driver may give two objects created alike the same handle: it's then destroyed as many times.
-template <typename Object>
+// `CacheSize`, a power of two: how many handles a thread goes through again and again (Get, Share).
+template <typename Object, size_t CacheSize = 64>
 class Table
 {
+   static_assert((CacheSize & (CacheSize - 1)) == 0);
+
 public:
    // The one that had the handle until now, null if there was none
    template <typename Handle>
@@ -109,9 +115,25 @@ public:
       const uint64_t id = ToId(handle);
       Cached& cached = GetCached(id);
       const uint64_t version = GetPart(id).version.load(std::memory_order_acquire);
-      if (cached.table != table_id || cached.id != id || cached.version != version)
+      if (cached.version != version || cached.id != id || cached.table != table_id)
          cached = {table_id, id, version, Find(handle).get()};
       return cached.object;
+   }
+
+   // As Find, for objects that a thread looks up again and again to hold them: copies count on this thread's own cache line, and only what it
+   // doesn't have yet takes the lock. The handle is as Get's, the object may be any. Until the thread's next Share.
+   template <typename Handle>
+   const std::shared_ptr<Object>& Share(Handle handle) const
+   {
+      thread_local OwnReferences<Object, CacheSize> references;
+      static const std::shared_ptr<Object> none;
+      const Object* const object = Get(handle); // Not read here: another thread may have replaced it
+      if (!object)
+         return none;
+      if (const std::shared_ptr<Object>* const held = references.Find(object))
+         return *held;
+      std::shared_ptr<Object> found = Find(handle);
+      return found ? references.Keep(std::move(found)) : none;
    }
 
    // For this thread's next Get, by a caller that knows that the table has `object` with the handle
@@ -221,10 +243,28 @@ private:
       Object* object = nullptr;
    };
 
-   static Cached& GetCached(uint64_t id)
+   // The handle's, or the one to replace
+   Cached& GetCached(uint64_t id) const
    {
-      thread_local std::array<Cached, 64> cache;
-      return cache[Mix(id) % cache.size()];
+      if constexpr (CacheSize <= 64)
+      {
+         thread_local std::array<Cached, CacheSize> cache;
+         return cache[Mix(id) % cache.size()];
+      }
+      else
+      {
+         // Only the threads that use a large one have it, and a few handles with one index don't push each other out
+         using Set = std::array<Cached, 4>;
+         thread_local std::unique_ptr<std::array<Set, CacheSize / 4>> cache;
+         if (!cache)
+            cache = std::make_unique<std::array<Set, CacheSize / 4>>();
+         Set& set = (*cache)[Mix(id) % cache->size()];
+         const auto cached = std::ranges::find_if(set, [&](const Cached& entry) { return entry.id == id && entry.table == table_id; });
+         if (cached != set.end())
+            return *cached;
+         std::ranges::rotate(set, set.end() - 1); // The oldest one goes
+         return set[0];
+      }
    }
 
    const Part& GetPart(uint64_t id) const { return parts[Mix(id) >> (32 - PART_BITS)]; }

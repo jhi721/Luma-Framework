@@ -17,6 +17,7 @@
 #include "Shaders/ShaderContainer.hpp"
 #include "Shaders/ShaderCompiler.hpp"
 #include "Shaders/ShadersModule.hpp"
+#include "Shaders/ShaderSpirv.hpp"
 #include "Shaders/ShaderStages.hpp"
 #include "Shaders/ShaderVariants.hpp"
 
@@ -84,6 +85,8 @@ Shader& Add(std::unique_ptr<Shader> shader);
 // Any thread: the shader of `bytecode`, added (and reflected in Development) the first time its hash is seen, and patched for the
 // device of `store` the first time it creates it. Each API attaches its objects to it.
 Shader& Track(Store* store, ShaderStage stage, std::span<const uint8_t> bytecode);
+// The same of a SPIR-V module others have looked at
+Shader& Track(Store* store, ShaderStage stage, Spirv::Code& code);
 // Any thread.
 std::vector<const Shader*> GetShaders();
 

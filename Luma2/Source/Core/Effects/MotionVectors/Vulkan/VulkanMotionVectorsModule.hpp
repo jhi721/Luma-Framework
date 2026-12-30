@@ -10,6 +10,7 @@
 
 #include "Common/Math.hpp"
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
+#include "Shaders/ShaderSpirv.hpp"
 #include "Shaders/ShaderStages.hpp"
 #include "Utils/Vulkan/VulkanArena.hpp"
 
@@ -51,7 +52,7 @@ void OnDestroyDevice(const DeviceDispatch& dispatch);
 
 // A module's code with the position of its vertex shaders invariant, so that they draw to the same depth twice. Empty for `code` as it is: the game's,
 // or what Luma made of it.
-std::vector<uint32_t> PatchShader(const DeviceDispatch& dispatch, std::span<const uint32_t> game_code, std::span<const uint32_t> code);
+std::vector<uint32_t> PatchShader(const DeviceDispatch& dispatch, Shaders::Spirv::Code& game_code, std::span<const uint32_t> code);
 // The same for the code some pipelines have in place of a module. Empty when there is none.
 std::vector<VkGraphicsPipelineCreateInfo> PatchPipelines(State* state, std::span<const VkGraphicsPipelineCreateInfo> infos, Utils::Vulkan::Arena& arena);
 // And for a copy to make pipelines from, once its shaders were hashed
