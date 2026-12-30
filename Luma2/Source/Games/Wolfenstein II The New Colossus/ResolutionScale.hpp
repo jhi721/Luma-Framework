@@ -88,7 +88,7 @@ inline bool IsFraction(const float4& resolution_scale, float2 fraction)
 enum class CVar : uint8_t
 {
    AsyncPostProcess,
-   ShadingRate,
+   ShadingRate, // Only without Luma's number in its place (TakeShadingRate)
    VtBias,
    VtFeedbackBias,
    LightVolumeWidth,

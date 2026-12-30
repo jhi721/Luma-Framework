@@ -456,8 +456,10 @@ void OnEngineFrame()
    const auto give_up = [&](ScaleRefusal reason) {
       RefuseScale(reason);
       asked = {};
+      Wolfenstein2::TakeShadingRate(&kept);
       control.Update(cvars, kept);
    };
+   Wolfenstein2::TakeShadingRate(&wanted);
    if (!control.Update(cvars, wanted))
       give_up(ScaleRefusal::Variables);
    if (!Wolfenstein2::SetJitterPhases(*scaling.engine, asked.jitter_phases))
@@ -1216,6 +1218,9 @@ void InstallEngine()
    scaling.engine = *engine;
    if (!Wolfenstein2::Install(*engine, OnEngineFrame))
       return RefuseEngine(ScaleRefusal::Engine, "it can't be patched");
+   const std::optional<Wolfenstein2::ShadingRate> shading_rate = Wolfenstein2::FindShadingRate();
+   if (!shading_rate || !Wolfenstein2::InstallShadingRate(*shading_rate))
+      Log::Warning("Wolfenstein II: the engine's shading rate wasn't found in this build, saving the video settings with Render Scale on turns NVIDIA Adaptive Shading off");
    const std::optional<Wolfenstein2::Detail> detail = Wolfenstein2::FindDetail();
    if (!detail || !Wolfenstein2::InstallDetail(*detail))
       Log::Warning("Wolfenstein II: the engine's level of detail wasn't found in this build, models and water lose detail with Render Scale");

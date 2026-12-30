@@ -657,6 +657,35 @@ void CheckCalls()
    Check("no upscaling in an asynchronous post process", !calls.can_upscale);
 }
 
+void CheckShadingRate()
+{
+   using enum Wolfenstein2::CVar;
+   static int32_t own = 1, number = -1, seen = -1; // `seen` by the engine's frame
+   static Wolfenstein2::WantedCVars wanted;
+   Wolfenstein2::shading_rate = {};
+   Wolfenstein2::hooks = {};
+   Wolfenstein2::hooks.frame = [](void*) { seen = number; };
+   Wolfenstein2::hooks.on_frame = [] { Wolfenstein2::TakeShadingRate(&wanted); };
+   const auto run = [](bool is_off) {
+      wanted = {};
+      wanted[size_t(AsyncPostProcess)] = 0.f;
+      if (is_off)
+         wanted[size_t(ShadingRate)] = 0.f;
+      Wolfenstein2::OnFrame(nullptr);
+      return seen;
+   };
+   run(true);
+   Check("the shading rate without Luma's number: the variable stays among ScaleControl's", wanted[size_t(ShadingRate)] == 0.f && number == -1);
+   Wolfenstein2::shading_rate = {.own = &own, .number = &number};
+   const bool same = run(false) == 1;
+   const bool off = run(true) == 0 && own == 1 && !wanted[size_t(ShadingRate)] && wanted[size_t(AsyncPostProcess)] == 0.f;
+   Check("with it: the player's, or off with the variable untouched and out of ScaleControl's", same && off);
+   own = 2; // The game's menu
+   const bool stays = run(true) == 0 && own == 2;
+   Check("what the menu writes meanwhile comes back in the first frame after it", stays && run(false) == 2);
+   Wolfenstein2::shading_rate = {};
+}
+
 // The engine's resize, made up: it makes the water's images again if it finds another width of the output than the window's
 struct
 {
@@ -883,6 +912,30 @@ void CheckExecutable(const wchar_t* path)
    else
       Check("its call is replaced", false);
 
+   const auto shading_rate = Wolfenstein2::FindShadingRate(module);
+   constexpr std::array<uint32_t, 3> SHADING_RATE = {0x111859C, 0x1121AAC, 0x1121BC1};
+   const auto reads_shading_rate = [&](const void* number) { return std::ranges::all_of(SHADING_RATE, [&](uint32_t rva) { return FollowOffset(base + rva) == number; }); };
+   Check("what reads the shading rate", shading_rate && std::ranges::equal(shading_rate->offsets, SHADING_RATE, {}, [base](std::byte* offset) { return uint32_t(offset - base); }) && reads_shading_rate(base + 0x2FD3370) && reinterpret_cast<const std::byte*>(shading_rate->own) == base + 0x2FD3370);
+   bool rate_refused = true;
+   for (const uint32_t rva : {0x1118593, 0x111859C, 0x11219D0, 0x1121AA9, 0x1121AAC, 0x1121BC0, 0x1121BC2})
+   {
+      const std::byte vanilla = base[rva], changed = vanilla ^ std::byte{1};
+      PatchMemory(base + rva, &changed, 1);
+      rate_refused &= !Wolfenstein2::FindShadingRate(module);
+      PatchMemory(base + rva, &vanilla, 1);
+   }
+   Check("refused with any of its 7 bytes changed, the scale isn't", rate_refused && Wolfenstein2::FindEngine(module));
+   if (shading_rate)
+   {
+      constexpr int32_t PLAYERS = 1;
+      std::memcpy(base + 0x2FD3370, &PLAYERS, sizeof(PLAYERS)); // The engine's constructor would have
+      Wolfenstein2::ShadingRate broken = *shading_rate;
+      broken.offsets[2] = nullptr;
+      Check("a read that can't be redirected: none is", !Wolfenstein2::InstallShadingRate(broken) && reads_shading_rate(base + 0x2FD3370) && !Wolfenstein2::shading_rate.number);
+      Check("all of them read Luma's number, with the player's in it", Wolfenstein2::InstallShadingRate(*shading_rate) && reads_shading_rate(Wolfenstein2::shading_rate.number) && *Wolfenstein2::shading_rate.number == PLAYERS && Wolfenstein2::shading_rate.own == shading_rate->own);
+      Wolfenstein2::shading_rate = {};
+   }
+
    const auto detail = Wolfenstein2::FindDetail(module);
    Check("the resize and the models' detail", detail && detail->resize_call == base + 0x7FCB85 && FollowOffset(detail->resize_call + 1) == base + 0x7F8E80 && reinterpret_cast<const std::byte*>(detail->output) == base + 0x30A32C0 && reinterpret_cast<const std::byte*>(detail->window) == base + 0x3CBA5A0 && detail->model_offset == base + 0x111062D);
    bool detail_refused = true;
@@ -936,11 +989,12 @@ int wmain(int count, wchar_t** arguments)
    CheckScenarios();
    CheckPatterns();
    CheckCalls();
+   CheckShadingRate();
    CheckDetail();
    CheckProjection();
    CheckVariables();
    CheckScan();
-   Check("no engine in another executable", !Wolfenstein2::FindEngine() && !Wolfenstein2::FindFrameStart() && !Wolfenstein2::FindDetail());
+   Check("no engine in another executable", !Wolfenstein2::FindEngine() && !Wolfenstein2::FindFrameStart() && !Wolfenstein2::FindDetail() && !Wolfenstein2::FindShadingRate());
    if (count > 1)
       CheckExecutable(arguments[1]);
    return failures;

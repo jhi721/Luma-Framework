@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "ResolutionScale.hpp"
@@ -103,6 +104,9 @@ constexpr std::array<BytePattern, 33> MODEL_DETAIL = {{
    0xF3, 0x44, 0x0F, 0x10, 0x1D, ANY, ANY, ANY, ANY, 0x0F, 0x57, 0xF6, 0x0F, 0x5B, 0xFF, 0x44, 0x8D, 0x77, 0x03, 0xF3, 0x0F, 0x59, 0x3D, ANY, ANY, ANY, ANY, 0x85, 0xDB, 0x79, 0x04, 0x33, 0xC0
 }};
 constexpr size_t MODEL_DETAIL_OFFSET = 23;
+// xor r9d, r9d; mov rcx, rsi; cmp [r_shadingRate], r9d; je
+constexpr std::array<BytePattern, 15> SHADING_RATE_SCENE = {{0x45, 0x33, 0xC9, 0x48, 0x8B, 0xCE, 0x44, 0x39, 0x0D, ANY, ANY, ANY, ANY, 0x0F, 0x84}};
+constexpr std::array<BytePattern, 19> SHADING_RATE_COMPUTE = {{0x48, 0x8B, 0xC4, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x80, 0x3D, ANY, ANY, ANY, ANY, 0x00, 0x0F, 0x84}};
 // clang-format on
 } // namespace Patterns
 
@@ -187,6 +191,28 @@ inline std::optional<Detail> FindDetail(HMODULE module = nullptr)
       .output = reinterpret_cast<std::byte* const*>(FollowOffset(target + OUTPUT + 3)),
       .window = reinterpret_cast<const uint2*>(FollowOffset(target + WINDOW + 3)),
       .model_offset = offset};
+}
+
+// The only instructions that read "r_shadingRate" for the rate. Apart from Engine: without them ScaleControl writes the variable.
+struct ShadingRate
+{
+   std::array<std::byte*, 3> offsets = {};
+   const int32_t* own = nullptr; // The variable's number
+};
+
+inline std::optional<ShadingRate> FindShadingRate(HMODULE module = nullptr)
+{
+   std::byte* const scene = FindOnly(Patterns::SHADING_RATE_SCENE, module);
+   std::byte* const compute = FindOnly(Patterns::SHADING_RATE_COMPUTE, module);
+   if (!scene || !compute)
+      return std::nullopt;
+   const ShadingRate found = {.offsets = {scene + 9, compute + 0xDC, compute + 0x1F1}, .own = reinterpret_cast<const int32_t*>(FollowOffset(scene + 9))};
+   for (std::byte* const offset : {found.offsets[1], found.offsets[2]})
+   {
+      if (std::memcmp(offset - 3, "\x44\x39\x25", 3) != 0 || reinterpret_cast<const int32_t*>(FollowOffset(offset)) != found.own) // cmp [r_shadingRate], r12d
+         return std::nullopt;
+   }
+   return found;
 }
 
 // Why not, in a build with other code
@@ -347,6 +373,48 @@ inline bool InstallDetail(const Detail& found)
    return true;
 }
 
+// What the engine reads in place of "r_shadingRate", whose number stays the player's: the game's video settings show it and save it with any other setting
+inline struct
+{
+   const int32_t* own = nullptr;
+   int32_t* number = nullptr; // Near the engine's code. Null: ScaleControl writes the variable.
+   bool is_off = false; // On the main thread, for its next frame
+} shading_rate;
+
+// While no other thread runs the code. False with nothing changed.
+inline bool InstallShadingRate(const ShadingRate& found)
+{
+   using Luma::System::Memory::PatchMemory;
+   auto* const number = static_cast<int32_t*>(Luma::System::Memory::VirtualAllocNear(found.offsets[0], sizeof(int32_t), PAGE_READWRITE));
+   if (!number)
+      return false;
+   *number = *found.own;
+   std::array<int32_t, 3> vanilla = {};
+   for (size_t i = 0; i < vanilla.size(); i++)
+   {
+      const ptrdiff_t distance = reinterpret_cast<std::byte*>(number) - (found.offsets[i] + sizeof(int32_t));
+      const auto offset = int32_t(distance);
+      if (offset == distance)
+      {
+         std::memcpy(&vanilla[i], found.offsets[i], sizeof(int32_t));
+         if (PatchMemory(found.offsets[i], &offset, sizeof(offset)))
+            continue;
+      }
+      while (i-- > 0)
+         PatchMemory(found.offsets[i], &vanilla[i], sizeof(int32_t));
+      return false;
+   }
+   shading_rate = {.own = found.own, .number = number};
+   return true;
+}
+
+// From Hooks::on_frame, before ScaleControl: takes the shading rate out of its variables where the engine reads Luma's number
+inline void TakeShadingRate(WantedCVars* wanted)
+{
+   if (shading_rate.number)
+      shading_rate.is_off = std::exchange((*wanted)[size_t(CVar::ShadingRate)], std::nullopt).has_value();
+}
+
 // The scale that the engine has for the frame is Luma's
 inline bool IsLumaScale(const float4& resolution_scale)
 {
@@ -368,6 +436,8 @@ inline void OnFrame(void* textures)
 {
    if (hooks.on_frame)
       hooks.on_frame();
+   if (shading_rate.number)
+      std::atomic_ref(*shading_rate.number).store(shading_rate.is_off ? 0 : *shading_rate.own, std::memory_order_relaxed);
    hooks.frame(textures);
 }
 
