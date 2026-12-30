@@ -1,0 +1,541 @@
+"""DOOM Eternal: what replaces the game's TAA for the upscalers, on the CPU. No game and no GPU.
+
+    python Check.py <folder with the game's SPIR-V, <hash>.cs.spv> <folder with the TAA's captures> [--game <the game's folder>] [--quiet] [--mutations]
+
+Compiles Luma_DoomEternal_SRInputs.hlsl as Core does for Vulkan, with warnings as failures, and runs its SPIR-V (DoomToneCheck's Spirv.py): the motion blur's
+input and the motion vectors against the game's own TAAs, the reactive mask on made up scenes and on the captured one, the exposure and the output.
+TaaInputsCheck.cpp has the C++ side: TaaInputs.hpp on the captured weights, who draws a frame, and with --game Engine.hpp in both executables. --mutations: faults put into both on purpose, each of which has to fail. VULKAN_SDK: for dxc
+and the SPIR-V tools. Needs Visual Studio."""
+import argparse
+import concurrent.futures
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "DoomToneCheck"))
+import Native  # noqa: E402
+import Spirv  # noqa: E402
+
+F32 = np.float32
+LUMA2 = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+GAME = os.path.join(LUMA2, "Resources", "DOOM Eternal", "Shaders")
+CORE = os.path.join(LUMA2, "Resources", "Global", "Shaders")
+FILE = "Luma_DoomEternal_SRInputs.hlsl"
+HEADERS = [os.path.join(LUMA2, "Source", "Games", "DOOM Eternal", name) for name in ("TaaInputs.hpp", "Engine.hpp")]
+EXECUTABLES = ("DOOMEternalx64vk.exe", os.path.join("doomSandBox", "DOOMSandBox64vk.exe"))
+ENTRIES = ("inputs_cs", "mask_cs", "exposure_cs", "output_cs")
+# The TAA's hash: the binding of its velocity target, history and color target in set 1. The second pair has the geometry's ids and the ghosting mask.
+TAAS = {"46621C16": (3, 4, 5), "06E5D9BB": (3, 4, 5), "83AC5FCA": (4, 5, 8), "6B872615": (4, 5, 8)}
+SETTINGS = (7, 13)
+CBUFFER, SAMPLERS, UAV = 48, 64, 96  # Where Core moves b0, s0 and u0 (Compiler::OWN_SPIRV_*_SHIFT)
+WIDTH, HEIGHT = 64, 40
+CAPTURE = (3840, 2160)
+results = []
+
+
+def check(name, passed, detail=""):
+    results.append((bool(passed), name, detail))
+
+
+def tool(name, *arguments, **options):
+    return subprocess.run([os.path.join(os.environ["VULKAN_SDK"], "Bin", name + ".exe"), *arguments], capture_output=True, text=True, **options)
+
+
+# ---- Shaders ----
+
+# Signed integers, which only the game's shaders divide
+Spirv.BINARY |= {135: lambda a, b: np.trunc(np.asarray(a, np.float64) / b).astype(np.int32), 139: np.mod}
+
+
+class Shader(Spirv.Shader):
+    """Also with group shared arrays of scalars: they are made ones of vectors with one component"""
+
+    def __init__(self, path):
+        super().__init__(path)
+        for variable, (pointer, storage) in self.variables.items():
+            if storage != 4:
+                continue
+            _, (element, length) = self.types[self.types[pointer][1][1]]
+            if self.types[element][0] in (21, 22):
+                vector, array, new_pointer = (("shared", variable, i) for i in range(3))
+                self.types |= {vector: (23, (element, 1)), array: (28, (vector, length)), new_pointer: (32, (storage, array))}
+                self.variables[variable] = new_pointer, storage
+
+    def _execute(self, op, w, values, memory, pointers, incoming, mask, count):
+        place = w[0] if op == 62 else w[2] if op == 61 else None
+        shared = memory.get(pointers[place][0]) if place in pointers and not isinstance(pointers[place][0], bytes) else None
+        if isinstance(shared, Spirv.Shared) and len(shared.data) == 1:
+            index = pointers[place][1][0]
+            if op == 62:
+                shared.store(index, [values[w[1]]], mask)
+            else:
+                values[w[1]] = shared.load(index, mask)[0]
+            return None
+        return super()._execute(op, w, values, memory, pointers, incoming, mask, count)
+
+
+class Loaded(Spirv.Texture):
+    """0 outside of it, as a robust texelFetch: for the game's shaders, which rely on it"""
+
+    def fetch(self, x, y):
+        inside = (x >= 0) & (x < self.width) & (y >= 0) & (y < self.height)
+        return np.where(inside[..., None], super().fetch(x, y), F32(0))
+
+
+class Recorder(Spirv.Texture):
+    """Remembers where it is read"""
+
+    def __init__(self, texels):
+        super().__init__(texels)
+        self.reads = []
+
+    def sample(self, u, v):
+        self.reads.append(np.stack(np.broadcast_arrays(u, v), -1).astype(np.float64))
+        return super().sample(u, v)
+
+
+class Sampler:
+    def __init__(self, point=False):
+        self.point = point
+
+    def view(self, texture):
+        return Spirv.PointTexture(texture.texels) if self.point and not isinstance(texture, (Loaded, Recorder)) else texture
+
+
+def flatten(source, output):
+    tool("spirv-opt", "--preserve-bindings", "-O", source, "-o", output, check=True)
+    return Shader(output)
+
+
+def compile_ours(folder, output, developments=(0, 1)):
+    """Returns the shaders of the first"""
+    jobs = {}
+    for entry in ENTRIES:
+        for development in developments:
+            command = [os.path.join(os.environ["VULKAN_SDK"], "Bin", "dxc.exe"), "-T", "cs_6_0", "-E", entry, "-HV", "2018", "-O3", "-spirv", "-fspv-target-env=vulkan1.0", "-WX", "-I", folder, "-I", GAME, "-I", CORE]
+            command += ["-fvk-b-shift", str(CBUFFER), "0", "-fvk-s-shift", str(SAMPLERS), "all", "-fvk-u-shift", str(UAV), "all", "-fspv-use-unknown-image-format"]
+            for define in ["_VULKAN=1", "_D3D11=0", "_D3D12=0", f"DEVELOPMENT={development}", "TEST=0"] + [f"LUMA_{name}_CB_INDEX=b{slot}, space7" for name, slot in (("SETTINGS", 13), ("DATA", 12), ("UI_DATA", 11), ("COMPOSITION", 10))]:
+                command += ["-D", define]
+            path = os.path.join(output, f"{entry}{development}")
+            jobs[entry, development] = path, subprocess.Popen([*command, os.path.join(folder, FILE), "-Fo", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for (entry, development), (path, job) in jobs.items():
+        messages = job.communicate()[0]
+        assert job.returncode == 0, messages[:800]
+        validation = tool("spirv-val", "--target-env", "vulkan1.0", path)
+        check(f"{entry}, DEVELOPMENT {development}: compiles without warnings, valid SPIR-V", validation.returncode == 0, validation.stderr[:400])
+    return {entry: Shader(os.path.join(output, f"{entry}{developments[0]}")) for entry in ENTRIES}
+
+
+# ---- Inputs ----
+
+def get_ids(width, height):
+    columns, rows = np.meshgrid(np.arange(width, dtype=np.uint32), np.arange(height, dtype=np.uint32))
+    return [columns.ravel(), rows.ravel(), np.uint32(0)]
+
+
+IDS = get_ids(WIDTH, HEIGHT)
+COUNT = WIDTH * HEIGHT
+
+
+def expand(texels):
+    """height x width (x channels) to 4 channels"""
+    texels = np.asarray(texels, F32)
+    texels = texels[..., None] if texels.ndim == 2 else texels
+    full = np.zeros((*texels.shape[:2], 4), F32)
+    full[..., 3] = 1
+    full[..., :texels.shape[2]] = texels
+    return full
+
+
+def image(texels, kind=Spirv.Texture):
+    return kind(expand(texels))
+
+
+def flat(*value):
+    return image(np.broadcast_to(np.asarray(value, F32), (HEIGHT, WIDTH, len(value))))
+
+
+def get_constants(size=(WIDTH, HEIGHT), blur=(64.0, 40.0, 0.5, 0.05), weapon=(0.3, 0.01), reactive=(1.0, 0.2, 0.05, 0.0), layers=0.0):
+    """[the game's in set 0, in set 1, Luma's of both]"""
+    view = np.zeros((14, 4), F32)
+    view[0], view[1], view[2] = [0, 0, -1.00001, -0.0600004], [0, 1.24481, 0, 0], [*size, 0, 0]
+    view[3:6] = np.array([-0.0181497, 0.243885, -0.000737097, 0.107286, 0.680291, -0.0093357, 0, -0.00323988, 0, 0, 0, 0]).reshape(3, 4)
+    view[6], view[7, :2] = blur, weapon
+    view[11, 3], view[12] = size[0], [size[1], 1, 1, 1]
+    view[13] = [0.05, 0.03, 0, 0]
+    sizes = [*size, 1 / size[0], 1 / size[1]]
+    instance = np.array([sizes, sizes, sizes, [0.1, 0, 0, 0]], F32)
+    luma = np.array([[*reactive], [layers, 0, 0, 0]], F32)
+    return view.tobytes(), instance.tobytes(), view.tobytes() + instance.tobytes() + luma.tobytes()
+
+
+SAMPLER_BINDINGS = {SAMPLERS: Sampler(), SAMPLERS + 1: Sampler(point=True)}
+
+
+# ---- The motion vectors and the motion blur's input ----
+
+def run_game(game, taa, constants, depth, velocity, scene, history, ids=None, last_mask=None):
+    random = np.random.default_rng(1)
+    textures = {3: image(depth, Loaded), 4: scene, (1, 1): image(velocity), (1, 2): scene, (1, TAAS[taa][1]): history}
+    if TAAS[taa][0] == 4:
+        textures |= {(1, 3): image(random.integers(0, 5, (HEIGHT, WIDTH)) if ids is None else ids), (1, 7): image(np.zeros((HEIGHT, WIDTH)) if last_mask is None else last_mask)}
+    textures |= {2: Sampler(point=True), 5: Sampler()}
+    # The light grid's constants aren't read
+    return game.run(COUNT, {0: constants[0], 1: bytes(4096), (1, 0): constants[1]}, textures, IDS)
+
+
+def make_velocity(random):
+    velocity = random.uniform(-0.03, 0.03, (HEIGHT, WIDTH, 2))
+    velocity[random.random((HEIGHT, WIDTH)) < 0.3] = 0
+    velocity[:, 40:] = 0
+    return velocity.astype(F32)
+
+
+def check_inputs(ours, games):
+    random = np.random.default_rng(3)
+    scene, history = image(random.random((HEIGHT, WIDTH, 3)) * 4), image(random.random((HEIGHT, WIDTH, 3)) * 4)
+    # The sky, the weapon with its own depth range and what is in between. With equal neighbors.
+    depth = np.choose(random.integers(0, 4, (HEIGHT, WIDTH)), [np.zeros((HEIGHT, WIDTH)), random.uniform(0.7, 0.95, (HEIGHT, WIDTH)), 10 ** random.uniform(-5, -1, (HEIGHT, WIDTH)), np.full((HEIGHT, WIDTH), 0.01)]).astype(F32)
+    velocity = make_velocity(random)
+    for case, options in (("", {}), (", long blurs", {"blur": (1920.0, 1080.0, 2.0, 0.01), "weapon": (0.1, 0.2)})):
+        constants = get_constants(**options)
+        made = ours["inputs_cs"].run(COUNT, {CBUFFER: constants[2]}, {0: image(depth), 1: image(velocity), **SAMPLER_BINDINGS}, IDS)
+        blur, motion = made["image", UAV][:, :2], made["image", UAV + 1][:, :2]
+        for taa, game in games.items():
+            expected = run_game(game, taa, constants, depth, velocity, scene, history)["image", (1, TAAS[taa][0])][:, :2]
+            still = np.isinf(expected[:, 0])
+            same = np.array_equal(still, np.isinf(blur[:, 0])) and np.isfinite(expected[~still]).all()
+            error = np.abs(blur[~still] / expected[~still] - 1).max()
+            depth_error = np.abs(blur[:, 1] / expected[:, 1] - 1).max()
+            check(f"the motion blur's input is the one of {taa}{case}", same and 0.05 < still.mean() < 0.95 and error < 1e-5 and depth_error < 1e-5, f"{still.mean():.0%} infinite, largest relative errors {error:.1e} and {depth_error:.1e}")
+    check("motion vectors: the velocity of the pixel itself, in pixels, turned around", np.abs(motion + velocity.reshape(-1, 2) * [WIDTH, HEIGHT]).max() < 1e-5)
+    broken = velocity.copy()
+    broken[3, 3], broken[5, 5], broken[7, 7], broken[9, 9] = np.nan, [np.inf, 0], [0, -np.inf], [1e6, 0]
+    motion = ours["inputs_cs"].run(COUNT, {CBUFFER: constants[2]}, {0: image(depth), 1: image(broken), **SAMPLER_BINDINGS}, IDS)["image", UAV + 1][:, :2].reshape(HEIGHT, WIDTH, 2)
+    check("motion vectors: 0 for what isn't a number, or too large", (motion[[3, 5, 7, 9], [3, 5, 7, 9]] == 0).all() and np.isfinite(motion).all())
+
+
+def check_direction(ours, games):
+    """Where the game's TAAs read their history, against where the motion vector points"""
+    velocity = np.broadcast_to(np.array([5.3 / WIDTH, -3.6 / HEIGHT], F32), (HEIGHT, WIDTH, 2))
+    depth = np.full((HEIGHT, WIDTH), 0.01, F32)
+    constants = get_constants()
+    motion = ours["inputs_cs"].run(COUNT, {CBUFFER: constants[2]}, {0: image(depth), 1: image(velocity), **SAMPLER_BINDINGS}, IDS)["image", UAV + 1][:, :2]
+    pointed = np.stack(IDS[:2], -1) + 0.5 + motion
+    inside = ((pointed > 3) & (pointed < np.array([WIDTH, HEIGHT]) - 3)).all(-1)
+    scene = image(np.random.default_rng(2).random((HEIGHT, WIDTH, 3)))
+    for taa, game in games.items():
+        history = Recorder(expand(np.random.default_rng(4).random((HEIGHT, WIDTH, 3))))
+        run_game(game, taa, constants, depth, velocity, scene, history, ids=np.zeros((HEIGHT, WIDTH)))
+        reads = [read.reshape(COUNT, 2) * [WIDTH, HEIGHT] for read in history.reads if read.size == COUNT * 2]
+        distance = np.min([np.abs(read - pointed).max(-1) for read in reads], 0)[inside].max() if reads else np.inf
+        check(f"the motion vector points where {taa} reads its history", distance < 1.01, f"{len(reads)} reads, the nearest within {distance:.2f} pixels")
+
+
+def check_return(games):
+    """The game's TAA after an upscaler, which leaves the ghosting mask as it was: whatever is in it, the picture is made of this frame and the history"""
+    random = np.random.default_rng(8)
+    scene, history = random.random((HEIGHT, WIDTH, 3)) * 4, random.random((HEIGHT, WIDTH, 3)) * 4
+    velocity, depth = make_velocity(random), random.uniform(0.001, 0.1, (HEIGHT, WIDTH))
+    for taa in ("83AC5FCA", "6B872615"):
+        made = [run_game(games[taa], taa, get_constants(), depth, velocity, image(scene), image(history), last_mask=mask)["image", (1, 8)][:, :3] for mask in (np.zeros((HEIGHT, WIDTH)), np.ones((HEIGHT, WIDTH)), random.random((HEIGHT, WIDTH)))]
+        valid = all(np.isfinite(picture).all() and picture.min() >= 0 and picture.max() <= 8 for picture in made)
+        check(f"{taa} draws from any ghosting mask without rubbish", valid, f"up to {max(picture.max() for picture in made):.2f} from up to 4")
+
+
+# ---- The reactive mask ----
+
+def run_mask(ours, scene, opaque, exposure=1.0, depth=None, previous=None, motion=(0, 0), before=None, after=None, reactive=(1.0, 0.2, 0.05), size=(WIDTH, HEIGHT)):
+    """[mask, reactivity]. `scene` and so on: height x width x 3."""
+    zeros = np.zeros((size[1], size[0]))
+    constants = get_constants(size, reactive=(*reactive, float(previous is not None)), layers=float(before is not None))
+    unused = image(np.full((size[1], size[0], 3), np.nan))
+    textures = {0: image(zeros + 0.01 if depth is None else depth), 2: image(scene), 3: image(opaque), 4: image([[exposure]]), 5: unused if previous is None else image(previous), 6: image(np.broadcast_to(np.asarray(motion, F32), (size[1], size[0], 2)))}
+    textures |= {7: unused if before is None else image(before), 8: unused if after is None else image(after), **SAMPLER_BINDINGS}
+    made = ours["mask_cs"].run(size[0] * size[1], {CBUFFER: constants[2]}, textures, get_ids(*size))
+    return [made["image", UAV + i][:, 0].reshape(size[1], size[0]) for i in (0, 1)]
+
+
+def check_mask(ours, games):
+    random = np.random.default_rng(6)
+    opaque = random.random((HEIGHT, WIDTH, 3)) * 0.5
+    glass = np.zeros((HEIGHT, WIDTH), bool)
+    glass[10:20, 10:20] = True
+    scene = opaque + glass[..., None] * np.array([3.0, 0.5, 0])
+    is_glass = lambda mask, where=glass: np.array_equal(mask >= 0.89, where) and (mask[~where] == 0).all() and mask.max() < 0.901
+
+    mask, reactivity = run_mask(ours, scene, opaque)
+    check("the mask of new transparents: 0.9, and 0 without", is_glass(mask))
+    expected = np.abs(scene / (1 + scene) - opaque / (1 + opaque)).max(-1)
+    check("their reactivity: the difference of the tonemapped scenes", np.abs(reactivity - expected).max() < 1e-6)
+    check("the scene's brightness doesn't change it with the exposure", np.abs(run_mask(ours, scene * 64, opaque * 64, 1 / 64)[1] - expected).max() < 1e-6)
+    check("the opaque scene alone isn't reactive", (run_mask(ours, opaque, opaque)[0] == 0).all())
+    # 1/255 and less stay in the texture's steps
+    check("static glass doesn't stay reactive", (run_mask(ours, scene, opaque, previous=np.round(reactivity * 255) / 255)[0] == 0).all())
+    check("transparents that left are, for a frame, but for their edge", is_glass(run_mask(ours, opaque, opaque, previous=reactivity)[0], where=~dilate(~glass)))
+    moved = np.roll(glass, (2, 3), (0, 1))
+    moved_scene = opaque + moved[..., None] * np.array([3.0, 0.5, 0])
+    flat_opaque = np.full_like(opaque, 0.2)
+    held = run_mask(ours, flat_opaque + moved[..., None] * 3.0, flat_opaque, previous=run_mask(ours, flat_opaque + glass[..., None] * 3.0, flat_opaque)[1], motion=(-3, -2))[0]
+    check("glass that moves with its motion vectors isn't", (held == 0).all())
+    jumped = run_mask(ours, moved_scene, opaque, previous=reactivity)[0]
+    check("glass that moves without them is, where it is new", (jumped[moved & ~dilate(glass)] > 0.89).all())
+    sky = np.zeros((HEIGHT, WIDTH)) + 0.01
+    sky[:, :15] = 0
+    check("nothing is in the sky, whose clouds the opaque scene doesn't have", is_glass(run_mask(ours, scene, opaque, depth=sky)[0], where=glass & (sky > 0)))
+    check("without a threshold: the reactivity, up to 0.9", np.abs(run_mask(ours, scene, opaque, reactive=(2.0, 0.0, 0.0))[0] - np.minimum(expected * 2, 0.9)).max() < 1e-6)
+
+    # Far glass, the blur of all of it, then near glass
+    blur = lambda color: sum(np.roll(color, (y, x), (0, 1)) for y in (-3, 0, 3) for x in (-3, 0, 3)) / 9
+    opaque[:, 32:34] = 5.0  # An edge that the blur changes
+    far = opaque + glass[..., None] * np.array([3.0, 0.5, 0])
+    after = blur(far)
+    near = np.zeros((HEIGHT, WIDTH), bool)
+    near[25:35, 40:55] = True
+    final = after + near[..., None] * 3.0
+    assert (np.abs(run_mask(ours, final, opaque)[0] - (glass | near) * 0.9) > 0.1).any(), "the blur has to be visible"
+    check("with a depth of field: the glass behind and in front of it, not the blur", is_glass(run_mask(ours, final, opaque, before=far, after=after)[0], where=glass | near))
+    check("with a depth of field but without its copies: nothing", (run_mask(ours, opaque, opaque)[0] == 0).all())
+
+
+def dilate(mask):
+    return np.logical_or.reduce([np.roll(mask, (y, x), (0, 1)) for y in (-1, 0, 1) for x in (-1, 0, 1)])
+
+
+def load_capture(folder, binding, kind, channels):
+    width, height = CAPTURE
+    texels = np.memmap(glob.glob(os.path.join(folder, f"83AC5FCA_0_{binding}_p*"))[0], kind, "r")
+    return texels.reshape(height, width, channels)
+
+
+def check_captured_mask(ours, folder):
+    """Every 4th pixel of the captured scene, 960x540, of dark industry in the rain: drops, sparks and a glowing gun are its transparents"""
+    pick = lambda *what: np.array(load_capture(folder, *what)[2::4, 2::4])
+    depth, opaque, scene, velocity = pick("srv3", np.float32, 1), pick("srv4", np.float16, 4), pick("srv2_space1", np.float16, 4), pick("srv1_space1", np.float16, 2)
+    size = (depth.shape[1], depth.shape[0])
+    motion = -velocity.astype(F32) * np.array(size, F32)
+    options = dict(exposure=2.0, depth=depth[..., 0], motion=motion, size=size)
+    mask, reactivity = run_mask(ours, scene[..., :3], opaque[..., :3], **options)
+    exposed = [texels[..., :3].astype(np.float64) * 2 for texels in (scene, opaque)]
+    expected = np.abs(np.subtract(*(color / (1 + color) for color in exposed))).max(-1) * (depth[..., 0] > 0)
+    check("captured: the reactivity is the scenes' difference", np.abs(reactivity - expected).max() < 1e-4)
+    share = (mask > 0).mean()
+    # The glow in the gun
+    gun = (mask[360:450, 720:840] > 0).mean()
+    check("captured: a small part is reactive, the gun's glow in it", 0.0005 < share < 0.02 and gun > 0.01 and np.array_equal(mask > 0, expected >= F32(0.2)), f"{share:.2%} of the image")
+    again = run_mask(ours, scene[..., :3], opaque[..., :3], previous=np.round(reactivity * 255) / 255, **options)[0]
+    check("captured: a frame later, all of it at rest, none of it is", (again > 0).mean() < 0.0002, f"{(again > 0).mean():.3%} of the image")
+
+
+# ---- The exposure and the output ----
+
+def check_exposure(ours):
+    shader = ours["exposure_cs"]
+
+    def run(automatic, parms, user=1.0):
+        buffers = {CBUFFER: np.array(parms, F32).tobytes(), SETTINGS: shader.pack(SETTINGS, {"Exposure": user})}
+        return shader.run(1, buffers, {0: image(np.full((2, 2), automatic))}, [np.uint32(0)] * 3)["image"][0, 0]
+
+    check("the exposure: the post process' automatic one, times its scale and the user's", run(2.0, [1, 0, 0, 0]) == 2 and run(2.0, [0.5, 9, 9, 0]) == 1 and run(2.0, [1, 0, 0, 0], 1.5) == 3)
+    check("the constants' exposure in its place", run(2.0, [1, 0, 0, 7]) == 7 and run(np.nan, [1, 0, 0, 7]) == 7)
+    odd = [run(value, [1, 0, 0, 0]) for value in (0.0, np.inf, np.nan, -1.0)] + [run(2.0, [1, 0, 0, 0], 0.0)]
+    check("it is never 0, negative, infinite or NaN", all(np.isfinite(value) and value > 0 for value in odd), str(odd))
+
+
+def check_output(ours):
+    color = np.random.default_rng(7).random((HEIGHT, WIDTH, 3)) ** 4 * 1254
+    clean = color.astype(F32).copy()
+    color[1, 1], color[2, 2], color[3, 3], color[4, 4], color[5, 5] = -3.0, np.nan, np.inf, -np.inf, [np.nan, 5.0, -1.0]
+    made = ours["output_cs"].run(COUNT, {}, {0: image(color)}, IDS)["image"].reshape(HEIGHT, WIDTH, 4)
+    odd = made[[1, 2, 3, 4, 5], [1, 2, 3, 4, 5], :3]
+    check("the output: finite, not negative, an alpha of 1", np.isfinite(made).all() and made.min() >= 0 and (made[..., 3] == 1).all() and np.array_equal(odd, [[0] * 3, [0] * 3, [64512] * 3, [0] * 3, [0, 5, 0]]))
+    untouched = np.ones((HEIGHT, WIDTH), bool)
+    untouched[[1, 2, 3, 4, 5], [1, 2, 3, 4, 5]] = False
+    check("the output: all else is the upscaler's", np.array_equal(made[untouched][:, :3], clean[untouched]))
+
+
+# ---- The C++ side, and all of it ----
+
+def read_weights(captures, output):
+    with open(os.path.join(captures, "filter_weights_36_frames.json")) as file:
+        rows = json.load(file)["rows"]
+    frames = {}
+    for row in rows:
+        frame, register, values = re.match(r"f(\d+) c(\d+): (.*?) \|", row).groups()
+        frames.setdefault(int(frame), {})[int(register)] = values.split()
+    path = os.path.join(output, "weights.txt")
+    with open(path, "w") as file:
+        for _, registers in sorted(frames.items()):
+            file.write(" ".join(registers[3] + registers[4] + registers[5][:1]) + "\n")
+    return path
+
+
+def check_code(output, weights, executables, replaced=()):
+    """TaaInputs.hpp and Engine.hpp, or with the replacements, each in one of them"""
+    os.makedirs(output, exist_ok=True)
+    source = shutil.copy(os.path.join(HERE, "TaaInputsCheck.cpp"), output)
+    codes = {}
+    for path in HEADERS:
+        with open(path, encoding="utf-8") as header:
+            codes[os.path.basename(path)] = header.read()
+    for old, new in zip(replaced[::2], replaced[1::2]):
+        assert sum(code.count(old) for code in codes.values()) == 1, old
+        codes = {name: code.replace(old, new) for name, code in codes.items()}
+    for name, code in codes.items():
+        with open(os.path.join(output, name), "w", encoding="utf-8") as header:  # Next to the source, so before the game's
+            header.write(code)
+    failed, printed = Native.run(output, [source, os.path.join(LUMA2, "Source", "Core", "System", "MemoryScan.cpp")], weights, *executables, game="DOOM Eternal")
+    if failed is None:
+        check("TaaInputsCheck.cpp builds without warnings", False, printed)
+        return
+    lines = [line for line in printed.splitlines() if line[:4] in ("ok  ", "FAIL")]
+    for line in lines:
+        check("C++: " + line[5:], line.startswith("ok"))
+    check("C++: all of its checks ran", failed == sum(line.startswith("FAIL") for line in lines) and len(lines) > 10, f"exit code {failed}")
+
+
+SHADER_MUTATIONS = {
+    "motion vectors that aren't turned around": ("motion = -VelocityMap", "motion = VelocityMap"),
+    "motion vectors in UV": ("Load(int3(pixel, 0)) * TexSize.xy;", "Load(int3(pixel, 0));"),
+    "NaN in the motion vectors": ("all(abs(motion) < 65504.0) ? motion : 0.0", "motion"),
+    "the farthest neighbor": ("depth < closest.z ? float3", "depth > closest.z ? float3"),
+    "the last of equal neighbors": ("depth < closest.z ? float3", "depth <= closest.z ? float3"),
+    "a neighbor left out": ("int2(-1, 1), int2(1, 1)}", "int2(-1, 1), int2(-1, 1)}"),
+    "the image's border": ("(isInside ? DepthMap", "(true ? DepthMap"),
+    "the weapon's depth range": ("closest.z < DepthBias.x ? DepthBias.y : 0.0", "0.0"),
+    "the longest blur": ("saturate(MotionBlurParms.w * rsqrt", "(MotionBlurParms.w * rsqrt"),
+    "the blur's scale": ("length(velocity * MotionBlurParms.xy)", "length(velocity)"),
+    "the mask without the exposure": ("b *= ExposureMap", "b *= 1.0; //"),
+    "the mask in the sky": ("DepthMap.Load(texel) <= 0.0 ? 0.0 : ", ""),
+    "all of static glass": ("changed ? mask : 0.0", "mask"),
+    "the mask against the motion": ("pixel + 0.5 + MotionVectorMap", "pixel + 0.5 - MotionVectorMap"),
+    "only the new reactivity": ("strongest = max(reactivity, PreviousReactivityMap.Load(int3(previous, 0)));", ""),
+    "the change against the pixel alone": ("clamp(previous + int2(x, y), 0, last)", "previous"),
+    "a mask up to 1": ("? 0.9 : 0.0) : min(strongest, 0.9)", "? 1.0 : 0.0) : strongest"),
+    "the blur as a transparent": ("if (HasBlurLayers > 0.0)", "if (HasBlurLayers > 1.0)"),
+    "no glass in front of the blur": ("max(GetDifference(BeforeBlurMap.Load(texel), opaque), GetDifference(scene, AfterBlurMap.Load(texel)))", "GetDifference(BeforeBlurMap.Load(texel), opaque)"),
+    "no glass behind the blur": ("max(GetDifference(BeforeBlurMap.Load(texel), opaque), GetDifference(scene, AfterBlurMap.Load(texel)))", "GetDifference(scene, AfterBlurMap.Load(texel))"),
+    "the constants' exposure ignored": ("ToneMapParms.w != 0.0 ? ToneMapParms.w : ", ""),
+    "the scene's scale ignored": (" * ToneMapParms.x * LumaSettings", " * LumaSettings"),
+    "the user's exposure ignored": (" * LumaSettings.GameSettings.Exposure", " * max(LumaSettings.GameSettings.Exposure, 100.0) / 100.0"),
+    "an exposure of 0": ("clamp(exposure, 1e-5, 65504.0)", "exposure"),
+    "negative output": ("color >= 0.0 ? min(color, 64512.0) : 0.0", "min(color, 64512.0)"),
+    "infinite output": ("min(color, 64512.0)", "color"),
+    "the output's alpha": ("64512.0) : 0.0, 1.0)", "64512.0) : 0.0, 0.0)"),
+}
+CODE_MUTATIONS = {
+    "x and y swapped": ("return {Luma::Effects::SR::HaltonSequence(phase, 3), -Luma::Effects::SR::HaltonSequence(phase, 2)};", "return {Luma::Effects::SR::HaltonSequence(phase, 2), -Luma::Effects::SR::HaltonSequence(phase, 3)};"),
+    "y up": ("-Luma::Effects::SR::HaltonSequence(phase, 2)};", "Luma::Effects::SR::HaltonSequence(phase, 2)};"),
+    "x turned around": ("return {Luma::Effects::SR::HaltonSequence(phase, 3), -", "return {-Luma::Effects::SR::HaltonSequence(phase, 3), -"),
+    "the kernel's y turned around": ("float(i / 3) - 1.f + jitter.y", "float(i / 3) - 1.f - jitter.y"),
+    "another kernel's radius": ("* 2.f / 1.5f", "* 2.f / 1.6f"),
+    "a loose tolerance": ("TOLERANCE = 1e-3f", "TOLERANCE = 0.2f"),
+    "the kernel's outer part": ("12.f * x * x - 20.f * x", "12.f * x * x - 19.f * x"),
+    "the last weight ignored": ("view.filter_weights_2.x}", "0.f}"),
+    "near and far swapped": (".near_plane = row.w / row.z, .far_plane = row.w / (1.f + row.z)", ".near_plane = row.w / (1.f + row.z), .far_plane = row.w / row.z"),
+    "half the field of view": ("2.f * std::atan", "std::atan"),
+    "the frame's own exposure": ("entries[0].frame == frame && !IsHistoryLost(entries[1].frame, frame) ? entries[1]", "false ? entries[1]"),
+    "an old exposure": ("return IsHistoryLost(entry.frame, frame) ? std::nullopt : ", "return "),
+    "an exposure whose image is gone": ("entry.frame != 0 && is_gone(entry.exposure)", "entry.frame == 1 && is_gone(entry.exposure)"),
+    "a history that is never lost": ("frame - last_frame > MAX_FRAME_GAP", "frame - last_frame > 1000"),
+    "a later history": ("(frame > last_frame && ", "(true && "),
+    "a fallback that keeps the history": ("last_frame = fallback == SrFallback::None ? frame : 0;", "last_frame = fallback == SrFallback::None ? frame : last_frame.load();"),
+    "another size that keeps the history": ("   {\n      last_frame = 0;\n   }", "   {\n   }"),
+    "a scaled frame for the upscaler": ("if (!state.is_full_size)", "if (false)"),
+    "a frame without its jitter": ("if (!state.has_jitter)", "if (false)"),
+    "a frame without its images": ("state.has_inputs ? SrFallback::None : SrFallback::Inputs", "SrFallback::None"),
+    "the width alone": ("scene.x != output.x || scene.y != output.y", "scene.x != output.x"),
+    "the height alone": ("scene.x != output.x || scene.y != output.y", "scene.y != output.y"),
+    "back at once": ("return full_frames >= wait;", "return true;"),
+    "back soon without the hold": ("wait = !is_held ? FREE_FRAMES : (", "wait = !is_held && false ? FREE_FRAMES : ("),
+    "a wait that never grows": ("std::min(wait * 2, FREE_FRAMES)", "HELD_FRAMES"),
+    "a wait that stays long": ("std::min(wait * 2, FREE_FRAMES) : HELD_FRAMES", "std::min(wait * 2, FREE_FRAMES) : std::max(wait * 2, HELD_FRAMES)"),
+    "the engine held without an upscaler": ("return holds_full_size && is_free", "return (holds_full_size || true) && is_free"),
+    "NVIDIA DLSS's limits held": ("return holds_full_size && is_free", "return holds_full_size && (is_free || true)"),
+    "the engine never held": ("? 1.f : minimum", "? 0.f : minimum"),
+}
+
+
+def check_shaders(ours, games, captures):
+    check_inputs(ours, games)
+    check_direction(ours, games)
+    check_mask(ours, games)
+    check_captured_mask(ours, captures)
+    check_exposure(ours)
+    check_output(ours)
+
+
+def take():
+    taken = results[:]
+    results.clear()
+    return taken
+
+
+def run_shader_mutation(text, replaced, games, captures):
+    with tempfile.TemporaryDirectory() as output:
+        with open(os.path.join(GAME, FILE), encoding="utf-8") as source:
+            code = source.read()
+        assert code.count(replaced[0]) == 1, text
+        with open(os.path.join(output, FILE), "w", encoding="utf-8") as target:
+            target.write(code.replace(*replaced))
+        check_shaders(compile_ours(output, output, (0,)), games, captures)
+    return take()
+
+
+def run_code_mutation(replaced, weights, executables):
+    with tempfile.TemporaryDirectory() as output:
+        check_code(output, weights, executables, replaced)
+    return take()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("spirv")
+    parser.add_argument("captures")
+    parser.add_argument("--mutations", action="store_true")
+    parser.add_argument("--game", help="the game's folder, for the code that finds the engine's functions in its executables")
+    parser.add_argument("--quiet", action="store_true", help="only what fails")
+    arguments = parser.parse_args()
+    failures = []
+    executables = []
+    for name in EXECUTABLES:
+        path = os.path.join(arguments.game or "", name)
+        if arguments.game and os.path.isfile(path):
+            executables.append(path)
+        else:
+            print(f"skipped: Engine.hpp in {name}, which isn't there (--game)")
+    with tempfile.TemporaryDirectory() as output:
+        weights = read_weights(arguments.captures, output)
+        games = {taa: flatten(os.path.join(arguments.spirv, f"{taa}.cs.spv"), os.path.join(output, taa)) for taa in TAAS}
+        ours = compile_ours(GAME, output)
+        check_shaders(ours, games, arguments.captures)
+        check_return(games)
+        check_code(os.path.join(output, "code"), weights, executables)
+        taken = take()
+        for passed, name, detail in taken:
+            if not passed or not arguments.quiet:
+                print(f"{'ok  ' if passed else 'FAIL'} {name}{': ' + detail if detail else ''}")
+            failures += [] if passed else [name]
+        print(f"{len(taken)} checks, {len(failures)} failures")
+        if arguments.mutations and not failures:
+            with concurrent.futures.ProcessPoolExecutor(6) as pool:
+                jobs = {text: pool.submit(run_shader_mutation, text, replaced, games, arguments.captures) for text, replaced in SHADER_MUTATIONS.items()}
+                jobs |= {text: pool.submit(run_code_mutation, replaced, weights, executables) for text, replaced in CODE_MUTATIONS.items()}
+                for text, job in jobs.items():
+                    caught = [name for passed, name, _ in job.result() if not passed]
+                    built = not any("builds without" in name for name in caught)
+                    print(f"{'ok  ' if caught and built else 'FAIL'} mutation, {text}: {len(caught)} checks fail{', first: ' + caught[0] if caught else ''}")
+                    failures += [] if caught and built else [text]
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

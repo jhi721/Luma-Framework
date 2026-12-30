@@ -32,6 +32,9 @@
     <Project Path="Source/Games/DOOM 2016/DOOM 2016.vcxproj" Id="8b23351f-2865-5151-a77a-3eb8effe1a37">
       <Build Solution="*|Win32" Project="false" />
     </Project>
+    <Project Path="Source/Games/DOOM Eternal/DOOM Eternal.vcxproj" Id="bd0e1500-d068-491a-8088-15c69bb63890">
+      <Build Solution="*|Win32" Project="false" />
+    </Project>
     <Project Path="Source/Games/Final Fantasy VII Remake/Final Fantasy VII Remake.vcxproj" Id="f382787c-51ca-4eb8-80b1-f627ce17fe08">
       <Build Solution="*|Win32" Project="false" />
     </Project>

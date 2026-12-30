@@ -1,7 +1,7 @@
 """Runs a pixel or compute shader's SPIR-V on the CPU, on many pixels at once (numpy), so a check sees the same code the game's driver gets.
 
-Only what DXC writes at -O3 for Luma's shaders: one function, no loops. A block runs for every pixel and a mask says which ones are in it, so a
-group is past a barrier at once. A compute shader with group shared memory needs whole groups."""
+Only what DXC writes at -O3 for Luma's shaders: one function. A block runs for every pixel and a mask says which ones are in it, so a
+group is past a barrier at once. A loop's blocks run again until no pixel is left in it. A compute shader with group shared memory needs whole groups."""
 import struct
 
 import numpy as np
@@ -53,6 +53,33 @@ class PointTexture(Texture):
         # As above, NaN too. Between two texels the GPU's fixed point rounds down.
         x, y = (np.floor(np.round(np.clip(np.nan_to_num(np.asarray(c, np.float64)) * size, -1e6, 1e6) * 256) / 256) for c, size in ((u, self.width), (v, self.height)))
         return self.fetch(*np.broadcast_arrays(x.astype(np.int64), y.astype(np.int64)))
+
+
+class Texture3D:
+    """texels: depth x height x width x 4, clamped"""
+
+    def __init__(self, texels):
+        self.texels = np.asarray(texels, F32)
+
+    def fetch(self, x, y, z):
+        """NaN outside of it, where the API gives 0 or anything"""
+        index = [np.asarray(c).astype(np.int64) for c in (z, y, x)]
+        inside = np.logical_and.reduce([(i >= 0) & (i < size) for i, size in zip(index, self.texels.shape)])
+        texels = self.texels[tuple(np.clip(i, 0, size - 1) for i, size in zip(index, self.texels.shape))]
+        return np.where(inside[..., None], texels, F32(np.nan))
+
+    def sample(self, *uvw):
+        positions = np.broadcast_arrays(*(np.clip(np.nan_to_num(np.asarray(c, np.float64)) * size - 0.5, -1e6, 1e6) for c, size in zip(uvw, self.texels.shape[2::-1])))
+        positions = [np.round(p * 256) / 256 for p in positions]
+        total = 0
+        for corner in range(8):
+            weight, index = 1, []
+            for axis, p in enumerate(positions):
+                low, bit = np.floor(p), corner >> axis & 1
+                weight = weight * ((p - low) if bit else 1 - (p - low))
+                index.append(np.clip(low + bit, 0, self.texels.shape[2 - axis] - 1).astype(np.int64))
+            total = total + self.texels[index[2], index[1], index[0]] * weight[..., None].astype(F32)
+        return total
 
 
 class PointSampler:
@@ -115,6 +142,7 @@ BINARY = {
     184: np.less, 185: lambda a, b: ~(a >= b), 186: np.greater, 187: lambda a, b: ~(a <= b),
     188: np.less_equal, 189: lambda a, b: ~(a > b), 190: np.greater_equal, 191: lambda a, b: ~(a < b),
     194: lambda a, b: a >> np.asarray(b).astype(np.asarray(a).dtype), 195: lambda a, b: a >> np.asarray(b).astype(np.asarray(a).dtype),
+    140: np.fmod, 141: np.mod,
     196: lambda a, b: a << np.asarray(b).astype(np.asarray(a).dtype), 197: lambda a, b: a | b, 198: lambda a, b: a ^ b, 199: lambda a, b: a & b,
 }
 # GLSL.std.450
@@ -237,7 +265,10 @@ class Shader:
             return [self._read(data, w[0], offset + 4 * i) for i in range(w[1])]
         if op == 30:
             return [self._read(data, member, offset + self.offsets[type_id, i]) for i, member in enumerate(w)]
-        return np.frombuffer(data, F32 if op == 22 else (np.int32 if w[1] else np.uint32), 1, offset)[0]
+        if op == 28:
+            return [self._read(data, w[0], offset + self.decorations[type_id][6] * i) for i in range(int(self.constants[w[1]]))]
+        words = np.frombuffer(data, np.uint32)  # An offset of its own per pixel is within the data where the mask is
+        return words[np.clip(offset // 4, 0, len(words) - 1)].view(F32 if op == 22 else (np.int32 if w[1] else np.uint32))
 
     def run(self, count, buffers, textures, position, inputs=None):
         """The outputs, {location: count x 4}, a storage image's by "image" (the last one) and by ("image", binding). self.discarded: the pixels that were. position: the pixel's, or a compute shader's id. buffers and textures by (set, binding) or, in set 0, the binding."""
@@ -273,11 +304,16 @@ class Shader:
             else:
                 memory[variable] = self._zero(type_id)
         edges = {self.blocks[0][0]: [(None, np.ones(count, bool))]}
-        done = set()
+        places = {label: i for i, (label, _) in enumerate(self.blocks)}
+        repeated = set()  # Blocks of loops, whose values stay what they were for the pixels that have left
+        self.position, self.textures = position, textures
         with np.errstate(all="ignore"):
-            for label, instructions in self.blocks:
-                done.add(label)
-                incoming = edges.get(label, [])
+            place = 0
+            while place < len(self.blocks):
+                label, instructions = self.blocks[place]
+                place += 1
+                again = None
+                incoming = edges.pop(label, [])
                 mask = np.zeros(count, bool)
                 for _, edge in incoming:
                     mask |= edge
@@ -288,10 +324,19 @@ class Shader:
                             values.setdefault(w[1], self._zero(w[0]) if self.types[w[0]][0] in (20, 21, 22, 23, 24) else None)
                     continue
                 for op, w in instructions:
+                    old = values.get(w[1]) if label in repeated and len(w) > 1 and w[0] in self.types else None
                     targets = self._execute(op, w, values, memory, pointers, incoming, mask, count)
+                    if old is not None and values[w[1]] is not old and not isinstance(old, tuple):
+                        values[w[1]] = _map(lambda new, last: np.where(mask, new, last), values[w[1]], old)
                     for target, edge in targets or ():
-                        assert target not in done, "a loop"
+                        if places[target] < place and not edge.any():
+                            continue
                         edges.setdefault(target, []).append((label, edge))
+                        if places[target] < place:
+                            again = places[target]
+                if again is not None:
+                    repeated.update(other for other, _ in self.blocks[again:place])
+                    place = again
         full = lambda value: np.stack([np.broadcast_to(np.asarray(c, F32), (count,)) for c in (value if isinstance(value, list) else [value])], -1)
         found = {location: full(memory[variable]) for location, variable in outputs.items()}
         for image, value in self.written.items():
@@ -300,7 +345,7 @@ class Shader:
 
     def _execute(self, op, w, values, memory, pointers, incoming, mask, count):
         v = lambda i: values[w[i]]
-        if op in (8, 56, 224, 225, 247, 253, 255):  # Lines, ends, barriers and merges
+        if op in (8, 56, 224, 225, 246, 247, 253, 255):  # Lines, ends, barriers and merges
             return None
         if op == 252:
             self.discarded |= mask
@@ -342,9 +387,11 @@ class Shader:
         elif op == 65:
             data, type_id, offset = pointers[w[2]]
             for index in w[3:]:
-                index = int(values[index])
+                index = values[index]
                 struct_op, members = self.types[type_id]
-                offset += self.offsets[type_id, index] if struct_op == 30 else 4 * index
+                index = int(index) if struct_op == 30 or np.ndim(index) == 0 else np.asarray(index).astype(np.int64)
+                stride = self.decorations[type_id][6] if struct_op in (28, 29) else 4
+                offset = offset + (self.offsets[type_id, index] if struct_op == 30 else stride * index)
                 type_id = members[index] if struct_op == 30 else members[0]
             pointers[result] = (data, type_id, offset)
         elif op == 61:
@@ -360,7 +407,7 @@ class Shader:
                     return None
                 for index in indices:
                     # An index of its own per pixel
-                    value = value[int(index)] if np.ndim(index) == 0 else _map(lambda *items: np.choose(index, items), *value)
+                    value = value[int(index)] if np.ndim(index) == 0 else _map(lambda *items: np.choose(index, items, mode="clip"), *value)
                 values[result] = value
         elif op == 245:
             pairs = {label: value for value, label in zip(w[2::2], w[3::2])}
@@ -394,12 +441,11 @@ class Shader:
         elif op == 100:
             values[result] = v(2)
         elif op in (87, 88):
-            u, y = v(3)[:2]
-            texels = v(2).sample(u, y)
+            texels = v(2).sample(*(v(3) if isinstance(v(2), Texture3D) else v(3)[:2]))
             values[result] = [texels[..., i] for i in range(4)]
-        elif op == 95:
-            x, y = v(3)[:2]
-            texels = v(2).fetch(*np.broadcast_arrays(np.asarray(x).astype(np.int64), np.asarray(y).astype(np.int64)))
+        elif op in (95, 98):
+            texture = self.textures[v(2)[1]] if op == 98 else v(2)
+            texels = texture.fetch(*np.broadcast_arrays(*(np.asarray(c).astype(np.int64) for c in v(3)[:3 if isinstance(texture, Texture3D) else 2])))
             values[result] = [texels[..., i] for i in range(4)]
         elif op == 96:
             assert len(w) == 5 or w[5] == 32, "an operand but ConstOffsets"
@@ -422,6 +468,11 @@ class Shader:
         elif op == 169:
             condition, a, b = v(2), v(3), v(4)
             values[result] = _map(np.where, condition, a, b) if isinstance(condition, list) or isinstance(a, list) else np.where(condition, a, b)
+        elif op == 346:  # The other pixel of a pair, for a grid of whole groups in rows and a subgroup of 16 or more: 1 is in x, 8 in y
+            assert int(v(4)) in (1, 8)
+            columns = int(np.max(self.position[0])) + 1
+            neighbor = (self.position[1] ^ (int(v(4)) >> 3)).astype(np.int64) * columns + (self.position[0] ^ (int(v(4)) & 1))
+            values[result] = np.broadcast_to(v(3), (count,))[neighbor]
         elif op == 124:
             kind = self.types[w[0]]
             kind = self.types[kind[1][0]] if kind[0] == 23 else kind
@@ -429,8 +480,18 @@ class Shader:
             values[result] = _map(lambda a: np.asarray(a).view(dtype), v(2))
         elif op == 12:
             arguments = [values[i] for i in w[4:]]
-            if w[3] == 66:
+            if len(arguments) == 3 and w[3] == 4:  # AMD's "FMax3AMD": with one argument it's GLSL's absolute value
+                values[result] = np.fmax(np.fmax(arguments[0], arguments[1]), arguments[2])
+            elif w[3] == 66:
                 values[result] = np.sqrt(_dot(arguments[0], arguments[0]))
+            elif w[3] == 67:
+                difference = _map(lambda a, b: a - b, *arguments)
+                values[result] = np.sqrt(_dot(difference, difference))
+            elif w[3] == 68:
+                (a, b, c), (d, e, f) = arguments
+                values[result] = [b * f - c * e, c * d - a * f, a * e - b * d]
+            elif w[3] == 64:
+                values[result] = [((np.asarray(arguments[0]) >> np.uint32(shift)) & np.uint32(255)).astype(F32) / F32(255) for shift in (0, 8, 16, 24)]
             elif w[3] == 69:
                 length = np.sqrt(_dot(arguments[0], arguments[0]))
                 values[result] = [c / length for c in arguments[0]]
