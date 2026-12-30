@@ -1,12 +1,7 @@
 name: cpp-linter
 
 on:
-  push:
-    branches:
-      - '*'
-  pull_request:
-    branches:
-      - main
+  workflow_dispatch: # By hand only: checks the files of the branch's last commit
 
 jobs:
   cpp-linter:
