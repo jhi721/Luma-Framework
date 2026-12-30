@@ -126,6 +126,17 @@ HMODULE GetSelf()
    return self;
 }
 
+uint64_t GetFileVersion(HMODULE module)
+{
+   constexpr size_t FIXED_INFO = 40; // After the block's sizes and its name, "VS_VERSION_INFO"
+   const HRSRC resource = FindResourceW(module, MAKEINTRESOURCEW(VS_VERSION_INFO), RT_VERSION);
+   const HGLOBAL loaded = resource ? LoadResource(module, resource) : nullptr;
+   if (!loaded || SizeofResource(module, resource) < FIXED_INFO + sizeof(VS_FIXEDFILEINFO))
+      return 0;
+   const auto& info = *reinterpret_cast<const VS_FIXEDFILEINFO*>(static_cast<const std::byte*>(LockResource(loaded)) + FIXED_INFO);
+   return info.dwSignature == VS_FFI_SIGNATURE ? uint64_t(info.dwFileVersionMS) << 32 | info.dwFileVersionLS : 0;
+}
+
 std::filesystem::path GetSelfDirectory()
 {
    return GetPath(self).parent_path();

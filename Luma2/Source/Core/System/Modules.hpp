@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <span>
 #include <string>
@@ -18,6 +19,8 @@ struct ExportLookup
 
 void SetSelf(HMODULE module);
 std::filesystem::path GetPath(HMODULE module);
+// 16 bits a part, 0 when it has none. From its resources: a version.dll of another's can be in the process.
+uint64_t GetFileVersion(HMODULE module);
 std::filesystem::path GetSelfDirectory();
 // Luma's dll, null (the executable) before SetSelf
 HMODULE GetSelf();

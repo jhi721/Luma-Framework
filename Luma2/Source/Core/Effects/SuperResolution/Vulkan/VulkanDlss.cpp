@@ -18,6 +18,7 @@
 #include "Effects/SuperResolution/Vulkan/VulkanNgxSession.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanSdk.hpp"
 #include "System/Modules.hpp"
+#include "Utils/Strings.hpp"
 #endif
 
 namespace Luma {
@@ -89,6 +90,16 @@ void Stop(VkDevice device)
    const auto lock = NgxSession::LockCalls();
    if (NgxSession::RemoveUser(device))
       NVSDK_NGX_VULKAN_Shutdown1(device);
+}
+
+// The game's own NGX start, or NVIDIA's driver, may have given the process another one than Luma's
+std::string GetDllInfo()
+{
+   const HMODULE dll = GetModuleHandleW(L"nvngx_dlss.dll");
+   if (!dll)
+      return "a DLSS of NVIDIA's driver";
+   const uint64_t version = System::Modules::GetFileVersion(dll);
+   return std::format("DLSS {}.{}.{}.{}, {}", version >> 48, version >> 32 & 0xFFFF, version >> 16 & 0xFFFF, version & 0xFFFF, Utils::Strings::ToUtf8(System::Modules::GetPath(dll)));
 }
 
 // Without it DLSS runs all the same
@@ -186,7 +197,7 @@ bool Init([[maybe_unused]] State& state, [[maybe_unused]] VkDevice device)
    if (state.capabilities.supported)
    {
       state.capabilities.provider_version = "NGX Vulkan";
-      Log::Info("SR: Vulkan DLSS initialized");
+      Log::Info("SR: Vulkan DLSS initialized with {}", GetDllInfo());
       if (GetOptions().ray_reconstruction)
       {
          state.ray_reconstruction = FindRayReconstruction(*state.capabilities_params);

@@ -229,18 +229,6 @@ bool ReplaceImports(HMODULE library)
       ReplaceImport(library, "vkDeviceWaitIdle", library_device_wait_idle, &LibraryDeviceWaitIdle);
 }
 
-// 16 bits a part, 0 when it has none. From its resources: a version.dll of another's can be in the process.
-uint64_t GetFileVersion(HMODULE module)
-{
-   constexpr size_t FIXED_INFO = 40; // After the block's sizes and its name, "VS_VERSION_INFO"
-   const HRSRC resource = FindResourceW(module, MAKEINTRESOURCEW(VS_VERSION_INFO), RT_VERSION);
-   const HGLOBAL loaded = resource ? LoadResource(module, resource) : nullptr;
-   if (!loaded || SizeofResource(module, resource) < FIXED_INFO + sizeof(VS_FIXEDFILEINFO))
-      return 0;
-   const auto& info = *reinterpret_cast<const VS_FIXEDFILEINFO*>(static_cast<const std::byte*>(LockResource(loaded)) + FIXED_INFO);
-   return info.dwSignature == VS_FFI_SIGNATURE ? uint64_t(info.dwFileVersionMS) << 32 | info.dwFileVersionLS : 0;
-}
-
 // Never unloaded, as on D3D12. The error, empty when it's there.
 std::string LoadApi(Ffx::Api& api)
 {
@@ -256,7 +244,7 @@ std::string LoadApi(Ffx::Api& api)
       const HMODULE library = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
       if (!library)
          return "no amd_fidelityfx_framegeneration_vk.dll next to Luma";
-      const uint64_t version = GetFileVersion(library);
+      const uint64_t version = System::Modules::GetFileVersion(library);
       if (version != KNOWN_VERSION || !ReplaceImports(library) || !Ffx::FindFunctions(loaded, library))
       {
          FreeLibrary(library);
