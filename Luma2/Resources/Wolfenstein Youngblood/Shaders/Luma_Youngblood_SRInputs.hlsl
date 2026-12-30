@@ -235,18 +235,21 @@ RWTexture2D<float> ReactivityOutput : register(u1);
 cbuffer OutlinesInputs : register(b0)
 {
    float4 ManualExposure; // x: above 0, y is the exposure
+   float4 ScenePixel; // zw: 1 / the size of the scene's image
 }
 
-Texture2D<float3> SceneCopy : register(t0); // From before the depth of field
-Texture2D<float3> Outlines : register(t1); // Black where there are none
-Texture2D<float> OutlinesExposure : register(t2); // The game's, 2x2, all the same
-RWTexture2D<float4> OutlinedOutput : register(u0);
+Texture2D<float3> Outlines : register(t0); // Black where there are none. Half as large as the scene's image.
+Texture2D<float> OutlinesExposure : register(t1); // The game's, 2x2, all the same
+[[vk::image_format("unknown")]] RWTexture2D<float4> SceneCopy : register(u0); // From before the depth of field, in the scene's format
 
 // As the game adds them to the scene after its depth of field: the mask's copy of the scene has them too then
 [numthreads(8, 8, 1)] void outlines_cs(uint3 id : SV_DispatchThreadID) {
    const float exposure = ManualExposure.x > 0.0 ? ManualExposure.y : OutlinesExposure.Load(int3(0, 0, 0));
-   const float3 outlines = Outlines.Load(int3(id.xy, 0));
-   OutlinedOutput[id.xy] = float4(SceneCopy.Load(int3(id.xy, 0)) + (max3(outlines) > 0.0 ? outlines / exposure : 0.0), 1.0);
+   const float3 outlines = Outlines.SampleLevel(LinearSampler, (id.xy + 0.5) * ScenePixel.zw, 0.0);
+   [branch] if (max3(outlines) > 0.0)
+   {
+      SceneCopy[id.xy] = float4(SceneCopy[id.xy].rgb + outlines / exposure, 1.0);
+   }
 }
 
 // ---- The exposure ----
@@ -279,6 +282,13 @@ float4 SanitizeScene(float3 color)
 
 [numthreads(8, 8, 1)] void output_cs(uint3 id : SV_DispatchThreadID) {
    SceneOutput[id.xy] = SanitizeScene(Upscaled.Load(int3(id.xy, 0)).rgb);
+}
+
+[[vk::image_format("rgba16f")]] RWTexture2D<float4> UpscaledInPlace : register(u0);
+
+// Below 100% the motion blur and "history_cs" read the upscaler's own image
+[numthreads(8, 8, 1)] void sanitize_cs(uint3 id : SV_DispatchThreadID) {
+   UpscaledInPlace[id.xy] = SanitizeScene(UpscaledInPlace[id.xy].rgb);
 }
 
 cbuffer HistoryInputs : register(b0)

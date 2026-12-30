@@ -18,7 +18,8 @@
 //   side of the middle in turn, whatever the jitter, which its TAA makes nothing of.
 // - Offset: closer to the surface. The game's start 7.5 cm above one that is 10 m away, and what touches it comes off in the reflection.
 // - Lobe: nearly all of the directions that the material asks for, for DLSS Ray Reconstruction. The game leaves out the outer quarter against noise.
-// RayHitPatch.hpp has the changes of what they hit.
+// - Noise: random numbers that are even over the pixels next to each other, for the game's own filter. The game's are white noise, which Ray Reconstruction wants.
+// RayHitPatch.hpp has the changes of what they hit, GlassPatch.hpp those of the glass.
 namespace Youngblood {
 constexpr std::array<uint32_t, 2> RAY_SHADERS = {0xA36503BF, 0xAFCFDDD3}; // Of the opaque surfaces and of the glass
 
@@ -39,13 +40,15 @@ enum RayChange : uint32_t // Bits
    RAY_CHANGE_AMBIENT = 8,
    RAY_CHANGE_LOBE = 16,
    RAY_CHANGE_VIEW = 32,
-   RAY_CHANGES_END = 64,
+   RAY_CHANGE_NOISE = 64,
+   RAY_CHANGE_GLASS = 128,
+   RAY_CHANGES_END = 256,
 };
 
-// The switch: a fraction of "rt_glossyReflectionsBlurRadius" that nobody sets, the bits / 1024. The shaders have that variable in a constant that they don't
+// The switch: a fraction of "rt_glossyReflectionsBlurRadius" that nobody sets, the bits / 4096. The shaders have that variable in a constant that they don't
 // read. To the composite, whose blur has it as a radius, it's 0.06 pixels at most.
-constexpr float RAY_MARK_STEP = 1.f / 1024.f;
-constexpr float RAY_MARK_TOLERANCE = 1.f / 256.f; // In steps. The marks are exact, a radius like 50.04 isn't one: 40.96 steps.
+constexpr float RAY_MARK_STEP = 1.f / 4096.f;
+constexpr float RAY_MARK_TOLERANCE = 1.f / 256.f; // In steps. The marks are exact, a radius like 50.04 isn't one: 163.84 steps.
 
 // The player's own radius without a change, else the nearest whole one with the mark
 inline float MarkRays(float blur_radius, uint32_t changes)
@@ -56,9 +59,10 @@ inline float MarkRays(float blur_radius, uint32_t changes)
 namespace Rays {
 constexpr uint32_t OP_FUNCTION_CALL = 57, OP_CONVERT_F_TO_U = 109, OP_CONVERT_F_TO_S = 110, OP_CONVERT_U_TO_F = 112, OP_VECTOR_TIMES_SCALAR = 142, OP_DOT = 148;
 constexpr uint32_t OP_LOGICAL_OR = 166, OP_LOGICAL_AND = 167, OP_SELECT = 169, OP_I_EQUAL = 170, OP_I_NOT_EQUAL = 171, OP_U_LESS_THAN = 176, OP_F_ORD_EQUAL = 180, OP_F_ORD_LESS_THAN = 184;
-constexpr uint32_t OP_BITWISE_AND = 199, OP_LABEL = 248;
-constexpr uint32_t FABS = 4, FRACT = 10; // Of GLSL.std.450
-constexpr uint32_t STORAGE_UNIFORM = 2, STORAGE_FUNCTION = 7, WORLD_RAY_DIRECTION = 5322;
+constexpr uint32_t OP_I_ADD = 128, OP_I_SUB = 130, OP_I_MUL = 132, OP_SHIFT_RIGHT = 194, OP_SHIFT_LEFT = 196, OP_BITWISE_OR = 197, OP_BITWISE_XOR = 198, OP_BITWISE_AND = 199, OP_LABEL = 248;
+constexpr uint32_t OP_IMAGE_SAMPLE_LOD = 88;
+constexpr uint32_t FABS = 4, FRACT = 10, SQRT = 31, FMIN = 37, FCLAMP = 43; // Of GLSL.std.450
+constexpr uint32_t STORAGE_UNIFORM = 2, STORAGE_FUNCTION = 7, WORLD_RAY_DIRECTION = 5322, FRAGMENT_POSITION = 15;
 constexpr uint32_t FRAME_ROW = 6, REFLECTIONS_ROW = 19; // Of the view's constants. The latter's y is the blur's radius.
 
 struct Module
@@ -73,7 +77,7 @@ struct Module
    std::vector<Luma::Shaders::Spirv::Instruction> code; // All of the functions
    std::vector<Luma::Shaders::Spirv::Instruction> selects, stores, chains;
    std::vector<Sum> sums;
-   uint32_t extended = 0, int_type = 0, uint_type = 0, float_type = 0, float2_type = 0, float3_type = 0, bool_type = 0, float2_pointer = 0, ray_direction = 0;
+   uint32_t extended = 0, int_type = 0, uint_type = 0, float_type = 0, float2_type = 0, float3_type = 0, int2_type = 0, bool_type = 0, float2_pointer = 0, ray_direction = 0, fragment_position = 0;
    size_t first_function = 0;
 
    // The operands after the type and the result, empty for another instruction
@@ -136,6 +140,8 @@ inline std::optional<Module> Read(std::span<const uint32_t> words, uint32_t hash
       case OP_DECORATE:
          if (operands.size() == 3 && operands[1] == BUILT_IN && operands[2] == WORLD_RAY_DIRECTION)
             module.ray_direction = operands[0];
+         if (operands.size() == 3 && operands[1] == BUILT_IN && operands[2] == FRAGMENT_POSITION)
+            module.fragment_position = operands[0];
          break;
       case OP_TYPE_BOOL: module.bool_type = operands[0]; break;
       case OP_TYPE_INT:
@@ -151,7 +157,10 @@ inline std::optional<Module> Read(std::span<const uint32_t> words, uint32_t hash
             module.float2_type = operands[0];
          if (operands.size() == 3 && operands[1] == module.float_type && operands[2] == 3)
             module.float3_type = operands[0];
+         if (operands.size() == 3 && operands[1] == module.int_type && operands[2] == 2)
+            module.int2_type = operands[0];
          break;
+      case OP_TYPE_SAMPLED_IMAGE: module.definitions[operands[0]] = *instruction; break;
       case OP_TYPE_POINTER:
          if (operands.size() == 3 && operands[1] == STORAGE_FUNCTION && operands[2] == module.float2_type)
             module.float2_pointer = operands[0];
@@ -170,6 +179,10 @@ inline std::optional<Module> Read(std::span<const uint32_t> words, uint32_t hash
       case OP_COMPOSITE_CONSTRUCT:
       case OP_VECTOR_SHUFFLE:
       case OP_CONVERT_F_TO_S:
+      case OP_CONVERT_U_TO_F:
+      case OP_I_ADD:
+      case OP_I_MUL:
+      case OP_IMAGE_SAMPLE_LOD:
       case OP_BITWISE_AND:
       case OP_I_EQUAL:
       case OP_F_MUL:
@@ -442,6 +455,114 @@ inline std::optional<std::vector<uint32_t>> PatchRayLobe(std::span<const uint32_
    Append(patch.words, OP_SELECT, {module->float_type, selected, is_marked, lobe, found->operands[1]});
    Append(patch.words, OP_STORE, {found->operands[0], selected});
    patch.words.insert(patch.words.end(), words.begin() + found->GetEnd(), words.end());
+   patch.words[BOUND_WORD] = patch.bound;
+   return patch.words;
+}
+
+// None as above, and for the glass, whose rays are a mirror's. The two random numbers of a ray become marked ? those of a sequence that is even over the pixels
+// next to each other and over the frames : the game's white noise. It's R2 along a Hilbert curve, as in "XeGTAO.hlsl", in whole numbers.
+inline std::optional<std::vector<uint32_t>> PatchRayNoise(std::span<const uint32_t> words, uint32_t hash)
+{
+   using namespace Luma::Shaders::Spirv;
+   using namespace Rays;
+   constexpr uint32_t TILE = 512, RANDOM_BITS = 0xFFFFFF; // The game's
+   constexpr float RANDOM_END = 16777216.f;
+   constexpr uint32_t CURVE_LEVELS = 6, FRAME_STEP = 288, LAST_FRAME = 63; // A curve through 64x64 pixels, 64 frames
+   constexpr std::array<uint32_t, 2> SEQUENCE = {3242174889, 2447445414}; // 0.7548776662 and 0.5698402909 of 2^32
+   const std::optional<Module> module = Read(words, hash, std::span(RAY_SHADERS).first(1));
+   const Instruction* view = module ? module->FindReflectionsRow(3) : nullptr;
+   if (!view || module->float2_type == 0)
+      return std::nullopt;
+
+   // "(seed & 0xFFFFFF) / 2^24"
+   const Instruction* found = nullptr;
+   std::span<const uint32_t> seed;
+   for (const Instruction& instruction : module->code)
+   {
+      if (instruction.op != OP_F_DIV || instruction.operands.size() != 4 || instruction.operands[0] != module->float2_type)
+         continue;
+      const std::span<const uint32_t> end = module->Find(instruction.operands[3], OP_COMPOSITE_CONSTRUCT, 2), number = module->Find(instruction.operands[2], OP_CONVERT_U_TO_F, 1);
+      const std::span<const uint32_t> masked = !number.empty() ? module->Find(number[0], OP_BITWISE_AND, 2) : std::span<const uint32_t>();
+      const std::span<const uint32_t> mask = !masked.empty() ? module->Find(masked[1], OP_COMPOSITE_CONSTRUCT, 2) : std::span<const uint32_t>();
+      if (mask.empty() || end.empty() || !module->IsNumber(end[0], RANDOM_END) || !module->IsNumber(end[1], RANDOM_END) || !module->IsConstant(mask[0], RANDOM_BITS) || !module->IsConstant(mask[1], RANDOM_BITS))
+         continue;
+      if (found)
+         return std::nullopt;
+      found = &instruction;
+      seed = module->Find(masked[0], OP_LOAD, 1);
+   }
+   if (!found || seed.empty())
+      return std::nullopt;
+
+   // Which begins as "(y * 512 + x, frame)"
+   std::span<const uint32_t> start;
+   for (const Instruction& store : module->stores)
+   {
+      if (store.operands.size() != 2 || store.operands[0] != seed[0])
+         continue;
+      if (!start.empty())
+         return std::nullopt;
+      start = module->Find(store.operands[1], OP_COMPOSITE_CONSTRUCT, 2);
+   }
+   const std::span<const uint32_t> tile = !start.empty() ? module->Find(start[0], OP_I_ADD, 2) : std::span<const uint32_t>();
+   const std::span<const uint32_t> row = !tile.empty() ? module->Find(tile[0], OP_I_MUL, 2) : std::span<const uint32_t>();
+   if (row.empty() || !module->IsConstant(row[1], TILE))
+      return std::nullopt;
+
+   Patch patch = {.words = std::vector<uint32_t>(words.begin(), words.begin() + module->first_function), .bound = words[BOUND_WORD]};
+   patch.words.reserve(words.size() + 1024);
+   const Mark mark = AddMark(&patch, *module, RAY_CHANGE_NOISE);
+   const auto constant = [&](uint32_t value) { return patch.AddConstant(module->uint_type, value); };
+   const uint32_t zero = constant(0), one = constant(1), three = constant(3), eight = constant(8), last = constant((1 << CURVE_LEVELS) - 1), last_frame = constant(LAST_FRAME), frame_step = constant(FRAME_STEP), half = constant(1u << 31);
+   const std::array<uint32_t, 2> factors = {constant(SEQUENCE[0]), constant(SEQUENCE[1])};
+   const uint32_t scale = patch.AddConstant(module->float_type, std::bit_cast<uint32_t>(1.f / RANDOM_END));
+   std::array<uint32_t, CURVE_LEVELS> levels, places;
+   for (uint32_t level = 0; level < CURVE_LEVELS; level++)
+   {
+      levels[level] = constant(level);
+      places[level] = constant(level * 2);
+   }
+   patch.words.insert(patch.words.end(), words.begin() + module->first_function, words.begin() + found->GetEnd());
+
+   const auto add = [&](uint32_t op, uint32_t a, uint32_t b) {
+      Append(patch.words, op, {module->uint_type, patch.bound, a, b});
+      return patch.bound++;
+   };
+   uint32_t x = add(OP_BITWISE_AND, tile[1], last), y = add(OP_BITWISE_AND, row[0], last), index = zero;
+   for (uint32_t level = CURVE_LEVELS; level-- > 0;)
+   {
+      const uint32_t right = add(OP_BITWISE_AND, add(OP_SHIFT_RIGHT, x, levels[level]), one), below = add(OP_BITWISE_AND, add(OP_SHIFT_RIGHT, y, levels[level]), one);
+      index = add(OP_BITWISE_OR, index, add(OP_SHIFT_LEFT, add(OP_BITWISE_XOR, add(OP_I_MUL, right, three), below), places[level]));
+      // In the upper half x and y change places, and in its right part both are mirrored first
+      const uint32_t is_above = add(OP_I_SUB, below, one); // All bits
+      const uint32_t mirror = add(OP_BITWISE_AND, add(OP_BITWISE_AND, add(OP_I_SUB, zero, right), is_above), last);
+      x = add(OP_BITWISE_XOR, x, mirror);
+      y = add(OP_BITWISE_XOR, y, mirror);
+      const uint32_t change = add(OP_BITWISE_AND, add(OP_BITWISE_XOR, x, y), is_above);
+      x = add(OP_BITWISE_XOR, x, change);
+      y = add(OP_BITWISE_XOR, y, change);
+   }
+   index = add(OP_I_ADD, index, add(OP_I_MUL, add(OP_BITWISE_AND, start[1], last_frame), frame_step));
+   const uint32_t is_marked = TestMark(&patch, *module, mark, view->operands[0], view->operands[2]);
+   std::array<uint32_t, 2> xy;
+   for (uint32_t i = 0; i < xy.size(); i++)
+   {
+      const uint32_t bits = add(OP_SHIFT_RIGHT, add(OP_I_ADD, add(OP_I_MUL, index, factors[i]), half), eight);
+      const uint32_t number = patch.bound++, random = patch.bound++, game = patch.bound++;
+      xy[i] = patch.bound++;
+      Append(patch.words, OP_CONVERT_U_TO_F, {module->float_type, number, bits});
+      Append(patch.words, OP_F_MUL, {module->float_type, random, number, scale});
+      Append(patch.words, OP_COMPOSITE_EXTRACT, {module->float_type, game, found->operands[1], i});
+      Append(patch.words, OP_SELECT, {module->float_type, xy[i], is_marked, random, game});
+   }
+   const uint32_t selected = patch.bound++;
+   Append(patch.words, OP_COMPOSITE_CONSTRUCT, {module->float2_type, selected, xy[0], xy[1]});
+   // The game's goes into a variable
+   const std::optional<Instruction> store = ReadInstruction(words, found->GetEnd());
+   if (!store || store->op != OP_STORE || store->operands.size() != 2 || store->operands[1] != found->operands[1])
+      return std::nullopt;
+   Append(patch.words, OP_STORE, {store->operands[0], selected});
+   patch.words.insert(patch.words.end(), words.begin() + store->GetEnd(), words.end());
    patch.words[BOUND_WORD] = patch.bound;
    return patch.words;
 }

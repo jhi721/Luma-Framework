@@ -23,7 +23,7 @@ constexpr uint32_t MAX_HIT_LIGHTS = 1024; // As many as the game's buffers have 
 
 namespace Rays {
 constexpr uint32_t OP_F_NEGATE = 127, OP_LOGICAL_NOT = 168, OP_LOOP_MERGE = 246, OP_SELECTION_MERGE = 247, OP_BRANCH = 249, OP_BRANCH_CONDITIONAL = 250;
-constexpr uint32_t SQRT = 31, INVERSE_SQRT = 32, FMIN = 37, UMIN = 38, FMAX = 40, FCLAMP = 43, FMIX = 46, NORMALIZE = 69; // Of GLSL.std.450
+constexpr uint32_t INVERSE_SQRT = 32, UMIN = 38, FMAX = 40, FMIX = 46, NORMALIZE = 69; // Of GLSL.std.450
 } // namespace Rays
 
 // None for another shader, or one that isn't as expected. "for (i = first; i < last; i++) { light = lights[items[i] & 4095]; ..." becomes, for a hit off

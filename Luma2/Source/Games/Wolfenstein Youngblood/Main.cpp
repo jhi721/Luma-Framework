@@ -10,6 +10,7 @@
 #include "Effects/SuperResolution/Vulkan/VulkanSuperResolution.hpp"
 #include "Effects/XeGTAO/Vulkan/VulkanXeGTAO.hpp"
 #include "Engine.hpp"
+#include "GlassPatch.hpp"
 #include "NativeDlss.hpp"
 #include "PauseState.hpp"
 #include "RayGuides.hpp"
@@ -105,7 +106,8 @@ struct Luma::Game::GameDeviceData
    uint32_t reactivity_index = 0; // Of REACTIVITY_TEXTURES, the last one that was written
    Math::uint2 reactivity_size; // Of the scene in it
    VkImage depth_of_field_scene = VK_NULL_HANDLE; // What the depth of field drew into this frame, null without it
-   uint64_t scene_copy = 0; // The name of that image's copy from before it, 0 without one
+   Math::uint2 scene_copy_size; // Of that image's copy from before it, an x of 0 without one
+   bool has_outlines = false; // The copy has the outlines too
    std::atomic<uint32_t> fallbacks = 0; // The TAAs in a row that the game drew in place of an upscaler
    VkImage accumulation = VK_NULL_HANDLE; // The TAA's target in the last upscaled frame below 100%
    Math::float2 upscaled_fraction; // Of the output, the scene of that frame
@@ -187,6 +189,15 @@ std::optional<std::vector<uint8_t>> PatchScene(ShaderStage stage, uint32_t hash,
    if (stage != ShaderStage::Pixel || !Youngblood::MayCountPixels(hash))
       return std::nullopt;
    std::optional<std::vector<uint32_t>> words = Youngblood::PatchScaledShader(Shaders::Spirv::GetWords(code), hash);
+#if DEVELOPMENT
+   if (std::ranges::contains(Youngblood::GLASS_SHADERS, hash))
+   {
+      if (std::optional<std::vector<uint32_t>> with_layers = Youngblood::PatchGlass(words ? std::span<const uint32_t>(*words) : Shaders::Spirv::GetWords(code), hash))
+         words = std::move(with_layers);
+      else
+         Log::Warning("Youngblood: the glass of {:08X} can't tell its reflections from another pane's, the shader isn't as expected", hash);
+   }
+#endif
    if (std::optional<std::vector<uint32_t>> with_albedo = Youngblood::PatchAlbedo(words ? std::span<const uint32_t>(*words) : Shaders::Spirv::GetWords(code), hash))
       words = std::move(with_albedo);
    if (!words)
@@ -198,24 +209,24 @@ std::optional<std::vector<uint8_t>> PatchScene(ShaderStage stage, uint32_t hash,
 
 std::optional<std::vector<uint32_t>> PatchRays(uint32_t hash, std::span<const uint32_t> code)
 {
-#if DEVELOPMENT
    if (std::ranges::contains(Youngblood::LIT_HIT_SHADERS, hash))
    {
-      std::optional<std::vector<uint32_t>> lit = Youngblood::PatchHitLights(code, hash);
-      if (lit)
-      {
-         lit = Youngblood::PatchHitView(*lit, hash);
-      }
+      std::optional<std::vector<uint32_t>> lit = Youngblood::PatchHitView(code, hash);
       if (lit)
       {
          lit = Youngblood::PatchHitAmbient(*lit, hash);
       }
+#if DEVELOPMENT
+      if (lit)
+      {
+         lit = Youngblood::PatchHitLights(*lit, hash);
+      }
+#endif
       if (lit)
          return lit;
       Log::Warning("Youngblood: what the rays of {:08X} hit is lit as in the game, the shader isn't as expected", hash);
       return std::nullopt;
    }
-#endif
    if (!std::ranges::contains(Youngblood::RAY_SHADERS, hash))
       return std::nullopt;
    std::optional<std::vector<uint32_t>> patched = Youngblood::PatchRayJitter(code, hash);
@@ -230,6 +241,14 @@ std::optional<std::vector<uint32_t>> PatchRays(uint32_t hash, std::span<const ui
       patched = std::move(with_lobe);
    else if (hash == Youngblood::RAY_SHADERS[0])
       Log::Warning("Youngblood: the rays of {:08X} take the game's part of their directions, the shader isn't as expected", hash);
+   if (std::optional<std::vector<uint32_t>> with_noise = Youngblood::PatchRayNoise(patched ? std::span<const uint32_t>(*patched) : code, hash))
+      patched = std::move(with_noise);
+   else if (hash == Youngblood::RAY_SHADERS[0])
+      Log::Warning("Youngblood: the rays of {:08X} take the game's random numbers, the shader isn't as expected", hash);
+   if (std::optional<std::vector<uint32_t>> with_distance = Youngblood::PatchGlassRays(patched ? std::span<const uint32_t>(*patched) : code, hash))
+      patched = std::move(with_distance);
+   else if (hash == Youngblood::GLASS_RAY_SHADER)
+      Log::Warning("Youngblood: the rays of {:08X} don't tell the glass whose they are, the shader isn't as expected", hash);
 #endif
    return patched;
 }
@@ -364,11 +383,13 @@ bool DenoisesReflections()
 
 #if DEVELOPMENT
 int32_t RRRayJitter = 1, RROpaqueColor = 1, RRBlurGuide = 1, RTRayOffset = 1, RTFilterFix = 1; // 0 or 1
-int32_t RTAllLights = 0, RTHitView = 0, RTHitAmbient = 0, RRWideLobe = 0; // 0 or 1. Not seen in the game yet: only Development builds have them.
+int32_t RTHitView = 1, RTHitAmbient = 1, RTFilterSurface = 1; // 0 or 1
+int32_t RTAllLights = 0, RRWideLobe = 0, RTFilterSky = 0, RTEvenNoise = 0, RTGlassLayers = 0; // 0 or 1. Only Development builds have them.
 int32_t RRMatrices = 0; // MatrixOrder
 #else
 constexpr int32_t RRRayJitter = 1, RROpaqueColor = 1, RRBlurGuide = 1, RTRayOffset = 1, RTFilterFix = 1;
-constexpr int32_t RTAllLights = 0, RTHitView = 0, RTHitAmbient = 0, RRWideLobe = 0;
+constexpr int32_t RTHitView = 1, RTHitAmbient = 1, RTFilterSurface = 1;
+constexpr int32_t RTAllLights = 0, RRWideLobe = 0, RTFilterSky = 0, RTEvenNoise = 0, RTGlassLayers = 0;
 #endif
 
 // Turned on during a session, it only starts with the next one: until then nothing would read its images
@@ -545,7 +566,7 @@ void OnEngineFrame()
    uint32_t ray_changes = 0;
    if (last_draws.is_composite_traced && Settings::IsEnabled())
    {
-      ray_changes = (RTRayOffset != 0 ? Youngblood::RAY_CHANGE_OFFSET : 0) | (RTAllLights != 0 ? Youngblood::RAY_CHANGE_LIGHTS : 0) | (RTHitView != 0 ? Youngblood::RAY_CHANGE_VIEW : 0) | (RTHitAmbient != 0 ? Youngblood::RAY_CHANGE_AMBIENT : 0);
+      ray_changes = (RTRayOffset != 0 ? Youngblood::RAY_CHANGE_OFFSET : 0) | (RTAllLights != 0 ? Youngblood::RAY_CHANGE_LIGHTS : 0) | (RTHitView != 0 ? Youngblood::RAY_CHANGE_VIEW : 0) | (RTHitAmbient != 0 ? Youngblood::RAY_CHANGE_AMBIENT : 0) | (RTGlassLayers != 0 ? Youngblood::RAY_CHANGE_GLASS : 0);
       if (RTAllLights != 0)
       {
          wanted[size_t(Youngblood::CVar::KeepLights)] = 1.f;
@@ -563,6 +584,10 @@ void OnEngineFrame()
       {
          ray_changes |= Youngblood::RAY_CHANGE_LOBE;
       }
+   }
+   else if (RTEvenNoise != 0 && last_draws.is_composite_traced && Settings::IsEnabled())
+   {
+      ray_changes |= Youngblood::RAY_CHANGE_NOISE; // Ray Reconstruction wants white noise
    }
    if (ray_changes != 0)
    {
@@ -898,8 +923,8 @@ DrawResult DeferredComposite(const Call& call)
    CompositeConstants constants;
    Math::uint2 guides_size;
    bool denoises = false;
-   // The game's own blur, to compare with
-   bool blurs_as_game = false;
+   // How the blur isn't Luma's default one, 0: it is
+   float blur = 0.f;
    if (call.hashes[size_t(ShaderStage::Compute)] == TRACED_COMPOSITE_CS)
    {
       last_draws.traced_composite = 0;
@@ -907,15 +932,17 @@ DrawResult DeferredComposite(const Call& call)
       denoises = DenoisesReflections();
       if (denoises)
          guides_size = DrawGuides(call, &constants);
-      blurs_as_game = RTFilterFix == 0 && guides_size.x == 0 && ReadConstants(call, 0, &constants.view);
+      const uint32_t blur_changes = (RTFilterSky != 0 ? CB::COMPOSITE_SKIP_SKY : 0) | (RTFilterSurface != 0 ? CB::COMPOSITE_SAME_SURFACE : 0);
+      if (guides_size.x == 0 && (RTFilterFix == 0 || blur_changes != 0) && ReadConstants(call, 0, &constants.view))
+         blur = RTFilterFix == 0 ? CB::COMPOSITE_GAME_BLUR : CB::COMPOSITE_CHANGES + float(blur_changes);
    }
    else if (last_draws.traced_composite >= RECENT_PRESENTS) // Another view of a frame with rays can be without them
    {
       last_draws.is_composite_traced = false;
    }
-   if (guides_size.x != 0 || blurs_as_game)
+   if (guides_size.x != 0 || blur != 0.f)
    {
-      constants.view[COMPOSITE_REFLECTIONS].x = blurs_as_game ? CB::COMPOSITE_GAME_BLUR : CB::COMPOSITE_WITHOUT_BLUR;
+      constants.view[COMPOSITE_REFLECTIONS].x = guides_size.x != 0 ? CB::COMPOSITE_WITHOUT_BLUR : blur;
       changes[count++] = {.binding = 0, .constants = std::as_bytes(std::span(constants.view))};
    }
    const Image visibility = request ? DrawAmbientOcclusion(call, *request, DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 0, 3)) : Image();
@@ -1122,6 +1149,13 @@ bool IsHistoryLost(uint64_t last_frame, uint64_t frame)
    return last_frame == 0 || frame - last_frame > Youngblood::MAX_FRAME_GAP;
 }
 
+// The scene from before the depth of field. Null without one of at least `size`, as in the first frame of another render scale.
+Image FindSceneCopy(const Call& call, Math::uint2 size)
+{
+   const Math::uint2 copied = call.device_data->game->scene_copy_size;
+   return copied.x != 0 && copied.x >= size.x && copied.y >= size.y ? FindLumaImage(call.device, "youngblood_scene_copy"_h) : Image();
+}
+
 // FSR's, XeSS's and Luma TAA's reactive mask, of a scene of `size`. Null if it couldn't be drawn.
 Image DrawReactiveMask(const Call& call, const TaaImages& images, Youngblood::TaaInputs constants, const Image& exposure, const Image& motion_vectors, Math::uint2 size, VkImage depth_of_field_scene)
 {
@@ -1140,7 +1174,7 @@ Image DrawReactiveMask(const Call& call, const TaaImages& images, Youngblood::Ta
    if (depth_of_field_scene == images.scene.image)
    {
       // The blur isn't a transparent. Without the copy nothing is one, as the upscalers restart when the mask comes and goes.
-      const Image copy = game.scene_copy != 0 ? FindLumaImage(call.device, game.scene_copy) : Image();
+      const Image copy = FindSceneCopy(call, size);
       sources[2] = copy ? copy : images.opaque;
    }
    if (!Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "Youngblood_SRMask"_h, .inputs = {.sources = sources, .constants = std::as_bytes(std::span(&constants, 1)), .linear_first = true}, .outputs = {*mask, *reactivity}, .groups = GetGroups(size)}))
@@ -1156,19 +1190,16 @@ Image DrawReactiveMask(const Call& call, const TaaImages& images, Youngblood::Ta
 bool DrawUpscaled(const Call& call, const TaaImages& images, const Youngblood::TaaInputs& constants, const Image& output, Math::uint2 render_size)
 {
    const Math::uint2 size = GetSize2D(images.target), tiles = Youngblood::GetTileMapSize(size);
-   const auto upscaled = GetTexture(call.device, "youngblood_upscaled"_h, size, VK_FORMAT_R16G16B16A16_SFLOAT);
-   const auto velocity_depth = GetTexture(call.device, "youngblood_velocity_depth"_h, size, VK_FORMAT_R16G16_SFLOAT);
    const auto velocity_tiles = GetTexture(call.device, "youngblood_velocity_tiles"_h, tiles, VK_FORMAT_R16G16_SFLOAT);
-   if (!upscaled || !velocity_depth || !velocity_tiles)
+   if (!velocity_tiles)
       return false;
    const std::array<Image, 2> sources = {images.depth, images.velocity};
    const Draw::Vulkan::Inputs vectors = {.sources = sources, .constants = std::as_bytes(std::span(&constants, 1)), .linear_first = true};
-   const Image upscaled_source = *upscaled;
    const Math::float4 scene_size = {float(render_size.x), float(render_size.y)};
-   const Draw::Vulkan::Inputs from_upscaled = {.sources = {&upscaled_source, 1}, .constants = std::as_bytes(std::span(&scene_size, 1)), .linear_first = true};
+   const Draw::Vulkan::Inputs from_upscaled = {.sources = {&output, 1}, .constants = std::as_bytes(std::span(&scene_size, 1)), .linear_first = true};
    return Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "Youngblood_SRTiles"_h, .inputs = vectors, .outputs = {*velocity_tiles}, .groups = {tiles.x, tiles.y, 1}}) &&
-      Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "Youngblood_SRBlur"_h, .inputs = vectors, .outputs = {*velocity_depth}, .groups = GetGroups(size)}) &&
-      Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "Youngblood_SROutput"_h, .inputs = {.sources = {&output, 1}}, .outputs = {*upscaled}, .groups = GetGroups(size)}) &&
+      Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "Youngblood_SRBlur"_h, .inputs = vectors, .outputs = {images.motion_blur}, .groups = GetGroups(size)}) &&
+      Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "Youngblood_SRSanitize"_h, .outputs = {output}, .groups = GetGroups(size)}) &&
       Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "Youngblood_SRHistory"_h, .inputs = from_upscaled, .outputs = {images.target}, .groups = GetGroups(render_size)});
 }
 
@@ -1288,10 +1319,10 @@ std::expected<SceneInputs, SrFallback> DrawSceneInputs(const Call& call, bool up
 void DrawBlurGuide(const Call& call, const Image& scene, Math::uint2 size)
 {
    auto& game = *call.device_data->game;
-   const Image sharp = FindLumaImage(call.device, "youngblood_scene_copy"_h);
-   if (game.has_blur_guide || RRBlurGuide == 0 || !sharp || GetSize2D(sharp) != GetSize2D(scene))
+   const Image sharp = FindSceneCopy(call, size);
+   if (game.has_blur_guide || RRBlurGuide == 0 || !sharp)
       return;
-   const auto guide = GetTexture(call.device, "youngblood_blur_guide"_h, GetSize2D(scene), VK_FORMAT_R16_SFLOAT);
+   const auto guide = GetTexture(call.device, "youngblood_blur_guide"_h, GetSize2D(sharp), VK_FORMAT_R16_SFLOAT);
    const std::array<Image, 2> sources = {scene, sharp};
    game.has_blur_guide = guide && Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "Youngblood_RRBlur"_h, .inputs = {.sources = sources}, .outputs = {*guide}, .groups = GetGroups(size)});
 }
@@ -1349,14 +1380,14 @@ SrFallback DrawSuperResolution(const Call& call, const SceneInputs& scene, VkIma
    {
       for (const Guide& guide : GUIDES)
          DB::TagResource(commands, guide.tag, FindLumaImage(call.device, guide.texture));
-      if (depth_of_field_scene == images.scene.image && game.scene_copy != 0)
+      if (depth_of_field_scene == images.scene.image)
          DrawBlurGuide(call, images.scene, scene.render_size);
       // Null without one. The last frame with a depth of field may have had one.
       DB::TagResource(commands, DB::Sr::DEPTH_OF_FIELD, game.has_blur_guide && depth_of_field_scene != VK_NULL_HANDLE ? FindLumaImage(call.device, "youngblood_blur_guide"_h) : Image());
       DB::TagResource(commands, DB::Sr::COLOR_BEFORE_TRANSPARENCY, RROpaqueColor != 0 ? DrawOpaqueColor(call, images, scene.render_size) : Image());
    }
    const bool reset = IsHistoryLost(game.upscaled_frame, frame);
-   if (!SR::Draw(commands, {.output_size = output_size, .render_size = scene.render_size, .reset = reset}))
+   if (!SR::Draw(commands, {.output_size = output_size, .render_size = scene.render_size, .reset = reset, .ignores_alpha = true})) // "output_cs" and "sanitize_cs" write 1
       return SrFallback::Failed;
    const Image upscaled = *output;
    const Math::float4& scale = scene.constants.view.resolution_scale;
@@ -1450,13 +1481,21 @@ bool HasGuides(const Call& call)
 DrawResult DepthOfField(const Call& call)
 {
    auto& game = *call.device_data->game;
-   game.has_blur_guide = false;
+   game.has_blur_guide = game.has_outlines = false;
+   game.scene_copy_size = {};
    if (!SR::IsActive() || (!DrawsMask(call.device) && !HasGuides(call)))
       return DrawResult::None;
    const Image scene = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Pixel, 1, 1);
    game.depth_of_field_scene = scene.image;
-   const auto copy = scene ? GetTexture(call.device, "youngblood_scene_copy"_h, GetSize2D(scene), scene.format) : std::nullopt;
-   game.scene_copy = copy && Draw::Vulkan::Copy(call.command_buffer, scene, *copy) ? "youngblood_scene_copy"_h : 0;
+   if (!scene)
+      return DrawResult::None;
+   // Only the part that the scene fills, by the last TAA. An adaptive scale changes it all the time: all of the image then.
+   const Math::uint2 full_size = GetSize2D(scene), last_size = scaling.render_size;
+   const bool is_part = GetEngineScale().min_fraction.x <= 0.f && last_size.x != 0 && last_size.x < full_size.x && last_size.y < full_size.y;
+   const Math::uint2 size = is_part ? last_size : full_size;
+   const auto copy = GetTexture(call.device, "youngblood_scene_copy"_h, size, scene.format);
+   if (copy && (is_part ? Draw::Vulkan::DispatchCompute(call.command_buffer, {.name = "Luma Copy", .shader = "Copy_CS"_h, .inputs = {.sources = {&scene, 1}}, .outputs = {*copy}, .groups = GetGroups(size)}) : Draw::Vulkan::Copy(call.command_buffer, scene, *copy)))
+      game.scene_copy_size = size;
    return DrawResult::None;
 }
 
@@ -1466,7 +1505,7 @@ void AddOutlines(const Call& call)
 {
    auto& game = *call.device_data->game;
    const Image scene = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, 3);
-   if (!scene || scene.image != game.depth_of_field_scene || game.scene_copy != "youngblood_scene_copy"_h)
+   if (!scene || scene.image != game.depth_of_field_scene || game.has_outlines)
       return;
    constexpr size_t RESOLUTION_SCALE = 1, MANUAL_EXPOSURE = 2;
    std::array<Math::float4, MANUAL_EXPOSURE + 1> constants;
@@ -1475,16 +1514,22 @@ void AddOutlines(const Call& call)
    const Math::uint2 size = has_constants ? Youngblood::GetSceneSize(full_size, {constants[RESOLUTION_SCALE].x, constants[RESOLUTION_SCALE].y}) : full_size;
    if (HasGuides(call))
       DrawBlurGuide(call, scene, size);
-   if (!has_constants || !DrawsMask(call.device))
+
+   struct
+   {
+      Math::float4 manual_exposure;
+      Math::float4 scene_pixel;
+   } inputs;
+
+   if (!has_constants || !DrawsMask(call.device) || !ReadConstants(call, 1, &inputs.scene_pixel))
       return;
-   const Image copy = FindLumaImage(call.device, game.scene_copy);
+   inputs.manual_exposure = constants[MANUAL_EXPOSURE];
+   const Image copy = FindSceneCopy(call, size);
    const Image outlines = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, 2), exposure = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, 1);
    if (!copy || !outlines || !exposure)
       return;
-   const auto outlined = GetTexture(call.device, "youngblood_scene_outlined"_h, GetSize2D(copy), copy.format);
-   const std::array<Image, 3> sources = {copy, outlines, exposure};
-   if (outlined && Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "Youngblood_SROutlines"_h, .inputs = {.sources = sources, .constants = std::as_bytes(std::span(&constants[MANUAL_EXPOSURE], 1))}, .outputs = {*outlined}, .groups = GetGroups(size)}))
-      game.scene_copy = "youngblood_scene_outlined"_h;
+   const std::array<Image, 2> sources = {outlines, exposure};
+   game.has_outlines = Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "Youngblood_SROutlines"_h, .inputs = {.sources = sources, .constants = std::as_bytes(std::span(&inputs, 1)), .linear_first = true}, .outputs = {copy}, .groups = GetGroups(size)});
 }
 
 DrawResult PreTaaComposite(const Call& call)
@@ -1506,14 +1551,13 @@ DrawResult PreTaaGlows(const Call& call)
    return Draw::Vulkan::DrawOriginal(call, {&change, 1}) ? DrawResult::Replaced : DrawResult::None;
 }
 
-// Below 100% its first pass reads what the TAA wrote, and each reads the two maps of its vectors: Luma's, of the output's size
+// Below 100% its first pass reads what the TAA wrote, and each reads the map of the largest vectors: Luma's, of the output's size
 DrawResult MotionBlur(const Call& call)
 {
    if (!Youngblood::post_process.upscaled)
       return DrawResult::None;
    const Image image = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, 1);
-   const Image upscaled = FindLumaImage(call.device, "youngblood_upscaled"_h);
-   const Image velocity_depth = FindLumaImage(call.device, "youngblood_velocity_depth"_h), velocity_tiles = FindLumaImage(call.device, "youngblood_velocity_tiles"_h);
+   const Image upscaled = FindLumaImage(call.device, "youngblood_output"_h), velocity_tiles = FindLumaImage(call.device, "youngblood_velocity_tiles"_h);
 
    struct
    {
@@ -1521,7 +1565,7 @@ DrawResult MotionBlur(const Call& call)
       Math::float4 last_position; // Half a pixel before the scene's edges
    } constants;
 
-   if (!upscaled || !velocity_depth || !velocity_tiles) // As in the frame of a resize
+   if (!upscaled || !velocity_tiles) // As in the frame of a resize
       return DrawResult::None;
    if (!image || !ReadConstants(call, 0, &constants))
    {
@@ -1531,9 +1575,9 @@ DrawResult MotionBlur(const Call& call)
    const Math::float2 fraction = call.device_data->game->upscaled_fraction;
    constants.last_position.x += 1.f - fraction.x;
    constants.last_position.y += 1.f - fraction.y;
-   const std::array<Draw::Vulkan::BindingOverride, 4> overrides = {{{.binding = 0, .constants = std::as_bytes(std::span(&constants, 1))}, {.binding = 1, .image = velocity_tiles}, {.binding = 3, .image = velocity_depth}, {.binding = 1, .image = upscaled, .set = 1}}};
+   const std::array<Draw::Vulkan::BindingOverride, 3> overrides = {{{.binding = 0, .constants = std::as_bytes(std::span(&constants, 1))}, {.binding = 1, .image = velocity_tiles}, {.binding = 1, .image = upscaled, .set = 1}}};
    const bool is_first = image.image == call.device_data->game->accumulation;
-   return DrawForScale(call, std::span(overrides).first(is_first ? 4 : 3), "the motion blur");
+   return DrawForScale(call, std::span(overrides).first(is_first ? 3 : 2), "the motion blur");
 }
 
 // The exposure of the scene the upscaler reads next frame: at the TAA the game's own is still this one too
@@ -1957,7 +2001,7 @@ const Setting SETTINGS[] = {
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .visibility = Settings::Visibility::Development,
-      .default_value = false,
+      .default_value = true,
       .source = Binding{&RTHitView},
       .live = true,
       .save_value = KeepDefault,
@@ -1969,7 +2013,7 @@ const Setting SETTINGS[] = {
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .visibility = Settings::Visibility::Development,
-      .default_value = false,
+      .default_value = true,
       .source = Binding{&RTHitAmbient},
       .live = true,
       .save_value = KeepDefault,
@@ -1995,6 +2039,54 @@ const Setting SETTINGS[] = {
       .visibility = Settings::Visibility::Development,
       .default_value = true,
       .source = Binding{&RTFilterFix},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RTFilterSky",
+      .label = "RT Filter Sky",
+      .tooltip = "The reflections' blur leaves out the sky's pixels, which hold whatever was in memory. With RT Filter Fix, without Ray Reconstruction. Off: they count, as in the game. Not saved.",
+      .category = "Anti-Aliasing",
+      .game_table = "AntiAliasing",
+      .visibility = Settings::Visibility::Development,
+      .default_value = false,
+      .source = Binding{&RTFilterSky},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RTFilterSurface",
+      .label = "RT Filter Surface",
+      .tooltip = "The reflections' blur leaves out pixels of another normal or smoothness, and the sky's. With RT Filter Fix, without Ray Reconstruction. Off: only the distance counts, as in the game. Not saved.",
+      .category = "Anti-Aliasing",
+      .game_table = "AntiAliasing",
+      .visibility = Settings::Visibility::Development,
+      .default_value = true,
+      .source = Binding{&RTFilterSurface},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RTEvenNoise",
+      .label = "RT Even Noise",
+      .tooltip = "Without Ray Reconstruction the reflections' rays spread evenly over neighboring pixels. Off: at random, as in the game. Not saved.",
+      .category = "Anti-Aliasing",
+      .game_table = "AntiAliasing",
+      .visibility = Settings::Visibility::Development,
+      .default_value = false,
+      .source = Binding{&RTEvenNoise},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RTGlassLayers",
+      .label = "RT Glass Layers",
+      .tooltip = "Each pane of glass shows its own reflections, and a third one behind two others only its image based light. Off: panes behind each other all show the sum, as in the game. Not saved.",
+      .category = "Anti-Aliasing",
+      .game_table = "AntiAliasing",
+      .visibility = Settings::Visibility::Development,
+      .default_value = false,
+      .source = Binding{&RTGlassLayers},
       .live = true,
       .save_value = KeepDefault,
    },
@@ -2267,14 +2359,14 @@ void Luma::Game::Init()
 
    using File = std::pair<std::string_view, std::vector<std::pair<std::string_view, std::string_view>>>; // Its passes: name, entry
    for (const auto& [file, passes] : {File{"Luma_Youngblood_AO.hlsl", {{"Youngblood_AOInputs", "inputs_cs"}, {"Youngblood_AOApply", "apply_cs"}}},
-           File{"Luma_Youngblood_SRInputs.hlsl", {{"Youngblood_SRInputs", "inputs_cs"}, {"Youngblood_SRMask", "mask_cs"}, {"Youngblood_SROutlines", "outlines_cs"}, {"Youngblood_SRExposure", "exposure_cs"}, {"Youngblood_SROutput", "output_cs"}, {"Youngblood_SRScaled", "scaled_cs"}, {"Youngblood_SRBlur", "blur_cs"}, {"Youngblood_SRTiles", "tiles_cs"}, {"Youngblood_SRHistory", "history_cs"}}},
+           File{"Luma_Youngblood_SRInputs.hlsl", {{"Youngblood_SRInputs", "inputs_cs"}, {"Youngblood_SRMask", "mask_cs"}, {"Youngblood_SROutlines", "outlines_cs"}, {"Youngblood_SRExposure", "exposure_cs"}, {"Youngblood_SROutput", "output_cs"}, {"Youngblood_SRSanitize", "sanitize_cs"}, {"Youngblood_SRScaled", "scaled_cs"}, {"Youngblood_SRBlur", "blur_cs"}, {"Youngblood_SRTiles", "tiles_cs"}, {"Youngblood_SRHistory", "history_cs"}}},
            File{"Luma_Youngblood_RayReconstruction.hlsl", {{"Youngblood_RRGuides", "guides_cs"}, {"Youngblood_RROpaque", "opaque_cs"}, {"Youngblood_RRBlur", "blur_cs"}}},
            File{"Luma_Youngblood_Hudless.hlsl", {{"Youngblood_Hudless", "hudless_cs"}}}})
    {
       for (const auto& [name, entry] : passes)
          Shaders::Files::AddCustom({.name = name, .file = file, .target = "cs_5_0", .entry = entry});
    }
-   for (const auto name : {"youngblood_motion_vectors", "youngblood_depth", "youngblood_output", "youngblood_upscaled", "youngblood_velocity_depth", "youngblood_velocity_tiles", "youngblood_reactive", "youngblood_reactivity_even", "youngblood_reactivity_odd", "youngblood_scene_copy", "youngblood_scene_outlined", "youngblood_smaa_predication", "youngblood_ao_depth", "youngblood_ao_normals", "youngblood_ao_motion", "youngblood_ao_occlusion", "youngblood_ao", "youngblood_exposure", "youngblood_diffuse_albedo", "youngblood_specular_albedo", "youngblood_normals_roughness", "youngblood_hit_distance", "youngblood_opaque_color", "youngblood_blur_guide"})
+   for (const auto name : {"youngblood_motion_vectors", "youngblood_depth", "youngblood_output", "youngblood_velocity_tiles", "youngblood_reactive", "youngblood_reactivity_even", "youngblood_reactivity_odd", "youngblood_scene_copy", "youngblood_smaa_predication", "youngblood_ao_depth", "youngblood_ao_normals", "youngblood_ao_motion", "youngblood_ao_occlusion", "youngblood_ao", "youngblood_exposure", "youngblood_diffuse_albedo", "youngblood_specular_albedo", "youngblood_normals_roughness", "youngblood_hit_distance", "youngblood_opaque_color", "youngblood_blur_guide"})
       DB::RegisterRuntimeTexture(name, DB::Invalidation::SwapchainResize | DB::Invalidation::Idle); // Not with the render size, which an adaptive scale changes all the time
    Effects::SMAA::SetFeatures({.morphological_edges = true, .edgeness_predication = true});
 

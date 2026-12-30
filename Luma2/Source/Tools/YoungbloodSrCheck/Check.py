@@ -5,7 +5,7 @@
 ScaleCheck.cpp: the sizes, the jitter's phases, the engine's variables and what runs in the place of its calls. --game also looks for the engine's
 code in the executable. CameraCheck.cpp: the camera's matrices against the shader's motion vectors. ShaderCheck.cpp, with --shaders:
 the game's pixel shaders that Render Scale and Ray Reconstruction change, through the Vulkan SDK's validator. GuideCheck.py, with --shaders: Ray
-Reconstruction's shaders. Needs Visual Studio."""
+Reconstruction's shaders and the blur of the reflections. RayCheck.py, with --shaders: the rays' random numbers and the glass. Needs Visual Studio."""
 import argparse
 import concurrent.futures
 import os
@@ -59,7 +59,7 @@ def check_rays(shaders, patched):
     def read_marks(text):
         """The code with "MARK<bit>" for each test of the blur's radius, and whether a radius has a bit"""
         limits = set()
-        for value, steps, bits in re.findall(r"float (\w+) = fract\(\w+\._m19\.y\) \* 1024\.0;\nuint (\w+) = (uint\(\1 \+ 0\.5\));\n", text):
+        for value, steps, bits in re.findall(r"float (\w+) = fract\(\w+\._m19\.y\) \* 4096\.0;\nuint (\w+) = (uint\(\1 \+ 0\.5\));\n", text):
             text = re.sub(rf"float {value} = .*\nuint {steps} = .*\n", "", text)
             test = rf"\(\(abs\({value} - float\({steps}\)\) < {number}\) && \({steps} < (\d+)u\)\) && \(\({steps} & (\d+)u\) != 0u\)"
             limits.update((float(tolerance), int(end)) for tolerance, end, _ in re.findall(test, text))
@@ -67,7 +67,7 @@ def check_rays(shaders, patched):
 
         def is_on(radius, change):
             tolerance, end = next(iter(limits))
-            steps = f32(radius) % 1 * 1024
+            steps = f32(radius) % 1 * 4096
             return abs(steps - int(steps + 0.5)) < tolerance and int(steps + 0.5) < end and bool(int(steps + 0.5) & change)
         return text, is_on if len(limits) == 1 else None
 
@@ -111,19 +111,19 @@ h._m20 += ((max((((n - (o * m.y)) + (p * m.z)) - (q * m.x)) * a, vec3(0.0)) * r)
 
     wrong = []
     for name in ("2FF1586E", "54D9F761", "5E2C1568", "6614C4E8", "73085A05", "7E0B569C", "86B9A3AF", "D7BA0AB7"):
-        parts = []
+        parts = {}
         for kind, (game, ours) in hits.items():
             removed, added = compare(name, 5316, kind)
             text, is_on = read_marks(added)
             if rename("\n".join(removed)) != game or rename(text) != ours:
                 wrong.append(f"{name}.{kind}: another change than the patch's: {rename(text)}")
             bit = int(re.search(r"MARK(\d+)", ours)[1])
-            if not is_on or any(is_on(player + change / 1024, bit) != bool(change & bit) for player in (0, 2, 50, 300) for change in range(64)) or any(is_on(radius, bit) for radius in (50.1, 7.3, 0.5, 2.25, 33.3, 2.04, 50.04, 50.001, 50.002, 50.042, *(50 + change / 1024 for change in range(64, 1024)))):
+            if not is_on or any(is_on(player + change / 4096, bit) != bool(change & bit) for player in (0, 2, 50, 300) for change in range(256)) or any(is_on(radius, bit) for radius in (50.1, 7.3, 0.5, 2.25, 33.3, 2.04, 50.04, 50.001, 50.002, 50.042, *(50 + change / 4096 for change in range(256, 4096)))):
                 wrong.append(f"{name}.{kind}: its mark")
-            parts += [rename(line) for line in text.splitlines()]
-        for kind in ("hits", "hits-reverse"):  # All three
-            if sorted(rename(line) for line in read_marks(compare(name, 5316, kind)[1])[0].splitlines()) != sorted(parts):
-                wrong.append(f"{name}.{kind}: more than the three changes")
+            parts[kind] = [rename(line) for line in text.splitlines()]
+        for kind, changes in (("release", ("view", "ambient")), ("hits", tuple(hits)), ("hits-reverse", tuple(hits))):
+            if sorted(rename(line) for line in read_marks(compare(name, 5316, kind)[1])[0].splitlines()) != sorted(sum((parts[change] for change in changes), [])):
+                wrong.append(f"{name}.{kind}: more than its {len(changes)} changes")
     for name in ("A36503BF", "AFCFDDD3"):
         for kind in ("jitter", "offset", "rays", "reverse") + (("lobe", "all") if name == "A36503BF" else ()):  # The third and the fourth are both, in either order
             removed, added = compare(name, 5313, kind)
@@ -152,7 +152,7 @@ h._m20 += ((max((((n - (o * m.y)) + (p * m.z)) - (q * m.x)) * a, vec3(0.0)) * r)
                 if line.replace(ours, f"({offset[3]} + ({offset[5]} * ") not in removed or not near(map(float, offset.group(2, 3, 4, 5)), (0.001, 0.005, 0.0015, 0.007)):
                     wrong.append(f"{title}: more than the offset's numbers changed")
             for player in (0, 2, 50, 300):
-                if any(is_on(player + change / 1024, bit) != bool(change & bit) for change in range(64) for bit in (1, 2, 16)):
+                if any(is_on(player + change / 4096, bit) != bool(change & bit) for change in range(256) for bit in (1, 2, 16)):
                     wrong.append(f"{title}: the marks at a radius of {player}")
     return wrong
 
@@ -195,6 +195,9 @@ if __name__ == "__main__":
             rays = check_rays(arguments.shaders, patched)
             print(f"{'FAIL' if rays else 'ok  '} the rays: the game's own without a mark, else against the jitter of the frame's phase, from nearer to the surface, in a wider lobe, and what they hit in other light", *rays, sep="\n     " if rays else "")
             total += bool(rays)
+            traced = subprocess.run([sys.executable, os.path.join(HERE, "RayCheck.py"), os.path.abspath(arguments.shaders), patched], capture_output=True, text=True)
+            print(traced.stdout + traced.stderr, end="")
+            total += traced.returncode
             guides = guides.result()
             print(guides.stdout + guides.stderr, end="")
             total += guides.returncode

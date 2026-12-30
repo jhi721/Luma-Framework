@@ -1,4 +1,4 @@
-// Which of Youngblood's shaders ScaledShaders.hpp, AlbedoPatch.hpp, RayJitterPatch.hpp and RayHitPatch.hpp change, of all sets, and SceneShaders.hpp against what they write. Writes the
+// Which of Youngblood's shaders ScaledShaders.hpp, AlbedoPatch.hpp, RayJitterPatch.hpp, RayHitPatch.hpp and GlassPatch.hpp change, of all sets, and SceneShaders.hpp against what they write. Writes the
 // changed ones for the validator. Built and run by Check.py.
 // Usage: ShaderCheck.exe <folder of "<hash>.<stage>.spv"> <folder for the changed ones>. Exit code: the failures.
 #include <algorithm>
@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "AlbedoPatch.hpp"
+#include "GlassPatch.hpp"
 #include "RayHitPatch.hpp"
 #include "RayJitterPatch.hpp"
 #include "ScaledShaders.hpp"
@@ -148,7 +149,7 @@ std::vector<uint32_t> ReadWords(const std::filesystem::path& path)
    return words;
 }
 
-// The shaders of what the rays hit: each patch and all in both orders, for Check.py, and refused when a constant that one looks for is another
+// The shaders of what the rays hit: each patch, the two of release builds and all in both orders, for Check.py, and refused when a constant that one looks for is another
 bool PatchesHits(const std::filesystem::path& folder, const std::filesystem::path& output)
 {
    using namespace Luma::Shaders::Spirv;
@@ -166,8 +167,8 @@ bool PatchesHits(const std::filesystem::path& folder, const std::filesystem::pat
       const auto lights = Youngblood::PatchHitLights(words, hash), view = Youngblood::PatchHitView(words, hash), ambient = Youngblood::PatchHitAmbient(words, hash);
       if (!IsRayTracing(words) || !write("lights", lights) || !write("view", view) || !write("ambient", ambient))
          return false;
-      const auto lit = Youngblood::PatchHitView(*lights, hash), seen = Youngblood::PatchHitView(*ambient, hash);
-      if (!lit || !seen || !write("hits", Youngblood::PatchHitAmbient(*lit, hash)) || !write("hits-reverse", Youngblood::PatchHitLights(*seen, hash)))
+      const auto release = Youngblood::PatchHitAmbient(*view, hash), lit = Youngblood::PatchHitAmbient(*lights, hash);
+      if (!lit || !write("release", release) || !write("hits", Youngblood::PatchHitLights(*release, hash)) || !write("hits-reverse", Youngblood::PatchHitView(*lit, hash)))
          return false;
       const auto refuses = [&](auto&& patch, const Words& patched, uint32_t constant) {
          size_t refused = 0;
@@ -224,6 +225,15 @@ bool PatchesRays(const std::filesystem::path& folder, const std::filesystem::pat
       const bool is_opaque = hash == Youngblood::RAY_SHADERS[0]; // The glass has no lobe
       if (lobe.has_value() != is_opaque || (lobe && (!write("lobe", lobe) || !write("all", Youngblood::PatchRayLobe(*Youngblood::PatchRayOffset(*jitter, hash), hash)) || Youngblood::PatchRayLobe(*lobe, hash))))
          return false;
+      // The random numbers are only the opaque surfaces', the pane's distance is only the glass'. With all before them and the other way around.
+      const auto own = [is_opaque, hash](const Words& module) { return is_opaque ? Youngblood::PatchRayNoise(module, hash) : Youngblood::PatchGlassRays(module, hash); };
+      const auto other = [is_opaque, hash](const Words& module) { return is_opaque ? Youngblood::PatchGlassRays(module, hash) : Youngblood::PatchRayNoise(module, hash); };
+      const auto changed = own(words);
+      if (other(words) || !write(is_opaque ? "noise" : "glass", changed) || own(*changed))
+         return false;
+      const auto first = Youngblood::PatchRayOffset(*changed, hash), last = own(is_opaque ? *Youngblood::PatchRayLobe(*Youngblood::PatchRayOffset(*jitter, hash), hash) : *Youngblood::PatchRayOffset(*jitter, hash));
+      if (!first || !write("every", last) || !write("every-reverse", Youngblood::PatchRayJitter(*first, hash)))
+         return false;
       const auto refuses = [&](auto&& patch, const Words& patched, std::initializer_list<float> constants) {
          size_t refused = 0, tried = 0;
          for (size_t at = HEADER_WORDS; at < words.size();)
@@ -244,9 +254,50 @@ bool PatchesRays(const std::filesystem::path& folder, const std::filesystem::pat
          cut.back() += 1 << 16;
          return tried > constants.size() && refused == tried && !patch(cut, hash) && !patch(words, hash ^ 1) && !patch(patched, hash);
       };
-      passed += refuses(Youngblood::PatchRayJitter, *jitter, {0.25f}) && refuses(Youngblood::PatchRayOffset, *offset, {Youngblood::GAME_RAY_OFFSET.x, Youngblood::GAME_RAY_OFFSET.y}) && (!is_opaque || refuses(Youngblood::PatchRayLobe, *lobe, {Youngblood::GAME_RAY_LOBE}));
+      passed += refuses(Youngblood::PatchRayJitter, *jitter, {0.25f}) && refuses(Youngblood::PatchRayOffset, *offset, {Youngblood::GAME_RAY_OFFSET.x, Youngblood::GAME_RAY_OFFSET.y}) && (!is_opaque || refuses(Youngblood::PatchRayLobe, *lobe, {Youngblood::GAME_RAY_LOBE})) &&
+         (is_opaque ? refuses(Youngblood::PatchRayNoise, *changed, {16777216.f}) : refuses(Youngblood::PatchGlassRays, *changed, {Youngblood::GLASS_END}));
    }
    return passed == Youngblood::RAY_SHADERS.size();
+}
+
+// Both glass shaders, alone and as PatchScene changes them, for RayCheck.py
+bool PatchesGlass(const std::filesystem::path& folder, const std::filesystem::path& output)
+{
+   using namespace Luma::Shaders::Spirv;
+   using namespace Luma::Shaders::Patching;
+   size_t passed = 0;
+   for (const uint32_t hash : Youngblood::GLASS_SHADERS)
+   {
+      const std::vector<uint32_t> words = ReadWords(folder / std::format("{:08X}.ps.spv", hash));
+      const auto scaled = Youngblood::PatchScaledShader(words, hash);
+      const auto alone = Youngblood::PatchGlass(words, hash), glass = scaled ? Youngblood::PatchGlass(*scaled, hash) : alone;
+      const auto scene = glass ? ClampSpirvOutput0(*glass, OutputClamp::Floor, 0xF, Youngblood::GetSceneOutputs(hash)) : std::nullopt;
+      if (!alone || !scene || !Youngblood::MayCountPixels(hash) || Youngblood::PatchGlass(*alone, hash) || Youngblood::PatchGlass(words, hash ^ 1))
+         return false;
+      for (const auto& [kind, module] : {std::pair("panes", &*alone), std::pair("panes-scene", &*scene)})
+         std::ofstream(output / std::format("{:08X}.{}.spv", hash, kind), std::ios::binary).write(reinterpret_cast<const char*>(module->data()), std::streamsize(module->size() * sizeof(uint32_t)));
+      size_t refused = 0, tried = 0;
+      for (size_t at = HEADER_WORDS; at < words.size();)
+      {
+         const auto instruction = ReadInstruction(words, at);
+         if (!instruction)
+            return false;
+         at = instruction->GetEnd();
+         const auto operands = instruction->operands;
+         const bool is_scale = instruction->op == OP_CONSTANT && operands.size() == 3 && operands[2] == std::bit_cast<uint32_t>(0.01f);
+         const bool is_position = instruction->op == OP_DECORATE && operands.size() == 3 && operands[1] == BUILT_IN && operands[2] == 15;
+         if (!is_scale && !is_position && instruction->op != OP_EXT_INST_IMPORT)
+            continue;
+         std::vector<uint32_t> changed = words;
+         changed[instruction->begin + (instruction->op == OP_EXT_INST_IMPORT ? 2 : 3)] ^= 1;
+         refused += !Youngblood::PatchGlass(changed, hash);
+         tried++;
+      }
+      std::vector<uint32_t> cut = words;
+      cut.back() += 1 << 16;
+      passed += tried == 3 && refused == tried && !Youngblood::PatchGlass(cut, hash);
+   }
+   return passed == Youngblood::GLASS_SHADERS.size();
 }
 
 int wmain(int count, wchar_t** arguments)
@@ -351,6 +402,7 @@ int wmain(int count, wchar_t** arguments)
       missed += Youngblood::PatchScaledShader(words, hash).has_value(); // Cut short
    }
    check("the rays of both ray generation shaders, never twice, and of none that isn't as expected", PatchesRays(arguments[1], arguments[2]));
+   check("the reflections of both glass shaders, never twice, and of none that isn't as expected", PatchesGlass(arguments[1], arguments[2]));
    check("the light of all 8 shaders of what the rays hit, never twice, and of none that isn't as expected", PatchesHits(arguments[1], arguments[2]));
    std::printf("     %zu pixel shaders, %zu to the scene: %zu with the texture grid, %zu with the highlight, %zu by their hash\n", shaders, scene, grids, highlights, by_hash.size());
    check("the grid of 72 materials, no highlight, the depth of field's 3, the raindrops' 2 and the spectre's 4", grids == 72 && highlights == 0 && by_hash.size() == Youngblood::WATER_DEPTH_READERS.size() + Youngblood::RAINDROPS.size() + Youngblood::SPECTRES.size());

@@ -41,6 +41,7 @@
     <ClInclude Include="AlbedoPatch.hpp" />
     <ClInclude Include="AmbientOcclusion.hpp" />
     <ClInclude Include="Engine.hpp" />
+    <ClInclude Include="GlassPatch.hpp" />
     <ClInclude Include="NativeDlss.hpp" />
     <ClInclude Include="PauseState.hpp" />
     <ClInclude Include="RayGuides.hpp" />

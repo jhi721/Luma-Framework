@@ -180,14 +180,14 @@ void CheckControl()
    marked[ReflectionsBlurRadius] = 2.25f;
    Youngblood::ScaleControl rays;
    bool stays_marked = true;
-   for (const uint32_t changes : {1u, 1u, 63u, 2u, 2u})
+   for (const uint32_t changes : {1u, 1u, 255u, 2u, 2u})
    {
       Youngblood::WantedCVars wanted;
       wanted[size_t(ReflectionsBlurRadius)] = Youngblood::MarkRays(rays.GetOwn(marked, ReflectionsBlurRadius), changes);
       stays_marked &= rays.Update(marked, wanted) && marked[ReflectionsBlurRadius] == 2.f + float(changes) * Youngblood::RAY_MARK_STEP;
    }
    Check("the rays' marks by the player's blur radius, which comes back", stays_marked && marked.writes == 3 && rays.Update(marked, {}) && marked[ReflectionsBlurRadius] == 2.25f);
-   Check("which they change by 63/1024 of a pixel at most from a whole one, and by nothing without a change", Youngblood::MarkRays(50.f, 63) == 50.f + 63.f / 1024.f && Youngblood::MarkRays(2.25f, 0) == 2.25f && Youngblood::MarkRays(2.75f, 1) == 3.f + 1.f / 1024.f);
+   Check("which they change by 255/4096 of a pixel at most from a whole one, and by nothing without a change", Youngblood::MarkRays(50.f, 255) == 50.f + 255.f / 4096.f && Youngblood::MarkRays(2.25f, 0) == 2.25f && Youngblood::MarkRays(2.75f, 1) == 3.f + 1.f / 4096.f);
 
    // Frame generation's, which needs no scale
    Youngblood::WantedCVars synchronous;
