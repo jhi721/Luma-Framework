@@ -2,8 +2,8 @@
 
 // SMAA 1x ULTRA with color edge detection, adapted from the Kung Fu Panda mod. main.cpp ("RunSMAA") runs it in place of the game's
 // SMAA neighborhood blend, on the gamma encoded scene canvas (fp16 after the upgrades, flames > 1): edges are detected on the encoded
-// frame, while the neighborhood blend decodes it, filters in linear light and encodes it back. The predication mask comes from
-// "Luma_ThiefRemastered_DepthEdges.hlsl".
+// frame, while the neighborhood blend decodes it, filters in linear light and encodes it back. The edge detection works the
+// predication out from the scene depth (D24S8, standard depth, LESS_EQUAL).
 
 // "SMAA_T2X" 1 is SMAA T2x (main.cpp's "SMAA T2x" passes). The scene jitters by a quarter pixel diagonally in two phases. The blending
 // weights take the phase's area texture subsamples, the neighborhood blend stays in linear light with the velocity length in alpha, and
@@ -30,8 +30,8 @@ cbuffer SmaaMetricsCB : register(b1)
 #define SMAA_PRESET_ULTRA
 #define SMAA_PREDICATION       1
 #define SMAA_PREDICATION_SCALE smaa_metrics.predication.x
-// Predication is live (the depth edges mask, scale 2.0), so both values below matter: flat = SCALE * SMAA_THRESHOLD = 0.10 and
-// silhouette = flat * (1 - STRENGTH) = 0.05 (the ULTRA base). "SMAA_PREDICATION_THRESHOLD" 0.5 is scale-free, so tune the mask itself.
+// Predication is live (the depth's edges, scale 2.0), so both values below matter: flat = SCALE * SMAA_THRESHOLD = 0.10 and
+// silhouette = flat * (1 - STRENGTH) = 0.05 (the ULTRA base). "SMAA_PREDICATION_THRESHOLD" 0.5 is scale-free, so tune the tolerance.
 #define SMAA_PREDICATION_STRENGTH  0.5
 #define SMAA_PREDICATION_THRESHOLD 0.5
 #define SMAAGather(tex, coord)     tex.Gather(LinearSampler, coord, 0)
@@ -42,17 +42,21 @@ cbuffer SmaaMetricsCB : register(b1)
 #define SMAA_MORPHOLOGICAL_EDGE_SUPPRESSION 1
 
 #include "../Includes/Color.hlsl"
+#include "../Includes/DepthEdges.hlsl"
 
-// SMAAEdgeDetection: tex0 = the encoded frame, tex1 = the predication edge-ness in [0,1] (null: reads 0, scale 1)
+// The plane deviation of 1 / (1 - device depth), the view depth over the near plane of an infinite projection. The tolerance is a
+// fraction of view depth, so the unknown near plane cancels; the far plane's finite distance only bends it right before the far plane.
+#define SMAA_PREDICATION_EDGENESS_SAMPLE(tex, texcoord) DepthPredicationEdgenessGather(tex, PointSampler, texcoord, SMAA_RT_METRICS.xy, false, smaa_metrics.predication.z)
+
+// SMAAEdgeDetection: tex0 = the encoded frame, tex1 = the scene depth (null: reads 0, no edges, scale 1)
 // SMAANeighborhoodBlending: tex0 = the same frame, decoded from gamma 2.2 ("SMAA_Passes.hlsl"'s default decode) and filtered in
 // linear light, tex1 = blendTex; encoded back to gamma 2.2. The alpha is blended as the color (the game's copy back keeps it).
 #define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR 1
+#define SMAA_NEIGHBORHOOD_ENCODE(rgb)     linear_to_gamma(rgb, GCT_MIRROR)
 #if SMAA_T2X
 // At the resolve: tex3 = the frame before SMAA. The resolve's alpha holds the velocity weight, so the scene's alpha is taken from there.
 Texture2D tex3 : register(t3);
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color = float4(linear_to_gamma(color.rgb, GCT_MIRROR), tex3.Load(int3(position.xy, 0)).a);
-#else
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.rgb = linear_to_gamma(color.rgb, GCT_MIRROR);
+#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.a = tex3.Load(int3(position.xy, 0)).a;
 #endif
 
 #include "../Includes/SMAA_Passes.hlsl"

@@ -46,7 +46,7 @@ struct EntryPoint
 // 32 bit, for all of an output's components
 struct Constants
 {
-   uint32_t zero = 0, one = 0, scale = 0, half = 0, inverse_scale = 0;
+   uint32_t zero = 0, one = 0, scale = 0, half = 0, inverse_scale = 0, largest = 0;
 };
 
 struct Output
@@ -81,7 +81,7 @@ struct Replacement
    std::optional<uint32_t> positions; // A motion vector: the location of this frame's, with last frame's after it
 };
 
-std::optional<std::vector<uint32_t>> RewriteOutput0(std::span<const uint32_t> words, OutputClamp clamp, uint32_t components, const std::optional<Replacement>& replacement)
+std::optional<std::vector<uint32_t>> RewriteOutput0(std::span<const uint32_t> words, OutputClamp clamp, uint32_t components, uint32_t locations, const std::optional<Replacement>& replacement)
 {
    if (words.size() <= HEADER_WORDS)
       return std::nullopt;
@@ -187,7 +187,7 @@ std::optional<std::vector<uint32_t>> RewriteOutput0(std::span<const uint32_t> wo
       const std::unordered_map<uint32_t, uint32_t>& decorated = decorations[variable];
       const auto get = [&](uint32_t decoration) { return decorated.contains(decoration) ? decorated.at(decoration) : 0; };
       const Type* pointer = get_type(pointer_type, OP_TYPE_POINTER, 2);
-      if (!pointer || !decorated.contains(LOCATION) || get(LOCATION) != 0 || get(INDEX) != 0)
+      if (!pointer || !decorated.contains(LOCATION) || get(LOCATION) >= 32 || !(locations & (1u << get(LOCATION))) || get(INDEX) != 0)
          continue;
       Output output = {.variable = variable, .type = pointer->operands[1], .component = get(COMPONENT)};
       const Type* array = get_type(output.type, OP_TYPE_ARRAY, 2);
@@ -223,7 +223,7 @@ std::optional<std::vector<uint32_t>> RewriteOutput0(std::span<const uint32_t> wo
          Append(declarations, OP_CONSTANT_COMPOSITE, {output.wide, all}, std::vector<uint32_t>(output.count, single));
          return all;
       };
-      output.constants = {add_constant(0.f), add_constant(1.f), add_constant(255.f), add_constant(0.5f), add_constant(1.f / 255.f)};
+      output.constants = {add_constant(0.f), add_constant(1.f), add_constant(255.f), add_constant(0.5f), add_constant(1.f / 255.f), add_constant(LARGEST_FLOAT11)};
       outputs.push_back(output);
    }
 
@@ -346,8 +346,8 @@ std::optional<std::vector<uint32_t>> RewriteOutput0(std::span<const uint32_t> wo
       const Constants& constants = output.constants;
       if (color != 0)
       {
-         uint32_t clamped = clamp == OutputClamp::Floor || clamp == OutputClamp::BlendInput ? call(N_MAX, {written, constants.zero})
-                                                                                            : call(N_CLAMP, {written, constants.zero, constants.one});
+         uint32_t clamped = clamp == OutputClamp::BlendInput ? call(N_MAX, {written, constants.zero})
+                                                             : call(N_CLAMP, {written, constants.zero, clamp == OutputClamp::Floor ? constants.largest : constants.one});
          // UNORM's round to nearest
          if (clamp == OutputClamp::Unorm8)
             clamped = calculate(OP_F_MUL, call(FLOOR, {calculate(OP_F_ADD, calculate(OP_F_MUL, clamped, constants.scale), constants.half)}), constants.inverse_scale);
@@ -408,19 +408,19 @@ std::optional<std::vector<uint32_t>> RewriteOutput0(std::span<const uint32_t> wo
 }
 } // namespace
 
-std::optional<std::vector<uint32_t>> ClampSpirvOutput0(std::span<const uint32_t> words, OutputClamp clamp, uint32_t components)
+std::optional<std::vector<uint32_t>> ClampSpirvOutput0(std::span<const uint32_t> words, OutputClamp clamp, uint32_t components, uint32_t locations)
 {
-   return RewriteOutput0(words, clamp, components, std::nullopt);
+   return RewriteOutput0(words, clamp, components, locations, std::nullopt);
 }
 
 std::optional<std::vector<uint32_t>> WriteSpirvReactiveMask(std::span<const uint32_t> words, ReactiveMask mask)
 {
-   return RewriteOutput0(words, OutputClamp::Saturate, 0xF, Replacement{.mask = mask});
+   return RewriteOutput0(words, OutputClamp::Saturate, 0xF, 1, Replacement{.mask = mask});
 }
 
 std::optional<std::vector<uint32_t>> WriteSpirvBlendedMotionVector(std::span<const uint32_t> words, uint32_t location)
 {
-   return RewriteOutput0(words, OutputClamp::Saturate, 0xF, Replacement{.positions = location});
+   return RewriteOutput0(words, OutputClamp::Saturate, 0xF, 1, Replacement{.positions = location});
 }
 } // namespace Patching
 } // namespace Shaders

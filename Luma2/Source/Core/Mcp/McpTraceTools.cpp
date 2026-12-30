@@ -287,6 +287,8 @@ struct TraceSrInfo
    float mvs_y_scale = 1.f;
    float sharpness = -1.f;
    float velocity_factor = 1.f;
+   bool ray_reconstruction = false; // DLSS's
+   uint32_t ray_reconstruction_preset = 0;
 };
 
 // The primary shader's replacement, as an offline compile needs it
@@ -965,7 +967,7 @@ std::string TraceGet(const Request& request)
       const Trace::Capture::SrInfo& s = *event.sr;
       reply.sr = Replies::TraceSrInfo{s.backend, s.provider_version, s.render_width, s.render_height, s.output_width, s.output_height, s.dynamic_resolution,
          s.hdr, s.inverted_depth, s.auto_exposure, s.mvs_jittered, s.reset, s.succeeded, s.copy_back, s.jitter_x, s.jitter_y, s.jitter_phases, s.vert_fov,
-         s.near_plane, s.far_plane, s.pre_exposure, s.mvs_x_scale, s.mvs_y_scale, s.sharpness, s.velocity_factor};
+         s.near_plane, s.far_plane, s.pre_exposure, s.mvs_x_scale, s.mvs_y_scale, s.sharpness, s.velocity_factor, s.ray_reconstruction, s.ray_reconstruction_preset};
    }
    return Utils::Json::Write(reply);
 }

@@ -641,6 +641,14 @@ float3 SMAAGatherNeighbours(float2 texcoord,
 }
 
 /**
+ * Luma: the edge-ness of a pixel (SMAA_PREDICATION_EDGENESS). Override it to compute it from what 'predicationTex' holds (e.g.
+ * depth): only the pixels with some color difference ask for it, so that is cheaper than a pass writing it for the whole screen.
+ */
+#ifndef SMAA_PREDICATION_EDGENESS_SAMPLE
+#define SMAA_PREDICATION_EDGENESS_SAMPLE(tex, texcoord) SMAASamplePoint(tex, texcoord).r
+#endif
+
+/**
  * Adjusts the threshold by means of predication.
  */
 float2 SMAACalculatePredicatedThreshold(float2 texcoord,
@@ -650,7 +658,7 @@ float2 SMAACalculatePredicatedThreshold(float2 texcoord,
     // Luma: the predication texture is already an edge-ness of the pixel's left and top edges (the games' one-sided depth
     // extract passes), so its value is the test: differencing it against the neighbors cancels along staircases, where the
     // neighbor is marked too (for its other axis)
-    float2 edges = step(SMAA_PREDICATION_THRESHOLD, SMAASamplePoint(predicationTex, texcoord).rr);
+    float2 edges = step(SMAA_PREDICATION_THRESHOLD, SMAA_PREDICATION_EDGENESS_SAMPLE(predicationTex, texcoord)).xx;
     #else
     float3 neighbours = SMAAGatherNeighbours(texcoord, offset, SMAATexturePass2D(predicationTex));
     #ifdef SMAA_PREDICATION_RELATIVE_DEPTH
@@ -802,9 +810,9 @@ float2 SMAAColorEdgeDetectionPS(float2 texcoord,
                                 #endif
                                 ) {
     // Calculate the threshold:
-    #if SMAA_PREDICATION
+    #if SMAA_PREDICATION && !SMAA_PREDICATION_EDGENESS
     float2 threshold = SMAACalculatePredicatedThreshold(texcoord, offset, predicationTex);
-    #else
+    #elif !SMAA_PREDICATION
     float2 threshold = float2(SMAA_THRESHOLD, SMAA_THRESHOLD);
     #endif
 
@@ -820,6 +828,14 @@ float2 SMAAColorEdgeDetectionPS(float2 texcoord,
     t = abs(C - Ctop);
     delta.y = max(max(t.r, t.g), t.b);
 
+    #if SMAA_PREDICATION && SMAA_PREDICATION_EDGENESS
+    // Luma: the predication only lowers the threshold, so a pixel below the lowest one has no edge whatever its predication is.
+    // That is most of the image, which then doesn't fetch it.
+    if (max(delta.x, delta.y) < SMAA_PREDICATION_SCALE * SMAA_THRESHOLD * (1.0 - SMAA_PREDICATION_STRENGTH))
+        discard;
+    float2 threshold = SMAACalculatePredicatedThreshold(texcoord, offset, predicationTex);
+    #endif
+
     // We do the usual threshold:
     float2 edges = step(threshold, delta.xy);
 
@@ -827,6 +843,10 @@ float2 SMAAColorEdgeDetectionPS(float2 texcoord,
     if (dot(edges, float2(1.0, 1.0)) == 0.0)
         discard;
 
+    #if SMAA_MORPHOLOGICAL_EDGE_SUPPRESSION
+    // Luma: Filmic SMAA's morphological edge suppression in place of the local contrast adaptation (see SMAA_Passes.hlsl)
+    return SMAAMorphologicalEdgeSuppression(texcoord, offset, SMAATexturePass2D(colorTex), C, Cleft, Ctop, delta.xy, threshold) * edges;
+    #else
     // Calculate right and bottom deltas:
     float3 Cright = SMAA_COLOR_EDGE_SAMPLE(colorTex, offset[1].xy);
     t = abs(C - Cright);
@@ -852,15 +872,11 @@ float2 SMAAColorEdgeDetectionPS(float2 texcoord,
     maxDelta = max(maxDelta.xy, delta.zw);
     float finalDelta = max(maxDelta.x, maxDelta.y);
 
-    #if SMAA_MORPHOLOGICAL_EDGE_SUPPRESSION
-    // Luma: Filmic SMAA's morphological edge suppression in place of the local contrast adaptation (see SMAA_Passes.hlsl)
-    edges.xy *= SMAAMorphologicalEdgeSuppression(texcoord, SMAATexturePass2D(colorTex), C, Cleft, Ctop, Cright, Cbottom, Cleftleft, Ctoptop, delta.xy, threshold);
-    #else
     // Local contrast adaptation:
     edges.xy *= step(finalDelta, SMAA_LOCAL_CONTRAST_ADAPTATION_FACTOR * delta.xy);
-    #endif
 
     return edges;
+    #endif
 }
 
 /**

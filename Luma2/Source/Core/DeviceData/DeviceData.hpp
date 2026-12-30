@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <shared_mutex>
@@ -119,6 +120,8 @@ private:
 
    // With the mutex locked
    void SetFrameCamera(const Camera& camera);
+   // After a change of what GetDrawFrameInfo returns
+   void BumpDrawInfo();
 
    // May be acquired inside a feature's lock. Released before resource invalidation or callbacks.
    mutable std::shared_mutex frame_mutex;
@@ -127,6 +130,8 @@ private:
    std::array<bool, static_cast<uint32_t>(PassMarker::Count)> passes = {};
    std::vector<uint64_t> custom_passes;
    int64_t last_present_qpc = 0;
+   // Of GetDrawFrameInfo, written with the mutex locked. Different in every device.
+   std::atomic<uint64_t> draw_info_version;
 };
 
 namespace Devices {

@@ -43,6 +43,12 @@ void RegisterRuntimeDefaults()
       DefaultEntry{Sr::EXPOSURE, "sr_exposure", Invalidation::None},
       DefaultEntry{Sr::REACTIVE, "sr_reactive", RENDER_SIZED},
       DefaultEntry{Sr::TRANSPARENCY, "sr_transparency", RENDER_SIZED},
+      DefaultEntry{Sr::DIFFUSE_ALBEDO, "sr_diffuse_albedo", RENDER_SIZED},
+      DefaultEntry{Sr::SPECULAR_ALBEDO, "sr_specular_albedo", RENDER_SIZED},
+      DefaultEntry{Sr::NORMALS_ROUGHNESS, "sr_normals_roughness", RENDER_SIZED},
+      DefaultEntry{Sr::SPECULAR_HIT_DISTANCE, "sr_specular_hit_distance", RENDER_SIZED},
+      DefaultEntry{Sr::COLOR_BEFORE_TRANSPARENCY, "sr_color_before_transparency", RENDER_SIZED},
+      DefaultEntry{Sr::DEPTH_OF_FIELD, "sr_depth_of_field", RENDER_SIZED},
       DefaultEntry{Fg::HUDLESS, "fg_hudless", OUTPUT_SIZED},
       DefaultEntry{Fg::UI, "fg_ui", OUTPUT_SIZED},
    };

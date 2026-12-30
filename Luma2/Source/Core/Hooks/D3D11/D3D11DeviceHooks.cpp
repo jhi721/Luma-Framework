@@ -159,7 +159,8 @@ HRESULT CreateView(Device* device, ID3D11Resource* resource, const Desc* desc, V
    if (SUCCEEDED(result) && view && *view)
    {
       Scope::Guard scope;
-      Track<Handlers::OnViewDestroyed>(device, *view);
+      if (Handlers::IsViewDestructionNeeded())
+         Track<Handlers::OnViewDestroyed>(device, *view);
       Post(device, resource, game_desc ? &*game_desc : nullptr, *view);
    }
    return result;
@@ -225,7 +226,6 @@ HRESULT STDMETHODCALLTYPE CreateSamplerState(ID3D11Device* device, const D3D11_S
    if (SUCCEEDED(result) && sampler && *sampler)
    {
       Scope::Guard scope;
-      Track<Handlers::OnSamplerDestroyed>(device, *sampler);
       Handlers::PostCreateSamplerState(device, game_desc, *sampler);
    }
    return result;
@@ -298,7 +298,6 @@ HRESULT CreateShader(ID3D11Device* device, const void* bytecode, SIZE_T length, 
    if (SUCCEEDED(result) && shader && *shader)
    {
       Scope::Guard scope;
-      Track<Handlers::OnShaderDestroyed>(device, *shader);
       Handlers::PostCreateShader(device, Stage, bytecode, length, false, *shader);
    }
    return result;
@@ -347,7 +346,6 @@ HRESULT STDMETHODCALLTYPE CreateGeometryShaderWithStreamOutput(ID3D11Device* dev
    if (is_game && SUCCEEDED(result) && shader && *shader)
    {
       Scope::Guard scope;
-      Track<Handlers::OnShaderDestroyed>(device, *shader);
       Handlers::PostCreateShader(device, ShaderStage::Geometry, bytecode, length, true, *shader);
    }
    return result;

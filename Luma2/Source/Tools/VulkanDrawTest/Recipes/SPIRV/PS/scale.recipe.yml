@@ -14,6 +14,6 @@ steps:
     match_mode: match_all
     required: false
     rule:
-      match: { op: FMul, capture: product, operands: [{ capture: color }, { constant: 3 }] }
+      match: { opcode: FMul, capture: product, operands: [{ capture: color }, { constant: 3 }] }
       emit:
-        - { op: FMul, operands: [{ capture: color }, { constant: strength }], replace_captured: product }
+        - { opcode: FMul, operands: [{ capture: color }, { constant: strength }], replace_captured: product }

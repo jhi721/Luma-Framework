@@ -9,6 +9,7 @@
 
 struct ID3D12CommandList;
 struct ID3D12CommandQueue;
+struct ID3D12Device;
 struct ID3D12GraphicsCommandList;
 
 namespace Luma {
@@ -33,6 +34,9 @@ IUnknown* Reference(ID3D12GraphicsCommandList* command_list, RetainedObject& ret
 // After ExecuteCommandLists: the queue holds the lists' references until the GPU has passed this execution, and what it
 // finished with is released. The lists keep theirs too, for a closed list executed again (or a bundle), until they're reset.
 void MoveReferencesToQueue(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* command_lists);
+// Null for a list without one. Not referenced: the list holds it. GetDevice takes a reference on an object every recording
+// thread shares.
+ID3D12Device* GetDevice(ID3D12GraphicsCommandList* command_list);
 // The list is reset: what it recorded before is the queues' to release
 void ForgetReferences(ID3D12GraphicsCommandList* command_list);
 } // namespace D3D12

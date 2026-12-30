@@ -1,8 +1,10 @@
 #include "Effects/FrameGeneration/Reflex.hpp"
 
 #include <utility>
+#include <vector>
 
 #include "Effects/FrameGeneration/StreamlineRuntime.hpp"
+#include "Effects/LowLatency/FramePacer.hpp"
 #include "Effects/LowLatency/NvapiReflex.hpp"
 #include "Log/Log.hpp"
 
@@ -16,11 +18,11 @@ bool Load([[maybe_unused]] State& state, [[maybe_unused]] bool vulkan)
    state.set_options = Streamline::GetFeatureFunction<PFun_slReflexSetOptions>(sl::kFeatureReflex, "slReflexSetOptions");
    state.sleep = Streamline::GetFeatureFunction<PFun_slReflexSleep>(sl::kFeatureReflex, "slReflexSleep");
    state.set_marker = Streamline::GetFeatureFunction<PFun_slPCLSetMarker>(sl::kFeaturePCL, "slPCLSetMarker");
-   const auto get_state = Streamline::GetFeatureFunction<PFun_slReflexGetState>(sl::kFeatureReflex, "slReflexGetState");
+   state.get_state = Streamline::GetFeatureFunction<PFun_slReflexGetState>(sl::kFeatureReflex, "slReflexGetState");
    sl::ReflexState info;
    vulkan ? LowLatency::SleepWatch::InstallVulkan() : LowLatency::SleepWatch::Install();
    state.other_sleeps_seen = LowLatency::SleepWatch::GetOtherSleeps();
-   return state.set_options && state.sleep && state.set_marker && get_state && get_state(info) == sl::Result::eOk && info.lowLatencyAvailable;
+   return state.set_options && state.sleep && state.set_marker && state.get_state && state.get_state(info) == sl::Result::eOk && info.lowLatencyAvailable;
 #else
    return false;
 #endif
@@ -101,6 +103,24 @@ void Sleep([[maybe_unused]] State& state, [[maybe_unused]] uint64_t frame_id)
    // The next frame's simulation starts once the sleep returns (PCL latency stats need it with Reflex off too)
    state.set_marker(sl::PCLMarker::eSimulationStart, *token);
 #endif
+}
+
+double GetLatencyMs([[maybe_unused]] const State& state)
+{
+   double latency_ms = 0.0;
+#if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
+   sl::ReflexState info;
+   if (!state.get_state || state.get_state(info) != sl::Result::eOk || !info.latencyReportAvailable)
+      return 0.0;
+   std::vector<double> latencies_ms;
+   for (const sl::ReflexReport& report : info.frameReport)
+   {
+      if (report.simStartTime != 0 && report.gpuRenderEndTime > report.simStartTime)
+         latencies_ms.push_back(double(report.gpuRenderEndTime - report.simStartTime) / 1000.0);
+   }
+   latency_ms = LowLatency::GetMedian(latencies_ms);
+#endif
+   return latency_ms;
 }
 
 #if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE

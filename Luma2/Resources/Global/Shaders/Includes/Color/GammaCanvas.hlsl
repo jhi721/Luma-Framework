@@ -25,18 +25,26 @@ float GetGammaCanvasPeak(float paperWhiteNits)
 // Anti-banding dither of one output quantizer step: the 8 bit code in SDR, the 10 bit BT.2020 PQ code in HDR.
 // "gammaSpace": whether "color" is gamma encoded (else linear). "paperWhiteNits": the nits the display composition maps 1 to,
 // which places the PQ code steps (HDR only, floored at 1).
+// HDR adds the noise times the size of a PQ step there, instead of going to PQ and back: half the cost. It works on the squares of the
+// canvas' code, close enough to light to mix the primaries. The noise is within 6% of a step's on most colors, 15% on saturated ones.
 void ApplyOutputDithering(inout float3 color, float2 uv, bool gammaSpace, bool hdr, float paperWhiteNits, uint frameIndex)
 {
    [branch] if (hdr)
    {
-      const float pqScale = max(paperWhiteNits, 1.0) / HDR10_MaxWhiteNits;
-      const float3 linearColor = gammaSpace ? gamma_to_linear(color, GCT_MIRROR) : color;
-      float3 pq = Linear_to_PQ(BT709_To_BT2020(linearColor * pqScale), GCT_MIRROR);
-      ApplyDithering(pq, uv, true, 1.0, 10u, frameIndex, true);
-      color = BT2020_To_BT709(PQ_to_Linear(pq, GCT_MIRROR)) / pqScale;
-      if (gammaSpace)
+      const float3 code = gammaSpace ? color : linear_to_gamma(color, GCT_MIRROR);
+      const float scale = pow(max(paperWhiteNits, 1.0) / HDR10_MaxWhiteNits, 1.0 / DefaultGamma); // 1 is PQ's peak after it
+      const float3 squares = code * abs(code) * (scale * scale);
+      const float3 squaresBT2020 = abs(BT709_To_BT2020(squares));
+      // One 10 bit PQ step in squares, a fit from 0.001 to 1000 nits: within 3%. The first term is the step at black.
+      float3 pqStep = 1.2114e-8 + 1.37347e-4 * sqrt(squaresBT2020) + 7.91627e-3 * squaresBT2020;
+#if TEST_DITHERING
+      pqStep *= 1023.0;
+#endif
+      const float3 dithered = squares + BT2020_To_BT709(GetDitherNoise(uv, frameIndex, true) * pqStep);
+      color = dithered * rsqrt(max(abs(dithered), 1e-20)) / scale; // The square root with its sign
+      if (!gammaSpace)
       {
-         color = linear_to_gamma(color, GCT_MIRROR);
+         color = gamma_to_linear(color, GCT_MIRROR);
       }
    }
    else

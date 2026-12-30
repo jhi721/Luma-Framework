@@ -130,12 +130,12 @@ bool Initialize(sl::RenderAPI render_api)
    Hooks::Scope::Guard scope;
    const std::filesystem::path module_folder = System::Modules::GetSelfDirectory();
    const auto folder = System::Paths::GetRuntimeDirectory(L"Streamline", L"sl.interposer.dll", L"Streamline");
-   const auto dlss = System::Paths::GetRuntimeDirectory(L"DLSS", L"nvngx_dlss.dll");
+   const auto dlss = System::Paths::GetRuntimeDirectory(L"DLSS", L"nvngx_dlss.dll"), ray_reconstruction = System::Paths::GetRuntimeDirectory(L"DLSS", L"nvngx_dlssd.dll");
    if (!LoadInterposer(folder))
       return false;
 
-   // If Streamline initializes NGX first, its search path also needs the DLSS SR runtime shipped next to Luma.
-   const wchar_t* paths[] = {folder.c_str(), dlss.c_str(), module_folder.c_str()};
+   // If Streamline initializes NGX first, its search path also needs the DLSS SR runtime shipped next to Luma, and Ray Reconstruction's.
+   const wchar_t* paths[] = {folder.c_str(), dlss.c_str(), ray_reconstruction.c_str(), module_folder.c_str()};
    const sl::Feature features[] = {sl::kFeatureDLSS_G, sl::kFeatureReflex};
    sl::Preferences preferences;
    preferences.flags = sl::PreferenceFlags::eUseManualHooking | sl::PreferenceFlags::eUseFrameBasedResourceTagging | sl::PreferenceFlags::eDisableCLStateTracking;

@@ -24,6 +24,7 @@
 #include "Handlers/Vulkan/VulkanHandlers.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/User32/User32DisplayHooks.hpp"
+#include "Hooks/Vulkan/VulkanAddressExtension.hpp"
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 #include "Hooks/Vulkan/VulkanExportHooks.hpp"
 #include "Hooks/Vulkan/VulkanFeatureHooks.hpp"
@@ -278,6 +279,7 @@ VkResult VKAPI_CALL DetourCreateDevice(VkPhysicalDevice physical_device, const V
       next_gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(next_gipa(instance, "vkGetDeviceProcAddr"));
    Vulkan::RegisterDevice(*device, physical_device, instance, next_gipa, next_gdpa, FindGraphicsQueueFamily(instance_dispatch.get(), physical_device, *create_info),
       std::move(created.creation));
+   Vulkan::RenameShaderExtensions(*device);
    // Makes a dispatchable handle that the layer asked for itself usable by the layers below
    if (const auto* const callback = FindLoaderInfo(create_info, VK_LOADER_DATA_CALLBACK); callback && is_layer)
       Vulkan::SetLoaderDataSetter(*device, callback->u.pfnSetDeviceLoaderData);
@@ -533,6 +535,14 @@ PFN_vkVoidFunction VKAPI_CALL DetourGetDeviceProcAddr(VkDevice device, const cha
    PFN_vkVoidFunction detour = dispatch ? LookupDeviceDetour(name) : nullptr;
    if (dispatch && dispatch->frame_generation && !detour)
       detour = LookupFrameGenerationDetour(name);
+   if (dispatch && dispatch->creation.replaces_address_extension)
+   {
+      if (!detour)
+         detour = Vulkan::LookupAddressDetour(name);
+      // The driver has it by the name of the extension that is on. The structures are the same.
+      if (std::string_view(name) == "vkGetBufferDeviceAddressEXT")
+         name = "vkGetBufferDeviceAddressKHR";
+   }
    // Only return extension detours if the underlying driver actually supports the extension
    if (detour)
       return !next || next(device, name) ? detour : nullptr;
@@ -548,7 +558,11 @@ PFN_vkVoidFunction VKAPI_CALL DetourGetInstanceProcAddr(VkInstance instance, con
       return nullptr;
    // A layer is asked by the loader alone, for its table of the instance's functions
    const bool followed = instance == VK_NULL_HANDLE || (dispatch && (Vulkan::IsLayer() || !Scope::IsActive()));
-   if (PFN_vkVoidFunction detour = followed ? LookupInstanceDetour(name) : nullptr)
+   PFN_vkVoidFunction detour = followed ? LookupInstanceDetour(name) : nullptr;
+   // For the instance's devices of both kinds: the driver's own is behind it on the others. The loader has none of them without an instance.
+   if (!detour && followed && dispatch && Vulkan::CanReplaceAddressExtension())
+      detour = Vulkan::LookupAddressDetour(name);
+   if (detour)
       return instance == VK_NULL_HANDLE || !next || next(instance, name) ? detour : nullptr;
    Vulkan::ReportUnfollowed(name);
    return next ? next(instance, name) : nullptr;

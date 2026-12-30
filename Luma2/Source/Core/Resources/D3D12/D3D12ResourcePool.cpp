@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "Common/LookupCache.hpp"
 #include "Hooks/DeviceProxy.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/ObjectLifetime.hpp"
@@ -320,6 +321,7 @@ struct Shard
 {
    std::shared_mutex mutex;
    std::unordered_map<ID3D12Resource*, std::shared_ptr<TrackedEntry>> entries;
+   std::atomic<uint64_t> version = 1; // Changes with `entries`, under the lock
 };
 
 struct ReaperItem
@@ -378,6 +380,22 @@ std::shared_ptr<TrackedEntry> FindTracked(ID3D12Resource* resource)
    return it != shard.entries.end() ? it->second : nullptr;
 }
 
+// FindTracked on a hot path, for resources several threads use at once: neither the shard's lock nor a reference, which they'd fight
+// over. Valid while the game holds the resource, which is all the callers need.
+TrackedEntry* FindTrackedCached(ID3D12Resource* resource)
+{
+   if (!resource)
+      return nullptr;
+   thread_local LookupCache<TrackedEntry*, 256> cache;
+   const uint64_t key = reinterpret_cast<uintptr_t>(resource);
+   Shard& shard = GetShard(resource);
+   if (TrackedEntry* const* known = cache.Find(key, shard.version))
+      return *known;
+   std::shared_lock lock(shard.mutex);
+   const auto it = shard.entries.find(resource);
+   return cache.Keep(key, shard.version, it != shard.entries.end() ? it->second.get() : nullptr);
+}
+
 void EraseTracked(ID3D12Resource* resource)
 {
    if (!resource)
@@ -385,6 +403,7 @@ void EraseTracked(ID3D12Resource* resource)
    Shard& shard = GetShard(resource);
    std::unique_lock lock(shard.mutex);
    shard.entries.erase(resource);
+   shard.version.fetch_add(1, std::memory_order_release);
 }
 
 std::atomic<uint32_t> g_tracked_texture_count{0};
@@ -1156,6 +1175,7 @@ bool TryAcquirePlacedTexture(ID3D12Device* device, const std::shared_ptr<DeviceP
       Shard& shard = GetShard(res_ptr);
       std::unique_lock lock(shard.mutex);
       shard.entries.insert_or_assign(res_ptr, std::move(entry));
+      shard.version.fetch_add(1, std::memory_order_release);
    }
 
    pool->active_texture_count.fetch_add(1, std::memory_order_relaxed);
@@ -1315,6 +1335,7 @@ void RegisterCommitted(ID3D12Device* device, ID3D12Resource* resource, const D3D
    Shard& shard = GetShard(resource);
    std::unique_lock lock(shard.mutex);
    shard.entries.insert_or_assign(resource, std::move(entry));
+   shard.version.fetch_add(1, std::memory_order_release);
 }
 
 bool OnRelease(ID3D12Resource* resource, ReleaseFn orig_release, ULONG& out_remaining)
@@ -1428,7 +1449,7 @@ void OnMap(ID3D12Resource* resource, UINT subresource)
 {
    if (subresource != 0)
       return;
-   if (const std::shared_ptr<TrackedEntry> entry = FindTracked(resource); entry && entry->poolable)
+   if (TrackedEntry* const entry = FindTrackedCached(resource); entry && entry->poolable)
       entry->game_map_depth.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -1436,7 +1457,7 @@ void OnUnmap(ID3D12Resource* resource, UINT subresource)
 {
    if (subresource != 0)
       return;
-   if (const std::shared_ptr<TrackedEntry> entry = FindTracked(resource); entry && entry->poolable)
+   if (TrackedEntry* const entry = FindTrackedCached(resource); entry && entry->poolable)
    {
       int32_t prev = entry->game_map_depth.load(std::memory_order_relaxed);
       while (prev > 0 && !entry->game_map_depth.compare_exchange_weak(prev, prev - 1, std::memory_order_relaxed))
@@ -1447,10 +1468,10 @@ void OnUnmap(ID3D12Resource* resource, UINT subresource)
 
 void OnGetGPUVirtualAddress(ID3D12Resource* resource)
 {
-   const std::shared_ptr<TrackedEntry> entry = FindTracked(resource);
+   TrackedEntry* const entry = FindTrackedCached(resource);
    if (!entry || !entry->poolable)
       return;
-   if (!entry->used_gpu_va.exchange(true, std::memory_order_acq_rel))
+   if (!entry->used_gpu_va.load(std::memory_order_relaxed) && !entry->used_gpu_va.exchange(true, std::memory_order_acq_rel))
    {
       if (const std::shared_ptr<DevicePool> pool = FindDevicePoolByKey(entry->device_key))
          pool->active_gpu_va_count.fetch_add(1, std::memory_order_relaxed);
@@ -1459,7 +1480,7 @@ void OnGetGPUVirtualAddress(ID3D12Resource* resource)
 
 void SpoofDesc(ID3D12Resource* resource, D3D12_RESOURCE_DESC& desc)
 {
-   const std::shared_ptr<TrackedEntry> entry = FindTracked(resource);
+   TrackedEntry* const entry = FindTrackedCached(resource);
    if (entry && entry->poolable && entry->category != BufferCategory::Texture2D && entry->requested_width > 0 &&
       entry->key.allocated_width != entry->requested_width)
       desc.Width = entry->requested_width;
@@ -1467,7 +1488,7 @@ void SpoofDesc(ID3D12Resource* resource, D3D12_RESOURCE_DESC& desc)
 
 void SpoofDesc(ID3D12Resource* resource, D3D12_RESOURCE_DESC1& desc)
 {
-   const std::shared_ptr<TrackedEntry> entry = FindTracked(resource);
+   TrackedEntry* const entry = FindTrackedCached(resource);
    if (entry && entry->poolable && entry->category != BufferCategory::Texture2D && entry->requested_width > 0 &&
       entry->key.allocated_width != entry->requested_width)
       desc.Width = entry->requested_width;
@@ -1498,7 +1519,7 @@ std::span<const D3D12_RESOURCE_BARRIER> PreResourceBarrier([[maybe_unused]] ID3D
             rewritten.push_back(b);
          continue;
       }
-      const std::shared_ptr<TrackedEntry> entry = FindTracked(b.Transition.pResource);
+      TrackedEntry* const entry = FindTrackedCached(b.Transition.pResource);
       if (!entry || entry->category != BufferCategory::Texture2D)
       {
          if (modified)
@@ -1622,24 +1643,27 @@ std::span<const D3D12_RESOURCE_BARRIER> PreResourceBarrier([[maybe_unused]] ID3D
    return modified ? std::span<const D3D12_RESOURCE_BARRIER>(rewritten) : barriers;
 }
 
-void AddListUse(ID3D12GraphicsCommandList* command_list, ID3D12Resource* resource, const std::shared_ptr<TrackedEntry>& entry)
+void AddListUse(ID3D12GraphicsCommandList* command_list, ID3D12Resource* resource)
 {
-   ListPoolUses* list_uses = Hooks::Lifetime::GetOrCreateState<ListPoolUses>(command_list, [] { return new ListPoolUses(); });
+   ListPoolUses* list_uses = Hooks::Lifetime::GetOrCreateStateCached<ListPoolUses>(command_list);
    if (!list_uses)
       return;
    const size_t slot = (reinterpret_cast<uintptr_t>(resource) >> 4) % list_uses->recent.size();
    if (list_uses->recent[slot] == resource)
       return;
+   std::shared_ptr<TrackedEntry> entry = FindTracked(resource);
+   if (!entry)
+      return;
    list_uses->recent[slot] = resource;
    entry->pending_list_uses.fetch_add(1, std::memory_order_relaxed);
-   list_uses->uses.push_back(ListPoolUse{entry, false});
+   list_uses->uses.push_back(ListPoolUse{std::move(entry), false});
 }
 
 void PrepareCopyResource(ID3D12GraphicsCommandList* command_list, ID3D12Resource* resource, UINT subresource)
 {
    if (!command_list || !resource)
       return;
-   const std::shared_ptr<TrackedEntry> entry = FindTracked(resource);
+   TrackedEntry* const entry = FindTrackedCached(resource);
    if (!entry || !entry->poolable)
       return;
 
@@ -1677,17 +1701,17 @@ void PrepareCopyResource(ID3D12GraphicsCommandList* command_list, ID3D12Resource
       }
    }
 
-   AddListUse(command_list, resource, entry);
+   AddListUse(command_list, resource);
 }
 
 void RecordCommandListUse(ID3D12GraphicsCommandList* command_list, ID3D12Resource* resource)
 {
    if (!command_list || !resource)
       return;
-   const std::shared_ptr<TrackedEntry> entry = FindTracked(resource);
+   TrackedEntry* const entry = FindTrackedCached(resource);
    if (!entry || !entry->poolable)
       return;
-   AddListUse(command_list, resource, entry);
+   AddListUse(command_list, resource);
 }
 
 void ForgetCommandList(ID3D12GraphicsCommandList* command_list)
@@ -2007,6 +2031,7 @@ void ReleaseDeviceObjects(ID3D12Device* device)
          {
             checked_out.push_back(it->second);
             it = shard.entries.erase(it);
+            shard.version.fetch_add(1, std::memory_order_release);
          }
          else
          {

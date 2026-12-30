@@ -1,0 +1,32 @@
+; Writes 42 through the address it is pushed. SPIR-V names the storage class by the extension the game made its shaders for, which a compiler doesn't let choose
+               OpCapability Shader
+               OpCapability PhysicalStorageBufferAddresses
+               OpExtension "SPV_EXT_physical_storage_buffer"
+               OpMemoryModel PhysicalStorageBuffer64 GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %Target Block
+               OpMemberDecorate %Target 0 Offset 0
+               OpDecorate %Push Block
+               OpMemberDecorate %Push 0 Offset 0
+       %void = OpTypeVoid
+   %function = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+     %Target = OpTypeStruct %uint
+     %target = OpTypePointer PhysicalStorageBuffer %Target
+       %Push = OpTypeStruct %target
+%push_struct = OpTypePointer PushConstant %Push
+%push_target = OpTypePointer PushConstant %target
+%target_uint = OpTypePointer PhysicalStorageBuffer %uint
+       %push = OpVariable %push_struct PushConstant
+       %zero = OpConstant %int 0
+      %value = OpConstant %uint 42
+       %main = OpFunction %void None %function
+      %label = OpLabel
+    %pointer = OpAccessChain %push_target %push %zero
+    %address = OpLoad %target %pointer
+     %member = OpAccessChain %target_uint %address %zero
+               OpStore %member %value Aligned 4
+               OpReturn
+               OpFunctionEnd

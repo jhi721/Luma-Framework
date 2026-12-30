@@ -8,8 +8,14 @@
     <Platform Name="Win32" />
   </Configurations>
   <Folder Name="/Tools/">
+    <Project Path="Source/Tools/D3DCostTest/D3DCostTest.vcxproj" Id="8a3e6c57-91d4-4f2b-a7c0-5e1b9d248f36">
+      <Build Solution="*|Win32" Project="false" />
+    </Project>
     <Project Path="Source/Tools/SRBridgeHelper/SRBridgeHelper.vcxproj" Id="af0b83dc-af01-46bc-9042-2c45d07c61fd">
       <Platform Solution="*|Win32" Project="x64" />
+      <Build Solution="*|Win32" Project="false" />
+    </Project>
+    <Project Path="Source/Tools/VulkanDlssTest/VulkanDlssTest.vcxproj" Id="5b1e7a46-93d0-4c2f-8e17-c4a90d6f32b8">
       <Build Solution="*|Win32" Project="false" />
     </Project>
     <Project Path="Source/Tools/VulkanDrawTest/VulkanDrawBridgeTest.vcxproj" Id="d27f4b19-6c0e-4a53-8f1d-93b5e8a0c642">
@@ -57,6 +63,12 @@
       <Build Solution="*|x64" Project="false" />
     </Project>
     <Project Path="Source/Games/Trails In The Sky 1st Chapter/Trails In The Sky 1st Chapter.vcxproj" Id="fc11e076-1b4f-40f4-9527-7517ff9a51fc">
+      <Build Solution="*|Win32" Project="false" />
+    </Project>
+    <Project Path="Source/Games/Wolfenstein II The New Colossus/Wolfenstein II The New Colossus.vcxproj" Id="af5693ec-52d5-46a2-9b14-4b3b3cae27fc">
+      <Build Solution="*|Win32" Project="false" />
+    </Project>
+    <Project Path="Source/Games/Wolfenstein Youngblood/Wolfenstein Youngblood.vcxproj" Id="0cfdb1f9-efa5-477b-a6c3-386c615b63bc">
       <Build Solution="*|Win32" Project="false" />
     </Project>
     <Project Path="Source/Games/Yakuza 0 DC and Kiwami/Yakuza 0 DC and Kiwami.vcxproj" Id="2f4b9d5e-533c-5898-9f9b-6624d6a632d2">

@@ -101,6 +101,7 @@ public:
 
 private:
    VkSemaphore semaphore = VK_NULL_HANDLE;
+   VkPresentIdKHR ids;
 };
 } // namespace Vulkan
 } // namespace Handlers

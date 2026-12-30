@@ -47,13 +47,23 @@ bool Draw(VkCommandBuffer command_buffer, const Image& depth, const Image& outpu
    bool restarts = temporal && temporal->reset;
    if (temporal)
    {
+      // The last frame's stays at its own size
+      const auto get_name = [&](uint32_t frame) { return (p.noise_index + frame) % 2 ? "xegtao_history_odd"_h : "xegtao_history_even"_h; };
+      const auto previous = HasOtherSize(p, *temporal) ? DB::FindTexture(device, get_name(1)) : std::nullopt;
+      const VkExtent3D previous_size = previous ? previous->GetSize() : VkExtent3D{};
+      const bool continues = previous && previous_size.width == temporal->previous_size[0] && previous_size.height == temporal->previous_size[1];
       for (uint32_t i = 0; i < 2; ++i)
       {
-         const auto texture = DB::GetTexture(device, (p.noise_index + i) % 2 ? "xegtao_history_odd"_h : "xegtao_history_even"_h, p.width, p.height, VK_FORMAT_R16G16_UINT, VK_IMAGE_USAGE_STORAGE_BIT);
+         if (i == 1 && continues)
+         {
+            history[1] = *previous;
+            break;
+         }
+         const auto texture = DB::GetTexture(device, get_name(i), p.width, p.height, VK_FORMAT_R16G16_UINT, VK_IMAGE_USAGE_STORAGE_BIT);
          if (!texture)
             return false;
          history[i] = *texture;
-         restarts |= texture->created;
+         restarts |= texture->created && !continues;
       }
    }
 

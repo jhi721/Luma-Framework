@@ -32,6 +32,9 @@ constexpr std::array<std::string_view, size_t(Provider::Count)> PROVIDER_LABELS 
 // NGX's render presets in order: Default, E, F, J, K, L, M (NVSDK_NGX_DLSS_Hint_Render_Preset_*)
 constexpr std::array<std::string_view, 7> DLSS_PRESET_LABELS = {"Default", "E (CNN)", "F (CNN)", "J", "K", "L", "M"};
 constexpr std::array<uint32_t, 7> DLSS_PRESET_VALUES = {0u, 5u, 6u, 10u, 11u, 12u, 13u};
+// NVSDK_NGX_RayReconstruction_Hint_Render_Preset_*. A to C were removed, those after F are the default one.
+constexpr std::array<std::string_view, 4> RAY_RECONSTRUCTION_PRESET_LABELS = {"Default", "D", "E", "F"};
+constexpr std::array<uint32_t, 4> RAY_RECONSTRUCTION_PRESET_VALUES = {0u, 4u, 5u, 6u};
 constexpr std::array<std::string_view, 3> AUTO_EXPOSURE_LABELS = {"Default", "Force Off", "Force On"};
 constexpr std::array<std::string_view, LumaTaa::QUALITY_COUNT> LUMA_TAA_QUALITY_LABELS = {"Low", "Medium", "High"};
 } // namespace
@@ -61,7 +64,9 @@ Selection GetSelection()
       .dlss_preset = GetDlssRenderPreset(),
       .fsr4_model = Settings::Get(Effects::SR::Keys::SR_FSR4_MODEL),
       .luma_taa_quality = Settings::Get(Effects::SR::Keys::SR_LUMA_TAA_QUALITY),
-      .auto_exposure = Settings::Get(Effects::SR::Keys::SR_AUTO_EXPOSURE)};
+      .auto_exposure = Settings::Get(Effects::SR::Keys::SR_AUTO_EXPOSURE),
+      .ray_reconstruction = Settings::Get(Effects::SR::Keys::SR_RAY_RECONSTRUCTION),
+      .ray_reconstruction_preset = Settings::Get(Effects::SR::Keys::SR_RAY_RECONSTRUCTION_PRESET)};
 }
 
 SettingsData BuildSettingsData(const Options& opts, const Resolutions& resolutions, const DrawOverrides& overrides)
@@ -93,6 +98,17 @@ SettingsData BuildSettingsData(const Options& opts, const Resolutions& resolutio
    return data;
 }
 
+SettingsData BuildRayReconstructionSettings(SettingsData settings)
+{
+   const int32_t preset = Settings::Get(Effects::SR::Keys::SR_RAY_RECONSTRUCTION_PRESET);
+   settings.ray_reconstruction = true;
+   settings.ray_reconstruction_preset = preset >= 0 && size_t(preset) < RAY_RECONSTRUCTION_PRESET_VALUES.size() ? RAY_RECONSTRUCTION_PRESET_VALUES[size_t(preset)] : 0u;
+   settings.auto_exposure = false;
+   settings.render_preset = 0;
+   settings.firefly_swatter = false;
+   return settings;
+}
+
 DrawParams BuildDrawParams(const Resolutions& resolutions, const Camera& camera, const Timing& timing, const DrawOverrides& overrides)
 {
    const Math::uint2 render = overrides.render_size.value_or(resolutions.render);
@@ -113,6 +129,9 @@ DrawParams BuildDrawParams(const Resolutions& resolutions, const Camera& camera,
    params.user_sharpness = overrides.user_sharpness.value_or(-1.f);
    params.fsr_velocity_factor = GetFsrVelocityFactor();
    params.debug_view = IsDebugViewEnabled();
+   params.has_matrices = camera.has_matrices;
+   params.world_to_view = std::to_array(camera.world_to_view);
+   params.view_to_clip = std::to_array(camera.view_to_clip);
    return params;
 }
 
@@ -209,6 +228,15 @@ bool IsWanted(Type type)
    const RuntimeInfo info = GetRuntimeInfo();
    return info.active_provider == type || (type != Type::None && GetProviderOrder(info.provider, info.backends)[0] == type);
 }
+
+// Not for what it refuses to draw: that ends by itself, or when the preset changes
+std::optional<std::string> GetRayReconstructionUnavailableReason()
+{
+   const RayReconstruction state = GetRuntimeInfo().ray_reconstruction;
+   if (!state.supported)
+      return state.refusal.empty() ? "Needs DLSS in a 64-bit Vulkan game" : std::format("Not available: {}", state.refusal);
+   return state.dynamic_resolution ? std::optional<std::string>("Not available with a dynamic resolution") : std::nullopt;
+}
 } // namespace
 
 void Register()
@@ -230,7 +258,29 @@ void Register()
          .section = Settings::Section::SuperResolution,
          .default_value = 0,
          .enum_labels = DLSS_PRESET_LABELS,
-         .is_visible = []() { return options.enable && IsWanted(Type::Dlss); },
+         .is_visible = []() { return options.enable && IsWanted(Type::Dlss) && !RunsRayReconstruction(GetRuntimeInfo()); },
+      },
+      Settings::Setting{
+         .key = Effects::SR::Keys::SR_RAY_RECONSTRUCTION.key,
+         .label = "DLSS Ray Reconstruction",
+         .tooltip = "Denoises ray tracing with DLSS, in place of the game's own denoisers.",
+         .section = Settings::Section::SuperResolution,
+         .default_value = false,
+         .is_visible = []() { return options.enable && options.ray_reconstruction && IsWanted(Type::Dlss); },
+         .disabled_reason = &GetRayReconstructionUnavailableReason,
+      },
+      Settings::Setting{
+         .key = Effects::SR::Keys::SR_RAY_RECONSTRUCTION_PRESET.key,
+         .label = "Ray Reconstruction Preset",
+         .tooltip = "Ray Reconstruction model preset hint (Default lets NVIDIA pick; D is a Transformer model, E the latest of them, F is RR 2, the default model, slightly slower than D and E).",
+         .section = Settings::Section::SuperResolution,
+         .default_value = 0,
+         .enum_labels = RAY_RECONSTRUCTION_PRESET_LABELS,
+         .is_visible =
+            []() {
+               return options.enable && options.ray_reconstruction && IsWanted(Type::Dlss) && Settings::Get(Effects::SR::Keys::SR_RAY_RECONSTRUCTION) &&
+                  !GetRayReconstructionUnavailableReason();
+            },
       },
       Settings::Setting{
          .key = Effects::SR::Keys::SR_FSR4_MODEL.key,
@@ -248,6 +298,14 @@ void Register()
          .section = Settings::Section::SuperResolution,
          .default_value = int32_t(LumaTaa::MEDIUM_QUALITY),
          .enum_labels = LUMA_TAA_QUALITY_LABELS,
+         .is_visible = []() { return options.enable && IsWanted(Type::LumaTaa); },
+      },
+      Settings::Setting{
+         .key = Effects::SR::Keys::SR_LUMA_TAA_REDUCE_HIGHLIGHT_FLICKER.key,
+         .label = "Luma TAA Reduce Highlight Flicker",
+         .tooltip = "Steadies bright highlights on thin details like wires, poles and edges, but makes them dimmer.\nOnly works at native resolution (100% render scale).",
+         .section = Settings::Section::SuperResolution,
+         .default_value = false,
          .is_visible = []() { return options.enable && IsWanted(Type::LumaTaa); },
       },
       Settings::Setting{
@@ -402,6 +460,32 @@ bool IsActive()
    return options.enable && GetProvider() != Provider::None && GetRuntimeInfo().active_provider != Type::None;
 }
 
+bool IsRayReconstructionActive()
+{
+   if (!options.ray_reconstruction || !Settings::IsEnabled())
+      return false;
+   std::scoped_lock lock(runtime_info_mutex);
+   return runtime_info.ray_reconstruction.active;
+}
+
+bool RunsRayReconstruction(const RuntimeInfo& info)
+{
+   return info.ray_reconstruction.active && info.settings.ray_reconstruction;
+}
+
+std::string GetRayReconstructionObstacle(const RuntimeInfo& info)
+{
+   if (!options.ray_reconstruction)
+      return "The game doesn't give what it needs";
+   if (const std::optional<std::string> reason = GetRayReconstructionUnavailableReason())
+      return *reason;
+   if (!Settings::Get(Effects::SR::Keys::SR_RAY_RECONSTRUCTION))
+      return "It's switched off";
+   if (info.active_provider != Type::Dlss)
+      return "DLSS doesn't run";
+   return info.ray_reconstruction.refusal.empty() ? info.ray_reconstruction.missing : info.ray_reconstruction.refusal;
+}
+
 void PublishRecord(const Record& record)
 {
    PublishRuntimeInfo({.enabled = IsNeeded(),
@@ -411,7 +495,8 @@ void PublishRecord(const Record& record)
       .backends = record.capabilities,
       .settings = record.last_settings,
       .last_draw = record.last_draw,
-      .jitter_phases = record.last_jitter_phases});
+      .jitter_phases = record.last_jitter_phases,
+      .ray_reconstruction = record.ray_reconstruction});
 }
 
 void ChooseActiveProvider(Record& record)
@@ -448,6 +533,12 @@ void UpdateAtPresent(Record& record, Device device)
    const DeviceData* data = Devices::Find(device);
    const Resolutions resolutions = data ? data->GetResolutions() : Devices::DefaultResolutions();
    Resources::Samplers::SetLodBiasOffset(device, GetMipLODBias(float(resolutions.render.y), float(resolutions.output.y)));
+   RayReconstruction& ray_reconstruction = record.ray_reconstruction;
+   ray_reconstruction.dynamic_resolution = resolutions.render_range.has_value();
+   ray_reconstruction.active = options.ray_reconstruction && Settings::Get(Effects::SR::Keys::SR_RAY_RECONSTRUCTION) && record.active_provider == Type::Dlss &&
+      ray_reconstruction.supported && ray_reconstruction.refusal.empty() && !ray_reconstruction.dynamic_resolution;
+   if (!ray_reconstruction.active)
+      ray_reconstruction.missing.clear();
    // Before the draw is forgotten: the dev tools see the frame that just ended
    PublishRecord(record);
    record.drew_this_frame = false;
@@ -525,6 +616,8 @@ Trace::Capture::SrInfo DescribeDraw(const Record& record, const Prepared& prepar
       .mvs_y_scale = params.mvs_scale.y,
       .sharpness = params.user_sharpness,
       .velocity_factor = params.fsr_velocity_factor,
+      .ray_reconstruction = settings.ray_reconstruction,
+      .ray_reconstruction_preset = settings.ray_reconstruction_preset,
    };
 }
 #endif

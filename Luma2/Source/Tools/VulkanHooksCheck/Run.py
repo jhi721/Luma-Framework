@@ -26,7 +26,7 @@ def in_core(*areas):
 TESTS = {name: Program(f"{name}.exe", (os.path.join(TOOLS, *source), *sources), CORE_OPTIONS) for name, source, sources in (
     ("HookedTest", ("VulkanHooksCheck", "HookedTest.cpp"), ()),
     ("VulkanPassTest", ("VulkanHooksCheck", "VulkanPassTest.cpp"), in_core("Pass")),
-    ("ShaderImageTest", ("VulkanHooksCheck", "ShaderImageTest.cpp"), in_core("Shader", "Image")),
+    ("ShaderImageTest", ("VulkanHooksCheck", "ShaderImageTest.cpp"), [*in_core("Shader", "Image"), os.path.join(CORE, "Hooks", "Vulkan", "VulkanAddressExtension.cpp")]),
     ("VulkanStateHooksTest", ("VulkanHooksCheck", "VulkanStateHooksTest.cpp"), in_core("State")))}
 
 

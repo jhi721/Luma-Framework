@@ -47,6 +47,7 @@
 #include "Shaders/ShadersModule.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShaderVariants.hpp"
+#include "Shaders/Vulkan/VulkanPatchCheck.hpp"
 #include "System/JobQueue.hpp"
 #include "System/Paths.hpp"
 #include "Utils/Debug.hpp"
@@ -72,6 +73,9 @@ struct IndexEntry
    bool modified = false;
    std::vector<std::string> recipes;
    std::vector<IndexBinding> bindings;
+   // SPIR-V: those the recipes added
+   std::vector<std::string> capabilities;
+   std::vector<std::string> extensions;
 };
 
 namespace {
@@ -645,6 +649,17 @@ struct ChainResult
    std::string report;
 };
 
+// An older DXP doesn't tell them
+template <typename Report>
+void AddRequirements(const Report& report, IndexEntry& entry)
+{
+   if constexpr (requires { report.added_capabilities; })
+   {
+      entry.capabilities.append_range(report.added_capabilities);
+      entry.extensions.append_range(report.added_extensions);
+   }
+}
+
 ChainResult RunChain(const Database::Shader& shader, std::span<const uint8_t> game_code, const Chain& chain, ShaderModel model, bool sync)
 {
    ChainResult result;
@@ -733,6 +748,7 @@ ChainResult RunChain(const Database::Shader& shader, std::span<const uint8_t> ga
       result.entry.recipes.push_back(link->identity);
       for (auto& [handle, binding] : report->new_bindings)
          bindings.insert_or_assign(handle, binding);
+      AddRequirements(*report, result.entry);
    }
    if (!result.error.empty())
       return result;
@@ -773,6 +789,7 @@ struct Job
 {
    std::weak_ptr<Store> store;
    Api api = Api::D3D11;
+   Hooks::Vulkan::ShaderSupport support; // Of a Vulkan device
    std::vector<const Database::Shader*> shaders;
    bool all = false;
    bool sync = false;
@@ -876,6 +893,8 @@ Outcome Patch(const Database::Shader& shader, const Job& job)
       return outcome;
    // The game's patches win over recipes. The sync one runs here too when everything is patched again (a load).
    std::vector<uint8_t> bytecode;
+   std::vector<std::string> capabilities;
+   std::vector<std::string> extensions;
    if (options.patch_sync)
       bytecode = RunCallback(options.patch_sync, shader, game_code);
    if (bytecode.empty() && !job.sync && options.patch_async)
@@ -901,6 +920,8 @@ Outcome Patch(const Database::Shader& shader, const Job& job)
       for (IndexBinding& binding : result.entry.bindings)
          info.bindings.push_back({std::move(binding.handle), std::move(binding.kind), binding.slot, binding.space});
       bytecode = std::move(result.bytecode);
+      capabilities = std::move(result.entry.capabilities);
+      extensions = std::move(result.entry.extensions);
    }
 #endif
    if (bytecode.empty())
@@ -908,10 +929,6 @@ Outcome Patch(const Database::Shader& shader, const Job& job)
    std::vector<Request> requests;
    if (!info.error.empty() || !ResolveBindings(info, requests, job.api))
       return outcome;
-#if DEVELOPMENT || TEST
-   if (!info.cached)
-      Dump(shader, bytecode);
-#endif
    auto compiled = std::make_shared<CompiledShader>();
    if (job.api == Api::Vulkan)
    {
@@ -922,9 +939,16 @@ Outcome Patch(const Database::Shader& shader, const Job& job)
          info.error = "The patch isn't SPIR-V";
          return outcome;
       }
+      info.error = Variants::Vulkan::CheckPatch(job.support, {.original = game_code, .patched = bytecode, .capabilities = capabilities, .extensions = extensions});
+      if (!info.error.empty())
+         return outcome;
       AddRequests(*compiled, *module, &*original);
       requests = std::move(compiled->requests);
    }
+#if DEVELOPMENT || TEST
+   if (!info.cached)
+      Dump(shader, bytecode);
+#endif
    compiled->bytecode = std::move(bytecode);
    compiled->requests = std::move(requests);
    compiled->is_patch = true;
@@ -1030,6 +1054,7 @@ void QueueJob(const std::shared_ptr<Store>& store)
    auto job = std::make_shared<Job>();
    job->store = store;
    job->api = store->api;
+   job->support = state.support;
    {
       std::scoped_lock lock(state.shaders_mutex);
       if (!state.patch_all && state.pending.empty())
@@ -1179,6 +1204,7 @@ void TrackShader(Store& store, const Database::Shader& shader)
 
    Job job;
    job.api = store.api;
+   job.support = state.support;
    job.sync = true;
 #if LUMA_USE_DXP
    if (has_sync_recipes)

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "Common/ShaderStage.hpp"
+#include "Hooks/Vulkan/VulkanShaderSupport.hpp"
 #include "Shaders/Shaders.hpp"
 
 namespace Luma {
@@ -78,6 +79,7 @@ struct PatchInfo
 // A device's patches (Shaders::Store). Each lock is never held with another.
 struct State
 {
+   Hooks::Vulkan::ShaderSupport support; // Set before the game has its Vulkan device
    mutable std::mutex shaders_mutex;
    std::vector<const Database::Shader*> created;
    // A nonempty id owns the immediate patch until its variant is ready. Entries are never erased.

@@ -16,6 +16,7 @@ APP_SOURCE, DXVK_SOURCE, REFUSING_SOURCE = (os.path.join(SOURCE, file) for file 
 # fsr4, fsr4rdna2, fsr4lite: with each of its INT8 models. AMD's library has them for the Radeon RX 6000 and later, and Luma for other vendors' cards: none for
 # the small integrated Radeon ones before RDNA 3.
 # fsr3combined, and fsr4lite too: on a card without separateDepthStencilLayouts, where FSR gets a copy of the depth that has a stencil.
+# dynamic: each upscaler with a render resolution that changes from frame to frame (DynamicTest.hpp).
 # measure: only when it's asked for. The GPU time, the video memory and the image of each upscaler, and its images in the run's folder (Publishing's build).
 RUNS = {
     "nvidia-classic": "DLSS",
@@ -34,6 +35,7 @@ RUNS = {
     "nvidia-lumataa": "Luma TAA",
     "nvidia-lumataalow": "Luma TAA",
     "nvidia-lumataahigh": "Luma TAA",
+    "nvidia-dynamic": "DLSS",
     "amd-classic": "FSR 3",
     "amd-publishing": "FSR 3",
     "amd-nodll": "Luma TAA",
@@ -47,6 +49,7 @@ RUNS = {
     "amd-lumataa": "Luma TAA",
     "amd-lumataalow": "Luma TAA",
     "amd-lumataahigh": "Luma TAA",
+    "amd-dynamic": "FSR 3",
 }
 # What the 64 bit helper of a 32 bit app may do: the real one is ended between two frames, the others are FakeUpscaler.cpp's. It's of another version, starts late,
 # refuses the draws, replies late, dies while the queue waits, or never replies: the app waits for its image, or only presents, or the driver doesn't end
@@ -58,7 +61,7 @@ DXVK = {"d3d9": os.path.join(os.environ["DXVK"], "x32") if "DXVK" in os.environ 
 DXVK_HELPERS = ("slow", "die", "hang", "hangpresent", "hangfences", "prepare", "destroy", "noreply")
 MEASURE = [] if X86 else ["nvidia-measurepublishing"]
 if X86:  # The upscalers are the helper's, for D3D11, where FSR 3 needs no dll: the runs about the Vulkan ones are left out
-    RUNS = {name: "FSR 3" if name.endswith("nodll") else provider for name, provider in RUNS.items() if not name.endswith(("olddll", "refusing", "failing", "combined", "rdna2", "lite"))}
+    RUNS = {name: "FSR 3" if name.endswith("nodll") else provider for name, provider in RUNS.items() if not name.endswith(("olddll", "refusing", "failing", "combined", "rdna2", "lite", "dynamic"))}
     RUNS |= {f"{gpu}-{helper}": "DLSS" for gpu in ("nvidia", "amd") for helper in HELPERS if (gpu, helper) != ("amd", "killed")}
     RUNS |= {f"{gpu}-{version}": {"nvidia": "DLSS", "amd": "FSR 3"}[gpu] for gpu in ("nvidia", "amd") for version, folder in DXVK.items() if folder}
     # After a new build of the helper, the driver has to compile its shaders first, which takes up to half a minute

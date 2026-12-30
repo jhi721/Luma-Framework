@@ -58,6 +58,8 @@ struct Store
 
 struct Binding
 {
+   static constexpr size_t CACHE_SIZE = 256;
+
    Variant* variant;
    bool stream_output; // Made with stream output: never replaced
 };
@@ -175,7 +177,7 @@ void AttachVariant(ID3D11Device* device, ID3D11DeviceChild* object, bool stream_
 void SwapInVariant(ID3D11DeviceContext* context, ShaderStage stage, ID3D11DeviceChild*& shader)
 {
    // Tracked whether Luma is on or not: draw callbacks and trace find the game's shaders by it
-   const Binding* binding = shader ? Hooks::Lifetime::GetState<Binding>(shader) : nullptr;
+   const Binding* binding = shader ? Hooks::Lifetime::GetStateCached<Binding>(shader) : nullptr;
    const Database::Shader* game_shader = binding ? binding->variant->shader : nullptr;
    const Shaders::D3D11::Live* replacement = nullptr;
    Source source = Source::File;

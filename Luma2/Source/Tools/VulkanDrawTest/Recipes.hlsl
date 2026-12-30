@@ -19,3 +19,15 @@ float4 RecipesResourcesPS(float2 uv : TEXCOORD0) : SV_Target0 { return GetColor(
 
 // Where one adds a texture that Luma doesn't have
 float4 RecipesUnknownPS(float2 uv : TEXCOORD0) : SV_Target0 { return GetColor(uv) * 7.0; }
+
+// Whose output one writes again at the end, with an output more that has no attachment
+float4 RecipesOutputPS(float2 uv : TEXCOORD0) : SV_Target0 { return GetColor(uv) * 9.0; }
+
+// Whose output one writes to after the shader's own write
+float4 RecipesStoredPS(float2 uv : TEXCOORD0) : SV_Target0 { return GetColor(uv) * 11.0; }
+
+// Where one gathers from a texture of Luma's
+float4 RecipesGatherPS(float2 uv : TEXCOORD0) : SV_Target0 { return GetColor(uv) * 13.0; }
+
+// Where one needs what the device doesn't have enabled
+float4 RecipesRefusedPS(float2 uv : TEXCOORD0) : SV_Target0 { return GetColor(uv) * 15.0; }

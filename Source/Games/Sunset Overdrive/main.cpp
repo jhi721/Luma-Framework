@@ -121,7 +121,6 @@ const ShaderHashesList shader_hashes_Video = {.pixel_shaders = {0x80649033, 0x0F
 constexpr uint32_t shader_hash_SmaaFindEdges = 0x8948AF03;
 constexpr uint32_t shader_hash_SmaaComputeWeights = 0x0CC29EC5;
 constexpr uint32_t shader_hash_SmaaApplyBlend = 0xD8DB5270;
-constexpr uint32_t shader_hash_SmaaPredication = CompileTimeStringHash("SO SMAA Predication CS");
 // The game's T2x temporal resolve into the tonemap's target. Without a history, "PS_Tex" copies the blend's temp there instead.
 constexpr uint32_t shader_hash_SmaaResolveReproj = 0xFF745C34;
 constexpr uint32_t shader_hash_SmaaT2xWeights = CompileTimeStringHash("SO SMAA T2x Blending Weight Calculation PS");
@@ -395,8 +394,6 @@ struct SunsetOverdriveGameDeviceData final : public GameDeviceData
    // RCAS sharpens the tonemap's output into this, which the copy onto the swapchain then reads
    TextureViews rcas_output;
 
-   // SMAA's predication edge-ness at the scene's size
-   TextureViews smaa_predication;
    uint32_t smaa_last_frame = 0;                     // FrameIndex of SMAA's last run, for "IDLE_RELEASE_FRAMES"
    uint32_t smaa_compute_skipped_frame = UINT32_MAX; // FrameIndex of the last frame the game's SMAA edges and weights were skipped
 
@@ -471,7 +468,6 @@ public:
       };
       cb_luma_global_settings.GameSettings = default_luma_global_game_settings;
 
-      native_shaders_definitions.emplace(shader_hash_SmaaPredication, ShaderDefinition{"Luma_SO_SMAAPredication", reshade::api::pipeline_subobject_type::compute_shader});
       // SMAA T2x's own passes ("SMAA_T2X" in "Luma_SMAA_impl.hlsl"). The edge detection and the vertex shaders are 1x's.
       native_shaders_definitions.emplace(shader_hash_SmaaT2xWeights, ShaderDefinition{"Luma_SMAA_impl", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "smaa_blending_weight_calculation_ps", {{"SMAA_T2X", "1"}}});
       native_shaders_definitions.emplace(shader_hash_SmaaT2xBlend, ShaderDefinition{"Luma_SMAA_impl", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "smaa_neighborhood_blending_ps", {{"SMAA_T2X", "1"}}});
@@ -503,7 +499,7 @@ public:
             &g_wind_motion_deferred_draws_last_frame }});
       // "gtao.output" is the game's SSAO texture, which XeGTAO's last denoiser writes
       Mcp::RegisterTextures({MCP_GAME_TEXTURE("sr.motion_vectors", motion_vectors.texture), MCP_GAME_TEXTURE("sr.reactive_mask", reactive_mask.texture), MCP_GAME_TEXTURE("sr.tc_mask", tc_mask.texture), MCP_GAME_TEXTURE("sr.reactive_opaque_scene", reactive_opaque_scene.texture),
-         MCP_GAME_TEXTURE("sr.exposure", sr_exposure.texture), MCP_GAME_TEXTURE("smaa.predication", smaa_predication.texture), MCP_GAME_TEXTURE("gtao.depth_mips", gtao_scratch.depth_mips),
+         MCP_GAME_TEXTURE("sr.exposure", sr_exposure.texture), MCP_GAME_TEXTURE("gtao.depth_mips", gtao_scratch.depth_mips),
          MCP_GAME_TEXTURE("gtao.working_0", gtao_scratch.working[0].texture), MCP_GAME_TEXTURE("gtao.working_1", gtao_scratch.working[1].texture), MCP_GAME_TEXTURE("gtao.output", gtao_scratch.ssao_uav),
          MCP_GAME_TEXTURE("sr.wind_motion", wind_motion.views.texture), MCP_GAME_TEXTURE("gtao.history_0", gtao_scratch.history[0].texture), MCP_GAME_TEXTURE("gtao.history_1", gtao_scratch.history[1].texture),
          MCP_GAME_TEXTURE("sr.bloom_split_scene", bloom_split_scene.texture), MCP_GAME_TEXTURE("sr.reactive_difference_0", reactive_difference[0].texture), MCP_GAME_TEXTURE("sr.reactive_difference_1", reactive_difference[1].texture),
@@ -947,20 +943,7 @@ public:
       game_device_data->smaa_last_frame = cb_luma_global_settings.FrameIndex;
 
       // Predication from this frame's scene depth at the same size; without it plain ULTRA
-      const bool predication = game_device_data->depth_srv && GetViewTextureSize(game_device_data->depth_srv.get()) == size && HasShaders(device_data->native_compute_shaders, shader_hash_SmaaPredication) &&
-                               EnsureTextureViews(native_device, size, DXGI_FORMAT_R16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, &game_device_data->smaa_predication);
-
-      if (predication)
-      {
-         // Unbind the render targets: were the depth still bound as the DSV, D3D11 would silently null its SRV in the predication pass
-         com_ptr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-         com_ptr<ID3D11DepthStencilView> dsv;
-         native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &rtvs[0], &dsv);
-         native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
-         ID3D11ShaderResourceView* const raw_depth_srv = game_device_data->depth_srv.get();
-         DispatchCompute(native_device_context, *device_data, device_data->native_compute_shaders.at(shader_hash_SmaaPredication).get(), {game_device_data->smaa_predication.uav.get()}, {&raw_depth_srv, 1}, uint2{(size.x + 7) / 8, (size.y + 7) / 8});
-         native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, reinterpret_cast<ID3D11RenderTargetView* const*>(&rtvs[0]), dsv.get());
-      }
+      const bool predication = game_device_data->depth_srv && GetViewTextureSize(game_device_data->depth_srv.get()) == size;
 
       // SMAA T2x draws SMAA into this frame's linear target with the velocity, then the resolve with the previous frame into the blend's
       // target. It needs this frame's motion vectors at the same size. Without them this frame is SMAA 1x, which the game's own resolve
@@ -990,7 +973,7 @@ public:
       SetLumaConstantBuffers(native_device_context, *cmd_list_data, *device_data, reshade::api::shader_stage::vertex | reshade::api::shader_stage::pixel, LumaConstantBufferType::LumaData, size.x, size.y, (predication ? 2.f : 1.f), subsample_indices);
       // The neighborhood blend reads the gamma input too and filters it in linear light itself (see "SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR")
       const SMAAT2xPasses t2x_passes = {.blending_weight_calculation_ps = t2x_weights_ps, .neighborhood_blending_ps = t2x_blend_ps, .velocity = game_device_data->motion_vectors.srv.get()};
-      DrawSMAA(native_device, native_device_context, *device_data, (t2x ? t2x_frames.rtvs[frame_index & 1].get() : rtv.get()), color_srv.get(), color_srv.get(), (predication ? game_device_data->smaa_predication.srv.get() : nullptr), nullptr, (t2x ? &t2x_passes : nullptr));
+      DrawSMAA(native_device, native_device_context, *device_data, (t2x ? t2x_frames.rtvs[frame_index & 1].get() : rtv.get()), color_srv.get(), color_srv.get(), (predication ? game_device_data->depth_srv.get() : nullptr), nullptr, (t2x ? &t2x_passes : nullptr));
       if (t2x)
       {
          DrawStateStack<DrawStateStackType::FullGraphics> resolve_state;
@@ -1479,7 +1462,6 @@ public:
       if (game_device_data.smaa_last_frame != 0 && cb_luma_global_settings.FrameIndex - game_device_data.smaa_last_frame > IDLE_RELEASE_FRAMES)
       {
          game_device_data.smaa_last_frame = 0;
-         game_device_data.smaa_predication = {};
          ReleaseSMAAIntermediates(device_data);
       }
       // The jitter starts after a drawn frame (none while Luma TAA compiles, or while SR can't find its inputs)

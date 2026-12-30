@@ -11,6 +11,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include "Common/StripedCounter.hpp"
 #include "Resources/D3D12/D3D12Mirrors.hpp"
 #include "Resources/ResourceChains.hpp"
 #include "Resources/ResourceMirrors.hpp"
@@ -28,7 +29,7 @@ inline constexpr Math::float2 NO_SCALE = {1.f, 1.f};
 
 inline std::atomic<uint32_t> entry_count = 0;
 inline std::atomic<uint32_t> sampler_count = 0;
-inline std::atomic<uint32_t> swapped_copies = 0;
+inline StripedCounter swapped_copies;
 inline std::atomic<uint32_t> direct_writes = 0;
 inline std::atomic<uint32_t> converted_copies = 0;
 inline std::atomic<uint32_t> unhandled_copies = 0;
@@ -111,7 +112,8 @@ void QueueChainMirror(ID3D12Device* device, ID3D12Resource* resource, const Upgr
 
 uint32_t GetIncrement(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type);
 uint32_t GetCachedIncrement(D3D12_DESCRIPTOR_HEAP_TYPE type);
-std::shared_ptr<Slot> FindSlot(uint64_t handle);
+// Alive until the thread looks another one up
+Slot* FindSlot(uint64_t handle);
 void ReleaseDescriptorPools(ID3D12Device* device);
 void EraseDescriptorHandlesForOriginal(ID3D12Resource* original);
 void BackfillMirrorViews(ID3D12Device* device, ID3D12Resource* resource, const ResourceMirrorState& state);

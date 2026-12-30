@@ -1,6 +1,9 @@
 #include "Handlers/Vulkan/VulkanMemoryHandlers.hpp"
 
+#include <optional>
+
 #include "Handlers/Vulkan/VulkanHandlersInternal.hpp"
+#include "Hooks/Vulkan/VulkanAddressExtension.hpp"
 #include "Resources/Vulkan/VulkanBufferCopies.hpp"
 #include "Resources/Vulkan/VulkanHeapTail.hpp"
 #include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
@@ -73,7 +76,10 @@ VkResult AllocateMemory(const DeviceDispatch& dispatch, VkDevice device, const V
 #if DEVELOPMENT
    const int64_t start = Stats::GetTicks();
 #endif
-   const VkResult result = dispatch.functions.AllocateMemory(device, info, allocator, memory);
+   std::optional<Hooks::Vulkan::AddressableMemory> addressable;
+   if (dispatch.creation.replaces_address_extension)
+      addressable.emplace(*info);
+   const VkResult result = dispatch.functions.AllocateMemory(device, addressable ? &addressable->Get() : info, allocator, memory);
 #if DEVELOPMENT
    if (result == VK_SUCCESS)
       Stats::RecordAllocation(device, *info, *memory, start);

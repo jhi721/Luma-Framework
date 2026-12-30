@@ -19,6 +19,12 @@ const Info* FindInChain(const void* chain, VkStructureType type)
    }
    return nullptr;
 }
+
+// In an image's chain, where it has no meaning and drivers skip it. Wolfenstein: Youngblood leaves it there for all its render targets.
+constexpr bool IsSkippedForImages(VkStructureType type)
+{
+   return type == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+}
 } // namespace Vulkan
 } // namespace Utils
 } // namespace Luma

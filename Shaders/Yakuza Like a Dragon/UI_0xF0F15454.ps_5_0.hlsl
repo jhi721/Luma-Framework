@@ -1,5 +1,5 @@
-// Yakuza: Like a Dragon - the UI's "texture * color + color" shader (exe embedded): the sum can pass 1, where the vanilla UNORM target clamped it
-// before the blend.
+// Yakuza: Like a Dragon - the UI's "texture * color + color" shader (exe embedded). The sum can pass 1: we clamp it, as the vanilla UNORM
+// target did before the blend.
 Texture2D<float4> t0 : register(t0);
 SamplerState s0_s : register(s0);
 

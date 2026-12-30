@@ -47,6 +47,8 @@ void ForEachPipelineShader(const Pipeline& pipeline, Callback callback)
 
 struct PipelineState
 {
+   static constexpr size_t CACHE_SIZE = 256;
+
    Pipeline pipeline;
    bool mesh = false;
 
@@ -844,7 +846,7 @@ const RootLayout* TrackRootSignature(std::span<const uint8_t> blob, ID3D12RootSi
 
 const RootLayout* FindRootLayout(ID3D12RootSignature* root_signature)
 {
-   return root_signature ? Hooks::Lifetime::GetState<RootLayout>(root_signature) : nullptr;
+   return root_signature ? Hooks::Lifetime::GetStateCached<RootLayout>(root_signature) : nullptr;
 }
 
 std::optional<uint32_t> GetGameParameter(const RootLayout& layout)
@@ -883,7 +885,7 @@ const Pipeline* TrackPipeline(ID3D12Device* device, const PipelineDesc& desc, st
 
 const Pipeline* FindPipeline(ID3D12PipelineState* pipeline)
 {
-   const PipelineState* state = pipeline ? Hooks::Lifetime::GetState<PipelineState>(pipeline) : nullptr;
+   const PipelineState* state = pipeline ? Hooks::Lifetime::GetStateCached<PipelineState>(pipeline) : nullptr;
    return state ? &state->pipeline : nullptr;
 }
 

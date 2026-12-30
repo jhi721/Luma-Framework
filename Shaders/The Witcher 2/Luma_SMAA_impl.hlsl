@@ -50,7 +50,7 @@ cbuffer SmaaMetricsCB : register(b1)
 
 // SMAANeighborhoodBlending
 // tex0 = colorTex, the same gamma snapshot, decoded before its bilinear weights; tex1 = blendTex. Re-encode to the canvas' gamma.
-#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR         1
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.rgb = linear_to_gamma(color.rgb, GCT_MIRROR);
+#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR 1
+#define SMAA_NEIGHBORHOOD_ENCODE(rgb)     linear_to_gamma(rgb, GCT_MIRROR)
 
 #include "../Includes/SMAA_Passes.hlsl"

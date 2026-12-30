@@ -909,7 +909,8 @@ void RecordLumaPass(const DeviceDispatch& dispatch, VkCommandBuffer command_buff
 void AddSrPass(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, const Capture::SrInfo& info, std::span<const Resources::Database::Vulkan::Image* const> inputs,
    const Resources::Database::Vulkan::Image& output)
 {
-   constexpr std::array<std::string_view, 6> ROLES = {"Color", "Depth", "Motion Vectors", "Exposure", "Reactive", "Transparency"};
+   constexpr std::array<std::string_view, 12> ROLES = {"Color", "Depth", "Motion Vectors", "Exposure", "Reactive", "Transparency", "Diffuse Albedo", "Specular Albedo",
+      "Normals and Roughness", "Specular Hit Distance", "Color Before Transparency", "Depth of Field"};
 
    RecordResourceEvent(dispatch, command_buffer, [&](Capture::Event& event) {
       event.type = Capture::EventType::LumaPass;

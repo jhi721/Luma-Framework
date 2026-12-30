@@ -19,49 +19,14 @@ SamplerState PointSampler : register(s1);
 #define SMAASampleLevelZero(tex, coord)               tex.SampleLevel(LinearSampler, coord, 0)
 #define SMAASampleLevelZeroPoint(tex, coord)          tex.SampleLevel(PointSampler, coord, 0)
 #define SMAASampleLevelZeroOffset(tex, coord, offset) tex.SampleLevel(LinearSampler, coord, 0, offset)
-#define SMAASample(tex, coord)                        tex.Sample(LinearSampler, coord)
-#define SMAASamplePoint(tex, coord)                   tex.Sample(PointSampler, coord)
-#define SMAASampleOffset(tex, coord, offset)          tex.Sample(LinearSampler, coord, offset)
+// No gradients: none of the inputs has mips, and they are read in branches
+#define SMAASample(tex, coord)                        tex.SampleLevel(LinearSampler, coord, 0)
+#define SMAASamplePoint(tex, coord)                   tex.SampleLevel(PointSampler, coord, 0)
+#define SMAASampleOffset(tex, coord, offset)          tex.SampleLevel(LinearSampler, coord, 0, offset)
 #define SMAA_FLATTEN                                  [flatten]
 #define SMAA_BRANCH                                   [branch]
 #define SMAATexture2DMS2(tex)                         Texture2DMS<float4, 2> tex
 #define SMAALoad(tex, pos, sample)                    tex.Load(pos, sample)
-#endif
-
-#ifdef SMAA_GAMMA
-// The blend averages the pixel with a neighbor through a bilinear fetch, which must happen in linear light: the fetch is done by
-// hand, the footprint's texels decoded before weighting (clamped as the linear sampler). The same as the hardware bilinear of a
-// linear copy, without the copy. An axis within the hardware's 8 bit filter weights of a texel center is on it: the interpolated
-// coordinate's float error would otherwise weight in the neighbor a little, visibly so for an HDR one next to a dark pixel. On a
-// texel center on both (every pixel that doesn't blend) the fetch is that texel.
-float4 SampleGammaInLinear(Texture2D tex, float2 coord)
-{
-   const float2 nearest = round(coord * SMAA_RT_METRICS.zw - 0.5);
-   const float2 texel = abs(coord * SMAA_RT_METRICS.zw - 0.5 - nearest) < 1.0 / 512.0 ? nearest : coord * SMAA_RT_METRICS.zw - 0.5;
-   const int2 last = int2(SMAA_RT_METRICS.zw) - 1;
-   float4 color = 0;
-   [branch] if (!SMAA_GAMMA)
-      color = tex.SampleLevel(LinearSampler, coord, 0);
-   else if (all(texel == nearest))
-   {
-      color = tex.Load(int3(clamp(int2(nearest), 0, last), 0));
-      color.rgb = sign(color.rgb) * pow(abs(color.rgb), 2.2);
-   }
-   else
-   {
-      const float2 base = floor(texel);
-      const float2 f = texel - base;
-      float4 c[4];
-      [unroll] for (uint i = 0; i < 4; i++)
-      {
-         c[i] = tex.Load(int3(clamp(int2(base) + int2(i & 1, i >> 1), 0, last), 0));
-         c[i].rgb = sign(c[i].rgb) * pow(abs(c[i].rgb), 2.2);
-      }
-      color = lerp(lerp(c[0], c[1], f.x), lerp(c[2], c[3], f.x), f.y);
-   }
-   return color;
-}
-#define SMAA_NEIGHBORHOOD_SAMPLE(tex, coord) SampleGammaInLinear(tex, coord)
 #endif
 
 #if SMAA_MORPHOLOGICAL_EDGE_SUPPRESSION
@@ -141,6 +106,42 @@ Texture2D tex1 : register(t1);
 Texture2D tex2 : register(t2);
 #endif
 
+#ifdef SMAA_GAMMA
+float3 DecodeNeighbor(Texture2D tex, int2 pixel)
+{
+   const float3 color = tex.Load(int3(clamp(pixel, 0, int2(SMAA_RT_METRICS.zw) - 1), 0)).rgb;
+   return SMAA_GAMMA ? sign(color) * pow(abs(color), 2.2) : color;
+}
+
+// SMAANeighborhoodBlendingPS for a gamma encoded color, which has to be blended in linear light. That one mixes the pixel with its two
+// neighbors on one axis by two bilinear reads. Here the three texels are read and decoded once each, for the same weights. "is_blended" false:
+// no edge, the color is as it was in "colorTex", still encoded.
+float4 BlendGammaNeighborhood(float2 position, Texture2D colorTex, Texture2D blendTex, out bool is_blended, out float4 blending_offset, out float2 blending_weight)
+{
+   const int2 pixel = int2(position), last = int2(SMAA_RT_METRICS.zw) - 1;
+   float4 a;
+   a.x = blendTex.Load(int3(min(pixel.x + 1, last.x), pixel.y, 0)).a; // Right
+   a.y = blendTex.Load(int3(pixel.x, min(pixel.y + 1, last.y), 0)).g; // Top
+   a.wz = blendTex.Load(int3(pixel, 0)).xz; // Bottom / Left
+   float4 color = colorTex.Load(int3(pixel, 0));
+   blending_offset = 0.0;
+   blending_weight = 0.0;
+   is_blended = dot(a, 1.0) >= 1e-5;
+   [branch] if (is_blended)
+   {
+      const bool is_horizontal = max(a.x, a.z) > max(a.y, a.w);
+      const float2 amount = is_horizontal ? a.xz : a.yw; // Of the next and the previous neighbor in its own read
+      const int2 axis = is_horizontal ? int2(1, 0) : int2(0, 1);
+      blending_offset = is_horizontal ? float4(a.x, 0.0, a.z, 0.0) : float4(0.0, a.y, 0.0, a.w);
+      blending_weight = amount / (amount.x + amount.y);
+      const float2 neighbors = blending_weight * amount;
+      color.rgb = SMAA_GAMMA ? sign(color.rgb) * pow(abs(color.rgb), 2.2) : color.rgb;
+      color.rgb = color.rgb * (1.0 - neighbors.x - neighbors.y) + DecodeNeighbor(colorTex, pixel + axis) * neighbors.x + DecodeNeighbor(colorTex, pixel - axis) * neighbors.y;
+   }
+   return color;
+}
+#endif
+
 void fullscreen_triangle(uint id, out float4 position, out float2 texcoord)
 {
 #if SMAA_FULLSCREEN_STRIP
@@ -152,14 +153,18 @@ void fullscreen_triangle(uint id, out float4 position, out float2 texcoord)
 }
 
 // SMAAEdgeDetection
-void smaa_edge_detection_vs(uint id : SV_VertexID, out float4 position : SV_Position, out float2 texcoord : TEXCOORD0, out float4 offset[3] : TEXCOORD1)
+// The coordinates come from the position here and in the blend. The weights are faster with interpolated ones.
+void smaa_edge_detection_vs(uint id : SV_VertexID, out float4 position : SV_Position)
 {
+   float2 texcoord;
    fullscreen_triangle(id, position, texcoord);
-   SMAAEdgeDetectionVS(texcoord, offset);
 }
 
-float2 smaa_edge_detection_ps(float4 position : SV_Position, float2 texcoord : TEXCOORD0, float4 offset[3] : TEXCOORD1) : SV_Target
+float2 smaa_edge_detection_ps(float4 position : SV_Position) : SV_Target
 {
+   const float2 texcoord = position.xy * SMAA_RT_METRICS.xy;
+   float4 offset[3];
+   SMAAEdgeDetectionVS(texcoord, offset);
    // tex0 = colorTexGamma, tex1 = predicationTex
 #ifdef SMAA_USE_LUMA
    if (SMAA_USE_LUMA)
@@ -190,24 +195,52 @@ float4 smaa_blending_weight_calculation_ps(float4 position : SV_Position, float2
 }
 
 // SMAANeighborhoodBlending
-void smaa_neighborhood_blending_vs(uint id : SV_VertexID, out float4 position : SV_Position, out float2 texcoord : TEXCOORD0, out float4 offset : TEXCOORD1)
+void smaa_neighborhood_blending_vs(uint id : SV_VertexID, out float4 position : SV_Position)
 {
+   float2 texcoord;
    fullscreen_triangle(id, position, texcoord);
-   SMAANeighborhoodBlendingVS(texcoord, offset);
 }
 
-float4 smaa_neighborhood_blending_ps(float4 position : SV_Position, float2 texcoord : TEXCOORD0, float4 offset : TEXCOORD1) : SV_Target
+float4 smaa_neighborhood_blending_ps(float4 position : SV_Position) : SV_Target
 {
-   // tex0 = colorTex, tex1 = blendTex
+   // tex0 = colorTex, tex1 = blendTex, tex2 = velocityTex
+   const float2 texcoord = position.xy * SMAA_RT_METRICS.xy;
+#ifdef SMAA_GAMMA
+   bool is_blended;
+   float4 blending_offset;
+   float2 blending_weight;
+   float4 color = BlendGammaNeighborhood(position.xy, tex0, tex1, is_blended, blending_offset, blending_weight);
 #if SMAA_REPROJECTION
-   float4 color = SMAANeighborhoodBlendingPS(texcoord, offset, tex0, tex1, tex2);
+   float2 velocity;
+   [branch] if (is_blended)
+   {
+      const float4 coord = blending_offset * float4(SMAA_RT_METRICS.xy, -SMAA_RT_METRICS.xy) + texcoord.xyxy;
+      velocity = blending_weight.x * SMAA_DECODE_VELOCITY(SMAASampleLevelZero(tex2, coord.xy)) + blending_weight.y * SMAA_DECODE_VELOCITY(SMAASampleLevelZero(tex2, coord.zw));
+   }
+   else
+   {
+      color.rgb = SMAA_GAMMA ? sign(color.rgb) * pow(abs(color.rgb), 2.2) : color.rgb;
+      velocity = SMAA_DECODE_VELOCITY(SMAASampleLevelZero(tex2, texcoord));
+   }
+   color.a = sqrt(5.0 * length(velocity)); // For the resolve, which wants linear color
 #else
-   float4 color = SMAANeighborhoodBlendingPS(texcoord, offset, tex0, tex1);
-#endif
-#if !SMAA_REPROJECTION
-   SMAA_NEIGHBORHOOD_OUTPUT(color, position)
+   [branch] if (is_blended)
+   {
+      SMAA_NEIGHBORHOOD_OUTPUT(color, position)
+   }
 #endif
    return color;
+#else
+   float4 offset;
+   SMAANeighborhoodBlendingVS(texcoord, offset);
+#if SMAA_REPROJECTION
+   return SMAANeighborhoodBlendingPS(texcoord, offset, tex0, tex1, tex2);
+#else
+   float4 color = SMAANeighborhoodBlendingPS(texcoord, offset, tex0, tex1);
+   SMAA_NEIGHBORHOOD_OUTPUT(color, position)
+   return color;
+#endif
+#endif
 }
 
 #if SMAA_REPROJECTION

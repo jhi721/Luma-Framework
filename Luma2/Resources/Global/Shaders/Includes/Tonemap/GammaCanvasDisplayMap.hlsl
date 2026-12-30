@@ -53,7 +53,7 @@ float3 GammaCanvasDisplayMapSDR(float3 linearBT709)
 float3 EncodeGammaCanvas(float3 linearColor, float2 uv, bool dithering)
 {
    float3 outColor = linear_to_gamma(max(0.0, linearColor * GetUIPaperWhitePreScale(LumaSettings.GamePaperWhiteNits, LumaSettings.UIPaperWhiteNits, true)));
-   if (dithering)
+   [branch] if (dithering)
    {
       ApplyOutputDithering(outColor, uv, true, LumaSettings.DisplayMode != 0, LumaSettings.UIPaperWhiteNits);
    }

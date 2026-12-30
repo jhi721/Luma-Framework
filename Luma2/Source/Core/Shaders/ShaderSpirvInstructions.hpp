@@ -99,6 +99,22 @@ inline std::optional<Instruction> ReadInstruction(std::span<const uint32_t> word
    return Instruction{.op = words[at] & 0xFFFF, .begin = at, .operands = words.subspan(at + 1, count - 1)};
 }
 
+// Of the ray tracing pipelines' stages, none of which is a ShaderStage
+inline bool IsRayTracing(std::span<const uint32_t> words)
+{
+   constexpr uint32_t RAY_GENERATION = 5313, CALLABLE = 5318; // Execution models, the others are between them
+   for (size_t at = HEADER_WORDS; at < words.size();)
+   {
+      const std::optional<Instruction> instruction = ReadInstruction(words, at);
+      if (!instruction || instruction->op == OP_FUNCTION)
+         return false;
+      if (instruction->op == OP_ENTRY_POINT)
+         return !instruction->operands.empty() && instruction->operands[0] >= RAY_GENERATION && instruction->operands[0] <= CALLABLE;
+      at = instruction->GetEnd();
+   }
+   return false;
+}
+
 // The string at the start of `operands`, in the module itself
 inline std::string_view GetString(std::span<const uint32_t> operands)
 {

@@ -52,7 +52,12 @@ struct Temporal
 {
    std::array<float, 12> view_to_previous = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}; // Rows, of column vectors: where a point was in the last frame's view
    std::array<float, 2> previous_ndc_to_view_mul = {}; // The last frame's Params
+   // The last frame's Params::width and height, for a history that goes on at another size. 0: the same as this one's. Vulkan only, elsewhere it restarts.
+   std::array<uint32_t, 2> previous_size = {};
    float history_weight = 0.94f; // What it grows to while it fits, in [0, 1). Up to 0.968: a pixel counts no more than 31 frames.
+   // How far from its 3x3 neighbors' mean the history may be, in their deviations. More shimmers less on fine normal maps, where nothing after it
+   // averages the frames, and keeps the occlusion of what has moved away for longer.
+   float history_deviations = 1.f;
    bool reset = false; // After a cut, or anything else that the last frame's occlusion isn't of
 };
 

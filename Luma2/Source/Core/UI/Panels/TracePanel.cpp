@@ -1387,6 +1387,8 @@ void DrawEventState(const Event& event, size_t index)
       rows.push_back({"Camera", std::format("FOV {:.4f} rad, Near {:.4g}, Far {:.4g}{}", sr.vert_fov, sr.near_plane, sr.far_plane, sr.inverted_depth ? " (inverted)" : "")});
       rows.push_back({"Color / Exposure", std::format("{}, Auto Exposure: {}, Pre-Exposure: {:.4g}", sr.hdr ? "HDR" : "LDR", sr.auto_exposure ? "on" : "off", sr.pre_exposure)});
       rows.push_back({"Motion Vectors", std::format("Scale ({:.4g}, {:.4g}), Jittered: {}", sr.mvs_x_scale, sr.mvs_y_scale, sr.mvs_jittered ? "yes" : "no")});
+      if (sr.ray_reconstruction)
+         rows.push_back({"Ray Reconstruction", sr.ray_reconstruction_preset ? std::format("Preset {}", char('A' + sr.ray_reconstruction_preset - 1)) : "Default preset"});
       if (sr.sharpness >= 0.f)
          rows.push_back({"Sharpness", std::format("{:.3f}", sr.sharpness)});
       if (sr.backend == "FSR 3" || sr.backend == "FSR 4")

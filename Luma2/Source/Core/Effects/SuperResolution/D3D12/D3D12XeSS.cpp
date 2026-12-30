@@ -57,7 +57,7 @@ bool CreateContext(State& state)
       return false;
    }
    ComPtr<IUnknown> holder;
-   holder.Attach(Hooks::Lifetime::CreateStateHolder(new RetiredXeSS{context, state.fn_destroy_context}, [](void* p) {
+   holder.Attach(Hooks::Lifetime::CreateStateHolder(new RetiredXeSS{context, state.fn_destroy_context}, nullptr, [](void* p, const void*) {
       auto* r = static_cast<RetiredXeSS*>(p);
       if (r->context && r->fn_destroy)
       {

@@ -41,7 +41,6 @@ constexpr uint32_t SWAPCHAIN_BLIT_PS = 0x73C09769;
 constexpr uint32_t CLEAR_PS = 0xE622FD8C;
 constexpr uint32_t SYSTEM_CLEAR_PS = 0x71FCFBF8;
 // Luma's own shaders (see "native_shaders_definitions")
-constexpr uint32_t DEPTH_EDGES_CS = CompileTimeStringHash("P4G Depth Edges CS");
 constexpr uint32_t MOTION_VECTOR_FILL_CS = CompileTimeStringHash("P4G Motion Vector Fill CS");
 constexpr uint32_t HUDLESS_CANVAS_PS = CompileTimeStringHash("P4G Hudless Canvas PS");
 constexpr uint32_t SMAA_T2X_WEIGHTS_PS = CompileTimeStringHash("P4G SMAA T2x Blending Weight Calculation PS");
@@ -67,7 +66,7 @@ enum PixelShaderPatch : uint8_t
 constexpr size_t PIXEL_SHADER_PATCH_COUNT = PIXEL_SHADER_MASK + size_t(MotionVectorPatch::ReactiveMode::ADDITIVE_ONE) + 1;
 
 #if DEVELOPMENT
-// Predication from the scene depth, and its plane deviation tolerance (see "Luma_P4G_DepthEdges.hlsl")
+// Predication from the scene depth, and its plane deviation tolerance (see "Luma_SMAA_impl.hlsl")
 static bool g_smaa_predication = true;
 static float g_smaa_pred_tolerance = 0.02f;
 static bool g_mv_enable = false;         // Motion vectors without an upscaler
@@ -118,9 +117,7 @@ struct Persona4GoldenGameDeviceData final : public GameDeviceData
    com_ptr<ID3D11Texture2D> depth_copy;
    com_ptr<ID3D11ShaderResourceView> depth_copy_srv;
    uint32_t depth_copy_frame = UINT32_MAX; // The frame of the last copy of the finished scene's depth
-   // The predication mask and its constants, and SMAA's metrics (b1)
-   TextureViews smaa_pred;
-   com_ptr<ID3D11Buffer> cb_pred;
+   // SMAA's metrics (b1)
    com_ptr<ID3D11Buffer> cb_smaa_metrics;
    // SMAA T2x: whether it runs (set at present for the next frame, as "sr_active"), this frame's jitter phase (-1 without jitter), and the
    // antialiased frames in linear
@@ -365,22 +362,13 @@ class Persona4Golden final : public Game
          return nullptr;
 
       DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
-      DrawStateStack<DrawStateStackType::Compute> compute_state;
       graphics_state.Cache(native_device_context, device_data.uav_max_count);
-      compute_state.Cache(native_device_context, device_data.uav_max_count);
       native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
 
       // Predicate from this frame's scene depth, which only maps 1:1 at the same size. If any input is missing we run plain ULTRA (never
       // use the 2.0 predication scale with a null texture).
-      auto* const pred_cs = FindShader(device_data.native_compute_shaders, DEPTH_EDGES_CS);
-      ID3D11ShaderResourceView* const depth_srv = ((g_smaa_predication && pred_cs) ? CopySceneDepth(native_device, native_device_context, &gd, /*finished*/ true) : nullptr);
-      // The mask is in the 0-1 range and is only tested against SMAA_PREDICATION_THRESHOLD (0.5), so 8 bits are enough
-      bool predication_ready = depth_srv && GetViewTextureSize(depth_srv) == size && EnsureTextureViews(native_device, size, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, &gd.smaa_pred);
-      if (predication_ready)
-      {
-         const CB::DepthEdgesConstants constants = {.tolerance = g_smaa_pred_tolerance};
-         predication_ready = PatchedDraws::WriteDynamicConstants(native_device, native_device_context, std::addressof(gd.cb_pred), &constants, sizeof(constants));
-      }
+      ID3D11ShaderResourceView* const depth_srv = (g_smaa_predication ? CopySceneDepth(native_device, native_device_context, &gd, /*finished*/ true) : nullptr);
+      const bool predication_ready = depth_srv && GetViewTextureSize(depth_srv) == size;
 
       // SMAA T2x: SMAA draws into this frame's linear target, then the resolve blends it with the previous frame into the output. It needs
       // the complete motion vectors of this frame (the fill ran) at the same size, and runs once per frame. Without them this frame is 1x,
@@ -404,32 +392,16 @@ class Persona4Golden final : public Game
       const CB::SmaaMetrics metrics = {
          .rt_metrics = {1.f / float(size.x), 1.f / float(size.y), float(size.x), float(size.y)},
          // y: the subsample indices of T2x for this frame's jitter phase (see "OpenScene"), 0 for 1x
-         .predication = {(predication_ready ? 2.f : 1.f), SMAAT2xFrames::SubsampleIndices(t2x ? gd.t2x_phase : -1), 0.f, 0.f},
+         .predication = {(predication_ready ? 2.f : 1.f), SMAAT2xFrames::SubsampleIndices(t2x ? gd.t2x_phase : -1), g_smaa_pred_tolerance, 0.f},
       };
       if (!PatchedDraws::WriteDynamicConstants(native_device, native_device_context, std::addressof(gd.cb_smaa_metrics), &metrics, sizeof(metrics)))
       {
-         compute_state.Restore(native_device_context);
          graphics_state.Restore(native_device_context);
          return nullptr;
       }
 
-      // The mask's UAV has to be unbound before "DrawSMAA", as an SRV of a resource that is still bound as a UAV reads as null
-      if (predication_ready)
-      {
-         ID3D11UnorderedAccessView* const cs_uav = gd.smaa_pred.uav.get();
-         ID3D11Buffer* const cs_cb = gd.cb_pred.get();
-         native_device_context->CSSetUnorderedAccessViews(0, 1, &cs_uav, nullptr);
-         native_device_context->CSSetShaderResources(0, 1, &depth_srv);
-         native_device_context->CSSetConstantBuffers(0, 1, &cs_cb);
-         native_device_context->CSSetShader(pred_cs, nullptr, 0);
-         native_device_context->Dispatch((size.x + 7) / 8, (size.y + 7) / 8, 1);
-         ID3D11UnorderedAccessView* const null_uav = nullptr;
-         ID3D11ShaderResourceView* const null_srv = nullptr;
-         native_device_context->CSSetUnorderedAccessViews(0, 1, &null_uav, nullptr);
-         native_device_context->CSSetShaderResources(0, 1, &null_srv);
-      }
       DrawSMAA(native_device, native_device_context, device_data, (t2x ? gd.t2x_frames.rtvs[frame_index & 1].get() : gd.smaa_out.rtv.get()), scene_srv /* neighborhood blend (decodes it) */,
-         scene_srv /* edge detection (encoded) */, (predication_ready ? gd.smaa_pred.srv.get() : nullptr), gd.cb_smaa_metrics.get(), (t2x ? &t2x_passes : nullptr));
+         scene_srv /* edge detection (encoded) */, (predication_ready ? depth_srv : nullptr), gd.cb_smaa_metrics.get(), (t2x ? &t2x_passes : nullptr));
       if (t2x)
       {
          // "DrawSMAA" restored b1, and the resolve reads the metrics there too
@@ -440,7 +412,6 @@ class Persona4Golden final : public Game
          gd.mv_stats.t2x_resolved++;
 #endif
       }
-      compute_state.Restore(native_device_context);
       graphics_state.Restore(native_device_context);
       gd.smaa_frame = frame_index;
       return gd.smaa_out.srv.get();
@@ -1577,8 +1548,7 @@ public:
       });
       assert(shader_defines_data.size() < MAX_SHADER_DEFINES);
 
-      // Core registers the 6 SMAA passes and RCAS. This makes SMAA's predication mask from the scene depth.
-      native_shaders_definitions.emplace(DEPTH_EDGES_CS, ShaderDefinition{.file_name = "Luma_P4G_DepthEdges", .type = reshade::api::pipeline_subobject_type::compute_shader});
+      // Core registers the 6 SMAA passes and RCAS
       // Makes the image without the UI for frame generation
       native_shaders_definitions.emplace(HUDLESS_CANVAS_PS, ShaderDefinition{.file_name = "Luma_P4G_HudlessCanvas", .type = reshade::api::pipeline_subobject_type::pixel_shader});
       // Writes camera motion to the motion vector pixels no patched draw wrote, and makes the reactive masks
@@ -1600,7 +1570,7 @@ public:
                             &g_motion_blur_length,
                             MOTION_BLUR_LENGTH_NORMAL,
                             MOTION_BLUR_LENGTH_SHORT }});
-      Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.pred_mask", smaa_pred.texture), MCP_GAME_TEXTURE("smaa.output", smaa_out.texture), MCP_GAME_TEXTURE("scene.depth_copy", depth_copy), MCP_GAME_TEXTURE("mv.velocity", motion_vectors.texture), MCP_GAME_TEXTURE("sr.output", sr_output_srv),
+      Mcp::RegisterTextures({MCP_GAME_TEXTURE("smaa.output", smaa_out.texture), MCP_GAME_TEXTURE("scene.depth_copy", depth_copy), MCP_GAME_TEXTURE("mv.velocity", motion_vectors.texture), MCP_GAME_TEXTURE("sr.output", sr_output_srv),
          MCP_GAME_TEXTURE("smaa.t2x_frame0", t2x_frames.textures[0]), MCP_GAME_TEXTURE("smaa.t2x_frame1", t2x_frames.textures[1]), MCP_GAME_TEXTURE("rcas.output", rcas_out.texture), MCP_GAME_TEXTURE("final.feedback_delta", feedback_delta.texture), MCP_GAME_TEXTURE("final.vanilla_canvas", vanilla_canvas.texture), MCP_GAME_TEXTURE("feedback.scene", feedback_scene.texture), MCP_GAME_TEXTURE("feedback.ui", ui_echo.ui_feedback.texture), MCP_GAME_TEXTURE("final.ui_echo", ui_echo.ui_echo.texture),
          MCP_GAME_TEXTURE("mv.reactive_target", mask_target.texture), MCP_GAME_TEXTURE("mv.reactive", reactive_mask.texture), MCP_GAME_TEXTURE("mv.transparency", transparency_mask.texture)});
 #endif
@@ -2085,8 +2055,6 @@ public:
       if (gd.cb_smaa_metrics && smaa_idle)
       {
          gd.cb_smaa_metrics.reset();
-         gd.cb_pred.reset();
-         gd.smaa_pred = {};
          gd.smaa_out = {};
          gd.t2x_frames.Release();
          ReleaseSMAAIntermediates(device_data);

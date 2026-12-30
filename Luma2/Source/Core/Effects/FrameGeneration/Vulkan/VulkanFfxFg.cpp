@@ -483,9 +483,10 @@ public:
          result.frames = std::max(1u, uint32_t(std::lround(double(count - first) / double(counted - 1))));
       }
       result.generating = result.frames > 1;
-      limiter.Wait(rendered_interval_ms);
       return result;
    }
+
+   void StartFrame(uint64_t) override { limiter.Wait(rendered_interval_ms); }
 
    bool TurnOff() override
    {
@@ -748,7 +749,7 @@ private:
    std::array<uint64_t, 9> present_counts = {}; // The library's, after each of the last presents
    size_t counted_presents = 0;
    LowLatency::FrameLimiter limiter;
-   double rendered_interval_ms = 0.0; // The limiter's, from BeginFrame to EndFrame
+   std::atomic<double> rendered_interval_ms = 0.0; // The limiter's, which can wait on another thread than the presents
 };
 } // namespace
 #endif

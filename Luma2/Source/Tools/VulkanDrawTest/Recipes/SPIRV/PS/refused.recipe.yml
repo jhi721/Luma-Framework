@@ -1,0 +1,24 @@
+# A read that needs shaderResourceMinLod, in RecipesRefusedPS: the test's device doesn't have it enabled, and the game's shader runs
+version: 1
+env:
+  LUMA_SPACE: 0
+meta:
+  name: Refused
+  default_enabled: false
+steps:
+  - kind: apply_rule
+    name: find
+    rule:
+      match: { opcode: FMul, operands: [{}, { constant: 15 }] }
+  - kind: add_resource
+    name: add
+    textures:
+      - { handle: test_file, set: LUMA_SPACE, binding: 114 }
+    samplers:
+      - { handle: point_clamp, set: LUMA_SPACE, binding: 32 }
+  - kind: apply_rule
+    name: read
+    rule:
+      match: { opcode: FMul, capture: product, operands: [{ capture: color }, { constant: 15 }] }
+      emit:
+        - { opcode: ImageSampleImplicitLod, operands: [{ handle: test_file }, { handle: point_clamp }, { constant: [0.5, 0.5] }, { image_operand: MinLod, constant: 0 }], replace_captured: product }

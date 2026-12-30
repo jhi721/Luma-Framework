@@ -335,7 +335,6 @@ struct ResidentEvilHDRemastersGameDeviceData final : public GameDeviceData
    // The inner frame's depth, cleared (see "OnClearDepthStencilView"): the scene starts at the first draw into it, which consumes it (on
    // the draw thread: dgVoodoo may present from another)
    com_ptr<ID3D11Resource> scene_depth_cleared;
-   TextureViews smaa_predication;
 #if DEVELOPMENT
    // Totals since the device was created, for the MCP
    uint32_t smaa_runs = 0;
@@ -419,7 +418,7 @@ class ResidentEvilHDRemastersGame final : public Game
       return true;
    }
 
-   // SMAA ULTRA on the snapshot, written back into its target, predicated by the scene depth's edges ("Luma_REHD_DepthEdges.hlsl")
+   // SMAA ULTRA on the snapshot, written back into its target, predicated by the scene depth's edges
    static void DrawSMAAOnScene(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, ID3D11RenderTargetView* target_rtv)
    {
       auto& gd = GetGameDeviceData(device_data);
@@ -428,10 +427,8 @@ class ResidentEvilHDRemastersGame final : public Game
       const uint2 size = GetViewTextureSize(gd.scene_srv.get());
       gd.smaa_frame = cb_luma_global_settings.FrameIndex;
 
-      // Scale and mask fall back together: 2 with a null mask raises the threshold frame wide
-      auto* const predication_shader = FindShader(device_data.native_compute_shaders, CompileTimeStringHash("REHD Depth Edges CS"));
-      const bool predication = g_smaa_predication && predication_shader && gd.scene_depth_this_frame && GetViewTextureSize(gd.scene_depth_srv.get()) == size &&
-                               EnsureTextureViews(native_device, size, DXGI_FORMAT_R16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, &gd.smaa_predication);
+      // Scale and depth fall back together: 2 with a null depth raises the threshold frame wide. Texels map 1:1, hence the size check.
+      const bool predication = g_smaa_predication && gd.scene_depth_this_frame && GetViewTextureSize(gd.scene_depth_srv.get()) == size;
 
       // SMAA T2x: SMAA into this frame's linear target with the velocity, then the resolve with the previous frame into the clip's
       // target. It needs this frame's motion vectors from the fill, at the clip's size (the inner frame is the scene's size: only
@@ -458,26 +455,6 @@ class ResidentEvilHDRemastersGame final : public Game
       if (!PatchedDraws::WriteDynamicConstants(native_device, native_device_context, std::addressof(gd.smaa_metrics_buffer), &metrics, sizeof(metrics)))
          return;
 
-      if (predication)
-      {
-         // Unbind the targets: D3D11 nulls the view of a depth that is still bound as the DSV, and the mask reads all 0
-         ComPtr<ID3D11RenderTargetView> bound_rtv;
-         ComPtr<ID3D11DepthStencilView> bound_dsv;
-         native_device_context->OMGetRenderTargets(1, bound_rtv.put(), bound_dsv.put());
-         native_device_context->OMSetRenderTargets(0, nullptr, nullptr);
-         ID3D11ShaderResourceView* const srv = gd.scene_depth_srv.get();
-         ID3D11UnorderedAccessView* const uav = gd.smaa_predication.uav.get();
-         native_device_context->CSSetShaderResources(0, 1, &srv);
-         native_device_context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
-         native_device_context->CSSetShader(predication_shader, nullptr, 0);
-         native_device_context->Dispatch((size.x + 7) / 8, (size.y + 7) / 8, 1);
-         ID3D11ShaderResourceView* const null_srv = nullptr;
-         ID3D11UnorderedAccessView* const null_uav = nullptr;
-         native_device_context->CSSetShaderResources(0, 1, &null_srv);
-         native_device_context->CSSetUnorderedAccessViews(0, 1, &null_uav, nullptr);
-         ID3D11RenderTargetView* const rtv = bound_rtv.get();
-         native_device_context->OMSetRenderTargets(1, &rtv, bound_dsv.get());
-      }
 #if DEVELOPMENT
       gd.smaa_runs++;
       gd.smaa_predicated_runs += (predication ? 1 : 0);
@@ -486,7 +463,7 @@ class ResidentEvilHDRemastersGame final : public Game
       // Writing the target is safe: the chain samples the snapshot, never the target itself
       const SMAAT2xPasses t2x_passes = {.blending_weight_calculation_ps = t2x_weight_ps, .neighborhood_blending_ps = t2x_blend_ps, .velocity = gd.mv.srv.get()};
       DrawSMAA(native_device, native_device_context, device_data, (t2x ? gd.t2x_frames.rtvs[frame_index & 1].get() : target_rtv), gd.scene_srv.get(), gd.scene_srv.get(),
-         (predication ? gd.smaa_predication.srv.get() : nullptr), gd.smaa_metrics_buffer.get(), (t2x ? &t2x_passes : nullptr));
+         (predication ? gd.scene_depth_srv.get() : nullptr), gd.smaa_metrics_buffer.get(), (t2x ? &t2x_passes : nullptr));
       if (!t2x)
          return;
       // The resolve reads the metrics at b1 too (DrawSMAA restored the game's), and keeps the clip's alpha
@@ -1136,8 +1113,7 @@ public:
       luma_data_cbuffer_index = 12;
       luma_ui_cbuffer_index = -1;
 
-      // SMAA: Core registers its 6 passes ("Luma_SMAA_impl.hlsl"); the predication mask from the scene depth
-      native_shaders_definitions.emplace(CompileTimeStringHash("REHD Depth Edges CS"), ShaderDefinition("Luma_REHD_DepthEdges", reshade::api::pipeline_subobject_type::compute_shader));
+      // SMAA: Core registers its 6 passes ("Luma_SMAA_impl.hlsl")
       // SMAA T2x's own passes ("SMAA_T2X" in "Luma_SMAA_impl.hlsl"). The edge detection and the vertex shaders are 1x's.
       native_shaders_definitions.emplace(CompileTimeStringHash("REHD SMAA T2x Blending Weight Calculation PS"),
          ShaderDefinition{.file_name = "Luma_SMAA_impl", .type = reshade::api::pipeline_subobject_type::pixel_shader, .function_name = "smaa_blending_weight_calculation_ps", .defines_data = {{"SMAA_T2X", "1"}}});
@@ -1165,7 +1141,7 @@ public:
             &g_sr_reactive_enable }});
       Mcp::RegisterValues({{"rcas_sharpness", &g_rcas_sharpness, 0.f, 1.f}, {"sr_reactive_scale", &g_sr_reactive_scale, 0.f, 4.f}, {"sr_reactive_threshold", &g_sr_reactive_threshold, 0.f, 1.f}});
       Mcp::RegisterInts({{"mv_debug_view", &g_mv_debug_view, MV_DEBUG_VIEW_OFF, MV_DEBUG_VIEW_FIRST_MASK + 1}});
-      Mcp::RegisterTextures({MCP_GAME_TEXTURE("scene.snapshot", scene_srv), MCP_GAME_TEXTURE("smaa.depth", scene_depth_srv), MCP_GAME_TEXTURE("smaa.pred_mask", smaa_predication.srv),
+      Mcp::RegisterTextures({MCP_GAME_TEXTURE("scene.snapshot", scene_srv), MCP_GAME_TEXTURE("smaa.depth", scene_depth_srv),
          MCP_GAME_TEXTURE("mv.velocity", mv.texture), MCP_GAME_TEXTURE("mv.depth", mv.device_depth), MCP_GAME_TEXTURE("mv.previous_matrix_map", previous_matrix_map.texture),
          MCP_GAME_TEXTURE("sr.reactive", mv.reactive), MCP_GAME_TEXTURE("sr.transparency", mv.transparency), MCP_GAME_TEXTURE("sr.draws_mask", mv.reactive_target),
          MCP_GAME_TEXTURE("sr.input", sr_input.srv), MCP_GAME_TEXTURE("sr.output", sr_output_srv), MCP_GAME_TEXTURE("sr.exposure", sr_exposure.srv)});
@@ -1402,7 +1378,6 @@ public:
          gd.scene_texture.reset();
          gd.scene_depth_srv.reset();
          gd.scene_depth.reset();
-         gd.smaa_predication = {};
          gd.smaa_metrics_buffer.reset();
       }
       gd.t2x_frames.ReleaseIfIdle(cb_luma_global_settings.FrameIndex, IDLE_RELEASE_FRAMES);

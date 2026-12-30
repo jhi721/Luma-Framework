@@ -71,6 +71,7 @@ struct Attachments
    std::array<VkFormat, 2> colors = {};
    VkFormat depth = VK_FORMAT_UNDEFINED;
    bool writes_depth = false;
+   bool clears = false;
 
    auto operator<=>(const Attachments&) const = default;
 };
@@ -230,7 +231,7 @@ VkResult CreateRenderPass(const DeviceDispatch& dispatch, DeviceState& state, co
       references.push_back({uint32_t(attachments.size()), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
       attachments.push_back({.format = format,
          .samples = VK_SAMPLE_COUNT_1_BIT,
-         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .loadOp = targets.clears ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
          .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
          .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
@@ -243,7 +244,7 @@ VkResult CreateRenderPass(const DeviceDispatch& dispatch, DeviceState& state, co
    {
       attachments.push_back({.format = targets.depth,
          .samples = VK_SAMPLE_COUNT_1_BIT,
-         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .loadOp = targets.clears && targets.writes_depth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
          .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
          .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -956,6 +957,7 @@ Expected<void> TryDraw(VkCommandBuffer command_buffer, const FullscreenPass& pas
       key.depth_compare = depth.compare;
       views.push_back(view);
    }
+   key.attachments.clears = pass.clear;
    std::array<Image, MAX_OUTPUTS> outputs = pass.outputs;
    LimitToFirstMip(outputs);
    for (const Image& output : outputs)
@@ -998,8 +1000,15 @@ Expected<void> TryDraw(VkCommandBuffer command_buffer, const FullscreenPass& pas
    Begin(*recorded, **pipeline, *bound, barriers, VK_PIPELINE_BIND_POINT_GRAPHICS);
    const VkRect2D area = {.extent = {pass.viewport_size.x ? std::min(pass.viewport_size.x, size.width) : size.width,
                              pass.viewport_size.y ? std::min(pass.viewport_size.y, size.height) : size.height}};
-   const VkRenderPassBeginInfo begin = {
-      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = (*pipeline)->render_pass, .framebuffer = framebuffer, .renderArea = area};
+   std::array<VkClearValue, 3> clears = {}; // In the attachments' order
+   if (depth.image)
+      clears[targets.size()].depthStencil.depth = 1.f;
+   const VkRenderPassBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+      .renderPass = (*pipeline)->render_pass,
+      .framebuffer = framebuffer,
+      .renderArea = area,
+      .clearValueCount = pass.clear ? uint32_t(views.size()) : 0,
+      .pClearValues = clears.data()};
    const Hooks::Vulkan::DeviceFunctions& functions = dispatch.functions;
    functions.CmdBeginRenderPass(command_buffer, &begin, VK_SUBPASS_CONTENTS_INLINE);
    // D3D's: y is up in clip space, which own vertex shaders are compiled for (-fvk-invert-y)

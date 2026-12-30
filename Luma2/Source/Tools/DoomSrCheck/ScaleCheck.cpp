@@ -83,7 +83,7 @@ void CheckPhases()
 // The engine's variables. Its own code writes the virtual textures' bias in each frame, once more after its setting changed.
 struct Access
 {
-   Doom::CVarValues values = {0.f, 0.f, 0.f, 1.f, -1.f, 0.f, 1.f};
+   Doom::CVarValues values = {0.f, 0.f, 0.f, 1.f, -1.f, 0.f, 1.f, 4.f};
    Doom::CVar refused = Doom::CVar::Count;
    int writes = 0;
 
@@ -111,10 +111,12 @@ void CheckControl()
    const bool deferred = engine[VtBias] == -1.f;
    engine[VtBias] = 0.f; // The engine's, once
    updated &= control.Update(engine, half);
-   Check("at 50%: the fractions, the bias on top of the vanilla one, its feedback, and no asynchronous post process", updated && deferred && engine.values == Doom::CVarValues{1.f, 0.5f, 0.5f, 0.f, -2.f, -1.f, 0.f});
+   Check("at 50%: the fractions, the bias on top of the vanilla one, its feedback, no asynchronous post process, and a quarter of the queries' pixels", updated && deferred && engine.values == Doom::CVarValues{1.f, 0.5f, 0.5f, 0.f, -2.f, -1.f, 0.f, 1.f});
    engine.writes = 0;
    Check("nothing is written while nothing changes", control.Update(engine, half) && engine.writes == 0);
-   Check("another scale", control.Update(engine, quality) && engine.values == Doom::CVarValues{1.f, 0.75f, 0.625f, 0.f, -1.5f, -0.5f, 0.f});
+   Check("another scale", control.Update(engine, quality) && engine.values == Doom::CVarValues{1.f, 0.75f, 0.625f, 0.f, -1.5f, -0.5f, 0.f, 2.f});
+   const auto get_pixels = [](float own, float ratio) { return Doom::GetWanted({.fraction = {ratio, ratio}}, own)[size_t(QueryThreshold)]; };
+   Check("the queries' pixels: whole, one at least, never above the engine's own", get_pixels(4.f, 0.67f) == 2.f && get_pixels(4.f, 0.95f) == 4.f && get_pixels(16.f, 0.5f) == 4.f && get_pixels(1.f, 0.5f) == 1.f && get_pixels(0.f, 0.5f) == 0.f);
    Check("back at 100%, or with the upscaler off: all as before", control.Update(engine, std::nullopt) && engine.values == vanilla.values && !control.IsActive());
 
    // The menu's slider at 80% before, and moved to 90% and to 100% while Luma scales
@@ -260,6 +262,9 @@ void CheckCalls()
       .downsample = [](void*, void*, void*, void*, bool a, bool b, bool c, bool d, bool e, bool f) { calls.flags = {a, b, c, d, e, f}; },
       .on_frame = [] { calls.luma_frames++; }};
    Doom::OnFrame(nullptr);
+   static int start_order = 0;
+   Doom::frame_start = {.engine = [](float time_scale, bool sync, float ms) { start_order = start_order * 10 + 1; return uint64_t(sync ? time_scale * ms : 0.f); }, .luma = [] { start_order = start_order * 10 + 2; }};
+   Check("the frame's start: the engine's own limit, then Luma's wait, and what the engine's returned", Doom::OnFrameStart(4.f, true, 1.5f) == 6 && start_order == 12);
    Check("Luma's frame, then the engine's", calls.frames == 1 && calls.luma_frames == 1);
 
    std::array<std::byte, 0x200> frame_data = {};
@@ -298,7 +303,7 @@ void CheckCalls()
 void CheckVariables()
 {
    constexpr size_t SIZE = 0xA0;
-   constexpr std::array<const char*, 9> NAMES = {"r_asyncPostProcess", "other", "vt_feedbackLodBias", "r_antialiasing", "vt_lodBias", "rs_enable", "rs_forceFractionY", "r_taaNegativeLodBiasVT", "rs_forceFractionX"};
+   constexpr std::array<const char*, 10> NAMES = {"r_asyncPostProcess", "other", "vt_feedbackLodBias", "r_antialiasing", "vt_lodBias", "rs_enable", "rs_forceFractionY", "r_taaNegativeLodBiasVT", "rs_forceFractionX", "r_queryThreshold"};
    static std::array<std::array<std::byte, SIZE>, NAMES.size()> objects = {};
    for (size_t i = 0; i < NAMES.size(); i++)
    {
@@ -319,7 +324,7 @@ void CheckVariables()
    for (size_t i = 0; passed && i < Doom::CVAR_COUNT; i++)
    {
       const auto cvar = Doom::CVar(i);
-      const bool integer = cvar == Doom::CVar::ScaleEnable || cvar == Doom::CVar::NegativeVtBias || cvar == Doom::CVar::AsyncPostProcess;
+      const bool integer = cvar == Doom::CVar::ScaleEnable || cvar == Doom::CVar::NegativeVtBias || cvar == Doom::CVar::AsyncPostProcess || cvar == Doom::CVar::QueryThreshold;
       const float value = integer ? float(i + 2) : third + float(i);
       cvars.Set(cvar, value);
       passed &= cvars.Get(cvar) == value;
@@ -390,13 +395,42 @@ void CheckLockedPages(HMODULE module)
    VirtualFree(code, 0, MEM_RELEASE);
 }
 
-// Only mapped: none of its code runs, but for CheckLockedPages' copy
+// The engine's two stores of a view's scale, run from a copy
+void CheckFlares(HMODULE module)
+{
+   constexpr size_t SIZE = 22;
+   std::byte* const stores = reinterpret_cast<std::byte*>(module) + 0x17B82B3;
+   const std::byte* const site = Doom::FindOnly(Doom::Patterns::VIEW_SCALE, module);
+   Check("the view's scale where it is", site && site + Doom::Patterns::VIEW_SCALE_STORES == stores);
+   auto* const code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+   // push rsi; sub rsp, 0x50; xmm6 to 8 saved; mov rsi, rcx; xmm6 to 8 = xmm1 to 3
+   constexpr uint8_t ENTER[] = {0x56, 0x48, 0x83, 0xEC, 0x50, 0x0F, 0x11, 0x34, 0x24, 0x0F, 0x11, 0x7C, 0x24, 0x10, 0x44, 0x0F, 0x11, 0x44, 0x24, 0x20, 0x48, 0x8B, 0xF1, 0x0F, 0x28, 0xF1, 0x0F, 0x28, 0xFA, 0x44, 0x0F, 0x28, 0xC3};
+   constexpr uint8_t LEAVE[] = {0x0F, 0x10, 0x34, 0x24, 0x0F, 0x10, 0x7C, 0x24, 0x10, 0x44, 0x0F, 0x10, 0x44, 0x24, 0x20, 0x48, 0x83, 0xC4, 0x50, 0x5E, 0xC3};
+   const auto store = [&] {
+      std::memcpy(code, ENTER, sizeof(ENTER));
+      std::memcpy(code + sizeof(ENTER), stores, SIZE);
+      std::memcpy(code + sizeof(ENTER) + SIZE, LEAVE, sizeof(LEAVE));
+      FlushInstructionCache(GetCurrentProcess(), code, 4096);
+      std::vector<std::byte> view(0x1600);
+      reinterpret_cast<void (*)(void*, float, float, float)>(code)(view.data(), 1.f, 0.5f, 0.625f);
+      std::array<float, 4> scale; // With what is next to it
+      std::memcpy(scale.data(), view.data() + 0x15DC, sizeof(scale));
+      return scale;
+   };
+   const bool scaled = store() == std::array{0.f, 0.5f, 0.625f, 0.f};
+   const bool fixed = Doom::FixFlareVisibility(module) && !Doom::FixFlareVisibility(module);
+   Check("the flares' area: the vanilla scale, then 1, once", scaled && fixed && store() == std::array{0.f, 1.f, 1.f, 0.f});
+   VirtualFree(code, 0, MEM_RELEASE);
+}
+
+// Only mapped: none of its code runs, but for the copies of CheckLockedPages and CheckFlares
 void CheckExecutable(const wchar_t* path)
 {
    using Luma::System::Memory::PatchMemory;
    const HMODULE module = LoadLibraryExW(path, nullptr, DONT_RESOLVE_DLL_REFERENCES);
    auto* base = reinterpret_cast<std::byte*>(module);
    CheckLockedPages(module);
+   CheckFlares(module);
    // By the only pointer to it, in the class's table
    const std::byte* get_video_frame;
    std::memcpy(&get_video_frame, base + 0x2883278, sizeof(get_video_frame));
@@ -428,6 +462,26 @@ void CheckExecutable(const wchar_t* path)
       PatchMemory(base + rva, &vanilla, 1);
    }
    Check("refused with any of 23 bytes changed", refused && Doom::FindEngine(module));
+
+   std::byte* const frame_start = Doom::FindFrameStart(module);
+   Check("the frame's start, before the input", frame_start == base + 0x159DABB && Doom::FollowOffset(frame_start + 1) == base + 0x15A23A0);
+   bool start_refused = true;
+   for (const uint32_t rva : {0x159DAA1, 0x159DABB, 0x159DABC, 0x159DAC0, 0x15A23A0, 0x15A23C4})
+   {
+      const std::byte vanilla = base[rva], changed = vanilla ^ std::byte{1};
+      PatchMemory(base + rva, &changed, 1);
+      start_refused &= !Doom::FindFrameStart(module);
+      PatchMemory(base + rva, &vanilla, 1);
+   }
+   Check("refused with any of its 6 bytes changed, the rest isn't", start_refused && Doom::FindEngine(module));
+   if (frame_start && Doom::InstallFrameStart(frame_start, [] {}))
+   {
+      const void* destination; // After the stub's jmp [rip]
+      std::memcpy(&destination, Doom::FollowOffset(frame_start + 1) + 6, sizeof(destination));
+      Check("its call goes to Luma's, and Luma's to the engine's", destination == reinterpret_cast<const void*>(&Doom::OnFrameStart) && reinterpret_cast<std::byte*>(Doom::frame_start.engine) == base + 0x15A23A0);
+   }
+   else
+      Check("its call is replaced", false);
 
    const auto read_calls = [&](const Doom::Engine& code) {
       std::array<std::byte*, 5> targets = {Doom::FollowOffset(code.frame_call + 1), Doom::FollowOffset(code.taa_call + 1)};
@@ -466,7 +520,7 @@ int wmain(int count, wchar_t** arguments)
    CheckCalls();
    CheckVariables();
    CheckVideos();
-   Check("no engine in another executable", !Doom::FindEngine());
+   Check("no engine in another executable", !Doom::FindEngine() && !Doom::FindFrameStart());
    if (count > 1)
       CheckExecutable(arguments[1]);
    return failures;

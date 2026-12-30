@@ -348,7 +348,7 @@ const VkImageCreateInfo* CopyInfo(Utils::Vulkan::Arena& arena, const VkImageCrea
    copy->pNext = nullptr;
    for (auto* chain = static_cast<const VkBaseInStructure*>(info.pNext); chain; chain = chain->pNext)
    {
-      if (chain->sType == VK_STRUCTURE_TYPE_DEDICATED_ALLOCATION_IMAGE_CREATE_INFO_NV)
+      if (chain->sType == VK_STRUCTURE_TYPE_DEDICATED_ALLOCATION_IMAGE_CREATE_INFO_NV || Utils::Vulkan::IsSkippedForImages(chain->sType))
          continue;
       if (chain->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)
          return nullptr;
@@ -375,7 +375,7 @@ std::string_view CheckInfo(const VkImageCreateInfo& info)
       return "it has no contents outside its passes";
    for (auto* chain = static_cast<const VkBaseInStructure*>(info.pNext); chain; chain = chain->pNext)
    {
-      if (chain->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO && chain->sType != VK_STRUCTURE_TYPE_DEDICATED_ALLOCATION_IMAGE_CREATE_INFO_NV)
+      if (chain->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO && chain->sType != VK_STRUCTURE_TYPE_DEDICATED_ALLOCATION_IMAGE_CREATE_INFO_NV && !Utils::Vulkan::IsSkippedForImages(chain->sType))
          return "it has an extension Luma can't repeat";
    }
    return {};

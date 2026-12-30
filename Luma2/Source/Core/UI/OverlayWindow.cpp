@@ -333,15 +333,16 @@ void DrawInteropRow(const Settings::Setting& setting, const std::array<bool, siz
    Widgets::SettingRow(display);
 }
 
-void DrawD3D11SettingsRow(const Settings::Setting& setting)
+void DrawApiSettingsRow(const Settings::Setting& setting, Api api)
 {
-   if (setting.key == Effects::SR::Keys::SR_PROVIDER.key)
+   if (api == Api::D3D11 && setting.key == Effects::SR::Keys::SR_PROVIDER.key)
       DrawInteropRow<Effects::SR::Provider>(setting, Effects::SR::GetD3D11InteropRequirements());
-   else if (setting.key == Effects::FG::Keys::FG_PROVIDER.key)
+   else if ((api == Api::D3D11 || api == Api::Vulkan) && setting.key == Effects::FG::Keys::FG_PROVIDER.key)
    {
       using Effects::FG::Provider;
       std::array<bool, size_t(Provider::Count)> required;
-      required.fill(true);
+      required.fill(api == Api::D3D11);
+      required[size_t(Provider::XeSSFG)] = true; // Intel has no Vulkan API for it
       DrawInteropRow<Provider>(setting, required);
    }
    else
@@ -378,8 +379,15 @@ void DrawSection(const SettingsSection& section, std::optional<bool> force_open,
             const std::string res = (sr.last_draw.render_width == sr.settings.output_width && sr.last_draw.render_height == sr.settings.output_height)
                ? std::format("{}x{}", sr.settings.output_width, sr.settings.output_height)
                : std::format("{}x{} -> {}x{}", sr.last_draw.render_width, sr.last_draw.render_height, sr.settings.output_width, sr.settings.output_height);
-            Widgets::Tag(std::format("{} {} Active ({})", Icons::SUCCESS, Effects::SR::GetTypeName(sr.active_provider), res), Tone::Success,
-               "Super Resolution ran on the last frame");
+            const bool ray_reconstruction = Effects::SR::RunsRayReconstruction(sr);
+            Widgets::Tag(std::format("{} {}{} Active ({})", Icons::SUCCESS, Effects::SR::GetTypeName(sr.active_provider), ray_reconstruction ? " Ray Reconstruction" : "", res),
+               Tone::Success, "Super Resolution ran on the last frame");
+            if (!ray_reconstruction && sr.active_provider == Effects::SR::Type::Dlss && Effects::SR::GetOptions().ray_reconstruction &&
+               Settings::Get(Effects::SR::Keys::SR_RAY_RECONSTRUCTION))
+            {
+               if (const std::string obstacle = Effects::SR::GetRayReconstructionObstacle(sr); !obstacle.empty())
+                  Widgets::Tag(std::format("{} Ray Reconstruction doesn't run: {}", Icons::WARNING, obstacle), Tone::Warning, "Plain DLSS runs instead");
+            }
          }
          else if (sr.active_provider == Effects::SR::Type::None)
          {
@@ -402,10 +410,7 @@ void DrawSection(const SettingsSection& section, std::optional<bool> force_open,
       DrawFgState(Effects::FG::GetRuntimeInfo());
    for (const Settings::Setting* setting : section.settings)
    {
-      if (api == Api::D3D11)
-         DrawD3D11SettingsRow(*setting);
-      else
-         Widgets::SettingRow(*setting);
+      DrawApiSettingsRow(*setting, api);
    }
    Widgets::EndSection();
 }

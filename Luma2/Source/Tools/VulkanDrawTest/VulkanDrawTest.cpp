@@ -926,11 +926,14 @@ int main(int argc, char** argv)
       draw_patched();
       for (size_t i = 0; i < patched_pipelines.size(); i++)
       {
-         if (i == ASYNC_SHADER && patched && !with_async)
+         constexpr size_t FLOOR_SHADER = 3; // Without the patch it isn't finite, which no comparison takes
+         if ((i == ASYNC_SHADER && patched && !with_async) || (i == FLOOR_SHADER && !patched))
             continue;
          compare_image(when + ", " + PATCHED_SHADERS[i], patched_readback.data + IMAGE_BYTES * i, FORMAT, 0.0005f, [&](uint32_t x, uint32_t y) {
             const float u = (float(x) + 0.5f) / TARGET_SIZE, v = (float(y) + 0.5f) / TARGET_SIZE;
             Color wanted = {u * 2.f - 0.5f, v * 2.f - 0.5f, 1.5f - u * 2.f, u + v - 0.5f};
+            if (i == FLOOR_SHADER && x < 4)
+               wanted = {INFINITY, 0.f, 0.f, INFINITY};
             for (size_t channel = 0; channel < 4 && patched; channel++)
             {
                float& value = wanted[channel];
@@ -940,7 +943,7 @@ int main(int argc, char** argv)
                case ASYNC_SHADER: value = std::clamp(value, 0.f, 1.f); break;
                case 1: value = std::floor(std::clamp(value, 0.f, 1.f) * 255.f + 0.5f) / 255.f; break;
                case 2: value = std::clamp(value, 0.f, channel == 3 ? 1.f : INFINITY); break;
-               case 3: value = std::max(value, 0.f); break;
+               case FLOOR_SHADER: value = std::clamp(value, 0.f, 65024.f); break;
                default: break;
                }
             }

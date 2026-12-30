@@ -79,6 +79,7 @@ struct FullscreenPass
    Image target; // One mip and layer. Its contents stay where nothing is drawn. Null for a pass that only has a depth.
    Image second_target; // Optional, of the same size
    DepthTarget depth; // Optional
+   bool clear = false; // First, in the viewport: the targets to zero, a depth that is written to 1
    // What the pixel shader writes itself, as a dispatch does (ComputePass). In D3D11 the registers start after the targets': a shader for both
    // APIs leaves u0 free.
    std::array<Image, MAX_OUTPUTS> outputs;

@@ -32,7 +32,7 @@ namespace {
 constexpr uint32_t VENDOR_AMD = 0x1002;
 constexpr uint32_t VENDOR_INTEL = 0x8086;
 
-constexpr std::array<std::string_view, size_t(Provider::Count)> PROVIDER_LABELS = {"Auto", "DLSS-G", "XeSS-FG", "FSR FG"};
+constexpr std::array<std::string_view, size_t(Provider::Count)> PROVIDER_LABELS = {"Auto", "DLSS-G", "FSR FG", "XeSS-FG"};
 constexpr std::array<std::string_view, 5> MULTIPLIER_LABELS = {"2x", "3x", "4x", "5x", "6x"};
 
 // Each backend's debug views: its setting's options, and what they are

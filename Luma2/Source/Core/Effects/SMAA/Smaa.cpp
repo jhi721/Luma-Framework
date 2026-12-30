@@ -31,7 +31,7 @@ void RegisterResources()
    using namespace Resources::Database;
    for (const std::string name : {"smaa_area_tex", "smaa_area_tex_sharp_u", "smaa_search_tex"})
       Register({.name_hash = Utils::Hash::Name(name), .name = name, .kind = Kind::Texture, .file = name + ".dds"});
-   for (const std::string name : {"smaa_edges", "smaa_weights", "smaa_source", "smaa_edge_source", "smaa_predication", "smaa_velocity"})
+   for (const std::string name : {"smaa_edges", "smaa_weights", "smaa_mask", "smaa_source", "smaa_edge_source", "smaa_predication", "smaa_velocity"})
       Register({.name_hash = Utils::Hash::Name(name), .name = name, .kind = Kind::RuntimeTexture, .invalidation = Invalidation::SwapchainResize | Invalidation::RenderResolutionChange | Invalidation::Idle});
    if (!features.t2x)
       return;
@@ -51,10 +51,15 @@ void RegisterShaders()
    std::vector<Define> edge;
    if (features.morphological_edges)
       edge.push_back({"SMAA_MORPHOLOGICAL_EDGE_SUPPRESSION", "1"});
-   if (features.edgeness_predication)
+   if (features.edgeness_predication || features.depth_predication)
    {
       edge.push_back({"SMAA_PREDICATION_EDGENESS", "1"});
       edge.push_back({"SMAA_PREDICATION_THRESHOLD", "0.5"});
+   }
+   if (features.depth_predication)
+   {
+      edge.push_back({"DEPTH_PREDICATION", "1"});
+      edge.push_back({"REVERSED_DEPTH", features.reversed_depth ? "true" : "false"});
    }
    const Shaders::Files::CustomShader shaders[] = {
       {.name = "SMAA_Edge_VS", .file = FILE, .target = "vs_5_0", .entry = "smaa_edge_detection_vs"},
@@ -85,7 +90,7 @@ void RegisterShaders()
 
 Resources::Database::CustomData Parameters(UINT width, UINT height, const Options& options, bool predication)
 {
-   return {width, height, predication ? 2.f : 1.f, float((options.edge_detection == EdgeDetection::Luma ? 1 : 0) | (options.gamma_encoded ? 2 : 0))};
+   return {width, height, predication ? options.predication_tolerance : 0.f, float((options.edge_detection == EdgeDetection::Luma ? 1 : 0) | (options.gamma_encoded ? 2 : 0))};
 }
 } // namespace SMAA
 } // namespace Effects

@@ -804,7 +804,7 @@ void TrackMappedMirror(ID3D11DeviceContext* context, ID3D11Resource* resource, U
 // Must run while the game's Map() pointer (mapped.pData) is still valid, before the native Unmap() invalidates it.
 void CommitMappedMirror(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT subresource)
 {
-   MappedMirrors* state = Hooks::Lifetime::GetState<MappedMirrors>(context);
+   MappedMirrors* state = Hooks::Lifetime::GetStateCached<MappedMirrors>(context);
    if (!state || state->entries.empty())
       return;
    for (size_t i = 0; i < state->entries.size(); i++)
@@ -822,7 +822,7 @@ void CommitMappedMirror(ID3D11DeviceContext* context, ID3D11Resource* resource, 
 // A game-owned Unmap may have invalidated pData; discard bookkeeping without reading it.
 void DiscardMappedMirror(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT subresource)
 {
-   MappedMirrors* state = Hooks::Lifetime::GetState<MappedMirrors>(context);
+   MappedMirrors* state = Hooks::Lifetime::GetStateCached<MappedMirrors>(context);
    if (!state || state->entries.empty())
       return;
    for (size_t i = 0; i < state->entries.size(); i++)

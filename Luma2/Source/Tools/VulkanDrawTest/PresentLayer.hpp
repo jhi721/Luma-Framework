@@ -3,6 +3,8 @@
 #include <chrono>
 #include <cstdint>
 
+#include <Windows.h>
+
 #include <vulkan/vulkan.h>
 
 // What PresentLayer.dll kept of a present
@@ -19,6 +21,16 @@ struct PresentedImage
 inline int64_t GetMicroseconds()
 {
    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// LUMA_TEST_PROBE: only this texel is kept, without a wait in the present, whose `returned` is then not before the GPU is done with the image. Else a
+// present waits for the copy of the whole image, which slows the frames and so changes their latency.
+constexpr uint32_t PROBE_TEXEL = 10; // Of both axes
+
+inline bool IsProbing()
+{
+   char text[4] = "";
+   return GetEnvironmentVariableA("LUMA_TEST_PROBE", text, sizeof(text)) != 0;
 }
 
 // The next `count` presents of images with the width are kept, instead of those of before

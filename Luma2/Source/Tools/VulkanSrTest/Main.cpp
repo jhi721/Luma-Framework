@@ -35,7 +35,7 @@ namespace {
 constexpr std::array EXPOSURES = {0.5f, 32.f}; // The right one of the scene, and another
 constexpr float PRE_EXPOSURE = 4.f; // Of Step::PreExposure's scene
 constexpr float SRGB_PRE_EXPOSURE = 1.f / 16.f; // Of Step::Srgb's
-constexpr RenderSizeRange DYNAMIC_RANGE = {{640, 360}, {960, 540}};
+constexpr Math::uint2 DYNAMIC_MIN = {640, 360};
 
 // Static, as Game::Vulkan::ShaderDraw needs them
 std::array<uint32_t, 1> scene_hash, taa_hash, compute_taa_hash; // Zero: another app's (Dxvk9SrTest.cpp's)
@@ -52,6 +52,13 @@ Frame frame;
 // Of Dxvk9SrTest.cpp, which DXVK records later, on a thread of its own
 std::mutex frames_mutex;
 std::deque<Frame> frames;
+
+// Of Step::Dynamic. DynamicTest.hpp has others.
+struct
+{
+   Math::uint2 max = {960, 540};
+   int32_t preset = 0;
+} dynamic;
 
 std::string errors;
 Step step = Step::Off;
@@ -126,7 +133,7 @@ DrawResult OnScene(const Game::Vulkan::Call& call)
       .near_plane = 0.1f,
       .far_plane = 1000.f,
       .camera_cut = frame.reset};
-   call.device_data->SetRenderRange(step == Step::Dynamic ? std::optional(DYNAMIC_RANGE) : std::nullopt);
+   call.device_data->SetRenderRange(step == Step::Dynamic ? std::optional(RenderSizeRange{DYNAMIC_MIN, dynamic.max}) : std::nullopt);
    call.device_data->SetRenderResolution(size, &camera);
    if (scene_hash[0] == 0) // Its TAA doesn't tag it again
       Database::TagBoundTarget(call.command_buffer, 0, Database::Sr::COLOR);
@@ -325,7 +332,7 @@ extern "C" __declspec(dllexport) void LumaSrTestStep(int value, int part)
    scenes = upscaled = refused = lost = 0;
    fsr_refusals = GetFsrRefusals();
    // NVIDIA's guide: J and K read the exposure, the others always make their own, and differ a little after a reset
-   Settings::Set(SR::Keys::SR_DLSS_PRESET, (step >= Step::Cut && step <= Step::NoExposure) || step == Step::PlainDepth || step == Step::Nested ? 4 : 0);
+   Settings::Set(SR::Keys::SR_DLSS_PRESET, (step >= Step::Cut && step <= Step::NoExposure) || step == Step::PlainDepth || step == Step::Nested ? 4 : (step == Step::Dynamic ? dynamic.preset : 0));
    using enum SR::Provider;
    if (!chosen)
       ReadChosen();
@@ -384,6 +391,12 @@ extern "C" __declspec(dllexport) void LumaSrTestChoose(const char* provider, int
 {
    chosen = std::string_view(provider) == "None" ? SR::Provider::None : FindProvider(provider);
    fsr4_model = model;
+}
+
+// The next Step::Dynamic
+extern "C" __declspec(dllexport) void LumaSrTestDynamic(uint32_t max_width, uint32_t max_height, int preset)
+{
+   dynamic = {.max = {max_width, max_height}, .preset = preset};
 }
 
 // How the frame's samples are moved (the image moves the other way), and its render resolution

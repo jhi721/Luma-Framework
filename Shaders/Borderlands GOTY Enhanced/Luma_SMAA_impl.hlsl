@@ -58,6 +58,7 @@ cbuffer SmaaMetricsCB : register(b1)
 // tex0 = colorTex (the same snapshot, filtered in linear light), tex1 = blendTex. Re-encode to the canvas' gamma, alpha 0 as the tonemap
 // wrote it, never T2x's velocity length.
 #define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR         1
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color = float4(linear_to_gamma(color.rgb, GCT_MIRROR), 0.0);
+#define SMAA_NEIGHBORHOOD_ENCODE(rgb)             linear_to_gamma(rgb, GCT_MIRROR)
+#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.a = 0.0;
 
 #include "../Includes/SMAA_Passes.hlsl"

@@ -279,8 +279,15 @@ public:
       request.reset();
       if (!is_presented)
          return {.generating = false};
-      const Adapters::PresentResult result = Adapters::EndFrame(xess, frame_id);
+      const Adapters::PresentResult result = Adapters::FinishFrame(xess, frame_id);
       return {.frames = result.frames, .generating = generates && result.generating};
+   }
+
+   void StartFrame(uint64_t frame_id) override
+   {
+      const std::scoped_lock lock(start_mutex);
+      if (is_presented)
+         D3D12::XeLL::Sleep(xess.xell, frame_id);
    }
 
    bool TurnOff() override
@@ -564,7 +571,12 @@ private:
          .hudless = get(HUDLESS),
          .ui = get(UI),
          .hdr = is_hdr};
+      std::unique_lock lock(start_mutex, std::defer_lock);
+      if (xess.xell.applied_mode != request->low_latency || xess.xell.applied_interval_us != request->config.GetOutputIntervalUs())
+         lock.lock(); // XeLL gets a new mode, which the game's thread can be sleeping by
       generates = Adapters::BeginFrame(xess, {.config = request->config, .inputs = inputs, .queue = objects.queue.Get(), .frame_id = request->frame_id, .low_latency = request->low_latency, .idle_reason = request->idle_reason});
+      if (lock)
+         lock.unlock();
       if (result = list->Close(); FAILED(result))
          return result;
       ID3D12CommandList* const lists[] = {list.Get()};
@@ -612,7 +624,8 @@ private:
    std::optional<FrameRequest> request;
    std::array<bool, TEXTURE_COUNT> has_texture = {}; // The slot's, of this frame
    bool generates = false;
-   bool is_presented = false;
+   std::atomic<bool> is_presented = false; // StartFrame can be on another thread
+   std::mutex start_mutex; // Held while XeLL sleeps: the presents only take it for a new mode
    std::string idle_reason;
    std::string failure; // Why it `failed`, for the next swapchain
 };

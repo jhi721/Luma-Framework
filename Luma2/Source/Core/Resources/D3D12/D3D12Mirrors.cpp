@@ -857,7 +857,7 @@ void D3D12::UpgradeResource(ID3D12Device* device, ID3D12Resource* resource, std:
 
 D3D12::Counters D3D12::GetCounters()
 {
-   return {Internal::entry_count.load(), Internal::sampler_count.load(), Internal::swapped_copies.load(), Internal::direct_writes.load(), Internal::converted_copies.load(),
+   return {Internal::entry_count.load(), Internal::sampler_count.load(), Internal::swapped_copies.Get(), Internal::direct_writes.load(), Internal::converted_copies.load(),
       Internal::unhandled_copies.load(), Internal::uav_clears.load(), Internal::unhandled_clears.load(), Internal::layout_resources.load(),
       Internal::reserved_resources.load(), Internal::aliasing_barriers.load(), Internal::in_place_converted_copies.load(), Internal::in_place_unhandled_copies.load(),
       Internal::in_place_unasked_placed.load(), Internal::in_place_unfit_placed.load()};

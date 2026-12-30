@@ -263,7 +263,7 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D12Graphi
 
    auto* retired = new RetiredContext{state.context, state.fn_destroy_context};
    ComPtr<IUnknown> holder;
-   holder.Attach(Hooks::Lifetime::CreateStateHolder(retired, [](void* p) {
+   holder.Attach(Hooks::Lifetime::CreateStateHolder(retired, nullptr, [](void* p, const void*) {
       auto* r = static_cast<RetiredContext*>(p);
       if (r->context && r->fn_destroy)
       {

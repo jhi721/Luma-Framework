@@ -6,7 +6,9 @@
 
 #if defined(LUMA_USE_NGX) && LUMA_USE_NGX
 #include <nvsdk_ngx.h>
+#include <nvsdk_ngx_defs_dlssd.h>
 #include <nvsdk_ngx_helpers.h>
+#include <nvsdk_ngx_helpers_dlssd_d3d.h>
 #endif
 
 namespace Luma {
@@ -17,6 +19,7 @@ int SelectPerfQualityMode([[maybe_unused]] NVSDK_NGX_Parameter* capabilities, [[
 {
 #if defined(LUMA_USE_NGX) && LUMA_USE_NGX
    constexpr int NUM_PERF_QUALITY_MODES = 6;
+   const auto get_optimal_settings = settings.ray_reconstruction ? &NGX_DLSSD_GET_OPTIMAL_SETTINGS : &NGX_DLSS_GET_OPTIMAL_SETTINGS;
    int quality_mode = int(NVSDK_NGX_PerfQuality_Value_Balanced);
    uint32_t best_delta = (std::numeric_limits<uint32_t>::max)();
    for (int i = 0; i < NUM_PERF_QUALITY_MODES; ++i)
@@ -25,7 +28,7 @@ int SelectPerfQualityMode([[maybe_unused]] NVSDK_NGX_Parameter* capabilities, [[
       float sharpness = 0.f;
       const auto value = static_cast<NVSDK_NGX_PerfQuality_Value>(i);
       const NVSDK_NGX_Result res =
-         NGX_DLSS_GET_OPTIMAL_SETTINGS(capabilities, settings.output_width, settings.output_height, value, &optimal_w, &optimal_h, &max_w, &max_h, &min_w, &min_h, &sharpness);
+         get_optimal_settings(capabilities, settings.output_width, settings.output_height, value, &optimal_w, &optimal_h, &max_w, &max_h, &min_w, &min_h, &sharpness);
       if (NVSDK_NGX_SUCCEED(res) && optimal_w != 0 && optimal_h != 0)
       {
          if (value == NVSDK_NGX_PerfQuality_Value_DLAA)
@@ -61,6 +64,15 @@ int SelectPerfQualityMode([[maybe_unused]] NVSDK_NGX_Parameter* capabilities, [[
 #endif
 }
 
+Math::uint2 GetCreateSize([[maybe_unused]] const SettingsData& settings)
+{
+#if defined(LUMA_USE_NGX) && LUMA_USE_NGX
+   if (settings.dynamic_resolution && (settings.render_preset == NVSDK_NGX_DLSS_Hint_Render_Preset_L || settings.render_preset == NVSDK_NGX_DLSS_Hint_Render_Preset_M))
+      return {settings.max_render_width, settings.max_render_height};
+#endif
+   return {settings.render_width, settings.render_height};
+}
+
 int BuildCreateFlags([[maybe_unused]] const SettingsData& settings)
 {
 #if defined(LUMA_USE_NGX) && LUMA_USE_NGX
@@ -75,6 +87,14 @@ int BuildCreateFlags([[maybe_unused]] const SettingsData& settings)
 void ApplyRuntimeParams([[maybe_unused]] NVSDK_NGX_Parameter* runtime_params, [[maybe_unused]] const SettingsData& settings)
 {
 #if defined(LUMA_USE_NGX) && LUMA_USE_NGX
+   if (settings.ray_reconstruction)
+   {
+      for (const char* const mode : {NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraQuality,
+              NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced,
+              NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance})
+         NVSDK_NGX_Parameter_SetUI(runtime_params, mode, settings.ray_reconstruction_preset);
+      return;
+   }
    auto preset = static_cast<NVSDK_NGX_DLSS_Hint_Render_Preset>(settings.render_preset);
    if (preset == NVSDK_NGX_DLSS_Hint_Render_Preset_Default && settings.dynamic_resolution)
       preset = NVSDK_NGX_DLSS_Hint_Render_Preset_K;
@@ -91,11 +111,13 @@ void ApplyRuntimeParams([[maybe_unused]] NVSDK_NGX_Parameter* runtime_params, [[
 
 int ComputeJitterPhases(const SettingsData& settings)
 {
+   constexpr int RAY_RECONSTRUCTION_PHASES = 32; // At least (its guide)
    const int base = GetDefaultJitterPhases();
    if (settings.render_height == 0 || settings.output_height == 0)
       return base;
    const float ratio = std::max(float(settings.output_height) / float(settings.render_height), 1.f);
-   return int(std::max(float(base), std::ceil(float(base) * ratio * ratio)));
+   const int phases = int(std::max(float(base), std::ceil(float(base) * ratio * ratio)));
+   return settings.ray_reconstruction ? std::max(phases, RAY_RECONSTRUCTION_PHASES) : phases;
 }
 } // namespace DlssCommon
 } // namespace SR

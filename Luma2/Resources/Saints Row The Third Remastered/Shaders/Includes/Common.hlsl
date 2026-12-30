@@ -28,7 +28,7 @@ float SRTTR_Bayer(uint2 pixel)
 // (UI_DRAW_TYPE 2), in SDR on HDR too.
 void SRTTR_DitherOutput(inout float3 color, float2 uv)
 {
-   if (SRTTR_LUMA_DITHER)
+   [branch] if (SRTTR_LUMA_DITHER)
    {
       ApplyOutputDithering(color, uv, true, LumaSettings.DisplayMode != 0, LumaSettings.UIPaperWhiteNits);
    }

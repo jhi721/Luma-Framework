@@ -1,0 +1,25 @@
+# The color of RecipesOutputPS halved at the end of the shader, whatever wrote it, and an output at location 1, which has no attachment
+version: 1
+meta:
+  name: Output
+  default_enabled: false
+steps:
+  - kind: apply_rule
+    name: find
+    rule:
+      match: { opcode: FMul, operands: [{}, { constant: 9 }] }
+  - kind: add_resource
+    name: add
+    outputs:
+      - { handle: color, location: 0 }
+      - { handle: discarded, location: 1, vector_size: 2 }
+  - kind: apply_rule
+    name: at_the_end
+    match_mode: match_all
+    rewrite_mode: before
+    rule:
+      match: { opcode: Return, entry_point: true }
+      emit:
+        - { opcode: StoreOutput, operands: [{ handle: discarded }, { constant: [1, 2] }] }
+        - { name: drawn, opcode: LoadOutput, operands: [{ handle: color, components: xyz }] }
+        - { opcode: StoreOutput, operands: [{ handle: color, components: xyz }, { opcode: FMul, operands: [{ capture: drawn }, { constant: 0.5 }] }] }

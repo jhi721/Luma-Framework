@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <format>
 #include <memory>
@@ -16,7 +17,9 @@
 #include "Effects/MotionVectors/Vulkan/VulkanMotionVectorsModule.hpp"
 #include "Fakes.hpp"
 #include "Game/Vulkan/VulkanCommandEvents.hpp"
+#include "Hooks/Vulkan/VulkanAddressExtension.hpp"
 #include "Hooks/Vulkan/VulkanDetours.hpp"
+#include "Hooks/Vulkan/VulkanRequirements.hpp"
 #include "Log/Log.hpp"
 #include "Resources/Vulkan/VulkanLiveUpgrades.hpp"
 #include "Resources/Vulkan/VulkanSamplers.hpp"
@@ -26,6 +29,7 @@
 #include "Shaders/Vulkan/VulkanVariants.hpp"
 #include "Tracking/Vulkan/VulkanCommands.hpp"
 #include "Tracking/Vulkan/VulkanPasses.hpp"
+#include "Utils/Vulkan/VulkanChain.hpp"
 #if DEVELOPMENT
 #include "Profile/HitchRecorder.hpp"
 #include "Trace/Vulkan/VulkanMemoryStats.hpp"
@@ -83,6 +87,8 @@ Answer TakeAnswer(uint32_t count = 1)
 
 // `game`: the marks each one adds to the game's flags show whose version the driver got
 constexpr uint32_t GAME = 1, EVENT = 2, SCALED = 4, PATCHED_POSITION = 8, PATCHED_INLINE = 16;
+constexpr uint32_t SPIRV_MAGIC = 0x07230203;
+constexpr size_t EXTENSION_VENDOR = 7 * sizeof(uint32_t); // In the bytes of MakeAddressCode
 constexpr VkFormat UPGRADED = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat GAME_FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr VkImageUsageFlags READABLE = VK_IMAGE_USAGE_TRANSFER_SRC_BIT, COPYABLE = VK_IMAGE_USAGE_TRANSFER_DST_BIT, GAME_USAGE = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
@@ -118,11 +124,31 @@ void Destroy(std::string_view name, Handle handle)
    Tell("driver.{}({})", name, Id(handle));
 }
 
+// A module that names SPV_EXT_physical_storage_buffer or SPV_KHR_physical_storage_buffer, as shaders with buffer addresses do
+std::vector<uint32_t> MakeAddressCode(std::string_view name)
+{
+   std::vector<uint32_t> code = {SPIRV_MAGIC, 0x10300, 0, 1, 0, 9 << 16 | 10, 0, 0, 0, 0, 0, 0, 0, 0, 3 << 16 | 14, 5348, 1};
+   std::memcpy(&code[6], name.data(), name.size());
+   return code;
+}
+
+// The first number, or whose extension a module of MakeAddressCode names
+std::string ShowCode(const uint32_t* code)
+{
+   return code[0] == SPIRV_MAGIC ? std::string(reinterpret_cast<const char*>(code) + EXTENSION_VENDOR, 3) : std::to_string(code[0]);
+}
+
+std::string ShowStage(const VkPipelineShaderStageCreateInfo& stage)
+{
+   const auto* const code = Utils::Vulkan::FindInChain<VkShaderModuleCreateInfo>(stage.pNext, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+   return std::to_string(stage.flags) + (code && code->pCode[0] == SPIRV_MAGIC ? ":" + ShowCode(code->pCode) : "");
+}
+
 std::string ShowMarks(const VkGraphicsPipelineCreateInfo& info)
 {
    std::string marks = std::to_string(info.flags);
    for (uint32_t i = 0; i < info.stageCount; i++)
-      marks += std::format("/{}", info.pStages[i].flags);
+      marks += "/" + ShowStage(info.pStages[i]);
    return info.pDynamicState ? marks + "d" : marks;
 }
 
@@ -130,14 +156,14 @@ void SetDriver()
 {
    Hooks::Vulkan::DeviceFunctions& functions = device.functions;
    functions.CreateShaderModule = [](VkDevice, const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks*, VkShaderModule* module) {
-      return Create("CreateShaderModule", module, std::format("{} of {}", *info->pCode, info->codeSize));
+      return Create("CreateShaderModule", module, std::format("{} of {}", ShowCode(info->pCode), info->codeSize));
    };
    functions.DestroyShaderModule = [](VkDevice, VkShaderModule module, const VkAllocationCallbacks*) { Destroy("DestroyShaderModule", module); };
    functions.GetShaderModuleCreateInfoIdentifierEXT = [](VkDevice, const VkShaderModuleCreateInfo* info, VkShaderModuleIdentifierEXT* identifier) {
       identifier->identifierSize = 2;
       identifier->identifier[0] = 'i';
       identifier->identifier[1] = 'd';
-      Tell("driver.GetIdentifier({})", *info->pCode);
+      Tell("driver.GetIdentifier({})", ShowCode(info->pCode));
    };
    functions.CreateGraphicsPipelines = [](VkDevice, VkPipelineCache, uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks*, VkPipeline* pipelines) {
       std::string marks;
@@ -148,7 +174,7 @@ void SetDriver()
    functions.CreateComputePipelines = [](VkDevice, VkPipelineCache, uint32_t count, const VkComputePipelineCreateInfo* infos, const VkAllocationCallbacks*, VkPipeline* pipelines) {
       std::string marks;
       for (uint32_t i = 0; i < count; i++)
-         marks += std::format("{}{}/{}", i ? "," : "", infos[i].flags, infos[i].stage.flags);
+         marks += std::format("{}{}/{}", i ? "," : "", infos[i].flags, ShowStage(infos[i].stage));
       return CreateSeveral("CreateComputePipelines", count, pipelines, marks);
    };
    functions.DestroyPipeline = [](VkDevice, VkPipeline pipeline, const VkAllocationCallbacks*) { Destroy("DestroyPipeline", pipeline); };
@@ -161,7 +187,7 @@ void SetDriver()
    functions.CreateShadersEXT = [](VkDevice, uint32_t count, const VkShaderCreateInfoEXT* infos, const VkAllocationCallbacks*, VkShaderEXT* shaders) {
       std::string codes;
       for (uint32_t i = 0; i < count; i++)
-         codes += std::format("{}{}", i ? "," : "", *static_cast<const uint32_t*>(infos[i].pCode));
+         codes += std::format("{}{}", i ? "," : "", ShowCode(static_cast<const uint32_t*>(infos[i].pCode)));
       return CreateSeveral("CreateShadersEXT", count, shaders, codes);
    };
    functions.DestroyShaderEXT = [](VkDevice, VkShaderEXT shader, const VkAllocationCallbacks*) { Destroy("DestroyShaderEXT", shader); };
@@ -219,11 +245,11 @@ void SetEvents()
    };
    events.on_init_graphics_pipeline = [](VkDevice, const VkGraphicsPipelineCreateInfo& info, const auto&, VkPipeline pipeline) { TellEvent("init_graphics({}, {})", ShowMarks(info), Id(pipeline)); };
    events.on_init_compute_pipeline = [](VkDevice, const VkComputePipelineCreateInfo& info, uint32_t, VkPipeline pipeline) {
-      TellEvent("init_compute({}/{}, {})", info.flags, info.stage.flags, Id(pipeline));
+      TellEvent("init_compute({}/{}, {})", info.flags, ShowStage(info.stage), Id(pipeline));
    };
    events.on_destroy_pipeline = [](VkDevice, VkPipeline pipeline) { TellEvent("destroy_pipeline({})", Id(pipeline)); };
    events.on_init_shader_object = [](VkDevice, const VkShaderCreateInfoEXT& info, uint32_t hash, VkShaderEXT shader) {
-      TellEvent("init_object({}, {}, {})", *static_cast<const uint32_t*>(info.pCode), hash, Id(shader));
+      TellEvent("init_object({}, {}, {})", ShowCode(static_cast<const uint32_t*>(info.pCode)), hash, Id(shader));
    };
    events.on_destroy_shader_object = [](VkDevice, VkShaderEXT shader) { TellEvent("destroy_object({})", Id(shader)); };
 }
@@ -232,6 +258,39 @@ void SetEvents()
 // ---- The features. The names are short, a `dev.` one is of Development builds. ----
 
 namespace Luma {
+namespace Hooks {
+namespace Vulkan {
+bool WantsUpscalerFeatures()
+{
+   return true;
+}
+
+std::shared_ptr<DeviceDispatch> FindDevice(const void*)
+{
+   return {std::shared_ptr<void>(), &device};
+}
+
+VkResult VKAPI_CALL DetourAllocateMemory(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory*)
+{
+   return VK_SUCCESS;
+}
+
+VkDeviceAddress VKAPI_CALL DetourGetBufferDeviceAddress(VkDevice, const VkBufferDeviceAddressInfo*)
+{
+   return 0;
+}
+} // namespace Vulkan
+} // namespace Hooks
+
+namespace Handlers {
+namespace Vulkan {
+bool ReportsLostDevice()
+{
+   return false;
+}
+} // namespace Vulkan
+} // namespace Handlers
+
 namespace Log {
 void Write(Level level, std::string_view)
 {
@@ -243,7 +302,9 @@ namespace Utils {
 namespace Hash {
 uint32_t CRC32(std::span<const uint8_t> data, uint32_t)
 {
-   return data[0] + 1000;
+   // Of a module of MakeAddressCode: tells whose extension was hashed
+   const bool names_extension = data.size() > EXTENSION_VENDOR && data[0] == uint8_t(SPIRV_MAGIC);
+   return data[names_extension ? EXTENSION_VENDOR : 0] + 1000;
 }
 } // namespace Hash
 } // namespace Utils
@@ -262,7 +323,7 @@ namespace Variants {
 namespace Vulkan {
 void OnCreateModule(const DeviceDispatch&, VkShaderModule, const VkShaderModuleCreateInfo& info)
 {
-   Tell("variants.module({})", *info.pCode);
+   Tell("variants.module({})", ShowCode(info.pCode));
 }
 
 bool KeepModule(const DeviceDispatch&, VkShaderModule module, const VkAllocationCallbacks*)
@@ -273,7 +334,7 @@ bool KeepModule(const DeviceDispatch&, VkShaderModule module, const VkAllocation
 
 void OnIdentifyModule(const DeviceDispatch&, std::string_view name, const VkShaderModuleCreateInfo& info)
 {
-   Tell("variants.identify({}, {})", name, *info.pCode);
+   Tell("variants.identify({}, {})", name, ShowCode(info.pCode));
 }
 
 void OnCreatePipeline(const DeviceDispatch&, VkPipeline pipeline, const VkGraphicsPipelineCreateInfo& info)
@@ -283,7 +344,7 @@ void OnCreatePipeline(const DeviceDispatch&, VkPipeline pipeline, const VkGraphi
 
 void OnCreatePipeline(const DeviceDispatch&, VkPipeline pipeline, const VkComputePipelineCreateInfo& info)
 {
-   Tell("variants.compute({}/{}, {})", info.flags, info.stage.flags, Id(pipeline));
+   Tell("variants.compute({}/{}, {})", info.flags, ShowStage(info.stage), Id(pipeline));
 }
 
 void OnDestroyPipeline(const DeviceDispatch&, VkPipeline)
@@ -342,7 +403,7 @@ bool KeepRenderPass(const DeviceDispatch&, VkRenderPass pass, const VkAllocation
 namespace ShaderObjects {
 void OnCreate(const DeviceDispatch&, VkShaderEXT shader, const VkShaderCreateInfoEXT& info)
 {
-   Tell("variants.object({}, {})", *static_cast<const uint32_t*>(info.pCode), Id(shader));
+   Tell("variants.object({}, {})", ShowCode(static_cast<const uint32_t*>(info.pCode)), Id(shader));
 }
 
 void OnDestroy(const DeviceDispatch&, VkShaderEXT)
@@ -359,7 +420,7 @@ namespace MotionVectors {
 namespace Vulkan {
 std::vector<uint32_t> PatchShader(const DeviceDispatch&, std::span<const uint32_t> game_code, std::span<const uint32_t> code)
 {
-   Tell("motion.patch({}, {})", game_code[0], code[0]);
+   Tell("motion.patch({}, {})", ShowCode(game_code.data()), ShowCode(code.data()));
    return fake.patches ? std::vector<uint32_t>{code[0] + 100, 0, 0} : std::vector<uint32_t>();
 }
 
@@ -469,7 +530,7 @@ void RemoveImageView(const DeviceDispatch&, VkImageView view)
 
 std::vector<uint32_t> PatchShader(DeviceState&, std::span<const uint32_t> code)
 {
-   Tell("upgrades.patch({})", code[0]);
+   Tell("upgrades.patch({})", ShowCode(code.data()));
    return fake.patches ? std::vector<uint32_t>{code[0] + 10, 0} : std::vector<uint32_t>();
 }
 
@@ -599,7 +660,7 @@ const VkShaderModuleCreateInfo* GetInlineCode(const VkPipelineShaderStageCreateI
 
 void AddModule(Objects&, VkShaderModule, const VkShaderModuleCreateInfo& info)
 {
-   Tell("track.module({})", *info.pCode);
+   Tell("track.module({})", ShowCode(info.pCode));
 }
 
 void RemoveModule(Objects&, VkShaderModule)
@@ -609,7 +670,7 @@ void RemoveModule(Objects&, VkShaderModule)
 
 void AddIdentifier(Objects&, std::string_view name, const VkShaderModuleCreateInfo& info)
 {
-   Tell("track.identifier({}, {})", name, *info.pCode);
+   Tell("track.identifier({}, {})", name, ShowCode(info.pCode));
 }
 
 void AddPipeline(Objects& objects, VkPipeline pipeline, const VkGraphicsPipelineCreateInfo& info, bool dynamic_rects)
@@ -621,7 +682,7 @@ void AddPipeline(Objects& objects, VkPipeline pipeline, const VkGraphicsPipeline
 void AddPipeline(Objects& objects, VkPipeline pipeline, const VkComputePipelineCreateInfo& info)
 {
    objects.pipelines.Add(pipeline, std::make_shared<Pipeline>());
-   Tell("track.compute({}/{}, {})", info.flags, info.stage.flags, Id(pipeline));
+   Tell("track.compute({}/{}, {})", info.flags, ShowStage(info.stage), Id(pipeline));
 }
 
 void RemovePipeline(Objects&, VkPipeline)
@@ -641,7 +702,7 @@ void AddSetLayout(const DeviceDispatch&, VkDescriptorSetLayout, const VkDescript
 
 void AddShaderObject(Objects&, VkShaderEXT shader, const VkShaderCreateInfoEXT& info)
 {
-   Tell("track.object({}, {})", *static_cast<const uint32_t*>(info.pCode), Id(shader));
+   Tell("track.object({}, {})", ShowCode(static_cast<const uint32_t*>(info.pCode)), Id(shader));
 }
 
 void RemoveShaderObject(Objects&, VkShaderEXT)
@@ -1061,6 +1122,70 @@ void TestShaderObjects()
    ExpectCalls("destroyed shader object, Luma's", "driver.DestroyShaderEXT(7)");
 }
 
+// The driver has the KHR version of the buffer addresses where the game turned the EXT one on. Only the driver gets the shaders with its name: all that
+// hashes, dumps or replaces them gets the game's.
+void TestRenamedShaders()
+{
+   using namespace Hooks::Vulkan;
+   const std::vector<uint32_t> game = MakeAddressCode("SPV_EXT_physical_storage_buffer"), code = game;
+   const VkShaderModuleCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = code.size() * sizeof(uint32_t), .pCode = code.data()};
+   VkShaderModule module = VK_NULL_HANDLE;
+   Set({});
+   RenameShaderExtensions(DEVICE);
+   ExpectResult("module, the device has the game's extension", DetourCreateShaderModule(DEVICE, &info, nullptr, &module), VK_SUCCESS,
+      "upgrades.patch(EXT) motion.patch(EXT, EXT) driver.CreateShaderModule(EXT of 68) track.module(EXT) variants.module(EXT) event.create_shader(4, 1069)");
+
+   device.creation.replaces_address_extension = true;
+   RenameShaderExtensions(DEVICE);
+   Set({});
+   ExpectResult("renamed module", DetourCreateShaderModule(DEVICE, &info, nullptr, &module), VK_SUCCESS,
+      "upgrades.patch(EXT) motion.patch(EXT, EXT) driver.CreateShaderModule(KHR of 68) track.module(EXT) variants.module(EXT) event.create_shader(4, 1069)");
+   Set({.is_luma = true});
+   ExpectResult("renamed module, Luma's", DetourCreateShaderModule(DEVICE, &info, nullptr, &module), VK_SUCCESS, "driver.CreateShaderModule(KHR of 68)");
+   const uint32_t plain_code[] = {1};
+   const VkShaderModuleCreateInfo plain = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof(plain_code), .pCode = plain_code};
+   Set({}, false);
+   ExpectResult("module without the extension", DetourCreateShaderModule(DEVICE, &plain, nullptr, &module), VK_SUCCESS,
+      "driver.CreateShaderModule(1 of 4) variants.module(1) event.create_shader(4, 1001)");
+   VkShaderModuleIdentifierEXT identifier = {};
+   Set({});
+   DetourGetShaderModuleCreateInfoIdentifierEXT(DEVICE, &info, &identifier);
+   ExpectCalls("renamed identifier", "upgrades.patch(EXT) motion.patch(EXT, EXT) driver.GetIdentifier(KHR) track.identifier(id, EXT) variants.identify(id, EXT)");
+
+   const VkShaderCreateInfoEXT object = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT, .stage = VK_SHADER_STAGE_VERTEX_BIT, .codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT, .codeSize = info.codeSize, .pCode = code.data()};
+   VkShaderEXT shader = VK_NULL_HANDLE;
+   Set({});
+   ExpectResult("renamed shader object", DetourCreateShadersEXT(DEVICE, 1, &object, nullptr, &shader), VK_SUCCESS,
+      "upgrades.patch(EXT) driver.CreateShadersEXT(KHR) track.object(EXT, 10) variants.object(EXT, 10) event.create_shader(0, 1069) event.init_object(EXT, 1069, 10)");
+
+   // Code in the stages, not followed: with the changes of this device alone
+   VkPipelineShaderStageCreateInfo stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &info, .stage = VK_SHADER_STAGE_VERTEX_BIT};
+   const VkGraphicsPipelineCreateInfo graphics = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .flags = GAME, .stageCount = 1, .pStages = &stage};
+   VkPipeline pipeline = VK_NULL_HANDLE;
+   Set({}, false);
+   ExpectResult("graphics with renamed code", CreateAsGame(&DetourCreateGraphicsPipelines, 1, &graphics, &pipeline), VK_SUCCESS,
+      "event.create_shader(0, 1069) driver.CreateGraphicsPipelines(1/0:KHR) variants.graphics(1/0:EXT, 10)");
+   VkComputePipelineCreateInfo compute = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .flags = GAME, .stage = stage};
+   compute.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+   Set({}, false);
+   ExpectResult("compute with renamed code", CreateAsGame(&DetourCreateComputePipelines, 1, &compute, &pipeline), VK_SUCCESS,
+      "event.create_shader(5, 1069) driver.CreateComputePipelines(1/0:KHR) variants.compute(1/0:EXT, 10)");
+   if (code != game || stage.pNext != &info)
+      Fail("renamed shaders", "the game's own changed");
+
+   // Where it stays, told once
+   const VkRayTracingPipelineCreateInfoKHR rays = {.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR, .stageCount = 1, .pStages = &stage};
+   const auto create_rays = [&] { return DetourCreateRayTracingPipelinesKHR(DEVICE, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &rays, nullptr, &pipeline); };
+   Set({}, false);
+   ExpectResult("rays with code in the stages", create_rays(), VK_SUCCESS, std::format("log{} driver.CreateRayTracingPipelines()", int(Log::Level::Warning)));
+   Set({}, false);
+   ExpectResult("rays with code in the stages, again", create_rays(), VK_SUCCESS, "driver.CreateRayTracingPipelines()");
+
+   device.creation.replaces_address_extension = false;
+   SetDriver();
+}
+
 void TestImages()
 {
    using namespace Hooks::Vulkan;
@@ -1217,6 +1342,7 @@ int main()
    TestOtherPipelines();
    TestLayouts();
    TestShaderObjects();
+   TestRenamedShaders();
    TestImages();
    TestViews();
    TestPasses();

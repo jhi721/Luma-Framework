@@ -122,6 +122,14 @@ public:
    // Around Present. Returns whether it generates.
    virtual bool BeginFrame(const FrameRequest& frame) = 0;
    virtual PresentResult EndFrame(uint64_t frame_id) = 0;
+
+   // What the next frame waits for before it starts: the frame rate limit, the provider's own sleep, then its simulation start. After EndFrame, or on
+   // the game's thread at any time while there is a swapchain (LowLatency::StartGameFrame), but never on two threads at once.
+   virtual void StartFrame(uint64_t) {}
+
+   // Development: from a frame's start to the GPU's end by the provider's own latency reduction, 0 when it isn't known
+   virtual double GetLatencyMs() const { return 0.0; }
+
    // Until the next BeginFrame. Its own queues and threads are done with the inputs of the presents without a semaphore (PresentResult) then.
    virtual bool TurnOff() = 0;
 };

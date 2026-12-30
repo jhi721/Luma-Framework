@@ -47,6 +47,7 @@ using D3D12::NO_TABLE;
 using D3D12::TextureEntriesBySlot;
 
 constexpr uint64_t CHUNK_SIZE = 256 * 1024;
+constexpr uint64_t MAX_BLOCK_SIZE = 16 * 1024;
 constexpr uint64_t CBV_ALIGNMENT = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 // Each layout has its own range of the tail's fixed section
 constexpr uint32_t FIXED_TABLES = HeapTail::D3D12::FIXED_SIZE / Bindings::D3D12_TEXTURE_REGISTERS;
@@ -128,9 +129,19 @@ struct RootArg
    uint64_t value = 0; // GPU descriptor handle ptr or GPU VA
 };
 
+// The part of a chunk one list writes its cbuffers into, without a lock
+struct UploadBlock
+{
+   std::byte* mapped = nullptr;
+   D3D12_GPU_VIRTUAL_ADDRESS address = 0;
+   uint64_t left = 0;
+   uint64_t taken = 0; // Of the chunks, since the list was reset
+};
+
 struct CommandListBindingState
 {
    DeviceResources* device_resources = nullptr;
+   UploadBlock block;
    WriteTarget target;
    bool found = false;
    bool bundle = false; // Inherits its root arguments: the list that runs it binds Luma's
@@ -205,24 +216,40 @@ bool NewChunk(ID3D12Device* device, DeviceResources& device_resources)
    return true;
 }
 
-// `write` fills the `size` bytes at the address returned, 0 if there's no memory. The list holds the chunk until it executed.
-template <typename Write>
-D3D12_GPU_VIRTUAL_ADDRESS UploadBytes(ID3D12GraphicsCommandList* command_list, const CommandListBindingState& bindings, uint32_t size, Write&& write)
+// As much as the list took so far, `size` at least: a list with one upload wastes nothing, one with hundreds locks a few times.
+// The list holds the chunk until it executed.
+bool TakeUploadBlock(ID3D12GraphicsCommandList* command_list, CommandListBindingState& bindings, uint64_t size)
 {
    DeviceResources& device_resources = *bindings.device_resources;
-   const uint64_t aligned = (uint64_t(size) + CBV_ALIGNMENT - 1) / CBV_ALIGNMENT * CBV_ALIGNMENT;
+   UploadBlock& block = bindings.block;
+   const uint64_t wanted = std::max(size, std::min(block.taken, MAX_BLOCK_SIZE));
    std::scoped_lock lock(device_resources.mutex);
    if (device_resources.released)
-      return 0;
-   if ((!device_resources.chunk || device_resources.chunk->used + aligned > CHUNK_SIZE) && !NewChunk(std::get<ID3D12Device*>(bindings.target.device), device_resources))
-      return 0;
+      return false;
+   if ((!device_resources.chunk || device_resources.chunk->used + wanted > CHUNK_SIZE) && !NewChunk(std::get<ID3D12Device*>(bindings.target.device), device_resources))
+      return false;
    Chunk& chunk = *device_resources.chunk;
    if (!Hooks::Lifetime::D3D12::Reference(command_list, chunk.object))
+      return false;
+   block = {.mapped = chunk.mapped + chunk.used, .address = chunk.address + chunk.used, .left = wanted, .taken = block.taken + wanted};
+   chunk.used += wanted;
+   ring_bytes += wanted;
+   return true;
+}
+
+// `write` fills the `size` bytes at the address returned, 0 if there's no memory
+template <typename Write>
+D3D12_GPU_VIRTUAL_ADDRESS UploadBytes(ID3D12GraphicsCommandList* command_list, CommandListBindingState& bindings, uint32_t size, Write&& write)
+{
+   const uint64_t aligned = (uint64_t(size) + CBV_ALIGNMENT - 1) / CBV_ALIGNMENT * CBV_ALIGNMENT;
+   UploadBlock& block = bindings.block;
+   if (block.left < aligned && !TakeUploadBlock(command_list, bindings, aligned))
       return 0;
-   write(std::span(chunk.mapped + chunk.used, size));
-   const D3D12_GPU_VIRTUAL_ADDRESS address = chunk.address + chunk.used;
-   chunk.used += aligned;
-   ring_bytes += aligned;
+   write(std::span(block.mapped, size));
+   const D3D12_GPU_VIRTUAL_ADDRESS address = block.address;
+   block.mapped += aligned;
+   block.address += aligned;
+   block.left -= aligned;
    return address;
 }
 
@@ -706,6 +733,7 @@ void D3D12::ForgetList(ID3D12GraphicsCommandList* command_list)
       // A list starts empty, as a D3D11 command list boundary
       for (Database::Upload& upload : bindings->uploads)
          upload.done = false;
+      bindings->block = {};
       bindings->addresses = {};
       bindings->luma_parameter = {UINT32_MAX, UINT32_MAX};
       bindings->set = {};

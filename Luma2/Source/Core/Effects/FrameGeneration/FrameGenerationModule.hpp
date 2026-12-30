@@ -20,8 +20,8 @@ enum class Provider : uint8_t
 {
    Auto,
    DlssG,
-   XeSSFG,
    FsrFg,
+   XeSSFG,
    Count,
    Off, // Not one of its options: Luma.FrameGeneration.Enabled is off
 };

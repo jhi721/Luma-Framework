@@ -106,6 +106,8 @@ std::optional<Capabilities> Load(XeSSProvider& provider, ID3D12Device* device);
 SwapchainResult CreateSwapchain(XeSSProvider& provider, const SwapchainRequest& request);
 bool BeginFrame(XeSSProvider& provider, const FrameRequest& frame);
 PresentResult EndFrame(XeSSProvider& provider, uint64_t frame_id);
+// EndFrame without the sleep before the next frame
+PresentResult FinishFrame(XeSSProvider& provider, uint64_t frame_id);
 bool Suspend(XeSSProvider& provider);
 bool Unload(XeSSProvider& provider);
 const Capabilities& GetCapabilities(const XeSSProvider& provider);

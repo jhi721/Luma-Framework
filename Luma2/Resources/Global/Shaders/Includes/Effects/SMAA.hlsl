@@ -614,6 +614,14 @@ float3 SMAAGatherNeighbours(float2 texcoord,
 }
 
 /**
+ * Luma: the edge-ness of a pixel (SMAA_PREDICATION_EDGENESS). Override it to compute it from what 'predicationTex' holds (e.g.
+ * depth): only the pixels with some color difference ask for it, so that is cheaper than a pass writing it for the whole screen.
+ */
+#ifndef SMAA_PREDICATION_EDGENESS_SAMPLE
+#define SMAA_PREDICATION_EDGENESS_SAMPLE(tex, texcoord) SMAASamplePoint(tex, texcoord).r
+#endif
+
+/**
  * Adjusts the threshold by means of predication.
  */
 float2 SMAACalculatePredicatedThreshold(float2 texcoord,
@@ -622,7 +630,7 @@ float2 SMAACalculatePredicatedThreshold(float2 texcoord,
     #if SMAA_PREDICATION_EDGENESS
     // Luma: the predication texture is already an edge-ness of the pixel's left and top edges ("DepthEdges.hlsl"), so its value is
     // the test: differencing it against the neighbors cancels along staircases, where the neighbor is marked too (for its other axis)
-    float2 edges = step(SMAA_PREDICATION_THRESHOLD, SMAASamplePoint(predicationTex, texcoord).rr);
+    float2 edges = step(SMAA_PREDICATION_THRESHOLD, SMAA_PREDICATION_EDGENESS_SAMPLE(predicationTex, texcoord)).xx;
     #else
     float3 neighbours = SMAAGatherNeighbours(texcoord, offset, SMAATexturePass2D(predicationTex));
     #ifdef SMAA_PREDICATION_RELATIVE_DEPTH
@@ -733,6 +741,11 @@ float2 SMAALumaEdgeDetectionPS(float2 texcoord,
 #if !SMAA_WRITE_EMPTY_EDGES
     if (dot(edges, float2(1.0, 1.0)) == 0.0)
         discard;
+#else
+    // Luma: as in the color edge detection
+    SMAA_BRANCH
+    if (dot(edges, float2(1.0, 1.0)) == 0.0)
+        return edges;
 #endif
 
     // Calculate right and bottom deltas:
@@ -775,13 +788,6 @@ float2 SMAAColorEdgeDetectionPS(float2 texcoord,
                                 , SMAATexture2D(predicationTex)
                                 #endif
                                 ) {
-    // Calculate the threshold:
-    #if SMAA_PREDICATION
-    float2 threshold = SMAACalculatePredicatedThreshold(texcoord, offset, predicationTex);
-    #else
-    float2 threshold = float2(SMAA_THRESHOLD, SMAA_THRESHOLD);
-    #endif
-
     // Calculate color deltas:
     float4 delta;
     float3 C = SMAA_COLOR_EDGE_SAMPLE(colorTex, texcoord);
@@ -794,6 +800,23 @@ float2 SMAAColorEdgeDetectionPS(float2 texcoord,
     t = abs(C - Ctop);
     delta.y = max(max(t.r, t.g), t.b);
 
+    // Calculate the threshold:
+    #if SMAA_PREDICATION
+    // Luma: the predication only lowers the threshold, so a pixel below the lowest one has no edge whatever its predication is.
+    // That is most of the image, which then doesn't fetch it.
+#if !SMAA_WRITE_EMPTY_EDGES
+    if (max(delta.x, delta.y) < SMAA_PREDICATION_SCALE * SMAA_THRESHOLD * (1.0 - SMAA_PREDICATION_STRENGTH))
+        discard;
+#else
+    SMAA_BRANCH
+    if (max(delta.x, delta.y) < SMAA_PREDICATION_SCALE * SMAA_THRESHOLD * (1.0 - SMAA_PREDICATION_STRENGTH))
+        return float2(0.0, 0.0);
+#endif
+    float2 threshold = SMAACalculatePredicatedThreshold(texcoord, offset, predicationTex);
+    #else
+    float2 threshold = float2(SMAA_THRESHOLD, SMAA_THRESHOLD);
+    #endif
+
     // We do the usual threshold:
     float2 edges = step(threshold, delta.xy);
 
@@ -801,6 +824,11 @@ float2 SMAAColorEdgeDetectionPS(float2 texcoord,
 #if !SMAA_WRITE_EMPTY_EDGES
     if (dot(edges, float2(1.0, 1.0)) == 0.0)
         discard;
+#else
+    // Luma: the rest only takes edges away, and most pixels have none
+    SMAA_BRANCH
+    if (dot(edges, float2(1.0, 1.0)) == 0.0)
+        return edges;
 #endif
 
     // Calculate right and bottom deltas:

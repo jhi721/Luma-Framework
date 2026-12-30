@@ -46,6 +46,8 @@
     <LumaNGXLibName Condition="'$(LumaDebugConfiguration)'=='false'">nvsdk_ngx_d.lib</LumaNGXLibName>
     <LumaNGXRuntimePath Condition="'$(Configuration)'=='Development-Debug' or '$(Configuration)'=='Development-Release'">$(LumaNGXRoot)bin\dev\nvngx_dlss.dll</LumaNGXRuntimePath>
     <LumaNGXRuntimePath Condition="'$(Configuration)'!='Development-Debug' and '$(Configuration)'!='Development-Release'">$(LumaNGXRoot)bin\rel\nvngx_dlss.dll</LumaNGXRuntimePath>
+    <!-- NVIDIA's development libraries in Development builds, those for players in the others and in packages. Git ignores the ones a checkout can lack. -->
+    <LumaRayReconstructionRuntimePath Condition="'$(UseLumaRayReconstruction)'=='true' and '$(UseLumaNGX)'=='true'">$([System.IO.Path]::GetDirectoryName('$(LumaNGXRuntimePath)'))\nvngx_dlssd.dll</LumaRayReconstructionRuntimePath>
     <ExternalIncludePath>$(LumaNGXRoot);$(ExternalIncludePath)</ExternalIncludePath>
   </PropertyGroup>
 
@@ -146,17 +148,21 @@
     </Link>
   </ItemDefinitionGroup>
 
+  <PropertyGroup>
+    <LumaStreamlineBin>$(Luma2ExternalDir)Streamline\bin\x64\</LumaStreamlineBin>
+    <LumaStreamlineBin Condition="('$(Configuration)'=='Development-Debug' or '$(Configuration)'=='Development-Release') and Exists('$(LumaStreamlineBin)development\sl.interposer.dll')">$(LumaStreamlineBin)development\</LumaStreamlineBin>
+  </PropertyGroup>
   <ItemGroup>
     <LumaXeSSRuntime Include="$(LumaXeSSRoot)bin\libxess.dll" Condition="'$(_LumaShipXeSS)'=='true'" />
     <LumaXeSSRuntime Include="$(LumaXeSSRoot)bin\libxess_dx11.dll" Condition="'$(_LumaShipXeSS)'=='true' and ('$(LumaDllName)'!='vulkan-1' or '$(_LumaBridge)'=='true')" />
     <LumaXeSSRuntime Include="$(LumaXeSSRoot)bin\libxess_fg.dll;$(LumaXeSSRoot)bin\libxell.dll" Condition="'$(UseLumaXeSSFG)'=='true'" />
     <LumaXeSSNotices Include="$(LumaXeSSRoot)LICENSE.txt;$(LumaXeSSRoot)third-party-programs.txt" Condition="'@(LumaXeSSRuntime)'!=''" />
-    <LumaStreamlineRuntime Include="$(LumaStreamlineRoot)bin\x64\sl.interposer.dll;$(LumaStreamlineRoot)bin\x64\sl.common.dll;$(LumaStreamlineRoot)bin\x64\sl.dlss_g.dll;$(LumaStreamlineRoot)bin\x64\sl.reflex.dll;$(LumaStreamlineRoot)bin\x64\sl.pcl.dll;$(LumaStreamlineRoot)bin\x64\nvngx_dlssg.dll;$(LumaStreamlineRoot)bin\x64\reflex.license.txt;$(LumaStreamlineRoot)license.txt;$(LumaStreamlineRoot)3rd-party-licenses.md" Condition="'$(UseLumaStreamline)'=='true'" />
+    <LumaStreamlineRuntime Include="$(LumaStreamlineBin)sl.interposer.dll;$(LumaStreamlineBin)sl.common.dll;$(LumaStreamlineBin)sl.dlss_g.dll;$(LumaStreamlineBin)sl.reflex.dll;$(LumaStreamlineBin)sl.pcl.dll;$(LumaStreamlineBin)nvngx_dlssg.dll;$(LumaStreamlineRoot)bin\x64\reflex.license.txt;$(LumaStreamlineRoot)license.txt;$(LumaStreamlineRoot)3rd-party-licenses.md" Condition="'$(UseLumaStreamline)'=='true'" />
     <LumaFSRFGRuntime Include="$(LumaFSRFGRoot)LICENSE.md;$(LumaFSRFGRoot)3rdpartynotice.md" Condition="'$(UseLumaFSRFG)'=='true' or '$(UseLumaFGBridge)'=='true'" />
     <LumaFSRFGRuntime Include="$(LumaFSRFGRoot)Kits\FidelityFX\signedbin\*_dx12.dll" Condition="('$(UseLumaFSRFG)'=='true' and '$(LumaDllName)'!='vulkan-1') or '$(UseLumaFGBridge)'=='true'" />
     <LumaFSRFGRuntime Include="$(LumaFSRFGRoot)Kits\FidelityFX\signedbin\*_vk.dll" Condition="'$(UseLumaFSRFG)'=='true' and '$(LumaDllName)'=='vulkan-1'" />
     <!-- The helper runs DLSS-G without Streamline -->
-    <LumaStreamlineRuntime Include="$(Luma2ExternalDir)Streamline\bin\x64\nvngx_dlssg.dll" Condition="'$(UseLumaFGBridge)'=='true'" />
+    <LumaStreamlineRuntime Include="$(LumaStreamlineBin)nvngx_dlssg.dll" Condition="'$(UseLumaFGBridge)'=='true'" />
   </ItemGroup>
 
   <PropertyGroup>
@@ -213,6 +219,7 @@
     </PropertyGroup>
     <ItemGroup>
       <_LumaRuntime Include="$(LumaNGXRuntimePath)" Condition="'$(_LumaHasNgx)'=='true'"><DirectoryInInstall>Luma\Bin\DLSS\</DirectoryInInstall></_LumaRuntime>
+      <_LumaRuntime Include="$(LumaRayReconstructionRuntimePath)" Condition="'$(LumaRayReconstructionRuntimePath)'!='' and Exists('$(LumaRayReconstructionRuntimePath)')"><DirectoryInInstall>Luma\Bin\DLSS\</DirectoryInInstall></_LumaRuntime>
       <_LumaRuntime Include="$(LumaFSRRoot)bin\*_dx12.dll" Condition="'$(_LumaShipFSR4)'=='true' and ('$(LumaDllName)'!='vulkan-1' or '$(_LumaBridge)'=='true')"><DirectoryInInstall>Luma\Bin\FidelityFXSR\</DirectoryInInstall></_LumaRuntime>
       <_LumaRuntime Include="$(LumaFSRRoot)bin\*_vk.dll" Condition="'$(_LumaShipFSR4)'=='true' and '$(Platform)'=='x64' and '$(LumaDllName)'=='vulkan-1'"><DirectoryInInstall>Luma\Bin\FidelityFXSR\</DirectoryInInstall></_LumaRuntime>
       <_LumaRuntime Include="@(LumaXeSSRuntime)"><DirectoryInInstall>Luma\Bin\XeSS\</DirectoryInInstall></_LumaRuntime>
@@ -234,6 +241,7 @@
 
   <Target Name="LumaCopySrRuntimes" AfterTargets="Build" DependsOnTargets="LumaCollectRuntimeFiles" Condition="Exists('$(TargetDir)')">
     <Warning Condition="'$(UseLumaSpirv)'=='true' and '$(_LumaHasSpirvDxc)'!='true'" Text="No DXC with SPIR-V was found, so Vulkan shaders can't be replaced: install the Vulkan SDK (VULKAN_SDK) or set LumaSpirvDxcDir." />
+    <Warning Condition="'$(LumaRayReconstructionRuntimePath)'!='' and !Exists('$(LumaRayReconstructionRuntimePath)')" Text="No $(LumaRayReconstructionRuntimePath), so DLSS Ray Reconstruction won't run: it's in NVIDIA's DLSS SDK, lib\Windows_x86_64." />
     <Copy SourceFiles="@(_LumaRuntime)" DestinationFiles="@(_LumaRuntime->'$(TargetDir)%(DirectoryInInstall)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
   </Target>
 
@@ -278,6 +286,7 @@
     <Error Condition="'$(_LumaDxpSdk)'!=''" Text="Package with the released DXP, without LumaDxpDir." />
     <Error Condition="!Exists('$(TargetPath)')" Text="Build $(ProjectName) before packaging it." />
     <Error Condition="'$(_LumaShipNGX)'=='true' and !Exists('$(LumaNGXRoot)bin\rel\nvngx_dlss.dll')" Text="The release DLSS runtime is missing." />
+    <Error Condition="'$(LumaRayReconstructionRuntimePath)'!='' and !Exists('$(LumaNGXRoot)bin\rel\nvngx_dlssd.dll')" Text="The release DLSS Ray Reconstruction runtime is missing." />
     <Error Condition="'$(_LumaHasDxc)'=='true' and '$(_LumaDxcDir)'!='$(_LumaSdkDxcDir)' and '$(LumaDxcNotices)'==''" Text="Use the Windows SDK DXC redistributables or supply the license and notices for your DXC distribution through LumaDxcNotices." />
     <Error Condition="'$(UseLumaSpirv)'=='true' and '$(_LumaHasSpirvDxc)'!='true'" Text="No DXC with SPIR-V to package: install the Vulkan SDK (VULKAN_SDK) or set LumaSpirvDxcDir." />
     <PropertyGroup>
@@ -287,6 +296,11 @@
     <ItemGroup>
       <_LumaRuntime Remove="$(LumaNGXRuntimePath)" Condition="'$(_LumaHasNgx)'=='true'" />
       <_LumaRuntime Include="$(LumaNGXRoot)bin\rel\nvngx_dlss.dll" Condition="'$(_LumaShipNGX)'=='true'"><DirectoryInInstall>Luma\Bin\DLSS\</DirectoryInInstall></_LumaRuntime>
+      <_LumaRuntime Remove="$(LumaRayReconstructionRuntimePath)" Condition="'$(LumaRayReconstructionRuntimePath)'!=''" />
+      <_LumaRuntime Include="$(LumaNGXRoot)bin\rel\nvngx_dlssd.dll" Condition="'$(LumaRayReconstructionRuntimePath)'!=''"><DirectoryInInstall>Luma\Bin\DLSS\</DirectoryInInstall></_LumaRuntime>
+      <_LumaDevelopmentStreamline Include="@(_LumaRuntime)" Condition="'%(Directory)'!='' and $([System.String]::new('%(FullPath)').Contains('Streamline\bin\x64\development\'))" />
+      <_LumaRuntime Remove="@(_LumaDevelopmentStreamline)" />
+      <_LumaRuntime Include="@(_LumaDevelopmentStreamline->'$(Luma2ExternalDir)Streamline\bin\x64\%(Filename)%(Extension)')"><DirectoryInInstall>Luma\Bin\Streamline\</DirectoryInInstall></_LumaRuntime>
       <_LumaRuntime Include="$(Luma2ExternalDir)Streamline\NVIDIA-RTX-SDK-LICENSE.txt" Condition="'$(_LumaShipNGX)'=='true' and '$(_LumaHasNgx)'!='true' and '$(UseLumaStreamline)'!='true'"><DirectoryInInstall>Luma\Licenses\</DirectoryInInstall></_LumaRuntime>
     </ItemGroup>
   </Target>

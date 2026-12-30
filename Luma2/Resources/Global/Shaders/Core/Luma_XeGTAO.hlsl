@@ -19,12 +19,15 @@ cbuffer LumaXeGTAO : register(b0)
    float Thickness;
    float NearRadiusDepth;
    float NearRadius;
-   float2 Padding;
+   float HistoryDeviations;
+   float Padding;
 #if XE_GTAO_TEMPORAL // Effects::XeGTAO::TemporalPassConstants
    float4 ViewToPrevious[3]; // Rows
    float2 PreviousViewMul;
    float HistoryWeight;
    uint HasMotion;
+   float2 PreviousScale; // The last frame's size / this one's
+   float2 TemporalPadding;
 #endif
 }
 
@@ -74,8 +77,12 @@ float XeGTAO_ScreenSpaceToViewSpaceDepth(float z)
 void ReprojectOcclusion(uint2 pixel, float2 size, float viewZ, float2 motion, out float2 previousPixel, out float expectedZ);
 #define XE_GTAO_TEMPORAL_REPROJECT ReprojectOcclusion
 #define XE_GTAO_TEMPORAL_HISTORY_WEIGHT HistoryWeight
+#define XE_GTAO_TEMPORAL_PREVIOUS_SIZE(size) uint2(round((size) * PreviousScale))
 #ifndef XE_GTAO_TEMPORAL_COUNT
 #define XE_GTAO_TEMPORAL_COUNT 1
+#endif
+#ifndef XE_GTAO_TEMPORAL_DEVIATIONS
+#define XE_GTAO_TEMPORAL_DEVIATIONS HistoryDeviations
 #endif
 #include "Includes/Effects/MotionVectorFill.hlsl"
 #include "Includes/Effects/XeGTAOTemporal.hlsl"
@@ -95,11 +102,11 @@ void ReprojectOcclusion(uint2 pixel, float2 size, float viewZ, float2 motion, ou
       // in every frame, and blur it with a still camera. Behind the previous camera: outside, which has no history.
       motion = isNear ? 0.0 : (previous.z > 0.0 ? previous.xy / previous.z / PreviousViewMul - (uv + ViewAdd / ViewMul) : 2.0);
    }
-   previousPixel = pixel + motion * size;
+   previousPixel = (pixel + 0.5 + motion * size) * PreviousScale - 0.5;
    expectedZ = isNear ? viewZ : previous.z;
    if (moves || isNear)
    {
-      const float foundZ = LoadHistory(clamp(round(previousPixel), 0.0, size - 1.0)).y;
+      const float foundZ = LoadHistory(clamp(round(previousPixel), 0.0, XE_GTAO_TEMPORAL_PREVIOUS_SIZE(size) - 1.0)).y;
       expectedZ = clamp(foundZ, expectedZ * 0.9, expectedZ * 1.1);
    }
 }

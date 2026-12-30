@@ -48,7 +48,7 @@ cbuffer SmaaMetricsCB : register(b1)
 // "SMAAEdgeDetection" reads the encoded frame (tex0) and the predication edge-ness in [0, 1] (tex1, which reads 0 when null, with scale 1).
 // "SMAANeighborhoodBlending" reads the same frame (tex0) and "blendTex" (tex1), decodes the frame from gamma 2.2, filters it in linear
 // light and encodes it back. The alpha (the post pass' luma) is blended like the color.
-#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR         1
-#define SMAA_NEIGHBORHOOD_OUTPUT(color, position) color.rgb = linear_to_gamma(color.rgb, GCT_MIRROR);
+#define SMAA_NEIGHBORHOOD_GAMMA_IN_LINEAR 1
+#define SMAA_NEIGHBORHOOD_ENCODE(rgb)     linear_to_gamma(rgb, GCT_MIRROR)
 
 #include "../Includes/SMAA_Passes.hlsl"

@@ -67,6 +67,7 @@ enum class CVar : uint8_t
    VtBias,
    VtFeedbackBias,
    AsyncPostProcess,
+   QueryThreshold,
    Count,
 };
 
@@ -83,10 +84,13 @@ struct ScaleTarget
 // - Virtual textures: the engine writes a bias of -1 in every frame with TSSAA. Without it that is part of Luma's, and their pages are asked for
 //   by the scene's size too.
 // - The asynchronous post process blurs the last frame's TAA image while this frame's is drawn: two frames would share Luma's full size one
-constexpr CVarValues GetWanted(const ScaleTarget& target)
+// - Models, lights and areas are drawn if an occlusion query of an earlier frame counted QueryThreshold (4) pixels of the scene, 16 of the output's at 50%.
+//   As many of the output's here too, but one at least: with 0 nothing would be culled. `query_threshold` is the engine's own.
+constexpr CVarValues GetWanted(const ScaleTarget& target, float query_threshold)
 {
    constexpr float VANILLA_VT_BIAS = -1.f;
-   return {1.f, target.fraction.x, target.fraction.y, 0.f, VANILLA_VT_BIAS + target.bias, target.bias, 0.f};
+   const auto pixels = float(int32_t(query_threshold * target.fraction.x * target.fraction.y + 0.5f));
+   return {1.f, target.fraction.x, target.fraction.y, 0.f, VANILLA_VT_BIAS + target.bias, target.bias, 0.f, std::min(std::max(pixels, 1.f), query_threshold)};
 }
 
 // Writes the engine's variables only when something changed, and gives them back. `Access` reads one (Get) and writes one (Set). One thread.
@@ -102,13 +106,13 @@ public:
          Restore(access);
          return true;
       }
-      const CVarValues wanted = GetWanted(*target);
       const bool starts = !std::exchange(active, true);
       const CVarValues current = Read(access);
       if (starts)
          saved = current;
       else
          KeepChanges(current);
+      const CVarValues wanted = GetWanted(*target, saved[size_t(CVar::QueryThreshold)]);
       for (size_t i = 0; i < CVAR_COUNT; i++)
       {
          written[i] = current[i];

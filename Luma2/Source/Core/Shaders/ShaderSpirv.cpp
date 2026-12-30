@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -552,6 +553,89 @@ void AddVariable(const Parsed& parsed, const Variable& variable, Module& module)
    descriptor.array = type_id != pointer->operands[1];
    module.descriptors.push_back(std::move(descriptor));
 }
+
+// What a write to an image of one of the types `images`, once R11F_G11F_B10F, lost with the format: no negative values, and an alpha of 1. NaN gives
+// 0 and infinity the largest value, which the format itself would keep.
+std::vector<uint32_t> ClampUnsignedWrites(std::span<const uint32_t> words, const std::unordered_set<uint32_t>& images)
+{
+   constexpr uint32_t N_CLAMP = 81; // Of GLSL.std.450
+   constexpr std::string_view LIBRARY = "GLSL.std.450";
+   constexpr float LARGEST = 65024.f; // Of 11 bits
+   std::unordered_set<uint32_t> floats;
+   std::unordered_map<uint32_t, uint32_t> colors; // Types of 4 floats, to the float's
+   std::unordered_set<uint32_t> loaded; // Images
+   std::unordered_map<uint32_t, uint32_t> texels; // To their types, of `colors`
+   std::unordered_map<uint32_t, std::array<uint32_t, 2>> limits; // Of a type of `colors`, the lowest and the largest
+   uint32_t library = 0;
+   uint32_t bound = words[BOUND_WORD];
+   for (size_t at = HEADER_WORDS; at < words.size();)
+   {
+      const std::optional<Instruction> instruction = ReadInstruction(words, at);
+      if (!instruction)
+         break;
+      const std::span<const uint32_t> operands = instruction->operands;
+      if (instruction->op == OP_EXT_INST_IMPORT && operands.size() > 1 && GetString(operands.subspan(1)) == LIBRARY)
+         library = operands[0];
+      else if (instruction->op == OP_TYPE_FLOAT && operands.size() >= 2 && operands[1] == 32)
+         floats.insert(operands[0]);
+      else if (instruction->op == OP_TYPE_VECTOR && operands.size() == 3 && operands[2] == 4 && floats.contains(operands[1]))
+         colors.emplace(operands[0], operands[1]);
+      else if (instruction->op == OP_LOAD && operands.size() >= 2 && images.contains(operands[0]))
+         loaded.insert(operands[1]);
+      // Only an instruction with a result starts with a type, but for the types' own, which come with a new id first
+      else if (operands.size() >= 2 && colors.contains(operands[0]))
+         texels.emplace(operands[1], operands[0]);
+      at = instruction->GetEnd();
+   }
+   const bool imports = library == 0;
+   if (imports)
+      library = bound++;
+   std::vector<uint32_t> declarations, functions;
+   std::vector<uint32_t> patched(words.begin(), words.begin() + HEADER_WORDS);
+   bool in_functions = false;
+   for (size_t at = HEADER_WORDS; at < words.size();)
+   {
+      const std::optional<Instruction> instruction = ReadInstruction(words, at);
+      if (!instruction)
+         break;
+      in_functions |= instruction->op == OP_FUNCTION;
+      std::vector<uint32_t>& target = in_functions ? functions : patched;
+      if (instruction->op == OP_MEMORY_MODEL && imports)
+         Append(target, OP_EXT_INST_IMPORT, {library}, MakeString(LIBRARY));
+      const std::span<const uint32_t> operands = instruction->operands;
+      const size_t begin = target.size();
+      target.insert(target.end(), words.begin() + at, words.begin() + instruction->GetEnd());
+      at = instruction->GetEnd();
+      constexpr size_t IMAGE = 0, TEXEL = 2;
+      if (instruction->op != OP_IMAGE_WRITE || operands.size() <= TEXEL || !loaded.contains(operands[IMAGE]))
+         continue;
+      const auto texel = texels.find(operands[TEXEL]);
+      if (texel == texels.end())
+         continue;
+      const uint32_t color = texel->second;
+      auto [limit, added] = limits.try_emplace(color);
+      if (added)
+      {
+         const uint32_t zero = bound++, one = bound++, largest = bound++;
+         Append(declarations, OP_CONSTANT, {colors[color], zero, 0});
+         Append(declarations, OP_CONSTANT, {colors[color], one, std::bit_cast<uint32_t>(1.f)});
+         Append(declarations, OP_CONSTANT, {colors[color], largest, std::bit_cast<uint32_t>(LARGEST)});
+         limit->second = {bound, bound + 1};
+         bound += 2;
+         Append(declarations, OP_CONSTANT_COMPOSITE, {color, limit->second[0], zero, zero, zero, one});
+         Append(declarations, OP_CONSTANT_COMPOSITE, {color, limit->second[1], largest, largest, largest, one});
+      }
+      const uint32_t clamped = bound++;
+      target[begin + 1 + TEXEL] = clamped;
+      std::vector<uint32_t> clamp;
+      Append(clamp, OP_EXT_INST, {color, clamped, library, N_CLAMP, operands[TEXEL], limit->second[0], limit->second[1]});
+      target.insert(target.begin() + begin, clamp.begin(), clamp.end());
+   }
+   patched.insert(patched.end(), declarations.begin(), declarations.end());
+   patched.insert(patched.end(), functions.begin(), functions.end());
+   patched[BOUND_WORD] = bound;
+   return patched;
+}
 } // namespace
 
 std::span<const uint32_t> GetWords(std::span<const uint8_t> bytecode)
@@ -635,16 +719,18 @@ std::optional<std::string> Disassemble(std::span<const uint8_t> bytecode)
    return result;
 }
 
-std::expected<std::vector<uint32_t>, std::string> RemoveStorageFormats(std::span<const uint32_t> words, std::span<const uint32_t> formats)
+std::expected<std::vector<uint32_t>, std::string> RemoveStorageFormats(std::span<const uint32_t> words, std::span<const uint32_t> formats, bool keeps_range)
 {
    constexpr size_t DIM = 2, SAMPLED = 6, FORMAT = 7; // OpTypeImage's operands
    constexpr uint32_t SUBPASS_DATA = 6; // Of DIM
    constexpr uint32_t STORAGE = 2; // Of SAMPLED
+   constexpr uint32_t R11F_G11F_B10F = 8; // Of FORMAT
    if (words.size() <= HEADER_WORDS || words[0] != MAGIC)
       return {};
    std::vector<uint32_t> patched(words.begin(), words.end());
    std::vector<std::vector<uint32_t>> types; // The declarations of images without their ids: no two can be the same
    std::vector<uint32_t> missing = {55, 56}; // StorageImageReadWithoutFormat, StorageImageWriteWithoutFormat
+   std::unordered_set<uint32_t> unsigned_images; // Types of R11F_G11F_B10F
    bool changed = false;
    for (size_t at = HEADER_WORDS; at < patched.size();)
    {
@@ -660,6 +746,8 @@ std::expected<std::vector<uint32_t>, std::string> RemoveStorageFormats(std::span
       {
          if (operands[SAMPLED] == STORAGE && operands[DIM] != SUBPASS_DATA && std::ranges::contains(formats, operands[FORMAT]))
          {
+            if (operands[FORMAT] == R11F_G11F_B10F)
+               unsigned_images.insert(operands[0]);
             patched[at + 1 + FORMAT] = 0;
             changed = true;
          }
@@ -676,7 +764,7 @@ std::expected<std::vector<uint32_t>, std::string> RemoveStorageFormats(std::span
    for (const uint32_t capability : missing)
       capabilities.insert(capabilities.end(), {(2u << 16) | OP_CAPABILITY, capability});
    patched.insert(patched.begin() + HEADER_WORDS, capabilities.begin(), capabilities.end());
-   return patched;
+   return unsigned_images.empty() || !keeps_range ? patched : ClampUnsignedWrites(patched, unsigned_images);
 }
 } // namespace Spirv
 } // namespace Shaders

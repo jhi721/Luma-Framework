@@ -54,6 +54,8 @@ const HWND WINDOW = ToHandle<HWND>(1);
 
 std::vector<std::string> logged;
 double limited_ms = 0.0; // The last interval the frame limiter was given
+uint32_t limits = 0, limits_at_present = 0; // The limiter's waits, and those of them by the last present's end
+std::string calls; // The limiter's and Reflex's
 
 // ---- The driver ----
 
@@ -179,6 +181,8 @@ struct Device
       frame.generates = provider->BeginFrame({.config = {.generate = true, .generated_frames = generated_frames, .fps_limit = 100.f, .debug_view = debug_view}, .inputs = inputs, .frame_id = frame_id});
       provider->Present(dispatch.graphics_queue, {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR});
       frame.frames = provider->EndFrame(frame_id).frames;
+      limits_at_present = limits;
+      provider->StartFrame(frame_id + 1);
       return frame;
    }
 };
@@ -300,8 +304,11 @@ void TestDlssG()
    streamline.set_options = sl::Result::eErrorInvalidParameter;
    Check(!game.Present().generates && limited_ms == 0.0, "DLSS-G: nothing runs when its first options are refused");
    streamline.set_options = sl::Result::eOk;
+   calls.clear();
    const Device::Frame frame = game.Present();
    Check(frame.generates && frame.frames == 2 && limited_ms == 20.0, "DLSS-G: 2x at 100 FPS renders every 20 ms");
+   Check(calls == "limit sleep" + std::to_string(game.frame_id + 1) + " " && limits_at_present == limits - 1, "DLSS-G: the limit, then the sleep, only where the next frame starts");
+   Check(game.provider->GetLatencyMs() == 12.0, "DLSS-G: Reflex tells the latency");
    streamline.set_options = sl::Result::eErrorInvalidParameter;
    const Device::Frame refused = game.Present(3);
    Check(refused.generates && refused.frames == 2 && limited_ms == 20.0, "DLSS-G: with 4x refused it goes on with 2x, and the limit with it");
@@ -336,6 +343,7 @@ void TestFsr()
    for (int i = 0; i < 20; i++)
       frames = first.Present().frames;
    Check(frames == 2, "FSR: two frames a present");
+   Check(limited_ms == 20.0 && limits_at_present == limits - 1, "FSR: the limit waits only where the next frame starts");
    first.provider->DestroySwapchain();
    Check(first.CreateSwapchain().empty(), "FSR: the next swapchain");
    const uint32_t at_first = first.Present().frames;
@@ -501,6 +509,8 @@ namespace Effects {
 void LowLatency::FrameLimiter::Wait(double interval_ms)
 {
    limited_ms = interval_ms;
+   limits++;
+   calls += "limit ";
 }
 
 std::unique_lock<std::mutex> SR::Vulkan::NgxSession::LockCalls()
@@ -587,7 +597,15 @@ void MarkPresentStart(State&, uint64_t) {}
 
 void MarkPresentEnd(State&, uint64_t) {}
 
-void Sleep(State&, uint64_t) {}
+void Sleep(State&, uint64_t frame_id)
+{
+   calls += "sleep" + std::to_string(frame_id) + " ";
+}
+
+double GetLatencyMs(const State&)
+{
+   return 12.0;
+}
 
 const sl::FrameToken* GetFrameToken(State&, uint64_t)
 {

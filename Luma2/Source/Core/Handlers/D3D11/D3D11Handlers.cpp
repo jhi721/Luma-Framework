@@ -130,7 +130,7 @@ void ForgetContextState(ID3D11DeviceContext* context)
    const auto groups = Draw::GetRecorded();
    if (groups.pipeline_state_readback)
    {
-      if (auto* state = Hooks::Lifetime::GetState<ReadbackViews>(context))
+      if (auto* state = Hooks::Lifetime::GetStateCached<ReadbackViews>(context))
          *state = {};
    }
    if (Shaders::IsNeeded())
@@ -199,6 +199,8 @@ void TrackMirrorResourceDestruction(ID3D11Device* device, ID3D11Resource* origin
 
 void TrackMirrorViewDestruction(ID3D11Device* device, ID3D11View* original)
 {
+   if (!IsViewDestructionNeeded())
+      return;
    if (ID3D11View* mirror = Resources::Mirrors::D3D11::FindMirrorView(original))
       Hooks::Lifetime::Track(mirror, device, &OnTrackedMirrorViewDestroyed);
 }
@@ -379,10 +381,6 @@ void PostCreateShaderResourceView(ID3D11Device* device, ID3D11Resource* resource
       effective_resource = Resources::Mirrors::GetEffectiveResource(resource);
       effective_view = Resources::Mirrors::D3D11::GetEffectiveView(view);
    }
-   else
-   {
-      Resources::Mirrors::D3D11::TrackView(resource, view);
-   }
    Game::Registry::Call(GameEvents().on_init_shader_resource_view, device, effective_resource, event_desc, effective_view);
 }
 
@@ -403,10 +401,6 @@ void PostCreateRenderTargetView(ID3D11Device* device, ID3D11Resource* resource, 
       TrackMirrorViewDestruction(device, view);
       effective_resource = Resources::Mirrors::GetEffectiveResource(resource);
       effective_view = Resources::Mirrors::D3D11::GetEffectiveView(view);
-   }
-   else
-   {
-      Resources::Mirrors::D3D11::TrackView(resource, view);
    }
    Game::Registry::Call(GameEvents().on_init_render_target_view, device, effective_resource, event_desc, effective_view);
 }
@@ -429,10 +423,6 @@ void PostCreateUnorderedAccessView(ID3D11Device* device, ID3D11Resource* resourc
       effective_resource = Resources::Mirrors::GetEffectiveResource(resource);
       effective_view = Resources::Mirrors::D3D11::GetEffectiveView(view);
    }
-   else
-   {
-      Resources::Mirrors::D3D11::TrackView(resource, view);
-   }
    Game::Registry::Call(GameEvents().on_init_unordered_access_view, device, effective_resource, event_desc, effective_view);
 }
 
@@ -454,11 +444,12 @@ void PostCreateDepthStencilView(ID3D11Device* device, ID3D11Resource* resource, 
       effective_resource = Resources::Mirrors::GetEffectiveResource(resource);
       effective_view = Resources::Mirrors::D3D11::GetEffectiveView(view);
    }
-   else
-   {
-      Resources::Mirrors::D3D11::TrackView(resource, view);
-   }
    Game::Registry::Call(GameEvents().on_init_depth_stencil_view, device, effective_resource, event_desc, effective_view);
+}
+
+bool IsViewDestructionNeeded()
+{
+   return GameEvents().on_view_destroyed != nullptr;
 }
 
 void OnViewDestroyed(ID3D11Device* device, const ID3D11View* view)
@@ -476,8 +467,6 @@ void PostCreateSamplerState(ID3D11Device* device, const D3D11_SAMPLER_DESC& desc
    if (Resources::Samplers::IsNeeded())
       Resources::Samplers::D3D11::TrackSampler(device, desc, sampler);
 }
-
-void OnSamplerDestroyed(ID3D11Device*, const ID3D11SamplerState*) {}
 
 void PreCreateBlendState(ID3D11Device* device, D3D11_BLEND_DESC1& desc)
 {
@@ -509,8 +498,6 @@ void PostCreateShader(ID3D11Device* device, ShaderStage stage, const void* bytec
       on_create_shader(device, stage, hash ? *hash : Utils::Hash::CRC32(code), code, shader);
 }
 
-void OnShaderDestroyed(ID3D11Device*, const ID3D11DeviceChild*) {}
-
 void PostCreateInputLayout(ID3D11Device* device, const D3D11_INPUT_ELEMENT_DESC* elements, UINT count, const void*, SIZE_T, ID3D11InputLayout* layout)
 {
    Game::Registry::Call(GameEvents().on_init_input_layout, device, std::span(elements, count), layout);
@@ -536,19 +523,19 @@ void PostGetSamplers(ID3D11DeviceContext* context, ShaderStage stage, UINT start
 
 void PostGetShaderResources(ID3D11DeviceContext* context, ShaderStage stage, UINT start, UINT count, ID3D11ShaderResourceView** views)
 {
-   if (auto* state = Hooks::Lifetime::GetState<ReadbackViews>(context))
+   if (auto* state = Hooks::Lifetime::GetStateCached<ReadbackViews>(context))
       state->resources[size_t(stage)].Read(start, count, views);
 }
 
 void PostCSGetUnorderedAccessViews(ID3D11DeviceContext* context, UINT start, UINT count, ID3D11UnorderedAccessView** views)
 {
-   if (auto* state = Hooks::Lifetime::GetState<ReadbackViews>(context))
+   if (auto* state = Hooks::Lifetime::GetStateCached<ReadbackViews>(context))
       state->compute.Read(start, count, views);
 }
 
 void PostOMGetRenderTargets(ID3D11DeviceContext* context, UINT count, ID3D11RenderTargetView** views, ID3D11DepthStencilView** depth)
 {
-   if (auto* state = Hooks::Lifetime::GetState<ReadbackViews>(context))
+   if (auto* state = Hooks::Lifetime::GetStateCached<ReadbackViews>(context))
    {
       state->targets.Read(0, count, views);
       state->depth.Read(0, 1, depth);
@@ -558,7 +545,7 @@ void PostOMGetRenderTargets(ID3D11DeviceContext* context, UINT count, ID3D11Rend
 void PostOMGetRenderTargetsAndUnorderedAccessViews(ID3D11DeviceContext* context, UINT count, ID3D11RenderTargetView** views, ID3D11DepthStencilView** depth, UINT start, UINT uav_count, ID3D11UnorderedAccessView** uavs)
 {
    PostOMGetRenderTargets(context, count, views, depth);
-   if (auto* state = Hooks::Lifetime::GetState<ReadbackViews>(context))
+   if (auto* state = Hooks::Lifetime::GetStateCached<ReadbackViews>(context))
       state->pixel.Read(start, uav_count, uavs);
 }
 
@@ -1060,8 +1047,6 @@ void PostFinishCommandList(ID3D11DeviceContext* context, BOOL restore, ID3D11Com
 #endif
    Game::Registry::Call(GameEvents().on_finish_command_list, context, restore, command_list);
 }
-
-void OnCommandListDestroyed(ID3D11Device*, const ID3D11CommandList*) {}
 
 bool PreExecuteCommandList(ID3D11DeviceContext* context, ID3D11CommandList* command_list, BOOL restore)
 {

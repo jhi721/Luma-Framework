@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -44,9 +45,9 @@ private:
    uint64_t sleep_value = 0;
    // The extension can't be asked for them
    Mode mode = Mode::Off;
-   bool slept = false;
+   std::atomic<bool> slept = false; // The game's thread can sleep (GameFrames)
    uint64_t marked_frame_id = 0; // 0 once presented
-   uint64_t last_frame_id = 0;
+   uint64_t last_frame_id = 0; // Whose present was marked
 };
 } // namespace LowLatency
 } // namespace Effects

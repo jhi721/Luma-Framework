@@ -4,6 +4,7 @@
 // state came back.
 // Usage: VulkanSrTest.exe nvidia|amd <the provider it must get, or None> <the module's vulkan-1.dll> [validate]. Presents the last step until
 // its stdin closes.
+// With LUMA_TEST_DYNAMIC it only does the runs of DynamicTest.hpp.
 // With LUMA_TEST_MEASURE it measures the upscalers against each other instead, at the size of that index.
 
 #include <algorithm>
@@ -22,6 +23,7 @@
 #include <Windows.h>
 
 #include "../VulkanCaptureTest/VulkanApp.hpp"
+#include "DynamicTest.hpp"
 #include "Frames.hpp"
 #include "Steps.hpp"
 
@@ -498,6 +500,7 @@ int main(int argc, char** argv)
       const char* name = "none";
    } slowest; // Of the frames' parts, since it was reset
 
+   Size dynamic_size = {}; // The next frame's render resolution, over the targets'
    bool drops = false; // The next frame is recorded and never submitted
    // `last`: with the reference, read back
    const auto draw_frame = [&](const Targets& targets, bool present, bool last, bool reset, bool query) {
@@ -521,7 +524,7 @@ int main(int argc, char** argv)
       const bool restarts = frame_index % 64 == 0;
       // Dynamic resolution: another one every 4 frames, up to the images'
       const uint32_t part = uint32_t(frame_index / 4) % 5;
-      const Size render = &targets == &dynamic ? Size{SMALL.width + part * 80, SMALL.height + part * 45} : targets.render;
+      const Size render = &targets == &dynamic ? Size{SMALL.width + part * 80, SMALL.height + part * 45} : (dynamic_size.width != 0 ? dynamic_size : targets.render);
       set_frame(jitter_x, jitter_y, reset || restarts, render.width, render.height);
       frame_index++;
 
@@ -672,6 +675,25 @@ int main(int argc, char** argv)
       const Targets targets = create_targets(render, output, 0, output);
       swapchain.Create(output.width, output.height);
       MeasureUpscalers(render, output, choose, set_step, get_provider, output_readback, reference_readback, frame_index, [&](bool presents, bool reads) { return draw(targets, presents, reads); });
+      DestroyDevice(swapchain.handle);
+      EndApp();
+   }
+   if (HasVariable("LUMA_TEST_DYNAMIC"))
+   {
+      const Targets whole = create_targets(LARGE, LARGE, 0, LARGE);
+      const DynamicTestApp app = {.choose = choose,
+         .set_step = set_step,
+         .set_dynamic = reinterpret_cast<decltype(DynamicTestApp::set_dynamic)>(GetProcAddress(luma, "LumaSrTestDynamic")),
+         .get_provider = get_provider,
+         .get_errors = get_errors,
+         .image = output_readback,
+         .reference = reference_readback,
+         .frame_index = frame_index};
+      TestDynamicResolution(app, LARGE, strcmp(argv[1], "nvidia") == 0, [&](Size size, bool presents, bool reads, bool resets) {
+         dynamic_size = size;
+         draw_frame(whole, presents, reads, resets, false);
+      });
+      printf("ready, %d failures\n", failures);
       DestroyDevice(swapchain.handle);
       EndApp();
    }

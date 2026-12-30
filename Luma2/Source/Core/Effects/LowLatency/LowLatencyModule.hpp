@@ -37,7 +37,8 @@ struct RuntimeInfo
    Activity activity = Activity::Detecting;
    // Averages of the last frames, 0 when unknown (Reflex's only in Development)
    double latency_ms = 0.0; // The frame's start, after the sleep, to the GPU's end of it
-   double sleep_ms = 0.0;
+   double sleep_ms = 0.0; // Before a game's frame (StartGameFrame) and with frame generation's own Reflex, with the frame rate limit's wait
+   bool waits_at_game_start = false; // In StartGameFrame, not after the present
 };
 
 void SetOptions(const Options& options);

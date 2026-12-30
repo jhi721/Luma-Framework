@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <format>
+#include <mutex>
 #include <string_view>
 #include <vector>
 
@@ -225,7 +226,13 @@ public:
 
    bool BeginFrame(const FrameRequest& frame) override
    {
+      std::unique_lock lock(start_mutex, std::defer_lock);
+      if (reflex.applied_mode != frame.low_latency)
+         lock.lock(); // Streamline doesn't take a new mode on one thread while another sleeps
       const bool reflex_failed = !Reflex::SetMode(reflex, frame.low_latency);
+      if (lock)
+         lock.unlock();
+      sleeps = reflex.applied_mode.value_or(LowLatencyMode::Off) != LowLatencyMode::Off;
       Config config = frame.config;
       config.generate = TagFrame(frame.config.generate && !reflex_failed ? frame.inputs : FrameInputs{}, frame.frame_id);
       // The coordinator's reason goes before a tagging error or a latency failure
@@ -257,11 +264,24 @@ public:
             result.inputs_value = status->inputs_value;
          }
       }
-      // Not Reflex's own limit, which another tool (Display Commander) can replace
-      limiter.Wait(rendered_interval_ms);
-      Reflex::Sleep(reflex, frame_id + 1);
       return result;
    }
+
+   void StartFrame(uint64_t frame_id) override
+   {
+      const std::scoped_lock lock(start_mutex);
+      // Not Reflex's own limit, which another tool (Display Commander) can replace
+      limiter.Wait(rendered_interval_ms);
+      starting.applied_mode = sleeps ? LowLatencyMode::On : LowLatencyMode::Off;
+      Reflex::Sleep(starting, frame_id);
+#if DEVELOPMENT
+      constexpr uint32_t REPORT_INTERVAL = 30;
+      if (starts++ % REPORT_INTERVAL == 0)
+         latency_ms = Reflex::GetLatencyMs(starting);
+#endif
+   }
+
+   double GetLatencyMs() const override { return latency_ms; }
 
    bool TurnOff() override
    {
@@ -338,6 +358,7 @@ private:
       state.keeps_queue_free = true;
       if (!Reflex::Load(reflex, true))
          return "Reflex isn't available";
+      starting = reflex;
       functions = found;
       return {};
    }
@@ -404,8 +425,15 @@ private:
 
    DlssG::State state;
    Reflex::State reflex;
+   std::atomic<double> rendered_interval_ms = 0.0; // The limiter's
+   std::atomic<bool> sleeps = false; // Reflex is on
+   std::atomic<double> latency_ms = 0.0; // Development, read where nothing sleeps
+
+   // ---- StartFrame's, which can be on another thread than the presents ----
+   std::mutex start_mutex; // Held while it waits: the presents only take it for a new mode
+   Reflex::State starting; // Its own tokens
+   uint32_t starts = 0;
    LowLatency::FrameLimiter limiter;
-   double rendered_interval_ms = 0.0; // The limiter's, from BeginFrame to EndFrame
 
    VkInstance instance = VK_NULL_HANDLE;
    VkPhysicalDevice physical_device = VK_NULL_HANDLE;

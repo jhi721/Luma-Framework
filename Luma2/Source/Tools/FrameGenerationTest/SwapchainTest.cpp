@@ -18,6 +18,7 @@
 #include "Effects/FrameGeneration/FrameGenerationMigration.hpp"
 #include "Effects/FrameGeneration/Vulkan/VulkanFrameGeneration.hpp"
 #include "Effects/FrameGeneration/Vulkan/VulkanFrameGenerationProviders.hpp"
+#include "Effects/LowLatency/GameFrames.hpp"
 #include "Effects/LowLatency/LowLatencyModule.hpp"
 #include "Effects/SMAA/SmaaModule.hpp"
 #include "Effects/SuperResolution/SuperResolutionModule.hpp"
@@ -83,6 +84,7 @@ struct
    bool are_fences_done = false;
    uint64_t read_value = 0; // READ's
    uint32_t late_waits = 0; // The next waits for a fence that time out
+   VkResult read_result = VK_SUCCESS; // Of the waits for READ
    double late_s = 0.0; // How long those took
    std::map<FG::Type, std::string> obstacles; // Of the providers that can't start here
    std::string prepared; // The providers whose SDK was loaded
@@ -203,6 +205,16 @@ struct FakeProvider final : FG::Vulkan::Provider
       return {.frames = 2, .inputs_ready = READ, .inputs_value = frame_ids.size()};
    }
 
+   std::vector<uint64_t> started_ids;
+   std::function<void()> on_start; // Once
+
+   void StartFrame(uint64_t frame_id) override
+   {
+      started_ids.push_back(frame_id);
+      if (const std::function<void()> run = std::exchange(on_start, nullptr))
+         run();
+   }
+
    bool TurnOff() override
    {
       turned_off++;
@@ -222,7 +234,7 @@ VkResult VKAPI_CALL QueuePresent(VkQueue, const VkPresentInfoKHR*)
 VkResult VKAPI_CALL WaitSemaphores(VkDevice, const VkSemaphoreWaitInfo* info, uint64_t)
 {
    world.calls.push_back(info->pSemaphores[0] == READ ? "wait " + std::to_string(info->pValues[0]) : "wait for another");
-   return VK_SUCCESS;
+   return world.read_result;
 }
 
 VkResult VKAPI_CALL WaitForFences(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t timeout_ns)
@@ -243,12 +255,7 @@ VkResult VKAPI_CALL QueueSubmit(VkQueue, uint32_t count, const VkSubmitInfo* sub
    if (world.submit_result != VK_SUCCESS)
       return world.submit_result;
    for (const VkSubmitInfo& submit : std::span(submits, count))
-   {
-      const auto* const values = static_cast<const VkTimelineSemaphoreSubmitInfo*>(submit.pNext);
-      const bool waits = submit.waitSemaphoreCount == 1 && submit.pWaitSemaphores[0] == READ && submit.pWaitDstStageMask[0] == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT &&
-         values && values->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO && values->waitSemaphoreValueCount == 1;
-      world.calls.push_back(waits ? "queue waits " + std::to_string(values->pWaitSemaphoreValues[0]) : "queue does something else");
-   }
+      world.calls.push_back(std::ranges::contains(std::span(submit.pWaitSemaphores, submit.waitSemaphoreCount), READ) ? "queue waits" : "queue does something else");
    return VK_SUCCESS;
 }
 
@@ -354,11 +361,11 @@ struct Game
          world.has_inputs = false;
    }
 
-   void Present(VkSwapchainKHR swapchain)
+   void Present(VkSwapchainKHR swapchain, VkQueue queue = VK_NULL_HANDLE)
    {
       const uint32_t image = 0;
       const VkPresentInfoKHR info = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
-      world.dispatch->queue_present(VK_NULL_HANDLE, &info);
+      world.dispatch->queue_present(queue, &info);
    }
 
    // What the user is told after a present
@@ -551,7 +558,7 @@ void TestWindows()
 
    world.calls.clear();
    game.Present(OTHER);
-   Check(world.calls == std::vector<std::string>{"wait 2", "driver"}, "windows: another one's present comes after the provider has read its inputs");
+   Check(world.calls == std::vector<std::string>{"driver"}, "windows: another one's present waits for nothing");
 
    world.frame.timing.frame_index = 3;
    world.has_inputs = true;
@@ -585,6 +592,108 @@ void TestWindows()
    Check(FG::Vulkan::EndsFrame(*world.dispatch, {&OTHER, 1}) && !FG::Vulkan::OwnsLatency(*world.dispatch), "windows: without the provider's swapchain every present ends one");
 }
 
+// The provider's waits, for a game that starts its frames itself (LowLatency::StartGameFrame) and one that doesn't
+void TestGameStart()
+{
+   using Ids = std::vector<uint64_t>;
+   Game game;
+   game.provider->type = FG::Type::DlssG;
+   Pick(FG::Provider::DlssG);
+   game.Create();
+   LowLatency::GameFrames& frames = LowLatency::GetGameFrames();
+   const void* const device = world.dispatch->device;
+   // As LowLatency.cpp does
+   const auto present = [&] {
+      std::thread([&] {
+         const bool is_game_frame = frames.BeginPresent(device, 1.0);
+         game.Update(MAIN);
+         game.Present(MAIN);
+         if (is_game_frame)
+            frames.EndPresent(device, 1.0);
+      }).join();
+   };
+   const auto call = [&] {
+      if (const std::optional<LowLatency::GameFrames::Start> start = frames.BeginStart(1.0))
+         frames.EndStart({.number = start->number, .fg_id = FG::Vulkan::StartGameFrame(*world.dispatch), .start_ms = 1.0});
+   };
+   FakeProvider& provider = *game.provider;
+   present();
+   present();
+   Check(provider.frame_ids == Ids{1, 2} && provider.started_ids == Ids{2, 3}, "game start: without calls the provider waits after each present, for the next frame");
+   call();
+   present();
+   call();
+   present();
+   Check(provider.frame_ids == Ids{1, 2, 3, 4} && provider.started_ids == Ids{2, 3, 4}, "game start: the first present after the first call still does");
+   call();
+   present();
+   Check(provider.started_ids == Ids{2, 3, 4, 5} && provider.frame_ids.back() == 5, "game start: then the call does, and the present has its frame's ID");
+   call();
+   call();
+   present();
+   const uint64_t first = provider.frame_ids.back();
+   present();
+   Check(first == 6 && provider.frame_ids.back() == 7 && provider.started_ids == Ids{2, 3, 4, 5, 6, 7}, "game start: and with the next frame started before it");
+   present();
+   present();
+   Check(provider.frame_ids.back() == 9 && provider.started_ids.back() == 10 && std::ranges::is_sorted(provider.started_ids), "game start: presents without a call wait again, with the IDs they started");
+   call();
+   present();
+   call();
+
+   // A loading screen's present in the middle of the game's wait isn't one of its frames. XeLL and Reflex need the later ones to have their starts' IDs.
+   for (const size_t begun : {1, 2}) // Frames, at each present
+   {
+      present();
+      call();
+      present();
+      provider.on_start = present;
+      for (size_t i = 0; i < begun; i++)
+         call();
+      const auto run = [&](int count) {
+         for (int i = 0; i < count; i++)
+         {
+            present();
+            call();
+         }
+      };
+      run(3); // The first ones move on
+      constexpr int COUNT = 6;
+      const size_t started = provider.started_ids.size() - begun, presented = provider.frame_ids.size();
+      run(COUNT);
+      const std::span starts = std::span(provider.started_ids).subspan(started, COUNT), presents = std::span(provider.frame_ids).subspan(presented);
+      Check(std::ranges::equal(starts, presents) && starts.back() - starts.front() == COUNT - 1, begun == 1 ? "game start: after a present in the game's wait the IDs are the starts' again, one after the other" : "game start: and in a game that is always a frame ahead");
+      for (size_t i = 0; i < begun; i++)
+         present();
+   }
+   Check(std::ranges::adjacent_find(provider.frame_ids, std::greater_equal{}) == provider.frame_ids.end(), "game start: no present has an ID twice");
+   present();
+   call();
+   present();
+   call();
+
+   // On the presenting thread, in the middle of the game's wait
+   std::atomic<bool> gone = false;
+   bool lived = false;
+   std::jthread other;
+   present();
+   provider.on_start = [&] {
+      other = std::jthread([&] {
+         game.Destroy();
+         gone = true;
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      lived = !gone;
+   };
+   call();
+   other.join();
+   const size_t started = provider.started_ids.size();
+   call();
+   Check(lived && gone && provider.started_ids.size() == started, "game start: the provider's swapchain goes after its wait, and then nothing waits");
+   frames.Forget(device);
+   Pick(FG::Provider::Auto);
+}
+
 // The images are written again by the game's next frame
 void TestInputs()
 {
@@ -594,12 +703,32 @@ void TestInputs()
       world.calls.clear();
       world.has_inputs = has_inputs;
       game.Update(MAIN);
-      game.Present(MAIN);
+      game.Present(MAIN, ToHandle<VkQueue>(21));
       return world.calls;
    };
    using Calls = std::vector<std::string>;
-   Check(play(true) == Calls{"provider", "queue waits 1"}, "inputs: the queue waits, after the present, until that frame's were read");
-   Check(play(false) == Calls{"provider"}, "inputs: and for nothing after a frame without them");
+   const auto submit = [](VkQueue queue) {
+      world.calls.clear();
+      FG::Vulkan::WaitBeforeSubmit(*world.dispatch, queue);
+      return world.calls;
+   };
+   const VkQueue queue = ToHandle<VkQueue>(21), other_queue = ToHandle<VkQueue>(22);
+   Check(submit(queue).empty(), "inputs: before the first present, a submission waits for nothing");
+   Check(play(true) == Calls{"provider"}, "inputs: the queue doesn't wait after the present, which would stop the GPU until the provider's signal");
+   Check(submit(other_queue).empty(), "inputs: nor does a submission to another queue");
+   Check(submit(queue) == Calls{"wait 1"}, "inputs: the game's next one to that queue comes after the provider has read them");
+   Check(submit(queue).empty(), "inputs: only the first one waits");
+   play(true);
+   Check(submit(queue) == Calls{"wait 2"}, "inputs: each present has its own wait");
+   Check(play(false) == Calls{"provider"} && submit(queue).empty(), "inputs: and there is none after a frame without them");
+   play(true);
+   world.warnings = 0;
+   world.read_result = VK_TIMEOUT;
+   Check(submit(queue) == Calls{"wait 4"} && world.warnings == 1 && submit(queue).empty(), "inputs: a signal that doesn't come lets the game go on, with a warning");
+   world.read_result = VK_SUCCESS;
+   play(true);
+   game.Destroy();
+   Check(submit(queue).empty(), "inputs: once the swapchain is gone, with its semaphore, nothing waits");
 }
 
 // Of the frames from `first` on
@@ -688,7 +817,7 @@ void TestHeldInputs()
       world.late_waits = 1;
       FG::Vulkan::Suspend(*world.dispatch);
       game.Destroy();
-      Check(world.calls == Calls{"fence, too late", "fence", "wait 1", "the swapchain goes"}, "held: the swapchain stays while the queue waits for the provider's semaphore");
+      Check(world.calls == Calls{"fence, too late", "fence", "wait 1", "the swapchain goes"}, "held: the swapchain stays until the provider has read them");
    }
    {
       Game game;
@@ -1173,6 +1302,7 @@ int main()
    TestCreation();
    TestWindows();
    TestInputs();
+   TestGameStart(); // Last of those that count the presents' waits: the frames are used from here on
    TestHeldInputs();
    TestTurns();
    TestReuse();

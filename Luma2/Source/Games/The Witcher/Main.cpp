@@ -182,7 +182,6 @@ float ReactiveScale = 1.f; // The additive draws' reactivity, scaled (AMD's defa
 float ReactiveThreshold = 0.5f; // The alpha blended draws': under it 0, over it 0.9 (AMD's 0.2)
 int32_t SmaaPredication = 1;
 float SmaaPredicationTolerance = 0.02f; // A fraction of view depth
-int32_t SmaaPredicationView = 0; // The predication mask instead of the antialiased scene
 int32_t MsaaCoverage = 1;
 #else
 constexpr bool MotionVectorsWithoutUpscaler = false;
@@ -192,7 +191,6 @@ constexpr float ReactiveScale = 1.f;
 constexpr float ReactiveThreshold = 0.5f;
 constexpr bool SmaaPredication = true;
 constexpr float SmaaPredicationTolerance = 0.02f;
-constexpr bool SmaaPredicationView = false;
 constexpr bool MsaaCoverage = true;
 #endif
 
@@ -693,7 +691,10 @@ bool DrawUpscaler(ID3D11DeviceContext* context, DeviceData& data, const MV::D3D1
 
 // SharpU keeps the triangular areas for patterns 3 and 12. Edge detection works on the gamma code, the
 // neighborhood blending filters in linear light.
-constexpr Effects::SMAA::Options SMAA_OPTIONS = {.area_texture = Effects::SMAA::AreaTexture::SharpU, .gamma_encoded = true};
+Effects::SMAA::Options SmaaOptions()
+{
+   return {.area_texture = Effects::SMAA::AreaTexture::SharpU, .gamma_encoded = true, .predication_tolerance = SmaaPredicationTolerance};
+}
 
 // SMAA ULTRA on the scene (the post passes then see it antialiased, the UI draws after), predicated by the scene depth's edges. With T2x
 // and this frame's motion vectors (`filled`: the fill wrote them), it resolves with the previous frame; without them this frame is 1x and the
@@ -707,18 +708,8 @@ bool DrawSMAA(ID3D11DeviceContext* context, DeviceData& data, bool filled)
    const auto snapshot = Snapshot(context, data, target);
    if (!snapshot)
       return false;
-   // Null, for a plain ULTRA, when an input is missing
-   ComPtr<ID3D11ShaderResourceView> predication;
-   if (SmaaPredication && game.depth_srv && Size(game.depth_srv.Get()) == size && DB::HasShader(device, "Witcher_DepthEdges"_h))
-   {
-      if (const auto edges = Texture(device, "witcher_predication"_h, size, DXGI_FORMAT_R16_FLOAT, D3D11_BIND_UNORDERED_ACCESS))
-      {
-         Dispatch(context, "Witcher_DepthEdges"_h, std::array{edges->uav.Get()}, std::array{game.depth_srv.Get()}, Groups(size), {.custom_data_3 = SmaaPredicationTolerance});
-         predication = edges->srv;
-      }
-   }
-   if (SmaaPredicationView && predication)
-      return CopyToScene(context, data, predication.Get(), /*alpha*/ true);
+   // The scene's depth. Null, for a plain ULTRA, when it's missing or of another size.
+   auto* const predication = SmaaPredication && Size(game.depth_srv.Get()) == size ? game.depth_srv.Get() : nullptr;
 
    const auto* const state = MV::D3D11::GetState(context);
    const bool t2x = game.t2x && filled && state && state->srv && Size(state->srv.Get()) == size;
@@ -728,14 +719,14 @@ bool DrawSMAA(ID3D11DeviceContext* context, DeviceData& data, bool filled)
    if (t2x && output)
    {
       game.t2x_resolved = Effects::SMAA::D3D11::DrawT2x(context, snapshot->srv.Get(), output->rtv.Get(),
-                             {.velocity = state->srv.Get(), .subsample = float(game.t2x_phase + 1), .history_valid = game.t2x_history}, SMAA_OPTIONS, nullptr, predication.Get()) &&
+                             {.velocity = state->srv.Get(), .subsample = float(game.t2x_phase + 1), .history_valid = game.t2x_history}, SmaaOptions(), nullptr, predication) &&
          CopyToScene(context, data, output->srv.Get(), /*alpha*/ false);
    }
    bool drawn = game.t2x_resolved;
    if (!drawn && !multisampled)
-      drawn = Effects::SMAA::D3D11::Draw(context, snapshot->srv.Get(), target, SMAA_OPTIONS, nullptr, predication.Get());
+      drawn = Effects::SMAA::D3D11::Draw(context, snapshot->srv.Get(), target, SmaaOptions(), nullptr, predication);
    else if (!drawn && output)
-      drawn = Effects::SMAA::D3D11::Draw(context, snapshot->srv.Get(), output->rtv.Get(), SMAA_OPTIONS, nullptr, predication.Get()) && CopyToScene(context, data, output->srv.Get(), /*alpha*/ true);
+      drawn = Effects::SMAA::D3D11::Draw(context, snapshot->srv.Get(), output->rtv.Get(), SmaaOptions(), nullptr, predication) && CopyToScene(context, data, output->srv.Get(), /*alpha*/ true);
    counters.smaa += drawn;
    counters.smaa_predicated += drawn && predication;
    counters.smaa_t2x += game.t2x_resolved;
@@ -1182,8 +1173,8 @@ void ReleaseDepthView(GameDeviceData& game)
 constexpr uint32_t IDLE_RELEASE_FRAMES = 300;
 
 // SMAA, its T2x, frame generation
-constexpr std::array<std::array<uint64_t, 4>, 3> IDLE_TEXTURES = {{
-   {"smaa_edges"_h, "smaa_weights"_h, "witcher_smaa"_h, "witcher_predication"_h},
+constexpr std::array<std::array<uint64_t, 5>, 3> IDLE_TEXTURES = {{
+   {"smaa_edges"_h, "smaa_weights"_h, "smaa_mask"_h, "witcher_smaa"_h},
    {"smaa_t2x_a"_h, "smaa_t2x_b"_h},
    {DB::Fg::HUDLESS},
 }};
@@ -1380,18 +1371,6 @@ const Setting SETTINGS[] = {
       .format = "%.3f",
       .source = Binding{&SmaaPredicationTolerance},
       .live = true,
-   },
-   {
-      .key = "SMAAPredicationDebugView",
-      .label = "SMAA Predication Debug View",
-      .tooltip = "Show the predication mask (red) instead of the scene.\nWant: black on flat surfaces, red across silhouettes. Not saved.",
-      .category = "Anti-Aliasing",
-      .game_table = "AntiAliasing",
-      .visibility = Settings::Visibility::Development,
-      .default_value = false,
-      .source = Binding{&SmaaPredicationView},
-      .live = true,
-      .save_value = KeepDefault,
    },
    {
       .key = "MSAACoverage",
@@ -1687,7 +1666,7 @@ void Luma::Game::Init()
 
    Shaders::Files::AddCustom({.name = "Witcher_MSAAResolve", .file = "Core/Luma_MSAAResolve_PS.hlsl", .target = "ps_5_0"});
    Shaders::Files::AddCustom({.name = "Witcher_BloomPrefilter", .file = "Luma_Witcher_BloomPrefilter.hlsl", .target = "ps_5_0", .entry = "bloom_prefilter_ps"});
-   Effects::SMAA::SetFeatures({.morphological_edges = true, .edgeness_predication = true, .t2x = true, .t2x_uv_velocity = true});
+   Effects::SMAA::SetFeatures({.morphological_edges = true, .depth_predication = true, .t2x = true, .t2x_uv_velocity = true});
 
    SetOptions({
       // dgVoodoo's translated shaders use b3 (its state) and b4 (the D3D9 constants)
@@ -1713,7 +1692,7 @@ void Luma::Game::Init()
       .formats = {DXGI_FORMAT_R8G8B8A8_TYPELESS},
       .size_filters = SizeFilters::SwapchainResolution | SizeFilters::SwapchainAspectRatio | SizeFilters::No1Px,
    });
-   for (const auto name : {"witcher_output", "witcher_exposure", "witcher_snapshot", "witcher_smaa", "witcher_predication", "witcher_bloom_source"})
+   for (const auto name : {"witcher_output", "witcher_exposure", "witcher_snapshot", "witcher_smaa", "witcher_bloom_source"})
       Resources::Database::RegisterRuntimeTexture(name);
 
    Events events = {.on_init_swapchain = OnInitSwapchain, .on_present = OnPresent, .on_draw_settings = DrawSettings};
