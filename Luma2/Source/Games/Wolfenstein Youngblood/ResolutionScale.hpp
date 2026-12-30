@@ -94,6 +94,7 @@ enum class CVar : uint8_t
    LightVolumeWidth,
    QueryThreshold,
    ReflectionsBlurRadius, // Only with ray traced reflections, see RayJitterPatch.hpp
+   KeepLights, // Those behind the camera too, for what the reflections see there: RayHitPatch.hpp
    Count,
 };
 

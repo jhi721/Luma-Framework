@@ -617,7 +617,7 @@ public:
    bool Find(const Engine& engine)
    {
       constexpr std::array<std::string_view, FOUND_COUNT> NAMES = {
-         "r_asyncPostProcess", "r_shadingRate", "vt_lodBias", "vt_feedbackLodBias", "r_lightScatteringQualityResClamp", "r_queryThreshold", "rt_glossyReflectionsBlurRadius", "r_antialiasing", "r_clusteredDeferredRendering", "r_TAASafeMode", "rs_enable", "rs_forceFractionX", "r_waterHalfRes"};
+         "r_asyncPostProcess", "r_shadingRate", "vt_lodBias", "vt_feedbackLodBias", "r_lightScatteringQualityResClamp", "r_queryThreshold", "rt_glossyReflectionsBlurRadius", "rt_keepLightsOutsideFrustum", "r_antialiasing", "r_clusteredDeferredRendering", "r_TAASafeMode", "rs_enable", "rs_forceFractionX", "r_waterHalfRes"};
       constexpr size_t NAME = 0x48, NEXT = 0x88;
       set = engine.set_cvar;
       found = {};
@@ -684,7 +684,7 @@ private:
    static constexpr size_t INTEGER = 0x30, FLOAT = 0x34;
    static constexpr size_t FOUND_COUNT = CVAR_COUNT + 6; // By CVar, then what Luma doesn't write here
 
-   static constexpr bool IsInteger(CVar cvar) { return cvar == CVar::AsyncPostProcess || cvar == CVar::ShadingRate || cvar == CVar::LightVolumeWidth || cvar == CVar::QueryThreshold; }
+   static constexpr bool IsInteger(CVar cvar) { return cvar == CVar::AsyncPostProcess || cvar == CVar::ShadingRate || cvar == CVar::LightVolumeWidth || cvar == CVar::QueryThreshold || cvar == CVar::KeepLights; }
 
    template <typename Value>
    static Value Read(const std::byte* object, size_t offset)

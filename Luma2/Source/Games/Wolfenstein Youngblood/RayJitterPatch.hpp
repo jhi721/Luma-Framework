@@ -17,6 +17,8 @@
 // - Jitter: through the point of the pixel that the frame's jitter samples, for DLSS Ray Reconstruction. The game's own start a quarter of a pixel to either
 //   side of the middle in turn, whatever the jitter, which its TAA makes nothing of.
 // - Offset: closer to the surface. The game's start 7.5 cm above one that is 10 m away, and what touches it comes off in the reflection.
+// - Lobe: nearly all of the directions that the material asks for, for DLSS Ray Reconstruction. The game leaves out the outer quarter against noise.
+// RayHitPatch.hpp has the changes of what they hit.
 namespace Youngblood {
 constexpr std::array<uint32_t, 2> RAY_SHADERS = {0xA36503BF, 0xAFCFDDD3}; // Of the opaque surfaces and of the glass
 
@@ -26,16 +28,24 @@ constexpr uint32_t RAY_JITTER_PHASES = 32; // How many the engine has to have wh
 constexpr float2 GAME_RAY_OFFSET = {0.005f, 0.007f};
 constexpr float2 RAY_OFFSET = {0.001f, 0.0015f};
 
+// What the first random number of a direction is multiplied by. Not 1: the last directions are at the horizon.
+constexpr float GAME_RAY_LOBE = 0.75f, RAY_LOBE = 0.95f;
+
 enum RayChange : uint32_t // Bits
 {
    RAY_CHANGE_JITTER = 1,
    RAY_CHANGE_OFFSET = 2,
+   RAY_CHANGE_LIGHTS = 4,
+   RAY_CHANGE_AMBIENT = 8,
+   RAY_CHANGE_LOBE = 16,
+   RAY_CHANGE_VIEW = 32,
+   RAY_CHANGES_END = 64,
 };
 
-// The switch: a fraction of "rt_glossyReflectionsBlurRadius" that nobody sets, the bits / 128. The shaders have that variable in a constant that they don't
-// read. To the composite, whose blur has it as a radius, it's 0.02 pixels at most.
-constexpr float RAY_MARK_STEP = 1.f / 128.f;
-constexpr float RAY_MARK_TOLERANCE = 1.f / 16384.f;
+// The switch: a fraction of "rt_glossyReflectionsBlurRadius" that nobody sets, the bits / 1024. The shaders have that variable in a constant that they don't
+// read. To the composite, whose blur has it as a radius, it's 0.06 pixels at most.
+constexpr float RAY_MARK_STEP = 1.f / 1024.f;
+constexpr float RAY_MARK_TOLERANCE = 1.f / 256.f; // In steps. The marks are exact, a radius like 50.04 isn't one: 40.96 steps.
 
 // The player's own radius without a change, else the nearest whole one with the mark
 inline float MarkRays(float blur_radius, uint32_t changes)
@@ -44,9 +54,11 @@ inline float MarkRays(float blur_radius, uint32_t changes)
 }
 
 namespace Rays {
-constexpr uint32_t OP_CONVERT_F_TO_S = 110, OP_LOGICAL_OR = 166, OP_SELECT = 169, OP_I_EQUAL = 170, OP_F_ORD_LESS_THAN = 184, OP_BITWISE_AND = 199, OP_LABEL = 248;
+constexpr uint32_t OP_FUNCTION_CALL = 57, OP_CONVERT_F_TO_U = 109, OP_CONVERT_F_TO_S = 110, OP_CONVERT_U_TO_F = 112, OP_VECTOR_TIMES_SCALAR = 142, OP_DOT = 148;
+constexpr uint32_t OP_LOGICAL_OR = 166, OP_LOGICAL_AND = 167, OP_SELECT = 169, OP_I_EQUAL = 170, OP_I_NOT_EQUAL = 171, OP_U_LESS_THAN = 176, OP_F_ORD_EQUAL = 180, OP_F_ORD_LESS_THAN = 184;
+constexpr uint32_t OP_BITWISE_AND = 199, OP_LABEL = 248;
 constexpr uint32_t FABS = 4, FRACT = 10; // Of GLSL.std.450
-constexpr uint32_t STORAGE_UNIFORM = 2, STORAGE_FUNCTION = 7;
+constexpr uint32_t STORAGE_UNIFORM = 2, STORAGE_FUNCTION = 7, WORLD_RAY_DIRECTION = 5322;
 constexpr uint32_t FRAME_ROW = 6, REFLECTIONS_ROW = 19; // Of the view's constants. The latter's y is the blur's radius.
 
 struct Module
@@ -58,9 +70,10 @@ struct Module
    };
 
    std::unordered_map<uint32_t, Luma::Shaders::Spirv::Instruction> definitions; // By id, of what has a type and a result
+   std::vector<Luma::Shaders::Spirv::Instruction> code; // All of the functions
    std::vector<Luma::Shaders::Spirv::Instruction> selects, stores, chains;
    std::vector<Sum> sums;
-   uint32_t extended = 0, int_type = 0, uint_type = 0, float_type = 0, float2_type = 0, bool_type = 0, float2_pointer = 0;
+   uint32_t extended = 0, int_type = 0, uint_type = 0, float_type = 0, float2_type = 0, float3_type = 0, bool_type = 0, float2_pointer = 0, ray_direction = 0;
    size_t first_function = 0;
 
    // The operands after the type and the result, empty for another instruction
@@ -76,19 +89,30 @@ struct Module
       return !constant.empty() && constant[0] == value;
    }
 
+   bool IsNumber(uint32_t id, float value) const { return IsConstant(id, std::bit_cast<uint32_t>(value)); }
+
    // To a float of a uniform buffer
    bool IsFloatPointer(uint32_t type) const
    {
       const auto pointer = definitions.find(type);
       return pointer != definitions.end() && pointer->second.op == Luma::Shaders::Spirv::OP_TYPE_POINTER && pointer->second.operands[1] == STORAGE_UNIFORM && pointer->second.operands[2] == float_type;
    }
+
+   // The address of another number in the row that has the mark, for the view's constants. Null if the shader doesn't read it.
+   const Luma::Shaders::Spirv::Instruction* FindReflectionsRow(uint32_t component) const
+   {
+      const auto found = std::ranges::find_if(chains, [&](const Luma::Shaders::Spirv::Instruction& chain) {
+         return chain.operands.size() == 5 && IsConstant(chain.operands[3], REFLECTIONS_ROW) && IsConstant(chain.operands[4], component) && IsFloatPointer(chain.operands[0]);
+      });
+      return found != chains.end() ? &*found : nullptr;
+   }
 };
 
-// None for another shader than the two, or without a type that the changes need
-inline std::optional<Module> Read(std::span<const uint32_t> words, uint32_t hash)
+// None for a shader that isn't one of `hashes`, or without a type that the changes need
+inline std::optional<Module> Read(std::span<const uint32_t> words, uint32_t hash, std::span<const uint32_t> hashes = RAY_SHADERS)
 {
    using namespace Luma::Shaders::Spirv;
-   if (words.size() <= HEADER_WORDS || !std::ranges::contains(RAY_SHADERS, hash))
+   if (words.size() <= HEADER_WORDS || !std::ranges::contains(hashes, hash))
       return std::nullopt;
    Module module;
    size_t variables = 0; // After the first label of the function
@@ -99,11 +123,19 @@ inline std::optional<Module> Read(std::span<const uint32_t> words, uint32_t hash
          return std::nullopt;
       at = instruction->GetEnd();
       const std::span<const uint32_t> operands = instruction->operands;
+      if (module.first_function != 0)
+      {
+         module.code.push_back(*instruction);
+      }
       switch (instruction->op)
       {
       case OP_EXT_INST_IMPORT:
          if (operands.size() > 1 && GetString(operands.subspan(1)) == "GLSL.std.450")
             module.extended = operands[0];
+         break;
+      case OP_DECORATE:
+         if (operands.size() == 3 && operands[1] == BUILT_IN && operands[2] == WORLD_RAY_DIRECTION)
+            module.ray_direction = operands[0];
          break;
       case OP_TYPE_BOOL: module.bool_type = operands[0]; break;
       case OP_TYPE_INT:
@@ -117,6 +149,8 @@ inline std::optional<Module> Read(std::span<const uint32_t> words, uint32_t hash
       case OP_TYPE_VECTOR:
          if (operands.size() == 3 && operands[1] == module.float_type && operands[2] == 2)
             module.float2_type = operands[0];
+         if (operands.size() == 3 && operands[1] == module.float_type && operands[2] == 3)
+            module.float3_type = operands[0];
          break;
       case OP_TYPE_POINTER:
          if (operands.size() == 3 && operands[1] == STORAGE_FUNCTION && operands[2] == module.float2_type)
@@ -134,11 +168,22 @@ inline std::optional<Module> Read(std::span<const uint32_t> words, uint32_t hash
       case OP_LOAD:
       case OP_ACCESS_CHAIN:
       case OP_COMPOSITE_CONSTRUCT:
+      case OP_VECTOR_SHUFFLE:
       case OP_CONVERT_F_TO_S:
       case OP_BITWISE_AND:
       case OP_I_EQUAL:
       case OP_F_MUL:
       case OP_F_ADD:
+      case OP_F_SUB:
+      case OP_F_DIV:
+      case OP_EXT_INST:
+      case OP_FUNCTION_CALL:
+      case OP_VECTOR_TIMES_SCALAR:
+      case OP_DOT:
+      case OP_LOGICAL_OR:
+      case OP_I_NOT_EQUAL:
+      case OP_U_LESS_THAN:
+      case OP_F_ORD_EQUAL:
          if (operands.size() < 3)
             return std::nullopt;
          module.definitions[operands[1]] = *instruction;
@@ -173,20 +218,22 @@ struct Patch
 // The constants of a change's test, before the first function
 struct Mark
 {
-   uint32_t row = 0, component = 0, tolerance = 0;
-   std::array<uint32_t, 2> fractions = {}; // Of the change alone and of both
+   uint32_t row = 0, component = 0, steps = 0, half = 0, tolerance = 0, end = 0, change = 0, zero = 0;
 };
 
 inline Mark AddMark(Patch* patch, const Module& module, RayChange change)
 {
    return {.row = patch->AddConstant(module.int_type, REFLECTIONS_ROW),
       .component = patch->AddConstant(module.uint_type, 1),
+      .steps = patch->AddConstant(module.float_type, std::bit_cast<uint32_t>(1.f / RAY_MARK_STEP)),
+      .half = patch->AddConstant(module.float_type, std::bit_cast<uint32_t>(0.5f)),
       .tolerance = patch->AddConstant(module.float_type, std::bit_cast<uint32_t>(RAY_MARK_TOLERANCE)),
-      .fractions = {patch->AddConstant(module.float_type, std::bit_cast<uint32_t>(float(change) * RAY_MARK_STEP)),
-         patch->AddConstant(module.float_type, std::bit_cast<uint32_t>(float(RAY_CHANGE_JITTER | RAY_CHANGE_OFFSET) * RAY_MARK_STEP))}};
+      .end = patch->AddConstant(module.uint_type, RAY_CHANGES_END),
+      .change = patch->AddConstant(module.uint_type, change),
+      .zero = patch->AddConstant(module.uint_type, 0)};
 }
 
-// Whether the change is on: a bool's id
+// Whether the change is on: a bool's id. The fraction has to be a whole number of steps, below all the bits' sum, with the change's bit.
 inline uint32_t TestMark(Patch* patch, const Module& module, const Mark& mark, uint32_t float_pointer, uint32_t view)
 {
    using namespace Luma::Shaders::Spirv;
@@ -194,17 +241,20 @@ inline uint32_t TestMark(Patch* patch, const Module& module, const Mark& mark, u
    Append(patch->words, OP_ACCESS_CHAIN, {float_pointer, address, view, mark.row, mark.component});
    Append(patch->words, OP_LOAD, {module.float_type, radius, address});
    Append(patch->words, OP_EXT_INST, {module.float_type, fraction, module.extended, FRACT, radius});
-   std::array<uint32_t, 2> matches;
-   for (size_t i = 0; i < matches.size(); i++)
-   {
-      const uint32_t difference = patch->bound++, distance = patch->bound++;
-      matches[i] = patch->bound++;
-      Append(patch->words, OP_F_SUB, {module.float_type, difference, fraction, mark.fractions[i]});
-      Append(patch->words, OP_EXT_INST, {module.float_type, distance, module.extended, FABS, difference});
-      Append(patch->words, OP_F_ORD_LESS_THAN, {module.bool_type, matches[i], distance, mark.tolerance});
-   }
-   const uint32_t is_on = patch->bound++;
-   Append(patch->words, OP_LOGICAL_OR, {module.bool_type, is_on, matches[0], matches[1]});
+   const uint32_t steps = patch->bound++, above = patch->bound++, bits = patch->bound++, whole = patch->bound++, difference = patch->bound++, distance = patch->bound++;
+   Append(patch->words, OP_F_MUL, {module.float_type, steps, fraction, mark.steps});
+   Append(patch->words, OP_F_ADD, {module.float_type, above, steps, mark.half});
+   Append(patch->words, OP_CONVERT_F_TO_U, {module.uint_type, bits, above});
+   Append(patch->words, OP_CONVERT_U_TO_F, {module.float_type, whole, bits});
+   Append(patch->words, OP_F_SUB, {module.float_type, difference, steps, whole});
+   Append(patch->words, OP_EXT_INST, {module.float_type, distance, module.extended, FABS, difference});
+   const uint32_t is_whole = patch->bound++, is_mark = patch->bound++, bit = patch->bound++, has_bit = patch->bound++, is_marked = patch->bound++, is_on = patch->bound++;
+   Append(patch->words, OP_F_ORD_LESS_THAN, {module.bool_type, is_whole, distance, mark.tolerance});
+   Append(patch->words, OP_U_LESS_THAN, {module.bool_type, is_mark, bits, mark.end});
+   Append(patch->words, OP_BITWISE_AND, {module.uint_type, bit, bits, mark.change});
+   Append(patch->words, OP_I_NOT_EQUAL, {module.bool_type, has_bit, bit, mark.zero});
+   Append(patch->words, OP_LOGICAL_AND, {module.bool_type, is_marked, is_whole, is_mark});
+   Append(patch->words, OP_LOGICAL_AND, {module.bool_type, is_on, is_marked, has_bit});
    return is_on;
 }
 } // namespace Rays
@@ -340,10 +390,8 @@ inline std::optional<std::vector<uint32_t>> PatchRayOffset(std::span<const uint3
       return std::nullopt;
 
    // The view's constants, by the longest hit distance: next to the mark
-   const auto longest = std::ranges::find_if(module->chains, [&](const Instruction& chain) {
-      return chain.operands.size() == 5 && module->IsConstant(chain.operands[3], REFLECTIONS_ROW) && module->IsConstant(chain.operands[4], 3) && module->IsFloatPointer(chain.operands[0]);
-   });
-   if (longest == module->chains.end())
+   const Instruction* longest = module->FindReflectionsRow(3);
+   if (!longest)
       return std::nullopt;
 
    Patch patch = {.words = std::vector<uint32_t>(words.begin(), words.begin() + module->first_function), .bound = words[BOUND_WORD]};
@@ -358,6 +406,42 @@ inline std::optional<std::vector<uint32_t>> PatchRayOffset(std::span<const uint3
    Append(patch.words, OP_F_MUL, {product->operands[0], product->operands[1], selected_factor, product->operands[3]});
    Append(patch.words, OP_F_ADD, {sum->operands[0], sum->operands[1], selected_constant, sum->operands[3]});
    patch.words.insert(patch.words.end(), words.begin() + sum->GetEnd(), words.end());
+   patch.words[BOUND_WORD] = patch.bound;
+   return patch.words;
+}
+
+// None as above, and for the glass, which has no lobe. "trim = 0.75" becomes "trim = marked ? 0.95 : 0.75".
+inline std::optional<std::vector<uint32_t>> PatchRayLobe(std::span<const uint32_t> words, uint32_t hash)
+{
+   using namespace Luma::Shaders::Spirv;
+   using namespace Rays;
+   const std::optional<Module> module = Read(words, hash, std::span(RAY_SHADERS).first(1));
+   const Instruction* view = module ? module->FindReflectionsRow(3) : nullptr;
+   if (!view)
+      return std::nullopt;
+
+   const Instruction* found = nullptr;
+   for (const Instruction& store : module->stores)
+   {
+      if (store.operands.size() != 2 || !module->IsNumber(store.operands[1], GAME_RAY_LOBE))
+         continue;
+      if (found)
+         return std::nullopt;
+      found = &store;
+   }
+   if (!found)
+      return std::nullopt;
+
+   Patch patch = {.words = std::vector<uint32_t>(words.begin(), words.begin() + module->first_function), .bound = words[BOUND_WORD]};
+   patch.words.reserve(words.size() + 128);
+   const Mark mark = AddMark(&patch, *module, RAY_CHANGE_LOBE);
+   const uint32_t lobe = patch.AddConstant(module->float_type, std::bit_cast<uint32_t>(RAY_LOBE));
+   patch.words.insert(patch.words.end(), words.begin() + module->first_function, words.begin() + found->begin);
+   const uint32_t is_marked = TestMark(&patch, *module, mark, view->operands[0], view->operands[2]);
+   const uint32_t selected = patch.bound++;
+   Append(patch.words, OP_SELECT, {module->float_type, selected, is_marked, lobe, found->operands[1]});
+   Append(patch.words, OP_STORE, {found->operands[0], selected});
+   patch.words.insert(patch.words.end(), words.begin() + found->GetEnd(), words.end());
    patch.words[BOUND_WORD] = patch.bound;
    return patch.words;
 }

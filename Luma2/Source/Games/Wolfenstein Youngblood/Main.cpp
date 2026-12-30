@@ -13,6 +13,7 @@
 #include "NativeDlss.hpp"
 #include "PauseState.hpp"
 #include "RayGuides.hpp"
+#include "RayHitPatch.hpp"
 #include "RayJitterPatch.hpp"
 #include "ResolutionScale.hpp"
 #include "Resources/ResourceUpgrades.hpp"
@@ -197,6 +198,24 @@ std::optional<std::vector<uint8_t>> PatchScene(ShaderStage stage, uint32_t hash,
 
 std::optional<std::vector<uint32_t>> PatchRays(uint32_t hash, std::span<const uint32_t> code)
 {
+#if DEVELOPMENT
+   if (std::ranges::contains(Youngblood::LIT_HIT_SHADERS, hash))
+   {
+      std::optional<std::vector<uint32_t>> lit = Youngblood::PatchHitLights(code, hash);
+      if (lit)
+      {
+         lit = Youngblood::PatchHitView(*lit, hash);
+      }
+      if (lit)
+      {
+         lit = Youngblood::PatchHitAmbient(*lit, hash);
+      }
+      if (lit)
+         return lit;
+      Log::Warning("Youngblood: what the rays of {:08X} hit is lit as in the game, the shader isn't as expected", hash);
+      return std::nullopt;
+   }
+#endif
    if (!std::ranges::contains(Youngblood::RAY_SHADERS, hash))
       return std::nullopt;
    std::optional<std::vector<uint32_t>> patched = Youngblood::PatchRayJitter(code, hash);
@@ -206,6 +225,12 @@ std::optional<std::vector<uint32_t>> PatchRays(uint32_t hash, std::span<const ui
       patched = std::move(with_offset);
    else
       Log::Warning("Youngblood: the rays of {:08X} start as far from the surface as the game's, the shader isn't as expected", hash);
+#if DEVELOPMENT
+   if (std::optional<std::vector<uint32_t>> with_lobe = Youngblood::PatchRayLobe(patched ? std::span<const uint32_t>(*patched) : code, hash))
+      patched = std::move(with_lobe);
+   else if (hash == Youngblood::RAY_SHADERS[0])
+      Log::Warning("Youngblood: the rays of {:08X} take the game's part of their directions, the shader isn't as expected", hash);
+#endif
    return patched;
 }
 
@@ -339,9 +364,11 @@ bool DenoisesReflections()
 
 #if DEVELOPMENT
 int32_t RRRayJitter = 1, RROpaqueColor = 1, RRBlurGuide = 1, RTRayOffset = 1, RTFilterFix = 1; // 0 or 1
+int32_t RTAllLights = 0, RTHitView = 0, RTHitAmbient = 0, RRWideLobe = 0; // 0 or 1. Not seen in the game yet: only Development builds have them.
 int32_t RRMatrices = 0; // MatrixOrder
 #else
 constexpr int32_t RRRayJitter = 1, RROpaqueColor = 1, RRBlurGuide = 1, RTRayOffset = 1, RTFilterFix = 1;
+constexpr int32_t RTAllLights = 0, RTHitView = 0, RTHitAmbient = 0, RRWideLobe = 0;
 #endif
 
 // Turned on during a session, it only starts with the next one: until then nothing would read its images
@@ -515,7 +542,15 @@ void OnEngineFrame()
          asked.min_fraction = Youngblood::FindFractions(size, AdaptiveMinScale);
       wanted = Youngblood::GetWanted({.fraction = asked.fraction, .ratio_bias = std::log2(held_ratio), .mip_bias = asked.mip_bias, .adaptive = adaptive, .query_threshold = control.GetOwn(cvars, Youngblood::CVar::QueryThreshold)});
    }
-   uint32_t ray_changes = RTRayOffset != 0 && last_draws.is_composite_traced && Settings::IsEnabled() ? Youngblood::RAY_CHANGE_OFFSET : 0;
+   uint32_t ray_changes = 0;
+   if (last_draws.is_composite_traced && Settings::IsEnabled())
+   {
+      ray_changes = (RTRayOffset != 0 ? Youngblood::RAY_CHANGE_OFFSET : 0) | (RTAllLights != 0 ? Youngblood::RAY_CHANGE_LIGHTS : 0) | (RTHitView != 0 ? Youngblood::RAY_CHANGE_VIEW : 0) | (RTHitAmbient != 0 ? Youngblood::RAY_CHANGE_AMBIENT : 0);
+      if (RTAllLights != 0)
+      {
+         wanted[size_t(Youngblood::CVar::KeepLights)] = 1.f;
+      }
+   }
    if (can_upscale && DenoisesReflections())
    {
       asked.jitter_phases = Youngblood::RAY_JITTER_PHASES; // NVIDIA's least at any scale, and the engine's most
@@ -523,6 +558,10 @@ void OnEngineFrame()
       if (RRRayJitter != 0)
       {
          ray_changes |= Youngblood::RAY_CHANGE_JITTER;
+      }
+      if (RRWideLobe != 0)
+      {
+         ray_changes |= Youngblood::RAY_CHANGE_LOBE;
       }
    }
    if (ray_changes != 0)
@@ -1896,6 +1935,54 @@ const Setting SETTINGS[] = {
       .visibility = Settings::Visibility::Development,
       .default_value = true,
       .source = Binding{&RTRayOffset},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RTAllLights",
+      .label = "RT All Lights",
+      .tooltip = "What the reflections see off the screen gets all of the frame's lights, those behind the camera too. Off: the lights at the edge of the screen, as in the game. Not saved.",
+      .category = "Anti-Aliasing",
+      .game_table = "AntiAliasing",
+      .visibility = Settings::Visibility::Development,
+      .default_value = false,
+      .source = Binding{&RTAllLights},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RTHitView",
+      .label = "RT Hit View",
+      .tooltip = "The highlights in the reflections as seen from the surface that mirrors them. Off: as seen from the camera, as in the game. Not saved.",
+      .category = "Anti-Aliasing",
+      .game_table = "AntiAliasing",
+      .visibility = Settings::Visibility::Development,
+      .default_value = false,
+      .source = Binding{&RTHitView},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RTHitAmbient",
+      .label = "RT Hit Ambient",
+      .tooltip = "The ambient light that a surface in a reflection mirrors comes from where it mirrors to. Off: from its normal, as in the game. Not saved.",
+      .category = "Anti-Aliasing",
+      .game_table = "AntiAliasing",
+      .visibility = Settings::Visibility::Development,
+      .default_value = false,
+      .source = Binding{&RTHitAmbient},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RRWideLobe",
+      .label = "RR Wide Lobe",
+      .tooltip = "With Ray Reconstruction the reflections' rays take nearly all of the directions of a rough surface. Off: three quarters, as in the game. Not saved.",
+      .category = "Anti-Aliasing",
+      .game_table = "AntiAliasing",
+      .visibility = Settings::Visibility::Development,
+      .default_value = false,
+      .source = Binding{&RRWideLobe},
       .live = true,
       .save_value = KeepDefault,
    },

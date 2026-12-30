@@ -44,6 +44,7 @@
     <ClInclude Include="NativeDlss.hpp" />
     <ClInclude Include="PauseState.hpp" />
     <ClInclude Include="RayGuides.hpp" />
+    <ClInclude Include="RayHitPatch.hpp" />
     <ClInclude Include="RayJitterPatch.hpp" />
     <ClInclude Include="ResolutionScale.hpp" />
     <ClInclude Include="ScaledShaders.hpp" />

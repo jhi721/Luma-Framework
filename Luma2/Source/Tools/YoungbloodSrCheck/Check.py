@@ -36,7 +36,7 @@ def drop_known_fault(file):
         module.write(struct.pack(f"<{len(words)}I", *words))
 
 def check_rays(shaders, patched):
-    """The ray generation shaders decompiled before and after RayJitterPatch.hpp: what isn't as it should be"""
+    """The ray tracing shaders decompiled before and after RayJitterPatch.hpp and RayHitPatch.hpp: what isn't as it should be"""
     def decompile(file):
         tool = os.path.join(os.environ["VULKAN_SDK"], "Bin", "spirv-cross.exe")
         text = subprocess.run([tool, "-V", "--version", "460", "--no-es", file], capture_output=True, text=True, check=True).stdout
@@ -55,28 +55,91 @@ def check_rays(shaders, patched):
     near = lambda a, b: all(abs(x - y) < 1e-6 for x, y in zip(a, b, strict=True))
     f32 = lambda value: struct.unpack("<f", struct.pack("<f", value))[0]
     number = r"(-?[\d.e-]+)"
-    test = rf"float (\w+) = fract\(\w+\._m19\.y\);\nbool %s = \(abs\(\1 - {number}\) < {number}\) \|\| \(abs\(\1 - {number}\) < {number}\);"
+
+    def read_marks(text):
+        """The code with "MARK<bit>" for each test of the blur's radius, and whether a radius has a bit"""
+        limits = set()
+        for value, steps, bits in re.findall(r"float (\w+) = fract\(\w+\._m19\.y\) \* 1024\.0;\nuint (\w+) = (uint\(\1 \+ 0\.5\));\n", text):
+            text = re.sub(rf"float {value} = .*\nuint {steps} = .*\n", "", text)
+            test = rf"\(\(abs\({value} - float\({steps}\)\) < {number}\) && \({steps} < (\d+)u\)\) && \(\({steps} & (\d+)u\) != 0u\)"
+            limits.update((float(tolerance), int(end)) for tolerance, end, _ in re.findall(test, text))
+            text = re.sub(test, r"MARK\3", text)
+
+        def is_on(radius, change):
+            tolerance, end = next(iter(limits))
+            steps = f32(radius) % 1 * 1024
+            return abs(steps - int(steps + 0.5)) < tolerance and int(steps + 0.5) < end and bool(int(steps + 0.5) & change)
+        return text, is_on if len(limits) == 1 else None
+
+    # RayHitPatch.hpp's: the game's lines and those in their place, with the names numbered as they come. The same for all 8 shaders.
+    hits = {
+        "lights": ("""bool a = (b._m16.w == 0.0) || (c == 0u);
+uint d = e;
+uint f = g & 4095u;
+h._m1 = i(j);
+if (((b._m40 >> uint(4)) & 3u) != k)""", """bool a = b._m16.w == 0.0;
+bool c = d == 0u;
+bool e = a || c;
+bool f = (MARK4) && (!((a && (0.0 < b._m16.z)) || c));
+g = f ? min(d, 1024u) : g;
+uint h = f ? 0u : i;
+uint j = f ? h : (k & 4095u);
+uint l = m(n);
+o._m1 = l;
+if ((((b._m40 >> uint(4)) & 3u) != p) || (f && ((l & 3u) == 3u)))"""),
+        "view": ("vec3 a = normalize(b._m1.xyz - c);", "vec3 a = mix(normalize(b._m1.xyz - c), -gl_WorldRayDirectionNV, vec3(float(MARK32)));"),
+        "ambient": ("""a += max(b * c(d), vec3(0.0));
+e._m20 += ((a * f) / vec3(3.1400001049041748046875));""", """float a = b(c);
+d += max(e * a, vec3(0.0));
+bool f = MARK8;
+float g = 1.0 - (clamp(abs(h._m3), 0.0, 1.0) * 0.800000011920928955078125);
+float i = g * g;
+float j = i * i;
+float k = 1.0 - j;
+vec3 l = mix(h._m6, gl_WorldRayDirectionNV + (h._m6 * (min(dot(gl_WorldRayDirectionNV, h._m6), 0.0) * (-2.0))), vec3(f ? (k * (sqrt(k) + j)) : 0.0));
+vec3 m = l * (f ? inversesqrt(dot(l, l)) : 1.0);
+h._m20 += ((max((((n - (o * m.y)) + (p * m.z)) - (q * m.x)) * a, vec3(0.0)) * r) / vec3(3.1400001049041748046875));"""),
+    }
+
+    def rename(text):
+        names = {}
+        return re.sub(r"\b_\d+\b", lambda name: names.setdefault(name[0], chr(ord("a") + len(names))), text)
+
+    def compare(name, stage, kind):
+        before, after = decompile(os.path.join(shaders, f"{name}.{stage}.spv")), decompile(os.path.join(patched, f"{name}.{kind}.spv"))
+        return [line for line in before if line not in after], "\n".join(line for line in after if line not in before)
+
     wrong = []
+    for name in ("2FF1586E", "54D9F761", "5E2C1568", "6614C4E8", "73085A05", "7E0B569C", "86B9A3AF", "D7BA0AB7"):
+        parts = []
+        for kind, (game, ours) in hits.items():
+            removed, added = compare(name, 5316, kind)
+            text, is_on = read_marks(added)
+            if rename("\n".join(removed)) != game or rename(text) != ours:
+                wrong.append(f"{name}.{kind}: another change than the patch's: {rename(text)}")
+            bit = int(re.search(r"MARK(\d+)", ours)[1])
+            if not is_on or any(is_on(player + change / 1024, bit) != bool(change & bit) for player in (0, 2, 50, 300) for change in range(64)) or any(is_on(radius, bit) for radius in (50.1, 7.3, 0.5, 2.25, 33.3, 2.04, 50.04, 50.001, 50.002, 50.042, *(50 + change / 1024 for change in range(64, 1024)))):
+                wrong.append(f"{name}.{kind}: its mark")
+            parts += [rename(line) for line in text.splitlines()]
+        for kind in ("hits", "hits-reverse"):  # All three
+            if sorted(rename(line) for line in read_marks(compare(name, 5316, kind)[1])[0].splitlines()) != sorted(parts):
+                wrong.append(f"{name}.{kind}: more than the three changes")
     for name in ("A36503BF", "AFCFDDD3"):
-        before = decompile(os.path.join(shaders, name + ".5313.spv"))
-        for kind in ("jitter", "offset", "rays", "reverse"):  # The last two are both, in either order
-            after = decompile(os.path.join(patched, f"{name}.{kind}.spv"))
-            added, removed = [line for line in after if line not in before], [line for line in before if line not in after]
-            text, title = "\n".join(added), f"{name}.{kind}"
-            has_jitter, has_offset = kind != "offset", kind != "jitter"
-            if (len(added), len(removed)) != (8 * has_jitter + 3 * has_offset, 2 * has_jitter + has_offset):
+        for kind in ("jitter", "offset", "rays", "reverse") + (("lobe", "all") if name == "A36503BF" else ()):  # The third and the fourth are both, in either order
+            removed, added = compare(name, 5313, kind)
+            title = f"{name}.{kind}"
+            text, is_on = read_marks(added)
+            added = text.splitlines()
+            has_lobe = kind in ("lobe", "all")
+            has_jitter, has_offset = kind not in ("offset", "lobe"), kind not in ("jitter", "lobe")
+            if (len(added), len(removed)) != (7 * has_jitter + 2 * has_offset + has_lobe, 2 * has_jitter + has_offset + has_lobe) or not is_on:
                 wrong.append(f"{title}: {len(added)} lines for {len(removed)} of the game's")
                 continue
-
-            def get_test(change):  # Of the blur's radius
-                found = re.search(test % change, text)
-                values = [float(value) for value in found.groups()[1:]] if found else [0] * 4
-                return lambda radius: any(abs(f32(radius) % 1 - values[i]) < values[i + 1] for i in (0, 2))
-
-            jitter = re.search(r"int (\w+) = int\(\w+\._m6\.x\);\nfloat (\w+) = \(\(\1 & 1\) == 0\) \? 0\.25 : \(-0\.25\);\nfloat (\w+) = \2 \* .*;\n(?:.*\n)*?"
-                               r"int (\w+) = \1 & 31;\nvec2 \w+ = \(vec2\(gl_LaunchIDNV\.xy\) \+ vec2\(0\.5\)\) \+ vec2\((\w+) \? (\w+)\[\4\]\.x : \3, \5 \? \6\[\4\]\.y : \3\);", text)
-            offset = re.search(rf"\(\((\w+) \? {number} : {number}\) \+ \(\(\1 \? {number} : {number}\) \* ", text)
-            if bool(jitter) != has_jitter or bool(offset) != has_offset:
+            jitter = re.search(r"int (\w+) = int\(\w+\._m6\.x\);\nfloat (\w+) = \(\(\1 & 1\) == 0\) \? 0\.25 : \(-0\.25\);\nfloat (\w+) = \2 \* .*;\n"
+                               r"bool (\w+) = MARK1;\nint (\w+) = \1 & 31;\nvec2 \w+ = \(vec2\(gl_LaunchIDNV\.xy\) \+ vec2\(0\.5\)\) \+ vec2\(\4 \? (\w+)\[\5\]\.x : \3, \4 \? \6\[\5\]\.y : \3\);", text)
+            offset = re.search(rf"bool (\w+) = MARK2;\n.*\(\(\1 \? {number} : {number}\) \+ \(\(\1 \? {number} : {number}\) \* ", text)
+            lobe = re.search(rf"float \w+ = \(MARK16\) \? {number} : 0\.75;", text)
+            if bool(jitter) != has_jitter or bool(offset) != has_offset or bool(lobe) != has_lobe or (lobe and abs(float(lobe[1]) - 0.95) > 1e-6):
                 wrong.append(f"{title}: another change than the patch's")
                 continue
             if jitter:
@@ -84,19 +147,13 @@ def check_rays(shaders, patched):
                 if any(not near(map(float, got), wanted) for got, wanted in zip(re.findall(rf"vec2\({number}, {number}\)", table), expected, strict=True)):
                     wrong.append(f"{title}: the table isn't the jitter's")
             if offset:
-                line = next(line for line in added if offset[0] in line)
-                if line.replace(offset[0], f"({offset[3]} + ({offset[5]} * ") not in removed:
+                line = next(line for line in added if f"({offset[1]} ? " in line)
+                ours = f"(({offset[1]} ? {offset[2]} : {offset[3]}) + (({offset[1]} ? {offset[4]} : {offset[5]}) * "
+                if line.replace(ours, f"({offset[3]} + ({offset[5]} * ") not in removed or not near(map(float, offset.group(2, 3, 4, 5)), (0.001, 0.005, 0.0015, 0.007)):
                     wrong.append(f"{title}: more than the offset's numbers changed")
             for player in (0, 2, 50, 300):
-                for change in range(4):
-                    radius = player + change / 128
-                    if jitter and get_test(jitter[5])(radius) != bool(change & 1):
-                        wrong.append(f"{title}: the jitter at a radius of {radius}")
-                    if offset:
-                        is_on = get_test(offset[1])(radius)
-                        got = [float(offset[2 if is_on else 3]), float(offset[4 if is_on else 5])]
-                        if not near(got, (0.001, 0.0015) if change & 2 else (0.005, 0.007)):
-                            wrong.append(f"{title}: the offset at a radius of {radius}: {got}")
+                if any(is_on(player + change / 1024, bit) != bool(change & bit) for change in range(64) for bit in (1, 2, 16)):
+                    wrong.append(f"{title}: the marks at a radius of {player}")
     return wrong
 
 
@@ -136,7 +193,7 @@ if __name__ == "__main__":
             print(f"{'FAIL' if broken or not files else 'ok  '} the {len(files)} changed shaders are valid", *broken[:3], sep="\n     " if broken else "")
             total += bool(broken) or not files
             rays = check_rays(arguments.shaders, patched)
-            print(f"{'FAIL' if rays else 'ok  '} the rays: the game's own without a mark, else against the jitter of the frame's phase, from nearer to the surface, or both", *rays, sep="\n     " if rays else "")
+            print(f"{'FAIL' if rays else 'ok  '} the rays: the game's own without a mark, else against the jitter of the frame's phase, from nearer to the surface, in a wider lobe, and what they hit in other light", *rays, sep="\n     " if rays else "")
             total += bool(rays)
             guides = guides.result()
             print(guides.stdout + guides.stderr, end="")

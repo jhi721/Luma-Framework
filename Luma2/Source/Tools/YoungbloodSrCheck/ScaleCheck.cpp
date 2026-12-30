@@ -169,6 +169,7 @@ void CheckControl()
       Youngblood::ScaleControl other;
       auto all = half;
       all[size_t(ReflectionsBlurRadius)] = Youngblood::MarkRays(1.f, Youngblood::RAY_CHANGE_JITTER);
+      all[size_t(KeepLights)] = 1.f;
       const bool first = other.Update(stubborn, all), second = other.Update(stubborn, all);
       restored &= (!first || !second) && stubborn.values == vanilla.values;
    }
@@ -179,14 +180,14 @@ void CheckControl()
    marked[ReflectionsBlurRadius] = 2.25f;
    Youngblood::ScaleControl rays;
    bool stays_marked = true;
-   for (const uint32_t changes : {1u, 1u, 3u, 2u, 2u})
+   for (const uint32_t changes : {1u, 1u, 63u, 2u, 2u})
    {
       Youngblood::WantedCVars wanted;
       wanted[size_t(ReflectionsBlurRadius)] = Youngblood::MarkRays(rays.GetOwn(marked, ReflectionsBlurRadius), changes);
       stays_marked &= rays.Update(marked, wanted) && marked[ReflectionsBlurRadius] == 2.f + float(changes) * Youngblood::RAY_MARK_STEP;
    }
    Check("the rays' marks by the player's blur radius, which comes back", stays_marked && marked.writes == 3 && rays.Update(marked, {}) && marked[ReflectionsBlurRadius] == 2.25f);
-   Check("which they change by 3/128 of a pixel at most from a whole one, and by nothing without a change", Youngblood::MarkRays(50.f, 3) == 50.f + 3.f / 128.f && Youngblood::MarkRays(2.25f, 0) == 2.25f);
+   Check("which they change by 63/1024 of a pixel at most from a whole one, and by nothing without a change", Youngblood::MarkRays(50.f, 63) == 50.f + 63.f / 1024.f && Youngblood::MarkRays(2.25f, 0) == 2.25f && Youngblood::MarkRays(2.75f, 1) == 3.f + 1.f / 1024.f);
 
    // Frame generation's, which needs no scale
    Youngblood::WantedCVars synchronous;
@@ -905,7 +906,7 @@ void CheckProjection()
 
 void CheckVariables()
 {
-   constexpr std::array<const char*, 14> NAMES = {"r_asyncPostProcess", "other", "vt_feedbackLodBias", "r_antialiasing", "vt_lodBias", "r_shadingRate", "r_clusteredDeferredRendering", "r_TAASafeMode", "rs_enable", "rs_forceFractionX", "r_lightScatteringQualityResClamp", "r_waterHalfRes", "r_queryThreshold", "rt_glossyReflectionsBlurRadius"};
+   constexpr std::array<const char*, 15> NAMES = {"r_asyncPostProcess", "other", "vt_feedbackLodBias", "r_antialiasing", "vt_lodBias", "r_shadingRate", "r_clusteredDeferredRendering", "r_TAASafeMode", "rs_enable", "rs_forceFractionX", "r_lightScatteringQualityResClamp", "r_waterHalfRes", "r_queryThreshold", "rt_glossyReflectionsBlurRadius", "rt_keepLightsOutsideFrustum"};
    constexpr size_t ANTI_ALIASING = 3, DEFERRED = 6, SAFE_MODE = 7, SCALING = 8, FRACTION = 9, WATER = 11;
    static std::array<std::array<std::byte, 0xA0>, NAMES.size()> objects = {};
    for (size_t i = 0; i < NAMES.size(); i++)
@@ -934,6 +935,27 @@ void CheckVariables()
       passed &= cvars.Get(cvar) == value;
    }
    Check("the variables by their names, exact through the engine's text, but for those whose text stays the player's", passed && set_calls == 2 && reinterpret_cast<std::byte*>(cvars.GetWaterHalfWidth()) == objects[WATER].data() + 0x30);
+
+   // Each at its own object, and the integers from the engine's integer
+   struct Named
+   {
+      Youngblood::CVar cvar;
+      std::string_view name;
+      bool is_integer;
+   };
+   using enum Youngblood::CVar;
+   constexpr std::array<Named, Youngblood::CVAR_COUNT> BY_NAME = {{{AsyncPostProcess, "r_asyncPostProcess", true}, {ShadingRate, "r_shadingRate", true}, {VtBias, "vt_lodBias", false}, {VtFeedbackBias, "vt_feedbackLodBias", false}, {LightVolumeWidth, "r_lightScatteringQualityResClamp", true}, {QueryThreshold, "r_queryThreshold", true}, {ReflectionsBlurRadius, "rt_glossyReflectionsBlurRadius", false}, {KeepLights, "rt_keepLightsOutsideFrustum", true}}};
+   bool own = true;
+   for (const auto& [cvar, name, is_integer] : BY_NAME)
+   {
+      std::byte* object = objects[size_t(std::ranges::find(NAMES, name) - NAMES.begin())].data();
+      const int32_t integer = 100 + int32_t(cvar);
+      const float number = 200.5f + float(cvar);
+      std::memcpy(object + 0x30, &integer, sizeof(integer));
+      std::memcpy(object + 0x34, &number, sizeof(number));
+      own &= cvars.Get(cvar) == (is_integer ? float(integer) : number);
+   }
+   Check("each variable is the one with its name", own);
    const auto set_integer = [](size_t object, int32_t value) { std::memcpy(objects[object].data() + 0x30, &value, sizeof(value)); };
    const bool before = cvars.CanUpscale();
    set_integer(ANTI_ALIASING, 6);
