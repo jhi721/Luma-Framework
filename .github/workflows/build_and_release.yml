@@ -1,18 +1,10 @@
 name: Build and Release Luma Mods
 
 on:
-  workflow_dispatch: # Releases are made by hand, from main
-  pull_request:
-    branches: [ main ]
-
-# A new push to a pull request cancels its previous run. Each manual run gets its own group, so they never wait for or cancel each other.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: true
+  workflow_dispatch: # By hand only. On main it also makes a release.
 
 jobs:
-  # Lists the projects each build cell compiles. Pull requests only build the games they touch,
-  # and the x64 cells are split over a few runners (see ".github/scripts/plan-build.ps1").
+  # Lists the projects each build cell compiles. The x64 cells are split over a few runners (see ".github/scripts/plan-build.ps1").
   plan:
     runs-on: ubuntu-latest
     outputs:
@@ -21,8 +13,6 @@ jobs:
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
-      with:
-        fetch-depth: 2 # on pull requests, HEAD is GitHub's merge commit and HEAD^1 the base branch
 
     - name: Plan the build cells
       id: plan
@@ -249,7 +239,7 @@ jobs:
         compression-level: 0 # the zips are already compressed
 
   release:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' # Don't run this on PRs, otherwise it will fail to upload release files
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     needs: build
     permissions:
