@@ -22773,6 +22773,7 @@ namespace
                {
                   ImGui::SetTooltip("Low: the fastest, for weaker GPUs.\nMedium: sharper in motion, for a little more than the cost of Low.\nHigh: sharper textures and steadier in motion, but over twice as heavy as Low and uses more video memory.");
                }
+               DrawSettingCheckbox("Luma TAA Reduce Highlight Flicker", "LumaTAAReduceHighlightFlicker", &LumaTAA::reduce_highlight_flicker, false, "Steadies bright highlights on thin details like wires, poles and edges, but makes them dimmer.\nOnly works at native resolution (100% render scale).");
 #if DEVELOPMENT
                ImGui::Checkbox("Luma TAA OSD", &LumaTAA::draw_osd);
 #endif
@@ -24892,7 +24893,7 @@ void Init(bool async)
 #if DEVELOPMENT
    Mcp::Start();
 #if ENABLE_LUMA_TAA
-   Mcp::RegisterToggles({{"core.luma_taa_resurrection", &LumaTAA::resurrection}, {"core.luma_taa_moving_edge", &LumaTAA::moving_edge_rejection}, {"core.luma_taa_repeat_check", &LumaTAA::repeat_check}, {"core.luma_taa_osd", &LumaTAA::draw_osd}});
+   Mcp::RegisterToggles({{"core.luma_taa_resurrection", &LumaTAA::resurrection}, {"core.luma_taa_moving_edge", &LumaTAA::moving_edge_rejection}, {"core.luma_taa_repeat_check", &LumaTAA::repeat_check}, {"core.luma_taa_reduce_highlight_flicker", &LumaTAA::reduce_highlight_flicker}, {"core.luma_taa_osd", &LumaTAA::draw_osd}});
 #endif
 #if ENABLE_SR
    // Games call through these pointers, so the MCP tap sees every settings update and draw
@@ -24957,6 +24958,7 @@ void Init(bool async)
       int taa_quality = LumaTAA::quality.load();
       reshade::get_config_value(runtime, NAME, "LumaTAAQuality", taa_quality);
       LumaTAA::quality = std::clamp(taa_quality, 0, int(std::size(LumaTAA::quality_names)) - 1);
+      reshade::get_config_value(runtime, LUMA_SETTINGS_SECTION, "LumaTAAReduceHighlightFlicker", LumaTAA::reduce_highlight_flicker);
 #endif
 #if ENABLE_REFLEX
       int reflex_mode_i = int(reflex_mode);

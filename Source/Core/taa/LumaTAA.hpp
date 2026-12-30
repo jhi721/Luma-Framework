@@ -39,6 +39,9 @@ namespace LumaTAA
    // The repeated sample check ("TAA_REPEAT_CHECK") reads the sample of a jitter period ago and the previous frame's, and writes
    // this frame's
    constexpr uint32_t sample_texture_count = jitter_phases + 1;
+   // Dims highlights thinner than a pixel so they flicker less ("TAA_HIGHLIGHT_LIMIT"), at native resolution only. Core's UI sets it
+   // (saved as "LumaTAAReduceHighlightFlicker")
+   inline bool reduce_highlight_flicker = false;
 #if DEVELOPMENT
    // Whether the last draw's jitter repeated, for the OSD. The repeated sample check doesn't run without it
    inline bool last_jitter_repeated = false;
@@ -66,6 +69,7 @@ namespace LumaTAA
    constexpr uint32_t flag_resurrection = 1u << 3;
    constexpr uint32_t flag_moving_edge = 1u << 4;
    constexpr uint32_t flag_repeat_check = 1u << 5;
+   constexpr uint32_t flag_highlight_limit = 1u << 6;
 
    inline bool IsUpscaling(const SR::SettingsData& settings_data)
    {
@@ -112,7 +116,7 @@ namespace LumaTAA
          }
          ImGui::Text("Jitter %+.3f %+.3f, phase %u/%d, %u resets", snapshot.draw.jitter_x, snapshot.draw.jitter_y, snapshot.jitter_phase, snapshot.jitter_phases, snapshot.resets);
          const char* const repeat_check_state = ((repeat_check && HasRepeatCheck(settings, level)) ? (last_jitter_repeated ? "on" : "waiting for the jitter to repeat") : "off");
-         ImGui::Text("Reactive mask %s, resurrection %s, moving edge %s, repeat check %s", (snapshot.draw.bias_mask ? "on" : "off"), ((resurrection && HasResurrection(settings, level)) ? "on" : "off"), (moving_edge_rejection ? "on" : "off"), repeat_check_state);
+         ImGui::Text("Reactive mask %s, resurrection %s, moving edge %s, repeat check %s, highlight limit %s", (snapshot.draw.bias_mask ? "on" : "off"), ((resurrection && HasResurrection(settings, level)) ? "on" : "off"), (moving_edge_rejection ? "on" : "off"), repeat_check_state, ((reduce_highlight_flicker && !IsUpscaling(settings)) ? "on" : "off"));
       }
       ImGui::End();
    }
@@ -194,6 +198,7 @@ namespace LumaTAA
          flags |= (LumaTAA::resurrection ? flag_resurrection : 0u);
          flags |= (moving_edge_rejection ? flag_moving_edge : 0u);
          flags |= ((repeat_check && jitter_repeated) ? flag_repeat_check : 0u);
+         flags |= (reduce_highlight_flicker ? flag_highlight_limit : 0u);
          const float render_width = float(settings_data.render_width), render_height = float(settings_data.render_height);
          const float output_width = float(settings_data.output_width), output_height = float(settings_data.output_height);
          return {
