@@ -74,8 +74,8 @@ struct AoTuning
    float power = 1.f;
 };
 
-// Fitted to the game's high quality on a captured frame of Wolfenstein II, not yet checked in this game, to the powers of 2 and 4 that the composite takes it to
-constexpr AoTuning AO_TUNING = {.radius = 1.2f, .power = 1.15f};
+// Fitted to the game's high quality in this game, to the powers of 2 and 4 that the composite takes it to
+constexpr AoTuning AO_TUNING = {.radius = 2.4f, .power = 1.f};
 constexpr XeGTAO::Quality AO_QUALITY = XeGTAO::Quality::Medium;
 constexpr uint32_t AO_DENOISE_PASSES = 1;
 constexpr uint64_t AO_RETRY_FRAMES = 60;
