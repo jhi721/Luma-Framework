@@ -1,6 +1,6 @@
 # Decides which projects each build cell compiles, and splits the big x64 cells over a few runners.
 # On pull requests we only build the games whose project folder or "Shaders/<Game>/" the PR touches. Any other change
-# (Core, props, the solution, shared shaders, scripts, CI) builds everything, like pushes to main do. Markdown files are ignored.
+# (Core, props, the solution, shared shaders, scripts, CI) builds everything, like manual runs do. Markdown files are ignored.
 # Writes "matrix" (the build job's "strategy.matrix") and "count" (its number of cells) to "$GITHUB_OUTPUT".
 # Each cell lists its project paths, which the build job turns into a solution filter. A "/t:" list would stop at the first
 # project that fails.
