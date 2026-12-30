@@ -143,10 +143,9 @@ struct Luma::Game::GameDeviceData
 namespace {
 constexpr std::string_view DESCRIPTION =
    "Luma for \"DOOM\" (2016) is developed by DristoforColumb and is open source and free.\n"
-   "It adds HDR, replaces the game's TAA with DLSS, FSR 3/4, XeSS or Luma TAA upscaling and its Directional Occlusion with XeGTAO or GT-VBAO, and adds DLSS, FSR and XeSS frame generation.\n"
-   "With the game's SMAA it uses Luma's own SMAA instead.\n"
-   "It needs the game's Vulkan renderer (DOOMx64vk.exe).\n"
-   "Set Anti-Aliasing to TSSAA (8TX) and Resolution Scale to 100% in the game's video settings for DLSS, FSR, XeSS and Luma TAA, and enable Directional Occlusion Quality for XeGTAO and GT-VBAO.\n"
+   "It adds HDR, replaces TAA with DLSS, FSR 3/4, XeSS or Luma TAA upscaling, SMAA with Luma's own and Directional Occlusion with XeGTAO or GT-VBAO, and adds DLSS, FSR and XeSS frame generation.\n"
+   "It needs the Vulkan renderer (DOOMx64vk.exe).\n"
+   "Set Anti-Aliasing in the video settings to TSSAA (8TX) and Resolution Scale to 100% for DLSS, FSR, XeSS and Luma TAA, or Anti-Aliasing to SMAA for Luma's SMAA, and enable Directional Occlusion Quality for XeGTAO and GT-VBAO.\n"
    "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
    "Thanks to the Luma team and contributors.";
 constexpr std::string_view CREDITS[] = {"DristoforColumb", "SMAA (Iryoku)", "XeGTAO (Intel)", "GT-VBAO (Mirko Salm)", "AMD FidelityFX (RCAS + FSR)", "NVIDIA NGX (DLSS)", "Intel XeSS"};
@@ -1605,7 +1604,7 @@ const Setting SETTINGS[] = {
    {
       .key = "RenderScale",
       .label = "Render Scale (%)",
-      .tooltip = "The resolution the game renders at, upscaled by DLSS/FSR/XeSS or Luma TAA. Replaces the game's Resolution Scale while they run.",
+      .tooltip = "The resolution the game renders at, upscaled by DLSS/FSR/XeSS or Luma TAA. Replaces Resolution Scale while they run.",
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .default_value = 1.f,
@@ -1616,7 +1615,7 @@ const Setting SETTINGS[] = {
    {
       .key = "SMAAEnable",
       .label = "SMAA Enable",
-      .tooltip = "Replaces the game's SMAA with Luma's (sharper, more complete edges; requires Anti-Aliasing set to SMAA or SMAA (1TX) in the game's video settings; not used with DLSS/FSR/XeSS or Luma TAA).",
+      .tooltip = "Replaces SMAA with Luma's own (sharper, more complete edges; requires Anti-Aliasing set to SMAA or SMAA (1TX) in the video settings; not used with DLSS/FSR/XeSS or Luma TAA).",
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .default_value = true,
@@ -1626,7 +1625,7 @@ const Setting SETTINGS[] = {
    {
       .key = "RCASSharpness",
       .label = "RCAS Sharpness",
-      .tooltip = "Sharpening applied on top of DLSS/FSR/XeSS, Luma TAA or Luma's SMAA (0 = off). Replaces the game's Sharpening, which has no effect.",
+      .tooltip = "Sharpening applied on top of DLSS/FSR/XeSS, Luma TAA or Luma's SMAA (0 = off). Replaces the Sharpening video setting, which has no effect.",
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .default_value = 0.f,
@@ -1760,9 +1759,20 @@ const Setting SETTINGS[] = {
       .live = true,
    },
    {
+      .key = "Blowout",
+      .label = "Blowout",
+      .tooltip = "How much bright colors fade to white, HDR only (1 = vanilla, 0 = keep their color).",
+      .category = "Grade",
+      .game_table = "Grade",
+      .default_value = 1.f,
+      .range = Range{0.f, 1.f},
+      .source = Binding{&cb_luma_global_settings.GameSettings.Blowout},
+      .live = true,
+   },
+   {
       .key = "ColorGradingIntensity",
       .label = "Color Grading Intensity",
-      .tooltip = "Strength of the game's own color grading (1 = vanilla, 0 = neutral).",
+      .tooltip = "Strength of the color grading (1 = vanilla, 0 = neutral).",
       .category = "Grade",
       .game_table = "Grade",
       .default_value = 1.f,
@@ -1784,7 +1794,7 @@ const Setting SETTINGS[] = {
    {
       .key = "AmbientOcclusion",
       .label = "Ambient Occlusion",
-      .tooltip = "Replaces the game's Directional Occlusion with XeGTAO or GT-VBAO (cleaner; GT-VBAO has less dark halo around thin objects). Requires Directional Occlusion Quality enabled in the game's video settings.",
+      .tooltip = "Replaces Directional Occlusion with XeGTAO or GT-VBAO (cleaner; GT-VBAO has less dark halo around thin objects). Requires Directional Occlusion Quality enabled in the video settings.",
       .category = "Ambient Occlusion",
       .game_table = "AmbientOcclusion",
       .default_value = int32_t(Doom::AmbientOcclusion::XeGTAO),
@@ -1879,7 +1889,7 @@ const Setting SETTINGS[] = {
    {
       .key = "VignetteIntensity",
       .label = "Vignette Intensity",
-      .tooltip = "Scales the game's vignette darkening (1 = vanilla, 0 = none).",
+      .tooltip = "Scales the vignette darkening (1 = vanilla, 0 = none).",
       .category = "Effects",
       .game_table = "Effects",
       .default_value = 1.f,
@@ -1988,17 +1998,17 @@ void DrawSettings(DeviceData& data)
    const Fallback fallback = game.fallback;
    const bool upscales = SR::IsActive(), generates = FG::ShouldGenerate();
    if (upscales && RenderScale < 1.f && scaling.refusal != ScaleRefusal::None)
-      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "Render Scale stays at 100%, it doesn't work with this version of the game.");
+      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "Render Scale doesn't work with this version of the game and stays at 100%.");
    if (upscales && (!game.last_taa || fallback == Fallback::NoJitter))
-      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "DLSS, FSR, XeSS and Luma TAA need Anti-Aliasing set to TSSAA (8TX) in the game's video settings.");
+      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "DLSS, FSR, XeSS and Luma TAA need Anti-Aliasing set to TSSAA (8TX) in the video settings.");
    else if (upscales && fallback == Fallback::ResolutionScale)
-      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "DLSS, FSR, XeSS and Luma TAA need Resolution Scale at 100% in the game's video settings. Use Luma's Render Scale instead.");
+      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "DLSS, FSR, XeSS and Luma TAA need Resolution Scale at 100% in the video settings. Use Luma's Render Scale instead.");
    if (generates && !game.last_taa)
-      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "Frame Generation needs Anti-Aliasing set to TSSAA (8TX), or another mode with TAA, in the game's video settings.");
+      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "Frame Generation needs Anti-Aliasing set to TSSAA (8TX), or another mode with TAA, in the video settings.");
    else if (generates && fallback == Fallback::ResolutionScale)
-      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "Frame Generation needs Resolution Scale at 100% in the game's video settings.");
+      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "Frame Generation needs Resolution Scale at 100% in the video settings.");
    if (AmbientOcclusion != int32_t(Doom::AmbientOcclusion::Vanilla) && !ambient_occlusion.has_ssdo)
-      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "XeGTAO and GT-VBAO need Directional Occlusion Quality enabled in the game's video settings.");
+      UI::Widgets::Banner(UI::Widgets::Tone::Warning, "XeGTAO and GT-VBAO need Directional Occlusion Quality enabled in the video settings.");
 }
 
 // Core's own would be the upscalers' at 100% too: -1

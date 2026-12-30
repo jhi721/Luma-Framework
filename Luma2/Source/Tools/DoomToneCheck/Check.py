@@ -177,7 +177,7 @@ class Mod:
             peak = game = ui = 80.0
         values = {"DisplayMode": mode, "PeakWhiteNits": peak, "GamePaperWhiteNits": game, "UIPaperWhiteNits": ui, "FrameIndex": 7}
         values |= {"PostProcessSpaceType": 0, "VanillaEncodingType": 1, "GammaCorrectionType": 1, "GamutMappingType": 0, "UIDrawType": 2, "Stages": 63}  # As in Main.cpp
-        values |= {"HDRTonemap": tonemap, "Exposure": 1, "Contrast": 1, "Saturation": 1, "ColorGradingIntensity": 1, "BloomIntensity": 1, "VignetteIntensity": 1, "Dithering": dithering, "HideGameplayUI": 0, "VideoAutoHDREnable": 0, "VideoAutoHDRBoost": 0.5}
+        values |= {"HDRTonemap": tonemap, "Exposure": 1, "Contrast": 1, "Saturation": 1, "Blowout": 1, "ColorGradingIntensity": 1, "BloomIntensity": 1, "VignetteIntensity": 1, "Dithering": dithering, "HideGameplayUI": 0, "VideoAutoHDREnable": 0, "VideoAutoHDRBoost": 0.5}
         values |= other
         if shader == "composition":
             values = {k: v for k, v in values.items() if k not in GAME_SETTINGS}
@@ -205,7 +205,7 @@ class Mod:
         return bt2020 @ np.array([[1.660491, -0.587641, -0.07285], [-0.12455, 1.1329, -0.008349], [-0.018151, -0.100579, 1.11873]]).T
 
 
-GAME_SETTINGS = ("HDRTonemap", "Exposure", "Contrast", "Saturation", "ColorGradingIntensity", "BloomIntensity", "VignetteIntensity", "Dithering", "HideGameplayUI", "VideoAutoHDREnable", "VideoAutoHDRBoost")
+GAME_SETTINGS = ("HDRTonemap", "Exposure", "Contrast", "Saturation", "Blowout", "ColorGradingIntensity", "BloomIntensity", "VignetteIntensity", "Dithering", "HideGameplayUI", "VideoAutoHDREnable", "VideoAutoHDRBoost")
 
 
 def grid(width, height, step):
@@ -502,12 +502,37 @@ def check_curve(shaders, mod, buffers):
     jump = np.abs(np.diff(around.reshape(-1, 4, 3), axis=0)).max((0, 2)) / around.reshape(-1, 4, 3).max((0, 2))
     check("hdr: no breaks around a hue circle", jump.max() < 0.05, f"largest step {jump.max():.1%} of the circle's maximum, for half a degree")
 
+    # Blowout: how much of the shoulder's whitening is left
+    levels = np.append(np.geomspace(1e-3, 64, 2000), 6.5e4)
+    bright = (levels > 4) & (levels < 65)
+    for color in ((1, 0.5, 0.2), (0.2, 0.3, 1), (1, 0.05, 0.05)):
+        colors = levels[:, None] * color
+        for effect, constants in (("", neutral), (", with the captured grade", {})):
+            text = f"hdr, Blowout, {color}{effect}"
+            game, half, none = (run(colors, constants=constants, Blowout=blowout) for blowout in (1, 0.5, 0))
+            below = levels * max(color) <= pivot
+            if constants:  # The grade scales the channels
+                check(f"{text}: nothing changes below the pivot", np.abs(none - game)[below].max() < 1e-4)
+            # On a display so bright that the display map does nothing there
+            light = [(run(colors, constants=constants, peak=huge, Blowout=blowout) ** 2.2 @ LUMINANCE)[(levels > 0.01) & (levels < 4)] for blowout in (1, 0.5, 0)]
+            error = max(np.abs(other / light[0] - 1).max() for other in light[1:])
+            check(f"{text}: keeps the luminance", error < 0.01, f"off by {error:.2%}")
+            lowest = [result.min(1) ** 2.2 / result.max(1) ** 2.2 for result in (game, half, none)]
+            check(f"{text}: less of it, more color", (lowest[2] <= lowest[1] + 1e-4)[bright].all() and (lowest[1] <= lowest[0] + 1e-4)[bright].all() and (lowest[2][bright] < lowest[0][bright] - 0.02).all(), "lowest channel at 64 " + ", ".join(f"{value[-2]:.3f}" for value in lowest))
+            check(f"{text}: 0 rises without a step, within the peak", np.isfinite(none).all() and none.min() >= 0 and np.diff(none.max(1)).min() > -1e-4 and np.abs(np.diff(none[:-1], axis=0)).max() < 1.5 * np.abs(np.diff(game[:-1], axis=0)).max() + 1e-3 and none.max() <= (1000 / 203 * 1.001) ** (1 / 2.2))
+    gray_difference = np.abs(run(gray, constants=neutral, Blowout=0) - run(gray, constants=neutral)).max()
+    check("hdr, Blowout: gray stays the same", gray_difference < 1e-4, f"{gray_difference:.1e}")
+    for mode in (SDR, SDR_IN_HDR):
+        check(f"Blowout does nothing in display mode {mode}", np.array_equal(run(colors, mode=mode, Blowout=0), run(colors, mode=mode)))
+    check("Blowout does nothing with the HDR tonemap off", np.array_equal(run(colors, tonemap=0, Blowout=0), run(colors, tonemap=0)))
+
     # What could go wrong
     odd = np.array([[0, 0, 0], [6.5e4] * 3, [6.5e4, 0, 0], [0, 0, 6.5e4], [1e-7] * 3, [-0.5, 0.2, 0.1], [np.nan, 1, 1], [np.inf, 1, 1]], F32)
     for mode in (SDR, HDR, SDR_IN_HDR):
-        output = run(odd, mode=mode)
-        limit = (1000 / 203 * 1.001) ** (1 / 2.2) if mode == HDR else 1
-        check(f"black, the format's maximum, negative, infinite and NaN inputs, display mode {mode}", np.isfinite(output).all() and output.min() >= 0 and output.max() <= limit and output[0].max() < 1e-3, f"{output.min():.4f} to {output.max():.4f}")
+        for blowout in (1, 0.5, 0) if mode == HDR else (1,):
+            output = run(odd, mode=mode, Blowout=blowout)
+            limit = (1000 / 203 * 1.002) ** (1 / 2.2) if mode == HDR else 1  # The rolloff loses its anchor in the float's rounding in light above 1e5
+            check(f"black, the format's maximum, negative, infinite and NaN inputs, display mode {mode}, Blowout {blowout}", np.isfinite(output).all() and output.min() >= 0 and output.max() <= limit and output[0].max() < 1e-3, f"{output.min():.4f} to {output.max():.4f}")
 
     # Negative colors (from the fades, overlays and grade offsets), across the curve's poles at about -0.3 and -0.6
     levels = np.linspace(-1, 1, 41)

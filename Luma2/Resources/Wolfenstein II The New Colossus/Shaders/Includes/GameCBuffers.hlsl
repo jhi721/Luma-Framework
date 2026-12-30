@@ -2,14 +2,15 @@
 #define LUMA_GAME_CB_STRUCTS
 
 namespace CB {
-// Shared with Main.cpp. Exposure, ColorGradingIntensity, BloomIntensity and VignetteIntensity act on the vanilla output too, Contrast and
-// Saturation in HDR only.
+// Shared with Main.cpp. Exposure, ColorGradingIntensity, BloomIntensity and VignetteIntensity act on the vanilla output too, Contrast,
+// Saturation and Blowout in HDR only.
 struct LumaGameSettings
 {
    float HDRTonemap; // 0/1. 0 = the vanilla clamped output, on HDR displays too.
    float Exposure; // 1 = vanilla. Multiplies the scene before the grade.
    float Contrast; // 1 = vanilla. Power of BT.709 relative luminance around mid gray, before the display map.
    float Saturation; // 1 = vanilla. Scale of the linear RGB residual from BT.709 relative luminance, before the display map.
+   float Blowout; // 1 = vanilla. How much of the tone curve's shoulder's whitening and hue turn is left, 0 = none.
    float ColorGradingIntensity; // 1 = vanilla, 0 = neutral. The colorcorrection* saturation, gamma and scales, not the tone curve.
    float BloomIntensity; // 1 = vanilla, 0 = none.
    float VignetteIntensity; // 1 = vanilla, 0 = none.

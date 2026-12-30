@@ -106,9 +106,9 @@ struct Luma::Game::GameDeviceData
 namespace {
 constexpr std::string_view DESCRIPTION =
    "Luma for \"Wolfenstein II: The New Colossus\" is developed by DristoforColumb and is open source and free.\n"
-   "It adds HDR, replaces the game's TAA with DLSS, FSR 3/4, XeSS or Luma TAA upscaling, its SMAA with Luma's own and its Directional Occlusion with XeGTAO, and adds DLSS, FSR and XeSS frame generation.\n"
-   "Set Anti Aliasing in the game's video settings to TSSAA (8TX) for DLSS, FSR, XeSS and Luma TAA, or to SMAA for Luma's SMAA, and enable Directional Occlusion for XeGTAO.\n"
-   "Leave Deferred Rendering off in the game's video settings: Luma doesn't support it.\n"
+   "It adds HDR, replaces TAA with DLSS, FSR 3/4, XeSS or Luma TAA upscaling, SMAA with Luma's own and Directional Occlusion with XeGTAO, and adds DLSS, FSR and XeSS frame generation.\n"
+   "Set Anti Aliasing in the video settings to TSSAA (8TX) for DLSS, FSR, XeSS and Luma TAA, or to SMAA for Luma's SMAA, and enable Directional Occlusion for XeGTAO.\n"
+   "Leave Deferred Rendering off in the video settings: Luma doesn't support it.\n"
    "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
    "Thanks to the Luma team and contributors.";
 constexpr std::string_view CREDITS[] = {"DristoforColumb", "SMAA (Iryoku)", "XeGTAO (Intel)", "AMD FidelityFX (RCAS + FSR)", "NVIDIA NGX (DLSS)", "Intel XeSS"};
@@ -1253,34 +1253,34 @@ void DrawSettings(DeviceData& device_data)
       if (FG::ShouldGenerate())
       {
          if (last_draws.taa >= RECENT_PRESENTS)
-            warn("Frame Generation needs Anti Aliasing set to TSSAA (8TX), or another mode with TAA, in the game's video settings.");
+            warn("Frame Generation needs Anti Aliasing set to TSSAA (8TX), or another mode with TAA, in the video settings.");
          else if (fallback == SrFallback::DeferredRendering)
-            warn("Frame Generation needs Deferred Rendering off in the game's video settings.");
+            warn("Frame Generation needs Deferred Rendering off in the video settings.");
          else if (fallback == SrFallback::ResolutionScale && !SR::IsActive())
-            warn("Frame Generation without DLSS, FSR, XeSS or Luma TAA needs Resolution Scale set to Off in the game's video settings.");
+            warn("Frame Generation without DLSS, FSR, XeSS or Luma TAA needs Resolution Scale set to Off in the video settings.");
          if (frame_generation.can_run && scaling.refusal != ScaleRefusal::None && frame_generation.async_post_process != 0.f)
-            warn("Frame Generation may not run: Luma can't turn off the asynchronous post process in this version of the game.");
+            warn("Frame Generation may not work with this version of the game.");
       }
       if (SR::IsActive())
       {
          const bool refused = scaling.refusal != ScaleRefusal::None;
          const bool lowers_scale = scaling.adaptive || RenderScale < 1.f;
          if (refused && lowers_scale)
-            warn("Render Scale stays at 100%, it doesn't work with this version of the game.");
+            warn("Render Scale doesn't work with this version of the game and stays at 100%.");
          if (last_draws.taa >= RECENT_PRESENTS || fallback == SrFallback::NoJitter)
-            warn("DLSS, FSR, XeSS and Luma TAA need Anti Aliasing set to TSSAA (8TX) in the game's video settings.");
+            warn("DLSS, FSR, XeSS and Luma TAA need Anti Aliasing set to TSSAA (8TX) in the video settings.");
          else if (refused && fallback == SrFallback::ResolutionScale)
-            warn("DLSS, FSR, XeSS and Luma TAA need Resolution Scale set to Off in the game's video settings.");
+            warn("DLSS, FSR, XeSS and Luma TAA need Resolution Scale set to Off in the video settings.");
          else if (fallback == SrFallback::DeferredRendering)
-            warn("DLSS, FSR, XeSS and Luma TAA need Deferred Rendering off in the game's video settings.");
+            warn("DLSS, FSR, XeSS and Luma TAA need Deferred Rendering off in the video settings.");
          else if (fallback == SrFallback::Failed && lowers_scale)
-            warn("The upscaler isn't running, so the game's anti-aliasing shows the scene at Render Scale. Luma.log has the reason.");
+            warn("The upscaler isn't working, so the image stays at the lower Render Scale resolution. See Luma.log for the reason.");
       }
    }
    if (AmbientOcclusion != int32_t(Wolfenstein2::AmbientOcclusion::Vanilla) && last_draws.composite < RECENT_PRESENTS && last_draws.occlusion >= RECENT_PRESENTS)
-      warn("XeGTAO needs Directional Occlusion enabled in the game's video settings.");
+      warn("XeGTAO needs Directional Occlusion enabled in the video settings.");
    if (last_draws.shading_rate < RECENT_PRESENTS)
-      warn("NVIDIA Adaptive Shading is on and lowers the image's detail. Turn it off in the game's video settings.");
+      warn("Turn off NVIDIA Adaptive Shading in the video settings: it lowers the image's detail.");
 }
 
 #if DEVELOPMENT
@@ -1348,7 +1348,7 @@ const Setting SETTINGS[] = {
    {
       .key = "RenderScale",
       .label = "Render Scale (%)",
-      .tooltip = "The resolution the game renders at, upscaled by DLSS/FSR/XeSS or Luma TAA. Replaces the game's Resolution Scale while they run.\nFor a scale that follows the frame rate, set Resolution Scale to Adaptive in the game's video settings.",
+      .tooltip = "The resolution the game renders at, upscaled by DLSS/FSR/XeSS or Luma TAA. Replaces Resolution Scale while they run.\nFor a scale that follows the frame rate, set Resolution Scale to Adaptive in the video settings.",
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .default_value = 1.f,
@@ -1359,7 +1359,7 @@ const Setting SETTINGS[] = {
    {
       .key = "AdaptiveTargetFPS",
       .label = "Adaptive Target FPS",
-      .tooltip = "The frame rate the game's Adaptive Resolution Scale tries to hold by lowering the resolution, with DLSS/FSR/XeSS or Luma TAA.\nOnly counts rendered frames, not the ones Frame Generation adds.",
+      .tooltip = "The frame rate the Adaptive Resolution Scale tries to hold by lowering the resolution, with DLSS/FSR/XeSS or Luma TAA.\nOnly counts rendered frames, not the ones Frame Generation adds.",
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .default_value = 60,
@@ -1370,7 +1370,7 @@ const Setting SETTINGS[] = {
    {
       .key = "AdaptiveMinScale",
       .label = "Adaptive Minimum Scale (%)",
-      .tooltip = "The lowest scale the game's Adaptive Resolution Scale can drop to, with DLSS/FSR/XeSS or Luma TAA.",
+      .tooltip = "The lowest scale the Adaptive Resolution Scale can drop to, with DLSS/FSR/XeSS or Luma TAA.",
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .default_value = Wolfenstein2::MIN_RENDER_SCALE,
@@ -1408,7 +1408,7 @@ const Setting SETTINGS[] = {
    {
       .key = "SMAAEnable",
       .label = "SMAA Enable",
-      .tooltip = "Replaces the game's SMAA with Luma's (sharper, more complete edges; requires Anti Aliasing set to SMAA in the game's video settings; not used with DLSS/FSR/XeSS or Luma TAA).",
+      .tooltip = "Replaces SMAA with Luma's own (sharper, more complete edges; requires Anti Aliasing set to SMAA in the video settings; not used with DLSS/FSR/XeSS or Luma TAA).",
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .default_value = true,
@@ -1418,7 +1418,7 @@ const Setting SETTINGS[] = {
    {
       .key = "RCASSharpness",
       .label = "RCAS Sharpness",
-      .tooltip = "Sharpening applied on top of DLSS/FSR/XeSS, Luma TAA or the game's anti-aliasing (0 = off). Replaces the game's Sharpening, which has no effect.",
+      .tooltip = "Sharpening applied on top of DLSS/FSR/XeSS, Luma TAA or any other anti-aliasing (0 = off). Replaces the Sharpening video setting, which has no effect.",
       .category = "Anti-Aliasing",
       .game_table = "AntiAliasing",
       .default_value = 0.f,
@@ -1540,9 +1540,20 @@ const Setting SETTINGS[] = {
       .live = true,
    },
    {
+      .key = "Blowout",
+      .label = "Blowout",
+      .tooltip = "How much bright colors fade to white, HDR only (1 = vanilla, 0 = keep their color).",
+      .category = "Grade",
+      .game_table = "Grade",
+      .default_value = 1.f,
+      .range = Range{0.f, 1.f},
+      .source = Binding{&cb_luma_global_settings.GameSettings.Blowout},
+      .live = true,
+   },
+   {
       .key = "ColorGradingIntensity",
       .label = "Color Grading Intensity",
-      .tooltip = "Strength of the game's own color grading (1 = vanilla, 0 = neutral).",
+      .tooltip = "Strength of the color grading (1 = vanilla, 0 = neutral).",
       .category = "Grade",
       .game_table = "Grade",
       .default_value = 1.f,
@@ -1564,7 +1575,7 @@ const Setting SETTINGS[] = {
    {
       .key = "AmbientOcclusion",
       .label = "Ambient Occlusion",
-      .tooltip = "Replaces the game's Directional Occlusion with XeGTAO (cleaner). Requires Directional Occlusion enabled in the game's video settings.",
+      .tooltip = "Replaces Directional Occlusion with XeGTAO (cleaner). Requires Directional Occlusion enabled in the video settings.",
       .category = "Ambient Occlusion",
       .game_table = "AmbientOcclusion",
       .default_value = int32_t(Wolfenstein2::AmbientOcclusion::XeGTAO),
@@ -1605,7 +1616,7 @@ const Setting SETTINGS[] = {
    {
       .key = "VignetteIntensity",
       .label = "Vignette Intensity",
-      .tooltip = "Scales the game's vignette darkening (1 = vanilla, 0 = none).",
+      .tooltip = "Scales the vignette darkening (1 = vanilla, 0 = none).",
       .category = "Effects",
       .game_table = "Effects",
       .default_value = 1.f,
@@ -1666,7 +1677,7 @@ std::optional<std::string> ScaleDisabled()
       return "Enable Super Resolution first.";
    if (scaling.adaptive == ADAPTIVE)
       return std::nullopt;
-   return ADAPTIVE ? "Set Resolution Scale to Adaptive in the game's video settings first." : "The game's Resolution Scale is set to Adaptive.";
+   return ADAPTIVE ? "Set Resolution Scale to Adaptive in the video settings first." : "Resolution Scale is set to Adaptive.";
 }
 
 std::optional<std::string> VideoBoostDisabled()

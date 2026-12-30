@@ -196,38 +196,48 @@ float3 EncodeGrade(float3 toneMapped, float gamma)
    return lerp(0.5, code, ColorCorrection.w);
 }
 
-// How much brighter the curve's tangent at the pivot is than the curve, as light: 1 up to the pivot. From the largest channel, which the
-// shoulder compresses the most, and for all three: a tangent per channel would lose the hue the game's shoulder gives.
-float GetHighlightGain(float3 c, float gamma)
+// The curve with its tangent at the pivot in place of its shoulder: per channel, so the highlights keep the scene's color
+float3 ToneCurveWithoutShoulder(float3 c)
 {
-   const float peak = max3(c);
-   [branch] if (LumaSettings.DisplayMode != 1 || peak <= MidGray) // The pivot isn't below it
-   {
-      return 1.0;
-   }
    const float pivot = GetToneCurvePivot();
-   if (peak <= pivot)
-   {
-      return 1.0;
-   }
    const float numerator = pivot * (pivot * ToneCurveA + ToneCurveP) + ToneCurveR;
    const float denominator = pivot * (pivot * ToneCurveA + ToneCurveB) + ToneCurveD;
    const float slope = ((2.0 * ToneCurveA * pivot + ToneCurveP) * denominator - numerator * (2.0 * ToneCurveA * pivot + ToneCurveB)) / (denominator * denominator);
-   const float2 curves = float2(ToneCurve(pivot.xxx).x + (peak - pivot) * slope, ToneCurve(peak.xxx).x);
+   return ToneCurve(min(c, pivot)) + max(0.0, c - pivot) * slope;
+}
+
+// How much brighter the curve is without its shoulder, as light: 1 up to the pivot. From the largest channel, which the shoulder compresses
+// the most, and for all three, to keep the hue and the whitening the shoulder gives.
+float GetHighlightGain(float3 c, float gamma)
+{
+   const float peak = max3(c);
+   const float2 curves = float2(ToneCurveWithoutShoulder(peak.xxx).x, ToneCurve(peak.xxx).x);
    const float2 light = gamma_to_linear(max(0.0, EncodeGrade(curves.xyy, gamma)), GCT_NONE).xy;
    return max(1.0, light.x / max(light.y, FLT_MIN));
 }
 
 // ====================== Luma's canvas ======================
 
-// "code": the grade before its clip. "gain": from "GetHighlightGain", for HDR.
-float3 DisplayMap(float3 code, float gain)
+// "code": the grade before its clip. "c": the scene before the curve.
+float3 DisplayMap(float3 code, float3 c, float gamma)
 {
    float3 color = gamma_to_linear(max(0.0, code), GCT_NONE);
    [branch] if (LumaSettings.DisplayMode == 1)
    {
+      [branch] if (max3(c) > MidGray) // The pivot isn't below it
+      {
+         color *= GetHighlightGain(c, gamma);
+         const float blowout = LumaSettings.GameSettings.Blowout;
+         [branch] if (blowout < 1.0)
+         {
+            // Both have the same largest channel, for an even blend. Then the luminance of the whitened color: without it colorful lights dim.
+            const float luminance = GetLuminance(color, CS_BT709);
+            color = lerp(gamma_to_linear(max(0.0, EncodeGrade(ToneCurveWithoutShoulder(c), gamma)), GCT_NONE), color, blowout);
+            color *= luminance / max(GetLuminance(color, CS_BT709), FLT_MIN);
+         }
+      }
       // Without its hue emulation: the game's curve already turned and whitened the color
-      color = GammaCanvasDisplayMap(color * gain, LumaSettings.GameSettings.Contrast, LumaSettings.GameSettings.Saturation, 0.0, 0.0);
+      color = GammaCanvasDisplayMap(color, LumaSettings.GameSettings.Contrast, LumaSettings.GameSettings.Saturation, 0.0, 0.0);
    }
    else
    {
@@ -285,7 +295,7 @@ float GetBayer(uint2 pixel)
    [branch] if (TONEMAP_TYPE >= 1)
    {
       // Both keep the game's color from before its clip. SDR turns the clip into a rolloff, HDR gives the highlights their light back.
-      canvas = DisplayMap(EncodeGrade(ToneCurve(color), gamma), GetHighlightGain(color, gamma));
+      canvas = DisplayMap(EncodeGrade(ToneCurve(color), gamma), color, gamma);
    }
    else
    {
