@@ -18,7 +18,7 @@ def in_core(*sources):
 PROGRAMS = [Program("LowLatencyTest.exe", (os.path.join(SOURCE, "LowLatencyTest.cpp"), *in_core("Effects/LowLatency/FramePacer", "Effects/LowLatency/GameFrames", "Effects/LowLatency/ReflexSession")), OPTIONS),
             Program("VulkanLowLatencyTest.exe", (os.path.join(SOURCE, "VulkanLowLatencyTest.cpp"), *in_core(
                 "Effects/LowLatency/LowLatency", "Effects/LowLatency/FramePacer", "Effects/LowLatency/GameFrames", "Effects/LowLatency/ReflexSession", "Effects/LowLatency/PresentPacer", "Effects/LowLatency/PclStats",
-                "Effects/LowLatency/Vulkan/VulkanReflex", "Effects/LowLatency/Vulkan/VulkanFrameEnds", "Hooks/Vulkan/VulkanQueues", "Display/Vulkan/VulkanPresentSemaphores")),
-                    OPTIONS + VULKAN, ("user32.lib",))]
+                "Effects/LowLatency/Vulkan/VulkanReflex", "Effects/LowLatency/Vulkan/VulkanFrameEnds", "Hooks/Vulkan/VulkanQueues", "Display/Vulkan/VulkanPresentSemaphores", "Settings/SettingsCompatibility")),
+                    OPTIONS + VULKAN, ("user32.lib", "d3d11.lib", "dxgi.lib", "dxguid.lib"))]
 # They measure time: one after another
 main("LumaLowLatencyTest", PROGRAMS, [("", "LowLatencyTest.exe"), ("Vulkan", "VulkanLowLatencyTest.exe")], at_once=False)

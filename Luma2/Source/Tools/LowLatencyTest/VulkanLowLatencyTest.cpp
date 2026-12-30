@@ -12,6 +12,10 @@
 #include <thread>
 #include <vector>
 
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+
 #include "Compatibility/CompatibilityModule.hpp"
 #include "Display/D3D11/D3D12SwapchainProxy.hpp"
 #include "Display/Vulkan/VulkanPresentSemaphores.hpp"
@@ -428,6 +432,7 @@ struct
    Mode mode = Mode::On;
    uint64_t provider_swapchain = 0; // Frame generation's, which has its own Reflex
    uint64_t provider_starts = 0; // Of frames, by the game's call
+   bool generates = false; // Frame generation is on
    bool provider_limits = false; // It has no Reflex, but the frame rate limit
 } game;
 
@@ -526,6 +531,21 @@ void TestWindows()
       game.provider_swapchain = MAIN;
       device.Play(OTHER, OTHER_WINDOW);
       Check(GetActivity() == Activity::FrameGeneration && driver.sleeps == sleeps, "windows: no sleep on another one with frame generation's Reflex on");
+      game.mode = Mode::Off;
+      device.Play(MAIN, MAIN_WINDOW);
+      Check(GetActivity() == Activity::Off, "windows: off is frame generation's too, while it doesn't generate");
+      const auto get_reason = [] { return Settings::Compatibility::GetDisabledReason(Effects::LowLatency::Keys::MODE.key, int32_t(Mode::Off)); };
+      game.generates = true;
+      device.Play(MAIN, MAIN_WINDOW);
+      Check(GetActivity() == Activity::FrameGeneration && Effects::LowLatency::GetMode() == Mode::On && get_reason(), "windows: off can't be picked while it does, and counts as on");
+      game.mode = Mode::OnBoost;
+      Check(Effects::LowLatency::GetMode() == Mode::OnBoost, "windows: with the boost it stays so");
+      game.mode = Mode::Off;
+      game.provider_swapchain = 0; // FSR's and the helper's have none of their own
+      Check(Effects::LowLatency::GetMode() == Mode::Off && !get_reason(), "windows: off with one that has no latency reduction");
+      game.provider_swapchain = MAIN;
+      game.generates = false;
+      game.mode = Mode::On;
       device.Play(MAIN, MAIN_WINDOW);
       game.provider_swapchain = 0; // Its Reflex, not the swapchain
       device.Play(MAIN, MAIN_WINDOW);
@@ -738,12 +758,66 @@ uint32_t NvapiReflex::GetOtherSleeps()
 
 void NvapiReflex::ResetFrameGenerationMultiplier() {}
 
+namespace {
+// D3D11's queue of one frame, on Windows' software device
+void TestD3D11Queue()
+{
+   using Microsoft::WRL::ComPtr;
+   game = {};
+   ComPtr<ID3D11Device> device;
+   ComPtr<IDXGIDevice1> dxgi_device;
+   ComPtr<IDXGIFactory2> factory;
+   ComPtr<IDXGISwapChain1> swapchain;
+   const DXGI_SWAP_CHAIN_DESC1 desc = {.Width = 64,
+      .Height = 64,
+      .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+      .SampleDesc = {1, 0},
+      .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
+      .BufferCount = 2,
+      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL};
+   if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)) || FAILED(device.As(&dxgi_device)) ||
+      FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &swapchain)))
+      return Check(false, "D3D11: a device");
+   const auto get_queue = [&] {
+      UINT frames = 0;
+      dxgi_device->GetMaximumFrameLatency(&frames);
+      return frames;
+   };
+   const auto present = [&](Mode mode) {
+      game.mode = mode;
+      Effects::LowLatency::BeginPresent(swapchain.Get(), device.Get(), device.Get());
+      Effects::LowLatency::FinishPresent(swapchain.Get(), device.Get());
+      return get_queue();
+   };
+   dxgi_device->SetMaximumFrameLatency(4); // The game's
+   game.mode = Mode::Off;
+   Effects::LowLatency::CreateDeviceObjects(device.Get());
+   Check(get_queue() == 4 && present(Mode::Off) == 4, "D3D11: off leaves the game's queue");
+   Check(present(Mode::On) == 1, "D3D11: on makes it one frame");
+   Check(present(Mode::Off) == 4, "D3D11: and off again gives the game's back");
+   present(Mode::On);
+   dxgi_device->SetMaximumFrameLatency(2);
+   Check(present(Mode::On) == 2 && present(Mode::Off) == 2, "D3D11: one that the game sets later stays");
+   Effects::LowLatency::ReleaseDeviceObjects(device.Get());
+   game.mode = Mode::On;
+   dxgi_device->SetMaximumFrameLatency(3);
+   Effects::LowLatency::CreateDeviceObjects(device.Get());
+   Check(get_queue() == 1, "D3D11: on from the device's start");
+   Effects::LowLatency::ReleaseDeviceObjects(device.Get());
+}
+} // namespace
+
 // LowLatency.cpp's, of which the tests only need the setting and frame generation's part
 namespace Luma {
 namespace Settings {
 bool Register(std::span<const Setting>, Kind)
 {
    return true;
+}
+
+const Setting* Find(std::string_view)
+{
+   return nullptr;
 }
 
 std::optional<Value> GetValue(std::string_view key)
@@ -764,9 +838,10 @@ bool Compatibility::HasNativeFg()
    return false;
 }
 
-const void* Hooks::DeviceProxy::GetDeviceKey(Luma::Device)
+const void* Hooks::DeviceProxy::GetDeviceKey(Luma::Device device)
 {
-   return nullptr;
+   ID3D11Device* const* const d3d11 = std::get_if<ID3D11Device*>(&device);
+   return d3d11 ? *d3d11 : nullptr;
 }
 
 IUnknown* Hooks::DeviceProxy::Unwrap(IUnknown* object)
@@ -806,7 +881,26 @@ bool IsNeeded()
 
 RuntimeInfo GetRuntimeInfo()
 {
-   return {};
+   RuntimeInfo info;
+   info.active_provider = Type::DlssG;
+   if (game.provider_swapchain != 0)
+      info.active_low_latency = LowLatencyType::Reflex;
+   return info;
+}
+
+bool ShouldGenerate()
+{
+   return game.generates;
+}
+
+Provider GetProvider()
+{
+   return Provider::Auto;
+}
+
+bool MatchesSelection(Type, Provider)
+{
+   return true;
 }
 
 bool D3D12::OwnsLatency(IDXGISwapChain*)
@@ -854,10 +948,12 @@ int main()
 {
    setvbuf(stdout, nullptr, _IONBF, 0); // A crash comes after the last check
    Effects::LowLatency::SetOptions({.enable = true});
+   Effects::LowLatency::Register();
    TestReflex();
    TestPacer();
    TestWindows();
    TestGameStart();
+   TestD3D11Queue();
    Check(driver.errors.empty(), driver.errors.empty() ? "no invalid use of the driver" : driver.errors.c_str());
    std::printf("%d failed\n", failures);
    return failures;

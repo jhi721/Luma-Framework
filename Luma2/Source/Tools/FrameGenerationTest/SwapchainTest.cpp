@@ -67,6 +67,7 @@ struct
    std::set<std::string> resources;
    bool native_fg = false; // The game's own
    bool has_inputs = false; // The game tagged them this frame
+   LowLatency::Mode low_latency = LowLatency::Mode::On; // The setting
    FrameInfo frame;
    std::vector<std::string> calls; // The driver's and the provider's
    bool driver_has_turn = false, provider_has_turn = false; // At the last call of each: no other thread's can be on the queue
@@ -131,6 +132,7 @@ struct FakeProvider final : FG::Vulkan::Provider
    VkSwapchainKHR other = VK_NULL_HANDLE;
    std::vector<uint64_t> frame_ids;
    bool had_inputs = false;
+   LowLatency::Mode low_latency = LowLatency::Mode::Count; // Of the last frame
    const char* idle_reason = nullptr;
    FG::Type type = FG::Type::FsrFg;
    std::vector<std::string_view> refused_extensions;
@@ -190,6 +192,7 @@ struct FakeProvider final : FG::Vulkan::Provider
    {
       frame_ids.push_back(frame.frame_id);
       had_inputs = frame.inputs.depth && frame.inputs.motion_vectors;
+      low_latency = frame.low_latency;
       idle_reason = frame.idle_reason;
       return frame.config.generate;
    }
@@ -681,6 +684,24 @@ void TestInputs()
    Check(submit(queue).empty(), "inputs: once the swapchain is gone, with its semaphore, nothing waits");
 }
 
+void TestLowLatency()
+{
+   Game game;
+   game.Create();
+   bool follows = true;
+   for (const bool generates : {true, false})
+      for (const LowLatency::Mode mode : {LowLatency::Mode::Off, LowLatency::Mode::On})
+      {
+         world.low_latency = mode;
+         world.has_inputs = generates;
+         game.Update(MAIN);
+         game.Present(MAIN);
+         follows &= game.provider->low_latency == (generates ? LowLatency::Mode::On : mode);
+      }
+   Check(follows, "low latency: the provider's follows the setting, and stays on while it generates, which it wouldn't do without");
+   world.low_latency = LowLatency::Mode::On;
+}
+
 // Of the frames from `first` on
 uint32_t CountHeld(size_t first = 0)
 {
@@ -1144,7 +1165,7 @@ const SR::Options& SR::GetOptions()
 
 LowLatency::Mode LowLatency::GetMode()
 {
-   return Mode::On;
+   return world.low_latency;
 }
 
 bool FG::MigrateSettings() // SettingsStorageTest has it
@@ -1209,6 +1230,7 @@ int main()
    TestCreation();
    TestWindows();
    TestInputs();
+   TestLowLatency();
    TestGameStart(); // Last of those that count the presents' waits: the frames are used from here on
    TestHeldInputs();
    TestTurns();

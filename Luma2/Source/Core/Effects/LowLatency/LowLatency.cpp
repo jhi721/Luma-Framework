@@ -59,6 +59,8 @@ struct DeviceState
    HWND window = nullptr;
    bool is_presenting = false; // Between Vulkan's BeginPresent and the end of its FinishPresent
    uint32_t vendor_id = 0;
+   bool limits_queue = false; // D3D11 (LimitQueue)
+   UINT game_queue = 0; // Then: what it was
    NvapiReflex nvapi_reflex;
    VulkanReflex vulkan_reflex;
    ReflexBackend& reflex = api == Api::Vulkan ? static_cast<ReflexBackend&>(vulkan_reflex) : nvapi_reflex;
@@ -120,6 +122,25 @@ IUnknown* GetNativeDevice(Device device)
       device);
 }
 
+// While the setting is on, a queue of one frame: many D3D11 games leave it at 3, which adds a lot of input latency. Without effect on a swapchain with the
+// waitable object, whose game limits the queue itself. A game that sets its own later wins.
+void LimitQueue(DeviceState& state, ID3D11Device* device, Mode mode)
+{
+   const bool limits = mode != Mode::Off;
+   ComPtr<IDXGIDevice1> dxgi_device;
+   UINT current = 0;
+   if (state.limits_queue == limits || FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi_device))) || FAILED(dxgi_device->GetMaximumFrameLatency(&current)))
+      return;
+   state.limits_queue = limits;
+   if (limits)
+   {
+      state.game_queue = current;
+      dxgi_device->SetMaximumFrameLatency(1);
+   }
+   else if (current == 1) // Else the game's own
+      dxgi_device->SetMaximumFrameLatency(state.game_queue);
+}
+
 PresentConditions GetConditions(IDXGISwapChain* swapchain, const DeviceState& state)
 {
    namespace Proxy = Display::D3D11::D3D12SwapchainProxy;
@@ -137,7 +158,7 @@ PresentConditions GetConditions(IDXGISwapChain* swapchain, const DeviceState& st
 Activity GetActivity(const DeviceState& state, const PresentConditions& conditions, Mode mode)
 {
    if (conditions.fg_owns_latency)
-      return Activity::FrameGeneration;
+      return mode == Mode::Off ? Activity::Off : Activity::FrameGeneration;
    if (conditions.native_fg)
       return Activity::NativeFrameGeneration;
    const ReflexState reflex = state.session.GetState();
@@ -254,6 +275,20 @@ std::optional<std::string> GetDisabledReason()
    }
 }
 
+// DLSS-G reports Reflex as missing and XeSS-FG an error, and neither generates then
+std::optional<std::string> GetOffReason()
+{
+   const FG::RuntimeInfo fg = FG::GetRuntimeInfo();
+   if (!fg.active_provider || !fg.active_low_latency || !FG::ShouldGenerate() || !FG::MatchesSelection(*fg.active_provider, FG::GetProvider()))
+      return std::nullopt;
+   return std::format("{} doesn't generate frames without {}", FG::GetTypeName(*fg.active_provider), FG::GetLowLatencyName(*fg.active_low_latency));
+}
+
+constexpr std::array RULES = {
+   Settings::Compatibility::Rule{
+      .id = "low-latency.off-frame-generation", .setting = Keys::MODE.key, .option = int32_t(Mode::Off), .check = &GetOffReason, .fallback = int32_t(Mode::On)},
+};
+
 const std::array SETTINGS = {
    Settings::Setting{
       .key = Keys::MODE.key,
@@ -261,7 +296,8 @@ const std::array SETTINGS = {
       .tooltip = "Reduces system latency and increases PC responsiveness.\n"
                  "NVIDIA Reflex on NVIDIA GPUs, where \"On + Boost\" can slightly increase GPU power draw. Luma does it itself on the others, and "
                  "in DX11 games with Frame Generation: \"On + Boost\" is the same as \"On\" there.\n"
-                 "DLSS and XeSS Frame Generation come with their own (Reflex and Intel XeLL), which stays on while generating.\n"
+                 "DLSS and XeSS Frame Generation come with their own (Reflex and Intel XeLL), without which they don't generate: \"Off\" can't be "
+                 "picked with them.\n"
                  "Turn it off if the game or another tool already does the same (e.g. AMD Anti-Lag 2). If another tool replaces Luma's Reflex "
                  "mode (e.g. Display Commander), set its Reflex mode to \"Game Defaults\" to use Luma's.",
       .section = Settings::Section::Latency,
@@ -309,6 +345,7 @@ void SetOptions(const Options& value)
 void Register()
 {
    Settings::Register(SETTINGS, Settings::Kind::Luma);
+   Settings::Compatibility::Register(RULES);
 #if DEVELOPMENT
    Trace::RegisterValue("LowLatency.Activity", []() { return double(size_t(current_activity.load())); });
    Trace::RegisterValue("LowLatency.LatencyMs", []() { return current_latency_ms.load(); });
@@ -325,7 +362,8 @@ bool IsNeeded()
 Mode GetMode()
 {
    const uint32_t value = Settings::Get(Keys::MODE);
-   return value < uint32_t(Mode::Count) ? Mode(value) : Mode::Off;
+   const Mode picked = value < uint32_t(Mode::Count) ? Mode(value) : Mode::Off;
+   return picked == Mode::Off ? Mode(Settings::Compatibility::GetEffectiveOption(Keys::MODE.key, int32_t(picked))) : picked;
 }
 
 RuntimeInfo GetRuntimeInfo()
@@ -367,10 +405,9 @@ void CreateDeviceObjects(ID3D11Device* device)
    DXGI_ADAPTER_DESC desc = {};
    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi_device))))
       return;
-   // Many games leave it at 3, which adds a lot of input latency. Without effect on a swapchain with the waitable object, whose game
-   // limits the queue itself. A game that sets its own later wins.
-   dxgi_device->SetMaximumFrameLatency(1);
    DeviceState* state = GetStates().FindOrCreate(Hooks::DeviceProxy::GetDeviceKey(device));
+   if (state)
+      LimitQueue(*state, device, GetMode());
    if (state && SUCCEEDED(dxgi_device->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&desc)))
       state->vendor_id = desc.VendorId;
 }
@@ -405,6 +442,8 @@ void BeginPresent(IDXGISwapChain* swapchain, const std::variant<ID3D11Device*, I
       swapchain->GetDesc(&desc);
       state->nvapi_reflex.SetTarget(GetNativeDevice(device), desc.OutputWindow);
    }
+   if (ID3D11Device* const* const d3d11 = std::get_if<ID3D11Device*>(&device))
+      LimitQueue(*state, *d3d11, GetMode());
    PickPlan(*state, GetConditions(swapchain, *state));
    if (state->plan.runs_reflex)
       state->session.BeginPresent();
