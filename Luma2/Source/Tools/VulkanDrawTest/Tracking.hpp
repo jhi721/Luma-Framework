@@ -23,7 +23,7 @@ enum class TrackingStep : uint32_t
    End, // The compute one at the end of the recording
    Begin, // And at its begin
    View, // None, and the event draws the pass to another view
-   Overrides, // The game's call with another image, sampler and constant
+   Overrides, // The game's call with another image, sampler, constant and storage image
    Images, // With another image alone
    Fullscreen, // The graphics pass of Passes alone
 };

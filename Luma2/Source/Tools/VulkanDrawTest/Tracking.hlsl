@@ -22,9 +22,10 @@ struct Factors
 [[vk::binding(0, 0)]] RWStructuredBuffer<float> result : register(u0);
 [[vk::binding(0, 1)]] Texture2D<float4> images[2] : register(t0, space1);
 [[vk::binding(1, 1)]] SamplerState image_sampler : register(s1, space1);
+[[vk::binding(2, 1)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> stored : register(u2, space1);
 
 // Between two texels' centers: 0.3 of the way with a linear sampler
-[numthreads(1, 1, 1)] void OverriddenCS() { result[0] = images[1].SampleLevel(image_sampler, float2(0.4, 0.5), 0).r * factors.factor; }
+[numthreads(1, 1, 1)] void OverriddenCS() { result[0] = images[1].SampleLevel(image_sampler, float2(0.4, 0.5), 0).r * factors.factor + stored[uint2(1, 0)].r; }
 
 // The game's shader objects in the stages between the others, and in place of a vertex shader
 struct Corner

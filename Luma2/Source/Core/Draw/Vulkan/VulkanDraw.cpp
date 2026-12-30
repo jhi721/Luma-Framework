@@ -1110,6 +1110,13 @@ Expected<void> AddWrite(const Recorded& recorded, ReplacedSet& replaced, const V
       std::memcpy(memory.data, change.constants.data(), change.constants.size());
       write.pBufferInfo = &replaced.buffers.emplace_back(memory.buffer, memory.offset, change.constants.size());
    }
+   else if (binding.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && change.image)
+   {
+      if (change.image.layout != VK_IMAGE_LAYOUT_GENERAL || change.image.view == VK_NULL_HANDLE || !(change.image.usage & VK_IMAGE_USAGE_STORAGE_BIT))
+         return std::unexpected("shaders can't write an image: it isn't a storage one, or is in another layout");
+      write.pImageInfo = &replaced.images.emplace_back(VK_NULL_HANDLE, change.image.view, change.image.layout);
+      Database::Vulkan::Reference(recorded.command_buffer->handle, change.image.object);
+   }
    else if ((has_image && change.image) || (has_sampler && change.sampler != VK_NULL_HANDLE))
    {
       VkDescriptorImageInfo info = {};

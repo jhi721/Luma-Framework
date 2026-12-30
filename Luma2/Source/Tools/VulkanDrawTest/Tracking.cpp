@@ -62,12 +62,12 @@ void Dispatch(VkDevice device, VkCommandBuffer commands, std::span<const Image> 
 }
 
 // Black and white
-Image GetSteps(VkDevice device)
+Image GetSteps(VkDevice device, uint64_t name, VkImageUsageFlags usage = 0)
 {
    constexpr uint16_t ONE = 0x3C00;
    constexpr std::array<uint16_t, 8> TEXELS = {0, 0, 0, ONE, ONE, ONE, ONE, ONE};
    const auto texture = Database::GetTexture(
-      device, "test_steps"_h, Database::Vulkan::TextureDesc{.width = 2, .height = 1, .format = VK_FORMAT_R16G16B16A16_SFLOAT, .data = std::as_bytes(std::span(TEXELS))});
+      device, name, Database::Vulkan::TextureDesc{.width = 2, .height = 1, .format = VK_FORMAT_R16G16B16A16_SFLOAT, .usage = usage, .data = std::as_bytes(std::span(TEXELS))});
    return texture ? Image(*texture) : Image{};
 }
 
@@ -75,18 +75,24 @@ DrawResult CallWithOverrides(const Game::Vulkan::Call& call)
 {
    using Draw::Vulkan::BindingOverride;
    using Draw::Vulkan::PushOverride;
-   const Image steps = GetSteps(call.device);
+   const Image steps = GetSteps(call.device, "test_steps"_h);
    constexpr float FACTOR = 4.f;
    const PushOverride push = {.offset = sizeof(float), .values = std::as_bytes(std::span(&FACTOR, 1))}, never_pushed = {.offset = 64, .values = push.values};
-   const BindingOverride changes[] = {
-      {.binding = 0, .image = steps, .set = 1, .element = 1}, {.binding = 1, .set = 1, .sampler = Draw::Vulkan::GetSampler(call.device, VK_FILTER_LINEAR)}};
+   BindingOverride changes[] = {{.binding = 0, .image = steps, .set = 1, .element = 1},
+      {.binding = 1, .set = 1, .sampler = Draw::Vulkan::GetSampler(call.device, VK_FILTER_LINEAR)},
+      {.binding = 2, .image = GetSteps(call.device, "test_stored"_h, VK_IMAGE_USAGE_STORAGE_BIT), .set = 1}};
    if (step == TrackingStep::Images)
       return Draw::Vulkan::DrawOriginal(call, std::span(changes).first(1)) ? DrawResult::Replaced : DrawResult::None;
    for (const BindingOverride& change : {BindingOverride{.binding = 0, .image = steps, .set = 1, .element = 2}, BindingOverride{.binding = 0, .image = steps, .set = 2},
-           BindingOverride{.binding = 1, .image = steps, .set = 1}})
+           BindingOverride{.binding = 1, .image = steps, .set = 1}, changes[2]})
       result.refusals += !Draw::Vulkan::DrawOriginal(call, {&change, 1});
    result.refusals += !Draw::Vulkan::DrawOriginal(call, {}, {&never_pushed, 1});
-   return Draw::Vulkan::DrawOriginal(call, changes, {&push, 1}) ? DrawResult::Replaced : DrawResult::None;
+   Image& stored = changes[2].image;
+   const VkImageLayout layout = stored.layout;
+   Draw::Vulkan::Transition(call.command_buffer, stored, VK_IMAGE_LAYOUT_GENERAL);
+   const bool drawn = Draw::Vulkan::DrawOriginal(call, changes, {&push, 1});
+   Draw::Vulkan::Transition(call.command_buffer, stored, layout);
+   return drawn ? DrawResult::Replaced : DrawResult::None;
 }
 
 DrawResult OnCall(const Game::Vulkan::Call& call)

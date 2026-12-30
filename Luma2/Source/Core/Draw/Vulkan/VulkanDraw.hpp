@@ -132,7 +132,9 @@ bool ResolveMSAA(VkCommandBuffer command_buffer, const MSAAResolvePass& pass);
 struct BindingOverride
 {
    uint32_t binding = 0;
-   Image image; // Luma's, or the game's in a layout shaders can read. With the game's sampler, unless there's one here.
+   // Luma's, or the game's in a layout shaders can read. With the game's sampler, unless there's one here. For a storage image, which the shader may
+   // write: one in VK_IMAGE_LAYOUT_GENERAL (Transition). It stays in it.
+   Image image;
    std::span<const std::byte> constants; // The whole buffer
    uint32_t set = 0;
    uint32_t element = 0; // Of an array

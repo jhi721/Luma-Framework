@@ -89,10 +89,10 @@ constexpr uint32_t SOURCE_MIPS = 9; // Of the app's source image, cleared in its
 constexpr VkFormat FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr std::array<float, 4> PASS_COLOR = {0.5f, 0.25f, 0.125f, 1.f};
 constexpr std::array<float, 4> TEST_COMPOSITION = {0.5f, 0.25f, 0.75f, 1.f};
-constexpr std::array<std::string_view, 30> TEXTURES = {"test_rt", "test_rt_2", "test_uav", "test_never", "test_copy", "test_reference", "test_sized", "test_copied",
+constexpr std::array<std::string_view, 31> TEXTURES = {"test_rt", "test_rt_2", "test_uav", "test_never", "test_copy", "test_reference", "test_sized", "test_copied",
    "test_scaled", "test_rgba", "test_alpha", "test_mips", "test_karis_source", "test_karis", "test_lut_source", "test_lut", "test_async", "test_threads", "test_kept",
    "test_upload", "test_upload_graphics", "test_upload_compute", "test_upload_beside", "test_upload_large", "test_upload_shared", "test_upload_later", "test_original",
-   "test_replacing", "test_replacing_uav", "test_steps"};
+   "test_replacing", "test_replacing_uav", "test_steps", "test_stored"};
 
 // The hashes of the app's shaders, static as Game::Vulkan::ShaderDraw needs them.
 std::array<uint32_t, 1> hooked_hash, fill_hash, subpass_hash, kept_hash, secondary_hash, replaced_hash;

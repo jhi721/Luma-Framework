@@ -732,9 +732,9 @@ void TestSwitches(Test& test, HMODULE luma)
 // The game's call with some of its descriptors and constants replaced, and the next one with its own again
 void TestOverrides(Test& test, bool pushes)
 {
-   constexpr VkDescriptorSetLayoutBinding BINDINGS[] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT}, {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
+   constexpr VkDescriptorSetLayoutBinding BINDINGS[] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT}, {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
    constexpr VkDescriptorSetLayoutBinding RESULT = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT};
-   constexpr VkDescriptorPoolSize SIZES[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1}};
+   constexpr VkDescriptorPoolSize SIZES[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
    const VkDescriptorSetLayout set_layouts[] = {CreateSetLayout({&RESULT, 1}), CreateSetLayout(BINDINGS, pushes ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0)};
    constexpr std::array<float, 2> FACTORS = {0.f, 1.f};
    const VkPipelineLayout layout = CreatePipelineLayout(set_layouts, {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FACTORS)});
@@ -744,15 +744,18 @@ void TestOverrides(Test& test, bool pushes)
       .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
       .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
    const VkDescriptorImageInfo sampler = {.sampler = CREATE(Sampler, SAMPLER)}; // Point
-   constexpr VkClearColorValue GRAY = {{0.5f}};
+   constexpr VkClearColorValue GRAY = {{0.5f}}, BLACK = {};
    constexpr VkImageSubresourceRange RANGE = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
    const VkImage image = CreateBoundImage(GetImageInfo(2, 1, FORMAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
+   const VkImage stored = CreateBoundImage(GetImageInfo(2, 1, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
+   const VkDescriptorImageInfo storage = {.imageView = CreateView(stored, VK_FORMAT_R16G16B16A16_SFLOAT), .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
    VkDescriptorImageInfo images[2];
    std::ranges::fill(images, VkDescriptorImageInfo{.imageView = CreateView(image, FORMAT), .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
    const VkDescriptorSet set = pushes ? VK_NULL_HANDLE : AllocateSet(CreateSetPool(1, SIZES), set_layouts[1]);
    const VkWriteDescriptorSet writes[] = {
       {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .descriptorCount = 2, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = images},
-      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &sampler}};
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &sampler},
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &storage}};
    if (!pushes)
       vkUpdateDescriptorSets(device, uint32_t(std::size(writes)), writes, 0, nullptr);
    const std::string kind = pushes ? " (pushed descriptors)" : "";
@@ -762,6 +765,9 @@ void TestOverrides(Test& test, bool pushes)
          Transition(commands, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
          vkCmdClearColorImage(commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &GRAY, 1, &RANGE);
          Transition(commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+         Transition(commands, stored, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+         vkCmdClearColorImage(commands, stored, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &BLACK, 1, &RANGE);
+         Transition(commands, stored, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
          vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
          vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &test.set, 0, nullptr);
          if (pushes)
@@ -781,7 +787,7 @@ void TestOverrides(Test& test, bool pushes)
    };
    expect("a dispatch with the game's image, sampler and constant", TrackingStep::None, false, 0.5f);
    expect("one with another image and the game's sampler", TrackingStep::Images, false, 0.f);
-   Expect("replacing what the game hasn't is refused" + kind, expect("one with all three replaced", TrackingStep::Overrides, false, 1.2f).refusals, 4u);
+   Expect("replacing what the game hasn't is refused" + kind, expect("one with all four replaced", TrackingStep::Overrides, false, 2.2f).refusals, 5u);
    expect("the next one with the game's", TrackingStep::Overrides, true, 0.5f);
 }
 
