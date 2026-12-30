@@ -104,9 +104,14 @@ bool Expect(bool condition, std::string_view what)
 }
 
 // Whose textures are of Core's allocator, unlike those of the vendors' libraries
+bool HasTextures(std::string_view prefix)
+{
+   return std::ranges::any_of(Resources::Allocator::GetTextures(), [&](const std::string& name) { return name.starts_with(prefix); }, &Resources::Allocator::TextureInfo::name);
+}
+
 bool HasLumaTaaTextures()
 {
-   return std::ranges::any_of(Resources::Allocator::GetTextures(), [](const std::string& name) { return name.starts_with("Luma TAA"); }, &Resources::Allocator::TextureInfo::name);
+   return HasTextures("Luma TAA");
 }
 
 uint32_t HashFile(const wchar_t* name)
@@ -177,6 +182,7 @@ SR::DrawOverrides GetOverrides(VkCommandBuffer commands)
       overrides.pre_exposure = SRGB_PRE_EXPOSURE;
    if (step == Step::AutoExposure)
       overrides.auto_exposure = true;
+   overrides.ignores_alpha = step == Step::Release;
    if (step == Step::Region)
       overrides.output_size = Math::uint2{960, 540};
    return overrides;
@@ -323,7 +329,10 @@ extern "C" __declspec(dllexport) void LumaSrTestStep(int value, int part)
       if (part == 0)
          own = SR::GetActiveType(device);
       else if (part == 1)
+      {
          Expect(has_textures == (own != SR::Type::None && own != SR::Type::LumaTaa), "Luma TAA's textures after a while with another provider, or with itself");
+         Expect(!HasTextures("SR output"), "the output's stand-in after a while without use");
+      }
       else
          Expect(has_textures == (own != SR::Type::None), "Luma TAA's textures right after the switch");
    }
@@ -427,6 +436,7 @@ extern "C" __declspec(dllexport) const char* LumaSrTestErrors(const char* provid
    // As many as are tried in a row
    Expect(lost <= 3 && GetFsrRefusals() - fsr_refusals <= 3, std::format("{} draws lost, FSR refused {}", lost, GetFsrRefusals() - fsr_refusals));
    Expect(step != Step::Release || HasLumaTaaTextures() == (active == SR::Type::LumaTaa), "Luma TAA's textures long after the switch");
+   Expect(step != Step::Release || !HasTextures("SR output"), "a stand-in for an output that every provider can write");
    if (!own)
    {
       const SR::RuntimeInfo info = SR::GetRuntimeInfo();

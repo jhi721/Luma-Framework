@@ -459,7 +459,8 @@ int main(int argc, char** argv)
    const auto get_targets = [&](Step step) -> const Targets& {
       switch (step)
       {
-      case Step::Storage: return stored;
+      case Step::Storage:
+      case Step::Release: return stored;
       case Step::Quality: return quality;
       case Step::Native: return native;
       case Step::Dynamic: return dynamic;
@@ -930,7 +931,7 @@ int main(int argc, char** argv)
       Report(result.invalid == 0, name + ", every value is a color", std::to_string(result.invalid) + " aren't" + result.first_invalid);
       Report(result.marker == 0.f, name + ", what the game draws after it", std::to_string(result.marker));
       const std::string used = get_provider();
-      if (!own)
+      if (!own && (step != Step::Release || provider != "FSR 4")) // Which leaves anything in it when the game ignores it
          Report(result.min_alpha == 1.f && result.max_alpha == 1.f, name + ", its alpha", std::format("{} to {}", result.min_alpha, result.max_alpha));
       if (moves_on)
          Report(used != provider && used != "None", name + ", the provider that takes over", used);

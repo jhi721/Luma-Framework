@@ -111,6 +111,7 @@ struct DeviceState
    Record record;
    // Written in place of an output that the providers can't write, or that is also an input
    std::shared_ptr<const Allocator::Image> stand_in;
+   uint32_t stand_in_idle_frames = 0; // Since a draw used it
    Fallback<Request> fallback{"Vulkan"};
    GuidedDraws guided;
 };
@@ -228,7 +229,7 @@ struct BindError
 };
 
 // The first mip and layer of each: what the providers read or write
-std::expected<Bound, BindError> Bind(DeviceState& state, Type type, const DeviceDispatch& dispatch, Tracking::Vulkan::CommandBuffer& recorded, Images images, const Request& request)
+std::expected<Bound, BindError> Bind(DeviceState& state, Type type, const DeviceDispatch& dispatch, Tracking::Vulkan::CommandBuffer& recorded, Images images, const Request& request, bool ignores_alpha)
 {
    const Math::uint2 output_size = {request.settings.output_width, request.settings.output_height};
    const auto refuse = [](std::string reason, bool is_provider = false, bool can_heal = false) { return std::unexpected(BindError{{std::move(reason), can_heal}, is_provider}); };
@@ -252,7 +253,7 @@ std::expected<Bound, BindError> Bind(DeviceState& state, Type type, const Device
    const bool is_input = std::ranges::count(bound.images, target.image, &Image::image) > 1;
    const bool is_storage = (target.usage & VK_IMAGE_USAGE_STORAGE_BIT) && !Utils::Format::Vulkan::IsSrgb(target.format); // No sRGB format is written by shaders
    const bool can_clear = type != Type::Dlss || (target.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT); // As NGX may
-   const bool writes_alpha = type != Type::Fsr4; // Its shaders leave it to the driver, NaN too: the copy writes 1, as the others do
+   const bool writes_alpha = type != Type::Fsr4 || ignores_alpha; // Its shaders leave it to the driver, NaN too: the copy writes 1, as the others do
    const bool is_whole = type != Type::Fsr3 || request.inputs[OUTPUT].mips_and_layers == Math::uint2{1, 1}; // AMD's library takes no part of an image
    if (is_input || !is_storage || !can_clear || !writes_alpha || !is_whole)
    {
@@ -268,6 +269,7 @@ std::expected<Bound, BindError> Bind(DeviceState& state, Type type, const Device
          state.stand_in = Allocator::Create(Database::Vulkan::GetOwner(dispatch), desc);
       if (!state.stand_in)
          return refuse("the output's stand-in couldn't be made", is_provider, true);
+      state.stand_in_idle_frames = 0;
       bound.output = std::exchange(target,
          Image{.image = state.stand_in->GetHandle(),
             .format = desc.format,
@@ -424,7 +426,7 @@ void UpdatePreparation(DeviceState& state, const DeviceDispatch& dispatch, Track
    if (const std::optional<Prepared> draw = PrepareDraw(record, wanted, dispatch.device, overrides))
    {
       // Not for what no provider can draw: the helper would refuse it as this one's fault
-      const std::expected<Bound, BindError> bound = Bind(state, wanted, dispatch, recorded, images, request);
+      const std::expected<Bound, BindError> bound = Bind(state, wanted, dispatch, recorded, images, request, overrides.ignores_alpha);
       if (!bound && !bound.error().is_provider)
          return state.fallback.Refuse(record, Type::None, request, bound.error().refusal, now);
       const std::expected<bool, Refusal> ready =
@@ -463,11 +465,11 @@ Attempt Run(DeviceState& state, Record& record, Purpose purpose, const DeviceDis
    if (!prepared)
       return {.refusal = Refusal{"the draw is too small"}, .is_provider = false};
    std::optional<Guided> guided = purpose == Purpose::Draw ? FindGuides(state, record, dispatch, recorded, images, request, *prepared) : std::nullopt;
-   std::expected<Bound, BindError> bound = Bind(state, type, dispatch, recorded, guided ? guided->images : images, request);
+   std::expected<Bound, BindError> bound = Bind(state, type, dispatch, recorded, guided ? guided->images : images, request, overrides.ignores_alpha);
    if (!bound && guided)
    {
       Refusal refusal = std::move(bound.error().refusal);
-      bound = Bind(state, type, dispatch, recorded, images, request);
+      bound = Bind(state, type, dispatch, recorded, images, request, overrides.ignores_alpha);
       if (bound) // Then it was a guide's
          RefuseGuided(state, record, dispatch, guided->request, std::move(refusal));
       guided.reset();
@@ -639,6 +641,8 @@ void UpdateAtPresent(VkDevice device)
    if (!CanReleaseUnselected(state->record))
       return;
    const uint32_t idle_frames = Resources::Pool::GetOptions().idle_evict_frames;
+   if (state->stand_in && state->stand_in_idle_frames < idle_frames && ++state->stand_in_idle_frames == idle_frames)
+      state->stand_in.reset();
    Providers::ForEach(state->backends, [&](auto& provider) {
       if constexpr (requires { ReleaseUnused(provider.state, idle_frames); })
          ReleaseUnused(provider.state, idle_frames);

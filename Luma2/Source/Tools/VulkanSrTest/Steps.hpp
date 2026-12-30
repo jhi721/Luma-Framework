@@ -13,7 +13,8 @@ enum class Step : int
    Quality, // The swapchain and the output become 960x540
    Native, // The same output, rendered at its size
    Switch, // The provider changes every few frames, then the run's again
-   Release, // Another provider until the run's is released, then the run's until the other one is
+   // Another provider until the run's is released, then the run's until the other one is. Into an image that shaders can write, whose alpha the game ignores.
+   Release,
    Cut, // The scene jumps to the same place from two others, with a reset
    Dropped, // The provider starts anew, in a command buffer that is recorded again without a submit
    Exposure, // With a model that reads the exposure

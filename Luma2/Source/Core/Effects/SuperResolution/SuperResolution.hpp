@@ -46,6 +46,7 @@ struct DrawOverrides
    std::optional<float> pre_exposure;
    std::optional<float> user_sharpness;
    std::optional<bool> auto_exposure;
+   bool ignores_alpha = false; // Nothing reads the output's: FSR 4, which leaves anything in it, writes the output itself then. Vulkan only.
 };
 
 // Whether SR replaces the game's TAA now (a game's settings hide what it makes useless, such as its own sharpening)
