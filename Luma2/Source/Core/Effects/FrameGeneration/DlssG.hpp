@@ -28,7 +28,7 @@ struct State
    std::optional<bool> applied_enabled;
    bool dynamic_resolution = false;
    bool applied_dynamic_resolution = false;
-   // With both the image without the UI and the UI tagged. Without it DLSS-G (2.14.16) doesn't read the first one.
+   // With both the image without the UI and the UI tagged: DLSS-G interpolates them apart. With the first one alone it still distorts the UI's edges.
    bool recompose_ui = false;
    bool applied_recompose_ui = false;
    DebugView applied_debug_view = DebugView::Off;
