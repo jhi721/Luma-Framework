@@ -27,5 +27,5 @@ float4 main(float4 position : SV_Position) : SV_Target0
    const float sourceDepth = SAMPLE(SceneDepth, GetTargetUV(SAMPLE_IMPLICIT(Mask, uv).yw)).x;
    const float depth = SAMPLE(SceneDepth, GetTargetUV(position.xy)).x;
    clip(depth - sourceDepth + 0.5);
-   return float4(Color.rgb * (max(dot(sobel, sobel) - SobelThreshold.x, 0.0) * 0.1), 1.0);
+   return LimitToScene(float4(Color.rgb * (max(dot(sobel, sobel) - SobelThreshold.x, 0.0) * 0.1), 1.0));
 }

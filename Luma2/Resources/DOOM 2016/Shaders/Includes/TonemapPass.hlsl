@@ -98,9 +98,10 @@ PASS_TEXTURE(CacodemonDistortionMap, 18, 17)
 
 // ====================== The game's effects, before the grade ======================
 
+// Not negative, as the game's R11G11B10_FLOAT: in 16 bit what is blended after the upscaler can leave that
 float3 SampleScene(float2 uv)
 {
-   return SAMPLE(SceneMap, ClampToScaled(uv, ResolutionScale.xy, RenderPositionToViewTexture.zw)).rgb;
+   return max(0.0, SAMPLE(SceneMap, ClampToScaled(uv, ResolutionScale.xy, RenderPositionToViewTexture.zw)).rgb);
 }
 
 #if !LUMA_PASS
@@ -312,10 +313,10 @@ float GetBayer(uint2 pixel)
    return float((BAYER[cell.y >> 1u] >> ((cell.x + (cell.y & 1u) * 4u) * 4u)) & 15u);
 }
 
-// Luma's canvas for the game's R11G11B10_FLOAT image. The 16 bit one doesn't need it.
+// Luma's canvas for the game's image, if that is in R11G11B10_FLOAT. A 16 bit one doesn't need it.
 float3 DitherGameCanvas(float3 canvas, uint2 pixel)
 {
-   return TONEMAP_TYPE >= 1 && LumaSettings.GameSettings.Dithering > 0.5 ? DitherCanvas(canvas, (GetBayer(pixel) + 0.5) / 16.0) : canvas;
+   return TONEMAP_TYPE >= 1 && LumaSettings.GameSettings.Dithering > 0.5 && LumaSettings.GameSettings.PackedCanvas > 0.5 ? DitherCanvas(canvas, (GetBayer(pixel) + 0.5) / 16.0) : canvas;
 }
 
 // "uv": the pixel's, in the scene's targets. "worldPixel": the position the visions rebuild the world's from.
@@ -398,7 +399,7 @@ void TonemapPass(float exposure, float2 uv, uint2 pixel, float2 worldPixel, out 
       // Reads the scene again, so without what is above, the exposure included
       const float2 eyeUV = uv * float2(lerp(1.0, 0.9, DoubleVision.x), 1.0);
       const float eyeOffset = lerp(0.0, 0.1, DoubleVision.x);
-      const float3 eyes = lerp(SAMPLE(SceneMap, eyeUV + float2(eyeOffset * 0.5, 0.0)).rgb, SAMPLE(SceneMap, eyeUV + float2(eyeOffset, 0.0)).rgb, 0.5);
+      const float3 eyes = max(0.0, lerp(SAMPLE(SceneMap, eyeUV + float2(eyeOffset * 0.5, 0.0)).rgb, SAMPLE(SceneMap, eyeUV + float2(eyeOffset, 0.0)).rgb, 0.5));
       color = lerp(color, eyes, DoubleVision.x);
    }
    if (Desaturate.x > 0.0)

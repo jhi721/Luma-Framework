@@ -19,5 +19,5 @@ float4 main(float4 position : SV_Position) : SV_Target0
    const float2 offset = GetOutlineOffset(GetDistanceFade(SobelObjectDistance.x, SobelObjectDistance.y) * SobelThreshold.x);
    const float mask = SAMPLE_IMPLICIT(Mask, GetSceneUV(position.xy) + float2(-0.7, 1.0) * offset).x;
    // The game reads the pattern at "GetTargetUV", which made it twice as large on screen at 50%
-   return SAMPLE_IMPLICIT(Pattern, GetSceneUV(position.xy) * Tiling.xy + Time.x * Tiling.zw) * mask * Color;
+   return LimitToScene(SAMPLE_IMPLICIT(Pattern, GetSceneUV(position.xy) * Tiling.xy + Time.x * Tiling.zw) * mask * Color);
 }

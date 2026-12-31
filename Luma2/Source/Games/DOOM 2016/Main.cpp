@@ -12,8 +12,10 @@
 #include "PauseState.hpp"
 #include "ResolutionScale.hpp"
 #include "ScaleTrap.hpp"
+#include "SceneShaders.hpp"
 #include "Settings/Settings.hpp"
 #include "Shaders/ShaderDatabase.hpp"
+#include "Shaders/ShaderOutputClamp.hpp"
 #include "TaaInputs.hpp"
 #include "TonemapCanvas.hpp"
 #include "Trace/DebugDraw.hpp"
@@ -27,12 +29,14 @@
 #include <cmath>
 #include <expected>
 #include <format>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <safetyhook.hpp>
 
@@ -138,6 +142,7 @@ struct Luma::Game::GameDeviceData
    std::atomic<uint32_t> smaa_predicated = 0;
    std::atomic<SceneFallback> last_scene_fallback = SceneFallback::NoUpscaler;
    std::atomic<uint32_t> scenes = 0; // Tonemaps that read Luma's
+   std::atomic<bool> packed_canvas = false; // The last tonemap's target 1 is still R11G11B10_FLOAT. For GameSettings.PackedCanvas.
 };
 
 namespace {
@@ -180,7 +185,9 @@ constexpr std::array<uint32_t, 4> LAST_IMAGE_UI_3 = {0xC2AD3387, 0x5FEE7703, 0x6
 constexpr std::array<uint32_t, 4> LAST_IMAGE_UI_4 = {0xAA02113A, 0x62382DDB, 0x1910C2FB, 0x351F8350};
 constexpr std::array<uint32_t, 2> LAST_IMAGE_WIPE = {0x5E903C09, 0x22E482F3}; // The loading screen's
 constexpr Hashes VIDEO = {0x337E3D53, 0xEA7F2585};
-constexpr std::array<uint32_t, 4> VIDEO_BLEND = {0x3F9B321E, 0x9B4668E9, 0xB8011355, 0x3C78F6E3}; // Added to the UI or the world, or in a color
+// Added to the UI or the world, or in a color
+constexpr Hashes VIDEO_ADDITIVE = {0x3F9B321E, 0x9B4668E9};
+constexpr Hashes VIDEO_COLOR_BLEND = {0xB8011355, 0x3C78F6E3};
 
 float RenderScale = 1.f;
 int32_t SmaaEnable = 1; // 0 or 1
@@ -354,6 +361,14 @@ Image FindImage(const Call& call, uint32_t binding)
 Image FindTarget(const Call& call, uint32_t slot, uint32_t binding)
 {
    return call.dispatch ? FindImage(call, binding) : DB::Vulkan::FindBoundTarget(call.command_buffer, slot);
+}
+
+// What Core knows of the image behind it: its format, the one the game asked for if Core upgraded it (`game_format`, else VK_FORMAT_UNDEFINED), and its
+// swapchain. Null if it's gone.
+std::shared_ptr<const Tracking::Vulkan::Image> FindTracked(const Call& call, const Image& image)
+{
+   const auto [dispatch, recorded] = Tracking::Vulkan::FindCommandBuffer(call.command_buffer);
+   return recorded && image ? dispatch->objects->images.Find(image.image) : nullptr;
 }
 
 // Luma's own texture, null without one
@@ -578,7 +593,7 @@ void DropScene(Game::GameDeviceData& game, SceneFallback reason)
    game.scene.Drop(reason);
    const uint32_t bit = 1u << uint32_t(reason);
    if (reason != SceneFallback::NoUpscaler && reason != SceneFallback::Off && !(logged.fetch_or(bit) & bit))
-      Log::Warning("DOOM: the scene stays in the game's format: {}", Doom::SCENE_FALLBACK_NAMES[size_t(reason)]);
+      Log::Warning("DOOM: the scene stays in the game's own images: {}", Doom::SCENE_FALLBACK_NAMES[size_t(reason)]);
 }
 
 // At the TAA
@@ -800,6 +815,12 @@ bool DrawNative(const Call& call, const Image& output, const Image& target)
    return true;
 }
 
+// What the game's R11G11B10_FLOAT couldn't hold, in place, over `size`. An image that shaders can't write stays as it is.
+void CleanScene(const Call& call, const Image& scene, Math::uint2 size)
+{
+   Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "DOOM_SRColor"_h, .outputs = {scene}, .groups = GetGroups(size)});
+}
+
 // What the reactive mask compares with in the next frame
 constexpr std::array<uint64_t, 2> REACTIVITY_TEXTURES = {"doom_reactivity_even"_h, "doom_reactivity_odd"_h};
 
@@ -823,6 +844,8 @@ Fallback DrawSuperResolution(const Call& call, const SceneInputs& scene, VkImage
    const auto output = GetTexture(call.device, "doom_output"_h, size, VK_FORMAT_R16G16B16A16_SFLOAT);
    if ((uses_mask && !mask) || !output)
       return Fallback::Failed;
+
+   CleanScene(call, images.scene, scene.render_size); // The mask reads it too
 
    if (mask)
    {
@@ -1011,6 +1034,8 @@ DrawResult DepthOfField(const Call& call)
       return DrawResult::None;
    const Image scene = FindImage(call, 2);
    DropBlurredScene(call, scene); // It draws after the motion blur with "r_dofTAA 0"
+   if (scene)
+      CleanScene(call, scene, GetSize2D(scene)); // The blur would spread it, and the mask reads the copy
    if (!DrawsMask(call.device))
       return DrawResult::None;
    game.depth_of_field_scene = scene.image;
@@ -1253,6 +1278,8 @@ DrawResult Tonemap(const Call& call)
          SetFullImage(DB::Vulkan::FindBoundTarget(call.command_buffer, 0), upscaled);
       SetFullImage(FindTarget(call, 1, 18), upscaled);
    }
+   if (const Image target = FindTarget(call, 1, 18))
+      game.packed_canvas.store(target.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32, std::memory_order_relaxed);
    game.has_scene = true;
    game.canvas.reset();
    game.effects_image.reset();
@@ -1495,28 +1522,35 @@ DrawResult LastImageUI(const Call& call)
    return Draw::Vulkan::DrawOriginal(call, {&change, 1}) ? DrawResult::Replaced : DrawResult::None;
 }
 
-// As the UI, but the engine's scale is in its texture coordinates
+// As the UI, but the engine's scale is in its texture coordinates. The game copies other images with this shader too, whose alpha is real. Its
+// R11G11B10_FLOAT ones had none, and upgraded to 16 bit they have what the passes before left there: Luma's shader writes 1 for them.
 DrawResult LastImageWipe(const Call& call)
 {
    constexpr uint32_t TRANSFORM = 0, IMAGE = 1;
    const Image image = FindImage(call, IMAGE);
-   Math::float4 transform;
-   if (!full_images.used || !IsFullImage(image) || !ReadConstants(call, TRANSFORM, &transform))
-      return DrawResult::None;
-   const std::optional<Math::float4> full = Doom::FindFullRangeTransform(transform, GetSize2D(image));
-   if (!full)
-      return DrawResult::None;
-   const Draw::Vulkan::BindingOverride change = {.binding = TRANSFORM, .constants = std::as_bytes(std::span(&*full, 1))};
-   if (Draw::Vulkan::DrawOriginal(call, {&change, 1}))
+   const auto tracked = FindTracked(call, image);
+   // The second row is Luma's shader's own, so each draw needs one
+   std::array<Math::float4, 2> constants = {};
+   if (ReadConstants(call, TRANSFORM, &constants[0]))
    {
+      const std::optional<Math::float4> full = full_images.used && IsFullImage(image) ? Doom::FindFullRangeTransform(constants[0], GetSize2D(image)) : std::nullopt;
+      constants[0] = full.value_or(constants[0]);
+      constants[1].x = tracked && tracked->game_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ? 1.f : 0.f;
+      const Draw::Vulkan::BindingOverride change = {.binding = TRANSFORM, .constants = std::as_bytes(std::span(constants))};
+      if (Draw::Vulkan::DrawOriginal(call, {&change, 1}))
+      {
 #if DEVELOPMENT
-      corrected_wipes++;
+         corrected_wipes += full.has_value();
 #endif
-      return DrawResult::Replaced;
+         return DrawResult::Replaced;
+      }
+#if DEVELOPMENT
+      if (full)
+         ReportScale(call.hashes[size_t(ShaderStage::Pixel)], Doom::ScaleError::FullImage);
+#endif
    }
-#if DEVELOPMENT
-   ReportScale(call.hashes[size_t(ShaderStage::Pixel)], Doom::ScaleError::FullImage);
-#endif
+   // It stays until the game binds a pipeline. The next draws can still change its constants.
+   Shaders::Variants::UseOriginal(call.command_buffer, ShaderStage::Pixel);
    return DrawResult::None;
 }
 
@@ -1549,31 +1583,46 @@ bool IsFullRangeVideo(const Call& call)
    return videos.full_range.Has(plane);
 }
 
-// The game's shader for the videos in limited range, and for those of which it isn't known
-DrawResult VideoBlend(const Call& call)
+constexpr uint32_t VIDEO_CONSTANTS = 1;
+
+// With Luma's marks in the game's constants, which the game's shader ignores. Where they can't be changed Luma's shader takes the video for a fullscreen one
+// or one in full range: the wrong levels, but for that draw only and never negative. The game's shader would stay for the next ones, and writes negative
+// colors, which the 16 bit scene keeps.
+DrawResult DrawVideo(const Call& call, std::span<const std::byte> constants)
 {
-   if (!IsFullRangeVideo(call))
-      Shaders::Variants::UseOriginal(call.command_buffer, ShaderStage::Pixel);
-   return DrawResult::None;
+   const Draw::Vulkan::BindingOverride change = {.binding = VIDEO_CONSTANTS, .constants = constants};
+   return Draw::Vulkan::DrawOriginal(call, {&change, 1}) ? DrawResult::Replaced : DrawResult::None;
 }
 
-// The fullscreen ones are all in full range. Video AutoHDR is for them alone, onto the swapchain, the only 16 bit target: the UI's is 8 bit, and
-// the tonemap maps the ones in the world.
+// Those in limited range, and those of which it isn't known, are decoded as the game does
+DrawResult VideoBlend(const Call& call)
+{
+   if (IsFullRangeVideo(call))
+      return DrawResult::None;
+   Math::float4 constants;
+   if (!ReadConstants(call, VIDEO_CONSTANTS, &constants))
+      return DrawResult::None;
+   if (std::ranges::contains(VIDEO_ADDITIVE, call.hashes[size_t(ShaderStage::Pixel)]))
+      constants.w = -1.f; // The game's shader doesn't read it
+   else if (const std::optional<Math::float4> marked = Doom::MarkLimitedRange(constants))
+      constants = *marked;
+   else
+      return DrawResult::None; // Black in either range
+   return DrawVideo(call, std::as_bytes(std::span(&constants, 1)));
+}
+
+// The fullscreen ones are all in full range. Video AutoHDR is for them alone, onto the swapchain: the UI's target is 8 bit, and the tonemap maps the
+// ones in the world.
 DrawResult Video(const Call& call)
 {
-   if (DB::Vulkan::FindBoundTarget(call.command_buffer, 0).format == VK_FORMAT_R16G16B16A16_SFLOAT)
+   const auto target = FindTracked(call, DB::Vulkan::FindBoundTarget(call.command_buffer, 0));
+   if (target && target->swapchain != VK_NULL_HANDLE)
       return DrawResult::None;
-   constexpr uint32_t CONSTANTS = 1;
    std::array<Math::float4, 2> constants;
-   if (IsFullRangeVideo(call) && ReadConstants(call, CONSTANTS, &constants))
-   {
-      constants[0].y = -1.f; // For our shader: not fullscreen
-      const Draw::Vulkan::BindingOverride change = {.binding = CONSTANTS, .constants = std::as_bytes(std::span(constants))};
-      if (Draw::Vulkan::DrawOriginal(call, {&change, 1}))
-         return DrawResult::Replaced;
-   }
-   Shaders::Variants::UseOriginal(call.command_buffer, ShaderStage::Pixel);
-   return DrawResult::None;
+   if (!ReadConstants(call, VIDEO_CONSTANTS, &constants))
+      return DrawResult::None;
+   constants[0].y = IsFullRangeVideo(call) ? -1.f : -2.f; // For our shader: not fullscreen, and its range
+   return DrawVideo(call, std::as_bytes(std::span(constants)));
 }
 
 // ---- Settings ----
@@ -1932,7 +1981,7 @@ const Setting SETTINGS[] = {
    {
       .key = "SceneColor16",
       .label = "16 Bit Scene",
-      .tooltip = "The upscaler's image goes through the motion blur to the tonemap in 16 bit float. Off: in the game's R11G11B10_FLOAT. Not saved.",
+      .tooltip = "The upscaler's image goes through the motion blur to the tonemap in 16 bit float. Off: in the game's own images. Not saved.",
       .category = "Effects",
       .game_table = "Effects",
       .visibility = Settings::Visibility::Development,
@@ -1944,7 +1993,7 @@ const Setting SETTINGS[] = {
    {
       .key = "TonemapCanvas16",
       .label = "16 Bit Canvas",
-      .tooltip = "The tonemapped image goes to the final pass in 16 bit float. Off: in the game's R11G11B10_FLOAT, dithered. Not saved.",
+      .tooltip = "The tonemapped image goes to the final pass in 16 bit float. Off: in the game's own image. Not saved.",
       .category = "Effects",
       .game_table = "Effects",
       .visibility = Settings::Visibility::Development,
@@ -2017,15 +2066,19 @@ void OnInitDevice(DeviceData& data)
    Resources::Samplers::SetLodBias(data.device, 0.f);
 }
 
-#if DEVELOPMENT
-void OnPresent(DeviceData&, IDXGISwapChain*)
+void OnPresent(DeviceData& data, IDXGISwapChain*)
 {
+   // LumaSettings is written on the presenting thread only, the tonemap can be recorded on another. Core publishes it at the end of the present.
+   cb_luma_global_settings.GameSettings.PackedCanvas = data.game->packed_canvas.load(std::memory_order_relaxed) ? 1.f : 0.f;
+#if DEVELOPMENT
    if (first_turn.is_next.exchange(false))
       first_turn.present_ms = Effects::LowLatency::GetTimeMs();
    if (!Trace::DebugDraw::ShowMvView(MvDebugView))
       Settings::Set("mv_debug_view", Trace::DebugDraw::MV_VIEW_OFF);
+#endif
 }
 
+#if DEVELOPMENT
 void DrawDevelopment(DeviceData& data)
 {
    const auto& game = *data.game;
@@ -2100,6 +2153,21 @@ void InstallVideos()
    }
    Log::Warning("DOOM: the videos in the UI and in the world keep the game's decoding, their range isn't known");
 }
+
+// The scene's R11G11B10_FLOAT kept no negative values. NaN gives 0 too: in the scene it would spread through the TAA's history and the bloom.
+std::optional<std::vector<uint8_t>> PatchScene(ShaderStage stage, uint32_t hash, std::span<const uint8_t> code, std::span<const uint8_t>)
+{
+   if (stage != ShaderStage::Pixel || !Doom::DrawsToScene(hash))
+      return std::nullopt;
+   using Shaders::Patching::OutputClamp;
+   std::optional<std::vector<uint8_t>> floored = Shaders::Patching::ClampOutput0(code, OutputClamp::Floor);
+   if (floored && Doom::LimitsAlpha(hash))
+   {
+      if (auto limited = Shaders::Patching::ClampOutput0(*floored, OutputClamp::Saturate, 0x8))
+         return limited;
+   }
+   return floored;
+}
 } // namespace
 
 void Luma::Game::Init()
@@ -2129,6 +2197,9 @@ void Luma::Game::Init()
    Settings::Compatibility::Register(RULES);
    // Paper white is the user's, not the OS reference level
    Settings::SetDefault(Display::Keys::LINK_OS_WHITE_LEVEL, false);
+
+   // The scene, its history, the reflections, the bloom, the particles' light and the canvas
+   Resources::Upgrade::SetRules({.formats = {DXGI_FORMAT_R11G11B10_FLOAT}, .size_filters = Resources::Upgrade::SizeFilters::All});
 
    using Define = std::pair<std::string_view, std::string_view>;
    static constexpr Define PIXEL[] = {{"COMPUTE", "0"}}, COMPUTE[] = {{"COMPUTE", "1"}};
@@ -2179,6 +2250,7 @@ void Luma::Game::Init()
       .xegtao = true,
       // For Render Scale alone: sharper mips, and copies of the game's descriptor sets (Draw::Vulkan::DrawOriginal)
       .samplers = {.upgrade = true, .bias_only = true},
+      .patching = {.patch_sync = PatchScene},
       // Its image is 8 bit
       .swapchain = {.upgrade_buffer = true},
       // The final pass writes the game's code values, for a 2.2 display. It has scaled the scene by game / UI paper white (UI draw type 2).
@@ -2193,9 +2265,8 @@ void Luma::Game::Init()
       .supported_apis = {Api::Vulkan},
    });
 
-   Events events = {.on_init_device = OnInitDevice, .on_draw_settings = DrawSettings};
+   Events events = {.on_init_device = OnInitDevice, .on_present = OnPresent, .on_draw_settings = DrawSettings};
 #if DEVELOPMENT
-   events.on_present = OnPresent;
    events.on_draw_development = DrawDevelopment;
    RegisterDevValues();
 #endif
@@ -2223,7 +2294,8 @@ void Luma::Game::Init()
                                       {LAST_IMAGE_UI_4, LastImageUI<4>},
                                       {LAST_IMAGE_WIPE, LastImageWipe},
                                       {VIDEO, Video},
-                                      {VIDEO_BLEND, VideoBlend},
+                                      {VIDEO_ADDITIVE, VideoBlend},
+                                      {VIDEO_COLOR_BLEND, VideoBlend},
                                    }};
 #if DEVELOPMENT
    vulkan_events.on_draw_or_dispatch = TrapOther;
@@ -2251,7 +2323,8 @@ void Luma::Game::Init()
       {"Final", FINAL},
       {"Final CS", FINAL_CS},
       {"Video", VIDEO},
-      {"Video Blend", VIDEO_BLEND},
+      {"Video Additive", VIDEO_ADDITIVE},
+      {"Video Color Blend", VIDEO_COLOR_BLEND},
    };
 
    for (const auto& [name, hashes] : NAMES)

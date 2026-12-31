@@ -31,5 +31,5 @@ float4 main(float4 position : SV_Position) : SV_Target0
 
    float strength = lerp(falloff * falloff * falloff, dither * falloff * 3.0, falloff * falloff);
    strength += falloff * falloff + scan * 0.01 + scan * falloff * dither * 80.0 + outline * 2.0;
-   return float4(Color.rgb * (mask * strength), mask * falloff);
+   return LimitToScene(float4(Color.rgb * (mask * strength), mask * falloff));
 }

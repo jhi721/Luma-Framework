@@ -1,5 +1,5 @@
-// DOOM (2016), the game's motion blur drawn by Luma, from its 16 bit scene to another 16 bit image and to the game's R11G11B10_FLOAT target, for
-// what else reads that. The game draws it twice: along the largest vector of each tile, then once more on the result. SAMPLES: 12, 8 or 4, as the
+// DOOM (2016), the game's motion blur drawn by Luma, from its 16 bit scene to another 16 bit image and to the game's target, for what else
+// reads that. The game draws it twice: along the largest vector of each tile, then once more on the result. SAMPLES: 12, 8 or 4, as the
 // game's three qualities. As a pixel and as a compute shader, as the game has it.
 #include "Includes/Scene.hlsl"
 
@@ -67,7 +67,7 @@ void blur_ps(float4 position : SV_Position, out float4 scene : SV_Target0, out f
 }
 
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> Scene : register(u0);
-[[vk::image_format("r11g11b10f")]] RWTexture2D<float4> GameScene : register(u1);
+[[vk::image_format("unknown")]] RWTexture2D<float4> GameScene : register(u1); // R11G11B10_FLOAT, or R16G16B16A16_FLOAT upgraded
 
 [numthreads(8, 8, 1)] void blur_cs(uint3 id : SV_DispatchThreadID) {
    const float4 scene = GetBlurred((id.xy + 0.5) * RenderPositionToViewTexture.zw, id.xy);

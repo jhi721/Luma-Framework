@@ -125,11 +125,12 @@ float3 FinalPass(float2 pixel)
    [branch] if (TONEMAP_TYPE >= 1 && LumaSettings.GameSettings.Dithering > 0.5)
    {
 #if COMPUTE
-      // It writes an R11G11B10_FLOAT image, that a copy brings to the swapchain. Not the tonemap's pattern: the game's canvas has that one already.
-      color = DitherCanvas(color, frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715)))));
-#else
-      ApplyOutputDithering(color, uv, true, LumaSettings.DisplayMode != 0, LumaSettings.UIPaperWhiteNits);
+      // It writes an image like the canvas, that a copy brings to the swapchain. Not the tonemap's pattern: the game's canvas has that one already.
+      if (LumaSettings.GameSettings.PackedCanvas > 0.5)
+         color = DitherCanvas(color, frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715)))));
+      else
 #endif
+         ApplyOutputDithering(color, uv, true, LumaSettings.DisplayMode != 0, LumaSettings.UIPaperWhiteNits);
    }
    // UI added over a highlight and the color blind modes can go past the peak, the latter below 0 too
    const float peak = max(GetGammaCanvasPeak(LumaSettings.UIPaperWhiteNits), 1.0);

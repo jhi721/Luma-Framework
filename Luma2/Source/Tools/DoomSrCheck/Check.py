@@ -55,6 +55,7 @@ def compile_all(folder, output):
     sources |= {entry: (inputs, entry[-2:], entry) for entry in ("inputs_ps", "inputs_cs", "mask_ps", "mask_cs", "scaled_ps", "scaled_cs", "blur_ps", "blur_cs", "tiles_cs")}
     sources |= {entry: (os.path.join(GAME, "Luma_DOOM_Upscaled.hlsl"), entry[-2:], entry) for entry in ("upscaled_ps", "upscaled_cs", "history_ps", "history_cs")}
     sources["exposure"] = (os.path.join(GAME, "Luma_DOOM_SRExposure.cs_5_0.hlsl"), "cs", "main")
+    sources["color"] = (os.path.join(GAME, "Luma_DOOM_SRColor.cs_5_0.hlsl"), "cs", "main")
     sources["core_rcas"] = (os.path.join(CORE, "Core", "Luma_RCAS_PS.hlsl"), "ps", "sharpen_ps")
     jobs = {}
     for name, (source, stage, entry) in sources.items():
@@ -379,6 +380,11 @@ def check_mask(shaders):
     check("mask: never above 0.9", np.allclose(run(reactive=(4.0, 0.0, 0.05, 0.0))[16:32], 0.9))
     check("mask: by the exposure", (run(0.02)[16:32] == 0).all())
 
+    dark = opaque.copy()
+    dark[0, 16:32] = [-0.25, 0.05, 0.05]  # A pole at an exposure of 4
+    lowest = run(colors=dark, reactive=(1.0, 0.0, 0.05, 0.0))[16:32]
+    check("mask: a negative color is black", np.allclose(lowest, 0.2 / 1.2, atol=1e-5), f"{lowest.max():.3f}")
+
     # With the previous frame's
     follow = (1.0, 0.2, 0.05, 1.0)
     fire = run_both()[1]
@@ -390,6 +396,15 @@ def check_mask(shaders):
     check("mask: 0.9 for what went out, it is still in the history", np.allclose(run(colors=opaque, before=fire, reactive=follow)[17:31], 0.9))
     check("mask: 0.9 where a surface moves under what doesn't follow it", np.allclose(run(before=fire, motion=20.0, reactive=follow)[16:32], 0.9))
     check("mask: every transparent with a change of 0", np.allclose(run(before=fire, reactive=(1.0, 0.2, 0.0, 1.0)), run()))
+
+
+def check_color(shaders):
+    """The scene in place: only what the game's R11G11B10_FLOAT couldn't hold is written, the interpreter has NaN for the rest"""
+    values = [[0, 0, 0], [0.5, 2, 300], [64512, 1, 0], [-0.1, 0.2, 3], [1, np.nan, 2], [np.inf, 1, -np.inf]]
+    texels = np.concatenate([np.array(values, F32), np.full((len(values), 1), 0.3, F32)], -1)[None]
+    written = shaders["color"].run(len(values), {}, {UAV: Spirv.Texture(texels)}, [np.arange(len(values), dtype=np.uint32), np.uint32(0), np.uint32(0)])["image"]
+    check("the scene: pixels in range aren't written", np.isnan(written[:3]).all())
+    check("the scene: negative and NaN give 0, infinity the largest, alpha 1", np.allclose(written[3:], [[0, 0.2, 3, 1], [1, 0, 2, 1], [64512, 1, 0, 1]]))
 
 
 def check_exposure(shaders):
@@ -430,6 +445,7 @@ def main():
     check_scaled_specials(shaders)
     check_upscaled(shaders)
     check_mask(shaders)
+    check_color(shaders)
     check_exposure(shaders)
     check_rcas(shaders)
     print(f"{failures} failed, {time.perf_counter() - started:.1f} s")

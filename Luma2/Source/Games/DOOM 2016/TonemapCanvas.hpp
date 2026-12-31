@@ -10,8 +10,8 @@
 
 #include "Common/Math.hpp"
 
-// Luma's 16 bit images in place of the game's R11G11B10_FLOAT ones: the scene, from the upscaler through the motion blur to the tonemap, and the
-// canvas, from there to the final pass. Which tonemaps Luma can draw itself, and which passes may read Luma's image.
+// Luma's 16 bit images in place of the game's: the scene, from the upscaler through the motion blur to the tonemap, and the canvas, from there to
+// the final pass. The game's are R11G11B10_FLOAT, which Core upgrades where it can. Which tonemaps Luma can draw itself, and which passes may read Luma's image.
 namespace Doom {
 using Luma::Math::float4;
 using Luma::Math::uint2;
@@ -85,7 +85,7 @@ constexpr bool IsTwinOf(const std::optional<ImageTwin>& drawn, const ImageTwin& 
       bound.frame >= drawn->frame && bound.frame - drawn->frame <= MAX_GAP;
 }
 
-// Why a frame's tonemap read the game's R11G11B10_FLOAT scene
+// Why a frame's tonemap read the game's own scene
 enum class SceneFallback : uint8_t
 {
    None,

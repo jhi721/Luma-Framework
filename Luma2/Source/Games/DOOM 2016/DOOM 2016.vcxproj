@@ -41,6 +41,7 @@
     <ClInclude Include="PauseState.hpp" />
     <ClInclude Include="ResolutionScale.hpp" />
     <ClInclude Include="ScaleTrap.hpp" />
+    <ClInclude Include="SceneShaders.hpp" />
     <ClInclude Include="TaaInputs.hpp" />
     <ClInclude Include="TonemapCanvas.hpp" />
     <ClInclude Include="Videos.hpp" />

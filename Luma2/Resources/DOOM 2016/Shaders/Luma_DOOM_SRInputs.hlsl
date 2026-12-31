@@ -111,8 +111,9 @@ float2 GetMotionVector(uint2 pixel, float2 uv)
 float GetReactivity(uint2 pixel)
 {
    const float exposure = ExposureMap.Load(int3(0, 0, 0));
-   const float3 scene = SceneMap.Load(int3(pixel, 0)) * exposure;
-   const float3 opaque = OpaqueMap.Load(int3(pixel, 0)) * exposure;
+   // Below 0 the curve has a pole
+   const float3 scene = max(0.0, SceneMap.Load(int3(pixel, 0))) * exposure;
+   const float3 opaque = max(0.0, OpaqueMap.Load(int3(pixel, 0))) * exposure;
    const float reactivity = saturate(max3(abs(scene / (1.0 + scene) - opaque / (1.0 + opaque))) * ReactiveParams.x);
    return DepthMap.Load(int3(pixel, 0)) >= 1.0 ? 0.0 : reactivity;
 }

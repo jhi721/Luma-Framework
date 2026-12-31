@@ -16,5 +16,5 @@ float4 main(float4 position : SV_Position) : SV_Target0
    const float outline = GetDifference(SAMPLE_IMPLICIT(Mask, uv + float2(-0.7, 1.0) * offset).x, SAMPLE_IMPLICIT(Mask, uv + float2(-0.7, -1.0) * offset).x,
       SAMPLE_IMPLICIT(Mask, uv + float2(offset.x, 0.0)).x);
    clip(SAMPLE(SceneDepth, GetTargetUV(position.xy)).x - position.z - 0.3);
-   return Color * outline * (uv.y <= LockOnRamp.x * 0.4 + 0.3 ? 1.0 : 0.0);
+   return LimitToScene(Color * outline * (uv.y <= LockOnRamp.x * 0.4 + 0.3 ? 1.0 : 0.0));
 }

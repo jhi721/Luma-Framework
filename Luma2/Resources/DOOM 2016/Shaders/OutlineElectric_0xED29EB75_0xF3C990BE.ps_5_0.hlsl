@@ -23,5 +23,5 @@ float4 main(float4 position : SV_Position) : SV_Target0
    const float2 noiseUV = (position.xy * 1.5 * RenderPositionToViewTexture.zw + PositionToViewTexture.xy) / abs(PositionToViewTexture.zw) / 32.0;
    const float4 noise = SAMPLE_IMPLICIT(Noise, noiseUV * Tiling.xy + Time.x * Tiling.zw);
    const float electric = SAMPLE_IMPLICIT(Noise, noiseUV * Tiling2.xy + Time.x * Tiling2.zw).x;
-   return Color * mask * (float4(pow(abs(noise.yyy), 4.0), noise.w) * 0.6 + electric * 0.1) * 0.5;
+   return LimitToScene(Color * mask * (float4(pow(abs(noise.yyy), 4.0), noise.w) * 0.6 + electric * 0.1) * 0.5);
 }

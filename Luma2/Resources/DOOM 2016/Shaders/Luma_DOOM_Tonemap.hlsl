@@ -1,5 +1,5 @@
-// DOOM (2016), the tonemap drawn by Luma, for a canvas in 16 bit float that the final pass reads instead of the game's R11G11B10_FLOAT one. What
-// the game's shader writes is written too, for what else reads it. COMPUTE: 0 or 1, as the game draws the pass.
+// DOOM (2016), the tonemap drawn by Luma, for a canvas in 16 bit float that the final pass reads instead of the game's. What the game's shader
+// writes is written too, for what else reads it. COMPUTE: 0 or 1, as the game draws the pass.
 #define LUMA_PASS 1
 #include "Includes/TonemapPass.hlsl"
 
@@ -12,7 +12,7 @@ float GetExposure()
 
 #if COMPUTE
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> Canvas : register(u0);
-[[vk::image_format("r11g11b10f")]] RWTexture2D<float4> Target : register(u1);
+[[vk::image_format("unknown")]] RWTexture2D<float4> Target : register(u1); // R11G11B10_FLOAT, or R16G16B16A16_FLOAT upgraded
 
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
    const float2 uv = (float2(id.xy) + 0.5) * RenderPositionToViewTexture.zw;

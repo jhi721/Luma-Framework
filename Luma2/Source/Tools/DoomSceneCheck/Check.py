@@ -137,7 +137,7 @@ def check_motion_blur(shaders):
     check("the low quality's dither does something", np.abs(low[0] - low[1]).max() > 0.1)
     game = shaders["game_high_cs"].bindings()
     ours = shaders["high_cs"].bindings()
-    check("the compute shader's output formats: 16 bit and the game's", ours[0, UAV] == ("storage image", 2) and ours[0, UAV + 1] == game[0, 4], f"{ours[0, UAV]}, {ours[0, UAV + 1]}")
+    check("the compute shader's output formats: 16 bit, and any for the game's", ours[0, UAV] == ("storage image", 2) and ours[0, UAV + 1] == ("storage image", 0) and game[0, 4][0] == "storage image", f"{ours[0, UAV]}, {ours[0, UAV + 1]}")
 
 
 def check_range(shaders):
@@ -205,7 +205,7 @@ def check_bands(shaders, folder):
 
     def display(scene, mode, has_canvas, dithering):
         textures = {i: Spirv.Texture(np.zeros((1, 1, 4), F32)) for i in range(4, 19)} | {4: Spirv.Texture(np.full((1, 1, 4), F32(127 / 255))), 5: Spirv.Texture(to_texels(scene))}
-        canvas, target, _ = Tone.run_luma_tonemap(shaders, mod, count, constants, textures, position, 1.0, mode=mode, dithering=dithering)
+        canvas, target, _ = Tone.run_luma_tonemap(shaders, mod, count, constants, textures, position, 1.0, mode=mode, dithering=dithering, PackedCanvas=int(not has_canvas))
         image = canvas if not dithering else (to_half(canvas) if has_canvas else quantize(target))
         final = np.array([[width, height, 1 / width, 1 / height], [1] * 4, [0] * 4, [1] * 4, [0] * 4, [0] * 4], F32).tobytes()
         output = shaders["luma_final"].run(count, {CBUFFER: final, SETTINGS: mod.settings("luma_final", mode=mode, dithering=dithering)}, {2: Spirv.Texture(to_texels(image.reshape(height, width, 3))), 3: Spirv.Texture(np.zeros((1, 1, 4), F32))}, position)[0][:, :3]

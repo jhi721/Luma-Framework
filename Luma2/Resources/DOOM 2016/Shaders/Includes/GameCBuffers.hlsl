@@ -18,6 +18,7 @@ struct LumaGameSettings
    float HideGameplayUI; // 0/1. Not saved.
    float VideoAutoHDREnable; // 0/1
    float VideoAutoHDRBoost; // 0 = none, 1 = the full VIDEO_AUTO_HDR_PEAK_NITS
+   float PackedCanvas; // 0/1. Not a setting: the game's canvas is still in R11G11B10_FLOAT, whose steps need a dither.
 };
 
 struct LumaGameData

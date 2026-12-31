@@ -4,7 +4,7 @@
 #include "Includes/TonemapPass.hlsl"
 
 GAME_TEXTURE(ExposureMap, 2)
-[[vk::image_format("r11g11b10f")]] RWTexture2D<float4> Target : register(u18);
+[[vk::image_format("unknown")]] RWTexture2D<float4> Target : register(u18); // R11G11B10_FLOAT, or R16G16B16A16_FLOAT upgraded
 
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
    const float exposure = SAMPLE(ExposureMap, 0.5).x;

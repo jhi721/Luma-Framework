@@ -1,16 +1,20 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <optional>
 
+#include "Common/Math.hpp"
 #include "Engine.hpp"
 
 // The Bink videos in the UI and in the world. The engine's shaders decode all of them as BT.601 in limited range, which only its Bink 1 files are.
 // Which one a draw shows is told by the function that gives the engine a video's frame.
 namespace Doom {
+using Luma::Math::float4;
+
 using GetVideoFrame = void* (*)(std::byte* video, std::byte* frame, uint32_t time);
 
 namespace Patterns {
@@ -54,5 +58,18 @@ inline std::optional<VideoFrame> ReadVideoFrame(const std::byte* video, const st
    if (!bink || !luma_plane)
       return std::nullopt;
    return VideoFrame{.luma_plane = read(luma_plane + IMAGE, uint64_t()), .full_range = read(bink + LUMA_SCALE, 0.f) == 1.f};
+}
+
+// "binkyuvcolor2blend"'s only constant, a color that its shader clamps to 1 and a factor, with a mark for Luma's shader: the largest channel is 65536. The
+// clamp makes it 1, so the game's shader draws the same with it. None for black.
+inline std::optional<float4> MarkLimitedRange(const float4& color2)
+{
+   constexpr float MARK = 65536.f;
+   const auto clamp = [](float value) { return std::clamp(value, 0.f, 1.f); };
+   const float largest = std::max({clamp(color2.x), clamp(color2.y), clamp(color2.z)});
+   if (!(largest > 0.f))
+      return std::nullopt;
+   const auto mark = [&](float value) { return clamp(value) == largest ? MARK : clamp(value) / largest; };
+   return float4{mark(color2.x), mark(color2.y), mark(color2.z), color2.w * largest};
 }
 } // namespace Doom

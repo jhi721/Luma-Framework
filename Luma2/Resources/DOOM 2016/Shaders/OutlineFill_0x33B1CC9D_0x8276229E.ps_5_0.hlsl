@@ -10,5 +10,5 @@ GAME_TEXTURE(Mask, 1)
 float4 main(float4 position : SV_Position) : SV_Target0
 {
    const float2 offset = GetOutlineOffset(GetDistanceFade(SobelObjectDistance.x, SobelObjectDistance.y) * SobelThreshold.x);
-   return Color * SAMPLE_IMPLICIT(Mask, GetSceneUV(position.xy) + float2(-0.7, 1.0) * offset).x;
+   return LimitToScene(Color * SAMPLE_IMPLICIT(Mask, GetSceneUV(position.xy) + float2(-0.7, 1.0) * offset).x);
 }

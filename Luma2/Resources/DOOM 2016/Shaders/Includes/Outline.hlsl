@@ -13,6 +13,13 @@ cbuffer freqHigh_ubo : register(b0)
    OUTLINE_CONSTANTS
 }
 
+// The scene's R11G11B10_FLOAT kept no negative values, a 16 bit one does, and NaN would spread from it. As Core's "OutputClamp::Floor", which the
+// shaders without a replacement get.
+float4 LimitToScene(float4 color)
+{
+   return color >= 0.0 ? min(color, 65024.0) : 0.0;
+}
+
 // In the scene, and in the mask
 float2 GetSceneUV(float2 pixel)
 {

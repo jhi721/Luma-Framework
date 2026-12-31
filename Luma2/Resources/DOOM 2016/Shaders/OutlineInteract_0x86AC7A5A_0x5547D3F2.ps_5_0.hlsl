@@ -39,5 +39,5 @@ float4 main(float4 position : SV_Position) : SV_Target0
    const float2 sobel = float2(isIn[0][0] + 2.0 * isIn[1][0] + isIn[2][0] - isIn[0][2] - 2.0 * isIn[1][2] - isIn[2][2],
       isIn[0][0] + 2.0 * isIn[0][1] + isIn[0][2] - isIn[2][0] - 2.0 * isIn[2][1] - isIn[2][2]);
    const float blendScale = RenderMode.x == 0.0 ? 1.0 : 0.1;
-   return float4(Color.rgb * (fade * dot(sobel, sobel) * 0.1), fade) * blendScale;
+   return LimitToScene(float4(Color.rgb * (fade * dot(sobel, sobel) * 0.1), fade) * blendScale);
 }

@@ -26,5 +26,5 @@ float4 main(float4 position : SV_Position) : SV_Target0
    if (depth - SAMPLE(SceneDepth, GetTargetUV(position.xy)).x > 1e-5)
       discard;
    // The game also computes a scan pattern, which it doesn't use
-   return Color;
+   return LimitToScene(Color);
 }
