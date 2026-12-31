@@ -1078,6 +1078,12 @@ constexpr float ReactiveThreshold = REACTIVE_THRESHOLD;
 constexpr float ReactiveChange = REACTIVE_CHANGE;
 #endif
 
+// What the game's R11G11B10_FLOAT couldn't hold, in place, over `size`. Without the pass the scene stays as it is.
+void CleanScene(const Call& call, const Image& scene, Math::uint2 size)
+{
+   Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "Youngblood_SRScene"_h, .outputs = {scene}, .groups = GetGroups(size)});
+}
+
 // What the reactive mask compares with in the next frame
 constexpr std::array<uint64_t, 2> REACTIVITY_TEXTURES = {"youngblood_reactivity_even"_h, "youngblood_reactivity_odd"_h};
 
@@ -1369,6 +1375,8 @@ SrFallback DrawSuperResolution(const Call& call, const SceneInputs& scene, VkIma
    if (!output)
       return SrFallback::Failed;
 
+   // After a depth of field too: its bicubic filter can go below 0
+   CleanScene(call, images.scene, scene.render_size);
    const Image mask = exposure && DrawsMask(call.device) ? DrawReactiveMask(call, images, scene.constants, exposure, scene.motion_vectors, scene.render_size, depth_of_field_scene) : Image();
    if (UsesMask(call.device))
    {
@@ -1480,22 +1488,26 @@ bool HasGuides(const Call& call)
    return DenoisesReflections() && Youngblood::FindGuideRefusal(call.device_data->game->guides.Get(), call.device_data->GetFrameInfo().timing.frame_index) == GuideRefusal::None;
 }
 
-// It blurs the scene that the TAA reads next: keeps what the reactive mask and Ray Reconstruction's guide compare from before it
+// It blurs the scene that the TAA reads next: cleans it first, or a negative color would spread, and keeps what the reactive mask and Ray
+// Reconstruction's guide compare from before it
 DrawResult DepthOfField(const Call& call)
 {
    auto& game = *call.device_data->game;
    game.has_blur_guide = game.has_outlines = false;
    game.scene_copy_size = {};
-   if (!SR::IsActive() || (!DrawsMask(call.device) && !HasGuides(call)))
+   if (!SR::IsActive())
       return DrawResult::None;
    const Image scene = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Pixel, 1, 1);
-   game.depth_of_field_scene = scene.image;
    if (!scene)
       return DrawResult::None;
    // Only the part that the scene fills, by the last TAA. An adaptive scale changes it all the time: all of the image then.
    const Math::uint2 full_size = GetSize2D(scene), last_size = scaling.render_size;
    const bool is_part = GetEngineScale().min_fraction.x <= 0.f && last_size.x != 0 && last_size.x < full_size.x && last_size.y < full_size.y;
    const Math::uint2 size = is_part ? last_size : full_size;
+   CleanScene(call, scene, size);
+   if (!DrawsMask(call.device) && !HasGuides(call))
+      return DrawResult::None;
+   game.depth_of_field_scene = scene.image;
    const auto copy = GetTexture(call.device, "youngblood_scene_copy"_h, size, scene.format);
    if (!copy)
       return DrawResult::None;
@@ -2361,7 +2373,7 @@ void Luma::Game::Init()
 
    using File = std::pair<std::string_view, std::vector<std::pair<std::string_view, std::string_view>>>; // Its passes: name, entry
    for (const auto& [file, passes] : {File{"Luma_Youngblood_AO.hlsl", {{"Youngblood_AOInputs", "inputs_cs"}, {"Youngblood_AOApply", "apply_cs"}}},
-           File{"Luma_Youngblood_SRInputs.hlsl", {{"Youngblood_SRInputs", "inputs_cs"}, {"Youngblood_SRMask", "mask_cs"}, {"Youngblood_SROutlines", "outlines_cs"}, {"Youngblood_SRExposure", "exposure_cs"}, {"Youngblood_SROutput", "output_cs"}, {"Youngblood_SRSanitize", "sanitize_cs"}, {"Youngblood_SRScaled", "scaled_cs"}, {"Youngblood_SRBlur", "blur_cs"}, {"Youngblood_SRTiles", "tiles_cs"}, {"Youngblood_SRHistory", "history_cs"}}},
+           File{"Luma_Youngblood_SRInputs.hlsl", {{"Youngblood_SRInputs", "inputs_cs"}, {"Youngblood_SRScene", "scene_cs"}, {"Youngblood_SRMask", "mask_cs"}, {"Youngblood_SROutlines", "outlines_cs"}, {"Youngblood_SRExposure", "exposure_cs"}, {"Youngblood_SROutput", "output_cs"}, {"Youngblood_SRSanitize", "sanitize_cs"}, {"Youngblood_SRScaled", "scaled_cs"}, {"Youngblood_SRBlur", "blur_cs"}, {"Youngblood_SRTiles", "tiles_cs"}, {"Youngblood_SRHistory", "history_cs"}}},
            File{"Luma_Youngblood_RayReconstruction.hlsl", {{"Youngblood_RRGuides", "guides_cs"}, {"Youngblood_RROpaque", "opaque_cs"}, {"Youngblood_RRBlur", "blur_cs"}}},
            File{"Luma_Youngblood_Hudless.hlsl", {{"Youngblood_Hudless", "hudless_cs"}}}})
    {

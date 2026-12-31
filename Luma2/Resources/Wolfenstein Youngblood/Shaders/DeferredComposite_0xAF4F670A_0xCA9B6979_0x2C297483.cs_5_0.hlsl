@@ -474,6 +474,9 @@ float3 GetSkyScattering(float2 uv, float depth, float viewDepth)
    {
       color = 0.0;
    }
-   Target0[id.xy] = float4(color, 1.0);
-   Target1[id.xy] = float4(color, 1.0);
+   // As Core has the game's own shader write to the 16 bit targets. The compression of the rays can be 0 or below for very bright ones, which
+   // makes the color infinite, NaN or negative.
+   const float4 result = float4(color >= 0.0 ? min(color, 65024.0) : 0.0, 1.0);
+   Target0[id.xy] = result;
+   Target1[id.xy] = result;
 }

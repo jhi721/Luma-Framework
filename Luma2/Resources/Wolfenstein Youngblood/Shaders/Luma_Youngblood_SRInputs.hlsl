@@ -1,6 +1,6 @@
 // Wolfenstein: Youngblood, what Luma draws around an upscaler in place of the game's TAA: "inputs_cs", the motion vectors of the whole screen and the TAA's
-// second target, that the motion blur reads; "mask_cs", the reactive mask, and "outlines_cs" before it; "exposure_cs", the exposure; "output_cs", the
-// upscaler's image into the game's own target.
+// second target, that the motion blur reads; "scene_cs", the scene without negative colors; "mask_cs", the reactive mask, and "outlines_cs" before it;
+// "exposure_cs", the exposure; "output_cs", the upscaler's image into the game's own target.
 // Below 100% the scene fills only "ResolutionScale" of its targets and of their UV. The motion vectors ("scaled_cs", with the depth) and the mask are
 // of the scene's size then, and what the motion blur reads is made for the whole output, as at 100%: "blur_cs" is the TAA's second target, "tiles_cs"
 // the map of the largest vectors, which the game makes before its TAA. "history_cs" is the upscaler's image at the scene's size, in the game's
@@ -175,15 +175,28 @@ RWTexture2D<float2> TilesOutput : register(u0);
    }
 }
 
+// ---- The upscaler's input ----
+
+[[vk::image_format("unknown")]] RWTexture2D<float4> SceneInPlace : register(u0);
+
+// What the game's R11G11B10_FLOAT couldn't hold, before the depth of field or an upscaler spreads it: a blend with an alpha above 1 leaves negative
+// colors in the 16 bit scene. Only the pixels that need it are written.
+[numthreads(8, 8, 1)] void scene_cs(uint3 id : SV_DispatchThreadID) {
+   const float3 color = SceneInPlace[id.xy].rgb;
+   const float4 clean = SanitizeScene(color);
+   [branch] if (!all(color == clean.rgb)) // NaN too
+      SceneInPlace[id.xy] = clean;
+}
+
 // ---- The reactive mask ----
 
 // The difference that the transparents make, as in AMD's generator: exposed, tonemapped, the largest channel's. Where nothing was drawn the opaque
-// scene may not have the sky.
+// scene may not have the sky. A negative color is black: the opaque scene isn't cleaned, and near -1 the curve has a pole.
 float GetReactivity(uint2 pixel, float depth)
 {
    const float exposure = ExposureMap.Load(int3(0, 0, 0));
-   const float3 scene = SceneMap.Load(int3(pixel, 0)) * exposure;
-   const float3 opaque = OpaqueMap.Load(int3(pixel, 0)) * exposure;
+   const float3 scene = max(0.0, SceneMap.Load(int3(pixel, 0))) * exposure;
+   const float3 opaque = max(0.0, OpaqueMap.Load(int3(pixel, 0))) * exposure;
    const float reactivity = saturate(max3(abs(scene / (1.0 + scene) - opaque / (1.0 + opaque))) * ReactiveParams.x);
    return depth >= 1.0 ? 0.0 : reactivity;
 }
@@ -274,12 +287,7 @@ RWTexture2D<float> ExposureOutput : register(u0);
 Texture2D<float4> Upscaled : register(t0);
 RWTexture2D<float4> SceneOutput : register(u0);
 
-// Linear, with highlights far above 1. Upscalers ring below 0, and a NaN would never leave the bloom and the exposure. RCAS is in the final pass.
-float4 SanitizeScene(float3 color)
-{
-   return float4(color >= 0.0 ? min(color, 64512.0) : 0.0, 1.0); // The game's own format ended there
-}
-
+// Upscalers ring below 0. RCAS is in the final pass.
 [numthreads(8, 8, 1)] void output_cs(uint3 id : SV_DispatchThreadID) {
    SceneOutput[id.xy] = SanitizeScene(Upscaled.Load(int3(id.xy, 0)).rgb);
 }

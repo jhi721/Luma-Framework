@@ -140,7 +140,7 @@ def compile_all(shaders, output, names=None, builds=BUILDS):
     files = {file.split("_0x")[0]: file for file in os.listdir(shaders) if file.startswith("DeferredComposite")}
     entries = {"DeferredCompositeRT": (files["DeferredCompositeRT"], "main"), "DeferredComposite": (files["DeferredComposite"], "main"), "Guides": ("Luma_Youngblood_RayReconstruction.hlsl", "guides_cs"),
                "Opaque": ("Luma_Youngblood_RayReconstruction.hlsl", "opaque_cs"), "Blur": ("Luma_Youngblood_RayReconstruction.hlsl", "blur_cs"),
-               **{name: ("Luma_Youngblood_SRInputs.hlsl", entry) for name, entry in (("Output", "output_cs"), ("Sanitize", "sanitize_cs"), ("Outlines", "outlines_cs"))}}
+               **{name: ("Luma_Youngblood_SRInputs.hlsl", entry) for name, entry in (("Output", "output_cs"), ("Sanitize", "sanitize_cs"), ("Outlines", "outlines_cs"), ("Scene", "scene_cs"), ("Mask", "mask_cs"))}}
     entries = {name: entry for name, entry in entries.items() if names is None or name in names}
     jobs = {}
     for name, (file, entry) in entries.items():
@@ -253,6 +253,32 @@ def check_in_place(output, sanitize, outlines, composite):
         check(f"the outlines into the scene's copy, with {name} exposure: as the game adds them", same and get_error(ours[drawn, :3], theirs[drawn, :3]) < 1e-5)
 
 
+def check_scene(shader):
+    """The scene before the depth of field and the upscaler, in place: what isn't written is NaN here"""
+    texels = np.full((HEIGHT, WIDTH, 4), F32(0.3))
+    good, bad = [[0, 0, 0], [0.5, 2, 300], [64512, 1, 0], [-0.0, 6e-8, 1]], [[-0.1, 0.2, 3], [1, -6e-8, 1], [1, np.nan, 2], [np.inf, 1, -np.inf], [65504, 0, 1]]
+    texels.reshape(-1, 4)[:9, :3] = np.asarray(good + bad, F32)
+    written = shader.run(COUNT, {}, {UAV: texture(texels)}, POSITION)["image", UAV]
+    check("the scene in its place: pixels in the format's range aren't written", np.isnan(written[:4]).all() and np.isnan(written[9:]).all())
+    check("the scene in its place: negative and NaN give 0, infinity the largest, alpha 1", np.allclose(written[4:9], [[0, 0.2, 3, 1], [1, 0, 1, 1], [1, 0, 2, 1], [64512, 1, 0, 1], [64512, 0, 1, 1]]))
+
+
+def check_mask(shader):
+    """A negative color in the scene or before its transparents is black to the reactive mask"""
+    def run(scene, opaque, exposure=4):
+        rows = np.zeros((25, 4), F32)
+        rows[[3, 18, 23]] = [1, 1, 1, 1], [WIDTH, HEIGHT, 1 / WIDTH, 1 / HEIGHT], [1, 0, 0.05, 0]  # No threshold and no previous frame: the reactivity itself
+        fill = lambda *values: texture(np.broadcast_to(np.asarray(values, F32), (HEIGHT, WIDTH, 4)).copy())
+        images = {0: fill(0.5, 0, 0, 0), 2: fill(*scene, 1), 3: fill(*opaque, 1), 4: fill(exposure, 0, 0, 0), 5: fill(0, 0, 0, 0), 6: fill(0, 0, 0, 0), 7: fill(1, 0, 0, 0)}
+        written = shader.run(COUNT, {CBUFFER: rows.tobytes()}, images, POSITION)
+        return [written["image", UAV + i][:, 0] for i in (0, 1)]
+
+    difference = 8 / 9 - 0.2 / 1.2
+    check("the mask: the exposed and tonemapped difference", all(np.allclose(result, difference, atol=1e-5) for result in run([0.05, 2, 0.05], [0.05, 0.05, 0.05])))
+    black = [run([-0.24, 0.05, 0.05], [0, 0.05, 0.05]), run([0, 0.05, 0.05], [-0.24, 0.05, 0.05]), run([-0.25] * 3, [-0.01] * 3), run([np.nan, 0, 0], [0, 0, 0])]  # The curve's pole is at -0.25
+    check("the mask: a negative color, before the transparents too, isn't something new", not np.any(black), f"up to {np.max(black):.2f}")
+
+
 def run_guides(shader, images, albedo):
     textures = dict(enumerate((images[3], images[1, 3], images[1, 4], images[1, 5], albedo)))
     written = shader.run(COUNT, {CBUFFER: pack({}) + np.asarray(INSTANCE, F32).tobytes()}, textures, POSITION)
@@ -303,6 +329,17 @@ def check_composite(shader, development, game):
     for name, texels in (("gray", [gray, gray, gray, rest]), ("blue", [rest * 0, rest * 0, blue, rest])):
         result = run_composite(shader, images | {(1, 2): Spirv.Texture(np.stack(texels, -1).reshape(HEIGHT, WIDTH, 4))}, **on)
         check(f"on: nothing negative or over a half float from a compressed {name} at its limit", (result >= 0).all() and (result < NO_HIT).all(), f"up to {result.max():.0f}")
+    # At 0 and far below it too, as very bright light gives. In the game its target keeps what is in range: no negative color, and infinity, for which
+    # Core's patch of the game's shader writes the largest number, and 0 for NaN. Powers of 2 in green, whose sum isn't rounded.
+    green, black = np.resize(np.asarray([0.25, 0.5, 1, 2, 64, 1024], F32), COUNT), texture(np.zeros((HEIGHT, WIDTH), F32))
+    bright = images | {(1, 2): Spirv.Texture(np.stack([green * 0, green, green * 0, rest.astype(F32)], -1).reshape(HEIGHT, WIDTH, 4)), (1, 5): texture(np.full((HEIGHT, WIDTH), F32(0.5))), (1, 6): black, (1, 7): black}
+    at_limit = next(value for value in np.nextafter(1 / F32(0.587), F32([0, 9])).tolist() + [1 / F32(0.587)] if F32(0.587) * F32(value) == 1)  # Of a green of 1
+    changes = {"ssrparms2": [GAME_BLUR, 0, at_limit, 94.067], "ssdoparms": [0, 0, 0, 0], "fogparms": [0, 0, 0, 0]}
+    raw = run_composite(game, bright, **changes)
+    kinds = {"negative": raw < 0, "infinite": np.isposinf(raw), "NaN": np.isnan(raw)}
+    expected = np.where(raw >= 0, np.minimum(raw, F32(65024)), F32(0))
+    drawn = [run_composite(build, bright, **changes) for build in (shader, development)]
+    check("off, with rays too bright for their compression: the game's color in the range of its format", all(kind.any() for kind in kinds.values()) and all(get_error(ours, expected) < 2e-3 for ours in drawn), ", ".join(f"{kind.any(-1).sum()} pixels {name} in the game" for name, kind in kinds.items()))
 
 
 def check_filter(shader, development, game):
@@ -511,7 +548,12 @@ def check_transparents(opaque, blur):
     sky = get_texels(images[3], 1)[:, 0] >= 1
     result = run_pass(opaque, images[3], texture(before), texture(after))
     expected = np.where(sky[:, None], after.reshape(COUNT, 4), before.reshape(COUNT, 4))
-    check("the color before the transparents: the opaque scene, and the TAA's own in the sky", np.array_equal(result, expected))
+    expected[:, 3] = 1
+    check("the color before the transparents: the opaque scene, and the TAA's own in the sky, with an alpha of 1", np.array_equal(result, expected))
+    broken = before.copy()
+    broken.reshape(-1, 4)[:, :3] = np.resize(np.asarray([[-1, 2, np.nan], [np.inf, -np.inf, 0.5]], F32), (COUNT, 3))
+    result = run_pass(opaque, images[3], texture(broken), texture(broken))
+    check("the color before the transparents: in the range of the upscaler's", np.array_equal(result, np.resize(np.asarray([[0, 2, 0, 1], [64512, 0, 0.5, 1]], F32), (COUNT, 4))))
     after[::2] = before[::2]
     after[1::4] = before[1::4] * F32(1 + 1 / 1024)  # A half float's rounding
     result = run_pass(blur, texture(after), texture(before))[:, 0].reshape(HEIGHT, WIDTH)
@@ -535,6 +577,8 @@ def main():
         check_filter(composite, development, game)
         check_guides(ours["Guides"], game)
         check_transparents(ours["Opaque"], ours["Blur"])
+        check_scene(ours["Scene"])
+        check_mask(ours["Mask"])
         check_in_place(ours["Output"], ours["Sanitize"], ours["Outlines"], flatten(os.path.join(arguments.spirv, OUTLINES + ".cs.spv"), os.path.join(output, OUTLINES + ".spv")))
         check_filter_changes(development, composite)
     return len(failures)

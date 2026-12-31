@@ -63,9 +63,10 @@ GAME_TEXTURE(SceneMap, 1, 3) // Linear
 
 // ====================== The game's effects, before the grade ======================
 
+// Not negative, as the game's R11G11B10_FLOAT: in 16 bit what is blended after the TAA, or in a view without one, can leave that
 float3 SampleScene(float2 uv)
 {
-   return SAMPLE(SceneMap, ClampToScaled(uv, ResolutionScale.xy, PositionToViewTexture.zw)).rgb;
+   return max(0.0, SAMPLE(SceneMap, ClampToScaled(uv, ResolutionScale.xy, PositionToViewTexture.zw)).rgb);
 }
 
 // The game's 4x4 Bayer matrix, 0 to 15

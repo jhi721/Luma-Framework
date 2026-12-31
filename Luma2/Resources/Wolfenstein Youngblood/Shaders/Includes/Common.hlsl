@@ -24,6 +24,13 @@ float2 ClampToScaled(float2 uv, float2 resolutionScale, float2 texelSize)
    return clamp(uv, 0.0, resolutionScale - texelSize / 2.0);
 }
 
+// Luma's 16 bit images of the scene: linear, with highlights far above 1, never negative, as in the game's R11G11B10_FLOAT. A NaN, 0 here, would never
+// leave the bloom, the exposure and the upscalers' history.
+float4 SanitizeScene(float3 color)
+{
+   return float4(color >= 0.0 ? min(color, 64512.0) : 0.0, 1.0); // The largest blue of the game's format
+}
+
 // The game's approximation
 float FastAcos(float x)
 {

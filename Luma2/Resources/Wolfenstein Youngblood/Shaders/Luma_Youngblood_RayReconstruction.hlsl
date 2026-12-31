@@ -69,10 +69,10 @@ Texture2D<float4> SceneMap : register(t2); // The upscaler's
 
 RWTexture2D<float4> OpaqueOutput : register(u0);
 
-// The sky may be missing from the opaque scene. It has no noise: as if nothing was drawn over it.
+// The sky may be missing from the opaque scene. It has no noise: as if nothing was drawn over it. In the range of the upscaler's color.
 [numthreads(8, 8, 1)] void opaque_cs(uint3 id : SV_DispatchThreadID) {
    const int3 pixel = int3(id.xy, 0);
-   OpaqueOutput[id.xy] = DepthMap.Load(pixel) >= 1.0 ? SceneMap.Load(pixel) : OpaqueMap.Load(pixel);
+   OpaqueOutput[id.xy] = SanitizeScene(DepthMap.Load(pixel) >= 1.0 ? SceneMap.Load(pixel).rgb : OpaqueMap.Load(pixel).rgb);
 }
 
 Texture2D<float3> BlurredMap : register(t0); // The scene after the depth of field

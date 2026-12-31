@@ -318,6 +318,13 @@ def check_broken_input(name, ours):
             for case in ("plain", "dark vision", "saturation 1.4 on the encoded color", "all"):
                 result = run(ours, get_constants(CASES[case]), textures, get_settings(ours, mode=mode, HDRTonemap=tonemap))
                 check(f"{name}, tonemap {tonemap}, mode {mode}, {case}: NaN, Inf, negative and huge light stay finite", np.isfinite(result).all() and result.min() >= 0, f"{result.min():.3f} to {result.max():.3f}")
+    # What the scene had is black to all that is added to it. Point samples: a filter mixes before the shader can tell.
+    dark = scene.copy()
+    dark[1::3, ::4, :3] = -5
+    dark[::5, 1::7, 1] = -0.02
+    for case in ("plain", "all"):
+        ours_dark, ours_black = (run(ours, get_constants(CASES[case]), TEXTURES | {(1, 3): Spirv.PointTexture(image)}, get_settings(ours)) for image in (dark, np.maximum(dark, 0)))
+        check(f"{name}, {case}: a negative scene is black", np.array_equal(ours_dark, ours_black))
     # A pixel at the exact center, where the game divides by 0
     center = get_constants({9: [0.012, 0.5, 0, 1]})
     pixel = (HEIGHT // 2) * WIDTH + WIDTH // 2
@@ -332,6 +339,7 @@ MUTATIONS = {
     "uv by the scale row in place of the view size": ("uv * RenderViewSize.zw", "uv * ResolutionScale.zw"),
     "encoded saturation lost": ("ColorCorrectionMasterSaturation.x > 1.0 ?", "false ?"),
     "circle and square swapped": ("lerp(GetSquareVignette(position), 1.0 - length(position), VignetteParms.x)", "lerp(1.0 - length(position), GetSquareVignette(position), VignetteParms.x)"),
+    "a negative scene": ("max(0.0, SAMPLE(SceneMap, ClampToScaled(uv, ResolutionScale.xy, PositionToViewTexture.zw)).rgb)", "SAMPLE(SceneMap, ClampToScaled(uv, ResolutionScale.xy, PositionToViewTexture.zw)).rgb"),
     "cell edges twice as wide": ("edgeDistance < 0.02", "edgeDistance < 0.04"),
     "gain from the pivot's own light": ("max(0.0, c - pivot) * slope", "0.0"),
     "pivot always at mid gray": ("return min(max(root, MidGray), 1.0);", "return MidGray;"),
