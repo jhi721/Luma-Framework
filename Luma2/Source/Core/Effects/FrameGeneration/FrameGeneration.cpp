@@ -328,6 +328,16 @@ const std::array SETTINGS = {
       .is_visible = &IsNeeded,
    },
    Settings::Setting{
+      .key = Effects::FG::Keys::FG_PACE_BY_INPUTS.key,
+      .label = "Pace by Inputs Read",
+      .tooltip = "DLSS-G on Vulkan: the game waits for DLSS-G to read a frame's inputs only before it writes them again, and before it starts another frame.\n"
+                 "The driver's Reflex sleep is off meanwhile. Off: the old way, to compare. Other builds always have it on.",
+      .section = Settings::Section::FrameGeneration,
+      .visibility = Settings::Visibility::Development,
+      .default_value = true,
+      .is_visible = &IsNeeded,
+   },
+   Settings::Setting{
       .key = Effects::FG::Keys::FG_XESS_FG_DEBUG_VIEW.key,
       .label = "XeSS-FG Debug View",
       .tooltip = "XeSS-FG's debug features: only its interpolated frames, a mark on them, or the frames whose interpolation failed.",

@@ -1829,6 +1829,8 @@ void DrawMotionVectors(const DeviceDispatch& dispatch, Vk::CommandBuffer& comman
    std::vector<std::shared_ptr<const void>>& kept = command_buffer.kept;
    if (state.texture)
       kept.push_back(state.texture.object);
+   if (state.texture && dispatch.follows_fg_inputs)
+      command_buffer.Use(state.texture.object.get());
    if (state.mask_draws)
       kept.push_back(state.mask_draws.object);
    kept.push_back(state.current.buffer);

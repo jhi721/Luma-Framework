@@ -1144,7 +1144,7 @@ void SubmitTags(const DeviceDispatch& dispatch, std::span<const VkCommandBuffer>
 void OnExecuteCommands(const DeviceDispatch& dispatch, VkCommandBuffer command_buffer, std::span<const VkCommandBuffer> secondaries)
 {
    const bool has_uploads = HasUploads(dispatch);
-   if (!has_uploads && !HasTags(dispatch))
+   if (!has_uploads && !dispatch.follows_fg_inputs && !HasTags(dispatch))
       return;
    const Recorded recorded = Find(command_buffer);
    for (const VkCommandBuffer secondary : secondaries)
@@ -1153,6 +1153,8 @@ void OnExecuteCommands(const DeviceDispatch& dispatch, VkCommandBuffer command_b
       if (!found)
          continue;
       recorded.command_buffer->tags.append_range(found->tags);
+      for (const void* const object : found->used)
+         recorded.command_buffer->Use(object);
       if (!has_uploads)
          continue;
       for (const std::shared_ptr<const void>& object : found->kept)
@@ -1173,6 +1175,24 @@ void OnSubmit(const DeviceDispatch& dispatch, VkQueue queue, std::span<const VkC
          used.append_range(found->kept | std::views::transform([](const std::shared_ptr<const void>& object) { return object.get(); }));
    }
    PutContents(dispatch, queue, used);
+}
+
+bool MayWrite(const DeviceDispatch& dispatch, std::span<const VkCommandBuffer> command_buffers, std::span<const void* const> objects)
+{
+   if (!dispatch.objects || !dispatch.textures)
+      return true;
+   const auto is_one = [&](const void* object) { return object && std::ranges::contains(objects, object); };
+   if (HasUploads(dispatch))
+   {
+      std::scoped_lock lock(dispatch.textures->uploads_mutex);
+      if (std::ranges::any_of(dispatch.textures->uploads, [&](const Upload& upload) { return is_one(upload.image.get()); }))
+         return true;
+   }
+   return std::ranges::any_of(command_buffers, [&](VkCommandBuffer command_buffer) {
+      const std::shared_ptr<const Vk::CommandBuffer> found = dispatch.objects->command_buffers.Find(command_buffer);
+      return !found || std::ranges::any_of(found->used, is_one) ||
+         std::ranges::any_of(found->tags, [&](const std::shared_ptr<RecordedTag>& tag) { return is_one(tag->image.object.get()); }); // The game's module wrote it by itself
+   });
 }
 
 void OnSubmit(const DeviceDispatch& dispatch, VkQueue queue, const Image& used)
@@ -1251,8 +1271,11 @@ std::span<const std::byte> GetPushConstants(VkCommandBuffer command_buffer)
 void Reference(VkCommandBuffer command_buffer, std::shared_ptr<const void> object)
 {
    const Recorded recorded = Find(command_buffer);
-   if (recorded && object && !std::ranges::contains(recorded.command_buffer->kept, object))
-      recorded.command_buffer->kept.push_back(std::move(object));
+   if (!recorded || !object || std::ranges::contains(recorded.command_buffer->kept, object))
+      return;
+   if (recorded.dispatch->follows_fg_inputs)
+      recorded.command_buffer->Use(object.get());
+   recorded.command_buffer->kept.push_back(std::move(object));
 }
 
 std::vector<ManagedTexture> GetTextures(const DeviceDispatch& dispatch)

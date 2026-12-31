@@ -14,6 +14,11 @@ rem The split runs check what is left of a command buffer after it goes on in an
 rem The latency runs check who lowers the latency: Reflex, Luma's frame pacer, or an app's own Reflex.
 rem With RESHADE set to a ReShade64.dll with add-on support, the reshadereal runs check what the reshade ones do with the test's own.
 rem The recipes runs check what DXP's recipes change. They need LumaDxpDir, the folder of DXP's SDK, set here and for the builds of Tools\VulkanDrawTest.
+rem The fgmeasure run, only when named and alone, prints what frame generation costs the GPU and the latency.
+rem LUMA_TEST_FG_COMPARE=1: it's the fgcompare one instead, DLSS-G as the build is, measured twice, beside a run without generated frames.
+rem LUMA_TEST_FG_VARIANTS: fgcompare of these settings, twice each in a mirrored order. "name|Section.Key=value|Section.Key=value;other name": TOML's values, and none for the build as it is.
+rem   set "LUMA_TEST_FG_VARIANTS=as it is;Reflex Boost|Luma.FrameGeneration.LowLatency="On + Boost""
+rem LUMA_TEST_SUBMITS=6: the apps of frame generation draw a frame in 6 submissions, the last one with the inputs. LUMA_TEST_TAIL=0.2: that part of the GPU's load comes after them. LUMA_TEST_SPREAD=1: the CPU's is spread over the submissions. LUMA_TEST_FG_SETTINGS: more of Luma.toml for them, sections with their keys, which must be in Luma's settings then.
 rem nofocus: all the runs but those of frame generation that take the focus, which fail while someone uses the PC. When one loses it, the others end too.
 rem OUT: another folder than %TEMP%\LumaVulkanDrawTest_<the checkout's folder>. Arguments: the runs, all of them without any (nvidia-classic amd-modern...).
 rem Exit code: the failed runs.

@@ -292,6 +292,8 @@ struct DeviceDispatch
    std::shared_ptr<Effects::SR::Vulkan::DeviceState> upscalers;
    // Frame generation's provider, null unless the device was made for one
    std::shared_ptr<Effects::FG::Vulkan::DeviceState> frame_generation;
+   // Made for DLSS-G in this process: which command buffers use its inputs is followed (Database::Vulkan::MayWrite)
+   bool follows_fg_inputs = false;
    // Motion vectors from the game's draws, null unless its module asks for them. Set before the game gets the device.
    std::shared_ptr<Effects::MotionVectors::Vulkan::State> motion_vectors;
 

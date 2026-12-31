@@ -991,8 +991,8 @@ extern "C" __declspec(dllexport) bool LumaReShadeRunsBelow(const void* table)
    return Compatibility::ReShade::Vulkan::RunsBelow(reinterpret_cast<VkDevice>(&table));
 }
 
-// One of the scene's images, into Luma's texture of the name
-void TagSceneImage(const Game::Vulkan::Call& call, Math::uint2 output, Math::uint2 size, Scene::Input input, uint64_t name, VkFormat format)
+// Luma's texture of the name, whose texels `write` replaces
+void TagWritten(const Game::Vulkan::Call& call, Math::uint2 size, uint64_t name, VkFormat format, const auto& write)
 {
    const Hooks::Vulkan::DeviceFunctions& vk = Hooks::Vulkan::FindDevice(call.device)->functions;
    const auto texture = Database::GetTexture(call.device, name, size.x, size.y, format, 0);
@@ -1008,13 +1008,21 @@ void TagSceneImage(const Game::Vulkan::Call& call, Math::uint2 output, Math::uin
       .image = texture->image,
       .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
    vk.CmdPipelineBarrier(call.command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-   const VkBufferImageCopy region = {
-      .bufferOffset = VkDeviceSize(input) * output.x * output.y * sizeof(uint32_t), .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {size.x, size.y, 1}};
-   vk.CmdCopyBufferToImage(call.command_buffer, scene, texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+   write(vk, texture->image);
    std::swap(barrier.srcAccessMask, barrier.dstAccessMask);
    std::swap(barrier.oldLayout, barrier.newLayout);
    vk.CmdPipelineBarrier(call.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
    Database::TagResource(call.command_buffer, name);
+}
+
+// One of the scene's images, into Luma's texture of the name
+void TagSceneImage(const Game::Vulkan::Call& call, Math::uint2 output, Math::uint2 size, Scene::Input input, uint64_t name, VkFormat format)
+{
+   TagWritten(call, size, name, format, [&](const Hooks::Vulkan::DeviceFunctions& vk, VkImage image) {
+      const VkBufferImageCopy region = {
+         .bufferOffset = VkDeviceSize(input) * output.x * output.y * sizeof(uint32_t), .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {size.x, size.y, 1}};
+      vk.CmdCopyBufferToImage(call.command_buffer, scene, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+   });
 }
 
 // Of FrameGenerationTest.cpp, whose only dispatch is where the frame's images are tagged
@@ -1024,7 +1032,19 @@ DrawResult OnFrameGenerationCall(const Game::Vulkan::Call& call)
       return DrawResult::None;
    const Math::uint2 size = call.device_data->GetResolutions().output;
    const Math::uint2 render = {size.x / Scene::GetRenderDivisor(), size.y / Scene::GetRenderDivisor()};
+   // As a game's copies of its images: the frame's last submission writes the inputs
+   static const bool writes = GetEnvironmentVariableA("LUMA_TEST_SUBMITS", nullptr, 0) != 0;
    const auto tag = [&](uint64_t name, Math::uint2 size, VkFormat format, uint32_t texel) {
+      if (writes)
+      {
+         return TagWritten(call, size, name, format, [&](const Hooks::Vulkan::DeviceFunctions& vk, VkImage image) {
+            VkClearColorValue color = {.float32 = {format == VK_FORMAT_R32_SFLOAT ? std::bit_cast<float>(texel) : 0.f}};
+            if (format == VK_FORMAT_B8G8R8A8_UNORM)
+               color = {.float32 = {float(texel >> 16 & 0xFF) / 255.f, float(texel >> 8 & 0xFF) / 255.f, float(texel & 0xFF) / 255.f, float(texel >> 24) / 255.f}};
+            constexpr VkImageSubresourceRange RANGE = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vk.CmdClearColorImage(call.command_buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &RANGE);
+         });
+      }
       // Kept: filling them in each frame takes the CPU 15 ms in 4K
       static std::map<uint32_t, std::vector<uint32_t>> filled;
       std::vector<uint32_t>& data = filled[texel];

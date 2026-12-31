@@ -5,6 +5,8 @@
 #if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <format>
 #include <mutex>
 #include <string_view>
@@ -162,6 +164,8 @@ public:
 
    bool BeginFrame(const FrameRequest& frame) override
    {
+      if (frame.renews_low_latency)
+         reflex.applied_mode.reset(); // Streamline passes on the one it has too
       std::unique_lock lock(start_mutex, std::defer_lock);
       if (reflex.applied_mode != frame.low_latency)
          lock.lock(); // Streamline doesn't take a new mode on one thread while another sleeps
@@ -209,8 +213,13 @@ public:
       // Not Reflex's own limit, which another tool (Display Commander) can replace
       limiter.Wait(rendered_interval_ms);
       starting.applied_mode = sleeps ? LowLatencyMode::On : LowLatencyMode::Off;
+#if DEVELOPMENT
+      const auto sleep_start = std::chrono::steady_clock::now();
+#endif
       Reflex::Sleep(starting, frame_id);
 #if DEVELOPMENT
+      const std::chrono::duration<double, std::milli> slept = std::chrono::steady_clock::now() - sleep_start;
+      sleep_ms = std::lerp(sleep_ms.load(), slept.count(), 0.05);
       constexpr uint32_t REPORT_INTERVAL = 30;
       if (starts++ % REPORT_INTERVAL == 0)
          latency_ms = Reflex::GetLatencyMs(starting);
@@ -218,6 +227,10 @@ public:
    }
 
    double GetLatencyMs() const override { return latency_ms; }
+
+#if DEVELOPMENT
+   double GetSleepMs() const override { return sleep_ms; }
+#endif
 
    bool TurnOff() override
    {
@@ -364,6 +377,9 @@ private:
    std::atomic<double> rendered_interval_ms = 0.0; // The limiter's
    std::atomic<bool> sleeps = false; // Reflex is on
    std::atomic<double> latency_ms = 0.0; // Development, read where nothing sleeps
+#if DEVELOPMENT
+   std::atomic<double> sleep_ms = 0.0;
+#endif
 
    // ---- StartFrame's, which can be on another thread than the presents ----
    std::mutex start_mutex; // Held while it waits: the presents only take it for a new mode

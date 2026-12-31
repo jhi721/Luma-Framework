@@ -74,6 +74,9 @@ void OnExecuteCommands(const DeviceDispatch& dispatch, VkCommandBuffer command_b
 // Before the game submits to `queue`, on its thread: the contents of the textures made since the last submission are there for the command
 // buffers, and their tags are the frame's. Without a wait on the CPU: the game may submit work before what it waits for.
 void OnSubmit(const DeviceDispatch& dispatch, VkQueue queue, std::span<const VkCommandBuffer> command_buffers);
+// Whether the submission may write one of the `objects` (Image::object): it uses or tags one, or has a command buffer that isn't known. Before OnSubmit,
+// on a device with DeviceDispatch::follows_fg_inputs.
+bool MayWrite(const DeviceDispatch& dispatch, std::span<const VkCommandBuffer> command_buffers, std::span<const void* const> objects);
 // Before a submission of Luma's own that uses the image
 void OnSubmit(const DeviceDispatch& dispatch, VkQueue queue, const Image& used);
 

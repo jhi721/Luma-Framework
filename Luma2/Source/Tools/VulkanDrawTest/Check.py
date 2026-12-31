@@ -1,6 +1,6 @@
 """Starts an app with the draw test's module and checks its own report and what the dev MCP says of Luma's passes, textures and samplers.
 
-Usage: Check.py <luma_mcp.py> <the run's folder> nvidia|amd classic|modern|upgraded|upgradedmodern|publishing|effects|uploads|variants|replaced|replacedpublishing|readback|readbackpublishing|tracking|trackingdred|drawcost|cost|lostdevice|ways|motion|passes|passescopied|passesplain|latency|latencygame|latencyids|display|displaypublishing|surface|recipes|recipesobjects|recipespublishing|reshade|reshadelayer|reshadereal|dlssg|fsrfg|dlssgidle|fsrfgidle|xessfg|xessfgidle|fgmeasure|bridgedlssg|bridgefsrfg|split
+Usage: Check.py <luma_mcp.py> <the run's folder> nvidia|amd classic|modern|upgraded|upgradedmodern|publishing|effects|uploads|variants|replaced|replacedpublishing|readback|readbackpublishing|tracking|trackingdred|drawcost|cost|lostdevice|ways|motion|passes|passescopied|passesplain|latency|latencygame|latencyids|display|displaypublishing|surface|recipes|recipesobjects|recipespublishing|reshade|reshadelayer|reshadereal|dlssg|fsrfg|dlssgidle|fsrfgidle|xessfg|xessfgidle|fgmeasure|fgcompare|bridgedlssg|bridgefsrfg|split
 cost: the folders of its other builds follow, as <build>=<folder> (Run.py's do_cost).
 "split" before classic, modern, publishing, tracking, variants or recipes: with a split before each draw and dispatch.
 """
@@ -8,6 +8,7 @@ import contextlib
 import ctypes
 import io
 import json
+import math
 import os
 import random
 import re
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import zlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VulkanCaptureTest"))
@@ -545,9 +547,26 @@ def check_recipes_publishing():
         RecipesClampedPS=(2.5, 1.25, 5, 1), RecipesCallbackPS=(2.5, 1.25, 5, 10), RecipesCalls=(2.5, 1.25, 5, 1), RecipesResourcesPS=(160, 3, 0.375, 10), **NEWER_TEXELS)
 
 
-def get_frame_generation(provider):
-    """Its settings in the file, `provider` "Off" for the toggle"""
-    return "[Luma.FrameGeneration]\nEnabled = false\n" if provider == "Off" else f'[Luma.FrameGeneration]\nEnabled = true\nProvider = "{provider}"\n' + os.environ.get("LUMA_TEST_FG_SETTINGS", "")
+def get_frame_generation(provider, more=os.environ.get("LUMA_TEST_FG_SETTINGS", "")):
+    """Its settings in the file, `provider` "Off" for the toggle, with `more`: sections of their own"""
+    return "[Luma.FrameGeneration]\nEnabled = false\n" if provider == "Off" else f'[Luma.FrameGeneration]\nEnabled = true\nProvider = "{provider}"\n{more.rstrip()}\n'
+
+
+def check_applied(name, settings):
+    """Luma has the values of `settings`, what follows the keys of frame generation in the settings file (get_frame_generation)"""
+    def flatten(table, prefix=""):
+        for key, value in table.items():
+            if isinstance(value, dict):
+                yield from flatten(value, f"{prefix}{key}.")
+            else:
+                yield prefix + key, value
+    wanted = dict(flatten(tomllib.loads("[Luma.FrameGeneration]\n" + settings)))
+    found = {entry["key"]: entry["value"] for entry in expect(f"{name}: the settings", "get_settings").get("settings", [])}
+    found = {key: found.get(key, "no such setting") for key in wanted}
+    # Luma's numbers are 32 bit
+    same = all(math.isclose(found[key], value, rel_tol=1e-6) if isinstance(value, float) and isinstance(found[key], float) else found[key] == value for key, value in wanted.items())
+    if check(f"{name}: Luma has the run's settings", same, f"{found} instead of {wanted}"):
+        print(f"  {found}")
 
 
 def check_effects():
@@ -1124,10 +1143,10 @@ def has_part(name):
 
 
 @contextlib.contextmanager
-def frame_generation(name, *arguments, output="SDR", logged=(), unavailable=None, provider=PROVIDER, upscales=True, seconds=40, idle=MODE.endswith("idle"), **environment):
+def frame_generation(name, *arguments, output="SDR", logged=(), unavailable=None, provider=PROVIDER, upscales=True, seconds=40, idle=MODE.endswith("idle"), settings=os.environ.get("LUMA_TEST_FG_SETTINGS", ""), **environment):
     """FrameGenerationTest.exe checks what each of its steps generates by itself. In the block it presents with the last one's state.
-    `unavailable`: there is no provider, for this reason."""
-    set_output(FOLDER, output, get_frame_generation(provider) + ("" if upscales else '[Luma.SuperResolution]\nProvider = "Off"\n'))
+    `unavailable`: there is no provider, for this reason. `settings`: more of the settings file, which Luma must have."""
+    set_output(FOLDER, output, get_frame_generation(provider, settings) + ("" if upscales else '[Luma.SuperResolution]\nProvider = "Off"\n'))
     if not idle:
         Harness.LIMIT_SECONDS = 150  # It presents once it has the focus, after the others that wait for it
     app_log.clear()
@@ -1135,6 +1154,8 @@ def frame_generation(name, *arguments, output="SDR", logged=(), unavailable=None
     with running([os.path.join(FOLDER, "FrameGenerationTest.exe"), GPU, "idle" if idle else "generates", MODULE, *arguments], cwd=FOLDER, quit_time=150,  # It goes on with two more devices then, and waits up to 120 s for the others' turns with the focus
                  env=dict(VALIDATED, **hdr, **({} if upscales else {"LUMA_TEST_NO_UPSCALER": "1"}), **environment, VK_KHRONOS_VALIDATION_DUPLICATE_MESSAGE_LIMIT="100")):
         wait_ready(f"{name}: the app did all its steps", seconds)
+        if settings and provider != "Off":
+            check_applied(name, settings)
         if unavailable:
             reason = expect(f"{name}: the state for MCP", "fg_state").get("frame_generation", {}).get("unavailable_reason", "")
             check(f"{name}: the reason for the overlay and MCP", reason == f"{PROVIDER} isn't available, {unavailable}", reason)
@@ -1290,8 +1311,91 @@ def check_colors():
                 os.remove(image)
 
 
+def get_fg_variants():
+    """The settings of each name in LUMA_TEST_FG_VARIANTS, by their section: "name|Section.Key=value|Section.Other.Key=value;other name", with TOML's values. An entry without settings is
+    the build as it is, the only one when there is no such variable."""
+    variants = {}
+    for entry in os.environ.get("LUMA_TEST_FG_VARIANTS", "as it is").strip().rstrip(";").split(";"):
+        name, *settings = (part.strip() for part in entry.split("|"))
+        # Without the limiter, which would level the variants
+        sections = {"Development.FrameGeneration": {"FpsLimit": "0"}}
+        for setting in settings:
+            key, equals, value = setting.partition("=")
+            section, dot, key = key.strip().rpartition(".")
+            if not check("LUMA_TEST_FG_VARIANTS", equals and dot and value.strip(), f"'{setting}' isn't Section.Key=value"):
+                finish()
+            sections.setdefault(section, {})[key] = value.strip()
+        if not check("LUMA_TEST_FG_VARIANTS", name and name not in variants, f"'{name}' isn't a name of its own"):
+            finish()
+        # The file has begun this one
+        text = "".join(f"{key} = {value}\n" for key, value in sections.pop("Luma.FrameGeneration", {}).items())
+        variants[name] = text + "".join(f"[{section}]\n" + "".join(f"{key} = {value}\n" for key, value in keys.items()) for section, keys in sections.items())
+        try:
+            tomllib.loads(get_frame_generation("DLSS-G", variants[name]))
+        except tomllib.TOMLDecodeError as error:
+            check("LUMA_TEST_FG_VARIANTS", False, f"{name}: {error}")
+            finish()
+    return variants
+
+
+def check_fg_compare():
+    """DLSS-G 2x in 4K, with each variant of the settings (get_fg_variants). Two turns of each, the second ones in the reverse order: what changes with the time is in all of them. Before
+    them one without generated frames, which also measures the load's time for all when LUMA_TEST_FILL_MS isn't set. With that and LUMA_TEST_FG_VARIANTS there is none."""
+    reference, variants = "generation off", get_fg_variants()
+    if not check("LUMA_TEST_FG_VARIANTS", reference not in variants, f"'{reference}' is the reference"):
+        return
+    environment = {name: os.environ.get(name, value) for name, value in (("LUMA_TEST_SIZE", "3840x2160"), ("LUMA_TEST_SUBMITS", "6"), ("LUMA_TEST_BUSY_MS", "3"), ("LUMA_TEST_LOAD_MS", "10"),
+                                                                         ("LUMA_TEST_TAIL", "0.2"), ("LUMA_TEST_SPREAD", "0"))}
+    if "LUMA_TEST_FILL_MS" in os.environ:
+        environment["LUMA_TEST_FILL_MS"] = os.environ["LUMA_TEST_FILL_MS"]
+    done = {}
+
+    def run(name, number):
+        turn, generates = f"turn {number}, {name}", name != reference
+        print(f"{turn}:")
+        started = time.time()
+        with frame_generation(turn, "measure", provider="DLSS-G", upscales=False, seconds=60, idle=False, settings=variants[name] if generates else "", logged=["FG: DLSS-G started"],
+                              LUMA_TEST_MEASURE="on" if generates else "off", **environment) as ready:
+            if generates:
+                info = expect(f"{turn}: the state for MCP", "fg_state").get("frame_generation", {})
+                check(f"{turn}: DLSS-G generates", info.get("active_type") == "DLSS-G" and info.get("generating"), info)
+                check_frame_rate(ready)
+                values = expect(f"{turn}: Luma's values", "dev_values", filter="FrameGeneration.").get("values", [])
+                print("  " + ", ".join(f"{entry['name']} {entry['value']}" for entry in values if entry["kind"] == "value"))
+        output = "".join(app_log)
+        print(f"  the turn took {time.time() - started:.0f} s")
+        found = re.findall(r"^  values: (.+)$", output, re.MULTILINE)
+        check(f"{turn}: its values", len(found) == 1, len(found))
+        if Harness.failures:  # The others would be compared with nothing
+            finish()
+        done.setdefault(name, []).append({key: float(value) for key, value in (word.split("=") for word in found[0].split())})
+        return output
+
+    if "LUMA_TEST_FILL_MS" not in environment or "LUMA_TEST_FG_VARIANTS" not in os.environ:
+        output = run(reference, 0)
+        if "LUMA_TEST_FILL_MS" not in environment:
+            fill = re.search(r"16 MB take the GPU ([0-9.]+) ms", output)
+            if not check("the load's time", fill and float(fill[1]) > 0, output[-500:]):
+                finish()
+            environment["LUMA_TEST_FILL_MS"] = fill[1]
+    for number, name in enumerate((*variants, *reversed(variants)), 1):
+        run(name, number)
+    print(f"DLSS-G 2x, {environment}")
+    print("""The first turn's value / the second's, in ms per frame but for fps.
+  app_busy, gap_between, gap_within: the app's own submissions on the GPU, and the time without any between two frames and within one. DLSS-G's own work and Luma's fall in the gaps or overlap the
+    submissions, so these don't tell alone how idle the GPU is.
+  engine_busy, engine_idle: the busiest engine with all of the process's work, by Windows' counters. This one can be compared.
+  in_fence, in_acquire: the app's waits for its frame of 2 before, and for an image. in_present contains Reflex's sleep, which can take what a variant saves elsewhere.""")
+    width = max(18, *(len(name) + 2 for name in done))
+    print(f"  {'':<12}" + "".join(f"{name:>{width}}" for name in done))
+    for column in next(iter(done.values()))[0]:
+        print(f"  {column:<12}" + "".join(f"{' / '.join(f'{values[column]:.2f}' for values in runs):>{width}}" for runs in done.values()))
+
+
 def check_fg_measure():
     """Numbers, for a person: nothing else may run beside it"""
+    if "LUMA_TEST_FG_COMPARE" in os.environ or "LUMA_TEST_FG_VARIANTS" in os.environ:
+        return check_fg_compare()
     for size in os.environ.get("LUMA_TEST_SIZES", "2560x1440,3840x2160").split(","):
         named = os.environ.get("LUMA_TEST_PROVIDERS")
         for provider in named.split(",") if named else ("Off", "FSR FG", "XeSS-FG", *(["DLSS-G"] if GPU == "nvidia" else [])):
@@ -1416,7 +1520,7 @@ def check_presents(name):
 
 CHECKS = dict.fromkeys(("classic", "modern", "upgraded", "upgradedmodern"), check_native) | {
     "publishing": check_publishing, "effects": check_effects, "uploads": check_uploads, "variants": check_variants, "replaced": check_replaced, "replacedpublishing": check_replaced, "readback": check_readback, "readbackpublishing": check_readback, "tracking": check_tracking, "trackingdred": check_tracking_dred, "drawcost": check_draw_cost, "cost": check_cost, "lostdevice": check_lost_device, "ways": check_ways, "motion": check_motion, "passes": check_passes, "passescopied": check_passes, "passesplain": check_passes_plain, "latency": check_latency, "latencygame": check_latency, "latencyids": check_latency, "display": check_display, "displaypublishing": check_display_publishing, "surface": check_surface, "reshade": check_reshade, "reshadelayer": check_reshade, "reshadereal": check_reshade,
-    "dlssg": check_dlssg, "dlssgidle": check_dlssg_idle, "fsrfg": check_fsrfg, "fsrfgidle": check_fsrfg_idle, "xessfg": check_xessfg, "xessfgidle": check_xessfg_idle, "fgmeasure": check_fg_measure, "split": check_split, "recipes": check_recipes, "recipesobjects": check_recipes, "recipespublishing": check_recipes_publishing,
+    "dlssg": check_dlssg, "dlssgidle": check_dlssg_idle, "fsrfg": check_fsrfg, "fsrfgidle": check_fsrfg_idle, "xessfg": check_xessfg, "xessfgidle": check_xessfg_idle, "fgmeasure": check_fg_measure, "fgcompare": check_fg_compare, "split": check_split, "recipes": check_recipes, "recipesobjects": check_recipes, "recipespublishing": check_recipes_publishing,
     "bridgedlssg": check_bridge, "bridgefsrfg": check_bridge}
 CHECKS[MODE]()
 check_splits()

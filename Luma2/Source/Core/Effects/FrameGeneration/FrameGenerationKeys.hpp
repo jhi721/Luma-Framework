@@ -16,6 +16,8 @@ inline constexpr Settings::Id<bool> FG_FPS_LIMITER = {"Luma.FrameGeneration.FpsL
 
 inline constexpr Settings::Id<int32_t> FG_FPS_LIMIT = {"Development.FrameGeneration.FpsLimit"};
 
+inline constexpr Settings::Id<bool> FG_PACE_BY_INPUTS = {"Development.FrameGeneration.PaceByInputs"};
+
 // Each FG backend has its own debug views
 inline constexpr Settings::Id<int32_t> FG_XESS_FG_DEBUG_VIEW = {"Development.FrameGeneration.XeSS.DebugView"};
 

@@ -73,6 +73,8 @@ bool PreAcquireFullScreenExclusiveModeEXT(const Hooks::Vulkan::DeviceDispatch& d
 bool PreReleaseFullScreenExclusiveModeEXT(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainKHR swapchain);
 
 void OnGameLatencyCall();
+// Frame generation's, not the game's. Makes the driver's call.
+VkResult SetProviderLatencySleepModeNV(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainKHR swapchain, const VkLatencySleepModeInfoNV* info);
 
 // ---- Present ----
 

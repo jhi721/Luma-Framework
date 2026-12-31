@@ -40,6 +40,7 @@ struct FrameRequest
    uint64_t frame_id = 0;
    LowLatencyMode low_latency = LowLatencyMode::Off;
    const char* idle_reason = nullptr;
+   bool renews_low_latency = false; // Sent again, though it's the same: SetDriverSleepMode changes it for the driver
 };
 
 struct PresentResult
@@ -122,6 +123,11 @@ public:
 
    // Development: from a frame's start to the GPU's end by the provider's own latency reduction, 0 when it isn't known
    virtual double GetLatencyMs() const { return 0.0; }
+
+#if DEVELOPMENT
+   // The average time a frame spends in the provider's own sleep, without the frame rate limit's wait
+   virtual double GetSleepMs() const { return 0.0; }
+#endif
 
    // Until the next BeginFrame. Its own queues and threads are done with the inputs of the presents without a semaphore (PresentResult) then.
    virtual bool TurnOff() = 0;

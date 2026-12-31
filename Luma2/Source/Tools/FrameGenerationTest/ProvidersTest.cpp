@@ -431,6 +431,12 @@ System::Display::Info System::Display::Query(HWND, IDXGIOutput*)
    return {};
 }
 
+// FakeFfx.rc's
+uint64_t System::Modules::GetFileVersion(HMODULE)
+{
+   return 0x0004'0000'0002'11CB; // 4.0.2.4555
+}
+
 std::filesystem::path System::Modules::GetPath(HMODULE module)
 {
    std::wstring path(MAX_PATH, L'\0');

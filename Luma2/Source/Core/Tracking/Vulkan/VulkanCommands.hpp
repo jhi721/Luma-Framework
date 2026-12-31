@@ -331,6 +331,8 @@ struct CommandBuffer
    // What Luma recorded on it uses these: released once the game records it again or frees it, which it may only do when the GPU is done
    std::vector<std::shared_ptr<const void>> kept;
    const void* kept_cbuffers = nullptr; // The last of LumaCBuffers' in `kept`
+   // Of `kept`, what can be one of Luma's images, and that of its secondary ones. Only compared, and only with DeviceDispatch::follows_fg_inputs.
+   std::vector<const void*> used;
    std::vector<std::shared_ptr<Resources::CBufferReadback::Vulkan::Copy>> readbacks; // It makes, its secondary ones included. Released with `kept`.
    std::vector<std::shared_ptr<Resources::Database::Vulkan::RecordedTag>> tags; // The same, of the database's entries
    std::shared_ptr<Resources::Vulkan::CommandArena> arena;
@@ -340,6 +342,12 @@ struct CommandBuffer
 #if DEVELOPMENT
    std::shared_ptr<Trace::Vulkan::Recording> recording;
 #endif
+
+   void Use(const void* object)
+   {
+      if (!std::ranges::contains(used, object))
+         used.push_back(object);
+   }
 
    void ReleaseKept()
    {
@@ -351,6 +359,7 @@ struct CommandBuffer
          first_use->Drop();
       first_uses.clear();
       kept.clear();
+      used.clear();
       readbacks.clear();
       tags.clear();
       kept_cbuffers = nullptr;

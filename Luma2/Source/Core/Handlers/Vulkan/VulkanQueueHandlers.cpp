@@ -92,7 +92,24 @@ VkResult HandleSubmit(const DeviceDispatch& dispatch, bool from_game, VkResult(V
    VkFence fence, const Item* Submit::* list, uint32_t Submit::* size)
 {
    if (from_game)
-      Effects::FG::Vulkan::WaitBeforeSubmit(dispatch, queue);
+   {
+#if DEVELOPMENT
+      Effects::FG::Vulkan::OnGameSubmit(dispatch, queue);
+#endif
+      if (Effects::FG::Vulkan::WaitsForWrites(dispatch))
+      {
+         thread_local std::vector<VkCommandBuffer> submitted; // Keeps its memory
+         submitted.clear();
+         for (const Submit& info : std::span(submits, count))
+         {
+            for (const Item& item : std::span(info.*list, info.*size))
+               submitted.push_back(GetHandle(item));
+         }
+         Effects::FG::Vulkan::WaitBeforeWrites(dispatch, submitted);
+      }
+      else
+         Effects::FG::Vulkan::WaitBeforeSubmit(dispatch, queue);
+   }
    const bool followed = from_game && dispatch.objects;
    // Without the command buffers that mustn't run. Their semaphores and the fence stay, the game waits for them.
    Utils::Vulkan::Arena arena;

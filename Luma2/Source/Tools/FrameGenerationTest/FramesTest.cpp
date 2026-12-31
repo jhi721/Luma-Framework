@@ -1,11 +1,15 @@
 // Which frame's images and camera a present gives frame generation, on every API, while the game records the next frame already: Luma's own database, device data and
 // frame generation, with D3D's software devices, a Vulkan device made of nothing, and a provider that only notes what it's given. No GPU is used.
+// With TEST_PACING instead: which submissions on Vulkan wait for DLSS-G's inputs, and what is as before when they can't.
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -44,6 +48,9 @@
 #include "Shaders/ShaderStore.hpp"
 #include "System/MonitorDisplay.hpp"
 #include "Tracking/Vulkan/VulkanObjects.hpp"
+#if DEVELOPMENT
+#include "Trace/Trace.hpp"
+#endif
 
 using namespace Luma;
 using namespace Luma::Effects;
@@ -90,6 +97,34 @@ struct
 
 std::shared_ptr<DeviceDispatch> vulkan;
 
+#if TEST_PACING
+constexpr FG::Provider VULKAN_PROVIDER = FG::Provider::DlssG;
+constexpr FG::Type VULKAN_TYPE = FG::Type::DlssG;
+#else
+constexpr FG::Provider VULKAN_PROVIDER = FG::Provider::FsrFg;
+constexpr FG::Type VULKAN_TYPE = FG::Type::FsrFg;
+#endif
+
+bool is_on = true, paces = false; // The settings, the second one of Development builds
+std::atomic<uint32_t> warnings = 0, unpaced_logs = 0;
+
+// The provider's semaphore, and what its next presents do
+struct
+{
+   std::mutex mutex;
+   std::condition_variable changed;
+   uint64_t value = 0; // The semaphore's
+   uint64_t last = 0; // The last present's
+   uint32_t waits = 0; // Of the submissions, begun
+   bool generates = false;
+   bool reports = true; // The semaphore
+   bool asks = true; // Luma for the driver's low latency mode
+   VkLatencySleepModeInfoNV sent = {}; // The last one that the driver got
+   bool is_stuck = false, is_inside = false; // FrameStarts' thread, in its wait
+   std::function<void()> during_present;
+   uint32_t renewed = 0; // How often the low latency mode was sent again
+} reads;
+
 template <typename Handle>
 Handle ToHandle(uint64_t value)
 {
@@ -130,8 +165,11 @@ const HWND WINDOW = ToHandle<HWND>(1);
 namespace Luma {
 void Log::Write(Level level, std::string_view message)
 {
-   if (level != Level::Info)
-      std::printf("log: %.*s\n", int(message.size()), message.data());
+   unpaced_logs += message.contains("the driver's low latency alone");
+   if (level == Level::Info)
+      return;
+   warnings++;
+   std::printf("log: %.*s\n", int(message.size()), message.data());
 }
 
 bool Settings::IsEnabled() { return true; }
@@ -139,8 +177,12 @@ bool Settings::IsEnabled() { return true; }
 std::optional<Settings::Value> Settings::GetValue(std::string_view key)
 {
    if (key == FG::Keys::FG_ENABLED.key)
-      return true;
-   return key == FG::Keys::FG_PROVIDER.key ? std::optional<Value>(int32_t(FG::Provider::FsrFg)) : std::nullopt;
+      return is_on;
+#if DEVELOPMENT
+   if (key == FG::Keys::FG_PACE_BY_INPUTS.key)
+      return paces;
+#endif
+   return key == FG::Keys::FG_PROVIDER.key ? std::optional<Value>(int32_t(VULKAN_PROVIDER)) : std::nullopt;
 }
 
 bool Game::Registry::HasSupportedApi(ApiSet) { return false; }
@@ -156,6 +198,10 @@ const SR::Options& SR::GetOptions()
 }
 
 LowLatency::Mode LowLatency::GetMode() { return Mode::On; }
+
+#if DEVELOPMENT
+void Trace::RegisterValue(std::string_view, double (*)()) {}
+#endif
 
 std::shared_ptr<Shaders::Store> Shaders::GetStore(Device) { return nullptr; }
 
@@ -271,15 +317,16 @@ bool Interop::CopyInput(Context& context, TextureSlot slot, ID3D11DeviceContext*
 namespace {
 struct VulkanProvider final : FG::Vulkan::Provider
 {
+   bool has_mode = false; // Streamline sent one
    FG::Capabilities capabilities;
 
-   FG::Type GetType() const override { return FG::Type::FsrFg; }
+   FG::Type GetType() const override { return VULKAN_TYPE; }
 
    std::string FindStartObstacle(uint32_t) const override { return {}; }
 
    std::span<const std::string_view> GetRefusedExtensions() const override { return {}; }
 
-   std::optional<FG::LowLatencyType> GetLowLatency() const override { return std::nullopt; }
+   std::optional<FG::LowLatencyType> GetLowLatency() const override { return VULKAN_TYPE == FG::Type::DlssG ? std::optional(FG::LowLatencyType::Reflex) : std::nullopt; }
 
    const FG::Capabilities& GetCapabilities() const override { return capabilities; }
 
@@ -295,7 +342,12 @@ struct VulkanProvider final : FG::Vulkan::Provider
 
    VkResult Acquire(uint64_t, VkSemaphore, VkFence, uint32_t*) override { return VK_SUCCESS; }
 
-   VkResult Present(VkQueue, const VkPresentInfoKHR&) override { return VK_SUCCESS; }
+   VkResult Present(VkQueue, const VkPresentInfoKHR&) override
+   {
+      if (reads.during_present)
+         reads.during_present();
+      return VK_SUCCESS;
+   }
 
    void SetHdrMetadata(const VkHdrMetadataEXT&) override {}
 
@@ -304,10 +356,24 @@ struct VulkanProvider final : FG::Vulkan::Provider
    bool BeginFrame(const FG::Vulkan::FrameRequest& frame) override
    {
       given = {frame.inputs.constants, frame.inputs.depth && frame.inputs.motion_vectors};
+      reads.renewed += frame.renews_low_latency;
+      if (reads.asks && (frame.renews_low_latency || !has_mode))
+      {
+         constexpr VkLatencySleepModeInfoNV WANTED = {.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV, .lowLatencyMode = VK_TRUE, .lowLatencyBoost = VK_TRUE, .minimumIntervalUs = 5};
+         FG::Vulkan::SetDriverSleepMode(*vulkan, VK_NULL_HANDLE, &WANTED);
+         has_mode = true;
+      }
       return frame.config.generate;
    }
 
-   FG::Vulkan::PresentResult EndFrame(uint64_t) override { return {}; }
+   FG::Vulkan::PresentResult EndFrame(uint64_t) override
+   {
+      if (!reads.generates)
+         return {.generating = false};
+      if (!reads.reports)
+         return {};
+      return {.inputs_ready = ToHandle<VkSemaphore>(31), .inputs_value = ++reads.last};
+   }
 
    bool TurnOff() override { return true; }
 };
@@ -563,6 +629,7 @@ struct D3D12Game
 struct VulkanGame
 {
    static constexpr const char* NAME = "Vulkan";
+   static inline const VkQueue QUEUE = ToHandle<VkQueue>(51), OTHER_QUEUE = ToHandle<VkQueue>(52);
    using List = VkCommandBuffer;
 
    DeviceData* data = nullptr;
@@ -589,6 +656,34 @@ struct VulkanGame
       functions.ResetFences = [](VkDevice, uint32_t, const VkFence*) { return VK_SUCCESS; };
       functions.WaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) { return VK_SUCCESS; };
       functions.QueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) { return VK_SUCCESS; };
+      functions.GetSemaphoreCounterValue = [](VkDevice, VkSemaphore, uint64_t* value) {
+         std::scoped_lock lock(reads.mutex);
+         *value = reads.value;
+         return VK_SUCCESS;
+      };
+      functions.WaitSemaphores = [](VkDevice, const VkSemaphoreWaitInfo* info, uint64_t timeout_ns) {
+         std::unique_lock lock(reads.mutex);
+         if (timeout_ns >= 1'000'000'000) // Not FrameStarts' thread
+         {
+            reads.waits++;
+            reads.changed.notify_all();
+         }
+         else if (reads.is_stuck)
+         {
+            reads.is_inside = true;
+            reads.changed.notify_all();
+            reads.changed.wait_for(lock, std::chrono::seconds(1), [] { return !reads.is_stuck; });
+            reads.is_inside = false;
+            return VK_TIMEOUT;
+         }
+         return reads.changed.wait_for(lock, std::chrono::nanoseconds(timeout_ns), [&] { return reads.value >= info->pValues[0]; }) ? VK_SUCCESS : VK_TIMEOUT;
+      };
+      functions.CreateSemaphore = [](VkDevice, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*, VkSemaphore*) { return VK_ERROR_OUT_OF_HOST_MEMORY; };
+      functions.DestroySemaphore = [](VkDevice, VkSemaphore, const VkAllocationCallbacks*) {};
+      functions.SetLatencySleepModeNV = [](VkDevice, VkSwapchainKHR, const VkLatencySleepModeInfoNV* info) {
+         reads.sent = *info;
+         return VK_SUCCESS;
+      };
       data = Devices::Create(vulkan->device);
       Database::Vulkan::OnCreateDevice(vulkan->device);
       FG::Vulkan::DevicePlan plan;
@@ -638,7 +733,7 @@ struct VulkanGame
       Database::ClearFrameTags(vulkan->device);
       const uint32_t image = 0;
       const VkPresentInfoKHR info = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &image};
-      vulkan->queue_present(VK_NULL_HANDLE, &info);
+      vulkan->queue_present(QUEUE, &info);
    }
 };
 
@@ -808,6 +903,232 @@ void TestImmediateCamera()
    game.Present();
    check(!given.has_inputs && given.constants.jitter_x == 0.375f, "and none stays after its present");
 }
+
+#if TEST_PACING
+// As the handler of the game's submissions
+void Submit(VulkanGame& game, VkQueue queue, VkCommandBuffer list)
+{
+   if (FG::Vulkan::WaitsForWrites(*vulkan))
+      FG::Vulkan::WaitBeforeWrites(*vulkan, {&list, 1});
+   else
+      FG::Vulkan::WaitBeforeSubmit(*vulkan, queue);
+   game.Execute(list);
+}
+
+void SetRead(uint64_t value)
+{
+   std::scoped_lock lock(reads.mutex);
+   reads.value = value;
+   reads.changed.notify_all();
+}
+
+// The submission waits for the last present's read, and ends with it
+bool WaitsForRead(VulkanGame& game, VkQueue queue, VkCommandBuffer list)
+{
+   const uint32_t waits = reads.waits;
+   std::atomic<bool> is_done = false;
+   std::thread thread([&] {
+      Submit(game, queue, list);
+      is_done = true;
+      reads.changed.notify_all();
+   });
+   bool waited = false;
+   {
+      std::unique_lock lock(reads.mutex);
+      reads.changed.wait_for(lock, std::chrono::seconds(1), [&] { return reads.waits != waits || is_done; });
+      waited = reads.waits == waits + 1 && !is_done;
+   }
+   SetRead(reads.last);
+   thread.join();
+   return waited;
+}
+
+void StartReads(bool reports, bool asks)
+{
+   reads.generates = true;
+   reads.reports = reports;
+   reads.asks = asks;
+   reads.sent = {};
+   reads.renewed = 0;
+   unpaced_logs = 0;
+}
+
+bool IsSleepOff()
+{
+   return !reads.sent.lowLatencyMode && !reads.sent.lowLatencyBoost && reads.sent.minimumIntervalUs == 0;
+}
+
+bool RunsAtOnce(VulkanGame& game, VkQueue queue, VkCommandBuffer list)
+{
+   const uint32_t waits = reads.waits;
+   Submit(game, queue, list);
+   return reads.waits == waits;
+}
+
+void TestPacing()
+{
+   VulkanGame game;
+   const auto check = [](bool passed, const char* name) { Check(passed, "Vulkan, paced by the inputs' reads", name); };
+   game.data->SetOutputResolution(FRAME_SIZE);
+   const VkCommandBuffer writes = game.AddList(), draws = game.AddList(), references = game.AddList(), secondary = game.AddList(), primary = game.AddList(), unknown = ToHandle<VkCommandBuffer>(9);
+   game.Tag(writes, DEPTH);
+   game.Tag(writes, MOTION_VECTORS);
+   Database::Vulkan::Reference(draws, std::make_shared<int>());
+   Database::Vulkan::Reference(references, game.object);
+   Database::Vulkan::Reference(secondary, game.object);
+   Database::Vulkan::OnExecuteCommands(*vulkan, primary, {&secondary, 1}); // With the setting off
+   StartReads(true, true);
+   // Everything before the present is read, its own inputs aren't
+   const auto present = [&] {
+      game.Execute(writes);
+      SetRead(reads.last);
+      game.Present();
+   };
+
+   present();
+   check(RunsAtOnce(game, game.OTHER_QUEUE, writes) && WaitsForRead(game, game.QUEUE, draws), "off, as before the first generated frame: the presenting queue's first submission waits, whatever it does, and no other queue's");
+#if DEVELOPMENT
+   present();
+   check(reads.renewed == 0 && reads.sent.lowLatencyMode, "still off after it with the setting off");
+   paces = true;
+#endif
+   present();
+   check(reads.renewed == 1, "on: the driver's low latency mode is sent again");
+   check(RunsAtOnce(game, game.QUEUE, draws) && RunsAtOnce(game, game.OTHER_QUEUE, draws), "a submission without the inputs doesn't wait");
+   check(WaitsForRead(game, game.QUEUE, writes), "one that tags them does");
+   check(RunsAtOnce(game, game.QUEUE, writes), "the next one has nothing to wait for");
+   for (const auto& [list, name] : {std::pair(references, "one that uses them does too"), std::pair(primary, "and one whose secondary command buffer does, recorded before it was on"), std::pair(unknown, "and one that isn't known")})
+   {
+      present();
+      check(WaitsForRead(game, game.QUEUE, list), name);
+   }
+   present();
+   check(WaitsForRead(game, game.OTHER_QUEUE, writes), "on another queue as well");
+
+   // While the provider takes the present
+   std::thread thread;
+   std::atomic<bool> is_done = false;
+   bool ran = false, waited = false;
+   reads.during_present = [&] {
+      std::thread([&] { ran = RunsAtOnce(game, game.OTHER_QUEUE, draws); }).join();
+      ran &= RunsAtOnce(game, game.OTHER_QUEUE, writes); // Would wait for itself
+      thread = std::thread([&] {
+         Submit(game, game.OTHER_QUEUE, writes);
+         is_done = true;
+      });
+      Sleep(30);
+      waited = !is_done;
+   };
+   const uint32_t waits = reads.waits;
+   present();
+   reads.during_present = {};
+   {
+      std::unique_lock lock(reads.mutex);
+      waited &= reads.changed.wait_for(lock, std::chrono::seconds(1), [&] { return reads.waits != waits; }) && !is_done;
+   }
+   SetRead(reads.last);
+   thread.join();
+   check(ran, "during a present, one without the inputs doesn't wait, nor the presenting thread");
+   check(waited, "another thread's with them waits for its end, then for its read");
+
+   check(IsSleepOff(), "the driver's low latency is off");
+   reads.generates = false;
+   present();
+   check(IsSleepOff(), "still after a single frame without a generated one");
+   for (uint32_t i = 0; i < 3; i++)
+      present();
+   check(!IsSleepOff() && reads.sent.minimumIntervalUs == 5 && reads.renewed == 2, "it's Streamline's again once DLSS-G has paused");
+   reads.generates = true;
+   present();
+   present();
+   check(IsSleepOff() && reads.renewed == 3, "and off when it generates again");
+   is_on = false;
+   present();
+   check(!IsSleepOff() && reads.renewed == 4, "and Streamline's at once with frame generation off");
+   is_on = true;
+   present();
+   present();
+#if DEVELOPMENT
+   paces = false;
+   present();
+   check(!IsSleepOff() && RunsAtOnce(game, game.OTHER_QUEUE, writes) && WaitsForRead(game, game.QUEUE, draws), "with the setting off all is as before");
+   paces = true;
+   present();
+#endif
+   check(IsSleepOff() && unpaced_logs == 0, "on again, and the log never told of anything missing");
+
+   // The thread that waits for a frame's end is in its wait
+   reads.is_stuck = true;
+   present();
+   {
+      std::unique_lock lock(reads.mutex);
+      reads.changed.wait_for(lock, std::chrono::seconds(1), [] { return reads.is_inside; });
+   }
+   reads.generates = false;
+   present();
+   {
+      std::scoped_lock lock(reads.mutex);
+      check(reads.is_inside, "a present without a generated frame doesn't wait for that thread");
+      reads.is_stuck = false;
+      reads.changed.notify_all();
+   }
+   reads.generates = true;
+   present();
+   check(IsSleepOff() && WaitsForRead(game, game.OTHER_QUEUE, writes), "it goes on after");
+
+   // Presented with another swapchain, without memory for the semaphores that takes
+   game.Execute(writes);
+   FG::Vulkan::UpdateAtPresent(*vulkan, {&game.swapchain, 1});
+   const VkSwapchainKHR swapchains[] = {game.swapchain, ToHandle<VkSwapchainKHR>(1002)};
+   const uint32_t images[] = {0, 0};
+   const VkSemaphore semaphore = ToHandle<VkSemaphore>(41);
+   const VkPresentInfoKHR info = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &semaphore, .swapchainCount = 2, .pSwapchains = swapchains, .pImageIndices = images};
+   const bool failed = vulkan->queue_present(game.QUEUE, &info) == VK_ERROR_OUT_OF_HOST_MEMORY;
+   std::thread([&] { ran = RunsAtOnce(game, game.OTHER_QUEUE, writes); }).join();
+   check(failed && ran && warnings == 0, "nothing waits for a present that failed before the provider got it");
+   check(warnings == 0, "no wait took too long");
+}
+
+void TestUnpaced()
+{
+   constexpr uint32_t MANY = 40; // More than it takes to be logged
+   const auto check = [](bool passed, const char* name) { Check(passed, "Vulkan, with another version of Streamline", name); };
+   for (const bool asks : {false, true})
+   {
+      StartReads(!asks, asks);
+      paces = true;
+      VulkanGame game;
+      game.data->SetOutputResolution(FRAME_SIZE);
+      const VkCommandBuffer writes = game.AddList(), draws = game.AddList();
+      game.Tag(writes, DEPTH);
+      game.Tag(writes, MOTION_VECTORS);
+      const auto present = [&](uint32_t count) {
+         for (uint32_t i = 0; i < count; i++)
+         {
+            game.Execute(writes);
+            SetRead(reads.last);
+            game.Present();
+         }
+      };
+      present(MANY);
+      if (!asks)
+      {
+         check(reads.renewed == 0 && RunsAtOnce(game, game.OTHER_QUEUE, writes) && WaitsForRead(game, game.QUEUE, draws), "that doesn't ask Luma for the driver's low latency: all is as before");
+         check(unpaced_logs == 1, "the log tells it once");
+         continue;
+      }
+      check(reads.renewed == 0 && reads.sent.lowLatencyMode && RunsAtOnce(game, game.QUEUE, writes), "that has no semaphore for the inputs: the driver sleeps, and nothing waits, as before");
+      check(unpaced_logs == 1, "the log tells it once");
+      reads.reports = true;
+      present(2);
+      check(IsSleepOff() && WaitsForRead(game, game.OTHER_QUEUE, writes), "they are waited for once it has");
+      reads.reports = false;
+      present(4);
+      check(!IsSleepOff() && RunsAtOnce(game, game.QUEUE, writes), "and no longer without it");
+   }
+   check(warnings == 0, "no wait took too long");
+}
+#endif
 } // namespace
 
 int main()
@@ -816,12 +1137,17 @@ int main()
    FG::SetOptions({.enable = true});
    Database::RegisterRuntimeDefaults();
    Database::RegisterRuntimeTexture("other", Database::Invalidation::None);
+#if TEST_PACING
+   TestPacing();
+   TestUnpaced();
+#else
    TestTags<D3D11Game>();
    TestTags<D3D12Game>();
    TestCamera<D3D11Game>();
    TestCamera<D3D12Game>();
    TestCamera<VulkanGame>();
    TestImmediateCamera();
+#endif
    std::printf("%d failed\n", failures);
    return failures;
 }

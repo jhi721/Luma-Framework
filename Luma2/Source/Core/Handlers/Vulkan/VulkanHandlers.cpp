@@ -729,6 +729,11 @@ void OnGameLatencyCall()
    Effects::LowLatency::Vulkan::CountGameCall();
 }
 
+VkResult SetProviderLatencySleepModeNV(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainKHR swapchain, const VkLatencySleepModeInfoNV* info)
+{
+   return Effects::FG::Vulkan::SetDriverSleepMode(dispatch, swapchain, info);
+}
+
 namespace {
 // `waits` is null if the driver gets no present
 void EndPresentWork(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue queue, std::span<const Presented> swapchains, bool ends_frame, PresentWaits* waits)

@@ -458,6 +458,27 @@ void VKAPI_CALL DetourSetLatencyMarkerNV(VkDevice device, VkSwapchainKHR swapcha
    FindLatencyDevice(device, _ReturnAddress()).functions.SetLatencyMarkerNV(device, swapchain, info);
 }
 
+VkResult VKAPI_CALL DetourProviderSetLatencySleepModeNV(VkDevice device, VkSwapchainKHR swapchain, const VkLatencySleepModeInfoNV* info)
+{
+   const DeviceDispatch* dispatch = Vulkan::FindDeviceCached(device);
+   return dispatch ? Handlers::Vulkan::SetProviderLatencySleepModeNV(*dispatch, swapchain, info) : VK_ERROR_DEVICE_LOST;
+}
+
+// The one function that Luma's Streamline doesn't get from the loader. Its Reflex asks the loader's vkGetDeviceProcAddr for it, from sl.common.dll,
+// in slSetVulkanInfo.
+PFN_vkVoidFunction LookupProviderDetour(VkDevice device, const char* name, const void* caller)
+{
+   if (!name || std::string_view(name) != "vkSetLatencySleepModeNV")
+      return nullptr;
+   const std::shared_ptr<DeviceDispatch> dispatch = Vulkan::FindDevice(device);
+   HMODULE module = nullptr;
+   const bool is_streamline = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<const wchar_t*>(caller), &module) &&
+      module == GetModuleHandleW(L"sl.common.dll");
+   if (!is_streamline || !dispatch || !dispatch->follows_fg_inputs || !dispatch->functions.SetLatencySleepModeNV)
+      return nullptr;
+   return reinterpret_cast<PFN_vkVoidFunction>(&DetourProviderSetLatencySleepModeNV);
+}
+
 #define LUMA_DETOUR(function)  \
    if (name == "vk" #function) \
       return reinterpret_cast<PFN_vkVoidFunction>(&Detour##function);
@@ -560,6 +581,11 @@ PFN_vkVoidFunction VKAPI_CALL DetourGetInstanceProcAddr(VkInstance instance, con
 // The loader's exports. With Luma in its chain the game must get the loader's own functions: they make its handles.
 PFN_vkVoidFunction VKAPI_CALL DetourExportedGetDeviceProcAddr(VkDevice device, const char* name)
 {
+   if (const void* caller = _ReturnAddress(); !Vulkan::IsLayer() && Vulkan::IsProviderCall(caller))
+   {
+      if (const PFN_vkVoidFunction detour = LookupProviderDetour(device, name, caller))
+         return detour;
+   }
    return Vulkan::IsLayer() || Vulkan::IsProviderCall(_ReturnAddress()) ? original_get_device_proc_addr(device, name) : DetourGetDeviceProcAddr(device, name);
 }
 

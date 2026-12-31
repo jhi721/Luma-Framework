@@ -8,7 +8,10 @@
 // what the display gets of the scene, for Check.py to compare a provider's swapchain with the driver's.
 // "measure": only prints the GPU's time per frame, its memory and the latency, in the size of LUMA_TEST_SIZE ("2560x1440"), with frames that take the GPU
 // LUMA_TEST_LOAD_MS and the CPU LUMA_TEST_BUSY_MS, and tearing with LUMA_TEST_IMMEDIATE. LUMA_TEST_FILL_MS: what 16 MB take the GPU, for the same
-// load in several builds.
+// load in several builds. LUMA_TEST_MEASURE: "on" or "off", only with or without generated frames.
+// In all the modes, LUMA_TEST_SUBMITS: a frame's submissions. The last one writes the inputs and draws the image, and the load is in those before it.
+// LUMA_TEST_TAIL, 0 to 1: the share of the load that comes after the inputs instead, as a game's post-processing. LUMA_TEST_SPREAD=1: the CPU's busy
+// time is spread over the submissions, not all before the first one.
 // "stall": a game with uneven frames, for LUMA_TEST_SECONDS: no wait of the provider's may stay without its signal.
 // "bridgefsr", "bridgedlss": the provider runs in the 64 bit helper, which takes seconds to start, and which the app ends and suspends. "bridgestarts": only
 // that it generates, on the first device. "bridgefails": that it doesn't, and that the app's images are shown.
@@ -21,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <random>
 #include <span>
 #include <string>
@@ -157,7 +161,18 @@ VkBool32 VKAPI_CALL OnFrameGenerationMessage(VkDebugUtilsMessageSeverityFlagBits
    return VK_FALSE;
 }
 
+// From the environment
+double GetNumber(const char* name, double without, double smallest, double largest)
+{
+   char text[16] = "";
+   const double number = GetEnvironmentVariableA(name, text, sizeof(text)) != 0 ? atof(text) : without;
+   if (number < smallest || number > largest)
+      Fail(name, (long long)(number));
+   return number;
+}
+
 HMODULE luma = nullptr; // The module's vulkan-1.dll
+DECLARE(vkCmdWriteTimestamp)
 
 // What the instance gives for all of its devices. The driver's would take the provider's object for a swapchain: the app ends before such a call.
 template <typename Function>
@@ -193,6 +208,16 @@ struct Frame
    VkSemaphore other_acquired = VK_NULL_HANDLE;
    VkFence done = VK_NULL_HANDLE;
    Buffer scene; // Its texels, once it's drawn
+   std::vector<VkCommandBuffer> early; // Submitted before `commands`, with LUMA_TEST_SUBMITS
+   uint32_t first_query = 0; // Two of each submission
+   bool is_timed = false; // They are written
+};
+
+// When the GPU had a submission of the app's, in ms
+struct SubmissionTime
+{
+   uint64_t frame_id = 0;
+   double begin = 0.0, end = 0.0;
 };
 
 // What a present shows instead of a flat color
@@ -209,11 +234,15 @@ public:
    explicit Presenter(const App& app) : app(app)
    {
       const VkDeviceQueueCreateInfo queue_infos[] = {GetQueueInfo(app.family), GetQueueInfo(app.present_family)};
+      submits = uint32_t(GetNumber("LUMA_TEST_SUBMITS", 1.0, 1.0, 64.0));
+      tail = GetNumber("LUMA_TEST_TAIL", 0.0, 0.0, 1.0);
+      spreads_busy = GetNumber("LUMA_TEST_SPREAD", 0.0, 0.0, 1.0) != 0.0;
       CreateDevice({.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
          .queueCreateInfoCount = app.present_family == app.family ? 1u : 2u,
          .pQueueCreateInfos = queue_infos,
          .enabledExtensionCount = uint32_t(app.extensions.size()),
          .ppEnabledExtensionNames = app.extensions.data()});
+      LOAD_DEVICE(vkCmdWriteTimestamp)
       if (app.uses_instance_functions)
       {
          LoadOfInstance(vkAcquireNextImageKHR, "vkAcquireNextImageKHR");
@@ -224,6 +253,12 @@ public:
       const VkCommandPool pool = CreateCommandPool(app.family);
       for (Frame* const frame : {&frames[0], &frames[1], &other_frames[0], &other_frames[1]})
          *frame = {AllocateCommands(pool), CreateSemaphoreObject(), CreateSemaphoreObject(), CreateFence(VK_FENCE_CREATE_SIGNALED_BIT)};
+      for (Frame& frame : frames)
+      {
+         while (frame.early.size() + 1 < submits)
+            frame.early.push_back(AllocateCommands(pool));
+      }
+      frames[1].first_query = 2 * submits;
       pipeline = CreateComputePipeline(CreatePipelineLayout({}), LoadShader("EmptyCS"), "EmptyCS");
    }
 
@@ -314,6 +349,15 @@ public:
          Wait(frame.done);
    }
 
+   // The next frames' submissions are timed, or no longer
+   void SetTiming(bool on)
+   {
+      const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 4 * submits};
+      if (on && !queries)
+         queries = CREATE(QueryPool, info);
+      is_timing = on;
+   }
+
    // Whether a call tells it within a few frames. Only the device's end can come after.
    bool IsToldLost()
    {
@@ -353,6 +397,8 @@ public:
       const int64_t start = GetMicroseconds();
       WaitAndReset(frame.done);
       const int64_t waited = GetMicroseconds();
+      if (std::exchange(frame.is_timed, is_timing))
+         ReadTimes(frame);
       uint32_t image = 0;
       const VkResult acquired = vkAcquireNextImageKHR(device, swapchain, 5'000'000'000, frame.acquired, VK_NULL_HANDLE, &image);
       blocked.fence_us += waited - start;
@@ -372,18 +418,29 @@ public:
          Scene::Fill({reinterpret_cast<uint32_t*>(frame.scene.data), texels}, extent.width, extent.height, scene->frame);
          scene->set(frame.scene.buffer, scene->frame.jitter);
       }
-      Begin(frame.commands);
-      if (load.fills != 0)
+      const uint32_t early = uint32_t(frame.early.size()), tail_fills = uint32_t(std::lround(load.fills * tail)), head_fills = load.fills - tail_fills;
+      const auto wait_for_fills = [](VkCommandBuffer commands) {
+         constexpr VkMemoryBarrier BARRIER = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
+         vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &BARRIER, 0, nullptr, 0, nullptr);
+      };
+      for (uint32_t i = 0; i < early; i++)
       {
-         constexpr VkDeviceSize SIZE = 16 << 20;
-         if (!load_buffer)
-            load_buffer = CreateLoadBuffer(SIZE);
-         for (uint32_t i = 0; i < load.fills; i++)
-            vkCmdFillBuffer(frame.commands, load_buffer, 0, SIZE, i);
+         BeginSubmission(frame, frame.early[i], i);
+         wait_for_fills(frame.early[i]);
+         Fill(frame.early[i], std::max(head_fills * (i + 1) / early - head_fills * i / early, 1u)); // None is empty
+         EndSubmission(frame, frame.early[i], i);
       }
-      // Where the module tags its images
+      BeginSubmission(frame, frame.commands, early);
+      if (early == 0)
+         Fill(frame.commands, head_fills);
+      // Where the module writes and tags its images
       vkCmdBindPipeline(frame.commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
       vkCmdDispatch(frame.commands, 1, 1, 1);
+      if (tail_fills != 0)
+      {
+         wait_for_fills(frame.commands);
+         Fill(frame.commands, tail_fills);
+      }
       const VkClearColorValue COLOR = {.float32 = {float(red) / 255.f, 0.5f, 0.75f, 1.f}};
       if (scene)
       {
@@ -397,7 +454,7 @@ public:
          ClearForPresent(frame.commands, images[image], COLOR);
       if (with_other)
          ClearForPresent(frame.commands, other_images[other_image], COLOR);
-      End(frame.commands);
+      EndSubmission(frame, frame.commands, early);
       const VkSemaphore waits[] = {frame.acquired, frame.other_acquired};
       const VkPipelineStageFlags stages[] = {VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT};
       const uint32_t count = with_other ? 2 : 1;
@@ -411,8 +468,20 @@ public:
          .pSignalSemaphores = &rendered[image]};
       if (load.before_submit_ms != 0)
          Sleep(load.before_submit_ms);
-      for (const int64_t start = GetMicroseconds(); GetMicroseconds() - start < load.busy_ms * 1000;) // A Sleep takes up to 16 ms
-         YieldProcessor();
+      const auto stay_busy = [&] {
+         const int64_t time_us = load.busy_ms * 1000 / (spreads_busy ? submits : 1);
+         for (const int64_t start = GetMicroseconds(); GetMicroseconds() - start < time_us;) // A Sleep takes up to 16 ms
+            YieldProcessor();
+      };
+      stay_busy();
+      // Without a fence or semaphores: the last submission's fence and semaphore wait for all that came before it on the queue
+      for (const VkCommandBuffer& commands : frame.early)
+      {
+         const VkSubmitInfo early_submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands};
+         Check(vkQueueSubmit(queue, 1, &early_submit, VK_NULL_HANDLE), "vkQueueSubmit");
+         if (spreads_busy)
+            stay_busy();
+      }
       Check(vkQueueSubmit(queue, 1, &submit, frame.done), "vkQueueSubmit");
       if (load.before_present_ms != 0)
          Sleep(load.before_present_ms);
@@ -465,6 +534,7 @@ public:
       int64_t fence_us = 0, acquire_us = 0, present_us = 0;
    } blocked;
 
+   std::vector<SubmissionTime> times; // In the queue's order, of the timed frames that the GPU was done with by a later Present
    uint32_t red = 64; // Of the flat color
    uint32_t replacements = 0; // Presents that may still ask for another swapchain
    ResultCounts results; // Of the app's presents
@@ -472,6 +542,45 @@ public:
    VkResult next_acquire = VK_SUCCESS;
 
 private:
+   void BeginSubmission(const Frame& frame, VkCommandBuffer commands, uint32_t index) const
+   {
+      Begin(commands);
+      if (!frame.is_timed)
+         return;
+      if (index == 0)
+         vkCmdResetQueryPool(commands, queries, frame.first_query, 2 * submits);
+      // Not the top of the pipe, which the GPU gets to while it still works for the submission before
+      vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, queries, frame.first_query + 2 * index);
+   }
+
+   void EndSubmission(const Frame& frame, VkCommandBuffer commands, uint32_t index) const
+   {
+      if (frame.is_timed)
+         vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, frame.first_query + 2 * index + 1);
+      End(commands);
+   }
+
+   // Of the last frame that had these objects
+   void ReadTimes(const Frame& frame)
+   {
+      VkPhysicalDeviceProperties properties;
+      vkGetPhysicalDeviceProperties(physical_device, &properties);
+      std::vector<uint64_t> ticks(2 * submits);
+      Check(vkGetQueryPoolResults(device, queries, frame.first_query, 2 * submits, ticks.size() * sizeof(uint64_t), ticks.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT), "vkGetQueryPoolResults");
+      const auto get_ms = [&](uint64_t tick) { return double(tick) * double(properties.limits.timestampPeriod) / 1e6; };
+      for (uint32_t i = 0; i < submits; i++)
+         times.push_back({.frame_id = frame_id - std::size(frames), .begin = get_ms(ticks[2 * i]), .end = get_ms(ticks[2 * i + 1])});
+   }
+
+   void Fill(VkCommandBuffer commands, uint32_t fills)
+   {
+      constexpr VkDeviceSize SIZE = 16 << 20;
+      if (fills != 0 && !load_buffer)
+         load_buffer = CreateLoadBuffer(SIZE);
+      for (uint32_t i = 0; i < fills; i++)
+         vkCmdFillBuffer(commands, load_buffer, 0, SIZE, i);
+   }
+
    // In the GPU's own memory: over PCIe the fills would leave the GPU to the provider's work, as no game's frame does
    static VkBuffer CreateLoadBuffer(VkDeviceSize size)
    {
@@ -534,6 +643,11 @@ private:
    Frame other_frames[2]; // Of its own presents
    VkPipeline pipeline = VK_NULL_HANDLE;
    VkBuffer load_buffer = VK_NULL_HANDLE;
+   uint32_t submits = 1; // Of a frame
+   double tail = 0.0; // The load's share after the inputs
+   bool spreads_busy = false;
+   VkQueryPool queries = VK_NULL_HANDLE;
+   bool is_timing = false;
    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
    VkExtent2D extent = {};
    VkExtent2D wanted = {}; // The next swapchain's
@@ -824,24 +938,39 @@ public:
 
    void Update() { PdhCollectQueryData(query); }
 
-   // Of all its engines, in 100 ns
-   int64_t GetTime() const { return Sum(time); }
+   // Of each engine, in 100 ns
+   std::map<std::string, int64_t> GetTimes() const { return Read(time); }
 
-   int64_t GetMemory() const { return Sum(memory); }
+   int64_t GetMemory() const
+   {
+      int64_t sum = 0;
+      for (const auto& [name, bytes] : Read(memory))
+         sum += bytes;
+      return sum;
+   }
 
 private:
-   static int64_t Sum(PDH_HCOUNTER counter)
+   // By the engine in the instance's name, "eng_0_engtype_3D". The memory has none.
+   static std::map<std::string, int64_t> Read(PDH_HCOUNTER counter)
    {
       DWORD size = 0, count = 0;
       if (PdhGetRawCounterArrayW(counter, &size, &count, nullptr) != PDH_MORE_DATA)
-         return 0;
+         return {};
       std::vector<std::byte> data(size);
       auto* const items = reinterpret_cast<PDH_RAW_COUNTER_ITEM_W*>(data.data());
-      int64_t sum = 0;
+      std::map<std::string, int64_t> values;
       if (PdhGetRawCounterArrayW(counter, &size, &count, items) == ERROR_SUCCESS)
+      {
          for (DWORD i = 0; i < count; i++)
-            sum += items[i].RawValue.FirstValue;
-      return sum;
+         {
+            const std::wstring_view instance_name = items[i].szName;
+            std::string engine;
+            for (const wchar_t character : instance_name.substr(std::min(instance_name.find(L"eng_"), instance_name.size())))
+               engine += char(character);
+            values[engine] += items[i].RawValue.FirstValue;
+         }
+      }
+      return values;
    }
 
    PDH_HQUERY query = nullptr;
@@ -868,7 +997,8 @@ double MeasureFill(Presenter& presenter)
    return fill_ms;
 }
 
-void Measure(Presenter& presenter, const char* what)
+// `state`: what Luma must tell of each frame, if anything
+void Measure(Presenter& presenter, const char* what, const char* (*get_state)(), const std::string& state)
 {
    constexpr uint32_t FRAMES = 400, KEPT = 70;
    SetEnvironmentVariableA("LUMA_TEST_PROBE", "1");
@@ -877,14 +1007,44 @@ void Measure(Presenter& presenter, const char* what)
       presenter.Present();
    counters.Update();
    presenter.blocked = {};
-   const int64_t gpu_time = counters.GetTime(), start = GetMicroseconds();
-   for (uint32_t i = 0; i < FRAMES; i++)
+   const std::map<std::string, int64_t> gpu_times = counters.GetTimes();
+   presenter.times.clear();
+   presenter.SetTiming(true);
+   uint32_t others = 0;
+   std::vector<double> intervals;
+   const int64_t start = GetMicroseconds();
+   for (int64_t i = 0, before = start; i < FRAMES; i++)
+   {
       presenter.Present();
+      others += !state.empty() && get_state() != state;
+      const int64_t now = GetMicroseconds();
+      intervals.push_back(double(now - std::exchange(before, now)) / 1000.0);
+   }
    const int64_t took = GetMicroseconds() - start;
+   presenter.SetTiming(false);
+   const auto blocked = presenter.blocked;
    const auto get_ms = [](int64_t us) { return double(us) / 1000.0 / FRAMES; };
    printf("  %s: the app waits %.2f ms for its frame of 2 before, %.2f in the acquire and %.2f in the present\n", what, get_ms(presenter.blocked.fence_us), get_ms(presenter.blocked.acquire_us), get_ms(presenter.blocked.present_us));
    counters.Update();
-   printf("  %s: %.3f ms of the GPU per frame, %.1f frames per second, %lld MB of its memory\n", what, double(counters.GetTime() - gpu_time) / 10'000.0 / FRAMES, 1e6 * FRAMES / double(took), counters.GetMemory() >> 20);
+   double gpu_ms = 0.0, busiest_ms = 0.0;
+   std::string engines;
+   for (const auto& [engine, time] : counters.GetTimes())
+   {
+      const auto before = gpu_times.find(engine);
+      const double engine_ms = double(time - (before == gpu_times.end() ? 0 : before->second)) / 10'000.0 / FRAMES;
+      gpu_ms += engine_ms;
+      busiest_ms = std::max(busiest_ms, engine_ms);
+      if (engine_ms >= 0.01)
+         engines += (engines.empty() ? "" : ", ") + engine + " " + std::to_string(engine_ms);
+   }
+   const double fps = 1e6 * FRAMES / double(took), frame_ms = 1000.0 / fps;
+   printf("  %s: %.3f ms of the GPU per frame, %.1f frames per second, %lld MB of its memory\n", what, gpu_ms, fps, counters.GetMemory() >> 20);
+   printf("  %s: all the process's work by Windows' counters, the provider's too, in ms per frame: %s. The busiest engine is idle for %.2f.\n", what, engines.c_str(), frame_ms - busiest_ms);
+   std::ranges::sort(intervals);
+   const double median = intervals[FRAMES / 2], p99 = intervals[FRAMES * 99 / 100];
+   printf("  %s: a frame every %.2f ms, the median, and %.2f, the 99th percentile\n", what, median, p99);
+   if (!state.empty())
+      Report(others <= FRAMES / 100, std::string(what) + ", in all of the frames", std::to_string(others) + " of " + std::to_string(FRAMES) + " weren't \"" + state + "\"");
 
    // Each frame has a red of its own, which its generated ones don't have: their images are made from the one without the UI
    std::vector<int64_t> starts;
@@ -916,9 +1076,25 @@ void Measure(Presenter& presenter, const char* what)
       found++;
    }
    printf("  %s: a frame is shown %.2f ms after the app starts it, which has started %.2f others by then (%u frames)\n", what, latency / std::max(found, 1u) / 1000.0, in_flight / std::max(found, 1u), found);
+   // Read by now: the presents since then had the timed frames' objects
+   double busy_ms = 0.0, between_ms = 0.0, within_ms = 0.0, end = presenter.times.front().begin;
+   uint64_t last_frame = presenter.times.front().frame_id;
+   for (const SubmissionTime& time : presenter.times)
+   {
+      (std::exchange(last_frame, time.frame_id) != time.frame_id ? between_ms : within_ms) += std::max(time.begin - end, 0.0);
+      busy_ms += std::max(time.end - std::max(time.begin, end), 0.0);
+      end = std::max(end, time.end);
+   }
+   for (double* const value : {&busy_ms, &between_ms, &within_ms})
+      *value /= FRAMES;
+   printf("  %s: the GPU has the app's submissions for %.2f ms per frame, and none of them for %.2f between two frames and %.2f within one. The provider's own work (DLSS-G's) and Luma's fall in those gaps, or overlap the app's submissions: neither tells alone how idle the GPU is.\n",
+      what, busy_ms, between_ms, within_ms);
    std::ranges::sort(sorted);
    if (!sorted.empty())
       printf("  %s: latency median %.2f, 10%% %.2f, 90%% %.2f ms, a frame every %.2f ms meanwhile\n", what, sorted[sorted.size() / 2], sorted[sorted.size() / 10], sorted[sorted.size() * 9 / 10], interval);
+   // For Check.py's fgcompare
+   printf("  values: fps=%.2f median=%.3f p99=%.3f app_busy=%.3f gap_between=%.3f gap_within=%.3f engine_busy=%.3f engine_idle=%.3f latency=%.3f in_fence=%.3f in_acquire=%.3f in_present=%.3f\n", fps, median, p99, busy_ms, between_ms, within_ms, busiest_ms,
+      frame_ms - busiest_ms, sorted.empty() ? 0.0 : sorted[sorted.size() / 2], get_ms(blocked.fence_us), get_ms(blocked.acquire_us), get_ms(blocked.present_us));
    Report(found > KEPT / 4, what, std::to_string(found) + " frames were found");
 }
 
@@ -1366,14 +1542,24 @@ int main(int argc, char** argv)
             const double fill_ms = GetEnvironmentVariableA("LUMA_TEST_FILL_MS", fill, sizeof(fill)) != 0 ? atof(fill) : MeasureFill(presenter);
             presenter.load = {.fills = uint32_t(atof(load) / fill_ms), .busy_ms = uint32_t(atoi(busy))};
          }
+         char part[8] = "";
+         GetEnvironmentVariableA("LUMA_TEST_MEASURE", part, sizeof(part));
+         const bool only_on = strcmp(part, "on") == 0, only_off = strcmp(part, "off") == 0;
          if (generates)
          {
             expect(presenter, "generation", on);
-            Measure(presenter, "generating");
+            if (!only_off)
+               Measure(presenter, "generating", get_state, only_on ? on : "");
+            if (only_on || only_off)
+               CheckFocus(app.window, "while it was measured");
+         }
+         if (generates && !only_on)
+         {
             set(false, true);
             expect(presenter, "turned off", off);
          }
-         Measure(presenter, generates ? "the provider's swapchain, turned off" : "the driver's swapchain");
+         if (!generates || !only_on)
+            Measure(presenter, generates ? "the provider's swapchain, turned off" : "the driver's swapchain", get_state, only_off && generates ? off : "");
       }
       else if (stall)
       {

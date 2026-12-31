@@ -74,6 +74,20 @@ void UpdateAtPresent(const Hooks::Vulkan::DeviceDispatch& dispatch, std::span<co
 // submission can write. The queue itself can't wait: DLSS-G submits its signal later, and NVIDIA's driver holds up DLSS-G's recording for up to 50 ms
 // while the GPU is stopped by a wait for it.
 void WaitBeforeSubmit(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue queue);
+// ---- While DLSS-G generates ----
+
+// WaitBeforeWrites takes WaitBeforeSubmit's place, on every queue
+bool WaitsForWrites(const Hooks::Vulkan::DeviceDispatch& dispatch);
+// Only when one of the command buffers may write the inputs. Those of a present that isn't over yet count too. UpdateAtPresent waits at the latest:
+// composition writes the UI-free one.
+void WaitBeforeWrites(const Hooks::Vulkan::DeviceDispatch& dispatch, std::span<const VkCommandBuffer> command_buffers);
+#if DEVELOPMENT
+// At each submission of the game's, before its wait: the first one after a present is where the next frame's work begins
+void OnGameSubmit(const Hooks::Vulkan::DeviceDispatch& dispatch, VkQueue queue);
+#endif
+// The driver's vkSetLatencySleepModeNV for Streamline, which isn't told that its low latency stays off, without a limit that vkLatencySleepNV would still
+// wait for. Without such a call the driver sleeps, as Streamline wants, and WaitBeforeSubmit waits.
+VkResult SetDriverSleepMode(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainKHR swapchain, const VkLatencySleepModeInfoNV* info);
 // The UI-free image ("fg_hudless") the game's module drew this frame, in the size of the game's: composed like it, for SetComposedHudless. Null
 // without one, or when the swapchain isn't the provider's.
 Resources::Database::Vulkan::Image FindHudless(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainKHR swapchain);

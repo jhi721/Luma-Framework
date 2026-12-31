@@ -1141,6 +1141,11 @@ std::optional<uint32_t> Register(Entry entry)
 }
 
 // The scene's inputs, Luma's own copies
+bool Vulkan::MayWrite(const DeviceDispatch&, std::span<const VkCommandBuffer>, std::span<const void* const>)
+{
+   return true;
+}
+
 Vulkan::Image Vulkan::FindSubmitted(VkDevice, uint64_t name)
 {
    Image found;
