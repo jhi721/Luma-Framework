@@ -1,5 +1,6 @@
 // DOOM Eternal, what Luma draws around an upscaler in place of the game's TAA: "inputs_cs", the TAA's second target, that the motion blur reads, and the
-// motion vectors; "mask_cs", the reactive mask; "exposure_cs", the exposure; "output_cs", the upscaler's image into the game's own target.
+// motion vectors; "mask_cs", the reactive mask; "exposure_cs", the exposure; "output_cs", the upscaler's image into the game's own target;
+// "scene_cs", the scene without negative colors.
 #include "Includes/Common.hlsl"
 
 // The game's two constant buffers, one after the other, then Luma's. Shared with TaaInputs.hpp.
@@ -70,9 +71,12 @@ RWTexture2D<float2> MotionVectorOutput : register(u1);
 
 // ---- The reactive mask ----
 
-// As in AMD's generator: of two exposed and tonemapped scenes, the largest channel's
+// As in AMD's generator: of two exposed and tonemapped scenes, the largest channel's. A negative color is black: the opaque scene isn't cleaned, and at -1
+// the curve has a pole.
 float GetDifference(float3 a, float3 b)
 {
+   a = max(0.0, a);
+   b = max(0.0, b);
    a *= ExposureMap.Load(int3(0, 0, 0));
    b *= ExposureMap.Load(int3(0, 0, 0));
    return max3(abs(a / (1.0 + a) - b / (1.0 + b)));
@@ -157,8 +161,26 @@ Texture2D<float3> Upscaled : register(t0);
 RWTexture2D<float4> SceneOutput : register(u0);
 
 // Linear, with highlights far above 1. Upscalers ring below 0, and a NaN would never leave the bloom, the exposure and the reflections, which read this image in
-// the next frame. RCAS is in the final pass.
+// the next frame.
+float4 GetOutput(float3 color)
+{
+   return float4(color >= 0.0 ? min(color, 64512.0) : 0.0, 1.0); // The game's own format ended there
+}
+
+// RCAS is in the final pass
 [numthreads(8, 8, 1)] void output_cs(uint3 id : SV_DispatchThreadID) {
-   const float3 color = Upscaled.Load(int3(id.xy, 0));
-   SceneOutput[id.xy] = float4(color >= 0.0 ? min(color, 64512.0) : 0.0, 1.0); // The game's own format ended there
+   SceneOutput[id.xy] = GetOutput(Upscaled.Load(int3(id.xy, 0)));
+}
+
+// ---- The scene in its place ----
+
+[[vk::image_format("unknown")]] RWTexture2D<float4> SceneInPlace : register(u0);
+
+// What the game's R11G11B10_FLOAT couldn't hold, before the depth of field or an upscaler spreads it: a blend with an alpha above 1 leaves negative
+// colors in the 16 bit scene. Only the pixels that need it are written.
+[numthreads(8, 8, 1)] void scene_cs(uint3 id : SV_DispatchThreadID) {
+   const float3 color = SceneInPlace[id.xy].rgb;
+   const float4 clean = GetOutput(color);
+   [branch] if (!all(color == clean.rgb)) // NaN too
+      SceneInPlace[id.xy] = clean;
 }

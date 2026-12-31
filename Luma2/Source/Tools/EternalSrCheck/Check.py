@@ -31,7 +31,7 @@ CORE = os.path.join(LUMA2, "Resources", "Global", "Shaders")
 FILE = "Luma_DoomEternal_SRInputs.hlsl"
 HEADERS = [os.path.join(LUMA2, "Source", "Games", "DOOM Eternal", name) for name in ("TaaInputs.hpp", "Engine.hpp")]
 EXECUTABLES = ("DOOMEternalx64vk.exe", os.path.join("doomSandBox", "DOOMSandBox64vk.exe"))
-ENTRIES = ("inputs_cs", "mask_cs", "exposure_cs", "output_cs")
+ENTRIES = ("inputs_cs", "mask_cs", "exposure_cs", "output_cs", "scene_cs")
 # The TAA's hash: the binding of its velocity target, history and color target in set 1. The second pair has the geometry's ids and the ghosting mask.
 TAAS = {"46621C16": (3, 4, 5), "06E5D9BB": (3, 4, 5), "83AC5FCA": (4, 5, 8), "6B872615": (4, 5, 8)}
 SETTINGS = (7, 13)
@@ -362,6 +362,45 @@ def check_output(ours):
     check("the output: all else is the upscaler's", np.array_equal(made[untouched][:, :3], clean[untouched]))
 
 
+def check_scene(ours):
+    """The scene before the depth of field and the upscaler, in its place: what isn't written is NaN here"""
+    texels = np.full((HEIGHT, WIDTH, 4), F32(0.3))
+    good = [[0, 0, 0], [0.5, 2, 300], [64512, 1, 0], [-0.0, 6e-8, 1]]
+    bad = [[-0.1, 0.2, 3], [1, -6e-8, 1], [1, 2, -3], [np.nan, 1, 2], [1, np.nan, 2], [1, 2, np.nan], [np.inf, 1, -np.inf], [65024, 0, 1]]
+    clean = [[0, 0.2, 3, 1], [1, 0, 1, 1], [1, 2, 0, 1], [0, 1, 2, 1], [1, 0, 2, 1], [1, 2, 0, 1], [64512, 1, 0, 1], [64512, 0, 1, 1]]
+    end = len(good) + len(bad)
+    texels.reshape(-1, 4)[:end, :3] = np.asarray(good + bad, F32)
+    written = ours["scene_cs"].run(COUNT, {}, {UAV: Spirv.Texture(texels)}, IDS).get(("image", UAV), np.full((COUNT, 4), np.nan))
+    check("the scene in its place: pixels in the format's range aren't written", np.isnan(written[:len(good)]).all() and np.isnan(written[end:]).all())
+    check("the scene in its place: negative and NaN give 0, infinity the largest, alpha 1", np.array_equal(written[len(good):end], np.asarray(clean, F32)), str(written[len(good):end].tolist()))
+
+
+def check_negative_taa(ours, games):
+    """The game's TAA takes a negative color below -2.1 for white, and it builds up in the history: why the scene is cleaned in front of it too"""
+    velocity, depth = np.zeros((HEIGHT, WIDTH, 2)), np.full((HEIGHT, WIDTH), 0.01)
+    negative = expand(np.full((HEIGHT, WIDTH, 3), -3.0))
+    clean = ours["scene_cs"].run(COUNT, {}, {UAV: Spirv.Texture(negative)}, IDS)["image", UAV].reshape(HEIGHT, WIDTH, 4)
+    for taa, game in games.items():
+        made = []
+        for scene in (negative, clean):
+            history = np.zeros((HEIGHT, WIDTH, 3), F32)
+            for _ in range(8):
+                history = run_game(game, taa, get_constants(), depth, velocity, Spirv.Texture(scene.astype(F32)), image(history))["image", (1, TAAS[taa][2])][:, :3].reshape(HEIGHT, WIDTH, 3)
+            made.append(history)
+        check(f"a negative scene stays black after 8 frames of {taa} once it's cleaned", (made[1] == 0).all() and made[0].min() > 0.5, f"{made[0].min():.2f} without")
+
+
+def check_negative_mask(ours):
+    """What blending leaves in 16 bit is black for the mask, also where the exposure takes it to the curve's pole"""
+    black, negative = np.zeros((HEIGHT, WIDTH, 3)), np.full((HEIGHT, WIDTH, 3), -0.25)
+    negative[:, ::2] = [-0.2, -3.0, 0.0]
+    for exposure in (1.0, 4.0):
+        for text, scene, opaque in (("scene", negative, black), ("opaque scene", black, negative)):
+            check(f"a negative {text} is black for the mask, exposure {exposure:.0f}", all((made == 0).all() for made in run_mask(ours, scene, opaque, exposure)))
+        for text, before, after in (("before", negative, black), ("after", black, negative)):
+            check(f"and {text} the depth of field, exposure {exposure:.0f}", all((made == 0).all() for made in run_mask(ours, black, black, exposure, before=before, after=after)))
+
+
 # ---- The C++ side, and all of it ----
 
 def read_weights(captures, output):
@@ -430,6 +469,12 @@ SHADER_MUTATIONS = {
     "negative output": ("color >= 0.0 ? min(color, 64512.0) : 0.0", "min(color, 64512.0)"),
     "infinite output": ("min(color, 64512.0)", "color"),
     "the output's alpha": ("64512.0) : 0.0, 1.0)", "64512.0) : 0.0, 0.0)"),
+    "a negative scene in the mask": ("   a = max(0.0, a);\n", ""),
+    "a negative opaque scene in the mask": ("   b = max(0.0, b);\n", ""),
+    "the scene in its place left as it is": ("if (!all(color == clean.rgb))", "if (false)"),
+    "the scene in its place without its NaN": ("if (!all(color == clean.rgb))", "if (any(color < clean.rgb) || any(color > clean.rgb))"),
+    "the scene in its place cleaned only where all of it is broken": ("if (!all(color == clean.rgb))", "if (!any(color == clean.rgb))"),
+    "all of the scene in its place written": ("if (!all(color == clean.rgb))", "if (true)"),
 }
 CODE_MUTATIONS = {
     "x and y swapped": ("return {Luma::Effects::SR::HaltonSequence(phase, 3), -Luma::Effects::SR::HaltonSequence(phase, 2)};", "return {Luma::Effects::SR::HaltonSequence(phase, 2), -Luma::Effects::SR::HaltonSequence(phase, 3)};"),
@@ -471,6 +516,8 @@ def check_shaders(ours, games, captures):
     check_captured_mask(ours, captures)
     check_exposure(ours)
     check_output(ours)
+    check_scene(ours)
+    check_negative_mask(ours)
 
 
 def take():
@@ -518,6 +565,7 @@ def main():
         ours = compile_ours(GAME, output)
         check_shaders(ours, games, arguments.captures)
         check_return(games)
+        check_negative_taa(ours, games)
         check_code(os.path.join(output, "code"), weights, executables)
         taken = take()
         for passed, name, detail in taken:

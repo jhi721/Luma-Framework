@@ -142,9 +142,10 @@ Texture2D<float4> EMDistortionMap : register(t17, space1);
 
 #include "Includes/ToneCurve.hlsl"
 
+// Not negative, as the game's R11G11B10_FLOAT: its own DLSS writes the 16 bit image itself, and can ring below 0
 float3 SampleScene(float2 uv)
 {
-   return ViewColorMap.SampleLevel(LinearClampSampler, uv, 0.0).rgb;
+   return max(0.0, ViewColorMap.SampleLevel(LinearClampSampler, uv, 0.0).rgb);
 }
 
 float GetSignedNoise(float2 uv)

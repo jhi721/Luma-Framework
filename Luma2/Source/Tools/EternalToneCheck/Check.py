@@ -499,6 +499,18 @@ def check_post_broken_input(ours):
                 check(f"Tonemap {tonemap}, mode {mode}, {case}: NaN, Inf, negative and huge light stay finite", np.isfinite(result).all() and result.min() >= 0, f"{result.min():.3f} to {result.max():.3f}")
 
 
+def check_post_negative_scene(ours):
+    """What the game's own DLSS can leave in 16 bit is black, as in the game's format, before the bloom and the exposure"""
+    negative = make_scene()
+    negative[::3, ::5, :3] = -5
+    negative[1::3, ::4, 1] = -0.02
+    black = np.maximum(negative, 0)
+    for tonemap in (0, 1):
+        for case in ("plain", "grading LUT", "double vision with blur", "aberration"):
+            shown, expected = (run(ours, get_post_constants(POST_CASES[case]), POST_TEXTURES | {4: Sampler(point=True), (1, 4): Texture(image)}, get_settings(ours, HDRTonemap=tonemap)) for image in (negative, black))
+            check(f"Tonemap {tonemap}, {case}: a negative scene is black", np.array_equal(shown, expected), f"largest difference {np.abs(shown - expected).max():.1e}")
+
+
 # ---- The final pass ----
 
 def make_gui():
@@ -813,7 +825,8 @@ MUTATIONS = {
     "the game's canvas isn't clipped": (LAST, "isExtended ? max(0.0, scene) : saturate(scene)", "max(0.0, scene)"),
     "infinite light left infinite": (PASS, "color = color > 1e6 ? 1e6 : color;", ""),
     "infinite light limited for the LUT alone": (PASS, "color = color > 1e6 ? 1e6 : color;", "", "color = lerp(color, ApplyColorGradingLUT", "color = lerp(color > 1e6 ? 1e6 : color, ApplyColorGradingLUT", "const bool isExtended = TONEMAP_TYPE >= 1;", "color = min(color, 1e6); const bool isExtended = TONEMAP_TYPE >= 1;"),
-    "NaN as bright light": (PASS, "color = color > 1e6 ? 1e6 : color;", "color = min(color, 1e6);"),
+    "NaN as bright light": (PASS, "color = color > 1e6 ? 1e6 : color;", "color = min(color, 1e6);", "max(0.0, ViewColorMap.SampleLevel(LinearClampSampler, uv, 0.0).rgb)", "ViewColorMap.SampleLevel(LinearClampSampler, uv, 0.0).rgb"),  # Either one is enough
+    "a negative scene": (PASS, "max(0.0, ViewColorMap.SampleLevel(LinearClampSampler, uv, 0.0).rgb)", "ViewColorMap.SampleLevel(LinearClampSampler, uv, 0.0).rgb"),
     "Contrast and Saturation swapped": (TONE, "LumaSettings.GameSettings.Contrast, LumaSettings.GameSettings.Saturation,", "LumaSettings.GameSettings.Saturation, LumaSettings.GameSettings.Contrast,"),
     "Contrast ignored": (TONE, "LumaSettings.GameSettings.Contrast,", "1.0,"),
     "Saturation ignored": (TONE, "LumaSettings.GameSettings.Saturation,", "1.0,"),
@@ -918,7 +931,7 @@ def check_all(pool, ours, games, shared_final=None):
     jobs += [(check_post_display_effects, (post, case)) for case in POST_CASES]
     jobs += [(check_display, (post, name, curve)) for name, curve in (("The menu's curve", MENU), ("The level's curve", LEVEL), ("Another game's curve", OTHER_GAME), ("A long toe", LONG_TOE))]
     jobs += [(check_infinite_light, (post, games[POST])), (check_contrast_and_saturation, (post,)), (check_final_sharpening, (final,)), (check_screenshot, (shots, games[SHOTS], final or shared_final, games[FINAL]))]
-    jobs += [(check_moving_curve, (post,)), (check_post_settings, (post, games[POST])), (check_post_broken_input, (post,)), (check_grading_lut, (post,)), (check_final_display, (final,))]
+    jobs += [(check_moving_curve, (post,)), (check_post_settings, (post, games[POST])), (check_post_broken_input, (post,)), (check_post_negative_scene, (post,)), (check_grading_lut, (post,)), (check_final_display, (final,))]
     jobs += [(check_final_vanilla, (final, games[FINAL], case)) for case in FINAL_CASES]
     jobs += [(check_video, (ours.get(name), games[name], name)) for name in (VIDEO, ADDITIVE)]
     jobs = [job for job in reversed(jobs) if job[1][0]]  # The long ones first

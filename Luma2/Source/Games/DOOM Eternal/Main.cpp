@@ -114,6 +114,8 @@ constexpr uint32_t TAA_PLAIN_CS[] = {0x46621C16, 0x06E5D9BB};
 constexpr uint32_t TAA_IDS_CS[] = {0x83AC5FCA, 0x6B872615}; // With the geometry's ids, against ghosts
 constexpr uint32_t NO_TAA_CS[] = {0x6A55AA44}; // In its place without anti-aliasing, and before the game's own DLSS
 // The first and the last pass of the depth of field, without and with a near field
+constexpr uint32_t REFRACTION_DOWNSAMPLE_CS[] = {0x69F99B0B, 0xB3D287C7};
+constexpr uint32_t REFRACTION_DOWNSAMPLE_MIPS_CS[] = {0x7E8C0E2C, 0x6CCC649C}; // With all of the mips in one pass
 constexpr uint32_t DOF_DOWNSAMPLE_CS[] = {0xADCDF5AC, 0xDA5F5B93};
 constexpr uint32_t DOF_COMPOSITE_CS[] = {0xA241053D, 0x9F90AABE};
 
@@ -149,7 +151,7 @@ constexpr uint32_t RECENT_PRESENTS = 3;
 std::atomic<bool> scene_has_taa = false; // Whether the last scene had the game's TAA. Stays while none is drawn.
 std::atomic<uint32_t> last_tonemap = UINT32_MAX / 2, last_video = UINT32_MAX / 2, last_taa = UINT32_MAX / 2, last_no_taa = UINT32_MAX / 2;
 
-constexpr uint32_t POST_PROCESS_TARGET = 18, FINAL_CANVAS = 3, COPY_SOURCE = 1, COPY_TARGET = 2, DOF_SCENE = 1, DOF_TARGET = 2; // All in set 1
+constexpr uint32_t POST_PROCESS_TARGET = 18, FINAL_CANVAS = 3, COPY_SOURCE = 1, COPY_TARGET = 2, DOF_SCENE = 1, DOF_TARGET = 2, TAA_SCENE = 2; // All in set 1
 constexpr uint32_t POST_PROCESS_EXPOSURE = 6; // In set 0
 constexpr size_t TONE_MAP_PARMS = 6; // Of the constants in set 1
 
@@ -167,7 +169,8 @@ struct
    DoomEternal::ExposureHistory<SceneExposure> history;
 } exposures;
 
-// The scene's R11G11B10_FLOAT kept no negative values. NaN gives 0 too: in the scene it would spread through the TAA's history and the bloom.
+// The scene's R11G11B10_FLOAT kept no negative values. NaN gives 0 too: in the scene it would spread through the TAA's history and the bloom. This limits
+// what is blended: what the blending leaves is CleanScene's.
 std::optional<std::vector<uint8_t>> PatchScene(ShaderStage stage, uint32_t hash, std::span<const uint8_t> code, std::span<const uint8_t>)
 {
    const uint32_t outputs = stage == ShaderStage::Pixel ? DoomEternal::GetSceneOutputs(hash) : 0;
@@ -384,6 +387,14 @@ Image DrawExposure(const Call& call)
    return drew ? Image(*exposure) : Image();
 }
 
+// What the game's R11G11B10_FLOAT couldn't hold, in place. Without the pass the scene stays as it is.
+template <uint32_t Binding>
+void CleanScene(const Call& call)
+{
+   if (const Image scene = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, Binding))
+      Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "DoomEternal_SRScene"_h, .outputs = {scene}, .groups = GetGroups(GetSize2D(scene))});
+}
+
 SrFallback DrawSuperResolution(const Call& call)
 {
    auto& game = *call.device_data->game;
@@ -456,6 +467,7 @@ DrawResult Taa(const Call& call)
    last_taa = 0;
    scene_has_taa = true;
    call.device_data->MarkPass(PassMarker::Taa);
+   CleanScene<TAA_SCENE>(call); // For the game's TAA too: it divides by 2 + 0.95 * the largest channel, so below -2.1 a color turns white
    if (!SR::IsActive())
    {
       game.jitter_phase = -1;
@@ -475,10 +487,11 @@ DrawResult Taa(const Call& call)
    return DrawResult::None;
 }
 
-DrawResult NoTaa(const Call&)
+DrawResult NoTaa(const Call& call)
 {
    last_no_taa = 0;
    scene_has_taa = false;
+   CleanScene<TAA_SCENE>(call);
    return DrawResult::None;
 }
 
@@ -490,9 +503,19 @@ bool CopyScene(const Call& call, const Image& scene, uint64_t name)
    return copy && Draw::Vulkan::DispatchCompute(call.command_buffer, {.name = "Luma Copy", .shader = "Copy_CS"_h, .inputs = {.sources = {&scene, 1}}, .outputs = {*copy}, .groups = GetGroups(size)});
 }
 
+// Glass and heat haze blur the scene between the transparents, with a history of their own. It divides by 4 + relative luminance.
+template <uint32_t Binding>
+DrawResult RefractionDownsample(const Call& call)
+{
+   CleanScene<Binding>(call);
+   return DrawResult::None;
+}
+
 // The depth of field's first pass. It blurs the scene in place, between the far and the near transparents: the reactive mask compares both sides of it.
+// Its layers are 16 bit in the game too, so it would spread a negative color, whatever draws after it.
 DrawResult DepthOfField(const Call& call)
 {
+   CleanScene<DOF_SCENE>(call);
    if (!SR::IsActive())
       return DrawResult::None;
    const Image scene = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, DOF_SCENE);
@@ -1008,7 +1031,7 @@ void Luma::Game::Init()
    // The scene, its history, what's behind the water and glass, reflections, bloom, the particles' light and the post process' target. Core's patch of the
    // shaders that write them as storage images keeps the format's range. The 3D ones (light scattering, sky) stay the game's.
    Resources::Upgrade::SetRules({.formats = {DXGI_FORMAT_R11G11B10_FLOAT}, .misdeclared_storage_shaders = {std::begin(COPY_CS), std::end(COPY_CS)}, .size_filters = Resources::Upgrade::SizeFilters::All});
-   for (const auto& [name, entry] : {std::pair{"DoomEternal_SRInputs", "inputs_cs"}, {"DoomEternal_SRMask", "mask_cs"}, {"DoomEternal_SRExposure", "exposure_cs"}, {"DoomEternal_SROutput", "output_cs"}})
+   for (const auto& [name, entry] : {std::pair{"DoomEternal_SRInputs", "inputs_cs"}, {"DoomEternal_SRMask", "mask_cs"}, {"DoomEternal_SRExposure", "exposure_cs"}, {"DoomEternal_SROutput", "output_cs"}, {"DoomEternal_SRScene", "scene_cs"}})
       Shaders::Files::AddCustom({.name = name, .file = "Luma_DoomEternal_SRInputs.hlsl", .target = "cs_5_0", .entry = entry});
    for (const auto name : {"doom_eternal_canvas", "doom_eternal_motion_vectors", "doom_eternal_output", "doom_eternal_exposure", "doom_eternal_reactive", "doom_eternal_reactivity_even", "doom_eternal_reactivity_odd", "doom_eternal_before_blur", "doom_eternal_after_blur"})
       DB::RegisterRuntimeTexture(name, DB::Invalidation::SwapchainResize | DB::Invalidation::Idle);
@@ -1040,6 +1063,8 @@ void Luma::Game::Init()
                                {FINAL_CS, Final},
                                {VIDEO, Video},
                                {VIDEO_ADDITIVE, DecodeVideo},
+                               {REFRACTION_DOWNSAMPLE_CS, RefractionDownsample<2>},
+                               {REFRACTION_DOWNSAMPLE_MIPS_CS, RefractionDownsample<4>},
                                {DOF_DOWNSAMPLE_CS, DepthOfField},
                                {DOF_COMPOSITE_CS, DepthOfFieldComposite},
                                {TAA_PLAIN_CS, Taa},
@@ -1065,6 +1090,8 @@ void Luma::Game::Init()
       {"TAA CS", SANDBOX_TAA_CS},
       {"No TAA CS", NO_TAA_CS},
       {"No TAA CS", SANDBOX_NO_TAA_CS},
+      {"Refraction Downsample CS", REFRACTION_DOWNSAMPLE_CS},
+      {"Refraction Downsample Mips CS", REFRACTION_DOWNSAMPLE_MIPS_CS},
       {"Depth of Field Downsample CS", DOF_DOWNSAMPLE_CS},
       {"Depth of Field Composite CS", DOF_COMPOSITE_CS},
       {"AO CS", AO_CS},
