@@ -149,10 +149,12 @@ constexpr std::array<uint32_t, 3> DEPTH_OF_FIELD_TAA = {0xA62D10A3, 0x1D9059D2, 
 constexpr std::array<uint32_t, 2> DEPTH_UPSAMPLE = {0x87E1729F, 0x1B6807AC};
 #endif
 
-// The scene's R11G11B10_FLOAT kept no negative values. NaN gives 0 too: in the scene it would spread through the TAA's history and the bloom.
+// The scene's R11G11B10_FLOAT kept no negative values. NaN gives 0 too: in the scene it would spread through the TAA's history and the bloom. This is
+// what the shaders write, not what the blending makes of it: an alpha above 1 still leaves negative colors ("CleanScene").
 std::optional<std::vector<uint8_t>> ClampScene(uint32_t hash, std::span<const uint8_t> code)
 {
-   return Wolfenstein2::DrawsToScene(hash) ? Shaders::Patching::ClampOutput0(code, Shaders::Patching::OutputClamp::Floor) : std::nullopt;
+   const uint32_t outputs = Wolfenstein2::GetSceneOutputs(hash);
+   return outputs != 0 ? Shaders::Patching::ClampOutput0(code, Shaders::Patching::OutputClamp::Floor, 0xF, outputs) : std::nullopt;
 }
 
 std::optional<std::vector<uint8_t>> PatchScene(ShaderStage stage, uint32_t hash, std::span<const uint8_t> code, std::span<const uint8_t>)
@@ -837,6 +839,12 @@ bool IsHistoryLost(uint64_t last_frame, uint64_t frame)
    return last_frame == 0 || frame - last_frame > Wolfenstein2::MAX_FRAME_GAP;
 }
 
+// What the game's R11G11B10_FLOAT couldn't hold, in place, over `size`. An image that shaders can't write stays as it is.
+void CleanScene(const Call& call, const Image& scene, Math::uint2 size)
+{
+   Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "Wolfenstein2_SRColor"_h, .outputs = {scene}, .groups = GetGroups(size)});
+}
+
 // FSR's, XeSS's and Luma TAA's reactive mask, of a scene of `size`. Null if it couldn't be drawn.
 Image DrawReactiveMask(const Call& call, const TaaImages& images, Wolfenstein2::TaaInputs constants, const Image& exposure, const Image& motion_vectors, Math::uint2 size, VkImage depth_of_field_scene)
 {
@@ -986,6 +994,7 @@ SrFallback DrawSuperResolution(const Call& call, const SceneInputs& scene, VkIma
    if (!output)
       return SrFallback::Failed;
 
+   CleanScene(call, images.scene, scene.render_size);
    const Image mask = DrawsMask(call.device) ? DrawReactiveMask(call, images, scene.constants, exposure, scene.motion_vectors, scene.render_size, depth_of_field_scene) : Image();
    if (UsesMask(call.device))
    {
@@ -1080,13 +1089,19 @@ DrawResult WaterVertices(const Call& call)
    return Draw::Vulkan::DrawOriginal(call, {&change, 1}) ? DrawResult::Replaced : DrawResult::None;
 }
 
-// It blurs the scene that the TAA reads next: keeps what the reactive mask compares from before it
+// It blurs the scene that the TAA reads next: cleans it first, else a negative color spreads, and keeps what the reactive mask compares from before it
 DrawResult DepthOfField(const Call& call)
 {
-   if (!SR::IsActive() || !DrawsMask(call.device))
+   if (!SR::IsActive())
       return DrawResult::None;
    auto& game = *call.device_data->game;
    const Image scene = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Pixel, 1, 1);
+   if (scene)
+   {
+      CleanScene(call, scene, GetSize2D(scene)); // All of it: at any scale the scene is a part
+   }
+   if (!DrawsMask(call.device))
+      return DrawResult::None;
    game.depth_of_field_scene = scene.image;
    const auto copy = scene ? GetTexture(call.device, "wolfenstein2_scene_copy"_h, GetSize2D(scene), scene.format) : std::nullopt;
    game.has_scene_copy = copy && Draw::Vulkan::Copy(call.command_buffer, scene, *copy);
@@ -1713,7 +1728,7 @@ void Luma::Game::Init()
 
    using File = std::pair<std::string_view, std::vector<std::pair<std::string_view, std::string_view>>>; // Its passes: name, entry
    for (const auto& [file, passes] : {File{"Luma_Wolfenstein2_AO.hlsl", {{"Wolfenstein2_AOInputs", "inputs_cs"}, {"Wolfenstein2_AOApply", "apply_cs"}}},
-           File{"Luma_Wolfenstein2_SRInputs.hlsl", {{"Wolfenstein2_SRInputs", "inputs_cs"}, {"Wolfenstein2_SRMask", "mask_cs"}, {"Wolfenstein2_SRExposure", "exposure_cs"}, {"Wolfenstein2_SROutput", "output_cs"}, {"Wolfenstein2_SRScaled", "scaled_cs"}, {"Wolfenstein2_SRBlur", "blur_cs"}, {"Wolfenstein2_SRTiles", "tiles_cs"}, {"Wolfenstein2_SRHistory", "history_cs"}}},
+           File{"Luma_Wolfenstein2_SRInputs.hlsl", {{"Wolfenstein2_SRInputs", "inputs_cs"}, {"Wolfenstein2_SRMask", "mask_cs"}, {"Wolfenstein2_SRColor", "color_cs"}, {"Wolfenstein2_SRExposure", "exposure_cs"}, {"Wolfenstein2_SROutput", "output_cs"}, {"Wolfenstein2_SRScaled", "scaled_cs"}, {"Wolfenstein2_SRBlur", "blur_cs"}, {"Wolfenstein2_SRTiles", "tiles_cs"}, {"Wolfenstein2_SRHistory", "history_cs"}}},
            File{"Luma_Wolfenstein2_Hudless.hlsl", {{"Wolfenstein2_Hudless", "hudless_cs"}}}})
    {
       for (const auto& [name, entry] : passes)

@@ -1,6 +1,6 @@
 // Wolfenstein II, what Luma draws around an upscaler in place of the game's TAA: "inputs_cs", the motion vectors of the whole screen and the TAA's
-// second target, that the motion blur reads; "mask_cs", the reactive mask; "exposure_cs", the exposure; "output_cs", the upscaler's image into the
-// game's own target.
+// second target, that the motion blur reads; "color_cs", the scene without what the upscalers can't read; "mask_cs", the reactive mask;
+// "exposure_cs", the exposure; "output_cs", the upscaler's image into the game's own target.
 // Below 100% the scene fills only "ResolutionScale" of its targets and of their UV. The motion vectors ("scaled_cs", with the depth) and the mask are
 // of the scene's size then, and what the motion blur reads is made for the whole output, as at 100%: "blur_cs" is the TAA's second target, "tiles_cs"
 // the map of the largest vectors, which the game makes before its TAA. "history_cs" is the upscaler's image at the scene's size, in the game's
@@ -182,8 +182,8 @@ RWTexture2D<float2> TilesOutput : register(u0);
 float GetReactivity(uint2 pixel, float depth)
 {
    const float exposure = ExposureMap.Load(int3(0, 0, 0));
-   const float3 scene = SceneMap.Load(int3(pixel, 0)) * exposure;
-   const float3 opaque = OpaqueMap.Load(int3(pixel, 0)) * exposure;
+   const float3 scene = max(0.0, SceneMap.Load(int3(pixel, 0))) * exposure; // Never near -1, the pole below
+   const float3 opaque = max(0.0, OpaqueMap.Load(int3(pixel, 0))) * exposure;
    const float reactivity = saturate(max3(abs(scene / (1.0 + scene) - opaque / (1.0 + opaque))) * ReactiveParams.x);
    return depth >= 1.0 ? 0.0 : reactivity;
 }
@@ -247,16 +247,28 @@ RWTexture2D<float> ExposureOutput : register(u0);
    ExposureOutput[uint2(0, 0)] = exposure >= 0.0 ? clamp(exposure, 1e-5, 65504.0) : 1.0;
 }
 
-// ---- The upscaler's image ----
+// ---- The scene before the upscaler, and its image ----
 
-Texture2D<float4> Upscaled : register(t0);
 RWTexture2D<float4> SceneOutput : register(u0);
 
 // Linear, with highlights far above 1. Upscalers ring below 0, and a NaN would never leave the bloom and the exposure. RCAS is in the final pass.
 float4 SanitizeScene(float3 color)
 {
-   return float4(color >= 0.0 ? min(color, 64512.0) : 0.0, 1.0); // The game's own format ended there
+   return float4(color >= 0.0 ? min(color, 64512.0) : 0.0, 1.0); // The largest blue of the game's own format, whose red and green end at 65024
 }
+
+// The scene in place. The game's own format stopped the blending at 0, the 16 bit one keeps the negative colors that an alpha
+// above 1 leaves, and the upscalers keep them in their history. Only the pixels that need it are written.
+[numthreads(8, 8, 1)] void color_cs(uint3 id : SV_DispatchThreadID) {
+   const float3 color = SceneOutput[id.xy].rgb;
+   const float4 clean = SanitizeScene(color);
+   [branch] if (!all(color == clean.rgb)) // NaN too
+   {
+      SceneOutput[id.xy] = clean;
+   }
+}
+
+Texture2D<float4> Upscaled : register(t0);
 
 [numthreads(8, 8, 1)] void output_cs(uint3 id : SV_DispatchThreadID) {
    SceneOutput[id.xy] = SanitizeScene(Upscaled.Load(int3(id.xy, 0)).rgb);

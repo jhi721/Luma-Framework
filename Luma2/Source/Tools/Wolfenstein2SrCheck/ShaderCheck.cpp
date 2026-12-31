@@ -1,4 +1,4 @@
-// Which of Wolfenstein II's shaders ScaledShaders.hpp changes, of all four sets. Writes them for the validator. Built and run by Check.py.
+// Which of Wolfenstein II's shaders ScaledShaders.hpp changes, of all five sets. Writes them for the validator. Built and run by Check.py.
 // Usage: ShaderCheck.exe <folder of "<hash>.<stage>.spv"> <folder for the changed ones>. Exit code: the failures.
 #include <algorithm>
 #include <bit>

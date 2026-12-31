@@ -195,6 +195,8 @@ float3 GetSkyScattering(float2 uv, float depth, float viewDepth)
    {
       color = color * localScattering.w + localScattering.rgb;
    }
+   // The range that Core keeps for the game's shader, whose targets are declared as R11G11B10_FLOAT. These aren't.
+   color = color >= 0.0 ? min(color, 65024.0) : 0.0; // NaN too
    Target0[id.xy] = float4(color, 1.0);
    Target1[id.xy] = float4(color, 1.0);
 }
