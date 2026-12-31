@@ -1,27 +1,18 @@
 // DOOM (2016), the tonemap: chromatic aberration, bloom, exposure and vignette, the full screen effects (power ups, overlays, visions), the
 // grade by luminance range, and a per channel Hable curve that goes on to 1.49 and was clipped at 1. Its math is the game's, with HDR added
 // after the grade. The game has it as a pixel and as a compute shader ("r_asyncPostProcess"): define COMPUTE as 0 or 1 before this.
-// "Luma_DOOM_Tonemap.hlsl" is the same pass drawn by Luma: with LUMA_PASS 1 the bindings are its own, and the effects whose textures need
-// samplers of the game's are left out (Main.cpp leaves those frames to the game's draw).
 #ifndef DOOM_2016_TONEMAP_PASS_HLSL
 #define DOOM_2016_TONEMAP_PASS_HLSL
 
 #include "Includes/Common.hlsl"
 #include "Includes/Tonemap/GammaCanvasDisplayMap.hlsl"
 
-// Luma's pass has the game's two buffers as one, and then its own row
-#if LUMA_PASS
-#define TONEMAP_HIGH_CB b0
-#define LOW_ROW(row, luma_row) packoffset(c##luma_row)
-#elif COMPUTE
+#if COMPUTE
 #define TONEMAP_HIGH_CB b0
 #define TONEMAP_LOW_CB b1
 #else
 #define TONEMAP_HIGH_CB b2
 #define TONEMAP_LOW_CB b3
-#endif
-#if !LUMA_PASS
-#define LOW_ROW(row, luma_row) packoffset(c##row)
 #endif
 
 cbuffer freqHigh_ubo : register(TONEMAP_HIGH_CB)
@@ -60,22 +51,17 @@ cbuffer freqHigh_ubo : register(TONEMAP_HIGH_CB)
    float4 ColorCorrectionShadowScale : packoffset(c30);
    float4 ColorCorrectionCurve0 : packoffset(c31);
    float4 ColorCorrectionCurve1 : packoffset(c32);
-#if !LUMA_PASS
 }
 
 cbuffer freqLow_ubo : register(TONEMAP_LOW_CB)
 {
-#endif
-   float4 ResolutionScale : LOW_ROW(0, 33);
-   float4 RenderMode : LOW_ROW(1, 34); // x: 0 normal, 2 with lens reflections
-   float4 Time : LOW_ROW(2, 35);
-   float4 InverseMvpMatrixX : LOW_ROW(3, 36);
-   float4 InverseMvpMatrixY : LOW_ROW(4, 37);
-   float4 InverseMvpMatrixZ : LOW_ROW(5, 38);
-   float4 InverseMvpMatrixW : LOW_ROW(6, 39);
-#if LUMA_PASS
-   float4 ExposureScale : packoffset(c40); // x: the vertex shader's factor of the exposure, 1 for the compute shader
-#endif
+   float4 ResolutionScale : packoffset(c0);
+   float4 RenderMode : packoffset(c1); // x: 0 normal, 2 with lens reflections
+   float4 Time : packoffset(c2);
+   float4 InverseMvpMatrixX : packoffset(c3);
+   float4 InverseMvpMatrixY : packoffset(c4);
+   float4 InverseMvpMatrixZ : packoffset(c5);
+   float4 InverseMvpMatrixW : packoffset(c6);
 }
 
 PASS_TEXTURE(PostDistortionMap, 4, 3)
@@ -84,7 +70,6 @@ PASS_TEXTURE(BloomMap, 6, 5)
 PASS_TEXTURE(FlaresMap, 7, 6)
 PASS_TEXTURE(BloomDustMap, 8, 7)
 PASS_TEXTURE(LensVignettingMap, 9, 8)
-#if !LUMA_PASS
 PASS_TEXTURE(FlowVariation, 10, 9)
 PASS_TEXTURE(PowerUpPulse, 11, 10)
 PASS_TEXTURE(ScreenOverlayTex2, 12, 11)
@@ -94,7 +79,6 @@ PASS_TEXTURE(OutlinesMap, 15, 14)
 PASS_TEXTURE(ViewDepthMap, 16, 15)
 PASS_TEXTURE(CacodemonColorMap, 17, 16)
 PASS_TEXTURE(CacodemonDistortionMap, 18, 17)
-#endif
 
 // ====================== The game's effects, before the grade ======================
 
@@ -104,7 +88,6 @@ float3 SampleScene(float2 uv)
    return max(0.0, SAMPLE(SceneMap, ClampToScaled(uv, ResolutionScale.xy, RenderPositionToViewTexture.zw)).rgb);
 }
 
-#if !LUMA_PASS
 float4 SRGBToLinearApprox(float4 color)
 {
    return color * (color * (color * 0.305306017 + 0.682171106) + 0.0125228781);
@@ -211,7 +194,6 @@ float3 ApplyWaveVision(float3 color, float2 pixel, float2 distortedUV)
    const float noise = saturate(2.0 * (depthNoise - 0.5) + 2.0 * (heightNoise - 0.5));
    return lerp(color, outlines, saturate(outlines.r * 2.0)) + waveColor.rgb * wave * (waveColor.a * noise) * GbfVisionPingRange.w;
 }
-#endif
 
 // ====================== The tone curve ======================
 
@@ -305,22 +287,8 @@ float3 DisplayMap(float3 code, float3 c, float gamma)
    return linear_to_gamma(max(0.0, color), GCT_NONE); // The "max" also turns NaN into 0
 }
 
-// A 4x4 Bayer matrix, 0 to 15
-float GetBayer(uint2 pixel)
-{
-   static const uint2 BAYER = uint2(2068378560u, 1500172770u);
-   const uint2 cell = pixel & 3u;
-   return float((BAYER[cell.y >> 1u] >> ((cell.x + (cell.y & 1u) * 4u) * 4u)) & 15u);
-}
-
-// Luma's canvas for the game's image, if that is in R11G11B10_FLOAT. A 16 bit one doesn't need it.
-float3 DitherGameCanvas(float3 canvas, uint2 pixel)
-{
-   return TONEMAP_TYPE >= 1 && LumaSettings.GameSettings.Dithering > 0.5 && LumaSettings.GameSettings.PackedCanvas > 0.5 ? DitherCanvas(canvas, (GetBayer(pixel) + 0.5) / 16.0) : canvas;
-}
-
 // "uv": the pixel's, in the scene's targets. "worldPixel": the position the visions rebuild the world's from.
-// "vanilla": the game's output. "canvas": Luma's (see "Includes/Common.hlsl"), dithered for the game's image but in Luma's pass.
+// "vanilla": the game's output. "canvas": Luma's (see "Includes/Common.hlsl"), dithered for the game's image.
 void TonemapPass(float exposure, float2 uv, uint2 pixel, float2 worldPixel, out float3 vanilla, out float3 canvas)
 {
    const float2 unscaledUV = uv / ResolutionScale.xy;
@@ -340,7 +308,7 @@ void TonemapPass(float exposure, float2 uv, uint2 pixel, float2 worldPixel, out 
    const float3 flares = SAMPLE(FlaresMap, uv).rgb * ColorCorrection.z;
    const float vignette = 1.0 - pow(radius, ChromaticAberrationVignette.w) / radius * ChromaticAberrationVignette.z * LumaSettings.GameSettings.VignetteIntensity;
    const float2 distortedUV = uv / ResolutionScale.xy;
-   const float3 lensDirt = SAMPLE_REPEATED(BloomDustMap, distortedUV * 1.4 * float2(1.0, TonemapParms.z)).rgb;
+   const float3 lensDirt = SAMPLE(BloomDustMap, distortedUV * 1.4 * float2(1.0, TonemapParms.z)).rgb;
    if (RenderMode.x == 2.0)
    {
       const float2 centered = unscaledUV - 0.5;
@@ -356,7 +324,6 @@ void TonemapPass(float exposure, float2 uv, uint2 pixel, float2 worldPixel, out 
    color = (color * TonemapParms.x + bloom * TonemapParms.y) * exposure * LumaSettings.GameSettings.Exposure;
    color = RenderMode.x == 0.0 ? lerp(color, VignetteColor.rgb, 1.0 - vignette) : color * vignette;
 
-#if !LUMA_PASS // As in "Doom::CanDrawTonemap"
    if (PowerUpScreen.w != 0.0)
    {
       color = ApplyPowerUp(color, unscaledUV, distortedUV);
@@ -393,7 +360,6 @@ void TonemapPass(float exposure, float2 uv, uint2 pixel, float2 worldPixel, out 
       const float2 interferenceUV = uv * 1.3 + floor(Time.x * float2(15.0, 20.0)) * 0.3;
       color = lerp(color, SAMPLE(EmDistortionMap, interferenceUV).rgb, saturate(EmInterference.x)) * float3(1.0, 0.2, 0.1);
    }
-#endif
    if (DoubleVision.x > 0.0)
    {
       // Reads the scene again, so without what is above, the exposure included
@@ -436,10 +402,7 @@ void TonemapPass(float exposure, float2 uv, uint2 pixel, float2 worldPixel, out 
    {
       // Both keep the game's color from before its clip. SDR turns the clip into a rolloff, HDR gives the highlights their light back.
       color = min(color, 1e6); // An infinite channel would make the curve NaN
-      canvas = DisplayMap(EncodeGrade(ToneCurve(color), gamma), color, gamma);
-#if !LUMA_PASS
-      canvas = DitherGameCanvas(canvas, pixel);
-#endif
+      canvas = DitherGameCanvas(DisplayMap(EncodeGrade(ToneCurve(color), gamma), color, gamma), pixel, LumaSettings.GameSettings.PackedCanvas);
    }
 }
 

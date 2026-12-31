@@ -5,7 +5,7 @@
 The folder has the game's shaders as decompiled by spirv-cross (F600527E.hlsl, 49CBC37F.hlsl, and the compute ones, CB514BD3.hlsl and
 D57DFEB6.hlsl, with their .spv), the SPIR-V of the UI's that show the last image (LAST_IMAGE_UI's hashes), of the videos (VIDEOS) and of the outlines (OUTLINES), and "live": what the two passes read and wrote in
 the game, saved by the dev MCP. Each file is from another frame. VULKAN_SDK: for dxc.
-CanvasCheck.cpp has the C++ side: the 16 bit canvas, the videos' mark and the shaders that are clamped. Needs Visual Studio."""
+CanvasCheck.cpp has the C++ side: the shaders that are clamped and the videos' mark. Needs Visual Studio."""
 import argparse
 import json
 import os
@@ -68,8 +68,8 @@ def compile_all(folder, output):
     files = {file.split("_")[0]: os.path.join(GAME, file) for file in os.listdir(GAME)}
     sources |= {name: files[name] for name in (*LAST_IMAGE_UI, *VIDEOS, *OUTLINES, "Copy")}
     # Luma's own passes, as Core compiles them
-    own = {"luma_final": "Luma_DOOM_Final.hlsl", "luma_final_cs": "Luma_DOOM_Final.hlsl", "luma_tonemap": "Luma_DOOM_Tonemap.hlsl", "luma_tonemap_cs": "Luma_DOOM_Tonemap.hlsl", "luma_dither": "Luma_DOOM_Tonemap.hlsl"}
-    sources |= {name: os.path.join(GAME, file) for name, file in own.items()}
+    own = {"luma_final": os.path.join(GAME, "Luma_DOOM_Final.hlsl"), "luma_final_cs": os.path.join(GAME, "Luma_DOOM_Final.hlsl"), "luma_smaa": os.path.join(GAME, "Luma_DOOM_SMAAResult.ps_5_0.hlsl"), "core_rcas": os.path.join(CORE, "Core", "Luma_RCAS_PS.hlsl")}
+    sources |= own
     for name, file in (("game_tonemap", "F600527E.hlsl"), ("game_final", "49CBC37F.hlsl"), ("game_tonemap_cs", "CB514BD3.hlsl"), ("game_final_cs", "D57DFEB6.hlsl")):
         with open(os.path.join(folder, file)) as source:
             text = source.read()
@@ -84,7 +84,7 @@ def compile_all(folder, output):
         shifts = ["-fvk-s-shift", "32", "all"] if name == "composition" else []
         if name in own:
             shifts = ["-fvk-b-shift", str(CBUFFER), "0", "-fvk-s-shift", "64", "all", "-fvk-u-shift", str(UAV), "all", "-fspv-use-unknown-image-format", "-D", f"COMPUTE={int(name.endswith('_cs'))}"]
-        entry = "dither_ps" if name == "luma_dither" else "main"
+        entry = "sharpen_ps" if name == "core_rcas" else "main"
         for development in (0, 1):
             command = [dxc, "-T", "cs_6_0" if name.endswith("_cs") else "ps_6_0", "-E", entry, "-HV", "2018", "-O3", "-spirv", "-fspv-target-env=vulkan1.0", *shifts, "-I", GAME, "-I", CORE, source, "-Fo", os.path.join(output, name + "1" * development)]
             command += [] if name.startswith("game_") else ["-WX"]
@@ -275,9 +275,8 @@ def check_interface(shaders):
         image = next(slot for slot, kind in theirs.items() if isinstance(kind, tuple) and kind[0] == "storage image")
         same = mine.pop(image, None) == ("storage image", 0) and theirs.pop(image) != ("storage image", 0) and theirs == mine
         check(f"{name}: the game's bindings and group size, an image of any format, and Luma's settings in set 7", same and settings is not None and game.local_size == ours.local_size, f"{len(mine)} + 2, {ours.local_size}")
-    for name, slot in (("luma_tonemap_cs", UAV + 1), ("luma_final_cs", UAV)):
-        image = shaders[name].bindings().get((0, slot))
-        check(f"{name}: writes the game's image without a format", image == ("storage image", 0), str(image))
+    image = shaders["luma_final_cs"].bindings().get((0, UAV))
+    check("luma_final_cs: writes an image of any format", image == ("storage image", 0), str(image))
 
 
 def compute_inputs(position):
@@ -804,7 +803,7 @@ def check_hudless(shaders, mod):
     x, y = np.floor(random.random(count) * 640).astype(F32), np.floor(random.random(count) * 360).astype(F32)
     position = [x + F32(0.5), y + F32(0.5), F32(0.5), F32(1)]
     without_ui = (Spirv.Texture(ui).sample(position[0] / 640, position[1] / 360) == 0).all(-1)
-    same, covers, equal = True, True, True
+    same, covers = True, True
     for mode in (0, 1, 2, 3):
         for gamma, blind, grain, sharpening in ((1, 0, 0.1, 1), (1.2, 0, 0, 0), (0.8, 1, 0.1, 1), (1, 3, 0.1, 1)):
             high = np.array([[640, 360, 1 / 640, 1 / 360], [gamma] * 4, [blind, 0, 0, grain]], F32).tobytes()
@@ -816,103 +815,46 @@ def check_hudless(shaders, mod):
                     presented = image(shaders["final" + stage].run(count, {0: high, 1: low, SETTINGS: mod.settings("final" + stage, **settings)}, {2: canvas, 3: Spirv.Texture(ui)}, inputs))
                     # As Main.cpp draws it: the two buffers as one, and no texture for the UI, which reads zero
                     hudless = image(shaders["luma_final" + stage].run(count, {CBUFFER: high + low, SETTINGS: mod.settings("luma_final" + stage, **settings)}, {2: canvas, 3: Spirv.Texture(np.zeros((1, 1, 4), F32))}, inputs))
-                    # The presented image is this shader's too when it reads Luma's canvas
-                    luma = image(shaders["luma_final" + stage].run(count, {CBUFFER: high + low, SETTINGS: mod.settings("luma_final" + stage, **settings)}, {2: canvas, 3: Spirv.Texture(ui)}, inputs))
-                    equal &= np.array_equal(presented, luma)
                     same &= np.array_equal(presented[without_ui], hudless[without_ui])
                     covers &= np.mean((presented != hudless).any(-1)[~without_ui]) > 0.9
                     runs += 1
     check("hudless: the presented image to the bit where there is no UI, grain and dither included, as a pixel and a compute shader", same and 0.5 < without_ui.mean() < 0.95, f"{runs} runs, {without_ui.mean():.0%} of the pixels")
     check("hudless: another image where there is UI", covers)
-    check("luma_final: the final pass drawn by Luma is the game's replaced one to the bit, UI included", equal)
 
 
 # ---- The 16 bit canvas ----
 
-def run_luma_tonemap(shaders, mod, count, constants, textures, position, exposure, stage="", **settings):
-    """As Main.cpp draws it: the 16 bit canvas, the game's target 1, and its target 0 (not in the compute one). The exposure is the texture's 2
-    times the vertex shader's factor. Every texture clamps, as Luma's sampler does."""
-    name = "luma_tonemap" + stage
-    row = np.array([1 if stage else exposure / 2, 0, 0, 0], F32).tobytes()
-    buffers = {CBUFFER: constants[2] + constants[3] + row, SETTINGS: mod.settings(name, **settings)}
-    sources = {slot: Spirv.Texture(textures[slot].texels) for slot in range(4, 10)} | {2: Spirv.Texture(np.full((2, 2, 4), F32(exposure if stage else 2)))}
-    if stage:
-        output = shaders[name].run(count, buffers, sources, compute_inputs(position))
-        return opaque(name, output["image", UAV]), opaque(name, output["image", UAV + 1]), None
-    output = shaders[name].run(count, buffers, sources, position)
-    canvas = opaque(name, output[0])
-    # The second pass reads the canvas' texel at its own pixel
-    at = PerPixel(canvas.astype(np.float16).astype(F32))
-    return canvas, opaque("luma_dither", shaders["luma_dither"].run(count, {SETTINGS: mod.settings("luma_dither", **settings)}, {0: at}, position)[0]), opaque(name, output[1])
+def run_tonemap(shaders, mod, count, constants, textures, position, exposure, **settings):
+    """The game's target 1"""
+    output = shaders["tonemap"].run(count, {**constants, SETTINGS: mod.settings("tonemap", **settings)}, textures, position, {2: [F32(exposure), F32(0), F32(0), F32(1)]})
+    return opaque("tonemap", output[1])
 
 
-class PerPixel:
-    """A texture that gives each pixel its own texel"""
-
-    def __init__(self, colors):
-        self.colors = np.concatenate([colors, np.ones((len(colors), 1), F32)], -1)
-
-    def fetch(self, _x, _y):
-        return self.colors
-
-
-# In effects that Luma's pass draws, by rows of cb 2, and those it leaves to the game (Doom::CanDrawTonemap)
-DRAWN = {"none": {}, "double vision": {22: [.6] * 4}, "desaturate": {23: [1] * 4}, "fade": {24: [1, .5, .1, .4]}, "contrast": {3: [1, 0, 1, 1.3]}, "ranges": {3: [3, 0, 1, 1]},
-         "grade": {25: [2, -.1, 1, -.5], 26: [.8, .1, .2, 0], 27: [1.2, -.1, -.1, 0], 28: [.1, .2, .3, .01], 29: [.1, .1, .1, .01], 30: [.8, .8, .8, .01]}}
-LEFT = {"power up": {6: [1, .5, .2, .7], 8: [.4] * 4}, "overlay 2": {9: [1, 1, .8, 0]}, "overlay 1": {11: [1, 1, .8, 0]}, "demon vision": {13: [1, 1, 0, 0]}, "infrared": {14: [1] * 4, 15: [.7] * 4, 16: [10, 20, 30, 1], 17: [900, 500, 2000, 2], 18: [.6] * 4},
-        "augmented": {20: [1] * 4}, "interference": {21: [.5] * 4}}
-
-
-def check_canvas_passes(shaders, mod, buffers, live, step):
-    """The tonemap drawn by Luma against the game's one with Luma's shader, which it replaces"""
+def check_smaa_result(shaders, mod):
+    """Luma's SMAA to the game's target: Core's RCAS, dithered like the tonemap's canvas if the target isn't upgraded"""
+    width, height, peak = 48, 32, (1000 / 203) ** (1 / 2.2)
+    x, y, position = grid(width, height, 1)
     random = np.random.default_rng(6)
-    count = 4096
-    textures = {i: Spirv.Texture(random.random((32, 32, 4), F32) * (4 if i in (5, 6, 7) else 1), (i in (8, 10, 14, 18),) * 2) for i in range(4, 19)}
-    position = [np.floor(random.random(count) * 640).astype(F32) + F32(0.5), np.floor(random.random(count) * 360).astype(F32) + F32(0.5), F32(0.5), F32(1)]
-    base = np.frombuffer(buffers[2], F32).reshape(-1, 4).copy()
-    base[0], base[1], base[4] = [0, 0, 1 / 640, 1 / 360], [0.02, 2, 0.5, 3], [0.9, 0.1, 0.5625, 0.5]
-    low = np.frombuffer(buffers[3], F32).reshape(-1, 4).copy()
-    worst, steps, flips, compute, compute_flips, left = 0, 0, [], [0, 0], [], []
+    image = np.full((height + 1, width + 1, 4), 100, F32)  # The last row and column are outside of the size in the constants: nothing may read them
+    image[:height, :width, :3] = random.random((height, width, 3)) ** 2 * peak
+    image[:8, :8, :3], image[:height, :width, 3] = 0, random.random((height, width))
+    textures = {0: Spirv.Texture(image)}
 
-    def compare(constants, textures, position, count, exposure, **settings):
-        replaced = {d: shaders["tonemap"].run(count, {**constants, SETTINGS: mod.settings("tonemap", dithering=d, PackedCanvas=1, **settings)}, textures, position, {2: [F32(exposure), F32(0), F32(0), F32(1)]}) for d in (0, 1)}
-        canvas, target, vanilla = run_luma_tonemap(shaders, mod, count, constants, textures, position, exposure, dithering=1, PackedCanvas=1, **settings)
-        difference = max(np.abs(canvas - replaced[0][1][:, :3]).max(), np.abs(vanilla - replaced[0][0][:, :3]).max())
-        theirs = replaced[1][1][:, :3]
-        size = np.exp2(np.floor(np.log2(np.maximum(theirs, 2.0 ** -14))) - np.array([6, 6, 5]))
-        apart = np.abs(quantize(target) - quantize(theirs)) / size
-        return difference, apart
+    def run(name, sharpness, packed=0, **settings):
+        buffers = {CBUFFER: np.array([width, height, sharpness, peak, packed, 0, 0, 0], F32).tobytes()}
+        output = shaders[name].run(len(x), buffers | ({} if name == "core_rcas" else {SETTINGS: mod.settings(name, **settings)}), textures, position)[0]
+        return output[:, :3] if name == "core_rcas" else opaque(name, output)
 
-    for name, rows in (DRAWN | LEFT).items():
-        for mode in (0, 2) if name == "none" else (0,):
-            for scale in (1.0, 0.7) if name in ("none", "double vision") else (1.0,):
-                high = base.copy()
-                for row, value in rows.items():
-                    high[row] = value
-                low[0], low[1] = [scale, scale, 1 / scale, 1 / scale], mode
-                constants = {2: high.tobytes(), 3: low.tobytes()}
-                difference, apart = compare(constants, textures, position, count, 0.1 if name in LEFT else 1.3)
-                if name in LEFT:
-                    left.append((name, difference))
-                    continue
-                worst, steps = max(worst, difference), max(steps, apart.max())
-                if name != "ranges":  # A debug view, dithered now
-                    flips.append(np.mean(apart > 0))
-                canvas, target, _ = run_luma_tonemap(shaders, mod, count, constants, textures, position, 1.3, dithering=1, PackedCanvas=1)
-                ours = run_luma_tonemap(shaders, mod, count, constants, textures, position, 1.3, "_cs", dithering=1, PackedCanvas=1)
-                compute[0] = max(compute[0], np.abs(ours[0] - canvas).max())
-                compute[1] = max(compute[1], (np.abs(quantize(ours[1]) - quantize(target)) / np.exp2(np.floor(np.log2(np.maximum(target, 2.0 ** -14))) - np.array([6, 6, 5]))).max())
-                compute_flips.append(np.mean(quantize(ours[1]) != quantize(target)))
-    check("luma_tonemap: the canvas and the game's target 0 are the replaced shader's, in each effect that Luma draws", worst < 2e-3, f"largest difference {worst:.1e} (the lens dirt is filtered by hand)")
-    check("luma_tonemap: the game's target 1 is the replaced shader's, but for a step of its format where the 16 bit one rounds", steps <= 2.01 and max(flips) < 0.05, f"{max(flips):.1%} of the values, up to {steps:.0f}")
-    check("luma_tonemap_cs: the canvas and the game's image as the pixel passes'", compute[0] < 1e-4 and compute[1] <= 2.01 and max(compute_flips) < 0.05, f"largest difference {compute[0]:.1e}, {max(compute_flips):.1%} of the image's values a step apart")
-    check("luma_tonemap: every effect it leaves out would show, so the game has to draw it", min(difference for _, difference in left) > 0.01, ", ".join(f"{name} {difference:.2f}" for name, difference in left))
-
-    captured, frame = load_pass(live, "0xF600527E")
-    x, _, position = grid(frame[5].width, frame[5].height, step)
-    for name, settings in (("hdr", {}), ("sdr", {"mode": SDR})):
-        difference, apart = compare(captured, frame, position, len(x), 1.0, **settings)
-        check(f"luma_tonemap, {name}: the captured frame as the replaced shader's", difference < 2e-3 and apart.max() <= 2.01, f"largest difference {difference:.1e}, target 1 differs in {np.mean(apart > 0):.2%} of the values")
+    source = image[y, x, :3]
+    sharpened = np.maximum(run("core_rcas", 0.7), 0)  # Next to black it goes below
+    check("luma_smaa: Core's RCAS to the bit in a 16 bit image", np.array_equal(run("luma_smaa", 0.7, dithering=1), sharpened) and np.abs(sharpened - source).max() > 0.05)
+    check("luma_smaa: the source to the bit without sharpening, after an upscaler", np.array_equal(run("luma_smaa", 0, dithering=1), source))
+    packed = run("luma_smaa", 0.7, packed=1, dithering=1)
+    steps = np.exp2(np.floor(np.log2(np.maximum(sharpened, 1e-4))) - np.array([6, 6, 5]))
+    dither = ((packed - sharpened) / steps)[sharpened.min(-1) > 0.01]
+    check("luma_smaa: the dither for an R11G11B10_FLOAT image is within half a step of it, and even", np.abs(dither).max() < 0.51 and abs(dither.mean()) < 0.03 and dither.std() > 0.2, f"up to {np.abs(dither).max():.2f}, mean {dither.mean():+.3f}")
+    check("luma_smaa: no dither with Dithering off", np.array_equal(run("luma_smaa", 0.7, packed=1, dithering=0), sharpened))
+    check("luma_smaa: the dither goes by its own target, not by the tonemap's", np.array_equal(run("luma_smaa", 0.7, dithering=1, PackedCanvas=1), sharpened))
 
 
 def check_banding(shaders, mod, buffers):
@@ -943,14 +885,13 @@ def check_banding(shaders, mod, buffers):
                     image = np.ones((height, width, 4), F32)
                     image[..., :3] = canvas.reshape(height, width, 3)
                     final = np.array([[width, height, 1 / width, 1 / height], [1] * 4, [0] * 4, [1] * 4, [0] * 4, [0] * 4], F32).tobytes()
-                    name = "luma_final" + stage
-                    output = shaders[name].run(len(x), {CBUFFER: final, SETTINGS: mod.settings(name, mode=mode, **settings)}, {2: Spirv.Texture(image), 3: Spirv.Texture(np.zeros((1, 1, 4), F32))}, compute_inputs(position) if stage else position)
+                    name = "final" + stage
+                    output = shaders[name].run(len(x), {0: final[:48], 1: final[48:], SETTINGS: mod.settings(name, mode=mode, **settings)}, {2: Spirv.Texture(image), 3: Spirv.Texture(np.zeros((1, 1, 4), F32))}, compute_inputs(position) if stage else position)
                     output = output["image"][:, :3] if stage else output[0][:, :3]
                     output = quantize(output) if settings.get("PackedCanvas") and stage else output.astype(np.float16)
                     return mod.signal(output.astype(F32), mode=mode) * scale
 
-                exact = run_luma_tonemap(shaders, mod, len(x), constants, textures, position, 1.0, mode=mode)[0]
-                canvas, target, _ = run_luma_tonemap(shaders, mod, len(x), constants, textures, position, 1.0, mode=mode, dithering=1, PackedCanvas=1)
+                exact, canvas, target = (run_tonemap(shaders, mod, len(x), constants, textures, position, 1.0, mode=mode, dithering=dithering, PackedCanvas=packed) for dithering, packed in ((0, 0), (1, 0), (1, 1)))
                 truth = display(exact, dithering=0)
                 shown_values = {"R11G11B10, no dither": np.round(display(quantize(exact), dithering=0)), "R11G11B10": np.round(display(quantize(target), dithering=1)), "16 bit": np.round(display(canvas.astype(np.float16), dithering=1))}
                 # The compute final pass writes an image of the game's itself, in the same format as its canvas
@@ -995,7 +936,7 @@ def main():
     check_copy(shaders)
     check_video(shaders, mod)
     check_hudless(shaders, mod)
-    check_canvas_passes(shaders, mod, buffers, live, arguments.step)
+    check_smaa_result(shaders, mod)
     check_banding(shaders, mod, buffers)
     check("the passes that write the scene or the canvas: alpha 1", not transparent, ", ".join(sorted(transparent)))
     print(f"{len(failures)} failed, {time.perf_counter() - started:.1f} s")

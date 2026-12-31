@@ -1,5 +1,5 @@
-// DOOM (2016), the final pass drawn by Luma: from its own 16 bit canvas ("Luma_DOOM_Tonemap.hlsl"), and a second time without the UI for frame
-// generation. The same code on the same inputs, so where there is no UI the two are equal to the bit, film grain and dither included.
+// DOOM (2016), the final pass drawn a second time by Luma, without the UI, for frame generation. The same code on the same inputs as the replaced
+// one, so where there is no UI the two are equal, film grain and dither included.
 // COMPUTE: 0 or 1, as the game draws the pass.
 #define LUMA_PASS 1
 #include "Includes/FinalPass.hlsl"

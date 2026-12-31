@@ -12,7 +12,7 @@ GAME_TEXTURE(AlphaPlane, 5)
 
 float4 main([[vk::location(0)]] float4 tint : COLOR0, [[vk::location(2)]] float4 uv : TEXCOORD2) : SV_Target0
 {
-   const float alpha = (BinkHasAlpha.x > 0.0 ? SAMPLE_REPEATED(AlphaPlane, uv.xy).x : 1.0) * tint.a;
+   const float alpha = (BinkHasAlpha.x > 0.0 ? SAMPLE(AlphaPlane, uv.xy).x : 1.0) * tint.a;
    if (BinkHasAlpha.y < 0.0)
       return float4(DecodeVideo(uv.xy, BinkHasAlpha.y < -1.5) * tint.rgb * UIMult.x, alpha);
    float3 color = saturate(DecodeVideo(uv.xy) * tint.rgb * UIMult.x);

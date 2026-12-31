@@ -1,10 +1,10 @@
-"""DOOM (2016): the scene in 16 bit float from the upscaler to the tonemap, on the CPU (DoomToneCheck's Spirv.py). No game and no GPU.
+"""DOOM (2016): the scene from the upscaler to the display, on the CPU (DoomToneCheck's Spirv.py). No game and no GPU.
 
     python Check.py <DoomToneCheck's folder, with the SPIR-V of the game's motion blur too>
 
-These are 2AB648CD, 406669EA, F00F3391 (high, medium and low quality), A69BDD18, B6C11DED and 5BA33F8D (the same as compute shaders), each .spv.
-Luma's motion blur against the game's, what it does to values that the game's R11G11B10_FLOAT target clamped, the native upscaler's image, and
-the bands of slow ramps on the display with the scene in either format. DoomToneCheck's CanvasCheck.cpp has the C++ side. VULKAN_SDK: for dxc."""
+These are 2AB648CD and A69BDD18 (the high quality, as a pixel and as a compute shader), each .spv.
+The upscaler's image that goes to the game's accumulation buffer, and the bands of slow ramps on the display through the game's motion blur, with its
+images upgraded or not. DoomToneCheck's CanvasCheck.cpp has the C++ side. VULKAN_SDK: for dxc."""
 import argparse
 import importlib.util
 import os
@@ -27,7 +27,6 @@ F32 = np.float32
 GAME, CORE, CBUFFER, UAV, SETTINGS, HDR, SDR = Tone.GAME, Tone.CORE, Tone.CBUFFER, Tone.UAV, Tone.SETTINGS, Tone.HDR, Tone.SDR
 check, quantize = Tone.check, Tone.quantize
 SAMPLERS = {64: None, 65: Spirv.PointSampler()}  # As Core binds them: linear and point
-QUALITIES = {"high": (12, "2AB648CD", "A69BDD18"), "medium": (8, "406669EA", "B6C11DED"), "low": (4, "F00F3391", "5BA33F8D")}
 FIRST, SECOND, OFF = (0, 0.25, 1, 0), (0, 1, 1, 0), (0, 0.25, 0, 0)  # The game's "blurStep"
 WIDTH, HEIGHT = 96, 54
 LARGEST = 64512
@@ -37,35 +36,35 @@ LARGEST = 64512
 
 def compile_all(folder, output):
     tools = os.path.join(os.environ["VULKAN_SDK"], "Bin")
-    blur, upscaled = (os.path.join(GAME, name) for name in ("Luma_DOOM_MotionBlur.hlsl", "Luma_DOOM_Upscaled.hlsl"))
-    sources = {f"{quality}_{stage}": (blur, stage, f"blur_{stage}", [f"SAMPLES={samples}"]) for quality, (samples, _, _) in QUALITIES.items() for stage in ("ps", "cs")}
-    sources |= {name: (upscaled, name[-2:], name, []) for name in ("native_ps", "native_cs", "upscaled_ps", "upscaled_cs")}
+    upscaled = os.path.join(GAME, "Luma_DOOM_Upscaled.hlsl")
+    sources = {name: (upscaled, name[-2:], name, []) for name in ("upscaled_ps", "upscaled_cs")}
     # What the ramps go through
     slots = [f"LUMA_{name}_CB_INDEX=b{slot}, space7" for name, slot in (("SETTINGS", 13), ("DATA", 12), ("UI_DATA", 11), ("COMPOSITION", 10))]
-    sources["luma_tonemap"] = (os.path.join(GAME, "Luma_DOOM_Tonemap.hlsl"), "ps", "main", ["COMPUTE=0"])
-    sources["luma_dither"] = (os.path.join(GAME, "Luma_DOOM_Tonemap.hlsl"), "ps", "dither_ps", ["COMPUTE=0"])
-    sources["luma_final"] = (os.path.join(GAME, "Luma_DOOM_Final.hlsl"), "ps", "main", ["COMPUTE=0"])
+    sources["tonemap"] = (os.path.join(GAME, "Tonemap_0xF600527E_0x8E5C37DB.ps_5_0.hlsl"), "ps", "main", [])
+    sources["final"] = (os.path.join(GAME, "Final_0x49CBC37F_0x7084C05A.ps_5_0.hlsl"), "ps", "main", [])
     sources["composition"] = (os.path.join(CORE, "Core", "Luma_DisplayComposition.ps_5_0.hlsl"), "ps", "main", [])
     jobs = {}
     for name, (source, stage, entry, defines) in sources.items():
-        for development in (0, 1) if source in (blur, upscaled) else (0,):
+        for development in (0, 1) if source == upscaled else (0,):
             command = [os.path.join(tools, "dxc.exe"), "-T", stage + "_6_0", "-E", entry, "-HV", "2018", "-O3", "-spirv", "-fspv-target-env=vulkan1.0", "-I", GAME, "-I", CORE, source, "-Fo", os.path.join(output, f"{name}{development}")]
-            command += ["-fvk-s-shift", "32", "all"] if name == "composition" else ["-fvk-b-shift", str(CBUFFER), "0", "-fvk-s-shift", "64", "all", "-fvk-u-shift", str(UAV), "all", "-fspv-use-unknown-image-format"]
+            if name == "composition":
+                command += ["-fvk-s-shift", "32", "all"]
+            elif source == upscaled:
+                command += ["-fvk-b-shift", str(CBUFFER), "0", "-fvk-s-shift", "64", "all", "-fvk-u-shift", str(UAV), "all", "-fspv-use-unknown-image-format"]
             for define in ["_VULKAN=1", f"DEVELOPMENT={development}"] + slots + defines:
                 command += ["-D", define]
             jobs[name, development] = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     for (name, development), job in jobs.items():
         messages = job.communicate()[0]
         assert job.returncode == 0, f"{name}: {messages}"
-        if sources[name][0] in (blur, upscaled):
+        if sources[name][0] == upscaled:
             check(f"{name}, DEVELOPMENT {development}: compiles without warnings", "warning" not in messages, messages[:300])
     shaders = {name: Spirv.Shader(os.path.join(output, name + "0")) for name in sources}
-    for quality, (_, pixel, compute) in QUALITIES.items():
-        for stage, name in (("ps", pixel), ("cs", compute)):
-            # Its own functions inlined
-            optimized = os.path.join(output, name)
-            subprocess.run([os.path.join(tools, "spirv-opt.exe"), "-O", os.path.join(folder, name + ".spv"), "-o", optimized], check=True)
-            shaders[f"game_{quality}_{stage}"] = Spirv.Shader(optimized)
+    for stage, name in (("ps", "2AB648CD"), ("cs", "A69BDD18")):
+        # Its own functions inlined
+        optimized = os.path.join(output, name)
+        subprocess.run([os.path.join(tools, "spirv-opt.exe"), "-O", os.path.join(folder, name + ".spv"), "-o", optimized], check=True)
+        shaders["game_blur_" + stage] = Spirv.Shader(optimized)
     return shaders
 
 
@@ -90,93 +89,33 @@ class Motion:
         self.tiles = Spirv.Texture(to_texels(tiles))
         self.velocity_depth = to_texels(np.stack([lengths, depths], -1))
 
-    def run(self, shader, scene, step, rows=None, edge=None):
-        """To (height x width x 3) images, or of the first rows. Of Luma's: its own, then the game's target"""
+    def run(self, shader, scene, step, rows=None):
+        """The game's, to a (height x width x 3) image, or of the first rows"""
         size = self.width, self.height
-        constants = np.array([[0, 0, 1 / size[0], 1 / size[1]], step, [*(edge or (1 - 0.5 / size[0], 1 - 0.5 / size[1])), 1, 1]], F32).tobytes()
-        own = not hasattr(shader, "is_game")
-        textures = {1: self.tiles, 2: Spirv.Texture(to_texels(scene)), 3: (Spirv.Texture if own else Spirv.PointTexture)(self.velocity_depth)} | (SAMPLERS if own else {})
+        constants = np.array([[0, 0, 1 / size[0], 1 / size[1]], step, [1 - 0.5 / size[0], 1 - 0.5 / size[1], 1, 1]], F32).tobytes()
+        textures = {1: self.tiles, 2: Spirv.Texture(to_texels(scene)), 3: Spirv.PointTexture(self.velocity_depth)}
         compute = shader.local_size is not None
         rows = rows or size[1]
-        found = shader.run(size[0] * rows, {CBUFFER if own else 0: constants}, textures, get_position(size[0], rows, compute))
-        names = ([("image", UAV), ("image", UAV + 1)] if compute else [0, 1]) if own else ["image" if compute else 0]
-        return [found[name].reshape(rows, size[0], 4) for name in names]
+        return shader.run(size[0] * rows, {0: constants}, textures, get_position(size[0], rows, compute))["image" if compute else 0].reshape(rows, size[0], 4)[..., :3]
 
 
-def make_motion():
-    random = np.random.default_rng(3)
-    angle, length = random.random((4, 6)) * 2 * np.pi, random.random((4, 6)) * 0.2
-    length[0, 0], length[1, 1] = 0, 0.4 / WIDTH  # Nothing, and less than a pixel
-    lengths = 1 / np.maximum(random.random((HEIGHT, WIDTH)) * 0.2, 1e-4)
-    lengths[random.random((HEIGHT, WIDTH)) < 0.2] = np.inf
-    return Motion(WIDTH, HEIGHT, np.stack([np.cos(angle) * length, np.sin(angle) * length], -1), lengths, np.where(random.random((HEIGHT, WIDTH)) < 0.5, 5.0, 5 + random.random((HEIGHT, WIDTH)) * 3))
-
-
-def check_motion_blur(shaders):
-    motion = make_motion()
-    scene = np.random.default_rng(4).random((HEIGHT, WIDTH, 3)) ** 6 * 300
-    for quality in QUALITIES:
-        dither = float(quality == "low")
-        for stage in ("ps", "cs"):
-            game, ours = shaders[f"game_{quality}_{stage}"], shaders[f"{quality}_{stage}"]
-            game.is_game = True
-            worst, blurred = 0, 1
-            for step, edge in (((dither, *FIRST[1:]), None), (SECOND, None), (SECOND, (0.8, 0.7))):
-                expected = motion.run(game, scene, step, edge=edge)[0][..., :3]
-                image, target = motion.run(ours, scene, step, edge=edge)
-                assert np.array_equal(image, target), "the two targets differ"
-                assert (image[..., 3] == 1).all(), "alpha"
-                worst = max(worst, (np.abs(image[..., :3] - expected) / np.maximum(expected, 1e-3)).max())
-                blurred = min(blurred, (np.abs(expected - scene).max(-1) > 1e-3).mean())
-            check(f"motion blur, {quality}, {stage}: both passes are the game's, and where it stops the taps", worst < 1e-3 and blurred > 0.5, f"largest relative error {worst:.1e}, {blurred:.0%} of the pixels blurred")
-            off = motion.run(ours, scene, (dither, *OFF[1:]))[0][..., :3]
-            check(f"motion blur, {quality}, {stage}: off, it copies", np.allclose(off, scene, rtol=1e-6))
-        still = motion.run(shaders[f"{quality}_ps"], scene, (0, *SECOND[1:]))[0][0, 0, :3]
-        check(f"motion blur, {quality}: none in a tile without motion", np.allclose(still, scene[0, 0], rtol=1e-6))
-    low = [motion.run(shaders["low_ps"], scene, (dither, 1, 1, 0))[0] for dither in (0, 1)]
-    check("the low quality's dither does something", np.abs(low[0] - low[1]).max() > 0.1)
-    game = shaders["game_high_cs"].bindings()
-    ours = shaders["high_cs"].bindings()
-    check("the compute shader's output formats: 16 bit, and any for the game's", ours[0, UAV] == ("storage image", 2) and ours[0, UAV + 1] == ("storage image", 0) and game[0, 4][0] == "storage image", f"{ours[0, UAV]}, {ours[0, UAV + 1]}")
-
-
-def check_range(shaders):
-    """What an R11G11B10_FLOAT target can't hold, or should not"""
-    motion = make_motion()
-    scene = np.full((HEIGHT, WIDTH, 3), 2.0)
-    bad = {(4, 4): -3.0, (8, 40): np.nan, (12, 60): np.inf, (30, 20): -np.inf, (40, 70): 60000.0}
-    for at, value in bad.items():
-        scene[at] = value
-    for quality in QUALITIES:
-        for stage in ("ps", "cs"):
-            for name, step in (("off", OFF), ("on", SECOND)):
-                images = motion.run(shaders[f"{quality}_{stage}"], scene, step)
-                valid = all(np.isfinite(i).all() and (i >= 0).all() and i.max() <= LARGEST and (i[..., 3] == 1).all() for i in images)
-                if name == "off":
-                    values = [images[0][at][0] for at in bad]
-                    valid &= values[0] == 0 and values[1] == 0 and values[2] == LARGEST and values[3] == 0 and values[4] == 60000
-                check(f"motion blur, {quality}, {stage}, {name}: no negative, NaN or infinite value, alpha 1, highlights stay", valid)
-
-
-def check_native(shaders):
+def check_upscaled(shaders):
+    """What the game's accumulation buffer gets"""
     source = np.random.default_rng(7).random((HEIGHT, WIDTH, 3)) ** 4 * 60
     source[4, 4], source[8, 8], source[12, 12], source[16, 16], source[20, 20] = -3.0, np.nan, np.inf, -np.inf, 5000.0
     textures = {0: Spirv.Texture(to_texels(source))} | SAMPLERS
+    images = {}
     for sharpness in (0.0, 0.7):
         buffers = {CBUFFER: np.array([WIDTH, HEIGHT, sharpness, 128], F32).tobytes()}
-        for stage, first, second in (("ps", 0, 1), ("cs", ("image", UAV), ("image", UAV + 1))):
-            position = get_position(WIDTH, HEIGHT, stage == "cs")
-            found = shaders["native_" + stage].run(WIDTH * HEIGHT, buffers, textures, position)
-            expected = shaders["upscaled_" + stage].run(WIDTH * HEIGHT, buffers, textures, position)[first]
-            valid = np.isfinite(expected).all() and (expected >= 0).all() and expected.max() <= LARGEST
-            check(f"native {stage} at sharpness {sharpness}: the upscaled image, in both targets", valid and np.array_equal(found[first], expected) and np.array_equal(found[second], expected))
-            if sharpness == 0:
-                check(f"native {stage}: unsharpened it's the upscaler's", np.allclose(expected.reshape(HEIGHT, WIDTH, 4)[20:, :, :3], source[20:], rtol=1e-6))
+        for stage, output in (("ps", 0), ("cs", ("image", UAV))):
+            image = shaders["upscaled_" + stage].run(WIDTH * HEIGHT, buffers, textures, get_position(WIDTH, HEIGHT, stage == "cs"))[output].reshape(HEIGHT, WIDTH, 4)
+            images[stage, sharpness] = image
+            check(f"upscaled {stage} at sharpness {sharpness}: no negative, NaN or infinite value, alpha 1", np.isfinite(image).all() and (image >= 0).all() and image.max() <= LARGEST and (image[..., 3] == 1).all())
+        check(f"upscaled at sharpness {sharpness}: the same as a pixel and a compute shader", np.array_equal(images["ps", sharpness], images["cs", sharpness]))
+    check("upscaled: unsharpened it's the upscaler's", np.allclose(images["ps", 0.0][20:, :, :3], source[20:], rtol=1e-6) and np.abs(images["ps", 0.7][20:, :, :3] - source[20:]).max() > 1)
     ids = get_position(WIDTH + 8, HEIGHT + 8, True)
-    found = shaders["native_cs"].run(ids[0].size, buffers, textures, ids)
-    for unit in (UAV, UAV + 1):
-        image = found["image", unit].reshape(HEIGHT + 8, WIDTH + 8, 4)
-        check(f"native cs: nothing outside the image, output {unit - UAV}", np.isnan(image[HEIGHT:]).all() and np.isnan(image[:, WIDTH:]).all() and np.isfinite(image[:HEIGHT, :WIDTH]).all())
+    image = shaders["upscaled_cs"].run(ids[0].size, buffers, textures, ids)["image", UAV].reshape(HEIGHT + 8, WIDTH + 8, 4)
+    check("upscaled cs: nothing outside the image", np.isnan(image[HEIGHT:]).all() and np.isnan(image[:, WIDTH:]).all() and np.isfinite(image[:HEIGHT, :WIDTH]).all())
 
 
 # ---- Bands ----
@@ -187,7 +126,7 @@ def to_half(color):
 
 def check_bands(shaders, folder):
     """Slow ramps from the upscaler to the display's code values (10 bit PQ, or 8 bit in SDR), with the scene in either format in each pass of the
-    motion blur. The scene isn't dithered, so its steps are on the display with the canvas in 16 bit too. "bands": the largest error of a mean over
+    game's motion blur. The scene isn't dithered, so its steps are on the display with the canvas in 16 bit too. "bands": the largest error of a mean over
     8x8 pixels. "step": the largest one between such means next to each other, above the ramp's own."""
     mod = Tone.Mod(shaders)
     buffers, _ = Tone.load_pass(os.path.join(folder, "live"), "0xF600527E")
@@ -205,18 +144,18 @@ def check_bands(shaders, folder):
 
     def display(scene, mode, has_canvas, dithering):
         textures = {i: Spirv.Texture(np.zeros((1, 1, 4), F32)) for i in range(4, 19)} | {4: Spirv.Texture(np.full((1, 1, 4), F32(127 / 255))), 5: Spirv.Texture(to_texels(scene))}
-        canvas, target, _ = Tone.run_luma_tonemap(shaders, mod, count, constants, textures, position, 1.0, mode=mode, dithering=dithering, PackedCanvas=int(not has_canvas))
-        image = canvas if not dithering else (to_half(canvas) if has_canvas else quantize(target))
+        canvas = Tone.run_tonemap(shaders, mod, count, constants, textures, position, 1.0, mode=mode, dithering=dithering, PackedCanvas=int(not has_canvas))
+        image = canvas if not dithering else (to_half(canvas) if has_canvas else quantize(canvas))
         final = np.array([[width, height, 1 / width, 1 / height], [1] * 4, [0] * 4, [1] * 4, [0] * 4, [0] * 4], F32).tobytes()
-        output = shaders["luma_final"].run(count, {CBUFFER: final, SETTINGS: mod.settings("luma_final", mode=mode, dithering=dithering)}, {2: Spirv.Texture(to_texels(image.reshape(height, width, 3))), 3: Spirv.Texture(np.zeros((1, 1, 4), F32))}, position)[0][:, :3]
+        output = shaders["final"].run(count, {0: final[:48], 1: final[48:], SETTINGS: mod.settings("final", mode=mode, dithering=dithering)}, {2: Spirv.Texture(to_texels(image.reshape(height, width, 3))), 3: Spirv.Texture(np.zeros((1, 1, 4), F32))}, position)[0][:, :3]
         signal = mod.signal(to_half(output) if dithering else output, mode=mode) * (1023 if mode == HDR else 255)
         return np.round(signal) if dithering else signal
 
-    def through(ramp, blur, store):
+    def through(ramp, blur, store, stage="ps"):
         """The scene that the tonemap reads"""
         scene = store(ramp)
         for step in (FIRST, SECOND) if blur == "on" else (OFF,):
-            scene = store(motion.run(shaders["high_ps"], np.tile(scene, (copies, 1, 1)), step, height)[0][..., :3])
+            scene = store(motion.run(shaders["game_blur_" + stage], np.tile(scene, (copies, 1, 1)), step, height))
         return scene
 
     scenes = {}
@@ -225,6 +164,9 @@ def check_bands(shaders, folder):
             ramp = np.tile(np.linspace(start, end, width)[None, :, None] * np.array(color), (height, 1, 1)).astype(F32)
             for blur in ("off", "on"):
                 scenes[tint, level, blur] = [through(ramp, blur, store) for store in (lambda color: color, quantize, to_half)]
+    ramp = np.tile(np.linspace(1.5, 2.5, width, dtype=F32)[None, :, None], (height, 1, 3))
+    pixel, compute = (through(ramp, "on", to_half, stage) for stage in ("ps", "cs"))
+    check("the game's motion blur: the same scene as a compute shader", np.allclose(pixel, compute, rtol=2e-3), f"largest difference {np.abs(pixel - compute).max():.1e}")
     assert all(np.abs(scenes[tint, level, "on"][0] - scenes[tint, level, "off"][0]).max() > 0 for tint, level, _ in scenes), "nothing is blurred"
 
     print("     the scene's format, errors on the display in its code values: bands / step")
@@ -253,9 +195,7 @@ def main():
     started = time.perf_counter()
     with tempfile.TemporaryDirectory() as output:
         shaders = compile_all(arguments.folder, output)
-    check_motion_blur(shaders)
-    check_range(shaders)
-    check_native(shaders)
+    check_upscaled(shaders)
     check_bands(shaders, arguments.folder)
     print(f"{len(Tone.failures)} failed, {time.perf_counter() - started:.1f} s")
     return 1 if Tone.failures else 0

@@ -25,32 +25,12 @@ SamplerState LinearSampler : register(s0); // Clamps
 #define SAMPLE_IMPLICIT(name, uv) name.Sample(name##_sampler, uv)
 #endif
 // For a pass the game has as a pixel and as a compute shader, with other bindings
-#if COMPUTE && !LUMA_PASS
+#if COMPUTE
 #define PASS_TEXTURE(name, pixel_slot, compute_slot) GAME_TEXTURE(name, compute_slot)
 #else
 #define PASS_TEXTURE(name, pixel_slot, compute_slot) GAME_TEXTURE(name, pixel_slot)
 #endif
 #define SAMPLE(name, uv) SAMPLE_LEVEL(name, uv, 0.0)
-
-// A texture whose sampler repeats it, which Luma's doesn't: bilinear by hand
-float4 SampleRepeated(Texture2D<float4> map, float2 uv)
-{
-   uint2 size;
-   map.GetDimensions(size.x, size.y);
-   const float2 position = uv * float2(size) - 0.5;
-   const float2 base = floor(position);
-   const float2 weight = position - base;
-   const uint2 texel0 = uint2(int2(base) + int2(size)) % size; // Above -1 "uv" is right, and anything stays in the texture
-   const uint2 texel1 = (texel0 + 1u) % size;
-   const float4 top = lerp(map.Load(int3(texel0, 0)), map.Load(int3(texel1.x, texel0.y, 0)), weight.x);
-   const float4 bottom = lerp(map.Load(int3(texel0.x, texel1.y, 0)), map.Load(int3(texel1, 0)), weight.x);
-   return lerp(top, bottom, weight.y);
-}
-#if LUMA_PASS
-#define SAMPLE_REPEATED(name, uv) SampleRepeated(name, uv)
-#else
-#define SAMPLE_REPEATED(name, uv) SAMPLE(name, uv)
-#endif
 
 // The game's reads of a render target of which only "resolutionScale" is drawn: they stop half a texel before its end
 float2 ClampToScaled(float2 uv, float2 resolutionScale, float2 texelSize)
@@ -64,6 +44,20 @@ float3 DitherCanvas(float3 canvas, float threshold)
 {
    const float3 steps = exp2(floor(log2(max(canvas, 1e-4))) - float3(6.0, 6.0, 5.0));
    return max(0.0, canvas + (threshold - 0.5) * steps);
+}
+
+// A 4x4 Bayer matrix, 0 to 15
+float GetBayer(uint2 pixel)
+{
+   static const uint2 BAYER = uint2(2068378560u, 1500172770u);
+   const uint2 cell = pixel & 3u;
+   return float((BAYER[cell.y >> 1u] >> ((cell.x + (cell.y & 1u) * 4u) * 4u)) & 15u);
+}
+
+// Luma's canvas for the game's image. "packed" (0/1): that is in R11G11B10_FLOAT. A 16 bit one doesn't need it.
+float3 DitherGameCanvas(float3 canvas, uint2 pixel, float packed)
+{
+   return TONEMAP_TYPE >= 1 && LumaSettings.GameSettings.Dithering > 0.5 && packed > 0.5 ? DitherCanvas(canvas, (GetBayer(pixel) + 0.5) / 16.0) : canvas;
 }
 
 // What takes a canvas value to the UI's, where 1 is UI Paper White

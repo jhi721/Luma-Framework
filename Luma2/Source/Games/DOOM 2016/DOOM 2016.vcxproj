@@ -43,7 +43,6 @@
     <ClInclude Include="ScaleTrap.hpp" />
     <ClInclude Include="SceneShaders.hpp" />
     <ClInclude Include="TaaInputs.hpp" />
-    <ClInclude Include="TonemapCanvas.hpp" />
     <ClInclude Include="Videos.hpp" />
     <!-- The game's shaders, recipes and textures (they live in "Luma2/Resources/<ProjectName>", outside this folder), shown here to edit them.
          Appear after the first build, which creates them. -->
