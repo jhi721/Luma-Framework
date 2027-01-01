@@ -1,5 +1,5 @@
-"""DOOM Eternal: Luma's post process, final pass, screenshot and video shaders against the game's own, on the CPU (DoomToneCheck's Spirv.py). Random images and constants. No game
-and no GPU. And its code that tells the videos' range (VideosCheck.cpp), with --game also in the game's executables, which are only read.
+"""DOOM Eternal: Luma's post process, final pass, screenshot and video shaders against the game's own, on the CPU (DoomToneCheck's Spirv.py), and the image without the UI
+and the UI's alpha against the final pass. Random images and constants. No game and no GPU. And its code that tells the videos' range (VideosCheck.cpp), with --game also in the game's executables, which are only read.
 
     python Check.py <folder with the game's SPIR-V, <hash>.cs.spv and .ps.spv> [--game <DOOMEternal>] [--mutations]
 
@@ -26,14 +26,18 @@ GAME = os.path.join(LUMA2, "Resources", "DOOM Eternal", "Shaders")
 CORE = os.path.join(LUMA2, "Resources", "Global", "Shaders")
 POST, FINAL, SHOTS, VIDEO, ADDITIVE = "PostProcess", "Final", "Screenshot", "Video", "VideoAdditive"
 SHADERS = {POST: ("0EBF1051", "73C460A8"), FINAL: ("36EAB036",), SHOTS: ("61060496",), VIDEO: ("E67752B1",), ADDITIVE: ("B07C082A",)}
-STAGES = dict.fromkeys(SHADERS, "cs") | {VIDEO: "ps", ADDITIVE: "ps"}
+HUDLESS, UI_ALPHA = "Hudless", "UiAlpha"  # Luma's own passes
+OWN_ENTRIES = {HUDLESS: "hudless_cs", UI_ALPHA: "ui_alpha_cs"}
+STAGES = dict.fromkeys(SHADERS, "cs") | {VIDEO: "ps", ADDITIVE: "ps"} | dict.fromkeys(OWN_ENTRIES, "cs")
 SETTINGS = (7, 13)
+OWN_CBUFFER, OWN_SAMPLER, OWN_UAV = 48, 64, 96  # Where Core moves its own shaders' b0, s0 and u0 (Compiler::OWN_SPIRV_*_SHIFT)
 SDR, HDR = 0, 1
 WIDTH, HEIGHT = 96, 64
 COUNT = WIDTH * HEIGHT
 GAME_WHITE = 203
 PEAK_ERROR = 1.002  # The rolloff's own, of light above 1e5
 MARKER = 2.0  # The canvas' alpha of Luma's
+HUDLESS_FILE = "Luma_DoomEternal_Hudless.hlsl"
 results = []
 
 
@@ -44,13 +48,15 @@ def check(name, passed, detail=""):
 # ---- Shaders ----
 
 class Shader(Spirv.Shader):
-    """Also writes to a storage buffer: an array of uint32 in "buffers", changed in place"""
+    """Also writes to a storage buffer: an array of uint32 in "buffers", changed in place. "texel": the one of an image that was written last."""
 
     def _execute(self, op, w, values, memory, pointers, incoming, mask, count):
         if op == 62 and len(pointers.get(w[0], ())) == 3:
             data, _, offset = pointers[w[0]]
             data[np.broadcast_to(offset // 4, mask.shape)[mask]] = np.broadcast_to(values[w[1]], mask.shape)[mask]
             return None
+        if op == 99:
+            self.texel = np.stack([np.broadcast_to(c, mask.shape).astype(np.int64) for c in values[w[1]]])
         return super()._execute(op, w, values, memory, pointers, incoming, mask, count)
 
 
@@ -63,19 +69,21 @@ def flatten(source, output):
     return Shader(output)
 
 
-def compile_ours(folder, output, builds=((0, 0), (0, 1), (1, 1)), names=tuple(SHADERS)):
+def compile_ours(folder, output, builds=((0, 0), (0, 1), (1, 1)), names=(*SHADERS, *OWN_ENTRIES)):
     """builds: DEVELOPMENT and TEST. Returns the shaders of the first."""
     defines = ["_VULKAN=1", "_D3D11=0", "_D3D12=0"] + [f"LUMA_{name}_CB_INDEX=b{slot}, space7" for name, slot in (("SETTINGS", 13), ("DATA", 12), ("UI_DATA", 11), ("COMPOSITION", 10))]
     jobs = {}
     for name in names:
-        hashes = SHADERS[name]
-        file = os.path.join(folder, f"{name}_{'_'.join('0x' + h for h in hashes)}.{STAGES[name]}_5_0.hlsl")
+        file, entry, options = f"{name}_{'_'.join('0x' + h for h in SHADERS.get(name, ()))}.{STAGES[name]}_5_0.hlsl", "main", []
+        if name in OWN_ENTRIES:
+            file, entry = HUDLESS_FILE, OWN_ENTRIES[name]
+            options = ["-fvk-b-shift", str(OWN_CBUFFER), "0", "-fvk-s-shift", str(OWN_SAMPLER), "all", "-fvk-u-shift", str(OWN_UAV), "all", "-fspv-use-unknown-image-format"]
         for development, test in builds:
-            command = [os.path.join(os.environ["VULKAN_SDK"], "Bin", "dxc.exe"), "-T", STAGES[name] + "_6_0", "-E", "main", "-HV", "2018", "-O3", "-spirv", "-fspv-target-env=vulkan1.0", "-WX", "-I", folder, "-I", GAME, "-I", CORE]
+            command = [os.path.join(os.environ["VULKAN_SDK"], "Bin", "dxc.exe"), "-T", STAGES[name] + "_6_0", "-E", entry, "-HV", "2018", "-O3", "-spirv", "-fspv-target-env=vulkan1.0", *options, "-WX", "-I", folder, "-I", GAME, "-I", CORE]
             for define in [*defines, f"DEVELOPMENT={development}", f"TEST={test}", *["CPU_DEVELOPMENT=1"] * development]:
                 command += ["-D", define]
             path = os.path.join(output, f"{name}{development}{test}")
-            jobs[name, development, test] = path, subprocess.Popen([*command, file, "-Fo", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            jobs[name, development, test] = path, subprocess.Popen([*command, os.path.join(folder, file), "-Fo", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     for (name, development, test), (path, job) in jobs.items():
         messages = job.communicate()[0]
         assert job.returncode == 0, messages[:800]
@@ -535,6 +543,12 @@ def get_final_constants(rendermode=0, forcesubpixel=0, **changes):
     return {0: view, 1: bytes(1024), (1, 0): b"".join(pack(value) for value in values.values()) + bytes(8)}
 
 
+def undo_slider(color, white=1):
+    """Takes the brightness slider's default, always on Luma's image, off it again. "white": what the slider leaves alone."""
+    color = np.maximum(color, 0).astype(float) / white
+    return np.where(color < 1, color ** 1.2, color) * white
+
+
 FINAL_CASES = {
     "plain": {}, "gamma 1": {"gamma": 1}, "gamma 1.3": {"gamma": 1.3}, "sharpened": {"parms": [0, 0, 2, 0]}, "softened": {"parms": [0, 0, 0.3, 0]}, "grain": {"parms": [0, 0, 1, 0.33]}, "no grain in still shots": {"parms": [0, 0, 1, 0.33], "forcesubpixel": 1},
     "from a smaller canvas": {"image": [WIDTH // 2, HEIGHT // 2, 0, 0], "parms": [0, 0, 2, 0]},
@@ -550,9 +564,10 @@ def check_final_vanilla(ours, games, case):
     textures = FINAL_TEXTURES | {(1, 3): Texture(canvas)}
     marked = canvas * F32([1, 1, 1, MARKER])
     parms = FINAL_CASES[case].get("parms", FINAL_PARMS["parms"])
-    unsharpened = get_final_constants(**FINAL_CASES[case] | {"parms": [*parms[:2], 1, parms[3]]})  # On Luma's canvas the game's sharpening does nothing
+    unsharpened = get_final_constants(**FINAL_CASES[case] | {"gamma": 1 / 1.2, "parms": [*parms[:2], 1, parms[3]]})  # On Luma's canvas the game's sharpening does nothing
     for game_hash, game in games.items():
         reference = np.nan_to_num(run(game, constants, textures)).clip(0, 1)  # As the 8 bit swapchain
+        default = np.nan_to_num(run(game, get_final_constants(**FINAL_CASES[case] | {"gamma": 1 / 1.2}), textures)).clip(0, 1)  # Luma's image stays at the brightness slider's default
         for text, settings, image in (("vanilla", {"HDRTonemap": 0, "RCASSharpness": 1}, canvas), ("vanilla in SDR", {"HDRTonemap": 0, "mode": SDR, "RCASSharpness": 1}, canvas), ("HDR, the game's canvas", {"Dithering": 0, "RCASSharpness": 1}, canvas), ("HDR, Luma's canvas within 1", {"Dithering": 0}, np.minimum(marked, [1, 1, 1, 2]).astype(F32))):
             result = run(ours, constants, textures | {(1, 3): Texture(image)}, get_settings(ours, **settings))
             if "Luma's" in text:  # What the game clips along the way isn't here: only where nothing is
@@ -561,7 +576,7 @@ def check_final_vanilla(ours, games, case):
                 # Its canvas is clipped before
                 expected = np.nan_to_num(run(game, unsharpened, textures | {(1, 3): Texture(np.minimum(canvas, 1))})).clip(0, 1)
             else:
-                expected = reference
+                expected = default if "HDR" in text else reference
             seen = expected[:, :3].max(1) < 0.999 if "HDR" in text else np.ones(COUNT, bool)
             error = np.abs(result - expected)[seen].max()
             check(f"Final {game_hash} {text}, {case}", np.isfinite(result).all() and error < 2e-4 and np.ptp(expected[:, :3]) > 0.1, f"largest difference {error:.1e} in {seen.mean():.0%}")
@@ -603,7 +618,7 @@ def check_final_sharpening(ours):
                                                  ("1000 nits, game 300 and UI 100", 1000, 300, 100, {"white": 300, "ui": 100}), ("SDR", GAME_WHITE, GAME_WHITE, GAME_WHITE, {"mode": SDR})):
         peak, scene_white = (peak_nits / white) ** (1 / 2.2), (white / ui) ** (1 / 2.2)
         image = np.minimum(canvas, peak).astype(F32)
-        show = lambda picture, sharpening, sharpness: run(ours, get_final_constants(gamma=1, parms=[0, 0, sharpening, 0]), FINAL_TEXTURES | NO_GUI | {(1, 3): Texture(np.concatenate([picture, np.full((*picture.shape[:2], 1), MARKER, F32)], 2))}, get_settings(ours, Dithering=0, RCASSharpness=sharpness, **settings))[:, :3].reshape(HEIGHT, WIDTH, 3) / scene_white
+        show = lambda picture, sharpening, sharpness: undo_slider(run(ours, get_final_constants(parms=[0, 0, sharpening, 0]), FINAL_TEXTURES | NO_GUI | {(1, 3): Texture(np.concatenate([picture, np.full((*picture.shape[:2], 1), MARKER, F32)], 2))}, get_settings(ours, Dithering=0, RCASSharpness=sharpness, **settings))[:, :3].reshape(HEIGHT, WIDTH, 3) / scene_white)
         error = max(np.abs(show(image, sharpening, 0) - image).max() for sharpening in (0.3, 1, 2))
         check(f"RCAS, {name}: 0 leaves the canvas alone, whatever the game's sharpening", error < 2e-4, f"off by {error:.1e}")
         for sharpness in (0.5, 1):
@@ -625,7 +640,7 @@ def check_final_sharpening(ours):
                                       for pixels, sharpness in ((picture, 1), (sharpen(picture, 1, (10000 / GAME_WHITE) ** (1 / 2.2))[0], 0), (picture, 0)))
             error, change = np.abs(shown - expected).max(), np.abs(shown - plain).max()
             check(f"RCAS, {case}: the same as of a canvas sharpened before", error < 1e-3 and change > 0.02, f"off by {error:.1e}, changes up to {change:.2f}")
-    flat = run(ours, get_final_constants(gamma=1), FINAL_TEXTURES | NO_GUI | {(1, 3): constant(1.2, 0.4, 0, MARKER)}, get_settings(ours, Dithering=0, RCASSharpness=1))[:, :3]
+    flat = undo_slider(run(ours, get_final_constants(), FINAL_TEXTURES | NO_GUI | {(1, 3): constant(1.2, 0.4, 0, MARKER)}, get_settings(ours, Dithering=0, RCASSharpness=1))[:, :3])
     check("RCAS: a flat picture stays as it is", np.abs(flat - [1.2, 0.4, 0]).max() < 1e-4)
 
 
@@ -683,26 +698,110 @@ def check_screenshot(ours, games, final, game_finals):
     check("Screenshot: NaN, Inf and negative input changes no other pixel", right and (taken == take_screenshot(ours, np.nan_to_num(broken, nan=0, posinf=0), size, get_settings(ours))[0])[~np.isinf(cut(broken)).any(-1)].all())
 
 
+def check_hudless(hudless, final, case):
+    """The image without the UI, for frame generation: the final pass' to the bit wherever there is no UI"""
+    changes = FINAL_CASES[case] | {"target": [8, 24, 1, 4]}
+    constants = get_final_constants(**changes)
+    image = CANVAS[::2, ::2] if "smaller" in case else CANVAS
+    gui = make_gui()
+    gui[:, :WIDTH // 2] = 0
+    covered = gui.any(-1).ravel()
+    same = beside = hidden = placed = True
+    least, runs = 1, 0
+    for settings in ({}, {"RCASSharpness": 1, "white": 120, "ui": 203}, {"RCASSharpness": 0.5, "white": 300, "ui": 100, "peak": 450}, {"HDRTonemap": 0}, {"HDRTonemap": 0, "white": 120, "ui": 203}, {"mode": SDR, "RCASSharpness": 1}, {"mode": SDR, "HDRTonemap": 0}):
+        for dithering, alpha, scale in ((1, 1, 1), (1, MARKER, 1.8), (0, MARKER, 1.8)):
+            values = settings | {"Dithering": dithering, "FrameIndex": 3}
+            canvas = Texture(image * F32([scale, scale, scale, alpha]))
+            shown = run(hudless, {OWN_CBUFFER: constants[0] + constants[1, 0]}, {0: canvas, OWN_SAMPLER: Sampler(), OWN_SAMPLER + 1: Sampler(point=True)}, get_settings(hudless, **values))
+            present = lambda texture, **more: run(final, constants, FINAL_TEXTURES | {(1, 3): canvas, (1, 4): texture}, get_settings(final, **values, **more))
+            same &= np.array_equal(shown, present(constant(0))) and np.ptp(shown[:, :3]) > 0.1
+            placed &= np.array_equal(hudless.texel, final.texel) and final.texel.min(1).tolist() == [8, 6]
+            different = (shown != present(Texture(gui))).any(-1)
+            beside &= not different[~covered].any()
+            if alpha == MARKER and not settings:  # The others clip at white, where UI over it can change nothing
+                least = min(least, different[covered].mean())
+            hidden &= np.array_equal(shown, present(Texture(gui), HideGameplayUI=1))
+            runs += 1
+    check(f"Hudless, {case}: the final pass with an empty UI, to the bit", same, f"{runs} runs")
+    check(f"Hudless, {case}: the final pass beside the UI to the bit, another image where it is", beside and least > 0.99, f"at least {least:.1%} of the UI's pixels differ")
+    check(f"Hudless, {case}: the final pass with a hidden UI, to the bit", hidden)
+    check(f"Hudless, {case}: each pixel where the final pass writes it", placed)
+
+
+def check_ui_alpha(ui_alpha, final, case):
+    """0 where the final pass shows no UI, and nowhere that it changes the image. In 8 bits, as the target has."""
+    constants = get_final_constants(**FINAL_CASES[case] | {"target": [8, 24, 1, 4]})
+    image = CANVAS[::2, ::2] if "smaller" in case else CANVAS
+    gui = make_gui()
+    gui[:, :WIDTH // 4] = 0
+    light = gui[:, WIDTH // 4:WIDTH // 2]  # Added alone, its first rows as little as there is
+    light[..., 3] = 0
+    light[:8] = [1 / 255, 0, 0, 0]
+    light[8:16] = [0, 0, 1 / 255, 0]
+    gui[-8:, -8:] = [0, 0, 0, 1]  # Black
+    gui[-16:-8, -8:] = [0, 0, 0, 1 / 255]
+    gui = (np.round(gui * 255) / 255).astype(F32)
+    if "smaller" in case:  # Than the output too
+        gui = gui[::2, ::2]
+    codes = np.round((gui if "smaller" not in case else gui.repeat(2, 0).repeat(2, 1)).reshape(-1, 4) * 255)
+    covered = codes.any(-1)
+    exact = beside = hidden = placed = True
+    least, runs = 1, 0
+    for settings in ({}, {"white": 300, "ui": 100, "peak": 450}, {"HDRTonemap": 0}, {"mode": SDR}, {"mode": SDR, "HDRTonemap": 0}, {"mode": 2}):
+        for alpha, scale in ((1, 1), (MARKER, 1.8)):
+            canvas = Texture(image * F32([scale, scale, scale, alpha]))
+            present = lambda texture, **more: run(final, constants, FINAL_TEXTURES | {(1, 3): canvas, (1, 4): texture}, get_settings(final, **settings, **more))
+            show = lambda **more: np.round(run(ui_alpha, {OWN_CBUFFER: constants[0] + constants[1, 0]}, {0: Texture(gui), OWN_SAMPLER: Sampler(), OWN_SAMPLER + 1: Sampler(point=True)}, get_settings(ui_alpha, **settings, **more))[:, 0] * 255)
+            without, shown = present(constant(0)), show()
+            placed &= np.array_equal(ui_alpha.texel, final.texel)
+            expected = codes[:, 3] if settings.get("mode", HDR) == SDR else codes.max(-1)
+            exact &= np.array_equal(shown, np.where(covered, np.maximum(expected, 1), 0))
+            different = (without != present(Texture(gui))).any(-1)
+            beside &= not different[shown == 0].any() and np.array_equal(shown > 0, covered)
+            if alpha == MARKER and not settings:  # Not where the image is clipped: at the peak, or at 0, which the color blind modes go below
+                least = min(least, different[((codes[:, :3] > 0) & (without[:, :3] > 0) & (without[:, :3] < without[:, :3].max() * 0.999)).any(-1)].mean())
+            hidden &= not show(HideGameplayUI=1).any() and np.array_equal(without, present(Texture(gui), HideGameplayUI=1))
+            runs += 1
+    check(f"UI alpha, {case}: 0 exactly where the final pass has no UI, which equals the image without it there", beside and least > 0.999, f"{runs} runs, at least {least:.1%} of the UI's light differs where nothing is clipped")
+    check(f"UI alpha, {case}: the UI's alpha, in HDR its brightest code if that's more, 1 / 255 at least", exact)
+    check(f"UI alpha, {case}: 0 everywhere with a hidden UI, as the final pass has it", hidden)
+    check(f"UI alpha, {case}: each pixel where the final pass writes it", placed)
+
+
+def check_own_interface(name, hudless, final, sampler):
+    """What Main.cpp gives them: the canvas or the UI, and the first 160 bytes of each of the final pass' buffers as one"""
+    found, theirs = hudless.bindings(), final.bindings()
+    buffer = found.pop((0, OWN_CBUFFER), None)
+    others = {key: value[0] if isinstance(value, tuple) else value for key, value in found.items() if key != SETTINGS}
+    check(f"{name}: both buffers as one, 160 bytes each", buffer == ("buffer", *theirs[0, 0][1:], *(160 + offset for offset in theirs[1, 0][1:])) and max(theirs[0, 0][1:]) < 160 and max(theirs[1, 0][1:]) < 160, str(buffer))
+    check(f"{name}: no other binding than one image, its sampler and the target", others == {(0, 0): "image", (0, sampler): "sampler", (0, OWN_UAV): "storage image"} and hudless.local_size == final.local_size, str(others))
+
+
 def check_final_display(ours):
     marked = CANVAS * F32([1.3, 1.3, 1.3, MARKER])
     textures = FINAL_TEXTURES | {(1, 3): Texture(marked)}
-    plain = get_final_constants(gamma=1)
-    result = run(ours, plain, textures | NO_GUI, get_settings(ours, Dithering=0))[:, :3]
+    plain = get_final_constants()
+    result = undo_slider(run(ours, plain, textures | NO_GUI, get_settings(ours, Dithering=0))[:, :3])
     check("Final, HDR: Luma's canvas isn't clipped", np.abs(result - marked[..., :3].reshape(-1, 3)).max() < 1e-4 and result.max() > 1.5)
     for white, ui in ((120.0, 203.0), (300.0, 100.0)):
-        scene = run(ours, plain, textures | NO_GUI, get_settings(ours, white=white, ui=ui, Dithering=0))[:, :3]
+        scene = undo_slider(run(ours, plain, textures | NO_GUI, get_settings(ours, white=white, ui=ui, Dithering=0))[:, :3], (white / ui) ** (1 / 2.2))
         # What the composition shows: code^2.2 * UI Paper White
         check(f"Final, game {white:.0f} and UI {ui:.0f} nits: the scene's brightness", np.abs(scene ** 2.2 * ui - np.minimum(marked[..., :3].reshape(-1, 3).astype(float) ** 2.2 * white, 1000)).max() < 0.5)
-        slider = run(ours, get_final_constants(), textures | NO_GUI, get_settings(ours, white=white, ui=ui, peak=10000, Dithering=0))[:, :3]
+        slider = run(ours, get_final_constants(gamma=1.3), textures | NO_GUI, get_settings(ours, white=white, ui=ui, peak=10000, Dithering=0))[:, :3]
         code = marked[..., :3].reshape(-1, 3).astype(float)
-        check(f"Final, game {white:.0f} and UI {ui:.0f} nits: the brightness slider around the scene's white", np.abs(slider - np.where(code < 1, code ** 0.8333, code) * (white / ui) ** (1 / 2.2)).max() < 1e-3)
-        full = run(ours, plain, textures | {(1, 4): constant(0.5, 0.25, 0.75, 1)}, get_settings(ours, white=white, ui=ui, Dithering=0))[:, :3]
+        check(f"Final, game {white:.0f} and UI {ui:.0f} nits: the brightness slider's default around the scene's white, wherever it is", np.abs(slider - np.where(code < 1, code ** (1 / 1.2), code) * (white / ui) ** (1 / 2.2)).max() < 1e-3)
+        slider = run(ours, get_final_constants(), textures | NO_GUI, get_settings(ours, HDRTonemap=0, white=white, ui=ui, peak=10000, Dithering=0))[:, :3]
+        check(f"Final, game {white:.0f} and UI {ui:.0f} nits, vanilla: the brightness slider around the scene's white", np.abs(slider - code.clip(0, 1) ** 0.8333 * (white / ui) ** (1 / 2.2)).max() < 1e-3)
+        full = undo_slider(run(ours, plain, textures | {(1, 4): constant(0.5, 0.25, 0.75, 1)}, get_settings(ours, white=white, ui=ui, Dithering=0))[:, :3])
         check(f"Final, game {white:.0f} and UI {ui:.0f} nits: the UI's brightness", np.abs(full - [0.5, 0.25, 0.75]).max() < 1e-4)
     ramp = np.ones((HEIGHT, WIDTH, 4), F32) * F32(MARKER)
     ramp[..., :3] = np.linspace(0, 2, COUNT).reshape(HEIGHT, WIDTH, 1)
-    lifted = run(ours, get_final_constants(), {**textures, **NO_GUI, 3: Sampler(point=True), (1, 3): Texture(ramp)}, get_settings(ours, Dithering=0))[:, 0]
     code = ramp[..., 0].ravel().astype(float)
-    check("Final, HDR: the brightness slider moves what is below white alone, without a step", np.abs(lifted - np.where(code < 1, code ** 0.8333, code)).max() < 1e-4 and np.diff(lifted).min() >= 0 and np.diff(lifted)[code[1:] > 0.1].max() < 1.5 * np.diff(code).max())
+    for gamma in (1 / 1.5, 1 / 1.2, 1.3):
+        for text, mode in (("HDR", {}), ("SDR", {"mode": SDR})):
+            lifted = run(ours, get_final_constants(gamma=gamma), {**textures, **NO_GUI, 3: Sampler(point=True), (1, 3): Texture(ramp)}, get_settings(ours, Dithering=0, **mode))[:, 0]
+            expected = np.minimum(np.where(code < 1, code ** (1 / 1.2), code), 1 if mode else 9)
+            check(f"Final, {text}: the image of the default, without a step at white, with the brightness slider at {1 / gamma:.2f}", np.abs(lifted - expected).max() < 1e-4 and np.diff(lifted).min() >= 0 and np.diff(lifted)[code[1:] > 0.1].max() < 1.5 * np.diff(code).max())
     peak = (1000 / GAME_WHITE) ** (1 / 2.2)
     broken = marked.copy()
     broken[::3, ::5, 0], broken[1::3, ::4, 1], broken[2::3, ::7, :3], broken[4::9, 1::6, :3] = np.nan, np.inf, -5, 1e30
@@ -716,17 +815,17 @@ def check_final_display(ours):
     clean, dithered = (run(ours, plain, textures | NO_GUI | gray, get_settings(ours, Dithering=on, FrameIndex=3))[:, :3] for on in (0, 1))
     difference = np.abs(dithered / np.maximum(clean, 1e-3) - 1)[clean.min(1) > 0.2]  # A step of PQ is about 1% of the light, 0.5% of the code
     check("Final, HDR: the dither is small", 0 < difference.max() < 0.012, f"{difference.max():.2%}")
-    hidden = run(ours, plain, textures, get_settings(ours, HideGameplayUI=1, Dithering=0))[:, :3]
+    hidden = undo_slider(run(ours, plain, textures, get_settings(ours, HideGameplayUI=1, Dithering=0))[:, :3])
     check("Final: Hide Gameplay UI", np.abs(hidden - marked[..., :3].reshape(-1, 3)).max() < 1e-4)
     black = {(1, 3): constant(0), (1, 4): Texture(np.minimum(CANVAS, 1))}
     values = dict(Dithering=0, IsVideo=1, HideGameplayUI=1, VideoAutoHDRBoost=1)
-    off, on = (run(ours, plain, textures | black, get_settings(ours, VideoAutoHDREnable=enable, white=120, ui=203, **values))[:, :3] for enable in (0, 1))
+    off, on = (undo_slider(run(ours, plain, textures | black, get_settings(ours, VideoAutoHDREnable=enable, white=120, ui=203, **values))[:, :3], (120 / 203) ** (1 / 2.2)) for enable in (0, 1))
     check("Final, a video: at the scene's white, never hidden", np.abs(off - np.minimum(CANVAS[..., :3], 1).reshape(-1, 3) * (120 / 203) ** (1 / 2.2)).max() < 1e-4)
     check("Final, a video: AutoHDR brightens its highlights", on.max() > off.max() * 1.05 and np.isfinite(on).all(), f"{off.max():.3f} to {on.max():.3f}")
 
 
 # Each a fault that was easy to make: the file, what of it is replaced, and by what. Or more such pairs.
-TONE, PASS, LAST, SHOT = "Includes/ToneCurve.hlsl", "PostProcess_0x0EBF1051_0x73C460A8.cs_5_0.hlsl", "Final_0x36EAB036.cs_5_0.hlsl", "Screenshot_0x61060496.cs_5_0.hlsl"
+TONE, PASS, LAST, SHOT = "Includes/ToneCurve.hlsl", "PostProcess_0x0EBF1051_0x73C460A8.cs_5_0.hlsl", "Includes/FinalPass.hlsl", "Screenshot_0x61060496.cs_5_0.hlsl"
 # ---- The videos ----
 
 RED, BLUE = 0.299, 0.114  # BT.601's weights of R' and B' in Y'
@@ -867,7 +966,47 @@ MUTATIONS = {
     "a video's border left out": (PLANES, "BinkFullscreenMode >= 2.0", "BinkFullscreenMode >= 9.0"),
     "a video's border in mode 1": (PLANES, "BinkFullscreenMode >= 2.0", "BinkFullscreenMode >= 1.0"),
     "a video's border that isn't transparent": (PLANES, "BinkFullscreenMode == 3.0", "BinkFullscreenMode == 9.0"),
+    "the brightness slider in Luma's image": (LAST, "TONEMAP_TYPE >= 1 ? 1.0 / 1.2 : Gamma;", "Gamma;"),
+    "no brightness slider in the vanilla image": (LAST, "TONEMAP_TYPE >= 1 ? 1.0 / 1.2 : Gamma;", "1.0 / 1.2;"),
+    "the slider's default moves highlights": (LAST, "isExtended && color >= 1.0 ? color : pow", "pow"),
     "the brightness slider at the UI's white": (LAST, "const float white = lerp(sceneWhite, guiWhite, gui.a);", "const float white = 1.0;"),
+}
+
+
+def in_hudless(old, new):
+    """The shared code, changed in the image without the UI alone"""
+    return LAST, old, f"\n#if HUDLESS\n{new}\n#else\n{old}\n#endif\n"
+
+
+HUDLESS_MUTATIONS = {
+    "the image without the UI with another dither": in_hudless("ApplyOutputDithering(color, uv, true,", "ApplyOutputDithering(color, uv + 0.25, true,"),
+    "the image without the UI without grain": in_hudless("if (UpsampleParms.w > 0.0 && ForceSubpixelOffset == 0.0)", "if (false)"),
+    "the image without the UI with grain in still shots": in_hudless("if (UpsampleParms.w > 0.0 && ForceSubpixelOffset == 0.0)", "if (UpsampleParms.w > 0.0)"),
+    "the image without the UI at the UI's white": in_hudless("const float sceneWhite = GetSceneWhite();", "const float sceneWhite = 1.0;"),
+    "the image without the UI without RCAS": in_hudless("[branch] if (LumaSettings.GameSettings.RCASSharpness > 0.0)", "[branch] if (false)"),
+    "the image without the UI with the brightness slider": in_hudless("TONEMAP_TYPE >= 1 ? 1.0 / 1.2 : Gamma;", "Gamma;"),
+    "the image without the UI without the color blind modes": in_hudless("if (UpsampleParms.x > 0.0)", "if (false)"),
+    "the image without the UI with a part of it": in_hudless("float4 gui = 0.0;", "float4 gui = float4(0.0, 0.0, 0.0, 1.0 / 255.0);"),
+    "the image without the UI with its constants a row off": in_hudless("float4 UpsampleSourceOffset;", "float4 Unused; float4 UpsampleSourceOffset;"),
+    "the image without the UI from the nearest pixels": in_hudless("SamplerState LinearClampSampler : register(s0);", "SamplerState LinearClampSampler : register(s1);"),
+    "the image without the UI a pixel off": (HUDLESS_FILE, "FinalPass(id)", "FinalPass(id + uint3(1, 0, 0))"),
+    "the image without the UI without the target's offset": (HUDLESS_FILE, "Target[GetTargetPixel(id)] = float4(FinalPass(id)", "Target[id.xy] = float4(FinalPass(id)"),
+}
+
+UI_ALPHA_MUTATIONS = {
+    "the UI's alpha without light that is added": (HUDLESS_FILE, "alpha = max(alpha, max3(gui.rgb));", ""),
+    "the UI's alpha of one color": (HUDLESS_FILE, "max3(gui.rgb)", "gui.r"),
+    "the UI's alpha of linear light": (HUDLESS_FILE, "max3(gui.rgb)", "gamma_sRGB_to_linear(max3(gui.rgb).xxx, GCT_NONE).x"),
+    "the UI's alpha in SDR as in HDR": (HUDLESS_FILE, "if (LumaSettings.DisplayMode != 0)", ""),
+    "the UI's alpha in SDR in HDR as in SDR": (HUDLESS_FILE, "LumaSettings.DisplayMode != 0", "LumaSettings.DisplayMode == 1"),
+    "the UI's alpha without a least": (HUDLESS_FILE, "max(gui.a, 1.0 / 255.0)", "gui.a"),
+    "the UI's alpha where there is none": (HUDLESS_FILE, "any(gui > 0.0) ? alpha : 0.0", "alpha"),
+    "the UI's alpha not where it only adds light": (HUDLESS_FILE, "any(gui > 0.0)", "gui.a > 0.0"),
+    "the UI's alpha not where it's black": (HUDLESS_FILE, "any(gui > 0.0)", "any(gui.rgb > 0.0)"),
+    "the UI's alpha a pixel off": (HUDLESS_FILE, "SampleGui(GetOutputUV(id), false)", "SampleGui(GetOutputUV(id + uint3(1, 0, 0)), false)"),
+    "the UI's alpha without the target's offset": (HUDLESS_FILE, "AlphaTarget[GetTargetPixel(id)]", "AlphaTarget[id.xy]"),
+    "the UI's alpha of a hidden UI": in_hudless("LumaSettings.GameSettings.HideGameplayUI > 0.5 && !isVideo", "false"),
+    "the UI's alpha between its pixels": in_hudless("return GuiMap.SampleLevel(NearestClampSampler, uv, 0.0);", "return GuiMap.SampleLevel(LinearClampSampler, uv, 0.0);"),
 }
 
 # Of Videos.hpp
@@ -933,6 +1072,9 @@ def check_all(pool, ours, games, shared_final=None):
     jobs += [(check_infinite_light, (post, games[POST])), (check_contrast_and_saturation, (post,)), (check_final_sharpening, (final,)), (check_screenshot, (shots, games[SHOTS], final or shared_final, games[FINAL]))]
     jobs += [(check_moving_curve, (post,)), (check_post_settings, (post, games[POST])), (check_post_broken_input, (post,)), (check_post_negative_scene, (post,)), (check_grading_lut, (post,)), (check_final_display, (final,))]
     jobs += [(check_final_vanilla, (final, games[FINAL], case)) for case in FINAL_CASES]
+    for name, function, sampler in ((HUDLESS, check_hudless, OWN_SAMPLER), (UI_ALPHA, check_ui_alpha, OWN_SAMPLER + 1)):
+        if name in ours:
+            jobs += [(function, (ours[name], final or shared_final, case)) for case in FINAL_CASES] + [(check_own_interface, (name, ours[name], final or shared_final, sampler))]
     jobs += [(check_video, (ours.get(name), games[name], name)) for name in (VIDEO, ADDITIVE)]
     jobs = [job for job in reversed(jobs) if job[1][0]]  # The long ones first
     for taken in pool.map(run_check, *zip(*jobs)):
@@ -972,7 +1114,7 @@ def main():
         count, failures = take_failures(not arguments.quiet)
         print(f"{count} checks, {len(failures)} failures")
         if arguments.mutations and not failures:
-            for text, (file, *replaced) in MUTATIONS.items():
+            for text, (file, *replaced) in (MUTATIONS | HUDLESS_MUTATIONS | UI_ALPHA_MUTATIONS).items():
                 folder = os.path.join(output, "mutated")
                 shutil.copytree(GAME, folder, dirs_exist_ok=True)
                 with open(os.path.join(GAME, file), encoding="utf-8") as source:
@@ -983,7 +1125,8 @@ def main():
                 with open(os.path.join(folder, file), "w", encoding="utf-8") as target:
                     target.write(code)
                 name = file.split("_")[0]
-                check_all(pool, compile_ours(folder, output, ((0, 0),), [name] if name in SHADERS else [VIDEO, ADDITIVE] if file == PLANES else [POST]), games, ours[FINAL])
+                names = [HUDLESS] if text in HUDLESS_MUTATIONS else [UI_ALPHA] if text in UI_ALPHA_MUTATIONS else [name] if name in SHADERS else {PLANES: [VIDEO, ADDITIVE], LAST: [FINAL], TONE: [POST]}[file]
+                check_all(pool, compile_ours(folder, output, ((0, 0),), names), games, ours[FINAL])
                 caught = [name for passed, name, _ in results if not passed]
                 results.clear()
                 print(f"{'ok  ' if caught else 'FAIL'} mutation, {text}: {len(caught)} checks fail{', first: ' + caught[0] if caught else ''}")

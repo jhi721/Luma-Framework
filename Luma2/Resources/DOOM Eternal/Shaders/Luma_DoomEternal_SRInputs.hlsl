@@ -1,6 +1,7 @@
-// DOOM Eternal, what Luma draws around an upscaler in place of the game's TAA: "inputs_cs", the TAA's second target, that the motion blur reads, and the
-// motion vectors; "mask_cs", the reactive mask; "exposure_cs", the exposure; "output_cs", the upscaler's image into the game's own target;
-// "scene_cs", the scene without negative colors.
+// DOOM Eternal, what Luma draws around an upscaler in place of the game's TAA: "inputs_cs", the motion vectors; "motion_blur_cs", the TAA's second target, that
+// the motion blur reads; "mask_cs", the reactive mask; "exposure_cs", the exposure; "output_cs", the upscaler's image into the game's own target;
+// "upscale_cs", the scene there without an upscaler; "scene_cs", the scene without negative colors. With a render scale the scene is smaller than the
+// game's targets.
 #include "Includes/Common.hlsl"
 
 // The game's two constant buffers, one after the other, then Luma's. Shared with TaaInputs.hpp.
@@ -9,10 +10,10 @@ cbuffer TaaInputs : register(b0)
    float4 ProjectionMatrixZ : packoffset(c0); // Of a depth with near 0 and far 1: the game's own is reversed
    float4 MotionBlurParms : packoffset(c6);
    float2 DepthBias : packoffset(c7); // Of what is nearer than x (the weapon): y
-   float4 TexSize : packoffset(c14); // Size, 1 / size
-   float4 PositionToViewTexture : packoffset(c15); // zw: 1 / size
+   float4 TexSize : packoffset(c14); // Of the game's targets: size, 1 / size
    float4 ReactiveParams : packoffset(c18); // Scale, threshold, smallest change, whether there's a previous frame's reactivity
-   float HasBlurLayers : packoffset(c19); // Whether the scene from before and after the depth of field is there
+   float HasBlurLayers : packoffset(c19.x); // Whether the scene from before and after the depth of field is there
+   float2 RenderSize : packoffset(c19.z); // Of the scene, its depth and its velocity
 }
 
 Texture2D<float> DepthMap : register(t0); // Near 1, far 0
@@ -27,17 +28,17 @@ Texture2D<float3> AfterBlurMap : register(t8);
 SamplerState LinearSampler : register(s0);
 SamplerState PointSampler : register(s1);
 
-// ---- The motion vectors ----
+// ---- The motion blur's input ----
 
-// Near 0, far 1. Nothing is as near as what is outside of the image, as in the game.
+// At a pixel of the target: near 0, far 1. Nothing is as near as what is outside of the image, as in the game.
 float GetDepth(int2 pixel)
 {
    const bool isInside = all(pixel >= 0) && all(pixel < int2(TexSize.xy));
-   return 1.0 - (isInside ? DepthMap.Load(int3(pixel, 0)) : 0.0);
+   return 1.0 - (isInside ? DepthMap.SampleLevel(PointSampler, (pixel + 0.5) * TexSize.zw, 0.0) : 0.0);
 }
 
 // The TAA's second target: 1 / the length of the blur's vector, infinite where nothing moves, and the view depth. With the velocity of the closest of the 4
-// diagonal neighbors.
+// diagonal neighbors. By UV, as the game's own pass in front of its DLSS (0x6A55AA44) does with a smaller scene.
 float2 GetMotionBlurInput(int2 pixel)
 {
    float3 closest = float3(-1.0, -1.0, GetDepth(pixel + int2(-1, -1)));
@@ -47,25 +48,31 @@ float2 GetMotionBlurInput(int2 pixel)
       const float depth = GetDepth(pixel + others[i]);
       closest = depth < closest.z ? float3(others[i], depth) : closest;
    }
-   const float2 uv = (pixel + 0.5) * PositionToViewTexture.zw + closest.xy * TexSize.zw;
+   const float2 uv = (pixel + 0.5) * TexSize.zw + closest.xy * TexSize.zw;
    float2 velocity = VelocityMap.SampleLevel(PointSampler, uv, 0.0) * MotionBlurParms.z;
    velocity *= saturate(MotionBlurParms.w * rsqrt(dot(velocity, velocity)));
    const float depth = closest.z + (closest.z < DepthBias.x ? DepthBias.y : 0.0);
    return float2(1.0 / length(velocity * MotionBlurParms.xy), ProjectionMatrixZ.w / (saturate(depth) + ProjectionMatrixZ.z));
 }
 
-// Previous - current, in pixels, y down. Of the pixel's own surface: the upscalers dilate it themselves.
+RWTexture2D<float2> MotionBlurOutput : register(u0);
+
+[numthreads(8, 8, 1)] void motion_blur_cs(uint3 id : SV_DispatchThreadID) {
+   MotionBlurOutput[id.xy] = GetMotionBlurInput(id.xy);
+}
+
+// ---- The motion vectors ----
+
+// Previous - current, in rendered pixels, y down. Of the pixel's own surface: the upscalers dilate it themselves.
 float2 GetMotionVector(int2 pixel)
 {
-   const float2 motion = -VelocityMap.Load(int3(pixel, 0)) * TexSize.xy;
+   const float2 motion = -VelocityMap.Load(int3(pixel, 0)) * RenderSize;
    return all(abs(motion) < 65504.0) ? motion : 0.0; // NaN and infinity would spread through an upscaler's history
 }
 
-RWTexture2D<float2> MotionBlurOutput : register(u0);
-RWTexture2D<float2> MotionVectorOutput : register(u1);
+RWTexture2D<float2> MotionVectorOutput : register(u0);
 
 [numthreads(8, 8, 1)] void inputs_cs(uint3 id : SV_DispatchThreadID) {
-   MotionBlurOutput[id.xy] = GetMotionBlurInput(id.xy);
    MotionVectorOutput[id.xy] = GetMotionVector(id.xy);
 }
 
@@ -113,7 +120,7 @@ RWTexture2D<float> ReactivityOutput : register(u1);
    bool changed = true;
    if (ReactiveParams.w > 0.0)
    {
-      const int2 last = int2(TexSize.xy) - 1;
+      const int2 last = int2(RenderSize) - 1;
       const int2 previous = int2(clamp(floor(pixel + 0.5 + MotionVectorMap.Load(int3(pixel, 0))), 0.0, float2(last)));
       strongest = max(reactivity, PreviousReactivityMap.Load(int3(previous, 0)));
       [branch] if (strongest > 0.0 && strongest >= ReactiveParams.y) // Else it isn't in the mask anyway
@@ -183,4 +190,13 @@ float4 GetOutput(float3 color)
    const float4 clean = GetOutput(color);
    [branch] if (!all(color == clean.rgb)) // NaN too
       SceneInPlace[id.xy] = clean;
+}
+
+// ---- Without an upscaler ----
+
+Texture2D<float3> SmallScene : register(t0);
+
+// For a frame that no upscaler draws while the scene is smaller than the target, at whose pixels the game's TAA would read it
+[numthreads(8, 8, 1)] void upscale_cs(uint3 id : SV_DispatchThreadID) {
+   SceneOutput[id.xy] = GetOutput(SmallScene.SampleLevel(LinearSampler, (id.xy + 0.5) * TexSize.zw, 0.0));
 }

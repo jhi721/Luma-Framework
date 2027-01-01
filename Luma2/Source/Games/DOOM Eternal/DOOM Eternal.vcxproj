@@ -19,9 +19,9 @@
     <UseLumaFSR4>true</UseLumaFSR4>
     <UseLumaXeSS>true</UseLumaXeSS>
     <!-- Optional Frame Generation SDKs -->
-    <UseLumaXeSSFG>false</UseLumaXeSSFG>
-    <UseLumaStreamline>false</UseLumaStreamline>
-    <UseLumaFSRFG>false</UseLumaFSRFG>
+    <UseLumaXeSSFG>true</UseLumaXeSSFG>
+    <UseLumaStreamline>true</UseLumaStreamline>
+    <UseLumaFSRFG>true</UseLumaFSRFG>
     <!-- Set <LumaGameDir> in an untracked <ProjectName>.vcxproj.user file to auto-deploy builds -->
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />

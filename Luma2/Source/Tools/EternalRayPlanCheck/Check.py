@@ -393,7 +393,7 @@ def check_registration(replaced=None):
     for path in sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(MAIN)), "*.hpp"))):
         with open(path, encoding="utf-8") as header:
             headers += header.read()
-    for kind, prefix, call, least in (("texture", "doom_eternal_", "DB::RegisterRuntimeTexture", 18), ("shader", "DoomEternal_", "Shaders::Files::AddCustom", 9)):
+    for kind, prefix, call, least in (("texture", "doom_eternal_", "DB::RegisterRuntimeTexture", 26), ("shader", "DoomEternal_", "Shaders::Files::AddCustom", 13)):
         used = set(re.findall(rf'"({prefix}\w+)"_h', code + headers)) | set(re.findall(rf'(?:Hash::Name|\bget)\("({prefix}\w+)"', code + headers))
         registered = {name for name in find_registered(code, headers, call) if name.startswith(prefix)}
         check(f"Main.cpp registers each {kind} that it uses", len(used) > least and used == registered, f"{len(used)}, different: {sorted(used ^ registered)}")
@@ -422,6 +422,9 @@ CODE_MUTATIONS = {
 }
 MAIN_MUTATIONS = {
     "a texture that isn't registered": ('"doom_eternal_canvas", "doom_eternal_motion_vectors"', '"doom_eternal_motion_vectors"'),
+    "a texture of its own that isn't registered": ('   DB::RegisterRuntimeTexture("doom_eternal_ao_geo_ids", DB::Invalidation::SwapchainResize | DB::Invalidation::Idle);\n', ""),
+    "a header's textures that aren't registered": ("for (const std::string_view name : DoomEternal::AO_TEXTURES)\n", 'for (const std::string_view name : {"doom_eternal_ao"})\n'),
+    "a header's shaders that aren't registered": ("for (const auto& [name, entry] : DoomEternal::AO_SHADERS)\n", 'for (const auto& [name, entry] : {std::pair{"DoomEternal_AOInputs", "inputs_cs"}})\n'),
     "a shader that isn't registered": ('{"DoomEternal_SRMask", "mask_cs"}, ', ""),
 }
 

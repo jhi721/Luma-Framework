@@ -3,8 +3,11 @@
     python Check.py <folder with the game's SPIR-V, <hash>.cs.spv> <folder with the TAA's captures> [--game <the game's folder>] [--quiet] [--mutations]
 
 Compiles Luma_DoomEternal_SRInputs.hlsl as Core does for Vulkan, with warnings as failures, and runs its SPIR-V (DoomToneCheck's Spirv.py): the motion blur's
-input and the motion vectors against the game's own TAAs, the reactive mask on made up scenes and on the captured one, the exposure and the output.
-TaaInputsCheck.cpp has the C++ side: TaaInputs.hpp on the captured weights, who draws a frame, and with --game Engine.hpp in both executables. --mutations: faults put into both on purpose, each of which has to fail. VULKAN_SDK: for dxc
+input and the motion vectors against the game's own TAAs, the reactive mask on made up scenes and on the captured one, the exposure and the output; at 50%
+and 67% the motion blur's input against the game's pass in front of its own DLSS, and the plain upscale.
+TaaInputsCheck.cpp has the C++ side: TaaInputs.hpp on the captured weights, who draws a frame, and with --game Engine.hpp in both executables. CameraCheck.cpp: frame
+generation's camera, from the TAA's constants in two frames, on made up ones in motion and on the captured one, against the velocity fill's formula, which view is the
+last frame's, and the constants' places against the SPIR-V. Main.cpp: what has to agree with these files. --mutations: faults put into all of it on purpose, each of which has to fail. VULKAN_SDK: for dxc
 and the SPIR-V tools. Needs Visual Studio."""
 import argparse
 import concurrent.futures
@@ -31,9 +34,11 @@ CORE = os.path.join(LUMA2, "Resources", "Global", "Shaders")
 FILE = "Luma_DoomEternal_SRInputs.hlsl"
 HEADERS = [os.path.join(LUMA2, "Source", "Games", "DOOM Eternal", name) for name in ("TaaInputs.hpp", "Engine.hpp")]
 EXECUTABLES = ("DOOMEternalx64vk.exe", os.path.join("doomSandBox", "DOOMSandBox64vk.exe"))
-ENTRIES = ("inputs_cs", "mask_cs", "exposure_cs", "output_cs", "scene_cs")
+ENTRIES = ("inputs_cs", "motion_blur_cs", "mask_cs", "exposure_cs", "output_cs", "upscale_cs", "scene_cs")
 # The TAA's hash: the binding of its velocity target, history and color target in set 1. The second pair has the geometry's ids and the ghosting mask.
 TAAS = {"46621C16": (3, 4, 5), "06E5D9BB": (3, 4, 5), "83AC5FCA": (4, 5, 8), "6B872615": (4, 5, 8)}
+FILLS = ("F5FCEACE", "1FEE4474")  # What writes the camera's motion into the velocity: NVIDIA's and AMD's
+NO_TAA = "6A55AA44"  # What the game runs in place of the TAA, also in front of its own DLSS
 SETTINGS = (7, 13)
 CBUFFER, SAMPLERS, UAV = 48, 64, 96  # Where Core moves b0, s0 and u0 (Compiler::OWN_SPIRV_*_SHIFT)
 WIDTH, HEIGHT = 64, 40
@@ -163,8 +168,8 @@ def flat(*value):
     return image(np.broadcast_to(np.asarray(value, F32), (HEIGHT, WIDTH, len(value))))
 
 
-def get_constants(size=(WIDTH, HEIGHT), blur=(64.0, 40.0, 0.5, 0.05), weapon=(0.3, 0.01), reactive=(1.0, 0.2, 0.05, 0.0), layers=0.0):
-    """[the game's in set 0, in set 1, Luma's of both]"""
+def get_constants(size=(WIDTH, HEIGHT), blur=(64.0, 40.0, 0.5, 0.05), weapon=(0.3, 0.01), reactive=(1.0, 0.2, 0.05, 0.0), layers=0.0, render=None):
+    """[the game's in set 0, in set 1, Luma's of both]. size: the output's. render: the scene's, if it's another one."""
     view = np.zeros((14, 4), F32)
     view[0], view[1], view[2] = [0, 0, -1.00001, -0.0600004], [0, 1.24481, 0, 0], [*size, 0, 0]
     view[3:6] = np.array([-0.0181497, 0.243885, -0.000737097, 0.107286, 0.680291, -0.0093357, 0, -0.00323988, 0, 0, 0, 0]).reshape(3, 4)
@@ -173,7 +178,7 @@ def get_constants(size=(WIDTH, HEIGHT), blur=(64.0, 40.0, 0.5, 0.05), weapon=(0.
     view[13] = [0.05, 0.03, 0, 0]
     sizes = [*size, 1 / size[0], 1 / size[1]]
     instance = np.array([sizes, sizes, sizes, [0.1, 0, 0, 0]], F32)
-    luma = np.array([[*reactive], [layers, 0, 0, 0]], F32)
+    luma = np.array([[*reactive], [layers, 0, *(render or size)]], F32)
     return view.tobytes(), instance.tobytes(), view.tobytes() + instance.tobytes() + luma.tobytes()
 
 
@@ -207,8 +212,7 @@ def check_inputs(ours, games):
     velocity = make_velocity(random)
     for case, options in (("", {}), (", long blurs", {"blur": (1920.0, 1080.0, 2.0, 0.01), "weapon": (0.1, 0.2)})):
         constants = get_constants(**options)
-        made = ours["inputs_cs"].run(COUNT, {CBUFFER: constants[2]}, {0: image(depth), 1: image(velocity), **SAMPLER_BINDINGS}, IDS)
-        blur, motion = made["image", UAV][:, :2], made["image", UAV + 1][:, :2]
+        blur, motion = (ours[entry].run(COUNT, {CBUFFER: constants[2]}, {0: image(depth), 1: image(velocity), **SAMPLER_BINDINGS}, IDS)["image", UAV][:, :2] for entry in ("motion_blur_cs", "inputs_cs"))
         for taa, game in games.items():
             expected = run_game(game, taa, constants, depth, velocity, scene, history)["image", (1, TAAS[taa][0])][:, :2]
             still = np.isinf(expected[:, 0])
@@ -219,7 +223,7 @@ def check_inputs(ours, games):
     check("motion vectors: the velocity of the pixel itself, in pixels, turned around", np.abs(motion + velocity.reshape(-1, 2) * [WIDTH, HEIGHT]).max() < 1e-5)
     broken = velocity.copy()
     broken[3, 3], broken[5, 5], broken[7, 7], broken[9, 9] = np.nan, [np.inf, 0], [0, -np.inf], [1e6, 0]
-    motion = ours["inputs_cs"].run(COUNT, {CBUFFER: constants[2]}, {0: image(depth), 1: image(broken), **SAMPLER_BINDINGS}, IDS)["image", UAV + 1][:, :2].reshape(HEIGHT, WIDTH, 2)
+    motion = ours["inputs_cs"].run(COUNT, {CBUFFER: constants[2]}, {0: image(depth), 1: image(broken), **SAMPLER_BINDINGS}, IDS)["image", UAV][:, :2].reshape(HEIGHT, WIDTH, 2)
     check("motion vectors: 0 for what isn't a number, or too large", (motion[[3, 5, 7, 9], [3, 5, 7, 9]] == 0).all() and np.isfinite(motion).all())
 
 
@@ -228,7 +232,7 @@ def check_direction(ours, games):
     velocity = np.broadcast_to(np.array([5.3 / WIDTH, -3.6 / HEIGHT], F32), (HEIGHT, WIDTH, 2))
     depth = np.full((HEIGHT, WIDTH), 0.01, F32)
     constants = get_constants()
-    motion = ours["inputs_cs"].run(COUNT, {CBUFFER: constants[2]}, {0: image(depth), 1: image(velocity), **SAMPLER_BINDINGS}, IDS)["image", UAV + 1][:, :2]
+    motion = ours["inputs_cs"].run(COUNT, {CBUFFER: constants[2]}, {0: image(depth), 1: image(velocity), **SAMPLER_BINDINGS}, IDS)["image", UAV][:, :2]
     pointed = np.stack(IDS[:2], -1) + 0.5 + motion
     inside = ((pointed > 3) & (pointed < np.array([WIDTH, HEIGHT]) - 3)).all(-1)
     scene = image(np.random.default_rng(2).random((HEIGHT, WIDTH, 3)))
@@ -251,14 +255,54 @@ def check_return(games):
         check(f"{taa} draws from any ghosting mask without rubbish", valid, f"up to {max(picture.max() for picture in made):.2f} from up to 4")
 
 
+# ---- A smaller scene ----
+
+def check_render_scale(ours, no_taa):
+    random = np.random.default_rng(9)
+    for percent in (50, 67):
+        size = tuple((side * percent + 50) // 100 for side in (WIDTH, HEIGHT))
+        depth = random.uniform(0.001, 0.9, (size[1], size[0])).astype(F32)
+        velocity = random.uniform(-0.03, 0.03, (size[1], size[0], 2)).astype(F32)
+        velocity[:, size[0] // 2:size[0] // 2 + 4] = 0
+        constants = get_constants(render=size)
+        textures = {0: image(depth), 1: image(velocity), **SAMPLER_BINDINGS}
+        motion = ours["inputs_cs"].run(size[0] * size[1], {CBUFFER: constants[2]}, textures, get_ids(*size))["image", UAV][:, :2]
+        check(f"at {percent}%: the motion vectors are in rendered pixels", np.abs(motion + velocity.reshape(-1, 2) * size).max() < 1e-5)
+
+        made = ours["motion_blur_cs"].run(COUNT, {CBUFFER: constants[2]}, textures, IDS)["image", UAV][:, :2]
+        view = np.frombuffer(constants[0], F32).reshape(14, 4)
+        scene = random.random((size[1], size[0], 3)) * 4
+        game_view = np.concatenate([view[:3], view[6:14]]).tobytes()  # Without the TAA's kernel
+        expected = no_taa.run(COUNT, {0: game_view, 1: bytes(4096), (1, 0): constants[1]}, {2: image(depth), 3: Sampler(point=True), (1, 1): image(velocity), (1, 2): image(scene, Loaded)}, IDS)["image", (1, 3)][:, :2]
+        # At the border the TAA, and so Luma, has nothing outside of the image, where this pass has the border again
+        inside = ((np.stack(IDS[:2], -1) >= 1) & (np.stack(IDS[:2], -1) < np.array([WIDTH, HEIGHT]) - 1)).all(-1)
+        still = np.isinf(expected[:, 0])
+        moves = inside & ~still
+        error = max(np.abs(made[moves, 0] / expected[moves, 0] - 1).max(), np.abs(made[inside, 1] / expected[inside, 1] - 1).max())
+        check(f"at {percent}%: the motion blur's input is the one of {NO_TAA}", np.array_equal(np.isinf(made[inside, 0]), still[inside]) and 0.02 < still.mean() < 0.9 and error < 1e-5 and not np.isnan(made).any(), f"largest relative error {error:.1e}")
+
+        upscale = lambda color: ours["upscale_cs"].run(COUNT, {CBUFFER: constants[2]}, {0: image(color), **SAMPLER_BINDINGS}, IDS)["image"].reshape(HEIGHT, WIDTH, 4)
+        columns, rows = np.meshgrid(np.arange(size[0]) + 0.5, np.arange(size[1]) + 0.5)
+        ramp = np.stack([columns / size[0], rows / size[1], np.full_like(columns, 7.0)], -1)
+        made = upscale(ramp)
+        columns, rows = np.meshgrid((np.arange(WIDTH) + 0.5) / WIDTH, (np.arange(HEIGHT) + 0.5) / HEIGHT)
+        limit = lambda position, side: np.clip(position, 0.5 / side, 1 - 0.5 / side)
+        expected = np.stack([limit(columns, size[0]), limit(rows, size[1]), np.full_like(columns, 7.0), np.ones_like(columns)], -1)
+        check(f"at {percent}%: without an upscaler the whole scene is in the output, filtered", np.abs(made - expected).max() < 1 / 256, f"off by {np.abs(made - expected).max():.1e}")
+        odd = scene.copy()
+        odd[1, 1], odd[3, 3], odd[5, 5], odd[7, 7] = np.nan, -5.0, np.inf, -np.inf
+        made = upscale(odd)
+        check(f"at {percent}%: that is finite, not negative, with an alpha of 1", np.isfinite(made).all() and made.min() >= 0 and made.max() <= 64512 and (made[..., 3] == 1).all())
+
+
 # ---- The reactive mask ----
 
 def run_mask(ours, scene, opaque, exposure=1.0, depth=None, previous=None, motion=(0, 0), before=None, after=None, reactive=(1.0, 0.2, 0.05), size=(WIDTH, HEIGHT)):
-    """[mask, reactivity]. `scene` and so on: height x width x 3."""
+    """[mask, reactivity]. `scene` and so on: height x width x 3. All of it is as large as the scene, whatever the output's size."""
     zeros = np.zeros((size[1], size[0]))
-    constants = get_constants(size, reactive=(*reactive, float(previous is not None)), layers=float(before is not None))
+    constants = get_constants((size[0] * 2, size[1] * 2), render=size, reactive=(*reactive, float(previous is not None)), layers=float(before is not None))
     unused = image(np.full((size[1], size[0], 3), np.nan))
-    textures = {0: image(zeros + 0.01 if depth is None else depth), 2: image(scene), 3: image(opaque), 4: image([[exposure]]), 5: unused if previous is None else image(previous), 6: image(np.broadcast_to(np.asarray(motion, F32), (size[1], size[0], 2)))}
+    textures = {0: image(zeros + 0.01 if depth is None else depth), 2: image(scene), 3: image(opaque), 4: image([[exposure]]), 5: unused if previous is None else image(previous, Loaded), 6: image(np.broadcast_to(np.asarray(motion, F32), (size[1], size[0], 2)))}
     textures |= {7: unused if before is None else image(before), 8: unused if after is None else image(after), **SAMPLER_BINDINGS}
     made = ours["mask_cs"].run(size[0] * size[1], {CBUFFER: constants[2]}, textures, get_ids(*size))
     return [made["image", UAV + i][:, 0].reshape(size[1], size[0]) for i in (0, 1)]
@@ -288,6 +332,10 @@ def check_mask(ours, games):
     check("glass that moves with its motion vectors isn't", (held == 0).all())
     jumped = run_mask(ours, moved_scene, opaque, previous=reactivity)[0]
     check("glass that moves without them is, where it is new", (jumped[moved & ~dilate(glass)] > 0.89).all())
+    border = np.zeros((HEIGHT, WIDTH), bool)
+    border[:, -6:] = True
+    entering = flat_opaque + border[..., None] * 3.0
+    check("glass at the border, whose motion vectors point out of the image, isn't", (run_mask(ours, entering, flat_opaque, previous=run_mask(ours, entering, flat_opaque)[1], motion=(5, 0))[0][border] == 0).all())
     sky = np.zeros((HEIGHT, WIDTH)) + 0.01
     sky[:, :15] = 0
     check("nothing is in the sky, whose clouds the opaque scene doesn't have", is_glass(run_mask(ours, scene, opaque, depth=sky)[0], where=glass & (sky > 0)))
@@ -417,10 +465,10 @@ def read_weights(captures, output):
     return path
 
 
-def check_code(output, weights, executables, replaced=()):
-    """TaaInputs.hpp and Engine.hpp, or with the replacements, each in one of them"""
+def copy_code(output, name, replaced):
+    """A check's source with TaaInputs.hpp and Engine.hpp, or with the replacements, each in one of them"""
     os.makedirs(output, exist_ok=True)
-    source = shutil.copy(os.path.join(HERE, "TaaInputsCheck.cpp"), output)
+    source = shutil.copy(os.path.join(HERE, name), output)
     codes = {}
     for path in HEADERS:
         with open(path, encoding="utf-8") as header:
@@ -431,19 +479,90 @@ def check_code(output, weights, executables, replaced=()):
     for name, code in codes.items():
         with open(os.path.join(output, name), "w", encoding="utf-8") as header:  # Next to the source, so before the game's
             header.write(code)
-    failed, printed = Native.run(output, [source, os.path.join(LUMA2, "Source", "Core", "System", "MemoryScan.cpp")], weights, *executables, game="DOOM Eternal")
+    return source
+
+
+def run_code(output, source, core, *arguments):
+    """Returns what was printed, None if it doesn't build"""
+    failed, printed = Native.run(output, [source, os.path.join(LUMA2, "Source", "Core", *core)], *arguments, game="DOOM Eternal")
     if failed is None:
-        check("TaaInputsCheck.cpp builds without warnings", False, printed)
-        return
+        check(f"{os.path.basename(source)} builds without warnings", False, printed)
+        return None
     lines = [line for line in printed.splitlines() if line[:4] in ("ok  ", "FAIL")]
     for line in lines:
         check("C++: " + line[5:], line.startswith("ok"))
-    check("C++: all of its checks ran", failed == sum(line.startswith("FAIL") for line in lines) and len(lines) > 10, f"exit code {failed}")
+    check(f"C++: all checks of {os.path.basename(source)} ran", failed == sum(line.startswith("FAIL") for line in lines) and len(lines) > 10, f"exit code {failed}")
+    return printed
+
+
+def check_code(output, weights, executables, replaced=()):
+    run_code(output, copy_code(output, "TaaInputsCheck.cpp", replaced), ("System", "MemoryScan.cpp"), weights, *executables)
+
+
+def check_camera(output, replaced=()):
+    return run_code(output, copy_code(output, "CameraCheck.cpp", replaced), ("Effects", "MotionVectors", "MotionVectorObjects.cpp"))
+
+
+def check_main(replaced=("", "")):
+    """What Main.cpp says a second time"""
+    with open(os.path.join(os.path.dirname(HEADERS[0]), "Main.cpp"), encoding="utf-8") as source:
+        code = source.read()
+    with open(HEADERS[0], encoding="utf-8") as header:
+        camera = re.findall(r"/\*inverted_depth\*/ (\w+)", header.read())
+    assert not replaced[0] or code.count(replaced[0]) == 1, replaced[0]
+    code = code.replace(*replaced) if replaced[0] else code
+    options = re.findall(r"\.sr = \{[^}]*\.inverted_depth = (\w+)", code)
+    check("Main.cpp: the depth is as inverted for the upscalers and frame generation as the camera's", len(options) == 1 and options == camera, f"{options}, the camera's: {camera}")
+    fills = re.findall(r"VELOCITY_FILL_CS\[\] = \{([^}]*)\}", code)
+    found = {value.strip()[2:] for value in fills[0].split(",")} if len(fills) == 1 else set()
+    check("Main.cpp: the velocity fills are these", found == set(FILLS), str(sorted(found)))
+
+
+# The constants that both have, by their place among the members
+VIEW_MEMBERS = {"projectionmatrixz": 0, "projectionmatrixy": 1, "customviewprojectiondepthrangendc": 7, "customviewprojectiondepthbias": 8, "frustumvectl_x": 9, "frustumvecdirx_x": 12, "frustumvecdiry_x": 15, "globalvieworigin_x": 18, "globalvieworigindeltatoprev_x": 21}
+PREVIOUS_MEMBERS = {"prevcenteredworldtowindoww": 3, "prevcenteredworldtowindowx": 4, "prevcenteredworldtowindowy": 5}
+
+
+def check_offsets(folder, printed):
+    """CameraCheck.cpp's offsets against the game's shaders, and what these do with them"""
+    ours = {"taa": {}, "fill": {}}
+    for view, field, offset in re.findall(r"^offset (\w+) (\w+) (\d+)$", printed or "", re.M):
+        ours[view][field] = int(offset)
+    for view, shaders, fields in (("taa", TAAS, VIEW_MEMBERS), ("fill", FILLS, VIEW_MEMBERS | PREVIOUS_MEMBERS)):
+        for shader in shaders:
+            path = os.path.join(folder, f"{shader}.cs.spv")
+            reflection = json.loads(tool("spirv-cross", path, "--reflect", check=True).stdout)
+            members = reflection["types"][next(buffer["type"] for buffer in reflection["ubos"] if (buffer["set"], buffer["binding"]) == (0, 0))]["members"]
+            # The array at the end isn't the game's: its buffer is as large as what is in front of it
+            last = members[-2]
+            end = last["offset"] + {"float": 4, "uint": 4, "vec4": 16}[last["type"]]
+            game = {field: members[place]["offset"] for field, place in fields.items()} | {"size": (end + 15) // 16 * 16}
+            check(f"{shader}: the constants are where the struct has them", is_same := ours[view] == game and "array" in members[-1], "" if is_same else f"{ours[view]}, the game: {game}")
+            named = os.path.join(folder, "..", "spv_named", f"{shader}.cs.spv")
+            if os.path.isfile(named):
+                names = json.loads(tool("spirv-cross", named, "--reflect", check=True).stdout)
+                check(f"{shader}: the engine's names of them", all(any(len(members) > place and members[place]["name"] == field for members in (kind["members"] for kind in names["types"].values())) for field, place in fields.items()))
+    for shader in FILLS:
+        code = re.sub(r"\b_\d+\._m", "m", tool("spirv-cross", "-V", os.path.join(folder, f"{shader}.cs.spv"), check=True).stdout)
+        vector = lambda first: rf"vec3\(m{first}, m{first + 1}, m{first + 2}\)"
+        row = lambda place: rf"dot\((\w+), m{place}\.xyz\) \+ m{place}\.w"
+        steps = (rf"\({vector(9)} \+ \({vector(12)} \* \w+\.x\)\) \+ \({vector(15)} \* \w+\.y\)", rf"{vector(21)} \+ \(\w+ \* \w+\)", r"m0\.w / \(.* \+ m0\.z\)", rf"1\.0 / \({row(3)}\)", rf"vec2\({row(4)}, {row(5)}\)")
+        missing = [step for step in steps if not re.search(step, code)]
+        check(f"{shader}: its formula is the one of CameraCheck.cpp", not missing, ", ".join(missing))
 
 
 SHADER_MUTATIONS = {
     "motion vectors that aren't turned around": ("motion = -VelocityMap", "motion = VelocityMap"),
-    "motion vectors in UV": ("Load(int3(pixel, 0)) * TexSize.xy;", "Load(int3(pixel, 0));"),
+    "motion vectors in UV": ("Load(int3(pixel, 0)) * RenderSize;", "Load(int3(pixel, 0));"),
+    "motion vectors in the output's pixels": ("Load(int3(pixel, 0)) * RenderSize;", "Load(int3(pixel, 0)) * TexSize.xy;"),
+    "the blur's depth at the output's pixels": ("DepthMap.SampleLevel(PointSampler, (pixel + 0.5) * TexSize.zw, 0.0)", "DepthMap.Load(int3(pixel, 0))"),
+    "filtered depth for the blur": ("DepthMap.SampleLevel(PointSampler", "DepthMap.SampleLevel(LinearSampler"),
+    "the blur's neighbors a rendered pixel away": ("closest.xy * TexSize.zw", "closest.xy / RenderSize"),
+    "the mask's border at the output's size": ("int2(RenderSize) - 1", "int2(TexSize.xy) - 1"),
+    "the plain upscale in the corner": ("(id.xy + 0.5) * TexSize.zw", "(id.xy + 0.5) / RenderSize"),
+    "the plain upscale half a pixel off": ("(id.xy + 0.5) * TexSize.zw", "id.xy * TexSize.zw"),
+    "the plain upscale without a filter": ("SmallScene.SampleLevel(LinearSampler", "SmallScene.SampleLevel(PointSampler"),
+    "the plain upscale as it is": ("GetOutput(SmallScene.SampleLevel(LinearSampler, (id.xy + 0.5) * TexSize.zw, 0.0))", "float4(SmallScene.SampleLevel(LinearSampler, (id.xy + 0.5) * TexSize.zw, 0.0), 1.0)"),
     "NaN in the motion vectors": ("all(abs(motion) < 65504.0) ? motion : 0.0", "motion"),
     "the farthest neighbor": ("depth < closest.z ? float3", "depth > closest.z ? float3"),
     "the last of equal neighbors": ("depth < closest.z ? float3", "depth <= closest.z ? float3"),
@@ -494,11 +613,11 @@ CODE_MUTATIONS = {
     "a later history": ("(frame > last_frame && ", "(true && "),
     "a fallback that keeps the history": ("last_frame = fallback == SrFallback::None ? frame : 0;", "last_frame = fallback == SrFallback::None ? frame : last_frame.load();"),
     "another size that keeps the history": ("   {\n      last_frame = 0;\n   }", "   {\n   }"),
-    "a scaled frame for the upscaler": ("if (!state.is_full_size)", "if (false)"),
+    "a scaled frame for the upscaler": ("if (!state.has_expected_size)", "if (false)"),
     "a frame without its jitter": ("if (!state.has_jitter)", "if (false)"),
     "a frame without its images": ("state.has_inputs ? SrFallback::None : SrFallback::Inputs", "SrFallback::None"),
-    "the width alone": ("scene.x != output.x || scene.y != output.y", "scene.x != output.x"),
-    "the height alone": ("scene.x != output.x || scene.y != output.y", "scene.y != output.y"),
+    "the width alone": ("scene.x != expected.x || scene.y != expected.y", "scene.x != expected.x"),
+    "the height alone": ("scene.x != expected.x || scene.y != expected.y", "scene.y != expected.y"),
     "back at once": ("return full_frames >= wait;", "return true;"),
     "back soon without the hold": ("wait = !is_held ? FREE_FRAMES : (", "wait = !is_held && false ? FREE_FRAMES : ("),
     "a wait that never grows": ("std::min(wait * 2, FREE_FRAMES)", "HELD_FRAMES"),
@@ -506,11 +625,125 @@ CODE_MUTATIONS = {
     "the engine held without an upscaler": ("return holds_full_size && is_free", "return (holds_full_size || true) && is_free"),
     "NVIDIA DLSS's limits held": ("return holds_full_size && is_free", "return holds_full_size && (is_free || true)"),
     "the engine never held": ("? 1.f : minimum", "? 0.f : minimum"),
+    "a change of the scale as the engine's own": ("         if (is_following)", "         if (false)"),
+    "a long wait after a change of the scale": ("      wait = 0;\n      full_frames = FREE_FRAMES;\n", ""),
+    "an engine that may take forever": ("settling -= settling > 0;", ""),
+    "a scene that is small on both sides alone": ("scene.x < target.x || scene.y < target.y", "scene.x < target.x && scene.y < target.y"),
+    "the weapon's depth range without a TAA": ("full.weapon_depth_bias = view.depth_range_bias.y;", ""),
+    "the size cut off": ("* scale + 0.5f", "* scale"),
+    "the width for both sides": ("{get(output.x), get(output.y)}", "{get(output.x), get(output.x)}"),
+    "a scale without the hooks": ("state.is_available && ", ""),
+    "a scale without Luma": ("state.is_enabled && ", ""),
+    "a scale without an upscaler": ("state.is_upscaling && ", ""),
+    "a scale without the TAA": (" && state.has_taa &&", " &&"),
+    "a scale that isn't held": (" && !state.is_held ?", " ?"),
+    "a setting below 50%": ("MIN_RENDER_SCALE = 0.5f", "MIN_RENDER_SCALE = 0.33f"),
+    "an engine that always follows": ("is_following = is_other && settling > 0;", "is_following = is_other;"),
+    "an engine that follows with its size": ("is_following = is_other && settling > 0;", "is_following = settling > 0;"),
+    "a hold a frame late": ("failed_frames >= FAILED_FRAMES", "failed_frames > FAILED_FRAMES"),
+    "a hold by failures apart": ("failed_frames = drew ? 0 : failed_frames + counts;", "failed_frames += !drew && counts;"),
+    "a hold while the engine follows": ("fallback != SrFallback::Scaled || !is_following", "true || is_following"),
+    "no hold after a frame that followed": ("fallback != SrFallback::Scaled || !is_following", "!is_following"),
+    "a hold with another reason": ("         reason = fallback;", "         reason = SrFallback::Failed;"),
+    "a hold that ends at once": ("drawn_frames >= needed_frames", "drawn_frames >= 1"),
+    "a hold that ends by frames apart": ("drawn_frames = drew ? drawn_frames + 1 : 0;", "drawn_frames += drew;"),
+    "a hold that never grows": ("needed_frames * 2, MIN", "needed_frames, MIN"),
+    "a hold without a limit": ("MIN_DRAWN_FRAMES, MAX_DRAWN_FRAMES)", "MIN_DRAWN_FRAMES, UINT32_MAX)"),
+    "a hold that stays long": ("      if (drawn_frames >= STABLE_FRAMES)\n         needed_frames = 0;\n", ""),
+    "a hold that is short again too soon": ("drawn_frames >= STABLE_FRAMES", "drawn_frames >= 60"),
+    "a hold by frames at the other size": ("if (is_scaled == IsHeld())", "if (false)"),
+    "a hold that outlives the setting": ("current.scale == choice.scale && ", ""),
+    "a hold that outlives the upscaler": ("current.upscaler == choice.upscaler && ", ""),
+    "a hold that outlives the output's size": (" && current.output == choice.output", ""),
+    "a length that outlives the choice": ("      *this = {};\n", "      reason = SrFallback::None;\n      failed_frames = drawn_frames = 0;\n"),
+    "the engine asked at every present": ("asked.exchange(scale) != scale", "asked.exchange(scale) >= 0.f"),
+    "the game's own DLSS at Luma's size": ("scale >= 1.f || !IsLumas()", "scale >= 1.f"),
+    "Luma's ratio with the game's own DLSS": ("      if (!IsLumas())\n         return std::nullopt;", "      if (!code.base[0])\n         return std::nullopt;"),
+    "the ratio the other way around": ("float(output.x) / float(base.x)", "float(base.x) / float(output.x)"),
+    "the output's size changed": ("std::atomic_ref(*code.base[0]).store", "std::atomic_ref(*code.output[0]).store"),
+    "any operands": ("return is_consistent ?", "return is_consistent || true ?"),
+    "another variable for the height": ("GetOperand<int32_t>(update, 0x7E)}", "GetOperand<int32_t>(update, 0x7E) + 1}"),
+    "another function called": (" && GetOperand<std::byte>(refresh, 0x17) == update", ""),
+    "the mip bias of the scale alone": ("std::log2(*ratio) - 1.f : 0.f", "std::log2(*ratio) : 0.f"),
+    "the mip bias turned around": ("std::log2(*ratio) - 1.f : 0.f", "-std::log2(*ratio) - 1.f : 0.f"),
+    "a mip bias at 100%": ("std::log2(*ratio) - 1.f : 0.f", "std::log2(*ratio) - 1.f : -1.f"),
+    "a mip bias in place of the player's": ("players = variable.fetch_add(offset)", "players = variable.exchange(offset)"),
+    "a mip bias that adds up": ("   variable.compare_exchange_strong(lumas, players);\n", "   (void)lumas;\n"),
+    "a mip bias that undoes the console": ("variable.compare_exchange_strong(lumas, players);", "variable.store(players + 0.f * lumas);"),
+    "a mip bias that isn't a number": (" && std::isfinite(*value) ?", " ?"),
+    "a mip bias at any address": ("% alignof(float) == 0 && IsVariable(value)", "% alignof(float) == 0"),
+    "another variable for the mip bias": ("GetOperand<std::byte*>(update, 0xF7)", "GetOperand<std::byte*>(update, 0x4C)"),
+    "a bloom level off": ("return 1 + i / BloomCode::LEVEL_TARGETS;", "return i / BloomCode::LEVEL_TARGETS;"),
+    "a bloom without its last level": ("PYRAMID_TARGETS = 6 * LEVEL_TARGETS", "PYRAMID_TARGETS = 5 * LEVEL_TARGETS"),
+    "a bloom without its last targets": ("i < BloomCode::PYRAMID_TARGETS", "i < BloomCode::PYRAMID_TARGETS - 1"),
+    "the bloom's second targets at the base size": ("i < BloomCode::SHARED_TARGETS", "i < 0u * BloomCode::SHARED_TARGETS"),
+    "the bloom's second targets a level off": ("return 3 + i;", "return 2 + i;"),
+    "lens flares at the base size": ("if (*code.lens_flares == target)", "if (false)"),
+    "lens flares a level off": ("      return 2;\n", "      return 3;\n"),
+    "the refraction's history at the base size": ("i < BloomCode::REFRACTION_TARGETS", "i < BloomCode::REFRACTION_TARGETS - 1"),
+    "the refraction's history before it's there": ("*code.refraction && i <", "i <"),
+    "a bloom without a pixel": ("std::max(output.x >> *shift, 1u), std::max(output.y >> *shift, 1u)", "output.x >> *shift, output.y >> *shift"),
+    "Luma's bloom with the game's own DLSS": ("size = scale.GetRatio() ?", "size = scale.GetRatio() || true ?"),
+    "a bloom that stays Luma's": ("      size = scale.GetRatio() ? Luma::Math::uint2{uint32_t(output[0]), uint32_t(output[1])} : Luma::Math::uint2{};", "      if (scale.GetRatio())\n         size = Luma::Math::uint2{uint32_t(output[0]), uint32_t(output[1])};"),
+    "the bloom's width for both sides": ("uint32_t(output[0]), uint32_t(output[1])}", "uint32_t(output[0]), uint32_t(output[0])}"),
+    "any operands for the bloom": ("return is_consistent && are_variables ?", "return (is_consistent || true) && are_variables ?"),
+    "a bloom in any function's targets": ("is_operand(compare_images, 0x321, code.pyramid) && ", ""),
+    "a call of any function for the bloom": (" && is_operand(compare_images, 0xAEF, compare_target)", ""),
+    "another offset of the refraction's history": ("std::memcmp(resize_images + 0x33A, &BloomCode::REFRACTION_OFFSET, sizeof(uint32_t)) == 0 && ", ""),
+}
+CAMERA_MUTATIONS = {
+    "up is down": ("combine(0.0, 0.0, -0.5)", "combine(0.0, 0.0, 0.5)"),
+    "right is left": ("{combine(0.0, 0.5, 0.0)", "{combine(0.0, -0.5, 0.0)"),
+    "the corner for the center": ("combine(1.0, 0.5, 0.5)", "combine(1.0, 0.0, 0.0)"),
+    "the origin turned around": ("= -dot(of[axis], origin) / length_squared", "= dot(of[axis], origin) / length_squared"),
+    "no origin": ("= -dot(of[axis], origin) / length_squared", "= 0.0 * dot(of[axis], origin)"),
+    "the motion turned around": ("0.0, view.origin_delta[0], view.origin_delta[1], view.origin_delta[2], 1.0}}", "0.0, -view.origin_delta[0], -view.origin_delta[1], -view.origin_delta[2], 1.0}}"),
+    "no motion": ("0.0, view.origin_delta[0], view.origin_delta[1], view.origin_delta[2], 1.0}}", "0.0, 0.0, 0.0, 0.0, 1.0}}"),
+    "a motion in floats next to the origin": ("0.0, view.origin_delta[0],", "0.0, view.view_origin[0] - (view.view_origin[0] - view.origin_delta[0]),"),
+    "the last frame's motion": ("0.0, view.origin_delta[0], view.origin_delta[1], view.origin_delta[2], 1.0}}", "0.0, last->origin_delta[0], last->origin_delta[1], last->origin_delta[2], 1.0}}"),
+    "axes that aren't by their length": ("of[axis][row] / length_squared", "of[axis][row]"),
+    "the view for column vectors": ("view_projection.m.data(), /*row_vectors*/ true", "view_projection.m.data(), /*row_vectors*/ false"),
+    "the view transposed": ("view_projection.m.data(), /*row_vectors*/ true", "view_projection.GetTransposed().m.data(), /*row_vectors*/ true"),
+    "the reprojection transposed": ("= clip_to_offset * offset_to_last * get_view_projection(*last_axes, {});", "= (clip_to_offset * offset_to_last * get_view_projection(*last_axes, {})).GetTransposed();"),
+    "the reprojection in another order": ("= clip_to_offset * offset_to_last * get_view_projection(*last_axes, {});", "= get_view_projection(*last_axes, {}) * offset_to_last * clip_to_offset;"),
+    "this frame and the last one swapped": ("= clip_to_offset * offset_to_last * get_view_projection(*last_axes, {});", "= (clip_to_offset * offset_to_last * get_view_projection(*last_axes, {})).GetInverted();"),
+    "this frame's rotation for the last one": ("= clip_to_offset * offset_to_last * get_view_projection(*last_axes, {});", "= clip_to_offset * offset_to_last * get_view_projection(*axes, {});"),
+    "the origin twice": ("= clip_to_offset * offset_to_last * get_view_projection(*last_axes, {});", "= clip_to_offset * offset_to_last * get_view_projection(*last_axes, {last->view_origin[0], last->view_origin[1], last->view_origin[2]});"),
+    "the way back isn't": ("std::ranges::transform(clip_to_prev_clip.GetInverted().m, ", "std::ranges::transform(clip_to_prev_clip.m, "),
+    "the depth not inverted": ("/*inverted_depth*/ true)", "/*inverted_depth*/ false)"),
+    "the planes swapped": ("depth_a = 1.0 + view.projection_matrix_z.z, depth_b = -double(view.projection_matrix_z.w)", "depth_a = -double(view.projection_matrix_z.z), depth_b = view.projection_matrix_z.w"),
+    "a depth without its far plane": ("depth_a = 1.0 + view.projection_matrix_z.z", "depth_a = 0.0 * view.projection_matrix_z.z"),
+    "a depth without its near plane": ("(row == 3 ? depth_b : 0.0);", "0.0;"),
+    "a broken projection": ("FindProjection(view) ? find_axes(view) : std::nullopt", "find_axes(view)"),
+    "a skewed frustum": ("return are_axes && is_projections", "return (are_axes || is_projections) && is_projections"),
+    "another field of view": ("return are_axes && is_projections", "return (are_axes || is_projections) && are_axes"),
+    "a frustum at any depth": (" && std::abs(get_length(axes[2]) - 1.0) < TOLERANCE;", ";"),
+    "a broken last view that refuses the camera": ("   if (!last_axes)\n      return camera;", "   if (!last_axes)\n      return last ? std::nullopt : camera;"),
+    "no camera in the first frame": ("   if (!last_axes)\n      return camera;", "   if (!last_axes)\n      return last ? camera : std::nullopt;"),
+    "an endless motion": ("is_finite(moved.clip_to_prev_clip) && is_finite(moved.prev_clip_to_clip) ?", "true ?"),
+    "an endless motion that refuses the camera": ("is_finite(moved.prev_clip_to_clip) ? moved : camera;", "is_finite(moved.prev_clip_to_clip) ? std::optional(moved) : std::nullopt;"),
+    "a last view from any time": ("IsHistoryLost(last.frame, current.frame) || (last.phase", "(last.phase"),
+    "a skipped frame that only turned": ("*current.phase != (*last.phase + 1) % JITTER_PHASES", "false"),
+    "a phase that never starts over": ("(*last.phase + 1) % JITTER_PHASES", "*last.phase + 1"),
+    "a phase that has to be known": ("(last.phase && current.phase && *current.phase !=", "(!last.phase || !current.phase || *current.phase !="),
+    "a teleport": ("<= tolerance)) // False for NaN", "<= 1e9 + tolerance))"),
+    "NaN in the origin": ("if (!(std::abs(from + delta - to) <= tolerance))", "if (std::abs(from + delta - to) > tolerance)"),
+    "the motion to the last frame": ("std::abs(from + delta - to)", "std::abs(from - delta - to)"),
+    "no motion in the origins": ("std::abs(from + delta - to)", "std::abs(from - to)"),
+    "the last frame's motion in the origins": ("delta = current.view.origin_delta[axis]", "delta = last.view.origin_delta[axis]"),
+    "no tolerance for floats": ("tolerance = 2.0 *", "tolerance = 0.0 *"),
+    "two axes alone": ("for (size_t axis = 0; axis < 3; axis++)\n   {\n      const double from", "for (size_t axis = 0; axis < 2; axis++)\n   {\n      const double from"),
+}
+
+MAIN_MUTATIONS = {
+    "another depth for the upscalers": (".inverted_depth = true", ".inverted_depth = false"),
+    "another velocity fill": ("VELOCITY_FILL_CS[] = {0xF5FCEACE, 0x1FEE4474}", "VELOCITY_FILL_CS[] = {0xF5FCEACE}"),
 }
 
 
-def check_shaders(ours, games, captures):
+def check_shaders(ours, games, no_taa, captures):
     check_inputs(ours, games)
+    check_render_scale(ours, no_taa)
     check_direction(ours, games)
     check_mask(ours, games)
     check_captured_mask(ours, captures)
@@ -526,20 +759,26 @@ def take():
     return taken
 
 
-def run_shader_mutation(text, replaced, games, captures):
+def run_shader_mutation(text, replaced, games, no_taa, captures):
     with tempfile.TemporaryDirectory() as output:
         with open(os.path.join(GAME, FILE), encoding="utf-8") as source:
             code = source.read()
         assert code.count(replaced[0]) == 1, text
         with open(os.path.join(output, FILE), "w", encoding="utf-8") as target:
             target.write(code.replace(*replaced))
-        check_shaders(compile_ours(output, output, (0,)), games, captures)
+        check_shaders(compile_ours(output, output, (0,)), games, no_taa, captures)
     return take()
 
 
 def run_code_mutation(replaced, weights, executables):
     with tempfile.TemporaryDirectory() as output:
         check_code(output, weights, executables, replaced)
+    return take()
+
+
+def run_camera_mutation(replaced):
+    with tempfile.TemporaryDirectory() as output:
+        check_camera(output, replaced)
     return take()
 
 
@@ -562,11 +801,14 @@ def main():
     with tempfile.TemporaryDirectory() as output:
         weights = read_weights(arguments.captures, output)
         games = {taa: flatten(os.path.join(arguments.spirv, f"{taa}.cs.spv"), os.path.join(output, taa)) for taa in TAAS}
+        no_taa = flatten(os.path.join(arguments.spirv, f"{NO_TAA}.cs.spv"), os.path.join(output, NO_TAA))
         ours = compile_ours(GAME, output)
-        check_shaders(ours, games, arguments.captures)
+        check_shaders(ours, games, no_taa, arguments.captures)
         check_return(games)
         check_negative_taa(ours, games)
         check_code(os.path.join(output, "code"), weights, executables)
+        check_offsets(arguments.spirv, check_camera(os.path.join(output, "camera")))
+        check_main()
         taken = take()
         for passed, name, detail in taken:
             if not passed or not arguments.quiet:
@@ -575,8 +817,13 @@ def main():
         print(f"{len(taken)} checks, {len(failures)} failures")
         if arguments.mutations and not failures:
             with concurrent.futures.ProcessPoolExecutor(6) as pool:
-                jobs = {text: pool.submit(run_shader_mutation, text, replaced, games, arguments.captures) for text, replaced in SHADER_MUTATIONS.items()}
+                jobs = {text: pool.submit(run_shader_mutation, text, replaced, games, no_taa, arguments.captures) for text, replaced in SHADER_MUTATIONS.items()}
                 jobs |= {text: pool.submit(run_code_mutation, replaced, weights, executables) for text, replaced in CODE_MUTATIONS.items()}
+                jobs |= {text: pool.submit(run_camera_mutation, replaced) for text, replaced in CAMERA_MUTATIONS.items()}
+                for text, replaced in MAIN_MUTATIONS.items():
+                    check_main(replaced)
+                    jobs[text] = concurrent.futures.Future()
+                    jobs[text].set_result(take())
                 for text, job in jobs.items():
                     caught = [name for passed, name, _ in job.result() if not passed]
                     built = not any("builds without" in name for name in caught)
