@@ -50,5 +50,6 @@ float4 main(
          glow += ThresholdGlow(TEXCOORD);
       }
    }
-   return glow.yzwx;
+   // The focus blur upgrades this target to fp16 (see ps_focus_blur_pass1 0x3659FB11), the glow keeps the 8-bit one's clamp
+   return saturate(glow.yzwx);
 }

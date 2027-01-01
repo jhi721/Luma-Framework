@@ -44,6 +44,9 @@ inline constexpr uint32_t GLOW_COMPOSITE[] = {0xBA1E66BE, 0xD30DE54B};
 inline constexpr uint32_t COLOR_CORRECT[] = {0x6D1C9FA9, 0x374AD627, 0x58F2C4F0, 0x6BB3F5CA, 0x9DAF7DB7, 0x821B1EEF, 0x9ECD97D6, 0xFD0CFC1A, 0x61966971, 0x4D451698, 0xB3FB5120, 0xEA825DED, 0x17B5EBE2, 0xC41167E8, 0x06317C91, 0x531AE3C2, 0xB65DCB82, 0xE21FFB4D, 0x610F5616, 0x0B1FDA5E, 0x5ED223C8, 0x55725573, 0x1CA987C6, 0x666F4F66, 0xFC89801D, 0xF7084089, 0xEE029834, 0x082680F6, 0x40982C7F, 0x78CC3CC7, 0xCB74D2A0, 0xD9569579, 0x4E638B19, 0x730E5427, 0x6A3DAC9E, 0x6AA3023E, 0xB82F56C5, 0xD11A0E54, 0x56F12D55, 0x088E8283, 0x5D77D604, 0x2E5B0380, 0xA78E78A7, 0x2D43043E, 0xF0C9699F, 0xB34FBFA4, 0xD7FA738E, 0x3A09E0B6, 0x19119791, 0xD2421305, 0x6BCBF281, 0x8219A12C, 0x20579838, 0x2F965246, 0xC29C4AB0, 0x9B262F30, 0xCD437C1A, 0x97DD473F, 0x205D75F8, 0xF2F09A4E, 0x064069A9, 0x2EC53A03, 0xEEDDE2B4, 0x9F71E68D, 0xC198424E, 0x7E6401DB, 0x5EF619B4, 0x3680579F, 0xB6C95B59, 0xAC65E7BC, 0x89305791, 0x1EBB2351, 0xBF672B8C, 0xDA24F077, 0x5FAFE955, 0x25E478F2, 0xB2A5A291, 0xF959448C, 0x58953ECA, 0x76F0AF91, 0x996843BB, 0x71F2C053, 0x6AB907C7, 0xB7219688, 0xB0EFB0C5, 0x6A522411, 0x58514F0F, 0x92860786};
 // The color correct of a stage without a grade: a plain copy whose bytecode other copies share (ps_texture_a255)
 inline constexpr uint32_t COLOR_CORRECT_UNGRADED[] = {0x99116E8E, 0xBCC20EE4};
+// ps_focus_blur_pass1: the DoF's gaussian, and the focus blur's, which goes from a 1024x1024 copy of the scene through two 1024x512 targets back
+// over the scene. The glow's level 0 is the second one.
+inline constexpr uint32_t FOCUS_BLUR_PASS1[] = {0x3659FB11, 0x635D9CA6};
 // ps_small_buf: an offscreen particle buffer over the scene (ONE/INV_SRC_ALPHA, the buffer's alpha is its transmittance)
 inline constexpr uint32_t PARTICLE_COMPOSITE[] = {0xE608934F, 0x9E8360DB};
 // fx_reflection_waterpool: the puddles, blended over the scene in consecutive draws after every other transparent object

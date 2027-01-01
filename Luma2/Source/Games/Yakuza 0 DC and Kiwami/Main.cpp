@@ -125,6 +125,7 @@ constexpr D3D12_RESOURCE_STATES RENDER_TARGET = D3D12_RESOURCE_STATE_RENDER_TARG
 constexpr D3D12_RESOURCE_STATES PIXEL_READABLE = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 // A mode's textures go this many presents after its last draw
 constexpr uint64_t IDLE_FRAMES = 300;
+constexpr uint2 GLOW_SIZE = {1024, 512};
 // cb_luma_global_settings.DisplayMode
 constexpr int32_t DISPLAY_SDR = 0;
 constexpr int32_t DISPLAY_HDR = 1;
@@ -1093,7 +1094,7 @@ DrawResult OnDrawOrDispatch(const Call& call)
 
    // What the replacements read in LumaData.CustomData1
    if (Has(passes, Pass::VanillaSceneSource))
-      draw_flag = bound.color.format == DXGI_FORMAT_B8G8R8A8_UNORM || bound.color.format == DXGI_FORMAT_R8G8B8A8_UNORM || bound.color.format == DXGI_FORMAT_R32_FLOAT; // Not an upgraded target
+      draw_flag = bound.color.size == GLOW_SIZE || bound.color.format == DXGI_FORMAT_B8G8R8A8_UNORM || bound.color.format == DXGI_FORMAT_R8G8B8A8_UNORM || bound.color.format == DXGI_FORMAT_R32_FLOAT; // Not an upgraded target, or the glow's, one of which the focus blur upgrades
    else if (Has(passes, Pass::ColorCorrectUngraded))
       draw_flag = is_ungraded;
    else if (Has(passes, Pass::ScreenEffectColor))
@@ -1699,6 +1700,8 @@ void Luma::Game::Init()
       .cbuffers = {.settings_slot = 13, .data_slot = 12, .update_luma_instance_data = UpdateInstanceData},
       .bindings = {.game_root_parameters = {std::begin(ObjectMotion::ROOT_PARAMETERS), std::end(ObjectMotion::ROOT_PARAMETERS)}},
       .samplers = {.upgrade = true},
+      // The focus blur's targets, or it clips the highlights it covers
+      .chains = {.seeds = {{Hashes::FOCUS_BLUR_PASS1[0], {.rtv_slots = {0}}}, {Hashes::FOCUS_BLUR_PASS1[1], {.rtv_slots = {0}}}}},
       .swapchain = {.mode = Display::Swapchain::Mode::Mirror, .hdr_output = Display::Swapchain::OutputMode::ScRgb, .borderless = true, .upgrade_buffer = true},
       .composition = {.post_process_space = 0, .early_display_encoding = false, .vanilla_encoding = 1, .gamma_correction = 1, .ui_draw_type = 2},
       .sr = {.enable = true, .hdr = true, .inverted_depth = false, .mvs_jittered = false, .auto_exposure = false},
@@ -1711,7 +1714,7 @@ void Luma::Game::Init()
       .formats = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_TYPELESS,
          DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, DXGI_FORMAT_B8G8R8X8_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R11G11B10_FLOAT},
       .size_filters = SizeFilters::SwapchainResolution | SizeFilters::SwapchainAspectRatio | SizeFilters::CustomSize | SizeFilters::No1Px,
-      .custom_sizes = {{1024, 768}},
+      .custom_sizes = {{1024, 768}, {1024, 1024}}, // The DoF's light blur layer, the copy of the scene the focus blur reads
    });
 
    Events events = {.on_present = OnPresent};

@@ -2076,9 +2076,17 @@ public:
          std::optional<bool> flag;
          if (original_shader_hashes.Contains(shader_hashes_vanilla_scene_sources))
          {
-            // Whether the target isn't an upgraded one: still 8-bit, or the exposure meter's R32
-            const reshade::api::format target_format = (state.render_target_views.empty() ? reshade::api::format::unknown : state.render_target_views[0].format);
-            flag = target_format == reshade::api::format::b8g8r8a8_unorm || target_format == reshade::api::format::r8g8b8a8_unorm || target_format == reshade::api::format::r32_float;
+            // Whether the target isn't an upgraded one: still 8-bit, or the exposure meter's R32. The glow's 1024x512 ones are upgraded for the
+            // focus blur only
+            reshade::api::format target_format = reshade::api::format::unknown;
+            bool is_glow_target = false;
+            if (!state.render_target_views.empty() && state.render_target_views[0].resource != 0)
+            {
+               target_format = state.render_target_views[0].format;
+               const reshade::api::resource_desc target_desc = cmd_list_data.cmd_list->get_device()->get_resource_desc({state.render_target_views[0].resource});
+               is_glow_target = target_desc.texture.width == 1024 && target_desc.texture.height == 512;
+            }
+            flag = is_glow_target || target_format == reshade::api::format::b8g8r8a8_unorm || target_format == reshade::api::format::r8g8b8a8_unorm || target_format == reshade::api::format::r32_float;
          }
          else if (original_shader_hashes.Contains(shader_hashes_color_correct_ungraded))
          {
@@ -3737,8 +3745,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
          reshade::api::format::r11g11b10_float,
       };
       texture_format_upgrades_2d_size_filters = 0 | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainResolution | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainAspectRatio | (uint32_t)TextureFormatUpgrades2DSizeFilters::CustomSize | (uint32_t)TextureFormatUpgrades2DSizeFilters::No1Px;
-      // The DoF's light blur layer (ps_decal_3x2 -> fx_dof3_1), which clipped the blurred highlights
-      texture_format_upgrades_2d_custom_sizes = {{1024, 768}};
+      // The DoF's light blur layer (ps_decal_3x2 -> fx_dof3_1), which clipped the blurred highlights. The focus blur's copy of the scene (1024x1024)
+      // and its two blur targets (1024x512), which clipped the scene to SDR under it. On D3D12 "auto_texture_format_upgrade_shader_hashes" would
+      // replace the size filters, so the glow's and the water reflection's 1024x512 targets come along: their shaders keep the 8-bit clamp.
+      texture_format_upgrades_2d_custom_sizes = {{1024, 768}, {1024, 1024}, {1024, 512}};
 
       // DLAA's mip bias (see "OnPresent()"), on the anisotropic samplers, which also get 16x
       enable_samplers_upgrade = true;
