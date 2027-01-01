@@ -116,7 +116,7 @@ constexpr std::string_view DESCRIPTION =
    "Luma for \"DOOM Eternal\" is developed by DristoforColumb and is open source and free.\n"
    "It adds HDR, replaces TAA with DLSS, FSR 3/4, XeSS or Luma TAA upscaling and Directional Occlusion with XeGTAO or GT-VBAO, and adds DLSS, FSR and XeSS frame generation.\n"
    "It also improves ray traced reflections.\n"
-   "Leave HDR and NVIDIA DLSS off in the video settings: Luma's replace them. Keep anti-aliasing on for DLSS, FSR, XeSS and Luma TAA, and enable Directional Occlusion for XeGTAO and GT-VBAO.\n"
+   "Leave HDR and NVIDIA DLSS off in the video settings: Luma's replace them. Enable Directional Occlusion for XeGTAO and GT-VBAO.\n"
    "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
    "Thanks to the Luma team and contributors.";
 constexpr std::string_view CREDITS[] = {"DristoforColumb", "RenoDX (Ritsu)", "XeGTAO (Intel)", "GT-VBAO (Mirko Salm)", "AMD FidelityFX (RCAS + FSR)", "NVIDIA NGX (DLSS)", "Intel XeSS"};
@@ -1611,7 +1611,7 @@ void DrawSettings(DeviceData& device_data)
    if (FG::ShouldGenerate() && last_tonemap < RECENT_PRESENTS)
    {
       if (lacks_taa)
-         warn("Frame Generation needs the game's temporal anti-aliasing, which isn't running. In the game's video settings, turn anti-aliasing on and, on an NVIDIA GPU, the game's own DLSS off.");
+         warn("Frame Generation needs the game's temporal anti-aliasing, which isn't running. Turn NVIDIA DLSS off in the game's video settings.");
       else if (has_taa && fallback == SrFallback::Scaled && !SR::IsActive())
          warn("Frame Generation needs resolution scaling turned off in the game's video settings.");
       if (frame_generation.can_run && GetAsyncPostProcess() != 0)
@@ -1624,7 +1624,7 @@ void DrawSettings(DeviceData& device_data)
    if (const SrFallback reason = device_data.game->hold_reason; reason != SrFallback::None)
       warn(std::format("Render Scale is held at 100%, because the upscaler kept failing below it. Reason: {}. Luma tries it again once the upscaler has worked at 100% for a while, or at once if you change Render Scale or the upscaler.", DoomEternal::SR_FALLBACK_NAMES[size_t(reason)]));
    if (lacks_taa)
-      warn("The upscaler replaces the game's temporal anti-aliasing, which isn't running. In the game's video settings, turn anti-aliasing on and, on an NVIDIA GPU, the game's own DLSS off.");
+      warn("The upscaler replaces the game's temporal anti-aliasing, which isn't running. Turn NVIDIA DLSS off in the game's video settings.");
    else if (has_taa && fallback != SrFallback::None && device_data.game->is_plain)
       warn(std::format("The scene is upscaled without the upscaler. Reason: {}.", DoomEternal::SR_FALLBACK_NAMES[size_t(fallback)]));
    else if (has_taa && fallback == SrFallback::Scaled && scaling.scale.GetAsked() >= 1.f)
