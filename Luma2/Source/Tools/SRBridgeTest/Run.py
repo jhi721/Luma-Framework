@@ -21,4 +21,4 @@ TEST = Program("SRBridgeTest.exe", (os.path.join(os.path.dirname(os.path.abspath
                                      os.path.join(CORE, "Effects", "SuperResolution", "SRBridgeSession.cpp"),
                                      os.path.join(CORE, "System", "UpscalerProcess.cpp"), os.path.join(CORE, "Utils", "DXGI", "DXGIFormat.cpp")), OPTIONS,
                ("d3d11.lib", "dxgi.lib", "d3dcompiler.lib", "dxguid.lib"))
-main("LumaSRBridgeTest", [TEST], [("", "SRBridgeTest.exe")], {"x86": ("x86", ())})
+main("LumaSRBridgeTest", [TEST], [("", "SRBridgeTest.exe", *sys.argv[1:])], {"x86": ("x86", ())})

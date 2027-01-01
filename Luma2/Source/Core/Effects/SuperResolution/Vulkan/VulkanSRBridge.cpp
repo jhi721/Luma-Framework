@@ -243,7 +243,7 @@ void Send(Session& session, std::shared_ptr<const RecordedDraw> draw, uint64_t v
 Imports::ImageDesc GetImageDesc(const TextureInfo& info)
 {
    constexpr VkImageUsageFlags USAGE = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
-   return {.format = Utils::Format::Vulkan::FromDXGI(DXGI_FORMAT(info.format)), .extent = {info.width, info.height}, .usage = USAGE};
+   return {.type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT, .format = Utils::Format::Vulkan::FromDXGI(DXGI_FORMAT(info.format)), .extent = {info.width, info.height}, .usage = USAGE};
 }
 
 std::expected<void, Refusal> CheckTextures(const DeviceDispatch& dispatch, const std::array<TextureInfo, TEXTURES>& infos)

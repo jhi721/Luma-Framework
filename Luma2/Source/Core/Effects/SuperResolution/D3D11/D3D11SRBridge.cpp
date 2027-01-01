@@ -244,7 +244,7 @@ struct Connection : Helper
          return false;
       is_lost = true;
       // Odd values publish the inputs, even values publish the output. The helper only
-      // signals reply after queuing and flushing fence (value + 1) on its D3D11 device
+      // signals reply after queuing fence (value + 1) on its D3D12 device
       // (exiting without setting reply on failure), so a GPU-side wait afterwards is safe.
       const uint64_t value = message->input_value ? message->input_value + 2 : 1;
       message->input_value = value;

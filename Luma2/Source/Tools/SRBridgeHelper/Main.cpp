@@ -6,22 +6,25 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <d3d11_4.h>
+#include <vector>
+#include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <wrl/wrappers/corewrappers.h>
 
-#include "Effects/SuperResolution/D3D11/D3D11Providers.hpp"
+#include "Effects/SuperResolution/D3D12/D3D12Providers.hpp"
 #include "Effects/SuperResolution/SRBridgeProtocol.hpp"
+#include "Hooks/D3D12/D3D12Lifetime.hpp"
 #include "Log/Log.hpp"
 #include "Log/LogFile.hpp"
-#include "Resources/D3D11/D3D11ResourceAllocator.hpp"
+#include "Resources/D3D12/D3D12ResourceAllocator.hpp"
 #include "Resources/ResourcePool.hpp"
 #include "System/Modules.hpp"
 #include "System/Paths.hpp"
 
 #include "Effects/FrameGeneration/FGBridgeProtocol.hpp"
 #include "FrameGeneration.hpp"
+#include "Gpu.hpp"
 #include "ShaderCompiler.hpp"
 #include "Shaders/ShaderCompilerProtocol.hpp"
 
@@ -36,9 +39,13 @@ using namespace Luma::Effects::SR::Bridge;
 using Microsoft::WRL::ComPtr;
 namespace Wrappers = Microsoft::WRL::Wrappers;
 using Handle = Wrappers::HandleT<Wrappers::HandleTraits::HANDLETraits>;
-namespace Interop = Luma::Display::D3D11::D3D12Interop;
-namespace Allocator = Luma::Resources::Allocator::D3D11;
-static_assert(TYPE_COUNT == PROVIDERS && INPUT_BINDINGS<ID3D11Resource>.size() == TEXTURES);
+namespace Lifetime = Luma::Hooks::Lifetime::D3D12;
+namespace Allocator = Luma::Resources::Allocator::D3D12;
+constexpr auto& BINDINGS = INPUT_BINDINGS<ID3D12Resource>;
+static_assert(TYPE_COUNT == PROVIDERS && BINDINGS.size() == TEXTURES);
+
+// A direct queue: FSR's exposure is cleared as a render target. With only 3 lists, recording waited for the GPU.
+using Gpu = HelperGpu<D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, 8>;
 
 Handle Duplicate(HANDLE parent, uint64_t value)
 {
@@ -55,55 +62,52 @@ uint64_t Give(HANDLE parent, HANDLE handle)
    return uintptr_t(result);
 }
 
-// For Prepare. Its content doesn't matter, but for an exposure that isn't 0.
-ComPtr<ID3D11Texture2D> CreateInput(ID3D11Device* device, ID3D11DeviceContext* context, const TextureInfo& info)
+HRESULT CreateTexture(ID3D12Device* device, const TextureInfo& info, D3D12_HEAP_FLAGS heap_flags, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& texture)
 {
-   ComPtr<ID3D11Texture2D> texture;
-   ComPtr<ID3D11RenderTargetView> view;
-   D3D11_TEXTURE2D_DESC desc = {info.width, info.height, 1, 1, DXGI_FORMAT(info.format), {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET, 0, 0};
-   if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture)))
-   {
-      desc.BindFlags = D3D11_BIND_SHADER_RESOURCE; // A format that isn't written
-      device->CreateTexture2D(&desc, nullptr, &texture);
-   }
-   constexpr float GRAY[] = {0.5f, 0.5f, 0.5f, 0.5f};
-   if (texture && SUCCEEDED(device->CreateRenderTargetView(texture.Get(), nullptr, &view)))
-      context->ClearRenderTargetView(view.Get(), GRAY);
-   return texture;
+   constexpr D3D12_HEAP_PROPERTIES HEAP = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+   const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = info.width, .Height = info.height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT(info.format), .SampleDesc = {.Count = 1}, .Flags = flags};
+   return device->CreateCommittedResource(&HEAP, heap_flags, &desc, state, nullptr, IID_PPV_ARGS(texture.ReleaseAndGetAddressOf()));
+}
+
+// The state a provider has the texture in
+D3D12_RESOURCE_STATES GetDrawState(size_t binding)
+{
+   return BINDINGS[binding].usage == InputUsage::Output ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 }
 
 struct Renderer
 {
-   ComPtr<ID3D11Device5> device;
-   ComPtr<ID3D11DeviceContext4> context;
-   ComPtr<ID3D11Fence> fence, output_fence; // What it waits for and what it signals: one, unless they're the helper's
-   Native::Backends backends;
-   ComPtr<ID3D11Texture2D> textures[TEXTURES];
+   Gpu gpu;
+   ComPtr<ID3D12Fence> fence, output_fence; // What it waits for and what it signals: one, unless they're the helper's
+   D3D12::Native::Backends<> backends;
+   ComPtr<ID3D12Resource> textures[TEXTURES]; // In COMMON between the draws
    uint32_t generation = 0;
    bool starts_over = false; // The histories have a Prepare's frames
    bool creates = false; // The textures and the fences are the helper's
 
    ~Renderer()
    {
-      if (!device)
+      if (!gpu.list) // It didn't start
          return;
-      context->ClearState();
+      // A game that is gone may have left a draw waiting for its fence. What that uses can't be released.
+      constexpr DWORD MAX_WAIT_MS = 3000;
+      const Handle idle(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+      if (gpu.fence->GetCompletedValue() < gpu.value && (FAILED(gpu.fence->SetEventOnCompletion(gpu.value, idle.Get())) || WaitForSingleObject(idle.Get(), MAX_WAIT_MS) != WAIT_OBJECT_0))
+      {
+         Luma::Log::Warning("SR bridge: the GPU isn't done with the last draw, the process ends without releasing anything");
+         Luma::Log::Close();
+         TerminateProcess(GetCurrentProcess(), 0);
+      }
+      // The last references to the providers' objects go while their libraries are loaded
+      Lifetime::ForgetReferences(gpu.list.Get());
+      gpu.queue.Reset();
       Providers::ForEach(backends, [](auto& provider) { Deinit(provider.state); });
-      Interop::Release(device.Get());
-      Allocator::ReleaseDeviceObjects(device.Get());
+      Allocator::ReleaseDeviceObjects(gpu.device.Get());
    }
 
    bool Start(HANDLE parent, Message& message)
    {
-      ComPtr<IDXGIFactory4> factory;
-      ComPtr<IDXGIAdapter1> adapter;
-      const LUID luid = {message.luid_low, message.luid_high};
-      if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter))))
-         return false;
-      const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-      ComPtr<ID3D11Device> base;
-      ComPtr<ID3D11DeviceContext> immediate;
-      if (FAILED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels, UINT(std::size(levels)), D3D11_SDK_VERSION, &base, nullptr, &immediate)) || FAILED(immediate.As(&context)) || FAILED(base.As(&device)))
+      if (!gpu.Init({message.luid_low, message.luid_high}, D3D_FEATURE_LEVEL_11_0))
          return false;
       creates = !message.fence;
       if (creates)
@@ -116,30 +120,32 @@ struct Renderer
       else
       {
          const Handle shared = Duplicate(parent, message.fence);
-         if (!shared.IsValid() || FAILED(device->OpenSharedFence(shared.Get(), IID_PPV_ARGS(&fence))))
+         if (!shared.IsValid() || FAILED(gpu.device->OpenSharedHandle(shared.Get(), IID_PPV_ARGS(&fence))))
             return false;
          output_fence = fence;
       }
 
-      Allocator::CreateDeviceObjects(device.Get());
+      Allocator::CreateDeviceObjects(gpu.device.Get());
       Providers::ForEach(backends, [&](auto& provider) {
-         Providers::Init(provider, device.Get());
+         Providers::Init(provider, gpu.device.Get());
          const auto& cap = provider.state.capabilities;
          auto& info = message.providers[size_t(provider.type)];
          info = {cap.initialized, cap.supported, cap.auto_selectable, cap.min_resolution, cap.fsr4_supported_models};
          strncpy_s(info.version, cap.provider_version.c_str(), _TRUNCATE);
       });
-      if (auto* interop = Interop::GetOrCreate(device.Get()))
-         interop->depth_already_converted = true;
       return true;
    }
 
    // Its handle in the game's process, 0 without one
-   uint64_t CreateFence(HANDLE parent, ComPtr<ID3D11Fence>& created) const
+   uint64_t Share(HANDLE parent, ID3D12DeviceChild* object) const
    {
       HANDLE shared = nullptr;
-      const bool ok = SUCCEEDED(device->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&created))) && SUCCEEDED(created->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &shared));
-      return ok ? Give(parent, shared) : 0;
+      return SUCCEEDED(gpu.device->CreateSharedHandle(object, nullptr, GENERIC_ALL, nullptr, &shared)) ? Give(parent, shared) : 0;
+   }
+
+   uint64_t CreateFence(HANDLE parent, ComPtr<ID3D12Fence>& created) const
+   {
+      return SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&created))) ? Share(parent, created.Get()) : 0;
    }
 
    // The textures of the frames after this one.
@@ -147,31 +153,39 @@ struct Renderer
    {
       ++message.generation; // The providers start over
       std::ranges::fill(message.textures, 0);
+      gpu.Wait(gpu.value); // The last draws use the old ones
       for (size_t i = 0; i < TEXTURES; ++i)
       {
          textures[i].Reset();
          const TextureInfo& info = message.create[i];
          if (!info.width)
             continue;
-         const D3D11_TEXTURE2D_DESC desc = {info.width, info.height, 1, 1, DXGI_FORMAT(info.format), {1, 0}, D3D11_USAGE_DEFAULT,
-            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET, 0, D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED};
-         ComPtr<IDXGIResource1> resource;
-         HANDLE shared = nullptr;
-         HRESULT hr = device->CreateTexture2D(&desc, nullptr, &textures[i]);
+         const HRESULT hr = CreateTexture(gpu.device.Get(), info, D3D12_HEAP_FLAG_SHARED, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, textures[i]);
          if (SUCCEEDED(hr))
-            hr = textures[i].As(&resource);
-         if (SUCCEEDED(hr))
-            hr = resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &shared);
-         if (FAILED(hr))
+            message.textures[i] = Share(parent, textures[i].Get());
+         if (!message.textures[i])
          {
             Luma::Log::Warning("SR bridge: no texture {} for the game (hr=0x{:08X}, {}x{}, fmt={})", i, uint32_t(hr), info.width, info.height, info.format);
             return false;
          }
-         message.textures[i] = Give(parent, shared);
-         if (!message.textures[i])
-            return false;
       }
       return true;
+   }
+
+   // What the list used is kept until the GPU is done with it: no hook does it in this process
+   bool Execute()
+   {
+      if (!gpu.Execute())
+         return false;
+      ID3D12CommandList* const lists[] = {gpu.list.Get()};
+      Lifetime::MoveReferencesToQueue(gpu.queue.Get(), 1, lists);
+      return true;
+   }
+
+   ID3D12GraphicsCommandList* Open()
+   {
+      Lifetime::ForgetReferences(gpu.list.Get());
+      return gpu.Open();
    }
 
    std::string last_error; // Logged
@@ -191,33 +205,47 @@ struct Renderer
    {
       if (message.provider >= TYPE_COUNT || !message.generation)
          return std::unexpected("it has no provider or no textures");
-      DrawInputs<ID3D11Resource> inputs;
+      const bool has_new_textures = generation != message.generation;
+      if (!creates && has_new_textures)
+         gpu.Wait(gpu.value); // The last draws use the old ones
+      DrawInputs<ID3D12Resource> inputs;
+      std::vector<D3D12_RESOURCE_BARRIER> barriers;
       for (size_t i = 0; i < TEXTURES; ++i)
       {
-         if (!creates && generation != message.generation)
+         if (!creates && has_new_textures)
          {
             textures[i].Reset();
             if (message.textures[i])
             {
                const Handle shared = Duplicate(parent, message.textures[i]);
-               const HRESULT opened = shared.IsValid() ? device->OpenSharedResource1(shared.Get(), IID_PPV_ARGS(&textures[i])) : E_HANDLE;
+               const HRESULT opened = shared.IsValid() ? gpu.device->OpenSharedHandle(shared.Get(), IID_PPV_ARGS(&textures[i])) : E_HANDLE;
                if (FAILED(opened))
                   return std::unexpected(std::format("the game's texture {} couldn't be opened (0x{:08X})", i, uint32_t(opened)));
             }
          }
-         inputs.*INPUT_BINDINGS<ID3D11Resource>[i].field = textures[i].Get();
+         inputs.*BINDINGS[i].field = textures[i].Get();
+         if (textures[i])
+            barriers.push_back({.Transition = {textures[i].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, GetDrawState(i)}});
       }
       if (!HasRequiredInputs(inputs))
          return std::unexpected("an input is missing");
-      if (const HRESULT waited = context->Wait(fence.Get(), message.input_value); FAILED(waited))
-         return std::unexpected(std::format("it couldn't wait for the game (0x{:08X})", uint32_t(waited)));
-      message.success = DrawWith(message, inputs, message.frame.reset != 0 || generation != message.generation || std::exchange(starts_over, false));
+      ID3D12GraphicsCommandList* const list = Open();
+      if (!list)
+         return std::unexpected("its command list couldn't be opened");
+      list->ResourceBarrier(UINT(barriers.size()), barriers.data());
+      message.success = DrawWith(message, inputs, message.frame.reset != 0 || has_new_textures || std::exchange(starts_over, false));
+      for (D3D12_RESOURCE_BARRIER& barrier : barriers)
+         std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+      list->ResourceBarrier(UINT(barriers.size()), barriers.data());
       generation = message.generation;
+      if (const HRESULT waited = gpu.queue->Wait(fence.Get(), message.input_value); FAILED(waited))
+         return std::unexpected(std::format("it couldn't wait for the game (0x{:08X})", uint32_t(waited)));
+      if (!Execute())
+         return std::unexpected("its command list couldn't be executed");
       Providers::ReleaseUnselected(backends, Type(message.provider), Luma::Resources::Pool::GetOptions().idle_evict_frames,
          [](auto& provider) { ReleaseResources(provider.state); });
-      if (const HRESULT signaled = context->Signal(output_fence.Get(), message.input_value + 1); FAILED(signaled))
+      if (const HRESULT signaled = gpu.queue->Signal(output_fence.Get(), message.input_value + 1); FAILED(signaled))
          return std::unexpected(std::format("it couldn't signal the game (0x{:08X})", uint32_t(signaled)));
-      context->Flush();
       return {};
    }
 
@@ -226,40 +254,57 @@ struct Renderer
    {
       if (message.provider >= TYPE_COUNT)
          return false;
-      ComPtr<ID3D11Texture2D> own[TEXTURES];
-      DrawInputs<ID3D11Resource> inputs;
+      ID3D12GraphicsCommandList* const list = Open();
+      if (!list)
+         return false;
+      ComPtr<ID3D12Resource> own[TEXTURES];
+      DrawInputs<ID3D12Resource> inputs;
       for (size_t i = 0; i < TEXTURES; ++i)
       {
          if (message.create[i].width)
-            own[i] = CreateInput(device.Get(), context.Get(), message.create[i]);
-         inputs.*INPUT_BINDINGS<ID3D11Resource>[i].field = own[i].Get();
+            own[i] = CreateInput(list, message.create[i], GetDrawState(i));
+         inputs.*BINDINGS[i].field = own[i].Get();
       }
       starts_over = true;
-      if (!HasRequiredInputs(inputs))
-      {
+      const bool has_inputs = HasRequiredInputs(inputs);
+      if (!has_inputs)
          LogError(Type(message.provider), "its inputs couldn't be made");
-         return false;
-      }
       // With and without a history: they can take other shaders
-      if (!DrawWith(message, inputs, true) || !DrawWith(message, inputs, false))
+      const bool drew = has_inputs && DrawWith(message, inputs, true) && DrawWith(message, inputs, false);
+      if (!Execute())
+      {
+         LogError(Type(message.provider), "its first draws couldn't be executed");
          return false;
-      ComPtr<ID3D11Query> query;
-      constexpr D3D11_QUERY_DESC EVENT = {D3D11_QUERY_EVENT, 0};
-      HRESULT result = device->CreateQuery(&EVENT, &query);
-      if (SUCCEEDED(result))
-      {
-         context->End(query.Get());
-         while ((result = context->GetData(query.Get(), nullptr, 0, 0)) == S_FALSE)
-            Sleep(1);
       }
-      if (result != S_OK)
-      {
-         LogError(Type(message.provider), std::format("its first draws didn't end (0x{:08X})", uint32_t(result)));
-      }
-      return result == S_OK;
+      gpu.Wait(gpu.value); // Also for its textures
+      return drew;
    }
 
-   bool DrawWith(Message& message, const DrawInputs<ID3D11Resource>& inputs, bool reset)
+   // For Prepare. Its content doesn't matter, but for an exposure that isn't 0.
+   ComPtr<ID3D12Resource> CreateInput(ID3D12GraphicsCommandList* list, const TextureInfo& info, D3D12_RESOURCE_STATES state)
+   {
+      constexpr D3D12_RESOURCE_FLAGS WRITTEN = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+      constexpr float GRAY[] = {0.5f, 0.5f, 0.5f, 0.5f};
+      ComPtr<ID3D12Resource> texture;
+      if (FAILED(CreateTexture(gpu.device.Get(), info, D3D12_HEAP_FLAG_NONE, WRITTEN, D3D12_RESOURCE_STATE_RENDER_TARGET, texture)))
+      {
+         CreateTexture(gpu.device.Get(), info, D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_FLAG_NONE, state, texture); // A format that isn't written
+         return texture;
+      }
+      constexpr D3D12_DESCRIPTOR_HEAP_DESC HEAP_DESC = {.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1};
+      if (!view && FAILED(gpu.device->CreateDescriptorHeap(&HEAP_DESC, IID_PPV_ARGS(&view))))
+         return nullptr;
+      // The list has the view's content once the clear is recorded
+      gpu.device->CreateRenderTargetView(texture.Get(), nullptr, view->GetCPUDescriptorHandleForHeapStart());
+      list->ClearRenderTargetView(view->GetCPUDescriptorHandleForHeapStart(), GRAY, 0, nullptr);
+      const D3D12_RESOURCE_BARRIER barrier = {.Transition = {texture.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, state}};
+      list->ResourceBarrier(1, &barrier);
+      return texture;
+   }
+
+   ComPtr<ID3D12DescriptorHeap> view; // CreateInput's
+
+   bool DrawWith(Message& message, const DrawInputs<ID3D12Resource>& inputs, bool reset)
    {
       const auto& s = message.settings;
       const SettingsData settings = {s.output_width, s.output_height, s.render_width, s.render_height, s.dynamic != 0,
@@ -268,10 +313,10 @@ struct Renderer
       const auto& f = message.frame;
       const DrawParams params = {f.width, f.height, f.jitter_x, f.jitter_y, {f.scale_x, f.scale_y}, f.fov, f.near_plane, f.far_plane, f.exposure,
          f.delta, message.frame_index, reset, f.sharpness, f.velocity, f.debug != 0};
-      const bool drew = Providers::Visit(backends, Type(message.provider), [&](auto& provider) {
+      return Providers::Visit(backends, Type(message.provider), [&](auto& provider) {
          auto& state = provider.state;
          state.refusal.reset();
-         const bool ok = UpdateSettings(state, context.Get(), settings) && Evaluate(state, context.Get(), inputs, params);
+         const bool ok = UpdateSettings(state, gpu.list.Get(), settings) && Evaluate(state, gpu.list.Get(), inputs, params);
          message.phases = uint32_t(GetJitterPhases(state));
          message.providers[message.provider].supported = state.capabilities.supported;
          if (!ok)
@@ -280,8 +325,6 @@ struct Renderer
          }
          return ok;
       });
-      context->ClearState();
-      return drew;
    }
 };
 
@@ -311,13 +354,7 @@ int Run(HANDLE parent, HANDLE request, HANDLE reply, Message& message)
       else
          return 4;
       // The game starts another helper, whose devices work
-      HRESULT device_state = renderer.device->GetDeviceRemovedReason();
-      if (SUCCEEDED(device_state) && (!message.success || !drawn))
-      {
-         // FSR 4 and XeSS run on a D3D12 device
-         Interop::Context* const interop = Interop::Find(renderer.device.Get());
-         device_state = interop ? Interop::CheckDevice(*interop) : S_OK;
-      }
+      const HRESULT device_state = renderer.gpu.device->GetDeviceRemovedReason();
       if (FAILED(device_state))
       {
          Luma::Log::Error("SR bridge: the device is lost (0x{:08X})", uint32_t(device_state));

@@ -57,8 +57,8 @@ RUNS = {
 # has a draw, or owes only the reply.
 HELPERS = ("killed", "version", "late", "refuse", "slow", "die", "hang", "hangpresent", "hangfences", "prepare", "preparerefused", "prepareends", "destroy", "noreply")
 MEASURE = [] if X86 else ["nvidia-measurepublishing"]
-if X86:  # The upscalers are the helper's, for D3D11, where FSR 3 needs no dll: the runs about the Vulkan ones are left out
-    RUNS = {name: "FSR 3" if name.endswith("nodll") else provider for name, provider in RUNS.items() if not name.endswith(("olddll", "refusing", "failing", "combined", "rdna2", "lite", "dynamic"))}
+if X86:  # The upscalers are the helper's, for D3D12: the runs about the Vulkan ones are left out
+    RUNS = {name: provider for name, provider in RUNS.items() if not name.endswith(("olddll", "refusing", "failing", "combined", "rdna2", "lite", "dynamic"))}
     RUNS |= {f"{gpu}-{helper}": "DLSS" for gpu in ("nvidia", "amd") for helper in HELPERS if (gpu, helper) != ("amd", "killed")}
 
 
@@ -67,7 +67,7 @@ BRIDGE_APP = "VulkanSrBridgeTest"
 BRIDGE = os.path.join(Builds.LUMA2, "Binaries", "Development-Release", BRIDGE_APP, "vulkan-1.dll")
 BRIDGE_HELPERS = [os.path.join(Builds.LUMA2, "Binaries", name + "-Release", "Win32", "VulkanSrTest") for name in ("Development", "Publishing")]
 if not X86:
-    RUNS["nvidia-bridgefsr4"] = "FSR 4"  # D3D11's, with the same frames
+    RUNS["nvidia-bridgefsr4"] = "FSR 4"  # D3D12's, with the same frames
     RUNS |= {f"{gpu}-bridge{helper}": "FSR 3" if (gpu, helper) == ("amd", "") else "DLSS" for gpu in ("nvidia", "amd") for helper in ("", *HELPERS) if (gpu, helper) != ("amd", "killed")}
 has_bridge = os.path.exists(BRIDGE) and all(map(os.path.exists, BRIDGE_HELPERS))
 
@@ -117,7 +117,7 @@ check_builds(runs)
 build(SHADERS, [(APP_SOURCE, APP), *([] if X86 else [(REFUSING_SOURCE, LAYER)])])
 if X86 or any("-bridge" in name for name in runs):
     os.makedirs(os.path.join(OUT, "helper"), exist_ok=True)
-    Builds.build_programs([Builds.Program("Fake-Upscaler.exe", (os.path.join(SOURCE, "FakeUpscaler.cpp"),), ("/O2", "/I", Builds.CORE), ("d3d11.lib", "dxgi.lib"))], {"x64": os.path.join(OUT, "helper")}, {"x64": ("x64", ())})
+    Builds.build_programs([Builds.Program("Fake-Upscaler.exe", (os.path.join(SOURCE, "FakeUpscaler.cpp"),), ("/O2", "/I", Builds.CORE), ("d3d12.lib", "dxgi.lib"))], {"x64": os.path.join(OUT, "helper")}, {"x64": ("x64", ())})
 if any("-bridge" in name for name in runs):
     options = ("/O2", "/external:W0", "/external:I", os.path.join(Builds.LUMA2, "External", "Vulkan"), "/I", Builds.CORE, "/DLUMA_USE_SR_BRIDGE=1")
     Builds.build_programs([Builds.Program(BRIDGE_APP + ".exe", (APP_SOURCE,), options, ("user32.lib",))], {"x64": OUT}, {"x64": ("x64", ())})

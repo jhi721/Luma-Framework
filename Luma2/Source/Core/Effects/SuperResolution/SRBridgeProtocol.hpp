@@ -6,12 +6,13 @@
 
 // Single outstanding request. The host publishes with the request event, the helper
 // replies with the completion event. All handle values refer to the host process.
-// Who creates the fence and the textures is settled by Initialize. A D3D11 host gives its fence there, and its textures with each Draw.
-// A Vulkan one can't share its own with D3D11: it gives no fence, the helper replies with two, and Command::Create asks for the textures.
+// Who creates the fence and the textures is settled by Initialize. A D3D11 or D3D12 host gives its fence there, and its textures with each Draw.
+// A Vulkan one can't share its own with D3D12: it gives no fence, the helper replies with two, and Command::Create asks for the textures.
+// The helper has a D3D12 device: those textures are D3D12's, and all of them are in COMMON between the draws.
 // Command::Prepare makes the provider for "settings", and draws with it into textures of the helper's own, of the sizes and formats in "create"
 // (without a missing input's). It takes as long as the drivers take to compile, up to half a minute, so that no Draw of the same settings does.
 namespace Luma::Effects::SR::Bridge {
-inline constexpr uint32_t VERSION = 7;
+inline constexpr uint32_t VERSION = 8;
 // The exit codes of the helper's process. The next helper empties the log of the one before, so the game's log says why it ended.
 inline constexpr int EXIT_OTHER_VERSION = 2;
 inline constexpr int EXIT_DEVICE_LOST = 10;

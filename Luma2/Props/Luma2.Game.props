@@ -154,7 +154,7 @@
   </PropertyGroup>
   <ItemGroup>
     <LumaXeSSRuntime Include="$(LumaXeSSRoot)bin\libxess.dll" Condition="'$(_LumaShipXeSS)'=='true'" />
-    <LumaXeSSRuntime Include="$(LumaXeSSRoot)bin\libxess_dx11.dll" Condition="'$(_LumaShipXeSS)'=='true' and ('$(LumaDllName)'!='vulkan-1' or '$(_LumaBridge)'=='true')" />
+    <LumaXeSSRuntime Include="$(LumaXeSSRoot)bin\libxess_dx11.dll" Condition="'$(UseLumaXeSS)'=='true' and '$(LumaDllName)'!='vulkan-1'" />
     <LumaXeSSRuntime Include="$(LumaXeSSRoot)bin\libxess_fg.dll;$(LumaXeSSRoot)bin\libxell.dll" Condition="'$(UseLumaXeSSFG)'=='true'" />
     <LumaXeSSNotices Include="$(LumaXeSSRoot)LICENSE.txt;$(LumaXeSSRoot)third-party-programs.txt" Condition="'@(LumaXeSSRuntime)'!=''" />
     <LumaStreamlineRuntime Include="$(LumaStreamlineBin)sl.interposer.dll;$(LumaStreamlineBin)sl.common.dll;$(LumaStreamlineBin)sl.dlss_g.dll;$(LumaStreamlineBin)sl.reflex.dll;$(LumaStreamlineBin)sl.pcl.dll;$(LumaStreamlineBin)nvngx_dlssg.dll;$(LumaStreamlineRoot)bin\x64\reflex.license.txt;$(LumaStreamlineRoot)license.txt;$(LumaStreamlineRoot)3rd-party-licenses.md" Condition="'$(UseLumaStreamline)'=='true'" />

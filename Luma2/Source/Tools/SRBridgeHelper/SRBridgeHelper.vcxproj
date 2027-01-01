@@ -21,9 +21,10 @@
   <PropertyGroup Condition="'$(Platform)'=='x64'">
     <UseLumaXeSS>true</UseLumaXeSS>
     <UseLumaNGX>true</UseLumaNGX>
-    <UseLumaFSR>true</UseLumaFSR>
     <UseLumaFSR4>true</UseLumaFSR4>
     <UseLumaFSRFG>true</UseLumaFSRFG>
+    <!-- All of it is on a D3D12 device of the helper's -->
+    <UseLumaD3D12Interop>false</UseLumaD3D12Interop>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Label="Configuration">
@@ -42,7 +43,6 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <AdditionalDependencies>d3d11.lib;d3d12.lib;dxgi.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <!-- Only frame generation calls it directly -->
       <DelayLoadDLLs>d3d12.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
       <!-- Resolve static dependencies in System32 even beside the game's x86 DXGI proxy. -->
       <AdditionalOptions>/DEPENDENTLOADFLAG:0x800 %(AdditionalOptions)</AdditionalOptions>
@@ -52,6 +52,7 @@
     <ClCompile Include="Main.cpp" />
     <ClCompile Include="FrameGeneration.cpp" />
     <ClInclude Include="FrameGeneration.hpp" />
+    <ClInclude Include="Gpu.hpp" />
     <ClCompile Include="ShaderCompiler.cpp" />
     <ClInclude Include="ShaderCompiler.hpp" />
   </ItemGroup>

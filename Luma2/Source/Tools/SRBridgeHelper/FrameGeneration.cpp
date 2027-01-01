@@ -20,6 +20,7 @@
 #include "Effects/FrameGeneration/D3D12/D3D12FfxFg.hpp"
 #include "Effects/FrameGeneration/FGBridgeProtocol.hpp"
 #include "Effects/SuperResolution/DlssCommon.hpp"
+#include "Gpu.hpp"
 #include "Log/Log.hpp"
 #include "Log/LogFile.hpp"
 #include "System/Modules.hpp"
@@ -36,57 +37,8 @@ namespace Wrappers = Microsoft::WRL::Wrappers;
 using Handle = Wrappers::HandleT<Wrappers::HandleTraits::HANDLETraits>;
 
 // All on a compute queue: on an AMD iGPU the direct one stalled behind the game's own work for up to a second, on NVIDIA they cost the same
-constexpr D3D12_COMMAND_LIST_TYPE QUEUE_TYPE = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+using Gpu = HelperGpu<D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, 4>;
 constexpr D3D12_RESOURCE_STATES READ_STATE = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; // The only read state it has
-
-struct Gpu
-{
-   static constexpr uint32_t LISTS = 4;
-
-   ComPtr<ID3D12Device> device;
-   ComPtr<ID3D12CommandQueue> queue;
-   ComPtr<ID3D12Fence> fence;
-   ComPtr<ID3D12CommandAllocator> allocators[LISTS];
-   ComPtr<ID3D12GraphicsCommandList> list;
-   uint64_t value = 0;
-
-   bool Init(const LUID& luid)
-   {
-      const D3D12_COMMAND_QUEUE_DESC queue_desc = {.Type = QUEUE_TYPE, .Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH};
-      ComPtr<IDXGIFactory4> factory;
-      ComPtr<IDXGIAdapter1> adapter;
-      if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter))) ||
-         FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))) ||
-         FAILED(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue))) || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
-         return false;
-      for (ComPtr<ID3D12CommandAllocator>& allocator : allocators)
-         if (FAILED(device->CreateCommandAllocator(QUEUE_TYPE, IID_PPV_ARGS(&allocator))))
-            return false;
-      return SUCCEEDED(device->CreateCommandList(0, QUEUE_TYPE, allocators[0].Get(), nullptr, IID_PPV_ARGS(&list))) && SUCCEEDED(list->Close());
-   }
-
-   void Wait(uint64_t wanted) const
-   {
-      if (fence->GetCompletedValue() < wanted)
-         fence->SetEventOnCompletion(wanted, nullptr); // Returns once it's reached
-   }
-
-   ID3D12GraphicsCommandList* Open()
-   {
-      Wait(value + 1 - std::min(value + 1, uint64_t(LISTS)));
-      ID3D12CommandAllocator* const allocator = allocators[value % LISTS].Get();
-      return SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator, nullptr)) ? list.Get() : nullptr;
-   }
-
-   bool Execute()
-   {
-      if (FAILED(list->Close()))
-         return false;
-      ID3D12CommandList* const lists[] = {list.Get()};
-      queue->ExecuteCommandLists(1, lists);
-      return SUCCEEDED(queue->Signal(fence.Get(), ++value));
-   }
-};
 
 using SlotTextures = ComPtr<ID3D12Resource>[TEXTURE_COUNT];
 
@@ -346,7 +298,7 @@ int Generate(HANDLE parent, Message& message)
    if (is_dlss)
       LoadReShade();
    Gpu gpu;
-   if (!gpu.Init({message.luid_low, message.luid_high}))
+   if (!gpu.Init({message.luid_low, message.luid_high}, D3D_FEATURE_LEVEL_12_0))
       return fail("No D3D12 device on the game's GPU");
 
    const auto open = [&]<typename T>(uint64_t value, ComPtr<T>& target) {

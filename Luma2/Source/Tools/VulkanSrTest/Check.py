@@ -20,8 +20,6 @@ HELPER = HELPER if HELPER in ("killed", "version", "late", "refuse", "slow", "di
 CHOSEN = "FSR 3" if MODE == "failing" else PROVIDER
 AUTO = MODE in ("classic", "publishing", "nodll", "olddll", "noextensions", "refusing")
 SUPPORTED = [] if MODE == "noextensions" else ["Luma TAA"]
-if IN_HELPER and MODE == "nodll":
-    SUPPORTED += ["FSR 3"]
 if MODE not in ("nodll", "noextensions", "lumataa"):
     SUPPORTED += {"nvidia": ["DLSS", "XeSS"], "amd": ["XeSS"]}[GPU]
     if MODE != "olddll":

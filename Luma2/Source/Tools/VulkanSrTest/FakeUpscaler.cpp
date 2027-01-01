@@ -10,10 +10,11 @@
 #include <string_view>
 
 #include <Windows.h>
-#include <d3d11_4.h>
+#include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include "../SRBridgeHelper/Gpu.hpp"
 #include "Effects/SuperResolution/SRBridgeProtocol.hpp"
 #include "Steps.hpp"
 
@@ -44,32 +45,58 @@ bool FailsNow()
    return true;
 }
 
-struct Gpu
-{
-   ComPtr<ID3D11Device5> device;
-   ComPtr<ID3D11DeviceContext4> context;
+using Gpu = HelperGpu<D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, 8>;
 
-   bool Create(const Message& message)
+bool Create(Gpu& gpu, const Message& message)
+{
+   return gpu.Init({message.luid_low, message.luid_high}, D3D_FEATURE_LEVEL_11_0);
+}
+
+bool CreateTexture(ID3D12Device* device, const TextureInfo& info, D3D12_HEAP_FLAGS heap_flags, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& texture)
+{
+   constexpr D3D12_HEAP_PROPERTIES HEAP = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+   const D3D12_RESOURCE_DESC desc = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = info.width, .Height = info.height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT(info.format), .SampleDesc = {.Count = 1}, .Flags = flags};
+   return SUCCEEDED(device->CreateCommittedResource(&HEAP, heap_flags, &desc, state, nullptr, IID_PPV_ARGS(texture.ReleaseAndGetAddressOf())));
+}
+
+void ChangeState(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+{
+   const D3D12_RESOURCE_BARRIER barrier = {.Transition = {texture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after}};
+   list->ResourceBarrier(1, &barrier);
+}
+
+// What the draws copy, with HELPER_COLOR in it
+struct Filled
+{
+   ComPtr<ID3D12DescriptorHeap> view;
+   ComPtr<ID3D12Resource> texture; // Of the output's size, in COPY_SOURCE
+
+   bool Create(Gpu& gpu, const TextureInfo& info)
    {
-      ComPtr<IDXGIFactory4> factory;
-      ComPtr<IDXGIAdapter1> adapter;
-      ComPtr<ID3D11Device> base;
-      ComPtr<ID3D11DeviceContext> immediate;
-      constexpr D3D_FEATURE_LEVEL LEVEL = D3D_FEATURE_LEVEL_11_1;
-      return SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->EnumAdapterByLuid({message.luid_low, message.luid_high}, IID_PPV_ARGS(&adapter))) &&
-         SUCCEEDED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, &LEVEL, 1, D3D11_SDK_VERSION, &base, nullptr, &immediate)) && SUCCEEDED(base.As(&device)) && SUCCEEDED(immediate.As(&context));
+      constexpr D3D12_DESCRIPTOR_HEAP_DESC HEAP_DESC = {.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1};
+      if ((!view && FAILED(gpu.device->CreateDescriptorHeap(&HEAP_DESC, IID_PPV_ARGS(&view)))) ||
+         !CreateTexture(gpu.device.Get(), info, D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, texture))
+         return false;
+      ID3D12GraphicsCommandList* const list = gpu.Open();
+      if (!list)
+         return false;
+      const D3D12_CPU_DESCRIPTOR_HANDLE target = view->GetCPUDescriptorHandleForHeapStart();
+      gpu.device->CreateRenderTargetView(texture.Get(), nullptr, target);
+      list->ClearRenderTargetView(target, HELPER_COLOR, 0, nullptr);
+      ChangeState(list, texture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      return gpu.Execute();
    }
 };
 
 struct Fences
 {
-   ComPtr<ID3D11Fence> input, output;
+   ComPtr<ID3D12Fence> input, output;
    HANDLE input_handle = nullptr, output_handle = nullptr;
 
-   bool Create(ID3D11Device5* device)
+   bool Create(ID3D12Device* device)
    {
-      return SUCCEEDED(device->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&input))) && SUCCEEDED(input->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &input_handle)) &&
-         SUCCEEDED(device->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&output))) && SUCCEEDED(output->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &output_handle));
+      return SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&input))) && SUCCEEDED(device->CreateSharedHandle(input.Get(), nullptr, GENERIC_ALL, nullptr, &input_handle)) &&
+         SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&output))) && SUCCEEDED(device->CreateSharedHandle(output.Get(), nullptr, GENERIC_ALL, nullptr, &output_handle));
    }
 };
 
@@ -83,7 +110,7 @@ int Hold(wchar_t** argv)
    auto* const message = static_cast<Message*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Message)));
    Gpu gpu;
    Fences fences;
-   if (!message || !gpu.Create(*message) || !fences.Create(gpu.device.Get()))
+   if (!message || !Create(gpu, *message) || !fences.Create(gpu.device.Get()))
       return 1;
    message->fence = Give(helper, fences.input_handle);
    message->output_fence = Give(helper, fences.output_handle);
@@ -92,7 +119,7 @@ int Hold(wchar_t** argv)
    return 0;
 }
 
-bool OpenHeldFences(const wchar_t* path, HANDLE mapping, const Message& message, ID3D11Device5* device, Fences& fences)
+bool OpenHeldFences(const wchar_t* path, HANDLE mapping, const Message& message, ID3D12Device* device, Fences& fences)
 {
    const HANDLE made = CreateEventW(nullptr, FALSE, FALSE, nullptr);
    std::wstring arguments = L"\"" + std::wstring(path) + L"\" hold " + std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(uintptr_t(mapping)) + L" " + std::to_wstring(uintptr_t(made));
@@ -105,7 +132,7 @@ bool OpenHeldFences(const wchar_t* path, HANDLE mapping, const Message& message,
       return false;
    fences.input_handle = reinterpret_cast<HANDLE>(uintptr_t(message.fence));
    fences.output_handle = reinterpret_cast<HANDLE>(uintptr_t(message.output_fence));
-   return SUCCEEDED(device->OpenSharedFence(fences.input_handle, IID_PPV_ARGS(&fences.input))) && SUCCEEDED(device->OpenSharedFence(fences.output_handle, IID_PPV_ARGS(&fences.output)));
+   return SUCCEEDED(device->OpenSharedHandle(fences.input_handle, IID_PPV_ARGS(&fences.input))) && SUCCEEDED(device->OpenSharedHandle(fences.output_handle, IID_PPV_ARGS(&fences.output)));
 }
 } // namespace
 
@@ -136,13 +163,12 @@ int wmain(int argc, wchar_t** argv)
       Sleep(HELPER_START_DELAY);
 
    Gpu gpu;
-   if (!gpu.Create(*message))
+   if (!Create(gpu, *message))
       return 3;
-   const auto& [device, context] = gpu;
    Fences fences;
    wchar_t path[MAX_PATH] = {};
    GetModuleFileNameW(nullptr, path, MAX_PATH);
-   if (mode == "hangfences" ? !OpenHeldFences(path, mapping, *message, device.Get(), fences) : !fences.Create(device.Get()))
+   if (mode == "hangfences" ? !OpenHeldFences(path, mapping, *message, gpu.device.Get(), fences) : !fences.Create(gpu.device.Get()))
       return 4;
    message->fence = Give(parent, fences.input_handle);
    message->output_fence = Give(parent, fences.output_handle);
@@ -151,16 +177,22 @@ int wmain(int argc, wchar_t** argv)
    message->success = 1;
    message->phases = 32;
 
-   std::array<ComPtr<ID3D11Texture2D>, TEXTURES> textures;
-   ComPtr<ID3D11Texture2D> filled; // Of the output's size
+   std::array<ComPtr<ID3D12Resource>, TEXTURES> textures; // In COMMON between the draws
+   Filled filled;
    const HANDLE wait[] = {parent, request};
    const bool is_asked = mode == "destroy" || mode == "noreply";
    for (int draws = 0; SetEvent(reply);)
    {
-      if (WaitForMultipleObjects(2, wait, FALSE, INFINITE) != WAIT_OBJECT_0 + 1 || message->command == Command::Shutdown)
+      if (WaitForMultipleObjects(2, wait, FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
+         TerminateProcess(GetCurrentProcess(), 0); // The app may have left a draw waiting for its fence. What that uses can't be released.
+      if (message->command == Command::Shutdown)
+      {
+         gpu.Wait(gpu.value);
          return 0;
+      }
       if (message->command == Command::Create)
       {
+         gpu.Wait(gpu.value); // The last draws use the old ones
          for (size_t i = 0; i < TEXTURES; i++)
          {
             textures[i].Reset();
@@ -168,26 +200,15 @@ int wmain(int argc, wchar_t** argv)
             const TextureInfo& info = message->create[i];
             if (!info.width)
                continue;
-            const D3D11_TEXTURE2D_DESC desc = {info.width, info.height, 1, 1, DXGI_FORMAT(info.format), {1, 0}, D3D11_USAGE_DEFAULT,
-               D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET, 0, D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED};
-            ComPtr<IDXGIResource1> resource;
             HANDLE shared = nullptr;
-            if (FAILED(device->CreateTexture2D(&desc, nullptr, &textures[i])) || FAILED(textures[i].As(&resource)) ||
-               FAILED(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &shared)))
+            if (!CreateTexture(gpu.device.Get(), info, D3D12_HEAP_FLAG_SHARED, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, textures[i]) ||
+               FAILED(gpu.device->CreateSharedHandle(textures[i].Get(), nullptr, GENERIC_ALL, nullptr, &shared)))
                return 5;
             message->textures[i] = Give(parent, shared);
          }
-         filled.Reset();
-         if (textures[OUTPUT])
-         {
-            D3D11_TEXTURE2D_DESC desc = {};
-            textures[OUTPUT]->GetDesc(&desc);
-            desc.MiscFlags = 0;
-            ComPtr<ID3D11RenderTargetView> view;
-            if (FAILED(device->CreateTexture2D(&desc, nullptr, &filled)) || FAILED(device->CreateRenderTargetView(filled.Get(), nullptr, &view)))
-               return 5;
-            context->ClearRenderTargetView(view.Get(), HELPER_COLOR);
-         }
+         filled.texture.Reset();
+         if (textures[OUTPUT] && !filled.Create(gpu, message->create[OUTPUT]))
+            return 5;
          message->success = 1;
          continue;
       }
@@ -216,16 +237,21 @@ int wmain(int argc, wchar_t** argv)
       const bool fails = is_asked && std::filesystem::exists(HELPER_ASKED) && FailsNow();
       if (fails && mode == "destroy")
          Sleep(INFINITE);
-      context->Wait(fences.input.Get(), message->input_value);
+      gpu.queue->Wait(fences.input.Get(), message->input_value);
       message->success = mode != "refuse";
       if (message->success)
       {
-         if (!filled)
+         ID3D12GraphicsCommandList* const list = filled.texture ? gpu.Open() : nullptr;
+         if (!list)
             return 6;
-         context->CopyResource(textures[OUTPUT].Get(), filled.Get());
+         ID3D12Resource* const output = textures[OUTPUT].Get();
+         ChangeState(list, output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+         list->CopyResource(output, filled.texture.Get());
+         ChangeState(list, output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+         if (!gpu.Execute())
+            return 6;
       }
-      context->Signal(fences.output.Get(), message->input_value + 1);
-      context->Flush();
+      gpu.queue->Signal(fences.output.Get(), message->input_value + 1);
       if (fails)
          Sleep(INFINITE);
    }

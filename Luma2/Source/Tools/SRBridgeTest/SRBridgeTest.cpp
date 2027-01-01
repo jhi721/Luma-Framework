@@ -1,5 +1,5 @@
 // Runs the 32-bit games' super resolution bridge between two real processes, on WARP or on the card of LUMA_TEST_GPU (nvidia, amd): this client (Win32, as the games) with Core's
-// D3D11SRBridge.cpp, and the x64 Luma-Upscaler.exe next to it, drawing with FSR 3. "Run.cmd" builds and runs it. The exit code is the
+// D3D11SRBridge.cpp, and the x64 Luma-Upscaler.exe next to it, drawing with FSR 3, or XeSS on WARP. "Run.cmd" builds and runs it. The exit code is the
 // failure count.
 
 #include <cmath>
@@ -27,6 +27,8 @@ using Microsoft::WRL::ComPtr;
 namespace {
 int failures = 0;
 bool is_wine = false;
+// WARP crashes in its own compiler with a shader of FSR 3 for D3D12
+Type tested = Type::Fsr3;
 std::mutex log_mutex; // A helper that ends is logged from a thread of its own
 std::string game_log;
 Luma::Shaders::D3D11::Live copy_depth;
@@ -271,7 +273,7 @@ void TestRefusals(Bridge::State& state, Scene& scene)
       session.connection->message->generation = 0;
       ClearLog();
       CHECK(!draw(scene.context) && !Bridge::Connected(session) && state.refusal.has_value() == gives_up);
-      CHECK(HasLogged("no reply from helper for provider 1 (process status 0xb, it couldn't do the draw)"));
+      CHECK(HasLogged(std::format("no reply from helper for provider {} (process status 0xb, it couldn't do the draw)", int(tested))));
       CHECK(ReadHelperLog().contains("a draw couldn't be done, it has no provider or no textures"));
       CHECK(Bridge::GetStatus(session) == "Luma-Upscaler.exe isn't running (see Luma.log)");
       if (gives_up)
@@ -281,7 +283,7 @@ void TestRefusals(Bridge::State& state, Scene& scene)
       session.attempts = {};
       Bridge::Reconnect(session, scene.device);
       CHECK(Bridge::GetStatus(session) == "Luma-Upscaler.exe is starting");
-      CHECK(WaitUntilReady(session, scene.device) && Bridge::Initialize(state, Type::Fsr3) && DrawFrames(state, scene, 400, 224, true, 1));
+      CHECK(WaitUntilReady(session, scene.device) && Bridge::Initialize(state, tested) && DrawFrames(state, scene, 400, 224, true, 1));
    }
 }
 
@@ -413,6 +415,44 @@ void TestHelperCreates(ID3D11Device* device, ID3D11DeviceContext* context)
       }
       context->CopyResource(scene.output.Get(), output.Get());
       CHECK(scene.GetError() < 0.05f);
+   }
+}
+
+// "measure": the time of a frame of each provider the card has, whatever helper is next to this program. Of a batch of frames, whose end alone is waited for:
+// Windows lets a wait for one frame go on at its timer's pace. The median, as the PC does other things too.
+void Measure(Bridge::State& state, ID3D11Device* device, ID3D11DeviceContext* context)
+{
+   constexpr int BATCHES = 11, FRAMES = 32;
+   Scene scene(device, context, 1920, 1080, 3840, 2160, 1920, 1080);
+   ComPtr<ID3D11Query> query;
+   constexpr D3D11_QUERY_DESC EVENT = {D3D11_QUERY_EVENT, 0};
+   CHECK(SUCCEEDED(device->CreateQuery(&EVENT, &query)));
+   LARGE_INTEGER frequency, start, end;
+   QueryPerformanceFrequency(&frequency);
+   for (const Type type : {Type::Dlss, Type::Fsr3, Type::Fsr4, Type::XeSS})
+   {
+      if (!Bridge::Initialize(state, type))
+         continue;
+      CHECK(DrawFrames(state, scene, 1920, 1080, false, FRAMES));
+      const DrawInputs<ID3D11Resource> inputs = {scene.output.Get(), scene.color.Get(), scene.mvs.Get(), scene.depth.Get(), scene.exposure.Get()};
+      const DrawParams params = {.render_width = 1920, .render_height = 1080, .mvs_scale = {1920.f, 1080.f}, .vert_fov = 1.f, .pre_exposure = 1.f};
+      CHECK(PrepareFrames(state, context, state.settings, inputs, params));
+      std::vector<double> times;
+      for (int batch = 0; batch < BATCHES; ++batch)
+      {
+         bool drew = true;
+         QueryPerformanceCounter(&start);
+         for (int i = 0; drew && i < FRAMES; ++i)
+            drew = Bridge::Evaluate(state, context, inputs, params);
+         context->End(query.Get());
+         while (context->GetData(query.Get(), nullptr, 0, 0) == S_FALSE)
+            YieldProcessor();
+         QueryPerformanceCounter(&end);
+         CHECK(drew);
+         times.push_back(double(end.QuadPart - start.QuadPart) * 1000. / double(frequency.QuadPart) / FRAMES);
+      }
+      std::ranges::sort(times);
+      std::printf("measured %s: median %.3f ms, fastest %.3f ms\n", std::string(GetTypeName(type)).c_str(), times[BATCHES / 2], times[0]);
    }
 }
 
@@ -639,16 +679,19 @@ ComPtr<IDXGIAdapter1> FindCard()
    return nullptr;
 }
 
-int main(int argc, char**)
+int main(int argc, char** argv)
 {
    std::setvbuf(stdout, nullptr, _IONBF, 0);
    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_1;
    ComPtr<ID3D11Device> device;
    ComPtr<ID3D11DeviceContext> context;
    const ComPtr<IDXGIAdapter1> card = FindCard();
+   if (!card)
+      tested = Type::XeSS;
    if (failures || FAILED(D3D11CreateDevice(card.Get(), card ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1, D3D11_SDK_VERSION, &device, nullptr, &context)))
       return 1;
-   if (argc > 1) // TestDeadGame's
+   const bool measures = argc > 1 && std::string_view(argv[1]) == "measure";
+   if (argc > 1 && !measures) // TestDeadGame's
    {
       const auto session = Bridge::CreateSession(device.Get());
       Sleep(30000);
@@ -664,6 +707,16 @@ int main(int argc, char**)
       return 1;
    copy_depth.object = shader;
 
+   if (measures)
+   {
+      Bridge::State state;
+      state.session = Bridge::CreateSession(device.Get());
+      CHECK(WaitUntilReady(*state.session, device.Get()));
+      if (Bridge::Connected(*state.session))
+         Measure(state, device.Get(), context.Get());
+      return failures;
+   }
+
    std::printf("Attempts\n");
    TestAttempts();
 
@@ -678,7 +731,7 @@ int main(int argc, char**)
    Bridge::State state;
    state.session = Bridge::CreateSession(device.Get());
    CHECK(GetTickCount64() - start < 1000); // The game doesn't wait
-   CHECK(!Bridge::Initialize(state, Type::Fsr3)); // Still starting
+   CHECK(!Bridge::Initialize(state, tested)); // Still starting
    CHECK(WaitUntilReady(*state.session, device.Get()));
    if (!Bridge::Connected(*state.session))
       return failures;
@@ -687,7 +740,7 @@ int main(int argc, char**)
       const auto& provider = state.session->connection->message->providers[i];
       std::printf("       %s: supported %u, %s\n", std::string(GetTypeName(Type(i))).c_str(), provider.supported, provider.version);
    }
-   CHECK(Bridge::Initialize(state, Type::Fsr3));
+   CHECK(Bridge::Initialize(state, tested));
 
    std::printf("Upscaling, every input\n");
    Scene scene(device.Get(), context.Get(), 320, 180, 640, 360, 320, 180);
@@ -711,7 +764,7 @@ int main(int argc, char**)
       CHECK(Bridge::Prepare(*state.session, context.Get(), Type::Dlss, state.settings, params, without_masks) == true);
       CHECK(!connection.preparing && !connection.message->textures[5] && !connection.message->textures[6]);
    }
-   CHECK(Bridge::Initialize(state, Type::Fsr3));
+   CHECK(Bridge::Initialize(state, tested));
 
    std::printf("Dynamic resolution\n");
    scene = Scene(device.Get(), context.Get(), 640, 360, 640, 360, 400, 224);
@@ -731,7 +784,7 @@ int main(int argc, char**)
    CHECK(!DrawFrames(state, scene, 400, 224, true, 1));
    CHECK(GetTickCount64() - start < 1000);
    CHECK(WaitUntilReady(*state.session, device.Get()));
-   CHECK(Bridge::Initialize(state, Type::Fsr3));
+   CHECK(Bridge::Initialize(state, tested));
    CHECK(DrawFrames(state, scene, 400, 224, true, 8));
    CHECK(scene.GetError() < 0.05f);
 
