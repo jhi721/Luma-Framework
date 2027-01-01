@@ -2,6 +2,7 @@
 
 A stamp is of contents, as times would keep another checkout's output, or one made with other options. The objects are in %TEMP%\\LumaTestObjects under their stamps, for all the
 checkouts: going from one to another and back compiles nothing. Those that nothing used for a few days are removed.
+The folders of the tests are the checkout's own, GBs of them: those of a checkout that is gone are removed when a test of another one runs.
 """
 import dataclasses
 import functools
@@ -25,6 +26,8 @@ SHADERS = os.path.join(LUMA2, "Resources", "Global", "Shaders")
 INCLUDED_FROM = (CORE, SHADERS, SHARED)  # After the file's own folder and those of the options. Windows' and the compiler's headers aren't found there: its version stands for them.
 OBJECTS = os.path.join(tempfile.gettempdir(), "LumaTestObjects")
 CHECKOUT = os.path.basename(os.path.dirname(LUMA2))
+MARK = "Checkout.txt"  # In a test's folder: the path of its checkout. The Run.cmd of VulkanCaptureTest and VulkanDlssTest write it too.
+REMOVED = ".removed"
 KEPT_SECONDS = 3 * 24 * 3600
 DEFINES = ("/DUNICODE", "/D_UNICODE", "/DNOMINMAX", "/DWIN32_LEAN_AND_MEAN")
 OPTIONS = ("/std:c++latest", "/EHsc", "/MD", "/W4", *DEFINES)
@@ -33,7 +36,42 @@ OPTIONS = ("/std:c++latest", "/EHsc", "/MD", "/W4", *DEFINES)
 
 def get_out(name):
     """Where a test is built and run. Of this checkout alone: another one's runner would leave its own build there."""
-    return os.environ.get("OUT") or os.path.join(tempfile.gettempdir(), f"{name}_{CHECKOUT}")
+    if out := os.environ.get("OUT"):
+        return out
+    remove_orphans(tempfile.gettempdir())
+    out = os.path.join(tempfile.gettempdir(), f"{name}_{CHECKOUT}")
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, MARK), "w", encoding="utf-8") as file:
+        file.write(os.path.dirname(LUMA2))
+    return out
+
+
+def is_orphan(folder):
+    """Whether its checkout is gone. Not without a mark, or while the checkout's drive is away."""
+    try:
+        with open(os.path.join(folder, MARK), encoding="utf-8") as file:
+            checkout = file.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return False
+    drive = os.path.splitdrive(checkout)[0]
+    return bool(drive) and os.path.isdir(drive + os.sep) and not os.path.isdir(os.path.join(checkout, "Luma2", "Source"))
+
+
+def remove_orphans(parent):
+    for entry in os.scandir(parent):
+        if not entry.name.startswith("Luma") or not entry.is_dir(follow_symlinks=False) or entry.is_junction():
+            continue
+        path = entry.path
+        if not path.endswith(REMOVED):
+            if not is_orphan(path):
+                continue
+            try:
+                # Fails while something runs in it, and only one runner gets to do it
+                os.rename(path, path + REMOVED)
+            except OSError:
+                continue
+            path += REMOVED
+        shutil.rmtree(path, ignore_errors=True)  # What is left goes the next time
 
 
 @functools.cache

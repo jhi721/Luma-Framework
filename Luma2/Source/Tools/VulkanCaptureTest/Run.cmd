@@ -14,6 +14,8 @@ for %%i in ("%LUMA2%\..") do set ROOT=%%~fi
 if not exist "%VULKAN_SDK%\Bin\dxc.exe" (echo Set VULKAN_SDK & exit /b 1)
 if not defined OUT for %%i in ("%ROOT%") do set OUT=%TEMP%\LumaVulkanCaptureTest_%%~nxi
 if not exist "%OUT%\Luma2" mkdir "%OUT%\Luma2"
+rem Builds.py removes the folder once the checkout is gone
+>"%OUT%\Checkout.txt" echo %ROOT%
 rem A copy: Luma writes its settings and log next to its dll
 copy /y "%LUMA2%\Binaries\Development-Release\DOOM 2016\vulkan-1.dll" "%OUT%\Luma2" >nul || exit /b 1
 if not exist "%OUT%\Luma2\publishing" mkdir "%OUT%\Luma2\publishing"

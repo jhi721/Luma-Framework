@@ -20,6 +20,8 @@ set VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe
 for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set VS=%%i
 for %%i in ("%ROOT%") do set OUT=%TEMP%\LumaVulkanDlssTest_%%~nxi
 if not exist "%OUT%\Luma2" mkdir "%OUT%\Luma2"
+rem ..\VulkanCaptureTest\Builds.py removes the folder once the checkout is gone
+>"%OUT%\Checkout.txt" echo %ROOT%
 rem A copy: Luma writes its settings and log next to its dll
 copy /y "%LUMA2%\Binaries\Development-Release\DOOM 2016\vulkan-1.dll" "%OUT%\Luma2" >nul || exit /b 1
 call "%VS%\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul 2>&1
