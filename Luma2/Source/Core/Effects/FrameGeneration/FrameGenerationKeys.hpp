@@ -23,6 +23,8 @@ inline constexpr Settings::Id<int32_t> FG_XESS_FG_DEBUG_VIEW = {"Development.Fra
 
 inline constexpr Settings::Id<int32_t> FG_DLSS_G_DEBUG_VIEW = {"Development.FrameGeneration.DLSS.DebugView"};
 
+inline constexpr Settings::Id<bool> FG_DLSS_G_RECOMPOSE_UI = {"Development.FrameGeneration.DLSS.RecomposeUi"};
+
 inline constexpr Settings::Id<int32_t> FG_FSR_FG_DEBUG_VIEW = {"Development.FrameGeneration.FSR.DebugView"};
 } // namespace Keys
 } // namespace FG

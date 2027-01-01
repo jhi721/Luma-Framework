@@ -649,11 +649,11 @@ bool PreSetHdrMetadataEXT(VkDevice device, VkSwapchainKHR swapchain)
 }
 
 namespace {
-// Exclusive fullscreen that a borderless window replaced: the swapchain was made without it
+// Exclusive fullscreen that a borderless window replaced: the swapchain was made without it. Frame generation's always is, and may not be the driver's.
 bool ReplacesExclusive(const Hooks::Vulkan::DeviceDispatch& dispatch, VkSwapchainKHR swapchain)
 {
    const std::optional<Display::Swapchain::Vulkan::SwapchainInfo> info = Display::Swapchain::Vulkan::Find(dispatch.device, swapchain);
-   return info ? info->exclusive_replaced : Effects::FG::Vulkan::IsRetired(dispatch, swapchain);
+   return info ? info->exclusive_replaced || Effects::FG::Vulkan::OwnsSwapchain(dispatch, swapchain) : Effects::FG::Vulkan::IsRetired(dispatch, swapchain);
 }
 } // namespace
 

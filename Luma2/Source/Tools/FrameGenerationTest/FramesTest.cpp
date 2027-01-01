@@ -716,7 +716,9 @@ struct VulkanGame
 
    void Begin(List list) { Tracking::Vulkan::FindCommandBuffer(*vulkan, list)->ReleaseKept(); }
 
-   void Tag(List list, uint64_t name)
+   void Tag(List list, uint64_t name) { Tag(list, name, object); }
+
+   void Tag(List list, uint64_t name, const std::shared_ptr<int>& object)
    {
       Database::Vulkan::Image image;
       image.image = ToHandle<VkImage>(name);
@@ -1004,6 +1006,14 @@ void TestPacing()
    }
    present();
    check(WaitsForRead(game, game.OTHER_QUEUE, writes), "on another queue as well");
+
+   const VkCommandBuffer ui_alpha = game.AddList();
+   game.Tag(ui_alpha, Database::Fg::UI_ALPHA, std::make_shared<int>());
+   present();
+   check(RunsAtOnce(game, game.QUEUE, ui_alpha), "one with the UI's alpha doesn't while the provider hasn't got it");
+   game.Execute(ui_alpha);
+   present();
+   check(WaitsForRead(game, game.QUEUE, ui_alpha), "and does once it has");
 
    // While the provider takes the present
    std::thread thread;

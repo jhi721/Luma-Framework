@@ -342,7 +342,9 @@ private:
       }
       const FrameConstants& frame = inputs.constants;
       const bool valid = DlssG::SetConstants(state, *token, frame, inputs.depth && inputs.motion_vectors, {extent.width, extent.height});
-      const bool use_ui = inputs.hudless && inputs.ui && inputs.ui.extent.width == extent.width && inputs.ui.extent.height == extent.height && GetOptions().ui_premultiplied_alpha &&
+      const auto has_ui_image = [&](const Image& image) { return inputs.hudless && image && image.extent.width == extent.width && image.extent.height == extent.height; };
+      const bool use_ui_alpha = has_ui_image(inputs.ui_alpha);
+      const bool use_ui = !use_ui_alpha && has_ui_image(inputs.ui) && GetOptions().ui_premultiplied_alpha &&
          inputs.ui.format != VK_FORMAT_A2B10G10R10_UNORM_PACK32 && inputs.ui.format != VK_FORMAT_A2R10G10B10_UNORM_PACK32;
       constexpr auto MAKE_RESOURCE = [](const Image& image) {
          sl::Resource resource{sl::ResourceType::eTex2d, reinterpret_cast<void*>(image.image), nullptr, reinterpret_cast<void*>(image.view), uint32_t(image.layout)};
@@ -359,16 +361,17 @@ private:
          return sl::Extent{0, 0, std::min(image.extent.width, frame.render_size.x), std::min(image.extent.height, frame.render_size.y)};
       };
       const sl::Extent depth_extent = get_extent(inputs.depth), motion_extent = get_extent(inputs.motion_vectors), output_extent{0, 0, extent.width, extent.height};
-      sl::Resource depth = MAKE_RESOURCE(inputs.depth), motion = MAKE_RESOURCE(inputs.motion_vectors), hudless = MAKE_RESOURCE(inputs.hudless), ui = MAKE_RESOURCE(inputs.ui);
+      sl::Resource depth = MAKE_RESOURCE(inputs.depth), motion = MAKE_RESOURCE(inputs.motion_vectors), hudless = MAKE_RESOURCE(inputs.hudless), ui = MAKE_RESOURCE(inputs.ui), ui_alpha = MAKE_RESOURCE(inputs.ui_alpha);
       constexpr auto UNTIL_PRESENT = sl::ResourceLifecycle::eValidUntilPresent;
       const sl::ResourceTag tags[] = {
          {valid ? &depth : nullptr, sl::kBufferTypeDepth, UNTIL_PRESENT, &depth_extent},
          {valid ? &motion : nullptr, sl::kBufferTypeMotionVectors, UNTIL_PRESENT, &motion_extent},
          {valid && inputs.hudless ? &hudless : nullptr, sl::kBufferTypeHUDLessColor, UNTIL_PRESENT, &output_extent},
          {valid && use_ui ? &ui : nullptr, sl::kBufferTypeUIColorAndAlpha, UNTIL_PRESENT, &output_extent},
+         {valid && use_ui_alpha ? &ui_alpha : nullptr, sl::kBufferTypeUIAlpha, UNTIL_PRESENT, &output_extent},
       };
       if (valid)
-         state.recompose_ui = use_ui;
+         state.recompose_ui = use_ui || use_ui_alpha;
       return DlssG::SetTags(state, *token, tags, nullptr, valid);
    }
 

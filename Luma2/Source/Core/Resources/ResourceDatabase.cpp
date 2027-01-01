@@ -51,6 +51,7 @@ void RegisterRuntimeDefaults()
       DefaultEntry{Sr::DEPTH_OF_FIELD, "sr_depth_of_field", RENDER_SIZED},
       DefaultEntry{Fg::HUDLESS, "fg_hudless", OUTPUT_SIZED},
       DefaultEntry{Fg::UI, "fg_ui", OUTPUT_SIZED},
+      DefaultEntry{Fg::UI_ALPHA, "fg_ui_alpha", OUTPUT_SIZED},
    };
    for (const DefaultEntry& entry : DEFAULTS)
    {

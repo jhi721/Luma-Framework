@@ -43,6 +43,8 @@ std::string FindObstacle(Provider& provider, VkPhysicalDevice physical_device, c
 void ReportUnavailable(const Provider& provider, std::string_view reason);
 // The device was made with the plan's additions. Before the game gets it.
 void OnCreateDevice(VkDevice device, DevicePlan plan, std::span<const Hooks::Vulkan::AddedQueues> queues);
+// Whether the device was made for a provider, from Game::Events::on_init_device on. False for a device Luma doesn't know.
+bool HasProvider(VkDevice device);
 // While the device lives, after Suspend and once its mirrors are gone
 void OnDestroyDevice(const Hooks::Vulkan::DeviceDispatch& dispatch);
 

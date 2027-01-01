@@ -63,6 +63,8 @@ inline constexpr uint64_t DEPTH_OF_FIELD = "sr_depth_of_field"_h; // Float: (r +
 namespace Fg {
 inline constexpr uint64_t HUDLESS = "fg_hudless"_h;
 inline constexpr uint64_t UI = "fg_ui"_h;
+// DLSS-G on Vulkan only, instead of UI: its alpha alone, in one channel and the swapchain's size. 0 where there is no UI, and above 0 wherever there is.
+inline constexpr uint64_t UI_ALPHA = "fg_ui_alpha"_h;
 inline constexpr uint64_t COMPOSED_HUDLESS = "fg_composed_hudless"_h; // Luma's, Vulkan only: HUDLESS as the swapchain shows it
 } // namespace Fg
 

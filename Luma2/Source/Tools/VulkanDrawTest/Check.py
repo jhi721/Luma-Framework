@@ -1152,7 +1152,7 @@ def frame_generation(name, *arguments, output="SDR", logged=(), unavailable=None
     app_log.clear()
     hdr = {"LUMA_TEST_HDR": "1"} if output == "HDR10" else {"LUMA_TEST_SWITCHES": "1"} if is_hdr_on() and GPU == "nvidia" else {}
     with running([os.path.join(FOLDER, "FrameGenerationTest.exe"), GPU, "idle" if idle else "generates", MODULE, *arguments], cwd=FOLDER, quit_time=150,  # It goes on with two more devices then, and waits up to 120 s for the others' turns with the focus
-                 env=dict(VALIDATED, **hdr, **({} if upscales else {"LUMA_TEST_NO_UPSCALER": "1"}), **environment, VK_KHRONOS_VALIDATION_DUPLICATE_MESSAGE_LIMIT="100")):
+                 env=dict(VALIDATED, **hdr, **({} if upscales else {"LUMA_TEST_NO_UPSCALER": "1"}), **environment, VK_KHRONOS_VALIDATION_DUPLICATE_MESSAGE_LIMIT="10000")):
         wait_ready(f"{name}: the app did all its steps", seconds)
         if settings and provider != "Off":
             check_applied(name, settings)
@@ -1203,7 +1203,15 @@ def check_hdr10_plus(name, log):
           ("no longer asked", "recreated") not in zip(events, events[1:]), events)
 
 
+def check_exclusive():
+    """DOOM Eternal's devices have the extension whether it's used or not. Not on AMD, as check_fsrfg_idle says."""
+    if has_part("exclusive") and GPU == "nvidia":
+        with frame_generation("a game with exclusive fullscreen", "exclusive", logged=[f"FG: {PROVIDER} started", "the game's exclusive fullscreen is replaced with a borderless window"], upscales=False):
+            pass
+
+
 def check_fsrfg():
+    check_exclusive()
     for output in ("SDR", "HDR10"):
         if not has_part(output) or (output == "HDR10" and not has_hdr()):
             continue
@@ -1263,6 +1271,7 @@ def check_latency_owner():
 
 
 def check_xessfg():
+    check_exclusive()
     started = "FG: XeSS-FG started"
     for output in ("SDR", "HDR10"):
         if not has_part(output) or (output == "HDR10" and not has_hdr()):
@@ -1419,6 +1428,7 @@ def check_xessfg_idle():
 
 
 def check_dlssg():
+    check_exclusive()
     started, ended = "FG: DLSS-G started", "FG Streamline: shut down with its device"
     # Neither the game's nor a D3D device can use NGX then; the next devices only have DLSS
     if has_part("SDR"):
@@ -1428,6 +1438,10 @@ def check_dlssg():
     if has_part("HDR10") and has_hdr():
         with frame_generation("HDR10", "once", output="HDR10", logged=[started, "presents HDR10"]):
             pass
+    if has_part("UI"):
+        for output in ("SDR", *(["HDR10"] if has_hdr() else [])):
+            with frame_generation(f"kinds of UI in {output}", "ui", output=output, logged=[started], upscales=False):
+                pass
     if has_part("other"):
         with frame_generation("with another swapchain", "other", logged=[started]):
             pass

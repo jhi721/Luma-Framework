@@ -19,6 +19,8 @@ rem LUMA_TEST_FG_COMPARE=1: it's the fgcompare one instead, DLSS-G as the build 
 rem LUMA_TEST_FG_VARIANTS: fgcompare of these settings, twice each in a mirrored order. "name|Section.Key=value|Section.Key=value;other name": TOML's values, and none for the build as it is.
 rem   set "LUMA_TEST_FG_VARIANTS=as it is;Reflex Boost|Luma.FrameGeneration.LowLatency="On + Boost""
 rem LUMA_TEST_SUBMITS=6: the apps of frame generation draw a frame in 6 submissions, the last one with the inputs. LUMA_TEST_TAIL=0.2: that part of the GPU's load comes after them. LUMA_TEST_SPREAD=1: the CPU's is spread over the submissions. LUMA_TEST_FG_SETTINGS: more of Luma.toml for them, sections with their keys, which must be in Luma's settings then.
+rem LUMA_TEST_UI_INPUTS: what DLSS-G gets of the UI in them, 1 the image without it, 2 its color and alpha, 4 its alpha alone, summed: 3 without it.
+rem LUMA_TEST_UI_IMAGES=1: the UI part of nvidia-dlssg also compares other alphas, and leaves the worst image of each in its folder (layers_*.ppm).
 rem nofocus: all the runs but those of frame generation that take the focus, which fail while someone uses the PC. When one loses it, the others end too.
 rem OUT: another folder than %TEMP%\LumaVulkanDrawTest_<the checkout's folder>. Arguments: the runs, all of them without any (nvidia-classic amd-modern...).
 rem Exit code: the failed runs.

@@ -428,12 +428,6 @@ void MakeOutputRequest(const DeviceDispatch& dispatch, const VkSwapchainCreateIn
 }
 } // namespace
 
-bool AsksExclusive(const VkSwapchainCreateInfoKHR& info)
-{
-   const auto* const exclusive = Utils::Vulkan::FindInChain<VkSurfaceFullScreenExclusiveInfoEXT>(info.pNext, VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT);
-   return exclusive && (exclusive->fullScreenExclusive == VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT || exclusive->fullScreenExclusive == VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT);
-}
-
 void MakeRequest(const DeviceDispatch& dispatch, const VkSwapchainCreateInfoKHR& game, HWND window, bool windowed, Request& request)
 {
    MakeOutputRequest(dispatch, game, window, request);

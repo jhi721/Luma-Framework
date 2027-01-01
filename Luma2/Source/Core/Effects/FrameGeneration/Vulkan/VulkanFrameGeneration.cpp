@@ -15,6 +15,7 @@
 
 #include "Compatibility/CompatibilityModule.hpp"
 #include "DeviceData/DeviceData.hpp"
+#include "Display/Vulkan/VulkanMirror.hpp"
 #include "Effects/FrameGeneration/FrameGenerationKeys.hpp"
 #include "Effects/FrameGeneration/Vulkan/VulkanFrameGenerationProviders.hpp"
 #include "Effects/FrameGeneration/Vulkan/VulkanFrameStarts.hpp"
@@ -45,7 +46,7 @@ struct InputsRead
 // What a present's provider may still read, until the fence of a submission after it and the provider's own semaphore
 struct HeldInputs
 {
-   std::array<std::shared_ptr<const void>, 4> objects;
+   std::array<std::shared_ptr<const void>, 5> objects;
    VkFence fence = VK_NULL_HANDLE; // Null when the queue is known to be done with them
    InputsRead read;
 };
@@ -350,7 +351,7 @@ constexpr const char* GAVE_UP_REASON = "it doesn't tell when it has read the fra
 // submission waits (WaitBeforeSubmit)
 void HoldInputs(const DeviceDispatch& dispatch, DeviceState& state, VkQueue queue, const PresentResult& result)
 {
-   HeldInputs held = {.objects = {state.pending.depth.object, state.pending.motion_vectors.object, state.pending.hudless.object, state.pending.ui.object},
+   HeldInputs held = {.objects = {state.pending.depth.object, state.pending.motion_vectors.object, state.pending.hudless.object, state.pending.ui.object, state.pending.ui_alpha.object},
       .read = {result.inputs_ready, result.inputs_value, result.knows_read}};
    // Its value comes after those of the earlier presents
    for (HeldInputs& earlier : state.held)
@@ -468,7 +469,7 @@ void BeginPresent(const DeviceDispatch& dispatch, DeviceState& state)
    info.has_depth = bool(inputs.depth);
    info.has_motion_vectors = bool(inputs.motion_vectors);
    info.has_hudless = bool(inputs.hudless);
-   info.has_ui = bool(inputs.ui);
+   info.has_ui = inputs.ui || inputs.ui_alpha;
    info.frames_captured = frames_captured;
 }
 
@@ -908,6 +909,12 @@ void OnCreateDevice(VkDevice device, DevicePlan plan, std::span<const Hooks::Vul
    ClearUnavailable();
 }
 
+bool HasProvider(VkDevice device)
+{
+   const std::shared_ptr<DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(device);
+   return dispatch && dispatch->frame_generation;
+}
+
 void OnDestroyDevice(const DeviceDispatch& dispatch)
 {
    if (!dispatch.frame_generation)
@@ -947,6 +954,8 @@ VkSwapchainKHR CreateSwapchain(const DeviceDispatch& dispatch, const VkSwapchain
       swapchain = std::unexpected("the game presents from a queue without graphics");
    else if (info.imageFormat == VK_FORMAT_R16G16B16A16_SFLOAT)
       swapchain = std::unexpected("it can't present scRGB");
+   else if (Display::Swapchain::Vulkan::AsksExclusive(info)) // Luma couldn't replace it
+      swapchain = std::unexpected("the game keeps its exclusive fullscreen");
    else
       swapchain = state.provider->CreateSwapchain(info, window);
    lock.lock();
@@ -1104,12 +1113,14 @@ void UpdateAtPresent(const DeviceDispatch& dispatch, std::span<const VkSwapchain
    state.pending.depth = FindWritten(dispatch.device, Resources::Database::Scene::DEPTH);
    state.pending.motion_vectors = FindWritten(dispatch.device, Resources::Database::Scene::MOTION_VECTORS);
    state.pending.ui = FindWritten(dispatch.device, Resources::Database::Fg::UI);
+   if (state.provider->GetType() == Type::DlssG)
+      state.pending.ui_alpha = FindWritten(dispatch.device, Resources::Database::Fg::UI_ALPHA);
    if (state.pending.depth || state.pending.motion_vectors)
       ReportMissingInputs(bool(state.pending.depth), bool(state.pending.motion_vectors));
    if (paces)
    {
       std::scoped_lock lock(state.read_mutex);
-      state.unread = {state.pending.depth.object.get(), state.pending.motion_vectors.object.get(), state.pending.ui.object.get()};
+      state.unread = {state.pending.depth.object.get(), state.pending.motion_vectors.object.get(), state.pending.ui.object.get(), state.pending.ui_alpha.object.get()};
       for (const HeldInputs& held : state.held)
       {
          for (const std::shared_ptr<const void>& object : held.objects)

@@ -342,10 +342,10 @@ struct Game
       world.dispatch.reset();
    }
 
-   VkSwapchainKHR Create(uint64_t window = 1)
+   VkSwapchainKHR Create(uint64_t window = 1, const void* chain = nullptr)
    {
       const VkSwapchainCreateInfoKHR info = {
-         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .imageFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32, .imageExtent = {1920, 1080}};
+         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .pNext = chain, .imageFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32, .imageExtent = {1920, 1080}};
       return FG::Vulkan::CreateSwapchain(*world.dispatch, info, ToHandle<HWND>(window));
    }
 
@@ -487,6 +487,13 @@ void TestCreation()
       Check(game.Create() == MAIN, "creation: the next one can work");
       game.Destroy();
       Check(game.GetReason().empty(), "creation: and the old reason is gone after it too");
+   }
+   {
+      Game game;
+      VkSurfaceFullScreenExclusiveInfoEXT exclusive = {.sType = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT, .fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT};
+      Check(game.Create(1, &exclusive) == VK_NULL_HANDLE && game.provider->swapchains == 0 && game.GetReason().contains("exclusive fullscreen"), "creation: exclusive fullscreen that Luma couldn't replace is the driver's, with the reason");
+      exclusive.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
+      Check(game.Create(1, &exclusive) == MAIN, "creation: a game that refuses it gets the provider's");
    }
    {
       Game game;

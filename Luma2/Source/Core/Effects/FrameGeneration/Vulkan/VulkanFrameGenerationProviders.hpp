@@ -31,6 +31,7 @@ struct FrameInputs
    Image motion_vectors;
    Image hudless; // In the swapchain's size and format
    Image ui;
+   Image ui_alpha; // DLSS-G's, which reads it instead of `ui`
 };
 
 struct FrameRequest
@@ -63,11 +64,11 @@ inline constexpr std::array<std::string_view, 7> LATER_PRESENTS_REFUSED_EXTENSIO
    VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME, "VK_KHR_swapchain_maintenance1", VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME,
    VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, "VK_EXT_present_timing"};
 // Its swapchain isn't the driver's: the game gets a handle that nothing else can take, and can't wait for or time presents whose ids and fences aren't
-// passed on
-inline constexpr std::array<std::string_view, 13> OWN_SWAPCHAIN_REFUSED_EXTENSIONS = {VK_KHR_PRESENT_ID_EXTENSION_NAME, "VK_KHR_present_id2",
+// passed on. VK_EXT_full_screen_exclusive isn't refused: games turn it on without using it, and Luma replaces the mode and answers its calls.
+inline constexpr std::array<std::string_view, 12> OWN_SWAPCHAIN_REFUSED_EXTENSIONS = {VK_KHR_PRESENT_ID_EXTENSION_NAME, "VK_KHR_present_id2",
    VK_KHR_PRESENT_WAIT_EXTENSION_NAME, "VK_KHR_present_wait2", VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME, "VK_KHR_swapchain_maintenance1",
    VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME, VK_EXT_DISPLAY_CONTROL_EXTENSION_NAME, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, "VK_EXT_present_timing",
-   VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME, VK_AMD_DISPLAY_NATIVE_HDR_EXTENSION_NAME, VK_NV_LOW_LATENCY_2_EXTENSION_NAME};
+   VK_AMD_DISPLAY_NATIVE_HDR_EXTENSION_NAME, VK_NV_LOW_LATENCY_2_EXTENSION_NAME};
 
 // An SDK's frame generation for one device, with one swapchain at a time. The game synchronizes its swapchain's calls, as for the driver's.
 class Provider

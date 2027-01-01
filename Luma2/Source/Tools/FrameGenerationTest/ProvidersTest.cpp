@@ -4,6 +4,9 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -20,6 +23,7 @@
 #include "Hooks/HookScope.hpp"
 #include "Hooks/Vulkan/VulkanQueues.hpp"
 #include "Log/Log.hpp"
+#include "Settings/SettingsRegistry.hpp"
 #include "System/Modules.hpp"
 #include "System/MonitorDisplay.hpp"
 #include "System/Paths.hpp"
@@ -52,6 +56,7 @@ constexpr VkSwapchainCreateInfoKHR SWAPCHAIN = {.sType = VK_STRUCTURE_TYPE_SWAPC
 const HWND WINDOW = ToHandle<HWND>(1);
 
 std::vector<std::string> logged;
+bool recomposes_ui = true; // The setting
 double limited_ms = 0.0; // The last interval the frame limiter was given
 uint32_t limits = 0, limits_at_present = 0; // The limiter's waits, and those of them by the last present's end
 std::string calls; // The limiter's and Reflex's
@@ -137,6 +142,7 @@ struct Device
    std::string refusal; // Of the device
    uint64_t frame_id = 0;
    bool has_ui = false; // An image of the UI alone
+   bool has_hudless = false, has_ui_alpha = false;
    FG::DebugView debug_view = FG::DebugView::Off;
 
    Device(uint64_t handle, std::unique_ptr<FG::Vulkan::Provider> created, const Hooks::Vulkan::InstanceDispatch& instance = CreateInstanceDispatch())
@@ -175,6 +181,10 @@ struct Device
       inputs.depth.extent = inputs.motion_vectors.extent = {1920, 1080, 1};
       if (has_ui)
          inputs.ui = {.image = ToHandle<VkImage>(42), .format = SWAPCHAIN.imageFormat, .extent = {1920, 1080, 1}};
+      if (has_hudless)
+         inputs.hudless = {.image = ToHandle<VkImage>(43), .format = SWAPCHAIN.imageFormat, .extent = {1920, 1080, 1}};
+      if (has_ui_alpha)
+         inputs.ui_alpha = {.image = ToHandle<VkImage>(44), .format = VK_FORMAT_R8_UNORM, .extent = {1920, 1080, 1}};
       frame_id++;
       Frame frame;
       frame.generates = provider->BeginFrame({.config = {.generate = true, .generated_frames = generated_frames, .fps_limit = 100.f, .debug_view = debug_view}, .inputs = inputs, .frame_id = frame_id});
@@ -194,6 +204,8 @@ struct
    sl::Result support = sl::Result::eOk, set_options = sl::Result::eOk;
    uint32_t generated_frames = 0; // By the last options it took
    bool keeps_queue_free = true; // By all of them: Streamline wants one mode
+   bool recomposes_ui = false; // By the last ones
+   std::map<sl::BufferType, void*> tagged; // The last frame's images
 } streamline;
 
 FG::Streamline::Api CreateApi()
@@ -202,10 +214,19 @@ FG::Streamline::Api CreateApi()
    api.set_vulkan_info = [](const sl::VulkanInfo&) { return sl::Result::eOk; };
    api.get_requirements = [](sl::Feature, sl::FeatureRequirements&) { return sl::Result::eOk; };
    api.set_constants = [](const sl::Constants&, const sl::FrameToken&, const sl::ViewportHandle&) { return sl::Result::eOk; };
-   api.set_tags = [](const sl::FrameToken&, const sl::ViewportHandle&, const sl::ResourceTag*, uint32_t, sl::CommandBuffer*) { return sl::Result::eOk; };
+   api.set_tags = [](const sl::FrameToken&, const sl::ViewportHandle&, const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer*) {
+      streamline.tagged.clear();
+      for (const sl::ResourceTag& tag : std::span(tags, count))
+      {
+         if (tag.resource)
+            streamline.tagged[tag.type] = tag.resource->native;
+      }
+      return sl::Result::eOk;
+   };
    api.get_feature_function = [](sl::Feature, const char* name, void*& function) {
       static constexpr auto SET_OPTIONS = [](const sl::ViewportHandle&, const sl::DLSSGOptions& options) {
          streamline.keeps_queue_free &= options.queueParallelismMode == sl::DLSSGQueueParallelismMode::eBlockNoClientQueues;
+         streamline.recomposes_ui = options.enableUserInterfaceRecomposition == sl::Boolean::eTrue;
          if (streamline.set_options == sl::Result::eOk)
             streamline.generated_frames = options.mode == sl::DLSSGMode::eOff ? 0 : options.numFramesToGenerate;
          return streamline.set_options;
@@ -274,6 +295,23 @@ void TestDlssG()
    Check(refused.generates && refused.frames == 2 && limited_ms == 20.0, "DLSS-G: with 4x refused it goes on with 2x, and the limit with it");
    streamline.set_options = sl::Result::eOk;
    Check(game.Present(3).frames == 4 && limited_ms == 40.0, "DLSS-G: 4x once it's taken");
+
+   const auto presents_ui = [&](bool recomposes, sl::BufferType type, uint64_t image) {
+      const bool generates = game.Present(3).generates;
+      const auto count = streamline.tagged.count(sl::kBufferTypeUIAlpha) + streamline.tagged.count(sl::kBufferTypeUIColorAndAlpha);
+      return generates && streamline.recomposes_ui == recomposes && (image == 0 ? count == 0 : count == 1 && streamline.tagged[type] == ToHandle<void*>(image));
+   };
+   game.has_ui_alpha = true;
+   Check(presents_ui(false, 0, 0), "DLSS-G: the UI's alpha isn't used without the image without the UI");
+   game.has_hudless = true;
+   Check(presents_ui(true, sl::kBufferTypeUIAlpha, 44), "DLSS-G: with it, the UI is interpolated apart");
+   game.has_ui = true;
+   Check(presents_ui(true, sl::kBufferTypeUIAlpha, 44), "DLSS-G: the alpha alone goes before the UI's color");
+   recomposes_ui = false;
+   Check(presents_ui(false, sl::kBufferTypeUIAlpha, 44), "DLSS-G: not with the setting off");
+   recomposes_ui = true;
+   game.has_ui = game.has_ui_alpha = false;
+   Check(presents_ui(false, 0, 0), "DLSS-G: nor without either");
    Check(game.provider->TurnOff() && streamline.generated_frames == 0 && streamline.keeps_queue_free, "DLSS-G: it never blocks the game's queue, turned off neither");
    game.provider->DestroySwapchain();
 }
@@ -470,6 +508,11 @@ std::string FindMissingFeature(const DeviceCreation&, uint8_t, std::span<const U
 }
 } // namespace Vulkan
 } // namespace Hooks
+
+std::optional<Settings::Value> Settings::GetValue(std::string_view)
+{
+   return recomposes_ui;
+}
 
 namespace Effects {
 void LowLatency::FrameLimiter::Wait(double interval_ms)

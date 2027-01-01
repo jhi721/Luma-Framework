@@ -119,7 +119,7 @@ inline VkBool32 VKAPI_CALL OnMessage(VkDebugUtilsMessageSeverityFlagBitsEXT, VkD
 constexpr const char* VALIDATION_LAYER = "VK_LAYER_KHRONOS_validation";
 
 // `on_message` gets the errors of the validation layer, which a null one leaves out. Without `layers` that's the only one.
-inline void CreateInstance(const char* name, uint32_t version, PFN_vkDebugUtilsMessengerCallbackEXT on_message, std::vector<const char*> layers = {})
+inline void CreateInstance(const char* name, uint32_t version, PFN_vkDebugUtilsMessengerCallbackEXT on_message, std::vector<const char*> layers = {}, std::vector<const char*> extensions = {})
 {
    RequireGpuLock();
    // Not for the updater that NGX starts: who reads the app's output would wait for its end too, seconds after the app's
@@ -137,7 +137,9 @@ inline void CreateInstance(const char* name, uint32_t version, PFN_vkDebugUtilsM
    vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(vulkan, "vkGetInstanceProcAddr"));
    if (layers.empty() && on_message)
       layers.push_back(VALIDATION_LAYER);
-   const char* const extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME, VK_EXT_DEBUG_UTILS_EXTENSION_NAME};
+   extensions.insert(extensions.end(), {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME});
+   if (on_message)
+      extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
    const VkDebugUtilsMessengerCreateInfoEXT messenger = {.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
       .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
       .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT,
@@ -148,8 +150,8 @@ inline void CreateInstance(const char* name, uint32_t version, PFN_vkDebugUtilsM
       .pApplicationInfo = &application,
       .enabledLayerCount = uint32_t(layers.size()),
       .ppEnabledLayerNames = layers.data(),
-      .enabledExtensionCount = on_message ? 3u : 2u,
-      .ppEnabledExtensionNames = extensions};
+      .enabledExtensionCount = uint32_t(extensions.size()),
+      .ppEnabledExtensionNames = extensions.data()};
    Check(reinterpret_cast<PFN_vkCreateInstance>(vkGetInstanceProcAddr(nullptr, "vkCreateInstance"))(&info, nullptr, &instance), "vkCreateInstance");
 #define LOAD_INSTANCE(name)                                                     \
    name = reinterpret_cast<PFN_##name>(vkGetInstanceProcAddr(instance, #name)); \

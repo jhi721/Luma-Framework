@@ -1025,6 +1025,17 @@ void TagSceneImage(const Game::Vulkan::Call& call, Math::uint2 output, Math::uin
    });
 }
 
+// Which of them (Scene::UI_INPUT_HUDLESS...): LUMA_TEST_UI_INPUTS, or what the app has set since
+uint32_t ui_inputs = [] {
+   char text[4] = "";
+   return GetEnvironmentVariableA("LUMA_TEST_UI_INPUTS", text, sizeof(text)) != 0 ? uint32_t(atoi(text)) : Scene::UI_INPUTS_DEFAULT;
+}();
+
+extern "C" __declspec(dllexport) void LumaFrameGenerationUi(uint32_t inputs)
+{
+   ui_inputs = inputs;
+}
+
 // Of FrameGenerationTest.cpp, whose only dispatch is where the frame's images are tagged
 DrawResult OnFrameGenerationCall(const Game::Vulkan::Call& call)
 {
@@ -1048,7 +1059,7 @@ DrawResult OnFrameGenerationCall(const Game::Vulkan::Call& call)
       // Kept: filling them in each frame takes the CPU 15 ms in 4K
       static std::map<uint32_t, std::vector<uint32_t>> filled;
       std::vector<uint32_t>& data = filled[texel];
-      const size_t count = size_t(size.x) * size.y;
+      const size_t count = size_t(size.x) * size.y / (format == VK_FORMAT_R8_UNORM ? 4 : 1);
       if (data.size() < count)
          data.resize(count, texel);
       Database::GetTexture(call.device, name, TextureDesc{.width = size.x, .height = size.y, .format = format, .data = GetBytes(std::span(data).first(count))});
@@ -1058,8 +1069,12 @@ DrawResult OnFrameGenerationCall(const Game::Vulkan::Call& call)
    {
       TagSceneImage(call, size, render, Scene::Input::Depth, Database::Scene::DEPTH, VK_FORMAT_R32_SFLOAT);
       TagSceneImage(call, size, render, Scene::Input::MotionVectors, Database::Scene::MOTION_VECTORS, VK_FORMAT_R16G16_SFLOAT);
-      TagSceneImage(call, size, size, Scene::Input::Hudless, Database::Fg::HUDLESS, VK_FORMAT_B8G8R8A8_UNORM);
-      TagSceneImage(call, size, size, Scene::Input::Ui, Database::Fg::UI, VK_FORMAT_B8G8R8A8_UNORM);
+      if (ui_inputs & Scene::UI_INPUT_HUDLESS)
+         TagSceneImage(call, size, size, Scene::Input::Hudless, Database::Fg::HUDLESS, VK_FORMAT_B8G8R8A8_UNORM);
+      if (ui_inputs & Scene::UI_INPUT_COLOR)
+         TagSceneImage(call, size, size, Scene::Input::Ui, Database::Fg::UI, VK_FORMAT_B8G8R8A8_UNORM);
+      if (ui_inputs & Scene::UI_INPUT_ALPHA)
+         TagSceneImage(call, size, size, Scene::Input::UiAlpha, Database::Fg::UI_ALPHA, VK_FORMAT_R8_UNORM);
    }
    else
    {
@@ -1067,8 +1082,12 @@ DrawResult OnFrameGenerationCall(const Game::Vulkan::Call& call)
       static const bool unshared = GetEnvironmentVariableA("LUMA_TEST_UNSHARED", nullptr, 0) != 0;
       tag(Database::Scene::DEPTH, render, unshared ? VK_FORMAT_A2R10G10B10_UNORM_PACK32 : VK_FORMAT_R32_SFLOAT, std::bit_cast<uint32_t>(0.5f));
       tag(Database::Scene::MOTION_VECTORS, render, VK_FORMAT_R16G16_SFLOAT, 0);
-      tag(Database::Fg::HUDLESS, size, VK_FORMAT_B8G8R8A8_UNORM, 0xFF804020); // Not the color the app presents
-      tag(Database::Fg::UI, size, VK_FORMAT_B8G8R8A8_UNORM, 0);
+      if (ui_inputs & Scene::UI_INPUT_HUDLESS)
+         tag(Database::Fg::HUDLESS, size, VK_FORMAT_B8G8R8A8_UNORM, 0xFF804020); // Not the color the app presents
+      if (ui_inputs & Scene::UI_INPUT_COLOR)
+         tag(Database::Fg::UI, size, VK_FORMAT_B8G8R8A8_UNORM, 0);
+      if (ui_inputs & Scene::UI_INPUT_ALPHA)
+         tag(Database::Fg::UI_ALPHA, size, VK_FORMAT_R8_UNORM, 0);
    }
    // NGX is shared with DLSS-G
    const Camera camera = {.jitter_pixels = {scene_jitter.x, scene_jitter.y}, .mvs_scale = {float(render.x), float(render.y)}, .vert_fov = 1.f, .near_plane = 0.1f, .far_plane = 1000.f};

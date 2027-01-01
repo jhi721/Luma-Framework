@@ -5,6 +5,7 @@
 #include <format>
 #include <utility>
 
+#include "Effects/FrameGeneration/FrameGenerationKeys.hpp"
 #include "Effects/FrameGeneration/StreamlineRuntime.hpp"
 #include "Log/Log.hpp"
 #endif
@@ -55,8 +56,12 @@ bool Configure([[maybe_unused]] State& state, [[maybe_unused]] const Config& con
 {
 #if defined(LUMA_USE_STREAMLINE) && LUMA_USE_STREAMLINE
    const uint32_t frames = ClampGeneratedFrames(config.generated_frames, state.capabilities);
+   bool recompose_ui = state.recompose_ui;
+#if DEVELOPMENT
+   recompose_ui = recompose_ui && Settings::Get(Keys::FG_DLSS_G_RECOMPOSE_UI);
+#endif
    if (state.applied_enabled == config.generate && state.applied_generated_frames == frames &&
-      state.applied_dynamic_resolution == state.dynamic_resolution && state.applied_recompose_ui == state.recompose_ui && state.applied_debug_view == config.debug_view)
+      state.applied_dynamic_resolution == state.dynamic_resolution && state.applied_recompose_ui == recompose_ui && state.applied_debug_view == config.debug_view)
       return true;
    sl::DLSSGOptions options;
    options.mode = config.generate ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
@@ -64,7 +69,7 @@ bool Configure([[maybe_unused]] State& state, [[maybe_unused]] const Config& con
    options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
    if (state.dynamic_resolution)
       options.flags |= sl::DLSSGFlags::eDynamicResolutionEnabled;
-   options.enableUserInterfaceRecomposition = state.recompose_ui ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+   options.enableUserInterfaceRecomposition = recompose_ui ? sl::Boolean::eTrue : sl::Boolean::eFalse;
    if (state.keeps_queue_free)
       options.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockNoClientQueues;
    if (config.debug_view == DebugView::GeneratedOnly)
@@ -77,7 +82,7 @@ bool Configure([[maybe_unused]] State& state, [[maybe_unused]] const Config& con
    state.applied_enabled = config.generate;
    state.applied_generated_frames = frames;
    state.applied_dynamic_resolution = state.dynamic_resolution;
-   state.applied_recompose_ui = state.recompose_ui;
+   state.applied_recompose_ui = recompose_ui;
    state.applied_debug_view = config.debug_view;
    return true;
 #else

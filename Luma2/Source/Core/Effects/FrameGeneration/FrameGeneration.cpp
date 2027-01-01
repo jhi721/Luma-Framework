@@ -358,6 +358,15 @@ const std::array SETTINGS = {
       .is_visible = []() { return IsNeeded() && GetRuntimeInfo().active_provider == Type::DlssG; },
    },
    Settings::Setting{
+      .key = Effects::FG::Keys::FG_DLSS_G_RECOMPOSE_UI.key,
+      .label = "DLSS-G Interpolates the UI Apart",
+      .tooltip = "DLSS-G's User Interface Recomposition, in games that give it their UI or its alpha. Off: to compare. Other builds always have it on.",
+      .section = Settings::Section::FrameGeneration,
+      .visibility = Settings::Visibility::Development,
+      .default_value = true,
+      .is_visible = []() { return IsNeeded() && GetRuntimeInfo().active_provider == Type::DlssG; },
+   },
+   Settings::Setting{
       .key = Effects::FG::Keys::FG_FSR_FG_DEBUG_VIEW.key,
       .label = "FSR FG Debug View",
       .tooltip = "FSR FG's debug features: only its interpolated frames, its debug view (motion, disocclusion and inputs), or lines "

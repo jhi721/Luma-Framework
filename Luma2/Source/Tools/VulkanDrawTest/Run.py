@@ -79,9 +79,9 @@ void PostProcessVS(in uint id : SV_VertexID, out float4 position : SV_Position, 
 }
 """
 # The starts of these runs' apps, in Check.py: at once, each in a folder of its own. AMD's are one after another, in Check.py's order.
-PARTS = {"nvidia-dlssg": {"dlssg": ("d3d11dlss", "SDR", "other", "stall", "HDR10"), "dlssgidle": ("wait", "compute", "d3d11")},
-         "nvidia-fsrfg": {"fsrfg": ("SDR", "HDR10"), "fsrfgidle": ("id", "compute", "transfer", "version", "nodll")},
-         "nvidia-xessfg": {"xessfg": ("SDR", "lost", "colors", "HDR10"), "xessfgidle": ("id", "compute", "transfer", "nodll")}}
+PARTS = {"nvidia-dlssg": {"dlssg": ("d3d11dlss", "SDR", "other", "stall", "HDR10", "UI", "exclusive"), "dlssgidle": ("wait", "compute", "d3d11")},
+         "nvidia-fsrfg": {"fsrfg": ("SDR", "HDR10", "exclusive"), "fsrfgidle": ("id", "compute", "transfer", "version", "nodll")},
+         "nvidia-xessfg": {"xessfg": ("SDR", "lost", "colors", "HDR10", "exclusive"), "xessfgidle": ("id", "compute", "transfer", "nodll")}}
 # Frame generation in the 64 bit helper: a 32 bit app's, and in 64 bit, for the validation layer, that of VulkanDrawBridgeTest's Development build with the
 # helper and the SDKs of the 32 bit one's. A run's apps start one after another: each part takes the focus, and has a helper with a device of its own.
 BRIDGE = os.path.join(LUMA2, "Binaries", "Development-Release", "VulkanDrawBridgeTest", "vulkan-1.dll")

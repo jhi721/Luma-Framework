@@ -11,6 +11,7 @@
 #include "Display/Vulkan/VulkanSwapchain.hpp"
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
 #include "System/MonitorDisplay.hpp"
+#include "Utils/Vulkan/VulkanChain.hpp"
 
 // Mirror (Display::Swapchain::Mode) on Vulkan: the swapchain has the output mode's format and color space, the game
 // gets images of Luma's in its own, and composition writes them to the real ones at each present. The handle, the
@@ -67,7 +68,13 @@ struct Status
 // Fills `request`, not managed in Native mode or when Luma can't present in the game's place (logged).
 // Made for Reflex where Luma can run it. No exclusive fullscreen if `windowed`, borderless or frame generation's.
 void MakeRequest(const DeviceDispatch& dispatch, const VkSwapchainCreateInfoKHR& game, HWND window, bool windowed, Request& request);
-bool AsksExclusive(const VkSwapchainCreateInfoKHR& info);
+
+inline bool AsksExclusive(const VkSwapchainCreateInfoKHR& info)
+{
+   const auto* const exclusive = Utils::Vulkan::FindInChain<VkSurfaceFullScreenExclusiveInfoEXT>(info.pNext, VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT);
+   return exclusive && (exclusive->fullScreenExclusive == VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT || exclusive->fullScreenExclusive == VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT);
+}
+
 bool HasLatencyMode(const DeviceDispatch& dispatch, const VkSwapchainCreateInfoKHR& info);
 // After the real swapchain was created. False when the game's images couldn't be.
 bool AddMirror(const DeviceDispatch& dispatch, VkSwapchainKHR swapchain, const VkSwapchainCreateInfoKHR& game, const Request& request, HWND window,

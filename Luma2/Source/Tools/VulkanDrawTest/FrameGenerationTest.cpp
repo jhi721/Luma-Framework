@@ -2,7 +2,7 @@
 // and the UI. Each step tells what frame generation must do in it; then the app presents until its stdin closes, and does it again on another device.
 // It also moves an object behind a UI, and checks the images that reach the driver (PresentLayer.cpp): between two of its own there must be one with
 // the object halfway, and nothing else may change. Then again with a jittered camera, and with another window's swapchain in each present.
-// Usage: FrameGenerationTest.exe nvidia|amd generates|idle <the module's vulkan-1.dll> [once|fsr|xess|xesslost|colors|measure|stall|compute|transfer|d3d11|d3d11dlss|bridgefsr|bridgedlss|bridgestarts|bridgefails] [the app's own device extensions]
+// Usage: FrameGenerationTest.exe nvidia|amd generates|idle <the module's vulkan-1.dll> [once|exclusive|ui|fsr|xess|xesslost|colors|measure|stall|compute|transfer|d3d11|d3d11dlss|bridgefsr|bridgedlss|bridgestarts|bridgefails] [the app's own device extensions]
 // "once": only the first device. "fsr": the provider is FSR, which generates on each of the devices. "compute": it presents on a queue without graphics. "transfer": on one without compute either. "d3d11": the app also has a D3D11 device until its end. "d3d11dlss": and Luma's DLSS runs on it, before and after each Vulkan device ends.
 // "xess": the provider is XeSS-FG, as "fsr", whose images are DXGI's (DxgiCapture.hpp). "xesslost": and its D3D12 presents fail. "colors": only writes
 // what the display gets of the scene, for Check.py to compare a provider's swapchain with the driver's.
@@ -12,6 +12,8 @@
 // In all the modes, LUMA_TEST_SUBMITS: a frame's submissions. The last one writes the inputs and draws the image, and the load is in those before it.
 // LUMA_TEST_TAIL, 0 to 1: the share of the load that comes after the inputs instead, as a game's post-processing. LUMA_TEST_SPREAD=1: the CPU's busy
 // time is spread over the submissions, not all before the first one.
+// "exclusive": with VK_EXT_full_screen_exclusive, asked for by some of its swapchains and not by others.
+// "ui": DLSS-G with and without the alpha of kinds of UI over a scene that moves.
 // "stall": a game with uneven frames, for LUMA_TEST_SECONDS: no wait of the provider's may stay without its signal.
 // "bridgefsr", "bridgedlss": the provider runs in the 64 bit helper, which takes seconds to start, and which the app ends and suspends. "bridgestarts": only
 // that it generates, on the first device. "bridgefails": that it doesn't, and that the app's images are shown.
@@ -29,6 +31,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -87,15 +90,16 @@ std::string GetCallers()
 
 // A known issue of Streamline 2.14.16. Vulkan wants a swapchain's present and acquire alone with it. DLSS-G does both on a thread of its own, at a
 // time no caller can know, and its guide has the app call slReflexSleep in each frame: only Streamline can keep its vkLatencySleepNV apart from
-// them. Luma's own vkLatencySleepNV, without Streamline among the callers, stays an error.
+// them. The same goes for vkGetLatencyTimingsNV in slReflexGetState, which Development builds ask for the latency. Luma's own calls, without Streamline
+// among the callers, stay errors.
 bool IsSleepRace(const VkDebugUtilsMessengerCallbackDataEXT& data, const std::string& callers)
 {
    const std::string_view id = data.pMessageIdName ? data.pMessageIdName : "", message = data.pMessage;
    // By which of the two threads the other's call was found
-   const bool sleeps = id == "UNASSIGNED-Threading-MultipleThreads-Read" && message.starts_with("vkLatencySleepNV()");
+   const bool sleeps = id == "UNASSIGNED-Threading-MultipleThreads-Read" && (message.starts_with("vkLatencySleepNV()") || message.starts_with("vkGetLatencyTimingsNV()"));
    const bool pacer_calls = id == "UNASSIGNED-Threading-MultipleThreads-Write" && (message.starts_with("vkQueuePresentKHR()") || message.starts_with("vkAcquireNextImageKHR()"));
    const bool presents = message.contains("\"nv.sl.dlss_g.thread.pacer\" (vkQueuePresentKHR)") || message.contains("\"nv.sl.dlss_g.thread.pacer\" (vkAcquireNextImageKHR)");
-   return (sleeps || pacer_calls) && message.contains("object of type VkSwapchainKHR") && message.contains("(vkLatencySleepNV)") &&
+   return (sleeps || pacer_calls) && message.contains("object of type VkSwapchainKHR") && (message.contains("(vkLatencySleepNV)") || message.contains("(vkGetLatencyTimingsNV)")) &&
       presents && callers.contains("sl.");
 }
 
@@ -195,6 +199,7 @@ struct App
    VkSurfaceKHR other_surface = VK_NULL_HANDLE; // Of another window. Null: the app has one.
    std::vector<const char*> extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
    VkFormat format = VK_FORMAT_B8G8R8A8_UNORM; // Of its swapchains
+   const void* swapchain_chain = nullptr; // Of its swapchains, as the format
    uint32_t image_count = 0; // That it asks for and can't do with more, as DOOM (2016). 0: the test's usual one.
    bool uses_instance_functions = false; // vkGetInstanceProcAddr's instead of the device's own
 };
@@ -302,6 +307,7 @@ public:
          info.minImageCount = app.image_count;
       if (GetEnvironmentVariableW(L"LUMA_TEST_IMMEDIATE", nullptr, 0) != 0) // Not for the driver's swapchain, see GetSwapchainInfo
          info.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+      info.pNext = app.swapchain_chain;
       info.oldSwapchain = swapchain;
       const VkSwapchainKHR old = std::exchange(swapchain, ::CreateSwapchain(info));
       vkDestroySwapchainKHR(device, old, nullptr);
@@ -339,6 +345,14 @@ public:
       LoadOfInstance(function, "vkSetHdrMetadataEXT");
       const VkHdrMetadataEXT metadata = {.sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT, .maxLuminance = 1000.f};
       function(device, 1, &swapchain, &metadata);
+   }
+
+   // As DOOM Eternal, before its first present of a swapchain, and given back. Whether both succeed.
+   bool AcquireExclusive() const
+   {
+      const auto acquire = reinterpret_cast<PFN_vkAcquireFullScreenExclusiveModeEXT>(GetDeviceFunction("vkAcquireFullScreenExclusiveModeEXT"));
+      const auto release = reinterpret_cast<PFN_vkReleaseFullScreenExclusiveModeEXT>(GetDeviceFunction("vkReleaseFullScreenExclusiveModeEXT"));
+      return acquire(device, swapchain) == VK_SUCCESS && release(device, swapchain) == VK_SUCCESS;
    }
 
    uint32_t GetWidth() const { return extent.width; }
@@ -729,6 +743,7 @@ struct Layer
    PresentLayerMakeSuboptimal make_suboptimal = nullptr;
    PresentLayerHoldShared hold_shared = nullptr;
    PresentLayerLoseFrames lose_frames = nullptr;
+   PresentLayerCountExclusive count_exclusive = nullptr;
 };
 
 Layer layer;
@@ -878,7 +893,14 @@ void CheckImages(Presenter& presenter, void (*set)(VkBuffer, Scene::Jitter), boo
       Report(passed, what + when, detail);
    };
    report(app.largest < 0.003f, "the app's own images", "%.4f off", app.largest);
-   report(generated == KEPT / 2 && worst_step < 0.25f && worst_place < 3.f, "one image between two of the app's", "%u of %u, the object %.1f pixels off the middle", generated, KEPT, worst_place);
+   report(generated == KEPT / 2 && worst_step < 0.25f && worst_place < 3.f, "one image between two of the app's", "%u of %u, the steps %.2f of half a frame's move off, the object %.1f pixels off the middle", generated, KEPT, worst_step * 2.f, worst_place);
+   if (worst_step >= 0.25f)
+   {
+      printf("  the object's places, in the app's frames:");
+      for (const float position : positions)
+         printf(" %.2f", position);
+      printf("\n");
+   }
    // DLSS-G itself draws the stripes' edges softer from vectors of half the size: 0.0038 through Streamline too
    const float sharp = !fsr && Scene::GetRenderDivisor() > 1 ? 0.005f : 0.003f;
    float object_limit = sharp, stripes_limit = sharp, translucent_limit = 0.003f;
@@ -917,6 +939,208 @@ void CheckImages(Presenter& presenter, void (*set)(VkBuffer, Scene::Jitter), boo
             file.put(char(std::lround(channel * 255.f)));
       }
    }
+}
+
+// Of Scene::UI_INPUT_HUDLESS..., as the state has them
+std::string GetInputNames(uint32_t inputs)
+{
+   return std::string(inputs & Scene::UI_INPUT_HUDLESS ? " with hudless" : "") + (inputs & (Scene::UI_INPUT_COLOR | Scene::UI_INPUT_ALPHA) ? " and ui" : "");
+}
+
+// How far DLSS-G's images are from what the app would have drawn halfway, in 255ths of the range
+struct LayersResult
+{
+   struct Area
+   {
+      const char* name;
+      double mean = 0.0; // Of all of them
+      double worst_mean = 0.0; // The worst image's
+      double worst_share = 0.0; // The largest share of an image's texels that are over 10 of 255 off
+   };
+
+   std::vector<Area> areas; // LAYERS, what is within 8 texels of them, and the rest of the scene
+   uint32_t generated = 0;
+   uint32_t unknown = 0; // Texels whose color none of the app's own images has
+};
+
+// Scene::LAYERS over a background that moves, while the object moves too. Every texel's color is known from the app's own images of the same move.
+LayersResult MeasureLayers(Presenter& presenter, void (*set)(VkBuffer, Scene::Jitter), Scene::Alpha alpha, bool hdr, const std::string& path)
+{
+   constexpr uint32_t STILL_FRAMES = 20, MOVING_FRAMES = 28, FIRST_KEPT = 7, KEPT = 26;
+   const auto get_frame = [&](uint32_t object_x, bool moves) { return Scene::Frame{.object_x = object_x, .moves = moves, .layers = true, .blends_linear = hdr, .alpha = alpha}; };
+   for (uint32_t frame = 0; frame < STILL_FRAMES + MOVING_FRAMES; frame++)
+   {
+      const uint32_t moved = frame < STILL_FRAMES ? 0 : frame - STILL_FRAMES + 1;
+      if (moved == FIRST_KEPT)
+         Capture(KEPT, presenter.GetWidth());
+      const SceneFrame scene = {.frame = get_frame(Scene::FIRST_X + moved * Scene::STEP, moved != 0), .set = set};
+      presenter.Present(&scene);
+   }
+
+   struct Shown
+   {
+      PresentedImage image;
+      bool is_own = false;
+      uint32_t object_x = 0;
+      std::vector<uint32_t> color; // As the app would draw it
+   };
+
+   std::vector<Shown> all;
+   for (PresentedImage image; all.size() < KEPT && GetPresented(uint32_t(all.size()), &image);)
+   {
+      const float position = std::max(FindObject(image), 0.f);
+      Shown shown = {.image = image, .is_own = std::abs(position - std::round(position)) < 0.25f};
+      shown.object_x = Scene::FIRST_X + uint32_t((shown.is_own ? std::round(position) : std::floor(position) + 0.5f) * Scene::STEP);
+      const size_t size = size_t(image.extent.width) * image.extent.height;
+      shown.color.resize(size * size_t(Scene::Input::Count));
+      Scene::Fill(shown.color, image.extent.width, image.extent.height, get_frame(shown.object_x, true));
+      shown.color.resize(size);
+      all.push_back(std::move(shown));
+   }
+   std::unordered_map<uint32_t, Color> palette;
+   for (const Shown& shown : all)
+   {
+      for (uint32_t i = 0; i < shown.color.size() && shown.is_own; i++)
+         palette.try_emplace(shown.color[i], GetTexel(shown.image, i % shown.image.extent.width, i / shown.image.extent.width));
+   }
+   LayersResult result;
+   for (const Scene::Layer& layer : Scene::LAYERS)
+      result.areas.push_back({layer.name});
+   result.areas.push_back({"around them"});
+   result.areas.push_back({"the rest"});
+   const auto find_area = [](uint32_t x, uint32_t y, uint32_t margin) {
+      return size_t(std::ranges::find_if(Scene::LAYERS, [&](const Scene::Layer& layer) { return Scene::Rect{layer.rect.left - margin, layer.rect.top - margin, layer.rect.right + margin, layer.rect.bottom + margin}.Has(x, y); }) - Scene::LAYERS.begin());
+   };
+   double worst = -1.0;
+   for (const Shown& shown : all)
+   {
+      if (shown.is_own)
+         continue;
+      result.generated++;
+      const auto [width, height] = shown.image.extent;
+      const Scene::Rect at = Scene::GetObject(shown.object_x);
+      constexpr uint32_t EDGE = 12, BORDER = 24; // What the object uncovers, and what comes into the image, has to be made up
+      const Scene::Rect inside = {at.left + EDGE, at.top + EDGE, at.right - EDGE, at.bottom - EDGE}, around = {at.left - EDGE, at.top - EDGE, at.right + EDGE, at.bottom + EDGE};
+      std::vector<Difference> differences(result.areas.size());
+      std::vector<uint32_t> off(result.areas.size());
+      for (uint32_t y = BORDER; y < height - BORDER; y++)
+      {
+         for (uint32_t x = BORDER; x < width - BORDER; x++)
+         {
+            if (around.Has(x, y) && !inside.Has(x, y))
+               continue;
+            size_t area = find_area(x, y, 0);
+            if (area == Scene::LAYERS.size() && find_area(x, y, 8) == Scene::LAYERS.size())
+               area++;
+            const auto wanted = palette.find(shown.color[size_t(y) * width + x]);
+            if (wanted == palette.end())
+            {
+               result.unknown++;
+               continue;
+            }
+            const float difference = 255.f * GetDifference(GetTexel(shown.image, x, y), wanted->second);
+            differences[area].Add(difference);
+            off[area] += difference > 10.f;
+         }
+      }
+      double sum = 0.0;
+      for (size_t i = 0; i < differences.size(); i++)
+      {
+         LayersResult::Area& area = result.areas[i];
+         area.mean += differences[i].GetMean();
+         area.worst_mean = std::max(area.worst_mean, double(differences[i].GetMean()));
+         area.worst_share = std::max(area.worst_share, double(off[i]) / std::max(differences[i].count, 1u));
+         sum += i < Scene::LAYERS.size() ? differences[i].GetMean() : 0.0;
+      }
+      if (path.empty() || sum <= worst)
+         continue;
+      worst = sum;
+      std::ofstream file(path, std::ios::binary);
+      file << "P6 " << width << " " << height << " 255\n";
+      for (uint32_t i = 0; i < width * height; i++)
+      {
+         for (const float channel : GetTexel(shown.image, i % width, i / width))
+            file.put(char(std::lround(channel * 255.f)));
+      }
+   }
+   for (LayersResult::Area& area : result.areas)
+      area.mean /= std::max(result.generated, 1u);
+   return result;
+}
+
+// What DLSS-G makes of the UI with the image without it alone, and with the UI or its alpha to interpolate it apart, in one start: a game can turn these on
+// and off too. With LUMA_TEST_UI_IMAGES it also compares more ways of giving the alpha, and leaves the worst image of each next to the app.
+void CheckLayers(Presenter& presenter, void (*set)(VkBuffer, Scene::Jitter), void (*set_inputs)(uint32_t), bool (*set_setting)(const char*, const char*), const char* (*get_state)(), bool hdr)
+{
+   struct Variant
+   {
+      const char* name;
+      uint32_t inputs;
+      bool recomposes = true;
+      Scene::Alpha alpha = Scene::Alpha::Own;
+      bool always = false;
+   };
+
+   constexpr uint32_t HUDLESS = Scene::UI_INPUT_HUDLESS, COLOR = HUDLESS | Scene::UI_INPUT_COLOR, ALPHA = HUDLESS | Scene::UI_INPUT_ALPHA;
+   constexpr Variant VARIANTS[] = {{"nothing", 0}, {"no UI", HUDLESS, true, Scene::Alpha::Own, true}, {"its alpha", ALPHA, true, Scene::Alpha::Own, true}, {"alpha again", ALPHA}, {"alpha, setting off", ALPHA, false, Scene::Alpha::Own, true},
+      {"alpha as presented", ALPHA, true, Scene::Alpha::Presented}, {"alpha or brightest", ALPHA, true, Scene::Alpha::Brightest}, {"alpha 1", ALPHA, true, Scene::Alpha::Opaque}, {"color and alpha", COLOR}, {"all three", COLOR | ALPHA}, {"no UI again", HUDLESS, true, Scene::Alpha::Own, true}};
+   const bool all = GetEnvironmentVariableA("LUMA_TEST_UI_IMAGES", nullptr, 0) != 0;
+   std::map<std::string, LayersResult> results;
+   for (const Variant& variant : VARIANTS)
+   {
+      if (!variant.always && !all)
+         continue;
+      const std::string name = variant.name;
+      set_inputs(variant.inputs);
+      set_setting("Development.FrameGeneration.DLSS.RecomposeUi", variant.recomposes ? "true" : "false");
+      const std::string wanted = "generating 2 frames" + GetInputNames(variant.inputs);
+      std::string state;
+      for (int i = 0; i < 240 && state != wanted; i++)
+      {
+         presenter.Present();
+         state = i < 8 ? "" : get_state();
+      }
+      LayersResult result = MeasureLayers(presenter, set, variant.alpha, hdr, all ? "layers_" + name + ".ppm" : "");
+      if (results.empty())
+      {
+         printf("  %-20s", "mean / worst image's share over 10, of 255");
+         for (const LayersResult::Area& area : result.areas)
+            printf(" %16s", area.name);
+         printf("\n");
+      }
+      printf("  %-42s", variant.name);
+      for (const LayersResult::Area& area : result.areas)
+         printf("    %5.2f / %4.1f%%", area.mean, 100.0 * area.worst_share);
+      printf("\n");
+      Report(state == wanted && result.generated == 13 && result.unknown < 100, name, state + ", " + std::to_string(result.generated) + " images, " + std::to_string(result.unknown) + " texels aren't known");
+      results[name] = std::move(result);
+   }
+   set_setting("Development.FrameGeneration.DLSS.RecomposeUi", "true");
+   set_inputs(Scene::UI_INPUTS_DEFAULT);
+   const auto get_largest_change = [&](const std::string& one, const std::string& other) {
+      double largest = 0.0;
+      for (size_t i = 0; i < results[one].areas.size(); i++)
+         largest = std::max(largest, std::abs(results[one].areas[i].mean - results[other].areas[i].mean));
+      return largest;
+   };
+   const auto report_change = [&](const std::string& one, const std::string& other) {
+      const double change = get_largest_change(one, other);
+      Report(change < 0.5, one + " and " + other, "the means are at most " + std::to_string(change) + " of 255 apart");
+   };
+   report_change("no UI", "no UI again");
+   if (all)
+   {
+      report_change("its alpha", "alpha again");
+      report_change("its alpha", "color and alpha");
+   }
+   // What is added to the scene (the last two layers) has no alpha to take it apart by
+   const std::vector<LayersResult::Area>&without = results["no UI"].areas, &with = results["its alpha"].areas, &off = results["alpha, setting off"].areas;
+   for (size_t i = 0; i < with.size(); i++)
+   {
+      const bool is_additive = i == 4 || i == 5;
+      Report(with[i].mean < without[i].mean * (is_additive ? 1.5 : 0.75), std::string("the alpha's ") + with[i].name, std::to_string(with[i].mean) + " of 255 off, without it " + std::to_string(without[i].mean));
+   }
+   Report(off[1].mean > with[1].mean * 4.0, "the setting turns it off", std::to_string(off[1].mean) + " of 255 off");
 }
 
 // What Windows counts of this process on the GPUs, as the Task Manager shows it
@@ -1243,8 +1467,8 @@ int main(int argc, char** argv)
    SetEnvironmentVariableA("LUMA_TEST_FRAME_GENERATION", "1"); // The module's option
    const std::string_view mode = argc > 4 ? argv[4] : "";
    const bool bridge = mode.starts_with("bridge"), bridge_starts = mode == "bridgestarts", bridge_fails = mode == "bridgefails";
-   const bool xess = mode.starts_with("xess"), xess_lost = mode == "xesslost", colors = mode == "colors", measure = mode == "measure", stall = mode == "stall";
-   const bool once = mode == "once" || bridge_starts || bridge_fails || xess_lost || colors || measure || stall, fsr = mode == "fsr" || mode == "bridgefsr", transfer = mode == "transfer", compute = transfer || mode == "compute", d3d11 = mode.starts_with("d3d11"), only_other = mode == "other";
+   const bool xess = mode.starts_with("xess"), xess_lost = mode == "xesslost", colors = mode == "colors", measure = mode == "measure", stall = mode == "stall", layers = mode == "ui", exclusive = mode == "exclusive";
+   const bool once = mode == "once" || layers || exclusive || bridge_starts || bridge_fails || xess_lost || colors || measure || stall, fsr = mode == "fsr" || mode == "bridgefsr", transfer = mode == "transfer", compute = transfer || mode == "compute", d3d11 = mode.starts_with("d3d11"), only_other = mode == "other";
    const bool hdr = GetEnvironmentVariableA("LUMA_TEST_HDR", nullptr, 0) != 0; // The module's output mode
    if (d3d11)
       SetEnvironmentVariableA("LUMA_TEST_D3D11", "1");
@@ -1261,9 +1485,10 @@ int main(int argc, char** argv)
    const auto set_setting = reinterpret_cast<bool (*)(const char*, const char*)>(GetProcAddress(luma, "LumaSettingSet"));
    const auto trace = reinterpret_cast<TraceFunction>(GetProcAddress(luma, "LumaTrace"));
    const auto set_scene = reinterpret_cast<void (*)(VkBuffer, Scene::Jitter)>(GetProcAddress(luma, "LumaFrameGenerationScene"));
+   const auto set_ui_inputs = reinterpret_cast<void (*)(uint32_t)>(GetProcAddress(luma, "LumaFrameGenerationUi"));
    const auto edit_swapchain = reinterpret_cast<void (*)(SwapchainEdit)>(GetProcAddress(luma, "LumaSwapchainEdit"));
    OverlayControl overlay;
-   if (!get_state || !get_reason || !set || !upscales || !shaders_ready || !run_d3d11_dlss || !set_scene || !set_setting || !edit_swapchain || !overlay.Load(luma))
+   if (!get_state || !get_reason || !set || !upscales || !shaders_ready || !run_d3d11_dlss || !set_scene || !set_setting || !set_ui_inputs || !edit_swapchain || !overlay.Load(luma))
       Fail("the module isn't this test's", 0);
    if (const char* const error = xess || colors || measure ? DxgiCapture::Install() : nullptr)
       Fail(error, 0);
@@ -1277,9 +1502,11 @@ int main(int argc, char** argv)
 
    App app;
    app.extensions.insert(app.extensions.end(), argv + 4 + (once || fsr || xess || compute || d3d11 || only_other || bridge), argv + argc);
+   if (exclusive)
+      app.extensions.push_back(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
    constexpr const wchar_t* TITLE = L"Luma Vulkan frame generation test";
    app.window = generates ? CreateAppWindow(TITLE, 640, 360, SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW) : CreateAppWindow(TITLE, 640, 360);
-   CreateInstance("Luma frame generation test", VK_API_VERSION_1_2, measure || stall ? nullptr : &OnFrameGenerationMessage, measure || stall ? std::vector{"VK_LAYER_LUMA_present"} : std::vector{"VK_LAYER_LUMA_present", VALIDATION_LAYER}); // What the first does is validated too
+   CreateInstance("Luma frame generation test", VK_API_VERSION_1_2, measure || stall ? nullptr : &OnFrameGenerationMessage, measure || stall ? std::vector{"VK_LAYER_LUMA_present"} : std::vector{"VK_LAYER_LUMA_present", VALIDATION_LAYER}, exclusive ? std::vector{VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME} : std::vector<const char*>()); // What the first does is validated too
    const HMODULE layer_module = GetModuleHandleW(L"PresentLayer.dll");
    layer = {reinterpret_cast<PresentLayerCapture>(GetProcAddress(layer_module, "Capture")), reinterpret_cast<PresentLayerGet>(GetProcAddress(layer_module, "GetPresented")),
       reinterpret_cast<PresentLayerCountIdles>(GetProcAddress(layer_module, "CountIdles")), reinterpret_cast<PresentLayerRefusePass>(GetProcAddress(layer_module, "RefusePass")),
@@ -1287,8 +1514,8 @@ int main(int argc, char** argv)
       reinterpret_cast<PresentLayerHideCompute>(GetProcAddress(layer_module, "HideCompute")),
       reinterpret_cast<PresentLayerTakeResults>(GetProcAddress(layer_module, "TakeResults")), reinterpret_cast<PresentLayerMakeSuboptimal>(GetProcAddress(layer_module, "MakeSuboptimal")),
       reinterpret_cast<PresentLayerHoldShared>(GetProcAddress(layer_module, "HoldShared")),
-      reinterpret_cast<PresentLayerLoseFrames>(GetProcAddress(layer_module, "LoseFrames"))};
-   if (!layer.capture || !layer.get || !layer.count_idles || !layer.refuse_pass || !layer.refuse_framebuffer || !layer.hide_compute || !layer.take_results || !layer.make_suboptimal || !layer.hold_shared || !layer.lose_frames)
+      reinterpret_cast<PresentLayerLoseFrames>(GetProcAddress(layer_module, "LoseFrames")), reinterpret_cast<PresentLayerCountExclusive>(GetProcAddress(layer_module, "CountExclusive"))};
+   if (!layer.capture || !layer.get || !layer.count_idles || !layer.refuse_pass || !layer.refuse_framebuffer || !layer.hide_compute || !layer.take_results || !layer.make_suboptimal || !layer.hold_shared || !layer.lose_frames || !layer.count_exclusive)
       Fail("PresentLayer.dll", 0);
    FindGpu(argv[1]);
    app.family = FindGraphicsFamily();
@@ -1367,9 +1594,11 @@ int main(int argc, char** argv)
          snprintf(detail, sizeof(detail), "shows %.3f, %.3f, %.3f", color[0], color[1], color[2]);
       Report(shown && GetDifference(color, wanted) < 0.003f, what, detail);
    };
-   const std::string on = "generating 2 frames with hudless and ui", off = "presenting 1 frames";
+   char inputs[4] = "";
+   const std::string names = GetInputNames(GetEnvironmentVariableA("LUMA_TEST_UI_INPUTS", inputs, sizeof(inputs)) != 0 ? uint32_t(atoi(inputs)) : Scene::UI_INPUTS_DEFAULT);
+   const std::string on = "generating 2 frames" + names, off = "presenting 1 frames";
    // Without generated frames for a reason of the provider's own, and the app's images are shown all the same
-   const std::string idle = "presenting 1 frames with hudless and ui";
+   const std::string idle = "presenting 1 frames" + names;
    const auto expect_reason = [&](Presenter& presenter, const std::string& what, std::string_view wanted) {
       std::string reason;
       const uint64_t start = GetTickCount64();
@@ -1560,6 +1789,31 @@ int main(int argc, char** argv)
          }
          if (!generates || !only_on)
             Measure(presenter, generates ? "the provider's swapchain, turned off" : "the driver's swapchain", get_state, only_off && generates ? off : "");
+      }
+      else if (layers)
+      {
+         expect(presenter, "generation", on);
+         CheckLayers(presenter, set_scene, set_ui_inputs, set_setting, get_state, hdr);
+         CheckFocus(app.window, "after the images");
+      }
+      else if (exclusive)
+      {
+         VkSurfaceFullScreenExclusiveWin32InfoEXT monitor = {.sType = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_WIN32_INFO_EXT, .hmonitor = MonitorFromWindow(app.window, MONITOR_DEFAULTTONEAREST)};
+         const VkSurfaceFullScreenExclusiveInfoEXT info = {.sType = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT, .pNext = &monitor, .fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT};
+         expect(presenter, "a swapchain that doesn't ask for exclusive fullscreen", on);
+         for (const bool asks : {false, true, true, false})
+         {
+            const std::string name = asks ? "one that asks for exclusive fullscreen" : "one that doesn't ask";
+            app.swapchain_chain = asks ? &info : nullptr;
+            presenter.CreateSwapchain(640, 360);
+            const uint32_t calls = layer.count_exclusive();
+            const bool succeeds = presenter.AcquireExclusive();
+            expect(presenter, name, on);
+            const bool succeeds_later = presenter.AcquireExclusive();
+            expect(presenter, name + ", after its calls", on);
+            const uint32_t passed = layer.count_exclusive() - calls;
+            Report(succeeds && succeeds_later && passed == 0, name + ", its calls", (succeeds && succeeds_later ? "succeed, " : "fail, ") + std::to_string(passed) + " reach the driver");
+         }
       }
       else if (stall)
       {
