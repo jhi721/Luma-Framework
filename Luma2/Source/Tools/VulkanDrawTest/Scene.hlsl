@@ -76,6 +76,8 @@ float4 AsyncPS(Interpolated input) : SV_Target0 { return GetUnclamped(input); }
 
 float4 BrokenPS(Interpolated input) : SV_Target0 { return GetUnclamped(input); }
 
+float4 RulePS(Interpolated input) : SV_Target0 { return GetUnclamped(input); }
+
 // Of FrameGenerationTest.cpp: only its call matters
 [numthreads(1, 1, 1)] void EmptyCS() {}
 

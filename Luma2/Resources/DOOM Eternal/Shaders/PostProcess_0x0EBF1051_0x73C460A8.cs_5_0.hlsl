@@ -229,7 +229,12 @@ float3 GetScene(float2 uv, float2 centered, float radius)
 {
    const bool hasBlur = NumRadialBlurs != 0.0 || ScaleableGaussianBlurParms.z != 0.0;
    float3 color;
-   [branch] if (hasBlur || DoubleVision != 0.0)
+   [branch] if (ChromaticAberrationScale != 0.0 && RenderMode != 3) // In place of the blur and the double vision, as in the game
+   {
+      const float2 shift = centered * (ChromaticAberrationScale * pow(max(radius, 1e-6), ChromaticAberrationPower - 1.0)); // The game divides by 0 at the exact center
+      color = float3(SampleScene(uv - shift).r, SampleScene(uv).g, SampleScene(uv + shift).b);
+   }
+   else if (hasBlur || DoubleVision != 0.0)
    {
       const float amount = 0.1 * DoubleVision;
       color = SampleBlurredScene(float2(uv.x * (1.0 - amount) + 0.75 * amount, uv.y), 0.25 * amount, hasBlur);
@@ -237,11 +242,6 @@ float3 GetScene(float2 uv, float2 centered, float radius)
    else
    {
       color = SampleScene(uv);
-   }
-   [branch] if (ChromaticAberrationScale != 0.0 && RenderMode != 3)
-   {
-      const float2 shift = centered * (ChromaticAberrationScale * pow(max(radius, 1e-6), ChromaticAberrationPower - 1.0)); // The game divides by 0 at the exact center
-      color = float3(SampleScene(uv - shift).r, SampleScene(uv).g, SampleScene(uv + shift).b);
    }
    return color;
 }

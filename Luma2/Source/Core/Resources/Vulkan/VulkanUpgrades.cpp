@@ -810,18 +810,23 @@ std::vector<uint32_t> PatchShader(DeviceState& state, std::span<const uint32_t> 
 
 std::vector<uint32_t> PatchShader(DeviceState& state, Shaders::Spirv::Code& code)
 {
-   if (state.storage_formats.empty())
-      return {};
-   const std::vector<uint32_t>& misdeclared = GetRules().misdeclared_storage_shaders;
-   const bool keeps_range = misdeclared.empty() || !std::ranges::contains(misdeclared, code.GetHash());
-   std::expected<std::vector<uint32_t>, std::string> patched = Shaders::Spirv::RemoveStorageFormats(Shaders::Spirv::GetWords(code.GetBytecode()), state.storage_formats, keeps_range);
-   if (patched)
+   const Rules& rules = GetRules();
+   const std::span<const uint32_t> game = Shaders::Spirv::GetWords(code.GetBytecode());
+   std::vector<uint32_t> changed;
+   if (rules.patch_shader)
+      changed = rules.patch_shader(code.GetHash(), game).value_or(std::vector<uint32_t>());
+   if (!state.storage_formats.empty())
    {
-      GetCounters().patched_shaders += patched->empty() ? 0 : 1;
-      return std::move(*patched);
+      const std::vector<uint32_t>& misdeclared = rules.misdeclared_storage_shaders;
+      const bool keeps_range = misdeclared.empty() || !std::ranges::contains(misdeclared, code.GetHash());
+      std::expected<std::vector<uint32_t>, std::string> patched = Shaders::Spirv::RemoveStorageFormats(changed.empty() ? game : changed, state.storage_formats, keeps_range);
+      if (!patched)
+         LogOnce(state, std::format("a shader's storage images keep their format, writes to upgraded ones may fail: {}", patched.error()));
+      else if (!patched->empty())
+         changed = std::move(*patched);
    }
-   LogOnce(state, std::format("a shader's storage images keep their format, writes to upgraded ones may fail: {}", patched.error()));
-   return {};
+   GetCounters().patched_shaders += changed.empty() ? 0 : 1;
+   return changed;
 }
 
 bool PatchInlineCode(DeviceState& state, std::span<VkPipelineShaderStageCreateInfo> stages, Utils::Vulkan::Arena& arena)

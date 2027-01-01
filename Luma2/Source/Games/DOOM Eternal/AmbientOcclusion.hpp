@@ -34,6 +34,7 @@ namespace DoomEternal {
 using Luma::Math::float2;
 using Luma::Math::float4;
 using Luma::Math::uint2;
+using Luma::operator""_h;
 namespace XeGTAO = Luma::Effects::XeGTAO;
 
 struct AoBinding
@@ -121,10 +122,9 @@ struct AoTuning
    float thickness = 1.f; // GT-VBAO's, of its radius
 };
 
-// Fitted offline to the game's medium quality at 4 m (EternalAoCheck's Fit.py), then raised to 6 m in the game against its high quality: in a room 0.94 to 1.03 of
-// its darkening at 3 to 12 m, with 4 m 0.79 to 0.82. Nearer than 3 m the radius changes nothing, and with 12 m the walls get too dark. The gun's radius
-// isn't fitted. Its projection is narrower than the scene's: it's about 1.8 times as wide here as it is deep.
-// GT-VBAO is fitted offline to be as dark as that XeGTAO, with a thickness of 0.2. That was too dark on grass in the game, and 0.1 too light in rooms.
+// XeGTAO is as dark as the game's high quality in a room, within 6% at 3 to 12 m. A radius of 4 m is too light there, and one of 12 m makes the walls too dark.
+// GT-VBAO is fitted to that XeGTAO (EternalAoCheck's Fit.py). Its thickness is a compromise: 0.2 is too dark on grass, 0.1 too light in rooms.
+// The gun's radius isn't fitted. The gun's projection is narrower than the scene's: it's about 1.8 times as wide here as it is deep.
 constexpr AoTuning XEGTAO_TUNING = {.radius = 6.f, .gun_radius = 1.f, .power = 1.1f};
 constexpr AoTuning GTVBAO_TUNING = {.radius = 3.f, .gun_radius = 1.f, .power = 0.6f, .thickness = 0.15f};
 constexpr float AO_FALLOFF = 0.9f; // XeGTAO's: the share of the radius over which an occluder fades out
@@ -354,10 +354,11 @@ inline AoImage DescribeAoImage(const Luma::Draw::Vulkan::Image& image)
 inline bool HasAoShaders(VkDevice device, const XeGTAO::Params& params)
 {
    const auto has = [device](uint64_t name) { return name == 0 || Luma::Resources::Database::HasShader(device, name); };
-   return XeGTAO::IsEnabled() && std::ranges::all_of(AO_SHADERS, [&](const auto& shader) { return has(Luma::Utils::Hash::Name(shader.first)); }) && std::ranges::all_of(XeGTAO::ShadersFor(params, true), has) && has(Luma::Utils::Hash::Name("XeGTAO_Temporal"));
+   return XeGTAO::IsEnabled() && std::ranges::all_of(AO_SHADERS, [&](const auto& shader) { return has(Luma::Utils::Hash::Name(shader.first)); }) && std::ranges::all_of(XeGTAO::ShadersFor(params, true), has) && has("XeGTAO_Temporal"_h);
 }
 
-inline std::array<uint32_t, 3> GetAoGroups(uint2 size)
+// Of 8 x 8 pixels
+constexpr std::array<uint32_t, 3> GetGroups(uint2 size)
 {
    return {(size.x + 7) / 8, (size.y + 7) / 8, 1};
 }
@@ -366,14 +367,14 @@ inline std::array<uint32_t, 3> GetAoGroups(uint2 size)
 inline bool EncodeOcclusion(VkCommandBuffer command_buffer, VkDevice device, const AoInputs& inputs, const Luma::Draw::Vulkan::Image& output)
 {
    namespace DB = Luma::Resources::Database;
-   const auto occlusion = DB::FindTexture(device, Luma::Utils::Hash::Name("doom_eternal_ao")), normals = DB::FindTexture(device, Luma::Utils::Hash::Name("doom_eternal_ao_normals"));
+   const auto occlusion = DB::FindTexture(device, "doom_eternal_ao"_h), normals = DB::FindTexture(device, "doom_eternal_ao_normals"_h);
    if (!occlusion || !normals)
       return false;
    const std::array<Luma::Draw::Vulkan::Image, 2> sources = {*occlusion, *normals};
-   return Luma::Draw::Vulkan::DispatchCompute(command_buffer, {.shader = Luma::Utils::Hash::Name("DoomEternal_AOEncode"), .inputs = {.sources = sources, .constants = std::as_bytes(std::span(&inputs, 1))}, .outputs = {output}, .groups = GetAoGroups(inputs.size)});
+   return Luma::Draw::Vulkan::DispatchCompute(command_buffer, {.shader = "DoomEternal_AOEncode"_h, .inputs = {.sources = sources, .constants = std::as_bytes(std::span(&inputs, 1))}, .outputs = {output}, .groups = GetGroups(inputs.size)});
 }
 
-inline AoFallback TryDrawAmbientOcclusion(VkCommandBuffer command_buffer, VkDevice device, const AoConstants* constants, const AoImages& images, uint64_t frame, AmbientOcclusion method, const AoTuning& scale, AoState* state)
+inline AoFallback TryDrawAmbientOcclusion(VkCommandBuffer command_buffer, VkDevice device, const AoConstants* constants, const AoImages& images, uint64_t frame, AmbientOcclusion method, AoState* state, const AoTuning& scale)
 {
    namespace DB = Luma::Resources::Database;
    if (!constants)
@@ -389,9 +390,9 @@ inline AoFallback TryDrawAmbientOcclusion(VkCommandBuffer command_buffer, VkDevi
       return AoFallback::Sizes;
    if (!HasAoShaders(device, view->params))
       return AoFallback::Shaders;
-   const auto get = [&](std::string_view name, VkFormat format) { return DB::GetTexture(device, Luma::Utils::Hash::Name(name), output.size.x, output.size.y, format, VK_IMAGE_USAGE_STORAGE_BIT); };
-   const auto depth = get("doom_eternal_ao_depth", VK_FORMAT_R32_SFLOAT), normals = get("doom_eternal_ao_normals", VK_FORMAT_R16G16B16A16_SFLOAT);
-   const auto motion = get("doom_eternal_ao_motion", VK_FORMAT_R16G16_SFLOAT), occlusion = get("doom_eternal_ao", VK_FORMAT_R16_SFLOAT);
+   const auto get = [&](uint64_t name, VkFormat format) { return DB::GetTexture(device, name, output.size.x, output.size.y, format, VK_IMAGE_USAGE_STORAGE_BIT); };
+   const auto depth = get("doom_eternal_ao_depth"_h, VK_FORMAT_R32_SFLOAT), normals = get("doom_eternal_ao_normals"_h, VK_FORMAT_R16G16B16A16_SFLOAT);
+   const auto motion = get("doom_eternal_ao_motion"_h, VK_FORMAT_R16G16_SFLOAT), occlusion = get("doom_eternal_ao"_h, VK_FORMAT_R16_SFLOAT);
    if (!depth || !normals || !motion || !occlusion)
       return AoFallback::Textures;
 
@@ -401,7 +402,7 @@ inline AoFallback TryDrawAmbientOcclusion(VkCommandBuffer command_buffer, VkDevi
    state->has_restarted = temporal.reset;
    const std::array<Luma::Draw::Vulkan::Image, 3> sources = {images.half_depth, images.geo_ids, has_velocity ? images.velocity : Luma::Draw::Vulkan::Image()};
    // The first pass is the only one with images of the game's that Core could still refuse: nothing is recorded then
-   const bool drew = Luma::Draw::Vulkan::DispatchCompute(command_buffer, {.shader = Luma::Utils::Hash::Name("DoomEternal_AOInputs"), .inputs = {.sources = sources, .constants = std::as_bytes(std::span(&view->inputs, 1))}, .outputs = {*depth, *normals, *motion}, .groups = GetAoGroups(output.size)}) &&
+   const bool drew = Luma::Draw::Vulkan::DispatchCompute(command_buffer, {.shader = "DoomEternal_AOInputs"_h, .inputs = {.sources = sources, .constants = std::as_bytes(std::span(&view->inputs, 1))}, .outputs = {*depth, *normals, *motion}, .groups = GetGroups(output.size)}) &&
       XeGTAO::Vulkan::Draw(command_buffer, *depth, *occlusion, view->params, *normals, &temporal, *motion) && EncodeOcclusion(command_buffer, device, view->inputs, images.output);
    if (!drew)
       return AoFallback::Failed;
@@ -409,15 +410,14 @@ inline AoFallback TryDrawAmbientOcclusion(VkCommandBuffer command_buffer, VkDevi
    return AoFallback::None;
 }
 
-// In place of the game's occlusion. `constants`: null if they can't be read. `frame`: the present's index. `method`: not Vanilla.
-// `scale`: of its tuning. Anything but None: the
-// game's own has to draw, and does so for the next AO_RETRY_FRAMES too.
+// In place of the game's occlusion. `constants`: null if they can't be read. `frame`: the present's index. `method`: not Vanilla. `scale`: of its tuning.
+// Anything but None: the game's own has to draw, and does so for the next AO_RETRY_FRAMES too.
 inline AoFallback DrawAmbientOcclusion(VkCommandBuffer command_buffer, VkDevice device, const AoConstants* constants, const AoImages& images, uint64_t frame, AmbientOcclusion method, AoState* state, const AoTuning& scale = {})
 {
    state->drawn.reset();
    if (const AoFallback reason = state->retry.GetReason(frame); reason != AoFallback::None)
       return reason;
-   const AoFallback reason = TryDrawAmbientOcclusion(command_buffer, device, constants, images, frame, method, scale, state);
+   const AoFallback reason = TryDrawAmbientOcclusion(command_buffer, device, constants, images, frame, method, state, scale);
    if (reason != AoFallback::None)
    {
       state->history.Drop();

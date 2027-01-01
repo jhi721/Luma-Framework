@@ -364,7 +364,7 @@ def check_code(output, replaced=None):
     lines = [line for line in printed.splitlines() if line[:4] in ("ok  ", "FAIL")]
     for line in lines:
         check("C++: " + line[5:], line.startswith("ok"))
-    check("C++: all of its checks ran", failed == sum(line.startswith("FAIL") for line in lines) and len(lines) == 7, f"exit code {failed}, {len(lines)} checks")
+    check("C++: all of its checks ran", failed == sum(line.startswith("FAIL") for line in lines) and len(lines) == 8, f"exit code {failed}, {len(lines)} checks")
 
 
 def find_registered(code, headers, call):
@@ -416,7 +416,8 @@ CODE_MUTATIONS = {
     "the setting without ray tracing": ("request.is_traced && request.full_size", "request.full_size"),
     "full size without the setting": ("request.is_traced && request.full_size", "request.is_traced"),
     "a lower limit and a blur with the game's rays": ("full_size && request.can_patch && request.rough", "request.can_patch && request.rough"),
-    "a limit above the player's": ("players < 0.4f ? players : 0.4f", "players < 0.f ? players : 0.4f"),
+    "a limit above the player's": ("players < 0.4f ? (", "players < 0.f ? ("),
+    "a limit below 0": ("(players > 0.f ? players : 0.f)", "players"),
     "mirrors on rough surfaces": ("full_size && request.can_patch && request.rough", "full_size && request.rough"),
     "rough surfaces without the setting": ("full_size && request.can_patch && request.rough", "full_size && request.can_patch"),
 }

@@ -95,7 +95,7 @@ float GetReactivity(uint2 pixel)
    const int3 texel = int3(pixel, 0);
    const float3 scene = SceneMap.Load(texel);
    const float3 opaque = OpaqueMap.Load(texel);
-   float difference = 0.0;
+   float difference;
    [branch] if (HasBlurLayers > 0.0)
    {
       difference = max(GetDifference(BeforeBlurMap.Load(texel), opaque), GetDifference(scene, AfterBlurMap.Load(texel)));

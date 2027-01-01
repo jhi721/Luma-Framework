@@ -303,9 +303,9 @@ inline float GetLodBiasOffset(std::optional<float> ratio)
 
 // Runs `update` with the offset on top of the player's value, which is back after it, unless the console wrote another one meanwhile
 template <typename Function>
-void RunWithOffset(float& value, float offset, Function update)
+void RunWithOffset(float* value, float offset, Function update)
 {
-   const std::atomic_ref<float> variable(value);
+   const std::atomic_ref<float> variable(*value);
    const float players = variable.fetch_add(offset);
    update();
    float lumas = players + offset;

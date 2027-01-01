@@ -7,7 +7,7 @@
 #include "Resources/ResourceMirrors.hpp"
 #include "Settings/Settings.hpp"
 #include "Shaders/ShaderDatabase.hpp"
-#include "Shaders/ShaderOutputClamp.hpp"
+#include "Shaders/ShaderOutputClampSpirv.hpp"
 #include "System/Modules.hpp"
 #include "System/Paths.hpp"
 #include "Trace/DebugDraw.hpp"
@@ -50,6 +50,7 @@
 
 using namespace Luma;
 using DoomEternal::AoFallback;
+using DoomEternal::GetGroups;
 using DoomEternal::SrFallback;
 using Game::DrawResult;
 using Game::Vulkan::Call;
@@ -112,25 +113,17 @@ struct Luma::Game::GameDeviceData
 
 namespace {
 constexpr std::string_view DESCRIPTION =
-   "Luma for \"DOOM Eternal\". Work in progress.\n"
-   "Adds HDR in place of the game's own, which must stay off in the video settings.\n"
-   "Replaces TAA with DLSS, FSR 3/4, XeSS or Luma TAA. The game's own NVIDIA DLSS must stay off for that.\n"
-   "Can replace Directional Occlusion with XeGTAO or GT-VBAO.\n"
-   "Adds DLSS, FSR and XeSS frame generation.";
-constexpr std::array<std::string_view, 9> CREDITS = {
-   "Third Party:",
-   "ImGui",
-   "Luma Framework",
-   "RenoDX (Ritsu)",
-   "XeGTAO (Intel)",
-   "GT-VBAO (Mirko Salm)",
-   "AMD FidelityFX (RCAS + FSR)",
-   "NVIDIA NGX (DLSS)",
-   "Intel XeSS",
-};
-constexpr std::array<Game::Link, 1> LINKS = {{
-   {"Contribute on Github", "https://github.com/Filoppi/Luma-Framework"},
-}};
+   "Luma for \"DOOM Eternal\" is developed by DristoforColumb and is open source and free.\n"
+   "It adds HDR, replaces TAA with DLSS, FSR 3/4, XeSS or Luma TAA upscaling and Directional Occlusion with XeGTAO or GT-VBAO, and adds DLSS, FSR and XeSS frame generation.\n"
+   "It also improves ray traced reflections.\n"
+   "Leave HDR and NVIDIA DLSS off in the video settings: Luma's replace them. Keep anti-aliasing on for DLSS, FSR, XeSS and Luma TAA, and enable Directional Occlusion for XeGTAO and GT-VBAO.\n"
+   "Do NOT run another HDR mod (e.g. RenoDX) alongside it.\n"
+   "Thanks to the Luma team and contributors.";
+constexpr std::string_view CREDITS[] = {"DristoforColumb", "RenoDX (Ritsu)", "XeGTAO (Intel)", "GT-VBAO (Mirko Salm)", "AMD FidelityFX (RCAS + FSR)", "NVIDIA NGX (DLSS)", "Intel XeSS"};
+constexpr Game::Link LINKS[] = {{"Join our \"HDR Den\" Discord", "https://discord.gg/J9fM3EVuEZ"}, {"Contribute on Github", "https://github.com/Filoppi/Luma-Framework"}};
+
+// DOOMSandBox64vk.exe, which the launcher starts for mods. Its shaders are debug builds with other hashes, so Luma leaves the game's image as it is.
+bool is_sandbox = false; // From Init on
 
 // Hashes of the Steam build 25216728, DOOMEternalx64vk.exe's. NVIDIA's and Intel's come before AMD's, if they differ.
 constexpr uint32_t POST_PROCESS_CS[] = {0x0EBF1051, 0x73C460A8};
@@ -139,9 +132,8 @@ constexpr uint32_t VIDEO[] = {0xE67752B1};
 constexpr uint32_t VIDEO_ADDITIVE[] = {0xB07C082A};
 // Copies an image as it is. The game brings the canvas to the final pass with it if it isn't in the image that one reads, and its alpha is Luma's mark.
 constexpr uint32_t COPY_CS[] = {0xEAB8CEAD, 0x90A7615B, 0xD35C4B56};
-// "doomhuntershield", drawn with SRC_ALPHA, INV_SRC_ALPHA. Its alpha goes to 1.1, which takes the scene away from what's behind it. The second row is DOOMSandBox64vk.exe's.
-constexpr uint32_t HUNTER_SHIELD[] = {0x053271DC, 0x7FFFDAA7, 0xACB57F01, 0x2D80B243,
-   0xF82AD6A2, 0xDE7C5AD2, 0x9ABF0CCB, 0x6E726679};
+// "doomhuntershield", drawn with SRC_ALPHA, INV_SRC_ALPHA. Its alpha goes to 1.1, which takes the scene away from what's behind it.
+constexpr uint32_t HUNTER_SHIELD[] = {0x053271DC, 0x7FFFDAA7, 0xACB57F01, 0x2D80B243};
 
 constexpr uint32_t TAA_PLAIN_CS[] = {0x46621C16, 0x06E5D9BB};
 constexpr uint32_t TAA_IDS_CS[] = {0x83AC5FCA, 0x6B872615}; // With the geometry's ids, against ghosts
@@ -182,9 +174,9 @@ constexpr uint32_t SCREENSHOT[] = {0x61060496,
 #endif
 
 // Presents since the last draw
-constexpr uint32_t RECENT_PRESENTS = 3;
+constexpr uint32_t RECENT_PRESENTS = 3, NEVER = UINT32_MAX / 2;
 std::atomic<bool> scene_has_taa = false; // Whether the last scene had the game's TAA. Stays while none is drawn.
-std::atomic<uint32_t> last_tonemap = UINT32_MAX / 2, last_video = UINT32_MAX / 2, last_taa = UINT32_MAX / 2, last_no_taa = UINT32_MAX / 2, last_traced = UINT32_MAX / 2, last_occlusion = UINT32_MAX / 2;
+std::atomic<uint32_t> last_tonemap = NEVER, last_video = NEVER, last_taa = NEVER, last_no_taa = NEVER, last_traced = NEVER, last_occlusion = NEVER;
 
 constexpr uint32_t POST_PROCESS_TARGET = 18, FINAL_CANVAS = 3, COPY_SOURCE = 1, COPY_TARGET = 2, DOF_SCENE = 1, DOF_TARGET = 2; // All in set 1
 constexpr uint32_t POST_PROCESS_EXPOSURE = 6; // In set 0
@@ -205,17 +197,17 @@ struct
 } exposures;
 
 // The scene's R11G11B10_FLOAT kept no negative values. NaN gives 0 too: in the scene it would spread through the TAA's history and the bloom. This limits
-// what is blended: what the blending leaves is CleanScene's.
-std::optional<std::vector<uint8_t>> PatchScene(ShaderStage stage, uint32_t hash, std::span<const uint8_t> code, std::span<const uint8_t>)
+// what is blended, with Luma off too. What the blending itself leaves is CleanScene's, only with Luma on.
+std::optional<std::vector<uint32_t>> PatchScene(uint32_t hash, std::span<const uint32_t> code)
 {
-   const uint32_t outputs = stage == ShaderStage::Pixel ? DoomEternal::GetSceneOutputs(hash) : 0;
+   const uint32_t outputs = DoomEternal::GetSceneOutputs(hash);
    if (outputs == 0)
       return std::nullopt;
    using Shaders::Patching::OutputClamp;
-   std::optional<std::vector<uint8_t>> floored = Shaders::Patching::ClampOutput0(code, OutputClamp::Floor, 0xF, outputs);
+   std::optional<std::vector<uint32_t>> floored = Shaders::Patching::ClampSpirvOutput0(code, OutputClamp::Floor, 0xF, outputs);
    if (floored && std::ranges::contains(HUNTER_SHIELD, hash))
    {
-      if (auto limited = Shaders::Patching::ClampOutput0(*floored, OutputClamp::Saturate, 0x8))
+      if (auto limited = Shaders::Patching::ClampSpirvOutput0(*floored, OutputClamp::Saturate, 0x8))
          return limited;
    }
    return floored;
@@ -261,11 +253,6 @@ Math::uint2 GetSize2D(const Image& image)
    return {size.width, size.height};
 }
 
-std::array<uint32_t, 3> GetGroups(Math::uint2 size)
-{
-   return {(size.x + 7) / 8, (size.y + 7) / 8, 1};
-}
-
 std::optional<DB::Vulkan::Texture> GetTexture(VkDevice device, uint64_t name, Math::uint2 size, VkFormat format)
 {
    auto texture = DB::GetTexture(device, name, size.x, size.y, format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
@@ -279,6 +266,11 @@ Image FindLumaImage(VkDevice device, uint64_t name)
 {
    const auto texture = DB::FindTexture(device, name);
    return texture ? Image(*texture) : Image();
+}
+
+Image FindImage(const Call& call, uint32_t set, uint32_t binding)
+{
+   return DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, set, binding);
 }
 
 template <typename Value>
@@ -490,7 +482,7 @@ void OnUpdateSamplers(void* samplers, const void* view)
    float* const bias = offset != 0.f ? DoomEternal::GetLodBias(scaling.lod_bias) : nullptr;
    scaling.lod_bias_offset = bias ? offset : 0.f;
    if (bias)
-      DoomEternal::RunWithOffset(*bias, offset, update);
+      DoomEternal::RunWithOffset(bias, offset, update);
    else
       update();
 }
@@ -552,7 +544,7 @@ safetyhook::InlineHook scale_limits;
 // On each frame, so the game has its own again once neither an upscaler nor frame generation is active
 void OnSetScaleLimits(void* scale, float minimum, float maximum)
 {
-   const bool is_held = (scene_has_taa && (SR::IsActive() || CanGenerate())) || scaling.scale.GetRatio();
+   const bool is_held = (Settings::IsEnabled() && scene_has_taa && (SR::IsActive() || CanGenerate())) || scaling.scale.GetRatio();
    scale_limits.unsafe_call<void>(scale, DoomEternal::GetMinimumScale(minimum, maximum, is_held), maximum);
 }
 
@@ -571,7 +563,7 @@ std::optional<TaaImages> FindTaaImages(const Call& call)
 {
    const uint32_t hash = call.hashes[size_t(ShaderStage::Compute)];
    const bool is_taa = !std::ranges::contains(NO_TAA_CS, hash);
-   const auto find = [&call](uint32_t set, uint32_t binding) { return DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, set, binding); };
+   const auto find = [&call](uint32_t set, uint32_t binding) { return FindImage(call, set, binding); };
    // With the geometry's ids and the ghosting mask in between. The mask stays as it is: it only makes the game's TAA leave out the history of a pixel, for the
    // first frame after an upscaler.
    const bool has_ids = std::ranges::contains(TAA_IDS_CS, hash);
@@ -713,7 +705,7 @@ struct CompositeImages
 
 Image FindCompositeImage(const Call& call, uint32_t set, uint32_t binding)
 {
-   const Image image = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, set, binding);
+   const Image image = FindImage(call, set, binding);
    return image && image.samples == VK_SAMPLE_COUNT_1_BIT ? image : Image();
 }
 
@@ -740,13 +732,16 @@ void BlurReflections(const Call& call, bool undims, CompositeImages* images)
    }
    all[size_t(BlurImage::Depth)].range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
    const std::vector<DoomEternal::BlurPass> passes = DoomEternal::MakeBlurPasses(view, rays.smoothness_limit, size, undims);
+   if (passes.empty())
+      return;
+   const auto get_size = [size](BlurImage image) { return DoomEternal::IsSmall(image) ? DoomEternal::GetSmallSize(size) : size; };
    for (const DoomEternal::BlurPass& pass : passes)
    {
-      Draw::Vulkan::ComputePass dispatch = {.shader = BLUR_SHADERS[size_t(pass.shader)], .inputs = {.constants = std::as_bytes(std::span(&pass.constants, 1))}, .groups = GetGroups(DoomEternal::IsSmall(pass.outputs[0]) ? DoomEternal::GetSmallSize(size) : size)};
+      Draw::Vulkan::ComputePass dispatch = {.shader = BLUR_SHADERS[size_t(pass.shader)], .inputs = {.constants = std::as_bytes(std::span(&pass.constants, 1))}, .groups = GetGroups(get_size(pass.outputs[0]))};
       for (size_t i = 0; i < pass.outputs.size(); i++)
       {
          const BlurImage output = pass.outputs[i];
-         const auto texture = GetTexture(call.device, BLUR_TEXTURES[size_t(output) - DoomEternal::BLUR_SOURCES.size()], DoomEternal::IsSmall(output) ? DoomEternal::GetSmallSize(size) : size, DoomEternal::GetFormat(output));
+         const auto texture = GetTexture(call.device, BLUR_TEXTURES[size_t(output) - DoomEternal::BLUR_SOURCES.size()], get_size(output), DoomEternal::GetFormat(output));
          if (!texture)
             return;
          dispatch.outputs[i] = all[size_t(output)] = *texture;
@@ -757,8 +752,6 @@ void BlurReflections(const Call& call, bool undims, CompositeImages* images)
       if (!Draw::Vulkan::DispatchCompute(call.command_buffer, dispatch))
          return;
    }
-   if (passes.empty())
-      return;
    images->reflections = all[size_t(BlurImage::Reflections)];
    images->mask = all[size_t(BlurImage::Mask)];
    images->occlusion = all[size_t(BlurImage::UndimmedOcclusion)];
@@ -971,7 +964,8 @@ SrFallback DrawSuperResolution(const Call& call, const SceneInputs& scene)
 }
 
 // Once for each reason
-bool IsFirst(std::atomic<uint32_t>* logged, SrFallback reason)
+template <typename Reason>
+bool IsFirst(std::atomic<uint32_t>* logged, Reason reason)
 {
    const uint32_t bit = 1u << uint32_t(reason);
    return !(logged->fetch_or(bit) & bit);
@@ -1063,7 +1057,7 @@ bool CopyScene(const Call& call, const Image& scene, uint64_t name)
 template <uint32_t Scene>
 DrawResult RefractionDownsample(const Call& call)
 {
-   if (const Image scene = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, Scene))
+   if (const Image scene = FindImage(call, 1, Scene))
       CleanScene(call, scene);
    return DrawResult::None;
 }
@@ -1072,7 +1066,7 @@ DrawResult RefractionDownsample(const Call& call)
 // Its layers are 16 bit in the game too, so it would spread a negative color, whatever draws after it.
 DrawResult DepthOfField(const Call& call)
 {
-   const Image scene = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, DOF_SCENE);
+   const Image scene = FindImage(call, 1, DOF_SCENE);
    if (scene)
       CleanScene(call, scene);
    if (!SR::IsActive())
@@ -1089,7 +1083,7 @@ DrawResult DepthOfField(const Call& call)
 DrawResult DepthOfFieldComposite(const Call& call)
 {
    auto& game = *call.device_data->game;
-   const Image scene = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, DOF_TARGET);
+   const Image scene = FindImage(call, 1, DOF_TARGET);
    {
       const std::scoped_lock lock(game.mutex);
       if (!scene || !game.blur_layers || !game.blur_layers->has_before || game.blur_layers->scene != scene.image)
@@ -1154,7 +1148,7 @@ bool ReplacesOcclusion()
 
 Image FindAoImage(const Call& call, const DoomEternal::AoBinding& place)
 {
-   return DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, place.set, place.binding);
+   return FindImage(call, place.set, place.binding);
 }
 
 // Whether this command buffer has a barrier for the image so far, or a pass that drew to it. True if that isn't known.
@@ -1168,8 +1162,7 @@ void SetAoFallback(AoFallback reason)
 {
    static std::atomic<uint32_t> logged = 0;
    ambient_occlusion.fallback = reason;
-   const uint32_t bit = 1u << uint32_t(reason);
-   if (reason != AoFallback::None && !(logged.fetch_or(bit) & bit))
+   if (reason != AoFallback::None && IsFirst(&logged, reason))
       Log::Warning("DOOM Eternal: Ambient Occlusion falls back because of: {}", DoomEternal::AO_FALLBACK_NAMES[size_t(reason)]);
 }
 
@@ -1244,19 +1237,15 @@ DrawResult Occlusion(const Call& call)
    }
 
    // The ids are only copied after a frame with the occlusion, and have the old size in the first one after a resize
-   if (images.half_depth && images.geo_ids && DoomEternal::IsHalfSize(GetSize2D(images.half_depth), GetSize2D(images.geo_ids)))
+   const bool has_ids = images.half_depth && images.geo_ids && DoomEternal::IsHalfSize(GetSize2D(images.half_depth), GetSize2D(images.geo_ids));
+   if (has_ids || !has_run)
       game.occlusion_waits = 0;
-   else
+   if (!has_ids && game.occlusion_waits < RECENT_PRESENTS)
    {
-      if (!has_run)
-         game.occlusion_waits = 0;
-      if (game.occlusion_waits < RECENT_PRESENTS)
-      {
-         game.occlusion_waits++;
-         game.occlusion.Drop();
-         ambient_occlusion.fallback_frames++;
-         return DrawResult::None;
-      }
+      game.occlusion_waits++;
+      game.occlusion.Drop();
+      ambient_occlusion.fallback_frames++;
+      return DrawResult::None;
    }
 
    const AoFallback fallback = DoomEternal::DrawAmbientOcclusion(call.command_buffer, call.device, has_constants ? &constants : nullptr, images, frame, DoomEternal::AmbientOcclusion(AmbientOcclusion), &game.occlusion, AoScale);
@@ -1292,7 +1281,7 @@ DrawResult OcclusionTemporal(const Call& call)
 void KeepExposure(const Call& call)
 {
    std::array<Math::float4, TONE_MAP_PARMS + 1> constants;
-   const Image automatic = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 0, POST_PROCESS_EXPOSURE);
+   const Image automatic = FindImage(call, 0, POST_PROCESS_EXPOSURE);
    if (!automatic || !ReadConstants(call, 1, &constants))
       return;
    const std::scoped_lock lock(exposures.mutex);
@@ -1324,7 +1313,7 @@ DrawResult PostProcess(const Call& call)
    }
    if (!call.variant_stages.Has(ShaderStage::Compute))
       return DrawResult::None;
-   const Image target = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, POST_PROCESS_TARGET);
+   const Image target = FindImage(call, 1, POST_PROCESS_TARGET);
    if (target.format == VK_FORMAT_R16G16B16A16_SFLOAT)
       return DrawResult::None;
    if (const auto texture = target ? DB::GetTexture(call.device, "doom_eternal_canvas"_h, target.extent.width, target.extent.height, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT) : std::nullopt)
@@ -1347,8 +1336,8 @@ DrawResult PostProcess(const Call& call)
 
 DrawResult Copy(const Call& call)
 {
-   const VkImage source = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, COPY_SOURCE).image;
-   const VkImage target = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, COPY_TARGET).image;
+   const VkImage source = FindImage(call, 1, COPY_SOURCE).image;
+   const VkImage target = FindImage(call, 1, COPY_TARGET).image;
    auto& game = *call.device_data->game;
    const std::scoped_lock lock(game.mutex);
    if (game.canvas && game.canvas->game == source)
@@ -1371,7 +1360,7 @@ void DrawHudless(const Call& call, const Image& canvas)
       std::array<Math::float4, 10> instance;
    } constants;
 
-   const Image target = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, FINAL_TARGET);
+   const Image target = FindImage(call, 1, FINAL_TARGET);
    if (!canvas || !target || !ReadConstants(call, 0, &constants.view) || !ReadConstants(call, 1, &constants.instance))
       return;
    if (const Math::float4& offset = constants.instance[UPSAMPLE_TARGET_OFFSET]; offset.x != 0.f || offset.y != 0.f) // Only a part of the image
@@ -1386,7 +1375,7 @@ void DrawHudless(const Call& call, const Image& canvas)
 
    if (FG::GetRuntimeInfo().active_provider != FG::Type::DlssG) // The others don't read it
       return;
-   const Image ui = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, FINAL_UI);
+   const Image ui = FindImage(call, 1, FINAL_UI);
    const auto alpha = ui ? GetTexture(call.device, DB::Fg::UI_ALPHA, size, VK_FORMAT_R8_UNORM) : std::nullopt;
    if (!alpha || !Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "DoomEternal_UiAlpha"_h, .inputs = {.sources = {&ui, 1}, .constants = std::as_bytes(std::span(&constants, 1)), .linear_first = true}, .outputs = {*alpha}, .groups = GetGroups(size)}))
       return;
@@ -1396,7 +1385,7 @@ void DrawHudless(const Call& call, const Image& canvas)
 
 DrawResult Final(const Call& call)
 {
-   const Image bound = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, FINAL_CANVAS);
+   const Image bound = FindImage(call, 1, FINAL_CANVAS);
    auto& game = *call.device_data->game;
    Image image; // Luma's canvas. Null: the game's is read.
    {
@@ -1441,7 +1430,7 @@ DrawResult DecodeVideo(const Call& call)
    DoomEternal::SurfaceConstants constants;
    if (DB::Vulkan::ReadBoundCBuffer(call.command_buffer, ShaderStage::Pixel, SURFACE_SET, SURFACE_CONSTANTS, std::as_writable_bytes(std::span(constants))))
    {
-      DoomEternal::MarkLimited(constants);
+      DoomEternal::MarkLimited(&constants);
       const Draw::Vulkan::BindingOverride change = {.binding = SURFACE_CONSTANTS, .constants = std::as_bytes(std::span(constants)), .set = SURFACE_SET};
       if (Draw::Vulkan::DrawOriginal(call, {&change, 1}))
          return DrawResult::Replaced;
@@ -1455,21 +1444,6 @@ DrawResult Video(const Call& call)
 {
    last_video = 0;
    return DecodeVideo(call);
-}
-
-void InstallVideos()
-{
-   if (const std::optional<DoomEternal::VideoFunction> found = DoomEternal::FindGetVideoFrame())
-   {
-      if (auto hook = safetyhook::InlineHook::create(found->get_frame, &OnVideoFrame, safetyhook::InlineHook::StartDisabled))
-      {
-         videos.engine_lock = found->lock;
-         videos.get_frame = std::move(*hook);
-         if (videos.get_frame.enable())
-            return;
-      }
-   }
-   Log::Warning("DOOM Eternal: the videos' range isn't known, all of them are shown in full range");
 }
 
 safetyhook::InlineHook ngx_start;
@@ -1506,6 +1480,17 @@ bool InstallHook(Function target, Function detour, safetyhook::InlineHook* hook)
       return true;
    *hook = {};
    return false;
+}
+
+void InstallVideos()
+{
+   if (const std::optional<DoomEternal::VideoFunction> found = DoomEternal::FindGetVideoFrame())
+   {
+      videos.engine_lock = found->lock; // Before the hook, which takes it
+      if (InstallHook<DoomEternal::GetVideoFrame>(found->get_frame, &OnVideoFrame, &videos.get_frame))
+         return;
+   }
+   Log::Warning("DOOM Eternal: the videos' range isn't known, all of them are shown in full range");
 }
 
 bool InstallRenderScale()
@@ -1605,7 +1590,7 @@ void OnPresent(DeviceData& device_data, IDXGISwapChain*)
    Resources::LumaCBuffers::cb_luma_global_settings.GameSettings.IsVideo = last_video < RECENT_PRESENTS && last_tonemap >= RECENT_PRESENTS ? 1.f : 0.f;
    for (std::atomic<uint32_t>* const last : {&last_tonemap, &last_video, &last_taa, &last_no_taa, &last_traced, &last_occlusion})
    {
-      if (*last < UINT32_MAX / 2)
+      if (*last < NEVER)
          ++*last;
    }
 #if DEVELOPMENT
@@ -1617,14 +1602,17 @@ void OnPresent(DeviceData& device_data, IDXGISwapChain*)
 void DrawSettings(DeviceData& device_data)
 {
    const auto warn = [](std::string_view text) { UI::Widgets::Banner(UI::Widgets::Tone::Warning, text); };
+   if (is_sandbox)
+      return warn("Luma doesn't change the image in this version of the game, which the launcher starts for mods. Start DOOM Eternal without them.");
    if (ReplacesOcclusion() && last_tonemap < RECENT_PRESENTS && last_occlusion >= RECENT_PRESENTS)
       warn("XeGTAO and GT-VBAO need Directional Occlusion enabled in the video settings.");
    const SrFallback fallback = device_data.game->sr_fallback;
+   const bool has_taa = last_taa < RECENT_PRESENTS, lacks_taa = !has_taa && last_no_taa < RECENT_PRESENTS;
    if (FG::ShouldGenerate() && last_tonemap < RECENT_PRESENTS)
    {
-      if (last_taa >= RECENT_PRESENTS && last_no_taa < RECENT_PRESENTS)
+      if (lacks_taa)
          warn("Frame Generation needs the game's temporal anti-aliasing, which isn't running. In the game's video settings, turn anti-aliasing on and, on an NVIDIA GPU, the game's own DLSS off.");
-      else if (last_taa < RECENT_PRESENTS && fallback == SrFallback::Scaled && !SR::IsActive())
+      else if (has_taa && fallback == SrFallback::Scaled && !SR::IsActive())
          warn("Frame Generation needs resolution scaling turned off in the game's video settings.");
       if (frame_generation.can_run && GetAsyncPostProcess() != 0)
          warn("Frame Generation may not work with this version of the game.");
@@ -1635,13 +1623,13 @@ void DrawSettings(DeviceData& device_data)
       warn("Render Scale doesn't work with this version of the game and stays at 100%.");
    if (const SrFallback reason = device_data.game->hold_reason; reason != SrFallback::None)
       warn(std::format("Render Scale is held at 100%, because the upscaler kept failing below it. Reason: {}. Luma tries it again once the upscaler has worked at 100% for a while, or at once if you change Render Scale or the upscaler.", DoomEternal::SR_FALLBACK_NAMES[size_t(reason)]));
-   if (last_taa >= RECENT_PRESENTS && last_no_taa < RECENT_PRESENTS)
+   if (lacks_taa)
       warn("The upscaler replaces the game's temporal anti-aliasing, which isn't running. In the game's video settings, turn anti-aliasing on and, on an NVIDIA GPU, the game's own DLSS off.");
-   else if (last_taa < RECENT_PRESENTS && fallback != SrFallback::None && device_data.game->is_plain)
+   else if (has_taa && fallback != SrFallback::None && device_data.game->is_plain)
       warn(std::format("The scene is upscaled without the upscaler. Reason: {}.", DoomEternal::SR_FALLBACK_NAMES[size_t(fallback)]));
-   else if (last_taa < RECENT_PRESENTS && fallback == SrFallback::Scaled && scaling.scale.GetAsked() >= 1.f)
+   else if (has_taa && fallback == SrFallback::Scaled && scaling.scale.GetAsked() >= 1.f)
       warn("The game's TAA is drawing in place of the upscaler, because the game's resolution scaling is changing the size of the scene. Turn resolution scaling off in the game's video settings.");
-   else if (last_taa < RECENT_PRESENTS && fallback != SrFallback::None)
+   else if (has_taa && fallback != SrFallback::None)
       warn(std::format("The game's TAA is drawing in place of the upscaler. Reason: {}.", DoomEternal::SR_FALLBACK_NAMES[size_t(fallback)]));
 }
 
@@ -1721,7 +1709,7 @@ std::string FormatPercent(const Settings::Value& value)
    return std::format("{:.0f}%", std::get<float>(value) * 100.f);
 }
 
-// Not in the sandbox. Before the others, so it's the first one of its category.
+// Before the others, so it's the first one of its category
 const Setting RENDER_SCALE_SETTINGS[] = {
    {
       .key = "RenderScale",
@@ -1910,7 +1898,6 @@ const Setting SETTINGS[] = {
 
 constexpr std::array<std::string_view, size_t(DoomEternal::AmbientOcclusion::Count)> AMBIENT_OCCLUSION_LABELS = {"Vanilla", "XeGTAO", "GT-VBAO"};
 
-// Not in the sandbox
 const Setting OCCLUSION_SETTINGS[] = {
    {
       .key = "AmbientOcclusion",
@@ -2039,7 +2026,6 @@ const Setting EFFECT_SETTINGS[] = {
    },
 };
 
-// Not in the sandbox
 const Setting RAY_SETTINGS[] = {
    {
       .key = "FullSizeReflections",
@@ -2128,49 +2114,50 @@ const Settings::Compatibility::Rule RENDER_SCALE_RULES[] = {
 const Settings::Compatibility::Rule RULES[] = {
    {.id = "doom_eternal_video", .setting = "VideoAutoHDRBoost", .check = VideoBoostDisabled},
 };
+
+// Settings and texture upgrades
+void InitGame()
+{
+   Settings::Register(RENDER_SCALE_SETTINGS);
+   Settings::Compatibility::Register(RENDER_SCALE_RULES);
+   Settings::Register(SETTINGS);
+   Settings::Register(OCCLUSION_SETTINGS);
+   Settings::Register(RAY_SETTINGS);
+   Settings::Compatibility::Register(RAY_RULES);
+   Settings::Register(EFFECT_SETTINGS);
+   Settings::Compatibility::Register(RULES);
+   // The scene, its history, what's behind the water and glass, reflections, bloom, the particles' light and the post process' target. Core's patch of the
+   // shaders that write them as storage images keeps the format's range. The 3D ones (light scattering, sky) stay the game's.
+   Resources::Upgrade::Rules rules = {.formats = {DXGI_FORMAT_R11G11B10_FLOAT}, .misdeclared_storage_shaders = {std::begin(COPY_CS), std::end(COPY_CS)}, .patch_shader = PatchScene, .size_filters = Resources::Upgrade::SizeFilters::All};
+   if (InstallHook<DoomEternal::AllocateImage>(DoomEternal::FindAllocateImage(), &DoomEternal::OnAllocateImage, &DoomEternal::allocate_image))
+   {
+      // Never without the filter, which leaves out all of this format but the ambient occlusion
+      rules.formats.push_back(DXGI_FORMAT_R8G8B8A8_UNORM);
+      rules.filter_upgrade_resource = DoomEternal::FilterUpgrade;
+   }
+   else
+   {
+      Log::Warning("DOOM Eternal: the ambient occlusion stays in 8 bits, the engine's code isn't the known one or can't be hooked");
+   }
+   Resources::Upgrade::SetRules(rules);
+}
 } // namespace
 
 void Luma::Game::Init()
 {
-   // Its shaders are debug builds with other hashes: no TAA is known there, so no upscaler is offered
-   const bool is_sandbox = System::Modules::GetPath(nullptr).filename().wstring().starts_with(L"DOOMSandBox");
+   is_sandbox = System::Modules::GetPath(nullptr).filename().wstring().starts_with(L"DOOMSandBox");
    SetInfo(Info{
-      .version = "1.0.0",
+      .version = "2.0.0",
       .description = DESCRIPTION,
       .credits = CREDITS,
       .links = LINKS,
       .state = DevelopmentState::WorkInProgress,
    });
 
-   if (!is_sandbox)
-   {
-      Settings::Register(RENDER_SCALE_SETTINGS);
-      Settings::Compatibility::Register(RENDER_SCALE_RULES);
-   }
-   Settings::Register(SETTINGS);
-   if (!is_sandbox)
-      Settings::Register(OCCLUSION_SETTINGS);
-   Settings::Register(EFFECT_SETTINGS);
-   Settings::Compatibility::Register(RULES);
-   if (!is_sandbox)
-   {
-      Settings::Register(RAY_SETTINGS);
-      Settings::Compatibility::Register(RAY_RULES);
-   }
    // Paper white is the user's, not the OS reference level
    Settings::SetDefault(Display::Keys::LINK_OS_WHITE_LEVEL, false);
-   // The scene, its history, what's behind the water and glass, reflections, bloom, the particles' light and the post process' target. Core's patch of the
-   // shaders that write them as storage images keeps the format's range. The 3D ones (light scattering, sky) stay the game's.
-   Resources::Upgrade::Rules rules = {.formats = {DXGI_FORMAT_R11G11B10_FLOAT}, .misdeclared_storage_shaders = {std::begin(COPY_CS), std::end(COPY_CS)}, .size_filters = Resources::Upgrade::SizeFilters::All};
-   if (!is_sandbox && InstallHook<DoomEternal::AllocateImage>(DoomEternal::FindAllocateImage(), &DoomEternal::OnAllocateImage, &DoomEternal::allocate_image))
-   {
-      // Never without the filter, which leaves out all of this format but the ambient occlusion
-      rules.formats.push_back(DXGI_FORMAT_R8G8B8A8_UNORM);
-      rules.filter_upgrade_resource = DoomEternal::FilterUpgrade;
-   }
-   else if (!is_sandbox)
-      Log::Warning("DOOM Eternal: the ambient occlusion stays in 8 bits, the engine's code isn't the known one or can't be hooked");
-   Resources::Upgrade::SetRules(rules);
+   if (!is_sandbox)
+      InitGame();
    for (const auto& [name, entry] : {std::pair{"DoomEternal_SRInputs", "inputs_cs"}, {"DoomEternal_SRMotionBlur", "motion_blur_cs"}, {"DoomEternal_SRMask", "mask_cs"}, {"DoomEternal_SRExposure", "exposure_cs"}, {"DoomEternal_SROutput", "output_cs"}, {"DoomEternal_SRUpscale", "upscale_cs"}, {"DoomEternal_SRScene", "scene_cs"}})
       Shaders::Files::AddCustom({.name = name, .file = "Luma_DoomEternal_SRInputs.hlsl", .target = "cs_5_0", .entry = entry});
    for (const auto& [name, entry] : {std::pair{"DoomEternal_Hudless", "hudless_cs"}, {"DoomEternal_UiAlpha", "ui_alpha_cs"}})
@@ -2189,11 +2176,11 @@ void Luma::Game::Init()
 
    SetOptions(Options{
       .xegtao = !is_sandbox,
-      .patching = {.patch_sync = PatchScene, .patch_ray_tracing = PatchRays},
-      .swapchain = {.upgrade_buffer = true},
+      .patching = {.patch_ray_tracing = is_sandbox ? nullptr : PatchRays},
+      .swapchain = {.upgrade_buffer = !is_sandbox},
       // The final pass writes the game's code values, for a 2.2 display. It has scaled the scene by game / UI paper white (UI draw type 2).
       // The game's own HDR must stay off: its swapchain is PQ.
-      .composition = {.post_process_space = 0, .early_display_encoding = false, .vanilla_encoding = 1, .gamma_correction = 1, .ui_draw_type = 2},
+      .composition = {.post_process_space = 0, .early_display_encoding = false, .vanilla_encoding = 1, .gamma_correction = 1, .ui_draw_type = is_sandbox ? 0 : 2},
       // The engine sharpens its mips by itself with anti-aliasing ("r_taaNegativeLodBias")
       .sr = {.enable = !is_sandbox, .hdr = true, .inverted_depth = true, .mvs_jittered = false, .auto_exposure = false},
       .fg = {.enable = !is_sandbox},
@@ -2212,29 +2199,31 @@ void Luma::Game::Init()
    RegisterDevValues();
 #endif
    SetEvents(events);
-   SetEvents(Vulkan::Events{.on_shader_draw = {
-                               {POST_PROCESS_CS, PostProcess},
-                               {COPY_CS, Copy},
-                               {FINAL_CS, Final},
-                               {VIDEO, Video},
-                               {VIDEO_ADDITIVE, DecodeVideo},
-                               {REFRACTION_DOWNSAMPLE_CS, RefractionDownsample<2>},
-                               {REFRACTION_DOWNSAMPLE_MIPS_CS, RefractionDownsample<4>},
-                               {DOF_DOWNSAMPLE_CS, DepthOfField},
-                               {DOF_COMPOSITE_CS, DepthOfFieldComposite},
-                               {TRACED_COMPOSITE_CS, TracedComposite},
-                               {DEPTH_DOWNSAMPLE_CS, KeepGeoIds},
-                               {VELOCITY_FILL_CS, KeepVelocity},
-                               {AO_CS, Occlusion},
-                               {AO_TEMPORAL_CS, OcclusionTemporal},
-                               {TAA_PLAIN_CS, Taa},
-                               {TAA_IDS_CS, Taa},
-                               {NO_TAA_CS, NoTaa},
-                            },
-      .on_destroy_image = OnDestroyImage});
-   InstallVideos();
    if (!is_sandbox)
+   {
+      SetEvents(Vulkan::Events{.on_shader_draw = {
+                                  {POST_PROCESS_CS, PostProcess},
+                                  {COPY_CS, Copy},
+                                  {FINAL_CS, Final},
+                                  {VIDEO, Video},
+                                  {VIDEO_ADDITIVE, DecodeVideo},
+                                  {REFRACTION_DOWNSAMPLE_CS, RefractionDownsample<2>},
+                                  {REFRACTION_DOWNSAMPLE_MIPS_CS, RefractionDownsample<4>},
+                                  {DOF_DOWNSAMPLE_CS, DepthOfField},
+                                  {DOF_COMPOSITE_CS, DepthOfFieldComposite},
+                                  {TRACED_COMPOSITE_CS, TracedComposite},
+                                  {DEPTH_DOWNSAMPLE_CS, KeepGeoIds},
+                                  {VELOCITY_FILL_CS, KeepVelocity},
+                                  {AO_CS, Occlusion},
+                                  {AO_TEMPORAL_CS, OcclusionTemporal},
+                                  {TAA_PLAIN_CS, Taa},
+                                  {TAA_IDS_CS, Taa},
+                                  {NO_TAA_CS, NoTaa},
+                               },
+         .on_destroy_image = OnDestroyImage});
+      InstallVideos();
       InstallUpscalerHooks();
+   }
 
 #if DEVELOPMENT
    static constexpr std::pair<std::string_view, std::span<const uint32_t>> NAMES[] = {

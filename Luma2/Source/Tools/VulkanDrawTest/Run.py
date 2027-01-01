@@ -18,7 +18,7 @@ from RunTools import copy_resources
 
 SHADERS = [("QuadVS", "vs", "Scene.hlsl"), ("FillCS", "cs", "Scene.hlsl"), ("EmptyCS", "cs", "Scene.hlsl"),
            *((name, "ps", "Scene.hlsl") for name in ("FirstPS", "HookedPS", "LastPS", "ReplacedPS", "SubpassPS", "KeptPS", "SecondaryPS", "SamplePS", "SaturatePS", "Unorm8PS", "BlendInputPS", "FloorPS",
-                                                     "AsyncPS", "BrokenPS")),
+                                                     "AsyncPS", "BrokenPS", "RulePS")),
            ("EffectVS", "vs", "Effects.hlsl"), ("EffectPS", "ps", "Effects.hlsl"), ("EffectCS", "cs", "Effects.hlsl"),
            *((name, name[-2:].lower(), "Variants.hlsl") for name in ("ReplacedCS", "SharedCS", "PlainCS", "PatchCS", "UnknownCS", "HeapCS", "HeapPlainCS", "TexturesCS", "HeapTexturesCS", "TriangleVS", "LibraryPS", "PlainPS", "PlacedVS", "PushedVS", "TexturesPS", "BlendedPS",
                                                                      "FittingPS", "OtherInputPS", "WritingPS", "ImagePS", "MissingPS")),

@@ -31,5 +31,6 @@ int main()
    Check("not without the patch, where they would be mirrors", Is(MakeRayPlan({.is_traced = true, .full_size = true, .rough = true}), true, false));
    Check("only with full size rays", Is(MakeRayPlan({.is_traced = true, .can_patch = true, .rough = true}), false, false));
    Check("the limit: 0.4, or the player's own lower one", DoomEternal::GetMinSmoothness(0.65f) == 0.4f && DoomEternal::GetMinSmoothness(0.58f) == 0.4f && DoomEternal::GetMinSmoothness(0.3f) == 0.3f && DoomEternal::GetMinSmoothness(NAN) == 0.4f);
+   Check("the limit: never below 0, where there would be no blur", DoomEternal::GetMinSmoothness(-1.f) == 0.f && DoomEternal::GetMinSmoothness(0.f) == 0.f);
    return failures;
 }

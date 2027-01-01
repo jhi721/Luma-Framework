@@ -1029,7 +1029,7 @@ VIDEOS_MUTATIONS = {
     "a free place left alone": ("place = std::ranges::find(planes, uint64_t());", "place = planes.end();"),
     "a full range plane kept": ("            *place = 0;", "            *place = video.luma_plane;"),
     "a mark without the alpha": ("has_alpha > 0.f ? -2.f : -1.f", "-1.f"),
-    "a mark in another constant": ("constants[12]", "constants[11]"),
+    "a mark in another constant": ("(*constants)[12]", "(*constants)[11]"),
 }
 
 

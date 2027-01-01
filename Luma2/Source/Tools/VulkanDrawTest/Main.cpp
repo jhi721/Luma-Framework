@@ -60,6 +60,7 @@
 #include "Settings/SettingsStorage.hpp"
 #include "Shaders/ShaderKeys.hpp"
 #include "Shaders/ShaderOutputClamp.hpp"
+#include "Shaders/ShaderOutputClampSpirv.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "Shaders/Vulkan/VulkanVariants.hpp"
 #include "System/JobQueue.hpp"
@@ -625,7 +626,7 @@ std::optional<std::vector<uint8_t>> PatchSync(ShaderStage stage, uint32_t hash, 
 {
    using Shaders::Patching::OutputClamp;
    const size_t index = size_t(std::ranges::find(patched_hashes, hash) - patched_hashes.begin());
-   if (stage != ShaderStage::Pixel || hash == 0 || index == patched_hashes.size() || index == ASYNC_SHADER)
+   if (stage != ShaderStage::Pixel || hash == 0 || index == patched_hashes.size() || index == ASYNC_SHADER || index == RULE_SHADER)
       return std::nullopt;
    Expect(code.data() == container.data() && code.size() == container.size(), "a SPIR-V module is the code and the container");
    if (index == BROKEN_SHADER)
@@ -816,10 +817,19 @@ void CheckCommandEvents()
          bound_buffers.load(), mapped_buffers.load(), samplers.load()));
 }
 
+// The only one the rules change: the app's other shaders must stay as they are
+std::optional<std::vector<uint32_t>> PatchForUpgrades(uint32_t hash, std::span<const uint32_t> code)
+{
+   return hash != 0 && hash == patched_hashes[RULE_SHADER] ? Shaders::Patching::ClampSpirvOutput0(code, Shaders::Patching::OutputClamp::Floor, 0xF) : std::nullopt;
+}
+
 // The app asks for it: its targets are of a format Luma upgrades, so its passes and pipelines have others in place of theirs
 void UpgradeTargets()
 {
-   Resources::Upgrade::SetRules({.formats = {DXGI_FORMAT_R8G8B8A8_UNORM}, .size_filters = Resources::Upgrade::SizeFilters::CustomSize, .custom_sizes = {{SIZE, SIZE}}});
+   Resources::Upgrade::SetRules({.formats = {DXGI_FORMAT_R8G8B8A8_UNORM},
+      .patch_shader = &PatchForUpgrades,
+      .size_filters = Resources::Upgrade::SizeFilters::CustomSize,
+      .custom_sizes = {{SIZE, SIZE}}});
 }
 } // namespace
 

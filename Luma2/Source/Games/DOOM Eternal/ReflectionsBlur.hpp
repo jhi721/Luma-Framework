@@ -83,7 +83,6 @@ enum class BlurImage : uint8_t
 };
 
 inline constexpr std::array<BlurBinding, 6> BLUR_SOURCES = {{{0, 2}, {0, 5}, {0, 8}, {0, 9}, {0, 10}, {0, 6}}};
-inline constexpr BlurBinding BLURRED_MASK = BLUR_SOURCES[size_t(BlurImage::GameMask)], BLURRED_REFLECTIONS = BLUR_SOURCES[size_t(BlurImage::GameReflections)]; // What the outputs replace
 
 constexpr bool IsSmall(BlurImage image)
 {

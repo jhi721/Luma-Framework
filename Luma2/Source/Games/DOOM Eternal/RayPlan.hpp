@@ -22,9 +22,10 @@ constexpr RayPlan MakeRayPlan(const RayRequest& request)
    return {.full_size = full_size, .rough = full_size && request.can_patch && request.rough};
 }
 
-// The smoothness from which on surfaces have reflections, for rougher ones too. The game's is 0.58 or 0.65. A lower one of the player's stays.
+// The smoothness from which on surfaces have reflections, for rougher ones too. The game's is 0.58 or 0.65. A lower one of the player's stays,
+// down to 0, as MakeBlurPasses() takes none below it.
 constexpr float GetMinSmoothness(float players)
 {
-   return players < 0.4f ? players : 0.4f;
+   return players < 0.4f ? (players > 0.f ? players : 0.f) : 0.4f;
 }
 } // namespace DoomEternal

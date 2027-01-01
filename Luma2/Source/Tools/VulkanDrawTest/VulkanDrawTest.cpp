@@ -222,10 +222,16 @@ enum class Depth
    Marked, // Only where both were written
 };
 
-VkPipeline CreatePipeline(VkPipelineLayout layout, const Pass& pass, uint32_t subpass, const char* pixel, Depth depth, bool blend_constants)
+// `has_module`: else the pixel shader's code is in its stage (VK_KHR_maintenance5)
+VkPipeline CreatePipeline(VkPipelineLayout layout, const Pass& pass, uint32_t subpass, const char* pixel, Depth depth, bool blend_constants, bool has_module = true)
 {
    static const VkShaderModule vertex = LoadShader("QuadVS");
-   GraphicsPipelineState state(layout, pass.dynamic ? VK_NULL_HANDLE : pass.pass, GetStage(VK_SHADER_STAGE_VERTEX_BIT, vertex, "QuadVS"), GetStage(VK_SHADER_STAGE_FRAGMENT_BIT, LoadShader(pixel), pixel));
+   GraphicsPipelineState state(layout, pass.dynamic ? VK_NULL_HANDLE : pass.pass, GetStage(VK_SHADER_STAGE_VERTEX_BIT, vertex, "QuadVS"),
+      GetStage(VK_SHADER_STAGE_FRAGMENT_BIT, has_module ? LoadShader(pixel) : VK_NULL_HANDLE, pixel));
+   const std::vector<char> code = has_module ? std::vector<char>() : ReadShader(pixel);
+   const VkShaderModuleCreateInfo inline_code = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = code.size(), .pCode = reinterpret_cast<const uint32_t*>(code.data())};
+   if (!has_module)
+      state.stages[1].pNext = &inline_code;
    state.info.subpass = subpass;
    const VkVertexInputBindingDescription binding = {0, sizeof(float) * 2, VK_VERTEX_INPUT_RATE_VERTEX};
    const VkVertexInputAttributeDescription attribute = {0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
@@ -431,7 +437,14 @@ int main(int argc, char** argv)
          device_extensions.push_back(VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
       printf("  the sample locations are %s\n", sample_locations ? "dynamic" : "the standard ones, the gpu can't move a single sample");
    }
-   VkPhysicalDeviceVulkan12Features features12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .timelineSemaphore = VK_TRUE};
+   const bool has_inline_code = modern && upgraded && HasExtension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME); // For RULE_SHADER
+   if (has_inline_code)
+      device_extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+   else if (modern && upgraded)
+      printf("  no shader's code is in a pipeline's info, the gpu has no VK_KHR_maintenance5\n");
+   VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR, .maintenance5 = VK_TRUE};
+   VkPhysicalDeviceVulkan12Features features12 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = has_inline_code ? &maintenance5 : nullptr, .timelineSemaphore = VK_TRUE};
    const VkPhysicalDeviceVulkan13Features features13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = &features12, .dynamicRendering = VK_TRUE};
    const VkPhysicalDeviceFeatures features = {.samplerAnisotropy = VK_TRUE};
    CreateDevice({.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -902,10 +915,12 @@ int main(int argc, char** argv)
    // What the module patched in the bytecode of the game's shaders
    const Image patched_target = CreateImage(TARGET_SIZE, 1, FORMAT, TARGET);
    const Pass patched_pass = CreatePass({patched_target}, {}, 1, true, 0.f);
-   std::array<VkPipeline, std::size(PATCHED_SHADERS)> patched_pipelines;
-   for (size_t i = 0; i < patched_pipelines.size(); i++)
-      patched_pipelines[i] = CreatePipeline(layout, patched_pass, 0, PATCHED_SHADERS[i], Depth::None, false);
-   const Buffer patched_readback = CreateBuffer(IMAGE_BYTES * std::size(PATCHED_SHADERS), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   std::vector<VkPipeline> patched_pipelines;
+   for (const char* name : PATCHED_SHADERS)
+      patched_pipelines.push_back(CreatePipeline(layout, patched_pass, 0, name, Depth::None, false));
+   if (has_inline_code) // RULE_SHADER again
+      patched_pipelines.push_back(CreatePipeline(layout, patched_pass, 0, PATCHED_SHADERS[RULE_SHADER], Depth::None, false, false));
+   const Buffer patched_readback = CreateBuffer(IMAGE_BYTES * patched_pipelines.size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
    const VkCommandBuffer patched_commands = AllocateCommands(command_pool);
    const auto draw_patched = [&] {
       Begin(patched_commands);
@@ -929,21 +944,25 @@ int main(int argc, char** argv)
          constexpr size_t FLOOR_SHADER = 3; // Without the patch it isn't finite, which no comparison takes
          if ((i == ASYNC_SHADER && patched && !with_async) || (i == FLOOR_SHADER && !patched))
             continue;
-         compare_image(when + ", " + PATCHED_SHADERS[i], patched_readback.data + IMAGE_BYTES * i, FORMAT, 0.0005f, [&](uint32_t x, uint32_t y) {
+         const bool is_inline = i == std::size(PATCHED_SHADERS);
+         const size_t shader = is_inline ? RULE_SHADER : i;
+         const bool changed = shader == RULE_SHADER ? upgraded : patched; // The rules' change stays while Luma is off
+         compare_image(when + ", " + PATCHED_SHADERS[shader] + (is_inline ? " without a module" : ""), patched_readback.data + IMAGE_BYTES * i, FORMAT, 0.0005f, [&](uint32_t x, uint32_t y) {
             const float u = (float(x) + 0.5f) / TARGET_SIZE, v = (float(y) + 0.5f) / TARGET_SIZE;
             Color wanted = {u * 2.f - 0.5f, v * 2.f - 0.5f, 1.5f - u * 2.f, u + v - 0.5f};
             if (i == FLOOR_SHADER && x < 4)
                wanted = {INFINITY, 0.f, 0.f, INFINITY};
-            for (size_t channel = 0; channel < 4 && patched; channel++)
+            for (size_t channel = 0; channel < 4 && changed; channel++)
             {
                float& value = wanted[channel];
-               switch (i)
+               switch (shader)
                {
                case 0:
                case ASYNC_SHADER: value = std::clamp(value, 0.f, 1.f); break;
                case 1: value = std::floor(std::clamp(value, 0.f, 1.f) * 255.f + 0.5f) / 255.f; break;
                case 2: value = std::clamp(value, 0.f, channel == 3 ? 1.f : INFINITY); break;
-               case FLOOR_SHADER: value = std::clamp(value, 0.f, 65024.f); break;
+               case FLOOR_SHADER:
+               case RULE_SHADER: value = std::clamp(value, 0.f, 65024.f); break;
                default: break;
                }
             }

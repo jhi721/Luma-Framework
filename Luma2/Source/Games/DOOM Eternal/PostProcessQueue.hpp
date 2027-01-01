@@ -56,7 +56,8 @@ inline std::optional<PostProcessQueueCode> FindPostProcessQueueCode(HMODULE modu
 }
 
 // From one thread at a time, like the class. Once at the device's creation, before the first swapchain, and then before each call of `choose_queue`, or at each
-// present without that hook: the engine runs its default.cfg and the command line again after the device's creation. `is_held` has to stay true until the game ends, also while nothing is generated.
+// present without that hook: the engine runs its default.cfg and the command line again after the device's creation. `is_held` has to stay true until the
+// game ends, also while nothing is generated.
 inline void HoldPostProcessQueue(const PostProcessQueueCode& code, bool is_held, HeldVariable<int32_t>* async_post_process)
 {
    async_post_process->Update(GetVariableValue<int32_t>(code.async_post_process), [is_held](int32_t) { return is_held ? std::optional(0) : std::nullopt; });

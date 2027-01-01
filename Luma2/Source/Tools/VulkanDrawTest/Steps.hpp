@@ -29,9 +29,10 @@ enum class Step : int
    Count,
 };
 
-// The shaders the module patches: with each OutputClamp in their creation, with the first one on a job, and into something that isn't SPIR-V
-inline constexpr const char* PATCHED_SHADERS[] = {"SaturatePS", "Unorm8PS", "BlendInputPS", "FloorPS", "AsyncPS", "BrokenPS"};
-inline constexpr size_t ASYNC_SHADER = 4, BROKEN_SHADER = 5;
+// The shaders the module patches: with each OutputClamp in their creation, with the first one on a job, into something that isn't SPIR-V, and
+// with the rules of the upgrades, which change it for good
+inline constexpr const char* PATCHED_SHADERS[] = {"SaturatePS", "Unorm8PS", "BlendInputPS", "FloorPS", "AsyncPS", "BrokenPS", "RulePS"};
+inline constexpr size_t ASYNC_SHADER = 4, BROKEN_SHADER = 5, RULE_SHADER = 6;
 
 // Of the pass whose subpasses keep each other's targets: its two take turns, and each subpass has a hooked draw
 inline constexpr uint32_t KEPT_SUBPASSES = 3;

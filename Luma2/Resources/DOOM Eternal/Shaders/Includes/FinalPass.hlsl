@@ -1,8 +1,8 @@
 // DOOM Eternal, "computeviewcolorupsample", the final pass: the canvas and the UI onto the swapchain image. The game scales the canvas to the
 // output's size, sharpens it, applies the screens of the retro render modes and the color blind modes, blends the UI, a premultiplied sRGB layer,
 // in linear space, then come the brightness slider and a film grain. All of it is kept, on a canvas that goes above 1, but for the slider, which
-// only moves the vanilla tonemap's image, and the sharpening: around a highlight it leaves dark outlines, so Luma's canvas gets RCAS instead. The scene is scaled by game / UI paper white here, and the
-// display composition by UI Paper White (UI_DRAW_TYPE 2), so each lands at its own white.
+// only moves the vanilla tonemap's image, and the sharpening: around a highlight it leaves dark outlines, so Luma's canvas gets RCAS instead.
+// The scene is scaled by game / UI paper white here, and the display composition by UI Paper White (UI_DRAW_TYPE 2), so each lands at its own white.
 // The game's own HDR (bits 0 to 3 of its flags) is left out: Luma replaces it. NVIDIA's and AMD's sets have the same shader.
 // "Luma_DoomEternal_Hudless.hlsl" is the same pass drawn by Luma: with HUDLESS 1 the image has no UI, and the bindings are Luma's.
 #ifndef DOOM_ETERNAL_FINAL_PASS_HLSL

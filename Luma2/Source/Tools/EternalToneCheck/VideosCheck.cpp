@@ -129,8 +129,8 @@ void CheckConstants()
    constants.fill(7.f);
    SurfaceConstants opaque = constants;
    opaque[12] = 0.f;
-   MarkLimited(constants);
-   MarkLimited(opaque);
+   MarkLimited(&constants);
+   MarkLimited(&opaque);
    bool rest = true;
    for (size_t i = 0; i < constants.size(); i++)
       rest &= i == 12 || (constants[i] == 7.f && opaque[i] == 7.f);

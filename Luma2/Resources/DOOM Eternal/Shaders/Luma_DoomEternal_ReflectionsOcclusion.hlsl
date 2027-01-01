@@ -3,6 +3,7 @@
 // (reflections / occlusion + probes) * occlusion. The outputs replace three of its inputs. Shared with ReflectionsOcclusion.hpp.
 // With the blur its last pass does this ("resolve_undimmed_cs").
 #include "Includes/Common.hlsl"
+#include "Includes/ReflectionSurface.hlsl"
 #include "Includes/ReflectionsOcclusion.hlsl"
 
 cbuffer CompositeInstance : register(b0)
@@ -20,17 +21,6 @@ SamplerState PointSampler : register(s1);
 RWTexture2D<float4> ReflectionsOutput : register(u0);
 RWTexture2D<float2> MaskOutput : register(u1);
 RWTexture2D<float4> OcclusionOutput : register(u2); // UNORM of 16 bits: the occlusion is steep around 0.5, where a half is coarse
-
-// As the composite reads it
-float3 GetNormal(float2 encoded)
-{
-   float3 normal = float3(encoded, 1.0 - abs(encoded.x) - abs(encoded.y));
-   if (normal.z < 0.0)
-   {
-      normal.xy = (1.0 - abs(encoded.yx)) * float2(encoded.x >= 0.0 ? 1.0 : -1.0, encoded.y >= 0.0 ? 1.0 : -1.0);
-   }
-   return normalize(normal);
-}
 
 [numthreads(8, 8, 1)] void occlusion_cs(uint3 id : SV_DispatchThreadID) {
    const float2 uv = (id.xy + 0.5) * PositionToViewTexture.zw;

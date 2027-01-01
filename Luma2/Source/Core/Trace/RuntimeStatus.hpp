@@ -109,7 +109,7 @@ struct VulkanUpgradesInfo
    uint32_t unhandled_copies = 0; // Skipped
    uint32_t skipped_secondaries = 0; // Secondary command buffers recorded for other formats
    uint32_t stale_secondaries = 0; // Of them, those the game ran again as they were: their draws go on missing
-   uint32_t patched_shaders = 0; // Whose storage images lost their declared format
+   uint32_t patched_shaders = 0; // By Rules::patch_shader, or whose storage images lost their declared format
    uint32_t shader_outputs = 0; // Kinds of images known as an output of the seeds' shaders, upgraded when the game makes them
 
    // An image that was made again when the settings changed, or that should have been

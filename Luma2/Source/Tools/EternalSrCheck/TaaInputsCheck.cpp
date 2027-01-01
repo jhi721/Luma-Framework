@@ -323,14 +323,14 @@ void CheckFlow()
       float value = players;
       for (int frame = 0; frame < 1000; frame++)
       {
-         DoomEternal::RunWithOffset(value, -0.623f, [&] { adds &= value == players + -0.623f; });
+         DoomEternal::RunWithOffset(&value, -0.623f, [&] { adds &= value == players + -0.623f; });
          is_back &= value == players;
       }
    }
    Check("mip bias: Luma's part is on top of the player's value", adds);
    Check("mip bias: which is back after each frame, to the bit", is_back);
    float written = 0.f;
-   DoomEternal::RunWithOffset(written, -0.623f, [&] { written = 0.25f; });
+   DoomEternal::RunWithOffset(&written, -0.623f, [&] { written = 0.25f; });
    Check("mip bias: a value from the console in between stays", written == 0.25f);
    alignas(8) std::array<float, 5> object = {0.f, 0.f, 0.f, 0.5f, 0.f};
    auto* pointer = reinterpret_cast<std::byte*>(object.data());
@@ -765,7 +765,7 @@ void CheckRenderScale(HMODULE module)
    const auto get_bias = [&](bool is_lumas) {
       const auto run = [&] { lod_bias->update(samplers.data(), view.data()); };
       if (is_lumas)
-         DoomEternal::RunWithOffset(*DoomEternal::GetLodBias(lod_bias->variable), DoomEternal::GetLodBiasOffset(scale.GetRatio()), run);
+         DoomEternal::RunWithOffset(DoomEternal::GetLodBias(lod_bias->variable), DoomEternal::GetLodBiasOffset(scale.GetRatio()), run);
       else
          run();
       return samplers[0x2C / 4];

@@ -59,7 +59,7 @@ struct Stats
    uint32_t unhandled_copies = 0; // Skipped
    uint32_t skipped_secondaries = 0; // Recorded for other formats than the pass they ran in
    uint32_t stale_secondaries = 0; // Of them, skipped before and not recorded again since: their draws go on missing
-   uint32_t patched_shaders = 0; // Whose storage images lost their declared format
+   uint32_t patched_shaders = 0; // By Rules::patch_shader, or whose storage images lost their declared format
    uint32_t waiting_images = 0; // The game has to make them again for them to get their new size
    uint32_t shader_outputs = 0; // Kinds of images Chains' seeds and chains name: upgraded when the game makes one
 };
@@ -173,7 +173,7 @@ private:
 
 // ---- Shaders ----
 
-// The code with the storage images of upgraded formats declared without one. Empty to use it as it is.
+// The code with Rules::patch_shader's change, and the storage images of upgraded formats declared without one. Empty to use it as it is.
 std::vector<uint32_t> PatchShader(DeviceState& state, std::span<const uint32_t> code);
 std::vector<uint32_t> PatchShader(DeviceState& state, Shaders::Spirv::Code& code);
 // The same for the code that stages have in place of a module. False when they stay.

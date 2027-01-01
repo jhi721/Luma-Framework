@@ -82,9 +82,11 @@ def read(path):
 
 
 def read_shader():
-    """With the include that has the occlusion's math in it, so that the mutations find all of it"""
-    include = "ReflectionsOcclusion.hlsl"
-    return read(os.path.join(GAME, FILE)).replace(f'#include "Includes/{include}"\n', read(os.path.join(GAME, "Includes", include)))
+    """With the includes that have its math in them, so that the mutations find all of it"""
+    code = read(os.path.join(GAME, FILE))
+    for include in ("ReflectionSurface.hlsl", "ReflectionsOcclusion.hlsl"):
+        code = replace_all(code, (f'#include "Includes/{include}"\n', read(os.path.join(GAME, "Includes", include))), FILE)
+    return code
 
 
 def write(path, text):

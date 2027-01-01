@@ -158,9 +158,9 @@ private:
 using SurfaceConstants = std::array<float, 16>;
 
 // For Luma's shaders (Video.hlsl): the game's decoding, with the alpha as it was
-inline void MarkLimited(SurfaceConstants& constants)
+inline void MarkLimited(SurfaceConstants* constants)
 {
-   float& has_alpha = constants[12];
+   float& has_alpha = (*constants)[12];
    has_alpha = has_alpha > 0.f ? -2.f : -1.f;
 }
 } // namespace DoomEternal

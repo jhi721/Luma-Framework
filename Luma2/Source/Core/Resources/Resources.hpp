@@ -279,6 +279,10 @@ struct Rules
    // Vulkan: shaders (by hash) whose storage images are declared with a format that isn't the bound image's. What they write isn't kept in the
    // declared format's range.
    std::vector<uint32_t> misdeclared_storage_shaders;
+   // Vulkan: changes the game's shaders for the upgraded formats, like a pixel shader whose negative colors the game's format didn't keep. `code` is the whole
+   // module. Nothing leaves it as it is. Called when a shader is made and for good, so the change stays while Luma is off, as the upgraded
+   // textures do. Replacements and the variants of Shaders::Patching come with their own hash, not the game's. Several threads may call it at once.
+   std::optional<std::vector<uint32_t>> (*patch_shader)(uint32_t hash, std::span<const uint32_t> code) = nullptr;
    // For 2D textures (LUTs and cubes apart)
    SizeFilters size_filters = SizeFilters::SwapchainResolution | SizeFilters::SwapchainAspectRatio;
    std::vector<float> custom_aspect_ratios = {16.f / 9.f};
