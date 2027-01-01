@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <span>
 #include <vector>
@@ -44,6 +45,21 @@ Function FindFunction(std::span<const Luma::System::Memory::BytePattern> pattern
 {
    const std::vector<std::byte*> found = Luma::System::Memory::ScanModuleForPattern(pattern, module);
    return found.size() == 1 ? reinterpret_cast<Function>(found[0]) : nullptr;
+}
+
+// Relative to the next instruction. `immediate`: the bytes in between.
+template <typename Value>
+Value* GetOperand(std::byte* function, size_t offset, size_t immediate = 0)
+{
+   int32_t distance;
+   std::memcpy(&distance, function + offset, sizeof(distance));
+   return reinterpret_cast<Value*>(function + offset + sizeof(distance) + immediate + distance);
+}
+
+inline bool IsVariable(const void* address)
+{
+   MEMORY_BASIC_INFORMATION region;
+   return VirtualQuery(address, &region, sizeof(region)) != 0 && region.State == MEM_COMMIT && (region.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) != 0;
 }
 
 // The least scale for the engine, which has 100% as its only level then. NVIDIA DLSS's limits stay.

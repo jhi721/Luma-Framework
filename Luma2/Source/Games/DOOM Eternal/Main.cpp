@@ -12,6 +12,11 @@
 #include "UI/UI.hpp"
 
 #include "Engine.hpp"
+#include "RayPatch.hpp"
+#include "RayPlan.hpp"
+#include "RayVariables.hpp"
+#include "ReflectionsBlur.hpp"
+#include "ReflectionsOcclusion.hpp"
 #include "SceneShaders.hpp"
 #include "TaaInputs.hpp"
 #include "Videos.hpp"
@@ -118,6 +123,7 @@ constexpr uint32_t REFRACTION_DOWNSAMPLE_CS[] = {0x69F99B0B, 0xB3D287C7};
 constexpr uint32_t REFRACTION_DOWNSAMPLE_MIPS_CS[] = {0x7E8C0E2C, 0x6CCC649C}; // With all of the mips in one pass
 constexpr uint32_t DOF_DOWNSAMPLE_CS[] = {0xADCDF5AC, 0xDA5F5B93};
 constexpr uint32_t DOF_COMPOSITE_CS[] = {0xA241053D, 0x9F90AABE};
+constexpr uint32_t TRACED_COMPOSITE_CS[] = {0xE0BE29F7, 0xE222EDBB}; // Adds the ray traced reflections to the opaque scene
 
 #if DEVELOPMENT
 // As above, but the second row is DOOMSandBox64vk.exe's, which loads debug builds of the same shaders
@@ -136,8 +142,7 @@ constexpr uint32_t AO_TEMPORAL_CS[] = {0x39ADDD18,
    0x650AC6A4, 0x707315D3};
 constexpr uint32_t DEFERRED_COMPOSITE_CS[] = {0x338FAFC9, 0xD08C7194,
    0x5D2DDFE3, 0x88CCF319};
-constexpr uint32_t DEFERRED_COMPOSITE_RT_CS[] = {0xE0BE29F7, 0xE222EDBB,
-   0x99B6CBDB, 0xCB5CFFD7};
+constexpr uint32_t SANDBOX_TRACED_COMPOSITE_CS[] = {0x99B6CBDB, 0xCB5CFFD7};
 constexpr uint32_t REFLECTIONS_UPSCALE_CS[] = {0x06FB8A5E, 0x183A1059,
    0xD82962AC, 0x12428355};
 constexpr uint32_t MOTION_BLUR_CS[] = {0x9CE4C900,
@@ -149,7 +154,7 @@ constexpr uint32_t SCREENSHOT[] = {0x61060496,
 // Presents since the last draw
 constexpr uint32_t RECENT_PRESENTS = 3;
 std::atomic<bool> scene_has_taa = false; // Whether the last scene had the game's TAA. Stays while none is drawn.
-std::atomic<uint32_t> last_tonemap = UINT32_MAX / 2, last_video = UINT32_MAX / 2, last_taa = UINT32_MAX / 2, last_no_taa = UINT32_MAX / 2;
+std::atomic<uint32_t> last_tonemap = UINT32_MAX / 2, last_video = UINT32_MAX / 2, last_taa = UINT32_MAX / 2, last_no_taa = UINT32_MAX / 2, last_traced = UINT32_MAX / 2;
 
 constexpr uint32_t POST_PROCESS_TARGET = 18, FINAL_CANVAS = 3, COPY_SOURCE = 1, COPY_TARGET = 2, DOF_SCENE = 1, DOF_TARGET = 2, TAA_SCENE = 2; // All in set 1
 constexpr uint32_t POST_PROCESS_EXPOSURE = 6; // In set 0
@@ -284,6 +289,72 @@ void ShowDebugView(bool draws_mask)
 }
 #endif
 
+// ---- Ray traced reflections ----
+
+int32_t FullSizeReflections = 0; // 0 or 1. Also without screen space reflections and the ambient occlusion on them.
+int32_t RoughReflections = 0; // 0 or 1, only with full size reflections. Also blurs them.
+#if DEVELOPMENT
+int32_t RTRayJitter = 1, RTRayOffset = 1; // 0 or 1
+#else
+constexpr int32_t RTRayJitter = 1, RTRayOffset = 1;
+#endif
+
+struct
+{
+   std::optional<DoomEternal::RayVariablesCode> variables; // From Init on
+   std::atomic<bool> is_patched = false; // The rays that the game traces at the full size
+   // Only at the present
+   DoomEternal::HeldVariable<int32_t> upscale_quality;
+   DoomEternal::HeldVariable<int32_t> ssr;
+   DoomEternal::HeldVariable<float> lod_bias;
+   DoomEternal::HeldVariable<float> min_smoothness;
+   // For the overlay and the dev values
+   std::atomic<uint32_t> changes = 0; // RayChange
+   std::atomic<bool> is_full_size = false;
+   std::atomic<bool> blurs = false;
+   std::atomic<float> smoothness_limit = 0.f; // The engine's, from the next frame on
+   std::atomic<uint32_t> blurred = 0, undimmed = 0; // Composites
+} rays;
+
+std::optional<std::vector<uint32_t>> PatchRays(uint32_t hash, std::span<const uint32_t> code)
+{
+   std::optional<std::vector<uint32_t>> patched = DoomEternal::PatchRays(hash, code);
+   if (std::ranges::contains(DoomEternal::FULL_RAY_SHADERS, hash))
+   {
+      rays.is_patched = patched.has_value();
+      if (!patched)
+         Log::Warning("DOOM Eternal: the shader of the reflections' rays (0x{:08X}) isn't as expected, so there are no Reflections on Rough Surfaces", hash);
+   }
+   return patched;
+}
+
+// At the present: the engine records no frame then
+void UpdateRays()
+{
+   if (!rays.variables)
+      return;
+   const DoomEternal::RayPlan plan = DoomEternal::MakeRayPlan({
+      .is_traced = last_traced < RECENT_PRESENTS && Settings::IsEnabled(),
+      .can_patch = rays.is_patched,
+      .full_size = FullSizeReflections != 0,
+      .rough = RoughReflections != 0,
+   });
+   uint32_t changes = 0;
+   if (plan.full_size && rays.is_patched)
+      changes = (RTRayJitter != 0 ? DoomEternal::RAY_CHANGE_JITTER : 0u) | (RTRayOffset != 0 ? DoomEternal::RAY_CHANGE_OFFSET : 0u) | (plan.rough ? DoomEternal::RAY_CHANGE_DISTANCE : 0u);
+   rays.changes = changes;
+   rays.is_full_size = plan.full_size;
+   rays.blurs = plan.rough;
+   const auto hold = [](bool is_held) { return [is_held](int32_t) { return is_held ? std::optional(0) : std::nullopt; }; };
+   rays.upscale_quality.Update(DoomEternal::GetVariableValue<int32_t>(rays.variables->upscale_quality), hold(plan.full_size));
+   rays.ssr.Update(DoomEternal::GetVariableValue<int32_t>(rays.variables->ssr), hold(plan.full_size));
+   rays.lod_bias.Update(DoomEternal::GetVariableValue<float>(rays.variables->lod_bias), [changes](float players) { return changes != 0 ? std::optional(DoomEternal::MarkRays(players, changes)) : std::nullopt; });
+   // What is below it has only the probes' reflections, and right above it theirs weigh the most
+   rays.min_smoothness.Update(DoomEternal::GetVariableValue<float>(rays.variables->min_smoothness), [&plan](float players) { return plan.rough ? std::optional(DoomEternal::GetMinSmoothness(players)) : std::nullopt; });
+   if (const float* const limit = DoomEternal::GetVariableValue<float>(rays.variables->min_smoothness); limit && DoomEternal::IsVariable(limit))
+      rays.smoothness_limit = *limit;
+}
+
 // The engine's resolution scale moves every image between 100% and 70.7%, unless its limits say otherwise
 safetyhook::InlineHook scale_limits;
 
@@ -393,6 +464,148 @@ void CleanScene(const Call& call)
 {
    if (const Image scene = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, 1, Binding))
       Draw::Vulkan::DispatchCompute(call.command_buffer, {.shader = "DoomEternal_SRScene"_h, .outputs = {scene}, .groups = GetGroups(GetSize2D(scene))});
+}
+
+// What the composite reads in place of its own images. Each step takes what the one before it drew.
+struct CompositeImages
+{
+   Image reflections;
+   Image mask;
+   Image occlusion;
+};
+
+Image FindCompositeImage(const Call& call, uint32_t set, uint32_t binding)
+{
+   const Image image = DB::Vulkan::FindBoundImage(call.command_buffer, ShaderStage::Compute, set, binding);
+   return image && image.samples == VK_SAMPLE_COUNT_1_BIT ? image : Image();
+}
+
+// In the order of BlurImage, after the composite's own
+constexpr std::array<uint64_t, size_t(DoomEternal::BlurImage::Count) - DoomEternal::BLUR_SOURCES.size()> BLUR_TEXTURES = {"doom_eternal_blur_signal"_h, "doom_eternal_blur_surfaces"_h, "doom_eternal_blur_planes"_h, "doom_eternal_blurred_reflections"_h, "doom_eternal_blurred_mask"_h, "doom_eternal_undimmed_occlusion"_h, "doom_eternal_blur_small_signal_0"_h, "doom_eternal_blur_small_signal_1"_h, "doom_eternal_blur_small_surfaces"_h, "doom_eternal_blur_small_planes"_h};
+constexpr std::array<uint64_t, 5> BLUR_SHADERS = {"DoomEternal_ReflectionsBlurPrepare"_h, "DoomEternal_ReflectionsBlurShrink"_h, "DoomEternal_ReflectionsBlur"_h, "DoomEternal_ReflectionsBlurResolve"_h, "DoomEternal_ReflectionsBlurResolveUndimmed"_h}; // BlurShader
+
+// By the roughness of the surfaces and the distances in the reflections' alpha. `undims`: with the occlusion off them. The images stay the same if anything is
+// missing.
+void BlurReflections(const Call& call, bool undims, CompositeImages* images)
+{
+   using DoomEternal::BlurImage;
+   DoomEternal::TracedCompositeView view;
+   if (!ReadConstants(call, 0, &view))
+      return;
+   const Math::uint2 size = GetSize2D(images->reflections);
+   std::array<Image, size_t(BlurImage::Count)> all;
+   for (size_t i = 0; i < DoomEternal::BLUR_SOURCES.size(); i++)
+   {
+      all[i] = FindCompositeImage(call, DoomEternal::BLUR_SOURCES[i].set, DoomEternal::BLUR_SOURCES[i].binding);
+      const bool is_occlusion = BlurImage(i) == BlurImage::Occlusion; // FindOcclusion() has looked at it
+      if (!is_occlusion && (!all[i] || GetSize2D(all[i]) != size))
+         return;
+   }
+   all[size_t(BlurImage::Depth)].range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+   const std::vector<DoomEternal::BlurPass> passes = DoomEternal::MakeBlurPasses(view, rays.smoothness_limit, size, undims);
+   for (const DoomEternal::BlurPass& pass : passes)
+   {
+      Draw::Vulkan::ComputePass dispatch = {.shader = BLUR_SHADERS[size_t(pass.shader)], .inputs = {.constants = std::as_bytes(std::span(&pass.constants, 1))}, .groups = GetGroups(DoomEternal::IsSmall(pass.outputs[0]) ? DoomEternal::GetSmallSize(size) : size)};
+      for (size_t i = 0; i < pass.outputs.size(); i++)
+      {
+         const BlurImage output = pass.outputs[i];
+         const auto texture = GetTexture(call.device, BLUR_TEXTURES[size_t(output) - DoomEternal::BLUR_SOURCES.size()], DoomEternal::IsSmall(output) ? DoomEternal::GetSmallSize(size) : size, DoomEternal::GetFormat(output));
+         if (!texture)
+            return;
+         dispatch.outputs[i] = all[size_t(output)] = *texture;
+      }
+      std::array<Image, size_t(BlurImage::Count)> sources;
+      std::ranges::transform(pass.inputs, sources.begin(), [&all](BlurImage input) { return all[size_t(input)]; });
+      dispatch.inputs.sources = std::span(sources).first(pass.inputs.size());
+      if (!Draw::Vulkan::DispatchCompute(call.command_buffer, dispatch))
+         return;
+   }
+   if (passes.empty())
+      return;
+   images->reflections = all[size_t(BlurImage::Reflections)];
+   images->mask = all[size_t(BlurImage::Mask)];
+   images->occlusion = all[size_t(BlurImage::UndimmedOcclusion)];
+   rays.blurred++;
+   rays.undimmed += undims;
+}
+
+// What the composite dims its reflections by
+struct CompositeOcclusion
+{
+   DoomEternal::CompositeInstance instance;
+   std::array<Image, size_t(DoomEternal::OcclusionSource::Count)> sources;
+};
+
+// Null where it dims nothing, or can't be undone
+std::optional<CompositeOcclusion> FindOcclusion(const Call& call)
+{
+   using DoomEternal::OcclusionSource;
+   DoomEternal::CompositeView view;
+   CompositeOcclusion found;
+   if (!ReadConstants(call, 0, &view) || !ReadConstants(call, 1, &found.instance) || !DoomEternal::HasOcclusion(view))
+      return std::nullopt;
+   std::array<Math::uint2, size_t(OcclusionSource::Count)> sizes;
+   for (size_t i = 0; i < sizes.size(); i++)
+   {
+      found.sources[i] = FindCompositeImage(call, DoomEternal::OCCLUSION_SOURCES[i].set, DoomEternal::OCCLUSION_SOURCES[i].binding);
+      sizes[i] = found.sources[i] ? GetSize2D(found.sources[i]) : Math::uint2();
+   }
+   if (DoomEternal::CanUndoOcclusion(found.instance, sizes))
+      return found;
+   static std::atomic<bool> is_logged = false;
+   if (!is_logged.exchange(true))
+      Log::Warning("DOOM Eternal: ambient occlusion stays on the reflections, their images aren't as expected: {}x{}, scale {} {}", sizes.back().x, sizes.back().y, found.instance.position_to_view_texture.z, found.instance.position_to_view_texture.w);
+   return std::nullopt;
+}
+
+// The occlusion stays on the environment probes. The images stay the same if anything is missing.
+void UndoOcclusion(const Call& call, CompositeOcclusion occlusion, CompositeImages* images)
+{
+   using DoomEternal::OcclusionSource;
+   auto& [instance, sources] = occlusion;
+   sources[size_t(OcclusionSource::Mask)] = images->mask;
+   sources[size_t(OcclusionSource::Reflections)] = images->reflections;
+   constexpr std::array<uint64_t, DoomEternal::OCCLUSION_OUTPUTS.size()> TEXTURES = {"doom_eternal_undimmed_reflections"_h, "doom_eternal_undimmed_mask"_h, "doom_eternal_undimmed_occlusion"_h};
+   const Math::uint2 size = GetSize2D(images->reflections);
+   Draw::Vulkan::ComputePass pass = {.shader = "DoomEternal_ReflectionsOcclusion"_h, .inputs = {.sources = sources, .constants = std::as_bytes(std::span(&instance, 1)), .linear_first = true}, .groups = GetGroups(size)};
+   for (size_t i = 0; i < TEXTURES.size(); i++)
+   {
+      const DoomEternal::OcclusionOutput& output = DoomEternal::OCCLUSION_OUTPUTS[i];
+      const auto texture = GetTexture(call.device, TEXTURES[i], size, DoomEternal::GetFormat(output, sources[size_t(output.replaced)].format));
+      if (!texture)
+         return;
+      pass.outputs[i] = *texture;
+   }
+   if (!Draw::Vulkan::DispatchCompute(call.command_buffer, pass))
+      return;
+   *images = {.reflections = pass.outputs[0], .mask = pass.outputs[1], .occlusion = pass.outputs[2]};
+   rays.undimmed++;
+}
+
+DrawResult TracedComposite(const Call& call)
+{
+   last_traced = 0;
+   if (!rays.is_full_size)
+      return DrawResult::None;
+   using DoomEternal::OcclusionSource;
+   constexpr auto REFLECTIONS = DoomEternal::OCCLUSION_SOURCES[size_t(OcclusionSource::Reflections)], MASK = DoomEternal::OCCLUSION_SOURCES[size_t(OcclusionSource::Mask)], OCCLUSION = DoomEternal::OCCLUSION_SOURCES[size_t(OcclusionSource::Occlusion)];
+   const Image reflections = FindCompositeImage(call, REFLECTIONS.set, REFLECTIONS.binding), mask = FindCompositeImage(call, MASK.set, MASK.binding);
+   if (!reflections || !mask)
+      return DrawResult::None;
+   CompositeImages images = {.reflections = reflections, .mask = mask};
+   const std::optional<CompositeOcclusion> occlusion = FindOcclusion(call);
+   if (rays.blurs)
+      BlurReflections(call, occlusion.has_value(), &images);
+   if (occlusion && !images.occlusion)
+      UndoOcclusion(call, *occlusion, &images);
+   if (images.reflections.image == reflections.image)
+      return DrawResult::None;
+   const std::array<Draw::Vulkan::BindingOverride, 3> changes = {{
+      {.binding = REFLECTIONS.binding, .image = images.reflections, .set = REFLECTIONS.set},
+      {.binding = MASK.binding, .image = images.mask, .set = MASK.set},
+      {.binding = OCCLUSION.binding, .image = images.occlusion, .set = OCCLUSION.set},
+   }};
+   return Draw::Vulkan::DrawOriginal(call, std::span(changes).first(images.occlusion ? 3 : 2)) ? DrawResult::Replaced : DrawResult::None;
 }
 
 SrFallback DrawSuperResolution(const Call& call)
@@ -721,16 +934,20 @@ void InstallUpscalerHooks()
       Log::Warning("DOOM Eternal: the resolution scaling can't be held at 100%, the upscalers need it off");
    if (!InstallHook<DoomEternal::StartNgx>(DoomEternal::FindFunction<DoomEternal::StartNgx>(DoomEternal::Patterns::START_NGX), &OnStartNgx, &ngx_start))
       Log::Warning("DOOM Eternal: the game's NGX start isn't known, DLSS runs on the game's own nvngx_dlss.dll");
+   rays.variables = DoomEternal::FindRayVariables();
+   if (!rays.variables)
+      Log::Warning("DOOM Eternal: the ray traced reflections stay the game's, the engine's code isn't the known one");
 }
 
 // A fullscreen video is drawn into the UI's target and nothing is tonemapped. The final pass can't tell it from the UI by itself.
 void OnPresent(DeviceData& device_data, IDXGISwapChain*)
 {
+   UpdateRays();
    // No TAA tells the scene's size then
    if (!SR::IsActive() || last_taa >= RECENT_PRESENTS)
       device_data.SetRenderResolution(device_data.GetResolutions().output);
    Resources::LumaCBuffers::cb_luma_global_settings.GameSettings.IsVideo = last_video < RECENT_PRESENTS && last_tonemap >= RECENT_PRESENTS ? 1.f : 0.f;
-   for (std::atomic<uint32_t>* const last : {&last_tonemap, &last_video, &last_taa, &last_no_taa})
+   for (std::atomic<uint32_t>* const last : {&last_tonemap, &last_video, &last_taa, &last_no_taa, &last_traced})
    {
       if (*last < UINT32_MAX / 2)
          ++*last;
@@ -763,6 +980,7 @@ void DrawDevelopment(DeviceData& device_data)
    constexpr float DEGREES = 57.29578f;
    UI::Widgets::Property("Super Resolution", std::format("{} frames, {} resets, {} of the game's TAA, now because of: {}", sr_frames.upscaled.load(), sr_frames.resets.load(), sr_frames.fallback.load(), DoomEternal::SR_FALLBACK_NAMES[size_t(game.sr_fallback.load())]));
    UI::Widgets::Property("Camera", std::format("phase {}, jitter {:.4f} {:.4f} px, vertical FOV {:.1f}, near {:.4f} m, far {:.0f} m", game.jitter_phase.load(), camera.jitter_pixels.x, camera.jitter_pixels.y, camera.vert_fov * DEGREES, camera.near_plane, camera.far_plane));
+   UI::Widgets::Property("Ray Traced Reflections", std::format("{}, changes 0b{:04b}, {}{}", rays.is_full_size ? "full size" : "the game's size", rays.changes.load(), rays.is_patched ? "patched" : "not patched", rays.variables ? "" : ", the engine's variables aren't known"));
    UI::Widgets::Property("Reactive Mask", std::format("{} frames with a depth of field, {} recorded before it", sr_frames.blurred.load(), sr_frames.late_blurs.load()));
 }
 
@@ -773,6 +991,12 @@ void RegisterDevValues()
    Trace::RegisterCounter("sr.resets", &sr_frames.resets);
    Trace::RegisterCounter("sr.blurred_frames", &sr_frames.blurred);
    Trace::RegisterCounter("sr.late_blurs", &sr_frames.late_blurs);
+   Trace::RegisterValue("rt.traced", [] { return double(last_traced < RECENT_PRESENTS); });
+   Trace::RegisterValue("rt.full_size", [] { return double(rays.is_full_size.load()); });
+   Trace::RegisterValue("rt.changes", [] { return double(rays.changes.load()); }); // RayChange
+   Trace::RegisterValue("rt.min_smoothness", [] { return double(rays.smoothness_limit.load()); });
+   Trace::RegisterCounter("rt.blurred", &rays.blurred);
+   Trace::RegisterCounter("rt.undimmed", &rays.undimmed);
    Trace::RegisterValue("sr.game_taa", [] { return double(last_taa < RECENT_PRESENTS); });
    Trace::RegisterValue("sr.no_game_taa", [] { return double(last_no_taa < RECENT_PRESENTS); }); // Its own DLSS, or none
 }
@@ -1002,6 +1226,76 @@ const Setting SETTINGS[] = {
    },
 };
 
+// Not in the sandbox
+const Setting RAY_SETTINGS[] = {
+   {
+      .key = "FullSizeReflections",
+      .label = "Enhanced Ray Traced Reflections",
+      .tooltip = "Traces reflections for every pixel, without screen space reflections, and ambient occlusion no longer darkens them. Sharper and steadier, but slower. Hair, blood splashes and screens may be missing in reflections. Requires Ray Tracing enabled in the video settings.",
+      .category = "Effects",
+      .game_table = "Effects",
+      .default_value = false,
+      .source = Binding{&FullSizeReflections},
+      .live = true,
+   },
+   {
+      .key = "RoughReflections",
+      .label = "Reflections on Rough Surfaces",
+      .tooltip = "Adds ray traced reflections to rougher surfaces and blurs them by the roughness and the distance of what they reflect, instead of sharp ones as in the original game. Slower.",
+      .category = "Effects",
+      .game_table = "Effects",
+      .default_value = false,
+      .source = Binding{&RoughReflections},
+      .live = true,
+   },
+#if DEVELOPMENT
+   {
+      .key = "RTRayJitter",
+      .label = "RT Ray Jitter",
+      .tooltip = "Full resolution reflections start where the frame's jitter samples the surface. Off: the game's own, with the wrong sign horizontally. Not saved.",
+      .category = "Effects",
+      .game_table = "Effects",
+      .visibility = Settings::Visibility::Development,
+      .default_value = true,
+      .source = Binding{&RTRayJitter},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+   {
+      .key = "RTRayOffset",
+      .label = "RT Ray Offset",
+      .tooltip = "Full resolution reflections start closer to the surface. Off: the game's own distance, 1.7 cm per meter. Not saved.",
+      .category = "Effects",
+      .game_table = "Effects",
+      .visibility = Settings::Visibility::Development,
+      .default_value = true,
+      .source = Binding{&RTRayOffset},
+      .live = true,
+      .save_value = KeepDefault,
+   },
+#endif
+};
+
+std::optional<std::string> FullSizeReflectionsDisabled()
+{
+   return rays.variables ? std::optional<std::string>() : "Not available with this version of the game.";
+}
+
+std::optional<std::string> RoughReflectionsDisabled()
+{
+   // The shader is only known once the game has made it
+   if (last_traced < RECENT_PRESENTS && !rays.is_patched)
+      return "Not available with this version of the game.";
+   if (const std::optional<std::string> reason = FullSizeReflectionsDisabled())
+      return reason;
+   return FullSizeReflections != 0 ? std::optional<std::string>() : "Enable Enhanced Ray Traced Reflections first.";
+}
+
+const Settings::Compatibility::Rule RAY_RULES[] = {
+   {.id = "doom_eternal_full_size_reflections", .setting = "FullSizeReflections", .check = FullSizeReflectionsDisabled},
+   {.id = "doom_eternal_rough_reflections", .setting = "RoughReflections", .check = RoughReflectionsDisabled},
+};
+
 std::optional<std::string> VideoBoostDisabled()
 {
    return Settings::Get<bool>("VideoAutoHDREnable") ? std::optional<std::string>() : "Enable Video AutoHDR first.";
@@ -1026,6 +1320,11 @@ void Luma::Game::Init()
 
    Settings::Register(SETTINGS);
    Settings::Compatibility::Register(RULES);
+   if (!is_sandbox)
+   {
+      Settings::Register(RAY_SETTINGS);
+      Settings::Compatibility::Register(RAY_RULES);
+   }
    // Paper white is the user's, not the OS reference level
    Settings::SetDefault(Display::Keys::LINK_OS_WHITE_LEVEL, false);
    // The scene, its history, what's behind the water and glass, reflections, bloom, the particles' light and the post process' target. Core's patch of the
@@ -1033,11 +1332,15 @@ void Luma::Game::Init()
    Resources::Upgrade::SetRules({.formats = {DXGI_FORMAT_R11G11B10_FLOAT}, .misdeclared_storage_shaders = {std::begin(COPY_CS), std::end(COPY_CS)}, .size_filters = Resources::Upgrade::SizeFilters::All});
    for (const auto& [name, entry] : {std::pair{"DoomEternal_SRInputs", "inputs_cs"}, {"DoomEternal_SRMask", "mask_cs"}, {"DoomEternal_SRExposure", "exposure_cs"}, {"DoomEternal_SROutput", "output_cs"}, {"DoomEternal_SRScene", "scene_cs"}})
       Shaders::Files::AddCustom({.name = name, .file = "Luma_DoomEternal_SRInputs.hlsl", .target = "cs_5_0", .entry = entry});
-   for (const auto name : {"doom_eternal_canvas", "doom_eternal_motion_vectors", "doom_eternal_output", "doom_eternal_exposure", "doom_eternal_reactive", "doom_eternal_reactivity_even", "doom_eternal_reactivity_odd", "doom_eternal_before_blur", "doom_eternal_after_blur"})
+   Shaders::Files::AddCustom({.name = "DoomEternal_ReflectionsOcclusion", .file = "Luma_DoomEternal_ReflectionsOcclusion.hlsl", .target = "cs_5_0", .entry = "occlusion_cs"});
+   for (const auto& [name, entry] : {std::pair{"DoomEternal_ReflectionsBlurPrepare", "prepare_cs"}, {"DoomEternal_ReflectionsBlurShrink", "shrink_cs"}, {"DoomEternal_ReflectionsBlur", "blur_cs"}, {"DoomEternal_ReflectionsBlurResolve", "resolve_cs"}, {"DoomEternal_ReflectionsBlurResolveUndimmed", "resolve_undimmed_cs"}})
+      Shaders::Files::AddCustom({.name = name, .file = "Luma_DoomEternal_ReflectionsBlur.hlsl", .target = "cs_5_0", .entry = entry});
+   for (const auto name : {"doom_eternal_canvas", "doom_eternal_motion_vectors", "doom_eternal_output", "doom_eternal_exposure", "doom_eternal_reactive", "doom_eternal_reactivity_even", "doom_eternal_reactivity_odd", "doom_eternal_before_blur", "doom_eternal_after_blur",
+           "doom_eternal_undimmed_reflections", "doom_eternal_undimmed_mask", "doom_eternal_undimmed_occlusion", "doom_eternal_blur_signal", "doom_eternal_blur_surfaces", "doom_eternal_blur_planes", "doom_eternal_blurred_reflections", "doom_eternal_blurred_mask", "doom_eternal_blur_small_signal_0", "doom_eternal_blur_small_signal_1", "doom_eternal_blur_small_surfaces", "doom_eternal_blur_small_planes"})
       DB::RegisterRuntimeTexture(name, DB::Invalidation::SwapchainResize | DB::Invalidation::Idle);
 
    SetOptions(Options{
-      .patching = {.patch_sync = PatchScene},
+      .patching = {.patch_sync = PatchScene, .patch_ray_tracing = PatchRays},
       .swapchain = {.upgrade_buffer = true},
       // The final pass writes the game's code values, for a 2.2 display. It has scaled the scene by game / UI paper white (UI draw type 2).
       // The game's own HDR must stay off: its swapchain is PQ.
@@ -1067,6 +1370,7 @@ void Luma::Game::Init()
                                {REFRACTION_DOWNSAMPLE_MIPS_CS, RefractionDownsample<4>},
                                {DOF_DOWNSAMPLE_CS, DepthOfField},
                                {DOF_COMPOSITE_CS, DepthOfFieldComposite},
+                               {TRACED_COMPOSITE_CS, TracedComposite},
                                {TAA_PLAIN_CS, Taa},
                                {TAA_IDS_CS, Taa},
                                {NO_TAA_CS, NoTaa},
@@ -1097,7 +1401,8 @@ void Luma::Game::Init()
       {"AO CS", AO_CS},
       {"AO Temporal CS", AO_TEMPORAL_CS},
       {"Deferred Composite CS", DEFERRED_COMPOSITE_CS},
-      {"Deferred Composite RT CS", DEFERRED_COMPOSITE_RT_CS},
+      {"Deferred Composite RT CS", TRACED_COMPOSITE_CS},
+      {"Deferred Composite RT CS", SANDBOX_TRACED_COMPOSITE_CS},
       {"Reflections Upscale CS", REFLECTIONS_UPSCALE_CS},
       {"Motion Blur CS", MOTION_BLUR_CS},
       {"Screenshot", SCREENSHOT},
