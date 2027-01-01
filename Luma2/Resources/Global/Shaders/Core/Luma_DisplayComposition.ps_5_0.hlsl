@@ -428,7 +428,7 @@ float4 Compose(float4 pos)
 
 	// This case means the game currently doesn't have Luma custom shaders built in (fallback in case of problems), or has manually unloaded them
 	const bool modActive = LumaComposition.InputMode == 0;
-	if (!modActive)
+	[branch] if (!modActive)
 	{
 		// Native HDR10 PQ game output (Luma disabled/unloaded while presenting through Mirror swapchain)
 		if (LumaComposition.InputMode == 3)
@@ -574,7 +574,7 @@ float4 Compose(float4 pos)
 #endif
 
 	// Active mod with native HDR10 PQ input (POST_PROCESS_SPACE_TYPE == 3): decode PQ BT.2020 directly to linear scRGB units (1 = 80 nits)
-	if (POST_PROCESS_SPACE_TYPE == 3)
+	[branch] if (POST_PROCESS_SPACE_TYPE == 3)
 	{
 		if (HasStage(STAGE_DECODE))
 		{
@@ -588,7 +588,7 @@ float4 Compose(float4 pos)
 	}
 
 	// SDR: In this case, paper white (game and UI) would have been 1 (neutral for SDR), so we can ignore it if we want to
-	if (LumaSettings.DisplayMode <= 0)
+	[branch] if (LumaSettings.DisplayMode <= 0)
 	{
 		color.rgb = saturate(color.rgb);
 
@@ -628,7 +628,7 @@ float4 Compose(float4 pos)
 				if (HasStage(STAGE_GAMMA))
 					ColorGradingLUTTransferFunctionInOutCorrected(color.rgb, VANILLA_ENCODING_TYPE, GAMMA_CORRECTION_TYPE, true);
 			}
-			else if (GAMMA_CORRECTION_TYPE >= 2)
+			else [branch] if (GAMMA_CORRECTION_TYPE >= 2)
 			{
 				if (HasStage(STAGE_GAMMA))
 				{
@@ -703,7 +703,7 @@ float4 Compose(float4 pos)
 // The last stage, which can't be switched off: what the real buffer's format and color space take
 float4 EncodeOutput(float4 color)
 {
-	if (LumaComposition.OutputEncoding == 1) // HDR10: PQ BT.2020, 10000 nits at 1
+	[branch] if (LumaComposition.OutputEncoding == 1) // HDR10: PQ BT.2020, 10000 nits at 1
 	{
 		color.rgb = Linear_to_PQ(max(BT709_To_BT2020(color.rgb) * (sRGB_WhiteLevelNits / HDR10_MaxWhiteNits), 0.0), GCT_POSITIVE);
 	}

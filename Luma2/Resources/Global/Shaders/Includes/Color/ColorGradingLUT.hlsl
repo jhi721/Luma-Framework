@@ -399,25 +399,25 @@ float4 PerceptualLerp(float4 colorA, float4 colorB, float alpha, float gamma = D
 // otherwise we run the non mirrored version that is more optimized but might have worse or broken results.
 float3 ColorGradingLUTTransferFunctionIn(float3 col, uint transferFunction, bool mirrored = true)
 {
-  if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_SRGB)
+  [branch] if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_SRGB)
   {
     return linear_to_sRGB_gamma(col, mirrored ? GCT_MIRROR : GCT_NONE);
   }
-  else if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_GAMMA_2_2)
+  else [branch] if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_GAMMA_2_2)
   {
     return linear_to_gamma(col, mirrored ? GCT_MIRROR : GCT_NONE);
   }
-  else if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_PQ)
+  else [branch] if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_PQ)
   {
     return Linear_to_PQ(col, mirrored ? GCT_MIRROR : GCT_NONE);
   }
   // Note that this isn't completely mirrored with "ColorGradingLUTTransferFunctionOut" and thus is "lossy"
-  else if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_SRGB_WITH_GAMMA_2_2_BY_CHANNEL_CORRECTION_LUMINANCE)
+  else [branch] if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_SRGB_WITH_GAMMA_2_2_BY_CHANNEL_CORRECTION_LUMINANCE)
   {
     float3 gammaCorrectedColor = gamma_sRGB_to_linear(linear_to_gamma(col, mirrored ? GCT_MIRROR : GCT_NONE), mirrored ? GCT_MIRROR : GCT_NONE);
     return linear_to_sRGB_gamma(RestoreLuminance(col, gammaCorrectedColor), mirrored ? GCT_MIRROR : GCT_NONE);
   }
-  else if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_SRGB_WITH_GAMMA_2_2_BY_LUMINANCE_CORRECTION_LUMINANCE)
+  else [branch] if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_SRGB_WITH_GAMMA_2_2_BY_LUMINANCE_CORRECTION_LUMINANCE)
   {
     return float3(0.5, 0, 0.5); // Unsupported (return purple)
   }
@@ -429,35 +429,38 @@ float3 ColorGradingLUTTransferFunctionIn(float3 col, uint transferFunction, bool
 // Decode.
 float3 ColorGradingLUTTransferFunctionOut(float3 col, uint transferFunction, bool mirrored = true)
 {
-  if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_PQ)
+  const int clampType = mirrored ? GCT_MIRROR : GCT_NONE;
+  float3 result;
+  [branch] if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_PQ)
   {
-    return PQ_to_Linear(col, mirrored ? GCT_MIRROR : GCT_NONE);
+    result = PQ_to_Linear(col, clampType);
   }
-	float3 rawColor = gamma_sRGB_to_linear(col, mirrored ? GCT_MIRROR : GCT_NONE); // sRGB color (not necessarily "raw")
-	float3 colorGammaCorrectedByChannel = gamma_to_linear(col, mirrored ? GCT_MIRROR : GCT_NONE); // 2.2 color (not necessarily "gamma corrected")
-	float luminanceGammaCorrected = gamma_to_linear(linear_to_sRGB_gamma(GetLuminance(rawColor), GCT_POSITIVE).x, GCT_POSITIVE).x;
-	float3 colorGammaCorrectedByLuminance = RestoreLuminance(rawColor, luminanceGammaCorrected);
-  if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_SRGB)
+  else [branch] if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_SRGB)
   {
-    return rawColor;
+    result = gamma_sRGB_to_linear(col, clampType);
   }
-  else if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_GAMMA_2_2)
+  else [branch] if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_GAMMA_2_2)
   {
-    return colorGammaCorrectedByChannel;
+    result = gamma_to_linear(col, clampType);
   }
-  else if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_SRGB_WITH_GAMMA_2_2_BY_CHANNEL_CORRECTION_LUMINANCE)
+  else
   {
-    return RestoreLuminance(rawColor, colorGammaCorrectedByChannel);
+    const float3 rawColor = gamma_sRGB_to_linear(col, clampType); // sRGB color (not necessarily "raw")
+    [branch] if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_SRGB_WITH_GAMMA_2_2_BY_CHANNEL_CORRECTION_LUMINANCE)
+    {
+      result = RestoreLuminance(rawColor, gamma_to_linear(col, clampType));
+    }
+    else
+    {
+      const float luminanceGammaCorrected = gamma_to_linear(linear_to_sRGB_gamma(GetLuminance(rawColor), GCT_POSITIVE).x, GCT_POSITIVE).x;
+      result = RestoreLuminance(rawColor, luminanceGammaCorrected);
+      [branch] if (transferFunction != LUT_EXTRAPOLATION_TRANSFER_FUNCTION_SRGB_WITH_GAMMA_2_2_BY_LUMINANCE_CORRECTION_LUMINANCE)
+      {
+        result = RestoreHueAndChrominance(result, gamma_to_linear(col, clampType), 0.0, 1.0);
+      }
+    }
   }
-  else if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_SRGB_WITH_GAMMA_2_2_BY_LUMINANCE_CORRECTION_LUMINANCE)
-  {
-    return colorGammaCorrectedByLuminance;
-  }
-  else //if (transferFunction == LUT_EXTRAPOLATION_TRANSFER_FUNCTION_SRGB_WITH_GAMMA_2_2_BY_LUMINANCE_CORRECTION_LUMINANCE_AND_GAMMA_2_2_BY_CHANNEL_CORRECTION_CHROMA)
-  {
-    return RestoreHueAndChrominance(colorGammaCorrectedByLuminance, colorGammaCorrectedByChannel, 0.0, 1.0);
-  }
-  return 0; // Possibly avoids warnings
+  return result;
 }
 
 // Use the LUT input transfer function within 0-1 and the LUT output transfer function beyond 0-1 (e.g. sRGB to gamma 2.2),
@@ -491,8 +494,13 @@ float3 ColorGradingLUTTransferFunctionOutCorrected(float3 col, uint transferFunc
 {
   if (transferFunctionIn != transferFunctionOut)
   {
-    float3 reEncodedColor = ColorGradingLUTTransferFunctionOut(col, transferFunctionIn, true);
-    float3 colorInExcess = reEncodedColor - saturate(reEncodedColor);
+    float3 colorInExcess = 0.0;
+    // sRGB and gamma 2.2 decode 0-1 to 0-1, without any excess
+    [branch] if (transferFunctionIn > LUT_EXTRAPOLATION_TRANSFER_FUNCTION_GAMMA_2_2 || any(col != saturate(col)))
+    {
+      float3 reEncodedColor = ColorGradingLUTTransferFunctionOut(col, transferFunctionIn, true);
+      colorInExcess = reEncodedColor - saturate(reEncodedColor);
+    }
     return ColorGradingLUTTransferFunctionOut(saturate(col), transferFunctionOut, false) + colorInExcess;
   }
   return ColorGradingLUTTransferFunctionOut(col, transferFunctionOut, true);
