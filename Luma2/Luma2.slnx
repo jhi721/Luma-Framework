@@ -29,6 +29,9 @@
   </Folder>
   <Folder Name="/Games/">
     <Project Path="Source/Games/Arkham Engine/Arkham Engine.vcxproj" Id="6759e461-5ed5-49cb-9676-72157f81db41" />
+    <Project Path="Source/Games/Assassin's Creed Valhalla/Assassin's Creed Valhalla.vcxproj" Id="c3e7a1d4-6b58-4f92-8d0e-27b95f41ca63">
+      <Build Solution="*|Win32" Project="false" />
+    </Project>
     <Project Path="Source/Games/DOOM 2016/DOOM 2016.vcxproj" Id="8b23351f-2865-5151-a77a-3eb8effe1a37">
       <Build Solution="*|Win32" Project="false" />
     </Project>

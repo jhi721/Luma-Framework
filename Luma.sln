@@ -203,8 +203,6 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Sunset Overdrive", "Source\
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Yakuza 0 DC and Kiwami", "Source\Games\Yakuza 0 DC and Kiwami\Yakuza 0 DC and Kiwami.vcxproj", "{6F2DA762-9ED2-4F8E-B2E7-FB34A005B430}"
 EndProject
-Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Assassin's Creed Valhalla", "Source\Games\Assassin's Creed Valhalla\Assassin's Creed Valhalla.vcxproj", "{4CFD5CEE-318B-4673-9383-30BD1EA47201}"
-EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "NieR Replicant", "Source\Games\NieR Replicant\NieR Replicant.vcxproj", "{D7DCEC3D-3209-4370-8CED-8CF6A4D34D78}"
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Dead Space Trilogy", "Source\Games\Dead Space Trilogy\Dead Space Trilogy.vcxproj", "{AA27A595-817A-4C5A-A9C9-BF0885FDDD97}"
@@ -1392,18 +1390,6 @@ Global
 		{6F2DA762-9ED2-4F8E-B2E7-FB34A005B430}.Test-Release|Win32.ActiveCfg = Test-Release|x64
 		{6F2DA762-9ED2-4F8E-B2E7-FB34A005B430}.Test-Release|x64.ActiveCfg = Test-Release|x64
 		{6F2DA762-9ED2-4F8E-B2E7-FB34A005B430}.Test-Release|x64.Build.0 = Test-Release|x64
-		{4CFD5CEE-318B-4673-9383-30BD1EA47201}.Development-Debug|Win32.ActiveCfg = Development-Debug|x64
-		{4CFD5CEE-318B-4673-9383-30BD1EA47201}.Development-Debug|x64.ActiveCfg = Development-Debug|x64
-		{4CFD5CEE-318B-4673-9383-30BD1EA47201}.Development-Debug|x64.Build.0 = Development-Debug|x64
-		{4CFD5CEE-318B-4673-9383-30BD1EA47201}.Development-Release|Win32.ActiveCfg = Development-Release|x64
-		{4CFD5CEE-318B-4673-9383-30BD1EA47201}.Development-Release|x64.ActiveCfg = Development-Release|x64
-		{4CFD5CEE-318B-4673-9383-30BD1EA47201}.Development-Release|x64.Build.0 = Development-Release|x64
-		{4CFD5CEE-318B-4673-9383-30BD1EA47201}.Publishing-Release|Win32.ActiveCfg = Publishing-Release|x64
-		{4CFD5CEE-318B-4673-9383-30BD1EA47201}.Publishing-Release|x64.ActiveCfg = Publishing-Release|x64
-		{4CFD5CEE-318B-4673-9383-30BD1EA47201}.Publishing-Release|x64.Build.0 = Publishing-Release|x64
-		{4CFD5CEE-318B-4673-9383-30BD1EA47201}.Test-Release|Win32.ActiveCfg = Test-Release|x64
-		{4CFD5CEE-318B-4673-9383-30BD1EA47201}.Test-Release|x64.ActiveCfg = Test-Release|x64
-		{4CFD5CEE-318B-4673-9383-30BD1EA47201}.Test-Release|x64.Build.0 = Test-Release|x64
 		{D7DCEC3D-3209-4370-8CED-8CF6A4D34D78}.Development-Debug|Win32.ActiveCfg = Development-Debug|x64
 		{D7DCEC3D-3209-4370-8CED-8CF6A4D34D78}.Development-Debug|x64.ActiveCfg = Development-Debug|x64
 		{D7DCEC3D-3209-4370-8CED-8CF6A4D34D78}.Development-Debug|x64.Build.0 = Development-Debug|x64
@@ -1570,7 +1556,6 @@ Global
 		{3A6C5692-A5DE-46AE-8E7A-1838642DDC30} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{EA17BA10-38EA-4D6C-845B-B72286F8AC2E} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{6F2DA762-9ED2-4F8E-B2E7-FB34A005B430} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
-		{4CFD5CEE-318B-4673-9383-30BD1EA47201} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{D7DCEC3D-3209-4370-8CED-8CF6A4D34D78} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{91112BB7-C826-49EB-9490-9628C62ABE19} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{6D23E08D-8EF6-412F-B6AD-2A780268F002} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
