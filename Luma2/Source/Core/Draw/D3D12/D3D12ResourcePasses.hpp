@@ -38,6 +38,7 @@ struct PassInputs
 
 inline constexpr size_t MAX_PASS_CONSTANTS = 48;
 inline constexpr size_t MAX_PASS_TEXTURES = 16;
+inline constexpr size_t MAX_PASS_TARGETS = 4;
 inline constexpr D3D12_RENDER_TARGET_BLEND_DESC OPAQUE_BLEND = {.SrcBlend = D3D12_BLEND_ONE,
    .DestBlend = D3D12_BLEND_ZERO,
    .BlendOp = D3D12_BLEND_OP_ADD,
@@ -56,6 +57,7 @@ struct ResourcePass
    uint64_t pixel_shader = 0;
    PassInputs inputs;
    PassTarget target;
+   std::span<const PassTarget> more_targets; // SV_Target1 and on, up to MAX_PASS_TARGETS in all, with the same `blend`
    Math::uint2 viewport_size;
    uint32_t vertex_count = 4; // 4: a strip; 3: one triangle
    D3D12_RENDER_TARGET_BLEND_DESC blend = OPAQUE_BLEND;
@@ -70,7 +72,7 @@ struct ResourceDispatch
    Math::uint2 groups;
 };
 
-// False, recording nothing, while Luma is off, a shader isn't compiled or the device refuses an object
+// False, recording nothing, while Luma is off, the pass isn't valid, a shader isn't compiled or the device refuses an object
 bool DrawResources(ID3D12GraphicsCommandList* command_list, const ResourcePass& pass);
 bool DispatchResources(ID3D12GraphicsCommandList* command_list, const ResourceDispatch& pass);
 } // namespace D3D12

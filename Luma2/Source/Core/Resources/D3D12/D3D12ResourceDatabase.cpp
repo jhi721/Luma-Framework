@@ -903,7 +903,7 @@ ID3D12DescriptorHeap* D3D12::GetBoundHeap(ID3D12GraphicsCommandList* command_lis
 }
 
 namespace {
-ID3D12Resource* FindBoundSRV(ID3D12GraphicsCommandList* command_list, ShaderStage stage, UINT slot)
+ID3D12Resource* FindBoundSRV(ID3D12GraphicsCommandList* command_list, ShaderStage stage, UINT slot, UINT space)
 {
    const CommandListBindingState* bindings = GetCommandListBindings(command_list);
    const bool compute = stage == ShaderStage::Compute;
@@ -916,7 +916,7 @@ ID3D12Resource* FindBoundSRV(ID3D12GraphicsCommandList* command_list, ShaderStag
       const auto& param = params[p];
       if (!VisibilityMatches(param.visibility, stage))
          continue;
-      if (param.type == D3D12_ROOT_PARAMETER_TYPE_SRV && param.space == 0 && param.shader_register == slot && args[p].kind == RootArg::Kind::Descriptor)
+      if (param.type == D3D12_ROOT_PARAMETER_TYPE_SRV && param.space == space && param.shader_register == slot && args[p].kind == RootArg::Kind::Descriptor)
       {
          if (const std::optional<Descriptors::D3D12::ResourceInfo> info = Descriptors::D3D12::FindBuffer(args[p].value))
             return ResolveActiveResource(info->resource);
@@ -925,7 +925,7 @@ ID3D12Resource* FindBoundSRV(ID3D12GraphicsCommandList* command_list, ShaderStag
       {
          for (const auto& range : param.ranges)
          {
-            if (range.RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SRV || range.RegisterSpace != 0)
+            if (range.RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SRV || range.RegisterSpace != space)
                continue;
             if (slot >= range.BaseShaderRegister && (range.NumDescriptors == UINT_MAX || slot < range.BaseShaderRegister + range.NumDescriptors))
             {
@@ -974,7 +974,7 @@ struct BoundCBuffer
    uint32_t size = 0; // A root CBV only records its address.
 };
 
-std::optional<BoundCBuffer> FindBoundCBuffer(ID3D12GraphicsCommandList* command_list, ShaderStage stage, UINT slot)
+std::optional<BoundCBuffer> FindBoundCBuffer(ID3D12GraphicsCommandList* command_list, ShaderStage stage, UINT slot, UINT space)
 {
    const CommandListBindingState* bindings = GetCommandListBindings(command_list);
    const bool compute = stage == ShaderStage::Compute;
@@ -987,14 +987,14 @@ std::optional<BoundCBuffer> FindBoundCBuffer(ID3D12GraphicsCommandList* command_
       const auto& param = params[p];
       if (!VisibilityMatches(param.visibility, stage))
          continue;
-      if (param.type == D3D12_ROOT_PARAMETER_TYPE_CBV && param.space == 0 && param.shader_register == slot && args[p].kind == RootArg::Kind::Descriptor &&
+      if (param.type == D3D12_ROOT_PARAMETER_TYPE_CBV && param.space == space && param.shader_register == slot && args[p].kind == RootArg::Kind::Descriptor &&
          args[p].value != 0)
          return BoundCBuffer{args[p].value, 0};
       if (param.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE && args[p].kind == RootArg::Kind::Table && args[p].value != 0)
       {
          for (const auto& range : param.ranges)
          {
-            if (range.RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV || range.RegisterSpace != 0)
+            if (range.RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV || range.RegisterSpace != space)
                continue;
             if (slot >= range.BaseShaderRegister && (range.NumDescriptors == UINT_MAX || slot < range.BaseShaderRegister + range.NumDescriptors))
             {
@@ -1010,11 +1010,11 @@ std::optional<BoundCBuffer> FindBoundCBuffer(ID3D12GraphicsCommandList* command_
 }
 } // namespace
 
-bool ReadBoundCBuffer(ID3D12GraphicsCommandList* command_list, ShaderStage stage, UINT slot, std::span<std::byte> destination)
+bool ReadBoundCBuffer(ID3D12GraphicsCommandList* command_list, ShaderStage stage, UINT slot, std::span<std::byte> destination, UINT space)
 {
    if (!command_list || destination.empty())
       return false;
-   const std::optional<BoundCBuffer> bound = FindBoundCBuffer(command_list, stage, slot);
+   const std::optional<BoundCBuffer> bound = FindBoundCBuffer(command_list, stage, slot, space);
    if (!bound || bound->address == 0)
       return false;
    if (bound->size != 0 && bound->size < destination.size())
@@ -1149,9 +1149,10 @@ void TagResource(ID3D12GraphicsCommandList* command_list, uint64_t name_hash, Ta
       TagResource(command_list, name_hash, texture->resource, texture->state, tag);
 }
 
-ID3D12Resource* TagBoundSRV(ID3D12GraphicsCommandList* command_list, ShaderStage stage, UINT slot, uint64_t name_hash, Tag tag, std::optional<D3D12_RESOURCE_STATES> state)
+ID3D12Resource* TagBoundSRV(ID3D12GraphicsCommandList* command_list, ShaderStage stage, UINT slot, uint64_t name_hash, Tag tag, std::optional<D3D12_RESOURCE_STATES> state,
+   UINT space)
 {
-   return TagFound(command_list, name_hash, FindBoundSRV(command_list, stage, slot), state.value_or(GetShaderReadState(stage)), tag);
+   return TagFound(command_list, name_hash, FindBoundSRV(command_list, stage, slot, space), state.value_or(GetShaderReadState(stage)), tag);
 }
 
 ID3D12Resource* TagBoundRTV(ID3D12GraphicsCommandList* command_list, UINT slot, uint64_t name_hash, Tag tag, std::optional<D3D12_RESOURCE_STATES> state)

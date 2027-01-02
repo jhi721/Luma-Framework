@@ -55,7 +55,8 @@ struct PipelineEntry
    uint64_t name = 0;
    std::shared_ptr<const Shaders::CompiledShader> vertex_shader;
    std::shared_ptr<const Shaders::CompiledShader> shader;
-   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+   uint32_t target_count = 0;
+   std::array<DXGI_FORMAT, MAX_PASS_TARGETS> formats = {}; // Of the targets
    D3D12_RENDER_TARGET_BLEND_DESC blend = {};
    ComPtr<ID3D12PipelineState> object; // Null when the device refused it: not tried again until the shader changes
 };
@@ -65,7 +66,7 @@ struct DeviceState
    std::mutex mutex; // Never held with another of Luma's draw caches'
    std::vector<RootEntry> roots;
    std::vector<PipelineEntry> pipelines;
-   ComPtr<ID3D12DescriptorHeap> rtv_heap; // One descriptor, read when the list binds it
+   ComPtr<ID3D12DescriptorHeap> rtv_heap; // MAX_PASS_TARGETS descriptors, read when the list binds them
 };
 
 std::shared_ptr<const Shaders::CompiledShader> GetCompiled(ID3D12Device* device, uint64_t name_hash)
@@ -146,12 +147,12 @@ ComPtr<ID3D12PipelineState> CreatePipeline(ID3D12Device* device, const PipelineE
       desc.pRootSignature = entry.root_signature;
       desc.VS = {entry.vertex_shader->bytecode.data(), entry.vertex_shader->bytecode.size()};
       desc.PS = {entry.shader->bytecode.data(), entry.shader->bytecode.size()};
-      desc.BlendState.RenderTarget[0] = entry.blend;
+      desc.BlendState.RenderTarget[0] = entry.blend; // Of all the targets: IndependentBlendEnable is off
       desc.SampleMask = UINT_MAX;
       desc.RasterizerState = {.FillMode = D3D12_FILL_MODE_SOLID, .CullMode = D3D12_CULL_MODE_NONE, .DepthClipEnable = TRUE};
       desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-      desc.NumRenderTargets = 1;
-      desc.RTVFormats[0] = entry.format;
+      desc.NumRenderTargets = entry.target_count;
+      std::ranges::copy(entry.formats, desc.RTVFormats);
       desc.SampleDesc = {1, 0};
       result = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&object));
    }
@@ -167,8 +168,8 @@ ComPtr<ID3D12PipelineState> CreatePipeline(ID3D12Device* device, const PipelineE
 ComPtr<ID3D12PipelineState> GetPipeline(ID3D12Device* device, DeviceState& state, PipelineEntry&& wanted)
 {
    const auto same_pass = [&](const PipelineEntry& entry) {
-      return entry.root_signature == wanted.root_signature && entry.vertex_name == wanted.vertex_name && entry.name == wanted.name && entry.format == wanted.format &&
-         std::memcmp(&entry.blend, &wanted.blend, sizeof(entry.blend)) == 0;
+      return entry.root_signature == wanted.root_signature && entry.vertex_name == wanted.vertex_name && entry.name == wanted.name &&
+         entry.target_count == wanted.target_count && entry.formats == wanted.formats && std::memcmp(&entry.blend, &wanted.blend, sizeof(entry.blend)) == 0;
    };
    auto found = std::ranges::find_if(state.pipelines, same_pass);
    if (found != state.pipelines.end() && found->shader == wanted.shader && found->vertex_shader == wanted.vertex_shader)
@@ -268,8 +269,9 @@ void RestoreAfterPass(ID3D12GraphicsCommandList* command_list)
 
 bool DrawResources(ID3D12GraphicsCommandList* command_list, const ResourcePass& pass)
 {
-   const bool has_target = pass.target.handle.ptr != 0 || pass.target.texture.resource != nullptr;
-   if (!command_list || !has_target || !AreValid(pass.inputs, 0) || !Settings::IsEnabled() || command_list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+   const auto is_bindable = [](const PassTarget& target) { return target.handle.ptr != 0 || target.texture.resource != nullptr; };
+   if (!command_list || !is_bindable(pass.target) || pass.more_targets.size() >= MAX_PASS_TARGETS || !std::ranges::all_of(pass.more_targets, is_bindable) ||
+      !AreValid(pass.inputs, 0) || !Settings::IsEnabled() || command_list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
       return false;
    Hooks::Scope::Guard scope;
    ComPtr<ID3D12Device> device;
@@ -285,20 +287,27 @@ bool DrawResources(ID3D12GraphicsCommandList* command_list, const ResourcePass& 
    ID3D12RootSignature* const root_signature = GetRoot(device.Get(), *state, GetRootKey(pass.inputs, 0, false));
    if (!root_signature)
       return false;
-   const DXGI_FORMAT format = GetFormat(pass.target.texture);
+   std::array<const PassTarget*, MAX_PASS_TARGETS> targets = {&pass.target};
+   uint32_t target_count = 1;
+   for (const PassTarget& target : pass.more_targets)
+      targets[target_count++] = &target;
+   std::array<DXGI_FORMAT, MAX_PASS_TARGETS> formats = {};
+   for (uint32_t i = 0; i < target_count; i++)
+      formats[i] = GetFormat(targets[i]->texture);
    const ComPtr<ID3D12PipelineState> pipeline = GetPipeline(device.Get(), *state,
       {.root_signature = root_signature,
          .vertex_name = pass.vertex_shader,
          .name = pass.pixel_shader,
          .vertex_shader = std::move(vertex_shader),
          .shader = std::move(pixel_shader),
-         .format = format,
+         .target_count = target_count,
+         .formats = formats,
          .blend = pass.blend});
    if (!pipeline || !Retain(command_list, root_signature) || !Retain(command_list, pipeline.Get()))
       return false;
    if (!state->rtv_heap)
    {
-      const D3D12_DESCRIPTOR_HEAP_DESC desc = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+      const D3D12_DESCRIPTOR_HEAP_DESC desc = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, UINT(MAX_PASS_TARGETS), D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
       if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&state->rtv_heap))))
          return false;
    }
@@ -306,15 +315,20 @@ bool DrawResources(ID3D12GraphicsCommandList* command_list, const ResourcePass& 
    if (!descriptors)
       return false;
 
-   D3D12_CPU_DESCRIPTOR_HANDLE target = pass.target.handle;
-   if (!target.ptr)
+   std::array<D3D12_CPU_DESCRIPTOR_HANDLE, MAX_PASS_TARGETS> handles = {};
+   const UINT rtv_increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+   for (uint32_t i = 0; i < target_count; i++)
    {
-      target = state->rtv_heap->GetCPUDescriptorHandleForHeapStart();
-      D3D12_RENDER_TARGET_VIEW_DESC desc = {format, D3D12_RTV_DIMENSION_TEXTURE2D};
-      desc.Texture2D.MipSlice = pass.target.texture.first_mip;
-      device->CreateRenderTargetView(pass.target.texture.resource, &desc, target);
+      handles[i] = targets[i]->handle;
+      if (handles[i].ptr)
+         continue;
+      const PassTexture& texture = targets[i]->texture;
+      handles[i] = {state->rtv_heap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(i) * rtv_increment};
+      D3D12_RENDER_TARGET_VIEW_DESC desc = {formats[i], D3D12_RTV_DIMENSION_TEXTURE2D};
+      desc.Texture2D.MipSlice = texture.first_mip;
+      device->CreateRenderTargetView(texture.resource, &desc, handles[i]);
    }
-   command_list->OMSetRenderTargets(1, &target, FALSE, nullptr);
+   command_list->OMSetRenderTargets(target_count, handles.data(), FALSE, nullptr);
    lock.unlock();
 
    if (descriptors->own_heap)

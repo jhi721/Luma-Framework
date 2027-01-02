@@ -164,8 +164,9 @@ D3D11::EntryResource FindResource(ID3D11Device* device, uint64_t name_hash);
 void TagResource(ID3D12GraphicsCommandList* command_list, uint64_t name_hash, ID3D12Resource* resource, D3D12_RESOURCE_STATES state, Tag tag = Tag::Reference);
 // Tags the entry's managed texture after a pass writes it, using its tracked state.
 void TagResource(ID3D12GraphicsCommandList* command_list, uint64_t name_hash, Tag tag = Tag::Reference);
+// `space`: the register space of `slot`
 ID3D12Resource* TagBoundSRV(ID3D12GraphicsCommandList* command_list, ShaderStage stage, UINT slot, uint64_t name_hash, Tag tag = Tag::Reference,
-   std::optional<D3D12_RESOURCE_STATES> state = std::nullopt);
+   std::optional<D3D12_RESOURCE_STATES> state = std::nullopt, UINT space = 0);
 ID3D12Resource* TagBoundRTV(ID3D12GraphicsCommandList* command_list, UINT slot, uint64_t name_hash, Tag tag = Tag::Reference,
    std::optional<D3D12_RESOURCE_STATES> state = std::nullopt);
 ID3D12Resource* TagBoundDSV(ID3D12GraphicsCommandList* command_list, uint64_t name_hash, Tag tag = Tag::Reference,
@@ -177,8 +178,8 @@ std::optional<D3D12::Texture> FindTexture(ID3D12Device* device, uint64_t name_ha
 D3D12::EntryResource FindResource(ID3D12Device* device, uint64_t name_hash);
 // The state of Luma's own texture for the entry, after a pass of the caller's moved it
 void SetState(ID3D12Device* device, uint64_t name_hash, D3D12_RESOURCE_STATES state);
-// The constant buffer bound at `slot` (space 0) of `stage`, read from its mapped upload heap. False if it isn't one Luma can read.
-bool ReadBoundCBuffer(ID3D12GraphicsCommandList* command_list, ShaderStage stage, UINT slot, std::span<std::byte> destination);
+// The constant buffer bound at `slot` of `stage`, in register space `space`, read from its mapped upload heap. False if it isn't one Luma can read.
+bool ReadBoundCBuffer(ID3D12GraphicsCommandList* command_list, ShaderStage stage, UINT slot, std::span<std::byte> destination, UINT space = 0);
 } // namespace Database
 } // namespace Resources
 } // namespace Luma
