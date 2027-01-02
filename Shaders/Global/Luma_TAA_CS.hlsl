@@ -346,12 +346,6 @@
 #ifndef TAA_REACTIVE
 #define TAA_REACTIVE (TAA_QUALITY >= 1)
 #endif
-// The clip box shrinks towards the pixel's own color by its mask times this. The min/max box of a thin lit feature
-// (a laser beam) reaches its dark neighbors, so it kept the dark history of a light that just turned on; AMD FSR 3.1's
-// box (Gaussian weighted mean and deviation, scaled 3 -> 1 by the mask) stays around the center. 0 disables.
-#ifndef TAA_REACTIVE_BOX_SHRINK
-#define TAA_REACTIVE_BOX_SHRINK 1.0
-#endif
 #ifndef TAA_REACTIVE_MAX
 #define TAA_REACTIVE_MAX 0.9
 #endif
@@ -942,14 +936,9 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID, uint3 group_id : SV_Gr
       }
    }
 #endif
-   float3 box_min = 0.5 * (min_3x3 + min_cross);
-   float3 box_max = 0.5 * (max_3x3 + max_cross);
+   const float3 box_min = 0.5 * (min_3x3 + min_cross);
+   const float3 box_max = 0.5 * (max_3x3 + max_cross);
    const float3 box_average = 0.5 * (sum_3x3 / 9.0 + sum_cross / 5.0);
-   [branch] if (TAA_REACTIVE_BOX_SHRINK > 0.0 && reactive_center > 0.0)
-   {
-      box_min = lerp(box_min, current, saturate(reactive_center * TAA_REACTIVE_BOX_SHRINK));
-      box_max = lerp(box_max, current, saturate(reactive_center * TAA_REACTIVE_BOX_SHRINK));
-   }
    float max_history_weight = TAA_MAX_HISTORY_WEIGHT * (1.0 - min(reactive, TAA_REACTIVE_MAX));
    // Clipping into the current neighborhood also removes the bicubic's ringing.
    const float3 clip_target = clamp(box_average, box_min, box_max);
