@@ -123,6 +123,12 @@ uint64_t GetShaderHash(const SettingsData& settings)
    return shaders[std::min(settings.luma_taa_quality, QUALITY_COUNT - 1)];
 }
 
+std::array<uint64_t, 3> GetShaderHashes(uint32_t quality)
+{
+   const uint32_t index = std::min(quality, QUALITY_COUNT - 1);
+   return {NATIVE_SHADERS[index], UPSCALE_SHADERS[index], DYNAMIC_SHADERS[index]};
+}
+
 int ComputeJitterPhases(const SettingsData& settings)
 {
    if (!IsUpscaling(settings))

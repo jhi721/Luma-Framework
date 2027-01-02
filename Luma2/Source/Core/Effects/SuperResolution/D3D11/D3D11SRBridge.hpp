@@ -44,6 +44,8 @@ bool Init(State& state, ID3D11Device*)
    return Initialize(state, Kind);
 }
 
+// For when no provider of the helper is selected. Releases the textures of both processes, so the next draw needs another Prepare. Never waits.
+void ReleaseTextures(Session& session);
 void Deinit(State& state);
 void ReleaseResources(State& state);
 bool UpdateSettings(State& state, ID3D11DeviceContext* context, const SettingsData& settings);

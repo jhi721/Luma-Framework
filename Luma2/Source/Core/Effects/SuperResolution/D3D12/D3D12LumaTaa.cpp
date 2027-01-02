@@ -15,20 +15,13 @@
 
 namespace Luma::Effects::SR::D3D12::LumaTaa {
 namespace {
+using Hooks::Lifetime::D3D12::Retain;
 using Microsoft::WRL::ComPtr;
 using namespace SR::LumaTaa;
 namespace DB = ::Luma::Resources::Database;
 namespace Format = Utils::Format::DXGI;
 constexpr auto READ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 constexpr auto WRITE = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-
-// The list keeps the object alive until it has executed
-bool Retain(ID3D12GraphicsCommandList* command_list, IUnknown* object)
-{
-   Hooks::Lifetime::D3D12::RetainedObject retained;
-   Hooks::Lifetime::D3D12::Replace(retained, ComPtr<IUnknown>(object));
-   return Hooks::Lifetime::D3D12::Reference(command_list, retained) != nullptr;
-}
 
 bool CreateRootSignature(ID3D12Device* device, ComPtr<ID3D12RootSignature>& root_signature)
 {

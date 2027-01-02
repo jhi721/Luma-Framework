@@ -27,6 +27,7 @@ struct Request
    SettingsData settings; // Without those that only one provider has
    std::array<Input, INPUT_BINDINGS<int>.size()> inputs; // As they are for a texture the game didn't give
    uint32_t context_type = 0; // D3D11_DEVICE_CONTEXT_TYPE or D3D12_COMMAND_LIST_TYPE
+   bool has_stream = false; // D3D12::SRBridge::CommandStream: without one the 64 bit helper refuses the list
 
    bool operator==(const Request&) const = default;
 };

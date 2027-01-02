@@ -5,19 +5,15 @@
 #include <cmath>
 #include <cstdio>
 #include <format>
-#include <fstream>
-#include <iterator>
-#include <mutex>
 #include <string>
-#include <string_view>
 
 #include <DirectXPackedVector.h>
 #include <d3dcompiler.h>
-#include <tlhelp32.h>
+#include <pdh.h>
 
 // The session's insides are in its source
 #include "Effects/SuperResolution/D3D11/D3D11SRBridge.cpp"
-#include "System/Modules.hpp"
+#include "Common.hpp"
 
 using namespace Luma::Effects::SR;
 using Microsoft::WRL::ComPtr;
@@ -25,65 +21,11 @@ using Microsoft::WRL::ComPtr;
 // ---- Core's services ----
 
 namespace {
-int failures = 0;
-bool is_wine = false;
 // WARP crashes in its own compiler with a shader of FSR 3 for D3D12
 Type tested = Type::Fsr3;
-std::mutex log_mutex; // A helper that ends is logged from a thread of its own
-std::string game_log;
 Luma::Shaders::D3D11::Live copy_depth;
 
-#define CHECK(condition) Check(bool(condition), #condition, __LINE__)
-
-void Check(bool condition, const char* text, int line)
-{
-   std::printf("%s %s (line %d)\n", condition ? "  ok  " : "FAILED", text, line);
-   failures += condition ? 0 : 1;
-}
-
-void ClearLog()
-{
-   const std::scoped_lock lock(log_mutex);
-   game_log.clear();
-}
-
-bool HasLogged(std::string_view text)
-{
-   const std::scoped_lock lock(log_mutex);
-   return game_log.contains(text);
-}
 } // namespace
-
-void Luma::Log::Write(Level level, std::string_view message)
-{
-   std::printf("log %d: %.*s\n", int(level), int(message.size()), message.data());
-   const std::scoped_lock lock(log_mutex);
-   game_log.append(message).append("\n");
-}
-
-std::filesystem::path Luma::System::Modules::GetSelfDirectory()
-{
-   wchar_t path[MAX_PATH];
-   GetModuleFileNameW(nullptr, path, MAX_PATH);
-   return std::filesystem::path(path).parent_path();
-}
-
-std::string ReadHelperLog()
-{
-   std::ifstream file(Luma::System::Modules::GetSelfDirectory() / L"Luma-Upscaler.log");
-   return std::string(std::istreambuf_iterator<char>(file), {});
-}
-
-namespace Luma::Notifications {
-void Assert(std::string_view expression, std::string_view, const char*, int)
-{
-   std::printf("assert: %.*s\n", int(expression.size()), expression.data());
-}
-} // namespace Luma::Notifications
-
-bool Luma::System::Modules::IsWine() { return is_wine; }
-
-std::string_view Luma::Resources::Database::GetName(uint64_t key) { return key == Sr::COLOR ? "Color" : "Input"; }
 
 const Luma::Shaders::D3D11::Live* Luma::Resources::Database::D3D11::GetShader(ID3D11Device*, uint64_t) { return &copy_depth; }
 
@@ -96,6 +38,7 @@ struct Scene
    ID3D11DeviceContext* context;
    UINT width, height, output_width, output_height;
    ComPtr<ID3D11Texture2D> color, depth, mvs, output, exposure, reactive, transparency;
+   float depth_value = 0.f;
 
    ComPtr<ID3D11Texture2D> Create(UINT w, UINT h, DXGI_FORMAT format, UINT bind, const void* data, UINT pixel_size)
    {
@@ -107,21 +50,15 @@ struct Scene
       return texture;
    }
 
-   // A horizontal gray gradient with values above 1, green outside the area (what a dynamic resolution doesn't draw)
-   Scene(ID3D11Device* device, ID3D11DeviceContext* context, UINT width, UINT height, UINT output_width, UINT output_height, UINT area_width, UINT area_height)
+   // `depth_access`: D3D11_BIND_SHADER_RESOURCE for a depth that shaders can read.
+   Scene(ID3D11Device* device, ID3D11DeviceContext* context, UINT width, UINT height, UINT output_width, UINT output_height, UINT area_width, UINT area_height, UINT depth_access = 0, float depth_value = 0.5f)
        : device(device), context(context), width(width), height(height), output_width(output_width), output_height(output_height)
    {
-      using namespace DirectX::PackedVector;
-      std::vector<XMHALF4> pixels(width * height);
-      for (UINT y = 0; y < height; ++y)
-         for (UINT x = 0; x < width; ++x)
-         {
-            const float value = GetValue((x + 0.5f) / area_width);
-            pixels[y * width + x] = x < area_width && y < area_height ? XMHALF4(value, value, value, 1.f) : XMHALF4(0.f, 50.f, 0.f, 1.f);
-         }
+      const std::vector<DirectX::PackedVector::XMHALF4> pixels = MakeGradient(width, height, area_width, area_height);
       color = Create(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, pixels.data(), 8);
-      const std::vector<uint32_t> depths(width * height, 0x00800000); // 0.5
-      depth = Create(width, height, DXGI_FORMAT_R24G8_TYPELESS, D3D11_BIND_DEPTH_STENCIL, depths.data(), 4);
+      this->depth_value = depth_value;
+      const std::vector<uint32_t> depths(width * height, uint32_t(std::lround(depth_value * 0xFFFFFF)));
+      depth = Create(width, height, DXGI_FORMAT_R24G8_TYPELESS, D3D11_BIND_DEPTH_STENCIL | depth_access, depths.data(), 4);
       const std::vector<uint32_t> zeros(width * height, 0);
       mvs = Create(width, height, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, zeros.data(), 4);
       reactive = Create(width, height, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE, zeros.data(), 1);
@@ -130,8 +67,6 @@ struct Scene
       const float one = 1.f;
       exposure = Create(1, 1, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE, &one, 4);
    }
-
-   static float GetValue(float u) { return 0.1f + 2.f * u; }
 
    // The largest difference of the output from the gradient, away from its borders
    float GetError() const
@@ -153,7 +88,7 @@ struct Scene
          for (UINT x = 16; x < output_width - 16; ++x)
          {
             const auto* pixel = reinterpret_cast<const DirectX::PackedVector::HALF*>(static_cast<const std::byte*>(mapped.pData) + y * mapped.RowPitch + x * 8);
-            const float expected = GetValue((x + 0.5f) / output_width);
+            const float expected = GetGradient((x + 0.5f) / output_width);
             for (int c = 0; c < 3; ++c)
             {
                const float difference = std::abs(DirectX::PackedVector::XMConvertHalfToFloat(pixel[c]) - expected);
@@ -215,17 +150,39 @@ bool DrawFrames(Bridge::State& state, const Scene& scene, UINT area_width, UINT 
    return true;
 }
 
-bool WaitUntilReady(Bridge::Session& session, ID3D11Device* device)
+// What the helper gets of the depth, which has one value everywhere: of the render area, and nothing outside of it. Without a copy between when shaders can read the game's.
+void CheckDepth(const Bridge::State& state, const Scene& scene, UINT area_width, UINT area_height, bool is_read_directly)
 {
-   const ULONGLONG start = GetTickCount64();
-   while (!Bridge::Reconnect(session, device))
+   const size_t binding = std::ranges::find(Bridge::BINDINGS, &DrawInputs<ID3D11Resource>::depth_buffer, &InputBinding<ID3D11Resource>::field) - Bridge::BINDINGS.begin();
+   const Bridge::Surface& surface = state.session->connection->surfaces[binding];
+   CHECK((surface.readable_depth == nullptr) == is_read_directly);
+   D3D11_TEXTURE2D_DESC desc = {};
+   surface.shared->GetDesc(&desc);
+   desc.BindFlags = desc.MiscFlags = 0;
+   desc.Usage = D3D11_USAGE_STAGING;
+   desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+   ComPtr<ID3D11Texture2D> staging;
+   D3D11_MAPPED_SUBRESOURCE mapped = {};
+   if (FAILED(scene.device->CreateTexture2D(&desc, nullptr, &staging)))
    {
-      if (GetTickCount64() - start > 30000)
-         return false;
-      Sleep(16);
+      CHECK(!"CreateTexture2D");
+      return;
    }
-   std::printf("       ready after %llu ms\n", GetTickCount64() - start);
-   return true;
+   scene.context->CopyResource(staging.Get(), surface.shared.Get());
+   if (FAILED(scene.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+   {
+      CHECK(!"Map");
+      return;
+   }
+   size_t wrong = 0;
+   for (UINT y = 0; y < desc.Height; ++y)
+      for (UINT x = 0; x < desc.Width; ++x)
+      {
+         const float value = reinterpret_cast<const float*>(static_cast<const std::byte*>(mapped.pData) + size_t(y) * mapped.RowPitch)[x];
+         wrong += std::abs(value - (x < area_width && y < area_height ? scene.depth_value : 0.f)) > 1e-4f;
+      }
+   scene.context->Unmap(staging.Get(), 0);
+   CHECK(wrong == 0);
 }
 
 // Textures that the helper can't take are refused without asking it, and a shader that still compiles isn't a refusal. Neither ends the helper, as a draw it can't do does.
@@ -287,135 +244,27 @@ void TestRefusals(Bridge::State& state, Scene& scene)
    }
 }
 
-DWORD FindHelperOf(DWORD parent)
+// Of a process on its cards, as the Task Manager has it: the only way to see the helper's from here
+double GetVideoMemoryMiB(DWORD process)
 {
-   const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-   PROCESSENTRY32W entry = {.dwSize = sizeof(entry)};
-   DWORD found = 0;
-   for (BOOL more = Process32FirstW(snapshot, &entry); more && !found; more = Process32NextW(snapshot, &entry))
-      if (entry.th32ParentProcessID == parent && _wcsicmp(entry.szExeFile, L"Luma-Upscaler.exe") == 0)
-         found = entry.th32ProcessID;
-   CloseHandle(snapshot);
-   return found;
-}
-
-// What a Vulkan game does: the fences and the textures come from the helper. This client only opens them, in D3D11 as WARP has no Vulkan.
-// One that didn't leave in time was terminated: Windows doesn't wait until it's gone, and the driver can take seconds to let one go
-bool IsHelperGone()
-{
-   constexpr ULONGLONG LONGEST = 30000;
-   const ULONGLONG start = GetTickCount64();
-   while (FindHelperOf(GetCurrentProcessId()) && GetTickCount64() - start < LONGEST)
-      Sleep(10);
-   std::printf("       gone %llu ms later\n", GetTickCount64() - start);
-   return GetTickCount64() - start < LONGEST;
-}
-
-void TestHelperCreates(ID3D11Device* device, ID3D11DeviceContext* context)
-{
-   ComPtr<ID3D11Device5> device5;
-   ComPtr<ID3D11DeviceContext4> context4;
-   ComPtr<IDXGIDevice> dxgi;
-   ComPtr<IDXGIAdapter> adapter;
-   DXGI_ADAPTER_DESC adapter_desc = {};
-   CHECK(SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device5))) && SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&context4))) &&
-      SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) && SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&adapter_desc)));
-   Bridge::Process helper;
-   CHECK(helper.Launch(adapter_desc.AdapterLuid, nullptr));
-   while (!helper.ready && helper.PollStart())
-      Sleep(16);
-   CHECK(helper.ready);
-   if (!helper.ready)
-      return;
-   Bridge::Message& message = *helper.message;
-   const auto is_supported = [&](Type type) { return message.providers[size_t(type)].supported != 0; };
-   CHECK(is_supported(Type::Dlss) == (adapter_desc.VendorId == 0x10DE));
-   ComPtr<ID3D11Fence> fence, output_fence;
-   const auto open = [](uint64_t& value) {
-      Bridge::Handle handle(reinterpret_cast<HANDLE>(uintptr_t(value)));
-      value = 0;
-      return handle;
-   };
-   CHECK(SUCCEEDED(device5->OpenSharedFence(open(message.fence).Get(), IID_PPV_ARGS(&fence))));
-   CHECK(SUCCEEDED(device5->OpenSharedFence(open(message.output_fence).Get(), IID_PPV_ARGS(&output_fence))));
-   if (!fence || !output_fence)
-      return;
-
-   uint64_t value = 1;
-   for (const auto& [width, height] : {std::pair(320u, 180u), std::pair(0u, 0u), std::pair(480u, 270u)})
+   PDH_HQUERY query = nullptr;
+   PDH_HCOUNTER counter = nullptr;
+   double sum = 0.;
+   const std::wstring path = std::format(L"\\GPU Process Memory(pid_{}_*)\\Dedicated Usage", process);
+   if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS)
+      return 0.;
+   if (PdhAddEnglishCounterW(query, path.c_str(), 0, &counter) == ERROR_SUCCESS && PdhCollectQueryData(query) == ERROR_SUCCESS)
    {
-      constexpr UINT OUTPUT_WIDTH = 640, OUTPUT_HEIGHT = 360;
-      if (!width) // A texture D3D11 refuses, it can't be written: the helper says so and lives on
-      {
-         message.create[0].format = DXGI_FORMAT_BC7_UNORM;
-         CHECK(helper.Request(Bridge::Command::Create, 5000) && !message.success);
-         message.create[0].format = DXGI_FORMAT_UNKNOWN;
-         for (const Type type : {Type::Fsr3, Type::XeSS})
-         {
-            message.provider = uint32_t(type);
-            CHECK(helper.Request(Bridge::Command::Prepare, 5000) && !message.success);
-         }
-         continue;
-      }
-      Scene scene(device, context, width, height, OUTPUT_WIDTH, OUTPUT_HEIGHT, width, height);
-      const std::vector<float> depths(width * height, 0.5f);
-      const ComPtr<ID3D11Texture2D> depth = scene.Create(width, height, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE, depths.data(), 4);
-      const DrawInputs<ID3D11Resource> own = {scene.output.Get(), scene.color.Get(), scene.mvs.Get(), depth.Get(), scene.exposure.Get(), scene.reactive.Get(), scene.transparency.Get()};
-      const auto get_own = [&](size_t i) { return static_cast<ID3D11Texture2D*>(own.*Bridge::BINDINGS[i].field); };
-      for (size_t i = 0; i < Bridge::TEXTURES; ++i)
-      {
-         D3D11_TEXTURE2D_DESC desc;
-         get_own(i)->GetDesc(&desc);
-         message.create[i] = {desc.Width, desc.Height, uint32_t(desc.Format)};
-      }
-      CHECK(helper.Request(Bridge::Command::Create, 5000) && message.success);
-      ComPtr<ID3D11Texture2D> shared[Bridge::TEXTURES], output;
-      for (size_t i = 0; i < Bridge::TEXTURES; ++i)
-      {
-         device5->OpenSharedResource1(open(message.textures[i]).Get(), IID_PPV_ARGS(&shared[i]));
-         CHECK(shared[i]);
-         if (!shared[i])
-            return;
-         if (Bridge::BINDINGS[i].usage == InputUsage::Output)
-            output = shared[i];
-         else
-            context->CopyResource(shared[i].Get(), get_own(i));
-      }
-      message.settings = {.output_width = OUTPUT_WIDTH, .output_height = OUTPUT_HEIGHT, .render_width = width, .render_height = height, .hdr = 1};
-      message.frame = {.width = width, .height = height, .scale_x = float(width), .scale_y = float(height), .fov = 1.f, .near_plane = 0.1f, .far_plane = 1000.f, .exposure = 1.f, .delta = 16.f};
-      message.provider = uint32_t(Type::Fsr3);
-      message.frame.reset = 1;
-      CHECK(helper.Request(Bridge::Command::Prepare, 60000) && message.success); // Without the textures of its frames
-      const auto draw = [&](Type type, bool draws) {
-         message.provider = uint32_t(type);
-         context4->Signal(fence.Get(), value);
-         context->Flush();
-         message.input_value = value;
-         ++message.frame_index;
-         const bool replied = helper.Request(Bridge::Command::Draw, 30000);
-         CHECK(replied && (message.success != 0) == draws);
-         if (replied) // Otherwise nobody signals it
-            context4->Wait(output_fence.Get(), value + 1);
-         value += 2;
-         return replied;
-      };
-      for (int i = 0; i < 8; ++i)
-      {
-         if (!draw(Type::Fsr3, true))
-            return;
-      }
-      // One the card lacks is refused, which leaves FSR's image, and the helper goes on
-      for (const Type type : {Type::Dlss, Type::Fsr4, Type::XeSS})
-      {
-         if (is_supported(type))
-            continue;
-         std::printf("       without %s\n", std::string(GetTypeName(type)).c_str());
-         if (!draw(type, false))
-            return;
-      }
-      context->CopyResource(scene.output.Get(), output.Get());
-      CHECK(scene.GetError() < 0.05f);
+      DWORD size = 0, count = 0;
+      PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &size, &count, nullptr);
+      std::vector<std::byte> bytes(size);
+      auto* const items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(bytes.data());
+      if (size && PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &size, &count, items) == ERROR_SUCCESS)
+         for (DWORD i = 0; i < count; ++i)
+            sum += double(items[i].FmtValue.largeValue);
    }
+   PdhCloseQuery(query);
+   return sum / (1 << 20);
 }
 
 // "measure": the time of a frame of each provider the card has, whatever helper is next to this program. Of a batch of frames, whose end alone is waited for:
@@ -423,12 +272,19 @@ void TestHelperCreates(ID3D11Device* device, ID3D11DeviceContext* context)
 void Measure(Bridge::State& state, ID3D11Device* device, ID3D11DeviceContext* context)
 {
    constexpr int BATCHES = 11, FRAMES = 32;
-   Scene scene(device, context, 1920, 1080, 3840, 2160, 1920, 1080);
+   Scene scene(device, context, 1920, 1080, 3840, 2160, 1920, 1080, D3D11_BIND_SHADER_RESOURCE);
    ComPtr<ID3D11Query> query;
    constexpr D3D11_QUERY_DESC EVENT = {D3D11_QUERY_EVENT, 0};
    CHECK(SUCCEEDED(device->CreateQuery(&EVENT, &query)));
    LARGE_INTEGER frequency, start, end;
    QueryPerformanceFrequency(&frequency);
+   // The textures of this program's own are in both of its numbers
+   const auto print_memory = [&](const char* when) {
+      context->Flush();
+      Sleep(500); // The counters are late
+      std::printf("       %s: %.0f MiB here, %.0f MiB in the helper\n", when, GetVideoMemoryMiB(GetCurrentProcessId()), GetVideoMemoryMiB(GetProcessId(state.session->connection->process.Get())));
+   };
+   print_memory("started");
    for (const Type type : {Type::Dlss, Type::Fsr3, Type::Fsr4, Type::XeSS})
    {
       if (!Bridge::Initialize(state, type))
@@ -453,6 +309,11 @@ void Measure(Bridge::State& state, ID3D11Device* device, ID3D11DeviceContext* co
       }
       std::ranges::sort(times);
       std::printf("measured %s: median %.3f ms, fastest %.3f ms\n", std::string(GetTypeName(type)).c_str(), times[BATCHES / 2], times[0]);
+      print_memory("drawing");
+      Bridge::ReleaseTextures(*state.session);
+      while (!state.session->IsIdle() && Bridge::Connected(*state.session))
+         Sleep(1);
+      print_memory("released");
    }
 }
 
@@ -625,59 +486,7 @@ void TestPreparations()
       CHECK(fresh.Ask(helper, wanted, {}, NOW) == false && fresh.Poll(helper, NOW) == Lost && HasLogged(status));
    }
 }
-
-// A game that dies while its helper is starting: the job takes the helper with it. Suspended, as one inside a driver's call: it can't see the end of its game.
-void TestDeadGame()
-{
-   wchar_t path[MAX_PATH];
-   GetModuleFileNameW(nullptr, path, MAX_PATH);
-   std::wstring args = std::format(L"\"{}\" game", path);
-   STARTUPINFOW startup = {.cb = sizeof(startup)};
-   PROCESS_INFORMATION game = {};
-   const bool started = CreateProcessW(path, args.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &game);
-   CHECK(started);
-   if (!started)
-      return;
-   DWORD helper = 0;
-   for (int i = 0; i < 2000 && !helper; ++i, Sleep(5))
-      helper = FindHelperOf(game.dwProcessId);
-   CHECK(helper);
-   const HANDLE process = helper ? OpenProcess(SYNCHRONIZE | PROCESS_SUSPEND_RESUME | PROCESS_TERMINATE, FALSE, helper) : nullptr;
-   const auto suspend = reinterpret_cast<LONG(NTAPI*)(HANDLE)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSuspendProcess"));
-   CHECK(process && suspend && suspend(process) >= 0);
-   TerminateProcess(game.hProcess, 1);
-   const ULONGLONG start = GetTickCount64();
-   CHECK(process && WaitForSingleObject(process, 30000) == WAIT_OBJECT_0); // NVIDIA's driver took more than 10 seconds to let one go, on a busy PC
-   std::printf("       gone after %llu ms\n", GetTickCount64() - start);
-   if (process)
-   {
-      TerminateProcess(process, 1); // What the job left
-      CloseHandle(process);
-   }
-   CloseHandle(game.hThread);
-   CloseHandle(game.hProcess);
-}
 } // namespace
-
-// Null for WARP
-ComPtr<IDXGIAdapter1> FindCard()
-{
-   char name[16] = {};
-   GetEnvironmentVariableA("LUMA_TEST_GPU", name, DWORD(std::size(name)));
-   const UINT vendor = std::string_view(name) == "nvidia" ? 0x10DE : (std::string_view(name) == "amd" ? 0x1002 : 0);
-   ComPtr<IDXGIFactory1> factory;
-   ComPtr<IDXGIAdapter1> adapter;
-   if (!vendor || FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
-      return nullptr;
-   for (UINT i = 0; SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i)
-   {
-      DXGI_ADAPTER_DESC1 desc = {};
-      if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == vendor)
-         return adapter;
-   }
-   CHECK(!"the card of LUMA_TEST_GPU");
-   return nullptr;
-}
 
 int main(int argc, char** argv)
 {
@@ -698,8 +507,6 @@ int main(int argc, char** argv)
       return 0;
    }
 
-   static constexpr char COPY_DEPTH[] = "Texture2D<float> s : register(t0); RWTexture2D<float> t : register(u0);"
-                                        "[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) { t[id.xy] = s.Load(int3(id.xy, 0)); }";
    ComPtr<ID3DBlob> blob;
    ComPtr<ID3D11ComputeShader> shader;
    if (FAILED(D3DCompile(COPY_DEPTH, sizeof(COPY_DEPTH) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &blob, nullptr)) ||
@@ -749,9 +556,18 @@ int main(int argc, char** argv)
    CHECK(Bridge::GetJitterPhases(state) == 32); // 8 * 2^2
 
    std::printf("Resize to native\n");
-   scene = Scene(device.Get(), context.Get(), 480, 270, 480, 270, 480, 270);
+   CheckDepth(state, scene, 320, 180, false);
+   scene = Scene(device.Get(), context.Get(), 480, 270, 480, 270, 480, 270, D3D11_BIND_SHADER_RESOURCE);
    CHECK(DrawFrames(state, scene, 480, 270, false, 8));
    CHECK(scene.GetError() < 0.05f);
+   CheckDepth(state, scene, 480, 270, true);
+   // Another depth, of the same size
+   scene = Scene(device.Get(), context.Get(), 480, 270, 480, 270, 480, 270, D3D11_BIND_SHADER_RESOURCE, 0.25f);
+   CHECK(DrawFrames(state, scene, 480, 270, false, 1));
+   CheckDepth(state, scene, 480, 270, true);
+   scene = Scene(device.Get(), context.Get(), 480, 270, 480, 270, 480, 270);
+   CHECK(DrawFrames(state, scene, 480, 270, false, 1));
+   CheckDepth(state, scene, 480, 270, false);
 
    // Luma TAA stands in while DLSS is prepared, and a game may tag the masks only for it
    if (Bridge::Initialize(state, Type::Dlss))
@@ -773,6 +589,18 @@ int main(int argc, char** argv)
 
    std::printf("Refusals\n");
    TestRefusals(state, scene);
+
+   std::printf("Nothing of it selected\n");
+   CheckRelease(*state.session, tested);
+   CheckReleaseAfterRefusal(*state.session, [&](Type type) {
+      const DrawInputs<ID3D11Resource> inputs = {scene.output.Get(), scene.color.Get(), scene.mvs.Get(), scene.depth.Get(), scene.exposure.Get()};
+      SettingsData settings = state.settings;
+      settings.output_width = 200;
+      settings.output_height = 112;
+      return Bridge::Prepare(*state.session, context.Get(), type, settings, {.render_width = 400, .render_height = 224, .vert_fov = 1.f, .pre_exposure = 1.f}, inputs);
+   });
+   CHECK(DrawFrames(state, scene, 400, 224, true, 8));
+   CHECK(scene.GetError() < 0.05f);
 
    std::printf("Lost helper\n");
    TerminateProcess(state.session->connection->process.Get(), 1);
@@ -798,13 +626,6 @@ int main(int argc, char** argv)
    while (Luma::System::UpscalerProcess::IsEnding(Bridge::CALLER))
       Sleep(1);
    CHECK(!HasLogged("took too long to end")); // It left when asked
-
-   std::printf("The helper creates\n");
-   TestHelperCreates(device.Get(), context.Get());
-   CHECK(IsHelperGone());
-   const std::string log = ReadHelperLog();
-   CHECK(log.contains("FSR 3 doesn't run, its inputs couldn't be made"));
-   CHECK(log.contains("XeSS doesn't run, its inputs couldn't be made")); // The same reason, of another provider
 
    std::printf("Dead game\n");
    TestDeadGame();

@@ -16,6 +16,7 @@
 
 namespace Luma::Effects::XeGTAO::D3D12 {
 namespace {
+using Hooks::Lifetime::D3D12::Retain;
 using Microsoft::WRL::ComPtr;
 namespace DB = Resources::Database;
 namespace Lifetime = Hooks::Lifetime::D3D12;
@@ -38,13 +39,6 @@ struct DeviceState
    ComPtr<ID3D12Resource> history[2]; // Of an even and an odd noise index, once a Draw had one
    UINT width = 0, height = 0;
 };
-
-bool Retain(ID3D12GraphicsCommandList* list, IUnknown* object)
-{
-   Lifetime::RetainedObject ref;
-   Lifetime::Replace(ref, ComPtr<IUnknown>(object));
-   return Lifetime::Reference(list, ref) != nullptr;
-}
 
 bool CreateRoot(ID3D12Device* device, DeviceState& state)
 {

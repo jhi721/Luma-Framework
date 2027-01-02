@@ -31,6 +31,8 @@ void Replace(RetainedObject& retained, Microsoft::WRL::ComPtr<IUnknown> replacem
 // `list` (recorded on this thread) keeps the object alive until it has executed. Returns the object the list holds, the one
 // to bind, or null.
 IUnknown* Reference(ID3D12GraphicsCommandList* command_list, RetainedObject& retained);
+// The same for an object that nothing replaces. False for a null one.
+bool Retain(ID3D12GraphicsCommandList* command_list, IUnknown* object);
 // After ExecuteCommandLists: the queue holds the lists' references until the GPU has passed this execution, and what it
 // finished with is released. The lists keep theirs too, for a closed list executed again (or a bundle), until they're reset.
 void MoveReferencesToQueue(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* command_lists);

@@ -395,6 +395,35 @@ inline void PrepareHelperFiles()
 {
    std::filesystem::remove(HELPER_FAILED);
    std::filesystem::remove(HELPER_ASKED);
+   std::filesystem::remove(HELPER_RELEASED);
+}
+
+// Another provider is chosen while the helper prepares DLSS, which takes longer than the helper keeps unused memory. It has to release it once it can.
+// `choose`: of a provider, for the next frame
+template <typename Choose, typename DrawFrame>
+void TestAbandoned(Choose&& choose, const char* (*get_provider)(), const char* (*get_status)(), DrawFrame&& draw_frame)
+{
+   const std::string name = "a choice given up while the helper prepares it";
+   const auto draw_until = [&](auto&& is_there) {
+      const uint64_t start = GetTickCount64();
+      while (!is_there() && GetTickCount64() - start < 20000)
+         draw_frame();
+      return bool(is_there());
+   };
+   const auto count_releases = [] { return std::filesystem::exists(HELPER_RELEASED) ? std::filesystem::file_size(HELPER_RELEASED) : 0; };
+   const bool is_preparing = draw_until([&] { return std::string_view(get_status()).contains("DLSS is being prepared"); });
+   Report(is_preparing, name + ", it's at it", get_status());
+   choose("Luma TAA");
+   Report(draw_until([&] { return count_releases() > 0; }), name + ", it gives back what it has");
+   for (int i = 0; i < 2 * RELEASE_FRAMES; i++)
+      draw_frame();
+   Report(count_releases() == 1, name + ", once", std::to_string(count_releases()));
+   choose("DLSS");
+   const bool draws = draw_until([&] { return std::string_view(get_provider()) == "DLSS"; });
+   Report(draws, name + ", it draws when it's chosen again", get_provider());
+   for (int i = 0; i < 2 * RELEASE_FRAMES; i++)
+      draw_frame();
+   Report(std::string_view(get_provider()) == "DLSS" && count_releases() == 1, name + ", and goes on", get_provider());
 }
 
 // What the helper has when the device goes: a draw whose image the queue waits for ("destroy"), or one whose reply Luma waits for ("noreply")

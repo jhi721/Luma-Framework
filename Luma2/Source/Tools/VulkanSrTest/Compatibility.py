@@ -37,10 +37,10 @@ PROGRAMS = [Program("CompatibilityTest.exe", (os.path.join(SOURCE, "Compatibilit
             Program("ReleaseTest.exe", (os.path.join(SOURCE, "ReleaseTest.cpp"), *in_core(
                 "Resources/ResourceAllocator", "Resources/ResourceDatabase", "Resources/Vulkan/VulkanResourceAllocator", "Resources/Vulkan/VulkanResourceDatabase", "Resources/Vulkan/VulkanCommandArena",
                 "Resources/Vulkan/VulkanLumaCBuffers", "Hooks/Vulkan/VulkanQueues", "Utils/DXGI/DXGIFormat", "Utils/Vulkan/VulkanFormat")), OPTIONS, ("/FORCE:UNRESOLVED", "/IGNORE:4006,4088"))]
-D3D_SOURCES = (os.path.join(SOURCE, "D3DFallbackTest.cpp"), *in_core("Effects/SuperResolution/SuperResolution", "Effects/SuperResolution/SuperResolutionFallback", "Effects/SuperResolution/D3D11/D3D11SuperResolution",
-                                                                     "Hooks/HookScope", "Hooks/ObjectLifetime", "Utils/DXGI/DXGIFormat"))
+D3D_SOURCES = (os.path.join(SOURCE, "D3DFallbackTest.cpp"), *in_core("Effects/SuperResolution/SuperResolution", "Effects/SuperResolution/SuperResolutionFallback", "Effects/SuperResolution/D3D11/D3D11SuperResolution", "Effects/SuperResolution/D3D12/D3D12SuperResolution",
+                                                                     "Hooks/HookScope", "Hooks/ObjectLifetime", "Hooks/D3D12/D3D12Lifetime", "Utils/DXGI/DXGIFormat"))
 D3D_LIBRARIES = ("d3d11.lib", "d3d12.lib", "dxgi.lib")
-PROGRAMS += [Program("D3DFallbackTest.exe", (*D3D_SOURCES, *in_core("Effects/SuperResolution/D3D12/D3D12SuperResolution")), OPTIONS, D3D_LIBRARIES),
+PROGRAMS += [Program("D3DFallbackTest.exe", D3D_SOURCES, OPTIONS, D3D_LIBRARIES),
              Program("D3DHelperFallbackTest.exe", D3D_SOURCES, (*OPTIONS, "/DLUMA_USE_SR_BRIDGE=1"), D3D_LIBRARIES)]
 main("LumaCompatibilityTest", PROGRAMS, [("the game's own upscalers", "CompatibilityTest.exe"), ("Luma's upscalers", "ProvidersTest.exe"), ("a command buffer that is dropped", "FirstUseTest.exe"), ("the card of FSR 4", "SpoofingTest.exe"), ("what isn't used any more", "ReleaseTest.exe"),
-                                           ("who draws on D3D11 and D3D12", "D3DFallbackTest.exe"), ("who draws in a 32 bit game on D3D11", "D3DHelperFallbackTest.exe")], X64)
+                                           ("who draws on D3D11 and D3D12", "D3DFallbackTest.exe"), ("who draws in a 32 bit game on D3D11 and D3D12", "D3DHelperFallbackTest.exe")], X64)

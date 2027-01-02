@@ -14,6 +14,8 @@
 
 #include "Luma.hpp"
 #include "Steps.hpp"
+#include "Draw/Vulkan/VulkanDrawObjects.hpp"
+#include "Effects/SuperResolution/LumaTaa.hpp"
 #include "Effects/SuperResolution/SuperResolutionKeys.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanSuperResolution.hpp"
 #include "Hooks/Vulkan/VulkanDispatch.hpp"
@@ -63,6 +65,7 @@ uint32_t lost = 0; // The draws before another provider takes over
 VkDevice device = VK_NULL_HANDLE;
 
 std::optional<SR::Provider> chosen; // The run's
+bool is_ready = false; // LumaSrTestReady's: until then no provider is chosen
 int32_t fsr4_model = 0;
 
 // Auto without a name
@@ -190,6 +193,16 @@ SR::DrawOverrides GetOverrides(VkCommandBuffer commands)
 
 SR::Type small_drawer = SR::Type::None; // Who drew an output below the render resolution in the helper, once DLSS was refused for it
 
+thread_local bool is_drawing = false; // Super resolution, in the game's thread
+PFN_vkCreateComputePipelines create_pipelines = nullptr;
+
+// Luma's own passes: a driver can take a few 100 ms for one, which a draw must not wait for
+VkResult VKAPI_CALL CreatePipelines(VkDevice owner, VkPipelineCache cache, uint32_t count, const VkComputePipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines)
+{
+   Expect(!is_drawing, "a draw makes a pipeline: the frame waits for the driver");
+   return create_pipelines(owner, cache, count, infos, allocator, pipelines);
+}
+
 // Images super resolution can't use: the draw stays the game's, and the log says why once
 void TryRefusals(DeviceData& data, VkCommandBuffer commands, const Image& color, const Image& output)
 {
@@ -278,7 +291,10 @@ DrawResult OnTaa(const Game::Vulkan::Call& call)
       Expect(!SR::Draw(commands), "a draw on a lost device");
       dispatch->is_lost = false;
    }
-   const bool drew = step != Step::Refusals && SR::Draw(commands, GetOverrides(commands));
+   const SR::DrawOverrides overrides = GetOverrides(commands);
+   is_drawing = HAS_HELPER; // The Vulkan upscalers make their own
+   const bool drew = step != Step::Refusals && SR::Draw(commands, overrides);
+   is_drawing = false;
    (drew ? upscaled : refused)++;
    const bool can_refuse = HasVariable("LUMA_TEST_REFUSING") || (step == Step::Format && !HAS_HELPER && SR::GetTypeName(SR::GetActiveType(device)).starts_with("FSR"));
    if (!drew && can_draw && can_refuse)
@@ -299,8 +315,25 @@ extern "C" __declspec(dllexport) bool LumaSrTestReady()
    if (HAS_HELPER && !std::ranges::all_of(std::array{"SRBridgeSeed_CS"_h, "CopyDepth_CS"_h}, [](uint64_t shader) { return device && Database::HasShader(device, shader); }))
       return false;
    const bool has_luma_taa = info.backends[size_t(SR::Type::LumaTaa)].supported;
-   return device && std::ranges::all_of(std::span(SHADERS).first(has_luma_taa ? SHADERS.size() : 3), [](uint64_t shader) { return Database::HasShader(device, shader); }) &&
-      info.backends[size_t(SR::Type::Dlss)].initialized;
+   if (!device || !std::ranges::all_of(std::span(SHADERS).first(has_luma_taa ? SHADERS.size() : 3), [](uint64_t shader) { return Database::HasShader(device, shader); }) ||
+      !info.backends[size_t(SR::Type::Dlss)].initialized)
+      return false;
+   if (!has_luma_taa)
+      return is_ready = true;
+   // The draws must not find one that a worker still makes: the game's own frame would be in the history
+   const std::shared_ptr<Hooks::Vulkan::DeviceDispatch> dispatch = Hooks::Vulkan::FindDevice(device);
+   const auto count_pipelines = [&](uint32_t quality) {
+      return std::ranges::count_if(SR::LumaTaa::GetShaderHashes(quality), [&](uint64_t shader) { return Draw::Vulkan::PreparePipeline(*dispatch, shader, true); });
+   };
+   // Core asks for none without a provider
+   static bool asked = false;
+   if (!std::exchange(asked, true))
+   {
+      create_pipelines = std::exchange(dispatch->functions.CreateComputePipelines, &CreatePipelines);
+      Expect(count_pipelines(0) + count_pipelines(1) + count_pipelines(2) == 0, "pipelines are there at once: the frame has waited for the driver, or they were made while no provider is chosen");
+   }
+   is_ready = count_pipelines(0) + count_pipelines(1) + count_pipelines(2) == 9;
+   return is_ready;
 }
 
 extern "C" __declspec(dllexport) void LumaSrTestStep(int value, int part)
@@ -341,7 +374,7 @@ extern "C" __declspec(dllexport) void LumaSrTestStep(int value, int part)
       Settings::Set(SR::Keys::SR_LUMA_TAA_QUALITY, std::atoi(quality));
    Settings::Set(Settings::Core::ENABLED, step != Step::Off);
    SR::Provider provider = step == Step::Switch ? switched[index] : *chosen;
-   if (step == Step::None)
+   if (step == Step::None || !is_ready)
       provider = None;
    else if (step == Step::Release && part == 0)
       provider = own == SR::Type::LumaTaa ? None : LumaTaa;

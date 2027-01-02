@@ -6,6 +6,7 @@
 #include <map>
 #include <mutex>
 #include <ranges>
+#include <shared_mutex>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -29,6 +30,7 @@
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShadersModule.hpp"
 #include "Shaders/Vulkan/VulkanVariants.hpp"
+#include "System/JobQueue.hpp"
 #include "Tracking/Vulkan/VulkanPasses.hpp"
 #include "Utils/DXGI/DXGIFormat.hpp"
 #include "Utils/Vulkan/VulkanFormat.hpp"
@@ -57,6 +59,7 @@ using Expected = std::expected<Value, std::string>;
 
 struct Pipeline
 {
+   bool pending = false; // A worker is creating it
    std::string error; // Why there is none
    std::vector<Descriptor> descriptors; // Of its stages, each binding once
    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
@@ -101,7 +104,9 @@ struct Capabilities
 
 struct DeviceState
 {
-   std::mutex mutex; // Never held with another lock
+   std::shared_mutex lifetime_mutex; // Shared while a worker uses the device
+   bool stopped = false; // No worker may use it anymore
+   std::mutex mutex; // Never held with another lock but the one above, taken first
    std::map<Key, Pipeline> pipelines;
    std::map<Attachments, VkRenderPass> render_passes;
    std::vector<std::pair<VkSamplerCreateInfo, VkSampler>> all_samplers; // One for an info
@@ -266,7 +271,7 @@ VkResult CreateRenderPass(const DeviceDispatch& dispatch, DeviceState& state, co
    return result;
 }
 
-// With the state locked. `error` says why the pipeline couldn't be made.
+// With the state locked, except for a compute pipeline once CreateSamplers succeeded. `error` says why the pipeline couldn't be made.
 void Create(const DeviceDispatch& dispatch, DeviceState& state, const Key& key, const VkPipelineColorBlendAttachmentState& blend, Pipeline& pipeline)
 {
    const bool compute = !key.pixel;
@@ -437,9 +442,31 @@ Expected<const Pipeline*> GetPipeline(const DeviceDispatch& dispatch, const Key&
    const auto [it, is_new] = state.pipelines.try_emplace(key);
    if (is_new)
       Create(dispatch, state, key, blend, it->second);
-   if (!it->second.error.empty())
+   if (it->second.pending || !it->second.error.empty()) // Nothing to log while it's being created
       return std::unexpected(it->second.error);
    return &it->second;
+}
+
+// Worker thread. The entry is there, and pending.
+void CreateCompute(const DeviceDispatch& dispatch, const Key& key)
+{
+   DeviceState& state = *dispatch.draw;
+   std::shared_lock lifetime(state.lifetime_mutex);
+   if (state.stopped)
+      return;
+   Hooks::Scope::Guard scope;
+   VkResult result = VK_SUCCESS;
+   {
+      std::scoped_lock lock(state.mutex);
+      result = CreateSamplers(dispatch, state);
+   }
+   Pipeline created;
+   if (result == VK_SUCCESS)
+      Create(dispatch, state, key, OPAQUE_BLEND, created); // Not locked, or the other passes would wait for the driver
+   else
+      created.error = std::format("vkCreateSampler failed ({})", int32_t(result));
+   std::scoped_lock lock(state.mutex);
+   state.pipelines[key] = std::move(created);
 }
 
 struct Recorded
@@ -1319,6 +1346,14 @@ void OnCreateDevice(VkDevice device)
    dispatch->draw = std::move(state);
 }
 
+void StopJobs(const DeviceDispatch& dispatch)
+{
+   if (!dispatch.draw)
+      return;
+   std::scoped_lock lock(dispatch.draw->lifetime_mutex);
+   dispatch.draw->stopped = true;
+}
+
 void OnDestroyDevice(const DeviceDispatch& dispatch)
 {
    if (!dispatch.draw)
@@ -1341,6 +1376,32 @@ void OnDestroyDevice(const DeviceDispatch& dispatch)
    state.render_passes.clear();
    state.samplers = {};
    state.all_samplers.clear();
+}
+
+bool PreparePipeline(const DeviceDispatch& dispatch, uint64_t shader, bool linear_first)
+{
+   if (!dispatch.draw)
+      return false;
+   const Expected<std::array<Shader, 2>> shaders = FindShaders(dispatch, {shader, 0}, std::nullopt);
+   if (!shaders)
+      return !shaders.error().empty();
+   const Key key = {.first = (*shaders)[0], .linear_first = linear_first};
+   DeviceState& state = *dispatch.draw;
+   {
+      std::scoped_lock lock(state.mutex);
+      const auto [it, is_new] = state.pipelines.try_emplace(key);
+      if (!is_new)
+         return !it->second.pending;
+      it->second.pending = true;
+   }
+   System::Jobs::Queue(
+      "Creating pipelines",
+      [found = std::weak_ptr(Hooks::Vulkan::FindDevice(dispatch.device)), key] {
+         if (const std::shared_ptr<DeviceDispatch> alive = found.lock())
+            CreateCompute(*alive, key);
+      },
+      [] { return System::Jobs::Outcome(); });
+   return false;
 }
 
 uint32_t GetPipelineCount(const DeviceDispatch& dispatch)

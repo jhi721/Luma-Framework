@@ -59,4 +59,5 @@ constexpr bool HAS_HELPER = sizeof(void*) == 4;
 constexpr float HELPER_COLOR[] = {0.125f, 0.25f, 0.5f, 1.f};
 constexpr const wchar_t* HELPER_FAILED = L"HelperFailed.txt"; // It has failed once
 constexpr const wchar_t* HELPER_ASKED = L"HelperAsked.txt"; // The app wants it to fail at its next draw, for "destroy" and "noreply"
-constexpr unsigned long HELPER_START_DELAY = 3000, HELPER_SLOW_REPLY = 1000, HELPER_PREPARE_TIME = 30000; // Milliseconds
+constexpr const wchar_t* HELPER_RELEASED = L"HelperReleased.txt"; // A letter each time it gave back its textures
+constexpr unsigned long HELPER_START_DELAY = 3000, HELPER_SLOW_REPLY = 1000, HELPER_PREPARE_TIME = 30000, HELPER_ABANDONED_TIME = 3000; // Milliseconds

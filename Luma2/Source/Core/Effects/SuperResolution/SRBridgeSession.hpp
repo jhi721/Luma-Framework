@@ -42,7 +42,9 @@ struct Helper : Process
 {
    std::optional<Preparation> preparing; // Its request: nothing else can be asked meanwhile
    std::optional<Preparation> prepared;
-   ULONGLONG prepare_deadline = 0;
+   bool releasing = false; // Same for the request of Preparations::Release
+   bool has_memory = false; // Set by any Prepare, as a failed one may have allocated too. Cleared by Preparations::Release.
+   ULONGLONG request_deadline = 0;
 };
 
 // The providers' Prepare requests of a device, over the helpers it loses. No call waits.
@@ -60,6 +62,8 @@ public:
    Progress Poll(Helper& helper, ULONGLONG now);
    // Of an idle helper without another request. True once it can draw, false while it's prepared, or why it can't.
    std::expected<bool, std::string> Ask(Helper& helper, const Preparation& wanted, const DrawParams& params, ULONGLONG now);
+   // Has an idle helper release what it has for the draws. It needs another Prepare to draw again.
+   static void Release(Helper& helper, ULONGLONG now);
 
 private:
    static constexpr uint32_t MAX_ENDS = 3;
@@ -153,6 +157,11 @@ struct HelperSession
          attempts.OnStartFailed();
       return false;
    }
+
+   // For the last Prepare
+   bool IsPrepared(Type type) const { return connection && connection->prepared && connection->prepared->type == type && IsConnected(); }
+
+   bool IsPreparing(Type type) const { return connection && connection->preparing && connection->preparing->type == type; }
 
    // It's ready and running
    bool IsConnected() const { return connection && connection->ready && WaitForSingleObject(connection->process.Get(), 0) == WAIT_TIMEOUT; }

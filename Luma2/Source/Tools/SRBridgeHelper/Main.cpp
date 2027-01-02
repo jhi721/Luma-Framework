@@ -75,6 +75,11 @@ D3D12_RESOURCE_STATES GetDrawState(size_t binding)
    return BINDINGS[binding].usage == InputUsage::Output ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 }
 
+bool HasNoTextures(const Message& message)
+{
+   return std::ranges::all_of(message.create, [](const TextureInfo& info) { return info.width == 0; });
+}
+
 struct Renderer
 {
    Gpu gpu;
@@ -127,6 +132,8 @@ struct Renderer
 
       Allocator::CreateDeviceObjects(gpu.device.Get());
       Providers::ForEach(backends, [&](auto& provider) {
+         if constexpr (requires { provider.state.frees_memory; })
+            provider.state.frees_memory = true;
          Providers::Init(provider, gpu.device.Get());
          const auto& cap = provider.state.capabilities;
          auto& info = message.providers[size_t(provider.type)];
@@ -148,12 +155,23 @@ struct Renderer
       return SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&created))) ? Share(parent, created.Get()) : 0;
    }
 
-   // The textures of the frames after this one.
+   // For when no draw comes until another Prepare. Also releases what the last draws used.
+   void ReleaseProviders()
+   {
+      if (Open() && Execute())
+         gpu.Wait(gpu.value); // Also for the references' own signals, which come after the ones of the draws
+      Providers::ForEach(backends, [](auto& provider) { ReleaseResources(provider.state); });
+      Lifetime::MoveReferencesToQueue(gpu.queue.Get(), 0, nullptr); // Releases what the GPU is done with
+   }
+
+   // The textures of the frames after this one. None: see the protocol.
    bool CreateTextures(HANDLE parent, Message& message)
    {
       ++message.generation; // The providers start over
       std::ranges::fill(message.textures, 0);
       gpu.Wait(gpu.value); // The last draws use the old ones
+      if (HasNoTextures(message))
+         ReleaseProviders();
       for (size_t i = 0; i < TEXTURES; ++i)
       {
          textures[i].Reset();
@@ -254,6 +272,13 @@ struct Renderer
    {
       if (message.provider >= TYPE_COUNT)
          return false;
+      if (!creates)
+      {
+         // The game replaces the ones that don't fit anymore, and the next draw opens the new ones. Until then the memory is free for this Prepare.
+         gpu.Wait(gpu.value);
+         std::ranges::fill(textures, nullptr);
+         generation = 0;
+      }
       ID3D12GraphicsCommandList* const list = Open();
       if (!list)
          return false;
@@ -345,7 +370,7 @@ int Run(HANDLE parent, HANDLE request, HANDLE reply, Message& message)
       if (result != WAIT_OBJECT_0 + 1)
          return 4;
       std::expected<void, std::string> drawn;
-      if (message.command == Command::Create && renderer.creates)
+      if (message.command == Command::Create && (renderer.creates || HasNoTextures(message)))
          message.success = renderer.CreateTextures(parent, message);
       else if (message.command == Command::Prepare)
          message.success = renderer.Prepare(message);

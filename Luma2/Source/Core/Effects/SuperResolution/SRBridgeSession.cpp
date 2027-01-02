@@ -18,6 +18,17 @@ std::string GetFailure(const SettingsData& settings)
 
 Preparations::Progress Preparations::Poll(Helper& helper, ULONGLONG now)
 {
+   if (helper.releasing)
+   {
+      const bool is_gone = WaitForSingleObject(helper.process.Get(), 0) == WAIT_OBJECT_0;
+      if (!helper.Receive(0) && !is_gone && now < helper.request_deadline)
+         return Progress::Busy;
+      helper.releasing = false;
+      if (!helper.pending)
+         return Progress::Idle;
+      Log::Warning("SR bridge: Luma-Upscaler.exe didn't give back its textures");
+      return Progress::Lost; // Process::Stop ends it
+   }
    if (!helper.preparing)
       return Progress::Idle;
    const size_t type = size_t(helper.preparing->type);
@@ -26,7 +37,7 @@ Preparations::Progress Preparations::Poll(Helper& helper, ULONGLONG now)
    {
       ends[type] = 0;
       Log::Info("SR bridge: Luma-Upscaler.exe {} {} in {:.1f} s", helper.message->success ? "prepared" : "couldn't prepare", name,
-         double(now + PREPARE_TIMEOUT - helper.prepare_deadline) / 1000.);
+         double(now + PREPARE_TIMEOUT - helper.request_deadline) / 1000.);
       if (helper.message->success)
          helper.prepared = std::exchange(helper.preparing, std::nullopt);
       else
@@ -40,13 +51,11 @@ Preparations::Progress Preparations::Poll(Helper& helper, ULONGLONG now)
    }
    if (WaitForSingleObject(helper.process.Get(), 0) == WAIT_OBJECT_0)
    {
-      DWORD code = 0;
-      GetExitCodeProcess(helper.process.Get(), &code);
-      Log::Warning("SR bridge: Luma-Upscaler.exe ended while it prepared {} ({})", name, DescribeExitCode(code));
+      Log::Warning("SR bridge: Luma-Upscaler.exe ended while it prepared {} ({})", name, helper.DescribeExit());
       if (++ends[type] >= MAX_ENDS)
          given_up[type] = std::format("Luma-Upscaler.exe ended {} times while it prepared {}, it's tried again at the game's next start", MAX_ENDS, name);
    }
-   else if (now >= helper.prepare_deadline)
+   else if (now >= helper.request_deadline)
    {
       given_up[type] = std::format("Luma-Upscaler.exe took over {} minutes to prepare {}, it's tried again at the game's next start", PREPARE_TIMEOUT / 60000, name);
       Log::Warning("SR bridge: {}", given_up[type]);
@@ -73,9 +82,20 @@ std::expected<bool, std::string> Preparations::Ask(Helper& helper, const Prepara
    SetFrame(*helper.message, wanted.type, wanted.settings, params);
    std::ranges::copy(wanted.textures, helper.message->create);
    helper.preparing = wanted;
-   helper.prepare_deadline = now + PREPARE_TIMEOUT;
+   helper.has_memory = true;
+   helper.request_deadline = now + PREPARE_TIMEOUT;
    helper.Send(Command::Prepare);
    return false;
+}
+
+void Preparations::Release(Helper& helper, ULONGLONG now)
+{
+   helper.prepared.reset();
+   std::ranges::fill(helper.message->create, TextureInfo());
+   helper.releasing = true;
+   helper.has_memory = false;
+   helper.request_deadline = now + REPLY_TIMEOUT;
+   helper.Send(Command::Create);
 }
 
 bool Attempts::CanStart()

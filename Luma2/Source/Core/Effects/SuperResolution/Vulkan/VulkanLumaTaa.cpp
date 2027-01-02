@@ -1,20 +1,25 @@
 #include "Effects/SuperResolution/Vulkan/VulkanLumaTaa.hpp"
 
+#include <algorithm>
 #include <span>
 #include <string_view>
 #include <utility>
 
 #include "Draw/Draw.hpp"
+#include "Draw/Vulkan/VulkanDrawObjects.hpp"
+#include "Effects/SuperResolution/SuperResolutionKeys.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Log/Log.hpp"
 #include "Resources/ResourceDatabase.hpp"
 #include "Resources/Vulkan/VulkanResourceDatabase.hpp"
+#include "Settings/Settings.hpp"
 
 namespace Luma::Effects::SR::Vulkan::LumaTaa {
 namespace {
 using namespace SR::LumaTaa;
 namespace DB = Luma::Resources::Database;
 using DB::Vulkan::Image;
+constexpr bool LINEAR_FIRST = true; // Evaluate's
 
 bool CreateResources(const Hooks::Vulkan::DeviceDispatch& dispatch, const SettingsData& settings, Resources& resources)
 {
@@ -57,6 +62,14 @@ bool Init(State& state, VkDevice device)
 void Deinit(State& state)
 {
    state = {};
+}
+
+void PreparePipelines(const State& state, const Hooks::Vulkan::DeviceDispatch& dispatch)
+{
+   if (!state.capabilities.supported)
+      return;
+   for (const uint64_t shader : GetShaderHashes(uint32_t(std::max(Settings::Get(Keys::SR_LUMA_TAA_QUALITY), 0))))
+      Draw::Vulkan::PreparePipeline(dispatch, shader, LINEAR_FIRST);
 }
 
 void ReleaseResources(State& state)
@@ -108,9 +121,10 @@ bool Evaluate(State& state, VkCommandBuffer command_buffer, const DrawInputs<Ima
       return false;
    }
    const uint64_t shader = GetShaderHash(settings);
-   if (!DB::HasShader(state.device, shader))
+   const Hooks::Vulkan::DeviceDispatch* const dispatch = Hooks::Vulkan::FindDeviceCached(command_buffer);
+   if (!dispatch || !Draw::Vulkan::PreparePipeline(*dispatch, shader, LINEAR_FIRST))
    {
-      // Still compiling: the game's own draw runs meanwhile
+      // Still compiling, here or in the driver: the game's own draw runs meanwhile
       state.history.valid = false;
       return false;
    }
@@ -128,7 +142,7 @@ bool Evaluate(State& state, VkCommandBuffer command_buffer, const DrawInputs<Ima
    const Constants constants = BeginDraw(state.history, settings, params, inputs.bias_mask != nullptr);
    const bool drew = Draw::Vulkan::DispatchCompute(command_buffer,
       {.shader = shader,
-         .inputs = {.sources = sources, .constants = std::as_bytes(std::span(&constants, 1)), .linear_first = true},
+         .inputs = {.sources = sources, .constants = std::as_bytes(std::span(&constants, 1)), .linear_first = LINEAR_FIRST},
          .outputs = {resources.history[write], *inputs.output_color, resources.resurrection, resources.locks[write], sample(0)},
          .groups = {(settings.output_width + 7) / 8, (settings.output_height + 7) / 8, 1}});
    if (drew)

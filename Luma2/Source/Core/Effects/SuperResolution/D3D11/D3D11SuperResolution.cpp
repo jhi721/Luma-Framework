@@ -3,11 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <expected>
 #include <format>
 #include <mutex>
 #include <optional>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -19,6 +17,7 @@
 #include "Effects/FrameGeneration/FrameGenerationModule.hpp"
 #include "Effects/SuperResolution/D3D11/D3D11Providers.hpp"
 #include "Effects/SuperResolution/D3DRequest.hpp"
+#include "Effects/SuperResolution/SRBridgeProviders.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/ObjectLifetime.hpp"
 #include "Log/Log.hpp"
@@ -39,8 +38,7 @@ namespace Luma {
 namespace Effects {
 namespace SR {
 namespace {
-template <typename ProviderT>
-constexpr bool IS_BRIDGED = requires(ProviderT& provider) { provider.state.session; };
+using Bridge::IS_BRIDGED;
 
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
 using Backends = Providers::BridgeBackends;
@@ -57,83 +55,29 @@ struct DeviceState
    std::shared_ptr<Bridge::Session> session;
    // `initialized` is for the providers of the helper, which can restart
    bool native_initialized = false;
+   uint32_t helper_unused_frames = 0;
 #endif
    Backends backends;
    Record record;
    Fallback<D3D::Request> fallback{"D3D11"};
 };
 
-void RefreshCapabilities(DeviceState& state)
-{
-   Providers::ForEach(state.backends, [&]<typename ProviderT>(const ProviderT& provider) {
-      Capabilities& known = state.record.capabilities[size_t(provider.type)];
-      Capabilities capabilities = provider.state.capabilities;
-      // These are the fallback's, which updates them at the next present
-      capabilities.refusal = std::move(known.refusal);
-      capabilities.retry_seconds = known.retry_seconds;
-      known = std::move(capabilities);
-#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
-      if constexpr (IS_BRIDGED<ProviderT>)
-      {
-         known.prepared = state.session && Bridge::IsPrepared(*state.session, provider.type);
-         known.preparing = state.session && Bridge::IsPreparing(*state.session, provider.type);
-      }
-#endif
-   });
-}
-
 void EnsureInitialized(DeviceState& state, ID3D11Device* device)
 {
    if (state.released || !device)
       return;
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
-   // Before the helper, which may never start. A restart must not reset them.
-   if (!state.native_initialized)
-   {
-      state.native_initialized = true;
-      Providers::ForEach(state.backends, [&]<typename ProviderT>(ProviderT& provider) {
-         if constexpr (!IS_BRIDGED<ProviderT>)
-            Providers::Init(provider, device);
-      });
-      RefreshCapabilities(state);
-      ChooseActiveProvider(state.record);
-   }
-   // Probe all capabilities again after a restart, even if no provider was initially available.
-   if (!state.session)
-      state.session = Bridge::CreateSession(device);
-   if (!Bridge::Connected(*state.session))
-   {
-      // The helper is gone: until it's back, the providers left are the ones on the game's device
-      if (state.initialized)
-      {
-         state.initialized = false;
-         Providers::ForEach(state.backends, []<typename ProviderT>(ProviderT& provider) {
-            if constexpr (IS_BRIDGED<ProviderT>)
-               Deinit(provider.state);
-         });
-         RefreshCapabilities(state);
-         ChooseActiveProvider(state.record);
-      }
-      if (!Bridge::Reconnect(*state.session, device))
-         return;
-   }
-   if (!state.initialized)
-      Providers::ForEach(state.backends, [&]<typename ProviderT>(ProviderT& provider) {
-         if constexpr (IS_BRIDGED<ProviderT>)
-            provider.state.session = state.session;
-      });
-#endif
+   Bridge::EnsureInitialized(state, device, [device] { return Bridge::CreateSession(device); });
+#else
    if (state.initialized)
       return;
    state.initialized = true;
-   Providers::ForEach(state.backends, [&]<typename ProviderT>([[maybe_unused]] ProviderT& provider) {
-#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
-      if constexpr (IS_BRIDGED<ProviderT>)
-#endif
-         Providers::Init(provider, device);
+   Providers::ForEach(state.backends, [&](auto& provider) {
+      Providers::Init(provider, device);
+      state.record.capabilities[size_t(provider.type)] = provider.state.capabilities;
    });
-   RefreshCapabilities(state);
    ChooseActiveProvider(state.record);
+#endif
 }
 
 void ReleaseUnselected(DeviceState& state, ID3D11Device* device)
@@ -142,10 +86,14 @@ void ReleaseUnselected(DeviceState& state, ID3D11Device* device)
    if (!CanReleaseUnselected(state.record))
       return;
    const bool released = Providers::ReleaseUnselected(state.backends, selected, Resources::Pool::GetOptions().idle_evict_frames, []<typename ProviderT>(ProviderT& provider) {
-      // Those of the x86 helper share its process, which releases its own
+      // Those of the 64 bit helper share its process
       if constexpr (!IS_BRIDGED<ProviderT>)
          ReleaseResources(provider.state);
    });
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   if (Bridge::UpdateUnused(state, Resources::Pool::GetOptions().idle_evict_frames))
+      Bridge::ReleaseTextures(*state.session);
+#endif
    if (!released || (selected != Type::None && state.record.capabilities[size_t(selected)].requires_dx12_interop))
       return;
    using enum Display::D3D11::D3D12Interop::TextureSlot;
@@ -209,29 +157,6 @@ bool CanTry([[maybe_unused]] Type type, [[maybe_unused]] const D3D::Request& req
    return type != Type::Fsr3 || !Utils::Format::DXGI::IsDepthStencil(request.inputs[DEPTH].format);
 #endif
 }
-
-#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
-// Has the helper prepare the provider that is wanted now. Until it can draw, Luma TAA stands in: it's the active one after this.
-void UpdatePreparation(DeviceState& state, ID3D11Device* device, ID3D11DeviceContext* context, const DrawInputs<ID3D11Resource>& inputs, const D3D::Request& request, const DrawOverrides& overrides)
-{
-   Record& record = state.record;
-   const auto now = std::chrono::steady_clock::now();
-   const auto is_in_helper = [&](Type type) {
-      return Providers::Visit(state.backends, type, []<typename ProviderT>(ProviderT&) { return IS_BRIDGED<ProviderT>; });
-   };
-   const Type wanted = state.fallback.FindToPrepare(record, request, now, is_in_helper);
-   if (const std::optional<Prepared> draw = PrepareDraw(record, wanted, device, overrides))
-   {
-      std::expected<bool, Refusal> ready = Bridge::Prepare(*state.session, context, wanted, draw->settings, draw->params, inputs);
-      if (!ready && !D3D::GetRefusal(device, ready.error()))
-      {
-         ready = false; // The game's device is lost
-      }
-      state.fallback.OnPrepared(record, wanted, request, ready, now, is_in_helper);
-   }
-   UpdateActiveProvider(record);
-}
-#endif
 
 // With the provider that `record` has
 Attempt Run(DeviceState& state, Record& record, Purpose purpose, ID3D11Device* device, ID3D11DeviceContext* context, DrawInputs<ID3D11Resource> inputs, const D3D::Request& request,
@@ -364,21 +289,12 @@ void UpdateAtPresent(ID3D11Device* device)
       return;
    EnsureInitialized(*state, device);
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
-   RefreshCapabilities(*state); // The user may have chosen another provider than the one the helper prepared
+   Bridge::RefreshCapabilities(*state); // The user may have chosen another provider than the one the helper prepared
 #endif
    const DeviceData* const data = Devices::Find(device);
    state->fallback.Update(state->record, data ? data->GetResolutions().output : Math::uint2{}, GetSelection(), std::chrono::steady_clock::now());
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
-   // Not a refusal: it starts again by its own rules, and what runs on the game's device does meanwhile
-   if (const std::string status = Bridge::GetStatus(*state->session); !status.empty())
-   {
-      Providers::ForEach(state->backends, [&]<typename ProviderT>(const ProviderT& provider) {
-         if constexpr (IS_BRIDGED<ProviderT>)
-         {
-            state->record.capabilities[size_t(provider.type)].refusal = status;
-         }
-      });
-   }
+   Bridge::SetStatus(*state, Bridge::GetStatus(*state->session));
 #endif
    UpdateAtPresent(state->record, device);
    ReleaseUnselected(*state, device);
@@ -413,7 +329,9 @@ bool Draw(ID3D11DeviceContext* context, const DrawOverrides& overrides)
    const D3D::Request request = GetRequest(device.Get(), context, inputs, overrides);
    state->record.capabilities[size_t(Type::Fsr3)].can_try = CanTry(Type::Fsr3, request);
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
-   UpdatePreparation(*state, device.Get(), context, inputs, request, overrides);
+   Bridge::UpdatePreparation(*state, device.Get(), request, overrides, [&](Type type, const Prepared& draw) {
+      return Bridge::Prepare(*state->session, context, type, draw.settings, draw.params, inputs);
+   });
 #endif
    return state->fallback.Draw(
       state->record, request, std::chrono::steady_clock::now(), [](Type) { return false; },

@@ -51,8 +51,10 @@ std::expected<bool, Refusal> Prepare(Session& session, const Hooks::Vulkan::Devi
 bool IsPrepared(Session& session, Type type);
 // The helper is at it
 bool IsPreparing(Session& session, Type type);
-// While no provider of the helper is selected
-void ReleaseTextures(Session& session);
+// Call it at each present. A worker creates the pipelines of our passes, and no provider counts as prepared until they are ready.
+void PreparePipelines(Session& session, const Hooks::Vulkan::DeviceDispatch& dispatch);
+// For when no provider of the helper is selected. Does nothing while the helper is busy or has nothing to release.
+void ReleaseTextures(Session& session, const Hooks::Vulkan::DeviceDispatch& dispatch);
 // While the device lives, after its command buffers are forgotten
 void Release(Session& session);
 

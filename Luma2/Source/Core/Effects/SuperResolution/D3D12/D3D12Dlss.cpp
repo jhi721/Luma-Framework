@@ -137,6 +137,7 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D12Graphi
 
    const int quality_mode = DlssCommon::SelectPerfQualityMode(state.capabilities_params, settings);
    DlssCommon::ApplyRuntimeParams(runtime_params, settings);
+   NVSDK_NGX_Parameter_SetI(runtime_params, NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, state.frees_memory);
 
    NVSDK_NGX_DLSS_Create_Params create_params = {};
    create_params.Feature.InTargetWidth = settings.output_width;

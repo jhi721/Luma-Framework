@@ -15,6 +15,7 @@
 
 namespace Luma::Draw {
 namespace {
+using Hooks::Lifetime::D3D12::Retain;
 using Microsoft::WRL::ComPtr;
 namespace Lifetime = Hooks::Lifetime::D3D12;
 
@@ -30,13 +31,6 @@ struct DeviceState
    ComPtr<ID3D12RootSignature> root;
    std::unordered_map<uint64_t, Pipeline> pipelines;
 };
-
-bool Retain(ID3D12GraphicsCommandList* list, IUnknown* object)
-{
-   Lifetime::RetainedObject ref;
-   Lifetime::Replace(ref, ComPtr<IUnknown>(object));
-   return Lifetime::Reference(list, ref) != nullptr;
-}
 
 bool CreateRoot(ID3D12Device* device, DeviceState& state)
 {

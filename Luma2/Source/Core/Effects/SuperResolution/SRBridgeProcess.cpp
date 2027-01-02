@@ -99,6 +99,13 @@ bool Process::Wait(DWORD timeout)
    return WaitForMultipleObjects(2, events, FALSE, timeout) == WAIT_OBJECT_0 + 1;
 }
 
+std::string Process::DescribeExit() const
+{
+   DWORD code = 0;
+   GetExitCodeProcess(process.Get(), &code);
+   return DescribeExitCode(code);
+}
+
 std::string DescribeExitCode(DWORD code)
 {
    std::string_view reason;

@@ -16,7 +16,7 @@ IS_BRIDGE_APP = MODE.startswith("bridge")  # 64 bit, with the validation layer
 if IS_BRIDGE_APP:
     MODE = MODE.removeprefix("bridge") or "classic"
 HELPER = MODE  # How it fails, in the runs about that
-HELPER = HELPER if HELPER in ("killed", "version", "late", "refuse", "slow", "die", "hang", "hangpresent", "hangfences", "prepare", "preparerefused", "prepareends", "destroy", "noreply") else ""
+HELPER = HELPER if HELPER in ("killed", "version", "late", "refuse", "slow", "die", "hang", "hangpresent", "hangfences", "prepare", "preparerefused", "prepareends", "abandoned", "destroy", "noreply") else ""
 CHOSEN = "FSR 3" if MODE == "failing" else PROVIDER
 AUTO = MODE in ("classic", "publishing", "nodll", "olddll", "noextensions", "refusing")
 SUPPORTED = [] if MODE == "noextensions" else ["Luma TAA"]
@@ -130,12 +130,12 @@ def check_helper_log():
     print("".join(f"       {line}\n" for line in lines), end="")
     # The app also ends the real one before the others
     # One that dies says 0x9, or this too when the driver holds it for the 5 seconds that Luma waits, which the app allows too (Frames.hpp)
-    wanted = {"version": ["is of another Luma version, install both from the same archive"], "killed": [], "refuse": [], "late": [], "slow": [], "destroy": [], "noreply": [], "prepare": [], "preparerefused": [], "prepareends": [],
+    wanted = {"version": ["is of another Luma version, install both from the same archive"], "killed": [], "refuse": [], "late": [], "slow": [], "destroy": [], "noreply": [], "prepare": [], "preparerefused": [], "prepareends": [], "abandoned": [],
               "die": ["no reply from Luma-Upscaler.exe for DLSS (process status {})".format("0x9" if any("(process status 0x9)" in line for line in lines) else TOO_LONG)]}.get(HELPER, [f"no reply from Luma-Upscaler.exe for DLSS (process status {TOO_LONG})"])
     check("the helper's end is logged once", all(sum(text in line for line in lines) == 1 for text in [*wanted, "ended, it's started again"]), lines)
     check("nothing else is", sum(("no reply" in line or "another Luma version" in line) for line in lines) == len(wanted), lines)
     starts = sum("is ready" in line for line in lines)
-    check("its starts", starts == {"version": 1, "killed": 2, "late": 2, "refuse": 2, "slow": 2, "prepare": 2, "preparerefused": 2, "prepareends": 5, "destroy": 2, "noreply": 2}.get(HELPER, 3), starts)
+    check("its starts", starts == {"version": 1, "killed": 2, "late": 2, "refuse": 2, "slow": 2, "prepare": 2, "preparerefused": 2, "prepareends": 5, "abandoned": 2, "destroy": 2, "noreply": 2}.get(HELPER, 3), starts)
     ends = sum("ended while it prepared DLSS (process status 0x8)" in line for line in lines)
     check("its ends while it prepares", ends == (3 if HELPER == "prepareends" else 0), ends)
     errors = [line for line in log.splitlines() if "[ERROR]" in line]

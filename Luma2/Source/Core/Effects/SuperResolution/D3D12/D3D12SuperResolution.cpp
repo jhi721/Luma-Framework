@@ -13,7 +13,9 @@
 
 #include "Effects/SuperResolution/D3D12/D3D12LumaTaa.hpp"
 #include "Effects/SuperResolution/D3D12/D3D12Providers.hpp"
+#include "Effects/SuperResolution/D3D12/D3D12SRBridge.hpp"
 #include "Effects/SuperResolution/D3DRequest.hpp"
+#include "Effects/SuperResolution/SRBridgeProviders.hpp"
 #include "DeviceData/DeviceData.hpp"
 #include "Hooks/D3D12/D3D12Lifetime.hpp"
 #include "Hooks/HookScope.hpp"
@@ -37,21 +39,40 @@ namespace SR {
 namespace {
 
 using LumaTaaProvider = Providers::Provider<Type::LumaTaa, D3D12::LumaTaa::State, &D3D12::LumaTaa::Init>;
+using Bridge::IS_BRIDGED;
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+template <Type Kind>
+using BridgeProvider = Providers::Provider<Kind, D3D12::SRBridge::State, &D3D12::SRBridge::Init<Kind>>;
+using Backends = Providers::Set<BridgeProvider<Type::Dlss>, BridgeProvider<Type::Fsr3>, BridgeProvider<Type::Fsr4>, BridgeProvider<Type::XeSS>, LumaTaaProvider>;
+#else
 using Backends = D3D12::Native::Backends<LumaTaaProvider>;
+#endif
 
 struct DeviceState
 {
    std::mutex mutex;
    bool initialized = false;
    bool released = false;
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   std::shared_ptr<D3D12::SRBridge::Session> session;
+   // `initialized` is for the providers of the helper, which can restart
+   bool native_initialized = false;
+   uint32_t helper_unused_frames = 0;
+#endif
    Backends backends;
    Record record;
    Fallback<D3D::Request> fallback{"D3D12"};
 };
 
-void EnsureInitialized(DeviceState& state, ID3D12Device* device)
+// `has_stream`: of a draw's list. The helper isn't started for a game that has none.
+void EnsureInitialized(DeviceState& state, ID3D12Device* device, [[maybe_unused]] bool has_stream = false)
 {
-   if (state.initialized || state.released || !device)
+   if (state.released || !device)
+      return;
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   Bridge::EnsureInitialized(state, device, [&] { return has_stream ? D3D12::SRBridge::CreateSession(device) : nullptr; });
+#else
+   if (state.initialized)
       return;
    state.initialized = true;
    Providers::ForEach(state.backends, [&](auto& provider) {
@@ -59,6 +80,7 @@ void EnsureInitialized(DeviceState& state, ID3D12Device* device)
       state.record.capabilities[size_t(provider.type)] = provider.state.capabilities;
    });
    ChooseActiveProvider(state.record);
+#endif
 }
 
 constexpr uint64_t UAV_OUTPUT = "sr_output_uav"_h;
@@ -107,11 +129,20 @@ constexpr auto INPUT_KEYS = [] {
 }();
 using Snapshots = std::array<Resources::Database::D3D12::EntryResource, BINDINGS.size()>;
 
+bool HasStream([[maybe_unused]] ID3D12GraphicsCommandList* command_list)
+{
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   return Hooks::Lifetime::GetState<D3D12::SRBridge::CommandStream>(command_list) != nullptr;
+#else
+   return false;
+#endif
+}
+
 D3D::Request GetRequest(ID3D12Device* device, ID3D12GraphicsCommandList* command_list, const Snapshots& snapshots, const DrawOverrides& overrides)
 {
    const DeviceData* const data = Devices::Find(device);
    D3D::Request request = {
-      .settings = BuildSettingsData(GetOptions(), data ? data->GetResolutions() : Devices::DefaultResolutions(), overrides), .context_type = uint32_t(command_list->GetType())};
+      .settings = BuildSettingsData(GetOptions(), data ? data->GetResolutions() : Devices::DefaultResolutions(), overrides), .context_type = uint32_t(command_list->GetType()), .has_stream = HasStream(command_list)};
    for (size_t i = 0; i < request.inputs.size(); i++)
    {
       if (!snapshots[i].resource)
@@ -148,12 +179,14 @@ Attempt Run(DeviceState& state, Record& record, Purpose purpose, ID3D12Device* d
       return {.refusal = D3D::GetRefusal(device, Refusal{"the output's stand-in couldn't be made", true}), .is_provider = false};
 
    // Transition from the database's tagged/managed states and restore them after SR.
+   const bool is_bridged = Bridge::IsBridged(state.backends, record.active_provider);
    std::vector<D3D12_RESOURCE_BARRIER> pre_barriers;
    pre_barriers.reserve(BINDINGS.size());
    for (size_t i = 0; i < BINDINGS.size(); ++i)
    {
       const auto& entry = snapshots[i];
-      if (BINDINGS[i].usage != InputUsage::Output && !(entry.state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+      // The bridge adds its own barriers from that state
+      if (BINDINGS[i].usage != InputUsage::Output && (is_bridged || !(entry.state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)))
          TransitionIfNeeded(pre_barriers, entry.resource.Get(), entry.state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
    }
    if (!needs_copy_back)
@@ -164,21 +197,28 @@ Attempt Run(DeviceState& state, Record& record, Purpose purpose, ID3D12Device* d
       command_list->ResourceBarrier(UINT(pre_barriers.size()), pre_barriers.data());
 
    Attempt attempt;
-   attempt.drew = Providers::Visit(state.backends, record.active_provider, [&](auto& provider) {
+   attempt.drew = Providers::Visit(state.backends, record.active_provider, [&]<typename ProviderT>(ProviderT& provider) {
       provider.state.refusal.reset();
       bool drew = UpdateSettings(provider.state, command_list, prepared->settings);
       if (drew)
       {
-         record.last_jitter_phases = GetJitterPhases(provider.state);
          drew = Evaluate(provider.state, command_list, inputs, prepared->params);
+         record.last_jitter_phases = GetJitterPhases(provider.state); // Those of the helper come with its reply
       }
       attempt.refusal = D3D::GetRefusal(device, std::move(provider.state.refusal));
-      if (purpose != Purpose::Draw && attempt.refusal)
+      if constexpr (!IS_BRIDGED<ProviderT>)
       {
-         ReleaseResources(provider.state); // Providers::ReleaseUnselected already ran for it
+         if (purpose != Purpose::Draw && attempt.refusal)
+         {
+            ReleaseResources(provider.state); // Providers::ReleaseUnselected already ran for it
+         }
       }
       return drew;
    });
+   if (is_bridged && needs_copy_back)
+   {
+      Hooks::Lifetime::D3D12::Retain(command_list, final_output); // The list may be another recording since
+   }
 
    if (attempt.drew && needs_copy_back)
    {
@@ -232,6 +272,9 @@ void ReleaseDeviceObjects(ID3D12Device* device)
       return;
    std::scoped_lock lock(state->mutex);
    state->released = true;
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   state->session.reset();
+#endif
    Providers::ForEach(state->backends, [](auto& provider) { Deinit(provider.state); });
 }
 
@@ -244,13 +287,27 @@ void UpdateAtPresent(ID3D12Device* device)
    if (state->released)
       return;
    EnsureInitialized(*state, device);
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   Bridge::RefreshCapabilities(*state); // The user may have chosen another provider than the one the helper prepared
+#endif
    const DeviceData* const data = Devices::Find(device);
    state->fallback.Update(state->record, data ? data->GetResolutions().output : Math::uint2{}, GetSelection(), std::chrono::steady_clock::now());
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   Bridge::SetStatus(*state, state->session ? D3D12::SRBridge::GetStatus(*state->session) : "Luma-Upscaler.exe only draws in the command lists that Luma owns");
+#endif
    UpdateAtPresent(state->record, device);
    // A command list keeps what it still uses of the released provider
    if (CanReleaseUnselected(state->record))
    {
-      Providers::ReleaseUnselected(state->backends, state->record.active_provider, Resources::Pool::GetOptions().idle_evict_frames, [](auto& provider) { ReleaseResources(provider.state); });
+      Providers::ReleaseUnselected(state->backends, state->record.active_provider, Resources::Pool::GetOptions().idle_evict_frames, []<typename ProviderT>(ProviderT& provider) {
+         // Those of the 64 bit helper share its process
+         if constexpr (!IS_BRIDGED<ProviderT>)
+            ReleaseResources(provider.state);
+      });
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+      if (Bridge::UpdateUnused(*state, Resources::Pool::GetOptions().idle_evict_frames))
+         D3D12::SRBridge::ReleaseTextures(*state->session);
+#endif
    }
 }
 
@@ -268,7 +325,7 @@ bool Draw(ID3D12GraphicsCommandList* command_list, const DrawOverrides& override
    std::scoped_lock lock(state->mutex);
    if (state->released)
       return false;
-   EnsureInitialized(*state, device.Get());
+   EnsureInitialized(*state, device.Get(), HasStream(command_list));
    if (std::ranges::none_of(state->record.capabilities, &Capabilities::supported))
       return false;
    Snapshots snapshots;
@@ -279,6 +336,14 @@ bool Draw(ID3D12GraphicsCommandList* command_list, const DrawOverrides& override
          return false;
    }
    const D3D::Request request = GetRequest(device.Get(), command_list, snapshots, overrides);
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   Bridge::UpdatePreparation(*state, device.Get(), request, overrides, [&](Type type, const Prepared& draw) {
+      DrawInputs<ID3D12Resource> inputs;
+      for (size_t i = 0; i < BINDINGS.size(); ++i)
+         inputs.*BINDINGS[i].field = snapshots[i].resource.Get();
+      return D3D12::SRBridge::Prepare(*state->session, command_list, type, draw.settings, draw.params, inputs);
+   });
+#endif
    return state->fallback.Draw(
       state->record, request, std::chrono::steady_clock::now(), [](Type) { return false; },
       [&](Record& record, Purpose purpose) { return Run(*state, record, purpose, device.Get(), command_list, snapshots, overrides); });

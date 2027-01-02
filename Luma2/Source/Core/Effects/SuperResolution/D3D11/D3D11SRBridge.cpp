@@ -1,7 +1,7 @@
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
 
 #include "Effects/SuperResolution/D3D11/D3D11SRBridge.hpp"
-#include "Effects/SuperResolution/SRBridgeSession.hpp"
+#include "Effects/SuperResolution/SRBridgeD3DClient.hpp"
 
 #include <algorithm>
 #include <d3d11_4.h>
@@ -19,25 +19,18 @@ namespace Luma::Effects::SR::Bridge {
 namespace {
 using Microsoft::WRL::ComPtr;
 namespace Format = Utils::Format::DXGI;
+using D3DClient::GetSharedFormat;
+using D3DClient::HasDepth;
 constexpr uint64_t COPY_DEPTH_CS_HASH = "CopyDepth_CS"_h;
 constexpr auto& BINDINGS = INPUT_BINDINGS<ID3D11Resource>;
 static_assert(BINDINGS.size() == TEXTURES);
-
-bool HasDepth(size_t binding)
-{
-   return BINDINGS[binding].field == &DrawInputs<ID3D11Resource>::depth_buffer;
-}
-
-DXGI_FORMAT GetSharedFormat(DXGI_FORMAT source, bool depth)
-{
-   return depth ? DXGI_FORMAT_R32_FLOAT : Format::GetDefaultTyped(source);
-}
 
 struct Surface
 {
    ComPtr<ID3D11Texture2D> shared;
    Handle handle;
-   ComPtr<ID3D11Texture2D> readable_depth;
+   ComPtr<ID3D11Texture2D> readable_depth; // None when shaders can read the game's
+   ComPtr<ID3D11Resource> read_depth; // Of `srv`, which keeps it
    ComPtr<ID3D11ShaderResourceView> srv;
    ComPtr<ID3D11UnorderedAccessView> uav;
    UINT width = 0, height = 0;
@@ -48,6 +41,7 @@ struct Surface
       width = desc.Width;
       height = desc.Height;
       format = desc.Format;
+      const bool is_readable = (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) && Format::IsTypeless(format);
       desc.MipLevels = 1;
       desc.Usage = D3D11_USAGE_DEFAULT;
       desc.CPUAccessFlags = 0;
@@ -58,21 +52,18 @@ struct Surface
       };
       // A typed DSV (or depth without SRV binding) cannot be sampled directly.
       // Copy the bits into its typeless family before reading only the depth plane.
-      if (depth && format != DXGI_FORMAT_R32_FLOAT)
+      const bool is_dispatched = depth && format != DXGI_FORMAT_R32_FLOAT;
+      if (is_dispatched && !is_readable)
       {
          desc.MiscFlags = 0;
          desc.Format = Format::GetTypeless(format);
-         D3D11_SHADER_RESOURCE_VIEW_DESC view = {};
-         view.Format = Format::GetDepthReadFormat(format, false);
-         view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-         view.Texture2D.MipLevels = 1;
          if (HRESULT hr = device->CreateTexture2D(&desc, nullptr, &readable_depth); FAILED(hr))
             return fail("CreateTexture2D(readable_depth)", hr, desc.Format);
-         if (HRESULT hr = device->CreateShaderResourceView(readable_depth.Get(), &view, &srv); FAILED(hr))
-            return fail("CreateShaderResourceView(depth)", hr, view.Format);
+         if (HRESULT hr = ReadDepth(device, readable_depth.Get()); FAILED(hr))
+            return fail("CreateShaderResourceView(depth)", hr, format);
       }
       desc.Format = GetSharedFormat(format, depth);
-      if (output || srv)
+      if (output || is_dispatched)
          desc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
       desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
       if (HRESULT hr = device->CreateTexture2D(&desc, nullptr, &shared); FAILED(hr))
@@ -82,24 +73,35 @@ struct Surface
          return fail("QueryInterface(IDXGIResource1)", hr, desc.Format);
       if (HRESULT hr = resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, handle.GetAddressOf()); FAILED(hr))
          return fail("CreateSharedHandle", hr, desc.Format);
-      if (srv)
+      if (is_dispatched)
          if (HRESULT hr = device->CreateUnorderedAccessView(shared.Get(), nullptr, &uav); FAILED(hr))
             return fail("CreateUnorderedAccessView(depth)", hr, desc.Format);
       return true;
+   }
+
+   HRESULT ReadDepth(ID3D11Device* device, ID3D11Resource* source)
+   {
+      if (read_depth.Get() == source)
+         return S_OK;
+      const D3D11_SHADER_RESOURCE_VIEW_DESC view = {.Format = Format::GetDepthReadFormat(format, false), .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = {.MipLevels = 1}};
+      const HRESULT hr = device->CreateShaderResourceView(source, &view, srv.ReleaseAndGetAddressOf());
+      read_depth = SUCCEEDED(hr) ? source : nullptr;
+      return hr;
    }
 
    // Only the render area: the rest of a dynamic resolution target is stale
    void CopyInput(ID3D11DeviceContext* context, ID3D11Resource* source, UINT render_width, UINT render_height, ID3D11ComputeShader* shader)
    {
       const UINT area_width = (std::min)(width, render_width), area_height = (std::min)(height, render_height);
-      if (!srv)
+      if (!uav)
       {
          const D3D11_BOX area = {0, 0, 0, area_width, area_height, 1};
          context->CopySubresourceRegion(shared.Get(), 0, 0, 0, 0, source, 0, &area);
          return;
       }
       // D3D11 copies a depth stencil whole
-      context->CopySubresourceRegion(readable_depth.Get(), 0, 0, 0, 0, source, 0, nullptr);
+      if (readable_depth)
+         context->CopySubresourceRegion(readable_depth.Get(), 0, 0, 0, 0, source, 0, nullptr);
       // D3D11SuperResolution saves and restores both graphics and compute state.
       context->OMSetRenderTargets(0, nullptr, nullptr);
       context->CSSetShader(shader, nullptr, 0);
@@ -182,7 +184,7 @@ struct Connection : Helper
          ID3D11Resource* const source = IsRead(Type(message->provider), binding.key) ? inputs.*binding.field : nullptr;
          if (!source)
          {
-            if (surface.shared)
+            if (message->textures[i])
             {
                surface = Surface();
                message->textures[i] = 0;
@@ -198,10 +200,12 @@ struct Connection : Helper
          }
          const D3D11_TEXTURE2D_DESC& desc = *found;
          const bool output = binding.usage == InputUsage::Output;
-         if (!surface.shared || surface.width != desc.Width || surface.height != desc.Height || surface.format != desc.Format)
+         // Another depth of the game may need the copy. We don't drop the copy when the next one doesn't, as a game that alternates between both would start over each frame.
+         const bool lacks_copy = surface.uav && !surface.readable_depth && !(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE);
+         if (!surface.shared || lacks_copy || surface.width != desc.Width || surface.height != desc.Height || surface.format != desc.Format)
          {
             Surface replacement;
-            if (!replacement.Create(device, desc, HasDepth(i), output))
+            if (!replacement.Create(device, desc, HasDepth<ID3D11Resource>(i), output))
             {
                refusal = {std::format("\"{}\" couldn't be shared with the 64 bit helper (see Luma.log)", Resources::Database::GetName(binding.key)), true};
                return false;
@@ -211,8 +215,18 @@ struct Connection : Helper
             guard.changed = true;
          }
          ID3D11ComputeShader* depth_copy_cs = nullptr;
-         if (surface.srv)
+         if (surface.uav)
          {
+            HRESULT hr = S_OK;
+            if (!surface.readable_depth)
+            {
+               hr = surface.ReadDepth(device, source);
+            }
+            if (FAILED(hr))
+            {
+               refusal = {std::format("\"{}\" can't be read by shaders (0x{:08X})", Resources::Database::GetName(binding.key), uint32_t(hr)), true};
+               return false;
+            }
             const auto* live_cs = Resources::Database::D3D11::GetShader(device, COPY_DEPTH_CS_HASH);
             if (!live_cs || !live_cs->object)
                return false; // Still compiling
@@ -256,9 +270,7 @@ struct Connection : Helper
       context->Flush();
       if (!Request(Command::Draw, REPLY_TIMEOUT))
       {
-         DWORD code = 0;
-         GetExitCodeProcess(process.Get(), &code);
-         Log::Warning("SR bridge: no reply from helper for provider {} ({})", message->provider, DescribeExitCode(code));
+         Log::Warning("SR bridge: no reply from helper for provider {} ({})", message->provider, DescribeExit());
          return false;
       }
       if (HRESULT hr = immediate->Wait(fence.Get(), value + 1); FAILED(hr))
@@ -316,12 +328,12 @@ bool Initialize(State& state, Type type)
 
 bool IsPrepared(const Session& session, Type type)
 {
-   return Connected(session) && session.connection->prepared && session.connection->prepared->type == type;
+   return session.IsPrepared(type);
 }
 
 bool IsPreparing(const Session& session, Type type)
 {
-   return session.connection && session.connection->preparing && session.connection->preparing->type == type;
+   return session.IsPreparing(type);
 }
 
 std::expected<bool, Refusal> Prepare(Session& session, ID3D11DeviceContext* context, Type type, const SettingsData& settings, const DrawParams& params, const DrawInputs<ID3D11Resource>& inputs)
@@ -329,20 +341,12 @@ std::expected<bool, Refusal> Prepare(Session& session, ID3D11DeviceContext* cont
    // The helper isn't asked for what no draw could give it
    if (const auto immediate = GetImmediate(context); !immediate)
       return std::unexpected(immediate.error());
-   Preparation wanted = {.type = type, .settings = settings};
-   for (size_t i = 0; i < TEXTURES; i++)
-   {
-      ID3D11Resource* const input = inputs.*BINDINGS[i].field;
-      if (!input || !IsRead(type, BINDINGS[i].key))
-         continue;
-      const std::expected<D3D11_TEXTURE2D_DESC, Refusal> desc = GetInputDesc(i, input);
-      if (!desc)
-         return std::unexpected(desc.error());
-      wanted.textures[i] = {desc->Width, desc->Height, uint32_t(GetSharedFormat(desc->Format, HasDepth(i)))};
-   }
-   if (!session.IsIdle() || !Connected(session))
-      return false;
-   return session.preparations.Ask(*session.connection, wanted, params, GetTickCount64()).transform_error([](std::string&& reason) { return Refusal{std::move(reason), true}; });
+   return D3DClient::Prepare(session, type, settings, params, inputs, GetInputDesc);
+}
+
+void ReleaseTextures(Session& session)
+{
+   D3DClient::ReleaseTextures<ID3D11Resource>(session);
 }
 
 void Deinit(State& state)
@@ -368,31 +372,7 @@ bool Evaluate(State& state, ID3D11DeviceContext* context, const DrawInputs<ID3D1
 {
    if (!context || !HasRequiredInputs(inputs) || !state.session || !IsPrepared(*state.session, state.type))
       return false;
-   auto& connection = *state.session->connection;
-   auto& message = *connection.message;
-   SetFrame(message, state.type, state.settings, params);
-   if (!connection.Submit(context, inputs))
-   {
-      state.refusal = std::move(connection.refusal);
-      if (connection.is_lost)
-      {
-         state.session->DropFailed();
-         if (state.session->attempts.HasGivenUp())
-         {
-            state.refusal = {std::string(GAVE_UP)};
-         }
-      }
-      return false;
-   }
-   state.phases = int(message.phases);
-   state.capabilities.supported = message.providers[message.provider].supported != 0;
-   if (message.success != 0)
-   {
-      state.session->attempts.OnFrame();
-      return true;
-   }
-   state.refusal = {GetFailure(state.settings), true};
-   return false;
+   return D3DClient::Evaluate(state, params, [&](Connection& connection) { return connection.Submit(context, inputs); });
 }
 
 int GetJitterPhases(const State& state)

@@ -9,10 +9,12 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "Draw/Draw.hpp"
+#include "Effects/SuperResolution/SRBridgeProviders.hpp"
 #include "Effects/SuperResolution/SRBridgeSession.hpp"
 #include "Effects/SuperResolution/SuperResolutionProviders.hpp"
 #include "Effects/SuperResolution/Vulkan/VulkanDlss.hpp"
@@ -60,8 +62,7 @@ using Fsr4Provider = Providers::Provider<Type::Fsr4, FfxFsr::State, [](FfxFsr::S
 using Fsr3Provider = Providers::Provider<Type::Fsr3, FfxFsr::State, [](FfxFsr::State& state, VkDevice device) { return FfxFsr::Init(state, device, false); }>;
 using Backends = Providers::Set<DlssProvider, Fsr4Provider, Fsr3Provider, XeSSProvider, LumaTaaProvider>;
 #endif
-template <typename ProviderT>
-constexpr bool IS_IN_HELPER = requires(ProviderT& provider) { provider.state.session; };
+using SR::Bridge::IS_BRIDGED;
 
 constexpr size_t INPUT_COUNT = INPUT_BINDINGS<Image>.size(), GUIDE_COUNT = GUIDE_BINDINGS<Image>.size();
 // The draw's inputs, then Ray Reconstruction's guides, which only its draws have
@@ -106,6 +107,7 @@ struct DeviceState
    const std::shared_ptr<SRBridge::Session> session = SRBridge::CreateSession();
    // `initialized` is for the providers of the helper, which can restart
    bool own_initialized = false;
+   uint32_t helper_unused_frames = 0;
 #endif
    Backends backends;
    Record record;
@@ -143,7 +145,7 @@ void TakeOutcomes(DeviceState& state, const DeviceDispatch& dispatch)
          continue;
       }
       Providers::Visit(state.backends, outcome.type, [&]<typename ProviderT>(ProviderT& provider) {
-         if constexpr (IS_IN_HELPER<ProviderT>)
+         if constexpr (IS_BRIDGED<ProviderT>)
          {
             provider.state.phases = outcome.phases;
             provider.state.capabilities.supported = outcome.supported;
@@ -164,7 +166,7 @@ void TakeOutcomes(DeviceState& state, const DeviceDispatch& dispatch)
 void MarkPrepared(DeviceState& state)
 {
    Providers::ForEach(state.backends, [&]<typename ProviderT>(const ProviderT& provider) {
-      if constexpr (IS_IN_HELPER<ProviderT>)
+      if constexpr (IS_BRIDGED<ProviderT>)
       {
          Capabilities& capabilities = state.record.capabilities[size_t(provider.type)];
          capabilities.prepared = SRBridge::IsPrepared(*state.session, provider.type);
@@ -186,7 +188,7 @@ void EnsureInitialized(DeviceState& state, const DeviceDispatch& dispatch)
    state.initialized = is_known;
    const Type last = state.record.active_provider;
    Providers::ForEach(state.backends, [&]<typename ProviderT>(ProviderT& provider) {
-      if constexpr (IS_IN_HELPER<ProviderT>)
+      if constexpr (IS_BRIDGED<ProviderT>)
       {
          provider.state.session = state.session;
          if (is_known)
@@ -423,6 +425,8 @@ void UpdatePreparation(DeviceState& state, const DeviceDispatch& dispatch, Track
    Record& record = state.record;
    const auto now = std::chrono::steady_clock::now();
    const Type wanted = state.fallback.FindToPrepare(record, request, now, is_in_helper);
+   if (wanted != Type::None)
+      state.helper_unused_frames = 0; // A refused provider is asked again before "GetWantedType" returns it
    if (const std::optional<Prepared> draw = PrepareDraw(record, wanted, dispatch.device, overrides))
    {
       // Not for what no provider can draw: the helper would refuse it as this one's fault
@@ -504,7 +508,7 @@ Attempt Run(DeviceState& state, Record& record, Purpose purpose, const DeviceDis
    };
    attempt.drew = Providers::Visit(state.backends, type, [&]<typename ProviderT>(ProviderT& provider) {
       provider.state.refusal.reset();
-      if constexpr (IS_IN_HELPER<ProviderT>)
+      if constexpr (IS_BRIDGED<ProviderT>)
          provider.state.request = std::make_shared<const Request>(request);
       bool drew = false;
       if (guided)
@@ -619,20 +623,23 @@ void UpdateAtPresent(VkDevice device)
       return;
    std::scoped_lock lock(state->mutex);
    if (!dispatch->is_lost)
+   {
       Vulkan::EnsureInitialized(*state, *dispatch);
+      if (GetProvider() != Provider::None)
+      {
+         Vulkan::LumaTaa::PreparePipelines(std::get<Vulkan::LumaTaaProvider>(state->backends.providers).state, *dispatch);
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+         Vulkan::SRBridge::PreparePipelines(*state->session, *dispatch);
+#endif
+      }
+   }
    const DeviceData* const data = Devices::Find(device);
    const Resolutions resolutions = data ? data->GetResolutions() : Resolutions{};
    const Selection selection = GetSelection();
    state->fallback.Update(state->record, resolutions.output, selection, std::chrono::steady_clock::now());
    Vulkan::UpdateGuided(state->guided, state->record.ray_reconstruction, resolutions, selection);
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
-   if (const std::string status = Vulkan::SRBridge::GetStatus(*state->session); !status.empty())
-   {
-      Providers::ForEach(state->backends, [&]<typename ProviderT>(const ProviderT& provider) {
-         if constexpr (Vulkan::IS_IN_HELPER<ProviderT>)
-            state->record.capabilities[size_t(provider.type)].refusal = status;
-      });
-   }
+   Bridge::SetStatus(*state, Vulkan::SRBridge::GetStatus(*state->session));
    Vulkan::MarkPrepared(*state);
 #endif
    UpdateAtPresent(state->record, device);
@@ -647,14 +654,14 @@ void UpdateAtPresent(VkDevice device)
       if constexpr (requires { ReleaseUnused(provider.state, idle_frames); })
          ReleaseUnused(provider.state, idle_frames);
    });
+#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
+   if (Bridge::UpdateUnused(*state, idle_frames))
+      Vulkan::SRBridge::ReleaseTextures(*state->session, *dispatch);
+#endif
    if (!Providers::ReleaseUnselected(state->backends, selected, idle_frames, [](auto& provider) { ReleaseResources(provider.state); }))
       return;
    if (selected == Type::None)
       state->stand_in.reset();
-#if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
-   if (selected == Type::None || selected == Type::LumaTaa)
-      Vulkan::SRBridge::ReleaseTextures(*state->session);
-#endif
 }
 
 bool Draw(VkCommandBuffer command_buffer, const DrawOverrides& overrides)
@@ -685,9 +692,7 @@ bool Draw(VkCommandBuffer command_buffer, const DrawOverrides& overrides)
          return false;
    }
    const Request request = GetRequest(*dispatch, *recorded, images, overrides);
-   const auto is_in_helper = [&](Type type) {
-      return Providers::Visit(state.backends, type, []<typename ProviderT>(ProviderT&) { return IS_IN_HELPER<ProviderT>; });
-   };
+   const auto is_in_helper = [&](Type type) { return SR::Bridge::IsBridged(state.backends, type); };
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
    UpdatePreparation(state, *dispatch, *recorded, images, request, overrides, is_in_helper);
 #endif

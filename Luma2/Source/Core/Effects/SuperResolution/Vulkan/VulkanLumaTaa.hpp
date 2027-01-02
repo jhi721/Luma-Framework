@@ -34,6 +34,8 @@ struct State
 
 bool Init(State& state, VkDevice device);
 void Deinit(State& state);
+// Call it at each present. A worker creates the pipelines that the next draws may need, also while another provider draws, as Luma TAA may have to stand in for it.
+void PreparePipelines(const State& state, const Hooks::Vulkan::DeviceDispatch& dispatch);
 void ReleaseResources(State& state);
 bool UpdateSettings(State& state, VkCommandBuffer command_buffer, const SettingsData& settings);
 bool Evaluate(State& state, VkCommandBuffer command_buffer, const DrawInputs<Luma::Resources::Database::Vulkan::Image>& inputs, const DrawParams& params);

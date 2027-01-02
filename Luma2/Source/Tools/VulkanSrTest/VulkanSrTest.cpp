@@ -713,7 +713,16 @@ int main(int argc, char** argv)
          TestDestroyed(helper, get_provider, [&](bool presents) { draw_frame(upscaled, presents, false, false, false); }, [&] { DestroyDevice(swapchain.handle); });
          EndApp();
       }
-      TestHelper(helper, output_readback, reference_readback, upscaled.output, get_provider, get_status, [&](bool reads) { draw_frame(upscaled, true, reads, false, false); });
+      if (strcmp(helper, "abandoned") == 0)
+      {
+         const auto choose_next = [&](const char* name) {
+            choose(name, 0);
+            set_step(int(Step::Upscale), 0);
+         };
+         TestAbandoned(choose_next, get_provider, get_status, [&] { draw_frame(upscaled, true, false, false, false); });
+      }
+      else
+         TestHelper(helper, output_readback, reference_readback, upscaled.output, get_provider, get_status, [&](bool reads) { draw_frame(upscaled, true, reads, false, false); });
    }
    // Luma takes the step's settings at the present after its first draw, and the helper may have to prepare the provider for them
    ULONGLONG longest_preparing = 0;

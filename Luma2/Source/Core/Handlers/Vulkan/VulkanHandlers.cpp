@@ -675,6 +675,7 @@ void OnDeviceDestroyed(const Hooks::Vulkan::DeviceDispatch& dispatch)
 {
    const VkDevice device = dispatch.device;
    DestroyLateSwapchains(device, VK_NULL_HANDLE, UINT64_MAX); // The game's own work is over, and so is Luma's soon
+   Draw::Vulkan::StopJobs(dispatch); // They use what the variants release
    Shaders::Variants::Vulkan::ShaderObjects::OnDestroyDevice(device);
    Shaders::Variants::Vulkan::OnDestroyDevice(device);
    HandleOnDeviceDestroyed<Api::Vulkan>(

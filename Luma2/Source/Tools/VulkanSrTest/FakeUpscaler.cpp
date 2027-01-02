@@ -2,6 +2,7 @@
 // Its DLSS fills the output with HELPER_COLOR, by a copy: a driver may skip a clear to the color it cleared to before, as it can't see that Vulkan
 // wrote the texture since. The app puts it in the real one's place, once that has compiled the shaders.
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <filesystem>
@@ -207,6 +208,8 @@ int wmain(int argc, wchar_t** argv)
             message->textures[i] = Give(parent, shared);
          }
          filled.texture.Reset();
+         if (std::ranges::none_of(message->create, &TextureInfo::width))
+            std::ofstream(HELPER_RELEASED, std::ios::app) << "R";
          if (textures[OUTPUT] && !filled.Create(gpu, message->create[OUTPUT]))
             return 5;
          message->success = 1;
@@ -216,6 +219,8 @@ int wmain(int argc, wchar_t** argv)
       {
          if (mode == "prepare")
             Sleep(HELPER_PREPARE_TIME);
+         if (mode == "abandoned" && FailsNow())
+            Sleep(HELPER_ABANDONED_TIME);
          if (mode == "prepareends")
             return 8;
          message->success = mode != "preparerefused";

@@ -42,6 +42,8 @@ struct Process
    // Doesn't wait for its end: System::UpscalerProcess::IsEnding(CALLER) tells when the next may start. One with a request is terminated, the others are
    // asked to leave.
    void Stop();
+   // For the log, of a helper that didn't answer
+   std::string DescribeExit() const;
 
 private:
    bool Wait(DWORD timeout);

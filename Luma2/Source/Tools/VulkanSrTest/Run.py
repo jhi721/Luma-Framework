@@ -53,9 +53,10 @@ RUNS = {
 }
 # What the 64 bit helper of a 32 bit app may do: the real one is ended between two frames, the others are FakeUpscaler.cpp's. It's of another version, starts late,
 # refuses the draws, replies late, dies while the queue waits, or never replies: the app waits for its image, or only presents, or the driver doesn't end
-# the queue's wait with the helper (hangfences). It needs 30 seconds to prepare DLSS, can't, or ends each time it tries. The app destroys its device while the helper
+# the queue's wait with the helper (hangfences). It needs 30 seconds to prepare DLSS, can't, or ends each time it tries. Another
+# provider is chosen meanwhile (abandoned). The app destroys its device while the helper
 # has a draw, or owes only the reply.
-HELPERS = ("killed", "version", "late", "refuse", "slow", "die", "hang", "hangpresent", "hangfences", "prepare", "preparerefused", "prepareends", "destroy", "noreply")
+HELPERS = ("killed", "version", "late", "refuse", "slow", "die", "hang", "hangpresent", "hangfences", "prepare", "preparerefused", "prepareends", "abandoned", "destroy", "noreply")
 MEASURE = [] if X86 else ["nvidia-measurepublishing"]
 if X86:  # The upscalers are the helper's, for D3D12: the runs about the Vulkan ones are left out
     RUNS = {name: provider for name, provider in RUNS.items() if not name.endswith(("olddll", "refusing", "failing", "combined", "rdna2", "lite", "dynamic"))}

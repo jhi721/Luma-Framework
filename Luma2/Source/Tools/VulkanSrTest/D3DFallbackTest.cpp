@@ -22,10 +22,13 @@
 #include "Effects/SuperResolution/D3D12/D3D12Dlss.hpp"
 #include "Effects/SuperResolution/D3D12/D3D12FfxFsr.hpp"
 #include "Effects/SuperResolution/D3D12/D3D12LumaTaa.hpp"
+#include "Effects/SuperResolution/D3D12/D3D12SRBridge.hpp"
 #include "Effects/SuperResolution/D3D12/D3D12SuperResolution.hpp"
 #include "Effects/SuperResolution/D3D12/D3D12XeSS.hpp"
 #include "Effects/SuperResolution/SuperResolutionKeys.hpp"
 #include "Game/GameRegistry.hpp"
+#include "Hooks/D3D12/D3D12Lifetime.hpp"
+#include "Hooks/ObjectLifetime.hpp"
 #include "Log/Log.hpp"
 #include "Resources/D3D11/D3D11ResourceAllocator.hpp"
 #include "Resources/D3D11/D3D11ResourceDatabase.hpp"
@@ -145,14 +148,17 @@ bool XeSS::Init(State& state, ID3D11Device*, Display::D3D11::D3D12Interop::Conte
 #endif
 } // namespace Luma::Effects::SR::D3D11
 
-#if !defined(LUMA_USE_SR_BRIDGE)
 namespace Luma::Effects::SR::D3D12 {
 FAKE_PROVIDER(LumaTaa, ID3D12GraphicsCommandList, ID3D12Resource, Type::LumaTaa)
+
+bool LumaTaa::Init(State& state, ID3D12Device*) { return ::Init(state, Type::LumaTaa); }
+} // namespace Luma::Effects::SR::D3D12
+
+#if !defined(LUMA_USE_SR_BRIDGE)
+namespace Luma::Effects::SR::D3D12 {
 FAKE_PROVIDER(Dlss, ID3D12GraphicsCommandList, ID3D12Resource, Type::Dlss)
 FAKE_PROVIDER(FfxFsr, ID3D12GraphicsCommandList, ID3D12Resource, (state.want_fsr4 ? Type::Fsr4 : Type::Fsr3))
 FAKE_PROVIDER(XeSS, ID3D12GraphicsCommandList, ID3D12Resource, Type::XeSS)
-
-bool LumaTaa::Init(State& state, ID3D12Device*) { return ::Init(state, Type::LumaTaa); }
 
 bool Dlss::Init(State& state, ID3D12Device*) { return ::Init(state, Type::Dlss); }
 
@@ -167,89 +173,140 @@ bool FfxFsr::Init(State& state, ID3D12Device*, bool want_fsr4)
 #else
 // ---- The helper ----
 
-namespace Luma::Effects::SR::Bridge {
-struct Session
+namespace {
+int prepare_calls = 3; // Until one is done
+
+struct FakeSession
 {
    bool is_connected = false;
-   int starts_in = 0, prepares_in = 0; // Presents, and draws
+   int starts_in = 0, prepares_in = 0; // Presents, and its calls
    int prepares = 0;
+   bool has_memory = false;
    Type prepared = Type::None, preparing = Type::None;
+
+   bool Reconnect()
+   {
+      if (!is_connected && --starts_in <= 0)
+      {
+         is_connected = true;
+      }
+      return is_connected;
+   }
+
+   std::expected<bool, SR::Refusal> Prepare(Type type)
+   {
+      if (!is_connected)
+         return false;
+      if (prepared == type)
+         return true;
+      prepared = Type::None;
+      if (std::exchange(preparing, type) != type)
+      {
+         prepares++;
+         prepares_in = prepare_calls;
+         has_memory = true;
+      }
+      if (--prepares_in > 0)
+         return false;
+      preparing = Type::None;
+      if (Get(type).answer == Answer::NotMade)
+         return std::unexpected(SR::Refusal{"the helper couldn't prepare it", true});
+      prepared = type;
+      return true;
+   }
+
+   // As the clients': once, and not while it prepares
+   bool Release()
+   {
+      if (!has_memory || (preparing != Type::None && --prepares_in > 0))
+         return false;
+      preparing = prepared = Type::None;
+      return std::exchange(has_memory, false);
+   }
 };
 
-namespace {
-Session* helper = nullptr;
-}
+FakeSession* helper = nullptr;
+int sessions = 0, releases = 0;
 
-std::shared_ptr<Session> CreateSession(ID3D11Device*)
+bool HasHelperStream(ID3D11DeviceContext*) { return true; }
+
+bool HasHelperStream(ID3D12GraphicsCommandList* list) { return Hooks::Lifetime::GetState<SR::D3D12::SRBridge::CommandStream>(list) != nullptr; }
+} // namespace
+
+// What both clients declare
+#define FAKE_CLIENT(Device, Context, Input)                                                                                                              \
+   std::shared_ptr<Session> CreateSession(Device*)                                                                                                       \
+   {                                                                                                                                                     \
+      const auto session = std::make_shared<Session>();                                                                                                  \
+      helper = session.get();                                                                                                                            \
+      sessions++;                                                                                                                                        \
+      session->starts_in = 6;                                                                                                                            \
+      return session;                                                                                                                                    \
+   }                                                                                                                                                     \
+                                                                                                                                                         \
+   bool Connected(const Session& session) { return session.is_connected; }                                                                               \
+                                                                                                                                                         \
+   bool Reconnect(Session& session, Device*) { return session.Reconnect(); }                                                                             \
+                                                                                                                                                         \
+   std::string GetStatus(const Session& session) { return session.is_connected ? "" : "the helper is starting"; }                                        \
+                                                                                                                                                         \
+   bool Initialize(State& state, Type type)                                                                                                              \
+   {                                                                                                                                                     \
+      state.type = type;                                                                                                                                 \
+      state.capabilities = {.initialized = true, .supported = Get(type).answer != Answer::Unavailable};                                                  \
+      return state.capabilities.supported;                                                                                                               \
+   }                                                                                                                                                     \
+                                                                                                                                                         \
+   bool IsPrepared(const Session& session, Type type) { return session.is_connected && session.prepared == type; }                                       \
+                                                                                                                                                         \
+   bool IsPreparing(const Session& session, Type type) { return session.is_connected && session.preparing == type; }                                     \
+                                                                                                                                                         \
+   std::expected<bool, Refusal> Prepare(Session& session, Context* context, Type type, const SettingsData&, const DrawParams&, const DrawInputs<Input>&) \
+   {                                                                                                                                                     \
+      if (!HasHelperStream(context))                                                                                                                     \
+         return std::unexpected(Refusal{"the list has no stream"});                                                                                      \
+      return session.Prepare(type);                                                                                                                      \
+   }                                                                                                                                                     \
+                                                                                                                                                         \
+   void ReleaseTextures(Session& session) { releases += session.Release(); }                                                                             \
+                                                                                                                                                         \
+   void Deinit(State& state) { state = {}; }                                                                                                             \
+                                                                                                                                                         \
+   void ReleaseResources(State&) {}                                                                                                                      \
+                                                                                                                                                         \
+   bool UpdateSettings(State& state, Context*, const SettingsData&) { return ::Update(state, state.type); }                                              \
+                                                                                                                                                         \
+   bool Evaluate(State& state, Context* context, const DrawInputs<Input>&, const DrawParams&)                                                            \
+   {                                                                                                                                                     \
+      if (!HasHelperStream(context))                                                                                                                     \
+      {                                                                                                                                                  \
+         state.refusal = {"the list has no stream"};                                                                                                     \
+         return false;                                                                                                                                   \
+      }                                                                                                                                                  \
+      if (Get(state.type).answer == Answer::Lost)                                                                                                        \
+      {                                                                                                                                                  \
+         static_cast<FakeSession&>(*state.session) = {.starts_in = 3};                                                                                   \
+      }                                                                                                                                                  \
+      return ::Evaluate(state, state.type);                                                                                                              \
+   }                                                                                                                                                     \
+                                                                                                                                                         \
+   int GetJitterPhases(const State&) { return 8; }
+
+namespace Luma::Effects::SR::Bridge {
+struct Session : FakeSession
 {
-   const auto session = std::make_shared<Session>();
-   helper = session.get();
-   session->starts_in = 6;
-   return session;
-}
+};
 
-bool Connected(const Session& session) { return session.is_connected; }
-
-bool Reconnect(Session& session, ID3D11Device*)
-{
-   if (!session.is_connected && --session.starts_in <= 0)
-   {
-      session.is_connected = true;
-   }
-   return session.is_connected;
-}
-
-std::string GetStatus(const Session& session) { return session.is_connected ? "" : "the helper is starting"; }
-
-bool Initialize(State& state, Type type)
-{
-   state.type = type;
-   state.capabilities = {.initialized = true, .supported = Get(type).answer != Answer::Unavailable};
-   return state.capabilities.supported;
-}
-
-bool IsPrepared(const Session& session, Type type) { return session.is_connected && session.prepared == type; }
-
-bool IsPreparing(const Session& session, Type type) { return session.is_connected && session.preparing == type; }
-
-std::expected<bool, Refusal> Prepare(Session& session, ID3D11DeviceContext*, Type type, const SettingsData&, const DrawParams&, const DrawInputs<ID3D11Resource>&)
-{
-   if (!session.is_connected)
-      return false;
-   if (session.prepared == type)
-      return true;
-   session.prepared = Type::None;
-   if (std::exchange(session.preparing, type) != type)
-   {
-      session.prepares++;
-      session.prepares_in = 3;
-   }
-   if (--session.prepares_in > 0)
-      return false;
-   session.preparing = Type::None;
-   if (Get(type).answer == Answer::NotMade)
-      return std::unexpected(Refusal{"the helper couldn't prepare it", true});
-   session.prepared = type;
-   return true;
-}
-
-void Deinit(State& state) { state = {}; }
-
-void ReleaseResources(State&) {}
-
-bool UpdateSettings(State& state, ID3D11DeviceContext*, const SettingsData&) { return ::Update(state, state.type); }
-
-bool Evaluate(State& state, ID3D11DeviceContext*, const DrawInputs<ID3D11Resource>&, const DrawParams&)
-{
-   if (Get(state.type).answer == Answer::Lost)
-   {
-      *state.session = {.starts_in = 3};
-   }
-   return ::Evaluate(state, state.type);
-}
-
-int GetJitterPhases(const State&) { return 8; }
+FAKE_CLIENT(ID3D11Device, ID3D11DeviceContext, ID3D11Resource)
 } // namespace Luma::Effects::SR::Bridge
+
+namespace Luma::Effects::SR::D3D12::SRBridge {
+struct Session : FakeSession
+{
+};
+
+FAKE_CLIENT(ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource)
+} // namespace Luma::Effects::SR::D3D12::SRBridge
 #endif
 
 // ---- The rest of Core ----
@@ -428,6 +485,15 @@ struct D3D12Game
       SR::CreateDeviceObjects(device.Get());
    }
 
+   // As if Luma owned the list, or the game
+   void SetStream(bool has_stream)
+   {
+      if (has_stream)
+         Hooks::Lifetime::SetState<SR::D3D12::SRBridge::CommandStream>(list.Get());
+      else
+         Hooks::Lifetime::RemoveState<SR::D3D12::SRBridge::CommandStream>(list.Get());
+   }
+
    ~D3D12Game() { SR::ReleaseDeviceObjects(device.Get()); }
 
    bool Draw() { return SR::Draw(list.Get()); }
@@ -597,47 +663,118 @@ void TestLostDevice()
    Check(FAILED(device->GetDeviceRemovedReason()) && Frames(game, 10) == Type::None && Get(Type::Fsr4).asked == 0 && errors.empty(), "D3D12: a device that is lost is no provider's fault");
 }
 #else
+template <typename Game>
 void TestHelper()
 {
    using enum Type;
    const auto get_info = [] { return SR::GetRuntimeInfo(); };
+   const auto check = [](bool passed, std::string_view name) { Check(passed, std::format("{}: {}", Game::NAME, name)); };
+   const auto set_stream = [](Game& game) {
+      if constexpr (requires { game.SetStream(true); })
+         game.SetStream(true);
+   };
    Start(Provider::Dlss);
-   D3D11Game game;
+   Game game;
+   set_stream(game);
    SR::UpdateAtPresent(game.device.Get());
-   Check(Frame(game) == LumaTaa && SR::GetRefusal(get_info()) == "DLSS isn't available: the helper is starting" && get_info().provider == Provider::Dlss, "helper: Luma TAA draws while it starts, and the user is told");
-   while (!SR::Bridge::helper->is_connected)
+   check(Frame(game) == LumaTaa && SR::GetRefusal(get_info()) == "DLSS isn't available: the helper is starting" && get_info().provider == Provider::Dlss, "helper: Luma TAA draws while it starts, and the user is told");
+   while (!helper->is_connected)
       Frame(game);
-   Check(Frame(game) == LumaTaa && SR::GetPreparationStatus(get_info()) == "DLSS is being prepared, Luma TAA runs until then", "helper: and while it prepares DLSS");
-   Check(Frames(game, 5) == Dlss && Frames(game, 100) == Dlss && SR::Bridge::helper->prepares == 1 && errors.empty(), "helper: then DLSS does");
+   check(Frame(game) == LumaTaa && SR::GetPreparationStatus(get_info()) == "DLSS is being prepared, Luma TAA runs until then", "helper: and while it prepares DLSS");
+   check(Frames(game, 5) == Dlss && Frames(game, 100) == Dlss && helper->prepares == 1 && errors.empty(), "helper: then DLSS does");
+
+   // The user prefers Luma TAA: the helper gives back what it has, once
+   releases = 0;
+   choice = Provider::LumaTaa;
+   const int idle = int(Resources::Pool::GetOptions().idle_evict_frames);
+   check(Frames(game, idle - 10) == LumaTaa && releases == 0, "helper: it keeps what it has for a while after another choice");
+   check(Frames(game, idle) == LumaTaa && releases == 1, "helper: then it gives it back");
+   choice = Provider::Dlss;
+   check(Frames(game, 20) == Dlss && helper->prepares == 2 && releases == 1 && errors.empty(), "helper: DLSS is prepared again when it's picked");
+
+   // Another choice while it prepares, for longer than it would keep what it has
+   prepare_calls = idle + 30;
+   releases = 0;
+   helper->prepared = None;
+   check(Frames(game, 10) == LumaTaa && SR::GetRuntimeInfo().backends[size_t(Dlss)].preparing, "helper: a long preparation");
+   choice = Provider::LumaTaa;
+   check(Frames(game, idle + 10) == LumaTaa && releases == 0, "helper: another choice meanwhile, it can't give anything back yet");
+   check(Frames(game, idle + 100) == LumaTaa && releases == 1, "helper: it does once it can");
+   choice = Provider::Dlss;
+   check(Frames(game, idle + 20) == LumaTaa && Frames(game, 20) == Dlss && releases == 1, "helper: what it prepares for so long is kept when it's the choice");
+   prepare_calls = 3;
 
    // It refuses to prepare
    Get(Dlss).answer = Answer::NotMade;
    dlss_preset = 1;
-   SR::Bridge::helper->prepared = None;
-   SR::Bridge::helper->prepares = 0;
-   Check(Frames(game, 20) == Fsr4 && SR::GetRefusal(get_info()) == "DLSS doesn't run: the helper couldn't prepare it" && get_info().provider == Provider::Dlss, "helper: one that it can't prepare gives the draw to the next one");
-   Check(Frames(game, 100) == Fsr4 && SR::Bridge::helper->prepares == 2 && errors.size() == 1, "helper: each is prepared once");
+   helper->prepared = None;
+   helper->prepares = 0;
+   check(Frames(game, 20) == Fsr4 && SR::GetRefusal(get_info()) == "DLSS doesn't run: the helper couldn't prepare it" && get_info().provider == Provider::Dlss, "helper: one that it can't prepare gives the draw to the next one");
+   check(Frames(game, 100) == Fsr4 && helper->prepares == 2 && errors.size() == 1, "helper: each is prepared once");
 
    // It fails at the draws
    Get(Fsr4).answer = Answer::Fails;
-   Check(Frames(game, 20) == XeSS && errors.size() == 2, "helper: so does one that fails at the draws");
+   check(Frames(game, 20) == XeSS && errors.size() == 2, "helper: so does one that fails at the draws");
 
    // It ends with a draw: it's no refusal, the same one goes on
    Get(XeSS).answer = Answer::Lost;
    Frame(game);
    Get(XeSS).answer = Answer::Draws;
-   Check(Frame(game) == LumaTaa && Frames(game, 20) == XeSS && errors.size() == 2, "helper: lost, it's started again and Luma TAA draws meanwhile");
+   check(Frame(game) == LumaTaa && Frames(game, 20) == XeSS && errors.size() == 2, "helper: lost, it's started again and Luma TAA draws meanwhile");
+
+   // All of its providers were refused for longer than it keeps its memory, then the user changes a setting. What it prepares next has to be kept for the draws.
+   Start(Provider::Dlss);
+   for (const Type type : {Dlss, Fsr4, XeSS, Fsr3})
+      Get(type).answer = Answer::NotMade;
+   helper->prepared = None;
+   releases = 0;
+   check(Frames(game, idle + 100) == LumaTaa && releases > 0, "helper: it gives back what it has after it refused all");
+   for (const Type type : {Dlss, Fsr4, XeSS, Fsr3})
+      Get(type).answer = Answer::Draws;
+   prepare_calls = 4; // The preparation ends at a present, not in a draw
+   dlss_preset = 1;
+   check(Frames(game, 30) == Dlss, "helper: one that it refused draws once it's asked again");
+   prepare_calls = 3;
 
    {
       Start(Provider::XeSS);
       Get(XeSS).answer = Answer::Unavailable;
-      D3D11Game other;
+      Game other;
+      set_stream(other);
       SR::UpdateAtPresent(other.device.Get());
-      while (!SR::Bridge::helper->is_connected)
+      do // On D3D12 the first draw starts it
          Frame(other);
+      while (!helper->is_connected);
       Frame(other);
-      Check(SR::GetRefusal(get_info()) == "XeSS isn't available (see Luma-Upscaler.log)", "helper: one it doesn't have, the user is told of its log");
+      check(SR::GetRefusal(get_info()) == "XeSS isn't available (see Luma-Upscaler.log)", "helper: one it doesn't have, the user is told of its log");
    }
+}
+
+// A 32 bit D3D12 game's own lists can't wait for the helper
+void TestStreams()
+{
+   {
+      Start(Provider::Dlss);
+      sessions = 0;
+      D3D12Game game;
+      SR::UpdateAtPresent(game.device.Get());
+      Check(Frames(game, 100) == Type::LumaTaa && sessions == 0 && errors.empty(), "D3D12: no helper is started for a game that only has its own lists, and Luma TAA draws");
+      Check(SR::GetRefusal(SR::GetRuntimeInfo()).contains("command lists that Luma owns"), "D3D12: and the user is told");
+      game.SetStream(true);
+      Check(Frames(game, 20) == Type::Dlss && sessions == 1, "D3D12: a list of Luma's own starts it");
+      game.SetStream(false);
+      Check(Frames(game, 20) == Type::LumaTaa && Frames(game, 100) == Type::LumaTaa && errors.size() == 4, "D3D12: a list of the game's after that is Luma TAA's, each of the helper's refuses it once");
+   }
+   // Without Luma TAA nobody draws in those, which the others don't wait for
+   Start(Provider::Dlss);
+   Get(Type::LumaTaa).answer = Answer::Unavailable;
+   D3D12Game game;
+   game.SetStream(true);
+   Check(Frames(game, 20) == Type::Dlss, "D3D12: the helper's without Luma TAA");
+   game.SetStream(false);
+   Check(Frames(game, 20) == Type::None, "D3D12: nobody draws in a list of the game's");
+   game.SetStream(true);
+   Check(Frames(game, 20) == Type::Dlss, "D3D12: a refused list doesn't refuse Luma's own");
 }
 #endif
 } // namespace
@@ -647,7 +784,9 @@ int main()
    std::setvbuf(stdout, nullptr, _IONBF, 0);
    SR::SetOptions({.enable = true});
 #if defined(LUMA_USE_SR_BRIDGE)
-   TestHelper();
+   TestHelper<D3D11Game>();
+   TestHelper<D3D12Game>();
+   TestStreams();
 #else
    Test<D3D11Game>();
    Test<D3D12Game>();

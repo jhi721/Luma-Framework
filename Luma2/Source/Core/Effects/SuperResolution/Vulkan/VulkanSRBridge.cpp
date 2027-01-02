@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "Draw/Draw.hpp"
+#include "Draw/Vulkan/VulkanDrawObjects.hpp"
 #include "Effects/SuperResolution/SRBridgeSession.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Log/Log.hpp"
@@ -37,7 +38,14 @@ using SR::Bridge::TEXTURES;
 constexpr auto& BINDINGS = INPUT_BINDINGS<Image>;
 static_assert(BINDINGS.size() == TEXTURES);
 constexpr size_t OUTPUT = std::ranges::find(BINDINGS, InputUsage::Output, &InputBinding<Image>::usage) - BINDINGS.begin();
-constexpr std::array SHADERS = {"SRBridgeSeed_CS"_h, "Copy_CS"_h, "CopyDepth_CS"_h};
+
+struct Pass
+{
+   uint64_t shader;
+   bool linear_first = false;
+};
+
+constexpr Pass SEED = {"SRBridgeSeed_CS"_h, true}, COPY = {"Copy_CS"_h}, COPY_DEPTH = {"CopyDepth_CS"_h};
 
 // Of the draws of one helper. Their command buffers keep them.
 struct Fences
@@ -174,6 +182,7 @@ struct Session : SR::Bridge::HelperSession<Connection>
    std::mutex mutex; // For all of it
    std::optional<LUID> adapter;
    std::string refusal; // Why the device can't have the helper
+   bool has_pipelines = false;
    std::vector<Outcome> outcomes;
 };
 
@@ -187,9 +196,7 @@ void Refuse(Session& session, std::string reason)
 
 std::string GetProcessStatus(const Connection& connection)
 {
-   DWORD code = 0;
-   GetExitCodeProcess(connection.process.Get(), &code);
-   return SR::Bridge::DescribeExitCode(connection.was_late ? ERROR_TIMEOUT : code);
+   return connection.was_late ? SR::Bridge::DescribeExitCode(ERROR_TIMEOUT) : connection.DescribeExit();
 }
 
 void AddOutcome(Session& session, const RecordedDraw& draw)
@@ -267,7 +274,7 @@ void AskForTextures(Connection& connection, const std::array<TextureInfo, TEXTUR
    connection.Send(Command::Create);
 }
 
-// The textures that the helper made, which are null when none were asked for
+// The textures that the helper made
 std::expected<std::shared_ptr<const Textures>, Refusal> ImportTextures(Connection& connection, const DeviceDispatch& dispatch, const std::array<TextureInfo, TEXTURES>& infos)
 {
 #if DEVELOPMENT
@@ -300,8 +307,6 @@ std::expected<std::shared_ptr<const Textures>, Refusal> ImportTextures(Connectio
    }
    if (!error.empty())
       return std::unexpected(Refusal{std::move(error), true});
-   if (!infos[OUTPUT].width)
-      return nullptr;
 #if DEVELOPMENT
    GlobalMemoryStatusEx(&after);
    uint64_t size = 0;
@@ -338,6 +343,15 @@ std::expected<bool, Refusal> IsIdle(Session& session, const DeviceDispatch& disp
    return false;
 }
 
+// Requests all of them. False while one isn't ready.
+bool HasPipelines(const DeviceDispatch& dispatch)
+{
+   bool has_all = true;
+   for (const Pass& pass : {SEED, COPY, COPY_DEPTH})
+      has_all &= Draw::Vulkan::PreparePipeline(dispatch, pass.shader, pass.linear_first);
+   return has_all;
+}
+
 // The first part: the inputs for the helper, and what's shown without it
 bool RecordInputs(VkCommandBuffer command_buffer, const Textures& textures, const DrawInputs<Image>& inputs, const SettingsData& settings, const DrawParams& params)
 {
@@ -355,8 +369,8 @@ bool RecordInputs(VkCommandBuffer command_buffer, const Textures& textures, cons
 
    if (!Draw::Vulkan::DispatchCompute(command_buffer,
           {.name = NAME,
-             .shader = "SRBridgeSeed_CS"_h,
-             .inputs = {.sources = {inputs.source_color, 1}, .constants = std::as_bytes(std::span(&constants, 1)), .linear_first = true},
+             .shader = SEED.shader,
+             .inputs = {.sources = {inputs.source_color, 1}, .constants = std::as_bytes(std::span(&constants, 1)), .linear_first = SEED.linear_first},
              .outputs = {textures.images[OUTPUT]},
              .groups = {(settings.output_width + 7) / 8, (settings.output_height + 7) / 8, 1}}))
       return false;
@@ -371,7 +385,7 @@ bool RecordInputs(VkCommandBuffer command_buffer, const Textures& textures, cons
       const uint32_t width = is_whole ? size.width : std::min(size.width, params.render_width), height = is_whole ? size.height : std::min(size.height, params.render_height);
       if (!Draw::Vulkan::DispatchCompute(command_buffer,
              {.name = NAME,
-                .shader = BINDINGS[i].field == &DrawInputs<Image>::depth_buffer ? "CopyDepth_CS"_h : "Copy_CS"_h,
+                .shader = BINDINGS[i].field == &DrawInputs<Image>::depth_buffer ? COPY_DEPTH.shader : COPY.shader,
                 .inputs = {.sources = {input, 1}},
                 .outputs = {textures.images[i]},
                 .groups = {(width + 7) / 8, (height + 7) / 8, 1}}))
@@ -470,7 +484,7 @@ std::expected<bool, Refusal> Prepare(Session& session, const DeviceDispatch& dis
       return is_idle;
    const bool has_textures = session.connection->textures && session.connection->textures->infos == wanted.textures;
    if (session.connection->prepared == wanted && has_textures)
-      return true;
+      return session.has_pipelines;
    if (std::expected<void, Refusal> checked = CheckTextures(dispatch, wanted.textures); !checked)
       return std::unexpected(std::move(checked.error()));
    if (!Settle(session)) // It has the last draw since the last present, or for longer than that
@@ -486,20 +500,29 @@ std::expected<bool, Refusal> Prepare(Session& session, const DeviceDispatch& dis
 bool IsPrepared(Session& session, Type type)
 {
    std::scoped_lock lock(session.mutex);
-   return session.IsConnected() && session.connection->textures && session.connection->prepared && session.connection->prepared->type == type;
+   return session.IsPrepared(type) && session.connection->textures && session.has_pipelines;
 }
 
 bool IsPreparing(Session& session, Type type)
 {
    std::scoped_lock lock(session.mutex);
-   return session.connection && session.connection->preparing && session.connection->preparing->type == type;
+   return session.IsPreparing(type);
 }
 
-void ReleaseTextures(Session& session)
+void PreparePipelines(Session& session, const DeviceDispatch& dispatch)
 {
    std::scoped_lock lock(session.mutex);
-   if (session.IsConnected() && session.connection->textures && session.IsIdle() && Settle(session))
-      AskForTextures(*session.connection, {});
+   if (session.refusal.empty())
+      session.has_pipelines = HasPipelines(dispatch);
+}
+
+void ReleaseTextures(Session& session, const DeviceDispatch& dispatch)
+{
+   std::scoped_lock lock(session.mutex);
+   if (!session.connection || !session.connection->has_memory || !session.IsConnected() || !IsIdle(session, dispatch).value_or(false) || !Settle(session))
+      return;
+   session.connection->textures.reset(); // The last command buffer that uses them releases them
+   session.preparations.Release(*session.connection, GetTickCount64());
 }
 
 void Release(Session& session)
@@ -535,7 +558,7 @@ Submission::Submission(const DeviceDispatch& dispatch, VkQueue queue, std::span<
    if (!session->IsConnected())
       return;
    Connection& connection = *session->connection;
-   if (connection.preparing || connection.creating) // It has no time for them: what the output was given is shown
+   if (connection.preparing || connection.creating || connection.releasing) // It's busy, so the output keeps what RecordInputs wrote
       return;
    bool waits_for_queue = connection.copied && connection.queue != queue;
    for (Submitted& submitted : draws)
@@ -621,8 +644,8 @@ bool Evaluate(State& state, VkCommandBuffer command_buffer, const DrawInputs<Ima
       state.refusal = {std::format("the command buffer can't be split for the 64 bit helper: {}", error)};
       return false;
    }
-   if (std::ranges::any_of(SHADERS, [&](uint64_t shader) { return !DB::HasShader(dispatch->device, shader); }))
-      return false; // Still compiling: the game's own draw runs meanwhile
+   if (!HasPipelines(*dispatch))
+      return false; // A shader was recompiled: the game's own draw runs meanwhile
 
    std::shared_ptr<const Textures> textures;
    std::shared_ptr<const Fences> fences;
@@ -659,7 +682,7 @@ bool Evaluate(State& state, VkCommandBuffer command_buffer, const DrawInputs<Ima
    Imports::TakeImages(dispatch->functions, command_buffer, recorded->queue_family, {&textures->images[OUTPUT].image, 1});
    if (!Draw::Vulkan::DispatchCompute(command_buffer,
           {.name = "Super Resolution output",
-             .shader = "Copy_CS"_h,
+             .shader = COPY.shader,
              .inputs = {.sources = {&textures->images[OUTPUT], 1}},
              .outputs = {*inputs.output_color},
              .groups = {(state.settings.output_width + 7) / 8, (state.settings.output_height + 7) / 8, 1}}))

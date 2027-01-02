@@ -20,6 +20,7 @@ namespace Dlss {
 struct State
 {
    Capabilities capabilities;
+   bool frees_memory = false; // NGX keeps the memory of a released feature for the next one otherwise: half a GB in 4K
    SettingsData settings;
    Microsoft::WRL::ComPtr<ID3D12Device> device;
    NVSDK_NGX_Parameter* capabilities_params = nullptr;

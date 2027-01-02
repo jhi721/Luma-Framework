@@ -99,6 +99,19 @@ IUnknown* Reference(ID3D12GraphicsCommandList* command_list, RetainedObject& ret
    return current;
 }
 
+bool Retain(ID3D12GraphicsCommandList* command_list, IUnknown* object)
+{
+   ListReferences* references = object ? GetOrCreateStateCached<ListReferences>(command_list) : nullptr;
+   if (!references)
+      return false;
+   if (IUnknown*& held = references->held[GetSlot(object)]; held != object)
+   {
+      held = object;
+      references->objects.emplace_back(object);
+   }
+   return true;
+}
+
 ID3D12Device* GetDevice(ID3D12GraphicsCommandList* command_list)
 {
    ListDevice* cached = GetOrCreateStateCached<ListDevice>(command_list);

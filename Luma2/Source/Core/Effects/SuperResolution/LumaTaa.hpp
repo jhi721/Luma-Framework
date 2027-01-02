@@ -70,6 +70,8 @@ bool HasHistory2x(const SettingsData& settings);
 bool HasResurrection(const SettingsData& settings);
 bool HasRepeatCheck(const SettingsData& settings);
 uint64_t GetShaderHash(const SettingsData& settings);
+// All that GetShaderHash can give for a quality
+std::array<uint64_t, 3> GetShaderHashes(uint32_t quality);
 int ComputeJitterPhases(const SettingsData& settings);
 
 // Records the draw's jitter: once per draw, FinishDraw after it
