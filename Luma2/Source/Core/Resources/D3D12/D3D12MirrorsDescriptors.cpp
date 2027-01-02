@@ -5,11 +5,14 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <format>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -20,6 +23,7 @@
 #include "Common/Seqlock.hpp"
 #include "Hooks/HookScope.hpp"
 #include "Hooks/ObjectLifetime.hpp"
+#include "Log/Log.hpp"
 #include "Resources/D3D12/D3D12Descriptors.hpp"
 #include "Resources/D3D12/D3D12HeapTable.hpp"
 #include "Resources/ResourceChains.hpp"
@@ -27,6 +31,7 @@
 #include "Resources/ResourceScaling.hpp"
 #include "Resources/ResourceUpgrades.hpp"
 #include "Resources/SamplerMirrors.hpp"
+#include "Trace/StateNames.hpp"
 #include "Utils/Debug.hpp"
 
 using Microsoft::WRL::ComPtr;
@@ -125,6 +130,20 @@ ResourceViewShard& GetViewShard(const ID3D12Resource* resource)
    return view_shards[(reinterpret_cast<uintptr_t>(resource) >> 8) % view_shards.size()];
 }
 
+// What the game put in a shader-visible sampler heap, which it may never write again: a change of the LOD bias has to rewrite it
+struct BoundSamplers
+{
+   ID3D12Device* device = nullptr;
+   uint64_t start = 0;
+   uint32_t increment = 0;
+   std::mutex mutex; // Before handles_mutex and the heap table's. Held while Luma writes the heap.
+   std::vector<std::optional<D3D12_SAMPLER_DESC>> samplers; // The game's, of those that can have a mirror. Empty once the heap is gone.
+   uint32_t generation = 0;
+   bool swapping = false;
+
+   D3D12_CPU_DESCRIPTOR_HANDLE GetHandle(size_t index) const { return {SIZE_T(start + index * increment)}; }
+};
+
 struct TrackedHeap
 {
    uint64_t start = 0;
@@ -133,6 +152,7 @@ struct TrackedHeap
    bool shader_visible = false; // Then it has neither of these
    std::vector<std::atomic<uint64_t>> slot_bits; // The descriptors in `handles`: most copies are of none
    DescriptorArray<TrackedUnmirroredView> views; // A null resource for none
+   std::shared_ptr<BoundSamplers> bound_samplers; // Only with Samplers::Options::bias_only
 
    TrackedHeap(uint64_t start, uint32_t count, uint32_t increment, bool shader_visible)
        : start(start), count(count), increment(increment), shader_visible(shader_visible), slot_bits(shader_visible ? 0 : (size_t(count) + 63) / 64),
@@ -291,6 +311,11 @@ struct HeapState
    ~HeapState()
    {
       heaps.Remove(heap.get());
+      if (heap->bound_samplers)
+      {
+         std::scoped_lock lock(heap->bound_samplers->mutex);
+         heap->bound_samplers->samplers.clear();
+      }
       if (heap->shader_visible)
          return;
       {
@@ -564,6 +589,39 @@ void CopyUnmirroredViews(D3D12_CPU_DESCRIPTOR_HANDLE destination, D3D12_CPU_DESC
       // Backwards into the later descriptors, for ranges that overlap
       const uint32_t offset = destination.ptr > source.ptr ? size - 1 - i : i;
       CopyUnmirroredView(*to, first_to + offset, from ? from->views.Find(first_from + offset) : nullptr);
+   }
+}
+
+// With its mutex
+void WriteBoundSampler(const BoundSamplers& bound, size_t index, const D3D12_SAMPLER_DESC& game_sampler, bool swapping)
+{
+   const std::optional<D3D12_SAMPLER_DESC> mirror = swapping ? Samplers::GetMirrorDesc(game_sampler, Samplers::GetLodBiasOffset(bound.device)) : std::nullopt;
+   Hooks::Scope::Guard scope;
+   bound.device->CreateSampler(mirror ? &*mirror : &game_sampler, bound.GetHandle(index));
+}
+
+// After the game's copy. RefreshBoundSamplers may have written over it meanwhile, where there was a sampler before.
+void CopyBoundSamplers(BoundSamplers& bound, D3D12_CPU_DESCRIPTOR_HANDLE destination, D3D12_CPU_DESCRIPTOR_HANDLE source, UINT count, bool swapping)
+{
+   std::scoped_lock lock(bound.mutex);
+   const size_t first = size_t((destination.ptr - bound.start) / bound.increment);
+   for (size_t i = 0; i < count && first + i < bound.samplers.size(); i++)
+   {
+      std::optional<D3D12_SAMPLER_DESC>& sampler = bound.samplers[first + i];
+      const D3D12_CPU_DESCRIPTOR_HANDLE from = {source.ptr + i * bound.increment};
+      const bool had_sampler = sampler.has_value();
+      const Slot* slot = Internal::FindSlot(from.ptr);
+      sampler = slot ? std::optional(slot->game_sampler) : std::nullopt;
+      if (sampler)
+      {
+         WriteBoundSampler(bound, first + i, *sampler, swapping);
+         Internal::swapped_copies.Add();
+      }
+      else if (had_sampler)
+      {
+         Hooks::Scope::Guard scope;
+         bound.device->CopyDescriptorsSimple(1, bound.GetHandle(first + i), from, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+      }
    }
 }
 
@@ -843,6 +901,14 @@ void TrackHeap(ID3D12Device* device, ID3D12DescriptorHeap* heap, const D3D12_DES
 {
    auto tracked = std::make_shared<TrackedHeap>(heap->GetCPUDescriptorHandleForHeapStart().ptr, desc.NumDescriptors, Internal::GetIncrement(device, desc.Type),
       (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0);
+   if (tracked->shader_visible && desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && Samplers::GetOptions().bias_only)
+   {
+      tracked->bound_samplers = std::make_shared<BoundSamplers>();
+      tracked->bound_samplers->device = device;
+      tracked->bound_samplers->start = tracked->start;
+      tracked->bound_samplers->increment = tracked->increment;
+      tracked->bound_samplers->samplers.resize(desc.NumDescriptors);
+   }
    if (Hooks::Lifetime::SetState<HeapState>(heap, tracked))
       heaps.Add(tracked->start, tracked->GetEnd(), tracked);
 }
@@ -883,14 +949,52 @@ void TrackView(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination, Vi
    Remember(destination.ptr, std::move(slot));
 }
 
+#if DEVELOPMENT
+namespace {
+// Each kind once. What a shader reads is in the trace, without the anisotropy and LOD limits.
+void LogSampler(const D3D12_SAMPLER_DESC& desc, bool is_shader_visible)
+{
+   static std::mutex mutex;
+   static std::set<std::string> logged;
+   const std::string text = std::format("{}, {} {} {}, anisotropy {}, LOD bias {}, LOD {} to {}, into a {} heap", Trace::StateNames::GetFilterName(uint32_t(desc.Filter)),
+      Trace::StateNames::GetAddressName(uint32_t(desc.AddressU)), Trace::StateNames::GetAddressName(uint32_t(desc.AddressV)),
+      Trace::StateNames::GetAddressName(uint32_t(desc.AddressW)), desc.MaxAnisotropy, desc.MipLODBias, desc.MinLOD, desc.MaxLOD, is_shader_visible ? "shader-visible" : "CPU");
+   std::scoped_lock lock(mutex);
+   if (logged.insert(text).second)
+      Log::Info("D3D12: the game made a sampler: {}", text);
+}
+} // namespace
+#endif
+
 void TrackSampler(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination, const D3D12_SAMPLER_DESC& desc, bool swapping)
 {
-   const std::optional<D3D12_SAMPLER_DESC> mirror = Samplers::GetMirrorDesc(desc, Samplers::GetLodBiasOffset(device));
-   if (!mirror)
-      return Forget(destination.ptr);
-   if (IsShaderVisible(destination.ptr))
+   const bool is_shader_visible = IsShaderVisible(destination.ptr);
+#if DEVELOPMENT
+   LogSampler(desc, is_shader_visible);
+#endif
+   if (const TrackedHeap* heap = heaps.Find(destination.ptr); heap && heap->bound_samplers)
    {
-      if (swapping)
+      const std::shared_ptr<BoundSamplers> bound = heap->bound_samplers;
+      std::scoped_lock lock(bound->mutex);
+      const size_t index = size_t((destination.ptr - bound->start) / bound->increment);
+      if (index >= bound->samplers.size())
+         return;
+      const bool had_sampler = bound->samplers[index].has_value();
+      const bool can_have_mirror = Samplers::CanHaveMirror(desc);
+      bound->samplers[index] = can_have_mirror ? std::optional(desc) : std::nullopt;
+      if (can_have_mirror || had_sampler)
+      {
+         WriteBoundSampler(*bound, index, desc, swapping);
+         Internal::direct_writes++;
+      }
+      return;
+   }
+   if (!Samplers::CanHaveMirror(desc))
+      return Forget(destination.ptr);
+   const std::optional<D3D12_SAMPLER_DESC> mirror = Samplers::GetMirrorDesc(desc, Samplers::GetLodBiasOffset(device));
+   if (is_shader_visible)
+   {
+      if (swapping && mirror)
       {
          Hooks::Scope::Guard scope;
          device->CreateSampler(&*mirror, destination);
@@ -906,8 +1010,10 @@ void TrackSampler(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination,
    slot->generation = Samplers::GetGeneration(device);
    Internal::sampler_count++;
    {
+      // The game's while there's no mirror: a later offset changes it
+      const D3D12_SAMPLER_DESC slot_desc = mirror.value_or(desc);
       Hooks::Scope::Guard scope;
-      device->CreateSampler(&*mirror, {SIZE_T(slot->handle)});
+      device->CreateSampler(&slot_desc, {SIZE_T(slot->handle)});
    }
    Remember(destination.ptr, std::move(slot));
 }
@@ -945,9 +1051,46 @@ DXGI_FORMAT PrepareView(ID3D12Device*, D3D12_CPU_DESCRIPTOR_HANDLE destination, 
 void TrackCopiedDescriptors(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination, D3D12_CPU_DESCRIPTOR_HANDLE source, UINT count, D3D12_DESCRIPTOR_HEAP_TYPE type,
    bool swap_views, bool swap_samplers)
 {
+   if (const TrackedHeap* heap = type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? heaps.Find(destination.ptr) : nullptr; heap && heap->bound_samplers)
+   {
+      const std::shared_ptr<BoundSamplers> bound = heap->bound_samplers;
+      return CopyBoundSamplers(*bound, destination, source, count, swap_samplers);
+   }
    CopyUnmirroredViews(destination, source, count, type);
    SwapCopiedDescriptors(device, destination, source, count, type, swap_views, swap_samplers);
    CopyInPlaceTargets(device, destination, source, count, type);
+}
+
+void RefreshBoundSamplers()
+{
+   if (!Samplers::GetOptions().bias_only)
+      return;
+   std::vector<std::shared_ptr<BoundSamplers>> bounds;
+   const bool swapping = Samplers::IsSwapping();
+   heaps.ForEach([&](const TrackedHeap& heap) {
+      if (heap.bound_samplers)
+         bounds.push_back(heap.bound_samplers);
+   });
+   for (const std::shared_ptr<BoundSamplers>& bound : bounds)
+   {
+      std::scoped_lock lock(bound->mutex);
+      if (bound->samplers.empty())
+         continue;
+      const uint32_t generation = Samplers::GetGeneration(bound->device);
+      if (bound->generation == generation && bound->swapping == swapping)
+         continue;
+      bound->generation = generation;
+      bound->swapping = swapping;
+      // The GPU may be reading them, which D3D12 doesn't allow. Only the LOD bias differs, so that a frame in flight gets the old one or the new one:
+      // the alternative is to stop every queue at each step of a slider.
+      for (size_t i = 0; i < bound->samplers.size(); i++)
+      {
+         if (!bound->samplers[i])
+            continue;
+         WriteBoundSampler(*bound, i, *bound->samplers[i], swapping);
+         Internal::swapped_copies.Add();
+      }
+   }
 }
 } // namespace D3D12
 } // namespace Mirrors

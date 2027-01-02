@@ -184,16 +184,20 @@ Extended Append(const Desc& desc, D3D_ROOT_SIGNATURE_VERSION version, Desc D3D12
    }
    // Static samplers cost nothing, but take registers. Sampler upgrades can't reach them: a signature's samplers are fixed at its
    // creation (a mirror signature per offset would be the way).
-   bool anisotropic = false;
+   std::remove_cvref_t<decltype(desc.pStaticSamplers)> anisotropic = nullptr;
    for (UINT i = 0; i < desc.NumStaticSamplers; i++)
    {
       conflict |= space != 0 && desc.pStaticSamplers[i].RegisterSpace == space;
-      anisotropic |= D3D12_DECODE_IS_ANISOTROPIC_FILTER(desc.pStaticSamplers[i].Filter);
+      if (D3D12_DECODE_IS_ANISOTROPIC_FILTER(desc.pStaticSamplers[i].Filter))
+         anisotropic = &desc.pStaticSamplers[i];
    }
    if (anisotropic && Resources::Samplers::IsNeeded())
    {
-      anisotropic_signatures++;
-      LUMA_UNIMPLEMENTED("Sampler upgrades of anisotropic static samplers in D3D12 root signatures");
+      // A mod that only wants a LOD bias gets it on the heap ones
+      if (anisotropic_signatures++ == 0 && Resources::Samplers::GetOptions().bias_only)
+         Log::Warning("D3D12: the LOD bias doesn't reach static samplers, the first anisotropic one is s{} of space {}", anisotropic->ShaderRegister, anisotropic->RegisterSpace);
+      if (!Resources::Samplers::GetOptions().bias_only)
+         LUMA_UNIMPLEMENTED("Sampler upgrades of anisotropic static samplers in D3D12 root signatures");
    }
    if (conflict)
    {

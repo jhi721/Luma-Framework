@@ -403,7 +403,7 @@ struct Options
    bool upgrade = false;
    bool upgrade_comparison = true;
    bool force_upgrade_linear = false;
-   // Vulkan: the game's filtering stays, and only its anisotropic samplers without a LOD bias of their own get the offset, while there is one
+   // The game's filtering stays, and only its anisotropic samplers without a LOD bias of their own get the offset, while there is one
    bool bias_only = false;
 };
 

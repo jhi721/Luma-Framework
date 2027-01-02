@@ -49,8 +49,6 @@ struct SamplerDesc
 
 std::optional<VkSamplerCreateInfo> GetMirrorInfo(const DeviceState& state, const VkSamplerCreateInfo& info, float offset)
 {
-   constexpr uint32_t FILTER_MIN_MAG_MIP_LINEAR = 0x15;
-   constexpr uint32_t FILTER_ANISOTROPIC = 0x55;
    constexpr uint32_t FILTER_COMPARISON = 0x80;
    if (!state.owner->creation.sampler_anisotropy || info.magFilter != VK_FILTER_LINEAR || info.minFilter != VK_FILTER_LINEAR ||
       (!info.anisotropyEnable && info.mipmapMode != VK_SAMPLER_MIPMAP_MODE_LINEAR) || info.unnormalizedCoordinates)

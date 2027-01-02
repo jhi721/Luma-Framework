@@ -28,23 +28,39 @@ void DestroyDeviceState(Device device);
 // For the dev tools: the offset of the device that presented last
 float GetShownLodBiasOffset();
 
+constexpr uint32_t FILTER_MIN_MAG_MIP_LINEAR = 0x15;
+constexpr uint32_t FILTER_ANISOTROPIC = 0x55;
+constexpr uint32_t FILTER_COMPARISON_ANISOTROPIC = 0xd5;
+
+// Whether some offset gives it a mirror: it may have none at the current one
+template <typename D3DSamplerDesc>
+bool CanHaveMirror(const D3DSamplerDesc& desc)
+{
+   const Options& opts = GetOptions();
+   const uint32_t filter = uint32_t(desc.Filter);
+   if (opts.bias_only)
+      return filter == FILTER_ANISOTROPIC && desc.MipLODBias == 0.f;
+   return filter == FILTER_ANISOTROPIC || (opts.upgrade_comparison && filter == FILTER_COMPARISON_ANISOTROPIC) ||
+      (opts.force_upgrade_linear && filter == FILTER_MIN_MAG_MIP_LINEAR);
+}
+
 template <typename D3DSamplerDesc>
 std::optional<D3DSamplerDesc> GetMirrorDesc(const D3DSamplerDesc& desc, float offset)
 {
-   constexpr uint32_t FILTER_MIN_MAG_MIP_LINEAR = 0x15;
-   constexpr uint32_t FILTER_ANISOTROPIC = 0x55;
-   constexpr uint32_t FILTER_COMPARISON_ANISOTROPIC = 0xd5;
    constexpr uint32_t MAX_ANISOTROPY = 16;
    constexpr float MIN_LOD_BIAS = -16.f;
    constexpr float MAX_LOD_BIAS = 15.99f;
-   const Options& opts = GetOptions();
-   const uint32_t filter = uint32_t(desc.Filter);
-   const bool upgraded = filter == FILTER_ANISOTROPIC || (opts.upgrade_comparison && filter == FILTER_COMPARISON_ANISOTROPIC) ||
-      (opts.force_upgrade_linear && filter == FILTER_MIN_MAG_MIP_LINEAR);
-   if (!upgraded)
+   if (!CanHaveMirror(desc))
       return std::nullopt;
    D3DSamplerDesc mirror = desc;
-   if (filter == FILTER_MIN_MAG_MIP_LINEAR)
+   if (GetOptions().bias_only)
+   {
+      if (offset == 0.f)
+         return std::nullopt;
+      mirror.MipLODBias = std::clamp(offset, MIN_LOD_BIAS, MAX_LOD_BIAS);
+      return mirror;
+   }
+   if (uint32_t(desc.Filter) == FILTER_MIN_MAG_MIP_LINEAR)
       mirror.Filter = decltype(desc.Filter)(FILTER_ANISOTROPIC);
    mirror.MaxAnisotropy = MAX_ANISOTROPY;
    mirror.MipLODBias = std::clamp(desc.MipLODBias + offset, MIN_LOD_BIAS, MAX_LOD_BIAS);

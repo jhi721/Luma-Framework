@@ -975,6 +975,8 @@ void PresentD3D12(ID3D12CommandQueue* queue, IDXGISwapChain* swapchain)
             Resources::Pool::D3D12::OnPresent(device.Get());
          if (Effects::SR::IsNeeded())
             Effects::SR::UpdateAtPresent(device.Get());
+         if (Resources::Samplers::IsNeeded())
+            Resources::Mirrors::D3D12::RefreshBoundSamplers();
          if (Effects::FG::IsNeeded())
             Effects::FG::UpdateAtPresent(queue, swapchain);
          if (DeviceData* data = Devices::Find(device.Get()))
