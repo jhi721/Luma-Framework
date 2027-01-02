@@ -1,5 +1,7 @@
 #pragma once
 
+#include <tuple>
+
 #include "Effects/SuperResolution/D3D12/D3D12Dlss.hpp"
 #include "Effects/SuperResolution/D3D12/D3D12FfxFsr.hpp"
 #include "Effects/SuperResolution/D3D12/D3D12XeSS.hpp"
@@ -18,4 +20,11 @@ using XeSSProvider = Providers::Provider<Type::XeSS, XeSS::State, &XeSS::Init>;
 // FSR 4 must establish AMD spoofing before FSR 3's first query into the shared upscaler DLL.
 template <typename... Others>
 using Backends = Providers::Set<DlssProvider, Fsr4Provider, Fsr3Provider, XeSSProvider, Others...>;
+
+// Under the same lock as their draws, whichever one is active
+template <typename... Set>
+void ReleaseRetired(Providers::Set<Set...>& backends)
+{
+   Dlss::ReleaseRetired(std::get<DlssProvider>(backends.providers).state);
+}
 } // namespace Luma::Effects::SR::D3D12::Native

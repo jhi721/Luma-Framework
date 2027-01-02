@@ -6,6 +6,7 @@
 #include <format>
 #include <mutex>
 #include <optional>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -61,6 +62,7 @@ struct DeviceState
 #endif
    Backends backends;
    Record record;
+   std::optional<DrawOverrides> last_overrides; // Of the last draw the game asked for
    Fallback<D3D::Request> fallback{"D3D12"};
 };
 
@@ -164,6 +166,8 @@ Attempt Run(DeviceState& state, Record& record, Purpose purpose, ID3D12Device* d
    D3D12_RESOURCE_STATES output_state = D3D12_RESOURCE_STATE_COMMON;
    for (size_t i = 0; i < BINDINGS.size(); ++i)
    {
+      if (!IsRead(record.active_provider, BINDINGS[i].key))
+         continue;
       inputs.*BINDINGS[i].field = snapshots[i].resource.Get();
       if (BINDINGS[i].usage == InputUsage::Output)
          output_state = snapshots[i].state;
@@ -186,7 +190,7 @@ Attempt Run(DeviceState& state, Record& record, Purpose purpose, ID3D12Device* d
    {
       const auto& entry = snapshots[i];
       // The bridge adds its own barriers from that state
-      if (BINDINGS[i].usage != InputUsage::Output && (is_bridged || !(entry.state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)))
+      if (IsRead(record.active_provider, BINDINGS[i].key) && BINDINGS[i].usage != InputUsage::Output && (is_bridged || !(entry.state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)))
          TransitionIfNeeded(pre_barriers, entry.resource.Get(), entry.state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
    }
    if (!needs_copy_back)
@@ -296,6 +300,11 @@ void UpdateAtPresent(ID3D12Device* device)
    Bridge::SetStatus(*state, state->session ? D3D12::SRBridge::GetStatus(*state->session) : "Luma-Upscaler.exe only draws in the command lists that Luma owns");
 #endif
    UpdateAtPresent(state->record, device);
+   if (state->last_overrides && state->record.active_provider == Type::LumaTaa)
+   {
+      if (const std::optional<Prepared> prepared = PrepareDraw(state->record, Type::LumaTaa, device, *state->last_overrides))
+         D3D12::LumaTaa::PreparePipeline(std::get<LumaTaaProvider>(state->backends.providers).state, prepared->settings);
+   }
    // A command list keeps what it still uses of the released provider
    if (CanReleaseUnselected(state->record))
    {
@@ -309,6 +318,9 @@ void UpdateAtPresent(ID3D12Device* device)
          D3D12::SRBridge::ReleaseTextures(*state->session);
 #endif
    }
+#if !defined(LUMA_USE_SR_BRIDGE) || !LUMA_USE_SR_BRIDGE
+   D3D12::Native::ReleaseRetired(state->backends);
+#endif
 }
 
 bool Draw(ID3D12GraphicsCommandList* command_list, const DrawOverrides& overrides)
@@ -335,6 +347,7 @@ bool Draw(ID3D12GraphicsCommandList* command_list, const DrawOverrides& override
       if (BINDINGS[i].usage != InputUsage::Optional && !snapshots[i].resource)
          return false;
    }
+   state->last_overrides = overrides;
    const D3D::Request request = GetRequest(device.Get(), command_list, snapshots, overrides);
 #if defined(LUMA_USE_SR_BRIDGE) && LUMA_USE_SR_BRIDGE
    Bridge::UpdatePreparation(*state, device.Get(), request, overrides, [&](Type type, const Prepared& draw) {

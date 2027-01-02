@@ -65,12 +65,15 @@ struct Fake
 {
    Answer answer = Answer::Draws;
    int asked = 0, drawn = 0, released = 0;
+   bool has_mask = false; // At its last draw
 };
 
 std::array<Fake, SR::TYPE_COUNT> fakes;
 Provider choice = Provider::Auto;
 int32_t dlss_preset = 0;
 bool has_stand_in = true;
+int prepared_pipelines = 0, retired_releases = 0; // Presents that did, on D3D12
+SR::SettingsData prepared_settings; // Of the last pipeline
 std::array<ComPtr<ID3D11Resource>, BINDINGS.size()> textures_11;
 std::array<ComPtr<ID3D12Resource>, BINDINGS.size()> textures_12;
 ComPtr<ID3D11Texture2D> stand_in_11;
@@ -121,11 +124,15 @@ bool Evaluate(State& state, Type type)
 
 // ---- The providers ----
 
-#define FAKE_PROVIDER(Name, Context, Input, type)                                                                               \
-   void Name::Deinit(State& state) { state.capabilities = {}; }                                                                 \
-   void Name::ReleaseResources([[maybe_unused]] State& state) { ::Get(type).released++; }                                       \
-   bool Name::UpdateSettings(State& state, Context*, const SettingsData&) { return ::Update(state, type); }                     \
-   bool Name::Evaluate(State& state, Context*, const DrawInputs<Input>&, const DrawParams&) { return ::Evaluate(state, type); } \
+#define FAKE_PROVIDER(Name, Context, Input, type)                                                           \
+   void Name::Deinit(State& state) { state.capabilities = {}; }                                             \
+   void Name::ReleaseResources([[maybe_unused]] State& state) { ::Get(type).released++; }                   \
+   bool Name::UpdateSettings(State& state, Context*, const SettingsData&) { return ::Update(state, type); } \
+   bool Name::Evaluate(State& state, Context*, const DrawInputs<Input>& inputs, const DrawParams&)          \
+   {                                                                                                        \
+      ::Get(type).has_mask = inputs.bias_mask != nullptr;                                                   \
+      return ::Evaluate(state, type);                                                                       \
+   }                                                                                                        \
    int Name::GetJitterPhases(const State&) { return 8; }
 
 namespace Luma::Effects::SR::D3D11 {
@@ -152,6 +159,12 @@ namespace Luma::Effects::SR::D3D12 {
 FAKE_PROVIDER(LumaTaa, ID3D12GraphicsCommandList, ID3D12Resource, Type::LumaTaa)
 
 bool LumaTaa::Init(State& state, ID3D12Device*) { return ::Init(state, Type::LumaTaa); }
+
+void LumaTaa::PreparePipeline(State&, const SettingsData& settings)
+{
+   prepared_pipelines++;
+   prepared_settings = settings;
+}
 } // namespace Luma::Effects::SR::D3D12
 
 #if !defined(LUMA_USE_SR_BRIDGE)
@@ -161,6 +174,12 @@ FAKE_PROVIDER(FfxFsr, ID3D12GraphicsCommandList, ID3D12Resource, (state.want_fsr
 FAKE_PROVIDER(XeSS, ID3D12GraphicsCommandList, ID3D12Resource, Type::XeSS)
 
 bool Dlss::Init(State& state, ID3D12Device*) { return ::Init(state, Type::Dlss); }
+
+uint32_t Dlss::ReleaseRetired(State&)
+{
+   retired_releases++;
+   return 0;
+}
 
 bool XeSS::Init(State& state, ID3D12Device*) { return ::Init(state, Type::XeSS); }
 
@@ -650,6 +669,54 @@ void TestReleaseAfterTry()
    Check(released == 1 && Get(Type::Fsr4).asked == 2 && Get(Type::Fsr4).released == 3, "D3D11: what a failed try made is released again later");
 }
 
+void TestMasks()
+{
+   D3D12Game game;
+   const size_t mask = std::ranges::find(BINDINGS, DB::Sr::REACTIVE, &SR::InputBinding<ID3D11Resource>::key) - BINDINGS.begin();
+   textures_12[mask] = stand_in_12;
+   for (const auto& [provider, type] : {std::pair{Provider::Dlss, Type::Dlss}, {Provider::Fsr4, Type::Fsr4}, {Provider::XeSS, Type::XeSS}, {Provider::Fsr3, Type::Fsr3}, {Provider::LumaTaa, Type::LumaTaa}})
+   {
+      Start(provider);
+      SR::UpdateAtPresent(game.device.Get());
+      const bool gets_mask = type != Type::Dlss;
+      Check(Frame(game) == type && Get(type).has_mask == gets_mask, std::format("D3D12: {} {} the reactive mask", SR::GetTypeName(type), gets_mask ? "gets" : "doesn't get"));
+   }
+}
+
+void TestPresent()
+{
+   Start(Provider::LumaTaa);
+   prepared_pipelines = retired_releases = 0;
+   {
+      D3D12Game game;
+      SR::UpdateAtPresent(game.device.Get());
+      Check(prepared_pipelines == 0, "D3D12: no pipeline of Luma TAA's before the game's first draw tells which one it needs");
+      SR::Draw(game.list.Get(), {.render_size = Math::uint2{32, 32}});
+      SR::UpdateAtPresent(game.device.Get());
+      Check(prepared_pipelines == 1 && prepared_settings.render_width == 32, "D3D12: then the draw's");
+   }
+   Start(Provider::Dlss);
+   prepared_pipelines = retired_releases = 0;
+   D3D12Game game;
+   SR::UpdateAtPresent(game.device.Get());
+   Check(Frames(game, 10) == Type::Dlss && prepared_pipelines == 0 && retired_releases == 11, "D3D12: none while DLSS draws, whose old features go at the presents");
+   choice = Provider::LumaTaa;
+   SR::UpdateAtPresent(game.device.Get());
+   Check(prepared_pipelines == 1 && Get(Type::LumaTaa).asked == 0, "D3D12: once Luma TAA is chosen it's prepared before its first draw");
+   Check(Frames(game, 10) == Type::LumaTaa && retired_releases == 22, "D3D12: DLSS's features also go while another one draws");
+   choice = Provider::None;
+   SR::UpdateAtPresent(game.device.Get());
+   Check(Frames(game, 10) == Type::None && retired_releases == 33, "D3D12: and while none does");
+   Start(Provider::Dlss);
+   for (Fake& fake : fakes)
+      fake.answer = Answer::NotMade;
+   Get(Type::LumaTaa).answer = Answer::Draws;
+   prepared_pipelines = 0;
+   D3D12Game other;
+   SR::UpdateAtPresent(other.device.Get());
+   Check(Frames(other, 20) == Type::LumaTaa && prepared_pipelines >= Get(Type::LumaTaa).drawn, "D3D12: Luma TAA is also prepared when it stands in");
+}
+
 void TestLostDevice()
 {
    Start(Provider::Auto);
@@ -792,6 +859,8 @@ int main()
    Test<D3D12Game>();
    TestDepthStencil();
    TestReleaseAfterTry();
+   TestMasks();
+   TestPresent();
    TestLostDevice();
 #endif
    std::printf("%d failures\n", failures);

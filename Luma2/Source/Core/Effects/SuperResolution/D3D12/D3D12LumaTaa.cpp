@@ -1,6 +1,8 @@
 #include "Effects/SuperResolution/D3D12/D3D12LumaTaa.hpp"
 
+#include <atomic>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -11,6 +13,7 @@
 #include "Resources/ResourceDatabase.hpp"
 #include "Shaders/ShaderStore.hpp"
 #include "Shaders/ShadersModule.hpp"
+#include "System/JobQueue.hpp"
 #include "Utils/DXGI/DXGIFormat.hpp"
 
 namespace Luma::Effects::SR::D3D12::LumaTaa {
@@ -77,31 +80,32 @@ bool CreateResources(ID3D12Device* device, const SettingsData& settings, Resourc
    return true;
 }
 
-// Null while the shader compiles, or when the device refused it
-ID3D12PipelineState* GetPipeline(State& state)
+// Null while the shader compiles. The first call for a shader starts the job that makes its pipeline.
+std::shared_ptr<const Pipeline> GetPipeline(State& state, uint64_t hash)
 {
-   const uint64_t hash = GetShaderHash(state.settings);
    const auto store = Shaders::GetStore(state.device.Get());
    const std::optional<uint32_t> index = DB::Find(hash);
    const auto shader = store && index ? DB::GetShader(*store, *index).compiled : nullptr;
    if (!shader || shader->bytecode.empty())
       return nullptr;
-   if (state.shader != shader)
+   std::shared_ptr<Pipeline>& pipeline = state.pipelines[hash];
+   if (!pipeline || pipeline->shader != shader)
    {
-      D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
-      desc.pRootSignature = state.root_signature.Get();
-      desc.CS = {shader->bytecode.data(), shader->bytecode.size()};
-      state.shader = shader;
-      if (HRESULT hr = state.device->CreateComputePipelineState(&desc, IID_PPV_ARGS(state.pipeline.ReleaseAndGetAddressOf())); FAILED(hr))
-         Log::Error("SR: the device refused Luma TAA's pipeline (hr=0x{:08X})", uint32_t(hr));
-      else
-         DB::D3D12::NamePipeline(state.pipeline.Get(), hash);
+      pipeline = std::make_shared<Pipeline>(shader);
+      System::Jobs::Queue(
+         "Creating pipelines",
+         [made = pipeline, device = state.device, root_signature = state.root_signature, hash] {
+            Hooks::Scope::Guard scope;
+            const D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {.pRootSignature = root_signature.Get(), .CS = {made->shader->bytecode.data(), made->shader->bytecode.size()}};
+            if (const HRESULT hr = device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&made->object)); FAILED(hr))
+               Log::Error("SR: the device refused Luma TAA's pipeline (hr=0x{:08X})", uint32_t(hr));
+            else
+               DB::D3D12::NamePipeline(made->object.Get(), hash);
+            made->finished.store(true, std::memory_order_release);
+         },
+         [] { return System::Jobs::Outcome(); });
    }
-   if (!state.pipeline)
-   {
-      state.refusal = {"the device refused its pipeline (see Luma.log)"};
-   }
-   return state.pipeline.Get();
+   return pipeline;
 }
 
 // Unordered access has no sRGB views
@@ -152,6 +156,12 @@ void Deinit(State& state)
    state = {};
 }
 
+void PreparePipeline(State& state, const SettingsData& settings)
+{
+   if (state.capabilities.supported && Supports(settings))
+      GetPipeline(state, GetShaderHash(settings));
+}
+
 void ReleaseResources(State& state)
 {
    state.resources = {};
@@ -197,10 +207,16 @@ bool Evaluate(State& state, ID3D12GraphicsCommandList* command_list, const DrawI
       return false;
    }
    Hooks::Scope::Guard scope;
-   ID3D12PipelineState* const pipeline = GetPipeline(state);
+   const std::shared_ptr<const Pipeline> made = GetPipeline(state, GetShaderHash(settings));
+   const bool is_finished = made && made->finished.load(std::memory_order_acquire);
+   ID3D12PipelineState* const pipeline = is_finished ? made->object.Get() : nullptr;
    if (!pipeline)
    {
-      // Still compiling, unless the device refused it: the game's own draw runs meanwhile
+      // Not ready yet, which is no refusal: the game's own draw runs meanwhile
+      if (is_finished)
+      {
+         state.refusal = {"the device refused its pipeline (see Luma.log)"};
+      }
       state.history.valid = false;
       return false;
    }

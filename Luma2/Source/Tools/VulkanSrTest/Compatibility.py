@@ -41,6 +41,9 @@ D3D_SOURCES = (os.path.join(SOURCE, "D3DFallbackTest.cpp"), *in_core("Effects/Su
                                                                      "Hooks/HookScope", "Hooks/ObjectLifetime", "Hooks/D3D12/D3D12Lifetime", "Utils/DXGI/DXGIFormat"))
 D3D_LIBRARIES = ("d3d11.lib", "d3d12.lib", "dxgi.lib")
 PROGRAMS += [Program("D3DFallbackTest.exe", D3D_SOURCES, OPTIONS, D3D_LIBRARIES),
-             Program("D3DHelperFallbackTest.exe", D3D_SOURCES, (*OPTIONS, "/DLUMA_USE_SR_BRIDGE=1"), D3D_LIBRARIES)]
+             Program("D3DHelperFallbackTest.exe", D3D_SOURCES, (*OPTIONS, "/DLUMA_USE_SR_BRIDGE=1"), D3D_LIBRARIES),
+             Program("D3D12ProvidersTest.exe", (os.path.join(SOURCE, "D3D12ProvidersTest.cpp"), *in_core("Effects/SuperResolution/LumaTaa", "Effects/SuperResolution/D3D12/D3D12Dlss", "Effects/SuperResolution/D3D12/D3D12LumaTaa",
+                                                                                                         "Hooks/HookScope", "Hooks/ObjectLifetime", "Hooks/D3D12/D3D12Lifetime", "Utils/DXGI/DXGIFormat")),
+                     (*OPTIONS, "/external:I", os.path.join(EXTERNAL, "NGX"), "/DLUMA_USE_NGX=1"), ("d3d12.lib", "dxgi.lib", "d3dcompiler.lib"))]
 main("LumaCompatibilityTest", PROGRAMS, [("the game's own upscalers", "CompatibilityTest.exe"), ("Luma's upscalers", "ProvidersTest.exe"), ("a command buffer that is dropped", "FirstUseTest.exe"), ("the card of FSR 4", "SpoofingTest.exe"), ("what isn't used any more", "ReleaseTest.exe"),
-                                           ("who draws on D3D11 and D3D12", "D3DFallbackTest.exe"), ("who draws in a 32 bit game on D3D11 and D3D12", "D3DHelperFallbackTest.exe")], X64)
+                                           ("who draws on D3D11 and D3D12", "D3DFallbackTest.exe"), ("who draws in a 32 bit game on D3D11 and D3D12", "D3DHelperFallbackTest.exe"), ("DLSS and Luma TAA on D3D12", "D3D12ProvidersTest.exe")], X64)

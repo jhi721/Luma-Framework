@@ -2,6 +2,9 @@
 
 #include <filesystem>
 #include <format>
+#include <memory>
+#include <mutex>
+#include <vector>
 
 #include "Compatibility/CompatibilityModule.hpp"
 #include "Effects/SuperResolution/DlssCommon.hpp"
@@ -94,10 +97,33 @@ void ReleaseResources([[maybe_unused]] State& state)
 #endif
 }
 
+uint32_t ReleaseRetired([[maybe_unused]] State& state)
+{
+#if defined(LUMA_USE_NGX) && LUMA_USE_NGX
+   std::vector<Retired::Feature> features;
+   uint32_t held = 0;
+   {
+      std::scoped_lock lock(state.retired->mutex);
+      features.swap(state.retired->features);
+      held = state.retired->held;
+   }
+   Hooks::Scope::Guard scope;
+   for (const Retired::Feature& feature : features)
+   {
+      NVSDK_NGX_D3D12_ReleaseFeature(feature.handle);
+      NVSDK_NGX_D3D12_DestroyParameters(feature.params);
+   }
+   return held;
+#else
+   return 0;
+#endif
+}
+
 void Deinit([[maybe_unused]] State& state)
 {
 #if defined(LUMA_USE_NGX) && LUMA_USE_NGX
    ReleaseResources(state);
+   const uint32_t held = ReleaseRetired(state);
    Hooks::Scope::Guard scope;
    if (state.capabilities_params)
    {
@@ -107,7 +133,10 @@ void Deinit([[maybe_unused]] State& state)
    if (state.device)
    {
       std::scoped_lock lock(NgxUsers::d3d12.mutex);
-      if (--NgxUsers::d3d12.count == 0 && !Compatibility::HasGameD3D12Ngx())
+      // NGX can't end under a feature that a list may still run: it stays, with this user of it
+      if (held > 0)
+         Log::Warning("SR: NGX stays loaded, command lists still hold {} of its features", held);
+      else if (--NgxUsers::d3d12.count == 0 && !Compatibility::HasGameD3D12Ngx())
          NVSDK_NGX_D3D12_Shutdown1(state.device.Get());
       state.device.Reset();
    }
@@ -126,6 +155,7 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D12Graphi
 
    Hooks::Scope::Guard scope;
    ReleaseResources(state);
+   ReleaseRetired(state); // Their memory is for the next one
 
    NVSDK_NGX_Parameter* runtime_params = nullptr;
    NVSDK_NGX_Result result = NVSDK_NGX_D3D12_AllocateParameters(&runtime_params);
@@ -163,22 +193,22 @@ bool UpdateSettings([[maybe_unused]] State& state, [[maybe_unused]] ID3D12Graphi
       return false;
    }
 
-   struct RetiredFeature
+   struct HeldFeature
    {
-      NVSDK_NGX_Handle* feature = nullptr;
-      NVSDK_NGX_Parameter* params = nullptr;
+      std::shared_ptr<Retired> retired;
+      Retired::Feature feature;
    };
 
-   auto* retired = new RetiredFeature{feature, runtime_params};
+   {
+      std::scoped_lock lock(state.retired->mutex);
+      state.retired->held++;
+   }
    Microsoft::WRL::ComPtr<IUnknown> holder;
-   holder.Attach(Hooks::Lifetime::CreateStateHolder(retired, nullptr, [](void* p, const void*) {
-      auto* r = static_cast<RetiredFeature*>(p);
-      Hooks::Scope::Guard guard;
-      if (r->feature)
-         NVSDK_NGX_D3D12_ReleaseFeature(r->feature);
-      if (r->params)
-         NVSDK_NGX_D3D12_DestroyParameters(r->params);
-      delete r;
+   holder.Attach(Hooks::Lifetime::CreateStateHolder(new HeldFeature{state.retired, {feature, runtime_params}}, nullptr, [](void* attached, const void*) {
+      const std::unique_ptr<HeldFeature> held(static_cast<HeldFeature*>(attached));
+      std::scoped_lock lock(held->retired->mutex);
+      held->retired->features.push_back(held->feature);
+      held->retired->held--;
    }));
    Hooks::Lifetime::D3D12::Replace(state.feature_lifetime, std::move(holder));
    state.feature = feature;

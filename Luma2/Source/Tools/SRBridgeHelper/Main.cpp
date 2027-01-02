@@ -162,6 +162,7 @@ struct Renderer
          gpu.Wait(gpu.value); // Also for the references' own signals, which come after the ones of the draws
       Providers::ForEach(backends, [](auto& provider) { ReleaseResources(provider.state); });
       Lifetime::MoveReferencesToQueue(gpu.queue.Get(), 0, nullptr); // Releases what the GPU is done with
+      D3D12::Native::ReleaseRetired(backends);
    }
 
    // The textures of the frames after this one. None: see the protocol.
@@ -262,6 +263,7 @@ struct Renderer
          return std::unexpected("its command list couldn't be executed");
       Providers::ReleaseUnselected(backends, Type(message.provider), Luma::Resources::Pool::GetOptions().idle_evict_frames,
          [](auto& provider) { ReleaseResources(provider.state); });
+      D3D12::Native::ReleaseRetired(backends);
       if (const HRESULT signaled = gpu.queue->Signal(output_fence.Get(), message.input_value + 1); FAILED(signaled))
          return std::unexpected(std::format("it couldn't signal the game (0x{:08X})", uint32_t(signaled)));
       return {};
@@ -302,6 +304,7 @@ struct Renderer
          return false;
       }
       gpu.Wait(gpu.value); // Also for its textures
+      D3D12::Native::ReleaseRetired(backends);
       return drew;
    }
 
